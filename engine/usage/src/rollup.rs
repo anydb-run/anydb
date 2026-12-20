@@ -18,10 +18,12 @@ use anydb_tuple::{ID_LEN, PREFIX_LEN};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 mod util;
+mod view;
 
+pub use self::view::UsageView;
 use self::util::{
-  at_high_water, bounded, counter_get, engine_row, merge_counter, merge_engine, prune_org_map,
-  push_active_row_li, push_org_row_li, rebuild_org_total, reclaimed, shrink_pending,
+  at_high_water, engine_row, merge_engine, prune_org_map, push_active_row_li, push_org_row_li,
+  rebuild_org_total, shrink_pending,
 };
 use crate::{
   bucket::{
@@ -141,10 +143,7 @@ pub struct UsageRollup {
   active_seen_prev: HashSet<u64>,
   /// New activity markers not yet persisted.
   active_pending: HashMap<(u64, u64), ()>,
-  realtime: CounterLru<UsageKey>,
-  recent_hourly: CounterLru<(UsageKey, u64)>,
-  recent_daily: CounterLru<(UsageKey, u64)>,
-  internal_realtime: CounterLru<(EngineKind, u64)>,
+  view: UsageView,
   max_pending_bucket: usize,
   dropped_pending_cnt: u64,
 }
@@ -170,10 +169,7 @@ impl UsageRollup {
       active_seen_cur: HashSet::new(),
       active_seen_prev: HashSet::new(),
       active_pending: HashMap::new(),
-      realtime: reclaimed(DEFAULT_USAGE_CAP),
-      recent_hourly: reclaimed(DEFAULT_USAGE_CAP),
-      recent_daily: reclaimed(DEFAULT_USAGE_CAP),
-      internal_realtime: reclaimed(DEFAULT_USAGE_CAP),
+      view: UsageView::new(),
       max_pending_bucket: DEFAULT_USAGE_CAP,
       dropped_pending_cnt: 0,
     }
@@ -210,13 +206,17 @@ impl UsageRollup {
       active_seen_cur: HashSet::new(),
       active_seen_prev: HashSet::new(),
       active_pending: HashMap::new(),
-      realtime: bounded(cfg.realtime_cap)?,
-      recent_hourly: bounded(cfg.recent_cap)?,
-      recent_daily: bounded(cfg.recent_cap)?,
-      internal_realtime: bounded(cfg.internal_cap)?,
+      view: UsageView::with_caps(cfg.realtime_cap, cfg.recent_cap, cfg.internal_cap)?,
       max_pending_bucket: cfg.max_pending_bucket,
       dropped_pending_cnt: 0,
     })
+  }
+
+  /// Pure bounded observation view backing `/v1/usage` and `/metrics`.
+  #[inline]
+  #[must_use]
+  pub const fn view(&self) -> &UsageView {
+    &self.view
   }
 
   /// Folds one usage slice into every pending bucket it contributes to.
@@ -236,7 +236,7 @@ impl UsageRollup {
       return false;
     };
     if scope.is_system() || slice.is_internal() {
-      merge_counter(&self.internal_realtime, (key.engine, key.node_id), counter);
+      self.view.record_internal((key.engine, key.node_id), counter);
       return false;
     }
     let bucket_hour = BucketKind::Hourly.window_id(slice.window_start_ms);
@@ -289,9 +289,7 @@ impl UsageRollup {
       },
       counter,
     );
-    merge_counter(&self.realtime, key, counter);
-    merge_counter(&self.recent_hourly, (key, bucket_hour), counter);
-    merge_counter(&self.recent_daily, (key, bucket_day), counter);
+    self.view.record_billable(key, bucket_hour, bucket_day, counter);
     true
   }
 
@@ -371,6 +369,30 @@ impl UsageRollup {
     }
   }
 
+  /// Records one `(org_id, bucket_hour)` activity marker if unseen.
+  #[inline]
+  pub(crate) fn note_active_owner_hour(&mut self, org_id: u64, bucket_hour: u64) {
+    self.announce_active(org_id, bucket_hour);
+  }
+
+  /// Drains all pending activity markers for an asynchronous flush job.
+  pub(crate) fn take_active_pending(&mut self) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = self.active_pending.keys().copied().collect();
+    self.active_pending.clear();
+    out
+  }
+
+  /// Restores activity markers after a failed `Sys` target write.
+  pub(crate) fn restore_active_pending(&mut self, active_li: &[(u64, u64)]) {
+    let cap = self.org_cap();
+    for &key in active_li {
+      if self.active_pending.len() >= cap {
+        break;
+      }
+      self.active_pending.insert(key, ());
+    }
+  }
+
   /// Capacity of the org total maps.
   fn org_cap(&self) -> usize {
     self
@@ -397,7 +419,7 @@ impl UsageRollup {
   #[inline]
   #[must_use]
   pub fn internal_for(&self, engine: EngineKind, node_id: u64) -> Option<UsageCounter> {
-    counter_get(&self.internal_realtime, &(engine, node_id))
+    self.view.internal_for(engine, node_id)
   }
 
   /// Total hourly counters across every engine, database, role and node of one
@@ -475,12 +497,7 @@ impl UsageRollup {
     prune_org_map(&mut self.org_hourly_pending, min_hour);
     prune_org_map(&mut self.org_daily_pending, min_day);
     rebuild_org_total(&self.org_hourly_pending, &mut self.org_hourly_total);
-    let _ = self
-      .recent_hourly
-      .remove_where(|(_, bucket), _| *bucket < min_hour);
-    let _ = self
-      .recent_daily
-      .remove_where(|(_, bucket), _| *bucket < min_day);
+    self.view.prune_before(min_hour, min_day);
     self
       .active_pending
       .retain(|(_, bucket), ()| *bucket >= min_hour);
@@ -728,41 +745,5 @@ impl UsageRollup {
       &mut self.org_daily_pending,
     );
     self.active_pending.shrink_to_fit();
-  }
-
-  /// Snapshot of the bounded Prometheus lifetime counters.
-  pub(crate) fn realtime_li(&self) -> Vec<(UsageKey, UsageCounter)> {
-    let mut out = Vec::new();
-    self
-      .realtime
-      .for_each(|key, counter| out.push((*key, *counter)));
-    out
-  }
-
-  /// Snapshot of the rolling hourly query window.
-  pub(crate) fn recent_hourly_li(&self) -> Vec<(UsageKey, u64, UsageCounter)> {
-    let mut out = Vec::new();
-    self
-      .recent_hourly
-      .for_each(|&(key, bucket), counter| out.push((key, bucket, *counter)));
-    out
-  }
-
-  /// Snapshot of the rolling daily query window.
-  pub(crate) fn recent_daily_li(&self) -> Vec<(UsageKey, u64, UsageCounter)> {
-    let mut out = Vec::new();
-    self
-      .recent_daily
-      .for_each(|&(key, bucket), counter| out.push((key, bucket, *counter)));
-    out
-  }
-
-  /// Snapshot of the bounded non-billable internal counters.
-  pub(crate) fn internal_li(&self) -> Vec<(InternalKey, UsageCounter)> {
-    let mut out = Vec::new();
-    self
-      .internal_realtime
-      .for_each(|key, counter| out.push((*key, *counter)));
-    out
   }
 }

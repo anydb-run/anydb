@@ -4,7 +4,7 @@
 
 # anydb_base
 
-Foundational types shared across all layers of anydb: org and object identifiers, privilege bits, key ranges, version stamps, PostgreSQL numerics, zero-copy `Datum`, columnar micro-batches, and unified errors.
+Foundational types shared across all layers of anydb: org and object identifiers, privilege bits, key ranges, version stamps, PostgreSQL numerics, zero-copy `Datum`, read-only `ColumnView`, and unified errors.
 
 It depends only on `anydb_int` and performs no I/O. Upper layers use it to describe org isolation, keyspace boundaries, wire types, and failure semantics.
 
@@ -26,7 +26,7 @@ It depends only on `anydb_int` and performs no I/O. Upper layers use it to descr
 ```rust
 use std::str::FromStr;
 
-use anydb_base::{BatchChunk, Datum, Error, KeyRange, PgNumeric, SqlType, OrgId};
+use anydb_base::{Error, KeyRange, OrgId, PgNumeric};
 
 fn main() -> Result<(), Error> {
   // Org 0 is reserved for the system catalog; business orgs must be non-zero.
@@ -40,11 +40,6 @@ fn main() -> Result<(), Error> {
   // PostgreSQL numeric supports NaN and positive/negative infinity.
   let value = PgNumeric::from_str("12.34")?;
   assert_eq!(value.to_string(), "12.34");
-
-  // Columnar micro-batches store fixed-width columns and use a separate bitmap to record nulls.
-  let mut chunk = BatchChunk::new(&[SqlType::Int4])?;
-  chunk.push_row(&[Datum::Int4(7)])?;
-  assert_eq!(chunk.get(0, 0)?, Datum::Int4(7));
   Ok(())
 }
 ```
@@ -90,7 +85,7 @@ fn main() -> Result<(), Error> {
 - `OwnedDatum`: Owns text, byte strings, and vectors, and can be re-borrowed as `Datum`.
 - `PgInterval`: Three-component representation of PostgreSQL `interval` in months, days, and microseconds, where months and days are calendar-based quantities rather than fixed durations.
 - `RowSlice<'a>`: A row that inlines 16 values within a `SmallVec`.
-- `BatchChunk`: A fixed-width column buffer, null bitmap, and `SelVec` for active-row selection; `SelVec` supports select-all and bitmask.
+- `ColumnView`: Read-only columnar batch view exposing contiguous typed lanes and validity words.
 
 ### Timeout
 

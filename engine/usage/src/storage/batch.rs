@@ -1,6 +1,10 @@
 //! Unified cumulative storage occupancy batching aligned with the CPU flush cycle.
 
 use super::*;
+use crate::sink::{BILLING_HIGH_WATER_CAP, BILLING_ROTATE_CAP};
+
+/// Dirty storage deltas and gap flags detached for an asynchronous flush job.
+pub(crate) type StorageDirtyBatch = (Vec<(Window, [u8; 32])>, Vec<(Window, u8)>);
 
 /// Cumulative per-hour storage deltas kept in memory for node-exclusive blind overwrites.
 #[derive(Default)]
@@ -142,11 +146,42 @@ impl StorageBatch {
   }
 
   pub(crate) fn high_water(&self) -> bool {
-    self.pending.len() >= DEFAULT_USAGE_CAP / 2
+    self.pending.len() >= BILLING_HIGH_WATER_CAP
   }
 
   pub(crate) fn needs_rotate(&self) -> bool {
-    self.pending.len() >= DEFAULT_USAGE_CAP
+    self.pending.len() >= BILLING_ROTATE_CAP
+  }
+
+  pub(crate) fn take_dirty_li(&mut self) -> StorageDirtyBatch {
+    let mut dirty_li = Vec::with_capacity(self.dirty.len());
+    for window in self.dirty.drain() {
+      let change = self.pending.get(&window).copied().unwrap_or_default();
+      let mut bytes = [0_u8; 32];
+      bytes[..16].copy_from_slice(&change.net.get().to_be_bytes());
+      bytes[16..].copy_from_slice(&change.weighted.get().to_be_bytes());
+      dirty_li.push((window, bytes));
+    }
+    let gap_li: Vec<(Window, u8)> = self.gap.drain().collect();
+    (dirty_li, gap_li)
+  }
+
+  pub(crate) fn restore_dirty_target(
+    &mut self,
+    storage_li: &[(Window, [u8; 32])],
+    gap_li: &[(Window, u8)],
+    target: UsageTarget,
+  ) {
+    for &(window @ (owner, _), _) in storage_li {
+      if UsageTarget::Engine(owner.engine) == target {
+        self.dirty.insert(window);
+      }
+    }
+    for &(window @ (owner, _), bits) in gap_li {
+      if UsageTarget::Engine(owner.engine) == target {
+        *self.gap.entry(window).or_default() |= bits;
+      }
+    }
   }
 
   pub(crate) fn append_dirty(

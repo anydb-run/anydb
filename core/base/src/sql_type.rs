@@ -350,25 +350,4 @@ impl SqlType {
       Self::Numeric | Self::Float4 | Self::Float8 | Self::BinaryFloat | Self::BinaryDouble
     ) || self.is_integer()
   }
-
-  /// Byte width of a type that the columnar batch can store contiguously.
-  ///
-  /// Variable-width and calendar types return `None` and travel through
-  /// [`Datum`](crate::datum::Datum) rows instead.
-  pub(crate) const fn fixed_width(self) -> Option<usize> {
-    match self {
-      Self::Bool | Self::Int1 | Self::Uint1 => Some(1),
-      Self::Int2 | Self::Uint2 | Self::Year => Some(2),
-      Self::Int4 | Self::Uint4 | Self::Float4 | Self::Date | Self::BinaryFloat => Some(4),
-      Self::Int8
-      | Self::Uint8
-      | Self::Float8
-      | Self::Timestamp
-      | Self::Time
-      | Self::Set64
-      | Self::BinaryDouble => Some(8),
-      Self::Int128 | Self::Uint128 | Self::Uuid => Some(16),
-      _ => None,
-    }
-  }
 }

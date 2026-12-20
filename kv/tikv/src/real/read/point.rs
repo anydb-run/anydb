@@ -140,6 +140,13 @@ impl TiKvClient {
       if resolve_li.is_empty() {
         return Ok(pair_li);
       }
+      // Never pass the `u64::MAX` bypass-TSO sentinel to `CheckTxnStatus`;
+      // surface the lock so the caller fetches a real timestamp and retries.
+      if ts == u64::MAX
+        && let Some(first_lock) = resolve_li.first()
+      {
+        return Err(KvError::KeyLocked(Box::new(first_lock.clone())));
+      }
       for lock in &resolve_li {
         self
           .resolve_locked(&lock_cache, lock, budget, Instant::now())

@@ -8,7 +8,6 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_CORE_CNT, Shutdown};
 use anydb_pg_server::CancelCfg;
 use anydb_plugin_spi::PluginSet;
-use anydb_usage::channel_pair;
 use hio::{
   chan::{MAsyncRx, mpmc},
   time::timeout,
@@ -36,7 +35,7 @@ use crate::{
     pinned,
     scope::ModuleScope,
     stat::spawn_stat_reporter,
-    usage::spawn_usage_rollup_task,
+    usage::new_usage_view,
   },
 };
 
@@ -216,11 +215,6 @@ pub(crate) fn topology_until_with_plugin_set(
   // requires `MAsyncTx<mpmc::Ring<CatalogInvalidation>>`.
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
   let (stat_tx, stat_rx) = stat_bus(worker_cnt);
-  let (usage_sender, usage_receiver) = channel_pair(4096);
-  let (usage_recv_tx, usage_recv_rx) = mpmc::one_async();
-  usage_recv_tx
-    .try_send(usage_receiver)
-    .map_err(|_| Error::Server(String::from("usage receiver routing failed")))?;
   let (node_lease_tx, node_lease_rx) = node_lease_bus();
   let (node_lease_recv_tx, node_lease_recv_rx) = mpmc::one_async();
   node_lease_recv_tx
@@ -235,7 +229,7 @@ pub(crate) fn topology_until_with_plugin_set(
     plugin_set,
     &infra_stop_rx,
     &src_rx,
-    Some(usage_sender),
+    None,
     move |idx, engine, inv| {
       let worker_cfg = cfg.clone();
       let cancel_recv_li = cancel_recv_li.clone();
@@ -243,7 +237,6 @@ pub(crate) fn topology_until_with_plugin_set(
       let src_tx = src_tx.clone();
       let stat_tx = stat_tx.clone();
       let stat_rx = stat_rx.clone();
-      let usage_recv_rx = usage_recv_rx.clone();
       let node_lease_tx = node_lease_tx.clone();
       let node_lease_recv_rx = node_lease_recv_rx.clone();
       let external_rx = stop_rx.clone();
@@ -256,13 +249,6 @@ pub(crate) fn topology_until_with_plugin_set(
           spawn_signal_fanout(stop.clone(), stop_tx_li.clone());
         }
         spawn_stop_bridge(stop.clone(), my_stop_rx, external_rx);
-        // Only the first SQL worker owns the admin endpoint, so only that core
-        // consumes the single-slot usage receiver.
-        let usage_receiver = if idx == 1 {
-          usage_recv_rx.try_recv().ok()
-        } else {
-          None
-        };
         let core_stop_tx_li = stop_tx_li.clone();
         let result = match idx.checked_sub(1) {
           Some(local) => {
@@ -314,12 +300,9 @@ pub(crate) fn topology_until_with_plugin_set(
               spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
               let scope = Rc::new(ModuleScope::new());
               if local == 0 {
-                let receiver = usage_receiver.ok_or_else(|| {
-                  Error::Server(String::from(
-                    "usage receiver was not routed to the first SQL worker",
-                  ))
-                })?;
-                let usage_rollup = spawn_usage_rollup_task(&worker_cfg, receiver, &stop);
+                // Bounded observation snapshot with zero pending maps and no
+                // per-frame usage_mirror loopback onto worker core 0.
+                let usage_view = new_usage_view();
                 boot.spawn_admin(
                   worker_cfg.admin_listen,
                   AdminState::new(
@@ -327,8 +310,9 @@ pub(crate) fn topology_until_with_plugin_set(
                     None,
                     None,
                     Some(stat_rx),
-                    Some(usage_rollup),
-                  ),
+                    None,
+                  )
+                  .with_usage_view(usage_view),
                 );
               } else {
                 drop(stat_rx);

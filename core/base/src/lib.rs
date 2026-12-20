@@ -1,5 +1,5 @@
 //! Shared primitives for anydb: identifiers, key ranges, numeric values,
-//! zero-copy datum, columnar micro-batch, bounded no-IO runtime helpers and the
+//! zero-copy datum, read-only column view, bounded no-IO runtime helpers and the
 //! error type crossing every layer.
 //!
 //! The crate performs no file or socket IO. The only runtime dependency is the
@@ -9,7 +9,6 @@
 mod array;
 mod ascii;
 mod backoff;
-mod batch;
 mod cancel;
 mod checksum;
 mod clock;
@@ -58,7 +57,6 @@ pub use backoff::{
   AbortableBackoff, BackoffState, CAS_BACKOFF_BASE_US, CAS_BACKOFF_CAP_US, ExpBackoff,
   cas_backoff_dur, cas_backoff_wait,
 };
-pub use batch::{BatchChunk, ColumnChunk, SelVec};
 pub use cancel::{GuardedError, guarded, guarded_wait};
 pub use checksum::{Crc32, crc32};
 pub use clock::{now_ms, now_us, update_wall_clock};

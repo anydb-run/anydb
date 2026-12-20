@@ -15,6 +15,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let key_ty_li = key_type_li(&build_key_li, build.schema());
     let probe_ty_li = key_type_li(&probe_key_li, probe.schema());
     let exact_int_hash = !key_ty_li.is_empty()
+      && key_ty_li.len() == probe_ty_li.len()
       && key_ty_li
         .iter()
         .zip(&probe_ty_li)
@@ -84,8 +85,21 @@ impl<B: KvClient> HashJoinExec<B> {
     if self.grace_state.grace {
       return self.grace_next(ctx).await;
     }
+    let col_fast_path = self.residual.is_none()
+      && self.kind != JoinKind::AntiNullAware
+      && key_li_is_col(&self.probe_key_li)
+      && key_li_is_col(&self.build_key_li)
+      && self.probe_key_li.len() == self.build_key_li.len();
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
+      if col_fast_path {
+        let hash_li = self.hash_batch_col(&chunk, &self.probe_key_li)?;
+        let out = self.probe_chunk_col_sync(&chunk, &hash_li, ctx)?;
+        if let Some(out) = out {
+          return Ok(Some(out));
+        }
+        continue;
+      }
       let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
       let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), chunk.row_len());
       let mut out_row_cnt = 0usize;
@@ -226,6 +240,209 @@ impl<B: KvClient> HashJoinExec<B> {
       return Ok(Some(chunk));
     }
     Ok(None)
+  }
+
+  /// Synchronous probe fast path for pure-column equi-joins without residual
+  /// predicates or three-valued `NOT IN` NULL semantics.
+  ///
+  /// Eliminates the inner-loop `.await` state machine, extracts key column
+  /// indices once per batch, and reuses row buffers across duplicate matches
+  /// to cut per-cell selection translation and bounds checks.
+  fn probe_chunk_col_sync<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: &DataChunk,
+    hash_li: &[Option<u64>],
+    ctx: &ExecContext<D, P, B>,
+  ) -> Result<Option<DataChunk>> {
+    let mut key_pair_li: SmallVec<[(usize, usize); 4]> =
+      SmallVec::with_capacity(self.probe_key_li.len());
+    for (probe_key, build_key) in self.probe_key_li.iter().zip(&self.build_key_li) {
+      let (ScalarExpr::Col(probe_col), ScalarExpr::Col(build_col)) = (probe_key, build_key) else {
+        return Err(Error::RowWidth);
+      };
+      key_pair_li.push((*probe_col, *build_col));
+    }
+    let single_key = if let [(probe_col, build_col)] = key_pair_li.as_slice() {
+      Some((*probe_col, *build_col))
+    } else {
+      None
+    };
+    let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+    let key0_probe_col = key_pair_li.first().map(|(probe_col, _)| *probe_col);
+    let build_proj_active = self.build_proj_active();
+    let probe_only_kind = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
+    let emit_unmatched_probe = matches!(self.kind, JoinKind::Left | JoinKind::Full);
+    let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), chunk.row_len());
+    let mut out_row_cnt = 0usize;
+    let mut probe_buf: Vec<Datum<'_>> = Vec::with_capacity(self.probe_width);
+    let mut build_buf: Vec<Datum<'_>> = Vec::with_capacity(self.build_width);
+    let mut chain_tick = self.chain_tick;
+    let row_cnt = chunk.row_len();
+    for probe_row in 0..row_cnt {
+      ctx.tick(probe_row)?;
+      let Some(hash) = hash_li.get(probe_row).copied().flatten() else {
+        match self.kind {
+          JoinKind::Left | JoinKind::Full => {
+            chunk.datum_li_into(probe_row, &mut probe_buf)?;
+            self.push_joined_buf(&mut out, &probe_buf, None, build_proj_active)?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
+          }
+          JoinKind::Anti => {
+            chunk.datum_li_into(probe_row, &mut probe_buf)?;
+            self.push_probe_buf(&mut out, &probe_buf)?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
+          }
+          _ => {}
+        }
+        continue;
+      };
+      if let Some(filter) = &self.filter {
+        let may_contain = if single_key.is_some() {
+          filter.may_contain_hash(hash)
+        } else if let Some(col) = key0_probe_col {
+          chunk
+            .datum(probe_row, col)
+            .is_none_or(|key| filter.may_contain_datum(key, key0_ty))
+        } else {
+          true
+        };
+        if !may_contain {
+          if emit_unmatched_probe {
+            chunk.datum_li_into(probe_row, &mut probe_buf)?;
+            self.push_joined_buf(&mut out, &probe_buf, None, build_proj_active)?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
+          } else if self.kind == JoinKind::Anti {
+            chunk.datum_li_into(probe_row, &mut probe_buf)?;
+            self.push_probe_buf(&mut out, &probe_buf)?;
+            out_row_cnt = out_row_cnt.saturating_add(1);
+          }
+          continue;
+        }
+      }
+      let mut found = false;
+      let mut probe_ready = false;
+      if let Some(mut cursor) = self.bucket.lookup(hash) {
+        while cursor != EMPTY_CHAIN {
+          ctx.tick(chain_tick)?;
+          chain_tick = chain_tick.saturating_add(1);
+          let index = cursor as usize;
+          cursor = self.bucket.next(cursor);
+          let Some(handle) = self.build_handle_li.get(index).copied() else {
+            continue;
+          };
+          let build_chunk = self
+            .build_chunk_li
+            .get(handle.chunk as usize)
+            .ok_or(Error::RowWidth)?;
+          let build_row = handle.row as usize;
+          let matched = if let Some((probe_col, build_col)) = single_key {
+            let left = chunk.datum(probe_row, probe_col).ok_or(Error::RowWidth)?;
+            let right = build_chunk
+              .datum(build_row, build_col)
+              .ok_or(Error::RowWidth)?;
+            datum_eq(left, right)
+          } else {
+            let mut eq = true;
+            for &(probe_col, build_col) in &key_pair_li {
+              let left = chunk.datum(probe_row, probe_col).ok_or(Error::RowWidth)?;
+              let right = build_chunk
+                .datum(build_row, build_col)
+                .ok_or(Error::RowWidth)?;
+              if !datum_eq(left, right) {
+                eq = false;
+                break;
+              }
+            }
+            eq
+          };
+          if !matched {
+            continue;
+          }
+          found = true;
+          if let Some(slot) = self.matched.get_mut(index) {
+            *slot = true;
+          }
+          if probe_only_kind {
+            break;
+          }
+          if !probe_ready {
+            chunk.datum_li_into(probe_row, &mut probe_buf)?;
+            probe_ready = true;
+          }
+          build_chunk.datum_li_into(build_row, &mut build_buf)?;
+          self.push_joined_buf(&mut out, &probe_buf, Some(&build_buf), build_proj_active)?;
+          out_row_cnt = out_row_cnt.saturating_add(1);
+        }
+      }
+      match self.kind {
+        JoinKind::Semi if found => {
+          chunk.datum_li_into(probe_row, &mut probe_buf)?;
+          self.push_probe_buf(&mut out, &probe_buf)?;
+          out_row_cnt = out_row_cnt.saturating_add(1);
+        }
+        JoinKind::Anti if !found => {
+          chunk.datum_li_into(probe_row, &mut probe_buf)?;
+          self.push_probe_buf(&mut out, &probe_buf)?;
+          out_row_cnt = out_row_cnt.saturating_add(1);
+        }
+        JoinKind::Left | JoinKind::Full if !found => {
+          if !probe_ready {
+            chunk.datum_li_into(probe_row, &mut probe_buf)?;
+          }
+          self.push_joined_buf(&mut out, &probe_buf, None, build_proj_active)?;
+          out_row_cnt = out_row_cnt.saturating_add(1);
+        }
+        _ => {}
+      }
+    }
+    self.chain_tick = chain_tick;
+    if out_row_cnt == 0 {
+      return Ok(None);
+    }
+    out.finish_row_cnt(out_row_cnt);
+    Ok(Some(out))
+  }
+
+  /// Appends one pre-fetched probe row and optional build row into `out`.
+  fn push_joined_buf(
+    &self,
+    out: &mut DataChunk,
+    probe_buf: &[Datum<'_>],
+    build_buf: Option<&[Datum<'_>]>,
+    build_proj_active: bool,
+  ) -> Result<()> {
+    for (col, &value) in probe_buf.iter().enumerate() {
+      out.push_cell(col, value)?;
+    }
+    match build_buf {
+      Some(buf) if !build_proj_active => {
+        for (col, &value) in buf.iter().enumerate() {
+          out.push_cell(self.probe_width.saturating_add(col), value)?;
+        }
+      }
+      Some(buf) => {
+        for (col, stored) in self.build_col_map.iter().enumerate() {
+          let value = stored
+            .and_then(|idx| buf.get(idx).copied())
+            .unwrap_or(Datum::Null);
+          out.push_cell(self.probe_width.saturating_add(col), value)?;
+        }
+      }
+      None => {
+        for col in 0..self.build_width {
+          out.push_cell(self.probe_width.saturating_add(col), Datum::Null)?;
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Appends one pre-fetched probe-only row of a semi or anti join.
+  fn push_probe_buf(&self, out: &mut DataChunk, probe_buf: &[Datum<'_>]) -> Result<()> {
+    for (col, &value) in probe_buf.iter().take(self.out_ty.len()).enumerate() {
+      out.push_cell(col, value)?;
+    }
+    Ok(())
   }
 
   /// Emits the unmatched build rows of a `RIGHT`/`FULL` tail in bounded
@@ -549,6 +766,8 @@ async fn eval_join_key_of<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 include!("hash_join_util.rs");
+
+include!("hash_join/runtime_filter_push.rs");
 
 include!("hash_join_build.rs");
 

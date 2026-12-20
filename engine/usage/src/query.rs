@@ -7,7 +7,7 @@ use itoa::Buffer as ItoBuf;
 use crate::{
   bucket::{BucketKind, UsageCounter, UsageKey},
   error::{Error, Result},
-  rollup::UsageRollup,
+  rollup::{UsageRollup, UsageView},
 };
 
 /// One `(engine, node)` Prometheus aggregation key.
@@ -116,7 +116,7 @@ fn parse_int_param(name: &'static str, value: Option<&str>) -> Result<u64> {
   anydb_base::parse_u64(value.as_bytes()).ok_or(Error::InvalidQueryInt(name))
 }
 
-impl UsageRollup {
+impl UsageView {
   /// Renders the filtered rolling hourly and daily windows as one JSON object.
   #[must_use]
   pub fn render_json(&self, filter: &UsageFilter) -> String {
@@ -173,6 +173,20 @@ impl UsageRollup {
       }
     }
     out
+  }
+}
+
+impl UsageRollup {
+  /// Renders the filtered rolling hourly and daily windows as one JSON object.
+  #[must_use]
+  pub fn render_json(&self, filter: &UsageFilter) -> String {
+    self.view().render_json(filter)
+  }
+
+  /// Renders cumulative per-key counters in the Prometheus text format.
+  #[must_use]
+  pub fn render_prometheus(&self) -> String {
+    self.view().render_prometheus()
   }
 }
 

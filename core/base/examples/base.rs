@@ -1,8 +1,8 @@
-//! Identifiers, key ranges, numeric values and a columnar batch.
+//! Identifiers, key ranges and numeric values.
 
 use std::str::FromStr;
 
-use anydb_base::{BatchChunk, Datum, Error, KeyRange, OrgId, SqlDecimal, SqlType};
+use anydb_base::{Error, KeyRange, OrgId, SqlDecimal};
 
 fn main() -> Result<(), Error> {
   // Org 0 is reserved for the system catalog.
@@ -16,10 +16,5 @@ fn main() -> Result<(), Error> {
   // PostgreSQL numeric carries NaN and both infinities.
   let value = SqlDecimal::from_str("12.34")?;
   assert_eq!(value.to_string(), "12.34");
-
-  // A columnar batch holds fixed-width columns and a separate null bitmap.
-  let mut chunk = BatchChunk::new(&[SqlType::Int4])?;
-  chunk.push_row(&[Datum::Int4(7)])?;
-  assert_eq!(chunk.get(0, 0)?, Datum::Int4(7));
   Ok(())
 }

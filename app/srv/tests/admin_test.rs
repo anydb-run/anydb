@@ -8,8 +8,9 @@ use anydb::AnyDbConfig;
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, UsageSlice};
 use anydb_srv::admin::{
   CoreStatReport, MetricsSnapshot, route, route_with_health, route_with_usage,
+  route_with_usage_view,
 };
-use anydb_usage::UsageRollup;
+use anydb_usage::{UsageRollup, UsageView};
 use hio::MockRuntime;
 
 fn snapshot() -> MetricsSnapshot {
@@ -259,4 +260,31 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
   let draining = route_with_health("/healthz", &snap, false);
   assert_eq!(draining.status, 503);
   assert_eq!(draining.body, "draining\n");
+}
+
+#[test]
+fn usage_view_route_serves_bounded_snapshot() {
+  let view = UsageView::new();
+  let mut slice = UsageSlice::new(
+    EngineKind::Pg,
+    3,
+    OrgId::new(11),
+    DatabaseId::new(4),
+    RoleId::new(2),
+  );
+  slice.sql_cpu_us = 88;
+  slice.window_start_ms = 2_000;
+  assert!(view.observe(slice));
+
+  let resp = route_with_usage_view("/v1/usage?org_id=11", &snapshot(), true, Some(&view));
+  assert_eq!(resp.status, 200);
+  assert!(resp.body.contains("\"org_id\":11"));
+  assert!(resp.body.contains("\"sql_cpu_us\":88"));
+
+  let metrics = route_with_usage_view("/metrics", &snapshot(), true, Some(&view));
+  assert!(
+    metrics
+      .body
+      .contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",node_id=\"3\"} 88")
+  );
 }

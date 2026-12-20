@@ -36,6 +36,27 @@ pub(crate) const fn natural_scan_null(dir: SortDir) -> NullOrder {
   }
 }
 
+/// Whether `ty` is a binary-order-preserving equi-join key type safe for
+/// pushing a runtime filter into a probe-side TiKV `Selection`.
+pub const fn supports_probe_runtime_filter(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Int1
+      | SqlType::Int2
+      | SqlType::Int4
+      | SqlType::Int8
+      | SqlType::Uint1
+      | SqlType::Uint2
+      | SqlType::Uint4
+      | SqlType::Uint8
+      | SqlType::Oid
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::TimestampTz
+  )
+}
+
 /// Whether `ty` is one of the unsigned integer widths.
 pub(crate) const fn is_unsigned_type(ty: SqlType) -> bool {
   matches!(

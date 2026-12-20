@@ -8,7 +8,9 @@ use anydb_base::{
   DatabaseId, EngineKind, Error as BaseError, KeyRange, OrgId, RoleId, TimeoutBudget, UsageSlice,
 };
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_usage::{Error, UsageKey, UsageRow, UsageStore, UsageTarget, channel, decode_value};
+use anydb_usage::{
+  BILLING_HIGH_WATER_CAP, Error, UsageKey, UsageRow, UsageStore, UsageTarget, channel, decode_value,
+};
 use hio::{Either, MockRuntime};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use support::MemoryUsageStore;
@@ -737,7 +739,7 @@ fn shutdown_drains_the_ring_even_when_retries_pause_reception() {
   let mut collector = collector.billing_only();
   let mut event = slice(0, 1_000);
   event.cpu_ns = 1;
-  for user in 1..=32_768 {
+  for user in 1..=BILLING_HIGH_WATER_CAP as u64 {
     event.user_id = user;
     collector.ingest(event);
   }

@@ -141,14 +141,6 @@ impl<T> Bump<T> {
     self.current = index;
     &mut self.chunk_li[index]
   }
-
-  /// Rewinds every chunk while keeping its allocation.
-  fn reset(&mut self) {
-    for chunk in &mut self.chunk_li {
-      chunk.clear();
-    }
-    self.current = 0;
-  }
 }
 
 /// Copies bytes, used as a monomorphized `copy_nonoverlapping` target.
@@ -314,17 +306,6 @@ impl Scratch {
     drop(arena);
     // SAFETY: the vector buffer lives in the arena and is never mutated again.
     unsafe { slice::from_raw_parts(ptr, len) }
-  }
-
-  /// Rewinds every cursor while keeping the backing chunk allocations.
-  pub(crate) fn reset(&mut self) {
-    let mut arena = self.arena.borrow_mut();
-    arena.bytes.reset();
-    arena.vectors.reset();
-    arena.numerics.reset();
-    arena.text_own_li.clear();
-    arena.raw_own_li.clear();
-    arena.vector_owned_li.clear();
   }
 }
 

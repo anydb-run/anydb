@@ -1,6 +1,4 @@
-use crate::runtime_filter::{
-  canonical_encode_datum_into_exact, canonical_encode_into_exact, canonical_hash_datum_exact,
-};
+use crate::runtime_filter::{canonical_encode_datum_into_exact, canonical_encode_into_exact};
 
 /// Rows buffered per Grace partition before flushing one run file.
 const GRACE_SPILL_BATCH_ROW_CNT: usize = 256;
@@ -272,66 +270,75 @@ impl<B: KvClient> HashJoinExec<B> {
       return Ok(());
     }
     let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+    // Single-column exact integer joins hash directly without byte encoding
+    // and probe the flat open-addressing table without a redundant Bloom.
+    let skip_bloom =
+      self.exact_int_hash && self.build_key_li.len() == 1 && self.probe_key_li.len() == 1;
     // A plain column key streams straight from its lane into the filter; only
     // an expression key needs an owning value to evaluate per build row.
-    let filter = match self.build_key_li.first() {
-      Some(ScalarExpr::Col(col)) => {
-        let col = *col;
-        let key_li = self
-          .build_chunk_li
-          .iter()
-          .flat_map(move |chunk| (0..chunk.row_len()).filter_map(move |row| chunk.datum(row, col)));
-        let key_li = key_li.filter(|value| !value.is_null());
-        if self.exact_int_hash {
-          RuntimeFilter::build_with_null_datum_exact(key_li, key_ty, self.build_has_null)?
-        } else {
-          RuntimeFilter::build_with_null_datum(
-            key_li,
-            key_ty,
-            self.collation_is_binary,
-            self.build_has_null,
-          )?
-        }
-      }
-      Some(key) => {
-        let mut key_li = Vec::with_capacity(self.build_handle_li.len());
-        let mut row_buf = DataRow::new();
-        for (index, handle) in self.build_handle_li.iter().enumerate() {
-          ctx.tick(index)?;
-          let chunk = self
+    let filter = if skip_bloom {
+      None
+    } else {
+      Some(match self.build_key_li.first() {
+        Some(ScalarExpr::Col(col)) => {
+          let col = *col;
+          let key_li = self
             .build_chunk_li
-            .get(handle.chunk as usize)
-            .ok_or(Error::RowWidth)?;
-          chunk.fill_row(handle.row as usize, &mut row_buf);
-          let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
-          if !value.is_null() {
-            key_li.push(value);
+            .iter()
+            .flat_map(move |chunk| (0..chunk.row_len()).filter_map(move |row| chunk.datum(row, col)));
+          let key_li = key_li.filter(|value| !value.is_null());
+          if self.exact_int_hash {
+            RuntimeFilter::build_with_null_datum_exact(key_li, key_ty, self.build_has_null)?
+          } else {
+            RuntimeFilter::build_with_null_datum(
+              key_li,
+              key_ty,
+              self.collation_is_binary,
+              self.build_has_null,
+            )?
           }
         }
-        // Expression keys share the probe's exact-integer hash domain mode.
-        if self.exact_int_hash {
-          RuntimeFilter::build_with_null_datum_exact(
-            key_li.iter().map(OwnedDatum::as_datum),
-            key_ty,
-            self.build_has_null,
-          )?
-        } else {
-          RuntimeFilter::build_with_null(
-            &key_li,
-            key_ty,
-            self.collation_is_binary,
-            self.build_has_null,
-          )?
+        Some(key) => {
+          let mut key_li = Vec::with_capacity(self.build_handle_li.len());
+          let mut row_buf = DataRow::new();
+          for (index, handle) in self.build_handle_li.iter().enumerate() {
+            ctx.tick(index)?;
+            let chunk = self
+              .build_chunk_li
+              .get(handle.chunk as usize)
+              .ok_or(Error::RowWidth)?;
+            chunk.fill_row(handle.row as usize, &mut row_buf);
+            let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
+            if !value.is_null() {
+              key_li.push(value);
+            }
+          }
+          // Expression keys share the probe's exact-integer hash domain mode.
+          if self.exact_int_hash {
+            RuntimeFilter::build_with_null_datum_exact(
+              key_li.iter().map(OwnedDatum::as_datum),
+              key_ty,
+              self.build_has_null,
+            )?
+          } else {
+            RuntimeFilter::build_with_null(
+              &key_li,
+              key_ty,
+              self.collation_is_binary,
+              self.build_has_null,
+            )?
+          }
         }
-      }
-      None => {
-        RuntimeFilter::build_with_null(&[], key_ty, self.collation_is_binary, self.build_has_null)?
-      }
+        None => {
+          RuntimeFilter::build_with_null(&[], key_ty, self.collation_is_binary, self.build_has_null)?
+        }
+      })
     };
-    self.filter = Some(Box::new(filter));
+    self.filter = filter.map(Box::new);
     if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
       self.matched = vec![false; self.build_handle_li.len()];
     }
+    self.push_probe_runtime_filter();
     self.initialized = true;
     Ok(())
   }
@@ -471,7 +478,7 @@ impl<B: KvClient> HashJoinExec<B> {
           ScalarExpr::Col(col) => {
             let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
             if self.exact_int_hash {
-              canonical_hash_datum_exact(value, key_ty)
+              direct_int_hash(value)
             } else {
               canonical_hash_datum(value, key_ty)
             }
@@ -480,7 +487,7 @@ impl<B: KvClient> HashJoinExec<B> {
             chunk.fill_row(row, &mut row_buf);
             let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
             if self.exact_int_hash {
-              canonical_hash_datum_exact(value.as_datum(), key_ty)
+              direct_int_hash(value.as_datum())
             } else {
               canonical_hash_datum(value.as_datum(), key_ty)
             }
@@ -550,21 +557,24 @@ impl<B: KvClient> HashJoinExec<B> {
       return Ok(hash_li);
     }
     if let [ScalarExpr::Col(col)] = key_li {
-      let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
-      for row in 0..chunk.row_len() {
-        let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-        hash_li.push(if self.exact_int_hash {
-          canonical_hash_datum_exact(value, key_ty)
-        } else {
-          canonical_hash_datum(value, key_ty)
-        });
+      if self.exact_int_hash {
+        for row in 0..chunk.row_len() {
+          let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+          hash_li.push(direct_int_hash(value));
+        }
+      } else {
+        let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+        for row in 0..chunk.row_len() {
+          let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+          hash_li.push(canonical_hash_datum(value, key_ty));
+        }
       }
       return Ok(hash_li);
     }
-    let mut out: SmallVec<[u8; 64]> = SmallVec::new();
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
     for row in 0..chunk.row_len() {
-      out.clear();
+      use core::hash::Hasher as _;
+      let mut hasher = IHasher::new();
       let mut is_null = false;
       for (idx, key) in key_li.iter().enumerate() {
         let ScalarExpr::Col(col) = key else {
@@ -582,13 +592,13 @@ impl<B: KvClient> HashJoinExec<B> {
           is_null = true;
           break;
         }
-        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        out.extend_from_slice(&raw);
+        hasher.write(&(raw.len() as u32).to_le_bytes());
+        hasher.write(&raw);
       }
       hash_li.push(if is_null {
         None
       } else {
-        Some(hash_key_bytes(&out))
+        Some(hasher.finish())
       });
     }
     Ok(hash_li)
@@ -603,12 +613,13 @@ impl<B: KvClient> HashJoinExec<B> {
       let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
       let value = row.get(*col).ok_or(Error::RowWidth)?.as_datum();
       return Ok(if self.exact_int_hash {
-        canonical_hash_datum_exact(value, key_ty)
+        direct_int_hash(value)
       } else {
         canonical_hash_datum(value, key_ty)
       });
     }
-    let mut out: SmallVec<[u8; 64]> = SmallVec::new();
+    use core::hash::Hasher as _;
+    let mut hasher = IHasher::new();
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
     for (idx, key) in key_li.iter().enumerate() {
       let ScalarExpr::Col(col) = key else {
@@ -625,10 +636,10 @@ impl<B: KvClient> HashJoinExec<B> {
       if encoded.is_none() {
         return Ok(None);
       }
-      out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-      out.extend_from_slice(&raw);
+      hasher.write(&(raw.len() as u32).to_le_bytes());
+      hasher.write(&raw);
     }
-    Ok(Some(hash_key_bytes(&out)))
+    Ok(Some(hasher.finish()))
   }
 
   /// Hashes the join key of one materialized row.
@@ -648,7 +659,7 @@ impl<B: KvClient> HashJoinExec<B> {
       }
       let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
       return Ok(if self.exact_int_hash {
-        canonical_hash_datum_exact(value.as_datum(), key_ty)
+        direct_int_hash(value.as_datum())
       } else {
         canonical_hash_datum(value.as_datum(), key_ty)
       });

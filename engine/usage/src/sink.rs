@@ -20,7 +20,7 @@ use hio_sync::AbortToken;
 use crate::{
   TiKvUsageStore,
   bucket::{HOUR_MS, UsageRow, UsageTarget},
-  cancel::{ensure_live, race},
+  cancel::{cold_fut, ensure_live, race},
   cpu::CpuBatch,
   error::{Error, Result},
   rollup::UsageRollup,
@@ -31,13 +31,24 @@ use crate::{
 mod flush;
 mod local;
 
+pub use flush::{FlushDone, FlushJob, UsageBgFlusher, UsageBgSweeper};
 pub use local::{
   LOCAL_USAGE_FLUSH_THRESHOLD, LOCAL_USAGE_HARD_CAP, LocalUsageBatch, LocalUsageKey, LocalUsageMap,
   LocalUsageValue,
 };
 
 /// Default number of messages one flush drains before persisting.
-pub const DEFAULT_FLUSH_DRAIN_LIMIT: usize = 4_096;
+///
+/// Drains all currently queued batches in one pass so a high-fanout window is
+/// never split into trailing micro-batches.
+pub const DEFAULT_FLUSH_DRAIN_LIMIT: usize = usize::MAX;
+/// High-water ceiling for pending billing buckets before forcing an early flush.
+///
+/// Sized far above typical active-tenant fanout so the 60-300s batch window
+/// remains stable instead of shattering into micro-batches.
+pub const BILLING_HIGH_WATER_CAP: usize = 524_288;
+/// Pending billing bucket count that triggers a post-flush epoch rotation.
+pub const BILLING_ROTATE_CAP: usize = 1_048_576;
 /// A failed target retries quickly instead of waiting a full reporting window.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// Only calibrate against PD `tso()` within this margin of a UTC hour boundary.

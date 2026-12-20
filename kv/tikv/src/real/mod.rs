@@ -482,7 +482,15 @@ impl TiKvClient {
 
   /// Number of regions the mutations touch, or `None` on a cache miss.
   pub fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    if key_li.is_empty() {
+      return Some(0);
+    }
     let cache = self.transport.cache().borrow();
+    if let [key] = key_li {
+      let key = self.keyspace.pack_key(key);
+      cache.find(&key)?;
+      return Some(1);
+    }
     let mut id_li = HashSet::new();
     for key in key_li {
       let key = self.keyspace.pack_key(key);

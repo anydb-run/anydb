@@ -15,7 +15,6 @@ use crate::{
   cancel::{cold_fut, race},
   key::{SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY, prefix_with},
   owner::{TAIL_LEN, UsageOwner, Window, append, usage_hour_from_key, validate_row},
-  rollup::DEFAULT_USAGE_CAP,
   tikv::Snapshot,
 };
 

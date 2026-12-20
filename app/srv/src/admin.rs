@@ -9,7 +9,7 @@ use core::fmt::Write as _;
 
 use anydb::RuntimeMetric;
 use anydb_net::CoreStat as ServerStat;
-use anydb_usage::{UsageFilter, UsageRollup};
+use anydb_usage::{UsageFilter, UsageRollup, UsageView};
 
 pub(crate) mod http;
 
@@ -299,12 +299,23 @@ pub fn route_with_usage(
   ready: bool,
   usage: Option<&UsageRollup>,
 ) -> AdminResponse {
+  route_with_usage_view(path, snapshot, ready, usage.map(UsageRollup::view))
+}
+
+/// Routes one request target with a pure bounded usage observation view.
+#[must_use]
+pub fn route_with_usage_view(
+  path: &str,
+  snapshot: &MetricsSnapshot,
+  ready: bool,
+  usage: Option<&UsageView>,
+) -> AdminResponse {
   let (target, query) = split_target(path);
   match target {
     "/metrics" => {
       let mut body = snapshot.render();
-      if let Some(rollup) = usage {
-        body.push_str(&rollup.render_prometheus());
+      if let Some(view) = usage {
+        body.push_str(&view.render_prometheus());
       }
       AdminResponse {
         status: 200,
@@ -318,7 +329,7 @@ pub fn route_with_usage(
         content_type: "application/json; charset=utf-8",
         body: usage.map_or_else(
           || String::from(EMPTY_USAGE_JSON),
-          |rollup| rollup.render_json(&filter),
+          |view| view.render_json(&filter),
         ),
       },
       Err(err) => AdminResponse {

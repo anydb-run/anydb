@@ -11,7 +11,7 @@ use crate::{
   Error, HOUR_MS, Result, SYS_USAGE_CPU_HOURLY, TiKvUsageStore, UsageOwner, UsageRow, UsageTarget,
   cancel::{cold_fut, race},
   owner::{CPU_USER_OFFSET, Window, append, validate_row},
-  rollup::DEFAULT_USAGE_CAP,
+  sink::{BILLING_HIGH_WATER_CAP, BILLING_ROTATE_CAP},
   tikv::Snapshot,
 };
 
@@ -53,11 +53,29 @@ impl CpuBatch {
   }
 
   pub(crate) fn high_water(&self) -> bool {
-    self.pending.len() >= DEFAULT_USAGE_CAP / 2
+    self.pending.len() >= BILLING_HIGH_WATER_CAP
   }
 
   pub(crate) fn needs_rotate(&self) -> bool {
-    self.pending.len() >= DEFAULT_USAGE_CAP
+    self.pending.len() >= BILLING_ROTATE_CAP
+  }
+
+  pub(crate) fn take_dirty_li(&mut self) -> Vec<(Window, u128)> {
+    let mut out = Vec::with_capacity(self.dirty.len());
+    for window in self.dirty.drain() {
+      if let Some(&ns) = self.pending.get(&window) {
+        out.push((window, ns));
+      }
+    }
+    out
+  }
+
+  pub(crate) fn restore_dirty_target(&mut self, cpu_li: &[(Window, u128)], target: UsageTarget) {
+    for &(window @ (owner, _), _) in cpu_li {
+      if UsageTarget::Engine(owner.engine) == target {
+        self.dirty.insert(window);
+      }
+    }
   }
 
   pub(crate) fn append_dirty(

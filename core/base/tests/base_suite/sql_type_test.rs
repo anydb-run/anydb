@@ -1,4 +1,4 @@
-use anydb_base::{BatchChunk, Datum, SqlType};
+use anydb_base::SqlType;
 
 #[test]
 fn every_type_round_trip_through_type_id() {
@@ -75,15 +75,7 @@ fn aclitem_array_pairs_with_its_scalar() {
 }
 
 #[test]
-fn width_and_category() {
-  let mut chunk = BatchChunk::new(&[SqlType::Int4, SqlType::Int128, SqlType::Timestamp]).unwrap();
-  chunk
-    .push_row(&[Datum::Int4(1), Datum::Int128(2_i128.into()), Datum::Null])
-    .unwrap();
-  assert_eq!(chunk.column(0).unwrap().as_slice().len(), 4);
-  assert_eq!(chunk.column(1).unwrap().as_slice().len(), 16);
-  assert_eq!(chunk.column(2).unwrap().as_slice().len(), 8);
-  assert!(BatchChunk::new(&[SqlType::Text]).is_err());
+fn category_classification() {
   assert!(SqlType::Numeric.is_numeric());
   assert!(SqlType::Float8.is_numeric());
   assert!(SqlType::Int4.is_integer());

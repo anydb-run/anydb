@@ -108,26 +108,10 @@ pub type UdfHook = for<'a> fn(RoutineId, &[Datum<'a>]) -> Result<Datum<'a>>;
 ///
 /// The arena means string and `numeric` results can borrow from the context
 /// for the lifetime of one `eval_row` call, while arithmetic stays untouched.
-/// Result arena owned by the context or borrowed from a batch driver.
-enum ScratchSlot<'a> {
-  Owned(Scratch),
-  Borrowed(&'a Scratch),
-}
-
-impl ScratchSlot<'_> {
-  #[inline]
-  fn get(&self) -> &Scratch {
-    match self {
-      Self::Owned(scratch) => scratch,
-      Self::Borrowed(scratch) => scratch,
-    }
-  }
-}
-
 pub struct EvalCtx<'a> {
   col_li: &'a [Datum<'a>],
   param_li: &'a [Datum<'a>],
-  scratch: ScratchSlot<'a>,
+  scratch: Scratch,
   now_micro: Cell<Option<i64>>,
   ext_regex: Option<&'a RefCell<RegexStore>>,
   effect: Option<&'a RefCell<EvalEffect>>,
@@ -142,7 +126,7 @@ impl<'a> EvalCtx<'a> {
     Self {
       col_li,
       param_li,
-      scratch: ScratchSlot::Owned(Scratch::default()),
+      scratch: Scratch::default(),
       now_micro: Cell::new(None),
       ext_regex: None,
       effect: None,
@@ -161,25 +145,6 @@ impl<'a> EvalCtx<'a> {
     let mut ctx = Self::new(col_li, param_li);
     ctx.ext_regex = Some(ext_regex);
     ctx
-  }
-
-  /// Builds a context borrowing a batch-wide result arena.
-  pub(crate) fn with_scratch(
-    col_li: &'a [Datum<'a>],
-    param_li: &'a [Datum<'a>],
-    scratch: &'a Scratch,
-  ) -> Self {
-    Self {
-      col_li,
-      param_li,
-      scratch: ScratchSlot::Borrowed(scratch),
-      now_micro: Cell::new(None),
-      ext_regex: None,
-      effect: None,
-      policy: EvalPolicy::PG,
-      time_zone: None,
-      udf: None,
-    }
   }
 
   /// Freezes the statement timestamp when the caller supplies one.
@@ -314,19 +279,19 @@ impl<'a> EvalCtx<'a> {
   /// Adopts an existing string without copying it.
   #[inline]
   pub(crate) fn alloc_text_owned(&self, text: String) -> &str {
-    self.scratch.get().alloc_text_owned(text)
+    self.scratch.alloc_text_owned(text)
   }
 
   /// Copies bytes into the result arena.
   #[inline]
   pub(crate) fn alloc_raw(&self, raw: &[u8]) -> &[u8] {
-    self.scratch.get().alloc_raw(raw)
+    self.scratch.alloc_raw(raw)
   }
 
   /// Adopts an existing byte vector without copying its contents.
   #[inline]
   pub(crate) fn alloc_raw_owned(&self, raw: Vec<u8>) -> &[u8] {
-    self.scratch.get().alloc_raw_owned(raw)
+    self.scratch.alloc_raw_owned(raw)
   }
 
   /// Adopts one validated JSONB document and returns a view valid for `'a`.
@@ -334,31 +299,31 @@ impl<'a> EvalCtx<'a> {
   /// The arena copy is revalidated before the view is handed out.
   #[inline]
   pub(crate) fn alloc_jsonb_owned(&self, doc: JsonbDoc) -> Result<JsonbRef<'_>> {
-    self.scratch.get().alloc_jsonb_owned(doc)
+    self.scratch.alloc_jsonb_owned(doc)
   }
 
   /// Allocates a value owned by the arena.
   #[inline]
   pub(crate) fn alloc_numeric(&self, value: SqlDecimal) -> &SqlDecimal {
-    self.scratch.get().alloc_numeric(value)
+    self.scratch.alloc_numeric(value)
   }
 
   /// Copies packed array bytes into the result arena and returns a borrowed [`SqlArrayRef`].
   #[inline]
   pub(crate) fn alloc_array(&self, raw: &[u8]) -> Option<SqlArrayRef<'_>> {
-    SqlArrayRef::from_bytes(self.scratch.get().alloc_raw(raw))
+    SqlArrayRef::from_bytes(self.scratch.alloc_raw(raw))
   }
 
   /// Copies vector elements into the result arena and returns a borrowed slice.
   #[inline]
   pub(crate) fn alloc_vector(&self, value_li: &[f32]) -> &[f32] {
-    self.scratch.get().alloc_vector(value_li)
+    self.scratch.alloc_vector(value_li)
   }
 
   /// Adopts an existing vector without copying its elements.
   #[inline]
   pub(crate) fn alloc_vector_owned(&self, value_li: Vec<f32>) -> &[f32] {
-    self.scratch.get().alloc_vector_owned(value_li)
+    self.scratch.alloc_vector_owned(value_li)
   }
 
   /// Runs `f` with a borrowed cached compiled regular expression, preferring

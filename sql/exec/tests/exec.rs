@@ -193,6 +193,8 @@ mod r7e5n_exists_prefix_lookup;
 mod r9p3_covering_empty_range_test;
 #[path = "exec/runtime_filter.rs"]
 mod runtime_filter;
+#[path = "exec/r22p7_r22p8_hash_join.rs"]
+mod r22p7_r22p8_hash_join;
 #[path = "exec/sparse_pipeline.rs"]
 mod sparse_pipeline;
 #[path = "exec/spill.rs"]

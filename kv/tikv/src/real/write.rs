@@ -18,7 +18,10 @@ use super::{
   },
   retry::{PrewriteRegionOutcome, PrewriteShared, WriteRegionError, combined_min_commit_ts},
   retry_mode::RequestRound,
-  route::{KvRoute, pick_batch_rollback, pick_flush, pick_pessimistic_rollback, pick_resolve_lock},
+  route::{
+    KvRoute, pick_batch_rollback, pick_flush, pick_pessimistic_rollback, pick_prewrite,
+    pick_resolve_lock, with_source,
+  },
   step_regroup,
 };
 use crate::{
@@ -27,7 +30,7 @@ use crate::{
   join::FanoutStep,
   lock::ResolvedLockCache,
   region::RegionMeta,
-  txn::ReadMode,
+  txn::{MutOp, MutationEntry, ReadMode},
 };
 
 const PREWRITE_LABEL: FanoutLabel = FanoutLabel {
@@ -61,7 +64,159 @@ struct FlushCfg {
 }
 
 impl TiKvClient {
+  /// Prewrites a single mutation without allocating grouping maps, done sets or `Rc`.
+  async fn prewrite_one(&self, req: &PrewriteReq, entry: &MutationEntry) -> KvResult<PrewriteResp> {
+    let key = self.keyspace.pack_key(&entry.key);
+    let primary = if req.primary == entry.key {
+      key.clone()
+    } else {
+      self.keyspace.pack_key(&req.primary)
+    };
+    let pessimistic_action = entry
+      .pessimistic_action
+      .map_or(kvrpcpb::PessimisticAction::SkipPessimisticCheck as i32, |action| action as i32);
+    let for_update_ts_constraint_li =
+      entry.for_update_ts_constraint.map_or_else(Vec::new, |ts| {
+        vec![kvrpcpb::ForUpdateTsConstraint {
+          index: 0,
+          expected_for_update_ts: ts,
+        }]
+      });
+    let assertion_level = if entry.assertion.is_some() {
+      kvrpcpb::AssertionLevel::Fast as i32
+    } else {
+      kvrpcpb::AssertionLevel::Off as i32
+    };
+    let mutation = kvrpcpb::Mutation {
+      op: match entry.op {
+        MutOp::Put => kvrpcpb::Op::Put as i32,
+        MutOp::Delete => kvrpcpb::Op::Del as i32,
+        MutOp::Lock => kvrpcpb::Op::Lock as i32,
+        MutOp::SharedLock => kvrpcpb::Op::SharedLock as i32,
+      },
+      key: key.clone(),
+      value: entry.value.clone(),
+      assertion: entry.assertion.map_or(0, |assertion| assertion as i32),
+    };
+    let region_byte_cnt = key.len().saturating_add(entry.value.len());
+    let mut regrouped = 0_u32;
+    let out = PrewriteResp::default();
+    'regroup: loop {
+      let meta = self.region_for_async_with(&key, req.budget).await?;
+      let secondary_li = if !req.secondary_li.is_empty() && meta.contains(&primary) {
+        req
+          .secondary_li
+          .iter()
+          .map(|sec| self.keyspace.pack_key(sec))
+          .collect()
+      } else {
+        Vec::new()
+      };
+      let call = kvrpcpb::PrewriteRequest {
+        context: None,
+        mutation_li: vec![mutation.clone()],
+        primary_lock: primary.clone(),
+        start_version: req.start_ts,
+        lock_ttl: req.lock_ttl,
+        skip_constraint_check: false,
+        pessimistic_action_li: vec![pessimistic_action],
+        txn_size: req.txn_size,
+        for_update_ts: req.for_update_ts,
+        min_commit_ts: req.min_commit_ts,
+        use_async_commit: req.use_async_commit,
+        secondary_li,
+        try_one_pc: req.try_one_pc,
+        max_commit_ts: req.max_commit_ts,
+        assertion_level,
+        for_update_ts_constraint_li: for_update_ts_constraint_li.clone(),
+      };
+      let lock_cache = RefCell::new(ResolvedLockCache::new());
+      let mut round = RequestRound::new(req.budget, self.abort());
+      loop {
+        let resp: kvrpcpb::PrewriteResponse = match self
+          .kv_retry(
+            KvRoute::new(&meta, 0, ReadMode::Leader).regroup().at(&key),
+            req.budget,
+            |built| {
+              let mut attempt = call.clone();
+              let mut context = with_source(built, req.request_source.as_deref());
+              context.txn_source = req.txn_source;
+              attempt.context = Some(context);
+              tikvpb::batch_req::Cmd::Prewrite(attempt)
+            },
+            pick_prewrite,
+            &lock_cache,
+          )
+          .await
+        {
+          Ok(resp) => resp,
+          Err(err) => {
+            let error = WriteRegionError::from_kv(err);
+            if self.should_retry_prewrite(&out, &error, &mut regrouped) {
+              continue 'regroup;
+            }
+            return Err(error.into_kv());
+          }
+        };
+        if let Some(error) = resp.region_error {
+          if error.undetermined_result.is_some() {
+            if let Ok(status) = self
+              .verify_primary(primary.clone(), req.start_ts, req.budget, req.now)
+              .await
+              && status.commit_ts != 0
+            {
+              return Ok(PrewriteResp {
+                already_committed_ts: status.commit_ts,
+                ..PrewriteResp::default()
+              });
+            }
+            return Err(KvError::Undetermined);
+          }
+          let error = WriteRegionError::from_kv(self.region_error(&meta, error));
+          if self.should_retry_prewrite(&out, &error, &mut regrouped) {
+            continue 'regroup;
+          }
+          return Err(error.into_kv());
+        }
+        if let Some(error) = resp.error_li.into_iter().next() {
+          match Self::key_error(error) {
+            KvError::KeyLocked(lock) => {
+              let lock = *lock;
+              self
+                .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
+                .await?;
+              if !round.advance() {
+                return Err(KvError::KeyLocked(Box::new(lock)));
+              }
+              round.pause().await?;
+              continue;
+            }
+            other => return Err(other),
+          }
+        }
+        self.record_write_byte(req.request_source.as_deref(), region_byte_cnt);
+        self.record_write(
+          req.request_source.as_deref(),
+          resp.exec_detail_v2.as_deref(),
+        );
+        return Ok(PrewriteResp {
+          min_commit_ts: if req.use_async_commit {
+            resp.min_commit_ts
+          } else {
+            0
+          },
+          one_pc_commit_ts: resp.one_pc_commit_ts,
+          already_committed_ts: 0,
+          region_cnt: 1,
+        });
+      }
+    }
+  }
+
   pub(super) async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
+    if let [entry] = req.mutation_li.as_slice() {
+      return self.prewrite_one(&req, entry).await;
+    }
     let physical_li: Vec<Vec<u8>> = req
       .mutation_li
       .iter()

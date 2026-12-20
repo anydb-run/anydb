@@ -1,9 +1,7 @@
 //! Scratch arena stability for JSONB results and row-to-row reset reuse.
 
-use anydb_base::{BatchChunk, Datum, JsonbDoc, OwnedDatum, SqlType};
-use anydb_expr::{
-  EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, eval_batch_project, eval_row,
-};
+use anydb_base::{Datum, JsonbDoc, OwnedDatum};
+use anydb_expr::{EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, eval_row};
 
 /// Keys whose values are small enough to exercise the SSO document path.
 const KEY_LI: [&str; 32] = [
@@ -64,12 +62,6 @@ fn small_jsonb_view_survives_arena_growth() {
 #[test]
 fn scratch_reset_keeps_each_row_output() {
   let row_cnt = 128_i32;
-  let mut batch = BatchChunk::new(&[SqlType::Int4]).expect("batch");
-  for row in 0..row_cnt {
-    batch
-      .push_row(&[Datum::Int4(row)])
-      .expect("row with distinct value");
-  }
   let node_li = [
     ExprNode::Column(0),
     ExprNode::FuncCall {
@@ -79,10 +71,13 @@ fn scratch_reset_keeps_each_row_output() {
   ];
   let arg_li = [ExprId(0)];
   let ir = ExprIr::new(&node_li, &arg_li);
-  let out = eval_batch_project(&ir, ExprId(1), &batch, &[], EvalPolicy::PG).expect("project");
+  let mut out = Vec::with_capacity(row_cnt as usize);
+  for row in 0..row_cnt {
+    let col_li = [Datum::Int4(row)];
+    let ctx = EvalCtx::new(&col_li, &[]).with_policy(EvalPolicy::PG);
+    out.push(eval_row(&ir, ExprId(1), &ctx).expect("eval").into_owned());
+  }
   assert_eq!(out.len(), row_cnt as usize);
-  // Each row allocates a JSONB document and then rewinds the shared scratch
-  // arena, so a missed owned-storage reset would corrupt a later row.
   for (row, item) in out.iter().enumerate() {
     let OwnedDatum::Jsonb(doc) = item else {
       panic!("row {row} did not produce jsonb");

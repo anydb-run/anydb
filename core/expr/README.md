@@ -20,8 +20,11 @@ It has no dependency on a parser, catalog, or storage engine, and can run offlin
 ## Usage
 
 ```rust
-use anydb_base::{BatchChunk, Datum, SqlType};
-use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, eval_batch, eval_row};
+use anydb_base::{ColumnView, Datum, SqlType, VIEW_WORD_BIT};
+use anydb_expr::{
+  BinaryOp, ColumnSink, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch_mask,
+  eval_batch_project_into, eval_row,
+};
 
 // Constant expression: 2 + 3, resides directly in the read-only segment.
 const SUM_NODE_LI: &[ExprNode] = &[
@@ -64,14 +67,64 @@ const FILTER_NODE_LI: &[ExprNode] = &[
     right: ExprId(1),
   },
 ];
-let mut batch = BatchChunk::new(&[SqlType::Int4])?;
-batch.push_row(&[Datum::Int4(3)])?;
-batch.push_row(&[Datum::Int4(9)])?;
-batch.push_row(&[Datum::Null])?;
+/// Minimal dense `int4` column view.
+struct I32View {
+  value_li: Vec<i32>,
+  null_word_li: Vec<u64>,
+}
+
+impl I32View {
+  fn from_opt_li(row_li: &[Option<i32>]) -> Self {
+    let mut value_li = Vec::with_capacity(row_li.len());
+    let mut null_word_li = vec![0_u64; row_li.len().div_ceil(VIEW_WORD_BIT)];
+    for (row, value) in row_li.iter().enumerate() {
+      match value {
+        Some(v) => value_li.push(*v),
+        None => {
+          value_li.push(0);
+          null_word_li[row / VIEW_WORD_BIT] |= 1_u64 << (row % VIEW_WORD_BIT);
+        }
+      }
+    }
+    Self {
+      value_li,
+      null_word_li,
+    }
+  }
+}
+
+impl ColumnView for I32View {
+  fn row_len(&self) -> usize {
+    self.value_li.len()
+  }
+  fn col_len(&self) -> usize {
+    1
+  }
+  fn col_ty(&self, col: usize) -> Option<SqlType> {
+    (col == 0).then_some(SqlType::Int4)
+  }
+  fn is_null(&self, col: usize, row: usize) -> bool {
+    col == 0 && ((self.null_word_li[row / VIEW_WORD_BIT] >> (row % VIEW_WORD_BIT)) & 1) != 0
+  }
+  fn is_dense(&self) -> bool {
+    true
+  }
+  fn i32_lane(&self, col: usize) -> Option<&[i32]> {
+    (col == 0).then_some(self.value_li.as_slice())
+  }
+  fn null_word_li(&self, col: usize) -> Option<&[u64]> {
+    (col == 0).then_some(self.null_word_li.as_slice())
+  }
+}
+
+let view = I32View::from_opt_li(&[Some(3), Some(9), None]);
 
 let filter = ExprIr::from_node_li(FILTER_NODE_LI);
-eval_batch(&filter, ExprId(2), &mut batch, &[])?;
-assert_eq!(batch.selected().collect::<Vec<_>>(), vec![1]);
+let mask = eval_batch_mask(&filter, ExprId(2), &view, &[])?.expect("simd filter");
+let selected: Vec<usize> = (0..view.row_len())
+  .filter(|row| ((mask[row / VIEW_WORD_BIT] >> (row % VIEW_WORD_BIT)) & 1) != 0)
+  .collect();
+assert_eq!(selected, vec![1]);
 # Ok::<(), anydb_expr::Error>(())
 ```
 
@@ -91,7 +144,7 @@ Each upstream crate enables only the dialects it actually evaluates; Valkey and 
 
 - `ExprIr`, `ExprId`, `ExprNode`: a flat expression tree where nodes and arguments are stored in two separate slices, supporting `'static const` constants and compile-time folding.
 - `EvalCtx`, `eval_row`: single-row evaluation executed iteratively on a fixed stack frame; arithmetic and comparisons perform no allocations.
-- `eval_batch`, `eval_batch_project`: columnar micro-batch evaluation; filtering and `int4` arithmetic projections use SIMD, update the `SelVec`, and produce results consistent with single-row evaluation.
+- `eval_batch_mask`, `eval_batch_project_into`: columnar micro-batch evaluation over any read-only `ColumnView`; filtering and narrow arithmetic projections use SIMD and produce results consistent with single-row evaluation.
 - `can_cast`, `type_class`: a compile-time cast matrix distinguishing implicit, assignment, and explicit casts.
 - `FuncId`, `FUNC_BY_NAME`: a built-in function registry using `phf` perfect hashing.
 - `is_tikv_pushable`, `TiKvPushdownPolicy`, `PushdownGuard`: TiKV pushdown semantics determination, memoized over common subexpressions in `ExprIr` with `O(V + E)` complexity.

@@ -44,11 +44,12 @@ pub use key::{
 pub use owner::UsageOwner;
 pub use progress::{SETTLE_GRACE_MS, settleable_hour_from_ms};
 pub use query::UsageFilter;
-pub use rollup::{DEFAULT_ACTIVE_SEEN_CAP, UsageRollup, UsageRollupCfg};
+pub use rollup::{DEFAULT_ACTIVE_SEEN_CAP, UsageRollup, UsageRollupCfg, UsageView};
 pub use sink::{
-  DEFAULT_FLUSH_DRAIN_LIMIT, LOCAL_USAGE_FLUSH_THRESHOLD, LOCAL_USAGE_HARD_CAP, LocalUsageBatch,
-  LocalUsageKey, LocalUsageMap, LocalUsageValue, UsageCollector, UsageReceiver, UsageSender,
-  UsageSink, boot_epoch_from, channel, channel_pair, channel_with_id,
+  BILLING_HIGH_WATER_CAP, BILLING_ROTATE_CAP, DEFAULT_FLUSH_DRAIN_LIMIT, FlushDone, FlushJob,
+  LOCAL_USAGE_FLUSH_THRESHOLD, LOCAL_USAGE_HARD_CAP, LocalUsageBatch, LocalUsageKey,
+  LocalUsageMap, LocalUsageValue, UsageBgFlusher, UsageBgSweeper, UsageCollector, UsageReceiver,
+  UsageSender, UsageSink, boot_epoch_from, channel, channel_pair, channel_with_id,
 };
 pub use storage::{
   SYS_USAGE_STORAGE_CHECKPOINT, SYS_USAGE_TABLE_END, Share, StorageBatch, StorageGap,

@@ -4,7 +4,7 @@
 //! storage engine. A compiled expression is a flat [`ExprIr`] over two borrowed
 //! slices, so generated code can place it in `.rodata`, and the same IR feeds
 //! both the zero-allocation [`eval_row`] fast path and the SIMD
-//! [`eval_batch`] columnar path.
+//! [`eval_batch_mask`] / [`eval_batch_project_into`] columnar paths.
 
 mod batch;
 mod cast;
@@ -19,10 +19,7 @@ mod pushdown;
 mod scratch;
 mod text;
 
-pub use batch::{
-  ColumnSink, eval_batch, eval_batch_mask, eval_batch_project, eval_batch_project_into,
-  is_pure_vectorizable,
-};
+pub use batch::{ColumnSink, eval_batch_mask, eval_batch_project_into, is_pure_vectorizable};
 pub use cast::{CastContext, TypeClass, can_cast, type_class};
 pub use effect::EvalEffect;
 pub use error::{Error, Result, TypeMismatchData};

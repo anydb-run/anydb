@@ -139,7 +139,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       scope_id,
     )?;
     let has_above_filter = !root.above_pred_li.is_empty();
-    let runtime_filter = if has_above_filter || root.is_barrier {
+    let runtime_filter = if root.is_barrier {
       None
     } else {
       self.static_in_hint_of(&cop, range_li.len())
@@ -741,7 +741,7 @@ pub use exists::{
   binary_ne_minmax_safe,
 };
 pub(crate) use guard::*;
-pub use helper::conjunct_li;
+pub use helper::{conjunct_li, supports_probe_runtime_filter};
 pub(crate) use helper::*;
 pub(crate) use state::{
   CopTask, LimitSpec, PendingAgg, PendingProject, PendingSort, PendingWindow, RootTask, ScanPick,

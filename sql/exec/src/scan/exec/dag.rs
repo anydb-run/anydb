@@ -1,10 +1,85 @@
 // TiKV coprocessor DAG scan.
 
+use anydb_copr::{column_ref, int_literal};
+use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
+use anydb_tuple::{decode_i64, encode_i64};
+use core::mem::replace;
+use prost::Message as _;
+
 /// One half-open logical key range.
 type KeyPair = (Vec<u8>, Vec<u8>);
 
 /// SSI predicate epoch source of one DAG scan.
 type EpochSource<B> = (Rc<Mutex<SqlTxn<B>>>, i64, Option<anydb_base::ScopeId>);
+
+/// Wire comparison domain shared by probe-side runtime filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeFilterFamily {
+  /// Signed 8/16/32/64-bit integer.
+  SignedInt,
+  /// Unsigned 8/16/32/64-bit integer or `oid`.
+  UnsignedInt,
+  /// Calendar date encoded via `encode_date_wire`.
+  Date,
+  /// Microseconds since midnight.
+  Time,
+  /// Microseconds since Unix epoch.
+  Timestamp,
+}
+
+/// Maps a SQL type onto its binary-order-preserving runtime filter domain.
+pub(crate) const fn probe_filter_family(ty: SqlType) -> Option<ProbeFilterFamily> {
+  match ty {
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 => {
+      Some(ProbeFilterFamily::SignedInt)
+    }
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 | SqlType::Oid => {
+      Some(ProbeFilterFamily::UnsignedInt)
+    }
+    SqlType::Date => Some(ProbeFilterFamily::Date),
+    SqlType::Time => Some(ProbeFilterFamily::Time),
+    SqlType::Timestamp | SqlType::TimestampTz => Some(ProbeFilterFamily::Timestamp),
+    _ => None,
+  }
+}
+
+/// One typed constant encoded into a probe-side TiKV `Selection` predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeFilterValue {
+  /// Signed 64-bit wire value (integers, `date`, `time`, `timestamp`).
+  Int(i64),
+  /// Unsigned 64-bit wire value (`uint*`, `oid`).
+  Uint(u64),
+}
+
+/// One conjunctive runtime filter predicate pushed to a probe-side DAG.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProbeFilterPred {
+  /// Constant false (`0 = 1`) when the build side has zero non-null keys.
+  AlwaysFalse,
+  /// Single exact equality (`col = value`).
+  Eq {
+    probe_col: usize,
+    sql_ty: SqlType,
+    value: ProbeFilterValue,
+  },
+  /// Inclusive bounds (`col >= min AND col <= max`).
+  Range {
+    probe_col: usize,
+    sql_ty: SqlType,
+    min: ProbeFilterValue,
+    max: ProbeFilterValue,
+  },
+  /// Small exact membership set (`col = v1 OR col = v2 OR ...`).
+  InSet {
+    probe_col: usize,
+    sql_ty: SqlType,
+    value_li: Vec<ProbeFilterValue>,
+  },
+}
+
+/// Maximum total encoded bytes allowed for all pushed probe filter expressions.
+pub(crate) const RUNTIME_FILTER_MAX_BYTE: usize = 4 * 1024;
 
 /// TiKV coprocessor DAG pull.
 ///
@@ -31,6 +106,8 @@ pub struct TiKvDagExec<B: KvClient = TiKvClient> {
   active_batch: Option<CoprBatch>,
   batch_cursor: usize,
   stream: Option<CoprStream<B>>,
+  /// Original DAG root saved before injecting a join runtime filter.
+  rf_saved_root: Option<Box<ExecNode>>,
 }
 
 impl<B: KvClient> TiKvDagExec<B> {
@@ -69,7 +146,14 @@ impl<B: KvClient> TiKvDagExec<B> {
       active_batch: None,
       batch_cursor: 0,
       stream: None,
+      rf_saved_root: None,
     }
+  }
+
+  /// Borrows the current DAG plan, including any injected runtime filter.
+  #[inline]
+  pub fn plan(&self) -> &DagPlan {
+    &self.plan
   }
 
   /// Wire output field descriptors passed to the coprocessor chunk decoder.
@@ -186,13 +270,74 @@ impl<B: KvClient> TiKvDagExec<B> {
     Ok(())
   }
 
-  /// Restarts the DAG stream from the first range.
+  /// Restarts the DAG stream from the first range and drops any injected
+  /// join runtime filter so a re-execution builds fresh predicates.
   pub fn reset(&mut self) {
+    if let Some(saved) = self.rf_saved_root.take() {
+      self.plan.root = *saved;
+    }
     self.range_index = 0;
     self.cursor = self.range_start();
     self.active_batch = None;
     self.batch_cursor = 0;
     self.stream = None;
+  }
+
+  /// Injects bounded join runtime filter predicates into the probe DAG's
+  /// `Selection` above its scan leaf.
+  ///
+  /// Returns `false` when the stream has already started or when the DAG shape
+  /// contains a blocking operator (`Aggregation`, `TopN`, `Limit`) where a
+  /// scan-level filter would alter query semantics.
+  pub(crate) fn inject_runtime_filter(&mut self, pred_li: &[ProbeFilterPred]) -> bool {
+    if pred_li.is_empty()
+      || self.stream.is_some()
+      || self.active_batch.is_some()
+      || self.range_index > 0
+    {
+      return false;
+    }
+    let Some(scan_col_cnt) = scan_col_cnt_of(&self.plan.root) else {
+      return false;
+    };
+    let proj_expr_li = match &self.plan.root {
+      ExecNode::Projection { expr_li, .. } => Some(expr_li.as_slice()),
+      _ => None,
+    };
+    let mut cond_li: Vec<Expr> = Vec::new();
+    let mut used_byte = 0usize;
+    for pred in pred_li {
+      let Some(built_li) =
+        build_probe_filter_expr_li(pred, &self.out_ty, proj_expr_li, scan_col_cnt)
+      else {
+        continue;
+      };
+      let pred_byte: usize = built_li
+        .iter()
+        .map(Expr::encoded_len)
+        .fold(0usize, usize::saturating_add);
+      if used_byte.saturating_add(pred_byte) > RUNTIME_FILTER_MAX_BYTE {
+        continue;
+      }
+      used_byte = used_byte.saturating_add(pred_byte);
+      cond_li.extend(built_li);
+    }
+    if cond_li.is_empty() {
+      return false;
+    }
+    if self.rf_saved_root.is_none() {
+      self.rf_saved_root = Some(Box::new(self.plan.root.clone()));
+    }
+    let dummy = ExecNode::TableScan {
+      table_id: 0,
+      column_li: Vec::new(),
+      desc: false,
+      primary_col_id_li: Vec::new(),
+      range_li: Vec::new(),
+    };
+    let root = replace(&mut self.plan.root, dummy);
+    self.plan.root = attach_selection_above_scan(root, cond_li);
+    true
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
@@ -303,8 +448,203 @@ fn is_sorted_disjoint(range_li: &[KeyPair]) -> bool {
   })
 }
 
-fn plan_has_partial_agg(node: &anydb_kv::ExecNode) -> bool {
-  use anydb_kv::ExecNode;
+fn scan_col_cnt_of(root: &ExecNode) -> Option<usize> {
+  match root {
+    ExecNode::TableScan { column_li, .. } | ExecNode::IndexScan { column_li, .. } => {
+      Some(column_li.len())
+    }
+    ExecNode::Selection { child, .. } => match child.as_ref() {
+      ExecNode::TableScan { column_li, .. } | ExecNode::IndexScan { column_li, .. } => {
+        Some(column_li.len())
+      }
+      _ => None,
+    },
+    ExecNode::Projection { child, .. } => match child.as_ref() {
+      ExecNode::TableScan { column_li, .. } | ExecNode::IndexScan { column_li, .. } => {
+        Some(column_li.len())
+      }
+      ExecNode::Selection { child, .. } => match child.as_ref() {
+        ExecNode::TableScan { column_li, .. } | ExecNode::IndexScan { column_li, .. } => {
+          Some(column_li.len())
+        }
+        _ => None,
+      },
+      _ => None,
+    },
+    ExecNode::Aggregation { .. } | ExecNode::TopN { .. } | ExecNode::Limit { .. } => None,
+  }
+}
+
+fn attach_selection_above_scan(node: ExecNode, cond_li: Vec<Expr>) -> ExecNode {
+  match node {
+    ExecNode::Selection {
+      mut condition_li,
+      child,
+    } => {
+      condition_li.extend(cond_li);
+      ExecNode::Selection {
+        condition_li,
+        child,
+      }
+    }
+    ExecNode::Projection { expr_li, child } => ExecNode::Projection {
+      expr_li,
+      child: Box::new(attach_selection_above_scan(*child, cond_li)),
+    },
+    scan => ExecNode::Selection {
+      condition_li: cond_li,
+      child: Box::new(scan),
+    },
+  }
+}
+
+fn resolve_scan_col(
+  probe_col: usize,
+  sql_ty: SqlType,
+  out_ty: &[SqlType],
+  proj_expr_li: Option<&[Expr]>,
+  scan_col_cnt: usize,
+) -> Option<(u32, SqlType)> {
+  let target_ty = out_ty.get(probe_col).copied()?;
+  if probe_filter_family(target_ty) != probe_filter_family(sql_ty)
+    || probe_filter_family(target_ty).is_none()
+  {
+    return None;
+  }
+  let scan_col = match proj_expr_li {
+    Some(expr_li) => {
+      let expr = expr_li.get(probe_col)?;
+      if expr.tp != ExprType::ColumnRef as i32 {
+        return None;
+      }
+      usize::try_from(decode_i64(&expr.val).ok()?).ok()?
+    }
+    None => probe_col,
+  };
+  if scan_col >= scan_col_cnt {
+    return None;
+  }
+  let slot = u32::try_from(scan_col).ok()?;
+  Some((slot, target_ty))
+}
+
+fn rf_literal_expr(value: ProbeFilterValue, sql_ty: SqlType) -> Expr {
+  match value {
+    ProbeFilterValue::Int(val) => Expr {
+      tp: ExprType::Int64 as i32,
+      val: encode_i64(val).to_vec(),
+      child_li: Vec::new(),
+      sig: 0,
+      field_type: Some(storage_field_type(sql_ty)),
+      rpn_arg_len: 0,
+      has_distinct: false,
+      order_by_li: Vec::new(),
+      agg_func_mode: 0,
+    },
+    ProbeFilterValue::Uint(val) => Expr {
+      tp: ExprType::Uint64 as i32,
+      val: val.to_be_bytes().to_vec(),
+      child_li: Vec::new(),
+      sig: 0,
+      field_type: Some(storage_field_type(SqlType::Uint8)),
+      rpn_arg_len: 0,
+      has_distinct: false,
+      order_by_li: Vec::new(),
+      agg_func_mode: 0,
+    },
+  }
+}
+
+fn rf_scalar_expr(sig: ScalarFuncSig, child_li: Vec<Expr>) -> Expr {
+  Expr {
+    tp: ExprType::ScalarFunc as i32,
+    val: Vec::new(),
+    child_li,
+    sig: sig as i32,
+    field_type: Some(storage_field_type(SqlType::Bool)),
+    rpn_arg_len: 0,
+    has_distinct: false,
+    order_by_li: Vec::new(),
+    agg_func_mode: 0,
+  }
+}
+
+fn build_balanced_or(col: &Expr, sql_ty: SqlType, value_li: &[ProbeFilterValue]) -> Option<Expr> {
+  match value_li {
+    [] => None,
+    [single] => Some(rf_scalar_expr(
+      ScalarFuncSig::Eqint,
+      vec![col.clone(), rf_literal_expr(*single, sql_ty)],
+    )),
+    slice => {
+      let mid = slice.len() / 2;
+      let left = build_balanced_or(col, sql_ty, &slice[..mid])?;
+      let right = build_balanced_or(col, sql_ty, &slice[mid..])?;
+      Some(rf_scalar_expr(ScalarFuncSig::LogicalOr, vec![left, right]))
+    }
+  }
+}
+
+fn build_probe_filter_expr_li(
+  pred: &ProbeFilterPred,
+  out_ty: &[SqlType],
+  proj_expr_li: Option<&[Expr]>,
+  scan_col_cnt: usize,
+) -> Option<Vec<Expr>> {
+  match pred {
+    ProbeFilterPred::AlwaysFalse => Some(vec![rf_scalar_expr(
+      ScalarFuncSig::Eqint,
+      vec![int_literal(0), int_literal(1)],
+    )]),
+    ProbeFilterPred::Eq {
+      probe_col,
+      sql_ty,
+      value,
+    } => {
+      let (slot, target_ty) =
+        resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
+      Some(vec![rf_scalar_expr(
+        ScalarFuncSig::Eqint,
+        vec![
+          column_ref(slot, target_ty),
+          rf_literal_expr(*value, target_ty),
+        ],
+      )])
+    }
+    ProbeFilterPred::Range {
+      probe_col,
+      sql_ty,
+      min,
+      max,
+    } => {
+      let (slot, target_ty) =
+        resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
+      let col = column_ref(slot, target_ty);
+      Some(vec![
+        rf_scalar_expr(
+          ScalarFuncSig::Geint,
+          vec![col.clone(), rf_literal_expr(*min, target_ty)],
+        ),
+        rf_scalar_expr(
+          ScalarFuncSig::Leint,
+          vec![col, rf_literal_expr(*max, target_ty)],
+        ),
+      ])
+    }
+    ProbeFilterPred::InSet {
+      probe_col,
+      sql_ty,
+      value_li,
+    } => {
+      let (slot, target_ty) =
+        resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
+      let col = column_ref(slot, target_ty);
+      Some(vec![build_balanced_or(&col, target_ty, value_li)?])
+    }
+  }
+}
+
+fn plan_has_partial_agg(node: &ExecNode) -> bool {
   match node {
     ExecNode::Aggregation { .. } => true,
     ExecNode::Selection { child, .. }
