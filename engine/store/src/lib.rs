@@ -26,16 +26,17 @@ pub use datum::{
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{
-  SSI_PREFIX_SEP, decode_epoch, index_scope_range, row_prefix, row_scope_range, ssi_range_bounds,
-  ssi_scope_prefix, ssi_scope_range, ssi_table_range, ssi_write_key,
+  SSI_PREFIX_SEP, SsiInterval, decode_epoch, index_scope_range, row_prefix, row_scope_range,
+  ssi_full_table_interval_li, ssi_range_bounds, ssi_range_interval_li, ssi_scope_prefix,
+  ssi_scope_range, ssi_table_range, ssi_write_key,
 };
 pub use store::TableStore;
 pub use txn::{
   SqlTxn,
   types::{
     DEFAULT_TXN_TIMEOUT, IsolationLevel, LocalKeyState, MutationOverlay, Notice, OverlayEntry,
-    ReadShape, RollbackReport, Savepoint, SqlTxnCfg, TxnDdlPolicy, TxnOutcome, TxnStateTag,
-    TxnUsageBuf, UsageDelta, UsageHolder, UsageObject,
+    ReadShape, RollbackReport, Savepoint, ScanScope, SqlTxnCfg, TxnDdlPolicy, TxnOutcome,
+    TxnStateTag, TxnUsageBuf, UsageDelta, UsageHolder, UsageObject,
   },
 };
 pub use usage::{

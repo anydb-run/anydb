@@ -21,13 +21,6 @@ pub(crate) fn group_expr_li(plan: &PlanRef<'_>, agg: &AggregateNode) -> Vec<Expr
     .map_or_else(Vec::new, <[ExprId]>::to_vec)
 }
 
-pub(crate) fn needs_local_limit(state: &WalkState) -> bool {
-  state.limit.is_some()
-    || state.limit_non_const
-    || state.offset_non_const
-    || state.offset.unwrap_or(0) > 0
-}
-
 /// Null placement a forward or reverse primary-key scan produces.
 pub(crate) const fn natural_scan_null(dir: SortDir) -> NullOrder {
   match dir {
@@ -118,12 +111,11 @@ pub(crate) fn dialect_pushdown_safe<D: SqlDialect>(
   safe
 }
 
-/// Number of columns emitted when no projection sits above the scan.
-pub(crate) fn out_col_cnt(state: &WalkState) -> usize {
-  if state.out_ty_li.is_empty() {
-    state.scan_col_cnt as usize
+pub(crate) fn out_col_cnt_of(out_ty_li: &[SqlType], scan_col_cnt: u32) -> usize {
+  if out_ty_li.is_empty() {
+    scan_col_cnt as usize
   } else {
-    state.out_ty_li.len()
+    out_ty_li.len()
   }
 }
 
@@ -239,12 +231,12 @@ pub(crate) fn primary_col_id_li(plan: &PlanRef<'_>, scan: &ScanNode) -> Vec<ColI
 pub(crate) fn table_sort_ok<D: SqlDialect>(
   plan: &PlanRef<'_>,
   scan: &ScanNode,
-  state: &WalkState,
+  sort_key_li: &[SortKey],
 ) -> (bool, bool) {
-  if state.sort_key_li.len() != 1 {
+  if sort_key_li.len() != 1 {
     return (false, false);
   }
-  let key = state.sort_key_li[0];
+  let key = sort_key_li[0];
   // The physical scan yields a fixed null placement; a differing requested
   // placement needs the local sort.
   let resolved = resolve_null_order::<D>(key.dir, key.null_order);

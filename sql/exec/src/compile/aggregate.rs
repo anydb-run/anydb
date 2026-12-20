@@ -518,37 +518,97 @@ type PartialGroupMatch = (Vec<usize>, Option<usize>);
 type ResolvedGroupLayout = (Vec<usize>, Option<usize>, Option<Vec<ExprId>>);
 
 /// Matches `resolved_group_li` and optional `distinct_arg` against the wire
-/// layout, falling back to functional-dependency reduction when derived keys
-/// were omitted from the pushed `PartialAgg`.
+/// layout, reading the exact pushed grouping expressions directly from
+/// [`PartialAggLayout::group_expr_li`] when populated.
 fn resolve_partial_group_layout(
   plan: &PlanRef<'_>,
   resolved_group_li: &[ExprId],
   distinct_arg: Option<ExprId>,
   layout: &PartialAggLayout,
 ) -> Result<ResolvedGroupLayout> {
+  if !layout.group_expr_li.is_empty() {
+    let pushed_expr_li = &layout.group_expr_li;
+    if pushed_expr_li.len() != layout.group_col_li.len() {
+      return Err(Error::Invalid(
+        "partial aggregate group expression mapping does not match column positions",
+      ));
+    }
+    let direct_match = match distinct_arg {
+      None => {
+        resolved_group_li.len() == pushed_expr_li.len()
+          && resolved_group_li
+            .iter()
+            .zip(pushed_expr_li)
+            .all(|(&a, &b)| expr_eq_plan(plan, a, b))
+      }
+      Some(distinct_expr) => {
+        let already_in_group = resolved_group_li
+          .iter()
+          .any(|&expr| expr_eq_plan(plan, expr, distinct_expr));
+        if already_in_group {
+          resolved_group_li.len() == pushed_expr_li.len()
+            && resolved_group_li
+              .iter()
+              .zip(pushed_expr_li)
+              .all(|(&a, &b)| expr_eq_plan(plan, a, b))
+        } else {
+          resolved_group_li.len().saturating_add(1) == pushed_expr_li.len()
+            && resolved_group_li
+              .iter()
+              .zip(&pushed_expr_li[..resolved_group_li.len()])
+              .all(|(&a, &b)| expr_eq_plan(plan, a, b))
+            && expr_eq_plan(plan, pushed_expr_li[resolved_group_li.len()], distinct_expr)
+        }
+      }
+    };
+    if direct_match
+      && let Some((group_col_li, distinct_col)) =
+        match_group_layout(plan, resolved_group_li, distinct_arg, &layout.group_col_li)
+    {
+      return Ok((group_col_li, distinct_col, None));
+    }
+    let pushed_li: Vec<ExprId> = match distinct_arg {
+      Some(distinct_expr)
+        if !pushed_expr_li.is_empty()
+          && expr_eq_plan(plan, pushed_expr_li[pushed_expr_li.len() - 1], distinct_expr)
+          && !resolved_group_li
+            .iter()
+            .any(|&expr| expr_eq_plan(plan, expr, distinct_expr)) =>
+      {
+        pushed_expr_li[..pushed_expr_li.len() - 1].to_vec()
+      }
+      _ => pushed_expr_li.clone(),
+    };
+    let Some((group_col_li, distinct_col)) =
+      match_group_layout(plan, &pushed_li, distinct_arg, &layout.group_col_li)
+    else {
+      return Err(Error::Invalid(if distinct_arg.is_some() {
+        "partial aggregate distinct group layout does not match the plan"
+      } else {
+        "partial aggregate group layout does not match the plan"
+      }));
+    };
+    if !pushed_li
+      .iter()
+      .zip(&group_col_li)
+      .all(|(&expr, &slot)| layout.out_ty.get(slot).copied() == Some(plan.expr_ty(expr).sql_type))
+    {
+      return Err(Error::Invalid(
+        "partial aggregate reduced group column type mismatch",
+      ));
+    }
+    return Ok((group_col_li, distinct_col, Some(pushed_li)));
+  }
   if let Some((group_col_li, distinct_col)) =
     match_group_layout(plan, resolved_group_li, distinct_arg, &layout.group_col_li)
   {
     return Ok((group_col_li, distinct_col, None));
   }
-  let pushed_li = reconstruct_pushed_group_li(plan, resolved_group_li)?;
-  let Some((group_col_li, distinct_col)) =
-    match_group_layout(plan, &pushed_li, distinct_arg, &layout.group_col_li)
-  else {
-    return Err(Error::Invalid(if distinct_arg.is_some() {
-      "partial aggregate distinct group layout does not match the plan"
-    } else {
-      "partial aggregate group layout does not match the plan"
-    }));
-  };
-  if !pushed_li
-    .iter()
-    .zip(&group_col_li)
-    .all(|(&expr, &slot)| layout.out_ty.get(slot).copied() == Some(plan.expr_ty(expr).sql_type))
-  {
-    return Err(Error::Invalid("partial aggregate reduced group column type mismatch"));
-  }
-  Ok((group_col_li, distinct_col, Some(pushed_li)))
+  Err(Error::Invalid(if distinct_arg.is_some() {
+    "partial aggregate distinct group layout does not match the plan"
+  } else {
+    "partial aggregate group layout does not match the plan"
+  }))
 }
 
 fn match_group_layout(
@@ -565,39 +625,6 @@ fn match_group_layout(
   }
   (group_li.len().saturating_add(1) == wire_li.len())
     .then(|| (wire_li[..group_li.len()].to_vec(), Some(wire_li[group_li.len()])))
-}
-
-/// Reconstructs the exact deduplicated `pushed_group_li` produced by the
-/// splitter's functional-dependency reduction rule.
-fn reconstruct_pushed_group_li(
-  plan: &PlanRef<'_>,
-  resolved_group_li: &[ExprId],
-) -> Result<Vec<ExprId>> {
-  let mut base_col_set = HashSet::default();
-  for &expr in resolved_group_li {
-    if let Some(ExprNode::Column(col)) = plan.expr.node(expr) {
-      base_col_set.insert(*col);
-    }
-  }
-  if base_col_set.is_empty() {
-    return Err(Error::Invalid(
-      "partial aggregate group layout does not match the plan",
-    ));
-  }
-  let mut pushed_li = Vec::with_capacity(base_col_set.len());
-  let mut seen_col_set = HashSet::default();
-  for &expr in resolved_group_li {
-    if let Some(ExprNode::Column(col)) = plan.expr.node(expr) {
-      if seen_col_set.insert(*col) {
-        pushed_li.push(expr);
-      }
-    } else if !is_func_dep_on_cols_plan(plan, expr, &base_col_set)
-      && !pushed_li.iter().any(|&kept| expr_eq_plan(plan, kept, expr))
-    {
-      pushed_li.push(expr);
-    }
-  }
-  Ok(pushed_li)
 }
 
 /// Resolves an expression over a direct `Project`'s output slots into raw scan slots.
@@ -636,50 +663,6 @@ fn expr_identity_on_project_exec(
     push_child_expr_li(plan, node, &mut stack);
   }
   true
-}
-
-fn is_func_dep_on_cols_plan(
-  plan: &PlanRef<'_>,
-  root: ExprId,
-  base_col_set: &HashSet<u32>,
-) -> bool {
-  let mut stack = vec![root];
-  let mut saw_col = false;
-  while let Some(id) = stack.pop() {
-    if plan.is_set_returning(id) {
-      return false;
-    }
-    let Some(node) = plan.expr.node(id) else {
-      return false;
-    };
-    match node {
-      ExprNode::Column(slot) => {
-        if !base_col_set.contains(slot) {
-          return false;
-        }
-        saw_col = true;
-      }
-      ExprNode::Param(slot)
-        if !matches!(
-          plan.slot_li.get(*slot as usize),
-          Some(Slot::Literal(_) | Slot::Param(_))
-        ) =>
-      {
-        return false;
-      }
-      ExprNode::FuncCall { id: func_id, .. }
-        if func_id.is_volatile()
-          || *func_id == FuncId::ExtFunc
-          || matches!(func_id, FuncId::SqlUdf(_)) =>
-      {
-        return false;
-      }
-      ExprNode::SqlUdf(_) => return false,
-      _ => {}
-    }
-    push_child_expr_li(plan, node, &mut stack);
-  }
-  saw_col
 }
 
 /// Rewrites every reachable `ExprNode::Column(scan_slot)` in `plan` to its

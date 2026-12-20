@@ -11,7 +11,7 @@ use anydb_kv::{
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
-  IsolationLevel, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds, ssi_scope_range,
+  IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds, ssi_scope_range,
   ssi_write_key,
 };
 use anydb_tuple::{KeyDatum, encode_key, encode_scope_datum};
@@ -471,13 +471,28 @@ fn second_direct_scan_on_uint_tag_mode_b_table_still_tracks_unscoped_epoch() -> 
     second_begin.extend_from_slice(&encode_scope_datum(88));
     let second_end = strinc(&second_begin).ok_or("missing second upper bound")?;
 
-    // First scan uses a `0x04`-prefixed Mode B handle range; second scan uses
-    // another disjoint `0x04`-prefixed range inside the same transaction.
+    // First scan uses an explicit Mode B table scope over a `0x04`-prefixed
+    // handle range; second scan uses another disjoint `0x04`-prefixed range
+    // inside the same transaction. Direct unscoped `scan` is rejected before
+    // any storage read.
+    let mode_b = ScanScope::Table {
+      phys_table_id: 1024,
+      scope_id: None,
+    };
     let mut reader = begin(&cluster, cfg.clone()).await?;
-    assert!(reader.scan(&first_begin, &first_end, 16).await?.is_empty());
+    assert!(reader.scan(&first_begin, &first_end, 16).await.is_err());
+    reader.rollback().await?;
+
+    let mut reader = begin(&cluster, cfg.clone()).await?;
     assert!(
       reader
-        .scan(&second_begin, &second_end, 16)
+        .scan_in_scope(mode_b, (&first_begin, &first_end), 16, false)
+        .await?
+        .is_empty()
+    );
+    assert!(
+      reader
+        .scan_in_scope(mode_b, (&second_begin, &second_end), 16, false)
         .await?
         .is_empty()
     );

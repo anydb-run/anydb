@@ -390,6 +390,7 @@ pub fn compile_dag_plan<D: SqlDialect>(
           out_ty: out_ty.clone(),
           agg_state_li,
           group_col_li,
+          group_expr_li: group_by_li.clone(),
           streamed: *streamed,
         });
         out_ty

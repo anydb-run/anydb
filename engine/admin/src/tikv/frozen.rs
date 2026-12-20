@@ -1,14 +1,14 @@
 //! Frozen management account markers on TiKV.
 
+use core::cell::Cell;
+
 use anydb_base::{OrgId, TimeoutBudget};
 use anydb_kv::KvClient;
 
 use super::TiKvAdminPlane;
 use crate::{
   error::{Error, Result},
-  key::{
-    frozen_key, frozen_org_prefix, frozen_prefix, parse_frozen_key, scan_range_from,
-  },
+  key::{frozen_key, frozen_org_prefix, frozen_prefix, parse_frozen_key, scan_range_from},
   model::{AccountFrozen, AdminIdentity, Page},
   spi::FrozenAdminSpi,
 };
@@ -18,6 +18,11 @@ const FROZEN_MARKER: &[u8] = &[1];
 /// Longest accepted management login identifier.
 const MAX_LOGIN_LEN: usize = 512;
 
+thread_local! {
+  /// Monotonic per-core generation bumped whenever a frozen account marker changes locally.
+  static FROZEN_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
 fn check_login(login: &str) -> Result<()> {
   if login.is_empty() || login.len() > MAX_LOGIN_LEN {
     return Err(Error::InvalidInput("invalid login identifier"));
@@ -26,6 +31,18 @@ fn check_login(login: &str) -> Result<()> {
 }
 
 impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
+  /// Current per-core invalidation generation for frozen account markers.
+  #[inline]
+  pub fn frozen_gen() -> u64 {
+    FROZEN_GEN.with(Cell::get)
+  }
+
+  /// Advances the per-core frozen-marker generation so cached login probes revalidate.
+  #[inline]
+  pub fn invalidate_frozen_local() {
+    FROZEN_GEN.with(|cell| cell.set(cell.get().saturating_add(1)));
+  }
+
   /// Whether `login` is frozen inside `org_id`.
   ///
   /// The login authentication path calls this before completing a handshake,
@@ -71,6 +88,7 @@ impl<B: KvClient + Clone + 'static> FrozenAdminSpi for TiKvAdminPlane<B> {
     }
     txn.put(&key, FROZEN_MARKER)?;
     txn.commit().await?;
+    Self::invalidate_frozen_local();
     Ok(true)
   }
 
@@ -94,6 +112,7 @@ impl<B: KvClient + Clone + 'static> FrozenAdminSpi for TiKvAdminPlane<B> {
     }
     txn.delete(&key)?;
     txn.commit().await?;
+    Self::invalidate_frozen_local();
     Ok(true)
   }
 

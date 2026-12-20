@@ -1,14 +1,12 @@
-//! Post-order plan walk: merges child state before deciding pushdown.
+//! Single-pass post-order plan walk implementing the `CopTask`/`RootTask`
+//! `attach2Task` model.
 //!
-//! The walk keeps an explicit frame stack instead of native recursion, so a
-//! deeply nested plan cannot overflow the thread stack. Every operator still
-//! merges its children before deciding whether a filter sits above a
-//! shape-changing operator, and a recursive CTE back-edge keeps the plan
-//! local exactly as the recursive form did.
+//! Uses an explicit frame stack instead of native recursion so deeply nested
+//! plans cannot overflow the thread stack.
 
 use super::*;
 
-/// Number of child states `node` merges before its own decision.
+/// Number of child tasks `node` attaches to before its own decision.
 const fn child_cnt_of(node: &PlanNode) -> u8 {
   match node {
     PlanNode::Join(_) => 2,
@@ -39,10 +37,7 @@ const fn child_cnt_of(node: &PlanNode) -> u8 {
   }
 }
 
-/// Child of `node` still to walk after `done` children have merged.
-///
-/// Callers only ask while a frame has unfinished children, so the fallback
-/// arm only covers childless nodes and an out-of-range plan child.
+/// Child of `node` still to visit after `done` children have been attached.
 fn next_child_of(node: &PlanNode, done: u8) -> Option<PlanId> {
   match (node, done) {
     (PlanNode::Join(join), 0) => Some(join.left),
@@ -70,362 +65,80 @@ fn merge_scope(left: Option<ScopeId>, right: Option<ScopeId>) -> Option<ScopeId>
   }
 }
 
-impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
-  /// Post-order walk: every operator merges its children before deciding
-  /// whether a filter sits above a shape-changing operator.
-  pub(crate) fn walk(
-    &self,
-    id: PlanId,
-    active: &mut [bool],
-    scalar_agg: Option<PlanId>,
-  ) -> Result<WalkState> {
-    let mut stack: Vec<(PlanId, u8)> = Vec::new();
-    if self.enter(id, active)? {
-      // A walk never starts inside its own subtree; treat a hot entry as a
-      // barrier the same way the recursive form did.
-      return Ok(WalkState {
-        barrier: true,
-        ..WalkState::default()
-      });
-    }
-    stack.push((id, 0));
-    let mut value_li: Vec<WalkState> = Vec::new();
-    while let Some(&(frame_id, done)) = stack.last() {
-      let Some(node) = self.plan.node(frame_id) else {
-        return Err(Error::InvalidPlan("plan node is missing"));
-      };
-      let child_cnt = child_cnt_of(node);
-      if done >= child_cnt {
-        stack.pop();
-        active[frame_id.index()] = false;
-        let state = self.merge_node(frame_id, node, &mut value_li, scalar_agg)?;
-        value_li.push(state);
-        continue;
-      }
-      let Some(child) = next_child_of(node, done) else {
-        return Err(Error::InvalidPlan("plan child is missing"));
-      };
-      if let Some(top) = stack.last_mut() {
-        top.1 = done.saturating_add(1);
-      }
-      if self.enter(child, active)? {
-        // Recursive CTE back-edge: stop descending and keep the plan local.
-        value_li.push(WalkState {
-          barrier: true,
-          ..WalkState::default()
-        });
-      } else {
-        stack.push((child, 0));
-      }
-    }
-    value_li
-      .pop()
-      .ok_or(Error::InvalidPlan("plan node is missing"))
+/// Updates `spec` with one `Limit` operator, marking nested or `WITH TIES`
+/// bounds non-constant so row counts stay on the coordinator.
+fn apply_limit(
+  plan: &PlanRef<'_>,
+  spec: &mut LimitSpec,
+  limit: Option<ExprId>,
+  offset: Option<ExprId>,
+  has_ties: bool,
+) {
+  if has_ties || !spec.is_empty() {
+    *spec = LimitSpec {
+      limit: None,
+      offset: None,
+      non_const: true,
+    };
+    return;
   }
-
-  /// Guards one child before descending, mirroring the recursive entry check.
-  ///
-  /// Returns `true` when the node is already on the walk stack, so its
-  /// subtree must resolve to a barrier; marks the node active otherwise.
-  fn enter(&self, id: PlanId, active: &mut [bool]) -> Result<bool> {
-    let index = id.index();
-    if index >= self.plan.node_li.len() {
-      return Err(Error::InvalidPlan("plan node is missing"));
+  if let Some(limit) = limit {
+    match literal_u64(plan, limit) {
+      Some(value) => spec.limit = Some(value),
+      None => spec.non_const = true,
     }
-    if active[index] {
-      return Ok(true);
-    }
-    active[index] = true;
-    Ok(false)
   }
-
-  /// Combines the finished child states of `id` with its own shape.
-  fn merge_node(
-    &self,
-    id: PlanId,
-    node: &PlanNode,
-    value_li: &mut Vec<WalkState>,
-    scalar_agg: Option<PlanId>,
-  ) -> Result<WalkState> {
-    match node {
-      PlanNode::Scan(scan) => {
-        let is_index_merge = self.plan.index_merge_of(id).is_some();
-        // `TABLESAMPLE` must keep the base scan local: row or region selection
-        // happens before any predicate or projection pushed into TiKV.
-        let is_sample = self.plan.sample_of(id).is_some();
-        let mut state = WalkState {
-          key_slot: scan.key_slot,
-          scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
-          scan: ScanPick::Base(scan.clone()),
-          scan_id: Some(id),
-          scope_id: scan.scope_id,
-          tier_policy: Some(scan.tier_policy),
-          barrier: is_index_merge || is_sample,
-          ..WalkState::default()
-        };
-        let rls = self.plan.is_rls_scan(id);
-        if let Some(filter) = scan.filter {
-          state.filter_li.push(filter);
-          if rls {
-            state.rls = true;
-            state.rls_filter_li.push(filter);
-          }
-        }
-        Ok(state)
-      }
-      PlanNode::IndexScan(scan) => {
-        let mut state = WalkState {
-          key_slot: scan.key_slot,
-          scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
-          scan: ScanPick::Index(scan.clone()),
-          scan_id: Some(id),
-          scope_id: scan.scope_id,
-          tier_policy: Some(scan.tier_policy),
-          ..WalkState::default()
-        };
-        let rls = self.plan.is_rls_scan(id);
-        if let Some(filter) = scan.filter {
-          state.filter_li.push(filter);
-          if rls {
-            state.rls = true;
-            state.rls_filter_li.push(filter);
-          }
-        }
-        Ok(state)
-      }
-      PlanNode::Filter { pred, .. } => {
-        let mut state = pop_one(value_li)?;
-        if state.shape_changed || state.barrier {
-          state.filter_above = true;
-          state.above_filter_cnt = state.above_filter_cnt.saturating_add(1);
-          if state.agg.is_some()
-            && state.window.is_none()
-            && !state.distinct
-            && !state.has_join
-            && state.limit.is_none()
-            && state.offset.is_none()
-            && !state.limit_non_const
-            && !state.offset_non_const
-            && !state.barrier
-          {
-            state.having_filter_cnt = state.having_filter_cnt.saturating_add(1);
-          }
-          state.above_pred_li.push(*pred);
-        } else {
-          if state.sort_cnt > 0 {
-            state.filter_above_sort = true;
-          }
-          state.filter_li.push(*pred);
-        }
-        Ok(state)
-      }
-      PlanNode::Project { item_li, .. } => {
-        let mut state = pop_one(value_li)?;
-        state.project_depth = state.project_depth.saturating_add(1);
-        // Only a projection reading scan columns directly may be pushed into
-        // TiKV. An outer projection over an inner one addresses the inner
-        // output slots, which must not be mistaken for scan slots.
-        state.project_direct = !state.shape_changed;
-        state.project_cnt = if state.project_direct {
-          item_li.end.saturating_sub(item_li.start)
-        } else {
-          0
-        };
-        state.project_item_li.clear();
-        // The outermost projection defines the result schema; a later
-        // post-order visit overwrites an inner projection's metadata.
-        state.out_ty_li.clear();
-        for index in item_li.start..item_li.end {
-          if let Some(item) = self.plan.project_item_li.get(index as usize) {
-            state.project_item_li.push(item.expr);
-            state.out_ty_li.push(self.plan.expr_ty(item.expr).sql_type);
-          }
-        }
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Aggregate(agg) => {
-        let mut state = pop_one(value_li)?;
-        let has_distinct_agg = (agg.agg_li.start..agg.agg_li.end).any(|index| {
-          self
-            .plan
-            .agg_ref_li
-            .get(index as usize)
-            .and_then(|&agg_ref| self.plan.agg_item_li.get(agg_ref as usize))
-            .is_some_and(|item| item.distinct)
-        });
-        let corr_pushdown = (scalar_agg == Some(id)
-          && !has_distinct_agg
-          && !state.shape_changed
-          && !state.rls
-          && state.scan.base().is_some())
-        .then(|| corr_agg_pushdown(&self.plan, agg, state.scan_id))
-        .flatten();
-        let project_under_agg = state.project_depth == 1
-          && state.project_direct
-          && state.agg.is_none()
-          && state.window.is_none()
-          && !state.distinct
-          && !state.filter_above
-          && !state.has_join
-          && state.sort_cnt == 0
-          && state.limit.is_none()
-          && state.offset.is_none()
-          && !state.limit_non_const
-          && !state.offset_non_const;
-        state.agg_direct = !state.shape_changed;
-        state.agg_project_item_li = project_under_agg.then(|| state.project_item_li.clone());
-        state.agg = Some(agg.as_ref().clone());
-        if let Some(pushdown) = corr_pushdown {
-          state.filter_li = pushdown.filter_li;
-          state.corr_group_li = Some(pushdown.group_by_li);
-        }
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Window(window) => {
-        let mut state = pop_one(value_li)?;
-        state.window_k = window_limit(&self.plan, window, &state.filter_li);
-        state.window_input_project_depth = state.project_depth;
-        state.window = Some(window.clone());
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Sort { input, key_li } => {
-        let mut state = pop_one(value_li)?;
-        // The new sort sits above every filter already merged, so only later
-        // filters can block a top-N.
-        state.filter_above_sort = false;
-        let direct_project =
-          matches!(self.plan.node(*input), Some(PlanNode::Project { .. }));
-        let project_adjacent = state.project_depth == 1 && direct_project && state.project_direct;
-        let mut raw_key_li = Vec::new();
-        let mut resolved_key_li = Vec::new();
-        let mut all_ok = true;
-        for index in key_li.start..key_li.end {
-          if let Some(key) = self.plan.sort_key_li.get(index as usize) {
-            let mut key = *key;
-            raw_key_li.push(key);
-            if state.project_depth == 0 {
-              resolved_key_li.push(key);
-              continue;
-            }
-            let Some(item_expr) = (if project_adjacent {
-              resolve_project_column(&self.plan, *input, key.expr)
-            } else {
-              None
-            }) else {
-              all_ok = false;
-              continue;
-            };
-            // A direct adjacent projection already evaluates its item
-            // expressions over raw scan slots, so TiKV's top-N can sort by
-            // the projected vector metric or scalar expression directly.
-            key.expr = item_expr;
-            resolved_key_li.push(key);
-          }
-        }
-        state.sort_key_li =
-          if state.project_depth == 0 || all_ok { resolved_key_li } else { raw_key_li };
-        state.sort_slots_resolved = state.project_depth == 0 || all_ok;
-        state.sort_cnt = state.sort_key_li.len() as u32;
-        Ok(state)
-      }
-      PlanNode::Limit {
-        limit,
-        offset,
-        ties,
-        ..
-      } => {
-        let mut state = pop_one(value_li)?;
-        if ties.is_some()
-          || state.limit.is_some()
-          || state.offset.is_some()
-          || state.offset_non_const
-          || state.limit_non_const
-        {
-          // Nested `Limit` nodes cannot merge into one pushed bound, so the
-          // row count stays local. Scans, selections and partial aggregates
-          // below the limit still keep their pushdown.
-          state.limit = None;
-          state.offset = None;
-          state.limit_non_const = true;
-          state.offset_non_const = true;
-        } else {
-          if let Some(limit) = limit {
-            match literal_u64(&self.plan, *limit) {
-              Some(value) => state.limit = Some(value),
-              None => state.limit_non_const = true,
-            }
-          }
-          match offset {
-            Some(offset) => match literal_u64(&self.plan, *offset) {
-              Some(value) => state.offset = Some(value),
-              None => state.offset_non_const = true,
-            },
-            None => state.offset = Some(0),
-          }
-        }
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Distinct { .. } => {
-        let mut state = pop_one(value_li)?;
-        state.distinct = true;
-        state.shape_changed = true;
-        Ok(state)
-      }
-      PlanNode::Lateral { .. } => {
-        let mut state = pop_one(value_li)?;
-        // A hierarchy or sequence carrier computes a row shape the coprocessor
-        // cannot reproduce: `LEVEL`, `PRIOR` and `NEXTVAL` must stay on the
-        // host. Treat the carrier as a barrier so no predicate or projection
-        // above it is pushed into the scan below.
-        if self.plan.hierarchy_of(id).is_some() || self.plan.sequence_of(id).is_some() {
-          state.shape_changed = true;
-          state.barrier = true;
-        }
-        Ok(state)
-      }
-      PlanNode::CteRef(_) => pop_one(value_li),
-      PlanNode::Join(_) => {
-        let right = pop_one(value_li)?;
-        let left = pop_one(value_li)?;
-        Ok(WalkState {
-          has_join: true,
-          barrier: true,
-          scope_id: merge_scope(left.scope_id, right.scope_id),
-          tier_policy: left.tier_policy.or(right.tier_policy),
-          ..WalkState::default()
-        })
-      }
-      PlanNode::SetOp { .. }
-      | PlanNode::Values(_)
-      | PlanNode::TableFunc(_)
-      | PlanNode::ViewScan(_)
-      | PlanNode::SysViewScan(_)
-      | PlanNode::Insert(_)
-      | PlanNode::Update(_)
-      | PlanNode::Delete(_)
-      | PlanNode::Merge(_)
-      | PlanNode::Copy(_)
-      | PlanNode::Ddl(_)
-      | PlanNode::Explain(_) => Ok(WalkState {
-        unsupported: true,
-        barrier: true,
-        ..WalkState::default()
-      }),
-      PlanNode::SingleRow => Ok(WalkState {
-        unsupported: true,
-        ..WalkState::default()
-      }),
-    }
+  match offset {
+    Some(offset) => match literal_u64(plan, offset) {
+      Some(value) => spec.offset = Some(value),
+      None => spec.non_const = true,
+    },
+    None => spec.offset = Some(0),
   }
 }
 
-/// Pops the single merged input of a unary operator.
-fn pop_one(value_li: &mut Vec<WalkState>) -> Result<WalkState> {
-  value_li
+/// Promotes a [`CopTask`] into a [`RootTask`] when an operator crosses a
+/// coordinator boundary.
+fn promote_to_root(cop: CopTask) -> Box<RootTask> {
+  let scan_id = Some(cop.scan_id);
+  let scan_col_cnt = cop.scan_col_cnt;
+  let scope_id = cop.scope_id;
+  let tier_policy = cop.tier_policy;
+  let out_ty_li = cop.out_ty_li.clone();
+  Box::new(RootTask {
+    cop: Some(cop),
+    scan_id,
+    scan_col_cnt,
+    scope_id,
+    tier_policy,
+    out_ty_li,
+    ..RootTask::default()
+  })
+}
+
+/// Converts a [`CopTask`] into a barrier [`RootTask`] that keeps every scan
+/// operator local on the coordinator.
+fn barrier_from_cop(cop: CopTask) -> Box<RootTask> {
+  Box::new(RootTask {
+    scan: cop.scan,
+    scan_id: Some(cop.scan_id),
+    scan_col_cnt: cop.scan_col_cnt,
+    scope_id: cop.scope_id,
+    tier_policy: cop.tier_policy,
+    scan_filter_li: cop.filter_li,
+    rls_filter_li: cop.rls_filter_li,
+    limit: cop.limit,
+    local_sort: cop.sort.is_some(),
+    project_depth: cop.project.as_ref().map_or(0, |proj| proj.depth),
+    out_ty_li: cop.out_ty_li,
+    is_barrier: true,
+    ..RootTask::default()
+  })
+}
+
+/// Pops the single child task of a unary operator.
+fn pop_one(task_li: &mut Vec<Task>) -> Result<Task> {
+  task_li
     .pop()
     .ok_or(Error::InvalidPlan("plan child is missing"))
 }
@@ -443,4 +156,445 @@ fn resolve_project_column(plan: &PlanRef<'_>, input: PlanId, expr: ExprId) -> Op
     return None;
   }
   plan.project_item_li.get(index as usize).map(|item| item.expr)
+}
+
+impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
+  /// Single-pass post-order walk producing the final [`Task`] rooted at `id`.
+  pub(crate) fn walk_task(
+    &self,
+    id: PlanId,
+    active: &mut [bool],
+    scalar_agg: Option<PlanId>,
+  ) -> Result<Task> {
+    if self.enter(id, active)? {
+      return Ok(Task::Root(Box::new(RootTask {
+        is_barrier: true,
+        ..RootTask::default()
+      })));
+    }
+    let mut stack: Vec<(PlanId, u8)> = vec![(id, 0)];
+    let mut task_li: Vec<Task> = Vec::new();
+    while let Some(&(frame_id, done)) = stack.last() {
+      let Some(node) = self.plan.node(frame_id) else {
+        return Err(Error::InvalidPlan("plan node is missing"));
+      };
+      let child_cnt = child_cnt_of(node);
+      if done >= child_cnt {
+        stack.pop();
+        active[frame_id.index()] = false;
+        let task = self.attach_to_task(frame_id, node, &mut task_li, scalar_agg)?;
+        task_li.push(task);
+        continue;
+      }
+      let Some(child) = next_child_of(node, done) else {
+        return Err(Error::InvalidPlan("plan child is missing"));
+      };
+      if let Some(top) = stack.last_mut() {
+        top.1 = done.saturating_add(1);
+      }
+      if self.enter(child, active)? {
+        // Recursive CTE back-edge: keep the cycle on the coordinator.
+        task_li.push(Task::Root(Box::new(RootTask {
+          is_barrier: true,
+          ..RootTask::default()
+        })));
+      } else {
+        stack.push((child, 0));
+      }
+    }
+    task_li
+      .pop()
+      .ok_or(Error::InvalidPlan("plan node is missing"))
+  }
+
+  /// Marks `id` active; returns `true` when already on the walk stack.
+  fn enter(&self, id: PlanId, active: &mut [bool]) -> Result<bool> {
+    let index = id.index();
+    if index >= self.plan.node_li.len() {
+      return Err(Error::InvalidPlan("plan node is missing"));
+    }
+    if active[index] {
+      return Ok(true);
+    }
+    active[index] = true;
+    Ok(false)
+  }
+
+  /// Attaches `node` onto its finished child task(s) (`attach2Task`).
+  pub(crate) fn attach_to_task(
+    &self,
+    id: PlanId,
+    node: &PlanNode,
+    task_li: &mut Vec<Task>,
+    scalar_agg: Option<PlanId>,
+  ) -> Result<Task> {
+    match node {
+      PlanNode::Scan(scan) => Ok(self.attach_scan(id, scan)),
+      PlanNode::IndexScan(scan) => Ok(self.attach_index_scan(id, scan)),
+      PlanNode::Filter { pred, .. } => Ok(self.attach_filter(pop_one(task_li)?, *pred)),
+      PlanNode::Project { item_li, .. } => Ok(self.attach_project(pop_one(task_li)?, item_li)),
+      PlanNode::Aggregate(agg) => Ok(self.attach_aggregate(id, agg, pop_one(task_li)?, scalar_agg)),
+      PlanNode::Window(window) => Ok(self.attach_window(window, pop_one(task_li)?)),
+      PlanNode::Sort { input, key_li } => Ok(self.attach_sort(pop_one(task_li)?, *input, key_li)),
+      PlanNode::Limit {
+        limit,
+        offset,
+        ties,
+        ..
+      } => Ok(self.attach_limit(pop_one(task_li)?, *limit, *offset, ties.is_some())),
+      PlanNode::Distinct { .. } => Ok(self.attach_distinct(pop_one(task_li)?)),
+      PlanNode::Lateral { .. } => Ok(self.attach_lateral(id, pop_one(task_li)?)),
+      PlanNode::CteRef(_) => pop_one(task_li),
+      PlanNode::Join(_) => {
+        let right = pop_one(task_li)?;
+        let left = pop_one(task_li)?;
+        Ok(Task::Root(Box::new(RootTask {
+          has_join: true,
+          is_barrier: true,
+          scope_id: merge_scope(left.scope_id(), right.scope_id()),
+          tier_policy: left.tier_policy().or_else(|| right.tier_policy()),
+          ..RootTask::default()
+        })))
+      }
+      PlanNode::SetOp { .. }
+      | PlanNode::Values(_)
+      | PlanNode::TableFunc(_)
+      | PlanNode::ViewScan(_)
+      | PlanNode::SysViewScan(_)
+      | PlanNode::Insert(_)
+      | PlanNode::Update(_)
+      | PlanNode::Delete(_)
+      | PlanNode::Merge(_)
+      | PlanNode::Copy(_)
+      | PlanNode::Ddl(_)
+      | PlanNode::Explain(_) => Ok(Task::Root(Box::new(RootTask {
+        unsupported: true,
+        is_barrier: true,
+        ..RootTask::default()
+      }))),
+      PlanNode::SingleRow => Ok(Task::Root(Box::new(RootTask {
+        unsupported: true,
+        ..RootTask::default()
+      }))),
+    }
+  }
+
+  fn attach_scan(&self, id: PlanId, scan: &ScanNode) -> Task {
+    let is_barrier = self.plan.index_merge_of(id).is_some() || self.plan.sample_of(id).is_some();
+    let rls = self.plan.is_rls_scan(id);
+    let mut filter_li = Vec::new();
+    let mut rls_filter_li = Vec::new();
+    if let Some(filter) = scan.filter {
+      filter_li.push(filter);
+      if rls {
+        rls_filter_li.push(filter);
+      }
+    }
+    let scan_col_cnt = scan.col_li.end.saturating_sub(scan.col_li.start);
+    if is_barrier {
+      return Task::Root(Box::new(RootTask {
+        scan: ScanPick::Base(Box::new(scan.clone())),
+        scan_id: Some(id),
+        scan_col_cnt,
+        scope_id: scan.scope_id,
+        tier_policy: Some(scan.tier_policy),
+        scan_filter_li: filter_li,
+        rls_filter_li,
+        is_barrier: true,
+        ..RootTask::default()
+      }));
+    }
+    Task::Cop(Box::new(CopTask {
+      scan: ScanPick::Base(Box::new(scan.clone())),
+      scan_id: id,
+      key_slot: scan.key_slot,
+      scan_col_cnt,
+      scope_id: scan.scope_id,
+      tier_policy: Some(scan.tier_policy),
+      filter_li,
+      rls_filter_li,
+      rls,
+      project: None,
+      sort: None,
+      limit: LimitSpec::default(),
+      out_ty_li: Vec::new(),
+    }))
+  }
+
+  fn attach_index_scan(&self, id: PlanId, scan: &IndexScanNode) -> Task {
+    let rls = self.plan.is_rls_scan(id);
+    let mut filter_li = Vec::new();
+    let mut rls_filter_li = Vec::new();
+    if let Some(filter) = scan.filter {
+      filter_li.push(filter);
+      if rls {
+        rls_filter_li.push(filter);
+      }
+    }
+    Task::Cop(Box::new(CopTask {
+      scan: ScanPick::Index(Box::new(scan.clone())),
+      scan_id: id,
+      key_slot: scan.key_slot,
+      scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
+      scope_id: scan.scope_id,
+      tier_policy: Some(scan.tier_policy),
+      filter_li,
+      rls_filter_li,
+      rls,
+      project: None,
+      sort: None,
+      limit: LimitSpec::default(),
+      out_ty_li: Vec::new(),
+    }))
+  }
+
+  fn attach_filter(&self, task: Task, pred: ExprId) -> Task {
+    match task {
+      Task::Cop(mut cop) => {
+        // A filter above `Project` or `Limit` cannot drop below it; promote
+        // the task to `RootTask` so the predicate runs locally while keeping
+        // the coprocessor pipeline underneath intact.
+        if cop.project.is_some() || !cop.limit.is_empty() {
+          let mut root = promote_to_root(*cop);
+          root.above_pred_li.push(pred);
+          return Task::Root(root);
+        }
+        if let Some(sort) = &mut cop.sort {
+          sort.filter_above = true;
+        }
+        cop.filter_li.push(pred);
+        Task::Cop(cop)
+      }
+      Task::Root(mut root) => {
+        root.above_pred_li.push(pred);
+        Task::Root(root)
+      }
+    }
+  }
+
+  fn attach_project(&self, task: Task, item_li: &Range<u32>) -> Task {
+    let mut expr_li = Vec::with_capacity(item_li.end.saturating_sub(item_li.start) as usize);
+    let mut out_ty_li = Vec::with_capacity(expr_li.capacity());
+    for index in item_li.start..item_li.end {
+      if let Some(item) = self.plan.project_item_li.get(index as usize) {
+        expr_li.push(item.expr);
+        out_ty_li.push(self.plan.expr_ty(item.expr).sql_type);
+      }
+    }
+    match task {
+      Task::Cop(mut cop) => {
+        if !cop.limit.is_empty() {
+          let mut root = promote_to_root(*cop);
+          root.project_depth = root.project_depth.saturating_add(1);
+          root.out_ty_li = out_ty_li;
+          return Task::Root(root);
+        }
+        let shape_changed = cop.project.is_some();
+        let depth = cop
+          .project
+          .as_ref()
+          .map_or(0, |proj| proj.depth)
+          .saturating_add(1);
+        cop.project = Some(PendingProject {
+          item_li: expr_li,
+          direct: !shape_changed,
+          depth,
+        });
+        cop.out_ty_li = out_ty_li;
+        Task::Cop(cop)
+      }
+      Task::Root(mut root) => {
+        root.project_depth = root.project_depth.saturating_add(1);
+        root.out_ty_li = out_ty_li;
+        Task::Root(root)
+      }
+    }
+  }
+
+  fn attach_aggregate(
+    &self,
+    id: PlanId,
+    agg: &AggregateNode,
+    task: Task,
+    scalar_agg: Option<PlanId>,
+  ) -> Task {
+    match task {
+      Task::Cop(mut cop) => {
+        let has_distinct_agg = (agg.agg_li.start..agg.agg_li.end).any(|index| {
+          self
+            .plan
+            .agg_ref_li
+            .get(index as usize)
+            .and_then(|&agg_ref| self.plan.agg_item_li.get(agg_ref as usize))
+            .is_some_and(|item| item.distinct)
+        });
+        let corr_pushdown = (scalar_agg == Some(id)
+          && !has_distinct_agg
+          && cop.project.is_none()
+          && cop.limit.is_empty()
+          && !cop.rls
+          && cop.scan.base().is_some())
+        .then(|| corr_agg_pushdown(&self.plan, agg, Some(cop.scan_id)))
+        .flatten();
+        let direct = cop.project.is_none() && cop.limit.is_empty();
+        let input_project_li = cop
+          .project
+          .as_ref()
+          .filter(|proj| {
+            proj.depth == 1 && proj.direct && cop.sort.is_none() && cop.limit.is_empty()
+          })
+          .map(|proj| proj.item_li.clone());
+        let corr_group_li = corr_pushdown.map(|pushdown| {
+          cop.filter_li = pushdown.filter_li;
+          pushdown.group_by_li
+        });
+        let mut root = promote_to_root(*cop);
+        root.agg = Some(PendingAgg {
+          node: agg.clone(),
+          direct,
+          input_project_li,
+          corr_group_li,
+        });
+        Task::Root(root)
+      }
+      Task::Root(mut root) => {
+        if root.agg.is_none() && root.window.is_none() && !root.distinct && !root.is_barrier {
+          root.agg = Some(PendingAgg {
+            node: agg.clone(),
+            direct: false,
+            input_project_li: None,
+            corr_group_li: None,
+          });
+        }
+        Task::Root(root)
+      }
+    }
+  }
+
+  fn attach_window(&self, window: &WindowNode, task: Task) -> Task {
+    match task {
+      Task::Cop(cop) => {
+        let k = window_limit(&self.plan, window, &cop.filter_li);
+        let input_project_depth = cop.project.as_ref().map_or(0, |proj| proj.depth);
+        let mut root = promote_to_root(*cop);
+        root.window = Some(PendingWindow {
+          node: window.clone(),
+          k,
+          input_project_depth,
+        });
+        Task::Root(root)
+      }
+      Task::Root(mut root) => {
+        if root.window.is_none() && !root.is_barrier {
+          root.window = Some(PendingWindow {
+            node: window.clone(),
+            k: None,
+            input_project_depth: root.project_depth,
+          });
+        }
+        Task::Root(root)
+      }
+    }
+  }
+
+  fn attach_sort(&self, task: Task, input: PlanId, key_li: &Range<u32>) -> Task {
+    match task {
+      Task::Cop(mut cop) => {
+        if !cop.limit.is_empty() {
+          let mut root = promote_to_root(*cop);
+          root.local_sort = true;
+          return Task::Root(root);
+        }
+        let project_depth = cop.project.as_ref().map_or(0, |proj| proj.depth);
+        let project_adjacent = project_depth == 1
+          && cop.project.as_ref().is_some_and(|proj| proj.direct)
+          && matches!(self.plan.node(input), Some(PlanNode::Project { .. }));
+        let mut raw_key_li = Vec::new();
+        let mut resolved_key_li = Vec::new();
+        let mut all_ok = true;
+        for index in key_li.start..key_li.end {
+          let Some(key) = self.plan.sort_key_li.get(index as usize) else {
+            continue;
+          };
+          let mut key = *key;
+          raw_key_li.push(key);
+          if project_depth == 0 {
+            resolved_key_li.push(key);
+            continue;
+          }
+          let Some(item_expr) = (if project_adjacent {
+            resolve_project_column(&self.plan, input, key.expr)
+          } else {
+            None
+          }) else {
+            all_ok = false;
+            continue;
+          };
+          key.expr = item_expr;
+          resolved_key_li.push(key);
+        }
+        let slots_resolved = project_depth == 0 || all_ok;
+        cop.sort = Some(PendingSort {
+          key_li: if slots_resolved {
+            resolved_key_li
+          } else {
+            raw_key_li
+          },
+          slots_resolved,
+          filter_above: false,
+        });
+        Task::Cop(cop)
+      }
+      Task::Root(mut root) => {
+        root.local_sort = true;
+        Task::Root(root)
+      }
+    }
+  }
+
+  fn attach_limit(
+    &self,
+    task: Task,
+    limit: Option<ExprId>,
+    offset: Option<ExprId>,
+    has_ties: bool,
+  ) -> Task {
+    match task {
+      Task::Cop(mut cop) => {
+        apply_limit(&self.plan, &mut cop.limit, limit, offset, has_ties);
+        Task::Cop(cop)
+      }
+      Task::Root(mut root) => {
+        apply_limit(&self.plan, &mut root.limit, limit, offset, has_ties);
+        Task::Root(root)
+      }
+    }
+  }
+
+  fn attach_distinct(&self, task: Task) -> Task {
+    match task {
+      Task::Cop(cop) => {
+        let mut root = promote_to_root(*cop);
+        root.distinct = true;
+        Task::Root(root)
+      }
+      Task::Root(mut root) => {
+        root.distinct = true;
+        Task::Root(root)
+      }
+    }
+  }
+
+  fn attach_lateral(&self, id: PlanId, task: Task) -> Task {
+    if self.plan.hierarchy_of(id).is_none() && self.plan.sequence_of(id).is_none() {
+      return task;
+    }
+    match task {
+      Task::Cop(cop) => Task::Root(barrier_from_cop(*cop)),
+      Task::Root(mut root) => {
+        root.is_barrier = true;
+        Task::Root(root)
+      }
+    }
+  }
 }

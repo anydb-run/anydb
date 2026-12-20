@@ -12,7 +12,8 @@ use anydb_index::Handle;
 use anydb_kv::{CdcPollReq, CdcSource, KvError, ReadMode, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_store::{
-  Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag, row_prefix,
+  Error, IsolationLevel, ScanScope, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag,
+  row_prefix,
 };
 use hio::MockRuntime;
 
@@ -320,7 +321,17 @@ fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
       .with_isolation(IsolationLevel::Serializable);
 
     let mut disjoint_reader = begin(&cluster, cfg.clone()).await?;
-    let hit_li = disjoint_reader.scan(&begin_key, &end_key, 10).await?;
+    let hit_li = disjoint_reader
+      .scan_in_scope(
+        ScanScope::Table {
+          phys_table_id: 1024,
+          scope_id: None,
+        },
+        (&begin_key, &end_key),
+        10,
+        false,
+      )
+      .await?;
     assert!(hit_li.is_empty());
     let mut disjoint_writer = begin(&cluster, cfg.clone()).await?;
     store.insert(&mut disjoint_writer, &Handle::Int(1), &row_a())?;
@@ -328,7 +339,17 @@ fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
     disjoint_reader.commit().await?;
 
     let mut reader = begin(&cluster, cfg.clone()).await?;
-    let hit_li = reader.scan(&begin_key, &end_key, 10).await?;
+    let hit_li = reader
+      .scan_in_scope(
+        ScanScope::Table {
+          phys_table_id: 1024,
+          scope_id: None,
+        },
+        (&begin_key, &end_key),
+        10,
+        false,
+      )
+      .await?;
     assert!(hit_li.is_empty());
 
     let mut writer = begin(&cluster, cfg).await?;

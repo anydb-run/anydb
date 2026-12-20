@@ -1,36 +1,33 @@
 //! Read active users' group policies directly from `<prefix>_sys` outside the
 //! measured database operation.
-use core::{
-  cell::{Cell, RefCell},
-  num::NonZeroU32,
+use core::{cell::Cell, num::NonZeroU32};
+use std::{
+  rc::Rc,
+  time::{Duration, Instant},
 };
-use std::{collections::BTreeMap, rc::Rc, time::{Duration, Instant}};
 
 use anydb_admin_core::TiKvAdminPlane;
 use anydb_base::{
-  OrgId, TimeoutBudget, UserId,
+  BoundedLru, OrgId, TimeoutBudget, UserId,
   cpu::{GroupCache, GroupLookup, GroupPolicy},
 };
 use anydb_kv::KvClient;
-use hio::{
-  Either, select, spawn_local,
-  sync::mpsc,
-  time::timeout,
-};
+use hio::{Either, select, spawn_local, sync::mpsc, time::timeout};
 
 use super::ModuleScope;
 use crate::error::Result;
 
-const CACHE_TTL: Duration = Duration::from_secs(5);
+/// Policy refresh TTL once CDC invalidation drives immediate evictions.
+const CACHE_TTL: Duration = Duration::from_secs(120);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum concurrent cold policy loads per worker.
 const MAX_INFLIGHT: usize = 8;
 /// How long a retained last-good snapshot may be served after a failed reload.
 const STALE_BACKOFF: Duration = Duration::from_millis(250);
 /// Maximum age of a last-good snapshot eligible for stale service.
-const STALE_MAX_GRACE: Duration = Duration::from_secs(30);
+const STALE_MAX_GRACE: Duration = Duration::from_secs(300);
 /// Upper bound of retained last-good snapshots per worker.
-const STALE_CAP: usize = 4096;
+const STALE_CAP: usize = 65_536;
 
 thread_local! {
   static POLICY_ERROR_CNT: Cell<u64> = const { Cell::new(0) };
@@ -55,7 +52,7 @@ struct StalePolicy {
 }
 
 type PolicyKey = (OrgId, Option<UserId>);
-type StaleMap = BTreeMap<PolicyKey, StalePolicy>;
+type StaleMap = BoundedLru<PolicyKey, StalePolicy>;
 
 impl ModuleScope {
   /// Enables CPU limits and attaches a metadata reader backed directly by `plane`.
@@ -100,7 +97,7 @@ fn spawn_policy_loader<B: KvClient + Clone + 'static>(
   mut rx: mpsc::Receiver<GroupLookup>,
 ) {
   spawn_local(async move {
-    let stale_map = Rc::new(RefCell::new(StaleMap::new()));
+    let stale_map = Rc::new(StaleMap::with_const_cap::<STALE_CAP>());
     let (done_tx, mut done_rx) = mpsc::channel::<()>(MAX_INFLIGHT);
     let mut active = 0_usize;
     loop {
@@ -144,7 +141,7 @@ async fn load_policy<B: KvClient + Clone + 'static>(
   plane: &TiKvAdminPlane<B>,
   mut request: GroupLookup,
   cache_ttl: Duration,
-  stale_map: &RefCell<StaleMap>,
+  stale_map: &StaleMap,
 ) {
   let key = (request.org, request.owner.map(|(_, user)| user));
   let started = request.started;
@@ -167,11 +164,14 @@ async fn load_policy<B: KvClient + Clone + 'static>(
   match loaded {
     Ok((limit, weight)) => {
       let now = Instant::now();
-      update_stale(&mut stale_map.borrow_mut(), key, StalePolicy {
-        at: now,
-        limit,
-        weight,
-      });
+      stale_map.insert(
+        key,
+        StalePolicy {
+          at: now,
+          limit,
+          weight,
+        },
+      );
       request.started = now;
       request.complete_with_weight(Some(limit), weight);
     }
@@ -183,9 +183,7 @@ async fn load_policy<B: KvClient + Clone + 'static>(
         key.1.map_or(0, UserId::get),
       );
       let stale = stale_map
-        .borrow()
         .get(&key)
-        .copied()
         .filter(|stale| stale.at.elapsed() <= STALE_MAX_GRACE);
       match stale {
         Some(stale) => {
@@ -201,14 +199,4 @@ async fn load_policy<B: KvClient + Clone + 'static>(
       }
     }
   }
-}
-
-fn update_stale(map: &mut StaleMap, key: PolicyKey, policy: StalePolicy) {
-  if map.len() >= STALE_CAP && !map.contains_key(&key) {
-    map.retain(|_, entry| entry.at.elapsed() <= STALE_MAX_GRACE);
-    while map.len() >= STALE_CAP {
-      map.pop_first();
-    }
-  }
-  map.insert(key, policy);
 }

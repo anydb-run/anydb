@@ -52,8 +52,9 @@ pub use progress::{MeterWriter, Progress, SourceProgress};
 pub use query::UsageFilter;
 pub use rollup::{UsageRollup, UsageRollupCfg};
 pub use sink::{
-  DEFAULT_FLUSH_DRAIN_LIMIT, UsageCollector, UsageReceiver, UsageSender, UsageSink,
-  boot_epoch_from, channel, channel_pair, channel_with_id,
+  DEFAULT_FLUSH_DRAIN_LIMIT, LOCAL_USAGE_FLUSH_THRESHOLD, LOCAL_USAGE_HARD_CAP, LocalUsageBatch,
+  LocalUsageKey, LocalUsageMap, LocalUsageValue, UsageCollector, UsageReceiver, UsageSender,
+  UsageSink, boot_epoch_from, channel, channel_pair, channel_with_id,
 };
 pub use storage::{
   STORAGE_THRESHOLD, SYS_USAGE_STORAGE_CHECKPOINT, SYS_USAGE_TABLE_END, Share, StorageBatch,

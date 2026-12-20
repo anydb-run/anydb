@@ -96,11 +96,28 @@ pub struct TsoAlloc {
 pub trait TsoSource {
   /// Allocates `count` consecutive timestamps in one PD round trip.
   fn tso_batch(&self, count: u32) -> impl Future<Output = KvResult<TsoAlloc>>;
+
+  /// Enqueues one batch synchronously onto a FIFO pipeline, preventing
+  /// executor scheduling from reordering submissions before they enter the
+  /// ordered PD stream.
+  fn try_enqueue_tso_batch(
+    &self,
+    _count: u32,
+  ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
+    None
+  }
 }
 
 impl<T: TsoSource + ?Sized> TsoSource for Rc<T> {
   async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
     (**self).tso_batch(count).await
+  }
+
+  fn try_enqueue_tso_batch(
+    &self,
+    count: u32,
+  ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
+    (**self).try_enqueue_tso_batch(count)
   }
 }
 
@@ -109,6 +126,7 @@ type Waiter = mpsc::Sender<KvResult<u64>>;
 
 /// One dispatched batch waiting for its source call to finish.
 struct InflightBatch {
+  start_ns: Option<u64>,
   result_rx: mpsc::Receiver<KvResult<TsoAlloc>>,
   waiter_li: Vec<Waiter>,
 }
@@ -166,6 +184,9 @@ impl<S: TsoSource + 'static> BatchState<S> {
         let Some(front) = inflight.pop_front() else {
           break;
         };
+        if let (Some(start), Some(end)) = (front.start_ns, now_ns()) {
+          self.record_rtt(end.saturating_sub(start));
+        }
         self.deliver(front.waiter_li, result);
       }
 
@@ -224,6 +245,9 @@ impl<S: TsoSource + 'static> BatchState<S> {
             let Some(front) = inflight.pop_front() else {
               continue;
             };
+            if let (Some(start), Some(end)) = (front.start_ns, now_ns()) {
+              self.record_rtt(end.saturating_sub(start));
+            }
             let result = result.unwrap_or(Err(KvError::RegionError(TXT_TASK_CLOSED)));
             self.deliver(front.waiter_li, result);
             continue;
@@ -256,21 +280,32 @@ impl<S: TsoSource + 'static> BatchState<S> {
     waiter_li: Vec<Waiter>,
   ) {
     let count = u32::try_from(waiter_li.len()).unwrap_or(u32::MAX);
+    if let Some(enqueued) = self.source.try_enqueue_tso_batch(count) {
+      match enqueued {
+        Ok(result_rx) => {
+          inflight.push_back(InflightBatch {
+            start_ns: now_ns(),
+            result_rx,
+            waiter_li,
+          });
+        }
+        Err(error) => self.deliver(waiter_li, Err(error)),
+      }
+      return;
+    }
     let (result_tx, result_rx) = mpsc::channel(1);
     let task_state = Rc::clone(self);
     let task_tx = result_tx.clone();
+    let start_ns = now_ns();
     let spawned = try_spawn_local(async move {
-      let start = now_ns();
       let result = task_state.source.tso_batch(count).await;
-      if let (Some(start), Some(end)) = (start, now_ns()) {
-        task_state.record_rtt(end.saturating_sub(start));
-      }
       let _ = task_tx.try_send(result);
     });
     match spawned {
       Ok(handle) => {
         handle.detach();
         inflight.push_back(InflightBatch {
+          start_ns,
           result_rx,
           waiter_li,
         });
@@ -278,9 +313,8 @@ impl<S: TsoSource + 'static> BatchState<S> {
       Err(_) => {
         // No local executor: run inline so a timestamp never waits for a task
         // that cannot run.
-        let start = now_ns();
         let result = self.source.tso_batch(count).await;
-        if let (Some(start), Some(end)) = (start, now_ns()) {
+        if let (Some(start), Some(end)) = (start_ns, now_ns()) {
           self.record_rtt(end.saturating_sub(start));
         }
         self.deliver(waiter_li, result);

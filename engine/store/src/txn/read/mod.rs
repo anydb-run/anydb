@@ -15,7 +15,7 @@ use anydb_tuple::KeyBuf;
 use super::{
   SqlTxn,
   merge::{self, MergeOut, PairLi, fill_value_li, key_sub_li, pick_key_li, scan_limit},
-  types::{RC_RETRY_MAX, TxnLifecycle},
+  types::{RC_RETRY_MAX, ScanScope, TxnLifecycle},
 };
 use crate::error::{Error, Result};
 
@@ -389,17 +389,15 @@ impl<B: KvClient> SqlTxn<B> {
     limit: u32,
     reverse: bool,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let pair_li = self.scan_untracked(begin, end, limit, reverse).await?;
+    self.guard()?;
     if !end.is_empty() && begin >= end {
-      return Ok(pair_li);
+      return Ok(Vec::new());
     }
     if self.isolation.is_serializable() {
-      let (eff_begin, eff_end) =
-        super::ssi::effective_scan_bounds(begin, end, limit, reverse, &pair_li);
-      let tracked = self.track_scan_epoch(&eff_begin, &eff_end).await;
-      self.settle(tracked)?;
+      let checked = self.validate_scan_scope(ScanScope::System, begin, end);
+      self.settle(checked)?;
     }
-    Ok(pair_li)
+    self.scan_untracked(begin, end, limit, reverse).await
   }
 
   /// Executes a snapshot scan without registering SSI predicate ranges.

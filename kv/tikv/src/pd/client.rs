@@ -9,7 +9,7 @@ use anydb_kv_proto::{
   metapb::Store,
   path, pdpb, resource_managerpb,
 };
-use hio::try_spawn_local;
+use hio::{sync::mpsc, try_spawn_local};
 use prost::Message;
 
 use super::{
@@ -501,7 +501,7 @@ impl PdClient {
   /// Concurrent callers share one ordered stream: the resident driver sends up
   /// to `inflight_depth` batches before awaiting their responses and matches
   /// every response to its request in FIFO order.
-  pub async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
+  pub fn enqueue_tso_batch(&self, count: u32) -> KvResult<mpsc::Receiver<KvResult<TsoAlloc>>> {
     if count == 0 {
       return Err(KvError::RegionError("pd tso batch count is zero"));
     }
@@ -515,7 +515,11 @@ impl PdClient {
       .map_err(|_| KvError::RegionError("pd tso driver unavailable"))?;
       inner.tso_guard.install(handle);
     }
-    let mut rx = inner.tso_pipe.enqueue(count, self.header());
+    Ok(inner.tso_pipe.enqueue(count, self.header()))
+  }
+
+  pub async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
+    let mut rx = self.enqueue_tso_batch(count)?;
     match rx.recv().await {
       Some(result) => result,
       None => Err(KvError::RegionError("pd tso stream closed")),
@@ -538,6 +542,13 @@ impl KeyspaceSource for PdClient {
 impl TsoSource for PdClient {
   async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
     PdClient::tso_batch(self, count).await
+  }
+
+  fn try_enqueue_tso_batch(
+    &self,
+    count: u32,
+  ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
+    Some(self.enqueue_tso_batch(count))
   }
 }
 

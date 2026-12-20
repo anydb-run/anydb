@@ -11,7 +11,12 @@ use std::{
 use anydb_base::TimeoutKind;
 use anydb_grpc::GrpcError;
 use anydb_kv::{KvError, KvResult, TsoAlloc, TsoBatcher, TsoCfg, TsoSource};
-use hio::{MockRuntime, sync::Notify, time::sleep, yield_now};
+use hio::{
+  MockRuntime, spawn_local,
+  sync::{Notify, mpsc},
+  time::sleep,
+  yield_now,
+};
 use support::{
   TestResult,
   tso::{join_err, now_ns},
@@ -433,6 +438,84 @@ fn tso_batcher_coalesces_single_core_callers_monotonically() -> TestResult {
       assert!(pair[0] < pair[1], "timestamps must be strictly increasing");
     }
     assert_eq!(batcher.last_ts(), ts_li[31]);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tso_batcher_fifo_enqueue_preserves_order_with_pipelining() -> TestResult {
+  use std::collections::VecDeque;
+
+  type FifoEntry = (mpsc::Sender<KvResult<TsoAlloc>>, u32);
+
+  struct FifoQueueSource {
+    next_logical: Cell<u64>,
+    queue: RefCell<VecDeque<FifoEntry>>,
+  }
+
+  impl FifoQueueSource {
+    fn drain_fifo(&self) {
+      while let Some((tx, count)) = self.queue.borrow_mut().pop_front() {
+        let logical_end = self.next_logical.get().saturating_add(u64::from(count));
+        self.next_logical.set(logical_end);
+        let _ = tx.try_send(Ok(TsoAlloc {
+          physical: 9,
+          logical_end,
+          suffix_bit: 0,
+        }));
+      }
+    }
+  }
+
+  impl TsoSource for FifoQueueSource {
+    async fn tso_batch(&self, _count: u32) -> KvResult<TsoAlloc> {
+      Err(KvError::RegionError("async path must not run for FIFO source"))
+    }
+
+    fn try_enqueue_tso_batch(
+      &self,
+      count: u32,
+    ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
+      let (tx, rx) = mpsc::channel(1);
+      self.queue.borrow_mut().push_back((tx, count));
+      Some(Ok(rx))
+    }
+  }
+
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime"))?;
+  rt.block_on(async {
+    let source = Rc::new(FifoQueueSource {
+      next_logical: Cell::new(0),
+      queue: RefCell::new(VecDeque::new()),
+    });
+    let batcher = TsoBatcher::with_cfg(
+      Rc::clone(&source),
+      TsoCfg::new()
+        .with_inflight_depth(4)
+        .with_max_batch_wait(Duration::ZERO),
+    );
+    let mut handle_li = Vec::new();
+    for _ in 0..8 {
+      let b = batcher.clone();
+      handle_li.push(spawn_local(async move { b.tso().await }));
+      yield_now().await;
+      yield_now().await;
+    }
+    // Drain all pipelined FIFO allocations in submission order across waves.
+    let mut prev = 0_u64;
+    for handle in handle_li {
+      while !source.queue.borrow().is_empty() {
+        source.drain_fifo();
+        yield_now().await;
+        yield_now().await;
+      }
+      source.drain_fifo();
+      let ts = handle.await.map_err(|_| join_err())??;
+      assert!(ts > prev, "timestamps must be strictly monotonic: {prev} -> {ts}");
+      prev = ts;
+    }
+    assert_eq!(batcher.last_ts(), prev);
     Ok::<(), KvError>(())
   })?;
   Ok(())

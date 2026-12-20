@@ -116,6 +116,43 @@ impl StorageBatch {
     Ok(())
   }
 
+  /// Record one worker-aggregated hourly storage delta directly without
+  /// rebuilding per-transaction transition lists or temporary maps.
+  ///
+  /// # Errors
+  /// Rejects invalid owners, sealed hours, capacity exhaustion and overflow.
+  pub fn record_preaggregated(
+    &mut self,
+    owner: UsageOwner,
+    hour: u64,
+    at_ms: u64,
+    net: i128,
+    weighted: i128,
+  ) -> Result<()> {
+    owner.validate()?;
+    if hour > u64::MAX / HOUR_MS || at_ms == u64::MAX {
+      return Err(Error::InvalidUsage);
+    }
+    if net == 0 && weighted == 0 {
+      return Ok(());
+    }
+    let effective_ms = at_ms.max(hour * HOUR_MS);
+    if effective_ms < self.sealed_ms {
+      return Err(Error::InvalidUsage);
+    }
+    let key = (owner, hour);
+    let base = self.pending.get(&key).copied().unwrap_or_default();
+    let next = base.add(net, weighted)?;
+    if !self.pending.contains_key(&key) && self.pending.len() >= DEFAULT_USAGE_CAP {
+      return Err(Error::Capacity {
+        cap: DEFAULT_USAGE_CAP,
+      });
+    }
+    self.store_change(key, next);
+    self.latest_ms = self.latest_ms.max(effective_ms);
+    Ok(())
+  }
+
   fn store_change(&mut self, key: Window, change: Change) {
     let was_large = self.pending.get(&key).is_some_and(|old| old.large());
     let is_large = change.large();

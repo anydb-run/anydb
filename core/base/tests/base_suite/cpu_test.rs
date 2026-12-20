@@ -409,3 +409,58 @@ fn idle_group_entry_does_not_refresh_until_used() {
   assert_eq!(ready(resolve()).unwrap(), updated);
   assert!(queue.try_recv().is_err());
 }
+
+#[test]
+fn full_cold_load_queue_falls_back_instead_of_rejecting() {
+  use std::time::Duration;
+
+  use anydb_base::{UserId, cpu::GroupCache};
+  let ttl = Duration::from_secs(60);
+  let (cache, mut queue) = GroupCache::channel(ttl);
+  assert_eq!(cache.capacity(), 65_536);
+  let policy = GroupPolicy::default();
+  policy.attach(Rc::clone(&cache));
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // Seed one expired entry so we also verify stale-snapshot fallback.
+  let stale_org = OrgId::new(900);
+  let stale_user = Some(UserId::new(1));
+  let mut seed = pin!(policy.resolve(stale_org, RoleId::new(1), stale_user));
+  assert!(seed.as_mut().poll(&mut cx).is_pending());
+  let mut seed_req = queue.try_recv().unwrap();
+  seed_req.started -= ttl;
+  let paid = NonZeroU32::new(4_200).unwrap();
+  seed_req.complete(Some(paid));
+  // Mark it settled with an expired timestamp directly via a fresh lookup wait.
+  assert!(ready(seed).is_err());
+
+  // Re-seed with a valid cached entry, then saturate the queue.
+  let kept_org = OrgId::new(901);
+  let kept_user = Some(UserId::new(2));
+  let mut kept = pin!(policy.resolve(kept_org, RoleId::new(1), kept_user));
+  assert!(kept.as_mut().poll(&mut cx).is_pending());
+  queue.try_recv().unwrap().complete(Some(paid));
+  assert_eq!(ready(kept).unwrap(), Some(paid));
+
+  // Saturate all 256 pending slots.
+  let mut pending_li = Vec::with_capacity(256);
+  for idx in 1..=256_u64 {
+    let mut fut = Box::pin(policy.resolve(OrgId::new(idx), RoleId::new(1), Some(UserId::new(idx))));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    pending_li.push(fut);
+  }
+
+  // A brand-new cold lookup must fall back to the default group instead of failing.
+  let fallback = ready(policy.resolve(OrgId::new(999), RoleId::new(1), Some(UserId::new(999))));
+  assert_eq!(fallback.unwrap(), NonZeroU32::new(1_000));
+  assert_eq!(policy.fallback_cnt(), 1);
+
+  // Explicit invalidation helpers evict the targeted entries.
+  GroupCache::invalidate_user_local(kept_org, UserId::new(2));
+  let after_inval = ready(policy.resolve(kept_org, RoleId::new(1), kept_user));
+  assert_eq!(after_inval.unwrap(), NonZeroU32::new(1_000));
+  assert_eq!(policy.fallback_cnt(), 2);
+
+  drop(pending_li);
+  while queue.try_recv().is_ok() {}
+}

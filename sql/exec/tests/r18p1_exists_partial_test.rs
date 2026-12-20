@@ -232,6 +232,7 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
     out_ty: vec![SqlType::Int8],
     agg_state_li: Vec::new(),
     group_col_li: vec![0],
+    group_expr_li: Vec::new(),
     streamed: false,
   };
   let partial_rows = vec![
@@ -288,6 +289,7 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
       variance: None,
     }],
     group_col_li: vec![0],
+    group_expr_li: Vec::new(),
     streamed: false,
   };
   let leaf = Rc::new(RefCell::new(ExistsPartialLeaf {
@@ -329,6 +331,7 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
       },
     ],
     group_col_li: vec![2],
+    group_expr_li: Vec::new(),
     streamed: false,
   };
   let partial_rows = vec![
@@ -435,6 +438,7 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
       },
     ],
     group_col_li: vec![2],
+    group_expr_li: Vec::new(),
     streamed: false,
   };
   let (plan, outer, inner) = build_q21(SqlType::Bytea, SqlType::Bytea, false)?;

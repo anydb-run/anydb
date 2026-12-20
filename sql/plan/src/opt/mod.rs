@@ -52,7 +52,7 @@ pub use splitter::{
   LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PlanCost, PushdownPlan,
   RuntimeFilterHint, RuntimeFilterKind, SplitterCtx, TiKvExec, TiKvPushdownSplitter, VectorTopN,
   analyze_aggregate, analyze_exists_partial_agg, binary_ne_minmax_safe, conjunct_li,
-  detect_partition_top_n, detect_vector_top_n,
+  detect_partition_top_n, detect_vector_top_n, expr_eq,
 };
 pub use stat::{
   ByteHistogram, ColumnStat, CountMinSketch, Histogram, HistogramBucket, TOP_N_K, TableStat, TopN,

@@ -251,7 +251,7 @@ fn q36_end_to_end_merges_regions_and_restores_derived_cols() -> TestResult {
 #[test]
 fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
   // Plan with `HAVING COUNT(*) > 5` and `ClientIP - 1`.
-  type BuiltPlan = Result<(PlanIr, PlanId), Box<dyn error::Error>>;
+  type BuiltPlan = Result<(PlanIr, PlanId, ExprId), Box<dyn error::Error>>;
   let build_having_plan = |having_count_gt: i64| -> BuiltPlan {
     let mut plan = PlanIr::new();
     let scan = push_scan(&mut plan, 1)?;
@@ -279,9 +279,11 @@ fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
       having: Some(having),
       grouping_set_li: Vec::new(),
     })))?;
-    Ok((plan.with_root(agg), scan))
+    Ok((plan.with_root(agg), scan, ip))
   };
 
+  // Normal HAVING filter keeps only group 100 (count 7 > 5).
+  let (plan, scan, ip_expr) = build_having_plan(5)?;
   let layout = PartialAggLayout {
     out_ty: vec![SqlType::Uint8, SqlType::Int4],
     agg_state_li: vec![PartialStateCol {
@@ -290,11 +292,9 @@ fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
       variance: None,
     }],
     group_col_li: vec![1],
+    group_expr_li: vec![ip_expr],
     streamed: false,
   };
-
-  // Normal HAVING filter keeps only group 100 (count 7 > 5).
-  let (plan, scan) = build_having_plan(5)?;
   let out = run_plan(
     plan,
     PartialLeaf {
@@ -318,12 +318,16 @@ fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
 
   // `i32::MIN` row MUST raise overflow error even when HAVING COUNT(*) > 100
   // would eliminate the group.
-  let (overflow_plan, overflow_scan) = build_having_plan(100)?;
+  let (overflow_plan, overflow_scan, overflow_ip) = build_having_plan(100)?;
+  let overflow_layout = PartialAggLayout {
+    group_expr_li: vec![overflow_ip],
+    ..layout
+  };
   let err = run_plan(
     overflow_plan,
     PartialLeaf {
       scan_id: overflow_scan,
-      layout,
+      layout: overflow_layout,
       rows: vec![
         vec![OwnedDatum::Uint8(1), OwnedDatum::Int4(i32::MIN)],
         vec![OwnedDatum::Uint8(200), OwnedDatum::Int4(42)],
@@ -398,6 +402,7 @@ fn inlined_project_shifted_slot_and_count_distinct_work() -> TestResult {
       variance: None,
     }],
     group_col_li: vec![1, 2],
+    group_expr_li: vec![ip_scan, user_scan],
     streamed: false,
   };
   let out = run_plan(
@@ -554,6 +559,7 @@ fn streamed_partial_agg_falls_back_to_hash_for_unsafe_or_distinct() -> TestResul
           variance: None,
         }],
         group_col_li: vec![1, 2],
+        group_expr_li: Vec::new(),
         streamed,
       }
     } else {
@@ -565,6 +571,7 @@ fn streamed_partial_agg_falls_back_to_hash_for_unsafe_or_distinct() -> TestResul
           variance: None,
         }],
         group_col_li: vec![1],
+        group_expr_li: Vec::new(),
         streamed,
       }
     };

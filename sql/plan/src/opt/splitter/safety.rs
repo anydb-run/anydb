@@ -45,15 +45,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// irrelevant and any direction is exact. The hint is consulted only when no
   /// projection renumbered the row slots, so a projected output can never be
   /// mistaken for the scan column it replaced.
-  pub(super) fn sort_pushdown_safe(&self, state: &WalkState) -> bool {
+  pub(super) fn sort_pushdown_safe(
+    &self,
+    sort_key_li: &[SortKey],
+    slots_are_scan: bool,
+    rls: bool,
+  ) -> bool {
     let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
     let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
-    self.sort_key_li_safe(
-      state,
-      &state.sort_key_li,
-      &hint,
-      state.project_depth == 0 || state.sort_slots_resolved,
-    )
+    self.sort_key_li_safe(sort_key_li, &hint, slots_are_scan, rls)
   }
 
   /// Whether a window partition top-N may be pushed into TiKV.
@@ -63,11 +63,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// same null-placement, pushability and leakproof checks as a plain top-N.
   pub(super) fn partition_top_n_safe(
     &self,
-    state: &WalkState,
-    window: &WindowNode,
+    cop: &CopTask,
+    pending_window: &PendingWindow,
     topn: &PartitionTopN,
   ) -> bool {
-    if state.window_input_project_depth != 0 || window.input_col_len != state.scan.row_width() {
+    let window = &pending_window.node;
+    if pending_window.input_project_depth != 0 || window.input_col_len != cop.scan.row_width() {
       return false;
     }
     let Some(window_ref) = self.plan.window_ref_li.get(window.window_li.start as usize) else {
@@ -95,19 +96,19 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         Some(ExprNode::Column(slot)) if *slot < window.input_col_len
       ) && !expr_has_float(&self.plan, expr, &hint)
         && !expr_has_locale(&self.plan, expr, &hint)
-        && self.pushable_expr(expr, &hint, state.rls)
+        && self.pushable_expr(expr, &hint, cop.rls)
     });
-    partition_ok && self.sort_key_li_safe(state, &topn.order_li, &hint, true)
+    partition_ok && self.sort_key_li_safe(&topn.order_li, &hint, true, cop.rls)
   }
 
   /// Whether every key in `key_li` is exactly ordered the way TiKV's top-N
   /// sorts and may cross into TiKV.
   pub(super) fn sort_key_li_safe(
     &self,
-    state: &WalkState,
     key_li: &[SortKey],
     hint: &SchemaHint<'_>,
     slots_are_scan: bool,
+    rls: bool,
   ) -> bool {
     key_li.iter().all(|key| {
       let null_ok = resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
@@ -125,7 +126,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         && (vector_metric
           || (!expr_has_float(&self.plan, key.expr, hint)
             && !expr_has_locale(&self.plan, key.expr, hint)))
-        && self.pushable_expr(key.expr, hint, state.rls)
+        && self.pushable_expr(key.expr, hint, rls)
     })
   }
 
@@ -133,7 +134,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// expression is safe to evaluate inside TiKV.
   pub(super) fn aggregate_items_pushdown_safe(
     &self,
-    state: &WalkState,
+    rls: bool,
     agg: &AggregateNode,
     group_by_li: &[ExprId],
   ) -> bool {
@@ -141,7 +142,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
     if !group_by_li
       .iter()
-      .all(|expr| self.pushable_expr(*expr, &hint, state.rls))
+      .all(|expr| self.pushable_expr(*expr, &hint, rls))
     {
       return false;
     }
@@ -163,13 +164,13 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       if item
         .arg
-        .is_some_and(|arg| !self.pushable_expr(arg, &hint, state.rls))
+        .is_some_and(|arg| !self.pushable_expr(arg, &hint, rls))
         || item
           .delim
-          .is_some_and(|delim| !self.pushable_expr(delim, &hint, state.rls))
+          .is_some_and(|delim| !self.pushable_expr(delim, &hint, rls))
         || item
           .filter
-          .is_some_and(|filter| !self.pushable_expr(filter, &hint, state.rls))
+          .is_some_and(|filter| !self.pushable_expr(filter, &hint, rls))
       {
         return false;
       }
@@ -181,7 +182,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           .is_some_and(|key_li| {
             key_li
               .iter()
-              .all(|key| self.pushable_expr(key.expr, &hint, state.rls))
+              .all(|key| self.pushable_expr(key.expr, &hint, rls))
           })
       {
         return false;
@@ -193,12 +194,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// Whether every synthesized grouping key of a correlated scalar
   /// aggregate may cross into TiKV under the same rules as a logical
   /// aggregate group key.
-  pub(super) fn aggregate_group_li_safe(&self, state: &WalkState, group_li: &[ExprId]) -> bool {
+  pub(super) fn aggregate_group_li_safe(&self, rls: bool, group_li: &[ExprId]) -> bool {
     let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
     let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
     group_li.iter().all(|&expr| {
       group_key_blacklist(&self.plan, expr, &col_hint_li).is_none()
-        && self.pushable_expr(expr, &hint, state.rls)
+        && self.pushable_expr(expr, &hint, rls)
     })
   }
 
@@ -268,11 +269,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   }
 
   /// Whether every projection expression is safe to evaluate inside TiKV.
-  pub(super) fn projection_safe(&self, state: &WalkState) -> bool {
+  pub(super) fn projection_safe(&self, expr_li: &[ExprId], rls: bool) -> bool {
     let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
     let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
-    state.project_item_li.iter().all(|expr| {
-      if state.rls && !is_leakproof(&self.plan, *expr) {
+    expr_li.iter().all(|expr| {
+      if rls && !is_leakproof(&self.plan, *expr) {
         return false;
       }
       if !dialect_pushdown_safe::<D>(&self.plan, *expr, &hint, self.ctx.sql_mode) {
@@ -301,8 +302,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       .with_read_only(read_only)
   }
 
-  pub(super) fn range_li(&self, state: &WalkState, scope_id: Option<ScopeId>) -> Result<Vec<KeyRange>> {
-    let Some(key_slot) = state.key_slot else {
+  pub(super) fn range_li_of(
+    &self,
+    key_slot: Option<u32>,
+    filter_li: &[ExprId],
+    rls_filter_li: &[ExprId],
+    rls: bool,
+    scope_id: Option<ScopeId>,
+  ) -> Result<Vec<KeyRange>> {
+    let Some(key_slot) = key_slot else {
       return Ok(vec![match scope_id {
         Some(scope) => scope_range(scope),
         None => KeyRange::all(),
@@ -314,10 +322,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       &self.ctx.param_value_li,
     );
     let mut acc: Option<Vec<KeyRange>> = None;
-    for &filter in &state.filter_li {
+    for &filter in filter_li {
       // Pruning the key range also happens before the security barrier: a
       // non-leakproof user predicate must not narrow rows the policy hides.
-      if state.rls && !state.rls_filter_li.contains(&filter) && !is_leakproof(&self.plan, filter) {
+      if rls && !rls_filter_li.contains(&filter) && !is_leakproof(&self.plan, filter) {
         continue;
       }
       let next = prune_scan_with_params(
@@ -341,37 +349,34 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     }))
   }
 
-  pub(super) fn push_selection(
+  /// Splits `cop.filter_li` into pushed `TiKvExec::Selection` and retained
+  /// coordinator predicates (keeping RLS predicates first). Returns the count
+  /// of unpushable predicates strictly below the shape-changing boundary.
+  pub(super) fn push_cop_selection(
     &self,
-    state: &WalkState,
+    cop: &CopTask,
     exec_li: &mut Vec<TiKvExec>,
-    local_li: &mut Vec<LocalExec>,
+    local_pred_li: &mut Vec<ExprId>,
   ) -> u32 {
-    let mut local_cnt = state.above_filter_cnt;
-    let mut local_pred_li = Vec::new();
-    if !state.filter_li.is_empty() {
+    let mut below_local_cnt = 0u32;
+    if !cop.filter_li.is_empty() {
       let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
       let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
       let mut push_li = Vec::new();
-      // Evaluate RLS predicates ahead of user filters to preserve
-      // security-barrier order.
-      let ordered_filter_li = state.rls_filter_li.iter().copied().chain(
-        state
+      let ordered_filter_li = cop.rls_filter_li.iter().copied().chain(
+        cop
           .filter_li
           .iter()
           .copied()
-          .filter(|filter| !state.rls_filter_li.contains(filter)),
+          .filter(|filter| !cop.rls_filter_li.contains(filter)),
       );
       for filter in ordered_filter_li {
-        // A row-security predicate itself may cross the barrier; a user
-        // predicate must also be leakproof to run before the policy hides
-        // rows.
-        let require_leakproof = state.rls && !state.rls_filter_li.contains(&filter);
+        let require_leakproof = cop.rls && !cop.rls_filter_li.contains(&filter);
         for conjunct in conjunct_li(&self.plan, filter) {
           if self.pushable_expr(conjunct, &hint, require_leakproof) {
             push_li.push(conjunct);
           } else {
-            local_cnt = local_cnt.saturating_add(1);
+            below_local_cnt = below_local_cnt.saturating_add(1);
             local_pred_li.push(conjunct);
           }
         }
@@ -380,13 +385,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         exec_li.push(TiKvExec::Selection { pred_li: push_li });
       }
     }
-    local_pred_li.extend_from_slice(&state.above_pred_li);
-    if !local_pred_li.is_empty() {
-      local_li.push(LocalExec::LocalFilter {
-        pred_li: local_pred_li,
-      });
-    }
-    local_cnt
+    below_local_cnt
   }
 
   pub(super) fn schema_hint(&self) -> SchemaHintLi<'_> {
@@ -439,12 +438,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     (col_hint_li, param_hint_li, param_value_li)
   }
 
-  pub(super) fn static_in_hint(&self, state: &WalkState) -> Option<RuntimeFilterHint> {
+  pub(super) fn static_in_hint_of(&self, cop: &CopTask) -> Option<RuntimeFilterHint> {
     if !self.ctx.collation_is_binary {
       return None;
     }
-    for &filter in &state.filter_li {
-      if state.rls && !state.rls_filter_li.contains(&filter) && !is_leakproof(&self.plan, filter) {
+    for &filter in &cop.filter_li {
+      if cop.rls && !cop.rls_filter_li.contains(&filter) && !is_leakproof(&self.plan, filter) {
         continue;
       }
       if let Some(hint) = static_in_hint(&self.plan, filter, &self.ctx) {
@@ -454,11 +453,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     None
   }
 
-  pub(super) fn index_sort_ok(&self, index: &IndexScanNode, state: &WalkState) -> (bool, bool) {
-    if state.sort_key_li.len() != 1 {
+  pub(super) fn index_sort_ok(
+    &self,
+    index: &IndexScanNode,
+    sort_key_li: &[SortKey],
+  ) -> (bool, bool) {
+    if sort_key_li.len() != 1 {
       return (false, false);
     }
-    let key = state.sort_key_li[0];
+    let key = sort_key_li[0];
     let null_order = resolve_null_order::<D>(key.dir, key.null_order);
     let natural = natural_scan_null(key.dir);
     if null_order != natural {

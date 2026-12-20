@@ -209,6 +209,7 @@ fn two_stage_mixed_agg_with_count_distinct_and_nulls() -> TestResult {
       },
     ],
     group_col_li: vec![5, 6],
+    group_expr_li: Vec::new(),
     streamed: false,
   };
 
@@ -318,6 +319,7 @@ fn two_stage_global_count_distinct_empty_and_in_group_key() -> TestResult {
         out_ty: vec![SqlType::Int8],
         agg_state_li: Vec::new(),
         group_col_li: vec![0],
+        group_expr_li: Vec::new(),
         streamed: false,
       },
       rows: Vec::new(),
@@ -348,6 +350,7 @@ fn two_stage_global_count_distinct_empty_and_in_group_key() -> TestResult {
         out_ty: vec![SqlType::Int8],
         agg_state_li: Vec::new(),
         group_col_li: vec![0],
+        group_expr_li: Vec::new(),
         streamed: false,
       },
       rows: vec![

@@ -8,13 +8,14 @@
 
 use anydb_base::{ColId, ScopeId};
 use anydb_catalog::TableMeta;
-use anydb_expr::{EvalPolicy, ExprId};
+use anydb_expr::{EvalPolicy, ExprId, ExprNode, FuncId};
+use anydb_sql_ir::SetOpKind;
 use ihash::HashMap;
 
 use crate::{
   Result,
   catalog::StatsCatalogSpi,
-  ir::{PlanId, PlanIr, PlanRef},
+  ir::{PlanId, PlanIr, PlanNode, PlanRef, Slot, StmtKind, SubqueryKind},
   opt::{
     decorrelate::decorrelate_subqueries,
     factor_or_predicates, fold,
@@ -26,6 +27,7 @@ use crate::{
     join::JoinKindPlan,
     keyrange::{PruneResult, prune_scan},
     limit_pushdown, predicate_pushdown,
+    prune::prune_columns,
     reorder::{ReorderReport, estimate_plan_cost, reorder_join},
     splitter::PlanCost,
   },
@@ -147,4 +149,264 @@ impl OptimizerPipeline {
   ) -> HashMap<PlanId, PlanCost> {
     estimate_plan_cost(plan, root, stats, join_kind_map)
   }
+
+  /// Cheap structural check for whether any catalog-free logical rule might
+  /// rewrite `plan`.
+  pub fn needs_logical_opt(plan: &PlanIr) -> bool {
+    if plan.node_li.is_empty() {
+      return false;
+    }
+    let has_join = plan
+      .node_li
+      .iter()
+      .any(|node| matches!(node, PlanNode::Join(_)));
+    let has_or = plan
+      .expr_node_li
+      .iter()
+      .any(|node| matches!(node, ExprNode::Or(..)));
+    let has_quantified_array = plan.expr_node_li.iter().any(|node| {
+      matches!(
+        node,
+        ExprNode::FuncCall {
+          id: FuncId::ArrayAnyOp | FuncId::ArrayAllOp,
+          ..
+        }
+      )
+    }) && plan.slot_li.iter().any(|slot| {
+      matches!(
+        slot,
+        Slot::Subquery(reference) if reference.kind == SubqueryKind::Array
+      )
+    });
+    let has_filter_target = plan.node_li.iter().any(|node| {
+      let PlanNode::Filter { input, .. } = node else {
+        return false;
+      };
+      matches!(
+        plan.node(*input),
+        Some(
+          PlanNode::Project { .. }
+            | PlanNode::Aggregate(_)
+            | PlanNode::Window(_)
+            | PlanNode::SetOp {
+              op: SetOpKind::Union,
+              all: true,
+              ..
+            }
+        )
+      )
+    });
+    has_join
+      || has_or
+      || has_quantified_array
+      || has_filter_target
+      || limit_pushdown::has_pushdown_candidate(plan)
+  }
+
+  /// Runs the ordered catalog-free logical optimization sequence over the main
+  /// root and all reachable subquery and CTE roots.
+  ///
+  /// Order matches TiDB's logical rule pipeline:
+  /// 1. `prune_columns`
+  /// 2. `fold_constants_with_policy`
+  /// 3. `decorrelate_subqueries`
+  /// 4. `factor_or_predicates`
+  /// 5. `push_predicate_down` (main root, reachable `Slot::Subquery` roots, CTE bodies)
+  /// 6. `push_limit_down` (scans all `Limit` nodes across main/subquery/CTE roots)
+  pub fn optimize_logical(plan: &mut PlanIr, policy: EvalPolicy) -> bool {
+    if plan.node_li.is_empty() {
+      return false;
+    }
+    let mut changed = false;
+    changed |= prune_columns(plan);
+    changed |= fold::fold_constants_with_policy(plan, policy);
+    changed |= decorrelate_subqueries(plan);
+    changed |= factor_or_predicates(plan);
+    changed |= push_predicate_down_all_roots(plan);
+    changed |= limit_pushdown::push_limit_down(plan);
+    changed
+  }
+
+  /// Runs the full logical and statistics-aware optimization sequence before
+  /// pushdown splitting.
+  ///
+  /// Unlike earlier callers that gated optimization behind `has_join`, single-table
+  /// queries also run `decorrelate`, `factor_or`, `push_predicate_down`,
+  /// `push_limit_down`, and optional `plan_index_merge`.
+  pub fn optimize_full(
+    plan: &mut PlanIr,
+    policy: EvalPolicy,
+    stats: &dyn StatsCatalogSpi,
+    catalog: Option<&impl TableMetaLookup>,
+  ) -> ReorderReport {
+    if plan.node_li.is_empty() {
+      return ReorderReport::default();
+    }
+    let _ = Self::optimize_logical(plan, policy);
+    let report = if plan.stmt_kind == StmtKind::Select {
+      reorder_join(plan, stats)
+    } else {
+      ReorderReport::default()
+    };
+    if report.changed {
+      let _ = push_predicate_down_all_roots(plan);
+      let _ = limit_pushdown::push_limit_down(plan);
+    }
+    if let Some(catalog) = catalog
+      && plan.stmt_kind == StmtKind::Select
+    {
+      let _ = plan_index_merge(plan, catalog, stats);
+    }
+    report
+  }
+}
+
+/// Whether `id` carries side metadata keyed by its node id so replacing the
+/// root id itself would orphan metadata or break recursive back-edges.
+fn is_side_table_root(plan: &PlanIr, id: PlanId) -> bool {
+  plan.recursive_cte_ref(id).is_some()
+    || plan.sequence_of(id).is_some()
+    || plan.hierarchy_of(id).is_some()
+    || plan.cte_of(id).is_some()
+    || plan.dml_cte_li.iter().any(|(root, _)| *root == id)
+}
+
+/// Runs [`predicate_pushdown::push_predicate_down`] over `target` by
+/// temporarily swapping `plan.root`, returning the rewritten root id and
+/// whether any change occurred.
+fn push_predicate_down_at(plan: &mut PlanIr, target: PlanId) -> (PlanId, bool) {
+  let saved = plan.root;
+  plan.root = target;
+  let changed = predicate_pushdown::push_predicate_down(plan);
+  let new_target = plan.root;
+  plan.root = saved;
+  (new_target, changed)
+}
+
+/// Runs predicate pushdown over the main root, all `Slot::Subquery` roots, and
+/// the child subtrees of all CTE / DML-CTE roots.
+fn push_predicate_down_all_roots(plan: &mut PlanIr) -> bool {
+  let mut changed = predicate_pushdown::push_predicate_down(plan);
+
+  // Optimize every non-side-table `Slot::Subquery` root, updating all slots
+  // that share the rewritten root id.
+  let mut sub_roots: Vec<PlanId> = Vec::new();
+  for slot in &plan.slot_li {
+    if let Slot::Subquery(reference) = slot
+      && reference.plan != plan.root
+      && reference.plan.index() < plan.node_li.len()
+      && !is_side_table_root(plan, reference.plan)
+      && !sub_roots.contains(&reference.plan)
+    {
+      sub_roots.push(reference.plan);
+    }
+  }
+  for sub_root in sub_roots {
+    let (new_root, did_change) = push_predicate_down_at(plan, sub_root);
+    if did_change {
+      changed = true;
+    }
+    if new_root != sub_root {
+      for slot in &mut plan.slot_li {
+        if let Slot::Subquery(reference) = slot
+          && reference.plan == sub_root
+        {
+          reference.plan = new_root;
+        }
+      }
+    }
+  }
+
+  // Keep CTE and DML-CTE root `PlanId`s intact so `cte_of` / `CteRef` /
+  // `dml_cte_li` remain valid, while still pushing predicates inside their
+  // child subtrees.
+  let mut body_roots: Vec<PlanId> = Vec::with_capacity(plan.cte_li.len() + plan.dml_cte_li.len());
+  for cte in &plan.cte_li {
+    if !body_roots.contains(&cte.body) {
+      body_roots.push(cte.body);
+    }
+  }
+  for &(dml_root, _) in &plan.dml_cte_li {
+    if !body_roots.contains(&dml_root) {
+      body_roots.push(dml_root);
+    }
+  }
+  for body_root in body_roots {
+    if plan.recursive_cte_ref(body_root).is_some() {
+      continue;
+    }
+    let child_li: Vec<PlanId> = match plan.node(body_root) {
+      Some(
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Lateral { input, .. }
+        | PlanNode::CteRef(input),
+      ) => vec![*input],
+      Some(PlanNode::Aggregate(agg)) => vec![agg.input],
+      Some(PlanNode::Window(win)) => vec![win.input],
+      Some(PlanNode::Join(join)) => vec![join.left, join.right],
+      Some(PlanNode::SetOp { left, right, .. }) => vec![*left, *right],
+      _ => Vec::new(),
+    };
+    let mut new_child_li = Vec::with_capacity(child_li.len());
+    let mut body_changed = false;
+    for child in child_li {
+      if is_side_table_root(plan, child) {
+        new_child_li.push(child);
+        continue;
+      }
+      let (new_child, did_change) = push_predicate_down_at(plan, child);
+      if did_change {
+        changed = true;
+        body_changed = true;
+      }
+      new_child_li.push(new_child);
+    }
+    if !body_changed {
+      continue;
+    }
+    match plan.node_mut(body_root) {
+      Some(
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Lateral { input, .. }
+        | PlanNode::CteRef(input),
+      ) => {
+        if let Some(&first) = new_child_li.first() {
+          *input = first;
+        }
+      }
+      Some(PlanNode::Aggregate(agg)) => {
+        if let Some(&first) = new_child_li.first() {
+          agg.input = first;
+        }
+      }
+      Some(PlanNode::Window(win)) => {
+        if let Some(&first) = new_child_li.first() {
+          win.input = first;
+        }
+      }
+      Some(PlanNode::Join(join)) => {
+        if let (Some(&left), Some(&right)) = (new_child_li.first(), new_child_li.get(1)) {
+          join.left = left;
+          join.right = right;
+        }
+      }
+      Some(PlanNode::SetOp { left, right, .. }) => {
+        if let (Some(&l), Some(&r)) = (new_child_li.first(), new_child_li.get(1)) {
+          *left = l;
+          *right = r;
+        }
+      }
+      _ => {}
+    }
+  }
+
+  changed
 }

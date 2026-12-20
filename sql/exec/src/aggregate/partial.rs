@@ -19,6 +19,12 @@ pub struct PartialAggLayout {
   pub agg_state_li: Vec<PartialStateCol>,
   /// Positions of the group columns in the wire row.
   pub group_col_li: Vec<usize>,
+  /// Pushed grouping expressions aligned with `group_col_li`, in wire order.
+  ///
+  /// Populated directly by the DAG compiler so final aggregate lowering never
+  /// has to reconstruct functional-dependency key reduction. Empty for
+  /// synthetic layouts constructed without expression ids.
+  pub group_expr_li: Vec<anydb_expr::ExprId>,
   /// Whether the upstream partial aggregate emits groups in sorted key order.
   pub streamed: bool,
 }

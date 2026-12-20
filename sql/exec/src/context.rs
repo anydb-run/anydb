@@ -28,7 +28,6 @@ use hio::{
   sync::{AbortFut, AbortToken},
   time::{Sleep, sleep, sleep_until, timeout_at},
 };
-use ihash::HashMap;
 
 use crate::{
   checkpoint::{AmbientState, SyncCheckpoint, tick_due},
@@ -82,9 +81,13 @@ impl UsageDelta {
 }
 
 /// Core-local usage accumulator committed when the transaction ends.
+///
+/// Sessions normally stay bound to one `(org_id, db_id)`, so this keeps inline
+/// scalar slots instead of a per-session heap-allocated map.
 #[derive(Debug, Default)]
 pub struct UsageAccumulator {
-  bucket: HashMap<(OrgId, DatabaseId), UsageDelta>,
+  bound: Option<(OrgId, DatabaseId)>,
+  committed: UsageDelta,
   pending: UsageDelta,
   cpu_remainder_ns: u16,
 }
@@ -128,24 +131,37 @@ impl UsageAccumulator {
       .saturating_add(usage.write_byte_cnt);
   }
 
-  /// Commits the pending slice into one org-database bucket.
+  /// Commits the pending slice into the inline org-database slot.
+  ///
+  /// The caller forwards the returned delta immediately into the core-local
+  /// aggregation table, so a rare identity switch resets the inline slot
+  /// without allocating a map.
   pub fn commit(&mut self, org: OrgId, db: DatabaseId) -> UsageDelta {
     let delta = take(&mut self.pending);
     if !delta.is_zero() {
-      let entry = self.bucket.entry((org, db)).or_default();
-      entry.add(delta);
+      let key = (org, db);
+      if self.bound == Some(key) {
+        self.committed.add(delta);
+      } else {
+        self.bound = Some(key);
+        self.committed = delta;
+      }
     }
     delta
   }
 
-  /// Reads one committed bucket.
+  /// Reads the committed bucket when it matches `(org, db)`.
   pub fn bucket(&self, org: OrgId, db: DatabaseId) -> UsageDelta {
-    self.bucket.get(&(org, db)).copied().unwrap_or_default()
+    if self.bound == Some((org, db)) {
+      self.committed
+    } else {
+      UsageDelta::default()
+    }
   }
 
-  /// Number of org-database buckets.
-  pub fn bucket_cnt(&self) -> usize {
-    self.bucket.len()
+  /// Number of org-database buckets (`0` or `1` inline).
+  pub const fn bucket_cnt(&self) -> usize {
+    if self.bound.is_some() { 1 } else { 0 }
   }
 
   /// Uncommitted usage of the current statement.

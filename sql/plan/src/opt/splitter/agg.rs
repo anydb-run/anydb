@@ -422,7 +422,7 @@ pub(crate) fn agg_expr_identity_on_project(
 }
 
 /// Iterative structural equality check between two expressions in the same plan.
-pub(crate) fn expr_eq(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
+pub fn expr_eq(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
   let mut stack = vec![(left, right)];
   while let Some((a, b)) = stack.pop() {
     if a == b {

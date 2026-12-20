@@ -21,7 +21,7 @@ use anydb_base::{
 };
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::KvClient;
-use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, mpsc, oneshot};
+use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, oneshot};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
@@ -33,13 +33,18 @@ use crate::{
   error::{Error, Result},
   progress::{Checkpoint, MeterWriter},
   rollup::UsageRollup,
-  storage::StorageBatch,
+  storage::{StorageBatch, StorageGapKind},
   store::{FlushToken, UsageStore},
 };
 
 mod flush;
+mod local;
 
 use flush::InFlightBatch;
+pub use local::{
+  LOCAL_USAGE_FLUSH_THRESHOLD, LOCAL_USAGE_HARD_CAP, LocalUsageBatch, LocalUsageKey, LocalUsageMap,
+  LocalUsageValue,
+};
 
 /// Default number of messages one flush drains before persisting.
 pub const DEFAULT_FLUSH_DRAIN_LIMIT: usize = 4_096;
@@ -50,6 +55,8 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 pub(crate) enum UsageMsg {
   /// One fixed-size usage slice.
   Slice(UsageSlice),
+  /// One worker-aggregated usage batch transferred via `mem::take`.
+  Batch(LocalUsageBatch),
   /// A flush acknowledgement that must fire after the next durable write.
   Flush(OneshotTx<Result<()>>),
 }
@@ -127,6 +134,7 @@ impl UsageReceiver {
   ) -> Result<Option<UsageSlice>> {
     match race(budget, abort, self.rx.recv()).await? {
       Ok(UsageMsg::Slice(slice)) => Ok(Some(slice)),
+      Ok(UsageMsg::Batch(_)) => Ok(None),
       Ok(UsageMsg::Flush(ack_tx)) => {
         let _ = ack_tx.send(Err(Error::NotDurable));
         Ok(None)
@@ -180,6 +188,23 @@ impl UsageSink {
       .send(UsageMsg::Slice(slice))
       .await
       .map_err(|_| Error::ChannelClosed.into())
+  }
+
+  /// Sends one pre-aggregated local usage batch without blocking.
+  ///
+  /// # Errors
+  /// Returns ownership of the batch so the worker can keep aggregating locally.
+  pub fn try_send_batch(&self, batch: LocalUsageBatch) -> CoreResult<(), LocalUsageBatch> {
+    if batch.is_empty() {
+      return Ok(());
+    }
+    match self.tx.try_send(UsageMsg::Batch(batch)) {
+      Ok(()) => Ok(()),
+      Err(TrySendErr::Full(UsageMsg::Batch(batch)) | TrySendErr::Closed(UsageMsg::Batch(batch))) => {
+        Err(batch)
+      }
+      Err(_) => Ok(()),
+    }
   }
 
   /// Creates another producer endpoint with its own drop counter.
@@ -297,6 +322,43 @@ impl UsageCollector {
   /// Fold the slice returned by recv into this collector's shared batch.
   pub fn ingest(&mut self, slice: UsageSlice) {
     self.fold(slice);
+  }
+
+  /// Folds one worker-aggregated local usage batch directly into CPU, rollup
+  /// and storage batches without intermediate `Vec<StorageTransition>` copies.
+  ///
+  /// Returns the number of storage deltas rejected and recorded as gaps.
+  pub fn ingest_local_batch(
+    &mut self,
+    batch: LocalUsageBatch,
+    mut on_slice: impl FnMut(UsageSlice),
+  ) -> usize {
+    let mut rejected = 0_usize;
+    for (key, value) in batch {
+      if let Some(slice) = value.to_slice(key) {
+        on_slice(slice);
+        self.fold(slice);
+      }
+      if value.has_storage()
+        && let Some(owner) = key.owner()
+        && self
+          .storage
+          .record_preaggregated(
+            owner,
+            key.hour,
+            value.storage_max_at_ms,
+            value.storage_net_byte,
+            value.storage_weighted_byte_ms,
+          )
+          .is_err()
+      {
+        rejected = rejected.saturating_add(1);
+        let _ = self
+          .storage
+          .record_gap(owner, key.hour, StorageGapKind::Rejected);
+      }
+    }
+    rejected
   }
 
   fn fold(&mut self, mut slice: UsageSlice) -> bool {
@@ -423,6 +485,11 @@ impl UsageCollector {
             folded = folded.saturating_add(1);
           }
         }
+        Ok(UsageMsg::Batch(batch)) => {
+          let batch_len = batch.len();
+          self.ingest_local_batch(batch, &mut on_slice);
+          folded = folded.saturating_add(batch_len);
+        }
         Ok(UsageMsg::Flush(ack_tx)) if self.fenced => {
           let _ = ack_tx.send(Err(Error::StaleWriter));
         }
@@ -462,6 +529,10 @@ impl UsageCollector {
     let msg = race(budget, abort, self.rx.recv()).await?;
     match msg {
       Ok(UsageMsg::Slice(slice)) => Ok(Some(slice)),
+      Ok(UsageMsg::Batch(batch)) => {
+        self.ingest_local_batch(batch, |_| {});
+        Ok(None)
+      }
       Ok(UsageMsg::Flush(ack_tx)) => {
         self.pending_ack_li.push(ack_tx);
         Ok(None)
