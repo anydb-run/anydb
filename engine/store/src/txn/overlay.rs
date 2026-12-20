@@ -17,7 +17,9 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   SqlTxn,
-  types::{HeldLockMode, MutationOverlay, OverlayEntry, Savepoint, SsiRange, TxnLifecycle},
+  types::{
+    HeldLockMode, LocalKeyState, MutationOverlay, OverlayEntry, Savepoint, SsiRange, TxnLifecycle,
+  },
 };
 use crate::error::{Error, Result};
 
@@ -163,18 +165,32 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(out)
   }
 
-  /// Whether the latest local or flushed mutation of `key` is a delete.
+  /// Local occupancy state of `key` across the overlay and flushed chunks.
   ///
-  /// A pipelined flush hands deletions to TiKV without committing them, so the
-  /// overlay no longer records them and the flushed-delete tracking answers.
+  /// The overlay reflects the surviving savepoint stack; once a pipelined flush
+  /// moves a key into the KV buffer, `flushed_delete_li` distinguishes a
+  /// pending delete from a live flushed value.
   #[inline]
-  pub(crate) fn is_deleted(&self, key: &[u8]) -> bool {
-    if let Some(stack) = self.write_ref().and_then(|state| state.overlay.get(key)) {
-      return stack.last().is_some_and(|entry| entry.value.is_none());
+  pub fn local_key_state(&self, key: &[u8]) -> LocalKeyState {
+    if let Some(state) = self.write_ref() {
+      if let Some(stack) = state.overlay.get(key)
+        && let Some(last) = stack.last()
+      {
+        return if last.value.is_some() {
+          LocalKeyState::Occupied
+        } else {
+          LocalKeyState::Deleted
+        };
+      }
+      if state.flushed_delete_li.contains(key) {
+        return LocalKeyState::Deleted;
+      }
     }
-    self
-      .write_ref()
-      .is_some_and(|state| state.flushed_delete_li.contains(key))
+    if self.txn.state().is_flushed_key(key) {
+      LocalKeyState::Occupied
+    } else {
+      LocalKeyState::Unwritten
+    }
   }
 
   /// Depth that owns the first-change assertion of `key`, if any.

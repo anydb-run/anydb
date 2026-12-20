@@ -177,7 +177,9 @@ impl TiKvClient {
     // Build the cache key from the exact wire request sent to TiKV. The probe
     // sets `cache_if_match_version` only when the cached entry still covers
     // this region and snapshot timestamp.
-    let cache_probe = self.prepare_copr_cache(&mut base_request, current.id);
+    let cache_probe = self
+      .prepare_copr_cache_async(&mut base_request, current.id)
+      .await;
     let busy_threshold_ms = call.context.as_ref().map_or(0, |ctx| ctx.busy_threshold_ms);
     let (primary_peer, backup_peer) = if mode.is_stale() {
       select_stale_peer_pair(&self.transport, &current, self.transport.next_peer_cursor())
@@ -328,7 +330,9 @@ impl TiKvClient {
         error: KvError::Coprocessor("tikv rejected the request range"),
       });
     }
-    let cache_stat = self.finish_copr_cache(&cache_probe, current.id, &mut resp)?;
+    let cache_stat = self
+      .finish_copr_cache_async(&cache_probe, current.id, &mut resp)
+      .await?;
     Ok((resp, current, cache_stat))
   }
 

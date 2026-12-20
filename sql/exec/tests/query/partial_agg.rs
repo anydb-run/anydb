@@ -443,6 +443,7 @@ impl LeafBuilder for PartialLeaf {
         variance: None,
       }],
       group_col_li: Vec::new(),
+      streamed: false,
     })
   }
 }

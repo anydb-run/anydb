@@ -3,7 +3,7 @@ use anydb_exec::{BoundScalar, ChunkRowsExec, CorrelatedExecMode, CorrelatedMode,
 use anydb_expr::ExprNode;
 use anydb_plan::{PlanIr, PlanNode, SequenceCall, SequenceCallKind, Slot, SubqueryKind, SubqueryRef};
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::{MockRuntime, sync::AbortSource};
+use hio::{MockRuntime, Runtime, sync::AbortSource};
 use std::{cell::Cell, cell::RefCell, env, error, fs, process, rc::Rc};
 
 use super::{TestResult, int, int4, decimal, ty, CountingRowSource, InFilterSpec, compile_in_filter_plan, drain_exec};
@@ -373,7 +373,7 @@ fn decorrelated_in_evaluates_lhs_once_per_outer_row() -> TestResult {
 
 #[test]
 fn decorrelated_in_enforces_work_mem_and_spills_preserving_3vl() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     // 1) Without spill manager and tight `work_mem`, DecorrelatedIn must reject with WorkMemExceeded.
     let mut plan = PlanIr::default();

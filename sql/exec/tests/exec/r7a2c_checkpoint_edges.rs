@@ -21,7 +21,7 @@ use anydb_exec::{
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{FrameExclusion, FrameUnit};
-use hio::{MockRuntime, sync::AbortSource};
+use hio::{MockRuntime, Runtime, sync::AbortSource};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -315,7 +315,7 @@ fn array_table_functions_observe_cpu_limit() -> TestResult {
 
 #[test]
 fn spilled_aggregate_observes_cpu_limit() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row_li: Vec<DataRow> = (0..40_000i64)
       .map(|value| vec![int(value), int(1)])

@@ -34,7 +34,7 @@ use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use anydb_tuple::KeyDatum;
 use hio::{
-  MockRuntime,
+  MockRuntime, Runtime,
   sync::{AbortSource, Mutex},
 };
 use prost::Message;

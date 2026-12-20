@@ -14,7 +14,7 @@ use anydb_exec::{
   SpillBackend, SpillManager, ValuesExec,
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::MockRuntime;
+use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type SpillSortOutcome = Result<(usize, Vec<DataRow>), Box<dyn error::Error>>;
@@ -107,7 +107,7 @@ fn run_spilled_sort(row_li: Vec<DataRow>) -> SpillSortOutcome {
   .with_work_mem(1)
   .with_spill(spill);
   let mut exec = PhysExec::Sort(Box::new(sorted));
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   update_watch(|state| {
     state.target_byte = WATCH_INDEX_BYTE;
     state.hit_cnt = 0;

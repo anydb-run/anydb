@@ -136,6 +136,7 @@ impl LeafBuilder for TestLeaf {
         variance: None,
       }],
       group_col_li: vec![1, 2],
+      streamed: false,
     })
   }
 }

@@ -146,7 +146,7 @@ fn cmp_datum_orders_oid_and_non_finite_numeric_against_int8() {
 
 #[test]
 fn distinct_spills_to_partitions_under_tight_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row_li: Vec<DataRow> = (0..200)
       .map(|value| vec![OwnedDatum::Int8(value % 7)])
@@ -171,7 +171,7 @@ fn distinct_spills_to_partitions_under_tight_work_mem() -> TestResult {
 
 #[test]
 fn distinct_reset_discards_a_partially_read_spill() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let delta = Rc::new(RefCell::new(
       (0..64)
@@ -274,7 +274,7 @@ fn aggregate_without_a_spill_device_reports_the_memory_limit() -> TestResult {
 
 #[test]
 fn aggregate_streams_disk_spill_partitions_within_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row_cnt = 3_000i64;
     let row_li: Vec<DataRow> = (0..row_cnt)
@@ -327,7 +327,7 @@ fn spilled_partition_without_a_device_reports_the_memory_limit() -> TestResult {
 
 #[test]
 fn aggregate_sub_spills_a_skewed_partition_under_tight_memory() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row_li: Vec<DataRow> = (0..200)
       .map(|value| vec![OwnedDatum::Int8(value), OwnedDatum::Int8(1)])
@@ -414,7 +414,7 @@ fn percentile_filtered_group_checks_an_independent_fraction() -> TestResult {
 
 #[test]
 fn hash_agg_large_cardinality_spills_with_bounded_memory() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row_cnt = 200usize;
     let rows: Vec<DataRow> = (0..row_cnt)
@@ -552,7 +552,7 @@ fn distinct_streams_large_input_in_first_seen_order() -> TestResult {
 
 #[test]
 fn distinct_spill_preserves_null_and_first_row() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut input_row_li = Vec::new();
     let mut expected = Vec::new();

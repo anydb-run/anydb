@@ -1,6 +1,9 @@
 use std::thread;
 
-use hio::IoError;
+use hio::{
+  ErrorKind, IoError, PlatDriver,
+  fs::{File, IoClass, IoOpKind, IoSched, OpenOpt},
+};
 use ihash::IHasher;
 
 /// Container magic of one sealed run.
@@ -93,10 +96,18 @@ pub struct SpillRun {
   pub byte_len: usize,
 }
 
+/// Upper preallocation hint for reading one whole sealed spill run.
+const MAX_SPILL_READ_PREALLOC: u64 = 1024 * 1024 * 1024;
+
 /// Synchronous discard plus asynchronous transfer contract of one spill device.
 pub trait SpillDevice {
   /// Writes one sealed run.
   fn write(&mut self, id: u64, raw: &[u8]) -> impl Future<Output = Result<()>>;
+
+  /// Writes one sealed run by moving an owned buffer without extra copying.
+  fn write_owned(&mut self, id: u64, raw: Vec<u8>) -> impl Future<Output = Result<()>> {
+    async move { self.write(id, &raw).await }
+  }
 
   /// Reads one sealed run.
   fn read(&self, id: u64) -> impl Future<Output = Result<Vec<u8>>>;
@@ -127,17 +138,24 @@ pub trait SpillDevice {
   fn byte_cnt(&self) -> usize;
 }
 
-/// `hio::fs` device writing each run under one temporary directory.
+/// `hio::fs` device keeping one persistent [`hio::fs::File`] handle per run.
 ///
-/// Writes go through [`AlignedBuf`] so a direct-I/O driver receives a
-/// sector-aligned source buffer, and `discard` removes the physical
-/// `spill-{id}.run` file instead of only forgetting its accounting.
+/// Handles stay open across sequential appends and random block reads so
+/// `io_uring` reuses fixed descriptor slots instead of reopening per block.
+/// Writes consume owned `Vec<u8>` buffers via [`SpillDevice::write_owned`]
+/// without copying into a temporary `AlignedBuf`, and every transfer acquires
+/// admission from [`hio::fs::IoSched`] under the configured [`hio::fs::IoClass`].
 pub struct HioSpillDevice {
   root: PathBuf,
   tag: u64,
   path_li: HashMap<u64, PathBuf>,
+  file_map: RefCell<HashMap<u64, Rc<File>>>,
   byte_map: HashMap<u64, usize>,
   byte_cnt: usize,
+  io_sched: Rc<IoSched>,
+  io_class: IoClass,
+  open_cnt: Cell<u64>,
+  close_cnt: Cell<u64>,
 }
 
 impl HioSpillDevice {
@@ -149,9 +167,58 @@ impl HioSpillDevice {
       // identifiers from colliding on the same physical file.
       tag: next_device_tag(),
       path_li: HashMap::default(),
+      file_map: RefCell::new(HashMap::default()),
       byte_map: HashMap::default(),
       byte_cnt: 0,
+      io_sched: Rc::new(IoSched::with_default()),
+      io_class: IoClass::BACKGROUND,
+      open_cnt: Cell::new(0),
+      close_cnt: Cell::new(0),
     }
+  }
+
+  /// Attaches a shared per-core [`hio::fs::IoSched`] to arbitrate spill I/O.
+  #[must_use]
+  pub fn with_io_sched(mut self, io_sched: Rc<IoSched>) -> Self {
+    self.io_sched = io_sched;
+    self
+  }
+
+  /// Selects the [`hio::fs::IoClass`] used for spill reads and writes.
+  #[must_use]
+  pub const fn with_io_class(mut self, io_class: IoClass) -> Self {
+    self.io_class = io_class;
+    self
+  }
+
+  /// Shared scheduler backing this device.
+  #[inline]
+  pub fn io_sched(&self) -> &Rc<IoSched> {
+    &self.io_sched
+  }
+
+  /// Configured I/O priority class of this device.
+  #[inline]
+  pub const fn io_class(&self) -> IoClass {
+    self.io_class
+  }
+
+  /// Number of `open` calls issued by this device.
+  #[inline]
+  pub fn open_cnt(&self) -> u64 {
+    self.open_cnt.get()
+  }
+
+  /// Number of asynchronous `file.close()` calls completed by this device.
+  #[inline]
+  pub fn close_cnt(&self) -> u64 {
+    self.close_cnt.get()
+  }
+
+  /// Number of persistent run handles currently cached open.
+  #[inline]
+  pub fn open_file_cnt(&self) -> usize {
+    self.file_map.borrow().len()
   }
 
   /// Device root.
@@ -162,23 +229,86 @@ impl HioSpillDevice {
   fn path_of(&self, id: u64) -> PathBuf {
     self.root.join(format!("spill-{}-{id}.run", self.tag))
   }
+
+  fn active_driver() -> Result<Rc<PlatDriver>> {
+    hio::try_current_driver().ok_or_else(|| Error::Io(Box::new(IoError::new(ErrorKind::Unsupported))))
+  }
+
+  async fn get_or_open_file(&self, id: u64) -> Result<Rc<File>> {
+    if let Some(file) = self.file_map.borrow().get(&id).cloned() {
+      return Ok(file);
+    }
+    let driver = Self::active_driver()?;
+    let path = self.path_of(id);
+    let file = File::open(driver, &path).await?;
+    self.open_cnt.set(self.open_cnt.get().saturating_add(1));
+    let file = Rc::new(file);
+    self.file_map.borrow_mut().insert(id, Rc::clone(&file));
+    Ok(file)
+  }
+
+  /// Asynchronously closes one run's persistent handle when unshared.
+  pub async fn close_run(&mut self, id: u64) -> Result<()> {
+    let Some(file) = self.file_map.borrow_mut().remove(&id) else {
+      return Ok(());
+    };
+    if let Ok(file) = Rc::try_unwrap(file) {
+      file.close().await?;
+      self.close_cnt.set(self.close_cnt.get().saturating_add(1));
+    }
+    Ok(())
+  }
+
+  /// Asynchronously closes every persistent run handle owned by this device.
+  pub async fn close_all(&mut self) -> Result<()> {
+    let id_li: Vec<u64> = self.file_map.borrow().keys().copied().collect();
+    for id in id_li {
+      self.close_run(id).await?;
+    }
+    Ok(())
+  }
 }
 
 impl SpillDevice for HioSpillDevice {
   fn write(&mut self, id: u64, raw: &[u8]) -> impl Future<Output = Result<()>> {
+    let owned = raw.to_vec();
+    self.write_owned(id, owned)
+  }
+
+  fn write_owned(&mut self, id: u64, raw: Vec<u8>) -> impl Future<Output = Result<()>> {
     let path = self.path_of(id);
     let len = raw.len();
     // Register the path before the write so a cancelled or failed write still
     // has a teardown record and never leaks a file.
     self.path_li.insert(id, path.clone());
+    let prev_file = self.file_map.borrow_mut().remove(&id);
     async move {
-      if hio::try_current_driver().is_some() {
-        write_owned(&path, AlignedBuf::from_slice(raw)).await?;
-      } else {
-        // Unit tests and embedded runs execute without a `hio` driver, so the
-        // file device falls back to the blocking standard library.
-        fs::write(&path, raw).map_err(IoError::from)?;
+      if let Some(prev) = prev_file
+        && let Ok(prev) = Rc::try_unwrap(prev)
+      {
+        let _ = prev.close().await;
+        self.close_cnt.set(self.close_cnt.get().saturating_add(1));
       }
+      let driver = Self::active_driver()?;
+      let _permit = self
+        .io_sched
+        .acquire(self.io_class, IoOpKind::Write, len)
+        .await;
+      let file = OpenOpt::new(driver)
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .await?;
+      self.open_cnt.set(self.open_cnt.get().saturating_add(1));
+      let (result, _) = file.write_all_at(raw, 0).await;
+      if let Err(err) = result {
+        let _ = file.close().await;
+        self.close_cnt.set(self.close_cnt.get().saturating_add(1));
+        return Err(Error::Io(Box::new(err)));
+      }
+      self.file_map.borrow_mut().insert(id, Rc::new(file));
       if let Some(previous) = self.byte_map.insert(id, len) {
         self.byte_cnt = self.byte_cnt.saturating_sub(previous);
       }
@@ -188,58 +318,64 @@ impl SpillDevice for HioSpillDevice {
   }
 
   fn read(&self, id: u64) -> impl Future<Output = Result<Vec<u8>>> {
-    let path = self.path_of(id);
+    let size_hint = self.byte_map.get(&id).copied().unwrap_or(0);
     async move {
-      if hio::try_current_driver().is_some() {
-        Ok(read(path).await?)
-      } else {
-        Ok(fs::read(path).map_err(IoError::from)?)
-      }
+      let file = self.get_or_open_file(id).await?;
+      let _permit = self
+        .io_sched
+        .acquire(self.io_class, IoOpKind::Read, size_hint)
+        .await;
+      Ok(file.read_to_end(0, MAX_SPILL_READ_PREALLOC).await?)
     }
   }
 
-  fn read_range(
-    &self,
-    id: u64,
-    offset: usize,
-    len: usize,
-  ) -> impl Future<Output = Result<Vec<u8>>> {
-    let path = self.path_of(id);
-    async move {
-      let offset_u64 =
-        u64::try_from(offset).map_err(|_| Error::CorruptSpill("run range overflows"))?;
-      if hio::try_current_driver().is_none() {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = fs::File::open(path).map_err(IoError::from)?;
-        file
-          .seek(SeekFrom::Start(offset_u64))
-          .map_err(IoError::from)?;
-        let mut buf = vec![0u8; len];
-        file.read_exact(&mut buf).map_err(IoError::from)?;
-        return Ok(buf);
-      }
-      let file = open(path).await?;
-      let buf = vec![0u8; len];
-      let (result, buf) = file.read_exact_at(buf, offset_u64).await;
-      result?;
-      Ok(buf)
+  async fn read_range(&self, id: u64, offset: usize, len: usize) -> Result<Vec<u8>> {
+    let offset_u64 =
+      u64::try_from(offset).map_err(|_| Error::CorruptSpill("run range overflows"))?;
+    if len == 0 {
+      return Ok(Vec::new());
     }
+    let file = self.get_or_open_file(id).await?;
+    let _permit = self
+      .io_sched
+      .acquire(self.io_class, IoOpKind::Read, len)
+      .await;
+    let buf = vec![0u8; len];
+    let (result, buf) = file.read_exact_at(buf, offset_u64).await;
+    result?;
+    Ok(buf)
   }
 
   fn discard(&mut self, id: u64) {
+    let file = self.file_map.borrow_mut().remove(&id);
     if let Some(path) = self.path_li.remove(&id) {
       let len = self.byte_map.remove(&id).unwrap_or_default();
       self.byte_cnt = self.byte_cnt.saturating_sub(len);
       let spawn_path = path.clone();
-      if let Ok(handle) = hio::try_spawn_local(async move {
+      let spawned = hio::try_spawn_local(async move {
+        if let Some(file) = file
+          && let Ok(file) = Rc::try_unwrap(file)
+        {
+          let _ = file.close().await;
+        }
         let _ = remove_file(spawn_path).await;
-      }) {
+      });
+      if let Ok(handle) = spawned {
         drop(handle);
       } else {
-        // Outside a `hio` runtime the local spawn cannot own the deletion, so
-        // fall back to the synchronous removal instead of leaking the file.
+        // Dropping `spawned` already released the handle before removing the
+        // file during out-of-runtime `Drop` teardown, preventing temp leaks.
+        drop(spawned);
         let _ = fs::remove_file(path);
       }
+    } else if let Some(file) = file
+      && let Ok(handle) = hio::try_spawn_local(async move {
+        if let Ok(file) = Rc::try_unwrap(file) {
+          let _ = file.close().await;
+        }
+      })
+    {
+      drop(handle);
     }
   }
 
@@ -270,7 +406,11 @@ impl SpillBackend {
   /// clones its root directory without sharing sealed runs.
   pub fn fresh(&self) -> Self {
     match self {
-      Self::Hio(device) => Self::Hio(HioSpillDevice::new(device.root().clone())),
+      Self::Hio(device) => Self::Hio(
+        HioSpillDevice::new(device.root().clone())
+          .with_io_sched(Rc::clone(device.io_sched()))
+          .with_io_class(device.io_class()),
+      ),
     }
   }
 }
@@ -279,6 +419,12 @@ impl SpillDevice for SpillBackend {
   async fn write(&mut self, id: u64, raw: &[u8]) -> Result<()> {
     match self {
       Self::Hio(device) => device.write(id, raw).await,
+    }
+  }
+
+  async fn write_owned(&mut self, id: u64, raw: Vec<u8>) -> Result<()> {
+    match self {
+      Self::Hio(device) => device.write_owned(id, raw).await,
     }
   }
 

@@ -113,13 +113,15 @@ impl ByteHistogram {
     if self.total == 0 {
       return 0.0;
     }
-    let Some(bucket) = self
+    let idx = self
       .bucket_li
-      .iter()
-      .find(|bucket| bucket.lower.as_slice() <= key && key <= bucket.upper.as_slice())
-    else {
+      .partition_point(|bucket| bucket.upper.as_slice() < key);
+    let Some(bucket) = self.bucket_li.get(idx) else {
       return 0.0;
     };
+    if key < bucket.lower.as_slice() {
+      return 0.0;
+    }
     if key == bucket.upper.as_slice() && bucket.repeat > 0 {
       return (bucket.repeat as f64 / self.total as f64).clamp(0.0, 1.0);
     }
@@ -146,18 +148,21 @@ impl ByteHistogram {
     {
       return self.selectivity_eq(low);
     }
+    let start = low.map_or(0, |bound| {
+      self
+        .bucket_li
+        .partition_point(|bucket| bucket.upper.as_slice() < bound)
+    });
+    let end = high.map_or(self.bucket_li.len(), |bound| {
+      self
+        .bucket_li
+        .partition_point(|bucket| bucket.lower.as_slice() <= bound)
+    });
+    if start >= end {
+      return 0.0;
+    }
     let mut hit = 0.0_f64;
-    for bucket in &self.bucket_li {
-      if let Some(high) = high
-        && high < bucket.lower.as_slice()
-      {
-        continue;
-      }
-      if let Some(low) = low
-        && low > bucket.upper.as_slice()
-      {
-        continue;
-      }
+    for bucket in &self.bucket_li[start..end] {
       // Key bytes are not arithmetic; a fully covered bucket counts whole and a
       // partially covered bucket uses its distinct count as the width proxy.
       let fully_covered = low.is_none_or(|low| low <= bucket.lower.as_slice())
@@ -635,8 +640,9 @@ fn null_frac_of(null_cnt: u64, row_cnt: u64) -> f64 {
 /// Rank correlation between physical row order and key order.
 ///
 /// Returns `1` for a sorted column, `-1` for a reversed one and `0` for an
-/// uncorrelated shuffle. The estimator is Spearman's rank correlation, which
-/// needs only the sample order and avoids a second pass over numeric values.
+/// uncorrelated shuffle. Uses Spearman's rank correlation with average ranks
+/// for ties, computed via the Pearson correlation of position and value ranks
+/// so duplicate values remain accurate across the full `[-1, 1]` range.
 fn correlation_of(sample_li: &[Vec<u8>]) -> f64 {
   let n = sample_li.len();
   if n <= 1 {
@@ -644,20 +650,39 @@ fn correlation_of(sample_li: &[Vec<u8>]) -> f64 {
   }
   let mut order_li: Vec<usize> = (0..n).collect();
   order_li.sort_unstable_by(|left, right| sample_li[*left].cmp(&sample_li[*right]));
-  let mut rank_li = vec![0usize; n];
-  for (rank, index) in order_li.into_iter().enumerate() {
-    rank_li[index] = rank;
+  let mut rank_li = vec![0.0_f64; n];
+  let mut start = 0usize;
+  while start < n {
+    let mut end = start + 1;
+    while end < n && sample_li[order_li[end]] == sample_li[order_li[start]] {
+      end += 1;
+    }
+    // Average rank across tied positions `[start, end)`.
+    let avg_rank = (start + end - 1) as f64 * 0.5;
+    for &index in &order_li[start..end] {
+      rank_li[index] = avg_rank;
+    }
+    start = end;
   }
-  let squared: f64 = rank_li
-    .iter()
-    .enumerate()
-    .map(|(position, rank)| {
-      let delta = *rank as f64 - position as f64;
-      delta * delta
-    })
-    .sum();
-  let denominator = (n * (n * n - 1)) as f64;
-  (1.0 - 6.0 * squared / denominator).clamp(-1.0, 1.0)
+  let mean = (n - 1) as f64 * 0.5;
+  let mut cov = 0.0_f64;
+  let mut var_x = 0.0_f64;
+  let mut var_y = 0.0_f64;
+  for (position, &rank) in rank_li.iter().enumerate() {
+    let dx = position as f64 - mean;
+    let dy = rank - mean;
+    cov += dx * dy;
+    var_x += dx * dx;
+    var_y += dy * dy;
+  }
+  if var_y == 0.0 {
+    return 1.0;
+  }
+  let denom = (var_x * var_y).sqrt();
+  if denom == 0.0 {
+    return 1.0;
+  }
+  (cov / denom).clamp(-1.0, 1.0)
 }
 
 /// Statistics of one table.

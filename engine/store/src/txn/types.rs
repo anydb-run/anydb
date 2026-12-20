@@ -272,6 +272,17 @@ pub struct RollbackReport {
   pub removed_notice_n: usize,
 }
 
+/// Local transaction occupancy state of one logical key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKeyState {
+  /// Neither the local overlay nor any pipelined flush wrote this key.
+  Unwritten,
+  /// The latest local or flushed mutation deleted this key.
+  Deleted,
+  /// The latest local or flushed mutation holds a live value for this key.
+  Occupied,
+}
+
 /// Billing holder and encoded logical bytes of one object state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageHolder {

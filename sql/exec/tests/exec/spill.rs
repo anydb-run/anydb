@@ -12,7 +12,7 @@ use anydb_exec::{
   DataChunk, ExecContext, HioSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillManager,
   SpillRunReader, sorted_key,
 };
-use hio::MockRuntime;
+use hio::Runtime;
 
 use crate::mem_spill::MemSpillDevice;
 
@@ -44,7 +44,7 @@ fn chunk(item_li: &[(i64, &str)]) -> Result<DataChunk, Box<dyn error::Error>> {
 
 #[test]
 fn hash_run_filter_prunes_absent_partition() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
@@ -88,7 +88,7 @@ fn hash_run_filter_prunes_absent_partition() -> TestResult {
 
 #[test]
 fn sorted_run_digest_prunes_disjoint_key() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
@@ -129,7 +129,7 @@ fn sorted_run_digest_prunes_disjoint_key() -> TestResult {
 
 #[test]
 fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
@@ -178,7 +178,7 @@ fn corrupted_filter_checksum_falls_back_to_scan() -> TestResult {
 
 #[test]
 fn zero_column_rows_roundtrip() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
@@ -205,7 +205,7 @@ fn zero_column_rows_roundtrip() -> TestResult {
 
 #[test]
 fn drop_cleans_every_run() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
@@ -225,7 +225,7 @@ fn drop_cleans_every_run() -> TestResult {
 
 #[test]
 fn discard_subtracts_only_the_discarded_run() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
@@ -260,7 +260,7 @@ fn discard_subtracts_only_the_discarded_run() -> TestResult {
 
 #[test]
 fn production_spill_backend_persists_runs_to_disk() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let root = hio_root();
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
@@ -282,7 +282,7 @@ fn production_spill_backend_persists_runs_to_disk() -> TestResult {
 
 #[test]
 fn run_reader_streams_whole_blocks_as_chunks() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);

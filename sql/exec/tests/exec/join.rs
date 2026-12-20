@@ -43,7 +43,7 @@ fn hash_join_supports_every_kind_and_not_in_null() -> TestResult {
 
 #[test]
 fn external_sort_is_ordered() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = value_exec(
       vec![SqlType::Int8],
@@ -196,7 +196,7 @@ fn hash_join_anti_null_aware_handles_null_probe_rows() -> TestResult {
 
 #[test]
 fn grace_hash_join_streams_partitions_under_tight_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let cell = |value: i64| OwnedDatum::Int8(value);
     let build = value_exec(
@@ -227,7 +227,7 @@ fn grace_hash_join_streams_partitions_under_tight_work_mem() -> TestResult {
 
 #[test]
 fn grace_anti_null_aware_keeps_per_column_semantics() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let cell = |value: i64| OwnedDatum::Int8(value);
     let build = value_exec(
@@ -258,7 +258,7 @@ fn grace_anti_null_aware_keeps_per_column_semantics() -> TestResult {
 
 #[test]
 fn grace_anti_null_aware_checks_null_probe_against_all_build_rows() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let cell = |value: i64| OwnedDatum::Int8(value);
     let build = value_exec(
@@ -295,7 +295,7 @@ fn grace_anti_null_aware_checks_null_probe_against_all_build_rows() -> TestResul
 
 #[test]
 fn grace_hash_join_keeps_every_build_row_beyond_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row = |value: i64| vec![OwnedDatum::Int8(value)];
     let mut build_row_li: Vec<DataRow> = (0..150).map(row).collect();
@@ -323,7 +323,7 @@ fn grace_hash_join_keeps_every_build_row_beyond_work_mem() -> TestResult {
 
 #[test]
 fn grace_hash_join_full_join_emits_spilled_unmatched_build() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row = |value: i64| vec![OwnedDatum::Int8(value)];
     let build_row_li: Vec<DataRow> = (0..90).map(row).collect();
@@ -358,7 +358,7 @@ fn grace_hash_join_full_join_emits_spilled_unmatched_build() -> TestResult {
 
 #[test]
 fn grace_hash_join_semi_and_anti_keep_one_copy() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row = |value: i64| vec![OwnedDatum::Int8(value)];
     let build_row_li: Vec<DataRow> = vec![row(1), row(1), row(2), row(3)];
@@ -388,7 +388,7 @@ fn grace_hash_join_semi_and_anti_keep_one_copy() -> TestResult {
 
 #[test]
 fn sorted_reset_drops_previous_spill_runs() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = value_exec(
       vec![SqlType::Int8],
@@ -470,7 +470,7 @@ fn hash_join_keeps_exact_snowflake_identifier_keys() -> TestResult {
 
 #[test]
 fn sort_uses_compact_keys_for_a_high_column_slot() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let rows = vec![
       vec![

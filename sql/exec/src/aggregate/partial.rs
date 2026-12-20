@@ -19,6 +19,8 @@ pub struct PartialAggLayout {
   pub agg_state_li: Vec<PartialStateCol>,
   /// Positions of the group columns in the wire row.
   pub group_col_li: Vec<usize>,
+  /// Whether the upstream partial aggregate emits groups in sorted key order.
+  pub streamed: bool,
 }
 
 /// Partial variance state following the parallel Chan/Welford formulation.

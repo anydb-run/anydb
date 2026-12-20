@@ -80,6 +80,14 @@ impl TableLockCache {
     scopes.insert(key);
   }
 
+  fn remove(&self, key: TableLockScopeKey) {
+    self.scopes.borrow_mut().remove(&key);
+  }
+
+  fn clear(&self) {
+    self.scopes.borrow_mut().clear();
+  }
+
   fn next_req_id(&self) -> u64 {
     let req_id = self.next_req_id.get();
     self.next_req_id.set(req_id.wrapping_add(1));
@@ -221,6 +229,18 @@ fn conflict_mode_mask(mode: u8) -> u16 {
 }
 
 impl<B: KvClient> Catalog<B> {
+  /// Drops the verified-empty table-lock cache entry for one relation scope.
+  pub fn invalidate_table_lock_empty(&self, scope: TableLockScope) {
+    self
+      .table_lock_empty
+      .remove(table_lock_scope_key(scope));
+  }
+
+  /// Drops every verified-empty table-lock cache entry in this catalog instance.
+  pub fn clear_table_lock_empty(&self) {
+    self.table_lock_empty.clear();
+  }
+
   /// Whether the compute node behind `owner_id` no longer holds a live lease.
   ///
   /// A missing node lease is treated as live, matching the advisory conflict
@@ -369,6 +389,9 @@ impl<B: KvClient> Catalog<B> {
         );
       }
       mutation_li.push(guard_put(&guard_key, guard, mode_mask));
+      // Evict any cached empty-scope entry before writing so local read-only
+      // conflict checks observe this lock even before CDC delivers updates.
+      self.table_lock_empty.remove(table_lock_scope_key(scope));
       let pending = TableLockPending {
         req_id: self.table_lock_empty.next_req_id(),
         scope,

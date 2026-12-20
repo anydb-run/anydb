@@ -294,7 +294,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
       id
     };
     let mut guard = DeviceGuard::take(&self.core)?;
-    let result = ctx.race(guard.device_mut()?.write(id, &out)).await;
+    let result = ctx.race(guard.device_mut()?.write_owned(id, out)).await;
     drop(guard);
     result??;
     let mut core = self.core.borrow_mut();

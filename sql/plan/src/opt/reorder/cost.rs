@@ -200,10 +200,13 @@ impl CostEstimator<'_> {
         };
         (rows, rows.mul_add(0.01, 0.1), 8.0)
       }
-      PlanNode::Sort { .. }
-      | PlanNode::Window(_)
-      | PlanNode::Lateral { .. }
-      | PlanNode::CteRef(_) => (child_row, child_row.mul_add(0.01, 0.1), 8.0),
+      PlanNode::Sort { .. } => {
+        let sort_work = child_row * child_row.max(1.0).log2().max(1.0);
+        (child_row, sort_work.mul_add(0.01, 0.1), 8.0)
+      }
+      PlanNode::Window(_) | PlanNode::Lateral { .. } | PlanNode::CteRef(_) => {
+        (child_row, child_row.mul_add(0.01, 0.1), 8.0)
+      }
       PlanNode::Limit { limit, offset, .. } => {
         let rows = estimate_limit_rows(self.plan, *limit, *offset, child_row);
         (rows, rows.mul_add(0.01, 0.1), 8.0)

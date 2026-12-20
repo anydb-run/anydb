@@ -7,6 +7,7 @@
 mod batch_route;
 mod context;
 mod copr;
+mod copr_cache_mesh;
 mod copr_retry;
 mod destroy;
 mod fanout;
@@ -31,20 +32,23 @@ use std::{
 
 use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget, precheck};
 use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
-use anydb_kv_proto::kvrpcpb;
+use anydb_kv_proto::{coprocessor, kvrpcpb};
 use hio::sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 pub(super) use support::{copr_wire_range_li, decode_region_bound, empty_copr_batch};
 
-use self::route_refresh::map_flow_error;
+use self::{
+  copr_cache_mesh::{CoprCacheHandle, build_copr_cache_mesh, clear_sharded_cache, current_sharded_cache},
+  route_refresh::map_flow_error,
+};
 use crate::{
   backend::{
     CoprReq, DestroyReq, GetReq, KeyLi, KeyPage, KvClient, KvIdentity, PairLi, Route, ScanLockReq,
     ScanLockResp, ScanReq, ValueLi,
   },
   cdc::GrpcCdcSource,
-  copr::{CoprBatch, CoprCache, CoprCacheCfg},
+  copr::{CoprBatch, CoprCache, CoprCacheCfg, CoprCacheProbe, CoprCacheStat},
   error::{KvError, KvResult},
   join::{FanoutCfg, FanoutCtx},
   keyspace::{DEFAULT_RESOURCE_GROUP, KeyspaceCodec},
@@ -128,7 +132,7 @@ pub struct TiKvClient {
   /// TiKV resource control group attached to every outbound request context.
   resource_group: LocalHipStr<'static>,
   /// Client-side coprocessor response cache, shared by every clone of this view.
-  copr_cache: Option<Rc<RefCell<CoprCache>>>,
+  copr_cache: Option<CoprCacheHandle>,
 }
 
 impl TiKvClient {
@@ -137,9 +141,32 @@ impl TiKvClient {
   /// Default maximum in-flight key/value payload bytes per write or cleanup fan-out.
   pub const WRITE_INFLIGHT_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 
+  /// Builds one installer closure per SQL worker core for the lock-free sharded coprocessor cache.
+  ///
+  /// Calling the returned closure inside each worker core's `hio` runtime installs
+  /// its `!Send` shard (`total_budget / worker_cnt`) and starts the local `Mux`
+  /// service task for remote SPSC ring lookups and fills.
+  pub fn build_copr_cache_mesh(
+    cfg: CoprCacheCfg,
+    worker_cnt: usize,
+  ) -> KvResult<Vec<impl FnOnce() + Send + 'static>> {
+    build_copr_cache_mesh(cfg, worker_cnt)
+  }
+
+  /// Stops and removes the sharded coprocessor cache installed on the calling core.
+  pub fn clear_copr_cache_shard() {
+    clear_sharded_cache();
+  }
+
   /// Wraps a shared [`TiKvTransport`] for one API v2 `keyspace`.
   pub fn from_transport(transport: TiKvTransport, keyspace: KeyspaceCodec) -> Self {
     let copr_cache_cfg = transport.copr_cache_cfg();
+    let copr_cache = copr_cache_cfg.is_active().then(|| {
+      match current_sharded_cache(copr_cache_cfg) {
+        Some(sharded) => CoprCacheHandle::Sharded(sharded),
+        None => CoprCacheHandle::Local(Rc::new(RefCell::new(CoprCache::new(copr_cache_cfg)))),
+      }
+    });
     Self {
       transport,
       keyspace,
@@ -155,9 +182,7 @@ impl TiKvClient {
       ),
       route_diag: None,
       resource_group: LocalHipStr::from(DEFAULT_RESOURCE_GROUP),
-      copr_cache: copr_cache_cfg
-        .is_active()
-        .then(|| Rc::new(RefCell::new(CoprCache::new(copr_cache_cfg)))),
+      copr_cache,
     }
   }
 
@@ -166,26 +191,65 @@ impl TiKvClient {
   pub fn with_copr_cache_cfg(mut self, cfg: CoprCacheCfg) -> Self {
     self.copr_cache = cfg
       .is_active()
-      .then(|| Rc::new(RefCell::new(CoprCache::new(cfg))));
+      .then(|| CoprCacheHandle::Local(Rc::new(RefCell::new(CoprCache::new(cfg)))));
     self
   }
 
   /// Whether this client has a usable coprocessor cache.
   #[inline]
   pub fn has_copr_cache(&self) -> bool {
-    self
-      .copr_cache
-      .as_ref()
-      .is_some_and(|cache| RefCell::borrow(cache).is_active())
+    self.copr_cache.as_ref().is_some_and(CoprCacheHandle::is_active)
   }
 
   /// Coprocessor cache configuration active on this client, when enabled.
   #[inline]
   pub fn copr_cache_cfg(&self) -> Option<CoprCacheCfg> {
+    self.copr_cache.as_ref().map(CoprCacheHandle::cfg)
+  }
+
+  /// Per-shard coprocessor cache configuration active on this core, when enabled.
+  #[inline]
+  pub fn copr_cache_shard_cfg(&self) -> Option<CoprCacheCfg> {
+    self.copr_cache.as_ref().map(CoprCacheHandle::shard_cfg)
+  }
+
+  /// Cumulative coprocessor cache counters observed on this client's shard handle.
+  #[inline]
+  pub fn copr_cache_stat(&self) -> CoprCacheStat {
     self
       .copr_cache
       .as_ref()
-      .map(|cache| RefCell::borrow(cache).cfg())
+      .map_or_else(CoprCacheStat::default, CoprCacheHandle::stat)
+  }
+
+  /// Number of coprocessor cache entries resident on this core's local shard.
+  #[inline]
+  pub fn copr_cache_local_len(&self) -> usize {
+    self
+      .copr_cache
+      .as_ref()
+      .map_or(0, CoprCacheHandle::local_len)
+  }
+
+  /// Prepares one coprocessor cache probe (test hook for multi-core shard tests).
+  #[doc(hidden)]
+  pub async fn probe_copr_cache(
+    &self,
+    req: &mut coprocessor::Request,
+    region_id: u64,
+  ) -> CoprCacheProbe {
+    self.prepare_copr_cache_async(req, region_id).await
+  }
+
+  /// Finishes one coprocessor cache probe (test hook for multi-core shard tests).
+  #[doc(hidden)]
+  pub async fn complete_copr_cache(
+    &self,
+    probe: &CoprCacheProbe,
+    region_id: u64,
+    resp: &mut coprocessor::Response,
+  ) -> KvResult<CoprCacheStat> {
+    self.finish_copr_cache_async(probe, region_id, resp).await
   }
 
   /// Configures the TiKV resource control group attached to requests from this client.

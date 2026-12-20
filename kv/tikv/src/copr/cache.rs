@@ -5,11 +5,12 @@
 //! responses are only reused after TiKV confirms the region data version through
 //! `cache_if_match_version`.
 
-use core::mem::size_of;
+use core::{hash::Hasher, mem::size_of};
 use std::rc::Rc;
 
+use anydb_base::BoundedLru;
 use anydb_kv_proto::coprocessor;
-use ihash::{HashMap, HashMapExt};
+use ihash::IHasher;
 
 use super::REQ_TYPE_DAG;
 use crate::error::{KvError, KvResult};
@@ -72,6 +73,31 @@ impl CoprCacheCfg {
   #[inline]
   pub const fn is_active(&self) -> bool {
     self.capacity_byte > 0 && self.is_valid()
+  }
+
+  /// Splits this node-wide byte budget evenly across `worker_cnt` shard cores.
+  ///
+  /// When `worker_cnt <= 1`, the full node budget stays on the single shard.
+  /// When `capacity_byte` is active and positive, each shard receives at least
+  /// one byte and `max_result_byte` is clamped to stay within the shard cap.
+  #[inline]
+  pub const fn per_shard(self, worker_cnt: usize) -> Self {
+    if !self.is_active() || worker_cnt <= 1 {
+      return self;
+    }
+    let shard_cap = self.capacity_byte / worker_cnt;
+    let capacity_byte = if shard_cap > 0 { shard_cap } else { 1 };
+    let max_result_byte = if self.max_result_byte > capacity_byte {
+      capacity_byte
+    } else {
+      self.max_result_byte
+    };
+    Self {
+      capacity_byte,
+      max_result_byte,
+      max_range_cnt: self.max_range_cnt,
+      min_process_ms: self.min_process_ms,
+    }
   }
 }
 
@@ -227,6 +253,8 @@ pub struct CoprCacheProbe {
   paging: bool,
   range_start: Vec<u8>,
   range_end: Vec<u8>,
+  owner_shard: usize,
+  is_remote: bool,
 }
 
 impl CoprCacheProbe {
@@ -239,6 +267,8 @@ impl CoprCacheProbe {
       paging: false,
       range_start: Vec::new(),
       range_end: Vec::new(),
+      owner_shard: 0,
+      is_remote: false,
     }
   }
 
@@ -258,6 +288,62 @@ impl CoprCacheProbe {
   #[inline]
   pub fn key(&self) -> Option<&[u8]> {
     self.key.as_deref()
+  }
+
+  /// Shard core index owning this request's cache entry.
+  #[inline]
+  pub const fn owner_shard(&self) -> usize {
+    self.owner_shard
+  }
+
+  /// Whether this probe targets a shard owned by another core.
+  #[inline]
+  pub const fn is_remote(&self) -> bool {
+    self.is_remote
+  }
+
+  /// Snapshot timestamp of the request.
+  #[inline]
+  pub const fn start_ts(&self) -> u64 {
+    self.start_ts
+  }
+
+  /// Whether this request uses paging.
+  #[inline]
+  pub const fn paging(&self) -> bool {
+    self.paging
+  }
+
+  /// Lower request range bound (empty means unbounded).
+  #[inline]
+  pub fn range_start(&self) -> &[u8] {
+    &self.range_start
+  }
+
+  /// Builds a candidate-free probe from wire lookup fields received from a peer core.
+  pub(crate) fn query_probe(
+    key: Box<[u8]>,
+    start_ts: u64,
+    paging: bool,
+    range_start: Vec<u8>,
+    range_end: Vec<u8>,
+  ) -> Self {
+    Self {
+      key: Some(key),
+      entry: None,
+      start_ts,
+      paging,
+      range_start,
+      range_end,
+      owner_shard: 0,
+      is_remote: true,
+    }
+  }
+
+  /// Upper request range bound (empty means unbounded).
+  #[inline]
+  pub fn range_end(&self) -> &[u8] {
+    &self.range_end
   }
 }
 
@@ -362,23 +448,16 @@ fn processed_keys(resp: &coprocessor::Response) -> u64 {
     .map_or(0, |scan| scan.processed_version)
 }
 
-/// One cache node of the intrusive LRU list.
-struct CacheNode {
-  key: Rc<[u8]>,
+/// One entry stored inside the shared [`BoundedLru`].
+struct CacheEntry {
   value: CoprCacheValue,
   cost: usize,
-  prev: Option<usize>,
-  next: Option<usize>,
 }
 
 /// Bounded LRU coprocessor response cache with byte accounting.
 pub struct CoprCache {
   cfg: CoprCacheCfg,
-  map: HashMap<Rc<[u8]>, usize>,
-  node_li: Vec<Option<CacheNode>>,
-  free_li: Vec<usize>,
-  head: Option<usize>,
-  tail: Option<usize>,
+  lru: BoundedLru<Rc<[u8]>, CacheEntry>,
   used_byte: usize,
   stat: CoprCacheStat,
 }
@@ -388,11 +467,7 @@ impl CoprCache {
   pub fn new(cfg: CoprCacheCfg) -> Self {
     Self {
       cfg,
-      map: HashMap::new(),
-      node_li: Vec::new(),
-      free_li: Vec::new(),
-      head: None,
-      tail: None,
+      lru: BoundedLru::with_capacity_clamped(cfg.capacity_byte.max(1)),
       used_byte: 0,
       stat: CoprCacheStat::default(),
     }
@@ -419,13 +494,13 @@ impl CoprCache {
   /// Number of resident entries.
   #[inline]
   pub fn len(&self) -> usize {
-    self.map.len()
+    self.lru.len()
   }
 
   /// Whether the cache holds no entry.
   #[inline]
   pub fn is_empty(&self) -> bool {
-    self.map.is_empty()
+    self.lru.is_empty()
   }
 
   /// Bytes currently retained by entries.
@@ -434,83 +509,47 @@ impl CoprCache {
     self.used_byte
   }
 
-  /// Borrows one node.
-  fn node(&self, idx: usize) -> Option<&CacheNode> {
-    self.node_li.get(idx).and_then(Option::as_ref)
-  }
-
-  /// Mutably borrows one node.
-  fn node_mut(&mut self, idx: usize) -> Option<&mut CacheNode> {
-    self.node_li.get_mut(idx).and_then(Option::as_mut)
-  }
-
-  /// Detaches one node from the LRU list without freeing its slot.
-  fn detach(&mut self, idx: usize) {
-    let Some((prev, next)) = self.node(idx).map(|node| (node.prev, node.next)) else {
-      return;
-    };
-    match prev {
-      Some(prev) => {
-        if let Some(node) = self.node_mut(prev) {
-          node.next = next;
-        }
-      }
-      None => self.head = next,
-    }
-    match next {
-      Some(next) => {
-        if let Some(node) = self.node_mut(next) {
-          node.prev = prev;
-        }
-      }
-      None => self.tail = prev,
-    }
-    if let Some(node) = self.node_mut(idx) {
-      node.prev = None;
-      node.next = None;
-    }
-  }
-
-  /// Moves one resident node to the MRU head.
-  fn move_to_head(&mut self, idx: usize) {
-    if self.head == Some(idx) {
-      return;
-    }
-    self.detach(idx);
-    let old_head = self.head;
-    if let Some(node) = self.node_mut(idx) {
-      node.prev = None;
-      node.next = old_head;
-    }
-    if let Some(old_head) = old_head {
-      if let Some(node) = self.node_mut(old_head) {
-        node.prev = Some(idx);
-      }
-    } else {
-      self.tail = Some(idx);
-    }
-    self.head = Some(idx);
-  }
-
-  /// Removes one node, returning its retained cost when it existed.
-  fn remove_node(&mut self, idx: usize) -> Option<usize> {
-    self.detach(idx);
-    let node = self.node_li.get_mut(idx).and_then(Option::take)?;
-    self.map.remove(node.key.as_ref());
-    self.used_byte = self.used_byte.saturating_sub(node.cost);
-    self.free_li.push(idx);
-    Some(node.cost)
-  }
-
   /// Looks up a key and marks it most recently used.
   pub fn lookup(&mut self, key: &[u8]) -> Option<CoprCacheValue> {
     if !self.is_active() {
       return None;
     }
-    let idx = *self.map.get(key)?;
-    let value = self.node(idx)?.value.clone();
-    self.move_to_head(idx);
-    Some(value)
+    self.lru.with_mut(key, |entry| entry.value.clone())
+  }
+
+  /// Computes the owning shard core index for `(region_id, key)`.
+  ///
+  /// `key` encodes request type, DAG payload signature, key ranges and paging
+  /// marker, so routing on `(region_id, key)` spreads regions and plans evenly
+  /// across all shards without cross-core duplication.
+  #[inline]
+  pub fn shard_of(region_id: u64, key: &[u8], worker_cnt: usize) -> usize {
+    if worker_cnt <= 1 {
+      return 0;
+    }
+    let mut hasher = IHasher::new();
+    hasher.write_u64(region_id);
+    hasher.write(key);
+    usize::try_from(hasher.finish() % (worker_cnt as u64)).unwrap_or(0)
+  }
+
+  /// Looks up a key validated against region, snapshot timestamp and paging bounds.
+  pub(crate) fn lookup_compatible(
+    &mut self,
+    probe: &CoprCacheProbe,
+    region_id: u64,
+  ) -> Option<CoprCacheValue> {
+    let key = probe.key.as_deref()?;
+    self.lookup(key).filter(|value| {
+      value_compatible(
+        value,
+        region_id,
+        probe.start_ts,
+        probe.paging,
+        &probe.range_start,
+        &probe.range_end,
+      )
+    })
   }
 
   /// Inserts or replaces one entry and evicts LRU entries to stay bounded.
@@ -523,49 +562,22 @@ impl CoprCache {
     if cost > self.cfg.capacity_byte {
       return stat;
     }
-    if let Some(idx) = self.map.get(key).copied() {
-      self.remove_node(idx);
+    if let Some(old) = self.lru.remove(key) {
+      self.used_byte = self.used_byte.saturating_sub(old.cost);
     }
     let mut evicted = 0_u64;
     while self.used_byte.saturating_add(cost) > self.cfg.capacity_byte {
-      let Some(tail) = self.tail else {
+      let Some((_, old)) = self.lru.pop_tail() else {
         break;
       };
-      if self.remove_node(tail).is_none() {
-        break;
-      }
+      self.used_byte = self.used_byte.saturating_sub(old.cost);
       evicted = evicted.saturating_add(1);
     }
-    let idx = match self.free_li.pop() {
-      Some(idx) => idx,
-      None => {
-        self.node_li.push(None);
-        self.node_li.len().saturating_sub(1)
-      }
-    };
-    let key_rc: Rc<[u8]> = Rc::from(key);
-    let old_head = self.head;
     let write_byte = u64::try_from(value.data.len()).unwrap_or(u64::MAX);
-    let node = CacheNode {
-      key: Rc::clone(&key_rc),
-      value,
-      cost,
-      prev: None,
-      next: old_head,
-    };
-    let Some(slot) = self.node_li.get_mut(idx) else {
-      return stat;
-    };
-    self.map.insert(key_rc, idx);
-    *slot = Some(node);
-    if let Some(old_head) = old_head {
-      if let Some(node) = self.node_mut(old_head) {
-        node.prev = Some(idx);
-      }
-    } else {
-      self.tail = Some(idx);
+    if let Some((_, old)) = self.lru.insert(Rc::from(key), CacheEntry { value, cost }) {
+      self.used_byte = self.used_byte.saturating_sub(old.cost);
+      evicted = evicted.saturating_add(1);
     }
-    self.head = Some(idx);
     self.used_byte = self.used_byte.saturating_add(cost);
     self.stat.evict = self.stat.evict.saturating_add(evicted);
     self.stat.write_byte = self.stat.write_byte.saturating_add(write_byte);
@@ -574,55 +586,148 @@ impl CoprCache {
     stat
   }
 
+  /// Extracts a cacheable response value when admission rules accept it.
+  pub(crate) fn admit_response(
+    cfg: &CoprCacheCfg,
+    probe: &CoprCacheProbe,
+    region_id: u64,
+    resp: &coprocessor::Response,
+  ) -> Option<CoprCacheValue> {
+    if !resp.can_be_cached || resp.cache_last_version == 0 || !response_admitted(cfg, resp) {
+      return None;
+    }
+    Some(CoprCacheValue {
+      data: Rc::from(resp.data.as_slice()),
+      timestamp: probe.start_ts,
+      region_id,
+      region_data_version: resp.cache_last_version,
+      keys_read: processed_keys(resp),
+      page_range: resp.range.as_ref().map(|range| CoprCachePageRange {
+        start: range.start.clone(),
+        end: range.end.clone(),
+      }),
+    })
+  }
+
+  /// Prepares request admission metadata and cache key without touching any shard.
+  pub(crate) fn prepare_probe(
+    cfg: &CoprCacheCfg,
+    req: &mut coprocessor::Request,
+  ) -> Option<CoprCacheProbe> {
+    if !req.is_cache_enabled {
+      return None;
+    }
+    if !cfg.is_active()
+      || !req.task_li.is_empty()
+      || req.tp != REQ_TYPE_DAG
+      || !request_admitted(cfg, req.range_li.len())
+    {
+      req.is_cache_enabled = false;
+      req.cache_if_match_version = 0;
+      return None;
+    }
+    let Ok(key) = copr_cache_key(req) else {
+      req.is_cache_enabled = false;
+      req.cache_if_match_version = 0;
+      return None;
+    };
+    Some(CoprCacheProbe {
+      key: Some(key.into_boxed_slice()),
+      entry: None,
+      start_ts: req.start_ts,
+      paging: req.paging_size > 0,
+      range_start: request_range_start(&req.range_li),
+      range_end: request_range_end(&req.range_li),
+      owner_shard: 0,
+      is_remote: false,
+    })
+  }
+
+  /// Attaches a resolved candidate entry and updates the request's match version.
+  pub(crate) fn finish_probe(
+    req: &mut coprocessor::Request,
+    mut probe: CoprCacheProbe,
+    entry: Option<CoprCacheValue>,
+    owner_shard: usize,
+    is_remote: bool,
+  ) -> CoprCacheProbe {
+    match entry.as_ref() {
+      Some(value) => req.cache_if_match_version = value.region_data_version,
+      None => req.cache_if_match_version = 0,
+    }
+    req.is_cache_enabled = true;
+    probe.entry = entry;
+    probe.owner_shard = owner_shard;
+    probe.is_remote = is_remote;
+    probe
+  }
+
+  /// Validates and applies a server-confirmed cache hit onto `resp`.
+  pub(crate) fn apply_hit(
+    probe: &CoprCacheProbe,
+    region_id: u64,
+    resp: &mut coprocessor::Response,
+  ) -> KvResult<CoprCacheStat> {
+    let Some(value) = probe.entry.as_ref() else {
+      return Err(KvError::Coprocessor(
+        "cached coprocessor response has no matching entry",
+      ));
+    };
+    if !value_compatible(
+      value,
+      region_id,
+      probe.start_ts,
+      probe.paging,
+      &probe.range_start,
+      &probe.range_end,
+    ) {
+      return Err(KvError::Coprocessor(
+        "cached coprocessor response failed validation",
+      ));
+    }
+    resp.data = value.data.as_ref().to_vec();
+    if probe.paging {
+      resp.range = value.page_range.as_ref().map(|page| coprocessor::KeyRange {
+        start: page.start.clone(),
+        end: page.end.clone(),
+      });
+    }
+    let read_byte = u64::try_from(value.data.len()).unwrap_or(u64::MAX);
+    Ok(CoprCacheStat {
+      hit: 1,
+      read_byte,
+      keys_read: value.keys_read,
+      ..CoprCacheStat::default()
+    })
+  }
+
+  /// Records a hit served by a remote shard into local counters.
+  #[inline]
+  pub(crate) fn record_hit(&mut self, stat: CoprCacheStat) {
+    self.stat.hit = self.stat.hit.saturating_add(stat.hit);
+    self.stat.read_byte = self.stat.read_byte.saturating_add(stat.read_byte);
+    self.stat.keys_read = self.stat.keys_read.saturating_add(stat.keys_read);
+  }
+
+  /// Records a miss (and optional remote insertion outcome) into local counters.
+  #[inline]
+  pub(crate) fn record_miss(&mut self, evict: u64, write_byte: u64) {
+    self.stat.miss = self.stat.miss.saturating_add(1);
+    self.stat.evict = self.stat.evict.saturating_add(evict);
+    self.stat.write_byte = self.stat.write_byte.saturating_add(write_byte);
+  }
+
   /// Prepares one request for the cache protocol.
   ///
   /// When the cache is inactive, the request is not cacheable on this client,
   /// or request admission rejects it, cache flags are cleared so TiKV never
   /// receives a cache hint the client cannot validate.
   pub fn prepare(&mut self, req: &mut coprocessor::Request, region_id: u64) -> CoprCacheProbe {
-    if !req.is_cache_enabled {
-      return CoprCacheProbe::inactive();
-    }
-    if !self.is_active()
-      || !req.task_li.is_empty()
-      || req.tp != REQ_TYPE_DAG
-      || !request_admitted(&self.cfg, req.range_li.len())
-    {
-      req.is_cache_enabled = false;
-      req.cache_if_match_version = 0;
-      return CoprCacheProbe::inactive();
-    }
-    let Ok(key) = copr_cache_key(req) else {
-      req.is_cache_enabled = false;
-      req.cache_if_match_version = 0;
+    let Some(probe) = Self::prepare_probe(&self.cfg, req) else {
       return CoprCacheProbe::inactive();
     };
-    let paging = req.paging_size > 0;
-    let range_start = request_range_start(&req.range_li);
-    let range_end = request_range_end(&req.range_li);
-    let entry = self.lookup(&key).filter(|value| {
-      value_compatible(
-        value,
-        region_id,
-        req.start_ts,
-        paging,
-        &range_start,
-        &range_end,
-      )
-    });
-    match entry.as_ref() {
-      Some(value) => req.cache_if_match_version = value.region_data_version,
-      None => req.cache_if_match_version = 0,
-    }
-    req.is_cache_enabled = true;
-    CoprCacheProbe {
-      key: Some(key.into_boxed_slice()),
-      entry,
-      start_ts: req.start_ts,
-      paging,
-      range_start,
-      range_end,
-    }
+    let entry = self.lookup_compatible(&probe, region_id);
+    Self::finish_probe(req, probe, entry, 0, false)
   }
 
   /// Applies TiKV's cache reply and stores an admitted fresh response.
@@ -636,38 +741,9 @@ impl CoprCache {
       return Ok(CoprCacheStat::default());
     }
     if resp.is_cache_hit {
-      let Some(value) = probe.entry.as_ref() else {
-        return Err(KvError::Coprocessor(
-          "cached coprocessor response has no matching entry",
-        ));
-      };
-      if value.region_id != region_id
-        || value.timestamp > probe.start_ts
-        || value.region_data_version == 0
-        || (probe.paging
-          && !page_range_valid(&value.page_range, &probe.range_start, &probe.range_end))
-      {
-        return Err(KvError::Coprocessor(
-          "cached coprocessor response failed validation",
-        ));
-      }
-      resp.data = value.data.as_ref().to_vec();
-      if probe.paging {
-        resp.range = value.page_range.as_ref().map(|page| coprocessor::KeyRange {
-          start: page.start.clone(),
-          end: page.end.clone(),
-        });
-      }
-      let read_byte = u64::try_from(value.data.len()).unwrap_or(u64::MAX);
-      self.stat.hit = self.stat.hit.saturating_add(1);
-      self.stat.read_byte = self.stat.read_byte.saturating_add(read_byte);
-      self.stat.keys_read = self.stat.keys_read.saturating_add(value.keys_read);
-      return Ok(CoprCacheStat {
-        hit: 1,
-        read_byte,
-        keys_read: value.keys_read,
-        ..CoprCacheStat::default()
-      });
+      let stat = Self::apply_hit(probe, region_id, resp)?;
+      self.record_hit(stat);
+      return Ok(stat);
     }
     let Some(key) = probe.key.as_deref() else {
       return Ok(CoprCacheStat::default());
@@ -677,18 +753,7 @@ impl CoprCache {
       miss: 1,
       ..CoprCacheStat::default()
     };
-    if resp.can_be_cached && resp.cache_last_version > 0 && response_admitted(&self.cfg, resp) {
-      let value = CoprCacheValue {
-        data: Rc::from(resp.data.as_slice()),
-        timestamp: probe.start_ts,
-        region_id,
-        region_data_version: resp.cache_last_version,
-        keys_read: processed_keys(resp),
-        page_range: resp.range.as_ref().map(|range| CoprCachePageRange {
-          start: range.start.clone(),
-          end: range.end.clone(),
-        }),
-      };
+    if let Some(value) = Self::admit_response(&self.cfg, probe, region_id, resp) {
       let inserted = self.insert(key, value);
       stat.evict = inserted.evict;
       stat.write_byte = inserted.write_byte;

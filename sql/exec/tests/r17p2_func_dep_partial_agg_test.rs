@@ -13,11 +13,11 @@ use anydb_exec::{
   ValuesExec, compile_dag_plan, compile_rc,
 };
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
-use anydb_kv::ExecNode;
+use anydb_kv::{ExecNode, REQ_TYPE_DAG};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem,
-  ScanNode, Slot,
-  opt::{ReadStrategy, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  ScanNode, ScanRoute, Slot,
+  opt::{PushdownPlan, ReadStrategy, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
@@ -290,6 +290,7 @@ fn having_runs_after_derived_col_restore_and_i32_min_overflows() -> TestResult {
       variance: None,
     }],
     group_col_li: vec![1],
+    streamed: false,
   };
 
   // Normal HAVING filter keeps only group 100 (count 7 > 5).
@@ -397,6 +398,7 @@ fn inlined_project_shifted_slot_and_count_distinct_work() -> TestResult {
       variance: None,
     }],
     group_col_li: vec![1, 2],
+    streamed: false,
   };
   let out = run_plan(
     plan,
@@ -421,5 +423,166 @@ fn inlined_project_shifted_slot_and_count_distinct_work() -> TestResult {
       OwnedDatum::Int8(2),
     ]]
   );
+  Ok(())
+}
+
+#[test]
+fn streamed_partial_agg_enables_stream_final_agg_and_merges_region_boundary() -> TestResult {
+  let mut plan = PlanIr::new();
+  let scan = push_scan(&mut plan, 1)?;
+  let key = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
+  let g0 = plan.push_expr_ref(key)?;
+  let a0 = push_agg_item(&mut plan, AggFunc::Count, None, false)?;
+  let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: scan,
+    group_li: g0..g0 + 1,
+    agg_li: a0..a0 + 1,
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  let plan = plan.with_root(agg);
+
+  let mut table = hits_table();
+  table.column_li = vec![ColumnMeta::new(ColId::new(1), "k", SqlType::Int8)];
+  let split = PushdownPlan {
+    req_type: REQ_TYPE_DAG,
+    scan_plan_id: Some(scan),
+    scan_table_id: Some(table.table_id),
+    scan_route: ScanRoute::HotTiKv,
+    scope_id: None,
+    has_join: false,
+    runtime_filter: None,
+    out_field_li: Vec::new(),
+    primary_col_id_li: vec![ColId::new(1)],
+    exec_li: vec![
+      TiKvExec::TableScan {
+        desc: false,
+        primary_col_id_li: vec![ColId::new(1)],
+        scope_id: None,
+      },
+      TiKvExec::PartialAgg {
+        group_by_li: vec![key],
+        agg_li: vec![a0],
+        streamed: true,
+      },
+    ],
+    local_li: Vec::new(),
+    range_li: Vec::new(),
+    output_offset_li: vec![0, 1],
+    paging_size: 0,
+    read: ReadStrategy::default(),
+  };
+  let compiled = compile_dag_plan::<PgDialect>(&plan, &split, DagCompileCtx::new(&table))?;
+  let layout = compiled.partial_agg.ok_or("expected PartialAggLayout")?;
+  assert!(layout.streamed);
+
+  // Ordered partial rows across 3 regions with duplicate keys on both boundaries.
+  let rows = vec![
+    vec![OwnedDatum::Uint8(2), OwnedDatum::Null],
+    vec![OwnedDatum::Uint8(1), OwnedDatum::Null],
+    vec![OwnedDatum::Uint8(3), OwnedDatum::Int8(1)],
+    vec![OwnedDatum::Uint8(4), OwnedDatum::Int8(2)],
+    vec![OwnedDatum::Uint8(5), OwnedDatum::Int8(2)],
+    vec![OwnedDatum::Uint8(6), OwnedDatum::Int8(2)],
+    vec![OwnedDatum::Uint8(7), OwnedDatum::Int8(3)],
+  ];
+  let leaf = Rc::new(RefCell::new(PartialLeaf {
+    scan_id: scan,
+    layout,
+    rows,
+  }));
+  let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+  match &exec {
+    PhysExec::Aggregate(agg_exec) => assert!(agg_exec.is_streamed()),
+    _ => return Err("expected final AggregateExec".into()),
+  }
+  let rt = MockRuntime::new()?;
+  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let out = rt.block_on(async move {
+    let mut out = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      out.extend(chunk.row_iter());
+    }
+    Ok::<_, Box<dyn error::Error>>(out)
+  })?;
+  assert_eq!(
+    out,
+    vec![
+      vec![OwnedDatum::Null, OwnedDatum::Int8(3)],
+      vec![OwnedDatum::Int8(1), OwnedDatum::Int8(3)],
+      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(15)],
+      vec![OwnedDatum::Int8(3), OwnedDatum::Int8(7)],
+    ]
+  );
+  Ok(())
+}
+
+#[test]
+fn streamed_partial_agg_falls_back_to_hash_for_unsafe_or_distinct() -> TestResult {
+  for (key_ty, streamed, distinct) in [
+    (SqlType::Int8, false, false),
+    (SqlType::Float8, true, false),
+    (SqlType::Text, true, false),
+    (SqlType::Int8, true, true),
+  ] {
+    let mut plan = PlanIr::new();
+    let scan = push_scan(&mut plan, if distinct { 2 } else { 1 })?;
+    let key = plan.push_expr(ExprNode::Column(0), ty(key_ty))?;
+    let g0 = plan.push_expr_ref(key)?;
+    let a0 = push_agg_item(&mut plan, AggFunc::Count, None, false)?;
+    let agg_end = if distinct {
+      let d_col = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8))?;
+      let a1 = push_agg_item(&mut plan, AggFunc::Count, Some(d_col), true)?;
+      a1 + 1
+    } else {
+      a0 + 1
+    };
+    let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+      input: scan,
+      group_li: g0..g0 + 1,
+      agg_li: a0..agg_end,
+      having: None,
+      grouping_set_li: Vec::new(),
+    })))?;
+    let plan = plan.with_root(agg);
+    let layout = if distinct {
+      PartialAggLayout {
+        out_ty: vec![SqlType::Uint8, key_ty, SqlType::Int8],
+        agg_state_li: vec![PartialStateCol {
+          count: 0,
+          sum: 0,
+          variance: None,
+        }],
+        group_col_li: vec![1, 2],
+        streamed,
+      }
+    } else {
+      PartialAggLayout {
+        out_ty: vec![SqlType::Uint8, key_ty],
+        agg_state_li: vec![PartialStateCol {
+          count: 0,
+          sum: 0,
+          variance: None,
+        }],
+        group_col_li: vec![1],
+        streamed,
+      }
+    };
+    let leaf = Rc::new(RefCell::new(PartialLeaf {
+      scan_id: scan,
+      layout,
+      rows: Vec::new(),
+    }));
+    let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    match &exec {
+      PhysExec::Aggregate(agg_exec) => {
+        assert!(
+          !agg_exec.is_streamed(),
+          "expected HashAgg fallback for key_ty={key_ty:?} streamed={streamed} distinct={distinct}"
+        );
+      }
+      _ => return Err("expected final AggregateExec".into()),
+    }
+  }
   Ok(())
 }

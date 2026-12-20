@@ -43,6 +43,7 @@ pub(super) fn try_place_partial_agg(
     if child_rows < min_rows {
       return None;
     }
+    let width = node_width(&plan_ref, target_id)?;
     if req_gby_cols.is_empty() {
       if !subtree_has_table_stat(&plan_ref, target_id, ctx.stats) {
         return None;
@@ -52,11 +53,12 @@ pub(super) fn try_place_partial_agg(
       let src_li = col_source_li(&plan_ref, target_id, &mut src_memo);
       let slot_usize: Vec<usize> = req_gby_cols.iter().map(|&s| s as usize).collect();
       let est_groups = estimate_group_cnt(child_rows, &slot_usize, &src_li, ctx.stats)?;
-      if est_groups > child_rows * 0.5 {
+      let out_width = req_gby_cols.len() + agg_items.len();
+      if !partial_agg_profitable(child_rows, est_groups, width, out_width) {
         return None;
       }
     }
-    node_width(&plan_ref, target_id)?
+    width
   };
 
   let group_start = plan.mark_expr_ref();
@@ -129,6 +131,35 @@ pub(super) fn try_place_partial_agg(
     gby_slot_map,
     partial_agg_slot,
   })
+}
+
+/// Compares estimated execution cost with and without a partial aggregate on
+/// one join input (aligned with the `cost.rs` unit scale: `0.01` per row and
+/// `0.1` fixed operator overhead), accounting for hash-table build/probe work,
+/// downstream join input/output shrinkage, row-width narrowing and final
+/// aggregate input savings.
+fn partial_agg_profitable(
+  child_rows: f64,
+  est_groups: f64,
+  in_width: usize,
+  out_width: usize,
+) -> bool {
+  const OP_FIXED_COST: f64 = 0.1;
+  const HASH_ROW_COST: f64 = 0.01;
+  const JOIN_BASE_COST: f64 = 0.01;
+  const WIDTH_WEIGHT: f64 = 0.1;
+
+  let rows = child_rows.max(1.0);
+  let groups = est_groups.clamp(1.0, rows);
+  let w_in = in_width.max(1) as f64;
+  let w_out = out_width.max(1) as f64;
+  let join_in_row = JOIN_BASE_COST * WIDTH_WEIGHT.mul_add(w_in, 1.0);
+  let join_out_row = JOIN_BASE_COST * WIDTH_WEIGHT.mul_add(w_out, 1.0);
+
+  let no_push_cost = rows * (2.0 * join_in_row + HASH_ROW_COST);
+  let partial_agg_cost = OP_FIXED_COST + (rows + groups) * HASH_ROW_COST;
+  let push_cost = partial_agg_cost + groups * (2.0 * join_out_row + HASH_ROW_COST);
+  push_cost < no_push_cost
 }
 
 pub(super) fn push_sided_slot(s: u32, lw: u32, left_gby: &mut Vec<u32>, right_gby: &mut Vec<u32>) {

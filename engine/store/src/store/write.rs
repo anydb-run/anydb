@@ -10,7 +10,7 @@ use anydb_index::{
   Error as IndexError, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row,
   diff_entry_mutation_li,
 };
-use anydb_kv::KvClient;
+use anydb_kv::{KvClient, KvError};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::HashSet;
 use smallvec::SmallVec;
@@ -21,7 +21,7 @@ use crate::{
   error::{Error, Result},
   txn::{
     SqlTxn,
-    types::{UsageDelta, UsageHolder, UsageObject},
+    types::{LocalKeyState, UsageDelta, UsageHolder, UsageObject},
   },
   usage::{decode_usage_owner, encode_usage_owner, usage_owner_key},
 };
@@ -50,7 +50,7 @@ impl TableStore {
     let row = self.build_row(value_li);
     let raw = encode_row_xmin(row.field_li(), xmin)?;
     let row_key = self.row_key(handle);
-    let row_assertion = insert_assertion(txn, &row_key);
+    let row_assertion = strict_insert_assertion(txn, &row_key)?;
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
     let mut index_byte_total = 0_u64;
@@ -62,8 +62,10 @@ impl TableStore {
         continue;
       };
       index_byte_total = index_byte_total.saturating_add(mutation_byte_size(&mutation));
-      let assertion = strict_unique_assertion(spec, mutation.value.as_deref())?
-        .filter(|_| !prior_delete(txn, &mutation.key));
+      let assertion = match strict_unique_assertion(spec, mutation.value.as_deref())? {
+        Some(_) => strict_insert_assertion(txn, &mutation.key)?,
+        None => None,
+      };
       assertion_li.push(assertion);
       mutation_li.push(mutation);
     }
@@ -258,12 +260,13 @@ impl TableStore {
       for mutation in diff_entry_mutation_li(old_entry, new_entry) {
         let new_key =
           mutation.value.is_some() && old_key.as_deref() != Some(mutation.key.as_slice());
-        let assertion = if new_key {
-          strict_unique_assertion(spec, mutation.value.as_deref())?
+        let assertion = if new_key
+          && strict_unique_assertion(spec, mutation.value.as_deref())?.is_some()
+        {
+          strict_insert_assertion(txn, &mutation.key)?
         } else {
           None
         };
-        let assertion = assertion.filter(|_| !prior_delete(txn, &mutation.key));
         mutation_li.push(mutation);
         assertion_li.push(assertion);
       }
@@ -362,12 +365,7 @@ impl TableStore {
           continue;
         }
         let duplicate = page_key_set.contains(entry.key.as_slice())
-          || txn.overlay().is_some_and(|overlay| {
-            overlay
-              .get(entry.key.as_slice())
-              .and_then(|stack| stack.last())
-              .is_some_and(|last| last.value.is_some())
-          });
+          || txn.local_key_state(entry.key.as_slice()) == LocalKeyState::Occupied;
         if duplicate {
           return Err(Error::Index(IndexError::UniqueViolation(spec.index_id)));
         }
@@ -447,22 +445,19 @@ impl TableStore {
   }
 }
 
-/// Assertion for one freshly inserted primary row key.
+/// Checks local occupancy and derives the prewrite assertion for one strict
+/// unique key (primary row key or strict unique index key).
 ///
-/// A key the same transaction already deleted is no longer committed state
-/// from the statement's point of view, so it must not carry `NotExist`.
-fn insert_assertion<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> Option<Assertion> {
-  (!prior_delete(txn, key)).then_some(Assertion::NotExist)
-}
-
-/// Whether the transaction's latest local or flushed mutation of `key` deletes
-/// it.
-///
-/// A pipelined flush moves the delete to TiKV without committing it, so the
-/// overlay alone cannot answer; the router also tracks the keys whose last
-/// flushed mutation was a delete.
-fn prior_delete<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> bool {
-  txn.is_deleted(key)
+/// A key that is still live in the local overlay or a pipelined flush is
+/// rejected immediately before any side effect reaches the transaction. A key
+/// deleted by this transaction skips `NotExist` because the pending delete is
+/// not committed state yet.
+fn strict_insert_assertion<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> Result<Option<Assertion>> {
+  match txn.local_key_state(key) {
+    LocalKeyState::Occupied => Err(Error::Kv(KvError::AlreadyExist)),
+    LocalKeyState::Deleted => Ok(None),
+    LocalKeyState::Unwritten => Ok(Some(Assertion::NotExist)),
+  }
 }
 
 /// Assertion for one freshly built unique index entry.

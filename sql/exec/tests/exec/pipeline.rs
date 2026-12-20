@@ -63,7 +63,7 @@ fn limit_ties_rows(
     offset,
   )
   .with_ties(vec![SortKeySpec::asc(0)]);
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   Ok(rt.block_on(collect(&mut PhysExec::Limit(limit_exec)))?)
 }
 

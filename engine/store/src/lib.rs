@@ -33,9 +33,9 @@ pub use store::TableStore;
 pub use txn::{
   SqlTxn,
   types::{
-    DEFAULT_TXN_TIMEOUT, IsolationLevel, MutationOverlay, Notice, OverlayEntry, ReadShape,
-    RollbackReport, Savepoint, SqlTxnCfg, TxnDdlPolicy, TxnOutcome, TxnStateTag, TxnUsageBuf,
-    UsageDelta, UsageHolder, UsageObject,
+    DEFAULT_TXN_TIMEOUT, IsolationLevel, LocalKeyState, MutationOverlay, Notice, OverlayEntry,
+    ReadShape, RollbackReport, Savepoint, SqlTxnCfg, TxnDdlPolicy, TxnOutcome, TxnStateTag,
+    TxnUsageBuf, UsageDelta, UsageHolder, UsageObject,
   },
 };
 pub use usage::{

@@ -64,7 +64,7 @@ fn jsonb_scalar_comparison_is_typed() {
 
 #[test]
 fn jsonb_order_by_sorts_scalars_and_large_integers() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let row_li = [
       "true",
@@ -243,7 +243,7 @@ fn col_offset_right_side_filter_evaluates_without_plan_mutation() -> TestResult 
 
 #[test]
 fn external_sort_merges_many_multi_block_runs() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = value_exec(
       vec![SqlType::Int8],

@@ -1,8 +1,10 @@
-//! Join-order enumeration: bottom-up DP for small joins, greedy above eight.
+//! Join-order enumeration: DPccp over connected subgraphs for small joins,
+//! greedy expansion above eight relations.
 //!
-//! The DP enumerates every connected bipartition of a relation subset, which
-//! is the classic O(3^n) DPccp bound. Above eight relations the search switches
-//! to an O(n^2) greedy expansion to keep compilation latency predictable.
+//! Adjacency bitmaps restrict the DP to connected bipartitions (O(n^3) on
+//! chains instead of O(3^n)) and keep inner edge checks allocation-free. Above
+//! eight relations the search switches to an O(n^2) greedy expansion to keep
+//! compilation latency predictable.
 
 use anydb_base::SqlType;
 
@@ -172,30 +174,52 @@ impl JoinPlan {
   }
 }
 
+/// Connected-subgraph enumeration counters produced by DPccp.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DpStat {
+  /// Number of connected relation subsets materialized in the DP table.
+  pub csg_cnt: usize,
+  /// Number of connected bipartitions `(left, right)` evaluated.
+  pub pair_cnt: usize,
+}
+
 /// Enumerates a join order for `rel_li`.
 pub fn reorder(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> Option<JoinPlan> {
+  reorder_with_stat(rel_li, edge_li).map(|(plan, _)| plan)
+}
+
+/// Enumerates a join order for `rel_li` and returns DPccp search statistics.
+pub fn reorder_with_stat(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> Option<(JoinPlan, DpStat)> {
   let n = rel_li.len();
   if n == 0 {
     return None;
   }
-  // Drop edges naming a relation outside the input instead of indexing past
-  // the end of `rel_li`.
-  let edge_li: Vec<JoinEdge> = edge_li
+  // Drop edges naming a relation outside the input and sort once so every
+  // crossing-edge scan merges composite equivalence classes first.
+  let mut edge_li: Vec<JoinEdge> = edge_li
     .iter()
     .copied()
     .filter(|edge| edge.left < n && edge.right < n)
     .collect();
+  edge_li.sort_unstable_by(|a, b| {
+    b.eq_mask
+      .count_ones()
+      .cmp(&a.eq_mask.count_ones())
+      .then_with(|| a.selectivity.total_cmp(&b.selectivity))
+  });
   if n == 1 {
-    return Some(JoinPlan::leaf(
-      0,
-      rel_li[0],
-      ReorderAlgorithm::DynamicProgramming,
+    return Some((
+      JoinPlan::leaf(0, rel_li[0], ReorderAlgorithm::DynamicProgramming),
+      DpStat {
+        csg_cnt: 1,
+        pair_cnt: 0,
+      },
     ));
   }
   if n <= 8 && n < usize::BITS as usize {
     Some(dynamic(rel_li, &edge_li))
   } else {
-    Some(greedy(rel_li, &edge_li))
+    Some((greedy(rel_li, &edge_li), DpStat::default()))
   }
 }
 
@@ -226,15 +250,229 @@ impl DpNode {
   }
 }
 
-/// Best split recorded for one relation subset.
-struct BestSplit {
-  left: usize,
-  right: usize,
-  kind: JoinKindPlan,
-  edge_stat: EdgeStat,
-  build_row_cnt: f64,
-  cost: f64,
-  row_cnt: f64,
+struct EdgeBit<'a> {
+  edge: &'a JoinEdge,
+  l_bit: usize,
+  r_bit: usize,
+}
+
+struct DpCtx<'a> {
+  adj: Vec<usize>,
+  edge_li: Vec<EdgeBit<'a>>,
+  arena: Vec<DpNode>,
+  plan_li: Vec<Option<usize>>,
+  ordered: Vec<bool>,
+  stat: DpStat,
+}
+
+impl DpCtx<'_> {
+  fn neighborhood(&self, subset: usize, exclude: usize) -> usize {
+    let mut out = 0usize;
+    let mut cur = subset;
+    while cur != 0 {
+      out |= self.adj[cur.trailing_zeros() as usize];
+      cur &= cur - 1;
+    }
+    out & !(subset | exclude)
+  }
+
+  fn enum_csg_rec(&self, subset: usize, exclude: usize, out: &mut Vec<usize>) {
+    let nbr = self.neighborhood(subset, exclude);
+    if nbr == 0 {
+      return;
+    }
+    let next_excl = exclude | nbr;
+    let mut sub = nbr;
+    while sub != 0 {
+      out.push(subset | sub);
+      sub = (sub - 1) & nbr;
+    }
+    let mut sub = nbr;
+    while sub != 0 {
+      self.enum_csg_rec(subset | sub, next_excl, out);
+      sub = (sub - 1) & nbr;
+    }
+  }
+
+  fn emit_cmp(&mut self, s1: usize) {
+    let min_bit = s1 & s1.wrapping_neg();
+    let exclude = s1 | min_bit | (min_bit - 1);
+    let nbr = self.neighborhood(s1, exclude);
+    let mut rem = nbr;
+    while rem != 0 {
+      let high = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+      rem ^= high;
+      self.eval_pair(s1, high);
+      self.enum_cmp_rec(s1, high, exclude | ((high | (high - 1)) & nbr));
+    }
+  }
+
+  fn enum_cmp_rec(&mut self, s1: usize, s2: usize, exclude: usize) {
+    let nbr = self.neighborhood(s2, exclude);
+    if nbr == 0 {
+      return;
+    }
+    let next_excl = exclude | nbr;
+    let mut sub = nbr;
+    while sub != 0 {
+      self.eval_pair(s1, s2 | sub);
+      sub = (sub - 1) & nbr;
+    }
+    let mut sub = nbr;
+    while sub != 0 {
+      self.enum_cmp_rec(s1, s2 | sub, next_excl);
+      sub = (sub - 1) & nbr;
+    }
+  }
+
+  fn eval_pair(&mut self, sub: usize, other: usize) {
+    let (Some(left_idx), Some(right_idx)) = (self.plan_li[sub], self.plan_li[other]) else {
+      return;
+    };
+    let Some(edge_stat) = edge_between_bits(&self.edge_li, sub, other) else {
+      return;
+    };
+    self.stat.pair_cnt += 1;
+    let (left, right) = (&self.arena[left_idx], &self.arena[right_idx]);
+    let row_cnt = (left.row_cnt * right.row_cnt * edge_stat.selectivity).max(1.0);
+    let (build_rows, probe_rows, left_child, right_child) = if left.row_cnt <= right.row_cnt {
+      (left.row_cnt, right.row_cnt, left_idx, right_idx)
+    } else {
+      (right.row_cnt, left.row_cnt, right_idx, left_idx)
+    };
+    let kind = choose_join_kind(
+      edge_stat.has_equi,
+      self.ordered[sub],
+      self.ordered[other],
+      build_rows,
+      probe_rows,
+      row_cnt,
+    );
+    let mut cost = left.cost + right.cost + join_cost(kind, build_rows, probe_rows, row_cnt);
+    if sub.count_ones() == 1 && edge_stat.pk_lookup_left {
+      relax_lookup(&mut cost, right.row_cnt, left.row_cnt, edge_stat.pk_lookup_left_sel, right.cost);
+    }
+    if other.count_ones() == 1 && edge_stat.pk_lookup_right {
+      relax_lookup(&mut cost, left.row_cnt, right.row_cnt, edge_stat.pk_lookup_right_sel, left.cost);
+    }
+    let mask = sub | other;
+    if self.plan_li[mask].is_some_and(|idx| cost >= self.arena[idx].cost) {
+      return;
+    }
+    let hint_edge = edge_stat.hint_edge();
+    let node = DpNode {
+      kind,
+      rel: None,
+      left: Some(left_child),
+      right: Some(right_child),
+      cost,
+      row_cnt,
+      algorithm: ReorderAlgorithm::DynamicProgramming,
+      runtime_filter: hash_join_hint(kind, Some(&hint_edge), build_rows),
+    };
+    self.ordered[mask] = kind == JoinKindPlan::MergeJoin;
+    if let Some(idx) = self.plan_li[mask] {
+      self.arena[idx] = node;
+    } else {
+      self.plan_li[mask] = Some(self.arena.len());
+      self.arena.push(node);
+    }
+  }
+
+  /// Combines disconnected DPccp components smallest-row-first with cross products.
+  fn merge_components(&mut self, n: usize) -> usize {
+    let mut seen = 0usize;
+    let mut comp_li = Vec::new();
+    for i in 0..n {
+      let bit = 1usize << i;
+      if seen & bit != 0 {
+        continue;
+      }
+      let (mut comp, mut frontier) = (0usize, bit);
+      while frontier != 0 {
+        let next = frontier & frontier.wrapping_neg();
+        frontier ^= next;
+        if comp & next == 0 {
+          comp |= next;
+          frontier |= self.adj[next.trailing_zeros() as usize] & !comp;
+        }
+      }
+      seen |= comp;
+      if let Some(idx) = self.plan_li[comp] {
+        comp_li.push(idx);
+      }
+    }
+    while comp_li.len() > 1 {
+      comp_li.sort_unstable_by(|&a, &b| self.arena[b].row_cnt.total_cmp(&self.arena[a].row_cnt));
+      let (Some(a), Some(b)) = (comp_li.pop(), comp_li.pop()) else { break };
+      let (l_idx, r_idx) = if self.arena[a].row_cnt <= self.arena[b].row_cnt { (a, b) } else { (b, a) };
+      let (left, right) = (&self.arena[l_idx], &self.arena[r_idx]);
+      let row_cnt = (left.row_cnt * right.row_cnt).max(1.0);
+      let cost = left.cost + right.cost + join_cost(JoinKindPlan::NestedLoopJoin, left.row_cnt, right.row_cnt, row_cnt);
+      comp_li.push(self.arena.len());
+      self.arena.push(DpNode {
+        kind: JoinKindPlan::NestedLoopJoin,
+        rel: None,
+        left: Some(l_idx),
+        right: Some(r_idx),
+        cost,
+        row_cnt,
+        algorithm: ReorderAlgorithm::DynamicProgramming,
+        runtime_filter: None,
+      });
+    }
+    comp_li.pop().unwrap_or(0)
+  }
+}
+
+fn relax_lookup(cost: &mut f64, outer_rows: f64, leaf_rows: f64, sel: f64, outer_cost: f64) {
+  let fetched = outer_rows.max(1.0) * leaf_rows.max(1.0) * sel.max(0.0);
+  if fetched * 2.0 < leaf_rows.max(1.0) {
+    *cost = cost.min(outer_cost + outer_rows.max(1.0) + fetched);
+  }
+}
+
+fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> (JoinPlan, DpStat) {
+  let n = rel_li.len();
+  let mut adj = vec![0usize; n];
+  let mut edge_bit_li = Vec::with_capacity(edge_li.len());
+  for edge in edge_li {
+    if edge.left != edge.right {
+      let (l_bit, r_bit) = (1usize << edge.left, 1usize << edge.right);
+      adj[edge.left] |= r_bit;
+      adj[edge.right] |= l_bit;
+      edge_bit_li.push(EdgeBit { edge, l_bit, r_bit });
+    }
+  }
+  let mut ctx = DpCtx {
+    adj,
+    edge_li: edge_bit_li,
+    arena: Vec::with_capacity(2 * n),
+    plan_li: vec![None; 1 << n],
+    ordered: vec![false; 1 << n],
+    stat: DpStat::default(),
+  };
+  for (index, stat) in rel_li.iter().enumerate() {
+    let mask = 1usize << index;
+    ctx.plan_li[mask] = Some(ctx.arena.len());
+    ctx.arena.push(DpNode::leaf(index, *stat));
+    ctx.ordered[mask] = stat.ordered;
+  }
+  // Iterate start vertices high-to-low so every complement `s2` with
+  // `min(s2) > i` is finalized first; sort each slice by cardinality so every
+  // proper subset `s1` sharing `min(s1) = i` completes before its supersets.
+  for i in (0..n).rev() {
+    let b_i = 1usize << i;
+    let mut csg_li = vec![b_i];
+    ctx.enum_csg_rec(b_i, b_i | (b_i - 1), &mut csg_li);
+    csg_li.sort_unstable_by_key(|mask| mask.count_ones());
+    for s1 in csg_li {
+      ctx.emit_cmp(s1);
+    }
+  }
+  ctx.stat.csg_cnt = ctx.plan_li.iter().filter(|slot| slot.is_some()).count();
+  let root = ctx.plan_li[(1usize << n) - 1].unwrap_or_else(|| ctx.merge_components(n));
+  (materialize(&ctx.arena, root), ctx.stat)
 }
 
 /// Aggregated key facts of every edge between two join sides.
@@ -274,20 +512,6 @@ impl EdgeStat {
       pk_lookup_left_sel: 1.0,
       pk_lookup_right_sel: 1.0,
       eq_mask: 0,
-    }
-  }
-
-  /// Folds crossing edges ordered so composite equivalence-class edges take
-  /// precedence over narrower redundant edges from the same class.
-  fn merge_all(&mut self, crossing: &mut [&JoinEdge]) {
-    crossing.sort_unstable_by(|a, b| {
-      b.eq_mask
-        .count_ones()
-        .cmp(&a.eq_mask.count_ones())
-        .then_with(|| a.selectivity.total_cmp(&b.selectivity))
-    });
-    for edge in crossing.iter() {
-      self.merge(edge);
     }
   }
 
@@ -331,242 +555,38 @@ impl EdgeStat {
   }
 }
 
-fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
-  let n = rel_li.len();
-  let full = (1usize << n) - 1;
-  let mut arena: Vec<DpNode> = Vec::with_capacity(2 * n);
-  let mut plan_li: Vec<Option<usize>> = vec![None; 1 << n];
-  let mut ordered: Vec<bool> = vec![false; 1 << n];
-  for (index, stat) in rel_li.iter().enumerate() {
-    let mask = 1usize << index;
-    plan_li[mask] = Some(arena.len());
-    arena.push(DpNode::leaf(index, *stat));
-    ordered[mask] = stat.ordered;
-  }
-  for count in 2..=n {
-    for mask in 1usize..=full {
-      if mask.count_ones() as usize != count {
-        continue;
-      }
-      let mut best: Option<BestSplit> = None;
-      let mut sub = (mask - 1) & mask;
-      while sub > 0 {
-        let other = mask ^ sub;
-        if other == 0 || sub > other {
-          sub = (sub - 1) & mask;
-          continue;
-        }
-        if let (Some(&left_idx), Some(&right_idx)) =
-          (plan_li[sub].as_ref(), plan_li[other].as_ref())
-          && let Some(edge_stat) = edge_between(edge_li, sub, other)
-        {
-          let left = &arena[left_idx];
-          let right = &arena[right_idx];
-          let row_cnt = (left.row_cnt * right.row_cnt * edge_stat.selectivity).max(1.0);
-          let kind = choose_join_kind(
-            edge_stat.has_equi,
-            ordered[sub],
-            ordered[other],
-            left.row_cnt.min(right.row_cnt),
-            left.row_cnt.max(right.row_cnt),
-            row_cnt,
-          );
-          // Build the hash table on the smaller input and keep that invariant
-          // in the materialized tree, so the build side is always `left`.
-          let (build, probe) = if left.row_cnt <= right.row_cnt {
-            (left, right)
-          } else {
-            (right, left)
-          };
-          let (left_child, right_child) = if left.row_cnt <= right.row_cnt {
-            (left_idx, right_idx)
-          } else {
-            (right_idx, left_idx)
-          };
-          let lookup_left = sub.count_ones() == 1
-            && edge_stat.pk_lookup_left
-            && lookup_worthwhile(right.row_cnt, left.row_cnt, edge_stat.pk_lookup_left_sel);
-          let lookup_right = other.count_ones() == 1
-            && edge_stat.pk_lookup_right
-            && lookup_worthwhile(left.row_cnt, right.row_cnt, edge_stat.pk_lookup_right_sel);
-          let mut cost =
-            left.cost + right.cost + join_cost(kind, build.row_cnt, probe.row_cnt, row_cnt);
-          if lookup_left {
-            cost = cost.min(
-              right.cost + lookup_cost(right.row_cnt, left.row_cnt, edge_stat.pk_lookup_left_sel),
-            );
-          }
-          if lookup_right {
-            cost = cost.min(
-              left.cost + lookup_cost(left.row_cnt, right.row_cnt, edge_stat.pk_lookup_right_sel),
-            );
-          }
-          let candidate = BestSplit {
-            left: left_child,
-            right: right_child,
-            kind,
-            edge_stat,
-            build_row_cnt: build.row_cnt,
-            cost,
-            row_cnt,
-          };
-          if best.as_ref().is_none_or(|best| candidate.cost < best.cost) {
-            best = Some(candidate);
-          }
-        }
-        sub = (sub - 1) & mask;
-      }
-      // A disconnected graph has no connected split; join the lowest bit as a
-      // cross product so every subset stays enumerable without falling back to
-      // a greedy re-plan.
-      let node = best.map_or_else(
-        || cross_split(mask, &plan_li, &arena),
-        |best| {
-          let hint_edge = best.edge_stat.hint_edge();
-          let ordered = best.kind == JoinKindPlan::MergeJoin;
-          let node = DpNode {
-            kind: best.kind,
-            rel: None,
-            left: Some(best.left),
-            right: Some(best.right),
-            cost: best.cost,
-            row_cnt: best.row_cnt,
-            algorithm: ReorderAlgorithm::DynamicProgramming,
-            runtime_filter: hash_join_hint(best.kind, Some(&hint_edge), best.build_row_cnt),
-          };
-          (node, ordered)
-        },
-      );
-      let (node, is_ordered) = node;
-      plan_li[mask] = Some(arena.len());
-      arena.push(node);
-      ordered[mask] = is_ordered;
-    }
-  }
-  plan_li[full].map_or_else(
-    || greedy(rel_li, edge_li),
-    |index| materialize(&arena, index),
-  )
-}
-
-/// Builds a cross-product node for a disconnected subset.
-fn cross_split(mask: usize, plan_li: &[Option<usize>], arena: &[DpNode]) -> (DpNode, bool) {
-  let bit = mask & mask.wrapping_neg();
-  let rest = mask ^ bit;
-  let (Some(&left_idx), Some(&right_idx)) = (plan_li[rest].as_ref(), plan_li[bit].as_ref()) else {
-    // Every proper subset is planned before its superset, so this cannot
-    // happen; keep the DP total instead of panicking.
-    return (
-      DpNode {
-        kind: JoinKindPlan::NestedLoopJoin,
-        rel: None,
-        left: None,
-        right: None,
-        cost: 0.0,
-        row_cnt: 1.0,
-        algorithm: ReorderAlgorithm::DynamicProgramming,
-        runtime_filter: None,
-      },
-      false,
-    );
-  };
-  let left = &arena[left_idx];
-  let right = &arena[right_idx];
-  let row_cnt = (left.row_cnt * right.row_cnt).max(1.0);
-  let cost = left.cost
-    + right.cost
-    + join_cost(
-      JoinKindPlan::NestedLoopJoin,
-      left.row_cnt,
-      right.row_cnt,
-      row_cnt,
-    );
-  // A cross product is symmetric, so the smaller input stays the build side.
-  let (left_child, right_child) = if left.row_cnt <= right.row_cnt {
-    (left_idx, right_idx)
-  } else {
-    (right_idx, left_idx)
-  };
-  (
-    DpNode {
-      kind: JoinKindPlan::NestedLoopJoin,
-      rel: None,
-      left: Some(left_child),
-      right: Some(right_child),
-      cost,
-      row_cnt,
-      algorithm: ReorderAlgorithm::DynamicProgramming,
-      runtime_filter: None,
-    },
-    false,
-  )
-}
-
-/// Rebuilds the public join tree from the DP arena once.
-fn materialize(arena: &[DpNode], index: usize) -> JoinPlan {
-  let node = &arena[index];
-  JoinPlan {
-    kind: node.kind,
-    rel: node.rel,
-    left: node.left.map(|child| Box::new(materialize(arena, child))),
-    right: node.right.map(|child| Box::new(materialize(arena, child))),
-    cost: node.cost,
-    row_cnt: node.row_cnt,
-    algorithm: node.algorithm,
-    runtime_filter: node.runtime_filter.clone(),
-  }
-}
-
-/// Combined key facts of every edge between two subsets.
-///
-/// Any equality edge keeps the join hashable; non-equality edges become a
-/// residual predicate instead of forcing a nested-loop join.
-fn edge_between(edge_li: &[JoinEdge], left_mask: usize, right_mask: usize) -> Option<EdgeStat> {
-  let mut crossing: Vec<&JoinEdge> = edge_li
-    .iter()
-    .filter(|edge| {
-      (contains(left_mask, edge.left) && contains(right_mask, edge.right))
-        || (contains(left_mask, edge.right) && contains(right_mask, edge.left))
-    })
-    .collect();
-  if crossing.is_empty() {
-    return None;
-  }
+/// Combined key facts of every edge between two subsets using pre-sorted
+/// bitmask entries without heap allocation or inner sorting.
+fn edge_between_bits(edge_li: &[EdgeBit<'_>], left_mask: usize, right_mask: usize) -> Option<EdgeStat> {
   let mut stat = EdgeStat::new();
-  stat.merge_all(&mut crossing);
-  let (mut left_mask_seen, mut right_mask_seen) = (0u64, 0u64);
-  for edge in crossing {
-    let normal = contains(left_mask, edge.left) && contains(right_mask, edge.right);
+  let mut found = false;
+  let (mut left_seen, mut right_seen) = (0u64, 0u64);
+  for entry in edge_li {
+    let normal = (left_mask & entry.l_bit) != 0 && (right_mask & entry.r_bit) != 0;
+    let flipped = !normal && (left_mask & entry.r_bit) != 0 && (right_mask & entry.l_bit) != 0;
+    if !normal && !flipped {
+      continue;
+    }
+    found = true;
+    let edge = entry.edge;
+    stat.merge(edge);
     let (left_lookup, right_lookup) = if normal {
       (edge.pk_lookup_left, edge.pk_lookup_right)
     } else {
       (edge.pk_lookup_right, edge.pk_lookup_left)
     };
-    if left_lookup && (edge.eq_mask == 0 || (edge.eq_mask & !left_mask_seen) != 0) {
+    if left_lookup && (edge.eq_mask == 0 || (edge.eq_mask & !left_seen) != 0) {
       stat.pk_lookup_left = true;
       stat.pk_lookup_left_sel *= edge.selectivity.clamp(1e-12, 1.0);
-      left_mask_seen |= edge.eq_mask;
+      left_seen |= edge.eq_mask;
     }
-    if right_lookup && (edge.eq_mask == 0 || (edge.eq_mask & !right_mask_seen) != 0) {
+    if right_lookup && (edge.eq_mask == 0 || (edge.eq_mask & !right_seen) != 0) {
       stat.pk_lookup_right = true;
       stat.pk_lookup_right_sel *= edge.selectivity.clamp(1e-12, 1.0);
-      right_mask_seen |= edge.eq_mask;
+      right_seen |= edge.eq_mask;
     }
   }
-  Some(stat)
-}
-
-/// Whether a prefix lookup fetches materially fewer rows than scanning the
-/// leaf directly, so random range probes remain cheaper than a full scan.
-fn lookup_worthwhile(outer_rows: f64, leaf_rows: f64, selectivity: f64) -> bool {
-  let fetched = outer_rows.max(1.0) * leaf_rows.max(1.0) * selectivity.max(0.0);
-  fetched * 2.0 < leaf_rows.max(1.0)
-}
-
-/// Cost of probing a leading primary-key prefix once per outer row.
-fn lookup_cost(outer_rows: f64, leaf_rows: f64, selectivity: f64) -> f64 {
-  let outer = outer_rows.max(1.0);
-  outer + outer * leaf_rows.max(1.0) * selectivity.max(0.0)
+  found.then_some(stat)
 }
 
 fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
@@ -599,11 +619,7 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
       let next_ordered = rel_li.get(next).is_some_and(|stat| stat.ordered);
       let next_row_cnt = rel_li.get(next).map_or(1.0, |stat| stat.row_cnt);
       let row_cnt = (plan.row_cnt * next_row_cnt * edge_stat.selectivity).max(1.0);
-      let (build, probe) = if plan.row_cnt <= next_row_cnt {
-        (plan.row_cnt, next_row_cnt)
-      } else {
-        (next_row_cnt, plan.row_cnt)
-      };
+      let (build, probe) = (plan.row_cnt.min(next_row_cnt), plan.row_cnt.max(next_row_cnt));
       let kind = choose_join_kind(
         edge_stat.has_equi,
         plan_ordered(&plan, rel_li),
@@ -613,85 +629,67 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
         row_cnt,
       );
       let cost = join_cost(kind, build, probe, row_cnt);
-      if best
-        .as_ref()
-        .is_none_or(|(_, _, _, best_cost, ..)| cost < *best_cost)
-      {
+      if best.as_ref().is_none_or(|(_, _, _, best_cost, ..)| cost < *best_cost) {
         best = Some((next, kind, row_cnt, cost, edge_stat));
       }
     }
     let Some((next, kind, row_cnt, extra_cost, edge_stat)) = best else {
-      for index in 0..n {
-        if !used[index] {
-          let row_cnt = (plan.row_cnt * rel_li[index].row_cnt).max(1.0);
-          let cost = plan.cost
-            + join_cost(
-              JoinKindPlan::NestedLoopJoin,
-              plan.row_cnt,
-              rel_li[index].row_cnt,
-              row_cnt,
-            );
-          let leaf = JoinPlan::leaf(index, rel_li[index], ReorderAlgorithm::Greedy);
-          // A cross product is symmetric, so the smaller input is the build
-          // side and occupies `left`.
-          let (left, right) = if plan.row_cnt <= leaf.row_cnt {
-            (Box::new(plan), Box::new(leaf))
-          } else {
-            (Box::new(leaf), Box::new(plan))
-          };
-          plan = JoinPlan {
-            kind: JoinKindPlan::NestedLoopJoin,
-            rel: None,
-            left: Some(left),
-            right: Some(right),
-            cost,
-            row_cnt,
-            algorithm: ReorderAlgorithm::Greedy,
-            runtime_filter: None,
-          };
-          used[index] = true;
-          joined += 1;
-          break;
-        }
+      if let Some(index) = used.iter().position(|flag| !flag) {
+        let leaf = JoinPlan::leaf(index, rel_li[index], ReorderAlgorithm::Greedy);
+        let row_cnt = (plan.row_cnt * leaf.row_cnt).max(1.0);
+        let cost = plan.cost + join_cost(JoinKindPlan::NestedLoopJoin, plan.row_cnt, leaf.row_cnt, row_cnt);
+        plan = pair_greedy_plan(plan, leaf, JoinKindPlan::NestedLoopJoin, cost, row_cnt, None);
+        used[index] = true;
+        joined += 1;
       }
       continue;
     };
-    let cost = plan.cost + extra_cost;
     let leaf = JoinPlan::leaf(next, rel_li[next], ReorderAlgorithm::Greedy);
-    let build_row_cnt = plan.row_cnt.min(leaf.row_cnt);
     let hint_edge = edge_stat.hint_edge();
-    let (left, right) = if plan.row_cnt <= leaf.row_cnt {
-      (Box::new(plan), Box::new(leaf))
-    } else {
-      (Box::new(leaf), Box::new(plan))
-    };
-    plan = JoinPlan {
-      kind,
-      rel: None,
-      left: Some(left),
-      right: Some(right),
-      cost,
-      row_cnt,
-      algorithm: ReorderAlgorithm::Greedy,
-      runtime_filter: hash_join_hint(kind, Some(&hint_edge), build_row_cnt),
-    };
+    let hint = hash_join_hint(kind, Some(&hint_edge), plan.row_cnt.min(leaf.row_cnt));
+    let cost = plan.cost + extra_cost;
+    plan = pair_greedy_plan(plan, leaf, kind, cost, row_cnt, hint);
     used[next] = true;
     joined += 1;
   }
   plan
 }
 
-/// Combined key facts of every edge between the used set and `next`.
+fn pair_greedy_plan(
+  plan: JoinPlan,
+  leaf: JoinPlan,
+  kind: JoinKindPlan,
+  cost: f64,
+  row_cnt: f64,
+  runtime_filter: Option<RuntimeFilterHint>,
+) -> JoinPlan {
+  let (left, right) = if plan.row_cnt <= leaf.row_cnt {
+    (Box::new(plan), Box::new(leaf))
+  } else {
+    (Box::new(leaf), Box::new(plan))
+  };
+  JoinPlan {
+    kind,
+    rel: None,
+    left: Some(left),
+    right: Some(right),
+    cost,
+    row_cnt,
+    algorithm: ReorderAlgorithm::Greedy,
+    runtime_filter,
+  }
+}
+
+/// Combined key facts of every pre-sorted edge between the used set and `next`.
 fn greedy_edge_stat(edge_li: &[JoinEdge], used: &[bool], next: usize) -> EdgeStat {
-  let mut crossing: Vec<&JoinEdge> = edge_li
-    .iter()
-    .filter(|edge| {
-      (edge.left == next && used.get(edge.right).copied().unwrap_or(false))
-        || (edge.right == next && used.get(edge.left).copied().unwrap_or(false))
-    })
-    .collect();
   let mut stat = EdgeStat::new();
-  stat.merge_all(&mut crossing);
+  for edge in edge_li {
+    let cross = (edge.left == next && used.get(edge.right).copied().unwrap_or(false))
+      || (edge.right == next && used.get(edge.left).copied().unwrap_or(false));
+    if cross {
+      stat.merge(edge);
+    }
+  }
   stat
 }
 
@@ -705,22 +703,18 @@ fn plan_ordered(plan: &JoinPlan, rel_li: &[RelStat]) -> bool {
   }
 }
 
-fn contains(mask: usize, index: usize) -> bool {
-  if index >= usize::BITS as usize {
-    return false;
-  }
-  mask & (1usize << index) != 0
-}
-
-fn join_kind(has_equi: bool, left_ordered: bool, right_ordered: bool) -> JoinKindPlan {
-  if !has_equi {
-    return JoinKindPlan::NestedLoopJoin;
-  }
-  // A merge join needs both inputs sorted on the join key.
-  if left_ordered && right_ordered {
-    JoinKindPlan::MergeJoin
-  } else {
-    JoinKindPlan::HashJoin
+/// Rebuilds the public join tree from the DP arena once.
+fn materialize(arena: &[DpNode], index: usize) -> JoinPlan {
+  let node = &arena[index];
+  JoinPlan {
+    kind: node.kind,
+    rel: node.rel,
+    left: node.left.map(|child| Box::new(materialize(arena, child))),
+    right: node.right.map(|child| Box::new(materialize(arena, child))),
+    cost: node.cost,
+    row_cnt: node.row_cnt,
+    algorithm: node.algorithm,
+    runtime_filter: node.runtime_filter.clone(),
   }
 }
 
@@ -741,27 +735,12 @@ fn choose_join_kind(
   if !has_equi {
     return JoinKindPlan::NestedLoopJoin;
   }
-  let kind = join_kind(has_equi, left_ordered, right_ordered);
-  if kind != JoinKindPlan::MergeJoin {
-    return kind;
+  if !(left_ordered && right_ordered) {
+    return JoinKindPlan::HashJoin;
   }
-  let hash = join_cost(
-    JoinKindPlan::HashJoin,
-    build_row_cnt,
-    probe_row_cnt,
-    out_row_cnt,
-  );
-  let merge = join_cost(
-    JoinKindPlan::MergeJoin,
-    build_row_cnt,
-    probe_row_cnt,
-    out_row_cnt,
-  );
-  if merge < hash {
-    JoinKindPlan::MergeJoin
-  } else {
-    JoinKindPlan::HashJoin
-  }
+  let hash = join_cost(JoinKindPlan::HashJoin, build_row_cnt, probe_row_cnt, out_row_cnt);
+  let merge = join_cost(JoinKindPlan::MergeJoin, build_row_cnt, probe_row_cnt, out_row_cnt);
+  if merge < hash { JoinKindPlan::MergeJoin } else { JoinKindPlan::HashJoin }
 }
 
 /// Cost of one join algorithm over the given build, probe and output cardinalities.

@@ -366,3 +366,88 @@ fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn acquire_invalidates_empty_cache_and_cross_instance_sees_exclusive() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let cat_a = catalog(&cluster)?;
+    let cat_b = catalog(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let scope = scope();
+    let reader_a = holder(61, 1);
+    let reader_b = holder(62, 2);
+    let writer = holder(63, 3);
+
+    // Both catalog instances populate their verified-empty scope cache.
+    assert_eq!(
+      cat_a
+        .check_table_lock_conflict(scope, reader_a, 0, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert_eq!(
+      cat_b
+        .check_table_lock_conflict(scope, reader_b, 0, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    let scan_before = cluster.scan_call_cnt();
+    assert_eq!(
+      cat_a
+        .check_table_lock_conflict(scope, reader_a, 0, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert_eq!(cluster.scan_call_cnt(), scan_before);
+
+    // An exclusive lock written via cat_a must conflict on both instances.
+    assert_eq!(
+      cat_a.acquire_table_lock(scope, writer, 7, budget).await?,
+      TableLockAcquire::Acquired
+    );
+    assert_eq!(
+      cat_a
+        .check_table_lock_conflict(scope, reader_a, 0, budget)
+        .await?,
+      TableLockAcquire::Conflict
+    );
+    assert_eq!(
+      cat_b
+        .check_table_lock_conflict(scope, reader_b, 0, budget)
+        .await?,
+      TableLockAcquire::Conflict
+    );
+
+    // After release, explicit invalidation helpers force a fresh holder scan.
+    assert!(cat_a.release_table_lock(scope, writer, 7, budget).await?);
+    assert_eq!(
+      cat_a
+        .check_table_lock_conflict(scope, reader_a, 0, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    cat_a.invalidate_table_lock_empty(scope);
+    let scan_before = cluster.scan_call_cnt();
+    assert_eq!(
+      cat_a
+        .check_table_lock_conflict(scope, reader_a, 0, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert!(cluster.scan_call_cnt() > scan_before);
+
+    cat_a.clear_table_lock_empty();
+    let scan_before = cluster.scan_call_cnt();
+    assert_eq!(
+      cat_a
+        .check_table_lock_conflict(scope, reader_a, 0, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert!(cluster.scan_call_cnt() > scan_before);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

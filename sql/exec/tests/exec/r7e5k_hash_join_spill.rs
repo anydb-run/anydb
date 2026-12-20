@@ -10,7 +10,7 @@ use anydb_exec::{
 use anydb_expr::ExprNode;
 use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::MockRuntime;
+use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -43,7 +43,7 @@ async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, Error> {
 
 #[test]
 fn grace_spilled_hash_join_keeps_duplicates_nulls_and_residual() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let build_row_li = vec![
       vec![int(1), text("keep")],
@@ -92,7 +92,7 @@ fn grace_spilled_hash_join_keeps_duplicates_nulls_and_residual() -> TestResult {
 
 #[test]
 fn grace_spilled_hash_join_triggers_on_wide_build_side() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let payload = "p".repeat(64);
     let mut build_row_li = Vec::new();
@@ -121,7 +121,7 @@ fn grace_spilled_hash_join_triggers_on_wide_build_side() -> TestResult {
 
 #[test]
 fn resident_hash_join_handles_a_heavily_duplicated_build_key() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let build_row_li: Vec<DataRow> = (0..2_000).map(|_| vec![int(7), int(1)]).collect();
     let probe_row_li: Vec<DataRow> = (0..5).map(|_| vec![int(7)]).collect();
@@ -142,7 +142,7 @@ fn resident_hash_join_handles_a_heavily_duplicated_build_key() -> TestResult {
 
 #[test]
 fn multi_key_spill_matches_only_complete_non_null_keys() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let build = values(
       vec![SqlType::Int8, SqlType::Int8, SqlType::Text],
@@ -194,7 +194,7 @@ fn multi_key_spill_matches_only_complete_non_null_keys() -> TestResult {
 
 #[test]
 fn hash_join_rejects_tight_work_mem_without_a_spill_device() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let build_row_li: Vec<DataRow> = (0..128).map(|value| vec![int(value)]).collect();
     let probe_row_li: Vec<DataRow> = vec![vec![int(1)]];
@@ -222,7 +222,7 @@ fn hash_join_rejects_tight_work_mem_without_a_spill_device() -> TestResult {
 
 #[test]
 fn build_projection_drops_unreferenced_wide_column_before_spill_decision() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let payload = "w".repeat(128);
     let build_row_li: Vec<DataRow> = (0..64)
@@ -253,7 +253,7 @@ fn build_projection_drops_unreferenced_wide_column_before_spill_decision() -> Te
 
 #[test]
 fn build_projection_keeps_residual_columns_across_grace_spill() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let payload = "p".repeat(128);
     let build_row_li = vec![
@@ -313,7 +313,7 @@ fn column_bound_key() -> Result<ScalarExpr, Box<dyn error::Error>> {
 
 #[test]
 fn expression_join_keys_match_in_resident_and_grace_paths() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let build_row_li = vec![
       vec![int(1), text("a")],

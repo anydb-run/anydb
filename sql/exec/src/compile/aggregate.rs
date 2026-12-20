@@ -371,6 +371,17 @@ where
         spec.partial = Some(state);
       }
     }
+    let streamed = layout.streamed
+      && agg.grouping_set_li.is_empty()
+      && distinct_arg.is_none()
+      && spec_li.iter().all(|spec| !spec.distinct)
+      && group_col_li.iter().all(|&slot| {
+        layout
+          .out_ty
+          .get(slot)
+          .copied()
+          .is_some_and(stream_agg_key_ty_safe)
+      });
     let mut exec = PhysExec::<B>::Aggregate(Box::new(
       AggregateExec::new(
         Box::new(child),
@@ -379,6 +390,7 @@ where
         spec_li,
         agg_out_ty,
       )
+      .with_streamed(streamed)
       .with_work_mem(self.spill_budget(AGG_WORK_MEM))
       .with_spill(self.spill_manager(AGG_WORK_MEM)),
     ));

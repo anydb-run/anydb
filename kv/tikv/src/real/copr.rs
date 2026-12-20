@@ -68,13 +68,13 @@ fn ordered_task_li(req: &CoprReq, desc: bool) -> Vec<&CoprTask> {
 
 impl TiKvClient {
   /// Prepares one TiKV coprocessor request for the client cache protocol.
-  pub(super) fn prepare_copr_cache(
+  pub(super) async fn prepare_copr_cache_async(
     &self,
     req: &mut coprocessor::Request,
     region_id: u64,
   ) -> CoprCacheProbe {
     match self.copr_cache.as_ref() {
-      Some(cache) => cache.borrow_mut().prepare(req, region_id),
+      Some(cache) => cache.prepare_async(req, region_id).await,
       None => {
         if req.is_cache_enabled {
           req.is_cache_enabled = false;
@@ -86,14 +86,14 @@ impl TiKvClient {
   }
 
   /// Applies the client cache reply and stores fresh admitted responses.
-  pub(super) fn finish_copr_cache(
+  pub(super) async fn finish_copr_cache_async(
     &self,
     probe: &CoprCacheProbe,
     region_id: u64,
     resp: &mut coprocessor::Response,
   ) -> KvResult<CoprCacheStat> {
     match self.copr_cache.as_ref() {
-      Some(cache) => cache.borrow_mut().finish(probe, region_id, resp),
+      Some(cache) => cache.finish_async(probe, region_id, resp).await,
       None => Ok(CoprCacheStat::default()),
     }
   }

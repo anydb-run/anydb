@@ -21,7 +21,7 @@ use anydb_exec::{
 use anydb_expr::{ExprNode, FuncId};
 use anydb_plan::{ExprTy, PlanIr, SubqueryKind, TableFunc};
 use anydb_sql_dialect::{NoSysView, PgDialect, SysViewProviderSpi};
-use hio::MockRuntime;
+use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -266,7 +266,7 @@ async fn subquery_slot_li<P: SysViewHostSpi>(
 
 #[test]
 fn row_in_probe_evaluates_a_volatile_left_tuple_once() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let host = Rc::new(SysEvalHost::new(MockSeqHost::new(Vec::new(), Vec::new())));
     // The candidates drain as a 1 024-row batch plus a 1-row batch, and only
@@ -311,7 +311,7 @@ async fn drain_with_batch_li(
 
 #[test]
 fn table_func_series_streams_ordinality_and_inferred_types() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let spec = TableFuncSpec {
       func: TableFunc::GenerateSeries,
@@ -345,7 +345,7 @@ fn table_func_series_streams_ordinality_and_inferred_types() -> TestResult {
 
 #[test]
 fn table_func_unnest_drains_ragged_lanes_with_padding() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let item_li: Vec<OwnedDatum> = (1..=3).map(int).collect();
     let array = OwnedDatum::Array(SqlArray::from_owned_slice(SqlType::Int8, &item_li)?);
@@ -378,7 +378,7 @@ fn table_func_unnest_drains_ragged_lanes_with_padding() -> TestResult {
 
 #[test]
 fn table_func_sql_srf_fails_fast_while_shaping_over_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     // Wide text payloads push the real row weight past a 64-byte budget long
     // before the row count does, so shaping must charge every row and fail
@@ -410,7 +410,7 @@ fn table_func_sql_srf_fails_fast_while_shaping_over_work_mem() -> TestResult {
 
 #[test]
 fn grace_residual_refills_sequence_and_replays_the_failed_handout() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     // The session queue starts with 100 and every refill reservation queues
     // 300, then 400, then 500. The first probe row consumes 100, fails its

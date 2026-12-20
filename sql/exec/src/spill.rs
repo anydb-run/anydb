@@ -23,8 +23,7 @@ use anydb_frame::Frame;
 use anydb_kv::KvClient;
 use anydb_sql_dialect::SqlDialect;
 use anydb_tuple::{KeyDatum, encode_key_li};
-use hio::fs::{open, read, remove_file, write_owned};
-use hio_buf::AlignedBuf;
+use hio::fs::remove_file;
 use ihash::HashMap;
 use xor_filter::{DEFAULT_MAX_LEN, RangeDigest, push_prefix_hash_after};
 

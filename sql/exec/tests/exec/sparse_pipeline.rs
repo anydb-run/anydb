@@ -11,7 +11,7 @@ use anydb_exec::{
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
 use anydb_plan::{AggFunc, ExprTy, PlanIr};
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::MockRuntime;
+use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -44,7 +44,7 @@ async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, anydb_exec::Error>
 
 #[test]
 fn sparse_pipeline_before_sort() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(
       vec![SqlType::Int8; 3],
@@ -102,7 +102,7 @@ fn sparse_pipeline_before_sort() -> TestResult {
 
 #[test]
 fn sparse_pipeline_after_sort() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(
       vec![SqlType::Int8; 3],
@@ -156,7 +156,7 @@ fn sparse_pipeline_after_sort() -> TestResult {
 
 #[test]
 fn aggregate_over_sorted_rows() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(
       vec![SqlType::Int8; 4],
@@ -183,7 +183,7 @@ fn aggregate_over_sorted_rows() -> TestResult {
 
 #[test]
 fn aggregate_spill_merges_equal_keys() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(
       vec![SqlType::Int8; 2],
@@ -210,7 +210,7 @@ fn aggregate_spill_merges_equal_keys() -> TestResult {
 
 #[test]
 fn sparse_selection_survives_join_sort_and_spill() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(
       vec![SqlType::Int8; 3],
@@ -270,7 +270,7 @@ fn sparse_selection_survives_join_sort_and_spill() -> TestResult {
 
 #[test]
 fn project_unnest_null_and_empty_array_emit_empty() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(vec![SqlType::Int8], vec![row(&[1]), row(&[2]), row(&[3])]);
     // A sparse selection keeps rows 2 and 3; neither spread source produces a
@@ -307,7 +307,7 @@ fn project_unnest_null_and_empty_array_emit_empty() -> TestResult {
 
 #[test]
 fn top_n_compact_wide_batch_within_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     // The inner sort emits multi-row batches; each one carries payloads far
     // above the top-N budget, so the retained batch must be compacted down to
@@ -352,7 +352,7 @@ fn top_n_compact_wide_batch_within_work_mem() -> TestResult {
 
 #[test]
 fn wide_sort_count_lane_byte_against_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let wide = "y".repeat(2048);
     let input_li: Vec<DataRow> = (0..1_400_i64)
@@ -399,7 +399,7 @@ fn wide_sort_count_lane_byte_against_work_mem() -> TestResult {
 
 #[test]
 fn bound_expression_read_borrowed_lane() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let int_ty = || ExprTy {
       sql_type: SqlType::Int8,
@@ -466,7 +466,7 @@ fn bound_expression_read_borrowed_lane() -> TestResult {
 
 #[test]
 fn aggregate_single_text_key_merges_equal_rows() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(
       vec![SqlType::Text, SqlType::Int8],
@@ -499,7 +499,7 @@ fn aggregate_single_text_key_merges_equal_rows() -> TestResult {
 
 #[test]
 fn spilled_text_key_merges_with_its_seed_group() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let input = values(
       vec![SqlType::Text, SqlType::Int8],

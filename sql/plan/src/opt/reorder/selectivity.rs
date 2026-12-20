@@ -1,7 +1,9 @@
 //! Single-relation filter and join-edge selectivity estimators.
 
-use anydb_base::{ColId, Datum, SqlType, TableId, strinc};
-use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+use core::str::FromStr;
+
+use anydb_base::{ColId, Datum, OwnedDatum, SqlDecimal, SqlType, TableId, strinc};
+use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprNode, FuncId, UnaryOp, cast_datum, datum_to_text};
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -9,8 +11,15 @@ use super::cost::{ColSource, EdgeEstimate};
 use crate::{
   catalog::StatsCatalogSpi,
   ir::{BoundValue, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
-  opt::{pipeline::DEFAULT_POINT_SELECTIVITY, splitter::conjunct_li, stat::ColumnStat},
+  opt::{
+    pipeline::DEFAULT_POINT_SELECTIVITY,
+    splitter::{conjunct_li, visit_expr},
+    stat::ColumnStat,
+  },
 };
+
+/// Maximum number of conjuncts weighted by TiDB-style exponential backoff.
+const MAX_EXP_BACKOFF_COLS: usize = 4;
 
 pub(super) fn estimate_pred_selectivity(
   plan: &PlanRef<'_>,
@@ -18,30 +27,43 @@ pub(super) fn estimate_pred_selectivity(
   src_li: &[ColSource],
   stats: &dyn StatsCatalogSpi,
 ) -> f64 {
-  let Some(node) = plan.expr.node(expr) else {
-    return 0.33;
-  };
-  match node {
-    ExprNode::Bool(true) => 1.0,
-    ExprNode::Bool(false) => 1e-9,
-    ExprNode::And(left, right) => {
-      let l = estimate_pred_selectivity(plan, *left, src_li, stats);
-      let r = estimate_pred_selectivity(plan, *right, src_li, stats);
-      (l * r).clamp(1e-9, 1.0)
-    }
-    ExprNode::Or(left, right) => {
+  match plan.expr.node(expr) {
+    Some(ExprNode::Bool(true)) => 1.0,
+    Some(ExprNode::Bool(false)) => 1e-9,
+    Some(ExprNode::And(..)) => exponential_backoff(
+      conjunct_li(plan, expr)
+        .into_iter()
+        .map(|conj| estimate_pred_selectivity(plan, conj, src_li, stats))
+        .collect(),
+    ),
+    Some(ExprNode::Or(left, right)) => {
       let l = estimate_pred_selectivity(plan, *left, src_li, stats);
       let r = estimate_pred_selectivity(plan, *right, src_li, stats);
       (l + r - l * r).clamp(1e-9, 1.0)
     }
-    ExprNode::Not(inner) => {
+    Some(ExprNode::Not(inner)) => {
       (1.0 - estimate_pred_selectivity(plan, *inner, src_li, stats)).clamp(1e-9, 1.0)
     }
-    ExprNode::Binary { op, left, right } => {
+    Some(ExprNode::Binary { op, left, right }) => {
       estimate_binary_selectivity(plan, *op, *left, *right, src_li, stats)
     }
     _ => 0.33,
   }
+}
+
+/// Combines conjunct selectivities with TiDB's exponential backoff:
+/// `s_0 * s_1^(1/2) * s_2^(1/4) * s_3^(1/8)` after sorting ascending.
+fn exponential_backoff(mut sel_li: Vec<f64>) -> f64 {
+  if sel_li.is_empty() {
+    return 1.0;
+  }
+  sel_li.sort_unstable_by(f64::total_cmp);
+  let mut acc = sel_li[0].clamp(1e-9, 1.0);
+  for (idx, &raw) in sel_li.iter().enumerate().take(MAX_EXP_BACKOFF_COLS).skip(1) {
+    let val = (0..idx).fold(raw.clamp(1e-9, 1.0), |v, _| v.sqrt());
+    acc *= val;
+  }
+  acc.clamp(1e-9, 1.0)
 }
 
 fn estimate_binary_selectivity(
@@ -81,18 +103,31 @@ fn estimate_binary_selectivity(
       val_expr,
       eff_op == BinaryOp::LikeInsensitive,
     ),
-    BinaryOp::Lt | BinaryOp::Le => match const_f64(plan, val_expr) {
-      Some(high) => col_stat
-        .selectivity_range(None, Some(high))
-        .clamp(1e-9, 1.0),
-      None => 0.33,
-    },
-    BinaryOp::Gt | BinaryOp::Ge => match const_f64(plan, val_expr) {
-      Some(low) => col_stat.selectivity_range(Some(low), None).clamp(1e-9, 1.0),
-      None => 0.33,
-    },
+    BinaryOp::Lt | BinaryOp::Le => estimate_range_const_sel(plan, col_stat, val_expr, true),
+    BinaryOp::Gt | BinaryOp::Ge => estimate_range_const_sel(plan, col_stat, val_expr, false),
     _ => 0.25,
   }
+}
+
+fn estimate_range_const_sel(
+  plan: &PlanRef<'_>,
+  col_stat: &ColumnStat,
+  val_expr: ExprId,
+  is_upper: bool,
+) -> f64 {
+  if col_stat.byte_histogram.is_some()
+    && let Some(key) = const_mcv_key(plan, val_expr, col_stat.kind)
+  {
+    let (lo, hi) = if is_upper { (None, Some(key.as_slice())) } else { (Some(key.as_slice()), None) };
+    return col_stat.selectivity_range_bytes(lo, hi).clamp(1e-9, 1.0);
+  }
+  if col_stat.histogram.is_some()
+    && let Some(val) = const_f64(plan, val_expr)
+  {
+    let (lo, hi) = if is_upper { (None, Some(val)) } else { (Some(val), None) };
+    return col_stat.selectivity_range(lo, hi).clamp(1e-9, 1.0);
+  }
+  0.33
 }
 
 /// PostgreSQL fallback selectivity for a pattern without usable prefix bounds.
@@ -149,9 +184,23 @@ fn estimate_like_sel(
 
 fn estimate_eq_const_sel(plan: &PlanRef<'_>, col_stat: &ColumnStat, val_expr: ExprId) -> f64 {
   let non_null = (1.0 - col_stat.null_frac).clamp(0.0, 1.0);
-  if let Some(top_n) = &col_stat.top_n
-    && let Some(key) = const_mcv_key(plan, val_expr)
-    && let Some(sel) = top_n.selectivity_eq(&key)
+  if let Some(key) = const_mcv_key(plan, val_expr, col_stat.kind) {
+    if let Some(top_n) = &col_stat.top_n
+      && let Some(sel) = top_n.selectivity_eq(&key)
+    {
+      return (sel * non_null).clamp(1e-9, 1.0);
+    }
+    if col_stat.byte_histogram.is_some() {
+      return col_stat.selectivity_eq_bytes(&key).clamp(1e-9, 1.0);
+    }
+  }
+  // Legacy `PST0` stats from `catalog/stat.rs` carry plain-text MCVs without a byte histogram.
+  if col_stat.byte_histogram.is_none()
+    && let Some(top_n) = &col_stat.top_n
+    && let Some(raw) = const_owned_datum(plan, val_expr)
+      .and_then(|(d, _)| datum_to_text(d.as_datum()))
+      .map(String::into_bytes)
+    && let Some(sel) = top_n.selectivity_eq(&raw)
   {
     return (sel * non_null).clamp(1e-9, 1.0);
   }
@@ -230,11 +279,7 @@ pub(super) fn derive_transitive_eq_li(
   {
     let plan_ref = plan.as_ref();
     for &(expr, leaf_a, leaf_b) in pair_pred_li {
-      let Some(ExprNode::Binary {
-        op: BinaryOp::Eq,
-        left,
-        right,
-      }) = plan_ref.expr.node(expr)
+      let Some(ExprNode::Binary { op: BinaryOp::Eq, left, right }) = plan_ref.expr.node(expr)
       else {
         continue;
       };
@@ -243,15 +288,14 @@ pub(super) fn derive_transitive_eq_li(
       else {
         continue;
       };
-      let l_ty = plan_ref.expr_ty(*left);
-      let r_ty = plan_ref.expr_ty(*right);
+      let (l_ty, r_ty) = (plan_ref.expr_ty(*left), plan_ref.expr_ty(*right));
       if l_ty.sql_type == SqlType::Unknown || l_ty.sql_type != r_ty.sql_type {
         continue;
       }
-      let Some(l_leaf) = slot_leaf_idx(leaf_span_li, *ls as usize) else {
-        continue;
-      };
-      let Some(r_leaf) = slot_leaf_idx(leaf_span_li, *rs as usize) else {
+      let (Some(l_leaf), Some(r_leaf)) = (
+        slot_leaf_idx(leaf_span_li, *ls as usize),
+        slot_leaf_idx(leaf_span_li, *rs as usize),
+      ) else {
         continue;
       };
       if l_leaf == r_leaf || (l_leaf.min(r_leaf), l_leaf.max(r_leaf)) != (leaf_a, leaf_b) {
@@ -266,15 +310,13 @@ pub(super) fn derive_transitive_eq_li(
 
   let mut class_map: HashMap<usize, EqClass> = HashMap::new();
   for (idx, &info) in node_li.iter().enumerate() {
-    let root = find_eq(&mut parent, idx);
-    let entry = class_map.entry(root).or_default();
+    let entry = class_map.entry(find_eq(&mut parent, idx)).or_default();
     if !entry.0.iter().any(|&(leaf, _, _)| leaf == info.0) {
       entry.0.push(info);
     }
   }
   for (node_idx, leaf_a, leaf_b) in raw_edge_li {
-    let root = find_eq(&mut parent, node_idx);
-    if let Some(entry) = class_map.get_mut(&root) {
+    if let Some(entry) = class_map.get_mut(&find_eq(&mut parent, node_idx)) {
       entry.1.insert((leaf_a, leaf_b));
     }
   }
@@ -285,9 +327,7 @@ pub(super) fn derive_transitive_eq_li(
   let mut root_li: Vec<usize> = class_map.keys().copied().collect();
   root_li.sort_unstable();
   for root in root_li {
-    let Some((mut rep_li, existing_set)) = class_map.remove(&root) else {
-      continue;
-    };
+    let Some((mut rep_li, existing_set)) = class_map.remove(&root) else { continue };
     if rep_li.len() < 3 || rep_li.len() > MAX_CLOSURE_LEAF {
       continue;
     }
@@ -301,43 +341,29 @@ pub(super) fn derive_transitive_eq_li(
         if existing_set.contains(&(la, lb)) {
           continue;
         }
-        let Ok(left) = plan.push_expr(ExprNode::Column(slot_a), ty_a) else {
-          continue;
-        };
-        let Ok(right) = plan.push_expr(ExprNode::Column(slot_b), ty_b) else {
-          continue;
-        };
-        let Ok(eq) = plan.push_expr(
-          ExprNode::Binary {
-            op: BinaryOp::Eq,
-            left,
-            right,
-          },
-          BOOL_TY,
+        let (Ok(left), Ok(right)) = (
+          plan.push_expr(ExprNode::Column(slot_a), ty_a),
+          plan.push_expr(ExprNode::Column(slot_b), ty_b),
         ) else {
           continue;
         };
-        derived_li.push((eq, la, lb));
+        if let Ok(eq) = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left, right }, BOOL_TY) {
+          derived_li.push((eq, la, lb));
+        }
       }
     }
   }
   let mut slot_class_map: HashMap<(u32, SqlType), u64> = HashMap::new();
   for (key, node_idx) in slot_to_node {
-    let root = find_eq(&mut parent, node_idx);
-    if let Some(&bit) = class_bit_map.get(&root) {
+    if let Some(&bit) = class_bit_map.get(&find_eq(&mut parent, node_idx)) {
       slot_class_map.insert(key, bit);
     }
   }
-  TransitiveEqOut {
-    derived_li,
-    slot_class_map,
-  }
+  TransitiveEqOut { derived_li, slot_class_map }
 }
 
 fn slot_leaf_idx(leaf_span_li: &[(usize, usize)], slot: usize) -> Option<usize> {
-  leaf_span_li
-    .iter()
-    .position(|&(start, end)| slot >= start && slot < end)
+  leaf_span_li.iter().position(|&(start, end)| slot >= start && slot < end)
 }
 
 fn register_eq_node(
@@ -388,26 +414,12 @@ pub(super) struct SlotEdgeInput<'a> {
 
 /// Estimates join selectivity and key metadata from already-resolved slots.
 pub(super) fn estimate_join_edge_from_slots(input: SlotEdgeInput<'_>) -> EdgeEstimate {
-  let SlotEdgeInput {
-    key_nullable,
-    l_slot,
-    l_ty,
-    r_slot,
-    r_ty,
-    left_src_li,
-    right_src_li,
-    stats,
-  } = input;
-  let left_width = left_src_li.len();
-  let (l_src, r_src) = match (l_slot < left_width, r_slot < left_width) {
-    (true, false) => (
-      left_src_li.get(l_slot).copied().flatten(),
-      right_src_li.get(r_slot - left_width).copied().flatten(),
-    ),
-    (false, true) => (
-      left_src_li.get(r_slot).copied().flatten(),
-      right_src_li.get(l_slot - left_width).copied().flatten(),
-    ),
+  let SlotEdgeInput { key_nullable, l_slot, l_ty, r_slot, r_ty, left_src_li, right_src_li, stats } =
+    input;
+  let lw = left_src_li.len();
+  let (l_src, r_src) = match (l_slot < lw, r_slot < lw) {
+    (true, false) => (left_src_li.get(l_slot).copied().flatten(), right_src_li.get(r_slot - lw).copied().flatten()),
+    (false, true) => (left_src_li.get(r_slot).copied().flatten(), right_src_li.get(l_slot - lw).copied().flatten()),
     _ => (None, None),
   };
   let ndv_l = l_src.and_then(|(tid, cid)| effective_ndv(stats, tid, cid));
@@ -417,11 +429,10 @@ pub(super) fn estimate_join_edge_from_slots(input: SlotEdgeInput<'_>) -> EdgeEst
     (Some(n), None) | (None, Some(n)) => (1.0 / n.max(1) as f64).clamp(1e-9, 1.0),
     (None, None) => DEFAULT_POINT_SELECTIVITY,
   };
-  let key_type = if l_ty == SqlType::Unknown { r_ty } else { l_ty };
   EdgeEstimate {
     equi: true,
     selectivity,
-    key_type,
+    key_type: if l_ty == SqlType::Unknown { r_ty } else { l_ty },
     key_nullable,
     left_key: l_src,
     right_key: r_src,
@@ -436,37 +447,17 @@ pub(super) fn estimate_join_edge(
   right_src_li: &[ColSource],
   stats: &dyn StatsCatalogSpi,
 ) -> EdgeEstimate {
-  let default_est = EdgeEstimate {
-    equi: false,
-    selectivity: 0.33,
-    key_type: SqlType::Int8,
-    key_nullable: false,
-    left_key: None,
-    right_key: None,
-  };
-  let Some(ExprNode::Binary {
-    op: BinaryOp::Eq,
-    left,
-    right,
-  }) = plan.expr.node(expr)
-  else {
-    return default_est;
+  let Some(ExprNode::Binary { op: BinaryOp::Eq, left, right }) = plan.expr.node(expr) else {
+    return non_join_estimate(0.33);
   };
   let (Some((l_slot, l_ty)), Some((r_slot, r_ty))) =
     (unwrap_col_slot(plan, *left), unwrap_col_slot(plan, *right))
   else {
-    return default_est;
+    return non_join_estimate(0.33);
   };
   let key_nullable = plan.expr_ty(*left).nullable || plan.expr_ty(*right).nullable;
   estimate_join_edge_from_slots(SlotEdgeInput {
-    key_nullable,
-    l_slot,
-    l_ty,
-    r_slot,
-    r_ty,
-    left_src_li,
-    right_src_li,
-    stats,
+    key_nullable, l_slot, l_ty, r_slot, r_ty, left_src_li, right_src_li, stats,
   })
 }
 
@@ -482,17 +473,11 @@ pub(super) fn estimate_join_on_selectivity(
   let mut est_li = Vec::new();
   let mut combined_src_li: Option<Vec<ColSource>> = None;
   for conj in conjunct_li(plan, on) {
-    let mut uses_left = false;
-    let mut uses_right = false;
+    let (mut uses_left, mut uses_right) = (false, false);
     scan_expr_sides(plan, conj, left_width, &mut uses_left, &mut uses_right);
     let est = match (uses_left, uses_right) {
       (true, true) => estimate_join_edge(plan, conj, left_src_li, right_src_li, stats),
-      (true, false) => non_join_estimate(estimate_pred_selectivity(
-        plan,
-        conj,
-        left_src_li,
-        stats,
-      )),
+      (true, false) => non_join_estimate(estimate_pred_selectivity(plan, conj, left_src_li, stats)),
       (false, true) => {
         let combined = combined_src_li.get_or_insert_with(|| {
           let mut combined = Vec::with_capacity(left_width + right_src_li.len());
@@ -502,14 +487,7 @@ pub(super) fn estimate_join_on_selectivity(
         });
         non_join_estimate(estimate_pred_selectivity(plan, conj, combined, stats))
       }
-      (false, false) => {
-        let sel = if matches!(plan.expr.node(conj), Some(ExprNode::Bool(false))) {
-          1e-9
-        } else {
-          1.0
-        };
-        non_join_estimate(sel)
-      }
+      (false, false) => non_join_estimate(if matches!(plan.expr.node(conj), Some(ExprNode::Bool(false))) { 1e-9 } else { 1.0 }),
     };
     est_li.push(est);
   }
@@ -536,80 +514,64 @@ pub(super) fn combine_join_selectivity(
   _left_src_li: &[ColSource],
   _right_src_li: &[ColSource],
 ) -> f64 {
-  let mut left_by_tbl: HashMap<TableId, Vec<ColId>> = HashMap::new();
-  let mut right_by_tbl: HashMap<TableId, Vec<ColId>> = HashMap::new();
+  let (mut left_by_tbl, mut right_by_tbl) =
+    (HashMap::<TableId, Vec<ColId>>::new(), HashMap::<TableId, Vec<ColId>>::new());
   for est in est_li.iter().filter(|est| est.equi) {
-    if let Some((tid, col_id)) = est.left_key {
-      left_by_tbl.entry(tid).or_default().push(col_id);
-    }
-    if let Some((tid, col_id)) = est.right_key {
-      right_by_tbl.entry(tid).or_default().push(col_id);
-    }
+    if let Some((tid, col_id)) = est.left_key { left_by_tbl.entry(tid).or_default().push(col_id); }
+    if let Some((tid, col_id)) = est.right_key { right_by_tbl.entry(tid).or_default().push(col_id); }
   }
-  let mut covered_left: HashSet<(TableId, ColId)> = HashSet::new();
-  let mut covered_right: HashSet<(TableId, ColId)> = HashSet::new();
+  let (mut covered_left, mut covered_right) = (HashSet::new(), HashSet::new());
   let mut constraint: Option<f64> = None;
-  for (by_tbl, covered) in [
-    (&left_by_tbl, &mut covered_left),
-    (&right_by_tbl, &mut covered_right),
-  ] {
+  for (by_tbl, covered) in [(&left_by_tbl, &mut covered_left), (&right_by_tbl, &mut covered_right)] {
     for (&tid, col_li) in by_tbl {
       let mut col_set = HashSet::new();
       if let Some(sel) = unique_key_bound(stats, tid, col_li, &mut col_set) {
         constraint = Some(constraint.map_or(sel, |old| old.min(sel)));
-        for col_id in col_set {
-          covered.insert((tid, col_id));
-        }
+        covered.extend(col_set.into_iter().map(|col_id| (tid, col_id)));
       }
     }
   }
   // Propagate unique-key coverage to partner keys so transitive copies
   // sharing an already-covered column are not multiplied a second time.
   for est in est_li.iter().filter(|est| est.equi) {
-    let hit_l = est.left_key.is_some_and(|k| covered_left.contains(&k));
-    let hit_r = est.right_key.is_some_and(|k| covered_right.contains(&k));
-    if hit_l && let Some(rk) = est.right_key {
+    if est.left_key.is_some_and(|k| covered_left.contains(&k))
+      && let Some(rk) = est.right_key
+    {
       covered_right.insert(rk);
     }
-    if hit_r && let Some(lk) = est.left_key {
+    if est.right_key.is_some_and(|k| covered_right.contains(&k))
+      && let Some(lk) = est.left_key
+    {
       covered_left.insert(lk);
     }
   }
-  let mut rest = 1.0_f64;
-  let mut best_left: HashMap<(TableId, ColId), f64> = HashMap::new();
-  let mut best_right: HashMap<(TableId, ColId), f64> = HashMap::new();
+  let (mut rest, mut best_left, mut best_right) =
+    (1.0_f64, HashMap::<(TableId, ColId), f64>::new(), HashMap::<(TableId, ColId), f64>::new());
   let mut equi_extra_li: Vec<&EdgeEstimate> = Vec::new();
   for est in est_li {
-    if !est.equi {
-      rest *= est.selectivity.clamp(1e-9, 1.0);
-      continue;
-    }
-    let covered = est.left_key.is_some_and(|k| covered_left.contains(&k))
-      || est.right_key.is_some_and(|k| covered_right.contains(&k));
-    if covered {
-      continue;
-    }
     let sel = est.selectivity.clamp(1e-9, 1.0);
+    if !est.equi {
+      rest *= sel;
+      continue;
+    }
+    if est.left_key.is_some_and(|k| covered_left.contains(&k))
+      || est.right_key.is_some_and(|k| covered_right.contains(&k))
+    {
+      continue;
+    }
     if est.left_key.is_none() && est.right_key.is_none() {
       rest *= sel;
       continue;
     }
-    if let Some(lk) = est.left_key {
-      let entry = best_left.entry(lk).or_insert(sel);
-      *entry = (*entry).min(sel);
-    }
-    if let Some(rk) = est.right_key {
-      let entry = best_right.entry(rk).or_insert(sel);
-      *entry = (*entry).min(sel);
-    }
+    if let Some(lk) = est.left_key { best_left.entry(lk).and_modify(|v| *v = (*v).min(sel)).or_insert(sel); }
+    if let Some(rk) = est.right_key { best_right.entry(rk).and_modify(|v| *v = (*v).min(sel)).or_insert(sel); }
     equi_extra_li.push(est);
   }
-  let mut used_left: HashSet<(TableId, ColId)> = HashSet::new();
-  let mut used_right: HashSet<(TableId, ColId)> = HashSet::new();
+  let (mut used_left, mut used_right) = (HashSet::new(), HashSet::new());
   for est in equi_extra_li {
-    let dup_l = est.left_key.is_some_and(|k| used_left.contains(&k));
-    let dup_r = est.right_key.is_some_and(|k| used_right.contains(&k));
-    if dup_l || dup_r {
+    if est.left_key.is_some_and(|k| used_left.contains(&k))
+      || est.right_key.is_some_and(|k| used_right.contains(&k))
+    {
       continue;
     }
     let mut sel = est.selectivity.clamp(1e-9, 1.0);
@@ -656,38 +618,13 @@ fn scan_expr_sides(
   uses_right: &mut bool,
 ) {
   let mut stack = vec![root];
-  while let Some(id) = stack.pop() {
-    let Some(node) = plan.expr.node(id) else {
-      continue;
-    };
-    match node {
+  while let Some(expr) = stack.pop() {
+    visit_expr(plan, expr, &mut |_, node| match node {
       ExprNode::Column(slot) => {
         if (*slot as usize) < left_width {
           *uses_left = true;
         } else {
           *uses_right = true;
-        }
-      }
-      ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
-        stack.push(*arg);
-      }
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. }
-      | ExprNode::NullIf(left, right) => {
-        stack.push(*left);
-        stack.push(*right);
-      }
-      ExprNode::Case { when_li, default } => {
-        stack.push(*default);
-        if let Some(slice) = plan.expr.arg_slice(when_li.clone()) {
-          stack.extend_from_slice(slice);
-        }
-      }
-      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-        if let Some(slice) = plan.expr.arg_slice(range.clone()) {
-          stack.extend_from_slice(slice);
         }
       }
       ExprNode::Param(slot) => {
@@ -698,7 +635,7 @@ fn scan_expr_sides(
         }
       }
       _ => {}
-    }
+    });
   }
 }
 
@@ -731,49 +668,96 @@ const fn flip_cmp(op: BinaryOp) -> BinaryOp {
   }
 }
 
-pub(super) fn const_f64(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<f64> {
-  while let Some(ExprNode::Cast { arg, .. }) = plan.expr.node(expr) {
-    expr = *arg;
+fn cast_to_ty(datum: OwnedDatum, from_ty: SqlType, to_ty: SqlType) -> Option<OwnedDatum> {
+  let is_text = |t: SqlType| matches!(t, SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name);
+  if to_ty == SqlType::Unknown || from_ty == to_ty || (is_text(from_ty) && is_text(to_ty)) {
+    return Some(datum);
   }
+  if to_ty == SqlType::TimestampTz && from_ty != SqlType::TimestampTz {
+    return None;
+  }
+  Some(OwnedDatum::from(cast_datum(datum.as_datum(), to_ty, &EvalCtx::new(&[], &[])).ok()?))
+}
+
+pub(super) fn const_f64(plan: &PlanRef<'_>, expr: ExprId) -> Option<f64> {
+  match const_owned_datum(plan, expr)?.0 {
+    OwnedDatum::Int1(v) => Some(f64::from(v)),
+    OwnedDatum::Uint1(v) => Some(f64::from(v)),
+    OwnedDatum::Int2(v) => Some(f64::from(v)),
+    OwnedDatum::Uint2(v) => Some(f64::from(v)),
+    OwnedDatum::Int4(v) => Some(f64::from(v)),
+    OwnedDatum::Uint4(v) => Some(f64::from(v)),
+    OwnedDatum::Int8(v) => Some(v as f64),
+    OwnedDatum::Uint8(v) => Some(v as f64),
+    OwnedDatum::Float4(v) => Some(f64::from(v)),
+    OwnedDatum::Float8(v) => Some(v),
+    OwnedDatum::Numeric(v) => v.to_string().trim().parse::<f64>().ok(),
+    _ => None,
+  }
+}
+
+fn const_owned_datum(plan: &PlanRef<'_>, expr: ExprId) -> Option<(OwnedDatum, SqlType)> {
   match plan.expr.node(expr)? {
-    ExprNode::Int1(v) => Some(f64::from(*v)),
-    ExprNode::Uint1(v) => Some(f64::from(*v)),
-    ExprNode::Int2(v) => Some(f64::from(*v)),
-    ExprNode::Uint2(v) => Some(f64::from(*v)),
-    ExprNode::Int4(v) => Some(f64::from(*v)),
-    ExprNode::Uint4(v) => Some(f64::from(*v)),
-    ExprNode::Int8(v) => Some(*v as f64),
-    ExprNode::Uint8(v) => Some(*v as f64),
-    ExprNode::Float4(v) => Some(f64::from(*v)),
-    ExprNode::Float8(v) => Some(*v),
+    ExprNode::Bool(v) => Some((OwnedDatum::Bool(*v), SqlType::Bool)),
+    ExprNode::Int1(v) => Some((OwnedDatum::Int1(*v), SqlType::Int1)),
+    ExprNode::Uint1(v) => Some((OwnedDatum::Uint1(*v), SqlType::Uint1)),
+    ExprNode::Int2(v) => Some((OwnedDatum::Int2(*v), SqlType::Int2)),
+    ExprNode::Uint2(v) => Some((OwnedDatum::Uint2(*v), SqlType::Uint2)),
+    ExprNode::Int4(v) => Some((OwnedDatum::Int4(*v), SqlType::Int4)),
+    ExprNode::Uint4(v) => Some((OwnedDatum::Uint4(*v), SqlType::Uint4)),
+    ExprNode::Int8(v) => Some((OwnedDatum::Int8(*v), SqlType::Int8)),
+    ExprNode::Uint8(v) => Some((OwnedDatum::Uint8(*v), SqlType::Uint8)),
+    ExprNode::Int128(v) => Some((OwnedDatum::Int128(*v), SqlType::Int128)),
+    ExprNode::Uint128(v) => Some((OwnedDatum::Uint128(*v), SqlType::Uint128)),
+    ExprNode::Float4(v) => Some((OwnedDatum::Float4(*v), SqlType::Float4)),
+    ExprNode::Float8(v) => Some((OwnedDatum::Float8(*v), SqlType::Float8)),
+    ExprNode::Text(s) => Some((OwnedDatum::Text((*s).into()), SqlType::Text)),
+    ExprNode::Bytea(b) => Some((OwnedDatum::Bytea((*b).into()), SqlType::Bytea)),
+    // `encode_key_col_into` encodes `Datum::Uuid` identically to its 16 raw bytes.
+    ExprNode::Uuid(u) => Some((OwnedDatum::Bytea(u.as_slice().into()), SqlType::Uuid)),
+    ExprNode::Unary { op: UnaryOp::Neg, arg } => {
+      let (inner, ty) = const_owned_datum(plan, *arg)?;
+      let neg = match inner {
+        OwnedDatum::Int1(v) => OwnedDatum::Int1(v.checked_neg()?),
+        OwnedDatum::Int2(v) => OwnedDatum::Int2(v.checked_neg()?),
+        OwnedDatum::Int4(v) => OwnedDatum::Int4(v.checked_neg()?),
+        OwnedDatum::Int8(v) => OwnedDatum::Int8(v.checked_neg()?),
+        OwnedDatum::Int128(v) => OwnedDatum::Int128(v.get().checked_neg()?.into()),
+        OwnedDatum::Float4(v) => OwnedDatum::Float4(-v),
+        OwnedDatum::Float8(v) => OwnedDatum::Float8(-v),
+        OwnedDatum::Numeric(v) => OwnedDatum::Numeric(v.neg_val()),
+        _ => return None,
+      };
+      Some((neg, ty))
+    }
+    ExprNode::Cast { arg, to, .. } => {
+      let (inner, inner_ty) = const_owned_datum(plan, *arg)?;
+      Some((cast_to_ty(inner, inner_ty, *to)?, *to))
+    }
     ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
-      Slot::Literal(BoundValue::Numeric(text)) => text.trim().parse::<f64>().ok(),
+      Slot::Literal(BoundValue::Text(s)) => Some((OwnedDatum::Text(s.clone().into()), SqlType::Text)),
+      Slot::Literal(BoundValue::Bytea(b)) => Some((OwnedDatum::Bytea(b.clone().into()), SqlType::Bytea)),
+      Slot::Literal(BoundValue::Numeric(s)) => {
+        Some((OwnedDatum::Numeric(SqlDecimal::from_str(s.trim()).ok()?), SqlType::Numeric))
+      }
+      Slot::Literal(BoundValue::Date(day)) => Some((OwnedDatum::Date(*day), SqlType::Date)),
+      Slot::Literal(BoundValue::Timestamp(micro)) => {
+        Some((OwnedDatum::timestamp_micros(*micro)?, SqlType::Timestamp))
+      }
       _ => None,
     },
     _ => None,
   }
 }
 
-fn const_mcv_key(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<Vec<u8>> {
-  while let Some(ExprNode::Cast { arg, .. }) = plan.expr.node(expr) {
-    expr = *arg;
-  }
-  match plan.expr.node(expr)? {
-    ExprNode::Text(s) => Some(s.as_bytes().to_vec()),
-    ExprNode::Int1(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Uint1(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Int2(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Uint2(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Int4(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Uint4(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Int8(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Uint8(v) => Some(v.to_string().into_bytes()),
-    ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
-      Slot::Literal(val) => Some(val.text().into_bytes()),
-      _ => None,
-    },
-    _ => None,
-  }
+/// Encodes a constant expression into the memcomparable byte format produced by
+/// `encode_key_col_into` so `TopN` and `ByteHistogram` lookups match `ANALYZE`.
+fn const_mcv_key(plan: &PlanRef<'_>, expr: ExprId, col_ty: SqlType) -> Option<IndexKeyBuf> {
+  let (datum, src_ty) = const_owned_datum(plan, expr)?;
+  let target = cast_to_ty(datum, src_ty, col_ty)?;
+  let mut buf = IndexKeyBuf::new();
+  encode_key_col_into(target.as_datum(), &mut buf).ok()?;
+  Some(buf)
 }
 
 pub(super) fn plan_child_li(node: &PlanNode) -> Vec<PlanId> {
