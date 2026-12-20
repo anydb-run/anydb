@@ -5,10 +5,11 @@
 //! inside disjuncts, allowing predicate pushdown and join reordering to use
 //! them for hash joins instead of falling back to a cross product.
 
-use core::ops::Range;
+use core::{iter::repeat_n, ops::Range};
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   Result,
@@ -25,26 +26,39 @@ const BOOL_TY: ExprTy = ExprTy {
 };
 
 const MAX_EXPR_DEPTH: u32 = 128;
+const MAX_EXTRACT_BRANCH: usize = 32;
 
 /// Factors common deterministic conjuncts out of disjunctions in every
-/// predicate owned by the plan nodes. Returns whether any expression changed.
+/// predicate owned by the plan nodes, and extracts implied single-relation
+/// point disjunctions from cross-table `OR`s. Returns whether any expression
+/// changed.
 pub fn factor_or_predicates(plan: &mut PlanIr) -> bool {
   let mut changed = false;
   for index in 0..plan.node_li.len() {
     let node_id = PlanId(index as u32);
-    let pred_opt = match plan.node(node_id) {
-      Some(PlanNode::Filter { pred, .. }) => Some(*pred),
-      Some(PlanNode::Scan(scan)) => scan.filter,
-      Some(PlanNode::IndexScan(scan)) => scan.filter,
-      Some(PlanNode::Join(join)) => join.on,
-      Some(PlanNode::Aggregate(agg)) => agg.having,
-      Some(PlanNode::Window(window)) => window.qualify,
-      _ => None,
+    let (pred_opt, slot_owner) = {
+      let plan_ref = plan.as_ref();
+      match plan_ref.node(node_id) {
+        Some(PlanNode::Filter { input, pred }) => (Some(*pred), build_slot_owner(&plan_ref, *input)),
+        Some(PlanNode::Scan(scan)) => (scan.filter, Vec::new()),
+        Some(PlanNode::IndexScan(scan)) => (scan.filter, Vec::new()),
+        Some(PlanNode::Join(join)) => (
+          join.on,
+          build_join_slot_owner(&plan_ref, join.left, join.right),
+        ),
+        Some(PlanNode::Aggregate(agg)) => (agg.having, Vec::new()),
+        Some(PlanNode::Window(window)) => (window.qualify, Vec::new()),
+        _ => (None, Vec::new()),
+      }
     };
     let Some(pred) = pred_opt else {
       continue;
     };
-    let Ok(rewritten) = rewrite_expr(plan, pred, &mut changed) else {
+    let mut existing_li = {
+      let plan_ref = plan.as_ref();
+      conjunct_li(&plan_ref, pred)
+    };
+    let Ok(rewritten) = rewrite_expr(plan, pred, &slot_owner, &mut existing_li, &mut changed) else {
       continue;
     };
     if rewritten == pred {
@@ -63,16 +77,23 @@ pub fn factor_or_predicates(plan: &mut PlanIr) -> bool {
   changed
 }
 
-/// Rewrites a boolean predicate, descending through conjunctions and
-/// factoring every disjunction with shared deterministic conjuncts.
-fn rewrite_expr(plan: &mut PlanIr, id: ExprId, changed: &mut bool) -> Result<ExprId> {
+/// Rewrites a boolean predicate, descending through conjunctions, factoring
+/// shared deterministic conjuncts, and appending implied single-relation
+/// disjunctions for cross-table `OR`s.
+fn rewrite_expr(
+  plan: &mut PlanIr,
+  id: ExprId,
+  slot_owner: &[Option<usize>],
+  existing_li: &mut Vec<ExprId>,
+  changed: &mut bool,
+) -> Result<ExprId> {
   let Some(node) = plan.expr_ir().node(id).cloned() else {
     return Ok(id);
   };
   match node {
     ExprNode::And(left, right) => {
-      let new_left = rewrite_expr(plan, left, changed)?;
-      let new_right = rewrite_expr(plan, right, changed)?;
+      let new_left = rewrite_expr(plan, left, slot_owner, existing_li, changed)?;
+      let new_right = rewrite_expr(plan, right, slot_owner, existing_li, changed)?;
       if new_left == left && new_right == right {
         Ok(id)
       } else {
@@ -81,12 +102,22 @@ fn rewrite_expr(plan: &mut PlanIr, id: ExprId, changed: &mut bool) -> Result<Exp
       }
     }
     ExprNode::Or(..) => {
-      let (factored, did_change) = factor_or_tree(plan, id)?;
-      if !did_change {
+      let (factored, did_factor) = factor_or_tree(plan, id)?;
+      if did_factor {
+        *changed = true;
+        return rewrite_expr(plan, factored, slot_owner, existing_li, changed);
+      }
+      let implied_li = extract_single_rel_or(plan, id, slot_owner, existing_li)?;
+      if implied_li.is_empty() {
         return Ok(id);
       }
       *changed = true;
-      rewrite_expr(plan, factored, changed)
+      let mut acc = id;
+      for imp in implied_li {
+        existing_li.push(imp);
+        acc = plan.push_expr(ExprNode::And(acc, imp), BOOL_TY)?;
+      }
+      Ok(acc)
     }
     _ => Ok(id),
   }
@@ -191,6 +222,315 @@ fn and_li(plan: &mut PlanIr, li: &[ExprId]) -> Result<Option<ExprId>> {
     acc = plan.push_expr(ExprNode::And(acc, term), BOOL_TY)?;
   }
   Ok(Some(acc))
+}
+
+/// Extracts implied single-relation point disjunctions from a cross-table `OR`
+/// such as `(A1 AND B1) OR (A2 AND B2)` -> `[(A1 OR A2), (B1 OR B2)]`, skipping
+/// any disjunction already present in `existing_li`.
+fn extract_single_rel_or(
+  plan: &mut PlanIr,
+  root: ExprId,
+  slot_owner: &[Option<usize>],
+  existing_li: &[ExprId],
+) -> Result<Vec<ExprId>> {
+  if !has_multiple_owner(slot_owner) {
+    return Ok(Vec::new());
+  }
+  let candidate_li: Vec<Vec<Vec<ExprId>>> = {
+    let plan_ref = plan.as_ref();
+    let branch_li = flatten_or(&plan_ref, root);
+    if branch_li.len() < 2 || branch_li.len() > MAX_EXTRACT_BRANCH {
+      return Ok(Vec::new());
+    }
+    let mut owner_order: Vec<usize> = Vec::new();
+    let mut all_owner_set: HashSet<usize> = HashSet::new();
+    let mut per_branch: Vec<Vec<(usize, ExprId)>> = Vec::with_capacity(branch_li.len());
+    for &branch in &branch_li {
+      let mut entry_li: Vec<(usize, ExprId)> = Vec::new();
+      for term in conjunct_li(&plan_ref, branch) {
+        if let Some(owner) = expr_single_owner(&plan_ref, term, slot_owner, &mut all_owner_set)
+          && is_extractable_term(&plan_ref, term)
+        {
+          if !owner_order.contains(&owner) {
+            owner_order.push(owner);
+          }
+          entry_li.push((owner, term));
+        }
+      }
+      per_branch.push(entry_li);
+    }
+    if all_owner_set.len() < 2 {
+      return Ok(Vec::new());
+    }
+    let mut groups: Vec<Vec<Vec<ExprId>>> = Vec::new();
+    for owner in owner_order {
+      let mut branch_term_li: Vec<Vec<ExprId>> = Vec::with_capacity(per_branch.len());
+      let mut covered = true;
+      for entry_li in &per_branch {
+        let term_li: Vec<ExprId> = entry_li
+          .iter()
+          .filter_map(|&(o, term)| (o == owner).then_some(term))
+          .collect();
+        if term_li.is_empty() {
+          covered = false;
+          break;
+        }
+        branch_term_li.push(term_li);
+      }
+      if covered {
+        groups.push(branch_term_li);
+      }
+    }
+    groups
+  };
+
+  let mut out: Vec<ExprId> = Vec::new();
+  for branch_term_li in candidate_li {
+    let mut unique_branch_li: Vec<Vec<ExprId>> = Vec::with_capacity(branch_term_li.len());
+    {
+      let plan_ref = plan.as_ref();
+      for term_li in &branch_term_li {
+        let dup = unique_branch_li
+          .iter()
+          .any(|prev| conj_li_equiv(&plan_ref, prev, term_li));
+        if !dup {
+          unique_branch_li.push(term_li.clone());
+        }
+      }
+      if unique_branch_li.is_empty() {
+        continue;
+      }
+      let already_present = existing_li
+        .iter()
+        .chain(out.iter())
+        .any(|&existing| or_matches_branch_li(&plan_ref, existing, &unique_branch_li));
+      if already_present {
+        continue;
+      }
+    }
+    let mut disjunct_li: Vec<ExprId> = Vec::with_capacity(unique_branch_li.len());
+    for term_li in &unique_branch_li {
+      if let Some(conj) = and_li(plan, term_li)? {
+        disjunct_li.push(conj);
+      }
+    }
+    if let Some(implied) = or_li(plan, &disjunct_li)? {
+      out.push(implied);
+    }
+  }
+  Ok(out)
+}
+
+fn or_li(plan: &mut PlanIr, li: &[ExprId]) -> Result<Option<ExprId>> {
+  let [first, rest @ ..] = li else {
+    return Ok(None);
+  };
+  let mut acc = *first;
+  for &term in rest {
+    acc = plan.push_expr(ExprNode::Or(acc, term), BOOL_TY)?;
+  }
+  Ok(Some(acc))
+}
+
+fn conj_li_equiv(plan: &PlanRef<'_>, left_li: &[ExprId], right_li: &[ExprId]) -> bool {
+  left_li.len() == right_li.len()
+    && left_li
+      .iter()
+      .all(|&l| right_li.iter().any(|&r| expr_equal(plan, l, r, 0)))
+    && right_li
+      .iter()
+      .all(|&r| left_li.iter().any(|&l| expr_equal(plan, l, r, 0)))
+}
+
+fn or_matches_branch_li(plan: &PlanRef<'_>, existing: ExprId, branch_li: &[Vec<ExprId>]) -> bool {
+  let existing_branch_li: Vec<Vec<ExprId>> = flatten_or(plan, existing)
+    .into_iter()
+    .map(|branch| conjunct_li(plan, branch))
+    .collect();
+  existing_branch_li.len() == branch_li.len()
+    && existing_branch_li
+      .iter()
+      .all(|l| branch_li.iter().any(|r| conj_li_equiv(plan, l, r)))
+    && branch_li
+      .iter()
+      .all(|r| existing_branch_li.iter().any(|l| conj_li_equiv(plan, l, r)))
+}
+
+fn is_extractable_term(plan: &PlanRef<'_>, id: ExprId) -> bool {
+  if !is_factor_candidate(plan, id) {
+    return false;
+  }
+  is_point_or_null_expr(plan, id, 0)
+}
+
+fn is_point_or_null_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
+  if depth >= MAX_EXPR_DEPTH {
+    return false;
+  }
+  let Some(node) = plan.expr.node(id) else {
+    return false;
+  };
+  match node {
+    ExprNode::Binary {
+      op: BinaryOp::Eq, ..
+    }
+    | ExprNode::Unary {
+      op: UnaryOp::IsNull | UnaryOp::IsNotNull,
+      ..
+    } => true,
+    ExprNode::Or(left, right) | ExprNode::And(left, right) => {
+      is_point_or_null_expr(plan, *left, depth + 1)
+        && is_point_or_null_expr(plan, *right, depth + 1)
+    }
+    _ => false,
+  }
+}
+
+fn expr_single_owner(
+  plan: &PlanRef<'_>,
+  root: ExprId,
+  slot_owner: &[Option<usize>],
+  all_owner_set: &mut HashSet<usize>,
+) -> Option<usize> {
+  let mut single: Option<usize> = None;
+  let mut ok = true;
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::Column(slot) => {
+        let Some(Some(owner)) = slot_owner.get(*slot as usize) else {
+          ok = false;
+          continue;
+        };
+        all_owner_set.insert(*owner);
+        match single {
+          None => single = Some(*owner),
+          Some(existing) if existing == *owner => {}
+          Some(_) => ok = false,
+        }
+      }
+      ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::FuncCall { arg_li, .. } | ExprNode::Coalesce(arg_li) => {
+        if let Some(slice) = plan.expr.arg_slice(arg_li.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(slice) = plan.expr.arg_slice(when_li.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      _ => {}
+    }
+  }
+  ok.then_some(single).flatten()
+}
+
+fn has_multiple_owner(slot_owner: &[Option<usize>]) -> bool {
+  let mut first: Option<usize> = None;
+  for owner in slot_owner.iter().copied().flatten() {
+    match first {
+      None => first = Some(owner),
+      Some(existing) if existing != owner => return true,
+      Some(_) => {}
+    }
+  }
+  false
+}
+
+fn build_slot_owner(plan: &PlanRef<'_>, root: PlanId) -> Vec<Option<usize>> {
+  let mut next_owner = 0usize;
+  let mut out = Vec::new();
+  let mut active = HashSet::new();
+  collect_slot_owner(plan, root, &mut next_owner, &mut out, &mut active);
+  out
+}
+
+fn build_join_slot_owner(plan: &PlanRef<'_>, left: PlanId, right: PlanId) -> Vec<Option<usize>> {
+  let mut next_owner = 0usize;
+  let mut out = Vec::new();
+  let mut active = HashSet::new();
+  collect_slot_owner(plan, left, &mut next_owner, &mut out, &mut active);
+  collect_slot_owner(plan, right, &mut next_owner, &mut out, &mut active);
+  out
+}
+
+fn collect_slot_owner(
+  plan: &PlanRef<'_>,
+  id: PlanId,
+  next_owner: &mut usize,
+  out: &mut Vec<Option<usize>>,
+  active: &mut HashSet<PlanId>,
+) {
+  if !active.insert(id) {
+    return;
+  }
+  match plan.node(id) {
+    Some(PlanNode::Join(join)) => {
+      collect_slot_owner(plan, join.left, next_owner, out, active);
+      collect_slot_owner(plan, join.right, next_owner, out, active);
+    }
+    Some(
+      PlanNode::Filter { input, .. }
+      | PlanNode::Sort { input, .. }
+      | PlanNode::Limit { input, .. }
+      | PlanNode::Distinct { input, .. }
+      | PlanNode::Lateral { input, .. }
+      | PlanNode::CteRef(input),
+    ) => {
+      collect_slot_owner(plan, *input, next_owner, out, active);
+    }
+    Some(node) => {
+      let width = leaf_width(plan, node);
+      if width > 0 {
+        let owner = *next_owner;
+        *next_owner = next_owner.saturating_add(1);
+        out.extend(repeat_n(Some(owner), width));
+      }
+    }
+    None => {}
+  }
+  active.remove(&id);
+}
+
+fn leaf_width(plan: &PlanRef<'_>, node: &PlanNode) -> usize {
+  match node {
+    PlanNode::Scan(scan) => {
+      (scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len()
+    }
+    PlanNode::IndexScan(scan) => {
+      (scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len()
+    }
+    PlanNode::Project { item_li, .. } => (item_li.end - item_li.start) as usize,
+    PlanNode::Aggregate(agg) => {
+      (agg.group_li.end - agg.group_li.start) as usize + (agg.agg_li.end - agg.agg_li.start) as usize
+    }
+    PlanNode::Window(win) => {
+      win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize
+    }
+    PlanNode::Values(values) => values.col_len as usize,
+    PlanNode::TableFunc(tf) => tf.col_len as usize,
+    PlanNode::ViewScan(view) => view.col_len as usize,
+    PlanNode::SysViewScan(view) => view.col_len as usize,
+    PlanNode::SetOp { left, .. } => plan
+      .node(*left)
+      .map_or(0, |child| leaf_width(plan, child)),
+    _ => 0,
+  }
 }
 
 /// Only deterministic, non-throwing, side-effect-free expression subtrees are

@@ -184,7 +184,9 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
             key_buf.as_slice()
           };
           match (&exists.residual, &exists.row_map) {
-            (Some(residual), Some(row_map)) => exists_residual_match(row_map, key, residual, ctx)?,
+            (Some(residual), Some(row_map)) => {
+              exists_residual_match(row_map, key, row, residual, ctx)?
+            }
             _ => exists.set.as_ref().is_some_and(|set| set.contains(key)),
           }
         } else {

@@ -541,8 +541,12 @@ fn q9_composite_join_order_filters_dimension_before_large_build() -> TestResult 
     "Q9 build side must not materialize unfiltered partsupp, got {build_rows}"
   );
   assert!(
-    has_leaf_pair(&plan, plan.root, 1, 3),
-    "filtered part must join lineitem before partsupp"
+    has_leaf_pair(&plan, plan.root, 2, 3),
+    "filtered part must join partsupp before lineitem"
+  );
+  assert!(
+    !has_leaf_pair(&plan, plan.root, 1, 2),
+    "lineitem must not join unfiltered partsupp directly"
   );
   Ok(())
 }

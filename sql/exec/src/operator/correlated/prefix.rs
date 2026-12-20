@@ -2,22 +2,119 @@ use anydb_catalog::TableMeta;
 
 use super::*;
 use crate::scan::encode_pk_prefix_ordered;
+use super::exists::{TwoDistinctState, exists_ne_outer_col};
+use super::key::direct_col_slot;
 use super::plan::*;
+
+/// Inline encoded primary-key prefix (`l_orderkey` is 9 bytes, keeping the
+/// common single-column key off the heap).
+type PrefixKey = SmallVec<[u8; 16]>;
 
 /// Upper bound on distinct outer keys for batched full-primary-key probes.
 pub const PREFIX_EXISTS_KEY_LIMIT: usize = 1 << 16;
 /// Upper bound on distinct outer keys per partial primary-key probe chunk.
 ///
-/// A partial primary-key probe issues one range scan per distinct outer key, so
-/// larger outer batches are split into bounded chunks instead of falling back
-/// to an unbounded inner scan that does not fit `work_mem`.
-const PREFIX_EXISTS_RANGE_KEY_LIMIT: usize = 256;
+/// Matches `scan_multi`'s concurrent command capacity (`16 * 64 = 1024`) so
+/// batch probes saturate per-store pipelines without falling back to a full
+/// inner scan.
+const PREFIX_EXISTS_RANGE_KEY_LIMIT: usize = 1024;
 /// Upper bound on rows decoded from one prefix range page.
 const PREFIX_EXISTS_PAGE_ROW_LIMIT: usize = 256;
 /// Conservative minimum row size used to size the first range page.
 const PREFIX_EXISTS_ROW_BYTE_FLOOR: usize = 64;
 /// Initial row estimate before the first page reports the projected width.
-const PREFIX_EXISTS_ROW_BYTE_GUESS: usize = 1 << 20;
+///
+/// Sized so tiny budgets (`4 KiB`) still start at 1 range / 1 row while the
+/// default `4 MiB` budget starts with full batch concurrency instead of 4.
+const PREFIX_EXISTS_ROW_BYTE_GUESS: usize = 16 << 10;
+
+/// Direct `payload[payload_col] <> outer[outer_col]` specification.
+#[derive(Clone, Copy)]
+struct TwoDistinctSpec {
+  payload_col: usize,
+  outer_col: usize,
+}
+
+fn two_distinct_spec(
+  residual: Option<&Predicate>,
+  payload_li: &[ScalarExpr],
+) -> Option<TwoDistinctSpec> {
+  if payload_li.len() != 1 {
+    return None;
+  }
+  let payload_col = direct_col_slot(&payload_li[0])?;
+  let outer_col = exists_ne_outer_col(residual?, 1)?;
+  Some(TwoDistinctSpec {
+    payload_col,
+    outer_col,
+  })
+}
+
+#[inline]
+fn two_distinct_hit(
+  state: Option<&TwoDistinctState>,
+  outer_row: &[OwnedDatum],
+  outer_col: usize,
+) -> bool {
+  let Some(outer_val) = outer_row.get(outer_col) else {
+    return false;
+  };
+  if outer_val.is_null() {
+    return false;
+  }
+  state.is_some_and(|item| item.matches_ne(outer_val))
+}
+
+#[inline]
+fn apply_two_distinct_group(
+  group: &[usize],
+  rows: &[DataRow],
+  state: Option<&TwoDistinctState>,
+  outer_col: usize,
+  hits: &mut [bool],
+) {
+  for &row_index in group {
+    hits[row_index] = two_distinct_hit(state, &rows[row_index], outer_col);
+  }
+}
+
+#[inline]
+fn update_two_distinct_from_rows(
+  state: &mut Option<TwoDistinctState>,
+  rows: Vec<Vec<OwnedDatum>>,
+  payload_col: usize,
+) -> bool {
+  for mut row in rows {
+    if payload_col >= row.len() {
+      continue;
+    }
+    let value = row.swap_remove(payload_col);
+    if value.is_null() {
+      continue;
+    }
+    match state {
+      None => *state = Some(TwoDistinctState::One(value)),
+      Some(existing) => {
+        if existing.push_owned(value) {
+          return true;
+        }
+      }
+    }
+  }
+  matches!(state, Some(TwoDistinctState::Many))
+}
+
+#[inline]
+fn cache_two_distinct(
+  cache: &mut HashMap<PrefixKey, Option<TwoDistinctState>>,
+  key: &PrefixKey,
+  state: Option<TwoDistinctState>,
+) {
+  if cache.len() >= PREFIX_EXISTS_KEY_LIMIT && !cache.contains_key(key.as_slice()) {
+    cache.clear();
+  }
+  cache.insert(key.clone(), state);
+}
 
 /// Outer-driven primary-key probe state for a decorrelated `EXISTS`.
 pub(crate) struct PkExistsProbe<B: KvClient = TiKvClient> {
@@ -27,7 +124,9 @@ pub(crate) struct PkExistsProbe<B: KvClient = TiKvClient> {
   inner_scan_residual: Option<Predicate>,
   outer_key_li: Vec<OuterKeyExpr>,
   point_key: bool,
-  hit_cache: HashMap<Vec<u8>, bool>,
+  max_row_byte: usize,
+  hit_cache: HashMap<PrefixKey, bool>,
+  two_distinct_cache: HashMap<PrefixKey, Option<TwoDistinctState>>,
 }
 
 impl<B: KvClient> PkExistsProbe<B> {
@@ -46,12 +145,16 @@ impl<B: KvClient> PkExistsProbe<B> {
       inner_scan_residual,
       outer_key_li,
       point_key,
+      max_row_byte: 0,
       hit_cache: HashMap::default(),
+      two_distinct_cache: HashMap::default(),
     }
   }
 
   pub(super) fn reset(&mut self) {
+    self.max_row_byte = 0;
     self.hit_cache.clear();
+    self.two_distinct_cache.clear();
   }
 }
 
@@ -82,7 +185,7 @@ async fn encode_prefix_key<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   point_key: bool,
   meta: &TableMeta,
   ctx: &mut ExecContext<D, P, B>,
-) -> Result<Option<(Vec<u8>, Option<Handle>)>> {
+) -> Result<Option<(PrefixKey, Option<Handle>)>> {
   let mut owned_li: SmallVec<[OwnedDatum; 8]> = SmallVec::new();
   let mut ref_li: SmallVec<[&OwnedDatum; 8]> = SmallVec::with_capacity(key_li.len());
   if direct_outer {
@@ -118,19 +221,19 @@ async fn encode_prefix_key<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     let Some(handle) = encode_pk_handle_ordered(meta, &ref_li)? else {
       return Ok(None);
     };
-    let bytes = handle.encode_handle();
+    let bytes = PrefixKey::from_vec(handle.encode_handle());
     Ok(Some((bytes, Some(handle))))
   } else {
     let Some(prefix) = encode_pk_prefix_ordered(meta, &ref_li)? else {
       return Ok(None);
     };
-    Ok(Some((prefix, None)))
+    Ok(Some((PrefixKey::from_vec(prefix), None)))
   }
 }
 
 /// One distinct outer key gathered from a batch before probing.
 struct ProbeKey {
-  bytes: Vec<u8>,
+  bytes: PrefixKey,
   handle: Option<Handle>,
 }
 
@@ -139,6 +242,7 @@ struct PendingRange {
   key_idx: usize,
   cursor: Vec<u8>,
   end: Option<Vec<u8>>,
+  two_distinct: Option<TwoDistinctState>,
 }
 
 /// One fetched full-primary-key point probe result.
@@ -274,9 +378,14 @@ impl<B: KvClient> DecorrelatedExists<B> {
     let Some(probe) = prefix_probe.as_mut() else {
       return Ok(None);
     };
+    let row_cnt = rows.len();
+    if row_cnt == 0 {
+      return Ok(Some(Vec::new()));
+    }
     let residual = residual.as_ref();
     let residual_mode = residual.is_some();
     let payload_li = payload_li.as_slice();
+    let td_spec = two_distinct_spec(residual, payload_li);
     let PkExistsProbe {
       store,
       txn,
@@ -284,20 +393,22 @@ impl<B: KvClient> DecorrelatedExists<B> {
       inner_scan_residual,
       outer_key_li,
       point_key,
+      max_row_byte,
       hit_cache,
+      two_distinct_cache,
     } = &mut **probe;
     let point_key = *point_key;
     let direct_outer = outer_key_li
       .iter()
       .all(|key| matches!(key, OuterKeyExpr::Col(_)));
+    let need_outer_stack = !direct_outer || (residual_mode && td_spec.is_none());
     let meta = store.meta();
-    let row_cnt = rows.len();
     let mut row_slot_li: Vec<Option<usize>> = vec![None; row_cnt];
-    let mut key_map: HashMap<Vec<u8>, usize> = HashMap::default();
-    let mut key_li: Vec<ProbeKey> = Vec::new();
+    let mut key_map: HashMap<PrefixKey, usize> = HashMap::with_capacity(row_cnt);
+    let mut key_li: Vec<ProbeKey> = Vec::with_capacity(row_cnt);
     for (row_index, row) in rows.iter().enumerate() {
       ctx.tick(row_index)?;
-      if !direct_outer || residual_mode {
+      if need_outer_stack {
         fill_outer_stack(outer, parent_outer, row);
       }
       let Some((key_bytes, handle_opt)) =
@@ -305,7 +416,7 @@ impl<B: KvClient> DecorrelatedExists<B> {
       else {
         continue;
       };
-      let idx = if let Some(&idx) = key_map.get(&key_bytes) {
+      let idx = if let Some(&idx) = key_map.get(key_bytes.as_slice()) {
         idx
       } else {
         let idx = key_li.len();
@@ -334,18 +445,29 @@ impl<B: KvClient> DecorrelatedExists<B> {
         }
       }
     }
-    let mut uncached_idx_li = Vec::new();
+    let mut uncached_idx_li = Vec::with_capacity(key_li.len());
     for idx in 0..key_li.len() {
-      if residual_mode {
+      if let Some(spec) = td_spec {
+        if let Some(cached) = two_distinct_cache.get(key_li[idx].bytes.as_slice()) {
+          apply_two_distinct_group(
+            &group_li[idx],
+            rows,
+            cached.as_ref(),
+            spec.outer_col,
+            &mut hits,
+          );
+        } else {
+          uncached_idx_li.push(idx);
+        }
+      } else if residual_mode {
         uncached_idx_li.push(idx);
-      } else if let Some(&hit) = hit_cache.get(&key_li[idx].bytes) {
+      } else if let Some(&hit) = hit_cache.get(key_li[idx].bytes.as_slice()) {
         key_hit_li[idx] = hit;
       } else {
         uncached_idx_li.push(idx);
       }
     }
     let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
-    let mut max_row_byte = 0_usize;
     for chunk in uncached_idx_li.chunks(key_limit) {
       if !residual_mode && hit_cache.len().saturating_add(chunk.len()) > key_limit {
         hit_cache.clear();
@@ -372,7 +494,18 @@ impl<B: KvClient> DecorrelatedExists<B> {
         for (key_idx, row_opt) in fetched_li {
           let page_rows: Vec<Vec<OwnedDatum>> = row_opt.into_iter().collect();
           let kept = filter_page_row_li(page_rows, inner_scan_residual.as_ref(), ctx)?;
-          if residual_mode {
+          if let Some(spec) = td_spec {
+            let mut state = None;
+            let _ = update_two_distinct_from_rows(&mut state, kept, spec.payload_col);
+            apply_two_distinct_group(
+              &group_li[key_idx],
+              rows,
+              state.as_ref(),
+              spec.outer_col,
+              &mut hits,
+            );
+            cache_two_distinct(two_distinct_cache, &key_li[key_idx].bytes, state);
+          } else if residual_mode {
             let Some(residual) = residual else {
               return Ok(None);
             };
@@ -401,14 +534,15 @@ impl<B: KvClient> DecorrelatedExists<B> {
             key_idx: idx,
             cursor: begin,
             end,
+            two_distinct: None,
           }
         })
         .collect();
       while !active_li.is_empty() {
         ctx.checkpoint().await?;
-        let range_limit = page_range_limit(budget, max_row_byte, active_li.len());
+        let range_limit = page_range_limit(budget, *max_row_byte, active_li.len());
         let rest_li = active_li.split_off(range_limit);
-        let row_limit = page_row_limit(budget, max_row_byte, active_li.len());
+        let row_limit = page_row_limit(budget, *max_row_byte, active_li.len());
         let bound_li: Vec<PageBound<'_>> = active_li
           .iter()
           .map(|state| (Some(state.cursor.as_slice()), state.end.as_deref()))
@@ -429,10 +563,62 @@ impl<B: KvClient> DecorrelatedExists<B> {
         let mut next_active_li = Vec::with_capacity(active_li.len());
         for (mut state, (page_rows, next_begin)) in active_li.into_iter().zip(page_li) {
           for row in &page_rows {
-            max_row_byte = max_row_byte.max(row_work_mem_byte(row));
+            *max_row_byte = (*max_row_byte).max(row_work_mem_byte(row));
           }
           let kept = filter_page_row_li(page_rows, inner_scan_residual.as_ref(), ctx)?;
-          if residual_mode {
+          if let Some(spec) = td_spec {
+            let reached_many =
+              update_two_distinct_from_rows(&mut state.two_distinct, kept, spec.payload_col);
+            let group = &group_li[state.key_idx];
+            if reached_many {
+              apply_two_distinct_group(
+                group,
+                rows,
+                state.two_distinct.as_ref(),
+                spec.outer_col,
+                &mut hits,
+              );
+              cache_two_distinct(
+                two_distinct_cache,
+                &key_li[state.key_idx].bytes,
+                Some(TwoDistinctState::Many),
+              );
+            } else if let Some(next) = next_begin {
+              let all_decided = group.iter().all(|&row_index| {
+                let outer_row = &rows[row_index];
+                let outer_null = outer_row
+                  .get(spec.outer_col)
+                  .is_none_or(OwnedDatum::is_null);
+                outer_null
+                  || two_distinct_hit(state.two_distinct.as_ref(), outer_row, spec.outer_col)
+              });
+              if all_decided {
+                apply_two_distinct_group(
+                  group,
+                  rows,
+                  state.two_distinct.as_ref(),
+                  spec.outer_col,
+                  &mut hits,
+                );
+              } else {
+                state.cursor = next;
+                next_active_li.push(state);
+              }
+            } else {
+              apply_two_distinct_group(
+                group,
+                rows,
+                state.two_distinct.as_ref(),
+                spec.outer_col,
+                &mut hits,
+              );
+              cache_two_distinct(
+                two_distinct_cache,
+                &key_li[state.key_idx].bytes,
+                state.two_distinct,
+              );
+            }
+          } else if residual_mode {
             let Some(residual) = residual else {
               return Ok(None);
             };

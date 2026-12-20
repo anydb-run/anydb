@@ -8,6 +8,17 @@ pub fn analyze_aggregate(
   agg: &AggregateNode,
   hint_li: &[ColumnHint],
 ) -> AggAnalysis {
+  analyze_aggregate_inner(plan, agg, hint_li, None)
+}
+
+/// Classifies one logical aggregate, optionally resolving `Project` output
+/// slots through `proj_li` before checking grouping keys and distinct arguments.
+pub(crate) fn analyze_aggregate_inner(
+  plan: &PlanRef<'_>,
+  agg: &AggregateNode,
+  hint_li: &[ColumnHint],
+  proj_li: Option<&[ExprId]>,
+) -> AggAnalysis {
   let reject = |reason: &'static str| AggAnalysis {
     pushable: false,
     partial: None,
@@ -18,16 +29,24 @@ pub fn analyze_aggregate(
     return reject("GROUPING SETS, ROLLUP or CUBE");
   }
   for index in agg.group_li.start..agg.group_li.end {
-    let Some(expr) = plan.expr_ref_li.get(index as usize) else {
+    let Some(raw_expr) = plan.expr_ref_li.get(index as usize) else {
       continue;
     };
-    if let Some(reason) = group_key_blacklist(plan, *expr, hint_li) {
+    let expr = match proj_li {
+      Some(proj_li) => match resolve_agg_project_expr(plan, *raw_expr, proj_li) {
+        Some(resolved) => resolved,
+        None => return reject("projection above scan cannot be inlined"),
+      },
+      None => *raw_expr,
+    };
+    if let Some(reason) = group_key_blacklist(plan, expr, hint_li) {
       return reject(reason);
     }
   }
   let mut partial: Option<PartialAggKind> = None;
   let mut two_stage = false;
   let mut mixed = false;
+  let mut distinct_expr: Option<ExprId> = None;
   for index in agg.agg_li.start..agg.agg_li.end {
     let Some(&agg_ref) = plan.agg_ref_li.get(index as usize) else {
       return reject("aggregate reference is missing");
@@ -41,8 +60,44 @@ pub fn analyze_aggregate(
     if !item.order_li.is_empty() {
       return reject("aggregate ORDER BY");
     }
+    if item.distinct {
+      if item.func != AggFunc::Count {
+        return reject("DISTINCT aggregate");
+      }
+      if item.filter.is_some() {
+        return reject("aggregate FILTER");
+      }
+      let Some(raw_arg) = item.arg else {
+        return reject("DISTINCT aggregate");
+      };
+      let arg = match proj_li {
+        Some(proj_li) => match resolve_agg_project_expr(plan, raw_arg, proj_li) {
+          Some(resolved) => resolved,
+          None => return reject("projection above scan cannot be inlined"),
+        },
+        None => raw_arg,
+      };
+      if let Some(reason) = group_key_blacklist(plan, arg, hint_li) {
+        return reject(reason);
+      }
+      if let Some(prev) = distinct_expr
+        && !expr_eq(plan, prev, arg)
+      {
+        return reject("multiple DISTINCT expressions");
+      }
+      distinct_expr = Some(arg);
+      two_stage = true;
+      continue;
+    }
     if let Some(reason) = blacklist(item, plan, hint_li) {
       return reject(reason);
+    }
+    if let Some(proj_li) = proj_li
+      && item
+        .arg
+        .is_some_and(|arg| !agg_expr_identity_on_project(plan, arg, proj_li))
+    {
+      return reject("aggregate argument reads remapped projection slot");
     }
     if !wire_exact(item.func, item.arg, plan) {
       return reject("aggregate wire type is not exact");
@@ -65,8 +120,9 @@ pub fn analyze_aggregate(
     };
   }
   // Mixed plain families share one hash table; two-stage families still merge
-  // through their own partial columns.
-  let partial = if mixed && !two_stage {
+  // through their own partial columns. A pure `COUNT(DISTINCT col)` plan uses
+  // `group_by_li` with an empty TiKV `agg_func` list.
+  let partial = if distinct_expr.is_some() || (mixed && !two_stage) {
     Some(PartialAggKind::PlainList)
   } else {
     partial
@@ -77,6 +133,201 @@ pub fn analyze_aggregate(
     two_stage,
     reason: None,
   }
+}
+
+/// Extracts the single resolved expression used by one or more
+/// `COUNT(DISTINCT expr)` items in `agg`.
+pub(crate) fn single_distinct_count_expr(
+  plan: &PlanRef<'_>,
+  agg: &AggregateNode,
+  proj_li: Option<&[ExprId]>,
+) -> Option<ExprId> {
+  let mut found: Option<ExprId> = None;
+  for index in agg.agg_li.start..agg.agg_li.end {
+    let agg_ref = *plan.agg_ref_li.get(index as usize)?;
+    let item = plan.agg_item_li.get(agg_ref as usize)?;
+    if !item.distinct {
+      continue;
+    }
+    if item.func != AggFunc::Count || item.filter.is_some() || !item.order_li.is_empty() {
+      return None;
+    }
+    let raw_arg = item.arg?;
+    let arg = match proj_li {
+      Some(proj_li) => resolve_agg_project_expr(plan, raw_arg, proj_li)?,
+      None => raw_arg,
+    };
+    match found {
+      Some(prev) if !expr_eq(plan, prev, arg) => return None,
+      Some(_) => {}
+      None => found = Some(arg),
+    }
+  }
+  found
+}
+
+/// Resolves an expression over a direct `Project`'s output slots into an
+/// existing `ExprId` over raw scan slots.
+pub(crate) fn resolve_agg_project_expr(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  proj_li: &[ExprId],
+) -> Option<ExprId> {
+  match plan.expr.node(expr)? {
+    ExprNode::Column(slot) => proj_li.get(*slot as usize).copied(),
+    _ if agg_expr_identity_on_project(plan, expr, proj_li) => Some(expr),
+    _ => None,
+  }
+}
+
+/// Whether every column slot referenced by `expr` maps to itself through
+/// `proj_li`, so the expression means the exact same thing over raw scan slots.
+pub(crate) fn agg_expr_identity_on_project(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  proj_li: &[ExprId],
+) -> bool {
+  let mut ok = true;
+  visit_expr(plan, expr, &mut |_, node| {
+    if !ok {
+      return;
+    }
+    if let ExprNode::Column(slot) = node {
+      let identity = proj_li
+        .get(*slot as usize)
+        .and_then(|item| plan.expr.node(*item))
+        .is_some_and(|item_node| matches!(item_node, ExprNode::Column(src) if *src == *slot));
+      if !identity {
+        ok = false;
+      }
+    }
+  });
+  ok
+}
+
+/// Iterative structural equality check between two expressions in the same plan.
+pub(crate) fn expr_eq(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
+  let mut stack = vec![(left, right)];
+  while let Some((a, b)) = stack.pop() {
+    if a == b {
+      continue;
+    }
+    let (Some(na), Some(nb)) = (plan.expr.node(a), plan.expr.node(b)) else {
+      return false;
+    };
+    match (na, nb) {
+      (ExprNode::Null, ExprNode::Null) => {}
+      (ExprNode::Bool(x), ExprNode::Bool(y)) if x == y => {}
+      (ExprNode::Int1(x), ExprNode::Int1(y)) if x == y => {}
+      (ExprNode::Uint1(x), ExprNode::Uint1(y)) if x == y => {}
+      (ExprNode::Int2(x), ExprNode::Int2(y)) if x == y => {}
+      (ExprNode::Uint2(x), ExprNode::Uint2(y)) if x == y => {}
+      (ExprNode::Int4(x), ExprNode::Int4(y)) if x == y => {}
+      (ExprNode::Uint4(x), ExprNode::Uint4(y)) if x == y => {}
+      (ExprNode::Int8(x), ExprNode::Int8(y)) if x == y => {}
+      (ExprNode::Uint8(x), ExprNode::Uint8(y)) if x == y => {}
+      (ExprNode::Int128(x), ExprNode::Int128(y)) if x == y => {}
+      (ExprNode::Uint128(x), ExprNode::Uint128(y)) if x == y => {}
+      (ExprNode::Float4(x), ExprNode::Float4(y)) if x.to_bits() == y.to_bits() => {}
+      (ExprNode::Float8(x), ExprNode::Float8(y)) if x.to_bits() == y.to_bits() => {}
+      (ExprNode::Text(x), ExprNode::Text(y)) if x == y => {}
+      (ExprNode::Bytea(x), ExprNode::Bytea(y)) if x == y => {}
+      (ExprNode::Uuid(x), ExprNode::Uuid(y)) if x == y => {}
+      (ExprNode::Column(x), ExprNode::Column(y)) if x == y => {}
+      (ExprNode::Param(x), ExprNode::Param(y)) if x == y => {}
+      (
+        ExprNode::Unary { op: op_a, arg: arg_a },
+        ExprNode::Unary { op: op_b, arg: arg_b },
+      ) if op_a == op_b => stack.push((*arg_a, *arg_b)),
+      (
+        ExprNode::Binary {
+          op: op_a,
+          left: la,
+          right: ra,
+        },
+        ExprNode::Binary {
+          op: op_b,
+          left: lb,
+          right: rb,
+        },
+      ) if op_a == op_b => {
+        stack.push((*la, *lb));
+        stack.push((*ra, *rb));
+      }
+      (ExprNode::And(la, ra), ExprNode::And(lb, rb))
+      | (ExprNode::Or(la, ra), ExprNode::Or(lb, rb)) => {
+        stack.push((*la, *lb));
+        stack.push((*ra, *rb));
+      }
+      (ExprNode::Not(xa), ExprNode::Not(xb)) => stack.push((*xa, *xb)),
+      (
+        ExprNode::IsDistinct {
+          left: la,
+          right: ra,
+          negated: na,
+        },
+        ExprNode::IsDistinct {
+          left: lb,
+          right: rb,
+          negated: nb,
+        },
+      ) if na == nb => {
+        stack.push((*la, *lb));
+        stack.push((*ra, *rb));
+      }
+      (
+        ExprNode::Cast {
+          arg: aa,
+          to: ta,
+          type_mod: ma,
+        },
+        ExprNode::Cast {
+          arg: ab,
+          to: tb,
+          type_mod: mb,
+        },
+      ) if ta == tb && ma == mb => stack.push((*aa, *ab)),
+      (
+        ExprNode::FuncCall {
+          id: fa,
+          arg_li: ra,
+        },
+        ExprNode::FuncCall {
+          id: fb,
+          arg_li: rb,
+        },
+      ) if fa == fb => {
+        let (Some(sa), Some(sb)) = (plan.expr.arg_slice(ra.clone()), plan.expr.arg_slice(rb.clone()))
+        else {
+          return false;
+        };
+        if sa.len() != sb.len() {
+          return false;
+        }
+        for (&ca, &cb) in sa.iter().zip(sb.iter()) {
+          stack.push((ca, cb));
+        }
+      }
+      (ExprNode::Coalesce(ra), ExprNode::Coalesce(rb)) => {
+        let (Some(sa), Some(sb)) = (plan.expr.arg_slice(ra.clone()), plan.expr.arg_slice(rb.clone()))
+        else {
+          return false;
+        };
+        if sa.len() != sb.len() {
+          return false;
+        }
+        for (&ca, &cb) in sa.iter().zip(sb.iter()) {
+          stack.push((ca, cb));
+        }
+      }
+      (ExprNode::NullIf(la, ra), ExprNode::NullIf(lb, rb)) => {
+        stack.push((*la, *lb));
+        stack.push((*ra, *rb));
+      }
+      _ => return false,
+    }
+  }
+  true
 }
 
 /// Explicit whitelist of aggregates TiKV can evaluate identically.

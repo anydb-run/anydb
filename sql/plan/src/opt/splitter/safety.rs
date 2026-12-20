@@ -129,18 +129,19 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     })
   }
 
-  /// Whether every grouping expression and aggregate argument is safe to
-  /// evaluate inside TiKV, keeping row-security predicates leakproof.
-  pub(super) fn aggregate_pushdown_safe(&self, state: &WalkState, agg: &AggregateNode) -> bool {
+  /// Whether every non-distinct aggregate argument and resolved grouping
+  /// expression is safe to evaluate inside TiKV.
+  pub(super) fn aggregate_items_pushdown_safe(
+    &self,
+    state: &WalkState,
+    agg: &AggregateNode,
+    group_by_li: &[ExprId],
+  ) -> bool {
     let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
     let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
-    if let Some(group_li) = self
-      .plan
-      .expr_ref_li
-      .get(agg.group_li.start as usize..agg.group_li.end as usize)
-      && !group_li
-        .iter()
-        .all(|expr| self.pushable_expr(*expr, &hint, state.rls))
+    if !group_by_li
+      .iter()
+      .all(|expr| self.pushable_expr(*expr, &hint, state.rls))
     {
       return false;
     }
@@ -155,6 +156,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       let Some(item) = self.plan.agg_item_li.get(agg_ref as usize) else {
         return false;
       };
+      // `COUNT(DISTINCT expr)` is pushed through `group_by_li` and verified
+      // above; non-distinct aggregates must keep every operand pushable.
+      if item.distinct {
+        continue;
+      }
       if item
         .arg
         .is_some_and(|arg| !self.pushable_expr(arg, &hint, state.rls))
@@ -196,6 +202,53 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     })
   }
 
+  /// Whether `expr` is a strictly guarded `DateTruncTs` or `ExtractTs` call
+  /// lowered by `anydb_copr` to exact TiKV integer arithmetic over plain
+  /// microsecond `timestamp` storage.
+  fn temporal_pushable_expr(&self, expr: ExprId, hint: &SchemaHint<'_>) -> bool {
+    let Some(ExprNode::FuncCall { id, arg_li }) = self.plan.expr.node(expr) else {
+      return false;
+    };
+    if !matches!(
+      id,
+      anydb_expr::FuncId::DateTruncTs | anydb_expr::FuncId::ExtractTs
+    ) {
+      return false;
+    }
+    let Some([unit_id, ts_id]) = self.plan.expr.arg_slice(arg_li.clone()) else {
+      return false;
+    };
+    let unit = match self.plan.expr.node(*unit_id) {
+      Some(ExprNode::Text(text)) => Some(*text),
+      Some(ExprNode::Param(slot)) => match hint.param_value(*slot) {
+        Some(ParamValue::Text(text)) => Some(text),
+        _ => None,
+      },
+      _ => None,
+    };
+    let Some(unit) = unit else {
+      return false;
+    };
+    let singular = unit.strip_suffix('s').unwrap_or(unit);
+    let unit_ok = match id {
+      anydb_expr::FuncId::DateTruncTs => {
+        singular.eq_ignore_ascii_case("microsecond")
+          || singular.eq_ignore_ascii_case("millisecond")
+          || singular.eq_ignore_ascii_case("second")
+          || singular.eq_ignore_ascii_case("minute")
+          || singular.eq_ignore_ascii_case("hour")
+          || singular.eq_ignore_ascii_case("day")
+      }
+      anydb_expr::FuncId::ExtractTs => {
+        singular.eq_ignore_ascii_case("minute") || singular.eq_ignore_ascii_case("hour")
+      }
+      _ => false,
+    };
+    unit_ok
+      && self.plan.expr_ty(*ts_id).sql_type == SqlType::Timestamp
+      && self.pushable_expr(*ts_id, hint, false)
+  }
+
   /// Whether one expression may cross into TiKV under the dialect policy.
   pub(super) fn pushable_expr(&self, expr: ExprId, hint: &SchemaHint<'_>, require_leakproof: bool) -> bool {
     if require_leakproof && !is_leakproof(&self.plan, expr) {
@@ -203,6 +256,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     }
     if !dialect_pushdown_safe::<D>(&self.plan, expr, hint, self.ctx.sql_mode) {
       return false;
+    }
+    if !require_leakproof && self.temporal_pushable_expr(expr, hint) {
+      return true;
     }
     match is_tikv_pushable(&self.plan.expr, expr, hint, dialect_eval_policy::<D>()) {
       TiKvPushdownPolicy::ExactPushable => true,

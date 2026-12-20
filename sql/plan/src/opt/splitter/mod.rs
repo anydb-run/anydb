@@ -219,33 +219,63 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       if let Some(agg) = &state.agg
         && local_cnt == 0
-        && state.agg_direct
+        && (state.agg_direct || state.agg_project_item_li.is_some())
         && !state.distinct
         && state.window.is_none()
         && !state.filter_above
       {
-        let analysis = analyze_aggregate(&self.plan, agg, &self.ctx.col_hint_li);
+        let proj_li = state.agg_project_item_li.as_deref();
+        let analysis =
+          analyze_aggregate_inner(&self.plan, agg, &self.ctx.col_hint_li, proj_li);
+        let resolved_group_li = if let Some(corr) = &state.corr_group_li {
+          Some(corr.clone())
+        } else if let Some(proj_li) = proj_li {
+          group_expr_li(&self.plan, agg)
+            .into_iter()
+            .map(|expr| resolve_agg_project_expr(&self.plan, expr, proj_li))
+            .collect::<Option<Vec<_>>>()
+        } else {
+          Some(group_expr_li(&self.plan, agg))
+        };
         if analysis.pushable
           && analysis.partial.is_some()
-          && self.aggregate_pushdown_safe(&state, agg)
-          && state
-            .corr_group_li
-            .as_ref()
-            .is_none_or(|group_li| self.aggregate_group_li_safe(&state, group_li))
+          && let Some(mut group_by_li) = resolved_group_li
         {
-          let group_by_li = state
-            .corr_group_li
-            .clone()
-            .unwrap_or_else(|| group_expr_li(&self.plan, agg));
-          // Streaming requires the input to arrive ordered by the group keys.
-          // No pushed operator guarantees that order, so only the single
-          // global group may stream.
-          let streamed = group_by_li.is_empty();
-          exec_li.push(TiKvExec::PartialAgg {
-            group_by_li,
-            agg_li: (agg.agg_li.start..agg.agg_li.end).collect(),
-            streamed,
-          });
+          let distinct_expr = single_distinct_count_expr(&self.plan, agg, proj_li);
+          let mut agg_li = Vec::with_capacity(
+            agg.agg_li.end.saturating_sub(agg.agg_li.start) as usize,
+          );
+          for index in agg.agg_li.start..agg.agg_li.end {
+            let is_distinct = self
+              .plan
+              .agg_ref_li
+              .get(index as usize)
+              .and_then(|&agg_ref| self.plan.agg_item_li.get(agg_ref as usize))
+              .is_some_and(|item| item.distinct);
+            if !is_distinct {
+              agg_li.push(index);
+            }
+          }
+          if let Some(distinct_expr) = distinct_expr
+            && !group_by_li
+              .iter()
+              .any(|&group_expr| expr_eq(&self.plan, group_expr, distinct_expr))
+          {
+            group_by_li.push(distinct_expr);
+          }
+          if self.aggregate_items_pushdown_safe(&state, agg, &group_by_li)
+            && self.aggregate_group_li_safe(&state, &group_by_li)
+          {
+            // Streaming requires the input to arrive ordered by the group keys.
+            // No pushed operator guarantees that order, so only the single
+            // global group may stream.
+            let streamed = group_by_li.is_empty();
+            exec_li.push(TiKvExec::PartialAgg {
+              group_by_li,
+              agg_li,
+              streamed,
+            });
+          }
         }
         local_li.push(LocalExec::FinalAgg);
       } else if state.agg.is_some() {
@@ -464,7 +494,10 @@ mod helper;
 mod topn;
 
 pub use agg::analyze_aggregate;
-pub(crate) use agg::group_key_blacklist;
+pub(crate) use agg::{
+  analyze_aggregate_inner, expr_eq, group_key_blacklist, resolve_agg_project_expr,
+  single_distinct_count_expr,
+};
 pub(crate) use corr::{corr_agg_pushdown, scalar_agg_target};
 pub(crate) use guard::*;
 pub use helper::conjunct_li;

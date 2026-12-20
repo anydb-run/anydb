@@ -234,13 +234,35 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       PlanNode::Aggregate(agg) => {
         let mut state = pop_one(value_li)?;
+        let has_distinct_agg = (agg.agg_li.start..agg.agg_li.end).any(|index| {
+          self
+            .plan
+            .agg_ref_li
+            .get(index as usize)
+            .and_then(|&agg_ref| self.plan.agg_item_li.get(agg_ref as usize))
+            .is_some_and(|item| item.distinct)
+        });
         let corr_pushdown = (scalar_agg == Some(id)
+          && !has_distinct_agg
           && !state.shape_changed
           && !state.rls
           && state.scan.base().is_some())
         .then(|| corr_agg_pushdown(&self.plan, agg, state.scan_id))
         .flatten();
+        let project_under_agg = state.project_depth == 1
+          && state.project_direct
+          && state.agg.is_none()
+          && state.window.is_none()
+          && !state.distinct
+          && !state.filter_above
+          && !state.has_join
+          && state.sort_cnt == 0
+          && state.limit.is_none()
+          && state.offset.is_none()
+          && !state.limit_non_const
+          && !state.offset_non_const;
         state.agg_direct = !state.shape_changed;
+        state.agg_project_item_li = project_under_agg.then(|| state.project_item_li.clone());
         state.agg = Some(agg.as_ref().clone());
         if let Some(pushdown) = corr_pushdown {
           state.filter_li = pushdown.filter_li;

@@ -40,6 +40,79 @@ pub struct ExistsSummary {
   group_map: HashMap<ExistsKey, ExistsSummaryGroup>,
 }
 
+/// Compact per-key state for a single-column `<>` residual.
+///
+/// Retains at most one distinct non-null inner value; once a second distinct
+/// non-null value appears, the entry transitions to `Many` and matches every
+/// non-null outer value in O(1) without storing a second datum.
+pub(super) enum TwoDistinctState {
+  One(OwnedDatum),
+  Many,
+}
+
+impl TwoDistinctState {
+  /// Updates the summary with a borrowed lane datum.
+  /// Returns `true` when the state reaches `Many`.
+  #[inline]
+  pub(super) fn push_datum(&mut self, value: Datum<'_>) -> bool {
+    if value.is_null() {
+      return matches!(self, Self::Many);
+    }
+    match self {
+      Self::Many => true,
+      Self::One(first) => {
+        if cmp_lane_datum(value, first) == Ordering::Equal {
+          false
+        } else {
+          *self = Self::Many;
+          true
+        }
+      }
+    }
+  }
+
+  /// Updates the summary with an owned datum.
+  /// Returns `true` when the state reaches `Many`.
+  #[inline]
+  pub(super) fn push_owned(&mut self, value: OwnedDatum) -> bool {
+    if value.is_null() {
+      return matches!(self, Self::Many);
+    }
+    match self {
+      Self::Many => true,
+      Self::One(first) => {
+        if cmp_datum(&value, first) == Ordering::Equal {
+          false
+        } else {
+          *self = Self::Many;
+          true
+        }
+      }
+    }
+  }
+
+  /// Evaluates `inner_col <> outer_val` under SQL 3VL.
+  ///
+  /// A `NULL` outer value yields `UNKNOWN` (false in `EXISTS` and ignored by
+  /// `NOT EXISTS`).
+  #[inline]
+  pub(super) fn matches_ne(&self, outer_val: &OwnedDatum) -> bool {
+    if outer_val.is_null() {
+      return false;
+    }
+    match self {
+      Self::Many => true,
+      Self::One(first) => cmp_datum(first, outer_val) != Ordering::Equal,
+    }
+  }
+}
+
+/// Compact per-key table for `inner_col <> outer_col` on exact types.
+pub struct ExistsTwoDistinct {
+  outer_col: usize,
+  group_map: HashMap<ExistsKey, TwoDistinctState>,
+}
+
 /// Up to two candidate payload values kept for one key.
 struct ExistsSummaryGroup {
   first: OwnedDatum,
@@ -52,6 +125,9 @@ pub enum ExistsTable {
   Generic(ExistsGeneric),
   /// Single-column comparison residuals keep only a value summary.
   Summary(ExistsSummary),
+  /// Direct `inner_col <> outer_col` residuals on exact types keep at most one
+  /// concrete value plus a `Many` marker for O(1) lookup.
+  TwoDistinct(ExistsTwoDistinct),
 }
 
 /// Copies a reusable key buffer into map-owned inline storage.
@@ -141,6 +217,7 @@ fn cmp_lane_datum(value: Datum<'_>, stored: &OwnedDatum) -> Ordering {
     (Datum::Date(a), OwnedDatum::Date(b)) => a.cmp(b),
     (Datum::Time(a), OwnedDatum::Time(b)) => a.cmp(b),
     (Datum::Oid(a), OwnedDatum::Oid(b)) => a.cmp(b),
+    (Datum::Numeric(a), OwnedDatum::Numeric(b)) => a.cmp(b),
     _ => cmp_datum(&value.into_owned(), stored),
   }
 }
@@ -257,6 +334,142 @@ fn insert_summary_owned(
   }
 }
 
+/// Updates a `TwoDistinct` summary from a borrowed lane value.
+fn insert_two_distinct_datum(
+  group_map: &mut HashMap<ExistsKey, TwoDistinctState>,
+  key: &ScalarAggKey,
+  value: Datum<'_>,
+) -> usize {
+  if value.is_null() {
+    return 0;
+  }
+  if let Some(state) = group_map.get_mut(key.as_slice()) {
+    let _ = state.push_datum(value);
+    0
+  } else {
+    let owned = value.into_owned();
+    let byte = key
+      .len()
+      .saturating_add(size_of::<ExistsKey>())
+      .saturating_add(32)
+      .saturating_add(row_work_mem_byte(slice::from_ref(&owned)));
+    group_map.insert(exists_key_from_buf(key), TwoDistinctState::One(owned));
+    byte
+  }
+}
+
+/// Updates a `TwoDistinct` summary from an owned value.
+fn insert_two_distinct_owned(
+  group_map: &mut HashMap<ExistsKey, TwoDistinctState>,
+  key: &ScalarAggKey,
+  value: OwnedDatum,
+) -> usize {
+  if value.is_null() {
+    return 0;
+  }
+  if let Some(state) = group_map.get_mut(key.as_slice()) {
+    let _ = state.push_owned(value);
+    0
+  } else {
+    let byte = key
+      .len()
+      .saturating_add(size_of::<ExistsKey>())
+      .saturating_add(32)
+      .saturating_add(row_work_mem_byte(slice::from_ref(&value)));
+    group_map.insert(exists_key_from_buf(key), TwoDistinctState::One(value));
+    byte
+  }
+}
+
+/// Whether `cmp_datum` agrees with SQL `<>` on both sides of `ty`.
+///
+/// Text uses collation-sensitive equality and floats have signed-zero / NaN
+/// edge cases, so those stay on the full predicate evaluator.
+#[inline]
+fn binary_ne_safe(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Bool
+      | SqlType::Int1
+      | SqlType::Uint1
+      | SqlType::Int2
+      | SqlType::Uint2
+      | SqlType::Int4
+      | SqlType::Uint4
+      | SqlType::Int8
+      | SqlType::Uint8
+      | SqlType::Int128
+      | SqlType::Uint128
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::Oid
+      | SqlType::Uuid
+      | SqlType::Bytea
+      | SqlType::Numeric
+  )
+}
+
+/// Recognizes `payload[0] <> outer[col]` (or reversed) for exact types.
+pub(super) fn exists_ne_outer_col(residual: &Predicate, payload_width: usize) -> Option<usize> {
+  if payload_width != 1 {
+    return None;
+  }
+  let Predicate::Bound(ScalarExpr::Bound(bound)) = residual else {
+    return None;
+  };
+  let col_map = bound.slot.col_map.as_ref()?.as_slice();
+  let plan_ref = PlanIr::as_ref(&bound.plan);
+  let ExprNode::Binary {
+    op: BinaryOp::Ne,
+    left,
+    right,
+  } = plan_ref.expr.node(bound.expr)?
+  else {
+    return None;
+  };
+  let left_ty = plan_ref.expr_ty(*left).sql_type;
+  let right_ty = plan_ref.expr_ty(*right).sql_type;
+  if left_ty == SqlType::Unknown || left_ty != right_ty || !binary_ne_safe(left_ty) {
+    return None;
+  }
+  let left_inner = is_inner_payload_col(&plan_ref, *left, col_map);
+  let right_inner = is_inner_payload_col(&plan_ref, *right, col_map);
+  let other = if left_inner {
+    *right
+  } else if right_inner {
+    *left
+  } else {
+    return None;
+  };
+  let ExprNode::Param(slot) = plan_ref.expr.node(other)? else {
+    return None;
+  };
+  match plan_ref.slot_li.get(*slot as usize)? {
+    Slot::OuterRef(reference) if reference.depth == 1 => Some(reference.col_slot as usize),
+    _ => None,
+  }
+}
+
+/// Evaluates `inner_col <> outer_col` against a compact `TwoDistinct` table.
+#[inline]
+pub(super) fn exists_two_distinct_match(
+  table: &ExistsTwoDistinct,
+  key: &[u8],
+  outer_row: &[OwnedDatum],
+) -> bool {
+  let Some(outer_val) = outer_row.get(table.outer_col) else {
+    return false;
+  };
+  if outer_val.is_null() {
+    return false;
+  }
+  table
+    .group_map
+    .get(key)
+    .is_some_and(|state| state.matches_ne(outer_val))
+}
+
 /// Recognizes a single-column comparison residual that can be answered from a
 /// compact per-key summary instead of retaining every distinct payload row.
 fn exists_summary_kind(residual: &Predicate, payload_width: usize) -> Option<ExistsSummaryKind> {
@@ -309,10 +522,12 @@ fn exists_summary_kind(residual: &Predicate, payload_width: usize) -> Option<Exi
 pub(super) fn exists_residual_match<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   table: &ExistsTable,
   key: &[u8],
+  outer_row: &[OwnedDatum],
   residual: &Predicate,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<bool> {
   match table {
+    ExistsTable::TwoDistinct(two) => Ok(exists_two_distinct_match(two, key, outer_row)),
     ExistsTable::Generic(generic) => {
       let Some(group) = generic.group_map.get(key) else {
         return Ok(false);
@@ -361,10 +576,18 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
   }
   let payload_mode = exists.residual.is_some();
   let payload_width = exists.payload_li.len();
-  let summary_kind = exists
+  let ne_outer_col = exists
     .residual
     .as_ref()
-    .and_then(|residual| exists_summary_kind(residual, payload_width));
+    .and_then(|residual| exists_ne_outer_col(residual, payload_width));
+  let summary_kind = if ne_outer_col.is_some() {
+    None
+  } else {
+    exists
+      .residual
+      .as_ref()
+      .and_then(|residual| exists_summary_kind(residual, payload_width))
+  };
   let key_col_li = exists
     .inner_key_li
     .iter()
@@ -388,10 +611,16 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
       .iter()
       .all(|expr| !scalar_expr_may_signal(expr));
   let mut set = (!payload_mode).then(HashSet::default);
-  let mut generic = (payload_mode && summary_kind.is_none()).then(|| ExistsGeneric {
-    width: payload_width,
+  let mut two_distinct = ne_outer_col.map(|outer_col| ExistsTwoDistinct {
+    outer_col,
     group_map: HashMap::default(),
-    payload: Vec::new(),
+  });
+  let mut generic = (payload_mode && ne_outer_col.is_none() && summary_kind.is_none()).then(|| {
+    ExistsGeneric {
+      width: payload_width,
+      group_map: HashMap::default(),
+      payload: Vec::new(),
+    }
   });
   let mut summary = summary_kind.map(|_| ExistsSummary {
     group_map: HashMap::default(),
@@ -412,7 +641,21 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
           if !encode_inner_key_slot_li(&chunk, row_index, key_col_li, &mut key_buf)? {
             continue;
           }
-          if let Some(kind) = summary_kind {
+          if let Some(table) = two_distinct.as_mut() {
+            let col = payload_col_li
+              .first()
+              .copied()
+              .ok_or(Error::UnresolvedSlot("column"))?;
+            let value = chunk
+              .datum(row_index, col)
+              .ok_or(Error::UnresolvedSlot("column"))?;
+            used_byte = used_byte.saturating_add(insert_two_distinct_datum(
+              &mut table.group_map,
+              &key_buf,
+              value,
+            ));
+            ensure_work_mem(used_byte, budget)?;
+          } else if let Some(kind) = summary_kind {
             let col = payload_col_li
               .first()
               .copied()
@@ -461,7 +704,23 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
           if !key_ok {
             continue;
           }
-          if let Some(kind) = summary_kind {
+          if let Some(table) = two_distinct.as_mut() {
+            let payload_expr = exists
+              .payload_li
+              .first()
+              .ok_or(Error::UnresolvedSlot("column"))?;
+            let value = if sync_inner {
+              eval_key_expr_sync(payload_expr, &row_buf, ctx)?
+            } else {
+              eval_row_async(ctx, |ctx| payload_expr.eval_in(&row_buf, ctx)).await?
+            };
+            used_byte = used_byte.saturating_add(insert_two_distinct_owned(
+              &mut table.group_map,
+              &key_buf,
+              value,
+            ));
+            ensure_work_mem(used_byte, budget)?;
+          } else if let Some(kind) = summary_kind {
             let payload_expr = exists
               .payload_li
               .first()
@@ -507,9 +766,10 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
     }
   }
   if payload_mode {
-    exists.row_map = match (generic, summary) {
-      (Some(table), _) => Some(ExistsTable::Generic(table)),
-      (_, Some(table)) => Some(ExistsTable::Summary(table)),
+    exists.row_map = match (two_distinct, generic, summary) {
+      (Some(table), _, _) => Some(ExistsTable::TwoDistinct(table)),
+      (_, Some(table), _) => Some(ExistsTable::Generic(table)),
+      (_, _, Some(table)) => Some(ExistsTable::Summary(table)),
       _ => None,
     };
   } else {

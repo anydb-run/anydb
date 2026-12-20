@@ -148,6 +148,83 @@ pub(super) fn predicate_may_signal(pred: &Predicate) -> bool {
   }
 }
 
+/// Whether an expression node subtree reads any enclosing `OuterRef`.
+fn expr_node_has_outer(plan: &PlanRef<'_>, id: ExprId, depth: usize) -> bool {
+  if depth > KEY_EXPR_DEPTH_LIMIT {
+    return true;
+  }
+  let Some(node) = plan.expr.node(id) else {
+    return true;
+  };
+  let next = depth.saturating_add(1);
+  match node {
+    ExprNode::Param(slot) => {
+      matches!(plan.slot_li.get(*slot as usize), Some(Slot::OuterRef(_)))
+    }
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+      expr_node_has_outer(plan, *arg, next)
+    }
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. }
+    | ExprNode::NullIf(left, right) => {
+      expr_node_has_outer(plan, *left, next) || expr_node_has_outer(plan, *right, next)
+    }
+    ExprNode::Case { when_li, default } => {
+      plan.expr.arg_slice(when_li.clone()).is_none_or(|arg_li| {
+        arg_li
+          .iter()
+          .any(|child| expr_node_has_outer(plan, *child, next))
+      }) || expr_node_has_outer(plan, *default, next)
+    }
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+      plan.expr.arg_slice(range.clone()).is_none_or(|arg_li| {
+        arg_li
+          .iter()
+          .any(|child| expr_node_has_outer(plan, *child, next))
+      })
+    }
+    _ => false,
+  }
+}
+
+/// Whether evaluating `expr` reads an enclosing `OuterRef`.
+pub(super) fn scalar_expr_has_outer(expr: &ScalarExpr) -> bool {
+  match expr {
+    ScalarExpr::Bound(bound) => {
+      let plan_ref = PlanIr::as_ref(&bound.plan);
+      expr_node_has_outer(&plan_ref, bound.expr, 0)
+    }
+    ScalarExpr::ColOffset { inner, .. } | ScalarExpr::Unnest(inner) => {
+      scalar_expr_has_outer(inner)
+    }
+    ScalarExpr::LaneBound(lane) => scalar_expr_has_outer(&lane.inner),
+    ScalarExpr::Const(_) | ScalarExpr::Col(_) => false,
+  }
+}
+
+/// Whether evaluating `pred` reads an enclosing `OuterRef`.
+pub(super) fn predicate_has_outer(pred: &Predicate) -> bool {
+  match pred {
+    Predicate::Always(_) => false,
+    Predicate::IsNull(expr) | Predicate::IsNotNull(expr) | Predicate::Bound(expr) => {
+      scalar_expr_has_outer(expr)
+    }
+    Predicate::Eq(left, right)
+    | Predicate::Ne(left, right)
+    | Predicate::Lt(left, right)
+    | Predicate::Le(left, right)
+    | Predicate::Gt(left, right)
+    | Predicate::Ge(left, right) => scalar_expr_has_outer(left) || scalar_expr_has_outer(right),
+    Predicate::In { expr, value_li, .. } => {
+      scalar_expr_has_outer(expr) || value_li.iter().any(scalar_expr_has_outer)
+    }
+    Predicate::And(li) | Predicate::Or(li) => li.iter().any(predicate_has_outer),
+    Predicate::Not(inner) => predicate_has_outer(inner),
+  }
+}
+
 /// Appends one length-prefixed canonical key segment straight into the
 /// reusable key buffer, avoiding the intermediate scratch buffer.
 #[inline]

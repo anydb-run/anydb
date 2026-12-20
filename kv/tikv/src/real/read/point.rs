@@ -211,6 +211,12 @@ impl TiKvClient {
         if let Some(error) = resp.error {
           match Self::key_error(error) {
             KvError::KeyLocked(lock) => {
+              // Never pass the `u64::MAX` bypass-TSO sentinel to
+              // `CheckTxnStatus`; return the lock so the caller fetches a real
+              // timestamp and retries with normal lock resolution.
+              if req.ts == u64::MAX {
+                return Err(KvError::KeyLocked(lock));
+              }
               let lock = *lock;
               self
                 .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())

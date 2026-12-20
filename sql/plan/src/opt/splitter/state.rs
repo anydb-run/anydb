@@ -83,6 +83,9 @@ pub(crate) struct WalkState {
   pub(crate) agg: Option<AggregateNode>,
   /// Whether the aggregate input reaches its scan through filters only.
   pub(crate) agg_direct: bool,
+  /// Snapshot of a single direct `Project` sitting immediately below the
+  /// active `Aggregate` (with only `Filter`s below that `Project`).
+  pub(crate) agg_project_item_li: Option<Vec<ExprId>>,
   /// Group-by keys of a correlated scalar aggregate partial pushdown.
   pub(crate) corr_group_li: Option<Vec<ExprId>>,
   pub(crate) window: Option<WindowNode>,

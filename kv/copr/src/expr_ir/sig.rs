@@ -2,10 +2,10 @@
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, FuncId};
-use anydb_kv::{KvError, KvResult};
+use anydb_kv::{KvError, KvResult, numeric_field_type};
 use anydb_kv_proto::tipb::{self, ScalarFuncSig};
 
-use crate::{Kind, int_literal, scalar};
+use crate::{Kind, int_literal, scalar, scalar_with_field};
 
 /// Maps one binary operator to its typed TiPB scalar signature.
 pub(super) fn binary_sig(op: BinaryOp, kind: Kind) -> KvResult<ScalarFuncSig> {
@@ -313,6 +313,121 @@ pub(super) fn cast_sig(from: Kind, to: Kind) -> KvResult<ScalarFuncSig> {
       ));
     }
   })
+}
+
+/// Returns the fixed microsecond width for a supported `date_trunc` unit.
+///
+/// Only fixed-width clock units match TiKV integer arithmetic over plain
+/// microsecond `timestamp` storage; calendar units (`week`, `month`, `year`,
+/// etc.) stay local.
+pub(super) fn date_trunc_unit_micro(unit: &str) -> Option<i64> {
+  let singular = unit.strip_suffix('s').unwrap_or(unit);
+  if singular.eq_ignore_ascii_case("microsecond") {
+    Some(1)
+  } else if singular.eq_ignore_ascii_case("millisecond") {
+    Some(1_000)
+  } else if singular.eq_ignore_ascii_case("second") {
+    Some(1_000_000)
+  } else if singular.eq_ignore_ascii_case("minute") {
+    Some(60_000_000)
+  } else if singular.eq_ignore_ascii_case("hour") {
+    Some(3_600_000_000)
+  } else if singular.eq_ignore_ascii_case("day") {
+    Some(86_400_000_000)
+  } else {
+    None
+  }
+}
+
+/// Returns `(unit_micro, modulo)` for a supported integer-valued `extract` unit.
+///
+/// Only `minute` (`0..=59`) and `hour` (`0..=23`) produce exact integers for
+/// plain microsecond `timestamp` storage; `second` carries fractional
+/// microseconds in PostgreSQL, and calendar units stay local.
+pub(super) fn extract_unit_spec(unit: &str) -> Option<(i64, i64)> {
+  let singular = unit.strip_suffix('s').unwrap_or(unit);
+  if singular.eq_ignore_ascii_case("minute") {
+    Some((60_000_000, 60))
+  } else if singular.eq_ignore_ascii_case("hour") {
+    Some((3_600_000_000, 24))
+  } else {
+    None
+  }
+}
+
+/// Compiles `date_trunc(unit, ts)` over plain microsecond `timestamp` storage.
+///
+/// Uses Euclidean floor truncation: `(t - (t % U)) - (if t % U < 0 { U } else { 0 })`.
+pub(super) fn compile_date_trunc_ts(ts: tipb::Expr, unit_micro: i64) -> tipb::Expr {
+  if unit_micro == 1 {
+    return ts;
+  }
+  let rem = scalar(
+    ScalarFuncSig::ModInt,
+    SqlType::Int8,
+    vec![ts.clone(), int_literal(unit_micro)],
+  );
+  let rem_neg = scalar(
+    ScalarFuncSig::Ltint,
+    SqlType::Bool,
+    vec![rem.clone(), int_literal(0)],
+  );
+  let adj = scalar(
+    ScalarFuncSig::CaseWhenInt,
+    SqlType::Int8,
+    vec![rem_neg, int_literal(unit_micro), int_literal(0)],
+  );
+  let trunc_zero = scalar(ScalarFuncSig::MinusInt, SqlType::Int8, vec![ts, rem]);
+  scalar(
+    ScalarFuncSig::MinusInt,
+    SqlType::Timestamp,
+    vec![trunc_zero, adj],
+  )
+}
+
+/// Compiles `extract(unit FROM ts)` over plain microsecond `timestamp` storage.
+///
+/// Computes Euclidean floor division and non-negative modulo, then casts to
+/// `DECIMAL(2, 0)` to match PostgreSQL's `numeric` return type.
+pub(super) fn compile_extract_ts(ts: tipb::Expr, unit_micro: i64, modulo: i64) -> tipb::Expr {
+  let quot = scalar(
+    ScalarFuncSig::IntDivideInt,
+    SqlType::Int8,
+    vec![ts.clone(), int_literal(unit_micro)],
+  );
+  let rem = scalar(
+    ScalarFuncSig::ModInt,
+    SqlType::Int8,
+    vec![ts, int_literal(unit_micro)],
+  );
+  let rem_neg = scalar(ScalarFuncSig::Ltint, SqlType::Bool, vec![rem, int_literal(0)]);
+  let floor_adj = scalar(
+    ScalarFuncSig::CaseWhenInt,
+    SqlType::Int8,
+    vec![rem_neg, int_literal(1), int_literal(0)],
+  );
+  let floor_div = scalar(ScalarFuncSig::MinusInt, SqlType::Int8, vec![quot, floor_adj]);
+  let raw = scalar(
+    ScalarFuncSig::ModInt,
+    SqlType::Int8,
+    vec![floor_div, int_literal(modulo)],
+  );
+  let raw_neg = scalar(
+    ScalarFuncSig::Ltint,
+    SqlType::Bool,
+    vec![raw.clone(), int_literal(0)],
+  );
+  let mod_adj = scalar(
+    ScalarFuncSig::CaseWhenInt,
+    SqlType::Int8,
+    vec![raw_neg, int_literal(modulo), int_literal(0)],
+  );
+  let value = scalar(ScalarFuncSig::PlusInt, SqlType::Int8, vec![raw, mod_adj]);
+  scalar_with_field(
+    ScalarFuncSig::CastIntAsDecimal,
+    vec![value],
+    numeric_field_type(2, 0),
+  )
 }
 
 /// Maps one built-in function to a typed TiPB expression.

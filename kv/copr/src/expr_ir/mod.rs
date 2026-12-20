@@ -4,8 +4,9 @@ mod sig;
 
 pub(crate) use sig::func_expr;
 use sig::{
-  abs_sig, binary_sig, case_when_sig, cast_sig, cast_type_mod_affected, coalesce_sig, is_false_sig,
-  is_null_sig, is_true_sig, null_eq_sig, unary_neg_sig,
+  abs_sig, binary_sig, case_when_sig, cast_sig, cast_type_mod_affected, coalesce_sig,
+  compile_date_trunc_ts, compile_extract_ts, date_trunc_unit_micro, extract_unit_spec,
+  is_false_sig, is_null_sig, is_true_sig, null_eq_sig, unary_neg_sig,
 };
 
 use std::cell::RefCell;
@@ -47,6 +48,71 @@ fn text_literal(value: &str) -> tipb::Expr {
   literal(ExprType::String, value.as_bytes().to_vec(), SqlType::Text)
 }
 
+/// Extracts a constant text literal from a node or bound parameter slot.
+fn literal_text<'a>(
+  ir: &'a ExprIr<'a>,
+  id: ExprId,
+  schema: &'a SchemaHint<'a>,
+) -> Option<&'a str> {
+  match ir.node(id)? {
+    ExprNode::Text(text) => Some(*text),
+    ExprNode::Param(slot) => match schema.param_value(*slot)? {
+      ParamValue::Text(text) => Some(text),
+      _ => None,
+    },
+    _ => None,
+  }
+}
+
+/// Compiles strictly guarded `DateTruncTs` or `ExtractTs` over plain
+/// microsecond `timestamp` storage into exact TiKV integer arithmetic.
+fn try_compile_temporal(
+  ir: &ExprIr<'_>,
+  root: ExprId,
+  schema: &SchemaHint<'_>,
+  policy: EvalPolicy,
+  memo: &KindMemo,
+) -> KvResult<Option<tipb::Expr>> {
+  let Some(ExprNode::FuncCall { id, arg_li }) = ir.node(root) else {
+    return Ok(None);
+  };
+  if !matches!(id, FuncId::DateTruncTs | FuncId::ExtractTs) {
+    return Ok(None);
+  }
+  let Some(arg_id_li) = ir.arg_slice(arg_li.clone()) else {
+    return Ok(None);
+  };
+  let [unit_id, ts_id] = arg_id_li else {
+    return Ok(None);
+  };
+  let Some(unit) = literal_text(ir, *unit_id, schema) else {
+    return Ok(None);
+  };
+  if infer_kind(ir, *ts_id, schema, memo) != SqlType::Timestamp {
+    return Ok(None);
+  }
+  if is_tikv_pushable(ir, *ts_id, schema, policy).is_local() {
+    return Err(KvError::Coprocessor("expression must stay local"));
+  }
+  let ts = compile_node(ir, *ts_id, schema, memo)?;
+  let compiled = match id {
+    FuncId::DateTruncTs => {
+      let Some(unit_micro) = date_trunc_unit_micro(unit) else {
+        return Ok(None);
+      };
+      compile_date_trunc_ts(ts, unit_micro)
+    }
+    FuncId::ExtractTs => {
+      let Some((unit_micro, modulo)) = extract_unit_spec(unit) else {
+        return Ok(None);
+      };
+      compile_extract_ts(ts, unit_micro, modulo)
+    }
+    _ => return Ok(None),
+  };
+  Ok(Some(compiled))
+}
+
 /// Compiles one `ExprIr` subtree into a pushable TiPB expression.
 pub fn compile_expr_ir(
   ir: &ExprIr<'_>,
@@ -54,10 +120,13 @@ pub fn compile_expr_ir(
   schema: &SchemaHint<'_>,
   policy: EvalPolicy,
 ) -> KvResult<tipb::Expr> {
+  let memo = RefCell::new(vec![None; ir.node_li().len()]);
+  if let Some(compiled) = try_compile_temporal(ir, root, schema, policy, &memo)? {
+    return Ok(compiled);
+  }
   if is_tikv_pushable(ir, root, schema, policy).is_local() {
     return Err(KvError::Coprocessor("expression must stay local"));
   }
-  let memo = RefCell::new(vec![None; ir.node_li().len()]);
   compile_node(ir, root, schema, &memo)
 }
 

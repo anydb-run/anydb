@@ -1,6 +1,9 @@
 use super::*;
+use super::exists::exists_ne_outer_col;
 use super::in_probe::init_decorrelated_in;
-use super::key::{predicate_may_signal, scalar_expr_may_signal};
+use super::key::{
+  predicate_has_outer, predicate_may_signal, scalar_expr_has_outer, scalar_expr_may_signal,
+};
 use super::plan::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, CorrelatedSubquerySpec,
   DecorrelatedInStateInner, ScalarAggKey,
@@ -196,34 +199,40 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
       CorrelatedMode::Filter(pred) => !predicate_may_signal(pred),
       CorrelatedMode::Project(expr_li) => expr_li.iter().all(|expr| !scalar_expr_may_signal(expr)),
     };
+    let mode_needs_outer = match &self.mode {
+      CorrelatedMode::Filter(pred) => predicate_has_outer(pred),
+      CorrelatedMode::Project(expr_li) => expr_li.iter().any(scalar_expr_has_outer),
+    };
     let mut out_li = Vec::with_capacity(rows.len());
-    for (row_index, row) in rows.iter().enumerate() {
+    for (row_index, row) in rows.into_iter().enumerate() {
       ctx.tick(row_index)?;
-      fill_outer_stack(Some(&self.outer), self.parent_outer.as_ref(), row);
+      if mode_needs_outer {
+        fill_outer_stack(Some(&self.outer), self.parent_outer.as_ref(), &row);
+      }
       for (index, hits) in &plan_hit_li {
         publish_subquery(&self.subquery, *index, OwnedDatum::Bool(hits[row_index]));
       }
       if mode_sync {
         match &self.mode {
           CorrelatedMode::Filter(pred) => {
-            if pred.matches_in(row, ctx)? {
-              out_li.push(row.clone());
+            if pred.matches_in(&row, ctx)? {
+              out_li.push(row);
             }
           }
           CorrelatedMode::Project(expr_li) => {
-            eval_correlated_project(expr_li, row, ctx, &mut out_li)?;
+            eval_correlated_project(expr_li, &row, ctx, &mut out_li)?;
           }
         }
       } else {
         match &self.mode {
           CorrelatedMode::Filter(pred) => {
-            if eval_row_async(ctx, |ctx| pred.matches_in(row, ctx)).await? {
-              out_li.push(row.clone());
+            if eval_row_async(ctx, |ctx| pred.matches_in(&row, ctx)).await? {
+              out_li.push(row);
             }
           }
           CorrelatedMode::Project(expr_li) => {
             eval_row_async(ctx, |ctx| {
-              eval_correlated_project(expr_li, row, ctx, &mut out_li)
+              eval_correlated_project(expr_li, &row, ctx, &mut out_li)
             })
             .await?;
           }
@@ -492,9 +501,26 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
           }
           continue;
         }
-        let needs_outer_stack = !self.plan_li.iter().all(
-          |plan| matches!(&plan.mode, CorrelatedExecMode::HashScalarAgg(agg) if agg.fast_probe),
-        );
+        let mode_needs_outer = match &self.mode {
+          CorrelatedMode::Filter(pred) => predicate_has_outer(pred),
+          CorrelatedMode::Project(expr_li) => expr_li.iter().any(scalar_expr_has_outer),
+        };
+        let needs_outer_stack = mode_needs_outer
+          || !self.plan_li.iter().all(|plan| match &plan.mode {
+            CorrelatedExecMode::HashScalarAgg(agg) => agg.fast_probe,
+            CorrelatedExecMode::HashExists(exists) => {
+              let outer_direct = exists
+                .outer_key_li
+                .iter()
+                .all(|key| matches!(key, OuterKeyExpr::Col(_)));
+              let residual_direct = match exists.residual.as_ref() {
+                None => true,
+                Some(residual) => exists_ne_outer_col(residual, exists.payload_li.len()).is_some(),
+              };
+              outer_direct && residual_direct
+            }
+            _ => false,
+          });
         let overflow = self
           .prepare_scalar_agg_batch(&chunk, !from_prefetch, ctx)
           .await?;

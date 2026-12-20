@@ -9,7 +9,8 @@ use super::{
   ReorderContext, SubtreeOut,
   cost::{ColSource, EdgeEstimate, col_source_li, estimate_subtree_row_cnt},
   selectivity::{
-    SlotEdgeInput, combine_join_selectivity, estimate_join_edge_from_slots, unwrap_col_slot,
+    SlotEdgeInput, combine_join_selectivity, derive_transitive_eq_li,
+    estimate_join_edge_from_slots, unwrap_col_slot,
   },
   node_width, optimize_expr_subquery_li, optimize_subtree,
   remap::{ExprRemapper, and_conjunct_li},
@@ -34,6 +35,7 @@ struct PredEntry {
   expr: ExprId,
   leaf_set: Vec<usize>,
   placed: bool,
+  derived: bool,
 }
 
 struct MaterializedNode {
@@ -185,6 +187,7 @@ pub(super) fn reorder_component(
           expr,
           leaf_set,
           placed: false,
+          derived: false,
         }),
       }
     }
@@ -208,13 +211,7 @@ pub(super) fn reorder_component(
     let mut remapper = ExprRemapper::default();
     let mut remapped_outer = HashSet::new();
     for &expr in pred_li {
-      remapped_li.push(remapper.remap(
-        plan,
-        expr,
-        &local_map,
-        &ctx.sub_root_map,
-        &mut remapped_outer,
-      )?);
+      remapped_li.push(remapper.remap(plan, expr, &local_map, &ctx.sub_root_map, &mut remapped_outer)?);
     }
     let pred = and_conjunct_li(plan, &remapped_li)?;
     let leaf_id = attach_leaf_filter(plan, leaf.root, pred)?;
@@ -223,10 +220,7 @@ pub(super) fn reorder_component(
 
   let leaf_pk_slot_li: Vec<Option<usize>> = {
     let plan_ref = plan.as_ref();
-    materialized_leaf_li
-      .iter()
-      .map(|&root| leaf_pk_slot(&plan_ref, root))
-      .collect()
+    materialized_leaf_li.iter().map(|&root| leaf_pk_slot(&plan_ref, root)).collect()
   };
 
   // Compute source provenance and cardinalities for each materialized leaf.
@@ -241,6 +235,20 @@ pub(super) fn reorder_component(
       leaf_src_li.push(col_source_li(&plan_ref, leaf_root, &mut src_memo));
     }
   }
+
+  // Derive missing transitive equi-join equalities across equivalence classes
+  // so star-schema dimensions can join before probing a large fact table.
+  let leaf_span_li: Vec<(usize, usize)> = leaf_li.iter().map(|l| (l.orig_off, l.orig_off + l.width)).collect();
+  let raw_pair_li: Vec<(ExprId, usize, usize)> = join_pred_li
+    .iter()
+    .filter(|e| e.leaf_set.len() == 2)
+    .map(|e| (e.expr, e.leaf_set[0], e.leaf_set[1]))
+    .collect();
+  let transitive = derive_transitive_eq_li(plan, &leaf_span_li, &raw_pair_li);
+  for (expr, a, b) in transitive.derived_li {
+    join_pred_li.push(PredEntry { expr, leaf_set: vec![a, b], placed: false, derived: true });
+  }
+  let slot_class_map = transitive.slot_class_map;
 
   // Extract one aggregated `JoinEdge` per relation pair so composite equality
   // keys are estimated from their full column set instead of being multiplied.
@@ -333,6 +341,9 @@ pub(super) fn reorder_component(
           } else {
             (None, None)
           };
+          if let Some(&bit) = slot_class_map.get(&(left_slot as u32, plan_ref.expr_ty(*left).sql_type)) {
+            edge.eq_mask |= bit;
+          }
           if a_slot.is_some_and(|slot| leaf_pk_slot_li[a] == Some(slot)) {
             edge.pk_lookup_left = true;
           }
@@ -717,25 +728,33 @@ fn materialize_join_plan(
   }
 
   let mut on_li: Vec<ExprId> = Vec::new();
+  let mut derived_li: Vec<ExprId> = Vec::new();
+  let mut has_real_equi = false;
   let mut remapper = ExprRemapper::default();
   let mut remapped_outer = HashSet::new();
   for entry in mat.join_pred_li.iter_mut() {
-    if entry.placed {
+    if entry.placed
+      || !entry
+        .leaf_set
+        .iter()
+        .all(|leaf_idx| combined_leaf_li.contains(leaf_idx))
+    {
       continue;
     }
-    if entry
-      .leaf_set
-      .iter()
-      .all(|leaf_idx| combined_leaf_li.contains(leaf_idx))
-    {
-      entry.placed = true;
-      on_li.push(remapper.remap(
-        plan,
-        entry.expr,
-        &local_map,
-        &ctx.sub_root_map,
-        &mut remapped_outer,
-      )?);
+    entry.placed = true;
+    if entry.derived {
+      derived_li.push(entry.expr);
+      continue;
+    }
+    has_real_equi |= matches!(
+      plan.expr_ir().node(entry.expr),
+      Some(ExprNode::Binary { op: BinaryOp::Eq, .. })
+    );
+    on_li.push(remapper.remap(plan, entry.expr, &local_map, &ctx.sub_root_map, &mut remapped_outer)?);
+  }
+  if !has_real_equi {
+    for expr in derived_li {
+      on_li.push(remapper.remap(plan, expr, &local_map, &ctx.sub_root_map, &mut remapped_outer)?);
     }
   }
 

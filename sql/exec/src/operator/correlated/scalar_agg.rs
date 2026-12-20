@@ -303,6 +303,14 @@ pub(super) async fn scan_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: 
     }
     return Ok(Some((state_map, used_byte)));
   }
+  let lane_key_col_li = lane_inner
+    .then(|| {
+      inner_key_li
+        .iter()
+        .map(direct_col_slot)
+        .collect::<Option<Vec<_>>>()
+    })
+    .flatten();
   let mut row_buf = DataRow::new();
   while let Some(chunk) = next_boxed(inner, ctx).await? {
     ctx.checkpoint().await?;
@@ -310,12 +318,22 @@ pub(super) async fn scan_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: 
       let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
       for row_index in 0..chunk.row_len() {
         ctx.tick(row_index)?;
-        chunk.datum_li_into(row_index, &mut col_buf)?;
-        if !encode_inner_key_col_li(inner_key_li, &col_buf, &mut key_buf)? {
-          continue;
-        }
-        if filter.is_some_and(|set| !set.contains(key_buf.as_slice())) {
-          continue;
+        if let Some(key_col_li) = lane_key_col_li.as_deref() {
+          if !encode_inner_key_slot_li(&chunk, row_index, key_col_li, &mut key_buf)? {
+            continue;
+          }
+          if filter.is_some_and(|set| !set.contains(key_buf.as_slice())) {
+            continue;
+          }
+          chunk.datum_li_into(row_index, &mut col_buf)?;
+        } else {
+          chunk.datum_li_into(row_index, &mut col_buf)?;
+          if !encode_inner_key_col_li(inner_key_li, &col_buf, &mut key_buf)? {
+            continue;
+          }
+          if filter.is_some_and(|set| !set.contains(key_buf.as_slice())) {
+            continue;
+          }
         }
         if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
           feed_group_row_opt(agg_li, &col_buf, state, &mut distinct_key_buf, ctx)?;

@@ -79,23 +79,15 @@ pub struct JoinEdge {
   /// Whether the right relation can be probed by a primary-key prefix lookup
   /// using the left relation's key value.
   pub pk_lookup_right: bool,
+  /// Bitmask of transitive equality equivalence classes covered by this edge
+  /// (`0` when unassigned). Used to avoid multiplying redundant selectivities.
+  pub eq_mask: u64,
 }
 
 impl JoinEdge {
   /// Builds one join edge whose key is non-null and binary-collated.
   pub const fn new(left: usize, right: usize, selectivity: f64, equi: bool) -> Self {
-    Self {
-      left,
-      right,
-      selectivity,
-      equi,
-      key_type: SqlType::Int8,
-      key_col_cnt: 1,
-      key_nullable: false,
-      collation_is_binary: true,
-      pk_lookup_left: false,
-      pk_lookup_right: false,
-    }
+    Self::new_typed(left, right, selectivity, equi, SqlType::Int8)
   }
 
   /// Builds one typed join edge whose key is non-null and binary-collated.
@@ -117,6 +109,7 @@ impl JoinEdge {
       collation_is_binary: true,
       pk_lookup_left: false,
       pk_lookup_right: false,
+      eq_mask: 0,
     }
   }
 
@@ -128,18 +121,9 @@ impl JoinEdge {
     key_type: SqlType,
     key_col_cnt: u16,
   ) -> Self {
-    Self {
-      left,
-      right,
-      selectivity,
-      equi: true,
-      key_type,
-      key_col_cnt: if key_col_cnt == 0 { 1 } else { key_col_cnt },
-      key_nullable: false,
-      collation_is_binary: true,
-      pk_lookup_left: false,
-      pk_lookup_right: false,
-    }
+    let mut edge = Self::new_typed(left, right, selectivity, true, key_type);
+    edge.key_col_cnt = if key_col_cnt == 0 { 1 } else { key_col_cnt };
+    edge
   }
 }
 
@@ -272,6 +256,8 @@ struct EdgeStat {
   pk_lookup_left_sel: f64,
   /// Selectivity of the edge that drives the right prefix lookup.
   pk_lookup_right_sel: f64,
+  /// Union of equivalence-class bits already folded into `selectivity`.
+  eq_mask: u64,
 }
 
 impl EdgeStat {
@@ -287,6 +273,21 @@ impl EdgeStat {
       pk_lookup_right: false,
       pk_lookup_left_sel: 1.0,
       pk_lookup_right_sel: 1.0,
+      eq_mask: 0,
+    }
+  }
+
+  /// Folds crossing edges ordered so composite equivalence-class edges take
+  /// precedence over narrower redundant edges from the same class.
+  fn merge_all(&mut self, crossing: &mut [&JoinEdge]) {
+    crossing.sort_unstable_by(|a, b| {
+      b.eq_mask
+        .count_ones()
+        .cmp(&a.eq_mask.count_ones())
+        .then_with(|| a.selectivity.total_cmp(&b.selectivity))
+    });
+    for edge in crossing.iter() {
+      self.merge(edge);
     }
   }
 
@@ -305,7 +306,11 @@ impl EdgeStat {
       self.collation_is_binary &= edge.collation_is_binary;
     }
     self.has_equi |= edge.equi;
-    self.selectivity *= edge.selectivity.clamp(1e-9, 1.0);
+    let redundant = edge.eq_mask != 0 && (edge.eq_mask & !self.eq_mask) == 0;
+    if !redundant {
+      self.selectivity *= edge.selectivity.clamp(1e-9, 1.0);
+      self.eq_mask |= edge.eq_mask;
+    }
   }
 
   /// Synthetic edge carrying the aggregate for one hint.
@@ -321,6 +326,7 @@ impl EdgeStat {
       collation_is_binary: self.collation_is_binary,
       pk_lookup_left: false,
       pk_lookup_right: false,
+      eq_mask: self.eq_mask,
     }
   }
 }
@@ -516,32 +522,38 @@ fn materialize(arena: &[DpNode], index: usize) -> JoinPlan {
 /// Any equality edge keeps the join hashable; non-equality edges become a
 /// residual predicate instead of forcing a nested-loop join.
 fn edge_between(edge_li: &[JoinEdge], left_mask: usize, right_mask: usize) -> Option<EdgeStat> {
+  let mut crossing: Vec<&JoinEdge> = edge_li
+    .iter()
+    .filter(|edge| {
+      (contains(left_mask, edge.left) && contains(right_mask, edge.right))
+        || (contains(left_mask, edge.right) && contains(right_mask, edge.left))
+    })
+    .collect();
+  if crossing.is_empty() {
+    return None;
+  }
   let mut stat = EdgeStat::new();
-  let mut found = false;
-  for edge in edge_li {
-    let crosses = (contains(left_mask, edge.left) && contains(right_mask, edge.right))
-      || (contains(left_mask, edge.right) && contains(right_mask, edge.left));
-    if !crosses {
-      continue;
-    }
-    found = true;
-    stat.merge(edge);
+  stat.merge_all(&mut crossing);
+  let (mut left_mask_seen, mut right_mask_seen) = (0u64, 0u64);
+  for edge in crossing {
     let normal = contains(left_mask, edge.left) && contains(right_mask, edge.right);
     let (left_lookup, right_lookup) = if normal {
       (edge.pk_lookup_left, edge.pk_lookup_right)
     } else {
       (edge.pk_lookup_right, edge.pk_lookup_left)
     };
-    if left_lookup {
+    if left_lookup && (edge.eq_mask == 0 || (edge.eq_mask & !left_mask_seen) != 0) {
       stat.pk_lookup_left = true;
       stat.pk_lookup_left_sel *= edge.selectivity.clamp(1e-12, 1.0);
+      left_mask_seen |= edge.eq_mask;
     }
-    if right_lookup {
+    if right_lookup && (edge.eq_mask == 0 || (edge.eq_mask & !right_mask_seen) != 0) {
       stat.pk_lookup_right = true;
       stat.pk_lookup_right_sel *= edge.selectivity.clamp(1e-12, 1.0);
+      right_mask_seen |= edge.eq_mask;
     }
   }
-  found.then_some(stat)
+  Some(stat)
 }
 
 /// Whether a prefix lookup fetches materially fewer rows than scanning the
@@ -671,15 +683,15 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
 
 /// Combined key facts of every edge between the used set and `next`.
 fn greedy_edge_stat(edge_li: &[JoinEdge], used: &[bool], next: usize) -> EdgeStat {
+  let mut crossing: Vec<&JoinEdge> = edge_li
+    .iter()
+    .filter(|edge| {
+      (edge.left == next && used.get(edge.right).copied().unwrap_or(false))
+        || (edge.right == next && used.get(edge.left).copied().unwrap_or(false))
+    })
+    .collect();
   let mut stat = EdgeStat::new();
-  for edge in edge_li {
-    let touches = (edge.left == next && used.get(edge.right).copied().unwrap_or(false))
-      || (edge.right == next && used.get(edge.left).copied().unwrap_or(false));
-    if !touches {
-      continue;
-    }
-    stat.merge(edge);
-  }
+  stat.merge_all(&mut crossing);
   stat
 }
 
