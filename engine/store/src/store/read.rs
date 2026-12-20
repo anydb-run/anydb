@@ -4,6 +4,7 @@ use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum, next_key};
 use anydb_catalog::IndexMeta;
 use anydb_index::Handle;
 use anydb_kv::KvClient;
+use anydb_tuple::RowKeyAad;
 
 use super::{ScanBound, TableStore};
 use crate::{
@@ -23,7 +24,8 @@ impl TableStore {
     let Some(raw) = txn.get(&key).await? else {
       return Ok(None);
     };
-    Ok(Some(self.decode(&raw, projection)?))
+    let aad = RowKeyAad::new(txn.keyspace_id(), &key);
+    Ok(Some(self.decode(&raw, projection, aad)?))
   }
 
   /// Reads one row directly into dense projection-order values.
@@ -37,7 +39,8 @@ impl TableStore {
     let Some(raw) = txn.get(&key).await? else {
       return Ok(None);
     };
-    Ok(Some(self.decode_projected(&raw, projection)?))
+    let aad = RowKeyAad::new(txn.keyspace_id(), &key);
+    Ok(Some(self.decode_projected(&raw, projection, aad)?))
   }
 
   /// Reads several rows by handle, filling absent columns from their default.
@@ -52,6 +55,7 @@ impl TableStore {
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<(ColId, OwnedDatum)>>>> {
+    let keyspace_id = txn.keyspace_id();
     // A single-handle probe is the common ORM shape; it skips the key list and
     // the decode loop of the multi-row path.
     if let [handle] = handle_li {
@@ -59,7 +63,11 @@ impl TableStore {
       let Some(raw) = txn.get(&key).await? else {
         return Ok(vec![None]);
       };
-      return Ok(vec![Some(self.decode(&raw, projection)?)]);
+      return Ok(vec![Some(self.decode(
+        &raw,
+        projection,
+        RowKeyAad::new(keyspace_id, &key),
+      )?)]);
     }
     let key_li: Vec<Vec<u8>> = handle_li
       .iter()
@@ -67,11 +75,11 @@ impl TableStore {
       .collect();
     let raw_li = txn.batch_get(&key_li).await?;
     let mut out = Vec::with_capacity(raw_li.len());
-    for raw in raw_li {
+    for (key, raw) in key_li.iter().zip(raw_li) {
       out.push(
         raw
           .as_deref()
-          .map(|raw| self.decode(raw, projection))
+          .map(|raw| self.decode(raw, projection, RowKeyAad::new(keyspace_id, key)))
           .transpose()?,
       );
     }
@@ -91,6 +99,7 @@ impl TableStore {
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<(ColId, OwnedDatum)>>>> {
+    let keyspace_id = txn.keyspace_id();
     if let [handle] = handle_li {
       let key = self.row_key(handle);
       let Some(raw) = txn
@@ -99,7 +108,11 @@ impl TableStore {
       else {
         return Ok(vec![None]);
       };
-      return Ok(vec![Some(self.decode(&raw, projection)?)]);
+      return Ok(vec![Some(self.decode(
+        &raw,
+        projection,
+        RowKeyAad::new(keyspace_id, &key),
+      )?)]);
     }
     let key_li: Vec<Vec<u8>> = handle_li
       .iter()
@@ -109,11 +122,11 @@ impl TableStore {
       .batch_get_for_update_row_li(&key_li, LockStrength::Update, LockWait::Block)
       .await?;
     let mut out = Vec::with_capacity(raw_li.len());
-    for raw in raw_li {
+    for (key, raw) in key_li.iter().zip(raw_li) {
       out.push(
         raw
           .as_deref()
-          .map(|raw| self.decode(raw, projection))
+          .map(|raw| self.decode(raw, projection, RowKeyAad::new(keyspace_id, key)))
           .transpose()?,
       );
     }
@@ -127,12 +140,17 @@ impl TableStore {
     handle_li: &[Handle],
     projection: &[ColId],
   ) -> Result<Vec<Option<Vec<OwnedDatum>>>> {
+    let keyspace_id = txn.keyspace_id();
     if let [handle] = handle_li {
       let key = self.row_key(handle);
       let Some(raw) = txn.get(&key).await? else {
         return Ok(vec![None]);
       };
-      return Ok(vec![Some(self.decode_projected(&raw, projection)?)]);
+      return Ok(vec![Some(self.decode_projected(
+        &raw,
+        projection,
+        RowKeyAad::new(keyspace_id, &key),
+      )?)]);
     }
     let key_li: Vec<Vec<u8>> = handle_li
       .iter()
@@ -140,11 +158,11 @@ impl TableStore {
       .collect();
     let raw_li = txn.batch_get(&key_li).await?;
     let mut out = Vec::with_capacity(raw_li.len());
-    for raw in raw_li {
+    for (key, raw) in key_li.iter().zip(raw_li) {
       out.push(
         raw
           .as_deref()
-          .map(|raw| self.decode_projected(raw, projection))
+          .map(|raw| self.decode_projected(raw, projection, RowKeyAad::new(keyspace_id, key)))
           .transpose()?,
       );
     }
@@ -200,6 +218,7 @@ impl TableStore {
     byte_max: usize,
     projection: &[ColId],
   ) -> Result<Vec<(Vec<Vec<OwnedDatum>>, Option<Vec<u8>>)>> {
+    let keyspace_id = txn.keyspace_id();
     let mut span_li = Vec::with_capacity(range_li.len());
     for range in range_li {
       span_li.push(self.row_span(range.0, range.1));
@@ -217,7 +236,11 @@ impl TableStore {
       let mut row_li = Vec::with_capacity(pair_li.len());
       let mut next_begin = None;
       for (key, raw) in pair_li {
-        row_li.push(self.decode_projected(&raw, projection)?);
+        row_li.push(self.decode_projected(
+          &raw,
+          projection,
+          RowKeyAad::new(keyspace_id, &key),
+        )?);
         let handle_key = key
           .strip_prefix(self.cached_row_prefix.as_slice())
           .ok_or(Error::CorruptRow("row key prefix mismatch"))?;
@@ -249,10 +272,15 @@ impl TableStore {
     projection: &[ColId],
     reverse: bool,
   ) -> Result<Vec<Vec<OwnedDatum>>> {
+    let keyspace_id = txn.keyspace_id();
     let pair_li = self.scan_raw_dir(txn, range, limit, reverse).await?;
     let mut out = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      out.push(self.decode_projected(&raw, projection)?);
+    for (key, raw) in pair_li {
+      out.push(self.decode_projected(
+        &raw,
+        projection,
+        RowKeyAad::new(keyspace_id, &key),
+      )?);
     }
     Ok(out)
   }
@@ -296,10 +324,13 @@ impl TableStore {
     projection: &[ColId],
     reverse: bool,
   ) -> Result<Vec<(Vec<u8>, Vec<(ColId, OwnedDatum)>)>> {
+    let keyspace_id = txn.keyspace_id();
     let pair_li = self.scan_raw_dir(txn, range, limit, reverse).await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      out.push((key, self.decode(&raw, projection)?));
+      let aad = RowKeyAad::new(keyspace_id, &key);
+      let value_li = self.decode(&raw, projection, aad)?;
+      out.push((key, value_li));
     }
     Ok(out)
   }
@@ -340,11 +371,14 @@ impl TableStore {
     col_span: (&[ColId], &[usize]),
     reverse: bool,
   ) -> Result<Vec<(Vec<u8>, Vec<OwnedDatum>)>> {
+    let keyspace_id = txn.keyspace_id();
     let (projection, decode_slot_li) = col_span;
     let pair_li = self.scan_raw_dir(txn, range, limit, reverse).await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      out.push((key, self.decode_sparse(&raw, projection, decode_slot_li)?));
+      let aad = RowKeyAad::new(keyspace_id, &key);
+      let value_li = self.decode_sparse(&raw, projection, decode_slot_li, aad)?;
+      out.push((key, value_li));
     }
     Ok(out)
   }

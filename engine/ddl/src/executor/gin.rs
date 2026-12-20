@@ -209,6 +209,7 @@ impl<B: KvClient> DdlExecutor<B> {
         request_source: Some(crate::INTERNAL_DDL_SOURCE),
       })
       .await?;
+    let keyspace_id = self.backend().keyspace().id();
     let projection = gin_compare_projection(index, store);
     let mut keep_li = Vec::with_capacity(pair_li.len());
     for ((key, old_raw), raw) in pair_li.into_iter().zip(raw_li) {
@@ -219,8 +220,9 @@ impl<B: KvClient> DdlExecutor<B> {
         keep_li.push((key, old_raw));
         continue;
       }
-      let old_li = decode_projected(store, &old_raw, &projection)?;
-      let current_li = decode_projected(store, &current_raw, &projection)?;
+      let aad = anydb_store::RowKeyAad::new(keyspace_id, &key);
+      let old_li = decode_projected(store, &old_raw, &projection, aad)?;
+      let current_li = decode_projected(store, &current_raw, &projection, aad)?;
       if old_li == current_li {
         keep_li.push((key, old_raw));
       }

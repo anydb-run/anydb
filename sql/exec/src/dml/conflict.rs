@@ -286,7 +286,9 @@ impl<B: KvClient> InsertExec<B> {
       && let Some(handle) = &handle
       && let Some(raw) = pk_raw.clone()
     {
-      let fresh = fresh_from_raw(store, raw, probe_proj)?;
+      let key = store.row_key(handle);
+      let aad = anydb_store::RowKeyAad::new(txn.keyspace_id(), &key);
+      let fresh = fresh_from_raw(store, raw, probe_proj, aad)?;
       return Ok(Some((handle.clone(), fresh)));
     }
     if let Some(found) = unique_conflict_detail(

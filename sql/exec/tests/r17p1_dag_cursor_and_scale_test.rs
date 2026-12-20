@@ -4,7 +4,7 @@ use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
-  DEFAULT_CHUNK_ROW_CNT, ExecContext, PhysExec, ScanExec, TiKvDagExec, copr_chunk_of,
+  DEFAULT_CHUNK_ROW_CNT, ExecContext, PhysExec, ScanExec, TiKvDagExec, copr_chunk_slice,
 };
 use anydb_kv::{
   CoprBatch, CoprOpt, CoprReq, CoprValue, DagPlan, DestroyReq, GetReq, KeyspaceCodec, KvClient,
@@ -378,7 +378,7 @@ fn copr_numeric_scale_borrows_matching_and_rounds_mismatch() -> TestResult {
   ];
   batch.handle_off = vec![0; batch.value_li.len() + 1];
 
-  let chunk = copr_chunk_of(&batch, &[SqlType::Numeric], &[], &[Some(2)])?;
+  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[SqlType::Numeric], &[], &[Some(2)])?;
   let expected_li = [
     ("123.45", Some(2_i64)),
     ("0.00", Some(2_i64)),

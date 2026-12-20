@@ -6,7 +6,7 @@ use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
 use anydb_kv::{GcPd, GetReq, KvClient, ReadMode, ScanReq};
-use anydb_store::TableStore;
+use anydb_store::{RowKeyAad, TableStore};
 use hio::maybe_yield;
 
 use super::{
@@ -120,11 +120,17 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
           if let Some(barrier) = barrier.as_mut() {
             barrier.renew_if_due().await?;
           }
+          let keyspace_id = self.backend().keyspace().id();
           let mut row_li = Vec::with_capacity(pair_li.len());
           for (key, raw) in &pair_li {
             // A NULL vector has no graph node, but it still advances the scan
             // cursor exactly like any other row.
-            let vector = match store.decode_projected(raw, &[col_id])?.into_iter().next() {
+            let aad = RowKeyAad::new(keyspace_id, key);
+            let vector = match store
+              .decode_projected(raw, &[col_id], aad)?
+              .into_iter()
+              .next()
+            {
               Some(OwnedDatum::Vector(vector)) => vector,
               Some(OwnedDatum::Null) => continue,
               _ => return Err(Error::InvalidTable("hnsw key column is not a vector")),
@@ -242,7 +248,7 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
     let raw_li = self
       .backend()
       .get(GetReq {
-        key_li,
+        key_li: key_li.clone(),
         ts,
         mode: ReadMode::Leader,
         budget,
@@ -250,12 +256,13 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
         request_source: Some(crate::INTERNAL_DDL_SOURCE),
       })
       .await?;
+    let keyspace_id = self.backend().keyspace().id();
     let mut keep_li = Vec::with_capacity(row_li.len());
-    for ((handle, vector), raw) in row_li.into_iter().zip(raw_li) {
+    for (((handle, vector), key), raw) in row_li.into_iter().zip(&key_li).zip(raw_li) {
       let Some(raw) = raw else {
         continue;
       };
-      let value_li = store.decode_projected(&raw, &[col_id])?;
+      let value_li = store.decode_projected(&raw, &[col_id], RowKeyAad::new(keyspace_id, key))?;
       if let Some(OwnedDatum::Vector(current)) = value_li.into_iter().next()
         && current == vector
       {

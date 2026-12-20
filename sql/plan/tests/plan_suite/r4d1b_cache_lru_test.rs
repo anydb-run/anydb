@@ -93,7 +93,7 @@ fn versionless_borrowed_probe_locates_a_versioned_plan() {
     "lookup identity excludes table versions"
   );
 
-  cache.retain_versions(&[(table, 4)]);
+  cache.retain_table_versions(probe.org_id, probe.db_id, &[(table, 4)]);
   assert!(cache.get_ref(probe.as_ref()).is_none());
   assert!(cache.is_empty());
 }
@@ -132,11 +132,19 @@ fn retain_versions_invalidates_a_dropped_table() {
   cache.insert(key("plain"), plan(0));
 
   // Unchanged versions keep every plan.
-  cache.retain_versions(&[(table, 3), (TableId::new(12), 1)]);
+  cache.retain_table_versions(
+    reader.org_id,
+    reader.db_id,
+    &[(table, 3), (TableId::new(12), 1)],
+  );
   assert_eq!(cache.len(), 3);
 
   // A version bump drops only the plan that recorded the table.
-  cache.retain_versions(&[(table, 3), (TableId::new(12), 2)]);
+  cache.retain_table_versions(
+    reader.org_id,
+    reader.db_id,
+    &[(table, 3), (TableId::new(12), 2)],
+  );
   assert!(cache.get(&reader).is_some());
   assert!(cache.get(&other).is_none());
   assert_eq!(cache.len(), 2);
@@ -145,7 +153,7 @@ fn retain_versions_invalidates_a_dropped_table() {
   let mut reborn = key("reborn");
   reborn.table_ver_li = [(TableId::new(12), 2_u64)].into_iter().collect();
   cache.insert(reborn.clone(), plan(0));
-  cache.retain_versions(&[(table, 3_u64)]);
+  cache.retain_table_versions(reader.org_id, reader.db_id, &[(table, 3_u64)]);
   assert!(cache.get(&reader).is_some());
   assert!(
     cache.get(&reborn).is_none(),

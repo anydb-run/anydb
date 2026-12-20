@@ -358,8 +358,9 @@ impl<B: KvClient> TableScanExec<B> {
       )?;
 
       if let Some((strength, policy)) = self.lock {
-        let (pair_li, is_rc) = {
+        let (keyspace_id, pair_li, is_rc) = {
           let mut txn = ctx.race(self.txn.lock()).await?;
+          let keyspace_id = txn.keyspace_id();
           let rc = txn.isolation().is_read_committed();
           let pair_li = ctx
             .race(cold_stack(store.scan_raw_dir(
@@ -370,7 +371,7 @@ impl<B: KvClient> TableScanExec<B> {
             )))
             .await?
             .map_err(Error::from)?;
-          (pair_li, rc)
+          (keyspace_id, pair_li, rc)
         };
         let decode_spec = LockedDecodeSpec {
           store,
@@ -384,7 +385,9 @@ impl<B: KvClient> TableScanExec<B> {
         for (raw_key, raw_val) in pair_li {
           self.row_seq = self.row_seq.saturating_add(1);
           let row_no = self.row_seq;
-          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, row_no, ctx)? else {
+          let aad = anydb_store::RowKeyAad::new(keyspace_id, &raw_key);
+          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, aad, row_no, ctx)?
+          else {
             continue;
           };
           let fresh_opt = {
@@ -398,7 +401,8 @@ impl<B: KvClient> TableScanExec<B> {
             continue;
           };
           if is_rc {
-            let Some(fresh_row) = decode_and_filter_row(&decode_spec, &fresh_raw, row_no, ctx)?
+            let Some(fresh_row) =
+              decode_and_filter_row(&decode_spec, &fresh_raw, aad, row_no, ctx)?
             else {
               continue;
             };
@@ -433,9 +437,10 @@ impl<B: KvClient> TableScanExec<B> {
             .collect(),
         };
         if !rest_slot_li.is_empty() {
-          let pair_li = {
+          let (keyspace_id, pair_li) = {
             let mut txn = ctx.race(self.txn.lock()).await?;
-            ctx
+            let keyspace_id = txn.keyspace_id();
+            let pair_li = ctx
               .race(cold_stack(store.scan_raw_dir(
                 &mut txn,
                 (cur_start, cur_stop),
@@ -443,13 +448,16 @@ impl<B: KvClient> TableScanExec<B> {
                 self.reverse,
               )))
               .await?
-              .map_err(Error::from)?
+              .map_err(Error::from)?;
+            (keyspace_id, pair_li)
           };
           let page_cnt = pair_li.len();
           let last_key = pair_li.last().map(|(key, _)| key.clone());
           let mut hit_li = Vec::with_capacity(pair_li.len().min(remaining_lim));
-          for (_, raw) in pair_li {
-            let prepared = store.prepare_row(&raw).map_err(Error::from)?;
+          for (key, raw) in pair_li {
+            let prepared = store
+              .prepare_row(&raw, anydb_store::RowKeyAad::new(keyspace_id, &key))
+              .map_err(Error::from)?;
             let mut row = vec![OwnedDatum::Null; user_len];
             prepared
               .decode_slot_li(&self.projection, &self.filter_slot_li, &mut row)
@@ -551,9 +559,10 @@ impl<B: KvClient> TableScanExec<B> {
       }
 
       if same_schema {
-        let pair_li = {
+        let (keyspace_id, pair_li) = {
           let mut txn = ctx.race(self.txn.lock()).await?;
-          ctx
+          let keyspace_id = txn.keyspace_id();
+          let pair_li = ctx
             .race(cold_stack(store.scan_raw_dir(
               &mut txn,
               (cur_start, cur_stop),
@@ -561,16 +570,21 @@ impl<B: KvClient> TableScanExec<B> {
               self.reverse,
             )))
             .await?
-            .map_err(Error::from)?
+            .map_err(Error::from)?;
+          (keyspace_id, pair_li)
         };
         let page_cnt = pair_li.len();
         let last_key = pair_li.last().map(|(key, _)| key.clone());
         let mut hit_limit = false;
-        for (_, raw) in pair_li {
+        for (key, raw) in pair_li {
           self.row_seq = self.row_seq.saturating_add(1);
           let row_no = self.row_seq;
           let (mut row, xmin) = store
-            .decode_projected_with_xmin(&raw, &self.projection)
+            .decode_projected_with_xmin(
+              &raw,
+              &self.projection,
+              anydb_store::RowKeyAad::new(keyspace_id, &key),
+            )
             .map_err(Error::from)?;
           if !self.sys_col_li.is_empty() {
             append_sys_col(&mut row, &self.sys_col_li, oid, row_no, xmin);
@@ -602,9 +616,10 @@ impl<B: KvClient> TableScanExec<B> {
         proj
       });
       let scan_proj = decode_proj.as_deref().unwrap_or(effective_proj.as_ref());
-      let pair_li = {
+      let (keyspace_id, pair_li) = {
         let mut txn = ctx.race(self.txn.lock()).await?;
-        ctx
+        let keyspace_id = txn.keyspace_id();
+        let pair_li = ctx
           .race(cold_stack(store.scan_raw_dir(
             &mut txn,
             (cur_start, cur_stop),
@@ -612,14 +627,19 @@ impl<B: KvClient> TableScanExec<B> {
             self.reverse,
           )))
           .await?
-          .map_err(Error::from)?
+          .map_err(Error::from)?;
+        (keyspace_id, pair_li)
       };
       let page_cnt = pair_li.len();
       let last_key = pair_li.last().map(|(key, _)| key.clone());
       let mut hit_limit = false;
-      for (_, raw) in pair_li {
+      for (key, raw) in pair_li {
         let (value_li, xmin) = store
-          .decode_with_xmin(&raw, scan_proj)
+          .decode_with_xmin(
+            &raw,
+            scan_proj,
+            anydb_store::RowKeyAad::new(keyspace_id, &key),
+          )
           .map_err(Error::from)?;
         self.row_seq = self.row_seq.saturating_add(1);
         let row_no = self.row_seq;
@@ -735,12 +755,13 @@ fn effective_projection<D: SqlDialect>(
 fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   spec: &LockedDecodeSpec<'_>,
   raw_val: &[u8],
+  aad: anydb_store::RowKeyAad<'_>,
   row_no: u64,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<Option<DataRow>> {
   let (mut row, xmin) = spec
     .store
-    .decode_projected_with_xmin(raw_val, spec.projection)
+    .decode_projected_with_xmin(raw_val, spec.projection, aad)
     .map_err(Error::from)?;
   if !spec.sys_col_li.is_empty() {
     append_sys_col(

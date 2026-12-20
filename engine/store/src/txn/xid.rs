@@ -34,12 +34,6 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(())
   }
 
-  /// Returns the cached write transaction id, if one has already been allocated.
-  #[inline]
-  pub const fn write_xid_opt(&self) -> Option<u32> {
-    self.write_xid
-  }
-
   /// Returns the allocated write transaction id or fails without timestamp fallback.
   #[inline]
   pub fn write_xid(&self) -> Result<u32> {

@@ -145,15 +145,6 @@ pub fn canonical_encode_unified(key: &OwnedDatum, ty: SqlType) -> Vec<u8> {
   out
 }
 
-/// Unified-domain canonical encoding of one borrowed datum.
-pub fn canonical_encode_datum_unified(key: Datum<'_>, ty: SqlType) -> Vec<u8> {
-  let mut out = Vec::with_capacity(16);
-  if encode_into_datum(key, ty, NumericHash::Unified, &mut out).is_none() {
-    out.push(0x00);
-  }
-  out
-}
-
 /// Appends the canonical encoding of one key to a reusable inline buffer.
 pub fn canonical_encode_into(
   key: &OwnedDatum,

@@ -161,7 +161,7 @@ where
     notify,
     stop,
     stat_li,
-    inv,
+    mut inv,
     peer_db,
     is_first,
     stop_auth_on_exit,
@@ -222,6 +222,7 @@ where
   // accepted on one listener has to be wakeable by whichever sibling listener
   // consumes its `SYS_CANCEL_SIGNAL` row. The shared registry also keeps the
   // wire pids of the three allocators disjoint.
+  let mut signal_rx = inv.as_mut().and_then(InvalidationRx::take_signal_rx);
   if let Some(mut inv_rx) = inv {
     let inv_engine = Rc::clone(&engine);
     let inv_stop = stop.clone();
@@ -249,12 +250,14 @@ where
         return Err(Error::PgNet(err));
       }
     };
-    let plain_core = plain_cancel.core;
-    let plain_hook = hook(Rc::clone(&engine)).with_cancel_core(plain_core);
-    let plain_hook = if notify {
-      plain_hook
-    } else {
-      plain_hook.without_notify()
+    let plain_hook = hook(Rc::clone(&engine));
+    let plain_hook = match signal_rx.take() {
+      Some(rx) => plain_hook
+        .with_fanout_notify(rx.notify_rx)
+        .with_fanout_cancel(rx.cancel_rx),
+      None if notify && is_first => plain_hook,
+      None if is_first => plain_hook.without_notify(),
+      None => plain_hook.without_notify().without_cancel(),
     };
     let server = Server::new(
       server_cfg(&cfg, engine.node_id_wire()),
@@ -320,7 +323,6 @@ where
         return Err(Error::PgNet(err));
       }
     };
-    let tls_core = tls_cancel.core;
     let tls_server = Server::new(
       ServerCfg {
         tls_mode: TlsMode::Require,
@@ -329,8 +331,8 @@ where
       auth.clone(),
       Some(tls_cancel),
       hook(Rc::clone(&engine))
-        .with_cancel_core(tls_core)
-        .without_notify(),
+        .without_notify()
+        .without_cancel(),
     )
     .map_err(|err| Error::Server(err.to_string()))?
     .with_cancel_registry(registry.clone())
@@ -458,15 +460,14 @@ where
   local_cfg.tls_mode = TlsMode::Disabled;
   let mut net_cfg = local_cfg.listener_cfg(NetCfg::default());
   net_cfg.cancel = Some(cancel.hub.clone());
-  let cancel_core = cancel.core;
   let listener = Listener::bind_uds(core, path, net_cfg).map_err(Error::PgNet)?;
   // The plain TCP listener of this engine is the primary one, so the local
-  // socket only contributes a cancel listener.
+  // socket disables both duplicate CDC streams.
   let server = Server::new(
     local_cfg,
     auth,
     Some(cancel),
-    hook.with_cancel_core(cancel_core).without_notify(),
+    hook.without_notify().without_cancel(),
   )
   .map_err(|err| Error::Server(err.to_string()))?
   .with_cancel_registry(registry)

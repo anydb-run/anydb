@@ -6,10 +6,13 @@
 //! the existing `resume_index` pipeline. Busy tables, damaged rows and other
 //! index families are skipped instead of blocking the rest of the shard.
 
+use std::collections::hash_map::Entry;
+
 use anydb_base::TimeoutBudget;
 use anydb_catalog::IndexKind;
 use anydb_kv::{GcPd, KvClient};
 use hio_sync::AbortToken;
+use ihash::{HashMap, HashMapExt};
 
 use super::{
   DdlCall, DdlExecutor, IndexBuildReq, NoGinHost, handle_col,
@@ -29,7 +32,8 @@ pub const RECOVERY_MAX_JOBS: usize = 4;
 const RECOVERY_BATCH: u32 = 1_024;
 
 impl<B: KvClient> DdlExecutor<B> {
-  /// Scans every shard once and resumes at most `max_jobs` B-tree index jobs.
+  /// Scans every active job row with a single TSO and range scan per page,
+  /// resuming at most `max_jobs` B-tree index jobs.
   ///
   /// The caller owns the scheduling cadence and the shutdown token. A job whose
   /// table is busy or whose row was claimed elsewhere is skipped, so a busy
@@ -43,60 +47,58 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<usize> {
     let mut started = 0usize;
     let max_jobs = max_jobs.max(1);
-    for shard in 0..self.queue.shard_cnt() {
+    let mut lease_map: HashMap<u16, ShardLease<'_, B>> = HashMap::new();
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
       if started >= max_jobs || abort.is_aborted() {
         break;
       }
-      let mut lease = None;
-      let mut cursor: Option<Vec<u8>> = None;
-      loop {
+      let page = match self
+        .queue
+        .active_all_page(cursor.as_deref(), RECOVERY_PAGE_BYTES, budget)
+        .await
+      {
+        Ok(page) => page,
+        Err(err) => {
+          log::warn!("DDL recovery active scan failed: {err}");
+          break;
+        }
+      };
+      for job in &page.job_li {
         if started >= max_jobs || abort.is_aborted() {
           break;
         }
-        let page = match self
-          .queue
-          .active_page(shard, cursor.as_deref(), RECOVERY_PAGE_BYTES, budget)
-          .await
-        {
-          Ok(page) => page,
-          Err(err) => {
-            log::warn!("DDL recovery page on shard {shard} failed: {err}");
-            break;
-          }
-        };
-        for job in &page.job_li {
-          if started >= max_jobs || abort.is_aborted() {
-            break;
-          }
-          if !recoverable(job) {
-            continue;
-          }
-          if lease.is_none() {
-            lease = self.queue.try_lease(shard, budget).await?;
-            if lease.is_none() {
-              break;
+        if !recoverable(job) {
+          continue;
+        }
+        let shard = self.queue.shard_of(job.org_id);
+        if let Entry::Vacant(entry) = lease_map.entry(shard) {
+          match self.queue.try_lease(shard, budget).await? {
+            Some(held) => {
+              entry.insert(held);
             }
-          }
-          let Some(held) = lease.as_ref() else {
-            break;
-          };
-          match self.recover_one(job, held, pd, abort).await {
-            Ok(true) => started = started.saturating_add(1),
-            Ok(false) => {}
-            Err(Error::LeaseLost) => {}
-            Err(err) => {
-              log::warn!("DDL recovery for job {} failed: {err}", job.job_id);
-            }
+            None => continue,
           }
         }
-        match page.next {
-          Some(next) => cursor = Some(next),
-          None => break,
+        let Some(held) = lease_map.get(&shard) else {
+          continue;
+        };
+        match self.recover_one(job, held, pd, abort).await {
+          Ok(true) => started = started.saturating_add(1),
+          Ok(false) => {}
+          Err(Error::LeaseLost) => {}
+          Err(err) => {
+            log::warn!("DDL recovery for job {} failed: {err}", job.job_id);
+          }
         }
       }
-      if let Some(lease) = lease.as_ref()
-        && let Err(err) = self.queue.release(lease, cleanup_budget()).await
-      {
+      match page.next {
+        Some(next) => cursor = Some(next),
+        None => break,
+      }
+    }
+    for (shard, lease) in lease_map {
+      if let Err(err) = self.queue.release(&lease, cleanup_budget()).await {
         log::warn!("DDL recovery lease release on shard {shard} failed: {err}");
       }
     }

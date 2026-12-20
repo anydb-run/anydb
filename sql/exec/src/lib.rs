@@ -96,14 +96,15 @@ pub use runtime_filter::{
 pub use scan::{
   ChunkRowsExec, IndexLookUpExec, IndexMergeExec, NestedExec, PointGetExec, RowChunkSource,
   SampleMethod, ScanExec, SysScanExec, SysScanHandle, SysScanRegistry, TableRangeLi,
-  TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec, copr_chunk_of, datum_to_i64,
+  TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec, copr_chunk_slice,
+  datum_to_i64,
   encode_pk_col_bytes, encode_pk_handle_for_col_li, encode_pk_handle_ordered, encode_pk_handle_row,
   pk_col_li, pk_handle_of_value, project_row,
 };
 pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{
   HioSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager, SpillRun,
-  SpillRunReader, context_spill, decode_chunk, decode_row_li, encode_row_li, sorted_key,
+  SpillRunReader, context_spill, decode_chunk, encode_chunk_range,
 };
 pub use table_func::{
   TableFuncExec, TableFuncSpec, datum_element_li, datum_element_li_tick, datum_i64, ext_srf_out_ty,

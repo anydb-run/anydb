@@ -1,19 +1,19 @@
 //! Single-buffer row layout encoding against the value-slice encoder.
 
-use anydb_tuple::{Error, RowColumn, RowFieldLen, RowV2, encode_row_layout};
+use anydb_tuple::{Error, RowFieldLen, RowV2, encode_row_layout};
 
-use super::TestResult;
+use super::{TestCol, TestResult, test_aad};
 
 /// Builds the layout call from a column list by concatenating non-null values.
-fn layout(col_li: &[RowColumn<'_>]) -> TestResult<Vec<u8>> {
+fn layout(col_li: &[TestCol<'_>]) -> TestResult<Vec<u8>> {
   let mut payload = Vec::new();
   let mut field_li = Vec::with_capacity(col_li.len());
-  for column in col_li {
-    let len = column.value.map(|value| {
-      payload.extend_from_slice(value);
-      value.len()
+  for &(id, value) in col_li {
+    let len = value.map(|bytes| {
+      payload.extend_from_slice(bytes);
+      bytes.len()
     });
-    field_li.push(RowFieldLen::new(column.id, len));
+    field_li.push(RowFieldLen::new(id, len));
   }
   encode_row_layout(&field_li, &mut payload)?;
   Ok(payload)
@@ -24,12 +24,15 @@ fn layout_encodes_nulls_between_values() -> TestResult {
   let first = [7_u8];
   let second = b"payload";
   let col_li = [
-    RowColumn::new(1, Some(&first)),
-    RowColumn::new(2, None),
-    RowColumn::new(3, Some(second)),
+    (1, Some(first.as_slice())),
+    (2, None),
+    (3, Some(second.as_slice())),
   ];
   let encoded = layout(&col_li)?;
-  assert!(matches!(RowV2::parse(&encoded), Err(Error::RowFlag(0))));
+  assert!(matches!(
+    RowV2::parse(&encoded, test_aad()),
+    Err(Error::RowFlag(0))
+  ));
   let row = RowV2::parse_plain(&encoded)?;
   assert_eq!(row.get(1)?, Some(first.as_slice()));
   assert!(row.is_null(2));
@@ -41,13 +44,16 @@ fn layout_encodes_nulls_between_values() -> TestResult {
 fn layout_selects_the_big_row_width() -> TestResult {
   let value = 1000_i64.to_le_bytes();
   let col_li = [
-    RowColumn::new(1, Some(&value)),
-    RowColumn::new(300, Some(&value)),
-    RowColumn::new(301, None),
+    (1, Some(value.as_slice())),
+    (300, Some(value.as_slice())),
+    (301, None),
   ];
   let encoded = layout(&col_li)?;
   assert_eq!(encoded[1] & 0x01, 1);
-  assert!(matches!(RowV2::parse(&encoded), Err(Error::RowFlag(1))));
+  assert!(matches!(
+    RowV2::parse(&encoded, test_aad()),
+    Err(Error::RowFlag(1))
+  ));
   let row = RowV2::parse_plain(&encoded)?;
   assert_eq!(row.get(300)?, Some(value.as_slice()));
   assert!(row.is_null(301));

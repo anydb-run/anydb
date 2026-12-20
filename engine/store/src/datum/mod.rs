@@ -21,9 +21,9 @@ use core::{
 use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_catalog::ColumnMeta;
 use anydb_tuple::{
-  RowFieldLen, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_comparable_f64, decode_date_wire,
-  decode_v2_i64, decode_v2_u64, encode_date_wire, encode_decimal_value, encode_row_layout,
-  encode_row_layout_xmin, encode_v2_i64, encode_v2_u64, encode_value_f64,
+  RowFieldLen, RowKeyAad, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_comparable_f64,
+  decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire, encode_decimal_value,
+  encode_row_layout, encode_row_layout_xmin, encode_v2_i64, encode_v2_u64, encode_value_f64,
 };
 pub use decode::{
   DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row,
@@ -260,8 +260,11 @@ fn stack_text<'a>(buf: &'a mut [u8], value: &impl fmt::Display) -> StdResult<&'a
 /// Inline column metadata stack capacity for single-buffer row encoding.
 const ENCODE_STACK_CAP: usize = 32;
 
-/// Encodes one row into a single buffer, appending the nine-byte trailer when `xmin` is `Some`.
-fn encode_row_into(value_li: &[(ColId, OwnedDatum)], xmin: Option<u32>) -> Result<Vec<u8>> {
+/// Encodes one row into a single buffer, appending the nine-byte trailer when `trailer` is `Some`.
+fn encode_row_into(
+  value_li: &[(ColId, OwnedDatum)],
+  trailer: Option<(u32, RowKeyAad<'_>)>,
+) -> Result<Vec<u8>> {
   let mut sorted: SmallVec<[(u32, &OwnedDatum); ENCODE_STACK_CAP]> =
     SmallVec::with_capacity(value_li.len());
   sorted.extend(value_li.iter().map(|(col_id, value)| (col_id.get(), value)));
@@ -281,24 +284,28 @@ fn encode_row_into(value_li: &[(ColId, OwnedDatum)], xmin: Option<u32>) -> Resul
     encode_v2_col(value, &mut out)?;
     field_li.push(RowFieldLen::new(id, Some(out.len() - start)));
   }
-  match xmin {
-    Some(xmin) => encode_row_layout_xmin(&field_li, &mut out, xmin)?,
+  match trailer {
+    Some((xmin, aad)) => encode_row_layout_xmin(&field_li, &mut out, xmin, aad)?,
     None => encode_row_layout(&field_li, &mut out)?,
   }
   Ok(out)
 }
 
-/// Encodes one persistent row with `xmin = 0` and the whole-frame CRC32 trailer.
-pub fn encode_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
-  encode_row_xmin(value_li, 0)
+/// Encodes one persistent row with `xmin = 0` and the AAD-bound whole-frame CRC32 trailer.
+pub fn encode_row(value_li: &[(ColId, OwnedDatum)], aad: RowKeyAad<'_>) -> Result<Vec<u8>> {
+  encode_row_xmin(value_li, 0, aad)
 }
 
-/// Encodes one persistent row with the writing transaction id and whole-frame CRC32 trailer.
+/// Encodes one persistent row with the writing transaction id and AAD-bound whole-frame CRC32 trailer.
 ///
 /// The frame always sets `FLAG_CHECKSUM` and ends with the fixed nine-byte
 /// trailer `header(0x0a) | crc32_le(4) | xmin_le(4)`.
-pub fn encode_row_xmin(value_li: &[(ColId, OwnedDatum)], xmin: u32) -> Result<Vec<u8>> {
-  encode_row_into(value_li, Some(xmin))
+pub fn encode_row_xmin(
+  value_li: &[(ColId, OwnedDatum)],
+  xmin: u32,
+  aad: RowKeyAad<'_>,
+) -> Result<Vec<u8>> {
+  encode_row_into(value_li, Some((xmin, aad)))
 }
 
 /// Encodes one plain tail-less row for canonical temporary comparisons.

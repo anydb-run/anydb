@@ -22,7 +22,7 @@ use anydb_exec::{
   IndexLookUpExec, JoinKind, LimitExec, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
   PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec,
   SortedExec, SpillBackend, SpillManager, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec,
-  cmp_datum, cmp_row, copr_chunk_of, datum_text, encode_pk_col_bytes,
+  cmp_datum, cmp_row, copr_chunk_slice, datum_text, encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv::{CoprBatch, CoprValue, DagPlan, decode_select};
@@ -59,7 +59,7 @@ fn decode_rows(
 ) -> Result<Vec<DataRow>, Error> {
   let mut batch = CoprBatch::with_col_cnt(field_li.len());
   decode_select(&mut batch, data, field_li).map_err(Error::from)?;
-  let chunk = copr_chunk_of(&batch, out_ty, default_li, &[])?;
+  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), out_ty, default_li, &[])?;
   Ok(chunk.row_iter().collect())
 }
 

@@ -172,12 +172,14 @@ impl<B: KvClient> TableSampleExec<B> {
             store,
             proj_cache,
           )?;
-          let pair_li = {
+          let (keyspace_id, pair_li) = {
             let mut txn = ctx.race(txn.lock()).await?;
-            ctx
+            let keyspace_id = txn.keyspace_id();
+            let pair_li = ctx
               .race(txn.scan_scoped(target, (&begin, &end), limit, false))
               .await?
-              .map_err(Error::from)?
+              .map_err(Error::from)?;
+            (keyspace_id, pair_li)
           };
           let pair_cnt = pair_li.len();
           let mut last_seen = None;
@@ -190,7 +192,11 @@ impl<B: KvClient> TableSampleExec<B> {
               continue;
             }
             let (mut row, xmin) = store
-              .decode_projected_with_xmin(&raw, eff_proj.as_ref())
+              .decode_projected_with_xmin(
+                &raw,
+                eff_proj.as_ref(),
+                anydb_store::RowKeyAad::new(keyspace_id, &key),
+              )
               .map_err(Error::from)?;
             row_seq = row_seq.saturating_add(1);
             append_sys_col(&mut row, sys_col_li, oid, row_seq, xmin);

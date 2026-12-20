@@ -1,6 +1,5 @@
 //! Parameterized plan cache keys, CLOCK eviction and epoch invalidation.
 
-use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
@@ -123,25 +122,6 @@ fn clock_eviction_prefers_an_unreferenced_entry() {
 }
 
 #[test]
-fn epoch_invalidation_drops_stale_plans() {
-  let mut cache = PlanCache::new(8);
-  let mut stale = key();
-  stale.normalized_sql = "stale".to_owned();
-  let mut fresh = key();
-  fresh.epoch = 8;
-  fresh.normalized_sql = "fresh".to_owned();
-  cache.insert(stale.clone(), plan(1));
-  cache.insert(fresh.clone(), plan(2));
-
-  cache.retain_epoch(8);
-  assert_eq!(cache.len(), 1);
-  assert!(cache.get(&stale).is_none());
-  assert!(cache.get(&fresh).is_some());
-  cache.clear();
-  assert!(cache.is_empty());
-}
-
-#[test]
 fn sql_mode_bits_isolate_cached_plans() {
   let mut plain = key();
   plain.mode_bits = 0;
@@ -156,41 +136,6 @@ fn sql_mode_bits_isolate_cached_plans() {
   // The borrowed probe hits the entry the owned key stored.
   assert!(cache.get_ref(plain.as_ref()).is_some());
   assert!(cache.get_ref(ansi.as_ref()).is_some());
-}
-
-#[test]
-fn borrowed_scope_probe_needs_no_owned_scope() {
-  let mut cache = PlanCache::new(4);
-  let stored = key();
-  cache.insert(stored.clone(), plan(1));
-  let scope = PlanScope::new(
-    EngineKind::Pg,
-    7,
-    OrgId::new(1),
-    DatabaseId::new(2),
-    RoleId::new(3),
-    false,
-  )
-  .with_path("app,public")
-  .with_time_zone("UTC");
-  let param_type_li = [SqlType::Int8];
-  let sql = "select * from t where id = $1";
-
-  let misses = cache.miss_cnt();
-  assert!(
-    cache
-      .probe_with_scope(scope.as_ref(), &param_type_li, sql, &[])
-      .is_some()
-  );
-  assert_eq!(cache.miss_cnt(), misses, "a read-only probe must not count");
-
-  let hits = cache.hit_cnt();
-  assert!(
-    cache
-      .get_with_scope(scope.as_ref(), &param_type_li, sql, &[])
-      .is_some()
-  );
-  assert_eq!(cache.hit_cnt(), hits + 1);
 }
 
 #[test]
@@ -275,35 +220,22 @@ fn full_cache_survives_repeated_miss_eviction() {
       "the newest entries stay reachable"
     );
   }
-
-  cache.retain_epoch(7);
-  assert_eq!(cache.len(), capacity);
-  assert!(cache.get(&key_at(capacity + miss_cnt - 1)).is_some());
-
-  cache.retain_epoch(8);
-  assert!(cache.is_empty());
-  assert!(cache.get(&key_at(capacity + miss_cnt - 1)).is_none());
-  assert_eq!(cache.len(), 0);
 }
 
 #[test]
-fn builder_runs_once_and_shared_handle_reports_hits() {
+fn shared_handle_reports_hits_and_misses() {
   let cache = shared_plan_cache(4);
-  let build_cnt = Cell::new(0);
-  let build = |_: &PlanKey| {
-    build_cnt.set(build_cnt.get() + 1);
-    Some(plan(5))
-  };
-  let first = {
+  let first = plan(5);
+  {
     let mut cache = cache.borrow_mut();
-    cache.get_or_insert(key(), build).expect("first plan")
-  };
+    assert!(cache.get(&key()).is_none());
+    cache.insert(key(), Rc::clone(&first));
+  }
   let second = {
     let mut cache = cache.borrow_mut();
-    cache.get_or_insert(key(), build).expect("cached plan")
+    cache.get(&key()).expect("cached plan")
   };
   assert!(Rc::ptr_eq(&first, &second));
-  assert_eq!(build_cnt.get(), 1);
 
   let cache_ref = cache.borrow();
   assert_eq!(cache_ref.hit_cnt(), 1);
@@ -328,13 +260,13 @@ fn a_table_version_bump_only_invalidates_plans_reading_that_table() {
   cache.insert(second.clone(), plan(2));
 
   // Bumping only `t2` keeps the plan that read `t1` alone.
-  cache.retain_versions(&[(t1, 1), (t2, 6)]);
+  cache.retain_table_versions(first.org_id, first.db_id, &[(t1, 1), (t2, 6)]);
   assert_eq!(cache.len(), 1);
   assert!(cache.get(&first).is_some());
   assert!(cache.get(&second).is_none());
 
   // A bump of the remaining table's own version drops the last plan.
-  cache.retain_versions(&[(t1, 2), (t2, 6)]);
+  cache.retain_table_versions(first.org_id, first.db_id, &[(t1, 2), (t2, 6)]);
   assert!(cache.is_empty());
 }
 

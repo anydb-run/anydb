@@ -152,6 +152,29 @@ pub enum InvalidationKey {
   /// The payload carries no identity: every core only needs to re-check its
   /// blocking waiters, never to invalidate a cached descriptor.
   Advisory,
+  /// One `SYS_STATS` row changed for a physical table.
+  Stats {
+    /// Owning org.
+    org_id: OrgId,
+    /// Owning database.
+    db_id: DatabaseId,
+    /// Physical table identifier encoded in `SYS_STATS`.
+    phys_table_id: i64,
+  },
+  /// One table-lock guard or holder row changed inside `SYS_ADVISORY_LOCK`.
+  TableLock {
+    /// Owning org.
+    org_id: OrgId,
+    /// Owning database.
+    db_id: DatabaseId,
+    /// Logical table identifier.
+    table_id: u64,
+    /// Exact active mode mask from the guard row, or `None` when a holder row
+    /// changed without a decoded guard value (forces TiKV verification).
+    guard_mask: Option<u16>,
+  },
+  /// One `SYS_NODE_LEASE` row changed; wakes cross-core DDL convergence barriers.
+  NodeLease,
 }
 
 impl InvalidationKey {
@@ -174,12 +197,15 @@ impl InvalidationKey {
       | Self::DatabaseDropped { org_id, db_id }
       | Self::Schema { org_id, db_id, .. }
       | Self::AutoId { org_id, db_id, .. }
-      | Self::Partition { org_id, db_id, .. } => Some((org_id, db_id)),
+      | Self::Partition { org_id, db_id, .. }
+      | Self::Stats { org_id, db_id, .. }
+      | Self::TableLock { org_id, db_id, .. } => Some((org_id, db_id)),
       Self::All
       | Self::Org { .. }
       | Self::OrgRevoked { .. }
       | Self::OrgName { .. }
-      | Self::Advisory => None,
+      | Self::Advisory
+      | Self::NodeLease => None,
     }
   }
 
@@ -206,6 +232,17 @@ impl InvalidationKey {
         object_id,
         sub_id,
         watermark: None,
+      },
+      Self::TableLock {
+        org_id,
+        db_id,
+        table_id,
+        ..
+      } => Self::TableLock {
+        org_id,
+        db_id,
+        table_id,
+        guard_mask: None,
       },
       other => other,
     }

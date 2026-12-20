@@ -3,15 +3,20 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{
-  RowDecodeCtx, decode_row, decode_row_projected, encode_row, encode_row_xmin, parse_prepared_row,
+  RowDecodeCtx, RowKeyAad, decode_row, decode_row_projected, encode_row, encode_row_xmin,
+  parse_prepared_row,
 };
 use anydb_tuple::RowV2;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn test_aad() -> RowKeyAad<'static> {
+  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+}
 
 fn table_meta() -> TableMeta {
   let mut first = ColumnMeta::new(ColId::new(1), "id", SqlType::Int8);
@@ -72,21 +77,23 @@ fn swap_ids(row: &mut [u8], left: usize, right: usize, width: usize) {
 #[test]
 fn r8k9_swapped_ids_error_instead_of_backfilling_defaults() -> TestResult {
   let meta = table_meta();
-  let raw = encode_row(&row_a())?;
+  let aad = test_aad();
+  let raw = encode_row(&row_a(), aad)?;
   // Small row: header(6) | id 1 | id 2 | offsets | values.
   let mut corrupt = raw.clone();
   swap_ids(&mut corrupt, 6, 7, 1);
 
   let ctx = decode_ctx(&meta);
-  assert!(decode_row(&corrupt, &[ColId::new(1)], &meta).is_err());
-  assert!(decode_row_projected(&corrupt, &[ColId::new(1)], ctx).is_err());
-  assert!(parse_prepared_row(&corrupt, ctx).is_err());
+  assert!(decode_row(&corrupt, &[ColId::new(1)], &meta, aad).is_err());
+  assert!(decode_row_projected(&corrupt, &[ColId::new(1)], ctx, aad).is_err());
+  assert!(parse_prepared_row(&corrupt, ctx, aad).is_err());
   Ok(())
 }
 
 #[test]
 fn r8k9_big_checked_xmin_row_rejects_swapped_ids() -> TestResult {
   let mut meta = table_meta();
+  let aad = test_aad();
   meta
     .column_li
     .push(ColumnMeta::new(ColId::new(300), "big", SqlType::Int8));
@@ -94,45 +101,46 @@ fn r8k9_big_checked_xmin_row_rejects_swapped_ids() -> TestResult {
     (ColId::new(1), OwnedDatum::Int8(1)),
     (ColId::new(300), OwnedDatum::Int8(300)),
   ];
-  let raw = encode_row_xmin(&value_li, 0x1234_5678)?;
+  let raw = encode_row_xmin(&value_li, 0x1234_5678, aad)?;
   // Big row: header(6) | id 1(4) | id 300(4) | offsets | values | trailer(9).
   assert_eq!(raw[1] & 0x01, 0x01);
   assert_eq!(raw[1] & 0x02, 0x02);
   let projection = [ColId::new(1), ColId::new(300)];
   let ctx = decode_ctx(&meta);
-  assert_eq!(decode_row(&raw, &projection, &meta)?, value_li);
-  assert_eq!(RowV2::parse(&raw)?.extra(), 0x1234_5678);
+  assert_eq!(decode_row(&raw, &projection, &meta, aad)?, value_li);
+  assert_eq!(RowV2::parse(&raw, aad)?.extra(), 0x1234_5678);
 
   let mut corrupt = raw;
   swap_ids(&mut corrupt, 6, 10, 4);
-  assert!(decode_row(&corrupt, &projection, &meta).is_err());
-  assert!(decode_row_projected(&corrupt, &projection, ctx).is_err());
-  assert!(RowV2::parse(&corrupt).is_err());
+  assert!(decode_row(&corrupt, &projection, &meta, aad).is_err());
+  assert!(decode_row_projected(&corrupt, &projection, ctx, aad).is_err());
+  assert!(RowV2::parse(&corrupt, aad).is_err());
   Ok(())
 }
 
 #[test]
 fn r8k9_point_projection_and_backfill_agree_on_valid_rows() -> TestResult {
   let meta = table_meta();
+  let aad = test_aad();
   let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
   let ctx = decode_ctx(&meta);
 
   // Historical row missing column 3: only the absent column is backfilled.
-  let old_raw = encode_row(&row_a())?;
+  let old_raw = encode_row(&row_a(), aad)?;
   let expected = vec![
     (ColId::new(1), OwnedDatum::Int8(1)),
     (ColId::new(2), OwnedDatum::Text("alpha".into())),
     (ColId::new(3), OwnedDatum::Int4(42)),
   ];
-  assert_eq!(decode_row(&old_raw, &projection, &meta)?, expected);
+  assert_eq!(decode_row(&old_raw, &projection, &meta, aad)?, expected);
   assert_eq!(
-    decode_row_projected(&old_raw, &projection, ctx)?,
+    decode_row_projected(&old_raw, &projection, ctx, aad)?,
     expected
       .iter()
       .map(|(_, value)| value.clone())
       .collect::<Vec<_>>()
   );
-  let prepared = parse_prepared_row(&old_raw, ctx)?;
+  let prepared = parse_prepared_row(&old_raw, ctx, aad)?;
   assert_eq!(prepared.decode_col(ColId::new(1))?, OwnedDatum::Int8(1));
   assert_eq!(
     prepared.decode_col(ColId::new(2))?,
@@ -146,15 +154,15 @@ fn r8k9_point_projection_and_backfill_agree_on_valid_rows() -> TestResult {
     (ColId::new(2), OwnedDatum::Text("".into())),
     (ColId::new(3), OwnedDatum::Null),
   ];
-  let raw = encode_row_xmin(&value_li, 99)?;
+  let raw = encode_row_xmin(&value_li, 99, aad)?;
   assert_eq!(
-    decode_row_projected(&raw, &projection, ctx)?,
+    decode_row_projected(&raw, &projection, ctx, aad)?,
     value_li
       .iter()
       .map(|(_, value)| value.clone())
       .collect::<Vec<_>>()
   );
-  let prepared = parse_prepared_row(&raw, ctx)?;
+  let prepared = parse_prepared_row(&raw, ctx, aad)?;
   assert_eq!(prepared.xmin(), 99);
   assert_eq!(
     prepared.decode_col(ColId::new(2))?,

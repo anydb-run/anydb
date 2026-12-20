@@ -3,7 +3,7 @@
 use std::{error, mem::size_of};
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_exec::{DataChunk, copr_chunk_of};
+use anydb_exec::{DataChunk, copr_chunk_slice};
 use anydb_kv::{CoprBatch, CoprValue};
 use uuid::Uuid;
 
@@ -417,7 +417,14 @@ fn copr_projection_writes_compact_lane() -> TestResult {
     CoprValue::Text("yo".into()),
   ];
   batch.handle_off = vec![0, 0, 0];
-  let chunk = copr_chunk_of(&batch, &[SqlType::Int8, SqlType::Text], &[], &[])?;
+  let chunk = copr_chunk_slice(
+    &batch,
+    0,
+    batch.row_cnt(),
+    &[SqlType::Int8, SqlType::Text],
+    &[],
+    &[],
+  )?;
   assert_eq!(chunk.row_len(), 2);
   assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Int8(7)));
   assert_eq!(chunk.owned(0, 1), Some(OwnedDatum::Text("hi".into())));
@@ -437,7 +444,7 @@ fn copr_numeric_scale_hint_restores_declared_scale() -> TestResult {
     CoprValue::Decimal("0".parse()?),
   ];
   batch.handle_off = vec![0, 0, 0];
-  let chunk = copr_chunk_of(&batch, &[SqlType::Numeric], &[], &[Some(2)])?;
+  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[SqlType::Numeric], &[], &[Some(2)])?;
   match chunk.owned(0, 0) {
     Some(OwnedDatum::Numeric(value)) => assert_eq!(value.to_string(), "17.00"),
     _ => return Err("expected a scaled numeric value".into()),
@@ -447,7 +454,7 @@ fn copr_numeric_scale_hint_restores_declared_scale() -> TestResult {
     _ => return Err("expected a scaled zero".into()),
   }
 
-  let unscaled = copr_chunk_of(&batch, &[SqlType::Numeric], &[], &[None])?;
+  let unscaled = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[SqlType::Numeric], &[], &[None])?;
   match unscaled.owned(0, 0) {
     Some(OwnedDatum::Numeric(value)) => assert_eq!(value.to_string(), "17"),
     _ => return Err("expected an unscaled numeric value".into()),

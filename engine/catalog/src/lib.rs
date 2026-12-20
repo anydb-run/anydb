@@ -62,7 +62,8 @@ pub use key::{
   oid_db_prefix, oid_key, oid_value, parse_autoid_key, parse_cancel_signal_key, parse_db_key,
   parse_db_name_key, parse_meta_name_key, parse_meta_object_key, parse_obj_key, parse_oid_db_key,
   parse_repl_slot_key, parse_repl_snapshot_key, parse_schema_key, parse_schema_ver_key,
-  parse_table_lock_holder_key, policy_key, policy_prefix, pub_key, pub_prefix, repl_slot_key,
+  parse_table_lock_guard_key, parse_table_lock_holder_key, policy_key, policy_prefix, pub_key,
+  pub_prefix, repl_slot_key,
   repl_slot_prefix, repl_snapshot_key, repl_snapshot_prefix,
   schema_db_prefix, schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_key,
   schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, seq_key, seq_prefix,
@@ -91,6 +92,7 @@ pub use table_lock::{
   TABLE_LOCK_HOLDER_LEN, TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope,
   table_lock_mode_conflict,
 };
+pub use catalog::decode_table_lock_guard_mask;
 pub use txn::{commit_mutation_li, commit_mutation_li_at, is_cas_conflict};
 pub use txid::{
   FIRST_NORMAL_TXID, TXID_BATCH_SIZE, TXID_WATERMARK_LEN, TxIdAllocator, TxIdWatermark,

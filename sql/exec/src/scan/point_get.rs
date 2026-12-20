@@ -1,4 +1,4 @@
-use anydb_store::ReadShape;
+use anydb_store::{ReadShape, RowKeyAad};
 
 impl<B: KvClient> PointGetExec<B> {
   /// Creates a point lookup.
@@ -119,18 +119,21 @@ impl<B: KvClient> PointGetExec<B> {
       // Locking and reading share one round trip at every isolation level:
       // `SKIP LOCKED` yields `None` for a held key and the serializable read
       // set only keeps the keys actually acquired.
+      let keyspace_id = txn.keyspace_id();
       let raw_li = ctx
         .race(txn.batch_get_for_update(&key_li, strength, policy))
         .await?
         .map_err(Error::from)?;
-      for (idx, raw) in raw_li.into_iter().enumerate() {
+      for (idx, (key, raw)) in key_li.iter().zip(raw_li).enumerate() {
         let Some(raw) = raw else {
           continue;
         };
+        let aad = RowKeyAad::new(keyspace_id, key);
         // `ctid` is one-based on both the locked and unlocked paths.
         if let Some(row) = decode_and_filter_row(
           &decode_spec,
           &raw,
+          aad,
           u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
           ctx,
         )? {
@@ -159,17 +162,22 @@ impl<B: KvClient> PointGetExec<B> {
         .iter()
         .map(|handle| self.store.row_key(handle))
         .collect();
+      let keyspace_id = txn.keyspace_id();
       let raw_li = ctx
         .race(txn.batch_get(&key_li))
         .await?
         .map_err(Error::from)?;
       let mut row_li = Vec::with_capacity(raw_li.len());
-      for raw in raw_li {
+      for (key, raw) in key_li.iter().zip(raw_li) {
         row_li.push(match raw {
           Some(raw) => Some(
             self
               .store
-              .decode_projected_with_xmin(&raw, &self.projection)
+              .decode_projected_with_xmin(
+                &raw,
+                &self.projection,
+                RowKeyAad::new(keyspace_id, key),
+              )
               .map_err(Error::from)?,
           ),
           None => None,

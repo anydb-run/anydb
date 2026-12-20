@@ -1,11 +1,11 @@
 //! r11k9 old-row checksum verification before index maintenance.
 use std::error;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
+use anydb_base::{ColId, IndexId, KeyspaceId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_index::{Handle, Row};
 use anydb_kv_mock::MockCluster;
-use anydb_store::{Error, SqlTxnCfg, TableStore, decode_row, encode_row_xmin};
+use anydb_store::{Error, RowKeyAad, SqlTxnCfg, TableStore, decode_row, encode_row_xmin};
 use anydb_tuple::{Error as TupleError, RowV2};
 use hio::MockRuntime;
 
@@ -32,16 +32,26 @@ fn indexed_meta() -> anydb_catalog::TableMeta {
   meta
 }
 
-fn payload_offset(raw: &[u8], col_id: ColId) -> Result<usize, Box<dyn error::Error>> {
-  let row = RowV2::parse(raw)?;
+fn payload_offset(
+  raw: &[u8],
+  col_id: ColId,
+  aad: RowKeyAad<'_>,
+) -> Result<usize, Box<dyn error::Error>> {
+  let row = RowV2::parse(raw, aad)?;
   let payload = row
     .get(i64::from(col_id.get()))?
     .ok_or("missing row payload for column")?;
   Ok(payload.as_ptr() as usize - raw.as_ptr() as usize)
 }
 
-fn flipped(raw: &[u8], col_id: ColId, old: u8, new: u8) -> Result<Vec<u8>, Box<dyn error::Error>> {
-  let offset = payload_offset(raw, col_id)?;
+fn flipped(
+  raw: &[u8],
+  col_id: ColId,
+  old: u8,
+  new: u8,
+  aad: RowKeyAad<'_>,
+) -> Result<Vec<u8>, Box<dyn error::Error>> {
+  let offset = payload_offset(raw, col_id, aad)?;
   let mut out = raw.to_vec();
   if out[offset] != old {
     return Err("unexpected payload byte".into());
@@ -65,10 +75,9 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
     writer.commit().await?;
 
     let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
-    let old_raw = reader
-      .get(&store.row_key(&handle))
-      .await?
-      .ok_or("missing inserted row")?;
+    let key = store.row_key(&handle);
+    let aad = RowKeyAad::new(reader.keyspace_id(), &key);
+    let old_raw = reader.get(&key).await?.ok_or("missing inserted row")?;
     let spec = store.prepare_backfill(&index)?;
     let old_entry = spec
       .entry(&Row::from_field_li(int_row(1, 2)), &handle)?
@@ -78,26 +87,26 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
       .ok_or("missing new index entry")?;
 
     // Corrupt v from 2 to 3 while leaving the trailer and index intact.
-    let corrupt = flipped(&old_raw, ColId::new(2), 2, 3)?;
+    let corrupt = flipped(&old_raw, ColId::new(2), 2, 3, aad)?;
     let projection = [ColId::new(1), ColId::new(2)];
-    let err = decode_row(&corrupt, &projection, store.meta())
+    let err = decode_row(&corrupt, &projection, store.meta(), aad)
       .err()
       .ok_or("direct decode must reject the corrupt payload")?;
     assert!(matches!(
       err,
       Error::Tuple(TupleError::ChecksumMismatch { .. })
     ));
-    assert!(store.prepare_row(&corrupt).is_err());
-    assert!(store.decode(&corrupt, &projection).is_err());
-    assert!(store.decode_projected(&corrupt, &projection).is_err());
-    assert!(store.decode_with_xmin(&corrupt, &projection).is_err());
-    assert!(store.decode_projected_with_xmin(&corrupt, &projection).is_err());
-    // A sparse projection that never selects v still authenticates the row.
+    assert!(store.prepare_row(&corrupt, aad).is_err());
+    assert!(store.decode(&corrupt, &projection, aad).is_err());
+    assert!(store.decode_projected(&corrupt, &projection, aad).is_err());
+    assert!(store.decode_with_xmin(&corrupt, &projection, aad).is_err());
     assert!(
       store
-        .decode_sparse(&corrupt, &projection, &[0])
+        .decode_projected_with_xmin(&corrupt, &projection, aad)
         .is_err()
     );
+    // A sparse projection that never selects v still authenticates the row.
+    assert!(store.decode_sparse(&corrupt, &projection, &[0], aad).is_err());
 
     let mut updater = begin(&cluster, SqlTxnCfg::new()).await?;
     let err = store
@@ -164,6 +173,8 @@ fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult 
   meta.column_li.push(dropped);
   meta.column_li.push(ColumnMeta::new(ColId::new(4), "note", SqlType::Text));
   let store = TableStore::new(meta.clone(), ColId::new(1))?;
+  let key = store.row_key(&Handle::Int(1));
+  let aad = RowKeyAad::new(KeyspaceId::default(), &key);
   assert_eq!(
     store.full_projection(),
     vec![ColId::new(1), ColId::new(2), ColId::new(4)]
@@ -177,9 +188,10 @@ fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult 
       (ColId::new(4), OwnedDatum::Null),
     ],
     7,
+    aad,
   )?;
   let live_projection = [ColId::new(1), ColId::new(2), ColId::new(4)];
-  let (dense, xmin) = store.decode_projected_with_xmin(&raw, &live_projection)?;
+  let (dense, xmin) = store.decode_projected_with_xmin(&raw, &live_projection, aad)?;
   assert_eq!(xmin, 7);
   assert_eq!(
     dense,
@@ -189,30 +201,30 @@ fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult 
       OwnedDatum::Null
     ]
   );
-  let sparse = store.decode_sparse(&raw, &live_projection, &[0])?;
+  let sparse = store.decode_sparse(&raw, &live_projection, &[0], aad)?;
   assert_eq!(sparse[0], OwnedDatum::Int8(1));
   assert_eq!(sparse[1], OwnedDatum::Null);
   assert_eq!(sparse[2], OwnedDatum::Null);
 
   // Corruption in a dropped column is still inside checksum coverage.
-  let dropped_corrupt = flipped(&raw, ColId::new(3), 5, 6)?;
+  let dropped_corrupt = flipped(&raw, ColId::new(3), 5, 6, aad)?;
   assert!(matches!(
-    store.decode(&dropped_corrupt, &[ColId::new(1)]),
+    store.decode(&dropped_corrupt, &[ColId::new(1)], aad),
     Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
   ));
 
   // Sparse projection and empty projection also authenticate the full row.
-  let value_corrupt = flipped(&raw, ColId::new(2), 2, 3)?;
+  let value_corrupt = flipped(&raw, ColId::new(2), 2, 3, aad)?;
   assert!(matches!(
-    store.decode_sparse(&value_corrupt, &live_projection, &[0]),
+    store.decode_sparse(&value_corrupt, &live_projection, &[0], aad),
     Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
   ));
   assert!(matches!(
-    store.decode_projected(&value_corrupt, &[]),
+    store.decode_projected(&value_corrupt, &[], aad),
     Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
   ));
   assert!(matches!(
-    decode_row(&value_corrupt, &[ColId::new(1)], &meta),
+    decode_row(&value_corrupt, &[ColId::new(1)], &meta, aad),
     Err(Error::Tuple(TupleError::ChecksumMismatch { .. }))
   ));
   Ok(())

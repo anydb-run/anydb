@@ -452,9 +452,10 @@ pub(crate) fn fresh_from_raw(
   store: &TableStore,
   raw: Vec<u8>,
   projection: &[ColId],
+  aad: anydb_store::RowKeyAad<'_>,
 ) -> Result<FreshRow> {
   let (value_li, xmin) = store
-    .decode_with_xmin(&raw, projection)
+    .decode_with_xmin(&raw, projection, aad)
     .map_err(Error::from)?;
   let row = project_row(&value_li, projection);
   Ok(FreshRow {
@@ -479,6 +480,7 @@ pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<Option<FreshRow>> {
   let key = store.row_key(handle);
+  let keyspace_id = txn.keyspace_id();
   let raw = if txn.can_pipeline() {
     ctx.race(txn.get(&key)).await?
   } else {
@@ -489,5 +491,6 @@ pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   let Some(raw) = raw.map_err(Error::from)? else {
     return Ok(None);
   };
-  fresh_from_raw(store, raw, projection).map(Some)
+  let aad = anydb_store::RowKeyAad::new(keyspace_id, &key);
+  fresh_from_raw(store, raw, projection, aad).map(Some)
 }

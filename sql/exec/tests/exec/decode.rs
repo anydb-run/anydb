@@ -127,7 +127,7 @@ fn single_chunk_of(value: CoprValue, ty: SqlType) -> Result<OwnedDatum, Error> {
   let mut batch = CoprBatch::with_col_cnt(1);
   batch.value_li = vec![value];
   batch.handle_off = vec![0, 0];
-  let chunk = copr_chunk_of(&batch, &[ty], &[], &[])?;
+  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[ty], &[], &[])?;
   chunk
     .owned(0, 0)
     .ok_or(Error::Invalid("missing decoded cell"))

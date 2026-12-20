@@ -6,7 +6,7 @@ use anydb_base::{
   ColId, JsonbDoc, OwnedDatum, SqlArray, SqlInterval, SqlType, apply_numeric_scale,
 };
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_tuple::{RowCell, RowV2, decode_bool_i64, decode_decimal};
+use anydb_tuple::{RowCell, RowKeyAad, RowV2, decode_bool_i64, decode_decimal};
 use hipstr::{LocalHipByt, LocalHipStr};
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -184,6 +184,12 @@ pub struct PreparedRow<'a> {
 }
 
 impl<'a> PreparedRow<'a> {
+  /// Exact byte length of the validated persistent row frame.
+  #[inline]
+  pub const fn byte_len(&self) -> usize {
+    self.row.byte_len()
+  }
+
   /// Writing transaction id stored in the persistent row trailer.
   #[inline]
   pub const fn xmin(&self) -> u32 {
@@ -283,12 +289,16 @@ impl<'a> PreparedRow<'a> {
   }
 }
 
-/// Parses a persistent row and verifies its structure and whole-frame CRC32.
+/// Parses a persistent row and verifies its structure and AAD-bound whole-frame CRC32.
 ///
 /// Verification is part of the first parse, so every later projection or
 /// maintenance pass reuses a row that has already been authenticated.
-pub fn parse_prepared_row<'a>(raw: &'a [u8], ctx: RowDecodeCtx<'a>) -> Result<PreparedRow<'a>> {
-  let row = RowV2::parse(raw)?;
+pub fn parse_prepared_row<'a>(
+  raw: &'a [u8],
+  ctx: RowDecodeCtx<'a>,
+  aad: RowKeyAad<'_>,
+) -> Result<PreparedRow<'a>> {
+  let row = RowV2::parse(raw, aad)?;
   Ok(PreparedRow {
     row,
     meta: ctx.meta,
@@ -296,18 +306,19 @@ pub fn parse_prepared_row<'a>(raw: &'a [u8], ctx: RowDecodeCtx<'a>) -> Result<Pr
   })
 }
 
-/// Decodes a persistent row, verifying its whole-frame CRC32 and filling absent
-/// columns from their catalog default.
+/// Decodes a persistent row, verifying its AAD-bound whole-frame CRC32 and
+/// filling absent columns from their catalog default.
 pub fn decode_row(
   raw: &[u8],
   projection: &[ColId],
   meta: &TableMeta,
+  aad: RowKeyAad<'_>,
 ) -> Result<Vec<(ColId, OwnedDatum)>> {
   let ctx = RowDecodeCtx {
     meta,
     col_slot_by_id: &[],
   };
-  decode_row_with_lookup(raw, projection, ctx)
+  decode_row_with_lookup(raw, projection, ctx, aad)
 }
 
 /// Decodes a plain tail-less canonical row produced by `encode_canonical_row`.
@@ -332,8 +343,9 @@ pub fn decode_row_with_lookup(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
+  aad: RowKeyAad<'_>,
 ) -> Result<Vec<(ColId, OwnedDatum)>> {
-  let prepared = parse_prepared_row(raw, ctx)?;
+  let prepared = parse_prepared_row(raw, ctx, aad)?;
   prepared.decode_row_li(projection)
 }
 
@@ -348,8 +360,9 @@ pub fn decode_row_with_xmin(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
+  aad: RowKeyAad<'_>,
 ) -> Result<DecodedRowXmin> {
-  let prepared = parse_prepared_row(raw, ctx)?;
+  let prepared = parse_prepared_row(raw, ctx, aad)?;
   let row_li = prepared.decode_row_li(projection)?;
   Ok((row_li, prepared.xmin()))
 }
@@ -360,8 +373,9 @@ pub fn decode_row_projected_with_xmin(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
+  aad: RowKeyAad<'_>,
 ) -> Result<DecodedValueXmin> {
-  let prepared = parse_prepared_row(raw, ctx)?;
+  let prepared = parse_prepared_row(raw, ctx, aad)?;
   Ok((decode_projection(&prepared, projection)?, prepared.xmin()))
 }
 
@@ -372,8 +386,9 @@ pub fn decode_row_projected(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
+  aad: RowKeyAad<'_>,
 ) -> Result<Vec<OwnedDatum>> {
-  let prepared = parse_prepared_row(raw, ctx)?;
+  let prepared = parse_prepared_row(raw, ctx, aad)?;
   decode_projection(&prepared, projection)
 }
 
@@ -383,9 +398,10 @@ pub fn decode_row_sparse(
   projection: &[ColId],
   decode_slot_li: &[usize],
   ctx: RowDecodeCtx<'_>,
+  aad: RowKeyAad<'_>,
 ) -> Result<Vec<OwnedDatum>> {
   let mut out = vec![OwnedDatum::Null; projection.len()];
-  let prepared = parse_prepared_row(raw, ctx)?;
+  let prepared = parse_prepared_row(raw, ctx, aad)?;
   prepared.decode_slot_li(projection, decode_slot_li, &mut out)?;
   Ok(out)
 }

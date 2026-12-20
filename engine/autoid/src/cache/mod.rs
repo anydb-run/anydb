@@ -453,18 +453,37 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_key(key)
   }
 
+  /// Returns the last reserved inclusive upper bound of a resident key.
+  pub(crate) fn cached_end(&self, key: AutoIdKey) -> Option<i64> {
+    self.state.borrow().slot_of(key).map(|slot| slot.end)
+  }
+
   /// Drops every resident window of one org and returns the drop count.
   pub fn invalidate_org(&self, org_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.fence_where(|key| key.org_id == org_id);
-    state.evict_where(|slot| slot.key.org_id == org_id)
+    let key_li = state.org_key_li(org_id);
+    let mut dropped = 0;
+    for key in key_li {
+      state.fence_in_flight(key);
+      if state.evict_key(key) {
+        dropped += 1;
+      }
+    }
+    dropped
   }
 
   /// Drops every resident window of one `(org, database)` pair.
   pub fn invalidate_db(&self, org_id: u64, db_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.fence_where(|key| key.org_id == org_id && key.db_id == db_id);
-    state.evict_where(|slot| slot.key.org_id == org_id && slot.key.db_id == db_id)
+    let key_li = state.db_key_li(org_id, db_id);
+    let mut dropped = 0;
+    for key in key_li {
+      state.fence_in_flight(key);
+      if state.evict_key(key) {
+        dropped += 1;
+      }
+    }
+    dropped
   }
 
   /// Drops every resident user-column window of one logical table.

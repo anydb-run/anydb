@@ -23,7 +23,7 @@ mod xid;
 
 use std::{collections::BTreeMap, mem::take, rc::Rc, time::Instant};
 
-use anydb_base::{LeaseOwnerId, TableId, TimeoutBudget, TimeoutKind, cold_stack};
+use anydb_base::{KeyspaceId, LeaseOwnerId, TableId, TimeoutBudget, TimeoutKind, cold_stack};
 use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
 use anydb_kv::{CommitCheckErr, KvClient, KvError, ReadMode, TiKvClient, TiKvTxn, TxnCfg};
 use anydb_tuple::KeyBuf;
@@ -151,6 +151,12 @@ impl<B: KvClient> SqlTxn<B> {
   #[inline]
   pub const fn depth(&self) -> u16 {
     self.depth
+  }
+
+  /// API v2 keyspace identifier backing this transaction.
+  #[inline]
+  pub fn keyspace_id(&self) -> KeyspaceId {
+    self.backend.keyspace().id()
   }
 
   /// Transaction start timestamp.

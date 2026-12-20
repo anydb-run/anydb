@@ -340,7 +340,33 @@ impl<B: KvClient> DdlQueue<B> {
     max_bytes: usize,
     budget: TimeoutBudget,
   ) -> Result<ActiveJobPage> {
-    let range = active_range(shard);
+    self
+      .scan_active_page(active_range(shard), after, max_bytes, budget)
+      .await
+  }
+
+  /// Reads one bounded page of active jobs across every shard using a single
+  /// TSO and a single `record_prefix(ACTIVE_TAG)` range scan.
+  pub async fn active_all_page(
+    &self,
+    after: Option<&[u8]>,
+    max_bytes: usize,
+    budget: TimeoutBudget,
+  ) -> Result<ActiveJobPage> {
+    let range = prefix_range(record_prefix(ACTIVE_TAG));
+    self
+      .scan_active_page(range, after, max_bytes, budget)
+      .await
+  }
+
+  /// Shared bounded scanner for active DDL job pages.
+  async fn scan_active_page(
+    &self,
+    range: KeyRange,
+    after: Option<&[u8]>,
+    max_bytes: usize,
+    budget: TimeoutBudget,
+  ) -> Result<ActiveJobPage> {
     let end = range.end.as_key().map(<[u8]>::to_vec).unwrap_or_default();
     let begin = after
       .map(<[u8]>::to_vec)

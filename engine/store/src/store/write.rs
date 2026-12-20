@@ -12,6 +12,7 @@ use anydb_index::{
 };
 use anydb_kv::{KvClient, KvError};
 use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_tuple::RowKeyAad;
 use ihash::HashSet;
 use smallvec::SmallVec;
 
@@ -47,8 +48,9 @@ impl TableStore {
     self.check_writable()?;
     let xmin = txn.write_xid()?;
     let row = self.build_row(value_li);
-    let raw = encode_row_xmin(row.field_li(), xmin)?;
     let row_key = self.row_key(handle);
+    let aad = RowKeyAad::new(txn.keyspace_id(), &row_key);
+    let raw = encode_row_xmin(row.field_li(), xmin, aad)?;
     let row_assertion = strict_insert_assertion(txn, &row_key)?;
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
@@ -60,7 +62,7 @@ impl TableStore {
       let Some(mutation) = Maintainer::with_state(spec, state).on_insert(&row, handle)? else {
         continue;
       };
-      index_byte_total = index_byte_total.saturating_add(mutation_byte_size(&mutation));
+      index_byte_total = checked_byte_add(index_byte_total, mutation_byte_size(&mutation)?)?;
       let assertion = match strict_unique_assertion(spec, mutation.value.as_deref())? {
         Some(_) => strict_insert_assertion(txn, &mutation.key)?,
         None => None,
@@ -68,6 +70,7 @@ impl TableStore {
       assertion_li.push(assertion);
       mutation_li.push(mutation);
     }
+    let byte = checked_byte_add(len_u64(raw.len())?, index_byte_total)?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &row_key);
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &mutation.key);
@@ -79,7 +82,6 @@ impl TableStore {
     for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
-    let byte = len_u64(raw.len()).saturating_add(index_byte_total);
     txn.record_usage(UsageDelta {
       object_li: vec![UsageObject {
         key: row_key,
@@ -97,8 +99,9 @@ impl TableStore {
 
   /// Deletes one row using an optional pre-locked raw payload, avoiding a stale snapshot read.
   ///
-  /// Maintained indexes decode their full `maintain_projection` so covering
-  /// `INCLUDE` payload bytes are deducted accurately from database-level usage.
+  /// The persistent old frame is validated once at the boundary against its
+  /// canonical row identity before any mutation or usage accounting runs.
+  /// Unindexed deletes validate the frame without materializing columns.
   pub async fn delete_with_old<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
@@ -107,6 +110,7 @@ impl TableStore {
   ) -> Result<bool> {
     self.check_writable()?;
     let key = self.row_key(handle);
+    let keyspace_id = txn.keyspace_id();
     let fetched;
     let raw = match old_raw_opt {
       Some(raw) => raw,
@@ -118,10 +122,13 @@ impl TableStore {
         &fetched
       }
     };
+    let aad = RowKeyAad::new(keyspace_id, &key);
+    let prepared_old = self.prepare_row(raw, aad)?;
+    let old_raw_len = len_u64(prepared_old.byte_len())?;
     let mut index_byte_total = 0_u64;
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     if !self.maintain_pos_li.is_empty() {
-      let row = Row::from_field_li(self.decode(raw, &self.maintain_projection)?);
+      let row = Row::from_field_li(prepared_old.decode_row_li(&self.maintain_projection)?);
       for &pos in &self.maintain_pos_li {
         let Some((spec, state)) = self.maintain_spec(pos) else {
           continue;
@@ -130,13 +137,13 @@ impl TableStore {
           continue;
         }
         if let Some(entry) = spec.entry(&row, handle)? {
-          index_byte_total = index_byte_total.saturating_add(
-            len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len())),
-          );
+          let entry_byte = checked_byte_add(len_u64(entry.key.len())?, len_u64(entry.value.len())?)?;
+          index_byte_total = checked_byte_add(index_byte_total, entry_byte)?;
           mutation_li.push(KvMutation::delete(entry.key));
         }
       }
     }
+    let before_byte = checked_byte_add(old_raw_len, index_byte_total)?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &mutation.key);
@@ -145,7 +152,6 @@ impl TableStore {
       apply_mutation(txn, mutation)?;
     }
     txn.delete(&key)?;
-    let before_byte = len_u64(raw.len()).saturating_add(index_byte_total);
     txn.record_usage(UsageDelta {
       object_li: vec![UsageObject {
         key,
@@ -170,6 +176,11 @@ impl TableStore {
   }
 
   /// Replaces one row using an optional pre-locked old payload, avoiding a stale snapshot read.
+  ///
+  /// The persistent old frame is validated once at the boundary against its
+  /// canonical row identity before allocating a write xid, computing usage
+  /// deltas, or writing to the transaction. Unindexed updates validate the
+  /// frame without materializing columns.
   pub async fn update_with_old<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
@@ -179,6 +190,7 @@ impl TableStore {
   ) -> Result<bool> {
     self.check_writable()?;
     let key = self.row_key(handle);
+    let keyspace_id = txn.keyspace_id();
     let fetched;
     let old_raw = match old_raw_opt {
       Some(raw) => raw,
@@ -190,12 +202,14 @@ impl TableStore {
         &fetched
       }
     };
-    let old_raw_len = len_u64(old_raw.len());
+    let aad = RowKeyAad::new(keyspace_id, &key);
+    let prepared_old = self.prepare_row(old_raw, aad)?;
+    let old_raw_len = len_u64(prepared_old.byte_len())?;
     let xmin = txn.ensure_write_xid().await?;
     if self.maintain_pos_li.is_empty() {
       let new_row = self.build_row(value_li);
-      let new_raw = encode_row_xmin(new_row.field_li(), xmin)?;
-      let new_raw_len = len_u64(new_raw.len());
+      let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
+      let new_raw_len = len_u64(new_raw.len())?;
       txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
       txn.put(&key, &new_raw)?;
       if old_raw_len != new_raw_len {
@@ -215,7 +229,7 @@ impl TableStore {
       }
       return Ok(true);
     }
-    let old_row = Row::from_field_li(self.decode(old_raw, &self.maintain_projection)?);
+    let old_row = Row::from_field_li(prepared_old.decode_row_li(&self.maintain_projection)?);
     let new_row = self.build_row(value_li);
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
@@ -241,8 +255,8 @@ impl TableStore {
       } else {
         None
       };
-      old_index_byte = old_index_byte.saturating_add(entry_byte_u64(old_entry.as_ref()));
-      new_index_byte = new_index_byte.saturating_add(entry_byte_u64(new_entry.as_ref()));
+      old_index_byte = checked_byte_add(old_index_byte, entry_byte_u64(old_entry.as_ref())?)?;
+      new_index_byte = checked_byte_add(new_index_byte, entry_byte_u64(new_entry.as_ref())?)?;
       // A unique key that this row did not own before may already belong to
       // another committed row, so the update must assert its absence exactly
       // like an insert instead of silently overwriting that row's entry.
@@ -261,7 +275,9 @@ impl TableStore {
         assertion_li.push(assertion);
       }
     }
-    let new_raw = encode_row_xmin(new_row.field_li(), xmin)?;
+    let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
+    let before_byte = checked_byte_add(old_raw_len, old_index_byte)?;
+    let after_byte = checked_byte_add(len_u64(new_raw.len())?, new_index_byte)?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &mutation.key);
@@ -270,8 +286,6 @@ impl TableStore {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
     txn.put(&key, &new_raw)?;
-    let before_byte = old_raw_len.saturating_add(old_index_byte);
-    let after_byte = len_u64(new_raw.len()).saturating_add(new_index_byte);
     if before_byte != after_byte {
       txn.record_usage(UsageDelta {
         object_li: vec![UsageObject {
@@ -313,9 +327,10 @@ impl TableStore {
     let Some(entry) = spec.entry(&row, handle)? else {
       return Ok(None);
     };
-    Ok(Some(
-      len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len())),
-    ))
+    Ok(Some(checked_byte_add(
+      len_u64(entry.key.len())?,
+      len_u64(entry.value.len())?,
+    )?))
   }
 
   /// Backfills one bounded page of rows into an index.
@@ -362,7 +377,7 @@ impl TableStore {
     }
     let mut object_li = Vec::with_capacity(item_li.len());
     for (row_key, entry) in item_li {
-      let byte = len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len()));
+      let byte = checked_byte_add(len_u64(entry.key.len())?, len_u64(entry.value.len())?)?;
       txn.put(&entry.key, &entry.value)?;
       object_li.push(UsageObject {
         key: row_key,
@@ -459,22 +474,30 @@ fn apply_mutation<B: KvClient>(txn: &mut SqlTxn<B>, mutation: &KvMutation) -> Re
 }
 
 /// Encoded key and value bytes of one index mutation.
-fn mutation_byte_size(mutation: &KvMutation) -> u64 {
-  let key_len = len_u64(mutation.key.len());
+fn mutation_byte_size(mutation: &KvMutation) -> Result<u64> {
+  let key_len = len_u64(mutation.key.len())?;
   match &mutation.value {
-    Some(value) => key_len.saturating_add(len_u64(value.len())),
-    None => key_len,
+    Some(value) => checked_byte_add(key_len, len_u64(value.len())?),
+    None => Ok(key_len),
   }
 }
 
 /// Width of one encoded value as an unsigned byte count.
-fn len_u64(len: usize) -> u64 {
-  u64::try_from(len).unwrap_or(u64::MAX)
+fn len_u64(len: usize) -> Result<u64> {
+  u64::try_from(len).map_err(|_| Error::CorruptRow("row byte length overflow"))
+}
+
+/// Checked addition of two usage byte counts.
+fn checked_byte_add(left: u64, right: u64) -> Result<u64> {
+  left
+    .checked_add(right)
+    .ok_or(Error::CorruptRow("row byte total overflow"))
 }
 
 /// Encoded key and value bytes of one optional index entry.
-fn entry_byte_u64(entry: Option<&IndexEntry>) -> u64 {
-  entry.map_or(0, |entry| {
-    len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len()))
-  })
+fn entry_byte_u64(entry: Option<&IndexEntry>) -> Result<u64> {
+  match entry {
+    Some(entry) => checked_byte_add(len_u64(entry.key.len())?, len_u64(entry.value.len())?),
+    None => Ok(0),
+  }
 }

@@ -357,9 +357,10 @@ impl<B: KvClient> PkLookupJoinExec<B> {
           let mut cursor = begin;
           loop {
             ctx.checkpoint().await?;
-            let pair_li = {
+            let (keyspace_id, pair_li) = {
               let mut txn = ctx.race(self.txn.lock()).await?;
-              ctx
+              let keyspace_id = txn.keyspace_id();
+              let pair_li = ctx
                 .race(self.store.scan_raw_dir(
                   &mut txn,
                   (Some(cursor.as_slice()), end.as_deref()),
@@ -367,7 +368,8 @@ impl<B: KvClient> PkLookupJoinExec<B> {
                   false,
                 ))
                 .await?
-                .map_err(Error::from)?
+                .map_err(Error::from)?;
+              (keyspace_id, pair_li)
             };
             let page_len = pair_li.len();
             let next_cursor = match pair_li.last() {
@@ -381,11 +383,15 @@ impl<B: KvClient> PkLookupJoinExec<B> {
               }
               None => None,
             };
-            for (page_index, (_, raw)) in pair_li.into_iter().enumerate() {
+            for (page_index, (key, raw)) in pair_li.into_iter().enumerate() {
               ctx.tick(page_index)?;
               let inner_row = self
                 .store
-                .decode_projected(&raw, &self.projection)
+                .decode_projected(
+                  &raw,
+                  &self.projection,
+                  anydb_store::RowKeyAad::new(keyspace_id, &key),
+                )
                 .map_err(Error::from)?;
               if let Some(pred) = &self.inner_scan_residual
                 && !pred.matches_in(&inner_row, ctx)?

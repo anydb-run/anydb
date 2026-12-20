@@ -48,6 +48,21 @@ impl DirtyMeta {
       } = key
       {
         *pending = key;
+      } else if let InvalidationKey::TableLock {
+        org_id,
+        db_id,
+        table_id,
+        ..
+      } = key
+      {
+        // A coalesced table-lock burst forces TiKV verification instead of
+        // risking a dropped conflicting mode bit.
+        *pending = InvalidationKey::TableLock {
+          org_id,
+          db_id,
+          table_id,
+          guard_mask: None,
+        };
       }
       *pending_ts = (*pending_ts).max(resolved_ts);
       return;

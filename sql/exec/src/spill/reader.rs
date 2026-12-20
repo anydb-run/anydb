@@ -179,6 +179,5 @@ fn filter_reject(filter: &[u8], probe: &RunProbe) -> Result<bool> {
       };
       Ok(matches!(probe_blob(filter, hash), Some(false)))
     }
-    RunProbe::Sorted { key } => Ok(matches!(probe_range_blob(filter, key), Some(false))),
   }
 }

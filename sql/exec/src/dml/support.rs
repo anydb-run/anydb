@@ -629,21 +629,21 @@ where
     .iter()
     .filter_map(|item| item.target.as_ref().map(|target| target.fence))
     .collect();
+  let keyspace_id = ctx.race(txn.lock()).await?.keyspace_id();
   let raw_li = lock_dml_key_li(txn, &key_li, &fence_li, ctx).await?;
   let default_full = store.full_projection();
   let mut pending_li: Vec<(DmlLockCandidate, Option<FreshRow>)> =
     Vec::with_capacity(candidate_li.len());
-  for (candidate, raw) in candidate_li.into_iter().zip(raw_li) {
-    let fresh = match raw {
-      Some(raw) => Some(match &candidate.target {
-        Some(target) => {
-          let full = target.store.full_projection();
-          fresh_from_raw(&target.store, raw, &full)?
+  for ((candidate, key), raw) in candidate_li.into_iter().zip(&key_li).zip(raw_li) {
+    let fresh = raw
+      .map(|raw| {
+        let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
+        match &candidate.target {
+          Some(target) => fresh_from_raw(&target.store, raw, &target.store.full_projection(), aad),
+          None => fresh_from_raw(store, raw, &default_full, aad),
         }
-        None => fresh_from_raw(store, raw, &default_full)?,
-      }),
-      None => None,
-    };
+      })
+      .transpose()?;
     pending_li.push((candidate, fresh));
   }
   let fallback_idx_li: Vec<usize> = pending_li
@@ -662,15 +662,16 @@ where
       handle_li.push(handle);
     }
     let raw_li = lock_dml_key_li(txn, &key_li, &[], ctx).await?;
-    for ((&index, handle), raw) in fallback_idx_li.iter().zip(handle_li).zip(raw_li) {
+    for (((&index, handle), key), raw) in
+      fallback_idx_li.iter().zip(handle_li).zip(&key_li).zip(raw_li)
+    {
       let (candidate, fresh_slot) = &mut pending_li[index];
       candidate.target = None;
       candidate.routed_pk = None;
       candidate.handle = handle;
-      *fresh_slot = match raw {
-        Some(raw) => Some(fresh_from_raw(store, raw, &default_full)?),
-        None => None,
-      };
+      *fresh_slot = raw
+        .map(|raw| fresh_from_raw(store, raw, &default_full, anydb_store::RowKeyAad::new(keyspace_id, key)))
+        .transpose()?;
     }
   }
   let mut out = Vec::with_capacity(pending_li.len());

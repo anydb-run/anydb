@@ -3,12 +3,13 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{
-  RowDecodeCtx, decode_canonical_row, decode_row, decode_row_projected, decode_row_sparse,
-  encode_canonical_row, encode_row, encode_row_xmin, parse_prepared_row,
+  RowDecodeCtx, RowKeyAad, decode_canonical_row, decode_row, decode_row_projected,
+  decode_row_sparse, encode_canonical_row, encode_row, encode_row_xmin, parse_prepared_row,
 };
 use anydb_tuple::{Error as TupleError, RowV2, decode_v2_i64, encode_value_f64};
 use crc32fast::Hasher;
@@ -17,6 +18,10 @@ use jiff::Timestamp;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
+fn test_aad() -> RowKeyAad<'static> {
+  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+}
+
 fn decode_ctx(meta: &TableMeta) -> RowDecodeCtx<'_> {
   RowDecodeCtx {
     meta,
@@ -24,11 +29,14 @@ fn decode_ctx(meta: &TableMeta) -> RowDecodeCtx<'_> {
   }
 }
 
-fn frame_crc32(frame: &[u8]) -> u32 {
+fn frame_crc32(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
   let crc_pos = frame.len() - 8;
   let mut hasher = Hasher::new();
   hasher.update(&frame[..crc_pos]);
   hasher.update(&frame[crc_pos + 4..]);
+  hasher.update(&aad.keyspace_id.api_v2_prefix());
+  hasher.update(aad.row_key);
+  hasher.update(&(aad.row_key.len() as u32).to_le_bytes());
   hasher.finalize()
 }
 
@@ -78,7 +86,8 @@ fn encode_row_xmin_writes_whole_frame_crc32_and_detects_every_bit_flip() -> Test
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "text", SqlType::Text)];
   let value_li = vec![(ColId::new(1), OwnedDatum::Text("alpha".into()))];
   let xmin = 0x1234_5678;
-  let tagged = encode_row_xmin(&value_li, xmin)?;
+  let aad = test_aad();
+  let tagged = encode_row_xmin(&value_li, xmin, aad)?;
 
   // Layout: 6-byte header, one id byte, one u16 offset, 5 payload bytes,
   // then the nine-byte trailer `header(0x0a) | crc32_le | xmin_le`.
@@ -88,7 +97,7 @@ fn encode_row_xmin_writes_whole_frame_crc32_and_detects_every_bit_flip() -> Test
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
-    frame_crc32(&tagged)
+    frame_crc32(&tagged, aad)
   );
   assert_eq!(
     u32::from_le_bytes([trailer[5], trailer[6], trailer[7], trailer[8]]),
@@ -96,17 +105,17 @@ fn encode_row_xmin_writes_whole_frame_crc32_and_detects_every_bit_flip() -> Test
   );
 
   let projection = [ColId::new(1)];
-  assert_eq!(decode_row(&tagged, &projection, &meta)?, value_li);
+  assert_eq!(decode_row(&tagged, &projection, &meta, aad)?, value_li);
   for position in 0..tagged.len() {
     for bit in 0..8_u8 {
       let mut corrupt = tagged.clone();
       corrupt[position] ^= 1 << bit;
       assert!(
-        decode_row(&corrupt, &projection, &meta).is_err(),
+        decode_row(&corrupt, &projection, &meta, aad).is_err(),
         "bit {bit} at byte {position} was not detected"
       );
       assert!(
-        decode_row(&corrupt, &[], &meta).is_err(),
+        decode_row(&corrupt, &[], &meta, aad).is_err(),
         "bit {bit} at byte {position} was not detected on empty projection"
       );
     }
@@ -139,12 +148,13 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
     (ColId::new(2), OwnedDatum::Null),
   ]);
 
+  let aad = test_aad();
   let proj = [ColId::new(1), ColId::new(2), ColId::new(300)];
   for value_li in rows {
-    let frame = encode_row_xmin(&value_li, 0x0102_0305)?;
+    let frame = encode_row_xmin(&value_li, 0x0102_0305, aad)?;
     assert_eq!(frame[1] & 0x02, 0x02);
     assert_eq!(frame[frame.len() - 9], 0x0a);
-    let prepared = parse_prepared_row(&frame, decode_ctx(&meta))?;
+    let prepared = parse_prepared_row(&frame, decode_ctx(&meta), aad)?;
     assert_eq!(prepared.xmin(), 0x0102_0305);
 
     for byte_idx in 0..frame.len() {
@@ -152,11 +162,11 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
         let mut corrupt = frame.clone();
         corrupt[byte_idx] ^= 1 << bit;
         assert!(
-          decode_row(&corrupt, &proj, &meta).is_err(),
+          decode_row(&corrupt, &proj, &meta, aad).is_err(),
           "bit {bit} at byte {byte_idx} escaped detection"
         );
         assert!(
-          decode_row(&corrupt, &[], &meta).is_err(),
+          decode_row(&corrupt, &[], &meta, aad).is_err(),
           "bit {bit} at byte {byte_idx} escaped detection with empty projection"
         );
       }
@@ -164,7 +174,7 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
   }
 
   // Explicit `+Inf` -> `qNaN` substitution inside the payload must fail.
-  let inf_row = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Float8(f64::INFINITY))], 9)?;
+  let inf_row = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Float8(f64::INFINITY))], 9, aad)?;
   let inf_bits = encode_value_f64(f64::INFINITY).to_be_bytes();
   let qnan_bits = encode_value_f64(f64::NAN).to_be_bytes();
   let pos = inf_row
@@ -174,7 +184,7 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
   let mut swapped = inf_row;
   swapped[pos..pos + 8].copy_from_slice(&qnan_bits);
   assert!(matches!(
-    decode_row(&swapped, &[], &meta),
+    decode_row(&swapped, &[], &meta, aad),
     Err(anydb_store::Error::Tuple(TupleError::ChecksumMismatch { .. }))
   ));
   Ok(())
@@ -184,24 +194,25 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
 fn persistent_and_canonical_frames_are_strictly_isolated() -> TestResult {
   let meta = table_meta();
   let row = row_a();
+  let aad = test_aad();
   let canonical = encode_canonical_row(&row)?;
   assert_eq!(canonical[1] & 0x02, 0);
   assert_eq!(
     decode_canonical_row(&canonical, &[ColId::new(1), ColId::new(2), ColId::new(3)], &meta)?,
     row
   );
-  assert!(decode_row(&canonical, &[ColId::new(1)], &meta).is_err());
+  assert!(decode_row(&canonical, &[ColId::new(1)], &meta, aad).is_err());
 
-  let persistent = encode_row(&row)?;
+  let persistent = encode_row(&row, aad)?;
   assert_eq!(persistent[1] & 0x02, 0x02);
   assert_eq!(persistent.len(), canonical.len() + 9);
-  assert_eq!(RowV2::parse(&persistent)?.extra(), 0);
+  assert_eq!(RowV2::parse(&persistent, aad)?.extra(), 0);
   assert!(decode_canonical_row(&persistent, &[ColId::new(1)], &meta).is_err());
 
-  let tagged = encode_row_xmin(&row, 0x1234_5678)?;
+  let tagged = encode_row_xmin(&row, 0x1234_5678, aad)?;
   assert_eq!(tagged[1] & 0x02, 0x02);
   assert_eq!(tagged.len(), canonical.len() + 9);
-  assert_eq!(RowV2::parse(&tagged)?.extra(), 0x1234_5678);
+  assert_eq!(RowV2::parse(&tagged, aad)?.extra(), 0x1234_5678);
 
   // Unknown trailer versions and 5-byte trailer without xmin are rejected.
   for bad_header in [0x08_u8, 0x09, 0x0b] {
@@ -209,13 +220,13 @@ fn persistent_and_canonical_frames_are_strictly_isolated() -> TestResult {
     let trailer_pos = bad.len() - 9;
     bad[trailer_pos] = bad_header;
     assert!(matches!(
-      decode_row(&bad, &[], &meta),
+      decode_row(&bad, &[], &meta, aad),
       Err(anydb_store::Error::Tuple(TupleError::ChecksumHeader(h))) if h == bad_header
     ));
   }
   let five_byte = tagged[..tagged.len() - 4].to_vec();
   assert!(matches!(
-    decode_row(&five_byte, &[], &meta),
+    decode_row(&five_byte, &[], &meta, aad),
     Err(anydb_store::Error::Tuple(TupleError::ChecksumLength(5)))
   ));
   Ok(())
@@ -240,8 +251,9 @@ fn temporal_whole_frame_crc32_round_trips() -> TestResult {
     ),
     (ColId::new(3), OwnedDatum::Time(clock)),
   ];
-  let raw = encode_row(&value_li)?;
-  let parsed = RowV2::parse(&raw)?;
+  let aad = test_aad();
+  let raw = encode_row(&value_li, aad)?;
+  let parsed = RowV2::parse(&raw, aad)?;
   assert_eq!(
     decode_v2_i64(parsed.get(3)?.ok_or("missing time")?)?,
     clock
@@ -251,11 +263,11 @@ fn temporal_whole_frame_crc32_round_trips() -> TestResult {
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
-    frame_crc32(&raw)
+    frame_crc32(&raw, aad)
   );
 
   let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
-  let decoded = decode_row_projected(&raw, &projection, decode_ctx(&meta))?;
+  let decoded = decode_row_projected(&raw, &projection, decode_ctx(&meta), aad)?;
   assert_eq!(
     decoded,
     vec![
@@ -273,11 +285,12 @@ fn unsorted_projection_and_defaults_match_per_column_decode() -> TestResult {
   let mut extra = ColumnMeta::new(ColId::new(4), "qty", SqlType::Int4);
   extra.missing_val = Some(OwnedDatum::Int4(7));
   meta.column_li.push(extra);
-  let raw = encode_row(&row_a())?;
+  let aad = test_aad();
+  let raw = encode_row(&row_a(), aad)?;
 
   let projection = [ColId::new(4), ColId::new(2), ColId::new(1), ColId::new(3)];
-  let dense = decode_row_projected(&raw, &projection, decode_ctx(&meta))?;
-  let paired = decode_row(&raw, &projection, &meta)?;
+  let dense = decode_row_projected(&raw, &projection, decode_ctx(&meta), aad)?;
+  let paired = decode_row(&raw, &projection, &meta, aad)?;
   for (slot, (col_id, value)) in paired.iter().enumerate() {
     assert_eq!(*col_id, projection[slot]);
     assert_eq!(&dense[slot], value);
@@ -292,11 +305,12 @@ fn unsorted_projection_and_defaults_match_per_column_decode() -> TestResult {
     &raw,
     &[ColId::new(2), ColId::new(2)],
     decode_ctx(&meta),
+    aad,
   )?;
   assert_eq!(duplicate, vec![OwnedDatum::Text("alpha".into()); 2]);
 
   // Sparse decoding touches only the requested slots.
-  let sparse = decode_row_sparse(&raw, &projection, &[0, 2], decode_ctx(&meta))?;
+  let sparse = decode_row_sparse(&raw, &projection, &[0, 2], decode_ctx(&meta), aad)?;
   assert_eq!(sparse[0], OwnedDatum::Int4(7));
   assert_eq!(sparse[1], OwnedDatum::Null);
   assert_eq!(sparse[2], OwnedDatum::Int8(5));
@@ -322,10 +336,11 @@ fn encode_row_xmin_round_trips_numeric_bytea_and_big_col_id() -> TestResult {
     ),
   ];
   let xmin = 0xCAFE_BABE;
-  let encoded = encode_row_xmin(&value_li, xmin)?;
-  assert_eq!(RowV2::parse(&encoded)?.extra(), xmin);
+  let aad = test_aad();
+  let encoded = encode_row_xmin(&value_li, xmin, aad)?;
+  assert_eq!(RowV2::parse(&encoded, aad)?.extra(), xmin);
   let projection = [ColId::new(1), ColId::new(2), ColId::new(300)];
-  let decoded = decode_row(&encoded, &projection, &meta)?;
+  let decoded = decode_row(&encoded, &projection, &meta, aad)?;
   assert_eq!(
     decoded,
     vec![

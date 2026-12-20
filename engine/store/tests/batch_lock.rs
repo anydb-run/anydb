@@ -121,7 +121,11 @@ fn batch_get_for_update_returns_missing_and_overlay_values() -> TestResult {
     let Some(raw) = value_li[0].as_deref() else {
       return Err(Error::Unsupported("the overlay row must be returned"));
     };
-    let decoded = store.decode(raw, &projection())?;
+    let decoded = store.decode(
+      raw,
+      &projection(),
+      anydb_store::RowKeyAad::new(txn.keyspace_id(), &key_li[0]),
+    )?;
     assert_eq!(decoded[1].1, OwnedDatum::Text("alpha".into()));
     assert!(value_li[1].is_none());
     txn.rollback().await?;

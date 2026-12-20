@@ -19,6 +19,7 @@ mod txn;
 mod usage;
 
 pub use anydb_kv_proto::kvrpcpb::Assertion;
+pub use anydb_tuple::RowKeyAad;
 pub use datum::{
   PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row, decode_row_projected,
   decode_row_sparse, decode_row_with_lookup, encode_canonical_row, encode_row, encode_row_xmin,

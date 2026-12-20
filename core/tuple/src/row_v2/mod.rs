@@ -8,24 +8,45 @@
 //! Small rows store identifiers and offsets as `u8`/`u16_le`; big rows use
 //! `u32_le`. Column identifiers start at one. Persistent frames always set
 //! `FLAG_CHECKSUM` and authenticate every byte outside the four-byte CRC32
-//! field with hardware CRC32. Plain tail-less frames are restricted to
+//! field together with the canonical [`RowKeyAad`] (API v2 keyspace and full
+//! relative logical row key) using hardware CRC32, keeping the fixed nine-byte
+//! trailer unchanged. Plain tail-less frames are restricted to
 //! [`RowV2::parse_plain`] and [`encode_row_layout`].
 
 mod checksum;
 mod decode;
 mod encode;
 
-pub use encode::{RowFieldLen, encode_row_layout, encode_row_layout_xmin, encode_row_with_xmin};
+use anydb_base::KeyspaceId;
+pub use encode::{RowFieldLen, encode_row_layout, encode_row_layout_xmin};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::little_endian::{U16, U32},
 };
 
-/// Inline capacity of the encoder column tables.
-pub(crate) const COL_INLINE_CNT: usize = 32;
+/// Canonical row identity authenticated as AAD by a persistent row v2 frame.
+///
+/// Binds the API v2 keyspace and full relative logical row key
+/// (`t<phys_table_id>_r[scope]<handle>`) into the trailer CRC32 without
+/// widening the nine-byte wire trailer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowKeyAad<'a> {
+  /// API v2 keyspace identifier owning the row.
+  pub keyspace_id: KeyspaceId,
+  /// Full relative logical row key (`t<phys_table_id>_r[scope]<handle>`).
+  pub row_key: &'a [u8],
+}
 
-/// One non-null column while encoding.
-pub(crate) type ColumnPair<'a> = (i64, &'a [u8]);
+impl<'a> RowKeyAad<'a> {
+  /// Builds the canonical AAD for one physical row location.
+  #[inline]
+  pub const fn new(keyspace_id: KeyspaceId, row_key: &'a [u8]) -> Self {
+    Self {
+      keyspace_id,
+      row_key,
+    }
+  }
+}
 
 /// First byte of every v2 row.
 pub(crate) const ROW_VERSION: u8 = 0x80;
@@ -73,23 +94,6 @@ pub(crate) struct RowV2ChecksumTrailer {
   pub extra: U32,
 }
 
-/// One column supplied to the encoder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowColumn<'a> {
-  /// Column identifier, at least one.
-  pub id: i64,
-  /// Compact v2 datum payload, or `None` for SQL `NULL`.
-  pub value: Option<&'a [u8]>,
-}
-
-impl<'a> RowColumn<'a> {
-  /// Builds a column entry.
-  #[inline]
-  pub const fn new(id: i64, value: Option<&'a [u8]>) -> Self {
-    Self { id, value }
-  }
-}
-
 /// One cell returned by `RowV2::visit_col_li`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowCell<'a> {
@@ -116,11 +120,19 @@ pub struct RowV2<'a> {
   offset_raw: &'a [u8],
   /// Compact value payload.
   value: &'a [u8],
+  /// Exact byte length of the validated wire frame.
+  byte_len: usize,
   /// Writing transaction id carried by the nine-byte trailer (`0` for plain frames).
   extra: u32,
 }
 
 impl RowV2<'_> {
+  /// Exact byte length of the validated wire frame.
+  #[inline]
+  pub const fn byte_len(&self) -> usize {
+    self.byte_len
+  }
+
   /// Writing transaction id stored in the persistent trailer (`0` for plain frames).
   #[inline]
   pub const fn extra(&self) -> u32 {

@@ -3,10 +3,10 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
-use anydb_store::{Error, decode_row, encode_row};
+use anydb_store::{Error, RowKeyAad, decode_row, encode_row};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -40,7 +40,11 @@ fn single_col_table(sql_type: SqlType) -> TableMeta {
 
 #[test]
 fn decode_row_rejects_unmapped_sql_types_explicitly() -> TestResult {
-  let raw = encode_row(&[(ColId::new(1), OwnedDatum::Bytea(b"payload".to_vec().into()))])?;
+  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
+  let raw = encode_row(
+    &[(ColId::new(1), OwnedDatum::Bytea(b"payload".to_vec().into()))],
+    aad,
+  )?;
   for sql_type in [
     SqlType::Point,
     SqlType::MacAddr,
@@ -48,7 +52,7 @@ fn decode_row_rejects_unmapped_sql_types_explicitly() -> TestResult {
     SqlType::PgSnapshot,
   ] {
     let meta = single_col_table(sql_type);
-    let err = decode_row(&raw, &[ColId::new(1)], &meta)
+    let err = decode_row(&raw, &[ColId::new(1)], &meta, aad)
       .expect_err("unmapped SqlType must return Unsupported");
     assert!(
       matches!(err, Error::Unsupported(_)),

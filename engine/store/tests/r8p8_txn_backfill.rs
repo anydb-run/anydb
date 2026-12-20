@@ -123,7 +123,11 @@ fn r8p8_flushed_uncommitted_rows_feed_page_backfill() -> TestResult {
     let mut page_li = Vec::with_capacity(raw_li.len());
     for (raw_key, raw) in raw_li {
       let handle = base.decode_row_handle(&raw_key)?;
-      let val_li = base.decode_projected(&raw, &projection)?;
+      let val_li = base.decode_projected(
+        &raw,
+        &projection,
+        anydb_store::RowKeyAad::new(txn.keyspace_id(), &raw_key),
+      )?;
       page_li.push((handle, val_li));
     }
     indexed

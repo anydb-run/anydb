@@ -2,7 +2,7 @@
 //!
 //! Every expression the optimizer may mark `ExactPushable` or `GuardPushable`
 //! must lower to a well-formed TiPB expression; otherwise a plan accepted by
-//! the splitter would fail inside `CoprClient::execute`.
+//! the splitter would fail inside `CoprClient::open_stream`.
 
 use std::error::Error;
 

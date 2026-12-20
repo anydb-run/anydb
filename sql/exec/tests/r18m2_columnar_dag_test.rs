@@ -5,7 +5,7 @@ use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
-  DEFAULT_CHUNK_ROW_CNT, ExecContext, PhysExec, ScanExec, TiKvDagExec, copr_chunk_of,
+  DEFAULT_CHUNK_ROW_CNT, ExecContext, PhysExec, ScanExec, TiKvDagExec, copr_chunk_slice,
 };
 use anydb_kv::{
   CoprBatch, CoprReq, DagPlan, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity,
@@ -159,7 +159,7 @@ fn columnar_copr_chunk_of_preserves_types_nulls_and_numeric_scale() -> TestResul
     SqlType::Bytea,
   ];
   let scale_li = [None, None, None, Some(2), None, None, None];
-  let chunk = copr_chunk_of(&batch, &out_ty, &[], &scale_li)?;
+  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), &out_ty, &[], &scale_li)?;
 
   // Zero row-major materialization during projection.
   assert!(batch.value_li.is_empty());
@@ -267,7 +267,7 @@ fn columnar_copr_chunk_of_decodes_all_fixed_width_int_family_types() -> TestResu
     SqlType::TimestampTz,
     SqlType::Time,
   ];
-  let chunk = copr_chunk_of(&batch, &out_ty, &[], &[])?;
+  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), &out_ty, &[], &[])?;
   assert!(batch.value_li.is_empty());
   assert_eq!(chunk.row_len(), 3);
   assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Int1(i8::MIN)));

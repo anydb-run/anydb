@@ -139,7 +139,7 @@ while statement and transaction timeouts map to `57014` and `25P04` respectively
 
 ### Coprocessor
 
-`CoprClient::execute` receives a `DagPlan`:
+`CoprClient::open_stream` and `CoprClient::open_stream_ranges` receive a `CoprRun` wrapping a `DagPlan` and return a streaming `CoprStream`:
 
 - When caching is enabled, sends a single `Coprocessor` per Region.
 - When caching is disabled, merges requests per Store into a `StoreBatchTask`.

@@ -2,7 +2,7 @@
 //! check on the row decoder.
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
-use anydb_exec::{Error, decode_row_li, encode_row_li};
+use anydb_exec::{DataChunk, Error, decode_chunk, encode_chunk_range};
 
 /// Builds one spill payload from the two header words and a raw body.
 fn raw_with(col_cnt: u32, row_cnt: u32, body: &[u8]) -> Vec<u8> {
@@ -32,44 +32,52 @@ fn round_trip_keeps_text_bytea_vector_and_numeric() {
   let col_ty = [
     SqlType::Text,
     SqlType::Bytea,
-    SqlType::Float4,
+    SqlType::Vector,
     SqlType::Numeric,
   ];
-  let raw = encode_row_li(&col_ty, &row_li).expect("encoding succeeds");
-  let back = decode_row_li(&raw, row_li.len()).expect("decoding succeeds");
-  assert_eq!(back, row_li);
+  let chunk = DataChunk::from_row_iter(col_ty.to_vec(), row_li.clone()).expect("chunk builds");
+  let raw = encode_chunk_range(&col_ty, &chunk, 0, chunk.row_len()).expect("encoding succeeds");
+  let back = decode_chunk(&col_ty, &raw, row_li.len()).expect("decoding succeeds");
+  assert_eq!(back.row_iter().collect::<Vec<_>>(), row_li);
 }
 
 #[test]
 fn trailing_byte_after_the_last_row_is_rejected() {
   let row_li = vec![vec![OwnedDatum::Int8(7)]];
-  let raw = encode_row_li(&[SqlType::Int8], &row_li).expect("encoding succeeds");
+  let chunk = DataChunk::from_row_iter(vec![SqlType::Int8], row_li.clone()).expect("chunk");
+  let raw =
+    encode_chunk_range(&[SqlType::Int8], &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   let mut padded = raw.clone();
   padded.push(0u8);
-  let err = decode_row_li(&padded, row_li.len()).expect_err("a trailing byte is malformed");
+  let err =
+    decode_chunk(&[SqlType::Int8], &padded, row_li.len()).expect_err("a trailing byte is malformed");
   let Error::CorruptSpill(reason) = err else {
     panic!("expected a corrupt spill error, got {err:?}");
   };
   assert_eq!(reason, "trailing bytes after the last row");
   // The unpadded payload still decodes, so the check only rejects residue.
-  assert!(decode_row_li(&raw, row_li.len()).is_ok());
+  assert!(decode_chunk(&[SqlType::Int8], &raw, row_li.len()).is_ok());
 }
 
 #[test]
 fn truncated_payload_is_rejected() {
   let row_li = vec![vec![OwnedDatum::Text("value".into())]];
-  let raw = encode_row_li(&[SqlType::Text], &row_li).expect("encoding succeeds");
+  let chunk = DataChunk::from_row_iter(vec![SqlType::Text], row_li.clone()).expect("chunk");
+  let raw =
+    encode_chunk_range(&[SqlType::Text], &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   let cut = &raw[..raw.len() - 1];
-  assert!(decode_row_li(cut, row_li.len()).is_err());
+  assert!(decode_chunk(&[SqlType::Text], cut, row_li.len()).is_err());
 }
 
 #[test]
 fn header_row_count_above_the_payload_is_rejected() {
   let row_li = vec![vec![OwnedDatum::Int8(1)]];
-  let mut raw = encode_row_li(&[SqlType::Int8], &row_li).expect("encoding succeeds");
+  let chunk = DataChunk::from_row_iter(vec![SqlType::Int8], row_li).expect("chunk");
+  let mut raw =
+    encode_chunk_range(&[SqlType::Int8], &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   // Overwrite the header row count from one to two.
   raw[4..8].copy_from_slice(&2u32.to_le_bytes());
-  assert!(decode_row_li(&raw, 2).is_err());
+  assert!(decode_chunk(&[SqlType::Int8], &raw, 2).is_err());
 }
 
 #[test]
@@ -79,13 +87,13 @@ fn vector_dimension_overrunning_the_payload_is_rejected() {
   let mut body = vec![2u8]; // TAG_VECTOR
   body.extend_from_slice(&4u32.to_le_bytes());
   let raw = raw_with(1, 1, &body);
-  assert!(decode_row_li(&raw, 1).is_err());
+  assert!(decode_chunk(&[SqlType::Vector], &raw, 1).is_err());
 }
 
 #[test]
 fn zero_column_row_leaves_no_trailing_byte() {
   // A row with no projected values is legal and its payload is header-only.
   let raw = raw_with(0, 1, &[]);
-  let back = decode_row_li(&raw, 1).expect("a zero-column row decodes");
-  assert_eq!(back, vec![Vec::new()]);
+  let back = decode_chunk(&[], &raw, 1).expect("a zero-column row decodes");
+  assert_eq!(back.row_iter().collect::<Vec<_>>(), vec![Vec::new()]);
 }

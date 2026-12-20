@@ -3,10 +3,11 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_store::{decode_row, encode_row};
+use anydb_store::{RowKeyAad, decode_row, encode_row};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -44,10 +45,11 @@ fn r9k17_numeric_row_round_trips_wide_integer_and_long_fraction() -> TestResult 
   let wide_int: SqlDecimal = format!("1{}", "0".repeat(85)).parse()?;
   let long_frac: SqlDecimal = format!("0.{}", "12345678901234567890123456789012345").parse()?;
   let compact: SqlDecimal = "123.4500".parse()?;
+  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
   for value in [wide_int, long_frac, compact] {
     let row = vec![(ColId::new(1), OwnedDatum::Numeric(value))];
-    let raw = encode_row(&row)?;
-    let decoded = decode_row(&raw, &[ColId::new(1)], &meta)?;
+    let raw = encode_row(&row, aad)?;
+    let decoded = decode_row(&raw, &[ColId::new(1)], &meta, aad)?;
     assert_eq!(decoded, row);
   }
   Ok(())

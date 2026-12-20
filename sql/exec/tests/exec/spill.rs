@@ -10,7 +10,7 @@ use std::{
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataChunk, ExecContext, HioSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillManager,
-  SpillRunReader, sorted_key,
+  SpillRunReader,
 };
 use hio::Runtime;
 
@@ -67,47 +67,6 @@ fn hash_run_filter_prunes_absent_partition() -> TestResult {
     let absent = RunProbe::Hash {
       key: OwnedDatum::Int8(99),
       ty: SqlType::Int8,
-    };
-    let col_ty = vec![SqlType::Int8, SqlType::Text];
-    assert!(
-      manager
-        .read_run(id, &col_ty, Some(&present), &mut ctx)
-        .await?
-        .is_some()
-    );
-    assert!(
-      manager
-        .read_run(id, &col_ty, Some(&absent), &mut ctx)
-        .await?
-        .is_none()
-    );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn sorted_run_digest_prunes_disjoint_key() -> TestResult {
-  let rt = Runtime::new()?;
-  rt.block_on(async {
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
-    let mut manager = SpillManager::new(MemSpillDevice::new(), 1 << 20);
-    let data = chunk(&[(1, "a"), (5, "b"), (9, "c")])?;
-    let id = manager
-      .write_run(
-        0,
-        &data,
-        RunFilterKind::Sorted {
-          key_col_li: vec![0],
-        },
-        &mut ctx,
-      )
-      .await?;
-    let present = RunProbe::Sorted {
-      key: sorted_key(&[OwnedDatum::Int8(5)], &[0])?,
-    };
-    let absent = RunProbe::Sorted {
-      key: sorted_key(&[OwnedDatum::Int8(500)], &[0])?,
     };
     let col_ty = vec![SqlType::Int8, SqlType::Text];
     assert!(
@@ -312,8 +271,9 @@ fn numeric_values_round_trip_through_the_binary_codec() -> TestResult {
     .into_iter()
     .map(|value| vec![OwnedDatum::Numeric(value)])
     .collect::<Vec<_>>();
-  let raw = anydb_exec::encode_row_li(&[SqlType::Numeric], &row_li)?;
-  let back = anydb_exec::decode_row_li(&raw, row_li.len())?;
-  assert_eq!(back, row_li);
+  let data = DataChunk::from_row_iter(vec![SqlType::Numeric], row_li.clone())?;
+  let raw = anydb_exec::encode_chunk_range(&[SqlType::Numeric], &data, 0, data.row_len())?;
+  let back = anydb_exec::decode_chunk(&[SqlType::Numeric], &raw, row_li.len())?;
+  assert_eq!(back.row_iter().collect::<Vec<_>>(), row_li);
   Ok(())
 }

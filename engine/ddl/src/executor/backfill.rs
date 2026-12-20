@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutKind};
 use anydb_kv::{GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_store::{TableStore, encode_row_xmin};
+use anydb_store::{RowKeyAad, TableStore, encode_row_xmin};
 use hio::maybe_yield;
 
 use super::{
@@ -170,9 +170,11 @@ impl<B: KvClient> DdlExecutor<B> {
             return Err(Error::InvalidTable("backfill projection is unavailable"));
           };
           let base = scanned;
+          let keyspace_id = self.backend().keyspace().id();
           let mut mutation_li = Vec::with_capacity(pair_li.len());
           for (offset, (key, raw)) in pair_li.iter().enumerate() {
-            let prepared = latest_store.prepare_row(raw)?;
+            let aad = RowKeyAad::new(keyspace_id, key);
+            let prepared = latest_store.prepare_row(raw, aad)?;
             if prepared.has_col(job.column.col_id)? {
               continue;
             }
@@ -185,7 +187,7 @@ impl<B: KvClient> DdlExecutor<B> {
             );
             // Keep the writing transaction id of the original row; rewriting only
             // one column must not make every row look freshly inserted to MVCC.
-            let new_raw = encode_row_xmin(&value_li, prepared.xmin())?;
+            let new_raw = encode_row_xmin(&value_li, prepared.xmin(), aad)?;
             mutation_li.push(MutationEntry::put(key, &new_raw));
           }
           match commit_mutation_li_at(self.backend(), mutation_li, ts, budget).await {

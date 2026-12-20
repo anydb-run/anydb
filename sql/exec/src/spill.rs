@@ -15,26 +15,21 @@ use core::{
   cell::{Cell, Ref, RefCell, RefMut},
   future::Future,
 };
-use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
+use std::{fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{Datum, OwnedDatum, SqlType, crc32};
 use anydb_frame::Frame;
 use anydb_kv::KvClient;
 use anydb_sql_dialect::SqlDialect;
-use anydb_tuple::{KeyDatum, encode_key_li};
 use hio::fs::remove_file;
 use ihash::HashMap;
-use xor_filter::{DEFAULT_MAX_LEN, RangeDigest, push_prefix_hash_after};
 
 use crate::{
   chunk::{DataChunk, DataRow},
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
-  runtime_filter::{
-    RuntimeFilter, canonical_encode_datum_unified, canonical_hash, probe_blob, probe_range_blob,
-    range_blob,
-  },
+  runtime_filter::{RuntimeFilter, canonical_hash, probe_blob},
 };
 
 include!("spill/device.rs");

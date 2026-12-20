@@ -558,6 +558,19 @@ pub fn is_table_lock_key(key: &[u8]) -> bool {
   }
 }
 
+/// Parses one table-lock guard key into `(org, database, table)`.
+pub fn parse_table_lock_guard_key(key: &[u8]) -> Option<(u64, u64, u64)> {
+  let raw = strip_table_prefix(key, SYS_ADVISORY_LOCK)?;
+  if raw.len() != ID_LEN * 3 + 1 || *raw.get(ID_LEN * 2)? != TABLE_LOCK_GUARD_TAG {
+    return None;
+  }
+  Some((
+    read_u64(raw.get(..8)?)?,
+    read_u64(raw.get(8..16)?)?,
+    read_u64(raw.get(17..25)?)?,
+  ))
+}
+
 /// Decoded identity of one table-lock holder key.
 pub type TableLockHolderKeyParts = (u64, u64, u64, LeaseOwnerId, u64, u8, u64);
 

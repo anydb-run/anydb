@@ -33,7 +33,7 @@ const MAX_CAP: usize = u32::MAX as usize - 1;
 /// Everything that makes a cached plan invalid when it changes.
 ///
 /// Identity excludes [`Self::table_ver_li`]: table versions are retention
-/// metadata checked by [`PlanCache::retain_versions`] and by the owning engine
+/// metadata checked by [`PlanCache::retain_table_versions`] and by the owning engine
 /// on a hit, so a probe can still locate a plan without knowing its tables.
 #[derive(Debug, Clone)]
 pub struct PlanKey {

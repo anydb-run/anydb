@@ -14,129 +14,20 @@
 //! holder rows. Every holder row carries an acquisition generation that the
 //! owning statement can assert before it commits.
 
-use std::cell::{Cell, RefCell};
-
 use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
-use ihash::HashSet;
 
-use super::*;
+use super::{
+  *,
+  table_lock_cache::{
+    ACCESS_SHARE_MODE, GuardState, TABLE_LOCK_GUARD_LEN, TableLockPending, decode_guard,
+    table_lock_scope_key,
+  },
+};
 use crate::table_lock::{
   TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope, table_lock_mode_conflict,
 };
 
-/// Encoded width of one table-lock guard row: version plus active mode mask.
-const TABLE_LOCK_GUARD_LEN: usize = 10;
-/// Upper bound on per-core verified-empty table-lock scope entries.
-const TABLE_LOCK_EMPTY_CACHE_MAX: usize = 4_096;
-/// Identity of one table-lock scope within one catalog instance.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct TableLockScopeKey {
-  org_id: u64,
-  db_id: u64,
-  table_id: u64,
-}
-
-/// Identity of one table-lock application awaiting durable confirmation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct TableLockPending {
-  /// Monotonic request identity inside one catalog instance.
-  req_id: u64,
-  /// Relation scope of the lock.
-  scope: TableLockScope,
-  /// Session and owner requesting the mode.
-  holder: TableLockHolderId,
-  /// Explicit tag describing whether `holder.owner_id` embeds a node id.
-  owner_kind: LeaseOwnerKind,
-  /// Requested mode rank.
-  mode: u8,
-  /// Modes this holder already owned before the request.
-  old_mask: u8,
-  /// Whether the owning acquisition call is still in progress.
-  active: bool,
-}
-
-/// Per-catalog table-lock cache and pending-application cleanup queue.
-#[derive(Default)]
-pub(super) struct TableLockCache {
-  /// Scopes verified to have neither guard nor holder rows.
-  scopes: RefCell<HashSet<TableLockScopeKey>>,
-  /// Unconfirmed applications that must be reconciled against storage.
-  pending_li: RefCell<Vec<TableLockPending>>,
-  /// Next pending request identity.
-  next_req_id: Cell<u64>,
-}
-
-/// Historical field type name used by the catalog owner.
-pub(super) type TableLockEmptyCache = TableLockCache;
-
-impl TableLockCache {
-  fn contains(&self, key: TableLockScopeKey) -> bool {
-    self.scopes.borrow().contains(&key)
-  }
-
-  fn insert(&self, key: TableLockScopeKey) {
-    let mut scopes = self.scopes.borrow_mut();
-    if scopes.len() >= TABLE_LOCK_EMPTY_CACHE_MAX {
-      scopes.clear();
-    }
-    scopes.insert(key);
-  }
-
-  fn remove(&self, key: TableLockScopeKey) {
-    self.scopes.borrow_mut().remove(&key);
-  }
-
-  fn clear(&self) {
-    self.scopes.borrow_mut().clear();
-  }
-
-  fn next_req_id(&self) -> u64 {
-    let req_id = self.next_req_id.get();
-    self.next_req_id.set(req_id.wrapping_add(1));
-    req_id
-  }
-
-  fn push_pending(&self, pending: TableLockPending) {
-    self.pending_li.borrow_mut().push(pending);
-  }
-
-  fn remove_pending(&self, req_id: u64) {
-    self
-      .pending_li
-      .borrow_mut()
-      .retain(|pending| pending.req_id != req_id);
-  }
-
-  fn abandon_pending(&self, req_id: u64) {
-    let mut pending_li = self.pending_li.borrow_mut();
-    if let Some(pending) = pending_li
-      .iter_mut()
-      .find(|pending| pending.req_id == req_id)
-    {
-      pending.active = false;
-    }
-  }
-
-  fn pending_snapshot(&self) -> Vec<TableLockPending> {
-    self
-      .pending_li
-      .borrow()
-      .iter()
-      .filter(|pending| !pending.active)
-      .copied()
-      .collect()
-  }
-
-  fn pending_scope_snapshot(&self, scope: TableLockScope) -> Vec<TableLockPending> {
-    self
-      .pending_li
-      .borrow()
-      .iter()
-      .filter(|pending| !pending.active && pending.scope == scope)
-      .copied()
-      .collect()
-  }
-}
+pub(super) use super::table_lock_cache::TableLockEmptyCache;
 
 /// Marks an in-progress table-lock application abandoned when its future is
 /// dropped before confirmation or explicit cleanup handoff.
@@ -159,47 +50,6 @@ impl<B: KvClient> Drop for TableLockPendingGuard<'_, B> {
   }
 }
 
-/// Cache key for one scope under the catalog's own instance cache.
-fn table_lock_scope_key(scope: TableLockScope) -> TableLockScopeKey {
-  TableLockScopeKey {
-    org_id: scope.org_id,
-    db_id: scope.db_id,
-    table_id: scope.table_id,
-  }
-}
-
-/// Whether `key` was previously verified to have neither guard nor holders.
-fn table_lock_empty_cached<B: KvClient>(catalog: &Catalog<B>, key: TableLockScopeKey) -> bool {
-  catalog.table_lock_empty.contains(key)
-}
-
-/// Records that `key` was scanned with no guard and no holder rows.
-fn table_lock_cache_empty<B: KvClient>(catalog: &Catalog<B>, key: TableLockScopeKey) {
-  catalog.table_lock_empty.insert(key);
-}
-
-/// Decoded guard row: CAS version and active mode mask.
-type GuardState = (u64, u16);
-
-/// Decodes one stored guard value.
-///
-/// `None` means no guard row exists; any present value must use the current
-/// fixed width, so an old or malformed guard is rejected as corrupt data.
-fn decode_guard(current: Option<&[u8]>) -> Result<Option<GuardState>> {
-  let Some(raw) = current else {
-    return Ok(None);
-  };
-  if raw.len() != TABLE_LOCK_GUARD_LEN {
-    return Err(Error::CorruptValue);
-  }
-  let mut version = [0_u8; 8];
-  version.copy_from_slice(&raw[..8]);
-  Ok(Some((
-    u64::from_be_bytes(version),
-    u16::from_be_bytes([raw[8], raw[9]]),
-  )))
-}
-
 /// Encodes one guard value with the given active mode mask.
 fn encode_guard(current: Option<GuardState>, mask: u16) -> [u8; TABLE_LOCK_GUARD_LEN] {
   let mut out = [0_u8; TABLE_LOCK_GUARD_LEN];
@@ -219,28 +69,42 @@ fn guard_put(key: &[u8], current: Option<GuardState>, mask: u16) -> MutationEntr
   MutationEntry::put(key, &encode_guard(current, mask)).with_assertion(assertion)
 }
 
-/// Mode-mask bits that conflict with `mode`.
-fn conflict_mode_mask(mode: u8) -> u16 {
-  let mut mask = 0_u16;
-  for other in 0_u8..8 {
-    if table_lock_mode_conflict(other, mode) {
-      mask |= 1_u16 << other;
-    }
-  }
-  mask
-}
-
 impl<B: KvClient> Catalog<B> {
-  /// Drops the verified-empty table-lock cache entry for one relation scope.
+  /// Drops the cached table-lock state for one relation scope.
   pub fn invalidate_table_lock_empty(&self, scope: TableLockScope) {
     self
       .table_lock_empty
       .remove(table_lock_scope_key(scope));
   }
 
-  /// Drops every verified-empty table-lock cache entry in this catalog instance.
+  /// Drops every cached table-lock scope entry in this catalog instance.
   pub fn clear_table_lock_empty(&self) {
     self.table_lock_empty.clear();
+  }
+
+  /// Updates the node lease window backing the zero-RPC table-lock snapshot.
+  pub fn set_table_lock_snapshot_lease(&self, expire_ts_ms: u64, tso_wall_offset_ms: i64) {
+    self
+      .table_lock_empty
+      .set_lease(expire_ts_ms, tso_wall_offset_ms);
+  }
+
+  /// Expires the zero-RPC table-lock snapshot and clears cached scope entries.
+  pub fn expire_table_lock_snapshot(&self) {
+    self.table_lock_empty.expire_lease();
+  }
+
+  /// Applies one CDC-delivered table-lock update to the local snapshot.
+  ///
+  /// `Some(0)` marks the scope empty, `Some(mask)` installs the guard's active
+  /// mode mask, and `None` invalidates the scope so the next check verifies
+  /// against TiKV.
+  pub fn apply_table_lock_cdc(&self, scope: TableLockScope, guard_mask: Option<u16>) {
+    let key = table_lock_scope_key(scope);
+    match guard_mask {
+      Some(mask) => self.table_lock_empty.insert_mask(key, mask),
+      None => self.table_lock_empty.remove(key),
+    }
   }
 
   /// Whether the compute node behind `owner_id` no longer holds a live lease.
@@ -443,6 +307,8 @@ impl<B: KvClient> Catalog<B> {
       };
       self.table_lock_empty.push_pending(pending);
       let pending_guard = TableLockPendingGuard::new(self, pending.req_id);
+      // Evict cached scope state before releasing so local checks re-verify.
+      self.table_lock_empty.remove(table_lock_scope_key(scope));
       match self
         .mutate_at(start_ts, mutation_li, &guard_key, budget)
         .await
@@ -599,8 +465,10 @@ impl<B: KvClient> Catalog<B> {
 
   /// Checks whether any live holder conflicts with `mode` without writing.
   ///
-  /// Reads the guard summary with one point lookup and scans holder rows only
-  /// when the summary advertises a potentially conflicting mode.
+  /// When the node lease is live and the CDC-maintained snapshot already knows
+  /// `scope` has no conflicting lock for read-only `ACCESS SHARE`, skips
+  /// pending draining, `tso()` and `get_at`. Cold tables, active conflicts,
+  /// non-read modes and expired leases verify against TiKV.
   pub async fn check_table_lock_conflict(
     &self,
     scope: TableLockScope,
@@ -608,6 +476,14 @@ impl<B: KvClient> Catalog<B> {
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<TableLockAcquire> {
+    let cache_key = table_lock_scope_key(scope);
+    if mode == ACCESS_SHARE_MODE
+      && self.table_lock_empty.lease_live()
+      && !self.table_lock_empty.has_pending_scope(scope)
+      && self.table_lock_empty.is_mode_clear(cache_key, mode)
+    {
+      return Ok(TableLockAcquire::Acquired);
+    }
     let TableLockScope {
       org_id,
       db_id,
@@ -624,14 +500,12 @@ impl<B: KvClient> Catalog<B> {
     let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
     let guard = decode_guard(guard_raw.as_deref())?;
     if let Some((_, mask)) = guard {
-      if mask & conflict_mode_mask(mode) == 0 {
+      self.table_lock_empty.insert_mask(cache_key, mask);
+      if mask & table_lock_cache::conflict_mode_mask(mode) == 0 {
         return Ok(TableLockAcquire::Acquired);
       }
-    } else {
-      let cache_key = table_lock_scope_key(scope);
-      if table_lock_empty_cached(self, cache_key) {
-        return Ok(TableLockAcquire::Acquired);
-      }
+    } else if self.table_lock_empty.contains_empty(cache_key) {
+      return Ok(TableLockAcquire::Acquired);
     }
     let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
     for (key, raw) in &pair_li {
@@ -655,7 +529,7 @@ impl<B: KvClient> Catalog<B> {
       }
     }
     if guard.is_none() && pair_li.is_empty() {
-      table_lock_cache_empty(self, table_lock_scope_key(scope));
+      self.table_lock_empty.insert_empty(cache_key);
     }
     Ok(TableLockAcquire::Acquired)
   }
@@ -731,6 +605,8 @@ impl<B: KvClient> Catalog<B> {
       } else if guard.is_some() {
         mutation_li.push(MutationEntry::delete(&guard_key).with_assertion(Assertion::Exist));
       }
+      // Evict cached scope state before releasing so local checks re-verify.
+      self.table_lock_empty.remove(table_lock_scope_key(scope));
       match self
         .mutate_at(start_ts, mutation_li, &guard_key, budget)
         .await

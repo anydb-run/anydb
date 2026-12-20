@@ -116,6 +116,8 @@ mod database;
 mod meta;
 mod table;
 mod table_lock;
+mod table_lock_cache;
+pub use table_lock_cache::decode_table_lock_guard_mask;
 
 impl<B: KvClient> Catalog<B> {
   /// Creates a catalog over `backend` with the default cache capacity.

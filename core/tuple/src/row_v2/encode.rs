@@ -1,13 +1,11 @@
-//! Row v2 encoder with whole-frame CRC32 trailer.
-
-use core::cmp::Ordering;
+//! Row v2 encoder with whole-frame AAD-bound CRC32 trailer.
 
 use smallvec::SmallVec;
 use zerocopy::IntoBytes;
 
 use super::{
-  CHECKSUM_TRAILER_LEN, COL_INLINE_CNT, ColumnPair, FLAG_BIG, FLAG_CHECKSUM, ID_MAX, ID_MIN,
-  ROW_VERSION, RowColumn, RowV2Header, SMALL_ID_MAX, checksum::write_checksum_trailer,
+  CHECKSUM_TRAILER_LEN, FLAG_BIG, FLAG_CHECKSUM, ID_MAX, ID_MIN, ROW_VERSION, RowKeyAad,
+  RowV2Header, SMALL_ID_MAX, checksum::write_checksum_trailer,
 };
 use crate::{
   error::{Error, Result},
@@ -43,7 +41,7 @@ pub fn encode_row_layout(field_li: &[RowFieldLen], payload: &mut Vec<u8>) -> Res
   encode_layout_inner(field_li, payload, None)
 }
 
-/// Prepends the v2 layout and appends the authenticated nine-byte trailer.
+/// Prepends the v2 layout and appends the authenticated nine-byte trailer bound to `aad`.
 ///
 /// `field_li` must list the columns in ascending identifier order, and
 /// `payload` must hold exactly the concatenated values of the non-null fields
@@ -52,15 +50,16 @@ pub fn encode_row_layout_xmin(
   field_li: &[RowFieldLen],
   payload: &mut Vec<u8>,
   xmin: u32,
+  aad: RowKeyAad<'_>,
 ) -> Result<()> {
-  encode_layout_inner(field_li, payload, Some(xmin))
+  encode_layout_inner(field_li, payload, Some((xmin, aad)))
 }
 
 /// Shared single-buffer layout builder with an optional persistent trailer.
 fn encode_layout_inner(
   field_li: &[RowFieldLen],
   payload: &mut Vec<u8>,
-  xmin: Option<u32>,
+  trailer: Option<(u32, RowKeyAad<'_>)>,
 ) -> Result<()> {
   let mut payload_len = 0_usize;
   let mut max_id = 0_i64;
@@ -101,7 +100,7 @@ fn encode_layout_inner(
   let id_w = if big { 4 } else { 1 };
   let off_w = if big { 4 } else { 2 };
   let header_len = 6 + (non_null_cnt + null_cnt) * id_w + non_null_cnt * off_w;
-  let trailer_len = if xmin.is_some() {
+  let trailer_len = if trailer.is_some() {
     CHECKSUM_TRAILER_LEN
   } else {
     0
@@ -117,7 +116,7 @@ fn encode_layout_inner(
   if big {
     flag |= FLAG_BIG;
   }
-  if xmin.is_some() {
+  if trailer.is_some() {
     flag |= FLAG_CHECKSUM;
   }
   let header = RowV2Header {
@@ -141,149 +140,10 @@ fn encode_layout_inner(
     }
   }
   payload[..header_len].copy_from_slice(&head);
-  if let Some(xmin) = xmin {
-    write_checksum_trailer(payload, trailer_pos, xmin)?;
+  if let Some((xmin, aad)) = trailer {
+    write_checksum_trailer(payload, trailer_pos, xmin, aad)?;
   }
   Ok(())
-}
-
-/// Encodes a persistent row v2 frame with whole-frame CRC32 and `xmin`.
-pub fn encode_row_with_xmin(col_li: &[RowColumn<'_>], xmin: u32) -> Result<Vec<u8>> {
-  let mut out = Vec::new();
-  encode_row_into(col_li, xmin, &mut out)?;
-  Ok(out)
-}
-
-/// Encodes a persistent row v2 frame into a reusable buffer.
-fn encode_row_into(col_li: &[RowColumn<'_>], xmin: u32, out: &mut Vec<u8>) -> Result<()> {
-  let mut non_null: SmallVec<[ColumnPair<'_>; COL_INLINE_CNT]> =
-    SmallVec::with_capacity(col_li.len());
-  let mut null_id: SmallVec<[i64; COL_INLINE_CNT]> = SmallVec::new();
-  let mut payload_len = 0_usize;
-  let mut max_id = 0_i64;
-  let mut non_null_ascending = true;
-  let mut null_ascending = true;
-  let mut last_non_null = 0_i64;
-  let mut last_null = 0_i64;
-  for column in col_li {
-    validate_id(column.id)?;
-    max_id = max_id.max(column.id);
-    match column.value {
-      Some(value) => {
-        payload_len = payload_len
-          .checked_add(value.len())
-          .ok_or(Error::OffsetOverflow)?;
-        if column.id <= last_non_null {
-          non_null_ascending = false;
-        }
-        last_non_null = column.id;
-        non_null.push((column.id, value));
-      }
-      None => {
-        if column.id <= last_null {
-          null_ascending = false;
-        }
-        last_null = column.id;
-        null_id.push(column.id);
-      }
-    }
-  }
-  if non_null.len() > u16::MAX as usize || null_id.len() > u16::MAX as usize {
-    return Err(Error::InvalidLength {
-      kind: "row column count",
-      actual: non_null.len().max(null_id.len()),
-    });
-  }
-  if payload_len > u32::MAX as usize {
-    return Err(Error::OffsetOverflow);
-  }
-  // A list that was already strictly ascending cannot contain a duplicate.
-  if !non_null_ascending {
-    non_null.sort_unstable_by_key(|(id, _)| *id);
-    for pair in non_null.windows(2) {
-      if pair[0].0 == pair[1].0 {
-        return Err(Error::ColumnOrder(pair[0].0));
-      }
-    }
-  }
-  if !null_ascending {
-    null_id.sort_unstable();
-    for pair in null_id.windows(2) {
-      if pair[0] == pair[1] {
-        return Err(Error::ColumnOrder(pair[0]));
-      }
-    }
-  }
-  if overlap_possible(&non_null, &null_id) {
-    let mut non_null_pos = 0_usize;
-    let mut null_pos = 0_usize;
-    while non_null_pos < non_null.len() && null_pos < null_id.len() {
-      let left = non_null[non_null_pos].0;
-      let right = null_id[null_pos];
-      match left.cmp(&right) {
-        Ordering::Equal => return Err(Error::ColumnOrder(left)),
-        Ordering::Less => non_null_pos += 1,
-        Ordering::Greater => null_pos += 1,
-      }
-    }
-  }
-
-  let big = payload_len > u16::MAX as usize || max_id > SMALL_ID_MAX;
-  let id_w = if big { 4 } else { 1 };
-  let off_w = if big { 4 } else { 2 };
-  let header_len = 6 + (non_null.len() + null_id.len()) * id_w + non_null.len() * off_w;
-  let trailer_pos = header_len + payload_len;
-  out.clear();
-  out.reserve(trailer_pos + CHECKSUM_TRAILER_LEN);
-
-  let mut flag = FLAG_CHECKSUM;
-  if big {
-    flag |= FLAG_BIG;
-  }
-  let header = RowV2Header {
-    version: ROW_VERSION,
-    flag,
-    non_null_cnt: (non_null.len() as u16).into(),
-    null_cnt: (null_id.len() as u16).into(),
-  };
-  out.extend_from_slice(header.as_bytes());
-
-  for &(id, _) in &non_null {
-    push_id(out, big, id);
-  }
-  for &id in &null_id {
-    push_id(out, big, id);
-  }
-
-  let mut offset = 0_usize;
-  for (_, value) in &non_null {
-    offset += value.len();
-    push_offset(out, big, offset);
-  }
-  for (_, value) in &non_null {
-    out.extend_from_slice(value);
-  }
-  out.resize(trailer_pos + CHECKSUM_TRAILER_LEN, 0);
-  write_checksum_trailer(out, trailer_pos, xmin)
-}
-
-/// Whether two individually sorted identifier lists may intersect.
-///
-/// When both lists are already ascending a cheap range comparison can still
-/// prove they are disjoint, letting the dual-pointer pass be skipped.
-#[inline]
-fn overlap_possible(non_null: &[ColumnPair<'_>], null_id: &[i64]) -> bool {
-  match (
-    non_null.first(),
-    non_null.last(),
-    null_id.first(),
-    null_id.last(),
-  ) {
-    (Some(first), Some(last), Some(null_first), Some(null_last)) => {
-      first.0 <= *null_last && *null_first <= last.0
-    }
-    _ => false,
-  }
 }
 
 /// Rejects identifiers outside the v2 range.

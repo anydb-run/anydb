@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use anydb_base::{ColId, KeyRange, OwnedDatum, PrefixRange, ScopeId};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableMeta};
 use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
+use anydb_tuple::RowKeyAad;
 use smallvec::SmallVec;
 use crate::{
   datum::{
@@ -191,9 +192,9 @@ impl TableStore {
     )?)
   }
 
-  /// Parses a stored row into a two-phase decoder.
-  pub fn prepare_row<'a>(&'a self, raw: &'a [u8]) -> Result<PreparedRow<'a>> {
-    parse_prepared_row(raw, self.decode_ctx())
+  /// Parses a stored row into a two-phase decoder, verifying its CRC32 against `aad`.
+  pub fn prepare_row<'a>(&'a self, raw: &'a [u8], aad: RowKeyAad<'_>) -> Result<PreparedRow<'a>> {
+    parse_prepared_row(raw, self.decode_ctx(), aad)
   }
 
   /// Catalog lookup tables shared by the row decoders.
@@ -205,21 +206,36 @@ impl TableStore {
   }
 
   /// Decodes a stored row with the requested projection.
-  pub fn decode(&self, raw: &[u8], projection: &[ColId]) -> Result<Vec<(ColId, OwnedDatum)>> {
-    decode_row_with_lookup(raw, projection, self.decode_ctx())
+  pub fn decode(
+    &self,
+    raw: &[u8],
+    projection: &[ColId],
+    aad: RowKeyAad<'_>,
+  ) -> Result<Vec<(ColId, OwnedDatum)>> {
+    decode_row_with_lookup(raw, projection, self.decode_ctx(), aad)
   }
 
   /// Decodes a stored row together with its writing transaction id.
   ///
   /// The row trailer is parsed once, so callers that expose `xmin` never scan
   /// the encoded row a second time.
-  pub fn decode_with_xmin(&self, raw: &[u8], projection: &[ColId]) -> Result<DecodedRowXmin> {
-    decode_row_with_xmin(raw, projection, self.decode_ctx())
+  pub fn decode_with_xmin(
+    &self,
+    raw: &[u8],
+    projection: &[ColId],
+    aad: RowKeyAad<'_>,
+  ) -> Result<DecodedRowXmin> {
+    decode_row_with_xmin(raw, projection, self.decode_ctx(), aad)
   }
 
   /// Decodes `projection` directly into dense values in projection order.
-  pub fn decode_projected(&self, raw: &[u8], projection: &[ColId]) -> Result<Vec<OwnedDatum>> {
-    decode_row_projected(raw, projection, self.decode_ctx())
+  pub fn decode_projected(
+    &self,
+    raw: &[u8],
+    projection: &[ColId],
+    aad: RowKeyAad<'_>,
+  ) -> Result<Vec<OwnedDatum>> {
+    decode_row_projected(raw, projection, self.decode_ctx(), aad)
   }
 
   /// Decodes `projection` into dense values together with its writing transaction id.
@@ -227,8 +243,9 @@ impl TableStore {
     &self,
     raw: &[u8],
     projection: &[ColId],
+    aad: RowKeyAad<'_>,
   ) -> Result<DecodedValueXmin> {
-    decode_row_projected_with_xmin(raw, projection, self.decode_ctx())
+    decode_row_projected_with_xmin(raw, projection, self.decode_ctx(), aad)
   }
 
   /// Decodes only `decode_slot_li` from `raw`, leaving other slots as `NULL`.
@@ -237,8 +254,9 @@ impl TableStore {
     raw: &[u8],
     projection: &[ColId],
     decode_slot_li: &[usize],
+    aad: RowKeyAad<'_>,
   ) -> Result<Vec<OwnedDatum>> {
-    decode_row_sparse(raw, projection, decode_slot_li, self.decode_ctx())
+    decode_row_sparse(raw, projection, decode_slot_li, self.decode_ctx(), aad)
   }
 
   /// Maintained index specification and lifecycle state at one position.

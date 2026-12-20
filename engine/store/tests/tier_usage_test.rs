@@ -2,8 +2,8 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
-  TierPolicy, TierWritePolicy,
+  ColId, DatabaseId, IndexId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
+  StorageTier, TableId, TierPolicy, TierWritePolicy,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
@@ -11,8 +11,8 @@ use anydb_catalog::{
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
-  Error, SqlTxn, SqlTxnCfg, TableStore, TxnUsageBuf, UsageDelta, UsageHolder, UsageObject,
-  encode_row_xmin,
+  Error, RowKeyAad, SqlTxn, SqlTxnCfg, TableStore, TxnUsageBuf, UsageDelta, UsageHolder,
+  UsageObject, encode_row_xmin,
 };
 use hio::MockRuntime;
 
@@ -92,7 +92,8 @@ fn delta(object_li: Vec<UsageObject>) -> UsageDelta {
 }
 
 fn row_byte(row: &[(ColId, OwnedDatum)]) -> Result<u64, Box<dyn error::Error>> {
-  let len = encode_row_xmin(row, 1)?.len();
+  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
+  let len = encode_row_xmin(row, 1, aad)?.len();
   Ok(u64::try_from(len)?)
 }
 

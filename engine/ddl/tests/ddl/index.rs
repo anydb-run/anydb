@@ -9,7 +9,7 @@ use anydb_ddl::{
 use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv::{GcCoordinator, KvClient};
 use anydb_kv_mock::MockCluster;
-use anydb_store::{TableStore, index_scope_range};
+use anydb_store::{RowKeyAad, TableStore, index_scope_range};
 use hio::MockRuntime;
 
 use super::common::{
@@ -29,11 +29,9 @@ async fn index_handle_li(
   let mut txn = begin(cluster).await?;
   for &id in handle_li {
     let handle = Handle::Int(id);
-    let raw = txn
-      .get(&store.row_key(&handle))
-      .await?
-      .ok_or("missing row")?;
-    let value_li = store.decode_projected(&raw, &projection)?;
+    let key = store.row_key(&handle);
+    let raw = txn.get(&key).await?.ok_or("missing row")?;
+    let value_li = store.decode_projected(&raw, &projection, RowKeyAad::new(txn.keyspace_id(), &key))?;
     let row = Row::from_field_li(projection.iter().copied().zip(value_li).collect());
     if let Some(write) = Maintainer::with_state(&spec, index.state).backfill(&row, &handle)? {
       let value = write.value.ok_or("unexpected index delete")?;

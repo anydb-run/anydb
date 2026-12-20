@@ -81,6 +81,10 @@ pub(super) struct CacheState {
   /// One deleted table must not scan every resident org, so a table
   /// invalidation walks only the windows that belong to that exact table.
   table_map: HashMap<TableKey, HashSet<AutoIdKey>>,
+  /// Resident keys grouped by `org_id` for O(k) org invalidation.
+  org_map: HashMap<u64, HashSet<AutoIdKey>>,
+  /// Resident keys grouped by `(org_id, db_id)` for O(k) database invalidation.
+  db_map: HashMap<(u64, u64), HashSet<AutoIdKey>>,
   /// Keys whose in-flight refill must be discarded after a durable reset.
   ///
   /// Only a key that is being refilled when a reset happens needs a fence, so
@@ -111,6 +115,8 @@ impl CacheState {
       entry,
       resident_map: HashMap::new(),
       table_map: HashMap::new(),
+      org_map: HashMap::new(),
+      db_map: HashMap::new(),
       leader_map: HashMap::new(),
       generation_map: HashMap::new(),
       generation_seq: 0,
@@ -298,15 +304,34 @@ impl CacheState {
       .then(|| (key.org_id(), key.db_id(), key.column_table_id()))
   }
 
-  /// Adds one resident key to its table bucket.
+  /// Adds one resident key to its org, database and table buckets.
   fn index_key(&mut self, key: AutoIdKey) {
+    self.org_map.entry(key.org_id()).or_default().insert(key);
+    self
+      .db_map
+      .entry((key.org_id(), key.db_id()))
+      .or_default()
+      .insert(key);
     if let Some(table_key) = Self::table_key_of(key) {
       self.table_map.entry(table_key).or_default().insert(key);
     }
   }
 
-  /// Removes one resident key from its table bucket.
+  /// Removes one resident key from its org, database and table buckets.
   fn unindex_key(&mut self, key: AutoIdKey) {
+    if let Some(bucket) = self.org_map.get_mut(&key.org_id()) {
+      bucket.remove(&key);
+      if bucket.is_empty() {
+        self.org_map.remove(&key.org_id());
+      }
+    }
+    let db_key = (key.org_id(), key.db_id());
+    if let Some(bucket) = self.db_map.get_mut(&db_key) {
+      bucket.remove(&key);
+      if bucket.is_empty() {
+        self.db_map.remove(&db_key);
+      }
+    }
     let Some(table_key) = Self::table_key_of(key) else {
       return;
     };
@@ -317,6 +342,22 @@ impl CacheState {
     if bucket.is_empty() {
       self.table_map.remove(&table_key);
     }
+  }
+
+  /// Resident keys of one org.
+  pub(super) fn org_key_li(&self, org_id: u64) -> Vec<AutoIdKey> {
+    self
+      .org_map
+      .get(&org_id)
+      .map_or_else(Vec::new, |bucket| bucket.iter().copied().collect())
+  }
+
+  /// Resident keys of one `(org_id, db_id)` pair.
+  pub(super) fn db_key_li(&self, org_id: u64, db_id: u64) -> Vec<AutoIdKey> {
+    self
+      .db_map
+      .get(&(org_id, db_id))
+      .map_or_else(Vec::new, |bucket| bucket.iter().copied().collect())
   }
 
   /// Resident keys of one exact table component.
@@ -528,26 +569,19 @@ impl CacheState {
       .collect()
   }
 
-  /// Trims the cache to `target` residents.
-  ///
-  /// The forced trim runs on an idle reclaim edge; the shared LRU keeps exact
-  /// recency for the hot insert/get path, so removing index-order entries here
-  /// only trades a little hit rate for a single small index.
+  /// Trims the cache to `target` residents by evicting from the LRU tail.
   pub(super) fn trim_to(&mut self, target: usize) -> usize {
-    let before = self.resident_map.len();
-    if before <= target {
-      return 0;
+    let mut dropped = 0_usize;
+    while self.entry.len() > target {
+      let Some((key, _)) = self.entry.pop_tail() else {
+        break;
+      };
+      self.resident_map.remove(&key);
+      self.unindex_key(key);
+      self.clear_fence(key);
+      dropped = dropped.saturating_add(1);
     }
-    let key_li: Vec<AutoIdKey> = self
-      .resident_map
-      .keys()
-      .copied()
-      .take(before - target)
-      .collect();
-    for key in key_li {
-      self.evict_key(key);
-    }
-    before - self.resident_map.len()
+    dropped
   }
 
   /// Releases the backing containers once every entry was evicted.
@@ -558,7 +592,11 @@ impl CacheState {
     self.entry.reclaim();
     self.resident_map.clear();
     self.table_map.clear();
+    self.org_map.clear();
+    self.db_map.clear();
     self.resident_map.shrink_to_fit();
     self.table_map.shrink_to_fit();
+    self.org_map.shrink_to_fit();
+    self.db_map.shrink_to_fit();
   }
 }

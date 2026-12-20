@@ -4,14 +4,14 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, HandleKind, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
 };
 use anydb_index::Handle;
-use anydb_store::{TableStore, decode_row, encode_row};
+use anydb_store::{RowKeyAad, TableStore, decode_row, encode_row};
 use jiff::Timestamp;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -66,17 +66,21 @@ fn date_timestamp_and_time_roundtrip_bc_and_infinity() -> TestResult {
   ]);
   let bc_date = -800_000;
   let bc_stamp = Timestamp::from_microsecond(-50_000_000_000_000_000)?;
+  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
   for (date, stamp, time) in [
     (i32::MAX, bc_stamp, -1_i64),
     (i32::MIN, bc_stamp, 1_i64),
     (bc_date, bc_stamp, 0_i64),
   ] {
-    let raw = encode_row(&[
-      (ColId::new(1), OwnedDatum::Date(date)),
-      (ColId::new(2), OwnedDatum::Timestamp(stamp)),
-      (ColId::new(3), OwnedDatum::Time(time)),
-    ])?;
-    let value_li = decode_row(&raw, &[ColId::new(1), ColId::new(2), ColId::new(3)], &meta)?;
+    let raw = encode_row(
+      &[
+        (ColId::new(1), OwnedDatum::Date(date)),
+        (ColId::new(2), OwnedDatum::Timestamp(stamp)),
+        (ColId::new(3), OwnedDatum::Time(time)),
+      ],
+      aad,
+    )?;
+    let value_li = decode_row(&raw, &[ColId::new(1), ColId::new(2), ColId::new(3)], &meta, aad)?;
     assert_eq!(value_li[0].1, OwnedDatum::Date(date));
     assert_eq!(value_li[1].1, OwnedDatum::Timestamp(stamp));
     assert_eq!(value_li[2].1, OwnedDatum::Time(time));

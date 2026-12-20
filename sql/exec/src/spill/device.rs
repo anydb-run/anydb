@@ -55,11 +55,6 @@ pub enum RunFilterKind {
     /// Common join type.
     ty: SqlType,
   },
-  /// Sorted-run digest over memcomparable keys.
-  Sorted {
-    /// Leading sort-key columns.
-    key_col_li: Vec<usize>,
-  },
 }
 
 /// One probe passed to a sealed run.
@@ -71,11 +66,6 @@ pub enum RunProbe {
     key: OwnedDatum,
     /// Common join type.
     ty: SqlType,
-  },
-  /// Memcomparable prefix probe of a sorted run.
-  Sorted {
-    /// Probe key bytes.
-    key: Vec<u8>,
   },
 }
 

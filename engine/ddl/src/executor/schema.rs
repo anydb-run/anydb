@@ -34,12 +34,11 @@ use crate::{
 const NODE_LEASE_PAGE: u32 = 256;
 /// Retries a schema-version CAS transaction before surfacing the conflict.
 const SCHEMA_CAS_RETRY_CNT: u32 = 8;
-/// Rescan interval while a convergence barrier waits on a lagging node.
-///
-/// A worker core receives node-lease updates only through the periodic scan,
-/// so a finite recheck interval lets it observe a freshly published lease
-/// instead of waiting the whole lease TTL.
-const CONVERGENCE_POLL_MS: u64 = 5;
+/// Initial fallback rescan interval while a convergence barrier waits on a
+/// lagging node; cross-core `SYS_NODE_LEASE` broadcasts wake it immediately.
+const CONVERGENCE_POLL_BASE_MS: u64 = 50;
+/// Maximum fallback rescan interval under exponential backoff.
+const CONVERGENCE_POLL_MAX_MS: u64 = 1_000;
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Publishes a schema version bump and its incremental diff atomically.
@@ -134,6 +133,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<()> {
     let mut timer = pin!(TimerSlot::new());
     let mut wake = self.node_wake.subscribe();
+    let mut poll_ms = CONVERGENCE_POLL_BASE_MS;
     loop {
       abort
         .check()
@@ -179,7 +179,7 @@ impl<B: KvClient> DdlExecutor<B> {
       if lagging_cnt == 0 {
         return Ok(());
       }
-      let poll = Instant::now().checked_add(Duration::from_millis(CONVERGENCE_POLL_MS));
+      let poll = Instant::now().checked_add(Duration::from_millis(poll_ms));
       if let Some(poll) = poll {
         deadline = Some(deadline.map_or(poll, |current| current.min(poll)));
       }
@@ -193,8 +193,12 @@ impl<B: KvClient> DdlExecutor<B> {
       };
       match select(abort.aborted(), select(wake.changed(), slot)).await {
         Either::Left(()) => return Err(Error::Timeout(TimeoutKind::Statement)),
-        // A lease broadcast or its expiry both re-scan the live set.
-        Either::Right(_) => {}
+        // A lease broadcast resets fallback polling to the base interval.
+        Either::Right(Either::Left(_)) => poll_ms = CONVERGENCE_POLL_BASE_MS,
+        // Timer expiry doubles the fallback interval up to the cap.
+        Either::Right(Either::Right(())) => {
+          poll_ms = poll_ms.saturating_mul(2).min(CONVERGENCE_POLL_MAX_MS);
+        }
       }
     }
   }
@@ -268,7 +272,7 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Wakes every barrier waiting on the aggregate node wake channel.
-  fn wake_node_barrier(&self) {
+  pub fn wake_node_barrier(&self) {
     let _ = self
       .node_wake
       .send_modify(|version| *version = version.wrapping_add(1));

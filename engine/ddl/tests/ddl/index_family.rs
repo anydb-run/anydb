@@ -19,7 +19,7 @@ use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{SqlTxn, TableStore};
+use anydb_store::{RowKeyAad, SqlTxn, TableStore};
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 
@@ -80,7 +80,11 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for TxnGinHost<'_, A, B> {
     let mut applied = 0;
     for (key, value) in page.row_li {
       let handle = page.store.decode_row_handle(key)?;
-      let value_li = page.store.decode_projected(value, &[self.col_id])?;
+      let value_li = page.store.decode_projected(
+        value,
+        &[self.col_id],
+        RowKeyAad::new(self.store.txn().keyspace_id(), key),
+      )?;
       if let Some(OwnedDatum::Text(text)) = value_li.first() {
         self
           .gin

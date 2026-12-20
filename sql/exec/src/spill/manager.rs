@@ -189,9 +189,6 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Seals one chunk into a run and attaches the requested filter.
-  ///
-  /// `RunFilterKind::Sorted` assumes the caller already ordered the rows under
-  /// its `SortKeySpec`; the manager never reorders a sorted run.
   pub async fn write_run<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     part: u16,
@@ -215,22 +212,6 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
           )?
           .to_blob()
           .map_or((None, 0), |blob| (Some(blob), 1))
-        }
-      }
-      RunFilterKind::Sorted { key_col_li } => {
-        let mut hash_li = Vec::with_capacity(chunk.row_len().saturating_mul(2));
-        let mut previous: Option<Vec<u8>> = None;
-        for row in 0..chunk.row_len() {
-          let key = sorted_key_at(chunk, row, key_col_li)?;
-          push_prefix_hash_after(previous.as_deref(), &key, DEFAULT_MAX_LEN, &mut hash_li);
-          previous = Some(key);
-        }
-        if hash_li.is_empty() {
-          (None, 0)
-        } else {
-          let digest = RangeDigest::from_unique_prefix_hash_li(&hash_li, DEFAULT_MAX_LEN)
-            .map_err(|_| Error::CorruptSpill("sorted digest build failed"))?;
-          (Some(range_blob(&digest)), 1)
         }
       }
     };
@@ -456,54 +437,6 @@ impl<D: SpillDevice + 'static> Drop for SpillManager<D> {
   fn drop(&mut self) {
     if let Ok(mut core) = self.core.try_borrow_mut() {
       core.clear();
-    }
-  }
-}
-
-/// Memcomparable key of the leading sort columns of one live batch row.
-///
-/// The key is built straight from the column lanes, so a sorted run never
-/// transposes the whole batch into row vectors.
-fn sorted_key_at(chunk: &DataChunk, row: usize, key_col_li: &[usize]) -> Result<Vec<u8>> {
-  let mut out = Vec::new();
-  for col in key_col_li {
-    let value = chunk.datum(row, *col).unwrap_or(Datum::Null);
-    let key = key_datum(value);
-    encode_key_li(&[key], &mut out).map_err(|_| Error::CorruptSpill("key encoding failed"))?;
-  }
-  Ok(out)
-}
-
-/// Memcomparable key of the leading sort columns.
-pub fn sorted_key(row: &[OwnedDatum], key_col_li: &[usize]) -> Result<Vec<u8>> {
-  let mut out = Vec::new();
-  for col in key_col_li {
-    let value = row.get(*col).unwrap_or(&OwnedDatum::Null);
-    let key = key_datum(value.as_datum());
-    encode_key_li(&[key], &mut out).map_err(|_| Error::CorruptSpill("key encoding failed"))?;
-  }
-  Ok(out)
-}
-
-fn key_datum(value: Datum<'_>) -> KeyDatum<'_> {
-  match value {
-    Datum::Null => KeyDatum::Null,
-    Datum::Int1(v) => KeyDatum::Int(i64::from(v)),
-    Datum::Int2(v) => KeyDatum::Int(i64::from(v)),
-    Datum::Int4(v) => KeyDatum::Int(i64::from(v)),
-    Datum::Int8(v) => KeyDatum::Int(v),
-    Datum::Uint1(v) => KeyDatum::Uint(u64::from(v)),
-    Datum::Uint2(v) => KeyDatum::Uint(u64::from(v)),
-    Datum::Uint4(v) => KeyDatum::Uint(u64::from(v)),
-    Datum::Uint8(v) => KeyDatum::Uint(v),
-    Datum::Float4(v) => KeyDatum::Float(f64::from(v)),
-    Datum::Float8(v) => KeyDatum::Float(v),
-    Datum::Bool(v) => KeyDatum::Int(i64::from(v)),
-    Datum::Text(v) => KeyDatum::Bytea(Cow::Borrowed(v.as_bytes())),
-    Datum::Bytea(v) => KeyDatum::Bytea(Cow::Borrowed(v)),
-    other => {
-      let raw = canonical_encode_datum_unified(other, SqlType::Unknown);
-      KeyDatum::Bytea(Cow::Owned(raw))
     }
   }
 }

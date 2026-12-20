@@ -3,22 +3,29 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{
-  decode_canonical_row, decode_row, encode_canonical_row, encode_row, encode_row_xmin,
+  RowKeyAad, decode_canonical_row, decode_row, encode_canonical_row, encode_row, encode_row_xmin,
 };
 use anydb_tuple::RowV2;
 use crc32fast::Hasher;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn frame_crc32(frame: &[u8]) -> u32 {
+fn test_aad() -> RowKeyAad<'static> {
+  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+}
+
+fn frame_crc32(frame: &[u8], aad: RowKeyAad<'_>) -> u32 {
   let crc_pos = frame.len() - 8;
   let mut hasher = Hasher::new();
   hasher.update(&frame[..crc_pos]);
   hasher.update(&frame[crc_pos + 4..]);
+  hasher.update(&aad.keyspace_id.api_v2_prefix());
+  hasher.update(aad.row_key);
+  hasher.update(&(aad.row_key.len() as u32).to_le_bytes());
   hasher.finalize()
 }
 
@@ -66,16 +73,17 @@ fn row_value_li() -> Vec<(ColId, OwnedDatum)> {
 fn xid_and_cid_round_trip_as_uint4_with_whole_frame_crc32() -> TestResult {
   let meta = table_meta();
   let value_li = row_value_li();
-  let raw = encode_row(&value_li)?;
+  let aad = test_aad();
+  let raw = encode_row(&value_li, aad)?;
 
   // Both columns use the minimal unsigned Row v2 width.
-  let parsed = RowV2::parse(&raw)?;
+  let parsed = RowV2::parse(&raw, aad)?;
   assert_eq!(parsed.get(2)?, Some([7_u8].as_slice()));
   assert_eq!(parsed.get(3)?, Some([9_u8].as_slice()));
   assert_eq!(parsed.extra(), 0);
 
   let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
-  let decoded = decode_row(&raw, &projection, &meta)?;
+  let decoded = decode_row(&raw, &projection, &meta, aad)?;
   assert_eq!(decoded, value_li);
   assert_eq!(decoded[1].1, OwnedDatum::Uint4(7));
   assert_eq!(decoded[2].1, OwnedDatum::Uint4(9));
@@ -84,13 +92,13 @@ fn xid_and_cid_round_trip_as_uint4_with_whole_frame_crc32() -> TestResult {
   assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
-    frame_crc32(&raw)
+    frame_crc32(&raw, aad)
   );
 
   let mut corrupt = raw;
   let last = corrupt.len() - 10;
   corrupt[last] ^= 0xFF;
-  assert!(decode_row(&corrupt, &projection, &meta).is_err());
+  assert!(decode_row(&corrupt, &projection, &meta, aad).is_err());
   Ok(())
 }
 
@@ -99,22 +107,23 @@ fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
   let meta = table_meta();
   let value_li = row_value_li();
   let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
+  let aad = test_aad();
 
   let canonical = encode_canonical_row(&value_li)?;
-  assert!(decode_row(&canonical, &projection, &meta).is_err());
+  assert!(decode_row(&canonical, &projection, &meta, aad).is_err());
   assert_eq!(decode_canonical_row(&canonical, &projection, &meta)?, value_li);
 
   let xmin = 0x1234_5678;
-  let tagged = encode_row_xmin(&value_li, xmin)?;
+  let tagged = encode_row_xmin(&value_li, xmin, aad)?;
   assert!(decode_canonical_row(&tagged, &projection, &meta).is_err());
-  assert_eq!(RowV2::parse(&tagged)?.extra(), xmin);
-  assert_eq!(decode_row(&tagged, &projection, &meta)?, value_li);
+  assert_eq!(RowV2::parse(&tagged, aad)?.extra(), xmin);
+  assert_eq!(decode_row(&tagged, &projection, &meta, aad)?, value_li);
 
   // Flipping the least significant bit of `xmin` must be rejected.
   let mut corrupt = tagged;
   let last = corrupt.len() - 4;
   corrupt[last] ^= 0x01;
-  assert!(decode_row(&corrupt, &projection, &meta).is_err());
-  assert!(decode_row(&corrupt, &[], &meta).is_err());
+  assert!(decode_row(&corrupt, &projection, &meta, aad).is_err());
+  assert!(decode_row(&corrupt, &[], &meta, aad).is_err());
   Ok(())
 }

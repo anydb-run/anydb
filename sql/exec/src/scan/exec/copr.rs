@@ -400,27 +400,6 @@ fn fill_columnar_lane(
   Ok(false)
 }
 
-/// Projects one flat coprocessor batch straight into typed column lanes.
-///
-/// Rows stay row-major-flat in [`CoprBatch`], so this is the single projection
-/// from the wire layout into the executor's columnar batch; no intermediate
-/// owning row vector is built.
-pub fn copr_chunk_of(
-  batch: &CoprBatch,
-  out_ty: &[SqlType],
-  default_li: &[Option<OwnedDatum>],
-  numeric_scale_li: &[Option<u16>],
-) -> Result<DataChunk> {
-  copr_chunk_slice(
-    batch,
-    0,
-    batch.row_cnt(),
-    out_ty,
-    default_li,
-    numeric_scale_li,
-  )
-}
-
 /// Borrows one wire payload without allocating when it already matches the
 /// declared type and scale.
 fn copr_borrowed<'a>(

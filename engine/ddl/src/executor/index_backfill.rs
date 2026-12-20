@@ -551,10 +551,11 @@ impl<B: KvClient> DdlExecutor<B> {
       .iter()
       .map(|handle| ctx.store.row_key(handle))
       .collect();
+    let keyspace_id = self.backend().keyspace().id();
     let raw_li = self
       .backend()
       .get(GetReq {
-        key_li,
+        key_li: key_li.clone(),
         ts,
         mode: ReadMode::Leader,
         budget,
@@ -563,11 +564,12 @@ impl<B: KvClient> DdlExecutor<B> {
       })
       .await?;
     let mut keep_li = Vec::with_capacity(chunk.len());
-    for ((mutation, handle), raw) in chunk.iter().zip(handle_li).zip(raw_li) {
+    for (((mutation, handle), key), raw) in chunk.iter().zip(handle_li).zip(&key_li).zip(raw_li) {
       let Some(raw) = raw else {
         continue;
       };
-      let value_li = decode_projected(ctx.store, &raw, ctx.projection)?;
+      let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
+      let value_li = decode_projected(ctx.store, &raw, ctx.projection, aad)?;
       let row = Row::from_field_li(value_li);
       let Some(current) = ctx.spec.entry(&row, &handle)? else {
         continue;
@@ -661,13 +663,15 @@ async fn scan_page<B: KvClient>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<Pag
   if pair_li.is_empty() {
     return Ok(PageResult::default());
   }
+  let keyspace_id = ctx.backend.keyspace().id();
   let maintainer = Maintainer::with_state(ctx.spec, ctx.index.state);
   let mut entry_li = Vec::with_capacity(pair_li.len());
   for (pos, (key, raw)) in pair_li.iter().enumerate() {
     if pos % ABORT_CHECK_STRIDE == 0 && ctx.abort.is_aborted() {
       return Err(Error::Timeout(TimeoutKind::Statement));
     }
-    let value_li = decode_projected(ctx.store, raw, ctx.projection)?;
+    let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
+    let value_li = decode_projected(ctx.store, raw, ctx.projection, aad)?;
     let handle = ctx.store.decode_row_handle(key)?;
     let row = Row::from_field_li(value_li);
     let Some(write) = maintainer.backfill(&row, &handle)? else {

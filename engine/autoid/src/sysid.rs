@@ -7,6 +7,7 @@
 //! can be added or restarted without any coordination RPC.
 
 use core::{cell::Cell, ops::RangeInclusive};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{
   DatabaseId, EngineKind, OrgId, PhysExtent, RoleId, SchemaId, ScopeId, TableId, TimeoutBudget,
@@ -58,11 +59,17 @@ pub struct SysIdAllocator<S: AutoIdStore> {
 }
 
 impl<S: AutoIdStore> SysIdAllocator<S> {
-  /// Creates an allocator around `store`.
+  /// Creates an allocator around `store` with a randomized initial shard offset.
   pub fn new(store: S, cfg: AutoIdCfg) -> Result<Self> {
+    let cache = BoundedAutoIdCache::new(store, cfg)?;
+    let time_ns = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |dur| dur.as_nanos() as u64);
+    let addr = (&raw const cache) as usize as u64;
+    let seed = biject64(time_ns ^ addr.rotate_left(17));
     Ok(Self {
-      cache: BoundedAutoIdCache::new(store, cfg)?,
-      shard_seq: Cell::new(0),
+      cache,
+      shard_seq: Cell::new(seed),
     })
   }
 
@@ -300,13 +307,18 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     check_budget(&budget)?;
     let kind = AutoIdKind::PhysExtent;
     let key = AutoIdKey::system(kind, 0, 0);
-    // Reading the durable watermark is side-effect free when it already sits
-    // above zero, so the level follows the shared cursor.
-    let watermark = self
-      .cache
-      .store()
-      .rebase(key, 0, kind.max_val(), budget)
-      .await?;
+    // Read the durable watermark only once on a cold cache; warm allocations
+    // follow the locally cached upper bound with zero extra `rebase(0)` RPC.
+    let watermark = match self.cache.cached_end(key) {
+      Some(end) => end,
+      None => {
+        self
+          .cache
+          .store()
+          .rebase(key, 0, kind.max_val(), budget)
+          .await?
+      }
+    };
     let size = PHYS_EXTENT_SIZE[extent_level(watermark)];
     let range = self
       .cache

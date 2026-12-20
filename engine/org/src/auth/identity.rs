@@ -122,6 +122,8 @@ pub(crate) struct IdentityCache {
   org_hash_bucket: HashMap<u64, Vec<IdentityKey>>,
   /// Newest identity of each org, used for org-wide metadata probes.
   org_index: HashMap<OrgId, IdentityKey>,
+  /// All resident identities grouped by org id for O(1)-miss org invalidation.
+  org_keys: HashMap<OrgId, Vec<IdentityKey>>,
   /// Newest identity of each engine, used for allocation probes.
   engine_index: HashMap<(OrgId, EngineKind), IdentityKey>,
   bytes: usize,
@@ -136,6 +138,7 @@ impl IdentityCache {
       name_index: HashMap::new(),
       org_hash_bucket: HashMap::new(),
       org_index: HashMap::new(),
+      org_keys: HashMap::new(),
       engine_index: HashMap::new(),
       bytes: 0,
       budget,
@@ -237,14 +240,17 @@ impl IdentityCache {
       .or_default()
       .push(key);
     self.org_index.insert(org_id, key);
+    self.org_keys.entry(org_id).or_default().push(key);
     self.engine_index.insert((org_id, role.engine), key);
     entry
   }
 
   pub(crate) fn forget_org(&mut self, org_id: OrgId) {
-    let removed = self.lru.remove_where(|key, _| key.0 == org_id);
-    for (key, entry) in removed {
-      self.unlink(key, &entry);
+    let Some(key_li) = self.org_keys.remove(&org_id) else {
+      return;
+    };
+    for key in key_li {
+      self.forget(key);
     }
   }
 
@@ -269,6 +275,7 @@ impl IdentityCache {
     self.name_index.clear();
     self.org_hash_bucket.clear();
     self.org_index.clear();
+    self.org_keys.clear();
     self.engine_index.clear();
     self.bytes = 0;
   }
@@ -311,6 +318,15 @@ impl IdentityCache {
     }
     if self.org_index.get(&key.0) == Some(&key) {
       self.org_index.remove(&key.0);
+    }
+    let org_empty = if let Some(bucket) = self.org_keys.get_mut(&key.0) {
+      bucket.retain(|candidate| *candidate != key);
+      bucket.is_empty()
+    } else {
+      false
+    };
+    if org_empty {
+      self.org_keys.remove(&key.0);
     }
     if self.engine_index.get(&(key.0, key.1)) == Some(&key) {
       self.engine_index.remove(&(key.0, key.1));

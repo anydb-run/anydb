@@ -526,6 +526,7 @@ pub(crate) fn decode_projected(
   store: &anydb_store::TableStore,
   raw: &[u8],
   projection: &[ColId],
+  aad: anydb_store::RowKeyAad<'_>,
 ) -> Result<Vec<(ColId, anydb_base::OwnedDatum)>> {
-  Ok(decode_row(raw, projection, store.meta())?)
+  Ok(decode_row(raw, projection, store.meta(), aad)?)
 }

@@ -6,7 +6,7 @@ use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, In
 use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
-  Error, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_xmin,
+  Error, RowKeyAad, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_xmin,
   parse_prepared_row,
 };
 use anydb_tuple::RowV2;
@@ -182,16 +182,17 @@ fn row_default_is_not_written_at_insert_time() -> TestResult {
     meta.column_li.push(column);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    // Historical row written before column 3 existed.
-    let historical = encode_row_xmin(&row_a(), 0)?;
-    txn.put(&store.row_key(&Handle::Int(1)), &historical)?;
-    txn.commit().await?;
     let key = store.row_key(&Handle::Int(1));
+    let aad = RowKeyAad::new(txn.keyspace_id(), &key);
+    // Historical row written before column 3 existed.
+    let historical = encode_row_xmin(&row_a(), 0, aad)?;
+    txn.put(&key, &historical)?;
+    txn.commit().await?;
     let codec = cluster.codec("anydb")?;
     let raw = cluster
       .get_value(&codec.pack_key(&key), u64::MAX)
       .ok_or("missing row")?;
-    let parsed = RowV2::parse(&raw)?;
+    let parsed = RowV2::parse(&raw, aad)?;
     assert!(parsed.get(3)?.is_none());
 
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -244,7 +245,11 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
   rt.block_on(async {
     let cluster = MockCluster::new();
     let meta = table_meta(None);
-    let raw = encode_row_xmin(&row_a(), 0)?;
+    let default_store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let codec = cluster.codec("anydb")?;
+    let key = default_store.row_key(&Handle::Int(1));
+    let aad = RowKeyAad::new(codec.id(), &key);
+    let raw = encode_row_xmin(&row_a(), 0, aad)?;
 
     // An empty projection still authenticates the stored row before returning.
     let mut corrupt_empty = vec![0xFF; 8];
@@ -253,11 +258,11 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
       meta: &meta,
       col_slot_by_id: &[],
     };
-    assert!(decode_row_projected(&corrupt_empty, &[], ctx).is_err());
+    assert!(decode_row_projected(&corrupt_empty, &[], ctx, aad).is_err());
 
     // Two-phase selective PreparedRow decode matches full decode.
     let proj = [ColId::new(1), ColId::new(2)];
-    let prepared = parse_prepared_row(&raw, ctx)?;
+    let prepared = parse_prepared_row(&raw, ctx, aad)?;
     let mut partial = vec![OwnedDatum::Null; 2];
     prepared.decode_slot_li(&proj, &[0], &mut partial)?;
     assert_eq!(partial[0], OwnedDatum::Int8(1));
@@ -266,12 +271,11 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
     assert_eq!(partial[1], OwnedDatum::Text("alpha".into()));
 
     // Payload corruption is rejected by direct decode and the table store alike.
-    let default_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut corrupt = raw.clone();
     let last = corrupt.len() - 10;
     corrupt[last] ^= 0xFF;
-    assert!(decode_row_projected(&corrupt, &proj, ctx).is_err());
-    assert!(default_store.decode_projected(&corrupt, &proj).is_err());
+    assert!(decode_row_projected(&corrupt, &proj, ctx, aad).is_err());
+    assert!(default_store.decode_projected(&corrupt, &proj, aad).is_err());
 
     // Roundtrip scan_projected_row_li against MockCluster overlay + snapshot.
     let mut txn = SqlTxn::begin(

@@ -3,11 +3,11 @@
 use core::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use anydb_base::{BoundedLru, DatabaseId, OrgId, SqlType, TableId};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, TableId};
 use ihash::IHasher;
 
 use super::{
-  MAX_CAP, PlanCache, PlanKey, PlanKeyRef, PlanScopeRef,
+  MAX_CAP, PlanCache, PlanKey, PlanKeyRef,
   heap::{no_heap, plan_key_bytes},
 };
 
@@ -129,55 +129,6 @@ impl<V: 'static> PlanCache<V> {
     }
   }
 
-  /// Looks up a borrowed scope without owning the search path or time zone.
-  ///
-  /// The probe still refreshes recency counters through [`Self::get_ref`];
-  /// use [`Self::probe_with_scope`] when the caller must not touch the cache
-  /// state at all.
-  pub fn get_with_scope(
-    &mut self,
-    scope: PlanScopeRef<'_>,
-    param_type_li: &[SqlType],
-    normalized_sql: &str,
-    table_ver_li: &[(TableId, u64)],
-  ) -> Option<Rc<V>> {
-    self.get_ref(scope.key_ref(param_type_li, normalized_sql, table_ver_li))
-  }
-
-  /// Read-only borrowed lookup that leaves counters and recency untouched.
-  ///
-  /// This is the probe a plan cache can run while another borrow already holds
-  /// the cache; it never allocates and never mutates.
-  pub fn probe_with_scope(
-    &self,
-    scope: PlanScopeRef<'_>,
-    param_type_li: &[SqlType],
-    normalized_sql: &str,
-    table_ver_li: &[(TableId, u64)],
-  ) -> Option<Rc<V>> {
-    let key = scope.key_ref(param_type_li, normalized_sql, table_ver_li);
-    self
-      .lru
-      .probe_hashed(hash_ref(&key), |stored| stored.eq_ref(&key), Rc::clone)
-  }
-
-  /// Returns the cached plan or builds, stores and returns a new one.
-  ///
-  /// A builder that returns `None` leaves the cache unchanged and still
-  /// counts as a miss.
-  pub fn get_or_insert(
-    &mut self,
-    key: PlanKey,
-    build: impl FnOnce(&PlanKey) -> Option<Rc<V>>,
-  ) -> Option<Rc<V>> {
-    if let Some(value) = self.get(&key) {
-      return Some(value);
-    }
-    let value = build(&key)?;
-    self.insert(key, Rc::clone(&value));
-    Some(value)
-  }
-
   /// Stores one value, evicting the least recently used plan when full.
   ///
   /// An already resident key is replaced in place and [`BoundedLru::insert`]
@@ -242,31 +193,6 @@ impl<V: 'static> PlanCache<V> {
       .map(|(key, value)| self.entry_bytes(key, value))
       .sum();
     self.size_bytes = self.size_bytes.saturating_sub(dropped_bytes);
-  }
-
-  /// Drops every plan whose key is not from `epoch`.
-  pub fn retain_epoch(&mut self, epoch: u64) {
-    let dropped = self.lru.remove_where(|key, _| key.epoch != epoch);
-    self.release_bytes(&dropped);
-  }
-
-  /// Drops every plan whose own table-version vector no longer matches.
-  ///
-  /// A plan that read `t1` stays cached when `t2` changes; only a bump of a
-  /// version the plan recorded invalidates it, and a table missing from
-  /// `current` counts as dropped, so every plan that read it is invalidated
-  /// too. A plan with an empty vector was compiled without table versions and
-  /// is left untouched.
-  pub fn retain_versions(&mut self, current: &[(TableId, u64)]) {
-    let dropped = self.lru.remove_where(|key, _| {
-      key.table_ver_li.iter().any(|(table_id, version)| {
-        current
-          .iter()
-          .find(|(current_id, _)| current_id == table_id)
-          .is_none_or(|(_, current_version)| current_version != version)
-      })
-    });
-    self.release_bytes(&dropped);
   }
 
   /// Drops stale plans of one `(org_id, db_id)` scope.

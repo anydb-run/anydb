@@ -70,26 +70,6 @@ impl<B: KvClient> SortedExec<B> {
     self
   }
 
-  /// Digest filter of one sorted run.
-  ///
-  /// The memcomparable digest is only monotone for ascending keys, so a sort
-  /// with any descending key drops the filter instead of risking a false
-  /// negative.
-  fn run_filter(&self) -> RunFilterKind {
-    if self.key_li.is_empty()
-      || self
-        .key_li
-        .iter()
-        .any(|key| key.dir != SortDir::Asc || key.null_order != NullOrder::First)
-    {
-      RunFilterKind::None
-    } else {
-      RunFilterKind::Sorted {
-        key_col_li: self.key_li.iter().map(|key| key.col).collect(),
-      }
-    }
-  }
-
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -232,7 +212,7 @@ impl<B: KvClient> SortedExec<B> {
         )?;
         let out_chunk = gather_chunk(&self.out_ty, &chunk_li, &entry_li, ctx)?;
         manager
-          .write_run(0, &out_chunk, self.run_filter(), ctx)
+          .write_run(0, &out_chunk, RunFilterKind::None, ctx)
           .await?;
         chunk_li.clear();
         entry_li.clear();
@@ -261,7 +241,7 @@ impl<B: KvClient> SortedExec<B> {
     if !entry_li.is_empty() {
       let out_chunk = gather_chunk(&self.out_ty, &chunk_li, &entry_li, ctx)?;
       manager
-        .write_run(0, &out_chunk, self.run_filter(), ctx)
+        .write_run(0, &out_chunk, RunFilterKind::None, ctx)
         .await?;
     }
     self.start_merge(manager, ctx).await?;

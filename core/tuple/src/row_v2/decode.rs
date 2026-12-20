@@ -5,29 +5,31 @@ use core::result::Result as CoreResult;
 use zerocopy::FromBytes;
 
 use super::{
-  FLAG_BIG, FLAG_CHECKSUM, FLAG_MASK, ID_MAX, ID_MIN, ROW_VERSION, RowCell, RowV2, RowV2Header,
-  SMALL_ID_MAX, checksum::verify_checksum_trailer,
+  FLAG_BIG, FLAG_CHECKSUM, FLAG_MASK, ID_MAX, ID_MIN, ROW_VERSION, RowCell, RowKeyAad, RowV2,
+  RowV2Header, SMALL_ID_MAX, checksum::verify_checksum_trailer,
 };
 use crate::error::{Error, Result};
 
 impl<'a> RowV2<'a> {
-  /// Splits a persistent frame, validates its structure and verifies whole-frame CRC32.
+  /// Splits a persistent frame, validates its structure and verifies whole-frame CRC32 bound to `aad`.
   ///
-  /// Strictly rejects plain tail-less frames, five-byte trailers and unknown
-  /// checksum trailer versions.
-  pub fn parse(origin: &'a [u8]) -> Result<Self> {
-    Self::parse_inner(origin, true)
+  /// Strictly rejects plain tail-less frames, five-byte trailers, unknown
+  /// checksum trailer versions and frames authenticated for another row key
+  /// or keyspace.
+  pub fn parse(origin: &'a [u8], aad: RowKeyAad<'_>) -> Result<Self> {
+    Self::parse_inner(origin, Some(aad))
   }
 
   /// Splits a plain tail-less frame for canonical temporary comparisons.
   ///
   /// Strictly rejects frames carrying `FLAG_CHECKSUM`.
   pub fn parse_plain(origin: &'a [u8]) -> Result<Self> {
-    Self::parse_inner(origin, false)
+    Self::parse_inner(origin, None)
   }
 
   /// Shared single-pass frame parser and structural validator.
-  fn parse_inner(origin: &'a [u8], expect_checksum: bool) -> Result<Self> {
+  fn parse_inner(origin: &'a [u8], expected_aad: Option<RowKeyAad<'_>>) -> Result<Self> {
+    let expect_checksum = expected_aad.is_some();
     let (header, mut cursor) =
       RowV2Header::ref_from_prefix(origin).map_err(|_| Error::UnexpectedEof("row v2 header"))?;
     if header.version != ROW_VERSION {
@@ -121,11 +123,12 @@ impl<'a> RowV2<'a> {
       null_id,
       offset_raw,
       value,
+      byte_len: origin.len(),
       extra: 0,
     };
     row.validate_structure()?;
-    if let Some(pos) = trailer_pos {
-      row.extra = verify_checksum_trailer(origin, pos)?;
+    if let (Some(pos), Some(aad)) = (trailer_pos, expected_aad) {
+      row.extra = verify_checksum_trailer(origin, pos, aad)?;
     }
     Ok(row)
   }

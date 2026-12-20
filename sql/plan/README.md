@@ -106,7 +106,7 @@ The optimizer then clamps all key ranges to `[0x04 || u64_be(scope_id), 0x04 || 
 
 ## Plan Cache
 
-`PlanCache` is shared per-core via `Rc<RefCell<...>>`, evicted by CLOCK, with capacity and hit rate directly readable. `PlanKey` pins the dialect engine, catalog epoch, org, database, role, row-level-security bypass, `search_path`, time zone, parameter types, and normalized SQL; a change in any one of these yields a separate entry. `PlanScope::new` explicitly takes the engine to prevent plans from being defaulted to PostgreSQL when multiple dialects share the cache. `retain_epoch` discards plans from old epochs after DDL or statistics updates.
+`PlanCache` is shared per-core via `Rc<RefCell<...>>`, evicted by CLOCK, with capacity and hit rate directly readable. `PlanKey` pins the dialect engine, catalog epoch, org, database, role, row-level-security bypass, `search_path`, time zone, parameter types, and normalized SQL; a change in any one of these yields a separate entry. `PlanScope::new` explicitly takes the engine to prevent plans from being defaulted to PostgreSQL when multiple dialects share the cache. `retain_table_versions` discards stale plans scoped to a database after DDL or statistics updates.
 
 ## Interface
 

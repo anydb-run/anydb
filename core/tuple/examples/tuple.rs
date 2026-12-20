@@ -1,7 +1,8 @@
 //! Encode and read a row, then compare two vectors.
 
+use anydb_base::KeyspaceId;
 use anydb_tuple::{
-  KeyDatum, RowFieldLen, RowV2, VectorFloat32Ref, encode_key, encode_row_layout_xmin,
+  KeyDatum, RowFieldLen, RowKeyAad, RowV2, VectorFloat32Ref, encode_key, encode_row_layout_xmin,
 };
 
 fn main() -> Result<(), anydb_tuple::Error> {
@@ -10,6 +11,10 @@ fn main() -> Result<(), anydb_tuple::Error> {
   let mut row = Vec::new();
   row.extend_from_slice(&id);
   row.extend_from_slice(text);
+  let aad = RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x03\x80\x00\x00\x00\x00\x00\x00\x07",
+  );
   encode_row_layout_xmin(
     &[
       RowFieldLen::new(1, Some(id.len())),
@@ -18,8 +23,9 @@ fn main() -> Result<(), anydb_tuple::Error> {
     ],
     &mut row,
     0,
+    aad,
   )?;
-  let parsed = RowV2::parse(&row)?;
+  let parsed = RowV2::parse(&row, aad)?;
   assert_eq!(parsed.get(2)?, Some(text.as_slice()));
   assert_eq!(parsed.get(3)?, None);
   assert!(parsed.is_null(3));
