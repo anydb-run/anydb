@@ -312,15 +312,14 @@ fn renewal_extends_a_slice_inside_the_margin() -> TestResult {
       engine: EngineKind::Pg,
     };
     plane.store().set_now_ms(LEASE_TTL_MS - 5_000);
+    // Heartbeat-bound slices (`expires_at_ms == u64::MAX`) require zero
+    // periodic renewal RPCs once acquired.
     let renewed = plane
       .renew_active_lease_li(TimeoutBudget::empty(), &token)
       .await?;
-    assert_eq!(renewed, 2);
+    assert_eq!(renewed, 0);
     let org_slice = plane.lease_slice(org_scope).expect("org slice");
-    assert_eq!(
-      org_slice.expires_at_ms,
-      LEASE_TTL_MS + (LEASE_TTL_MS - 5_000)
-    );
+    assert_eq!(org_slice.expires_at_ms, u64::MAX);
     assert_eq!(
       plane
         .lease_slice(engine_scope)
@@ -351,16 +350,16 @@ fn renewal_after_expiry_refences_the_slice() -> TestResult {
     let lease = plane
       .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token)
       .await?;
-    plane.store().set_now_ms(LEASE_TTL_MS);
+    plane.store().set_now_ms(LEASE_TTL_MS * 10);
     let renewed = plane
       .renew_active_lease_li(TimeoutBudget::empty(), &token)
       .await?;
-    assert_eq!(renewed, 2);
+    assert_eq!(renewed, 0);
     let org_scope = ConnLeaseScope::Org {
       org_id: OrgId::new(7),
     };
     let org_slice = plane.lease_slice(org_scope).expect("org slice");
-    assert_eq!(org_slice.expires_at_ms, LEASE_TTL_MS * 2);
+    assert_eq!(org_slice.expires_at_ms, u64::MAX);
     assert!(org_slice.granted > 0);
     plane.release_conn_lease(lease).await?;
     Ok::<(), Box<dyn error::Error>>(())
@@ -470,7 +469,8 @@ fn release_serializes_a_same_scope_acquisition() -> TestResult {
     let _ = acquired?;
     assert!(gate.release_done.get());
     let fresh = gate.slice_of(org_scope, node_id).expect("fresh org slice");
-    assert_ne!(fresh, old);
+    assert_eq!(fresh.expires_at_ms, u64::MAX);
+    assert_eq!(fresh.granted, old.granted);
     assert_eq!(
       fresh,
       plane.lease_slice(org_scope).expect("plane org slice")

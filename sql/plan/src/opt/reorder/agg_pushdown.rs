@@ -576,7 +576,11 @@ fn push_agg_recursive(
               }
             }
           }
-          JoinKind::Full => unpushable_aggs.extend(const_aggs),
+          JoinKind::Full
+          | JoinKind::Semi
+          | JoinKind::AntiSemi
+          | JoinKind::LeftOuterSemi
+          | JoinKind::AntiLeftOuterSemi => unpushable_aggs.extend(const_aggs),
         }
       }
     }

@@ -35,7 +35,14 @@ impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder<B>, B: KvClient>
       PlanNode::Window(win) => {
         Some(win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize)
       }
-      PlanNode::Join(join) => Some(self.plan_width(join.left)? + self.plan_width(join.right)?),
+      PlanNode::Join(join) => {
+        let lw = self.plan_width(join.left)?;
+        match join.kind {
+          AstJoinKind::Semi | AstJoinKind::AntiSemi => Some(lw),
+          AstJoinKind::LeftOuterSemi | AstJoinKind::AntiLeftOuterSemi => Some(lw + 1),
+          _ => Some(lw + self.plan_width(join.right)?),
+        }
+      }
       PlanNode::SetOp { left, .. } => self.plan_width(*left),
       PlanNode::ViewScan(_)
       | PlanNode::SysViewScan(_)

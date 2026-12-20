@@ -48,7 +48,8 @@ pub use prune::{ColumnTyLookup, prune_columns, prune_columns_narrow_filters};
 pub use read::{CoprDispatch, ReadStrategy, ReplicaRead, StaleRead};
 pub use reorder::{ReorderReport, estimate_plan_cost, reorder_join};
 pub use splitter::{
-  AggAnalysis, DagRuntimeStat, ExistsPartialAggKind, ExistsPartialAggSpec, LeafPushdown,
+  AggAnalysis, DagRuntimeStat, ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec,
+  LeafPushdown,
   LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PlanCost, PushdownPlan,
   RuntimeFilterHint, RuntimeFilterKind, SplitterCtx, TiKvExec, TiKvPushdownSplitter, VectorTopN,
   analyze_aggregate, analyze_exists_partial_agg, binary_ne_minmax_safe, conjunct_li,

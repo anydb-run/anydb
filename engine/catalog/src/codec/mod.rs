@@ -50,6 +50,8 @@ const TAG_ORACLE_TABLE_EXT: u16 = 3;
 const TAG_ENUM_OID_EXT: u16 = 4;
 /// TLV tag of a [`PartitionMeta`] record.
 const TAG_PARTITION_EXT: u16 = 5;
+/// TLV tag listing `ColId`s with `has_non_finite_numeric == true`.
+const TAG_NON_FINITE_NUMERIC_EXT: u16 = 6;
 
 /// Minimum wire width of one encoded column descriptor.
 const COLUMN_MIN_WIRE: usize = 21;

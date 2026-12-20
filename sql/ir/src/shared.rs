@@ -17,6 +17,37 @@ pub enum JoinKind {
   Full,
   /// `CROSS JOIN`.
   Cross,
+  /// `SEMI JOIN` (`EXISTS` / `IN` decorrelation; emits left rows with a match).
+  Semi,
+  /// `ANTI SEMI JOIN` (`NOT EXISTS` decorrelation; emits left rows with no match).
+  AntiSemi,
+  /// `LEFT OUTER SEMI JOIN` (emits every left row plus a match boolean flag).
+  LeftOuterSemi,
+  /// `ANTI LEFT OUTER SEMI JOIN` (emits every left row plus a non-match boolean flag).
+  AntiLeftOuterSemi,
+}
+
+impl JoinKind {
+  /// Whether this join is any semi or anti-semi flavour.
+  #[inline]
+  pub const fn is_semi(self) -> bool {
+    matches!(
+      self,
+      Self::Semi | Self::AntiSemi | Self::LeftOuterSemi | Self::AntiLeftOuterSemi
+    )
+  }
+
+  /// Whether this join preserves every left row and appends one boolean match column.
+  #[inline]
+  pub const fn is_outer_semi(self) -> bool {
+    matches!(self, Self::LeftOuterSemi | Self::AntiLeftOuterSemi)
+  }
+
+  /// Whether this join outputs only left-side columns.
+  #[inline]
+  pub const fn emits_left_only(self) -> bool {
+    matches!(self, Self::Semi | Self::AntiSemi)
+  }
 }
 
 /// Sort direction for an `ORDER BY` item or an index column.

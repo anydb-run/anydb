@@ -45,6 +45,8 @@ pub struct ColumnHint {
   pub collation: CollationHint,
   /// Whether the column rejects `NULL`.
   pub not_null: bool,
+  /// Whether a `numeric` column is proven free of `NaN`/`±Infinity` sentinels.
+  pub numeric_finite: bool,
 }
 
 impl ColumnHint {
@@ -57,6 +59,7 @@ impl ColumnHint {
       numeric_scale: None,
       collation: CollationHint::C,
       not_null: false,
+      numeric_finite: true,
     }
   }
 
@@ -69,6 +72,7 @@ impl ColumnHint {
       numeric_scale: Some(scale),
       collation: CollationHint::C,
       not_null: false,
+      numeric_finite: true,
     }
   }
 
@@ -80,15 +84,24 @@ impl ColumnHint {
     self
   }
 
+  /// Marks a `numeric` column that may hold non-finite sentinel values.
+  #[inline]
+  #[must_use]
+  pub const fn with_non_finite_numeric(mut self) -> Self {
+    self.numeric_finite = false;
+    self
+  }
+
   /// Whether this slot can reach TiKV without exceeding its decimal domain.
   ///
   /// TiKV 9 caps `MyDecimal` at 38 digits of precision and 30 digits of
-  /// scale, so a `numeric` slot needs both bounds known and inside those
-  /// caps. Non-`numeric` slots carry no such constraint.
+  /// scale, so a `numeric` slot needs both bounds known, inside those caps,
+  /// and proven free of `NaN`/`±Infinity` sentinels. Non-`numeric` slots
+  /// carry no such constraint.
   #[inline]
   pub const fn is_numeric_pushable(self) -> bool {
     !matches!(self.kind, SqlType::Numeric)
-      || kind::numeric_bound_safe(self.numeric_prec, self.numeric_scale)
+      || (self.numeric_finite && kind::numeric_bound_safe(self.numeric_prec, self.numeric_scale))
   }
 }
 

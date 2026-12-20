@@ -1,6 +1,11 @@
-//! Idle slice release, immediate shutdown flush and conn-map shrinking.
+//! Idle slice release, bounded-concurrency shutdown flush and conn-map shrinking.
 
-use core::time::Duration;
+use core::{
+  future::{Future, poll_fn},
+  pin::Pin,
+  task::Poll,
+  time::Duration,
+};
 use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, guarded};
@@ -21,6 +26,8 @@ use crate::{
 
 /// Deadline granted to one release that carries no caller budget.
 const LEASE_RELEASE_TIMEOUT_MS: u64 = 5_000;
+/// Maximum number of concurrent release RPCs issued by one batch sweep.
+pub(super) const BATCH_RELEASE_CONCURRENCY: usize = 32;
 
 /// Bounded budget of one return that must outlive an aborted acquisition.
 pub(super) fn release_budget() -> TimeoutBudget {
@@ -31,13 +38,90 @@ pub(super) fn release_budget() -> TimeoutBudget {
   )
 }
 
+/// Derives the per-item duration granted to every scope in one batch release.
+///
+/// Each item starts a fresh deadline from this duration when it enters the
+/// concurrency window, so a slow or failing sibling never exhausts the budget
+/// of later scopes.
+fn per_item_duration(caller: TimeoutBudget) -> Duration {
+  let default_limit = Duration::from_millis(LEASE_RELEASE_TIMEOUT_MS);
+  match caller.earliest_deadline_kind() {
+    Some((deadline, _)) => deadline
+      .saturating_duration_since(Instant::now())
+      .clamp(Duration::from_millis(1), default_limit),
+    None => default_limit,
+  }
+}
+
+/// Builds a fresh independent budget for one batch item.
+fn item_budget(limit: Duration) -> TimeoutBudget {
+  TimeoutBudget::new(Instant::now().checked_add(limit), None, None)
+}
+
+/// Polls up to `limit` futures concurrently until every item completes.
+///
+/// A sliding window refills finished slots immediately so one slow scope
+/// never blocks the remaining slots from releasing their quotas.
+async fn run_bounded<T, F, Fut>(
+  item_li: Vec<T>,
+  limit: usize,
+  mut make: F,
+) -> (usize, Option<Error>)
+where
+  F: FnMut(T) -> Fut,
+  Fut: Future<Output = Result<bool>>,
+{
+  let mut iter = item_li.into_iter();
+  let cap = limit.max(1);
+  let mut active_li: Vec<Pin<Box<Fut>>> = Vec::with_capacity(cap);
+  let mut released = 0_usize;
+  let mut failure: Option<Error> = None;
+  for item in iter.by_ref().take(cap) {
+    active_li.push(Box::pin(make(item)));
+  }
+  while !active_li.is_empty() {
+    let outcome_li = poll_fn(|cx| {
+      let mut done_li = Vec::new();
+      let mut idx = 0_usize;
+      while idx < active_li.len() {
+        match active_li[idx].as_mut().poll(cx) {
+          Poll::Ready(res) => {
+            active_li.swap_remove(idx);
+            done_li.push(res);
+          }
+          Poll::Pending => idx = idx.saturating_add(1),
+        }
+      }
+      if done_li.is_empty() {
+        Poll::Pending
+      } else {
+        Poll::Ready(done_li)
+      }
+    })
+    .await;
+    for res in outcome_li {
+      match res {
+        Ok(true) => released = released.saturating_add(1),
+        Ok(false) => {}
+        Err(error) => {
+          failure.get_or_insert(error);
+        }
+      }
+    }
+    while active_li.len() < cap
+      && let Some(item) = iter.next()
+    {
+      active_li.push(Box::pin(make(item)));
+    }
+  }
+  (released, failure)
+}
+
 impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
   /// Deletes every idle slice whose disconnect grace already elapsed.
   ///
-  /// The infra core calls this periodically. A scope that a new connection
-  /// re-entered cancels its pending release during acquisition, so the sweep only
-  /// sees genuinely idle slices. A zero grace flushes a pending release on the
-  /// next sweep instead of leaving it resident forever.
+  /// Releases execute with bounded concurrency and independent per-scope
+  /// budgets, isolating failures so one stalled org never blocks its siblings.
   pub async fn flush_disconnect_grace(
     &self,
     budget: TimeoutBudget,
@@ -57,17 +141,12 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
         .map(|(scope, _)| *scope)
         .collect()
     };
-    let mut released = 0_usize;
-    let mut failure: Option<Error> = None;
-    for scope in expired_li {
-      match self.flush_scope(scope, budget, abort).await {
-        Ok(true) => released = released.saturating_add(1),
-        Ok(false) => {}
-        Err(error) => {
-          failure.get_or_insert(error);
-        }
-      }
-    }
+    let limit = per_item_duration(budget);
+    let (released, failure) = run_bounded(expired_li, BATCH_RELEASE_CONCURRENCY, |scope| {
+      let scope_budget = item_budget(limit);
+      self.flush_scope(scope, scope_budget, abort)
+    })
+    .await;
     match failure {
       Some(error) => Err(error),
       None => Ok(released),
@@ -145,23 +224,18 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
 
   /// Stops the plane and returns every resident durable slice immediately.
   ///
-  /// Shutdown must not wait for the disconnect grace: the process is about to
-  /// disappear, so its quota has to return to the cluster before the TTL fires.
-  /// A lease another owner already replaced is counted as released.
+  /// Shutdown must not wait for the disconnect grace: releases execute with
+  /// bounded concurrency and independent per-scope budgets, and a lease another
+  /// owner already replaced is counted as released.
   pub async fn stop(&self, budget: TimeoutBudget, abort: &AbortToken) -> Result<usize> {
     self.grace_ms.set(0);
     let scope_li: Vec<ConnLeaseScope> = self.conn.borrow().keys().copied().collect();
-    let mut released = 0_usize;
-    let mut failure: Option<Error> = None;
-    for scope in scope_li {
-      match self.stop_scope(scope, budget, abort).await {
-        Ok(true) => released = released.saturating_add(1),
-        Ok(false) => {}
-        Err(error) => {
-          failure.get_or_insert(error);
-        }
-      }
-    }
+    let limit = per_item_duration(budget);
+    let (released, failure) = run_bounded(scope_li, BATCH_RELEASE_CONCURRENCY, |scope| {
+      let scope_budget = item_budget(limit);
+      self.stop_scope(scope, scope_budget, abort)
+    })
+    .await;
     let mut conn = self.conn.borrow_mut();
     if conn.is_empty() {
       conn.shrink_to_fit();
@@ -215,7 +289,7 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
-    match guarded(self.store.release_slice(&slice, budget), budget, abort).await {
+    match guarded(self.relay_release(slice, budget), budget, abort).await {
       Ok(()) => {}
       Err(error) => match Error::from(error) {
         Error::LeaseLost => {}
@@ -239,7 +313,9 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
     {
       slot.slice = None;
       slot.releasing = false;
-      slot.cap = 0;
+      if slot.used == 0 {
+        slot.cap = 0;
+      }
       slot.release_at = None;
     }
     drop(conn);

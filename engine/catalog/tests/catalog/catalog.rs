@@ -513,6 +513,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         dropped: false,
         enum_type_oid: None,
         state: SchemaState::Public,
+        has_non_finite_numeric: false,
       },
     ];
     meta.constraint_li = vec![ConstraintMeta::not_null(

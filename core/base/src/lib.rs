@@ -48,6 +48,7 @@ mod timeout;
 mod usage;
 mod vector;
 mod version;
+mod weighted_sieve;
 mod wire;
 
 pub use array::{ParsedArrayText, SqlArray, SqlArrayBuilder, SqlArrayRef, parse_array_text};
@@ -146,6 +147,7 @@ pub use timeout::{
 pub use usage::{FLAG_INTERNAL, UsageSlice};
 pub use vector::{VectorBracket, parse_vector_text};
 pub use version::{TSO_LOGICAL_BIT, Tso, tso_physical_ms};
+pub use weighted_sieve::WeightedSieve;
 pub use wire::{
   ENVELOPE_HEADER_LEN, EnvelopeReader, EnvelopeWriter, TLV_CRITICAL, TLV_HEADER_LEN, TLV_TAG_MASK,
   Tlv, WireReader, WireWriter, tlv_critical, tlv_id, tlv_is_critical,

@@ -3,7 +3,7 @@
 use core::{ops::Range, slice};
 
 use anydb_plan::{PlanId, PlanNode, PlanRef, opt::JoinKindPlan};
-use anydb_sql_ir::SetOpKind;
+use anydb_sql_ir::{JoinKind, SetOpKind};
 
 use super::name::{ExplainName, RelationName};
 
@@ -107,7 +107,23 @@ pub fn node_type(plan: &PlanRef<'_>, id: PlanId, join_kind: Option<JoinKindPlan>
     PlanNode::TableFunc(_) => "Function Scan",
     PlanNode::Filter { .. } => "Filter",
     PlanNode::Project { .. } => "Project",
-    PlanNode::Join(_) => join_kind.map_or("Join", join_type),
+    PlanNode::Join(join) => match join.kind {
+      JoinKind::Semi => match join_kind {
+        Some(JoinKindPlan::HashJoin) => "Hash SemiJoin",
+        Some(JoinKindPlan::MergeJoin) => "Merge SemiJoin",
+        Some(JoinKindPlan::NestedLoopJoin) => "Nested Loop SemiJoin",
+        None => "SemiJoin",
+      },
+      JoinKind::AntiSemi => match join_kind {
+        Some(JoinKindPlan::HashJoin) => "Hash AntiSemiJoin",
+        Some(JoinKindPlan::MergeJoin) => "Merge AntiSemiJoin",
+        Some(JoinKindPlan::NestedLoopJoin) => "Nested Loop AntiSemiJoin",
+        None => "AntiSemiJoin",
+      },
+      JoinKind::LeftOuterSemi => "LeftOuterSemiJoin",
+      JoinKind::AntiLeftOuterSemi => "AntiLeftOuterSemiJoin",
+      _ => join_kind.map_or("Join", join_type),
+    },
     PlanNode::Aggregate(agg) => {
       if agg.agg_li.is_empty() {
         "Group"

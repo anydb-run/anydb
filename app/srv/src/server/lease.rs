@@ -1,23 +1,22 @@
-//! Shared durable connection-lease renewal for every engine auth plane.
+//! Tickless disconnect-grace sweeping for every engine auth plane.
 //!
-//! PostgreSQL, MariaDB and Valkey each own a per-core [`OrgPlane`], but the
-//! renewal contract is identical: extend every live quota slice close to
-//! expiry, re-fence an expired one, and expire disconnect-grace rows even when
-//! no active lease remains. The engine auth types expose that plane through
-//! [`LeaseAuth`], so one task drives all of them.
-//!
-//! The loop never polls: while leases are live it sleeps exactly one renewal
-//! window (half the lease margin) with no wake tap registered, so a busy core
-//! never re-enters the task per network event. Once the core goes idle the tap
-//! is registered again, so the next real event on the core — a login that
-//! creates a lease — triggers one recheck.
+//! Connection slice liveness is bound directly to the compute node's
+//! `SYS_NODE_LEASE` heartbeat (`expires_at_ms == u64::MAX`), so steady-state
+//! active or idle connections require zero periodic `SYS_CONN_LEASE` RPCs.
+//! This task only wakes when at least one disconnected scope awaits its
+//! disconnect-grace flush; otherwise it parks on [`WakeTap`] with no timer.
 
 use core::{future::Future, time::Duration};
 use std::{rc::Rc, time::Instant};
 
+use anydb::PgOrgAuth;
 use anydb_base::TimeoutBudget;
+use anydb_kv::KvClient;
 use anydb_net::Shutdown;
-use anydb_org::{ConnLeaseStore, LEASE_RENEW_MARGIN_MS, OrgLoader, OrgPlane, Result as OrgResult};
+use anydb_org::{
+  ConnLeaseStore, DEFAULT_DISCONNECT_GRACE_MS, OrgLoader, OrgPlane, Result as OrgResult,
+  TiKvOrgStore,
+};
 use hio::{
   Either, select, spawn_local,
   sync::{AbortSource, AbortToken},
@@ -26,26 +25,28 @@ use hio::{
 
 use super::hook::WakeTap;
 
-/// Renewal window of one durable connection lease.
-///
-/// A task only arms this window while a lease is live or a disconnect grace
-/// might still be pending, so an idle core keeps no lease timer at all.
-const LEASE_RENEW_STEP: Duration = Duration::from_millis(LEASE_RENEW_MARGIN_MS / 2);
+/// Minimum wait between disconnect-grace sweeps when pending rows exist.
+const GRACE_SWEEP_STEP: Duration = Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS / 2);
+/// Independent budget granted to each disconnect-grace sweep.
+const GRACE_SWEEP_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 /// Borrowed lease plane of one engine authentication adapter.
 pub trait LeaseAuth {
   /// Number of quota scopes currently holding at least one connection.
   fn lease_cnt(&self) -> usize;
 
-  /// Renews or re-fences every active durable lease slice.
-  fn renew_li(
+  /// Number of scopes currently waiting for a disconnect-grace release.
+  fn pending_grace_cnt(&self) -> usize;
+
+  /// Releases every idle slice whose disconnect grace has elapsed.
+  fn flush_grace(
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> impl Future<Output = OrgResult<usize>>;
 
-  /// Releases every idle slice whose disconnect grace has elapsed.
-  fn flush_grace(
+  /// Stops the lease plane and returns every held durable slice immediately.
+  fn stop_leases(
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
@@ -68,12 +69,8 @@ impl<A: LeasePlane> LeaseAuth for A {
     self.lease_plane().active_lease_cnt()
   }
 
-  fn renew_li(
-    &self,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> impl Future<Output = OrgResult<usize>> {
-    self.lease_plane().renew_active_lease_li(budget, abort)
+  fn pending_grace_cnt(&self) -> usize {
+    self.lease_plane().pending_grace_cnt()
   }
 
   fn flush_grace(
@@ -83,9 +80,20 @@ impl<A: LeasePlane> LeaseAuth for A {
   ) -> impl Future<Output = OrgResult<usize>> {
     self.lease_plane().flush_disconnect_grace(budget, abort)
   }
+
+  fn stop_leases(
+    &self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> impl Future<Output = OrgResult<usize>> {
+    self.lease_plane().stop(budget, abort)
+  }
 }
 
-/// Renews the durable connection slices of one engine core until `stop` latches.
+/// Sweeps expired disconnect-grace rows until `stop` latches.
+///
+/// Active connections whose slices are heartbeat-bound never arm a timer here;
+/// the task sleeps only while disconnected scopes are waiting to be flushed.
 pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
   auth: Rc<A>,
   engine: &'static str,
@@ -93,41 +101,29 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
 ) {
   let abort_src = AbortSource::new();
   let abort_tok = abort_src.token();
-  let renew_stop = stop.clone();
+  let sweep_stop = stop.clone();
   spawn_local(async move {
-    // The tap exists only while the core is idle; the renewal window below is
-    // always armed with it dropped.
     let mut tap: Option<WakeTap> = None;
-    let mut was_active = false;
     loop {
-      let budget = TimeoutBudget::new(Some(Instant::now() + LEASE_RENEW_STEP), None, None);
-      let active = auth.lease_cnt() > 0;
-      if active && let Err(err) = auth.renew_li(budget, &abort_tok).await {
-        log::debug!("anydbd: {engine} connection lease renewal failed: {err}");
-      }
-      let released = match auth.flush_grace(budget, &abort_tok).await {
-        Ok(released) => released,
-        Err(err) => {
+      let pending = auth.pending_grace_cnt() > 0;
+      let mut remain_pending = pending;
+      if pending {
+        let budget = TimeoutBudget::new(Some(Instant::now() + GRACE_SWEEP_TIMEOUT), None, None);
+        if let Err(err) = auth.flush_grace(budget, &abort_tok).await {
           log::debug!("anydbd: {engine} disconnect grace flush failed: {err}");
-          0
         }
-      };
-      // Stay armed for one more window after the last live lease so a slice
-      // that just entered the disconnect grace gets flushed exactly once more;
-      // with no lease and no pending grace the task parks on the next core
-      // wake, which a fresh login always produces.
-      let keep_timer = active || was_active || released > 0;
-      was_active = active;
-      let stop_hit = if keep_timer {
+        remain_pending = auth.pending_grace_cnt() > 0;
+      }
+      let stop_hit = if remain_pending {
         tap = None;
         matches!(
-          select(renew_stop.wait(), sleep(LEASE_RENEW_STEP)).await,
+          select(sweep_stop.wait(), sleep(GRACE_SWEEP_STEP)).await,
           Either::Left(())
         )
       } else {
         let idle_tap = tap.get_or_insert_with(WakeTap::register);
         matches!(
-          select(renew_stop.wait(), idle_tap.wait()).await,
+          select(sweep_stop.wait(), idle_tap.wait()).await,
           Either::Left(())
         )
       };
@@ -139,9 +135,9 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
   });
 }
 
-impl<B: anydb_kv::KvClient> LeasePlane for anydb::PgOrgAuth<B> {
-  type Loader = anydb_org::TiKvOrgStore<B>;
-  type Store = anydb_org::TiKvOrgStore<B>;
+impl<B: KvClient> LeasePlane for PgOrgAuth<B> {
+  type Loader = TiKvOrgStore<B>;
+  type Store = TiKvOrgStore<B>;
 
   #[inline]
   fn lease_plane(&self) -> &OrgPlane<Self::Loader, Self::Store> {

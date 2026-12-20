@@ -124,11 +124,20 @@ pub const CLUSTERED_VALUE_HEAD_LEN: usize = CLUSTERED_VALUE_HEAD.len() + 2;
 /// Minimum common-handle length so `CLUSTERED_VALUE_HEAD_LEN + len > 9`,
 /// keeping every clustered value above TiKV's legacy integer/clustered layout.
 pub const MIN_COMMON_HANDLE_LEN: usize = 4;
-/// anydb marker written for a non-unique index entry.
+/// anydb marker written for a non-unique or `NULLS DISTINCT`-demoted
+/// `IntHandle` index entry.
 ///
 /// TiKV `IndexScan` ignores the payload of non-unique entries, so the one-byte
 /// value stays below the legacy nine-byte layout threshold.
 pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
+/// TiDB `IndexValueForClusteredIndexVersion1` marker written for a non-unique
+/// or `NULLS DISTINCT`-demoted `CommonHandle` index entry:
+/// `tail_len(0) | 125 | 1`.
+///
+/// Keeping the 3-byte versioned header ensures TiKV 9's per-scan
+/// `index_version` cache observes version `1` even when a leading `NULL` entry
+/// precedes strict unique common-handle entries.
+pub const CLUSTERED_NON_UNIQUE_INDEX_VALUE: [u8; 3] = [0, INDEX_VERSION_FLAG, INDEX_VERSION];
 
 /// Tag immediately above the comparable `u64` tag, used as the exclusive upper
 /// bound when the scope identifier is `u64::MAX`.

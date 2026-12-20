@@ -342,9 +342,28 @@ pub(super) fn optimize_barrier_join(
   };
   ctx.join_kind_li.insert(id, phys_kind);
 
-  let total_width = match (left_out.width, right_out.width) {
-    (Some(lw), Some(rw)) => Some(lw + rw),
+  let total_width = match (join.kind, left_out.width, right_out.width) {
+    (JoinKind::Semi | JoinKind::AntiSemi, Some(lw), _) => Some(lw),
+    (JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi, Some(lw), _) => Some(lw + 1),
+    (_, Some(lw), Some(rw)) => Some(lw + rw),
     _ => None,
+  };
+  let out_slot_map = match join.kind {
+    JoinKind::Semi | JoinKind::AntiSemi => left_out.slot_map,
+    JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
+      if left_out.slot_map.is_empty() {
+        Vec::new()
+      } else if let Some(lw) = left_out.width
+        && let Ok(flag_slot) = u32::try_from(lw)
+      {
+        let mut map = left_out.slot_map;
+        map.push(flag_slot);
+        map
+      } else {
+        Vec::new()
+      }
+    }
+    _ => combined_map,
   };
   if let Some(slot) = plan.node_mut(id) {
     *slot = PlanNode::Join(join);
@@ -352,7 +371,7 @@ pub(super) fn optimize_barrier_join(
   SubtreeOut {
     root: id,
     width: total_width,
-    slot_map: combined_map,
+    slot_map: out_slot_map,
   }
 }
 
@@ -520,7 +539,12 @@ fn node_width_inner(plan: &PlanRef<'_>, id: PlanId, active: &mut HashSet<PlanId>
       Some(win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize)
     }
     PlanNode::Join(join) => {
-      Some(node_width_inner(plan, join.left, active)? + node_width_inner(plan, join.right, active)?)
+      let lw = node_width_inner(plan, join.left, active)?;
+      match join.kind {
+        JoinKind::Semi | JoinKind::AntiSemi => Some(lw),
+        JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => Some(lw + 1),
+        _ => Some(lw + node_width_inner(plan, join.right, active)?),
+      }
     }
     PlanNode::SetOp { left, .. } => node_width_inner(plan, *left, active),
     _ => None,

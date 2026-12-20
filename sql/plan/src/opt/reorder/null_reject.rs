@@ -268,6 +268,13 @@ fn simplify_walk(
             (l, r)
           }
           JoinKind::Full => (Vec::new(), Vec::new()),
+          JoinKind::Semi
+          | JoinKind::AntiSemi
+          | JoinKind::LeftOuterSemi
+          | JoinKind::AntiLeftOuterSemi => {
+            let l: Vec<PredScope> = active_preds.iter().map(narrow_left).collect();
+            (l, Vec::new())
+          }
         }
       };
 

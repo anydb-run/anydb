@@ -21,7 +21,9 @@ use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{MergeMatch, ParamRef};
 use anydb_store::{SqlTxn, TableStore};
-use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
+use anydb_tuple::{
+  CLUSTERED_NON_UNIQUE_INDEX_VALUE, MIN_COMMON_HANDLE_LEN, NON_UNIQUE_INDEX_VALUE,
+};
 use hio::sync::Mutex;
 use ihash::{HashMap, HashSet};
 

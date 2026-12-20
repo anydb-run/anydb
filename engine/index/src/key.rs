@@ -20,7 +20,8 @@ use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
 pub use anydb_tuple::CLUSTERED_VALUE_HEAD_LEN;
 use anydb_tuple::{
-  INT_HANDLE_LEN, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE, TupleBuf, VectorFloat32Ref,
+  CLUSTERED_NON_UNIQUE_INDEX_VALUE, INT_HANDLE_LEN, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE,
+  TupleBuf, VectorFloat32Ref,
   decode_common_handle_index_value, decode_i64, decode_key, decode_value,
   encode_common_handle_index_value, encode_date_wire, encode_i64, encode_key,
   encode_numeric_key_into, encode_scope_datum, encode_value, key_datum_len, push_index_prefix,
@@ -598,8 +599,17 @@ pub(crate) fn parse_entry_value(
       )),
       _ => Err(Error::CorruptEntry("covered entry has no include tag")),
     },
-    (_, true, false) if payload == NON_UNIQUE_INDEX_VALUE.as_slice() => Ok((None, None)),
-    (_, true, false) => Err(Error::CorruptEntry("unexpected non-unique index value")),
+    (_, true, false) => {
+      let expected = match handle_kind {
+        HandleKind::IntHandle => NON_UNIQUE_INDEX_VALUE.as_slice(),
+        HandleKind::CommonHandle => CLUSTERED_NON_UNIQUE_INDEX_VALUE.as_slice(),
+      };
+      if payload == expected {
+        Ok((None, None))
+      } else {
+        Err(Error::CorruptEntry("unexpected non-unique index value"))
+      }
+    }
     (true, false, true) => {
       let (handle, include_raw) = split_local_unique_include(payload, handle_kind)?;
       Ok((Some(handle), Some(include_raw)))

@@ -31,7 +31,9 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     let mut seen = HashSet::with_capacity(owner_li.len().saturating_mul(2));
     for node_id in owner_li {
       let host = host_node_id(*node_id);
-      seen.insert(host);
+      if host != 0 {
+        seen.insert(host);
+      }
       let raw = node_id.get();
       if raw != host {
         seen.insert(raw);

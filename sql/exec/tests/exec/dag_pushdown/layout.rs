@@ -364,3 +364,42 @@ fn dag_cop_cache_flag_reaches_the_backend_and_counts_hits() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn dag_execution_fills_the_runtime_counters() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    cluster.seed_table(
+      1024,
+      vec![CoprRow::new(
+        Vec::new(),
+        vec![CoprValue::Int(1), CoprValue::Text("a".into())],
+      )],
+    );
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let dag = TiKvDagExec::new(
+      client,
+      DagPlan::table_scan(1024, Vec::new()),
+      Vec::new(),
+      Vec::new(),
+      cluster.tso_one(),
+      vec![SqlType::Int8, SqlType::Text],
+    )
+    .with_paging_size(64);
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(dag)));
+    let stat = Rc::new(RefCell::new(DagRuntimeStat::default()));
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+        .with_dag_stat(Rc::clone(&stat));
+    while exec.next_chunk(&mut ctx).await?.is_some() {}
+    let stat = stat.borrow();
+    assert_eq!(stat.request_cnt, 1);
+    assert!(stat.region_cnt >= 1);
+    assert!(stat.cache_hit + stat.cache_miss >= 1);
+    assert_eq!(stat.leader_read, 1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

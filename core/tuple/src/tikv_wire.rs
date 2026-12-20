@@ -30,14 +30,16 @@ pub const MAX_TIKV_NUMERIC_SCALE: u16 = 30;
 /// - client chunk decoder (`anydb_exec::scan::exec::copr`).
 ///
 /// Excluded types (`Interval`, `Int128`, `Uint128`, `TimeTz`, `Json`, `Jsonb`,
-/// arrays, unbounded/over-limit `Numeric`, `Money`, `Unknown`, etc.) stay on
-/// the local scan path because their Row v2 layout diverges from TiKV's
-/// `FieldType` interpretation.
+/// arrays, `Numeric` (PostgreSQL permits 1-byte `NaN`/`±Infinity` sentinels
+/// even on bounded `NUMERIC(p, s)` until column metadata guarantees
+/// finiteness), `Money`, `Unknown`, etc.) stay on the local scan path because
+/// their Row v2 layout diverges from TiKV's `FieldType` interpretation.
 #[inline]
 pub const fn is_tikv_table_scan_wire(
   ty: SqlType,
   prec: Option<u16>,
   scale: Option<u16>,
+  numeric_finite: bool,
 ) -> bool {
   match ty {
     // Signed and unsigned integers fitting `TP_LONG_LONG` (at most 8 bytes).
@@ -57,11 +59,18 @@ pub const fn is_tikv_table_scan_wire(
     | SqlType::Cid => true,
     // Binary floating point (`encode_value_f64` <-> `TP_FLOAT`/`TP_DOUBLE`).
     SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => true,
-    // Bounded `numeric` fitting TiKV 9 `MyDecimal` (prec <= 38, scale <= 30).
-    SqlType::Numeric => matches!(
-      (prec, scale),
-      (Some(p), Some(s)) if p > 0 && p <= MAX_TIKV_NUMERIC_PREC && s <= MAX_TIKV_NUMERIC_SCALE && s <= p
-    ),
+    // PostgreSQL `numeric` allows 1-byte `NaN`/`±Infinity` sentinels even on
+    // bounded `NUMERIC(p, s)`, which TiKV 9 `MyDecimal` rejects as corrupt.
+    // Push only when catalog metadata proves the column has no non-finite
+    // value and the declared bounds fit TiKV 9's `MyDecimal` domain.
+    SqlType::Numeric => {
+      numeric_finite
+        && matches!(
+          (prec, scale),
+          (Some(p), Some(s))
+            if p >= 1 && p <= MAX_TIKV_NUMERIC_PREC && s <= MAX_TIKV_NUMERIC_SCALE && s <= p
+        )
+    }
     // UTF-8 text and raw byte strings (`TP_VAR_STRING` / `TP_BLOB`).
     SqlType::Text
     | SqlType::Varchar
@@ -91,9 +100,10 @@ pub fn encode_tikv_column_default(
   col_ty: SqlType,
   prec: Option<u16>,
   scale: Option<u16>,
+  numeric_finite: bool,
   datum: &OwnedDatum,
 ) -> Option<Vec<u8>> {
-  if !is_tikv_table_scan_wire(col_ty, prec, scale) {
+  if !is_tikv_table_scan_wire(col_ty, prec, scale, numeric_finite) {
     return None;
   }
   let mut out = Vec::new();

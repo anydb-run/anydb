@@ -82,7 +82,12 @@ where
       AstJoinKind::Inner => JoinKind::Inner,
       AstJoinKind::Left => JoinKind::Left,
       AstJoinKind::Cross => JoinKind::Cross,
-      AstJoinKind::Right | AstJoinKind::Full => {
+      AstJoinKind::Right
+      | AstJoinKind::Full
+      | AstJoinKind::Semi
+      | AstJoinKind::AntiSemi
+      | AstJoinKind::LeftOuterSemi
+      | AstJoinKind::AntiLeftOuterSemi => {
         return Err(Error::Unsupported(
           "LATERAL on the nullable side of an outer join",
         ));
@@ -177,7 +182,11 @@ where
     let left = self.build(join.left)?;
     let right = self.build(join.right)?;
     let mut out_ty = left.schema().to_vec();
-    out_ty.extend_from_slice(right.schema());
+    if !join.kind.emits_left_only() && !join.kind.is_outer_semi() {
+      out_ty.extend_from_slice(right.schema());
+    } else if join.kind.is_outer_semi() {
+      out_ty.push(SqlType::Bool);
+    }
     // A `LEFT JOIN` whose inner side is a primary-key prefix lookup keeps every
     // unmatched outer row with NULL inner columns. Only this orientation is
     // valid: swapping sides would change which relation is preserved.
@@ -220,28 +229,30 @@ where
       AstJoinKind::Right => JoinKind::Right,
       AstJoinKind::Full => JoinKind::Full,
       AstJoinKind::Cross => JoinKind::Cross,
+      AstJoinKind::Semi => JoinKind::Semi,
+      AstJoinKind::AntiSemi => JoinKind::Anti,
+      AstJoinKind::LeftOuterSemi | AstJoinKind::AntiLeftOuterSemi => {
+        return Err(Error::Unsupported(
+          "left outer semi hash join is not implemented",
+        ));
+      }
     };
     let ((build_key_li, probe_key_li), residual_li) = match join.on {
       Some(expr) => self.equi_key_li(&[expr], left.schema().len())?,
       None => ((Vec::new(), Vec::new()), Vec::new()),
     };
-    let mut exec = HashJoinExec::new(
-      Box::new(right),
-      Box::new(left),
-      build_key_li,
-      probe_key_li,
-      kind,
-      out_ty,
-    )
-    .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
-    .with_spill(self.spill_manager(HASH_JOIN_WORK_MEM))
-    .with_probe_spill(self.spill_manager(HASH_JOIN_WORK_MEM));
-    // The residual conjuncts are evaluated on `left || right`, the layout the
-    // binder used for the `ON` expression.
-    if !residual_li.is_empty() {
-      let pred_li = residual_li.iter().map(|expr| self.pred(*expr)).collect();
-      exec = exec.with_residual(Predicate::And(pred_li));
-    }
+    let semi_opt = matches!(join.kind, AstJoinKind::Semi | AstJoinKind::AntiSemi)
+      .then(|| self.try_build_semi_partial_agg(join.right, left.schema(), right.schema(), &build_key_li, &residual_li))
+      .transpose()?.flatten();
+    let (build_exec, build_keys, residual_pred) = semi_opt.unwrap_or_else(|| (
+      Box::new(right), build_key_li,
+      (!residual_li.is_empty()).then(|| Predicate::And(residual_li.iter().map(|e| self.pred(*e)).collect())),
+    ));
+    let mut exec = HashJoinExec::new(build_exec, Box::new(left), build_keys, probe_key_li, kind, out_ty)
+      .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
+      .with_spill(self.spill_manager(HASH_JOIN_WORK_MEM))
+      .with_probe_spill(self.spill_manager(HASH_JOIN_WORK_MEM));
+    if let Some(pred) = residual_pred { exec = exec.with_residual(pred); }
     Ok(PhysExec::<B>::HashJoin(Box::new(exec)))
   }
 
@@ -368,7 +379,11 @@ where
       return finish_pk_lookup_join(right, left, pk_join);
     }
     let mut out_ty = left.schema().to_vec();
-    out_ty.extend_from_slice(right.schema());
+    if !join.kind.emits_left_only() && !join.kind.is_outer_semi() {
+      out_ty.extend_from_slice(right.schema());
+    } else if join.kind.is_outer_semi() {
+      out_ty.push(SqlType::Bool);
+    }
     let ((build_key_li, probe_key_li), residual_li) =
       self.equi_key_li(&join_conjunct_li, left_len)?;
     let kind = if !build_key_li.is_empty() || !residual_li.is_empty() {

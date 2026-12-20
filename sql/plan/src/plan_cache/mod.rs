@@ -375,3 +375,11 @@ pub type SharedPlanCache<V> = Rc<RefCell<PlanCache<V>>>;
 pub fn shared_plan_cache<V: 'static>(capacity: usize) -> SharedPlanCache<V> {
   Rc::new(RefCell::new(PlanCache::new(capacity)))
 }
+
+/// Builds a per-core shared plan cache bounded by approximate plan bytes.
+pub fn shared_plan_cache_bytes<V: 'static>(
+  max_bytes: usize,
+  value_heap: fn(&V) -> usize,
+) -> SharedPlanCache<V> {
+  Rc::new(RefCell::new(PlanCache::new_bytes(max_bytes, value_heap)))
+}

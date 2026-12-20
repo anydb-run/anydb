@@ -5,6 +5,7 @@
 //! cancel inbox of its own and a per-worker session opener, so a connection
 //! stays on the core that accepted it.
 
+mod node_lease;
 mod opener;
 mod org_destroy;
 mod org_destroy_resume;

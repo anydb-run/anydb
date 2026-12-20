@@ -8,7 +8,7 @@ use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, storage_field_type};
 use anydb_kv_proto::tipb;
 use anydb_plan::{
   AggItem, column_hint, numeric_bounds,
-  opt::{PushdownPlan, TiKvExec, param_schema_hint_with_value},
+  opt::{PushdownPlan, SCOPE_COL_ID, TiKvExec, param_schema_hint_with_value},
 };
 use anydb_sql_ir::SortDir;
 use anydb_tuple::{encode_tikv_column_default, is_tikv_table_scan_wire};
@@ -482,6 +482,7 @@ fn compile_dag_scan(
       // the scan to zero columns; expose the synthetic integer handle when
       // possible so TiKV stays key-only, otherwise keep one physical column.
       if col_li.is_empty()
+        && table.scope_id.is_none()
         && table.handle_kind() == HandleKind::IntHandle
       {
         return Ok((
@@ -572,11 +573,11 @@ fn scan_fallback_col(table: &TableMeta) -> Option<ColId> {
     } else {
       (None, None)
     };
-    is_tikv_table_scan_wire(column.pg_type, prec, scale)
-      && column
-        .missing_val
-        .as_ref()
-        .is_none_or(|datum| encode_tikv_column_default(column.pg_type, prec, scale, datum).is_some())
+    let numeric_finite = !column.has_non_finite_numeric;
+    is_tikv_table_scan_wire(column.pg_type, prec, scale, numeric_finite)
+      && column.missing_val.as_ref().is_none_or(|datum| {
+        encode_tikv_column_default(column.pg_type, prec, scale, numeric_finite, datum).is_some()
+      })
   };
   let live_ok = |col_id: ColId| table.column(col_id).is_some_and(wire_ok);
   table
@@ -617,12 +618,17 @@ fn compile_dag_index(
     .iter()
     .find(|index| index.index_id == index_id)
     .ok_or(Error::Invalid("pushed index is missing from the table"))?;
-  let (column_info_li, row_ty, primary_wire_li) =
+  let (column_info_li, mut row_ty, primary_wire_li) =
     index_scan_col_li(table, &index.key_col_li, primary_col_id_li)?;
+  let scoped = table.scope_id.is_some();
   let hint_li = index
     .key_col_li
     .iter()
-    .chain(primary_col_id_li)
+    .chain(
+      primary_col_id_li
+        .iter()
+        .filter(|col_id| !scoped || **col_id != SCOPE_COL_ID),
+    )
     .map(|col_id| {
       table
         .column(*col_id)
@@ -643,6 +649,16 @@ fn compile_dag_index(
     } = &mut dag.root
   {
     *node_desc = true;
+  }
+  if scoped {
+    let mut proj_li = Vec::with_capacity(row_ty.len().saturating_sub(1));
+    for (idx, ty) in row_ty.iter().enumerate().skip(1) {
+      let slot =
+        u32::try_from(idx).map_err(|_| Error::Invalid("column offset exceeds the wire width"))?;
+      proj_li.push(column_ref(slot, *ty));
+    }
+    row_ty.remove(0);
+    dag = dag.with_projection(proj_li);
   }
   Ok((dag, row_ty, hint_li))
 }

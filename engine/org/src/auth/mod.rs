@@ -11,6 +11,7 @@
 pub(crate) mod identity;
 mod idle;
 mod pin;
+mod relay;
 mod renew;
 mod spi;
 use core::{
@@ -34,6 +35,7 @@ use self::{
   identity::{IdentityHook, hook},
   idle::drop_idle_slot,
   pin::{ConnSlot, FreshSlice, ScopePinGuard},
+  relay::RelaySlot,
 };
 use crate::{
   cache::{CacheObserved, OrgCache, OrgInvalidation},
@@ -50,14 +52,12 @@ use crate::{
 const RELOAD_RETRY: u32 = 3;
 /// Durable quota-slice time-to-live in PD TSO physical milliseconds.
 pub const LEASE_TTL_MS: u64 = 30_000;
-/// Remaining lifetime below which a live slice is renewed.
+/// Remaining lifetime below which a finite slice is renewed.
 pub const LEASE_RENEW_MARGIN_MS: u64 = 10_000;
+/// Sentinel TTL binding a slice's liveness to `SYS_NODE_LEASE` instead of a
+/// per-scope wall-clock expiry.
+pub(super) const HEARTBEAT_LEASE_TTL_MS: u64 = u64::MAX;
 /// Default idle window during which a disconnected slice is kept.
-///
-/// A short grace absorbs the acquire/release/acquire sequence of pooled clients
-/// without a cross-node reservation round trip. The infra worker must call
-/// [`OrgPlane::flush_disconnect_grace`] periodically for the window to
-/// expire; a deployment can still set zero to release immediately.
 pub const DEFAULT_DISCONNECT_GRACE_MS: u64 = 5_000;
 /// Longest interval the synchronous path may extrapolate from one PD TSO read.
 ///
@@ -87,9 +87,6 @@ struct ClockBase {
 }
 
 /// Per-core org auth plane backed by a `<prefix>_sys` snapshot cache.
-///
-/// The plane is shared by every handshake task of one core, so all mutable
-/// state sits behind `RefCell`/`Cell` and no borrow crosses an await point.
 pub struct OrgPlane<L, S> {
   cache: OrgCache,
   conn: RefCell<HashMap<ConnLeaseScope, ConnSlot>>,
@@ -98,8 +95,9 @@ pub struct OrgPlane<L, S> {
   grace_ms: Cell<u64>,
   loader: L,
   store: S,
-  node_id: NodeId,
+  node_id: Cell<NodeId>,
   owner_id: LeaseOwnerId,
+  relay: RelaySlot,
   flight: SingleFlight<FlightKey>,
   lease_flight: SingleFlight<ConnLeaseScope>,
   /// Never-aborted source backing the release seam, which carries no caller
@@ -112,10 +110,9 @@ pub struct OrgPlane<L, S> {
 impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
   /// Binds the plane to a real backend and enables durable quota slices.
   ///
-  /// Every worker core in one process must pass its own `(node_id, owner_id)`
-  /// pair, normally derived with [`worker_node_id`]. Two cores that share a
-  /// `NodeId` write the same `SYS_CONN_LEASE` slice key, so one core can
-  /// overwrite the other's grant and delete its lease on release.
+  /// Single-node or uncoordinated callers must pass a distinct `(node_id,
+  /// owner_id)` pair per plane; multi-core nodes call [`Self::set_lease_relay`]
+  /// so all cores share one node-level slice.
   pub fn with_store(
     cap: usize,
     loader: L,
@@ -164,8 +161,9 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
       grace_ms: Cell::new(DEFAULT_DISCONNECT_GRACE_MS),
       loader,
       store,
-      node_id,
+      node_id: Cell::new(node_id),
       owner_id,
+      relay: RefCell::new(None),
       flight: SingleFlight::new(),
       lease_flight: SingleFlight::new(),
       release_abort: AbortSource::new(),
@@ -420,9 +418,10 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
         });
       }
     }
-    for (scope, _) in plan.active_li() {
+    for (scope, cap) in plan.active_li() {
       let slot = conn.entry(scope).or_default();
       slot.counted = true;
+      slot.cap = cap;
       slot.used = slot.used.saturating_add(1);
     }
     Ok(ConnLease::with_counted_layers(
@@ -736,9 +735,10 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
       if let Some(slice) = current
         && slice.is_live(now_ms)
         && slice.granted > used
+        && self.relay.borrow().is_none()
       {
         match guarded(
-          self.store.renew_slice(&slice, LEASE_TTL_MS, budget),
+          self.store.renew_slice(&slice, HEARTBEAT_LEASE_TTL_MS, budget),
           budget,
           abort,
         )
@@ -756,14 +756,14 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
       }
       let req = LeaseReq {
         scope,
-        node_id: self.node_id,
+        node_id: self.node_id.get(),
         owner_id: self.owner_id,
         min_granted: 1,
         max_granted: lease_step(cap),
-        ttl_ms: LEASE_TTL_MS,
+        ttl_ms: HEARTBEAT_LEASE_TTL_MS,
         global_cap: cap,
       };
-      let Some(slice) = guarded(self.store.reserve_slice(req, budget), budget, abort).await? else {
+      let Some(slice) = guarded(self.relay_reserve(req, budget), budget, abort).await? else {
         return Err(Error::ConnLimitExceeded {
           org_id: plan.org_id,
           cap,

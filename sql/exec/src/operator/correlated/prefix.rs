@@ -12,25 +12,40 @@ type PrefixKey = SmallVec<[u8; 16]>;
 
 /// Upper bound on distinct outer keys for batched full-primary-key probes.
 pub const PREFIX_EXISTS_KEY_LIMIT: usize = 1 << 16;
-/// Upper bound on distinct outer keys per partial primary-key probe chunk.
-///
-/// Kept bounded at `128` so partial-key prefix probes stay polite to per-store
-/// command pipelines while high-cardinality outer inputs switch to `HashExists`.
-const PREFIX_EXISTS_RANGE_KEY_LIMIT: usize = 128;
-/// Cumulative distinct outer keys beyond which a non-point `prefix_probe`
-/// switches adaptively to a single-pass `HashExists` table.
-pub(crate) const ADAPTIVE_HASH_SWITCH_KEY_CNT: usize = 2048;
-/// Minimum `work_mem` required before attempting an adaptive `HashExists` switch.
-pub(crate) const ADAPTIVE_HASH_MIN_WORK_MEM: usize = 8 * 1024 * 1024;
 /// Upper bound on rows decoded from one prefix range page.
 const PREFIX_EXISTS_PAGE_ROW_LIMIT: usize = 256;
 /// Conservative minimum row size used to size the first range page.
 const PREFIX_EXISTS_ROW_BYTE_FLOOR: usize = 64;
 /// Initial row estimate before the first page reports the projected width.
 ///
-/// Sized so tiny budgets (`4 KiB`) still start at 1 range / 1 row while the
-/// default `4 MiB` budget starts with full batch concurrency instead of 4.
+/// Sized so tiny budgets (`4 KiB`) still start at 1 range / 1 row while larger
+/// budgets scale fanout smoothly with `work_mem / row_byte`.
 const PREFIX_EXISTS_ROW_BYTE_GUESS: usize = 16 << 10;
+
+/// Computes the partial-key probe chunk limit from the active memory budget
+/// and measured row width.
+fn range_key_limit(budget: usize, max_row_byte: usize) -> usize {
+  let row_byte = assumed_row_byte(max_row_byte);
+  (budget / row_byte).clamp(1, PREFIX_EXISTS_PAGE_ROW_LIMIT)
+}
+
+/// Computes the dynamic adaptive switch threshold for non-point prefix probes.
+///
+/// Returns `None` when the active budget cannot comfortably hold a hash table
+/// alongside probe buffers. Otherwise scales the break-even key count with the
+/// number of estimated rows fitting in half of `budget` (leaving headroom for
+/// probe buffers, bounded by one page floor and the global point-key cap).
+fn adaptive_hash_switch_threshold(budget: usize) -> Option<usize> {
+  let min_hash_budget = PREFIX_EXISTS_ROW_BYTE_FLOOR.saturating_mul(PREFIX_EXISTS_KEY_LIMIT);
+  if budget < min_hash_budget {
+    return None;
+  }
+  // Anchor the switch threshold on `PREFIX_EXISTS_ROW_BYTE_GUESS` rather than
+  // tiny measured row widths so narrow tables switch promptly to `HashExists`
+  // instead of inflating the threshold to `PREFIX_EXISTS_KEY_LIMIT`.
+  let rows_in_budget = (budget / PREFIX_EXISTS_ROW_BYTE_GUESS).max(1);
+  Some(rows_in_budget.clamp(PREFIX_EXISTS_PAGE_ROW_LIMIT, PREFIX_EXISTS_KEY_LIMIT))
+}
 
 /// Direct `payload[payload_col] <> outer[outer_col]` specification.
 #[derive(Clone, Copy)]
@@ -131,8 +146,8 @@ pub(crate) struct PkExistsProbe<B: KvClient = TiKvClient> {
   max_row_byte: usize,
   hit_cache: HashMap<PrefixKey, bool>,
   two_distinct_cache: HashMap<PrefixKey, Option<TwoDistinctState>>,
-  /// Distinct non-point outer keys seen across batches, capped at
-  /// `ADAPTIVE_HASH_SWITCH_KEY_CNT + 1` so cache eviction cannot reset the count.
+  /// Distinct non-point outer keys seen across batches, capped at the dynamic
+  /// adaptive threshold so cache eviction cannot reset the count.
   seen_key_set: HashSet<PrefixKey>,
 }
 
@@ -306,9 +321,7 @@ fn assumed_row_byte(max_row_byte: usize) -> usize {
 
 /// Chooses how many active prefix ranges share one byte-bounded page.
 fn page_range_limit(budget: usize, max_row_byte: usize, pending: usize) -> usize {
-  (budget / assumed_row_byte(max_row_byte))
-    .clamp(1, PREFIX_EXISTS_RANGE_KEY_LIMIT)
-    .min(pending.max(1))
+  range_key_limit(budget, max_row_byte).min(pending.max(1))
 }
 
 /// Chooses the row cap of each range page within its shared byte budget.
@@ -375,8 +388,8 @@ impl<B: KvClient> DecorrelatedExists<B> {
   /// Probes one outer batch by primary-key point lookups or prefix ranges.
   ///
   /// Non-point prefix probes track cumulative distinct outer keys across
-  /// batches and switch to `HashExists` once past [`ADAPTIVE_HASH_SWITCH_KEY_CNT`]
-  /// under sufficient `work_mem`, returning `Ok(None)` when the switch succeeds.
+  /// batches and switch to `HashExists` once past the budget-derived threshold,
+  /// returning `Ok(None)` when the switch succeeds.
   pub(super) async fn probe_prefix_batch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     rows: &[DataRow],
@@ -391,10 +404,15 @@ impl<B: KvClient> DecorrelatedExists<B> {
     if row_cnt == 0 {
       return Ok(Some(Vec::new()));
     }
+    let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
     let residual_mode = self.residual.is_some();
     let td_spec = two_distinct_spec(self.residual.as_ref(), self.payload_li.as_slice());
     let has_inner = self.inner.is_some();
-    let can_switch = has_inner && !self.hash_fallback_disabled && ctx.work_mem >= ADAPTIVE_HASH_MIN_WORK_MEM;
+    let switch_threshold = if has_inner && !self.hash_fallback_disabled {
+      adaptive_hash_switch_threshold(budget)
+    } else {
+      None
+    };
     let mut row_slot_li: Vec<Option<usize>> = vec![None; row_cnt];
     let mut key_map: HashMap<PrefixKey, usize> = HashMap::with_capacity(row_cnt);
     let mut key_li: Vec<ProbeKey> = Vec::with_capacity(row_cnt);
@@ -411,8 +429,9 @@ impl<B: KvClient> DecorrelatedExists<B> {
       let need_outer_stack = !direct_outer || (residual_mode && td_spec.is_none());
       let meta = probe.store.meta();
       let mut track_adaptive =
-        !point_key && can_switch && self.seen_prefix_key_cnt <= ADAPTIVE_HASH_SWITCH_KEY_CNT;
-      should_switch = !point_key && can_switch && self.seen_prefix_key_cnt > ADAPTIVE_HASH_SWITCH_KEY_CNT;
+        !point_key && switch_threshold.is_some_and(|limit| self.seen_prefix_key_cnt <= limit);
+      should_switch =
+        !point_key && switch_threshold.is_some_and(|limit| self.seen_prefix_key_cnt > limit);
       for (row_index, row) in rows.iter().enumerate() {
         ctx.tick(row_index)?;
         if need_outer_stack {
@@ -425,7 +444,7 @@ impl<B: KvClient> DecorrelatedExists<B> {
         };
         if track_adaptive && probe.seen_key_set.insert(key_bytes.clone()) {
           self.seen_prefix_key_cnt = self.seen_prefix_key_cnt.saturating_add(1);
-          if self.seen_prefix_key_cnt > ADAPTIVE_HASH_SWITCH_KEY_CNT {
+          if switch_threshold.is_some_and(|limit| self.seen_prefix_key_cnt > limit) {
             track_adaptive = false;
             should_switch = true;
           }
@@ -485,7 +504,7 @@ impl<B: KvClient> DecorrelatedExists<B> {
     let key_limit = if point_key {
       PREFIX_EXISTS_KEY_LIMIT
     } else {
-      PREFIX_EXISTS_RANGE_KEY_LIMIT
+      range_key_limit(budget, *max_row_byte)
     };
     let mut hits = vec![false; row_cnt];
     let mut key_hit_li = vec![false; key_li.len()];
@@ -520,7 +539,6 @@ impl<B: KvClient> DecorrelatedExists<B> {
         uncached_idx_li.push(idx);
       }
     }
-    let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
     for chunk in uncached_idx_li.chunks(key_limit) {
       if !residual_mode && hit_cache.len().saturating_add(chunk.len()) > key_limit {
         hit_cache.clear();

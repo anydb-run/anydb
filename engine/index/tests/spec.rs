@@ -274,7 +274,7 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
     &[SqlType::Int8, SqlType::Text]
   ));
   assert!(is_tikv_index_wire(SqlType::Uuid));
-  // Temporal, decimal, network and container encodings stay on the local path.
+  // Temporal, decimal, network, unknown and container encodings stay on the local path.
   for kind in [
     SqlType::Date,
     SqlType::Time,
@@ -284,6 +284,7 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
     SqlType::Inet,
     SqlType::Int128,
     SqlType::Int4Array,
+    SqlType::Unknown,
   ] {
     assert!(!is_tikv_index_wire(kind), "{kind:?}");
     assert!(!supports_tikv_index_pushdown_type_li(&meta, &[kind]));

@@ -246,6 +246,8 @@ impl CostEstimator<'_> {
           JoinKind::Left => base_rows.max(left_rows),
           JoinKind::Right => base_rows.max(right_rows),
           JoinKind::Full => base_rows.max(left_rows + right_rows),
+          JoinKind::Semi | JoinKind::AntiSemi => base_rows.min(left_rows).max(1.0),
+          JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => left_rows,
         };
         let kind = self
           .join_kind_map
@@ -481,9 +483,18 @@ pub(super) fn col_source_li(
     }
     Some(PlanNode::Join(join)) => {
       let mut left = col_source_li(plan, join.left, memo);
-      let right = col_source_li(plan, join.right, memo);
-      left.extend(right);
-      left
+      match join.kind {
+        JoinKind::Semi | JoinKind::AntiSemi => left,
+        JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
+          left.push(None);
+          left
+        }
+        _ => {
+          let right = col_source_li(plan, join.right, memo);
+          left.extend(right);
+          left
+        }
+      }
     }
     Some(PlanNode::SetOp { left, .. }) => col_source_li(plan, *left, memo),
     _ => Vec::new(),

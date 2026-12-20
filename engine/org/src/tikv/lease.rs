@@ -28,6 +28,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
     let begin = conn_lease_scope_prefix(scope);
     let fence_key = conn_lease_fence_key(scope);
     let slice_key = conn_lease_key(scope, req.node_id);
+    let heartbeat_bound = req.ttl_ms == u64::MAX;
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.backend.tso().await?;
@@ -69,8 +70,16 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
         }
         peer_li.push((key, node_id, slice));
       }
-      let owner_li: Vec<NodeId> = peer_li.iter().map(|(_, node_id, _)| *node_id).collect();
+      let mut owner_li: Vec<NodeId> = peer_li.iter().map(|(_, node_id, _)| *node_id).collect();
+      if heartbeat_bound {
+        owner_li.push(req.node_id);
+      }
       let node_expire = self.node_expire_slot(&owner_li, start_ts, budget).await?;
+      if heartbeat_bound
+        && node_expire_of(&node_expire, req.node_id).is_some_and(|expire| expire <= now_ms)
+      {
+        return Err(Error::LeaseLost);
+      }
       for (key, node_id, slice) in peer_li {
         let dead_node =
           node_expire_of(&node_expire, node_id).is_some_and(|expire| expire <= now_ms);
@@ -106,7 +115,11 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
         node_id: req.node_id,
         owner_id: req.owner_id,
         granted,
-        expires_at_ms: now_ms.saturating_add(req.ttl_ms),
+        expires_at_ms: if heartbeat_bound {
+          u64::MAX
+        } else {
+          now_ms.saturating_add(req.ttl_ms)
+        },
       };
       let slice_assertion = if self_key_present {
         Assertion::Exist
@@ -227,7 +240,11 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       };
       let renewed = ConnLeaseSlice {
         granted,
-        expires_at_ms: now_ms.saturating_add(ttl_ms),
+        expires_at_ms: if ttl_ms == u64::MAX {
+          u64::MAX
+        } else {
+          now_ms.saturating_add(ttl_ms)
+        },
         ..current
       };
       let fence_value = FenceRow {

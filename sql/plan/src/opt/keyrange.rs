@@ -2,8 +2,9 @@
 //!
 //! TiKV stores a Mode A row under `0x04 || u64_be(scope_id) || row`. The
 //! optimizer must therefore intersect every pruned range with that scope
-//! prefix, and register the virtual `SCOPE_COL_ID` as the first handle column
-//! so TiKV's `DecodeCommonHandle` never shifts it onto a user column.
+//! prefix, and register the virtual `SCOPE_COL_ID`. For `TableScan`,
+//! `SCOPE_COL_ID` leads the common handle; for `IndexScan`, wire builders place
+//! `SCOPE_COL_ID` at key column index 0 and omit it from `primary_column_ids`.
 
 use core::{cmp::Ordering, mem};
 use std::{borrow::Cow, str};
@@ -151,7 +152,11 @@ pub fn literal_text<'a>(plan: &'a PlanRef<'_>, mut expr: ExprId) -> Option<&'a s
   }
 }
 
-/// Registers the virtual scope column at handle position zero.
+/// Registers the virtual scope column at position zero.
+///
+/// For `TableScan`, `SCOPE_COL_ID` leads the common row handle; for
+/// `IndexScan`, the DAG wire builder promotes `SCOPE_COL_ID` to key column
+/// index 0 and strips it from `primary_column_ids`.
 pub fn register_scope_col(primary_col_id_li: &mut Vec<ColId>, scope_id: Option<ScopeId>) -> usize {
   match scope_id {
     Some(_) => {

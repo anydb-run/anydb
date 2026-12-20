@@ -3,13 +3,13 @@
 //! Tests can inject an instance to exercise the same listener and drain lifecycle.
 
 use core::time::Duration;
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
 use anydb::{
   AnyDbInstance, CdcFeedSpi, CdcOpen, EngineCtx, cluster::EmbedClusterHook,
   runtime::verify_configured_resource_groups,
 };
-use anydb_base::EngineKind;
+use anydb_base::{EngineKind, NodeId, TimeoutBudget};
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
 use anydb_plugin_spi::PluginSet;
@@ -17,11 +17,12 @@ use hio::{
   Either,
   chan::oneshot,
   select, spawn_local,
-  sync::Mutex as AsyncMutex,
+  sync::{AbortSource, Mutex as AsyncMutex},
   time::{sleep, timeout},
 };
 
 use super::{
+  node_lease::NODE_LEASE_STOP_TIMEOUT,
   opener::TikvOpener,
   topology::{CancelPlan, check_cancel_core_cnt, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
@@ -34,7 +35,7 @@ use crate::{
     bootstrap::{ServerBootstrap, finish_serve},
     generic::{ModuleListener, RealModuleListener},
     lease::spawn_lease_renew_task,
-    lease_core_id, pinned,
+    pinned,
     scope::ModuleScope,
   },
 };
@@ -202,6 +203,15 @@ where
     }
   });
 
+  // All listeners in single-event-loop mode share one node-level org plane
+  // keyed by the compute node's raw id so only one slice row is registered per
+  // scope instead of one per worker.
+  let shared_auth = auth_of(&engine, 0)?;
+  if let Some(node_id) = NodeId::new(u64::from(engine.node_id_wire())) {
+    shared_auth.plane().set_lease_node_id(node_id);
+  }
+  spawn_lease_renew_task(Rc::new(shared_auth.clone()), "pg", boot.stop());
+
   let failure = boot.failure_handle();
   let stat_li = Rc::clone(boot.stat_li());
   // Every worker of this instance shares one engine context, so their
@@ -213,6 +223,7 @@ where
     let worker_core_id = u32::try_from(local).unwrap_or(0);
     let worker_cfg = cfg.clone();
     let worker_engine = Rc::clone(&engine);
+    let worker_auth = shared_auth.clone();
     let worker_registry = registry.clone();
     let worker_stop = boot.stop().clone();
     let worker_stat = Rc::clone(&stat_li);
@@ -224,38 +235,31 @@ where
     let worker_hook = hook.clone();
     let worker_module = module.clone();
     handle_li.push(spawn_local(async move {
-      let result = match lease_core_id(worker_core_id, EngineKind::Pg)
-        .and_then(|lease_core| auth_of(&worker_engine, lease_core))
-      {
-        Ok(auth) => {
-          spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &worker_stop);
-          pinned(|| {
-            serve_worker(WorkerCtx {
-              cfg: worker_cfg,
-              engine: worker_engine,
-              auth,
-              worker_core_id,
-              net_cfg: worker_net,
-              tls_cfg: worker_tls,
-              cancel,
-              registry: worker_registry,
-              scope: worker_scope,
-              // All workers share one engine, so only the first owns the pipeline.
-              notify: local == 0,
-              stop: worker_stop.clone(),
-              stat_li: worker_stat,
-              inv: None,
-              peer_db: None,
-              is_first: local == 0,
-              opener: worker_opener,
-              hook: worker_hook,
-              module: worker_module,
-            })
-          })
-          .await
-        }
-        Err(err) => Err(err),
-      };
+      let result = pinned(|| {
+        serve_worker(WorkerCtx {
+          cfg: worker_cfg,
+          engine: worker_engine,
+          auth: worker_auth,
+          worker_core_id,
+          net_cfg: worker_net,
+          tls_cfg: worker_tls,
+          cancel,
+          registry: worker_registry,
+          scope: worker_scope,
+          // All workers share one engine, so only the first owns the pipeline.
+          notify: local == 0,
+          stop: worker_stop.clone(),
+          stat_li: worker_stat,
+          inv: None,
+          peer_db: None,
+          is_first: local == 0,
+          stop_auth_on_exit: false,
+          opener: worker_opener,
+          hook: worker_hook,
+          module: worker_module,
+        })
+      })
+      .await;
       if let Err(err) = result {
         worker_stop.trigger();
         let mut slot = worker_failure.borrow_mut();
@@ -271,6 +275,17 @@ where
   // signals active ones as soon as `stop` latches.
   boot.drain_under_grace(handle_li).await;
   let _ = timeout(Duration::from_millis(500), tick_handle).await;
+  // Release every held connection quota slice immediately before releasing the
+  // compute node lease so a restarted node reuses capacity without waiting for TTL.
+  let stop_budget = TimeoutBudget::new(
+    Some(Instant::now() + NODE_LEASE_STOP_TIMEOUT),
+    None,
+    None,
+  );
+  let stop_abort = AbortSource::new();
+  if let Err(err) = shared_auth.stop(stop_budget, &stop_abort.token()).await {
+    log::debug!("anydbd: shared org plane shutdown flush failed: {err}");
+  }
   engine.stop_all_subscription();
   let taken = instance.lock().await.take();
   if let Some(inst) = taken {

@@ -7,7 +7,7 @@
 //! subtrees and their side tables remain valid.
 
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
-use anydb_sql_ir::SetOpKind;
+use anydb_sql_ir::{JoinKind, SetOpKind};
 use ihash::{HashMap, HashSet};
 
 use super::{
@@ -430,6 +430,43 @@ fn try_push_through(
         .ok()?;
       Some((new_target, mapped.flags))
     }
+    PlanNode::Join(mut join)
+      if matches!(
+        join.kind,
+        JoinKind::Semi
+          | JoinKind::AntiSemi
+          | JoinKind::Left
+          | JoinKind::LeftOuterSemi
+          | JoinKind::AntiLeftOuterSemi
+      ) =>
+    {
+      let left_width = node_width(&plan.as_ref(), join.left)?;
+      let width_u32 = u32::try_from(left_width).ok()?;
+      let slot_map: Vec<Option<u32>> = (0..width_u32).map(Some).collect();
+      let mapped = map_push(plan, &conj_li, &safe_li, &slot_map, false)?;
+      let new_left = match plan.node(join.left).cloned() {
+        Some(PlanNode::Filter {
+          input: inner,
+          pred: inner_pred,
+        }) => {
+          let merged = and_conjunct_li(plan, &[inner_pred, mapped.pred])?;
+          plan
+            .push_node(PlanNode::Filter {
+              input: inner,
+              pred: merged,
+            })
+            .ok()?
+        }
+        _ => plan
+          .push_node(PlanNode::Filter {
+            input: join.left,
+            pred: mapped.pred,
+          })
+          .ok()?,
+      };
+      join.left = new_left;
+      Some((plan.push_node(PlanNode::Join(join)).ok()?, mapped.flags))
+    }
     _ => None,
   }
 }
@@ -671,9 +708,15 @@ fn node_width_inner(plan: &PlanRef<'_>, id: PlanId, active: &mut HashSet<PlanId>
     PlanNode::Window(win) => {
       Some(win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize)
     }
-    PlanNode::Join(join) => {
-      Some(node_width_inner(plan, join.left, active)? + node_width_inner(plan, join.right, active)?)
-    }
+    PlanNode::Join(join) => match join.kind {
+      JoinKind::Semi | JoinKind::AntiSemi => node_width_inner(plan, join.left, active),
+      JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi => {
+        Some(node_width_inner(plan, join.left, active)? + 1)
+      }
+      _ => Some(
+        node_width_inner(plan, join.left, active)? + node_width_inner(plan, join.right, active)?,
+      ),
+    },
     PlanNode::SetOp { left, .. } => node_width_inner(plan, *left, active),
     _ => None,
   };

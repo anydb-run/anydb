@@ -293,10 +293,18 @@ impl<V: 'static> PlanCache<V> {
     self.release_bytes(&dropped);
   }
 
-  /// Trims the cache to half its capacity, dropping the evicted plans.
+  /// Trims the cache to half of both its entry capacity and byte budget.
   pub fn reclaim(&mut self) {
     let dropped = self.lru.reclaim();
     self.release_bytes(&dropped);
+    if self.max_bytes < usize::MAX {
+      let target_bytes = self.max_bytes / 2;
+      while self.size_bytes > target_bytes {
+        if self.evict_entries(1) == 0 {
+          break;
+        }
+      }
+    }
   }
 
   /// Drops every cached plan.

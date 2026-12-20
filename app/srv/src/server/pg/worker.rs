@@ -1,7 +1,7 @@
 //! One SQL worker core: PostgreSQL listeners, cancel plan and Unix socket.
 
 use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{path::PathBuf, rc::Rc};
+use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb::{
   CdcFeedSpi, CdcOpen, EngineCtx, PgOrgAuth,
@@ -10,7 +10,7 @@ use anydb::{
 };
 use anydb_admin_core::TiKvAdminPlane;
 use anydb_org::seed_org_id;
-use anydb_base::{DatabaseId, EngineKind, OrgId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{
   CancelRegistry, CoreStat as ServerStat, PID_NODE_MASK, Shutdown, TlsAcceptorSlot, TlsMode,
@@ -22,6 +22,7 @@ use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, mpmc},
   current_net_core, select, spawn_local,
+  sync::AbortSource,
   time::sleep,
 };
 
@@ -94,6 +95,12 @@ where
   pub(super) peer_db: Option<PeerDbBus>,
   /// First worker core owns the local socket and the admin endpoint.
   pub(super) is_first: bool,
+  /// Whether `serve_worker` owns calling `auth.stop` on exit.
+  ///
+  /// Multi-core workers own distinct planes and set this to `true`;
+  /// single-event-loop workers sharing one node-level plane let `serve_instance`
+  /// stop the shared plane once every worker has drained.
+  pub(super) stop_auth_on_exit: bool,
   /// Session opener factory of this engine.
   pub(super) opener: O,
   /// Cluster hook factory binding the CDC source of this engine.
@@ -157,6 +164,7 @@ where
     inv,
     peer_db,
     is_first,
+    stop_auth_on_exit,
     opener,
     hook,
     module,
@@ -380,7 +388,16 @@ where
     }));
   }
 
-  await_listener_li(&stop, handle_li).await
+  let result = await_listener_li(&stop, handle_li).await;
+  if stop_auth_on_exit {
+    let stop_budget =
+      TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
+    let stop_abort = AbortSource::new();
+    if let Err(err) = auth.stop(stop_budget, &stop_abort.token()).await {
+      log::debug!("anydbd: worker {worker_core_id} lease plane stop failed: {err}");
+    }
+  }
+  result
 }
 
 /// Inputs of the optional PostgreSQL Unix-socket server.

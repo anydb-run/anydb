@@ -2,7 +2,11 @@
 //! `GROUP BY key, MIN(col), MAX(col)`).
 
 use super::*;
-use super::exists::{ExistsTable, ExistsTwoDistinct, insert_exists_set, insert_two_distinct_datum};
+use core::slice;
+use super::exists::{
+  ExistsGeneric, ExistsTable, ExistsTwoDistinct, insert_exists_generic, insert_exists_set,
+  insert_two_distinct_datum,
+};
 use super::exists_int::{
   ExistsIntKey, ExistsIntSet, ExistsIntTable, ExistsIntTwoDistinct, exists_ne_int_spec,
   non_null_i64_datum,
@@ -160,7 +164,12 @@ async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   let min_max = partial.min_col.zip(partial.max_col);
-  let mut set = min_max.is_none().then(HashSet::default);
+  let single_bound = if min_max.is_none() {
+    partial.min_col.or(partial.max_col)
+  } else {
+    None
+  };
+  let mut set = (min_max.is_none() && single_bound.is_none()).then(HashSet::default);
   let mut two_distinct = if min_max.is_some() {
     let outer_col = exists
       .residual
@@ -176,6 +185,7 @@ async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   } else {
     None
   };
+  let mut generic = single_bound.map(|_| ExistsGeneric::new(1));
   let mut used_byte = 0usize;
   let mut key_buf = ScalarAggKey::new();
   if let Some(inner) = exists.inner.as_mut() {
@@ -210,6 +220,19 @@ async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
             ));
             ensure_work_mem(used_byte, budget)?;
           }
+        } else if let (Some(table), Some(bound_col)) = (generic.as_mut(), single_bound) {
+          let raw_val = chunk
+            .datum(row_index, bound_col)
+            .ok_or(Error::UnresolvedSlot("column"))?;
+          if !raw_val.is_null() {
+            let owned = raw_val.into_owned();
+            used_byte = used_byte.saturating_add(insert_exists_generic(
+              table,
+              &key_buf,
+              slice::from_ref(&owned),
+            ));
+            ensure_work_mem(used_byte, budget)?;
+          }
         } else if let Some(set) = set.as_mut() {
           used_byte = used_byte.saturating_add(insert_exists_set(set, &key_buf));
           ensure_work_mem(used_byte, budget)?;
@@ -219,6 +242,8 @@ async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   }
   if let Some(table) = two_distinct {
     exists.row_map = Some(ExistsTable::TwoDistinct(table));
+  } else if let Some(table) = generic {
+    exists.row_map = Some(ExistsTable::Generic(table));
   } else {
     exists.set = set;
   }

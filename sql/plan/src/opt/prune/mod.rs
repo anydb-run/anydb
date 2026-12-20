@@ -361,7 +361,12 @@ fn collect_prunable_tree(
       | PlanNode::Distinct { input, .. } => orig_width[input.index()],
       PlanNode::Project { item_li, .. } => range_len(item_li.clone()),
       PlanNode::Aggregate(agg) => range_len(agg.group_li.clone()) + range_len(agg.agg_li.clone()),
-      PlanNode::Join(join) => orig_width[join.left.index()] + orig_width[join.right.index()],
+      PlanNode::Join(join) => {
+        if join.kind.emits_left_only() || join.kind.is_outer_semi() {
+          return None;
+        }
+        orig_width[join.left.index()] + orig_width[join.right.index()]
+      }
       _ => return None,
     };
   }

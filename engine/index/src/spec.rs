@@ -14,7 +14,7 @@ use anydb_base::{
   ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, OwnedDatum, ScopeId, SqlDecimal, SqlType,
 };
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
-use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
+use anydb_tuple::{CLUSTERED_NON_UNIQUE_INDEX_VALUE, NON_UNIQUE_INDEX_VALUE};
 
 use crate::{
   error::{Error, Result},
@@ -464,7 +464,11 @@ impl IndexSpec {
         self.encode_include(row, &mut value)?;
         value
       } else {
-        encode_unique_value(handle)?
+        match (self.handle_kind, handle) {
+          (HandleKind::IntHandle, Handle::Int(_))
+          | (HandleKind::CommonHandle, Handle::Common(_)) => encode_unique_value(handle)?,
+          _ => return Err(Error::CorruptEntry("handle kind mismatch")),
+        }
       }
     } else if has_include {
       let mut value = Vec::with_capacity(1 + 16);
@@ -472,7 +476,7 @@ impl IndexSpec {
       self.encode_include(row, &mut value)?;
       value
     } else {
-      NON_UNIQUE_INDEX_VALUE.to_vec()
+      non_unique_index_value(self.handle_kind).to_vec()
     };
     Ok(Some(IndexEntry {
       key: key_buf.into_vec(),
@@ -559,7 +563,7 @@ impl IndexSpec {
         _ => return Err(Error::CorruptEntry("unique include value tag")),
       }
     } else {
-      value == NON_UNIQUE_INDEX_VALUE.as_slice()
+      value == non_unique_index_value(self.handle_kind)
     };
     let (_, include_raw) = parse_entry_value(true, has_include, self.handle_kind, value, demoted)?;
     if let Some(raw) = include_raw {
@@ -742,6 +746,16 @@ pub fn supports_tikv_index_pushdown_type_li(meta: &IndexMeta, key_type_li: &[Sql
     && key_type_li.iter().all(|kind| is_tikv_index_wire(*kind))
 }
 
+/// Canonical value payload for a non-unique or `NULLS DISTINCT`-demoted
+/// index entry without `INCLUDE` columns.
+#[inline]
+const fn non_unique_index_value(handle_kind: HandleKind) -> &'static [u8] {
+  match handle_kind {
+    HandleKind::IntHandle => NON_UNIQUE_INDEX_VALUE.as_slice(),
+    HandleKind::CommonHandle => CLUSTERED_NON_UNIQUE_INDEX_VALUE.as_slice(),
+  }
+}
+
 /// Whether one key column type uses the TiKV index wire encoding unchanged.
 #[inline]
 pub const fn is_tikv_index_wire(kind: SqlType) -> bool {
@@ -763,7 +777,6 @@ pub const fn is_tikv_index_wire(kind: SqlType) -> bool {
       | SqlType::Char
       | SqlType::Bpchar
       | SqlType::Name
-      | SqlType::Unknown
       | SqlType::Bytea
       | SqlType::Uuid
   )

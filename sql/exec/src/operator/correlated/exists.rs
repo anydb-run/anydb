@@ -23,6 +23,13 @@ pub struct ExistsGeneric {
   payload: Vec<OwnedDatum>,
 }
 
+impl ExistsGeneric {
+  /// Builds an empty generic payload table for rows of `width` columns.
+  pub(super) fn new(width: usize) -> Self {
+    Self { width, group_map: HashMap::default(), payload: Vec::new() }
+  }
+}
+
 /// Payload row indices owned by one group inside the flat arena.
 struct ExistsGroup {
   row_li: SmallVec<[usize; 1]>,
@@ -153,7 +160,7 @@ pub(super) fn insert_exists_set(set: &mut HashSet<ExistsKey>, key: &ScalarAggKey
 
 /// Inserts one payload row into the generic flat-arena table, deduplicating
 /// only inside the same correlation key.
-fn insert_exists_generic(
+pub(super) fn insert_exists_generic(
   table: &mut ExistsGeneric,
   key: &ScalarAggKey,
   payload: &[OwnedDatum],
@@ -390,23 +397,10 @@ fn insert_two_distinct_owned(
 fn binary_ne_safe(ty: SqlType) -> bool {
   matches!(
     ty,
-    SqlType::Bool
-      | SqlType::Int1
-      | SqlType::Uint1
-      | SqlType::Int2
-      | SqlType::Uint2
-      | SqlType::Int4
-      | SqlType::Uint4
-      | SqlType::Int8
-      | SqlType::Uint8
-      | SqlType::Int128
-      | SqlType::Uint128
-      | SqlType::Date
-      | SqlType::Time
-      | SqlType::Timestamp
-      | SqlType::Oid
-      | SqlType::Uuid
-      | SqlType::Bytea
+    SqlType::Bool | SqlType::Int1 | SqlType::Uint1 | SqlType::Int2 | SqlType::Uint2
+      | SqlType::Int4 | SqlType::Uint4 | SqlType::Int8 | SqlType::Uint8
+      | SqlType::Int128 | SqlType::Uint128 | SqlType::Date | SqlType::Time
+      | SqlType::Timestamp | SqlType::Oid | SqlType::Uuid | SqlType::Bytea
       | SqlType::Numeric
   )
 }

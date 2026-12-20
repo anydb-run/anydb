@@ -178,6 +178,13 @@ impl OptimizerPipeline {
         Slot::Subquery(reference) if reference.kind == SubqueryKind::Array
       )
     });
+    let has_decorr_subquery = plan.slot_li.iter().any(|slot| {
+      matches!(
+        slot,
+        Slot::Subquery(reference)
+          if matches!(reference.kind, SubqueryKind::Exists | SubqueryKind::Scalar)
+      )
+    });
     let has_filter_target = plan.node_li.iter().any(|node| {
       let PlanNode::Filter { input, .. } = node else {
         return false;
@@ -199,6 +206,7 @@ impl OptimizerPipeline {
     has_join
       || has_or
       || has_quantified_array
+      || has_decorr_subquery
       || has_filter_target
       || limit_pushdown::has_pushdown_candidate(plan)
   }

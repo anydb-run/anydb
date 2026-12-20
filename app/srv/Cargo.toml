@@ -73,6 +73,7 @@ anydb_pg_server.workspace = true
 anydb_org.workspace = true
 anydb_plugin = { workspace = true, default-features = false }
 anydb_plugin_spi.workspace = true
+ihash.workspace = true
 log_init.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true

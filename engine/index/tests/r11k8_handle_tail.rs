@@ -13,8 +13,8 @@ use anydb_index::{
   Maintainer, Row, ScalarValue,
 };
 use anydb_tuple::{
-  INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE, encode_i64, encode_key, encode_value,
-  push_index_prefix,
+  CLUSTERED_NON_UNIQUE_INDEX_VALUE, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE, encode_i64,
+  encode_key, encode_value, push_index_prefix,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -142,6 +142,7 @@ fn r11k8_non_unique_key_tail_bytes_for_int_extremes_and_common_handle() -> TestR
   let Handle::Common(raw) = &handle else {
     return Err("expected common handle".into());
   };
+  assert_eq!(entry.value, CLUSTERED_NON_UNIQUE_INDEX_VALUE.to_vec());
   assert_eq!(&entry.key[entry.key.len() - raw.len()..], raw.as_slice());
   assert_eq!(spec_common.decode(&entry)?.handle, handle);
   Ok(())

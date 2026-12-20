@@ -189,11 +189,14 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
     } else if let Some(scan) = cop.scan.base() {
       let col_ok = self.ctx.table_scan_pushdown_ok
-        && self
-          .ctx
-          .col_hint_li
-          .iter()
-          .all(|hint| is_tikv_table_scan_wire(hint.kind, hint.numeric_prec, hint.numeric_scale));
+        && self.ctx.col_hint_li.iter().all(|hint| {
+          is_tikv_table_scan_wire(
+            hint.kind,
+            hint.numeric_prec,
+            hint.numeric_scale,
+            hint.numeric_finite,
+          )
+        });
       if col_ok {
         let (desc, sort_ok) = table_sort_ok::<D>(&self.plan, scan, sort_key_li);
         table_scan_desc = desc;
@@ -662,7 +665,8 @@ pub(crate) use agg::{
 };
 pub(crate) use corr::{corr_agg_pushdown, scalar_agg_target};
 pub use exists::{
-  ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg, binary_ne_minmax_safe,
+  ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg,
+  binary_ne_minmax_safe,
 };
 pub(crate) use guard::*;
 pub use helper::conjunct_li;

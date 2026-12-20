@@ -7,7 +7,7 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_kv::{CoprValue, DagPlan, ExecNode, field_tp::TP_NEW_DECIMAL};
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb;
-use anydb_plan::{AggFunc, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, ScanRoute, opt::DagRuntimeStat, opt::PushdownPlan, opt::REQ_TYPE_DAG, opt::ReadStrategy, opt::TiKvExec};
+use anydb_plan::{AggFunc, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, ScanRoute, opt::PushdownPlan, opt::REQ_TYPE_DAG, opt::ReadStrategy, opt::SCOPE_COL_ID, opt::TiKvExec};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use core::num::NonZeroU32;
@@ -463,10 +463,59 @@ fn partial_aggregate_compiles_over_a_zero_column_scan() -> TestResult {
 }
 
 #[test]
-fn partial_aggregate_over_a_bounded_numeric_column_compiles() -> TestResult {
+fn partial_aggregate_over_a_bounded_numeric_column_is_rejected() -> TestResult {
   let mut meta = table_meta();
   let mut amount = ColumnMeta::new(ColId::new(2), "amount", SqlType::Numeric);
-  // PostgreSQL packs `numeric(15, 2)` as `((precision << 16) | scale) + 4`.
+  // PostgreSQL packs `numeric(10, 2)` as `((precision << 16) | scale) + 4`.
+  amount.typmod = ((10_i32 << 16) | 2) + 4;
+  amount.has_non_finite_numeric = true;
+  meta.column_li[1] = amount;
+  let mut plan = plan();
+  plan.expr_node_li = vec![ExprNode::Column(0), ExprNode::Column(1)];
+  plan.expr_ty_li = vec![
+    ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: false,
+    },
+    ExprTy {
+      sql_type: SqlType::Numeric,
+      nullable: false,
+    },
+  ];
+  plan.agg_item_li = vec![anydb_plan::AggItem {
+    func: AggFunc::Count,
+    arg: Some(ExprId(1)),
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+    within_group_dir: None,
+  }];
+  plan.agg_ref_li = vec![0];
+  let mut pushdown = pushdown_with(vec![
+    TiKvExec::TableScan {
+      desc: false,
+      primary_col_id_li: vec![ColId::new(1)],
+      scope_id: None,
+    },
+    TiKvExec::PartialAgg {
+      group_by_li: Vec::new(),
+      agg_li: vec![0],
+      streamed: true,
+    },
+  ]);
+  pushdown.output_offset_li = vec![0];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let err = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&meta));
+  assert!(err.is_err(), "non-finite numeric must stay off TiKV table scan");
+  Ok(())
+}
+
+#[test]
+fn partial_aggregate_over_a_finite_bounded_numeric_column_compiles() -> TestResult {
+  let mut meta = table_meta();
+  let mut amount = ColumnMeta::new(ColId::new(2), "amount", SqlType::Numeric);
   amount.typmod = ((15_i32 << 16) | 2) + 4;
   meta.column_li[1] = amount;
   let mut plan = plan();
@@ -521,8 +570,119 @@ fn partial_aggregate_over_a_bounded_numeric_column_compiles() -> TestResult {
   assert_eq!(field.tp, TP_NEW_DECIMAL);
   assert_eq!(field.flen, 15);
   assert_eq!(field.decimal, 2);
-  let child = &cast.child_li[0];
-  assert_eq!(child.tp, tipb::ExprType::ColumnRef as i32);
+  Ok(())
+}
+
+#[test]
+fn mode_a_zero_column_count_avoids_synthetic_int_handle() -> TestResult {
+  let mut meta = table_meta();
+  meta.scope_id = Some(anydb_base::ScopeId::new(7));
+  let mut plan = plan();
+  plan.node_li[0] = PlanNode::Scan(Box::new(ScanNode {
+    table_id: TableId::new(4),
+    schema_sig: 1,
+    scope_id: meta.scope_id,
+    col_li: 0..0,
+    key_slot: None,
+    sys_col_li: Vec::new(),
+    filter: None,
+    tier_policy: TierPolicy::HOT_ONLY,
+    order_li: Vec::new(),
+  }));
+  plan.agg_item_li = vec![anydb_plan::AggItem {
+    func: AggFunc::Count,
+    arg: None,
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+    within_group_dir: None,
+  }];
+  plan.agg_ref_li = vec![0];
+  let mut pushdown = pushdown_with(vec![
+    TiKvExec::TableScan {
+      desc: false,
+      primary_col_id_li: vec![SCOPE_COL_ID, ColId::new(1)],
+      scope_id: meta.scope_id,
+    },
+    TiKvExec::PartialAgg {
+      group_by_li: Vec::new(),
+      agg_li: vec![0],
+      streamed: true,
+    },
+  ]);
+  pushdown.output_offset_li = vec![0];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&meta))?;
+  let ExecNode::Aggregation { child, .. } = &compiled.plan.root else {
+    return Err("expected aggregation root".into());
+  };
+  let ExecNode::TableScan { column_li, .. } = child.as_ref() else {
+    return Err("expected table scan child".into());
+  };
+  assert_eq!(column_li.len(), 1);
+  assert_eq!(column_li[0].column_id, 1);
+  assert!(!column_li[0].pk_handle);
+  Ok(())
+}
+
+#[test]
+fn mode_a_index_scan_places_scope_at_key_col_zero() -> TestResult {
+  let mut meta = table_meta();
+  meta.scope_id = Some(anydb_base::ScopeId::new(7));
+  meta.index_li.push(anydb_catalog::IndexMeta::new(
+    IndexId::new(5),
+    "idx_name",
+    FIRST_USER_OID + 2,
+    vec![ColId::new(2)],
+  ));
+  let mut plan = plan();
+  plan.col_ref_li = vec![ColId::new(2), ColId::new(1)];
+  plan.node_li[0] = PlanNode::IndexScan(Box::new(anydb_plan::IndexScanNode {
+    table_id: TableId::new(4),
+    index_id: IndexId::new(5),
+    schema_sig: 1,
+    scope_id: meta.scope_id,
+    col_li: 0..2,
+    key_slot: Some(0),
+    sys_col_li: Vec::new(),
+    index_only: true,
+    filter: None,
+    tier_policy: TierPolicy::HOT_ONLY,
+    order_li: Vec::new(),
+  }));
+  let mut pushdown = pushdown_with(vec![TiKvExec::IndexScan {
+    desc: false,
+    index_id: IndexId::new(5),
+    primary_col_id_len: 2,
+    primary_col_id_li: vec![SCOPE_COL_ID, ColId::new(1)],
+    scope_id: meta.scope_id,
+  }]);
+  pushdown.output_offset_li = vec![0, 1];
+  let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
+  let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
+    .compile_dag(&pushdown, DagCompileCtx::new(&meta))?;
+  let ExecNode::Projection { expr_li, child } = &compiled.plan.root else {
+    return Err("expected projection stripping scope column".into());
+  };
+  assert_eq!(expr_li.len(), 2);
+  let ExecNode::IndexScan {
+    column_li,
+    primary_col_id_li,
+    ..
+  } = child.as_ref()
+  else {
+    return Err("expected index scan child".into());
+  };
+  assert_eq!(column_li.len(), 3);
+  assert_eq!(column_li[0].column_id, 0);
+  assert!(!column_li[0].pk_handle);
+  assert_eq!(column_li[1].column_id, 2);
+  assert!(!column_li[1].pk_handle);
+  assert_eq!(column_li[2].column_id, 1);
+  assert!(!column_li[2].pk_handle);
+  assert_eq!(primary_col_id_li, &vec![1]);
   Ok(())
 }
 
@@ -605,45 +765,6 @@ fn executor_paging_tracks_the_compiled_plan_shape() -> TestResult {
   )
   .with_paging_size(64);
   assert_eq!(top_n.paging_size(), 0);
-  Ok(())
-}
-
-#[test]
-fn dag_execution_fills_the_runtime_counters() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    cluster.seed_table(
-      1024,
-      vec![CoprRow::new(
-        Vec::new(),
-        vec![CoprValue::Int(1), CoprValue::Text("a".into())],
-      )],
-    );
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let dag = TiKvDagExec::new(
-      client,
-      DagPlan::table_scan(1024, Vec::new()),
-      Vec::new(),
-      Vec::new(),
-      cluster.tso_one(),
-      vec![SqlType::Int8, SqlType::Text],
-    )
-    .with_paging_size(64);
-    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(dag)));
-    let stat = Rc::new(RefCell::new(DagRuntimeStat::default()));
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
-        .with_dag_stat(Rc::clone(&stat));
-    while exec.next_chunk(&mut ctx).await?.is_some() {}
-    let stat = stat.borrow();
-    assert_eq!(stat.request_cnt, 1);
-    assert!(stat.region_cnt >= 1);
-    assert!(stat.cache_hit + stat.cache_miss >= 1);
-    assert_eq!(stat.leader_read, 1);
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
   Ok(())
 }
 

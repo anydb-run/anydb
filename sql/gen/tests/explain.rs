@@ -64,6 +64,62 @@ fn sample_plan() -> PlanIr {
 }
 
 #[test]
+fn explain_renders_semi_and_anti_semi_joins() {
+  for (kind, needle) in [
+    (JoinKind::Semi, "SemiJoin"),
+    (JoinKind::AntiSemi, "AntiSemiJoin"),
+    (JoinKind::LeftOuterSemi, "LeftOuterSemiJoin"),
+    (JoinKind::AntiLeftOuterSemi, "AntiLeftOuterSemiJoin"),
+  ] {
+    let mut plan = PlanIr::new();
+    let left = plan
+      .push_node(PlanNode::Scan(Box::new(ScanNode {
+        table_id: TableId::new(1),
+        schema_sig: 1,
+        scope_id: None,
+        col_li: 0..0,
+        key_slot: Some(0),
+        sys_col_li: Vec::new(),
+        filter: None,
+        tier_policy: TierPolicy::HOT_ONLY,
+        order_li: Vec::new(),
+      })))
+      .expect("left scan");
+    let right = plan
+      .push_node(PlanNode::Scan(Box::new(ScanNode {
+        table_id: TableId::new(2),
+        schema_sig: 1,
+        scope_id: None,
+        col_li: 0..0,
+        key_slot: Some(0),
+        sys_col_li: Vec::new(),
+        filter: None,
+        tier_policy: TierPolicy::HOT_ONLY,
+        order_li: Vec::new(),
+      })))
+      .expect("right scan");
+    let root = plan
+      .push_node(PlanNode::Join(JoinNode {
+        kind,
+        left,
+        right,
+        on: None,
+      }))
+      .expect("join node");
+    let plan = plan.with_root(root);
+    let text = explain(
+      &plan.as_ref(),
+      &explain_option(&[("format", "text")]),
+      &(),
+      &(),
+      None,
+    )
+    .expect("explain text");
+    assert!(text.contains(needle), "expected {needle} in:\n{text}");
+  }
+}
+
+#[test]
 fn json_output_uses_pg_field_name_for_pgadmin() {
   let plan = sample_plan();
   let plan_ref = plan.as_ref();

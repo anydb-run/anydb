@@ -24,7 +24,10 @@ use anydb_plan::{
   opt::{
     DagRuntimeStat, decorrelate_subqueries,
     order::{GroupOrderContract, SortContract, resolve_group_order, resolve_sort},
-    splitter::{ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg, conjunct_li},
+    splitter::{
+      ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg,
+      conjunct_li,
+    },
   },
 };
 use anydb_sql_dialect::SqlDialect;

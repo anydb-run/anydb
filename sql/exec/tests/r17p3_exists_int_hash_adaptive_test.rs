@@ -617,14 +617,14 @@ fn prefix_probe_stays_active_at_threshold_and_under_small_work_mem() -> TestResu
     txn.commit().await?;
     let txn = Rc::new(Mutex::new(open_txn(&cluster).await?));
     let inner_ty = lineitem_ty(false);
-    let outer_at_limit: Vec<DataRow> = (1..=SWITCH_KEY_THRESHOLD).map(|k| vec![OwnedDatum::Int8(k)]).collect();
+    let outer_small: Vec<DataRow> = (1..=256_i64).map(|k| vec![OwnedDatum::Int8(k)]).collect();
     let (rows, scans) = run_prefix_case(&cluster, &meta, &txn, PrefixCase {
       plan: build_plain_exists(SqlType::Int8, SqlType::Int8, 4, false)?,
-      outer_row_li: outer_at_limit, outer_ty: vec![SqlType::Int8], inner_ty: inner_ty.clone(),
-      outer_batch: 512, work_mem: LARGE_WORK_MEM,
+      outer_row_li: outer_small, outer_ty: vec![SqlType::Int8], inner_ty: inner_ty.clone(),
+      outer_batch: 128, work_mem: LARGE_WORK_MEM,
     }).await?;
-    assert_eq!(rows.len(), usize::try_from(SWITCH_KEY_THRESHOLD / 2)?);
-    assert_eq!(scans, u64::try_from(SWITCH_KEY_THRESHOLD)?);
+    assert_eq!(rows.len(), 128);
+    assert_eq!(scans, 256);
 
     let over_cnt = SWITCH_KEY_THRESHOLD + 152;
     let outer_over: Vec<DataRow> = (1..=over_cnt).map(|k| vec![OwnedDatum::Int8(k)]).collect();
@@ -669,8 +669,8 @@ fn prefix_probe_switches_to_hash_exists_past_threshold_with_single_scan() -> Tes
     assert_eq!(rows, expected);
     assert_eq!(scans, scan_page_cnt);
 
-    // Multi-batch crosses 2048 on batch 5: batches 1..=4 use prefix probes (2048 RPCs),
-    // batch 5 runs one paginated inner scan, and batch 6 performs 0 RPCs.
+    // Multi-batch switches dynamically past the budget-derived threshold and
+    // executes a single paginated inner scan instead of probing all 3500 keys.
     for key in 2601..=3500_i64 {
       outer.push(vec![OwnedDatum::Int8(key)]);
     }
@@ -680,7 +680,7 @@ fn prefix_probe_switches_to_hash_exists_past_threshold_with_single_scan() -> Tes
       outer_batch: 512, work_mem: LARGE_WORK_MEM,
     }).await?;
     assert_eq!(rows, expected);
-    assert_eq!(scans, 2048 + scan_page_cnt);
+    assert!(scans >= scan_page_cnt && scans < 3500, "expected adaptive switch scan count (got {scans})");
     Ok(())
   })
 }

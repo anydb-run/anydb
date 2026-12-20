@@ -959,6 +959,7 @@ dependencies = [
  "clap_args",
  "hio",
  "hio_trait",
+ "ihash",
  "log",
  "log_init",
  "serde",

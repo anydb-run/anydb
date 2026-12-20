@@ -3,15 +3,22 @@
 use std::rc::Rc;
 
 use anydb::cluster::{EmbedClusterHook, PeerDbReq};
-use anydb_base::EngineKind;
+use anydb_base::{EngineKind, LeaseOwnerId, NodeId};
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_CORE_CNT, Shutdown};
 use anydb_pg_server::CancelCfg;
 use anydb_plugin_spi::PluginSet;
 use anydb_usage::channel_pair;
-use hio::chan::{MAsyncRx, mpmc};
+use hio::{
+  chan::{MAsyncRx, mpmc},
+  time::timeout,
+};
 
 use super::{
+  node_lease::{
+    NODE_LEASE_STOP_TIMEOUT, NodeLeaseHub, install_node_lease_relay, node_lease_bus,
+    notify_worker_stopped, spawn_node_lease_hub,
+  },
   opener::TikvOpener,
   worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
@@ -26,7 +33,7 @@ use crate::{
     },
     generic::RealModuleListener,
     lease::spawn_lease_renew_task,
-    lease_core_id, pinned,
+    pinned,
     scope::ModuleScope,
     stat::spawn_stat_reporter,
     usage::spawn_usage_rollup_task,
@@ -214,6 +221,13 @@ pub(crate) fn topology_until_with_plugin_set(
   usage_recv_tx
     .try_send(usage_receiver)
     .map_err(|_| Error::Server(String::from("usage receiver routing failed")))?;
+  let (node_lease_tx, node_lease_rx) = node_lease_bus();
+  let (node_lease_recv_tx, node_lease_recv_rx) = mpmc::one_async();
+  node_lease_recv_tx
+    .try_send(node_lease_rx)
+    .map_err(|_| Error::Server(String::from("node lease receiver routing failed")))?;
+  let node_owner =
+    LeaseOwnerId::generate().map_err(|err| Error::Server(err.to_string()))?;
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
   let boot_li = anydb::run_topology_with_plugin_set_and_usage(
@@ -230,6 +244,8 @@ pub(crate) fn topology_until_with_plugin_set(
       let stat_tx = stat_tx.clone();
       let stat_rx = stat_rx.clone();
       let usage_recv_rx = usage_recv_rx.clone();
+      let node_lease_tx = node_lease_tx.clone();
+      let node_lease_recv_rx = node_lease_recv_rx.clone();
       let external_rx = stop_rx.clone();
       let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
       let stop_tx_li = stop_tx_share.clone();
@@ -276,7 +292,25 @@ pub(crate) fn topology_until_with_plugin_set(
                 (None, None)
               };
               let worker_core_id = u32::try_from(local).unwrap_or(0);
-              let auth = auth_of(&engine, lease_core_id(worker_core_id, EngineKind::Pg)?)?;
+              let lease_hub_handle = if local == 0 {
+                let lease_rx = node_lease_recv_rx.try_recv().ok().ok_or_else(|| {
+                  Error::Server(String::from(
+                    "node lease receiver was not routed to the first SQL worker",
+                  ))
+                })?;
+                let node_id = NodeId::new(u64::from(engine.node_id_wire())).ok_or_else(|| {
+                  Error::Server(String::from("invalid compute node id for lease hub"))
+                })?;
+                let store = engine
+                  .org_store()
+                  .map_err(|err| Error::Server(err.to_string()))?;
+                let hub = Rc::new(NodeLeaseHub::new(store, node_id, node_owner, worker_cnt));
+                Some(spawn_node_lease_hub(hub, lease_rx, &stop))
+              } else {
+                None
+              };
+              let auth = auth_of(&engine, worker_core_id)?;
+              install_node_lease_relay(auth.plane(), worker_core_id, node_lease_tx.clone());
               spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
               let scope = Rc::new(ModuleScope::new());
               if local == 0 {
@@ -319,6 +353,7 @@ pub(crate) fn topology_until_with_plugin_set(
                   inv: Some(inv),
                   peer_db: peer_db_slot_li.get(local).and_then(|rx| rx.try_recv().ok()),
                   is_first: local == 0,
+                  stop_auth_on_exit: true,
                   opener: |engine| TikvOpener::new(engine).map_err(Error::Engine),
                   hook: |engine| EmbedClusterHook::new(engine),
                   module: RealModuleListener,
@@ -328,6 +363,10 @@ pub(crate) fn topology_until_with_plugin_set(
               // The worker owns this engine, so its subscriptions stop once
               // its listeners have drained.
               stop_engine.stop_all_subscription();
+              notify_worker_stopped(worker_core_id, &node_lease_tx).await;
+              if let Some(hub_handle) = lease_hub_handle {
+                let _ = timeout(NODE_LEASE_STOP_TIMEOUT, hub_handle).await;
+              }
               finalize_core_outcome(&boot, result, &core_stop_tx_li)
             })
             .await

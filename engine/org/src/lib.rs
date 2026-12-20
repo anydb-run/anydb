@@ -44,7 +44,7 @@ mod store;
 mod tikv;
 
 use anydb_base::NodeId;
-pub use auth::{LEASE_RENEW_MARGIN_MS, LEASE_TTL_MS, OrgPlane};
+pub use auth::{DEFAULT_DISCONNECT_GRACE_MS, LEASE_RENEW_MARGIN_MS, LEASE_TTL_MS, OrgPlane};
 pub use bootstrap::{
   DEFAULT_ORG, DEFAULT_ROLE_OID, EngineBootstrapReq, bootstrap_default_engine, seed_org_id,
 };

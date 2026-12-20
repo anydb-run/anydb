@@ -5,13 +5,14 @@ use core::num::NonZeroU32;
 use super::*;
 
 /// Tags decoded by the table envelope.
-const TABLE_TLV_LI: [u16; 6] = [
+const TABLE_TLV_LI: [u16; 7] = [
   TAG_VALUE_BODY,
   TAG_PG_TABLE_EXT,
   TAG_MARIADB_TABLE_EXT,
   TAG_ORACLE_TABLE_EXT,
   TAG_ENUM_OID_EXT,
   TAG_PARTITION_EXT,
+  TAG_NON_FINITE_NUMERIC_EXT,
 ];
 
 /// Encodes one table descriptor with no dialect extension.
@@ -124,6 +125,34 @@ fn encode_table_ext_li(
   if meta.column_li.iter().any(|col| col.enum_type_oid.is_some()) {
     encode_enum_oid_li(envelope, meta)?;
   }
+  if meta
+    .column_li
+    .iter()
+    .any(|col| col.has_non_finite_numeric)
+  {
+    encode_non_finite_numeric_li(envelope, meta)?;
+  }
+  Ok(())
+}
+
+/// Appends the `has_non_finite_numeric` column list when any column is marked.
+fn encode_non_finite_numeric_li(
+  envelope: &mut wire::EnvelopeWriter,
+  meta: &TableMeta,
+) -> Result<()> {
+  let mut payload = wire::Writer::with_capacity(8);
+  let cnt = meta
+    .column_li
+    .iter()
+    .filter(|col| col.has_non_finite_numeric)
+    .count();
+  payload.u32(u32::try_from(cnt).map_err(|_| Error::CorruptValue)?);
+  for col in &meta.column_li {
+    if col.has_non_finite_numeric {
+      payload.u32(col.col_id.get());
+    }
+  }
+  envelope.tlv(TAG_NON_FINITE_NUMERIC_EXT, &payload.buf)?;
   Ok(())
 }
 
@@ -326,10 +355,21 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
   envelope.expect_ver(FORMAT)?;
   let mut body = None;
   let mut ext_li = Vec::new();
+  let mut non_finite_col_li = Vec::new();
   while let Some(item) = envelope.next_tlv(&TABLE_TLV_LI)? {
     match item.id() {
       TAG_VALUE_BODY if body.replace(item.payload()).is_none() => {}
       TAG_VALUE_BODY => return Err(Error::CorruptValue),
+      TAG_NON_FINITE_NUMERIC_EXT => {
+        let mut payload = wire::Reader::new(item.payload());
+        let cnt = bounded_len(payload.u32()?, payload.remaining(), COL_ID_WIRE)?;
+        for _ in 0..cnt {
+          non_finite_col_li.push(ColId::new(payload.u32()?));
+        }
+        if !payload.is_empty() {
+          return Err(Error::CorruptValue);
+        }
+      }
       tag => ext_li.push(decode_one_ext(tag, item.payload())?),
     }
   }
@@ -393,6 +433,11 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
       if let Some(column) = column_li.iter_mut().find(|column| column.col_id == *col_id) {
         column.enum_type_oid = Some(*oid);
       }
+    }
+  }
+  for col_id in non_finite_col_li {
+    if let Some(column) = column_li.iter_mut().find(|column| column.col_id == col_id) {
+      column.has_non_finite_numeric = true;
     }
   }
   let meta = TableMeta {
@@ -493,6 +538,7 @@ fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
     dropped,
     enum_type_oid: None,
     state,
+    has_non_finite_numeric: false,
   })
 }
 

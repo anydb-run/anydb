@@ -324,7 +324,7 @@ pub fn numeric_bounds(typmod: i32) -> Option<(u16, u16)> {
 
 /// Declared type, numeric bounds and nullability of one catalog column.
 pub fn column_hint(col: &ColumnMeta) -> ColumnHint {
-  let hint = if col.pg_type == SqlType::Numeric {
+  let mut hint = if col.pg_type == SqlType::Numeric {
     numeric_bounds(col.typmod).map_or_else(
       || ColumnHint::new(SqlType::Numeric),
       |(prec, scale)| ColumnHint::numeric(prec, scale),
@@ -332,6 +332,9 @@ pub fn column_hint(col: &ColumnMeta) -> ColumnHint {
   } else {
     ColumnHint::new(col.pg_type)
   };
+  if col.pg_type == SqlType::Numeric && col.has_non_finite_numeric {
+    hint = hint.with_non_finite_numeric();
+  }
   if col.not_null {
     hint.with_not_null()
   } else {

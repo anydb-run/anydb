@@ -285,6 +285,9 @@ where
     let Some(PlanNode::Join(join)) = plan_ref.node(target) else {
       return None;
     };
+    if join.kind.emits_left_only() || join.kind.is_outer_semi() {
+      return None;
+    }
     let left_width = self.plan_node_width(join.left)?;
     let right_width = self.plan_node_width(join.right)?;
     let bits = &req[target.index()];

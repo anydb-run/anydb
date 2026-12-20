@@ -277,6 +277,9 @@ pub struct ColumnMeta {
   pub enum_type_oid: Option<u32>,
   /// F1 online lifecycle state.
   pub state: SchemaState,
+  /// Monotonic flag set once any non-finite `numeric` (`NaN`, `±Infinity`) has
+  /// been stored in this column, keeping TiKV `TableScan` pushdown off it.
+  pub has_non_finite_numeric: bool,
 }
 
 impl ColumnMeta {
@@ -295,6 +298,7 @@ impl ColumnMeta {
       dropped: false,
       enum_type_oid: None,
       state: SchemaState::Public,
+      has_non_finite_numeric: false,
     }
   }
 

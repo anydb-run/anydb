@@ -311,7 +311,8 @@ pub(crate) fn unique_probe_key_slot_li(
       out.push(None);
       continue;
     }
-    let Some(entry) = probe.spec.entry(&index_row, &Handle::Int(0))? else {
+    let probe_handle = dummy_probe_handle(probe.spec.handle_kind);
+    let Some(entry) = probe.spec.entry(&index_row, &probe_handle)? else {
       out.push(None);
       continue;
     };
@@ -324,11 +325,23 @@ pub(crate) fn unique_probe_key_slot_li(
   Ok(out)
 }
 
+/// Placeholder handle matching `kind` for unique-key probing without a row id.
+fn dummy_probe_handle(kind: HandleKind) -> Handle {
+  match kind {
+    HandleKind::IntHandle => Handle::Int(0),
+    HandleKind::CommonHandle => Handle::Common(vec![0; MIN_COMMON_HANDLE_LEN]),
+  }
+}
+
 /// Whether a unique index demoted this entry because a key column is `NULL`
 /// under `NULLS DISTINCT`.
 fn demoted_entry(probe: &UniqueProbe, entry: &IndexEntry) -> bool {
   if probe.spec.include_col_li.is_empty() {
-    entry.value.as_slice() == NON_UNIQUE_INDEX_VALUE
+    let expected = match probe.spec.handle_kind {
+      HandleKind::IntHandle => NON_UNIQUE_INDEX_VALUE.as_slice(),
+      HandleKind::CommonHandle => CLUSTERED_NON_UNIQUE_INDEX_VALUE.as_slice(),
+    };
+    entry.value.as_slice() == expected
   } else {
     entry.value.first() == Some(&LOCAL_INCLUDE_TAG)
   }
@@ -358,7 +371,6 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     return Ok(None);
   }
   let (value_li, projection) = row;
-  let probe_handle = own_handle.cloned().unwrap_or(Handle::Int(0));
   let mut index_row = IndexRow::new();
   for (col, value) in projection.iter().zip(value_li) {
     index_row = index_row.with_field(*col, value.clone());
@@ -375,6 +387,9 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     {
       continue;
     }
+    let probe_handle = own_handle
+      .cloned()
+      .unwrap_or_else(|| dummy_probe_handle(probe.spec.handle_kind));
     let Some(entry) = probe.spec.entry(&index_row, &probe_handle)? else {
       continue;
     };

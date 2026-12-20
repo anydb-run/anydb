@@ -2,8 +2,8 @@
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlInterval, SqlType};
 use anydb_tuple::{
-  KeyDatum, decode_decimal, decode_value, encode_date_wire, encode_tikv_column_default,
-  is_tikv_table_scan_wire,
+  DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, KeyDatum, decode_value,
+  encode_date_wire, encode_decimal_value, encode_tikv_column_default, is_tikv_table_scan_wire,
 };
 
 use super::TestResult;
@@ -26,17 +26,23 @@ fn excludes_mismatched_and_unbounded_types() {
     SqlType::Money,
   ] {
     assert!(
-      !is_tikv_table_scan_wire(ty, None, None),
+      !is_tikv_table_scan_wire(ty, None, None, true),
       "{ty:?} must stay local"
     );
   }
-  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, None, None));
-  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(15), None));
-  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, None, Some(2)));
-  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(0), Some(0)));
-  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(39), Some(2)));
-  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(38), Some(31)));
-  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(4), Some(5)));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, None, None, true));
+  assert!(is_tikv_table_scan_wire(SqlType::Numeric, Some(10), Some(2), true));
+  assert!(is_tikv_table_scan_wire(SqlType::Numeric, Some(15), Some(2), true));
+  assert!(is_tikv_table_scan_wire(SqlType::Numeric, Some(38), Some(30), true));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(10), Some(2), false));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(15), Some(2), false));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(38), Some(30), false));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(15), None, true));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, None, Some(2), true));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(0), Some(0), true));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(39), Some(2), true));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(38), Some(31), true));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(4), Some(5), true));
 }
 
 #[test]
@@ -73,31 +79,36 @@ fn allows_tpch_clickbench_and_safe_scalar_types() {
     SqlType::Cidr,
   ] {
     assert!(
-      is_tikv_table_scan_wire(ty, None, None),
+      is_tikv_table_scan_wire(ty, None, None, true),
       "{ty:?} must be pushable"
     );
   }
-  assert!(is_tikv_table_scan_wire(SqlType::Numeric, Some(15), Some(2)));
-  assert!(is_tikv_table_scan_wire(SqlType::Numeric, Some(38), Some(30)));
+  assert!(is_tikv_table_scan_wire(SqlType::Numeric, Some(15), Some(2), true));
+  assert!(is_tikv_table_scan_wire(SqlType::Numeric, Some(38), Some(30), true));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(15), Some(2), false));
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(38), Some(30), false));
 }
 
 #[test]
 fn encodes_column_defaults_and_rejects_unencodable_values() -> TestResult {
-  let int_raw = encode_tikv_column_default(SqlType::Int4, None, None, &OwnedDatum::Int4(42))
+  let int_raw = encode_tikv_column_default(SqlType::Int4, None, None, true, &OwnedDatum::Int4(42))
     .ok_or(anydb_tuple::Error::Decimal)?;
   assert_eq!(decode_value(&mut int_raw.as_slice())?, KeyDatum::Int(42));
 
-  let bool_raw = encode_tikv_column_default(SqlType::Bool, None, None, &OwnedDatum::Bool(true))
-    .ok_or(anydb_tuple::Error::Decimal)?;
+  let bool_raw =
+    encode_tikv_column_default(SqlType::Bool, None, None, true, &OwnedDatum::Bool(true))
+      .ok_or(anydb_tuple::Error::Decimal)?;
   assert_eq!(decode_value(&mut bool_raw.as_slice())?, KeyDatum::Int(1));
 
-  let bool_false = encode_tikv_column_default(SqlType::Bool, None, None, &OwnedDatum::Bool(false))
-    .ok_or(anydb_tuple::Error::Decimal)?;
+  let bool_false =
+    encode_tikv_column_default(SqlType::Bool, None, None, true, &OwnedDatum::Bool(false))
+      .ok_or(anydb_tuple::Error::Decimal)?;
   assert_eq!(decode_value(&mut bool_false.as_slice())?, KeyDatum::Int(0));
 
   for days in [i32::MIN, 0, 19_000, i32::MAX] {
-    let date_raw = encode_tikv_column_default(SqlType::Date, None, None, &OwnedDatum::Date(days))
-      .ok_or(anydb_tuple::Error::Temporal("date default"))?;
+    let date_raw =
+      encode_tikv_column_default(SqlType::Date, None, None, true, &OwnedDatum::Date(days))
+        .ok_or(anydb_tuple::Error::Temporal("date default"))?;
     assert_eq!(
       decode_value(&mut date_raw.as_slice())?,
       KeyDatum::Int(encode_date_wire(days))
@@ -109,15 +120,26 @@ fn encodes_column_defaults_and_rejects_unencodable_values() -> TestResult {
     SqlType::Numeric,
     Some(15),
     Some(2),
+    true,
     &OwnedDatum::Numeric(dec.clone()),
   )
   .ok_or(anydb_tuple::Error::Decimal)?;
-  let KeyDatum::Decimal(payload) = decode_value(&mut dec_raw.as_slice())? else {
-    return Err(anydb_tuple::Error::Decimal);
-  };
-  assert_eq!(decode_decimal(payload)?, dec);
+  assert!(matches!(
+    decode_value(&mut dec_raw.as_slice())?,
+    KeyDatum::Decimal(_)
+  ));
+  assert!(
+    encode_tikv_column_default(
+      SqlType::Numeric,
+      Some(15),
+      Some(2),
+      false,
+      &OwnedDatum::Numeric(dec),
+    )
+    .is_none()
+  );
 
-  let null_raw = encode_tikv_column_default(SqlType::Int4, None, None, &OwnedDatum::Null)
+  let null_raw = encode_tikv_column_default(SqlType::Int4, None, None, true, &OwnedDatum::Null)
     .ok_or(anydb_tuple::Error::Decimal)?;
   assert_eq!(decode_value(&mut null_raw.as_slice())?, KeyDatum::Null);
 
@@ -132,20 +154,28 @@ fn encodes_column_defaults_and_rejects_unencodable_values() -> TestResult {
         SqlType::Numeric,
         Some(15),
         Some(2),
+        true,
         &OwnedDatum::Numeric(bad_dec),
       )
       .is_none()
     );
   }
   assert!(
-    encode_tikv_column_default(SqlType::Float8, None, None, &OwnedDatum::Float8(f64::NAN))
-      .is_none()
+    encode_tikv_column_default(
+      SqlType::Float8,
+      None,
+      None,
+      true,
+      &OwnedDatum::Float8(f64::NAN)
+    )
+    .is_none()
   );
   assert!(
     encode_tikv_column_default(
       SqlType::Float8,
       None,
       None,
+      true,
       &OwnedDatum::Float8(f64::INFINITY)
     )
     .is_none()
@@ -157,6 +187,7 @@ fn encodes_column_defaults_and_rejects_unencodable_values() -> TestResult {
       SqlType::Interval,
       None,
       None,
+      true,
       &OwnedDatum::Interval(SqlInterval {
         month: 0,
         day: 1,
@@ -165,15 +196,43 @@ fn encodes_column_defaults_and_rejects_unencodable_values() -> TestResult {
     )
     .is_none()
   );
-  assert!(encode_tikv_column_default(SqlType::Int4, None, None, &OwnedDatum::Bool(true)).is_none());
+  assert!(
+    encode_tikv_column_default(SqlType::Int4, None, None, true, &OwnedDatum::Bool(true)).is_none()
+  );
   assert!(
     encode_tikv_column_default(
       SqlType::Numeric,
       None,
       None,
+      true,
       &OwnedDatum::Numeric(SqlDecimal::small(1, 0)),
     )
     .is_none()
   );
+  Ok(())
+}
+
+#[test]
+fn bounded_numeric_non_finite_sentinels_stay_off_tikv_table_scan() -> TestResult {
+  assert!(!is_tikv_table_scan_wire(SqlType::Numeric, Some(10), Some(2), false));
+  let mut buf = Vec::new();
+  for (value, marker) in [
+    (SqlDecimal::NaN, DECIMAL_NAN),
+    (SqlDecimal::Infinity, DECIMAL_INFINITY),
+    (SqlDecimal::NegInfinity, DECIMAL_NEG_INFINITY),
+  ] {
+    encode_decimal_value(&value, &mut buf)?;
+    assert_eq!(buf.as_slice(), &[marker]);
+    assert!(
+      encode_tikv_column_default(
+        SqlType::Numeric,
+        Some(10),
+        Some(2),
+        true,
+        &OwnedDatum::Numeric(value),
+      )
+      .is_none()
+    );
+  }
   Ok(())
 }
