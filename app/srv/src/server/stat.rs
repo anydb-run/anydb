@@ -14,12 +14,13 @@ use anydb_net::{CoreStat as ServerStat, Shutdown};
 use hio::{
   Either, WakeHookId,
   chan::{MAsyncTx, mpmc},
-  register_wake_hook, select, spawn_local,
+  register_wake_hook, select,
   sync::Notify,
   time::{sleep, wall_clock_us},
-  unregister_wake_hook,
+  try_spawn_local_in, unregister_wake_hook,
 };
 
+use super::pg::sched::BACKGROUND_GROUP;
 use crate::admin::CoreStatReport;
 
 /// Shortest spacing between two changed-sample publications.
@@ -36,7 +37,7 @@ pub fn spawn_stat_reporter(
   let report_metric = Rc::clone(metrics);
   let report_stat = Rc::clone(stat_li);
   let report_stop = stop.clone();
-  spawn_local(async move {
+  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
     let wake = Rc::new(Notify::new());
     let hook_wake = Rc::clone(&wake);
     let hook_id: WakeHookId = register_wake_hook(Rc::new(move || hook_wake.notify_one()));
@@ -82,5 +83,7 @@ pub fn spawn_stat_reporter(
       }
     }
     let _ = unregister_wake_hook(hook_id);
-  });
+  }) {
+    log::debug!("anydbd: failed to spawn stat reporter for worker {worker_idx}: {err}");
+  }
 }

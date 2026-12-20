@@ -18,12 +18,13 @@ use anydb_org::{
   TiKvOrgStore,
 };
 use hio::{
-  Either, select, spawn_local,
+  Either, select,
   sync::{AbortSource, AbortToken},
   time::sleep,
+  try_spawn_local_in,
 };
 
-use super::hook::WakeTap;
+use super::{hook::WakeTap, pg::sched::BACKGROUND_GROUP};
 
 /// Minimum wait between disconnect-grace sweeps when pending rows exist.
 const GRACE_SWEEP_STEP: Duration = Duration::from_millis(DEFAULT_DISCONNECT_GRACE_MS / 2);
@@ -102,7 +103,7 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
   let abort_src = AbortSource::new();
   let abort_tok = abort_src.token();
   let sweep_stop = stop.clone();
-  spawn_local(async move {
+  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
     let mut tap: Option<WakeTap> = None;
     loop {
       let pending = auth.pending_grace_cnt() > 0;
@@ -132,7 +133,9 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
         break;
       }
     }
-  });
+  }) {
+    log::debug!("anydbd: failed to spawn {engine} lease sweep task: {err}");
+  }
 }
 
 impl<B: KvClient> LeasePlane for PgOrgAuth<B> {

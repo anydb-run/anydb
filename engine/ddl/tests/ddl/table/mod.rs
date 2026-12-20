@@ -316,7 +316,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     assert!(job.column.missing_val.is_none());
     let scanned = executor
       .run_backfill(&job, 2, call(&abort), |index| {
-        OwnedDatum::Int4(100 + index as i32)
+        Ok(OwnedDatum::Int4(100 + index as i32))
       })
       .await?;
     assert_eq!(scanned, 3);

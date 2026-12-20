@@ -17,6 +17,7 @@
 
 mod drain;
 mod inline;
+mod sched;
 mod spawn;
 mod task;
 
@@ -27,17 +28,19 @@ use anydb_engine_spi::{ProtocolServerSpi, ResumedConn};
 use hio::{
   Either, JoinHandle,
   idle::IdleKey,
-  select, spawn_local,
+  select,
   sync::{
     AbortSource, Gate, Semaphore, TryRecvError,
     mpsc::{self, Receiver, Sender},
   },
   time::sleep,
+  try_spawn_local_in,
 };
 use ihash::HashSet;
 
 use self::{
   inline::InlineStep,
+  sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   task::{CoreEvent, HandshakePermit, SessionCtx, SessionEnd, pinned, run_conn, run_raw},
 };
 pub use self::{
@@ -325,10 +328,11 @@ where
     let Some(listener) = self.listener.take() else {
       return Err(Error::State("core server is already running"));
     };
+    let _ = install_default_share();
     let event_tx = self.event_tx.clone();
     let handshake = Rc::clone(&self.handshake);
     let accept_stop = self.stop.clone();
-    self.accept_task = Some(spawn_local(async move {
+    let accept_task = try_spawn_local_in(OLTP_GROUP, async move {
       loop {
         if accept_stop.hit() {
           break;
@@ -380,7 +384,9 @@ where
       if let Err(err) = listener.close().await {
         log::debug!("anydb_net: listener close failed: {err:?}");
       }
-    }));
+    })
+    .map_err(|_| Error::State("no hio executor on this thread"))?;
+    self.accept_task = Some(accept_task);
     self.start_cancel_pump();
 
     let mut idle_turn = 0_u32;
@@ -609,7 +615,7 @@ where
     };
     let handler = Rc::clone(&self.handler);
     let stop = self.stop.clone();
-    self.cancel_task = Some(spawn_local(async move {
+    match try_spawn_local_in(BACKGROUND_GROUP, async move {
       loop {
         if stop.hit() {
           break;
@@ -627,7 +633,10 @@ where
           Either::Right(None) => break,
         }
       }
-    }));
+    }) {
+      Ok(handle) => self.cancel_task = Some(handle),
+      Err(err) => log::debug!("anydb_net: failed to spawn cancel pump: {err}"),
+    }
   }
 
   /// Publishes the live active and parked connection counts.

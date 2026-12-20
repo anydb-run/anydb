@@ -13,7 +13,9 @@ use anydb_base::TimeoutBudget;
 use anydb_kv::KvClient;
 use anydb_net::Shutdown;
 use anydb_org::TiKvOrgStore;
-use hio::{Either, select, spawn_local, time::sleep};
+use hio::{Either, select, time::sleep, try_spawn_local_in};
+
+use super::sched::BACKGROUND_GROUP;
 
 /// First retry delay after a failed resume pass.
 pub const ORG_DESTROY_RESUME_BACKOFF_MIN: Duration = Duration::from_millis(50);
@@ -55,7 +57,7 @@ where
   }
   let guard = ActiveGuard;
   let stop = stop.clone();
-  spawn_local(async move {
+  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
     let _guard = guard;
     resume_org_destroy_loop(
       store,
@@ -64,7 +66,9 @@ where
       ORG_DESTROY_RESUME_BACKOFF_MAX,
     )
     .await;
-  });
+  }) {
+    log::debug!("org destroy resume task could not start: {err}");
+  }
 }
 
 /// Retries pending org-destroy tasks with exponential backoff until idle.

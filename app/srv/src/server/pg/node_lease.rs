@@ -26,10 +26,13 @@ use anydb_org::{
 use hio::{
   Either, JoinHandle,
   chan::{MAsyncRx, MAsyncTx, mpmc},
-  select, spawn_local,
+  select,
   time::{sleep, timeout},
+  try_spawn_local_in,
 };
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use super::sched::BACKGROUND_GROUP;
 
 /// Capacity of the cross-core node-lease request ring.
 const NODE_LEASE_CHANNEL_CAP: usize = 1024;
@@ -420,9 +423,9 @@ pub(crate) fn spawn_node_lease_hub<S: ConnLeaseStore + 'static>(
   hub: Rc<NodeLeaseHub<S>>,
   rx: NodeLeaseRx,
   stop: &Shutdown,
-) -> JoinHandle<()> {
+) -> Option<JoinHandle<()>> {
   let stop = stop.clone();
-  spawn_local(async move {
+  try_spawn_local_in(BACKGROUND_GROUP, async move {
     let mut waiter_li: Vec<MAsyncTx<mpmc::One<()>>> = Vec::new();
     let mut stop_deadline: Option<Instant> = None;
     loop {
@@ -456,10 +459,12 @@ pub(crate) fn spawn_node_lease_hub<S: ConnLeaseStore + 'static>(
           reply,
         } => {
           let task_hub = Rc::clone(&hub);
-          spawn_local(async move {
+          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
             let res = task_hub.reserve(core_id, req, budget).await;
             let _ = reply.try_send(res);
-          });
+          }) {
+            log::debug!("anydbd: failed to spawn node lease reserve task: {err}");
+          }
         }
         NodeLeaseMsg::Release {
           core_id,
@@ -468,10 +473,12 @@ pub(crate) fn spawn_node_lease_hub<S: ConnLeaseStore + 'static>(
           reply,
         } => {
           let task_hub = Rc::clone(&hub);
-          spawn_local(async move {
+          if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
             let res = task_hub.release(core_id, slice, budget).await;
             let _ = reply.try_send(res);
-          });
+          }) {
+            log::debug!("anydbd: failed to spawn node lease release task: {err}");
+          }
         }
         NodeLeaseMsg::WorkerStopped { core_id, reply } => {
           waiter_li.push(reply);
@@ -488,4 +495,6 @@ pub(crate) fn spawn_node_lease_hub<S: ConnLeaseStore + 'static>(
       let _ = reply.try_send(());
     }
   })
+  .map_err(|err| log::debug!("anydbd: failed to spawn node lease hub: {err}"))
+  .ok()
 }

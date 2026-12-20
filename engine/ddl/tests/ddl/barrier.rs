@@ -289,7 +289,7 @@ fn column_backfill_arms_and_releases_its_safe_point() -> TestResult {
     let pd = RecordingPd::new(&cluster);
     let abort = abort_token();
     let scanned = executor
-      .run_backfill_pd(&pd, &job, 8, call(&abort), |_| OwnedDatum::Int4(7))
+      .run_backfill_pd(&pd, &job, 8, call(&abort), |_| Ok(OwnedDatum::Int4(7)))
       .await?;
     assert_eq!(scanned, 1);
     assert!(pd.armed(), "the backfill never armed a GC barrier");

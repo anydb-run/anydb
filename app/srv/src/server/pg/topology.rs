@@ -19,6 +19,7 @@ use super::{
     notify_worker_stopped, spawn_node_lease_hub,
   },
   opener::TikvOpener,
+  sched::install_default_share,
   worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 use crate::{
@@ -243,6 +244,7 @@ pub(crate) fn topology_until_with_plugin_set(
       let my_stop_rx = stop_rx_li.get(idx.saturating_sub(1)).cloned();
       let stop_tx_li = stop_tx_share.clone();
       async move {
+        let _ = install_default_share();
         let boot = ServerBootstrap::new(&worker_cfg, Shutdown::new(), Rc::clone(&engine.metric));
         let stop = boot.stop().clone();
         if idx == 1 {
@@ -291,7 +293,7 @@ pub(crate) fn topology_until_with_plugin_set(
                   .org_store()
                   .map_err(|err| Error::Server(err.to_string()))?;
                 let hub = Rc::new(NodeLeaseHub::new(store, node_id, node_owner, worker_cnt));
-                Some(spawn_node_lease_hub(hub, lease_rx, &stop))
+                spawn_node_lease_hub(hub, lease_rx, &stop)
               } else {
                 None
               };

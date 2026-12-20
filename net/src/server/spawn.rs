@@ -9,11 +9,12 @@
 use std::rc::Rc;
 
 use anydb_engine_spi::{IdleParkReq, ProtocolServerSpi, RawConn, ResumedConn};
-use hio::{JoinHandle, spawn_local, sync::AbortToken, time::timeout};
+use hio::{JoinHandle, sync::AbortToken, time::timeout, try_spawn_local_in};
 
 use super::{
   CoreEvent, CoreHook, CoreServer, DRAIN_TIMEOUT, HandshakePermit, SHUTDOWN_IDLE_TIMEOUT,
   SessionCtx, SessionEnd, run_conn, run_raw,
+  sched::{BACKGROUND_GROUP, OLTP_GROUP},
   task::{park_to_resumed, pinned},
 };
 
@@ -39,7 +40,7 @@ where
     let hook = Rc::clone(&self.hook);
     let event_tx = self.event_tx.clone();
     let delay = self.cfg.idle_park_delay;
-    spawn_local(async move {
+    if let Err(err) = try_spawn_local_in(OLTP_GROUP, async move {
       let _guard = guard;
       let ctx = SessionCtx {
         handler: handler.as_ref(),
@@ -50,7 +51,10 @@ where
       // A closed inbox only happens when the server is dropped; dropping the
       // completion then releases the session with the task.
       let _ = event_tx.send(CoreEvent::Done(end)).await;
-    });
+    }) {
+      log::debug!("anydb_net: failed to spawn session task for {id}: {err}");
+      self.close_id(id).await;
+    }
   }
 
   /// Spawns the task that reattaches and runs one unparked session.
@@ -72,7 +76,7 @@ where
     let hook = Rc::clone(&self.hook);
     let event_tx = self.event_tx.clone();
     let delay = self.cfg.idle_park_delay;
-    spawn_local(async move {
+    if let Err(err) = try_spawn_local_in(OLTP_GROUP, async move {
       let _guard = guard;
       let ctx = SessionCtx {
         handler: handler.as_ref(),
@@ -91,7 +95,10 @@ where
         }
       };
       let _ = event_tx.send(CoreEvent::Done(end)).await;
-    });
+    }) {
+      log::debug!("anydb_net: failed to spawn resumed session task for {id}: {err}");
+      self.close_id(id).await;
+    }
   }
 
   /// Spawns the task that reports one parked idle timeout and closes it.
@@ -107,7 +114,7 @@ where
     };
     let hook = Rc::clone(&self.hook);
     let event_tx = self.event_tx.clone();
-    spawn_local(async move {
+    if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
       let _guard = guard;
       if timeout(DRAIN_TIMEOUT, pinned(|| hook.idle_timeout(expired)))
         .await
@@ -116,7 +123,10 @@ where
         log::debug!("anydb_net: idle timeout diagnostic for {id} timed out");
       }
       let _ = event_tx.send(CoreEvent::Done(SessionEnd::Closed(id))).await;
-    });
+    }) {
+      log::debug!("anydb_net: failed to spawn idle timeout task for {id}: {err}");
+      self.close_id(id).await;
+    }
   }
 
   /// Spawns the task that reports one shutdown diagnostic on an unparked
@@ -135,7 +145,7 @@ where
     };
     let hook = Rc::clone(&self.hook);
     let event_tx = self.event_tx.clone();
-    Some(spawn_local(async move {
+    try_spawn_local_in(BACKGROUND_GROUP, async move {
       let _guard = guard;
       if timeout(
         SHUTDOWN_IDLE_TIMEOUT,
@@ -149,7 +159,11 @@ where
       // The completion carries the id back to the driver, which releases the
       // protocol state even when the diagnostic itself timed out.
       let _ = event_tx.send(CoreEvent::Done(SessionEnd::Closed(id))).await;
-    }))
+    })
+    .map_err(|err| {
+      log::debug!("anydb_net: failed to spawn shutdown diagnostic for {id}: {err}");
+    })
+    .ok()
   }
 
   /// Parks one dehydrated transport unless shutdown already began.

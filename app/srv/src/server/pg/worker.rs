@@ -21,14 +21,17 @@ use anydb_pg_server::{CancelCfg, IdlePoolGroup, Listener, Server, ServerCfg};
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, mpmc},
-  current_net_core, select, spawn_local,
+  current_net_core, select,
   sync::AbortSource,
   time::sleep,
+  try_spawn_local_in,
 };
 
 use super::{
   opener::TikvOpener, org_destroy::install_pg_org_destroy,
-  org_destroy_resume::spawn_org_destroy_resume_task, topology::WorkerCancel,
+  org_destroy_resume::spawn_org_destroy_resume_task,
+  sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
+  topology::WorkerCancel,
 };
 use crate::{
   config::DaemonCfg,
@@ -180,6 +183,7 @@ where
   )?;
   // Register the PostgreSQL cleanup hook before any module listener starts so
   // DROP ORG and recovery see the same engine hook on every worker core.
+  let _ = install_default_share();
   let org_destroy_store = install_pg_org_destroy(&engine)?;
   let core = current_net_core();
   let mut handle_li = Vec::new();
@@ -194,7 +198,7 @@ where
     }
     let peer_engine = Rc::clone(&engine);
     let peer_stop = stop.clone();
-    spawn_local(async move {
+    if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
       while !peer_stop.hit() {
         match select(my_rx.recv(), peer_stop.wait()).await {
           Either::Left(Ok(req)) => match req.action {
@@ -215,7 +219,9 @@ where
           Either::Left(Err(_)) | Either::Right(()) => break,
         }
       }
-    });
+    }) {
+      log::debug!("anydbd: failed to spawn peer_db loop: {err}");
+    }
   }
   // Plain TCP, TLS TCP and the Unix socket share one worker core and one
   // engine, so they also share the caller-provided cancel registry: a session
@@ -226,7 +232,7 @@ where
   if let Some(mut inv_rx) = inv {
     let inv_engine = Rc::clone(&engine);
     let inv_stop = stop.clone();
-    spawn_local(async move {
+    if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
       while !inv_stop.hit() {
         match select(inv_rx.recv(), inv_stop.wait()).await {
           Either::Left(Ok(msg)) => {
@@ -235,7 +241,9 @@ where
           Either::Left(Err(_)) | Either::Right(()) => break,
         }
       }
-    });
+    }) {
+      log::debug!("anydbd: failed to spawn catalog invalidation loop: {err}");
+    }
   }
 
   if let (Some(mut net_cfg), Some(plain_cancel)) = (net_cfg, cancel.plain) {
@@ -272,7 +280,7 @@ where
     let plain_opener = opener(Rc::clone(&engine))?;
     let plain_stop = stop.clone();
     let task_stop = stop.clone();
-    handle_li.push(spawn_local(async move {
+    let plain_handle = try_spawn_local_in(OLTP_GROUP, async move {
       let result = pinned(|| server.run(listener, plain_stop, plain_opener))
         .await
         .map_err(|err| Error::Server(err.to_string()));
@@ -280,7 +288,9 @@ where
         task_stop.trigger();
       }
       result
-    }));
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn pg plain listener: {err}")))?;
+    handle_li.push(plain_handle);
   }
 
   // Every other enabled engine shares this worker core's event loop and the
@@ -341,7 +351,7 @@ where
     let tls_opener = opener(Rc::clone(&engine))?;
     let tls_stop = stop.clone();
     let task_stop = stop.clone();
-    handle_li.push(spawn_local(async move {
+    let tls_handle = try_spawn_local_in(OLTP_GROUP, async move {
       let result = pinned(|| tls_server.run(tls_listener, tls_stop, tls_opener))
         .await
         .map_err(|err| Error::Server(err.to_string()));
@@ -349,7 +359,9 @@ where
         task_stop.trigger();
       }
       result
-    }));
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn pg TLS listener: {err}")))?;
+    handle_li.push(tls_handle);
   }
 
   if is_first
@@ -366,7 +378,7 @@ where
     let uds_opener = opener(Rc::clone(&engine))?;
     let uds_hook = hook(Rc::clone(&engine));
     let task_stop = stop.clone();
-    handle_li.push(spawn_local(async move {
+    let uds_handle = try_spawn_local_in(OLTP_GROUP, async move {
       let result = pinned(|| {
         serve_uds(UdsCtx {
           cfg: uds_cfg,
@@ -387,7 +399,9 @@ where
         task_stop.trigger();
       }
       result
-    }));
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn pg UDS listener: {err}")))?;
+    handle_li.push(uds_handle);
   }
 
   let result = await_listener_li(&stop, handle_li).await;

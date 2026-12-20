@@ -19,11 +19,13 @@ use hio::{
   select, spawn_local,
   sync::{AbortSource, Mutex as AsyncMutex},
   time::{sleep, timeout},
+  try_spawn_local_in,
 };
 
 use super::{
   node_lease::NODE_LEASE_STOP_TIMEOUT,
   opener::TikvOpener,
+  sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::{CancelPlan, check_cancel_core_cnt, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
@@ -122,6 +124,7 @@ where
   M: ModuleListener + Clone + 'static,
 {
   let engine = instance.engine_handle();
+  let _ = install_default_share();
   let infra_wake = instance.infra_wake();
   let usage_rollup = instance.usage_rollup();
   let scope = Rc::new(ModuleScope::new());
@@ -172,7 +175,7 @@ where
   let instance = Rc::new(AsyncMutex::new(Some(instance)));
   let tick_inst = Rc::clone(&instance);
   let tick_stop = boot.stop().clone();
-  let tick_handle = spawn_local(async move {
+  let tick_handle = try_spawn_local_in(BACKGROUND_GROUP, async move {
     anydb_base::update_wall_clock();
     let mut first = true;
     loop {
@@ -201,7 +204,8 @@ where
         None => break,
       }
     }
-  });
+  })
+  .map_err(|err| Error::Server(format!("failed to spawn infra_tick task: {err}")))?;
 
   // All listeners in single-event-loop mode share one node-level org plane
   // keyed by the compute node's raw id so only one slice row is registered per
@@ -234,7 +238,7 @@ where
     let worker_opener = opener.clone();
     let worker_hook = hook.clone();
     let worker_module = module.clone();
-    handle_li.push(spawn_local(async move {
+    let worker_handle = try_spawn_local_in(OLTP_GROUP, async move {
       let result = pinned(|| {
         serve_worker(WorkerCtx {
           cfg: worker_cfg,
@@ -267,7 +271,9 @@ where
           *slot = Some(err);
         }
       }
-    }));
+    })
+    .map_err(|err| Error::Server(format!("failed to spawn worker task {local}: {err}")))?;
+    handle_li.push(worker_handle);
   }
 
   // Give in-flight sessions up to the configured grace period before the

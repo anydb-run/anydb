@@ -1,5 +1,6 @@
 //! Volatile-default column backfill and region-aligned scan splitting.
 
+use core::future::{Future, ready};
 use std::time::Instant;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutKind};
@@ -26,8 +27,33 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Each batch reloads the current descriptor, so a column added by a
   /// concurrent `ADD COLUMN` is decoded and preserved instead of being erased
   /// by a stale projection. A row that already carries the new column (written
-  /// by a concurrent DML after the metadata commit) is skipped.
+  /// by a concurrent DML after the metadata commit) is skipped. If evaluating
+  /// any row in a page fails, that page is aborted before any write is sent
+  /// and progress is not advanced.
   pub async fn run_backfill<F>(
+    &self,
+    job: &BackfillJob,
+    batch: u32,
+    call: DdlCall<'_>,
+    mut next_value: F,
+  ) -> Result<usize>
+  where
+    F: FnMut(usize) -> Result<OwnedDatum>,
+  {
+    self
+      .run_backfill_inner::<_, _, NoPd>(None, job, batch, call, |idx, _row| {
+        ready(next_value(idx))
+      })
+      .await
+  }
+
+  /// Rewrites one column with an async evaluator that receives each missing
+  /// row's existing columns.
+  ///
+  /// Rows that already carry the target column are skipped without invoking
+  /// `next_value`. Any evaluation or coercion error aborts the current page
+  /// before committing and leaves progress unchanged.
+  pub async fn run_backfill_async<F, Fut>(
     &self,
     job: &BackfillJob,
     batch: u32,
@@ -35,10 +61,11 @@ impl<B: KvClient> DdlExecutor<B> {
     next_value: F,
   ) -> Result<usize>
   where
-    F: FnMut(usize) -> OwnedDatum,
+    F: FnMut(usize, &[(ColId, OwnedDatum)]) -> Fut,
+    Fut: Future<Output = Result<OwnedDatum>>,
   {
     self
-      .run_backfill_inner::<F, NoPd>(None, job, batch, call, next_value)
+      .run_backfill_inner::<F, Fut, NoPd>(None, job, batch, call, next_value)
       .await
   }
 
@@ -53,18 +80,20 @@ impl<B: KvClient> DdlExecutor<B> {
     job: &BackfillJob,
     batch: u32,
     call: DdlCall<'_>,
-    next_value: F,
+    mut next_value: F,
   ) -> Result<usize>
   where
-    F: FnMut(usize) -> OwnedDatum,
+    F: FnMut(usize) -> Result<OwnedDatum>,
   {
     self
-      .run_backfill_inner(Some(pd), job, batch, call, next_value)
+      .run_backfill_inner(Some(pd), job, batch, call, |idx, _row| {
+        ready(next_value(idx))
+      })
       .await
   }
 
   /// Runs one column backfill with an optional safe-point barrier.
-  async fn run_backfill_inner<F, P: GcPd>(
+  async fn run_backfill_inner<F, Fut, P: GcPd>(
     &self,
     pd: Option<&P>,
     job: &BackfillJob,
@@ -73,7 +102,8 @@ impl<B: KvClient> DdlExecutor<B> {
     mut next_value: F,
   ) -> Result<usize>
   where
-    F: FnMut(usize) -> OwnedDatum,
+    F: FnMut(usize, &[(ColId, OwnedDatum)]) -> Fut,
+    Fut: Future<Output = Result<OwnedDatum>>,
   {
     let DdlCall { budget, abort } = call;
     if batch == 0 {
@@ -179,33 +209,37 @@ impl<B: KvClient> DdlExecutor<B> {
               continue;
             }
             let mut value_li = prepared.decode_row_li(projection)?;
+            let val = next_value(base.saturating_add(offset), &value_li).await?;
             let position =
               value_li.partition_point(|(col_id, _)| col_id.get() < job.column.col_id.get());
-            value_li.insert(
-              position,
-              (job.column.col_id, next_value(base.saturating_add(offset))),
-            );
+            value_li.insert(position, (job.column.col_id, val));
             // Keep the writing transaction id of the original row; rewriting only
             // one column must not make every row look freshly inserted to MVCC.
             let new_raw = encode_row_xmin(&value_li, prepared.xmin(), aad)?;
             mutation_li.push(MutationEntry::put(key, &new_raw));
           }
-          match commit_mutation_li_at(self.backend(), mutation_li, ts, budget).await {
-            Ok(_) => {
-              scanned = scanned.saturating_add(pair_li.len());
-              effective = used.saturating_mul(2).min(batch);
-              unit_retry = 0;
-            }
-            Err(err) if is_retryable_write(&err) && (effective > 1 || unit_retry < 4) => {
-              if effective > 1 {
-                effective = (effective / 2).max(1);
-              } else {
-                unit_retry = unit_retry.saturating_add(1);
+          if mutation_li.is_empty() {
+            scanned = scanned.saturating_add(pair_li.len());
+            effective = used.saturating_mul(2).min(batch);
+            unit_retry = 0;
+          } else {
+            match commit_mutation_li_at(self.backend(), mutation_li, ts, budget).await {
+              Ok(_) => {
+                scanned = scanned.saturating_add(pair_li.len());
+                effective = used.saturating_mul(2).min(batch);
+                unit_retry = 0;
               }
-              maybe_yield().await;
-              continue;
+              Err(err) if is_retryable_write(&err) && (effective > 1 || unit_retry < 4) => {
+                if effective > 1 {
+                  effective = (effective / 2).max(1);
+                } else {
+                  unit_retry = unit_retry.saturating_add(1);
+                }
+                maybe_yield().await;
+                continue;
+              }
+              Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
           }
           if pair_li.len() < used as usize {
             break;

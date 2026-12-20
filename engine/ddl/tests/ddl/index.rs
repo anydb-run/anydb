@@ -298,7 +298,7 @@ fn column_backfill_skips_rows_that_already_carry_the_column() -> TestResult {
     txn.commit().await?;
     let scanned = executor
       .run_backfill(&job, 8, call(&abort), |index| {
-        OwnedDatum::Int4(10 + index as i32)
+        Ok(OwnedDatum::Int4(10 + index as i32))
       })
       .await?;
     assert_eq!(scanned, 3);
@@ -570,7 +570,7 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
     let job = report.backfill.ok_or("missing backfill job")?;
     let scanned = executor
       .run_backfill(&job, 4, call(&abort), |index| {
-        OwnedDatum::Int4(i32::try_from(index).unwrap_or(i32::MAX))
+        Ok(OwnedDatum::Int4(i32::try_from(index).unwrap_or(i32::MAX)))
       })
       .await?;
     assert_eq!(scanned, 6);
@@ -628,7 +628,7 @@ fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
     let scanned = executor
-      .run_backfill(&job, 4, call(&abort), |_| OwnedDatum::Int4(5))
+      .run_backfill(&job, 4, call(&abort), |_| Ok(OwnedDatum::Int4(5)))
       .await?;
     assert_eq!(scanned, 3);
     assert_eq!(
@@ -675,7 +675,7 @@ fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
     let job = report.backfill.ok_or("missing backfill job")?;
     cluster.inject_prewrite_conflict();
     let scanned = executor
-      .run_backfill(&job, 4, call(&abort), |_| OwnedDatum::Int4(9))
+      .run_backfill(&job, 4, call(&abort), |_| Ok(OwnedDatum::Int4(9)))
       .await?;
     assert_eq!(scanned, 5);
     // The first attempt scanned four rows, then the conflict forced a retry

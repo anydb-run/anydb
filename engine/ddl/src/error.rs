@@ -18,6 +18,82 @@ use thiserror::Error;
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
 
+/// Thread-safe diagnostic raised by a row backfill evaluator or coercion.
+///
+/// [`SqlDiag`] stores non-`Send` `LocalHipStr` fields, so row backfill errors
+/// carry this owned `Send + Sync` copy across [`Error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillDiag {
+  /// Five-character SQLSTATE code.
+  pub sqlstate: &'static str,
+  /// Primary message.
+  pub message: String,
+  /// Detail line.
+  pub detail: Option<String>,
+  /// Hint line.
+  pub hint: Option<String>,
+  /// One-based character position inside the statement.
+  pub position: Option<u32>,
+  /// Schema name.
+  pub schema: Option<String>,
+  /// Table name.
+  pub table: Option<String>,
+  /// Column name.
+  pub column: Option<String>,
+  /// Datatype name.
+  pub datatype: Option<String>,
+  /// Constraint name.
+  pub constraint: Option<String>,
+}
+
+impl BackfillDiag {
+  /// Copies every field of a protocol-neutral diagnostic into a `Send + Sync` carrier.
+  pub fn from_diag(diag: &SqlDiag) -> Self {
+    Self {
+      sqlstate: diag.sqlstate,
+      message: diag.message.to_string(),
+      detail: diag.detail.as_ref().map(ToString::to_string),
+      hint: diag.hint.as_ref().map(ToString::to_string),
+      position: diag.position,
+      schema: diag.schema.as_ref().map(ToString::to_string),
+      table: diag.table.as_ref().map(ToString::to_string),
+      column: diag.column.as_ref().map(ToString::to_string),
+      datatype: diag.datatype.as_ref().map(ToString::to_string),
+      constraint: diag.constraint.as_ref().map(ToString::to_string),
+    }
+  }
+
+  /// Reconstructs the protocol-neutral diagnostic with every field intact.
+  pub fn to_diag(&self) -> SqlDiag {
+    let mut diag = SqlDiag::new(self.sqlstate, self.message.clone());
+    if let Some(detail) = &self.detail {
+      diag = diag.with_detail(detail.clone());
+    }
+    if let Some(hint) = &self.hint {
+      diag = diag.with_hint(hint.clone());
+    }
+    if let Some(pos) = self.position {
+      diag = diag.with_position(pos);
+    }
+    if let Some(schema) = &self.schema {
+      diag = diag.with_schema(schema.as_str());
+    }
+    if let Some(table) = &self.table {
+      diag = diag.with_table(table.as_str());
+    }
+    if let Some(column) = &self.column {
+      diag = diag.with_column(column.as_str());
+    }
+    if let Some(datatype) = &self.datatype {
+      diag = diag.with_datatype(datatype.as_str());
+    }
+    if let Some(constraint) = &self.constraint {
+      diag = diag.with_constraint(constraint.as_str());
+    }
+    diag
+  }
+}
+
 /// Failure raised while planning or running DDL.
 ///
 /// Large foreign payloads are boxed so one `Result` stays small enough to
@@ -163,6 +239,10 @@ pub enum Error {
   /// A deadline expired while planning or running DDL.
   #[error("{0}")]
   Timeout(TimeoutKind),
+
+  /// A row backfill evaluator or coercion rejected a row with a wire diagnostic.
+  #[error("{}", .0.message)]
+  Backfill(Box<BackfillDiag>),
 }
 
 /// Implements `From` for payload types this crate boxes on conversion.
@@ -221,6 +301,7 @@ impl Error {
       Self::RefreshEpochChanged { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::DuplicateSnapshotKey => SQLSTATE_CARDINALITY_VIOLATION,
       Self::InvalidMatView(_) => SQLSTATE_WRONG_OBJECT_TYPE,
+      Self::Backfill(diag) => diag.sqlstate,
     }
   }
 
@@ -231,6 +312,7 @@ impl Error {
       Self::Catalog(error) => error.to_diag(),
       Self::Index(error) => error.to_diag(),
       Self::AutoId(error) => SqlDiag::new(error.sqlstate(), error.to_string()),
+      Self::Backfill(diag) => diag.to_diag(),
       _ => SqlDiag::new(self.sqlstate(), self.to_string()),
     }
   }

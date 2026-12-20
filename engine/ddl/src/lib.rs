@@ -16,7 +16,7 @@ mod gc;
 mod job;
 mod matview;
 
-pub use error::{Error, Result};
+pub use error::{BackfillDiag, Error, Result};
 pub use executor::{
   AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor, DropColumnReport,
   DropIndexReport, FlashbackOutcome, FlashbackTarget, GinBackfillHost, GinPage, GinRow,

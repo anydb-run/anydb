@@ -9,6 +9,7 @@ mod node_lease;
 mod opener;
 mod org_destroy;
 mod org_destroy_resume;
+pub(crate) mod sched;
 mod serve;
 mod topology;
 mod worker;
