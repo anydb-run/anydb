@@ -9,6 +9,7 @@ mod decimal;
 mod error;
 mod key_codec;
 mod row_v2;
+mod tikv_wire;
 mod time;
 mod varint;
 mod vector;
@@ -34,6 +35,10 @@ pub use key_codec::{
 pub use row_v2::{
   RowCell, RowColumn, RowFieldLen, RowV2, encode_row_layout, encode_row_layout_xmin,
   encode_row_with_xmin,
+};
+pub use tikv_wire::{
+  MAX_TIKV_NUMERIC_PREC, MAX_TIKV_NUMERIC_SCALE, encode_tikv_column_default,
+  is_tikv_table_scan_wire,
 };
 pub use time::{
   MyTime, NANO_PER_MICRO, decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire,

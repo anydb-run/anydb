@@ -22,6 +22,7 @@ mod r10p21_pushdown_test;
 mod r10p24_composite_join_test;
 mod r10p29_corr_scalar_partial_agg_test;
 mod r11p13_keyrange_endpoint_test;
+mod r15k4_table_scan_wire_test;
 mod r4d1a_conflict_slot_test;
 mod r4d1a_prune_having_test;
 mod r4d1a_scope_case_test;

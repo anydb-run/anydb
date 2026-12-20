@@ -335,7 +335,45 @@ pub(crate) fn column_ty(table: &TableMeta, col: ColId) -> Result<SqlType> {
 
 /// Builds one `ColumnInfo` of a pushed scan.
 pub(crate) fn column_info_of(table: &TableMeta, col: ColId, pk_handle: bool) -> Result<ColumnInfo> {
-  let field = storage_field_type(column_ty(table, col)?);
+  if col == SCOPE_COL_ID {
+    let field = storage_field_type(SqlType::Uint8);
+    return Ok(ColumnInfo {
+      column_id: i64::from(col.get()),
+      tp: field.tp,
+      collation: field.collate,
+      column_len: field.flen,
+      decimal: field.decimal,
+      flag: i32::try_from(field.flag).unwrap_or(0),
+      elem_li: Vec::new(),
+      default_val: Vec::new(),
+      pk_handle,
+      array: false,
+    });
+  }
+  let column = table
+    .column(col)
+    .ok_or(Error::Invalid("pushed column is missing from the table"))?;
+  let (prec, scale) = if column.pg_type == SqlType::Numeric {
+    anydb_plan::numeric_bounds(column.typmod).unzip()
+  } else {
+    (None, None)
+  };
+  if !anydb_tuple::is_tikv_table_scan_wire(column.pg_type, prec, scale) {
+    return Err(Error::Invalid(
+      "unsupported column type for TiKV table scan",
+    ));
+  }
+  let default_val = match &column.missing_val {
+    Some(datum) => anydb_tuple::encode_tikv_column_default(column.pg_type, prec, scale, datum)
+      .ok_or(Error::Invalid(
+        "column missing default cannot be encoded for TiKV",
+      ))?,
+    None => Vec::new(),
+  };
+  let field = match (column.pg_type, prec, scale) {
+    (SqlType::Numeric, Some(prec), Some(scale)) => anydb_kv::numeric_field_type(prec, scale),
+    _ => storage_field_type(column.pg_type),
+  };
   Ok(ColumnInfo {
     column_id: i64::from(col.get()),
     tp: field.tp,
@@ -344,7 +382,7 @@ pub(crate) fn column_info_of(table: &TableMeta, col: ColId, pk_handle: bool) -> 
     decimal: field.decimal,
     flag: i32::try_from(field.flag).unwrap_or(0),
     elem_li: Vec::new(),
-    default_val: Vec::new(),
+    default_val,
     pk_handle,
     array: false,
   })

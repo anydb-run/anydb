@@ -293,6 +293,9 @@ pub struct SplitterCtx {
   pub sql_mode: SessionMode,
   /// Runtime values of statement parameters, indexed by parameter slot.
   pub param_value_li: Vec<OwnedDatum>,
+  /// Whether the base table scan's projected columns and missing defaults fit
+  /// the real TiKV Row v2 and datum wire contract.
+  pub table_scan_pushdown_ok: bool,
 }
 
 impl Default for SplitterCtx {
@@ -311,6 +314,7 @@ impl Default for SplitterCtx {
       tier_policy: TierPolicy::HOT_ONLY,
       sql_mode: SessionMode::default(),
       param_value_li: Vec::new(),
+      table_scan_pushdown_ok: true,
     }
   }
 }

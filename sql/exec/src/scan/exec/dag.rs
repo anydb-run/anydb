@@ -23,7 +23,6 @@ pub struct TiKvDagExec<B: KvClient = TiKvClient> {
   start_ts: u64,
   out_ty: Vec<SqlType>,
   field_li: Vec<FieldType>,
-  default_li: Vec<Option<OwnedDatum>>,
   /// Declared scale of each `numeric` output column.
   numeric_scale_li: Vec<Option<u16>>,
   epoch: Option<EpochSource<B>>,
@@ -60,7 +59,6 @@ impl<B: KvClient> TiKvDagExec<B> {
       range_index: 0,
       cursor: begin,
       start_ts,
-      default_li: vec![None; out_ty.len()],
       numeric_scale_li: vec![None; out_ty.len()],
       out_ty,
       field_li,
@@ -136,12 +134,6 @@ impl<B: KvClient> TiKvDagExec<B> {
       self.range_li = range_li;
       self.range_index = 0;
     }
-    self
-  }
-
-  /// Supplies catalog defaults for historical columns missing at the tail.
-  pub fn with_default_li(mut self, default_li: Vec<Option<OwnedDatum>>) -> Self {
-    self.default_li = default_li;
     self
   }
 
@@ -253,12 +245,7 @@ impl<B: KvClient> TiKvDagExec<B> {
       if batch.row_cnt() == 0 {
         continue;
       }
-      let chunk = copr_chunk_of(
-        &batch,
-        &self.out_ty,
-        &self.default_li,
-        &self.numeric_scale_li,
-      )?;
+      let chunk = copr_chunk_of(&batch, &self.out_ty, &[], &self.numeric_scale_li)?;
       self.pending = VecDeque::from([chunk]);
       // A stream only advances its own cursor; do not advance the logical range
       // here or the remaining pages of this range would be skipped.

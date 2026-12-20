@@ -10,6 +10,7 @@ use anydb_expr::{
 use anydb_index::supports_tikv_index_pushdown_type_li;
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PushdownFeature, SessionMode, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
+use anydb_tuple::is_tikv_table_scan_wire;
 use xor_filter::FastLocalBloom;
 
 use crate::{
@@ -167,16 +168,26 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         local_li.push(LocalExec::KvScan);
       }
     } else if let Some(scan) = state.scan.base() {
-      let (desc, sort_ok) = table_sort_ok::<D>(&self.plan, scan, &state);
-      pushed_sort = sort_ok
-        && order_preserved
-        && state.sort_slots_resolved
-        && self.sort_pushdown_safe(&state);
-      exec_li.push(TiKvExec::TableScan {
-        desc,
-        primary_col_id_li: primary_col_id_li.clone(),
-        scope_id: scan.scope_id,
-      });
+      let col_ok = self.ctx.table_scan_pushdown_ok
+        && self
+          .ctx
+          .col_hint_li
+          .iter()
+          .all(|hint| is_tikv_table_scan_wire(hint.kind, hint.numeric_prec, hint.numeric_scale));
+      if col_ok {
+        let (desc, sort_ok) = table_sort_ok::<D>(&self.plan, scan, &state);
+        pushed_sort = sort_ok
+          && order_preserved
+          && state.sort_slots_resolved
+          && self.sort_pushdown_safe(&state);
+        exec_li.push(TiKvExec::TableScan {
+          desc,
+          primary_col_id_li: primary_col_id_li.clone(),
+          scope_id: scan.scope_id,
+        });
+      } else {
+        local_li.push(LocalExec::KvScan);
+      }
     }
 
     // The scan branch above has populated the handle columns, so the output

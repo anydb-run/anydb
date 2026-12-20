@@ -94,3 +94,51 @@ fn r9k13d_autoid_watermarks_coalesce_under_full_ring() -> TestResult {
   );
   Ok(())
 }
+
+#[test]
+fn r9k13d_distinct_objects_and_tables_keep_latest_watermark() -> TestResult {
+  let watcher = ChangeWatcher::new(0, vec![TestWake; 2], 1)?;
+  let (mut router, workers) = watcher.split()?;
+  router.watch_sys_meta(1, b"sys/".to_vec())?;
+  let worker = workers
+    .iter()
+    .find(|worker| worker.core() == 1)
+    .ok_or("worker")?;
+
+  let sentinel = table();
+  router.publish_invalidation(sentinel, Tso::new(1))?;
+  router.publish_invalidation(autoid(1, 10), Tso::new(10))?;
+  router.publish_invalidation(autoid(1, 15), Tso::new(12))?;
+  router.publish_invalidation(autoid(2, 20), Tso::new(20))?;
+  router.publish_invalidation(table(), Tso::new(30))?;
+
+  let mut events = Vec::new();
+  worker.drain(&mut events, 8);
+  assert_eq!(events.len(), 1);
+  assert_eq!(events[0].invalidation(), Some(sentinel));
+
+  let mut got = Vec::new();
+  for _ in 0..8 {
+    if !router.has_pending() {
+      break;
+    }
+    router.pump(8)?;
+    events.clear();
+    worker.drain(&mut events, 8);
+    got.extend(events.iter().map(|event| {
+      (
+        event.invalidation().expect("invalidation"),
+        event.resolved_ts,
+      )
+    }));
+  }
+  assert_eq!(
+    got,
+    vec![
+      (autoid(1, 15), Tso::new(12)),
+      (autoid(2, 20), Tso::new(20)),
+      (table(), Tso::new(30)),
+    ]
+  );
+  Ok(())
+}

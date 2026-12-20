@@ -1,16 +1,17 @@
 use core::ops::Range;
 
 use anydb_base::{ColId, HandleKind, IndexId};
-use anydb_catalog::{ConstraintKind, TableMeta};
+use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
 use anydb_copr::{column_ref, compile_expr_ir, int_literal, order_by};
 use anydb_expr::{ColumnHint, SchemaHint};
 use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, storage_field_type};
 use anydb_kv_proto::tipb;
 use anydb_plan::{
-  AggItem, column_hint,
+  AggItem, column_hint, numeric_bounds,
   opt::{PushdownPlan, TiKvExec, param_schema_hint_with_value},
 };
 use anydb_sql_ir::SortDir;
+use anydb_tuple::{encode_tikv_column_default, is_tikv_table_scan_wire};
 
 use crate::{aggregate::PartialStateCol, scan::is_int_handle_ty};
 
@@ -557,14 +558,25 @@ fn synthetic_handle_column() -> tipb::ColumnInfo {
 /// First physical column carried by a zero-column table scan.
 ///
 /// Prefers the table handle column so TiKV can stay key-only for an integer
-/// primary key; any live column preserves the row stream for tables without a
-/// primary key.
+/// primary key; any live pushable column preserves the row stream for tables
+/// without a primary key.
 fn scan_fallback_col(table: &TableMeta) -> Option<ColId> {
-  let live = |col_id: ColId| {
-    table
-      .column(col_id)
-      .is_some_and(|column| !column.dropped)
+  let wire_ok = |column: &ColumnMeta| {
+    if column.dropped {
+      return false;
+    }
+    let (prec, scale) = if column.pg_type == SqlType::Numeric {
+      numeric_bounds(column.typmod).unzip()
+    } else {
+      (None, None)
+    };
+    is_tikv_table_scan_wire(column.pg_type, prec, scale)
+      && column
+        .missing_val
+        .as_ref()
+        .is_none_or(|datum| encode_tikv_column_default(column.pg_type, prec, scale, datum).is_some())
   };
+  let live_ok = |col_id: ColId| table.column(col_id).is_some_and(wire_ok);
   table
     .constraint_li
     .iter()
@@ -575,12 +587,12 @@ fn scan_fallback_col(table: &TableMeta) -> Option<ColId> {
       )
     })
     .find_map(|constraint| constraint.col_li.first().copied())
-    .filter(|col_id| live(*col_id))
+    .filter(|col_id| live_ok(*col_id))
     .or_else(|| {
       table
         .column_li
         .iter()
-        .find(|column| !column.dropped)
+        .find(|column| wire_ok(column))
         .map(|column| column.col_id)
     })
 }
