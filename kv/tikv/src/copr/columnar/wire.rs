@@ -242,13 +242,24 @@ fn decode_decimal_col(
 ) -> KvResult<CoprColumnData> {
   let (cell_li, _) = data.as_chunks::<DECIMAL_CELL_LEN>();
   let mut value_li = Vec::with_capacity(cell_li.len());
-  for (row, cell) in cell_li.iter().enumerate() {
-    if bitmap_is_null(bitmap, row) {
-      value_li.push(SqlDecimal::from(0_i128));
-    } else {
-      let dec = decode_chunk_decimal(cell)
-        .map_err(|_| KvError::Coprocessor("invalid decimal chunk cell"))?;
-      value_li.push(dec);
+  match bitmap {
+    None => {
+      for cell in cell_li {
+        let dec = decode_chunk_decimal(cell)
+          .map_err(|_| KvError::Coprocessor("invalid decimal chunk cell"))?;
+        value_li.push(dec);
+      }
+    }
+    Some(bitmap) => {
+      for (row, cell) in cell_li.iter().enumerate() {
+        if bitmap_is_null(Some(bitmap), row) {
+          value_li.push(SqlDecimal::from(0_i128));
+        } else {
+          let dec = decode_chunk_decimal(cell)
+            .map_err(|_| KvError::Coprocessor("invalid decimal chunk cell"))?;
+          value_li.push(dec);
+        }
+      }
     }
   }
   Ok(CoprColumnData::Decimal {

@@ -13,7 +13,15 @@ use ihash::IHasher;
 use smallvec::SmallVec;
 use xor_filter::{Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
+
+mod batch_hash;
+mod direct_hash;
+use direct_hash::{DirectHash, direct_hash_exact, direct_hash_unified};
+pub(crate) use batch_hash::{
+  hash_exact_int_col_batch, hash_exact_int_multi_batch, hash_unified_col_batch,
+};
+pub(crate) use direct_hash::{combine_int_hash, direct_int_hash_datum};
 
 /// Builds at or below this key count use a single-pass cache-line Bloom.
 pub const MAX_BLOOM_KEY_CNT: usize = 65_536;
@@ -334,6 +342,11 @@ pub fn canonical_hash(key: &OwnedDatum, ty: SqlType) -> Option<u64> {
 
 /// Canonical hash of one borrowed key.
 pub fn canonical_hash_datum(key: Datum<'_>, ty: SqlType) -> Option<u64> {
+  match direct_hash_unified(key) {
+    DirectHash::Hit(hash) => return Some(hash),
+    DirectHash::Null => return None,
+    DirectHash::Fallback => {}
+  }
   let mut sink = HashSink(IHasher::new());
   encode_into_datum(key, ty, NumericHash::Unified, &mut sink)?;
   Some(sink.0.finish())
@@ -341,6 +354,11 @@ pub fn canonical_hash_datum(key: Datum<'_>, ty: SqlType) -> Option<u64> {
 
 /// Exact integer hash shared by same-domain build and probe keys.
 pub fn canonical_hash_datum_exact(key: Datum<'_>, ty: SqlType) -> Option<u64> {
+  match direct_hash_exact(key) {
+    DirectHash::Hit(hash) => return Some(hash),
+    DirectHash::Null => return None,
+    DirectHash::Fallback => {}
+  }
   let mut sink = HashSink(IHasher::new());
   encode_into_datum(key, ty, NumericHash::ExactInt, &mut sink)?;
   Some(sink.0.finish())
@@ -487,28 +505,7 @@ impl RuntimeFilter {
       .into_iter()
       .filter_map(|key| hash_datum_mode(key, ty, mode))
       .collect();
-    if hash_li.is_empty() {
-      return Ok(Self {
-        body: None,
-        build_has_null,
-        mode,
-      });
-    }
-    let body = if hash_li.len() <= MAX_BLOOM_KEY_CNT {
-      FilterBody::Bloom(
-        FastLocalBloom::from_hashes(&hash_li)
-          .map_err(|_| Error::Invalid("runtime filter construction failed"))?,
-      )
-    } else {
-      FilterBody::Bf8(
-        bf8_from_hash_li(&hash_li).ok_or(Error::Invalid("runtime filter construction failed"))?,
-      )
-    };
-    Ok(Self {
-      body: Some(body),
-      build_has_null,
-      mode,
-    })
+    Self::from_hash_li(hash_li, build_has_null, mode)
   }
 
   /// Whether the filter can reject candidates safely.

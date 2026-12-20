@@ -1,4 +1,8 @@
-use crate::runtime_filter::{canonical_encode_datum_into_exact, canonical_encode_into_exact};
+use crate::runtime_filter::{
+  canonical_encode_datum_into_exact, canonical_encode_into_exact, combine_int_hash,
+  direct_int_hash_datum, hash_exact_int_col_batch, hash_exact_int_multi_batch,
+  hash_unified_col_batch,
+};
 
 /// Rows buffered per Grace partition before flushing one run file.
 const GRACE_SPILL_BATCH_ROW_CNT: usize = 256;
@@ -269,24 +273,14 @@ impl<B: KvClient> HashJoinExec<B> {
       None
     } else {
       Some(match self.build_key_li.first() {
-        Some(ScalarExpr::Col(col)) => {
-          let col = *col;
-          let key_li = self
-            .build_chunk_li
-            .iter()
-            .flat_map(move |chunk| (0..chunk.row_len()).filter_map(move |row| chunk.datum(row, col)));
-          let key_li = key_li.filter(|value| !value.is_null());
-          if self.exact_int_hash {
-            RuntimeFilter::build_with_null_datum_exact(key_li, key_ty, self.build_has_null)?
-          } else {
-            RuntimeFilter::build_with_null_datum(
-              key_li,
-              key_ty,
-              self.collation_is_binary,
-              self.build_has_null,
-            )?
-          }
-        }
+        Some(ScalarExpr::Col(col)) => RuntimeFilter::build_from_col_chunks(
+          &self.build_chunk_li,
+          *col,
+          key_ty,
+          self.collation_is_binary,
+          self.exact_int_hash,
+          self.build_has_null,
+        )?,
         Some(key) => {
           let mut key_li = Vec::with_capacity(self.build_handle_li.len());
           let mut row_buf = DataRow::new();
@@ -537,32 +531,32 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(hash_li)
   }
 
-  /// Hashes a whole column-keyed batch with reused encode buffers.
+  /// Hashes a whole column-keyed batch directly from typed lanes when possible.
   fn hash_batch_col(&self, chunk: &DataChunk, key_li: &[ScalarExpr]) -> Result<Vec<Option<u64>>> {
-    let mut hash_li = Vec::with_capacity(chunk.row_len());
     if key_li.is_empty() {
       let hash = hash_key_bytes(&[]);
-      hash_li.resize(chunk.row_len(), Some(hash));
-      return Ok(hash_li);
+      return Ok(vec![Some(hash); chunk.row_len()]);
     }
     if let [ScalarExpr::Col(col)] = key_li {
       if self.exact_int_hash {
-        for row in 0..chunk.row_len() {
-          let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-          hash_li.push(direct_int_hash(value));
-        }
-      } else {
-        let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
-        for row in 0..chunk.row_len() {
-          let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-          hash_li.push(canonical_hash_datum(value, key_ty));
-        }
+        return hash_exact_int_col_batch(chunk, *col);
       }
-      return Ok(hash_li);
+      let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+      return hash_unified_col_batch(chunk, *col, key_ty);
     }
+    if self.exact_int_hash {
+      let mut col_li: SmallVec<[usize; 8]> = SmallVec::with_capacity(key_li.len());
+      for key in key_li {
+        let ScalarExpr::Col(col) = key else {
+          return Err(Error::RowWidth);
+        };
+        col_li.push(*col);
+      }
+      return hash_exact_int_multi_batch(chunk, &col_li);
+    }
+    let mut hash_li = Vec::with_capacity(chunk.row_len());
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
     for row in 0..chunk.row_len() {
-      use core::hash::Hasher as _;
       let mut hasher = IHasher::new();
       let mut is_null = false;
       for (idx, key) in key_li.iter().enumerate() {
@@ -572,23 +566,14 @@ impl<B: KvClient> HashJoinExec<B> {
         let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
         raw.clear();
         let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-        let encoded = if self.exact_int_hash {
-          canonical_encode_datum_into_exact(value, key_ty, &mut raw)
-        } else {
-          canonical_encode_datum_into(value, key_ty, &mut raw)
-        };
-        if encoded.is_none() {
+        if canonical_encode_datum_into(value, key_ty, &mut raw).is_none() {
           is_null = true;
           break;
         }
         hasher.write(&(raw.len() as u32).to_le_bytes());
         hasher.write(&raw);
       }
-      hash_li.push(if is_null {
-        None
-      } else {
-        Some(hasher.finish())
-      });
+      hash_li.push((!is_null).then_some(hasher.finish()));
     }
     Ok(hash_li)
   }
@@ -602,12 +587,25 @@ impl<B: KvClient> HashJoinExec<B> {
       let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
       let value = row.get(*col).ok_or(Error::RowWidth)?.as_datum();
       return Ok(if self.exact_int_hash {
-        direct_int_hash(value)
+        direct_int_hash_datum(value)
       } else {
         canonical_hash_datum(value, key_ty)
       });
     }
-    use core::hash::Hasher as _;
+    if self.exact_int_hash {
+      let mut acc = 0_u64;
+      for key in key_li {
+        let ScalarExpr::Col(col) = key else {
+          return Err(Error::RowWidth);
+        };
+        let value = row.get(*col).ok_or(Error::RowWidth)?.as_datum();
+        let Some(elem_hash) = direct_int_hash_datum(value) else {
+          return Ok(None);
+        };
+        acc = combine_int_hash(acc, elem_hash);
+      }
+      return Ok(Some(acc));
+    }
     let mut hasher = IHasher::new();
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
     for (idx, key) in key_li.iter().enumerate() {
@@ -617,12 +615,7 @@ impl<B: KvClient> HashJoinExec<B> {
       let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
       raw.clear();
       let value = row.get(*col).ok_or(Error::RowWidth)?.as_datum();
-      let encoded = if self.exact_int_hash {
-        canonical_encode_datum_into_exact(value, key_ty, &mut raw)
-      } else {
-        canonical_encode_datum_into(value, key_ty, &mut raw)
-      };
-      if encoded.is_none() {
+      if canonical_encode_datum_into(value, key_ty, &mut raw).is_none() {
         return Ok(None);
       }
       hasher.write(&(raw.len() as u32).to_le_bytes());

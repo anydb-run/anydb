@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 
 mod buf;
+mod gather;
 use buf::{BitBuf, ByteBuf, FixedBuf, OwnedBuf, push_fixed_null};
 
 /// Bits in one null-map word.

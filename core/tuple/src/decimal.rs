@@ -410,6 +410,45 @@ pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
   let int_cnt = usize::from(chunk.int_cnt);
   let frac_cnt = usize::from(chunk.frac_cnt);
   let negative = chunk.negative;
+  // Common fast path: at most 9 integer digits and 9 fractional digits fit in
+  // at most two words and a single `i64` multiply-add, skipping the 9-word
+  // zero-init buffer, loops, and `i128` math while keeping every bound check.
+  if negative <= 1 && int_cnt <= DIGIT_PER_WORD && frac_cnt <= DIGIT_PER_WORD {
+    let mut mag = 0_i64;
+    let mut frac_idx = 0_usize;
+    if int_cnt > 0 {
+      let w0 = chunk.word_buf[0].get();
+      if w0 >= TEN_POW[int_cnt] {
+        return Err(Error::Decimal);
+      }
+      mag = i64::from(w0);
+      frac_idx = 1;
+    }
+    if frac_cnt > 0 {
+      let wf = chunk.word_buf[frac_idx].get();
+      if wf > WORD_MAX {
+        return Err(Error::Decimal);
+      }
+      let frac_val = match DIGIT_PER_WORD - frac_cnt {
+        0 => wf,
+        1 => wf / 10,
+        2 => wf / 100,
+        3 => wf / 1_000,
+        4 => wf / 10_000,
+        5 => wf / 100_000,
+        6 => wf / 1_000_000,
+        7 => wf / 10_000_000,
+        8 => wf / 100_000_000,
+        _ => return Err(Error::Decimal),
+      };
+      mag = mag * i64::from(TEN_POW[frac_cnt]) + i64::from(frac_val);
+    }
+    let coef = if negative == 1 { -mag } else { mag };
+    return Ok(SqlDecimal::small(
+      i128::from(coef),
+      i16::from(chunk.frac_cnt),
+    ));
+  }
   if negative > 1
     || int_cnt > usize::from(DECIMAL_MAX_PRECISION)
     || frac_cnt > usize::from(DECIMAL_MAX_PRECISION)

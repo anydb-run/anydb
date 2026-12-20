@@ -10,8 +10,7 @@ enum MatchBuf {
   },
   Joined {
     probe_phys_li: Vec<u32>,
-    build_hit_li: Vec<Option<RowHandle>>,
-    has_null_build: bool,
+    build_hit_li: Vec<Option<(u32, u32)>>,
   },
 }
 
@@ -26,7 +25,6 @@ impl MatchBuf {
       Self::Joined {
         probe_phys_li: Vec::with_capacity(cap),
         build_hit_li: Vec::with_capacity(cap),
-        has_null_build: false,
       }
     }
   }
@@ -61,14 +59,10 @@ impl MatchBuf {
     if let Self::Joined {
       probe_phys_li,
       build_hit_li,
-      has_null_build,
     } = self
     {
-      if build_handle.is_none() {
-        *has_null_build = true;
-      }
       probe_phys_li.push(probe_phys);
-      build_hit_li.push(build_handle);
+      build_hit_li.push(build_handle.map(|handle| (handle.chunk, handle.row)));
     }
   }
 }
@@ -84,130 +78,17 @@ fn resolve_probe_phys(sel_li: Option<&[u32]>, logical_row: usize) -> Result<u32>
 
 /// Resolves one logical row index inside a chunk to its physical lane index.
 #[inline]
-fn chunk_phys_row(chunk: &DataChunk, logical_row: usize) -> Option<usize> {
+fn chunk_phys_row_u32(chunk: &DataChunk, logical_row: u32) -> Result<u32> {
   match chunk.sel_row_li() {
-    None => (logical_row < chunk.physical_row_len()).then_some(logical_row),
-    Some(sel_li) => sel_li.get(logical_row).map(|&idx| idx as usize),
-  }
-}
-
-/// Fills `dst` with `row_cnt` SQL `NULL` slots.
-fn push_null_many(dst: &mut ColumnVec, row_cnt: usize) -> Result<()> {
-  for _ in 0..row_cnt {
-    dst.push_null()?;
-  }
-  Ok(())
-}
-
-/// Gathers non-null typed slice values for one probe lane.
-macro_rules! gather_typed_probe {
-  ($dst:expr, $src:expr, $phys_li:expr, [$(($lane:ident, $push:ident)),+ $(,)?]) => {
-    $(
-      if let Some(val_li) = $src.$lane() {
-        for &phys in $phys_li {
-          let value = val_li.get(phys as usize).copied().ok_or(Error::RowWidth)?;
-          $dst.$push(value)?;
-        }
-        return Ok(());
+    None => {
+      if (logical_row as usize) < chunk.physical_row_len() {
+        Ok(logical_row)
+      } else {
+        Err(Error::RowWidth)
       }
-    )+
-  };
-}
-
-/// Gathers non-null typed slice values for one dense single-chunk build lane.
-macro_rules! gather_typed_build_opt {
-  ($dst:expr, $src:expr, $hit_li:expr, $has_null:expr, [$(($lane:ident, $push:ident)),+ $(,)?]) => {
-    $(
-      if let Some(val_li) = $src.$lane() {
-        if !$has_null {
-          for handle in $hit_li {
-            if let Some(handle) = handle {
-              let value = val_li.get(handle.row as usize).copied().ok_or(Error::RowWidth)?;
-              $dst.$push(value)?;
-            }
-          }
-        } else {
-          for handle in $hit_li {
-            match handle {
-              Some(handle) => {
-                let value = val_li.get(handle.row as usize).copied().ok_or(Error::RowWidth)?;
-                $dst.$push(value)?;
-              }
-              None => $dst.push_null()?,
-            }
-          }
-        }
-        return Ok(true);
-      }
-    )+
-  };
-}
-
-/// Gathers non-null typed slice values for one dense unmatched-build tail lane.
-macro_rules! gather_typed_build_handle {
-  ($dst:expr, $src:expr, $handle_li:expr, [$(($lane:ident, $push:ident)),+ $(,)?]) => {
-    $(
-      if let Some(val_li) = $src.$lane() {
-        for handle in $handle_li {
-          let value = val_li.get(handle.row as usize).copied().ok_or(Error::RowWidth)?;
-          $dst.$push(value)?;
-        }
-        return Ok(());
-      }
-    )+
-  };
-}
-
-/// Gathers `phys_li` from one physical probe lane into `dst`.
-///
-/// Non-null `int8`, `int4`, `float8` and `float4` lanes copy straight through
-/// typed slice accessors without `Datum` tagging or null-bitmap checks.
-fn gather_lane_from_phys(dst: &mut ColumnVec, src: &ColumnVec, phys_li: &[u32]) -> Result<()> {
-  if src.null_word_li().is_none() && src.ty() == dst.ty() {
-    gather_typed_probe!(
-      dst,
-      src,
-      phys_li,
-      [
-        (i64_lane, push_i64),
-        (i32_lane, push_i32),
-        (f64_lane, push_f64),
-        (f32_lane, push_f32),
-      ]
-    );
+    }
+    Some(sel_li) => sel_li.get(logical_row as usize).copied().ok_or(Error::RowWidth),
   }
-  for &phys in phys_li {
-    let value = src.datum(phys as usize).ok_or(Error::RowWidth)?;
-    dst.push_datum(value)?;
-  }
-  Ok(())
-}
-
-/// Gathers one non-null dense build lane from `build_hit_li`.
-///
-/// Returns `true` when the typed fast path populated `dst`.
-fn try_gather_dense_build_opt(
-  dst: &mut ColumnVec,
-  src: &ColumnVec,
-  build_hit_li: &[Option<RowHandle>],
-  has_null_build: bool,
-) -> Result<bool> {
-  if src.null_word_li().is_some() || src.ty() != dst.ty() {
-    return Ok(false);
-  }
-  gather_typed_build_opt!(
-    dst,
-    src,
-    build_hit_li,
-    has_null_build,
-    [
-      (i64_lane, push_i64),
-      (i32_lane, push_i32),
-      (f64_lane, push_f64),
-      (f32_lane, push_f32),
-    ]
-  );
-  Ok(false)
 }
 
 impl<B: KvClient> HashJoinExec<B> {
@@ -218,23 +99,19 @@ impl<B: KvClient> HashJoinExec<B> {
       MatchBuf::Joined {
         probe_phys_li,
         build_hit_li,
-        has_null_build,
-      } => self.emit_joined_chunk(probe_chunk, probe_phys_li, build_hit_li, *has_null_build),
+      } => self.emit_joined_chunk(probe_chunk, probe_phys_li, build_hit_li),
     }
   }
 
   /// Selects matching probe rows for `Semi`, `Anti` and `AntiNullAware` joins.
   ///
-  /// When the output schema matches the probe chunk schema, this delegates
-  /// directly to [`DataChunk::select`].
+  /// Every lane copies straight through [`ColumnVec::gather_rows`], avoiding
+  /// per-row `Datum` boxing even when the output schema matches the probe chunk.
   fn emit_probe_chunk(
     &self,
     probe_chunk: &DataChunk,
     probe_idx_li: &[usize],
   ) -> Result<DataChunk> {
-    if self.out_ty.as_slice() == probe_chunk.col_ty() {
-      return probe_chunk.select(probe_idx_li);
-    }
     let row_cnt = probe_idx_li.len();
     let sel_li = probe_chunk.sel_row_li();
     let mut probe_phys_li = Vec::with_capacity(row_cnt);
@@ -245,7 +122,7 @@ impl<B: KvClient> HashJoinExec<B> {
     for (col, &ty) in self.out_ty.iter().enumerate() {
       let src = probe_chunk.lane(col).ok_or(Error::RowWidth)?;
       let mut dst = ColumnVec::with_capacity(ty, row_cnt);
-      gather_lane_from_phys(&mut dst, src, &probe_phys_li)?;
+      dst.gather_rows(src, &probe_phys_li)?;
       col_li.push(dst);
     }
     DataChunk::from_lane_li(self.out_ty.clone(), col_li, row_cnt, None)
@@ -256,8 +133,7 @@ impl<B: KvClient> HashJoinExec<B> {
     &self,
     probe_chunk: &DataChunk,
     probe_phys_li: &[u32],
-    build_hit_li: &[Option<RowHandle>],
-    has_null_build: bool,
+    build_hit_li: &[Option<(u32, u32)>],
   ) -> Result<DataChunk> {
     let row_cnt = build_hit_li.len();
     let expected_width = self
@@ -272,14 +148,37 @@ impl<B: KvClient> HashJoinExec<B> {
       let ty = self.out_ty.get(col).copied().ok_or(Error::RowWidth)?;
       let src = probe_chunk.lane(col).ok_or(Error::RowWidth)?;
       let mut dst = ColumnVec::with_capacity(ty, row_cnt);
-      gather_lane_from_phys(&mut dst, src, probe_phys_li)?;
+      dst.gather_rows(src, probe_phys_li)?;
       col_li.push(dst);
     }
+    let resolved_opt = if self
+      .build_chunk_li
+      .iter()
+      .any(|chunk| chunk.sel_row_li().is_some())
+    {
+      let mut resolved_li = Vec::with_capacity(row_cnt);
+      for &hit in build_hit_li {
+        match hit {
+          None => resolved_li.push(None),
+          Some((chunk_idx, logical_row)) => {
+            let chunk = self
+              .build_chunk_li
+              .get(chunk_idx as usize)
+              .ok_or(Error::RowWidth)?;
+            resolved_li.push(Some((chunk_idx, chunk_phys_row_u32(chunk, logical_row)?)));
+          }
+        }
+      }
+      Some(resolved_li)
+    } else {
+      None
+    };
+    let hit_li = resolved_opt.as_deref().unwrap_or(build_hit_li);
     for build_col in 0..self.build_width {
       let out_col = self.probe_width.saturating_add(build_col);
       let ty = self.out_ty.get(out_col).copied().ok_or(Error::RowWidth)?;
       let mut dst = ColumnVec::with_capacity(ty, row_cnt);
-      self.gather_build_lane(&mut dst, build_col, build_hit_li, has_null_build)?;
+      self.gather_build_lane(&mut dst, build_col, hit_li)?;
       col_li.push(dst);
     }
     DataChunk::from_lane_li(self.out_ty.clone(), col_li, row_cnt, None)
@@ -299,14 +198,34 @@ impl<B: KvClient> HashJoinExec<B> {
     for col in 0..self.probe_width {
       let ty = self.out_ty.get(col).copied().ok_or(Error::RowWidth)?;
       let mut dst = ColumnVec::with_capacity(ty, row_cnt);
-      push_null_many(&mut dst, row_cnt)?;
+      dst.push_null_many(row_cnt)?;
       col_li.push(dst);
+    }
+    // Resolve sparse build selections once and group contiguous same-chunk runs
+    // so each run dispatches straight to `ColumnVec::gather_rows`.
+    let mut phys_li = Vec::with_capacity(row_cnt);
+    let mut run_li: Vec<(u32, usize, usize)> = Vec::new();
+    for handle in handle_li {
+      let chunk = self
+        .build_chunk_li
+        .get(handle.chunk as usize)
+        .ok_or(Error::RowWidth)?;
+      let phys = chunk_phys_row_u32(chunk, handle.row)?;
+      let pos = phys_li.len();
+      phys_li.push(phys);
+      if let Some((last_chunk, _, end)) = run_li.last_mut()
+        && *last_chunk == handle.chunk
+      {
+        *end = pos + 1;
+      } else {
+        run_li.push((handle.chunk, pos, pos + 1));
+      }
     }
     for build_col in 0..self.build_width {
       let out_col = self.probe_width.saturating_add(build_col);
       let ty = self.out_ty.get(out_col).copied().ok_or(Error::RowWidth)?;
       let mut dst = ColumnVec::with_capacity(ty, row_cnt);
-      self.gather_build_handles_lane(&mut dst, build_col, handle_li)?;
+      self.gather_build_runs_lane(&mut dst, build_col, &phys_li, &run_li)?;
       col_li.push(dst);
     }
     DataChunk::from_lane_li(self.out_ty.clone(), col_li, row_cnt, None)
@@ -317,94 +236,43 @@ impl<B: KvClient> HashJoinExec<B> {
     &self,
     dst: &mut ColumnVec,
     build_col: usize,
-    build_hit_li: &[Option<RowHandle>],
-    has_null_build: bool,
+    hit_li: &[Option<(u32, u32)>],
   ) -> Result<()> {
     let Some(stored) = self.build_col_map.get(build_col).copied().flatten() else {
-      return push_null_many(dst, build_hit_li.len());
+      return dst.push_null_many(hit_li.len());
     };
-    if self.build_chunk_li.len() == 1
-      && let Some(build_chunk) = self.build_chunk_li.first()
-      && build_chunk.sel_row_li().is_none()
-      && let Some(src) = build_chunk.lane(stored)
-    {
-      if try_gather_dense_build_opt(dst, src, build_hit_li, has_null_build)? {
-        return Ok(());
-      }
-      for handle in build_hit_li {
-        match handle {
-          Some(handle) => {
-            let value = src.datum(handle.row as usize).unwrap_or(Datum::Null);
-            dst.push_datum(value)?;
-          }
-          None => dst.push_null()?,
-        }
-      }
-      return Ok(());
+    if let [build_chunk] = self.build_chunk_li.as_slice() {
+      let src = build_chunk.lane(stored).ok_or(Error::RowWidth)?;
+      let one = [src];
+      return dst.gather_opt_pairs(&one, hit_li);
     }
-    for handle in build_hit_li {
-      match handle {
-        Some(handle) => {
-          let value = self
-            .build_chunk_li
-            .get(handle.chunk as usize)
-            .and_then(|chunk| {
-              let phys = chunk_phys_row(chunk, handle.row as usize)?;
-              chunk.lane(stored)?.datum(phys)
-            })
-            .unwrap_or(Datum::Null);
-          dst.push_datum(value)?;
-        }
-        None => dst.push_null()?,
-      }
+    let mut src_li = Vec::with_capacity(self.build_chunk_li.len());
+    for chunk in &self.build_chunk_li {
+      src_li.push(chunk.lane(stored).ok_or(Error::RowWidth)?);
     }
-    Ok(())
+    dst.gather_opt_pairs(&src_li, hit_li)
   }
 
-  /// Gathers one original build column for unmatched build tail rows.
-  fn gather_build_handles_lane(
+  /// Gathers one original build column from contiguous same-chunk physical runs.
+  fn gather_build_runs_lane(
     &self,
     dst: &mut ColumnVec,
     build_col: usize,
-    handle_li: &[RowHandle],
+    phys_li: &[u32],
+    run_li: &[(u32, usize, usize)],
   ) -> Result<()> {
     let Some(stored) = self.build_col_map.get(build_col).copied().flatten() else {
-      return push_null_many(dst, handle_li.len());
+      return dst.push_null_many(phys_li.len());
     };
-    if self.build_chunk_li.len() == 1
-      && let Some(build_chunk) = self.build_chunk_li.first()
-      && build_chunk.sel_row_li().is_none()
-      && let Some(src) = build_chunk.lane(stored)
-    {
-      if src.null_word_li().is_none() && src.ty() == dst.ty() {
-        gather_typed_build_handle!(
-          dst,
-          src,
-          handle_li,
-          [
-            (i64_lane, push_i64),
-            (i32_lane, push_i32),
-            (f64_lane, push_f64),
-            (f32_lane, push_f32),
-          ]
-        );
-      }
-      for handle in handle_li {
-        let value = src.datum(handle.row as usize).unwrap_or(Datum::Null);
-        dst.push_datum(value)?;
-      }
-      return Ok(());
-    }
-    for handle in handle_li {
-      let value = self
+    for &(chunk_idx, start, end) in run_li {
+      let src = self
         .build_chunk_li
-        .get(handle.chunk as usize)
-        .and_then(|chunk| {
-          let phys = chunk_phys_row(chunk, handle.row as usize)?;
-          chunk.lane(stored)?.datum(phys)
-        })
-        .unwrap_or(Datum::Null);
-      dst.push_datum(value)?;
+        .get(chunk_idx as usize)
+        .ok_or(Error::RowWidth)?
+        .lane(stored)
+        .ok_or(Error::RowWidth)?;
+      let run = phys_li.get(start..end).ok_or(Error::RowWidth)?;
+      dst.gather_rows(src, run)?;
     }
     Ok(())
   }

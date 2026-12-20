@@ -296,3 +296,61 @@ fn chunk_decimal_fast_path_covers_the_38_digit_limit() -> TestResult {
   );
   Ok(())
 }
+
+#[test]
+fn chunk_decimal_fast_path_boundaries_and_fallback() -> TestResult {
+  let case_li: [(&str, [u8; CHUNK_DECIMAL_LEN]); 16] = [
+    ("0", chunk_decimal(0, 0, 0, &[])),
+    ("0", chunk_decimal(0, 0, 1, &[])),
+    ("0.00", chunk_decimal(0, 2, 0, &[0])),
+    ("0.00", chunk_decimal(0, 2, 1, &[0])),
+    ("0.00", chunk_decimal(1, 2, 1, &[0, 0])),
+    ("-123.45", chunk_decimal(3, 2, 1, &[123, 450_000_000])),
+    ("0.000000001", chunk_decimal(0, 9, 0, &[1])),
+    ("-0.000000001", chunk_decimal(0, 9, 1, &[1])),
+    // Truncates garbage digits past `frac_cnt`.
+    ("12.34", chunk_decimal(2, 2, 0, &[12, 349_999_999])),
+    ("0.56", chunk_decimal(0, 2, 0, &[567_890_123])),
+    ("999999999", chunk_decimal(9, 0, 0, &[999_999_999])),
+    ("-999999999", chunk_decimal(9, 0, 1, &[999_999_999])),
+    (
+      "999999999.999999999",
+      chunk_decimal(9, 9, 0, &[999_999_999, 999_999_999]),
+    ),
+    (
+      "-999999999.999999999",
+      chunk_decimal(9, 9, 1, &[999_999_999, 999_999_999]),
+    ),
+    // > 9 integer or fractional digits fall back to the multi-word path.
+    (
+      "1234567890123.45",
+      chunk_decimal(13, 2, 0, &[1_234, 567_890_123, 450_000_000]),
+    ),
+    (
+      "-12.0123456789",
+      chunk_decimal(2, 10, 1, &[12, 12_345_678, 900_000_000]),
+    ),
+  ];
+  for (text, raw) in case_li {
+    let decoded = decode_chunk_decimal(&raw)?;
+    assert_eq!(decoded, text.parse::<SqlDecimal>().unwrap(), "{text}");
+    if text == "0" || text == "0.00" {
+      assert!(!decoded.is_negative(), "{text}");
+    }
+  }
+  // 10+10 fallback case.
+  let wide_both = chunk_decimal(10, 10, 0, &[1, 234_567_890, 987_654_321, 500_000_000]);
+  assert_eq!(
+    decode_chunk_decimal(&wide_both)?,
+    "1234567890.9876543215".parse::<SqlDecimal>().unwrap()
+  );
+  // Every `int_cnt` 1..=9 rejects `w0 == 10^int_cnt`, and invalid `wf`/`negative` fail.
+  for int_cnt in 1..=9_u8 {
+    let bad = chunk_decimal(int_cnt, 0, 0, &[10_u32.pow(u32::from(int_cnt))]);
+    assert!(decode_chunk_decimal(&bad).is_err(), "int_cnt={int_cnt}");
+  }
+  assert!(decode_chunk_decimal(&chunk_decimal(0, 2, 0, &[1_000_000_000])).is_err());
+  assert!(decode_chunk_decimal(&chunk_decimal(1, 2, 0, &[1, 1_000_000_000])).is_err());
+  assert!(decode_chunk_decimal(&chunk_decimal(1, 2, 2, &[1, 500_000_000])).is_err());
+  Ok(())
+}
