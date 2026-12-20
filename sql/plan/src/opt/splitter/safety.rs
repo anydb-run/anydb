@@ -1,6 +1,7 @@
 //! Legality checks, range pruning, schema hints, and sort verification for pushdown splitting.
 
 use super::*;
+use crate::opt::order::collect_eq_fixed;
 
 impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// Whether TiKV can execute the chosen index scan.
@@ -458,38 +459,80 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     index: &IndexScanNode,
     sort_key_li: &[SortKey],
   ) -> (bool, bool) {
-    if sort_key_li.len() != 1 {
+    if !index.order_li.is_empty() {
+      return scan_sort_match::<D>(
+        &self.plan,
+        index.col_li.clone(),
+        index.filter,
+        &index.order_li,
+        sort_key_li,
+        Some(&self.ctx.col_hint_li),
+      )
+      .map_or((false, false), |desc| (desc, true));
+    }
+    if sort_key_li.is_empty() {
       return (false, false);
     }
-    let key = sort_key_li[0];
-    let null_order = resolve_null_order::<D>(key.dir, key.null_order);
-    let natural = natural_scan_null(key.dir);
-    if null_order != natural {
-      return (false, false);
-    }
-    let Some(ExprNode::Column(slot)) = self.plan.expr.node(key.expr) else {
+    let Some(meta) = self.ctx.index_meta.as_ref() else {
       return (false, false);
     };
-    if Some(*slot) != index.key_slot {
-      return (false, false);
-    }
-    let meta_col = self
-      .ctx
-      .index_meta
-      .as_ref()
-      .and_then(|meta| meta.key_col_li.first().copied());
-    let scan_col = self
+    let Some(col_slice) = self
       .plan
       .col_ref_li
-      .get(index.col_li.start as usize)
-      .copied();
-    if meta_col != scan_col || meta_col.is_none() {
+      .get(index.col_li.start as usize..index.col_li.end as usize)
+    else {
       return (false, false);
+    };
+    let map: Vec<Option<ColId>> = col_slice.iter().copied().map(Some).collect();
+    let mut fixed_li = Vec::new();
+    if let Some(pred) = index.filter {
+      collect_eq_fixed(&self.plan, pred, &map, &mut fixed_li);
     }
-    match key.dir {
-      SortDir::Asc | SortDir::Default => (false, true),
-      SortDir::Desc => (true, true),
+    let mut dir_opt: Option<SortDir> = None;
+    let mut pos = 0usize;
+    for key in sort_key_li {
+      let Some(ExprNode::Column(slot)) = self.plan.expr.node(key.expr) else {
+        return (false, false);
+      };
+      let Some(&col_id) = col_slice.get(*slot as usize) else {
+        return (false, false);
+      };
+      if fixed_li.contains(&col_id) {
+        continue;
+      }
+      while pos < meta.key_col_li.len() && fixed_li.contains(&meta.key_col_li[pos]) {
+        pos += 1;
+      }
+      if meta.key_col_li.get(pos).copied() != Some(col_id) {
+        return (false, false);
+      }
+      let dir = if matches!(key.dir, SortDir::Desc) {
+        SortDir::Desc
+      } else {
+        SortDir::Asc
+      };
+      match dir_opt {
+        Some(prev) if prev != dir => return (false, false),
+        Some(_) => {}
+        None => {
+          if sort_key_li.len() == 1 && Some(*slot) != index.key_slot {
+            return (false, false);
+          }
+          dir_opt = Some(dir);
+        }
+      }
+      let not_null = self
+        .ctx
+        .col_hint_li
+        .get(*slot as usize)
+        .is_some_and(|hint| hint.not_null);
+      if !not_null && resolve_null_order::<D>(key.dir, key.null_order) != natural_scan_null(key.dir)
+      {
+        return (false, false);
+      }
+      pos += 1;
     }
+    dir_opt.map_or((false, false), |dir| (dir == SortDir::Desc, true))
   }
 
   /// Checks whether one standalone scan filter predicate satisfies every TiKV

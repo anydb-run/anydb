@@ -277,7 +277,7 @@ version = "0.2.1"
 version = "2.0.21"
 
 [workspace.dependencies.hipstr]
-version = "0.9.0"
+version = "0.9.2"
 
 [workspace.dependencies.ihash]
 version = "0.2.5"
@@ -289,7 +289,7 @@ version = "1.0.19"
 version = "0.4.35"
 
 [workspace.dependencies.smallvec]
-version = "1.16.6"
+version = "1.16.7"
 
 [workspace.dependencies.zerocopy]
 version = "0.8.66"
@@ -303,7 +303,7 @@ version = "0.11.3"
 version = "0.4.11"
 
 [workspace.dependencies.cc]
-version = "1.14.0"
+version = "1.15.0"
 
 [workspace.dependencies.clap_args]
 version = "0.1.9"
@@ -312,7 +312,7 @@ version = "0.1.9"
 version = "1.5.6"
 
 [workspace.dependencies.ctor]
-version = "1.0.14"
+version = "1.0.15"
 
 [workspace.dependencies.enum_dispatch]
 version = "0.3.13"
@@ -333,7 +333,7 @@ version = "0.4.4"
 version = "0.17.2"
 
 [workspace.dependencies.hio_cert]
-version = "0.2.0"
+version = "0.2.1"
 
 [workspace.dependencies.hio_compress]
 version = "0.2.1"
@@ -357,7 +357,7 @@ version = "1.1.1"
 version = "0.1.0"
 
 [workspace.dependencies.libc]
-version = "0.2.191"
+version = "0.2.192"
 
 [workspace.dependencies.log_init]
 version = "0.1.40"

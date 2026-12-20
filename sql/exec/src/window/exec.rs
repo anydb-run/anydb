@@ -5,6 +5,8 @@ use crate::{expr::Predicate, scan::datum_to_i64};
 #[path = "exec/spec.rs"]
 mod spec;
 
+include!("spill.rs");
+
 pub use spec::{FrameBound, FrameSpec, WindowFuncSpec, WindowSpec};
 
 /// Peer and group layout of one sorted partition.
@@ -19,12 +21,16 @@ struct PeerLayout {
   group_cnt: usize,
 }
 
-/// Window evaluation over materialized partitions.
+/// Window evaluation over materialized or hash-partitioned spilled partitions.
 pub struct WindowExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   spec_li: Vec<WindowSpec>,
   input_col_len: usize,
+  spill: Option<SpillManager<SpillBackend>>,
+  work_mem: usize,
+  spilling: bool,
+  spill_state: Option<Box<WindowSpillState>>,
   initialized: bool,
   output_li: Vec<DataRow>,
   cursor: usize,
@@ -54,42 +60,35 @@ impl<B: KvClient> WindowExec<B> {
       input,
       spec_li,
       input_col_len,
+      spill: None,
+      work_mem: usize::MAX,
+      spilling: false,
+      spill_state: None,
       initialized: false,
       output_li: Vec::new(),
       cursor: 0,
     }
   }
 
-  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
-    &mut self,
+  /// Uses a caller-provided device for hash-partitioned window evaluation.
+  pub fn with_spill(mut self, spill: SpillManager<SpillBackend>) -> Self {
+    self.spill = Some(spill);
+    self
+  }
+
+  /// Replaces the memory budget before switching to hash-partitioned spill.
+  pub const fn with_work_mem(mut self, work_mem: usize) -> Self {
+    self.work_mem = work_mem;
+    self
+  }
+
+  async fn eval_batch<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    row_li: Vec<DataRow>,
+    sort_base_byte: usize,
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<()> {
-    for spec in &self.spec_li {
-      let frame = match spec.frame {
-        Some(frame) => frame,
-        None => default_frame(&spec.order_key_li),
-      };
-      if frame.has_range_offset() {
-        // Offset frames need the declared ordering types; other frames skip
-        // the schema lookup and per-key allocation.
-        let input_ty_li = self.input.schema();
-        let order_ty_li: Vec<SqlType> = spec
-          .order_key_li
-          .iter()
-          .map(|key| match input_ty_li.get(key.col).copied() {
-            Some(ty) => ty,
-            None => SqlType::Unknown,
-          })
-          .collect();
-        validate_frame(frame, &spec.order_key_li, &order_ty_li)?;
-      } else {
-        validate_frame(frame, &spec.order_key_li, &[])?;
-      }
-    }
-    let row_li = collect_work_mem_async(&mut self.input, ctx, ctx.work_mem).await?;
-    let sort_base_byte = row_li.iter().fold(0usize, |used, row| {
-      used.saturating_add(row_work_mem_byte(row))
-    });
+  ) -> Result<Vec<DataRow>> {
+    let budget = self.work_mem.min(ctx.work_mem).max(1);
     let _mem_guard = ctx.reserve_mem(sort_base_byte)?;
     let mut result_li: Vec<Vec<OwnedDatum>> = Vec::with_capacity(row_li.len());
     for (index, row) in row_li.iter().enumerate() {
@@ -125,7 +124,7 @@ impl<B: KvClient> WindowExec<B> {
           &mut index_li,
           &mut cmp,
           || ctx.checkpoint_sync(),
-          Some((sort_base_byte, ctx.work_mem)),
+          Some((sort_base_byte, budget)),
         ) {
           Err(Error::WorkMemExceeded) => {
             try_sort_by_in_place(&mut index_li, &mut cmp, || ctx.checkpoint_sync())?
@@ -164,7 +163,84 @@ impl<B: KvClient> WindowExec<B> {
         out.push(row);
       }
     }
-    self.output_li = out;
+    Ok(out)
+  }
+
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    for spec in &self.spec_li {
+      let frame = match spec.frame {
+        Some(frame) => frame,
+        None => default_frame(&spec.order_key_li),
+      };
+      if frame.has_range_offset() {
+        // Offset frames need the declared ordering types; other frames skip
+        // the schema lookup and per-key allocation.
+        let input_ty_li = self.input.schema();
+        let order_ty_li: Vec<SqlType> = spec
+          .order_key_li
+          .iter()
+          .map(|key| match input_ty_li.get(key.col).copied() {
+            Some(ty) => ty,
+            None => SqlType::Unknown,
+          })
+          .collect();
+        validate_frame(frame, &spec.order_key_li, &order_ty_li)?;
+      } else {
+        validate_frame(frame, &spec.order_key_li, &[])?;
+      }
+    }
+    let budget = self.work_mem.min(ctx.work_mem).max(1);
+    let shared_part = shared_partition_col_li(&self.spec_li).map(<[usize]>::to_vec);
+    if !self.can_spill(ctx) || shared_part.is_none() {
+      let row_li = collect_work_mem_async(&mut self.input, ctx, budget).await?;
+      let sort_base_byte = row_li
+        .iter()
+        .fold(0usize, |used, row| used.saturating_add(row_work_mem_byte(row)));
+      self.output_li = self.eval_batch(row_li, sort_base_byte, ctx).await?;
+      self.initialized = true;
+      return Ok(());
+    }
+    let Some(part_col_li) = shared_part else {
+      return Err(Error::WorkMemExceeded);
+    };
+    let mut row_li = Vec::new();
+    let mut sort_base_byte = 0usize;
+    let mut mem_guard = ctx.reserve_mem(0)?;
+    while let Some(chunk) = Box::pin(self.input.next_chunk(ctx)).await? {
+      ctx.checkpoint().await?;
+      for row_idx in 0..chunk.row_len() {
+        ctx.tick(row_idx)?;
+        let Some(row) = chunk.row(row_idx) else {
+          continue;
+        };
+        let row_byte = row_work_mem_byte(&row);
+        let next_byte = sort_base_byte.saturating_add(row_byte);
+        if next_byte > budget
+          || ctx.mem_pressure().should_spill()
+          || mem_guard.grow(row_byte).is_err()
+        {
+          drop(mem_guard);
+          let input_ty = self.input.schema().to_vec();
+          row_li.push(row);
+          return self
+            .start_spill(
+              input_ty,
+              part_col_li,
+              row_li,
+              Some((chunk, row_idx.saturating_add(1))),
+              ctx,
+            )
+            .await;
+        }
+        sort_base_byte = next_byte;
+        row_li.push(row);
+      }
+    }
+    drop(mem_guard);
+    self.output_li = self.eval_batch(row_li, sort_base_byte, ctx).await?;
     self.initialized = true;
     Ok(())
   }
@@ -172,6 +248,13 @@ impl<B: KvClient> WindowExec<B> {
   /// Restarts the input scan and clears the materialized window output.
   pub fn reset(&mut self) -> Result<()> {
     self.input.reset()?;
+    if let Some(spill) = self.spill.as_mut() {
+      spill.clear();
+    }
+    if let Some(mut state) = self.spill_state.take() {
+      state.drop_all_runs();
+    }
+    self.spilling = false;
     self.initialized = false;
     self.output_li.clear();
     self.cursor = 0;
@@ -184,6 +267,9 @@ impl<B: KvClient> WindowExec<B> {
   ) -> Result<Option<DataChunk>> {
     if !self.initialized {
       self.initialize(ctx).await?;
+    }
+    if self.spilling {
+      return self.next_spill_chunk(ctx).await;
     }
     ctx.checkpoint().await?;
     if self.cursor >= self.output_li.len() {

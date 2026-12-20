@@ -1202,9 +1202,9 @@ dependencies = [
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
 ]
@@ -1258,9 +1258,9 @@ checksum = "51c82644050cf88ebc2708889f6e609a908226d0d4d4684ca94c3cd60e62a57d"
 
 [[package]]
 name = "brotli"
-version = "9.1.5"
+version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
 dependencies = [
  "alloc-no-stdlib",
  "brotli-decompressor",
@@ -1301,9 +1301,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -1485,9 +1485,9 @@ dependencies = [
 
 [[package]]
 name = "ctor"
-version = "1.0.14"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
+checksum = "634fddd2efdd9320b175eef51a91fa8c787e76f8f848024daf372cf4fd286392"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
@@ -1549,7 +1549,7 @@ version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
- "block-buffer 0.12.2",
+ "block-buffer 0.12.3",
  "const-oid",
  "crypto-common",
  "ctutils",
@@ -1824,9 +1824,9 @@ dependencies = [
 
 [[package]]
 name = "hio_cert"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efb122589311ad7efb55427a1bffd906a71c2d3b85f458adc80edc10bdb14679"
+checksum = "a4afdf1d17a0f7e1abb6a23bad53d327fb4b6f8dfba17056e093080bac28b55d"
 dependencies = [
  "graviola-quic",
  "hio_buf",
@@ -1926,9 +1926,9 @@ dependencies = [
 
 [[package]]
 name = "hio_fs"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d21d39023e4c7da94cbf253039fdb30ac0f02362b0d236f88a6e0dc9cb69396"
+checksum = "6a74a5ee4843ececefec0ca6aa2bee4f5af270fb23609d428c27fd6deb5f4fda"
 dependencies = [
  "hio_buf",
  "hio_slab",
@@ -2004,9 +2004,9 @@ dependencies = [
 
 [[package]]
 name = "hio_linux_sys"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "154df4004dea61d13be65ef70dc87d7ca09acc6c73f906bdd2cc49765e874798"
+checksum = "316155764c63ccbdd6ca63da1114218057cf7e4e21037a897bdd05b731ac6673"
 dependencies = [
  "hio_posix",
  "hio_slab",
@@ -2018,9 +2018,9 @@ dependencies = [
 
 [[package]]
 name = "hio_mac"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc41eef666744471ea112714114993f93eb338dd5e66fbf9590576339b464bfc"
+checksum = "0a5e35ec7372b2b7ea34097c3b8f5155c711d67e2b1bfd02d93733869c233770"
 dependencies = [
  "hio_buf",
  "hio_fsblock",
@@ -2165,9 +2165,9 @@ dependencies = [
 
 [[package]]
 name = "hio_srv"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6242675a01f20a5a8608f2d8ae1f30a2dc1c1017fe898e9039144bb8eaddd809"
+checksum = "26abfbc489cdc7fd17a2b94aa45e31a650f48af8133ada3c04ae9ec4df67c16a"
 dependencies = [
  "hio_buf",
  "hio_compress",
@@ -2282,9 +2282,9 @@ dependencies = [
 
 [[package]]
 name = "hipstr"
-version = "0.9.0"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "182f4fd0b3a66a92129a2f10cb9bbab7f042b11b1d60aa29658adcdda9456c53"
+checksum = "04eeb18992a1fad179330e031c8c81b5359f4637541484d02fbb605bfb673f87"
 dependencies = [
  "const-default",
  "serde",
@@ -2493,9 +2493,9 @@ checksum = "42fafbb5867829db59dd4e320ac75f2fad2838addd69d61ead8f5e9b25cc895a"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libm"
@@ -2505,9 +2505,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "link-section"
-version = "0.19.4"
+version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
+checksum = "91d3c7928816ab9ebef4682f0ade7e64c74f0ecd50428cef4eeaa5aa62155307"
 
 [[package]]
 name = "linktime-proc-macro"
@@ -2712,9 +2712,9 @@ dependencies = [
 
 [[package]]
 name = "mzstd"
-version = "0.2.17"
+version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaf9510d327abddb48fd8fc048a039efa60e77103007f4d44c88b740ee031398"
+checksum = "892ef478f48e0e34e597b5fe9af30ddefae7561a9a9802723399d33a2a1f30a9"
 dependencies = [
  "borrowed-buf",
  "branches",
@@ -3448,9 +3448,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "sonic-number"
@@ -3648,9 +3648,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.21+spec-1.1.0"
+version = "0.25.22+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
 dependencies = [
  "indexmap",
  "toml_datetime",
@@ -4007,9 +4007,9 @@ checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"

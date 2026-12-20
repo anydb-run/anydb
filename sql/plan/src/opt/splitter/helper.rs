@@ -1,6 +1,10 @@
 //! Pushdown analysis helpers shared by the splitter.
 
 use super::*;
+use crate::{
+  ir::ScanOrder,
+  opt::order::{SortKeyQuery, collect_eq_fixed, order_satisfies, unwrap_slot},
+};
 
 /// Builds the expression policy encoded by a dialect.
 pub(crate) const fn dialect_eval_policy<D: SqlDialect>() -> EvalPolicy {
@@ -228,11 +232,78 @@ pub(crate) fn primary_col_id_li(plan: &PlanRef<'_>, scan: &ScanNode) -> Vec<ColI
     .map_or_else(Vec::new, |col| vec![col])
 }
 
+/// Matches `sort_key_li` against any uniform-direction physical scan order in
+/// `order_li`, returning `Some(desc)` when matched.
+pub(crate) fn scan_sort_match<D: SqlDialect>(
+  plan: &PlanRef<'_>,
+  col_range: Range<u32>,
+  filter: Option<ExprId>,
+  order_li: &[ScanOrder],
+  sort_key_li: &[SortKey],
+  col_hint_li: Option<&[ColumnHint]>,
+) -> Option<bool> {
+  if sort_key_li.is_empty() || order_li.is_empty() {
+    return None;
+  }
+  let col_slice = plan
+    .col_ref_li
+    .get(col_range.start as usize..col_range.end as usize)?;
+  let map: Vec<Option<ColId>> = col_slice.iter().copied().map(Some).collect();
+  let mut fixed_li = Vec::new();
+  if let Some(pred) = filter {
+    collect_eq_fixed(plan, pred, &map, &mut fixed_li);
+  }
+  let mut query_li = Vec::with_capacity(sort_key_li.len());
+  for key in sort_key_li {
+    let slot = unwrap_slot(plan, key.expr)?;
+    let col_id = col_slice.get(slot).copied()?;
+    let dir = if matches!(key.dir, SortDir::Desc) {
+      SortDir::Desc
+    } else {
+      SortDir::Asc
+    };
+    let null_order = resolve_null_order::<D>(key.dir, key.null_order);
+    let nullable = col_hint_li
+      .and_then(|hints| hints.get(slot))
+      .map_or_else(|| plan.expr_ty(key.expr).nullable, |hint| !hint.not_null);
+    query_li.push(SortKeyQuery {
+      col_id,
+      dir,
+      null_order,
+      nullable,
+    });
+  }
+  for order in order_li {
+    let Some(first) = order.key_li.first() else {
+      continue;
+    };
+    let dir = first.dir;
+    if !order.key_li.iter().all(|k| k.dir == dir) {
+      continue;
+    }
+    if order_satisfies(order, &query_li, &fixed_li) {
+      return Some(dir == SortDir::Desc);
+    }
+  }
+  None
+}
+
 pub(crate) fn table_sort_ok<D: SqlDialect>(
   plan: &PlanRef<'_>,
   scan: &ScanNode,
   sort_key_li: &[SortKey],
 ) -> (bool, bool) {
+  if !scan.order_li.is_empty() {
+    return scan_sort_match::<D>(
+      plan,
+      scan.col_li.clone(),
+      scan.filter,
+      &scan.order_li,
+      sort_key_li,
+      None,
+    )
+    .map_or((false, false), |desc| (desc, true));
+  }
   if sort_key_li.len() != 1 {
     return (false, false);
   }

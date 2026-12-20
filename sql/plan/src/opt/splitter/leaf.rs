@@ -43,10 +43,14 @@ fn push_child_li(node: &PlanNode, out: &mut Vec<PlanId>) {
   }
 }
 
-/// Collects every `Slot::Subquery` root referenced directly by `node`'s
-/// expressions (filter, projection items, sort keys, join `ON`, agg/window
-/// operands, etc.).
-fn push_node_subquery_li(plan: &PlanRef<'_>, node: &PlanNode, out: &mut Vec<PlanId>) {
+/// Collects every `Slot::Subquery` `(plan, kind)` referenced directly by `node`'s
+/// expressions (filter, projection items, sort/limit/distinct keys, join `ON`,
+/// agg/window operands, etc.).
+fn push_node_subquery_ref_li(
+  plan: &PlanRef<'_>,
+  node: &PlanNode,
+  out: &mut Vec<(PlanId, SubqueryKind)>,
+) {
   let mut expr_li = Vec::new();
   match node {
     PlanNode::Filter { pred, .. } => expr_li.push(*pred),
@@ -91,12 +95,32 @@ fn push_node_subquery_li(plan: &PlanRef<'_>, node: &PlanNode, out: &mut Vec<Plan
         expr_li.extend(slice.iter().map(|key| key.expr));
       }
     }
-    PlanNode::Limit { limit, offset, .. } => {
+    PlanNode::Limit {
+      limit,
+      offset,
+      ties,
+      ..
+    } => {
       if let Some(expr) = limit {
         expr_li.push(*expr);
       }
       if let Some(expr) = offset {
         expr_li.push(*expr);
+      }
+      if let Some(range) = ties
+        && let Some(slice) = plan
+          .sort_key_li
+          .get(range.start as usize..range.end as usize)
+      {
+        expr_li.extend(slice.iter().map(|key| key.expr));
+      }
+    }
+    PlanNode::Distinct { on_li, .. } => {
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(on_li.start as usize..on_li.end as usize)
+      {
+        expr_li.extend_from_slice(slice);
       }
     }
     PlanNode::Aggregate(agg) => {
@@ -120,6 +144,12 @@ fn push_node_subquery_li(plan: &PlanRef<'_>, node: &PlanNode, out: &mut Vec<Plan
             }
             if let Some(filter) = item.filter {
               expr_li.push(filter);
+            }
+            if let Some(order_slice) = plan
+              .sort_key_li
+              .get(item.order_li.start as usize..item.order_li.end as usize)
+            {
+              expr_li.extend(order_slice.iter().map(|key| key.expr));
             }
           }
         }
@@ -150,6 +180,12 @@ fn push_node_subquery_li(plan: &PlanRef<'_>, node: &PlanNode, out: &mut Vec<Plan
             {
               expr_li.extend_from_slice(p_slice);
             }
+            if let Some(order_slice) = plan
+              .sort_key_li
+              .get(item.order_li.start as usize..item.order_li.end as usize)
+            {
+              expr_li.extend(order_slice.iter().map(|key| key.expr));
+            }
           }
         }
       }
@@ -161,12 +197,94 @@ fn push_node_subquery_li(plan: &PlanRef<'_>, node: &PlanNode, out: &mut Vec<Plan
       if let ExprNode::Param(slot) = expr_node
         && let Some(Slot::Subquery(reference)) = plan.slot_li.get(*slot as usize)
         && reference.plan.index() < plan.node_li.len()
-        && !out.contains(&reference.plan)
       {
-        out.push(reference.plan);
+        if let Some((_, existing)) = out.iter_mut().find(|(id, _)| *id == reference.plan) {
+          if matches!(*existing, SubqueryKind::Exists)
+            && !matches!(reference.kind, SubqueryKind::Exists)
+          {
+            *existing = reference.kind;
+          }
+        } else {
+          out.push((reference.plan, reference.kind));
+        }
       }
     });
   }
+}
+
+/// Collects unique `Slot::Subquery` roots referenced directly by `node`.
+fn push_node_subquery_li(plan: &PlanRef<'_>, node: &PlanNode, out: &mut Vec<PlanId>) {
+  let mut ref_li = Vec::new();
+  push_node_subquery_ref_li(plan, node, &mut ref_li);
+  for (sub_plan, _) in ref_li {
+    if !out.contains(&sub_plan) {
+      out.push(sub_plan);
+    }
+  }
+}
+
+/// Collects every `Slot::Subquery` `(plan, kind)` transitively reachable from
+/// `plan.root`, CTE bodies, and DML-CTE roots.
+///
+/// Dead/retired subquery slots left behind after decorrelation are ignored.
+pub(crate) fn collect_reachable_subquery_li(plan: &PlanRef<'_>) -> Vec<(PlanId, SubqueryKind)> {
+  let node_cnt = plan.node_li.len();
+  let mut root_li = Vec::with_capacity(1 + plan.cte_li.len() + plan.dml_cte_li.len());
+  if plan.root.index() < node_cnt {
+    root_li.push(plan.root);
+  }
+  for cte in plan.cte_li {
+    if cte.body.index() < node_cnt && !root_li.contains(&cte.body) {
+      root_li.push(cte.body);
+    }
+  }
+  for &(dml_root, _) in plan.dml_cte_li {
+    if dml_root.index() < node_cnt && !root_li.contains(&dml_root) {
+      root_li.push(dml_root);
+    }
+  }
+  let mut seen = vec![false; node_cnt];
+  let mut child_li = Vec::new();
+  let mut ref_li = Vec::new();
+  let mut out: Vec<(PlanId, SubqueryKind)> = Vec::new();
+  let mut r_idx = 0usize;
+  while r_idx < root_li.len() {
+    let root = root_li[r_idx];
+    r_idx += 1;
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+      let idx = id.index();
+      if idx >= node_cnt || seen[idx] {
+        continue;
+      }
+      seen[idx] = true;
+      let Some(node) = plan.node(id) else {
+        continue;
+      };
+      child_li.clear();
+      push_child_li(node, &mut child_li);
+      for &child in &child_li {
+        if child.index() < node_cnt && !seen[child.index()] {
+          stack.push(child);
+        }
+      }
+      ref_li.clear();
+      push_node_subquery_ref_li(plan, node, &mut ref_li);
+      for (sub_plan, kind) in ref_li.drain(..) {
+        if let Some((_, existing)) = out.iter_mut().find(|(id, _)| *id == sub_plan) {
+          if matches!(*existing, SubqueryKind::Exists) && !matches!(kind, SubqueryKind::Exists) {
+            *existing = kind;
+          }
+        } else {
+          out.push((sub_plan, kind));
+        }
+        if !root_li.contains(&sub_plan) {
+          root_li.push(sub_plan);
+        }
+      }
+    }
+  }
+  out
 }
 
 /// Returns `true` when `node` is a `CteRef` referencing a CTE body that must be
@@ -194,25 +312,15 @@ fn collect_roots_and_indegree(
 ) -> (Vec<PlanId>, Vec<u32>) {
   let node_cnt = plan.node_li.len();
   let mut root_li = vec![start];
-  if include_nested {
-    for slot in plan.slot_li {
-      if let Slot::Subquery(reference) = slot
-        && reference.plan.index() < node_cnt
-        && !root_li.contains(&reference.plan)
-      {
-        root_li.push(reference.plan);
+  if include_nested && start == plan.root {
+    for cte in plan.cte_li {
+      if cte.body.index() < node_cnt && !root_li.contains(&cte.body) {
+        root_li.push(cte.body);
       }
     }
-    if start == plan.root {
-      for cte in plan.cte_li {
-        if cte.body.index() < node_cnt && !root_li.contains(&cte.body) {
-          root_li.push(cte.body);
-        }
-      }
-      for &(dml_root, _) in plan.dml_cte_li {
-        if dml_root.index() < node_cnt && !root_li.contains(&dml_root) {
-          root_li.push(dml_root);
-        }
+    for &(dml_root, _) in plan.dml_cte_li {
+      if dml_root.index() < node_cnt && !root_li.contains(&dml_root) {
+        root_li.push(dml_root);
       }
     }
   }

@@ -17,9 +17,8 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   SqlTxn,
-  types::{
-    HeldLockMode, LocalKeyState, MutationOverlay, OverlayEntry, Savepoint, SsiRange, TxnLifecycle,
-  },
+  ssi::RangeEpochSet,
+  types::{HeldLockMode, LocalKeyState, MutationOverlay, OverlayEntry, Savepoint, TxnLifecycle},
 };
 use crate::error::{Error, Result};
 
@@ -48,7 +47,7 @@ pub(super) struct TxnWriteState {
   pub(super) first_locked_depth: HashMap<KeyBuf, u16>,
   pub(super) read_key_li: HashSet<KeyBuf>,
   /// Disjoint half-open SSI range-epoch intervals tracked at `start_ts`.
-  pub(super) range_epoch_li: Vec<SsiRange>,
+  pub(super) range_epoch_li: RangeEpochSet,
   pub(super) epoch_write_li: HashMap<KeyBuf, u16>,
 }
 
@@ -61,7 +60,7 @@ impl TxnWriteState {
       lock_mode: HashMap::new(),
       first_locked_depth: HashMap::new(),
       read_key_li: HashSet::new(),
-      range_epoch_li: Vec::new(),
+      range_epoch_li: RangeEpochSet::new(),
       epoch_write_li: HashMap::new(),
     }
   }

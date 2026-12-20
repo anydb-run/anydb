@@ -8,7 +8,7 @@
 use anydb_base::{ColId, TableId};
 use anydb_expr::ExprId;
 
-use crate::ir::{ExprTy, PlanId, PlanIr, PlanNode, Slot, StmtKind, SubqueryKind};
+use crate::ir::{ExprTy, PlanId, PlanIr, PlanNode, StmtKind, SubqueryKind};
 
 mod expr;
 mod rewrite;
@@ -16,7 +16,9 @@ mod rewrite;
 use expr::{collect_subquery_roots, mark_expr_col, or_bit, range_len, range_usize, rows_from_expr};
 use rewrite::rewrite_pruned;
 
-use super::reorder::outer_remap::remap_outer_ref_in_plan_opt;
+use super::{
+  reorder::outer_remap::remap_outer_ref_in_plan_opt, splitter::collect_reachable_subquery_li,
+};
 
 /// Prunes unused columns top-down across `plan`, shrinking reachable scan projections.
 ///
@@ -72,19 +74,18 @@ fn prune_columns_inner(plan: &mut PlanIr, config: PruneConfig<'_>) -> bool {
     return false;
   }
   let mut sub_root_li: Vec<(PlanId, bool)> = Vec::new();
-  for slot in &plan.slot_li {
-    if let Slot::Subquery(reference) = slot
-      && reference.plan != root
+  for (sub_plan, kind) in collect_reachable_subquery_li(&plan.as_ref()) {
+    if sub_plan == root {
+      continue;
+    }
+    let keep_root_output = !matches!(kind, SubqueryKind::Exists);
+    if let Some(entry) = sub_root_li
+      .iter_mut()
+      .find(|(plan_id, _)| *plan_id == sub_plan)
     {
-      let keep_root_output = !matches!(reference.kind, SubqueryKind::Exists);
-      if let Some(entry) = sub_root_li
-        .iter_mut()
-        .find(|(plan_id, _)| *plan_id == reference.plan)
-      {
-        entry.1 |= keep_root_output;
-      } else {
-        sub_root_li.push((reference.plan, keep_root_output));
-      }
+      entry.1 |= keep_root_output;
+    } else {
+      sub_root_li.push((sub_plan, keep_root_output));
     }
   }
   let mut changed = false;

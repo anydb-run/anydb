@@ -37,8 +37,7 @@ use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
 
-use self::validate::insert_interval;
-pub(super) use self::validate::{effective_scan_bounds, validate_range_epochs};
+pub(super) use self::validate::{RangeEpochSet, effective_scan_bounds, validate_range_epochs};
 use super::{
   SqlTxn,
   merge::PairLi,
@@ -119,7 +118,7 @@ impl<B: KvClient> SqlTxn<B> {
     }
     let range_epoch_li = &mut self.write().range_epoch_li;
     for (ssi_begin, ssi_end) in interval_li {
-      insert_interval(range_epoch_li, ssi_begin, ssi_end);
+      range_epoch_li.insert(ssi_begin, ssi_end);
     }
     Ok(())
   }
@@ -148,7 +147,7 @@ impl<B: KvClient> SqlTxn<B> {
     }
     let range_epoch_li = &mut self.write().range_epoch_li;
     for (ssi_begin, ssi_end) in interval_li {
-      insert_interval(range_epoch_li, ssi_begin, ssi_end);
+      range_epoch_li.insert(ssi_begin, ssi_end);
     }
     Ok(())
   }

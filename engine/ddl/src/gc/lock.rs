@@ -445,11 +445,25 @@ impl GcQueue {
     }
     let guard = CatalogGcLeaseGuard::new(backend);
     let store = CatalogGcLockStore::new(backend, run.budget);
+    // Retain an in-flight full-keyspace round's target `txn_safe_point` across
+    // ticks so a timeout resumes from the durable checkpoint instead of
+    // discarding all scanned regions when PD advances `txn_safe_point`.
+    let mut resolve_target = actual_txn_safe_point;
+    if let Some(stored) = store.load_progress(ks).await?
+      && stored.range_start.is_empty()
+      && stored.range_end.is_empty()
+      && stored.confirmed_end != ConfirmedEnd::Complete
+      && stored.txn_safe_point > 0
+      && stored.txn_safe_point <= actual_txn_safe_point
+      && stored.lease_epoch <= stamp.lease_epoch
+    {
+      resolve_target = stored.txn_safe_point;
+    }
     let proof = coordinator
       .resolve_locks_with(
         backend,
         GcResolveReq {
-          actual_txn_safe_point,
+          actual_txn_safe_point: resolve_target,
           stamp,
           guard: &guard,
           store: &store,

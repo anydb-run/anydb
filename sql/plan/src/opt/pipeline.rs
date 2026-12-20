@@ -299,14 +299,13 @@ fn push_predicate_down_all_roots(plan: &mut PlanIr) -> bool {
   // Optimize every non-side-table `Slot::Subquery` root, updating all slots
   // that share the rewritten root id.
   let mut sub_roots: Vec<PlanId> = Vec::new();
-  for slot in &plan.slot_li {
-    if let Slot::Subquery(reference) = slot
-      && reference.plan != plan.root
-      && reference.plan.index() < plan.node_li.len()
-      && !is_side_table_root(plan, reference.plan)
-      && !sub_roots.contains(&reference.plan)
+  for (sub_plan, _) in super::splitter::collect_reachable_subquery_li(&plan.as_ref()) {
+    if sub_plan != plan.root
+      && sub_plan.index() < plan.node_li.len()
+      && !is_side_table_root(plan, sub_plan)
+      && !sub_roots.contains(&sub_plan)
     {
-      sub_roots.push(reference.plan);
+      sub_roots.push(sub_plan);
     }
   }
   for sub_root in sub_roots {

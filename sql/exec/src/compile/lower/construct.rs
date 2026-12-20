@@ -379,7 +379,12 @@ where
   /// so the order claim checked here is the one of the path that was actually
   /// built, bound to the resolved sort contract of the plan chain.
   fn runtime_ordered_input(&mut self, contract: &SortContract) -> Result<bool> {
-    let leaf = contract.leaf();
+    if contract.is_guaranteed() {
+      return Ok(true);
+    }
+    let Some(leaf) = contract.leaf_opt() else {
+      return Ok(false);
+    };
     // An index-merge plan wraps the leaf only on its normal lowering path, so
     // prebuilding the raw scan here would also drop the merge wrapper.
     if self.plan.index_merge_of(leaf).is_some() {
@@ -399,7 +404,12 @@ where
   /// Verifies that the actual built physical path emits identical grouping keys
   /// contiguously before lowering an `Aggregate` to `O(1)` streaming mode.
   fn runtime_ordered_group_input(&mut self, contract: &GroupOrderContract) -> Result<bool> {
-    let leaf = contract.leaf();
+    if contract.is_guaranteed() {
+      return Ok(true);
+    }
+    let Some(leaf) = contract.leaf_opt() else {
+      return Ok(false);
+    };
     if self.plan.index_merge_of(leaf).is_some() {
       return Ok(false);
     }

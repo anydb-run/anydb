@@ -530,3 +530,119 @@ fn q4_and_q21_push_where_predicates_below_semi_and_anti_semi_joins() -> TestResu
   assert!(!has_cross, "Q21 join predicates must eliminate CrossJoin below SemiJoin");
   Ok(())
 }
+
+#[test]
+fn decorrelated_scalar_agg_retires_subquery_slot_before_narrow_prune() -> TestResult {
+  struct NoLookup;
+  impl TableMetaLookup for NoLookup {
+    fn table_meta(&self, _id: TableId) -> Option<&TableMeta> {
+      None
+    }
+  }
+
+  let mut plan = PlanIr::new();
+  let cust = push_scan(&mut plan, 1, &[1, 2], None)?;
+  let ord = push_scan(&mut plan, 2, &[1, 2, 3, 4], None)?;
+  let ord_line = push_scan(&mut plan, 3, &[1, 2, 3, 4, 5], None)?;
+  let inner_join = plan.push_node(PlanNode::Join(JoinNode {
+    kind: JoinKind::Inner,
+    left: ord,
+    right: ord_line,
+    on: None,
+  }))?;
+  let o_w = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int4, false))?;
+  let o_d = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int4, false))?;
+  let o_id = plan.push_expr(ExprNode::Column(2), ty(SqlType::Int4, false))?;
+  let o_cid = plan.push_expr(ExprNode::Column(3), ty(SqlType::Int4, false))?;
+  let ol_w = plan.push_expr(ExprNode::Column(4), ty(SqlType::Int4, false))?;
+  let ol_d = plan.push_expr(ExprNode::Column(5), ty(SqlType::Int4, false))?;
+  let ol_oid = plan.push_expr(ExprNode::Column(6), ty(SqlType::Int4, false))?;
+  let ol_amt = plan.push_expr(ExprNode::Column(7), ty(SqlType::Int4, false))?;
+  let ol_deliv = plan.push_expr(ExprNode::Column(8), ty(SqlType::Bool, false))?;
+
+  let eq_w = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_w, right: o_w }, ty(SqlType::Bool, false))?;
+  let eq_d = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_d, right: o_d }, ty(SqlType::Bool, false))?;
+  let eq_o = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_oid, right: o_id }, ty(SqlType::Bool, false))?;
+  let t_bool = plan.push_expr(ExprNode::Bool(true), ty(SqlType::Bool, false))?;
+  let eq_deliv = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: ol_deliv, right: t_bool }, ty(SqlType::Bool, false))?;
+  let c1 = plan.push_expr(ExprNode::Int4(1), ty(SqlType::Int4, false))?;
+  let eq_ow = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: o_w, right: c1 }, ty(SqlType::Bool, false))?;
+  let outer_d = push_outer_ref(&mut plan, 1, 0, SqlType::Int4)?;
+  let outer_c = push_outer_ref(&mut plan, 1, 1, SqlType::Int4)?;
+  let corr_d = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: o_d, right: outer_d }, ty(SqlType::Bool, false))?;
+  let corr_c = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left: o_cid, right: outer_c }, ty(SqlType::Bool, false))?;
+
+  let mut pred = plan.push_expr(ExprNode::And(eq_w, eq_d), ty(SqlType::Bool, false))?;
+  for next in [eq_o, eq_deliv, eq_ow, corr_d, corr_c] {
+    pred = plan.push_expr(ExprNode::And(pred, next), ty(SqlType::Bool, false))?;
+  }
+  let inner_filter = plan.push_node(PlanNode::Filter { input: inner_join, pred })?;
+  let sum_idx = plan.push_agg_item(AggItem {
+    func: AggFunc::Sum,
+    arg: Some(ol_amt),
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+    within_group_dir: None,
+  })?;
+  let agg_ref_start = plan.agg_ref_li.len() as u32;
+  plan.agg_ref_li.push(sum_idx);
+  let agg_ref_end = plan.agg_ref_li.len() as u32;
+  let sub_agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: inner_filter,
+    group_li: 0..0,
+    agg_li: agg_ref_start..agg_ref_end,
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  let sub_slot = plan.push_slot(Slot::Subquery(SubqueryRef {
+    plan: sub_agg,
+    kind: SubqueryKind::Scalar,
+    left_li: 0..0,
+    elem_ty: SqlType::Int8,
+  }))?;
+  let sub_expr = plan.push_expr(ExprNode::Param(sub_slot), ty(SqlType::Int8, true))?;
+  let c_col = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int4, false))?;
+  let item_start = plan.mark_project_item() as u32;
+  plan.push_project_item(ProjectItem { expr: c_col, name_id: 0 })?;
+  plan.push_project_item(ProjectItem { expr: sub_expr, name_id: 0 })?;
+  let item_end = plan.project_item_li.len() as u32;
+  let proj = plan.push_node(PlanNode::Project {
+    input: cust,
+    item_li: item_start..item_end,
+  })?;
+  plan.root = proj;
+  plan.stmt_kind = StmtKind::Select;
+
+  let _ = OptimizerPipeline::optimize_full(&mut plan, EvalPolicy::PG, &NoStatsCatalog, None::<&NoLookup>);
+  let lookup = |_tid: TableId, col: ColId| -> Option<ExprTy> {
+    Some(ty(if col.get() == 5 { SqlType::Bool } else { SqlType::Int4 }, false))
+  };
+  use anydb_plan::opt::prune_columns_narrow_filters;
+  let _ = prune_columns_narrow_filters(&mut plan, &lookup);
+
+  assert!(
+    plan.slot_li.iter().all(|s| !matches!(s, Slot::Subquery(_))),
+    "decorrelated subquery slot must be retired"
+  );
+  // Both ord_line columns referenced by the aggregate (ol_amount=ColId(4)) and filter (ol_delivered=ColId(5)) must survive.
+  let ord_line_scan = plan
+    .node_li
+    .iter()
+    .find_map(|n| match n {
+      PlanNode::Scan(s) if s.table_id == TableId::new(3) => Some(s),
+      _ => None,
+    })
+    .ok_or("missing ord_line scan")?;
+  let kept_cols = &plan.col_ref_li[ord_line_scan.col_li.start as usize..ord_line_scan.col_li.end as usize];
+  assert!(
+    kept_cols.contains(&ColId::new(4)),
+    "ol_amount (ColId 4) was mistakenly pruned from ord_line: {kept_cols:?}"
+  );
+  assert!(
+    kept_cols.contains(&ColId::new(5)),
+    "ol_delivered (ColId 5) was mistakenly pruned from ord_line: {kept_cols:?}"
+  );
+  Ok(())
+}

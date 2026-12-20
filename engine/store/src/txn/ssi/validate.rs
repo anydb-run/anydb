@@ -1,11 +1,15 @@
 //! SSI predicate range validation, interval coalescing and scan bound clamping.
 
-use std::{borrow::Cow, cmp::Ordering, time::Instant, vec::IntoIter};
+use std::{
+  borrow::Cow, cell::OnceCell, cmp::Ordering, collections::BTreeMap, ops::Bound, time::Instant,
+  vec::IntoIter,
+};
 
 use anydb_base::{TimeoutBudget, next_key};
 use anydb_kv::{KvClient, ReadMode, ScanLockReq, ScanReq};
 use anydb_kv_proto::kvrpcpb::Op;
 use hipstr::LocalHipStr;
+use smallvec::SmallVec;
 
 use super::super::types::{SCAN_PAGE_MAX, SsiRange};
 use crate::{error::{Error, Result}, scope::decode_epoch};
@@ -13,11 +17,114 @@ use crate::{error::{Error, Result}, scope::decode_epoch};
 type KeyBoundPair<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
 type EpochRow = (Vec<u8>, Vec<u8>);
 
+/// Disjoint, strictly separated half-open `[begin, end)` SSI range set.
+///
+/// Entries in `interval_map` maintain `begin < end` and `prev_end < next_begin`,
+/// so each insertion visits only the immediate predecessor and overlapped or
+/// adjacent successors in `O(log k + r)` time (`k` stored intervals, `r`
+/// absorbed intervals).
+#[derive(Debug, Default)]
+pub(in crate::txn) struct RangeEpochSet {
+  interval_map: BTreeMap<Vec<u8>, Vec<u8>>,
+  snapshot: OnceCell<Vec<SsiRange>>,
+}
+
+impl RangeEpochSet {
+  /// Creates an empty interval set.
+  #[inline]
+  pub(in crate::txn) const fn new() -> Self {
+    Self {
+      interval_map: BTreeMap::new(),
+      snapshot: OnceCell::new(),
+    }
+  }
+
+  /// Whether no interval is tracked.
+  #[inline]
+  pub(in crate::txn) fn is_empty(&self) -> bool {
+    self.interval_map.is_empty()
+  }
+
+  /// Iterates tracked disjoint intervals in ascending key order.
+  #[inline]
+  pub(in crate::txn) fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+    self
+      .interval_map
+      .iter()
+      .map(|(begin, end)| (begin.as_slice(), end.as_slice()))
+  }
+
+  /// Materializes and caches the ordered disjoint interval slice on demand.
+  #[inline]
+  pub(in crate::txn) fn as_slice(&self) -> &[SsiRange] {
+    self
+      .snapshot
+      .get_or_init(|| {
+        self
+          .interval_map
+          .iter()
+          .map(|(begin, end)| (begin.clone(), end.clone()))
+          .collect()
+      })
+      .as_slice()
+  }
+
+  /// Inserts half-open `[begin, end)` and coalesces overlapping or adjacent
+  /// intervals. Returns `true` when the represented union changed.
+  pub(in crate::txn) fn insert(&mut self, begin: Vec<u8>, end: Vec<u8>) -> bool {
+    if begin >= end {
+      return false;
+    }
+    let mut merge_prev = false;
+    if let Some((_, prev_end)) = self
+      .interval_map
+      .range::<[u8], _>((Bound::Unbounded, Bound::Included(begin.as_slice())))
+      .next_back()
+      && prev_end.as_slice() >= begin.as_slice()
+    {
+      if prev_end.as_slice() >= end.as_slice() {
+        return false;
+      }
+      merge_prev = true;
+    }
+
+    let mut merged_end = end;
+    let mut remove_li: SmallVec<[Vec<u8>; 4]> = SmallVec::new();
+    for (succ_begin, _) in self.interval_map.range::<[u8], _>((
+      Bound::Excluded(begin.as_slice()),
+      Bound::Included(merged_end.as_slice()),
+    )) {
+      remove_li.push(succ_begin.clone());
+    }
+    for key in remove_li {
+      if let Some(removed_end) = self.interval_map.remove(&key)
+        && removed_end > merged_end
+      {
+        merged_end = removed_end;
+      }
+    }
+
+    if merge_prev {
+      if let Some((_, prev_end)) = self
+        .interval_map
+        .range_mut::<[u8], _>((Bound::Unbounded, Bound::Included(begin.as_slice())))
+        .next_back()
+      {
+        *prev_end = merged_end;
+      }
+    } else {
+      self.interval_map.insert(begin, merged_end);
+    }
+    let _ = self.snapshot.take();
+    true
+  }
+}
+
 /// Checks every tracked SSI interval for live locks and compares the original
 /// snapshot with the validation snapshot in key order.
 pub(in crate::txn) async fn validate_range_epochs<B: KvClient>(
   backend: &B,
-  range_epoch_li: &[SsiRange],
+  range_epoch_li: &RangeEpochSet,
   start_ts: u64,
   budget: TimeoutBudget,
   request_source: &Option<LocalHipStr<'static>>,
@@ -25,7 +132,7 @@ pub(in crate::txn) async fn validate_range_epochs<B: KvClient>(
   if range_epoch_li.is_empty() {
     return Ok(());
   }
-  for (begin, end) in range_epoch_li {
+  for (begin, end) in range_epoch_li.iter() {
     check_range_locks(backend, begin, end, start_ts, budget, request_source).await?;
   }
   let latest_ts = backend.tso().await?;
@@ -38,7 +145,7 @@ pub(in crate::txn) async fn validate_range_epochs<B: KvClient>(
       .clone()
       .unwrap_or_else(|| LocalHipStr::from("internal_sql")),
   };
-  for (begin, end) in range_epoch_li {
+  for (begin, end) in range_epoch_li.iter() {
     compare.validate(begin, end).await?;
   }
   Ok(())
@@ -237,29 +344,6 @@ async fn check_range_locks<B: KvClient>(
     cursor = next_start;
   }
   Ok(())
-}
-
-/// Inserts `[begin, end)` and coalesces overlapping or adjacent intervals.
-pub(super) fn insert_interval(existing: &mut Vec<SsiRange>, begin: Vec<u8>, end: Vec<u8>) {
-  if begin >= end {
-    return;
-  }
-  existing.push((begin, end));
-  existing.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-  let mut write_idx = 0_usize;
-  for idx in 1..existing.len() {
-    if existing[idx].0 <= existing[write_idx].1 {
-      if existing[idx].1 > existing[write_idx].1 {
-        existing[write_idx].1 = existing[idx].1.clone();
-      }
-    } else {
-      write_idx += 1;
-      if write_idx != idx {
-        existing.swap(write_idx, idx);
-      }
-    }
-  }
-  existing.truncate(write_idx + 1);
 }
 
 /// Tightens `[begin, end)` to the exact key span covered by a limit-bounded scan.

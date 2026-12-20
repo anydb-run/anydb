@@ -36,6 +36,7 @@ mod plan;
 mod state;
 mod walk;
 
+pub(crate) use leaf::collect_reachable_subquery_li;
 pub use plan::*;
 
 /// Column hints, parameter hints and bound parameter values of one leaf.

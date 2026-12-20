@@ -610,6 +610,53 @@ impl<B: KvClient> Catalog<B> {
       .await
   }
 
+  /// Atomically acquires, takes over an expired row, or renews one compute
+  /// node heartbeat in one TSO, one snapshot read, and one CAS write.
+  ///
+  /// A live lease owned by a different `owner_id` is rejected with `Ok(None)`.
+  /// Same-owner updates preserve monotonic `applied_control_ts` even after the
+  /// previous lease row expired.
+  pub async fn upsert_node_lease(
+    &self,
+    template: NodeLease,
+    ttl_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<NodeLease>> {
+    check_ttl(ttl_ms)?;
+    let key = node_lease_key(template.node_id.get());
+    let start_ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(start_ts);
+    let current_raw = self.get_at(&key, start_ts, budget).await?;
+    let current = current_raw.as_deref().map(NodeLease::decode).transpose()?;
+    let next = match current {
+      Some(lease) if lease.is_live(now_ms) && lease.owner_id != template.owner_id => {
+        return Ok(None);
+      }
+      Some(lease) if lease.owner_id == template.owner_id => NodeLease {
+        node_id: template.node_id,
+        owner_id: template.owner_id,
+        expire_ts_ms: now_ms.saturating_add(ttl_ms),
+        applied_control_ts: lease.applied_control_ts.max(template.applied_control_ts),
+        oldest_active_start_ts: template.oldest_active_start_ts,
+      },
+      _ => NodeLease {
+        node_id: template.node_id,
+        owner_id: template.owner_id,
+        expire_ts_ms: now_ms.saturating_add(ttl_ms),
+        applied_control_ts: template.applied_control_ts,
+        oldest_active_start_ts: template.oldest_active_start_ts,
+      },
+    };
+    let next_raw = next.encode();
+    if !self
+      .cas_put_observed(start_ts, &key, current_raw.as_deref(), &next_raw, budget)
+      .await?
+    {
+      return Ok(None);
+    }
+    Ok(Some(next))
+  }
+
   /// Releases one compute node heartbeat owned by `owner_id`.
   pub async fn release_node_lease(
     &self,

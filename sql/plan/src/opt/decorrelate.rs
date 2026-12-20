@@ -19,8 +19,8 @@ use anydb_sql_ir::JoinKind;
 
 use crate::{
   ir::{
-    AggFunc, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem, Slot,
-    SubqueryKind, SubqueryRef,
+    AggFunc, AggregateNode, BoundValue, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem,
+    Slot, SubqueryKind, SubqueryRef,
   },
   opt::splitter::{conjunct_li, visit_expr},
 };
@@ -187,10 +187,8 @@ fn build_postorder(plan: &PlanIr, counts: &UsageCounts) -> Vec<PlanId> {
   let n = plan.node_li.len();
   let (mut state, mut order, mut stack) = (vec![0u8; n], Vec::with_capacity(n), Vec::new());
   let mut seeds = vec![plan.root];
-  for slot in &plan.slot_li {
-    if let Slot::Subquery(r) = slot { seeds.push(r.plan); }
-  }
   for cte in &plan.cte_li { seeds.push(cte.body); }
+  for &(dml_root, _) in &plan.dml_cte_li { seeds.push(dml_root); }
   for seed in seeds {
     if seed.index() >= n { continue; }
     stack.push((seed, false));
@@ -269,6 +267,7 @@ fn try_decorrelate_filter(
       && counts.unique_subquery(slot, sub_ref.plan)
       && let Some(join_id) = lower_exists_to_join(plan, JoinTarget { left: cur_in, orig_w, cur_w }, &sub_ref, kind, counts)
     {
+      if let Some(e) = plan.slot_li.get_mut(slot as usize) { *e = Slot::Literal(BoundValue::Text(String::new())); }
       cur_in = join_id; changed = true; continue;
     }
     if let Some((next_in, next_w, next_conj)) = try_rewrite_scalar_aggs(plan, cur_in, orig_w, cur_w, conj, counts) {
@@ -412,6 +411,9 @@ fn try_rewrite_scalar_aggs(
     ExprNode::Param(s) => repl_li.iter().find(|&&(k, _)| k == *s).map(|&(_, v)| v),
     _ => None,
   })?;
+  for &(slot, _) in &repl_li {
+    if let Some(e) = plan.slot_li.get_mut(slot as usize) { *e = Slot::Literal(BoundValue::Text(String::new())); }
+  }
   Some((cur_in, cur_w, new_e))
 }
 

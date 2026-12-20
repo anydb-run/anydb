@@ -4,7 +4,7 @@ use anydb_expr::FuncId;
 use ihash::{HashSet, HashSetExt};
 
 use super::*;
-use crate::opt::order::{collect_eq_fixed, order_satisfies_group};
+use crate::opt::order::{PhysicalProperty, collect_eq_fixed};
 
 /// Outcome of resolving and optionally reducing grouping expressions onto
 /// pushable base column keys.
@@ -229,12 +229,13 @@ pub(crate) fn partial_agg_streamed(
   for &pred in filter_li {
     collect_eq_fixed(plan, pred, &map, &mut fixed_li);
   }
+  let req = PhysicalProperty::with_group_prefix(group_col_li, fixed_li);
   scan.order_li.iter().any(|order| {
     order
       .key_li
       .first()
       .is_some_and(|first| first.dir == target_dir)
-      && order_satisfies_group(order, &group_col_li, &fixed_li)
+      && PhysicalProperty::from_scan_order(order).satisfies(&req)
   })
 }
 

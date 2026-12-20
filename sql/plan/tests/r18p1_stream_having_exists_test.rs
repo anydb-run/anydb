@@ -281,7 +281,7 @@ fn group_order_contract_handles_permutations_and_rejects_gaps() -> TestResult {
   assert!(!order_satisfies_group(&ScanOrder { key_li: Vec::new() }, &[ColId::new(1)], &[]));
   assert!(order_satisfies_group(&ScanOrder { key_li: Vec::new() }, &[], &[]));
 
-  // Mixed directions are rejected conservatively.
+  // Mixed per-column directions still group every prefix contiguously.
   let mixed = ScanOrder {
     key_li: vec![
       ScanOrderKey {
@@ -298,7 +298,7 @@ fn group_order_contract_handles_permutations_and_rejects_gaps() -> TestResult {
       },
     ],
   };
-  assert!(!order_satisfies_group(&mixed, &[ColId::new(1), ColId::new(2)], &[]));
+  assert!(order_satisfies_group(&mixed, &[ColId::new(1), ColId::new(2)], &[]));
 
   // resolve_group_order crosses Project and Filter cleanly.
   let mut plan = PlanIr::new();

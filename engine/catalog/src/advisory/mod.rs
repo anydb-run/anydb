@@ -678,36 +678,83 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     // same node, and the heartbeat cannot change under one `now_ms` snapshot.
     let mut live_map: HashMap<LeaseOwnerId, bool> = HashMap::new();
     loop {
-      let (lock_li, next) = self
-        .catalog
-        .list_advisory_lock_page_li(cursor.as_deref(), ADVISORY_SWEEP_PAGE, budget)
+      let (page_reclaimed, next) = self
+        .sweep_expired_holder_page_with_cache(
+          cursor.as_deref(),
+          ADVISORY_SWEEP_PAGE,
+          now_ms,
+          &mut live_map,
+          budget,
+        )
         .await?;
-      for (org_id, db_id, id, lock) in lock_li {
-        let live = match live_map.get(&lock.owner_id) {
-          Some(live) => *live,
-          None => {
-            let live = self.owner_live(&lock, now_ms, budget, false).await?;
-            live_map.insert(lock.owner_id, live);
-            live
-          }
-        };
-        if live {
-          continue;
-        }
-        if self
-          .catalog
-          .delete_advisory_lock_if_owner(org_id, db_id, id, lock.owner_id, budget)
-          .await?
-        {
-          reclaimed = reclaimed.saturating_add(1);
-        }
-      }
+      reclaimed = reclaimed.saturating_add(page_reclaimed);
       match next {
         Some(next) => cursor = Some(next),
         None => break,
       }
     }
     Ok(reclaimed)
+  }
+
+  /// Reclaims at most `page_limit` leases starting after `cursor` whose
+  /// recorded holder node is no longer live.
+  ///
+  /// Returns `(reclaimed, next_cursor)`. `next_cursor` is `None` once the scan
+  /// reaches the end of `SYS_ADVISORY_LOCK`.
+  pub async fn sweep_expired_holder_page(
+    &self,
+    cursor: Option<&[u8]>,
+    page_limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<(u32, Option<Vec<u8>>)> {
+    let now_ms = self.now_ms().await?;
+    let mut live_map: HashMap<LeaseOwnerId, bool> = HashMap::new();
+    self
+      .sweep_expired_holder_page_with_cache(
+        cursor,
+        page_limit.max(1),
+        now_ms,
+        &mut live_map,
+        budget,
+      )
+      .await
+  }
+
+  /// Sweeps one bounded page of advisory locks using a caller-owned liveness cache.
+  async fn sweep_expired_holder_page_with_cache(
+    &self,
+    cursor: Option<&[u8]>,
+    page_limit: u32,
+    now_ms: u64,
+    live_map: &mut HashMap<LeaseOwnerId, bool>,
+    budget: TimeoutBudget,
+  ) -> Result<(u32, Option<Vec<u8>>)> {
+    let mut reclaimed = 0_u32;
+    let (lock_li, next) = self
+      .catalog
+      .list_advisory_lock_page_li(cursor, page_limit, budget)
+      .await?;
+    for (org_id, db_id, id, lock) in lock_li {
+      let live = match live_map.get(&lock.owner_id) {
+        Some(live) => *live,
+        None => {
+          let live = self.owner_live(&lock, now_ms, budget, false).await?;
+          live_map.insert(lock.owner_id, live);
+          live
+        }
+      };
+      if live {
+        continue;
+      }
+      if self
+        .catalog
+        .delete_advisory_lock_if_owner(org_id, db_id, id, lock.owner_id, budget)
+        .await?
+      {
+        reclaimed = reclaimed.saturating_add(1);
+      }
+    }
+    Ok((reclaimed, next))
   }
 
   /// Whether the compute node behind `owner_id` holds a live heartbeat.

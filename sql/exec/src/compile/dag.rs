@@ -468,9 +468,6 @@ fn compile_dag_scan(
     .ok_or(Error::Invalid("pushed scan node is missing"))?;
   match scan {
     TiKvExec::TableScan { desc, .. } => {
-      if *desc {
-        return Err(Error::Unsupported("descending table scan has no DAG shape"));
-      }
       let PlanNode::Scan(scan_node) = node else {
         return Err(Error::Invalid(
           "pushed table scan does not match its plan node",
@@ -485,8 +482,12 @@ fn compile_dag_scan(
         && table.scope_id.is_none()
         && table.handle_kind() == HandleKind::IntHandle
       {
+        let mut dag = DagPlan::table_scan(table.phys_table_id, vec![synthetic_handle_column()]);
+        if *desc {
+          dag = dag.with_desc();
+        }
         return Ok((
-          DagPlan::table_scan(table.phys_table_id, vec![synthetic_handle_column()]),
+          dag,
           vec![SqlType::Int8],
           vec![ColumnHint::new(SqlType::Int8)],
           scan_node_col_cnt(node),
@@ -511,8 +512,12 @@ fn compile_dag_scan(
         column_info_li.push(column_info_of(table, *col, int_handle_col == Some(*col))?);
         row_ty.push(column_ty(table, *col)?);
       }
+      let mut dag = DagPlan::table_scan(table.phys_table_id, column_info_li);
+      if *desc {
+        dag = dag.with_desc();
+      }
       Ok((
-        DagPlan::table_scan(table.phys_table_id, column_info_li),
+        dag,
         row_ty,
         column_hint_li(table, &col_li)?,
         scan_node_col_cnt(node),

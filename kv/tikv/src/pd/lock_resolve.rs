@@ -1,6 +1,10 @@
 //! Keyspace-scoped GC lock scanning, resolution, and epoch-fenced completion proofs.
 
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{
+  cell::RefCell,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{Error as BaseError, TimeoutBudget};
 use anydb_grpc::sched::BACKGROUND_GROUP;
@@ -24,6 +28,44 @@ use crate::{
 };
 
 const INTERNAL_GC_SOURCE: LocalHipStr<'static> = LocalHipStr::borrowed("internal_gc");
+/// Region slices scanned before issuing a periodic lease check and progress write.
+const PROGRESS_CHECKPOINT_REGION_INTERVAL: usize = 64;
+/// Elapsed time before issuing a periodic lease check and progress write.
+const PROGRESS_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Tracks dirty lock-resolution progress between batched checkpoints.
+struct CheckpointState {
+  dirty: bool,
+  pending_region_cnt: usize,
+  last_at: Instant,
+}
+
+impl CheckpointState {
+  fn new() -> Self {
+    Self {
+      dirty: false,
+      pending_region_cnt: 0,
+      last_at: Instant::now(),
+    }
+  }
+
+  fn mark(&mut self, region_cnt: usize) {
+    self.dirty = true;
+    self.pending_region_cnt = self.pending_region_cnt.saturating_add(region_cnt);
+  }
+
+  fn should_flush(&self) -> bool {
+    self.dirty
+      && (self.pending_region_cnt >= PROGRESS_CHECKPOINT_REGION_INTERVAL
+        || self.last_at.elapsed() >= PROGRESS_CHECKPOINT_INTERVAL)
+  }
+
+  fn reset(&mut self) {
+    self.dirty = false;
+    self.pending_region_cnt = 0;
+    self.last_at = Instant::now();
+  }
+}
 
 #[derive(Debug, Clone, Default)]
 struct SliceReport {
@@ -151,7 +193,6 @@ impl GcCoordinator {
       req.store.save_proof(&proof).await?;
       return Ok(Some(proof));
     }
-    req.store.save_progress(&progress).await?;
 
     let slice_ctx = SliceCtx {
       backend: backend.clone(),
@@ -161,143 +202,181 @@ impl GcCoordinator {
       abort: req.abort.cloned(),
       status_cache: Rc::new(RefCell::new(TxnStatusCache::new())),
     };
-
-    while progress.confirmed_end != ConfirmedEnd::Complete {
-      check_cancel_and_budget(req.budget, req.abort)?;
-      verify_lease_live(req.guard, req.stamp, req.budget).await?;
-
-      let cursor = match &progress.confirmed_end {
-        ConfirmedEnd::Empty => progress.range_start.clone(),
-        ConfirmedEnd::Key(key) => key.clone(),
-        ConfirmedEnd::Complete => break,
-      };
-      if reached_range_end(&cursor, &progress.range_end) {
-        progress.confirmed_end = ConfirmedEnd::Complete;
-        req.store.save_progress(&progress).await?;
-        break;
+    let mut ckpt = CheckpointState::new();
+    if let Err(err) = scan_lock_loop(backend, &slice_ctx, &mut progress, &mut ckpt, &req).await {
+      if ckpt.dirty
+        && req.abort.is_none_or(|abort| !abort.is_aborted())
+        && req.budget.expired_kind(Instant::now()).is_none()
+      {
+        let _ = req.store.save_progress(&progress).await;
       }
-
-      let window = next_region_window(
-        backend,
-        &cursor,
-        &progress.range_end,
-        cfg.region_concurrency,
-        req.budget,
-      )
-      .await?;
-
-      if window.len() == 1 {
-        let (slice_start, slice_end) = &window[0];
-        let mut last_region_id = 0_u64;
-        let mut sub_cursor = slice_start.clone();
-        loop {
-          check_cancel_and_budget(req.budget, req.abort)?;
-          verify_lease_live(req.guard, req.stamp, req.budget).await?;
-          let resp = backend
-            .scan_lock(ScanLockReq {
-              start: sub_cursor.clone(),
-              end: slice_end.clone(),
-              max_version,
-              limit: cfg.scan_lock_limit,
-              max_byte: cfg.batch_byte_limit,
-              budget: req.budget,
-              now: Instant::now(),
-              request_source: Some(INTERNAL_GC_SOURCE),
-            })
-            .await?;
-          if resp.region_id != 0 && resp.region_id != last_region_id {
-            last_region_id = resp.region_id;
-            progress.metric.scanned_region_cnt =
-              progress.metric.scanned_region_cnt.saturating_add(1);
-          } else if resp.region_id == 0 {
-            progress.metric.scanned_region_cnt =
-              progress.metric.scanned_region_cnt.saturating_add(1);
-          }
-          progress.metric.rpc_round_cnt = progress.metric.rpc_round_cnt.saturating_add(1);
-          let lock_cnt: usize = resp.lock_li.iter().map(locked_key_entry_cnt).sum();
-          progress.metric.peak_batch_byte = progress.metric.peak_batch_byte.max(resp.byte_len);
-          progress.metric.peak_batch_lock_cnt = progress.metric.peak_batch_lock_cnt.max(lock_cnt);
-
-          let resolved = resolve_lock_page(&slice_ctx, resp.lock_li).await?;
-          progress.metric.resolved_lock_cnt =
-            progress.metric.resolved_lock_cnt.saturating_add(resolved);
-
-          if let Some(next) = resp.next_start {
-            sub_cursor = next.clone();
-            verify_lease_live(req.guard, req.stamp, req.budget).await?;
-            progress.confirmed_end = ConfirmedEnd::Key(next);
-            req.store.save_progress(&progress).await?;
-            continue;
-          }
-          let region_done_end = resp.region_end;
-          if reached_slice_end(&region_done_end, slice_end) {
-            verify_lease_live(req.guard, req.stamp, req.budget).await?;
-            progress.confirmed_end = next_confirmed_end(slice_end, &progress.range_end);
-            req.store.save_progress(&progress).await?;
-            break;
-          }
-          verify_lease_live(req.guard, req.stamp, req.budget).await?;
-          progress.confirmed_end = ConfirmedEnd::Key(region_done_end.clone());
-          req.store.save_progress(&progress).await?;
-          sub_cursor = region_done_end;
-        }
-      } else {
-        let mut handle_li = JoinGuard::<(usize, KvResult<SliceReport>)>::new();
-        let mut result_li: Vec<(usize, KvResult<SliceReport>)> = Vec::with_capacity(window.len());
-        for (idx, (slice_start, slice_end)) in window.iter().enumerate() {
-          let task_ctx = slice_ctx.clone();
-          let start = slice_start.clone();
-          let end = slice_end.clone();
-          match try_spawn_local_in(BACKGROUND_GROUP, async move {
-            (idx, run_slice(&task_ctx, start, end).await)
-          }) {
-            Ok(handle) => handle_li.push(handle),
-            Err(_) => result_li.push((
-              idx,
-              run_slice(&slice_ctx, slice_start.clone(), slice_end.clone()).await,
-            )),
-          }
-        }
-        while let Some(joined) = handle_li.join_next().await {
-          match joined {
-            Ok(item) => result_li.push(item),
-            Err(_) => {
-              return Err(KvError::RegionError(
-                "gc lock resolution slice task aborted",
-              ));
-            }
-          }
-        }
-        result_li.sort_unstable_by_key(|(idx, _)| *idx);
-
-        let mut window_peak_byte = 0_usize;
-        let mut window_peak_lock = 0_usize;
-        for (_, res) in &result_li {
-          if let Ok(report) = res {
-            window_peak_byte = window_peak_byte.saturating_add(report.metric.peak_batch_byte);
-            window_peak_lock = window_peak_lock.saturating_add(report.metric.peak_batch_lock_cnt);
-          }
-        }
-        progress.metric.peak_batch_byte = progress.metric.peak_batch_byte.max(window_peak_byte);
-        progress.metric.peak_batch_lock_cnt =
-          progress.metric.peak_batch_lock_cnt.max(window_peak_lock);
-
-        for (idx, res) in result_li {
-          let report = res?;
-          verify_lease_live(req.guard, req.stamp, req.budget).await?;
-          progress.metric.merge_sequential(report.metric);
-          let slice_end = &window[idx].1;
-          progress.confirmed_end = next_confirmed_end(slice_end, &progress.range_end);
-          req.store.save_progress(&progress).await?;
-        }
-      }
+      return Err(err);
     }
 
     verify_lease_live(req.guard, req.stamp, req.budget).await?;
+    if ckpt.dirty {
+      req.store.save_progress(&progress).await?;
+    }
     let proof = proof_from_progress(&progress);
     req.store.save_proof(&proof).await?;
     Ok(Some(proof))
   }
+}
+
+async fn scan_lock_loop<B: KvClient, G: GcLeaseGuard, S: GcLockStore>(
+  backend: &B,
+  slice_ctx: &SliceCtx<B>,
+  progress: &mut GcLockProgress,
+  ckpt: &mut CheckpointState,
+  req: &GcResolveReq<'_, G, S>,
+) -> KvResult<()> {
+  let cfg = slice_ctx.cfg;
+  while progress.confirmed_end != ConfirmedEnd::Complete {
+    check_cancel_and_budget(req.budget, req.abort)?;
+    let cursor = match &progress.confirmed_end {
+      ConfirmedEnd::Empty => progress.range_start.clone(),
+      ConfirmedEnd::Key(key) => key.clone(),
+      ConfirmedEnd::Complete => break,
+    };
+    if reached_range_end(&cursor, &progress.range_end) {
+      progress.confirmed_end = ConfirmedEnd::Complete;
+      ckpt.mark(0);
+      break;
+    }
+
+    let window = next_region_window(
+      backend,
+      &cursor,
+      &progress.range_end,
+      cfg.region_concurrency,
+      req.budget,
+    )
+    .await?;
+
+    if window.len() == 1 {
+      let (slice_start, slice_end) = &window[0];
+      let mut last_region_id = 0_u64;
+      let mut sub_cursor = slice_start.clone();
+      loop {
+        check_cancel_and_budget(req.budget, req.abort)?;
+        let resp = backend
+          .scan_lock(ScanLockReq {
+            start: sub_cursor.clone(),
+            end: slice_end.clone(),
+            max_version: slice_ctx.max_version,
+            limit: cfg.scan_lock_limit,
+            max_byte: cfg.batch_byte_limit,
+            budget: req.budget,
+            now: Instant::now(),
+            request_source: Some(INTERNAL_GC_SOURCE),
+          })
+          .await?;
+        let scanned_delta = if resp.region_id != 0 && resp.region_id != last_region_id {
+          last_region_id = resp.region_id;
+          1
+        } else if resp.region_id == 0 {
+          1
+        } else {
+          0
+        };
+        progress.metric.scanned_region_cnt = progress
+          .metric
+          .scanned_region_cnt
+          .saturating_add(scanned_delta);
+        progress.metric.rpc_round_cnt = progress.metric.rpc_round_cnt.saturating_add(1);
+        let lock_cnt: usize = resp.lock_li.iter().map(locked_key_entry_cnt).sum();
+        progress.metric.peak_batch_byte = progress.metric.peak_batch_byte.max(resp.byte_len);
+        progress.metric.peak_batch_lock_cnt = progress.metric.peak_batch_lock_cnt.max(lock_cnt);
+
+        let resolved = resolve_lock_page(slice_ctx, resp.lock_li).await?;
+        progress.metric.resolved_lock_cnt =
+          progress.metric.resolved_lock_cnt.saturating_add(resolved);
+
+        if let Some(next) = resp.next_start {
+          sub_cursor = next.clone();
+          progress.confirmed_end = ConfirmedEnd::Key(next);
+          ckpt.mark(scanned_delta);
+          flush_checkpoint_if_due(ckpt, progress, req).await?;
+          continue;
+        }
+        let region_done_end = resp.region_end;
+        if reached_slice_end(&region_done_end, slice_end) {
+          progress.confirmed_end = next_confirmed_end(slice_end, &progress.range_end);
+          ckpt.mark(scanned_delta);
+          flush_checkpoint_if_due(ckpt, progress, req).await?;
+          break;
+        }
+        progress.confirmed_end = ConfirmedEnd::Key(region_done_end.clone());
+        ckpt.mark(scanned_delta);
+        flush_checkpoint_if_due(ckpt, progress, req).await?;
+        sub_cursor = region_done_end;
+      }
+    } else {
+      let mut handle_li = JoinGuard::<(usize, KvResult<SliceReport>)>::new();
+      let mut result_li: Vec<(usize, KvResult<SliceReport>)> = Vec::with_capacity(window.len());
+      for (idx, (slice_start, slice_end)) in window.iter().enumerate() {
+        let task_ctx = slice_ctx.clone();
+        let start = slice_start.clone();
+        let end = slice_end.clone();
+        match try_spawn_local_in(BACKGROUND_GROUP, async move {
+          (idx, run_slice(&task_ctx, start, end).await)
+        }) {
+          Ok(handle) => handle_li.push(handle),
+          Err(_) => result_li.push((
+            idx,
+            run_slice(slice_ctx, slice_start.clone(), slice_end.clone()).await,
+          )),
+        }
+      }
+      while let Some(joined) = handle_li.join_next().await {
+        match joined {
+          Ok(item) => result_li.push(item),
+          Err(_) => {
+            return Err(KvError::RegionError(
+              "gc lock resolution slice task aborted",
+            ));
+          }
+        }
+      }
+      result_li.sort_unstable_by_key(|(idx, _)| *idx);
+
+      let mut window_peak_byte = 0_usize;
+      let mut window_peak_lock = 0_usize;
+      for (_, res) in &result_li {
+        if let Ok(report) = res {
+          window_peak_byte = window_peak_byte.saturating_add(report.metric.peak_batch_byte);
+          window_peak_lock = window_peak_lock.saturating_add(report.metric.peak_batch_lock_cnt);
+        }
+      }
+      progress.metric.peak_batch_byte = progress.metric.peak_batch_byte.max(window_peak_byte);
+      progress.metric.peak_batch_lock_cnt =
+        progress.metric.peak_batch_lock_cnt.max(window_peak_lock);
+
+      for (idx, res) in result_li {
+        let report = res?;
+        progress.metric.merge_sequential(report.metric);
+        let slice_end = &window[idx].1;
+        progress.confirmed_end = next_confirmed_end(slice_end, &progress.range_end);
+        ckpt.mark(report.metric.scanned_region_cnt.max(1));
+      }
+      flush_checkpoint_if_due(ckpt, progress, req).await?;
+    }
+  }
+  Ok(())
+}
+
+async fn flush_checkpoint_if_due<G: GcLeaseGuard, S: GcLockStore>(
+  ckpt: &mut CheckpointState,
+  progress: &GcLockProgress,
+  req: &GcResolveReq<'_, G, S>,
+) -> KvResult<()> {
+  if !ckpt.should_flush() {
+    return Ok(());
+  }
+  verify_lease_live(req.guard, req.stamp, req.budget).await?;
+  req.store.save_progress(progress).await?;
+  ckpt.reset();
+  Ok(())
 }
 
 async fn init_or_resume_progress<G: GcLeaseGuard, S: GcLockStore>(
