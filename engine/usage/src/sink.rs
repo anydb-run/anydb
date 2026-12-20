@@ -12,7 +12,7 @@
 //! a retry reuses the same token and defers newly ingested deltas to the next
 //! token, so a partially committed keyspace is never double-counted.
 
-use core::{cell::Cell, result::Result as CoreResult, time::Duration};
+use core::{cell::Cell, hint::spin_loop, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
@@ -45,6 +45,8 @@ use flush::InFlightBatch;
 pub const DEFAULT_FLUSH_DRAIN_LIMIT: usize = 4_096;
 /// A failed target must not wait a full reporting window under load.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Bounded retries for single-probe MPSC `try_send` CAS contention when the ring is not full.
+const RECORD_SLICE_RETRY_CNT: usize = 64;
 
 /// One message on the worker-to-Infra ring.
 pub(crate) enum UsageMsg {
@@ -208,21 +210,21 @@ impl UsageSinkSpi for UsageSink {
     if slice.is_zero() || slice.engine().is_none() {
       return true;
     }
-    match self.tx.try_send(UsageMsg::Slice(slice)) {
-      Ok(()) => true,
-      Err(TrySendErr::Full(_)) => {
-        self
-          .dropped_cnt
-          .set(self.dropped_cnt.get().saturating_add(1));
-        false
-      }
-      Err(TrySendErr::Closed(_)) => {
-        self
-          .dropped_cnt
-          .set(self.dropped_cnt.get().saturating_add(1));
-        false
+    let mut msg = UsageMsg::Slice(slice);
+    for _ in 0..RECORD_SLICE_RETRY_CNT {
+      match self.tx.try_send(msg) {
+        Ok(()) => return true,
+        Err(TrySendErr::Full(returned)) if !self.tx.is_full() => {
+          msg = returned;
+          spin_loop();
+        }
+        Err(TrySendErr::Full(_) | TrySendErr::Closed(_)) => break,
       }
     }
+    self
+      .dropped_cnt
+      .set(self.dropped_cnt.get().saturating_add(1));
+    false
   }
 
   async fn flush(&self) -> CoreResult<(), BaseError> {
