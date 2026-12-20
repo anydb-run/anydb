@@ -157,7 +157,7 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     let mut column = column;
     if volatile {
-      column.default_val = None;
+      column.missing_val = None;
     }
     let mut next = current.clone();
     let mut state_li = Vec::new();

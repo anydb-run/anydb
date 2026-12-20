@@ -439,7 +439,7 @@ impl TableStore {
         .binary_search_by_key(&id, |(other_id, _)| *other_id)
         .ok()
         .map(|index| value_buf[index].1.clone())
-        .or_else(|| column.default_val.clone())
+        .or_else(|| column.missing_val.clone())
         .unwrap_or(OwnedDatum::Null);
       field_li.push((column.col_id, value));
     }

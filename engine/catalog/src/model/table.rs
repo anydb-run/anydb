@@ -262,8 +262,12 @@ pub struct ColumnMeta {
   pub typmod: i32,
   /// Whether the column rejects `NULL`.
   pub not_null: bool,
-  /// Default value used to backfill rows written before the column existed.
+  /// Mutable default expression for `INSERT`/`UPDATE DEFAULT`, or the
+  /// expression source of a generated column.
   pub default_val: Option<OwnedDatum>,
+  /// Immutable value typed to `pg_type` used to fill rows written before the
+  /// column was added; untouched by later `SET/DROP DEFAULT`.
+  pub missing_val: Option<OwnedDatum>,
   /// Generated-column kind.
   pub attgenerated: GeneratedKind,
   /// Dropped columns keep their slot but are never read.
@@ -286,6 +290,7 @@ impl ColumnMeta {
       typmod: -1,
       not_null: false,
       default_val: None,
+      missing_val: None,
       attgenerated: GeneratedKind::None,
       dropped: false,
       enum_type_oid: None,

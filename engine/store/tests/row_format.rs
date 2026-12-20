@@ -56,7 +56,7 @@ fn row_a() -> Vec<(ColId, OwnedDatum)> {
 fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
   let mut meta = table_meta(None);
   let mut big = ColumnMeta::new(ColId::new(300), "big", SqlType::Int4);
-  big.default_val = Some(OwnedDatum::Int4(7));
+  big.missing_val = Some(OwnedDatum::Int4(7));
   meta.column_li.push(big);
   let raw = encode_row(&[
     (ColId::new(1), OwnedDatum::Int8(9)),
@@ -369,7 +369,7 @@ fn numeric_typmod_restores_declared_scale() -> TestResult {
   let mut meta = table_meta(None);
   let mut column = ColumnMeta::new(ColId::new(1), "qty", SqlType::Numeric);
   column.typmod = ((15 << 16) | 2) + 4;
-  column.default_val = Some(OwnedDatum::Numeric("5".parse()?));
+  column.missing_val = Some(OwnedDatum::Numeric("5".parse()?));
   meta.column_li = vec![column];
 
   for (stored, expected) in [

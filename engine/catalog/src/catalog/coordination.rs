@@ -115,7 +115,7 @@ impl LeaseState for NodeLease {
     }
     Some(Self {
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      applied_control_ts: template.applied_control_ts,
+      applied_control_ts: self.applied_control_ts.max(template.applied_control_ts),
       oldest_active_start_ts: template.oldest_active_start_ts,
       ..*self
     })

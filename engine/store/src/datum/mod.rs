@@ -3,7 +3,7 @@
 //! Encoding writes the TiKV compact value form for every non-null column and
 //! a CRC32 trailer, then decoding verifies that trailer before presenting the
 //! projected columns. A column absent from the row is filled from
-//! [`ColumnMeta::default_val`](anydb_catalog::ColumnMeta::default_val), which
+//! [`ColumnMeta::missing_val`](anydb_catalog::ColumnMeta::missing_val), which
 //! is what makes `ADD COLUMN DEFAULT <const>` a zero-rewrite operation.
 //!
 //! Temporal and decimal columns use the native TiKV Row v2 payloads: signed
@@ -309,10 +309,10 @@ pub fn encode_canonical_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>>
   encode_row_into(value_li, None)
 }
 
-/// Materializes a column default, or `NULL` when none is configured.
+/// Materializes a column missing-row fill value, or `NULL` when none is set.
 pub fn default_value(column: &ColumnMeta) -> Result<OwnedDatum> {
-  match &column.default_val {
-    Some(default) => Ok(default.clone()),
+  match &column.missing_val {
+    Some(missing) => Ok(missing.clone()),
     None => Ok(OwnedDatum::Null),
   }
 }

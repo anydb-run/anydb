@@ -508,6 +508,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
         typmod: -1,
         not_null: true,
         default_val: Some(OwnedDatum::Int4(5)),
+        missing_val: Some(OwnedDatum::Int4(5)),
         attgenerated: GeneratedKind::Stored,
         dropped: false,
         enum_type_oid: None,

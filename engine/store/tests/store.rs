@@ -23,7 +23,7 @@ fn batch_get_layers_overlay_and_catalog_defaults() -> TestResult {
     let cluster = MockCluster::new();
     let mut meta = table_meta(None);
     let mut extra = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
-    extra.default_val = Some(OwnedDatum::Int4(7));
+    extra.missing_val = Some(OwnedDatum::Int4(7));
     meta.column_li.push(extra);
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -178,7 +178,7 @@ fn row_default_is_not_written_at_insert_time() -> TestResult {
     let cluster = MockCluster::new();
     let mut meta = table_meta(None);
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
-    column.default_val = Some(OwnedDatum::Int4(42));
+    column.missing_val = Some(OwnedDatum::Int4(42));
     meta.column_li.push(column);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -204,7 +204,7 @@ fn row_default_is_not_written_at_insert_time() -> TestResult {
     assert_eq!(
       meta
         .column(ColId::new(3))
-        .and_then(|col| col.default_val.clone()),
+        .and_then(|col| col.missing_val.clone()),
       Some(OwnedDatum::Int4(42))
     );
     txn.rollback().await?;

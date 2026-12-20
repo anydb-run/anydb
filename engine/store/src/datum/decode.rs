@@ -209,7 +209,7 @@ impl<'a> PreparedRow<'a> {
     Ok(projection.iter().copied().zip(value_li).collect())
   }
 
-  /// Decodes a single column from the parsed row, falling back to NULL or catalog default.
+  /// Decodes a single column from the parsed row, falling back to NULL or `missing_val`.
   #[inline]
   pub fn decode_col(&self, col_id: ColId) -> Result<OwnedDatum> {
     let id = i64::from(col_id.get());

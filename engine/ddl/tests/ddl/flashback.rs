@@ -196,7 +196,7 @@ fn shared_flashback_rejects_a_table_altered_after_the_target() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let target_ts = cluster.tso_one();
     let mut column = ColumnMeta::new(ColId::new(3), "extra", SqlType::Int4);
-    column.default_val = Some(OwnedDatum::Int4(7));
+    column.missing_val = Some(OwnedDatum::Int4(7));
     let report = executor
       .add_column(&meta, column, false, ColId::new(1), call(&abort))
       .await?;

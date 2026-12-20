@@ -249,7 +249,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
-    column.default_val = Some(OwnedDatum::Int4(42));
+    column.missing_val = Some(OwnedDatum::Int4(42));
     let report = executor
       .add_column(&meta, column, false, ColId::new(1), call(&abort))
       .await?;
@@ -295,7 +295,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     }
     txn.commit().await?;
     let mut seed = ColumnMeta::new(ColId::new(3), "seed", SqlType::Int4);
-    seed.default_val = Some(OwnedDatum::Int4(0));
+    seed.missing_val = Some(OwnedDatum::Int4(0));
     executor
       .create_table(&volatile_meta, TimeoutBudget::empty())
       .await?;
@@ -311,7 +311,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
       ]
     );
     let job = report.backfill.clone().ok_or("missing backfill job")?;
-    assert!(job.column.default_val.is_none());
+    assert!(job.column.missing_val.is_none());
     let scanned = executor
       .run_backfill(&job, 2, call(&abort), |index| {
         OwnedDatum::Int4(100 + index as i32)
@@ -494,7 +494,7 @@ fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
-    column.default_val = Some(OwnedDatum::Int4(7));
+    column.missing_val = Some(OwnedDatum::Int4(7));
     let report = executor
       .add_column(&meta, column, false, ColId::new(1), call(&abort))
       .await?;

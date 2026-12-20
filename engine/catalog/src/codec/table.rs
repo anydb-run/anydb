@@ -443,6 +443,13 @@ fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {
     }
     None => w.u8(0),
   }
+  match &column.missing_val {
+    Some(value) => {
+      w.u8(1);
+      encode_datum(w, value)?;
+    }
+    None => w.u8(0),
+  }
   w.u8(column.attgenerated as u8);
   w.u8(u8::from(column.dropped));
   w.u8(column.state.as_u8());
@@ -465,6 +472,11 @@ fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
     1 => Some(decode_datum(r)?),
     _ => return Err(Error::CorruptValue),
   };
+  let missing_val = match r.u8()? {
+    0 => None,
+    1 => Some(decode_datum(r)?),
+    _ => return Err(Error::CorruptValue),
+  };
   let attgenerated = GeneratedKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
   let dropped = read_bool(r)?;
   let state = SchemaState::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
@@ -476,6 +488,7 @@ fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
     typmod,
     not_null,
     default_val,
+    missing_val,
     attgenerated,
     dropped,
     enum_type_oid: None,

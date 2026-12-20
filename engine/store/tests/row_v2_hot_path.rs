@@ -271,7 +271,7 @@ fn temporal_whole_frame_crc32_round_trips() -> TestResult {
 fn unsorted_projection_and_defaults_match_per_column_decode() -> TestResult {
   let mut meta = table_meta();
   let mut extra = ColumnMeta::new(ColId::new(4), "qty", SqlType::Int4);
-  extra.default_val = Some(OwnedDatum::Int4(7));
+  extra.missing_val = Some(OwnedDatum::Int4(7));
   meta.column_li.push(extra);
   let raw = encode_row(&row_a())?;
 

@@ -15,9 +15,9 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn table_meta() -> TableMeta {
   let mut first = ColumnMeta::new(ColId::new(1), "id", SqlType::Int8);
-  first.default_val = Some(OwnedDatum::Int8(77));
+  first.missing_val = Some(OwnedDatum::Int8(77));
   let mut third = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
-  third.default_val = Some(OwnedDatum::Int4(42));
+  third.missing_val = Some(OwnedDatum::Int4(42));
   TableMeta {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),

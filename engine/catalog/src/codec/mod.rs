@@ -52,7 +52,7 @@ const TAG_ENUM_OID_EXT: u16 = 4;
 const TAG_PARTITION_EXT: u16 = 5;
 
 /// Minimum wire width of one encoded column descriptor.
-const COLUMN_MIN_WIRE: usize = 20;
+const COLUMN_MIN_WIRE: usize = 21;
 /// Minimum wire width of one encoded constraint descriptor.
 const CONSTRAINT_MIN_WIRE: usize = 8;
 /// Minimum wire width of one encoded foreign-key descriptor.
