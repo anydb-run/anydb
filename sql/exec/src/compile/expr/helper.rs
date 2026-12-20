@@ -56,6 +56,7 @@ fn finish_pk_lookup_join<B: KvClient>(
   outer: PhysExec<B>,
   inner: PhysExec<B>,
   mut cfg: PkLookupJoinCfg,
+  join_kind: JoinKind,
 ) -> Result<PhysExec<B>> {
   let PhysExec::<B>::Scan(scan_box) = inner else {
     return Err(Error::Invalid("pk lookup inner is not a scan"));
@@ -70,7 +71,7 @@ fn finish_pk_lookup_join<B: KvClient>(
   cfg.projection = projection;
   cfg.inner_scan_residual = inner_scan_residual;
   Ok(PhysExec::<B>::PkLookupJoin(Box::new(
-    PkLookupJoinExec::new(Box::new(outer), store, txn, cfg),
+    PkLookupJoinExec::new(Box::new(outer), store, txn, cfg).with_join_kind(join_kind),
   )))
 }
 
@@ -81,8 +82,8 @@ struct PkLookupBuildReq<'a, B: KvClient = TiKvClient> {
   inner_only_li: &'a [ExprId],
   join_conjunct_li: &'a [ExprId],
   swap_output: bool,
-  /// Whether unmatched outer rows are preserved with NULL inner columns.
-  left_join: bool,
+  /// Join mode (`Inner`, `Left`, `Semi`, or `Anti`).
+  join_kind: JoinKind,
   out_ty: Vec<SqlType>,
 }
 

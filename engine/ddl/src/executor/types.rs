@@ -13,7 +13,7 @@ use anydb_store::{decode_row, index_scope_range};
 use hio_sync::{AbortSource, AbortToken};
 
 use super::DdlExecutor;
-use crate::error::{Error, Result};
+use crate::{error::{Error, Result}, job::AddColumnMode};
 
 /// Maximum keys loaded per snapshot page during chunked flashback.
 pub(crate) const FLASHBACK_SCAN_PAGE: u32 = 1_024;
@@ -122,6 +122,21 @@ pub struct DdlOutcome {
   pub reset_byte_li: Vec<ResetTableByte>,
 }
 
+/// Inputs of one durable job-backed `ADD COLUMN` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddColumnJobReq {
+  /// Explicit job identifier when resuming or replaying a previously created
+  /// task. `None` always creates a brand-new task and rejects any unfinished
+  /// add-column job on the same table.
+  pub task_id: Option<u64>,
+  /// Full bound column definition.
+  pub column: ColumnMeta,
+  /// Execution strategy captured in the durable job specification.
+  pub mode: AddColumnMode,
+  /// Primary-key column used to open the table store.
+  pub handle_col: ColId,
+}
+
 /// Report of one `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AddColumnReport {
@@ -129,7 +144,10 @@ pub struct AddColumnReport {
   pub meta: TableMeta,
   /// Commit timestamp of the catalog write.
   pub commit_ts: u64,
-  /// Backfill job for a volatile default, absent for a constant default.
+  /// Durable job identifier owning this column transition.
+  pub job_id: Option<u64>,
+  /// Backfill job for a volatile default, generated column, or pre-publish
+  /// `NOT NULL` barrier scan; absent for a published metadata-only column.
   pub backfill: Option<BackfillJob>,
   /// Lifecycle states the column passed through, ending at `Public`.
   pub state_li: Vec<SchemaState>,
@@ -181,12 +199,20 @@ pub struct DropIndexReport {
 /// Batched rewrite of rows whose new column needs a per-row value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackfillJob {
+  /// Durable `SYS_DDL_JOB` identifier owning this backfill, when job-backed.
+  pub job_id: Option<u64>,
+  /// Persisted execution mode read strictly from the durable job.
+  pub mode: AddColumnMode,
   /// Descriptor that already contains the new column.
   pub table: TableMeta,
   /// New column, without a constant default.
   pub column: ColumnMeta,
   /// Primary-key column used to open the table store.
   pub handle_col: ColId,
+  /// Last committed scan cursor; empty starts at the beginning of the span.
+  pub cursor: Vec<u8>,
+  /// Rows processed before `cursor`.
+  pub applied_n: u64,
 }
 
 /// Outcome of one flashback.

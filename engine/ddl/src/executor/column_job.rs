@@ -1,0 +1,415 @@
+//! Online column lifecycle: `DROP COLUMN` and durable `ADD COLUMN` job
+//! lookup/abort/batch-publish helpers.
+
+use std::time::Instant;
+
+use anydb_autoid::AutoIdKey;
+use anydb_base::{ColId, TimeoutBudget};
+use anydb_catalog::{SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key};
+use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
+use anydb_kv_proto::kvrpcpb::Assertion;
+use hio_sync::AbortToken;
+
+use super::{
+  DdlCall, DdlExecutor, DropColumnReport, column::expr_references_column, validate_column_li,
+  validate_same_identity, validate_table,
+};
+use crate::{
+  error::{Error, Result},
+  job::{DdlJob, DdlJobState, DdlKind, TableLease, active_key, add_col_ptr_key},
+};
+
+impl<B: KvClient> DdlExecutor<B> {
+  /// Returns the active durable `ADD COLUMN` job for `meta`, if any, via a
+  /// single O(1) point lookup (zero scans).
+  pub async fn active_add_column_job(
+    &self,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DdlJob>> {
+    let ts = self.backend.tso().await?;
+    let ptr_key = add_col_ptr_key(meta.org_id.get(), meta.db_id.get(), meta.table_id.get());
+    let ptr_raw = self
+      .backend
+      .get(GetReq {
+        key_li: vec![ptr_key],
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    let Some(bytes) = ptr_raw else {
+      return Ok(None);
+    };
+    let job_bytes: [u8; 8] = bytes
+      .try_into()
+      .map_err(|_| Error::InvalidJob("corrupt add-column job pointer"))?;
+    let job_id = u64::from_be_bytes(job_bytes);
+    let shard = self.queue.shard_of(meta.org_id.get());
+    let key = active_key(shard, job_id, meta.org_id.get());
+    let job_raw = self
+      .backend
+      .get(GetReq {
+        key_li: vec![key],
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    match job_raw {
+      Some(raw) => {
+        let job = DdlJob::decode(&raw)?;
+        Ok(is_table_add_job(&job, meta).then_some(job))
+      }
+      None => Ok(None),
+    }
+  }
+
+  /// Explicitly aborts an unfinished `ADD COLUMN` job, removing its
+  /// unpublished column slot and archiving the job as `Failed`.
+  pub async fn abort_add_column_job(
+    &self,
+    meta: &TableMeta,
+    job_id: u64,
+    call: DdlCall<'_>,
+  ) -> Result<TableMeta> {
+    let DdlCall { budget, abort } = call;
+    let lease = self
+      .queue
+      .try_table_lease(
+        meta.org_id.get(),
+        meta.db_id.get(),
+        meta.table_id.get(),
+        budget,
+      )
+      .await?
+      .ok_or(Error::LeaseLost)?;
+    let outcome = async {
+      let start_ts = self.backend.tso().await?;
+      let (mut current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+      validate_same_identity(&current, meta)?;
+      let shard = self.queue.shard_of(meta.org_id.get());
+      let Some(mut job) = self.find_active_add_job(shard, meta, job_id, budget).await? else {
+        let archived = self.find_archived_add_job(shard, meta, job_id, budget).await?;
+        return match archived.map(|item| item.state) {
+          Some(DdlJobState::Failed) => Ok(current),
+          Some(DdlJobState::Done) => Err(Error::InvalidJob("add column job already completed")),
+          _ => Err(Error::InvalidJob("add column job not found")),
+        };
+      };
+      let spec = job.add_column_spec()?;
+      if let Some(pos) = current.column_li.iter().position(|col| {
+        !col.dropped && col.col_id == spec.column.col_id && col.state != SchemaState::Public
+      }) {
+        current.column_li.remove(pos);
+        self
+          .write_table_cas_fenced(&mut current, &lease, budget, abort)
+          .await?;
+      }
+      job.state = DdlJobState::Failed;
+      self.queue.archive(&job, &lease, budget).await?;
+      Ok(current)
+    }
+    .await;
+    self.finish_column_call(outcome, &lease).await
+  }
+
+  /// Atomically publishes a staged `ALTER TABLE` descriptor (together with its
+  /// dialect extensions) in one lease-fenced `table_version`-checked CAS and
+  /// archives every staged `AddColumn` job belonging to this statement.
+  pub async fn publish_alter_table_batch(
+    &self,
+    meta: &TableMeta,
+    ext_li: &TableExtList,
+    staged_job_id_li: &[u64],
+    call: DdlCall<'_>,
+  ) -> Result<TableMeta> {
+    let DdlCall { budget, abort } = call;
+    validate_table(meta)?;
+    let lease = self
+      .queue
+      .try_table_lease(
+        meta.org_id.get(),
+        meta.db_id.get(),
+        meta.table_id.get(),
+        budget,
+      )
+      .await?
+      .ok_or(Error::LeaseLost)?;
+    let outcome = async {
+      let start_ts = self.backend.tso().await?;
+      let (current, _stored_ext) = self.read_current(meta, start_ts, budget).await?;
+      validate_same_identity(&current, meta)?;
+      if current.table_version != meta.table_version {
+        return Err(Error::InvalidTable(
+          "concurrent ddl changed the table descriptor",
+        ));
+      }
+      let shard = self.queue.shard_of(meta.org_id.get());
+      let mut jobs = Vec::with_capacity(staged_job_id_li.len());
+      for &job_id in staged_job_id_li {
+        let Some(job) = self.find_active_add_job(shard, meta, job_id, budget).await? else {
+          return Err(Error::InvalidJob(
+            "staged add column job disappeared before publish",
+          ));
+        };
+        let spec = job.add_column_spec()?;
+        let Some(col) = meta.column(spec.column.col_id) else {
+          return Err(Error::InvalidJob(
+            "staged add column missing from final descriptor",
+          ));
+        };
+        if col.name != spec.column.name
+          || col.pg_type != spec.column.pg_type
+          || col.elem_type != spec.column.elem_type
+          || col.typmod != spec.column.typmod
+        {
+          return Err(Error::InvalidJob(
+            "staged add column definition changed before publish",
+          ));
+        }
+        jobs.push(job);
+      }
+      let mut next = meta.clone();
+      next.table_version = current.table_version.saturating_add(1);
+      validate_column_li(&next)?;
+      let (mut fence, mut mutation_li) = self
+        .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
+        .await?;
+      let obj = obj_key(
+        next.org_id.get(),
+        next.db_id.get(),
+        next.schema_id.get(),
+        next.table_id.get(),
+      );
+      mutation_li.push(
+        MutationEntry::put(
+          &obj,
+          &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), ext_li)?,
+        )
+        .with_assertion(Assertion::Exist),
+      );
+      mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
+      let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+      fence.epoch = commit_ts;
+      self.wait_schema_convergence(fence, budget, abort).await?;
+      for mut job in jobs {
+        job.state = DdlJobState::Done;
+        self.queue.archive(&job, &lease, budget).await?;
+      }
+      Ok(next)
+    }
+    .await;
+    self.finish_column_call(outcome, &lease).await
+  }
+
+  /// Drops a column through the reverse online states.
+  pub async fn drop_column(
+    &self,
+    meta: &TableMeta,
+    col_id: ColId,
+    call: DdlCall<'_>,
+  ) -> Result<DropColumnReport> {
+    let DdlCall { budget, abort } = call;
+    let lease = self
+      .queue
+      .try_table_lease(
+        meta.org_id.get(),
+        meta.db_id.get(),
+        meta.table_id.get(),
+        budget,
+      )
+      .await?
+      .ok_or(Error::LeaseLost)?;
+    let outcome = self
+      .drop_column_leased(meta, col_id, budget, abort, &lease)
+      .await;
+    self.finish_column_call(outcome, &lease).await
+  }
+
+  /// Finds one active `ADD COLUMN` job by table and identifier (O(1) point read).
+  pub(super) async fn find_active_add_job(
+    &self,
+    shard: u16,
+    meta: &TableMeta,
+    job_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DdlJob>> {
+    let ts = self.backend.tso().await?;
+    let key = active_key(shard, job_id, meta.org_id.get());
+    let raw = self
+      .backend
+      .get(GetReq {
+        key_li: vec![key],
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    match raw {
+      Some(bytes) => {
+        let job = DdlJob::decode(&bytes)?;
+        Ok((job.job_id == job_id && is_table_add_job(&job, meta)).then_some(job))
+      }
+      None => Ok(None),
+    }
+  }
+
+  /// Finds an active `ADD COLUMN` job operating on `col_id` (O(1) point read).
+  pub(super) async fn find_active_add_job_for_col(
+    &self,
+    _shard: u16,
+    meta: &TableMeta,
+    col_id: ColId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DdlJob>> {
+    let Some(job) = self.active_add_column_job(meta, budget).await? else {
+      return Ok(None);
+    };
+    if let Ok(spec) = job.add_column_spec()
+      && spec.column.col_id == col_id
+    {
+      return Ok(Some(job));
+    }
+    Ok(None)
+  }
+
+  /// Finds an archived `ADD COLUMN` job by table and identifier.
+  pub(super) async fn find_archived_add_job(
+    &self,
+    shard: u16,
+    meta: &TableMeta,
+    job_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DdlJob>> {
+    let history = self.queue.history(shard, budget).await?;
+    Ok(history
+      .into_iter()
+      .find(|job| job.job_id == job_id && is_table_add_job(job, meta)))
+  }
+
+  /// Runs the drop-column chain while the table lock is held.
+  async fn drop_column_leased(
+    &self,
+    meta: &TableMeta,
+    col_id: ColId,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    lease: &TableLease<'_, B>,
+  ) -> Result<DropColumnReport> {
+    let start_ts = self.backend.tso().await?;
+    let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+    validate_same_identity(&current, meta)?;
+    let Some(column) = current.column(col_id).cloned() else {
+      return Err(Error::InvalidTable("column is not part of the descriptor"));
+    };
+    if column.dropped {
+      return Ok(DropColumnReport {
+        meta: current,
+        commit_ts: 0,
+        state_li: Vec::new(),
+      });
+    }
+    if column.state == SchemaState::Public && current.table_version != meta.table_version {
+      return Err(Error::InvalidTable(
+        "concurrent ddl changed the table descriptor",
+      ));
+    }
+    if current
+      .index_li
+      .iter()
+      .any(|index| index.key_col_li.contains(&col_id) || index.include_col_li.contains(&col_id))
+    {
+      return Err(Error::InvalidTable(
+        "column is still referenced by a secondary index",
+      ));
+    }
+    for index in &current.index_li {
+      for raw in [index.expr_raw.as_deref(), index.pred_raw.as_deref()]
+        .into_iter()
+        .flatten()
+      {
+        if expr_references_column(&current, raw, col_id)? {
+          return Err(Error::InvalidTable(
+            "column is still referenced by a secondary index",
+          ));
+        }
+      }
+    }
+    let mut next = current;
+    let mut state_li = Vec::new();
+    let mut state = column.state;
+    let mut commit_ts = start_ts;
+    if state == SchemaState::Absent {
+      super::column::set_column_state(&mut next, col_id, SchemaState::DeleteOnly)?;
+      commit_ts = self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
+        .await?;
+      state_li.push(SchemaState::DeleteOnly);
+      state = SchemaState::DeleteOnly;
+    }
+    while state != SchemaState::Absent {
+      let stage = match state {
+        SchemaState::Public | SchemaState::WriteReorg => SchemaState::WriteOnly,
+        SchemaState::WriteOnly => SchemaState::DeleteOnly,
+        SchemaState::DeleteOnly | SchemaState::Absent => SchemaState::Absent,
+      };
+      if let Some(found) = next.column_li.iter_mut().find(|item| item.col_id == col_id) {
+        found.state = stage;
+        if stage == SchemaState::Absent {
+          found.dropped = true;
+        }
+      }
+      if stage == SchemaState::Absent && next.identity_col == Some(col_id) {
+        next.identity_col = None;
+      }
+      commit_ts = self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
+        .await?;
+      state_li.push(stage);
+      state = stage;
+    }
+    let key = AutoIdKey::column(
+      next.org_id.get(),
+      next.db_id.get(),
+      next.table_id.get(),
+      col_id.get(),
+    );
+    self.alloc.invalidate(key);
+    if let Err(err) = self.alloc.remove(key, budget).await {
+      log::warn!(
+        "auto-id watermark of dropped column {} stayed: {err}",
+        col_id.get()
+      );
+    }
+    Ok(DropColumnReport {
+      meta: next,
+      commit_ts,
+      state_li,
+    })
+  }
+}
+
+/// Whether `job` is an active `ADD COLUMN` job belonging to `meta`.
+pub(super) fn is_table_add_job(job: &DdlJob, meta: &TableMeta) -> bool {
+  job.kind == DdlKind::AddColumn
+    && job.org_id == meta.org_id.get()
+    && job.db_id == meta.db_id.get()
+    && job.schema_id == meta.schema_id.get()
+    && job.table_id == meta.table_id.get()
+}

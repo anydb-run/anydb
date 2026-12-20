@@ -18,10 +18,10 @@ mod matview;
 
 pub use error::{BackfillDiag, Error, Result};
 pub use executor::{
-  AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor, DropColumnReport,
-  DropIndexReport, FlashbackOutcome, FlashbackTarget, GinBackfillHost, GinPage, GinRow,
-  HnswBuildCall, HnswBuildTarget, IndexBuildReq, NoGinHost, RECOVERY_MAX_JOBS, ResetTableByte,
-  SafePointReq, SchemaEpoch, handle_col, load_table,
+  AddColumnJobReq, AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor,
+  DropColumnReport, DropIndexReport, FlashbackOutcome, FlashbackTarget, GinBackfillHost, GinPage,
+  GinRow, HnswBuildCall, HnswBuildTarget, IndexBuildReq, NoGinHost, RECOVERY_MAX_JOBS,
+  ResetTableByte, SafePointReq, SchemaEpoch, handle_col, load_table,
 };
 pub use gc::{
   GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcPrefix, GcQueue, GcRange, GcRoute, GcRun, GcTarget,
@@ -29,9 +29,9 @@ pub use gc::{
   valkey_gen_range, valkey_version_range,
 };
 pub use job::{
-  ActiveJobPage, DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlJob, DdlJobState, DdlKind,
-  DdlQueue, JobCheckpoint, JobFence, MAX_DDL_SHARD_CNT, ShardLease, TableLease, shard_of,
-  table_lock_key,
+  ActiveJobPage, AddColumnJobSpec, AddColumnMode, DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT,
+  DdlJob, DdlJobState, DdlKind, DdlQueue, JobCheckpoint, JobFence, MAX_DDL_SHARD_CNT, ShardLease,
+  TableLease, shard_of, table_lock_key,
 };
 pub use matview::{
   ConcurrentRefreshOutcome, DiffOutcome, DiffReq, FullRefreshOutcome, MATVIEW_COMMIT_BATCH,

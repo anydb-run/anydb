@@ -32,7 +32,7 @@ pub use catalog::{
   CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, DEFAULT_CACHE_CAP, RawPair,
   RenameDatabaseReq, scan_range_page, scan_range_page_req,
 };
-pub use codec::{decode_index, encode_index};
+pub use codec::{decode_column, decode_index, encode_column, encode_index};
 pub use epoch::{SchemaPublish, SchemaPublishReq, SchemaVerState, schema_publish_li};
 pub use error::{Error, Result};
 pub use fence::{SchemaFence, check_schema_fence};

@@ -472,7 +472,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
   Ok((header, meta, ext_li))
 }
 
-fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {
+pub fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {
   w.u32(column.col_id.get());
   w.text(column.name.as_str())?;
   w.u32(column.pg_type.type_id());
@@ -505,7 +505,7 @@ fn encode_column(w: &mut wire::Writer, column: &ColumnMeta) -> Result<()> {
   Ok(())
 }
 
-fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
+pub fn decode_column(r: &mut wire::Reader<'_>) -> Result<ColumnMeta> {
   let col_id = ColId::new(r.u32()?);
   let name = r.text()?;
   let pg_type = SqlType::from_type_id(r.u32()?).ok_or(Error::CorruptValue)?;

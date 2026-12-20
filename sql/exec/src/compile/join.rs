@@ -199,10 +199,16 @@ where
     } else if join.kind.is_outer_semi() {
       out_ty.push(SqlType::Bool);
     }
-    // A `LEFT JOIN` whose inner side is a primary-key prefix lookup keeps every
-    // unmatched outer row with NULL inner columns. Only this orientation is
-    // valid: swapping sides would change which relation is preserved.
-    if join.kind == AstJoinKind::Left
+    // A `LEFT`, `SEMI`, or `ANTI SEMI` join whose right side is a primary-key
+    // prefix lookup probes the inner table in deduplicated multi-range batches.
+    // Only this orientation is valid: swapping sides would change semantics.
+    let pk_kind = match join.kind {
+      AstJoinKind::Left => Some(JoinKind::Left),
+      AstJoinKind::Semi => Some(JoinKind::Semi),
+      AstJoinKind::AntiSemi => Some(JoinKind::Anti),
+      _ => None,
+    };
+    if let Some(pk_kind) = pk_kind
       && let Some(on) = join.on
     {
       let plan_ref = PlanIr::as_ref(&self.plan);
@@ -219,6 +225,11 @@ where
         }
       }
       let left_len = left.schema().len();
+      let pk_out_ty = if matches!(pk_kind, JoinKind::Semi | JoinKind::Anti) {
+        left.schema().to_vec()
+      } else {
+        combined_out_ty(&left, &right)
+      };
       if self.allow_pk_lookup(join_id)
         && as_pk_lookup_target(&right).is_some()
         && let Some(pk_join) = self.try_build_pk_lookup_join(PkLookupBuildReq {
@@ -228,11 +239,11 @@ where
           inner_only_li: &[],
           join_conjunct_li: &conjunct_li,
           swap_output: false,
-          left_join: true,
-          out_ty: combined_out_ty(&left, &right),
+          join_kind: pk_kind,
+          out_ty: pk_out_ty,
         })?
       {
-        return finish_pk_lookup_join(left, right, pk_join);
+        return finish_pk_lookup_join(left, right, pk_join, pk_kind);
       }
     }
     let kind = match join.kind {
@@ -366,11 +377,11 @@ where
         inner_only_li: &right_only_li,
         join_conjunct_li: &join_conjunct_li,
         swap_output: false,
-        left_join: false,
+        join_kind: JoinKind::Inner,
         out_ty: combined_out_ty(&left, &right),
       })?
     {
-      return finish_pk_lookup_join(left, right, pk_join);
+      return finish_pk_lookup_join(left, right, pk_join, JoinKind::Inner);
     }
     if !right_only_li.is_empty() {
       let out_ty = right.schema().to_vec();
@@ -393,11 +404,11 @@ where
         inner_only_li: &[],
         join_conjunct_li: &join_conjunct_li,
         swap_output: true,
-        left_join: false,
+        join_kind: JoinKind::Inner,
         out_ty: combined_out_ty(&left, &right),
       })?
     {
-      return finish_pk_lookup_join(right, left, pk_join);
+      return finish_pk_lookup_join(right, left, pk_join, JoinKind::Inner);
     }
     let mut out_ty = left.schema().to_vec();
     if !join.kind.emits_left_only() && !join.kind.is_outer_semi() {
@@ -603,7 +614,7 @@ where
       inner_right_residual,
       join_residual,
       swap_output: req.swap_output,
-      left_join: req.left_join,
+      left_join: req.join_kind == JoinKind::Left,
       inner_width,
       out_ty: req.out_ty,
     }))

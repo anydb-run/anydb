@@ -423,6 +423,7 @@ impl<B: KvClient> AggregateExec<B> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     let mut table = GroupTable::new();
     let mut manager: Option<SpillManager<SpillBackend>> = None;
+    let mut spiller: Option<AggPartitionSpiller> = None;
     let agg_li = self.agg_li.clone();
     let mut fold_cfg = GroupFoldCfg {
       agg_li: &agg_li,
@@ -433,8 +434,8 @@ impl<B: KvClient> AggregateExec<B> {
     };
     while let Some(mut chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
-      if let Some(manager) = manager.as_mut() {
-        partition_group_chunk(manager, set, &chunk, ctx).await?;
+      if let (Some(manager), Some(spiller)) = (manager.as_mut(), spiller.as_mut()) {
+        spiller.push_chunk(manager, set, &chunk, ctx).await?;
         continue;
       }
       let row_cnt = chunk.row_len();
@@ -462,11 +463,16 @@ impl<B: KvClient> AggregateExec<B> {
       if let Some(start) = spill_from {
         chunk.split_off_front(start)?.ok_or(Error::RowWidth)?;
         let mut next = self.take_spill(ctx)?;
+        let mut next_spiller = AggPartitionSpiller::new(work_mem);
         if !chunk.is_empty() {
-          partition_group_chunk(&mut next, set, &chunk, ctx).await?;
+          next_spiller.push_chunk(&mut next, set, &chunk, ctx).await?;
         }
+        spiller = Some(next_spiller);
         manager = Some(next);
       }
+    }
+    if let (Some(manager), Some(spiller)) = (manager.as_mut(), spiller.take()) {
+      spiller.finish(manager, ctx).await?;
     }
     Ok((table.group_li, manager))
   }

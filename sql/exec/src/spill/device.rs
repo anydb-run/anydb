@@ -128,10 +128,14 @@ pub trait SpillDevice {
   fn byte_cnt(&self) -> usize;
 }
 
-/// `hio::fs` device keeping one persistent [`hio::fs::File`] handle per run.
+/// Default upper bound on cached open run descriptors per spill device.
+const DEFAULT_MAX_OPEN_SPILL_FD: usize = 32;
+
+/// `hio::fs` device keeping a bounded cache of open [`hio::fs::File`] handles.
 ///
-/// Handles stay open across sequential appends and random block reads so
-/// `io_uring` reuses fixed descriptor slots instead of reopening per block.
+/// Handles stay open across sequential appends and random block reads up to
+/// `max_open_fd` so `io_uring` reuses fixed descriptor slots while guaranteeing
+/// a single high-cardinality query never exhausts process file descriptors.
 /// Writes consume owned `Vec<u8>` buffers via [`SpillDevice::write_owned`]
 /// without copying into a temporary `AlignedBuf`, and every transfer acquires
 /// admission from [`hio::fs::IoSched`] under the configured [`hio::fs::IoClass`].
@@ -140,6 +144,8 @@ pub struct HioSpillDevice {
   tag: u64,
   path_li: HashMap<u64, PathBuf>,
   file_map: RefCell<HashMap<u64, Rc<File>>>,
+  open_order: RefCell<VecDeque<u64>>,
+  max_open_fd: usize,
   byte_map: HashMap<u64, usize>,
   byte_cnt: usize,
   io_sched: Rc<IoSched>,
@@ -158,6 +164,8 @@ impl HioSpillDevice {
       tag: next_device_tag(),
       path_li: HashMap::default(),
       file_map: RefCell::new(HashMap::default()),
+      open_order: RefCell::new(VecDeque::new()),
+      max_open_fd: DEFAULT_MAX_OPEN_SPILL_FD,
       byte_map: HashMap::default(),
       byte_cnt: 0,
       io_sched: Rc::new(IoSched::with_default()),
@@ -165,6 +173,19 @@ impl HioSpillDevice {
       open_cnt: Cell::new(0),
       close_cnt: Cell::new(0),
     }
+  }
+
+  /// Overrides the upper bound on cached open run file descriptors.
+  #[must_use]
+  pub fn with_max_open_fd(mut self, max_open_fd: usize) -> Self {
+    self.max_open_fd = max_open_fd.max(1);
+    self
+  }
+
+  /// Configured upper bound on cached open run file descriptors.
+  #[inline]
+  pub const fn max_open_fd(&self) -> usize {
+    self.max_open_fd
   }
 
   /// Attaches a shared per-core [`hio::fs::IoSched`] to arbitrate spill I/O.
@@ -224,16 +245,52 @@ impl HioSpillDevice {
     hio::try_current_driver().ok_or_else(|| Error::Io(Box::new(IoError::new(ErrorKind::Unsupported))))
   }
 
+  async fn evict_open_fd_to(&self, limit: usize) -> Result<()> {
+    loop {
+      let victim = {
+        let mut map = self.file_map.borrow_mut();
+        if map.len() <= limit {
+          return Ok(());
+        }
+        let mut order = self.open_order.borrow_mut();
+        let mut found = None;
+        while let Some(id) = order.pop_front() {
+          if let Some(file) = map.remove(&id) {
+            found = Some(file);
+            break;
+          }
+        }
+        if found.is_none()
+          && let Some(id) = map.keys().next().copied()
+        {
+          found = map.remove(&id);
+        }
+        found
+      };
+      let Some(file) = victim else {
+        return Ok(());
+      };
+      if let Ok(file) = Rc::try_unwrap(file) {
+        let _ = file.close().await;
+        self.close_cnt.set(self.close_cnt.get().saturating_add(1));
+      }
+    }
+  }
+
   async fn get_or_open_file(&self, id: u64) -> Result<Rc<File>> {
     if let Some(file) = self.file_map.borrow().get(&id).cloned() {
       return Ok(file);
     }
+    self
+      .evict_open_fd_to(self.max_open_fd.saturating_sub(1))
+      .await?;
     let driver = Self::active_driver()?;
     let path = self.path_of(id);
     let file = File::open(driver, &path).await?;
     self.open_cnt.set(self.open_cnt.get().saturating_add(1));
     let file = Rc::new(file);
     self.file_map.borrow_mut().insert(id, Rc::clone(&file));
+    self.open_order.borrow_mut().push_back(id);
     Ok(file)
   }
 
@@ -252,6 +309,7 @@ impl HioSpillDevice {
   /// Asynchronously closes every persistent run handle owned by this device.
   pub async fn close_all(&mut self) -> Result<()> {
     let id_li: Vec<u64> = self.file_map.borrow().keys().copied().collect();
+    self.open_order.borrow_mut().clear();
     for id in id_li {
       self.close_run(id).await?;
     }
@@ -280,6 +338,9 @@ impl SpillDevice for HioSpillDevice {
         self.close_cnt.set(self.close_cnt.get().saturating_add(1));
       }
       let driver = Self::active_driver()?;
+      self
+        .evict_open_fd_to(self.max_open_fd.saturating_sub(1))
+        .await?;
       let _permit = self
         .io_sched
         .acquire(self.io_class, IoOpKind::Write, len)
@@ -299,6 +360,7 @@ impl SpillDevice for HioSpillDevice {
         return Err(Error::Io(Box::new(err)));
       }
       self.file_map.borrow_mut().insert(id, Rc::new(file));
+      self.open_order.borrow_mut().push_back(id);
       if let Some(previous) = self.byte_map.insert(id, len) {
         self.byte_cnt = self.byte_cnt.saturating_sub(previous);
       }
@@ -399,7 +461,8 @@ impl SpillBackend {
       Self::Hio(device) => Self::Hio(
         HioSpillDevice::new(device.root().clone())
           .with_io_sched(Rc::clone(device.io_sched()))
-          .with_io_class(device.io_class()),
+          .with_io_class(device.io_class())
+          .with_max_open_fd(device.max_open_fd()),
       ),
     }
   }

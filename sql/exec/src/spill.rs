@@ -15,7 +15,7 @@ use core::{
   cell::{Cell, Ref, RefCell, RefMut},
   future::Future,
 };
-use std::{fs, path::PathBuf, rc::Rc};
+use std::{collections::VecDeque, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{Datum, OwnedDatum, SqlType, crc32};
 use anydb_frame::Frame;

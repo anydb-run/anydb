@@ -103,13 +103,15 @@ fn cancelled_region_probe_preserves_writes_for_retry() -> TestResult {
     backend.cold.set(true);
     backend.one_pc_commit.set(true);
     let mut txn = txn_with(backend.clone()).await?;
-    txn.put(b"k", b"value")?;
+    txn.put(b"k1", b"value")?;
+    txn.put(b"k2", b"value2")?;
     let outcome = hio::select(txn.commit_in_place(), wait_flag(backend.warming.clone())).await;
     assert!(matches!(outcome, Either::Right(())));
     assert!(!backend.prewrite_entered.get());
     backend.cold.set(false);
     assert_eq!(txn.commit_in_place().await?.kind, CommitKind::OnePc);
     assert_eq!(backend.prewrite_li.borrow()[0].value, b"value");
+    assert_eq!(backend.prewrite_li.borrow()[1].value, b"value2");
     assert!(txn.rollback_in_place().await.is_err());
     assert!(backend.rollback_li.borrow().is_empty());
     Ok::<_, KvError>(())

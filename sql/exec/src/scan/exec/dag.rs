@@ -79,7 +79,9 @@ pub(crate) enum ProbeFilterPred {
 }
 
 /// Maximum total encoded bytes allowed for all pushed probe filter expressions.
-pub(crate) const RUNTIME_FILTER_MAX_BYTE: usize = 4 * 1024;
+pub(crate) const RUNTIME_FILTER_MAX_BYTE: usize = 16 * 1024;
+/// Maximum integer value span emitted as a `Geint`/`Leint` range filter.
+pub(crate) const RUNTIME_FILTER_MAX_RANGE_SPAN: u64 = 1024;
 
 /// TiKV coprocessor DAG pull.
 ///
@@ -317,6 +319,25 @@ impl<B: KvClient> TiKvDagExec<B> {
         .map(Expr::encoded_len)
         .fold(0usize, usize::saturating_add);
       if used_byte.saturating_add(pred_byte) > RUNTIME_FILTER_MAX_BYTE {
+        // Degrade an oversized non-Date InSet to a bounded Range instead of
+        // silently dropping the runtime filter.
+        let Some(fallback) = inset_range_fallback(pred) else {
+          continue;
+        };
+        let Some(fallback_li) =
+          build_probe_filter_expr_li(&fallback, &self.out_ty, proj_expr_li, scan_col_cnt)
+        else {
+          continue;
+        };
+        let fallback_byte: usize = fallback_li
+          .iter()
+          .map(Expr::encoded_len)
+          .fold(0usize, usize::saturating_add);
+        if used_byte.saturating_add(fallback_byte) > RUNTIME_FILTER_MAX_BYTE {
+          continue;
+        }
+        used_byte = used_byte.saturating_add(fallback_byte);
+        cond_li.extend(fallback_li);
         continue;
       }
       used_byte = used_byte.saturating_add(pred_byte);
@@ -581,6 +602,61 @@ fn build_balanced_or(col: &Expr, sql_ty: SqlType, value_li: &[ProbeFilterValue])
       let left = build_balanced_or(col, sql_ty, &slice[..mid])?;
       let right = build_balanced_or(col, sql_ty, &slice[mid..])?;
       Some(rf_scalar_expr(ScalarFuncSig::LogicalOr, vec![left, right]))
+    }
+  }
+}
+
+fn inset_range_fallback(pred: &ProbeFilterPred) -> Option<ProbeFilterPred> {
+  let ProbeFilterPred::InSet {
+    probe_col,
+    sql_ty,
+    value_li,
+  } = pred
+  else {
+    return None;
+  };
+  if *sql_ty == SqlType::Date {
+    return None;
+  }
+  let first = value_li.first().copied()?;
+  match first {
+    ProbeFilterValue::Int(mut min) => {
+      let mut max = min;
+      for val in &value_li[1..] {
+        let ProbeFilterValue::Int(v) = *val else {
+          return None;
+        };
+        min = min.min(v);
+        max = max.max(v);
+      }
+      if max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+        return None;
+      }
+      Some(ProbeFilterPred::Range {
+        probe_col: *probe_col,
+        sql_ty: *sql_ty,
+        min: ProbeFilterValue::Int(min),
+        max: ProbeFilterValue::Int(max),
+      })
+    }
+    ProbeFilterValue::Uint(mut min) => {
+      let mut max = min;
+      for val in &value_li[1..] {
+        let ProbeFilterValue::Uint(v) = *val else {
+          return None;
+        };
+        min = min.min(v);
+        max = max.max(v);
+      }
+      if max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+        return None;
+      }
+      Some(ProbeFilterPred::Range {
+        probe_col: *probe_col,
+        sql_ty: *sql_ty,
+        min: ProbeFilterValue::Uint(min),
+        max: ProbeFilterValue::Uint(max),
+      })
     }
   }
 }

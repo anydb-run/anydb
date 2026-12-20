@@ -422,8 +422,8 @@ fn like_leading_wildcard_uses_default_match_selectivity() -> TestResult {
   let cost_with = OptimizerPipeline::estimate_cost(&plan.as_ref(), root, &stats_with_col, None);
   let rows_with = cost_with.get(&root).map_or(0.0, |c| c.row_cnt);
   assert!(
-    (rows_with - 1_000.0).abs() < 1e-3,
-    "expected 200_000 * 0.005 = 1000 rows with col_stat, got {rows_with}"
+    (rows_with - 10_000.0).abs() < 1e-3,
+    "expected 200_000 * 0.05 = 10000 rows with col_stat, got {rows_with}"
   );
 
   let mut stats_no_col = StatsCatalog::new();
@@ -431,8 +431,8 @@ fn like_leading_wildcard_uses_default_match_selectivity() -> TestResult {
   let cost_without = OptimizerPipeline::estimate_cost(&plan.as_ref(), root, &stats_no_col, None);
   let rows_without = cost_without.get(&root).map_or(0.0, |c| c.row_cnt);
   assert!(
-    (rows_without - 1_000.0).abs() < 1e-3,
-    "expected 200_000 * 0.005 = 1000 rows without col_stat, got {rows_without}"
+    (rows_without - 10_000.0).abs() < 1e-3,
+    "expected 200_000 * 0.05 = 10000 rows without col_stat, got {rows_without}"
   );
   Ok(())
 }
@@ -471,8 +471,8 @@ fn like_param_and_exact_fallback_selectivity() -> TestResult {
   let cost_param = OptimizerPipeline::estimate_cost(&plan.as_ref(), root_param, &stats, None);
   let rows_param = cost_param.get(&root_param).map_or(0.0, |c| c.row_cnt);
   assert!(
-    (rows_param - 1_000.0).abs() < 1e-3,
-    "non-constant LIKE pattern must use DEFAULT_MATCH_SELECTIVITY, got {rows_param}"
+    (rows_param - 10_000.0).abs() < 1e-3,
+    "non-constant LIKE pattern must use DEFAULT_MATCH_SELECTIVITY (0.05), got {rows_param}"
   );
 
   let exact_like = like_literal(&mut plan, 1, "dim")?;

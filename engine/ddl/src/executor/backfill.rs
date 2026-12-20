@@ -3,8 +3,9 @@
 use core::future::{Future, ready};
 use std::time::Instant;
 
-use anydb_base::{ColId, OwnedDatum, TimeoutKind};
-use anydb_kv::{GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind};
+use anydb_kv::{GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{RowKeyAad, TableStore, encode_row_xmin};
 use hio::maybe_yield;
 
@@ -15,7 +16,7 @@ use super::{
 };
 use crate::{
   error::{Error, Result},
-  job::commit_mutation_li_at,
+  job::{DdlJob, active_key, commit_mutation_li_at},
 };
 
 /// Reused descriptor version, store and projection of one backfill.
@@ -131,9 +132,33 @@ impl<B: KvClient> DdlExecutor<B> {
         .filter(|column| *column != job.column.col_id)
         .collect();
       let mut cached: Option<BackfillCache> = Some((job.table.table_version, store, projection));
-      let mut scanned = 0_usize;
+      let mut progress_job = match job.job_id {
+        Some(job_id) => {
+          self
+            .load_add_column_job_point(job.table.org_id.get(), job_id, budget)
+            .await?
+        }
+        None => None,
+      };
+      let resume_cursor = if let Some(ref pjob) = progress_job {
+        pjob.add_column_spec()?.cursor
+      } else {
+        job.cursor.clone()
+      };
+      let mut scanned = if let Some(ref pjob) = progress_job {
+        usize::try_from(pjob.add_column_spec()?.applied_n).unwrap_or(0)
+      } else {
+        usize::try_from(job.applied_n).unwrap_or(0)
+      };
       for (task_begin, task_end) in self.backfill_task_li(&span) {
-        let mut cursor = task_begin;
+        if !resume_cursor.is_empty() && !task_end.is_empty() && task_end <= resume_cursor {
+          continue;
+        }
+        let mut cursor = if !resume_cursor.is_empty() && resume_cursor > task_begin {
+          resume_cursor.clone()
+        } else {
+          task_begin
+        };
         let mut effective = batch;
         let mut unit_retry = 0_u8;
         loop {
@@ -248,6 +273,13 @@ impl<B: KvClient> DdlExecutor<B> {
             break;
           };
           cursor = anydb_base::next_key(last);
+          if let Some(pjob) = progress_job.as_mut() {
+            let mut spec = pjob.add_column_spec()?;
+            spec.cursor = cursor.clone();
+            spec.applied_n = scanned as u64;
+            pjob.set_add_column_spec(&spec)?;
+            self.save_add_column_job_point(pjob, budget).await?;
+          }
           if !task_end.is_empty() && cursor >= task_end {
             break;
           }
@@ -338,5 +370,49 @@ impl<B: KvClient> DdlExecutor<B> {
       return full();
     }
     out
+  }
+
+  /// Reads one active `ADD COLUMN` job by exact primary key (zero scans).
+  async fn load_add_column_job_point(
+    &self,
+    org_id: u64,
+    job_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DdlJob>> {
+    let shard = self.queue.shard_of(org_id);
+    let key = active_key(shard, job_id, org_id);
+    let ts = self.backend().tso().await?;
+    let raw = self
+      .backend()
+      .get(GetReq {
+        key_li: vec![key],
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    match raw {
+      Some(bytes) => Ok(Some(DdlJob::decode(&bytes)?)),
+      None => Ok(None),
+    }
+  }
+
+  /// Persists updated backfill cursor/progress for an active `ADD COLUMN` job.
+  async fn save_add_column_job_point(
+    &self,
+    job: &DdlJob,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let shard = self.queue.shard_of(job.org_id);
+    let key = active_key(shard, job.job_id, job.org_id);
+    let ts = self.backend().tso().await?;
+    let mutation = MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist);
+    commit_mutation_li_at(self.backend(), vec![mutation], ts, budget).await?;
+    Ok(())
   }
 }

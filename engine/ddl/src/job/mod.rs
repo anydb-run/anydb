@@ -24,7 +24,7 @@ use anydb_catalog::{DdlLease, SYS_DDL_JOB, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
-pub use codec::{DdlJob, DdlJobState, DdlKind, JobCheckpoint};
+pub use codec::{AddColumnJobSpec, AddColumnMode, DdlJob, DdlJobState, DdlKind, JobCheckpoint};
 use ihash::{HashSet, HashSetExt, hash64};
 pub use lock::TableLease;
 
@@ -43,6 +43,8 @@ const ACTIVE_TAG: u8 = b'j';
 const ARCHIVE_TAG: u8 = b'a';
 /// Row marker of one per-table scheduler lock.
 const TABLE_LOCK_TAG: u8 = b'l';
+/// Row marker of one per-table active `ADD COLUMN` job pointer.
+const ADD_COL_PTR_TAG: u8 = b'c';
 /// Record marker shared with the catalog layout.
 const RECORD_MARKER: [u8; 2] = *b"_r";
 /// Fixed number of jobs read per page.
@@ -100,6 +102,16 @@ pub(crate) fn active_key(shard: u16, job_id: u64, org_id: u64) -> Vec<u8> {
 /// DDL call removed its lock row instead of leaving it to expire.
 pub fn table_lock_key(org_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
   let mut out = record_prefix(TABLE_LOCK_TAG);
+  out.reserve(24);
+  out.extend_from_slice(&org_id.to_be_bytes());
+  out.extend_from_slice(&db_id.to_be_bytes());
+  out.extend_from_slice(&table_id.to_be_bytes());
+  out
+}
+
+/// Key of the active `ADD COLUMN` job pointer for one table.
+pub(crate) fn add_col_ptr_key(org_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
+  let mut out = record_prefix(ADD_COL_PTR_TAG);
   out.reserve(24);
   out.extend_from_slice(&org_id.to_be_bytes());
   out.extend_from_slice(&db_id.to_be_bytes());
@@ -285,6 +297,13 @@ impl<B: KvClient> DdlQueue<B> {
     let mut mutation_li = lease.fence_mutation_li(ts, true, budget).await?;
     let key = active_key(shard, job.job_id, job.org_id);
     mutation_li.push(MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::NotExist));
+    if job.kind == DdlKind::AddColumn {
+      let ptr_key = add_col_ptr_key(job.org_id, job.db_id, job.table_id);
+      mutation_li.push(
+        MutationEntry::put(&ptr_key, &job.job_id.to_be_bytes())
+          .with_assertion(Assertion::NotExist),
+      );
+    }
     match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
       Ok(_) => Ok(shard),
       Err(Error::Kv(err)) if is_cas_conflict(&err) => Err(Error::LeaseLost),

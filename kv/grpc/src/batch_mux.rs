@@ -72,6 +72,8 @@ const TAG_REQUEST_LI: u8 = (1 << 3) | 2;
 const TAG_REQUEST_ID_LI: u8 = (2 << 3) | 2;
 /// Largest varint encoding of a 64-bit integer.
 const MAX_VARINT_BYTES: usize = 10;
+/// Shared slab capacity reused across small outbound `BatchCommandsRequest` frames.
+const FRAME_SLAB_CAP: usize = 64 * 1024;
 /// Error text for frames exceeding the gRPC wire length or buffer cap.
 const TXT_MSG_TOO_LARGE: &str = "message too large";
 /// Error text for commands exceeding the stream byte budget.
@@ -225,6 +227,8 @@ struct MuxShared {
   space_waiter_cnt: Cell<usize>,
   /// True only while `flush_loop` is parked on `wake.notified().await`.
   flush_idle: Cell<bool>,
+  /// Reusable shared slab backing small outbound frames via `split_to_frozen`.
+  encode_buf: RefCell<LocalBufMut>,
   feedback: Cell<Option<HealthFeedback>>,
   dead: Cell<bool>,
 }
@@ -275,26 +279,24 @@ impl MuxShared {
 /// Fails every live waiting slot of one coalesced batch.
 fn fail_pending_batch_li(shared: &MuxShared, batch_li: &[(u64, BatchReq, usize)], error: &GrpcError) {
   let mut waker_li = Vec::new();
-  {
-    let mut table = shared.slab.borrow_mut();
-    for &(id, _, _) in batch_li {
-      if let Some(slot) = table.get_mut(ReadyKey::decode(id)) {
-        slot.complete(Err(error.clone()), &mut waker_li);
-      }
+  let mut table = shared.slab.borrow_mut();
+  for &(id, _, _) in batch_li {
+    if let Some(slot) = table.get_mut(ReadyKey::decode(id)) {
+      slot.complete(Err(error.clone()), &mut waker_li);
     }
   }
+  drop(table);
   waker_li.into_iter().for_each(Waker::wake);
 }
 
 /// Fails every live waiting slot, delivering the real transport error.
 fn fail_pending(shared: &MuxShared, error: &GrpcError) {
   let mut waker_li = Vec::new();
-  {
-    let mut table = shared.slab.borrow_mut();
-    for (_, slot) in table.iter_mut() {
-      slot.complete(Err(error.clone()), &mut waker_li);
-    }
+  let mut table = shared.slab.borrow_mut();
+  for (_, slot) in table.iter_mut() {
+    slot.complete(Err(error.clone()), &mut waker_li);
   }
+  drop(table);
   waker_li.into_iter().for_each(Waker::wake);
 }
 
@@ -344,11 +346,7 @@ async fn flush_once(
       if let Some(fallback) = queue.pending_encoded.take() {
         queue.byte_cnt = queue.byte_cnt.saturating_sub(fallback.size);
         let live = shared.slab.borrow().contains(ReadyKey::decode(fallback.id));
-        if live {
-          FlushBatch::Encoded(fallback.body)
-        } else {
-          FlushBatch::Empty
-        }
+        if live { FlushBatch::Encoded(fallback.body) } else { FlushBatch::Empty }
       } else if queue.queued_li.is_empty() {
         break;
       } else {
@@ -379,11 +377,7 @@ async fn flush_once(
             batch_li.push((item.id, item.req, item.payload_len));
           }
         }
-        if batch_li.is_empty() {
-          FlushBatch::Empty
-        } else {
-          FlushBatch::Raw
-        }
+        if batch_li.is_empty() { FlushBatch::Empty } else { FlushBatch::Raw }
       }
     };
     // Popped commands free queue capacity for parked submitters.
@@ -394,6 +388,7 @@ async fn flush_once(
       FlushBatch::Raw => match encode_frame_iter(
         batch_li.iter().map(|(id, req, payload_len)| (*id, req, *payload_len)),
         compression,
+        &shared.encode_buf,
       ) {
         Ok(body) => {
           batch_li.clear();
@@ -442,6 +437,7 @@ impl BatchCmdMux {
       pending_bytes: Cell::new(0),
       space_waiter_cnt: Cell::new(0),
       flush_idle: Cell::new(false),
+      encode_buf: RefCell::new(LocalBufMut::new()),
       feedback: Cell::new(None),
       dead: Cell::new(false),
     });
@@ -509,6 +505,7 @@ impl BatchCmdMux {
         let body = encode_frame_iter(
           [(request_id, &req, payload_len)].into_iter(),
           self.compression,
+          &self.shared.encode_buf,
         )?;
         match self.sender.try_push_inline(&body) {
           Ok(true) => {}
@@ -668,45 +665,55 @@ fn request_frame_size_from_len(payload_len: usize) -> Result<usize, GrpcError> {
   Ok(size)
 }
 
-/// Encodes one or more commands as a gRPC-framed `BatchCommandsRequest`
-/// directly into its target buffer using the precomputed `payload_len` values.
+/// Encodes commands as a gRPC-framed `BatchCommandsRequest`, slicing small
+/// uncompressed frames from the reusable shared slab via `split_to_frozen`.
 fn encode_frame_iter<'a, I>(
   cmd_iter: I,
   compression: GrpcCompressionCfg,
+  slab: &RefCell<LocalBufMut>,
 ) -> Result<LocalBuf, GrpcError>
 where
   I: Iterator<Item = (u64, &'a BatchReq, usize)> + Clone,
 {
-  let mut body_len = 0usize;
-  let mut id_bytes = 0usize;
+  let (mut body_len, mut id_bytes) = (0usize, 0usize);
   for (id, _, payload_len) in cmd_iter.clone() {
     body_len = body_len
-      .checked_add(1)
-      .and_then(|n| n.checked_add(encoded_len_varint(payload_len as u64)))
+      .checked_add(1 + encoded_len_varint(payload_len as u64))
       .and_then(|n| n.checked_add(payload_len))
       .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
-    id_bytes = id_bytes
-      .checked_add(encoded_len_varint(id))
-      .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+    id_bytes = id_bytes.checked_add(encoded_len_varint(id)).ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
   }
   body_len = body_len
-    .checked_add(1)
-    .and_then(|n| n.checked_add(encoded_len_varint(id_bytes as u64)))
+    .checked_add(1 + encoded_len_varint(id_bytes as u64))
     .and_then(|n| n.checked_add(id_bytes))
     .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
-  let mut out = GRPC_FRAME_PREFIX_BYTES
-    .checked_add(body_len)
-    .and_then(|cap| LocalBufMut::try_with_shared_cap(cap).ok())
-    .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  let total_len = GRPC_FRAME_PREFIX_BYTES.checked_add(body_len).ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  let mut owned = None;
+  let mut slab_guard = if total_len <= FRAME_SLAB_CAP {
+    let mut buf = slab.borrow_mut();
+    buf.clear();
+    if buf.remaining_mut() < total_len {
+      *buf = LocalBufMut::try_with_shared_cap(FRAME_SLAB_CAP).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+    }
+    Some(buf)
+  } else {
+    None
+  };
+  let out = match slab_guard.as_deref_mut() {
+    Some(buf) => buf,
+    None => owned.insert(LocalBufMut::try_with_shared_cap(total_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?),
+  };
   out.put_slice(&[0u8; GRPC_FRAME_PREFIX_BYTES]);
   {
-    let mut writer = ProstBuf { buf: &mut out };
+    let mut writer = ProstBuf { buf: out };
     for (_, req, payload_len) in cmd_iter.clone() {
       writer.put_u8(TAG_REQUEST_LI);
       encode_varint(payload_len as u64, &mut writer);
       let before = writer.buf.len();
       req.encode_raw(&mut writer);
       if writer.buf.len() - before != payload_len {
+        writer.buf.clear();
         return Err(GrpcError::Protocol(TXT_ENCODE_LEN_MISMATCH));
       }
     }
@@ -716,43 +723,38 @@ where
       encode_varint(id, &mut writer);
     }
   }
-  finalize_frame(out, body_len, compression)
+  if let Some(compressed) = try_gzip_frame(&out.as_slice()[GRPC_FRAME_PREFIX_BYTES..], body_len, compression)? {
+    out.clear();
+    return Ok(compressed);
+  }
+  out.as_mut_slice()[1..GRPC_FRAME_PREFIX_BYTES].copy_from_slice(&sent.to_be_bytes());
+  match slab_guard {
+    Some(mut buf) => Ok(buf.split_to_frozen(total_len)),
+    None => owned.map(LocalBufMut::freeze).ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE)),
+  }
 }
 
-/// Applies outbound gzip compression when it shrinks the payload, then stamps
-/// the five-byte gRPC frame prefix.
-fn finalize_frame(
-  mut raw: LocalBufMut,
-  body_len: usize,
-  compression: GrpcCompressionCfg,
-) -> Result<LocalBuf, GrpcError> {
-  if let GrpcCompression::Gzip {
-    level,
-    min_byte_cnt,
-  } = compression.outbound
-    && body_len >= min_byte_cnt
-  {
-    let level = level.clamp(1, HTTP_GZIP_MAX_LEVEL as u8);
-    let cfg = GzipCfg::new()
-      .with_level(u32::from(level))
-      .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
-    let mut compressed = Vec::with_capacity(GRPC_FRAME_PREFIX_BYTES + (body_len / 2).max(256));
-    compressed.resize(GRPC_FRAME_PREFIX_BYTES, 0);
-    GzipOneShot::new(cfg)
-      .compress_into(&raw.as_slice()[GRPC_FRAME_PREFIX_BYTES..], &mut compressed)
-      .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
-    let compressed_len = compressed.len() - GRPC_FRAME_PREFIX_BYTES;
-    if compressed_len < body_len {
-      compressed[0] = FLAG_COMPRESSED;
-      let sent =
-        u32::try_from(compressed_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
-      compressed[1..GRPC_FRAME_PREFIX_BYTES].copy_from_slice(&sent.to_be_bytes());
-      return Ok(LocalBuf::from_vec(compressed));
-    }
+/// Compresses `payload` with gzip when configured and strictly smaller.
+fn try_gzip_frame(payload: &[u8], body_len: usize, compression: GrpcCompressionCfg) -> Result<Option<LocalBuf>, GrpcError> {
+  let GrpcCompression::Gzip { level, min_byte_cnt } = compression.outbound else {
+    return Ok(None);
+  };
+  if body_len < min_byte_cnt {
+    return Ok(None);
   }
-  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
-  raw.as_mut_slice()[1..GRPC_FRAME_PREFIX_BYTES].copy_from_slice(&sent.to_be_bytes());
-  Ok(raw.freeze())
+  let level = level.clamp(1, HTTP_GZIP_MAX_LEVEL as u8);
+  let cfg = GzipCfg::new().with_level(u32::from(level)).map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
+  let mut compressed = Vec::with_capacity(GRPC_FRAME_PREFIX_BYTES + (body_len / 2).max(256));
+  compressed.resize(GRPC_FRAME_PREFIX_BYTES, 0);
+  GzipOneShot::new(cfg).compress_into(payload, &mut compressed).map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
+  let compressed_len = compressed.len() - GRPC_FRAME_PREFIX_BYTES;
+  if compressed_len >= body_len {
+    return Ok(None);
+  }
+  let sent = u32::try_from(compressed_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  compressed[0] = FLAG_COMPRESSED;
+  compressed[1..GRPC_FRAME_PREFIX_BYTES].copy_from_slice(&sent.to_be_bytes());
+  Ok(Some(LocalBuf::from_vec(compressed)))
 }
 
 /// Adapter that lets `prost` encode straight into [`LocalBufMut`].

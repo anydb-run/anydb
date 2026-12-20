@@ -282,9 +282,13 @@ fn column_backfill_arms_and_releases_its_safe_point() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&next, TimeoutBudget::empty()).await?;
     let job = anydb_ddl::BackfillJob {
+      job_id: None,
+      mode: anydb_ddl::AddColumnMode::VolatileBackfill,
       table: next,
       column: ColumnMeta::new(ColId::new(3), "extra", SqlType::Int4),
       handle_col: ColId::new(1),
+      cursor: Vec::new(),
+      applied_n: 0,
     };
     let pd = RecordingPd::new(&cluster);
     let abort = abort_token();

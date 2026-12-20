@@ -325,10 +325,10 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
       assert_eq!(cond_li[0].sig, ScalarFuncSig::Eqint as i32);
     }
 
-    // 3. > 32 distinct build keys -> falls back to Geint + Leint Range.
+    // 3. > 64 distinct build keys -> falls back to Geint + Leint Range.
     let client = RecordingKvClient::new(inner_client);
     let dag_li = Rc::clone(&client.dag_li);
-    let build_rows: Vec<DataRow> = (20..=60_i64).map(|val| int(&[val])).collect();
+    let build_rows: Vec<DataRow> = (20..=84_i64).map(|val| int(&[val])).collect();
     let build = rec_values(vec![SqlType::Int8], build_rows);
     let probe = probe_dag(client, cluster.tso_one(), scan_plan, vec![SqlType::Int8; 2]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
@@ -340,7 +340,7 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
       vec![SqlType::Int8; 3],
     )));
     let rows = collect_rec(&mut join).await?;
-    assert_eq!(rows.len(), 41);
+    assert_eq!(rows.len(), 65);
     let sent = dag_li.borrow();
     let cond_li = find_selection_cond_li(&sent[0].root).expect("injected range selection");
     assert_eq!(cond_li.len(), 2);
@@ -606,24 +606,27 @@ fn r23p2_runtime_filter_row_and_span_gates() -> TestResult {
     let (out, sent) = run(SqlType::Int8, vec![int(&[5]); 4097], int_plan.clone()).await?;
     assert_eq!(out.len(), 4097);
     assert!(find_selection_cond_li(&sent[0].root).is_none());
-    // Wide span (> 1024) skips Range injection and leaves DagPlan intact.
-    let wide: Vec<DataRow> = (1..=40_i64).map(|i| int(&[i * 5_000])).collect();
+    // Wide span (> 1024) with distinct > 64 skips Range injection and leaves DagPlan intact.
+    let wide: Vec<DataRow> = (1..=65_i64).map(|i| int(&[i * 5_000])).collect();
     assert!(find_selection_cond_li(&run(SqlType::Int8, wide, int_plan.clone()).await?.1[0].root).is_none());
-    let span_1025: Vec<DataRow> = (0..32_i64).chain([1025]).map(|v| int(&[v])).collect();
+    let span_1025: Vec<DataRow> = (0..64_i64).chain([1025]).map(|v| int(&[v])).collect();
     assert!(find_selection_cond_li(&run(SqlType::Int8, span_1025, int_plan.clone()).await?.1[0].root).is_none());
-    // Distinct > 32 with integer span <= 1024 emits Range.
-    let span_1024: Vec<DataRow> = (0..32_i64).chain([1024]).map(|v| int(&[v])).collect();
+    // Distinct > 64 with integer span <= 1024 emits Range.
+    let span_1024: Vec<DataRow> = (0..64_i64).chain([1024]).map(|v| int(&[v])).collect();
     let (_, sent) = run(SqlType::Int8, span_1024, int_plan.clone()).await?;
     let cond = find_selection_cond_li(&sent[0].root).expect("compact range");
     assert!(cond.len() == 2 && has_sig(&cond[0], ScalarFuncSig::Geint) && has_sig(&cond[1], ScalarFuncSig::Leint));
-    // Distinct <= 32 within RUNTIME_FILTER_MAX_BYTE (4096 B) emits exact InSet.
-    // (32 Eqint+OR nodes encode > 4096 B and are dropped by dag.rs wire cap.)
-    let inset_24: Vec<DataRow> = (1..=24_i64).map(|v| int(&[v])).collect();
-    let (_, sent) = run(SqlType::Int8, inset_24, int_plan).await?;
-    let cond = find_selection_cond_li(&sent[0].root).expect("24-key inset");
+    // Distinct <= 64 within RUNTIME_FILTER_MAX_BYTE (16 KiB) emits exact InSet.
+    let inset_57: Vec<DataRow> = (1..=57_i64).map(|v| int(&[v])).collect();
+    let (_, sent) = run(SqlType::Int8, inset_57, int_plan.clone()).await?;
+    let cond = find_selection_cond_li(&sent[0].root).expect("57-key inset");
     assert!(cond.len() == 1 && has_sig(&cond[0], ScalarFuncSig::LogicalOr));
-    // Bit-packed Date with distinct > 32 skips Range injection.
-    let dates: Vec<DataRow> = (100..=133_i32).map(|d| vec![OwnedDatum::Date(d)]).collect();
+    let inset_64: Vec<DataRow> = (1..=64_i64).map(|v| int(&[v])).collect();
+    let (_, sent) = run(SqlType::Int8, inset_64, int_plan).await?;
+    let cond = find_selection_cond_li(&sent[0].root).expect("64-key inset");
+    assert!(cond.len() == 1 && has_sig(&cond[0], ScalarFuncSig::LogicalOr));
+    // Bit-packed Date with distinct > 64 skips Range injection.
+    let dates: Vec<DataRow> = (100..=164_i32).map(|d| vec![OwnedDatum::Date(d)]).collect();
     assert!(find_selection_cond_li(&run(SqlType::Date, dates, date_plan).await?.1[0].root).is_none());
     Ok::<(), Box<dyn error::Error>>(())
   })?;

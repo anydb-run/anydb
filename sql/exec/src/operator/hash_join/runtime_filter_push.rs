@@ -6,20 +6,18 @@ use anydb_tuple::encode_date_wire;
 
 use crate::scan::{
   ProbeFilterFamily, ProbeFilterPred, ProbeFilterValue, RUNTIME_FILTER_MAX_BYTE,
-  probe_filter_family,
+  RUNTIME_FILTER_MAX_RANGE_SPAN, probe_filter_family,
 };
 
 /// Maximum build rows eligible for probe-side runtime filter extraction.
 const RUNTIME_FILTER_MAX_BUILD_ROW: usize = 4096;
 /// Maximum distinct build keys emitted as an exact balanced `OR` membership set.
-const RUNTIME_FILTER_MAX_IN_CARD: usize = 32;
-/// Maximum integer value span emitted as a `Geint`/`Leint` range filter.
-const RUNTIME_FILTER_MAX_RANGE_SPAN: u64 = 1024;
+const RUNTIME_FILTER_MAX_IN_CARD: usize = 64;
 
 /// Approximate encoded wire size of one `Eqint(col, lit)` leaf plus its `OR`
 /// parent node; exact byte caps are re-checked with `prost::Message::encoded_len`
 /// inside `TiKvDagExec::inject_runtime_filter`.
-const EST_IN_ENTRY_BYTE: usize = 48;
+const EST_IN_ENTRY_BYTE: usize = 160;
 /// Approximate encoded wire size of one `Geint`/`Leint` range pair.
 const EST_RANGE_BYTE: usize = 96;
 

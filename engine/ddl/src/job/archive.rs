@@ -13,8 +13,8 @@ use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use super::{
-  ARCHIVE_TAG, DdlJob, DdlJobState, DdlQueue, JobFence, RECORD_TAG_POS, active_key,
-  commit_mutation_li_at, prefix_range, shard_prefix,
+  ARCHIVE_TAG, DdlJob, DdlJobState, DdlKind, DdlQueue, JobFence, RECORD_TAG_POS, active_key,
+  add_col_ptr_key, commit_mutation_li_at, prefix_range, shard_prefix,
 };
 use crate::error::{Error, Result};
 
@@ -84,6 +84,10 @@ impl<B: KvClient> DdlQueue<B> {
       terminal.state = DdlJobState::Done;
     }
     mutation_li.push(MutationEntry::delete(&active).with_assertion(Assertion::Exist));
+    if job.kind == DdlKind::AddColumn {
+      let ptr_key = add_col_ptr_key(job.org_id, job.db_id, job.table_id);
+      mutation_li.push(MutationEntry::delete(&ptr_key));
+    }
     mutation_li
       .push(MutationEntry::put(&archive, &terminal.encode()?).with_assertion(Assertion::NotExist));
     mutation_li.push(MutationEntry::put(&archive_index, &[]).with_assertion(Assertion::NotExist));
@@ -113,32 +117,53 @@ impl<B: KvClient> DdlQueue<B> {
     };
     let index_range = archive_index_range(shard);
     let (index_begin, index_end) = index_range.to_kv_bounds();
-    let limit = u32::try_from(SHARD_ARCHIVE_CAP.saturating_add(1)).unwrap_or(u32::MAX);
-    let newest = self
-      .backend
-      .scan_reverse(ScanReq {
-        begin: index_begin.clone(),
-        end: index_end.clone(),
-        limit,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: crate::INTERNAL_DDL_SOURCE,
-        budget,
-        now: Instant::now(),
-      })
-      .await;
-    let Ok(newest) = newest else {
-      log::warn!("DDL archive pruning skipped: reverse scan failed");
-      return;
-    };
-    let Some((boundary, _)) = newest.get(SHARD_ARCHIVE_CAP) else {
-      return;
-    };
+    // Walk newest-first in bounded `ARCHIVE_PRUNE_PAGE` chunks so no single
+    // reverse scan exceeds the page cap.
+    let mut rev_end = index_end.clone();
+    let mut seen_cnt = 0usize;
+    let boundary: Vec<u8>;
+    loop {
+      let remaining = SHARD_ARCHIVE_CAP.saturating_add(1).saturating_sub(seen_cnt);
+      let limit = u32::try_from(remaining.min(ARCHIVE_PRUNE_PAGE as usize)).unwrap_or(ARCHIVE_PRUNE_PAGE);
+      let page = self
+        .backend
+        .scan_reverse(ScanReq {
+          begin: index_begin.clone(),
+          end: rev_end.clone(),
+          limit,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: crate::INTERNAL_SCHEMA_SOURCE,
+          budget,
+          now: Instant::now(),
+        })
+        .await;
+      let Ok(page) = page else {
+        log::warn!("DDL archive pruning skipped: reverse scan failed");
+        return;
+      };
+      if page.is_empty() {
+        return;
+      }
+      let short = page.len() < limit as usize;
+      if seen_cnt + page.len() > SHARD_ARCHIVE_CAP {
+        boundary = page[SHARD_ARCHIVE_CAP - seen_cnt].0.clone();
+        break;
+      }
+      seen_cnt += page.len();
+      if short {
+        return;
+      }
+      rev_end = match page.last() {
+        Some((key, _)) => key.clone(),
+        None => return,
+      };
+    }
     // Delete every row up to and including the first excess key. The fixed
     // width key means appending a zero is the next possible key.
-    let mut end = boundary.clone();
+    let mut end = boundary;
     end.push(0);
     let mut cursor = index_begin;
     let mut spent = 0usize;
@@ -153,7 +178,7 @@ impl<B: KvClient> DdlQueue<B> {
           mode: ReadMode::Leader,
           busy_threshold_ms: 0,
           not_fill_cache: true,
-          request_source: crate::INTERNAL_DDL_SOURCE,
+          request_source: crate::INTERNAL_SCHEMA_SOURCE,
           budget,
           now: Instant::now(),
         })

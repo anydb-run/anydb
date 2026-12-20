@@ -26,6 +26,7 @@ use crate::{
 mod backfill;
 mod backfill_sort;
 mod column;
+mod column_job;
 mod family;
 mod flashback;
 mod gin;

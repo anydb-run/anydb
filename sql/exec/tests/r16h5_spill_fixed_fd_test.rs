@@ -209,3 +209,53 @@ fn hio_spill_device_rejects_missing_driver_without_std_fs_fallback() -> TestResu
   fs::remove_dir_all(&root).ok();
   Ok(())
 }
+
+#[test]
+fn spill_bounds_open_fd_cache_across_many_runs() -> TestResult {
+  let root = temp_root("bounded-fd")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let device = HioSpillDevice::new(root.clone());
+    assert_eq!(device.max_open_fd(), 32);
+    let mut manager = SpillManager::new(SpillBackend::Hio(device), 1);
+    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let col_ty = vec![SqlType::Int8, SqlType::Text];
+    let run_cnt = 80_usize;
+    let mut id_li = Vec::with_capacity(run_cnt);
+    for _ in 0..run_cnt {
+      let data = build_chunk(32)?;
+      id_li.push(
+        manager
+          .write_run(0, &data, RunFilterKind::None, &mut ctx)
+          .await?,
+      );
+      if let Some(SpillBackend::Hio(dev)) = manager.device().as_deref() {
+        assert!(dev.open_file_cnt() <= 32);
+      }
+    }
+    for id in id_li {
+      let mut reader = SpillRunReader::open(&manager, id, &col_ty, None, &mut ctx)
+        .await?
+        .ok_or("missing run")?;
+      let mut seen = 0_usize;
+      while let Some(batch) = reader.next_chunk(&mut ctx).await? {
+        seen += batch.row_len();
+      }
+      assert_eq!(seen, 32);
+      if let Some(SpillBackend::Hio(dev)) = manager.device().as_deref() {
+        assert!(dev.open_file_cnt() <= 32);
+      }
+    }
+    match manager.device().as_deref() {
+      Some(SpillBackend::Hio(dev)) => {
+        assert!(dev.open_file_cnt() <= 32);
+        assert!(dev.close_cnt() >= 48);
+      }
+      None => return Err("device busy".into()),
+    }
+    manager.clear();
+    fs::remove_dir_all(&root).ok();
+    Ok::<_, Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

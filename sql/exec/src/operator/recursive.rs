@@ -131,8 +131,8 @@ pub struct PkLookupJoinExec<B: KvClient = TiKvClient> {
   inner_right_residual: Option<Predicate>,
   join_residual: Option<Predicate>,
   swap_output: bool,
-  /// Whether an outer row without an inner match is preserved with NULLs.
-  left_join: bool,
+  /// Effective join kind (`Inner`, `Left`, `Semi`, or `Anti`).
+  join_kind: JoinKind,
   /// Width of the inner row appended to each output row.
   inner_width: usize,
   out_ty: Vec<SqlType>,
@@ -183,13 +183,23 @@ impl<B: KvClient> PkLookupJoinExec<B> {
       inner_right_residual: cfg.inner_right_residual,
       join_residual: cfg.join_residual,
       swap_output: cfg.swap_output,
-      left_join: cfg.left_join,
+      join_kind: if cfg.left_join {
+        JoinKind::Left
+      } else {
+        JoinKind::Inner
+      },
       inner_width: cfg.inner_width,
       out_ty: cfg.out_ty,
       batch_size: 256,
       outer_buf: VecDeque::new(),
       outer_done: false,
     }
+  }
+
+  /// Overrides the join mode (`Inner`, `Left`, `Semi`, or `Anti`).
+  pub const fn with_join_kind(mut self, kind: JoinKind) -> Self {
+    self.join_kind = kind;
+    self
   }
 
   async fn fill_outer_batch<D: SqlDialect, P: SysViewHostSpi>(
@@ -318,14 +328,19 @@ impl<B: KvClient> PkLookupJoinExec<B> {
           row_slot_li.push(key_idx);
         }
       }
+      let is_semi_like = matches!(self.join_kind, JoinKind::Semi | JoinKind::Anti);
       if unique_handle_li.is_empty() && unique_prefix_li.is_empty() {
-        // Every outer key is `NULL`, so no lookup can match; a `LEFT JOIN`
-        // still emits its NULL-extended rows instead of dropping the batch.
-        if self.left_join {
-          let out_row_li: Vec<DataRow> = outer_batch
+        // Every outer key is `NULL`, so no lookup can match; `LEFT JOIN` emits
+        // NULL-extended rows and `ANTI` emits the unmatched outer rows as-is.
+        let out_row_li: Vec<DataRow> = match self.join_kind {
+          JoinKind::Left => outer_batch
             .into_iter()
             .map(|outer_row| self.null_extended(outer_row))
-            .collect();
+            .collect(),
+          JoinKind::Anti => outer_batch,
+          _ => Vec::new(),
+        };
+        if !out_row_li.is_empty() {
           return Ok(Some(DataChunk::from_row_iter(
             self.out_ty.clone(),
             out_row_li,
@@ -342,57 +357,61 @@ impl<B: KvClient> PkLookupJoinExec<B> {
             group.push(outer_index);
           }
         }
-        let mut out_bucket_li: Vec<Vec<DataRow>> =
-          (0..outer_batch.len()).map(|_| Vec::new()).collect();
-        let mut out_byte = 0usize;
+        struct ActivePrefix {
+          slot: usize,
+          cursor: Vec<u8>,
+          end: Option<Vec<u8>>,
+        }
+        let mut active_li: Vec<ActivePrefix> = Vec::with_capacity(unique_prefix_li.len());
         for (prefix_index, prefix) in unique_prefix_li.iter().enumerate() {
-          ctx.tick(prefix_index)?;
-          let Some(outer_index_li) = slot_outer_li.get(prefix_index) else {
-            continue;
-          };
-          if outer_index_li.is_empty() {
+          if slot_outer_li.get(prefix_index).is_some_and(Vec::is_empty) {
             continue;
           }
           let (begin, end) = PrefixRange::new(prefix.as_slice()).into_bound();
-          let mut cursor = begin;
-          loop {
-            ctx.checkpoint().await?;
-            let (keyspace_id, pair_li) = {
-              let mut txn = ctx.race(self.txn.lock()).await?;
-              let keyspace_id = txn.keyspace_id();
-              let pair_li = ctx
-                .race(self.store.scan_raw_dir(
-                  &mut txn,
-                  (Some(cursor.as_slice()), end.as_deref()),
-                  u32::try_from(PK_PREFIX_PAGE_ROW_CNT).unwrap_or(u32::MAX),
-                  false,
-                ))
-                .await?
-                .map_err(Error::from)?;
-              (keyspace_id, pair_li)
+          active_li.push(ActivePrefix {
+            slot: prefix_index,
+            cursor: begin,
+            end,
+          });
+        }
+        let mut matched_li: Vec<bool> = if is_semi_like {
+          vec![false; outer_batch.len()]
+        } else {
+          Vec::new()
+        };
+        let mut out_bucket_li: Vec<Vec<DataRow>> = if is_semi_like {
+          Vec::new()
+        } else {
+          (0..outer_batch.len()).map(|_| Vec::new()).collect()
+        };
+        let mut out_byte = 0usize;
+        let page_limit = u32::try_from(PK_PREFIX_PAGE_ROW_CNT).unwrap_or(u32::MAX);
+        while !active_li.is_empty() {
+          ctx.checkpoint().await?;
+          let page_li = {
+            let mut txn = ctx.race(self.txn.lock()).await?;
+            let bound_li: Vec<_> = active_li
+              .iter()
+              .map(|state| (Some(state.cursor.as_slice()), state.end.as_deref()))
+              .collect();
+            ctx
+              .race(self.store.scan_projected_row_range_page_li(
+                &mut txn,
+                &bound_li,
+                page_limit,
+                ctx.work_mem,
+                &self.projection,
+              ))
+              .await?
+              .map_err(Error::from)?
+          };
+          let mut next_active_li: Vec<ActivePrefix> = Vec::with_capacity(active_li.len());
+          for (mut state, (page_rows, next_begin)) in active_li.into_iter().zip(page_li) {
+            let Some(outer_index_li) = slot_outer_li.get(state.slot) else {
+              continue;
             };
-            let page_len = pair_li.len();
-            let next_cursor = match pair_li.last() {
-              Some((key, _)) => {
-                let handle = self
-                  .store
-                  .decode_row_handle(key)
-                  .map_err(Error::from)?
-                  .encode_handle();
-                Some(anydb_base::next_key(&handle))
-              }
-              None => None,
-            };
-            for (page_index, (key, raw)) in pair_li.into_iter().enumerate() {
+            for (page_index, inner_row) in page_rows.into_iter().enumerate() {
               ctx.tick(page_index)?;
-              let inner_row = self
-                .store
-                .decode_projected(
-                  &raw,
-                  &self.projection,
-                  anydb_store::RowKeyAad::new(keyspace_id, &key),
-                )
-                .map_err(Error::from)?;
               if let Some(pred) = &self.inner_scan_residual
                 && !pred.matches_in(&inner_row, ctx)?
               {
@@ -403,44 +422,82 @@ impl<B: KvClient> PkLookupJoinExec<B> {
               {
                 continue;
               }
+              let mut all_decided = is_semi_like;
               for &outer_index in outer_index_li {
+                if is_semi_like && matched_li.get(outer_index).copied().unwrap_or(false) {
+                  continue;
+                }
                 let Some(outer_row) = outer_batch.get(outer_index) else {
                   continue;
                 };
-                let combined = self.combine_row(outer_row, &inner_row);
-                if let Some(pred) = &self.join_residual
-                  && !pred.matches_in(&combined, ctx)?
-                {
-                  continue;
-                }
-                out_byte = out_byte.saturating_add(row_work_mem_byte(&combined));
-                ensure_work_mem(out_byte, ctx.work_mem)?;
-                if let Some(bucket) = out_bucket_li.get_mut(outer_index) {
-                  bucket.push(combined);
+                if let Some(pred) = &self.join_residual {
+                  let combined = self.combine_row(outer_row, &inner_row);
+                  if !pred.matches_in(&combined, ctx)? {
+                    all_decided = false;
+                    continue;
+                  }
+                  if is_semi_like {
+                    if let Some(flag) = matched_li.get_mut(outer_index) {
+                      *flag = true;
+                    }
+                  } else {
+                    out_byte = out_byte.saturating_add(row_work_mem_byte(&combined));
+                    ensure_work_mem(out_byte, ctx.work_mem)?;
+                    if let Some(bucket) = out_bucket_li.get_mut(outer_index) {
+                      bucket.push(combined);
+                    }
+                  }
+                } else if is_semi_like {
+                  if let Some(flag) = matched_li.get_mut(outer_index) {
+                    *flag = true;
+                  }
+                } else {
+                  let combined = self.combine_row(outer_row, &inner_row);
+                  out_byte = out_byte.saturating_add(row_work_mem_byte(&combined));
+                  ensure_work_mem(out_byte, ctx.work_mem)?;
+                  if let Some(bucket) = out_bucket_li.get_mut(outer_index) {
+                    bucket.push(combined);
+                  }
                 }
               }
+              if all_decided {
+                break;
+              }
             }
-            if page_len < PK_PREFIX_PAGE_ROW_CNT {
-              break;
+            if let Some(next) = next_begin
+              && next > state.cursor
+              && (!is_semi_like
+                || outer_index_li
+                  .iter()
+                  .any(|&idx| !matched_li.get(idx).copied().unwrap_or(false)))
+            {
+              state.cursor = next;
+              next_active_li.push(state);
             }
-            let Some(next_cursor) = next_cursor else {
-              break;
-            };
-            if next_cursor <= cursor {
-              break;
-            }
-            cursor = next_cursor;
           }
+          active_li = next_active_li;
         }
         let mut out_row_li = Vec::new();
         for (outer_index, outer_row) in outer_batch.into_iter().enumerate() {
           ctx.tick(outer_index)?;
+          if is_semi_like {
+            let matched = matched_li.get(outer_index).copied().unwrap_or(false);
+            let keep = if self.join_kind == JoinKind::Semi {
+              matched
+            } else {
+              !matched
+            };
+            if keep {
+              out_row_li.push(outer_row);
+            }
+            continue;
+          }
           let mut bucket = out_bucket_li
             .get_mut(outer_index)
             .map(take)
             .unwrap_or_default();
           if bucket.is_empty() {
-            if self.left_join {
+            if self.join_kind == JoinKind::Left {
               let row = self.null_extended(outer_row);
               push_pk_join_row(&mut out_row_li, &mut out_byte, row, ctx.work_mem)?;
             }
@@ -496,24 +553,38 @@ impl<B: KvClient> PkLookupJoinExec<B> {
           .and_then(|slot_idx| resolved_li.get(slot_idx))
           .map_or(&[][..], Vec::as_slice);
         if inner_row_li.is_empty() {
-          if self.left_join {
-            out_row_li.push(self.null_extended(outer_row));
+          match self.join_kind {
+            JoinKind::Left => out_row_li.push(self.null_extended(outer_row)),
+            JoinKind::Anti => out_row_li.push(outer_row),
+            _ => {}
           }
           continue;
         }
         let mut matched = false;
         for inner_row in inner_row_li {
-          let combined = self.combine_row(&outer_row, inner_row);
-          if let Some(pred) = &self.join_residual
-            && !pred.matches_in(&combined, ctx)?
-          {
-            continue;
+          if let Some(pred) = &self.join_residual {
+            let combined = self.combine_row(&outer_row, inner_row);
+            if !pred.matches_in(&combined, ctx)? {
+              continue;
+            }
+            matched = true;
+            if is_semi_like {
+              break;
+            }
+            out_row_li.push(combined);
+          } else {
+            matched = true;
+            if is_semi_like {
+              break;
+            }
+            out_row_li.push(self.combine_row(&outer_row, inner_row));
           }
-          matched = true;
-          out_row_li.push(combined);
         }
-        if !matched && self.left_join {
-          out_row_li.push(self.null_extended(outer_row));
+        match self.join_kind {
+          JoinKind::Semi if matched => out_row_li.push(outer_row),
+          JoinKind::Anti if !matched => out_row_li.push(outer_row),
+          JoinKind::Left if !matched => out_row_li.push(self.null_extended(outer_row)),
+          _ => {}
         }
       }
       if !out_row_li.is_empty() {

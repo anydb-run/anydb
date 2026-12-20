@@ -215,21 +215,26 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       && !self.state.forbid_one_pc
       && CommitPlan::one_pc_fits(key_li.len(), mutation_byte)
     {
-      let mut key_ref_li: Vec<_> = key_li.iter().map(Vec::as_slice).collect();
-      write_region_cnt = Some(self.commit_region_cnt(&key_ref_li).await?);
-      if write_region_cnt == Some(1) && !unmutated_lock_li.is_empty() {
-        let extra: usize = unmutated_lock_li
-          .iter()
-          .map(|key| key.len() + prefix_len)
-          .sum();
-        if CommitPlan::one_pc_fits(
-          key_ref_li.len() + unmutated_lock_li.len(),
-          mutation_byte + extra,
-        ) {
-          key_ref_li.extend(unmutated_lock_li.iter().map(Vec::as_slice));
-          fold_lock = self.commit_region_cnt(&key_ref_li).await? == 1;
-          if fold_lock {
-            mutation_byte += extra;
+      if key_li.len() == 1 && unmutated_lock_li.is_empty() {
+        // A single written key without extra read-only locks always spans one region.
+        write_region_cnt = Some(1);
+      } else {
+        let mut key_ref_li: Vec<_> = key_li.iter().map(Vec::as_slice).collect();
+        write_region_cnt = Some(self.commit_region_cnt(&key_ref_li).await?);
+        if write_region_cnt == Some(1) && !unmutated_lock_li.is_empty() {
+          let extra: usize = unmutated_lock_li
+            .iter()
+            .map(|key| key.len() + prefix_len)
+            .sum();
+          if CommitPlan::one_pc_fits(
+            key_ref_li.len() + unmutated_lock_li.len(),
+            mutation_byte + extra,
+          ) {
+            key_ref_li.extend(unmutated_lock_li.iter().map(Vec::as_slice));
+            fold_lock = self.commit_region_cnt(&key_ref_li).await? == 1;
+            if fold_lock {
+              mutation_byte += extra;
+            }
           }
         }
       }

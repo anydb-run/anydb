@@ -130,8 +130,12 @@ fn estimate_range_const_sel(
   0.33
 }
 
-/// PostgreSQL fallback selectivity for a pattern without usable prefix bounds.
-const DEFAULT_MATCH_SELECTIVITY: f64 = 0.005;
+/// Fallback selectivity for a pattern without usable prefix bounds.
+///
+/// Calibrated to 0.05 (5%) instead of PostgreSQL's 0.005 so leading-wildcard
+/// filters such as TPC-H Q9's `p_name LIKE '%green%'` are not underestimated
+/// by ~10x during multi-way join ordering.
+const DEFAULT_MATCH_SELECTIVITY: f64 = 0.05;
 
 fn estimate_like_fallback(plan: &PlanRef<'_>, val_expr: ExprId) -> f64 {
   match const_text(plan, val_expr) {
@@ -144,8 +148,7 @@ fn estimate_like_fallback(plan: &PlanRef<'_>, val_expr: ExprId) -> f64 {
 ///
 /// A fixed prefix narrower than the whole pattern uses the column's
 /// memcomparable byte histogram; a leading wildcard, non-constant pattern, or
-/// un-encodable bound falls back to PostgreSQL's `DEFAULT_MATCH_SEL` instead
-/// of a coarse constant, so wildcard filters still drive join ordering.
+/// un-encodable bound falls back to [`DEFAULT_MATCH_SELECTIVITY`].
 fn estimate_like_sel(
   plan: &PlanRef<'_>,
   col_stat: &ColumnStat,
