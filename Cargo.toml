@@ -465,3 +465,11 @@ incremental = false
 debug = "line-tables-only"
 strip = "none"
 panic = "unwind"
+
+[profile.perf]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+strip = "none"
