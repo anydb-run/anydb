@@ -367,7 +367,7 @@ pub(crate) fn row_handle_of(
   let raw = row
     .get(projection.len())
     .ok_or(Error::Invalid("row handle slot is missing"))?;
-  handle_from_datum(raw, store.meta().handle_kind())
+  handle_from_datum(raw, store.handle_layout().handle_kind())
 }
 
 /// Decodes one raw storage handle carried by a scanned row.

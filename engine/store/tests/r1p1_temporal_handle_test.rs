@@ -93,7 +93,7 @@ fn integer_primary_key_keeps_the_native_handle() -> TestResult {
   let mut meta = base_meta(vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
   meta.constraint_li = vec![primary_key(ColId::new(1))];
   let store = TableStore::new(meta, ColId::new(1))?;
-  assert_eq!(store.meta().handle_kind(), HandleKind::IntHandle);
+  assert_eq!(store.meta().try_handle_kind()?, HandleKind::IntHandle);
   let handle = Handle::Int(-7);
   assert_eq!(store.decode_row_handle(&store.row_key(&handle))?, handle);
   Ok(())
@@ -112,7 +112,7 @@ fn eight_byte_common_primary_key_is_not_decoded_as_integer() -> TestResult {
   pk.col_li = (2..=4).map(ColId::new).collect();
   meta.constraint_li = vec![pk];
   let store = TableStore::new(meta, ColId::new(1))?;
-  assert_eq!(store.meta().handle_kind(), HandleKind::CommonHandle);
+  assert_eq!(store.meta().try_handle_kind()?, HandleKind::CommonHandle);
 
   let handle = Handle::Common(vec![0_u8; 8]);
   assert_eq!(store.decode_row_handle(&store.row_key(&handle))?, handle);
@@ -128,6 +128,6 @@ fn composite_primary_key_is_a_common_handle() -> TestResult {
   let mut pk = primary_key(ColId::new(1));
   pk.col_li.push(ColId::new(2));
   meta.constraint_li = vec![pk];
-  assert_eq!(meta.handle_kind(), HandleKind::CommonHandle);
+  assert_eq!(meta.try_handle_kind()?, HandleKind::CommonHandle);
   Ok(())
 }

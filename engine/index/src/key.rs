@@ -705,43 +705,6 @@ pub fn index_prefix(
   Ok(out.into_vec())
 }
 
-/// Writes one full index key into a stack buffer.
-pub fn index_key_into(
-  phys_table_id: i64,
-  index_id: IndexId,
-  scope_id: Option<ScopeId>,
-  encoded_col: &[u8],
-  handle_tail: Option<&[u8]>,
-  out: &mut IndexKeyBuf,
-) -> Result<()> {
-  index_prefix_into(phys_table_id, index_id, scope_id, out)?;
-  out.extend_from_slice(encoded_col);
-  if let Some(handle) = handle_tail {
-    out.extend_from_slice(handle);
-  }
-  Ok(())
-}
-
-/// Builds one full index key.
-pub fn index_key(
-  phys_table_id: i64,
-  index_id: IndexId,
-  scope_id: Option<ScopeId>,
-  encoded_col: &[u8],
-  handle_tail: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-  let mut out = IndexKeyBuf::new();
-  index_key_into(
-    phys_table_id,
-    index_id,
-    scope_id,
-    encoded_col,
-    handle_tail,
-    &mut out,
-  )?;
-  Ok(out.into_vec())
-}
-
 /// Half-open range covering every entry of one index.
 pub fn index_range(
   phys_table_id: i64,

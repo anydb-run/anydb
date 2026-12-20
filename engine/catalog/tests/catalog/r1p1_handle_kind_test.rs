@@ -69,7 +69,7 @@ fn handle_kind_survives_descriptor_roundtrip() -> TestResult {
     let meta = meta_with(pg_type);
     let raw = meta.encode(1)?;
     let decoded = TableMeta::decode(&raw)?;
-    assert_eq!(decoded.handle_kind(), expected);
+    assert_eq!(decoded.try_handle_kind()?, expected);
     assert_eq!(decoded, meta);
   }
   Ok(())

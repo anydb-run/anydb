@@ -15,9 +15,9 @@ use super::{
 };
 use crate::opt::order::index_order_col_li;
 
+/// Shared proven facts and worst-case bounds for any access-path candidate.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct EvalFacts<'a> {
-  source: AccessSource<'a>,
+pub(super) struct ScoredFacts<'a> {
   key_col_li: &'a [ColId],
   pub(super) eq_prefix_len: usize,
   pub(super) range_after_prefix: bool,
@@ -28,9 +28,100 @@ pub(super) struct EvalFacts<'a> {
   bound: AccessBound,
 }
 
-impl EvalFacts<'_> {
+impl ScoredFacts<'_> {
   fn key_width(self) -> usize {
     self.key_col_li.len()
+  }
+
+  fn is_match(self) -> bool {
+    self.eq_prefix_len > 0 || self.range_after_prefix || self.covering || self.ordered
+  }
+}
+
+/// Typed candidate facts for one secondary index before any path widening.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndexEvalFacts<'a> {
+  index: &'a IndexMeta,
+  metrics: ScoredFacts<'a>,
+}
+
+impl<'a> IndexEvalFacts<'a> {
+  pub(super) fn is_match(self) -> bool {
+    self.metrics.is_match()
+  }
+
+  pub(super) fn into_choice(self) -> IndexChoice<'a> {
+    IndexChoice {
+      index: self.index,
+      eq_prefix_len: self.metrics.eq_prefix_len,
+      range_after_prefix: self.metrics.range_after_prefix,
+      covering: self.metrics.covering,
+      ordered: self.metrics.ordered,
+      bound: self.metrics.bound,
+    }
+  }
+
+  /// Promotes a secondary-index candidate for mixed access-path comparison.
+  pub(super) fn into_access_facts(self) -> AccessEvalFacts<'a> {
+    AccessEvalFacts {
+      source: AccessSource::Index(self.index),
+      metrics: self.metrics,
+    }
+  }
+}
+
+/// Candidate facts widened to compare table/primary-key and index paths.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AccessEvalFacts<'a> {
+  source: AccessSource<'a>,
+  metrics: ScoredFacts<'a>,
+}
+
+impl<'a> AccessEvalFacts<'a> {
+  pub(super) fn new(source: AccessSource<'a>, metrics: ScoredFacts<'a>) -> Self {
+    Self { source, metrics }
+  }
+
+  pub(super) fn into_choice(self) -> AccessChoice<'a> {
+    AccessChoice {
+      source: self.source,
+      eq_prefix_len: self.metrics.eq_prefix_len,
+      range_after_prefix: self.metrics.range_after_prefix,
+      covering: self.metrics.covering,
+      ordered: self.metrics.ordered,
+      bound: self.metrics.bound,
+    }
+  }
+}
+
+pub(super) trait CandidateFacts<'a>: Copy {
+  fn metrics(self) -> ScoredFacts<'a>;
+  fn source_rank(self) -> u8;
+  fn source_id(self) -> u64;
+  fn same_expr_source(self, other: Self) -> bool;
+}
+
+impl<'a> CandidateFacts<'a> for IndexEvalFacts<'a> {
+  fn metrics(self) -> ScoredFacts<'a> {
+    self.metrics
+  }
+
+  fn source_rank(self) -> u8 {
+    1
+  }
+
+  fn source_id(self) -> u64 {
+    self.index.index_id.get()
+  }
+
+  fn same_expr_source(self, other: Self) -> bool {
+    self.index.index_id == other.index.index_id
+  }
+}
+
+impl<'a> CandidateFacts<'a> for AccessEvalFacts<'a> {
+  fn metrics(self) -> ScoredFacts<'a> {
+    self.metrics
   }
 
   fn source_rank(self) -> u8 {
@@ -46,30 +137,12 @@ impl EvalFacts<'_> {
       AccessSource::PrimaryKey | AccessSource::TableScan => u64::MAX,
     }
   }
-}
 
-pub(super) fn facts_to_index_choice<'a>(facts: EvalFacts<'a>) -> IndexChoice<'a> {
-  let AccessSource::Index(index) = facts.source else {
-    unreachable!("secondary-index facts always carry an index")
-  };
-  IndexChoice {
-    index,
-    eq_prefix_len: facts.eq_prefix_len,
-    range_after_prefix: facts.range_after_prefix,
-    covering: facts.covering,
-    ordered: facts.ordered,
-    bound: facts.bound,
-  }
-}
-
-pub(super) fn facts_to_access_choice<'a>(facts: EvalFacts<'a>) -> AccessChoice<'a> {
-  AccessChoice {
-    source: facts.source,
-    eq_prefix_len: facts.eq_prefix_len,
-    range_after_prefix: facts.range_after_prefix,
-    covering: facts.covering,
-    ordered: facts.ordered,
-    bound: facts.bound,
+  fn same_expr_source(self, other: Self) -> bool {
+    match (self.source, other.source) {
+      (AccessSource::Index(left), AccessSource::Index(right)) => left.index_id == right.index_id,
+      (left, right) => left == right,
+    }
   }
 }
 
@@ -78,7 +151,7 @@ pub(super) fn evaluate_index_facts<'a>(
   index: &'a IndexMeta,
   probe: &IndexProbe<'_>,
   limit: Option<u64>,
-) -> Option<EvalFacts<'a>> {
+) -> Option<IndexEvalFacts<'a>> {
   if !is_index_usable(index) {
     return None;
   }
@@ -147,12 +220,12 @@ pub(super) fn evaluate_index_facts<'a>(
     }),
   };
   let expr_match = is_expr.then_some((eq, range));
-  Some(evaluate_candidate(
+  let metrics = evaluate_candidate(
     meta,
     probe,
     limit,
     CandidateSpec {
-      source: AccessSource::Index(index),
+      no_lookup_source: BoundSource::COVERING_INDEX,
       key_col_li: &index.key_col_li,
       unique: index.unique,
       is_expr,
@@ -162,11 +235,12 @@ pub(super) fn evaluate_index_facts<'a>(
       no_lookup: covering,
       ordered,
     },
-  ))
+  );
+  Some(IndexEvalFacts { index, metrics })
 }
 
 pub(super) struct CandidateSpec<'a> {
-  pub(super) source: AccessSource<'a>,
+  pub(super) no_lookup_source: BoundSource,
   pub(super) key_col_li: &'a [ColId],
   pub(super) unique: bool,
   pub(super) is_expr: bool,
@@ -182,9 +256,9 @@ pub(super) fn evaluate_candidate<'a>(
   probe: &IndexProbe<'_>,
   limit: Option<u64>,
   spec: CandidateSpec<'a>,
-) -> EvalFacts<'a> {
+) -> ScoredFacts<'a> {
   let CandidateSpec {
-    source,
+    no_lookup_source,
     key_col_li,
     unique,
     is_expr,
@@ -246,12 +320,7 @@ pub(super) fn evaluate_candidate<'a>(
   }
   let mut row_source = BoundSource::NONE;
   let mut row_fetch = if no_lookup {
-    row_source = row_source
-      | if matches!(source, AccessSource::Index(_)) {
-        BoundSource::COVERING_INDEX
-      } else {
-        BoundSource::PRIMARY_KEY_PATH
-      };
+    row_source = row_source | no_lookup_source;
     BoundCount::AtMost(0)
   } else if unique_point {
     row_source = row_source | BoundSource::UNIQUE_CONSTRAINT;
@@ -280,8 +349,7 @@ pub(super) fn evaluate_candidate<'a>(
   if order_requested && !ordered {
     missing = missing | MissingInfo::SORT_INPUT_CARDINALITY;
   }
-  EvalFacts {
-    source,
+  ScoredFacts {
     key_col_li,
     eq_prefix_len,
     range_after_prefix,
@@ -302,11 +370,11 @@ pub(super) fn evaluate_candidate<'a>(
   }
 }
 
-pub(super) fn choose_best_facts<'a>(facts_li: &[EvalFacts<'a>]) -> Option<EvalFacts<'a>> {
+pub(super) fn choose_best_facts<'a, T: CandidateFacts<'a>>(facts_li: &[T]) -> Option<T> {
   if facts_li.is_empty() {
     return None;
   }
-  let mut survivor_li: Vec<EvalFacts<'a>> = Vec::with_capacity(facts_li.len());
+  let mut survivor_li: Vec<T> = Vec::with_capacity(facts_li.len());
   for (idx, &candidate) in facts_li.iter().enumerate() {
     let dominated = facts_li
       .iter()
@@ -332,26 +400,30 @@ pub(super) fn choose_best_facts<'a>(facts_li: &[EvalFacts<'a>]) -> Option<EvalFa
 
 /// Whether every proven bound of `a` is no worse than `b`, with at least one
 /// strict improvement.
-fn dominates(a: EvalFacts<'_>, b: EvalFacts<'_>) -> bool {
+fn dominates<'a, T: CandidateFacts<'a>>(a: T, b: T) -> bool {
+  let am = a.metrics();
+  let bm = b.metrics();
   let (key_le, key_lt) = key_read_le(a, b);
-  let row_le = a.bound.row_fetch <= b.bound.row_fetch;
-  let sort_le = a.bound.sort_rows <= b.bound.sort_rows;
-  let round_le = a.bound.serial_rounds <= b.bound.serial_rounds;
+  let row_le = am.bound.row_fetch <= bm.bound.row_fetch;
+  let sort_le = am.bound.sort_rows <= bm.bound.sort_rows;
+  let round_le = am.bound.serial_rounds <= bm.bound.serial_rounds;
   let strict = key_lt
-    || a.bound.row_fetch < b.bound.row_fetch
-    || a.bound.sort_rows < b.bound.sort_rows
-    || a.bound.serial_rounds < b.bound.serial_rounds;
+    || am.bound.row_fetch < bm.bound.row_fetch
+    || am.bound.sort_rows < bm.bound.sort_rows
+    || am.bound.serial_rounds < bm.bound.serial_rounds;
   key_le && row_le && sort_le && round_le && strict
 }
 
 /// Compares key-read bounds. When both are `Unknown`, the matched predicate
 /// set must also be a subset of the other path's scanned rows.
-fn key_read_le(a: EvalFacts<'_>, b: EvalFacts<'_>) -> (bool, bool) {
-  match a.bound.key_read.cmp(&b.bound.key_read) {
+fn key_read_le<'a, T: CandidateFacts<'a>>(a: T, b: T) -> (bool, bool) {
+  let am = a.metrics();
+  let bm = b.metrics();
+  match am.bound.key_read.cmp(&bm.bound.key_read) {
     Ordering::Less => (true, true),
     Ordering::Greater => (false, false),
     Ordering::Equal => {
-      if a.bound.key_read != BoundCount::Unknown {
+      if am.bound.key_read != BoundCount::Unknown {
         return (true, false);
       }
       let ab = constraints_imply(a, b);
@@ -361,7 +433,7 @@ fn key_read_le(a: EvalFacts<'_>, b: EvalFacts<'_>) -> (bool, bool) {
   }
 }
 
-fn constraint_li(facts: EvalFacts<'_>) -> Vec<(ColId, PredClass)> {
+fn constraint_li(facts: ScoredFacts<'_>) -> Vec<(ColId, PredClass)> {
   let mut out = Vec::with_capacity(facts.eq_prefix_len + 1);
   for &col_id in facts.key_col_li.iter().take(facts.eq_prefix_len) {
     out.push((col_id, PredClass::Eq));
@@ -383,18 +455,17 @@ fn constraint_strength(class: PredClass) -> u8 {
 }
 
 /// Whether every row matched by `a`'s key span is also inside `b`'s key span.
-fn constraints_imply(a: EvalFacts<'_>, b: EvalFacts<'_>) -> bool {
-  if a.is_expr || b.is_expr {
-    if a.expr_class != b.expr_class {
+fn constraints_imply<'a, T: CandidateFacts<'a>>(a: T, b: T) -> bool {
+  let am = a.metrics();
+  let bm = b.metrics();
+  if am.is_expr || bm.is_expr {
+    if am.expr_class != bm.expr_class {
       return false;
     }
-    return match (a.source, b.source) {
-      (AccessSource::Index(left), AccessSource::Index(right)) => left.index_id == right.index_id,
-      (left, right) => left == right,
-    };
+    return a.same_expr_source(b);
   }
-  let a_li = constraint_li(a);
-  let b_li = constraint_li(b);
+  let a_li = constraint_li(am);
+  let b_li = constraint_li(bm);
   b_li.iter().all(|&(col_id, b_class)| {
     a_li.iter().any(|&(a_col, a_class)| {
       a_col == col_id && constraint_strength(a_class) >= constraint_strength(b_class)
@@ -407,18 +478,20 @@ fn constraints_imply(a: EvalFacts<'_>, b: EvalFacts<'_>) -> bool {
 /// This is a structural ordering of proven facts, not an empirical cost: key
 /// read bound and predicate narrowing first, then sort memory, row lookups,
 /// covering, serial stages, candidate kind, key width and identity.
-fn tie_break_better(a: EvalFacts<'_>, b: EvalFacts<'_>) -> bool {
-  a.bound
+fn tie_break_better<'a, T: CandidateFacts<'a>>(a: T, b: T) -> bool {
+  let am = a.metrics();
+  let bm = b.metrics();
+  am.bound
     .key_read
-    .cmp(&b.bound.key_read)
-    .then_with(|| b.eq_prefix_len.cmp(&a.eq_prefix_len))
-    .then_with(|| b.range_after_prefix.cmp(&a.range_after_prefix))
-    .then_with(|| a.bound.sort_rows.cmp(&b.bound.sort_rows))
-    .then_with(|| a.bound.row_fetch.cmp(&b.bound.row_fetch))
-    .then_with(|| b.covering.cmp(&a.covering))
-    .then_with(|| b.ordered.cmp(&a.ordered))
+    .cmp(&bm.bound.key_read)
+    .then_with(|| bm.eq_prefix_len.cmp(&am.eq_prefix_len))
+    .then_with(|| bm.range_after_prefix.cmp(&am.range_after_prefix))
+    .then_with(|| am.bound.sort_rows.cmp(&bm.bound.sort_rows))
+    .then_with(|| am.bound.row_fetch.cmp(&bm.bound.row_fetch))
+    .then_with(|| bm.covering.cmp(&am.covering))
+    .then_with(|| bm.ordered.cmp(&am.ordered))
     .then_with(|| a.source_rank().cmp(&b.source_rank()))
-    .then_with(|| a.key_width().cmp(&b.key_width()))
+    .then_with(|| am.key_width().cmp(&bm.key_width()))
     .then_with(|| a.source_id().cmp(&b.source_id()))
     == Ordering::Less
 }

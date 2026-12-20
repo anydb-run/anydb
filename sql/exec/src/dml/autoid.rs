@@ -223,7 +223,7 @@ pub(crate) fn compile_probe_li(
       pred.clone(),
       expr,
     )?
-    .with_handle_kind(meta.handle_kind());
+    .with_handle_kind(store.handle_layout().handle_kind());
     out.push(UniqueProbe {
       meta: index.clone(),
       pred,
@@ -311,7 +311,7 @@ pub(crate) fn unique_probe_key_slot_li(
       out.push(None);
       continue;
     }
-    let probe_handle = dummy_probe_handle(probe.spec.handle_kind);
+    let probe_handle = dummy_probe_handle(probe.spec.handle_kind());
     let Some(entry) = probe.spec.entry(&index_row, &probe_handle)? else {
       out.push(None);
       continue;
@@ -337,7 +337,7 @@ fn dummy_probe_handle(kind: HandleKind) -> Handle {
 /// under `NULLS DISTINCT`.
 fn demoted_entry(probe: &UniqueProbe, entry: &IndexEntry) -> bool {
   if probe.spec.include_col_li.is_empty() {
-    let expected = match probe.spec.handle_kind {
+    let expected = match probe.spec.handle_kind() {
       HandleKind::IntHandle => NON_UNIQUE_INDEX_VALUE.as_slice(),
       HandleKind::CommonHandle => CLUSTERED_NON_UNIQUE_INDEX_VALUE.as_slice(),
     };
@@ -389,7 +389,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     }
     let probe_handle = own_handle
       .cloned()
-      .unwrap_or_else(|| dummy_probe_handle(probe.spec.handle_kind));
+      .unwrap_or_else(|| dummy_probe_handle(probe.spec.handle_kind()));
     let Some(entry) = probe.spec.entry(&index_row, &probe_handle)? else {
       continue;
     };

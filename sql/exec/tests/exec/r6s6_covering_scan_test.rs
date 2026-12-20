@@ -16,7 +16,7 @@ use anydb_exec::{
   ExecContext, ExecutorMeta, IndexLookUpExec, PhysExec, Predicate, Result as ExecResult,
   ScalarExpr, ScanExec,
 };
-use anydb_index::{Handle, IndexSpec, LOCAL_INCLUDE_TAG, Row, index_key};
+use anydb_index::{Handle, IndexSpec, LOCAL_INCLUDE_TAG, Row, index_prefix};
 use anydb_kv::{
   CoprBatch, CoprClient, CoprReq, CoprValue, DestroyReq, ExecNode, GetReq, KeyspaceCodec, KvClient,
   KvIdentity, KvResult, Route, ScanLockReq, ScanLockResp, ScanReq,
@@ -692,7 +692,9 @@ fn covering_scan_rejects_out_of_range_date_and_bool() -> TestResult {
       encode_key(&KeyDatum::Int(bool_wire), &mut col_raw)?;
       let mut tail = Vec::new();
       Handle::Int(id).write_index_tail(&mut tail);
-      let key = index_key(meta.phys_table_id, idx.index_id, None, &col_raw, Some(&tail))?;
+      let mut key = index_prefix(meta.phys_table_id, idx.index_id, None)?;
+      key.extend_from_slice(&col_raw);
+      key.extend_from_slice(&tail);
       let mut val = vec![LOCAL_INCLUDE_TAG];
       encode_value(&KeyDatum::Int(date_wire), &mut val)?;
       txn.put(&key, &val)?;

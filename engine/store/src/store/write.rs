@@ -370,7 +370,7 @@ impl TableStore {
         let duplicate = page_key_set.contains(entry.key.as_slice())
           || txn.local_key_state(entry.key.as_slice()) == LocalKeyState::Occupied;
         if duplicate {
-          return Err(Error::Index(IndexError::UniqueViolation(spec.index_id)));
+          return Err(Error::Index(IndexError::UniqueViolation(spec.index_id())));
         }
         page_key_set.insert(entry.key.as_slice());
       }

@@ -468,6 +468,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
     force_rls,
     owner,
   };
+  let _ = meta.handle_layout()?;
   Ok((header, meta, ext_li))
 }
 

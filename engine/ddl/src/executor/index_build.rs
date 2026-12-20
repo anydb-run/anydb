@@ -59,6 +59,7 @@ pub(super) fn validate_build(
       ));
     }
   }
+  let _ = meta.handle_layout()?;
   if meta.column(handle_col).is_none() {
     return Err(Error::InvalidTable(
       "handle column is not part of the table",

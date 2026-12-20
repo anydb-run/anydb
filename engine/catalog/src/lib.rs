@@ -81,11 +81,11 @@ pub use lease::{
 pub use meta_stream::MetaStream;
 pub use model::{
   ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumLabelMeta, EnumOidExt,
-  EnumTypeMeta, FkAction, FkMatch, ForeignKeyMeta, GeneratedKind, IndexKeyAttr, IndexKind,
-  IndexMeta, IndexState, MariaDbTableExt, MetaKind, MetaObject, MetaObjectKey, OBJ_HEADER_LEN,
-  ObjHeader, OracleTableExt, OrgPolicy, PartitionMeta, PgTableExt, ReplicaIdentity, SCHEMA_VER_LEN,
-  SchemaDiff, SchemaDiffKind, SchemaState, SchemaVer, TableExt, TableExtList, TableKey, TableMeta,
-  handle_col, is_int_handle_type,
+  EnumTypeMeta, FkAction, FkMatch, ForeignKeyMeta, GeneratedKind, HandleLayout, IndexKeyAttr,
+  IndexKind, IndexMeta, IndexState, MariaDbTableExt, MetaKind, MetaObject, MetaObjectKey,
+  OBJ_HEADER_LEN, ObjHeader, OracleTableExt, OrgPolicy, PartitionMeta, PgTableExt,
+  ReplicaIdentity, SCHEMA_VER_LEN, SchemaDiff, SchemaDiffKind, SchemaState, SchemaVer, TableExt,
+  TableExtList, TableKey, TableMeta, handle_col, is_int_handle_type, try_handle_col,
 };
 pub use node_watch::{NodeLeaseState, NodeLeaseWatch, decode_live_cancel_signal};
 pub use table_lock::{

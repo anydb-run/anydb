@@ -572,7 +572,7 @@ fn compile_dag_scan(
       // possible so TiKV stays key-only, otherwise keep one physical column.
       if col_li.is_empty()
         && table.scope_id.is_none()
-        && table.handle_kind() == HandleKind::IntHandle
+        && table.try_handle_kind()? == HandleKind::IntHandle
       {
         let mut dag = DagPlan::table_scan(table.phys_table_id, vec![synthetic_handle_column()]);
         if *desc {

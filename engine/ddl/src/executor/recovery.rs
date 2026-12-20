@@ -9,13 +9,13 @@
 use std::collections::hash_map::Entry;
 
 use anydb_base::TimeoutBudget;
-use anydb_catalog::IndexKind;
+use anydb_catalog::{IndexKind, try_handle_col};
 use anydb_kv::{GcPd, KvClient};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  DdlCall, DdlExecutor, IndexBuildReq, NoGinHost, handle_col,
+  DdlCall, DdlExecutor, IndexBuildReq, NoGinHost,
   index::{ResumeIndexCall, cleanup_budget},
   load_table,
 };
@@ -148,7 +148,7 @@ impl<B: KvClient> DdlExecutor<B> {
         ResumeIndexCall {
           meta: &meta,
           job: &mut job,
-          handle_col: handle_col(&meta),
+          handle_col: try_handle_col(&meta)?,
           batch: RECOVERY_BATCH,
           preserve_on_abort: true,
         },

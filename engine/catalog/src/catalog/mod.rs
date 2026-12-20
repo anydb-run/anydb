@@ -467,6 +467,7 @@ fn validate_table(meta: &TableMeta) -> Result<()> {
       });
     }
   }
+  let _ = meta.handle_layout()?;
   if meta.pg_oid != 0 && meta.pg_oid < FIRST_USER_OID {
     return Err(Error::ReservedOid { oid: meta.pg_oid });
   }

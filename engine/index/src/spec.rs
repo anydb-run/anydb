@@ -8,11 +8,7 @@
 //! to non-unique and appends the handle, while `NULLS NOT DISTINCT` keeps the
 //! strict key and enforces uniqueness across `NULL` groups.
 
-use core::cell::OnceCell;
-
-use anydb_base::{
-  ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, OwnedDatum, ScopeId, SqlDecimal, SqlType,
-};
+use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, ScopeId, SqlType};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{CLUSTERED_NON_UNIQUE_INDEX_VALUE, NON_UNIQUE_INDEX_VALUE};
 
@@ -24,10 +20,10 @@ use crate::{
     LOCAL_UNIQUE_INCLUDE_INT_HEAD_LEN, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue,
     decode_covering_key_into, decode_covering_value_into, decode_index_tail, decode_key_datum_li,
     decode_value_datum_li, encode_key_col_into, encode_unique_value, encode_value_datum,
-    index_prefix, index_range, parse_entry_value, validate_include_value, validate_index_tail,
-    validate_layout,
+    parse_entry_value, validate_include_value, validate_index_tail,
   },
   row::RowView,
+  spec_layout::{IndexLayoutState, opt_datum_same_repr},
 };
 
 /// Decoded view of one entry, enough for an index-only local scan.
@@ -42,18 +38,12 @@ pub struct DecodedIndexEntry {
 }
 
 /// Everything maintenance needs to know about one index.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexSpec {
-  /// Org owning the table.
-  pub org_id: OrgId,
-  /// Physical table id, shared (Mode A) or dedicated (Mode B).
-  pub phys_table_id: i64,
-  /// Mode A isolation scope.
-  pub scope_id: Option<ScopeId>,
+  /// Immutable validated identity, prefix and range.
+  layout: IndexLayoutState,
   /// Table row-handle form, used to decode the handle tail of an entry.
-  pub handle_kind: HandleKind,
-  /// Index identifier.
-  pub index_id: IndexId,
+  handle_kind: HandleKind,
   /// Key columns, used when no expression key is present.
   pub key_col_li: Vec<ColId>,
   /// Optional collation and operator class qualifiers aligned with
@@ -71,27 +61,6 @@ pub struct IndexSpec {
   pub pred: Option<ExprPlan>,
   /// Compiled expression key.
   pub expr: Option<ExprPlan>,
-  /// Lazily materialized shared key prefix, so every entry and decode reuses
-  /// one layout validation and one encoded prefix.
-  prefix: OnceCell<Vec<u8>>,
-}
-
-impl PartialEq for IndexSpec {
-  fn eq(&self, other: &Self) -> bool {
-    self.org_id == other.org_id
-      && self.phys_table_id == other.phys_table_id
-      && self.scope_id == other.scope_id
-      && self.handle_kind == other.handle_kind
-      && self.index_id == other.index_id
-      && self.key_col_li == other.key_col_li
-      && self.key_attr_li == other.key_attr_li
-      && self.include_col_li == other.include_col_li
-      && self.unique == other.unique
-      && self.nulls_not_distinct == other.nulls_not_distinct
-      && self.state == other.state
-      && self.pred == other.pred
-      && self.expr == other.expr
-  }
 }
 
 impl Eq for IndexSpec {}
@@ -106,11 +75,8 @@ impl IndexSpec {
     key_col_li: Vec<ColId>,
   ) -> Self {
     Self {
-      org_id,
-      phys_table_id,
-      scope_id,
+      layout: IndexLayoutState::new(org_id, phys_table_id, scope_id, index_id),
       handle_kind: HandleKind::IntHandle,
-      index_id,
       key_col_li,
       key_attr_li: Vec::new(),
       include_col_li: Vec::new(),
@@ -119,21 +85,78 @@ impl IndexSpec {
       state: IndexState::Public,
       pred: None,
       expr: None,
-      prefix: OnceCell::new(),
     }
   }
 
-  /// Shared key prefix, materialized once per specification.
+  /// Org owning the table.
+  #[inline]
+  pub const fn org_id(&self) -> OrgId {
+    self.layout.org_id()
+  }
+
+  /// Physical table id, shared (Mode A) or dedicated (Mode B).
+  #[inline]
+  pub const fn phys_table_id(&self) -> i64 {
+    self.layout.phys_table_id()
+  }
+
+  /// Mode A isolation scope.
+  #[inline]
+  pub const fn scope_id(&self) -> Option<ScopeId> {
+    self.layout.scope_id()
+  }
+
+  /// Index identifier.
+  #[inline]
+  pub const fn index_id(&self) -> IndexId {
+    self.layout.index_id()
+  }
+
+  /// Table row-handle form.
+  #[inline]
+  pub const fn handle_kind(&self) -> HandleKind {
+    self.handle_kind
+  }
+
+  /// Rebuilds this specification for a new physical target without mutating `self`.
+  pub fn retarget(
+    &self,
+    phys_table_id: i64,
+    scope_id: Option<ScopeId>,
+    index_id: IndexId,
+  ) -> Result<Self> {
+    let layout = IndexLayoutState::try_new(self.org_id(), phys_table_id, scope_id, index_id)?;
+    let mut rebuilt = self.clone();
+    rebuilt.layout = layout;
+    Ok(rebuilt)
+  }
+
+  /// Rebuilds this specification against a different physical table id.
+  pub fn with_phys_table_id(&self, phys_table_id: i64) -> Result<Self> {
+    self.retarget(phys_table_id, self.scope_id(), self.index_id())
+  }
+
+  /// Rebuilds this specification against a different Mode A scope id.
+  pub fn with_scope(&self, scope_id: Option<ScopeId>) -> Result<Self> {
+    self.retarget(self.phys_table_id(), scope_id, self.index_id())
+  }
+
+  /// Rebuilds this specification against a different index id.
+  pub fn with_index_id(&self, index_id: IndexId) -> Result<Self> {
+    self.retarget(self.phys_table_id(), self.scope_id(), index_id)
+  }
+
+  /// Shared immutable key prefix built once with the layout.
+  #[inline]
   fn cached_prefix(&self) -> Result<&[u8]> {
-    if self.prefix.get().is_none() {
-      let prefix = index_prefix(self.phys_table_id, self.index_id, self.scope_id)?;
-      let _ = self.prefix.set(prefix);
-    }
-    self
-      .prefix
-      .get()
-      .map(Vec::as_slice)
-      .ok_or(Error::InvalidSpec("index prefix was not built"))
+    self.layout.validated().map(|layout| layout.prefix())
+  }
+
+  /// Writes the immutable key prefix into `out`.
+  #[inline]
+  pub fn prefix_into(&self, out: &mut IndexKeyBuf) -> Result<()> {
+    out.extend_from_slice(self.cached_prefix()?);
+    Ok(())
   }
 
   /// Builds a specification from catalog metadata and compiled expressions.
@@ -156,12 +179,10 @@ impl IndexSpec {
     if meta.expr_raw.is_none() && meta.key_col_li.is_empty() {
       return Err(Error::InvalidSpec("index has no key columns"));
     }
+    let layout = IndexLayoutState::try_new(org_id, phys_table_id, scope_id, meta.index_id)?;
     let spec = Self {
-      org_id,
-      phys_table_id,
-      scope_id,
+      layout,
       handle_kind: HandleKind::IntHandle,
-      index_id: meta.index_id,
       key_col_li: meta.key_col_li.clone(),
       key_attr_li: meta.key_attr_li.clone(),
       include_col_li: meta.include_col_li.clone(),
@@ -170,7 +191,6 @@ impl IndexSpec {
       state: meta.state,
       pred,
       expr,
-      prefix: OnceCell::new(),
     };
     spec.validate()?;
     Ok(spec)
@@ -227,7 +247,7 @@ impl IndexSpec {
 
   /// Rejects a specification the writer cannot maintain.
   pub fn validate(&self) -> Result<()> {
-    validate_layout(self.phys_table_id, self.index_id, self.scope_id)?;
+    let _ = self.layout.validated()?;
     if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
       return Err(Error::InvalidSpec(
         "index key attribute count does not match key columns",
@@ -301,7 +321,7 @@ impl IndexSpec {
 
   /// Half-open range covering every entry of this index.
   pub fn range(&self) -> Result<KeyRange> {
-    index_range(self.phys_table_id, self.index_id, self.scope_id)
+    self.layout.validated().map(|layout| layout.range().clone())
   }
 
   /// Number of comparable key columns stored by one entry.
@@ -657,47 +677,6 @@ impl IndexSpec {
       out_include_li.clear();
     }
     Ok(())
-  }
-}
-
-/// Whether two optional datums carry identical persisted representation.
-#[inline]
-fn opt_datum_same_repr(lhs: Option<&OwnedDatum>, rhs: Option<&OwnedDatum>) -> bool {
-  match (lhs, rhs) {
-    (Some(lhs), Some(rhs)) => datum_same_repr(lhs, rhs),
-    (None, None) => true,
-    _ => false,
-  }
-}
-
-/// Whether two datums share identical representation bytes.
-#[inline]
-fn datum_same_repr(lhs: &OwnedDatum, rhs: &OwnedDatum) -> bool {
-  match (lhs, rhs) {
-    (OwnedDatum::Float4(a), OwnedDatum::Float4(b)) => a.to_bits() == b.to_bits(),
-    (OwnedDatum::Float8(a), OwnedDatum::Float8(b)) => a.to_bits() == b.to_bits(),
-    (OwnedDatum::Vector(a), OwnedDatum::Vector(b)) => {
-      a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-    }
-    (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => a.as_bytes() == b.as_bytes(),
-    (OwnedDatum::Array(a), OwnedDatum::Array(b)) => a.as_bytes() == b.as_bytes(),
-    (OwnedDatum::Numeric(a), OwnedDatum::Numeric(b)) => decimal_same_repr(a, b),
-    _ => lhs == rhs,
-  }
-}
-
-/// Whether two decimals share identical scale and digits.
-#[inline]
-fn decimal_same_repr(lhs: &SqlDecimal, rhs: &SqlDecimal) -> bool {
-  match (lhs, rhs) {
-    (SqlDecimal::NaN, SqlDecimal::NaN)
-    | (SqlDecimal::Infinity, SqlDecimal::Infinity)
-    | (SqlDecimal::NegInfinity, SqlDecimal::NegInfinity) => true,
-    (SqlDecimal::Small(a), SqlDecimal::Small(b)) => a.coef() == b.coef() && a.scale() == b.scale(),
-    (SqlDecimal::Big(_), SqlDecimal::Big(_))
-    | (SqlDecimal::Small(_), SqlDecimal::Big(_))
-    | (SqlDecimal::Big(_), SqlDecimal::Small(_)) => lhs.scale() == rhs.scale() && lhs == rhs,
-    _ => false,
   }
 }
 

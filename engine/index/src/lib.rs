@@ -21,6 +21,7 @@ mod key;
 mod online;
 mod row;
 mod spec;
+mod spec_layout;
 
 pub use error::{Error, Result};
 pub use expr::{ExprPlan, compile_expr};
@@ -36,8 +37,8 @@ pub use key::{
   CLUSTERED_VALUE_HEAD_LEN, DecodedKeyTail, Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf,
   LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail,
   decode_unique_value, encode_key_col_into, encode_unique_value, encode_value_datum, hnsw_node_id,
-  include_datum, index_key, index_key_into, index_key_order_preserving, index_prefix,
-  index_prefix_into, index_range, key_datum, scalar, validate_layout,
+  include_datum, index_key_order_preserving, index_prefix, index_prefix_into, index_range,
+  key_datum, scalar, validate_layout,
 };
 pub use online::{KvMutation, Maintainer, diff_entry_mutation_li, write_reorg_batch};
 pub use row::{Row, RowView};

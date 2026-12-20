@@ -25,6 +25,6 @@ pub use partition::PartitionMeta;
 pub use schema::{SCHEMA_VER_LEN, SchemaDiff, SchemaDiffKind, SchemaVer};
 pub use table::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,
-  OBJ_HEADER_LEN, ObjHeader, ReplicaIdentity, SchemaState, TableMeta, handle_col,
-  is_int_handle_type,
+  HandleLayout, OBJ_HEADER_LEN, ObjHeader, ReplicaIdentity, SchemaState, TableMeta, handle_col,
+  is_int_handle_type, try_handle_col,
 };

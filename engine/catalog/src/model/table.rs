@@ -1,6 +1,6 @@
 //! Table, column, constraint and lifecycle descriptors.
 
-use core::{mem::size_of, num::NonZeroU32};
+use core::{mem::size_of, num::NonZeroU32, slice};
 
 use anydb_base::{
   ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
@@ -382,11 +382,90 @@ pub const fn is_int_handle_type(ty: SqlType) -> bool {
   )
 }
 
+/// Validated physical row-handle layout derived from a table's primary key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandleLayout {
+  /// Table declares no primary key and allocates signed row identifiers.
+  RowId,
+  /// Single signed-integer primary key stored as TiKV's native `IntHandle`.
+  IntPk(ColId),
+  /// Composite or non-signed primary key stored as a memcomparable `CommonHandle`.
+  CommonPk(Vec<ColId>),
+}
+
+impl HandleLayout {
+  /// Physical handle representation used in row and index keys.
+  #[inline]
+  pub const fn handle_kind(&self) -> HandleKind {
+    match self {
+      Self::RowId | Self::IntPk(_) => HandleKind::IntHandle,
+      Self::CommonPk(_) => HandleKind::CommonHandle,
+    }
+  }
+
+  /// Declared primary-key columns, or `None` for a keyless row-id table.
+  #[inline]
+  pub fn pk_col_li(&self) -> Option<&[ColId]> {
+    match self {
+      Self::RowId => None,
+      Self::IntPk(col_id) => Some(slice::from_ref(col_id)),
+      Self::CommonPk(col_li) => Some(col_li.as_slice()),
+    }
+  }
+
+  /// Leading primary-key column, if the table declares one.
+  #[inline]
+  pub fn lead_pk_col(&self) -> Option<ColId> {
+    match self {
+      Self::RowId => None,
+      Self::IntPk(col_id) => Some(*col_id),
+      Self::CommonPk(col_li) => col_li.first().copied(),
+    }
+  }
+}
+
+/// Resolves the leading row-handle column after validating the primary key.
+///
+/// A malformed primary-key constraint (empty, missing or dropped column) fails
+/// explicitly instead of falling back to a unique index or first live column.
+pub fn try_handle_col(meta: &TableMeta) -> Result<ColId> {
+  let layout = meta.handle_layout()?;
+  let is_active = |cid: ColId| meta.column(cid).is_some_and(|column| !column.dropped);
+  if let Some(pk_col) = layout.lead_pk_col() {
+    return Ok(pk_col);
+  }
+  Ok(
+    meta
+      .constraint_li
+      .iter()
+      .find(|constraint| constraint.kind == ConstraintKind::Unique)
+      .and_then(|constraint| constraint.col_li.first().copied())
+      .filter(|cid| is_active(*cid))
+      .or_else(|| {
+        meta
+          .index_li
+          .iter()
+          .find(|index| index.unique)
+          .and_then(|index| index.key_col_li.first().copied())
+          .filter(|cid| is_active(*cid))
+      })
+      .or_else(|| {
+        meta
+          .column_li
+          .iter()
+          .find(|column| !column.dropped)
+          .map(|column| column.col_id)
+      })
+      .unwrap_or_else(|| ColId::new(1)),
+  )
+}
+
 /// Primary key or leading column used as the row handle of a table.
 ///
-/// The declaration order mirrors PostgreSQL's replica identity fallback:
-/// primary key, unique constraint, unique index, first live column, and the
-/// historical `ColId(1)` default for an empty table descriptor.
+/// Kept for callers outside the current layout-hardening write scope
+/// (`pl_host::spi`). New callers must use [`try_handle_col`] or
+/// [`TableMeta::handle_layout`]; `TableStore::new` still rejects every
+/// invalid primary-key descriptor before touching rows or indexes.
 pub fn handle_col(meta: &TableMeta) -> ColId {
   let is_active = |cid: ColId| meta.column(cid).is_some_and(|column| !column.dropped);
   meta
@@ -519,25 +598,45 @@ impl TableMeta {
     self.scope_id.is_some()
   }
 
+  /// Validated physical row-handle layout derived from the persisted primary key.
+  ///
+  /// Returns `Ok(HandleLayout::RowId)` only when the table declares no primary
+  /// key. Empty primary-key constraints and missing or dropped key columns are
+  /// rejected with [`Error::InvalidTable`].
+  pub fn handle_layout(&self) -> Result<HandleLayout> {
+    let Some(pk_col_li) = self.pk_col_li()? else {
+      return Ok(HandleLayout::RowId);
+    };
+    if let [single] = pk_col_li {
+      let column = self.column(*single).ok_or(Error::InvalidTable {
+        reason: "primary key references a missing column",
+      })?;
+      if is_int_handle_type(column.pg_type) {
+        return Ok(HandleLayout::IntPk(*single));
+      }
+      return Ok(HandleLayout::CommonPk(vec![*single]));
+    }
+    Ok(HandleLayout::CommonPk(pk_col_li.to_vec()))
+  }
+
   /// Physical row-handle form implied by the persisted primary key.
   ///
-  /// A table with no usable primary key stores an allocated signed row id, and
-  /// a single signed-integer primary key keeps TiKV's native `IntHandle`. Every
-  /// other key width is a composite encoded `CommonHandle`, including an
-  /// eight-byte common key that would otherwise be indistinguishable from an
-  /// integer handle in the row-key suffix. The primary-key constraint is
-  /// persisted with the descriptor, so the kind survives every reload.
+  /// Fails explicitly on empty, missing or dropped primary-key columns instead
+  /// of treating a malformed descriptor as a keyless `IntHandle` table.
+  pub fn try_handle_kind(&self) -> Result<HandleKind> {
+    self.handle_layout().map(|layout| layout.handle_kind())
+  }
+
+  /// Physical row-handle form kept for the out-of-scope optimizer caller
+  /// (`sql/plan/src/opt/index_merge/branch.rs`).
+  ///
+  /// Storage, DML and new callers must use [`Self::handle_layout`] or
+  /// [`Self::try_handle_kind`].
   pub fn handle_kind(&self) -> HandleKind {
-    let Ok(Some(pk_col_li)) = self.pk_col_li() else {
+    let Ok(layout) = self.handle_layout() else {
       return HandleKind::IntHandle;
     };
-    if let [single] = pk_col_li
-      && let Some(column) = self.column(*single)
-      && is_int_handle_type(column.pg_type)
-    {
-      return HandleKind::IntHandle;
-    }
-    HandleKind::CommonHandle
+    layout.handle_kind()
   }
 
   /// Looks up one column by identifier.

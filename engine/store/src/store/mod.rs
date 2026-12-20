@@ -14,8 +14,8 @@ mod write;
 
 use std::borrow::Cow;
 
-use anydb_base::{ColId, KeyRange, OwnedDatum, PrefixRange, ScopeId};
-use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableMeta};
+use anydb_base::{ColId, HandleKind, KeyRange, OwnedDatum, PrefixRange, ScopeId};
+use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, HandleLayout, IndexMeta, IndexState, TableMeta};
 use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
 use anydb_tuple::RowKeyAad;
 use smallvec::SmallVec;
@@ -41,6 +41,7 @@ pub(super) const MUTATION_INLINE: usize = 8;
 pub struct TableStore {
   meta: TableMeta,
   handle_col: ColId,
+  handle_layout: HandleLayout,
   index_spec_li: Vec<Option<IndexSpec>>,
   cached_row_prefix: SmallVec<[u8; 24]>,
   cached_row_upper: Option<SmallVec<[u8; 24]>>,
@@ -65,6 +66,8 @@ impl TableStore {
     if meta.column(handle_col).is_none() {
       return Err(Error::MissingColumn(handle_col));
     }
+    let handle_layout = meta.handle_layout()?;
+    let handle_kind = handle_layout.handle_kind();
     let live_col_id_li: Vec<ColId> = meta
       .column_li
       .iter()
@@ -73,7 +76,12 @@ impl TableStore {
       .collect();
     let mut index_spec_li = Vec::with_capacity(meta.index_li.len());
     for index in &meta.index_li {
-      index_spec_li.push(compile_index_spec(&meta, index, &live_col_id_li)?);
+      index_spec_li.push(compile_index_spec(
+        &meta,
+        index,
+        &live_col_id_li,
+        handle_kind,
+      )?);
     }
     let mut maintain_pos_li = Vec::new();
     let mut maintain_projection = Vec::new();
@@ -113,6 +121,7 @@ impl TableStore {
     Ok(Self {
       meta,
       handle_col,
+      handle_layout,
       index_spec_li,
       cached_row_prefix,
       cached_row_upper,
@@ -144,6 +153,12 @@ impl TableStore {
     self.handle_col
   }
 
+  /// Validated physical row-handle layout derived at store construction.
+  #[inline]
+  pub const fn handle_layout(&self) -> &HandleLayout {
+    &self.handle_layout
+  }
+
   /// Row prefix, including the Mode A scope datum.
   #[inline]
   pub fn row_prefix(&self) -> Vec<u8> {
@@ -164,7 +179,10 @@ impl TableStore {
     let suffix = key
       .strip_prefix(self.cached_row_prefix.as_slice())
       .ok_or(Error::CorruptRow("row key prefix mismatch"))?;
-    Ok(Handle::from_pk_suffix(suffix, self.meta.handle_kind())?)
+    Ok(Handle::from_pk_suffix(
+      suffix,
+      self.handle_layout.handle_kind(),
+    )?)
   }
 
   /// Every non-dropped column in declaration order.
@@ -279,8 +297,13 @@ impl TableStore {
       return Ok(Cow::Borrowed(spec));
     }
     let live_col_id_li = self.full_projection();
-    let spec = compile_index_spec(&self.meta, index, &live_col_id_li)?
-      .ok_or(Error::Unsupported("index has no maintainable key"))?;
+    let spec = compile_index_spec(
+      &self.meta,
+      index,
+      &live_col_id_li,
+      self.handle_layout.handle_kind(),
+    )?
+    .ok_or(Error::Unsupported("index has no maintainable key"))?;
     Ok(Cow::Owned(spec))
   }
 
@@ -345,6 +368,7 @@ fn compile_index_spec(
   meta: &TableMeta,
   index: &IndexMeta,
   live_col_id_li: &[ColId],
+  handle_kind: HandleKind,
 ) -> Result<Option<IndexSpec>> {
   if !index.is_btree() {
     return Ok(None);
@@ -376,6 +400,6 @@ fn compile_index_spec(
       pred,
       expr,
     )?
-    .with_handle_kind(meta.handle_kind()),
+    .with_handle_kind(handle_kind),
   ))
 }

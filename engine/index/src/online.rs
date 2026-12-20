@@ -241,7 +241,7 @@ fn dedup_mutation(mutation_li: &[KvMutation], spec: &IndexSpec) -> Result<Vec<Kv
       Some(previous) if *previous == mutation.value.as_deref() => continue,
       Some(_) => {
         if spec.unique {
-          return Err(Error::UniqueViolation(spec.index_id));
+          return Err(Error::UniqueViolation(spec.index_id()));
         }
         return Err(Error::InvalidSpec(
           "backfill batch contains conflicting duplicate keys",

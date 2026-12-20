@@ -21,8 +21,8 @@ mod eval;
 mod expr;
 
 use eval::{
-  CandidateSpec, EvalFacts, choose_best_facts, evaluate_candidate, evaluate_index_facts,
-  facts_to_access_choice, facts_to_index_choice, index_orders, index_orders_rich,
+  AccessEvalFacts, CandidateSpec, IndexEvalFacts, choose_best_facts, evaluate_candidate,
+  evaluate_index_facts, index_orders, index_orders_rich,
 };
 
 pub use cost::{
@@ -391,7 +391,7 @@ pub fn index_choice_li<'a>(meta: &'a TableMeta, probe: &IndexProbe<'_>) -> Vec<I
     .index_li
     .iter()
     .filter_map(|index| evaluate_index_facts(meta, index, probe, None))
-    .map(facts_to_index_choice)
+    .map(IndexEvalFacts::into_choice)
     .collect()
 }
 
@@ -405,11 +405,9 @@ pub fn index_choice_li_with_limit<'a>(
     .index_li
     .iter()
     .filter_map(|index| evaluate_index_facts(meta, index, probe, limit))
-    .map(facts_to_index_choice)
+    .map(IndexEvalFacts::into_choice)
     .collect()
 }
-
-
 
 /// Selects the best usable secondary index of `meta` by proven dominance.
 ///
@@ -418,16 +416,13 @@ pub fn index_choice_li_with_limit<'a>(
 /// keep their explicit worst-case bounds and tie-break deterministically on
 /// structural facts and then index identity, never on catalog order.
 pub fn select_index<'a>(meta: &'a TableMeta, probe: &IndexProbe<'_>) -> Option<IndexChoice<'a>> {
-  let facts_li: Vec<EvalFacts<'a>> = meta
+  let facts_li: Vec<IndexEvalFacts<'a>> = meta
     .index_li
     .iter()
     .filter_map(|index| evaluate_index_facts(meta, index, probe, None))
-    .filter(|facts| {
-      facts.eq_prefix_len > 0 || facts.range_after_prefix || facts.covering || facts.ordered
-    })
+    .filter(|facts| facts.is_match())
     .collect();
-  let best = choose_best_facts(&facts_li)?;
-  Some(facts_to_index_choice(best))
+  choose_best_facts(&facts_li).map(IndexEvalFacts::into_choice)
 }
 
 /// Selects the best candidate across the primary-key/table path and all usable
@@ -449,7 +444,7 @@ pub fn select_scan_access_with_limit<'a>(
   probe: &IndexProbe<'_>,
   limit: Option<u64>,
 ) -> Option<AccessChoice<'a>> {
-  let mut facts_li: Vec<EvalFacts<'a>> = Vec::new();
+  let mut facts_li: Vec<AccessEvalFacts<'a>> = Vec::new();
   let (source, pk_col_li, unique) = match primary_key_col_li(meta) {
     Some(pk_col_li) => (AccessSource::PrimaryKey, pk_col_li, true),
     None => (AccessSource::TableScan, &[][..], false),
@@ -465,32 +460,34 @@ pub fn select_scan_access_with_limit<'a>(
     } else {
       index_orders_rich(pk_col_li, probe.sort_key_li, 0)
     };
-  facts_li.push(evaluate_candidate(
-    meta,
-    probe,
-    limit,
-    CandidateSpec {
-      source,
-      key_col_li: pk_col_li,
-      unique,
-      is_expr: false,
-      expr_class: None,
-      expr_match: None,
-      covering: true,
-      no_lookup: true,
-      ordered: pk_ordered,
-    },
+  facts_li.push(AccessEvalFacts::new(
+    source,
+    evaluate_candidate(
+      meta,
+      probe,
+      limit,
+      CandidateSpec {
+        no_lookup_source: BoundSource::PRIMARY_KEY_PATH,
+        key_col_li: pk_col_li,
+        unique,
+        is_expr: false,
+        expr_class: None,
+        expr_match: None,
+        covering: true,
+        no_lookup: true,
+        ordered: pk_ordered,
+      },
+    ),
   ));
   for facts in meta
     .index_li
     .iter()
     .filter_map(|index| evaluate_index_facts(meta, index, probe, limit))
+    .filter(|facts| facts.is_match())
   {
-    if facts.eq_prefix_len > 0 || facts.range_after_prefix || facts.covering || facts.ordered {
-      facts_li.push(facts);
-    }
+    facts_li.push(facts.into_access_facts());
   }
-  choose_best_facts(&facts_li).map(facts_to_access_choice)
+  choose_best_facts(&facts_li).map(AccessEvalFacts::into_choice)
 }
 
 

@@ -382,7 +382,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       pred,
       expr,
     )?
-    .with_handle_kind(meta.handle_kind());
+    .with_handle_kind(store.handle_layout().handle_kind());
     let (start, stop) = key_range_pair(&store.index_range(&index)?);
     let pk_col_li = pk_col_li(meta).map_or_else(|| vec![store.handle_col()], <[ColId]>::to_vec);
     let side = IndexSide {

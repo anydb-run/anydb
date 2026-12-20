@@ -149,7 +149,7 @@ impl<B: KvClient> IndexMergeExec<B> {
       pred,
       expr,
     )?
-    .with_handle_kind(meta.handle_kind());
+    .with_handle_kind(self.store.handle_layout().handle_kind());
     self.branch_li.push(IndexMergeBranchExec::Secondary {
       spec: Box::new(spec),
       range_li,
