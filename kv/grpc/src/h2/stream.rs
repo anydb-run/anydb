@@ -279,6 +279,25 @@ impl GrpcSender {
     }
   }
 
+  /// Queues one complete message straight into the outbound queue without
+  /// taking the async send lock or waiting for flow-control credit.
+  ///
+  /// Returns `Ok(true)` when the entire frame was queued and the writer gate
+  /// was bumped, or `Ok(false)` when the caller must fall back to
+  /// [`Self::send_body`].
+  pub(crate) fn try_push_inline(&self, body: &LocalBuf) -> Result<bool, GrpcError> {
+    let Ok(_guard) = self.lock.try_lock() else {
+      return Ok(false);
+    };
+    if self.ended.get() {
+      return Err(GrpcError::Protocol("stream already sent END_STREAM"));
+    }
+    if self.slot.extra.is_ended() {
+      return Err(GrpcError::Closed);
+    }
+    self.shared.try_push_data_inline(&self.slot, body)
+  }
+
   /// Ends the request direction with an empty `DATA` frame.
   pub async fn close_send(&self) -> Result<(), GrpcError> {
     let _guard = self.lock.lock().await;

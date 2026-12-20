@@ -9,8 +9,12 @@ use core::{hash::Hasher, mem::size_of};
 use std::rc::Rc;
 
 use anydb_base::BoundedLru;
-use anydb_kv_proto::coprocessor;
+use anydb_kv_proto::{
+  coprocessor,
+  tipb::{DagRequest, ExecType},
+};
 use ihash::IHasher;
+use prost::Message;
 
 use super::REQ_TYPE_DAG;
 use crate::error::{KvError, KvResult};
@@ -26,6 +30,8 @@ pub const DEFAULT_COPR_CACHE_MAX_RANGE_CNT: usize = 0;
 
 /// Nanoseconds in one millisecond.
 const NANOSECOND_PER_MILLISECOND: u64 = 1_000_000;
+/// Upper bound in bytes for a partial aggregation response eligible for the reduced latency gate.
+const SMALL_AGG_MAX_BYTE: usize = 64 * 1024;
 
 /// Explicit configuration of the client-side coprocessor cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +261,7 @@ pub struct CoprCacheProbe {
   range_end: Vec<u8>,
   owner_shard: usize,
   is_remote: bool,
+  is_agg: bool,
 }
 
 impl CoprCacheProbe {
@@ -269,6 +276,7 @@ impl CoprCacheProbe {
       range_end: Vec::new(),
       owner_shard: 0,
       is_remote: false,
+      is_agg: false,
     }
   }
 
@@ -337,6 +345,7 @@ impl CoprCacheProbe {
       range_end,
       owner_shard: 0,
       is_remote: true,
+      is_agg: false,
     }
   }
 
@@ -353,15 +362,27 @@ fn request_admitted(cfg: &CoprCacheCfg, range_cnt: usize) -> bool {
   cfg.max_range_cnt == 0 || range_cnt <= cfg.max_range_cnt
 }
 
+/// Whether the encoded DAG payload contains a hash or stream aggregation executor.
+fn dag_has_agg(data: &[u8]) -> bool {
+  DagRequest::decode(data).is_ok_and(|dag| {
+    dag.executor_li.iter().any(|exec| {
+      exec.tp == ExecType::TypeAggregation as i32 || exec.tp == ExecType::TypeStreamAgg as i32
+    })
+  })
+}
+
 /// Whether the response body and server processing time admit the cache.
-fn response_admitted(cfg: &CoprCacheCfg, resp: &coprocessor::Response) -> bool {
+fn response_admitted(cfg: &CoprCacheCfg, resp: &coprocessor::Response, is_agg: bool) -> bool {
   let data_len = resp.data.len();
-  if data_len == 0 || data_len > cfg.max_result_byte {
+  if data_len == 0 || data_len > cfg.max_result_byte || data_len > cfg.capacity_byte {
     return false;
   }
   let Some(detail) = resp.exec_detail_v2.as_deref() else {
     return false;
   };
+  if is_agg && data_len <= SMALL_AGG_MAX_BYTE {
+    return true;
+  }
   let process_ns = detail
     .time_detail_v2
     .map_or(0, |time| time.process_wall_time_ns);
@@ -593,7 +614,10 @@ impl CoprCache {
     region_id: u64,
     resp: &coprocessor::Response,
   ) -> Option<CoprCacheValue> {
-    if !resp.can_be_cached || resp.cache_last_version == 0 || !response_admitted(cfg, resp) {
+    if !resp.can_be_cached
+      || resp.cache_last_version == 0
+      || !response_admitted(cfg, resp, probe.is_agg)
+    {
       return None;
     }
     Some(CoprCacheValue {
@@ -640,6 +664,7 @@ impl CoprCache {
       range_end: request_range_end(&req.range_li),
       owner_shard: 0,
       is_remote: false,
+      is_agg: dag_has_agg(&req.data),
     })
   }
 

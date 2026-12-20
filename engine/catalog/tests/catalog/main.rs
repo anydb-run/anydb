@@ -31,6 +31,7 @@ mod r10k19_named_meta_assert;
 mod r11p18_repl_name_key;
 mod r11k3_table_lock_pending;
 mod r22p1_table_lock_snapshot;
+mod r22p2_weak_table_lock_fastpath;
 mod r9k7a_name_assert;
 mod system_zone_test;
 mod table_codec_test;

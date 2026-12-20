@@ -132,7 +132,30 @@ impl TiKvClient {
     boxed_fut(|| self.run_ordered_region_task_li(Rc::clone(&req), &task_li)).await
   }
 
-  /// Fetches every region task concurrently and merges per-region results in scan order.
+  /// Joins one completed region task and drains any contiguous ready prefix.
+  async fn join_region_slot(
+    handle_li: &mut JoinGuard<KvResult<(usize, CoprBatch)>>,
+    slot_li: &mut [Option<CoprBatch>],
+    out: &mut CoprBatch,
+    next_emit: &mut usize,
+  ) -> KvResult<bool> {
+    let Some(joined) = handle_li.join_next().await else {
+      return Ok(false);
+    };
+    let (idx, batch) = match joined {
+      Ok(result) => result?,
+      Err(_) => {
+        return Err(KvError::RegionError("coprocessor region task failed"));
+      }
+    };
+    if let Some(slot) = slot_li.get_mut(idx) {
+      *slot = Some(batch);
+    }
+    drain_ready_slot_li(out, slot_li, next_emit)?;
+    Ok(true)
+  }
+
+  /// Fetches region tasks through a bounded window and merges results in scan order.
   async fn run_ordered_region_task_li(
     &self,
     req: Rc<CoprReq>,
@@ -143,11 +166,22 @@ impl TiKvClient {
       req.not_fill_cache,
       req.request_source.as_str(),
     );
+    let max_inflight = self.fanout_cfg.max_inflight.max(1);
     let mut handle_li = JoinGuard::new();
+    let mut inflight_cnt = 0_usize;
     let mut slot_li: Vec<Option<CoprBatch>> = vec![None; task_li.len()];
     let mut out = empty_copr_batch(&req);
     let mut next_emit = 0_usize;
     for (idx, &task) in task_li.iter().enumerate() {
+      // Bound concurrent region tasks to `FanoutCfg` so cache fallback or
+      // multi-store scans never spawn hundreds of tasks on one core.
+      while inflight_cnt >= max_inflight {
+        if !Self::join_region_slot(&mut handle_li, &mut slot_li, &mut out, &mut next_emit).await? {
+          inflight_cnt = 0;
+          break;
+        }
+        inflight_cnt = inflight_cnt.saturating_sub(1);
+      }
       let client = self.clone();
       let req_cloned = Rc::clone(&req);
       let task_cloned = task.clone();
@@ -158,7 +192,10 @@ impl TiKvClient {
           .await?;
         Ok::<_, KvError>((idx, batch))
       }) {
-        Ok(handle) => handle_li.push(handle),
+        Ok(handle) => {
+          handle_li.push(handle);
+          inflight_cnt = inflight_cnt.saturating_add(1);
+        }
         // No local executor: run this region synchronously and keep its slot order.
         Err(_) => {
           let mut batch = empty_copr_batch(&req);
@@ -170,18 +207,7 @@ impl TiKvClient {
         }
       }
     }
-    while let Some(joined) = handle_li.join_next().await {
-      let (idx, batch) = match joined {
-        Ok(result) => result?,
-        Err(_) => {
-          return Err(KvError::RegionError("coprocessor region task failed"));
-        }
-      };
-      if let Some(slot) = slot_li.get_mut(idx) {
-        *slot = Some(batch);
-      }
-      drain_ready_slot_li(&mut out, &mut slot_li, &mut next_emit)?;
-    }
+    while Self::join_region_slot(&mut handle_li, &mut slot_li, &mut out, &mut next_emit).await? {}
     drain_ready_slot_li(&mut out, &mut slot_li, &mut next_emit)?;
     Ok(out)
   }

@@ -12,8 +12,8 @@ use crate::table_lock::{TableLockHolderId, TableLockScope, table_lock_mode_confl
 pub(super) const TABLE_LOCK_GUARD_LEN: usize = 10;
 /// Upper bound on per-core cached table-lock scope entries.
 const TABLE_LOCK_CACHE_MAX: usize = 4_096;
-/// Mode rank of PostgreSQL `ACCESS SHARE`.
-pub(super) const ACCESS_SHARE_MODE: u8 = 0;
+/// Mode rank of PostgreSQL `ROW EXCLUSIVE`.
+pub(super) const ROW_EXCLUSIVE_MODE: u8 = 2;
 
 /// Identity of one table-lock scope within one catalog instance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,8 +45,9 @@ pub(super) struct TableLockPending {
 /// Per-catalog table-lock snapshot cache and pending-application cleanup queue.
 ///
 /// Tracks scopes verified empty and CDC-maintained active guard masks so
-/// read-only `ACCESS SHARE` checks can skip TSO and `get_at` while the node
-/// lease is live and no conflicting lock is present.
+/// weak table-lock checks (`ACCESS SHARE`, `ROW SHARE`, `ROW EXCLUSIVE`) can
+/// skip TSO and `get_at` while the node lease is live and no conflicting lock
+/// is present.
 #[derive(Default)]
 pub(super) struct TableLockCache {
   /// Scopes verified to have neither guard nor holder rows.

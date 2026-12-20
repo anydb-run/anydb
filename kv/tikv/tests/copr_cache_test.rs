@@ -6,7 +6,9 @@ use anydb_kv::{CoprCache, CoprCacheCfg, CoprCachePageRange, CoprCacheValue, copr
 use anydb_kv_proto::{
   coprocessor,
   kvrpcpb::{ExecDetailsV2, ScanDetailV2, TimeDetailV2},
+  tipb::{DagRequest, ExecType, Executor},
 };
+use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -386,5 +388,125 @@ fn mock_backend_skips_the_second_dag_on_a_cache_hit() -> TestResult {
   let range = second_resp.range.expect("cached page range");
   assert_eq!(range.start, b"b");
   assert_eq!(range.end, b"c");
+  Ok(())
+}
+
+fn dag_request_with_exec(exec_tp: ExecType) -> coprocessor::Request {
+  let dag = DagRequest {
+    executor_li: vec![
+      Executor {
+        tp: ExecType::TypeTableScan as i32,
+        ..Executor::default()
+      },
+      Executor {
+        tp: exec_tp as i32,
+        ..Executor::default()
+      },
+    ],
+    ..DagRequest::default()
+  };
+  coprocessor::Request {
+    tp: anydb_kv::REQ_TYPE_DAG,
+    data: dag.encode_to_vec(),
+    range_li: vec![key_range(b"a", b"z")],
+    is_cache_enabled: true,
+    cache_if_match_version: 0,
+    start_ts: 100,
+    paging_size: 0,
+    ..coprocessor::Request::default()
+  }
+}
+
+fn fast_response(data: &[u8], process_ns: u64, version: u64) -> coprocessor::Response {
+  coprocessor::Response {
+    data: data.to_vec(),
+    is_cache_hit: false,
+    cache_last_version: version,
+    can_be_cached: true,
+    exec_detail_v2: Some(Box::new(ExecDetailsV2 {
+      scan_detail_v2: Some(ScanDetailV2 {
+        processed_version: 12,
+        ..ScanDetailV2::default()
+      }),
+      write_detail: None,
+      time_detail_v2: Some(TimeDetailV2 {
+        process_wall_time_ns: process_ns,
+        ..TimeDetailV2::default()
+      }),
+    })),
+    ..coprocessor::Response::default()
+  }
+}
+
+#[test]
+fn small_partial_agg_enters_cache_below_default_min_process_ms() -> TestResult {
+  for exec_tp in [ExecType::TypeAggregation, ExecType::TypeStreamAgg] {
+    let mut cache = CoprCache::new(CoprCacheCfg::DEFAULT);
+    let mut req = dag_request_with_exec(exec_tp);
+    let probe = cache.prepare(&mut req, 21);
+    assert!(probe.is_active());
+    let mut resp = fast_response(b"agg-sum-42", 500_000, 9);
+    let stat = cache.finish(&probe, 21, &mut resp)?;
+    assert_eq!(stat.miss, 1);
+    assert_eq!(stat.write_byte, 10);
+    assert_eq!(cache.len(), 1);
+
+    let mut hit_req = dag_request_with_exec(exec_tp);
+    let hit_probe = cache.prepare(&mut hit_req, 21);
+    assert!(hit_probe.has_candidate());
+    assert_eq!(hit_req.cache_if_match_version, 9);
+    let mut hit_resp = coprocessor::Response {
+      is_cache_hit: true,
+      ..coprocessor::Response::default()
+    };
+    let hit_stat = cache.finish(&hit_probe, 21, &mut hit_resp)?;
+    assert_eq!(hit_stat.hit, 1);
+    assert_eq!(hit_resp.data, b"agg-sum-42");
+  }
+  Ok(())
+}
+
+#[test]
+fn large_agg_and_fast_non_agg_still_respect_min_process_ms() -> TestResult {
+  let mut cache = CoprCache::new(CoprCacheCfg::DEFAULT);
+  // Large partial agg (> 64 KiB) taking 2 ms (< 5 ms) must not be cached.
+  let mut large_req = dag_request_with_exec(ExecType::TypeAggregation);
+  let large_probe = cache.prepare(&mut large_req, 22);
+  let mut large_resp = fast_response(&vec![7_u8; 64 * 1024 + 1], 2_000_000, 11);
+  let stat = cache.finish(&large_probe, 22, &mut large_resp)?;
+  assert_eq!(stat.miss, 1);
+  assert_eq!(cache.len(), 0);
+
+  // Small non-agg table scan taking 2 ms (< 5 ms) must not be cached.
+  let mut scan_req = dag_request_with_exec(ExecType::TypeSelection);
+  let scan_probe = cache.prepare(&mut scan_req, 23);
+  let mut scan_resp = fast_response(b"row", 2_000_000, 12);
+  let stat = cache.finish(&scan_probe, 23, &mut scan_resp)?;
+  assert_eq!(stat.miss, 1);
+  assert_eq!(cache.len(), 0);
+  Ok(())
+}
+
+#[test]
+fn small_partial_agg_strictly_respects_capacity_byte_budget() -> TestResult {
+  let cfg = CoprCacheCfg {
+    capacity_byte: 512,
+    max_result_byte: 256,
+    max_range_cnt: 0,
+    min_process_ms: 5,
+  };
+  let mut cache = CoprCache::new(cfg);
+  for region_id in 1_u64..=12 {
+    let mut req = dag_request_with_exec(ExecType::TypeAggregation);
+    let probe = cache.prepare(&mut req, region_id);
+    let mut resp = fast_response(&[region_id as u8; 96], 200_000, region_id);
+    cache.finish(&probe, region_id, &mut resp)?;
+    assert!(
+      cache.used_byte() <= cfg.capacity_byte,
+      "cache used_byte {} exceeded capacity {}",
+      cache.used_byte(),
+      cfg.capacity_byte
+    );
+  }
   Ok(())
 }

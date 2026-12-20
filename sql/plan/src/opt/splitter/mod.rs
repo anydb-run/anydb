@@ -18,7 +18,7 @@ use crate::{
   Error, Result,
   context::resolve_null_order,
   ir::{
-    AggFunc, AggItem, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
+    AggFunc, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
     ScanNode, ScanRoute, Slot, SortKey, StmtKind, SubqueryKind, WindowItem, WindowNode,
   },
   opt::{
@@ -550,9 +550,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     {
       group_by_li.push(distinct_expr);
     }
-    if self.aggregate_items_pushdown_safe(cop.rls, agg, &group_by_li)
-      && self.aggregate_group_li_safe(cop.rls, &group_by_li)
-    {
+    let items_safe = match proj_li {
+      Some(proj_li) => self.projected_agg_items_pushdown_safe(cop.rls, agg, &group_by_li, proj_li),
+      None => self.aggregate_items_pushdown_safe(cop.rls, agg, &group_by_li),
+    };
+    if items_safe && self.aggregate_group_li_safe(cop.rls, &group_by_li) {
       let streamed = partial_agg_streamed(
         &self.plan,
         cop.scan.base(),
@@ -567,6 +569,73 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         streamed,
       });
     }
+  }
+
+  /// Checks every non-distinct aggregate operand after recursively inlining
+  /// `Project` output slots onto raw scan columns.
+  fn projected_agg_items_pushdown_safe(
+    &self,
+    rls: bool,
+    agg: &AggregateNode,
+    group_by_li: &[ExprId],
+    proj_li: &[ExprId],
+  ) -> bool {
+    let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+    let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
+    if !group_by_li
+      .iter()
+      .all(|expr| self.pushable_expr(*expr, &hint, rls))
+    {
+      return false;
+    }
+    let Some(agg_ref_li) = self
+      .plan
+      .agg_ref_li
+      .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
+    else {
+      return false;
+    };
+    let operand_safe = |raw_expr: ExprId| -> bool {
+      let Some(resolved) = resolve_agg_operand(&self.plan, raw_expr, proj_li) else {
+        return false;
+      };
+      match resolved {
+        ResolvedAggExpr::Existing(expr) => self.pushable_expr(expr, &hint, rls),
+        ResolvedAggExpr::Inlined(inlined) => {
+          let view = inlined.as_plan_ref(&self.plan);
+          if rls && !is_leakproof(&view, inlined.root) {
+            return false;
+          }
+          if !dialect_pushdown_safe::<D>(&view, inlined.root, &hint, self.ctx.sql_mode) {
+            return false;
+          }
+          match is_tikv_pushable(&view.expr, inlined.root, &hint, dialect_eval_policy::<D>()) {
+            TiKvPushdownPolicy::ExactPushable => true,
+            TiKvPushdownPolicy::GuardPushable(guard) => {
+              guard_satisfied(guard, &view, &hint, inlined.root)
+            }
+            TiKvPushdownPolicy::LocalOnly => false,
+          }
+        }
+      }
+    };
+    for &agg_ref in agg_ref_li {
+      let Some(item) = self.plan.agg_item_li.get(agg_ref as usize) else {
+        return false;
+      };
+      if item.distinct {
+        continue;
+      }
+      if item.filter.is_some() || !item.order_li.is_empty() {
+        return false;
+      }
+      if item.arg.is_some_and(|arg| !operand_safe(arg))
+        || item.delim.is_some_and(|delim| !operand_safe(delim))
+      {
+        return false;
+      }
+    }
+    true
   }
 
   /// Appends coordinator operators for a scan-backed pipeline kept local.
@@ -656,6 +725,7 @@ mod exists;
 mod guard;
 mod helper;
 mod int_range;
+mod proj_inline;
 mod safety;
 mod topn;
 
@@ -664,6 +734,7 @@ pub(crate) use agg::{
   GroupReduce, analyze_aggregate_inner, group_key_blacklist, partial_agg_streamed,
   reduce_group_keys, single_distinct_count_expr,
 };
+pub use proj_inline::{InlinedExpr, ResolvedAggExpr, resolve_agg_operand};
 pub(crate) use corr::{corr_agg_pushdown, scalar_agg_target};
 pub use exists::{
   ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg,

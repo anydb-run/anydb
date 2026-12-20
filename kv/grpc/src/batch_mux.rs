@@ -2,16 +2,19 @@
 //!
 //! One long-lived bidi stream per store carries every small request. A
 //! generation-tagged [`GenSlab`] maps the 64-bit `request_id` back to its
-//! waiter in O(1); a caller budget removes the slot when the server never
-//! answers, so a TiKV internal exception cannot leak a waiter. The outbound
-//! queue is bounded by both command count and encoded bytes, and a failure in
-//! either direction drains the other one instead of leaving it behind.
+//! pooled waiter slot in O(1); a caller budget removes the slot when the server
+//! never answers, so a TiKV internal exception cannot leak a waiter. The
+//! outbound queue is bounded by both command count and encoded bytes, and a
+//! failure in either direction drains the other one instead of leaving it
+//! behind.
 
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  mem::size_of,
+  future::Future,
+  pin::Pin,
   rc::Rc,
+  task::{Context, Poll, Waker},
   time::Instant,
 };
 
@@ -19,20 +22,28 @@ use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{
   kvrpcpb::HealthFeedback,
   path::tikv::BATCH_COMMANDS,
-  tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp},
+  tikvpb::{BatchCommandsResponse, BatchReq, BatchResp},
 };
 use hio::{
   JoinHandle,
-  chan::oneshot,
+  buf::{IoBufMut, LocalBuf, LocalBufMut},
   slab::{GenSlab, ReadyKey},
   sync::Notify,
   try_spawn_local_in,
 };
-use prost::Message;
+use hio_compress::{
+  OneShotEncoder,
+  gzip::{GzipCfg, GzipOneShot, HTTP_GZIP_MAX_LEVEL},
+};
+use prost::{
+  Message,
+  bytes::{BufMut, buf::UninitSlice},
+  encoding::{encode_varint, encoded_len_varint},
+};
 
 use crate::{
   error::GrpcError,
-  grpc::{GrpcChannel, GrpcCompressionCfg, encode_msg_with, with_deadline},
+  grpc::{GrpcChannel, GrpcCompression, GrpcCompressionCfg, with_deadline},
   h2::{GrpcReceiver, GrpcSender},
   sched::OLTP_GROUP,
 };
@@ -53,62 +64,145 @@ const QUEUE_MAX_CMD_CNT: usize = 1024;
 const QUEUE_MAX_BYTE_CNT: usize = 16 * 1024 * 1024;
 /// gRPC message prefix: one compression flag and a four-byte length.
 const GRPC_FRAME_PREFIX_BYTES: usize = 5;
+/// gRPC frame flag for a compressed message.
+const FLAG_COMPRESSED: u8 = 0x01;
+/// Protobuf tag for `BatchCommandsRequest.request_li` (field 1, length-delimited).
+const TAG_REQUEST_LI: u8 = (1 << 3) | 2;
+/// Protobuf tag for `BatchCommandsRequest.request_id_li` (field 2, packed varint).
+const TAG_REQUEST_ID_LI: u8 = (2 << 3) | 2;
+/// Largest varint encoding of a 64-bit integer.
+const MAX_VARINT_BYTES: usize = 10;
+/// Error text for frames exceeding the gRPC wire length or buffer cap.
+const TXT_MSG_TOO_LARGE: &str = "message too large";
+/// Error text for commands exceeding the stream byte budget.
+const TXT_BUDGET_EXCEEDED: &str = "batch command exceeds the stream byte budget";
+/// Error text when `BatchReq::encode_raw` disagrees with its cached length.
+const TXT_ENCODE_LEN_MISMATCH: &str = "batch request length mismatch";
 
-/// One request waiting for its response slot.
-struct PendingCmd {
-  tx: oneshot::OneshotTx<Result<BatchResp, GrpcError>>,
+/// Lifecycle of one pooled waiter slot inside [`MuxShared::slab`].
+enum WaiterState {
+  /// Caller is waiting for a reply or fatal error.
+  Waiting(Option<Waker>),
+  /// Response or transport error has arrived and awaits consumption.
+  Ready(Result<BatchResp, GrpcError>),
+}
+
+/// One reusable response slot bounded by [`QUEUE_MAX_CMD_CNT`].
+///
+/// Keeping the waiter inline inside [`GenSlab`] avoids allocating a separate
+/// `oneshot::channel()` box on every small RPC while preserving generation
+/// checks against stale or duplicate replies.
+struct WaiterSlot {
+  state: WaiterState,
   /// Frame bytes this command reserved before its slot was allocated.
   size: usize,
 }
 
-/// Removes a `GenSlab` slot when the submit future is cancelled or dropped.
+impl WaiterSlot {
+  /// Delivers `res` if the slot is still waiting, pushing its waker onto `waker_li`.
+  #[inline]
+  fn complete(&mut self, res: Result<BatchResp, GrpcError>, waker_li: &mut Vec<Waker>) {
+    if let WaiterState::Waiting(waker) = &mut self.state {
+      if let Some(waker) = waker.take() {
+        waker_li.push(waker);
+      }
+      self.state = WaiterState::Ready(res);
+    }
+  }
+}
+
+/// Future waiting on one generation-tagged [`WaiterSlot`].
 ///
-/// The flush task itself is deliberately left alone: a caller may disappear
-/// while the shared stream is half-way through a frame, and aborting the task
-/// there would truncate the `BatchCommands` stream for every other caller.
-/// `flush_once` already skips slots that are no longer present and exits on
-/// its own once the queue drains.
-struct SlotGuard<'a> {
+/// Dropping the future before completion removes the slot (advancing its
+/// generation so late replies are ignored) and releases the stream reservation.
+struct WaiterFut<'a> {
   shared: &'a MuxShared,
   key: Option<ReadyKey>,
 }
 
-impl<'a> SlotGuard<'a> {
+impl<'a> WaiterFut<'a> {
   fn new(shared: &'a MuxShared, key: ReadyKey) -> Self {
     Self {
       shared,
       key: Some(key),
     }
   }
+}
 
-  /// Keeps the slot after a successful response.
-  fn disarm(&mut self) {
+impl Future for WaiterFut<'_> {
+  type Output = Result<BatchResp, GrpcError>;
+
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let Some(key) = self.key else {
+      return Poll::Ready(Err(GrpcError::Closed));
+    };
+    let taken = {
+      let mut table = self.shared.slab.borrow_mut();
+      let Some(slot) = table.get_mut(key) else {
+        drop(table);
+        self.key = None;
+        return Poll::Ready(Err(GrpcError::Closed));
+      };
+      if let WaiterState::Waiting(waker) = &mut slot.state {
+        if !waker.as_ref().is_some_and(|cur| cur.will_wake(cx.waker())) {
+          *waker = Some(cx.waker().clone());
+        }
+        return Poll::Pending;
+      }
+      let Some(slot) = table.remove(key) else {
+        drop(table);
+        self.key = None;
+        return Poll::Ready(Err(GrpcError::Closed));
+      };
+      let res = match slot.state {
+        WaiterState::Ready(res) => res,
+        WaiterState::Waiting(_) => Err(GrpcError::Closed),
+      };
+      (res, slot.size)
+    };
     self.key = None;
+    self.shared.release(taken.1);
+    Poll::Ready(taken.0)
   }
 }
 
-impl Drop for SlotGuard<'_> {
+impl Drop for WaiterFut<'_> {
   fn drop(&mut self) {
     if let Some(key) = self.key.take() {
-      let pending = self.shared.slab.borrow_mut().remove(key);
-      if let Some(pending) = pending {
-        self.shared.release(pending.size);
+      let slot = self.shared.slab.borrow_mut().remove(key);
+      if let Some(slot) = slot {
+        self.shared.release(slot.size);
       }
     }
   }
 }
 
-/// One coalesced request and its encoded size.
+/// One queued request awaiting coalesced single-pass encoding.
 struct QueuedCmd {
   id: u64,
   req: BatchReq,
+  /// Cached `BatchReq::encoded_len()` computed once on admission.
+  payload_len: usize,
+  size: usize,
+}
+
+/// Already-encoded single-command frame that could not be pushed inline.
+///
+/// Only one such frame can exist at a time: writing it clears `flush_idle` and
+/// wakes `flush_loop`, so later commands strictly append to `queued_li` behind
+/// it until the flush task drains it first.
+struct EncodedFallback {
+  id: u64,
+  body: LocalBuf,
   size: usize,
 }
 
 /// Commands waiting for the flush task plus both backpressure wait queues.
 struct FlushQueue {
+  /// Optional pre-encoded command ordered strictly ahead of `queued_li`.
+  pending_encoded: Option<EncodedFallback>,
   queued_li: VecDeque<QueuedCmd>,
-  /// Encoded bytes held by `queued_li`.
+  /// Encoded bytes held by `pending_encoded` and `queued_li`.
   byte_cnt: usize,
   /// Wakes the flush task when a command arrives or the mux fails.
   wake: Rc<Notify>,
@@ -118,30 +212,27 @@ struct FlushQueue {
 
 /// State shared by the mux handle, the flush task and the response pump.
 struct MuxShared {
-  slab: RefCell<GenSlab<PendingCmd>>,
+  slab: RefCell<GenSlab<WaiterSlot>>,
   queue: RefCell<FlushQueue>,
   /// Commands admitted to this stream and not yet answered or cancelled.
   pending_cnt: Cell<usize>,
   /// Frame bytes reserved by `pending_cnt`.
   pending_bytes: Cell<usize>,
+  /// True only while `flush_loop` is parked on `wake.notified().await`.
+  flush_idle: Cell<bool>,
   feedback: Cell<Option<HealthFeedback>>,
   dead: Cell<bool>,
 }
 
 impl MuxShared {
-  /// Drops one reservation without waking the queue.
-  fn release_size(&self, size: usize) {
+  /// Drops one reservation and wakes submitters parked on the stream budget.
+  fn release(&self, size: usize) {
     self
       .pending_cnt
       .set(self.pending_cnt.get().saturating_sub(1));
     self
       .pending_bytes
       .set(self.pending_bytes.get().saturating_sub(size));
-  }
-
-  /// Drops one reservation and wakes a submitter parked on the stream budget.
-  fn release(&self, size: usize) {
-    self.release_size(size);
     let space = Rc::clone(&self.queue.borrow().space);
     space.notify_waiter_li();
   }
@@ -155,8 +246,10 @@ impl MuxShared {
     if self.dead.replace(true) {
       return;
     }
+    self.flush_idle.set(false);
     {
       let mut queue = self.queue.borrow_mut();
+      queue.pending_encoded = None;
       queue.queued_li.clear();
       queue.byte_cnt = 0;
     }
@@ -170,27 +263,37 @@ impl MuxShared {
   }
 }
 
-/// Fails every waiter of one coalesced frame with the failure that stopped it.
-fn fail_pending_id_li(shared: &MuxShared, id_li: &[u64], error: &GrpcError) {
-  let mut table = shared.slab.borrow_mut();
-  for &id in id_li {
-    if let Some(pending) = table.remove(ReadyKey::decode(id)) {
-      shared.release_size(pending.size);
-      let _ = pending.tx.send(Err(error.clone()));
+/// Fails every live waiting slot of one coalesced batch.
+fn fail_pending_batch_li(shared: &MuxShared, batch_li: &[(u64, BatchReq, usize)], error: &GrpcError) {
+  let mut waker_li = Vec::new();
+  {
+    let mut table = shared.slab.borrow_mut();
+    for &(id, _, _) in batch_li {
+      if let Some(slot) = table.get_mut(ReadyKey::decode(id)) {
+        slot.complete(Err(error.clone()), &mut waker_li);
+      }
     }
   }
+  waker_li.into_iter().for_each(Waker::wake);
 }
 
-/// Fails every waiter, carrying the real transport error to all of them.
+/// Fails every live waiting slot, delivering the real transport error.
 fn fail_pending(shared: &MuxShared, error: &GrpcError) {
-  let mut table = shared.slab.borrow_mut();
-  let key_li: Vec<ReadyKey> = table.iter().map(|(key, _)| key).collect();
-  for key in key_li {
-    if let Some(pending) = table.remove(key) {
-      shared.release_size(pending.size);
-      let _ = pending.tx.send(Err(error.clone()));
+  let mut waker_li = Vec::new();
+  {
+    let mut table = shared.slab.borrow_mut();
+    for (_, slot) in table.iter_mut() {
+      slot.complete(Err(error.clone()), &mut waker_li);
     }
   }
+  waker_li.into_iter().for_each(Waker::wake);
+}
+
+/// Next frame extracted from the flush queue.
+enum FlushBatch {
+  Empty,
+  Encoded(LocalBuf),
+  Raw,
 }
 
 async fn flush_loop(
@@ -198,75 +301,105 @@ async fn flush_loop(
   sender: Rc<GrpcSender>,
   compression: GrpcCompressionCfg,
 ) {
+  let mut batch_li = Vec::new();
   loop {
-    if !shared.queue.borrow().queued_li.is_empty() {
-      flush_once(&shared, &sender, compression).await;
+    let has_work = {
+      let queue = shared.queue.borrow();
+      queue.pending_encoded.is_some() || !queue.queued_li.is_empty()
+    };
+    if has_work {
+      shared.flush_idle.set(false);
+      flush_once(&shared, &sender, compression, &mut batch_li).await;
       continue;
     }
     if shared.dead.get() {
       break;
     }
     let wake = Rc::clone(&shared.queue.borrow().wake);
+    shared.flush_idle.set(true);
     wake.notified().await;
+    shared.flush_idle.set(false);
   }
 }
 
 /// Drains every queued frame until the queue is empty or the stream fails.
-async fn flush_once(shared: &MuxShared, sender: &GrpcSender, compression: GrpcCompressionCfg) {
+async fn flush_once(
+  shared: &MuxShared,
+  sender: &GrpcSender,
+  compression: GrpcCompressionCfg,
+  batch_li: &mut Vec<(u64, BatchReq, usize)>,
+) {
   loop {
-    let msg = {
+    let batch = {
       let mut queue = shared.queue.borrow_mut();
-      if queue.queued_li.is_empty() {
-        break;
-      }
-      let mut request_li = Vec::with_capacity(queue.queued_li.len().min(BATCH_MAX_CNT));
-      let mut request_id_li = Vec::with_capacity(request_li.capacity());
-      let mut byte_cnt = 0usize;
-      {
-        let table = shared.slab.borrow();
-        while request_li.len() < BATCH_MAX_CNT {
-          let Some((id, size)) = queue.queued_li.front().map(|front| (front.id, front.size)) else {
-            break;
-          };
-          // A timed-out or cancelled caller removed its slot; never send its
-          // ACID mutation to TiKV after the client gave up on it.
-          if !table.contains(ReadyKey::decode(id)) {
-            queue.queued_li.pop_front();
-            queue.byte_cnt = queue.byte_cnt.saturating_sub(size);
-            continue;
-          }
-          if !request_li.is_empty() && byte_cnt + size > BATCH_MAX_BYTE_CNT {
-            break;
-          }
-          let Some(item) = queue.queued_li.pop_front() else {
-            break;
-          };
-          queue.byte_cnt = queue.byte_cnt.saturating_sub(item.size);
-          byte_cnt += item.size;
-          request_id_li.push(item.id);
-          request_li.push(item.req);
+      if let Some(fallback) = queue.pending_encoded.take() {
+        queue.byte_cnt = queue.byte_cnt.saturating_sub(fallback.size);
+        let live = shared.slab.borrow().contains(ReadyKey::decode(fallback.id));
+        if live {
+          FlushBatch::Encoded(fallback.body)
+        } else {
+          FlushBatch::Empty
         }
-      }
-      BatchCommandsRequest {
-        request_li,
-        request_id_li,
+      } else if queue.queued_li.is_empty() {
+        break;
+      } else {
+        batch_li.clear();
+        let mut byte_cnt = 0usize;
+        {
+          let table = shared.slab.borrow();
+          while batch_li.len() < BATCH_MAX_CNT {
+            let Some((id, size)) = queue.queued_li.front().map(|front| (front.id, front.size))
+            else {
+              break;
+            };
+            // A timed-out or cancelled caller removed its slot; never send its
+            // ACID mutation to TiKV after the client gave up on it.
+            if !table.contains(ReadyKey::decode(id)) {
+              queue.queued_li.pop_front();
+              queue.byte_cnt = queue.byte_cnt.saturating_sub(size);
+              continue;
+            }
+            if !batch_li.is_empty() && byte_cnt + size > BATCH_MAX_BYTE_CNT {
+              break;
+            }
+            let Some(item) = queue.queued_li.pop_front() else {
+              break;
+            };
+            queue.byte_cnt = queue.byte_cnt.saturating_sub(item.size);
+            byte_cnt += item.size;
+            batch_li.push((item.id, item.req, item.payload_len));
+          }
+        }
+        if batch_li.is_empty() {
+          FlushBatch::Empty
+        } else {
+          FlushBatch::Raw
+        }
       }
     };
     // Popped commands free queue capacity for submit waits.
     shared.queue.borrow().space.notify_waiter_li();
-    if msg.request_li.is_empty() {
-      continue;
-    }
-    // The encoded message owns the request identifiers; borrowing them after
-    // encoding avoids one `Vec` clone per coalesced frame.
-    let body = match encode_msg_with(&msg, compression) {
-      Ok(body) => body,
-      Err(err) => {
-        fail_pending_id_li(shared, &msg.request_id_li, &err);
-        let space = Rc::clone(&shared.queue.borrow().space);
-        space.notify_waiter_li();
-        continue;
-      }
+    let body = match batch {
+      FlushBatch::Empty => continue,
+      FlushBatch::Encoded(body) => body,
+      FlushBatch::Raw => match encode_frame_iter(
+        batch_li
+          .iter()
+          .map(|(id, req, payload_len)| (*id, req, *payload_len)),
+        compression,
+      ) {
+        Ok(body) => {
+          batch_li.clear();
+          body
+        }
+        Err(err) => {
+          fail_pending_batch_li(shared, batch_li, &err);
+          batch_li.clear();
+          let space = Rc::clone(&shared.queue.borrow().space);
+          space.notify_waiter_li();
+          continue;
+        }
+      },
     };
     if let Err(err) = sender.send_body(body).await {
       shared.fail(&err);
@@ -278,6 +411,8 @@ async fn flush_once(shared: &MuxShared, sender: &GrpcSender, compression: GrpcCo
 /// Persistent batch command multiplexer.
 pub struct BatchCmdMux {
   shared: Rc<MuxShared>,
+  sender: Rc<GrpcSender>,
+  compression: GrpcCompressionCfg,
   pump: Option<JoinHandle<()>>,
   flush: Option<JoinHandle<()>>,
 }
@@ -287,9 +422,11 @@ impl BatchCmdMux {
   pub fn open(channel: &GrpcChannel) -> Result<Self, GrpcError> {
     let (sender, receiver) = channel.bidi_stream(BATCH_COMMANDS, &[])?;
     let sender = Rc::new(sender);
+    let compression = channel.compression_cfg();
     let shared = Rc::new(MuxShared {
       slab: RefCell::new(GenSlab::new()),
       queue: RefCell::new(FlushQueue {
+        pending_encoded: None,
         queued_li: VecDeque::with_capacity(16),
         byte_cnt: 0,
         wake: Rc::new(Notify::new()),
@@ -297,33 +434,31 @@ impl BatchCmdMux {
       }),
       pending_cnt: Cell::new(0),
       pending_bytes: Cell::new(0),
+      flush_idle: Cell::new(false),
       feedback: Cell::new(None),
       dead: Cell::new(false),
     });
     let pump = {
       let shared = Rc::clone(&shared);
-      try_spawn_local_in(OLTP_GROUP, async move {
-        pump_loop(receiver, shared).await;
-      })
-      .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
+      try_spawn_local_in(OLTP_GROUP, pump_loop(receiver, shared))
+        .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
     };
-    let compression = channel.compression_cfg();
-    let flush = {
-      let shared = Rc::clone(&shared);
-      match try_spawn_local_in(OLTP_GROUP, async move {
-        flush_loop(shared, sender, compression).await;
-      }) {
-        Ok(flush) => flush,
-        Err(_) => {
-          // The pump already owns the response half, so cancel it instead of
-          // leaving a task behind that outlives the mux handle.
-          pump.abort();
-          return Err(GrpcError::Protocol("no hio executor on this thread"));
-        }
+    let flush = match try_spawn_local_in(
+      OLTP_GROUP,
+      flush_loop(Rc::clone(&shared), Rc::clone(&sender), compression),
+    ) {
+      Ok(flush) => flush,
+      Err(_) => {
+        // The pump already owns the response half, so cancel it instead of
+        // leaving a task behind that outlives the mux handle.
+        pump.abort();
+        return Err(GrpcError::Protocol("no hio executor on this thread"));
       }
     };
     Ok(Self {
       shared,
+      sender,
+      compression,
       pump: Some(pump),
       flush: Some(flush),
     })
@@ -331,6 +466,10 @@ impl BatchCmdMux {
 
   /// Sends one command (coalescing concurrent local requests up to 64 per
   /// frame) and waits under `budget`.
+  ///
+  /// When the flush task is idle and no backlog is queued, the single command
+  /// is encoded once and pushed straight into the HTTP/2 outbound queue,
+  /// waking the writer directly and skipping the flush task hop.
   pub async fn submit(
     &self,
     req: BatchReq,
@@ -343,36 +482,61 @@ impl BatchCmdMux {
     if let Some(kind) = budget.expired_kind(now) {
       return Err(GrpcError::Timeout(kind));
     }
-    let size = request_frame_size(&req);
+    let payload_len = req.encoded_len();
+    let size = request_frame_size_from_len(payload_len)?;
     let wait_fut = async {
       // The stream budget is reserved before the response slot exists, so a
       // peer that never answers cannot inflate the slab past the cap.
       self.reserve(size).await?;
-      let (tx, rx) = oneshot::channel();
-      let key = self
-        .shared
-        .slab
-        .borrow_mut()
-        .insert(PendingCmd { tx, size });
-      let mut guard = SlotGuard::new(&self.shared, key);
+      let key = self.shared.slab.borrow_mut().insert(WaiterSlot {
+        state: WaiterState::Waiting(None),
+        size,
+      });
+      let waiter = WaiterFut::new(&self.shared, key);
       let request_id = key.encode();
-      // `reserve` returning means the queue has room; no other task can run
-      // between the check and this push on the single core.
-      {
+      let try_inline = self.shared.flush_idle.get() && {
+        let queue = self.shared.queue.borrow();
+        queue.pending_encoded.is_none() && queue.queued_li.is_empty()
+      };
+      if try_inline {
+        let body = encode_frame_iter(
+          [(request_id, &req, payload_len)].into_iter(),
+          self.compression,
+        )?;
+        match self.sender.try_push_inline(&body) {
+          Ok(true) => {}
+          Ok(false) => {
+            self.shared.flush_idle.set(false);
+            let mut queue = self.shared.queue.borrow_mut();
+            queue.pending_encoded = Some(EncodedFallback {
+              id: request_id,
+              body,
+              size,
+            });
+            queue.byte_cnt += size;
+            queue.wake.notify_one();
+          }
+          Err(err) => {
+            self.shared.fail(&err);
+            return Err(err);
+          }
+        }
+      } else {
+        // `reserve` returning means the queue has room; no other task can run
+        // between the check and this push on the single core.
         let mut queue = self.shared.queue.borrow_mut();
         queue.queued_li.push_back(QueuedCmd {
           id: request_id,
           req,
+          payload_len,
           size,
         });
         queue.byte_cnt += size;
         queue.wake.notify_one();
       }
-      let resp = rx.await.map_err(|_| GrpcError::Closed)?;
-      guard.disarm();
-      Ok(resp)
+      waiter.await
     };
-    with_deadline(budget, wait_fut).await?
+    with_deadline(budget, wait_fut).await
   }
 
   /// Waits until the stream can admit `size` more frame bytes.
@@ -382,9 +546,7 @@ impl BatchCmdMux {
   /// consumes frames without answering them.
   async fn reserve(&self, size: usize) -> Result<(), GrpcError> {
     if size > QUEUE_MAX_BYTE_CNT {
-      return Err(GrpcError::Protocol(
-        "batch command exceeds the stream byte budget",
-      ));
+      return Err(GrpcError::Protocol(TXT_BUDGET_EXCEEDED));
     }
     loop {
       if self.shared.dead.get() {
@@ -394,7 +556,8 @@ impl BatchCmdMux {
         let queue = self.shared.queue.borrow();
         let total_ok = self.shared.pending_cnt.get() < QUEUE_MAX_CMD_CNT
           && self.shared.pending_bytes.get().saturating_add(size) <= QUEUE_MAX_BYTE_CNT;
-        let queue_ok = queue.queued_li.len() < QUEUE_MAX_CMD_CNT
+        let queued_cnt = queue.queued_li.len() + usize::from(queue.pending_encoded.is_some());
+        let queue_ok = queued_cnt < QUEUE_MAX_CMD_CNT
           && queue.byte_cnt.saturating_add(size) <= QUEUE_MAX_BYTE_CNT;
         if total_ok && queue_ok {
           self
@@ -441,6 +604,7 @@ impl BatchCmdMux {
 impl Drop for BatchCmdMux {
   fn drop(&mut self) {
     self.shared.dead.set(true);
+    self.shared.flush_idle.set(false);
     if let Some(flush) = self.flush.take() {
       flush.abort();
     }
@@ -452,6 +616,7 @@ impl Drop for BatchCmdMux {
 
 /// Reads responses forever and wakes the matching waiters.
 async fn pump_loop(mut receiver: GrpcReceiver, shared: Rc<MuxShared>) {
+  let mut waker_li = Vec::new();
   loop {
     let resp = match receiver.recv_msg::<BatchCommandsResponse>().await {
       Ok(resp) => resp,
@@ -475,49 +640,158 @@ async fn pump_loop(mut receiver: GrpcReceiver, shared: Rc<MuxShared>) {
       ));
       break;
     }
-    let released_cnt = {
+    {
       let mut table = shared.slab.borrow_mut();
-      let mut released_cnt = 0usize;
       for (request_id, response) in request_id_li.into_iter().zip(response_li) {
-        let key = ReadyKey::decode(request_id);
-        if let Some(pending) = table.remove(key) {
-          shared.release_size(pending.size);
-          released_cnt += 1;
-          let _ = pending.tx.send(Ok(response));
+        if let Some(slot) = table.get_mut(ReadyKey::decode(request_id)) {
+          slot.complete(Ok(response), &mut waker_li);
         }
       }
-      released_cnt
-    };
-    // Broadcast once per response frame. A single freed slot may be too small
-    // for the first waiter it would wake, so every parked submitter must
-    // recheck the budget instead of leaving a smaller request asleep.
-    if released_cnt > 0 {
-      let space = Rc::clone(&shared.queue.borrow().space);
-      space.notify_waiter_li();
     }
+    waker_li.drain(..).for_each(Waker::wake);
   }
-  shared.slab.borrow_mut().reset();
-}
-
-/// Encoded length of a `usize` varint.
-fn varint_len(mut value: usize) -> usize {
-  let mut len = 1;
-  while value >= 0x80 {
-    value >>= 7;
-    len += 1;
-  }
-  len
 }
 
 /// Encoded bytes one command adds to a `BatchCommandsRequest` frame.
 ///
 /// `BatchReq::encoded_len` alone misses the repeated-field tag and length that
 /// wrap the command and the request identifier. Charging one command field and
-/// one identifier field per command makes the sum an upper bound for the whole
-/// frame, including the request id echo the server sends back.
-fn request_frame_size(req: &BatchReq) -> usize {
-  let payload_len = req.encoded_len();
-  let cmd_field = 1 + varint_len(payload_len) + payload_len;
-  let id_field = 1 + varint_len(size_of::<u64>()) + size_of::<u64>();
-  GRPC_FRAME_PREFIX_BYTES + cmd_field + id_field
+/// one worst-case 64-bit identifier field makes the sum an upper bound for the
+/// whole frame, including the request id echo the server sends back.
+fn request_frame_size_from_len(payload_len: usize) -> Result<usize, GrpcError> {
+  let cmd_field = 1usize
+    .checked_add(encoded_len_varint(payload_len as u64))
+    .and_then(|n| n.checked_add(payload_len))
+    .ok_or(GrpcError::Protocol(TXT_BUDGET_EXCEEDED))?;
+  let id_field = 1 + encoded_len_varint(MAX_VARINT_BYTES as u64) + MAX_VARINT_BYTES;
+  let size = GRPC_FRAME_PREFIX_BYTES
+    .checked_add(cmd_field)
+    .and_then(|n| n.checked_add(id_field))
+    .ok_or(GrpcError::Protocol(TXT_BUDGET_EXCEEDED))?;
+  if size > QUEUE_MAX_BYTE_CNT {
+    return Err(GrpcError::Protocol(TXT_BUDGET_EXCEEDED));
+  }
+  Ok(size)
+}
+
+/// Encodes one or more commands as a gRPC-framed `BatchCommandsRequest`
+/// directly into its target buffer using the precomputed `payload_len` values.
+fn encode_frame_iter<'a, I>(
+  cmd_iter: I,
+  compression: GrpcCompressionCfg,
+) -> Result<LocalBuf, GrpcError>
+where
+  I: Iterator<Item = (u64, &'a BatchReq, usize)> + Clone,
+{
+  let mut body_len = 0usize;
+  let mut id_bytes = 0usize;
+  for (id, _, payload_len) in cmd_iter.clone() {
+    body_len = body_len
+      .checked_add(1)
+      .and_then(|n| n.checked_add(encoded_len_varint(payload_len as u64)))
+      .and_then(|n| n.checked_add(payload_len))
+      .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+    id_bytes = id_bytes
+      .checked_add(encoded_len_varint(id))
+      .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  }
+  body_len = body_len
+    .checked_add(1)
+    .and_then(|n| n.checked_add(encoded_len_varint(id_bytes as u64)))
+    .and_then(|n| n.checked_add(id_bytes))
+    .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  let mut out = GRPC_FRAME_PREFIX_BYTES
+    .checked_add(body_len)
+    .and_then(|cap| LocalBufMut::try_with_shared_cap(cap).ok())
+    .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  out.put_slice(&[0u8; GRPC_FRAME_PREFIX_BYTES]);
+  {
+    let mut writer = ProstBuf { buf: &mut out };
+    for (_, req, payload_len) in cmd_iter.clone() {
+      writer.put_u8(TAG_REQUEST_LI);
+      encode_varint(payload_len as u64, &mut writer);
+      let before = writer.buf.len();
+      req.encode_raw(&mut writer);
+      if writer.buf.len() - before != payload_len {
+        return Err(GrpcError::Protocol(TXT_ENCODE_LEN_MISMATCH));
+      }
+    }
+    writer.put_u8(TAG_REQUEST_ID_LI);
+    encode_varint(id_bytes as u64, &mut writer);
+    for (id, _, _) in cmd_iter {
+      encode_varint(id, &mut writer);
+    }
+  }
+  finalize_frame(out, body_len, compression)
+}
+
+/// Applies outbound gzip compression when it shrinks the payload, then stamps
+/// the five-byte gRPC frame prefix.
+fn finalize_frame(
+  mut raw: LocalBufMut,
+  body_len: usize,
+  compression: GrpcCompressionCfg,
+) -> Result<LocalBuf, GrpcError> {
+  if let GrpcCompression::Gzip {
+    level,
+    min_byte_cnt,
+  } = compression.outbound
+    && body_len >= min_byte_cnt
+  {
+    let level = level.clamp(1, HTTP_GZIP_MAX_LEVEL as u8);
+    let cfg = GzipCfg::new()
+      .with_level(u32::from(level))
+      .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
+    let mut compressed = Vec::with_capacity(GRPC_FRAME_PREFIX_BYTES + (body_len / 2).max(256));
+    compressed.resize(GRPC_FRAME_PREFIX_BYTES, 0);
+    GzipOneShot::new(cfg)
+      .compress_into(&raw.as_slice()[GRPC_FRAME_PREFIX_BYTES..], &mut compressed)
+      .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
+    let compressed_len = compressed.len() - GRPC_FRAME_PREFIX_BYTES;
+    if compressed_len < body_len {
+      compressed[0] = FLAG_COMPRESSED;
+      let sent =
+        u32::try_from(compressed_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+      compressed[1..GRPC_FRAME_PREFIX_BYTES].copy_from_slice(&sent.to_be_bytes());
+      return Ok(LocalBuf::from_vec(compressed));
+    }
+  }
+  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  raw.as_mut_slice()[1..GRPC_FRAME_PREFIX_BYTES].copy_from_slice(&sent.to_be_bytes());
+  Ok(raw.freeze())
+}
+
+/// Adapter that lets `prost` encode straight into [`LocalBufMut`].
+struct ProstBuf<'a> {
+  buf: &'a mut LocalBufMut,
+}
+
+// SAFETY: every method either only reports capacity or advances the length
+// over bytes the caller already initialized.
+unsafe impl BufMut for ProstBuf<'_> {
+  #[inline]
+  fn remaining_mut(&self) -> usize {
+    self.buf.cap() - self.buf.len()
+  }
+
+  #[inline]
+  fn chunk_mut(&mut self) -> &mut UninitSlice {
+    let len = self.buf.len();
+    let cap = self.buf.cap();
+    // SAFETY: the buffer is borrowed exclusively for the whole call and the
+    // returned slice is only inspected and written within this method.
+    let uninit = unsafe { IoBufMut::as_uninit(self.buf) };
+    // SAFETY: the pointer starts at the first unwritten byte of the buffer and
+    // covers exactly the writable tail, which `advance_mut` later marks
+    // initialized.
+    unsafe { UninitSlice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>().add(len), cap - len) }
+  }
+
+  #[inline]
+  unsafe fn advance_mut(&mut self, cnt: usize) {
+    let len = self.buf.len() + cnt;
+    // SAFETY: the caller wrote every byte in the advanced range, and the
+    // length is clamped to the capacity.
+    unsafe { self.buf.set_len(len) };
+  }
 }

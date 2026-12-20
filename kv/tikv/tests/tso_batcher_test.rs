@@ -62,6 +62,7 @@ impl TsoSource for GateSource {
 struct DelaySource {
   delay: Duration,
   call_cnt: Cell<u32>,
+  next_logical: Cell<u64>,
   start_li: RefCell<Vec<u64>>,
   started: Rc<Notify>,
 }
@@ -71,6 +72,7 @@ impl DelaySource {
     Self {
       delay,
       call_cnt: Cell::new(0),
+      next_logical: Cell::new(0),
       start_li: RefCell::new(Vec::new()),
       started: Rc::new(Notify::new()),
     }
@@ -81,6 +83,8 @@ impl TsoSource for DelaySource {
   async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
     let idx = self.call_cnt.get();
     self.call_cnt.set(idx.saturating_add(1));
+    let logical_end = self.next_logical.get().saturating_add(u64::from(count));
+    self.next_logical.set(logical_end);
     if let Some(now) = now_ns() {
       self.start_li.borrow_mut().push(now);
     }
@@ -88,9 +92,39 @@ impl TsoSource for DelaySource {
     sleep(self.delay).await;
     Ok(TsoAlloc {
       physical: 1,
-      logical_end: u64::from(idx.saturating_add(1)) * u64::from(count),
+      logical_end,
       suffix_bit: 0,
     })
+  }
+
+  fn try_enqueue_tso_batch(
+    &self,
+    count: u32,
+  ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
+    // Allocate logical timestamps synchronously in dispatch order, mirroring
+    // `TsoPipe::enqueue`, so executor polling order cannot swap two batches.
+    let idx = self.call_cnt.get();
+    self.call_cnt.set(idx.saturating_add(1));
+    let logical_end = self.next_logical.get().saturating_add(u64::from(count));
+    self.next_logical.set(logical_end);
+    if let Some(now) = now_ns() {
+      self.start_li.borrow_mut().push(now);
+    }
+    self.started.notify_one();
+    let (tx, rx) = mpsc::channel(1);
+    let delay = self.delay;
+    let Ok(handle) = hio::try_spawn_local(async move {
+      sleep(delay).await;
+      let _ = tx.try_send(Ok(TsoAlloc {
+        physical: 1,
+        logical_end,
+        suffix_bit: 0,
+      }));
+    }) else {
+      return None;
+    };
+    handle.detach();
+    Some(Ok(rx))
   }
 }
 
@@ -175,7 +209,7 @@ fn tso_batcher_depth_one_runs_stop_and_wait() -> TestResult {
 }
 
 #[test]
-fn tso_batcher_adaptive_window_follows_measured_rtt() -> TestResult {
+fn tso_batcher_idle_single_waiter_dispatches_without_rtt_wait() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime"))?;
   rt.block_on(async {
     let source = Rc::new(DelaySource::new(Duration::from_millis(8)));
@@ -194,15 +228,65 @@ fn tso_batcher_adaptive_window_follows_measured_rtt() -> TestResult {
     let start_li = source.start_li.borrow();
     assert_eq!(start_li.len(), 2);
     let waited = start_li[1].saturating_sub(before);
-    let expected = estimated / 2;
+    let old_window = estimated / 2;
     assert!(
-      waited >= expected.saturating_sub(2_000_000),
-      "adaptive wait {waited}ns should be near RTT/depth {expected}ns"
+      waited < old_window / 4,
+      "idle single waiter waited {waited}ns instead of dispatching immediately (old RTT/depth {old_window}ns)"
     );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tso_batcher_adaptive_window_engages_when_inflight_and_queued() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime"))?;
+  rt.block_on(async {
+    let source = Rc::new(DelaySource::new(Duration::from_millis(8)));
+    let cfg = TsoCfg::default()
+      .with_inflight_depth(2)
+      .with_max_batch_wait(Duration::from_millis(100));
+    let batcher = TsoBatcher::with_cfg(Rc::clone(&source), cfg);
+    // Warm up RTT estimate with an idle request.
+    let _ = batcher.tso().await?;
+    let estimated = batcher.estimated_rtt_ns();
+    assert!(estimated >= 8_000_000);
+
+    // Hold batch #1 and #2 in flight, then queue multiple waiters behind them.
+    let mut handle_li = Vec::new();
+    for _ in 0..2 {
+      let b = batcher.clone();
+      handle_li.push(spawn_local(async move { b.tso().await }));
+    }
+    while source.call_cnt.get() < 3 {
+      source.started.notified().await;
+    }
+    let before_queue = now_ns().ok_or(KvError::RegionError("missing mock clock"))?;
+    for _ in 0..3 {
+      let b = batcher.clone();
+      handle_li.push(spawn_local(async move { b.tso().await }));
+    }
+    let mut ts_li = Vec::new();
+    for handle in handle_li {
+      ts_li.push(handle.await.map_err(|_| join_err())??);
+    }
+    ts_li.sort_unstable();
+    ts_li.dedup();
+    assert_eq!(ts_li.len(), 5, "all timestamps must be unique");
+    // Total calls: 1 warmup + 2 in-flight + 1 coalesced batch for the 3 queued waiters.
     assert!(
-      waited <= expected.saturating_add(5_000_000),
-      "adaptive wait {waited}ns should not exceed RTT/depth {expected}ns by much"
+      source.call_cnt.get() <= 4,
+      "queued waiters while inflight should coalesce, got {} calls",
+      source.call_cnt.get()
     );
+    let start_li = source.start_li.borrow();
+    if let Some(&last_start) = start_li.last() {
+      let elapsed = last_start.saturating_sub(before_queue);
+      assert!(
+        elapsed <= estimated.saturating_add(15_000_000),
+        "coalesced batch should stay bounded by RTT/window, elapsed={elapsed}ns"
+      );
+    }
     Ok::<(), KvError>(())
   })?;
   Ok(())
@@ -412,24 +496,33 @@ impl TsoSource for CountingSource {
 fn tso_batcher_coalesces_single_core_callers_monotonically() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime"))?;
   rt.block_on(async {
-    let source = Rc::new(CountingSource {
-      call_cnt: Cell::new(0),
-      next_logical: Cell::new(0),
-    });
-    let batcher = TsoBatcher::new(Rc::clone(&source));
+    let source = Rc::new(GateSource::default());
+    let batcher = TsoBatcher::with_cfg(
+      Rc::clone(&source),
+      TsoCfg::default().with_max_batch_wait(Duration::ZERO),
+    );
     let mut handle_li = Vec::new();
     for _ in 0..32 {
       let task_batcher = batcher.clone();
       handle_li.push(hio::spawn_local(async move { task_batcher.tso().await }));
     }
+    // Wait until the pipeline is full (2 in flight), then release batch 0 so
+    // all remaining queued waiters coalesce into one batch.
+    for _ in 0..4096 {
+      if source.call_cnt.get() >= 2 {
+        break;
+      }
+      yield_now().await;
+    }
+    source.release_first.set(true);
     let mut ts_li = Vec::new();
     for handle in handle_li {
       ts_li.push(handle.await.map_err(|_| join_err())??);
     }
-    assert_eq!(
-      source.call_cnt.get(),
-      1,
-      "same-tick callers share one batch"
+    assert!(
+      source.call_cnt.get() <= 4,
+      "concurrent callers must coalesce into a few batches, got {}",
+      source.call_cnt.get()
     );
     ts_li.sort_unstable();
     ts_li.dedup();
@@ -438,6 +531,26 @@ fn tso_batcher_coalesces_single_core_callers_monotonically() -> TestResult {
       assert!(pair[0] < pair[1], "timestamps must be strictly increasing");
     }
     assert_eq!(batcher.last_ts(), ts_li[31]);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn tso_batcher_idle_first_call_has_no_unconditional_yield() -> TestResult {
+  let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime"))?;
+  rt.block_on(async {
+    let source = Rc::new(CountingSource {
+      call_cnt: Cell::new(0),
+      next_logical: Cell::new(0),
+    });
+    let batcher = TsoBatcher::new(Rc::clone(&source));
+    // A single idle caller on an instant source completes with zero extra
+    // yield stalls and dispatches immediately.
+    let ts1 = batcher.tso().await?;
+    let ts2 = batcher.tso().await?;
+    assert!(ts2 > ts1);
+    assert_eq!(source.call_cnt.get(), 2);
     Ok::<(), KvError>(())
   })?;
   Ok(())

@@ -13,7 +13,7 @@ use hio::{
   Either, JoinHandle, select,
   sync::{Notify, TryRecvError, mpsc},
   time::{timeout_at, try_now_ns},
-  try_spawn_local, yield_now,
+  try_spawn_local,
 };
 
 use crate::error::{KvError, KvResult};
@@ -159,9 +159,6 @@ impl<S: TsoSource + 'static> BatchState<S> {
   /// depth of batches may be in flight at once, and their completions are
   /// delivered strictly in dispatch order so timestamps stay monotonic.
   async fn drive_once(self: &Rc<Self>) {
-    // Yield once so every caller that became runnable in the same executor
-    // tick enqueues before the first batch is taken.
-    yield_now().await;
     let depth = self.cfg.inflight_depth.max(1);
     let mut inflight: VecDeque<InflightBatch> = VecDeque::new();
     let mut draft: Vec<Waiter> = Vec::new();
@@ -191,9 +188,12 @@ impl<S: TsoSource + 'static> BatchState<S> {
       }
 
       // Start collecting a new batch whenever there is room in flight.
+      // Only wait for the adaptive batch window when a batch is already in
+      // flight and multiple waiters are queued; an idle queue dispatches the
+      // first request immediately without artificial RTT delay.
       if draft.is_empty() && collect_deadline.is_none() && inflight.len() < depth {
         draft = self.take_pending();
-        if !draft.is_empty() {
+        if !inflight.is_empty() && draft.len() > 1 {
           let window = self.batch_window_ns();
           if window > 0 {
             collect_deadline = now_ns().map(|now| now.saturating_add(window));
@@ -204,7 +204,7 @@ impl<S: TsoSource + 'static> BatchState<S> {
         let more = self.take_pending();
         draft.extend(more);
         match collect_deadline.zip(now_ns()) {
-          Some((deadline, now)) if now < deadline => {}
+          Some((deadline, now)) if !inflight.is_empty() && now < deadline => {}
           _ => collect_deadline = None,
         }
       }

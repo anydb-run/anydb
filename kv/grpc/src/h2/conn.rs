@@ -217,6 +217,34 @@ impl H2Shared {
     }
     removed
   }
+
+  /// Queues `body` as one `DATA` frame when flow control and `peer_max_frame`
+  /// admit the whole buffer synchronously, then wakes the writer task.
+  pub(super) fn try_push_data_inline(
+    &self,
+    slot: &Rc<StreamSlot>,
+    body: &LocalBuf,
+  ) -> Result<bool, GrpcError> {
+    let len = body.len();
+    {
+      let mut st = self.state.borrow_mut();
+      if st.closed || slot.removed.get() {
+        return Err(GrpcError::Closed);
+      }
+      if len > st.peer_max_frame {
+        return Ok(false);
+      }
+      let win = st.flow.send.min(slot.flow.send.get()).max(0) as usize;
+      if len > win {
+        return Ok(false);
+      }
+      st.flow.send -= len as i64;
+      slot.flow.send.set(slot.flow.send.get() - len as i64);
+      st.out.push_data(slot.id, body, 0, len, 0);
+    }
+    self.write_gate.bump();
+    Ok(true)
+  }
 }
 
 /// Connected HTTP/2 client.

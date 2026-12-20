@@ -194,7 +194,8 @@ fn agg_over_project_rejects_unsupported_unit_and_remapped_agg_arg() -> Result<()
   let res = split(&bad_unit, vec![ColumnHint::new(SqlType::Timestamp)])?;
   assert!(!res.has_exec(|e| matches!(e, TiKvExec::PartialAgg { .. })));
 
-  // Remapped SUM(col(0)) where Project slot 0 points to scan col 1 stays local.
+  // Remapped SUM(col(0)) where Project slot 0 points to scan col 1 is now
+  // inlined onto raw scan slot 1 and pushed as PartialAgg.
   let mut remapped = PlanIr::new();
   let scan = push_scan(&mut remapped, 2, None)?;
   let s1 = remapped.push_expr(ExprNode::Column(1), ty(SqlType::Int8))?;
@@ -220,7 +221,7 @@ fn agg_over_project_rejects_unsupported_unit_and_remapped_agg_arg() -> Result<()
     &remapped,
     vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)],
   )?;
-  assert!(!res.has_exec(|e| matches!(e, TiKvExec::PartialAgg { .. })));
+  assert!(res.has_exec(|e| matches!(e, TiKvExec::PartialAgg { .. })));
   Ok(())
 }
 

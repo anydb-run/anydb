@@ -19,7 +19,7 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 use super::{
   *,
   table_lock_cache::{
-    ACCESS_SHARE_MODE, GuardState, TABLE_LOCK_GUARD_LEN, TableLockPending, decode_guard,
+    GuardState, ROW_EXCLUSIVE_MODE, TABLE_LOCK_GUARD_LEN, TableLockPending, decode_guard,
     table_lock_scope_key,
   },
 };
@@ -463,12 +463,25 @@ impl<B: KvClient> Catalog<B> {
     }
   }
 
+  /// Whether `mode` is a weak table-lock mode (`ACCESS SHARE`, `ROW SHARE`,
+  /// `ROW EXCLUSIVE`) and `scope` is warm, pending-free, and conflict-free
+  /// under a live node lease.
+  #[must_use]
+  pub fn can_skip_durable_weak_table_lock(&self, scope: TableLockScope, mode: u8) -> bool {
+    let cache_key = table_lock_scope_key(scope);
+    mode <= ROW_EXCLUSIVE_MODE
+      && self.table_lock_empty.lease_live()
+      && !self.table_lock_empty.has_pending_scope(scope)
+      && self.table_lock_empty.is_mode_clear(cache_key, mode)
+  }
+
   /// Checks whether any live holder conflicts with `mode` without writing.
   ///
   /// When the node lease is live and the CDC-maintained snapshot already knows
-  /// `scope` has no conflicting lock for read-only `ACCESS SHARE`, skips
-  /// pending draining, `tso()` and `get_at`. Cold tables, active conflicts,
-  /// non-read modes and expired leases verify against TiKV.
+  /// `scope` has no conflicting lock for a weak mode (`ACCESS SHARE`,
+  /// `ROW SHARE`, `ROW EXCLUSIVE`), skips pending draining, `tso()` and
+  /// `get_at`. Cold tables, active conflicts, strong modes and expired leases
+  /// verify against TiKV.
   pub async fn check_table_lock_conflict(
     &self,
     scope: TableLockScope,
@@ -476,14 +489,10 @@ impl<B: KvClient> Catalog<B> {
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<TableLockAcquire> {
-    let cache_key = table_lock_scope_key(scope);
-    if mode == ACCESS_SHARE_MODE
-      && self.table_lock_empty.lease_live()
-      && !self.table_lock_empty.has_pending_scope(scope)
-      && self.table_lock_empty.is_mode_clear(cache_key, mode)
-    {
+    if self.can_skip_durable_weak_table_lock(scope, mode) {
       return Ok(TableLockAcquire::Acquired);
     }
+    let cache_key = table_lock_scope_key(scope);
     let TableLockScope {
       org_id,
       db_id,

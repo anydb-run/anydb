@@ -99,17 +99,55 @@ pub(crate) fn analyze_aggregate_inner(
       two_stage = true;
       continue;
     }
-    if let Some(reason) = blacklist(item, plan, hint_li) {
-      return reject(reason);
+    if item.filter.is_some() {
+      return reject("aggregate FILTER");
     }
-    if let Some(proj_li) = proj_li
-      && item
-        .arg
-        .is_some_and(|arg| !agg_expr_identity_on_project(plan, arg, proj_li))
-    {
-      return reject("aggregate argument reads remapped projection slot");
+    let resolved_arg = match (item.arg, proj_li) {
+      (Some(raw_arg), Some(proj_li)) => match resolve_agg_operand(plan, raw_arg, proj_li) {
+        Some(resolved) => Some(resolved),
+        None => return reject("projection above scan cannot be inlined"),
+      },
+      (Some(raw_arg), None) => Some(ResolvedAggExpr::Existing(raw_arg)),
+      (None, _) => None,
+    };
+    let resolved_delim = match (item.delim, proj_li) {
+      (Some(raw_delim), Some(proj_li)) => match resolve_agg_operand(plan, raw_delim, proj_li) {
+        Some(resolved) => Some(resolved),
+        None => return reject("projection above scan cannot be inlined"),
+      },
+      (Some(raw_delim), None) => Some(ResolvedAggExpr::Existing(raw_delim)),
+      (None, _) => None,
+    };
+    if let Some(arg) = &resolved_arg {
+      let arg_unsafe = match arg {
+        ResolvedAggExpr::Existing(id) => expr_blacklist(plan, *id, hint_li).is_some(),
+        ResolvedAggExpr::Inlined(inlined) => {
+          expr_blacklist(&inlined.as_plan_ref(plan), inlined.root, hint_li).is_some()
+        }
+      };
+      if arg_unsafe {
+        return reject("unsafe aggregate argument");
+      }
     }
-    if !wire_exact(item.func, item.arg, plan) {
+    if let Some(delim) = &resolved_delim {
+      let delim_unsafe = match delim {
+        ResolvedAggExpr::Existing(id) => expr_blacklist(plan, *id, hint_li).is_some(),
+        ResolvedAggExpr::Inlined(inlined) => {
+          expr_blacklist(&inlined.as_plan_ref(plan), inlined.root, hint_li).is_some()
+        }
+      };
+      if delim_unsafe {
+        return reject("unsafe string delimiter");
+      }
+    }
+    let exact = match &resolved_arg {
+      Some(ResolvedAggExpr::Existing(id)) => wire_exact(item.func, Some(*id), plan),
+      Some(ResolvedAggExpr::Inlined(inlined)) => {
+        wire_exact(item.func, Some(inlined.root), &inlined.as_plan_ref(plan))
+      }
+      None => wire_exact(item.func, None, plan),
+    };
+    if !exact {
       return reject("aggregate wire type is not exact");
     }
     let kind = match item.func {
@@ -129,10 +167,12 @@ pub(crate) fn analyze_aggregate_inner(
       None => Some(kind),
     };
   }
-  // Mixed plain families share one hash table; two-stage families still merge
-  // through their own partial columns. A pure `COUNT(DISTINCT col)` plan uses
-  // `group_by_li` with an empty TiKV `agg_func` list.
-  let partial = if distinct_expr.is_some() || (mixed && !two_stage) {
+  // Mixed aggregate families (including two-stage `AVG` combined with
+  // `SUM`/`COUNT`/`MIN`/`MAX`) share one partial hash table; `two_stage`
+  // remains `true` whenever `AVG` or `COUNT(DISTINCT)` is present. A pure
+  // `COUNT(DISTINCT col)` plan uses `group_by_li` with an empty TiKV
+  // `agg_func` list.
+  let partial = if distinct_expr.is_some() || mixed {
     Some(PartialAggKind::PlainList)
   } else {
     partial
@@ -557,32 +597,6 @@ pub(crate) const fn pushable_agg(func: AggFunc) -> bool {
     func,
     AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
   )
-}
-
-pub(crate) fn blacklist(
-  item: &AggItem,
-  plan: &PlanRef<'_>,
-  hint_li: &[ColumnHint],
-) -> Option<&'static str> {
-  // The wire partial-aggregate encoder rejects every distinct item, so the
-  // splitter must not advertise one as pushable.
-  if item.distinct {
-    return Some("DISTINCT aggregate");
-  }
-  if item.filter.is_some() {
-    return Some("aggregate FILTER");
-  }
-  if let Some(arg) = item.arg
-    && expr_blacklist(plan, arg, hint_li).is_some()
-  {
-    return Some("unsafe aggregate argument");
-  }
-  if let Some(delim) = item.delim
-    && expr_blacklist(plan, delim, hint_li).is_some()
-  {
-    return Some("unsafe string delimiter");
-  }
-  None
 }
 
 pub(crate) fn group_key_blacklist(

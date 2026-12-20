@@ -3,12 +3,15 @@ use core::ops::Range;
 use anydb_base::{ColId, HandleKind, IndexId};
 use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
 use anydb_copr::{column_ref, compile_expr_ir, int_literal, order_by};
-use anydb_expr::SchemaHint;
+use anydb_expr::{ExprIr, SchemaHint};
 use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, storage_field_type};
 use anydb_kv_proto::tipb;
 use anydb_plan::{
   AggItem, column_hint, numeric_bounds,
-  opt::{PushdownPlan, SCOPE_COL_ID, TiKvExec, param_schema_hint_with_value},
+  opt::{
+    PushdownPlan, SCOPE_COL_ID, TiKvExec, param_schema_hint_with_value,
+    splitter::{ResolvedAggExpr, resolve_agg_operand},
+  },
 };
 use anydb_sql_ir::SortDir;
 use anydb_tuple::{encode_tikv_column_default, is_tikv_table_scan_wire};
@@ -95,9 +98,11 @@ impl<'a> DagCompileCtx<'a> {
   }
 }
 
-/// Compiles one bound expression against the operator's column hints.
-fn compile_dag_expr<D: SqlDialect>(
+/// Compiles one bound expression from an arbitrary IR arena against the
+/// operator's column hints.
+fn compile_dag_expr_ir<D: SqlDialect>(
   plan: &PlanIr,
+  expr_ir: &ExprIr<'_>,
   expr: ExprId,
   col_hint_li: &[ColumnHint],
   param_value_li: &[OwnedDatum],
@@ -107,7 +112,17 @@ fn compile_dag_expr<D: SqlDialect>(
   let (param_hint_li, param_value_li) =
     param_schema_hint_with_value(&plan.slot_li, &plan.param_li, param_value_li);
   let schema = SchemaHint::with_param_value(col_hint_li, &param_hint_li, &param_value_li);
-  compile_expr_ir(&plan.expr_ir(), expr, &schema, dialect_policy::<D>()).map_err(Error::from)
+  compile_expr_ir(expr_ir, expr, &schema, dialect_policy::<D>()).map_err(Error::from)
+}
+
+/// Compiles one bound expression against the operator's column hints.
+fn compile_dag_expr<D: SqlDialect>(
+  plan: &PlanIr,
+  expr: ExprId,
+  col_hint_li: &[ColumnHint],
+  param_value_li: &[OwnedDatum],
+) -> Result<tipb::Expr> {
+  compile_dag_expr_ir::<D>(plan, &plan.expr_ir(), expr, col_hint_li, param_value_li)
 }
 
 /// Partial state type of `sum`/`avg` over one argument type.
@@ -154,45 +169,125 @@ fn agg_wire(func: AggFunc, arg_ty: SqlType) -> Result<(tipb::ExprType, SqlType)>
   Ok(pair)
 }
 
-/// Compiles one pushed aggregate item.
+/// Finds the single direct `Project` sitting between the `Aggregate` that owns
+/// `agg_li` and `scan_plan_id`, skipping only `Filter` nodes.
+fn find_partial_agg_project(
+  plan: &PlanIr,
+  scan_plan_id: Option<PlanId>,
+  agg_li: &[u32],
+) -> Option<Vec<ExprId>> {
+  let scan_id = scan_plan_id?;
+  if agg_li.is_empty() {
+    return None;
+  }
+  let agg = plan.node_li.iter().find_map(|node| match node {
+    PlanNode::Aggregate(agg)
+      if agg_li
+        .iter()
+        .all(|&idx| idx >= agg.agg_li.start && idx < agg.agg_li.end) =>
+    {
+      Some(agg)
+    }
+    _ => None,
+  })?;
+  let mut cur = agg.input;
+  let mut found_proj: Option<Range<u32>> = None;
+  let mut steps = 0usize;
+  while steps < plan.node_li.len() {
+    steps = steps.saturating_add(1);
+    if cur == scan_id {
+      let range = found_proj?;
+      return plan
+        .project_item_li
+        .get(range.start as usize..range.end as usize)
+        .map(|slice| slice.iter().map(|item| item.expr).collect());
+    }
+    match plan.node(cur)? {
+      PlanNode::Filter { input, .. } => cur = *input,
+      PlanNode::Project { input, item_li } if found_proj.is_none() => {
+        found_proj = Some(item_li.clone());
+        cur = *input;
+      }
+      _ => return None,
+    }
+  }
+  None
+}
+
+/// Compiles one pushed aggregate item, recursively inlining `Project` output
+/// slots onto raw scan columns when `proj_li` is present.
 fn compile_dag_agg<D: SqlDialect>(
   plan: &PlanIr,
   item: &AggItem,
+  proj_li: Option<&[ExprId]>,
   col_hint_li: &[ColumnHint],
   param_value_li: &[OwnedDatum],
-) -> Result<tipb::Expr> {
+) -> Result<(tipb::Expr, SqlType)> {
   if item.filter.is_some() || item.distinct {
     return Err(Error::Unsupported(
       "filtered or distinct aggregate is not partially pushable",
     ));
   }
-  let arg_ty = item
-    .arg
-    .map_or(SqlType::Unknown, |arg| plan.expr_ty(arg).sql_type);
-  let (wire, ret_ty) = agg_wire(item.func, arg_ty)?;
-  let child_li = match item.arg {
-    Some(arg) => vec![compile_dag_expr::<D>(
-      plan,
-      arg,
-      col_hint_li,
-      param_value_li,
-    )?],
+  let (child_li, arg_ty) = match item.arg {
+    Some(raw_arg) => match proj_li {
+      Some(proj_li) => {
+        let plan_ref = PlanIr::as_ref(plan);
+        let resolved = resolve_agg_operand(&plan_ref, raw_arg, proj_li)
+          .ok_or(Error::Unsupported(
+            "partial aggregate projection cannot be inlined",
+          ))?;
+        match resolved {
+          ResolvedAggExpr::Existing(id) => (
+            vec![compile_dag_expr::<D>(
+              plan,
+              id,
+              col_hint_li,
+              param_value_li,
+            )?],
+            plan.expr_ty(id).sql_type,
+          ),
+          ResolvedAggExpr::Inlined(inlined) => (
+            vec![compile_dag_expr_ir::<D>(
+              plan,
+              &inlined.expr_ir(),
+              inlined.root,
+              col_hint_li,
+              param_value_li,
+            )?],
+            inlined.root_ty(),
+          ),
+        }
+      }
+      None => (
+        vec![compile_dag_expr::<D>(
+          plan,
+          raw_arg,
+          col_hint_li,
+          param_value_li,
+        )?],
+        plan.expr_ty(raw_arg).sql_type,
+      ),
+    },
     // TiKV's aggregate parsers require exactly one child expression; `COUNT(*)`
     // counts rows through a non-null constant child.
-    None if item.func == AggFunc::Count => vec![int_literal(1)],
+    None if item.func == AggFunc::Count => (vec![int_literal(1)], SqlType::Unknown),
     None => return Err(Error::Unsupported("aggregate argument is missing")),
   };
-  Ok(tipb::Expr {
-    tp: wire as i32,
-    val: Vec::new(),
-    child_li,
-    sig: 0,
-    field_type: Some(storage_field_type(ret_ty)),
-    rpn_arg_len: 0,
-    has_distinct: false,
-    order_by_li: Vec::new(),
-    agg_func_mode: tipb::AggFunctionMode::Partial1Mode as i32,
-  })
+  let (wire, ret_ty) = agg_wire(item.func, arg_ty)?;
+  Ok((
+    tipb::Expr {
+      tp: wire as i32,
+      val: Vec::new(),
+      child_li,
+      sig: 0,
+      field_type: Some(storage_field_type(ret_ty)),
+      rpn_arg_len: 0,
+      has_distinct: false,
+      order_by_li: Vec::new(),
+      agg_func_mode: tipb::AggFunctionMode::Partial1Mode as i32,
+    },
+    ret_ty,
+  ))
 }
 
 /// Compiles one ordering item over a row of `row_ty`.
@@ -311,6 +406,7 @@ pub fn compile_dag_plan<D: SqlDialect>(
             param_value_li,
           )?);
         }
+        let proj_li = find_partial_agg_project(plan, pushdown.scan_plan_id, agg_li);
         let mut agg_compiled_li = Vec::with_capacity(agg_li.len());
         let mut out_ty = Vec::with_capacity(agg_li.len() + group_by_li.len());
         let mut agg_state_li = Vec::with_capacity(agg_li.len());
@@ -323,18 +419,14 @@ pub fn compile_dag_plan<D: SqlDialect>(
             .ok_or(Error::Invalid(
               "partial aggregate reference is out of range",
             ))?;
-          agg_compiled_li.push(compile_dag_agg::<D>(
+          let (compiled_agg, ret_ty) = compile_dag_agg::<D>(
             plan,
             item,
+            proj_li.as_deref(),
             &col_hint_li,
             param_value_li,
-          )?);
-          let (_, ret_ty) = agg_wire(
-            item.func,
-            item
-              .arg
-              .map_or(SqlType::Unknown, |arg| plan.expr_ty(arg).sql_type),
           )?;
+          agg_compiled_li.push(compiled_agg);
           let row_pos = out_ty.len();
           match item.func {
             AggFunc::Count => {
