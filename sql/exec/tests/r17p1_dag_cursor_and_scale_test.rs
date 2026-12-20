@@ -400,6 +400,6 @@ fn copr_numeric_scale_borrows_matching_and_rounds_mismatch() -> TestResult {
       _ => return Err("expected numeric datum".into()),
     }
   }
-  assert_eq!(CoprOpt::DEFAULT_PREFETCH_BUFFER_BYTE, 64 * 1024 * 1024);
+  assert_eq!(CoprOpt::DEFAULT_PREFETCH_BUFFER_BYTE, 4 * 1024 * 1024);
   Ok(())
 }

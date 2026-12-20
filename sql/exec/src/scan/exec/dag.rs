@@ -225,27 +225,50 @@ impl<B: KvClient> TiKvDagExec<B> {
       ctx.checkpoint().await?;
       let budget: TimeoutBudget = ctx.budget;
       if self.stream.is_none() {
-        let begin = self.cursor.clone();
-        let end = self.range_end();
-        self.track_range(&begin, &end, ctx).await?;
-        let run = CoprRun {
-          plan: &self.plan,
-          begin: &begin,
-          end: &end,
-          start_ts: self.start_ts,
-          opt: CoprOpt {
-            is_cache_enabled: self.is_cop_cache,
-            cache_if_match_version: 0,
-            paging_size: u64::from(self.paging_size()),
-            read_mode: self.read_mode,
-            busy_threshold_ms: self.busy_threshold_ms,
-            ..CoprOpt::new()
-          },
-          out_field_li: self.field_li.clone(),
-          budget,
-          now: Instant::now(),
+        let opt = CoprOpt {
+          is_cache_enabled: self.is_cop_cache,
+          cache_if_match_version: 0,
+          paging_size: u64::from(self.paging_size()),
+          read_mode: self.read_mode,
+          busy_threshold_ms: self.busy_threshold_ms,
+          ..CoprOpt::new().with_work_mem(ctx.work_mem)
         };
-        self.stream = Some(self.client.open_stream(run));
+        let remaining_li = &self.range_li[self.range_index..];
+        let use_multi = remaining_li.len() > 1 && is_sorted_disjoint(remaining_li);
+        if use_multi {
+          for (begin, end) in remaining_li {
+            self.track_range(begin, end, ctx).await?;
+          }
+          let begin = remaining_li[0].0.clone();
+          let end = remaining_li[remaining_li.len() - 1].1.clone();
+          let run = CoprRun {
+            plan: &self.plan,
+            begin: &begin,
+            end: &end,
+            start_ts: self.start_ts,
+            opt,
+            out_field_li: self.field_li.clone(),
+            budget,
+            now: Instant::now(),
+          };
+          self.stream = Some(self.client.open_stream_ranges(run, remaining_li));
+          self.range_index = self.range_li.len().saturating_sub(1);
+        } else {
+          let begin = self.cursor.clone();
+          let end = self.range_end();
+          self.track_range(&begin, &end, ctx).await?;
+          let run = CoprRun {
+            plan: &self.plan,
+            begin: &begin,
+            end: &end,
+            start_ts: self.start_ts,
+            opt,
+            out_field_li: self.field_li.clone(),
+            budget,
+            now: Instant::now(),
+          };
+          self.stream = Some(self.client.open_stream(run));
+        }
       }
       let Some(stream) = self.stream.as_mut() else {
         return Ok(None);
@@ -270,6 +293,14 @@ impl<B: KvClient> TiKvDagExec<B> {
       // here or the remaining pages of this range would be skipped.
     }
   }
+}
+
+fn is_sorted_disjoint(range_li: &[KeyPair]) -> bool {
+  range_li.windows(2).all(|pair| {
+    let left_end = &pair[0].1;
+    let right_start = &pair[1].0;
+    !left_end.is_empty() && left_end.as_slice() <= right_start.as_slice()
+  })
 }
 
 fn plan_has_partial_agg(node: &anydb_kv::ExecNode) -> bool {

@@ -49,6 +49,8 @@ include!("aggregate/partial.rs");
 
 include!("aggregate/hash.rs");
 
+include!("aggregate/stream.rs");
+
 include!("aggregate/spill_output.rs");
 
 include!("aggregate/spill.rs");

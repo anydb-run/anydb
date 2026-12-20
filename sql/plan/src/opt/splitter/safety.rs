@@ -488,5 +488,14 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       SortDir::Desc => (true, true),
     }
   }
+
+  /// Checks whether one standalone scan filter predicate satisfies every TiKV
+  /// pushdown legality, dialect, overflow, float, and collation guard.
+  pub fn pred_pushdown_safe(plan: PlanRef<'a>, pred: ExprId, ctx: &SplitterCtx) -> bool {
+    let splitter = Self::new(plan, ctx.clone());
+    let (col_hint_li, param_hint_li, param_value_li) = splitter.schema_hint();
+    let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
+    splitter.pushable_expr(pred, &hint, false)
+  }
 }
 

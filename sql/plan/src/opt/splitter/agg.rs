@@ -4,6 +4,7 @@ use anydb_expr::FuncId;
 use ihash::{HashSet, HashSetExt};
 
 use super::*;
+use crate::opt::order::{collect_eq_fixed, order_satisfies_group};
 
 /// Outcome of resolving and optionally reducing grouping expressions onto
 /// pushable base column keys.
@@ -173,6 +174,68 @@ pub(crate) fn single_distinct_count_expr(
     }
   }
   found
+}
+
+/// Whether a pushed `PartialAgg` over a base `TableScan` may stream groups
+/// instead of materializing a hash table.
+///
+/// Only the single global group (`group_by_li.is_empty()`) or a grouping key
+/// set provably covered by the scan's declared physical prefix order in `desc`
+/// direction (with equality-fixed columns skipped and no float/locale keys)
+/// qualifies.
+pub(crate) fn partial_agg_streamed(
+  plan: &PlanRef<'_>,
+  scan: Option<&ScanNode>,
+  desc: bool,
+  group_by_li: &[ExprId],
+  filter_li: &[ExprId],
+  hint_li: &[ColumnHint],
+) -> bool {
+  if group_by_li.is_empty() {
+    return true;
+  }
+  let Some(scan) = scan else {
+    return false;
+  };
+  if scan.order_li.is_empty() {
+    return false;
+  }
+  let target_dir = if desc { SortDir::Desc } else { SortDir::Asc };
+  let Some(col_slice) = plan
+    .col_ref_li
+    .get(scan.col_li.start as usize..scan.col_li.end as usize)
+  else {
+    return false;
+  };
+  let mut group_col_li = Vec::with_capacity(group_by_li.len());
+  for &expr in group_by_li {
+    if matches!(plan.expr_ty(expr).sql_type, SqlType::Float4 | SqlType::Float8)
+      || group_key_blacklist(plan, expr, hint_li).is_some()
+    {
+      return false;
+    }
+    let Some(ExprNode::Column(slot)) = plan.expr.node(expr) else {
+      return false;
+    };
+    let Some(&col_id) = col_slice.get(*slot as usize) else {
+      return false;
+    };
+    if !group_col_li.contains(&col_id) {
+      group_col_li.push(col_id);
+    }
+  }
+  let map: Vec<Option<ColId>> = col_slice.iter().copied().map(Some).collect();
+  let mut fixed_li = Vec::new();
+  for &pred in filter_li {
+    collect_eq_fixed(plan, pred, &map, &mut fixed_li);
+  }
+  scan.order_li.iter().any(|order| {
+    order
+      .key_li
+      .first()
+      .is_some_and(|first| first.dir == target_dir)
+      && order_satisfies_group(order, &group_col_li, &fixed_li)
+  })
 }
 
 /// Resolves grouping expressions (optionally through `proj_li`) and reduces

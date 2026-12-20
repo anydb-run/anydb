@@ -16,11 +16,13 @@ fn type_mismatch_error() -> Error {
   Error::Invalid("coprocessor value does not match the declared SQL type")
 }
 
-/// Projects one slice of a flat coprocessor batch into typed column lanes.
+/// Projects one slice of a coprocessor batch into typed column lanes.
 ///
 /// Only rows in `[start_row, (start_row + row_cnt).min(batch.row_cnt()))` are
 /// materialized, so callers can drain a large region batch one executor chunk
-/// at a time without splitting an oversized [`DataChunk`].
+/// at a time without splitting an oversized [`DataChunk`]. Columnar batches
+/// decoded from TiKV `TypeChunk` payloads flow column-by-column directly into
+/// `DataChunk` lanes without per-cell `CoprValue` boxing or double transpose.
 pub fn copr_chunk_slice(
   batch: &CoprBatch,
   start_row: usize,
@@ -37,6 +39,9 @@ pub fn copr_chunk_slice(
   // through the column-list constructor.
   if out_ty.is_empty() {
     return DataChunk::with_row_cnt(Vec::new(), take_cnt);
+  }
+  if batch.is_columnar() {
+    return copr_columnar_slice(batch, start, end, out_ty, default_li, numeric_scale_li);
   }
   let mut chunk = DataChunk::with_lane_capacity(out_ty.to_vec(), take_cnt);
   let mut emitted = 0usize;
@@ -70,6 +75,254 @@ pub fn copr_chunk_slice(
   }
   chunk.finish_row_cnt(emitted);
   Ok(chunk)
+}
+
+/// Projects `[start, end)` from a compact columnar [`CoprBatch`] directly into
+/// [`DataChunk`] lanes in column-major order.
+fn copr_columnar_slice(
+  batch: &CoprBatch,
+  start: usize,
+  end: usize,
+  out_ty: &[SqlType],
+  default_li: &[Option<OwnedDatum>],
+  numeric_scale_li: &[Option<u16>],
+) -> Result<DataChunk> {
+  let take_cnt = end.saturating_sub(start);
+  let mut chunk = DataChunk::with_lane_capacity(out_ty.to_vec(), take_cnt);
+  for (col, &ty) in out_ty.iter().enumerate() {
+    let numeric_scale = numeric_scale_li.get(col).copied().flatten();
+    if col >= batch.col_cnt {
+      let default_datum = default_li
+        .get(col)
+        .and_then(Option::as_ref)
+        .map_or(Datum::Null, OwnedDatum::as_datum);
+      for _ in start..end {
+        chunk.push_cell(col, default_datum)?;
+      }
+      continue;
+    }
+    let bitmap = batch.col_null_bitmap(col);
+    let spec = ColLaneSpec {
+      col,
+      start,
+      end,
+      ty,
+      numeric_scale,
+      bitmap,
+    };
+    if fill_columnar_lane(&mut chunk, batch, spec)? {
+      continue;
+    }
+    // General fallback for type coercions (e.g. Int -> Text/Date/Numeric, Bytea -> Uuid/Jsonb).
+    for row in start..end {
+      let Some(value) = batch.col_value(col, row) else {
+        chunk.push_cell(col, Datum::Null)?;
+        continue;
+      };
+      if let Some(datum) = copr_borrowed(&value, ty, numeric_scale) {
+        chunk.push_cell(col, datum)?;
+      } else {
+        let converted = copr_value(&value, ty)?;
+        let scaled = anydb_base::apply_numeric_scale(converted, numeric_scale);
+        chunk.push_cell(col, scaled.as_datum())?;
+      }
+    }
+  }
+  chunk.finish_row_cnt(take_cnt);
+  Ok(chunk)
+}
+
+/// Checks one TiKV-convention null bitmap bit (`bit == 0` means `NULL`).
+#[inline]
+fn col_bm_is_null(bitmap: Option<&[u8]>, row: usize) -> bool {
+  let Some(bm) = bitmap else {
+    return false;
+  };
+  bm.get(row >> 3)
+    .is_none_or(|byte| byte & (1_u8 << (row & 7)) == 0)
+}
+
+/// Parameters describing one target column slice to fill from a columnar batch.
+struct ColLaneSpec<'a> {
+  col: usize,
+  start: usize,
+  end: usize,
+  ty: SqlType,
+  numeric_scale: Option<u16>,
+  bitmap: Option<&'a [u8]>,
+}
+
+/// Fast column-major projection for wire types matching the target `SqlType`.
+fn fill_columnar_lane(
+  chunk: &mut DataChunk,
+  batch: &CoprBatch,
+  spec: ColLaneSpec<'_>,
+) -> Result<bool> {
+  let ColLaneSpec {
+    col,
+    start,
+    end,
+    ty,
+    numeric_scale,
+    bitmap,
+  } = spec;
+  if ty == SqlType::Int8
+    && let Some(slice) = batch.col_i64_slice(col)
+  {
+    let Some(window) = slice.get(start..end) else {
+      return Ok(false);
+    };
+    if bitmap.is_none() {
+      for &v in window {
+        chunk.push_cell(col, Datum::Int8(v))?;
+      }
+    } else {
+      for (offset, &v) in window.iter().enumerate() {
+        let datum = if col_bm_is_null(bitmap, start.saturating_add(offset)) {
+          Datum::Null
+        } else {
+          Datum::Int8(v)
+        };
+        chunk.push_cell(col, datum)?;
+      }
+    }
+    return Ok(true);
+  }
+  if ty == SqlType::Float8
+    && let Some(slice) = batch.col_f64_slice(col)
+  {
+    let Some(window) = slice.get(start..end) else {
+      return Ok(false);
+    };
+    if bitmap.is_none() {
+      for &v in window {
+        chunk.push_cell(col, Datum::Float8(v))?;
+      }
+    } else {
+      for (offset, &v) in window.iter().enumerate() {
+        let datum = if col_bm_is_null(bitmap, start.saturating_add(offset)) {
+          Datum::Null
+        } else {
+          Datum::Float8(v)
+        };
+        chunk.push_cell(col, datum)?;
+      }
+    }
+    return Ok(true);
+  }
+  if ty == SqlType::Float4
+    && let Some(slice) = batch.col_f32_slice(col)
+  {
+    let Some(window) = slice.get(start..end) else {
+      return Ok(false);
+    };
+    if bitmap.is_none() {
+      for &v in window {
+        chunk.push_cell(col, Datum::Float4(v))?;
+      }
+    } else {
+      for (offset, &v) in window.iter().enumerate() {
+        let datum = if col_bm_is_null(bitmap, start.saturating_add(offset)) {
+          Datum::Null
+        } else {
+          Datum::Float4(v)
+        };
+        chunk.push_cell(col, datum)?;
+      }
+    }
+    return Ok(true);
+  }
+  if is_text_ty(ty)
+    && let Some((byte_li, off_li)) = batch.col_text_buf(col)
+  {
+    let trim = ty == SqlType::Bpchar;
+    for row in start..end {
+      if col_bm_is_null(bitmap, row) {
+        chunk.push_cell(col, Datum::Null)?;
+        continue;
+      }
+      let (Some(&s), Some(&e)) = (off_li.get(row), off_li.get(row.saturating_add(1))) else {
+        return Ok(false);
+      };
+      let (Ok(s), Ok(e)) = (usize::try_from(s), usize::try_from(e)) else {
+        return Ok(false);
+      };
+      let Some(raw) = byte_li.get(s..e) else {
+        return Ok(false);
+      };
+      let text = from_utf8(raw)
+        .map_err(|_| Error::Invalid("coprocessor text payload is not valid UTF-8"))?;
+      let text = if trim {
+        text.trim_end_matches(' ')
+      } else {
+        text
+      };
+      chunk.push_cell(col, Datum::Text(text))?;
+    }
+    return Ok(true);
+  }
+  if matches!(ty, SqlType::Bytea | SqlType::Raw | SqlType::Blob)
+    && let Some((byte_li, off_li)) = batch.col_bytea_buf(col)
+  {
+    for row in start..end {
+      if col_bm_is_null(bitmap, row) {
+        chunk.push_cell(col, Datum::Null)?;
+        continue;
+      }
+      let (Some(&s), Some(&e)) = (off_li.get(row), off_li.get(row.saturating_add(1))) else {
+        return Ok(false);
+      };
+      let (Ok(s), Ok(e)) = (usize::try_from(s), usize::try_from(e)) else {
+        return Ok(false);
+      };
+      let Some(raw) = byte_li.get(s..e) else {
+        return Ok(false);
+      };
+      chunk.push_cell(col, Datum::Bytea(raw))?;
+    }
+    return Ok(true);
+  }
+  if matches!(ty, SqlType::Numeric | SqlType::Money)
+    && let Some(slice) = batch.col_decimal_slice(col)
+  {
+    let Some(window) = slice.get(start..end) else {
+      return Ok(false);
+    };
+    for (offset, dec) in window.iter().enumerate() {
+      if col_bm_is_null(bitmap, start.saturating_add(offset)) {
+        chunk.push_cell(col, Datum::Null)?;
+      } else if numeric_scale.is_none_or(|scale| dec.scale() == Some(i64::from(scale))) {
+        chunk.push_cell(col, Datum::Numeric(dec))?;
+      } else {
+        let scaled =
+          anydb_base::apply_numeric_scale(OwnedDatum::Numeric(dec.clone()), numeric_scale);
+        chunk.push_cell(col, scaled.as_datum())?;
+      }
+    }
+    return Ok(true);
+  }
+  if ty == SqlType::Vector
+    && let Some((val_li, off_li)) = batch.col_vector_buf(col)
+  {
+    for row in start..end {
+      if col_bm_is_null(bitmap, row) {
+        chunk.push_cell(col, Datum::Null)?;
+        continue;
+      }
+      let (Some(&s), Some(&e)) = (off_li.get(row), off_li.get(row.saturating_add(1))) else {
+        return Ok(false);
+      };
+      let (Ok(s), Ok(e)) = (usize::try_from(s), usize::try_from(e)) else {
+        return Ok(false);
+      };
+      let Some(slice) = val_li.get(s..e) else {
+        return Ok(false);
+      };
+      chunk.push_cell(col, Datum::Vector(slice))?;
+    }
+    return Ok(true);
+  }
+  Ok(false)
 }
 
 /// Projects one flat coprocessor batch straight into typed column lanes.

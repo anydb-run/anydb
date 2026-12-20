@@ -7,8 +7,9 @@ use anydb_kv_proto::tipb::{self, ExecType, ExprType, FieldType};
 use prost::Message;
 
 use super::{
-  COPR_PREFETCH_BUFFER_BYTE, COPR_PREFETCH_REGION_CNT, DEFAULT_DAG_FLAG, DEFAULT_PAGING_SIZE,
-  REQ_TYPE_DAG, field_type, field_type_of_column,
+  COPR_PREFETCH_BUFFER_BYTE, COPR_PREFETCH_REGION_CNT, DEFAULT_DAG_FLAG,
+  DEFAULT_PAGING_BYTE_LIMIT, DEFAULT_PAGING_SIZE, MIN_PAGING_BYTE_LIMIT, REQ_TYPE_DAG,
+  field_type, field_type_of_column,
 };
 use crate::{
   error::{KvError, KvResult},
@@ -20,12 +21,17 @@ mod wire;
 use wire::{decode_executor, flatten_node, node_has};
 
 /// Adaptive page-size ramp shared by every continuation of one range.
+///
+/// Combines geometric row ramping with a per-page byte budget so wide rows do
+/// not balloon past 1-2 MiB while narrow rows still converge in `O(log n)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagingRamp {
   /// Current page size, or zero when paging is disabled.
   size: u64,
-  /// Inclusive upper bound.
+  /// Inclusive upper bound on rows per page.
   max: u64,
+  /// Soft per-page byte target (`0` disables byte-bounded clamping).
+  byte_limit: usize,
 }
 
 /// Options of one coprocessor execution.
@@ -37,6 +43,8 @@ pub struct CoprOpt {
   pub cache_if_match_version: u64,
   /// Requested page size; zero disables paging.
   pub paging_size: u64,
+  /// Soft per-page byte limit; zero disables byte-bounded page clamping.
+  pub paging_byte_limit: usize,
   /// Read routing mode.
   pub read_mode: ReadMode,
   /// Follower-read busy threshold in milliseconds.
@@ -190,13 +198,30 @@ impl PagingRamp {
   /// Creates a ramp starting at `size` and capped at `max`.
   #[inline]
   pub const fn new(size: u64, max: u64) -> Self {
-    Self { size, max }
+    Self {
+      size,
+      max,
+      byte_limit: 0,
+    }
+  }
+
+  /// Attaches a soft per-page byte limit to this ramp.
+  #[inline]
+  pub const fn with_byte_limit(mut self, byte_limit: usize) -> Self {
+    self.byte_limit = byte_limit;
+    self
   }
 
   /// Current page size.
   #[inline]
   pub const fn size(self) -> u64 {
     self.size
+  }
+
+  /// Configured per-page byte limit (`0` when disabled).
+  #[inline]
+  pub const fn byte_limit(self) -> usize {
+    self.byte_limit
   }
 
   /// Doubles the page size up to `max` after one continuation.
@@ -207,6 +232,36 @@ impl PagingRamp {
     }
     self.size
   }
+
+  /// Adjusts the next page size using both row count and observed page bytes.
+  ///
+  /// - When `byte_len >= byte_limit`, shrinks toward the row count that fits
+  ///   inside `byte_limit` (never below `1` row so oversized rows still advance).
+  /// - When `byte_len < byte_limit / 2`, doubles up to both `max` and the
+  ///   estimated row count for `byte_limit`.
+  /// - When `byte_limit / 2 <= byte_len < byte_limit`, holds steady capped at
+  ///   the estimated byte-bounded row count.
+  #[inline]
+  pub fn observe_page(&mut self, row_cnt: usize, byte_len: usize) -> u64 {
+    if self.size == 0 {
+      return 0;
+    }
+    if self.byte_limit == 0 || row_cnt == 0 || byte_len == 0 {
+      return self.grow();
+    }
+    let avg_row_byte = byte_len.div_ceil(row_cnt).max(1);
+    let byte_cap_row = u64::try_from((self.byte_limit / avg_row_byte).max(1)).unwrap_or(u64::MAX);
+    let cap = self.max.min(byte_cap_row).max(1);
+    if byte_len >= self.byte_limit {
+      let halved = (self.size / 2).max(1);
+      self.size = halved.min(cap).max(1);
+    } else if byte_len < self.byte_limit / 2 {
+      self.size = self.size.saturating_mul(2).min(cap).max(1);
+    } else {
+      self.size = self.size.min(cap).max(1);
+    }
+    self.size
+  }
 }
 
 impl CoprOpt {
@@ -214,6 +269,10 @@ impl CoprOpt {
   pub const DEFAULT_PREFETCH_REGION_CNT: usize = COPR_PREFETCH_REGION_CNT;
   /// Default maximum bytes retained by prefetched pages before consumption.
   pub const DEFAULT_PREFETCH_BUFFER_BYTE: usize = COPR_PREFETCH_BUFFER_BYTE;
+  /// Default per-page byte limit (2 MiB).
+  pub const DEFAULT_PAGING_BYTE_LIMIT: usize = DEFAULT_PAGING_BYTE_LIMIT;
+  /// Minimum clamped per-page byte limit (1 MiB).
+  pub const MIN_PAGING_BYTE_LIMIT: usize = MIN_PAGING_BYTE_LIMIT;
 
   /// Default options with paging enabled, leader reads, and DAG type.
   #[inline]
@@ -222,6 +281,7 @@ impl CoprOpt {
       is_cache_enabled: false,
       cache_if_match_version: 0,
       paging_size: DEFAULT_PAGING_SIZE,
+      paging_byte_limit: DEFAULT_PAGING_BYTE_LIMIT,
       read_mode: ReadMode::Leader,
       busy_threshold_ms: 0,
       not_fill_cache: false,
@@ -230,6 +290,41 @@ impl CoprOpt {
       prefetch_region_cnt: COPR_PREFETCH_REGION_CNT,
       prefetch_buffer_byte: COPR_PREFETCH_BUFFER_BYTE,
     }
+  }
+
+  /// Bounds the prefetch buffer and per-page byte limit using query `work_mem`.
+  ///
+  /// The prefetch buffer is capped at `min(work_mem / 4, 4 MiB)` (with a 1-byte
+  /// floor when `work_mem > 0` so single-page anti-livelock always makes
+  /// progress). When `work_mem == 0`, defaults remain unchanged.
+  #[inline]
+  pub const fn with_work_mem(mut self, work_mem: usize) -> Self {
+    if work_mem == 0 {
+      return self;
+    }
+    let quarter = work_mem / 4;
+    let capped = if quarter < COPR_PREFETCH_BUFFER_BYTE {
+      quarter
+    } else {
+      COPR_PREFETCH_BUFFER_BYTE
+    };
+    let effective_buf = if capped == 0 { 1 } else { capped };
+    self.prefetch_buffer_byte = effective_buf;
+    if self.paging_byte_limit > 0 {
+      let page_cap = if self.paging_byte_limit < effective_buf {
+        self.paging_byte_limit
+      } else {
+        effective_buf
+      };
+      self.paging_byte_limit = if page_cap < MIN_PAGING_BYTE_LIMIT && effective_buf >= MIN_PAGING_BYTE_LIMIT {
+        MIN_PAGING_BYTE_LIMIT
+      } else if page_cap == 0 {
+        1
+      } else {
+        page_cap
+      };
+    }
+    self
   }
 }
 

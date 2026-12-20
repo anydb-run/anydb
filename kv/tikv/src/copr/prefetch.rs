@@ -9,11 +9,11 @@ use hipstr::LocalHipStr;
 use prost::Message;
 
 use super::{
-  CoprBatch, CoprOpt, CoprRun, MAX_PAGING_SIZE, PagingRamp, route_chunk_forward,
-  route_chunk_reverse,
+  CoprBatch, CoprOpt, CoprRun, MAX_PAGING_SIZE, PagingRamp, key_range::KeyRanges,
+  route_chunk_forward, route_chunk_reverse,
 };
 use crate::{
-  backend::{CoprReq, CoprTask, KvClient, Route},
+  backend::{CoprReq, CoprTask, KvClient, Route, ScanRange},
   error::{KvError, KvResult},
   join::{FanoutCfg, JoinGuard},
   sched::copr_class,
@@ -26,8 +26,10 @@ type LaneTaskOut = (u64, KvResult<CoprBatch>);
 struct Lane {
   id: u64,
   route: Route,
-  /// Forward scan: next page lower bound. Descending scan: next page upper bound.
-  cursor: Vec<u8>,
+  /// Remaining unconsumed sub-ranges inside this region (in ascending order).
+  range_li: KeyRanges,
+  /// Active sub-range dispatched by the current in-flight page request.
+  active_range: coprocessor::KeyRange,
   /// Page size carried by the in-flight request.
   paging_size: u64,
   state: LaneState,
@@ -36,8 +38,7 @@ struct Lane {
 /// One buffered page ready for the stream head.
 struct ReadyPage {
   batch: CoprBatch,
-  next_cursor: Vec<u8>,
-  more: bool,
+  remain_li: KeyRanges,
   byte: usize,
 }
 
@@ -73,6 +74,7 @@ pub(super) struct Prefetch<B> {
   out_field_li: Vec<FieldType>,
   start_ts: u64,
   range: coprocessor::KeyRange,
+  logical_ranges: KeyRanges,
   ramp: PagingRamp,
   route_cursor: Vec<u8>,
   lane_li: VecDeque<Lane>,
@@ -90,6 +92,50 @@ impl<B: KvClient + 'static> Prefetch<B> {
   /// Nothing is dispatched until the first [`super::CoprStream::next_page`]
   /// call; the stream keeps its own page ramp and bounded prefetch window.
   pub(super) fn open(backend: Rc<B>, run: CoprRun<'_>) -> Self {
+    let range = backend.keyspace().pack_range(run.begin, run.end);
+    let logical_ranges = KeyRanges::single(range.start.clone(), range.end.clone());
+    Self::open_with_ranges(backend, run, range, logical_ranges)
+  }
+
+  /// Opens one lazy stream over multiple ordered logical sub-ranges.
+  pub(super) fn open_ranges(
+    backend: Rc<B>,
+    run: CoprRun<'_>,
+    range_li: &[ScanRange],
+  ) -> Self {
+    let keyspace = backend.keyspace();
+    let mut packed_li: Vec<coprocessor::KeyRange> = range_li
+      .iter()
+      .map(|(begin, end)| keyspace.pack_range(begin, end))
+      .filter(|range| range.end.is_empty() || range.start < range.end)
+      .collect();
+    packed_li.sort_by(|left, right| left.start.cmp(&right.start));
+    let span_start = packed_li
+      .first()
+      .map_or_else(Vec::new, |range| range.start.clone());
+    let span_end = if packed_li.iter().any(|range| range.end.is_empty()) {
+      Vec::new()
+    } else {
+      packed_li
+        .iter()
+        .map(|range| range.end.as_slice())
+        .max()
+        .map_or_else(Vec::new, <[u8]>::to_vec)
+    };
+    let span = coprocessor::KeyRange {
+      start: span_start,
+      end: span_end,
+    };
+    let logical_ranges = KeyRanges::new(packed_li);
+    Self::open_with_ranges(backend, run, span, logical_ranges)
+  }
+
+  fn open_with_ranges(
+    backend: Rc<B>,
+    run: CoprRun<'_>,
+    range: coprocessor::KeyRange,
+    logical_ranges: KeyRanges,
+  ) -> Self {
     let plan = run.plan;
     let opt = run.opt;
     let out_field_li = if run.out_field_li.is_empty() {
@@ -97,7 +143,6 @@ impl<B: KvClient + 'static> Prefetch<B> {
     } else {
       run.out_field_li.clone()
     };
-    let range = backend.keyspace().pack_range(run.begin, run.end);
     // Encode once; every page of the stream shares the same buffer.
     let dag_data: Rc<[u8]> = Rc::from(plan.to_dag_request().encode_to_vec());
     let desc = plan.root.is_desc_index_scan();
@@ -117,6 +162,7 @@ impl<B: KvClient + 'static> Prefetch<B> {
     } else {
       opt.prefetch_buffer_byte
     };
+    let terminal = logical_ranges.is_empty();
     Self {
       backend,
       desc,
@@ -126,7 +172,8 @@ impl<B: KvClient + 'static> Prefetch<B> {
       out_field_li,
       start_ts: run.start_ts,
       range,
-      ramp: PagingRamp::new(size, MAX_PAGING_SIZE),
+      logical_ranges,
+      ramp: PagingRamp::new(size, MAX_PAGING_SIZE).with_byte_limit(opt.paging_byte_limit),
       route_cursor,
       lane_li: VecDeque::new(),
       join: None,
@@ -134,7 +181,7 @@ impl<B: KvClient + 'static> Prefetch<B> {
       inflight_cnt: 0,
       buffered_byte: 0,
       next_id: 0,
-      terminal: false,
+      terminal,
     }
   }
 
@@ -146,6 +193,27 @@ impl<B: KvClient + 'static> Prefetch<B> {
   /// Number of prefetch tasks currently in flight.
   pub(super) fn in_flight_cnt(&self) -> usize {
     self.inflight_cnt
+  }
+
+  /// Effective concurrency limit after applying memory-pressure backpressure.
+  ///
+  /// Once buffered pages reach half of the prefetch budget (and are non-empty),
+  /// concurrency throttles down to a single lane so concurrent queries cannot
+  /// burst past their `work_mem` share.
+  pub(super) fn effective_max_inflight(&self) -> usize {
+    if self.buffered_byte > 0
+      && self.cfg.max_inflight_byte != usize::MAX
+      && self.buffered_byte >= self.cfg.max_inflight_byte / 2
+    {
+      1
+    } else {
+      self.cfg.max_inflight
+    }
+  }
+
+  /// Current adaptive paging row target.
+  pub(super) fn paging_ramp_size(&self) -> u64 {
+    self.ramp.size()
   }
 
   /// Whether the routing cursor reached the logical range boundary.
@@ -182,29 +250,31 @@ impl<B: KvClient + 'static> Prefetch<B> {
       .lane_li
       .iter()
       .position(|lane| matches!(lane.state, LaneState::Pending))?;
-    // Buffered bytes act as the in-flight byte charge: once the prefetch
-    // buffer is full, only the anti-livelock slot with zero in-flight tasks
-    // may proceed.
+    // Backpressure: under memory pressure, throttle concurrency to 1 lane;
+    // once the prefetch buffer is full, only the anti-livelock slot with zero
+    // in-flight tasks may proceed.
+    let eff_max = self.effective_max_inflight();
+    if self.inflight_cnt >= eff_max {
+      return None;
+    }
     if !self.cfg.can_admit(self.inflight_cnt, self.buffered_byte, 0) {
       return None;
     }
-    let (id, region_id, store_id, route_start, route_end, cursor) = {
+    let (id, region_id, store_id, active_range) = {
       let lane = self.lane_li.get(idx)?;
+      let active = if self.desc {
+        lane.range_li.last()?.clone()
+      } else {
+        lane.range_li.first()?.clone()
+      };
       (
         lane.id,
         lane.route.region_id,
         lane.route.store_id,
-        lane.route.start.clone(),
-        lane.route.end.clone(),
-        lane.cursor.clone(),
+        active,
       )
     };
-    let (start, end) = if self.desc {
-      (route_start, cursor)
-    } else {
-      (cursor, route_end)
-    };
-    if start.as_slice() >= end.as_slice() {
+    if !active_range.end.is_empty() && active_range.start.as_slice() >= active_range.end.as_slice() {
       return None;
     }
     let window = self.backend.window(store_id);
@@ -219,7 +289,7 @@ impl<B: KvClient + 'static> Prefetch<B> {
       task_li: vec![CoprTask {
         region_id,
         store_id,
-        range: coprocessor::KeyRange { start, end },
+        range: active_range.clone(),
       }],
       desc: self.desc,
       start_ts: self.start_ts,
@@ -237,6 +307,7 @@ impl<B: KvClient + 'static> Prefetch<B> {
       now,
     };
     let lane = self.lane_li.get_mut(idx)?;
+    lane.active_range = active_range;
     lane.paging_size = paging_size;
     lane.state = LaneState::Inflight;
     self.inflight_cnt = self.inflight_cnt.saturating_add(1);
@@ -259,29 +330,28 @@ impl<B: KvClient + 'static> Prefetch<B> {
         return;
       }
     };
-    let (next_cursor, more, should_grow) = {
+    let byte = batch.retained_byte();
+    let row_cnt = batch.row_cnt();
+    let (remain_li, should_adjust) = {
       let Some(lane) = self.lane_li.get(idx) else {
         return;
       };
-      let (next_cursor, more, covered) = resolve_next(
+      let (remain_li, covered) = resolve_next_ranges(
         self.desc,
-        &lane.cursor,
-        &lane.route.start,
-        &lane.route.end,
+        &lane.range_li,
+        &lane.active_range,
         &batch,
       );
-      (next_cursor, more, covered && lane.paging_size != 0)
+      (remain_li, covered && lane.paging_size != 0)
     };
-    if should_grow {
-      let _ = self.ramp.grow();
+    if should_adjust {
+      let _ = self.ramp.observe_page(row_cnt, byte);
     }
-    let byte = batch.retained_byte();
     self.buffered_byte = self.buffered_byte.saturating_add(byte);
     if let Some(lane) = self.lane_li.get_mut(idx) {
       lane.state = LaneState::Ready(Box::new(ReadyPage {
         batch,
-        next_cursor,
-        more,
+        remain_li,
         byte,
       }));
     }
@@ -302,7 +372,8 @@ impl<B: KvClient + 'static> Prefetch<B> {
     let Lane {
       id,
       route,
-      cursor,
+      range_li,
+      active_range,
       paging_size,
       state,
     } = lane;
@@ -310,16 +381,16 @@ impl<B: KvClient + 'static> Prefetch<B> {
       LaneState::Ready(page) => {
         let ReadyPage {
           batch,
-          next_cursor,
-          more,
+          remain_li,
           byte,
         } = *page;
         self.buffered_byte = self.buffered_byte.saturating_sub(byte);
-        if more {
+        if !remain_li.is_empty() {
           self.lane_li.push_front(Lane {
             id,
             route,
-            cursor: next_cursor,
+            range_li: remain_li,
+            active_range: coprocessor::KeyRange::default(),
             paging_size,
             state: LaneState::Pending,
           });
@@ -337,7 +408,8 @@ impl<B: KvClient + 'static> Prefetch<B> {
         self.lane_li.push_front(Lane {
           id,
           route,
-          cursor,
+          range_li,
+          active_range,
           paging_size,
           state,
         });
@@ -347,45 +419,51 @@ impl<B: KvClient + 'static> Prefetch<B> {
   }
 }
 
-/// Computes the next page cursor and whether a lane has another page.
+/// Computes the remaining sub-ranges of one lane via `KeyRanges::split`.
 ///
-/// Returns `(next_cursor, has_more, covered_boundary)`.
-fn resolve_next(
+/// Mirrors TiDB's `calculateRemain`:
+/// - Forward (`desc == false`): keeps every key `>= split.end` when `split`
+///   strictly advances past `active_range.start` and stops before the end of
+///   the active sub-range.
+/// - Reverse (`desc == true`): keeps every key `< split.start` when `split`
+///   strictly retreats below `active_range.end` and stops past its start.
+/// - When `batch.next_range` is `None` or makes no progress, pops the active
+///   sub-range so remaining disjoint sub-ranges still execute without looping.
+///
+/// Returns `(remain_li, covered_paging_boundary)`.
+fn resolve_next_ranges(
   desc: bool,
-  cursor: &[u8],
-  route_start: &[u8],
-  route_end: &[u8],
+  range_li: &KeyRanges,
+  active_range: &coprocessor::KeyRange,
   batch: &CoprBatch,
-) -> (Vec<u8>, bool, bool) {
-  if desc {
-    let covered_start = batch
-      .next_range
-      .as_ref()
-      .map(|next| next.start.clone())
-      .filter(|start| start.as_slice() <= cursor && start.as_slice() >= route_start);
-    match covered_start {
-      Some(start) => {
-        let more = start.as_slice() > route_start;
-        (start, more, true)
-      }
-      None => (route_start.to_vec(), false, false),
+) -> (KeyRanges, bool) {
+  if let Some(split) = batch.next_range.as_ref() {
+    let progressed = if desc {
+      split.start.as_slice() >= active_range.start.as_slice()
+        && (active_range.end.is_empty() || split.start.as_slice() < active_range.end.as_slice())
+    } else {
+      split.end.as_slice() > active_range.start.as_slice()
+        && (active_range.end.is_empty() || split.end.as_slice() < active_range.end.as_slice())
+    };
+    if progressed {
+      let remain = range_li.calculate_remain(Some(split), desc);
+      return (remain, true);
     }
-  } else {
-    let covered_end = batch
-      .next_range
-      .as_ref()
-      .map(|next| next.end.clone())
-      .filter(|end| {
-        end.as_slice() > cursor && (route_end.is_empty() || end.as_slice() < route_end)
-      });
-    match covered_end {
-      Some(end) => {
-        let more = route_end.is_empty() || end.as_slice() < route_end;
-        (end, more, true)
-      }
-      None => (route_end.to_vec(), false, false),
+    if desc && split.start.as_slice() < active_range.start.as_slice() {
+      let remain = range_li.calculate_remain(Some(split), true);
+      return (remain, true);
+    }
+    if !desc
+      && (split.end.is_empty()
+        || (!active_range.end.is_empty() && split.end.as_slice() >= active_range.end.as_slice()))
+    {
+      let remain = range_li.calculate_remain(Some(split), false);
+      return (remain, false);
     }
   }
+  let mut remain = range_li.clone();
+  let _ = remain.pop_active(desc);
+  (remain, false)
 }
 
 /// Cancels the shared prefetch state if the pull future is dropped.
@@ -540,29 +618,13 @@ async fn route_window<B: KvClient + 'static>(
     return Err(KvError::Coprocessor("no region covers the request range"));
   }
   let mut st = state.borrow_mut();
-  for route in route_li {
-    let cursor = if desc {
-      route.end.clone()
-    } else {
-      route.start.clone()
-    };
-    st.next_id = st.next_id.wrapping_add(1);
-    let id = st.next_id;
-    st.lane_li.push_back(Lane {
-      id,
-      route,
-      cursor,
-      paging_size: 0,
-      state: LaneState::Pending,
-    });
-  }
-  let Some(last) = st.lane_li.back() else {
+  let Some(last_route) = route_li.last() else {
     return Err(KvError::Coprocessor("no region covers the request range"));
   };
   let next_cursor = if desc {
-    last.route.start.clone()
+    last_route.start.clone()
   } else {
-    last.route.end.clone()
+    last_route.end.clone()
   };
   let progressed = if desc {
     next_cursor.as_slice() < route_cursor.as_slice()
@@ -571,6 +633,22 @@ async fn route_window<B: KvClient + 'static>(
   };
   if !progressed {
     return Err(KvError::Coprocessor("region routing made no progress"));
+  }
+  for route in route_li {
+    let range_li = st.logical_ranges.clip(&route.start, &route.end);
+    if range_li.is_empty() {
+      continue;
+    }
+    st.next_id = st.next_id.wrapping_add(1);
+    let id = st.next_id;
+    st.lane_li.push_back(Lane {
+      id,
+      route,
+      range_li,
+      active_range: coprocessor::KeyRange::default(),
+      paging_size: 0,
+      state: LaneState::Pending,
+    });
   }
   st.route_cursor = next_cursor;
   Ok(())

@@ -90,7 +90,7 @@ fn owned_as_i64(value: &OwnedDatum, kind: ExistsIntKey) -> Option<i64> {
 
 /// Extracts a non-null `i64` from a borrowed datum, rejecting domain conflicts.
 #[inline]
-fn non_null_i64_datum(value: Datum<'_>, kind: ExistsIntKey) -> Result<Option<i64>> {
+pub(super) fn non_null_i64_datum(value: Datum<'_>, kind: ExistsIntKey) -> Result<Option<i64>> {
   if value.is_null() {
     return Ok(None);
   }
@@ -147,7 +147,7 @@ pub(crate) struct ExistsIntSet {
 }
 
 impl ExistsIntSet {
-  fn new(key_kind: ExistsIntKey) -> Self {
+  pub(super) fn new(key_kind: ExistsIntKey) -> Self {
     Self {
       key_kind,
       set: HashSet::default(),
@@ -155,7 +155,7 @@ impl ExistsIntSet {
   }
 
   #[inline]
-  fn insert(&mut self, key: i64) -> usize {
+  pub(super) fn insert(&mut self, key: i64) -> usize {
     if self.set.insert(key) {
       INT_SET_ENTRY_BYTE
     } else {
@@ -178,7 +178,7 @@ pub(crate) struct ExistsIntTwoDistinct {
 }
 
 impl ExistsIntTwoDistinct {
-  fn new(key_kind: ExistsIntKey, val_kind: ExistsIntKey, outer_col: usize) -> Self {
+  pub(super) fn new(key_kind: ExistsIntKey, val_kind: ExistsIntKey, outer_col: usize) -> Self {
     Self {
       key_kind,
       val_kind,
@@ -188,7 +188,7 @@ impl ExistsIntTwoDistinct {
   }
 
   #[inline]
-  fn insert(&mut self, key: i64, value: i64) -> usize {
+  pub(super) fn insert(&mut self, key: i64, value: i64) -> usize {
     if let Some(state) = self.group_map.get_mut(&key) {
       state.push(value);
       0

@@ -8,7 +8,7 @@
 
 use std::{cell::RefCell, mem::take, rc::Rc, time::Instant};
 
-use anydb_base::{FlowError, TimeoutBudget};
+use anydb_base::{FlowError, TSO_LOGICAL_BIT, TimeoutBudget};
 use anydb_grpc::sched::BACKGROUND_GROUP;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
 use hio::try_spawn_local_in;
@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{
   backend::{ForceLockResult, PessimisticReq, PessimisticResp, RollbackReq},
-  error::{KvError, KvResult},
+  error::{KvError, KvResult, LockedKey},
   join::FanoutStep,
   lock::ResolvedLockCache,
   region::RegionMeta,
@@ -259,6 +259,7 @@ impl TiKvClient {
     // A blocking lock is resolved through `LockResolver` and the request is
     // re-issued; NOWAIT or unresolvable failures abort keys locked so far.
     let mut round = RequestRound::new(cfg.budget, self.abort());
+    let started_at = Instant::now();
     let resp: kvrpcpb::PessimisticLockResponse = loop {
       let resp = match self
         .kv_retry(
@@ -306,6 +307,14 @@ impl TiKvClient {
               return Err(RegionLockError::Fatal(KvError::KeyLocked(lock)));
             }
             let lock = *lock;
+            let cached = self.status_cache.borrow().get(lock.lock_ts).is_some()
+              || lock_cache.borrow().get(lock.lock_ts).is_some();
+            if !cached && !pessimistic_lock_may_be_expired(&lock, cfg.start_ts, started_at) {
+              // Return an active blocking lock immediately so the outer
+              // transaction loop backs off with jitter and refreshes
+              // `for_update_ts` instead of piling on `CheckTxnStatus` RPCs.
+              return Err(RegionLockError::Fatal(KvError::KeyLocked(Box::new(lock))));
+            }
             self
               .resolve_locked(&lock_cache, &lock, cfg.budget, Instant::now())
               .await
@@ -577,6 +586,22 @@ fn apply_region(
   }
   force_li.extend(outcome.force_li);
   done_set.extend(outcome.physical_li);
+}
+
+/// Whether a blocking lock may already have exceeded its lease.
+///
+/// Active locks with remaining TTL skip `CheckTxnStatus` storms and return
+/// straight to the outer jittered retry loop. Zero-TTL locks or locks whose
+/// `lock_ts + ttl` already passed the caller's physical clock still enter lock
+/// resolution so crashed transactions are reclaimed promptly.
+fn pessimistic_lock_may_be_expired(lock: &LockedKey, start_ts: u64, started_at: Instant) -> bool {
+  if lock.ttl == 0 {
+    return true;
+  }
+  let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+  let now_phys = (start_ts >> TSO_LOGICAL_BIT).saturating_add(elapsed_ms);
+  let lock_phys = lock.lock_ts >> TSO_LOGICAL_BIT;
+  lock_phys.saturating_add(lock.ttl) <= now_phys
 }
 
 /// Snapshot of the locks registered for cancellation cleanup.

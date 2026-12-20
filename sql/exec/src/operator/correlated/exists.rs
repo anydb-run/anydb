@@ -110,8 +110,8 @@ impl TwoDistinctState {
 
 /// Compact per-key table for `inner_col <> outer_col` on exact types.
 pub struct ExistsTwoDistinct {
-  outer_col: usize,
-  group_map: HashMap<ExistsKey, TwoDistinctState>,
+  pub(super) outer_col: usize,
+  pub(super) group_map: HashMap<ExistsKey, TwoDistinctState>,
 }
 
 /// Up to two candidate payload values kept for one key.
@@ -138,7 +138,7 @@ fn exists_key_from_buf(key: &ScalarAggKey) -> ExistsKey {
 }
 
 /// Adds a new non-null correlation key to the plain existence set.
-fn insert_exists_set(set: &mut HashSet<ExistsKey>, key: &ScalarAggKey) -> usize {
+pub(super) fn insert_exists_set(set: &mut HashSet<ExistsKey>, key: &ScalarAggKey) -> usize {
   if !set.contains(key.as_slice()) {
     let owned = exists_key_from_buf(key);
     let byte = owned
@@ -336,7 +336,7 @@ fn insert_summary_owned(
 }
 
 /// Updates a `TwoDistinct` summary from a borrowed lane value.
-fn insert_two_distinct_datum(
+pub(super) fn insert_two_distinct_datum(
   group_map: &mut HashMap<ExistsKey, TwoDistinctState>,
   key: &ScalarAggKey,
   value: Datum<'_>,
@@ -413,7 +413,7 @@ fn binary_ne_safe(ty: SqlType) -> bool {
 
 /// Recognizes `payload[0] <> outer[col]` (or reversed) for exact types and
 /// returns `(outer_col, sql_type)`.
-pub(super) fn exists_ne_outer_col_ty(
+pub(crate) fn exists_ne_outer_col_ty(
   residual: &Predicate,
   payload_width: usize,
 ) -> Option<(usize, SqlType)> {
@@ -585,6 +585,9 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   if exists.int_table.is_some() || exists.set.is_some() || exists.row_map.is_some() {
+    return Ok(());
+  }
+  if super::exists_partial::init_decorrelated_exists_partial(exists, ctx).await? {
     return Ok(());
   }
   if init_decorrelated_exists_int(exists, ctx).await? {

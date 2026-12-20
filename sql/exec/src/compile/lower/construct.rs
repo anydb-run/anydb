@@ -386,4 +386,22 @@ where
     self.prebuilt_leaf.insert(leaf, built);
     Ok(ordered)
   }
+
+  /// Verifies that the actual built physical path emits identical grouping keys
+  /// contiguously before lowering an `Aggregate` to `O(1)` streaming mode.
+  fn runtime_ordered_group_input(&mut self, contract: &GroupOrderContract) -> Result<bool> {
+    let leaf = contract.leaf();
+    if self.plan.index_merge_of(leaf).is_some() {
+      return Ok(false);
+    }
+    if let Some(built) = self.prebuilt_leaf.get(&leaf) {
+      return Ok(
+        Self::exec_scan_order(built).is_some_and(|order| contract.accepts(&order)),
+      );
+    }
+    let built = self.build_raw(leaf)?;
+    let ordered = Self::exec_scan_order(&built).is_some_and(|order| contract.accepts(&order));
+    self.prebuilt_leaf.insert(leaf, built);
+    Ok(ordered)
+  }
 }

@@ -14,7 +14,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{FlowError, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind, precheck, with_budget};
+use anydb_base::{
+  ExpBackoff, FlowError, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind, precheck, with_budget,
+};
 use anydb_kv_proto::kvrpcpb::Action;
 pub use cache::{RESOLVED_LOCK_CACHE_CAP, ResolvedLockCache, TXN_STATUS_CACHE_CAP, TxnStatusCache};
 use hio::{Either, sync::AbortToken, time::sleep};
@@ -32,6 +34,11 @@ pub const RESOLVE_LOCK_LITE_MAX_TXN_SIZE: u64 = 16;
 
 /// Largest single backoff sleep while waiting for an active lock.
 pub const MAX_LOCK_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Delay ceiling of the first active-lock status probe in microseconds.
+const ACTIVE_WAIT_BASE_US: u64 = 2_000;
+/// Maximum exponent shift for active-lock backoff (`2ms -> 100ms`).
+const ACTIVE_WAIT_MAX_SHIFT: u32 = 6;
 
 /// Largest number of status probes for one active lock before giving up.
 pub const MAX_LOCK_RESOLVE_ROUND: u32 = 16;
@@ -229,12 +236,11 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     let at = Instant::now();
     precheck(budget, at, abort).map_err(flow_error)?;
     round = round.saturating_add(1);
-    // A configured deadline is the real bound of an active-lock wait; the
-    // probe cap only protects a budget without any deadline from spinning
-    // forever on an owner that never finishes.
-    if round > MAX_LOCK_RESOLVE_ROUND && budget.effective_deadline().is_none() {
+    // Always cap status probes for an active lock so a long statement timeout
+    // can never spin for minutes on a contended hot row.
+    if round > MAX_LOCK_RESOLVE_ROUND {
       return Err(KvError::Timeout(
-        budget.expired_kind_or_default(at, TimeoutKind::Lock),
+        budget.expired_kind(at).unwrap_or(TimeoutKind::Lock),
       ));
     }
     // Always ask PD for a fresh physical timestamp: lock expiry is compared
@@ -494,7 +500,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     }
     // The owner is still active. Sleep for a bounded slice of its remaining
     // lease so the next probe sees a newer status, then retry under budget.
-    let wait = active_wait(&resp, budget, at);
+    let wait = active_wait(&resp, round, budget, at);
     let Some(wait) = wait else {
       return Err(KvError::Timeout(
         budget.expired_kind_or_default(at, TimeoutKind::Lock),
@@ -609,13 +615,22 @@ pub fn is_rollback_action(action: i32) -> bool {
   )
 }
 
-/// Bounded wait before the next probe, or `None` when the budget is spent.
-fn active_wait(resp: &CheckTxnStatusResp, budget: TimeoutBudget, now: Instant) -> Option<Duration> {
-  let slice = if resp.lock_ttl == 0 {
+/// Bounded jittered wait before the next probe, or `None` when the budget is spent.
+fn active_wait(
+  resp: &CheckTxnStatusResp,
+  round: u32,
+  budget: TimeoutBudget,
+  now: Instant,
+) -> Option<Duration> {
+  let cap_us = u64::try_from(MAX_LOCK_BACKOFF.as_micros()).unwrap_or(100_000);
+  let ttl_cap = if resp.lock_ttl == 0 {
     MAX_LOCK_BACKOFF
   } else {
     Duration::from_millis(resp.lock_ttl).min(MAX_LOCK_BACKOFF)
   };
+  let slice = ExpBackoff::new(ACTIVE_WAIT_BASE_US, cap_us, ACTIVE_WAIT_MAX_SHIFT)
+    .delay(round.saturating_sub(1))
+    .min(ttl_cap);
   match budget.remaining_dur(now) {
     Some(remain) if !remain.is_zero() => Some(slice.min(remain)),
     Some(_) => None,

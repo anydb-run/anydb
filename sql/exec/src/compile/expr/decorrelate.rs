@@ -182,7 +182,7 @@ where
         cur = *input;
       }
       let Some((
-        (inner, inner_key_li, outer_key_li, corr_ty_li, residual, prefix_probe),
+        (inner, inner_key_li, outer_key_li, corr_ty_li, residual, prefix_probe, partial_agg),
         outer_corr_ty_li,
       )) = self.build_decorrelated_inner_full(cur, outer, true, true)?
       else {
@@ -206,6 +206,7 @@ where
           payload_li,
           residual,
           row_map: None,
+          partial_agg,
           prefix_probe,
           int_key_kind,
           int_table: None,

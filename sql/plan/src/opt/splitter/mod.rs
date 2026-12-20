@@ -137,6 +137,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       && !state.filter_above
       && !state.has_join;
     let mut pushed_sort = false;
+    let mut table_scan_desc = false;
     if let Some(index) = state.scan.index() {
       if self.index_pushdown_safe(index) {
         let handle_cnt = self.index_handle_col_cnt(index);
@@ -176,6 +177,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           .all(|hint| is_tikv_table_scan_wire(hint.kind, hint.numeric_prec, hint.numeric_scale));
       if col_ok {
         let (desc, sort_ok) = table_sort_ok::<D>(&self.plan, scan, &state);
+        table_scan_desc = desc;
         pushed_sort = sort_ok
           && order_preserved
           && state.sort_slots_resolved
@@ -217,12 +219,14 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           expr_li: state.project_item_li.clone(),
         });
       }
+      let below_agg_local_cnt = local_cnt.saturating_sub(state.having_filter_cnt);
+      let non_having_filter_above = state.above_filter_cnt > state.having_filter_cnt;
       if let Some(agg) = &state.agg
-        && local_cnt == 0
+        && below_agg_local_cnt == 0
         && (state.agg_direct || state.agg_project_item_li.is_some())
         && !state.distinct
         && state.window.is_none()
-        && !state.filter_above
+        && !non_having_filter_above
       {
         let proj_li = state.agg_project_item_li.as_deref();
         let analysis =
@@ -275,10 +279,14 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           if self.aggregate_items_pushdown_safe(&state, agg, &group_by_li)
             && self.aggregate_group_li_safe(&state, &group_by_li)
           {
-            // Streaming requires the input to arrive ordered by the group keys.
-            // No pushed operator guarantees that order, so only the single
-            // global group may stream.
-            let streamed = group_by_li.is_empty();
+            let streamed = partial_agg_streamed(
+              &self.plan,
+              state.scan.base(),
+              table_scan_desc,
+              &group_by_li,
+              &state.filter_li,
+              &col_hint_li,
+            );
             exec_li.push(TiKvExec::PartialAgg {
               group_by_li,
               agg_li,
@@ -496,6 +504,7 @@ fn scan_table_id(state: &WalkState) -> Option<anydb_base::TableId> {
 
 mod agg;
 mod corr;
+mod exists;
 mod guard;
 mod int_range;
 mod safety;
@@ -504,10 +513,13 @@ mod topn;
 
 pub use agg::analyze_aggregate;
 pub(crate) use agg::{
-  GroupReduce, analyze_aggregate_inner, expr_eq, group_key_blacklist, reduce_group_keys,
-  single_distinct_count_expr,
+  GroupReduce, analyze_aggregate_inner, expr_eq, group_key_blacklist, partial_agg_streamed,
+  reduce_group_keys, single_distinct_count_expr,
 };
 pub(crate) use corr::{corr_agg_pushdown, scalar_agg_target};
+pub use exists::{
+  ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg, binary_ne_minmax_safe,
+};
 pub(crate) use guard::*;
 pub use helper::conjunct_li;
 pub(crate) use helper::*;

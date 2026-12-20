@@ -297,6 +297,8 @@ pub struct AggregateExec<B: KvClient = TiKvClient> {
   agg_li: Vec<AggSpec>,
   spill: Option<SpillManager<SpillBackend>>,
   work_mem: usize,
+  streamed: bool,
+  stream_state: Option<StreamAggState>,
   initialized: bool,
   output: AggOut,
   multi_row: Option<InputRows>,
@@ -320,11 +322,26 @@ impl<B: KvClient> AggregateExec<B> {
       agg_li,
       spill: None,
       work_mem: 64 * 1024 * 1024,
+      streamed: false,
+      stream_state: None,
       initialized: false,
       output: AggOut::Empty,
       multi_row: None,
       multi_set_index: 0,
     }
+  }
+
+  /// Enables `O(1)` streaming aggregation when the input is proven to emit
+  /// equal grouping keys contiguously.
+  pub const fn with_streamed(mut self, streamed: bool) -> Self {
+    self.streamed = streamed;
+    self
+  }
+
+  /// Whether this operator executes in streaming aggregation mode.
+  #[inline]
+  pub const fn is_streamed(&self) -> bool {
+    self.streamed
   }
 
   /// Uses a caller-provided device for spilled group input.
@@ -599,6 +616,7 @@ impl<B: KvClient> AggregateExec<B> {
   /// Restarts the input scan and clears the group state.
   pub fn reset(&mut self) -> Result<()> {
     self.input.reset()?;
+    self.stream_state = None;
     self.initialized = false;
     self.output = AggOut::Empty;
     self.multi_row = None;
@@ -610,6 +628,9 @@ impl<B: KvClient> AggregateExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    if self.streamed && self.grouping_set_li.len() <= 1 {
+      return self.next_stream_chunk(ctx).await;
+    }
     if !self.initialized {
       self.initialize(ctx).await?;
     }
@@ -675,7 +696,11 @@ async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 impl<B: KvClient> ExecutorMeta for AggregateExec<B> {
   fn name(&self) -> &'static str {
-    "Aggregate"
+    if self.streamed {
+      "StreamAgg"
+    } else {
+      "Aggregate"
+    }
   }
   fn out_ty(&self) -> &[SqlType] {
     &self.out_ty

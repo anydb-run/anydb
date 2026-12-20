@@ -8,7 +8,10 @@ use super::{
   CoprBatch, CoprRun,
   prefetch::{self, Prefetch},
 };
-use crate::{backend::KvClient, error::KvResult};
+use crate::{
+  backend::{KvClient, ScanRange},
+  error::KvResult,
+};
 
 /// Lazy page stream over one logical coprocessor range.
 ///
@@ -32,6 +35,17 @@ impl<B: KvClient + 'static> CoprStream<B> {
     }
   }
 
+  /// Opens a lazy stream over multiple ordered logical sub-ranges.
+  pub(super) fn open_ranges(
+    backend: Rc<B>,
+    run: CoprRun<'_>,
+    range_li: &[ScanRange],
+  ) -> Self {
+    Self {
+      inner: Rc::new(RefCell::new(Prefetch::open_ranges(backend, run, range_li))),
+    }
+  }
+
   /// Pulls the next page in scan order, or `None` once the range is consumed.
   pub fn next_page(
     &mut self,
@@ -49,5 +63,15 @@ impl<B: KvClient + 'static> CoprStream<B> {
   /// Number of prefetch tasks currently in flight.
   pub fn in_flight_cnt(&self) -> usize {
     self.inner.borrow().in_flight_cnt()
+  }
+
+  /// Effective concurrent prefetch width after memory-pressure backpressure.
+  pub fn effective_max_inflight(&self) -> usize {
+    self.inner.borrow().effective_max_inflight()
+  }
+
+  /// Current adaptive paging row target.
+  pub fn paging_ramp_size(&self) -> u64 {
+    self.inner.borrow().paging_ramp_size()
   }
 }

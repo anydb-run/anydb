@@ -9,7 +9,7 @@ use super::{
   route_chunk_forward, task_from,
 };
 use crate::{
-  backend::{CoprReq, CoprTask, KvClient},
+  backend::{CoprReq, CoprTask, KvClient, ScanRange},
   error::{KvError, KvResult},
   txn::ReadMode,
 };
@@ -39,6 +39,15 @@ impl<B: KvClient + 'static> CoprClient<B> {
   /// stream keeps its own [`PagingRamp`] and bounded region prefetch window.
   pub fn open_stream(&self, run: CoprRun<'_>) -> CoprStream<B> {
     CoprStream::open(Rc::clone(&self.backend), run)
+  }
+
+  /// Opens a lazy page stream over multiple ordered logical sub-ranges.
+  ///
+  /// Regions that fall entirely inside gaps between sub-ranges are skipped, and
+  /// paging continuations split the remaining sub-range list via
+  /// `KeyRanges::split` (mirroring TiDB's `calculateRemain`).
+  pub fn open_stream_ranges(&self, run: CoprRun<'_>, range_li: &[ScanRange]) -> CoprStream<B> {
+    CoprStream::open_ranges(Rc::clone(&self.backend), run, range_li)
   }
 
   /// Dispatches a native `REQ_TYPE_ANALYZE` statistics request across matching regions.

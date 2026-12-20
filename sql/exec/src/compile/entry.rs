@@ -56,6 +56,9 @@ pub struct LeafBuildCtx<'a, B: KvClient = TiKvClient> {
   pub dml_correlated: Option<DmlCorrelatedSubquery<B>>,
 }
 
+/// Pre-aggregated inner scan and its wire partial-aggregate layout.
+pub type ExistsPartialAggLeaf<B = TiKvClient> = (Box<PhysExec<B>>, PartialAggLayout);
+
 /// Raw parts of one base-table scan eligible for batched primary-key probing.
 pub struct PkScanPart<B: KvClient = TiKvClient> {
   /// Table store scanned by the probe.
@@ -132,6 +135,21 @@ pub trait LeafBuilder<B: KvClient = TiKvClient> {
   /// as a merge of partial states instead of a raw aggregate over partial rows.
   fn partial_agg_layout(&self, _scan_id: PlanId) -> Option<PartialAggLayout> {
     None
+  }
+
+  /// Builds a pre-aggregated base-table scan for a decorrelated `EXISTS` subquery.
+  ///
+  /// `plan` carries only inner-local filter predicates on `scan_id`. Returning
+  /// `Some((exec, layout))` replaces the raw inner scan with `GROUP BY` keys
+  /// (for residual-free `EXISTS`) or `GROUP BY` keys plus `MIN`/`MAX` of the
+  /// `<>`-compared column (for single-column `inner_col <> outer_col`).
+  fn build_exists_partial_agg_leaf(
+    &mut self,
+    _plan: &PlanRef<'_>,
+    _scan_id: PlanId,
+    _spec: &ExistsPartialAggSpec,
+  ) -> Result<Option<ExistsPartialAggLeaf<B>>> {
+    Ok(None)
   }
 }
 

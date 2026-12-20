@@ -9,6 +9,7 @@ type DecorrelatedInnerTyped<B> = (
   Vec<SqlType>,
   Option<DecorrelatedResidual>,
   Option<PkExistsProbe<B>>,
+  Option<ExistsPartialAgg>,
 );
 
 /// Residual predicate and compact inner payload for a decorrelated `EXISTS`.

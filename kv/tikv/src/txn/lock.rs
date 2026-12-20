@@ -248,7 +248,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
           match self.client.tso().await {
             Ok(ts) => {
               self.approx.observe(ts, Instant::now());
-              self.state.for_update_ts = ts;
+              // Keep `for_update_ts` monotonic even if a stale timestamp arrives.
+              self.state.for_update_ts = self.state.for_update_ts.max(ts);
             }
             Err(err) => {
               return Err(err);

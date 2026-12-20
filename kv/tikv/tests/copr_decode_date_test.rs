@@ -88,10 +88,8 @@ fn date_chunk_decodes_the_epoch_and_another_year() -> TestResult {
     date_field(),
   )?;
   assert_eq!(out.row_cnt(), 2);
-  assert_eq!(
-    out.value_li,
-    vec![CoprValue::Int(0), CoprValue::Int(10_957)]
-  );
+  assert!(out.is_columnar());
+  assert_eq!(out.col_i64_slice(0), Some([0_i64, 10_957].as_slice()));
   Ok(())
 }
 

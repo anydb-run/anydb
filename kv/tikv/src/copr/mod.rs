@@ -9,8 +9,10 @@
 mod batch;
 mod cache;
 mod client;
+mod columnar;
 mod dag;
 mod decode;
+mod key_range;
 mod prefetch;
 mod stream;
 
@@ -61,7 +63,16 @@ const COPR_CHUNK_REGION_CNT: usize = 16;
 const COPR_PREFETCH_REGION_CNT: usize = 8;
 
 /// Default maximum bytes retained by prefetched pages before consumption.
-const COPR_PREFETCH_BUFFER_BYTE: usize = 64 * 1024 * 1024;
+///
+/// Bounded at 4 MiB per query (further clamped by `work_mem / 4` via
+/// [`CoprOpt::with_work_mem`]) so 100 concurrent scans cannot spike past 6.4 GiB.
+const COPR_PREFETCH_BUFFER_BYTE: usize = 4 * 1024 * 1024;
+
+/// Default per-page byte limit used alongside adaptive row ramping.
+pub(crate) const DEFAULT_PAGING_BYTE_LIMIT: usize = 2 * 1024 * 1024;
+
+/// Lower bound of the per-page byte limit (1 MiB).
+pub(crate) const MIN_PAGING_BYTE_LIMIT: usize = 1024 * 1024;
 
 /// `IN_SELECT_STMT` DAG flag.
 pub const FLAG_IN_SELECT_STMT: u64 = 1 << 5;

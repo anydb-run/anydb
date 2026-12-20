@@ -165,22 +165,103 @@ impl SortContract {
   }
 }
 
-/// Resolves the sort requirement of `input` down to one scan leaf.
+/// Resolved grouping requirement over one physical scan leaf for stream aggregation.
 ///
-/// The walker only crosses `Filter`, `Project` and `Limit` chains down to a
-/// `Scan` or `IndexScan`. Any other operator blocks elimination. The returned
-/// contract
-/// carries the base-column mapping and equality-fixed columns, but not the
-/// leaf's order claim: callers bind the actual physical path after selection.
-pub fn resolve_sort(
+/// Grouping only needs equal keys to arrive contiguously, so either ascending
+/// or descending scan direction and any permutation of the covered key prefix
+/// satisfies this contract once equality-fixed columns are skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupOrderContract {
+  leaf: PlanId,
+  fixed_li: Vec<ColId>,
+  group_col_li: Vec<ColId>,
+}
+
+impl GroupOrderContract {
+  /// Plan leaf that must emit grouped rows contiguously.
+  pub const fn leaf(&self) -> PlanId {
+    self.leaf
+  }
+
+  /// Whether `order` guarantees every identical group arrives contiguously.
+  pub fn accepts(&self, order: &ScanOrder) -> bool {
+    order_satisfies_group(order, &self.group_col_li, &self.fixed_li)
+  }
+}
+
+/// Whether `order` places every row with equal `group_col_li` values adjacent
+/// once `fixed_li` equality-constrained columns are skipped.
+pub fn order_satisfies_group(
+  order: &ScanOrder,
+  group_col_li: &[ColId],
+  fixed_li: &[ColId],
+) -> bool {
+  if group_col_li.is_empty() {
+    return true;
+  }
+  if order.key_li.is_empty() {
+    return false;
+  }
+  let mut dir_opt: Option<SortDir> = None;
+  let mut matched = vec![false; group_col_li.len()];
+  for key in &order.key_li {
+    match dir_opt {
+      Some(prev) if prev != key.dir => return false,
+      Some(_) => {}
+      None => dir_opt = Some(key.dir),
+    }
+    if fixed_li.contains(&key.col_id) {
+      continue;
+    }
+    let mut hit = false;
+    for (idx, &col_id) in group_col_li.iter().enumerate() {
+      if col_id == key.col_id {
+        matched[idx] = true;
+        hit = true;
+      }
+    }
+    if !hit {
+      break;
+    }
+  }
+  matched.iter().all(|&done| done)
+}
+
+/// Resolves the grouping order requirement of `input` down to one scan leaf.
+///
+/// Only `Filter`, `Project` and `Limit` chains reaching a `Scan` or
+/// `IndexScan` qualify. Every grouping expression must map directly (up to
+/// lossless casts) to a base-table column.
+pub fn resolve_group_order(
   plan: &PlanRef<'_>,
   input: PlanId,
-  sort_key_li: &[SortKey],
-  resolve_null: &impl Fn(SortDir) -> NullOrder,
-) -> Option<SortContract> {
-  if sort_key_li.is_empty() {
+  group_expr_li: &[ExprId],
+) -> Option<GroupOrderContract> {
+  if group_expr_li.is_empty() {
     return None;
   }
+  let (leaf, map, fixed_li) = resolve_scan_chain(plan, input)?;
+  let mut group_col_li = Vec::with_capacity(group_expr_li.len());
+  for &expr in group_expr_li {
+    let slot = unwrap_slot(plan, expr)?;
+    let col_id = map.get(slot).copied().flatten()?;
+    if !group_col_li.contains(&col_id) {
+      group_col_li.push(col_id);
+    }
+  }
+  Some(GroupOrderContract {
+    leaf,
+    fixed_li,
+    group_col_li,
+  })
+}
+
+/// Resolved scan leaf, slot-to-base-column map, and equality-fixed columns.
+type ScanChain = (PlanId, Vec<Option<ColId>>, Vec<ColId>);
+
+/// Walks `Filter`, `Project` and `Limit` down to one scan leaf, returning the
+/// leaf id, slot-to-base-column map, and equality-fixed base columns.
+fn resolve_scan_chain(plan: &PlanRef<'_>, input: PlanId) -> Option<ScanChain> {
   let mut chain = Vec::new();
   let mut cur = input;
   loop {
@@ -239,6 +320,26 @@ pub fn resolve_sort(
       _ => return None,
     }
   }
+  Some((leaf, map, fixed_li))
+}
+
+/// Resolves the sort requirement of `input` down to one scan leaf.
+///
+/// The walker only crosses `Filter`, `Project` and `Limit` chains down to a
+/// `Scan` or `IndexScan`. Any other operator blocks elimination. The returned
+/// contract
+/// carries the base-column mapping and equality-fixed columns, but not the
+/// leaf's order claim: callers bind the actual physical path after selection.
+pub fn resolve_sort(
+  plan: &PlanRef<'_>,
+  input: PlanId,
+  sort_key_li: &[SortKey],
+  resolve_null: &impl Fn(SortDir) -> NullOrder,
+) -> Option<SortContract> {
+  if sort_key_li.is_empty() {
+    return None;
+  }
+  let (leaf, map, fixed_li) = resolve_scan_chain(plan, input)?;
   let mut query_li = Vec::with_capacity(sort_key_li.len());
   for key in sort_key_li {
     let slot = unwrap_slot(plan, key.expr)?;
@@ -327,7 +428,13 @@ fn order_satisfies(order: &ScanOrder, query_li: &[SortKeyQuery], fixed_li: &[Col
   true
 }
 
-fn collect_eq_fixed(plan: &PlanRef<'_>, pred: ExprId, map: &[Option<ColId>], out: &mut Vec<ColId>) {
+/// Collects base columns equality-constrained to a constant by `pred`.
+pub fn collect_eq_fixed(
+  plan: &PlanRef<'_>,
+  pred: ExprId,
+  map: &[Option<ColId>],
+  out: &mut Vec<ColId>,
+) {
   let mut stack = vec![pred];
   while let Some(id) = stack.pop() {
     match plan.expr.node(id) {

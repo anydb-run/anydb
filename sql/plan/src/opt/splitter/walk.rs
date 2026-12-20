@@ -198,6 +198,18 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         if state.shape_changed || state.barrier {
           state.filter_above = true;
           state.above_filter_cnt = state.above_filter_cnt.saturating_add(1);
+          if state.agg.is_some()
+            && state.window.is_none()
+            && !state.distinct
+            && !state.has_join
+            && state.limit.is_none()
+            && state.offset.is_none()
+            && !state.limit_non_const
+            && !state.offset_non_const
+            && !state.barrier
+          {
+            state.having_filter_cnt = state.having_filter_cnt.saturating_add(1);
+          }
           state.above_pred_li.push(*pred);
         } else {
           if state.sort_cnt > 0 {

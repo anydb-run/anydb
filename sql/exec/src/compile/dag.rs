@@ -3,7 +3,7 @@ use core::ops::Range;
 use anydb_base::{ColId, HandleKind, IndexId};
 use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
 use anydb_copr::{column_ref, compile_expr_ir, int_literal, order_by};
-use anydb_expr::{ColumnHint, SchemaHint};
+use anydb_expr::SchemaHint;
 use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, storage_field_type};
 use anydb_kv_proto::tipb;
 use anydb_plan::{

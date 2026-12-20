@@ -4,6 +4,8 @@ mod exec;
 mod exists;
 #[path = "correlated/exists_int.rs"]
 mod exists_int;
+#[path = "correlated/exists_partial.rs"]
+mod exists_partial;
 #[path = "correlated/in_plan.rs"]
 mod in_plan;
 #[path = "correlated/in_probe.rs"]
@@ -28,9 +30,11 @@ mod util;
 pub use exec::CorrelatedSubqueryExec;
 pub use plan::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryPlan, CorrelatedSubquerySpec,
-  DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified, DecorrelatedScalarAgg, OuterKeyExpr,
+  DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified, DecorrelatedScalarAgg,
+  ExistsPartialAgg, OuterKeyExpr,
 };
 pub use prefix::PREFIX_EXISTS_KEY_LIMIT;
+pub(crate) use exists::exists_ne_outer_col_ty;
 pub(crate) use exists_int::exists_int_key_kind;
 pub(crate) use key::direct_col_slot;
 pub(crate) use prefix::PkExistsProbe;

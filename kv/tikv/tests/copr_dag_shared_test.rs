@@ -224,6 +224,7 @@ fn run<'a>(plan: &'a DagPlan) -> CoprRun<'a> {
       is_cache_enabled: true,
       cache_if_match_version: 0,
       paging_size: 0,
+      paging_byte_limit: CoprOpt::DEFAULT_PAGING_BYTE_LIMIT,
       read_mode: ReadMode::Leader,
       busy_threshold_ms: 0,
       not_fill_cache: false,

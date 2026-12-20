@@ -99,6 +99,9 @@ pub(crate) struct WalkState {
   pub(crate) rls: bool,
   /// Count of filters that sit above a shape-changing operator.
   pub(crate) above_filter_cnt: u32,
+  /// Count of above-shape filters that act as `HAVING` directly over the active
+  /// aggregate (no intervening window, distinct, join, limit or barrier).
+  pub(crate) having_filter_cnt: u32,
   /// Predicates that sit above a shape-changing operator.
   pub(crate) above_pred_li: Vec<ExprId>,
   /// Whether a predicate sits above the current sort.

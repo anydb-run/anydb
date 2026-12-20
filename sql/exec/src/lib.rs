@@ -47,9 +47,9 @@ pub use builtin::eval_builtin;
 pub use checkpoint::{SyncCheckpoint, checkpoint_tick};
 pub use chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow};
 pub use compile::{
-  CompiledDag, Compiler, CteStateMap, DagCompileCtx, LeafBuildCtx, LeafBuilder, PkScanPart,
-  compile, compile_as, compile_dag_plan, compile_rc, compile_rc_as, dml_correlated_subquery_li,
-  expr_subquery_li, plan_uses_outer,
+  CompiledDag, Compiler, CteStateMap, DagCompileCtx, ExistsPartialAggLeaf, LeafBuildCtx,
+  LeafBuilder, PkScanPart, compile, compile_as, compile_dag_plan, compile_rc, compile_rc_as,
+  dml_correlated_subquery_li, expr_subquery_li, plan_uses_outer,
 };
 pub use context::{ExecContext, UsageAccumulator, UsageDelta, dialect_policy};
 pub use copy::{
@@ -80,7 +80,8 @@ pub use hierarchy::{HierarchyCfg, HierarchyExec, SiblingKey};
 pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified,
-  DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExecutorMeta, FilterExec, HashJoinExec, JoinKind,
+  DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExecutorMeta, ExistsPartialAgg, FilterExec,
+  HashJoinExec, JoinKind,
   LateralJoinCfg, LateralJoinExec, LimitExec, OuterKeyExpr, PREFIX_EXISTS_KEY_LIMIT, PhysExec,
   PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec,
   SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, cmp_row,
