@@ -80,9 +80,6 @@ include!("operator/hash_join_decl.rs");
 
 include!("operator/sort/grace.rs");
 
-#[cfg(test)]
-include!("operator/sort/test.rs");
-
 include!("operator/hash_join.rs");
 
 include!("operator/hash_join_grace.rs");

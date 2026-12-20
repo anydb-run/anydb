@@ -7,9 +7,9 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   ReorderContext, SubtreeOut,
-  cost::{
-    ColSource, EdgeEstimate, SlotEdgeInput, col_source_li, combine_join_selectivity,
-    estimate_join_edge_from_slots, estimate_subtree_row_cnt, unwrap_col_slot,
+  cost::{ColSource, EdgeEstimate, col_source_li, estimate_subtree_row_cnt},
+  selectivity::{
+    SlotEdgeInput, combine_join_selectivity, estimate_join_edge_from_slots, unwrap_col_slot,
   },
   node_width, optimize_expr_subquery_li, optimize_subtree,
   remap::{ExprRemapper, and_conjunct_li},

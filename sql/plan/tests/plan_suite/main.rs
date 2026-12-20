@@ -9,6 +9,7 @@ mod join_reorder_test;
 mod keyrange_bounds_test;
 mod keyrange_test;
 mod leaf_pushdown_test;
+mod or_factor_rtrim_test;
 mod or_factor_test;
 mod oracle_plan_test;
 mod oracle_returning_into_test;

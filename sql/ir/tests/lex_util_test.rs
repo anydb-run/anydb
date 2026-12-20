@@ -81,3 +81,57 @@ fn token_spans_cover_the_source_slice() {
   assert_eq!(&"ab 12"[token_li[1].pos..token_li[1].end], "12");
   assert_eq!(token_li[2].kind, RawKind::Eof);
 }
+
+#[test]
+fn decode_string_applies_mariadb_escapes() {
+  assert_eq!(lex_util::decode_string(r"a\nb\tc", '\'', true), "a\nb\tc");
+  assert_eq!(
+    lex_util::decode_string(r"\0\b\r\Z", '\'', true),
+    "\0\u{8}\r\u{1a}"
+  );
+  assert_eq!(
+    lex_util::decode_string(r"a\%b\_c", '\'', true),
+    "a\\%b\\_c"
+  );
+  assert_eq!(lex_util::decode_string("it''s", '\'', true), "it's");
+  assert_eq!(lex_util::decode_string(r"a\nb", '\'', false), "a\\nb");
+}
+
+#[test]
+fn decode_doubled_keeps_the_oracle_backslash_rule() {
+  assert_eq!(lex_util::decode_doubled(r"a\'b", '\'', true), "a'b");
+  assert_eq!(lex_util::decode_doubled(r"a\nb", '\'', true), "anb");
+  assert_eq!(lex_util::decode_doubled("a\"\"b", '"', false), "a\"b");
+}
+
+#[test]
+fn number_scan_honours_dialect_knobs() {
+  use lex_util::NumberScan;
+
+  assert!(lex_util::starts_number(".5", 0));
+  assert!(!lex_util::starts_number(".x", 0));
+  assert_eq!(lex_util::number_end("0x1F+1", 0, NumberScan::MARIADB), 4);
+  assert_eq!(lex_util::number_end("0b1010;", 0, NumberScan::MARIADB), 6);
+  assert_eq!(lex_util::number_end("1.5e2,", 0, NumberScan::MARIADB), 5);
+  assert_eq!(lex_util::number_end("1f", 0, NumberScan::ORACLE), 2);
+  assert_eq!(lex_util::number_end("1f", 0, NumberScan::MARIADB), 1);
+  assert_eq!(
+    lex_util::number_end("1..2", 0, NumberScan::ORACLE_PLSQL),
+    1
+  );
+  assert_eq!(lex_util::number_end("1..2", 0, NumberScan::ORACLE), 2);
+}
+
+#[test]
+fn mariadb_word_chars_exclude_hash() {
+  use lex_util::WordChars;
+
+  assert!(WordChars::ORACLE.is_first('#'));
+  assert!(WordChars::ORACLE.is_part('#'));
+  assert!(!WordChars::MARIADB.is_first('#'));
+  assert!(!WordChars::MARIADB.is_part('#'));
+  assert!(WordChars::MARIADB.is_first('_'));
+  assert!(WordChars::MARIADB.is_part('é'));
+  assert!(lex_util::is_word_start('$'));
+  assert!(lex_util::is_word_part('7'));
+}

@@ -46,6 +46,8 @@ pub fn plugin_feature_not_supported(message: &str) -> PluginErr {
 
 include!("eval/host.rs");
 
+include!("eval/slot.rs");
+
 include!("eval/scratch.rs");
 
 include!("eval/eval.rs");

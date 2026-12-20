@@ -11,6 +11,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 mod agg_push_helper;
 mod agg_pushdown;
 mod cost;
+mod selectivity;
 mod graph;
 mod null_check;
 mod null_reject;

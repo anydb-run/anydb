@@ -68,6 +68,8 @@ include!("compile/lower/construct.rs");
 
 include!("compile/lower/build.rs");
 
+include!("compile/lower/build_proj.rs");
+
 include!("compile/lower/sample.rs");
 
 include!("compile/aggregate.rs");
@@ -81,6 +83,8 @@ include!("compile/lateral.rs");
 include!("compile/expr/core.rs");
 
 include!("compile/expr/correlated.rs");
+
+include!("compile/expr/correlated_in.rs");
 
 include!("compile/expr/decorrelate.rs");
 
