@@ -87,11 +87,23 @@ fn key_li_byte(keys: &[OwnedDatum]) -> usize {
     .sum()
 }
 
-/// Bytes retained by one group table entry, including its key and state.
+/// Bytes retained by one group table entry, including its key, state and map bucket.
 fn group_byte(value: &[OwnedDatum], state: &GroupState) -> usize {
+  let map_overhead = size_of::<SmallVec<[u8; 32]>>()
+    .saturating_add(size_of::<usize>())
+    .saturating_add(64);
+  let slot_overhead = size_of::<(Vec<OwnedDatum>, GroupState)>()
+    .saturating_add(state.state_li.len().saturating_mul(size_of::<AggState>()))
+    .saturating_add(
+      state
+        .distinct_li
+        .len()
+        .saturating_mul(size_of::<Option<DistinctSet>>()),
+    );
   key_li_byte(value)
     .saturating_add(state.byte())
-    .saturating_add(32)
+    .saturating_add(map_overhead)
+    .saturating_add(slot_overhead)
 }
 
 /// Hash group table with an incrementally maintained retained-byte estimate.

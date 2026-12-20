@@ -1,18 +1,12 @@
-//! Sidecar shard cursor handoff and unbounded prefix upper bounds.
+//! Sidecar delta accounting over boundary keys and `0xff`-prefixed keys.
 
 use std::error;
 
-use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{
-  SqlTxn, SqlTxnCfg, USAGE_SIDECAR_MARKER_VALUE, decode_usage_owner, usage_owner_key,
-  usage_sidecar_marker_key,
-};
+use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-
-const SEED_CHUNK_N: usize = 8_192;
 
 async fn begin(
   cluster: &MockCluster,
@@ -28,47 +22,11 @@ async fn begin(
   )
 }
 
-fn seed_keys(cluster: &MockCluster, codec: &KeyspaceCodec, key_li: &[Vec<u8>]) {
-  for chunk in key_li.chunks(SEED_CHUNK_N) {
-    let write_li = chunk
-      .iter()
-      .map(|key| (codec.pack_key(key), Some(vec![1])))
-      .collect();
-    let start_ts = cluster.tso_one();
-    let commit_ts = cluster.tso_one();
-    cluster.commit_write(write_li, start_ts, commit_ts, 0);
-  }
-}
-
-fn owner_of(cluster: &MockCluster, codec: &KeyspaceCodec, key: &[u8]) -> Option<u64> {
-  cluster
-    .get_value(&codec.pack_key(&usage_owner_key(key)), cluster.tso_one())
-    .and_then(|raw| decode_usage_owner(&raw))
-    .and_then(|holder| holder.owner)
-}
-
-fn marker_present(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> bool {
-  cluster
-    .get_value(
-      &codec.pack_key(&usage_sidecar_marker_key(prefix)),
-      cluster.tso_one(),
-    )
-    .is_some_and(|raw| raw == USAGE_SIDECAR_MARKER_VALUE)
-}
-
 #[test]
-fn shard_handoff_keeps_page_last_key_that_is_a_prefix_of_the_next_key() -> TestResult {
+fn sidecar_tracks_boundary_and_prefixed_keys_independently() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
     let prefix = b"P".to_vec();
-    let mut key_li = Vec::with_capacity(1_025);
-    for idx in 0..1_023_u32 {
-      let mut key = prefix.clone();
-      key.push(0x01);
-      key.extend_from_slice(&idx.to_be_bytes());
-      key_li.push(key);
-    }
     let boundary = {
       let mut key = prefix.clone();
       key.push(0x02);
@@ -79,70 +37,58 @@ fn shard_handoff_keeps_page_last_key_that_is_a_prefix_of_the_next_key() -> TestR
       key.push(0x00);
       key
     };
-    key_li.push(boundary.clone());
-    key_li.push(next_after_boundary.clone());
-    seed_keys(&cluster, &codec, &key_li);
 
-    let mut cursor = None;
-    let mut shard_n = 0_usize;
-    loop {
-      let mut txn = begin(&cluster, 55).await?;
-      let next = txn
-        .calibrate_sidecar_prefix_shard(&prefix, cursor.as_deref())
-        .await?;
-      txn.commit().await?;
-      shard_n += 1;
-      if next.is_none() {
-        break;
-      }
-      cursor = next;
+    let mut txn = begin(&cluster, 55).await?;
+    txn.track_sidecar_prefix(&prefix);
+    txn.put(&boundary, b"ab")?;
+    txn.put(&next_after_boundary, b"cde")?;
+    let outcome = txn.commit().await?;
+
+    let mut net = 0_i128;
+    for obj in &outcome.usage.object_li {
+      assert_eq!(obj.after.and_then(|h| h.owner), None);
+      net += i128::from(obj.after.map_or(0, |h| h.byte));
+      net -= i128::from(obj.before.map_or(0, |h| h.byte));
     }
-    assert_eq!(shard_n, 2);
-    assert_eq!(owner_of(&cluster, &codec, &boundary), Some(55));
-    assert_eq!(
-      owner_of(&cluster, &codec, &next_after_boundary),
-      Some(55)
-    );
-    assert!(marker_present(&cluster, &codec, &prefix));
+    let expected = i128::from(sidecar_object_byte(&boundary, b"ab"))
+      + i128::from(sidecar_object_byte(&next_after_boundary, b"cde"));
+    assert_eq!(net, expected);
     Ok(())
   }))
 }
 
 #[test]
-fn all_ff_prefix_pages_through_the_unbounded_upper_edge() -> TestResult {
+fn all_ff_prefix_sidecar_delta_closes_to_zero_on_delete() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
     let prefix = vec![0xff];
-    let mut key_li = Vec::with_capacity(1_025);
-    for idx in 0..1_025_u32 {
-      let mut key = prefix.clone();
-      key.push(0x00);
-      key.extend_from_slice(&idx.to_be_bytes());
-      key_li.push(key);
-    }
-    seed_keys(&cluster, &codec, &key_li);
-    let first_key = key_li[0].clone();
-    let last_key = key_li[1_024].clone();
+    let first_key = vec![0xff, 0x00, 0x01];
+    let last_key = vec![0xff, 0xff, 0x02];
 
-    let mut cursor = None;
-    let mut shard_n = 0_usize;
-    loop {
-      let mut txn = begin(&cluster, 66).await?;
-      let next = txn
-        .calibrate_sidecar_prefix_shard(&prefix, cursor.as_deref())
-        .await?;
-      txn.commit().await?;
-      shard_n += 1;
-      if next.is_none() {
-        break;
-      }
-      cursor = next;
+    let mut net = 0_i128;
+    let mut put_txn = begin(&cluster, 66).await?;
+    put_txn.track_sidecar_prefix(&prefix);
+    put_txn.put(&first_key, b"first")?;
+    put_txn.put(&last_key, b"last-value")?;
+    for obj in &put_txn.commit().await?.usage.object_li {
+      net += i128::from(obj.after.map_or(0, |h| h.byte));
+      net -= i128::from(obj.before.map_or(0, |h| h.byte));
     }
-    assert_eq!(shard_n, 2);
-    assert_eq!(owner_of(&cluster, &codec, &first_key), Some(66));
-    assert_eq!(owner_of(&cluster, &codec, &last_key), Some(66));
-    assert!(marker_present(&cluster, &codec, &prefix));
+    assert_eq!(
+      net,
+      i128::from(sidecar_object_byte(&first_key, b"first"))
+        + i128::from(sidecar_object_byte(&last_key, b"last-value"))
+    );
+
+    let mut del_txn = begin(&cluster, 67).await?;
+    del_txn.track_sidecar_prefix(&prefix);
+    del_txn.delete(&first_key)?;
+    del_txn.delete(&last_key)?;
+    for obj in &del_txn.commit().await?.usage.object_li {
+      net += i128::from(obj.after.map_or(0, |h| h.byte));
+      net -= i128::from(obj.before.map_or(0, |h| h.byte));
+    }
+    assert_eq!(net, 0);
     Ok(())
   }))
 }

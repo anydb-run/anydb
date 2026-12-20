@@ -34,6 +34,7 @@ mod json;
 mod key;
 mod lock;
 mod lru;
+mod mem_tracker;
 mod numeric;
 mod pg_err_table;
 mod pg_oid;
@@ -98,6 +99,10 @@ pub use key::{
 };
 pub use lock::{LockStrength, LockWait};
 pub use lru::BoundedLru;
+pub use mem_tracker::{
+  MEM_SPILL_PCT, MEM_THROTTLE_PCT, MemLevel, MemPressure, MemReject, MemReservation, MemTracker,
+  core_mem_tracker, core_mem_tracker_or_init, next_mem_query_id, set_core_mem_tracker,
+};
 pub use numeric::{
   CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal, SqlDecimal, apply_numeric_scale,
 };

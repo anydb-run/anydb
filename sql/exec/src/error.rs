@@ -4,7 +4,7 @@ use core::result;
 use std::io;
 
 use anydb_base::{
-  Error as AnydbBaseError, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED,
+  Error as AnydbBaseError, MemReject, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_IN_FAILED_TXN, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag,
   TimeoutKind,
 };
@@ -236,6 +236,12 @@ pub enum Error {
   SequenceExhausted(Box<str>),
 }
 
+impl From<MemReject> for Error {
+  fn from(_: MemReject) -> Self {
+    Self::WorkMemExceeded
+  }
+}
+
 impl From<AnydbBaseError> for Error {
   fn from(error: AnydbBaseError) -> Self {
     Self::Base(Box::new(error))
@@ -309,8 +315,8 @@ impl Error {
       Self::SysView(err) => err.sqlstate,
       Self::UnknownRelation(_) => "42P01",
       Self::Index(err) => err.sqlstate(),
-      Self::WorkMemExceeded
-      | Self::ChunkOverflow
+      Self::WorkMemExceeded => anydb_base::SQLSTATE_OUT_OF_MEMORY,
+      Self::ChunkOverflow
       | Self::Invalid(_)
       | Self::CorruptSpill(_)
       | Self::Analyze(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,

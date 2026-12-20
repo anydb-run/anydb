@@ -80,7 +80,7 @@ async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn 
 }
 
 fn holder(byte: u64) -> UsageHolder {
-  UsageHolder { owner: OWNER, byte }
+  UsageHolder { owner: None, byte }
 }
 
 fn object(key: Vec<u8>, before: Option<UsageHolder>, after: Option<UsageHolder>) -> UsageObject {
@@ -377,11 +377,7 @@ fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
       txn.usage_pending(),
       delta(vec![
         object(key.clone(), None, Some(holder(raw_byte))),
-        object(
-          key,
-          Some(holder(raw_byte)),
-          Some(holder(raw_byte + entry_byte)),
-        ),
+        object(key, None, Some(holder(entry_byte))),
       ])
     );
     Ok(())

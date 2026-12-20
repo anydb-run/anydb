@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use anydb_base::{
   Datum, MAX_SMALL_SCALE, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType,
-  jsonb_build_array, jsonb_build_object,
+  jsonb_build_array, jsonb_build_object, splitmix64,
 };
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::AggFunc;

@@ -3,7 +3,9 @@
 use anydb_admin_core::{
   AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, Error, FrozenAdminSpi, GroupAdminSpi,
   OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageDetail, UsageManifest, UsageReading,
-  UsageVersion, UserAdminSpi, key::{usage_detail_key, usage_manifest_key},
+  UsageVersion, UserAdminSpi,
+  codec::{encode_usage_detail, encode_usage_manifest},
+  key::{usage_detail_key, usage_manifest_key},
 };
 use anydb_admin_core::spi::{
   AdminScanReq, BillPublishReq, DbCreateReq, UsageDetailScanReq, UsageKeyReq, UsageVersionReq,
@@ -196,17 +198,16 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     }
 
     // Orphan detail without a matching manifest membership in month 202502.
-    let field = format!("pg:{}", db_id.get());
     let orphan = UsageDetail {
       usage: reading(utc_ms(2025, 2, 20), 999),
     };
     raw_write(
       &cluster,
-      &usage_detail_key(org_id.get(), 202502, 999, field.as_bytes()),
-      Some(sonic_rs::to_vec(&orphan).expect("encode orphan")),
+      &usage_detail_key(org_id.get(), 202502, 999, EngineKind::Pg, db_id.get()),
+      Some(encode_usage_detail(&orphan).expect("encode orphan")),
     );
     // A pending manifest must hide its details until usage is confirmed.
-    let pending_field = format!("pg:{}", db_id.get() + 1_000);
+    let pending_db_id = db_id.get() + 1_000;
     let pending = UsageManifest {
       name: "ghost".to_owned(),
       usage: None,
@@ -216,8 +217,8 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     };
     raw_write(
       &cluster,
-      &usage_manifest_key(org_id.get(), 202502, pending_field.as_bytes()),
-      Some(sonic_rs::to_vec(&pending).expect("encode pending")),
+      &usage_manifest_key(org_id.get(), 202502, EngineKind::Pg, pending_db_id),
+      Some(encode_usage_manifest(&pending).expect("encode pending")),
     );
     let pending_detail = UsageDetail {
       usage: reading(utc_ms(2025, 2, 20), 1),
@@ -228,9 +229,10 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
         org_id.get(),
         202502,
         default_uid,
-        pending_field.as_bytes(),
+        EngineKind::Pg,
+        pending_db_id,
       ),
-      Some(sonic_rs::to_vec(&pending_detail).expect("encode pending detail")),
+      Some(encode_usage_detail(&pending_detail).expect("encode pending detail")),
     );
 
     let feb_page = plane
@@ -275,8 +277,8 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     };
     raw_write(
       &cluster,
-      &usage_detail_key(org_id.get(), 202502, default_uid, field.as_bytes()),
-      Some(sonic_rs::to_vec(&ahead).expect("encode ahead detail")),
+      &usage_detail_key(org_id.get(), 202502, default_uid, EngineKind::Pg, db_id.get()),
+      Some(encode_usage_detail(&ahead).expect("encode ahead detail")),
     );
     assert!(matches!(
       plane
@@ -420,12 +422,7 @@ fn bill_reads_reject_missing_or_mismatched_usage_manifest() {
     ));
 
     // Removing the referenced manifest turns the bill into an orphan row.
-    let field = format!("pg:{}", db_id.get());
-    let manifest_key = usage_manifest_key(
-      org_id.get(),
-      month,
-      field.as_bytes(),
-    );
+    let manifest_key = usage_manifest_key(org_id.get(), month, EngineKind::Pg, db_id.get());
     raw_write(&cluster, &manifest_key, None);
     assert!(matches!(
       plane

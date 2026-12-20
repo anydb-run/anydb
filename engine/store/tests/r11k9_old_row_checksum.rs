@@ -5,9 +5,7 @@ use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_index::{Handle, Row};
 use anydb_kv_mock::MockCluster;
-use anydb_store::{
-  Error, SqlTxnCfg, TableStore, decode_row, encode_row_xmin, usage_owner_key,
-};
+use anydb_store::{Error, SqlTxnCfg, TableStore, decode_row, encode_row_xmin};
 use anydb_tuple::{Error as TupleError, RowV2};
 use hio::MockRuntime;
 
@@ -71,8 +69,6 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
       .get(&store.row_key(&handle))
       .await?
       .ok_or("missing inserted row")?;
-    let usage_key = usage_owner_key(&store.row_key(&handle));
-    let usage_before = reader.get(&usage_key).await?;
     let spec = store.prepare_backfill(&index)?;
     let old_entry = spec
       .entry(&Row::from_field_li(int_row(1, 2)), &handle)?
@@ -117,15 +113,11 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
     assert!(updater.usage_pending().is_zero());
     updater.rollback().await?;
 
-    // Main row, index and usage owner survive the aborted attempt untouched.
+    // Main row and index survive the aborted attempt untouched.
     let mut after_fail = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_eq!(
       store.get(&mut after_fail, &handle, &projection).await?,
       Some(int_row(1, 2))
-    );
-    assert_eq!(
-      after_fail.get(&usage_key).await?,
-      usage_before
     );
     let entry_li = store
       .scan_index(&mut after_fail, &index, (None, None), 10, false)

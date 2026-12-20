@@ -48,8 +48,6 @@ pub struct TableStore {
   maintain_pos_li: Vec<usize>,
   /// Union of the columns maintained indexes read for a full entry.
   maintain_projection: Vec<ColId>,
-  /// Union of the columns a deletion needs: key, predicate and expression.
-  delete_projection: Vec<ColId>,
 }
 
 impl TableStore {
@@ -78,7 +76,6 @@ impl TableStore {
     }
     let mut maintain_pos_li = Vec::new();
     let mut maintain_projection = Vec::new();
-    let mut delete_projection = Vec::new();
     for (pos, (index, spec_opt)) in meta.index_li.iter().zip(&index_spec_li).enumerate() {
       let Some(spec) = spec_opt else {
         continue;
@@ -89,9 +86,6 @@ impl TableStore {
       maintain_pos_li.push(pos);
       for col_id in spec.referenced_col_li() {
         push_unique(&mut maintain_projection, col_id);
-      }
-      for col_id in key_projection(spec) {
-        push_unique(&mut delete_projection, col_id);
       }
     }
     let cached_row_prefix = SmallVec::from_vec(row_prefix(meta.phys_table_id, meta.scope_id));
@@ -124,7 +118,6 @@ impl TableStore {
       col_slot_by_id,
       maintain_pos_li,
       maintain_projection,
-      delete_projection,
     })
   }
 
@@ -319,37 +312,11 @@ fn row_upper(meta: &TableMeta, prefix: &[u8]) -> Option<Vec<u8>> {
   }
 }
 
-/// Key, predicate and expression columns of one index.
-fn key_projection(spec: &IndexSpec) -> impl Iterator<Item = ColId> + '_ {
-  spec
-    .key_col_li
-    .iter()
-    .copied()
-    .chain(
-      spec
-        .pred
-        .iter()
-        .flat_map(|pred| pred.referenced_col_li().iter().copied()),
-    )
-    .chain(
-      spec
-        .expr
-        .iter()
-        .flat_map(|expr| expr.referenced_col_li().iter().copied()),
-    )
-}
-
 /// Appends one column when it is not already present.
 fn push_unique(out: &mut Vec<ColId>, col_id: ColId) {
   if !out.contains(&col_id) {
     out.push(col_id);
   }
-}
-
-/// Converts a byte count into the signed usage domain.
-#[inline]
-pub(super) fn byte_len(len: usize) -> i64 {
-  i64::try_from(len).unwrap_or(i64::MAX)
 }
 
 /// Compiles the binary `ExprPlan` payloads of one index.

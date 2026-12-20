@@ -1,3 +1,11 @@
+/// Estimated heap bytes of one key entry stored in `HashSet<Vec<u8>>`.
+#[inline]
+const fn distinct_key_byte(key_len: usize) -> usize {
+  key_len
+    .saturating_add(size_of::<Vec<u8>>())
+    .saturating_add(32)
+}
+
 /// Grace partition count of an external duplicate removal.
 const DISTINCT_PART_CNT: u16 = 16;
 
@@ -148,13 +156,13 @@ impl<B: KvClient> DistinctExec<B> {
       // Only unique keys are retained by `seen`; duplicate input rows must
       // not count against the memory budget.
       if !self.seen.contains(self.key_buf.as_slice()) {
-        let key_byte = self.key_buf.len();
+        let key_byte = distinct_key_byte(self.key_buf.len());
         let key = self.key_buf.clone();
         self.seen.insert(key);
         self.seen_byte = self.seen_byte.saturating_add(key_byte);
         self.pending.push(row);
       }
-      if self.seen_byte > work_mem {
+      if self.seen_byte > work_mem || ctx.mem_pressure().should_spill() {
         let chunk = self
           .chunk
           .take()
@@ -312,6 +320,14 @@ impl<B: KvClient> DistinctExec<B> {
           .get_mut(part_index)
           .map(take)
           .unwrap_or_default();
+        self.seen_byte = self
+          .part_seen
+          .iter()
+          .fold(0usize, |acc, key| acc.saturating_add(distinct_key_byte(key.len())));
+        if usize::from(part).saturating_add(1) >= usize::from(DISTINCT_PART_CNT) {
+          self.seed_part_li.clear();
+          self.seed_part_li.shrink_to_fit();
+        }
         let Some(mut manager) = self.spill.take() else {
           return Ok(None);
         };
@@ -329,7 +345,7 @@ impl<B: KvClient> DistinctExec<B> {
         };
         encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
         if !self.part_seen.contains(self.key_buf.as_slice()) {
-          let key_byte = self.key_buf.len();
+          let key_byte = distinct_key_byte(self.key_buf.len());
           let key = self.key_buf.clone();
           self.part_seen.insert(key);
           self.seen_byte = self.seen_byte.saturating_add(key_byte);
@@ -344,6 +360,9 @@ impl<B: KvClient> DistinctExec<B> {
       self.part_reader_cursor = 0;
       self.part_seen.clear();
       self.seen_byte = 0;
+      if let Some(manager) = self.spill.as_mut() {
+        manager.drop_part(self.part_cursor);
+      }
       self.part_cursor = self.part_cursor.saturating_add(1);
     }
   }

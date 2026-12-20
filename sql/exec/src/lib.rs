@@ -82,7 +82,8 @@ pub use operator::{
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified,
   DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExecutorMeta, ExistsPartialAgg, FilterExec,
   HashJoinExec, JoinKind,
-  LateralJoinCfg, LateralJoinExec, LimitExec, OuterKeyExpr, PREFIX_EXISTS_KEY_LIMIT, PhysExec,
+  LateralJoinCfg, LateralJoinExec, LimitExec, MAX_MERGE_FANIN, OuterKeyExpr,
+  PREFIX_EXISTS_KEY_LIMIT, PhysExec,
   PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec,
   SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, cmp_row,
   default_null_order, unnest_item_li,
@@ -101,7 +102,7 @@ pub use scan::{
 pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{
   HioSpillDevice, RunFilterKind, RunProbe, SpillBackend, SpillDevice, SpillManager, SpillRun,
-  SpillRunReader, context_spill, decode_row_li, encode_row_li, sorted_key,
+  SpillRunReader, context_spill, decode_chunk, decode_row_li, encode_row_li, sorted_key,
 };
 pub use table_func::{
   TableFuncExec, TableFuncSpec, datum_element_li, datum_element_li_tick, datum_i64, ext_srf_out_ty,

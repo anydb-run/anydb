@@ -73,7 +73,7 @@ fn copy_to_accounts_the_formatted_chunk_against_work_mem() -> TestResult {
     let error = pull(&mut exec, &mut ctx)
       .await
       .expect_err("the formatted chunk exceeds work_mem");
-    assert_eq!(error.sqlstate(), "22000");
+    assert_eq!(error.sqlstate(), "53200");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

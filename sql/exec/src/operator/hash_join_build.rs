@@ -2,6 +2,62 @@ use crate::runtime_filter::{
   canonical_encode_datum_into_exact, canonical_encode_into_exact, canonical_hash_datum_exact,
 };
 
+/// Rows buffered per Grace partition before flushing one run file.
+const GRACE_SPILL_BATCH_ROW_CNT: usize = 256;
+
+/// Stages a partition slice and seals it once it reaches [`GRACE_SPILL_BATCH_ROW_CNT`].
+async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  manager: &mut SpillManager<SpillBackend>,
+  part_buf_li: &mut [Option<DataChunk>],
+  part: u16,
+  part_chunk: DataChunk,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<()> {
+  let Some(slot) = part_buf_li.get_mut(usize::from(part)) else {
+    return Ok(());
+  };
+  let flush = match slot.as_mut() {
+    Some(existing) => {
+      existing.append(&part_chunk)?;
+      existing.row_len() >= GRACE_SPILL_BATCH_ROW_CNT
+    }
+    None => {
+      let full = part_chunk.row_len() >= GRACE_SPILL_BATCH_ROW_CNT;
+      *slot = Some(part_chunk);
+      full
+    }
+  };
+  if flush && let Some(chunk) = slot.take() {
+    manager
+      .write_run(part, &chunk, RunFilterKind::None, ctx)
+      .await?;
+  }
+  Ok(())
+}
+
+/// Flushes every buffered Grace partition chunk into its spill manager.
+async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  manager: &mut SpillManager<SpillBackend>,
+  part_buf_li: &mut [Option<DataChunk>],
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<()> {
+  for (part, slot) in part_buf_li.iter_mut().enumerate() {
+    let Some(chunk) = slot.take() else {
+      continue;
+    };
+    if chunk.is_empty() {
+      continue;
+    }
+    let Ok(part) = u16::try_from(part) else {
+      continue;
+    };
+    manager
+      .write_run(part, &chunk, RunFilterKind::None, ctx)
+      .await?;
+  }
+  Ok(())
+}
+
 impl<B: KvClient> HashJoinExec<B> {
   /// Uses a caller-provided device for Grace build partitions.
   pub fn with_spill(mut self, spill: SpillManager<SpillBackend>) -> Self {
@@ -166,12 +222,16 @@ impl<B: KvClient> HashJoinExec<B> {
     self.work_mem = work_mem;
     let mut build_byte = 0usize;
     let mut grace_build: Option<SpillManager<SpillBackend>> = None;
+    let mut build_part_buf_li: Vec<Option<DataChunk>> =
+      (0..=usize::from(GRACE_PART_CNT)).map(|_| None).collect();
     while let Some(chunk) = next_boxed(&mut self.build, ctx).await? {
       ctx.checkpoint().await?;
       let chunk = self.project_build_chunk(chunk)?;
       let incoming_byte = estimate_chunk_byte(&chunk);
       if grace_build.is_none() {
-        if build_byte.saturating_add(incoming_byte) <= work_mem {
+        if build_byte.saturating_add(incoming_byte) <= work_mem
+          && !ctx.mem_pressure().should_spill()
+        {
           build_byte = build_byte.saturating_add(incoming_byte);
           self.absorb_build(chunk, ctx).await?;
           continue;
@@ -188,16 +248,23 @@ impl<B: KvClient> HashJoinExec<B> {
         self.build_handle_li.clear();
         for (index, accumulated) in accumulated_li.iter().enumerate() {
           ctx.tick(index)?;
-          self.partition_build(&mut manager, accumulated, ctx).await?;
+          self
+            .partition_build(&mut manager, &mut build_part_buf_li, accumulated, ctx)
+            .await?;
         }
-        self.partition_build(&mut manager, &chunk, ctx).await?;
+        self
+          .partition_build(&mut manager, &mut build_part_buf_li, &chunk, ctx)
+          .await?;
         grace_build = Some(manager);
         continue;
       }
       let manager = grace_build.as_mut().ok_or(Error::WorkMemExceeded)?;
-      self.partition_build(manager, &chunk, ctx).await?;
+      self
+        .partition_build(manager, &mut build_part_buf_li, &chunk, ctx)
+        .await?;
     }
-    if let Some(build_spill) = grace_build {
+    if let Some(mut build_spill) = grace_build {
+      flush_grace_part_li(&mut build_spill, &mut build_part_buf_li, ctx).await?;
       self.grace_state.grace = true;
       self.grace_state.grace_build = Some(build_spill);
       self.partition_probe(ctx).await?;
@@ -302,10 +369,11 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(())
   }
 
-  /// Writes one build batch into its Grace partitions.
+  /// Writes one build batch into its Grace partition buffers.
   async fn partition_build<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
+    part_buf_li: &mut [Option<DataChunk>],
     chunk: &DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
@@ -332,9 +400,7 @@ impl<B: KvClient> HashJoinExec<B> {
         continue;
       };
       let part_chunk = chunk.select(row_li)?;
-      manager
-        .write_run(part, &part_chunk, RunFilterKind::None, ctx)
-        .await?;
+      stage_grace_part(manager, part_buf_li, part, part_chunk, ctx).await?;
     }
     Ok(())
   }
@@ -348,6 +414,8 @@ impl<B: KvClient> HashJoinExec<B> {
       Some(manager) => manager,
       None => context_spill(ctx)?,
     };
+    let mut probe_part_buf_li: Vec<Option<DataChunk>> =
+      (0..=usize::from(GRACE_PART_CNT)).map(|_| None).collect();
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
       let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
@@ -370,11 +438,10 @@ impl<B: KvClient> HashJoinExec<B> {
           continue;
         };
         let part_chunk = chunk.select(row_li)?;
-        probe_spill
-          .write_run(part, &part_chunk, RunFilterKind::None, ctx)
-          .await?;
+        stage_grace_part(&mut probe_spill, &mut probe_part_buf_li, part, part_chunk, ctx).await?;
       }
     }
+    flush_grace_part_li(&mut probe_spill, &mut probe_part_buf_li, ctx).await?;
     self.grace_state.grace_probe_spill = Some(probe_spill);
     Ok(())
   }

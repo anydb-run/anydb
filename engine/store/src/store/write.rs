@@ -4,7 +4,7 @@
 //! and all maintained index mutations) before touching the transaction, so a
 //! failure never leaves a half-written row or index entry in the overlay.
 
-use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum};
+use anydb_base::{ColId, OwnedDatum};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
   Error as IndexError, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row,
@@ -15,7 +15,7 @@ use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::HashSet;
 use smallvec::SmallVec;
 
-use super::{MUTATION_INLINE, TableStore, byte_len};
+use super::{MUTATION_INLINE, TableStore};
 use crate::{
   datum::encode_row_xmin,
   error::{Error, Result},
@@ -23,7 +23,6 @@ use crate::{
     SqlTxn,
     types::{LocalKeyState, UsageDelta, UsageHolder, UsageObject},
   },
-  usage::{decode_usage_owner, encode_usage_owner, usage_owner_key},
 };
 
 /// Inline capacity of the value pairs one row rebuilds from.
@@ -80,14 +79,12 @@ impl TableStore {
     for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
-    let owner = txn.owner();
     let byte = len_u64(raw.len()).saturating_add(index_byte_total);
-    txn.put(&usage_owner_key(&row_key), &encode_usage_owner(owner, byte))?;
     txn.record_usage(UsageDelta {
       object_li: vec![UsageObject {
         key: row_key,
         before: None,
-        after: Some(UsageHolder { owner, byte }),
+        after: Some(UsageHolder { owner: None, byte }),
       }],
     });
     Ok(())
@@ -100,9 +97,8 @@ impl TableStore {
 
   /// Deletes one row using an optional pre-locked raw payload, avoiding a stale snapshot read.
   ///
-  /// Only the key, predicate and expression columns are decoded: a deletion
-  /// never needs the `INCLUDE` payload, so a covering index does not widen the
-  /// decode.
+  /// Maintained indexes decode their full `maintain_projection` so covering
+  /// `INCLUDE` payload bytes are deducted accurately from database-level usage.
   pub async fn delete_with_old<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
@@ -122,12 +118,10 @@ impl TableStore {
         &fetched
       }
     };
-    let Some(before) = load_usage_holder(txn, &key).await? else {
-      return Err(Error::CorruptRow("missing usage owner record"));
-    };
+    let mut index_byte_total = 0_u64;
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     if !self.maintain_pos_li.is_empty() {
-      let row = Row::from_field_li(self.decode(raw, &self.delete_projection)?);
+      let row = Row::from_field_li(self.decode(raw, &self.maintain_projection)?);
       for &pos in &self.maintain_pos_li {
         let Some((spec, state)) = self.maintain_spec(pos) else {
           continue;
@@ -135,10 +129,11 @@ impl TableStore {
         if !state.maintains_delete() {
           continue;
         }
-        // The mutation only needs the key. Exact byte accounting comes from
-        // the durable owner record.
-        if let Some(key) = spec.key_of(&row, handle)? {
-          mutation_li.push(KvMutation::delete(key));
+        if let Some(entry) = spec.entry(&row, handle)? {
+          index_byte_total = index_byte_total.saturating_add(
+            len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len())),
+          );
+          mutation_li.push(KvMutation::delete(entry.key));
         }
       }
     }
@@ -150,11 +145,14 @@ impl TableStore {
       apply_mutation(txn, mutation)?;
     }
     txn.delete(&key)?;
-    txn.delete(&usage_owner_key(&key))?;
+    let before_byte = len_u64(raw.len()).saturating_add(index_byte_total);
     txn.record_usage(UsageDelta {
       object_li: vec![UsageObject {
         key,
-        before: Some(before),
+        before: Some(UsageHolder {
+          owner: None,
+          byte: before_byte,
+        }),
         after: None,
       }],
     });
@@ -192,44 +190,37 @@ impl TableStore {
         &fetched
       }
     };
-    let old_raw_len = byte_len(old_raw.len());
-    let Some(before) = load_usage_holder(txn, &key).await? else {
-      return Err(Error::CorruptRow("missing usage owner record"));
-    };
+    let old_raw_len = len_u64(old_raw.len());
     let xmin = txn.ensure_write_xid().await?;
     if self.maintain_pos_li.is_empty() {
       let new_row = self.build_row(value_li);
       let new_raw = encode_row_xmin(new_row.field_li(), xmin)?;
-      let owner = before.owner;
-      let after = UsageHolder {
-        owner,
-        byte: apply_byte_delta(
-          before.byte,
-          byte_len(new_raw.len()).saturating_sub(old_raw_len),
-          0,
-        ),
-      };
+      let new_raw_len = len_u64(new_raw.len());
       txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
       txn.put(&key, &new_raw)?;
-      txn.put(
-        &usage_owner_key(&key),
-        &encode_usage_owner(owner, after.byte),
-      )?;
-      txn.record_usage(UsageDelta {
-        object_li: vec![UsageObject {
-          key,
-          before: Some(before),
-          after: Some(after),
-        }],
-      });
+      if old_raw_len != new_raw_len {
+        txn.record_usage(UsageDelta {
+          object_li: vec![UsageObject {
+            key,
+            before: Some(UsageHolder {
+              owner: None,
+              byte: old_raw_len,
+            }),
+            after: Some(UsageHolder {
+              owner: None,
+              byte: new_raw_len,
+            }),
+          }],
+        });
+      }
       return Ok(true);
     }
     let old_row = Row::from_field_li(self.decode(old_raw, &self.maintain_projection)?);
     let new_row = self.build_row(value_li);
-    let owner = before.owner;
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
-    let mut index_byte_delta = 0_i64;
+    let mut old_index_byte = 0_u64;
+    let mut new_index_byte = 0_u64;
     for &pos in &self.maintain_pos_li {
       let Some((spec, state)) = self.maintain_spec(pos) else {
         continue;
@@ -250,9 +241,8 @@ impl TableStore {
       } else {
         None
       };
-      index_byte_delta = index_byte_delta.saturating_add(
-        entry_len(new_entry.as_ref()).saturating_sub(entry_len(old_entry.as_ref())),
-      );
+      old_index_byte = old_index_byte.saturating_add(entry_byte_u64(old_entry.as_ref()));
+      new_index_byte = new_index_byte.saturating_add(entry_byte_u64(new_entry.as_ref()));
       // A unique key that this row did not own before may already belong to
       // another committed row, so the update must assert its absence exactly
       // like an insert instead of silently overwriting that row's entry.
@@ -280,25 +270,23 @@ impl TableStore {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
     txn.put(&key, &new_raw)?;
-    let after = UsageHolder {
-      owner,
-      byte: apply_byte_delta(
-        before.byte,
-        byte_len(new_raw.len()).saturating_sub(old_raw_len),
-        index_byte_delta,
-      ),
-    };
-    txn.put(
-      &usage_owner_key(&key),
-      &encode_usage_owner(owner, after.byte),
-    )?;
-    txn.record_usage(UsageDelta {
-      object_li: vec![UsageObject {
-        key,
-        before: Some(before),
-        after: Some(after),
-      }],
-    });
+    let before_byte = old_raw_len.saturating_add(old_index_byte);
+    let after_byte = len_u64(new_raw.len()).saturating_add(new_index_byte);
+    if before_byte != after_byte {
+      txn.record_usage(UsageDelta {
+        object_li: vec![UsageObject {
+          key,
+          before: Some(UsageHolder {
+            owner: None,
+            byte: before_byte,
+          }),
+          after: Some(UsageHolder {
+            owner: None,
+            byte: after_byte,
+          }),
+        }],
+      });
+    }
     Ok(true)
   }
 
@@ -334,8 +322,8 @@ impl TableStore {
   ///
   /// Each row is encoded once from its projected values, strict unique
   /// entries are checked against the transaction write set so duplicates
-  /// spanning earlier pages are rejected, and every row usage owner record is
-  /// fetched in one batch before the page is written.
+  /// spanning earlier pages are rejected, and database-level byte deltas are
+  /// emitted directly in memory without reading or writing owner keys.
   pub async fn backfill_index_page<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
@@ -372,43 +360,14 @@ impl TableStore {
         page_key_set.insert(entry.key.as_slice());
       }
     }
-    let owner_key_li: Vec<Vec<u8>> = item_li
-      .iter()
-      .map(|(row_key, _)| usage_owner_key(row_key))
-      .collect();
-    let raw_li = if txn.is_optimistic() {
-      txn.batch_get(&owner_key_li).await?
-    } else {
-      txn
-        .batch_get_for_update(&owner_key_li, LockStrength::Update, LockWait::Block)
-        .await?
-    };
-    let mut holder_li = Vec::with_capacity(raw_li.len());
-    for raw_opt in raw_li {
-      let Some(raw) = raw_opt else {
-        return Err(Error::CorruptRow("missing usage owner record"));
-      };
-      let Some(holder) = decode_usage_owner(&raw) else {
-        return Err(Error::CorruptRow("usage owner record"));
-      };
-      holder_li.push(holder);
-    }
     let mut object_li = Vec::with_capacity(item_li.len());
-    for ((row_key, entry), before) in item_li.into_iter().zip(holder_li) {
-      let entry_bytes = len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len()));
-      let after = UsageHolder {
-        owner: before.owner,
-        byte: before.byte.saturating_add(entry_bytes),
-      };
+    for (row_key, entry) in item_li {
+      let byte = len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len()));
       txn.put(&entry.key, &entry.value)?;
-      txn.put(
-        &usage_owner_key(&row_key),
-        &encode_usage_owner(after.owner, after.byte),
-      )?;
       object_li.push(UsageObject {
         key: row_key,
-        before: Some(before),
-        after: Some(after),
+        before: None,
+        after: Some(UsageHolder { owner: None, byte }),
       });
     }
     txn.record_usage(UsageDelta { object_li });
@@ -513,45 +472,9 @@ fn len_u64(len: usize) -> u64 {
   u64::try_from(len).unwrap_or(u64::MAX)
 }
 
-/// Applies signed row and index deltas to a durable byte total.
-fn apply_byte_delta(before: u64, row_delta: i64, index_delta: i64) -> u64 {
-  let total = i128::from(before) + i128::from(row_delta) + i128::from(index_delta);
-  u64::try_from(total.max(0)).unwrap_or(u64::MAX)
-}
-
-/// Loads the durable holder record of one row key.
-///
-/// A batched row lock already fetched and cached the owner record under the
-/// same request, so the common path reads it without a second lock round trip.
-/// A lock-free optimistic transaction keeps its snapshot read, preserving
-/// pipelined flushes; any other caller falls back to the owner lock.
-async fn load_usage_holder<B: KvClient>(
-  txn: &mut SqlTxn<B>,
-  row_key: &[u8],
-) -> Result<Option<UsageHolder>> {
-  let owner_key = usage_owner_key(row_key);
-  let raw_opt = if let Some(raw) = txn.local_value(&owner_key) {
-    raw
-  } else if txn.is_optimistic() {
-    txn.get(&owner_key).await?
-  } else {
-    let raw = txn
-      .get_for_update(&owner_key, LockStrength::Update, LockWait::Block)
-      .await?;
-    txn.cache_usage_owner(&owner_key, raw.clone());
-    raw
-  };
-  let Some(raw) = raw_opt else {
-    return Ok(None);
-  };
-  decode_usage_owner(&raw)
-    .map(Some)
-    .ok_or(Error::CorruptRow("usage owner record"))
-}
-
 /// Encoded key and value bytes of one optional index entry.
-fn entry_len(entry: Option<&IndexEntry>) -> i64 {
+fn entry_byte_u64(entry: Option<&IndexEntry>) -> u64 {
   entry.map_or(0, |entry| {
-    byte_len(entry.key.len()).saturating_add(byte_len(entry.value.len()))
+    len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len()))
   })
 }

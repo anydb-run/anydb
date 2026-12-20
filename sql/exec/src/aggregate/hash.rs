@@ -239,6 +239,9 @@ fn group_value_of_col_li(col_li: &[Datum<'_>], set: &[usize]) -> Result<Vec<Owne
 
 
 /// Salted hash partition used by recursive sub-partition spill.
+///
+/// Re-mixes the base hash with `salt` via `splitmix64` so keys colliding in
+/// the low partition bits actually spread across sub-partitions at each depth.
 fn group_part_salted(
   value: &[OwnedDatum],
   dense: &[usize],
@@ -247,7 +250,13 @@ fn group_part_salted(
 ) -> Result<u16> {
   out.clear();
   encode_row_key_into_small(value, dense, out)?;
-  Ok(((ihash::hash64(out.as_slice()) ^ salt) % u64::from(AGG_PART_CNT)) as u16)
+  let h = ihash::hash64(out.as_slice());
+  let mixed = if salt == 0 {
+    h
+  } else {
+    splitmix64(h.wrapping_add(salt))
+  };
+  Ok((mixed % u64::from(AGG_PART_CNT)) as u16)
 }
 
 /// Salted partition of one full input row under its grouping set.
@@ -259,7 +268,13 @@ fn group_part_set_salted(
 ) -> Result<u16> {
   out.clear();
   encode_row_key_into_small(row, set, out)?;
-  Ok(((ihash::hash64(out.as_slice()) ^ salt) % u64::from(AGG_PART_CNT)) as u16)
+  let h = ihash::hash64(out.as_slice());
+  let mixed = if salt == 0 {
+    h
+  } else {
+    splitmix64(h.wrapping_add(salt))
+  };
+  Ok((mixed % u64::from(AGG_PART_CNT)) as u16)
 }
 
 /// Input batches retained for multiple grouping sets.
@@ -461,7 +476,7 @@ impl<B: KvClient> AggregateExec<B> {
             &mut col_buf,
             ctx,
           )?;
-          if table.byte() > work_mem {
+          if table.byte() > work_mem || ctx.mem_pressure().should_spill() {
             spill_from = Some(index.saturating_add(1));
             break;
           }

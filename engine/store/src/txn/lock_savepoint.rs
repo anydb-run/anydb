@@ -544,9 +544,6 @@ impl<B: KvClient> SqlTxn<B> {
       write
         .base_assertion
         .retain(|_, (entry_depth, _)| *entry_depth < depth);
-      // A rolled-back savepoint may have released a locked owner record, so
-      // every cached owner value must be re-fetched under its next lock.
-      write.usage_owner_record.clear();
     }
     for key in affected_li {
       let mode = self.surviving_mode(key.as_slice(), depth);

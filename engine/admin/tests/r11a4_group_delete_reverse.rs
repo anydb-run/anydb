@@ -1,11 +1,10 @@
 //! Reverse `(group, org)` grant index maintenance and delete-time lookup.
 
 use anydb_admin_core::{
-  AdminIdentity, Error, GroupAdminSpi, OrgAdminSpi, SYS_ADMIN_GROUP_ORG, TiKvAdminPlane,
-  key::prefix_range,
+  AdminIdentity, Error, GroupAdminSpi, OrgAdminSpi, TiKvAdminPlane,
+  key::{group_org_reverse_key, group_org_reverse_prefix, prefix_range},
 };
 use anydb_base::{OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_catalog::table_prefix_with;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
@@ -25,11 +24,12 @@ fn platform_identity() -> AdminIdentity {
   }
 }
 
-fn reverse_prefix(group_id: u32) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_GROUP_ORG, 1 + 4 + 8);
-  out.push(0xFF);
-  out.extend_from_slice(&group_id.to_be_bytes());
-  out
+fn raw_write(cluster: &MockCluster, key: &[u8], value: Option<Vec<u8>>) {
+  let codec = cluster.codec("anydb").expect("codec");
+  let physical = codec.pack_key(key);
+  let start_ts = cluster.tso_one();
+  let commit_ts = cluster.tso_one();
+  cluster.commit_write(vec![(physical, value)], start_ts, commit_ts, 0);
 }
 
 fn plain_plane(cluster: &MockCluster) -> TiKvAdminPlane<MockTiKvClient> {
@@ -102,7 +102,7 @@ fn delete_group_looks_up_reverse_index_and_ignores_stale_rows() {
     );
 
     let reverse_3 = plane
-      .scan_range(prefix_range(reverse_prefix(3)), u32::MAX, budget())
+      .scan_range(prefix_range(group_org_reverse_prefix(3)), u32::MAX, budget())
       .await
       .expect("scan group 3 reverse");
     assert_eq!(reverse_3.len(), 1);
@@ -119,7 +119,7 @@ fn delete_group_looks_up_reverse_index_and_ignores_stale_rows() {
         .expect("revoke 3")
     );
     let reverse_3 = plane
-      .scan_range(prefix_range(reverse_prefix(3)), u32::MAX, budget())
+      .scan_range(prefix_range(group_org_reverse_prefix(3)), u32::MAX, budget())
       .await
       .expect("scan group 3 reverse after revoke");
     assert!(reverse_3.is_empty());
@@ -130,12 +130,27 @@ fn delete_group_looks_up_reverse_index_and_ignores_stale_rows() {
         .expect("delete group 3")
     );
 
-    // Org destruction purges the primary grant row; the stale reverse row
-    // must not block deletion of the group it references.
+    // Org destruction removes both the primary grant row and its reverse row.
     plane
       .purge_org_admin_rows(org_a, budget())
       .await
       .expect("purge org a");
+    let reverse_2_after_purge = plane
+      .scan_range(prefix_range(group_org_reverse_prefix(2)), u32::MAX, budget())
+      .await
+      .expect("scan group 2 reverse after purge");
+    assert!(
+      reverse_2_after_purge
+        .iter()
+        .all(|(k, _)| !k.ends_with(&org_a.get().to_be_bytes())),
+      "purge_org_admin_rows must remove the reverse index row"
+    );
+    // An orphaned stale reverse row must still not block deletion.
+    raw_write(
+      &cluster,
+      &group_org_reverse_key(org_a.get(), 2),
+      Some(vec![1]),
+    );
     assert!(
       plane
         .revoke_org_group(&plat, org_b, 2, budget())

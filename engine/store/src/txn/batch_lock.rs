@@ -16,84 +16,38 @@ use super::{
   lock_util::{LockBudgetGuard, PrimaryGuard, is_shared, lock_error},
   types::TxnLifecycle,
 };
-use crate::{
-  error::{Error, Result},
-  usage::usage_owner_key,
-};
+use crate::error::Result;
 
 /// One overlay hit: its unique key slot and the value the overlay exposes.
 type OverlayHit = (usize, Option<Vec<u8>>);
 
 impl<B: KvClient> SqlTxn<B> {
-  /// Locks row keys and their usage owner records in one batched request.
+  /// Locks row keys in one batched request.
   ///
-  /// The owner record of every row is fetched under the same exclusive lock
-  /// request and cached, so writing the row afterwards never issues a second
-  /// lock round trip. Blocking waits are required because a skipped owner key
-  /// would be indistinguishable from a missing owner record.
+  /// Forwards directly to [`Self::batch_get_for_update`]; storage accounting
+  /// uses database-level in-memory deltas and acquires no extra owner locks.
   pub async fn batch_get_for_update_row_li(
     &mut self,
     row_key_li: &[Vec<u8>],
     strength: LockStrength,
     policy: LockWait,
   ) -> Result<Vec<Option<Vec<u8>>>> {
-    let pos_li: Vec<usize> = (0..row_key_li.len()).collect();
     self
-      .batch_get_for_update_owned(row_key_li, &pos_li, strength, policy)
+      .batch_get_for_update(row_key_li, strength, policy)
       .await
   }
 
-  /// Locks `key_li` plus the usage owner records of the row keys selected by
-  /// `owner_pos_li`, returning the values of `key_li` only.
+  /// Locks one row key and returns its latest committed value.
   ///
-  /// Owner record payloads are cached in the transaction for the subsequent
-  /// row write. Only [`LockWait::Block`] is supported, since `SKIP LOCKED`
-  /// cannot tell a skipped owner record from a missing one.
-  pub async fn batch_get_for_update_owned(
-    &mut self,
-    key_li: &[Vec<u8>],
-    owner_pos_li: &[usize],
-    strength: LockStrength,
-    policy: LockWait,
-  ) -> Result<Vec<Option<Vec<u8>>>> {
-    if !matches!(policy, LockWait::Block) {
-      return Err(Error::Unsupported(
-        "owner record locking requires a blocking lock wait",
-      ));
-    }
-    let mut owner_key_li = Vec::with_capacity(owner_pos_li.len());
-    for &pos in owner_pos_li {
-      let row_key = key_li
-        .get(pos)
-        .ok_or(Error::Unsupported("owner record position out of bounds"))?;
-      owner_key_li.push(usage_owner_key(row_key));
-    }
-    let mut combined = Vec::with_capacity(key_li.len() + owner_key_li.len());
-    combined.extend(key_li.iter().cloned());
-    combined.extend(owner_key_li.iter().cloned());
-    let raw_li = self
-      .batch_get_for_update(&combined, strength, policy)
-      .await?;
-    let key_cnt = key_li.len();
-    for (offset, owner_key) in owner_key_li.into_iter().enumerate() {
-      let owner_raw = raw_li.get(key_cnt + offset).cloned().flatten();
-      self.cache_usage_owner(&owner_key, owner_raw);
-    }
-    Ok(raw_li.into_iter().take(key_cnt).collect())
-  }
-
-  /// Locks one row and its usage owner record in a single request.
+  /// Forwards directly to [`Self::get_for_update`]; storage accounting uses
+  /// database-level in-memory deltas and acquires no extra owner locks.
   pub async fn get_for_update_row(
     &mut self,
     key: &[u8],
     strength: LockStrength,
     policy: LockWait,
   ) -> Result<Option<Vec<u8>>> {
-    let key_li = [key.to_vec()];
-    let mut value_li = self
-      .batch_get_for_update_owned(&key_li, &[0], strength, policy)
-      .await?;
-    Ok(value_li.pop().flatten())
+    self.get_for_update(key, strength, policy).await
   }
 
   /// Locks several keys and returns their latest committed values.

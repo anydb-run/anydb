@@ -1,13 +1,10 @@
-//! Sidecar commit-path bounds, calibration timestamp binding and concurrency.
+//! Sidecar commit-path bounds and database-level delta accounting without `b'u'` keys.
 
 use std::error;
 
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{
-  SqlTxn, SqlTxnCfg, USAGE_SIDECAR_MARKER_VALUE, decode_usage_owner, usage_owner_key,
-  usage_sidecar_marker_key,
-};
+use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -50,22 +47,6 @@ fn seed_legacy_sidecar(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u
   }
 }
 
-fn owner_of(cluster: &MockCluster, codec: &KeyspaceCodec, key: &[u8]) -> Option<u64> {
-  cluster
-    .get_value(&codec.pack_key(&usage_owner_key(key)), cluster.tso_one())
-    .and_then(|raw| decode_usage_owner(&raw))
-    .and_then(|holder| holder.owner)
-}
-
-fn marker_present(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> bool {
-  cluster
-    .get_value(
-      &codec.pack_key(&usage_sidecar_marker_key(prefix)),
-      cluster.tso_one(),
-    )
-    .is_some_and(|raw| raw == USAGE_SIDECAR_MARKER_VALUE)
-}
-
 #[test]
 fn commit_path_never_scans_million_legacy_sidecar_rows() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
@@ -89,16 +70,22 @@ fn commit_path_never_scans_million_legacy_sidecar_rows() -> TestResult {
     assert_eq!(object.key, touched);
     assert!(object.before.is_none());
     let holder = object.after.ok_or("touched sidecar has no holder")?;
-    assert_eq!(holder.owner, Some(77));
-    assert_eq!(owner_of(&cluster, &codec, &touched), Some(77));
-    assert_eq!(owner_of(&cluster, &codec, &sidecar_key(&prefix, 0)), None);
-    assert!(!marker_present(&cluster, &codec, &prefix));
+    assert_eq!(holder.owner, None);
+    assert_eq!(holder.byte, sidecar_object_byte(&touched, b"new"));
+    let owner_start = codec.pack_key(b"u");
+    let owner_end = codec.pack_key(b"v");
+    assert!(
+      cluster
+        .scan_range(&owner_start, &owner_end, cluster.tso_one(), 1)
+        .is_empty(),
+      "sidecar commit must write zero b'u' owner keys"
+    );
     Ok(())
   }))
 }
 
 #[test]
-fn missing_marker_concurrent_transactions_charge_only_their_own_keys() -> TestResult {
+fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
@@ -118,119 +105,75 @@ fn missing_marker_concurrent_transactions_charge_only_their_own_keys() -> TestRe
     txn_b.track_sidecar_prefix(&prefix);
     txn_a.put(&key_a, b"a")?;
     let commit_a = txn_a.commit().await?;
-    txn_b.put(&key_b, b"b")?;
+    txn_b.put(&key_b, b"bb")?;
     let commit_b = txn_b.commit().await?;
 
     assert_eq!(cluster.scan_call_cnt(), scans_before);
     assert_eq!(commit_a.usage.object_li.len(), 1);
     assert_eq!(commit_b.usage.object_li.len(), 1);
-    assert_eq!(owner_of(&cluster, &codec, &key_a), Some(101));
-    assert_eq!(owner_of(&cluster, &codec, &key_b), Some(102));
-    assert_eq!(owner_of(&cluster, &codec, &sidecar_key(&prefix, 7)), None);
+    let a_after = commit_a.usage.object_li[0]
+      .after
+      .ok_or("missing after for key_a")?;
+    let b_after = commit_b.usage.object_li[0]
+      .after
+      .ok_or("missing after for key_b")?;
+    assert_eq!(a_after.owner, None);
+    assert_eq!(a_after.byte, sidecar_object_byte(&key_a, b"a"));
+    assert_eq!(b_after.owner, None);
+    assert_eq!(b_after.byte, sidecar_object_byte(&key_b, b"bb"));
+
+    // Updating key_a emits the exact physical before/after diff against start_ts.
+    let mut txn_u = begin(&cluster, 103).await?;
+    txn_u.track_sidecar_prefix(&prefix);
+    txn_u.put(&key_a, b"aaaa")?;
+    let commit_u = txn_u.commit().await?;
+    assert_eq!(commit_u.usage.object_li.len(), 1);
+    let u_obj = &commit_u.usage.object_li[0];
+    assert_eq!(
+      u_obj.before.map(|h| (h.owner, h.byte)),
+      Some((None, sidecar_object_byte(&key_a, b"a")))
+    );
+    assert_eq!(
+      u_obj.after.map(|h| (h.owner, h.byte)),
+      Some((None, sidecar_object_byte(&key_a, b"aaaa")))
+    );
+
+    // Deleting key_a emits exact before -> None transition.
+    let mut txn_d = begin(&cluster, 104).await?;
+    txn_d.track_sidecar_prefix(&prefix);
+    txn_d.delete(&key_a)?;
+    let commit_d = txn_d.commit().await?;
+    assert_eq!(commit_d.usage.object_li.len(), 1);
+    let d_obj = &commit_d.usage.object_li[0];
+    assert_eq!(
+      d_obj.before.map(|h| (h.owner, h.byte)),
+      Some((None, sidecar_object_byte(&key_a, b"aaaa")))
+    );
+    assert!(d_obj.after.is_none());
     Ok(())
   }))
 }
 
 #[test]
-fn creation_marker_keeps_first_dml_incremental() -> TestResult {
+fn flushed_sidecar_writes_report_delta_at_commit() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
     let prefix = b"G".to_vec();
-    let mut create = begin(&cluster, 1).await?;
-    create.mark_sidecar_prefix(&prefix)?;
-    create.commit().await?;
-    assert!(marker_present(&cluster, &codec, &prefix));
+    let key = sidecar_key(&prefix, 1);
 
-    let scans_before = cluster.scan_call_cnt();
     let mut txn = begin(&cluster, 9).await?;
     txn.track_sidecar_prefix(&prefix);
-    let key = sidecar_key(&prefix, 1);
     txn.put(&key, b"row")?;
+    txn.flush_chunk().await?;
     let outcome = txn.commit().await?;
-    assert_eq!(cluster.scan_call_cnt(), scans_before);
+
     assert_eq!(outcome.usage.object_li.len(), 1);
-    assert_eq!(owner_of(&cluster, &codec, &key), Some(9));
-    Ok(())
-  }))
-}
-
-#[test]
-fn background_shards_calibrate_legacy_rows_with_bounded_scans() -> TestResult {
-  MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let prefix = b"L".to_vec();
-    seed_legacy_sidecar(&cluster, &codec, &prefix, 2_050);
-    let limits_before = cluster.scan_limit_li().len();
-
-    let mut cursor = None;
-    let mut shard_n = 0_usize;
-    loop {
-      let mut txn = begin(&cluster, 55).await?;
-      let next = txn
-        .calibrate_sidecar_prefix_shard(&prefix, cursor.as_deref())
-        .await?;
-      txn.commit().await?;
-      shard_n += 1;
-      if next.is_none() {
-        assert!(marker_present(&cluster, &codec, &prefix));
-        break;
-      }
-      assert!(!marker_present(&cluster, &codec, &prefix));
-      cursor = next;
-    }
-    assert_eq!(shard_n, 3);
-    let limits: Vec<u32> = cluster
-      .scan_limit_li()
-      .into_iter()
-      .skip(limits_before)
-      .collect();
-    assert_eq!(limits, vec![1_024, 1_024, 1_024]);
-    assert!(marker_present(&cluster, &codec, &prefix));
-    for index in [0_u64, 1_023, 1_024, 2_049] {
-      assert_eq!(
-        owner_of(&cluster, &codec, &sidecar_key(&prefix, index)),
-        Some(55)
-      );
-    }
-    Ok(())
-  }))
-}
-
-#[test]
-fn background_sidecar_shard_calibrates_all_prefix_keys() -> TestResult {
-  MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let prefix = b"I".to_vec();
-    let mut doc = prefix.clone();
-    doc.push(0x02);
-    doc.extend_from_slice(&7_u64.to_be_bytes());
-    let mut other_prefix = b"J".to_vec();
-    other_prefix.push(0x01);
-    other_prefix.extend_from_slice(&7_u64.to_be_bytes());
-    let start_ts = cluster.tso_one();
-    let commit_ts = cluster.tso_one();
-    cluster.commit_write(
-      vec![
-        (codec.pack_key(&doc), Some(b"doc".to_vec())),
-        (codec.pack_key(&other_prefix), Some(b"idx".to_vec())),
-      ],
-      start_ts,
-      commit_ts,
-      0,
-    );
-
-    let mut txn = begin(&cluster, 88).await?;
+    let obj = &outcome.usage.object_li[0];
+    assert!(obj.before.is_none());
     assert_eq!(
-      txn.calibrate_sidecar_prefix_shard(&prefix, None).await?,
-      None
+      obj.after.map(|h| (h.owner, h.byte)),
+      Some((None, sidecar_object_byte(&key, b"row")))
     );
-    txn.commit().await?;
-    assert_eq!(owner_of(&cluster, &codec, &doc), Some(88));
-    assert_eq!(owner_of(&cluster, &codec, &other_prefix), None);
-    assert!(marker_present(&cluster, &codec, &prefix));
     Ok(())
   }))
 }

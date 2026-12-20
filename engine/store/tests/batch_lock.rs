@@ -598,7 +598,7 @@ fn batch_get_for_update_skip_locked_bisects_a_wide_batch() -> TestResult {
 }
 
 #[test]
-fn batch_get_for_update_row_li_locks_owner_records_in_one_call() -> TestResult {
+fn batch_get_for_update_row_li_locks_rows_in_one_call() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -616,8 +616,8 @@ fn batch_get_for_update_row_li_locks_owner_records_in_one_call() -> TestResult {
     assert_eq!(cluster.lock_call_cnt() - before, 1);
     assert_eq!(value_li.len(), 2);
     assert!(value_li.iter().all(Option::is_some));
-    // Both row keys and their two owner records share the one lock call.
-    assert_eq!(cluster.txn_lock_li(txn.start_ts()).len(), 4);
+    // Only the two row keys are locked (no separate `b'u'` owner keys).
+    assert_eq!(cluster.txn_lock_li(txn.start_ts()).len(), 2);
     let raw = value_li[0]
       .as_deref()
       .ok_or(Error::Unsupported("missing row"))?;
@@ -626,7 +626,7 @@ fn batch_get_for_update_row_li_locks_owner_records_in_one_call() -> TestResult {
       .update_with_old(&mut txn, &Handle::Int(1), &row(1, "changed"), Some(raw))
       .await?;
     assert!(updated);
-    // The cached owner record removes any further lock round trip for the write.
+    // In-memory byte delta accounting removes any further lock round trip.
     assert_eq!(cluster.lock_call_cnt(), before);
     txn.rollback().await?;
     Ok(())

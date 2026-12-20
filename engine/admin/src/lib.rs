@@ -3,6 +3,7 @@
 //! Protocol-agnostic admin control plane, `<prefix>_sys` admin table layouts
 //! (`208..=215`), and TiKV implementation shared across database engines.
 
+pub mod codec;
 pub mod error;
 pub mod key;
 pub mod model;

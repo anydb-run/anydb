@@ -222,11 +222,9 @@ impl<B: KvClient> InsertExec<B> {
         .await?
         .map_err(Error::from)?
     } else {
-      let owner_pos_li: &[usize] = if handle.is_some() { &[0] } else { &[] };
       ctx
-        .race(txn.batch_get_for_update_owned(
+        .race(txn.batch_get_for_update(
           &key_li,
-          owner_pos_li,
           LockStrength::Update,
           LockWait::Block,
         ))

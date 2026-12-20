@@ -1,4 +1,7 @@
 // External merge sort and bounded top-N execution.
+/// Maximum number of sorted runs merged concurrently in one pass.
+pub const MAX_MERGE_FANIN: usize = 64;
+
 /// External merge sort.
 ///
 /// Sorted runs are written once memory crosses the effective `work_mem`, then
@@ -266,14 +269,32 @@ impl<B: KvClient> SortedExec<B> {
     Ok(())
   }
 
-  /// Opens one streaming reader per run and seeds the K-way merge heap.
+  /// Opens streaming readers for the final pass, performing multi-level merges
+  /// whenever the run count exceeds [`MAX_MERGE_FANIN`].
   async fn start_merge<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    manager: SpillManager<SpillBackend>,
+    mut manager: SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let id_li: Vec<u64> = manager.run_li().iter().map(|run| run.id).collect();
+    let mut id_li: Vec<u64> = manager.run_li().iter().map(|run| run.id).collect();
     let key_li: Rc<[SortKeySpec]> = Rc::from(self.key_li.as_slice());
+    while id_li.len() > MAX_MERGE_FANIN {
+      let mut next_id_li = Vec::with_capacity(id_li.len().div_ceil(MAX_MERGE_FANIN));
+      for batch in id_li.chunks(MAX_MERGE_FANIN) {
+        if batch.len() == 1 {
+          next_id_li.push(batch[0]);
+          continue;
+        }
+        let merged_id = self
+          .merge_run_batch(&mut manager, batch, Rc::clone(&key_li), ctx)
+          .await?;
+        for &old_id in batch {
+          manager.drop_run(old_id);
+        }
+        next_id_li.push(merged_id);
+      }
+      id_li = next_id_li;
+    }
     for id in id_li {
       let Some(mut reader) = SpillRunReader::open(&manager, id, &self.out_ty, None, ctx).await?
       else {
@@ -291,6 +312,74 @@ impl<B: KvClient> SortedExec<B> {
     }
     self.spill = Some(manager);
     Ok(())
+  }
+
+  /// Merges at most [`MAX_MERGE_FANIN`] runs into one compressed intermediate run.
+  async fn merge_run_batch<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    manager: &mut SpillManager<SpillBackend>,
+    batch: &[u64],
+    key_li: Rc<[SortKeySpec]>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<u64> {
+    let mut reader_li: Vec<SpillRunReader<SpillBackend>> = Vec::with_capacity(batch.len());
+    let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(batch.len());
+    for &id in batch {
+      let Some(mut reader) = SpillRunReader::open(manager, id, &self.out_ty, None, ctx).await?
+      else {
+        continue;
+      };
+      let cursor = reader_li.len();
+      if let Some(row) = reader.next_row(ctx).await? {
+        heap.push(HeapItem {
+          row,
+          cursor,
+          key_li: Rc::clone(&key_li),
+        });
+      }
+      reader_li.push(reader);
+    }
+    let mut block_row_li: Vec<DataRow> = Vec::with_capacity(SPILL_BLOCK_ROW_CNT);
+    let mut block_len_li: Vec<u32> = Vec::new();
+    let mut block_li: Vec<Vec<u8>> = Vec::new();
+    let mut total_row_cnt = 0usize;
+    while let Some(item) = heap.pop() {
+      ctx.tick(total_row_cnt)?;
+      let cursor = item.cursor;
+      block_row_li.push(item.row);
+      total_row_cnt = total_row_cnt.saturating_add(1);
+      if let Some(reader) = reader_li.get_mut(cursor)
+        && let Some(row) = reader.next_row(ctx).await?
+      {
+        heap.push(HeapItem {
+          row,
+          cursor,
+          key_li: item.key_li,
+        });
+      }
+      if block_row_li.len() >= SPILL_BLOCK_ROW_CNT {
+        let chunk = DataChunk::from_owned_row_li(self.out_ty.clone(), take(&mut block_row_li))?;
+        let payload = encode_chunk_range(&self.out_ty, &chunk, 0, chunk.row_len())?;
+        let frame = Frame::pack_adaptive(&payload)?;
+        block_len_li.push(
+          u32::try_from(frame.len()).map_err(|_| Error::CorruptSpill("spill block is too large"))?,
+        );
+        block_li.push(frame);
+      }
+    }
+    if !block_row_li.is_empty() {
+      let chunk = DataChunk::from_owned_row_li(self.out_ty.clone(), take(&mut block_row_li))?;
+      let payload = encode_chunk_range(&self.out_ty, &chunk, 0, chunk.row_len())?;
+      let frame = Frame::pack_adaptive(&payload)?;
+      block_len_li.push(
+        u32::try_from(frame.len()).map_err(|_| Error::CorruptSpill("spill block is too large"))?,
+      );
+      block_li.push(frame);
+    }
+    drop(reader_li);
+    manager
+      .write_block_run(0, total_row_cnt, &block_len_li, &block_li, ctx)
+      .await
   }
 
   /// Restarts the input scan and clears the sorted runs and spilled data.

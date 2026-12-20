@@ -14,33 +14,29 @@ use anydb_base::{
   OrgId, TimeoutBudget, UserId,
   cpu::{GroupCache, ORG_WEIGHT_DEFAULT},
 };
-use anydb_catalog::table_prefix_with;
 use anydb_kv::KvClient;
 use anydb_org::{Error as OrgError, OrgMetaRow, UserRecord, org_key, user_key};
-use anydb_tuple::PREFIX_LEN;
 use ihash::{HashMap, HashSet};
 
 use super::TiKvAdminPlane;
 use crate::{
   error::{Error, Result},
   key::{
-    GroupUserKey, SYS_ADMIN_GROUP_ORG, SYS_ADMIN_GROUP_USER, group_key, group_org_all_prefix,
-    group_org_key, group_org_prefix, group_prefix, group_user_all_prefix, group_user_key,
-    group_user_org_prefix, group_user_prefix, org_weight_key, parse_group_key, parse_group_org_key,
-    parse_group_user_key, prefix_range, scan_range_from,
+    group_key, group_org_all_prefix, group_org_key, group_org_prefix, group_org_reverse_key,
+    group_org_reverse_prefix, group_prefix, group_user_all_prefix, group_user_key,
+    group_user_org_prefix, group_user_prefix, group_user_reverse_key, group_user_reverse_prefix,
+    org_weight_key, parse_group_key, parse_group_org_key, parse_group_org_reverse_key,
+    parse_group_user_key, parse_group_user_reverse_key, prefix_range, scan_range_from,
   },
   model::{AdminIdentity, CpuGroup, OrgCpuGroup, Page, UserCpuGroup},
   rule::{DEFAULT_GROUP, DEFAULT_GROUP_LI},
   spi::GroupAdminSpi,
 };
 
-/// Tail tag separating reverse `(org, group, user)` rows from primary rows.
-const GROUP_USER_REVERSE_TAG: u8 = 0xFF;
-const GROUP_USER_REVERSE_ORG_LEN: usize = 8 + 1 + 4;
-const GROUP_USER_REVERSE_LEN: usize = PREFIX_LEN + GROUP_USER_REVERSE_ORG_LEN + 8;
-/// Tail tag separating reverse `(group, org)` rows from primary rows.
-const GROUP_ORG_REVERSE_TAG: u8 = 0xFF;
-const GROUP_ORG_REVERSE_LEN: usize = PREFIX_LEN + 1 + 4 + 8;
+/// Batch size for reverse-index probes during `delete_group`.
+const DELETE_PROBE_BATCH: u32 = 64;
+/// Batch size for paged user-selection deletion during `revoke_org_group`.
+const REVOKE_BATCH_ROWS: u32 = 64;
 /// Bounded TTL of the per-core `SYS_ADMIN_GROUP` definition cache.
 const GROUP_DEF_TTL: Duration = Duration::from_secs(60);
 
@@ -102,68 +98,6 @@ async fn join2<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(fa: FA, fb:
 fn decode_nz_cpu_ms(raw: &[u8]) -> Result<u32> {
   let ms = decode_cpu_ms(raw)?;
   if ms == 0 { Err(Error::InvalidBudget) } else { Ok(ms) }
-}
-
-fn group_user_reverse_prefix(org_id: u64, group_id: u32) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_GROUP_USER, GROUP_USER_REVERSE_ORG_LEN + 8);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out.push(GROUP_USER_REVERSE_TAG);
-  out.extend_from_slice(&group_id.to_be_bytes());
-  out
-}
-
-fn group_user_reverse_key(org_id: u64, group_id: u32, user_id: u64) -> Vec<u8> {
-  let mut out = group_user_reverse_prefix(org_id, group_id);
-  out.extend_from_slice(&user_id.to_be_bytes());
-  out
-}
-
-fn parse_group_user_reverse_key(key: &[u8]) -> Option<(u64, u32, u64)> {
-  if key.len() != GROUP_USER_REVERSE_LEN || key[PREFIX_LEN + 8] != GROUP_USER_REVERSE_TAG {
-    return None;
-  }
-  let org = u64::from_be_bytes(key[PREFIX_LEN..PREFIX_LEN + 8].try_into().ok()?);
-  let grp = u32::from_be_bytes(key[PREFIX_LEN + 9..PREFIX_LEN + 13].try_into().ok()?);
-  let uid = u64::from_be_bytes(key[PREFIX_LEN + 13..].try_into().ok()?);
-  Some((org, grp, uid))
-}
-
-fn parse_primary_group_user_key(key: &[u8]) -> Result<Option<GroupUserKey>> {
-  match parse_group_user_key(key) {
-    Some(row) => Ok(Some(row)),
-    None if parse_group_user_reverse_key(key).is_some() => Ok(None),
-    None => Err(Error::Corrupt),
-  }
-}
-
-fn group_org_reverse_prefix(group_id: u32) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_GROUP_ORG, 1 + 4 + 8);
-  out.push(GROUP_ORG_REVERSE_TAG);
-  out.extend_from_slice(&group_id.to_be_bytes());
-  out
-}
-
-fn group_org_reverse_key(org_id: u64, group_id: u32) -> Vec<u8> {
-  let mut out = group_org_reverse_prefix(group_id);
-  out.extend_from_slice(&org_id.to_be_bytes());
-  out
-}
-
-fn parse_group_org_reverse_key(key: &[u8]) -> Option<(u32, u64)> {
-  if key.len() != GROUP_ORG_REVERSE_LEN || key[PREFIX_LEN] != GROUP_ORG_REVERSE_TAG {
-    return None;
-  }
-  let grp = u32::from_be_bytes(key[PREFIX_LEN + 1..PREFIX_LEN + 5].try_into().ok()?);
-  let org = u64::from_be_bytes(key[PREFIX_LEN + 5..].try_into().ok()?);
-  Some((grp, org))
-}
-
-fn parse_primary_group_org_key(key: &[u8]) -> Result<Option<(u64, u32)>> {
-  match parse_group_org_key(key) {
-    Some(row) => Ok(Some(row)),
-    None if parse_group_org_reverse_key(key).is_some() => Ok(None),
-    None => Err(Error::Corrupt),
-  }
 }
 
 fn decode_cpu_ms(raw: &[u8]) -> Result<u32> {
@@ -284,24 +218,41 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     }
     let in_use: Result<bool> = async {
       let scan_ts = self.control.tso().await?;
-      let pair_li = self
-        .scan_range_at(
-          prefix_range(group_org_reverse_prefix(group_id)),
-          u32::MAX,
-          scan_ts,
-          budget,
-        )
-        .await?;
-      let mut primary_key_li = Vec::with_capacity(pair_li.len());
-      for (rev_key, _) in pair_li {
-        let (row_group, row_org) = parse_group_org_reverse_key(&rev_key).ok_or(Error::Corrupt)?;
-        if row_group != group_id {
-          return Err(Error::Corrupt);
+      let prefix = group_org_reverse_prefix(group_id);
+      let mut cursor: Option<Vec<u8>> = None;
+      loop {
+        Self::check_budget(budget)?;
+        let pair_li = self
+          .scan_range_at(
+            scan_range_from(&prefix, cursor.as_deref()),
+            DELETE_PROBE_BATCH,
+            scan_ts,
+            budget,
+          )
+          .await?;
+        if pair_li.is_empty() {
+          return Ok(false);
         }
-        primary_key_li.push(group_org_key(row_org, row_group));
+        let exhausted = pair_li.len() < DELETE_PROBE_BATCH as usize;
+        cursor = pair_li
+          .last()
+          .and_then(|(k, _)| k.get(prefix.len()..).map(<[u8]>::to_vec));
+        let mut primary_key_li = Vec::with_capacity(pair_li.len());
+        for (rev_key, _) in pair_li {
+          let (row_group, row_org) = parse_group_org_reverse_key(&rev_key).ok_or(Error::Corrupt)?;
+          if row_group != group_id {
+            return Err(Error::Corrupt);
+          }
+          primary_key_li.push(group_org_key(row_org, row_group));
+        }
+        let primary_val_li = self.batch_get_at(primary_key_li, scan_ts, budget).await?;
+        if primary_val_li.iter().any(Option::is_some) {
+          return Ok(true);
+        }
+        if exhausted {
+          return Ok(false);
+        }
       }
-      let primary_val_li = self.batch_get_at(primary_key_li, scan_ts, budget).await?;
-      Ok(primary_val_li.iter().any(Option::is_some))
     }
     .await;
     match in_use {
@@ -420,19 +371,35 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
       txn.rollback().await?;
       return Ok(false);
     }
+    // Delete the grant row first so concurrent `add_user_group` calls are
+    // blocked before user selection rows are reclaimed in bounded batches.
     if val_li[1].is_some() {
       txn.delete(&reverse_key)?;
     }
-    let cleanup: Result<()> = async {
-      let scan_ts = self.control.tso().await?;
+    txn.delete(&grant_key)?;
+    txn.commit().await?;
+    GroupCache::invalidate_org_local(org_id);
+
+    let scan_ts = self.control.tso().await?;
+    let rev_prefix = group_user_reverse_prefix(org_id.get(), group_id);
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+      Self::check_budget(budget)?;
       let pair_li = self
         .scan_range_at(
-          prefix_range(group_user_reverse_prefix(org_id.get(), group_id)),
-          u32::MAX,
+          scan_range_from(&rev_prefix, cursor.as_deref()),
+          REVOKE_BATCH_ROWS,
           scan_ts,
           budget,
         )
         .await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let exhausted = pair_li.len() < REVOKE_BATCH_ROWS as usize;
+      cursor = pair_li
+        .last()
+        .and_then(|(k, _)| k.get(rev_prefix.len()..).map(<[u8]>::to_vec));
       let mut select_key_li = Vec::with_capacity(pair_li.len() * 2);
       for (key, _) in pair_li {
         let (row_org, row_group, row_user) =
@@ -443,21 +410,29 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
         select_key_li.push(group_user_key(row_org, row_user, row_group));
         select_key_li.push(key);
       }
-      let existing_li = txn.lock_and_fetch_li(&select_key_li, false, false).await?;
-      for (key, existing) in select_key_li.iter().zip(existing_li) {
-        if existing.is_some() {
-          txn.delete(key)?;
+      if let Some(primary) = select_key_li.first() {
+        let mut batch_txn = self.begin_pessimistic(budget).await?;
+        batch_txn.ensure_primary(primary);
+        let existing_li = batch_txn
+          .lock_and_fetch_li(&select_key_li, false, false)
+          .await?;
+        let mut deleted = false;
+        for (key, existing) in select_key_li.iter().zip(existing_li) {
+          if existing.is_some() {
+            batch_txn.delete(key)?;
+            deleted = true;
+          }
+        }
+        if deleted {
+          batch_txn.commit().await?;
+        } else {
+          batch_txn.rollback().await?;
         }
       }
-      Ok(())
+      if exhausted {
+        break;
+      }
     }
-    .await;
-    if let Err(err) = cleanup {
-      txn.rollback().await?;
-      return Err(err);
-    }
-    txn.delete(&grant_key)?;
-    txn.commit().await?;
     GroupCache::invalidate_org_local(org_id);
     Ok(true)
   }
@@ -472,9 +447,8 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     let pair_li = self.scan_range(prefix_range(prefix), u32::MAX, budget).await?;
     let mut row_li = Vec::with_capacity(pair_li.len());
     for (key, _) in pair_li {
-      if let Some((row_org, group_id)) = parse_primary_group_org_key(&key)? {
-        row_li.push(OrgCpuGroup { org_id: row_org, group_id });
-      }
+      let (row_org, group_id) = parse_group_org_key(&key).ok_or(Error::Corrupt)?;
+      row_li.push(OrgCpuGroup { org_id: row_org, group_id });
     }
     Ok(row_li)
   }
@@ -585,9 +559,8 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     let pair_li = self.scan_range(prefix_range(prefix), u32::MAX, budget).await?;
     let mut row_li = Vec::with_capacity(pair_li.len());
     for (key, _) in pair_li {
-      if let Some((row_org, row_user, group_id)) = parse_primary_group_user_key(&key)?
-        && user_id.is_none_or(|uid| row_user == uid.get())
-      {
+      let (row_org, row_user, group_id) = parse_group_user_key(&key).ok_or(Error::Corrupt)?;
+      if user_id.is_none_or(|uid| row_user == uid.get()) {
         row_li.push(UserCpuGroup { org_id: row_org, user_id: row_user, group_id });
       }
     }
@@ -740,15 +713,13 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     .await;
     let mut grant_set = HashSet::default();
     for (key, _) in grant_res? {
-      if let Some((_, gid)) = parse_primary_group_org_key(&key)? {
-        grant_set.insert(gid);
-      }
+      let (_, gid) = parse_group_org_key(&key).ok_or(Error::Corrupt)?;
+      grant_set.insert(gid);
     }
     let mut matched_li = Vec::new();
     for (key, _) in user_res? {
-      if let Some((_, _, gid)) = parse_primary_group_user_key(&key)?
-        && grant_set.contains(&gid)
-      {
+      let (_, _, gid) = parse_group_user_key(&key).ok_or(Error::Corrupt)?;
+      if grant_set.contains(&gid) {
         matched_li.push(gid);
       }
     }

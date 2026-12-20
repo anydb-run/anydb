@@ -15,8 +15,8 @@ async fn fetch_range<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: KvClie
 
 /// Streaming block reader of one sealed run.
 ///
-/// The reader holds only the run metadata and one decompressed block, so a
-/// K-way merge never materializes every row of every run at once.
+/// The reader holds only the run metadata and one decompressed columnar block,
+/// so a K-way merge never materializes every row of every run at once.
 pub struct SpillRunReader<D: SpillDevice + 'static> {
   core: Rc<RefCell<SpillCore<D>>>,
   id: u64,
@@ -25,7 +25,7 @@ pub struct SpillRunReader<D: SpillDevice + 'static> {
   block_off: usize,
   block_len_li: Vec<u32>,
   block_idx: usize,
-  block_row_li: Vec<DataRow>,
+  block_chunk: Option<DataChunk>,
   block_cursor: usize,
 }
 
@@ -81,22 +81,32 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
       block_off: index_off.saturating_add(index_byte),
       block_len_li,
       block_idx: 0,
-      block_row_li: Vec::new(),
+      block_chunk: None,
       block_cursor: 0,
     }))
   }
 
-  /// Reads the next row, decompressing one block at a time.
+  /// Reads the next row, decompressing one columnar block at a time.
   pub async fn next_row<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<DataRow>> {
     loop {
-      if self.block_cursor < self.block_row_li.len() {
-        let pos = self.block_cursor;
-        self.block_cursor = self.block_cursor.saturating_add(1);
-        if let Some(row) = self.block_row_li.get_mut(pos).map(take) {
-          return Ok(Some(row));
+      if let Some(chunk) = self.block_chunk.as_ref() {
+        if self.block_cursor < chunk.row_len() {
+          let pos = self.block_cursor;
+          self.block_cursor = self.block_cursor.saturating_add(1);
+          let row = chunk.row(pos);
+          if self.block_cursor >= chunk.row_len() {
+            self.block_chunk = None;
+            self.block_cursor = 0;
+          }
+          if let Some(row) = row {
+            return Ok(Some(row));
+          }
+        } else {
+          self.block_chunk = None;
+          self.block_cursor = 0;
         }
       }
       if self.block_idx >= self.block_len_li.len() {
@@ -106,32 +116,38 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
     }
   }
 
-  /// Reads the next decompressed block as one column batch.
+  /// Reads the next decompressed block directly as one column batch.
   ///
   /// A merge or pass-through consumer can gather a whole block without
-  /// materializing every row of the run, matching the block granularity the
-  /// writer already uses.
+  /// transposing rows into per-row vectors.
   pub async fn next_chunk<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<DataChunk>> {
-    if self.block_cursor < self.block_row_li.len() {
-      let row_li: Vec<DataRow> = self.block_row_li.drain(self.block_cursor..).collect();
-      self.block_cursor = self.block_row_li.len();
-      if !row_li.is_empty() {
-        return DataChunk::from_owned_row_li(self.col_ty.clone(), row_li).map(Some);
+    if let Some(mut chunk) = self.block_chunk.take() {
+      let cursor = self.block_cursor;
+      self.block_cursor = 0;
+      if cursor == 0 {
+        return if chunk.is_empty() {
+          Ok(None)
+        } else {
+          Ok(Some(chunk))
+        };
+      }
+      if cursor < chunk.row_len() {
+        let _ = chunk.split_off_front(cursor)?;
+        if !chunk.is_empty() {
+          return Ok(Some(chunk));
+        }
       }
     }
     if self.block_idx >= self.block_len_li.len() {
       return Ok(None);
     }
     self.load_block(ctx).await?;
-    let row_li = take(&mut self.block_row_li);
+    let chunk = self.block_chunk.take();
     self.block_cursor = 0;
-    if row_li.is_empty() {
-      return Ok(None);
-    }
-    DataChunk::from_owned_row_li(self.col_ty.clone(), row_li).map(Some)
+    Ok(chunk.filter(|c| !c.is_empty()))
   }
 
   async fn load_block<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
@@ -145,7 +161,8 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
     let body = Frame::unpack(&raw)?;
     let skip = self.block_idx.saturating_mul(SPILL_BLOCK_ROW_CNT);
     let expected = self.row_cnt.saturating_sub(skip).min(SPILL_BLOCK_ROW_CNT);
-    self.block_row_li = decode_row_li(body.as_ref(), expected)?;
+    let chunk = decode_chunk(&self.col_ty, body.as_ref(), expected)?;
+    self.block_chunk = Some(chunk);
     self.block_cursor = 0;
     self.block_idx = self.block_idx.saturating_add(1);
     self.block_off = self.block_off.saturating_add(len as usize);

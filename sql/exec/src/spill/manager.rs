@@ -321,11 +321,14 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     let Some(mut reader) = SpillRunReader::open(self, id, col_ty, probe, ctx).await? else {
       return Ok(None);
     };
-    let mut row_li = Vec::new();
-    while let Some(row) = reader.next_row(ctx).await? {
-      row_li.push(row);
+    let mut out: Option<DataChunk> = None;
+    while let Some(chunk) = reader.next_chunk(ctx).await? {
+      match out.as_mut() {
+        Some(acc) => acc.append(&chunk)?,
+        None => out = Some(chunk),
+      }
     }
-    Ok(Some(DataChunk::from_row_iter(col_ty.to_vec(), row_li)?))
+    Ok(Some(out.unwrap_or_else(|| DataChunk::new(col_ty.to_vec()))))
   }
 
   /// Reads every run of one partition.
@@ -364,6 +367,65 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     Ok(out)
   }
 
+  /// Seals pre-compressed block frames into one run without materializing all rows at once.
+  pub async fn write_block_run<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+    &mut self,
+    part: u16,
+    row_cnt: usize,
+    block_len_li: &[u32],
+    block_li: &[Vec<u8>],
+    ctx: &mut ExecContext<E, P, B>,
+  ) -> Result<u64> {
+    ctx.checkpoint().await?;
+    let index_byte = block_len_li
+      .len()
+      .checked_mul(size_of::<u32>())
+      .ok_or(Error::CorruptSpill("spill index overflows"))?;
+    let block_byte: usize = block_li.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(
+      RUN_HEADER_LEN
+        .saturating_add(index_byte)
+        .saturating_add(block_byte),
+    );
+    out.extend_from_slice(&RUN_MAGIC);
+    out.push(RUN_VERSION);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(row_cnt as u32).to_le_bytes());
+    out.extend_from_slice(&(block_len_li.len() as u32).to_le_bytes());
+    for len in block_len_li {
+      out.extend_from_slice(&len.to_le_bytes());
+    }
+    for block in block_li {
+      out.extend_from_slice(block);
+    }
+    let byte_len = out.len();
+    let id = {
+      let mut core = self.core.borrow_mut();
+      let id = core.next_id;
+      core.next_id += 1;
+      id
+    };
+    let mut guard = DeviceGuard::take(&self.core)?;
+    let result = ctx.race(guard.device_mut()?.write_owned(id, out)).await;
+    drop(guard);
+    result??;
+    let mut core = self.core.borrow_mut();
+    core.used_byte = core.used_byte.saturating_add(byte_len);
+    core.run_li.push(SpillRun {
+      id,
+      part,
+      has_filter: false,
+      filter_tag: 0,
+      row_cnt,
+      byte_len,
+    });
+    Ok(id)
+  }
+
   /// Drops one sealed run and its device bytes.
   pub fn drop_run(&mut self, id: u64) {
     let mut core = self.core.borrow_mut();
@@ -373,6 +435,14 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
     if let Some(index) = core.run_li.iter().position(|run| run.id == id) {
       let run = core.run_li.remove(index);
       core.used_byte = core.used_byte.saturating_sub(run.byte_len);
+    }
+  }
+
+  /// Drops every sealed run belonging to one partition.
+  pub fn drop_part(&mut self, part: u16) {
+    let id_li = self.part_run_li(part);
+    for id in id_li {
+      self.drop_run(id);
     }
   }
 

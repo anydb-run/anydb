@@ -80,12 +80,11 @@ impl TableStore {
 
   /// Locks several rows by handle and returns their latest committed values.
   ///
-  /// Every row key of `handle_li` and its usage owner record are locked
-  /// pessimistically in one batch and decoded into one value per projected
-  /// column, including catalog defaults for columns the payload omits. The
-  /// single-handle shape probes [`SqlTxn::get_for_update_row`] directly. A
-  /// missing row yields `None`; a row locked by another transaction is waited
-  /// for.
+  /// Every row key of `handle_li` is locked pessimistically in one batch and
+  /// decoded into one value per projected column, including catalog defaults
+  /// for columns the payload omits. The single-handle shape probes
+  /// [`SqlTxn::get_for_update_row`] directly. A missing row yields `None`; a
+  /// row locked by another transaction is waited for.
   pub async fn batch_get_for_update<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,

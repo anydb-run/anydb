@@ -47,21 +47,21 @@ impl<B: KvClient> HashJoinExec<B> {
       let schema = self.build_proj_ty.clone();
       let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
       let mut decompressed_byte = 0usize;
-      for reader in &mut reader_li {
+      'load_part: for reader in &mut reader_li {
         while let Some(row) = reader.next_row(ctx).await? {
           ctx.checkpoint().await?;
           decompressed_byte = decompressed_byte.saturating_add(row_work_mem_byte(&row));
+          if decompressed_byte > budget {
+            // Stop decompressing immediately once the real resident footprint
+            // crosses the budget and fall back to the bounded block pass.
+            self.grace_state.grace_build_row_li.clear();
+            fits = false;
+            break 'load_part;
+          }
           self.grace_state.grace_build_row_li.push(row);
         }
       }
       drop(reader_li);
-      // The partition passes on compressed bytes, so the resident table is
-      // charged with the real decompressed rows; an oversized partition falls
-      // back to the bounded block nested loop instead of staying resident.
-      if decompressed_byte > budget {
-        self.grace_state.grace_build_row_li.clear();
-        fits = false;
-      }
     }
     if fits {
       let col_key = key_li_is_col(&self.build_key_li);
@@ -566,6 +566,15 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   fn grace_finish_part(&mut self) {
+    let finished_part = self.grace_state.grace_active_part;
+    if self.kind != JoinKind::AntiNullAware
+      && let Some(build_spill) = self.grace_state.grace_build.as_mut()
+    {
+      build_spill.drop_part(finished_part);
+    }
+    if let Some(probe_spill) = self.grace_state.grace_probe_spill.as_mut() {
+      probe_spill.drop_part(finished_part);
+    }
     self.grace_state.grace_build_row_li.clear();
     self.grace_state.grace_bucket.clear();
     self.grace_state.grace_matched.clear();

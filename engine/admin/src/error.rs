@@ -67,7 +67,7 @@ pub enum Error {
   #[error(transparent)]
   Kv(#[from] KvError),
 
-  /// JSON encoding or decoding failure.
+  /// JSON encoding or decoding failure (used by SQL/API front-ends).
   #[error(transparent)]
   Json(#[from] sonic_rs::Error),
 }

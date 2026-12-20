@@ -46,11 +46,6 @@ pub(super) struct TxnWriteState {
   pub(super) flushed_delete_li: HashSet<KeyBuf>,
   pub(super) lock_mode: HashMap<KeyBuf, HeldLockMode>,
   pub(super) first_locked_depth: HashMap<KeyBuf, u16>,
-  /// Usage owner records fetched and locked together with their row keys.
-  ///
-  /// A batched row lock returns the owner record in the same response, so a
-  /// later row write reuses it instead of issuing a second lock round trip.
-  pub(super) usage_owner_record: HashMap<KeyBuf, Option<Vec<u8>>>,
   pub(super) read_key_li: HashSet<KeyBuf>,
   /// Disjoint half-open SSI range-epoch intervals tracked at `start_ts`.
   pub(super) range_epoch_li: Vec<SsiRange>,
@@ -65,7 +60,6 @@ impl TxnWriteState {
       flushed_delete_li: HashSet::new(),
       lock_mode: HashMap::new(),
       first_locked_depth: HashMap::new(),
-      usage_owner_record: HashMap::new(),
       read_key_li: HashSet::new(),
       range_epoch_li: Vec::new(),
       epoch_write_li: HashMap::new(),
@@ -254,26 +248,6 @@ impl<B: KvClient> SqlTxn<B> {
   /// Whether a pipelined flush is legal in the current state.
   pub fn can_pipeline(&self) -> bool {
     self.lifecycle == TxnLifecycle::Active && self.depth == 0 && self.is_optimistic_lock_free()
-  }
-
-  /// Latest local value of one key, distinguishing a missing cache entry from
-  /// a cached delete (`Some(None)`).
-  pub(crate) fn local_value(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-    let state = self.write_ref()?;
-    if let Some(stack) = state.overlay.get(key)
-      && let Some(last) = stack.last()
-    {
-      return Some(last.value.clone());
-    }
-    state.usage_owner_record.get(key).cloned()
-  }
-
-  /// Caches the usage owner record returned by a row key lock.
-  pub(crate) fn cache_usage_owner(&mut self, owner_key: &[u8], raw: Option<Vec<u8>>) {
-    self
-      .write()
-      .usage_owner_record
-      .insert(KeyBuf::from_slice(owner_key), raw);
   }
 
   /// Persists one optimistic chunk and keeps read-your-own-writes.

@@ -14,7 +14,6 @@
 use core::{
   cell::{Cell, Ref, RefCell, RefMut},
   future::Future,
-  mem::take,
 };
 use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
 

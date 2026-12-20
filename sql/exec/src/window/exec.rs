@@ -90,6 +90,7 @@ impl<B: KvClient> WindowExec<B> {
     let sort_base_byte = row_li.iter().fold(0usize, |used, row| {
       used.saturating_add(row_work_mem_byte(row))
     });
+    let _mem_guard = ctx.reserve_mem(sort_base_byte)?;
     let mut result_li: Vec<Vec<OwnedDatum>> = Vec::with_capacity(row_li.len());
     for (index, row) in row_li.iter().enumerate() {
       ctx.tick(index)?;
@@ -186,11 +187,19 @@ impl<B: KvClient> WindowExec<B> {
     }
     ctx.checkpoint().await?;
     if self.cursor >= self.output_li.len() {
+      self.output_li.clear();
+      self.output_li.shrink_to_fit();
+      self.cursor = 0;
       return Ok(None);
     }
     let Some(row_li) = take_row_slice(&mut self.output_li, &mut self.cursor) else {
       return Ok(None);
     };
+    if self.cursor >= self.output_li.len() {
+      self.output_li.clear();
+      self.output_li.shrink_to_fit();
+      self.cursor = 0;
+    }
     Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?))
   }
 }

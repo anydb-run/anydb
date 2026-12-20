@@ -1,19 +1,22 @@
 //! Published monthly usage manifests, per-user details, and gap recovery on TiKV.
 
-use core::str::from_utf8;
-
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::KvClient;
 use anydb_org::DbReceipt;
+use ihash::HashMap;
 
 use super::TiKvAdminPlane;
 use crate::{
+  codec::{
+    decode_usage_detail, decode_usage_manifest, encode_usage_detail, encode_usage_manifest,
+  },
   error::{Error, Result},
   key::{
-    frozen_org_prefix, group_org_prefix, group_user_org_prefix, org_weight_key,
-    parse_usage_detail_key, parse_usage_manifest_key, scan_range_from, usage_detail_all_prefix,
-    usage_detail_key, usage_detail_org_prefix, usage_detail_prefix, usage_manifest_all_prefix,
-    usage_manifest_key, usage_manifest_org_prefix, usage_manifest_prefix,
+    frozen_org_prefix, group_org_prefix, group_org_reverse_key, group_user_org_prefix,
+    group_user_reverse_org_prefix, org_weight_key, parse_group_org_key, parse_usage_detail_key,
+    parse_usage_manifest_key, scan_range_from, usage_detail_all_prefix, usage_detail_key,
+    usage_detail_org_prefix, usage_detail_prefix, usage_manifest_all_prefix, usage_manifest_key,
+    usage_manifest_org_prefix, usage_manifest_prefix,
   },
   model::{
     AdminIdentity, Page, UsageDetail, UsageDetailRow, UsageField, UsageManifest, UsageManifestRow,
@@ -29,15 +32,15 @@ use crate::{
   },
 };
 
-fn build_field(engine: EngineKind, db_id: DatabaseId) -> Result<String> {
+fn check_db_id(db_id: DatabaseId) -> Result<u64> {
   if db_id.get() == 0 {
     return Err(Error::Snapshot);
   }
-  Ok(UsageField { engine, db_id }.encode())
+  Ok(db_id.get())
 }
 
 fn decode_manifest(raw: &[u8], month: u32) -> Result<UsageManifest> {
-  let manifest: UsageManifest = sonic_rs::from_slice(raw)?;
+  let manifest = decode_usage_manifest(raw)?;
   manifest.check(month)?;
   Ok(manifest)
 }
@@ -81,7 +84,8 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     Ok(())
   }
 
-  /// Deletes every organization-scoped admin row of tables 209, 210, 211 and 215.
+  /// Deletes every organization-scoped admin row of tables 209, 210, 211 and 215,
+  /// including reverse index rows in tables 209 and 210.
   ///
   /// Usage, bill and payment archives are intentionally retained. Repeated calls
   /// are idempotent so a resumed org destroy can retry safely.
@@ -90,12 +94,14 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     if org_raw == 0 {
       return Err(Error::InvalidInput("organization id must be positive"));
     }
+    let scan_ts = self.control.tso().await?;
+    self.purge_group_org_rows(org_raw, scan_ts, budget).await?;
     for prefix in [
-      group_org_prefix(org_raw),
       group_user_org_prefix(org_raw),
+      group_user_reverse_org_prefix(org_raw),
       frozen_org_prefix(org_raw),
     ] {
-      self.purge_prefix(&prefix, budget).await?;
+      self.purge_prefix(&prefix, scan_ts, budget).await?;
     }
     let weight_key = org_weight_key(org_raw);
     let mut txn = self.begin_optimistic(budget).await?;
@@ -108,18 +114,69 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     Ok(())
   }
 
-  async fn purge_prefix(&self, prefix: &[u8], budget: TimeoutBudget) -> Result<()> {
+  async fn purge_group_org_rows(
+    &self,
+    org_raw: u64,
+    scan_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
     const BATCH_ROWS: u32 = 256;
+    let prefix = group_org_prefix(org_raw);
+    let mut cursor: Option<Vec<u8>> = None;
     loop {
       Self::check_budget(budget)?;
-      let ts = self.control.tso().await?;
       let pair_li = self
-        .scan_range_at(scan_range_from(prefix, None), BATCH_ROWS, ts, budget)
+        .scan_range_at(
+          scan_range_from(&prefix, cursor.as_deref()),
+          BATCH_ROWS,
+          scan_ts,
+          budget,
+        )
         .await?;
       if pair_li.is_empty() {
         return Ok(());
       }
       let full = pair_li.len() == BATCH_ROWS as usize;
+      cursor = pair_li
+        .last()
+        .and_then(|(k, _)| k.get(prefix.len()..).map(<[u8]>::to_vec));
+      let mut txn = self.begin_optimistic(budget).await?;
+      for (key, _) in &pair_li {
+        let (row_org, group_id) = parse_group_org_key(key).ok_or(Error::Corrupt)?;
+        if row_org != org_raw {
+          txn.rollback().await?;
+          return Err(Error::Corrupt);
+        }
+        txn.delete(key)?;
+        txn.delete(&group_org_reverse_key(row_org, group_id))?;
+      }
+      txn.commit().await?;
+      if !full {
+        return Ok(());
+      }
+    }
+  }
+
+  async fn purge_prefix(&self, prefix: &[u8], scan_ts: u64, budget: TimeoutBudget) -> Result<()> {
+    const BATCH_ROWS: u32 = 256;
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+      Self::check_budget(budget)?;
+      let pair_li = self
+        .scan_range_at(
+          scan_range_from(prefix, cursor.as_deref()),
+          BATCH_ROWS,
+          scan_ts,
+          budget,
+        )
+        .await?;
+      if pair_li.is_empty() {
+        return Ok(());
+      }
+      let full = pair_li.len() == BATCH_ROWS as usize;
+      cursor = pair_li
+        .last()
+        .and_then(|(k, _)| k.get(prefix.len()..).map(<[u8]>::to_vec));
       let mut txn = self.begin_optimistic(budget).await?;
       for (key, _) in &pair_li {
         txn.delete(key)?;
@@ -151,8 +208,8 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     if org_id.get() == 0 || source == 0 || name.is_empty() || !valid_month(month) {
       return Err(Error::Snapshot);
     }
-    let field = build_field(engine, db_id)?;
-    let key = usage_manifest_key(org_id.get(), month, field.as_bytes());
+    let db_raw = check_db_id(db_id)?;
+    let key = usage_manifest_key(org_id.get(), month, engine, db_raw);
     let mut txn = self.begin_optimistic(budget).await?;
     if let Some(raw) = txn.get(&key).await? {
       let prior = decode_manifest(&raw, month)?;
@@ -168,7 +225,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
           source,
           revision: prior.revision + 1,
         };
-        let encoded = sonic_rs::to_vec(&renamed)?;
+        let encoded = encode_usage_manifest(&renamed)?;
         txn.put(&key, &encoded)?;
         txn.commit().await?;
         return Ok(true);
@@ -183,7 +240,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       source,
       revision: 0,
     };
-    let encoded = sonic_rs::to_vec(&pending)?;
+    let encoded = encode_usage_manifest(&pending)?;
     txn.put(&key, &encoded)?;
     txn.commit().await?;
     Ok(true)
@@ -225,8 +282,8 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     }
     total.check_month(month)?;
 
-    let field = build_field(engine, db_id)?;
-    let manifest_key = usage_manifest_key(org_id, month, field.as_bytes());
+    let db_raw = check_db_id(db_id)?;
+    let manifest_key = usage_manifest_key(org_id, month, engine, db_raw);
     let mut txn = self.begin_optimistic(budget).await?;
 
     let old_raw = txn.get(&manifest_key).await?;
@@ -291,12 +348,12 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
 
     let detail_key_li: Vec<Vec<u8>> = share_li
       .iter()
-      .map(|&(uid, _)| usage_detail_key(org_id, month, uid, field.as_bytes()))
+      .map(|&(uid, _)| usage_detail_key(org_id, month, uid, engine, db_raw))
       .collect();
     let prior_detail_li = txn.batch_get(&detail_key_li).await?;
     for ((key, &(_, usage)), raw_opt) in detail_key_li.iter().zip(share_li).zip(prior_detail_li) {
       if let Some(bytes) = raw_opt {
-        let prior_detail: UsageDetail = sonic_rs::from_slice(&bytes)?;
+        let prior_detail = decode_usage_detail(&bytes)?;
         if prior_detail.usage.as_of_ms > total.as_of_ms {
           txn.rollback().await?;
           return Err(Error::Conflict("user detail exceeds manifest watermark"));
@@ -309,7 +366,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
         txn.rollback().await?;
         return Err(Error::Conflict("cannot rewrite sealed usage detail"));
       }
-      let encoded = sonic_rs::to_vec(&UsageDetail { usage })?;
+      let encoded = encode_usage_detail(&UsageDetail { usage })?;
       txn.put(key, &encoded)?;
     }
     if sealed {
@@ -317,12 +374,12 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
         txn.rollback().await?;
         return Ok(false);
       }
-      let encoded = sonic_rs::to_vec(&manifest)?;
+      let encoded = encode_usage_manifest(&manifest)?;
       txn.put(&manifest_key, &encoded)?;
       txn.commit().await?;
       return Ok(true);
     }
-    let encoded_manifest = sonic_rs::to_vec(&manifest)?;
+    let encoded_manifest = encode_usage_manifest(&manifest)?;
     txn.put(&manifest_key, &encoded_manifest)?;
     txn.commit().await?;
     Ok(true)
@@ -345,8 +402,8 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let target = identity.resolve_org(org_id)?;
-    let field = build_field(engine, db_id)?;
-    let key = usage_manifest_key(target.get(), month, field.as_bytes());
+    let db_raw = check_db_id(db_id)?;
+    let key = usage_manifest_key(target.get(), month, engine, db_raw);
     let Some(raw) = self.get_one(key, budget).await? else {
       return Ok(None);
     };
@@ -375,9 +432,9 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let target = identity.resolve_org(org_id)?;
-    let field = build_field(engine, db_id)?;
-    let manifest_key = usage_manifest_key(target.get(), month, field.as_bytes());
-    let detail_key = usage_detail_key(target.get(), month, user_id.get(), field.as_bytes());
+    let db_raw = check_db_id(db_id)?;
+    let manifest_key = usage_manifest_key(target.get(), month, engine, db_raw);
+    let detail_key = usage_detail_key(target.get(), month, user_id.get(), engine, db_raw);
     let ts = self.control.tso().await?;
     let mut val_li = self
       .batch_get_at(vec![manifest_key, detail_key], ts, budget)
@@ -389,7 +446,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     let manifest = decode_manifest(&manifest_raw, month)?;
     let detail = match detail_raw {
       Some(bytes) => {
-        let parsed: UsageDetail = sonic_rs::from_slice(&bytes)?;
+        let parsed = decode_usage_detail(&bytes)?;
         if parsed.usage.as_of_ms == 0 || !parsed.usage.check_month(month).is_ok() {
           return Err(Error::Snapshot);
         }
@@ -459,21 +516,21 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       for (key, raw) in pair_li {
         last_suffix = Some(key[prefix.len()..].to_vec());
         let part = parse_usage_manifest_key(&key).ok_or(Error::Corrupt)?;
-        let (row_org, row_month, field_raw) = (part.org_id, part.month, part.field);
         if let Some(filter_month) = month
-          && row_month != filter_month
+          && part.month != filter_month
         {
           continue;
         }
-        let field = from_utf8(field_raw).map_err(|_| Error::Corrupt)?.to_owned();
-        if UsageField::parse(&field).is_none() {
-          return Err(Error::Corrupt);
+        let field = UsageField {
+          engine: part.engine,
+          db_id: DatabaseId::new(part.db_id),
         }
-        let manifest = decode_manifest(&raw, row_month)?;
+        .encode();
+        let manifest = decode_manifest(&raw, part.month)?;
         cursor_li.push(key[prefix.len()..].to_vec());
         item_li.push(UsageManifestRow {
-          org_id: row_org,
-          month: row_month,
+          org_id: part.org_id,
+          month: part.month,
           field,
           manifest,
         });
@@ -553,47 +610,56 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
         let suffix = key[prefix.len()..].to_vec();
         last_suffix = Some(suffix.clone());
         let part = parse_usage_detail_key(&key).ok_or(Error::Corrupt)?;
-        let (row_org, row_month, row_user, field_raw) =
-          (part.org_id, part.month, part.user_id, part.field);
         if let Some(filter_month) = month
-          && row_month != filter_month
+          && part.month != filter_month
         {
           continue;
         }
         if let Some(filter_uid) = user_id
-          && row_user != filter_uid.get()
+          && part.user_id != filter_uid.get()
         {
           continue;
         }
-        let field = from_utf8(field_raw).map_err(|_| Error::Corrupt)?.to_owned();
-        if UsageField::parse(&field).is_none() {
-          return Err(Error::Corrupt);
+        let field = UsageField {
+          engine: part.engine,
+          db_id: DatabaseId::new(part.db_id),
         }
-        let detail: UsageDetail = sonic_rs::from_slice(&raw)?;
-        detail.usage.check_month(row_month)?;
-        let manifest_key = usage_manifest_key(row_org, row_month, field_raw);
+        .encode();
+        let detail = decode_usage_detail(&raw)?;
+        detail.usage.check_month(part.month)?;
+        let manifest_key = usage_manifest_key(part.org_id, part.month, part.engine, part.db_id);
         cand_li.push((
           suffix,
-          row_org,
-          row_month,
-          row_user,
+          part.org_id,
+          part.month,
+          part.user_id,
           field,
           detail,
           manifest_key,
         ));
       }
-      let manifest_key_li: Vec<Vec<u8>> = cand_li
+      let mut unique_manifest_key_li: Vec<Vec<u8>> = cand_li
         .iter()
         .map(|cand| cand.6.clone())
         .collect();
-      let manifest_raw_li = self.batch_get_at(manifest_key_li, ts, budget).await?;
-      for (cand, manifest_raw) in cand_li.into_iter().zip(manifest_raw_li) {
-        let (suffix, row_org, row_month, row_user, field, detail, _) = cand;
-        let manifest = manifest_raw
-          .map(|raw| decode_manifest(&raw, row_month))
+      unique_manifest_key_li.sort();
+      unique_manifest_key_li.dedup();
+      let manifest_raw_li = self
+        .batch_get_at(unique_manifest_key_li.clone(), ts, budget)
+        .await?;
+      let mut manifest_map: HashMap<Vec<u8>, Option<UsageManifest>> =
+        HashMap::with_capacity_and_hasher(unique_manifest_key_li.len(), Default::default());
+      for (m_key, m_raw_opt) in unique_manifest_key_li.into_iter().zip(manifest_raw_li) {
+        let m_month = parse_usage_manifest_key(&m_key).ok_or(Error::Corrupt)?.month;
+        let decoded = m_raw_opt
+          .map(|raw| decode_manifest(&raw, m_month))
           .transpose()?;
+        manifest_map.insert(m_key, decoded);
+      }
+      for (suffix, row_org, row_month, row_user, field, detail, manifest_key) in cand_li {
+        let manifest = manifest_map.get(&manifest_key).and_then(Option::as_ref);
         match resolve_user(
-          manifest.as_ref().map(UsageManifest::view),
+          manifest.map(UsageManifest::view),
           row_user,
           Some(detail.view()),
         ) {

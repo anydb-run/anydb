@@ -1,12 +1,13 @@
 //! Published monthly bill and payment ledger operations on TiKV.
 
-use core::str::from_utf8;
-
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::KvClient;
 
 use super::TiKvAdminPlane;
 use crate::{
+  codec::{
+    decode_bill, decode_payment, decode_usage_manifest, encode_bill, encode_payment,
+  },
   error::{Error, Result},
   key::{
     bill_all_prefix, bill_key, bill_org_prefix, bill_prefix, parse_bill_key, parse_payment_key,
@@ -21,11 +22,11 @@ use crate::{
   spi::{AdminScanReq, BillAdminSpi, BillPublishReq, UsageKeyReq, UsageVersionReq},
 };
 
-fn build_field(engine: EngineKind, db_id: DatabaseId) -> Result<String> {
+fn check_db_id(db_id: DatabaseId) -> Result<u64> {
   if db_id.get() == 0 {
     return Err(Error::Snapshot);
   }
-  Ok(UsageField { engine, db_id }.encode())
+  Ok(db_id.get())
 }
 
 fn manifest_confirmed_version(
@@ -64,9 +65,9 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
     } = req;
     identity.require_platform()?;
     bill.check(org_id.get(), month)?;
-    let field = build_field(engine, db_id)?;
-    let m_key = usage_manifest_key(org_id.get(), month, field.as_bytes());
-    let b_key = bill_key(org_id.get(), month, field.as_bytes());
+    let db_raw = check_db_id(db_id)?;
+    let m_key = usage_manifest_key(org_id.get(), month, engine, db_raw);
+    let b_key = bill_key(org_id.get(), month, engine, db_raw);
 
     let mut txn = self.begin_optimistic(budget).await?;
     let mut val_li = txn.batch_get(&[m_key, b_key.clone()]).await?;
@@ -75,14 +76,14 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
       txn.rollback().await?;
       return Err(Error::Conflict("confirmed usage manifest missing"));
     };
-    let manifest: UsageManifest = sonic_rs::from_slice(&manifest_raw)?;
+    let manifest = decode_usage_manifest(&manifest_raw)?;
     let version = manifest_confirmed_version(&manifest, org_id.get(), month)?;
     if version != bill.usage_version {
       txn.rollback().await?;
       return Err(Error::Conflict("bill usage_version mismatch"));
     }
     if let Some(raw) = old_bill_raw {
-      let prior: Bill = sonic_rs::from_slice(&raw)?;
+      let prior = decode_bill(&raw)?;
       prior.check(org_id.get(), month)?;
       if bill.settlement_version == prior.settlement_version {
         txn.rollback().await?;
@@ -99,7 +100,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
         return Err(Error::Conflict("bill version or usage watermark regressed"));
       }
     }
-    let encoded = sonic_rs::to_vec(bill)?;
+    let encoded = encode_bill(bill)?;
     txn.put(&b_key, &encoded)?;
     txn.commit().await?;
     Ok(true)
@@ -122,9 +123,9 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let target = identity.resolve_org(org_id)?;
-    let field = build_field(engine, db_id)?;
-    let m_key = usage_manifest_key(target.get(), month, field.as_bytes());
-    let b_key = bill_key(target.get(), month, field.as_bytes());
+    let db_raw = check_db_id(db_id)?;
+    let m_key = usage_manifest_key(target.get(), month, engine, db_raw);
+    let b_key = bill_key(target.get(), month, engine, db_raw);
     let ts = self.control.tso().await?;
     let mut val_li = self.batch_get_at(vec![m_key, b_key], ts, budget).await?;
     let bill_raw = val_li.pop().flatten();
@@ -132,12 +133,12 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
     let Some(raw) = bill_raw else {
       return Ok(None);
     };
-    let bill: Bill = sonic_rs::from_slice(&raw)?;
+    let bill = decode_bill(&raw)?;
     bill.check(target.get(), month)?;
     let Some(manifest_raw) = manifest_raw else {
       return Err(Error::Conflict("bill references missing usage manifest"));
     };
-    let manifest: UsageManifest = sonic_rs::from_slice(&manifest_raw)?;
+    let manifest = decode_usage_manifest(&manifest_raw)?;
     let version = manifest_confirmed_version(&manifest, target.get(), month)?;
     if version != bill.usage_version {
       return Err(Error::Conflict("bill usage_version mismatch"));
@@ -192,20 +193,20 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
         let suffix = key[prefix.len()..].to_vec();
         last_suffix = Some(suffix.clone());
         let part = parse_bill_key(&key).ok_or(Error::Corrupt)?;
-        let (row_org, row_month, field_raw) = (part.org_id, part.month, part.field);
         if let Some(filter_month) = month
-          && row_month != filter_month
+          && part.month != filter_month
         {
           continue;
         }
-        let field = from_utf8(field_raw).map_err(|_| Error::Corrupt)?.to_owned();
-        if UsageField::parse(&field).is_none() {
-          return Err(Error::Corrupt);
+        let field = UsageField {
+          engine: part.engine,
+          db_id: DatabaseId::new(part.db_id),
         }
-        let bill: Bill = sonic_rs::from_slice(&raw)?;
-        bill.check(row_org, row_month)?;
-        let manifest_key = usage_manifest_key(row_org, row_month, field_raw);
-        cand_li.push((suffix, row_org, row_month, field, bill, manifest_key));
+        .encode();
+        let bill = decode_bill(&raw)?;
+        bill.check(part.org_id, part.month)?;
+        let manifest_key = usage_manifest_key(part.org_id, part.month, part.engine, part.db_id);
+        cand_li.push((suffix, part.org_id, part.month, field, bill, manifest_key));
       }
       let manifest_key_li: Vec<Vec<u8>> = cand_li
         .iter()
@@ -217,7 +218,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
         let Some(manifest_raw) = manifest_raw else {
           return Err(Error::Conflict("bill references missing usage manifest"));
         };
-        let manifest: UsageManifest = sonic_rs::from_slice(&manifest_raw)?;
+        let manifest = decode_usage_manifest(&manifest_raw)?;
         let version = manifest_confirmed_version(&manifest, row_org, row_month)?;
         if version != bill.usage_version {
           return Err(Error::Conflict("bill usage_version mismatch"));
@@ -262,7 +263,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
     let p_key = payment_key(org_id.get(), month, &payment.transaction);
     let mut txn = self.begin_optimistic(budget).await?;
     if let Some(raw) = txn.get(&p_key).await? {
-      let prior: Payment = sonic_rs::from_slice(&raw)?;
+      let prior = decode_payment(&raw)?;
       prior.check()?;
       txn.rollback().await?;
       return if prior == *payment {
@@ -271,7 +272,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
         Err(Error::Conflict("payment payload mismatch"))
       };
     }
-    let encoded = sonic_rs::to_vec(payment)?;
+    let encoded = encode_payment(payment)?;
     txn.put(&p_key, &encoded)?;
     txn.commit().await?;
     Ok(true)
@@ -294,7 +295,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
     let Some(raw) = self.get_one(p_key, budget).await? else {
       return Ok(None);
     };
-    let payment: Payment = sonic_rs::from_slice(&raw)?;
+    let payment = decode_payment(&raw)?;
     payment.check()?;
     Ok(Some(payment))
   }
@@ -349,7 +350,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
         {
           continue;
         }
-        let payment: Payment = sonic_rs::from_slice(&raw)?;
+        let payment = decode_payment(&raw)?;
         payment.check()?;
         if payment.transaction != tx {
           return Err(Error::Corrupt);
@@ -395,12 +396,12 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let target = identity.resolve_org(Some(org_id))?;
-    let field = build_field(engine, db_id)?;
-    let key = usage_manifest_key(target.get(), month, field.as_bytes());
+    let db_raw = check_db_id(db_id)?;
+    let key = usage_manifest_key(target.get(), month, engine, db_raw);
     let Some(raw) = self.get_one(key, budget).await? else {
       return Err(Error::Conflict("confirmed usage manifest missing"));
     };
-    let manifest: UsageManifest = sonic_rs::from_slice(&raw)?;
+    let manifest = decode_usage_manifest(&raw)?;
     manifest_confirmed_version(&manifest, target.get(), month)
   }
 }

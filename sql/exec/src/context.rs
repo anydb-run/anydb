@@ -15,7 +15,10 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, TimeoutBudget, TimeoutKind, cpu, now_us};
+use anydb_base::{
+  DatabaseId, MemLevel, MemPressure, MemReservation, MemTracker, OrgId, OwnedDatum, TimeoutBudget,
+  TimeoutKind, cpu, next_mem_query_id, now_us,
+};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
@@ -217,6 +220,8 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   pub spill_dir: Option<PathBuf>,
   /// Memory budget that triggers spilling; zero falls back to `work_mem`.
   pub spill_work_mem: usize,
+  /// Statement-level hierarchical memory quota tracker (`Core` -> `Query` -> `Operator`).
+  pub query_tracker: MemTracker,
   /// Shared sink for the TiKV DAG runtime counters of the last execution.
   pub dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
   /// Dialect expression policy resolved from the compile-time constants.
@@ -265,6 +270,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       now_micro: now_us(),
       spill_dir: None,
       spill_work_mem: 0,
+      query_tracker: MemTracker::new(MemLevel::Query, usize::MAX),
       dag_stat: None,
       policy: dialect_policy::<D>(),
       sys_host: None,
@@ -365,6 +371,60 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
     self
   }
 
+  /// Attaches a query-level hierarchical [`MemTracker`].
+  #[must_use]
+  pub fn with_query_tracker(mut self, tracker: MemTracker) -> Self {
+    self.query_tracker = tracker;
+    self
+  }
+
+  /// Creates an operator-level child tracker bounded by `limit`.
+  #[must_use]
+  pub fn operator_tracker(&self, limit: usize) -> MemTracker {
+    self.query_tracker.child_operator(limit)
+  }
+
+  /// Highest memory pressure across this query and its ancestors.
+  #[inline]
+  #[must_use]
+  pub fn mem_pressure(&self) -> MemPressure {
+    self.query_tracker.pressure()
+  }
+
+  /// Reserves `bytes` from the query tracker, returning `WorkMemExceeded` (`53200`) on overflow.
+  pub fn reserve_mem(&self, bytes: usize) -> Result<MemReservation> {
+    self
+      .query_tracker
+      .try_reserve(bytes)
+      .map_err(|_| Error::WorkMemExceeded)
+  }
+
+  /// Attempts to charge `bytes` on the query tracker without an RAII guard.
+  pub fn try_consume_mem(&self, bytes: usize) -> Result<MemPressure> {
+    self
+      .query_tracker
+      .try_consume(bytes)
+      .map_err(|_| Error::WorkMemExceeded)
+  }
+
+  /// Releases `bytes` charged via [`Self::try_consume_mem`].
+  #[inline]
+  pub fn release_mem(&self, bytes: usize) {
+    self.query_tracker.release(bytes);
+  }
+
+  /// Allocates a standalone query tracker capped at `limit`.
+  #[must_use]
+  pub fn fresh_query_tracker(limit: usize) -> MemTracker {
+    MemTracker::new(MemLevel::Query, limit)
+  }
+
+  /// Allocates a query tracker registered on `core` with a unique query id.
+  #[must_use]
+  pub fn core_query_tracker(core: &MemTracker, limit: usize) -> MemTracker {
+    core.child_query(next_mem_query_id(), limit)
+  }
+
   /// Attaches the shared DAG runtime counter sink.
   pub fn with_dag_stat(mut self, dag_stat: Rc<RefCell<DagRuntimeStat>>) -> Self {
     self.dag_stat = Some(dag_stat);
@@ -413,6 +473,9 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// Synchronous checkpoint for inner loops that cannot await.
   pub fn checkpoint_sync(&self) -> Result<()> {
     self.sync_ambient();
+    if self.query_tracker.is_canceled() {
+      return Err(Error::WorkMemExceeded);
+    }
     SyncCheckpoint::new(self.budget, self.abort.clone()).check()
   }
 

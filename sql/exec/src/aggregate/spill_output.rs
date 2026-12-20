@@ -84,9 +84,17 @@ impl<B: KvClient> AggregateExec<B> {
       while let Some(row) = reader.next_row(ctx).await? {
         ctx.checkpoint().await?;
         fold_group_row(&mut fold_cfg, &mut table, &row, ctx)?;
-        if table.byte() > work_mem && out.depth < MAX_SUB_DEPTH {
-          overflow = true;
-          break;
+        if table.byte() > work_mem && table.group_li.len() > 1 {
+          if out.depth < MAX_SUB_DEPTH {
+            overflow = true;
+            break;
+          }
+          // Extreme collision at max depth: reject with 53200 instead of abandoning bounds.
+          return Err(Error::WorkMemExceeded);
+        }
+        if table.group_li.len() <= 1 && table.byte() > ctx.work_mem.max(work_mem) {
+          // A single group cannot be split by rehashing; reject once it crosses budget.
+          return Err(Error::WorkMemExceeded);
         }
       }
       if overflow {
@@ -103,6 +111,11 @@ impl<B: KvClient> AggregateExec<B> {
       out.loaded = true;
       out.child = Some(Box::new(child));
       return Ok(());
+    }
+    // Release the partition seed copy as soon as the resident table is finalized.
+    drop(seed_part_li);
+    if out.seed_li.is_empty() {
+      out.seed_li.shrink_to_fit();
     }
     out.group_li = table.group_li;
     out.cursor = 0;
@@ -187,9 +200,17 @@ impl<B: KvClient> AggregateExec<B> {
           return self.emit_spill_chunk(out, ctx).map(Some);
         }
         if out.part >= out.part_end {
+          out.seed_li.clear();
+          out.seed_li.shrink_to_fit();
+          out.group_li.clear();
+          out.group_li.shrink_to_fit();
           return Ok(None);
         }
+        let finished_part = out.part;
         self.load_spill_partition(out, ctx).await?;
+        if out.child.is_none() {
+          out.manager.drop_part(finished_part);
+        }
         out.part = out.part.saturating_add(1);
         if out.cursor < out.group_li.len() || out.child.is_some() {
           continue;

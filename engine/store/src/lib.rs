@@ -39,8 +39,4 @@ pub use txn::{
     TxnStateTag, TxnUsageBuf, UsageDelta, UsageHolder, UsageObject,
   },
 };
-pub use usage::{
-  USAGE_OWNER_PREFIX, USAGE_SIDECAR_MARKER_TAG, USAGE_SIDECAR_MARKER_VALUE, decode_usage_owner,
-  encode_usage_owner, sidecar_object_byte, usage_owner_key, usage_owner_prefix,
-  usage_sidecar_marker_key,
-};
+pub use usage::sidecar_object_byte;

@@ -23,6 +23,7 @@ use std::{
 
 use anydb_base::{ColId, Datum, OwnedDatum, PrefixRange, SqlArray, SqlType};
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, cast_datum, eval_row};
+use anydb_frame::Frame;
 use anydb_index::Handle;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::{Slot, SubqueryKind};
@@ -61,7 +62,10 @@ use crate::{
   },
   scan::{ScanExec, datum_to_i64, encode_pk_handle_ordered},
   sequence::SequenceExec,
-  spill::{RunFilterKind, SpillBackend, SpillManager, SpillRunReader, context_spill},
+  spill::{
+    RunFilterKind, SPILL_BLOCK_ROW_CNT, SpillBackend, SpillManager, SpillRunReader, context_spill,
+    encode_chunk_range,
+  },
   table_func::TableFuncExec,
   window::WindowExec,
 };
