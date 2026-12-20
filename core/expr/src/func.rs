@@ -375,10 +375,117 @@ func_table! {
   ExtFunc => "__ext_func", [], SqlType::AnyElement, true;
 }
 
+/// Purity and error-freedom class of a scalar function.
+///
+/// The optimizer queries this single capability table instead of maintaining
+/// ad-hoc function whitelists across rewrite passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuncPurity {
+  /// Deterministic, side-effect-free, and non-throwing for well-typed inputs.
+  PureTotal,
+  /// Deterministic and side-effect-free, but may raise on some input values.
+  PureFallible,
+  /// Depends on session or transaction state (clock, time zone, user context).
+  Stable,
+  /// May mutate state or return a different value on every call.
+  Volatile,
+  /// Requires engine session/catalog context or an opaque user routine body.
+  System,
+}
+
 impl FuncId {
   /// Whether evaluation requires the engine session and virtual catalog context.
   pub const fn is_sys_func(self) -> bool {
     matches!(self, Self::ExtFunc)
+  }
+
+  /// Purity and error-freedom class of this function.
+  pub const fn purity(self) -> FuncPurity {
+    if self.is_sys_func() || matches!(self, Self::SqlUdf(_)) {
+      return FuncPurity::System;
+    }
+    if self.is_volatile() {
+      return FuncPurity::Volatile;
+    }
+    match self {
+      Self::Now
+      | Self::TransactionTimestamp
+      | Self::StatementTimestamp
+      | Self::CurrentTimestamp
+      | Self::CurrentDate
+      | Self::CurrentTime
+      | Self::LocalTime
+      | Self::LocalTimestamp
+      | Self::DateTrunc
+      | Self::DateTruncTz
+      | Self::DatePart
+      | Self::Extract
+      | Self::Age
+      | Self::DateBin
+      | Self::ToChar
+      | Self::DateFormat
+      | Self::ToTimestamp
+      | Self::OracleToChar
+      | Self::OracleToDate
+      | Self::OracleToTimestamp
+      | Self::User
+      | Self::Uid
+      | Self::SysContext
+      | Self::Contains => FuncPurity::Stable,
+      Self::Lower
+      | Self::Upper
+      | Self::Casefold
+      | Self::Length
+      | Self::CharLength
+      | Self::CharacterLength
+      | Self::OctetLength
+      | Self::BitLength
+      | Self::Substr
+      | Self::Substring
+      | Self::Position
+      | Self::Strpos
+      | Self::Reverse
+      | Self::Left
+      | Self::Right
+      | Self::Btrim
+      | Self::Trim
+      | Self::Ltrim
+      | Self::Rtrim
+      | Self::StartsWith
+      | Self::Ascii
+      | Self::Ceil
+      | Self::Ceiling
+      | Self::Floor
+      | Self::Sign
+      | Self::Greatest
+      | Self::Least
+      | Self::Coalesce
+      | Self::VecL2Norm
+      | Self::VecDims
+      | Self::Cardinality
+      | Self::ArrayLength
+      | Self::JsonbTypeof
+      | Self::JsonbArrayLength
+      | Self::JsonbContains
+      | Self::JsonbExists
+      | Self::JsonbExistsAny
+      | Self::JsonbExistsAll
+      | Self::JsonValid
+      | Self::JsonType
+      | Self::Crc32
+      | Self::ToHex
+      | Self::Md5
+      | Self::Sha224
+      | Self::Sha256
+      | Self::Sha384
+      | Self::Sha512 => FuncPurity::PureTotal,
+      _ => FuncPurity::PureFallible,
+    }
+  }
+
+  /// Whether the function is deterministic, side-effect-free, and non-throwing.
+  pub const fn is_pure_total(self) -> bool {
+    matches!(self.purity(), FuncPurity::PureTotal)
   }
 
   /// Whether the id is an internal pseudo-function that user SQL may not name.

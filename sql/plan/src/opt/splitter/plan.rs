@@ -296,6 +296,9 @@ pub struct SplitterCtx {
   /// Whether the base table scan's projected columns and missing defaults fit
   /// the real TiKV Row v2 and datum wire contract.
   pub table_scan_pushdown_ok: bool,
+  /// Estimated scan row cardinality used to weigh static `IN` range pruning
+  /// against a runtime Bloom filter hint.
+  pub est_row_cnt: Option<u64>,
 }
 
 impl Default for SplitterCtx {
@@ -315,6 +318,7 @@ impl Default for SplitterCtx {
       sql_mode: SessionMode::default(),
       param_value_li: Vec::new(),
       table_scan_pushdown_ok: true,
+      est_row_cnt: None,
     }
   }
 }

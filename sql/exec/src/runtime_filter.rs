@@ -6,9 +6,9 @@
 //! through to the exact hash bucket. SQL `NULL` never enters an equi-join
 //! filter, and a build side containing `NULL` disables `NOT IN` short-circuiting.
 
-use core::{hash::Hasher, iter::repeat_n, str::from_utf8};
+use core::{hash::Hasher, iter::repeat_n};
 
-use anydb_base::{Datum, JsonbContainer, JsonbKind, JsonbValRef, OwnedDatum, SqlDecimal, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlArrayRef, SqlDecimal, SqlType};
 use ihash::IHasher;
 use smallvec::SmallVec;
 use xor_filter::{Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch};
@@ -44,12 +44,24 @@ pub enum NumericHash {
 ///
 /// Encoding streams directly into an hasher for [`canonical_hash`], so a key
 /// never needs an intermediate `Vec<u8>`.
-trait ByteSink {
+pub(crate) trait ByteSink {
   fn push_byte(&mut self, value: u8);
   fn push_slice(&mut self, value: &[u8]);
 }
 
 impl ByteSink for Vec<u8> {
+  #[inline]
+  fn push_byte(&mut self, value: u8) {
+    self.push(value);
+  }
+
+  #[inline]
+  fn push_slice(&mut self, value: &[u8]) {
+    self.extend_from_slice(value);
+  }
+}
+
+impl ByteSink for SmallVec<[u8; 32]> {
   #[inline]
   fn push_byte(&mut self, value: u8) {
     self.push(value);
@@ -189,10 +201,12 @@ pub(crate) fn canonical_encode_into_exact(
 /// into one key. `None` means SQL `NULL`, whose payload stays empty; the
 /// caller records nulls with its own marker byte.
 pub(crate) fn exact_encode_datum_into(key: Datum<'_>, out: &mut SmallVec<[u8; 64]>) -> Option<()> {
-  if encode_exact_payload(key, out).is_some() {
-    return Some(());
-  }
-  encode_into_datum(key, SqlType::Unknown, NumericHash::Unified, out)
+  exact_encode_datum_to(key, out)
+}
+
+/// Streams the exact dedup-key payload directly into any [`ByteSink`].
+pub(crate) fn exact_encode_datum_to(key: Datum<'_>, out: &mut impl ByteSink) -> Option<()> {
+  encode_into_datum(key, SqlType::Unknown, NumericHash::ExactInt, out)
 }
 
 /// Exact payload of one integer or decimal key.
@@ -278,14 +292,14 @@ fn encode_into_datum(
       out.push_slice(&offset.to_be_bytes());
     }
     Datum::Interval(value) => {
-      out.push_slice(&value.month.to_be_bytes());
-      out.push_slice(&value.day.to_be_bytes());
-      out.push_slice(&value.micro.to_be_bytes());
+      out.push_slice(&value.cmp_micro().to_be_bytes());
     }
     Datum::Vector(value) => {
       for element in value {
         let bits = if *element == 0.0 {
           0.0_f32.to_bits()
+        } else if element.is_nan() {
+          f32::NAN.to_bits()
         } else {
           element.to_bits()
         };
@@ -295,7 +309,12 @@ fn encode_into_datum(
     // `oid` compares numerically with every integer width, so it must share the
     // numeric hash domain instead of its own byte layout.
     Datum::Oid(value) => encode_number(out, f64::from(value)),
-    Datum::Jsonb(doc) => encode_canonical_jsonb_ref(doc.container(), out),
+    Datum::Jsonb(doc) => {
+      out.push_byte(0x16);
+      let mut tmp = Vec::with_capacity(doc.as_bytes().len());
+      doc.write_canonical_key(&mut tmp);
+      out.push_slice(&tmp);
+    }
     Datum::Inet(value) => out.push_slice(value.to_string().as_bytes()),
     Datum::Numeric(value) => match value {
       SqlDecimal::NaN => encode_number(out, f64::NAN),
@@ -312,7 +331,7 @@ fn encode_into_datum(
         }
       }
     },
-    Datum::Array(value) => out.push_slice(value.as_bytes()),
+    Datum::Array(value) => encode_array_canonical(value, mode, out),
   }
   Some(())
 }
@@ -336,77 +355,53 @@ pub fn canonical_hash_datum_exact(key: Datum<'_>, ty: SqlType) -> Option<u64> {
   Some(sink.0.finish())
 }
 
-fn encode_canonical_jsonb_ref(doc: JsonbContainer<'_>, out: &mut impl ByteSink) {
-  match doc.kind() {
-    JsonbKind::Array => {
-      let cnt = doc.array_len().unwrap_or(0);
-      out.push_byte(0x05);
-      out.push_slice(&(cnt as u32).to_be_bytes());
-      for idx in 0..cnt {
-        if let Some(elem) = doc.get_index(idx as i64) {
-          encode_canonical_jsonb_val(elem, out);
-        }
-      }
-    }
-    JsonbKind::Object => {
-      let cnt = doc.object_len().unwrap_or(0);
-      out.push_byte(0x06);
-      out.push_slice(&(cnt as u32).to_be_bytes());
-      for idx in 0..cnt {
-        if let Some((key, val)) = doc.object_pair(idx) {
-          out.push_slice(&(key.len() as u32).to_be_bytes());
-          out.push_slice(key.as_bytes());
-          encode_canonical_jsonb_val(val, out);
-        }
-      }
-    }
-    _ => {
-      if let Some(val) = doc.navigate_path(&[]) {
-        encode_canonical_jsonb_val(val, out);
-      }
-    }
+/// Encodes an array canonically so equality matches [`SqlArrayRef::cmp`].
+///
+/// Each non-null element goes through [`encode_into_datum`] under `mode`,
+/// normalizing signed zeros and `NaN`, interval durations and nested JSONB
+/// numbers while keeping exact integer and decimal precision in `ExactInt`
+/// mode.
+fn encode_array_canonical(array: SqlArrayRef<'_>, mode: NumericHash, out: &mut impl ByteSink) {
+  out.push_byte(0x17);
+  out.push_slice(&array.elem_type().type_id().to_be_bytes());
+  let len = array.len();
+  out.push_slice(&(len as u32).to_be_bytes());
+  let ndim = array.ndim();
+  out.push_slice(&(ndim as u32).to_be_bytes());
+  for dim_idx in 0..ndim {
+    out.push_slice(&array.dim_len(dim_idx).unwrap_or(0).to_be_bytes());
+    out.push_slice(&array.lbound(dim_idx).unwrap_or(1).to_be_bytes());
   }
-}
-
-fn encode_canonical_jsonb_val(val: JsonbValRef<'_>, out: &mut impl ByteSink) {
-  if let Some(sub) = val.as_container() {
-    encode_canonical_jsonb_ref(sub, out);
-    return;
-  }
-  match val.kind() {
-    JsonbKind::Null => out.push_byte(0x00),
-    JsonbKind::Bool => {
-      out.push_byte(if val.as_bool() == Some(true) {
-        0x02
-      } else {
-        0x01
-      });
+  let mut elem_buf: SmallVec<[u8; 64]> = SmallVec::new();
+  for idx in 0..len {
+    if array.is_null(idx) {
+      out.push_byte(0x00);
+      continue;
     }
-    JsonbKind::String => {
-      out.push_byte(0x04);
-      let text = val.as_str().unwrap_or("");
-      out.push_slice(&(text.len() as u32).to_be_bytes());
-      out.push_slice(text.as_bytes());
-    }
-    JsonbKind::Number => {
-      out.push_byte(0x03);
-      if let Some(i) = val.as_i64() {
-        let dec = SqlDecimal::from(i).to_big_decimal();
-        if let Some(d) = dec {
-          out.push_slice(d.normalized().to_string().as_bytes());
-        }
-      } else {
-        let mut tmp = Vec::new();
-        val.write_json(&mut tmp);
-        if let Ok(text) = from_utf8(&tmp)
-          && let Ok(num) = text.parse::<SqlDecimal>()
-          && let Some(d) = num.to_big_decimal()
-        {
-          out.push_slice(d.normalized().to_string().as_bytes());
-        }
+    elem_buf.clear();
+    if let Some(elem) = array.get_datum(idx) {
+      if encode_into_datum(elem, SqlType::Unknown, mode, &mut elem_buf).is_none() {
+        out.push_byte(0x00);
+        continue;
       }
+      out.push_byte(0x01);
+      out.push_slice(&(elem_buf.len() as u32).to_be_bytes());
+      out.push_slice(&elem_buf);
+    } else if let Some(elem) = array.get_owned(idx) {
+      if encode_into_datum(elem.as_datum(), SqlType::Unknown, mode, &mut elem_buf).is_none() {
+        out.push_byte(0x00);
+        continue;
+      }
+      out.push_byte(0x01);
+      out.push_slice(&(elem_buf.len() as u32).to_be_bytes());
+      out.push_slice(&elem_buf);
+    } else if let Some(raw) = array.raw_elem_slice(idx) {
+      out.push_byte(0x02);
+      out.push_slice(&(raw.len() as u32).to_be_bytes());
+      out.push_slice(raw);
+    } else {
+      out.push_byte(0x00);
     }
-    JsonbKind::Array | JsonbKind::Object => {}
   }
 }
 

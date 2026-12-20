@@ -34,7 +34,7 @@ use crate::{
 pub const SCOPE_COL_ID: ColId = ColId(0);
 
 /// An `IN` list at or above this many `OR` leaves becomes a runtime Bloom hint.
-const OR_CHAIN_LIMIT: usize = 128;
+pub(crate) const OR_CHAIN_LIMIT: usize = 128;
 /// Width of one tagged fixed-width key column: one tag byte plus `u64`.
 const FIXED_KEY_LEN: usize = 1 + mem::size_of::<u64>();
 

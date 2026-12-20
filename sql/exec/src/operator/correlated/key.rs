@@ -1,5 +1,6 @@
 use anydb_expr::FuncId;
 
+use crate::eq_key::append_eq_key_datum;
 use super::*;
 use super::plan::{OuterKeyExpr, ScalarAggKey};
 
@@ -33,7 +34,7 @@ pub(super) async fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi, B: K
     if value.is_null() {
       return Ok(false);
     }
-    append_canonical_key(&value, out);
+    append_canonical_key(&value, out)?;
   }
   Ok(true)
 }
@@ -48,18 +49,18 @@ pub(super) async fn encode_outer_key_into<D: SqlDialect, P: SysViewHostSpi, B: K
   for key in key_li {
     match key {
       OuterKeyExpr::Col(idx) => {
-        let value = row.get(*idx).unwrap_or(&OwnedDatum::Null);
+        let value = row.get(*idx).ok_or(Error::RowWidth)?;
         if value.is_null() {
           return Ok(false);
         }
-        append_canonical_key(value, out);
+        append_canonical_key(value, out)?;
       }
       OuterKeyExpr::Expr(expr) => {
         let value = eval_row_async(ctx, |ctx| expr.eval_in(row, ctx)).await?;
         if value.is_null() {
           return Ok(false);
         }
-        append_canonical_key(&value, out);
+        append_canonical_key(&value, out)?;
       }
     }
   }
@@ -226,24 +227,16 @@ pub(super) fn predicate_has_outer(pred: &Predicate) -> bool {
 }
 
 /// Appends one length-prefixed canonical key segment straight into the
-/// reusable key buffer, avoiding the intermediate scratch buffer.
+/// reusable key buffer through the shared segment writer.
 #[inline]
-fn append_scalar_key_datum(value: Datum<'_>, out: &mut ScalarAggKey) {
-  let len_pos = out.len();
-  out.extend_from_slice(&0_u32.to_le_bytes());
-  let payload_start = out.len();
-  if exact_encode_datum_into(value, out).is_none() {
-    out.truncate(payload_start);
-  }
-  let raw_len = (out.len() - payload_start) as u32;
-  out[len_pos..payload_start].copy_from_slice(&raw_len.to_le_bytes());
-  out.push(u8::from(value.is_null()));
+fn append_scalar_key_datum(value: Datum<'_>, out: &mut ScalarAggKey) -> Result<()> {
+  append_eq_key_datum(value, out)
 }
 
 /// Appends one owning key segment.
 #[inline]
-pub(super) fn append_scalar_key(value: &OwnedDatum, out: &mut ScalarAggKey) {
-  append_scalar_key_datum(value.as_datum(), out);
+pub(super) fn append_scalar_key(value: &OwnedDatum, out: &mut ScalarAggKey) -> Result<()> {
+  append_scalar_key_datum(value.as_datum(), out)
 }
 
 /// Encodes one inner correlation key directly from borrowed column lanes.
@@ -265,7 +258,7 @@ pub(super) fn encode_inner_key_col_li(
     if value.is_null() {
       return Ok(false);
     }
-    append_scalar_key_datum(value, out);
+    append_scalar_key_datum(value, out)?;
   }
   Ok(true)
 }
@@ -286,7 +279,7 @@ pub(super) fn encode_inner_key_slot_li(
     if value.is_null() {
       return Ok(false);
     }
-    append_scalar_key_datum(value, out);
+    append_scalar_key_datum(value, out)?;
   }
   Ok(true)
 }
@@ -455,7 +448,7 @@ pub(super) fn encode_inner_key_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClien
     if value.is_null() {
       return Ok(false);
     }
-    append_scalar_key(&value, out);
+    append_scalar_key(&value, out)?;
   }
   Ok(true)
 }
@@ -473,7 +466,7 @@ pub(super) async fn encode_inner_key_into_agg<D: SqlDialect, P: SysViewHostSpi, 
     if value.is_null() {
       return Ok(false);
     }
-    append_scalar_key(&value, out);
+    append_scalar_key(&value, out)?;
   }
   Ok(true)
 }
@@ -497,7 +490,9 @@ pub(super) fn encode_outer_col_key_into(
     if value.is_null() {
       return false;
     }
-    append_scalar_key(value, out);
+    if append_scalar_key(value, out).is_err() {
+      return false;
+    }
   }
   true
 }

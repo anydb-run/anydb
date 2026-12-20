@@ -31,7 +31,6 @@ use crate::{
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
   operator::{ExecutorMeta, PhysExec, encode_row_key_into_small, next_boxed},
-  runtime_filter::exact_encode_datum_into,
   spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
 

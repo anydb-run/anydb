@@ -69,14 +69,11 @@ impl TiKvClient {
   /// A range that hits a region or lock error is retried by the ordinary scan
   /// path from its own cursor, so completed ranges keep their results.
   pub(in super::super) async fn scan_multi(&self, req_li: Vec<ScanReq>) -> KvResult<Vec<PairLi>> {
-    if req_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    if req_li.len() == 1 {
-      let req = req_li.into_iter().next().expect("single scan request");
-      return Ok(vec![self.scan_mode::<PairProj>(&req, req.mode).await?]);
-    }
-    let base = &req_li[0];
+    let base = match req_li.as_slice() {
+      [] => return Ok(Vec::new()),
+      [req] => return Ok(vec![self.scan_mode::<PairProj>(req, req.mode).await?]),
+      [first, ..] => first,
+    };
     let mixed = req_li.iter().any(|req| {
       req.ts != base.ts
         || req.mode != base.mode

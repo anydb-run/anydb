@@ -136,6 +136,8 @@ fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(())
 }
 
+use crate::eq_key::encode_eq_key_col_li;
+
 /// Encodes the group-table key straight from borrowed column lanes.
 ///
 /// A single integer or text key is written directly into the shared key buffer,
@@ -145,16 +147,16 @@ fn encode_group_key_into_small(
   col_li: &[Datum<'_>],
   key_col_li: &[usize],
   out: &mut SmallVec<[u8; 32]>,
-  raw: &mut SmallVec<[u8; 64]>,
+  _raw: &mut SmallVec<[u8; 64]>,
 ) -> Result<()> {
-  out.clear();
   if let [col] = key_col_li {
     let value = col_li.get(*col).copied().ok_or(Error::RowWidth)?;
+    out.clear();
     if encode_single_key(value, out) {
       return Ok(());
     }
   }
-  encode_canonical_key_into(col_li, key_col_li, out, raw)
+  encode_eq_key_col_li(col_li, key_col_li, out)
 }
 
 /// Encodes the spill-partition key, which must match the row-key form.
@@ -162,34 +164,9 @@ fn encode_col_key_into_small(
   col_li: &[Datum<'_>],
   key_col_li: &[usize],
   out: &mut SmallVec<[u8; 32]>,
-  raw: &mut SmallVec<[u8; 64]>,
+  _raw: &mut SmallVec<[u8; 64]>,
 ) -> Result<()> {
-  out.clear();
-  encode_canonical_key_into(col_li, key_col_li, out, raw)
-}
-
-/// Appends every length-prefixed canonical key segment.
-///
-/// Each segment encodes through the exact dedup payload, so integer and
-/// decimal group keys keep full precision across the `f64` mantissa grid.
-fn encode_canonical_key_into(
-  col_li: &[Datum<'_>],
-  key_col_li: &[usize],
-  out: &mut SmallVec<[u8; 32]>,
-  raw: &mut SmallVec<[u8; 64]>,
-) -> Result<()> {
-  for col in key_col_li {
-    let value = col_li.get(*col).copied().ok_or(Error::RowWidth)?;
-    raw.clear();
-    if exact_encode_datum_into(value, raw).is_none() {
-      // SQL `NULL` contributes no payload; the trailing flag records it.
-      raw.clear();
-    }
-    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    out.extend_from_slice(raw);
-    out.push(u8::from(value.is_null()));
-  }
-  Ok(())
+  encode_eq_key_col_li(col_li, key_col_li, out)
 }
 
 /// Writes one single-column group key, returning `false` for unsupported types.

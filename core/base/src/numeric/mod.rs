@@ -13,7 +13,8 @@ use core::{cmp::Ordering, fmt};
 use arith::{special_add, special_mul, special_sub};
 use bigdecimal::{
   BigDecimal, RoundingMode, Signed, ToPrimitive, Zero,
-  num_bigint::{BigInt, Sign},
+  num_bigint::{BigInt, BigUint, Sign},
+  num_traits::Euclid,
 };
 pub use small::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal};
 use small::{
@@ -70,8 +71,8 @@ fn decimal_to_f64(unscaled: &BigInt, scale: i64) -> f64 {
     return 0.0;
   }
   let sign_bits = if sign == Sign::Minus { 1u64 << 63 } else { 0 };
-  let mut numer = unscaled.abs();
-  let mut denom = BigInt::from(1u8);
+  let mut numer = unscaled.magnitude().clone();
+  let mut denom = BigUint::from(1u8);
   if scale > 0 {
     let Ok(exp) = u32::try_from(scale) else {
       return f64::from_bits(sign_bits);
@@ -117,16 +118,16 @@ fn decimal_to_f64(unscaled: &BigInt, scale: i64) -> f64 {
   f64::from_bits(sign_bits | bits)
 }
 
-fn ten_pow(exp: u32) -> BigInt {
+fn ten_pow(exp: u32) -> BigUint {
   if let Ok(idx) = usize::try_from(exp)
     && let Some(&value) = POW10.get(idx)
   {
-    return BigInt::from(value);
+    return BigUint::from(value.unsigned_abs());
   }
-  BigInt::from(10u8).pow(exp)
+  BigUint::from(10u8).pow(exp)
 }
 
-fn floor_log2_ratio(numer: &BigInt, denom: &BigInt) -> i64 {
+fn floor_log2_ratio(numer: &BigUint, denom: &BigUint) -> i64 {
   let mut exp = numer.bits() as i64 - denom.bits() as i64;
   let ge = if exp >= 0 {
     numer >= &(denom << (exp as usize))
@@ -139,10 +140,13 @@ fn floor_log2_ratio(numer: &BigInt, denom: &BigInt) -> i64 {
   exp
 }
 
-fn round_div_even(numer: &BigInt, denom: &BigInt) -> u64 {
-  let quotient = numer / denom;
-  let remainder = numer % denom;
-  let mut rounded = quotient.to_u64().expect("scaled f64 mantissa fits in u64");
+/// Rounds `numer / denom` to the nearest integer, ties to even.
+///
+/// Callers bound the shift so `0 <= floor(numer / denom) < 2^53`; the quotient
+/// fits in its lowest 64-bit digit (`0` when the digit iterator is empty).
+fn round_div_even(numer: &BigUint, denom: &BigUint) -> u64 {
+  let (quotient, remainder) = numer.div_rem_euclid(denom);
+  let mut rounded = quotient.iter_u64_digits().next().unwrap_or(0);
   let twice = remainder << 1u8;
   match twice.cmp(denom) {
     Ordering::Greater => rounded += 1,

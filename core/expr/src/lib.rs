@@ -30,10 +30,11 @@ pub use eval::{
   EvalCtx, EvalPolicy, RegexStore, UdfHook, cast_datum, cast_datum_mod, eval_row, row_cmp_equal,
   row_cmp_step,
 };
-pub use func::{FuncId, FuncSig, RoutineId, SQL_UDF_TAG};
+pub use func::{FuncId, FuncPurity, FuncSig, RoutineId, SQL_UDF_TAG};
 pub use ir::{BinaryOp, ExprId, ExprIr, ExprNode, UnaryOp};
 pub use pushdown::{
   CollationHint, ColumnHint, CompareClass, ParamValue, PushdownGuard, SchemaHint,
-  TiKvPushdownPolicy, class_compatible, comparison_class, is_tikv_pushable, scalar_supported,
+  TiKvPushdownPolicy, class_compatible, comparison_class, date_trunc_ts_unit_micro,
+  extract_ts_unit_spec, is_tikv_pushable, scalar_supported,
 };
 pub use text::datum_to_text;

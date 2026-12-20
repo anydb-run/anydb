@@ -13,7 +13,7 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   Result,
-  ir::{ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
+  ir::{BoundValue, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
   opt::{
     keyrange::{is_lossless_widening_cast, is_text_cast_type},
     splitter::conjunct_li,
@@ -142,14 +142,14 @@ fn factor_or_tree(plan: &mut PlanIr, root: ExprId) -> Result<(ExprId, bool)> {
       if !is_factor_candidate(&plan_ref, candidate)
         || common
           .iter()
-          .any(|&existing| expr_equal(&plan_ref, existing, candidate, 0))
+          .any(|&existing| expr_equal(&plan_ref, existing, candidate))
       {
         continue;
       }
       if conj_li[1..].iter().all(|branch| {
         branch
           .iter()
-          .any(|&term| expr_equal(&plan_ref, candidate, term, 0))
+          .any(|&term| expr_equal(&plan_ref, candidate, term))
       }) {
         common.push(candidate);
       }
@@ -166,7 +166,7 @@ fn factor_or_tree(plan: &mut PlanIr, root: ExprId) -> Result<(ExprId, bool)> {
           .filter(|&term| {
             !common
               .iter()
-              .any(|&shared| expr_equal(&plan_ref, shared, term, 0))
+              .any(|&shared| expr_equal(&plan_ref, shared, term))
           })
           .collect()
       })
@@ -332,14 +332,42 @@ fn or_li(plan: &mut PlanIr, li: &[ExprId]) -> Result<Option<ExprId>> {
   Ok(Some(acc))
 }
 
+fn canonical_conj_li(plan: &PlanRef<'_>, term_li: &[ExprId]) -> Option<Vec<Vec<u8>>> {
+  let mut key_li = Vec::with_capacity(term_li.len());
+  for &term in term_li {
+    key_li.push(canonical_key(plan, term)?);
+  }
+  key_li.sort_unstable();
+  key_li.dedup();
+  Some(key_li)
+}
+
 fn conj_li_equiv(plan: &PlanRef<'_>, left_li: &[ExprId], right_li: &[ExprId]) -> bool {
-  left_li.len() == right_li.len()
-    && left_li
-      .iter()
-      .all(|&l| right_li.iter().any(|&r| expr_equal(plan, l, r, 0)))
-    && right_li
-      .iter()
-      .all(|&r| left_li.iter().any(|&l| expr_equal(plan, l, r, 0)))
+  if left_li == right_li {
+    return true;
+  }
+  matches!(
+    (canonical_conj_li(plan, left_li), canonical_conj_li(plan, right_li)),
+    (Some(left), Some(right)) if left == right
+  )
+}
+
+fn canonical_or_li(plan: &PlanRef<'_>, branch_li: &[Vec<ExprId>]) -> Option<Vec<Vec<Vec<u8>>>> {
+  let mut key_li = Vec::with_capacity(branch_li.len());
+  for branch in branch_li {
+    if let [single] = branch.as_slice()
+      && matches!(plan.expr.node(*single), Some(ExprNode::Or(..)))
+    {
+      for sub in flatten_or(plan, *single) {
+        key_li.push(canonical_conj_li(plan, &conjunct_li(plan, sub))?);
+      }
+    } else {
+      key_li.push(canonical_conj_li(plan, branch)?);
+    }
+  }
+  key_li.sort_unstable();
+  key_li.dedup();
+  Some(key_li)
 }
 
 fn or_matches_branch_li(plan: &PlanRef<'_>, existing: ExprId, branch_li: &[Vec<ExprId>]) -> bool {
@@ -347,23 +375,17 @@ fn or_matches_branch_li(plan: &PlanRef<'_>, existing: ExprId, branch_li: &[Vec<E
     .into_iter()
     .map(|branch| conjunct_li(plan, branch))
     .collect();
-  existing_branch_li.len() == branch_li.len()
-    && existing_branch_li
-      .iter()
-      .all(|l| branch_li.iter().any(|r| conj_li_equiv(plan, l, r)))
-    && branch_li
-      .iter()
-      .all(|r| existing_branch_li.iter().any(|l| conj_li_equiv(plan, l, r)))
+  matches!(
+    (canonical_or_li(plan, &existing_branch_li), canonical_or_li(plan, branch_li)),
+    (Some(left), Some(right)) if left == right
+  )
 }
 
 fn is_extractable_term(plan: &PlanRef<'_>, id: ExprId) -> bool {
-  if !is_factor_candidate(plan, id) {
-    return false;
-  }
-  is_point_or_null_expr(plan, id, 0)
+  is_factor_candidate(plan, id) && is_cmp_or_range_expr(plan, id, 0)
 }
 
-fn is_point_or_null_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
+fn is_cmp_or_range_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
   if depth >= MAX_EXPR_DEPTH {
     return false;
   }
@@ -371,16 +393,17 @@ fn is_point_or_null_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
     return false;
   };
   match node {
-    ExprNode::Binary {
-      op: BinaryOp::Eq, ..
-    }
-    | ExprNode::Unary {
+    ExprNode::Binary { op, .. } => matches!(
+      op,
+      BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    ),
+    ExprNode::Unary {
       op: UnaryOp::IsNull | UnaryOp::IsNotNull,
       ..
     } => true,
     ExprNode::Or(left, right) | ExprNode::And(left, right) => {
-      is_point_or_null_expr(plan, *left, depth + 1)
-        && is_point_or_null_expr(plan, *right, depth + 1)
+      is_cmp_or_range_expr(plan, *left, depth + 1)
+        && is_cmp_or_range_expr(plan, *right, depth + 1)
     }
     _ => false,
   }
@@ -615,7 +638,7 @@ fn is_safe_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
       is_safe_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod) && child_safe(*arg)
     }
     ExprNode::FuncCall { id, arg_li } => {
-      is_safe_func(*id)
+      id.is_pure_total()
         && plan
           .expr
           .arg_slice(arg_li.clone())
@@ -628,126 +651,109 @@ fn is_safe_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
   }
 }
 
-/// Explicit whitelist of deterministic, non-throwing, side-effect-free scalar
-/// functions whose arguments are already safe to factor.
-///
-/// Volatile functions (`random`, `sleep`, `notify`, clock, uuid generators),
-/// error-prone regexp/conversion functions, system functions and set-returning
-/// expressions stay rejected so their evaluation positions never move.
-const fn is_safe_func(id: FuncId) -> bool {
-  matches!(
-    id,
-    FuncId::Rtrim | FuncId::Ltrim | FuncId::Btrim | FuncId::Trim
-  )
-}
-
-/// Structural equality over plan expressions. Column slots are compared by
-/// position and parameter slots by identity; bound literal slots are compared
-/// by value because the binder allocates a fresh slot per occurrence.
-fn expr_equal(plan: &PlanRef<'_>, left: ExprId, right: ExprId, depth: u32) -> bool {
+/// Structural equality over plan expressions via canonical keys.
+fn expr_equal(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
   if left == right {
     return true;
   }
+  matches!(
+    (canonical_key(plan, left), canonical_key(plan, right)),
+    (Some(l), Some(r)) if l == r
+  )
+}
+
+fn canonical_key(plan: &PlanRef<'_>, id: ExprId) -> Option<Vec<u8>> {
+  let mut buf = Vec::with_capacity(32);
+  encode_expr_key(plan, id, 0, &mut buf).then_some(buf)
+}
+
+fn push_tag(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+  buf.push(tag);
+  buf.extend_from_slice(bytes);
+}
+
+fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+  buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+  buf.extend_from_slice(bytes);
+}
+
+fn encode_bound_key(value: &BoundValue, buf: &mut Vec<u8>) {
+  match value {
+    BoundValue::Text(s) => { buf.push(0); push_bytes(buf, s.as_bytes()); }
+    BoundValue::Bytea(b) => { buf.push(1); push_bytes(buf, b); }
+    BoundValue::Numeric(s) => { buf.push(2); push_bytes(buf, s.as_bytes()); }
+    BoundValue::Date(d) => push_tag(buf, 3, &d.to_le_bytes()),
+    BoundValue::Timestamp(t) => push_tag(buf, 4, &t.to_le_bytes()),
+    BoundValue::Interval(iv) => {
+      push_tag(buf, 5, &iv.month.to_le_bytes());
+      buf.extend_from_slice(&iv.day.to_le_bytes());
+      buf.extend_from_slice(&iv.micro.to_le_bytes());
+    }
+  }
+}
+
+fn encode_arg_key(plan: &PlanRef<'_>, range: &Range<u32>, depth: u32, buf: &mut Vec<u8>) -> bool {
+  let Some(arg_li) = plan.expr.arg_slice(range.clone()) else {
+    push_tag(buf, 0, &range.start.to_le_bytes());
+    buf.extend_from_slice(&range.end.to_le_bytes());
+    return true;
+  };
+  push_tag(buf, 1, &(arg_li.len() as u32).to_le_bytes());
+  arg_li.iter().all(|&arg| encode_expr_key(plan, arg, depth, buf))
+}
+
+fn encode_expr_key(plan: &PlanRef<'_>, id: ExprId, depth: u32, buf: &mut Vec<u8>) -> bool {
   if depth >= MAX_EXPR_DEPTH {
     return false;
   }
-  let (Some(ln), Some(rn)) = (plan.expr.node(left), plan.expr.node(right)) else {
+  let Some(node) = plan.expr.node(id) else {
     return false;
   };
-  match (ln, rn) {
-    (ExprNode::Unary { op: lo, arg: la }, ExprNode::Unary { op: ro, arg: ra }) => {
-      lo == ro && expr_equal(plan, *la, *ra, depth + 1)
+  let next = depth + 1;
+  match node {
+    ExprNode::Null => buf.push(0),
+    ExprNode::Bool(v) => buf.extend_from_slice(&[1, u8::from(*v)]),
+    ExprNode::Int1(v) => buf.extend_from_slice(&[2, *v as u8]),
+    ExprNode::Uint1(v) => buf.extend_from_slice(&[3, *v]),
+    ExprNode::Int2(v) => push_tag(buf, 4, &v.to_le_bytes()),
+    ExprNode::Uint2(v) => push_tag(buf, 5, &v.to_le_bytes()),
+    ExprNode::Int4(v) => push_tag(buf, 6, &v.to_le_bytes()),
+    ExprNode::Uint4(v) => push_tag(buf, 7, &v.to_le_bytes()),
+    ExprNode::Int8(v) => push_tag(buf, 8, &v.to_le_bytes()),
+    ExprNode::Uint8(v) => push_tag(buf, 9, &v.to_le_bytes()),
+    ExprNode::Int128(v) => push_tag(buf, 10, &v.get().to_le_bytes()),
+    ExprNode::Uint128(v) => push_tag(buf, 11, &v.get().to_le_bytes()),
+    ExprNode::Float4(v) if v.is_nan() => { buf.extend_from_slice(&[12, 1]); buf.extend_from_slice(&id.0.to_le_bytes()); }
+    ExprNode::Float4(v) => { buf.extend_from_slice(&[12, 0]); buf.extend_from_slice(&(if *v == 0.0 { 0.0_f32 } else { *v }).to_bits().to_le_bytes()); }
+    ExprNode::Float8(v) if v.is_nan() => { buf.extend_from_slice(&[13, 1]); buf.extend_from_slice(&id.0.to_le_bytes()); }
+    ExprNode::Float8(v) => { buf.extend_from_slice(&[13, 0]); buf.extend_from_slice(&(if *v == 0.0 { 0.0_f64 } else { *v }).to_bits().to_le_bytes()); }
+    ExprNode::Text(s) => { buf.push(14); push_bytes(buf, s.as_bytes()); }
+    ExprNode::Bytea(b) => { buf.push(15); push_bytes(buf, b); }
+    ExprNode::Uuid(u) => push_tag(buf, 16, u),
+    ExprNode::Column(c) => push_tag(buf, 17, &c.to_le_bytes()),
+    ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize) {
+      Some(Slot::Literal(lit)) => { buf.extend_from_slice(&[18, 1]); encode_bound_key(lit, buf); }
+      _ => { buf.extend_from_slice(&[18, 0]); buf.extend_from_slice(&slot.to_le_bytes()); }
+    },
+    ExprNode::Unary { op, arg } => { buf.extend_from_slice(&[19, *op as u8]); return encode_expr_key(plan, *arg, next, buf); }
+    ExprNode::Binary { op, left, right } => { buf.extend_from_slice(&[20, *op as u8]); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
+    ExprNode::And(left, right) => { buf.push(21); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
+    ExprNode::Or(left, right) => { buf.push(22); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
+    ExprNode::Not(arg) => { buf.push(23); return encode_expr_key(plan, *arg, next, buf); }
+    ExprNode::IsDistinct { left, right, negated } => { buf.extend_from_slice(&[24, u8::from(*negated)]); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
+    ExprNode::Case { when_li, default } => { buf.push(25); return encode_expr_key(plan, *default, next, buf) && encode_arg_key(plan, when_li, next, buf); }
+    ExprNode::Coalesce(range) => { buf.push(26); return encode_arg_key(plan, range, next, buf); }
+    ExprNode::NullIf(left, right) => { buf.push(27); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
+    ExprNode::Cast { arg, to, type_mod } => { push_tag(buf, 28, &to.type_id().to_le_bytes()); buf.extend_from_slice(&type_mod.to_le_bytes()); return encode_expr_key(plan, *arg, next, buf); }
+    ExprNode::FuncCall { id: func, arg_li } => {
+      buf.push(29);
+      push_bytes(buf, func.sql_name().as_bytes());
+      if let FuncId::SqlUdf(rid) = func { buf.extend_from_slice(&rid.get().to_le_bytes()); }
+      return encode_arg_key(plan, arg_li, next, buf);
     }
-    (
-      ExprNode::Binary {
-        op: lo,
-        left: ll,
-        right: lr,
-      },
-      ExprNode::Binary {
-        op: ro,
-        left: rl,
-        right: rr,
-      },
-    ) => lo == ro && expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1),
-    (ExprNode::And(ll, lr), ExprNode::And(rl, rr))
-    | (ExprNode::Or(ll, lr), ExprNode::Or(rl, rr)) => {
-      expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1)
-    }
-    (ExprNode::Not(la), ExprNode::Not(ra)) => expr_equal(plan, *la, *ra, depth + 1),
-    (
-      ExprNode::IsDistinct {
-        left: ll,
-        right: lr,
-        negated: ln,
-      },
-      ExprNode::IsDistinct {
-        left: rl,
-        right: rr,
-        negated: rn,
-      },
-    ) => ln == rn && expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1),
-    (
-      ExprNode::Case {
-        when_li: lw,
-        default: ld,
-      },
-      ExprNode::Case {
-        when_li: rw,
-        default: rd,
-      },
-    ) => arg_equal(plan, lw, rw, depth + 1) && expr_equal(plan, *ld, *rd, depth + 1),
-    (ExprNode::Coalesce(lr), ExprNode::Coalesce(rr)) => arg_equal(plan, lr, rr, depth + 1),
-    (ExprNode::NullIf(ll, lr), ExprNode::NullIf(rl, rr)) => {
-      expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1)
-    }
-    (
-      ExprNode::Cast {
-        arg: la,
-        to: lt,
-        type_mod: lm,
-      },
-      ExprNode::Cast {
-        arg: ra,
-        to: rt,
-        type_mod: rm,
-      },
-    ) => lm == rm && lt == rt && expr_equal(plan, *la, *ra, depth + 1),
-    (ExprNode::Param(ls), ExprNode::Param(rs)) => param_equal(plan, *ls, *rs),
-    (ExprNode::FuncCall { id: lf, arg_li: la }, ExprNode::FuncCall { id: rf, arg_li: ra }) => {
-      lf == rf && arg_equal(plan, la, ra, depth + 1)
-    }
-    _ => ln == rn,
+    ExprNode::SqlUdf(rid) => push_tag(buf, 30, &rid.get().to_le_bytes()),
   }
-}
-
-fn arg_equal(plan: &PlanRef<'_>, left: &Range<u32>, right: &Range<u32>, depth: u32) -> bool {
-  let (Some(la), Some(ra)) = (
-    plan.expr.arg_slice(left.clone()),
-    plan.expr.arg_slice(right.clone()),
-  ) else {
-    return left == right;
-  };
-  la.len() == ra.len()
-    && la
-      .iter()
-      .zip(ra)
-      .all(|(&l, &r)| expr_equal(plan, l, r, depth))
-}
-
-/// Compares parameter slots by identity, except bound literals that the binder
-/// allocates afresh for every occurrence and that must match by value.
-fn param_equal(plan: &PlanRef<'_>, left: u32, right: u32) -> bool {
-  if left == right {
-    return true;
-  }
-  matches!(
-    (
-      plan.slot_li.get(left as usize),
-      plan.slot_li.get(right as usize)
-    ),
-    (Some(Slot::Literal(l)), Some(Slot::Literal(r))) if l == r
-  )
+  true
 }
 
 /// Lossless widening casts and deterministic character-family conversions do

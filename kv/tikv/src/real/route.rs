@@ -421,29 +421,27 @@ fn wrong_cmd<T>(_got: &'static str) -> KvResult<T> {
   Err(KvError::RegionError("unexpected batch command response"))
 }
 
+/// Slot state for one future driven by [`JoinAll`].
+enum JoinSlot<F: Future> {
+  Pending(Pin<Box<F>>),
+  Ready(Box<F::Output>),
+}
+
 /// Polls every future on the calling task before yielding.
 ///
 /// Polling all operands inside one task lets the store mux observe every
 /// command of a batch before its flush task sends the frame.
 struct JoinAll<F: Future> {
-  fut_li: Vec<Pin<Box<F>>>,
-  out_li: Vec<Option<Box<F::Output>>>,
-  done_cnt: usize,
+  slot_li: Vec<JoinSlot<F>>,
 }
 
 impl<F: Future> JoinAll<F> {
   fn new(fut_li: impl IntoIterator<Item = F>) -> Self {
-    let mut pinned_li = Vec::new();
-    let mut out_li = Vec::new();
-    for fut in fut_li {
-      pinned_li.push(Box::pin(fut));
-      out_li.push(None);
-    }
-    Self {
-      fut_li: pinned_li,
-      out_li,
-      done_cnt: 0,
-    }
+    let slot_li = fut_li
+      .into_iter()
+      .map(|fut| JoinSlot::Pending(Box::pin(fut)))
+      .collect();
+    Self { slot_li }
   }
 }
 
@@ -452,22 +450,27 @@ impl<F: Future> Future for JoinAll<F> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    for (idx, fut) in this.fut_li.iter_mut().enumerate() {
-      if this.out_li[idx].is_some() {
+    let mut ready = true;
+    for slot in &mut this.slot_li {
+      let JoinSlot::Pending(fut) = slot else {
         continue;
-      }
-      if let Poll::Ready(out) = fut.as_mut().poll(cx) {
-        this.out_li[idx] = Some(Box::new(out));
-        this.done_cnt = this.done_cnt.saturating_add(1);
+      };
+      match fut.as_mut().poll(cx) {
+        Poll::Ready(out) => *slot = JoinSlot::Ready(Box::new(out)),
+        Poll::Pending => ready = false,
       }
     }
-    if this.done_cnt < this.out_li.len() {
+    if !ready {
       return Poll::Pending;
     }
+    // Every slot was observed as `JoinSlot::Ready` above.
     let out_li = this
-      .out_li
+      .slot_li
       .drain(..)
-      .map(|out| *out.expect("join all slot filled"))
+      .filter_map(|slot| match slot {
+        JoinSlot::Ready(out) => Some(*out),
+        JoinSlot::Pending(_) => None,
+      })
       .collect();
     Poll::Ready(out_li)
   }

@@ -735,7 +735,7 @@ pub fn cmp_datum(left: &OwnedDatum, right: &OwnedDatum) -> Ordering {
     (OwnedDatum::Date(a), OwnedDatum::Date(b)) => a.cmp(b),
     (OwnedDatum::Time(a), OwnedDatum::Time(b)) => a.cmp(b),
     (OwnedDatum::TimeTz(a_micro, a_offset), OwnedDatum::TimeTz(b_micro, b_offset)) => {
-      utc_micro(*a_micro, *a_offset).cmp(&utc_micro(*b_micro, *b_offset))
+      anydb_base::timetz_cmp(*a_micro, *a_offset, *b_micro, *b_offset)
     }
     (OwnedDatum::Timestamp(a), OwnedDatum::Timestamp(b)) => a.cmp(b),
     (OwnedDatum::Interval(a), OwnedDatum::Interval(b)) => {
@@ -759,11 +759,6 @@ pub fn cmp_datum(left: &OwnedDatum, right: &OwnedDatum) -> Ordering {
       }
     },
   }
-}
-
-/// `timetz` microseconds normalized to UTC.
-fn utc_micro(micro: i64, offset: i32) -> i64 {
-  micro.saturating_sub(i64::from(offset).saturating_mul(1_000_000))
 }
 
 /// PostgreSQL interval comparison on a 30-day month basis.

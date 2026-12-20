@@ -721,7 +721,9 @@ fn q19_shape_factors_common_predicates_onto_lineitem_leaf() -> TestResult {
   assert!(leaf_slots.contains(&1));
   assert!(leaf_slots.contains(&2));
   assert!(leaf_slots.contains(&3));
-  assert!(!leaf_slots.contains(&4));
+  // r20p6 extracts implied single-relation range disjunctions, so `l_quantity`
+  // (slot 4) reaches the `lineitem` leaf while `part`'s slot 6 stays above.
+  assert!(leaf_slots.contains(&4));
   assert!(!leaf_slots.contains(&6));
   Ok(())
 }

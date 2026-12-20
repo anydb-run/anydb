@@ -70,3 +70,35 @@ fn r9k17b_ordinary_and_special_values_preserved() {
     Some(f64::NEG_INFINITY)
   );
 }
+
+#[test]
+fn r17k15_ties_carry_subnormal_and_recovery_match_parse() {
+  let cases = [
+    // Exact half-to-even ties (even stays, odd rounds up).
+    "9007199254740992.5",
+    "9007199254740993.5",
+    // Carry from 2^53 - 1 to 2^53.
+    "9007199254740991.75",
+    // Subnormal / normal boundary (2^-1022).
+    "2.2250738585072014e-308",
+    "2.225073858507201e-308",
+    // Smallest subnormal and exact half.
+    "4.9406564584124654e-324",
+    "2.4703282292062328e-324",
+    "2.4703282292062327e-324",
+    // Max finite and overflow to infinity.
+    "1.7976931348623157e308",
+    "1.7976931348623158e308",
+    "1.7976931348623159e308",
+    // Underflow to +0.0 and -0.0.
+    "1e-500",
+    "-1e-500",
+  ];
+  for text in cases {
+    assert_matches_parse(text);
+  }
+  // Out-of-range inputs do not affect subsequent conversions.
+  assert_eq!(SqlDecimal::from_str("1e500").unwrap().to_f64_lossy(), Some(f64::INFINITY));
+  assert_eq!(SqlDecimal::from_str("-1e500").unwrap().to_f64_lossy(), Some(f64::NEG_INFINITY));
+  assert_matches_parse("42.125");
+}

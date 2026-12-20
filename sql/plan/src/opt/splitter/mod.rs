@@ -142,7 +142,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     let runtime_filter = if has_above_filter || root.is_barrier {
       None
     } else {
-      self.static_in_hint_of(&cop)
+      self.static_in_hint_of(&cop, range_li.len())
     };
     let primary_col_id_li = self.scan_handle_col_id_li(&cop.scan);
     let mut exec_li = Vec::new();

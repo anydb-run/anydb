@@ -204,53 +204,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     })
   }
 
-  /// Whether `expr` is a strictly guarded `DateTruncTs` or `ExtractTs` call
-  /// lowered by `anydb_copr` to exact TiKV integer arithmetic over plain
-  /// microsecond `timestamp` storage.
-  fn temporal_pushable_expr(&self, expr: ExprId, hint: &SchemaHint<'_>) -> bool {
-    let Some(ExprNode::FuncCall { id, arg_li }) = self.plan.expr.node(expr) else {
-      return false;
-    };
-    if !matches!(
-      id,
-      anydb_expr::FuncId::DateTruncTs | anydb_expr::FuncId::ExtractTs
-    ) {
-      return false;
-    }
-    let Some([unit_id, ts_id]) = self.plan.expr.arg_slice(arg_li.clone()) else {
-      return false;
-    };
-    let unit = match self.plan.expr.node(*unit_id) {
-      Some(ExprNode::Text(text)) => Some(*text),
-      Some(ExprNode::Param(slot)) => match hint.param_value(*slot) {
-        Some(ParamValue::Text(text)) => Some(text),
-        _ => None,
-      },
-      _ => None,
-    };
-    let Some(unit) = unit else {
-      return false;
-    };
-    let singular = unit.strip_suffix('s').unwrap_or(unit);
-    let unit_ok = match id {
-      anydb_expr::FuncId::DateTruncTs => {
-        singular.eq_ignore_ascii_case("microsecond")
-          || singular.eq_ignore_ascii_case("millisecond")
-          || singular.eq_ignore_ascii_case("second")
-          || singular.eq_ignore_ascii_case("minute")
-          || singular.eq_ignore_ascii_case("hour")
-          || singular.eq_ignore_ascii_case("day")
-      }
-      anydb_expr::FuncId::ExtractTs => {
-        singular.eq_ignore_ascii_case("minute") || singular.eq_ignore_ascii_case("hour")
-      }
-      _ => false,
-    };
-    unit_ok
-      && self.plan.expr_ty(*ts_id).sql_type == SqlType::Timestamp
-      && self.pushable_expr(*ts_id, hint, false)
-  }
-
   /// Whether one expression may cross into TiKV under the dialect policy.
   pub(super) fn pushable_expr(&self, expr: ExprId, hint: &SchemaHint<'_>, require_leakproof: bool) -> bool {
     if require_leakproof && !is_leakproof(&self.plan, expr) {
@@ -258,9 +211,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     }
     if !dialect_pushdown_safe::<D>(&self.plan, expr, hint, self.ctx.sql_mode) {
       return false;
-    }
-    if !require_leakproof && self.temporal_pushable_expr(expr, hint) {
-      return true;
     }
     match is_tikv_pushable(&self.plan.expr, expr, hint, dialect_eval_policy::<D>()) {
       TiKvPushdownPolicy::ExactPushable => true,
@@ -439,7 +389,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     (col_hint_li, param_hint_li, param_value_li)
   }
 
-  pub(super) fn static_in_hint_of(&self, cop: &CopTask) -> Option<RuntimeFilterHint> {
+  pub(super) fn static_in_hint_of(
+    &self,
+    cop: &CopTask,
+    range_cnt: usize,
+  ) -> Option<RuntimeFilterHint> {
     if !self.ctx.collation_is_binary {
       return None;
     }
@@ -447,7 +401,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if cop.rls && !cop.rls_filter_li.contains(&filter) && !is_leakproof(&self.plan, filter) {
         continue;
       }
-      if let Some(hint) = static_in_hint(&self.plan, filter, &self.ctx) {
+      if let Some(hint) = static_in_hint(&self.plan, filter, range_cnt, &self.ctx) {
         return Some(hint);
       }
     }

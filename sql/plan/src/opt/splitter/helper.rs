@@ -3,7 +3,10 @@
 use super::*;
 use crate::{
   ir::ScanOrder,
-  opt::order::{SortKeyQuery, collect_eq_fixed, order_satisfies, unwrap_slot},
+  opt::{
+    keyrange::OR_CHAIN_LIMIT,
+    order::{SortKeyQuery, collect_eq_fixed, order_satisfies, unwrap_slot},
+  },
 };
 
 /// Builds the expression policy encoded by a dialect.
@@ -326,10 +329,41 @@ pub(crate) fn table_sort_ok<D: SqlDialect>(
   }
 }
 
-/// Builds a runtime Bloom hint from a large static `IN (...)` list.
+/// Row-per-range break-even ratio used when comparing discrete key-range seeks
+/// against one sequential scan guarded by a static `IN` Bloom filter.
+const BLOOM_ROWS_PER_RANGE: u64 = 2;
+
+/// Decides whether a static `IN (...)` predicate should emit a runtime Bloom
+/// filter hint instead of relying on discrete key-range pruning.
+///
+/// Shares [`OR_CHAIN_LIMIT`] with `keyrange::extract`: once the list or range
+/// count reaches the ceiling, or when known scan cardinality makes one filtered
+/// scan cheaper than `range_cnt` discrete seeks, Bloom pushdown wins.
+pub(crate) fn in_list_prefers_bloom(
+  key_cnt: usize,
+  range_cnt: usize,
+  est_row_cnt: Option<u64>,
+) -> bool {
+  if key_cnt == 0 {
+    return false;
+  }
+  if range_cnt >= OR_CHAIN_LIMIT || key_cnt >= OR_CHAIN_LIMIT {
+    return true;
+  }
+  match est_row_cnt {
+    Some(rows) if range_cnt > 1 => {
+      rows <= (range_cnt as u64).saturating_mul(BLOOM_ROWS_PER_RANGE)
+    }
+    _ => false,
+  }
+}
+
+/// Builds a runtime Bloom hint from a static `IN (...)` list when cost favours
+/// Bloom filtering over discrete range pruning.
 pub(crate) fn static_in_hint(
   plan: &PlanRef<'_>,
   filter: ExprId,
+  range_cnt: usize,
   ctx: &SplitterCtx,
 ) -> Option<RuntimeFilterHint> {
   if matches!(plan.expr.node(filter), Some(ExprNode::Not(_))) {
@@ -341,7 +375,7 @@ pub(crate) fn static_in_hint(
   if !collect_in_key(plan, filter, &mut slot, &mut has_null, &mut key_li) {
     return None;
   }
-  if has_null || key_li.len() < 128 {
+  if has_null || !in_list_prefers_bloom(key_li.len(), range_cnt, ctx.est_row_cnt) {
     return None;
   }
   let hint = slot.and_then(|slot| ctx.col_hint_li.get(slot as usize).copied());

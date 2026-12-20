@@ -5,7 +5,6 @@ use crate::eval::SlotValue;
 #[path = "pipeline/limit.rs"]
 mod limit;
 
-use limit::KeySink;
 pub use limit::LimitExec;
 
 /// Number of Grace hash partitions.

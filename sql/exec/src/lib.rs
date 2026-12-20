@@ -22,6 +22,7 @@ pub(crate) mod context;
 pub(crate) mod copy;
 pub(crate) mod ddl;
 pub(crate) mod dml;
+pub(crate) mod eq_key;
 pub(crate) mod error;
 pub(crate) mod eval;
 pub(crate) mod expr;

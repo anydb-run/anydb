@@ -1,47 +1,11 @@
 // Sort key encoding, ordering and retained-row handles.
 
-impl KeySink for SmallVec<[u8; 32]> {
-  #[inline]
-  fn clear_buf(&mut self) {
-    self.clear();
-  }
-  #[inline]
-  fn push_byte(&mut self, b: u8) {
-    self.push(b);
-  }
-  #[inline]
-  fn extend_slice(&mut self, slice: &[u8]) {
-    self.extend_from_slice(slice);
-  }
-}
+use crate::eq_key::{EqKeyBuf, append_eq_key_owned, encode_eq_key_row};
 
-/// Appends one injective encoding of `value`.
-///
-/// The exact payload keeps integers and decimals at full precision, so
-/// `2^53 + 1` and `2^53 + 2` never share one distinct, grouping or
-/// correlation key; `NULL` contributes an empty payload plus its marker.
+/// Appends one injective encoding of `value` through the shared segment writer.
 #[inline]
-fn append_canonical_key<S: KeySink>(value: &OwnedDatum, out: &mut S) {
-  let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
-  if exact_encode_datum_into(value.as_datum(), &mut raw).is_none() {
-    raw.clear();
-  }
-  out.extend_slice(&(raw.len() as u32).to_le_bytes());
-  out.extend_slice(&raw);
-  out.push_byte(u8::from(value.is_null()));
-}
-
-fn encode_row_key_into_sink<S: KeySink>(
-  row: &[OwnedDatum],
-  key_col_li: &[usize],
-  out: &mut S,
-) -> Result<()> {
-  out.clear_buf();
-  for col in key_col_li {
-    let value = row.get(*col).unwrap_or(&OwnedDatum::Null);
-    append_canonical_key(value, out);
-  }
-  Ok(())
+fn append_canonical_key(value: &OwnedDatum, out: &mut impl EqKeyBuf) -> Result<()> {
+  append_eq_key_owned(value, out)
 }
 
 /// Encodes selected key columns into `out` (cleared first), reusing caller capacity.
@@ -50,7 +14,7 @@ pub(crate) fn encode_row_key_into(
   key_col_li: &[usize],
   out: &mut Vec<u8>,
 ) -> Result<()> {
-  encode_row_key_into_sink(row, key_col_li, out)
+  encode_eq_key_row(row, key_col_li, out)
 }
 
 /// Encodes selected key columns into an inline small byte buffer without heap allocation for <= 32B keys.
@@ -59,7 +23,7 @@ pub(crate) fn encode_row_key_into_small(
   key_col_li: &[usize],
   out: &mut SmallVec<[u8; 32]>,
 ) -> Result<()> {
-  encode_row_key_into_sink(row, key_col_li, out)
+  encode_eq_key_row(row, key_col_li, out)
 }
 
 /// Encodes selected key columns into an exact hash key.

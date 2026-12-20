@@ -176,25 +176,3 @@ impl<B: KvClient> ExecutorMeta for LimitExec<B> {
     &self.out_ty
   }
 }
-
-/// Appends one key value in canonical hash-table encoding.
-pub(super) trait KeySink {
-  fn clear_buf(&mut self);
-  fn push_byte(&mut self, b: u8);
-  fn extend_slice(&mut self, slice: &[u8]);
-}
-
-impl KeySink for Vec<u8> {
-  #[inline]
-  fn clear_buf(&mut self) {
-    self.clear();
-  }
-  #[inline]
-  fn push_byte(&mut self, b: u8) {
-    self.push(b);
-  }
-  #[inline]
-  fn extend_slice(&mut self, slice: &[u8]) {
-    self.extend_from_slice(slice);
-  }
-}

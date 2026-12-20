@@ -57,6 +57,9 @@ pub(super) fn func_info(
       substring_args_exact(&arg_info_li, eval_policy, ir, hint, arg_li.clone())
     }
     FuncId::RegexpReplace => regexp_replace_args_exact(ir, hint, eval_policy, arg_li),
+    FuncId::DateTruncTs | FuncId::ExtractTs => {
+      temporal_ts_args_exact(id, &arg_info_li, ir, hint, eval_policy, arg_li)
+    }
     _ => true,
   };
   let (policy, kind) = func_class(
@@ -67,6 +70,13 @@ pub(super) fn func_info(
     eval_policy,
     literal_ok,
   );
+  // `ExtractTs` lowers to `DECIMAL(2, 0)` over plain microsecond timestamps;
+  // `DateTruncTs` returns a plain `timestamp` with no decimal bounds.
+  let (numeric_prec, numeric_scale) = match id {
+    FuncId::ExtractTs => (Some(2), Some(0)),
+    FuncId::DateTruncTs => (None, None),
+    _ => (numeric_prec, numeric_scale),
+  };
   NodeInfo {
     policy,
     kind: Some(kind),
@@ -204,18 +214,76 @@ fn func_class(
     // `crc32` hashes the same bytes, but TiKV returns a signed 64-bit value
     // while the local result is `int4`, so the signatures do not match.
     FuncId::Crc32 => (local, SqlType::Int4),
-    // TiKV 9 exposes no `date_trunc` scalar signature, and its `extract`
-    // returns an integer for MySQL units while PostgreSQL returns `numeric`
-    // with timezone-aware epochs and ISO fields, so both stay local.
+    // Fixed-width `timestamp without time zone` units lower to exact TiKV
+    // integer arithmetic; session-zone and calendar units stay local.
+    FuncId::DateTruncTs | FuncId::ExtractTs => {
+      (if literal_ok { base } else { local }, id.signature().ret)
+    }
     FuncId::DateTrunc
-    | FuncId::DateTruncTs
     | FuncId::DateTruncTz
     | FuncId::DateTruncInterval
     | FuncId::DatePart
     | FuncId::DatePartTs
-    | FuncId::Extract
-    | FuncId::ExtractTs => (local, id.signature().ret),
+    | FuncId::Extract => (local, id.signature().ret),
     _ => (local, id.signature().ret),
+  }
+}
+
+/// Fixed-width clock units lowered for `DateTruncTs` over microsecond storage.
+const DATE_TRUNC_TS_UNIT_LI: &[(&str, i64)] = &[
+  ("microsecond", 1),
+  ("millisecond", 1_000),
+  ("second", 1_000_000),
+  ("minute", 60_000_000),
+  ("hour", 3_600_000_000),
+  ("day", 86_400_000_000),
+];
+
+/// Integer-valued units lowered for `ExtractTs` over microsecond storage.
+const EXTRACT_TS_UNIT_LI: &[(&str, i64, i64)] = &[
+  ("minute", 60_000_000, 60),
+  ("hour", 3_600_000_000, 24),
+];
+
+/// Microsecond width of a `DateTruncTs` unit eligible for TiKV integer lowering.
+pub fn date_trunc_ts_unit_micro(unit: &str) -> Option<i64> {
+  let singular = unit.strip_suffix(['s', 'S']).unwrap_or(unit);
+  DATE_TRUNC_TS_UNIT_LI
+    .iter()
+    .find_map(|&(name, micro)| singular.eq_ignore_ascii_case(name).then_some(micro))
+}
+
+/// `(unit_micro, modulo)` of an `ExtractTs` unit eligible for TiKV integer lowering.
+pub fn extract_ts_unit_spec(unit: &str) -> Option<(i64, i64)> {
+  let singular = unit.strip_suffix(['s', 'S']).unwrap_or(unit);
+  EXTRACT_TS_UNIT_LI
+    .iter()
+    .find_map(|&(name, micro, modulo)| singular.eq_ignore_ascii_case(name).then_some((micro, modulo)))
+}
+
+/// Whether `DateTruncTs` or `ExtractTs` carries a supported constant unit and
+/// a plain microsecond `timestamp` operand.
+fn temporal_ts_args_exact(
+  id: FuncId,
+  arg_li: &[NodeInfo],
+  ir: &ExprIr<'_>,
+  hint: &SchemaHint<'_>,
+  eval_policy: EvalPolicy,
+  arg_range: Range<u32>,
+) -> bool {
+  if arg_li.len() != 2 || arg_li.get(1).is_none_or(|info| info.kind != Some(SqlType::Timestamp)) {
+    return false;
+  }
+  let Some(arg_id_li) = ir.arg_slice(arg_range) else {
+    return false;
+  };
+  let Some(unit) = text_literal_value(ir, arg_id_li[0], hint, eval_policy) else {
+    return false;
+  };
+  match id {
+    FuncId::DateTruncTs => date_trunc_ts_unit_micro(unit).is_some(),
+    FuncId::ExtractTs => extract_ts_unit_spec(unit).is_some(),
+    _ => false,
   }
 }
 

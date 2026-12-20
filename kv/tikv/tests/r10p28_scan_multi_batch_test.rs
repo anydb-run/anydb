@@ -3,17 +3,20 @@
 
 pub mod support;
 
-use std::{cell::RefCell, collections::BTreeMap, net::Ipv4Addr, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, net::Ipv4Addr, rc::Rc, time::Instant};
 
 use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv::{KeyspaceCodec, KvError, PdClient, TiKvClient, TiKvTransport, TxnCfg};
+use anydb_kv::{
+  KeyspaceCodec, KvClient, KvError, PdClient, ReadMode, ScanReq, TiKvClient, TiKvTransport, TxnCfg,
+};
 use anydb_kv_proto::{
   errorpb, kvrpcpb, metapb,
   pdpb::{BatchScanRegionsRequest, GetStoreRequest},
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req, batch_resp},
 };
 use hio::{ErrorKind, IoError, IoResult, JoinHandle, Runtime, tcp::listen};
+use hipstr::LocalHipStr;
 use prost::Message;
 use support::{H2Server, TestResult, encode, region, scan_resp, send_unary, store_resp};
 
@@ -321,6 +324,68 @@ fn scan_multi_isolates_region_error_retry() -> TestResult {
         .filter(|start| start.as_slice() == bad_start.as_slice())
         .count(),
       2
+    );
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn scan_multi_backend_handles_empty_single_and_multi() -> TestResult {
+  let rt = Runtime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
+  rt.block_on(async {
+    let (_, client, stats, _task_li) = start_cluster(
+      &[
+        (b"a1", b"va1"),
+        (b"a2", b"va2"),
+        (b"b1", b"vb1"),
+      ],
+      None,
+    )
+    .await?;
+    let mk_req = |begin: &[u8], end: &[u8]| ScanReq {
+      begin: begin.to_vec(),
+      end: end.to_vec(),
+      limit: 10,
+      ts: 100,
+      mode: ReadMode::Leader,
+      busy_threshold_ms: 0,
+      not_fill_cache: false,
+      request_source: LocalHipStr::default(),
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+    };
+
+    // Empty request list returns immediately with zero RPCs.
+    let empty_out = KvClient::scan_multi(&client, Vec::new()).await?;
+    assert!(empty_out.is_empty());
+    assert!(stats.frame_cmd_cnt_li.borrow().is_empty());
+
+    // Single range delegates directly to single scan without panicking.
+    let single_out = KvClient::scan_multi(&client, vec![mk_req(b"a", b"b")]).await?;
+    assert_eq!(
+      single_out,
+      vec![vec![
+        (b"a1".to_vec(), b"va1".to_vec()),
+        (b"a2".to_vec(), b"va2".to_vec()),
+      ]]
+    );
+
+    // Multi range preserves input order and length.
+    let multi_out = KvClient::scan_multi(
+      &client,
+      vec![mk_req(b"b", b"c"), mk_req(b"a", b"b")],
+    )
+    .await?;
+    assert_eq!(
+      multi_out,
+      vec![
+        vec![(b"b1".to_vec(), b"vb1".to_vec())],
+        vec![
+          (b"a1".to_vec(), b"va1".to_vec()),
+          (b"a2".to_vec(), b"va2".to_vec()),
+        ],
+      ]
     );
     Ok::<(), KvError>(())
   })?;
