@@ -1,23 +1,18 @@
 //! Connection facade and shared `hio_h2::mux` state.
 
-use std::{
-  cell::RefCell,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use hio::{
   JoinHandle,
   buf::{AsyncReadRent, AsyncWriteRentVec, LocalBuf, LocalBufMut},
   tcp::connect_host,
-  time::timeout_at,
+  time::timeout,
   try_spawn_local_in,
 };
 use hio_h2::{
   frame::{
     CODE_INTERNAL, CODE_NO_ERROR, FRAME_RST_STREAM, Frame, INITIAL_WINDOW, MAX_HEADER_BLOCK,
     MAX_WINDOW, PREFACE, SETTING_ENABLE_PUSH, SETTING_HEADER_TABLE, SETTING_INITIAL_WINDOW,
-    setting_frame,
   },
   gate::Gate,
   mux::{
@@ -27,7 +22,7 @@ use hio_h2::{
 };
 
 use super::{
-  DEFAULT_WINDOW, H2Event, conn_initial_win,
+  DEFAULT_MAX_FRAME_SIZE, DEFAULT_WINDOW, H2Event, conn_initial_win,
   proto::GrpcRole,
   pump::read_pump,
   stream::{GrpcStream, StreamExtra},
@@ -60,6 +55,9 @@ pub struct H2Cfg {
   pub initial_window: u32,
   /// Largest header block the decoder accepts.
   pub max_header_block: usize,
+  /// Largest inbound HTTP/2 frame payload accepted and advertised via
+  /// `SETTINGS_MAX_FRAME_SIZE`.
+  pub max_frame_size: usize,
   /// Request and response compression policy.
   pub compression: GrpcCompressionCfg,
 }
@@ -69,6 +67,7 @@ impl Default for H2Cfg {
     Self {
       initial_window: DEFAULT_WINDOW,
       max_header_block: MAX_HEADER_BLOCK,
+      max_frame_size: DEFAULT_MAX_FRAME_SIZE,
       compression: GrpcCompressionCfg::default(),
     }
   }
@@ -231,7 +230,7 @@ impl H2CoreConn {
   /// Connects to `host:port` over plain HTTP/2 and starts both pumps.
   pub(crate) async fn connect(host: &str, port: u16, cfg: H2Cfg) -> Result<Self, GrpcError> {
     let stream = connect_host(host, port).await?;
-    let _ = stream.set_nodelay(true);
+    stream.set_nodelay(true)?;
     let (rx, tx) = stream.into_split();
     Self::from_split(host, rx, tx, cfg)
   }
@@ -256,7 +255,9 @@ impl H2CoreConn {
         "initial_window exceeds the HTTP/2 maximum",
       ));
     }
-    let conn = Conn::with_cfg((), i64::from(conn_initial_win(cfg)), cfg.max_header_block);
+    let conn = Conn::with_cfg((), i64::from(conn_initial_win(cfg)), cfg.max_header_block)
+      .with_max_frame_size(cfg.max_frame_size)
+      .map_err(|_| GrpcError::Protocol("max_frame_size outside the HTTP/2 range"))?;
     let shared = Rc::new(H2Shared {
       state: RefCell::new(conn),
       write_gate: Gate::new(),
@@ -267,11 +268,11 @@ impl H2CoreConn {
     {
       let mut st = shared.state.borrow_mut();
       st.out.push(LocalBuf::from_static(PREFACE));
-      st.out.push(setting_frame(&[
+      st.push_init_settings(&[
         (SETTING_HEADER_TABLE, 0),
         (SETTING_ENABLE_PUSH, 0),
         (SETTING_INITIAL_WINDOW, cfg.initial_window),
-      ]));
+      ]);
       let inc = conn_initial_win(cfg).saturating_sub(INITIAL_WINDOW as u32) as usize;
       if inc > 0 {
         st.out.push_window(0, inc);
@@ -355,10 +356,7 @@ impl H2CoreConn {
         let Some(mut writer) = slot.borrow_mut().take() else {
           return;
         };
-        if timeout_at(Instant::now() + WRITER_DRAIN_TIMEOUT, &mut writer)
-          .await
-          .is_err()
-        {
+        if timeout(WRITER_DRAIN_TIMEOUT, &mut writer).await.is_err() {
           writer.cancel();
         }
       })

@@ -78,6 +78,7 @@ pub struct SettingSeen {
   pub header_table: Option<u32>,
   pub enable_push: Option<u32>,
   pub initial_window: Option<u32>,
+  pub max_frame_size: Option<u32>,
 }
 
 /// Scripted HTTP/2 server used by the tests.
@@ -168,6 +169,7 @@ impl Server {
               0x1 => seen.header_table = Some(val),
               0x2 => seen.enable_push = Some(val),
               0x4 => seen.initial_window = Some(val),
+              0x5 => seen.max_frame_size = Some(val),
               _ => {}
             }
             pos += 6;

@@ -17,7 +17,7 @@ use std::{
 use hio::{
   rt::tuning::{SchedGroup, try_set_group_share},
   sync::{WatchRx, WatchTx, mpsc, watch},
-  time::{Sleep, sleep, try_now_ns},
+  time::{Sleep, sleep, try_cached_now_ns},
 };
 use ihash::HashMap;
 
@@ -274,7 +274,7 @@ thread_local! {
 }
 
 fn org_now_ns() -> Option<u64> {
-  try_now_ns().ok()
+  try_cached_now_ns()
 }
 
 /// Updates the relative scheduling weight of one authenticated organization.

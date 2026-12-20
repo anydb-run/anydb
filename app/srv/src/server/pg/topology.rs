@@ -171,17 +171,17 @@ pub(crate) fn topology_until_with_plugin_set(
     uds_enabled,
   };
   // Every worker claims its unique inboxes before the topology starts; the
-  // one-slot channel moves that ownership into the worker closure, so a
+  // one-slot handoff moves that ownership into the worker closure, so a
   // receive handle is never cloned or shared across cores.
-  let mut cancel_send_li = Vec::with_capacity(worker_cnt);
   let mut cancel_recv_li = Vec::with_capacity(worker_cnt);
   for local in 0..worker_cnt {
-    let (tx, rx) = mpmc::bounded_async::<WorkerCancel>(1);
+    let (tx, rx) = mpmc::one_async::<WorkerCancel>();
     tx.try_send(plan.for_worker(local))
       .map_err(|_| Error::Server(String::from("cancel inbox routing failed")))?;
-    cancel_send_li.push(tx);
     cancel_recv_li.push(rx);
   }
+  // Retained on `mpmc::bounded_async`: `PeerDbHook::new` in `cluster/db_session.rs`
+  // currently requires `MAsyncTx<mpmc::Ring<PeerDbReq>>`.
   let mut peer_db_mailboxes = Vec::with_capacity(worker_cnt);
   for _ in 0..worker_cnt {
     peer_db_mailboxes.push(mpmc::bounded_async::<PeerDbReq>(64));
@@ -195,7 +195,7 @@ pub(crate) fn topology_until_with_plugin_set(
       .map(|(_, (tx, _))| tx.clone())
       .collect();
     let my_rx = peer_db_mailboxes[local].1.clone();
-    let (slot_tx, slot_rx) = mpmc::bounded_async::<PeerDbBus>(1);
+    let (slot_tx, slot_rx) = mpmc::one_async::<PeerDbBus>();
     slot_tx
       .try_send(PeerDbBus { peer_tx_li, my_rx })
       .map_err(|_| Error::Server(String::from("peer database bus routing failed")))?;
@@ -205,10 +205,12 @@ pub(crate) fn topology_until_with_plugin_set(
   // registering a signal watch on each of them.
   let (stop_tx_li, stop_rx_li) = stop_bus(worker_cnt);
   let stop_tx_share = stop_tx_li.clone();
+  // Retained on `mpmc::bounded_async`: `EngineCtx::set_invalidation_tx` currently
+  // requires `MAsyncTx<mpmc::Ring<CatalogInvalidation>>`.
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
   let (stat_tx, stat_rx) = stat_bus(worker_cnt);
   let (usage_sender, usage_receiver) = channel_pair(4096);
-  let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async(1);
+  let (usage_recv_tx, usage_recv_rx) = mpmc::one_async();
   usage_recv_tx
     .try_send(usage_receiver)
     .map_err(|_| Error::Server(String::from("usage receiver routing failed")))?;

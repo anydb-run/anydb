@@ -473,3 +473,48 @@ codegen-units = 16
 incremental = true
 debug = "line-tables-only"
 strip = "none"
+
+# Temporary local patch during hio integration verification (removed after cargo publish).
+[patch.crates-io]
+hio = { path = "/home/winix/rs/io/hio/hio" }
+hio_bare = { path = "/home/winix/rs/io/hio/kernel/bare" }
+hio_buf = { path = "/home/winix/rs/io/hio/kernel/buf" }
+hio_cert = { path = "/home/winix/rs/io/hio/crypto/cert" }
+hio_cert_trait = { path = "/home/winix/rs/io/hio/crypto/cert_trait" }
+hio_chan = { path = "/home/winix/rs/io/hio/kernel/chan" }
+hio_compress = { path = "/home/winix/rs/io/hio/http/compress" }
+hio_dns = { path = "/home/winix/rs/io/hio/network/dns" }
+hio_epoll = { path = "/home/winix/rs/io/hio/kernel/epoll" }
+hio_exec = { path = "/home/winix/rs/io/hio/kernel/exec" }
+hio_fs = { path = "/home/winix/rs/io/hio/fs" }
+hio_fsblock = { path = "/home/winix/rs/io/hio/kernel/fsblock" }
+hio_h2 = { path = "/home/winix/rs/io/hio/http/h2" }
+hio_h3 = { path = "/home/winix/rs/io/hio/http/h3" }
+hio_http1 = { path = "/home/winix/rs/io/hio/http/http1" }
+hio_http_base = { path = "/home/winix/rs/io/hio/http/http_base" }
+hio_linux = { path = "/home/winix/rs/io/hio/kernel/linux" }
+hio_linux_sys = { path = "/home/winix/rs/io/hio/kernel/linux_sys" }
+hio_mac = { path = "/home/winix/rs/io/hio/kernel/mac" }
+hio_macro = { path = "/home/winix/rs/io/hio/macro" }
+hio_mesh = { path = "/home/winix/rs/io/hio/kernel/mesh" }
+hio_mock = { path = "/home/winix/rs/io/hio/kernel/mock" }
+hio_net = { path = "/home/winix/rs/io/hio/network/net" }
+hio_posix = { path = "/home/winix/rs/io/hio/kernel/posix" }
+hio_queue = { path = "/home/winix/rs/io/hio/kernel/queue" }
+hio_quic = { path = "/home/winix/rs/io/hio/transport/quic" }
+hio_quic_dcid = { path = "/home/winix/rs/io/hio/transport/quic_dcid" }
+hio_reactor = { path = "/home/winix/rs/io/hio/kernel/reactor" }
+hio_req = { path = "/home/winix/rs/io/hio/http/req" }
+hio_restart = { path = "/home/winix/rs/io/hio/transport/restart" }
+hio_signal = { path = "/home/winix/rs/io/hio/signal" }
+hio_slab = { path = "/home/winix/rs/io/hio/kernel/slab" }
+hio_srv = { path = "/home/winix/rs/io/hio/http/srv" }
+hio_srv_mw = { path = "/home/winix/rs/io/hio/http/srv_mw" }
+hio_sync = { path = "/home/winix/rs/io/hio/kernel/sync" }
+hio_tcp = { path = "/home/winix/rs/io/hio/network/tcp" }
+hio_tls = { path = "/home/winix/rs/io/hio/crypto/tls" }
+hio_trait = { path = "/home/winix/rs/io/hio/kernel/trait" }
+hio_udp = { path = "/home/winix/rs/io/hio/network/udp" }
+hio_uds = { path = "/home/winix/rs/io/hio/network/uds" }
+hio_uring = { path = "/home/winix/rs/io/hio/kernel/uring" }
+hio_win = { path = "/home/winix/rs/io/hio/kernel/win" }

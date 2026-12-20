@@ -1,9 +1,12 @@
 //! Protocol-neutral framed channel over any ownership-lending transport.
 //!
-//! Reads lease a block from the per-core buffer pool and expose complete frames
-//! as borrowed slices, so a frame that arrives in one call costs no copy. The
-//! block starts at the 4 KiB class and only grows while a larger frame is in
-//! flight; an idle channel holds no receive buffer and no write buffer at all.
+//! Plain TCP reads borrow complete frames straight out of the transport's
+//! managed receive window with deferred consumption, avoiding readiness polls
+//! and pool leases when `idle_timeout` is unset. UDS, TLS, preludes and
+//! split or oversized frames lease a block from the per-core buffer pool and
+//! expose complete frames as borrowed slices. The block starts at the 4 KiB
+//! class and only grows while a larger frame is in flight; an idle channel
+//! holds no receive buffer and no write buffer at all.
 //!
 //! Writes accumulate in one pooled byte buffer and drain through one
 //! `hio_buf::IoPair` vectored submission when a batch overflows that block. Both
@@ -13,7 +16,9 @@
 //! PostgreSQL, MariaDB and Oracle share this buffering, poisoning and shutdown
 //! path instead of each carrying a private I/O wrapper.
 
+mod codec;
 mod grow;
+mod managed;
 
 use core::{cell::Cell, fmt, marker::PhantomData, time::Duration};
 use std::rc::Rc;
@@ -27,132 +32,23 @@ use hio::{
   time::timeout,
 };
 
-use self::grow::{grow_segment, initial_size, reserve_exact_recv, reserve_recv};
+pub use self::codec::{
+  DEFAULT_FLUSH_THRESHOLD, DEFAULT_MAX_FRAME, DEFAULT_READ_CHUNK, FRAME_HEAD_MAX, Frame, FrameCfg,
+  FrameCodec, FrameHead, LenPacket, decode_be_u32,
+};
+use self::{
+  codec::{LEN_FIELD_LEN, validate_head},
+  grow::{grow_segment, initial_size, reserve_exact_recv, reserve_recv},
+  managed::ManagedStep,
+};
 use crate::{
   RecvBuf,
   error::{Error, Result},
-  stream::{IdleTransport, IoStream, NetConn},
+  stream::{IdleTransport, IoStream, ManagedFrameRead, NetConn},
 };
-
-/// Bytes requested in one read when the buffer has no larger target.
-pub const DEFAULT_READ_CHUNK: usize = 16 * 1024;
-/// Pending write bytes that trigger an automatic flush.
-pub const DEFAULT_FLUSH_THRESHOLD: usize = 64 * 1024;
-/// Largest frame accepted by default, including its header.
-pub const DEFAULT_MAX_FRAME: usize = 16 * 1024 * 1024;
-/// Widest header any supported wire layout writes.
-pub const FRAME_HEAD_MAX: usize = 8;
-
-/// Width of a length-prefixed packet header field.
-const LEN_FIELD_LEN: usize = 4;
 
 /// Read buffers above this many read chunks are released once consumed.
 const KEEP_CHUNK_CNT: usize = 4;
-
-/// Tuning of one framed channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameCfg {
-  /// Bytes requested per read when no larger target is known.
-  pub read_chunk: usize,
-  /// Pending write bytes that trigger an automatic flush.
-  pub flush_threshold: usize,
-  /// Largest frame accepted, including its header.
-  pub max_frame: usize,
-  /// Per-frame read deadline; `None` waits forever.
-  pub idle_timeout: Option<Duration>,
-}
-
-impl Default for FrameCfg {
-  fn default() -> Self {
-    Self {
-      read_chunk: DEFAULT_READ_CHUNK,
-      flush_threshold: DEFAULT_FLUSH_THRESHOLD,
-      max_frame: DEFAULT_MAX_FRAME,
-      idle_timeout: None,
-    }
-  }
-}
-
-impl FrameCfg {
-  /// Normalizes zero fields to the smallest value that still makes progress.
-  #[must_use]
-  pub const fn normalized(self) -> Self {
-    Self {
-      read_chunk: if self.read_chunk == 0 {
-        1
-      } else {
-        self.read_chunk
-      },
-      flush_threshold: if self.flush_threshold == 0 {
-        1
-      } else {
-        self.flush_threshold
-      },
-      max_frame: if self.max_frame < FRAME_HEAD_MAX {
-        FRAME_HEAD_MAX
-      } else {
-        self.max_frame
-      },
-      idle_timeout: self.idle_timeout,
-    }
-  }
-}
-
-/// Header of one wire frame, decoded before the body is buffered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FrameHead {
-  /// Protocol tag carried by the header, or `0` when the layout has none.
-  pub tag: u8,
-  /// Total frame length, including the header.
-  pub total: usize,
-  /// Offset of the body inside the frame.
-  pub body_at: usize,
-}
-
-/// One frame borrowed from the channel's receive buffer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Frame<'a> {
-  /// Protocol tag carried by the header.
-  pub tag: u8,
-  /// Body after the header.
-  pub body: &'a [u8],
-}
-
-/// One length-prefixed packet: a big-endian total length, a protocol code and
-/// the payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LenPacket<'a> {
-  /// Protocol code that follows the length field.
-  pub code: u32,
-  /// Packet payload after the code.
-  pub body: &'a [u8],
-}
-
-/// Static wire layout of one protocol.
-///
-/// Implementations are stateless: a sequence number or epoch that changes per
-/// frame travels through the `tag` argument of
-/// [`FramedStream::push_frame`], not through the codec.
-pub trait FrameCodec: 'static {
-  /// Bytes that must be buffered before [`Self::parse`] can decode a header.
-  const HEAD_LEN: usize;
-
-  /// Decodes one header; `head` holds at least [`Self::HEAD_LEN`] bytes.
-  ///
-  /// The returned `total` and `body_at` must satisfy
-  /// `HEAD_LEN <= body_at <= total <= max_frame`.
-  ///
-  /// # Errors
-  ///
-  /// Returns a framing failure when the declared length cannot hold the header
-  /// or exceeds `max_frame`.
-  fn parse(head: &[u8], max_frame: usize) -> Result<FrameHead>;
-
-  /// Writes the header of a `body_len`-byte body with `tag` into `head`.
-  ///
-  /// The implementation must fill exactly [`Self::HEAD_LEN`] leading bytes.
-  fn encode(tag: u8, body_len: usize, head: &mut [u8; FRAME_HEAD_MAX]);
-}
 
 /// Restores the poisoning contract of one in-flight buffer transfer.
 struct TransferGuard<'a> {
@@ -188,10 +84,13 @@ pub struct FramedStream<S, C: FrameCodec> {
   io: S,
   /// Per-core pool every buffer is leased from.
   pool: Rc<BufPool>,
-  /// Bytes received but not yet consumed; `None` before the first read.
+  /// Bytes received into the staging buffer; `None` on the idle or managed path.
   rbuf: Option<RecvBuf>,
   /// Offset of the first unconsumed byte of `rbuf`.
   rpos: usize,
+  /// Bytes already borrowed from the transport's managed receive window and
+  /// awaiting deferred consumption before the next refill or detach.
+  managed_consumed: usize,
   /// First segment of frames queued for the next flush.
   wbuf: Option<RecvBuf>,
   /// Second segment of the pending batch; both drain through one vectored write.
@@ -204,7 +103,7 @@ pub struct FramedStream<S, C: FrameCodec> {
   codec: PhantomData<C>,
 }
 
-impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
+impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> FramedStream<S, C> {
   /// Builds a channel over the current core's shared buffer pool.
   #[inline]
   pub fn new(io: S, cfg: FrameCfg) -> Self {
@@ -237,6 +136,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
       pool,
       rbuf,
       rpos: 0,
+      managed_consumed: 0,
       wbuf: None,
       wbuf_b: None,
       cfg,
@@ -251,15 +151,17 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
     &self.io
   }
 
-  /// Mutably borrows the underlying transport.
+  /// Mutably borrows the underlying transport after retiring deferred reads.
   #[inline]
   pub fn io_mut(&mut self) -> &mut S {
+    self.flush_managed();
     &mut self.io
   }
 
-  /// Consumes the channel and returns the transport.
+  /// Consumes the channel and returns the transport after retiring deferred reads.
   #[inline]
-  pub fn into_inner(self) -> S {
+  pub fn into_inner(mut self) -> S {
+    self.flush_managed();
     self.io
   }
 
@@ -296,9 +198,25 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
     usize::from(self.wbuf.is_some()) + usize::from(self.wbuf_b.is_some())
   }
 
-  /// Bytes buffered but not yet consumed as frames.
+  /// Bytes buffered in either the staging block or the managed window.
   #[inline]
   pub fn buffered_in(&self) -> usize {
+    self.buffered_rbuf() + self.managed_slice().len()
+  }
+
+  /// Whether unread input sits in the staging block, unconsumed managed
+  /// window, or a non-managed transport buffer (such as decrypted TLS bytes).
+  #[inline]
+  pub fn has_buffered_input(&self) -> bool
+  where
+    S: AsyncReadable,
+  {
+    self.buffered_in() > 0 || (!self.io.supports_managed_read() && self.io.has_buffered_read())
+  }
+
+  /// Bytes buffered in `rbuf` and not yet consumed.
+  #[inline]
+  fn buffered_rbuf(&self) -> usize {
     self.rbuf.as_ref().map_or(0, |rbuf| rbuf.len() - self.rpos)
   }
 
@@ -333,7 +251,9 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
     if self.buffered_in() > 0 {
       return self.read_frame_body().await;
     }
-    self.wait_readable().await?;
+    if self.cfg.idle_timeout.is_some() || !self.io.supports_managed_read() {
+      self.wait_readable().await?;
+    }
     self.read_frame_ready().await
   }
 
@@ -362,6 +282,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
     max_total: usize,
   ) -> Result<LenPacket<'_>> {
     self.ensure_live()?;
+    self.spill_managed();
     // A packet must hold its own length field and the protocol code.
     let min_total = min_total.max(LEN_FIELD_LEN * 2);
     self.need(LEN_FIELD_LEN).await?;
@@ -393,6 +314,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
   /// Reads exactly `cnt` bytes and borrows them until the next read.
   pub async fn read_slice(&mut self, cnt: usize) -> Result<&[u8]> {
     self.ensure_live()?;
+    self.spill_managed();
     self.need(cnt).await?;
     let start = self.rpos;
     self.rpos += cnt;
@@ -412,7 +334,11 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
     S: AsyncReadable,
   {
     self.ensure_live()?;
-    if self.buffered_in() > 0 || self.io.has_buffered_read() {
+    if self.buffered_in() > 0 {
+      return Ok(());
+    }
+    self.flush_managed();
+    if self.io.has_buffered_read() {
       return Ok(());
     }
     // Drop a consumed block before parking so an idle session holds no receive
@@ -572,10 +498,41 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
   /// Reads until a complete frame is buffered.
   async fn read_frame_body(&mut self) -> Result<Option<Frame<'_>>> {
     loop {
-      if self.buffered_in() == 0 && self.fill_chunk(self.cfg.read_chunk).await? == 0 {
+      // Drop a fully consumed staging buffer so subsequent reads return to the
+      // zero-copy managed path and an idle channel holds no pooled block.
+      if self.rbuf.as_ref().is_some_and(|rbuf| rbuf.len() == self.rpos) {
+        self.rbuf = None;
+        self.rpos = 0;
+      }
+      if self.rbuf.is_none() && self.io.supports_managed_read() {
+        match self.next_managed_step()? {
+          ManagedStep::Ready(head) => {
+            let start = self.managed_consumed + head.body_at;
+            let end = self.managed_consumed + head.total;
+            self.managed_consumed = end;
+            let raw = self.io.managed_buffered_slice();
+            return Ok(Some(Frame {
+              tag: head.tag,
+              body: &raw[start..end],
+            }));
+          }
+          ManagedStep::Spill => {
+            self.spill_managed();
+            continue;
+          }
+          ManagedStep::Empty => {
+            self.flush_managed();
+            if self.fill_managed().await? == 0 {
+              return Ok(None);
+            }
+            continue;
+          }
+        }
+      }
+      if self.buffered_rbuf() == 0 && self.fill_chunk(self.cfg.read_chunk).await? == 0 {
         return Ok(None);
       }
-      let avail = self.buffered_in();
+      let avail = self.buffered_rbuf();
       if avail < C::HEAD_LEN {
         self.need(C::HEAD_LEN).await?;
         continue;
@@ -583,17 +540,8 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
       let head = {
         let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
         let head = &rbuf.as_slice()[self.rpos..self.rpos + C::HEAD_LEN];
-        C::parse(head, self.cfg.max_frame)?
+        validate_head(C::parse(head, self.cfg.max_frame)?, C::HEAD_LEN, self.cfg.max_frame)?
       };
-      if head.body_at < C::HEAD_LEN || head.body_at > head.total {
-        return Err(Error::State("frame codec returned an invalid header"));
-      }
-      if head.total > self.cfg.max_frame {
-        return Err(Error::FrameTooLarge {
-          len: head.total,
-          limit: self.cfg.max_frame,
-        });
-      }
       if avail < head.total {
         self.need(head.total).await?;
         continue;
@@ -609,7 +557,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
     }
   }
 
-  /// Reads until at least `total` bytes are buffered.
+  /// Reads until at least `total` bytes are buffered in `rbuf`.
   async fn need(&mut self, total: usize) -> Result<()> {
     if total > self.cfg.max_frame {
       return Err(Error::FrameTooLarge {
@@ -617,8 +565,8 @@ impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
         limit: self.cfg.max_frame,
       });
     }
-    while self.buffered_in() < total {
-      let live = self.buffered_in();
+    while self.buffered_rbuf() < total {
+      let live = self.buffered_rbuf();
       let want = (total - live).max(self.cfg.read_chunk);
       if self.fill_chunk(want).await? == 0 {
         return Err(Error::UnexpectedEof);
@@ -737,7 +685,8 @@ impl<C: FrameCodec> FramedStream<IoStream, C> {
   /// Returns [`Error::IdleWouldBlock`] when receive or send bytes are still
   /// buffered or a cancelled transfer poisoned the channel, and
   /// [`Error::NotTcp`] for a local socket.
-  pub fn into_idle(self) -> Result<IdleFramed> {
+  pub fn into_idle(mut self) -> Result<IdleFramed> {
+    self.flush_managed();
     if self.buffered_in() != 0 || self.pending_out() != 0 || self.is_poisoned() {
       return Err(Error::IdleWouldBlock);
     }
@@ -771,24 +720,9 @@ impl<C: FrameCodec> FramedStream<IoStream, C> {
   }
 }
 
-/// Decodes a big-endian `u32` field from an optional receive block.
-///
-/// # Errors
-///
-/// Returns [`Error::State`] when no block is allocated or the field does not
-/// fit, instead of reporting a zero that would desynchronize every later field.
-pub fn decode_be_u32(rbuf: Option<&[u8]>, pos: usize) -> Result<u32> {
-  let buf = rbuf.ok_or(Error::State("frame buffer is not allocated"))?;
-  let field = buf.get(pos..pos + LEN_FIELD_LEN).ok_or(Error::State(
-    "frame buffer is shorter than its length field",
-  ))?;
-  let bytes: [u8; LEN_FIELD_LEN] = field
-    .try_into()
-    .map_err(|_| Error::State("frame buffer is shorter than its length field"))?;
-  Ok(u32::from_be_bytes(bytes))
-}
-
-impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> fmt::Debug for FramedStream<S, C> {
+impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> fmt::Debug
+  for FramedStream<S, C>
+{
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("FramedStream")
       .field("buffered_in", &self.buffered_in())

@@ -214,7 +214,7 @@ where
   // accepted on one listener has to be wakeable by whichever sibling listener
   // consumes its `SYS_CANCEL_SIGNAL` row. The shared registry also keeps the
   // wire pids of the three allocators disjoint.
-  if let Some(inv_rx) = inv {
+  if let Some(mut inv_rx) = inv {
     let inv_engine = Rc::clone(&engine);
     let inv_stop = stop.clone();
     spawn_local(async move {

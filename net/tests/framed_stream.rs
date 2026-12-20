@@ -15,6 +15,7 @@ use hio::{
   ErrorKind,
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, BufResult, IoBufMut, WriteRentExt},
   current_net_core,
+  net::Shutdown,
   tcp::TcpStream,
   time::{sleep, timeout},
 };
@@ -345,4 +346,210 @@ async fn invalid_windows_keep_the_original_pool_block_or_heap_allocation() {
     }
   }
   assert_eq!(pool.total_live_block_cnt(), 0);
+}
+
+#[hio::test]
+async fn managed_read_coalesced_frames_and_deferred_consume_into_idle() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 4096, 8192);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let pool = Rc::clone(&conn.pool);
+    let base_live = pool.total_live_block_cnt();
+    let mut stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&pool));
+    for (idx, expected) in [(b'1', b"alpha".as_slice()), (b'2', b"beta"), (b'3', b"gamma")] {
+      let frame = stream
+        .read_frame()
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("missing frame"))?;
+      assert_eq!(frame.tag, idx);
+      assert_eq!(frame.body, expected);
+      // Plain TCP reads stay on the managed window without leasing a pool block.
+      assert_eq!(pool.total_live_block_cnt(), base_live);
+    }
+    assert_eq!(stream.buffered_in(), 0);
+    // Deferred consume flushes inside `into_idle` so the empty window releases cleanly.
+    let _idle = stream.into_idle().map_err(io::Error::other)?;
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let mut raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut out = Vec::new();
+    for (tag, body) in [(b'1', b"alpha".as_slice()), (b'2', b"beta"), (b'3', b"gamma")] {
+      out.push(tag);
+      out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+      out.extend_from_slice(body);
+    }
+    raw.write_all(out).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(20)).await;
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn managed_read_partial_frame_spills_and_resumes_managed() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 4096, 8192);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let pool = Rc::clone(&conn.pool);
+    let base_live = pool.total_live_block_cnt();
+    let mut stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&pool));
+    let first = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing split frame"))?;
+    assert_eq!(first.tag, b'S');
+    assert_eq!(first.body, b"split-body");
+    let second = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing trailing frame"))?;
+    assert_eq!(second.tag, b'T');
+    assert_eq!(second.body, b"tail");
+    // Once the split frame finishes, the staging block is returned to the pool.
+    stream.wait_readable().await.map_err(io::Error::other)?;
+    assert_eq!(pool.total_live_block_cnt(), base_live);
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let mut raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut first = vec![b'S'];
+    first.extend_from_slice(&(4_u32 + 10).to_be_bytes());
+    first.extend_from_slice(b"split-body");
+    let mut second = vec![b'T'];
+    second.extend_from_slice(&(4_u32 + 4).to_be_bytes());
+    second.extend_from_slice(b"tail");
+    // First send cuts inside the header so the managed window must spill.
+    raw.write_all(first[..3].to_vec()).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(20)).await;
+    let mut rest = first[3..].to_vec();
+    rest.extend_from_slice(&second);
+    raw.write_all(rest).await.0?;
+    raw.flush().await?;
+    raw.shutdown(Shutdown::Write).await?;
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn managed_read_mixed_with_read_slice_preserves_bytes() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 4096, 8192);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let mut stream =
+      FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&conn.pool));
+    let frame = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing frame"))?;
+    assert_eq!(frame.tag, b'M');
+    assert_eq!(frame.body, b"head");
+    let tail = stream.read_slice(6).await.map_err(io::Error::other)?;
+    assert_eq!(tail, b"rawend");
+    assert_eq!(stream.buffered_in(), 0);
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let mut raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut out = vec![b'M'];
+    out.extend_from_slice(&(4_u32 + 4).to_be_bytes());
+    out.extend_from_slice(b"head");
+    out.extend_from_slice(b"rawend");
+    raw.write_all(out).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(20)).await;
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn managed_read_enforces_idle_timeout() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = FrameCfg {
+    read_chunk: 1024,
+    flush_threshold: 4096,
+    max_frame: 8192,
+    idle_timeout: Some(Duration::from_millis(50)),
+  };
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let mut stream =
+      FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&conn.pool));
+    let err = stream
+      .read_frame()
+      .await
+      .err()
+      .ok_or_else(|| io::Error::other("expected IdleTimeout"))?;
+    assert!(matches!(err, Error::IdleTimeout));
+    let frame = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing delayed frame"))?;
+    assert_eq!(frame.tag, b'D');
+    assert_eq!(frame.body, b"late");
+    // Repeat after MultiRecv is active to confirm readable() observes queued/new items.
+    let err = stream
+      .read_frame()
+      .await
+      .err()
+      .ok_or_else(|| io::Error::other("expected second IdleTimeout"))?;
+    assert!(matches!(err, Error::IdleTimeout));
+    let frame = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing second delayed frame"))?;
+    assert_eq!(frame.tag, b'E');
+    assert_eq!(frame.body, b"after-multi");
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let mut raw = TcpStream::connect(current_net_core(), addr).await?;
+    sleep(Duration::from_millis(70)).await;
+    let mut out = vec![b'D'];
+    out.extend_from_slice(&(4_u32 + 4).to_be_bytes());
+    out.extend_from_slice(b"late");
+    raw.write_all(out).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(70)).await;
+    let mut out = vec![b'E'];
+    out.extend_from_slice(&(4_u32 + 11).to_be_bytes());
+    out.extend_from_slice(b"after-multi");
+    raw.write_all(out).await.0?;
+    raw.flush().await?;
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
 }

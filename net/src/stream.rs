@@ -1,13 +1,13 @@
 //! Plain TCP, local socket and TLS transports with ALPN/SNI capture and idle dehydration.
 
-use std::{net::SocketAddr, rc::Rc};
+use std::{future::Future, net::SocketAddr, rc::Rc};
 
 use anydb_engine_spi::IdleTls;
 use hio::{
   ErrorKind, IoError, IoResult,
   buf::{
-    AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufPool, BufResult, IoBuf,
-    IoBufMut, IoVecBuf, IoVecBufMut,
+    AsyncReadManaged, AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufPool,
+    BufResult, IoBuf, IoBufMut, IoVecBuf, IoVecBufMut,
   },
   net::{AsDriverSock, AsyncReadable},
   tcp::TcpStream,
@@ -183,6 +183,90 @@ impl AsyncWriteRentVec for IoStream {
     }
   }
 }
+
+/// Optional zero-copy managed receive capability for framed channels.
+///
+/// Plain TCP returns slices directly from the driver's managed buffer ring so
+/// complete frames avoid both readiness polls and `BufPool` leases. UDS and
+/// TLS keep the default fallback to caller-supplied `AsyncReadRent` buffers.
+pub trait ManagedFrameRead {
+  /// Whether this transport exposes a managed receive window.
+  #[inline]
+  fn supports_managed_read(&self) -> bool {
+    false
+  }
+
+  /// Returns unread bytes from the pending managed receive window without
+  /// consuming or releasing the underlying buffer.
+  #[inline]
+  fn managed_buffered_slice(&self) -> &[u8] {
+    &[]
+  }
+
+  /// Fills the managed receive window and returns its unread slice, or
+  /// `Ok(None)` when the transport uses `AsyncReadRent`.
+  fn fill_managed_buf(&mut self) -> impl Future<Output = IoResult<Option<&[u8]>>> {
+    async { Ok(None) }
+  }
+
+  /// Retires `amt` bytes from the pending managed receive window.
+  #[inline]
+  fn consume_managed(&mut self, _amt: usize) {}
+}
+
+impl ManagedFrameRead for IoStream {
+  #[inline]
+  fn supports_managed_read(&self) -> bool {
+    matches!(self, Self::Tcp(_))
+  }
+
+  #[inline]
+  fn managed_buffered_slice(&self) -> &[u8] {
+    match self {
+      Self::Tcp(io) => io.buffered_slice(),
+      Self::Uds(_) | Self::Tls(_) => &[],
+    }
+  }
+
+  async fn fill_managed_buf(&mut self) -> IoResult<Option<&[u8]>> {
+    match self {
+      Self::Tcp(io) => io.fill_buf().await.map(Some),
+      Self::Uds(_) | Self::Tls(_) => Ok(None),
+    }
+  }
+
+  #[inline]
+  fn consume_managed(&mut self, amt: usize) {
+    if let Self::Tcp(io) = self {
+      io.consume(amt);
+    }
+  }
+}
+
+impl ManagedFrameRead for TcpStream {
+  #[inline]
+  fn supports_managed_read(&self) -> bool {
+    true
+  }
+
+  #[inline]
+  fn managed_buffered_slice(&self) -> &[u8] {
+    self.buffered_slice()
+  }
+
+  async fn fill_managed_buf(&mut self) -> IoResult<Option<&[u8]>> {
+    self.fill_buf().await.map(Some)
+  }
+
+  #[inline]
+  fn consume_managed(&mut self, amt: usize) {
+    self.consume(amt);
+  }
+}
+
+impl ManagedFrameRead for UnixStream {}
+
+impl ManagedFrameRead for TlsStream<TcpStream> {}
 
 /// Dehydrated TCP transport and parked TLS state for idle parking.
 pub struct IdleTransport {

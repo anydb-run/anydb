@@ -122,6 +122,7 @@ fn unary_response_trailer_and_trailer_only_error() -> TestResult {
     assert_eq!(seen.header_table, Some(0));
     assert_eq!(seen.enable_push, Some(0));
     assert_eq!(seen.initial_window, Some(4 * 1024 * 1024));
+    assert_eq!(seen.max_frame_size, Some(256 * 1024));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -316,6 +317,204 @@ fn out_of_range_max_frame_setting_is_rejected() -> TestResult {
       Err(err) => err,
     };
     assert!(matches!(err, GrpcError::Closed));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn default_256k_max_frame_size_handles_single_large_data_frame() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (client, server_io) = mock_pair(&rt)?;
+    let (release_tx, release_rx) = oneshot::channel();
+    let payload_len = 200 * 1024;
+    let srv = hio::try_spawn_local(async move {
+      let mut s = Server::new(server_io);
+      let seen = s.handshake().await?;
+      assert_eq!(seen.max_frame_size, Some(256 * 1024));
+
+      let (id, _) = s.next_head().await?;
+      let _req: GetRequest = s.read_msg().await?;
+      let resp = GetResponse {
+        value: vec![b'L'; payload_len],
+        ..GetResponse::default()
+      };
+      s.send_head(
+        id,
+        &[(":status", "200"), ("content-type", "application/grpc")],
+        false,
+      )
+      .await?;
+      // Exceeds the RFC 16 KiB default, delivered as one frame inside 256 KiB.
+      s.send_data(id, &grpc_payload(&resp), false).await?;
+      s.send_head(id, &[("grpc-status", "0")], true).await?;
+      let _ = release_rx.await;
+      Ok::<(), hio::IoError>(())
+    })?;
+
+    let channel = GrpcChannel::from_split("test", client.clone(), client, H2Cfg::default())?;
+    assert_eq!(channel.cfg().max_frame_size, 256 * 1024);
+    let req = GetRequest {
+      key: b"large".to_vec(),
+      ..GetRequest::default()
+    };
+    let resp: GetResponse = channel
+      .unary(
+        path::tikv::KV_GET,
+        &req,
+        TimeoutBudget::empty(),
+        Instant::now(),
+      )
+      .await?;
+    assert_eq!(resp.value.len(), payload_len);
+    assert!(resp.value.iter().all(|&b| b == b'L'));
+    let _ = release_tx.send(());
+    srv.await??;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn invalid_configured_max_frame_size_is_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (client, _server_io) = mock_pair(&rt)?;
+    let cfg = H2Cfg {
+      max_frame_size: 8192,
+      ..H2Cfg::default()
+    };
+    let err = match GrpcChannel::from_split("test", client.clone(), client, cfg) {
+      Ok(_) => return Err("out-of-range max_frame_size must fail".into()),
+      Err(err) => err,
+    };
+    assert!(matches!(err, GrpcError::Protocol(_)));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn inbound_frame_above_configured_max_frame_size_triggers_goaway() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (client, server_io) = mock_pair(&rt)?;
+    let srv = hio::try_spawn_local(async move {
+      let mut s = Server::new(server_io);
+      let seen = s.handshake().await?;
+      assert_eq!(seen.max_frame_size, Some(32 * 1024));
+      // Send a DATA frame exceeding the client's 32 KiB limit.
+      s.send_data(1, &vec![b'X'; 33 * 1024], false).await?;
+      let deadline = Instant::now() + Duration::from_millis(50);
+      let mut saw_frame_size_goaway = false;
+      loop {
+        let frame = match timeout_at(deadline, s.read_frame()).await {
+          Ok(Ok(frame)) => frame,
+          _ => break,
+        };
+        if frame.kind == FRAME_GOAWAY {
+          let code = u32::from_be_bytes([
+            frame.payload[4],
+            frame.payload[5],
+            frame.payload[6],
+            frame.payload[7],
+          ]);
+          saw_frame_size_goaway = code == 0x6;
+          break;
+        }
+      }
+      assert!(saw_frame_size_goaway);
+      Ok::<(), hio::IoError>(())
+    })?;
+
+    let cfg = H2Cfg {
+      max_frame_size: 32 * 1024,
+      ..H2Cfg::default()
+    };
+    let channel = GrpcChannel::from_split("test", client.clone(), client, cfg)?;
+    srv.await??;
+    assert!(!channel.is_usable());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn outbound_data_respects_peer_negotiated_max_frame_size() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (client, server_io) = mock_pair(&rt)?;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let payload_len = 80 * 1024;
+    let srv = hio::try_spawn_local(async move {
+      let mut s = Server::new(server_io);
+      s.handshake().await?;
+      // Advertise 64 KiB SETTINGS_MAX_FRAME_SIZE to the client and wait for its ACK.
+      let mut setting = Vec::new();
+      setting.extend_from_slice(&5u16.to_be_bytes());
+      setting.extend_from_slice(&(64u32 * 1024).to_be_bytes());
+      s.write_raw(&Server::frame(FRAME_SETTINGS, 0, 0, &setting))
+        .await?;
+      let mut ack_cnt = 0;
+      while ack_cnt < 2 {
+        let frame = s.read_frame().await?;
+        if frame.kind == FRAME_SETTINGS && frame.flag & FLAG_ACK != 0 {
+          ack_cnt += 1;
+        }
+      }
+      let _ = ready_tx.send(());
+      let (id, _) = s.next_head().await?;
+      // Read raw DATA frames until END_STREAM and confirm the client coalesced above 16 KiB.
+      let mut data_len_li = Vec::new();
+      loop {
+        let frame = s.read_frame().await?;
+        if frame.kind == FRAME_DATA {
+          data_len_li.push(frame.payload.len());
+          if !frame.payload.is_empty() {
+            s.send_window(id, frame.payload.len() as u32).await?;
+            s.send_window(0, frame.payload.len() as u32).await?;
+          }
+          if frame.flag & FLAG_END_STREAM != 0 {
+            break;
+          }
+        }
+      }
+      assert!(
+        data_len_li.iter().any(|&len| len > 16_384 && len <= 65_536),
+        "expected coalesced frame above 16 KiB, got {data_len_li:?}"
+      );
+      s.send_head(
+        id,
+        &[(":status", "200"), ("content-type", "application/grpc")],
+        false,
+      )
+      .await?;
+      let resp = GetResponse::default();
+      s.send_data(id, &grpc_payload(&resp), false).await?;
+      s.send_head(id, &[("grpc-status", "0")], true).await?;
+      let _ = release_rx.await;
+      Ok::<(), hio::IoError>(())
+    })?;
+
+    let channel = GrpcChannel::from_split("test", client.clone(), client, H2Cfg::default())?;
+    // Wait until the peer SETTINGS_MAX_FRAME_SIZE has been acknowledged.
+    let _ = ready_rx.await;
+    let req = GetRequest {
+      key: vec![b'K'; payload_len],
+      ..GetRequest::default()
+    };
+    let _resp: GetResponse = channel
+      .unary(
+        path::tikv::KV_GET,
+        &req,
+        TimeoutBudget::empty(),
+        Instant::now(),
+      )
+      .await?;
+    let _ = release_tx.send(());
+    srv.await??;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

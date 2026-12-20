@@ -21,6 +21,10 @@ const TXT_FRAME_SIZE: &str = "frame exceeds maximum size";
 /// Reader task driving `hio_h2::mux::Conn::handle_frame`.
 pub(super) async fn read_pump<Rx: AsyncReadRent>(mut rx: Rx, shared: Rc<H2Shared>) {
   let mut fr = FrameReader::new();
+  if shared.state.borrow().sync_reader(&mut fr).is_err() {
+    shared.fail_link(internal_eof_fail());
+    return;
+  }
   loop {
     if shared.state.borrow().closed {
       return;

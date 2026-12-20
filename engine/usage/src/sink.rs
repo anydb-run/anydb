@@ -12,7 +12,7 @@
 //! a retry reuses the same token and defers newly ingested deltas to the next
 //! token, so a partially committed keyspace is never double-counted.
 
-use core::{cell::Cell, hint::spin_loop, result::Result as CoreResult, time::Duration};
+use core::{cell::Cell, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
@@ -21,7 +21,7 @@ use anydb_base::{
 };
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::KvClient;
-use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, oneshot};
+use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, mpsc, oneshot};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
 
@@ -45,8 +45,6 @@ use flush::InFlightBatch;
 pub const DEFAULT_FLUSH_DRAIN_LIMIT: usize = 4_096;
 /// A failed target must not wait a full reporting window under load.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
-/// Bounded retries for single-probe MPSC `try_send` CAS contention when the ring is not full.
-const RECORD_SLICE_RETRY_CNT: usize = 64;
 
 /// One message on the worker-to-Infra ring.
 pub(crate) enum UsageMsg {
@@ -210,16 +208,8 @@ impl UsageSinkSpi for UsageSink {
     if slice.is_zero() || slice.engine().is_none() {
       return true;
     }
-    let mut msg = UsageMsg::Slice(slice);
-    for _ in 0..RECORD_SLICE_RETRY_CNT {
-      match self.tx.try_send(msg) {
-        Ok(()) => return true,
-        Err(TrySendErr::Full(returned)) if !self.tx.is_full() => {
-          msg = returned;
-          spin_loop();
-        }
-        Err(TrySendErr::Full(_) | TrySendErr::Closed(_)) => break,
-      }
+    if self.tx.try_send(UsageMsg::Slice(slice)).is_ok() {
+      return true;
     }
     self
       .dropped_cnt

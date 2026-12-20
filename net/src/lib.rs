@@ -45,5 +45,5 @@ pub use server::{
   CoreCfg, CoreHook, CoreServer, CoreStat, IdleSweepWaker, InlineFlush, classify_flush,
 };
 pub use shutdown::Shutdown;
-pub use stream::{IdleTransport, IoStream, NetConn};
+pub use stream::{IdleTransport, IoStream, ManagedFrameRead, NetConn};
 pub use tls::{TlsAcceptorSlot, TlsMode, TlsSource, TlsSourceTable};

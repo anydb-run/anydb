@@ -38,10 +38,10 @@ pub type ListenerHandle = JoinHandle<Result<()>>;
 pub type WorkerHandle = JoinHandle<()>;
 
 /// Sender half of the internal stop bus.
-pub type StopTx = MAsyncTx<mpmc::Ring<()>>;
+pub type StopTx = MAsyncTx<mpmc::One<()>>;
 
 /// Receiver half of the internal stop bus.
-pub type StopRx = MAsyncRx<mpmc::Ring<()>>;
+pub type StopRx = MAsyncRx<mpmc::One<()>>;
 
 /// Sender half of the per-core stat bus.
 pub type StatTx = MAsyncTx<mpmc::Ring<CoreStatReport>>;
@@ -197,7 +197,7 @@ pub fn stop_bus(worker_cnt: usize) -> (Vec<StopTx>, Vec<StopRx>) {
   let mut tx_li = Vec::with_capacity(worker_cnt);
   let mut rx_li = Vec::with_capacity(worker_cnt);
   for _ in 0..worker_cnt {
-    let (tx, rx) = mpmc::bounded_async::<()>(1);
+    let (tx, rx) = mpmc::one_async::<()>();
     tx_li.push(tx);
     rx_li.push(rx);
   }
@@ -212,11 +212,11 @@ pub fn stat_bus(worker_cnt: usize) -> (StatTx, StatRx) {
 /// Merges one core's outcome and wakes every sibling before returning.
 ///
 /// An admin bind failure is taken first, so a core whose admin endpoint never
-/// started still broadcasts a stop and its siblings leave `hio::run_each`.
+/// started still broadcasts a stop and its siblings leave `hio::run_each_with`.
 pub fn finalize_core_outcome(
   boot: &ServerBootstrap,
   result: Result<()>,
-  stop_tx_li: &[MAsyncTx<mpmc::Ring<()>>],
+  stop_tx_li: &[StopTx],
 ) -> Result<()> {
   let admin_error = boot.take_admin_error();
   let failure = boot.take_failure().or(admin_error);
@@ -266,7 +266,7 @@ pub fn spawn_admin_task(
 /// The watch observes the owning core's latch too, so a programmatic stop
 /// releases the signal descriptor and the send channels immediately instead of
 /// keeping them alive for the whole drain.
-pub fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<MAsyncTx<mpmc::Ring<()>>>) {
+pub fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<StopTx>) {
   spawn_local(async move {
     let signal = Shutdown::new();
     if let Err(err) = signal.arm() {
@@ -283,7 +283,7 @@ pub fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<MAsyncTx<mpmc::Ring<(
 /// Bridges the external stop source and this worker's internal stop bus.
 pub fn spawn_stop_bridge(
   stop: Shutdown,
-  internal: Option<MAsyncRx<mpmc::Ring<()>>>,
+  internal: Option<StopRx>,
   external: MAsyncRx<mpmc::Null>,
 ) {
   spawn_local(async move {

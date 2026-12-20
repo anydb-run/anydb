@@ -23,6 +23,9 @@ use crate::error::GrpcStatus;
 /// Default per-stream receive window: 4 MiB.
 const DEFAULT_WINDOW: u32 = 4 * 1024 * 1024;
 
+/// Default inbound `SETTINGS_MAX_FRAME_SIZE` advertised on TiKV/PD links: 256 KiB.
+const DEFAULT_MAX_FRAME_SIZE: usize = 256 * 1024;
+
 /// Connection receive window: larger than any single stream so one stalled
 /// consumer cannot starve the streams multiplexed beside it.
 const CONN_RECV_WINDOW: u32 = 16 * 1024 * 1024;
