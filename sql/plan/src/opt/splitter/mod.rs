@@ -227,15 +227,24 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         let proj_li = state.agg_project_item_li.as_deref();
         let analysis =
           analyze_aggregate_inner(&self.plan, agg, &self.ctx.col_hint_li, proj_li);
+        let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+        let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
         let resolved_group_li = if let Some(corr) = &state.corr_group_li {
           Some(corr.clone())
-        } else if let Some(proj_li) = proj_li {
-          group_expr_li(&self.plan, agg)
-            .into_iter()
-            .map(|expr| resolve_agg_project_expr(&self.plan, expr, proj_li))
-            .collect::<Option<Vec<_>>>()
         } else {
-          Some(group_expr_li(&self.plan, agg))
+          let raw_group_li = group_expr_li(&self.plan, agg);
+          match reduce_group_keys(&self.plan, &raw_group_li, proj_li, |expr| {
+            if let Some(reason) = group_key_blacklist(&self.plan, expr, &col_hint_li) {
+              Some(reason)
+            } else if !self.pushable_expr(expr, &hint, state.rls) {
+              Some("grouping expression not pushable")
+            } else {
+              None
+            }
+          }) {
+            GroupReduce::Ok { pushed_li } => Some(pushed_li),
+            GroupReduce::Err(_) => None,
+          }
         };
         if analysis.pushable
           && analysis.partial.is_some()
@@ -495,7 +504,7 @@ mod topn;
 
 pub use agg::analyze_aggregate;
 pub(crate) use agg::{
-  analyze_aggregate_inner, expr_eq, group_key_blacklist, resolve_agg_project_expr,
+  GroupReduce, analyze_aggregate_inner, expr_eq, group_key_blacklist, reduce_group_keys,
   single_distinct_count_expr,
 };
 pub(crate) use corr::{corr_agg_pushdown, scalar_agg_target};

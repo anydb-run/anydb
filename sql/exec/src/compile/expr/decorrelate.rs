@@ -1,3 +1,5 @@
+use crate::operator::exists_int_key_kind;
+
 /// Returns the slot form of a plan-bound direct column read.
 fn direct_column_expr(expr: &ScalarExpr) -> Option<ScalarExpr> {
   let ScalarExpr::Bound(bound) = expr else {
@@ -179,10 +181,16 @@ where
         }
         cur = *input;
       }
-      let Some((inner, inner_key_li, outer_key_li, _, residual, prefix_probe)) =
-        self.build_decorrelated_inner_with_ty(cur, outer, true, true)?
+      let Some((
+        (inner, inner_key_li, outer_key_li, corr_ty_li, residual, prefix_probe),
+        outer_corr_ty_li,
+      )) = self.build_decorrelated_inner_full(cur, outer, true, true)?
       else {
         return Ok(None);
+      };
+      let int_key_kind = match (corr_ty_li.as_slice(), outer_corr_ty_li.as_slice()) {
+        ([inner_ty], [outer_ty]) => exists_int_key_kind(*inner_ty, *outer_ty),
+        _ => None,
       };
       let (payload_li, residual) = match residual {
         Some(residual) => (residual.payload_li, Some(residual.predicate)),
@@ -199,6 +207,10 @@ where
           residual,
           row_map: None,
           prefix_probe,
+          int_key_kind,
+          int_table: None,
+          seen_prefix_key_cnt: 0,
+          hash_fallback_disabled: false,
         },
       ))));
     }

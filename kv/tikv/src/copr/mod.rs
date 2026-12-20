@@ -61,7 +61,7 @@ const COPR_CHUNK_REGION_CNT: usize = 16;
 const COPR_PREFETCH_REGION_CNT: usize = 8;
 
 /// Default maximum bytes retained by prefetched pages before consumption.
-const COPR_PREFETCH_BUFFER_BYTE: usize = 4 * 1024 * 1024;
+const COPR_PREFETCH_BUFFER_BYTE: usize = 64 * 1024 * 1024;
 
 /// `IN_SELECT_STMT` DAG flag.
 pub const FLAG_IN_SELECT_STMT: u64 = 1 << 5;

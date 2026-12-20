@@ -1,4 +1,5 @@
 type CleanScanBuild<B> = (PhysExec<B>, Option<PkScanPart<B>>);
+type DecorrelatedInnerFull<B> = (DecorrelatedInnerTyped<B>, Vec<SqlType>);
 
 impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
 where
@@ -196,6 +197,21 @@ where
     allow_residual: bool,
     want_pk_part: bool,
   ) -> Result<Option<DecorrelatedInnerTyped<B>>> {
+    let Some((inner, _)) =
+      self.build_decorrelated_inner_full(filter_root, outer, allow_residual, want_pk_part)?
+    else {
+      return Ok(None);
+    };
+    Ok(Some(inner))
+  }
+
+  fn build_decorrelated_inner_full(
+    &mut self,
+    filter_root: PlanId,
+    outer: &OuterRowCell,
+    allow_residual: bool,
+    want_pk_part: bool,
+  ) -> Result<Option<DecorrelatedInnerFull<B>>> {
     let plan_rc = Rc::clone(&self.plan);
     let plan_ref = PlanIr::as_ref(&plan_rc);
 
@@ -225,8 +241,10 @@ where
         proj_expr_li.push(expr);
         out_ty.push(plan_ref.expr_ty(item.expr).sql_type);
       }
-      let Some((base_exec, base_inner_key_li, outer_key_li, corr_ty_li, residual, base_probe)) =
-        self.build_decorrelated_inner_with_ty(*input, outer, allow_residual, want_pk_part)?
+      let Some((
+        (base_exec, base_inner_key_li, outer_key_li, corr_ty_li, residual, base_probe),
+        outer_corr_ty_li,
+      )) = self.build_decorrelated_inner_full(*input, outer, allow_residual, want_pk_part)?
       else {
         return Ok(None);
       };
@@ -245,12 +263,15 @@ where
       out_ty.extend_from_slice(&corr_ty_li);
       let proj = PhysExec::<B>::Project(ProjectExec::new(base_exec, proj_expr_li, out_ty));
       return Ok(Some((
-        Box::new(proj),
-        inner_key_li,
-        outer_key_li,
-        corr_ty_li,
-        residual,
-        identity.then_some(base_probe).flatten(),
+        (
+          Box::new(proj),
+          inner_key_li,
+          outer_key_li,
+          corr_ty_li,
+          residual,
+          identity.then_some(base_probe).flatten(),
+        ),
+        outer_corr_ty_li,
       )));
     }
 
@@ -393,10 +414,12 @@ where
     let mut inner_key_li = Vec::with_capacity(corr_pair_li.len());
     let mut outer_key_li = Vec::with_capacity(corr_pair_li.len());
     let mut corr_ty_li = Vec::with_capacity(corr_pair_li.len());
+    let mut outer_corr_ty_li = Vec::with_capacity(corr_pair_li.len());
     for (inner_expr, outer_expr) in corr_pair_li {
       inner_key_li.push(self.expr(inner_expr));
       outer_key_li.push(self.outer_key_expr(outer_expr, outer));
       corr_ty_li.push(plan_ref.expr_ty(inner_expr).sql_type);
+      outer_corr_ty_li.push(plan_ref.expr_ty(outer_expr).sql_type);
     }
     let residual = if residual_li.is_empty() {
       None
@@ -433,12 +456,15 @@ where
       None
     };
     Ok(Some((
-      Box::new(inner_exec),
-      inner_key_li,
-      outer_key_li,
-      corr_ty_li,
-      residual,
-      prefix_probe,
+      (
+        Box::new(inner_exec),
+        inner_key_li,
+        outer_key_li,
+        corr_ty_li,
+        residual,
+        prefix_probe,
+      ),
+      outer_corr_ty_li,
     )))
   }
 

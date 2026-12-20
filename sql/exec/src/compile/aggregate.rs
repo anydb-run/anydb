@@ -6,8 +6,9 @@ where
 {
   fn build_aggregate(&mut self, agg: AggregateNode) -> Result<PhysExec<B>> {
     if let Some((scan_id, layout)) = self.partial_aggregate_input(agg.input) {
+      let proj_li = self.partial_aggregate_project(agg.input);
       let child = self.build(scan_id)?;
-      return self.build_partial_aggregate(agg, child, layout);
+      return self.build_partial_aggregate(agg, child, layout, proj_li);
     }
     let mut child = self.build(agg.input)?;
     let child_width = child.schema().len();
@@ -37,56 +38,32 @@ where
         }
       }
       let group_extra_cnt = extra_expr_li.len();
-      let base = child_width.saturating_add(group_extra_cnt);
-      let mut arg_extra_li = Vec::with_capacity(agg_ref_li.len());
-      let mut delim_extra_li = Vec::with_capacity(agg_ref_li.len());
-      let mut filter_extra_li = Vec::with_capacity(agg_ref_li.len());
-      let mut pos = base;
+      let mut pos = child_width.saturating_add(group_extra_cnt);
+      let mut push_extra = |pick: fn(&anydb_plan::AggItem) -> Option<ExprId>| {
+        let mut out = Vec::with_capacity(agg_ref_li.len());
+        for index in &agg_ref_li {
+          let entry = plan_ref
+            .agg_item_li
+            .get(*index as usize)
+            .and_then(pick)
+            .filter(|expr| !self.correlated_subquery_li(from_ref(expr)).is_empty())
+            .map(|expr| {
+              let entry = (expr, pos);
+              pos = pos.saturating_add(1);
+              entry
+            });
+          out.push(entry);
+        }
+        out
+      };
       for index in &agg_ref_li {
-        let item = plan_ref
-          .agg_item_li
-          .get(*index as usize)
-          .ok_or(Error::Invalid("aggregate item is out of range"))?;
-        let entry = item
-          .arg
-          .filter(|expr| !self.correlated_subquery_li(from_ref(expr)).is_empty())
-          .map(|expr| {
-            let entry = (expr, pos);
-            pos = pos.saturating_add(1);
-            entry
-          });
-        arg_extra_li.push(entry);
+        if plan_ref.agg_item_li.get(*index as usize).is_none() {
+          return Err(Error::Invalid("aggregate item is out of range"));
+        }
       }
-      for index in &agg_ref_li {
-        let item = plan_ref
-          .agg_item_li
-          .get(*index as usize)
-          .ok_or(Error::Invalid("aggregate item is out of range"))?;
-        let entry = item
-          .delim
-          .filter(|expr| !self.correlated_subquery_li(from_ref(expr)).is_empty())
-          .map(|expr| {
-            let entry = (expr, pos);
-            pos = pos.saturating_add(1);
-            entry
-          });
-        delim_extra_li.push(entry);
-      }
-      for index in &agg_ref_li {
-        let item = plan_ref
-          .agg_item_li
-          .get(*index as usize)
-          .ok_or(Error::Invalid("aggregate item is out of range"))?;
-        let entry = item
-          .filter
-          .filter(|expr| !self.correlated_subquery_li(from_ref(expr)).is_empty())
-          .map(|expr| {
-            let entry = (expr, pos);
-            pos = pos.saturating_add(1);
-            entry
-          });
-        filter_extra_li.push(entry);
-      }
+      let arg_extra_li = push_extra(|item| item.arg);
+      let delim_extra_li = push_extra(|item| item.delim);
+      let filter_extra_li = push_extra(|item| item.filter);
       (
         group_expr_li,
         extra_expr_li,
@@ -108,61 +85,25 @@ where
     }
     // A non-column grouping expression or an aggregate operand carrying a
     // correlated subquery is evaluated once and appended as a new column.
-    let append_cnt = extra_expr_li
-      .len()
-      .saturating_add(arg_extra_li.iter().filter(|entry| entry.is_some()).count())
-      .saturating_add(
-        delim_extra_li
-          .iter()
-          .filter(|entry| entry.is_some())
-          .count(),
-      )
-      .saturating_add(
-        filter_extra_li
-          .iter()
-          .filter(|entry| entry.is_some())
-          .count(),
-      );
+    let extra_operand_li: Vec<ExprId> = arg_extra_li
+      .iter()
+      .chain(&delim_extra_li)
+      .chain(&filter_extra_li)
+      .flatten()
+      .map(|&(expr, _)| expr)
+      .collect();
+    let append_cnt = extra_expr_li.len().saturating_add(extra_operand_li.len());
     if append_cnt > 0 {
-      let mut item_li = Vec::with_capacity(child_width.saturating_add(append_cnt));
-      for col in 0..child_width {
-        item_li.push(ScalarExpr::Col(col));
-      }
-      for expr in &extra_expr_li {
-        item_li.push(self.expr(*expr));
-      }
-      for (expr, _) in arg_extra_li.iter().flatten() {
-        item_li.push(self.expr(*expr));
-      }
-      for (expr, _) in delim_extra_li.iter().flatten() {
-        item_li.push(self.expr(*expr));
-      }
-      for (expr, _) in filter_extra_li.iter().flatten() {
-        item_li.push(self.expr(*expr));
-      }
+      let mut item_li: Vec<ScalarExpr> = (0..child_width).map(ScalarExpr::Col).collect();
       let mut out_ty = child.schema().to_vec();
       out_ty.extend(extra_ty_li);
-      for (expr, _) in arg_extra_li.iter().flatten() {
-        out_ty.push(PlanIr::as_ref(&self.plan).expr_ty(*expr).sql_type);
-      }
-      for (expr, _) in delim_extra_li.iter().flatten() {
-        out_ty.push(PlanIr::as_ref(&self.plan).expr_ty(*expr).sql_type);
-      }
-      for (expr, _) in filter_extra_li.iter().flatten() {
-        out_ty.push(PlanIr::as_ref(&self.plan).expr_ty(*expr).sql_type);
-      }
       let mut corr_li = Vec::new();
-      for expr in &extra_expr_li {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
+      for &expr in extra_expr_li.iter().chain(&extra_operand_li) {
+        item_li.push(self.expr(expr));
+        corr_li.extend(self.correlated_subquery_li(from_ref(&expr)));
       }
-      for (expr, _) in arg_extra_li.iter().flatten() {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
-      }
-      for (expr, _) in delim_extra_li.iter().flatten() {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
-      }
-      for (expr, _) in filter_extra_li.iter().flatten() {
-        corr_li.extend(self.correlated_subquery_li(from_ref(expr)));
+      for &expr in &extra_operand_li {
+        out_ty.push(PlanIr::as_ref(&self.plan).expr_ty(expr).sql_type);
       }
       if corr_li.is_empty() {
         child = PhysExec::<B>::Project(ProjectExec::new(Box::new(child), item_li, out_ty));
@@ -255,12 +196,35 @@ where
     }
   }
 
+  /// Extracts the inlined `Project` expressions sitting between `input` and a
+  /// pushed partial aggregate leaf, if any.
+  fn partial_aggregate_project(&self, input: PlanId) -> Option<Vec<ExprId>> {
+    let plan_ref = PlanIr::as_ref(&self.plan);
+    let mut current = input;
+    loop {
+      if self.leaf.borrow().partial_agg_layout(current).is_some() {
+        return None;
+      }
+      match plan_ref.node(current) {
+        Some(PlanNode::Filter { input, .. }) => current = *input,
+        Some(PlanNode::Project { item_li, .. }) => {
+          return plan_ref
+            .project_item_li
+            .get(item_li.start as usize..item_li.end as usize)
+            .map(|slice| slice.iter().map(|item| item.expr).collect());
+        }
+        _ => return None,
+      }
+    }
+  }
+
   /// Lowers an aggregate whose input leaf already returned partial states.
   fn build_partial_aggregate(
     &mut self,
     agg: AggregateNode,
     child: PhysExec<B>,
     layout: PartialAggLayout,
+    proj_li: Option<Vec<ExprId>>,
   ) -> Result<PhysExec<B>> {
     if child.schema() != layout.out_ty.as_slice() {
       return Err(Error::Invalid(
@@ -272,13 +236,20 @@ where
         "partial aggregate cannot carry grouping sets",
       ));
     }
-    let (group_expr_li, agg_ref_li, mut spec_li, agg_ty_li, distinct_arg) = {
+    let (raw_group_li, resolved_group_li, agg_ref_li, mut spec_li, agg_ty_li, distinct_arg) = {
       let plan_ref = PlanIr::as_ref(&self.plan);
-      let group_expr_li = plan_ref
+      let raw_group_li = plan_ref
         .expr_ref_li
         .get(agg.group_li.start as usize..agg.group_li.end as usize)
         .ok_or(Error::Invalid("grouping range is out of range"))?
         .to_vec();
+      let resolved_group_li = match proj_li.as_deref() {
+        Some(proj_li) => raw_group_li
+          .iter()
+          .map(|&expr| resolve_project_expr_exec(&plan_ref, expr, proj_li).unwrap_or(expr))
+          .collect(),
+        None => raw_group_li.clone(),
+      };
       let (agg_ref_li, spec_li, agg_ty_li) = self.compile_agg_spec(&agg)?;
       let mut distinct_arg: Option<ExprId> = None;
       for &agg_ref in &agg_ref_li {
@@ -294,9 +265,13 @@ where
             "partial aggregate only supports plain COUNT(DISTINCT)",
           ));
         }
-        let arg = item.arg.ok_or(Error::Invalid(
+        let raw_arg = item.arg.ok_or(Error::Invalid(
           "COUNT(DISTINCT) requires an argument expression",
         ))?;
+        let arg = proj_li
+          .as_deref()
+          .and_then(|proj_li| resolve_project_expr_exec(&plan_ref, raw_arg, proj_li))
+          .unwrap_or(raw_arg);
         match distinct_arg {
           Some(prev) if !expr_eq_plan(&plan_ref, prev, arg) => {
             return Err(Error::Invalid(
@@ -307,39 +282,18 @@ where
           None => distinct_arg = Some(arg),
         }
       }
-      (group_expr_li, agg_ref_li, spec_li, agg_ty_li, distinct_arg)
+      (
+        raw_group_li,
+        resolved_group_li,
+        agg_ref_li,
+        spec_li,
+        agg_ty_li,
+        distinct_arg,
+      )
     };
-    let (group_col_li, distinct_col) = if let Some(distinct_expr) = distinct_arg {
+    let (group_col_li, distinct_col, reduced_pushed_li) = {
       let plan_ref = PlanIr::as_ref(&self.plan);
-      let existing_pos = group_expr_li
-        .iter()
-        .position(|&group_expr| expr_eq_plan(&plan_ref, group_expr, distinct_expr));
-      if let Some(pos) = existing_pos {
-        if group_expr_li.len() != layout.group_col_li.len() {
-          return Err(Error::Invalid(
-            "partial aggregate group layout does not match the plan",
-          ));
-        }
-        (layout.group_col_li.clone(), Some(layout.group_col_li[pos]))
-      } else {
-        if group_expr_li.len().saturating_add(1) != layout.group_col_li.len() {
-          return Err(Error::Invalid(
-            "partial aggregate distinct group layout does not match the plan",
-          ));
-        }
-        let distinct_slot = layout.group_col_li[group_expr_li.len()];
-        (
-          layout.group_col_li[..group_expr_li.len()].to_vec(),
-          Some(distinct_slot),
-        )
-      }
-    } else {
-      if group_expr_li.len() != layout.group_col_li.len() {
-        return Err(Error::Invalid(
-          "partial aggregate group layout does not match the plan",
-        ));
-      }
-      (layout.group_col_li, None)
+      resolve_partial_group_layout(&plan_ref, &resolved_group_li, distinct_arg, &layout)?
     };
     let non_distinct_cnt = spec_li.iter().filter(|spec| !spec.distinct).count();
     if non_distinct_cnt != layout.agg_state_li.len() {
@@ -347,14 +301,15 @@ where
         "partial aggregate item layout does not match the plan",
       ));
     }
-    let mut out_ty = Vec::with_capacity(group_expr_li.len().saturating_add(agg_ty_li.len()));
+    let agg_group_li = reduced_pushed_li.as_deref().unwrap_or(&raw_group_li);
+    let mut agg_out_ty = Vec::with_capacity(agg_group_li.len().saturating_add(agg_ty_li.len()));
     {
       let plan_ref = PlanIr::as_ref(&self.plan);
-      for expr in &group_expr_li {
-        out_ty.push(plan_ref.expr_ty(*expr).sql_type);
+      for expr in agg_group_li {
+        agg_out_ty.push(plan_ref.expr_ty(*expr).sql_type);
       }
     }
-    out_ty.extend(agg_ty_li);
+    agg_out_ty.extend_from_slice(&agg_ty_li);
     let mut state_iter = layout.agg_state_li.into_iter();
     for spec in &mut spec_li {
       if spec.distinct {
@@ -383,19 +338,113 @@ where
         spec.partial = Some(state);
       }
     }
-    let group_cnt = group_expr_li.len();
-    let exec = PhysExec::<B>::Aggregate(Box::new(
+    let mut exec = PhysExec::<B>::Aggregate(Box::new(
       AggregateExec::new(
         Box::new(child),
         group_col_li,
         Vec::new(),
         spec_li,
-        out_ty,
+        agg_out_ty,
       )
       .with_work_mem(self.spill_budget(AGG_WORK_MEM))
       .with_spill(self.spill_manager(AGG_WORK_MEM)),
     ));
-    self.attach_aggregate_having(&agg, group_cnt, agg_ref_li, exec)
+    if let Some(pushed_li) = &reduced_pushed_li {
+      exec = self.wrap_reduced_group_project(
+        &raw_group_li,
+        &resolved_group_li,
+        pushed_li,
+        &agg_ty_li,
+        exec,
+      )?;
+    }
+    self.attach_aggregate_having(&agg, raw_group_li.len(), agg_ref_li, exec)
+  }
+
+  /// Restores derived grouping expressions above a reduced partial merge so
+  /// output columns match `raw_group_li` and overflow errors trigger before `HAVING`.
+  fn wrap_reduced_group_project(
+    &self,
+    raw_group_li: &[ExprId],
+    resolved_group_li: &[ExprId],
+    pushed_li: &[ExprId],
+    agg_ty_li: &[SqlType],
+    child: PhysExec<B>,
+  ) -> Result<PhysExec<B>> {
+    let plan_ref = PlanIr::as_ref(&self.plan);
+    let mut slot_kind_li = Vec::with_capacity(resolved_group_li.len());
+    let mut need_remap = false;
+    for &expr in resolved_group_li {
+      if let Some(pos) = pushed_li
+        .iter()
+        .position(|&kept| expr_eq_plan(&plan_ref, kept, expr))
+      {
+        slot_kind_li.push(Ok(pos));
+      } else {
+        need_remap = true;
+        slot_kind_li.push(Err(expr));
+      }
+    }
+    let remapped = if need_remap {
+      let mut scan_to_out: HashMap<u32, u32> = HashMap::default();
+      for (out_pos, &expr) in pushed_li.iter().enumerate() {
+        if let Some(ExprNode::Column(scan_slot)) = plan_ref.expr.node(expr) {
+          let out_slot = u32::try_from(out_pos)
+            .map_err(|_| Error::Invalid("pushed group column index overflows u32"))?;
+          scan_to_out.insert(*scan_slot, out_slot);
+        }
+      }
+      let mut remapped_plan = self.plan.as_ref().clone();
+      let mut visited = HashSet::default();
+      for entry in &slot_kind_li {
+        if let Err(expr) = *entry {
+          remap_expr_col_li(&mut remapped_plan, expr, &scan_to_out, &mut visited)?;
+        }
+      }
+      let remapped_rc = Rc::new(remapped_plan);
+      let (scratch, plan_seq) = scratch_of(&remapped_rc);
+      let slot = Rc::new(SlotValue {
+        param_li: self.param_li.clone(),
+        scratch: Some(scratch),
+        plan_seq,
+        subquery_shared: None,
+        outer_shared: self.outer_shared.clone(),
+        ..SlotValue::default()
+      });
+      Some((remapped_rc, slot))
+    } else {
+      None
+    };
+    let mut item_li = Vec::with_capacity(raw_group_li.len().saturating_add(agg_ty_li.len()));
+    for entry in slot_kind_li {
+      match entry {
+        Ok(pos) => item_li.push(ScalarExpr::Col(pos)),
+        Err(expr) => {
+          let Some((rc, slot)) = &remapped else {
+            return Err(Error::Invalid("missing remapped expression plan"));
+          };
+          item_li.push(ScalarExpr::Bound(Box::new(BoundScalar {
+            plan: Rc::clone(rc),
+            expr,
+            slot: Rc::clone(slot),
+          })));
+        }
+      }
+    }
+    let agg_base = pushed_li.len();
+    for agg_pos in 0..agg_ty_li.len() {
+      item_li.push(ScalarExpr::Col(agg_base.saturating_add(agg_pos)));
+    }
+    let mut final_out_ty = Vec::with_capacity(raw_group_li.len().saturating_add(agg_ty_li.len()));
+    for &expr in raw_group_li {
+      final_out_ty.push(plan_ref.expr_ty(expr).sql_type);
+    }
+    final_out_ty.extend_from_slice(agg_ty_li);
+    Ok(PhysExec::<B>::Project(ProjectExec::new(
+      Box::new(child),
+      item_li,
+      final_out_ty,
+    )))
   }
 
   /// Attaches the optional `HAVING` filter above one aggregate operator.
@@ -417,6 +466,235 @@ where
       }
     }
     Ok(exec)
+  }
+}
+
+type PartialGroupMatch = (Vec<usize>, Option<usize>);
+type ResolvedGroupLayout = (Vec<usize>, Option<usize>, Option<Vec<ExprId>>);
+
+/// Matches `resolved_group_li` and optional `distinct_arg` against the wire
+/// layout, falling back to functional-dependency reduction when derived keys
+/// were omitted from the pushed `PartialAgg`.
+fn resolve_partial_group_layout(
+  plan: &PlanRef<'_>,
+  resolved_group_li: &[ExprId],
+  distinct_arg: Option<ExprId>,
+  layout: &PartialAggLayout,
+) -> Result<ResolvedGroupLayout> {
+  if let Some((group_col_li, distinct_col)) =
+    match_group_layout(plan, resolved_group_li, distinct_arg, &layout.group_col_li)
+  {
+    return Ok((group_col_li, distinct_col, None));
+  }
+  let pushed_li = reconstruct_pushed_group_li(plan, resolved_group_li)?;
+  let Some((group_col_li, distinct_col)) =
+    match_group_layout(plan, &pushed_li, distinct_arg, &layout.group_col_li)
+  else {
+    return Err(Error::Invalid(if distinct_arg.is_some() {
+      "partial aggregate distinct group layout does not match the plan"
+    } else {
+      "partial aggregate group layout does not match the plan"
+    }));
+  };
+  if !pushed_li
+    .iter()
+    .zip(&group_col_li)
+    .all(|(&expr, &slot)| layout.out_ty.get(slot).copied() == Some(plan.expr_ty(expr).sql_type))
+  {
+    return Err(Error::Invalid("partial aggregate reduced group column type mismatch"));
+  }
+  Ok((group_col_li, distinct_col, Some(pushed_li)))
+}
+
+fn match_group_layout(
+  plan: &PlanRef<'_>,
+  group_li: &[ExprId],
+  distinct_arg: Option<ExprId>,
+  wire_li: &[usize],
+) -> Option<PartialGroupMatch> {
+  let Some(distinct_expr) = distinct_arg else {
+    return (group_li.len() == wire_li.len()).then(|| (wire_li.to_vec(), None));
+  };
+  if let Some(pos) = group_li.iter().position(|&e| expr_eq_plan(plan, e, distinct_expr)) {
+    return (group_li.len() == wire_li.len()).then(|| (wire_li.to_vec(), Some(wire_li[pos])));
+  }
+  (group_li.len().saturating_add(1) == wire_li.len())
+    .then(|| (wire_li[..group_li.len()].to_vec(), Some(wire_li[group_li.len()])))
+}
+
+/// Reconstructs the exact deduplicated `pushed_group_li` produced by the
+/// splitter's functional-dependency reduction rule.
+fn reconstruct_pushed_group_li(
+  plan: &PlanRef<'_>,
+  resolved_group_li: &[ExprId],
+) -> Result<Vec<ExprId>> {
+  let mut base_col_set = HashSet::default();
+  for &expr in resolved_group_li {
+    if let Some(ExprNode::Column(col)) = plan.expr.node(expr) {
+      base_col_set.insert(*col);
+    }
+  }
+  if base_col_set.is_empty() {
+    return Err(Error::Invalid(
+      "partial aggregate group layout does not match the plan",
+    ));
+  }
+  let mut pushed_li = Vec::with_capacity(base_col_set.len());
+  let mut seen_col_set = HashSet::default();
+  for &expr in resolved_group_li {
+    if let Some(ExprNode::Column(col)) = plan.expr.node(expr) {
+      if seen_col_set.insert(*col) {
+        pushed_li.push(expr);
+      }
+    } else if !is_func_dep_on_cols_plan(plan, expr, &base_col_set)
+      && !pushed_li.iter().any(|&kept| expr_eq_plan(plan, kept, expr))
+    {
+      pushed_li.push(expr);
+    }
+  }
+  Ok(pushed_li)
+}
+
+/// Resolves an expression over a direct `Project`'s output slots into raw scan slots.
+fn resolve_project_expr_exec(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  proj_li: &[ExprId],
+) -> Option<ExprId> {
+  match plan.expr.node(expr)? {
+    ExprNode::Column(slot) => proj_li.get(*slot as usize).copied(),
+    _ if expr_identity_on_project_exec(plan, expr, proj_li) => Some(expr),
+    _ => None,
+  }
+}
+
+fn expr_identity_on_project_exec(
+  plan: &PlanRef<'_>,
+  root: ExprId,
+  proj_li: &[ExprId],
+) -> bool {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      return false;
+    };
+    if let ExprNode::Column(slot) = node {
+      let same = proj_li
+        .get(*slot as usize)
+        .and_then(|item| plan.expr.node(*item))
+        .is_some_and(|item_node| matches!(item_node, ExprNode::Column(src) if *src == *slot));
+      if !same {
+        return false;
+      }
+      continue;
+    }
+    push_child_expr_li(plan, node, &mut stack);
+  }
+  true
+}
+
+fn is_func_dep_on_cols_plan(
+  plan: &PlanRef<'_>,
+  root: ExprId,
+  base_col_set: &HashSet<u32>,
+) -> bool {
+  let mut stack = vec![root];
+  let mut saw_col = false;
+  while let Some(id) = stack.pop() {
+    if plan.is_set_returning(id) {
+      return false;
+    }
+    let Some(node) = plan.expr.node(id) else {
+      return false;
+    };
+    match node {
+      ExprNode::Column(slot) => {
+        if !base_col_set.contains(slot) {
+          return false;
+        }
+        saw_col = true;
+      }
+      ExprNode::Param(slot)
+        if !matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Literal(_) | Slot::Param(_))
+        ) =>
+      {
+        return false;
+      }
+      ExprNode::FuncCall { id: func_id, .. }
+        if func_id.is_volatile()
+          || *func_id == FuncId::ExtFunc
+          || matches!(func_id, FuncId::SqlUdf(_)) =>
+      {
+        return false;
+      }
+      ExprNode::SqlUdf(_) => return false,
+      _ => {}
+    }
+    push_child_expr_li(plan, node, &mut stack);
+  }
+  saw_col
+}
+
+/// Rewrites every reachable `ExprNode::Column(scan_slot)` in `plan` to its
+/// corresponding `HashAggExec` output slot, visiting each `ExprId` at most once.
+fn remap_expr_col_li(
+  plan: &mut PlanIr,
+  root: ExprId,
+  scan_to_out: &HashMap<u32, u32>,
+  visited: &mut HashSet<ExprId>,
+) -> Result<()> {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    if !visited.insert(id) {
+      continue;
+    }
+    let Some(node) = plan.expr_node_li.get(id.index()).cloned() else {
+      return Err(Error::Invalid("expression node is out of range"));
+    };
+    if let ExprNode::Column(slot) = node {
+      let Some(&out_slot) = scan_to_out.get(&slot) else {
+        return Err(Error::Invalid(
+          "derived grouping expression references unpushed column",
+        ));
+      };
+      if let Some(target) = plan.expr_node_li.get_mut(id.index()) {
+        *target = ExprNode::Column(out_slot);
+      }
+      continue;
+    }
+    let plan_ref = PlanIr::as_ref(plan);
+    push_child_expr_li(&plan_ref, &node, &mut stack);
+  }
+  Ok(())
+}
+
+fn push_child_expr_li(plan: &PlanRef<'_>, node: &ExprNode, stack: &mut Vec<ExprId>) {
+  match node {
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+      stack.push(*arg);
+    }
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. }
+    | ExprNode::NullIf(left, right) => {
+      stack.push(*left);
+      stack.push(*right);
+    }
+    ExprNode::Case { when_li, default } => {
+      stack.push(*default);
+      if let Some(slice) = plan.expr.arg_slice(when_li.clone()) {
+        stack.extend(slice.iter().copied());
+      }
+    }
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+      if let Some(slice) = plan.expr.arg_slice(range.clone()) {
+        stack.extend(slice.iter().copied());
+      }
+    }
+    _ => {}
   }
 }
 
@@ -450,101 +728,64 @@ fn expr_eq_plan(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
       (ExprNode::Uuid(x), ExprNode::Uuid(y)) if x == y => {}
       (ExprNode::Column(x), ExprNode::Column(y)) if x == y => {}
       (ExprNode::Param(x), ExprNode::Param(y)) if x == y => {}
-      (
-        ExprNode::Unary { op: op_a, arg: arg_a },
-        ExprNode::Unary { op: op_b, arg: arg_b },
-      ) if op_a == op_b => stack.push((*arg_a, *arg_b)),
-      (
-        ExprNode::Binary {
-          op: op_a,
-          left: la,
-          right: ra,
-        },
-        ExprNode::Binary {
-          op: op_b,
-          left: lb,
-          right: rb,
-        },
-      ) if op_a == op_b => {
-        stack.push((*la, *lb));
-        stack.push((*ra, *rb));
+      (ExprNode::Unary { op: oa, arg: aa }, ExprNode::Unary { op: ob, arg: ab }) if oa == ob => {
+        stack.push((*aa, *ab));
       }
+      (
+        ExprNode::Binary { op: oa, left: la, right: ra },
+        ExprNode::Binary { op: ob, left: lb, right: rb },
+      ) if oa == ob => stack.extend([(*la, *lb), (*ra, *rb)]),
       (ExprNode::And(la, ra), ExprNode::And(lb, rb))
-      | (ExprNode::Or(la, ra), ExprNode::Or(lb, rb)) => {
-        stack.push((*la, *lb));
-        stack.push((*ra, *rb));
+      | (ExprNode::Or(la, ra), ExprNode::Or(lb, rb))
+      | (ExprNode::NullIf(la, ra), ExprNode::NullIf(lb, rb)) => {
+        stack.extend([(*la, *lb), (*ra, *rb)]);
       }
       (ExprNode::Not(xa), ExprNode::Not(xb)) => stack.push((*xa, *xb)),
       (
-        ExprNode::IsDistinct {
-          left: la,
-          right: ra,
-          negated: na,
-        },
-        ExprNode::IsDistinct {
-          left: lb,
-          right: rb,
-          negated: nb,
-        },
-      ) if na == nb => {
-        stack.push((*la, *lb));
-        stack.push((*ra, *rb));
-      }
+        ExprNode::IsDistinct { left: la, right: ra, negated: na },
+        ExprNode::IsDistinct { left: lb, right: rb, negated: nb },
+      ) if na == nb => stack.extend([(*la, *lb), (*ra, *rb)]),
       (
-        ExprNode::Cast {
-          arg: aa,
-          to: ta,
-          type_mod: ma,
-        },
-        ExprNode::Cast {
-          arg: ab,
-          to: tb,
-          type_mod: mb,
-        },
+        ExprNode::Cast { arg: aa, to: ta, type_mod: ma },
+        ExprNode::Cast { arg: ab, to: tb, type_mod: mb },
       ) if ta == tb && ma == mb => stack.push((*aa, *ab)),
-      (
-        ExprNode::FuncCall {
-          id: fa,
-          arg_li: ra,
-        },
-        ExprNode::FuncCall {
-          id: fb,
-          arg_li: rb,
-        },
-      ) if fa == fb => {
-        let (Some(sa), Some(sb)) = (
+      (ExprNode::FuncCall { id: fa, arg_li: ra }, ExprNode::FuncCall { id: fb, arg_li: rb })
+        if fa == fb =>
+      {
+        if !push_eq_arg_li(
           plan.expr.arg_slice(ra.clone()),
           plan.expr.arg_slice(rb.clone()),
-        ) else {
+          &mut stack,
+        ) {
           return false;
-        };
-        if sa.len() != sb.len() {
-          return false;
-        }
-        for (&ca, &cb) in sa.iter().zip(sb.iter()) {
-          stack.push((ca, cb));
         }
       }
       (ExprNode::Coalesce(ra), ExprNode::Coalesce(rb)) => {
-        let (Some(sa), Some(sb)) = (
+        if !push_eq_arg_li(
           plan.expr.arg_slice(ra.clone()),
           plan.expr.arg_slice(rb.clone()),
-        ) else {
-          return false;
-        };
-        if sa.len() != sb.len() {
+          &mut stack,
+        ) {
           return false;
         }
-        for (&ca, &cb) in sa.iter().zip(sb.iter()) {
-          stack.push((ca, cb));
-        }
-      }
-      (ExprNode::NullIf(la, ra), ExprNode::NullIf(lb, rb)) => {
-        stack.push((*la, *lb));
-        stack.push((*ra, *rb));
       }
       _ => return false,
     }
   }
+  true
+}
+
+fn push_eq_arg_li(
+  sa: Option<&[ExprId]>,
+  sb: Option<&[ExprId]>,
+  stack: &mut Vec<(ExprId, ExprId)>,
+) -> bool {
+  let (Some(sa), Some(sb)) = (sa, sb) else {
+    return false;
+  };
+  if sa.len() != sb.len() {
+    return false;
+  }
+  stack.extend(sa.iter().copied().zip(sb.iter().copied()));
   true
 }

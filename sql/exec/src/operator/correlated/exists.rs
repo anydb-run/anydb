@@ -1,4 +1,5 @@
 use super::*;
+use super::exists_int::init_decorrelated_exists_int;
 use super::key::{
   direct_col_slot, encode_inner_key_into_agg, encode_inner_key_slot_li, encode_inner_key_sync,
   eval_key_expr_sync, expr_has_column, expr_summary_deterministic, is_inner_payload_col,
@@ -410,8 +411,12 @@ fn binary_ne_safe(ty: SqlType) -> bool {
   )
 }
 
-/// Recognizes `payload[0] <> outer[col]` (or reversed) for exact types.
-pub(super) fn exists_ne_outer_col(residual: &Predicate, payload_width: usize) -> Option<usize> {
+/// Recognizes `payload[0] <> outer[col]` (or reversed) for exact types and
+/// returns `(outer_col, sql_type)`.
+pub(super) fn exists_ne_outer_col_ty(
+  residual: &Predicate,
+  payload_width: usize,
+) -> Option<(usize, SqlType)> {
   if payload_width != 1 {
     return None;
   }
@@ -446,9 +451,17 @@ pub(super) fn exists_ne_outer_col(residual: &Predicate, payload_width: usize) ->
     return None;
   };
   match plan_ref.slot_li.get(*slot as usize)? {
-    Slot::OuterRef(reference) if reference.depth == 1 => Some(reference.col_slot as usize),
+    Slot::OuterRef(reference) if reference.depth == 1 => {
+      Some((reference.col_slot as usize, left_ty))
+    }
     _ => None,
   }
+}
+
+/// Recognizes `payload[0] <> outer[col]` (or reversed) for exact types.
+#[inline]
+pub(super) fn exists_ne_outer_col(residual: &Predicate, payload_width: usize) -> Option<usize> {
+  exists_ne_outer_col_ty(residual, payload_width).map(|(col, _)| col)
 }
 
 /// Evaluates `inner_col <> outer_col` against a compact `TwoDistinct` table.
@@ -571,7 +584,10 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
   exists: &mut DecorrelatedExists<B>,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
-  if exists.set.is_some() || exists.row_map.is_some() {
+  if exists.int_table.is_some() || exists.set.is_some() || exists.row_map.is_some() {
+    return Ok(());
+  }
+  if init_decorrelated_exists_int(exists, ctx).await? {
     return Ok(());
   }
   let payload_mode = exists.residual.is_some();

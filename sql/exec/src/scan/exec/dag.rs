@@ -28,7 +28,8 @@ pub struct TiKvDagExec<B: KvClient = TiKvClient> {
   epoch: Option<EpochSource<B>>,
   paging_size: u32,
   is_cop_cache: bool,
-  pending: VecDeque<DataChunk>,
+  active_batch: Option<CoprBatch>,
+  batch_cursor: usize,
   stream: Option<CoprStream<B>>,
 }
 
@@ -65,7 +66,8 @@ impl<B: KvClient> TiKvDagExec<B> {
       epoch: None,
       paging_size: 0,
       is_cop_cache: false,
-      pending: VecDeque::new(),
+      active_batch: None,
+      batch_cursor: 0,
       stream: None,
     }
   }
@@ -188,7 +190,8 @@ impl<B: KvClient> TiKvDagExec<B> {
   pub fn reset(&mut self) {
     self.range_index = 0;
     self.cursor = self.range_start();
-    self.pending.clear();
+    self.active_batch = None;
+    self.batch_cursor = 0;
     self.stream = None;
   }
 
@@ -197,8 +200,24 @@ impl<B: KvClient> TiKvDagExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
     loop {
-      if !self.pending.is_empty() {
-        return Ok(Some(self.drain_pending()?));
+      if let Some(batch) = self.active_batch.as_ref() {
+        let total = batch.row_cnt();
+        let remaining = total.saturating_sub(self.batch_cursor);
+        let take = DEFAULT_CHUNK_ROW_CNT.min(remaining);
+        let chunk = copr_chunk_slice(
+          batch,
+          self.batch_cursor,
+          take,
+          &self.out_ty,
+          &[],
+          &self.numeric_scale_li,
+        )?;
+        self.batch_cursor = self.batch_cursor.saturating_add(take);
+        if self.batch_cursor >= total {
+          self.active_batch = None;
+          self.batch_cursor = 0;
+        }
+        return Ok(Some(chunk));
       }
       if self.range_index >= self.range_li.len() {
         return Ok(None);
@@ -245,22 +264,11 @@ impl<B: KvClient> TiKvDagExec<B> {
       if batch.row_cnt() == 0 {
         continue;
       }
-      let chunk = copr_chunk_of(&batch, &self.out_ty, &[], &self.numeric_scale_li)?;
-      self.pending = VecDeque::from([chunk]);
+      self.active_batch = Some(batch);
+      self.batch_cursor = 0;
       // A stream only advances its own cursor; do not advance the logical range
       // here or the remaining pages of this range would be skipped.
     }
-  }
-
-  fn drain_pending(&mut self) -> Result<DataChunk> {
-    let front = self.pending.front_mut().ok_or(Error::RowWidth)?;
-    let head = front
-      .split_off_front(DEFAULT_CHUNK_ROW_CNT)?
-      .ok_or(Error::RowWidth)?;
-    if front.is_empty() {
-      self.pending.pop_front();
-    }
-    Ok(head)
   }
 }
 

@@ -2,6 +2,8 @@
 mod exec;
 #[path = "correlated/exists.rs"]
 mod exists;
+#[path = "correlated/exists_int.rs"]
+mod exists_int;
 #[path = "correlated/in_plan.rs"]
 mod in_plan;
 #[path = "correlated/in_probe.rs"]
@@ -29,15 +31,18 @@ pub use plan::{
   DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified, DecorrelatedScalarAgg, OuterKeyExpr,
 };
 pub use prefix::PREFIX_EXISTS_KEY_LIMIT;
+pub(crate) use exists_int::exists_int_key_kind;
 pub(crate) use key::direct_col_slot;
 pub(crate) use prefix::PkExistsProbe;
 
-use exists::{exists_residual_match, init_decorrelated_exists};
+use exists::{exists_ne_outer_col, exists_residual_match, init_decorrelated_exists};
+use exists_int::{probe_exists_int_chunk, probe_exists_int_row};
 use in_probe::{
   in_probe_async, init_decorrelated_in, probe_decorrelated_in, row_in_probe_async,
 };
 use key::{encode_outer_col_key_into, encode_outer_key_into};
 use plan::ScalarAggKey;
+use prefix::fill_outer_stack;
 use quantified::{
   init_decorrelated_quantified, probe_decorrelated_quantified, quantified_probe_async,
 };
@@ -168,30 +173,7 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
       }
       CorrelatedExecMode::HashExists(exists) => {
         init_decorrelated_exists(exists, ctx).await?;
-        let outer_direct = exists
-          .outer_key_li
-          .iter()
-          .all(|key| matches!(key, OuterKeyExpr::Col(_)));
-        let key_ready = if outer_direct {
-          encode_outer_col_key_into(&exists.outer_key_li, row, &mut scalar_key_buf)
-        } else {
-          encode_outer_key_into(&exists.outer_key_li, row, &mut key_buf, ctx).await?
-        };
-        let hit = if key_ready {
-          let key = if outer_direct {
-            scalar_key_buf.as_slice()
-          } else {
-            key_buf.as_slice()
-          };
-          match (&exists.residual, &exists.row_map) {
-            (Some(residual), Some(row_map)) => {
-              exists_residual_match(row_map, key, row, residual, ctx)?
-            }
-            _ => exists.set.as_ref().is_some_and(|set| set.contains(key)),
-          }
-        } else {
-          false
-        };
+        let hit = probe_exists_hash_row(exists, row, &mut scalar_key_buf, &mut key_buf, ctx).await?;
         OwnedDatum::Bool(hit)
       }
       CorrelatedExecMode::HashScalarAgg(agg) => {
@@ -351,6 +333,77 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
     publish_subquery(subquery, plan.index, value);
   }
   Ok(())
+}
+
+/// Probes one outer row against an already-initialized `HashExists` table.
+async fn probe_exists_hash_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exists: &DecorrelatedExists<B>,
+  row: &[OwnedDatum],
+  scalar_key_buf: &mut ScalarAggKey,
+  key_buf: &mut Vec<u8>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<bool> {
+  if let Some(table) = exists.int_table.as_ref() {
+    return probe_exists_int_row(table, &exists.outer_key_li, row, ctx).await;
+  }
+  let outer_direct = exists
+    .outer_key_li
+    .iter()
+    .all(|key| matches!(key, OuterKeyExpr::Col(_)));
+  let key_ready = if outer_direct {
+    encode_outer_col_key_into(&exists.outer_key_li, row, scalar_key_buf)
+  } else {
+    encode_outer_key_into(&exists.outer_key_li, row, key_buf, ctx).await?
+  };
+  if !key_ready {
+    return Ok(false);
+  }
+  let key = if outer_direct {
+    scalar_key_buf.as_slice()
+  } else {
+    key_buf.as_slice()
+  };
+  match (&exists.residual, &exists.row_map) {
+    (Some(residual), Some(row_map)) => exists_residual_match(row_map, key, row, residual, ctx),
+    _ => Ok(exists.set.as_ref().is_some_and(|set| set.contains(key))),
+  }
+}
+
+/// Probes one outer `DataChunk` against an already-initialized `HashExists` table.
+pub(super) async fn probe_exists_hash_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exists: &DecorrelatedExists<B>,
+  chunk: &DataChunk,
+  outer: Option<&OuterRowCell>,
+  parent_outer: Option<&OuterRowCell>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<Vec<bool>> {
+  if let Some(table) = exists.int_table.as_ref() {
+    return probe_exists_int_chunk(table, &exists.outer_key_li, chunk, outer, parent_outer, ctx)
+      .await;
+  }
+  let row_cnt = chunk.row_len();
+  let mut hits = vec![false; row_cnt];
+  let outer_direct = exists
+    .outer_key_li
+    .iter()
+    .all(|key| matches!(key, OuterKeyExpr::Col(_)));
+  let residual_direct = match exists.residual.as_ref() {
+    None => true,
+    Some(residual) => exists_ne_outer_col(residual, exists.payload_li.len()).is_some(),
+  };
+  let needs_outer = !outer_direct || !residual_direct;
+  let mut scalar_key_buf = ScalarAggKey::new();
+  let mut key_buf = Vec::new();
+  let mut row_buf = DataRow::new();
+  for (row_index, hit) in hits.iter_mut().enumerate() {
+    ctx.tick(row_index)?;
+    chunk.fill_row(row_index, &mut row_buf);
+    if needs_outer {
+      fill_outer_stack(outer, parent_outer, &row_buf);
+    }
+    *hit = probe_exists_hash_row(exists, &row_buf, &mut scalar_key_buf, &mut key_buf, ctx).await?;
+  }
+  Ok(hits)
 }
 
 impl<B: KvClient> ExecutorMeta for CorrelatedSubqueryExec<B> {

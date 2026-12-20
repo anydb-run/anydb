@@ -1,6 +1,22 @@
 //! Aggregate pushdown analysis.
 
+use anydb_expr::FuncId;
+use ihash::{HashSet, HashSetExt};
+
 use super::*;
+
+/// Outcome of resolving and optionally reducing grouping expressions onto
+/// pushable base column keys.
+pub(crate) enum GroupReduce {
+  /// Every grouping expression is pushable or functionally dependent on
+  /// pushable base column keys.
+  Ok {
+    /// Deduplicated grouping keys to push into TiKV `PartialAgg`.
+    pushed_li: Vec<ExprId>,
+  },
+  /// At least one grouping expression cannot be pushed or reduced.
+  Err(&'static str),
+}
 
 /// Classifies one logical aggregate for TiKV pushdown.
 pub fn analyze_aggregate(
@@ -28,20 +44,13 @@ pub(crate) fn analyze_aggregate_inner(
   if !agg.grouping_set_li.is_empty() {
     return reject("GROUPING SETS, ROLLUP or CUBE");
   }
-  for index in agg.group_li.start..agg.group_li.end {
-    let Some(raw_expr) = plan.expr_ref_li.get(index as usize) else {
-      continue;
-    };
-    let expr = match proj_li {
-      Some(proj_li) => match resolve_agg_project_expr(plan, *raw_expr, proj_li) {
-        Some(resolved) => resolved,
-        None => return reject("projection above scan cannot be inlined"),
-      },
-      None => *raw_expr,
-    };
-    if let Some(reason) = group_key_blacklist(plan, expr, hint_li) {
-      return reject(reason);
-    }
+  let raw_group_li = group_expr_li(plan, agg);
+  if let GroupReduce::Err(reason) =
+    reduce_group_keys(plan, &raw_group_li, proj_li, |expr| {
+      group_key_blacklist(plan, expr, hint_li)
+    })
+  {
+    return reject(reason);
   }
   let mut partial: Option<PartialAggKind> = None;
   let mut two_stage = false;
@@ -164,6 +173,150 @@ pub(crate) fn single_distinct_count_expr(
     }
   }
   found
+}
+
+/// Resolves grouping expressions (optionally through `proj_li`) and reduces
+/// them onto pushable base column keys whenever every blocked expression is a
+/// pure deterministic function of those base columns.
+pub(crate) fn reduce_group_keys(
+  plan: &PlanRef<'_>,
+  raw_group_li: &[ExprId],
+  proj_li: Option<&[ExprId]>,
+  is_key_safe: impl Fn(ExprId) -> Option<&'static str>,
+) -> GroupReduce {
+  let mut resolved_li = Vec::with_capacity(raw_group_li.len());
+  for &raw_expr in raw_group_li {
+    let expr = match proj_li {
+      Some(proj_li) => match resolve_agg_project_expr(plan, raw_expr, proj_li) {
+        Some(resolved) => resolved,
+        None => return GroupReduce::Err("projection above scan cannot be inlined"),
+      },
+      None => raw_expr,
+    };
+    resolved_li.push(expr);
+  }
+  let mut base_col_set = HashSet::new();
+  let mut safe_li = Vec::with_capacity(resolved_li.len());
+  let mut first_err: Option<&'static str> = None;
+  for &expr in &resolved_li {
+    match is_key_safe(expr) {
+      None => {
+        if let Some(ExprNode::Column(col)) = plan.expr.node(expr) {
+          base_col_set.insert(*col);
+        }
+        safe_li.push(None);
+      }
+      Some(reason) => {
+        if first_err.is_none() {
+          first_err = Some(reason);
+        }
+        safe_li.push(Some(reason));
+      }
+    }
+  }
+  let Some(err_reason) = first_err else {
+    return GroupReduce::Ok {
+      pushed_li: resolved_li,
+    };
+  };
+  if base_col_set.is_empty() {
+    return GroupReduce::Err(err_reason);
+  }
+  let mut pushed_li: Vec<ExprId> = Vec::with_capacity(base_col_set.len());
+  let mut seen_col_set = HashSet::with_capacity(base_col_set.len());
+  for (&expr, &err) in resolved_li.iter().zip(safe_li.iter()) {
+    if let Some(ExprNode::Column(col)) = plan.expr.node(expr) {
+      if let Some(reason) = err {
+        return GroupReduce::Err(reason);
+      }
+      if seen_col_set.insert(*col) {
+        pushed_li.push(expr);
+      }
+    } else if is_func_dep_on_cols(plan, expr, &base_col_set) {
+      // Derived expression is uniquely determined by `base_col_set`; omit it
+      // from the pushed key and recompute it locally after merging.
+    } else if let Some(reason) = err {
+      return GroupReduce::Err(reason);
+    } else if !pushed_li.iter().any(|&kept| expr_eq(plan, kept, expr)) {
+      pushed_li.push(expr);
+    }
+  }
+  GroupReduce::Ok { pushed_li }
+}
+
+/// Whether `root` is a pure deterministic scalar expression that references at
+/// least one column and whose column references are all contained in
+/// `base_col_set`.
+pub(crate) fn is_func_dep_on_cols(
+  plan: &PlanRef<'_>,
+  root: ExprId,
+  base_col_set: &HashSet<u32>,
+) -> bool {
+  let mut ok = true;
+  let mut saw_col = false;
+  visit_expr(plan, root, &mut |id, node| {
+    if !ok {
+      return;
+    }
+    if plan.is_set_returning(id) {
+      ok = false;
+      return;
+    }
+    match node {
+      ExprNode::Column(slot) => {
+        if !base_col_set.contains(slot) {
+          ok = false;
+          return;
+        }
+        saw_col = true;
+      }
+      ExprNode::Param(slot) => {
+        if !matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Literal(_) | Slot::Param(_))
+        ) {
+          ok = false;
+        }
+      }
+      ExprNode::FuncCall { id: func_id, .. } => {
+        if func_id.is_volatile()
+          || *func_id == FuncId::ExtFunc
+          || matches!(func_id, FuncId::SqlUdf(_))
+        {
+          ok = false;
+        }
+      }
+      ExprNode::SqlUdf(_) => ok = false,
+      ExprNode::Null
+      | ExprNode::Bool(_)
+      | ExprNode::Int1(_)
+      | ExprNode::Uint1(_)
+      | ExprNode::Int2(_)
+      | ExprNode::Uint2(_)
+      | ExprNode::Int4(_)
+      | ExprNode::Uint4(_)
+      | ExprNode::Int8(_)
+      | ExprNode::Uint8(_)
+      | ExprNode::Int128(_)
+      | ExprNode::Uint128(_)
+      | ExprNode::Float4(_)
+      | ExprNode::Float8(_)
+      | ExprNode::Text(_)
+      | ExprNode::Bytea(_)
+      | ExprNode::Uuid(_)
+      | ExprNode::Unary { .. }
+      | ExprNode::Binary { .. }
+      | ExprNode::And(..)
+      | ExprNode::Or(..)
+      | ExprNode::Not(_)
+      | ExprNode::IsDistinct { .. }
+      | ExprNode::Case { .. }
+      | ExprNode::Coalesce(_)
+      | ExprNode::NullIf(..)
+      | ExprNode::Cast { .. } => {}
+    }
+  });
+  ok && saw_col
 }
 
 /// Resolves an expression over a direct `Project`'s output slots into an

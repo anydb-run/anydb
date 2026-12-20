@@ -16,36 +16,38 @@ fn type_mismatch_error() -> Error {
   Error::Invalid("coprocessor value does not match the declared SQL type")
 }
 
-/// Projects one flat coprocessor batch straight into typed column lanes.
+/// Projects one slice of a flat coprocessor batch into typed column lanes.
 ///
-/// Rows stay row-major-flat in [`CoprBatch`], so this is the single projection
-/// from the wire layout into the executor's columnar batch; no intermediate
-/// owning row vector is built.
-pub fn copr_chunk_of(
+/// Only rows in `[start_row, (start_row + row_cnt).min(batch.row_cnt()))` are
+/// materialized, so callers can drain a large region batch one executor chunk
+/// at a time without splitting an oversized [`DataChunk`].
+pub fn copr_chunk_slice(
   batch: &CoprBatch,
+  start_row: usize,
+  row_cnt: usize,
   out_ty: &[SqlType],
   default_li: &[Option<OwnedDatum>],
   numeric_scale_li: &[Option<u16>],
 ) -> Result<DataChunk> {
+  let total = batch.row_cnt();
+  let start = start_row.min(total);
+  let end = start.saturating_add(row_cnt).min(total);
+  let take_cnt = end.saturating_sub(start);
   // A zero-width projection still counts the scanned rows, so it cannot go
   // through the column-list constructor.
   if out_ty.is_empty() {
-    return DataChunk::with_row_cnt(Vec::new(), batch.row_cnt());
+    return DataChunk::with_row_cnt(Vec::new(), take_cnt);
   }
-  let mut chunk = DataChunk::with_lane_capacity(out_ty.to_vec(), batch.row_cnt());
-  let mut row_cnt = 0usize;
-  for row in batch.row_li_iter() {
+  let mut chunk = DataChunk::with_lane_capacity(out_ty.to_vec(), take_cnt);
+  let mut emitted = 0usize;
+  for row in (start..end).filter_map(|index| batch.row(index)) {
     for (index, ty) in out_ty.iter().enumerate() {
       let numeric_scale = numeric_scale_li.get(index).copied().flatten();
       match row.col_li.get(index) {
         Some(value) => {
-          // Copy text and binary payloads straight into the lane; only a type
-          // conversion or a numeric scale restore needs an owning datum.
-          let borrowed = numeric_scale
-            .is_none()
-            .then(|| copr_borrowed(value, *ty))
-            .flatten();
-          if let Some(datum) = borrowed {
+          // Borrow payloads whose wire layout and scale already match the
+          // declared column type; only a conversion or rescale allocates.
+          if let Some(datum) = copr_borrowed(value, *ty, numeric_scale) {
             chunk.push_cell(index, datum)?;
           } else {
             let value = copr_value(value, *ty)?;
@@ -64,15 +66,40 @@ pub fn copr_chunk_of(
         }
       }
     }
-    row_cnt = row_cnt.saturating_add(1);
+    emitted = emitted.saturating_add(1);
   }
-  chunk.finish_row_cnt(row_cnt);
+  chunk.finish_row_cnt(emitted);
   Ok(chunk)
 }
 
+/// Projects one flat coprocessor batch straight into typed column lanes.
+///
+/// Rows stay row-major-flat in [`CoprBatch`], so this is the single projection
+/// from the wire layout into the executor's columnar batch; no intermediate
+/// owning row vector is built.
+pub fn copr_chunk_of(
+  batch: &CoprBatch,
+  out_ty: &[SqlType],
+  default_li: &[Option<OwnedDatum>],
+  numeric_scale_li: &[Option<u16>],
+) -> Result<DataChunk> {
+  copr_chunk_slice(
+    batch,
+    0,
+    batch.row_cnt(),
+    out_ty,
+    default_li,
+    numeric_scale_li,
+  )
+}
+
 /// Borrows one wire payload without allocating when it already matches the
-/// declared type.
-fn copr_borrowed<'a>(value: &'a CoprValue, ty: SqlType) -> Option<Datum<'a>> {
+/// declared type and scale.
+fn copr_borrowed<'a>(
+  value: &'a CoprValue,
+  ty: SqlType,
+  numeric_scale: Option<u16>,
+) -> Option<Datum<'a>> {
   match value {
     CoprValue::Text(raw) if ty == SqlType::Bpchar => from_utf8(raw.as_ref())
       .ok()
@@ -81,7 +108,10 @@ fn copr_borrowed<'a>(value: &'a CoprValue, ty: SqlType) -> Option<Datum<'a>> {
     CoprValue::Bytea(raw) if matches!(ty, SqlType::Bytea | SqlType::Raw | SqlType::Blob) => {
       Some(Datum::Bytea(raw.as_ref()))
     }
-    CoprValue::Decimal(decimal) if matches!(ty, SqlType::Numeric | SqlType::Money) => {
+    CoprValue::Decimal(decimal)
+      if matches!(ty, SqlType::Numeric | SqlType::Money)
+        && numeric_scale.is_none_or(|scale| decimal.scale() == Some(i64::from(scale))) =>
+    {
       Some(Datum::Numeric(decimal))
     }
     CoprValue::Vector(item_li) if ty == SqlType::Vector => Some(Datum::Vector(item_li.as_slice())),

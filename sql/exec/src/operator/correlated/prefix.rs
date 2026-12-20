@@ -2,7 +2,7 @@ use anydb_catalog::TableMeta;
 
 use super::*;
 use crate::scan::encode_pk_prefix_ordered;
-use super::exists::{TwoDistinctState, exists_ne_outer_col};
+use super::exists::{TwoDistinctState, exists_ne_outer_col, init_decorrelated_exists};
 use super::key::direct_col_slot;
 use super::plan::*;
 
@@ -14,10 +14,14 @@ type PrefixKey = SmallVec<[u8; 16]>;
 pub const PREFIX_EXISTS_KEY_LIMIT: usize = 1 << 16;
 /// Upper bound on distinct outer keys per partial primary-key probe chunk.
 ///
-/// Matches `scan_multi`'s concurrent command capacity (`16 * 64 = 1024`) so
-/// batch probes saturate per-store pipelines without falling back to a full
-/// inner scan.
-const PREFIX_EXISTS_RANGE_KEY_LIMIT: usize = 1024;
+/// Kept bounded at `128` so partial-key prefix probes stay polite to per-store
+/// command pipelines while high-cardinality outer inputs switch to `HashExists`.
+const PREFIX_EXISTS_RANGE_KEY_LIMIT: usize = 128;
+/// Cumulative distinct outer keys beyond which a non-point `prefix_probe`
+/// switches adaptively to a single-pass `HashExists` table.
+pub(crate) const ADAPTIVE_HASH_SWITCH_KEY_CNT: usize = 2048;
+/// Minimum `work_mem` required before attempting an adaptive `HashExists` switch.
+pub(crate) const ADAPTIVE_HASH_MIN_WORK_MEM: usize = 8 * 1024 * 1024;
 /// Upper bound on rows decoded from one prefix range page.
 const PREFIX_EXISTS_PAGE_ROW_LIMIT: usize = 256;
 /// Conservative minimum row size used to size the first range page.
@@ -127,6 +131,9 @@ pub(crate) struct PkExistsProbe<B: KvClient = TiKvClient> {
   max_row_byte: usize,
   hit_cache: HashMap<PrefixKey, bool>,
   two_distinct_cache: HashMap<PrefixKey, Option<TwoDistinctState>>,
+  /// Distinct non-point outer keys seen across batches, capped at
+  /// `ADAPTIVE_HASH_SWITCH_KEY_CNT + 1` so cache eviction cannot reset the count.
+  seen_key_set: HashSet<PrefixKey>,
 }
 
 impl<B: KvClient> PkExistsProbe<B> {
@@ -148,6 +155,7 @@ impl<B: KvClient> PkExistsProbe<B> {
       max_row_byte: 0,
       hit_cache: HashMap::default(),
       two_distinct_cache: HashMap::default(),
+      seen_key_set: HashSet::default(),
     }
   }
 
@@ -155,6 +163,7 @@ impl<B: KvClient> PkExistsProbe<B> {
     self.max_row_byte = 0;
     self.hit_cache.clear();
     self.two_distinct_cache.clear();
+    self.seen_key_set.clear();
   }
 }
 
@@ -358,10 +367,16 @@ impl<B: KvClient> DecorrelatedExists<B> {
     self.prefix_probe.is_some()
   }
 
+  /// Whether a hash-decorrelated table is already initialized.
+  pub(super) fn hash_ready(&self) -> bool {
+    self.int_table.is_some() || self.set.is_some() || self.row_map.is_some()
+  }
+
   /// Probes one outer batch by primary-key point lookups or prefix ranges.
   ///
-  /// Uncached keys are split into bounded chunks so a large outer batch never
-  /// falls back to a full inner-table scan that can exceed `work_mem`.
+  /// Non-point prefix probes track cumulative distinct outer keys across
+  /// batches and switch to `HashExists` once past [`ADAPTIVE_HASH_SWITCH_KEY_CNT`]
+  /// under sufficient `work_mem`, returning `Ok(None)` when the switch succeeds.
   pub(super) async fn probe_prefix_batch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     rows: &[DataRow],
@@ -369,6 +384,81 @@ impl<B: KvClient> DecorrelatedExists<B> {
     parent_outer: Option<&OuterRowCell>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<Vec<bool>>> {
+    let row_cnt = rows.len();
+    if self.prefix_probe.is_none() {
+      return Ok(None);
+    }
+    if row_cnt == 0 {
+      return Ok(Some(Vec::new()));
+    }
+    let residual_mode = self.residual.is_some();
+    let td_spec = two_distinct_spec(self.residual.as_ref(), self.payload_li.as_slice());
+    let has_inner = self.inner.is_some();
+    let can_switch = has_inner && !self.hash_fallback_disabled && ctx.work_mem >= ADAPTIVE_HASH_MIN_WORK_MEM;
+    let mut row_slot_li: Vec<Option<usize>> = vec![None; row_cnt];
+    let mut key_map: HashMap<PrefixKey, usize> = HashMap::with_capacity(row_cnt);
+    let mut key_li: Vec<ProbeKey> = Vec::with_capacity(row_cnt);
+    let mut should_switch;
+    {
+      let Some(probe) = self.prefix_probe.as_mut() else {
+        return Ok(None);
+      };
+      let point_key = probe.point_key;
+      let direct_outer = probe
+        .outer_key_li
+        .iter()
+        .all(|key| matches!(key, OuterKeyExpr::Col(_)));
+      let need_outer_stack = !direct_outer || (residual_mode && td_spec.is_none());
+      let meta = probe.store.meta();
+      let mut track_adaptive =
+        !point_key && can_switch && self.seen_prefix_key_cnt <= ADAPTIVE_HASH_SWITCH_KEY_CNT;
+      should_switch = !point_key && can_switch && self.seen_prefix_key_cnt > ADAPTIVE_HASH_SWITCH_KEY_CNT;
+      for (row_index, row) in rows.iter().enumerate() {
+        ctx.tick(row_index)?;
+        if need_outer_stack {
+          fill_outer_stack(outer, parent_outer, row);
+        }
+        let Some((key_bytes, handle_opt)) =
+          encode_prefix_key(&probe.outer_key_li, row, direct_outer, point_key, meta, ctx).await?
+        else {
+          continue;
+        };
+        if track_adaptive && probe.seen_key_set.insert(key_bytes.clone()) {
+          self.seen_prefix_key_cnt = self.seen_prefix_key_cnt.saturating_add(1);
+          if self.seen_prefix_key_cnt > ADAPTIVE_HASH_SWITCH_KEY_CNT {
+            track_adaptive = false;
+            should_switch = true;
+          }
+        }
+        let idx = if let Some(&idx) = key_map.get(key_bytes.as_slice()) {
+          idx
+        } else {
+          let idx = key_li.len();
+          key_map.insert(key_bytes.clone(), idx);
+          key_li.push(ProbeKey {
+            bytes: key_bytes,
+            handle: handle_opt,
+          });
+          idx
+        };
+        row_slot_li[row_index] = Some(idx);
+      }
+      if should_switch {
+        probe.seen_key_set = HashSet::default();
+      }
+    }
+    if should_switch {
+      match init_decorrelated_exists(self, ctx).await {
+        Ok(()) => {
+          self.prefix_probe = None;
+          return Ok(None);
+        }
+        Err(Error::WorkMemExceeded) => {
+          self.hash_fallback_disabled = true;
+        }
+        Err(err) => return Err(err),
+      }
+    }
     let DecorrelatedExists {
       prefix_probe,
       residual,
@@ -378,57 +468,20 @@ impl<B: KvClient> DecorrelatedExists<B> {
     let Some(probe) = prefix_probe.as_mut() else {
       return Ok(None);
     };
-    let row_cnt = rows.len();
-    if row_cnt == 0 {
-      return Ok(Some(Vec::new()));
-    }
     let residual = residual.as_ref();
-    let residual_mode = residual.is_some();
     let payload_li = payload_li.as_slice();
-    let td_spec = two_distinct_spec(residual, payload_li);
     let PkExistsProbe {
       store,
       txn,
       projection,
       inner_scan_residual,
-      outer_key_li,
       point_key,
       max_row_byte,
       hit_cache,
       two_distinct_cache,
+      ..
     } = &mut **probe;
     let point_key = *point_key;
-    let direct_outer = outer_key_li
-      .iter()
-      .all(|key| matches!(key, OuterKeyExpr::Col(_)));
-    let need_outer_stack = !direct_outer || (residual_mode && td_spec.is_none());
-    let meta = store.meta();
-    let mut row_slot_li: Vec<Option<usize>> = vec![None; row_cnt];
-    let mut key_map: HashMap<PrefixKey, usize> = HashMap::with_capacity(row_cnt);
-    let mut key_li: Vec<ProbeKey> = Vec::with_capacity(row_cnt);
-    for (row_index, row) in rows.iter().enumerate() {
-      ctx.tick(row_index)?;
-      if need_outer_stack {
-        fill_outer_stack(outer, parent_outer, row);
-      }
-      let Some((key_bytes, handle_opt)) =
-        encode_prefix_key(outer_key_li, row, direct_outer, point_key, meta, ctx).await?
-      else {
-        continue;
-      };
-      let idx = if let Some(&idx) = key_map.get(key_bytes.as_slice()) {
-        idx
-      } else {
-        let idx = key_li.len();
-        key_map.insert(key_bytes.clone(), idx);
-        key_li.push(ProbeKey {
-          bytes: key_bytes,
-          handle: handle_opt,
-        });
-        idx
-      };
-      row_slot_li[row_index] = Some(idx);
-    }
     let key_limit = if point_key {
       PREFIX_EXISTS_KEY_LIMIT
     } else {

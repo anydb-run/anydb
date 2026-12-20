@@ -1,5 +1,6 @@
 use super::*;
 use super::exists::{ExistsKey, ExistsRowMap};
+use super::exists_int::{ExistsIntKey, ExistsIntTable};
 
 /// Outer-row key extractor used by hash-decorrelated correlated subqueries.
 #[derive(Clone)]
@@ -29,6 +30,18 @@ pub struct DecorrelatedExists<B: KvClient = TiKvClient> {
   /// Outer-driven primary-key prefix probe when the inner scan is a base table
   /// whose correlation keys cover a leading primary-key prefix.
   pub(crate) prefix_probe: Option<Box<PkExistsProbe<B>>>,
+  /// Exact single-column integer key domain when both correlation sides share
+  /// a lossless `i64` domain (`Int1/Int2/Int4/Int8` or `Date`).
+  pub(crate) int_key_kind: Option<ExistsIntKey>,
+  /// Compact `i64`-keyed table populated instead of `set` / `row_map` when the
+  /// key (and optional `<>` residual) qualify for the integer fast path.
+  pub(crate) int_table: Option<ExistsIntTable>,
+  /// Cumulative distinct outer keys seen by a non-point `prefix_probe`, kept
+  /// independent of cache eviction to trigger the adaptive hash switch.
+  pub(crate) seen_prefix_key_cnt: usize,
+  /// Set after an adaptive `prefix_probe -> HashExists` switch triggers
+  /// `Error::WorkMemExceeded`, keeping probing on `prefix_probe`.
+  pub(crate) hash_fallback_disabled: bool,
 }
 
 /// Inline storage for encoded scalar correlation keys.

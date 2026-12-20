@@ -1,5 +1,5 @@
 use super::*;
-use super::exists::exists_ne_outer_col;
+use super::exists::{exists_ne_outer_col, init_decorrelated_exists};
 use super::in_probe::init_decorrelated_in;
 use super::key::{
   predicate_has_outer, predicate_may_signal, scalar_expr_has_outer, scalar_expr_may_signal,
@@ -64,7 +64,10 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
             inner.reset()?;
           }
           exists.set = None;
+          exists.int_table = None;
           exists.row_map = None;
+          exists.seen_prefix_key_cnt = 0;
+          exists.hash_fallback_disabled = false;
           if let Some(probe) = exists.prefix_probe.as_mut() {
             probe.reset();
           }
@@ -157,41 +160,84 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
     matches!(reference.kind, SubqueryKind::In) && reference.plan.index() == plan_li[0].index
   }
 
-  /// Whether every plan is an active primary-key prefix EXISTS probe.
-  fn prefix_batch_ready(&self) -> bool {
+  /// Whether every plan is a `HashExists` plan and at least one can run via
+  /// primary-key prefix probing or has already initialized a hash table.
+  ///
+  /// Keeping switched `HashExists` plans and still-active `PkExistsProbe`
+  /// plans on the same batch loop avoids falling back into the per-row path
+  /// when sibling plans transition at different times or after `WorkMemExceeded`.
+  fn exists_batch_ready(&self) -> bool {
     !self.plan_li.is_empty()
-      && self.plan_li.iter().all(|plan| {
+      && self
+        .plan_li
+        .iter()
+        .all(|plan| matches!(&plan.mode, CorrelatedExecMode::HashExists(_)))
+      && self.plan_li.iter().any(|plan| {
         matches!(
           &plan.mode,
-          CorrelatedExecMode::HashExists(exists) if exists.prefix_active()
+          CorrelatedExecMode::HashExists(exists)
+            if exists.prefix_active() || exists.hash_ready()
         )
       })
   }
 
-  /// Evaluates one outer batch through primary-key prefix probes.
+  /// Evaluates one outer batch across `PkExistsProbe` and switched `HashExists`
+  /// plans, including mixed batches where sibling plans differ in state.
   ///
-  /// Returns `None` when the batch cannot use the prefix path, for example
-  /// when another plan shape is present and the caller must use the generic
-  /// correlated-subquery path.
+  /// Returns `None` when another plan shape is present and the caller must use
+  /// the generic correlated-subquery path.
   async fn eval_prefix_batch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: &DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<Vec<DataRow>>> {
-    if !self.prefix_batch_ready() {
+    if !self.exists_batch_ready() {
       return Ok(None);
     }
-    let rows: Vec<DataRow> = chunk.row_iter().collect();
+    let any_prefix = self.plan_li.iter().any(|plan| {
+      matches!(
+        &plan.mode,
+        CorrelatedExecMode::HashExists(exists) if exists.prefix_active()
+      )
+    });
+    let rows = any_prefix.then(|| chunk.row_iter().collect::<Vec<DataRow>>());
     let mut plan_hit_li: Vec<(usize, Vec<bool>)> = Vec::with_capacity(self.plan_li.len());
     for plan in self.plan_li.iter_mut() {
       let CorrelatedExecMode::HashExists(exists) = &mut plan.mode else {
         return Ok(None);
       };
-      let Some(hits) = exists
-        .probe_prefix_batch(&rows, Some(&self.outer), self.parent_outer.as_ref(), ctx)
+      let hits = if exists.prefix_active() {
+        let Some(rows_ref) = rows.as_deref() else {
+          return Ok(None);
+        };
+        match exists
+          .probe_prefix_batch(rows_ref, Some(&self.outer), self.parent_outer.as_ref(), ctx)
+          .await?
+        {
+          Some(hits) => hits,
+          None if !exists.prefix_active() => {
+            init_decorrelated_exists(exists, ctx).await?;
+            probe_exists_hash_chunk(
+              exists,
+              chunk,
+              Some(&self.outer),
+              self.parent_outer.as_ref(),
+              ctx,
+            )
+            .await?
+          }
+          None => return Ok(None),
+        }
+      } else {
+        init_decorrelated_exists(exists, ctx).await?;
+        probe_exists_hash_chunk(
+          exists,
+          chunk,
+          Some(&self.outer),
+          self.parent_outer.as_ref(),
+          ctx,
+        )
         .await?
-      else {
-        return Ok(None);
       };
       plan_hit_li.push((plan.index, hits));
     }
@@ -203,38 +249,79 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
       CorrelatedMode::Filter(pred) => predicate_has_outer(pred),
       CorrelatedMode::Project(expr_li) => expr_li.iter().any(scalar_expr_has_outer),
     };
-    let mut out_li = Vec::with_capacity(rows.len());
-    for (row_index, row) in rows.into_iter().enumerate() {
-      ctx.tick(row_index)?;
-      if mode_needs_outer {
-        fill_outer_stack(Some(&self.outer), self.parent_outer.as_ref(), &row);
-      }
-      for (index, hits) in &plan_hit_li {
-        publish_subquery(&self.subquery, *index, OwnedDatum::Bool(hits[row_index]));
-      }
-      if mode_sync {
-        match &self.mode {
-          CorrelatedMode::Filter(pred) => {
-            if pred.matches_in(&row, ctx)? {
-              out_li.push(row);
+    let row_cnt = chunk.row_len();
+    let mut out_li = Vec::with_capacity(row_cnt);
+    if let Some(rows) = rows {
+      for (row_index, row) in rows.into_iter().enumerate() {
+        ctx.tick(row_index)?;
+        if mode_needs_outer {
+          fill_outer_stack(Some(&self.outer), self.parent_outer.as_ref(), &row);
+        }
+        for (index, hits) in &plan_hit_li {
+          publish_subquery(&self.subquery, *index, OwnedDatum::Bool(hits[row_index]));
+        }
+        if mode_sync {
+          match &self.mode {
+            CorrelatedMode::Filter(pred) => {
+              if pred.matches_in(&row, ctx)? {
+                out_li.push(row);
+              }
+            }
+            CorrelatedMode::Project(expr_li) => {
+              eval_correlated_project(expr_li, &row, ctx, &mut out_li)?;
             }
           }
-          CorrelatedMode::Project(expr_li) => {
-            eval_correlated_project(expr_li, &row, ctx, &mut out_li)?;
+        } else {
+          match &self.mode {
+            CorrelatedMode::Filter(pred) => {
+              if eval_row_async(ctx, |ctx| pred.matches_in(&row, ctx)).await? {
+                out_li.push(row);
+              }
+            }
+            CorrelatedMode::Project(expr_li) => {
+              eval_row_async(ctx, |ctx| {
+                eval_correlated_project(expr_li, &row, ctx, &mut out_li)
+              })
+              .await?;
+            }
           }
         }
-      } else {
-        match &self.mode {
-          CorrelatedMode::Filter(pred) => {
-            if eval_row_async(ctx, |ctx| pred.matches_in(&row, ctx)).await? {
-              out_li.push(row);
+      }
+    } else {
+      let mut row_buf = DataRow::new();
+      for row_index in 0..row_cnt {
+        ctx.tick(row_index)?;
+        chunk.fill_row(row_index, &mut row_buf);
+        if mode_needs_outer {
+          fill_outer_stack(Some(&self.outer), self.parent_outer.as_ref(), &row_buf);
+        }
+        for (index, hits) in &plan_hit_li {
+          publish_subquery(&self.subquery, *index, OwnedDatum::Bool(hits[row_index]));
+        }
+        if mode_sync {
+          match &self.mode {
+            CorrelatedMode::Filter(pred) => {
+              if pred.matches_in(&row_buf, ctx)? {
+                out_li.push(row_buf.clone());
+              }
+            }
+            CorrelatedMode::Project(expr_li) => {
+              eval_correlated_project(expr_li, &row_buf, ctx, &mut out_li)?;
             }
           }
-          CorrelatedMode::Project(expr_li) => {
-            eval_row_async(ctx, |ctx| {
-              eval_correlated_project(expr_li, &row, ctx, &mut out_li)
-            })
-            .await?;
+        } else {
+          match &self.mode {
+            CorrelatedMode::Filter(pred) => {
+              if eval_row_async(ctx, |ctx| pred.matches_in(&row_buf, ctx)).await? {
+                out_li.push(row_buf.clone());
+              }
+            }
+            CorrelatedMode::Project(expr_li) => {
+              eval_row_async(ctx, |ctx| {
+                eval_correlated_project(expr_li, &row_buf, ctx, &mut out_li)
+              })
+              .await?;
+            }
           }
         }
       }
