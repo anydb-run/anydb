@@ -561,7 +561,10 @@ impl RuntimeFilter {
       Some(FilterBody::Bloom(filter)) => {
         out.extend(hash_li.iter().map(|hash| filter.contains(*hash)));
       }
-      Some(FilterBody::Bf8(filter)) => out.extend(filter.contains_batch_vec(hash_li)),
+      Some(FilterBody::Bf8(filter)) => {
+        out.resize(hash_li.len(), false);
+        filter.contains_batch(hash_li, out);
+      }
       None => out.extend(repeat_n(true, hash_li.len())),
     }
   }

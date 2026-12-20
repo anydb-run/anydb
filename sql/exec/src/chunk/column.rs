@@ -7,7 +7,7 @@
 use core::str::from_utf8;
 
 use anydb_base::{
-  CompactI128, CompactU128, Datum, JsonbDoc, JsonbRef, OwnedDatum, SqlInterval, SqlType,
+  CompactI128, CompactU128, Datum, JsonbDoc, JsonbRef, OwnedDatum, SqlDecimal, SqlInterval, SqlType,
 };
 use hipstr::{LocalHipByt, LocalHipStr};
 use jiff::Timestamp;
@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
+mod append;
 mod buf;
 mod gather;
 use buf::{BitBuf, ByteBuf, FixedBuf, OwnedBuf, push_fixed_null};
@@ -69,6 +70,8 @@ pub(crate) enum ColumnVec {
   TimeTz(FixedBuf<(i64, i32)>),
   /// `oid` as an unsigned 32-bit identifier.
   Oid(FixedBuf<u32>),
+  /// `numeric` / `money` stored natively without `OwnedDatum` boxing.
+  Decimal(FixedBuf<SqlDecimal>),
   /// `text` and the other UTF-8 string types.
   Text(ByteBuf),
   /// `bytea`.
@@ -110,6 +113,7 @@ impl ColumnVec {
       SqlType::Uint128 => Self::Uint128(FixedBuf::with_capacity(ty, cap)),
       SqlType::TimeTz => Self::TimeTz(FixedBuf::with_capacity(ty, cap)),
       SqlType::Oid => Self::Oid(FixedBuf::with_capacity(ty, cap)),
+      SqlType::Numeric | SqlType::Money => Self::Decimal(FixedBuf::with_capacity(ty, cap)),
       SqlType::Text
       | SqlType::Char
       | SqlType::Name
@@ -147,6 +151,7 @@ impl ColumnVec {
       Self::Uint128(buf) => buf.ty,
       Self::TimeTz(buf) => buf.ty,
       Self::Oid(buf) => buf.ty,
+      Self::Decimal(buf) => buf.ty,
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.ty,
       Self::Owned(buf) => buf.ty,
     }
@@ -176,6 +181,7 @@ impl ColumnVec {
       Self::Uint128(buf) => buf.len(),
       Self::TimeTz(buf) => buf.len(),
       Self::Oid(buf) => buf.len(),
+      Self::Decimal(buf) => buf.len(),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.len(),
       Self::Owned(buf) => buf.len(),
     }
@@ -205,6 +211,7 @@ impl ColumnVec {
       Self::Uint128(buf) => buf.is_null(row),
       Self::TimeTz(buf) => buf.is_null(row),
       Self::Oid(buf) => buf.is_null(row),
+      Self::Decimal(buf) => buf.is_null(row),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.is_null(row),
       Self::Owned(buf) => buf.value_li.get(row).is_none_or(OwnedDatum::is_null),
     }
@@ -269,6 +276,7 @@ impl ColumnVec {
       Self::Uint128(buf) => push_fixed_null(buf, 0),
       Self::TimeTz(buf) => push_fixed_null(buf, (0, 0)),
       Self::Oid(buf) => push_fixed_null(buf, 0),
+      Self::Decimal(buf) => push_fixed_null(buf, SqlDecimal::from(0_i64)),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => return buf.push_null(),
       Self::Owned(buf) => buf.push(OwnedDatum::Null),
     }
@@ -298,6 +306,7 @@ impl ColumnVec {
       (Self::Uint128(buf), Datum::Uint128(value)) => buf.push(value.get()),
       (Self::TimeTz(buf), Datum::TimeTz(value, offset)) => buf.push((value, offset)),
       (Self::Oid(buf), Datum::Oid(value)) => buf.push(value),
+      (Self::Decimal(buf), Datum::Numeric(value)) => buf.push(value.clone()),
       (Self::Text(buf), Datum::Text(value)) => return buf.push(value.as_bytes()).map(|()| true),
       (Self::Bytea(buf), Datum::Bytea(value)) => return buf.push(value).map(|()| true),
       (Self::Jsonb(buf), Datum::Jsonb(value)) => {
@@ -351,6 +360,7 @@ impl ColumnVec {
         Datum::TimeTz(value, offset)
       }
       Self::Oid(buf) => Datum::Oid(*buf.value_li.get(row)?),
+      Self::Decimal(buf) => Datum::Numeric(buf.value_li.get(row)?),
       Self::Text(buf) => Datum::Text(from_utf8(buf.slice(row)).ok()?),
       Self::Bytea(buf) => Datum::Bytea(buf.slice(row)),
       Self::Jsonb(buf) => Datum::Jsonb(JsonbRef::from_bytes(buf.slice(row))?),
@@ -390,6 +400,7 @@ impl ColumnVec {
         OwnedDatum::TimeTz(value, offset)
       }
       Self::Oid(buf) => OwnedDatum::Oid(*buf.value_li.get(row)?),
+      Self::Decimal(buf) => OwnedDatum::Numeric(buf.value_li.get(row)?.clone()),
       Self::Text(buf) => OwnedDatum::Text(text_owned(buf.slice(row))?),
       Self::Bytea(buf) => OwnedDatum::Bytea(LocalHipByt::from(buf.slice(row))),
       Self::Jsonb(buf) => OwnedDatum::Jsonb(JsonbDoc::from_vec(buf.slice(row).to_vec())?),
@@ -420,6 +431,7 @@ impl ColumnVec {
       Self::Uint128(buf) => buf.truncate(len),
       Self::TimeTz(buf) => buf.truncate(len),
       Self::Oid(buf) => buf.truncate(len),
+      Self::Decimal(buf) => buf.truncate(len),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.truncate(len),
       Self::Owned(buf) => buf.truncate(len),
     }
@@ -448,6 +460,7 @@ impl ColumnVec {
       Self::Uint128(buf) => Self::Uint128(buf.take_front(at)),
       Self::TimeTz(buf) => Self::TimeTz(buf.take_front(at)),
       Self::Oid(buf) => Self::Oid(buf.take_front(at)),
+      Self::Decimal(buf) => Self::Decimal(buf.take_front(at)),
       Self::Text(buf) => Self::Text(buf.take_front(at)?),
       Self::Bytea(buf) => Self::Bytea(buf.take_front(at)?),
       Self::Jsonb(buf) => Self::Jsonb(buf.take_front(at)?),
@@ -478,6 +491,7 @@ impl ColumnVec {
       Self::Uint128(buf) => buf.byte_len(),
       Self::TimeTz(buf) => buf.byte_len(),
       Self::Oid(buf) => buf.byte_len(),
+      Self::Decimal(buf) => decimal_byte_len(buf),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.byte_len(),
       Self::Owned(buf) => buf.byte_len(),
     }
@@ -511,6 +525,14 @@ impl ColumnVec {
   pub fn f64_lane(&self) -> Option<&[f64]> {
     match self {
       Self::Float8(buf) => Some(&buf.value_li),
+      _ => None,
+    }
+  }
+
+  /// Borrows the contiguous `SqlDecimal` values when this is a decimal lane.
+  pub fn decimal_lane(&self) -> Option<&[SqlDecimal]> {
+    match self {
+      Self::Decimal(buf) => Some(&buf.value_li),
       _ => None,
     }
   }
@@ -598,10 +620,21 @@ impl ColumnVec {
       Self::Uint128(buf) => buf.null_word_li(),
       Self::TimeTz(buf) => buf.null_word_li(),
       Self::Oid(buf) => buf.null_word_li(),
+      Self::Decimal(buf) => buf.null_word_li(),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.null_word_li(),
       Self::Owned(_) => None,
     }
   }
+}
+
+/// Retains the fixed slot array, bitmap, and estimated heap cost of `Big` decimals.
+fn decimal_byte_len(buf: &FixedBuf<SqlDecimal>) -> usize {
+  let big_cnt = buf
+    .value_li
+    .iter()
+    .filter(|value| matches!(value, SqlDecimal::Big(_)))
+    .count();
+  buf.byte_len().saturating_add(big_cnt.saturating_mul(64))
 }
 
 /// Owns one UTF-8 text value; short strings stay inline in `LocalHipStr`.

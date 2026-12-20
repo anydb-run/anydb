@@ -8,8 +8,8 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{
   remap::range_usize,
   selectivity::{
-    const_f64, effective_ndv, estimate_join_on_selectivity, estimate_pred_selectivity,
-    plan_child_li, unwrap_col_slot,
+    const_f64, const_owned_datum, effective_ndv, estimate_join_on_selectivity,
+    estimate_pred_selectivity, plan_child_li, unwrap_col_slot, unwrap_filter_col_slot,
   },
 };
 use crate::{
@@ -357,15 +357,28 @@ fn estimate_group_expr_rows(
   src_li: &[ColSource],
   stats: &dyn StatsCatalogSpi,
 ) -> f64 {
-  if expr_li.is_empty() || src_li.is_empty() {
-    return child_rows.max(1.0);
+  if expr_li.is_empty() {
+    return 1.0;
   }
   let mut slot_li = Vec::with_capacity(expr_li.len());
+  let mut saw_col = false;
   for &expr in expr_li {
-    let Some((slot, _)) = unwrap_col_slot(plan, expr) else {
+    if const_owned_datum(plan, expr).is_some() {
+      continue;
+    }
+    if src_li.is_empty() {
+      return child_rows.max(1.0);
+    }
+    let Some((slot, _)) = unwrap_filter_col_slot(plan, expr) else {
       return child_rows.max(1.0);
     };
-    slot_li.push(slot);
+    saw_col = true;
+    if !slot_li.contains(&slot) {
+      slot_li.push(slot);
+    }
+  }
+  if !saw_col {
+    return 1.0;
   }
   estimate_group_cnt(child_rows, &slot_li, src_li, stats).unwrap_or_else(|| child_rows.max(1.0))
 }

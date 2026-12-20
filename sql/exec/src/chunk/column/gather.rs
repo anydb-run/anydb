@@ -4,7 +4,7 @@
 //! null-bitmap checks hoisted out of the row loop, avoiding the per-row
 //! `datum()` -> `into_owned()` -> `try_push()` -> `push_datum()` dispatch.
 
-use anydb_base::OwnedDatum;
+use anydb_base::{OwnedDatum, SqlDecimal};
 
 use super::{
   ColumnVec,
@@ -196,7 +196,7 @@ fn gather_bit_chunks(
 
 /// Appends one validated byte slice to `dst` without UTF-8 re-validation.
 #[inline]
-fn push_byte_raw(dst: &mut ByteBuf, raw: &[u8]) -> Result<()> {
+pub(super) fn push_byte_raw(dst: &mut ByteBuf, raw: &[u8]) -> Result<()> {
   dst.buf_li.extend_from_slice(raw);
   let end = u32::try_from(dst.buf_li.len()).map_err(|_| Error::ChunkOverflow)?;
   dst.off_li.push(end);
@@ -317,7 +317,124 @@ fn gather_byte_chunks(
   Ok(())
 }
 
-/// Gathers owned rows (including `numeric`/`decimal`) directly without `Datum`.
+/// Gathers `SqlDecimal` rows from a single native decimal lane.
+fn gather_decimal_rows(
+  dst: &mut FixedBuf<SqlDecimal>,
+  src: &FixedBuf<SqlDecimal>,
+  row_li: &[u32],
+) -> Result<()> {
+  dst.value_li.reserve(row_li.len());
+  if src.null_word_li().is_none() {
+    for &phys in row_li {
+      let value = src
+        .value_li
+        .get(phys as usize)
+        .cloned()
+        .ok_or(Error::RowWidth)?;
+      dst.value_li.push(value);
+    }
+  } else {
+    for &phys in row_li {
+      let idx = phys as usize;
+      let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
+      if src.is_null(idx) {
+        push_fixed_null(dst, SqlDecimal::from(0_i64));
+      } else {
+        dst.value_li.push(value.clone());
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Gathers optional `SqlDecimal` rows from a single lane, mapping `None` to NULL.
+fn gather_decimal_opt_rows(
+  dst: &mut FixedBuf<SqlDecimal>,
+  src: &FixedBuf<SqlDecimal>,
+  hit_li: &[Option<(u32, u32)>],
+) -> Result<()> {
+  if src.null_word_li().is_none() {
+    for &hit in hit_li {
+      match hit {
+        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
+        Some((0, phys)) => {
+          let value = src
+            .value_li
+            .get(phys as usize)
+            .cloned()
+            .ok_or(Error::RowWidth)?;
+          dst.value_li.push(value);
+        }
+        Some(_) => return Err(Error::RowWidth),
+      }
+    }
+  } else {
+    for &hit in hit_li {
+      match hit {
+        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
+        Some((0, phys)) => {
+          let idx = phys as usize;
+          let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
+          if src.is_null(idx) {
+            push_fixed_null(dst, SqlDecimal::from(0_i64));
+          } else {
+            dst.value_li.push(value.clone());
+          }
+        }
+        Some(_) => return Err(Error::RowWidth),
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Gathers optional `SqlDecimal` rows across one or more native decimal lanes.
+fn gather_decimal_chunks(
+  dst: &mut FixedBuf<SqlDecimal>,
+  src_li: &[&FixedBuf<SqlDecimal>],
+  hit_li: &[Option<(u32, u32)>],
+) -> Result<()> {
+  dst.value_li.reserve(hit_li.len());
+  if let [src] = src_li {
+    return gather_decimal_opt_rows(dst, src, hit_li);
+  }
+  let no_null = src_li.iter().all(|src| src.null_word_li().is_none());
+  if no_null {
+    for &hit in hit_li {
+      match hit {
+        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
+        Some((chunk_idx, phys_row)) => {
+          let src = src_li.get(chunk_idx as usize).ok_or(Error::RowWidth)?;
+          let value = src
+            .value_li
+            .get(phys_row as usize)
+            .cloned()
+            .ok_or(Error::RowWidth)?;
+          dst.value_li.push(value);
+        }
+      }
+    }
+  } else {
+    for &hit in hit_li {
+      match hit {
+        None => push_fixed_null(dst, SqlDecimal::from(0_i64)),
+        Some((chunk_idx, phys_row)) => {
+          let src = src_li.get(chunk_idx as usize).ok_or(Error::RowWidth)?;
+          let idx = phys_row as usize;
+          let value = src.value_li.get(idx).ok_or(Error::RowWidth)?;
+          if src.is_null(idx) {
+            push_fixed_null(dst, SqlDecimal::from(0_i64));
+          } else {
+            dst.value_li.push(value.clone());
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Gathers owned rows directly without `Datum`.
 fn gather_owned_rows(dst: &mut OwnedBuf, src: &OwnedBuf, row_li: &[u32]) -> Result<()> {
   dst.value_li.reserve(row_li.len());
   for &phys in row_li {
@@ -394,6 +511,12 @@ macro_rules! gather_chunks_arm {
 impl ColumnVec {
   /// Appends `row_cnt` SQL `NULL` values to this lane.
   pub(crate) fn push_null_many(&mut self, row_cnt: usize) -> Result<()> {
+    if row_cnt == 0 {
+      return Ok(());
+    }
+    if let Self::Decimal(buf) = self {
+      buf.value_li.reserve(row_cnt);
+    }
     for _ in 0..row_cnt {
       self.push_null()?;
     }
@@ -426,6 +549,7 @@ impl ColumnVec {
       (Self::Uint128(dst), Self::Uint128(src)) => gather_fixed_rows(dst, src, row_li),
       (Self::TimeTz(dst), Self::TimeTz(src)) => gather_fixed_rows(dst, src, row_li),
       (Self::Oid(dst), Self::Oid(src)) => gather_fixed_rows(dst, src, row_li),
+      (Self::Decimal(dst), Self::Decimal(src)) => gather_decimal_rows(dst, src, row_li),
       (Self::Text(dst), Self::Text(src))
       | (Self::Bytea(dst), Self::Bytea(src))
       | (Self::Jsonb(dst), Self::Jsonb(src)) => gather_byte_rows(dst, src, row_li),
@@ -482,6 +606,7 @@ impl ColumnVec {
       Self::Uint128(dst) => gather_chunks_arm!(dst, src_li, hit_li, Uint128, gather_fixed_chunks),
       Self::TimeTz(dst) => gather_chunks_arm!(dst, src_li, hit_li, TimeTz, gather_fixed_chunks),
       Self::Oid(dst) => gather_chunks_arm!(dst, src_li, hit_li, Oid, gather_fixed_chunks),
+      Self::Decimal(dst) => gather_chunks_arm!(dst, src_li, hit_li, Decimal, gather_decimal_chunks),
       Self::Text(dst) => gather_chunks_arm!(dst, src_li, hit_li, Text, gather_byte_chunks),
       Self::Bytea(dst) => gather_chunks_arm!(dst, src_li, hit_li, Bytea, gather_byte_chunks),
       Self::Jsonb(dst) => gather_chunks_arm!(dst, src_li, hit_li, Jsonb, gather_byte_chunks),

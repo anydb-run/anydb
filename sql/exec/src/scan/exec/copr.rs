@@ -363,17 +363,7 @@ fn fill_columnar_lane(
     let Some(window) = slice.get(start..end) else {
       return Ok(false);
     };
-    for (offset, dec) in window.iter().enumerate() {
-      if col_bm_is_null(bitmap, start.saturating_add(offset)) {
-        chunk.push_cell(col, Datum::Null)?;
-      } else if numeric_scale.is_none_or(|scale| dec.scale() == Some(i64::from(scale))) {
-        chunk.push_cell(col, Datum::Numeric(dec))?;
-      } else {
-        let scaled =
-          anydb_base::apply_numeric_scale(OwnedDatum::Numeric(dec.clone()), numeric_scale);
-        chunk.push_cell(col, scaled.as_datum())?;
-      }
-    }
+    chunk.push_decimal_slice(col, window, start, bitmap, numeric_scale)?;
     return Ok(true);
   }
   if ty == SqlType::Vector

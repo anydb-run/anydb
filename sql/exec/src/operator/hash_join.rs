@@ -362,6 +362,25 @@ impl<B: KvClient> HashJoinExec<B> {
     let sel_li = chunk.sel_row_li();
     let mut match_buf = MatchBuf::new(probe_only_kind, row_cnt.saturating_sub(start.probe_row));
     let mut chain_tick = self.chain_tick;
+    let rf_base = start.probe_row;
+    let mut rf_pass_buf = [true; DEFAULT_CHUNK_ROW_CNT];
+    let mut rf_pass_vec = Vec::new();
+    let rf_pass = if single_key.is_some()
+      && let Some(filter) = &self.filter
+      && filter.is_enabled()
+      && let Some(rf_hashes) = hash_li.get(rf_base..row_cnt.min(hash_li.len()))
+    {
+      if rf_hashes.len() <= rf_pass_buf.len() {
+        filter.may_contain_opt_slice(rf_hashes, &mut rf_pass_buf[..rf_hashes.len()]);
+        Some(&rf_pass_buf[..rf_hashes.len()])
+      } else {
+        rf_pass_vec.resize(rf_hashes.len(), true);
+        filter.may_contain_opt_slice(rf_hashes, &mut rf_pass_vec);
+        Some(rf_pass_vec.as_slice())
+      }
+    } else {
+      None
+    };
     let mut probe_row = start.probe_row;
     let mut resume_cursor = start.cursor;
     let mut resume_found = start.found;
@@ -387,31 +406,35 @@ impl<B: KvClient> HashJoinExec<B> {
           }
           continue;
         };
-        if let Some(filter) = &self.filter {
-          let may_contain = if single_key.is_some() {
-            filter.may_contain_hash(hash)
-          } else if let Some(col) = key0_probe_col {
-            chunk
-              .datum(probe_row, col)
-              .is_none_or(|key| filter.may_contain_datum(key, key0_ty))
-          } else {
-            true
-          };
-          if !may_contain {
-            if emit_unmatched_probe {
-              let phys = resolve_probe_phys(sel_li, probe_row)?;
-              match_buf.push_joined(phys, None);
-            } else if self.kind == JoinKind::Anti {
-              match_buf.push_probe_only(probe_row);
-            }
-            probe_row = probe_row.saturating_add(1);
-            if match_buf.is_full() {
-              self.chain_tick = chain_tick;
-              let out = self.emit_match_buf(chunk, &match_buf)?;
-              return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
-            }
-            continue;
+        let may_contain = if let Some(pass) = rf_pass {
+          pass
+            .get(probe_row.saturating_sub(rf_base))
+            .copied()
+            .unwrap_or(true)
+        } else if single_key.is_none()
+          && let Some(filter) = &self.filter
+          && let Some(col) = key0_probe_col
+        {
+          chunk
+            .datum(probe_row, col)
+            .is_none_or(|key| filter.may_contain_datum(key, key0_ty))
+        } else {
+          true
+        };
+        if !may_contain {
+          if emit_unmatched_probe {
+            let phys = resolve_probe_phys(sel_li, probe_row)?;
+            match_buf.push_joined(phys, None);
+          } else if self.kind == JoinKind::Anti {
+            match_buf.push_probe_only(probe_row);
           }
+          probe_row = probe_row.saturating_add(1);
+          if match_buf.is_full() {
+            self.chain_tick = chain_tick;
+            let out = self.emit_match_buf(chunk, &match_buf)?;
+            return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
+          }
+          continue;
         }
         (self.bucket.lookup(hash).unwrap_or(EMPTY_CHAIN), false)
       } else {

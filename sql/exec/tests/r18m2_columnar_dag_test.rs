@@ -502,3 +502,66 @@ fn dag_exec_streams_large_columnar_batch_with_work_mem() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn columnar_copr_decimal_bulk_copy_handles_nulls_slice_and_scale() -> TestResult {
+  let d_raw = [
+    dec_cell(false, 12, 5, 1),
+    dec_cell(false, 99, 99, 2),
+    dec_cell(true, 45, 0, 0),
+    dec_cell(false, 7, 250, 3),
+    dec_cell(false, 0, 0, 0),
+  ];
+  let d_refs: Vec<&[u8]> = d_raw.iter().map(<[u8; 40]>::as_slice).collect();
+  let mut row_data = Vec::new();
+  row_data.extend_from_slice(&encode_fixed_col(&d_refs, &[1]));
+  let fields = vec![numeric_field_type(10, 2)];
+  let mut batch = CoprBatch::default();
+  decode_select(&mut batch, &wrap_chunk(row_data), &fields)?;
+  assert!(batch.is_columnar());
+
+  // Unscaled window slice with a NULL at physical row 1.
+  let sliced = copr_chunk_slice(&batch, 1, 3, &[SqlType::Numeric], &[], &[None])?;
+  assert!(sliced.decimal_lane(0).is_some());
+  assert_eq!(sliced.row_len(), 3);
+  assert_eq!(sliced.owned(0, 0), Some(OwnedDatum::Null));
+  assert_eq!(sliced.owned(1, 0), Some(OwnedDatum::Numeric("-45".parse()?)));
+  assert_eq!(
+    sliced.owned(2, 0),
+    Some(OwnedDatum::Numeric("7.250".parse()?))
+  );
+
+  // Scaled projection across all rows restores scale 2 and preserves NULL.
+  let scaled = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[SqlType::Numeric], &[], &[Some(2)])?;
+  assert!(scaled.decimal_lane(0).is_some());
+  assert_eq!(scaled.owned(0, 0), Some(OwnedDatum::Numeric("12.50".parse()?)));
+  assert_eq!(scaled.owned(1, 0), Some(OwnedDatum::Null));
+  assert_eq!(
+    scaled.owned(2, 0),
+    Some(OwnedDatum::Numeric("-45.00".parse()?))
+  );
+  assert_eq!(scaled.owned(3, 0), Some(OwnedDatum::Numeric("7.25".parse()?)));
+  assert_eq!(scaled.owned(4, 0), Some(OwnedDatum::Numeric("0.00".parse()?)));
+
+  // Non-null fast path (`bitmap == None`) into `SqlType::Numeric` and `SqlType::Money`.
+  let d_dense = [dec_cell(false, 1, 50, 2), dec_cell(false, 2, 75, 2)];
+  let d_dense_refs: Vec<&[u8]> = d_dense.iter().map(<[u8; 40]>::as_slice).collect();
+  let mut dense_batch = CoprBatch::default();
+  decode_select(
+    &mut dense_batch,
+    &wrap_chunk(encode_fixed_col(&d_dense_refs, &[])),
+    &fields,
+  )?;
+  let unscaled_dense =
+    copr_chunk_slice(&dense_batch, 0, 2, &[SqlType::Money], &[], &[None])?;
+  assert!(unscaled_dense.decimal_lane(0).is_some());
+  assert_eq!(
+    unscaled_dense.owned(0, 0),
+    Some(OwnedDatum::Numeric("1.50".parse()?))
+  );
+  assert_eq!(
+    unscaled_dense.owned(1, 0),
+    Some(OwnedDatum::Numeric("2.75".parse()?))
+  );
+  Ok(())
+}

@@ -461,3 +461,114 @@ fn copr_numeric_scale_hint_restores_declared_scale() -> TestResult {
   }
   Ok(())
 }
+
+#[test]
+fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
+  use anydb_base::SqlDecimal;
+
+  let big: SqlDecimal = "1234567890123456789012345678901234567890123.456789".parse()?;
+  assert!(!big.is_small());
+  let small = SqlDecimal::small(12345, 2);
+  let row_cnt = 135_usize;
+  let mut col_li = Vec::with_capacity(row_cnt);
+  for row in 0..row_cnt {
+    let val = match row {
+      0 => OwnedDatum::Numeric(small.clone()),
+      1 => OwnedDatum::Numeric(big.clone()),
+      2 => OwnedDatum::Numeric(SqlDecimal::NaN),
+      3 => OwnedDatum::Numeric(SqlDecimal::Infinity),
+      4 => OwnedDatum::Numeric(SqlDecimal::NegInfinity),
+      63 | 64 | 65 | 127 | 128 => OwnedDatum::Null,
+      _ => OwnedDatum::Numeric(SqlDecimal::from(row as i64)),
+    };
+    col_li.push(val);
+  }
+  let mut chunk = DataChunk::from_column(vec![SqlType::Numeric], vec![col_li.clone()])?;
+  assert!(chunk.decimal_lane(0).is_some());
+  assert_eq!(chunk.decimal_lane(0).map(<[SqlDecimal]>::len), Some(row_cnt));
+  // Big decimal adds the estimated 64-byte heap charge beyond the inline slot array.
+  let min_expected = row_cnt * size_of::<SqlDecimal>() + 64;
+  assert!(chunk.byte_len() >= min_expected);
+  assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Numeric(small.clone())));
+  assert_eq!(chunk.owned(1, 0), Some(OwnedDatum::Numeric(big.clone())));
+  assert_eq!(chunk.owned(2, 0), Some(OwnedDatum::Numeric(SqlDecimal::NaN)));
+  assert_eq!(
+    chunk.owned(3, 0),
+    Some(OwnedDatum::Numeric(SqlDecimal::Infinity))
+  );
+  assert_eq!(
+    chunk.owned(4, 0),
+    Some(OwnedDatum::Numeric(SqlDecimal::NegInfinity))
+  );
+  for row in [63, 64, 65, 127, 128] {
+    assert_eq!(chunk.owned(row, 0), Some(OwnedDatum::Null));
+  }
+
+  let selected = chunk.select(&[4, 2, 64, 1, 0, 3])?;
+  assert!(selected.decimal_lane(0).is_some());
+  assert_eq!(
+    selected
+      .row_iter()
+      .map(|row| row[0].clone())
+      .collect::<Vec<_>>(),
+    vec![
+      OwnedDatum::Numeric(SqlDecimal::NegInfinity),
+      OwnedDatum::Numeric(SqlDecimal::NaN),
+      OwnedDatum::Null,
+      OwnedDatum::Numeric(big.clone()),
+      OwnedDatum::Numeric(small.clone()),
+      OwnedDatum::Numeric(SqlDecimal::Infinity),
+    ]
+  );
+
+  // Dense non-null append, nullable append, and sparse append all keep decimal_lane.
+  let dense = DataChunk::from_column(
+    vec![SqlType::Numeric],
+    vec![vec![
+      OwnedDatum::Numeric(SqlDecimal::from(10_i64)),
+      OwnedDatum::Numeric(big.clone()),
+    ]],
+  )?;
+  let mut dst = dense.clone();
+  dst.append(&dense)?;
+  assert!(dst.decimal_lane(0).is_some());
+  assert_eq!(dst.row_len(), 4);
+  assert_eq!(dst.owned(3, 0), Some(OwnedDatum::Numeric(big.clone())));
+
+  dst.append(&selected)?;
+  assert!(dst.decimal_lane(0).is_some());
+  assert_eq!(dst.row_len(), 10);
+  assert_eq!(dst.owned(6, 0), Some(OwnedDatum::Null));
+  assert_eq!(dst.owned(7, 0), Some(OwnedDatum::Numeric(big)));
+
+  let head = chunk.split_off_front(66)?.ok_or("head missing")?;
+  assert!(head.decimal_lane(0).is_some());
+  assert!(chunk.decimal_lane(0).is_some());
+  assert_eq!(head.owned(63, 0), Some(OwnedDatum::Null));
+  assert_eq!(head.owned(64, 0), Some(OwnedDatum::Null));
+  assert_eq!(head.owned(65, 0), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(127 - 66, 0), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(128 - 66, 0), Some(OwnedDatum::Null));
+
+  let mut sparse = DataChunk::from_column(
+    vec![SqlType::Money],
+    vec![vec![
+      OwnedDatum::Numeric(SqlDecimal::from(1_i64)),
+      OwnedDatum::Numeric(SqlDecimal::from(2_i64)),
+      OwnedDatum::Numeric(SqlDecimal::from(3_i64)),
+    ]],
+  )?;
+  assert!(sparse.decimal_lane(0).is_some());
+  sparse.select_mask(&[0b101])?;
+  let mut out = DataChunk::new(vec![SqlType::Money]);
+  out.append(&sparse)?;
+  assert!(out.decimal_lane(0).is_some());
+  assert_eq!(
+    out.row_iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+    vec![
+      OwnedDatum::Numeric(SqlDecimal::from(1_i64)),
+      OwnedDatum::Numeric(SqlDecimal::from(3_i64)),
+    ]
+  );
+  Ok(())
+}

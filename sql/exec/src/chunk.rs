@@ -11,7 +11,10 @@
 //! private, so the executor owns the equivalent buffer here while reusing the
 //! shared [`Datum`] scalar representation.
 
-use core::mem::{size_of, take};
+use core::{
+  mem::{size_of, take},
+  result::Result as StdResult,
+};
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType};
 
@@ -402,14 +405,23 @@ impl DataChunk {
           .ok_or(Error::Invalid("chunk select index is out of range"))?,
       );
     }
-    let mut out = Self::new(self.col_ty.clone());
-    for (col, lane) in self.col_li.iter().enumerate() {
-      let target = out.col_li.get_mut(col).ok_or(Error::RowWidth)?;
-      for &physical in &physical_li {
-        let value = lane
-          .datum(physical)
-          .ok_or(Error::Invalid("chunk select index is out of range"))?;
-        target.push_datum(value)?;
+    let mut out = Self::with_lane_capacity(self.col_ty.clone(), row_li.len());
+    if let Ok(phys_u32_li) = physical_li
+      .iter()
+      .map(|&idx| u32::try_from(idx))
+      .collect::<StdResult<Vec<u32>, _>>()
+    {
+      for (target, lane) in out.col_li.iter_mut().zip(&self.col_li) {
+        target.gather_rows(lane, &phys_u32_li)?;
+      }
+    } else {
+      for (target, lane) in out.col_li.iter_mut().zip(&self.col_li) {
+        for &physical in &physical_li {
+          let value = lane
+            .datum(physical)
+            .ok_or(Error::Invalid("chunk select index is out of range"))?;
+          target.push_datum(value)?;
+        }
       }
     }
     out.row_cnt = row_li.len();
@@ -483,11 +495,7 @@ impl DataChunk {
       target.check_push_byte(extra_total)?;
     }
     for (target, lane) in self.col_li.iter_mut().zip(&other.col_li) {
-      for row in 0..row_cnt {
-        let physical = other.physical_row(row).ok_or(Error::RowWidth)?;
-        let value = lane.datum(physical).ok_or(Error::RowWidth)?;
-        target.push_datum(value)?;
-      }
+      target.append_lane(lane, other.sel_row_li(), row_cnt)?;
     }
     if let Some(row_li) = self.sel_row_li.as_mut() {
       row_li.extend_from_slice(&appended_index_li);
@@ -548,6 +556,22 @@ impl DataChunk {
       .get_mut(col)
       .ok_or(Error::RowWidth)?
       .push_datum(value)
+  }
+
+  /// Bulk-appends a coprocessor decimal slice straight into the target lane.
+  pub(crate) fn push_decimal_slice(
+    &mut self,
+    col: usize,
+    window: &[SqlDecimal],
+    start: usize,
+    bitmap: Option<&[u8]>,
+    numeric_scale: Option<u16>,
+  ) -> Result<()> {
+    self
+      .col_li
+      .get_mut(col)
+      .ok_or(Error::RowWidth)?
+      .push_decimal_slice(window, start, bitmap, numeric_scale)
   }
 
   /// Publishes the physical row count of a batch filled through [`Self::push_cell`].
@@ -709,6 +733,12 @@ impl DataChunk {
   #[inline]
   pub fn f64_lane(&self, col: usize) -> Option<&[f64]> {
     self.col_li.get(col)?.f64_lane()
+  }
+
+  /// Borrows the contiguous `SqlDecimal` values of one physical column.
+  #[inline]
+  pub fn decimal_lane(&self, col: usize) -> Option<&[SqlDecimal]> {
+    self.col_li.get(col)?.decimal_lane()
   }
 
   /// Reads one `bool` value by physical row.

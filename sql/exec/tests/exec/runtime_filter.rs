@@ -98,3 +98,43 @@ fn canonical_key_normalizes_integer_and_float_widths() {
     anydb_exec::canonical_encode(&OwnedDatum::Float8(1.5), SqlType::Unknown)
   );
 }
+
+#[test]
+fn batch_probe_matches_scalar_for_bloom_bf8_and_disabled() {
+  // Bloom path.
+  let bloom_keys: Vec<OwnedDatum> = (0..1_000_i64).map(int).collect();
+  let bloom = RuntimeFilter::build(&bloom_keys, SqlType::Int8, true).expect("bloom");
+  let probe_hashes: Vec<u64> = (0..2_000_i64)
+    .step_by(7)
+    .map(|v| anydb_exec::canonical_hash(&int(v), SqlType::Int8).expect("hash"))
+    .collect();
+  let mut out = Vec::new();
+  bloom.may_contain_batch(&probe_hashes, &mut out);
+  assert_eq!(out.len(), probe_hashes.len());
+  for (&h, &got) in probe_hashes.iter().zip(&out) {
+    assert_eq!(got, bloom.may_contain_hash(h));
+  }
+
+  // Bf8 path (exceeds MAX_BLOOM_KEY_CNT).
+  let bf8_keys: Vec<OwnedDatum> = (0..MAX_BLOOM_KEY_CNT + 2_000)
+    .map(|v| int(v as i64))
+    .collect();
+  let bf8 = RuntimeFilter::build(&bf8_keys, SqlType::Int8, true).expect("bf8");
+  assert_eq!(bf8.to_blob().expect("blob")[0], BLOB_BF8);
+  let bf8_probes: Vec<u64> = (-500_i64..=MAX_BLOOM_KEY_CNT as i64 + 5_000)
+    .step_by(31)
+    .map(|v| anydb_exec::canonical_hash(&int(v), SqlType::Int8).expect("hash"))
+    .collect();
+  bf8.may_contain_batch(&bf8_probes, &mut out);
+  assert_eq!(out.len(), bf8_probes.len());
+  for (&h, &got) in bf8_probes.iter().zip(&out) {
+    assert_eq!(got, bf8.may_contain_hash(h));
+  }
+
+  // Disabled filter path.
+  let disabled =
+    RuntimeFilter::build(&[OwnedDatum::Text("a".into())], SqlType::Text, false).expect("disabled");
+  disabled.may_contain_batch(&probe_hashes, &mut out);
+  assert_eq!(out.len(), probe_hashes.len());
+  assert!(out.iter().all(|&flag| flag));
+}

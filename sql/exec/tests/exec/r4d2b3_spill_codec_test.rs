@@ -15,6 +15,9 @@ fn raw_with(col_cnt: u32, row_cnt: u32, body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn round_trip_keeps_text_bytea_vector_and_numeric() {
+  let big: SqlDecimal = "999999999999999999999999999999999999999999.125"
+    .parse()
+    .expect("big decimal parses");
   let row_li = vec![
     vec![
       OwnedDatum::Text("alpha".into()),
@@ -28,6 +31,30 @@ fn round_trip_keeps_text_bytea_vector_and_numeric() {
       OwnedDatum::Vector(Vec::new()),
       OwnedDatum::Numeric(SqlDecimal::NaN),
     ],
+    vec![
+      OwnedDatum::Text("inf".into()),
+      OwnedDatum::Bytea(vec![9].into()),
+      OwnedDatum::Vector(vec![0.0]),
+      OwnedDatum::Numeric(SqlDecimal::Infinity),
+    ],
+    vec![
+      OwnedDatum::Text("ninf".into()),
+      OwnedDatum::Bytea(Vec::new().into()),
+      OwnedDatum::Vector(Vec::new()),
+      OwnedDatum::Numeric(SqlDecimal::NegInfinity),
+    ],
+    vec![
+      OwnedDatum::Text("big".into()),
+      OwnedDatum::Bytea(Vec::new().into()),
+      OwnedDatum::Vector(Vec::new()),
+      OwnedDatum::Numeric(big),
+    ],
+    vec![
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+      OwnedDatum::Null,
+    ],
   ];
   let col_ty = [
     SqlType::Text,
@@ -36,8 +63,10 @@ fn round_trip_keeps_text_bytea_vector_and_numeric() {
     SqlType::Numeric,
   ];
   let chunk = DataChunk::from_row_iter(col_ty.to_vec(), row_li.clone()).expect("chunk builds");
+  assert!(chunk.decimal_lane(3).is_some());
   let raw = encode_chunk_range(&col_ty, &chunk, 0, chunk.row_len()).expect("encoding succeeds");
   let back = decode_chunk(&col_ty, &raw, row_li.len()).expect("decoding succeeds");
+  assert!(back.decimal_lane(3).is_some());
   assert_eq!(back.row_iter().collect::<Vec<_>>(), row_li);
 }
 

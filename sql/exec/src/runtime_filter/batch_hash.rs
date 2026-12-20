@@ -423,6 +423,70 @@ impl RuntimeFilter {
     Self::from_hash_li(hash_li, build_has_null, mode)
   }
 
+  /// Batch probes optional canonical hashes into `out`, returning `false`
+  /// when the filter is disabled so the caller can skip checking `out`.
+  ///
+  /// Hoists the `Bloom`/`Bf8` body dispatch outside the loop; `None` entries
+  /// are marked `true` so NULL-key handling stays in the caller, and `Bf8`
+  /// packs non-null hashes into stack chunks for 4-way interleaved probing.
+  pub(crate) fn may_contain_opt_slice(&self, hash_li: &[Option<u64>], out: &mut [bool]) -> bool {
+    let Some(body) = &self.body else {
+      return false;
+    };
+    let len = hash_li.len().min(out.len());
+    let src = &hash_li[..len];
+    let dst = &mut out[..len];
+    match body {
+      FilterBody::Bloom(filter) => {
+        for (slot, opt) in dst.iter_mut().zip(src) {
+          *slot = match opt {
+            Some(hash) => filter.contains(*hash),
+            None => true,
+          };
+        }
+      }
+      FilterBody::Bf8(filter) => {
+        const CHUNK: usize = 64;
+        let mut raw_hash_li = [0_u64; CHUNK];
+        let mut pos_li = [0_usize; CHUNK];
+        let mut res_li = [false; CHUNK];
+        let mut packed = 0_usize;
+        for (pos, opt) in src.iter().enumerate() {
+          match opt {
+            Some(hash) => {
+              raw_hash_li[packed] = *hash;
+              pos_li[packed] = pos;
+              packed += 1;
+              if packed == CHUNK {
+                filter.contains_batch(&raw_hash_li, &mut res_li);
+                for i in 0..CHUNK {
+                  if let Some(slot) = dst.get_mut(pos_li[i]) {
+                    *slot = res_li[i];
+                  }
+                }
+                packed = 0;
+              }
+            }
+            None => {
+              if let Some(slot) = dst.get_mut(pos) {
+                *slot = true;
+              }
+            }
+          }
+        }
+        if packed > 0 {
+          filter.contains_batch(&raw_hash_li[..packed], &mut res_li[..packed]);
+          for i in 0..packed {
+            if let Some(slot) = dst.get_mut(pos_li[i]) {
+              *slot = res_li[i];
+            }
+          }
+        }
+      }
+    }
+    true
+  }
+
   /// Constructs a filter body from already hashed non-null keys.
   pub(super) fn from_hash_li(
     hash_li: Vec<u64>,

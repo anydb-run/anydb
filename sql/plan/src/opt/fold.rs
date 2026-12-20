@@ -418,8 +418,8 @@ fn simplify_temporal_compare(plan: &mut PlanIr) -> bool {
     let rewrite = {
       let plan_ref = plan.as_ref();
       match (
-        date_cast_arg(&plan_ref, left),
-        date_cast_arg(&plan_ref, right),
+        date_operand(&plan_ref, left),
+        date_operand(&plan_ref, right),
       ) {
         (Some(date_arg), None) => midnight_day(&plan_ref, right).map(|day| (date_arg, day, false)),
         (None, Some(date_arg)) => midnight_day(&plan_ref, left).map(|day| (date_arg, day, true)),
@@ -454,6 +454,16 @@ fn simplify_temporal_compare(plan: &mut PlanIr) -> bool {
     changed = true;
   }
   changed
+}
+
+/// Returns the date operand of `CAST(date AS timestamp)` or a non-literal `date` expression.
+fn date_operand(plan: &PlanRef<'_>, id: ExprId) -> Option<ExprId> {
+  if let Some(arg) = date_cast_arg(plan, id) {
+    return Some(arg);
+  }
+  (plan.expr_ty(id).sql_type == SqlType::Date
+    && !matches!(plan.expr.node(id), Some(ExprNode::Param(_))))
+  .then_some(id)
 }
 
 /// Returns the date operand of `CAST(date AS timestamp)`.
