@@ -527,7 +527,14 @@ async fn route_window<B: KvClient + 'static>(
     )
     .await?
   } else {
-    route_chunk_forward(backend.as_ref(), &route_cursor, &range_end, max_region, budget).await?
+    route_chunk_forward(
+      backend.as_ref(),
+      &route_cursor,
+      &range_end,
+      max_region,
+      budget,
+    )
+    .await?
   };
   if route_li.is_empty() {
     return Err(KvError::Coprocessor("no region covers the request range"));

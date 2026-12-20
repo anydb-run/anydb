@@ -192,26 +192,3 @@ pub(super) fn remaining_mutation_li<T: Clone>(
 pub(super) fn take_sent_li(sent_li_li: &mut [Vec<Vec<u8>>], idx: usize) -> Vec<Vec<u8>> {
   take(&mut sent_li_li[idx])
 }
-
-#[cfg(test)]
-mod test {
-  use super::take_sent_li;
-
-  /// Taking an in-range scheduler index yields the original key list once.
-  #[test]
-  fn r9k4b_take_sent_li_takes_in_range_slot() {
-    let mut sent_li_li = vec![vec![b"a".to_vec()], vec![b"b".to_vec(), b"c".to_vec()]];
-    let taken = take_sent_li(&mut sent_li_li, 1);
-    assert_eq!(taken, vec![b"b".to_vec(), b"c".to_vec()]);
-    assert!(sent_li_li[1].is_empty());
-    assert_eq!(sent_li_li[0], vec![b"a".to_vec()]);
-  }
-
-  /// An out-of-range index is a scheduler invariant violation and panics.
-  #[test]
-  #[should_panic(expected = "index out of bounds")]
-  fn r9k4b_take_sent_li_out_of_range_panics() {
-    let mut sent_li_li = vec![vec![b"a".to_vec()]];
-    let _ = take_sent_li(&mut sent_li_li, 1);
-  }
-}

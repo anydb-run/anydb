@@ -182,11 +182,23 @@ impl KvClient for LeaseBackend {
     Vec::new()
   }
 
-  async fn warm_prefix(&self, _start: &[u8], _end: &[u8], _max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    _start: &[u8],
+    _end: &[u8],
+    _max_region: usize,
+    __budget: TimeoutBudget,
+  ) -> KvResult<()> {
     unused()
   }
 
-  async fn warm_suffix(&self, _lower: &[u8], _upper: &[u8], _max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_suffix(
+    &self,
+    _lower: &[u8],
+    _upper: &[u8],
+    _max_region: usize,
+    __budget: TimeoutBudget,
+  ) -> KvResult<()> {
     unused()
   }
 
@@ -398,7 +410,11 @@ fn r10k3_heartbeat_timeout_is_retried() -> TestResult {
       "a heartbeat timeout must be retried instead of unregistering the lease"
     );
     let hub = backend.heartbeat_hub().expect("hub backend");
-    assert_eq!(hub.len(), 1, "the lease must stay registered after a timeout");
+    assert_eq!(
+      hub.len(),
+      1,
+      "the lease must stay registered after a timeout"
+    );
     txn.rollback().await?;
     Ok::<(), KvError>(())
   })?;

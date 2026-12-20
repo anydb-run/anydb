@@ -203,10 +203,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         Ok(resp) => {
           if !resp.force_li.is_empty() {
             for force in &resp.force_li {
-              self.state.for_update_ts = self
-                .state
-                .for_update_ts
-                .max(force.conflict_ts);
+              self.state.for_update_ts = self.state.for_update_ts.max(force.conflict_ts);
             }
             self.remember_lock(key_li, is_shared);
             self.start_heartbeat();

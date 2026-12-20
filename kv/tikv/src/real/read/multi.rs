@@ -8,11 +8,13 @@ use anydb_kv_proto::{kvrpcpb, tikvpb};
 use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt};
 
-use super::budget::{PairProj, SCAN_REQ_BYTE_MAX, ScanProjection, scan_req_limit};
-use super::super::{
-  TiKvClient, clamp_region_end,
-  route::{ReadRoute, pick_scan},
-  support::select_stale_peer_pair,
+use super::{
+  super::{
+    TiKvClient, clamp_region_end,
+    route::{ReadRoute, pick_scan},
+    support::select_stale_peer_pair,
+  },
+  budget::{PairProj, SCAN_REQ_BYTE_MAX, ScanProjection, scan_req_limit},
 };
 use crate::{
   backend::{PairLi, ScanReq},

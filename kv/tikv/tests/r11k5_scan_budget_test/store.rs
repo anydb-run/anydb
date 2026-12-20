@@ -45,7 +45,11 @@ fn scan_rows(dataset: &PairLi, scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPa
     .collect()
 }
 
-fn record_scan_resp(log: &Rc<ScanLog>, scan: &kvrpcpb::ScanRequest, resp: ScanResponse) -> BatchResp {
+fn record_scan_resp(
+  log: &Rc<ScanLog>,
+  scan: &kvrpcpb::ScanRequest,
+  resp: ScanResponse,
+) -> BatchResp {
   let row_byte = resp
     .pair_li
     .iter()
@@ -105,9 +109,7 @@ pub(super) fn spawn_split_retry_store(
       if first.replace(false) {
         let resp = ScanResponse {
           region_error: Some(Box::new(errorpb::Error {
-            epoch_not_match: Some(Box::new(errorpb::EpochNotMatch {
-              current_region_li,
-            })),
+            epoch_not_match: Some(Box::new(errorpb::EpochNotMatch { current_region_li })),
             ..errorpb::Error::default()
           })),
           ..ScanResponse::default()

@@ -34,10 +34,7 @@ fn transport_copr_cache_cfg_is_isolated_per_instance() -> TestResult {
     assert_eq!(default_transport.copr_cache_cfg(), CoprCacheCfg::DEFAULT);
     let default_client = default_transport.client_for(codec(3, "default_ks")?);
     assert!(default_client.has_copr_cache());
-    assert_eq!(
-      default_client.copr_cache_cfg(),
-      Some(CoprCacheCfg::DEFAULT)
-    );
+    assert_eq!(default_client.copr_cache_cfg(), Some(CoprCacheCfg::DEFAULT));
 
     let cfg_b = CoprCacheCfg {
       capacity_byte: 4096,
@@ -83,11 +80,7 @@ fn transport_copr_cache_cfg_is_isolated_per_instance() -> TestResult {
         .has_copr_cache()
     );
     assert_eq!(transport_a.copr_cache_cfg(), CoprCacheCfg::DISABLED);
-    assert!(
-      !transport_a
-        .client_for(codec(1, "ks_a")?)
-        .has_copr_cache()
-    );
+    assert!(!transport_a.client_for(codec(1, "ks_a")?).has_copr_cache());
 
     // Rebuilding B with a new valid capacity isolates A and prior client B.
     let transport_b_rebuilt = transport_b_bad.with_copr_cache_cfg(cfg_b_rebuild);
@@ -95,11 +88,7 @@ fn transport_copr_cache_cfg_is_isolated_per_instance() -> TestResult {
     assert_eq!(client_b_rebuilt.copr_cache_cfg(), Some(cfg_b_rebuild));
     assert_eq!(client_b.copr_cache_cfg(), Some(cfg_b));
     assert_eq!(transport_a.copr_cache_cfg(), CoprCacheCfg::DISABLED);
-    assert!(
-      !transport_a
-        .client_for(codec(1, "ks_a")?)
-        .has_copr_cache()
-    );
+    assert!(!transport_a.client_for(codec(1, "ks_a")?).has_copr_cache());
 
     Ok(())
   }))

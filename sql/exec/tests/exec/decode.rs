@@ -72,12 +72,6 @@ fn select_response_decodes_blob_columns_by_target_type() -> TestResult {
       OwnedDatum::Jsonb(jsonb_bin.clone()),
     ),
     (
-      SqlType::Jsonb,
-      SqlType::Jsonb,
-      b"{\"b\":[1,2]}".to_vec(),
-      OwnedDatum::Jsonb(JsonbDoc::from_json_str("{\"b\":[1,2]}").expect("jsonb")),
-    ),
-    (
       SqlType::Json,
       SqlType::Json,
       b"{\"c\":true}".to_vec(),
@@ -124,68 +118,118 @@ fn select_response_decodes_blob_columns_by_target_type() -> TestResult {
     cell_li.push(cell);
     expect_li.push(expect);
   }
-  let row_li = decode_response(&blob_response(&cell_li).encode_to_vec(), &field_li, &ty_li)?;
+  let row_li = decode_rows(&blob_response(&cell_li).encode_to_vec(), &field_li, &ty_li, &[])?;
   assert_eq!(row_li, vec![expect_li]);
   Ok(())
 }
 
-#[test]
-fn select_response_keeps_undecodable_blob_payloads() -> TestResult {
-  let case_li = vec![
-    (
-      SqlType::Uuid,
-      SqlType::Uuid,
-      vec![1, 2, 3],
-      OwnedDatum::Bytea(vec![1, 2, 3].into()),
-    ),
-    (
-      SqlType::Json,
-      SqlType::Json,
-      vec![0xff, 0xfe],
-      OwnedDatum::Bytea(vec![0xff, 0xfe].into()),
-    ),
-    (
-      SqlType::Bytea,
-      SqlType::Inet,
-      b"not-an-inet".to_vec(),
-      OwnedDatum::Bytea(b"not-an-inet".to_vec().into()),
-    ),
-    (
-      SqlType::Bytea,
-      SqlType::Text,
-      b"plain".to_vec(),
-      OwnedDatum::Text("plain".into()),
-    ),
-    (
-      SqlType::Bytea,
-      SqlType::Text,
-      vec![0xff],
-      OwnedDatum::Bytea(vec![0xff].into()),
-    ),
-  ];
-  let mut cell_li = Vec::with_capacity(case_li.len());
-  let mut field_li = Vec::with_capacity(case_li.len());
-  let mut ty_li = Vec::with_capacity(case_li.len());
-  let mut expect_li = Vec::with_capacity(case_li.len());
-  for (wire_ty, out_ty, cell, expect) in case_li {
-    field_li.push(anydb_kv::field_type(wire_ty));
-    ty_li.push(out_ty);
-    cell_li.push(cell);
-    expect_li.push(expect);
-  }
-  let row_li = decode_response(&blob_response(&cell_li).encode_to_vec(), &field_li, &ty_li)?;
-  assert_eq!(row_li, vec![expect_li]);
+fn single_chunk_of(value: CoprValue, ty: SqlType) -> Result<OwnedDatum, Error> {
+  let mut batch = CoprBatch::with_col_cnt(1);
+  batch.value_li = vec![value];
+  batch.handle_off = vec![0, 0];
+  let chunk = copr_chunk_of(&batch, &[ty], &[], &[])?;
+  chunk
+    .owned(0, 0)
+    .ok_or(Error::Invalid("missing decoded cell"))
+}
 
-  // An invalid JSONB payload is a storage/protocol fault, not SQL `NULL`: it
-  // must surface instead of silently erasing the value.
-  let response = blob_response(&[b"not json".to_vec()]);
-  let error = decode_response(
-    &response.encode_to_vec(),
-    &[anydb_kv::field_type(SqlType::Jsonb)],
-    &[SqlType::Jsonb],
-  )
-  .expect_err("invalid JSONB must be reported");
-  assert!(matches!(error, Error::Invalid(_)));
+#[test]
+fn select_response_rejects_invalid_and_mismatched_payloads() -> TestResult {
+  // Valid UTF-8 bytes still decode to text when the declared column is text.
+  let row_li = decode_rows(
+    &blob_response(&[b"plain".to_vec()]).encode_to_vec(),
+    &[anydb_kv::field_type(SqlType::Bytea)],
+    &[SqlType::Text],
+    &[],
+  )?;
+  assert_eq!(row_li, vec![vec![OwnedDatum::Text("plain".into())]]);
+
+  let bad_case_li = vec![
+    // Non-16-byte UUID payloads (binary and text).
+    (CoprValue::Bytea(vec![1, 2, 3].into()), SqlType::Uuid),
+    (CoprValue::Text("not-a-uuid".into()), SqlType::Uuid),
+    // Invalid UTF-8 for text-family and JSON targets.
+    (CoprValue::Bytea(vec![0xff, 0xfe].into()), SqlType::Text),
+    (CoprValue::Bytea(vec![0xff, 0xfe].into()), SqlType::Json),
+    (CoprValue::Bytea(vec![0xff, 0xfe].into()), SqlType::Bpchar),
+    // Invalid inet/cidr payloads (binary and text).
+    (CoprValue::Bytea(b"not-an-inet".to_vec().into()), SqlType::Inet),
+    (CoprValue::Bytea(b"not-a-cidr".to_vec().into()), SqlType::Cidr),
+    (CoprValue::Text("not-an-inet".into()), SqlType::Inet),
+    (CoprValue::Text("not-a-cidr".into()), SqlType::Cidr),
+    // Textual or invalid JSONB payloads (both Bytea and Text).
+    (CoprValue::Bytea(b"{\"b\":[1,2]}".to_vec().into()), SqlType::Jsonb),
+    (CoprValue::Bytea(b"not json".to_vec().into()), SqlType::Jsonb),
+    (CoprValue::Text("{\"b\":[1,2]}".into()), SqlType::Jsonb),
+    // Invalid boolean text.
+    (CoprValue::Text("maybe".into()), SqlType::Bool),
+    (CoprValue::Text("2".into()), SqlType::Bool),
+    (CoprValue::Text("".into()), SqlType::Bool),
+    // Integers masquerading as UUID, JSON, or JSONB.
+    (CoprValue::Int(7), SqlType::Uuid),
+    (CoprValue::Int(7), SqlType::Json),
+    (CoprValue::Int(7), SqlType::Jsonb),
+    (CoprValue::Uint(7), SqlType::Uuid),
+    (CoprValue::Uint(7), SqlType::Json),
+    (CoprValue::Uint(7), SqlType::Jsonb),
+    // Un-widened date sentinels and out-of-range booleans.
+    (CoprValue::Int(i64::from(i32::MIN)), SqlType::Date),
+    (CoprValue::Int(i64::from(i32::MAX)), SqlType::Date),
+    (CoprValue::Int(-1), SqlType::Bool),
+    (CoprValue::Int(2), SqlType::Bool),
+    (CoprValue::Uint(2), SqlType::Bool),
+    // Mismatched wire variants for declared SQL types.
+    (CoprValue::Bytea(vec![1].into()), SqlType::Int8),
+    (CoprValue::Text("123".into()), SqlType::Int8),
+    (CoprValue::Int(1), SqlType::Bytea),
+    (CoprValue::Uint(1), SqlType::Bytea),
+    (CoprValue::Float(1.5), SqlType::Int8),
+    (CoprValue::Decimal("1.5".parse()?), SqlType::Int8),
+    (CoprValue::Vector(vec![1.0]), SqlType::Int8),
+  ];
+  for (value, ty) in bad_case_li {
+    let err = single_chunk_of(value.clone(), ty)
+      .expect_err(&format!("expected Error::Invalid for {value:?} -> {ty:?}"));
+    assert!(
+      matches!(err, Error::Invalid(_)),
+      "expected Error::Invalid for {value:?} -> {ty:?}, got {err:?}"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn copr_chunk_of_round_trips_date_sentinels_and_bool_domain() -> TestResult {
+  assert_eq!(
+    single_chunk_of(CoprValue::Int(i64::MIN), SqlType::Date)?,
+    OwnedDatum::Date(i32::MIN)
+  );
+  assert_eq!(
+    single_chunk_of(CoprValue::Int(i64::MAX), SqlType::Date)?,
+    OwnedDatum::Date(i32::MAX)
+  );
+  for day in [i32::MIN + 1, -100, 0, 20_000, i32::MAX - 1] {
+    assert_eq!(
+      single_chunk_of(CoprValue::Int(i64::from(day)), SqlType::Date)?,
+      OwnedDatum::Date(day)
+    );
+  }
+  assert_eq!(
+    single_chunk_of(CoprValue::Int(0), SqlType::Bool)?,
+    OwnedDatum::Bool(false)
+  );
+  assert_eq!(
+    single_chunk_of(CoprValue::Int(1), SqlType::Bool)?,
+    OwnedDatum::Bool(true)
+  );
+  assert_eq!(
+    single_chunk_of(CoprValue::Uint(0), SqlType::Bool)?,
+    OwnedDatum::Bool(false)
+  );
+  assert_eq!(
+    single_chunk_of(CoprValue::Uint(1), SqlType::Bool)?,
+    OwnedDatum::Bool(true)
+  );
   Ok(())
 }
 
@@ -206,20 +250,22 @@ fn int_response(value: i64) -> tipb::SelectResponse {
 fn coprocessor_integers_never_truncate_silently() -> TestResult {
   let response = int_response(i64::from(i32::MAX));
   let out_ty = [SqlType::Int2];
-  let error = decode_response(
+  let error = decode_rows(
     &response.encode_to_vec(),
     &[anydb_kv::field_type(SqlType::Int2)],
     &out_ty,
+    &[],
   )
   .expect_err("an int8 cell cannot narrow to int2");
   assert!(matches!(error, Error::Invalid(_)));
 
   let response = int_response(-1);
   let out_ty = [SqlType::Uint8];
-  let error = decode_response(
+  let error = decode_rows(
     &response.encode_to_vec(),
     &[anydb_kv::field_type(SqlType::Uint8)],
     &out_ty,
+    &[],
   )
   .expect_err("a negative cell cannot become unsigned");
   assert!(matches!(error, Error::Invalid(_)));
@@ -293,15 +339,16 @@ fn tikv_dag_decodes_text_cell_by_target_type() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let jsonb = JsonbDoc::from_json_str("{\"k\":[1]}").expect("jsonb");
     cluster.seed_table(
       1024,
       vec![CoprRow::new(
         Vec::new(),
         vec![
           CoprValue::Text("{\"j\":0}".into()),
-          CoprValue::Text("{\"k\":[1]}".into()),
+          CoprValue::Text("550e8400-e29b-41d4-a716-446655440000".into()),
           CoprValue::Text("plain".into()),
+          CoprValue::Text("true".into()),
+          CoprValue::Text("F".into()),
         ],
       )],
     );
@@ -312,7 +359,13 @@ fn tikv_dag_decodes_text_cell_by_target_type() -> TestResult {
       Vec::new(),
       Vec::new(),
       cluster.tso_one(),
-      vec![SqlType::Json, SqlType::Jsonb, SqlType::Text],
+      vec![
+        SqlType::Json,
+        SqlType::Uuid,
+        SqlType::Text,
+        SqlType::Bool,
+        SqlType::Bool,
+      ],
     );
     let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
     let row_li = collect(&mut exec).await?;
@@ -320,8 +373,14 @@ fn tikv_dag_decodes_text_cell_by_target_type() -> TestResult {
       row_li,
       vec![vec![
         OwnedDatum::Text("{\"j\":0}".into()),
-        OwnedDatum::Jsonb(jsonb),
+        OwnedDatum::Uuid(
+          "550e8400-e29b-41d4-a716-446655440000"
+            .parse()
+            .expect("uuid")
+        ),
         OwnedDatum::Text("plain".into()),
+        OwnedDatum::Bool(true),
+        OwnedDatum::Bool(false),
       ]]
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -335,7 +394,6 @@ fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let jsonb = JsonbDoc::from_json_str("6").expect("jsonb");
     cluster.seed_table(
       1024,
       vec![CoprRow::new(
@@ -344,8 +402,6 @@ fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
           CoprValue::Uint(3),
           CoprValue::Uint(4),
           CoprValue::Uint(5),
-          CoprValue::Uint(6),
-          CoprValue::Uint(7),
           CoprValue::Uint(8),
         ],
       )],
@@ -355,8 +411,6 @@ fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
       SqlType::Float4,
       SqlType::Float8,
       SqlType::Numeric,
-      SqlType::Jsonb,
-      SqlType::Json,
       SqlType::Text,
     ];
     let exec = TiKvDagExec::new(
@@ -375,8 +429,6 @@ fn tikv_dag_decodes_uint_cell_to_scalar_type() -> TestResult {
         OwnedDatum::Float4(3.0),
         OwnedDatum::Float8(4.0),
         OwnedDatum::Numeric(SqlDecimal::from(5_i128)),
-        OwnedDatum::Jsonb(jsonb),
-        OwnedDatum::Text("7".into()),
         OwnedDatum::Text("8".into()),
       ]]
     );

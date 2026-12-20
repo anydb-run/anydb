@@ -9,11 +9,7 @@ use std::{
 };
 
 use anydb_grpc::GrpcError;
-use anydb_kv_proto::{
-  coprocessor,
-  metapb::Peer,
-  path,
-};
+use anydb_kv_proto::{coprocessor, metapb::Peer, path};
 use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt};
 

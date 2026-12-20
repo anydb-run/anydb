@@ -1,12 +1,6 @@
 //! Routing and PD service fixture for the r11k5 scan budget tests.
 
-use std::{
-  error::Error,
-  future::Future,
-  net::Ipv4Addr,
-  pin::Pin,
-  rc::Rc,
-};
+use std::{error::Error, future::Future, net::Ipv4Addr, pin::Pin, rc::Rc};
 
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{KeyspaceCodec, PdClient, TiKvClient, TiKvTransport};
@@ -21,8 +15,8 @@ use hio::{Either, IoResult, JoinHandle, chan::oneshot, select, tcp::listen, try_
 use prost::Message;
 
 use super::{
-  fast_retry_cfg,
   batch_h2::MockBatchStore,
+  fast_retry_cfg,
   support::{H2Server, bootstrap_channel, encode, ok_header, send_unary},
 };
 

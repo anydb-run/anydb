@@ -81,10 +81,10 @@ pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified,
   DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExecutorMeta, FilterExec, HashJoinExec, JoinKind,
-  LateralJoinCfg, LateralJoinExec, LimitExec, OuterKeyExpr, PREFIX_EXISTS_KEY_LIMIT,
-  PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec,
-  SetOpExec, SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec,
-  cmp_row, default_null_order, unnest_item_li,
+  LateralJoinCfg, LateralJoinExec, LimitExec, OuterKeyExpr, PREFIX_EXISTS_KEY_LIMIT, PhysExec,
+  PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec, SetOpExec,
+  SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec, cmp_row,
+  default_null_order, unnest_item_li,
 };
 pub use runtime_filter::{
   BLOB_BF8, MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob,
@@ -94,8 +94,8 @@ pub use scan::{
   ChunkRowsExec, IndexLookUpExec, IndexMergeExec, NestedExec, PointGetExec, RowChunkSource,
   SampleMethod, ScanExec, SysScanExec, SysScanHandle, SysScanRegistry, TableRangeLi,
   TableSampleExec, TableSampleExecutor, TableScanExec, TiKvDagExec, copr_chunk_of, datum_to_i64,
-  decode_response, decode_response_with_default, encode_pk_col_bytes, encode_pk_handle_for_col_li,
-  encode_pk_handle_ordered, encode_pk_handle_row, pk_col_li, pk_handle_of_value, project_row,
+  encode_pk_col_bytes, encode_pk_handle_for_col_li, encode_pk_handle_ordered, encode_pk_handle_row,
+  pk_col_li, pk_handle_of_value, project_row,
 };
 pub use sequence::{SequenceExec, SequenceMeta, SequenceState};
 pub use spill::{

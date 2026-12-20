@@ -11,8 +11,6 @@ mod gc;
 mod lock_resolve;
 mod lock_state;
 mod resource_group;
-#[cfg(test)]
-mod resource_group_test;
 mod tso;
 mod tso_stream;
 

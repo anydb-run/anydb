@@ -129,7 +129,7 @@ fn dag_default_backfill_and_decimal_conversion() -> TestResult {
       }],
       ..Default::default()
     };
-    let row_li = decode_response_with_default(
+    let row_li = decode_rows(
       &response.encode_to_vec(),
       &field_li,
       &out_ty,
@@ -154,7 +154,7 @@ fn dag_default_backfill_and_decimal_conversion() -> TestResult {
       }],
       ..Default::default()
     };
-    let row_li = decode_response(&response.encode_to_vec(), &field_li, &[SqlType::Numeric])?;
+    let row_li = decode_rows(&response.encode_to_vec(), &field_li, &[SqlType::Numeric], &[])?;
     let OwnedDatum::Numeric(value) = &row_li[0][0] else {
       return Err("expected numeric".into());
     };
@@ -216,7 +216,7 @@ fn decode_decimal_text(raw: &[u8]) -> Result<String, Box<dyn error::Error>> {
     }],
     ..Default::default()
   };
-  let row_li = decode_response(&response.encode_to_vec(), &field_li, &[SqlType::Numeric])?;
+  let row_li = decode_rows(&response.encode_to_vec(), &field_li, &[SqlType::Numeric], &[])?;
   let OwnedDatum::Numeric(value) = &row_li[0][0] else {
     return Err("expected numeric".into());
   };

@@ -3,11 +3,7 @@
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, next_key};
-use anydb_kv_proto::{
-  coprocessor::KeyRange,
-  kvrpcpb::Op,
-  tipb::FieldType,
-};
+use anydb_kv_proto::{coprocessor::KeyRange, kvrpcpb::Op, tipb::FieldType};
 use hipstr::LocalHipStr;
 
 use crate::{

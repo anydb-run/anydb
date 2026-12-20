@@ -22,11 +22,8 @@ use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_kv::{KeyspaceCodec, KvClient, ReadMode, RetryCfg, ScanReq, TiKvClient};
 use hio::Runtime;
 use hipstr::LocalHipStr;
-
 use route::{PdReply, PdRequest, pb_region, pd_region, single_region_client, spawn_route_pd};
-use store::{
-  spawn_lock_retry_store, spawn_split_retry_store, spawn_scan_store,
-};
+use store::{spawn_lock_retry_store, spawn_scan_store, spawn_split_retry_store};
 use support::encode;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -40,7 +37,8 @@ const SCAN_REQ_ROW_MAX: u32 = 256;
 /// Proven physical key width ceiling enforced by TiKV.
 const SCAN_KEY_BYTE_MAX: usize = 8 * 1024;
 /// Conservative per-request row count for a key-only scan.
-const KEY_REQ_ROW_MAX: u32 = (SCAN_REQ_BYTE_MAX as u32 - 4 * 1024) / (SCAN_KEY_BYTE_MAX as u32 + 64);
+const KEY_REQ_ROW_MAX: u32 =
+  (SCAN_REQ_BYTE_MAX as u32 - 4 * 1024) / (SCAN_KEY_BYTE_MAX as u32 + 64);
 
 #[derive(Clone, Debug)]
 struct ScanPacket {
@@ -116,7 +114,10 @@ fn logical_keys(pair_li: &PairLi) -> Vec<Vec<u8>> {
 }
 
 fn assert_bounded_packets(packet_li: &[ScanPacket]) {
-  assert!(!packet_li.is_empty(), "at least one scan packet is expected");
+  assert!(
+    !packet_li.is_empty(),
+    "at least one scan packet is expected"
+  );
   for packet in packet_li {
     assert!(
       packet.limit >= 1 && packet.limit <= SCAN_REQ_ROW_MAX,
@@ -201,7 +202,9 @@ fn r11k5_value_scans_bound_each_packet_without_history() -> TestResult {
     let cases: [(&str, WidthRowLi); 2] = [
       (
         "wide_first",
-        (0..30).map(|idx| (format!("w{idx:03}").into_bytes(), 64 * 1024)).collect(),
+        (0..30)
+          .map(|idx| (format!("w{idx:03}").into_bytes(), 64 * 1024))
+          .collect(),
       ),
       (
         "narrow_to_wide",
@@ -233,7 +236,10 @@ fn r11k5_value_scans_bound_each_packet_without_history() -> TestResult {
       let out = client.scan(scan_req(&[], &[], u32::MAX)).await?;
       assert_eq!(
         logical_keys(&out),
-        logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+        logical
+          .iter()
+          .map(|(key, _)| key.clone())
+          .collect::<Vec<_>>(),
         "{name}: every row must be returned exactly once"
       );
       let packet_li = log.records();
@@ -262,9 +268,7 @@ fn r11k5_byte_scan_single_oversized_row_contract_preserves_order() -> TestResult
       .map(|idx| (format!("k{idx:03}").into_bytes(), vec![b's'; 128]))
       .collect();
     rows.push((b"k010".to_vec(), vec![b'X'; oversized_byte]));
-    rows.extend(
-      (11..21).map(|idx| (format!("k{idx:03}").into_bytes(), vec![b's'; 128])),
-    );
+    rows.extend((11..21).map(|idx| (format!("k{idx:03}").into_bytes(), vec![b's'; 128])));
     let logical = Rc::new(rows);
     let dataset = Rc::new(
       logical
@@ -279,7 +283,10 @@ fn r11k5_byte_scan_single_oversized_row_contract_preserves_order() -> TestResult
     let out = collect_scan_byte(&client, &[], &[], u32::MAX, page_max, &log).await?;
     assert_eq!(
       logical_keys(&out),
-      logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>()
+      logical
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>()
     );
     let oversized_page = out
       .iter()
@@ -316,16 +323,9 @@ fn r11k5_cross_region_retry_and_reverse_preserve_every_key_once() -> TestResult 
     let mid = codec.pack_key(b"m015");
     let r1 = pd_region(731, &[], &mid, 1);
     let r2 = pd_region(732, &mid, &[], 1);
-    let current_region_li = vec![
-      pb_region(731, &[], &mid, 1),
-      pb_region(732, &mid, &[], 1),
-    ];
+    let current_region_li = vec![pb_region(731, &[], &mid, 1), pb_region(732, &mid, &[], 1)];
     let log = Rc::new(ScanLog::default());
-    let store = spawn_split_retry_store(
-      Rc::clone(&dataset),
-      Rc::clone(&log),
-      current_region_li,
-    )?;
+    let store = spawn_split_retry_store(Rc::clone(&dataset), Rc::clone(&log), current_region_li)?;
     let mid_key = encode(&mid);
     let pd = spawn_route_pd(
       store.addr.clone(),
@@ -354,7 +354,10 @@ fn r11k5_cross_region_retry_and_reverse_preserve_every_key_once() -> TestResult 
     let forward = client.scan(scan_req(&[], &[], u32::MAX)).await?;
     assert_eq!(
       logical_keys(&forward),
-      logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+      logical
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>(),
       "cross-region retry must not drop or duplicate any key"
     );
     let forward_packets = log.records();
@@ -376,9 +379,7 @@ fn r11k5_cross_region_retry_and_reverse_preserve_every_key_once() -> TestResult 
     );
 
     log.packet_li.borrow_mut().clear();
-    let reverse = client
-      .scan_reverse(scan_req(&[], &[], u32::MAX))
-      .await?;
+    let reverse = client.scan_reverse(scan_req(&[], &[], u32::MAX)).await?;
     let mut want_reverse = logical
       .iter()
       .map(|(key, _)| key.clone())
@@ -426,7 +427,10 @@ fn r11k5_key_only_scan_uses_proven_key_bound_and_reverse_matches() -> TestResult
     let key_li = client.scan_key(scan_req(&[], &[], 300)).await?;
     assert_eq!(
       key_li,
-      logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>()
+      logical
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>()
     );
     let key_packets = log.records();
     assert!(
@@ -447,9 +451,7 @@ fn r11k5_key_only_scan_uses_proven_key_bound_and_reverse_matches() -> TestResult
     );
 
     log.packet_li.borrow_mut().clear();
-    let reverse_key_li = client
-      .scan_key_reverse(scan_req(&[], &[], 300))
-      .await?;
+    let reverse_key_li = client.scan_key_reverse(scan_req(&[], &[], 300)).await?;
     let mut want_reverse = key_li.clone();
     want_reverse.reverse();
     assert_eq!(reverse_key_li, want_reverse);
@@ -498,7 +500,10 @@ fn r11k5_lock_retry_resumes_without_losing_or_duplicating_rows() -> TestResult {
     let out = client.scan(scan_req(&[], &[], u32::MAX)).await?;
     assert_eq!(
       logical_keys(&out),
-      logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(),
+      logical
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>(),
       "lock retry must preserve every key exactly once"
     );
     let packet_li = log.records();
@@ -545,7 +550,13 @@ fn r12k3_small_value_scan_batches_requests() -> TestResult {
     let store = spawn_scan_store(Rc::clone(&dataset), Rc::clone(&log))?;
     let (client, pd, store) = single_region_client(codec, store, 760).await?;
     let out = client.scan(scan_req(&[], &[], 1024)).await?;
-    assert_eq!(logical_keys(&out), logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>());
+    assert_eq!(
+      logical_keys(&out),
+      logical
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>()
+    );
     let packet_li = log.records();
     let request_max = 1024_usize.div_ceil(SCAN_REQ_ROW_MAX as usize);
     assert!(
@@ -596,7 +607,10 @@ fn r12k3_large_value_scan_pages_single_rows_within_request_bound() -> TestResult
     }
     assert_eq!(
       logical_keys(&out),
-      logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>()
+      logical
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>()
     );
     assert!(out.iter().all(|(_, value)| value.len() == row_byte));
     let packet_li = log.records();

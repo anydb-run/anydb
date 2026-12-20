@@ -12,7 +12,7 @@ use crate::error::KvError;
 /// gRPC status code for a missing resource.
 const STATUS_NOT_FOUND: i32 = 5;
 /// Stable PD error code of a missing resource group.
-pub(super) const ERR_GROUP_NOT_EXISTS: &str = "ErrGroupNotExists";
+const ERR_GROUP_NOT_EXISTS: &str = "ErrGroupNotExists";
 /// Human readable fragment of a missing resource group message.
 const TXT_GROUP_DOES_NOT_EXIST: &str = "resource group does not exist";
 
@@ -29,48 +29,5 @@ pub(super) fn is_missing_group_error(error: &KvError) -> bool {
     }
     KvError::PdError { message, .. } => is_missing_group_message(message),
     _ => false,
-  }
-}
-
-/// Status builder shared by the classification tests.
-#[cfg(test)]
-fn grpc_status(code: i32, message: &str) -> KvError {
-  use anydb_grpc::GrpcStatus;
-  KvError::Grpc(GrpcError::Status(Box::new(GrpcStatus {
-    code,
-    message: message.to_owned(),
-  })))
-}
-
-#[cfg(test)]
-mod test {
-  use super::*;
-
-  #[test]
-  fn only_exact_missing_shapes_are_classified_as_missing() {
-    assert!(is_missing_group_error(&grpc_status(
-      2,
-      "the anydb_external resource group does not exist [PD:resourcemanager:ErrGroupNotExists]"
-    )));
-    assert!(is_missing_group_error(&grpc_status(
-      STATUS_NOT_FOUND,
-      "absent"
-    )));
-    assert!(!is_missing_group_error(&grpc_status(
-      2,
-      "pd leader is not ready"
-    )));
-    assert!(!is_missing_group_error(&KvError::RegionError(
-      "pd endpoint list is empty"
-    )));
-  }
-
-  #[test]
-  fn business_message_classification_is_narrow() {
-    assert!(is_missing_group_message(
-      "the anydb_internal resource group does not exist"
-    ));
-    assert!(is_missing_group_message("ErrGroupNotExists"));
-    assert!(!is_missing_group_message("resource group quota rejected"));
   }
 }

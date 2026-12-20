@@ -280,7 +280,7 @@ fn select_response_decodes_default_and_chunk_rows() -> TestResult {
     }],
     ..Default::default()
   };
-  let row_li = anydb_exec::decode_response(&response.encode_to_vec(), &field_li, &out_ty)?;
+  let row_li = decode_rows(&response.encode_to_vec(), &field_li, &out_ty, &[])?;
   assert_eq!(row_li, vec![int(&[7, 8])]);
 
   let mut chunk_row = Vec::new();
@@ -297,7 +297,7 @@ fn select_response_decodes_default_and_chunk_rows() -> TestResult {
     }],
     ..Default::default()
   };
-  let row_li = anydb_exec::decode_response(&response.encode_to_vec(), &field_li, &out_ty)?;
+  let row_li = decode_rows(&response.encode_to_vec(), &field_li, &out_ty, &[])?;
   assert_eq!(row_li, vec![int(&[11, 12])]);
   Ok(())
 }

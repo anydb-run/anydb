@@ -8,11 +8,11 @@ mod cursor;
 mod multi;
 mod point;
 mod sample;
-mod store;
 #[path = "scan/mod.rs"]
 mod scan;
-
-use crate::backend::SCAN_REQ_ROW_MAX;
+mod store;
 
 pub(super) use budget::*;
 pub(super) use sample::*;
+
+use crate::backend::SCAN_REQ_ROW_MAX;

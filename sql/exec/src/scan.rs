@@ -26,9 +26,8 @@ use anydb_index::{
   supports_tikv_index_pushdown_type_li,
 };
 use anydb_kv::{
-  CoprBatch, CoprClient, CoprOpt, CoprRowRef, CoprRun, CoprStream, CoprValue, DagPlan,
-  KvClient, ReadMode, TiKvClient, decode_select,
-  storage_field_type,
+  CoprBatch, CoprClient, CoprOpt, CoprRowRef, CoprRun, CoprStream, CoprValue, DagPlan, KvClient,
+  ReadMode, TiKvClient, storage_field_type,
 };
 use anydb_kv_proto::tipb::{ColumnInfo, FieldType};
 use anydb_plan::{

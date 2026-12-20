@@ -59,14 +59,7 @@ fn prune_first_middle_last_and_only_keeps_watermark_consistent() {
 
 #[test]
 fn prune_any_slot_keeps_heap_and_reverse_lookup_consistent() {
-  const ENTRY_LI: [(u64, u64); 6] = [
-    (10, 50),
-    (20, 10),
-    (30, 70),
-    (40, 20),
-    (50, 60),
-    (60, 30),
-  ];
+  const ENTRY_LI: [(u64, u64); 6] = [(10, 50), (20, 10), (30, 70), (40, 20), (50, 60), (60, 30)];
 
   for removed in ENTRY_LI.map(|(region_id, _)| region_id) {
     let mut watermark = ResolvedWatermark::new();

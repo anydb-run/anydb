@@ -93,7 +93,14 @@ impl RoutePd {
 
 async fn bootstrap_channel_with_cfg(
   cfg: H2Cfg,
-) -> Result<(GrpcChannel, oneshot::OneshotTx<()>, JoinHandle<IoResult<()>>), Box<dyn Error>> {
+) -> Result<
+  (
+    GrpcChannel,
+    oneshot::OneshotTx<()>,
+    JoinHandle<IoResult<()>>,
+  ),
+  Box<dyn Error>,
+> {
   let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
   let sock_addr = listener.local_addr()?;
   let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -415,13 +422,8 @@ fn r13k7_region_scan_oversize_halves_and_keeps_cursor_both_directions() -> TestR
       let dataset = physical(&codec, &rows);
       let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
       let store = spawn_scan_store(Rc::clone(&dataset), Rc::clone(&log))?;
-      let (client, pd, store) = single_region_client(
-        codec,
-        store,
-        900 + idx as u64,
-        small_decode_cfg(8 * 1024),
-      )
-      .await?;
+      let (client, pd, store) =
+        single_region_client(codec, store, 900 + idx as u64, small_decode_cfg(8 * 1024)).await?;
       let out = if reverse {
         client.scan_reverse(scan_req(&[], &[], 40)).await?
       } else {
@@ -462,13 +464,8 @@ fn r13k7_one_row_oversize_returns_single_explicit_error_both_directions() -> Tes
       let dataset = physical(&codec, &rows);
       let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
       let store = spawn_scan_store(Rc::clone(&dataset), Rc::clone(&log))?;
-      let (client, pd, store) = single_region_client(
-        codec,
-        store,
-        910 + idx as u64,
-        small_decode_cfg(4 * 1024),
-      )
-      .await?;
+      let (client, pd, store) =
+        single_region_client(codec, store, 910 + idx as u64, small_decode_cfg(4 * 1024)).await?;
       let result = if reverse {
         client.scan_reverse(scan_req(&[], &[], 40)).await
       } else {
@@ -498,20 +495,18 @@ fn r13k7_non_oversize_error_does_not_halve_both_directions() -> TestResult {
       let codec = test_codec(94 + idx as u32);
       let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
       let store = spawn_pair_error_store(Rc::clone(&log))?;
-      let (client, pd, store) = single_region_client(
-        codec,
-        store,
-        920 + idx as u64,
-        small_decode_cfg(8 * 1024),
-      )
-      .await?;
+      let (client, pd, store) =
+        single_region_client(codec, store, 920 + idx as u64, small_decode_cfg(8 * 1024)).await?;
       let result = if reverse {
         client.scan_reverse(scan_req(&[], &[], 40)).await
       } else {
         client.scan(scan_req(&[], &[], 40)).await
       };
       let error = result.expect_err("key conflict must fail the scan");
-      assert!(matches!(error, KvError::Conflict), "unexpected error: {error:?}");
+      assert!(
+        matches!(error, KvError::Conflict),
+        "unexpected error: {error:?}"
+      );
       assert_eq!(limits(&log), vec![40]);
       pd.shutdown().await;
       store.shutdown().await;
@@ -528,11 +523,8 @@ fn r13k7_byte_scan_pages_preserve_legacy_budget_contract() -> TestResult {
     let rows: Vec<_> = (0..100).map(|idx| row(idx, 100)).collect();
     let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
     let store = spawn_scan_store(physical(&codec, &rows), Rc::clone(&log))?;
-    let (client, pd, store) =
-      single_region_client(codec, store, 930, H2Cfg::default()).await?;
-    let out = client
-      .scan_byte(scan_req(&[], &[], 100), 108 * 10)
-      .await?;
+    let (client, pd, store) = single_region_client(codec, store, 930, H2Cfg::default()).await?;
+    let out = client.scan_byte(scan_req(&[], &[], 100), 108 * 10).await?;
     assert_eq!(out.len(), 10);
     assert!(
       out
@@ -548,8 +540,7 @@ fn r13k7_byte_scan_pages_preserve_legacy_budget_contract() -> TestResult {
     rows.extend((1..20).map(|idx| row(idx, 1_000)));
     let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
     let store = spawn_scan_store(physical(&codec, &rows), Rc::clone(&log))?;
-    let (client, pd, store) =
-      single_region_client(codec, store, 931, H2Cfg::default()).await?;
+    let (client, pd, store) = single_region_client(codec, store, 931, H2Cfg::default()).await?;
     let out = client.scan_byte(scan_req(&[], &[], 100), 2_500).await?;
     assert_eq!(out.len(), 3);
     assert_eq!(out[0].1.len(), 2);
@@ -563,8 +554,7 @@ fn r13k7_byte_scan_pages_preserve_legacy_budget_contract() -> TestResult {
     let rows = vec![row(0, 4_000), row(1, 10)];
     let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
     let store = spawn_scan_store(physical(&codec, &rows), Rc::clone(&log))?;
-    let (client, pd, store) =
-      single_region_client(codec, store, 932, H2Cfg::default()).await?;
+    let (client, pd, store) = single_region_client(codec, store, 932, H2Cfg::default()).await?;
     let out = client.scan_byte(scan_req(&[], &[], 100), 1_000).await?;
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].1.len(), 4_000);
@@ -576,8 +566,7 @@ fn r13k7_byte_scan_pages_preserve_legacy_budget_contract() -> TestResult {
     let rows = vec![row(0, 100), row(1, 100_000), row(2, 10)];
     let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
     let store = spawn_scan_store(physical(&codec, &rows), Rc::clone(&log))?;
-    let (client, pd, store) =
-      single_region_client(codec, store, 933, H2Cfg::default()).await?;
+    let (client, pd, store) = single_region_client(codec, store, 933, H2Cfg::default()).await?;
     let page1 = client.scan_byte(scan_req(&[], &[], 100), 1_000).await?;
     assert_eq!(page1.len(), 1);
     assert_eq!(page1[0].0, row(0, 0).0);
@@ -605,9 +594,8 @@ fn r13k7_byte_scan_pages_preserve_legacy_budget_contract() -> TestResult {
 fn r13k7_key_scan_uses_proven_key_width_bound() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let expected_limit =
-      u32::try_from((SCAN_REQ_BYTE_MAX - 4 * 1024) / (SCAN_KEY_BYTE_MAX + 64))
-        .expect("limit fits u32");
+    let expected_limit = u32::try_from((SCAN_REQ_BYTE_MAX - 4 * 1024) / (SCAN_KEY_BYTE_MAX + 64))
+      .expect("limit fits u32");
     let codec = test_codec(100);
     let mut key_li: Vec<Vec<u8>> = (0..200)
       .map(|idx| format!("{idx:08}").into_bytes())
@@ -625,8 +613,7 @@ fn r13k7_key_scan_uses_proven_key_width_bound() -> TestResult {
     );
     let log: Rc<LimitLog> = Rc::new(RefCell::new(Vec::new()));
     let store = spawn_scan_store(Rc::clone(&dataset), Rc::clone(&log))?;
-    let (client, pd, store) =
-      single_region_client(codec, store, 940, H2Cfg::default()).await?;
+    let (client, pd, store) = single_region_client(codec, store, 940, H2Cfg::default()).await?;
     let page = client
       .scan_key_byte(scan_req(&[], &[], 300), SCAN_REQ_BYTE_MAX)
       .await?;
@@ -652,9 +639,7 @@ fn r13k7_byte_scan_oversize_halves_through_region_routing() -> TestResult {
     let store = spawn_scan_store(physical(&codec, &rows), Rc::clone(&log))?;
     let (client, pd, store) =
       single_region_client(codec, store, 950, small_decode_cfg(8 * 1024)).await?;
-    let out = client
-      .scan_byte(scan_req(&[], &[], 40), usize::MAX)
-      .await?;
+    let out = client.scan_byte(scan_req(&[], &[], 40), usize::MAX).await?;
     assert_eq!(out, rows);
     assert_limited_after_halving(&log);
     pd.shutdown().await;

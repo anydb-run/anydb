@@ -45,7 +45,7 @@ impl<B: KvClient> TiKvDagExec<B> {
   ) -> Self {
     // TiKV only encodes the columns projected by the pushed DAG; trailing
     // implicit system columns in `out_ty` stay unread and are backfilled as
-    // `NULL` by `copr_row_li_of`.
+    // `NULL` by `copr_chunk_of`.
     let wire_col_cnt = plan.out_col_cnt().min(out_ty.len());
     let field_li = out_ty[..wire_col_cnt]
       .iter()

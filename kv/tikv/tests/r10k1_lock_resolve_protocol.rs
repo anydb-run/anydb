@@ -183,11 +183,23 @@ impl KvClient for ProbeBackend {
     Vec::new()
   }
 
-  async fn warm_prefix(&self, _start: &[u8], _end: &[u8], _max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    _start: &[u8],
+    _end: &[u8],
+    _max_region: usize,
+    __budget: TimeoutBudget,
+  ) -> KvResult<()> {
     unused()
   }
 
-  async fn warm_suffix(&self, _lower: &[u8], _upper: &[u8], _max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_suffix(
+    &self,
+    _lower: &[u8],
+    _upper: &[u8],
+    _max_region: usize,
+    __budget: TimeoutBudget,
+  ) -> KvResult<()> {
     unused()
   }
 
@@ -371,10 +383,7 @@ fn r10k1_cached_terminal_async_secondary_includes_blocking_key() -> TestResult {
     assert!(backend.status_req_li.borrow().is_empty());
     let resolve_req_li = backend.resolve_req_li.borrow();
     assert_eq!(resolve_req_li.len(), 1);
-    assert_eq!(
-      resolve_req_li[0].key_li,
-      vec![b"p".to_vec(), b"s".to_vec()]
-    );
+    assert_eq!(resolve_req_li[0].key_li, vec![b"p".to_vec(), b"s".to_vec()]);
     Ok::<(), KvError>(())
   })?;
   Ok(())

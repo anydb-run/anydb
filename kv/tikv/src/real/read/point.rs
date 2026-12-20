@@ -9,12 +9,14 @@ use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::budget::{KeyProj, PairProj};
-use super::super::{
-  BATCH_GET_REGION_CONCURRENCY, TiKvClient,
-  retry_mode::RequestRound,
-  route::{KvRoute, pick_batch_get, pick_buffer_batch_get, pick_get, with_source},
-  step_regroup,
+use super::{
+  super::{
+    BATCH_GET_REGION_CONCURRENCY, TiKvClient,
+    retry_mode::RequestRound,
+    route::{KvRoute, pick_batch_get, pick_buffer_batch_get, pick_get, with_source},
+    step_regroup,
+  },
+  budget::{KeyProj, PairProj},
 };
 use crate::{
   backend::{BufferGetReq, GetReq, KeyLi, PairLi, ScanReq, ValueLi},

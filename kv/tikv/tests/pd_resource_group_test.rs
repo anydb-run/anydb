@@ -1,10 +1,11 @@
-//! H2 mock-PD tests for [`super::resource_group`] and the PD resource group query.
+//! H2 mock-PD tests for the PD resource group query and failure classification.
 
 use std::{cell::Cell, error, io, net::Ipv4Addr, rc::Rc};
 
 use anydb_grpc::{GrpcChannel, H2Cfg};
+use anydb_kv::{KvError, PdClient};
 use anydb_kv_proto::resource_managerpb::{
-  GetResourceGroupRequest, GetResourceGroupResponse, ResourceGroup,
+  Error as ResourceError, GetResourceGroupRequest, GetResourceGroupResponse, ResourceGroup,
 };
 use hio::{
   IoError, IoResult, Runtime,
@@ -14,8 +15,6 @@ use hio::{
 };
 use hio_trait::ErrorKind;
 use prost::Message;
-
-use crate::{error::KvError, pd::PdClient};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -28,6 +27,7 @@ const FLAG_END_STREAM: u8 = 0x1;
 const FLAG_ACK: u8 = 0x1;
 const FLAG_END_HEADERS: u8 = 0x4;
 const HEAD_LEN: usize = 9;
+const STATUS_NOT_FOUND: u32 = 5;
 
 async fn read_exact<Rx: AsyncReadRent>(rx: &mut Rx, n: usize) -> IoResult<Vec<u8>> {
   let mut out = Vec::with_capacity(n);
@@ -225,7 +225,7 @@ fn present_group_reuses_the_pd_connection() -> TestResult {
         send_unary(&mut srv, id, &resp).await?;
       }
       let _ = stopped.await;
-      Ok::<(), hio::IoError>(())
+      Ok::<(), IoError>(())
     })
     .expect("spawn PD");
 
@@ -273,7 +273,7 @@ fn missing_group_is_reported_as_absent_without_retry() -> TestResult {
         )
         .await?;
       let _ = stopped.await;
-      Ok::<(), hio::IoError>(())
+      Ok::<(), IoError>(())
     })
     .expect("spawn PD");
 
@@ -282,6 +282,94 @@ fn missing_group_is_reported_as_absent_without_retry() -> TestResult {
       .expect("connect");
     let pd = PdClient::with_channel(channel, 9, addr.to_string());
     assert!(!pd.resource_group_exists("missing_group").await?);
+    stop.send(()).expect("stop server");
+    server.await.expect("join").expect("server");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn only_exact_missing_shapes_are_classified_as_missing() -> TestResult {
+  let rt = Runtime::new().expect("runtime");
+  rt.block_on(async {
+    let listener = listen((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+    let addr = listener.local_addr().expect("address");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = hio::try_spawn_local(async move {
+      let (stream, _) = listener.accept().await?;
+      let (rx, tx) = stream.into_split();
+      let mut srv = MockH2::new(rx, tx);
+      srv.handshake().await?;
+
+      let (id, _) = srv.next_grpc_msg().await?;
+      srv.send_head(id, false).await?;
+      srv
+        .send_trailer_status(id, STATUS_NOT_FOUND, "absent")
+        .await?;
+
+      let (id, _) = srv.next_grpc_msg().await?;
+      srv.send_head(id, false).await?;
+      srv
+        .send_trailer_status(id, 2, "pd leader is not ready")
+        .await?;
+
+      let (id, _) = srv.next_grpc_msg().await?;
+      send_unary(
+        &mut srv,
+        id,
+        &GetResourceGroupResponse {
+          error: Some(ResourceError {
+            message: String::from("the anydb_internal resource group does not exist"),
+          }),
+          group: None,
+        },
+      )
+      .await?;
+
+      let (id, _) = srv.next_grpc_msg().await?;
+      send_unary(
+        &mut srv,
+        id,
+        &GetResourceGroupResponse {
+          error: Some(ResourceError {
+            message: String::from("ErrGroupNotExists"),
+          }),
+          group: None,
+        },
+      )
+      .await?;
+
+      let (id, _) = srv.next_grpc_msg().await?;
+      send_unary(
+        &mut srv,
+        id,
+        &GetResourceGroupResponse {
+          error: Some(ResourceError {
+            message: String::from("resource group quota rejected"),
+          }),
+          group: None,
+        },
+      )
+      .await?;
+
+      let _ = stopped.await;
+      Ok::<(), IoError>(())
+    })
+    .expect("spawn PD");
+
+    let channel = GrpcChannel::connect("127.0.0.1", addr.port(), H2Cfg::default())
+      .await
+      .expect("connect");
+    let pd = PdClient::with_channel(channel, 9, addr.to_string());
+    assert!(!pd.resource_group_exists("not_found_code").await?);
+    assert!(pd.resource_group_exists("leader_not_ready").await.is_err());
+    assert!(!pd.resource_group_exists("anydb_internal").await?);
+    assert!(!pd.resource_group_exists("code_only").await?);
+    assert!(matches!(
+      pd.resource_group_exists("quota_rejected").await,
+      Err(KvError::PdError { .. })
+    ));
     stop.send(()).expect("stop server");
     server.await.expect("join").expect("server");
     Ok::<(), Box<dyn error::Error>>(())

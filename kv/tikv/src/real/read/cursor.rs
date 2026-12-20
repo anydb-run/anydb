@@ -5,13 +5,15 @@ use std::{cell::RefCell, time::Instant};
 use anydb_base::next_key;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
 
-use super::budget::{SCAN_REQ_BYTE_MAX, ScanProjection, scan_req_limit};
-use super::scan::ScanOversize;
-use super::super::{
-  TiKvClient, clamp_region_end,
-  retry_mode::RequestRound,
-  route::{KvRoute, pick_scan},
-  step_regroup,
+use super::{
+  super::{
+    TiKvClient, clamp_region_end,
+    retry_mode::RequestRound,
+    route::{KvRoute, pick_scan},
+    step_regroup,
+  },
+  budget::{SCAN_REQ_BYTE_MAX, ScanProjection, scan_req_limit},
+  scan::ScanOversize,
 };
 use crate::{
   backend::ScanReq,
@@ -58,8 +60,7 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit =
-          oversize.capped(scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX));
+        let issued_limit = oversize.capped(scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX));
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -217,8 +218,7 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit =
-          oversize.capped(scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX));
+        let issued_limit = oversize.capped(scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX));
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)

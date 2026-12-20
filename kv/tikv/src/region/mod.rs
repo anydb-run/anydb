@@ -126,9 +126,7 @@ impl RegionMeta {
   /// yet must never receive routed reads or writes.
   #[inline]
   pub(crate) const fn is_routable_voter(peer: &metapb::Peer) -> bool {
-    peer.store_id != 0
-      && !peer.is_witness
-      && peer.role != metapb::PeerRole::Learner as i32
+    peer.store_id != 0 && !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32
   }
 
   /// Builds routing metadata from one PD region and its leader.

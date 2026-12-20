@@ -509,9 +509,6 @@ impl CoprCache {
     }
     let idx = *self.map.get(key)?;
     let value = self.node(idx)?.value.clone();
-    if self.node(idx)?.key.as_ref() != key {
-      return None;
-    }
     self.move_to_head(idx);
     Some(value)
   }

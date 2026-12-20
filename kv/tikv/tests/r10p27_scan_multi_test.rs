@@ -217,7 +217,10 @@ fn scan_multi_preserves_range_order_and_request_bound() -> TestResult {
       out_li,
       vec![
         vec![(b"b1".to_vec(), b"vb1".to_vec())],
-        vec![(b"a1".to_vec(), b"va1".to_vec()), (b"a2".to_vec(), b"va2".to_vec())],
+        vec![
+          (b"a1".to_vec(), b"va1".to_vec()),
+          (b"a2".to_vec(), b"va2".to_vec())
+        ],
         vec![(b"a2".to_vec(), b"va2".to_vec())],
         Vec::new(),
       ]

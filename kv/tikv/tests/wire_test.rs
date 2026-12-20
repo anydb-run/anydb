@@ -162,24 +162,11 @@ fn literal_use_tikv_big_endian_encoding() -> TestResult {
   assert_eq!(int_literal(7).val, encode_i64(7).to_vec());
   assert_eq!(column_ref(3, SqlType::Int8).val, encode_i64(3).to_vec());
   let uint_ir = ExprIr::from_node_li(&[ExprNode::Uint8(9)]);
-  let uint = compile_expr_ir(
-    &uint_ir,
-    ExprId(0),
-    &SchemaHint::empty(),
-    EvalPolicy::PG,
-  )?;
+  let uint = compile_expr_ir(&uint_ir, ExprId(0), &SchemaHint::empty(), EvalPolicy::PG)?;
   assert_eq!(uint.val, 9u64.to_be_bytes().to_vec());
   let float_ir = ExprIr::from_node_li(&[ExprNode::Float8(-1.5)]);
-  let float = compile_expr_ir(
-    &float_ir,
-    ExprId(0),
-    &SchemaHint::empty(),
-    EvalPolicy::PG,
-  )?;
-  assert_eq!(
-    float.val,
-    encode_value_f64(-1.5).to_be_bytes().to_vec()
-  );
+  let float = compile_expr_ir(&float_ir, ExprId(0), &SchemaHint::empty(), EvalPolicy::PG)?;
+  assert_eq!(float.val, encode_value_f64(-1.5).to_be_bytes().to_vec());
   let vector = vector_expr(&[1.0, -2.0])?;
   assert_eq!(vector.tp, ExprType::TiDbvectorFloat32 as i32);
   assert_eq!(vector.val.len(), 4 + 2 * 4);

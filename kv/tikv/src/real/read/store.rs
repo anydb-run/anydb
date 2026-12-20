@@ -10,10 +10,7 @@ use super::super::{
   route::{KvRoute, pick_txn_heartbeat},
 };
 use crate::{
-  backend::HeartbeatReq,
-  error::KvResult,
-  lock::ResolvedLockCache,
-  transport::is_conn_gone,
+  backend::HeartbeatReq, error::KvResult, lock::ResolvedLockCache, transport::is_conn_gone,
   txn::ReadMode,
 };
 

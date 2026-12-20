@@ -9,7 +9,7 @@ use anydb_expr::{
 };
 use anydb_kv::{KvError, KvResult, numeric_field_type, wider_sql_type};
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
-use anydb_tuple::{encode_decimal, encode_i64, encode_value_f64};
+use anydb_tuple::{encode_date_wire, encode_decimal, encode_i64, encode_value_f64};
 
 use crate::{
   Kind, KindMemo, column_ref, family_type, infer_kind, int_literal, literal, needs_cast, null_expr,
@@ -437,7 +437,7 @@ fn compile_param(value: Option<ParamValue<'_>>) -> KvResult<tipb::Expr> {
     ),
     ParamValue::Date(day) => literal(
       ExprType::Int64,
-      encode_i64(i64::from(day)).to_vec(),
+      encode_i64(encode_date_wire(day)).to_vec(),
       SqlType::Date,
     ),
     ParamValue::Timestamp(micro) => literal(

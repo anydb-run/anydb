@@ -24,14 +24,11 @@ use anydb_kv_proto::{
   metapb::Region,
   tikvpb::{BatchResp, batch_req, batch_resp},
 };
+use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
 use hio::Runtime;
 use hipstr::LocalHipStr;
 use prost::Message;
-
-use route::{
-  PdReply, PdRequest, pb_region, pd_region, single_region_client, spawn_route_pd,
-};
-use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
+use route::{PdReply, PdRequest, pb_region, pd_region, single_region_client, spawn_route_pd};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
@@ -256,13 +253,7 @@ fn r13k6_large_values_transfer_once_across_byte_pages() -> TestResult {
     })?;
     let (client, pd, store) = single_region_client(codec, store, 1_200).await?;
 
-    let page_li = collect_stream(
-      &client,
-      scan_req(&[], &[], 1_024),
-      PAGE_BYTE_MAX,
-      &log,
-    )
-    .await?;
+    let page_li = collect_stream(&client, scan_req(&[], &[], 1_024), PAGE_BYTE_MAX, &log).await?;
     assert_eq!(page_li.len(), logical.len(), "each large row owns one page");
     assert!(page_li.iter().all(|page| page.len() == 1));
     let out = flatten(page_li);
@@ -300,9 +291,7 @@ fn r13k6_mixed_rows_keep_small_batches_and_large_pages() -> TestResult {
     let mut logical: PairLi = (0..8)
       .map(|idx| (format!("a{idx:03}").into_bytes(), vec![b's'; 16]))
       .collect();
-    logical.extend(
-      (0..4).map(|idx| (format!("z{idx:03}").into_bytes(), vec![b'L'; 200 * 1024])),
-    );
+    logical.extend((0..4).map(|idx| (format!("z{idx:03}").into_bytes(), vec![b'L'; 200 * 1024])));
     let expected = logical.clone();
     let logical = Rc::new(logical);
     let dataset = Rc::new(physical(&codec, &logical));
@@ -313,23 +302,24 @@ fn r13k6_mixed_rows_keep_small_batches_and_large_pages() -> TestResult {
     })?;
     let (client, pd, store) = single_region_client(codec, store, 1_210).await?;
 
-    let page_li = collect_stream(
-      &client,
-      scan_req(&[], &[], 1_024),
-      PAGE_BYTE_MAX,
-      &log,
-    )
-    .await?;
+    let page_li = collect_stream(&client, scan_req(&[], &[], 1_024), PAGE_BYTE_MAX, &log).await?;
     assert!(
       page_li[0].len() > 8,
       "leading narrow rows must batch with the next large row: {:?}",
       page_li[0].len()
     );
     let out = flatten(page_li);
-    assert_eq!(out, expected, "mixed rows must preserve order without duplicates");
+    assert_eq!(
+      out, expected,
+      "mixed rows must preserve order without duplicates"
+    );
     let packet_li = log.records();
     let fetched_rows: usize = packet_li.iter().map(|packet| packet.row_cnt).sum();
-    assert_eq!(fetched_rows, expected.len(), "mixed rows must be fetched once");
+    assert_eq!(
+      fetched_rows,
+      expected.len(),
+      "mixed rows must be fetched once"
+    );
     assert_eq!(log.total_row_byte.get(), dataset_row_byte(&dataset));
     pd.shutdown().await;
     store.shutdown().await;
@@ -348,13 +338,7 @@ fn r13k6_mixed_rows_keep_small_batches_and_large_pages() -> TestResult {
       ScanReply::Pair(scan_rows(&serve_dataset, scan))
     })?;
     let (client, pd, store) = single_region_client(codec, store, 1_220).await?;
-    let page_li = collect_stream(
-      &client,
-      scan_req(&[], &[], 1_024),
-      PAGE_BYTE_MAX,
-      &log,
-    )
-    .await?;
+    let page_li = collect_stream(&client, scan_req(&[], &[], 1_024), PAGE_BYTE_MAX, &log).await?;
     assert_eq!(page_li.len(), 1, "small rows fit one byte page");
     assert_eq!(flatten(page_li), *expected);
     let packet_li = log.records();
@@ -395,17 +379,16 @@ fn r13k6_truncated_page_cursor_resumes_without_skipping() -> TestResult {
     let out = flatten(page_li);
     assert_eq!(out, *logical);
 
-    let first = client
-      .scan_byte(scan_req(&[], &[], 4), 1_000)
-      .await?;
+    let first = client.scan_byte(scan_req(&[], &[], 4), 1_000).await?;
     assert_eq!(first.len(), 1);
     let mut cursor = first[0].0.clone();
     cursor.push(0);
-    let second = client
-      .scan_byte(scan_req(&cursor, &[], 4), 1_000)
-      .await?;
+    let second = client.scan_byte(scan_req(&cursor, &[], 4), 1_000).await?;
     assert_eq!(second.len(), 1);
-    assert_eq!(second[0].0, logical[1].0, "successor cursor must resume after the page");
+    assert_eq!(
+      second[0].0, logical[1].0,
+      "successor cursor must resume after the page"
+    );
     pd.shutdown().await;
     store.shutdown().await;
     Ok::<(), Box<dyn Error>>(())
@@ -464,9 +447,8 @@ fn r13k6_split_retry_and_mid_stream_failure_resume_safely() -> TestResult {
       .transport
       .client_for(codec)
       .with_retry_cfg(fast_retry_cfg(3));
-    let out = flatten(
-      collect_stream(&client, scan_req(&[], &[], u32::MAX), PAGE_BYTE_MAX, &log).await?,
-    );
+    let out =
+      flatten(collect_stream(&client, scan_req(&[], &[], u32::MAX), PAGE_BYTE_MAX, &log).await?);
     assert_eq!(out, *logical, "split retry must not drop or duplicate rows");
     let packet_li = log.records();
     let fetched_rows: usize = packet_li.iter().map(|packet| packet.row_cnt).sum();
@@ -520,7 +502,10 @@ fn r13k6_split_retry_and_mid_stream_failure_resume_safely() -> TestResult {
         }
       }
     }
-    assert!(saw_failure, "the injected mid-stream failure must be observed");
+    assert!(
+      saw_failure,
+      "the injected mid-stream failure must be observed"
+    );
     assert_eq!(
       out, *logical,
       "retry after a failed chunk must resume from the last safe cursor"
@@ -531,7 +516,11 @@ fn r13k6_split_retry_and_mid_stream_failure_resume_safely() -> TestResult {
       .map(|packet| packet.row_cnt)
       .sum::<usize>()
       .saturating_sub(1);
-    assert_eq!(successful_rows, logical.len(), "failed response only carries the error row");
+    assert_eq!(
+      successful_rows,
+      logical.len(),
+      "failed response only carries the error row"
+    );
     pd.shutdown().await;
     store.shutdown().await;
     Ok::<(), Box<dyn Error>>(())
@@ -569,10 +558,8 @@ fn r13k6_streams_isolate_snapshots_and_observe_overwrites() -> TestResult {
     })?;
     let (client, pd, store) = single_region_client(codec, store, 1_260).await?;
 
-    let mut old_stream =
-      client.scan_byte_stream(scan_req_at(&[], &[], 1_024, 10), 1_000);
-    let mut new_stream =
-      client.scan_byte_stream(scan_req_at(&[], &[], 1_024, 11), 1_000);
+    let mut old_stream = client.scan_byte_stream(scan_req_at(&[], &[], 1_024, 10), 1_000);
+    let mut new_stream = client.scan_byte_stream(scan_req_at(&[], &[], 1_024, 11), 1_000);
     let old_first = client.scan_byte_stream_next(&mut old_stream).await?;
     let new_first = client.scan_byte_stream_next(&mut new_stream).await?;
     assert_eq!(old_first[0].1, vec![b'o'; 600]);
@@ -597,7 +584,9 @@ fn r13k6_streams_isolate_snapshots_and_observe_overwrites() -> TestResult {
     assert_eq!(new_out, *new, "new snapshot stream must observe overwrites");
     let packet_li = log.records();
     assert!(
-      packet_li.iter().all(|packet| packet.version == 10 || packet.version == 11),
+      packet_li
+        .iter()
+        .all(|packet| packet.version == 10 || packet.version == 11),
       "streams must keep their own snapshot version: {packet_li:?}"
     );
     assert!(

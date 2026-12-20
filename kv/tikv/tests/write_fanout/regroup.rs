@@ -397,11 +397,7 @@ fn timed_out_pessimistic_region_rolls_back_new_keys_only() -> TestResult {
         return_value: false,
         first_lock: true,
         is_shared: false,
-        budget: TimeoutBudget::new(
-          Some(Instant::now() + Duration::from_millis(30)),
-          None,
-          None,
-        ),
+        budget: TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(30)), None, None),
         now: Instant::now(),
         request_source: None,
       })

@@ -10,8 +10,8 @@ use std::{
 use anydb_base::{KeyspaceId, TimeoutBudget, TimeoutKind};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  CoprReq, CoprTask, KeyspaceCodec, KvClient, KvError, LocalRegionCache, PdClient,
-  REQ_TYPE_DAG, ReadMode, TiKvTransport,
+  CoprReq, CoprTask, KeyspaceCodec, KvClient, KvError, LocalRegionCache, PdClient, REQ_TYPE_DAG,
+  ReadMode, TiKvTransport,
 };
 use anydb_kv_proto::{
   coprocessor,
@@ -39,9 +39,7 @@ fn statement_budget(remain: Duration) -> TimeoutBudget {
   TimeoutBudget::new(Some(Instant::now() + remain), None, None)
 }
 
-async fn spawn_blocking_get_region_pd(
-  block: Duration,
-) -> Result<BlockingPd, Box<dyn Error>> {
+async fn spawn_blocking_get_region_pd(block: Duration) -> Result<BlockingPd, Box<dyn Error>> {
   let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
   let addr = listener.local_addr()?;
   let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -116,10 +114,7 @@ fn warm_prefix_and_store_batch_time_out_when_pd_blocks() -> TestResult {
       .warm_prefix(b"a", b"z", 16, statement_budget(Duration::from_millis(50)))
       .await
       .expect_err("blocked PD must expire the warm prefix budget");
-    assert!(matches!(
-      err,
-      KvError::Timeout(TimeoutKind::Statement)
-    ));
+    assert!(matches!(err, KvError::Timeout(TimeoutKind::Statement)));
     assert!(started.elapsed() < Duration::from_millis(300));
 
     *client.cache().borrow_mut() = LocalRegionCache::new(64);
@@ -156,10 +151,7 @@ fn warm_prefix_and_store_batch_time_out_when_pd_blocks() -> TestResult {
       .coprocessor(req)
       .await
       .expect_err("blocked PD must expire the store-batch budget");
-    assert!(matches!(
-      err,
-      KvError::Timeout(TimeoutKind::Statement)
-    ));
+    assert!(matches!(err, KvError::Timeout(TimeoutKind::Statement)));
     assert!(started.elapsed() < Duration::from_millis(300));
 
     pd.shutdown().await;
@@ -171,8 +163,7 @@ fn warm_prefix_and_store_batch_time_out_when_pd_blocks() -> TestResult {
 fn warm_suffix_times_out_when_pd_blocks() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let (pd, stop_tx, poll_task) =
-      spawn_blocking_get_region_pd(Duration::from_millis(400)).await?;
+    let (pd, stop_tx, poll_task) = spawn_blocking_get_region_pd(Duration::from_millis(400)).await?;
     let (boot_ch, boot_stop, boot_task) = bootstrap_channel().await?;
     let transport = TiKvTransport::from_pd(Rc::clone(&pd), Rc::new(boot_ch), None);
     let client = transport.client_for(test_codec());
@@ -182,10 +173,7 @@ fn warm_suffix_times_out_when_pd_blocks() -> TestResult {
       .warm_suffix(b"a", b"z", 16, statement_budget(Duration::from_millis(50)))
       .await
       .expect_err("blocked PD must expire the warm suffix budget");
-    assert!(matches!(
-      err,
-      KvError::Timeout(TimeoutKind::Statement)
-    ));
+    assert!(matches!(err, KvError::Timeout(TimeoutKind::Statement)));
     assert!(started.elapsed() < Duration::from_millis(300));
 
     let _ = stop_tx.send(());

@@ -19,14 +19,13 @@ use anydb_catalog::{
 use anydb_exec::{
   AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, DataRow, DeltaExec, DistinctExec, Error,
   ExecContext, ExecutorMeta, FilterExec, HashJoinExec, HierarchyCfg, HierarchyExec, HioSpillDevice,
-  IndexLookUpExec, JoinKind, LimitExec, PhysExec, PkKeySource, PkLookupJoinCfg,
-  PkLookupJoinExec, PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec,
-  SortKeySpec, SortedExec, SpillBackend, SpillManager, TableSampleExec, TableScanExec, TiKvDagExec,
-  ValuesExec, cmp_datum, cmp_row, datum_text, decode_response, decode_response_with_default,
-  encode_pk_col_bytes,
+  IndexLookUpExec, JoinKind, LimitExec, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
+  PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec,
+  SortedExec, SpillBackend, SpillManager, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec,
+  cmp_datum, cmp_row, copr_chunk_of, datum_text, encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
-use anydb_kv::{CoprValue, DagPlan};
+use anydb_kv::{CoprBatch, CoprValue, DagPlan, decode_select};
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb;
 use anydb_plan::AggFunc;
@@ -50,6 +49,18 @@ fn hio_spill(work_mem: usize) -> SpillManager<SpillBackend> {
 
 fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
   ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+}
+
+fn decode_rows(
+  data: &[u8],
+  field_li: &[tipb::FieldType],
+  out_ty: &[SqlType],
+  default_li: &[Option<OwnedDatum>],
+) -> Result<Vec<DataRow>, Error> {
+  let mut batch = CoprBatch::with_col_cnt(field_li.len());
+  decode_select(&mut batch, data, field_li).map_err(Error::from)?;
+  let chunk = copr_chunk_of(&batch, out_ty, default_li, &[])?;
+  Ok(chunk.row_iter().collect())
 }
 
 fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {

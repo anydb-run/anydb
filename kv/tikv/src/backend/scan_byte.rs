@@ -123,9 +123,7 @@ impl ScanStream {
         break;
       }
       let fetched_cnt = pair_li.len();
-      let last_key = pair_li
-        .last()
-        .map_or_else(Vec::new, |pair| pair.0.clone());
+      let last_key = pair_li.last().map_or_else(Vec::new, |pair| pair.0.clone());
       self.fetch_cursor = next_key(&last_key);
       if fetched_cnt < usize::try_from(chunk_limit).unwrap_or(usize::MAX) {
         self.done = true;
