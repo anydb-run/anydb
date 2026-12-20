@@ -184,6 +184,59 @@ where
     }
   }
 
+  /// Unwraps one or more pure `Filter` nodes over a plain `Scan` for PK lookup.
+  ///
+  /// Returns `(scan_id, filter_pred_li)` ordered bottom-up so evaluation order
+  /// matches the original stacked `FilterExec` pipeline.
+  fn unwrap_pk_lookup_filter_scan(&self, mut id: PlanId) -> Option<(PlanId, Vec<ExprId>)> {
+    let plan_ref = PlanIr::as_ref(&self.plan);
+    let mut filter_pred_li = Vec::new();
+    let mut steps = 0usize;
+    while steps < self.plan.node_li.len() {
+      steps = steps.saturating_add(1);
+      if self.plan.cte_of(id).is_some_and(|cte| cte.materialized)
+        || self.plan.hierarchy_of(id).is_some()
+        || self.plan.sequence_of(id).is_some()
+        || self.prebuilt_leaf.contains_key(&id)
+      {
+        return None;
+      }
+      match self.plan.node(id)? {
+        PlanNode::Filter { input, pred } => {
+          let has_sub_or_outer = walk_expr_slot(
+            &plan_ref,
+            *pred,
+            |_| false,
+            |entry| matches!(entry, Slot::Subquery(_) | Slot::OuterRef(_)),
+          );
+          if has_sub_or_outer || plan_ref.is_set_returning(*pred) {
+            return None;
+          }
+          filter_pred_li.push(*pred);
+          id = *input;
+        }
+        PlanNode::Scan(_) if self.plan.sample_of(id).is_none() => {
+          if filter_pred_li.is_empty() {
+            return None;
+          }
+          filter_pred_li.reverse();
+          return Some((id, filter_pred_li));
+        }
+        _ => return None,
+      }
+    }
+    None
+  }
+
+  /// Combines inner-local filter expressions into a single conjunction predicate.
+  fn combine_filter_pred_li(&self, filter_pred_li: &[ExprId]) -> Option<Predicate> {
+    match filter_pred_li {
+      [] => None,
+      [single] => Some(self.pred(*single)),
+      many => Some(Predicate::And(many.iter().map(|expr| self.pred(*expr)).collect())),
+    }
+  }
+
   fn build_join(&mut self, join_id: PlanId, join: JoinNode) -> Result<PhysExec<B>> {
     if matches!(join.kind, AstJoinKind::Inner | AstJoinKind::Cross) {
       return self.build_join_with_filter(join_id, join, Vec::new());
@@ -192,13 +245,6 @@ where
       return self.build_lateral_join(join, input, depth);
     }
     let left = self.build(join.left)?;
-    let right = self.build(join.right)?;
-    let mut out_ty = left.schema().to_vec();
-    if !join.kind.emits_left_only() && !join.kind.is_outer_semi() {
-      out_ty.extend_from_slice(right.schema());
-    } else if join.kind.is_outer_semi() {
-      out_ty.push(SqlType::Bool);
-    }
     // A `LEFT`, `SEMI`, or `ANTI SEMI` join whose right side is a primary-key
     // prefix lookup probes the inner table in deduplicated multi-range batches.
     // Only this orientation is valid: swapping sides would change semantics.
@@ -208,6 +254,24 @@ where
       AstJoinKind::AntiSemi => Some(JoinKind::Anti),
       _ => None,
     };
+    let unwrapped_filter_scan = if pk_kind.is_some()
+      && join.on.is_some()
+      && self.allow_pk_lookup(join_id)
+    {
+      self.unwrap_pk_lookup_filter_scan(join.right)
+    } else {
+      None
+    };
+    let (mut right, filter_pred_li) = match unwrapped_filter_scan {
+      Some((scan_id, pred_li)) => (self.build(scan_id)?, pred_li),
+      None => (self.build(join.right)?, Vec::new()),
+    };
+    let mut out_ty = left.schema().to_vec();
+    if !join.kind.emits_left_only() && !join.kind.is_outer_semi() {
+      out_ty.extend_from_slice(right.schema());
+    } else if join.kind.is_outer_semi() {
+      out_ty.push(SqlType::Bool);
+    }
     if let Some(pk_kind) = pk_kind
       && let Some(on) = join.on
     {
@@ -232,7 +296,7 @@ where
       };
       if self.allow_pk_lookup(join_id)
         && as_pk_lookup_target(&right).is_some()
-        && let Some(pk_join) = self.try_build_pk_lookup_join(PkLookupBuildReq {
+        && let Some(mut pk_join) = self.try_build_pk_lookup_join(PkLookupBuildReq {
           inner: &right,
           inner_offset: left_len,
           outer_offset: 0,
@@ -243,8 +307,22 @@ where
           out_ty: pk_out_ty,
         })?
       {
+        if let Some(filter_pred) = self.combine_filter_pred_li(&filter_pred_li) {
+          pk_join.inner_right_residual = match pk_join.inner_right_residual.take() {
+            Some(existing) => Some(Predicate::And(vec![existing, filter_pred])),
+            None => Some(filter_pred),
+          };
+        }
         return finish_pk_lookup_join(left, right, pk_join, pk_kind);
       }
+    }
+    if let Some(filter_pred) = self.combine_filter_pred_li(&filter_pred_li) {
+      let right_out_ty = right.schema().to_vec();
+      right = PhysExec::<B>::Filter(FilterExec::new(
+        Box::new(right),
+        filter_pred,
+        right_out_ty,
+      ));
     }
     let kind = match join.kind {
       AstJoinKind::Inner => JoinKind::Inner,

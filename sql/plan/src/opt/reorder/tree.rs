@@ -3,6 +3,7 @@
 
 use core::ops::Range;
 
+use anydb_base::TableId;
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_sql_ir::JoinKind;
 use ihash::{HashSet, HashSetExt};
@@ -341,17 +342,22 @@ pub(super) fn optimize_barrier_join(
     JoinKindPlan::HashJoin
   };
   ctx.join_kind_li.insert(id, phys_kind);
-  if join.kind == JoinKind::Left
-    && !is_lateral_right
+  if matches!(
+    join.kind,
+    JoinKind::Left | JoinKind::Semi | JoinKind::AntiSemi
+  ) && !is_lateral_right
     && phys_kind == JoinKindPlan::HashJoin
-    && matches!(plan.node(join.right), Some(PlanNode::Scan(_)))
+    && let Some(scan_table_id) = {
+      let plan_ref = plan.as_ref();
+      unwrap_pure_filter_scan(&plan_ref, join.right)
+    }
   {
     let plan_ref = plan.as_ref();
     let left_rows = estimate_subtree_row_cnt(&plan_ref, join.left, ctx.stats);
-    let right_rows = estimate_subtree_row_cnt(&plan_ref, join.right, ctx.stats);
-    let sel = 1.0 / right_rows.max(1.0);
-    let hash_cost = left_rows + right_rows;
-    if index_lookup_join_cost(left_rows, right_rows, sel) < hash_cost {
+    let base_right_rows = ctx.stats.table_row_cnt(scan_table_id).max(1.0);
+    let sel = 1.0 / base_right_rows;
+    let hash_cost = left_rows + base_right_rows;
+    if index_lookup_join_cost(left_rows, base_right_rows, sel) < hash_cost {
       ctx.index_join_li.insert(id);
     }
   }
@@ -387,6 +393,54 @@ pub(super) fn optimize_barrier_join(
     width: total_width,
     slot_map: out_slot_map,
   }
+}
+
+/// Unwraps zero or more pure `Filter` nodes over a plain base `Scan`,
+/// returning the underlying table id for full-scan cost estimation.
+fn unwrap_pure_filter_scan(plan: &PlanRef<'_>, mut id: PlanId) -> Option<TableId> {
+  let mut steps = 0usize;
+  while steps < plan.node_li.len() {
+    steps = steps.saturating_add(1);
+    match plan.node(id)? {
+      PlanNode::Filter { input, pred } => {
+        if !is_pure_filter_pred(plan, *pred) {
+          return None;
+        }
+        id = *input;
+      }
+      PlanNode::Scan(scan) => {
+        if plan.index_merge_of(id).is_some() || plan.sample_of(id).is_some() {
+          return None;
+        }
+        return Some(scan.table_id);
+      }
+      _ => return None,
+    }
+  }
+  None
+}
+
+fn is_pure_filter_pred(plan: &PlanRef<'_>, pred: ExprId) -> bool {
+  if plan.is_set_returning(pred) {
+    return false;
+  }
+  let mut pure = true;
+  visit_expr(plan, pred, &mut |_, node| match node {
+    ExprNode::Param(slot) => {
+      if matches!(
+        plan.slot_li.get(*slot as usize),
+        Some(Slot::Subquery(_) | Slot::OuterRef(_))
+      ) {
+        pure = false;
+      }
+    }
+    ExprNode::SqlUdf(_) => pure = false,
+    ExprNode::FuncCall { id, .. } if id.is_volatile() || *id == FuncId::ExtFunc => {
+      pure = false;
+    }
+    _ => {}
+  });
+  pure
 }
 
 /// Moves inner-only `LEFT JOIN` conditions onto the inner input.

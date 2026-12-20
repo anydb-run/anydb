@@ -50,6 +50,7 @@ impl<B: KvClient> HashJoinExec<B> {
       chain_tick: 0,
       build_has_null: false,
       null_build_idx_li: Vec::new(),
+      pending_probe: None,
       grace_state: Box::new(GraceState::default()),
       spill: None,
       probe_spill: None,
@@ -71,6 +72,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.chain_tick = 0;
     self.build_has_null = false;
     self.null_build_idx_li.clear();
+    self.pending_probe = None;
     *self.grace_state = GraceState::default();
     Ok(())
   }
@@ -85,6 +87,23 @@ impl<B: KvClient> HashJoinExec<B> {
     if self.grace_state.grace {
       return self.grace_next(ctx).await;
     }
+    if let Some(mut pending) = self.pending_probe.take() {
+      ctx.checkpoint().await?;
+      let (out, resume) = if pending.col_fast_path {
+        self.probe_chunk_col_sync(&pending.chunk, &pending.hash_li, pending.cursor, ctx)?
+      } else {
+        self
+          .probe_chunk_general(&pending.chunk, &pending.hash_li, pending.cursor, ctx)
+          .await?
+      };
+      if let Some(cursor) = resume {
+        pending.cursor = cursor;
+        self.pending_probe = Some(pending);
+      }
+      if let Some(out) = out {
+        return Ok(Some(out));
+      }
+    }
     let col_fast_path = self.residual.is_none()
       && self.kind != JoinKind::AntiNullAware
       && key_li_is_col(&self.probe_key_li)
@@ -94,39 +113,98 @@ impl<B: KvClient> HashJoinExec<B> {
       ctx.checkpoint().await?;
       if col_fast_path {
         let hash_li = self.hash_batch_col(&chunk, &self.probe_key_li)?;
-        let out = self.probe_chunk_col_sync(&chunk, &hash_li, ctx)?;
+        let (out, resume) =
+          self.probe_chunk_col_sync(&chunk, &hash_li, ProbeCursor::START, ctx)?;
+        if let Some(cursor) = resume {
+          self.pending_probe = Some(Box::new(PendingProbe {
+            chunk,
+            hash_li,
+            cursor,
+            col_fast_path: true,
+          }));
+        }
         if let Some(out) = out {
           return Ok(Some(out));
         }
         continue;
       }
       let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
-      let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), chunk.row_len());
-      let mut out_row_cnt = 0usize;
-      for probe_row in 0..chunk.row_len() {
+      let (out, resume) = self
+        .probe_chunk_general(&chunk, &hash_li, ProbeCursor::START, ctx)
+        .await?;
+      if let Some(cursor) = resume {
+        self.pending_probe = Some(Box::new(PendingProbe {
+          chunk,
+          hash_li,
+          cursor,
+          col_fast_path: false,
+        }));
+      }
+      if let Some(out) = out {
+        return Ok(Some(out));
+      }
+    }
+    if matches!(self.kind, JoinKind::Right | JoinKind::Full)
+      && !self.emitted_unmatched
+      && let Some(chunk) = self.next_unmatched_build(ctx)?
+    {
+      return Ok(Some(chunk));
+    }
+    Ok(None)
+  }
+
+  /// General probe path supporting expression keys, residual predicates and
+  /// `AntiNullAware` three-valued `NULL` semantics.
+  ///
+  /// Collects match indices into a batch bounded by [`DEFAULT_CHUNK_ROW_CNT`]
+  /// before gathering output columns, and returns a resume cursor if the probe
+  /// chunk overflows one output batch.
+  async fn probe_chunk_general<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: &DataChunk,
+    hash_li: &[Option<u64>],
+    start: ProbeCursor,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<ProbeBatch> {
+    let probe_only_kind = matches!(
+      self.kind,
+      JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
+    );
+    let emit_unmatched_probe = matches!(self.kind, JoinKind::Left | JoinKind::Full);
+    let row_cnt = chunk.row_len();
+    let sel_li = chunk.sel_row_li();
+    let mut match_buf = MatchBuf::new(probe_only_kind, row_cnt.saturating_sub(start.probe_row));
+    let mut probe_row = start.probe_row;
+    let mut resume_cursor = start.cursor;
+    let mut resume_found = start.found;
+    while probe_row < row_cnt {
+      let (mut cursor, mut found) = if resume_cursor == EMPTY_CHAIN {
         ctx.tick(probe_row)?;
         let hash = hash_li.get(probe_row).copied().flatten();
         let Some(hash) = hash else {
           let null_ok = self.kind != JoinKind::AntiNullAware
             || !self
-              .anti_probe_excluded_chunk(&chunk, probe_row, ctx)
+              .anti_probe_excluded_chunk(chunk, probe_row, ctx)
               .await?;
           match self.kind {
             JoinKind::Left | JoinKind::Full => {
-              self.push_joined(&mut out, &chunk, probe_row, None)?;
-              out_row_cnt = out_row_cnt.saturating_add(1);
+              let phys = resolve_probe_phys(sel_li, probe_row)?;
+              match_buf.push_joined(phys, None);
             }
             JoinKind::Anti => {
-              self.push_probe_only(&mut out, &chunk, probe_row)?;
-              out_row_cnt = out_row_cnt.saturating_add(1);
+              match_buf.push_probe_only(probe_row);
             }
             // A multi-column `NOT IN` probe with a `NULL` key still passes when
             // every build row has a definitely unequal non-null column.
             JoinKind::AntiNullAware if null_ok => {
-              self.push_probe_only(&mut out, &chunk, probe_row)?;
-              out_row_cnt = out_row_cnt.saturating_add(1);
+              match_buf.push_probe_only(probe_row);
             }
             _ => {}
+          }
+          probe_row = probe_row.saturating_add(1);
+          if match_buf.is_full() {
+            let out = self.emit_match_buf(chunk, &match_buf)?;
+            return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
           }
           continue;
         };
@@ -142,7 +220,7 @@ impl<B: KvClient> HashJoinExec<B> {
                 .datum(probe_row, *col)
                 .is_none_or(|key| filter.may_contain_datum(key, key0_ty)),
               Some(key) => {
-                let row = owned_row(&chunk, probe_row)?;
+                let row = owned_row(chunk, probe_row)?;
                 let value = eval_row_async(ctx, |ctx| key.eval_in(&row, ctx)).await?;
                 filter.may_contain(&value, key0_ty)
               }
@@ -152,108 +230,117 @@ impl<B: KvClient> HashJoinExec<B> {
           if !may_contain {
             match self.kind {
               JoinKind::Left | JoinKind::Full => {
-                self.push_joined(&mut out, &chunk, probe_row, None)?;
-                out_row_cnt = out_row_cnt.saturating_add(1);
+                let phys = resolve_probe_phys(sel_li, probe_row)?;
+                match_buf.push_joined(phys, None);
               }
               JoinKind::Anti | JoinKind::AntiNullAware => {
-                self.push_probe_only(&mut out, &chunk, probe_row)?;
-                out_row_cnt = out_row_cnt.saturating_add(1);
+                match_buf.push_probe_only(probe_row);
               }
               _ => {}
+            }
+            probe_row = probe_row.saturating_add(1);
+            if match_buf.is_full() {
+              let out = self.emit_match_buf(chunk, &match_buf)?;
+              return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
             }
             continue;
           }
         }
-        let mut found = false;
-        if let Some(mut cursor) = self.bucket.lookup(hash) {
-          while cursor != EMPTY_CHAIN {
-            ctx.tick(self.chain_tick)?;
-            self.chain_tick = self.chain_tick.saturating_add(1);
-            let index = cursor as usize;
-            cursor = self.bucket.next(cursor);
-            let Some(handle) = self.build_handle_li.get(index).copied() else {
-              continue;
-            };
-            let build_chunk = self
-              .build_chunk_li
-              .get(handle.chunk as usize)
-              .ok_or(Error::RowWidth)?;
-            let build_row = handle.row as usize;
-            if !self
-              .key_eq_chunk(&chunk, probe_row, build_chunk, build_row, ctx)
-              .await?
-            {
-              continue;
-            }
-            if let Some(residual) = &self.residual {
-              let joined = self.joined_row(&chunk, probe_row, build_chunk, build_row)?;
-              let keep = eval_row_async(ctx, |ctx| residual.matches_in(&joined, ctx)).await?;
-              if !keep {
-                continue;
-              }
-            }
-            found = true;
-            if let Some(slot) = self.matched.get_mut(index) {
-              *slot = true;
-            }
-            if matches!(
-              self.kind,
-              JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-            ) {
-              break;
-            }
-            self.push_joined(&mut out, &chunk, probe_row, Some((build_chunk, build_row)))?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
+        (self.bucket.lookup(hash).unwrap_or(EMPTY_CHAIN), false)
+      } else {
+        let state = (resume_cursor, resume_found);
+        resume_cursor = EMPTY_CHAIN;
+        resume_found = false;
+        state
+      };
+      while cursor != EMPTY_CHAIN {
+        ctx.tick(self.chain_tick)?;
+        self.chain_tick = self.chain_tick.saturating_add(1);
+        let index = cursor as usize;
+        cursor = self.bucket.next(cursor);
+        let Some(handle) = self.build_handle_li.get(index).copied() else {
+          continue;
+        };
+        let build_chunk = self
+          .build_chunk_li
+          .get(handle.chunk as usize)
+          .ok_or(Error::RowWidth)?;
+        let build_row = handle.row as usize;
+        if !self
+          .key_eq_chunk(chunk, probe_row, build_chunk, build_row, ctx)
+          .await?
+        {
+          continue;
+        }
+        if let Some(residual) = &self.residual {
+          let joined = self.joined_row(chunk, probe_row, build_chunk, build_row)?;
+          let keep = eval_row_async(ctx, |ctx| residual.matches_in(&joined, ctx)).await?;
+          if !keep {
+            continue;
           }
         }
-        match self.kind {
-          JoinKind::Semi if found => {
-            self.push_probe_only(&mut out, &chunk, probe_row)?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
-          }
-          JoinKind::Anti if !found => {
-            self.push_probe_only(&mut out, &chunk, probe_row)?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
-          }
-          JoinKind::AntiNullAware if !found => {
-            if !self.null_conflict_chunk(&chunk, probe_row, ctx).await? {
-              self.push_probe_only(&mut out, &chunk, probe_row)?;
-              out_row_cnt = out_row_cnt.saturating_add(1);
-            }
-          }
-          JoinKind::Left | JoinKind::Full if !found => {
-            self.push_joined(&mut out, &chunk, probe_row, None)?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
-          }
-          _ => {}
+        found = true;
+        if let Some(slot) = self.matched.get_mut(index) {
+          *slot = true;
+        }
+        if probe_only_kind {
+          break;
+        }
+        let phys = resolve_probe_phys(sel_li, probe_row)?;
+        match_buf.push_joined(phys, Some(handle));
+        if match_buf.is_full() {
+          let out = self.emit_match_buf(chunk, &match_buf)?;
+          let resume = if cursor != EMPTY_CHAIN {
+            Some(ProbeCursor {
+              probe_row,
+              cursor,
+              found: true,
+            })
+          } else {
+            ProbeCursor::at_row(probe_row.saturating_add(1), row_cnt)
+          };
+          return Ok((Some(out), resume));
         }
       }
-      if out_row_cnt != 0 {
-        out.finish_row_cnt(out_row_cnt);
-        return Ok(Some(out));
+      match self.kind {
+        JoinKind::Semi if found => match_buf.push_probe_only(probe_row),
+        JoinKind::Anti if !found => match_buf.push_probe_only(probe_row),
+        JoinKind::AntiNullAware if !found => {
+          if !self.null_conflict_chunk(chunk, probe_row, ctx).await? {
+            match_buf.push_probe_only(probe_row);
+          }
+        }
+        JoinKind::Left | JoinKind::Full if emit_unmatched_probe && !found => {
+          let phys = resolve_probe_phys(sel_li, probe_row)?;
+          match_buf.push_joined(phys, None);
+        }
+        _ => {}
+      }
+      probe_row = probe_row.saturating_add(1);
+      if match_buf.is_full() {
+        let out = self.emit_match_buf(chunk, &match_buf)?;
+        return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
       }
     }
-    if matches!(self.kind, JoinKind::Right | JoinKind::Full)
-      && !self.emitted_unmatched
-      && let Some(chunk) = self.next_unmatched_build(ctx)?
-    {
-      return Ok(Some(chunk));
+    if match_buf.is_empty() {
+      return Ok((None, None));
     }
-    Ok(None)
+    Ok((Some(self.emit_match_buf(chunk, &match_buf)?), None))
   }
 
   /// Synchronous probe fast path for pure-column equi-joins without residual
   /// predicates or three-valued `NOT IN` NULL semantics.
   ///
-  /// Eliminates the inner-loop `.await` state machine, extracts key column
-  /// indices once per batch, and reuses row buffers across duplicate matches
-  /// to cut per-cell selection translation and bounds checks.
+  /// Eliminates the inner-loop `.await` state machine, collects bounded match
+  /// index batches up to [`DEFAULT_CHUNK_ROW_CNT`], and gathers output columns
+  /// in column-major order without per-row `datum_li_into` or cell dispatch.
   fn probe_chunk_col_sync<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: &DataChunk,
     hash_li: &[Option<u64>],
+    start: ProbeCursor,
     ctx: &ExecContext<D, P, B>,
-  ) -> Result<Option<DataChunk>> {
+  ) -> Result<ProbeBatch> {
     let mut key_pair_li: SmallVec<[(usize, usize); 4]> =
       SmallVec::with_capacity(self.probe_key_li.len());
     for (probe_key, build_key) in self.probe_key_li.iter().zip(&self.build_key_li) {
@@ -269,180 +356,151 @@ impl<B: KvClient> HashJoinExec<B> {
     };
     let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
     let key0_probe_col = key_pair_li.first().map(|(probe_col, _)| *probe_col);
-    let build_proj_active = self.build_proj_active();
     let probe_only_kind = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
     let emit_unmatched_probe = matches!(self.kind, JoinKind::Left | JoinKind::Full);
-    let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), chunk.row_len());
-    let mut out_row_cnt = 0usize;
-    let mut probe_buf: Vec<Datum<'_>> = Vec::with_capacity(self.probe_width);
-    let mut build_buf: Vec<Datum<'_>> = Vec::with_capacity(self.build_width);
-    let mut chain_tick = self.chain_tick;
     let row_cnt = chunk.row_len();
-    for probe_row in 0..row_cnt {
-      ctx.tick(probe_row)?;
-      let Some(hash) = hash_li.get(probe_row).copied().flatten() else {
-        match self.kind {
-          JoinKind::Left | JoinKind::Full => {
-            chunk.datum_li_into(probe_row, &mut probe_buf)?;
-            self.push_joined_buf(&mut out, &probe_buf, None, build_proj_active)?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
+    let sel_li = chunk.sel_row_li();
+    let mut match_buf = MatchBuf::new(probe_only_kind, row_cnt.saturating_sub(start.probe_row));
+    let mut chain_tick = self.chain_tick;
+    let mut probe_row = start.probe_row;
+    let mut resume_cursor = start.cursor;
+    let mut resume_found = start.found;
+    while probe_row < row_cnt {
+      let (mut cursor, mut found) = if resume_cursor == EMPTY_CHAIN {
+        ctx.tick(probe_row)?;
+        let Some(hash) = hash_li.get(probe_row).copied().flatten() else {
+          match self.kind {
+            JoinKind::Left | JoinKind::Full => {
+              let phys = resolve_probe_phys(sel_li, probe_row)?;
+              match_buf.push_joined(phys, None);
+            }
+            JoinKind::Anti => {
+              match_buf.push_probe_only(probe_row);
+            }
+            _ => {}
           }
-          JoinKind::Anti => {
-            chunk.datum_li_into(probe_row, &mut probe_buf)?;
-            self.push_probe_buf(&mut out, &probe_buf)?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
-          }
-          _ => {}
-        }
-        continue;
-      };
-      if let Some(filter) = &self.filter {
-        let may_contain = if single_key.is_some() {
-          filter.may_contain_hash(hash)
-        } else if let Some(col) = key0_probe_col {
-          chunk
-            .datum(probe_row, col)
-            .is_none_or(|key| filter.may_contain_datum(key, key0_ty))
-        } else {
-          true
-        };
-        if !may_contain {
-          if emit_unmatched_probe {
-            chunk.datum_li_into(probe_row, &mut probe_buf)?;
-            self.push_joined_buf(&mut out, &probe_buf, None, build_proj_active)?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
-          } else if self.kind == JoinKind::Anti {
-            chunk.datum_li_into(probe_row, &mut probe_buf)?;
-            self.push_probe_buf(&mut out, &probe_buf)?;
-            out_row_cnt = out_row_cnt.saturating_add(1);
+          probe_row = probe_row.saturating_add(1);
+          if match_buf.is_full() {
+            self.chain_tick = chain_tick;
+            let out = self.emit_match_buf(chunk, &match_buf)?;
+            return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
           }
           continue;
-        }
-      }
-      let mut found = false;
-      let mut probe_ready = false;
-      if let Some(mut cursor) = self.bucket.lookup(hash) {
-        while cursor != EMPTY_CHAIN {
-          ctx.tick(chain_tick)?;
-          chain_tick = chain_tick.saturating_add(1);
-          let index = cursor as usize;
-          cursor = self.bucket.next(cursor);
-          let Some(handle) = self.build_handle_li.get(index).copied() else {
-            continue;
+        };
+        if let Some(filter) = &self.filter {
+          let may_contain = if single_key.is_some() {
+            filter.may_contain_hash(hash)
+          } else if let Some(col) = key0_probe_col {
+            chunk
+              .datum(probe_row, col)
+              .is_none_or(|key| filter.may_contain_datum(key, key0_ty))
+          } else {
+            true
           };
-          let build_chunk = self
-            .build_chunk_li
-            .get(handle.chunk as usize)
+          if !may_contain {
+            if emit_unmatched_probe {
+              let phys = resolve_probe_phys(sel_li, probe_row)?;
+              match_buf.push_joined(phys, None);
+            } else if self.kind == JoinKind::Anti {
+              match_buf.push_probe_only(probe_row);
+            }
+            probe_row = probe_row.saturating_add(1);
+            if match_buf.is_full() {
+              self.chain_tick = chain_tick;
+              let out = self.emit_match_buf(chunk, &match_buf)?;
+              return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
+            }
+            continue;
+          }
+        }
+        (self.bucket.lookup(hash).unwrap_or(EMPTY_CHAIN), false)
+      } else {
+        let state = (resume_cursor, resume_found);
+        resume_cursor = EMPTY_CHAIN;
+        resume_found = false;
+        state
+      };
+      while cursor != EMPTY_CHAIN {
+        ctx.tick(chain_tick)?;
+        chain_tick = chain_tick.saturating_add(1);
+        let index = cursor as usize;
+        cursor = self.bucket.next(cursor);
+        let Some(handle) = self.build_handle_li.get(index).copied() else {
+          continue;
+        };
+        let build_chunk = self
+          .build_chunk_li
+          .get(handle.chunk as usize)
+          .ok_or(Error::RowWidth)?;
+        let build_row = handle.row as usize;
+        let matched = if let Some((probe_col, build_col)) = single_key {
+          let left = chunk.datum(probe_row, probe_col).ok_or(Error::RowWidth)?;
+          let right = build_chunk
+            .datum(build_row, build_col)
             .ok_or(Error::RowWidth)?;
-          let build_row = handle.row as usize;
-          let matched = if let Some((probe_col, build_col)) = single_key {
+          datum_eq(left, right)
+        } else {
+          let mut eq = true;
+          for &(probe_col, build_col) in &key_pair_li {
             let left = chunk.datum(probe_row, probe_col).ok_or(Error::RowWidth)?;
             let right = build_chunk
               .datum(build_row, build_col)
               .ok_or(Error::RowWidth)?;
-            datum_eq(left, right)
-          } else {
-            let mut eq = true;
-            for &(probe_col, build_col) in &key_pair_li {
-              let left = chunk.datum(probe_row, probe_col).ok_or(Error::RowWidth)?;
-              let right = build_chunk
-                .datum(build_row, build_col)
-                .ok_or(Error::RowWidth)?;
-              if !datum_eq(left, right) {
-                eq = false;
-                break;
-              }
+            if !datum_eq(left, right) {
+              eq = false;
+              break;
             }
-            eq
+          }
+          eq
+        };
+        if !matched {
+          continue;
+        }
+        found = true;
+        if let Some(slot) = self.matched.get_mut(index) {
+          *slot = true;
+        }
+        if probe_only_kind {
+          break;
+        }
+        let phys = resolve_probe_phys(sel_li, probe_row)?;
+        match_buf.push_joined(phys, Some(handle));
+        if match_buf.is_full() {
+          self.chain_tick = chain_tick;
+          let out = self.emit_match_buf(chunk, &match_buf)?;
+          let resume = if cursor != EMPTY_CHAIN {
+            Some(ProbeCursor {
+              probe_row,
+              cursor,
+              found: true,
+            })
+          } else {
+            ProbeCursor::at_row(probe_row.saturating_add(1), row_cnt)
           };
-          if !matched {
-            continue;
-          }
-          found = true;
-          if let Some(slot) = self.matched.get_mut(index) {
-            *slot = true;
-          }
-          if probe_only_kind {
-            break;
-          }
-          if !probe_ready {
-            chunk.datum_li_into(probe_row, &mut probe_buf)?;
-            probe_ready = true;
-          }
-          build_chunk.datum_li_into(build_row, &mut build_buf)?;
-          self.push_joined_buf(&mut out, &probe_buf, Some(&build_buf), build_proj_active)?;
-          out_row_cnt = out_row_cnt.saturating_add(1);
+          return Ok((Some(out), resume));
         }
       }
       match self.kind {
-        JoinKind::Semi if found => {
-          chunk.datum_li_into(probe_row, &mut probe_buf)?;
-          self.push_probe_buf(&mut out, &probe_buf)?;
-          out_row_cnt = out_row_cnt.saturating_add(1);
-        }
-        JoinKind::Anti if !found => {
-          chunk.datum_li_into(probe_row, &mut probe_buf)?;
-          self.push_probe_buf(&mut out, &probe_buf)?;
-          out_row_cnt = out_row_cnt.saturating_add(1);
-        }
+        JoinKind::Semi if found => match_buf.push_probe_only(probe_row),
+        JoinKind::Anti if !found => match_buf.push_probe_only(probe_row),
         JoinKind::Left | JoinKind::Full if !found => {
-          if !probe_ready {
-            chunk.datum_li_into(probe_row, &mut probe_buf)?;
-          }
-          self.push_joined_buf(&mut out, &probe_buf, None, build_proj_active)?;
-          out_row_cnt = out_row_cnt.saturating_add(1);
+          let phys = resolve_probe_phys(sel_li, probe_row)?;
+          match_buf.push_joined(phys, None);
         }
         _ => {}
       }
+      probe_row = probe_row.saturating_add(1);
+      if match_buf.is_full() {
+        self.chain_tick = chain_tick;
+        let out = self.emit_match_buf(chunk, &match_buf)?;
+        return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
+      }
     }
     self.chain_tick = chain_tick;
-    if out_row_cnt == 0 {
-      return Ok(None);
+    if match_buf.is_empty() {
+      return Ok((None, None));
     }
-    out.finish_row_cnt(out_row_cnt);
-    Ok(Some(out))
-  }
-
-  /// Appends one pre-fetched probe row and optional build row into `out`.
-  fn push_joined_buf(
-    &self,
-    out: &mut DataChunk,
-    probe_buf: &[Datum<'_>],
-    build_buf: Option<&[Datum<'_>]>,
-    build_proj_active: bool,
-  ) -> Result<()> {
-    for (col, &value) in probe_buf.iter().enumerate() {
-      out.push_cell(col, value)?;
-    }
-    match build_buf {
-      Some(buf) if !build_proj_active => {
-        for (col, &value) in buf.iter().enumerate() {
-          out.push_cell(self.probe_width.saturating_add(col), value)?;
-        }
-      }
-      Some(buf) => {
-        for (col, stored) in self.build_col_map.iter().enumerate() {
-          let value = stored
-            .and_then(|idx| buf.get(idx).copied())
-            .unwrap_or(Datum::Null);
-          out.push_cell(self.probe_width.saturating_add(col), value)?;
-        }
-      }
-      None => {
-        for col in 0..self.build_width {
-          out.push_cell(self.probe_width.saturating_add(col), Datum::Null)?;
-        }
-      }
-    }
-    Ok(())
-  }
-
-  /// Appends one pre-fetched probe-only row of a semi or anti join.
-  fn push_probe_buf(&self, out: &mut DataChunk, probe_buf: &[Datum<'_>]) -> Result<()> {
-    for (col, &value) in probe_buf.iter().take(self.out_ty.len()).enumerate() {
-      out.push_cell(col, value)?;
-    }
-    Ok(())
+    Ok((Some(self.emit_match_buf(chunk, &match_buf)?), None))
   }
 
   /// Emits the unmatched build rows of a `RIGHT`/`FULL` tail in bounded
@@ -452,11 +510,7 @@ impl<B: KvClient> HashJoinExec<B> {
     &mut self,
     ctx: &ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
-    let mut out = DataChunk::with_lane_capacity(
-      self.out_ty.clone(),
-      DEFAULT_CHUNK_ROW_CNT.min(self.build_handle_li.len()),
-    );
-    let mut out_row_cnt = 0usize;
+    let mut handle_li = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT.min(self.build_handle_li.len()));
     while self.unmatched_emit_idx < self.build_handle_li.len() {
       ctx.tick(self.unmatched_emit_idx)?;
       let index = self.unmatched_emit_idx;
@@ -469,80 +523,16 @@ impl<B: KvClient> HashJoinExec<B> {
         .get(index)
         .copied()
         .ok_or(Error::RowWidth)?;
-      let build_chunk = self
-        .build_chunk_li
-        .get(handle.chunk as usize)
-        .ok_or(Error::RowWidth)?;
-      self.push_unmatched_build(&mut out, build_chunk, handle.row as usize)?;
-      out_row_cnt = out_row_cnt.saturating_add(1);
-      if out_row_cnt >= DEFAULT_CHUNK_ROW_CNT {
-        out.finish_row_cnt(out_row_cnt);
-        return Ok(Some(out));
+      handle_li.push(handle);
+      if handle_li.len() >= DEFAULT_CHUNK_ROW_CNT {
+        return Ok(Some(self.emit_unmatched_build_chunk(&handle_li)?));
       }
     }
     self.emitted_unmatched = true;
-    if out_row_cnt == 0 {
+    if handle_li.is_empty() {
       return Ok(None);
     }
-    out.finish_row_cnt(out_row_cnt);
-    Ok(Some(out))
-  }
-
-  /// Appends one probe row followed by the optional build row.
-  fn push_joined(
-    &self,
-    out: &mut DataChunk,
-    probe_chunk: &DataChunk,
-    probe_row: usize,
-    build: Option<(&DataChunk, usize)>,
-  ) -> Result<()> {
-    for col in 0..self.probe_width {
-      let value = probe_chunk.datum(probe_row, col).ok_or(Error::RowWidth)?;
-      out.push_cell(col, value)?;
-    }
-    for col in 0..self.build_width {
-      let value = match build {
-        Some((chunk, row)) => self
-          .build_datum(chunk, row, col)
-          .unwrap_or(Datum::Null),
-        None => Datum::Null,
-      };
-      out.push_cell(self.probe_width.saturating_add(col), value)?;
-    }
-    Ok(())
-  }
-
-  /// Appends a probe-only row of a semi or anti join.
-  fn push_probe_only(
-    &self,
-    out: &mut DataChunk,
-    probe_chunk: &DataChunk,
-    probe_row: usize,
-  ) -> Result<()> {
-    for col in 0..self.out_ty.len() {
-      let value = probe_chunk.datum(probe_row, col).ok_or(Error::RowWidth)?;
-      out.push_cell(col, value)?;
-    }
-    Ok(())
-  }
-
-  /// Appends an unmatched build row padded with `NULL` probe columns.
-  fn push_unmatched_build(
-    &self,
-    out: &mut DataChunk,
-    build_chunk: &DataChunk,
-    build_row: usize,
-  ) -> Result<()> {
-    for col in 0..self.probe_width {
-      out.push_cell(col, Datum::Null)?;
-    }
-    for col in 0..self.build_width {
-      let value = self
-        .build_datum(build_chunk, build_row, col)
-        .unwrap_or(Datum::Null);
-      out.push_cell(self.probe_width.saturating_add(col), value)?;
-    }
-    Ok(())
+    Ok(Some(self.emit_unmatched_build_chunk(&handle_li)?))
   }
 
   /// Materializes one `probe || build` row only for a residual predicate.
@@ -766,6 +756,8 @@ async fn eval_join_key_of<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 include!("hash_join_util.rs");
+
+include!("hash_join/emit.rs");
 
 include!("hash_join/runtime_filter_push.rs");
 

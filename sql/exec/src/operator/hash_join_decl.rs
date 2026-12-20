@@ -24,6 +24,51 @@ pub enum JoinKind {
 /// Empty sentinel inside intrusive hash-join chains.
 const EMPTY_CHAIN: u32 = u32::MAX;
 
+/// Resume position within one probe chunk across bounded output batches.
+#[derive(Debug, Clone, Copy)]
+struct ProbeCursor {
+  probe_row: usize,
+  /// `EMPTY_CHAIN` when starting a new probe row; otherwise the next chain
+  /// node to inspect for `probe_row`.
+  cursor: u32,
+  /// Whether `probe_row` already matched at least one build row in the chain.
+  found: bool,
+}
+
+impl ProbeCursor {
+  const START: Self = Self {
+    probe_row: 0,
+    cursor: EMPTY_CHAIN,
+    found: false,
+  };
+
+  #[inline]
+  const fn at_row(probe_row: usize, row_cnt: usize) -> Option<Self> {
+    if probe_row < row_cnt {
+      Some(Self {
+        probe_row,
+        cursor: EMPTY_CHAIN,
+        found: false,
+      })
+    } else {
+      None
+    }
+  }
+}
+
+/// Output batch and optional mid-chunk resume cursor from probing one batch.
+type ProbeBatch = (Option<DataChunk>, Option<ProbeCursor>);
+
+/// Resume cursor kept only when one probe batch produces more than
+/// [`DEFAULT_CHUNK_ROW_CNT`] output rows (e.g. heavy duplicate fan-out).
+struct PendingProbe {
+  chunk: DataChunk,
+  hash_li: Vec<Option<u64>>,
+  cursor: ProbeCursor,
+  /// Whether the paused probe uses the synchronous pure-column fast path.
+  col_fast_path: bool,
+}
+
 /// Hash join with build/probe swap, runtime filter and exact bucket probing.
 ///
 /// Build rows stay resident while they fit in `work_mem`. Beyond that the
@@ -71,6 +116,8 @@ pub struct HashJoinExec<B: KvClient = TiKvClient> {
   build_has_null: bool,
   /// Build rows whose key contains SQL `NULL`.
   null_build_idx_li: Vec<u32>,
+  /// Resume state for a probe batch whose output exceeded one micro-batch.
+  pending_probe: Option<Box<PendingProbe>>,
   /// Boxed Grace spilling state keeps the enum variant small.
   grace_state: Box<GraceState>,
   spill: Option<SpillManager<SpillBackend>>,

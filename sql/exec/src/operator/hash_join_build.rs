@@ -180,17 +180,6 @@ impl<B: KvClient> HashJoinExec<B> {
     DataChunk::from_column(self.build_proj_ty.clone(), col_li)
   }
 
-  /// Borrows one original build column value from a stored build chunk.
-  fn build_datum<'a>(
-    &self,
-    chunk: &'a DataChunk,
-    row: usize,
-    col: usize,
-  ) -> Option<Datum<'a>> {
-    let stored = (*self.build_col_map.get(col)?)?;
-    chunk.datum(row, stored)
-  }
-
   /// Copies one original build column value from a stored build chunk.
   fn build_owned(&self, chunk: &DataChunk, row: usize, col: usize) -> Option<OwnedDatum> {
     let stored = (*self.build_col_map.get(col)?)?;
