@@ -9,8 +9,12 @@ use crate::scan::{
   probe_filter_family,
 };
 
+/// Maximum build rows eligible for probe-side runtime filter extraction.
+const RUNTIME_FILTER_MAX_BUILD_ROW: usize = 4096;
 /// Maximum distinct build keys emitted as an exact balanced `OR` membership set.
 const RUNTIME_FILTER_MAX_IN_CARD: usize = 32;
+/// Maximum integer value span emitted as a `Geint`/`Leint` range filter.
+const RUNTIME_FILTER_MAX_RANGE_SPAN: u64 = 1024;
 
 /// Approximate encoded wire size of one `Eqint(col, lit)` leaf plus its `OR`
 /// parent node; exact byte caps are re-checked with `prost::Message::encoded_len`
@@ -124,6 +128,10 @@ impl KeyBoundAcc {
             });
           }
         }
+        // Date wire values are bit-packed and non-contiguous, so skip Range.
+        if sql_ty == SqlType::Date || max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+          return None;
+        }
         if EST_RANGE_BYTE > *remaining_byte {
           return None;
         }
@@ -159,6 +167,9 @@ impl KeyBoundAcc {
               value_li: list.into_iter().map(ProbeFilterValue::Uint).collect(),
             });
           }
+        }
+        if sql_ty == SqlType::Date || max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+          return None;
         }
         if EST_RANGE_BYTE > *remaining_byte {
           return None;
@@ -274,6 +285,13 @@ impl<B: KvClient> HashJoinExec<B> {
   /// `TiKvDagExec` `Selection` when join semantics preserve no unmatched probe
   /// rows (`INNER`, `SEMI`, `RIGHT`).
   fn push_probe_runtime_filter(&mut self) {
+    let mut build_row = 0usize;
+    for chunk in &self.build_chunk_li {
+      build_row = build_row.saturating_add(chunk.row_len());
+      if build_row > RUNTIME_FILTER_MAX_BUILD_ROW {
+        return;
+      }
+    }
     if !matches!(self.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right) {
       return;
     }

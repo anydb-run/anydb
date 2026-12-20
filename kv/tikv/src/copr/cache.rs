@@ -32,6 +32,20 @@ pub const DEFAULT_COPR_CACHE_MAX_RANGE_CNT: usize = 0;
 const NANOSECOND_PER_MILLISECOND: u64 = 1_000_000;
 /// Upper bound in bytes for a partial aggregation response eligible for the reduced latency gate.
 const SMALL_AGG_MAX_BYTE: usize = 64 * 1024;
+/// Denominator giving the protected compact tier 25% of shard capacity.
+const COMPACT_TIER_DIVISOR: usize = 4;
+
+/// Splits `capacity_byte` into `(compact_cap, large_cap)` without adding budget.
+///
+/// Below `2 * SMALL_AGG_MAX_BYTE`, all entries share the single compact tier.
+#[inline]
+const fn tier_caps(capacity_byte: usize) -> (usize, usize) {
+  if capacity_byte < 2 * SMALL_AGG_MAX_BYTE {
+    return (capacity_byte, 0);
+  }
+  let compact = capacity_byte / COMPACT_TIER_DIVISOR;
+  (compact, capacity_byte - compact)
+}
 
 /// Explicit configuration of the client-side coprocessor cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,53 +294,41 @@ impl CoprCacheProbe {
     }
   }
 
-  /// Whether the request passed request admission and carries a cache key.
+  /// Whether the request passed admission and carries a cache key.
   #[inline]
-  pub fn is_active(&self) -> bool {
-    self.key.is_some()
-  }
+  pub fn is_active(&self) -> bool { self.key.is_some() }
 
   /// Whether a version-compatible cached entry is ready to match TiKV's reply.
   #[inline]
-  pub fn has_candidate(&self) -> bool {
-    self.entry.is_some()
-  }
+  pub fn has_candidate(&self) -> bool { self.entry.is_some() }
 
   /// Cache key of the request, when the probe is active.
   #[inline]
-  pub fn key(&self) -> Option<&[u8]> {
-    self.key.as_deref()
-  }
+  pub fn key(&self) -> Option<&[u8]> { self.key.as_deref() }
 
   /// Shard core index owning this request's cache entry.
   #[inline]
-  pub const fn owner_shard(&self) -> usize {
-    self.owner_shard
-  }
+  pub const fn owner_shard(&self) -> usize { self.owner_shard }
 
   /// Whether this probe targets a shard owned by another core.
   #[inline]
-  pub const fn is_remote(&self) -> bool {
-    self.is_remote
-  }
+  pub const fn is_remote(&self) -> bool { self.is_remote }
 
   /// Snapshot timestamp of the request.
   #[inline]
-  pub const fn start_ts(&self) -> u64 {
-    self.start_ts
-  }
+  pub const fn start_ts(&self) -> u64 { self.start_ts }
 
   /// Whether this request uses paging.
   #[inline]
-  pub const fn paging(&self) -> bool {
-    self.paging
-  }
+  pub const fn paging(&self) -> bool { self.paging }
 
   /// Lower request range bound (empty means unbounded).
   #[inline]
-  pub fn range_start(&self) -> &[u8] {
-    &self.range_start
-  }
+  pub fn range_start(&self) -> &[u8] { &self.range_start }
+
+  /// Upper request range bound (empty means unbounded).
+  #[inline]
+  pub fn range_end(&self) -> &[u8] { &self.range_end }
 
   /// Builds a candidate-free probe from wire lookup fields received from a peer core.
   pub(crate) fn query_probe(
@@ -336,23 +338,7 @@ impl CoprCacheProbe {
     range_start: Vec<u8>,
     range_end: Vec<u8>,
   ) -> Self {
-    Self {
-      key: Some(key),
-      entry: None,
-      start_ts,
-      paging,
-      range_start,
-      range_end,
-      owner_shard: 0,
-      is_remote: true,
-      is_agg: false,
-    }
-  }
-
-  /// Upper request range bound (empty means unbounded).
-  #[inline]
-  pub fn range_end(&self) -> &[u8] {
-    &self.range_end
+    Self { key: Some(key), entry: None, start_ts, paging, range_start, range_end, owner_shard: 0, is_remote: true, is_agg: false }
   }
 }
 
@@ -392,36 +378,26 @@ fn response_admitted(cfg: &CoprCacheCfg, resp: &coprocessor::Response, is_agg: b
   process_ns >= min_ns
 }
 
-/// Lower bound of the requested ranges; empty means unbounded.
-fn request_range_start(range_li: &[coprocessor::KeyRange]) -> Vec<u8> {
-  let mut out: Option<Vec<u8>> = None;
+/// Lower and upper bounds of the requested ranges; empty means unbounded.
+fn request_range_bounds(range_li: &[coprocessor::KeyRange]) -> (Vec<u8>, Vec<u8>) {
+  let mut start_out: Option<&[u8]> = None;
+  let mut end_out: Option<&[u8]> = None;
+  let (mut start_unbounded, mut end_unbounded) = (false, false);
   for range in range_li {
     if range.start.is_empty() {
-      return Vec::new();
+      start_unbounded = true;
+    } else if !start_unbounded && start_out.is_none_or(|cur| range.start.as_slice() < cur) {
+      start_out = Some(&range.start);
     }
-    out = Some(match out {
-      Some(current) if range.start < current => range.start.clone(),
-      Some(current) => current,
-      None => range.start.clone(),
-    });
-  }
-  out.unwrap_or_default()
-}
-
-/// Upper bound of the requested ranges; empty means unbounded.
-fn request_range_end(range_li: &[coprocessor::KeyRange]) -> Vec<u8> {
-  let mut out: Option<Vec<u8>> = None;
-  for range in range_li {
     if range.end.is_empty() {
-      return Vec::new();
+      end_unbounded = true;
+    } else if !end_unbounded && end_out.is_none_or(|cur| range.end.as_slice() > cur) {
+      end_out = Some(&range.end);
     }
-    out = Some(match out {
-      Some(current) if range.end > current => range.end.clone(),
-      Some(current) => current,
-      None => range.end.clone(),
-    });
   }
-  out.unwrap_or_default()
+  let start = if start_unbounded { Vec::new() } else { start_out.map_or_else(Vec::new, <[u8]>::to_vec) };
+  let end = if end_unbounded { Vec::new() } else { end_out.map_or_else(Vec::new, <[u8]>::to_vec) };
+  (start, end)
 }
 
 /// Whether a cached page range stays inside the request bounds.
@@ -469,73 +445,105 @@ fn processed_keys(resp: &coprocessor::Response) -> u64 {
     .map_or(0, |scan| scan.processed_version)
 }
 
-/// One entry stored inside the shared [`BoundedLru`].
+/// One entry stored inside a tier [`BoundedLru`].
 struct CacheEntry {
   value: CoprCacheValue,
   cost: usize,
 }
 
-/// Bounded LRU coprocessor response cache with byte accounting.
-pub struct CoprCache {
-  cfg: CoprCacheCfg,
+/// One scan-isolated LRU tier with independent byte accounting.
+struct TierLru {
   lru: BoundedLru<Rc<[u8]>, CacheEntry>,
   used_byte: usize,
+  cap_byte: usize,
+}
+
+impl TierLru {
+  fn new(cap_byte: usize) -> Self {
+    Self { lru: BoundedLru::with_capacity_clamped(cap_byte.max(1)), used_byte: 0, cap_byte }
+  }
+
+  #[inline]
+  fn lookup(&mut self, key: &[u8]) -> Option<CoprCacheValue> {
+    self.lru.with_mut(key, |entry| entry.value.clone())
+  }
+
+  #[inline]
+  fn remove(&mut self, key: &[u8]) {
+    if let Some(old) = self.lru.remove(key) {
+      self.used_byte = self.used_byte.saturating_sub(old.cost);
+    }
+  }
+
+  fn insert_bounded(&mut self, key: &[u8], value: CoprCacheValue, cost: usize) -> u64 {
+    let mut evicted = 0_u64;
+    while self.used_byte.saturating_add(cost) > self.cap_byte {
+      let Some((_, old)) = self.lru.pop_tail() else { break };
+      self.used_byte = self.used_byte.saturating_sub(old.cost);
+      evicted = evicted.saturating_add(1);
+    }
+    if let Some((_, old)) = self.lru.insert(Rc::from(key), CacheEntry { value, cost }) {
+      self.used_byte = self.used_byte.saturating_sub(old.cost);
+      evicted = evicted.saturating_add(1);
+    }
+    self.used_byte = self.used_byte.saturating_add(cost);
+    evicted
+  }
+}
+
+/// Two-tier scan-resistant coprocessor cache under a single byte budget.
+///
+/// Compact responses (`<= 64 KiB`) occupy a protected 25% tier so large scans
+/// (`> 64 KiB`) in the remaining 75% tier can never evict them.
+pub struct CoprCache {
+  cfg: CoprCacheCfg,
+  compact: TierLru,
+  large: TierLru,
   stat: CoprCacheStat,
 }
 
 impl CoprCache {
   /// Creates a cache under an explicit configuration.
   pub fn new(cfg: CoprCacheCfg) -> Self {
+    let (compact_cap, large_cap) = tier_caps(cfg.capacity_byte);
     Self {
       cfg,
-      lru: BoundedLru::with_capacity_clamped(cfg.capacity_byte.max(1)),
-      used_byte: 0,
+      compact: TierLru::new(compact_cap),
+      large: TierLru::new(large_cap),
       stat: CoprCacheStat::default(),
     }
   }
 
   /// Whether the cache is configured and valid.
   #[inline]
-  pub const fn is_active(&self) -> bool {
-    self.cfg.is_active()
-  }
+  pub const fn is_active(&self) -> bool { self.cfg.is_active() }
 
   /// Explicit cache configuration.
   #[inline]
-  pub const fn cfg(&self) -> CoprCacheCfg {
-    self.cfg
-  }
+  pub const fn cfg(&self) -> CoprCacheCfg { self.cfg }
 
   /// Cumulative counters of this cache.
   #[inline]
-  pub const fn stat(&self) -> CoprCacheStat {
-    self.stat
-  }
+  pub const fn stat(&self) -> CoprCacheStat { self.stat }
 
-  /// Number of resident entries.
+  /// Number of resident entries across both tiers.
   #[inline]
-  pub fn len(&self) -> usize {
-    self.lru.len()
-  }
+  pub fn len(&self) -> usize { self.compact.lru.len() + self.large.lru.len() }
 
   /// Whether the cache holds no entry.
   #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.lru.is_empty()
-  }
+  pub fn is_empty(&self) -> bool { self.compact.lru.is_empty() && self.large.lru.is_empty() }
 
-  /// Bytes currently retained by entries.
+  /// Bytes currently retained by entries across both tiers.
   #[inline]
-  pub const fn used_byte(&self) -> usize {
-    self.used_byte
-  }
+  pub const fn used_byte(&self) -> usize { self.compact.used_byte.saturating_add(self.large.used_byte) }
 
-  /// Looks up a key and marks it most recently used.
+  /// Looks up a key and marks it most recently used inside its tier.
   pub fn lookup(&mut self, key: &[u8]) -> Option<CoprCacheValue> {
     if !self.is_active() {
       return None;
     }
-    self.lru.with_mut(key, |entry| entry.value.clone())
+    self.compact.lookup(key).or_else(|| (self.large.cap_byte > 0).then(|| self.large.lookup(key)).flatten())
   }
 
   /// Computes the owning shard core index for `(region_id, key)`.
@@ -573,33 +581,28 @@ impl CoprCache {
     })
   }
 
-  /// Inserts or replaces one entry and evicts LRU entries to stay bounded.
+  /// Inserts or replaces one entry inside its tier, keeping both tiers bounded.
   pub fn insert(&mut self, key: &[u8], value: CoprCacheValue) -> CoprCacheStat {
     let mut stat = CoprCacheStat::default();
     if !self.is_active() {
       return stat;
     }
     let cost = value.cost(key.len());
-    if cost > self.cfg.capacity_byte {
+    let (target, other) = if self.large.cap_byte == 0 || value.data.len() <= SMALL_AGG_MAX_BYTE {
+      (&mut self.compact, &mut self.large)
+    } else {
+      (&mut self.large, &mut self.compact)
+    };
+    if cost > target.cap_byte {
       return stat;
     }
-    if let Some(old) = self.lru.remove(key) {
-      self.used_byte = self.used_byte.saturating_sub(old.cost);
+    // Remove any prior copy in either tier so a key never resides in both.
+    if other.cap_byte > 0 {
+      other.remove(key);
     }
-    let mut evicted = 0_u64;
-    while self.used_byte.saturating_add(cost) > self.cfg.capacity_byte {
-      let Some((_, old)) = self.lru.pop_tail() else {
-        break;
-      };
-      self.used_byte = self.used_byte.saturating_sub(old.cost);
-      evicted = evicted.saturating_add(1);
-    }
+    target.remove(key);
     let write_byte = u64::try_from(value.data.len()).unwrap_or(u64::MAX);
-    if let Some((_, old)) = self.lru.insert(Rc::from(key), CacheEntry { value, cost }) {
-      self.used_byte = self.used_byte.saturating_sub(old.cost);
-      evicted = evicted.saturating_add(1);
-    }
-    self.used_byte = self.used_byte.saturating_add(cost);
+    let evicted = target.insert_bounded(key, value, cost);
     self.stat.evict = self.stat.evict.saturating_add(evicted);
     self.stat.write_byte = self.stat.write_byte.saturating_add(write_byte);
     stat.evict = evicted;
@@ -655,13 +658,14 @@ impl CoprCache {
       req.cache_if_match_version = 0;
       return None;
     };
+    let (range_start, range_end) = request_range_bounds(&req.range_li);
     Some(CoprCacheProbe {
       key: Some(key.into_boxed_slice()),
       entry: None,
       start_ts: req.start_ts,
       paging: req.paging_size > 0,
-      range_start: request_range_start(&req.range_li),
-      range_end: request_range_end(&req.range_li),
+      range_start,
+      range_end,
       owner_shard: 0,
       is_remote: false,
       is_agg: dag_has_agg(&req.data),

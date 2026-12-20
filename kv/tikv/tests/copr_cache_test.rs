@@ -510,3 +510,127 @@ fn small_partial_agg_strictly_respects_capacity_byte_budget() -> TestResult {
   }
   Ok(())
 }
+
+#[test]
+fn compact_tier_survives_large_scan_flood_within_budget() -> TestResult {
+  // 4 MiB shard budget => 1 MiB protected compact tier + 3 MiB large scan tier.
+  let cfg = CoprCacheCfg {
+    capacity_byte: 4 * 1024 * 1024,
+    max_result_byte: 512 * 1024,
+    max_range_cnt: 0,
+    min_process_ms: 0,
+  };
+  let mut cache = CoprCache::new(cfg);
+
+  let make_value = |data: Vec<u8>, version: u64| CoprCacheValue {
+    data: Rc::from(data),
+    timestamp: 100,
+    region_id: 7,
+    region_data_version: version,
+    keys_read: 1,
+    page_range: None,
+  };
+
+  // Seed compact agg entries including an exact 64 KiB boundary entry.
+  let compact_cnt = 16_usize;
+  let mut compact_keys = Vec::with_capacity(compact_cnt);
+  for idx in 0..compact_cnt {
+    let key = format!("compact-{idx:03}").into_bytes();
+    let payload_len = if idx == 0 { 64 * 1024 } else { 16 * 1024 };
+    cache.insert(&key, make_value(vec![idx as u8; payload_len], idx as u64 + 1));
+    compact_keys.push((key, payload_len, idx as u8));
+  }
+  assert_eq!(cache.len(), compact_cnt);
+  assert!(cache.used_byte() <= cfg.capacity_byte);
+
+  // Flood with > 64 KiB scan responses totaling 4x the entire shard capacity.
+  let large_len = 128 * 1024;
+  let flood_cnt = (cfg.capacity_byte * 4) / large_len;
+  for idx in 0..flood_cnt {
+    let key = format!("large-{idx:05}").into_bytes();
+    cache.insert(&key, make_value(vec![(idx % 251) as u8; large_len], 1000 + idx as u64));
+    assert!(
+      cache.used_byte() <= cfg.capacity_byte,
+      "flood step {idx}: used_byte {} exceeded capacity {}",
+      cache.used_byte(),
+      cfg.capacity_byte
+    );
+  }
+
+  // Every compact entry must remain a 100% hit.
+  for (key, payload_len, tag) in &compact_keys {
+    let hit = cache.lookup(key).expect("compact entry must survive large scan flood");
+    assert_eq!(hit.data.len(), *payload_len);
+    assert_eq!(hit.data[0], *tag);
+  }
+  // Oldest large scans must have been evicted while the newest remains resident.
+  assert!(cache.lookup(b"large-00000").is_none());
+  let last_large = format!("large-{:05}", flood_cnt - 1).into_bytes();
+  assert!(cache.lookup(&last_large).is_some());
+  assert!(cache.stat().evict > 0);
+  assert!(cache.used_byte() <= cfg.capacity_byte);
+
+  // Replacing a compact key with a large value (and back) never duplicates keys across tiers.
+  let migrate_key = b"compact-001";
+  let before_len = cache.len();
+  cache.insert(migrate_key, make_value(vec![0xAA; 96 * 1024], 9001));
+  assert!(cache.len() <= before_len);
+  assert_eq!(cache.lookup(migrate_key).expect("migrated to large").data.len(), 96 * 1024);
+  assert!(cache.used_byte() <= cfg.capacity_byte);
+
+  let after_large_len = cache.len();
+  cache.insert(migrate_key, make_value(vec![0xBB; 4 * 1024], 9002));
+  assert!(cache.len() <= after_large_len);
+  assert_eq!(cache.lookup(migrate_key).expect("migrated back to compact").data.len(), 4 * 1024);
+  assert!(cache.used_byte() <= cfg.capacity_byte);
+  Ok(())
+}
+
+#[test]
+fn tiered_split_boundary_and_small_capacity_fallback() {
+  let make_value = |len: usize, tag: u8| CoprCacheValue {
+    data: Rc::from(vec![tag; len]),
+    timestamp: 1,
+    region_id: 1,
+    region_data_version: 1,
+    keys_read: 0,
+    page_range: None,
+  };
+
+  // Exact 2 * 64 KiB boundary activates two tiers: 32 KiB compact + 96 KiB large.
+  let tiered_cfg = CoprCacheCfg {
+    capacity_byte: 2 * 64 * 1024,
+    max_result_byte: 90 * 1024,
+    max_range_cnt: 0,
+    min_process_ms: 0,
+  };
+  let mut tiered = CoprCache::new(tiered_cfg);
+  tiered.insert(b"agg", make_value(4 * 1024, 1));
+  for idx in 0_u8..8 {
+    tiered.insert(&[b'L', idx], make_value(80 * 1024, idx));
+    assert!(tiered.used_byte() <= tiered_cfg.capacity_byte);
+  }
+  assert!(tiered.lookup(b"agg").is_some());
+  assert!(tiered.lookup(&[b'L', 0]).is_none());
+  assert!(tiered.lookup(&[b'L', 7]).is_some());
+
+  // Below 2 * 64 KiB degrades cleanly to a single tier sharing the full capacity.
+  let small_cfg = CoprCacheCfg {
+    capacity_byte: 2 * 64 * 1024 - 1,
+    max_result_byte: 80 * 1024,
+    max_range_cnt: 0,
+    min_process_ms: 0,
+  };
+  let mut small = CoprCache::new(small_cfg);
+  // Four 24 KiB entries (96 KiB) fit in single tier (> 25% = 32 KiB).
+  for idx in 0_u8..4 {
+    small.insert(&[b's', idx], make_value(24 * 1024, idx));
+  }
+  assert_eq!(small.len(), 4);
+  assert!(small.used_byte() <= small_cfg.capacity_byte);
+  // A large entry may evict compact entries when degraded to single tier.
+  small.insert(b"big", make_value(80 * 1024, 9));
+  assert!(small.used_byte() <= small_cfg.capacity_byte);
+  assert!(small.lookup(b"big").is_some());
+  assert!(small.lookup(&[b's', 0]).is_none());
+}

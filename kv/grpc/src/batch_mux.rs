@@ -121,12 +121,7 @@ struct WaiterFut<'a> {
 }
 
 impl<'a> WaiterFut<'a> {
-  fn new(shared: &'a MuxShared, key: ReadyKey) -> Self {
-    Self {
-      shared,
-      key: Some(key),
-    }
-  }
+  fn new(shared: &'a MuxShared, key: ReadyKey) -> Self { Self { shared, key: Some(key) } }
 }
 
 impl Future for WaiterFut<'_> {
@@ -210,6 +205,14 @@ struct FlushQueue {
   space: Rc<Notify>,
 }
 
+/// Decrements [`MuxShared::space_waiter_cnt`] on completion or cancellation.
+struct SpaceWaitGuard<'a>(&'a Cell<usize>);
+
+impl Drop for SpaceWaitGuard<'_> {
+  #[inline]
+  fn drop(&mut self) { self.0.set(self.0.get().saturating_sub(1)); }
+}
+
 /// State shared by the mux handle, the flush task and the response pump.
 struct MuxShared {
   slab: RefCell<GenSlab<WaiterSlot>>,
@@ -218,6 +221,8 @@ struct MuxShared {
   pending_cnt: Cell<usize>,
   /// Frame bytes reserved by `pending_cnt`.
   pending_bytes: Cell<usize>,
+  /// Number of `reserve()` callers currently awaiting `space.notified()`.
+  space_waiter_cnt: Cell<usize>,
   /// True only while `flush_loop` is parked on `wake.notified().await`.
   flush_idle: Cell<bool>,
   feedback: Cell<Option<HealthFeedback>>,
@@ -225,16 +230,20 @@ struct MuxShared {
 }
 
 impl MuxShared {
-  /// Drops one reservation and wakes submitters parked on the stream budget.
+  /// Wakes parked submitters only when at least one waiter is registered.
+  #[inline]
+  fn notify_space(&self) {
+    if self.space_waiter_cnt.get() > 0 {
+      let space = Rc::clone(&self.queue.borrow().space);
+      space.notify_waiter_li();
+    }
+  }
+
+  /// Drops one reservation and wakes submitters only if any are waiting.
   fn release(&self, size: usize) {
-    self
-      .pending_cnt
-      .set(self.pending_cnt.get().saturating_sub(1));
-    self
-      .pending_bytes
-      .set(self.pending_bytes.get().saturating_sub(size));
-    let space = Rc::clone(&self.queue.borrow().space);
-    space.notify_waiter_li();
+    self.pending_cnt.set(self.pending_cnt.get().saturating_sub(1));
+    self.pending_bytes.set(self.pending_bytes.get().saturating_sub(size));
+    self.notify_space();
   }
 
   /// Fails the stream and drains both directions.
@@ -377,15 +386,13 @@ async fn flush_once(
         }
       }
     };
-    // Popped commands free queue capacity for submit waits.
-    shared.queue.borrow().space.notify_waiter_li();
+    // Popped commands free queue capacity for parked submitters.
+    shared.notify_space();
     let body = match batch {
       FlushBatch::Empty => continue,
       FlushBatch::Encoded(body) => body,
       FlushBatch::Raw => match encode_frame_iter(
-        batch_li
-          .iter()
-          .map(|(id, req, payload_len)| (*id, req, *payload_len)),
+        batch_li.iter().map(|(id, req, payload_len)| (*id, req, *payload_len)),
         compression,
       ) {
         Ok(body) => {
@@ -395,8 +402,7 @@ async fn flush_once(
         Err(err) => {
           fail_pending_batch_li(shared, batch_li, &err);
           batch_li.clear();
-          let space = Rc::clone(&shared.queue.borrow().space);
-          space.notify_waiter_li();
+          shared.notify_space();
           continue;
         }
       },
@@ -434,6 +440,7 @@ impl BatchCmdMux {
       }),
       pending_cnt: Cell::new(0),
       pending_bytes: Cell::new(0),
+      space_waiter_cnt: Cell::new(0),
       flush_idle: Cell::new(false),
       feedback: Cell::new(None),
       dead: Cell::new(false),
@@ -525,14 +532,13 @@ impl BatchCmdMux {
         // `reserve` returning means the queue has room; no other task can run
         // between the check and this push on the single core.
         let mut queue = self.shared.queue.borrow_mut();
-        queue.queued_li.push_back(QueuedCmd {
-          id: request_id,
-          req,
-          payload_len,
-          size,
-        });
+        queue.queued_li.push_back(QueuedCmd { id: request_id, req, payload_len, size });
         queue.byte_cnt += size;
-        queue.wake.notify_one();
+        // Wake only on the idle -> active edge; while `flush_idle` is false,
+        // `flush_loop` is unpolled or active and re-checks both queues before parking.
+        if self.shared.flush_idle.replace(false) {
+          queue.wake.notify_one();
+        }
       }
       waiter.await
     };
@@ -560,45 +566,33 @@ impl BatchCmdMux {
         let queue_ok = queued_cnt < QUEUE_MAX_CMD_CNT
           && queue.byte_cnt.saturating_add(size) <= QUEUE_MAX_BYTE_CNT;
         if total_ok && queue_ok {
-          self
-            .shared
-            .pending_cnt
-            .set(self.shared.pending_cnt.get() + 1);
-          self
-            .shared
-            .pending_bytes
-            .set(self.shared.pending_bytes.get() + size);
+          self.shared.pending_cnt.set(self.shared.pending_cnt.get() + 1);
+          self.shared.pending_bytes.set(self.shared.pending_bytes.get() + size);
           return Ok(());
         }
       }
       let space = Rc::clone(&self.shared.queue.borrow().space);
+      self.shared.space_waiter_cnt.set(self.shared.space_waiter_cnt.get() + 1);
+      let _guard = SpaceWaitGuard(&self.shared.space_waiter_cnt);
       space.notified().await;
     }
   }
 
   /// Number of commands admitted to the stream but not yet answered.
   #[inline]
-  pub fn pending_cmd_cnt(&self) -> usize {
-    self.shared.pending_cnt.get()
-  }
+  pub fn pending_cmd_cnt(&self) -> usize { self.shared.pending_cnt.get() }
 
   /// Frame bytes reserved by [`Self::pending_cmd_cnt`] commands.
   #[inline]
-  pub fn pending_byte_cnt(&self) -> usize {
-    self.shared.pending_bytes.get()
-  }
+  pub fn pending_byte_cnt(&self) -> usize { self.shared.pending_bytes.get() }
 
   /// Whether the stream can still carry commands.
   #[inline]
-  pub fn is_usable(&self) -> bool {
-    !self.shared.dead.get()
-  }
+  pub fn is_usable(&self) -> bool { !self.shared.dead.get() }
 
   /// Latest store health signal seen on the stream.
   #[inline]
-  pub fn health_feedback(&self) -> Option<HealthFeedback> {
-    self.shared.feedback.get()
-  }
+  pub fn health_feedback(&self) -> Option<HealthFeedback> { self.shared.feedback.get() }
 }
 
 impl Drop for BatchCmdMux {

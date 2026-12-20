@@ -274,12 +274,7 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8],
       vec![int(&[5, 50]), int(&[42, 420]), int(&[99, 990])],
     );
-    let probe = probe_dag(
-      client,
-      cluster.tso_one(),
-      scan_plan.clone(),
-      vec![SqlType::Int8, SqlType::Int8],
-    );
+    let probe = probe_dag(client, cluster.tso_one(), scan_plan.clone(), vec![SqlType::Int8; 2]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -312,12 +307,7 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
       vec![SqlType::Int8],
       vec![int(&[77]), int(&[77])],
     );
-    let probe = probe_dag(
-      client,
-      cluster.tso_one(),
-      scan_plan.clone(),
-      vec![SqlType::Int8, SqlType::Int8],
-    );
+    let probe = probe_dag(client, cluster.tso_one(), scan_plan.clone(), vec![SqlType::Int8; 2]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -340,12 +330,7 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
     let dag_li = Rc::clone(&client.dag_li);
     let build_rows: Vec<DataRow> = (20..=60_i64).map(|val| int(&[val])).collect();
     let build = rec_values(vec![SqlType::Int8], build_rows);
-    let probe = probe_dag(
-      client,
-      cluster.tso_one(),
-      scan_plan,
-      vec![SqlType::Int8, SqlType::Int8],
-    );
+    let probe = probe_dag(client, cluster.tso_one(), scan_plan, vec![SqlType::Int8; 2]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -384,12 +369,7 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
     let client = RecordingKvClient::new(inner_client.clone());
     let dag_li = Rc::clone(&client.dag_li);
     let build = rec_values(vec![SqlType::Date], vec![vec![OwnedDatum::Date(200)]]);
-    let probe = probe_dag(
-      client,
-      cluster.tso_one(),
-      date_plan,
-      vec![SqlType::Date],
-    );
+    let probe = probe_dag(client, cluster.tso_one(), date_plan, vec![SqlType::Date]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -456,12 +436,7 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
       vec![SqlType::Int8],
       vec![int(&[2]), int(&[9]), vec![OwnedDatum::Null]],
     );
-    let probe = probe_dag(
-      client,
-      cluster.tso_one(),
-      int_plan.clone(),
-      vec![SqlType::Int8],
-    );
+    let probe = probe_dag(client, cluster.tso_one(), int_plan.clone(), vec![SqlType::Int8]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -478,12 +453,7 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
     let client = RecordingKvClient::new(inner_client.clone());
     let dag_li = Rc::clone(&client.dag_li);
     let build = rec_values(vec![SqlType::Int8], vec![vec![OwnedDatum::Null]]);
-    let probe = probe_dag(
-      client,
-      cluster.tso_one(),
-      int_plan.clone(),
-      vec![SqlType::Int8],
-    );
+    let probe = probe_dag(client, cluster.tso_one(), int_plan.clone(), vec![SqlType::Int8]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -597,6 +567,64 @@ fn r22p7_reset_clears_injected_runtime_filter() -> TestResult {
     let c0 = find_selection_cond_li(&sent[0].root).expect("first selection");
     let c1 = find_selection_cond_li(&sent[1].root).expect("second selection");
     assert_eq!(c0.len(), c1.len());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r23p2_runtime_filter_row_and_span_gates() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    cluster.seed_table(1029, (1..=5_i64).map(|id| CoprRow::new(Vec::new(), vec![CoprValue::Int(id)])).collect());
+    cluster.seed_table(1030, vec![CoprRow::new(Vec::new(), vec![CoprValue::Int(encode_date_wire(100))])]);
+    let inner = MockTiKvClient::new(cluster.clone(), codec);
+    let int_plan = DagPlan::table_scan(1029, vec![col_info(1, SqlType::Int8)]);
+    let date_plan = DagPlan::table_scan(1030, vec![col_info(1, SqlType::Date)]);
+    let run = |ty: SqlType, rows: Vec<DataRow>, plan: DagPlan| {
+      let inner = inner.clone();
+      let ts = cluster.tso_one();
+      async move {
+        let client = RecordingKvClient::new(inner);
+        let dag_li = Rc::clone(&client.dag_li);
+        let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
+          rec_values(vec![ty], rows),
+          probe_dag(client, ts, plan, vec![ty]),
+          vec![ScalarExpr::Col(0)],
+          vec![ScalarExpr::Col(0)],
+          JoinKind::Inner,
+          vec![ty, ty],
+        )));
+        let out = collect_rec(&mut join).await?;
+        let sent = dag_li.borrow().clone();
+        Ok::<_, Error>((out, sent))
+      }
+    };
+    // Build side exceeding 4096 rows skips runtime filter extraction and leaves DagPlan intact.
+    let (out, sent) = run(SqlType::Int8, vec![int(&[5]); 4097], int_plan.clone()).await?;
+    assert_eq!(out.len(), 4097);
+    assert!(find_selection_cond_li(&sent[0].root).is_none());
+    // Wide span (> 1024) skips Range injection and leaves DagPlan intact.
+    let wide: Vec<DataRow> = (1..=40_i64).map(|i| int(&[i * 5_000])).collect();
+    assert!(find_selection_cond_li(&run(SqlType::Int8, wide, int_plan.clone()).await?.1[0].root).is_none());
+    let span_1025: Vec<DataRow> = (0..32_i64).chain([1025]).map(|v| int(&[v])).collect();
+    assert!(find_selection_cond_li(&run(SqlType::Int8, span_1025, int_plan.clone()).await?.1[0].root).is_none());
+    // Distinct > 32 with integer span <= 1024 emits Range.
+    let span_1024: Vec<DataRow> = (0..32_i64).chain([1024]).map(|v| int(&[v])).collect();
+    let (_, sent) = run(SqlType::Int8, span_1024, int_plan.clone()).await?;
+    let cond = find_selection_cond_li(&sent[0].root).expect("compact range");
+    assert!(cond.len() == 2 && has_sig(&cond[0], ScalarFuncSig::Geint) && has_sig(&cond[1], ScalarFuncSig::Leint));
+    // Distinct <= 32 within RUNTIME_FILTER_MAX_BYTE (4096 B) emits exact InSet.
+    // (32 Eqint+OR nodes encode > 4096 B and are dropped by dag.rs wire cap.)
+    let inset_24: Vec<DataRow> = (1..=24_i64).map(|v| int(&[v])).collect();
+    let (_, sent) = run(SqlType::Int8, inset_24, int_plan).await?;
+    let cond = find_selection_cond_li(&sent[0].root).expect("24-key inset");
+    assert!(cond.len() == 1 && has_sig(&cond[0], ScalarFuncSig::LogicalOr));
+    // Bit-packed Date with distinct > 32 skips Range injection.
+    let dates: Vec<DataRow> = (100..=133_i32).map(|d| vec![OwnedDatum::Date(d)]).collect();
+    assert!(find_selection_cond_li(&run(SqlType::Date, dates, date_plan).await?.1[0].root).is_none());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

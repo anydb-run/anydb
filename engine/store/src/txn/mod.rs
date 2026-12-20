@@ -82,17 +82,28 @@ impl<B: KvClient> SqlTxn<B> {
   ///
   /// The backend already carries its keyspace, so an injected simulator and a
   /// real TiKV cluster share this single entry point.
-  pub async fn begin(backend: B, mut cfg: SqlTxnCfg) -> Result<Self> {
+  pub async fn begin(backend: B, cfg: SqlTxnCfg) -> Result<Self> {
+    Self::begin_with_start_ts(backend, cfg, 0).await
+  }
+
+  /// Starts a transaction over one KV backend using a prefetched `start_ts`.
+  ///
+  /// Reuses [`TiKvTxn::begin_at`] and unified initialization while skipping a
+  /// duplicate `tso()` RPC when `start_ts` is non-zero.
+  pub async fn begin_with_start_ts(
+    backend: B,
+    mut cfg: SqlTxnCfg,
+    start_ts: u64,
+  ) -> Result<Self> {
     if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {
       cfg.kv.read_mode = ReadMode::RcCheckTs;
     }
-    let txn = TiKvTxn::begin_at(
-      backend.clone(),
-      cfg.kv,
-      cfg.budget,
-      cfg.snapshot_ts.unwrap_or(0),
-    )
-    .await?;
+    let effective_ts = if start_ts != 0 {
+      start_ts
+    } else {
+      cfg.snapshot_ts.unwrap_or(0)
+    };
+    let txn = TiKvTxn::begin_at(backend.clone(), cfg.kv, cfg.budget, effective_ts).await?;
     Ok(Self::new(txn, backend, cfg))
   }
 

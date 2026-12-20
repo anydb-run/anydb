@@ -14,13 +14,17 @@
 use core::ops::Range;
 
 use anydb_base::SqlType;
-use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_sql_ir::JoinKind;
+
+mod scalar_agg;
+
+use scalar_agg::lower_scalar_agg;
 
 use crate::{
   ir::{
-    AggFunc, AggregateNode, BoundValue, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem,
-    Slot, SubqueryKind, SubqueryRef,
+    BoundValue, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem, Slot, SubqueryKind,
+    SubqueryRef,
   },
   opt::splitter::{conjunct_li, visit_expr},
 };
@@ -417,97 +421,6 @@ fn try_rewrite_scalar_aggs(
   Some((cur_in, cur_w, new_e))
 }
 
-fn lower_scalar_agg(
-  plan: &mut PlanIr, left: PlanId, orig_w: usize, cur_w: usize,
-  sub_ref: &SubqueryRef, counts: &UsageCounts,
-) -> Option<(PlanId, usize, ExprId)> {
-  let mut cur = sub_ref.plan;
-  let proj_target = if let PlanNode::Project { input, item_li } = plan.node(cur)?.clone() {
-    let [single] = plan.project_item_li.get(item_li.start as usize..item_li.end as usize)? else { return None };
-    cur = input; Some(single.expr)
-  } else { None };
-  let PlanNode::Aggregate(agg) = plan.node(cur)?.clone() else { return None };
-  if !agg.group_li.is_empty() || agg.having.is_some() || !agg.grouping_set_li.is_empty() { return None; }
-  let agg_refs = plan.agg_ref_li.get(agg.agg_li.start as usize..agg.agg_li.end as usize)?.to_vec();
-  if agg_refs.is_empty() { return None; }
-  for &item_idx in &agg_refs {
-    let item = plan.agg_item_li.get(item_idx as usize)?;
-    for opt in [item.arg, item.delim, item.filter] {
-      if let Some(e) = opt && (expr_max_outer_depth(plan, e) > 0 || expr_has_subquery(plan, e)) { return None; }
-    }
-  }
-  let agg_pos = match proj_target {
-    None if agg_refs.len() == 1 => 0,
-    Some(e) => match plan.expr_node_li.get(e.index())? {
-      ExprNode::Param(s) => match plan.slot_li.get(*s as usize)? {
-        Slot::Aggregate(idx) => agg_refs.iter().position(|&r| r == *idx)?,
-        _ => return None,
-      },
-      ExprNode::Column(c) => usize::try_from(*c).ok().filter(|&p| p < agg_refs.len())?,
-      _ => return None,
-    },
-    None => return None,
-  };
-  let target_func = plan.agg_item_li.get(agg_refs[agg_pos] as usize)?.func;
-  if !matches!(target_func, AggFunc::Count | AggFunc::Sum | AggFunc::Min | AggFunc::Max | AggFunc::Avg) {
-    return None;
-  }
-  let (inner_base, local_li, corr_li) = strip_inner_filters(plan, agg.input)?;
-  if corr_li.is_empty() || !inner_subtree_clean(plan, inner_base, true) { return None; }
-  let inner_w = compute_plan_width(plan, inner_base)?;
-  let (mut group_exprs, mut group_slots, mut eq_pairs) = (Vec::new(), Vec::new(), Vec::new());
-  for pred in corr_li {
-    if expr_has_subquery(plan, pred) || expr_max_outer_depth(plan, pred) != 1 { return None; }
-    let Some(ExprNode::Binary { op: BinaryOp::Eq, left: lhs, right: rhs }) =
-      plan.expr_node_li.get(pred.index()).cloned() else { return None };
-    let (inner_e, outer_e) = match (expr_max_outer_depth(plan, lhs) > 0, expr_max_outer_depth(plan, rhs) > 0) {
-      (false, true) => (lhs, rhs),
-      (true, false) => (rhs, lhs),
-      _ => return None,
-    };
-    let Some(ExprNode::Column(slot)) = plan.expr_node_li.get(inner_e.index()) else { return None };
-    let slot = *slot;
-    if slot as usize >= inner_w { return None; }
-    let g_idx = group_slots.iter().position(|&s| s == slot).unwrap_or_else(|| {
-      group_slots.push(slot); group_exprs.push(inner_e); group_slots.len() - 1
-    });
-    eq_pairs.push((g_idx, outer_e));
-  }
-  let clean_inner = rebuild_inner(plan, inner_base, &local_li, counts)?;
-  let group_len = group_exprs.len();
-  let g_start = u32::try_from(plan.expr_ref_li.len()).ok()?;
-  plan.expr_ref_li.extend(group_exprs);
-  let g_end = u32::try_from(plan.expr_ref_li.len()).ok()?;
-  let new_agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
-    input: clean_inner, group_li: g_start..g_end, agg_li: agg.agg_li, having: None, grouping_set_li: Vec::new(),
-  }))).ok()?;
-  let mut on_li = Vec::with_capacity(eq_pairs.len());
-  for (g_idx, outer_e) in eq_pairs {
-    let rem_outer = remap_corr_expr(plan, outer_e, orig_w, cur_w, 0)?;
-    let r_col = plan.push_expr(ExprNode::Column(u32::try_from(cur_w + g_idx).ok()?), plan.expr_ty(rem_outer)).ok()?;
-    on_li.push(plan.push_expr(
-      ExprNode::Binary { op: BinaryOp::Eq, left: rem_outer, right: r_col },
-      ExprTy { sql_type: SqlType::Bool, nullable: true },
-    ).ok()?);
-  }
-  let on = and_expr_li(plan, &on_li)?;
-  let join_id = plan.push_node(PlanNode::Join(JoinNode { kind: JoinKind::Left, left, right: new_agg, on: Some(on) })).ok()?;
-  let agg_slot = u32::try_from(cur_w + group_len + agg_pos).ok()?;
-  let col_ty = if target_func == AggFunc::Count {
-    ExprTy { sql_type: SqlType::Int8, nullable: true }
-  } else { ExprTy::UNKNOWN };
-  let col_expr = plan.push_expr(ExprNode::Column(agg_slot), col_ty).ok()?;
-  let repl = if target_func == AggFunc::Count {
-    let zero = plan.push_expr(ExprNode::Int8(0), ExprTy { sql_type: SqlType::Int8, nullable: false }).ok()?;
-    let start = u32::try_from(plan.expr_arg_li.len()).ok()?;
-    plan.expr_arg_li.push(col_expr);
-    plan.expr_arg_li.push(zero);
-    let end = u32::try_from(plan.expr_arg_li.len()).ok()?;
-    plan.push_expr(ExprNode::Coalesce(start..end), ExprTy { sql_type: SqlType::Int8, nullable: false }).ok()?
-  } else { col_expr };
-  Some((join_id, cur_w + group_len + agg_refs.len(), repl))
-}
-
 fn strip_inner_filters(plan: &PlanIr, start: PlanId) -> Option<StrippedFilters> {
   let (mut cur, mut raw_li) = (start, Vec::new());
   while let Some(PlanNode::Filter { input, pred }) = plan.node(cur) { raw_li.push(*pred); cur = *input; }
@@ -614,6 +527,24 @@ fn rewrite_expr_children(
       if nl == l && nr == r { Some(root) } else { plan.push_expr(ExprNode::NullIf(nl, nr), ty).ok() }
     }
     ExprNode::Coalesce(r) => rewrite_range(plan, root, r, f, ExprNode::Coalesce, ty),
+    ExprNode::Case { when_li, default } => {
+      let pairs = plan.expr_arg_li.get(when_li.start as usize..when_li.end as usize)?.to_vec();
+      let (mut mapped, mut dirty) = (Vec::with_capacity(pairs.len()), false);
+      for a in pairs {
+        let na = f(plan, a)?;
+        dirty |= na != a;
+        mapped.push(na);
+      }
+      let nd = f(plan, default)?;
+      dirty |= nd != default;
+      if !dirty {
+        return Some(root);
+      }
+      let start = u32::try_from(plan.expr_arg_li.len()).ok()?;
+      plan.expr_arg_li.extend(mapped);
+      let end = u32::try_from(plan.expr_arg_li.len()).ok()?;
+      plan.push_expr(ExprNode::Case { when_li: start..end, default: nd }, ty).ok()
+    }
     ExprNode::FuncCall { id, arg_li } => rewrite_range(plan, root, arg_li, f, |nr| ExprNode::FuncCall { id, arg_li: nr }, ty),
     _ => Some(root),
   }

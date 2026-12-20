@@ -175,6 +175,70 @@ impl TableStore {
     self.update_with_old(txn, handle, value_li, None).await
   }
 
+  /// Whether this table maintains any secondary index during DML writes.
+  #[inline]
+  pub fn has_maintained_indexes(&self) -> bool {
+    !self.maintain_pos_li.is_empty()
+  }
+
+  /// Replaces one unindexed row using a previously validated raw frame length.
+  ///
+  /// Skips the duplicate `prepare_row` parse and AAD CRC32 verification when
+  /// the caller already decoded and authenticated the existing row against the
+  /// canonical [`RowKeyAad`] of `(txn.keyspace_id(), row_key(handle))`.
+  pub async fn update_with_verified_old<B: KvClient>(
+    &self,
+    txn: &mut SqlTxn<B>,
+    handle: &Handle,
+    value_li: &[(ColId, OwnedDatum)],
+    old_raw_len: usize,
+  ) -> Result<bool> {
+    self.check_writable()?;
+    if !self.maintain_pos_li.is_empty() {
+      return Err(Error::Unsupported(
+        "update_with_verified_old requires no maintained indexes",
+      ));
+    }
+    let key = self.row_key(handle);
+    let old_raw_len = len_u64(old_raw_len)?;
+    let xmin = txn.ensure_write_xid().await?;
+    self.write_unindexed_update(txn, key, xmin, value_li, old_raw_len)?;
+    Ok(true)
+  }
+
+  /// Writes one unindexed row update and records any byte-size delta.
+  fn write_unindexed_update<B: KvClient>(
+    &self,
+    txn: &mut SqlTxn<B>,
+    key: Vec<u8>,
+    xmin: u32,
+    value_li: &[(ColId, OwnedDatum)],
+    old_raw_len: u64,
+  ) -> Result<()> {
+    let aad = RowKeyAad::new(txn.keyspace_id(), &key);
+    let new_row = self.build_row(value_li);
+    let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
+    let new_raw_len = len_u64(new_raw.len())?;
+    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
+    txn.put(&key, &new_raw)?;
+    if old_raw_len != new_raw_len {
+      txn.record_usage(UsageDelta {
+        object_li: vec![UsageObject {
+          key,
+          before: Some(UsageHolder {
+            owner: None,
+            byte: old_raw_len,
+          }),
+          after: Some(UsageHolder {
+            owner: None,
+            byte: new_raw_len,
+          }),
+        }],
+      });
+    }
+    Ok(())
+  }
+
   /// Replaces one row using an optional pre-locked old payload, avoiding a stale snapshot read.
   ///
   /// The persistent old frame is validated once at the boundary against its
@@ -207,26 +271,7 @@ impl TableStore {
     let old_raw_len = len_u64(prepared_old.byte_len())?;
     let xmin = txn.ensure_write_xid().await?;
     if self.maintain_pos_li.is_empty() {
-      let new_row = self.build_row(value_li);
-      let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
-      let new_raw_len = len_u64(new_raw.len())?;
-      txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
-      txn.put(&key, &new_raw)?;
-      if old_raw_len != new_raw_len {
-        txn.record_usage(UsageDelta {
-          object_li: vec![UsageObject {
-            key,
-            before: Some(UsageHolder {
-              owner: None,
-              byte: old_raw_len,
-            }),
-            after: Some(UsageHolder {
-              owner: None,
-              byte: new_raw_len,
-            }),
-          }],
-        });
-      }
+      self.write_unindexed_update(txn, key, xmin, value_li, old_raw_len)?;
       return Ok(true);
     }
     let old_row = Row::from_field_li(prepared_old.decode_row_li(&self.maintain_projection)?);
