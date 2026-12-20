@@ -9,6 +9,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, Catalog,
+  LeaseOwnerKind,
   CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, FIRST_USER_OID,
   MAX_CANCEL_SECRET_LEN, MetaKind, MetaObject, NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff,
   SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList, TableKey, TableMeta, enum_key,
@@ -369,6 +370,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
         2,
         AdvisoryLock {
           owner_id: owner,
+          owner_kind: LeaseOwnerKind::Opaque,
           expire_ts_ms: 0,
           kind: AdvisoryKind::Big,
           lock_id: 77,

@@ -151,7 +151,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       mutation_li.push(MutationEntry::delete(&name_key));
     }
     let acl_begin = acl_key(org_id, engine, role_id, "");
-    for (key, _) in self.scan_prefix(acl_begin, ts, budget).await? {
+    for (key, _) in self.scan_all(acl_begin, ts, budget).await? {
       let Some((key_org, key_engine, key_role, _)) = parse_acl_key(&key) else {
         return Err(Error::CorruptKey);
       };
@@ -169,7 +169,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       org_role_member_prefix(org_id, engine, role_id),
       org_role_member_rev_prefix(org_id, engine, role_id),
     ] {
-      let pair_li = self.scan_prefix(prefix, ts, budget).await?;
+      let pair_li = self.scan_all(prefix, ts, budget).await?;
       for (key, _) in pair_li {
         // Both directions must go: deleting only the scanned side would leave
         // the paired index row pointing at a role that no longer exists.
@@ -235,15 +235,6 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// edges never reach the decoder.
   pub async fn list_role_li(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<Vec<OrgRole>> {
     let read_ts = self.backend.tso().await?;
-    let mut role_li = Vec::new();
-    for engine in EngineKind::ALL {
-      let pair_li = self
-        .scan_prefix(org_role_main_prefix(org_id, engine), read_ts, budget)
-        .await?;
-      for (_, raw) in pair_li {
-        role_li.push(OrgRole::decode(&raw)?);
-      }
-    }
-    Ok(role_li)
+    self.list_roles_at(org_id, read_ts, budget).await
   }
 }

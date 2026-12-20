@@ -33,8 +33,8 @@ use crate::{
     table_lock_guard_key, table_lock_holder_key, table_lock_holder_prefix, table_scoped_name,
   },
   lease::{
-    AdvisoryLock, AdvisoryLockId, CancelSignal, GcLease, NodeLease, SubLease,
-    advisory_owner_node,
+    AdvisoryLock, AdvisoryLockId, CancelSignal, GcLease, LeaseOwnerKind, NodeLease, SubLease,
+    decode_node_owner,
   },
   model::{
     DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, OrgPolicy, SchemaDiff, SchemaVer,

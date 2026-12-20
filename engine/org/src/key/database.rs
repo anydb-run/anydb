@@ -26,21 +26,6 @@ pub(crate) fn db_request_org_prefix(org: OrgId) -> Vec<u8> {
   org_tag_prefix(DB_REQUEST_TAG, org)
 }
 
-/// Parses one ticket request key into `(org, source, namespace, ticket)`.
-pub(crate) fn parse_db_request_key(key: &[u8]) -> Option<(OrgId, u64, u64, u64)> {
-  if record_table_id_of(key)? != SYS_ORG
-    || *key.get(PREFIX_LEN)? != DB_REQUEST_TAG
-    || key.len() != PREFIX_LEN + 1 + ID_LEN * 4
-  {
-    return None;
-  }
-  let org = fixed_org_id(key, PREFIX_LEN + 1)?;
-  let source = read_u64(key, PREFIX_LEN + 1 + ID_LEN)?;
-  let namespace = read_u64(key, PREFIX_LEN + 1 + ID_LEN * 2)?;
-  let ticket = read_u64(key, PREFIX_LEN + 1 + ID_LEN * 3)?;
-  Some((org, source, namespace, ticket))
-}
-
 /// Durable engine handoff for an immutable reservation token.
 pub(crate) fn db_install_key(org: OrgId, token: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_ORG, 1 + ID_LEN * 2);

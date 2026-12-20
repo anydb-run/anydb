@@ -60,12 +60,6 @@ use crate::{
   usage::RpcUsage,
 };
 
-thread_local! {
-  /// One heartbeat hub per core, created on the first pessimistic lock.
-  static HEARTBEAT_HUB: RefCell<Option<Rc<super::txn::TxnHeartbeatHub<TiKvClient>>>> =
-    const { RefCell::new(None) };
-}
-
 /// Upper bound of regions resolved by one cold-cache warm walk.
 pub(super) const REGION_WARM_MAX: u32 = 1024;
 
@@ -183,6 +177,32 @@ impl TiKvClient {
       route_diag: None,
       resource_group: LocalHipStr::from(DEFAULT_RESOURCE_GROUP),
       copr_cache,
+    }
+  }
+
+  /// Builds a clean client view for background heartbeats with a fresh
+  /// uncancelled [`AbortToken`], matching `keyspace`, and no coprocessor cache.
+  pub(crate) fn from_transport_clean(
+    transport: TiKvTransport,
+    keyspace: KeyspaceCodec,
+    slot: Option<KeyspaceSlot>,
+  ) -> Self {
+    Self {
+      transport,
+      keyspace,
+      slot,
+      usage: Rc::new(Cell::new(RpcUsage::default())),
+      status_cache: Rc::new(RefCell::new(TxnStatusCache::new())),
+      abort: AbortSource::new().token(),
+      lock_cleanup_fail_cnt: Rc::new(Cell::new(0)),
+      retry_cfg: RetryCfg::default(),
+      fanout_cfg: FanoutCfg::new(
+        Self::WRITE_REGION_CONCURRENCY,
+        Self::WRITE_INFLIGHT_BYTE_LIMIT,
+      ),
+      route_diag: None,
+      resource_group: LocalHipStr::from(DEFAULT_RESOURCE_GROUP),
+      copr_cache: None,
     }
   }
 
@@ -699,11 +719,6 @@ impl KvClient for TiKvClient {
   }
 
   fn heartbeat_hub(&self) -> Option<Rc<super::txn::TxnHeartbeatHub<Self>>> {
-    Some(HEARTBEAT_HUB.with(|cell| {
-      let mut slot = cell.borrow_mut();
-      slot
-        .get_or_insert_with(|| super::txn::TxnHeartbeatHub::spawn(self.clone()))
-        .clone()
-    }))
+    Some(self.transport.heartbeat_hub(&self.keyspace, self.slot))
   }
 }

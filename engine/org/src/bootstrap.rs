@@ -6,11 +6,9 @@
 //! storage failure or a startup deadline is retried; a fatal rejection fails
 //! immediately.
 
-use core::time::Duration;
-
 use anydb_base::{
-  AuthCredential, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
-  Tso,
+  AuthCredential, EngineKind, ExpBackoff, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget,
+  TimeoutCeiling, Tso,
 };
 use anydb_kv::KvClient;
 use hio::time::sleep;
@@ -36,8 +34,12 @@ const BOOTSTRAP_RETRY_CAP_MS: u64 = 200;
 const DEFAULT_ROLE_ID: RoleId = RoleId::new(1);
 /// Identifier probes tried before the default role is declared unplaceable.
 const DEFAULT_ROLE_ID_PROBE_CNT: u64 = 256;
-/// Odd golden-ratio step of the deterministic bootstrap jitter sequence.
-const BOOTSTRAP_JITTER_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+/// Fully jittered exponential backoff policy for concurrent startup races.
+const BOOTSTRAP_BACKOFF: ExpBackoff = ExpBackoff::new(
+  BOOTSTRAP_RETRY_BASE_MS * 1_000,
+  BOOTSTRAP_RETRY_CAP_MS * 1_000,
+  5,
+);
 
 /// Deployment parameters for seeding one engine's default org, allocation,
 /// and initial login role.
@@ -209,17 +211,10 @@ fn retryable(err: &Error) -> bool {
   err.is_retryable() || matches!(err, Error::RoleExists { .. } | Error::Timeout(_))
 }
 
-/// Sleeps one bounded, fully jittered delay before the next attempt.
-///
-/// The jitter is a deterministic PRNG step over the attempt number, so a
-/// failed entropy source can never collapse the delay to its bare lower bound.
+/// Sleeps one bounded, randomly jittered delay before the next attempt to
+/// spread concurrent cores and nodes instead of waking in lockstep.
 async fn backoff(attempt: u32) {
-  let ceiling = BOOTSTRAP_RETRY_BASE_MS
-    .checked_shl(attempt.min(5))
-    .unwrap_or(BOOTSTRAP_RETRY_CAP_MS)
-    .min(BOOTSTRAP_RETRY_CAP_MS);
-  let jitter = BOOTSTRAP_JITTER_STEP.wrapping_mul(u64::from(attempt).wrapping_add(1));
-  sleep(Duration::from_millis(1 + jitter % ceiling)).await;
+  sleep(BOOTSTRAP_BACKOFF.delay(attempt)).await;
 }
 
 /// Idempotently seeds the default org, allocation, and login role in `<prefix>_sys`.

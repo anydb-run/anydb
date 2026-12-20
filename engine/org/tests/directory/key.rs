@@ -327,3 +327,53 @@ fn malformed_connection_quota_key_is_rejected() {
   bad_node.extend_from_slice(&0_u64.to_be_bytes());
   assert_eq!(parse_conn_lease_key(&bad_node), None);
 }
+
+#[test]
+fn sys_org_role_uses_fixed_tag_offset_and_rejects_trailing_bytes() {
+  use anydb_org::{
+    org_role_main_prefix, org_role_member_key, org_role_member_rev_key, parse_role_key,
+  };
+  use anydb_tuple::{ID_LEN, PREFIX_LEN};
+
+  let org_id = OrgId::new(7);
+  let role_id = RoleId::new(11);
+  let member_id = RoleId::new(12);
+  let tag_offset = PREFIX_LEN + ID_LEN;
+
+  let role_main = org_role_key(org_id, EngineKind::Pg, role_id);
+  let role_name = org_role_name_key(org_id, EngineKind::Pg, "app");
+  let role_prefix = org_role_main_prefix(org_id, EngineKind::Pg);
+  let fwd_member = org_role_member_key(org_id, EngineKind::Pg, role_id, member_id);
+  let rev_member = org_role_member_rev_key(org_id, EngineKind::Pg, member_id, role_id);
+
+  assert_eq!(role_main[tag_offset], b'r');
+  assert_eq!(role_name[tag_offset], b'n');
+  assert_eq!(role_prefix[tag_offset], b'r');
+  assert_eq!(fwd_member[tag_offset], b'm');
+  assert_eq!(rev_member[tag_offset], b'x');
+  assert!(role_main.starts_with(&role_prefix));
+  assert_eq!(role_main[tag_offset + 1], EngineKind::Pg as u8);
+  assert_eq!(role_name[tag_offset + 1], EngineKind::Pg as u8);
+  assert_eq!(fwd_member[tag_offset + 1], EngineKind::Pg as u8);
+  assert_eq!(rev_member[tag_offset + 1], EngineKind::Pg as u8);
+
+  assert_eq!(
+    parse_role_key(&role_main),
+    Some((org_id, EngineKind::Pg, role_id))
+  );
+  let mut dirty_role = role_main;
+  dirty_role.push(0);
+  assert_eq!(parse_role_key(&dirty_role), None);
+
+  let mut dirty_destroy = org_destroy_key(org_id);
+  dirty_destroy.push(0);
+  assert_eq!(parse_org_destroy_key(&dirty_destroy), None);
+
+  let mut dirty_db = db_resource_key(org_id, DatabaseId::new(5));
+  dirty_db.push(0);
+  assert_eq!(parse_db_resource_key(&dirty_db), None);
+
+  let mut dirty_retire = db_retire_key(org_id, EngineKind::Pg, DatabaseId::new(5), 9);
+  dirty_retire.push(0);
+  assert_eq!(parse_db_retire_key(&dirty_retire), None);
+}

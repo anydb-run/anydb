@@ -222,12 +222,13 @@ fn expired_node_lease_slice_is_reclaimed() -> TestResult {
       org_id,
       engine: EngineKind::Pg,
     };
-    let dead_node = NodeId::new(2).ok_or("non-zero")?;
+    let dead_host = 2_u32;
+    let dead_node = anydb_org::worker_node_id(dead_host, 0).ok_or("non-zero")?;
     catalog
       .put_raw(
-        &anydb_catalog::node_lease_key(dead_node.get()),
+        &anydb_catalog::node_lease_key(u64::from(dead_host)),
         &anydb_catalog::NodeLease {
-          node_id: dead_node,
+          node_id: NodeId::new(u64::from(dead_host)).ok_or("non-zero")?,
           owner_id: LeaseOwnerId::new([2; 16]),
           expire_ts_ms: 0,
           applied_control_ts: 0,

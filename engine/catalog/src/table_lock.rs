@@ -1,19 +1,24 @@
 //! Durable table-lock holder value codec.
 
-use anydb_base::LeaseOwnerId;
+use anydb_base::{LeaseOwnerId, NodeId};
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  lease::{LeaseOwnerKind, decode_node_owner},
+};
 
 /// Fixed encoded width of one table-lock holder row.
-pub const TABLE_LOCK_HOLDER_LEN: usize = 26;
+pub const TABLE_LOCK_HOLDER_LEN: usize = 27;
 /// Codec version written into one holder row.
-const TABLE_LOCK_HOLDER_VER: u8 = 2;
+const TABLE_LOCK_HOLDER_VER: u8 = 3;
 
 /// One durable table-lock holder row value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableLockHolder {
   /// Owner core of the holding session, used to reclaim a dead node.
   pub owner_id: LeaseOwnerId,
+  /// Explicit tag describing whether `owner_id` embeds a node identifier.
+  pub owner_kind: LeaseOwnerKind,
   /// Lock mode rank from weakest (`0`) to strongest (`7`).
   pub mode: u8,
   /// Acquisition generation; every new acquisition picks a fresh value.
@@ -21,6 +26,18 @@ pub struct TableLockHolder {
 }
 
 impl TableLockHolder {
+  /// Complete node identifier recorded in this holder's owner bytes.
+  ///
+  /// Returns `None` when `owner_kind` is [`LeaseOwnerKind::Opaque`], even if
+  /// the trailing bytes of `owner_id` happen to be zero.
+  #[inline]
+  pub fn node_id(&self) -> Option<NodeId> {
+    match self.owner_kind {
+      LeaseOwnerKind::Opaque => None,
+      LeaseOwnerKind::Node => decode_node_owner(self.owner_id),
+    }
+  }
+
   /// Encodes the fixed-width holder row.
   #[must_use]
   pub fn encode(&self) -> [u8; TABLE_LOCK_HOLDER_LEN] {
@@ -28,7 +45,8 @@ impl TableLockHolder {
     out[..16].copy_from_slice(&self.owner_id.get());
     out[16] = self.mode;
     out[17] = TABLE_LOCK_HOLDER_VER;
-    out[18..26].copy_from_slice(&self.epoch.to_be_bytes());
+    out[18] = self.owner_kind.as_u8();
+    out[19..27].copy_from_slice(&self.epoch.to_be_bytes());
     out
   }
 
@@ -41,8 +59,9 @@ impl TableLockHolder {
     owner.copy_from_slice(&raw[..16]);
     Ok(Self {
       owner_id: LeaseOwnerId::new(owner),
+      owner_kind: LeaseOwnerKind::from_repr(raw[18]).ok_or(Error::CorruptValue)?,
       mode: raw[16],
-      epoch: u64::from_be_bytes(raw[18..26].try_into().map_err(|_| Error::CorruptValue)?),
+      epoch: u64::from_be_bytes(raw[19..27].try_into().map_err(|_| Error::CorruptValue)?),
     })
   }
 }

@@ -427,6 +427,9 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
   let rls = read_bool(&mut r)?;
   let force_rls = read_bool(&mut r)?;
   let owner = RoleId::new(r.u64()?);
+  if !r.is_empty() {
+    return Err(Error::CorruptValue);
+  }
   let ext_li = TableExtList { ext_li };
   if let Some(enum_ext) = ext_li.enum_oid() {
     for (col_id, oid) in &enum_ext.entry_li {
@@ -638,7 +641,8 @@ fn decode_foreign_key(r: &mut wire::Reader<'_>) -> Result<ForeignKeyMeta> {
   })
 }
 
-fn encode_index(w: &mut wire::Writer, index: &IndexMeta) -> Result<()> {
+/// Encodes one index descriptor into the shared catalog wire format.
+pub fn encode_index(w: &mut wire::Writer, index: &IndexMeta) -> Result<()> {
   w.u64(index.index_id.get());
   w.text(index.name.as_str())?;
   w.u32(index.pg_oid);
@@ -665,7 +669,8 @@ fn encode_index(w: &mut wire::Writer, index: &IndexMeta) -> Result<()> {
   Ok(())
 }
 
-fn decode_index(r: &mut wire::Reader<'_>) -> Result<IndexMeta> {
+/// Decodes one index descriptor from the shared catalog wire format.
+pub fn decode_index(r: &mut wire::Reader<'_>) -> Result<IndexMeta> {
   let index_id = IndexId::new(r.u64()?);
   let name = r.text()?;
   let pg_oid = r.u32()?;

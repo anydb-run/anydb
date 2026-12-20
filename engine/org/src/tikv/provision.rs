@@ -5,16 +5,16 @@ use std::{future::Future, pin::Pin};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, RoleId, RoleScope, SHA256_LEN, TimeoutBudget,
-  TimeoutCeiling, UserId, cas_backoff_wait, ct_eq, sha256, tso_physical_ms,
+  TimeoutCeiling, UserId, ct_eq, sha256, tso_physical_ms,
 };
-use anydb_catalog::{FIRST_USER_OID, is_cas_conflict};
+use anydb_catalog::FIRST_USER_OID;
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::ID_LEN;
 use hipstr::LocalHipStr;
 use ihash::hash64;
 
-use super::{MAX_CAS_ROUND, TiKvOrgStore};
+use super::{TiKvOrgStore, retry_cas};
 use crate::{
   DbRequest, DbReservation, DbResource, EngineAllocation, Error, OrgMeta, OrgRole, Result,
   UserRecord,
@@ -79,10 +79,17 @@ impl DbInstall {
   }
 
   fn encode(&self, space: u32, fingerprint: &[u8; SHA256_LEN]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(5 + 3 * ID_LEN + SHA256_LEN);
+    let mut raw = Vec::with_capacity(5 + 6 * ID_LEN + SHA256_LEN);
     raw.push(u8::from(self.ready));
     raw.extend_from_slice(&space.to_be_bytes());
-    for id in [self.db_id.get(), self.user_id.get(), self.role_id.get()] {
+    for id in [
+      self.db_id.get(),
+      self.user_id.get(),
+      self.role_id.get(),
+      self.reservation.source,
+      self.reservation.binding,
+      self.reservation.ticket,
+    ] {
       raw.extend_from_slice(&id.to_be_bytes());
     }
     raw.extend_from_slice(fingerprint);
@@ -124,7 +131,7 @@ impl DbInstall {
     };
     let (stored_space, rest) = rest.split_at_checked(4).ok_or(Error::CorruptValue)?;
     let (ids, digest) = rest
-      .split_at_checked(3 * ID_LEN)
+      .split_at_checked(6 * ID_LEN)
       .ok_or(Error::CorruptValue)?;
     if digest.len() != SHA256_LEN {
       return Err(Error::CorruptValue);
@@ -139,12 +146,24 @@ impl DbInstall {
         }
       })
     };
+    let db_id = DatabaseId::new(next()?);
+    let user_id = UserId::new(next()?);
+    let role_id = RoleId::new(next()?);
+    let source = next()?;
+    let binding = next()?;
+    let ticket = next()?;
+    if source != reservation.source
+      || binding != reservation.binding
+      || ticket != reservation.ticket
+    {
+      return Err(Error::CorruptValue);
+    }
     Ok(StoredInstall {
       job: Self {
         reservation: reservation.clone(),
-        db_id: DatabaseId::new(next()?),
-        user_id: UserId::new(next()?),
-        role_id: RoleId::new(next()?),
+        db_id,
+        user_id,
+        role_id,
         ready: *ready == 1,
       },
       space: stored_space,
@@ -181,6 +200,9 @@ pub(crate) struct InstallLocator {
   pub db_id: DatabaseId,
   pub user_id: UserId,
   pub role_id: RoleId,
+  pub source: u64,
+  pub binding: u64,
+  pub ticket: u64,
   pub ready: bool,
 }
 
@@ -190,9 +212,12 @@ pub(crate) fn parse_install_locator(raw: &[u8]) -> Result<InstallLocator> {
     return Err(Error::CorruptValue);
   };
   let (_space, rest) = rest.split_at_checked(4).ok_or(Error::CorruptValue)?;
-  let (ids, _digest) = rest
-    .split_at_checked(3 * ID_LEN)
+  let (ids, digest) = rest
+    .split_at_checked(6 * ID_LEN)
     .ok_or(Error::CorruptValue)?;
+  if digest.len() != SHA256_LEN {
+    return Err(Error::CorruptValue);
+  }
   let mut ids = ids.as_chunks::<ID_LEN>().0.iter();
   let mut next = || {
     decode_u64_be(ids.next().ok_or(Error::CorruptValue)?).and_then(|id| {
@@ -206,10 +231,16 @@ pub(crate) fn parse_install_locator(raw: &[u8]) -> Result<InstallLocator> {
   let db_id = DatabaseId::new(next()?);
   let user_id = UserId::new(next()?);
   let role_id = RoleId::new(next()?);
+  let source = next()?;
+  let binding = next()?;
+  let ticket = next()?;
   Ok(InstallLocator {
     db_id,
     user_id,
     role_id,
+    source,
+    binding,
+    ticket,
     ready: *ready == 1,
   })
 }
@@ -310,11 +341,8 @@ impl<B: KvClient + 'static> TiKvOrgStore<B> {
       }
       .await;
       match result {
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        other => return other,
+        Ok(receipt) => return Ok(receipt),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }

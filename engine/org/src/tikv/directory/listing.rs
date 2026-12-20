@@ -24,7 +24,7 @@ use crate::{
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// Reads one batch of keys at the same snapshot timestamp.
-  pub(super) async fn get_many(
+  pub(in crate::tikv) async fn get_many(
     &self,
     key_li: &[Vec<u8>],
     ts: u64,
@@ -68,23 +68,60 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Option<DbResourceEntry>> {
+    Ok(
+      self
+        .get_db_resource_entry_li(org_id, from_ref(&db_id), budget)
+        .await?
+        .into_iter()
+        .next(),
+    )
+  }
+
+  /// Looks up one batch of database resource entries with derived visibility
+  /// state at a single snapshot timestamp.
+  pub async fn get_db_resource_entry_li(
+    &self,
+    org_id: OrgId,
+    db_id_li: &[DatabaseId],
+    budget: TimeoutBudget,
+  ) -> Result<Vec<DbResourceEntry>> {
     check_budget(&budget)?;
+    if db_id_li.is_empty() {
+      return Ok(Vec::new());
+    }
     let ts = self.backend.tso().await?;
     let Some(meta) = self.org_at(org_id, ts, budget).await? else {
-      return Ok(None);
+      return Ok(Vec::new());
     };
-    let Some(raw) = self
-      .get_one(&db_resource_key(org_id, db_id), ts, budget)
-      .await?
-    else {
-      return Ok(None);
-    };
-    let resource = DbResource::decode(&raw)?;
-    if resource.org_id != org_id || resource.db_id != db_id {
-      return Err(Error::CorruptValue);
+    let key_li: Vec<Vec<u8>> = db_id_li
+      .iter()
+      .map(|&db_id| db_resource_key(org_id, db_id))
+      .collect();
+    let raw_li = self.get_many(&key_li, ts, budget).await?;
+    let mut resource_li = Vec::with_capacity(db_id_li.len());
+    for (&db_id, raw) in db_id_li.iter().zip(raw_li) {
+      let Some(raw) = raw else {
+        continue;
+      };
+      let resource = DbResource::decode(&raw)?;
+      if resource.org_id != org_id || resource.db_id != db_id {
+        return Err(Error::CorruptValue);
+      }
+      resource_li.push(resource);
     }
-    let state = self.db_resource_state(&meta, &resource, ts, budget).await?;
-    Ok(Some(DbResourceEntry { resource, state }))
+    if resource_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let state_li = self
+      .db_resource_state_li(&meta, &resource_li, ts, budget)
+      .await?;
+    Ok(
+      resource_li
+        .into_iter()
+        .zip(state_li)
+        .map(|(resource, state)| DbResourceEntry { resource, state })
+        .collect(),
+    )
   }
 
   /// Resolves the dedicated default user of each resource in one snapshot.
@@ -268,19 +305,6 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       entry_li,
       next_after: None,
     })
-  }
-
-  async fn db_resource_state(
-    &self,
-    meta: &OrgMeta,
-    resource: &DbResource,
-    ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<DbResourceState> {
-    let state_li = self
-      .db_resource_state_li(meta, from_ref(resource), ts, budget)
-      .await?;
-    state_li.into_iter().next().ok_or(Error::CorruptValue)
   }
 
   /// Derives the visibility state of a batch of resources at one snapshot.

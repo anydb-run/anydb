@@ -3,7 +3,9 @@
 use std::error;
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
-use anydb_catalog::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, NodeLease, SubLease};
+use anydb_catalog::{
+  AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, LeaseOwnerKind, NodeLease, SubLease,
+};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
@@ -51,6 +53,7 @@ fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
         2,
         AdvisoryLock {
           owner_id: owner,
+          owner_kind: LeaseOwnerKind::Opaque,
           expire_ts_ms: 0,
           kind: id.kind,
           lock_id: id.value,
@@ -108,6 +111,7 @@ fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
           2,
           AdvisoryLock {
             owner_id: owner,
+            owner_kind: LeaseOwnerKind::Opaque,
             expire_ts_ms: 0,
             kind: id.kind,
             lock_id: id.value,
@@ -212,6 +216,7 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
         2,
         AdvisoryLock {
           owner_id: owner,
+          owner_kind: LeaseOwnerKind::Opaque,
           expire_ts_ms: 0,
           kind: id.kind,
           lock_id: id.value,
@@ -228,6 +233,7 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
           2,
           AdvisoryLock {
             owner_id: owner,
+            owner_kind: LeaseOwnerKind::Opaque,
             expire_ts_ms: 0,
             kind: id.kind,
             lock_id: id.value,

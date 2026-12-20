@@ -19,24 +19,19 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// A missing entry means the node never registered a lease, so its quota rows
   /// are left alone; only an explicit expired lease proves the holder crashed.
   ///
-  /// Reconciliation only needs the leases of nodes that own slices in the
-  /// current scope, so each owner contributes at most two candidate keys (its
-  /// host and its raw identifier) and the keys are fetched in bounded batches.
+  /// Reconciliation only needs the host compute-node lease of each slice owner
+  /// in the current scope, fetched in bounded batches.
   pub(super) async fn node_expire_slot(
     &self,
     owner_li: &[NodeId],
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<HashMap<u64, u64>> {
-    let mut seen = HashSet::with_capacity(owner_li.len().saturating_mul(2));
+    let mut seen = HashSet::with_capacity(owner_li.len());
     for node_id in owner_li {
       let host = host_node_id(*node_id);
       if host != 0 {
         seen.insert(host);
-      }
-      let raw = node_id.get();
-      if raw != host {
-        seen.insert(raw);
       }
     }
     let mut probe_li: Vec<u64> = seen.into_iter().collect();

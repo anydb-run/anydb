@@ -282,6 +282,24 @@ impl HeldLock {
     self.excl.is_some_and(|(owner, _)| owner == session) || self.shared.contains_key(&session)
   }
 
+  /// Whether `session` holds at least one acquisition in the selected class.
+  #[inline]
+  pub(super) fn holds_class(&self, session: u64, xact: bool, both: bool) -> bool {
+    if both {
+      return self.holds(session);
+    }
+    if let Some((owner, count)) = self.excl
+      && owner == session
+      && count.count_of(xact) > 0
+    {
+      return true;
+    }
+    self
+      .shared
+      .get(&session)
+      .is_some_and(|count| count.count_of(xact) > 0)
+  }
+
   /// Acquisition count of one session in one sharing class.
   fn count_of(&self, session: u64, shared: bool) -> Option<SessionCount> {
     let count = if shared {

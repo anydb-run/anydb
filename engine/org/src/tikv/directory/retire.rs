@@ -2,20 +2,16 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, Tso, UserId, cas_backoff_wait,
-  next_key,
-};
-use anydb_catalog::is_cas_conflict;
+use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, Tso, UserId, next_key};
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
-use super::super::{MAX_CAS_ROUND, REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator};
+use super::super::{REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator, retry_cas};
 use crate::{
   DbReservation, DbRetireTask, Error, OrgRole, Result,
   error::check_budget,
   key::{
-    db_install_key, db_name_key, db_org_index_key, db_request_org_prefix, db_resource_key,
+    db_install_key, db_name_key, db_org_index_key, db_request_key, db_resource_key,
     db_retire_all_prefix, db_retire_key, decode_u64_be, grant_db_prefix, grant_key, grant_rev_key,
     grant_user_prefix, org_key, org_rbac_fence_key, org_role_key, parse_db_retire_key,
     parse_grant_key, parse_grant_rev_key, user_key, user_name_key, user_org_index_key,
@@ -243,14 +239,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         .push(MutationEntry::put(&task_key, &task.encode()?).with_assertion(Assertion::NotExist));
       match self.mutate(ts, mutation_li, &org_key(org_id), budget).await {
         Ok(_) => return Ok(engine),
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          return Err(Error::Conflict { attempt });
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }
@@ -360,14 +349,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         vec![MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist)];
       match self.mutate(ts, mutation_li, &task_key, budget).await {
         Ok(_) => return Ok(()),
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          return Err(Error::Conflict { attempt });
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }
@@ -577,39 +559,36 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
           }
           DIR_STAGE_TICKET => {
             // Keep one tombstone per ticket row so replaying an old ticket is
-            // explicitly rejected instead of matching a later resource.
-            let prefix = db_request_org_prefix(org_id);
-            let pair_li = self.scan_retire_page(&prefix, &cursor, ts, budget).await?;
-            if pair_li.is_empty() {
+            // explicitly rejected instead of matching a later resource. The
+            // install handoff records `(source, binding, ticket)` directly so
+            // tombstoning is a single O(1) point write instead of scanning every
+            // historical ticket tombstone in the org.
+            let install_key = db_install_key(org_id, generation);
+            let mut mutation_li = Vec::with_capacity(2);
+            if let Some(install_raw) = self.get_one(&install_key, ts, budget).await? {
+              let locator = parse_install_locator(&install_raw)?;
+              if locator.db_id != db_id {
+                return Err(Error::CorruptValue);
+              }
+              let req_key =
+                db_request_key(org_id, locator.source, resource.namespace, locator.ticket);
+              if let Some(req_raw) = self.get_one(&req_key, ts, budget).await?
+                && req_raw.as_slice() != [0]
+              {
+                let row = DbReservation::decode(org_id, &req_raw)?;
+                if row.token == generation && row.engine == engine {
+                  mutation_li
+                    .push(MutationEntry::put(&req_key, &[0]).with_assertion(Assertion::Exist));
+                }
+              }
+            }
+            if mutation_li.is_empty() {
               stage = DIR_STAGE_FINAL;
               cursor.clear();
               continue;
             }
-            let full = pair_li.len() == RETIRE_BATCH_ROWS as usize;
-            let next_cursor = if full {
-              next_key(&pair_li.last().ok_or(Error::CorruptKey)?.0)
-            } else {
-              Vec::new()
-            };
-            let next_stage = if full {
-              DIR_STAGE_TICKET
-            } else {
-              DIR_STAGE_FINAL
-            };
-            let mut mutation_li = Vec::with_capacity(pair_li.len() + 1);
-            for (key, raw) in &pair_li {
-              if raw.as_slice() == [0] {
-                continue;
-              }
-              if let Ok(row) = DbReservation::decode(org_id, raw)
-                && row.token == generation
-                && row.engine == engine
-              {
-                mutation_li.push(MutationEntry::put(key, &[0]).with_assertion(Assertion::Exist));
-              }
-            }
             let mut next = current.clone();
-            next.cursor = encode_dir_cursor(next_stage, next_cursor);
+            next.cursor = encode_dir_cursor(DIR_STAGE_FINAL, Vec::new());
             mutation_li.push(
               MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist),
             );
@@ -685,14 +664,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         Ok(_) => {
           attempt = 1;
         }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          return Err(Error::Conflict { attempt });
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }

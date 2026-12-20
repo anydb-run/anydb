@@ -21,7 +21,7 @@ pub const NODE_LEASE_LEN: usize = 48;
 /// Encoded width of one online DDL lease row.
 pub const DDL_LEASE_LEN: usize = 40;
 /// Encoded width of one advisory lock lease row.
-pub const ADVISORY_LOCK_LEN: usize = 33;
+pub const ADVISORY_LOCK_LEN: usize = 34;
 /// Encoded width of one subscription lease row.
 pub const SUB_LEASE_LEN: usize = 32;
 /// Longest wire secret accepted by one cancel signal.
@@ -76,6 +76,7 @@ struct AdvisoryLockWire {
   expire_ts_ms: U64,
   lock_id: U64,
   kind: u8,
+  owner_kind: u8,
 }
 
 const _: () = assert!(size_of::<AdvisoryLockWire>() == ADVISORY_LOCK_LEN);
@@ -322,14 +323,39 @@ impl AdvisoryLockId {
   }
 }
 
+/// Explicit owner-encoding discriminant persisted in lease and table-lock rows.
+///
+/// Distinguishes a structured `(node_id, core_id)` owner from an opaque random
+/// [`LeaseOwnerId`] nonce without inspecting trailing bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, strum::FromRepr)]
+#[repr(u8)]
+pub enum LeaseOwnerKind {
+  /// Opaque 16-byte process nonce with no embedded node identifier.
+  #[default]
+  Opaque = 0,
+  /// Structured `(node_id_lo, core_id, node_id_hi, 0)` owner encoded by [`advisory_owner_raw`].
+  Node = 1,
+}
+
+impl LeaseOwnerKind {
+  /// Raw discriminant stored in the lease or table-lock value.
+  #[inline]
+  pub const fn as_u8(self) -> u8 {
+    self as u8
+  }
+}
+
 /// Advisory lock lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AdvisoryLock {
   /// Process-unique lease owner.
   ///
-  /// An owner written by [`advisory_owner_raw`] saves the complete node id in
-  /// these bytes; [`AdvisoryLock::node_id`] verifies it without truncation.
+  /// When `owner_kind` is [`LeaseOwnerKind::Node`], [`advisory_owner_raw`]
+  /// stores the complete 64-bit node id in these bytes and
+  /// [`AdvisoryLock::node_id`] decodes it without truncation.
   pub owner_id: LeaseOwnerId,
+  /// Explicit tag describing whether `owner_id` embeds a node identifier.
+  pub owner_kind: LeaseOwnerKind,
   /// PD TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
   /// Key space of `lock_id`.
@@ -343,7 +369,8 @@ pub struct AdvisoryLock {
 /// The 16-byte owner carries the complete 64-bit node id, so a node above
 /// `u32::MAX` is never mistaken for a different one: bytes `0..4` hold the low
 /// 32 bits, bytes `4..8` the worker core, bytes `8..12` the high 32 bits, and
-/// the final four bytes stay zero as the advisory-owner marker.
+/// bytes `12..16` stay zero. Callers must pair this value with the explicit
+/// [`LeaseOwnerKind::Node`] tag instead of relying on trailing zero bytes.
 #[must_use]
 pub fn advisory_owner_raw(node_id: NodeId, core_id: u32) -> LeaseOwnerId {
   let node_wire = node_id.get().to_be_bytes();
@@ -354,15 +381,10 @@ pub fn advisory_owner_raw(node_id: NodeId, core_id: u32) -> LeaseOwnerId {
   LeaseOwnerId::new(raw)
 }
 
-/// Decodes the node id of one advisory owner, or `None` for a foreign nonce.
-///
-/// A non-zero marker, such as a random process nonce that never went through
-/// [`advisory_owner_raw`], is not an advisory owner of this catalog.
-pub(crate) fn advisory_owner_node(owner_id: LeaseOwnerId) -> Option<NodeId> {
+/// Decodes the node id stored by [`advisory_owner_raw`] after verifying an
+/// explicit [`LeaseOwnerKind::Node`] tag.
+pub(crate) fn decode_node_owner(owner_id: LeaseOwnerId) -> Option<NodeId> {
   let raw = owner_id.as_bytes();
-  if raw[12..] != [0_u8; 4] {
-    return None;
-  }
   let mut node = [0_u8; 8];
   node[..4].copy_from_slice(&raw[8..12]);
   node[4..].copy_from_slice(&raw[..4]);
@@ -378,11 +400,14 @@ impl AdvisoryLock {
 
   /// Complete node identifier recorded in this lease's owner bytes.
   ///
-  /// Returns `None` when the owner is a foreign nonce rather than an advisory
-  /// owner written by [`advisory_owner_raw`].
+  /// Returns `None` when `owner_kind` is [`LeaseOwnerKind::Opaque`], even if
+  /// the trailing bytes of `owner_id` happen to be zero.
   #[inline]
   pub fn node_id(&self) -> Option<NodeId> {
-    advisory_owner_node(self.owner_id)
+    match self.owner_kind {
+      LeaseOwnerKind::Opaque => None,
+      LeaseOwnerKind::Node => decode_node_owner(self.owner_id),
+    }
   }
 
   /// Encodes the fixed-width lease value.
@@ -392,6 +417,7 @@ impl AdvisoryLock {
       expire_ts_ms: U64::new(self.expire_ts_ms),
       lock_id: U64::new(self.lock_id),
       kind: self.kind.as_u8(),
+      owner_kind: self.owner_kind.as_u8(),
     })
   }
 
@@ -400,6 +426,7 @@ impl AdvisoryLock {
     let wire = AdvisoryLockWire::ref_from_bytes(raw).map_err(|_| Error::CorruptValue)?;
     Ok(Self {
       owner_id: LeaseOwnerId::new(wire.owner_id),
+      owner_kind: LeaseOwnerKind::from_repr(wire.owner_kind).ok_or(Error::CorruptValue)?,
       expire_ts_ms: wire.expire_ts_ms.get(),
       kind: AdvisoryKind::from_repr(wire.kind).ok_or(Error::CorruptValue)?,
       lock_id: wire.lock_id.get(),

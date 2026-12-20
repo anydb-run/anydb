@@ -7,6 +7,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, CatalogInvalidation,
+  LeaseOwnerKind,
   DatabaseMeta, Error, LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator,
   advisory_owner_raw, node_lease_key, schema_ver_key, view_key,
 };
@@ -302,6 +303,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
           db_id,
           AdvisoryLock {
             owner_id: holder_owner,
+            owner_kind: LeaseOwnerKind::Opaque,
             expire_ts_ms: 0,
             kind: id.kind,
             lock_id: id.value,
@@ -376,6 +378,7 @@ fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
         db_id,
         AdvisoryLock {
           owner_id: dead_owner,
+          owner_kind: LeaseOwnerKind::Node,
           expire_ts_ms: 0,
           kind: id.kind,
           lock_id: id.value,
@@ -657,6 +660,7 @@ fn advisory_conflict_reclaims_live_lock_whose_node_heartbeat_is_dead() -> TestRe
           db_id,
           AdvisoryLock {
             owner_id: dead_owner,
+            owner_kind: LeaseOwnerKind::Node,
             expire_ts_ms: 0,
             kind: id.kind,
             lock_id: id.value,

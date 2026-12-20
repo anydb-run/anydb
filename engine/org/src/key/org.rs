@@ -125,7 +125,7 @@ pub fn engine_alloc_prefix(org_id: OrgId) -> Vec<u8> {
 
 /// Parses the engine allocation identity of one allocation row.
 pub(crate) fn parse_alloc_key(key: &[u8]) -> Option<(OrgId, EngineKind)> {
-  if record_table_id_of(key)? != SYS_ORG_ALLOC {
+  if record_table_id_of(key)? != SYS_ORG_ALLOC || key.len() != PREFIX_LEN + ID_LEN + 1 {
     return None;
   }
   let org_id = fixed_org_id(key, PREFIX_LEN)?;

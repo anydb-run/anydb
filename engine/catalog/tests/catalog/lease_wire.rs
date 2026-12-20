@@ -2,8 +2,8 @@
 
 use anydb_base::{LeaseOwnerId, NodeId};
 use anydb_catalog::{
-  AdvisoryKind, AdvisoryLock, CancelAuth, CancelReason, CancelSignal, DdlLease, GcLease, NodeLease,
-  ObjHeader, SchemaVer, SubLease,
+  AdvisoryKind, AdvisoryLock, CancelAuth, CancelReason, CancelSignal, DdlLease, GcLease,
+  LeaseOwnerKind, NodeLease, ObjHeader, SchemaVer, SubLease,
 };
 
 const OWNER: LeaseOwnerId = LeaseOwnerId::new([7; 16]);
@@ -70,6 +70,7 @@ fn ddl_lease_matches_the_big_endian_row_layout() {
 fn advisory_lock_matches_the_big_endian_row_layout() {
   let lease = AdvisoryLock {
     owner_id: OWNER,
+    owner_kind: LeaseOwnerKind::Node,
     expire_ts_ms: 0x77,
     kind: AdvisoryKind::Pair,
     lock_id: 0x88,
@@ -78,7 +79,7 @@ fn advisory_lock_matches_the_big_endian_row_layout() {
     OWNER.as_bytes(),
     &0x77_u64.to_be_bytes(),
     &0x88_u64.to_be_bytes(),
-    &[AdvisoryKind::Pair.as_u8()],
+    &[AdvisoryKind::Pair.as_u8(), LeaseOwnerKind::Node.as_u8()],
   ]);
   assert_eq!(lease.encode().as_slice(), want.as_slice());
   assert_eq!(AdvisoryLock::decode(&want).expect("advisory lock"), lease);

@@ -3,12 +3,18 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, SqlType, TableId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SqlType, TableId, TierPolicy};
+use anydb_expr::ExprNode;
 use anydb_plan::{
-  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql, normalize_sql_key,
-  plan_cache::plan_ir_heap_bytes, shared_plan_cache,
+  ParamInfo, PlanCache, PlanId, PlanIr, PlanKey, PlanNode, PlanScope, ScanNode, Slot,
+  normalize_sql, normalize_sql_key,
+  opt::{SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  plan_cache::plan_ir_heap_bytes,
+  shared_plan_cache,
 };
-use anydb_sql_dialect::MariaDbSqlMode;
+use anydb_sql_dialect::{MariaDbSqlMode, PgDialect};
+
+use crate::support::expr;
 
 fn key() -> PlanKey {
   PlanKey::new(
@@ -361,14 +367,107 @@ fn auto_parameterization_skips_order_and_group_positions() {
 }
 
 #[test]
-fn shared_key_hides_comparison_numbers_but_keeps_limit_and_arithmetic_literals() {
-  let normalized = normalize_sql_key("select sum(w + 1), sum(w + 2) from t where id = 7 limit 10");
+fn shared_key_parameterizes_numeric_value_contexts_and_protects_positions() {
+  let normalized = normalize_sql_key(
+    "select sum(w + 1), sum(w + 2), (1 - l_discount) * (1 + l_tax) from t where id = 7 and k in (-1, 10, 20) group by 1 order by 2 limit 10 offset 5",
+  );
   assert_eq!(
     normalized.text,
-    "select sum(w + 1), sum(w + 2) from t where id = $1 limit 10"
+    "select sum(w + 1), sum(w + 2), (1 - l_discount) * (1 + l_tax) from t where id = $1 and k in (-$2, $3, $4) group by 1 order by 2 limit 10 offset 5"
   );
-  assert_eq!(normalized.param_type_li, vec![SqlType::Int8]);
-  assert_eq!(normalized.param_text_li, vec!["7"]);
+  assert_eq!(normalized.param_type_li, vec![SqlType::Int8; 4]);
+  assert_eq!(normalized.param_text_li, vec!["7", "1", "10", "20"]);
+
+  let proj_const = normalize_sql_key("select 1, url from hits group by 1, url");
+  assert_eq!(proj_const.text, "select 1, url from hits group by 1, url");
+  assert!(proj_const.param_text_li.is_empty());
+
+  let cast_lit = normalize_sql_key("select 1::smallint from t where id = 1 -- comment");
+  assert_eq!(
+    cast_lit.text,
+    "select 1::smallint from t where id = $1 -- comment"
+  );
+  assert_eq!(cast_lit.param_text_li, vec!["1"]);
+
+  let upd = normalize_sql_key("update t set score = 25 where id = 2");
+  assert_eq!(upd.text, "update t set score = $1 where id = $2");
+  assert_eq!(upd.param_text_li, vec!["25", "2"]);
+
+  let with_type_mod = normalize_sql_key(
+    "select cast(a as varchar(64)), b::numeric(10, 2) from t where x between 1 and 9 order by 1 desc, 2 asc limit 3",
+  );
+  assert_eq!(
+    with_type_mod.text,
+    "select cast(a as varchar(64)), b::numeric(10, 2) from t where x between $1 and $2 order by 1 desc, 2 asc limit 3"
+  );
+  assert_eq!(with_type_mod.param_type_li, vec![SqlType::Int8; 2]);
+  assert_eq!(with_type_mod.param_text_li, vec!["1", "9"]);
+
+  let mixed = normalize_sql_key("select name from t where id = 42 and name = 'alice' limit 5");
+  assert_eq!(
+    mixed.text,
+    "select name from t where id = $1 and name = $2 limit 5"
+  );
+  assert_eq!(mixed.param_type_li, vec![SqlType::Int8, SqlType::Text]);
+  assert_eq!(mixed.param_text_li, vec!["42", "alice"]);
+
+  let mysql_limit = normalize_sql_key("select a from t where k = 7 limit 10, 20");
+  assert_eq!(mysql_limit.text, "select a from t where k = $1 limit 10, 20");
+  assert_eq!(mysql_limit.param_text_li, vec!["7"]);
+
+  let fetch = normalize_sql_key("select a from t where k = 7 fetch first 5 rows only");
+  assert_eq!(
+    fetch.text,
+    "select a from t where k = $1 fetch first 5 rows only"
+  );
+  assert_eq!(fetch.param_text_li, vec!["7"]);
+}
+
+#[test]
+fn splitter_pushes_down_parameterized_limit() {
+  let mut plan = PlanIr::new();
+  plan.param_li.push(ParamInfo {
+    id: 0,
+    name_id: None,
+    sql_type: SqlType::Int8,
+    nullable: false,
+  });
+  let slot_idx = plan.slot_li.len() as u32;
+  plan.slot_li.push(Slot::Param(0));
+  let limit_expr = expr(&mut plan, ExprNode::Param(slot_idx), SqlType::Int8).expect("limit expr");
+  let scan = plan
+    .push_node(PlanNode::Scan(Box::new(ScanNode {
+      table_id: TableId::new(1),
+      schema_sig: 1,
+      scope_id: None,
+      col_li: 0..1,
+      key_slot: Some(0),
+      sys_col_li: Vec::new(),
+      filter: None,
+      tier_policy: TierPolicy::HOT_ONLY,
+      order_li: Vec::new(),
+    })))
+    .expect("scan");
+  let limit = plan
+    .push_node(PlanNode::Limit {
+      input: scan,
+      limit: Some(limit_expr),
+      offset: None,
+      ties: None,
+    })
+    .expect("limit");
+  let plan = plan.with_root(limit);
+  let ctx = SplitterCtx {
+    param_value_li: vec![OwnedDatum::Int8(10)],
+    ..SplitterCtx::default()
+  };
+  let pushed = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx)
+    .split(plan.root())
+    .expect("split parameterized limit");
+  assert!(
+    pushed.has_exec(|exec| matches!(exec, TiKvExec::Limit { limit: 10, .. })),
+    "LIMIT $1 with bound parameter 10 must push down to TiKV"
+  );
 }
 
 #[test]

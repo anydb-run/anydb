@@ -17,7 +17,9 @@ mod meta;
 use core::str;
 
 use anydb_base::{KeyBound, KeyRange};
-use anydb_tuple::{ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, encode_i64, push_record_prefix};
+use anydb_tuple::{
+  ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, encode_i64, push_record_prefix, table_end,
+};
 pub use coord::*;
 pub use meta::*;
 
@@ -264,13 +266,13 @@ pub fn table_prefix_with(table_id: i64, tail_len: usize) -> Vec<u8> {
 /// Half-open range covering every row and index entry of one physical table.
 ///
 /// The upper bound advances to the next table id. The last `i64` table has no
-/// successor, so its range stays open instead of wrapping into user space.
+/// successor, so it stops at `Excluded(b"u")` instead of spilling into later
+/// key domains.
 pub fn table_range(table_id: i64) -> KeyRange {
-  let end = match table_id.checked_add(1) {
-    Some(next) => KeyBound::Excluded(table_boundary(next)),
-    None => KeyBound::Unbounded,
-  };
-  KeyRange::with_bound(KeyBound::Included(table_boundary(table_id)), end)
+  KeyRange::with_bound(
+    KeyBound::Included(table_boundary(table_id)),
+    KeyBound::Excluded(table_end(table_id)),
+  )
 }
 
 /// Appends one `u64` in big-endian order.

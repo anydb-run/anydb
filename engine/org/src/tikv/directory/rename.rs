@@ -1,12 +1,11 @@
 //! Atomic database rename transaction.
 
-use anydb_base::{TimeoutBudget, cas_backoff_wait};
-use anydb_catalog::is_cas_conflict;
+use anydb_base::TimeoutBudget;
 use anydb_kv::MutationEntry;
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use super::{
-  super::{MAX_CAS_ROUND, TiKvOrgStore, provision::parse_install_locator, reserve::valid_name},
+  super::{TiKvOrgStore, provision::parse_install_locator, reserve::valid_name, retry_cas},
   DbRename,
 };
 use crate::{
@@ -104,14 +103,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       ];
       match self.mutate(ts, mutation_li, &org_key(org_id), budget).await {
         Ok(_) => return Ok(updated),
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          return Err(Error::Conflict { attempt });
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }

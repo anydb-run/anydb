@@ -26,7 +26,8 @@ use state::{ClearClass, HeldKey, HeldLock};
 pub use state::{LockMode, LockReq, LockWake, MeshLockWake};
 
 use crate::{
-  AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, Result, lease::advisory_owner_raw,
+  AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, LeaseOwnerKind, Result,
+  lease::advisory_owner_raw,
 };
 
 /// Rows the cleanup sweep reads in one bounded page.
@@ -288,6 +289,16 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     Ok(true)
   }
 
+  /// Explicit owner tag matching whether this manager carries a node id.
+  #[inline]
+  const fn owner_kind(&self) -> LeaseOwnerKind {
+    if self.node_id.is_some() {
+      LeaseOwnerKind::Node
+    } else {
+      LeaseOwnerKind::Opaque
+    }
+  }
+
   /// Acquires the durable lease for one key, reclaiming a dead holder.
   async fn acquire_durable(
     &self,
@@ -296,6 +307,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   ) -> Result<Option<LeaseOwnerId>> {
     let template = AdvisoryLock {
       owner_id: self.owner_id,
+      owner_kind: self.owner_kind(),
       expire_ts_ms: 0,
       kind: req.id.kind,
       lock_id: req.id.value,
@@ -401,6 +413,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       ReleaseAction::Renew(owner) => {
         let template = AdvisoryLock {
           owner_id: owner,
+          owner_kind: self.owner_kind(),
           expire_ts_ms: 0,
           kind: key.2.kind,
           lock_id: key.2.value,
@@ -443,7 +456,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   ) -> Option<ReleaseAction> {
     let held = self.held.borrow();
     let entry = held.get(&key)?;
-    if !entry.holds(session) {
+    if !entry.holds_class(session, xact, both) {
       return None;
     }
     match entry.owner_id {
@@ -571,7 +584,9 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       let held = self.held.borrow();
       held
         .iter()
-        .filter(|((org, db, _), entry)| *org == org_id && *db == db_id && entry.holds(session))
+        .filter(|((org, db, _), entry)| {
+          *org == org_id && *db == db_id && entry.holds_class(session, xact, both)
+        })
         .map(|(key, _)| *key)
         .collect()
     };
@@ -633,6 +648,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       }
       let template = AdvisoryLock {
         owner_id: owner,
+        owner_kind: self.owner_kind(),
         expire_ts_ms: 0,
         kind: id.kind,
         lock_id: id.value,

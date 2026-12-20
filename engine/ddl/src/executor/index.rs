@@ -506,7 +506,7 @@ impl<B: KvClient> DdlExecutor<B> {
           scope_id.map(ScopeId::get),
           vec![range],
         );
-        task.stamp_keyspace(self.backend().keyspace());
+        task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
         let (mut ver, mut mutation_li) = self
           .schema_mutation_li(&current, start_ts, SchemaDiffKind::Alter, budget)
           .await?;

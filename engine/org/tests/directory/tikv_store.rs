@@ -528,12 +528,12 @@ fn lease_reconciliation_reads_only_slice_owner_leases() -> TestResult {
       .await?
       .expect("capacity");
     assert_eq!(slice.granted, 2);
-    // Two peer slices contribute their host and their raw identifier, so four
-    // point reads in one batch replace the former whole-cluster node scan.
+    // Two peer slices each resolve through their single host compute-node
+    // lease, so two point reads in one batch replace the former fallback pair.
     assert_eq!(
       client.node_lease_read_cnt(),
-      4,
-      "reservation must read only the two owners' leases"
+      2,
+      "reservation must read only the two owners' host leases"
     );
     assert_eq!(
       client.node_lease_batch_cnt(),

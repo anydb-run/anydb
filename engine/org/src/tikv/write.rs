@@ -10,15 +10,12 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso, cas_backoff_wait, next_key,
-};
-use anydb_catalog::is_cas_conflict;
+use anydb_base::{EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso, next_key};
 use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::ID_LEN;
 
-use super::{MAX_CAS_ROUND, TiKvOrgStore};
+use super::{TiKvOrgStore, retry_cas};
 use crate::{
   Error,
   destroy::{finish_org_destroy, has_org_destroy_hook, prepare_org_destroy},
@@ -52,11 +49,6 @@ const DESTROY_STAGE_REQUEST: u32 = 14;
 const DESTROY_PROGRESS_TAG: u8 = b'p';
 /// Format byte of the org-destroy cleanup progress payload.
 const DESTROY_PROGRESS_FORMAT: u8 = 1;
-
-/// Whether one store error is an optimistic conflict that can be retried.
-fn is_cas_conflict_err(error: &crate::Error) -> bool {
-  matches!(error, Error::Kv(err) if is_cas_conflict(err))
-}
 
 /// Key of the cleanup progress row of one org-destroy task.
 ///
@@ -204,7 +196,8 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let key = org_destroy_key(org_id);
-    for attempt in 0..MAX_CAS_ROUND {
+    let mut attempt = 1;
+    loop {
       let ts = self.backend.tso().await?;
       let Some(raw) = self.get_one(&key, ts, budget).await? else {
         return Ok(());
@@ -221,15 +214,9 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
         vec![MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::Exist)];
       match self.mutate(ts, mutation_li, &key, budget).await {
         Ok(_) => return Ok(()),
-        Err(err) if is_cas_conflict_err(&err) && attempt + 1 < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
-    Err(Error::Conflict {
-      attempt: MAX_CAS_ROUND,
-    })
   }
 
   /// Reads one durable org-destroy task.
@@ -275,7 +262,8 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
   async fn begin_org_destroy_intent(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<()> {
     let task_key = org_destroy_key(org_id);
     let main_key = org_key(org_id);
-    for attempt in 0..MAX_CAS_ROUND {
+    let mut attempt = 1;
+    loop {
       let ts = self.backend.tso().await?;
       let task_raw = self.get_one(&task_key, ts, budget).await?;
       let main_raw = self.get_one(&main_key, ts, budget).await?;
@@ -302,10 +290,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
             vec![MutationEntry::put(&main_key, &row.encode()?).with_assertion(Assertion::Exist)];
           match self.mutate(ts, mutation_li, &main_key, budget).await {
             Ok(_) => return Ok(()),
-            Err(err) if is_cas_conflict_err(&err) && attempt + 1 < MAX_CAS_ROUND => {
-              cas_backoff_wait(attempt, budget).await?;
-            }
-            Err(err) => return Err(err),
+            Err(err) => retry_cas(&mut attempt, err, budget).await?,
           }
         } else {
           return Ok(());
@@ -342,15 +327,9 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       ];
       match self.mutate(ts, mutation_li, &main_key, budget).await {
         Ok(_) => return Ok(()),
-        Err(err) if is_cas_conflict_err(&err) && attempt + 1 < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
-    Err(Error::Conflict {
-      attempt: MAX_CAS_ROUND,
-    })
   }
 
   /// Drives one durable org-destroy task to the next recoverable boundary.
@@ -552,7 +531,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let progress_key = org_destroy_progress_key(org_id);
-    let mut attempt = 0_u32;
+    let mut attempt = 1;
     'round: loop {
       check_budget(&budget)?;
       let ts = self.backend.tso().await?;
@@ -623,20 +602,13 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
         }
         match self.mutate(ts, mutation_li, &progress_key, budget).await {
           Ok(_) => {
-            attempt = 0;
+            attempt = 1;
             continue 'round;
           }
-          Err(err) if is_cas_conflict_err(&err) && attempt + 1 < MAX_CAS_ROUND => {
-            cas_backoff_wait(attempt, budget).await?;
-            attempt = attempt.saturating_add(1);
+          Err(err) => {
+            retry_cas(&mut attempt, err, budget).await?;
             continue 'round;
           }
-          Err(err) if is_cas_conflict_err(&err) => {
-            return Err(Error::Conflict {
-              attempt: MAX_CAS_ROUND,
-            });
-          }
-          Err(err) => return Err(err),
         }
       }
       return Ok(());
@@ -781,14 +753,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       ];
       match self.mutate(start_ts, mutation_li, &key, budget).await {
         Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          return Err(Error::Conflict { attempt });
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }

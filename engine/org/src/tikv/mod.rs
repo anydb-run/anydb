@@ -20,10 +20,10 @@ mod write;
 use std::time::Instant;
 
 use anydb_base::{
-  EngineKind, LeaseOwnerId, NodeId, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso, next_key,
-  tso_physical_ms,
+  EngineKind, LeaseOwnerId, NodeId, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso,
+  cas_backoff_wait, next_key, tso_physical_ms,
 };
-use anydb_catalog::commit_mutation_li_at;
+use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 pub use directory::{DB_RESOURCE_PAGE_MAX, DbRename};
 use ihash::HashMap;
@@ -35,13 +35,14 @@ use crate::{
   error::{Error, Result, check_budget},
   key::{
     ConnLeaseScope, acl_key, acl_prefix, decode_u64_be, engine_alloc_key, engine_alloc_prefix,
-    grant_key, grant_org_prefix, grant_rev_org_prefix, grant_user_prefix, org_key, org_name_key,
-    org_role_key, org_role_name_key, org_role_prefix, parse_grant_rev_key,
-    platform_binding_key, platform_binding_prefix, user_key, user_name_key, user_name_org_prefix,
-    user_org_prefix,
+    grant_org_prefix, grant_rev_org_prefix, grant_user_prefix, org_key, org_name_key,
+    org_role_key, org_role_name_key, org_role_prefix, parse_grant_rev_key, platform_binding_key,
+    platform_binding_prefix, user_key, user_name_org_prefix, user_org_prefix,
   },
   lookup::OrgLoader,
-  model::{ConnLeaseSlice, EngineAllocation, OrgMetaRow, OrgRole, OrgSnapshot, UserRecord},
+  model::{
+    ConnLeaseSlice, DbGrant, EngineAllocation, OrgMetaRow, OrgRole, OrgSnapshot, UserRecord,
+  },
 };
 
 /// Metrics label of every internal org-control-plane request.
@@ -183,6 +184,25 @@ pub struct TiKvOrgStore<B: KvClient + Clone + 'static> {
   backend: B,
 }
 
+/// Whether one control-plane error is an optimistic CAS conflict.
+#[inline]
+pub(super) fn is_conflict(err: &Error) -> bool {
+  matches!(err, Error::Kv(kv) if is_cas_conflict(kv))
+}
+
+/// Waits one bounded CAS backoff when `err` is retryable within `MAX_CAS_ROUND`.
+pub(super) async fn retry_cas(attempt: &mut u32, err: Error, budget: TimeoutBudget) -> Result<()> {
+  if is_conflict(&err) {
+    if *attempt < MAX_CAS_ROUND {
+      cas_backoff_wait(*attempt, budget).await?;
+      *attempt += 1;
+      return Ok(());
+    }
+    return Err(Error::Conflict { attempt: *attempt });
+  }
+  Err(err)
+}
+
 /// One decoded peer slice row: its durable key, node and slice payload.
 type PeerSlice = (Vec<u8>, NodeId, ConnLeaseSlice);
 
@@ -221,16 +241,6 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       })
       .await?;
     Ok(out)
-  }
-
-  /// Scans one prefix at `ts`.
-  async fn scan_prefix(
-    &self,
-    begin: Vec<u8>,
-    ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.scan_all(begin, ts, budget).await
   }
 
   /// Scans one prefix page by page and hands every page to `on_page`.
@@ -409,26 +419,32 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       return Err(Error::CorruptKey);
     }
     let mut row_li = vec![(main_key, main_raw), (name_key, name_raw)];
-    // The four child directories are independent prefixes, so one cold load
-    // scans them concurrently instead of paying four sequential round trips.
-    let (alloc_pair, role_pair) = hio::try_join(
-      self.scan_prefix(engine_alloc_prefix(org_id), read_ts, budget),
-      self.scan_prefix(org_role_prefix(org_id), read_ts, budget),
-    )
-    .await?;
-    let (acl_pair, binding_pair) = hio::try_join(
-      self.scan_prefix(acl_prefix(org_id), read_ts, budget),
-      self.scan_prefix(platform_binding_prefix(org_id), read_ts, budget),
-    )
-    .await?;
-    let (user_pair, user_name_pair) = hio::try_join(
-      self.scan_prefix(user_org_prefix(org_id), read_ts, budget),
-      self.scan_prefix(user_name_org_prefix(org_id), read_ts, budget),
-    )
-    .await?;
-    let (grant_pair, grant_rev_pair) = hio::try_join(
-      self.scan_prefix(grant_org_prefix(org_id), read_ts, budget),
-      self.scan_prefix(grant_rev_org_prefix(org_id), read_ts, budget),
+    // The eight child directories are independent prefixes, so one cold load
+    // scans all of them concurrently in a single round trip.
+    let (
+      ((alloc_pair, role_pair), (acl_pair, binding_pair)),
+      ((user_pair, user_name_pair), (grant_pair, grant_rev_pair)),
+    ) = hio::try_join(
+      hio::try_join(
+        hio::try_join(
+          self.scan_all(engine_alloc_prefix(org_id), read_ts, budget),
+          self.scan_all(org_role_prefix(org_id), read_ts, budget),
+        ),
+        hio::try_join(
+          self.scan_all(acl_prefix(org_id), read_ts, budget),
+          self.scan_all(platform_binding_prefix(org_id), read_ts, budget),
+        ),
+      ),
+      hio::try_join(
+        hio::try_join(
+          self.scan_all(user_org_prefix(org_id), read_ts, budget),
+          self.scan_all(user_name_org_prefix(org_id), read_ts, budget),
+        ),
+        hio::try_join(
+          self.scan_all(grant_org_prefix(org_id), read_ts, budget),
+          self.scan_all(grant_rev_org_prefix(org_id), read_ts, budget),
+        ),
+      ),
     )
     .await?;
     row_li.extend(alloc_pair);
@@ -467,7 +483,13 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     };
     let org_id = OrgId::new(decode_u64_be(&name_raw)?);
     let main_key = org_key(org_id);
-    let Some(main_raw) = self.get_one(&main_key, read_ts, budget).await? else {
+    let alloc_key = engine_alloc_key(org_id, engine);
+    let role_name_key = org_role_name_key(org_id, engine, role_name);
+    let mut head_li = self
+      .get_many(&[main_key.clone(), alloc_key.clone(), role_name_key.clone()], read_ts, budget)
+      .await?
+      .into_iter();
+    let Some(main_raw) = head_li.next().flatten() else {
       return Ok(None);
     };
     let meta_row = OrgMetaRow::decode(&main_raw)?;
@@ -475,12 +497,10 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       return Err(Error::CorruptKey);
     }
     let mut row_li = vec![(main_key, main_raw), (name_key, name_raw)];
-    let alloc_key = engine_alloc_key(org_id, engine);
-    if let Some(raw) = self.get_one(&alloc_key, read_ts, budget).await? {
+    if let Some(raw) = head_li.next().flatten() {
       row_li.push((alloc_key, raw));
     }
-    let role_name_key = org_role_name_key(org_id, engine, role_name);
-    let Some(role_name_raw) = self.get_one(&role_name_key, read_ts, budget).await? else {
+    let Some(role_name_raw) = head_li.next().flatten() else {
       // The org exists but the role does not. A scoped snapshot without a
       // role keeps that difference from an unknown org visible to the caller.
       let mut snapshot = OrgSnapshot::decode_row_li(&row_li)?;
@@ -489,36 +509,57 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     };
     let role_id = RoleId::new(decode_u64_be(&role_name_raw)?);
     let role_key = org_role_key(org_id, engine, role_id);
-    let Some(role_raw) = self.get_one(&role_key, read_ts, budget).await? else {
+    let binding_key = platform_binding_key(org_id, engine, role_id);
+    let mut role_li = self
+      .get_many(&[role_key.clone(), binding_key.clone()], read_ts, budget)
+      .await?
+      .into_iter();
+    let Some(role_raw) = role_li.next().flatten() else {
       return Err(Error::CorruptKey);
     };
+    let binding_raw = role_li.next().flatten();
     row_li.push((role_name_key, role_name_raw));
     row_li.push((role_key, role_raw.clone()));
+    if let Some(raw) = binding_raw {
+      row_li.push((binding_key, raw));
+    }
     let role = OrgRole::decode(&role_raw)?;
     if role.org_id != org_id || role.engine != engine || role.role_id != role_id {
       return Err(Error::CorruptKey);
     }
-    if let Some(user_id) = role.user_id {
-      let key = user_key(org_id, user_id);
-      if let Some(raw) = self.get_one(&key, read_ts, budget).await? {
-        let user = UserRecord::decode(&raw)?;
-        if user.org_id != org_id || user.user_id != user_id {
-          return Err(Error::CorruptKey);
-        }
-        let name_key = user_name_key(org_id, user.name.as_str());
-        let name_raw = self
-          .get_one(&name_key, read_ts, budget)
-          .await?
-          .ok_or(Error::CorruptKey)?;
-        if decode_u64_be(&name_raw)? != user_id.get() {
-          return Err(Error::CorruptKey);
-        }
-        row_li.push((key, raw));
-        row_li.push((name_key, name_raw));
-      }
-      let rev_pair = self
-        .scan_prefix(grant_user_prefix(org_id, user_id), read_ts, budget)
+    // The role-scoped ACL scan and the optional user record / reverse grant
+    // scan are independent once the role is known, so they run concurrently.
+    let acl_begin = acl_key(org_id, engine, role_id, "");
+    let acl_fut = async {
+      let mut acl_row_li = Vec::new();
+      self
+        .scan_prefix_paged(acl_begin, IDENTITY_SCAN_LIMIT, read_ts, budget, |page| {
+          acl_row_li.extend(page);
+        })
         .await?;
+      Ok::<_, Error>(acl_row_li)
+    };
+    let user_fut = async {
+      let Some(user_id) = role.user_id else {
+        return Ok::<_, Error>((None, Vec::new()));
+      };
+      let key = user_key(org_id, user_id);
+      let (user_raw, rev_pair) = hio::try_join(
+        self.get_one(&key, read_ts, budget),
+        self.scan_all(grant_user_prefix(org_id, user_id), read_ts, budget),
+      )
+      .await?;
+      let user = match user_raw {
+        Some(raw) => {
+          let user = UserRecord::decode(&raw)?;
+          if user.org_id != org_id || user.user_id != user_id {
+            return Err(Error::CorruptKey);
+          }
+          Some(user)
+        }
+        None => None,
+      };
+      let mut grant_li = Vec::with_capacity(rev_pair.len());
       for (rev_key, rev_raw) in rev_pair {
         let Some((key_org, key_user, db_id)) = parse_grant_rev_key(&rev_key) else {
           return Err(Error::CorruptKey);
@@ -526,34 +567,24 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
         if key_org != org_id || key_user != user_id || !rev_raw.is_empty() {
           return Err(Error::CorruptKey);
         }
-        let fwd_key = grant_key(org_id, db_id, user_id);
-        let fwd_raw = self
-          .get_one(&fwd_key, read_ts, budget)
-          .await?
-          .ok_or(Error::CorruptKey)?;
-        if !fwd_raw.is_empty() {
-          return Err(Error::CorruptValue);
-        }
-        row_li.push((fwd_key, fwd_raw));
-        row_li.push((rev_key, rev_raw));
+        grant_li.push(DbGrant {
+          org_id,
+          db_id,
+          user_id,
+        });
       }
-    }
-    let binding_key = platform_binding_key(org_id, engine, role_id);
-    if let Some(raw) = self.get_one(&binding_key, read_ts, budget).await? {
-      row_li.push((binding_key, raw));
-    }
-    // The role-scoped prefix is exactly the authorization closure of this
-    // identity; every other role's ACL rows live under another role id.
-    let acl_begin = acl_key(org_id, engine, role_id, "");
-    self
-      .scan_prefix_paged(acl_begin, IDENTITY_SCAN_LIMIT, read_ts, budget, |page| {
-        row_li.extend(page);
-      })
-      .await?;
+      Ok((user, grant_li))
+    };
+    let (acl_row_li, (user, grant_li)) = hio::try_join(acl_fut, user_fut).await?;
+    row_li.extend(acl_row_li);
     let mut snapshot = OrgSnapshot::decode_row_li(&row_li)?;
     if snapshot.meta.org_id != org_id {
       return Err(Error::CorruptKey);
     }
+    if let Some(user) = user {
+      snapshot.user_li.push(user);
+    }
+    snapshot.grant_li = grant_li;
     snapshot.commit_ts = snapshot.commit_ts.max(Tso::new(read_ts));
     Ok(Some(snapshot))
   }
@@ -622,12 +653,9 @@ fn host_node_id(node_id: NodeId) -> u64 {
 
 /// Expiry of the heartbeat that owns `node_id`, if one was registered.
 ///
-/// A worker pack resolves through its host compute node. An explicit raw
-/// `NodeId` passed to `with_store` has no pack to decode, so its own key is the
-/// last fallback; a missing row still means "never registered", never "dead".
+/// Every quota slice is keyed by a packed worker id and resolves through its
+/// host compute-node heartbeat; a missing row still means "never registered",
+/// never "dead".
 fn node_expire_of(node_expire: &HashMap<u64, u64>, node_id: NodeId) -> Option<u64> {
-  node_expire
-    .get(&host_node_id(node_id))
-    .or_else(|| node_expire.get(&node_id.get()))
-    .copied()
+  node_expire.get(&host_node_id(node_id)).copied()
 }

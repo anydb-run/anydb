@@ -362,7 +362,7 @@ impl GcQueue {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let mut stamped = task.clone();
-    stamped.stamp_keyspace(backend.keyspace());
+    stamped.stamp_keyspace(backend.keyspace(), stamped.slot);
     validate_task(&stamped)?;
     let key = if stamped.is_finalised() {
       gc_task_key(
@@ -438,7 +438,7 @@ impl GcQueue {
     }
     let mut finalised = current;
     if finalised.keyspace_id == 0 {
-      finalised.stamp_keyspace(backend.keyspace());
+      finalised.stamp_keyspace(backend.keyspace(), finalised.slot);
     }
     finalised.drop_ts = task.drop_ts.max(finalised.drop_start_ts);
     validate_task(&finalised)?;
@@ -478,7 +478,7 @@ impl GcQueue {
   ) -> Result<GcTask> {
     task.drop_ts = task.drop_ts.max(task.drop_start_ts).max(start_ts);
     if task.keyspace_id == 0 {
-      task.stamp_keyspace(backend.keyspace());
+      task.stamp_keyspace(backend.keyspace(), task.slot);
     }
     validate_task(&task)?;
     let open_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);

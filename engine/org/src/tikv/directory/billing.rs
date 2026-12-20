@@ -1,6 +1,6 @@
 //! Global billing resource listing across org directories.
 
-use std::{collections::hash_map::Entry, time::Instant};
+use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, PrefixRange, TimeoutBudget, next_key};
 use anydb_kv::{ReadMode, ScanReq};
@@ -14,17 +14,14 @@ use super::{
   DB_RESOURCE_PAGE_MAX,
 };
 use crate::{
-  DbReservation, Error, Result,
+  Error, Result,
   error::check_budget,
   key::{
-    db_install_key, db_request_org_prefix, db_resource_all_prefix, db_resource_key, decode_u64_be,
-    org_binding_key, parse_db_request_key, parse_db_resource_key,
+    db_install_key, db_resource_all_prefix, db_resource_key, decode_u64_be, org_binding_key,
+    org_key, parse_db_resource_key,
   },
-  model::{BillingCursor, BillingResource, BillingResourcePage, DbResource},
+  model::{BillingCursor, BillingResource, BillingResourcePage, DbResource, OrgMetaRow},
 };
-
-/// Reservation map of one org keyed by provision token and engine tag.
-type ReservationMap = HashMap<(u64, u8), DbReservation>;
 
 /// One readable resource candidate before its org binding is verified.
 struct Candidate {
@@ -66,7 +63,6 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       return Ok(BillingResourcePage::default());
     }
     let mut org_meta_map = HashMap::new();
-    let mut request_map: HashMap<OrgId, ReservationMap> = HashMap::new();
     let mut binding_map: HashMap<(u64, u64), OrgId> = HashMap::new();
     let mut entry_li: Vec<BillingResource> = Vec::with_capacity(limit);
     loop {
@@ -104,45 +100,23 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         }
         resource_li.push((org_id, db_id, resource));
       }
+      let mut missing_org_li = Vec::new();
+      let mut seen_org = HashSet::new();
       for &(org_id, _, _) in &resource_li {
-        if let Entry::Vacant(slot) = org_meta_map.entry(org_id) {
-          let meta = self
-            .org_at(org_id, ts, budget)
-            .await?
-            .ok_or(Error::UnknownOrg)?;
-          slot.insert(meta);
+        if !org_meta_map.contains_key(&org_id) && seen_org.insert(org_id) {
+          missing_org_li.push(org_id);
         }
-        if let Entry::Vacant(slot) = request_map.entry(org_id) {
-          let mut reservation_map = HashMap::new();
-          for (request_key, request_raw) in self
-            .scan_all(db_request_org_prefix(org_id), ts, budget)
-            .await?
-          {
-            let Some((key_org, source, namespace, ticket)) = parse_db_request_key(&request_key)
-            else {
-              return Err(Error::CorruptKey);
-            };
-            if key_org != org_id {
-              return Err(Error::CorruptKey);
-            }
-            if request_raw == [0] {
-              continue;
-            }
-            let reservation = DbReservation::decode(org_id, &request_raw)?;
-            if reservation.source != source
-              || reservation.namespace != namespace
-              || reservation.ticket != ticket
-            {
-              return Err(Error::CorruptValue);
-            }
-            if reservation_map
-              .insert((reservation.token, reservation.engine as u8), reservation)
-              .is_some()
-            {
-              return Err(Error::CorruptValue);
-            }
+      }
+      if !missing_org_li.is_empty() {
+        let org_key_li: Vec<Vec<u8>> = missing_org_li.iter().map(|&id| org_key(id)).collect();
+        let org_raw_li = self.get_many(&org_key_li, ts, budget).await?;
+        for (org_id, raw) in missing_org_li.into_iter().zip(org_raw_li) {
+          let raw = raw.ok_or(Error::UnknownOrg)?;
+          let meta = OrgMetaRow::decode(&raw)?.meta;
+          if meta.org_id != org_id {
+            return Err(Error::CorruptKey);
           }
-          slot.insert(reservation_map);
+          org_meta_map.insert(org_id, meta);
         }
       }
       let install_key_li: Vec<Vec<u8>> = resource_li
@@ -162,26 +136,17 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         if !locator.ready {
           continue;
         }
-        let Some(reservation) = request_map
-          .get(&org_id)
-          .and_then(|map| map.get(&(resource.generation, resource.engine as u8)))
-        else {
-          continue;
-        };
-        if reservation.org_id != org_id
-          || reservation.engine != resource.engine
-          || reservation.namespace != resource.namespace
-        {
-          return Err(Error::CorruptValue);
-        }
+        let source = locator.source;
+        let binding = locator.binding;
+        let ticket = locator.ticket;
         candidate_li.push(Candidate {
           org_id,
           db_id,
           resource,
           locator,
-          source: reservation.source,
-          binding: reservation.binding,
-          ticket: reservation.ticket,
+          source,
+          binding,
+          ticket,
         });
       }
       let mut seen_pair = HashSet::new();

@@ -349,3 +349,33 @@ pub(crate) fn literal_u64(plan: &PlanRef<'_>, id: ExprId) -> Option<u64> {
     _ => None,
   }
 }
+
+/// Resolves a non-negative `u64` constant from a literal expression or bound
+/// runtime parameter slot.
+pub(crate) fn const_u64(
+  plan: &PlanRef<'_>,
+  param_value_li: &[OwnedDatum],
+  id: ExprId,
+) -> Option<u64> {
+  if let Some(value) = literal_u64(plan, id) {
+    return Some(value);
+  }
+  match plan.expr.node(id)? {
+    ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
+      Slot::Param(index) => match param_value_li.get(*index as usize)? {
+        OwnedDatum::Int1(value) => u64::try_from(*value).ok(),
+        OwnedDatum::Uint1(value) => Some(u64::from(*value)),
+        OwnedDatum::Int2(value) => u64::try_from(*value).ok(),
+        OwnedDatum::Uint2(value) => Some(u64::from(*value)),
+        OwnedDatum::Int4(value) => u64::try_from(*value).ok(),
+        OwnedDatum::Uint4(value) => Some(u64::from(*value)),
+        OwnedDatum::Int8(value) => u64::try_from(*value).ok(),
+        OwnedDatum::Uint8(value) => Some(*value),
+        _ => None,
+      },
+      _ => None,
+    },
+    ExprNode::Cast { arg, .. } => const_u64(plan, param_value_li, *arg),
+    _ => None,
+  }
+}

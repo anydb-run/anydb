@@ -386,15 +386,8 @@ fn r10k24_retire_batches_grants_and_tickets_before_resource_delete() -> TestResu
     );
     let ticket_scan_ts_li = state.ticket_scan_ts_li.borrow().clone();
     assert!(
-      ticket_scan_ts_li.len() >= 2,
-      "ticket tombstones must be scanned in multiple pages"
-    );
-    let mut unique_ts = ticket_scan_ts_li;
-    unique_ts.sort_unstable();
-    unique_ts.dedup();
-    assert!(
-      unique_ts.len() > 1,
-      "ticket pages must commit in separate transactions, not one full scan"
+      ticket_scan_ts_li.is_empty(),
+      "retirement must locate the ticket via the install handoff in O(1), not scan tickets: {ticket_scan_ts_li:?}"
     );
     let task = store
       .get_db_retire_task(org, EngineKind::Pg, db_id, generation, budget)
@@ -415,6 +408,13 @@ fn r10k24_retire_batches_grants_and_tickets_before_resource_delete() -> TestResu
         .await?
         .is_empty()
     );
+    let retired_req_key = codec.pack_key(&db_request_key(org, 2, 0, 1));
+    let retired_req_val = cluster.get_value(&retired_req_key, cluster.tso_one());
+    assert_eq!(
+      retired_req_val.as_deref(),
+      Some(&[0][..]),
+      "retired ticket must be tombstoned"
+    );
     assert_eq!(
       count_prefix(&cluster, &codec, &db_request_org_prefix(org)),
       (TICKET_CNT + 1) as usize,
@@ -424,6 +424,60 @@ fn r10k24_retire_batches_grants_and_tickets_before_resource_delete() -> TestResu
       state.max_mutation.get() <= BOUNDED_MUTATIONS,
       "one retirement transaction exceeded the bounded mutation cap: {} > {BOUNDED_MUTATIONS}",
       state.max_mutation.get()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn billing_resource_page_never_scans_historical_ticket_tombstones() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let state = Rc::new(FaultState::default());
+    let store = TiKvOrgStore::new(FaultClient::new(
+      cluster.clone(),
+      codec.clone(),
+      Rc::clone(&state),
+    ));
+    let budget = TimeoutBudget::empty();
+    let org = bind_only_pg(&store, 2, 42, budget).await?;
+    let engine = Engine;
+    for ticket in 1..=3_u64 {
+      let req = DbRequest {
+        source: 2,
+        binding: 42,
+        namespace: 0,
+        ticket,
+      };
+      store
+        .create_db(req, &engine, &format!("db_{ticket}"), b"fixture", budget)
+        .await?;
+    }
+    *state.ticket_prefix.borrow_mut() = db_request_org_prefix(org);
+    for idx in 0..500_u64 {
+      raw_put(
+        &cluster,
+        &codec,
+        &db_request_key(org, 2, 0, 10_000 + idx),
+        vec![0],
+      );
+    }
+    state.ticket_scan_ts_li.borrow_mut().clear();
+    let scan_before = cluster.scan_call_cnt();
+    let page = store.list_billing_resource_li(None, 2, budget).await?;
+    assert_eq!(page.entry_li.len(), 2);
+    assert!(page.next_after.is_some());
+    assert!(
+      state.ticket_scan_ts_li.borrow().is_empty(),
+      "billing resource listing must never scan db_request ticket tombstones"
+    );
+    assert_eq!(
+      cluster.scan_call_cnt() - scan_before,
+      1,
+      "billing resource page must perform only the bounded directory scan"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

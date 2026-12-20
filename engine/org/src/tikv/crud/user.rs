@@ -1,8 +1,7 @@
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, Tso, UserId,
-  cas_backoff_wait, tso_physical_ms,
+  tso_physical_ms,
 };
-use anydb_catalog::is_cas_conflict;
 use anydb_kv::MutationEntry;
 use anydb_kv_proto::kvrpcpb::Assertion;
 
@@ -11,41 +10,41 @@ use crate::{
   error::{Error, Result},
   key::{
     db_resource_key, decode_u64_be, grant_db_prefix, grant_key, grant_org_prefix, grant_rev_key,
-    grant_user_prefix, org_rbac_fence_key, org_role_key, org_role_main_prefix, org_role_prefix,
-    parse_binding_key, parse_grant_key, parse_grant_rev_key, parse_role_key, parse_user_key,
-    platform_binding_prefix, user_key, user_name_key, user_org_index_key, user_org_prefix,
+    grant_user_prefix, org_rbac_fence_key, org_role_key, org_role_main_prefix, parse_binding_key,
+    parse_grant_key, parse_grant_rev_key, parse_user_key, platform_binding_prefix, user_key,
+    user_name_key, user_org_index_key, user_org_prefix,
   },
   model::{DbGrant, DbResource, OrgMeta, OrgRole, PlatformRoleBinding, UserRecord},
-  tikv::MAX_CAS_ROUND,
 };
 
 mod helper;
-use helper::{effective_scope, role_holds_admin, validate_user_name};
-
-async fn retry_cas(attempt: &mut u32, err: Error, budget: TimeoutBudget) -> Result<()> {
-  match err {
-    Error::Kv(kv) if is_cas_conflict(&kv) && *attempt < MAX_CAS_ROUND => {
-      cas_backoff_wait(*attempt, budget).await?;
-      *attempt += 1;
-      Ok(())
-    }
-    Error::Kv(kv) if is_cas_conflict(&kv) => Err(Error::Conflict { attempt: *attempt }),
-    other => Err(other),
-  }
-}
+use helper::{binding_scope_map, role_holds_admin, validate_user_name};
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
-  async fn list_roles_at(
+  pub(super) async fn list_roles_at(
     &self,
     org_id: OrgId,
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Vec<OrgRole>> {
-    let mut role_li = Vec::new();
-    for engine in EngineKind::ALL {
-      let pair_li = self
-        .scan_prefix(org_role_main_prefix(org_id, engine), ts, budget)
-        .await?;
+    let ((pg, maria), (oracle, valkey)) = hio::try_join(
+      hio::try_join(
+        self.scan_all(org_role_main_prefix(org_id, EngineKind::Pg), ts, budget),
+        self.scan_all(
+          org_role_main_prefix(org_id, EngineKind::MariaDb),
+          ts,
+          budget,
+        ),
+      ),
+      hio::try_join(
+        self.scan_all(org_role_main_prefix(org_id, EngineKind::Oracle), ts, budget),
+        self.scan_all(org_role_main_prefix(org_id, EngineKind::Valkey), ts, budget),
+      ),
+    )
+    .await?;
+    let total = pg.len() + maria.len() + oracle.len() + valkey.len();
+    let mut role_li = Vec::with_capacity(total);
+    for pair_li in [pg, maria, oracle, valkey] {
       for (_, raw) in pair_li {
         role_li.push(OrgRole::decode(&raw)?);
       }
@@ -59,9 +58,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Vec<UserRecord>> {
-    let pair_li = self
-      .scan_prefix(user_org_prefix(org_id), ts, budget)
-      .await?;
+    let pair_li = self.scan_all(user_org_prefix(org_id), ts, budget).await?;
     let mut user_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
       let Some((key_org, user_id)) = parse_user_key(&key) else {
@@ -84,7 +81,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<PlatformRoleBinding>> {
     let pair_li = self
-      .scan_prefix(platform_binding_prefix(org_id), ts, budget)
+      .scan_all(platform_binding_prefix(org_id), ts, budget)
       .await?;
     let mut binding_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -118,23 +115,30 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let org_id = target.org_id;
-    let role_li = self.list_roles_at(org_id, ts, budget).await?;
-    let user_li = self.list_users_at(org_id, ts, budget).await?;
-    let binding_li = self.list_bindings_at(org_id, ts, budget).await?;
+    let ((role_li, user_li), binding_li) = hio::try_join(
+      hio::try_join(
+        self.list_roles_at(org_id, ts, budget),
+        self.list_users_at(org_id, ts, budget),
+      ),
+      self.list_bindings_at(org_id, ts, budget),
+    )
+    .await?;
+    let active_user: HashSet<UserId> = user_li
+      .into_iter()
+      .filter(|user| !user.disabled)
+      .map(|user| user.user_id)
+      .collect();
+    let binding_map = binding_scope_map(&binding_li);
     let now_us = tso_physical_ms(ts).saturating_mul(1_000);
     let is_admin = |role: &OrgRole| {
       role_holds_admin(role, meta, now_us)
-        && effective_scope(role, &binding_li) <= RoleScope::OrgAdmin
-        && match role.user_id {
-          None => true,
-          Some(owner) => user_li
-            .iter()
-            .any(|user| user.user_id == owner && !user.disabled),
-        }
+        && binding_map
+          .get(&(role.engine, role.role_id))
+          .map_or(role.scope, |&scope| scope.min(role.scope))
+          <= RoleScope::OrgAdmin
+        && role.user_id.is_none_or(|owner| active_user.contains(&owner))
     };
-    let is_target = |role: &OrgRole| {
-      role.engine == target.engine && role.role_id == target.role_id
-    };
+    let is_target = |role: &OrgRole| role.engine == target.engine && role.role_id == target.role_id;
     if !role_li.iter().any(|role| is_target(role) && is_admin(role)) {
       return Ok(());
     }
@@ -158,12 +162,27 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let role_li = self.list_roles_at(org_id, ts, budget).await?;
-    let user_li = self.list_users_at(org_id, ts, budget).await?;
-    let binding_li = self.list_bindings_at(org_id, ts, budget).await?;
+    let ((role_li, user_li), binding_li) = hio::try_join(
+      hio::try_join(
+        self.list_roles_at(org_id, ts, budget),
+        self.list_users_at(org_id, ts, budget),
+      ),
+      self.list_bindings_at(org_id, ts, budget),
+    )
+    .await?;
+    let active_user: HashSet<UserId> = user_li
+      .into_iter()
+      .filter(|user| !user.disabled)
+      .map(|user| user.user_id)
+      .collect();
+    let binding_map = binding_scope_map(&binding_li);
     let now_us = tso_physical_ms(ts).saturating_mul(1_000);
     let is_admin = |role: &OrgRole| {
-      role_holds_admin(role, meta, now_us) && effective_scope(role, &binding_li) <= RoleScope::OrgAdmin
+      role_holds_admin(role, meta, now_us)
+        && binding_map
+          .get(&(role.engine, role.role_id))
+          .map_or(role.scope, |&scope| scope.min(role.scope))
+          <= RoleScope::OrgAdmin
     };
     if !role_li
       .iter()
@@ -177,10 +196,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
       match role.user_id {
         None => true,
-        Some(owner) if owner != disabling => {
-          user_li.iter().any(|u| u.user_id == owner && !u.disabled)
-        }
-        Some(_) => false,
+        Some(owner) => owner != disabling && active_user.contains(&owner),
       }
     });
     if !survivor {
@@ -632,7 +648,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   ) -> Result<Vec<DatabaseId>> {
     let read_ts = self.backend.tso().await?;
     let pair_li = self
-      .scan_prefix(grant_user_prefix(org_id, user_id), read_ts, budget)
+      .scan_all(grant_user_prefix(org_id, user_id), read_ts, budget)
       .await?;
     let mut db_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -663,7 +679,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   pub async fn list_grant_li(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<Vec<DbGrant>> {
     let read_ts = self.backend.tso().await?;
     let pair_li = self
-      .scan_prefix(grant_org_prefix(org_id), read_ts, budget)
+      .scan_all(grant_org_prefix(org_id), read_ts, budget)
       .await?;
     let mut grant_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -693,7 +709,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   ) -> Result<Vec<UserId>> {
     let read_ts = self.backend.tso().await?;
     let pair_li = self
-      .scan_prefix(grant_db_prefix(org_id, db_id), read_ts, budget)
+      .scan_all(grant_db_prefix(org_id, db_id), read_ts, budget)
       .await?;
     let mut user_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -747,20 +763,12 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       {
         mutation_li.push(MutationEntry::delete(&name_key));
       }
-      let role_pair = self
-        .scan_prefix(org_role_prefix(org_id), start, budget)
-        .await?;
-      for (role_key, role_raw) in role_pair {
-        let Some((..)) = parse_role_key(&role_key) else {
-          continue;
-        };
-        let role = OrgRole::decode(&role_raw)?;
-        if role.user_id == Some(user_id) {
-          return Err(Error::UserOwnsResource { org_id, user_id });
-        }
+      let role_li = self.list_roles_at(org_id, start, budget).await?;
+      if role_li.iter().any(|role| role.user_id == Some(user_id)) {
+        return Err(Error::UserOwnsResource { org_id, user_id });
       }
       for (rev_key, _) in self
-        .scan_prefix(grant_user_prefix(org_id, user_id), start, budget)
+        .scan_all(grant_user_prefix(org_id, user_id), start, budget)
         .await?
       {
         let Some((_, _, db_id)) = parse_grant_rev_key(&rev_key) else {

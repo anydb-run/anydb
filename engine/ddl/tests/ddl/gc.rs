@@ -1,7 +1,8 @@
 //! Safe-point gated GC and GC task finalisation tests.
 
 use anydb_base::{
-  ColId, IndexId, LeaseOwnerId, NodeId, ScopeId, TableId, TimeoutBudget, tso_physical_ms,
+  ColId, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId, ScopeId, TableId, TimeoutBudget,
+  tso_physical_ms,
 };
 use anydb_catalog::{
   Catalog, FIRST_USER_OID, GcLease, IndexMeta, NodeLease, commit_mutation_li, gc_lease_key,
@@ -478,7 +479,7 @@ fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
     let (corrupt_start, corrupt_end) = table_range(2048);
     let mut corrupt = GcTask::new(1, 1, 1_000, 1024, None, vec![(corrupt_start, corrupt_end)]);
     corrupt.drop_ts = 1_000;
-    corrupt.stamp_keyspace(&codec);
+    corrupt.stamp_keyspace(&codec, KeyspaceSlot::Sys);
     let corrupt_key = gc_task_key(
       corrupt.keyspace_id,
       corrupt.drop_ts,

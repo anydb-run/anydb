@@ -200,15 +200,10 @@ impl GcTask {
     )
   }
 
-  /// Stamps the keyspace and slot that own this task.
-  ///
-  /// The slot is inferred from the keyspace name suffix; a deployment that
-  /// shares one physical keyspace across slots keeps naming it without an
-  /// engine suffix, which maps to the control plane. Routing still matches on
-  /// the keyspace identifier in that case.
-  pub fn stamp_keyspace(&mut self, keyspace: &KeyspaceCodec) {
+  /// Stamps the keyspace and explicit slot that own this task.
+  pub fn stamp_keyspace(&mut self, keyspace: &KeyspaceCodec, slot: KeyspaceSlot) {
     self.keyspace_id = keyspace.id().get();
-    self.slot = slot_of_keyspace_name(keyspace.name());
+    self.slot = slot;
   }
 
   /// Whether the DDL transaction that created this task already committed.
@@ -354,14 +349,6 @@ fn decode_slot(tag: u8) -> Result<KeyspaceSlot> {
       .map(KeyspaceSlot::Engine)
       .ok_or(Error::InvalidJob("invalid GC task slot tag")),
   }
-}
-
-/// Infers the slot of a keyspace from its engine suffix.
-fn slot_of_keyspace_name(name: &str) -> KeyspaceSlot {
-  name
-    .rsplit_once('_')
-    .and_then(|(_, suffix)| EngineKind::from_name(suffix))
-    .map_or(KeyspaceSlot::Sys, KeyspaceSlot::Engine)
 }
 
 /// Decodes the verified safe prefix of one task.

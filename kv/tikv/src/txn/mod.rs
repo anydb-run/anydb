@@ -28,6 +28,7 @@ use anydb_kv_proto::kvrpcpb::{Assertion, IsolationLevel, PessimisticAction};
 pub use commit::CommitCheckErr;
 use hipstr::LocalHipStr;
 pub use hub::TxnHeartbeatHub;
+pub(crate) use hub::{HeartbeatSend, HubCore, spawn_driver};
 pub use state::{LockEntry, TxnPhase, TxnState};
 
 use crate::{

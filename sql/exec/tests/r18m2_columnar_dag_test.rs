@@ -20,6 +20,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb::{Chunk, EncodeType, SelectResponse};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
+use jiff::Timestamp;
 use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -181,6 +182,134 @@ fn columnar_copr_chunk_of_preserves_types_nulls_and_numeric_scale() -> TestResul
     Some(OwnedDatum::Bytea(b"\x01\x02".as_slice().into()))
   );
   assert_eq!(chunk.owned(1, 6), Some(OwnedDatum::Null));
+  Ok(())
+}
+
+#[test]
+fn columnar_copr_chunk_of_decodes_all_fixed_width_int_family_types() -> TestResult {
+  // Store out-of-range/garbage payloads behind NULL slots to confirm the null
+  // bitmap is checked before decoding fixed-width lanes.
+  let i1_raw: Vec<[u8; 8]> = [i64::from(i8::MIN), 999, i64::from(i8::MAX)]
+    .into_iter()
+    .map(i64::to_le_bytes)
+    .collect();
+  let i2_raw: Vec<[u8; 8]> = [i64::from(i16::MIN), 999_999, i64::from(i16::MAX)]
+    .into_iter()
+    .map(i64::to_le_bytes)
+    .collect();
+  let i4_raw: Vec<[u8; 8]> = [i64::from(i32::MIN), i64::MAX, i64::from(i32::MAX)]
+    .into_iter()
+    .map(i64::to_le_bytes)
+    .collect();
+  let b_raw: Vec<[u8; 8]> = [1_i64, 99, 0]
+    .into_iter()
+    .map(i64::to_le_bytes)
+    .collect();
+  let pack_chunk_bit = |y: u64, m: u64, d: u64, h: u64, min: u64, s: u64, micro: u64| {
+    ((y << 50) | (m << 46) | (d << 41) | (h << 36) | (min << 30) | (s << 24) | (micro << 4))
+      .to_le_bytes()
+  };
+  let date_raw: Vec<[u8; 8]> = vec![
+    pack_chunk_bit(1970, 1, 1, 0, 0, 0, 0),
+    i64::MAX.to_le_bytes(),
+    pack_chunk_bit(2024, 1, 1, 0, 0, 0, 0),
+  ];
+  let ts_raw: Vec<[u8; 8]> = vec![
+    pack_chunk_bit(1970, 1, 1, 0, 0, 0, 0),
+    i64::MAX.to_le_bytes(),
+    pack_chunk_bit(2024, 1, 1, 0, 0, 0, 0),
+  ];
+  let tstz_raw: Vec<[u8; 8]> = vec![
+    pack_chunk_bit(1969, 12, 31, 23, 59, 59, 0),
+    i64::MIN.to_le_bytes(),
+    pack_chunk_bit(1970, 1, 1, 0, 0, 0, 42),
+  ];
+  // `TP_DURATION` carries nanoseconds on the wire and decodes to microseconds.
+  let time_raw: Vec<[u8; 8]> = [0_i64, -1, 3_661_000_000_000_i64]
+    .into_iter()
+    .map(i64::to_le_bytes)
+    .collect();
+
+  fn refs(buf: &[[u8; 8]]) -> Vec<&[u8]> {
+    buf.iter().map(<[u8; 8]>::as_slice).collect()
+  }
+  let mut row_data = Vec::new();
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&i1_raw), &[1]));
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&i2_raw), &[1]));
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&i4_raw), &[1]));
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&b_raw), &[1]));
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&date_raw), &[1]));
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&ts_raw), &[1]));
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&tstz_raw), &[1]));
+  row_data.extend_from_slice(&encode_fixed_col(&refs(&time_raw), &[1]));
+
+  let fields = vec![
+    field_type(SqlType::Int1),
+    field_type(SqlType::Int2),
+    field_type(SqlType::Int4),
+    field_type(SqlType::Bool),
+    field_type(SqlType::Date),
+    field_type(SqlType::Timestamp),
+    field_type(SqlType::TimestampTz),
+    field_type(SqlType::Time),
+  ];
+  let mut batch = CoprBatch::default();
+  decode_select(&mut batch, &wrap_chunk(row_data), &fields)?;
+  assert!(batch.is_columnar());
+
+  let out_ty = [
+    SqlType::Int1,
+    SqlType::Int2,
+    SqlType::Int4,
+    SqlType::Bool,
+    SqlType::Date,
+    SqlType::Timestamp,
+    SqlType::TimestampTz,
+    SqlType::Time,
+  ];
+  let chunk = copr_chunk_of(&batch, &out_ty, &[], &[])?;
+  assert!(batch.value_li.is_empty());
+  assert_eq!(chunk.row_len(), 3);
+  assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Int1(i8::MIN)));
+  assert_eq!(chunk.owned(1, 0), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 0), Some(OwnedDatum::Int1(i8::MAX)));
+  assert_eq!(chunk.owned(0, 1), Some(OwnedDatum::Int2(i16::MIN)));
+  assert_eq!(chunk.owned(1, 1), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 1), Some(OwnedDatum::Int2(i16::MAX)));
+  assert_eq!(chunk.owned(0, 2), Some(OwnedDatum::Int4(i32::MIN)));
+  assert_eq!(chunk.owned(1, 2), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 2), Some(OwnedDatum::Int4(i32::MAX)));
+  assert_eq!(chunk.owned(0, 3), Some(OwnedDatum::Bool(true)));
+  assert_eq!(chunk.owned(1, 3), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 3), Some(OwnedDatum::Bool(false)));
+  assert_eq!(chunk.owned(0, 4), Some(OwnedDatum::Date(0)));
+  assert_eq!(chunk.owned(1, 4), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 4), Some(OwnedDatum::Date(19_723)));
+  assert_eq!(
+    chunk.owned(0, 5),
+    Some(OwnedDatum::Timestamp(Timestamp::from_microsecond(0)?))
+  );
+  assert_eq!(chunk.owned(1, 5), Some(OwnedDatum::Null));
+  assert_eq!(
+    chunk.owned(2, 5),
+    Some(OwnedDatum::Timestamp(Timestamp::from_microsecond(
+      1_704_067_200_000_000
+    )?))
+  );
+  assert_eq!(
+    chunk.owned(0, 6),
+    Some(OwnedDatum::Timestamp(Timestamp::from_microsecond(
+      -1_000_000
+    )?))
+  );
+  assert_eq!(chunk.owned(1, 6), Some(OwnedDatum::Null));
+  assert_eq!(
+    chunk.owned(2, 6),
+    Some(OwnedDatum::Timestamp(Timestamp::from_microsecond(42)?))
+  );
+  assert_eq!(chunk.owned(0, 7), Some(OwnedDatum::Time(0)));
+  assert_eq!(chunk.owned(1, 7), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 7), Some(OwnedDatum::Time(3_661_000_000)));
   Ok(())
 }
 

@@ -10,16 +10,12 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, TimeoutCeiling, Tso, cas_backoff_wait,
-  next_key,
-};
-use anydb_catalog::is_cas_conflict;
+use anydb_base::{EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, TimeoutCeiling, Tso, next_key};
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{MAX_CAS_ROUND, REQUEST_SOURCE, TiKvOrgStore};
+use super::{REQUEST_SOURCE, TiKvOrgStore, is_conflict, retry_cas};
 
 mod role;
 mod user;
@@ -31,7 +27,7 @@ use crate::{
   key::{
     acl_key, decode_u64_be, engine_alloc_key, org_binding_key, org_binding_org_key,
     org_binding_org_prefix, org_destroy_key, org_key, org_main_prefix, org_name_key,
-    org_rbac_fence_key, org_role_key, org_role_main_prefix, org_role_member_key,
+    org_rbac_fence_key, org_role_key, org_role_member_key,
     org_role_member_org_prefix, org_role_member_prefix, org_role_member_rev_key,
     org_role_member_rev_prefix, org_role_name_key, parse_acl_key, parse_org_binding_org_key,
     parse_org_key, parse_role_member_key, platform_binding_key,
@@ -365,10 +361,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     );
     match self.mutate(ts, mutation_li, &key, budget).await {
       Ok(_) => Ok(org_id),
-      Err(Error::Kv(err)) if is_cas_conflict(&err) => self
+      Err(err) if is_conflict(&err) => self
         .lookup_bound_org(source, binding, budget)
         .await?
-        .ok_or(Error::Kv(err)),
+        .ok_or(err),
       Err(err) => Err(err),
     }
   }
@@ -391,7 +387,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// Lists every org primary row, skipping the name index rows.
   pub async fn list_org_li(&self, budget: TimeoutBudget) -> Result<Vec<OrgMeta>> {
     let read_ts = self.backend.tso().await?;
-    let pair_li = self.scan_prefix(org_main_prefix(), read_ts, budget).await?;
+    let pair_li = self.scan_all(org_main_prefix(), read_ts, budget).await?;
     let mut org_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
       let meta = OrgMetaRow::decode(&raw)?.meta;
@@ -581,14 +577,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       ];
       match self.mutate(start_ts, mutation_li, &forward, budget).await {
         Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          return Err(Error::Conflict { attempt });
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }
@@ -616,14 +605,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       ];
       match self.mutate(start_ts, mutation_li, &forward, budget).await {
         Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          return Err(Error::Conflict { attempt });
-        }
-        Err(err) => return Err(err),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }
@@ -636,7 +618,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   ) -> Result<Vec<RoleMember>> {
     let read_ts = self.backend.tso().await?;
     let pair_li = self
-      .scan_prefix(org_role_member_org_prefix(org_id), read_ts, budget)
+      .scan_all(org_role_member_org_prefix(org_id), read_ts, budget)
       .await?;
     let mut member_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -723,11 +705,8 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     role: &OrgRole,
     budget: TimeoutBudget,
   ) -> Result<Tso> {
-    let Error::Kv(kv) = error else {
+    if !is_conflict(&error) {
       return Err(error);
-    };
-    if !is_cas_conflict(&kv) {
-      return Err(Error::Kv(kv));
     }
     if self
       .get_role_by_name(role.org_id, role.engine, role.name.as_str(), budget)
@@ -743,7 +722,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         name: role.name.to_string(),
       });
     }
-    Err(Error::Kv(kv))
+    Err(error)
   }
 
   /// Maps an alter-role conflict to the exact role diagnostic.
@@ -753,11 +732,8 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     role: &OrgRole,
     budget: TimeoutBudget,
   ) -> Result<Tso> {
-    let Error::Kv(kv) = error else {
+    if !is_conflict(&error) {
       return Err(error);
-    };
-    if !is_cas_conflict(&kv) {
-      return Err(Error::Kv(kv));
     }
     if self
       .get_role(role.org_id, role.engine, role.role_id, budget)
@@ -777,7 +753,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         org_id: role.org_id,
         name: role.name.to_string(),
       }),
-      _ => Err(Error::Kv(kv)),
+      _ => Err(error),
     }
   }
 }

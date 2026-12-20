@@ -9,12 +9,13 @@
 use std::{
   borrow::Cow,
   cell::{Cell, RefCell},
-  rc::Rc,
+  rc::{Rc, Weak},
   time::Instant,
 };
 
 use anydb_base::{
-  AdaptiveWindow, KeyspaceLayout, KeyspaceSlot, SingleFlight, TimeoutBudget, TimeoutKind, WindowCfg,
+  AdaptiveWindow, KeyspaceId, KeyspaceLayout, KeyspaceSlot, SingleFlight, TimeoutBudget,
+  TimeoutKind, WindowCfg,
 };
 use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
 use anydb_kv_proto::{kvrpcpb::HealthFeedback, metapb, tikvpb};
@@ -23,12 +24,14 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use crate::{
+  backend::{HeartbeatReq, KvTxnRpc},
   copr::CoprCacheCfg,
   error::{KvError, KvResult},
   keyspace::{KeyspaceCodec, resolve_keyspace_layout},
   pd::{PdClient, TsoBatcher, TsoCfg},
   real::TiKvClient,
   region::LocalRegionCache,
+  txn::{HeartbeatSend, HubCore, TxnHeartbeatHub, spawn_driver},
 };
 
 /// Per-store connection pool entry.
@@ -65,6 +68,36 @@ struct TransportInner {
   keyspace_map: RefCell<HashMap<KeyspaceSlot, KeyspaceCodec>>,
   store_flight: SingleFlight<u64>,
   copr_cache_cfg: Cell<CoprCacheCfg>,
+  /// Per-keyspace heartbeat registries owned by this transport.
+  heartbeat_state_map: RefCell<HashMap<KeyspaceId, Rc<HubCore>>>,
+}
+
+impl Drop for TransportInner {
+  fn drop(&mut self) {
+    for core in self.heartbeat_state_map.borrow().values() {
+      core.close();
+    }
+  }
+}
+
+/// Weakly references [`TransportInner`] so the heartbeat driver never forms an
+/// `Rc` cycle back to the transport it serves.
+#[derive(Clone)]
+struct WeakKvSender {
+  weak: Weak<TransportInner>,
+  keyspace: KeyspaceCodec,
+  slot: Option<KeyspaceSlot>,
+}
+
+impl HeartbeatSend for WeakKvSender {
+  async fn send_heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
+    let Some(inner) = self.weak.upgrade() else {
+      return Err(KvError::RegionError("transport closed"));
+    };
+    let transport = TiKvTransport { inner };
+    let client = TiKvClient::from_transport_clean(transport, self.keyspace.clone(), self.slot);
+    KvTxnRpc::heartbeat(&client, req).await
+  }
 }
 
 /// Single-core shared TiKV cluster transport.
@@ -118,6 +151,7 @@ impl TiKvTransport {
         keyspace_map: RefCell::new(HashMap::new()),
         store_flight: SingleFlight::new(),
         copr_cache_cfg: Cell::new(CoprCacheCfg::DEFAULT),
+        heartbeat_state_map: RefCell::new(HashMap::new()),
       }),
     }
   }
@@ -270,6 +304,43 @@ impl TiKvTransport {
   #[inline]
   pub fn same_transport(&self, other: &Self) -> bool {
     Rc::ptr_eq(&self.inner, &other.inner)
+  }
+
+  /// Number of per-keyspace heartbeat hubs currently registered on this transport.
+  #[doc(hidden)]
+  #[inline]
+  pub fn heartbeat_hub_cnt(&self) -> usize {
+    self.inner.heartbeat_state_map.borrow().len()
+  }
+
+  /// Returns the per-keyspace heartbeat hub backed by a clean uncancelled client.
+  pub(crate) fn heartbeat_hub(
+    &self,
+    keyspace: &KeyspaceCodec,
+    slot: Option<KeyspaceSlot>,
+  ) -> Rc<TxnHeartbeatHub<TiKvClient>> {
+    let keyspace_id = keyspace.id();
+    let core = {
+      let mut map = self.inner.heartbeat_state_map.borrow_mut();
+      if let Some(existing) = map.get(&keyspace_id) {
+        Rc::clone(existing)
+      } else {
+        let weak = Rc::downgrade(&self.inner);
+        let ks = keyspace.clone();
+        let core = HubCore::new(Rc::new(move |core_rc| {
+          let sender = WeakKvSender {
+            weak: Weak::clone(&weak),
+            keyspace: ks.clone(),
+            slot,
+          };
+          spawn_driver(sender, core_rc)
+        }));
+        map.insert(keyspace_id, Rc::clone(&core));
+        core
+      }
+    };
+    let clean_client = TiKvClient::from_transport_clean(self.clone(), keyspace.clone(), slot);
+    Rc::new(TxnHeartbeatHub::from_core(core, clean_client))
   }
 
   /// Advances and returns the round-robin peer cursor.

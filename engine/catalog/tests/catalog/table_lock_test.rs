@@ -4,7 +4,8 @@ use std::error;
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{
-  Catalog, Error, TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope,
+  Catalog, Error, LeaseOwnerKind, TableLockAcquire, TableLockHolder, TableLockHolderId,
+  TableLockScope,
   table_lock_guard_key, table_lock_holder_key, table_lock_mode_conflict,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -83,6 +84,7 @@ fn missing_guard_with_live_holder_conflicts_on_both_paths() -> TestResult {
       table_lock_holder_key(scope, holder(21, 2), 7, 1);
     let row = TableLockHolder {
       owner_id: owner(2),
+      owner_kind: LeaseOwnerKind::Opaque,
       mode: 7,
       epoch: 1,
     };
@@ -199,6 +201,7 @@ fn probe_empty_then_release(
         table_lock_holder_key(scope, holder(51, 2), 7, 1);
       let row = TableLockHolder {
         owner_id: owner(2),
+        owner_kind: LeaseOwnerKind::Opaque,
         mode: 7,
         epoch: 1,
       };

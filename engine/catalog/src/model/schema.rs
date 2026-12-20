@@ -119,6 +119,9 @@ impl SchemaDiff {
     let table_id = TableId::new(r.u64()?);
     let old_table_id = read_opt_u64(&mut r)?.map(TableId::new);
     let payload = r.raw()?.to_vec();
+    if !r.is_empty() {
+      return Err(Error::CorruptValue);
+    }
     Ok(Self {
       version,
       kind,

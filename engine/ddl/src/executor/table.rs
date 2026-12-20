@@ -235,7 +235,7 @@ impl<B: KvClient> DdlExecutor<B> {
           old_scope,
           range_li,
         );
-        task.stamp_keyspace(self.backend().keyspace());
+        task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
         let (mut fence, mut mutation_li) = self
           .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
           .await?;
@@ -329,7 +329,7 @@ impl<B: KvClient> DdlExecutor<B> {
           current.scope_id.map(ScopeId::get),
           range_li,
         );
-        task.stamp_keyspace(self.backend().keyspace());
+        task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
         let (mut fence, mut mutation_li) = self
           .schema_mutation_li(&current, start_ts, SchemaDiffKind::Drop, budget)
           .await?;

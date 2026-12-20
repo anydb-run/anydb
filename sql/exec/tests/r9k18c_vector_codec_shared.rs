@@ -25,11 +25,11 @@ fn r9k18c_spill_vector_round_trips_original_wire_bytes() {
   expected.extend_from_slice(&1_u32.to_le_bytes());
   expected.extend_from_slice(&2_u32.to_le_bytes());
   expected.push(TAG_VECTOR);
-  expected.extend_from_slice(&2_u32.to_le_bytes());
+  expected.extend_from_slice(&2_u32.to_be_bytes());
   expected.extend_from_slice(&1.5_f32.to_le_bytes());
   expected.extend_from_slice(&(-2.5_f32).to_le_bytes());
   expected.push(TAG_VECTOR);
-  expected.extend_from_slice(&0_u32.to_le_bytes());
+  expected.extend_from_slice(&0_u32.to_be_bytes());
   assert_eq!(raw, expected);
   let back = decode_row_li(&raw, row_li.len()).expect("vector rows decode");
   assert_eq!(back, row_li);
@@ -51,7 +51,7 @@ fn r9k18c_spill_vector_encoding_rejects_non_finite() {
 fn r9k18c_spill_vector_decoding_rejects_malformed_payloads() {
   // Truncated element data behind a two-element header.
   let mut body = vec![TAG_VECTOR];
-  body.extend_from_slice(&2_u32.to_le_bytes());
+  body.extend_from_slice(&2_u32.to_be_bytes());
   body.extend_from_slice(&1.0_f32.to_le_bytes());
   let err = decode_row_li(&raw_with(1, 1, &body), 1).expect_err("truncated vector must fail");
   assert!(
@@ -61,7 +61,7 @@ fn r9k18c_spill_vector_decoding_rejects_malformed_payloads() {
 
   // Non-finite element.
   let mut body = vec![TAG_VECTOR];
-  body.extend_from_slice(&1_u32.to_le_bytes());
+  body.extend_from_slice(&1_u32.to_be_bytes());
   body.extend_from_slice(&f32::NAN.to_le_bytes());
   let err = decode_row_li(&raw_with(1, 1, &body), 1).expect_err("non-finite vector must fail");
   assert!(
@@ -71,7 +71,7 @@ fn r9k18c_spill_vector_decoding_rejects_malformed_payloads() {
 
   // Extra element bytes beyond the declared dimension.
   let mut body = vec![TAG_VECTOR];
-  body.extend_from_slice(&1_u32.to_le_bytes());
+  body.extend_from_slice(&1_u32.to_be_bytes());
   body.extend_from_slice(&1.0_f32.to_le_bytes());
   body.extend_from_slice(&2.0_f32.to_le_bytes());
   let err = decode_row_li(&raw_with(1, 1, &body), 1).expect_err("trailing vector bytes must fail");

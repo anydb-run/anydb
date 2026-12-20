@@ -26,7 +26,7 @@ use anydb_catalog::{
 use anydb_tuple::{ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP};
 pub(crate) use database::{
   db_install_key, db_install_org_prefix, db_name_key, db_name_org_prefix, db_request_key,
-  db_request_org_prefix, parse_db_request_key,
+  db_request_org_prefix,
 };
 pub use database::{
   db_org_index_key, db_resource_all_prefix, db_resource_key, db_resource_prefix,
@@ -162,14 +162,22 @@ pub fn org_id_of(key: &[u8]) -> Option<OrgId> {
       let tag = *key.get(PREFIX_LEN)?;
       if !matches!(
         tag,
-        ORG_MAIN_TAG | USER_MAIN_TAG | USER_NAME_TAG | GRANT_FWD_TAG | GRANT_REV_TAG
+        ORG_MAIN_TAG
+          | ORG_BINDING_ORG_TAG
+          | DB_REQUEST_TAG
+          | DB_INSTALL_TAG
+          | DB_NAME_TAG
+          | USER_MAIN_TAG
+          | USER_NAME_TAG
+          | GRANT_FWD_TAG
+          | GRANT_REV_TAG
+          | ORG_RBAC_FENCE_TAG
       ) {
         return None;
       }
       fixed_org_id(key, PREFIX_LEN + 1)
     }
-    SYS_ORG_ALLOC..ORG_TABLE_END => fixed_org_id(key, PREFIX_LEN),
-    SYS_ORG_DB_RETIRE => fixed_org_id(key, PREFIX_LEN),
+    SYS_ORG_ALLOC..ORG_TABLE_END | SYS_ORG_DB_RETIRE => fixed_org_id(key, PREFIX_LEN),
     _ => None,
   }
 }
@@ -227,12 +235,10 @@ pub(crate) fn row_kind(key: &[u8]) -> Option<OrgRowKind> {
     },
     SYS_ORG_ALLOC => Some(OrgRowKind::Allocation),
     SYS_ORG_ROLE => match *key.get(PREFIX_LEN + ID_LEN)? {
+      ROLE_MAIN_TAG => Some(OrgRowKind::Role),
+      ROLE_NAME_TAG => Some(OrgRowKind::RoleName),
       ROLE_MEMBER_TAG | ROLE_MEMBER_REV_TAG => Some(OrgRowKind::RoleMember),
-      _ => match *key.get(PREFIX_LEN + ID_LEN + 1)? {
-        ROLE_MAIN_TAG => Some(OrgRowKind::Role),
-        ROLE_NAME_TAG => Some(OrgRowKind::RoleName),
-        _ => None,
-      },
+      _ => None,
     },
     SYS_ORG_ACL => Some(OrgRowKind::Acl),
     SYS_ORG_BINDING => Some(OrgRowKind::Binding),

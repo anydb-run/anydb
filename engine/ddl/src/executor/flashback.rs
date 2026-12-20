@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use anydb_base::{KeyRange, KeyspaceSlot, LeaseOwnerId, ScopeId, TimeoutBudget, TimeoutKind, Tso};
 use anydb_catalog::{
-  Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, TableMeta, autoid_table_end,
-  autoid_table_prefix, obj_key,
+  Catalog, LeaseOwnerKind, TableLockAcquire, TableLockHolderId, TableLockScope, TableMeta,
+  autoid_table_end, autoid_table_prefix, obj_key,
 };
 use anydb_cdc::{SafePointLease, SafePointRegistration};
 use anydb_kv::{GcBound, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
@@ -447,7 +447,13 @@ impl<B: KvClient> SharedTableLock<B> {
         return Err(Error::Timeout(kind));
       }
       match catalog
-        .acquire_table_lock(scope, holder, FLASHBACK_TABLE_LOCK_MODE, budget)
+        .acquire_table_lock_with_owner_kind(
+          scope,
+          holder,
+          LeaseOwnerKind::Node,
+          FLASHBACK_TABLE_LOCK_MODE,
+          budget,
+        )
         .await?
       {
         TableLockAcquire::Acquired => {

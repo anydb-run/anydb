@@ -7,14 +7,9 @@
 //! large allocation.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, JsonbDoc, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlArray,
-  SqlDecimal, SqlInterval, SqlType, StorageEpoch, StorageTier, TableId, TierPolicy,
-  TierWritePolicy, Tso,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
 };
-use hipstr::LocalHipByt;
-use ipnet::IpNet;
-use jiff::Timestamp;
-use uuid::Uuid;
 
 use crate::{
   error::{Error, Result},
@@ -66,44 +61,13 @@ const ENUM_ENTRY_WIRE: usize = 8;
 /// Minimum wire width of one column identifier.
 const COL_ID_WIRE: usize = 4;
 
-/// Tag of one encoded [`OwnedDatum`].
-mod datum_tag {
-  pub const NULL: u8 = 0;
-  pub const BOOL: u8 = 1;
-  pub const INT1: u8 = 2;
-  pub const UINT1: u8 = 3;
-  pub const INT2: u8 = 4;
-  pub const UINT2: u8 = 5;
-  pub const INT4: u8 = 6;
-  pub const UINT4: u8 = 7;
-  pub const INT8: u8 = 8;
-  pub const UINT8: u8 = 9;
-  pub const INT128: u8 = 10;
-  pub const UINT128: u8 = 11;
-  pub const FLOAT4: u8 = 12;
-  pub const FLOAT8: u8 = 13;
-  pub const TEXT: u8 = 14;
-  pub const BYTEA: u8 = 15;
-  pub const UUID: u8 = 16;
-  pub const TIMESTAMP: u8 = 17;
-  pub const DATE: u8 = 18;
-  pub const TIME: u8 = 19;
-  pub const TIME_TZ: u8 = 20;
-  pub const INTERVAL: u8 = 21;
-  pub const VECTOR: u8 = 22;
-  pub const OID: u8 = 23;
-  pub const JSONB: u8 = 24;
-  pub const INET: u8 = 25;
-  pub const NUMERIC: u8 = 26;
-  pub const ARRAY: u8 = 27;
-}
-
 mod datum;
 mod meta;
 mod table;
 
 pub(crate) use datum::{decode_datum, encode_datum};
 pub(crate) use meta::{decode_database, decode_meta_object, encode_database, encode_meta_object};
+pub use table::{decode_index, encode_index};
 pub(crate) use table::{
   decode_table_meta, decode_table_meta_ext, decode_table_meta_ext_epoch, decode_table_version,
   encode_table_meta, encode_table_meta_with_ext,

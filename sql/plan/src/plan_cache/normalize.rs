@@ -27,13 +27,282 @@ pub fn normalize_sql(sql: &str) -> NormalizedSql {
   normalize_impl(sql, false)
 }
 
-/// Builds a canonical lookup key that also hides comparison numeric literals.
-///
-/// The returned text is only a cache key: plans bound for this key keep the
-/// original literals, so different values share one cache slot without losing
-/// constant-only optimizations.
+/// Builds a canonical lookup key that also hides numeric literals in value
+/// contexts (`=`, `<`, `>`, `IN`, arithmetic, `LIMIT`, `OFFSET`, commas, etc.)
+/// while keeping `ORDER BY` / `GROUP BY` positional numbers and type modifiers
+/// intact.
 pub fn normalize_sql_key(sql: &str) -> NormalizedSql {
   normalize_impl(sql, true)
+}
+
+/// Significant preceding token kind used for syntax-aware numeric key normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrevTok {
+  None,
+  IdentOrLiteral,
+  OrderOrGroup,
+  ClauseBy,
+  Comma,
+  OpenParen,
+  ValueOp,
+  ValueKw,
+}
+
+/// Tracks parenthesis-scoped type modifiers, `ORDER BY` / `GROUP BY` clauses,
+/// and `LIMIT` / `OFFSET` / `FETCH` clauses.
+struct KeyLexState {
+  prev: PrevTok,
+  paren_depth: usize,
+  pending_type_mod: bool,
+  type_mod_depth: Option<usize>,
+  pos_clause_depth: Option<usize>,
+  limit_clause_depth: Option<usize>,
+}
+
+impl KeyLexState {
+  const fn new() -> Self {
+    Self {
+      prev: PrevTok::None,
+      paren_depth: 0,
+      pending_type_mod: false,
+      type_mod_depth: None,
+      pos_clause_depth: None,
+      limit_clause_depth: None,
+    }
+  }
+
+  fn on_word(&mut self, token: &str) {
+    if is_limit_clause_kw(token) {
+      if self.pos_clause_depth == Some(self.paren_depth) {
+        self.pos_clause_depth = None;
+      }
+      self.limit_clause_depth = Some(self.paren_depth);
+      self.pending_type_mod = false;
+      self.prev = PrevTok::IdentOrLiteral;
+      return;
+    }
+    if self.limit_clause_depth == Some(self.paren_depth) && !is_limit_clause_cont_kw(token) {
+      self.limit_clause_depth = None;
+    }
+    if is_pos_clause_kw(token) {
+      if self.pos_clause_depth == Some(self.paren_depth) {
+        self.pos_clause_depth = None;
+      }
+      self.pending_type_mod = false;
+      self.prev = PrevTok::OrderOrGroup;
+      return;
+    }
+    if token.eq_ignore_ascii_case("BY") && self.prev == PrevTok::OrderOrGroup {
+      self.pos_clause_depth = Some(self.paren_depth);
+      self.pending_type_mod = false;
+      self.prev = PrevTok::ClauseBy;
+      return;
+    }
+    if self.pos_clause_depth == Some(self.paren_depth) && is_pos_clause_end_kw(token) {
+      self.pos_clause_depth = None;
+    }
+    if is_type_mod_name(token) {
+      self.pending_type_mod = true;
+      self.prev = PrevTok::IdentOrLiteral;
+      return;
+    }
+    self.pending_type_mod = false;
+    self.prev = if is_value_kw(token) {
+      PrevTok::ValueKw
+    } else {
+      PrevTok::IdentOrLiteral
+    };
+  }
+
+  fn on_punct(&mut self, ch: char) {
+    match ch {
+      '(' => {
+        self.paren_depth = self.paren_depth.saturating_add(1);
+        if self.pending_type_mod && self.type_mod_depth.is_none() {
+          self.type_mod_depth = Some(self.paren_depth);
+        }
+        self.pending_type_mod = false;
+        self.prev = PrevTok::OpenParen;
+      }
+      ')' => {
+        if self.type_mod_depth == Some(self.paren_depth) {
+          self.type_mod_depth = None;
+        }
+        if self.pos_clause_depth == Some(self.paren_depth) {
+          self.pos_clause_depth = None;
+        }
+        if self.limit_clause_depth == Some(self.paren_depth) {
+          self.limit_clause_depth = None;
+        }
+        self.paren_depth = self.paren_depth.saturating_sub(1);
+        self.pending_type_mod = false;
+        self.prev = PrevTok::IdentOrLiteral;
+      }
+      ',' => {
+        self.pending_type_mod = false;
+        self.prev = PrevTok::Comma;
+      }
+      ';' => {
+        self.pos_clause_depth = None;
+        self.limit_clause_depth = None;
+        self.type_mod_depth = None;
+        self.pending_type_mod = false;
+        self.prev = PrevTok::None;
+      }
+      '=' | '<' | '>' | '!' | '~' | '[' | '?' => {
+        self.pending_type_mod = false;
+        self.prev = PrevTok::ValueOp;
+      }
+      '+' | '-' => {
+        // Unary signs keep `ValueOp` (e.g. `id = -1`, `IN (-1, 6)`), while
+        // binary addition/subtraction preserves literal operand types.
+        self.pending_type_mod = false;
+        self.prev = if self.prev == PrevTok::IdentOrLiteral {
+          PrevTok::IdentOrLiteral
+        } else {
+          PrevTok::ValueOp
+        };
+      }
+      '*' | '/' | '%' | '^' | '&' | '|' => {
+        self.pending_type_mod = false;
+        self.prev = PrevTok::IdentOrLiteral;
+      }
+      _ => {
+        self.pending_type_mod = false;
+        self.prev = PrevTok::IdentOrLiteral;
+      }
+    }
+  }
+
+  /// Whether a numeric literal at the current lexer position should become `$n`.
+  fn should_param_number(&self) -> bool {
+    if self.type_mod_depth.is_some() {
+      return false;
+    }
+    if self.limit_clause_depth == Some(self.paren_depth) {
+      return false;
+    }
+    if self.pos_clause_depth == Some(self.paren_depth)
+      && matches!(self.prev, PrevTok::ClauseBy | PrevTok::Comma)
+    {
+      return false;
+    }
+    matches!(
+      self.prev,
+      PrevTok::ValueOp | PrevTok::ValueKw | PrevTok::OpenParen | PrevTok::Comma
+    )
+  }
+}
+
+fn is_limit_clause_kw(token: &str) -> bool {
+  matches_kw(token, &["LIMIT", "OFFSET", "FETCH"])
+}
+
+fn is_limit_clause_cont_kw(token: &str) -> bool {
+  matches_kw(
+    token,
+    &[
+      "LIMIT", "OFFSET", "FETCH", "FIRST", "NEXT", "ROW", "ROWS", "ONLY", "WITH", "TIES",
+      "PERCENT", "ALL",
+    ],
+  )
+}
+
+fn is_pos_clause_kw(token: &str) -> bool {
+  token.eq_ignore_ascii_case("ORDER") || token.eq_ignore_ascii_case("GROUP")
+}
+
+fn is_pos_clause_end_kw(token: &str) -> bool {
+  matches_kw(
+    token,
+    &[
+      "LIMIT",
+      "OFFSET",
+      "FETCH",
+      "FOR",
+      "HAVING",
+      "WINDOW",
+      "UNION",
+      "INTERSECT",
+      "EXCEPT",
+      "INTO",
+      "RETURNING",
+      "WHERE",
+      "FROM",
+      "VALUES",
+      "SET",
+    ],
+  )
+}
+
+fn is_type_mod_name(token: &str) -> bool {
+  matches_kw(
+    token,
+    &[
+      "VARCHAR",
+      "NVARCHAR",
+      "CHAR",
+      "CHARACTER",
+      "VARYING",
+      "NUMERIC",
+      "DECIMAL",
+      "DEC",
+      "FLOAT",
+      "TIMESTAMP",
+      "TIMESTAMPTZ",
+      "TIME",
+      "TIMETZ",
+      "INTERVAL",
+      "BIT",
+      "VARBIT",
+      "BINARY",
+      "VARBINARY",
+      "YEAR",
+      "DATETIME",
+    ],
+  )
+}
+
+fn is_value_kw(token: &str) -> bool {
+  matches_kw(
+    token,
+    &[
+      "IN",
+      "BETWEEN",
+      "AND",
+      "OR",
+      "NOT",
+      "LIKE",
+      "ILIKE",
+      "SIMILAR",
+      "THEN",
+      "ELSE",
+      "WHEN",
+      "CASE",
+      "VALUES",
+      "DEFAULT",
+      "IS",
+      "DISTINCT",
+      "ALL",
+      "ANY",
+      "SOME",
+      "ON",
+      "HAVING",
+      "WHERE",
+      "SET",
+      "RETURN",
+      "RETURNING",
+      "USING",
+      "DIV",
+      "MOD",
+      "OVERLAPS",
+      "AT",
+    ],
+  )
+}
+
+fn matches_kw(token: &str, kw_li: &[&str]) -> bool {
+  kw_li.iter().any(|kw| token.eq_ignore_ascii_case(kw))
 }
 
 fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
@@ -41,7 +310,7 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
   let mut out = String::with_capacity(sql.len());
   let mut param_type_li = Vec::new();
   let mut param_text_li = Vec::new();
-  let mut prev_significant = None;
+  let mut state = KeyLexState::new();
   let mut i = 0usize;
   while i < bytes.len() {
     let byte = bytes[i];
@@ -56,6 +325,8 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
       }
       if let Some(end) = dollar_quote_end(bytes, i) {
         out.push_str(&sql[i..end]);
+        state.pending_type_mod = false;
+        state.prev = PrevTok::IdentOrLiteral;
         i = end;
         continue;
       }
@@ -69,14 +340,16 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
       push_param_number(&mut out, param_type_li.len() + 1);
       param_type_li.push(SqlType::Text);
       param_text_li.push(decode_string_literal(sql, bytes, i, end, false));
-      prev_significant = Some(b'\'');
+      state.pending_type_mod = false;
+      state.prev = PrevTok::IdentOrLiteral;
       i = end;
       continue;
     }
     if byte == b'"' {
       let end = scan_quoted(bytes, i, b'"');
       out.push_str(&sql[i..end]);
-      prev_significant = Some(b'"');
+      state.pending_type_mod = false;
+      state.prev = PrevTok::IdentOrLiteral;
       i = end;
       continue;
     }
@@ -113,19 +386,18 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
         push_param_number(&mut out, param_type_li.len() + 1);
         param_type_li.push(SqlType::Text);
         param_text_li.push(decode_string_literal(sql, bytes, i, end, escape_prefix));
-        prev_significant = Some(b'\'');
+        state.pending_type_mod = false;
+        state.prev = PrevTok::IdentOrLiteral;
         i = end;
         continue;
       }
       out.push_str(token);
-      prev_significant = token.as_bytes().last().copied();
+      state.on_word(token);
       continue;
     }
     if byte.is_ascii_digit() {
       let (ty, end) = scan_number(bytes, i);
-      let comparison_operand =
-        prev_significant.is_some_and(|last| matches!(last, b'=' | b'<' | b'>' | b'!'));
-      if numeric_key && comparison_operand {
+      if numeric_key && state.should_param_number() && !followed_by_arith_or_cast(bytes, end) {
         out.push('$');
         push_param_number(&mut out, param_type_li.len() + 1);
         param_type_li.push(ty);
@@ -133,7 +405,8 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
       } else {
         out.push_str(&sql[i..end]);
       }
-      prev_significant = Some(b'0');
+      state.pending_type_mod = false;
+      state.prev = PrevTok::IdentOrLiteral;
       i = end;
       continue;
     }
@@ -142,7 +415,7 @@ fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
       Some(ch) => {
         out.push(ch);
         if !ch.is_whitespace() {
-          prev_significant = Some(ch as u8);
+          state.on_punct(ch);
         }
         i += ch.len_utf8();
       }
@@ -201,6 +474,28 @@ fn decode_string_literal(
     i += ch.len_utf8();
   }
   out
+}
+
+/// Whether the numeric token ending at `end` is followed by an arithmetic/bitwise
+/// operator or explicit `::` cast, where parameterizing alters inferred operand typing.
+fn followed_by_arith_or_cast(bytes: &[u8], end: usize) -> bool {
+  let mut j = end;
+  while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+    j += 1;
+  }
+  let Some(&next) = bytes.get(j) else {
+    return false;
+  };
+  let rest = &bytes[j..];
+  if rest.starts_with(b"--") || rest.starts_with(b"/*") {
+    return false;
+  }
+  matches!(
+    next,
+    b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|'
+  ) || rest.starts_with(b"::")
+    || rest.starts_with(b"<<")
+    || rest.starts_with(b">>")
 }
 
 /// Appends `n` as the digits of a placeholder.

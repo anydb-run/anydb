@@ -148,6 +148,7 @@ impl LeaseState for AdvisoryLock {
     }
     Some(Self {
       owner_id: template.owner_id,
+      owner_kind: template.owner_kind,
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
       kind: template.kind,
       lock_id: template.lock_id,

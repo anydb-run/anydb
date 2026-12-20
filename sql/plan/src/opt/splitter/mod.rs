@@ -3,7 +3,7 @@
 
 use core::{marker::PhantomData, ops::Range};
 
-use anydb_base::{ColId, KeyRange, ScopeId, SqlType, StorageTier};
+use anydb_base::{ColId, KeyRange, OwnedDatum, ScopeId, SqlType, StorageTier};
 use anydb_expr::{
   BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, ParamValue, PushdownGuard,
   SchemaHint, TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,

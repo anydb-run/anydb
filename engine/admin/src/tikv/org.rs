@@ -405,19 +405,18 @@ impl<B: KvClient + Clone + 'static> OrgAdminSpi for TiKvAdminPlane<B> {
     };
     let target = identity.resolve_org(Some(owner))?;
     let limit = Self::page_limit(limit);
-    let mut grant_uid_li = self.org.list_db_grant_li(target, db_id, budget).await?;
-    if let Some(cursor) = after {
-      grant_uid_li.retain(|uid| uid.get() > cursor);
-    }
-    let has_more = grant_uid_li.len() > limit;
-    grant_uid_li.truncate(limit);
+    let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
+    let (grant_uid_li, has_more) = self
+      .org
+      .db_grant_page(target, db_id, after.map(UserId::new), limit_u32, budget)
+      .await?;
     if grant_uid_li.is_empty() {
       return Ok(Page::default());
     }
-    let user_li = self.org.list_user_li(target, budget).await?;
-    let role_li = self.org.list_role_li(target, budget).await?;
-    let meta = self.org.get_org(target, budget).await?;
-    let now_us = self.org.tso_us().await?;
+    let (meta, user_li, role_li, now_us) = self
+      .org
+      .user_view_ctx(target, &grant_uid_li, budget)
+      .await?;
     let user_map: HashMap<UserId, _> = user_li
       .into_iter()
       .map(|record| (record.user_id, record))
@@ -457,25 +456,24 @@ impl<B: KvClient + Clone + 'static> OrgAdminSpi for TiKvAdminPlane<B> {
     };
     let target = identity.resolve_org(Some(owner))?;
     let limit = Self::page_limit(limit);
-    let mut db_id_li = self.org.list_user_grant_li(target, user_id, budget).await?;
-    if let Some(cursor) = after {
-      db_id_li.retain(|db_id| db_id.get() > cursor);
-    }
-    let has_more = db_id_li.len() > limit;
-    db_id_li.truncate(limit);
+    let limit_u32 = u32::try_from(limit).unwrap_or(u32::MAX);
+    let (db_id_li, has_more) = self
+      .org
+      .user_grant_page(
+        target,
+        user_id,
+        after.map(DatabaseId::new),
+        limit_u32,
+        budget,
+      )
+      .await?;
     if db_id_li.is_empty() {
       return Ok(Page::default());
     }
-    let mut entry_li = Vec::with_capacity(db_id_li.len());
-    for db_id in db_id_li {
-      if let Some(entry) = self
-        .org
-        .get_db_resource_entry(target, db_id, budget)
-        .await?
-      {
-        entry_li.push(entry);
-      }
-    }
+    let entry_li = self
+      .org
+      .get_db_resource_entry_li(target, &db_id_li, budget)
+      .await?;
     let default_li = self.org.default_user_li(&entry_li, budget).await?;
     let item_li: Vec<DbView> = entry_li
       .iter()
@@ -597,12 +595,13 @@ impl<B: KvClient + Clone + 'static> UserAdminSpi for TiKvAdminPlane<B> {
       return Ok(None);
     };
     let target = identity.resolve_org(Some(owner))?;
-    let Some(record) = self.org.get_user(target, user_id, budget).await? else {
+    let (meta, user_li, role_li, now_us) = self
+      .org
+      .user_view_ctx(target, from_ref(&user_id), budget)
+      .await?;
+    let Some(record) = user_li.into_iter().next() else {
       return Ok(None);
     };
-    let role_li = self.org.list_role_li(target, budget).await?;
-    let meta = self.org.get_org(target, budget).await?;
-    let now_us = self.org.tso_us().await?;
     Ok(Some(UserView::from_record(
       &record,
       &role_li,

@@ -12,7 +12,7 @@ use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{BoundedLru, DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget};
+use anydb_base::{BoundedLru, DatabaseId, KeyspaceSlot, LeaseOwnerId, OrgId, TimeoutBudget};
 use anydb_catalog::NodeLeaseWatch;
 use anydb_kv::KvClient;
 use hio::sync::{WatchTx, watch};
@@ -76,6 +76,8 @@ pub struct DdlExecutor<B: KvClient> {
   sys_backend: B,
   /// Data-plane backend owning user tables and indexes.
   backend: B,
+  /// Explicit keyspace slot stamped onto GC tasks emitted by this executor.
+  keyspace_slot: KeyspaceSlot,
   alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
   /// Catalog epoch stamped on every descriptor this executor publishes, keyed
   /// by owning database.
@@ -124,6 +126,7 @@ impl<B: KvClient> DdlExecutor<B> {
       alloc: SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
       sys_backend: backend.clone(),
       backend,
+      keyspace_slot: KeyspaceSlot::Sys,
       catalog_epoch_li: CatalogEpochLi::new(CATALOG_EPOCH_CAP)?,
       epoch_floor: catalog_epoch,
       shard_cnt,
@@ -135,6 +138,19 @@ impl<B: KvClient> DdlExecutor<B> {
       backfill_sort_byte: DEFAULT_BACKFILL_SORT_BYTE,
       local_node: None,
     })
+  }
+
+  /// Overrides the explicit keyspace slot stamped onto emitted GC tasks.
+  #[inline]
+  pub const fn with_keyspace_slot(mut self, slot: KeyspaceSlot) -> Self {
+    self.keyspace_slot = slot;
+    self
+  }
+
+  /// Explicit keyspace slot stamped onto emitted GC tasks.
+  #[inline]
+  pub const fn keyspace_slot(&self) -> KeyspaceSlot {
+    self.keyspace_slot
   }
 
   /// Overrides the concurrent region scan cap of one index backfill.

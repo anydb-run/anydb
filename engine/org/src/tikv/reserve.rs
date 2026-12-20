@@ -2,14 +2,13 @@
 //! an engine database as ready.
 use std::str::from_utf8;
 
-use anydb_base::{EngineKind, OrgId, TimeoutBudget, cas_backoff_wait};
-use anydb_catalog::is_cas_conflict;
+use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::ID_LEN;
 use hipstr::LocalHipStr;
 
-use super::{MAX_CAS_ROUND, TiKvOrgStore};
+use super::{TiKvOrgStore, retry_cas};
 use crate::{
   DbInstall, DbResource,
   error::{Error, Result, check_budget},
@@ -131,14 +130,8 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     let mut attempt = 1;
     loop {
       match self.reservation_at(req, Some((engine, name)), budget).await {
-        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
-          if attempt == MAX_CAS_ROUND {
-            return Err(Error::Conflict { attempt });
-          }
-          cas_backoff_wait(attempt, budget).await?;
-          attempt += 1;
-        }
-        result => return result?.map(|(row, ..)| row).ok_or(Error::CorruptValue),
+        Ok(opt) => return opt.map(|(row, ..)| row).ok_or(Error::CorruptValue),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
   }

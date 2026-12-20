@@ -40,6 +40,9 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
     return Err(Error::CorruptValue);
   }
   let (is_template, allow_connections) = ((flags & 1) != 0, (flags & 2) != 0);
+  if !r.is_empty() {
+    return Err(Error::CorruptValue);
+  }
   Ok(DatabaseMeta {
     pg_oid,
     db_id,
@@ -86,6 +89,9 @@ pub(crate) fn decode_meta_object(raw: &[u8]) -> Result<MetaObject> {
   let pg_oid = r.u32()?;
   let version = r.u64()?;
   let payload = r.raw()?.to_vec();
+  if !r.is_empty() {
+    return Err(Error::CorruptValue);
+  }
   Ok(MetaObject {
     org_id,
     db_id,

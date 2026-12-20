@@ -168,7 +168,7 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
       .persist(&sys_kv, &mk_task(1, 1, 1_000), budget)
       .await?;
     let mut pg_task = mk_task(2, 1, 1_000);
-    pg_task.stamp_keyspace(&pg_codec);
+    pg_task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineKind::Pg));
     let pg_key = gc_task_key(
       pg_task.keyspace_id,
       pg_task.drop_ts,
@@ -355,8 +355,7 @@ fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
     let pg_kv = MockTiKvClient::new(cluster.clone(), pg_codec.clone());
     let budget = TimeoutBudget::empty();
     let mut task = mk_task(5, 1, 1_000);
-    task.stamp_keyspace(&pg_codec);
-    task.slot = KeyspaceSlot::Sys;
+    task.stamp_keyspace(&pg_codec, KeyspaceSlot::Sys);
     let key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
     anydb_catalog::commit_mutation_li(
       &sys_kv,

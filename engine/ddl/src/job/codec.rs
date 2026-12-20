@@ -5,10 +5,8 @@
 //! non-critical trailer items; an older reader stops at its known core prefix
 //! and skips the rest, so a rolling upgrade never has to rewrite a job row.
 
-use core::str;
-
-use anydb_base::{ColId, EnvelopeReader, EnvelopeWriter, IndexId, WireReader, WireWriter};
-use anydb_catalog::{IndexKeyAttr, IndexKind, IndexMeta, IndexState};
+use anydb_base::{EnvelopeReader, EnvelopeWriter};
+use anydb_catalog::{IndexMeta, decode_index, encode_index, wire::Reader as CatalogReader};
 
 use crate::error::{Error, Result};
 
@@ -139,7 +137,10 @@ impl JobCheckpoint {
       let applied_n = core.u64()?;
       let cursor = core.raw()?.to_vec();
       let index = if core.bool()? {
-        Some(decode_index(core)?)
+        let mut reader = CatalogReader::from_wire(*core);
+        let index = decode_index(&mut reader)?;
+        *core = *reader;
+        Some(index)
       } else {
         None
       };
@@ -153,107 +154,6 @@ impl JobCheckpoint {
       index,
     })
   }
-}
-
-/// Encodes one index definition into a job checkpoint.
-fn encode_index(w: &mut WireWriter, index: &IndexMeta) -> Result<()> {
-  w.u64(index.index_id.get());
-  w.text(index.name.as_str())?;
-  w.u32(index.pg_oid);
-  push_len(w, index.key_col_li.len())?;
-  for col in &index.key_col_li {
-    w.u32(col.get());
-  }
-  push_len(w, index.key_attr_li.len())?;
-  for attr in &index.key_attr_li {
-    w.text(attr.collation.as_str())?;
-    w.text(attr.opclass.as_str())?;
-  }
-  push_len(w, index.include_col_li.len())?;
-  for col in &index.include_col_li {
-    w.u32(col.get());
-  }
-  w.bool(index.unique);
-  w.bool(index.nulls_not_distinct);
-  w.opt_raw(index.expr_raw.as_deref())?;
-  w.opt_raw(index.pred_raw.as_deref())?;
-  w.u8(index.state.as_u8());
-  w.u8(index.kind.tag());
-  w.raw(index.kind.raw())?;
-  Ok(())
-}
-
-/// Writes one collection length that fits the wire format.
-fn push_len(w: &mut WireWriter, len: usize) -> Result<()> {
-  let len = u32::try_from(len).map_err(|_| Error::InvalidJob("index checkpoint too large"))?;
-  w.u32(len);
-  Ok(())
-}
-
-/// Reads a collection length bounded by the bytes left in the reader.
-fn read_len(r: &mut WireReader<'_>, min_item: usize) -> Result<usize> {
-  let len = usize::try_from(r.u32()?).map_err(|_| Error::InvalidJob("corrupt index length"))?;
-  if min_item > 0 && len > r.remaining() / min_item {
-    return Err(Error::InvalidJob("corrupt index length"));
-  }
-  Ok(len)
-}
-
-/// Decodes one index definition from a job checkpoint.
-fn decode_index(r: &mut WireReader<'_>) -> Result<IndexMeta> {
-  let index_id = IndexId::new(r.u64()?);
-  let name = read_text(r)?.into();
-  let pg_oid = r.u32()?;
-  let key_n = read_len(r, 4)?;
-  let mut key_col_li = Vec::with_capacity(key_n);
-  for _ in 0..key_n {
-    key_col_li.push(ColId::new(r.u32()?));
-  }
-  let attr_n = read_len(r, 8)?;
-  let mut key_attr_li = Vec::with_capacity(attr_n);
-  for _ in 0..attr_n {
-    let collation = read_text(r)?.into();
-    let opclass = read_text(r)?.into();
-    key_attr_li.push(IndexKeyAttr { collation, opclass });
-  }
-  let include_n = read_len(r, 4)?;
-  let mut include_col_li = Vec::with_capacity(include_n);
-  for _ in 0..include_n {
-    include_col_li.push(ColId::new(r.u32()?));
-  }
-  let unique = r.bool()?;
-  let nulls_not_distinct = r.bool()?;
-  let expr_raw = r.opt_raw()?.map(<[u8]>::to_vec);
-  let pred_raw = r.opt_raw()?.map(<[u8]>::to_vec);
-  let state = match r.u8()? {
-    0 => IndexState::Absent,
-    1 => IndexState::DeleteOnly,
-    2 => IndexState::WriteOnly,
-    3 => IndexState::WriteReorg,
-    4 => IndexState::Public,
-    _ => return Err(Error::InvalidJob("unknown index state")),
-  };
-  let kind = IndexKind::from_tag_raw(r.u8()?, r.raw()?.to_vec())
-    .map_err(|_| Error::InvalidJob("unknown index kind"))?;
-  Ok(IndexMeta {
-    index_id,
-    name,
-    pg_oid,
-    key_col_li,
-    key_attr_li,
-    include_col_li,
-    unique,
-    nulls_not_distinct,
-    expr_raw,
-    pred_raw,
-    state,
-    kind,
-  })
-}
-
-/// Reads one UTF-8 string from the wire.
-fn read_text<'a>(r: &mut WireReader<'a>) -> Result<&'a str> {
-  str::from_utf8(r.raw()?).map_err(|_| Error::InvalidJob("index name is not UTF-8"))
 }
 
 /// One queued DDL operation.

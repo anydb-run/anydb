@@ -539,3 +539,58 @@ fn expired_roles_follow_pd_tso_clock_not_local_wall_clock() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn load_identity_batches_point_reads_independent_of_grants() -> TestResult {
+  use anydb_base::{DatabaseId, UserId};
+  use anydb_org::{DbGrant, UserRecord};
+
+  use crate::support::recording_client::RecordingClient;
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let client = RecordingClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let store = TiKvOrgStore::new(client.clone());
+    let mut snapshot = login_snapshot();
+    let org_id = snapshot.meta.org_id;
+    let user_id = UserId::new(42);
+    snapshot.role_li[0].user_id = Some(user_id);
+    snapshot.user_li.push(UserRecord {
+      org_id,
+      user_id,
+      name: "app_user".into(),
+      disabled: false,
+      dedicated_db_id: None,
+    });
+    for db_idx in 1..=16_u64 {
+      snapshot.grant_li.push(DbGrant {
+        org_id,
+        db_id: DatabaseId::new(db_idx),
+        user_id,
+      });
+    }
+    write_snapshot(&client, None, &snapshot, TimeoutBudget::empty()).await?;
+
+    let get_before = client.get_call_cnt();
+    let scan_before = cluster.scan_call_cnt();
+    let loaded = store
+      .load_identity("acme", EngineKind::Pg, "app", TimeoutBudget::empty())
+      .await?
+      .expect("org must exist");
+    let get_calls = client.get_call_cnt() - get_before;
+    let scan_calls = cluster.scan_call_cnt() - scan_before;
+    assert_eq!(loaded.user_li.len(), 1);
+    assert_eq!(loaded.grant_li.len(), 16);
+    assert!(
+      get_calls <= 4,
+      "load_identity must batch point reads instead of per-grant gets: got {get_calls}"
+    );
+    assert_eq!(
+      scan_calls, 2,
+      "load_identity must run only the acl scan and reverse grant scan"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

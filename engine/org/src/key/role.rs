@@ -11,22 +11,22 @@ use super::{
   SYS_ORG_BINDING, SYS_ORG_ROLE, fixed_org_id, fixed_role_id, record_table_id_of,
 };
 
-/// Key of one primary org role row.
+/// Key of one primary org role row: `(org, 'r', engine, role_id)`.
 pub fn org_role_key(org_id: OrgId, engine: EngineKind, role_id: RoleId) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_ORG_ROLE, ID_LEN + 1 + 1 + ID_LEN);
   out.extend_from_slice(&org_id.get().to_be_bytes());
-  out.push(engine as u8);
   out.push(ROLE_MAIN_TAG);
+  out.push(engine as u8);
   out.extend_from_slice(&role_id.get().to_be_bytes());
   out
 }
 
-/// Key of the unique engine-local role-name index row.
+/// Key of the unique engine-local role-name index row: `(org, 'n', engine, name)`.
 pub fn org_role_name_key(org_id: OrgId, engine: EngineKind, name: &str) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_ORG_ROLE, ID_LEN + 1 + 1 + name.len());
   out.extend_from_slice(&org_id.get().to_be_bytes());
-  out.push(engine as u8);
   out.push(ROLE_NAME_TAG);
+  out.push(engine as u8);
   out.extend_from_slice(name.as_bytes());
   out
 }
@@ -42,8 +42,8 @@ pub fn org_role_prefix(org_id: OrgId) -> Vec<u8> {
 pub fn org_role_main_prefix(org_id: OrgId, engine: EngineKind) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_ORG_ROLE, ID_LEN + 1 + 1);
   out.extend_from_slice(&org_id.get().to_be_bytes());
-  out.push(engine as u8);
   out.push(ROLE_MAIN_TAG);
+  out.push(engine as u8);
   out
 }
 
@@ -215,28 +215,25 @@ pub(crate) type AclKeyTuple<'a> = (OrgId, EngineKind, RoleId, &'a str);
 
 /// Parses the role identity of one primary role row.
 pub fn parse_role_key(key: &[u8]) -> Option<(OrgId, EngineKind, RoleId)> {
-  if record_table_id_of(key)? != SYS_ORG_ROLE {
+  if record_table_id_of(key)? != SYS_ORG_ROLE
+    || key.len() != PREFIX_LEN + ID_LEN + 2 + ID_LEN
+    || *key.get(PREFIX_LEN + ID_LEN)? != ROLE_MAIN_TAG
+  {
     return None;
   }
   let org_id = fixed_org_id(key, PREFIX_LEN)?;
-  let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + ID_LEN)?)?;
-  if *key.get(PREFIX_LEN + ID_LEN + 1)? != ROLE_MAIN_TAG {
-    return None;
-  }
+  let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + ID_LEN + 1)?)?;
   let role_id = fixed_role_id(key, PREFIX_LEN + ID_LEN + 2)?;
   Some((org_id, engine, role_id))
 }
 
 /// Parses the engine-local role name of one role-name index row.
 pub(crate) fn parse_role_name_key(key: &[u8]) -> Option<(OrgId, EngineKind, &str)> {
-  if record_table_id_of(key)? != SYS_ORG_ROLE {
+  if record_table_id_of(key)? != SYS_ORG_ROLE || *key.get(PREFIX_LEN + ID_LEN)? != ROLE_NAME_TAG {
     return None;
   }
   let org_id = fixed_org_id(key, PREFIX_LEN)?;
-  let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + ID_LEN)?)?;
-  if *key.get(PREFIX_LEN + ID_LEN + 1)? != ROLE_NAME_TAG {
-    return None;
-  }
+  let engine = EngineKind::from_tag(*key.get(PREFIX_LEN + ID_LEN + 1)?)?;
   let name = str::from_utf8(key.get(PREFIX_LEN + ID_LEN + 2..)?).ok()?;
   Some((org_id, engine, name))
 }
@@ -255,7 +252,9 @@ pub(crate) fn parse_acl_key(key: &[u8]) -> Option<AclKeyTuple<'_>> {
 
 /// Parses the binding identity of one platform binding row.
 pub(crate) fn parse_binding_key(key: &[u8]) -> Option<(OrgId, EngineKind, RoleId)> {
-  if record_table_id_of(key)? != SYS_ORG_BINDING {
+  if record_table_id_of(key)? != SYS_ORG_BINDING
+    || key.len() != PREFIX_LEN + ID_LEN + 1 + ID_LEN
+  {
     return None;
   }
   let org_id = fixed_org_id(key, PREFIX_LEN)?;

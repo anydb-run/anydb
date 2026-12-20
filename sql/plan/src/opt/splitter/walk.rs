@@ -69,6 +69,7 @@ fn merge_scope(left: Option<ScopeId>, right: Option<ScopeId>) -> Option<ScopeId>
 /// bounds non-constant so row counts stay on the coordinator.
 fn apply_limit(
   plan: &PlanRef<'_>,
+  param_value_li: &[OwnedDatum],
   spec: &mut LimitSpec,
   limit: Option<ExprId>,
   offset: Option<ExprId>,
@@ -83,13 +84,13 @@ fn apply_limit(
     return;
   }
   if let Some(limit) = limit {
-    match literal_u64(plan, limit) {
+    match const_u64(plan, param_value_li, limit) {
       Some(value) => spec.limit = Some(value),
       None => spec.non_const = true,
     }
   }
   match offset {
-    Some(offset) => match literal_u64(plan, offset) {
+    Some(offset) => match const_u64(plan, param_value_li, offset) {
       Some(value) => spec.offset = Some(value),
       None => spec.non_const = true,
     },
@@ -561,11 +562,25 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   ) -> Task {
     match task {
       Task::Cop(mut cop) => {
-        apply_limit(&self.plan, &mut cop.limit, limit, offset, has_ties);
+        apply_limit(
+          &self.plan,
+          &self.ctx.param_value_li,
+          &mut cop.limit,
+          limit,
+          offset,
+          has_ties,
+        );
         Task::Cop(cop)
       }
       Task::Root(mut root) => {
-        apply_limit(&self.plan, &mut root.limit, limit, offset, has_ties);
+        apply_limit(
+          &self.plan,
+          &self.ctx.param_value_li,
+          &mut root.limit,
+          limit,
+          offset,
+          has_ties,
+        );
         Task::Root(root)
       }
     }

@@ -1,7 +1,6 @@
 //! Connection lease trait implementation backed by TiKV fences.
 
-use anydb_base::{cas_backoff_wait, tso_physical_ms};
-use anydb_catalog::is_cas_conflict;
+use anydb_base::tso_physical_ms;
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use super::*;
@@ -29,7 +28,8 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
     let fence_key = conn_lease_fence_key(scope);
     let slice_key = conn_lease_key(scope, req.node_id);
     let heartbeat_bound = req.ttl_ms == u64::MAX;
-    for attempt in 0..MAX_CAS_ROUND {
+    let mut attempt = 1;
+    loop {
       check_budget(&budget)?;
       let start_ts = self.backend.tso().await?;
       let now_ms = tso_physical_ms(start_ts);
@@ -101,14 +101,11 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
         let primary = mutation_li[0].key.clone();
         match self.mutate(start_ts, mutation_li, &primary, budget).await {
           Ok(_) => return Ok(None),
-          Err(error) if is_lease_conflict(&error) && attempt + 1 < MAX_CAS_ROUND => {
-            cas_backoff_wait(attempt, budget).await?;
+          Err(err) => {
+            retry_cas(&mut attempt, err, budget).await?;
             continue;
           }
-          Err(error) if is_lease_conflict(&error) => {}
-          Err(error) => return Err(error),
         }
-        continue;
       }
       let slice = ConnLeaseSlice {
         scope,
@@ -142,16 +139,9 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
         .push(MutationEntry::put(&fence_key, &fence_value).with_assertion(fence_assertion));
       match self.mutate(start_ts, mutation_li, &slice_key, budget).await {
         Ok(_) => return Ok(Some(slice)),
-        Err(error) if is_lease_conflict(&error) && attempt + 1 < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-        }
-        Err(error) if is_lease_conflict(&error) => {}
-        Err(error) => return Err(error),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
-    Err(Error::Conflict {
-      attempt: MAX_CAS_ROUND,
-    })
   }
 
   async fn renew_slice(
@@ -167,7 +157,8 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
     let begin = conn_lease_scope_prefix(scope);
     let fence_key = conn_lease_fence_key(scope);
     let key = conn_lease_key(scope, slice.node_id);
-    for attempt in 0..MAX_CAS_ROUND {
+    let mut attempt = 1;
+    loop {
       check_budget(&budget)?;
       let start_ts = self.backend.tso().await?;
       let now_ms = tso_physical_ms(start_ts);
@@ -263,21 +254,15 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       ];
       match self.mutate(start_ts, mutation_li, &key, budget).await {
         Ok(_) => return Ok(renewed),
-        Err(error) if is_lease_conflict(&error) && attempt + 1 < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-        }
-        Err(error) if is_lease_conflict(&error) => {}
-        Err(error) => return Err(error),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
-    Err(Error::Conflict {
-      attempt: MAX_CAS_ROUND,
-    })
   }
 
   async fn release_slice(&self, slice: &ConnLeaseSlice, budget: TimeoutBudget) -> Result<()> {
     let key = conn_lease_key(slice.scope, slice.node_id);
-    for attempt in 0..MAX_CAS_ROUND {
+    let mut attempt = 1;
+    loop {
       check_budget(&budget)?;
       let start_ts = self.backend.tso().await?;
       let Some(raw) = self.get_one(&key, start_ts, budget).await? else {
@@ -292,22 +277,15 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       let mutation = MutationEntry::delete(&key).with_assertion(Assertion::Exist);
       match self.mutate(start_ts, vec![mutation], &key, budget).await {
         Ok(_) => return Ok(()),
-        Err(error) if is_lease_conflict(&error) && attempt + 1 < MAX_CAS_ROUND => {
-          cas_backoff_wait(attempt, budget).await?;
-        }
-        Err(error) if is_lease_conflict(&error) => {}
-        Err(error) => return Err(error),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
-    Err(Error::Conflict {
-      attempt: MAX_CAS_ROUND,
-    })
   }
 
   async fn sweep_expired_slice(&self, scope: ConnLeaseScope, budget: TimeoutBudget) -> Result<u32> {
     let begin = conn_lease_scope_prefix(scope);
     let mut removed = 0_u32;
-    let mut attempt = 0_u32;
+    let mut attempt = 1;
     loop {
       check_budget(&budget)?;
       let start_ts = self.backend.tso().await?;
@@ -337,31 +315,10 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       match self.mutate(start_ts, mutation_li, &primary, budget).await {
         Ok(_) => {
           removed = removed.saturating_add(count);
-          attempt = 0;
+          attempt = 1;
         }
-        Err(error) if is_lease_conflict(&error) && attempt + 1 < MAX_CAS_ROUND => {
-          attempt = attempt.saturating_add(1);
-          cas_backoff_wait(attempt, budget).await?;
-        }
-        Err(error) if is_lease_conflict(&error) => {
-          attempt = attempt.saturating_add(1);
-          if attempt >= MAX_CAS_ROUND {
-            return Err(Error::Conflict {
-              attempt: MAX_CAS_ROUND,
-            });
-          }
-          cas_backoff_wait(attempt, budget).await?;
-        }
-        Err(error) => return Err(error),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }
-  }
-}
-
-/// Whether one failure means another writer won the lease CAS.
-fn is_lease_conflict(error: &Error) -> bool {
-  match error {
-    Error::Kv(inner) => is_cas_conflict(inner),
-    _ => false,
   }
 }

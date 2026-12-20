@@ -13,7 +13,7 @@ use anydb_engine_spi::EngineAuthSpi;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error as OrgError, LEASE_TTL_MS, LeaseReq,
-  OrgPlane, OrgSnapshot, TiKvOrgStore, conn_lease_key,
+  OrgPlane, OrgSnapshot, TiKvOrgStore, conn_lease_key, worker_node_id,
 };
 use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
@@ -386,18 +386,21 @@ fn heartbeat_bound_slice_rejects_expired_node_and_reclaims_on_crash() -> TestRes
     let scope = ConnLeaseScope::Org {
       org_id: OrgId::new(7),
     };
-    let node_a = NodeId::new(5).expect("non-zero");
-    let node_b = NodeId::new(6).expect("non-zero");
+    let host_a = 5_u32;
+    let host_b = 6_u32;
+    let node_a = worker_node_id(host_a, 0).expect("non-zero");
+    let node_b = worker_node_id(host_b, 0).expect("non-zero");
     let owner_a = LeaseOwnerId::new([1; 16]);
     let owner_b = LeaseOwnerId::new([2; 16]);
 
     // Live node leases for A and B.
-    for node_id in [node_a, node_b] {
+    for host in [host_a, host_b] {
+      let lease_node = NodeId::new(u64::from(host)).expect("non-zero");
       catalog
         .put_raw(
-          &node_lease_key(node_id.get()),
+          &node_lease_key(u64::from(host)),
           &NodeLease {
-            node_id,
+            node_id: lease_node,
             owner_id: owner_a,
             expire_ts_ms: u64::MAX,
             applied_control_ts: 0,
@@ -428,9 +431,9 @@ fn heartbeat_bound_slice_rejects_expired_node_and_reclaims_on_crash() -> TestRes
     // immediately reclaims node A's quota even though slice_a has MAX expiry.
     catalog
       .put_raw(
-        &node_lease_key(node_a.get()),
+        &node_lease_key(u64::from(host_a)),
         &NodeLease {
-          node_id: node_a,
+          node_id: NodeId::new(u64::from(host_a)).expect("non-zero"),
           owner_id: owner_a,
           expire_ts_ms: 0,
           applied_control_ts: 0,

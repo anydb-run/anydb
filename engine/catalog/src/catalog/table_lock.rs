@@ -45,6 +45,8 @@ struct TableLockPending {
   scope: TableLockScope,
   /// Session and owner requesting the mode.
   holder: TableLockHolderId,
+  /// Explicit tag describing whether `holder.owner_id` embeds a node id.
+  owner_kind: LeaseOwnerKind,
   /// Requested mode rank.
   mode: u8,
   /// Modes this holder already owned before the request.
@@ -248,11 +250,16 @@ impl<B: KvClient> Catalog<B> {
   async fn table_lock_owner_gone(
     &self,
     owner_id: LeaseOwnerId,
+    owner_kind: LeaseOwnerKind,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let Some(node_id) = advisory_owner_node(owner_id) else {
-      return Ok(false);
+    let node_id = match owner_kind {
+      LeaseOwnerKind::Opaque => return Ok(false),
+      LeaseOwnerKind::Node => match decode_node_owner(owner_id) {
+        Some(node_id) => node_id,
+        None => return Ok(false),
+      },
     };
     let Some(lease) = self.get_node_lease(node_id.get(), budget).await? else {
       return Ok(false);
@@ -275,8 +282,22 @@ impl<B: KvClient> Catalog<B> {
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<TableLockAcquire> {
+    self
+      .acquire_table_lock_with_owner_kind(scope, holder, LeaseOwnerKind::Opaque, mode, budget)
+      .await
+  }
+
+  /// Attempts to hold `mode` on one relation with an explicit owner encoding tag.
+  pub async fn acquire_table_lock_with_owner_kind(
+    &self,
+    scope: TableLockScope,
+    holder: TableLockHolderId,
+    owner_kind: LeaseOwnerKind,
+    mode: u8,
+    budget: TimeoutBudget,
+  ) -> Result<TableLockAcquire> {
     let (outcome, _) = self
-      .acquire_table_lock_grant(scope, holder, mode, budget)
+      .acquire_table_lock_grant_with_owner_kind(scope, holder, owner_kind, mode, budget)
       .await?;
     Ok(outcome)
   }
@@ -290,6 +311,21 @@ impl<B: KvClient> Catalog<B> {
     &self,
     scope: TableLockScope,
     holder: TableLockHolderId,
+    mode: u8,
+    budget: TimeoutBudget,
+  ) -> Result<(TableLockAcquire, u64)> {
+    self
+      .acquire_table_lock_grant_with_owner_kind(scope, holder, LeaseOwnerKind::Opaque, mode, budget)
+      .await
+  }
+
+  /// Acquires one durable table lock with an explicit owner encoding tag and
+  /// returns its acquisition generation.
+  pub async fn acquire_table_lock_grant_with_owner_kind(
+    &self,
+    scope: TableLockScope,
+    holder: TableLockHolderId,
+    owner_kind: LeaseOwnerKind,
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<(TableLockAcquire, u64)> {
@@ -342,7 +378,10 @@ impl<B: KvClient> Catalog<B> {
           continue;
         }
         if table_lock_mode_conflict(row.mode, mode) {
-          if self.table_lock_owner_gone(row.owner_id, now_ms, budget).await? {
+          if self
+            .table_lock_owner_gone(row.owner_id, row.owner_kind, now_ms, budget)
+            .await?
+          {
             stale_key_li.push(key.clone());
           } else {
             conflict = true;
@@ -366,6 +405,7 @@ impl<B: KvClient> Catalog<B> {
       let next_key = table_lock_holder_key(scope, holder, mode, next_epoch);
       let next = TableLockHolder {
         owner_id,
+        owner_kind,
         mode,
         epoch: next_epoch,
       };
@@ -396,6 +436,7 @@ impl<B: KvClient> Catalog<B> {
         req_id: self.table_lock_empty.next_req_id(),
         scope,
         holder,
+        owner_kind,
         mode,
         old_mask: own_mask,
         active: true,
@@ -445,7 +486,12 @@ impl<B: KvClient> Catalog<B> {
       }
     };
     let gone = match self
-      .table_lock_owner_gone(pending.holder.owner_id, tso_physical_ms(check_ts), budget)
+      .table_lock_owner_gone(
+        pending.holder.owner_id,
+        pending.owner_kind,
+        tso_physical_ms(check_ts),
+        budget,
+      )
       .await
     {
       Ok(gone) => gone,
@@ -484,7 +530,11 @@ impl<B: KvClient> Catalog<B> {
     if row.owner_id != owner_id || row.mode != mode || row.epoch != epoch {
       return Ok(false);
     }
-    Ok(!self.table_lock_owner_gone(owner_id, tso_physical_ms(start_ts), budget).await?)
+    Ok(
+      !self
+        .table_lock_owner_gone(owner_id, row.owner_kind, tso_physical_ms(start_ts), budget)
+        .await?,
+    )
   }
 
   /// Reconciles one unconfirmed application against the durable holder rows.
@@ -598,7 +648,7 @@ impl<B: KvClient> Catalog<B> {
         continue;
       }
       if !self
-        .table_lock_owner_gone(existing.owner_id, now_ms, budget)
+        .table_lock_owner_gone(existing.owner_id, existing.owner_kind, now_ms, budget)
         .await?
       {
         return Ok(TableLockAcquire::Conflict);

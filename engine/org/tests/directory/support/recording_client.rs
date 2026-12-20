@@ -22,6 +22,7 @@ use anydb_org::ResourceGroupClient;
 pub struct LeaseReadStat {
   node_key_cnt: Rc<Cell<u64>>,
   node_batch_cnt: Rc<Cell<u64>>,
+  get_call_cnt: Rc<Cell<u64>>,
   round_cnt: Rc<Cell<u64>>,
 }
 
@@ -52,6 +53,11 @@ impl RecordingClient {
     self.resource_group.borrow().clone()
   }
 
+  /// Total point/batch `get` RPC calls recorded since creation.
+  pub fn get_call_cnt(&self) -> u64 {
+    self.stat.get_call_cnt.get()
+  }
+
   /// Node lease keys read since the last reset.
   pub fn node_lease_read_cnt(&self) -> u64 {
     self.stat.node_key_cnt.get()
@@ -75,6 +81,10 @@ impl RecordingClient {
   }
 
   fn record_get(&self, req: &GetReq) {
+    self
+      .stat
+      .get_call_cnt
+      .set(self.stat.get_call_cnt.get().saturating_add(1));
     let prefix = node_lease_prefix();
     let count = req
       .key_li

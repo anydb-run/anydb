@@ -3,7 +3,9 @@
 use std::error;
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
-use anydb_catalog::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, NodeLease, SubLease};
+use anydb_catalog::{
+  AdvisoryKind, AdvisoryLock, AdvisoryLockId, LeaseOwnerKind, NodeLease, SubLease,
+};
 use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
@@ -113,6 +115,7 @@ fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 77);
     let advisory_template = AdvisoryLock {
       owner_id: owner_a,
+      owner_kind: LeaseOwnerKind::Opaque,
       expire_ts_ms: 0,
       kind: id.kind,
       lock_id: id.value,
