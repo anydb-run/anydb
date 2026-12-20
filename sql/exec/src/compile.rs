@@ -22,7 +22,7 @@ use anydb_plan::{
   WindowFrame, WindowFunc, WindowItem, WindowNode,
   ir::ScanOrder,
   opt::{
-    DagRuntimeStat, decorrelate_subqueries,
+    DagRuntimeStat, ReorderReport, decorrelate_subqueries,
     order::{GroupOrderContract, SortContract, resolve_group_order, resolve_sort},
     splitter::{
       ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg,
@@ -82,6 +82,8 @@ include!("compile/aggregate_util.rs");
 include!("compile/oracle.rs");
 
 include!("compile/join.rs");
+
+include!("compile/window.rs");
 
 include!("compile/lateral.rs");
 

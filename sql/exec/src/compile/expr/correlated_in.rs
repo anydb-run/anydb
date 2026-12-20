@@ -34,6 +34,7 @@ where
             dag_stat: self.dag_stat.clone(),
           },
           sequence_state: self.sequence_state.clone(),
+          reorder_report: self.reorder_report.clone(),
         },
       );
       let child = compiler.build(reference.plan)?;
@@ -191,6 +192,7 @@ where
             dag_stat: self.dag_stat.clone(),
           },
           sequence_state: self.sequence_state.clone(),
+          reorder_report: self.reorder_report.clone(),
         },
       );
       let child = compiler.build(reference.plan)?;

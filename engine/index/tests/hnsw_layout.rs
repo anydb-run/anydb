@@ -99,7 +99,7 @@ fn delta_varint_adjacency_stays_inline() -> TestResult {
 }
 
 #[test]
-fn config_v3_and_state_v2_are_persisted() -> TestResult {
+fn config_v4_and_state_v2_are_persisted() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -117,14 +117,14 @@ fn config_v3_and_state_v2_are_persisted() -> TestResult {
     let meta = cluster
       .get_value(&codec.pack_key(&spec.meta_key()?), ts)
       .ok_or(Error::CorruptEntry("missing config row"))?;
-    assert_eq!(meta.first(), Some(&3), "config row must be version 3");
-    assert_eq!(meta.get(2), Some(&2), "default row codec must be SQ8");
+    assert_eq!(meta.first(), Some(&4), "config row must be version 4");
+    assert_eq!(meta.len(), 18, "config row without quant tag is 18 bytes");
 
     let state = cluster
       .get_value(&codec.pack_key(&spec.state_key()?), ts)
       .ok_or(Error::CorruptEntry("missing state row"))?;
     assert_eq!(state.first(), Some(&2), "state row must be version 2");
-    Ok::<(), anydb_index::Error>(())
+    Ok::<(), Error>(())
   })?;
   Ok(())
 }

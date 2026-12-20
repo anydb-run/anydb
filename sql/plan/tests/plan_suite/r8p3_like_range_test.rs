@@ -401,7 +401,40 @@ fn r8p3_index_merge_rejects_reversed_like_arms() -> Result<(), Error> {
 #[test]
 fn r8p3_index_merge_keeps_forward_like_range() -> Result<(), Error> {
   let table = like_table();
-  let stats = like_stats(table.meta.table_id);
+  let mut stats = StatsCatalog::new();
+  let id_stat = ColumnStat {
+    kind: SqlType::Int8,
+    numeric_prec: None,
+    numeric_scale: None,
+    ndv: 1_000,
+    null_frac: 0.0,
+    histogram: None,
+    byte_histogram: None,
+    top_n: None,
+    correlation: 1.0,
+    sketch: None,
+  };
+  let sample_li: Vec<Vec<u8>> = (b'a'..=b'z')
+    .flat_map(|first| {
+      (b'a'..=b'z').map(move |second| {
+        let mut buf = anydb_index::IndexKeyBuf::new();
+        let raw = [first, second];
+        let _ = anydb_index::encode_key_col_into(anydb_base::Datum::Bytea(&raw), &mut buf);
+        buf.to_vec()
+      })
+    })
+    .collect();
+  let mut k_stat = ColumnStat::from_byte_sample(SqlType::Text, sample_li, 100_000, 32);
+  k_stat.correlation = 1.0;
+  let mut n_stat = id_stat.clone();
+  n_stat.ndv = 10_000;
+  stats.insert(
+    table.meta.table_id,
+    TableStat {
+      row_cnt: 100_000,
+      col_li: vec![id_stat, k_stat, n_stat],
+    },
+  );
   let (mut plan, scan_id) = like_scan_plan(&table)?;
   let k = column_slot(&mut plan, 1, SqlType::Text);
   let lit_ab = expr_id(&mut plan, ExprNode::Text("ab%"), SqlType::Text);

@@ -21,7 +21,7 @@
 use std::time::Instant;
 
 use anydb_base::{Error as AnydbBaseError, TimeoutBudget, cas_backoff_wait};
-use anydb_catalog::{autoid_key, commit_mutation_li_at, is_cas_conflict};
+use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hipstr::LocalHipStr;
@@ -30,11 +30,10 @@ use ihash::{HashMap, HashMapExt};
 use super::{KvHnswIndex, REQUEST_SOURCE};
 use crate::{
   error::{Error, Result},
+  hnsw::codec::SEQ_TAG,
   key::Handle,
 };
 
-/// Auto-id domain reserved for HNSW graph node identifiers.
-const HNSW_NODE_KIND: u8 = 0xF0;
 /// Conditional-update attempts before a node-id conflict is reported.
 const ALLOC_RETRY_MAX: u32 = 32;
 /// Largest identifier the signed auto-id watermark can represent.
@@ -421,15 +420,9 @@ impl<B: KvClient> KvHnswIndex<B> {
     Ok(out)
   }
 
-  /// Key of the durable node-id watermark of this index.
+  /// Key of the durable node-id watermark scoped under this index prefix.
   fn node_seq_key(&self) -> Vec<u8> {
-    autoid_key(
-      0,
-      0,
-      HNSW_NODE_KIND,
-      self.spec.phys_table_id as u64,
-      ihash::hash64(&self.prefix),
-    )
+    self.tag_key(SEQ_TAG)
   }
 
   /// Reads one row at an explicit snapshot timestamp.

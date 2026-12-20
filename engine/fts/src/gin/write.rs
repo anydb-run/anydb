@@ -147,7 +147,7 @@ impl ShardedGin {
     }
     write_li.push((
       self.key.doc_key(doc_id),
-      encode_doc(doc_len(vector), Some(handle)),
+      encode_doc(doc_len(vector), handle),
     ));
     write_li.push((self.key.doc_vector_key(doc_id), encode_vector(vector)?));
     for lexeme in vector.lexeme_li() {

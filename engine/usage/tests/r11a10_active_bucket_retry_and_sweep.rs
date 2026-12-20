@@ -8,9 +8,9 @@ mod clock_client;
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlice};
 use anydb_kv_mock::MockCluster;
 use anydb_usage::{
-  ACTIVE_SHARD_CNT, FlushToken, HOUR_MS, Result, SYS_USAGE_CPU_HOURLY, TiKvUsageStore,
-  UsageRollup, UsageRollupCfg, UsageStore, UsageTarget, active_shard_range, channel_pair,
-  decode_active_key, table_range,
+  ACTIVE_SHARD_CNT, HOUR_MS, Result, SYS_USAGE_CPU_HOURLY, TiKvUsageStore, UsageRollup,
+  UsageRollupCfg, UsageStore, UsageTarget, active_shard_range, channel_pair, decode_active_key,
+  table_range,
 };
 use clock_client::{ClockClient, clock_hour};
 use hio::MockRuntime;
@@ -54,19 +54,11 @@ fn cpu_slice(org_id: u64, hour: u64, cpu_ns: u64) -> UsageSlice {
   slice
 }
 
-fn token(seq: u64) -> FlushToken {
-  FlushToken {
-    node_id: 9,
-    boot_epoch: 3,
-    seq,
-  }
-}
-
 fn ledger_hour(key: &[u8], table: i64) -> u64 {
   let offset = if table == SYS_USAGE_CPU_HOURLY {
-    key.len() - 16
+    key.len() - 32
   } else {
-    key.len() - 8
+    key.len() - 24
   };
   u64::from_be_bytes(
     key[offset..offset + 8]
@@ -100,15 +92,9 @@ fn r11a10_refused_marker_is_retried_and_sweep_reclaims_ledger() -> Result<()> {
     let (budget, abort) = budget_and_abort();
     clock_hour(0);
 
-    // Register a writer and advance the confirmed watermark to hour one so a
-    // sweep of `[0, 1)` is allowed to delete hour-zero ledger rows.
     let (_tx, rx) = channel_pair(16);
-    let mut collector = rx.into_metered(
-      store
-        .register_writer(EngineKind::Pg, 1, budget, &abort)
-        .await?,
-    );
-    clock_hour(1);
+    let mut collector = rx.into_billing_collector(1);
+    clock_hour(2);
     collector.ingest(cpu_slice(9, 0, 10));
     collector
       .flush_metered(&store, budget, &abort, |_| {})
@@ -162,7 +148,7 @@ fn r11a10_refused_marker_is_retried_and_sweep_reclaims_ledger() -> Result<()> {
       "the retried org-hour must emit an activity marker"
     );
     store
-      .merge_target(UsageTarget::Sys, token(1), &sys_row_li, budget, &abort)
+      .write_target(UsageTarget::Sys, &sys_row_li, budget, &abort)
       .await?;
     assert!(
       store

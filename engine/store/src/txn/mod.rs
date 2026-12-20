@@ -39,15 +39,6 @@ use types::{
 
 use crate::error::{Error, Result};
 
-/// Which physical rows of a registered sidecar prefix count as sidecar objects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SidecarFilter {
-  /// Every key under the prefix (used by direct sidecar writers and tests).
-  All,
-  /// Only rows that match the GIN sidecar key layout.
-  Gin,
-}
-
 /// One SQL transaction over a static KV client.
 ///
 /// The client defaults to the production TiKV client; every method works for
@@ -79,7 +70,7 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   txid_alloc: Option<Rc<TxIdAllocator<B>>>,
   write_xid: Option<u32>,
   /// Physical sidecar key prefixes whose overlay writes are billed as objects.
-  sidecar_prefix_li: Vec<(Vec<u8>, SidecarFilter)>,
+  sidecar_prefix_li: Vec<Vec<u8>>,
   /// Latest sidecar value moved into a pipelined flush chunk, so commit-time
   /// accounting still observes writes whose overlay entry was already handed off.
   sidecar_flushed_after: BTreeMap<Vec<u8>, Option<Vec<u8>>>,

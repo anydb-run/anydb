@@ -653,16 +653,21 @@ fn direct_serializable_scan_tracks_the_table_epoch() -> TestResult {
     let begin_key = row_prefix(PHYS_TABLE_ID, None);
     let end_key = strinc(&begin_key).ok_or(Error::Unsupported("missing upper bound"))?;
     let mut reader = begin(&cluster, serial_cfg()).await?;
-    // A direct `SqlTxn::scan` has no `TableStore` handle, but the range prefix
-    // still identifies the table, so the epoch is tracked automatically.
-    let empty = reader.scan(&begin_key, &end_key, 100).await?;
+    // Under r19k2, serializable user-table scans require explicit descriptor scope.
+    let err = reader
+      .scan(&begin_key, &end_key, 100)
+      .await
+      .expect_err("unscoped serializable user-table scan must fail");
+    assert!(matches!(err, Error::Unsupported(_)));
+    let mut reader2 = begin(&cluster, serial_cfg()).await?;
+    let empty = store.scan(&mut reader2, None, None, 100, &[ColId::new(1)]).await?;
     assert!(empty.is_empty());
 
     let mut writer = begin(&cluster, serial_cfg()).await?;
     store.insert(&mut writer, &Handle::Int(1), &row(1, "alpha"))?;
     writer.commit().await?;
 
-    let err = reader
+    let err = reader2
       .commit()
       .await
       .err()

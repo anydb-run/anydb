@@ -106,7 +106,7 @@ where
           && matches!(join.kind, AstJoinKind::Inner | AstJoinKind::Cross)
           && !matches!(self.plan.node(join.right), Some(PlanNode::Lateral { .. }))
         {
-          let exec = self.build_join_with_filter(join, vec![pred])?;
+          let exec = self.build_join_with_filter(input, join, vec![pred])?;
           return Ok(self.apply_join_build_proj(exec, input));
         }
         if !self.correlated_subquery_li(&[pred]).is_empty() {
@@ -415,7 +415,7 @@ where
       PlanNode::Aggregate(agg) => self.build_aggregate(*agg),
       PlanNode::Window(window) => self.build_window(window),
       PlanNode::Join(join) => {
-        let exec = self.build_join(join)?;
+        let exec = self.build_join(id, join)?;
         Ok(self.apply_join_build_proj(exec, id))
       }
       PlanNode::SetOp {

@@ -134,6 +134,28 @@ pub(super) fn extract_col_pred(
       }
     }),
     PredClass::Range => col_stat.map_or(DEFAULT_RANGE_SELECTIVITY, |stat| {
+      if norm_op == BinaryOp::Like {
+        let Some(text) = literal_text(plan, lit_expr) else {
+          return DEFAULT_RANGE_SELECTIVITY;
+        };
+        let (lo, hi) = match like_column_range(text, |raw| {
+          let mut buf = IndexKeyBuf::new();
+          encode_key_col_into(Datum::Bytea(raw), &mut buf).ok()?;
+          Some(buf.to_vec())
+        }) {
+          LikeRange::Exact { begin, end } | LikeRange::Necessary { begin, end } => (begin, end),
+          LikeRange::Unprunable => return DEFAULT_RANGE_SELECTIVITY,
+        };
+        let low = match &lo {
+          KeyBound::Included(b) | KeyBound::Excluded(b) => Some(b.as_slice()),
+          KeyBound::Unbounded => None,
+        };
+        let high = match &hi {
+          KeyBound::Included(b) | KeyBound::Excluded(b) => Some(b.as_slice()),
+          KeyBound::Unbounded => None,
+        };
+        return stat.selectivity_range_bytes(low, high).clamp(0.0, 1.0);
+      }
       let mut key_buf = IndexKeyBuf::new();
       if encode_key_col_into(datum.as_datum(), &mut key_buf).is_ok() {
         match norm_op {

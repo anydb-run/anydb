@@ -361,6 +361,9 @@ fn compile_index_spec(
   index: &IndexMeta,
   live_col_id_li: &[ColId],
 ) -> Result<Option<IndexSpec>> {
+  if !index.is_btree() {
+    return Ok(None);
+  }
   let magic = EXPR_MAGIC.to_le_bytes();
   let is_binary = |raw: Option<&[u8]>| raw.is_none_or(|byte_li| byte_li.starts_with(&magic));
   if !is_binary(index.pred_raw.as_deref()) || !is_binary(index.expr_raw.as_deref()) {

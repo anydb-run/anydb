@@ -7,7 +7,7 @@
 //! identifies exactly one node.
 
 use anydb_base::{IndexId, KeyRange, biject64, unbiject64};
-use anydb_tuple::{VectorFloat32, VectorFloat32Ref};
+use anydb_tuple::{VectorFloat32, VectorFloat32Ref, decode_var_u64, encode_var_u64};
 
 use crate::{
   error::{Error, Result},
@@ -15,7 +15,6 @@ use crate::{
     MAX_LEVEL_CAP,
     graph::level_of,
     metric::{VectorMetric, validate_vector},
-    quant::QuantKind,
   },
 };
 
@@ -35,10 +34,12 @@ pub const STATE_TAG: u8 = b's';
 pub const HANDLE_TAG: u8 = b'h';
 /// Handle-to-node reverse mapping row marker inside an index prefix.
 pub const REVERSE_TAG: u8 = b'r';
+/// Monotonic common-handle node sequence row marker inside an index prefix.
+pub const SEQ_TAG: u8 = b'n';
 /// Payload of one pending-merge row.
 pub(crate) const MARKER_VALUE: [u8; 1] = [1];
 /// Version of the immutable index configuration row.
-const CONFIG_VERSION: u8 = 3;
+const CONFIG_VERSION: u8 = 4;
 /// Version of the mutable graph state row.
 const STATE_VERSION: u8 = 2;
 /// Version of one adjacency row.
@@ -100,11 +101,11 @@ pub fn encode_adjacency(neighbor_li: &[u64]) -> Vec<u8> {
   sorted.dedup();
   let mut out = Vec::with_capacity(2 + sorted.len() * 2);
   out.push(NODE_VERSION);
-  put_varint(sorted.len() as u64, &mut out);
+  encode_var_u64(sorted.len() as u64, &mut out);
   let mut prev = 0_u64;
   for (index, node) in sorted.iter().copied().enumerate() {
     let delta = if index == 0 { node } else { node - prev };
-    put_varint(delta, &mut out);
+    encode_var_u64(delta, &mut out);
     prev = node;
   }
   out
@@ -123,7 +124,7 @@ pub(crate) fn decode_node_row(raw: &[u8]) -> Result<NodeRow> {
   let mut rest = raw
     .get(1..)
     .ok_or(Error::CorruptEntry("hnsw node row degree"))?;
-  let (count, used) = take_varint(rest)?;
+  let (count, used) = decode_var_u64(rest)?;
   rest = &rest[used..];
   let count = usize::try_from(count).map_err(|_| Error::CorruptEntry("hnsw row degree"))?;
   if count > MAX_ROW_DEGREE || count > rest.len() {
@@ -132,11 +133,14 @@ pub(crate) fn decode_node_row(raw: &[u8]) -> Result<NodeRow> {
   let mut neighbor_li = Vec::with_capacity(count);
   let mut prev = 0_u64;
   for index in 0..count {
-    let (delta, used) = take_varint(rest)?;
+    let (delta, used) = decode_var_u64(rest)?;
     rest = &rest[used..];
     let node = if index == 0 {
       delta
     } else {
+      if delta == 0 {
+        return Err(Error::CorruptEntry("hnsw duplicate neighbor"));
+      }
       prev
         .checked_add(delta)
         .ok_or(Error::CorruptEntry("hnsw row delta"))?
@@ -150,32 +154,6 @@ pub(crate) fn decode_node_row(raw: &[u8]) -> Result<NodeRow> {
   Ok(NodeRow { neighbor_li })
 }
 
-/// Writes one unsigned LEB128 varint.
-fn put_varint(mut value: u64, out: &mut Vec<u8>) {
-  while value >= 0x80 {
-    out.push(0x80 | (value & 0x7F) as u8);
-    value >>= 7;
-  }
-  out.push(value as u8);
-}
-
-/// Reads one unsigned LEB128 varint, returning it and the bytes consumed.
-fn take_varint(raw: &[u8]) -> Result<(u64, usize)> {
-  let mut value = 0_u64;
-  for (index, byte) in raw.iter().copied().enumerate().take(10) {
-    let shift = index * 7;
-    let bits = u64::from(byte & 0x7F);
-    if index == 9 && (byte & 0xFE) != 0 {
-      return Err(Error::CorruptEntry("hnsw varint overflow"));
-    }
-    value |= bits << shift;
-    if byte < 0x80 {
-      return Ok((value, index + 1));
-    }
-  }
-  Err(Error::CorruptEntry("hnsw varint unterminated"))
-}
-
 /// Immutable configuration of one persisted vector index.
 ///
 /// The configuration never changes after the first write, so every node may
@@ -183,7 +161,6 @@ fn take_varint(raw: &[u8]) -> Result<(u64, usize)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HnswConfig {
   pub(crate) metric: VectorMetric,
-  pub(crate) quant_kind: QuantKind,
   pub(crate) m: usize,
   pub(crate) ef_construction: usize,
   pub(crate) max_level: usize,
@@ -192,9 +169,6 @@ pub(crate) struct HnswConfig {
 
 impl HnswConfig {
   /// Builds a configuration with normalized build parameters.
-  ///
-  /// `SQ8` stays recorded as the default codec code in the persisted
-  /// configuration; adjacency rows themselves store no vector payload.
   pub(crate) fn new(
     metric: VectorMetric,
     m: usize,
@@ -205,7 +179,6 @@ impl HnswConfig {
     let m = m.max(2);
     Self {
       metric,
-      quant_kind: QuantKind::Sq8,
       m,
       ef_construction: ef_construction.max(m),
       max_level: max_level.clamp(1, MAX_LEVEL_CAP),
@@ -215,10 +188,9 @@ impl HnswConfig {
 
   /// Encodes the configuration row.
   pub(crate) fn encode(self) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(19);
+    let mut out = Vec::with_capacity(18);
     out.push(CONFIG_VERSION);
     out.push(self.metric.code());
-    out.push(self.quant_kind.code());
     for value in [self.m, self.ef_construction, self.max_level, self.dim] {
       out.extend_from_slice(
         &u32::try_from(value)
@@ -240,11 +212,8 @@ impl HnswConfig {
         .ok_or(Error::CorruptEntry("hnsw config metric"))?,
     )
     .ok_or(Error::CorruptEntry("hnsw config metric"))?;
-    let quant_kind =
-      QuantKind::from_code(*raw.get(2).ok_or(Error::CorruptEntry("hnsw config codec"))?)
-        .ok_or(Error::CorruptEntry("hnsw config codec"))?;
     let field = |index: usize| -> Result<usize> {
-      let start = 3 + index * 4;
+      let start = 2 + index * 4;
       raw
         .get(start..start + 4)
         .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
@@ -258,12 +227,11 @@ impl HnswConfig {
     if m < 2 || ef_construction < m || !(1..=MAX_LEVEL_CAP).contains(&max_level) {
       return Err(Error::CorruptEntry("hnsw config parameters"));
     }
-    if raw.len() != 3 + 4 * 4 {
+    if raw.len() != 2 + 4 * 4 {
       return Err(Error::CorruptEntry("hnsw config trailing bytes"));
     }
     Ok(Self {
       metric,
-      quant_kind,
       m,
       ef_construction,
       max_level,
@@ -419,6 +387,13 @@ impl KvHnsw {
     Ok(key)
   }
 
+  /// Key of the monotonic common-handle node sequence row.
+  pub fn seq_key(&self) -> Result<Vec<u8>> {
+    let mut key = self.base_prefix()?;
+    key.push(SEQ_TAG);
+    Ok(key)
+  }
+
   /// Key of one adjacency row.
   pub fn adjacency_key(&self, level: u8, node: u64) -> Result<Vec<u8>> {
     let mut key = self.base_prefix()?;
@@ -493,11 +468,9 @@ impl KvHnsw {
     let tail = key
       .strip_prefix(prefix)
       .ok_or(Error::CorruptEntry("hnsw row outside its prefix"))?;
-    tail
-      .get(..8)
-      .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
-      .map(u64::from_be_bytes)
-      .map(Self::unscatter)
-      .ok_or(Error::CorruptEntry("hnsw row node width"))
+    let bytes: [u8; 8] = tail
+      .try_into()
+      .map_err(|_| Error::CorruptEntry("hnsw row node width"))?;
+    Ok(Self::unscatter(u64::from_be_bytes(bytes)))
   }
 }

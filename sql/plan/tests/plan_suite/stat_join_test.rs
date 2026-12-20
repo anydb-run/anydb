@@ -107,10 +107,19 @@ fn prefix_lookup_edge_drives_outer_orders_into_lineitem() {
   order_edge.pk_lookup_left = true;
   let supplier_edge = JoinEdge::new(0, 2, 1.0 / 10_000.0, true);
   let plan = reorder(&rel_li, &[order_edge, supplier_edge]).expect("join plan");
+  let hash_plan = reorder(
+    &rel_li,
+    &[
+      JoinEdge::new(0, 1, 1.0 / 1_500_000.0, true),
+      JoinEdge::new(0, 2, 1.0 / 10_000.0, true),
+    ],
+  )
+  .expect("hash join plan");
   assert_eq!(plan.leaf_cnt(), 3);
   assert!(
-    plan.cost < 4_000_000.0,
-    "prefix lookup must beat a full lineitem scan, cost={}",
-    plan.cost
+    plan.cost < hash_plan.cost,
+    "prefix lookup must beat hash plan, lookup_cost={}, hash_cost={}",
+    plan.cost,
+    hash_plan.cost
   );
 }

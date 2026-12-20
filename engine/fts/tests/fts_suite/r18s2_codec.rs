@@ -1,0 +1,94 @@
+//! r18s2: strict GIN chunk, document row and exact-width handle value validation.
+
+use anydb_base::TimeoutBudget;
+use anydb_fts::{
+  CHUNK_DOC_CNT, Error as GinError,
+  codec::{ROW_VERSION, decode_chunk, decode_doc, encode_chunk, encode_doc},
+  gin::{GinStore, TiKvGinStore},
+};
+use anydb_index::Handle;
+use anydb_kv_mock::MockCluster;
+use roaring::RoaringBitmap;
+
+use crate::support::{TestError, allocator, begin, gin, handle, run, write};
+
+#[test]
+fn decode_chunk_rejects_trailing_bytes() -> Result<(), TestError> {
+  let mut bitmap = RoaringBitmap::new();
+  bitmap.insert(0);
+  bitmap.insert(u32::try_from(CHUNK_DOC_CNT - 1)?);
+  let valid = encode_chunk(&bitmap)?;
+  assert_eq!(decode_chunk(&valid)?, bitmap);
+
+  let mut trailing = valid;
+  trailing.push(0xAB);
+  let err = decode_chunk(&trailing).expect_err("trailing chunk bytes must fail");
+  assert!(matches!(err, GinError::CorruptRow(_)));
+  Ok(())
+}
+
+#[test]
+fn decode_chunk_rejects_offset_at_or_above_chunk_doc_cnt() -> Result<(), TestError> {
+  let empty = RoaringBitmap::new();
+  assert!(decode_chunk(&encode_chunk(&empty)?)?.is_empty());
+
+  let mut out_of_range = RoaringBitmap::new();
+  out_of_range.insert(u32::try_from(CHUNK_DOC_CNT)?);
+  let raw = encode_chunk(&out_of_range)?;
+  let err = decode_chunk(&raw).expect_err("offset equal to CHUNK_DOC_CNT must fail");
+  assert!(matches!(err, GinError::CorruptRow(_)));
+
+  let mut high = RoaringBitmap::new();
+  high.insert(u32::MAX);
+  let raw_high = encode_chunk(&high)?;
+  let err_high = decode_chunk(&raw_high).expect_err("high offset must fail");
+  assert!(matches!(err_high, GinError::CorruptRow(_)));
+  Ok(())
+}
+
+#[test]
+fn doc_codec_requires_handle_and_round_trips() -> Result<(), TestError> {
+  let int_handle = Handle::Int(42);
+  let encoded_int = encode_doc(7, &int_handle);
+  assert_eq!(decode_doc(&encoded_int)?, (7, int_handle));
+
+  let common_handle = Handle::Common(vec![0x80, 0x01, 0x02, 0x03]);
+  let encoded_common = encode_doc(19, &common_handle);
+  assert_eq!(decode_doc(&encoded_common)?, (19, common_handle));
+
+  let mut legacy_no_handle = Vec::with_capacity(5);
+  legacy_no_handle.push(ROW_VERSION);
+  legacy_no_handle.extend_from_slice(&3_u32.to_be_bytes());
+  let err = decode_doc(&legacy_no_handle).expect_err("document row without handle must fail");
+  assert!(matches!(err, GinError::CorruptRow(_)));
+  Ok(())
+}
+
+#[test]
+fn handle_row_rejects_non_8_byte_doc_id() -> Result<(), TestError> {
+  run(async || {
+    let cluster = MockCluster::new();
+    let gin = gin(1821)?;
+    let alloc = allocator(&cluster)?;
+    let row = handle(1);
+    let mut wide = 1_u64.to_be_bytes().to_vec();
+    wide.push(0xFF);
+    let mut txn = begin(&cluster).await?;
+    {
+      let mut store = TiKvGinStore::new(&mut txn);
+      store
+        .put(&gin.key().handle_key(&row), &wide, TimeoutBudget::empty())
+        .await?;
+    }
+    txn.commit().await?;
+
+    let mut txn = begin(&cluster).await?;
+    let mut store = TiKvGinStore::new(&mut txn);
+    let err = gin
+      .insert_text(&mut store, &alloc, write(), &row, "alpha")
+      .await
+      .expect_err("9-byte handle doc_id value must fail");
+    assert!(matches!(err, GinError::CorruptRow(_)));
+    Ok(())
+  })
+}

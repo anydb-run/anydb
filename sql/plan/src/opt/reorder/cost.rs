@@ -115,22 +115,23 @@ impl CostEstimator<'_> {
       }
     }
 
-    let (row_cnt, self_cost, width) = match node {
-      PlanNode::SingleRow => (1.0, 0.1, 0.0),
+    let (row_cnt, cpu_cost, io_cost, net_cost, width) = match node {
+      PlanNode::SingleRow => (1.0, 0.1, 0.0, 0.0, 0.0),
       PlanNode::Values(values) => {
         let width = f64::from(values.col_len.max(1)) * 8.0;
         let len = values.item_li.end.saturating_sub(values.item_li.start);
         let rows = (f64::from(len) / f64::from(values.col_len.max(1))).max(1.0);
-        (rows, rows.mul_add(0.01, 0.1), width)
+        (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, width)
       }
       PlanNode::Scan(scan) => {
         if let Some(merge) = self.plan.index_merge_of(id) {
           let width = f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0;
-          (
-            merge.estimated_row_cnt.max(1.0),
-            merge.estimated_cost.max(0.1),
-            width,
-          )
+          let rows = merge.estimated_row_cnt.max(1.0);
+          let cpu = rows.mul_add(0.01, 0.1);
+          let net = (merge.branch_li.len() as f64 + (rows / 256.0).ceil().max(1.0)) * 2.0
+            + rows * width * 0.0001;
+          let io = (merge.estimated_cost - cpu - net).max(0.0);
+          (rows, cpu, io, net, width)
         } else {
           let base = self.stats.table_row_cnt(scan.table_id);
           let src_li = col_source_li(self.plan, id, &mut self.src_memo);
@@ -138,7 +139,9 @@ impl CostEstimator<'_> {
             (base * estimate_pred_selectivity(self.plan, pred, &src_li, self.stats)).max(1.0)
           });
           let width = f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0;
-          (rows, rows.mul_add(0.01, 0.1), width)
+          let io = (base * width / 16_384.0).max(1.0);
+          let net = 2.0 + rows * width * 0.0001;
+          (rows, base.mul_add(0.01, 0.1), io, net, width)
         }
       }
       PlanNode::IndexScan(scan) => {
@@ -149,7 +152,19 @@ impl CostEstimator<'_> {
           |pred| (base * estimate_pred_selectivity(self.plan, pred, &src_li, self.stats)).max(1.0),
         );
         let width = f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0;
-        (rows, rows.mul_add(0.01, 0.1), width)
+        let idx_io = (rows * 16.0 / 16_384.0).max(1.0);
+        let lookup_io = if scan.index_only {
+          0.0
+        } else {
+          (rows * width / 16_384.0).max(1.0) * 5.0
+        };
+        let net = if scan.index_only {
+          2.0 + rows * 16.0 * 0.0001
+        } else {
+          (1.0 + (rows / 256.0).ceil().max(1.0)) * 2.0 + rows * width * 0.0001
+        };
+        let cpu = rows.mul_add(if scan.index_only { 0.01 } else { 0.02 }, 0.1);
+        (rows, cpu, idx_io + lookup_io, net, width)
       }
       PlanNode::ViewScan(view) => {
         let src_li = col_source_li(self.plan, id, &mut self.src_memo);
@@ -157,6 +172,8 @@ impl CostEstimator<'_> {
         (
           rows,
           rows.mul_add(0.01, 0.1),
+          0.0,
+          0.0,
           f64::from(view.col_len.max(1)) * 8.0,
         )
       }
@@ -166,23 +183,29 @@ impl CostEstimator<'_> {
         (
           rows,
           rows.mul_add(0.01, 0.1),
+          0.0,
+          0.0,
           f64::from(view.col_len.max(1)) * 8.0,
         )
       }
       PlanNode::TableFunc(tf) => (
         DEFAULT_ROW_CNT,
         DEFAULT_ROW_CNT.mul_add(0.01, 0.1),
+        0.0,
+        0.0,
         f64::from(tf.col_len.max(1)) * 8.0,
       ),
       PlanNode::Filter { input, pred } => {
         let src_li = col_source_li(self.plan, *input, &mut self.src_memo);
         let sel = estimate_pred_selectivity(self.plan, *pred, &src_li, self.stats);
         let rows = (child_row * sel).max(1.0);
-        (rows, rows.mul_add(0.01, 0.1), 8.0)
+        (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Project { item_li, .. } => (
         child_row,
         child_row.mul_add(0.01, 0.1),
+        0.0,
+        0.0,
         f64::from(item_li.end.saturating_sub(item_li.start).max(1)) * 8.0,
       ),
       PlanNode::Aggregate(agg) => {
@@ -198,18 +221,18 @@ impl CostEstimator<'_> {
             .unwrap_or(&[]);
           estimate_group_expr_rows(self.plan, child_row, group_slice, &src_li, self.stats)
         };
-        (rows, rows.mul_add(0.01, 0.1), 8.0)
+        (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Sort { .. } => {
         let sort_work = child_row * child_row.max(1.0).log2().max(1.0);
-        (child_row, sort_work.mul_add(0.01, 0.1), 8.0)
+        (child_row, sort_work.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Window(_) | PlanNode::Lateral { .. } | PlanNode::CteRef(_) => {
-        (child_row, child_row.mul_add(0.01, 0.1), 8.0)
+        (child_row, child_row.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Limit { limit, offset, .. } => {
         let rows = estimate_limit_rows(self.plan, *limit, *offset, child_row);
-        (rows, rows.mul_add(0.01, 0.1), 8.0)
+        (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Distinct { input, on_li } => {
         let src_li = col_source_li(self.plan, *input, &mut self.src_memo);
@@ -230,7 +253,7 @@ impl CostEstimator<'_> {
             .unwrap_or(&[]);
           estimate_group_expr_rows(self.plan, child_row, on_slice, &src_li, self.stats)
         };
-        (rows, rows.mul_add(0.01, 0.1), 8.0)
+        (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
       PlanNode::Join(join) => {
         let left_rows = self.node_cost(join.left).row_cnt.max(1.0);
@@ -267,24 +290,25 @@ impl CostEstimator<'_> {
           JoinKindPlan::MergeJoin => (right_rows + rows).mul_add(0.01, 0.1),
           JoinKindPlan::NestedLoopJoin => (left_rows * right_rows).mul_add(0.01, rows * 0.01 + 0.1),
         };
-        (rows, join_self, 8.0)
+        (rows, join_self, 0.0, 0.0, 8.0)
       }
       PlanNode::SetOp { left, right, .. } => {
         let left_rows = self.node_cost(*left).row_cnt.max(1.0);
         let right_rows = self.node_cost(*right).row_cnt.max(1.0);
         let rows = left_rows + right_rows;
-        (rows, rows.mul_add(0.01, 0.1), 8.0)
+        (rows, rows.mul_add(0.01, 0.1), 0.0, 0.0, 8.0)
       }
-      _ => (1.0, 0.1, 8.0),
+      _ => (1.0, 0.1, 0.0, 0.0, 8.0),
     };
 
+    let self_cost = cpu_cost + io_cost + net_cost;
     let cost = PlanCost {
       row_cnt,
       self_cost,
       total_cost: child_total + self_cost,
-      cpu_cost: self_cost,
-      io_cost: 0.0,
-      net_cost: 0.0,
+      cpu_cost,
+      io_cost,
+      net_cost,
       width,
     };
     self.visiting.remove(&id);

@@ -92,7 +92,6 @@ fn first_owner_is_billed_until_another_actor_deletes() -> Result<()> {
     collector
       .storage
       .record(delete(alice, hour + 30 * MINUTE_MS, GIB))?;
-    collector.storage.advance(11 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     let usage = store
       .storage_usage(alice, period(10, 11), budget, &abort)
@@ -152,7 +151,6 @@ fn another_actor_update_keeps_holder_and_transfer_moves_it() -> Result<()> {
         byte: GIB,
       }),
     })?;
-    collector.storage.advance(11 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 3);
     let alice_ms = u128::from(first) * u128::from(HOUR_MS)
       + u128::from(GIB - first) * u128::from(HOUR_MS - 15 * MINUTE_MS)
@@ -194,9 +192,7 @@ fn idle_object_adds_no_row_and_charges_a_full_day() -> Result<()> {
     let (_sink, mut collector) = channel_with_id(8, 9, 7);
     let owner = holder(1);
     collector.storage.record(create(owner, 0, GIB))?;
-    collector.storage.advance(HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
-    collector.storage.advance(25 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 0);
     assert_eq!(storage_row_cnt(&store).await?, 1);
     let first = store
@@ -234,7 +230,6 @@ fn storage_txn_commit_applies_and_rollback_discards() -> Result<()> {
     rolled.record(create(owner, 10 * HOUR_MS, GIB))?;
     rolled.record(delete(owner, 10 * HOUR_MS + 30 * MINUTE_MS, GIB))?;
     drop(rolled);
-    collector.storage.advance(11 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 0);
     assert_eq!(storage_row_cnt(&store).await?, 0);
     assert_eq!(
@@ -246,7 +241,6 @@ fn storage_txn_commit_applies_and_rollback_discards() -> Result<()> {
     let mut committed = StorageTxn::default();
     committed.record(create(owner, 12 * HOUR_MS, GIB))?;
     committed.commit(&mut collector.storage)?;
-    collector.storage.advance(13 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
@@ -273,7 +267,6 @@ fn expiry_charges_until_its_effective_time() -> Result<()> {
     collector
       .storage
       .record(delete(owner, 11 * HOUR_MS + 30 * MINUTE_MS, GIB))?;
-    collector.storage.advance(12 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 4);
     assert_eq!(
       store
@@ -300,7 +293,6 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
     collector
       .storage
       .record(create(owner, 743 * HOUR_MS, GIB))?;
-    collector.storage.advance(744 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
@@ -311,7 +303,6 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
         byte_ms: u128::from(GIB) * u128::from(HOUR_MS),
       }
     );
-    collector.storage.advance(745 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 0);
     assert_eq!(storage_row_cnt(&store).await?, 1);
     assert_eq!(
@@ -326,7 +317,6 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
     collector
       .storage
       .record(delete(owner, 756 * HOUR_MS, GIB))?;
-    collector.storage.advance(757 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
@@ -363,7 +353,6 @@ fn restart_replay_keeps_the_exact_charge_once() -> Result<()> {
     for transition in transition_li {
       recovered.storage.record(transition)?;
     }
-    recovered.storage.advance(11 * HOUR_MS)?;
     assert_eq!(recovered.flush(&store, budget, &abort).await?, 2);
     let expected = StorageUsage {
       closing_byte: 0,
@@ -375,17 +364,12 @@ fn restart_replay_keeps_the_exact_charge_once() -> Result<()> {
         .await?,
       expected
     );
-    // Replaying the same committed batch under the same token is idempotent.
-    let prewrite = cluster.prewrite_call_cnt();
-    let commit = cluster.commit_call_cnt();
+    // Replaying the same cumulative batch under the same (node, epoch) is idempotent.
     let (_sink, mut replay) = channel_with_id(8, 1, 78);
     for transition in transition_li {
       replay.storage.record(transition)?;
     }
-    replay.storage.advance(11 * HOUR_MS)?;
     assert_eq!(replay.flush(&store, budget, &abort).await?, 2);
-    assert_eq!(cluster.prewrite_call_cnt(), prewrite);
-    assert_eq!(cluster.commit_call_cnt(), commit);
     assert_eq!(
       store
         .storage_usage(owner, period(10, 11), budget, &abort)

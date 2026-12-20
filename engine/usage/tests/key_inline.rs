@@ -2,8 +2,7 @@
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId};
 use anydb_usage::{
-  UsageKey, UsageTarget, decode_engine_key, decode_org_key, engine_hourly_key, flush_seq_key,
-  org_hourly_key,
+  UsageKey, decode_engine_key, decode_org_key, engine_hourly_key, org_hourly_key,
 };
 
 fn key() -> UsageKey {
@@ -27,7 +26,4 @@ fn prefix_with_never_spills_the_inline_key_buffer() {
   assert!(!org.spilled(), "org key escaped the inline buffer");
   let part = decode_org_key(&org).expect("org key");
   assert_eq!((part.org_id, part.bucket, part.node_id), (1, 7, 3));
-
-  let seq = flush_seq_key(UsageTarget::Sys, 3);
-  assert!(!seq.spilled(), "flush key escaped the inline buffer");
 }

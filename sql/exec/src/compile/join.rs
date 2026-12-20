@@ -111,6 +111,7 @@ where
           dag_stat: self.dag_stat.clone(),
         },
         sequence_state: self.sequence_state.clone(),
+        reorder_report: self.reorder_report.clone(),
       },
     );
     let child = compiler.build(right)?;
@@ -159,6 +160,7 @@ where
           dag_stat: self.dag_stat.clone(),
         },
         sequence_state: self.sequence_state.clone(),
+        reorder_report: self.reorder_report.clone(),
       },
     );
     let child = compiler.build(step)?;
@@ -172,9 +174,19 @@ where
     ))))
   }
 
-  fn build_join(&mut self, join: JoinNode) -> Result<PhysExec<B>> {
+  /// Whether the planner selected primary-key lookup join for `join_id`.
+  fn allow_pk_lookup(&self, join_id: PlanId) -> bool {
+    match self.reorder_report.as_deref() {
+      Some(report) if report.join_kind_li.contains_key(&join_id) => {
+        report.index_join_li.contains(&join_id)
+      }
+      _ => true,
+    }
+  }
+
+  fn build_join(&mut self, join_id: PlanId, join: JoinNode) -> Result<PhysExec<B>> {
     if matches!(join.kind, AstJoinKind::Inner | AstJoinKind::Cross) {
-      return self.build_join_with_filter(join, Vec::new());
+      return self.build_join_with_filter(join_id, join, Vec::new());
     }
     if let Some(PlanNode::Lateral { input, depth }) = self.plan.node(join.right).cloned() {
       return self.build_lateral_join(join, input, depth);
@@ -207,7 +219,7 @@ where
         }
       }
       let left_len = left.schema().len();
-      if !is_plain_unbounded_scan(&left)
+      if self.allow_pk_lookup(join_id)
         && as_pk_lookup_target(&right).is_some()
         && let Some(pk_join) = self.try_build_pk_lookup_join(PkLookupBuildReq {
           inner: &right,
@@ -252,6 +264,13 @@ where
       .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
       .with_spill(self.spill_manager(HASH_JOIN_WORK_MEM))
       .with_probe_spill(self.spill_manager(HASH_JOIN_WORK_MEM));
+    if let Some(hint) = self
+      .reorder_report
+      .as_deref()
+      .and_then(|report| report.runtime_filter_li.get(&join_id))
+    {
+      exec = exec.with_collation_is_binary(hint.collation_is_binary);
+    }
     if let Some(pred) = residual_pred { exec = exec.with_residual(pred); }
     Ok(PhysExec::<B>::HashJoin(Box::new(exec)))
   }
@@ -261,6 +280,7 @@ where
   /// hash keys.
   fn build_join_with_filter(
     &mut self,
+    join_id: PlanId,
     join: JoinNode,
     mut extra_pred_li: Vec<ExprId>,
   ) -> Result<PhysExec<B>> {
@@ -308,7 +328,7 @@ where
       ) {
       let (left_only_li, rest_li) = self.partition_left_conjunct_li(&conjunct_li, left_len);
       (
-        self.build_join_with_filter(left_join, left_only_li)?,
+        self.build_join_with_filter(join.left, left_join, left_only_li)?,
         rest_li,
       )
     } else {
@@ -336,7 +356,8 @@ where
     let left_len = left.schema().len();
     let (right_only_li, join_conjunct_li) =
       self.partition_right_conjunct_li(&join_conjunct_li, left_len);
-    if !is_plain_unbounded_scan(&left)
+    let allow_pk = self.allow_pk_lookup(join_id);
+    if allow_pk
       && as_pk_lookup_target(&right).is_some()
       && let Some(pk_join) = self.try_build_pk_lookup_join(PkLookupBuildReq {
         inner: &right,
@@ -363,8 +384,8 @@ where
         out_ty,
       ));
     }
-    if as_pk_lookup_target(&left).is_some()
-      && !is_plain_unbounded_scan(&right)
+    if allow_pk
+      && as_pk_lookup_target(&left).is_some()
       && let Some(pk_join) = self.try_build_pk_lookup_join(PkLookupBuildReq {
         inner: &left,
         inner_offset: 0,
@@ -406,6 +427,13 @@ where
     .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
     .with_spill(self.spill_manager(HASH_JOIN_WORK_MEM))
     .with_probe_spill(self.spill_manager(HASH_JOIN_WORK_MEM));
+    if let Some(hint) = self
+      .reorder_report
+      .as_deref()
+      .and_then(|report| report.runtime_filter_li.get(&join_id))
+    {
+      exec = exec.with_collation_is_binary(hint.collation_is_binary);
+    }
     if !residual_li.is_empty() {
       let pred_li = residual_li.iter().map(|expr| self.pred(*expr)).collect();
       exec = exec.with_residual(Predicate::And(pred_li));
@@ -628,165 +656,5 @@ where
       }
     }
     Ok(((build_key_li, probe_key_li), residual_li))
-  }
-
-  fn window_func(
-    &self,
-    item: &WindowItem,
-    lane: &Option<LaneInfo>,
-  ) -> Result<(WindowFuncSpec, SqlType)> {
-    match item.func {
-      WindowFunc::RowNumber => Ok((WindowFuncSpec::RowNumber, SqlType::Int8)),
-      WindowFunc::Rank => Ok((WindowFuncSpec::Rank, SqlType::Int8)),
-      WindowFunc::DenseRank => Ok((WindowFuncSpec::DenseRank, SqlType::Int8)),
-      WindowFunc::PercentRank => Ok((WindowFuncSpec::PercentRank, SqlType::Float8)),
-      WindowFunc::CumeDist => Ok((WindowFuncSpec::CumeDist, SqlType::Float8)),
-      WindowFunc::Ntile => {
-        let arg = item
-          .arg
-          .ok_or(Error::Invalid("ntile requires an argument"))?;
-        let raw = self.int_const(arg)?;
-        if raw <= 0 {
-          return Err(Error::InvalidArgument(
-            "argument of ntile must be greater than zero",
-          ));
-        }
-        let bucket = u32::try_from(raw).unwrap_or(u32::MAX);
-        Ok((WindowFuncSpec::Ntile(bucket), SqlType::Int8))
-      }
-      WindowFunc::Lag | WindowFunc::Lead => {
-        let arg_expr = item
-          .arg
-          .ok_or(Error::Invalid("lag/lead requires an argument"))?;
-        let arg = column_of(&PlanIr::as_ref(&self.plan), arg_expr)
-          .ok_or(Error::Unsupported("lag/lead over a non-column"))?;
-        let offset = self.offset_value(item.offset, true)?;
-        let default = match item.default {
-          Some(expr) => {
-            let slot = SlotValue {
-              param_li: self.param_li.clone(),
-              ..SlotValue::default()
-            };
-            Some(eval_expr_env(
-              &PlanIr::as_ref(&self.plan),
-              expr,
-              &[],
-              &slot,
-              self.env(),
-            )?)
-          }
-          None => None,
-        };
-        let ty = self.plan.as_ref().expr_ty(arg_expr).sql_type;
-        let spec = if item.func == WindowFunc::Lag {
-          WindowFuncSpec::Lag {
-            arg,
-            offset,
-            default,
-          }
-        } else {
-          WindowFuncSpec::Lead {
-            arg,
-            offset,
-            default,
-          }
-        };
-        Ok((spec, ty))
-      }
-      WindowFunc::FirstValue | WindowFunc::LastValue => {
-        let arg_expr = item
-          .arg
-          .ok_or(Error::Invalid("first_value/last_value requires an argument"))?;
-        let ty = self.plan.as_ref().expr_ty(arg_expr).sql_type;
-        let arg = self.window_arg(arg_expr, lane);
-        let spec = if item.func == WindowFunc::FirstValue {
-          WindowFuncSpec::FirstValue(arg)
-        } else {
-          WindowFuncSpec::LastValue(arg)
-        };
-        Ok((spec, ty))
-      }
-      WindowFunc::NthValue => {
-        let arg_expr = item
-          .arg
-          .ok_or(Error::Invalid("nth_value requires an argument"))?;
-        let offset_expr = item
-          .offset
-          .ok_or(Error::Invalid("nth_value requires an offset"))?;
-        let ty = self.plan.as_ref().expr_ty(arg_expr).sql_type;
-        Ok((
-          WindowFuncSpec::NthValue {
-            arg: self.window_arg(arg_expr, lane),
-            offset: self.window_arg(offset_expr, lane),
-          },
-          ty,
-        ))
-      }
-      WindowFunc::Aggregate(func) => {
-        let ty = match item.arg {
-          Some(arg) => agg_out_ty(func, Some(self.plan.as_ref().expr_ty(arg).sql_type)),
-          None => agg_out_ty(func, None),
-        };
-        if let Some(arg) = item.arg
-          && let Some(second) = item.offset
-        {
-          Ok((
-            WindowFuncSpec::AggregatePairExpr(
-              func,
-              self.window_arg(arg, lane),
-              self.window_arg(second, lane),
-            ),
-            ty,
-          ))
-        } else if let Some(arg) = item.arg
-          && let Some(col) = column_of(&PlanIr::as_ref(&self.plan), arg)
-        {
-          Ok((WindowFuncSpec::Aggregate(func, col), ty))
-        } else {
-          Ok((
-            WindowFuncSpec::AggregateExpr(func, item.arg.map(|expr| self.window_arg(expr, lane))),
-            ty,
-          ))
-        }
-      }
-    }
-  }
-
-  /// Binds one window argument, reading aggregate results from input columns
-  /// when the window sits above an aggregate.
-  fn window_arg(&self, expr: ExprId, lane: &Option<LaneInfo>) -> ScalarExpr {
-    let bound = self.expr(expr);
-    match lane {
-      Some((lane, base, index_li)) => {
-        ScalarExpr::lane_bound(bound, *lane, *base, index_li.clone())
-      }
-      None => bound,
-    }
-  }
-
-  fn window_order_type_li(&self, start: u32, end: u32) -> Result<Vec<SqlType>> {
-    let plan_ref = PlanIr::as_ref(&self.plan);
-    let key_li = plan_ref
-      .sort_key_li
-      .get(start as usize..end as usize)
-      .ok_or(Error::Invalid("window order range is out of range"))?;
-    Ok(
-      key_li
-        .iter()
-        .map(|key| plan_ref.expr_ty(key.expr).sql_type)
-        .collect(),
-    )
-  }
-
-  fn frame_spec(&self, frame: Option<WindowFrame>) -> Result<Option<FrameSpec>> {
-    let Some(frame) = frame else {
-      return Ok(None);
-    };
-    Ok(Some(FrameSpec {
-      unit: frame.unit,
-      start: self.frame_bound(frame.start)?,
-      end: frame.end.map(|bound| self.frame_bound(bound)).transpose()?,
-      exclusion: frame.exclusion,
-    }))
   }
 }

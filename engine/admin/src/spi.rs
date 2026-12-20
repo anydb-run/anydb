@@ -8,8 +8,6 @@ use core::{future::Future, num::NonZeroU32};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UserId};
 use anydb_org::{DbEngine, DbReceipt, DbRequest};
-use anydb_usage::{GapEvidence, RecoveryReport};
-use hio_sync::AbortToken;
 
 use crate::{
   error::Result,
@@ -512,16 +510,6 @@ pub trait UsageAdminSpi {
     &self,
     req: UsageDetailScanReq<'_>,
   ) -> impl Future<Output = Result<Page<UsageDetailRow>>>;
-
-  /// Reconciles one interrupted usage source from verified original evidence (platform only).
-  fn recover_usage_gap(
-    &self,
-    identity: &AdminIdentity,
-    engine: EngineKind,
-    evidence: GapEvidence,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> impl Future<Output = Result<RecoveryReport>>;
 }
 
 /// Confirmed per-user detail paired with its effective manifest watermark.

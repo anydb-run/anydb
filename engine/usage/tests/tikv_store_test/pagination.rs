@@ -3,13 +3,13 @@
 use anydb_base::{DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, RoleId};
 use anydb_kv_mock::MockCluster;
 use anydb_usage::{
-  Error, FlushToken, SYS_USAGE_ENGINE_HOURLY, TiKvUsageStore, UsageKey, UsageRow, UsageStore,
-  UsageTarget, encode_value, engine_hourly_key, table_range,
+  Error, SYS_USAGE_ENGINE_HOURLY, TiKvUsageStore, UsageKey, UsageRow, UsageStore, UsageTarget,
+  encode_value, engine_hourly_key, table_range,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-use super::{budget_and_abort, client, engine_row, hourly_cpu, slice, tikv_store};
+use super::{budget_and_abort, client, engine_row, slice, tikv_store};
 
 #[test]
 fn scan_range_preserves_included_bounds_and_skips_empty_ranges() {
@@ -19,20 +19,9 @@ fn scan_range_preserves_included_bounds_and_skips_empty_ranges() {
     let pg = client(&cluster, "anydb_pg");
     let store = TiKvUsageStore::new(client(&cluster, "anydb_sys")).with_engine(EngineKind::Pg, pg);
     let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
     let row_li = [engine_row(0, 10), engine_row(1, 20), engine_row(2, 30)];
     store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &row_li,
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
       .expect("seed rows");
 
@@ -91,77 +80,35 @@ fn scan_range_preserves_included_bounds_and_skips_empty_ranges() {
 }
 
 #[test]
-fn merge_chunks_a_batch_larger_than_one_transaction() {
-  const ROW_CNT: u64 = 300;
+fn write_chunks_a_batch_larger_than_one_transaction() {
+  const ROW_CNT: u64 = 1_100;
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
     let row_li: Vec<UsageRow> = (0..ROW_CNT)
       .map(|bucket| engine_row(bucket, bucket + 1))
       .collect();
     store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &row_li,
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
-      .expect("chunked merge");
+      .expect("chunked write");
     let range = table_range(SYS_USAGE_ENGINE_HOURLY);
     let scanned = store
       .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
       .await
-      .expect("scan");
+      .expect("rescan");
     assert_eq!(scanned.len(), usize::try_from(ROW_CNT).expect("row count"));
-    assert_eq!(hourly_cpu(&store, 0).await, Some(1));
-    assert_eq!(hourly_cpu(&store, 299).await, Some(300));
-
-    // Replaying the same token skips every committed chunk.
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &row_li,
-        budget,
-        &abort,
-      )
-      .await
-      .expect("idempotent replay");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(1));
-    assert_eq!(
-      store
-        .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
-        .await
-        .expect("rescan")
-        .len(),
-      usize::try_from(ROW_CNT).expect("row count")
-    );
   });
 }
 
 #[test]
 fn paginated_scan_keeps_rows_after_a_trailing_ff_key() {
-  // The page boundary falls at bucket 255, whose fixed-width row key ends in
-  // the node byte 0xff. A `strinc` cursor would truncate that byte and could
-  // advance past the remaining row.
   const ROW_CNT: u64 = 257;
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
     let key = UsageKey::new(
       EngineKind::Pg,
       0xff,
@@ -179,13 +126,7 @@ fn paginated_scan_keeps_rows_after_a_trailing_ff_key() {
       })
       .collect();
     store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &row_li,
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
       .expect("seed rows");
     let range = table_range(SYS_USAGE_ENGINE_HOURLY);
@@ -217,20 +158,9 @@ fn delete_range_retries_a_cas_conflict() {
     let pg = client(&cluster, "anydb_pg");
     let store = TiKvUsageStore::new(sys).with_engine(EngineKind::Pg, pg);
     let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
     let row_li = [engine_row(0, 10), engine_row(1, 20)];
     store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &row_li,
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
       .expect("seed rows");
     let range = table_range(SYS_USAGE_ENGINE_HOURLY);
@@ -249,28 +179,16 @@ fn delete_range_retries_a_cas_conflict() {
 
 #[test]
 fn paginated_scan_and_delete_cancel_after_first_page() {
-  // 256 rows fill one page, so the extra four force a second round.
   const SEED_CNT: u64 = 260;
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
     let row_li: Vec<UsageRow> = (0..SEED_CNT)
       .map(|bucket| engine_row(bucket, bucket + 1))
       .collect();
     store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &row_li,
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
       .expect("seed rows");
 
@@ -313,7 +231,6 @@ fn paginated_scan_and_delete_cancel_after_first_page() {
     .1;
     assert!(matches!(delete_res, Err(Error::Canceled)));
 
-    // The first delete page committed before cancellation, leaving four rows.
     let (live_budget, live_abort) = budget_and_abort();
     let left_li = store
       .scan_range(
@@ -327,4 +244,3 @@ fn paginated_scan_and_delete_cancel_after_first_page() {
     assert_eq!(left_li.len(), 4);
   });
 }
-

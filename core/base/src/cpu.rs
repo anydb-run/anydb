@@ -15,20 +15,39 @@ use std::{
 };
 
 use hio::{
-  rt::tuning::{SchedGroup, try_set_group_share},
   sync::{WatchRx, WatchTx, mpsc, watch},
-  time::{Sleep, sleep, try_cached_now_ns},
+  time::{Sleep, sleep},
 };
 use ihash::HashMap;
 
 use crate::{BoundedLru, Error, OrgId, Result, RoleId, UserId};
 
+mod clock;
 mod group;
+mod org;
+pub use clock::{FastClockKind, fast_clock_kind, fast_ns, is_thread_pinned, refresh_fast_clock};
+use clock::VERIFY_SLICE_NS;
 pub use group::{GroupCache, GroupCacheStat, GroupLookup, GroupPolicy};
+use org::{CurrentOrgScope, take_resolved_org};
+pub use org::{
+  ORG_WEIGHT_DEFAULT, OrgScheduler, current_org, org_charge, org_pause, org_sched_group,
+  org_set_weight, org_weight, register_resolved_org,
+};
 
 /// No wall-clock fallback: failed samples are not a valid billable duration.
 pub trait CpuClock {
   fn thread_ns() -> Result<u64>;
+}
+
+/// Calibrated user-space monotonic clock (`rdtsc` / `cntvct_el0` / `CLOCK_MONOTONIC` vDSO).
+#[derive(Debug)]
+pub struct MonotonicClock;
+
+impl CpuClock for MonotonicClock {
+  #[inline]
+  fn thread_ns() -> Result<u64> {
+    fast_ns()
+  }
 }
 
 #[derive(Debug)]
@@ -58,6 +77,9 @@ struct Segment {
   start: u64,
   remaining: u64,
   nested: u64,
+  /// Baseline `CLOCK_THREAD_CPUTIME_ID` sample for exact verification on long
+  /// slices or limit crossings; `u64::MAX` when verification is disabled.
+  verify_anchor: u64,
 }
 
 thread_local! {
@@ -65,11 +87,39 @@ thread_local! {
   static CURRENT:Cell<Option<Segment>>=const{Cell::new(None)};
 }
 
-fn elapsed(segment: Segment) -> Result<u64> {
+#[inline]
+fn raw_elapsed(segment: Segment) -> Result<u64> {
   (segment.read)()?
     .checked_sub(segment.start)
     .and_then(|n| n.checked_sub(segment.nested))
     .ok_or(Error::Internal("thread CPU clock moved backwards"))
+}
+
+struct SliceElapsed {
+  bill_ns: u64,
+  raw_ns: u64,
+  verified_anchor: Option<u64>,
+}
+
+#[inline]
+fn finish_elapsed(segment: Segment) -> Result<SliceElapsed> {
+  let fast = raw_elapsed(segment)?;
+  if segment.verify_anchor == u64::MAX || (fast < VERIFY_SLICE_NS && fast < segment.remaining) {
+    return Ok(SliceElapsed {
+      bill_ns: fast,
+      raw_ns: fast,
+      verified_anchor: None,
+    });
+  }
+  // Rare long-slice or limit-crossing path: verify against thread CPU time so
+  // OS preemption or blocking syscalls never trigger false CPU limits.
+  let thread_now = ThreadClock::thread_ns()?;
+  let thread_delta = thread_now.saturating_sub(segment.verify_anchor);
+  Ok(SliceElapsed {
+    bill_ns: fast.min(thread_delta),
+    raw_ns: fast,
+    verified_anchor: Some(thread_now),
+  })
 }
 
 /// Cooperative guard for VM loops, executor batches and pre-commit boundaries.
@@ -77,9 +127,17 @@ fn elapsed(segment: Segment) -> Result<u64> {
 pub fn checkpoint() -> Result<()> {
   if let Some(segment) = CURRENT.get()
     && segment.remaining != u64::MAX
-    && elapsed(segment)? >= segment.remaining
   {
-    return Err(Error::CpuLimit);
+    let fast = raw_elapsed(segment)?;
+    if fast >= segment.remaining {
+      if segment.verify_anchor == u64::MAX {
+        return Err(Error::CpuLimit);
+      }
+      let thread_delta = ThreadClock::thread_ns()?.saturating_sub(segment.verify_anchor);
+      if fast.min(thread_delta) >= segment.remaining {
+        return Err(Error::CpuLimit);
+      }
+    }
   }
   Ok(())
 }
@@ -88,296 +146,6 @@ struct Restore(Option<Segment>);
 impl Drop for Restore {
   fn drop(&mut self) {
     CURRENT.set(self.0);
-  }
-}
-
-/// Default relative scheduling weight of one organization on a contended core.
-pub const ORG_WEIGHT_DEFAULT: NonZeroU32 = match NonZeroU32::new(1_000) {
-  Some(weight) => weight,
-  None => NonZeroU32::MIN,
-};
-
-/// Window keeping an organization in the contention set after its last poll.
-const ORG_ACTIVE_WINDOW_NS: u64 = 20_000_000;
-/// Virtual-time slack before an organization yields to a competing organization.
-const ORG_QUANTUM_NS: u64 = 250_000;
-/// Longest cooperative pause inserted for one over-share organization.
-const ORG_MAX_PAUSE_NS: u64 = 2_000_000;
-/// Virtual-time threshold triggering a common-offset rebase.
-const ORG_REBASE_NS: u64 = 1_u64 << 50;
-/// First hio scheduling group reserved for per-organization foreground work.
-const ORG_GROUP_BASE: u8 = 3;
-/// Number of hio groups available for per-organization foreground work.
-const ORG_GROUP_CNT: usize = 5;
-
-#[derive(Debug, Clone, Copy)]
-struct OrgEntry {
-  weight: u32,
-  vruntime: u64,
-  last_active_ns: u64,
-}
-
-/// Per-core virtual-time scheduler among authenticated organizations.
-///
-/// CPU time is charged per organization instead of per connection or statement,
-/// so adding users, databases or connections inside one organization cannot
-/// raise its share against another organization. A lone active organization is
-/// never throttled; only competing organizations pay relative weight.
-#[derive(Debug, Default)]
-pub struct OrgScheduler {
-  entry: HashMap<OrgId, OrgEntry>,
-}
-
-impl OrgScheduler {
-  /// Creates an empty scheduler with default equal weights.
-  #[must_use]
-  pub fn new() -> Self {
-    Self::default()
-  }
-
-  /// Current relative weight of `org`, defaulting to equal weight.
-  #[must_use]
-  pub fn weight(&self, org: OrgId) -> NonZeroU32 {
-    self
-      .entry
-      .get(&org)
-      .and_then(|entry| NonZeroU32::new(entry.weight))
-      .unwrap_or(ORG_WEIGHT_DEFAULT)
-  }
-
-  /// Updates the relative weight of `org` without touching accumulated usage.
-  pub fn set_weight(&mut self, org: OrgId, weight: NonZeroU32) {
-    let entry = self.entry.entry(org).or_insert(OrgEntry {
-      weight: weight.get(),
-      vruntime: 0,
-      last_active_ns: 0,
-    });
-    entry.weight = weight.get();
-  }
-
-  #[inline]
-  fn active_at(entry: &OrgEntry, now_ns: u64) -> bool {
-    now_ns.saturating_sub(entry.last_active_ns) <= ORG_ACTIVE_WINDOW_NS
-  }
-
-  /// Whether `org` consumed CPU within the contention window.
-  #[must_use]
-  pub fn is_active(&self, org: OrgId, now_ns: u64) -> bool {
-    self
-      .entry
-      .get(&org)
-      .is_some_and(|entry| Self::active_at(entry, now_ns))
-  }
-
-  fn min_active(&self, now_ns: u64, skip: Option<OrgId>) -> Option<u64> {
-    self
-      .entry
-      .iter()
-      .filter(|(org, entry)| Some(**org) != skip && Self::active_at(entry, now_ns))
-      .map(|(_, entry)| entry.vruntime)
-      .min()
-  }
-
-  /// Marks `org` runnable and normalizes a returning organization.
-  pub fn begin(&mut self, org: OrgId, now_ns: u64) {
-    let was_active = self.is_active(org, now_ns);
-    if was_active {
-      if let Some(entry) = self.entry.get_mut(&org) {
-        entry.last_active_ns = now_ns;
-      }
-      return;
-    }
-    let floor = self.min_active(now_ns, Some(org)).unwrap_or(0);
-    let entry = self.entry.entry(org).or_insert(OrgEntry {
-      weight: ORG_WEIGHT_DEFAULT.get(),
-      vruntime: floor,
-      last_active_ns: now_ns,
-    });
-    entry.vruntime = floor;
-    entry.last_active_ns = now_ns;
-  }
-
-  /// Charges actual CPU nanoseconds consumed by `org`.
-  pub fn charge(&mut self, org: OrgId, used_ns: u64, now_ns: u64) {
-    self.begin(org, now_ns);
-    let contended = self.min_active(now_ns, Some(org)).is_some();
-    let Some(entry) = self.entry.get_mut(&org) else {
-      return;
-    };
-    if !contended {
-      // Without contention a lone organization may use all idle CPU.
-      entry.vruntime = 0;
-      return;
-    }
-    let scaled = u128::from(used_ns).saturating_mul(u128::from(ORG_WEIGHT_DEFAULT.get()))
-      / u128::from(entry.weight);
-    entry.vruntime = entry
-      .vruntime
-      .saturating_add(u64::try_from(scaled).unwrap_or(u64::MAX));
-    let Some(min) = self.min_active(now_ns, None) else {
-      return;
-    };
-    if min <= ORG_REBASE_NS {
-      return;
-    }
-    for entry in self.entry.values_mut() {
-      if Self::active_at(entry, now_ns) {
-        entry.vruntime = entry.vruntime.saturating_sub(min);
-      }
-    }
-  }
-
-  /// Returns how long `org` should pause so competing organizations can catch up.
-  ///
-  /// Zero means the organization may run immediately, including when it is the
-  /// only active organization on the core.
-  #[must_use]
-  pub fn pause_ns(&self, org: OrgId, now_ns: u64) -> u64 {
-    let Some(entry) = self
-      .entry
-      .get(&org)
-      .filter(|entry| Self::active_at(entry, now_ns))
-    else {
-      return 0;
-    };
-    let Some(min) = self.min_active(now_ns, Some(org)) else {
-      return 0;
-    };
-    if entry.vruntime <= min.saturating_add(ORG_QUANTUM_NS) {
-      return 0;
-    }
-    let excess = entry.vruntime - min;
-    let delay = u128::from(excess).saturating_mul(u128::from(entry.weight))
-      / u128::from(ORG_WEIGHT_DEFAULT.get());
-    let delay = u64::try_from(delay).unwrap_or(u64::MAX);
-    delay.clamp(1, ORG_MAX_PAUSE_NS)
-  }
-}
-
-#[derive(Default)]
-struct OrgGroupMap {
-  slot_li: [Option<OrgId>; ORG_GROUP_CNT],
-}
-
-impl OrgGroupMap {
-  fn group_of(&self, org: OrgId) -> Option<SchedGroup> {
-    let slot = self.slot_li.iter().position(|owner| *owner == Some(org))?;
-    SchedGroup::from_raw(ORG_GROUP_BASE + u8::try_from(slot).ok()?)
-  }
-}
-
-thread_local! {
-  static ORG_SCHED: RefCell<OrgScheduler> = RefCell::new(OrgScheduler::new());
-  static ORG_GROUP: RefCell<OrgGroupMap> = RefCell::new(OrgGroupMap::default());
-  static RESOLVED_ORG: Cell<Option<OrgId>> = const { Cell::new(None) };
-  static CURRENT_ORG: Cell<Option<OrgId>> = const { Cell::new(None) };
-}
-
-fn org_now_ns() -> Option<u64> {
-  try_cached_now_ns()
-}
-
-/// Updates the relative scheduling weight of one authenticated organization.
-pub fn org_set_weight(org: OrgId, weight: NonZeroU32) {
-  ORG_SCHED.with(|sched| sched.borrow_mut().set_weight(org, weight));
-  let group = ORG_GROUP.with(|groups| groups.borrow().group_of(org));
-  if let Some(group) = group {
-    let _ = try_set_group_share(group, weight);
-  }
-}
-
-/// Current relative scheduling weight of `org` on this core.
-#[must_use]
-pub fn org_weight(org: OrgId) -> NonZeroU32 {
-  ORG_SCHED.with(|sched| sched.borrow().weight(org))
-}
-
-/// Publishes the authenticated organization resolved by [`GroupPolicy::resolve`]
-/// so the next meter on this task captures it without changing engine call sites.
-pub fn register_resolved_org(org: OrgId) {
-  RESOLVED_ORG.set(Some(org));
-}
-
-fn take_resolved_org() -> Option<OrgId> {
-  RESOLVED_ORG.take()
-}
-
-/// Organization executing the current metered poll, if any.
-#[must_use]
-pub fn current_org() -> Option<OrgId> {
-  CURRENT_ORG.get()
-}
-
-/// hio scheduling group assigned to `org` for foreground work.
-///
-/// Up to [`ORG_GROUP_CNT`] active organizations get distinct WFQ groups so
-/// many connections from one organization cannot crowd another's RPC tasks.
-/// Excess organizations fall back to the shared foreground group while the
-/// cooperative virtual-time scheduler still bounds their overall CPU share.
-#[must_use]
-pub fn org_sched_group(org: OrgId) -> Option<SchedGroup> {
-  if org.get() == 0 {
-    return None;
-  }
-  let now_ns = org_now_ns()?;
-  let weight = org_weight(org);
-  let (group, assigned) = ORG_GROUP.with(|groups| {
-    let mut groups = groups.borrow_mut();
-    if let Some(group) = groups.group_of(org) {
-      return Some((group, false));
-    }
-    let slot = groups
-      .slot_li
-      .iter()
-      .position(Option::is_none)
-      .or_else(|| {
-        groups.slot_li.iter().position(|owner| {
-          owner
-            .is_some_and(|owner| !ORG_SCHED.with(|sched| sched.borrow().is_active(owner, now_ns)))
-        })
-      })?;
-    groups.slot_li[slot] = Some(org);
-    let group = SchedGroup::from_raw(ORG_GROUP_BASE + u8::try_from(slot).ok()?)?;
-    Some((group, true))
-  })?;
-  if assigned {
-    let _ = try_set_group_share(group, weight);
-  }
-  Some(group)
-}
-
-/// Marks `org` active and returns the cooperative pause needed before polling.
-pub fn org_pause(org: OrgId) -> u64 {
-  let Some(now_ns) = org_now_ns() else {
-    return 0;
-  };
-  ORG_SCHED.with(|sched| {
-    let mut sched = sched.borrow_mut();
-    sched.begin(org, now_ns);
-    sched.pause_ns(org, now_ns)
-  })
-}
-
-/// Charges actual thread CPU nanoseconds consumed by `org`.
-pub fn org_charge(org: OrgId, used_ns: u64) {
-  if let Some(now_ns) = org_now_ns() {
-    ORG_SCHED.with(|sched| sched.borrow_mut().charge(org, used_ns, now_ns));
-  }
-}
-
-struct CurrentOrgScope(Option<OrgId>);
-
-impl CurrentOrgScope {
-  #[inline]
-  fn enter(org: Option<OrgId>) -> Self {
-    Self(CURRENT_ORG.replace(org))
-  }
-}
-
-impl Drop for CurrentOrgScope {
-  #[inline]
-  fn drop(&mut self) {
-    CURRENT_ORG.set(self.0);
   }
 }
 
@@ -400,16 +168,42 @@ pub struct CpuMeter {
   read: fn() -> Result<u64>,
   shared: Option<Rc<SharedBudget>>,
   org: Option<OrgId>,
+  anchor: Cell<u64>,
 }
 
 impl CpuMeter {
   /// Standalone deployments without a group policy still collect CPU usage.
+  ///
+  /// Hot-path polling uses the calibrated user-space monotonic clock and
+  /// reserves `CLOCK_THREAD_CPUTIME_ID` for rare long-slice or limit-crossing
+  /// verification.
   pub fn new(group_ms: Option<NonZeroU32>) -> Self {
-    Self::with_clock_org::<ThreadClock>(group_ms, take_resolved_org())
+    let anchor = if group_ms.is_some() {
+      ThreadClock::thread_ns().unwrap_or(u64::MAX)
+    } else {
+      u64::MAX
+    };
+    Self::with_clock_org::<MonotonicClock>(group_ms, take_resolved_org(), anchor)
+  }
+
+  /// Creates an inline scalar meter with an explicit nanosecond budget.
+  ///
+  /// Avoids both `Rc<SharedBudget>` heap allocation and per-request
+  /// `CLOCK_THREAD_CPUTIME_ID` syscalls.
+  #[must_use]
+  pub fn from_scalar(used_ns: u64, limit_ns: u64) -> Self {
+    Self {
+      used: Cell::new(used_ns),
+      limit: limit_ns,
+      read: fast_ns,
+      shared: None,
+      org: take_resolved_org(),
+      anchor: Cell::new(u64::MAX),
+    }
   }
 
   pub fn with_clock<C: CpuClock>(group_ms: Option<NonZeroU32>) -> Self {
-    Self::with_clock_org::<C>(group_ms, None)
+    Self::with_clock_org::<C>(group_ms, None, u64::MAX)
   }
 
   /// Binds this meter to an authenticated organization for fair scheduling.
@@ -419,13 +213,18 @@ impl CpuMeter {
     self
   }
 
-  fn with_clock_org<C: CpuClock>(group_ms: Option<NonZeroU32>, org: Option<OrgId>) -> Self {
+  fn with_clock_org<C: CpuClock>(
+    group_ms: Option<NonZeroU32>,
+    org: Option<OrgId>,
+    anchor: u64,
+  ) -> Self {
     Self {
       used: Cell::new(0),
       limit: group_ms.map_or(u64::MAX, |n| u64::from(n.get()) * 1_000_000),
       read: C::thread_ns,
       shared: None,
       org,
+      anchor: Cell::new(anchor),
     }
   }
 
@@ -433,19 +232,58 @@ impl CpuMeter {
     self.used.get()
   }
 
+  /// Effective shared usage when children exist, otherwise this meter's local count.
+  #[inline]
+  pub fn budget_used_ns(&self) -> u64 {
+    self
+      .shared
+      .as_ref()
+      .map_or_else(|| self.used.get(), |shared| shared.used.get())
+  }
+
+  /// Effective group limit in nanoseconds (`u64::MAX` when unlimited).
+  #[inline]
+  pub fn limit_ns(&self) -> u64 {
+    self
+      .shared
+      .as_ref()
+      .map_or(self.limit, |shared| shared.limit.get())
+  }
+
+  /// Whether this meter currently holds a heap-allocated shared budget handle.
+  #[inline]
+  pub fn has_shared(&self) -> bool {
+    self.shared.is_some()
+  }
+
+  /// Releases the shared budget allocation when no child meter still holds it.
+  pub fn release_shared_if_idle(&mut self) -> bool {
+    if let Some(shared) = &self.shared
+      && Rc::strong_count(shared) == 1
+    {
+      self.shared = None;
+      return true;
+    }
+    self.shared.is_none()
+  }
+
   /// Clears accumulated usage and installs a new group limit.
   ///
-  /// Callers reuse one parent meter across sequential requests of a long
-  /// connection, so a steady request creates no new shared allocation.
+  /// Releases any idle shared budget handle back to inline scalar state.
   pub fn reset(&mut self, group_ms: Option<NonZeroU32>) {
     // A caller reusing a meter resolved the policy without constructing a new
     // meter, so discard any pending organization handoff.
     let _ = take_resolved_org();
     self.used.set(0);
     self.limit = group_ms.map_or(u64::MAX, |n| u64::from(n.get()) * 1_000_000);
+    self.anchor.set(u64::MAX);
     if let Some(shared) = &self.shared {
-      shared.used.set(0);
-      shared.limit.set(self.limit);
+      if Rc::strong_count(shared) == 1 {
+        self.shared = None;
+      } else {
+        shared.used.set(0);
+        shared.limit.set(self.limit);
+      }
     }
   }
 
@@ -472,6 +310,7 @@ impl CpuMeter {
       read: self.read,
       shared: Some(shared),
       org: self.org,
+      anchor: Cell::new(self.anchor.get()),
     }
   }
 
@@ -483,16 +322,16 @@ impl CpuMeter {
     self.used.set(self.used.get().saturating_add(used));
   }
 
+  /// Charges CPU measured outside this meter handle to both local and shared totals.
+  pub fn charge_external(&mut self, used: u64) {
+    self.used.set(self.used.get().saturating_add(used));
+    if let Some(shared) = &self.shared {
+      shared.used.set(shared.used.get().saturating_add(used));
+    }
+  }
+
   pub fn check(&self) -> Result<()> {
-    let used = self
-      .shared
-      .as_ref()
-      .map_or_else(|| self.used.get(), |shared| shared.used.get());
-    let limit = self
-      .shared
-      .as_ref()
-      .map_or(self.limit, |shared| shared.limit.get());
-    if used >= limit {
+    if self.budget_used_ns() >= self.limit_ns() {
       return Err(Error::CpuLimit);
     }
     Ok(())
@@ -505,19 +344,14 @@ impl CpuMeter {
   /// themselves. Call [`Self::check`] before starting new work.
   pub fn bill<T>(&mut self, f: impl FnOnce() -> T) -> Result<T> {
     let start = (self.read)()?;
-    let used = self
-      .shared
-      .as_ref()
-      .map_or_else(|| self.used.get(), |shared| shared.used.get());
-    let limit = self
-      .shared
-      .as_ref()
-      .map_or(self.limit, |shared| shared.limit.get());
+    let used = self.budget_used_ns();
+    let limit = self.limit_ns();
     let active = Segment {
       read: self.read,
       start,
       remaining: limit.saturating_sub(used),
       nested: 0,
+      verify_anchor: self.anchor.get(),
     };
     let mut restore = Restore(CURRENT.replace(Some(active)));
     let _org_scope = CurrentOrgScope::enter(self.org);
@@ -525,18 +359,25 @@ impl CpuMeter {
     let Some(segment) = CURRENT.get() else {
       return Err(Error::Internal("missing CPU segment"));
     };
-    let elapsed = elapsed(segment)?;
-    if let Some(org) = self.org {
-      org_charge(org, elapsed);
+    let measured = finish_elapsed(segment)?;
+    if let Some(new_anchor) = measured.verified_anchor {
+      self.anchor.set(new_anchor);
     }
-    self.used.set(self.used.get().saturating_add(elapsed));
+    if let Some(org) = self.org {
+      org_charge(org, measured.bill_ns);
+    }
+    self
+      .used
+      .set(self.used.get().saturating_add(measured.bill_ns));
     if let Some(shared) = &self.shared {
-      shared.used.set(shared.used.get().saturating_add(elapsed));
+      shared
+        .used
+        .set(shared.used.get().saturating_add(measured.bill_ns));
     }
     if let Some(outer) = &mut restore.0 {
       outer.nested = outer
         .nested
-        .saturating_add(elapsed)
+        .saturating_add(measured.raw_ns)
         .saturating_add(segment.nested);
     }
     Ok(value)
@@ -644,21 +485,14 @@ impl<const INTERRUPT: bool, F: Future> Future for MeasureFut<'_, INTERRUPT, F> {
         return Poll::Ready(Err(err));
       }
     };
-    let used = me
-      .meter
-      .shared
-      .as_ref()
-      .map_or_else(|| me.meter.used.get(), |shared| shared.used.get());
-    let limit = me
-      .meter
-      .shared
-      .as_ref()
-      .map_or(me.meter.limit, |shared| shared.limit.get());
+    let used = me.meter.budget_used_ns();
+    let limit = me.meter.limit_ns();
     let active = Segment {
       read: me.meter.read,
       start,
       remaining: limit.saturating_sub(used),
       nested: 0,
+      verify_anchor: me.meter.anchor.get(),
     };
     let mut restore = Restore(CURRENT.replace(Some(active)));
     let _org_scope = CurrentOrgScope::enter(me.meter.org);
@@ -668,27 +502,32 @@ impl<const INTERRUPT: bool, F: Future> Future for MeasureFut<'_, INTERRUPT, F> {
       me.publish_used();
       return Poll::Ready(Err(Error::Internal("missing CPU segment")));
     };
-    let elapsed = match elapsed(segment) {
-      Ok(elapsed) => elapsed,
+    let measured = match finish_elapsed(segment) {
+      Ok(measured) => measured,
       Err(err) => {
         me.publish_used();
         return Poll::Ready(Err(err));
       }
     };
+    if let Some(new_anchor) = measured.verified_anchor {
+      me.meter.anchor.set(new_anchor);
+    }
     if let Some(org) = me.meter.org {
-      org_charge(org, elapsed);
+      org_charge(org, measured.bill_ns);
     }
     me.meter
       .used
-      .set(me.meter.used.get().saturating_add(elapsed));
+      .set(me.meter.used.get().saturating_add(measured.bill_ns));
     if let Some(shared) = &me.meter.shared {
-      shared.used.set(shared.used.get().saturating_add(elapsed));
+      shared
+        .used
+        .set(shared.used.get().saturating_add(measured.bill_ns));
     }
     if let Some(outer) = &mut restore.0 {
       // Inline polling of an independent request must not charge its parent too.
       outer.nested = outer
         .nested
-        .saturating_add(elapsed)
+        .saturating_add(measured.raw_ns)
         .saturating_add(segment.nested);
     }
     // Publish on every poll so a parent cancellation observes the latest child CPU.

@@ -4,10 +4,10 @@ use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlic
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
-  DAY_MS, FlushToken, HOUR_MS, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
-  SYS_USAGE_ORG_DAILY, TiKvUsageStore, UsageCounter, UsageKey, UsageRow, UsageStore, UsageTarget,
-  UsageTotal, active_bucket_key, decode_engine_key, decode_org_key, encode_total_value,
-  encode_value, engine_daily_key, engine_hourly_key, org_daily_key, table_range,
+  DAY_MS, HOUR_MS, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_ORG_DAILY,
+  TiKvUsageStore, UsageCounter, UsageKey, UsageRow, UsageStore, UsageTarget, UsageTotal,
+  active_bucket_key, decode_engine_key, decode_org_key, encode_total_value, encode_value,
+  engine_daily_key, engine_hourly_key, org_daily_key, table_range,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
@@ -117,17 +117,11 @@ fn sweep(end_bucket: u64) -> Retention {
       value: KeyBuf::new(),
     });
     store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token(),
-        &row_li,
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
       .expect("seed engine rows");
     store
-      .merge_target(UsageTarget::Sys, token(), &row_li, budget, &abort)
+      .write_target(UsageTarget::Sys, &row_li, budget, &abort)
       .await
       .expect("seed sys rows");
     store
@@ -192,14 +186,6 @@ fn sweep(end_bucket: u64) -> Retention {
         .collect(),
     }
   })
-}
-
-fn token() -> FlushToken {
-  FlushToken {
-    node_id: NODE,
-    boot_epoch: 3,
-    seq: 1,
-  }
 }
 
 #[test]

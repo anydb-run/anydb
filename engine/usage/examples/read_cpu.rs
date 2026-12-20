@@ -1,5 +1,4 @@
 //! Read a closed CPU period from an existing deployment as a trusted service.
-//! Supply the confirmed boundary from the source, never from the local clock.
 use std::{
   env, error,
   io::{Write, stdout},
@@ -38,26 +37,10 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     let store = TiKvUsageStore::new(transport.client_for_slot(KeyspaceSlot::Sys)?)
       .with_engine(engine, transport.client_for_slot(slot)?);
     let abort = AbortSource::new();
-    let mut source_li = store
-      .source_progress(engine, TimeoutBudget::empty(), &abort.token())
-      .await?;
     let usage = store
       .cpu_usage(period, TimeoutBudget::empty(), &abort.token())
       .await?;
-    source_li.sort_unstable_by_key(|source| source.node_id);
     let mut out = stdout().lock();
-    for source in source_li {
-      writeln!(
-        out,
-        "source {} {:?} epoch={} seq={} chunks={}/{}",
-        source.node_id,
-        source.progress,
-        source.boot_epoch,
-        source.seq,
-        source.committed_chunk_cnt(),
-        source.chunk_cnt,
-      )?;
-    }
     for (user, ns) in usage {
       writeln!(out, "{} {ns}", user.map_or(0, |id| id.get()))?;
     }

@@ -9,7 +9,7 @@ use ihash::{HashSet, HashSetExt};
 
 use super::{
   ReorderContext, SubtreeOut,
-  cost::has_equi_conjunct,
+  cost::{estimate_subtree_row_cnt, has_equi_conjunct},
   optimize_subtree,
   outer_remap::remap_outer_ref_in_plan,
   remap::{
@@ -20,7 +20,7 @@ use super::{
 use crate::{
   ir::{AggregateNode, JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot, WindowNode},
   opt::{
-    join::JoinKindPlan,
+    join::{JoinKindPlan, index_lookup_join_cost},
     splitter::{conjunct_li, visit_expr},
   },
 };
@@ -341,6 +341,20 @@ pub(super) fn optimize_barrier_join(
     JoinKindPlan::HashJoin
   };
   ctx.join_kind_li.insert(id, phys_kind);
+  if join.kind == JoinKind::Left
+    && !is_lateral_right
+    && phys_kind == JoinKindPlan::HashJoin
+    && matches!(plan.node(join.right), Some(PlanNode::Scan(_)))
+  {
+    let plan_ref = plan.as_ref();
+    let left_rows = estimate_subtree_row_cnt(&plan_ref, join.left, ctx.stats);
+    let right_rows = estimate_subtree_row_cnt(&plan_ref, join.right, ctx.stats);
+    let sel = 1.0 / right_rows.max(1.0);
+    let hash_cost = left_rows + right_rows;
+    if index_lookup_join_cost(left_rows, right_rows, sel) < hash_cost {
+      ctx.index_join_li.insert(id);
+    }
+  }
 
   let total_width = match (join.kind, left_out.width, right_out.width) {
     (JoinKind::Semi | JoinKind::AntiSemi, Some(lw), _) => Some(lw),

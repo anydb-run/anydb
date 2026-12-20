@@ -3,14 +3,14 @@ use anydb_base::{
   DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, TimeoutBudget, UsageSlice, UserId,
 };
 use anydb_kv::KvClient;
-use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN};
+use anydb_tuple::ID_LEN;
 use hio_sync::AbortToken;
-use ihash::HashMap;
+use ihash::{HashMap, HashSet};
 
 use crate::{
   Error, HOUR_MS, Result, SYS_USAGE_CPU_HOURLY, TiKvUsageStore, UsageOwner, UsageRow, UsageTarget,
   cancel::{cold_fut, race},
-  owner::{TAIL_LEN, Window, append, validate_row},
+  owner::{CPU_USER_OFFSET, Window, append, validate_row},
   rollup::DEFAULT_USAGE_CAP,
   tikv::Snapshot,
 };
@@ -25,18 +25,11 @@ pub(crate) fn validate_value(value: &[u8]) -> Result<()> {
   decode(value).map(|_| ())
 }
 
-pub(crate) fn merge(row: &UsageRow, existing: Option<&[u8]>) -> Result<KeyBuf> {
-  validate_row(row, SYS_USAGE_CPU_HOURLY)?;
-  let base = existing.map(decode).transpose()?.unwrap_or_default();
-  let total = base
-    .checked_add(decode(&row.value)?)
-    .ok_or(Error::CorruptValue)?;
-  Ok(KeyBuf::from_slice(&total.to_be_bytes()))
-}
-
+/// Cumulative per-hour CPU totals kept in memory for node-exclusive blind overwrites.
 #[derive(Default)]
 pub(crate) struct CpuBatch {
   pending: HashMap<Window, u128>,
+  dirty: HashSet<Window>,
 }
 
 impl CpuBatch {
@@ -49,28 +42,65 @@ impl CpuBatch {
       return false;
     };
     let window = (owner, slice.window_start_ms / HOUR_MS);
-    *self.pending.entry(window).or_default() += u128::from(slice.cpu_ns);
+    let total = self.pending.entry(window).or_default();
+    *total = total.saturating_add(u128::from(slice.cpu_ns));
+    self.dirty.insert(window);
     true
   }
 
   pub(crate) fn is_empty(&self) -> bool {
-    self.pending.is_empty()
+    self.dirty.is_empty()
   }
 
   pub(crate) fn high_water(&self) -> bool {
     self.pending.len() >= DEFAULT_USAGE_CAP / 2
   }
 
-  pub(crate) fn append(&self, batch_li: &mut Vec<(UsageTarget, Vec<UsageRow>)>) {
-    for (&(owner, hour), ns) in &self.pending {
-      append(batch_li, owner, owner.cpu_key(hour), &ns.to_be_bytes());
+  pub(crate) fn needs_rotate(&self) -> bool {
+    self.pending.len() >= DEFAULT_USAGE_CAP
+  }
+
+  pub(crate) fn append_dirty(
+    &self,
+    node_id: u64,
+    boot_epoch: u64,
+    batch_li: &mut Vec<(UsageTarget, Vec<UsageRow>)>,
+  ) {
+    for &window @ (owner, hour) in &self.dirty {
+      let Some(&ns) = self.pending.get(&window) else {
+        continue;
+      };
+      append(
+        batch_li,
+        owner,
+        owner.cpu_key(hour, node_id, boot_epoch),
+        &ns.to_be_bytes(),
+      );
     }
   }
 
   pub(crate) fn commit_target(&mut self, target: UsageTarget) {
     self
+      .dirty
+      .retain(|(owner, _)| UsageTarget::Engine(owner.engine) != target);
+  }
+
+  /// Drops clean entries older than `min_hour` after an hour rollover flush.
+  pub(crate) fn prune_before(&mut self, min_hour: u64) {
+    self
       .pending
-      .retain(|(owner, _), _| UsageTarget::Engine(owner.engine) != target);
+      .retain(|key, _| key.1 >= min_hour || self.dirty.contains(key));
+  }
+
+  /// Drops all entries once every dirty entry has been flushed for segment rotation.
+  pub(crate) fn clear_if_clean(&mut self) -> bool {
+    if !self.dirty.is_empty() {
+      return false;
+    }
+    self.pending.clear();
+    self.pending.shrink_to_fit();
+    self.dirty.shrink_to_fit();
+    true
   }
 }
 
@@ -105,8 +135,8 @@ impl UsagePeriod {
 }
 
 impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
-  /// Return nanoseconds per user. None represents unknown attribution.
-  /// A database total is the sum of these entries, never another billable row.
+  /// Return nanoseconds per user across all node/epoch rows.
+  /// `None` represents unknown attribution.
   ///
   /// # Errors
   /// Rejects unconfirmed intervals, malformed rows, overflow and read failures.
@@ -144,14 +174,15 @@ impl<B: KvClient> Snapshot<'_, B> {
     mut visit: impl FnMut(Option<UserId>, u128) -> Result<()>,
   ) -> Result<()> {
     let range = KeyRange::with_bound(
-      KeyBound::Included(owner.cpu_key(period.begin_hour).to_vec()),
-      KeyBound::Excluded(owner.cpu_key(period.end_hour).to_vec()),
+      KeyBound::Included(owner.cpu_hour_prefix(period.begin_hour).to_vec()),
+      KeyBound::Excluded(owner.cpu_hour_prefix(period.end_hour).to_vec()),
     );
     self
       .scan(&range, |row| {
+        validate_row(&row, SYS_USAGE_CPU_HOURLY)?;
         let raw = row
           .key
-          .get(PREFIX_LEN + TAIL_LEN - ID_LEN..)
+          .get(CPU_USER_OFFSET..CPU_USER_OFFSET + ID_LEN)
           .ok_or(Error::CorruptValue)?;
         let user = u64::from_be_bytes(raw.try_into().map_err(|_| Error::CorruptValue)?);
         visit(

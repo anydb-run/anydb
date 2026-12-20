@@ -8,9 +8,7 @@ use anydb_base::{
   DatabaseId, EngineKind, Error as BaseError, KeyRange, OrgId, RoleId, TimeoutBudget, UsageSlice,
 };
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_usage::{
-  Error, FlushToken, UsageKey, UsageRow, UsageStore, UsageTarget, channel, decode_value,
-};
+use anydb_usage::{Error, UsageKey, UsageRow, UsageStore, UsageTarget, channel, decode_value};
 use hio::{Either, MockRuntime};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use support::MemoryUsageStore;
@@ -294,10 +292,9 @@ struct FlakyStore {
 }
 
 impl UsageStore for FlakyStore {
-  async fn merge_target(
+  async fn write_target(
     &self,
     target: UsageTarget,
-    token: FlushToken,
     row_li: &[UsageRow],
     budget: TimeoutBudget,
     abort: &AbortToken,
@@ -307,7 +304,7 @@ impl UsageStore for FlakyStore {
     }
     self
       .inner
-      .merge_target(target, token, row_li, budget, abort)
+      .write_target(target, row_li, budget, abort)
       .await
   }
 
@@ -342,8 +339,8 @@ fn failed_flush_keep_pending_delta_for_retry() {
     store.fail.set(true);
     let (budget, token) = budget_and_abort();
     assert!(collector.flush(&store, budget, &token).await.is_err());
-    // The batch left the rollup and is in flight under one fixed token.
-    assert!(collector.rollup().is_empty());
+    // Pending deltas remain in the rollup until the blind overwrite succeeds.
+    assert!(!collector.rollup().is_empty());
     assert_eq!(store.inner.len(), 0);
     let start = Instant::now();
     let interval = Duration::from_secs(60);
@@ -439,8 +436,8 @@ fn drain_limit_counts_non_billable_slices() {
   );
 }
 
-/// One recorded `merge_target` attempt.
-type MergeCall = (UsageTarget, FlushToken, Vec<UsageRow>);
+/// One recorded `write_target` attempt.
+type WriteCall = (UsageTarget, Vec<UsageRow>);
 
 /// Store that parks the first write on a gate and records every attempt.
 struct GateStore {
@@ -448,7 +445,7 @@ struct GateStore {
   pause: Cell<bool>,
   entered: Notify,
   release: Notify,
-  call_li: RefCell<Vec<MergeCall>>,
+  call_li: RefCell<Vec<WriteCall>>,
 }
 
 impl GateStore {
@@ -464,25 +461,21 @@ impl GateStore {
 }
 
 impl UsageStore for GateStore {
-  async fn merge_target(
+  async fn write_target(
     &self,
     target: UsageTarget,
-    token: FlushToken,
     row_li: &[UsageRow],
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> anydb_usage::Result<()> {
-    self
-      .call_li
-      .borrow_mut()
-      .push((target, token, row_li.to_vec()));
+    self.call_li.borrow_mut().push((target, row_li.to_vec()));
     if self.pause.get() {
       self.entered.notify_one();
       self.release.notified().await;
     }
     self
       .inner
-      .merge_target(target, token, row_li, budget, abort)
+      .write_target(target, row_li, budget, abort)
       .await
   }
 
@@ -572,11 +565,10 @@ fn dropped_flush_future_retries_the_same_token() {
       5
     );
     let call_li = store.call_li.borrow();
-    // Pg is retried first with the parked token, then the parked Sys batch lands.
+    // Pg is retried identically and Sys lands cleanly on the retry pass.
     assert_eq!(call_li.len(), 3);
     assert_eq!(call_li[1].0, parked[0].0);
-    assert_eq!(call_li[1].1, parked[0].1, "the same FlushToken must retry");
-    assert_eq!(call_li[1].2, parked[0].2, "no delta may be lost");
+    assert_eq!(call_li[1].1, parked[0].1, "no delta may be lost");
     assert_eq!(call_li[2].0, UsageTarget::Sys);
     assert!(collector.rollup().is_empty());
     assert_eq!(store.inner.len(), 5);
@@ -587,7 +579,7 @@ fn dropped_flush_future_retries_the_same_token() {
 struct FaultStore {
   inner: MemoryUsageStore,
   fail_target: Cell<Option<UsageTarget>>,
-  call_li: RefCell<Vec<MergeCall>>,
+  call_li: RefCell<Vec<WriteCall>>,
 }
 
 impl FaultStore {
@@ -605,24 +597,20 @@ impl FaultStore {
 }
 
 impl UsageStore for FaultStore {
-  async fn merge_target(
+  async fn write_target(
     &self,
     target: UsageTarget,
-    token: FlushToken,
     row_li: &[UsageRow],
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> anydb_usage::Result<()> {
-    self
-      .call_li
-      .borrow_mut()
-      .push((target, token, row_li.to_vec()));
+    self.call_li.borrow_mut().push((target, row_li.to_vec()));
     if self.fail_target.get() == Some(target) {
       return Err(Error::ChannelClosed);
     }
     self
       .inner
-      .merge_target(target, token, row_li, budget, abort)
+      .write_target(target, row_li, budget, abort)
       .await
   }
 
@@ -696,26 +684,26 @@ fn failed_target_does_not_block_healthy_export() {
     let (budget, token) = budget_and_abort();
     let (sink_res, ()) = hio::join(sink.flush(), async {
       assert!(collector.flush(&store, budget, &token).await.is_err());
-      let pg_token = store
+      let first_pg_rows = store
         .call_li
         .borrow()
         .iter()
         .find(|call| call.0 == pg_target)
-        .map(|call| call.1)
+        .map(|call| call.1.len())
         .expect("first pg attempt");
 
       sink.record_slice(slice(30, 2_000));
       sink.record_slice(engine_slice(EngineKind::MariaDb, 40, 2_000));
       assert!(collector.flush(&store, budget, &token).await.is_err());
-      let retried_token = store
+      let retried_pg_rows = store
         .call_li
         .borrow()
         .iter()
         .rev()
         .find(|call| call.0 == pg_target)
-        .map(|call| call.1)
+        .map(|call| call.1.len())
         .expect("pg retry");
-      assert_eq!(pg_token, retried_token, "failed target keeps its token");
+      assert_eq!(first_pg_rows, retried_pg_rows, "failed target keeps all dirty rows");
       // Healthy targets advanced while Pg was still failing.
       assert_eq!(
         engine_hourly_cpu(&store.inner, EngineKind::MariaDb, 0),

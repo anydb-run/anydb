@@ -5,7 +5,7 @@
 //! through `hio::select`, so an aborted or expired flush stops at the next
 //! await point instead of waiting for the backend to answer.
 
-use core::{future::Future, pin::Pin};
+use core::future::Future;
 use std::time::Instant;
 
 use anydb_base::{ColdStack, TimeoutBudget, cold_stack};
@@ -32,16 +32,6 @@ where
   Fut: Future,
 {
   cold_stack(make())
-}
-
-/// Builds and heap-pins a cold future inside a non-inlined frame.
-#[inline(never)]
-pub(crate) fn boxed_fut<F, Fut>(make: F) -> Pin<Box<Fut>>
-where
-  F: FnOnce() -> Fut,
-  Fut: Future,
-{
-  Box::pin(make())
 }
 
 /// Runs one operation, racing it against the timeout budget and abort token.

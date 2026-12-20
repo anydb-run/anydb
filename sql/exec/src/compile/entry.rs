@@ -40,6 +40,8 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = TiKvClient> {
   pub sequence_state: Option<Rc<RefCell<SequenceState<B>>>>,
   /// Session effect collector carrying the statement time zone.
   pub effect: Option<Rc<RefCell<EvalEffect>>>,
+  /// Planner join-algorithm and runtime-filter decisions for this plan.
+  pub reorder_report: Option<Rc<ReorderReport>>,
 }
 
 /// Build context of one DML leaf.
@@ -249,6 +251,8 @@ where
   /// Leaf executors pre-built during compile-time property checks (such as
   /// `runtime_ordered_input`) so single-consumption leaf builders are called once.
   prebuilt_leaf: HashMap<PlanId, PhysExec<B>>,
+  /// Planner join-algorithm and runtime-filter decisions for this plan.
+  reorder_report: Option<Rc<ReorderReport>>,
   /// Compile-time dialect marker.
   _dialect: PhantomData<D>,
 }

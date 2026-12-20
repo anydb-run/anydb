@@ -493,10 +493,11 @@ fn read_u48(raw: &[u8]) -> Option<u64> {
   Some(u64::from_be_bytes(buf))
 }
 
-/// Reads one big-endian `u64`.
+/// Reads one big-endian `u64`, requiring an exact 8-byte slice.
 #[inline]
 pub(crate) fn read_u64(raw: &[u8]) -> Option<u64> {
-  raw.get(..8)?.try_into().ok().map(u64::from_be_bytes)
+  let bytes: [u8; 8] = raw.try_into().ok()?;
+  Some(u64::from_be_bytes(bytes))
 }
 
 /// Whether `cursor` already reached the exclusive scan bound.

@@ -77,45 +77,6 @@ pub fn sidecar_object_byte(key: &[u8], value: &[u8]) -> u64 {
   u64::try_from(byte).unwrap_or(u64::MAX)
 }
 
-/// Whether `key` is one physical GIN sidecar row under `prefix`.
-///
-/// A GIN index shares its physical prefix with the regular secondary-index
-/// entries `TableStore` maintains, so a bare tag test would charge those row
-/// entries twice. The family tags and their fixed layouts are checked here:
-/// chunk `0x00`, document `0x02`, handle `0x03`, delta `0x04` and document
-/// vector `0x06`. Tags `0x01` and `0x05` are scan bounds, never stored rows.
-#[must_use]
-pub fn is_gin_sidecar_key(prefix: &[u8], key: &[u8]) -> bool {
-  let Some(body) = key.strip_prefix(prefix) else {
-    return false;
-  };
-  let Some((&tag, rest)) = body.split_first() else {
-    return false;
-  };
-  match tag {
-    0x00 => rest.len() >= 7 && rest[rest.len() - 7] == 0x01,
-    0x02 | 0x06 => rest.len() == 8,
-    0x03 => rest.len() >= 2 && rest[0] <= 1,
-    0x04 => rest.len() >= 16 && rest[0] == 1 && rest[rest.len() - 15] == 0x01,
-    _ => false,
-  }
-}
-
-/// Whether `key` is one physical HNSW sidecar row under `prefix`.
-///
-/// Graph adjacency, vectors, tombstones, pending queue, metadata, state,
-/// handle mapping and reverse mapping share the index prefix with regular
-/// secondary entries, so the family tags are checked here as well.
-#[must_use]
-pub fn is_hnsw_sidecar_key(prefix: &[u8], key: &[u8]) -> bool {
-  let Some(body) = key.strip_prefix(prefix) else {
-    return false;
-  };
-  body
-    .first()
-    .is_some_and(|tag| matches!(tag, b'a' | b'v' | b'd' | b'q' | b'm' | b's' | b'h' | b'r'))
-}
-
 /// Encodes one owner record. Zero owner means the unassigned holder.
 #[must_use]
 pub fn encode_usage_owner(owner: Option<u64>, byte: u64) -> [u8; OWNER_RECORD_LEN] {

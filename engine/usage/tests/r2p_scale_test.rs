@@ -1,4 +1,4 @@
-//! Dual-layout activity directory, streaming scans and restart-safe flushing.
+//! Dual-layout activity directory, streaming scans and blind-overwrite flushing.
 
 use core::{cell::Cell, slice};
 
@@ -6,11 +6,10 @@ use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlic
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
-  ACTIVE_SHARD_CNT, DAY_MS, Error, FlushToken, SYS_USAGE_ACTIVE_BUCKET, SYS_USAGE_ENGINE_DAILY,
-  SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_FLUSH_SEQ, TiKvUsageStore, UsageKey, UsageRollup,
-  UsageRollupCfg, UsageRow, UsageStore, UsageTarget, active_bucket_key, active_shard,
-  active_shard_range, decode_active_key, decode_engine_key, encode_value, engine_daily_key,
-  flush_seq_key, flush_shard, org_retention_range, table_range,
+  ACTIVE_SHARD_CNT, DAY_MS, Error, SYS_USAGE_ACTIVE_BUCKET, SYS_USAGE_ENGINE_DAILY,
+  SYS_USAGE_ENGINE_HOURLY, TiKvUsageStore, UsageKey, UsageRollup, UsageRollupCfg, UsageRow,
+  UsageStore, UsageTarget, active_bucket_key, active_shard, active_shard_range, decode_active_key,
+  decode_engine_key, encode_value, engine_daily_key, org_retention_range, table_range,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
@@ -31,14 +30,6 @@ fn tikv_store() -> TiKvUsageStore<MockTiKvClient> {
 fn budget_and_abort() -> (TimeoutBudget, AbortToken) {
   let source = AbortSource::new();
   (TimeoutBudget::empty(), source.token())
-}
-
-fn token(seq: u64) -> FlushToken {
-  FlushToken {
-    node_id: 9,
-    boot_epoch: 7,
-    seq,
-  }
 }
 
 fn slice(org_id: u64, bucket: u64, cpu_us: u64) -> UsageSlice {
@@ -107,24 +98,6 @@ fn activity_directory_spreads_sixteen_shards_and_decodes_every_key() {
 }
 
 #[test]
-fn flush_sequence_key_is_one_row_per_writer_and_shard_matches() {
-  let sys = flush_seq_key(UsageTarget::Sys, 9);
-  let pg = flush_seq_key(UsageTarget::Engine(EngineKind::Pg), 9);
-  assert_ne!(sys, pg);
-  assert_eq!(
-    &sys[anydb_tuple::PREFIX_LEN..anydb_tuple::PREFIX_LEN + 1],
-    &[flush_shard(UsageTarget::Sys, 9)]
-  );
-  assert_eq!(
-    &pg[anydb_tuple::PREFIX_LEN..anydb_tuple::PREFIX_LEN + 2],
-    &[
-      flush_shard(UsageTarget::Engine(EngineKind::Pg), 9),
-      EngineKind::Pg as u8 + 1
-    ]
-  );
-}
-
-#[test]
 fn streaming_scan_never_buffers_the_whole_range() {
   const ROW_CNT: u64 = 300;
   let runtime = MockRuntime::new().expect("runtime");
@@ -135,13 +108,7 @@ fn streaming_scan_never_buffers_the_whole_range() {
       .map(|bucket| engine_row(5, bucket, bucket + 1))
       .collect();
     store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token(1),
-        &row_li,
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
       .expect("seed rows");
     let calls = Cell::new(0_usize);
@@ -161,7 +128,6 @@ fn streaming_scan_never_buffers_the_whole_range() {
       .await
       .expect("stream");
     assert_eq!(visited, usize::try_from(ROW_CNT).expect("row count"));
-    // 256 rows fit one page, so 300 rows must cross a page boundary.
     assert_eq!(calls.get(), visited);
 
     let stop = store
@@ -178,53 +144,6 @@ fn streaming_scan_never_buffers_the_whole_range() {
 }
 
 #[test]
-fn restart_overwrites_one_sequence_row_without_leaking() {
-  let runtime = MockRuntime::new().expect("runtime");
-  runtime.block_on(async {
-    let store = tikv_store();
-    let (budget, abort) = budget_and_abort();
-    let row = engine_row(5, 0, 10);
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token(1),
-        slice::from_ref(&row),
-        budget,
-        &abort,
-      )
-      .await
-      .expect("first boot");
-    let restarted = FlushToken {
-      node_id: 9,
-      boot_epoch: 8,
-      seq: 1,
-    };
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        restarted,
-        &[row],
-        budget,
-        &abort,
-      )
-      .await
-      .expect("restarted boot");
-    let seq_li = store
-      .scan_range(
-        UsageTarget::Engine(EngineKind::Pg),
-        &table_range(SYS_USAGE_FLUSH_SEQ),
-        budget,
-        &abort,
-      )
-      .await
-      .expect("sequence scan");
-    assert_eq!(seq_li.len(), 1, "a restart must overwrite the old row");
-    let state = anydb_usage::decode_flush_state(&seq_li[0].value).expect("flush state");
-    assert_eq!((state.boot_epoch, state.seq), (8, 1));
-  });
-}
-
-#[test]
 fn activity_marker_replay_is_an_idempotent_put() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
@@ -235,26 +154,12 @@ fn activity_marker_replay_is_an_idempotent_put() {
       key: active_bucket_key(5, 1),
       value: KeyBuf::new(),
     };
-    // A second process may announce the same org-hour with a new token; the
-    // empty presence value must be overwritten, never decoded as a bill.
     store
-      .merge_target(
-        UsageTarget::Sys,
-        token(1),
-        slice::from_ref(&row),
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Sys, slice::from_ref(&row), budget, &abort)
       .await
       .expect("first marker");
     store
-      .merge_target(
-        UsageTarget::Sys,
-        token(2),
-        slice::from_ref(&row),
-        budget,
-        &abort,
-      )
+      .write_target(UsageTarget::Sys, slice::from_ref(&row), budget, &abort)
       .await
       .expect("replayed marker");
     let row_li = store
@@ -277,12 +182,9 @@ fn expired_sweep_visits_only_orgs_in_the_activity_window() {
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
-    // Org 5 is active at bucket 1; org 6 has an expired bill but no
-    // activity marker, so the sweep must never reach it.
     store
-      .merge_target(
+      .write_target(
         UsageTarget::Engine(EngineKind::Pg),
-        token(1),
         &[
           engine_row(5, 1, 10),
           engine_row(5, 100, 20),
@@ -300,7 +202,7 @@ fn expired_sweep_visits_only_orgs_in_the_activity_window() {
       value: KeyBuf::new(),
     };
     store
-      .merge_target(UsageTarget::Sys, token(2), &[active], budget, &abort)
+      .write_target(UsageTarget::Sys, &[active], budget, &abort)
       .await
       .expect("seed activity marker");
 
@@ -343,8 +245,6 @@ fn expired_sweep_visits_only_orgs_in_the_activity_window() {
       .await
       .expect("activity scan");
     assert!(active_li.is_empty());
-    // Ten hours are not one complete day, so the daily sweep deletes nothing:
-    // the hour bound must never be reused as a day bound.
     let daily_li = store
       .scan_range(
         UsageTarget::Engine(EngineKind::Pg),
@@ -365,7 +265,6 @@ fn expired_sweep_visits_only_orgs_in_the_activity_window() {
           && key.org_id == 5
           && day == 0)
     );
-    // The retention range helper is the exact per-org delete window.
     let retention = org_retention_range(SYS_USAGE_ENGINE_HOURLY, 5, 10);
     assert!(retention.contains(engine_row(5, 9, 1).key.as_slice()));
     assert!(!retention.contains(engine_row(5, 10, 1).key.as_slice()));
@@ -401,7 +300,6 @@ fn high_water_marks_and_detail_degradation_keep_the_org_bill() -> anydb_usage::R
   rollup.ingest(slice(3, 0, 30));
   assert_eq!(rollup.hourly_cnt(), 2, "detail is bounded");
   assert!(rollup.dropped_pending_cnt() > 0);
-  // The saturated detail map must not drop the org-level total.
   assert_eq!(rollup.org_total(3).expect("org total").sql_cpu_us, 30);
   assert_eq!(rollup.org_total(1).expect("org total").sql_cpu_us, 10);
   assert_eq!(rollup.active_cnt(), 3);

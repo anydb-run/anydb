@@ -1,7 +1,5 @@
 //! Sparse occupancy deltas. A change at t contributes until the end of its
-//! UTC hour. Both components are additive across writers and partial flushes.
-use core::mem::swap;
-
+//! UTC hour. Both components are additive across node/epoch rows.
 use anydb_base::{KeyBound, KeyRange, TimeoutBudget, UserId};
 use anydb_catalog::{ZONE_USAGE_BEGIN, ZONE_USAGE_END};
 use anydb_kv::KvClient;
@@ -16,7 +14,7 @@ use crate::{
   Error, HOUR_MS, Result, TiKvUsageStore, UsagePeriod, UsageRow, UsageTarget,
   cancel::{cold_fut, race},
   key::{SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY, prefix_with},
-  owner::{TAIL_LEN, UsageOwner, Window, append, validate_row},
+  owner::{TAIL_LEN, UsageOwner, Window, append, usage_hour_from_key, validate_row},
   rollup::DEFAULT_USAGE_CAP,
   tikv::Snapshot,
 };
@@ -26,11 +24,7 @@ mod gap;
 pub use batch::StorageBatch;
 use gap::decode_gap;
 pub use gap::{StorageGap, StorageGapKind, StorageOpening, StorageReport, StorageState};
-pub(crate) use gap::{merge_gap, validate_gap_value};
 
-/// Decimal MB, matching the metering API.
-pub const STORAGE_THRESHOLD: u64 = 128_000_000;
-const MINUTE_MS: u64 = 60_000;
 #[repr(C)]
 #[derive(Clone, Copy, Default, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct Change {
@@ -56,10 +50,6 @@ impl Change {
     })
   }
 
-  fn large(self) -> bool {
-    self.net.get().unsigned_abs() >= u128::from(STORAGE_THRESHOLD)
-  }
-
   fn is_zero(self) -> bool {
     self.net.get() == 0 && self.weighted.get() == 0
   }
@@ -67,17 +57,6 @@ impl Change {
 
 pub(crate) fn validate_value(value: &[u8]) -> Result<()> {
   Change::decode(value).map(|_| ())
-}
-
-pub(crate) fn merge(row: &UsageRow, existing: Option<&[u8]>) -> Result<KeyBuf> {
-  validate_row(row, SYS_USAGE_STORAGE_HOURLY)?;
-  let delta = Change::decode(&row.value)?;
-  let base = existing
-    .map(Change::decode)
-    .transpose()?
-    .unwrap_or_default();
-  let merged = base.add(delta.net.get(), delta.weighted.get())?;
-  Ok(KeyBuf::from_slice(merged.as_bytes()))
 }
 
 /// Confirmed opening storage balance checkpoint per holder and UTC hour.
@@ -93,6 +72,7 @@ const _: () = assert!(SYS_USAGE_STORAGE_GAP < SYS_USAGE_STORAGE_CHECKPOINT);
 const OWNER_BYTES_LEN: usize = TAIL_LEN - ID_LEN;
 /// Encoded holder prefix width without the user: org, engine, db.
 const HOLDER_PREFIX_LEN: usize = OWNER_BYTES_LEN - ID_LEN;
+const HOLDER_OFFSET: usize = PREFIX_LEN + TAIL_LEN - 2 * ID_LEN;
 
 fn owner_bytes_of(owner: UsageOwner) -> [u8; OWNER_BYTES_LEN] {
   let mut out = [0_u8; OWNER_BYTES_LEN];
@@ -107,10 +87,6 @@ pub(crate) fn row_owner_bytes(key: &[u8]) -> Result<&[u8]> {
   key
     .get(PREFIX_LEN..PREFIX_LEN + OWNER_BYTES_LEN)
     .ok_or(Error::CorruptValue)
-}
-
-pub(crate) fn owner_blocked(blocked: &[KeyBuf], owner: &[u8]) -> bool {
-  blocked.iter().any(|entry| entry.as_slice() == owner)
 }
 
 /// Half-open key range of every ledger row belonging to one org.
@@ -134,20 +110,11 @@ fn checkpoint_key(owner_bytes: &[u8], hour: u64) -> Result<KeyBuf> {
   owner_hour_key(SYS_USAGE_STORAGE_CHECKPOINT, owner_bytes, hour)
 }
 
-fn owner_hour_range(
-  table: i64,
-  owner_bytes: &[u8],
-  begin_hour: u64,
-  end_hour: u64,
-) -> Result<KeyRange> {
-  Ok(KeyRange::with_bound(
-    KeyBound::Included(owner_hour_key(table, owner_bytes, begin_hour)?.to_vec()),
-    KeyBound::Excluded(owner_hour_key(table, owner_bytes, end_hour)?.to_vec()),
-  ))
-}
-
 fn checkpoint_range(owner_bytes: &[u8], begin_hour: u64, end_hour: u64) -> Result<KeyRange> {
-  owner_hour_range(SYS_USAGE_STORAGE_CHECKPOINT, owner_bytes, begin_hour, end_hour)
+  Ok(KeyRange::with_bound(
+    KeyBound::Included(owner_hour_key(SYS_USAGE_STORAGE_CHECKPOINT, owner_bytes, begin_hour)?.to_vec()),
+    KeyBound::Excluded(owner_hour_key(SYS_USAGE_STORAGE_CHECKPOINT, owner_bytes, end_hour)?.to_vec()),
+  ))
 }
 
 fn decode_checkpoint(value: &[u8]) -> Result<u64> {
@@ -176,11 +143,6 @@ pub struct StorageObject {
 }
 
 /// One committed transition of a logical object's holder and encoded size.
-///
-/// The caller supplies the durable holder on both sides. An update or delete
-/// committed by another session must pass the object's holder, never the
-/// session that issued the statement. `None` means the object was absent on
-/// that side. Expiry and transfer use their logical effective time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageTransition {
   /// Effective time of the committed transition in Unix milliseconds.
@@ -227,9 +189,6 @@ impl StorageTransition {
 }
 
 /// Uncommitted storage transitions of one transaction.
-///
-/// Only [`Self::commit`] applies them to a batch. Dropping this value leaves
-/// no billing effect, matching a rolled back transaction.
 #[derive(Default)]
 pub struct StorageTxn {
   transition_li: Vec<StorageTransition>,
@@ -249,8 +208,7 @@ impl StorageTxn {
   /// Applies every staged transition atomically to `batch`.
   ///
   /// # Errors
-  /// Rejects the whole transaction when any transition is late, exceeds the
-  /// batch capacity or overflows a counter. The batch stays unchanged.
+  /// Rejects the whole transaction when any transition is invalid or overflows.
   pub fn commit(self, batch: &mut StorageBatch) -> Result<()> {
     batch.record_all(&self.transition_li)
   }
@@ -272,8 +230,7 @@ pub struct StorageUsage {
 }
 
 impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
-  /// Read only change rows. Static gaps, including month boundaries, cost
-  /// one multiplication each and never create rows.
+  /// Read only change rows, aggregating all node/epoch rows per hour.
   ///
   /// # Errors
   /// Rejects unconfirmed intervals, impossible balances and malformed rows.
@@ -314,13 +271,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     .await?
   }
 
-  /// Persist confirmed opening balance checkpoints for every holder in `range`.
-  ///
-  /// The scan is page bounded and only touches rows older than `cutoff_hour`.
-  /// A checkpoint is written before its holder's expired ledger rows may be
-  /// deleted, and an already present checkpoint at `cutoff_hour` is kept.
-  /// Returns owners with an unresolved gap before `cutoff_hour`; neither their
-  /// checkpoint nor their expired ledger rows may advance.
+  /// Persist confirmed opening balance checkpoints for every holder in `org_id`.
   pub(crate) async fn checkpoint_storage(
     &self,
     target: UsageTarget,
@@ -328,32 +279,16 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     cutoff_hour: u64,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> Result<Vec<KeyBuf>> {
+  ) -> Result<()> {
     if cutoff_hour == 0 {
-      return Ok(Vec::new());
+      return Ok(());
     }
     let range = ledger_org_range(SYS_USAGE_STORAGE_HOURLY, org_id);
-    let gap_range = ledger_org_range(SYS_USAGE_STORAGE_GAP, org_id);
     cold_fut(|| {
       race(budget, abort, async {
         let snapshot = self.snapshot(target, budget, abort).await?;
-        let mut blocked = Vec::<KeyBuf>::new();
-        snapshot
-          .scan(&gap_range, |row| {
-            validate_row(&row, SYS_USAGE_STORAGE_GAP)?;
-            if row_hour(&row)? >= cutoff_hour {
-              return Ok(());
-            }
-            decode_gap(&row.value)?;
-            let owner = row_owner_bytes(&row.key)?;
-            if !owner_blocked(&blocked, owner) {
-              blocked.push(KeyBuf::from_slice(owner));
-            }
-            Ok(())
-          })
-          .await?;
         let Some((mut cursor, _)) = range.try_to_kv_bounds() else {
-          return Ok(blocked);
+          return Ok(());
         };
         let mut seen: Option<KeyBuf> = None;
         let mut pending: Option<PendingCheckpoint> = None;
@@ -373,32 +308,28 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
               }
               seen = Some(KeyBuf::from_slice(owner));
             }
-            let hour = row_hour(&row)?;
+            let hour = row_hour(&row, SYS_USAGE_STORAGE_HOURLY)?;
             if hour >= cutoff_hour {
               continue;
             }
             if pending.is_none() {
-              pending = Some(if owner_blocked(&blocked, owner) {
-                PendingCheckpoint::Done
-              } else {
-                let latest = snapshot
-                  .latest_checkpoint_from(owner, cutoff_hour.saturating_add(1))
-                  .await?;
-                match latest {
-                  Some((cp_hour, _)) if cp_hour == cutoff_hour => PendingCheckpoint::Done,
-                  Some((cp_hour, opening)) => PendingCheckpoint::Active {
-                    owner: KeyBuf::from_slice(owner),
-                    base_hour: cp_hour,
-                    opening,
-                    delta: 0,
-                  },
-                  None => PendingCheckpoint::Active {
-                    owner: KeyBuf::from_slice(owner),
-                    base_hour: 0,
-                    opening: 0,
-                    delta: 0,
-                  },
-                }
+              let latest = snapshot
+                .latest_checkpoint_from(owner, cutoff_hour.saturating_add(1))
+                .await?;
+              pending = Some(match latest {
+                Some((cp_hour, _)) if cp_hour == cutoff_hour => PendingCheckpoint::Done,
+                Some((cp_hour, opening)) => PendingCheckpoint::Active {
+                  owner: KeyBuf::from_slice(owner),
+                  base_hour: cp_hour,
+                  opening,
+                  delta: 0,
+                },
+                None => PendingCheckpoint::Active {
+                  owner: KeyBuf::from_slice(owner),
+                  base_hour: 0,
+                  opening: 0,
+                  delta: 0,
+                },
               });
             }
             if let Some(PendingCheckpoint::Active {
@@ -421,7 +352,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
             .finish_checkpoint(target, finish, cutoff_hour, budget, abort)
             .await?;
         }
-        Ok(blocked)
+        Ok(())
       })
     })
     .await?
@@ -458,8 +389,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     Ok(())
   }
 
-  /// Read all executors and holders using a single MVCC timestamp. Only
-  /// storage needs pre-period rows, to reconstruct idle opening balances.
+  /// Read all executors and holders using a single MVCC timestamp.
   ///
   /// # Errors
   /// Rejects missing coverage, inconsistent counters and failed reads.
@@ -480,11 +410,11 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     .await?
   }
 
-  /// Require durable coverage from every writer in this engine. Read the
-  /// checkpoints and all counters from the same snapshot.
+  /// Read database usage through `[begin_hour, end_hour)` guarded by the
+  /// snapshot's wall-clock settleable hour.
   ///
   /// # Errors
-  /// Rejects an empty directory, incomplete hours and invalid data.
+  /// Rejects incomplete hours and invalid data.
   pub async fn confirmed_usage(
     &self,
     owner: UsageOwner,
@@ -508,7 +438,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           db_id: owner.db_id,
           begin_hour,
           end_hour,
-          confirmed_until_hour: snapshot.confirmed_hour().await?,
+          confirmed_until_hour: snapshot.confirmed_hour(),
         };
         period.owner()?;
         snapshot.read_usage(period, owner).await
@@ -532,7 +462,7 @@ impl<B: KvClient> Snapshot<'_, B> {
       return Ok(None);
     };
     validate_row(&row, SYS_USAGE_STORAGE_CHECKPOINT)?;
-    let hour = row_hour(&row)?;
+    let hour = row_hour(&row, SYS_USAGE_STORAGE_CHECKPOINT)?;
     let opening = decode_checkpoint(&row.value)?;
     Ok(Some((hour, opening)))
   }
@@ -550,7 +480,7 @@ impl<B: KvClient> Snapshot<'_, B> {
   /// Distinct holders present in one storage ledger table under `owner`.
   async fn holder_user_li(&self, table: i64, owner: UsageOwner) -> Result<Vec<Option<UserId>>> {
     let bytes = owner_bytes_of(owner);
-    let mut prefix = prefix_with(table, TAIL_LEN);
+    let mut prefix = prefix_with(table, HOLDER_PREFIX_LEN);
     prefix.extend_from_slice(&bytes[..HOLDER_PREFIX_LEN]);
     let db_range = KeyRange::prefix_range(&prefix);
     let Some((db_begin, db_end)) = db_range.try_to_kv_bounds() else {
@@ -587,9 +517,8 @@ impl<B: KvClient> Snapshot<'_, B> {
         ..owner
       };
       let next_bytes = owner_bytes_of(next_owner);
-      let mut next = prefix_with(table, TAIL_LEN);
+      let mut next = prefix_with(table, OWNER_BYTES_LEN);
       next.extend_from_slice(&next_bytes);
-      next.extend_from_slice(&0_u64.to_be_bytes());
       next_begin = next.to_vec();
     }
     Ok(user_li)
@@ -640,22 +569,10 @@ impl<B: KvClient> Snapshot<'_, B> {
         user_id: user,
         ..owner
       };
-      let (cp_hour, opening) = self
-        .latest_checkpoint(user_owner, period.begin_hour.saturating_add(1))
-        .await?
-        .unwrap_or((0, 0));
-      let range = KeyRange::with_bound(
-        KeyBound::Included(user_owner.storage_key(cp_hour).to_vec()),
-        KeyBound::Excluded(user_owner.storage_key(period.end_hour).to_vec()),
-      );
-      let mut balance = Balance::new(period.begin_hour, opening);
-      self
-        .scan(&range, |row| {
-          validate_row(&row, SYS_USAGE_STORAGE_HOURLY)?;
-          balance.apply(row_hour(&row)?, Change::decode(&row.value)?)
-        })
+      let opening = self.opening_byte(user_owner, period.begin_hour).await?;
+      let storage = self
+        .read_storage(user_owner, period.begin_hour, period.end_hour, opening)
         .await?;
-      let storage = balance.finish(period.end_hour)?;
       if storage != StorageUsage::default() {
         share.entry(user).or_default().storage = storage;
       }
@@ -676,17 +593,8 @@ pub struct Share {
   pub storage_state: StorageState,
 }
 
-const HOLDER_OFFSET: usize = PREFIX_LEN + TAIL_LEN - 2 * ID_LEN;
-
-fn row_hour(row: &UsageRow) -> Result<u64> {
-  Ok(u64::from_be_bytes(
-    row
-      .key
-      .get(HOLDER_OFFSET + ID_LEN..)
-      .ok_or(Error::CorruptValue)?
-      .try_into()
-      .map_err(|_| Error::CorruptValue)?,
-  ))
+fn row_hour(row: &UsageRow, table: i64) -> Result<u64> {
+  usage_hour_from_key(&row.key, table)
 }
 
 struct Balance {
@@ -705,7 +613,6 @@ impl Balance {
   }
 
   fn apply(&mut self, hour: u64, change: Change) -> Result<()> {
-    // Rows are unique and ordered. Earlier rows only affect opening size.
     if hour >= self.cursor {
       let occupancy = (u128::from(self.byte) * u128::from(HOUR_MS))
         .checked_add_signed(change.weighted.get())

@@ -2,23 +2,20 @@
 
 use anydb_base::{KeyBound, KeyRange, TimeoutBudget};
 use anydb_kv::KvClient;
-use anydb_tuple::{KeyBuf, PREFIX_LEN};
 use hio_sync::AbortToken;
 
 use super::{Balance, Change, StorageUsage, row_hour};
 use crate::{
-  Error, HOUR_MS, Result, TiKvUsageStore, UsageOwner, UsageRow, UsageTarget,
+  Error, HOUR_MS, Result, TiKvUsageStore, UsageOwner, UsageTarget,
   cancel::{cold_fut, race},
   key::{SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY},
-  owner::{TAIL_LEN, validate_row},
+  owner::validate_row,
   tikv::Snapshot,
 };
 
 /// Reason an hour's storage accounting is explicitly incomplete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageGapKind {
-  /// A local committed storage change was rejected before persistence.
-  Rejected,
   /// Replaying or sealing a storage batch could not be applied.
   Replay,
 }
@@ -26,7 +23,6 @@ pub enum StorageGapKind {
 impl StorageGapKind {
   pub(super) const fn bit(self) -> u8 {
     match self {
-      Self::Rejected => 1,
       Self::Replay => 2,
     }
   }
@@ -40,46 +36,15 @@ pub struct StorageGap {
   pub kind: StorageGapKind,
 }
 
-impl StorageGap {
-  /// Tail shared by one holder's hourly ledger and gap keys.
-  pub(crate) fn key_tail(key: &[u8]) -> Result<&[u8]> {
-    if key.len() != PREFIX_LEN + TAIL_LEN {
-      return Err(Error::CorruptValue);
-    }
-    Ok(&key[PREFIX_LEN..])
-  }
-
-  /// Clears gap bits proven supplemented by a matching hourly ledger row.
-  /// Returns `None` when nothing changes, an empty key to delete the row, or
-  /// the remaining bits to keep.
-  pub(crate) fn clear_evidence(row: &UsageRow, existing: Option<&[u8]>) -> Result<Option<KeyBuf>> {
-    validate_row(row, SYS_USAGE_STORAGE_GAP)?;
-    let clear = decode_gap(&row.value)?;
-    let Some(existing) = existing else {
-      return Ok(None);
-    };
-    let current = decode_gap(existing)?;
-    let remaining = current & !clear;
-    if remaining == current {
-      return Ok(None);
-    }
-    Ok(Some(if remaining == 0 {
-      KeyBuf::new()
-    } else {
-      KeyBuf::from_slice(&[remaining])
-    }))
-  }
-}
-
 /// Whole-period completeness of one storage reading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StorageState {
-  /// Every hour is covered by trusted progress and has no explicit gap.
+  /// Every hour is covered by wall-clock + grace window and has no explicit gap.
   #[default]
   Confirmed,
-  /// Trusted progress covers the range, but explicit gap evidence remains.
+  /// Settleable window covers the range, but explicit gap evidence remains.
   Missing,
-  /// The range extends past trusted confirmed progress.
+  /// The range extends past the settleable UTC hour.
   Unconfirmed,
 }
 
@@ -95,7 +60,7 @@ impl StorageState {
   }
 }
 
-const GAP_BITS: u8 = 3;
+const GAP_BITS: u8 = 2;
 
 pub(super) fn decode_gap(value: &[u8]) -> Result<u8> {
   let [bits] = value else {
@@ -105,21 +70,6 @@ pub(super) fn decode_gap(value: &[u8]) -> Result<u8> {
     return Err(Error::CorruptValue);
   }
   Ok(*bits)
-}
-
-pub(crate) fn validate_gap_value(value: &[u8]) -> Result<()> {
-  decode_gap(value).map(|_| ())
-}
-
-pub(crate) fn merge_gap(row: &UsageRow, existing: Option<&[u8]>) -> Result<KeyBuf> {
-  validate_row(row, SYS_USAGE_STORAGE_GAP)?;
-  let bits = decode_gap(&row.value)?;
-  let base = existing.map(decode_gap).transpose()?.unwrap_or(0);
-  let merged = base | bits;
-  if existing.map(|value| value.first().copied()) == Some(Some(merged)) {
-    return Ok(KeyBuf::new());
-  }
-  Ok(KeyBuf::from_slice(&[merged]))
 }
 
 /// Trusted persistent opening state read from one snapshot.
@@ -159,7 +109,7 @@ impl StorageReport {
     !self.gap_li.is_empty()
   }
 
-  /// Whether the requested end extends past trusted progress.
+  /// Whether the requested end extends past the settleable hour.
   #[must_use]
   pub fn is_unconfirmed(&self, end_hour: u64) -> bool {
     end_hour > self.confirmed_until_hour
@@ -167,8 +117,7 @@ impl StorageReport {
 }
 
 impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
-  /// Read trusted persistent opening capacity and confirmed time for a range.
-  /// Uses one snapshot and never writes or recomputes from wall time.
+  /// Read persistent opening capacity and settleable hour from one snapshot.
   ///
   /// # Errors
   /// Rejects invalid identities, overflow and failed reads.
@@ -189,7 +138,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           .snapshot(UsageTarget::Engine(owner.engine), budget, abort)
           .await?;
         let opening_byte = snapshot.opening_byte(owner, begin_hour).await?;
-        let confirmed_until_hour = snapshot.confirmed_hour_opt().await?.unwrap_or(0);
+        let confirmed_until_hour = snapshot.confirmed_hour();
         Ok(StorageOpening {
           opening_byte,
           confirmed_until_hour,
@@ -199,8 +148,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     .await?
   }
 
-  /// Read a complete storage report from one snapshot. Missing and
-  /// unconfirmed intervals stay explicit instead of turning into zero usage.
+  /// Read a complete storage report from one snapshot.
   ///
   /// # Errors
   /// Rejects invalid identities, malformed rows, overflow and failed reads.
@@ -222,7 +170,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           .snapshot(UsageTarget::Engine(owner.engine), budget, abort)
           .await?;
         let opening_byte = snapshot.opening_byte(owner, begin_hour).await?;
-        let confirmed_until_hour = snapshot.confirmed_hour_opt().await?.unwrap_or(0);
+        let confirmed_until_hour = snapshot.confirmed_hour();
         let gap_li = snapshot
           .gap_li_from_checkpoint(owner, begin_hour, end_hour)
           .await?;
@@ -266,11 +214,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     })
     .await?
   }
-
 }
 
 impl<B: KvClient> Snapshot<'_, B> {
-  /// Explicit gaps since the latest checkpoint affecting `begin_hour`.
   pub(super) async fn gap_li_from_checkpoint(
     &self,
     owner: UsageOwner,
@@ -284,6 +230,7 @@ impl<B: KvClient> Snapshot<'_, B> {
     self.scan_gap_li(owner, gap_begin, end_hour).await
   }
 
+  /// Sums all node/epoch rows across `[base_hour, begin_hour)` into the opening byte balance.
   pub(super) async fn opening_byte(&self, owner: UsageOwner, begin_hour: u64) -> Result<u64> {
     if begin_hour == 0 {
       return Ok(0);
@@ -293,19 +240,27 @@ impl<B: KvClient> Snapshot<'_, B> {
       .await?
       .unwrap_or((0, 0));
     let range = KeyRange::with_bound(
-      KeyBound::Included(owner.storage_key(base_hour).to_vec()),
-      KeyBound::Excluded(owner.storage_key(begin_hour).to_vec()),
+      KeyBound::Included(owner.storage_hour_prefix(base_hour).to_vec()),
+      KeyBound::Excluded(owner.storage_hour_prefix(begin_hour).to_vec()),
     );
-    let mut balance = Balance::new(base_hour, opening);
+    let mut delta = 0_i128;
     self
       .scan(&range, |row| {
         validate_row(&row, SYS_USAGE_STORAGE_HOURLY)?;
-        balance.apply(row_hour(&row)?, Change::decode(&row.value)?)
+        let change = Change::decode(&row.value)?;
+        delta = delta
+          .checked_add(change.net.get())
+          .ok_or(Error::CorruptValue)?;
+        Ok(())
       })
       .await?;
-    Ok(balance.byte)
+    let total = i128::from(opening)
+      .checked_add(delta)
+      .ok_or(Error::CorruptValue)?;
+    u64::try_from(total).map_err(|_| Error::CorruptValue)
   }
 
+  /// Aggregates all node/epoch rows per UTC hour in `[begin_hour, end_hour)`.
   pub(super) async fn read_storage(
     &self,
     owner: UsageOwner,
@@ -314,16 +269,37 @@ impl<B: KvClient> Snapshot<'_, B> {
     opening_byte: u64,
   ) -> Result<StorageUsage> {
     let range = KeyRange::with_bound(
-      KeyBound::Included(owner.storage_key(begin_hour).to_vec()),
-      KeyBound::Excluded(owner.storage_key(end_hour).to_vec()),
+      KeyBound::Included(owner.storage_hour_prefix(begin_hour).to_vec()),
+      KeyBound::Excluded(owner.storage_hour_prefix(end_hour).to_vec()),
     );
     let mut balance = Balance::new(begin_hour, opening_byte);
+    let mut cur_hour: Option<u64> = None;
+    let mut cur_change = Change::default();
     self
       .scan(&range, |row| {
         validate_row(&row, SYS_USAGE_STORAGE_HOURLY)?;
-        balance.apply(row_hour(&row)?, Change::decode(&row.value)?)
+        let hour = row_hour(&row, SYS_USAGE_STORAGE_HOURLY)?;
+        let change = Change::decode(&row.value)?;
+        match cur_hour {
+          Some(prev) if prev == hour => {
+            cur_change = cur_change.add(change.net.get(), change.weighted.get())?;
+          }
+          Some(prev) => {
+            balance.apply(prev, cur_change)?;
+            cur_hour = Some(hour);
+            cur_change = change;
+          }
+          None => {
+            cur_hour = Some(hour);
+            cur_change = change;
+          }
+        }
+        Ok(())
       })
       .await?;
+    if let Some(prev) = cur_hour {
+      balance.apply(prev, cur_change)?;
+    }
     balance.finish(end_hour)
   }
 
@@ -344,51 +320,40 @@ impl<B: KvClient> Snapshot<'_, B> {
     self
       .scan(&range, |row| {
         validate_row(&row, SYS_USAGE_STORAGE_GAP)?;
-        row_li.push((row_hour(&row)?, decode_gap(&row.value)?));
+        row_li.push((row_hour(&row, SYS_USAGE_STORAGE_GAP)?, decode_gap(&row.value)?));
         Ok(())
       })
       .await?;
-    let mut open = [None::<(u64, u64)>; 2];
+    let mut open: Option<(u64, u64)> = None;
     let mut gap_li = Vec::new();
-    let mut push = |kind: StorageGapKind, hour: u64, open: &mut [Option<(u64, u64)>; 2]| {
-      let slot = &mut open[match kind {
-        StorageGapKind::Rejected => 0,
-        StorageGapKind::Replay => 1,
-      }];
-      match slot {
-        Some((begin, last)) if *last + 1 == hour => *last = hour,
+    for (hour, bits) in row_li {
+      if bits & StorageGapKind::Replay.bit() == 0 {
+        continue;
+      }
+      match open {
+        Some((_, last)) if last + 1 == hour => {
+          if let Some((_, ref mut end)) = open {
+            *end = hour;
+          }
+        }
         Some((begin, last)) => {
           gap_li.push(StorageGap {
-            begin_hour: *begin,
-            end_hour: *last + 1,
-            kind,
+            begin_hour: begin,
+            end_hour: last + 1,
+            kind: StorageGapKind::Replay,
           });
-          *slot = Some((hour, hour));
+          open = Some((hour, hour));
         }
-        None => *slot = Some((hour, hour)),
-      }
-    };
-    for (hour, bits) in row_li {
-      if bits & StorageGapKind::Rejected.bit() != 0 {
-        push(StorageGapKind::Rejected, hour, &mut open);
-      }
-      if bits & StorageGapKind::Replay.bit() != 0 {
-        push(StorageGapKind::Replay, hour, &mut open);
+        None => open = Some((hour, hour)),
       }
     }
-    for (kind, slot) in [StorageGapKind::Rejected, StorageGapKind::Replay]
-      .into_iter()
-      .zip(open)
-    {
-      if let Some((begin, last)) = slot {
-        gap_li.push(StorageGap {
-          begin_hour: begin,
-          end_hour: last + 1,
-          kind,
-        });
-      }
+    if let Some((begin, last)) = open {
+      gap_li.push(StorageGap {
+        begin_hour: begin,
+        end_hour: last + 1,
+        kind: StorageGapKind::Replay,
+      });
     }
-    gap_li.sort_unstable_by_key(|gap| (gap.begin_hour, gap.kind as u8));
     Ok(gap_li)
   }
 }

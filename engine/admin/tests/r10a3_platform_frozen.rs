@@ -1,14 +1,12 @@
 //! Platform identity role checks and organization-scoped frozen pagination.
 
 use anydb_admin_core::{
-  AdminIdentity, Error, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UserAdminSpi,
+  AdminIdentity, Error, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UserAdminSpi,
   key::{frozen_key, frozen_org_prefix, parse_frozen_key},
 };
-use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
+use anydb_base::{OrgId, RoleId, RoleScope, TimeoutBudget};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_usage::GapEvidence;
 use hio::MockRuntime;
-use hio_sync::AbortSource;
 
 fn budget() -> TimeoutBudget {
   TimeoutBudget::empty()
@@ -137,51 +135,6 @@ fn tenant_frozen_page_scans_only_own_org_prefix_once() {
       .item_li
       .iter()
       .all(|row| row.org_id == org_b.get()));
-  });
-}
-
-#[test]
-fn gap_recovery_requires_bound_platform_organization() {
-  let rt = MockRuntime::new().expect("mock runtime");
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("codec");
-    let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
-    let abort = AbortSource::new();
-    let token = abort.token();
-    let evidence = GapEvidence {
-      engine: EngineKind::Pg,
-      node_id: 0,
-      boot_epoch: 0,
-      seq: 0,
-      end_hour: 0,
-      row_li: Vec::new(),
-    };
-
-    let tenant = tenant_identity(7);
-    assert!(matches!(
-      plane
-        .recover_usage_gap(&tenant, EngineKind::Pg, evidence.clone(), budget(), &token)
-        .await,
-      Err(Error::Forbidden(_))
-    ));
-
-    let spoof = AdminIdentity {
-      org_id: OrgId::new(7),
-      org_name: "org_7".to_owned(),
-      role_id: RoleId::new(1),
-      role_name: "root".to_owned(),
-      user_id: None,
-      scope: RoleScope::OrgAdmin,
-      platform: true,
-    };
-    assert!(matches!(
-      plane
-        .recover_usage_gap(&spoof, EngineKind::Pg, evidence, budget(), &token)
-        .await,
-      Err(Error::Forbidden(_))
-    ));
   });
 }
 

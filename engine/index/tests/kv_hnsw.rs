@@ -496,11 +496,11 @@ fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
       .get_value(&codec.pack_key(&meta_key), cluster.tso_one())
       .ok_or(Error::CorruptEntry("missing hnsw config row"))?;
     let m_raw: [u8; 4] = raw
-      .get(3..7)
+      .get(2..6)
       .and_then(|slice| slice.try_into().ok())
       .ok_or(Error::CorruptEntry("config m"))?;
     let ef_raw: [u8; 4] = raw
-      .get(7..11)
+      .get(6..10)
       .and_then(|slice| slice.try_into().ok())
       .ok_or(Error::CorruptEntry("config ef"))?;
     let m = u32::from_le_bytes(m_raw);

@@ -6,6 +6,7 @@ mod gin;
 mod gin_txn;
 mod query_program;
 mod r2d2;
+mod r18s2_codec;
 mod r4c3a;
 mod r4c3ar;
 mod r4c3ar2;

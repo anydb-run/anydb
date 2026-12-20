@@ -11,7 +11,7 @@ use roaring::RoaringBitmap;
 
 use crate::{
   error::{Error, Result},
-  key::{DELTA_LIVE, decode_handle, encode_handle},
+  key::{CHUNK_DOC_CNT, DELTA_LIVE, decode_handle, encode_handle},
 };
 
 /// Current on-disk version of every GIN value row.
@@ -37,7 +37,20 @@ pub fn encode_chunk(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
 pub fn decode_chunk(raw: &[u8]) -> Result<RoaringBitmap> {
   let (codec, body) = version_and_codec(raw, "posting shard")?;
   match codec {
-    CODEC_ROARING => Ok(RoaringBitmap::deserialize_from(body)?),
+    CODEC_ROARING => {
+      let mut rest = body;
+      let bitmap = RoaringBitmap::deserialize_from(&mut rest)?;
+      if !rest.is_empty() {
+        return Err(Error::CorruptRow("posting shard trailing bytes"));
+      }
+      if bitmap
+        .max()
+        .is_some_and(|max| u64::from(max) >= CHUNK_DOC_CNT)
+      {
+        return Err(Error::CorruptRow("posting shard document offset"));
+      }
+      Ok(bitmap)
+    }
     CODEC_ROARING_TF | CODEC_BLOCK_MAX => Err(Error::UnsupportedCodec(codec)),
     _ => Err(Error::UnsupportedCodec(codec)),
   }
@@ -62,22 +75,18 @@ pub fn decode_vector(raw: &[u8]) -> Result<TsVector> {
   Ok(TsVector::decode(body)?)
 }
 
-/// Encodes one document row: version, inlined length and optional handle.
-///
-/// A direct-int index derives the handle from the document number, so it omits
-/// the handle bytes and keeps only the length.
-pub fn encode_doc(doc_len: u32, handle: Option<&Handle>) -> Vec<u8> {
-  let mut out = Vec::with_capacity(5 + 9);
+/// Encodes one document row: version, inlined length and required handle.
+pub fn encode_doc(doc_len: u32, handle: &Handle) -> Vec<u8> {
+  let handle_raw = encode_handle(handle);
+  let mut out = Vec::with_capacity(5 + handle_raw.len());
   out.push(ROW_VERSION);
   out.extend_from_slice(&doc_len.to_be_bytes());
-  if let Some(handle) = handle {
-    out.extend_from_slice(&encode_handle(handle));
-  }
+  out.extend_from_slice(&handle_raw);
   out
 }
 
 /// Decodes one document row.
-pub fn decode_doc(raw: &[u8]) -> Result<(u32, Option<Handle>)> {
+pub fn decode_doc(raw: &[u8]) -> Result<(u32, Handle)> {
   let (&version, rest) = raw.split_first().ok_or(Error::CorruptRow("document row"))?;
   if version != ROW_VERSION {
     return Err(Error::CorruptRow("document row version"));
@@ -89,12 +98,7 @@ pub fn decode_doc(raw: &[u8]) -> Result<(u32, Option<Handle>)> {
   let body = rest
     .get(4..)
     .ok_or(Error::CorruptRow("document row handle"))?;
-  let handle = if body.is_empty() {
-    None
-  } else {
-    Some(decode_handle(body)?)
-  };
-  Ok((u32::from_be_bytes(len_raw), handle))
+  Ok((u32::from_be_bytes(len_raw), decode_handle(body)?))
 }
 
 /// Number of indexed positions of one tokenized vector.

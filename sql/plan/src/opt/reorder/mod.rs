@@ -15,11 +15,13 @@ mod selectivity;
 mod graph;
 mod null_check;
 mod null_reject;
-pub(crate) mod outer_remap;
+pub(super) mod outer_remap;
 pub(crate) mod remap;
+mod task;
 mod tree;
 
 pub use cost::estimate_plan_cost;
+pub use task::{BestTask, PropHash, RequiredProp, TaskKind, TaskMemo, find_best_task};
 use graph::{is_component_entry, reorder_component};
 use remap::{ExprRemapper, range_usize, remap_expr_ref_range, remap_sort_range};
 use tree::{
@@ -30,7 +32,7 @@ use tree::{
 use crate::{
   catalog::StatsCatalogSpi,
   ir::{ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, StmtKind},
-  opt::join::JoinKindPlan,
+  opt::{join::JoinKindPlan, splitter::RuntimeFilterHint},
 };
 
 /// Result of running [`reorder_join`] on a bound plan.
@@ -40,6 +42,10 @@ pub struct ReorderReport {
   pub changed: bool,
   /// Physical join algorithm chosen for each join node in the resulting plan.
   pub join_kind_li: HashMap<PlanId, JoinKindPlan>,
+  /// Build-side runtime filter hints preserved for hash-join nodes.
+  pub runtime_filter_li: HashMap<PlanId, RuntimeFilterHint>,
+  /// Join nodes where the planner selected primary-key lookup (`IndexJoin`).
+  pub index_join_li: HashSet<PlanId>,
 }
 
 pub(super) struct ReorderContext<'a> {
@@ -51,6 +57,8 @@ pub(super) struct ReorderContext<'a> {
   pub(super) sub_done: HashSet<PlanId>,
   pub(super) sub_root_map: HashMap<PlanId, PlanId>,
   pub(super) join_kind_li: HashMap<PlanId, JoinKindPlan>,
+  pub(super) runtime_filter_li: HashMap<PlanId, RuntimeFilterHint>,
+  pub(super) index_join_li: HashSet<PlanId>,
   pub(super) changed: bool,
 }
 
@@ -94,6 +102,8 @@ pub fn reorder_join(plan: &mut PlanIr, stats: &dyn StatsCatalogSpi) -> ReorderRe
     sub_done: HashSet::new(),
     sub_root_map: HashMap::new(),
     join_kind_li: HashMap::new(),
+    runtime_filter_li: HashMap::new(),
+    index_join_li: HashSet::new(),
     changed: false,
   };
 
@@ -128,6 +138,8 @@ pub fn reorder_join(plan: &mut PlanIr, stats: &dyn StatsCatalogSpi) -> ReorderRe
   ReorderReport {
     changed: ctx.changed || factor_changed || predicate_changed || limit_changed,
     join_kind_li: ctx.join_kind_li,
+    runtime_filter_li: ctx.runtime_filter_li,
+    index_join_li: ctx.index_join_li,
   }
 }
 

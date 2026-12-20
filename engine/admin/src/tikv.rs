@@ -46,11 +46,17 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     }
   }
 
-  /// Attaches an engine data-plane KV client for usage gap recovery.
+  /// Attaches an engine data-plane KV client.
   #[must_use]
   pub fn with_engine(mut self, engine: EngineKind, client: B) -> Self {
     self.engine_slot[engine as usize] = Some(client);
     self
+  }
+
+  /// Returns the bound trusted platform organization `(id, name)`.
+  #[must_use]
+  pub fn platform_org(&self) -> (OrgId, &str) {
+    (self.platform_org.0, self.platform_org.1.as_str())
   }
 
   /// Returns a reference to the underlying control-plane KV client.

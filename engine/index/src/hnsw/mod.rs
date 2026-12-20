@@ -9,7 +9,6 @@ mod codec;
 mod graph;
 mod kv;
 mod metric;
-mod quant;
 
 /// Hard ceiling of the deterministic level assignment.
 ///
@@ -27,4 +26,3 @@ pub use kv::{
   NodeWrite, UpperLayerCache,
 };
 pub use metric::VectorMetric;
-pub use quant::QuantKind;

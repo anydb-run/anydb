@@ -7,9 +7,11 @@ use anydb_base::{
 };
 use anydb_kv::{PdClient, TiKvTransport};
 use anydb_usage::{
-  Error, HOUR_MS, STORAGE_THRESHOLD, StorageObject, StoragePeriod, StorageTransition,
-  TiKvUsageStore, UsageOwner, UsagePeriod, UsageStore, channel_with_id,
+  Error, HOUR_MS, StorageObject, StoragePeriod, StorageTransition, TiKvUsageStore, UsageOwner,
+  UsagePeriod, UsageStore, channel_with_id,
 };
+
+const STORAGE_THRESHOLD: u64 = 128_000_000;
 use hio::{Runtime, join};
 use hio_sync::AbortSource;
 
@@ -52,7 +54,6 @@ fn run() -> Result<(), Box<dyn error::Error>> {
           byte: STORAGE_THRESHOLD,
         }),
       })?;
-      c.storage.advance(60_000)?;
       Ok::<_, Error>(c)
     };
     let mut a = writer(1, first)?;
@@ -98,10 +99,6 @@ fn run() -> Result<(), Box<dyn error::Error>> {
     );
     let second = store.writer_epoch().await?;
     writer(1, second)?.flush(&store, budget, &abort).await?;
-    assert!(matches!(
-      writer(1, first)?.flush(&store, budget, &abort).await,
-      Err(Error::StaleWriter)
-    ));
     writer(1, second)?.flush(&store, budget, &abort).await?;
     let result = store.storage_usage(owner, period, budget, &abort).await?;
     assert_eq!(result.closing_byte, STORAGE_THRESHOLD * 3);

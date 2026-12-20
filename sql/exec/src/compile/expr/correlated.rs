@@ -54,6 +54,7 @@ where
                 dag_stat: self.dag_stat.clone(),
               },
               sequence_state: self.sequence_state.clone(),
+              reorder_report: self.reorder_report.clone(),
             },
           );
           let sub_plan_id = reference.plan;
@@ -423,7 +424,7 @@ where
       && !local_pred_li.is_empty()
       && self.correlated_subquery_li(&local_pred_li).is_empty()
     {
-      self.build_join_with_filter(join, local_pred_li)?
+      self.build_join_with_filter(cur, join, local_pred_li)?
     } else {
       let base = self.build(cur)?;
       let base = self.wrap_subquery(cur, base)?;

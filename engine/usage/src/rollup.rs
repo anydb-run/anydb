@@ -11,9 +11,11 @@
 //! persisted row; they accumulate in their own bounded LRU and a separate
 //! Prometheus metric family.
 
+use core::mem::take;
+
 use anydb_base::{BoundedLru, EngineKind, OrgScope, UsageSlice};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 mod util;
 
@@ -32,6 +34,8 @@ use crate::{
 
 /// Default capacity of every bounded observation window.
 pub const DEFAULT_USAGE_CAP: usize = 65_536;
+/// Per-hour capacity of the active-org deduplication set (1M distinct orgs per hour).
+pub const DEFAULT_ACTIVE_SEEN_CAP: usize = 1_048_576;
 /// Largest capacity the shared bounded LRU slot index can address.
 const MAX_LRU_CAP: usize = u32::MAX as usize;
 /// Org totals keep four times the detail budget so a full detail map never
@@ -129,8 +133,12 @@ pub struct UsageRollup {
   pub(crate) org_daily_pending: OrgMap,
   /// Hourly org sum kept in step with `org_hourly_pending`.
   org_hourly_total: OrgTotalMap,
-  /// `(org, bucket_hour)` pairs already announced to the activity directory.
-  active_seen: BoundedLru<(u64, u64), ()>,
+  /// Current UTC hour tracked by `active_seen_cur`.
+  active_hour: u64,
+  /// Orgs already announced for `active_hour`.
+  active_seen_cur: HashSet<u64>,
+  /// Orgs already announced for `active_hour - 1` (prevents churn around hour boundaries).
+  active_seen_prev: HashSet<u64>,
   /// New activity markers not yet persisted.
   active_pending: HashMap<(u64, u64), ()>,
   realtime: CounterLru<UsageKey>,
@@ -158,7 +166,9 @@ impl UsageRollup {
       org_hourly_pending: HashMap::new(),
       org_daily_pending: HashMap::new(),
       org_hourly_total: HashMap::new(),
-      active_seen: reclaimed(DEFAULT_USAGE_CAP),
+      active_hour: 0,
+      active_seen_cur: HashSet::new(),
+      active_seen_prev: HashSet::new(),
       active_pending: HashMap::new(),
       realtime: reclaimed(DEFAULT_USAGE_CAP),
       recent_hourly: reclaimed(DEFAULT_USAGE_CAP),
@@ -196,7 +206,9 @@ impl UsageRollup {
       org_hourly_pending: HashMap::new(),
       org_daily_pending: HashMap::new(),
       org_hourly_total: HashMap::new(),
-      active_seen: bounded(cfg.max_pending_bucket)?,
+      active_hour: 0,
+      active_seen_cur: HashSet::new(),
+      active_seen_prev: HashSet::new(),
       active_pending: HashMap::new(),
       realtime: bounded(cfg.realtime_cap)?,
       recent_hourly: bounded(cfg.recent_cap)?,
@@ -318,21 +330,45 @@ impl UsageRollup {
     Ok(())
   }
 
-  /// Records one org-hour in the activity directory at most once.
+  /// Records one org-hour in the activity directory at most once per hour.
   ///
-  /// A marker is remembered as announced only after it entered
-  /// `active_pending`. Marking a refused marker would lose that org
-  /// permanently, because no later slice would ever queue it again.
+  /// The seen set rotates by UTC hour (`cur -> prev`) so crossing an hour
+  /// boundary drops old entries in one shot without LRU thrashing.
   fn announce_active(&mut self, org_id: u64, bucket_hour: u64) {
+    if bucket_hour > self.active_hour {
+      if bucket_hour == self.active_hour.saturating_add(1) {
+        self.active_seen_prev = take(&mut self.active_seen_cur);
+      } else {
+        self.active_seen_prev.clear();
+        self.active_seen_cur.clear();
+      }
+      self.active_hour = bucket_hour;
+    }
+    let already_seen = if bucket_hour == self.active_hour {
+      self.active_seen_cur.contains(&org_id)
+    } else if bucket_hour.saturating_add(1) == self.active_hour {
+      self.active_seen_prev.contains(&org_id)
+    } else {
+      false
+    };
+    if already_seen {
+      return;
+    }
     let key = (org_id, bucket_hour);
-    if self.active_seen.update(&key, |_| {}) {
+    if self.active_pending.contains_key(&key) {
       return;
     }
     if self.active_pending.len() >= self.org_cap() {
       return;
     }
     self.active_pending.insert(key, ());
-    self.active_seen.insert(key, ());
+    if bucket_hour == self.active_hour && self.active_seen_cur.len() < DEFAULT_ACTIVE_SEEN_CAP {
+      self.active_seen_cur.insert(org_id);
+    } else if bucket_hour.saturating_add(1) == self.active_hour
+      && self.active_seen_prev.len() < DEFAULT_ACTIVE_SEEN_CAP
+    {
+      self.active_seen_prev.insert(org_id);
+    }
   }
 
   /// Capacity of the org total maps.
@@ -448,9 +484,12 @@ impl UsageRollup {
     self
       .active_pending
       .retain(|(_, bucket), ()| *bucket >= min_hour);
-    let _ = self
-      .active_seen
-      .remove_where(|(_, bucket), ()| *bucket < min_hour);
+    if self.active_hour < min_hour {
+      self.active_seen_cur.clear();
+      self.active_seen_prev.clear();
+    } else if self.active_hour == min_hour {
+      self.active_seen_prev.clear();
+    }
   }
 
   /// Encodes every pending bucket without draining the rollup.
@@ -518,12 +557,6 @@ impl UsageRollup {
 
   /// Groups every pending row into one batch per keyspace in one `O(H + D)`
   /// pass, without draining.
-  ///
-  /// The caller moves each batch into its in-flight container and then calls
-  /// [`Self::commit_target`] with no `.await` in between. That ordering is the
-  /// cancel-safe invariant: a dropped flush future keeps the exact rows and
-  /// [`crate::FlushToken`] in flight, so the retry is idempotent, while the
-  /// committed rollup entry can never be folded into an attempted token again.
   #[must_use]
   pub fn take_target_batch_li(&self) -> Vec<(UsageTarget, Vec<UsageRow>)> {
     let mut batch_map: HashMap<UsageTarget, Vec<UsageRow>> = HashMap::new();
@@ -582,6 +615,95 @@ impl UsageRollup {
       &mut self.org_hourly_pending,
       &mut self.org_daily_pending,
     );
+  }
+
+  /// Builds cumulative diagnostic rows combining `base` with pending deltas
+  /// without mutating `base` (cancel-safe across failed or dropped writes).
+  pub(crate) fn cumulative_target_batch_li(&self, base: &Self) -> Vec<(UsageTarget, Vec<UsageRow>)> {
+    let mut batch_map: HashMap<UsageTarget, Vec<UsageRow>> = HashMap::new();
+    for (&(key, bucket), delta) in &self.hourly_pending {
+      let mut total = base.hourly_pending.get(&(key, bucket)).copied().unwrap_or_default();
+      total.merge(*delta);
+      batch_map
+        .entry(UsageTarget::Engine(key.engine))
+        .or_default()
+        .push(engine_row(key, bucket, total, true));
+    }
+    for (&(key, bucket), delta) in &self.daily_pending {
+      let mut total = base.daily_pending.get(&(key, bucket)).copied().unwrap_or_default();
+      total.merge(*delta);
+      batch_map
+        .entry(UsageTarget::Engine(key.engine))
+        .or_default()
+        .push(engine_row(key, bucket, total, false));
+    }
+    let mut sys_hourly = OrgMap::new();
+    for (&k, &delta) in &self.org_hourly_pending {
+      let mut total = base.org_hourly_pending.get(&k).copied().unwrap_or(delta);
+      if base.org_hourly_pending.contains_key(&k) {
+        total.merge(delta);
+      }
+      sys_hourly.insert(k, total);
+    }
+    let mut sys_daily = OrgMap::new();
+    for (&k, &delta) in &self.org_daily_pending {
+      let mut total = base.org_daily_pending.get(&k).copied().unwrap_or(delta);
+      if base.org_daily_pending.contains_key(&k) {
+        total.merge(delta);
+      }
+      sys_daily.insert(k, total);
+    }
+    let mut sys_li = Vec::new();
+    push_org_row_li(&mut sys_li, &sys_hourly, true);
+    push_org_row_li(&mut sys_li, &sys_daily, false);
+    push_active_row_li(&mut sys_li, &self.active_pending);
+    let mut out = Vec::with_capacity(batch_map.len() + 1);
+    for engine in EngineKind::ALL {
+      if let Some(mut row_li) = batch_map.remove(&UsageTarget::Engine(engine)) {
+        row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+        out.push((UsageTarget::Engine(engine), row_li));
+      }
+    }
+    if !sys_li.is_empty() {
+      sys_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+      out.push((UsageTarget::Sys, sys_li));
+    }
+    out
+  }
+
+  /// Folds committed deltas of `target` into `base` and clears them from `self`.
+  pub(crate) fn commit_cumulative_target(&mut self, base: &mut Self, target: UsageTarget) {
+    match target {
+      UsageTarget::Engine(engine) => {
+        for (&(key, bucket), &delta) in &self.hourly_pending {
+          if key.engine == engine {
+            base.hourly_pending.entry((key, bucket)).or_default().merge(delta);
+          }
+        }
+        for (&(key, bucket), &delta) in &self.daily_pending {
+          if key.engine == engine {
+            base.daily_pending.entry((key, bucket)).or_default().merge(delta);
+          }
+        }
+      }
+      UsageTarget::Sys => {
+        for (&k, &delta) in &self.org_hourly_pending {
+          if let Some(existing) = base.org_hourly_pending.get_mut(&k) {
+            existing.merge(delta);
+          } else {
+            base.org_hourly_pending.insert(k, delta);
+          }
+        }
+        for (&k, &delta) in &self.org_daily_pending {
+          if let Some(existing) = base.org_daily_pending.get_mut(&k) {
+            existing.merge(delta);
+          } else {
+            base.org_daily_pending.insert(k, delta);
+          }
+        }
+      }
+    }
+    self.commit_target(target);
   }
 
   /// Drains and encodes every pending bucket.

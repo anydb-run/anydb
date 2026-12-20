@@ -1,7 +1,7 @@
 //! Trusted monthly billing projection. Run off the request path after all
 //! writers covering this database have confirmed the requested interval.
 use core::{future::Future, result::Result as CoreResult};
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use anydb_admin_core::{
   AdminIdentity, Error as AdminError, UsageAdminSpi, UsageGapStatus, UsageReading,
@@ -15,8 +15,7 @@ use anydb_base::{
 use anydb_kv::KvClient;
 use anydb_org::{DEFAULT_ORG, DbInstall, DbReceipt, DbReservation, Error, seed_org_id};
 use anydb_usage::{
-  Error as UsageError, GapEvidence, GapRecovery, HOUR_MS, OperatorIdentity, RecoveryReport,
-  StorageState, TiKvUsageStore, UsageOwner, UsageStore as _,
+  Error as UsageError, HOUR_MS, StorageState, TiKvUsageStore, UsageOwner, UsageStore as _,
 };
 use hio::sync::AbortToken;
 
@@ -557,20 +556,12 @@ impl UsagePublisher {
       None => return Err(AdminError::Snapshot.into()),
     };
     let mut engine_hour = BTreeMap::<EngineKind, Option<u64>>::new();
-    let mut paused_engine = BTreeSet::new();
     let mut pending_li = Vec::new();
     let mut schedule = Vec::new();
     for (key, resource) in resource_map {
       let engine = resource.receipt.resource.reservation.engine;
       if let Entry::Vacant(entry) = engine_hour.entry(engine) {
-        let hour = match store.publishable_hour(engine, budget, abort).await {
-          Ok(hour) => hour,
-          Err(UsageError::InvalidUsage) => {
-            paused_engine.insert(engine);
-            None
-          }
-          Err(error) => return Err(error.into()),
-        };
+        let hour = store.publishable_hour(engine, budget, abort).await?;
         entry.insert(hour);
       }
       let hour = engine_hour.get(&engine).copied().flatten();
@@ -583,9 +574,7 @@ impl UsagePublisher {
       };
       let verified = VerifiedDb::resolve(&snapshot, &resource.receipt, budget).await?;
       pending_li.push((month, verified.clone()));
-      if let Some(end_hour) = end_hour
-        && !paused_engine.contains(&engine)
-      {
+      if let Some(end_hour) = end_hour {
         schedule.push((end_hour, key, verified));
       }
     }
@@ -621,26 +610,8 @@ impl UsagePublisher {
         }
       }
     }
-    if !paused_engine.is_empty() {
-      return Err(UsageError::InvalidUsage.into());
-    }
     Ok(report)
   }
-}
-
-/// Reconciles one interrupted usage source through the privileged platform
-/// operator entry.
-pub async fn recover_usage_gap<B: KvClient + Clone + 'static>(
-  store: &TiKvUsageStore<B>,
-  operator: &OperatorIdentity,
-  evidence: GapEvidence,
-  budget: TimeoutBudget,
-  abort: &AbortToken,
-) -> PublishResult<RecoveryReport> {
-  let platform_org = seed_org_id(DEFAULT_ORG);
-  let operator = operator.authorize_platform(platform_org.get(), DEFAULT_ORG)?;
-  let recovery = GapRecovery { operator, evidence };
-  Ok(store.recover_gap(&recovery, budget, abort).await?)
 }
 
 /// Inputs of one database publication entry.

@@ -199,7 +199,7 @@ fn background_shards_calibrate_legacy_rows_with_bounded_scans() -> TestResult {
 }
 
 #[test]
-fn background_gin_shard_ignores_regular_secondary_entries() -> TestResult {
+fn background_sidecar_shard_calibrates_all_prefix_keys() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
@@ -207,15 +207,15 @@ fn background_gin_shard_ignores_regular_secondary_entries() -> TestResult {
     let mut doc = prefix.clone();
     doc.push(0x02);
     doc.extend_from_slice(&7_u64.to_be_bytes());
-    let mut regular = prefix.clone();
-    regular.push(0x01);
-    regular.extend_from_slice(&7_u64.to_be_bytes());
+    let mut other_prefix = b"J".to_vec();
+    other_prefix.push(0x01);
+    other_prefix.extend_from_slice(&7_u64.to_be_bytes());
     let start_ts = cluster.tso_one();
     let commit_ts = cluster.tso_one();
     cluster.commit_write(
       vec![
         (codec.pack_key(&doc), Some(b"doc".to_vec())),
-        (codec.pack_key(&regular), Some(b"idx".to_vec())),
+        (codec.pack_key(&other_prefix), Some(b"idx".to_vec())),
       ],
       start_ts,
       commit_ts,
@@ -224,14 +224,12 @@ fn background_gin_shard_ignores_regular_secondary_entries() -> TestResult {
 
     let mut txn = begin(&cluster, 88).await?;
     assert_eq!(
-      txn
-        .calibrate_gin_sidecar_prefix_shard(&prefix, None)
-        .await?,
+      txn.calibrate_sidecar_prefix_shard(&prefix, None).await?,
       None
     );
     txn.commit().await?;
     assert_eq!(owner_of(&cluster, &codec, &doc), Some(88));
-    assert_eq!(owner_of(&cluster, &codec, &regular), None);
+    assert_eq!(owner_of(&cluster, &codec, &other_prefix), None);
     assert!(marker_present(&cluster, &codec, &prefix));
     Ok(())
   }))

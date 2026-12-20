@@ -148,6 +148,9 @@ pub struct JoinPlan {
   pub algorithm: ReorderAlgorithm,
   /// Runtime Bloom hint for a hash-join build side.
   pub runtime_filter: Option<RuntimeFilterHint>,
+  /// Whether the planner chose a primary-key lookup (`IndexJoin`) instead of
+  /// materializing the inner relation as a hash/merge input.
+  pub use_index_join: bool,
 }
 
 impl JoinPlan {
@@ -162,6 +165,7 @@ impl JoinPlan {
       row_cnt: stat.row_cnt.max(1.0),
       algorithm,
       runtime_filter: None,
+      use_index_join: false,
     }
   }
 
@@ -233,6 +237,7 @@ struct DpNode {
   row_cnt: f64,
   algorithm: ReorderAlgorithm,
   runtime_filter: Option<RuntimeFilterHint>,
+  use_index_join: bool,
 }
 
 impl DpNode {
@@ -246,6 +251,7 @@ impl DpNode {
       row_cnt: stat.row_cnt.max(1.0),
       algorithm: ReorderAlgorithm::DynamicProgramming,
       runtime_filter: None,
+      use_index_join: false,
     }
   }
 }
@@ -349,11 +355,12 @@ impl DpCtx<'_> {
       row_cnt,
     );
     let mut cost = left.cost + right.cost + join_cost(kind, build_rows, probe_rows, row_cnt);
+    let mut use_index_join = false;
     if sub.count_ones() == 1 && edge_stat.pk_lookup_left {
-      relax_lookup(&mut cost, right.row_cnt, left.row_cnt, edge_stat.pk_lookup_left_sel, right.cost);
+      use_index_join |= relax_lookup(&mut cost, right.row_cnt, left.row_cnt, edge_stat.pk_lookup_left_sel, right.cost);
     }
     if other.count_ones() == 1 && edge_stat.pk_lookup_right {
-      relax_lookup(&mut cost, left.row_cnt, right.row_cnt, edge_stat.pk_lookup_right_sel, left.cost);
+      use_index_join |= relax_lookup(&mut cost, left.row_cnt, right.row_cnt, edge_stat.pk_lookup_right_sel, left.cost);
     }
     let mask = sub | other;
     if self.plan_li[mask].is_some_and(|idx| cost >= self.arena[idx].cost) {
@@ -368,7 +375,10 @@ impl DpCtx<'_> {
       cost,
       row_cnt,
       algorithm: ReorderAlgorithm::DynamicProgramming,
-      runtime_filter: hash_join_hint(kind, Some(&hint_edge), build_rows),
+      runtime_filter: (!use_index_join)
+        .then(|| hash_join_hint(kind, Some(&hint_edge), build_rows))
+        .flatten(),
+      use_index_join,
     };
     self.ordered[mask] = kind == JoinKindPlan::MergeJoin;
     if let Some(idx) = self.plan_li[mask] {
@@ -419,17 +429,25 @@ impl DpCtx<'_> {
         row_cnt,
         algorithm: ReorderAlgorithm::DynamicProgramming,
         runtime_filter: None,
+        use_index_join: false,
       });
     }
     comp_li.pop().unwrap_or(0)
   }
 }
 
-fn relax_lookup(cost: &mut f64, outer_rows: f64, leaf_rows: f64, sel: f64, outer_cost: f64) {
-  let fetched = outer_rows.max(1.0) * leaf_rows.max(1.0) * sel.max(0.0);
-  if fetched * 2.0 < leaf_rows.max(1.0) {
-    *cost = cost.min(outer_cost + outer_rows.max(1.0) + fetched);
-  }
+/// Cost of probing a PK/indexed inner leaf with batched RPCs and random I/O.
+pub fn index_lookup_join_cost(outer_rows: f64, leaf_rows: f64, sel: f64) -> f64 {
+  let outer = outer_rows.max(1.0);
+  let inner = leaf_rows.max(1.0);
+  let fetched = (outer * inner * sel.clamp(0.0, 1.0)).max(0.0);
+  let rpc_rounds = (outer / 256.0).ceil().max(1.0);
+  outer + fetched * 4.0 + rpc_rounds * 2.0
+}
+
+fn relax_lookup(cost: &mut f64, outer_rows: f64, leaf_rows: f64, sel: f64, outer_cost: f64) -> bool {
+  let cand = outer_cost + index_lookup_join_cost(outer_rows, leaf_rows, sel);
+  if cand < *cost { *cost = cand; true } else { false }
 }
 
 fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> (JoinPlan, DpStat) {
@@ -677,6 +695,7 @@ fn pair_greedy_plan(
     row_cnt,
     algorithm: ReorderAlgorithm::Greedy,
     runtime_filter,
+    use_index_join: false,
   }
 }
 
@@ -715,6 +734,7 @@ fn materialize(arena: &[DpNode], index: usize) -> JoinPlan {
     row_cnt: node.row_cnt,
     algorithm: node.algorithm,
     runtime_filter: node.runtime_filter.clone(),
+    use_index_join: node.use_index_join,
   }
 }
 

@@ -2,31 +2,25 @@
 //!
 //! Every row follows `b't' || encode_i64(table_id) || b"_r"` and then fixed
 //! big-endian identifiers. The table prefix and the whole-table range come from
-//! [`anydb_catalog`], so this module never re-derives a bound: the old local
-//! builder produced an inverted `begin > end` interval that scanned nothing.
+//! [`anydb_catalog`], so this module never re-derives a bound.
 //!
 //! - engine row: `(org, bucket, engine, db, role, node)`;
 //! - org row: `(org, bucket, node)`;
-//! - active directory row: `(shard, bucket, org)`;
-//! - flush sequence row: `(shard, target, node)`.
+//! - active directory row: `(shard, bucket, org)`.
 //!
-//! Every row leads with the org or node so a billing window, a retention
-//! sweep and an idempotency lookup stay one contiguous TiKV range.
+//! Every row leads with the org or shard so billing windows and retention
+//! sweeps stay contiguous TiKV ranges.
 
 use core::mem::size_of;
 
-use anydb_base::{EngineKind, KeyBound, KeyRange, WireReader, WireWriter, splitmix64};
+use anydb_base::{EngineKind, KeyBound, KeyRange, splitmix64};
 use anydb_catalog::{ZONE_USAGE_BEGIN, ZONE_USAGE_END, table_id_of};
 use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP, push_record_prefix};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
 };
 
-use crate::{
-  bucket::{UsageKey, UsageTarget},
-  error::{Error, Result},
-  progress::Progress,
-};
+use crate::bucket::UsageKey;
 
 /// Hourly buckets in one engine keyspace `<prefix>_<engine>`.
 pub const SYS_USAGE_ENGINE_HOURLY: i64 = 192;
@@ -36,13 +30,11 @@ pub const SYS_USAGE_ENGINE_DAILY: i64 = 193;
 pub const SYS_USAGE_ORG_HOURLY: i64 = 194;
 /// Daily org total in `<prefix>_sys`.
 pub const SYS_USAGE_ORG_DAILY: i64 = 195;
-/// Committed idempotency state of one `(target, node)` writer.
-pub const SYS_USAGE_FLUSH_SEQ: i64 = 196;
 /// Lightweight per-hour activity directory that bounds time-range sweeps.
 pub const SYS_USAGE_ACTIVE_BUCKET: i64 = 197;
-/// Signed occupancy changes grouped by storage owner and UTC hour.
+/// Signed occupancy changes grouped by storage owner, UTC hour, node and boot epoch.
 pub const SYS_USAGE_STORAGE_HOURLY: i64 = 198;
-/// Exact CPU time by database, UTC hour and authenticated database user.
+/// Exact CPU time by database, UTC hour, user, node and boot epoch.
 pub const SYS_USAGE_CPU_HOURLY: i64 = 199;
 /// Explicit storage accounting gaps by owner and UTC hour.
 pub const SYS_USAGE_STORAGE_GAP: i64 = 200;
@@ -60,13 +52,11 @@ const _: () = assert!(SYS_USAGE_ENGINE_HOURLY >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ENGINE_DAILY >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ORG_HOURLY >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ORG_DAILY >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_FLUSH_SEQ >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ACTIVE_BUCKET >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ENGINE_HOURLY < ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_ENGINE_DAILY < ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_ORG_HOURLY < ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_ORG_DAILY < ZONE_USAGE_END);
-const _: () = assert!(SYS_USAGE_FLUSH_SEQ < ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_ACTIVE_BUCKET < ZONE_USAGE_END);
 
 /// Engine row tail width: org, bucket, engine tag, db, role and node.
@@ -75,8 +65,6 @@ const ENGINE_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 8;
 const ORG_TAIL_LEN: usize = 8 + 8 + 8;
 /// Active directory row tail width: shard, bucket and org.
 const ACTIVE_TAIL_LEN: usize = 1 + 8 + 8;
-/// Flush sequence row tail width: shard, target tag and node.
-const FLUSH_TAIL_LEN: usize = 1 + 1 + 8;
 
 /// Fixed big-endian tail of one engine bucket row.
 #[repr(C)]
@@ -114,17 +102,6 @@ struct ActiveTail {
 
 const _: () = assert!(size_of::<ActiveTail>() == ACTIVE_TAIL_LEN);
 
-/// Fixed big-endian tail of one flush sequence row.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct FlushTail {
-  shard: u8,
-  target: u8,
-  node_id: U64,
-}
-
-const _: () = assert!(size_of::<FlushTail>() == FLUSH_TAIL_LEN);
-
 /// Exact length of one engine row key.
 const ENGINE_KEY_LEN: usize = PREFIX_LEN + ENGINE_TAIL_LEN;
 /// Exact length of one org row key.
@@ -133,9 +110,6 @@ const ORG_KEY_LEN: usize = PREFIX_LEN + ORG_TAIL_LEN;
 const ACTIVE_KEY_LEN: usize = PREFIX_LEN + ACTIVE_TAIL_LEN;
 
 /// Builds one record prefix with exact tail capacity.
-///
-/// The prefix is written directly into the inline key buffer, so no temporary
-/// heap vector is allocated for the common engine and org key widths.
 pub(crate) fn prefix_with(table_id: i64, tail_len: usize) -> KeyBuf {
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + tail_len);
   push_record_prefix(&mut out, table_id);
@@ -179,9 +153,6 @@ fn engine_key(table_id: i64, key: &UsageKey, bucket: u64) -> KeyBuf {
 }
 
 /// Key of one cross-engine org hourly total.
-///
-/// The engine, database and role are aggregated away: the org total is the
-/// documented three-tuple `(org_id, bucket, node_id)`.
 #[must_use]
 pub fn org_hourly_key(org_id: u64, bucket_hour: u64, node_id: u64) -> KeyBuf {
   org_key(SYS_USAGE_ORG_HOURLY, org_id, bucket_hour, node_id)
@@ -207,22 +178,7 @@ fn org_key(table_id: i64, org_id: u64, bucket: u64, node_id: u64) -> KeyBuf {
   out
 }
 
-pub(crate) fn writer_id(key: &[u8], target: UsageTarget) -> Result<Option<u64>> {
-  let tail = FlushTail::ref_from_bytes(key.get(PREFIX_LEN..).ok_or(Error::CorruptValue)?)
-    .map_err(|_| Error::CorruptValue)?;
-  if tail.target != target_tag(target) {
-    return Ok(None);
-  }
-  if flush_shard(target, tail.node_id.get()) != tail.shard {
-    return Err(Error::CorruptValue);
-  }
-  Ok(Some(tail.node_id.get()))
-}
-
 /// Shard of one org in the activity directory.
-///
-/// A four-bit hash keeps the directory in sixteen contiguous key ranges, so a
-/// time sweep reads at most sixteen cursors regardless of the org count.
 #[inline]
 #[must_use]
 pub const fn active_shard(org_id: u64) -> u8 {
@@ -269,45 +225,6 @@ pub fn active_shard_range(shard: u8, begin_bucket: u64, end_bucket: u64) -> KeyR
     KeyBound::Included(begin.to_vec()),
     KeyBound::Excluded(end.to_vec()),
   )
-}
-
-/// Discriminant byte of one flush target inside the shared sequence key.
-#[inline]
-const fn target_tag(target: UsageTarget) -> u8 {
-  match target {
-    UsageTarget::Sys => 0,
-    UsageTarget::Engine(engine) => (engine as u8).saturating_add(1),
-  }
-}
-
-/// One progress row per (target, node). The value includes the writer epoch.
-///
-/// The target discriminant keeps `Sys` and every engine namespace separate when
-/// a deployment routes both through the same backend, so committing one target
-/// never advances the sequence observed by another.
-#[must_use]
-pub fn flush_seq_key(target: UsageTarget, node_id: u64) -> KeyBuf {
-  let mut out = prefix_with(SYS_USAGE_FLUSH_SEQ, FLUSH_TAIL_LEN);
-  out.extend_from_slice(
-    FlushTail {
-      shard: flush_shard(target, node_id),
-      target: target_tag(target),
-      node_id: U64::new(node_id),
-    }
-    .as_bytes(),
-  );
-  out
-}
-
-/// Shard of one `(target, node)` writer to spread the sequence rows.
-#[inline]
-#[must_use]
-pub const fn flush_shard(target: UsageTarget, node_id: u64) -> u8 {
-  let tag = match target {
-    UsageTarget::Sys => 0_u64,
-    UsageTarget::Engine(engine) => engine as u64 + 1,
-  };
-  (splitmix64(node_id ^ tag) & (ACTIVE_SHARD_CNT as u64 - 1)) as u8
 }
 
 /// Decodes the table id, identity and bucket of one engine row key.
@@ -408,300 +325,4 @@ pub(crate) fn record_table_id(key: &[u8]) -> Option<i64> {
     return None;
   }
   table_id_of(key)
-}
-
-/// Magic prefix of the current flush state value encoding.
-const FLUSH_STATE_MAGIC: [u8; 4] = *b"US3\0";
-/// Fixed prefix width of one flush state value: magic, epoch, sequence,
-/// chunk count and progress.
-pub const FLUSH_STATE_HEADER_LEN: usize = 4 + 8 + 8 + 4 + 1 + 8;
-/// Flag of a state carrying an interrupted source batch.
-const FLAG_INTERRUPTED: u8 = 1;
-/// Flag of a state carrying the latest authorized recovery audit.
-const FLAG_RECOVERY: u8 = 2;
-/// Evidence digest value before any authorized recovery binds the batch.
-pub(crate) const UNBOUND_EVIDENCE_HASH: [u8; 32] = [0; 32];
-
-/// One interrupted source batch retained across a takeover.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InterruptedBatch {
-  /// Process epoch whose batch was interrupted.
-  pub boot_epoch: u64,
-  /// Batch sequence allocated by that process.
-  pub seq: u64,
-  /// Chunk count of that batch.
-  pub chunk_cnt: u32,
-  /// Chunks present in the store, including reconciled chunks.
-  pub chunk_mask: Vec<u8>,
-  /// Immutable digest of the authorized evidence bound to this batch.
-  pub evidence_hash: [u8; 32],
-}
-
-impl InterruptedBatch {
-  /// Whether chunk `idx` is present in the store.
-  #[inline]
-  #[must_use]
-  pub fn is_done(&self, idx: u32) -> bool {
-    chunk_done(&self.chunk_mask, self.chunk_cnt, idx)
-  }
-
-  /// Marks chunk `idx` present.
-  #[inline]
-  pub fn mark(&mut self, idx: u32) {
-    if let Some(byte) = self.chunk_mask.get_mut(idx as usize / 8) {
-      *byte |= 1 << (idx % 8);
-    }
-  }
-
-  /// Number of chunks present in the store.
-  #[must_use]
-  pub fn committed_cnt(&self) -> u32 {
-    self
-      .chunk_mask
-      .iter()
-      .map(|byte| byte.count_ones())
-      .sum::<u32>()
-      .min(self.chunk_cnt)
-  }
-
-  /// Whether every chunk is present.
-  #[must_use]
-  pub fn complete(&self) -> bool {
-    self.committed_cnt() == self.chunk_cnt
-  }
-}
-
-/// Persistent record of one authorized gap recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecoveryAudit {
-  /// Authorized operator identity.
-  pub operator: u64,
-  /// Source node repaired.
-  pub node_id: u64,
-  /// Interrupted process epoch.
-  pub boot_epoch: u64,
-  /// Interrupted original batch sequence.
-  pub seq: u64,
-  /// Original batch chunk count.
-  pub chunk_cnt: u32,
-  /// Digest of the original batch evidence.
-  pub evidence_hash: [u8; 32],
-  /// Progress before recovery.
-  pub before: Progress,
-  /// Progress after recovery.
-  pub after: Progress,
-}
-
-#[inline]
-fn chunk_done(mask: &[u8], chunk_cnt: u32, idx: u32) -> bool {
-  idx < chunk_cnt
-    && mask
-      .get(idx as usize / 8)
-      .is_some_and(|byte| byte & (1 << (idx % 8)) != 0)
-}
-
-/// Committed idempotency state of one `(target, node)` writer.
-///
-/// The value lives in a single fixed key, so a restart overwrites the previous
-/// boot epoch instead of leaking one row per boot. `chunk_mask` records which
-/// chunks of `seq` already committed, letting a partial retry resume without
-/// replaying a chunk twice. An interrupted batch and the latest recovery audit
-/// stay in the same row instead of a second index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlushState {
-  /// Current source progress.
-  pub progress: Progress,
-  /// Epoch of the process that wrote this state.
-  pub boot_epoch: u64,
-  /// Sequence of the batch described by `chunk_mask`.
-  pub seq: u64,
-  /// Chunk count of that batch.
-  pub chunk_cnt: u32,
-  /// One bit per committed chunk, little-endian within each byte.
-  pub chunk_mask: Vec<u8>,
-  /// Original batch of the source that entered a gap.
-  pub interrupted: Option<InterruptedBatch>,
-  /// Latest authorized recovery record.
-  pub recovery: Option<RecoveryAudit>,
-}
-
-impl FlushState {
-  /// Builds an empty mask for one batch.
-  #[must_use]
-  pub fn new(boot_epoch: u64, seq: u64, chunk_cnt: u32) -> Self {
-    Self {
-      progress: Progress::Unknown,
-      boot_epoch,
-      seq,
-      chunk_cnt,
-      chunk_mask: vec![0; Self::mask_len(chunk_cnt)],
-      interrupted: None,
-      recovery: None,
-    }
-  }
-
-  /// Number of mask bytes needed for `chunk_cnt` chunks.
-  #[inline]
-  #[must_use]
-  pub const fn mask_len(chunk_cnt: u32) -> usize {
-    (chunk_cnt as usize).div_ceil(8)
-  }
-
-  /// Whether chunk `chunk_idx` of this exact batch already committed.
-  #[inline]
-  #[must_use]
-  pub fn is_done(&self, seq: u64, chunk_idx: u32) -> bool {
-    self.seq == seq && chunk_done(&self.chunk_mask, self.chunk_cnt, chunk_idx)
-  }
-
-  /// Marks one chunk of this batch committed.
-  #[inline]
-  pub fn mark(&mut self, chunk_idx: u32) {
-    if let Some(byte) = self.chunk_mask.get_mut(chunk_idx as usize / 8) {
-      *byte |= 1 << (chunk_idx % 8);
-    }
-  }
-
-  /// Whether every chunk of this batch committed.
-  #[must_use]
-  pub fn complete(&self) -> bool {
-    self
-      .chunk_mask
-      .iter()
-      .map(|byte| byte.count_ones())
-      .sum::<u32>()
-      == self.chunk_cnt
-  }
-
-  /// Encodes this state as a magic-prefixed header, chunk mask, flags and
-  /// optional interrupted or recovery records.
-  #[must_use]
-  pub fn encode(&self) -> Vec<u8> {
-    let mut wire = WireWriter::new(&FLUSH_STATE_MAGIC);
-    wire.u64(self.boot_epoch);
-    wire.u64(self.seq);
-    wire.u32(self.chunk_cnt);
-    let (status, hour) = self.progress.encode();
-    wire.u8(status);
-    wire.u64(hour);
-    wire.buf.extend_from_slice(&self.chunk_mask);
-    let mut flags = 0_u8;
-    if self.interrupted.is_some() {
-      flags |= FLAG_INTERRUPTED;
-    }
-    if self.recovery.is_some() {
-      flags |= FLAG_RECOVERY;
-    }
-    wire.u8(flags);
-    if let Some(batch) = &self.interrupted {
-      wire.u64(batch.boot_epoch);
-      wire.u64(batch.seq);
-      wire.u32(batch.chunk_cnt);
-      wire.buf.extend_from_slice(&batch.chunk_mask);
-      wire.buf.extend_from_slice(&batch.evidence_hash);
-    }
-    if let Some(audit) = &self.recovery {
-      wire.u64(audit.operator);
-      wire.u64(audit.node_id);
-      wire.u64(audit.boot_epoch);
-      wire.u64(audit.seq);
-      wire.u32(audit.chunk_cnt);
-      wire.buf.extend_from_slice(&audit.evidence_hash);
-      let (before_status, before_hour) = audit.before.encode();
-      wire.u8(before_status);
-      wire.u64(before_hour);
-      let (after_status, after_hour) = audit.after.encode();
-      wire.u8(after_status);
-      wire.u64(after_hour);
-    }
-    wire.buf
-  }
-}
-
-fn corrupt<T>(result: anydb_base::Result<T>) -> Result<T> {
-  result.map_err(|_| Error::CorruptValue)
-}
-
-fn read_progress(reader: &mut WireReader<'_>) -> Result<Progress> {
-  let status = corrupt(reader.u8())?;
-  Progress::decode(status, corrupt(reader.u64())?)
-}
-
-/// Decodes one flush state value. Older formats without the current magic are
-/// rejected explicitly instead of being interpreted with the new layout.
-///
-/// # Errors
-///
-/// Returns [`Error::CorruptValue`] for a truncated, trailing or mismatched record.
-pub fn decode_flush_state(raw: &[u8]) -> Result<FlushState> {
-  if raw.len() < FLUSH_STATE_HEADER_LEN {
-    return Err(Error::CorruptValue);
-  }
-  let mut reader = WireReader::new(raw);
-  if corrupt(reader.take(FLUSH_STATE_MAGIC.len()))? != FLUSH_STATE_MAGIC.as_slice() {
-    return Err(Error::CorruptValue);
-  }
-  let boot_epoch = corrupt(reader.u64())?;
-  let seq = corrupt(reader.u64())?;
-  let chunk_cnt = corrupt(reader.u32())?;
-  let progress = read_progress(&mut reader)?;
-  let mask_len = FlushState::mask_len(chunk_cnt);
-  let chunk_mask = corrupt(reader.take(mask_len))?.to_vec();
-  let flags = corrupt(reader.u8())?;
-  if flags & !(FLAG_INTERRUPTED | FLAG_RECOVERY) != 0 {
-    return Err(Error::CorruptValue);
-  }
-  let interrupted = if flags & FLAG_INTERRUPTED != 0 {
-    let boot_epoch = corrupt(reader.u64())?;
-    let seq = corrupt(reader.u64())?;
-    let chunk_cnt = corrupt(reader.u32())?;
-    let len = FlushState::mask_len(chunk_cnt);
-    let chunk_mask = corrupt(reader.take(len))?.to_vec();
-    let hash_bytes = corrupt(reader.take(32))?;
-    let evidence_hash: [u8; 32] = hash_bytes.try_into().map_err(|_| Error::CorruptValue)?;
-    Some(InterruptedBatch {
-      boot_epoch,
-      seq,
-      chunk_cnt,
-      chunk_mask,
-      evidence_hash,
-    })
-  } else {
-    None
-  };
-  let recovery = if flags & FLAG_RECOVERY != 0 {
-    let operator = corrupt(reader.u64())?;
-    let node_id = corrupt(reader.u64())?;
-    let boot_epoch = corrupt(reader.u64())?;
-    let seq = corrupt(reader.u64())?;
-    let chunk_cnt = corrupt(reader.u32())?;
-    let hash_bytes = corrupt(reader.take(32))?;
-    let evidence_hash: [u8; 32] = hash_bytes.try_into().map_err(|_| Error::CorruptValue)?;
-    let before = read_progress(&mut reader)?;
-    let after = read_progress(&mut reader)?;
-    Some(RecoveryAudit {
-      operator,
-      node_id,
-      boot_epoch,
-      seq,
-      chunk_cnt,
-      evidence_hash,
-      before,
-      after,
-    })
-  } else {
-    None
-  };
-  if !reader.is_empty() {
-    return Err(Error::CorruptValue);
-  }
-  Ok(FlushState {
-    progress,
-    boot_epoch,
-    seq,
-    chunk_cnt,
-    chunk_mask,
-    interrupted,
-    recovery,
-  })
 }

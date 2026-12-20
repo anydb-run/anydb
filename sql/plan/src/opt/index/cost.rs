@@ -60,6 +60,18 @@ const PAGE_BYTES: f64 = 16.0 * 1024.0;
 const CPU_ROW_COST: f64 = 0.01;
 /// CPU cost of probing one index entry.
 const CPU_ENTRY_COST: f64 = 0.02;
+/// Fixed cost of one storage RPC round trip.
+const RPC_ROUND_TRIP_COST: f64 = 2.0;
+/// Maximum row handles packed into one batched lookup RPC.
+const LOOKUP_BATCH_SIZE: f64 = 256.0;
+/// Network transfer cost per byte sent over RPC.
+const NET_BYTE_COST: f64 = 0.0001;
+
+/// Computes explicit RPC round-trip and network transfer cost.
+#[inline]
+fn rpc_net_cost(round_trips: f64, bytes: f64) -> f64 {
+  round_trips.max(0.0) * RPC_ROUND_TRIP_COST + bytes.max(0.0) * NET_BYTE_COST
+}
 
 impl AccessProbe<'_> {
   /// Selectivity clamped to a usable range.
@@ -96,7 +108,8 @@ fn cost_index(choice: &IndexChoice<'_>, probe: &AccessProbe<'_>) -> (AccessCost,
     * size_of::<u64>() as f64;
   let index_page_cnt = (row_cnt * entry_bytes / PAGE_BYTES).max(1.0);
   // The index range scan itself is sequential inside every index page.
-  let index_io = index_page_cnt * SEQ_PAGE_COST;
+  let index_net = rpc_net_cost(1.0, row_cnt * entry_bytes);
+  let index_io = index_page_cnt * SEQ_PAGE_COST + index_net;
   let index_cpu = row_cnt * CPU_ENTRY_COST;
   let index_only = AccessCost {
     path: AccessPath::IndexOnly,
@@ -106,9 +119,11 @@ fn cost_index(choice: &IndexChoice<'_>, probe: &AccessProbe<'_>) -> (AccessCost,
     total_cost: index_io + index_cpu,
   };
   // A lookup fetches one table row per index hit. Correlated columns reuse a
-  // page while uncorrelated columns pay random I/O.
+  // page while uncorrelated columns pay random I/O plus batched RPC rounds.
   let lookup_page_cnt = (row_cnt * probe.row_width.max(1.0) / PAGE_BYTES).max(1.0);
-  let lookup_io = index_io + lookup_page_cnt * probe.lookup_page_cost();
+  let lookup_rpc_rounds = (row_cnt / LOOKUP_BATCH_SIZE).ceil().max(1.0);
+  let lookup_net = rpc_net_cost(lookup_rpc_rounds, row_cnt * probe.row_width.max(1.0));
+  let lookup_io = index_io + lookup_page_cnt * probe.lookup_page_cost() + lookup_net;
   let lookup_cpu = index_cpu + row_cnt * CPU_ROW_COST;
   let lookup = AccessCost {
     path: AccessPath::IndexLookUp,
@@ -123,13 +138,15 @@ fn cost_index(choice: &IndexChoice<'_>, probe: &AccessProbe<'_>) -> (AccessCost,
 /// Costs a full table scan with the same residual predicates.
 fn cost_table_scan(probe: &AccessProbe<'_>) -> AccessCost {
   let table_row_cnt = probe.table_row_cnt.max(1.0);
+  let out_row_cnt = table_row_cnt * probe.selectivity();
   let page_cnt = (table_row_cnt * probe.row_width.max(1.0) / PAGE_BYTES).max(1.0);
-  let io_cost = page_cnt * SEQ_PAGE_COST;
+  let net_cost = rpc_net_cost(1.0, out_row_cnt * probe.row_width.max(1.0));
+  let io_cost = page_cnt * SEQ_PAGE_COST + net_cost;
   // Every row is read, but only rows surviving the filter are output.
   let cpu_cost = table_row_cnt * CPU_ROW_COST;
   AccessCost {
     path: AccessPath::TableScan,
-    row_cnt: table_row_cnt * probe.selectivity(),
+    row_cnt: out_row_cnt,
     io_cost,
     cpu_cost,
     total_cost: io_cost + cpu_cost,
@@ -308,10 +325,16 @@ pub fn select_index_merge_path<'a>(
     .max(1.0)
     .min(table_page_cnt);
   let lookup_page_cost = SEQ_PAGE_COST + RANDOM_PAGE_COST * (1.0 - avg_corr.abs());
+  let branch_rpc_rounds = branch_li.len() as f64;
+  let lookup_rpc_rounds = (dedup_row_cnt / LOOKUP_BATCH_SIZE).ceil().max(1.0);
+  let net_cost = rpc_net_cost(
+    branch_rpc_rounds + lookup_rpc_rounds,
+    total_handle_cnt * size_of::<u64>() as f64 + dedup_row_cnt * row_bytes,
+  );
   let lookup_io = lookup_page_cnt * lookup_page_cost;
   let lookup_cpu = dedup_row_cnt * CPU_ROW_COST;
 
-  let merge_io = total_index_io + lookup_io;
+  let merge_io = total_index_io + lookup_io + net_cost;
   let merge_cpu = total_index_cpu + dedup_cpu + lookup_cpu;
   let merge_cost = AccessCost {
     path: AccessPath::IndexMerge,

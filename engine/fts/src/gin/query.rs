@@ -268,9 +268,7 @@ impl ShardedGin {
       let raw_li = batch_get_page(store, &key_li, budget).await?;
       for raw_opt in raw_li {
         let raw = raw_opt.ok_or(Error::CorruptRow("document row"))?;
-        let handle = decode_doc(&raw)?
-          .1
-          .ok_or(Error::CorruptRow("document row handle"))?;
+        let handle = decode_doc(&raw)?.1;
         handle_li.push(handle);
       }
     }

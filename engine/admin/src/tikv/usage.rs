@@ -2,11 +2,9 @@
 
 use core::str::from_utf8;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, UserId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
 use anydb_kv::KvClient;
 use anydb_org::DbReceipt;
-use anydb_usage::{GapEvidence, GapRecovery, OperatorIdentity, RecoveryReport, TiKvUsageStore};
-use hio_sync::AbortToken;
 
 use super::TiKvAdminPlane;
 use crate::{
@@ -68,16 +66,6 @@ fn detail_needs_update(prev: UsageReading, next: UsageReading) -> Result<bool> {
 }
 
 impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
-  fn build_usage_store(&self) -> TiKvUsageStore<B> {
-    let mut store = TiKvUsageStore::new(self.control.clone());
-    for engine in EngineKind::ALL {
-      if let Some(client) = &self.engine_slot[engine as usize] {
-        store = store.with_engine(engine, client.clone());
-      }
-    }
-    store
-  }
-
   fn check_verified_receipt(receipt: &DbReceipt) -> Result<()> {
     let res = &receipt.resource.reservation;
     if res.org_id.get() == 0
@@ -642,38 +630,5 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     cursor_li.truncate(limit);
     let next = if has_more { cursor_li.pop() } else { None };
     Ok(Page { item_li, next })
-  }
-
-  async fn recover_usage_gap(
-    &self,
-    identity: &AdminIdentity,
-    engine: EngineKind,
-    evidence: GapEvidence,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<RecoveryReport> {
-    identity.require_platform()?;
-    let (platform_id, platform_name) = &self.platform_org;
-    if identity.org_id != *platform_id || identity.org_name != *platform_name {
-      return Err(Error::Forbidden("platform organization required"));
-    }
-    if evidence.engine != engine {
-      return Err(Error::InvalidInput("gap evidence engine mismatch"));
-    }
-    if self.engine_slot[engine as usize].is_none() {
-      return Err(Error::EngineUnavailable(engine));
-    }
-    let principal = OperatorIdentity::new(
-      identity.org_id.get(),
-      &identity.org_name,
-      identity.role_id.get(),
-      &identity.role_name,
-      identity.user_id.map(UserId::get),
-      identity.scope,
-    );
-    let operator = principal.authorize_platform(platform_id.get(), platform_name.as_str())?;
-    let store = self.build_usage_store();
-    let recovery = GapRecovery { operator, evidence };
-    Ok(store.recover_gap(&recovery, budget, abort).await?)
   }
 }

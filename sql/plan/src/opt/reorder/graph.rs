@@ -784,6 +784,8 @@ fn materialize_join_plan(
     JoinKindPlan::NestedLoopJoin
   };
   ctx.join_kind_li.insert(join_id, phys_kind);
+  if jp.use_index_join { ctx.index_join_li.insert(join_id); }
+  if let Some(hint) = jp.runtime_filter.clone() { ctx.runtime_filter_li.insert(join_id, hint); }
 
   Some(MaterializedNode {
     plan_id: join_id,

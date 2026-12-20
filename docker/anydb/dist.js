@@ -67,7 +67,14 @@ Options:
   -h, --help            Show this message`)
 }
 
+function nativePlatform() {
+  if (process.arch === 'x64') return 'linux/amd64'
+  if (process.arch === 'arm64') return 'linux/arm64'
+  throw new Error(`Unsupported host arch "${process.arch}" for native Docker build`)
+}
+
 function parseArgs(argv) {
+  let explicitPlatforms = false
   const opts = {
     image: process.env.DOCKER_IMAGE || '',
     tags: [],
@@ -104,11 +111,13 @@ function parseArgs(argv) {
     } else if (arg.startsWith('--tag=')) {
       opts.tags.push(arg.slice(6))
     } else if (arg === '--platforms') {
+      explicitPlatforms = true
       opts.platforms = next()
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean)
     } else if (arg.startsWith('--platforms=')) {
+      explicitPlatforms = true
       opts.platforms = arg
         .slice(12)
         .split(',')
@@ -143,6 +152,10 @@ function parseArgs(argv) {
     } else {
       throw new Error(`Unknown argument: ${arg}`)
     }
+  }
+
+  if (opts.noPush && !explicitPlatforms) {
+    opts.platforms = [nativePlatform()]
   }
 
   for (const p of opts.platforms) {

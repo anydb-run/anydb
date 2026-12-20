@@ -6,8 +6,8 @@ use anydb_base::{
   DatabaseId, EngineKind, KeyRange, OrgId, RoleId, TimeoutBudget, UsageSlice, UserId,
 };
 use anydb_usage::{
-  FlushToken, HOUR_MS, LocalUsageMap, Result, SYS_USAGE_ENGINE_HOURLY, UsageKey, UsageRow,
-  UsageStore, UsageTarget, channel_pair, decode_engine_key, decode_value,
+  HOUR_MS, LocalUsageMap, Result, SYS_USAGE_ENGINE_HOURLY, UsageKey, UsageRow, UsageStore,
+  UsageTarget, channel_pair, decode_engine_key, decode_value,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
@@ -18,10 +18,9 @@ struct CaptureUsageStore {
 }
 
 impl UsageStore for CaptureUsageStore {
-  async fn merge_target(
+  async fn write_target(
     &self,
     target: UsageTarget,
-    _token: FlushToken,
     row_li: &[UsageRow],
     _budget: TimeoutBudget,
     _abort: &AbortToken,

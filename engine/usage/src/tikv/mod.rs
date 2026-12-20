@@ -1,107 +1,68 @@
-//! TiKV-backed usage store with strict single-keyspace, idempotent merges.
+//! TiKV-backed usage store with pure blind-overwrite, high-batch concurrent 1PC writes.
 //!
 //! `sys` owns `<prefix>_sys`, and `engine_slot` holds one optional client per
 //! engine keyspace. Dispatch is a plain array lookup, never a trait object, and
 //! every transaction touches exactly one keyspace because TiKV API v2 forbids
 //! a distributed transaction across them.
 //!
-//! A flush reads the committed [`FlushToken`] state and every target row at one
-//! `start_ts`. One fixed key per writer stores `(boot_epoch, seq, chunk_mask)`,
-//! so a restart overwrites the row instead of leaking one per boot and a
-//! partial retry skips only the chunks already committed. Rows are merged into
-//! their existing values and committed with the state fence in one optimistic
-//! transaction, retried a bounded number of CAS rounds.
+//! Node-owned CPU and storage hourly rows include `(node_id, boot_epoch)` in
+//! their key, so flushes perform zero `BatchGet` reads, zero `SYS_USAGE_FLUSH_SEQ`
+//! writes, and zero cross-node CAS conflicts. Sorted keys are grouped into
+//! 512-row / 224 KiB batches and submitted concurrently so single-region
+//! batches commit via TiKV 1PC.
 
-use core::array;
+use core::{
+  array,
+  future::{Future, poll_fn},
+  pin::Pin,
+  task::Poll,
+};
 use std::time::Instant;
 
 use anydb_base::{EngineKind, KeyRange, TimeoutBudget, cas_backoff_wait, next_key};
 use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN};
+use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_tuple::KeyBuf;
 use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
   SYS_USAGE_CPU_HOURLY,
   bucket::{DAY_MS, HOUR_MS, UsageRow, UsageTarget},
-  cancel::{boxed_fut, cold_fut, ensure_live, race},
+  cancel::{cold_fut, ensure_live, race},
   cpu,
   error::{Error, Result},
   key::{
-    ACTIVE_SHARD_CNT, FlushState, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
-    SYS_USAGE_FLUSH_SEQ, SYS_USAGE_ORG_DAILY, SYS_USAGE_ORG_HOURLY, SYS_USAGE_STORAGE_GAP,
-    SYS_USAGE_STORAGE_HOURLY, active_shard_range, decode_active_key, decode_flush_state,
-    flush_seq_key, flush_shard, org_retention_range, prefix_with, record_table_id,
+    ACTIVE_SHARD_CNT, SYS_USAGE_ACTIVE_BUCKET, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
+    SYS_USAGE_ORG_DAILY, SYS_USAGE_ORG_HOURLY, SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY,
+    active_shard_range, decode_active_key, org_retention_range, record_table_id,
   },
-  owner::{TAIL_LEN, usage_hour},
-  progress::{Checkpoint, MeterWriter, Progress},
+  owner::{usage_hour_from_key, validate_row},
   storage,
-  store::{FlushToken, UsageStore, merge_value},
+  store::UsageStore,
 };
 
 /// Metrics label of every internal usage request; `internal_*` is not billed.
 mod ops;
 mod snapshot;
 
-pub(crate) use snapshot::{Snapshot, merged_row, sorted_chunks};
-use snapshot::{MergeChunk, merge_chunk};
-
+pub(crate) use snapshot::Snapshot;
 use ops::row_of;
 
 pub const REQUEST_SOURCE: &str = "internal_usage";
-/// Bounded optimistic retry rounds of one target merge.
+/// Bounded optimistic retry rounds of one target write batch.
 pub const MAX_CAS_ROUND: u32 = 16;
 /// Rows fetched per pagination round of a scan or delete.
 const SCAN_PAGE_CNT: u32 = 256;
-/// Rows merged by one optimistic transaction.
-///
-/// Sixteen org-contiguous rows keep one transaction inside a single Region,
-/// so a conflict on one org no longer retries the unrelated rows bound to
-/// the same 256-org chunk.
-pub(crate) const MERGE_CHUNK_CNT: usize = 16;
+/// Target row count per blind-overwrite transaction (256..=1,024 for TiKV 1PC).
+pub const WRITE_BATCH_CNT: usize = 512;
+/// Maximum serialized mutation bytes per chunk to stay inside TiKV 1PC limits.
+const WRITE_BATCH_BYTE_LIMIT: usize = 224 * 1024;
+/// Maximum concurrent chunk transactions submitted per wave.
+pub const WRITE_CONCURRENCY: usize = 8;
 /// Number of engine keyspace slots.
 pub const ENGINE_CNT: usize = EngineKind::ALL.len();
-
-type DeleteScope<'a> = (&'a KeyRange, Option<(u64, u64)>);
-
-/// Tail discriminant of the independent persistent gap anchor row.
-const GAP_ANCHOR_TAG: u8 = 0xFF;
-const GAP_ANCHOR_TAIL_LEN: usize = 1 + 1 + 8;
-const GAP_ANCHOR_MAGIC: [u8; 4] = *b"GA1\0";
-
-/// Persistent identity anchor for a gap opened without an interrupted batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GapAnchor {
-  pub boot_epoch: u64,
-  pub seq: u64,
-}
-
-pub(crate) fn gap_anchor_key(target: UsageTarget, node_id: u64) -> KeyBuf {
-  let mut out = prefix_with(SYS_USAGE_FLUSH_SEQ, GAP_ANCHOR_TAIL_LEN);
-  out.push(flush_shard(target, node_id));
-  out.push(GAP_ANCHOR_TAG);
-  out.extend_from_slice(&node_id.to_be_bytes());
-  out
-}
-
-pub(crate) fn encode_gap_anchor(anchor: &GapAnchor) -> Vec<u8> {
-  let mut out = Vec::with_capacity(GAP_ANCHOR_MAGIC.len() + 16);
-  out.extend_from_slice(&GAP_ANCHOR_MAGIC);
-  out.extend_from_slice(&anchor.boot_epoch.to_be_bytes());
-  out.extend_from_slice(&anchor.seq.to_be_bytes());
-  out
-}
-
-pub(crate) fn decode_gap_anchor(raw: &[u8]) -> Result<GapAnchor> {
-  if raw.len() != GAP_ANCHOR_MAGIC.len() + 16 || raw[..GAP_ANCHOR_MAGIC.len()] != GAP_ANCHOR_MAGIC {
-    return Err(Error::CorruptValue);
-  }
-  let boot_epoch = u64::from_be_bytes(raw[4..12].try_into().map_err(|_| Error::CorruptValue)?);
-  let seq = u64::from_be_bytes(raw[12..20].try_into().map_err(|_| Error::CorruptValue)?);
-  Ok(GapAnchor { boot_epoch, seq })
-}
+type ChunkFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 
 /// Usage store backed by one TiKV client per keyspace.
 pub struct TiKvUsageStore<B: KvClient + Clone + 'static> {
@@ -135,82 +96,44 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     }
   }
 
-  /// Commits the merged rows of one keyspace in bounded chunks.
-  async fn merge_bounded(
+  /// Validates and commits the rows of one keyspace in concurrent 1PC-sized batches.
+  async fn write_bounded(
     &self,
     target: UsageTarget,
-    token: FlushToken,
     row_li: &[UsageRow],
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
     let backend = self.client(target)?;
-    let target_row_li: Vec<&UsageRow> = row_li.iter().filter(|row| row.target == target).collect();
+    let mut target_row_li: Vec<&UsageRow> = row_li
+      .iter()
+      .filter(|row| row.target == target)
+      .collect();
     if target_row_li.is_empty() {
       return Ok(());
     }
-    // Every row key leads with its org, so sorting first turns each chunk
-    // into one org-contiguous group that stays inside a single Region.
-    let mut target_row_li = target_row_li;
+    for row in &target_row_li {
+      validate_write_row(target, row)?;
+    }
     target_row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    let chunk_li: Vec<&[&UsageRow]> = target_row_li.chunks(MERGE_CHUNK_CNT).collect();
-    let chunk_cnt = u32::try_from(chunk_li.len()).map_err(|_| Error::Conflict {
-      attempt: MAX_CAS_ROUND,
-    })?;
-    for (chunk_idx, chunk) in chunk_li.into_iter().enumerate() {
-      let chunk_idx = u32::try_from(chunk_idx).map_err(|_| Error::Conflict {
-        attempt: MAX_CAS_ROUND,
-      })?;
-      cold_fut(|| {
-        merge_chunk(
+    let chunk_range_li = chunk_ranges(&target_row_li);
+    let initial_ts = cold_fut(|| backend.tso()).await?;
+    for wave in chunk_range_li.chunks(WRITE_CONCURRENCY) {
+      ensure_live(budget, abort)?;
+      let mut fut_li: Vec<ChunkFut<'_>> = Vec::with_capacity(wave.len());
+      for &(start, end) in wave {
+        let slice = &target_row_li[start..end];
+        fut_li.push(Box::pin(write_chunk(
           backend,
-          MergeChunk {
-            target,
-            token,
-            row_li: chunk,
-            checkpoint: None,
-            chunk_idx,
-            chunk_cnt,
-            budget,
-            abort,
-          },
-        )
-      })
-      .await?;
+          initial_ts,
+          slice,
+          budget,
+          abort,
+        )));
+      }
+      join_all_results(fut_li).await?;
     }
     Ok(())
-  }
-
-  pub(crate) async fn checkpoint(
-    &self,
-    writer: &MeterWriter,
-    seq: u64,
-    step: (Checkpoint, u64),
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<()> {
-    let target = UsageTarget::Engine(writer.engine);
-    let backend = self.client(target)?;
-    boxed_fut(|| {
-      race(
-        budget,
-        abort,
-        merge_chunk(
-          backend,
-          MergeChunk {
-            target,
-            token: writer.token(seq),
-            row_li: &[],
-            chunk_idx: 0,
-            chunk_cnt: 0,
-            budget,
-            abort,
-            checkpoint: Some(step),
-          },
-        ),
-      )
-    })
-    .await?
   }
 
   pub(crate) async fn snapshot<'a>(
@@ -239,27 +162,23 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     abort: &AbortToken,
   ) -> Result<()> {
     self
-      .delete_bounded_filtered(target, (range, None), |_, _| Ok(true), budget, abort)
+      .delete_bounded_filtered(target, range, |_| Ok(true), budget, abort)
       .await
       .map(|_| ())
   }
 
   /// Deletes only matching rows of one keyspace page by page.
-  ///
-  /// Every page transaction stays bounded to one scan page and retries its
-  /// own page at a fresh snapshot on a CAS conflict.
   async fn delete_bounded_filtered<F>(
     &self,
     target: UsageTarget,
-    scope: DeleteScope<'_>,
+    range: &KeyRange,
     mut include: F,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<usize>
   where
-    F: FnMut(&[u8], &[KeyBuf]) -> Result<bool>,
+    F: FnMut(&[u8]) -> Result<bool>,
   {
-    let (range, gap_guard) = scope;
     let backend = self.client(target)?;
     let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
       return Ok(0);
@@ -270,20 +189,10 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
         break;
       }
-      // A page transaction may lose a CAS race with a concurrent flush; retry
-      // the same page at a fresh snapshot before advancing the cursor.
       let mut round = 0_u32;
       let (page_cnt, last_key, deleted_cnt) = loop {
         ensure_live(budget, abort)?;
         let ts = backend.tso().await?;
-        let blocked = match gap_guard {
-          Some((org_id, cutoff_hour)) => {
-            self
-              .blocked_storage_owner_li_at(target, (org_id, cutoff_hour, ts), budget, abort)
-              .await?
-          }
-          None => Vec::new(),
-        };
         let pair_li = cold_fut(|| {
           backend.scan(ScanReq {
             begin: cursor.clone(),
@@ -308,7 +217,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         let mut primary = Vec::new();
         for (key, _) in pair_li {
           last_key = key;
-          if include(&last_key, &blocked)? {
+          if include(&last_key)? {
             primary = last_key.clone();
             mutation_li.push(MutationEntry::delete(&last_key));
           }
@@ -354,6 +263,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<bool> {
+    use anydb_kv::GetReq;
+    use anydb_kv_proto::kvrpcpb::Assertion;
+
     let backend = self.client(target)?;
     cold_fut(|| {
       race(budget, abort, async {
@@ -402,3 +314,115 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   }
 }
 
+/// Validates key and value encoding before issuing a blind overwrite.
+fn validate_write_row(target: UsageTarget, row: &UsageRow) -> Result<()> {
+  let table = record_table_id(&row.key);
+  if table == Some(SYS_USAGE_CPU_HOURLY) {
+    validate_row(row, SYS_USAGE_CPU_HOURLY)?;
+    cpu::validate_value(&row.value)?;
+  } else if table == Some(SYS_USAGE_STORAGE_HOURLY) {
+    validate_row(row, SYS_USAGE_STORAGE_HOURLY)?;
+    storage::validate_value(&row.value)?;
+  } else if table == Some(SYS_USAGE_ACTIVE_BUCKET) {
+    if target != UsageTarget::Sys
+      || !row.value.is_empty()
+      || decode_active_key(&row.key).is_none()
+    {
+      return Err(Error::InvalidUsage);
+    }
+  } else if row.value.is_empty() {
+    return Err(Error::InvalidUsage);
+  }
+  Ok(())
+}
+
+/// Computes contiguous `(start, end)` ranges bounded by row count and byte ceiling.
+fn chunk_ranges(row_li: &[&UsageRow]) -> Vec<(usize, usize)> {
+  let mut out = Vec::new();
+  let mut start = 0_usize;
+  let mut byte_sum = 0_usize;
+  for (idx, row) in row_li.iter().enumerate() {
+    let row_byte = row.key.len().saturating_add(row.value.len());
+    if idx > start
+      && (idx - start >= WRITE_BATCH_CNT || byte_sum.saturating_add(row_byte) > WRITE_BATCH_BYTE_LIMIT)
+    {
+      out.push((start, idx));
+      start = idx;
+      byte_sum = 0;
+    }
+    byte_sum = byte_sum.saturating_add(row_byte);
+  }
+  if start < row_li.len() {
+    out.push((start, row_li.len()));
+  }
+  out
+}
+
+/// Blind-overwrites one sorted chunk with zero `BatchGet` reads.
+async fn write_chunk<B: KvClient + Clone + 'static>(
+  backend: &B,
+  initial_ts: u64,
+  row_li: &[&UsageRow],
+  budget: TimeoutBudget,
+  abort: &AbortToken,
+) -> Result<()> {
+  let Some(primary) = row_li.first().map(|row| row.key.as_slice()) else {
+    return Ok(());
+  };
+  let mut start_ts = initial_ts;
+  for round in 0..MAX_CAS_ROUND {
+    ensure_live(budget, abort)?;
+    let mutation_li: Vec<MutationEntry> = row_li
+      .iter()
+      .map(|row| MutationEntry::put(row.key.as_slice(), row.value.as_slice()))
+      .collect();
+    match cold_fut(|| {
+      commit_mutation_li_at(backend, start_ts, mutation_li, primary, budget, REQUEST_SOURCE)
+    })
+    .await
+    {
+      Ok(_) => return Ok(()),
+      Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
+        cold_fut(|| cas_backoff_wait(round.saturating_add(1), budget)).await?;
+        start_ts = cold_fut(|| backend.tso()).await?;
+      }
+      Err(err) if is_cas_conflict(&err) => {
+        return Err(Error::Conflict {
+          attempt: MAX_CAS_ROUND,
+        });
+      }
+      Err(err) => return Err(err.into()),
+    }
+  }
+  Err(Error::Conflict {
+    attempt: MAX_CAS_ROUND,
+  })
+}
+
+/// Polls a bounded wave of chunk write futures concurrently without `Arc`/`Mutex`.
+async fn join_all_results(mut fut_li: Vec<ChunkFut<'_>>) -> Result<()> {
+  let mut done_li = vec![false; fut_li.len()];
+  let mut first_err: Option<Error> = None;
+  poll_fn(|cx| {
+    let mut pending = false;
+    for (idx, fut) in fut_li.iter_mut().enumerate() {
+      if done_li[idx] {
+        continue;
+      }
+      match fut.as_mut().poll(cx) {
+        Poll::Ready(Ok(())) => done_li[idx] = true,
+        Poll::Ready(Err(err)) => {
+          done_li[idx] = true;
+          first_err.get_or_insert(err);
+        }
+        Poll::Pending => pending = true,
+      }
+    }
+    if pending { Poll::Pending } else { Poll::Ready(()) }
+  })
+  .await;
+  if let Some(err) = first_err {
+    return Err(err);
+  }
+  Ok(())
+}

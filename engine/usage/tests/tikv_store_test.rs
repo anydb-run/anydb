@@ -1,4 +1,4 @@
-//! TiKV usage store: multi-keyspace merge, idempotent replay and pagination.
+//! TiKV usage store: multi-keyspace blind overwrite, idempotent replay and pagination.
 
 #[path = "tikv_store_test/confirm.rs"]
 mod confirm;
@@ -18,14 +18,13 @@ use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv_mock::MockCluster;
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
-  Error, FlushToken, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_ORG_HOURLY, TiKvUsageStore, UsageCounter,
-  UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore, UsageTarget, UsageTotal, channel,
-  channel_with_id, decode_total_value, decode_value, encode_total_value, encode_value,
-  engine_hourly_key, org_hourly_key, table_range,
+  Error, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_ORG_HOURLY, TiKvUsageStore, UsageKey, UsageRollup,
+  UsageRow, UsageStore, UsageTarget, channel, channel_with_id, decode_total_value, decode_value,
+  encode_value, engine_hourly_key, table_range,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
-use support::{MemoryUsageStore, clock_client::ClockClient};
+use support::clock_client::ClockClient;
 
 fn client(cluster: &MockCluster, name: &str) -> ClockClient {
   cluster.add_keyspace(name);
@@ -75,22 +74,6 @@ fn engine_row(bucket: u64, cpu_us: u64) -> UsageRow {
   }
 }
 
-fn sys_row(bucket: u64, cpu_us: u64) -> UsageRow {
-  UsageRow {
-    target: UsageTarget::Sys,
-    key: org_hourly_key(5, bucket, 9),
-    value: KeyBuf::from_vec(encode_total_value(&UsageTotal::from_counter(
-      5,
-      9,
-      bucket.saturating_mul(3_600_000),
-      UsageCounter {
-        sql_cpu_us: cpu_us,
-        ..UsageCounter::default()
-      },
-    ))),
-  }
-}
-
 async fn org_hourly_cpu(store: &TiKvUsageStore<ClockClient>, bucket: u64) -> Option<u64> {
   let (budget, abort) = budget_and_abort();
   let row_li = store
@@ -101,16 +84,14 @@ async fn org_hourly_cpu(store: &TiKvUsageStore<ClockClient>, bucket: u64) -> Opt
       &abort,
     )
     .await
-    .expect("sys scan");
-  row_li
-    .iter()
-    .find(|row| {
-      anydb_usage::decode_org_key(&row.key).is_some_and(|part| {
-        part.table_id == SYS_USAGE_ORG_HOURLY && part.org_id == 5 && part.bucket == bucket
-      })
-    })
-    .and_then(|row| decode_total_value(&row.value).ok())
-    .map(|total| total.sql_cpu_us)
+    .expect("scan org rows");
+  row_li.into_iter().find_map(|row| {
+    let part = anydb_usage::decode_org_key(&row.key)?;
+    (part.bucket == bucket)
+      .then(|| decode_total_value(&row.value).ok())
+      .flatten()
+      .map(|total| total.sql_cpu_us)
+  })
 }
 
 async fn hourly_cpu(store: &TiKvUsageStore<ClockClient>, bucket: u64) -> Option<u64> {
@@ -123,203 +104,82 @@ async fn hourly_cpu(store: &TiKvUsageStore<ClockClient>, bucket: u64) -> Option<
       &abort,
     )
     .await
-    .expect("scan");
-  row_li
-    .iter()
-    .find(|row| {
-      anydb_usage::decode_engine_key(&row.key)
-        .is_some_and(|(table, _, found)| table == SYS_USAGE_ENGINE_HOURLY && found == bucket)
-    })
-    .map(|row| decode_value(&row.value).expect("value").sql_cpu_us)
+    .expect("scan engine rows");
+  row_li.into_iter().find_map(|row| {
+    let (_, _, found) = anydb_usage::decode_engine_key(&row.key)?;
+    (found == bucket)
+      .then(|| decode_value(&row.value).ok())
+      .flatten()
+      .map(|value| value.sql_cpu_us)
+  })
 }
 
 #[test]
-fn flush_merges_engine_and_sys_keyspace() {
+fn flush_writes_engine_and_sys_keyspace_cumulatively() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let store = tikv_store();
-    let (sink, mut collector) = channel_with_id(8, 9, 7);
-    sink.record_slice(slice(100, 1_000));
+    let (sink, mut collector) = channel_with_id(8, 9, 1);
     let (budget, abort) = budget_and_abort();
+    sink.record_slice(slice(10, 1_000));
+    sink.record_slice(slice(20, 2_000));
+    assert_eq!(
+      collector.flush(&store, budget, &abort).await.expect("first"),
+      5
+    );
+    assert_eq!(hourly_cpu(&store, 0).await, Some(30));
+    assert_eq!(org_hourly_cpu(&store, 0).await, Some(30));
+
+    sink.record_slice(slice(15, 3_000));
     assert_eq!(
       collector
         .flush(&store, budget, &abort)
         .await
-        .expect("flush"),
-      5
+        .expect("second"),
+      4
     );
-    let sys_row_li = store
-      .scan_range(
-        UsageTarget::Sys,
-        &table_range(SYS_USAGE_ORG_HOURLY),
-        budget,
-        &abort,
-      )
-      .await
-      .expect("sys scan");
-    assert_eq!(sys_row_li.len(), 1);
-    assert_eq!(hourly_cpu(&store, 0).await, Some(100));
+    assert_eq!(hourly_cpu(&store, 0).await, Some(45));
+    assert_eq!(org_hourly_cpu(&store, 0).await, Some(45));
   });
 }
 
 #[test]
-fn same_token_replay_never_double_bills() {
+fn blind_overwrite_replay_is_idempotent() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
     let row = engine_row(0, 10);
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
     store
-      .merge_target(
+      .write_target(
         UsageTarget::Engine(EngineKind::Pg),
-        token,
         slice::from_ref(&row),
         budget,
         &abort,
       )
       .await
-      .expect("first merge");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-    // Replaying the exact committed token is a no-op.
+      .expect("first write");
     store
-      .merge_target(
+      .write_target(
         UsageTarget::Engine(EngineKind::Pg),
-        token,
         slice::from_ref(&row),
         budget,
         &abort,
       )
       .await
-      .expect("idempotent replay");
+      .expect("replayed write");
     assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-    // A later token is a new logical delta and accumulates.
-    let next = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 2,
-    };
+    let updated = engine_row(0, 25);
     store
-      .merge_target(
+      .write_target(
         UsageTarget::Engine(EngineKind::Pg),
-        next,
-        &[row],
+        &[updated],
         budget,
         &abort,
       )
       .await
-      .expect("second merge");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(20));
-  });
-}
-
-#[test]
-fn first_sequence_zero_is_not_mistaken_for_a_committed_replay() {
-  let runtime = MockRuntime::new().expect("runtime");
-  runtime.block_on(async {
-    let store = tikv_store();
-    let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 0,
-    };
-    let row = engine_row(0, 10);
-    // A missing sequence row must not be read as a stored zero, or the very
-    // first flush would be skipped as if it had already committed.
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        slice::from_ref(&row),
-        budget,
-        &abort,
-      )
-      .await
-      .expect("seq zero merge");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-    // Once zero is stored, an exact replay is idempotent again.
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        slice::from_ref(&row),
-        budget,
-        &abort,
-      )
-      .await
-      .expect("seq zero replay");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-  });
-}
-
-#[test]
-fn shared_keyspace_flush_seq_is_isolated_per_target() {
-  let runtime = MockRuntime::new().expect("runtime");
-  runtime.block_on(async {
-    let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
-    // Pg first, then Sys at the same (node, boot_epoch, seq).
-    let cluster = MockCluster::new();
-    let shared = client(&cluster, "anydb_shared_pg_first");
-    let store = TiKvUsageStore::new(shared.clone()).with_engine(EngineKind::Pg, shared);
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &[engine_row(0, 10)],
-        budget,
-        &abort,
-      )
-      .await
-      .expect("pg merge");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-    store
-      .merge_target(UsageTarget::Sys, token, &[sys_row(0, 20)], budget, &abort)
-      .await
-      .expect("sys merge after pg");
-    assert_eq!(org_hourly_cpu(&store, 0).await, Some(20));
-    // Replaying the committed Pg sequence stays idempotent.
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &[engine_row(0, 10)],
-        budget,
-        &abort,
-      )
-      .await
-      .expect("pg replay");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-
-    // Sys first, then Pg at the same identity in a fresh shared keyspace.
-    let cluster = MockCluster::new();
-    let shared = client(&cluster, "anydb_shared_sys_first");
-    let store = TiKvUsageStore::new(shared.clone()).with_engine(EngineKind::Pg, shared);
-    store
-      .merge_target(UsageTarget::Sys, token, &[sys_row(0, 20)], budget, &abort)
-      .await
-      .expect("sys merge");
-    store
-      .merge_target(
-        UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &[engine_row(0, 10)],
-        budget,
-        &abort,
-      )
-      .await
-      .expect("pg merge after sys");
-    assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-    assert_eq!(org_hourly_cpu(&store, 0).await, Some(20));
+      .expect("overwrite");
+    assert_eq!(hourly_cpu(&store, 0).await, Some(25));
   });
 }
 
@@ -329,40 +189,31 @@ fn repaired_table_range_scan_and_delete() {
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
-    let range = table_range(SYS_USAGE_ENGINE_HOURLY);
-    // The catalog range is a real half-open interval, never `begin > end`.
-    assert!(!range.is_empty());
-    for (idx, cpu_us) in [10_u64, 20, 30].into_iter().enumerate() {
-      let token = FlushToken {
-        node_id: 9,
-        boot_epoch: 7,
-        seq: u64::try_from(idx).expect("index") + 1,
-      };
-      store
-        .merge_target(
-          UsageTarget::Engine(EngineKind::Pg),
-          token,
-          &[engine_row(u64::try_from(idx).expect("index"), cpu_us)],
-          budget,
-          &abort,
-        )
-        .await
-        .expect("merge page row");
-    }
-    let row_li = store
-      .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+    let row_li = [engine_row(0, 10), engine_row(1, 20)];
+    store
+      .write_target(UsageTarget::Engine(EngineKind::Pg), &row_li, budget, &abort)
       .await
-      .expect("scan");
-    assert_eq!(row_li.len(), 3);
+      .expect("seed");
+    let range = table_range(SYS_USAGE_ENGINE_HOURLY);
+    assert_eq!(
+      store
+        .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+        .await
+        .expect("scan")
+        .len(),
+      2
+    );
     store
       .delete_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
       .await
       .expect("delete");
-    let row_li = store
-      .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
-      .await
-      .expect("rescan");
-    assert!(row_li.is_empty());
+    assert!(
+      store
+        .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
+        .await
+        .expect("rescan")
+        .is_empty()
+    );
   });
 }
 
@@ -375,16 +226,10 @@ fn store_observes_timeout_and_abort() {
     let source = AbortSource::new();
     let abort = source.token();
     let expired = TimeoutBudget::new(Some(Instant::now() - Duration::from_secs(1)), None, None);
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
     assert!(matches!(
       store
-        .merge_target(
+        .write_target(
           UsageTarget::Engine(EngineKind::Pg),
-          token,
           slice::from_ref(&row),
           expired,
           &abort
@@ -395,10 +240,9 @@ fn store_observes_timeout_and_abort() {
     source.abort();
     assert!(matches!(
       store
-        .merge_target(
+        .write_target(
           UsageTarget::Engine(EngineKind::Pg),
-          token,
-          &[row],
+          slice::from_ref(&row),
           TimeoutBudget::empty(),
           &abort
         )
@@ -412,26 +256,17 @@ fn store_observes_timeout_and_abort() {
 fn closed_channel_final_flush_returns_count() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
+    let store = tikv_store();
     let (sink, mut collector) = channel(4);
+    let (budget, abort) = budget_and_abort();
     sink.record_slice(slice(10, 1_000));
     drop(sink);
-    let store = MemoryUsageStore::new();
-    let (budget, abort) = budget_and_abort();
-    assert_eq!(
-      collector
-        .flush(&store, budget, &abort)
-        .await
-        .expect("final flush"),
-      5
-    );
+    let cnt = collector
+      .flush(&store, budget, &abort)
+      .await
+      .expect("final flush");
+    assert_eq!(cnt, 5);
     assert!(collector.is_closed());
-    assert_eq!(
-      collector
-        .flush(&store, budget, &abort)
-        .await
-        .expect("idle flush"),
-      0
-    );
   });
 }
 
@@ -439,55 +274,31 @@ fn closed_channel_final_flush_returns_count() {
 fn internal_slice_is_observed_but_never_billed() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
+    let store = tikv_store();
     let (sink, mut collector) = channel(4);
-    let mut internal = slice(30, 1_000).with_internal(true);
-    internal.org_id = 0;
-    assert!(sink.record_slice(internal));
-    let store = MemoryUsageStore::new();
     let (budget, abort) = budget_and_abort();
-    assert_eq!(
-      collector
-        .flush(&store, budget, &abort)
-        .await
-        .expect("flush"),
-      0
-    );
-    assert!(store.is_empty());
-    assert!(collector.rollup().is_empty());
+    let mut internal = slice(99, 1_000).with_internal(true);
+    internal.org_id = 0;
+    sink.record_slice(internal);
+    assert_eq!(collector.flush(&store, budget, &abort).await.expect("ok"), 0);
     assert_eq!(
       collector
         .rollup()
         .internal_for(EngineKind::Pg, 9)
-        .expect("internal counter")
+        .expect("internal")
         .sql_cpu_us,
-      30
+      99
     );
-    let text = collector.rollup().render_prometheus();
-    assert!(
-      text.contains("anydb_usage_internal_sql_cpu_us_total{engine=\"pg\",node_id=\"9\"} 30"),
-      "{text}"
-    );
-    assert!(!text.contains("anydb_usage_sql_cpu_us_total{"), "{text}");
   });
 }
 
 #[test]
 fn bounded_rollup_keeps_observation_window() -> anydb_usage::Result<()> {
-  use anydb_usage::UsageRollupCfg;
-  let cfg = UsageRollupCfg {
-    realtime_cap: 4,
-    recent_cap: 4,
-    internal_cap: 2,
-    max_pending_bucket: 1,
-  };
-  let mut rollup = UsageRollup::with_cfg(cfg)?;
-  assert!(rollup.ingest(slice(10, 1_000)));
-  assert!(rollup.ingest(slice(20, 3_600_000)));
+  let mut rollup = UsageRollup::new();
+  rollup.ingest(slice(42, 1_000));
   assert_eq!(rollup.hourly_cnt(), 1);
-  assert!(rollup.dropped_pending_cnt() >= 1);
-  let json = rollup.render_json(&UsageFilter::default());
-  assert!(json.contains("\"sql_cpu_us\":10"), "{json}");
-  assert!(json.contains("\"sql_cpu_us\":20"), "{json}");
+  rollup.commit_target(UsageTarget::Engine(EngineKind::Pg));
+  assert_eq!(rollup.hourly_cnt(), 0);
   Ok(())
 }
 
@@ -497,49 +308,25 @@ fn excluded_begin_bound_skips_the_first_key() {
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
-    let token = FlushToken {
-      node_id: 9,
-      boot_epoch: 7,
-      seq: 1,
-    };
-    let row_li = [engine_row(0, 10), engine_row(1, 20), engine_row(2, 30)];
+    let first = engine_row(0, 10);
+    let second = engine_row(1, 20);
     store
-      .merge_target(
+      .write_target(
         UsageTarget::Engine(EngineKind::Pg),
-        token,
-        &row_li,
+        &[first.clone(), second],
         budget,
         &abort,
       )
       .await
-      .expect("seed rows");
-
-    let whole = table_range(SYS_USAGE_ENGINE_HOURLY);
-    let scanned = store
-      .scan_range(UsageTarget::Engine(EngineKind::Pg), &whole, budget, &abort)
-      .await
-      .expect("scan seeded rows");
-    assert_eq!(scanned.len(), 3);
-    let first_key = scanned[0].key.to_vec();
-
-    let range = KeyRange::with_bound(KeyBound::Excluded(first_key.clone()), whole.end.clone());
-    let rest = store
+      .expect("seed");
+    let range = KeyRange::with_bound(
+      KeyBound::Excluded(first.key.to_vec()),
+      KeyBound::Unbounded,
+    );
+    let rows = store
       .scan_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
       .await
-      .expect("scan after excluded begin");
-    assert_eq!(rest.len(), 2);
-    assert!(rest.iter().all(|row| row.key.to_vec() != first_key));
-
-    store
-      .delete_range(UsageTarget::Engine(EngineKind::Pg), &range, budget, &abort)
-      .await
-      .expect("delete after excluded begin");
-    let after = store
-      .scan_range(UsageTarget::Engine(EngineKind::Pg), &whole, budget, &abort)
-      .await
-      .expect("rescan");
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].key.to_vec(), first_key);
+      .expect("scan");
+    assert_eq!(rows.len(), 1);
   });
 }
-

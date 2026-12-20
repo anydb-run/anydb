@@ -7,12 +7,9 @@ use std::time::Instant;
 
 use anydb_base::{KeyRange, TimeoutBudget};
 use anydb_tuple::KeyBuf;
-use anydb_usage::{
-  Error, FlushToken, Result, UsageRow, UsageStore, UsageTarget, decode_total_value, decode_value,
-  encode_total_value, encode_value,
-};
+use anydb_usage::{Error, Result, UsageRow, UsageStore, UsageTarget};
 use hio_sync::AbortToken;
-use ihash::{HashMap, HashMapExt};
+use ihash::HashMap;
 
 /// Fails immediately when the deadline already passed or the token aborted.
 fn ensure_live(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
@@ -25,16 +22,13 @@ fn ensure_live(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
   }
 }
 
-/// Merged rows keyed by target and logical key.
+/// Blind-overwritten rows keyed by target and logical key.
 type StoreMap = HashMap<(UsageTarget, KeyBuf), KeyBuf>;
-/// Committed idempotency sequence keyed by target and writer identity.
-type SeqMap = HashMap<(UsageTarget, u64, u64), u64>;
 
 /// In-core usage row buffer used by tests and single-core tools.
 #[derive(Debug, Default)]
 pub struct MemoryUsageStore {
   entry_map: RefCell<StoreMap>,
-  seq_map: RefCell<SeqMap>,
 }
 
 impl MemoryUsageStore {
@@ -80,53 +74,21 @@ impl MemoryUsageStore {
 }
 
 impl UsageStore for MemoryUsageStore {
-  async fn merge_target(
+  async fn write_target(
     &self,
     target: UsageTarget,
-    token: FlushToken,
     row_li: &[UsageRow],
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
     ensure_live(budget, abort)?;
-    if row_li.is_empty() {
-      return Ok(());
-    }
-    let seq_key = (target, token.node_id, token.boot_epoch);
-    if self
-      .seq_map
-      .borrow()
-      .get(&seq_key)
-      .is_some_and(|committed| *committed >= token.seq)
-    {
-      return Ok(());
-    }
-    let mut staged: HashMap<KeyBuf, KeyBuf> = HashMap::new();
-    {
-      let map = self.entry_map.borrow();
-      for row in row_li {
-        if row.target != target {
-          continue;
-        }
-        let base = match staged.get(&row.key) {
-          Some(value) => Some(value.clone()),
-          None => map.get(&(target, row.key.clone())).cloned(),
-        };
-        let value = match base {
-          Some(mut value) => {
-            merge_value(target, &mut value, &row.value)?;
-            value
-          }
-          None => row.value.clone(),
-        };
-        staged.insert(row.key.clone(), value);
-      }
-    }
     let mut map = self.entry_map.borrow_mut();
-    for (key, value) in staged {
-      map.insert((target, key), value);
+    for row in row_li {
+      if row.target != target {
+        continue;
+      }
+      map.insert((target, row.key.clone()), row.value.clone());
     }
-    self.seq_map.borrow_mut().insert(seq_key, token.seq);
     Ok(())
   }
 
@@ -166,28 +128,4 @@ impl UsageStore for MemoryUsageStore {
       .retain(|(one, key), _| *one != target || !range.contains(key.as_slice()));
     Ok(())
   }
-}
-
-/// Merges one encoded delta into the stored value of the same key.
-fn merge_value(target: UsageTarget, existing: &mut KeyBuf, delta: &[u8]) -> Result<()> {
-  // An empty delta is an idempotent presence marker.
-  if delta.is_empty() {
-    existing.clear();
-    return Ok(());
-  }
-  let value = match target {
-    UsageTarget::Engine(_) => {
-      let mut base = decode_value(existing)?;
-      base.merge(decode_value(delta)?);
-      encode_value(&base)?
-    }
-    UsageTarget::Sys => {
-      let mut base = decode_total_value(existing)?;
-      base.merge(decode_total_value(delta)?);
-      encode_total_value(&base)
-    }
-  };
-  existing.clear();
-  existing.extend_from_slice(&value);
-  Ok(())
 }

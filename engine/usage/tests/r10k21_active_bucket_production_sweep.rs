@@ -70,9 +70,9 @@ fn budget_and_abort() -> (TimeoutBudget, AbortToken) {
 
 fn key_hour(key: &[u8], table: i64) -> u64 {
   let offset = if table == SYS_USAGE_CPU_HOURLY {
-    key.len() - 16
+    key.len() - 32
   } else {
-    key.len() - 8
+    key.len() - 24
   };
   u64::from_be_bytes(
     key[offset..offset + 8]
@@ -107,11 +107,7 @@ fn billing_only_flush_indexes_active_orgs_and_sweep_checkpoints() -> Result<()> 
     let owner = owner();
     clock_hour(0);
     let (_tx, rx) = channel_pair(16);
-    let mut collector = rx.into_metered(
-      store
-        .register_writer(EngineKind::Pg, 1, budget, &abort)
-        .await?,
-    );
+    let mut collector = rx.into_billing_collector(1);
     let mut prev = 0_u64;
     for hour in 0..6 {
       let next = prev + 100;
@@ -119,7 +115,6 @@ fn billing_only_flush_indexes_active_orgs_and_sweep_checkpoints() -> Result<()> 
       collector.ingest(slice(hour, 10));
       prev = next;
     }
-    collector.storage.advance(6 * HOUR_MS)?;
     clock_hour(6);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
@@ -148,7 +143,7 @@ fn billing_only_flush_indexes_active_orgs_and_sweep_checkpoints() -> Result<()> 
     // Hour four is a durable checkpoint; expired ledger rows and markers are gone.
     let opening = store.storage_opening(owner, 4, budget, &abort).await?;
     assert_eq!(opening.opening_byte, 400);
-    assert_eq!(opening.confirmed_until_hour, 6);
+    assert_eq!(opening.confirmed_until_hour, 5);
     assert_eq!(ledger_hour_li(&store, SYS_USAGE_CPU_HOURLY).await?, vec![
       4, 5
     ]);

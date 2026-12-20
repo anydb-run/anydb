@@ -36,16 +36,6 @@ fn subtree_contains(plan: &PlanIr, root: PlanId, target: PlanId) -> bool {
   false
 }
 
-fn as_plain_unbounded_scan<B: KvClient>(exec: &PhysExec<B>) -> Option<&TableScanExec<B>> {
-  match exec {
-    PhysExec::<B>::Scan(scan) => match scan.as_ref() {
-      ScanExec::Table(ts) if ts.is_plain_unbounded() => Some(ts),
-      _ => None,
-    },
-    _ => None,
-  }
-}
-
 fn as_pk_lookup_target<B: KvClient>(exec: &PhysExec<B>) -> Option<&TableScanExec<B>> {
   match exec {
     PhysExec::<B>::Scan(scan) => match scan.as_ref() {
@@ -54,10 +44,6 @@ fn as_pk_lookup_target<B: KvClient>(exec: &PhysExec<B>) -> Option<&TableScanExec
     },
     _ => None,
   }
-}
-
-fn is_plain_unbounded_scan<B: KvClient>(exec: &PhysExec<B>) -> bool {
-  as_plain_unbounded_scan(exec).is_some()
 }
 
 fn combined_out_ty<B: KvClient>(left: &PhysExec<B>, right: &PhysExec<B>) -> Vec<SqlType> {

@@ -18,13 +18,13 @@ use anydb_base::{KeyRange, next_key};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use hipstr::LocalHipStr;
 
-use super::{SidecarFilter, SqlTxn};
+use super::SqlTxn;
 use crate::{
   error::{Error, Result},
   txn::types::{MutationOverlay, UsageDelta, UsageHolder, UsageObject},
   usage::{
-    USAGE_SIDECAR_MARKER_VALUE, decode_usage_owner, encode_usage_owner, is_gin_sidecar_key,
-    is_hnsw_sidecar_key, sidecar_object_byte, usage_owner_key, usage_sidecar_marker_key,
+    USAGE_SIDECAR_MARKER_VALUE, decode_usage_owner, encode_usage_owner, sidecar_object_byte,
+    usage_owner_key, usage_sidecar_marker_key,
   },
 };
 
@@ -34,26 +34,13 @@ pub const SIDECAR_CALIBRATION_SHARD_MAX: u32 = 1_024;
 /// One physical sidecar key and its encoded value.
 type SidecarPair = (Vec<u8>, Vec<u8>);
 
-/// Predicate selecting one sidecar family's keys under a prefix.
-type SidecarKeyMatch = fn(&[u8], &[u8]) -> bool;
-
 impl<B: KvClient> SqlTxn<B> {
   /// Registers one physical sidecar key prefix for commit-time object owner accounting.
   pub fn track_sidecar_prefix(&mut self, prefix: &[u8]) {
-    self.track_sidecar_filtered_prefix(prefix, SidecarFilter::All);
-  }
-
-  /// Registers a GIN index prefix, admitting only actual GIN sidecar rows and
-  /// excluding the regular secondary-index entries under the same prefix.
-  pub fn track_gin_sidecar_prefix(&mut self, prefix: &[u8]) {
-    self.track_sidecar_filtered_prefix(prefix, SidecarFilter::Gin);
-  }
-
-  fn track_sidecar_filtered_prefix(&mut self, prefix: &[u8], filter: SidecarFilter) {
-    if prefix.is_empty() || self.sidecar_prefix_li.iter().any(|item| item.0 == prefix) {
+    if prefix.is_empty() || self.sidecar_prefix_li.iter().any(|item| item == prefix) {
       return;
     }
-    self.sidecar_prefix_li.push((prefix.to_vec(), filter));
+    self.sidecar_prefix_li.push(prefix.to_vec());
   }
 
   /// Records the zero-baseline calibration marker of a newly created sidecar
@@ -88,11 +75,8 @@ impl<B: KvClient> SqlTxn<B> {
   }
 
   /// Whether `key` lives under one registered Tier-2 sidecar prefix.
-  fn is_sidecar_key(tracked: &[(Vec<u8>, SidecarFilter)], key: &[u8]) -> bool {
-    tracked.iter().any(|(prefix, filter)| match filter {
-      SidecarFilter::All => key.starts_with(prefix),
-      SidecarFilter::Gin => is_gin_sidecar_key(prefix, key),
-    })
+  fn is_sidecar_key(tracked: &[Vec<u8>], key: &[u8]) -> bool {
+    tracked.iter().any(|prefix| key.starts_with(prefix))
   }
 
   /// Writes durable owner records and exact object transitions for every sidecar
@@ -172,39 +156,6 @@ impl<B: KvClient> SqlTxn<B> {
     prefix: &[u8],
     after: Option<&[u8]>,
   ) -> Result<Option<Vec<u8>>> {
-    self
-      .calibrate_sidecar_shard(prefix, |prefix, key| key.starts_with(prefix), after)
-      .await
-  }
-
-  /// GIN-family variant of [`Self::calibrate_sidecar_prefix_shard`].
-  pub async fn calibrate_gin_sidecar_prefix_shard(
-    &mut self,
-    prefix: &[u8],
-    after: Option<&[u8]>,
-  ) -> Result<Option<Vec<u8>>> {
-    self
-      .calibrate_sidecar_shard(prefix, is_gin_sidecar_key, after)
-      .await
-  }
-
-  /// HNSW-family variant of [`Self::calibrate_sidecar_prefix_shard`].
-  pub async fn calibrate_hnsw_sidecar_prefix_shard(
-    &mut self,
-    prefix: &[u8],
-    after: Option<&[u8]>,
-  ) -> Result<Option<Vec<u8>>> {
-    self
-      .calibrate_sidecar_shard(prefix, is_hnsw_sidecar_key, after)
-      .await
-  }
-
-  async fn calibrate_sidecar_shard(
-    &mut self,
-    prefix: &[u8],
-    matches: SidecarKeyMatch,
-    after: Option<&[u8]>,
-  ) -> Result<Option<Vec<u8>>> {
     if prefix.is_empty() {
       return Ok(None);
     }
@@ -247,7 +198,7 @@ impl<B: KvClient> SqlTxn<B> {
     };
     let sidecar_li: Vec<SidecarPair> = page
       .into_iter()
-      .filter(|(key, _)| matches(prefix, key))
+      .filter(|(key, _)| key.starts_with(prefix))
       .collect();
     if !sidecar_li.is_empty() {
       self.assign_sidecar_owner_li(&sidecar_li, start_ts).await?;

@@ -40,6 +40,7 @@ where
       dag_stat: None,
       sequence_state: None,
       prebuilt_leaf: HashMap::default(),
+      reorder_report: None,
       _dialect: PhantomData,
     }
   }
@@ -106,6 +107,12 @@ where
   /// Attaches the session sequence state shared across statements.
   pub fn with_sequence_state(mut self, state: Rc<RefCell<SequenceState<B>>>) -> Self {
     self.sequence_state = Some(state);
+    self
+  }
+
+  /// Attaches planner join-algorithm and runtime-filter decisions for this plan.
+  pub fn with_reorder_report(mut self, report: Rc<ReorderReport>) -> Self {
+    self.reorder_report = Some(report);
     self
   }
 
@@ -188,6 +195,7 @@ where
       dag_stat: shared.spill.dag_stat,
       sequence_state: shared.sequence_state,
       prebuilt_leaf: HashMap::default(),
+      reorder_report: shared.reorder_report,
       _dialect: PhantomData,
     }
   }
@@ -222,6 +230,7 @@ where
       dag_stat: shared.spill.dag_stat,
       sequence_state: shared.sequence_state,
       prebuilt_leaf: HashMap::default(),
+      reorder_report: shared.reorder_report,
       _dialect: PhantomData,
     }
   }
