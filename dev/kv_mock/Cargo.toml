@@ -20,6 +20,7 @@ smallvec.workspace = true
 anydb_base.workspace = true
 anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
+anydb_kv_spi.workspace = true
 anydb_tuple.workspace = true
 hio.workspace = true
 prost.workspace = true
@@ -52,6 +53,10 @@ path = "tests/copr_test.rs"
 [[test]]
 name = "keyspace_test"
 path = "tests/keyspace_test.rs"
+
+[[test]]
+name = "kv_spi_test"
+path = "tests/kv_spi_test.rs"
 
 [[test]]
 name = "lock_test"

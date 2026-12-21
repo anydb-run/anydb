@@ -499,7 +499,13 @@ impl KvClient for MockTiKvClient {
     out
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    __budget: TimeoutBudget,
+  ) -> KvResult<()> {
     let warm = max_region.min(self.capacity).max(1);
     let mut cache = self.cache.borrow_mut();
     self.sync_cache_gen(&mut cache);
@@ -507,7 +513,13 @@ impl KvClient for MockTiKvClient {
     Ok(())
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    __budget: TimeoutBudget,
+  ) -> KvResult<()> {
     let warm = max_region.min(self.capacity).max(1);
     let mut cache = self.cache.borrow_mut();
     self.sync_cache_gen(&mut cache);

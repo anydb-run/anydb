@@ -15,6 +15,7 @@ mod gc;
 mod gc_fault;
 mod route;
 mod route_util;
+pub mod spi;
 mod txn_rpc;
 
 use std::{

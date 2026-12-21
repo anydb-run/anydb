@@ -18,6 +18,7 @@ members = [
   "cache/mem",
   "cache/disk",
   "cache/hybrid",
+  "kv/spi",
   "kv/compact_spi",
   "kv/compact_sched",
   "kv/compact_worker",
@@ -153,6 +154,10 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_cache_hybrid]
 path = "cache/hybrid"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_spi]
+path = "kv/spi"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_compact_spi]
