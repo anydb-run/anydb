@@ -499,6 +499,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_kv_compact_spi"
+version = "0.1.0"
+dependencies = [
+ "anydb_obj_api",
+ "crc32fast",
+ "hio",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_kv_mock"
 version = "0.1.0"
 dependencies = [
