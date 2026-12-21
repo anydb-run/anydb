@@ -36,9 +36,7 @@ pub use index::{
 pub use index_merge::{TableMetaLookup, plan_index_merge};
 pub use join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder};
 pub use keyrange::{
-  PruneResult, SCOPE_COL_ID, SCOPE_KEY_PREFIX, SCOPE_UPPER_TAG, clamp_range, index_scope_col_len,
-  intersect_list, literal_key_bytes, normalize, prune_scan, register_scope_col, scope_prefix,
-  scope_range,
+  PruneResult, intersect_list, literal_key_bytes, normalize, prune_scan,
 };
 pub use limit_pushdown::push_limit_down;
 pub use or_factor::factor_or_predicates;

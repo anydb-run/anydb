@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, ColId, OwnedDatum, ScopeId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, ColId, OwnedDatum, TimeoutBudget};
 use anydb_index::Handle;
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -57,9 +57,9 @@ async fn seed_rows(
   Ok(())
 }
 
-fn epoch_key_li(store: &TableStore, scope_id: Option<ScopeId>, row_cnt: i64) -> Vec<Vec<u8>> {
+fn epoch_key_li(store: &TableStore, row_cnt: i64) -> Vec<Vec<u8>> {
   (1..=row_cnt)
-    .map(|id| ssi_write_key(PHYS_TABLE, scope_id, &store.row_key(&Handle::Int(id))))
+    .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
     .collect()
 }
 
@@ -252,17 +252,12 @@ fn r13k5_page_entry_reports_empty_ranges() -> TestResult {
     let safe_ts = cluster.tso_one();
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &[])
+      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
         .await?,
       (0, None)
     );
     assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(ScopeId::new(9)), Some(safe_ts), &[])
-        .await?,
-      (0, None)
-    );
-    assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, None, None, &[]).await?,
+      gc.gc_ssi_epoch_page(PHYS_TABLE, None, &[]).await?,
       (0, None)
     );
     Ok(())
@@ -274,16 +269,16 @@ fn r13k5_exact_page_sweep_reports_cursor_and_finishes_empty() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     seed_rows(&cluster, &store, &cfg, PAGE_KEYS).await?;
-    let key_li = epoch_key_li(&store, None, PAGE_KEYS);
+    let key_li = epoch_key_li(&store, PAGE_KEYS);
     let safe_ts = cluster.tso_one();
     let raw = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
 
     let (deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &[])
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
       .await?;
     assert_eq!(deleted, PAGE_KEYS as usize);
     let cursor = next.ok_or("a full page must expose its next cursor")?;
@@ -296,7 +291,7 @@ fn r13k5_exact_page_sweep_reports_cursor_and_finishes_empty() -> TestResult {
     }
 
     let (deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &cursor)
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &cursor)
       .await?;
     assert_eq!(deleted, 0);
     assert!(next.is_none());
@@ -309,17 +304,17 @@ fn r13k5_cross_page_sweep_deletes_exact_boundary() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     let row_cnt = PAGE_KEYS + 4;
     seed_rows(&cluster, &store, &cfg, row_cnt).await?;
-    let key_li = epoch_key_li(&store, None, row_cnt);
+    let key_li = epoch_key_li(&store, row_cnt);
     let safe_ts = cluster.tso_one();
     let raw = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
 
     let (first_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &[])
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
       .await?;
     assert_eq!(first_deleted, PAGE_KEYS as usize);
     assert!(
@@ -336,7 +331,7 @@ fn r13k5_cross_page_sweep_deletes_exact_boundary() -> TestResult {
     let cursor = next.ok_or("cross-page sweep must return a cursor")?;
 
     let (second_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &cursor)
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &cursor)
       .await?;
     assert_eq!(second_deleted, (row_cnt - PAGE_KEYS) as usize);
     assert!(next.is_none());
@@ -348,70 +343,15 @@ fn r13k5_cross_page_sweep_deletes_exact_boundary() -> TestResult {
 }
 
 #[test]
-fn r13k5_scoped_sweep_only_deletes_its_scope() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let scope_a = ScopeId::new(7);
-    let scope_b = ScopeId::new(8);
-    let store_a = TableStore::new(table_meta(Some(7)), ColId::new(1))?;
-    let store_b = TableStore::new(table_meta(Some(8)), ColId::new(1))?;
-    let cfg = serializable_cfg();
-    let mut setup = begin(&cluster, cfg.clone()).await?;
-    for id in 1..=3 {
-      store_a.insert(&mut setup, &Handle::Int(id), &row(id, "a"))?;
-    }
-    for id in 1..=2 {
-      store_b.insert(&mut setup, &Handle::Int(id), &row(id, "b"))?;
-    }
-    setup.commit().await?;
-    let key_a_li = epoch_key_li(&store_a, Some(scope_a), 3);
-    let key_b_li = epoch_key_li(&store_b, Some(scope_b), 2);
-    let safe_ts = cluster.tso_one();
-    let raw = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let gc = begin(&cluster, SqlTxnCfg::new()).await?;
-
-    assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(scope_a), Some(safe_ts), &[])
-        .await?,
-      (3, None)
-    );
-    for key in &key_a_li {
-      assert!(raw_get(&raw, key).await?.is_none());
-    }
-    for key in &key_b_li {
-      assert!(
-        raw_get(&raw, key).await?.is_some(),
-        "another scope must stay intact"
-      );
-    }
-    assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(scope_a), Some(safe_ts), &[])
-        .await?,
-      (0, None)
-    );
-    assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(scope_b), Some(safe_ts), &[])
-        .await?,
-      (2, None)
-    );
-    for key in &key_b_li {
-      assert!(raw_get(&raw, key).await?.is_none());
-    }
-    Ok(())
-  })
-}
-
-#[test]
 fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     let row_cnt = PAGE_KEYS + 4;
     seed_rows(&cluster, &store, &cfg, row_cnt).await?;
-    let key_li = epoch_key_li(&store, None, row_cnt);
+    let key_li = epoch_key_li(&store, row_cnt);
     let safe_ts = cluster.tso_one();
     let raw = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
     let client = FailReadClient::new(&cluster)?;
@@ -419,14 +359,14 @@ fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
     let gc = SqlTxn::begin(client, SqlTxnCfg::new()).await?;
 
     let (first_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &[])
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
       .await?;
     assert_eq!(first_deleted, PAGE_KEYS as usize);
     let cursor = next.ok_or("first page must return its resume cursor")?;
 
     fail_get.set(true);
     let err = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &cursor)
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &cursor)
       .await
       .err()
       .ok_or("expected injected read failure on the second page")?;
@@ -443,7 +383,7 @@ fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
 
     fail_get.set(false);
     let (resumed_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &cursor)
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &cursor)
       .await?;
     assert_eq!(resumed_deleted, (row_cnt - PAGE_KEYS) as usize);
     assert!(next.is_none());
@@ -451,7 +391,7 @@ fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
       assert!(raw_get(&raw, key).await?.is_none());
     }
     assert_eq!(
-      gc.gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &[])
+      gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
         .await?,
       (0, None)
     );

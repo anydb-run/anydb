@@ -26,7 +26,7 @@ fn every_utf8_lexeme_is_indexable() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(1024, IndexId::new(11), None);
+    let cfg = GinConfig::new(1024, IndexId::new(11));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -55,7 +55,7 @@ fn compaction_preserves_postings_across_the_shard_boundary() -> Result<(), TestE
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(1024, IndexId::new(7), None);
+    let cfg = GinConfig::new(1024, IndexId::new(7));
     let gin = ShardedGin::new(cfg)?;
     let alloc = SeqAlloc::new(FIRST);
 
@@ -161,7 +161,7 @@ fn compaction_cursor_reaches_a_closed_lexeme_behind_the_active_hotspot() -> Resu
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(14), None))?;
+    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(14)))?;
     seed_hot_and_closed_delta(&cluster, &gin, ACTIVE_GEN, ACTIVE_CNT, CLOSED_CNT).await?;
 
     let cursor = {
@@ -236,7 +236,7 @@ fn compaction_schedule_advances_one_bounded_tick_at_a_time() -> Result<(), TestE
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(15), None))?;
+    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(15)))?;
     seed_hot_and_closed_delta(&cluster, &gin, ACTIVE_GEN, ACTIVE_CNT, CLOSED_CNT).await?;
     let mut cursor = None;
 

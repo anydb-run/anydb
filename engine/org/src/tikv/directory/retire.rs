@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, Tso, UserId, next_key};
+use anydb_base::{
+  DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, Tso, UserId, next_key,
+};
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
@@ -105,11 +107,17 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     loop {
       check_budget(&budget)?;
       let page = self
-        .pending_db_retire_page(&cursor, super::SCAN_LIMIT, budget)
+        .pending_db_retire_page(&cursor, super::super::SCAN_LIMIT, budget)
         .await?;
       for task in page.task_li {
         match self
-          .drive_db_retire(task.org_id, task.engine, task.db_id, task.generation, budget)
+          .drive_db_retire(
+            task.org_id,
+            task.engine,
+            task.db_id,
+            task.generation,
+            budget,
+          )
           .await
         {
           Ok(()) => done = done.saturating_add(1),
@@ -137,7 +145,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     let mut cursor = Vec::new();
     loop {
       let page = self
-        .pending_db_retire_page(&cursor, super::SCAN_LIMIT, budget)
+        .pending_db_retire_page(&cursor, super::super::SCAN_LIMIT, budget)
         .await?;
       task_li.extend(page.task_li);
       let Some(next) = page.next_cursor else {
@@ -276,7 +284,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       };
       mutation_li
         .push(MutationEntry::put(&task_key, &task.encode()?).with_assertion(Assertion::NotExist));
-      match self.mutate(ts, mutation_li, &org_key(org_id), budget).await {
+      match self
+        .mutate_meta(ts, mutation_li, &org_key(org_id), budget)
+        .await
+      {
         Ok(_) => return Ok(engine),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -386,7 +397,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       next.cursor = cursor.clone();
       let mutation_li =
         vec![MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist)];
-      match self.mutate(ts, mutation_li, &task_key, budget).await {
+      match self.mutate_meta(ts, mutation_li, &task_key, budget).await {
         Ok(_) => return Ok(()),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -493,7 +504,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
       let Some(resource_raw) = self.get_one(&resource_key, ts, budget).await? else {
         self
-          .mutate(
+          .mutate_meta(
             ts,
             vec![MutationEntry::delete(&task_key).with_assertion(Assertion::Exist)],
             &task_key,
@@ -585,9 +596,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
                 return Err(Error::CorruptKey);
               };
               mutation_li.push(MutationEntry::delete(rev_key));
-              mutation_li.push(MutationEntry::delete(&grant_key(
-                org_id, grant_db, user_id,
-              )));
+              mutation_li.push(MutationEntry::delete(&grant_key(org_id, grant_db, user_id)));
             }
             let mut next = current.clone();
             next.cursor = encode_dir_cursor(next_stage, next_cursor);
@@ -643,8 +652,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
                 &ts.to_be_bytes(),
               ));
             }
-            let name_key =
-              db_name_key(org_id, resource.namespace, engine, resource.name.as_str());
+            let name_key = db_name_key(org_id, resource.namespace, engine, resource.name.as_str());
             if let Some(name_raw) = self.get_one(&name_key, ts, budget).await?
               && decode_u64_be(&name_raw)? == generation
             {
@@ -685,10 +693,12 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
                 if let Some(raw) = self.get_one(&name_key, ts, budget).await?
                   && decode_u64_be(&raw)? == locator.user_id.get()
                 {
-                  mutation_li.push(MutationEntry::delete(&name_key).with_assertion(Assertion::Exist));
+                  mutation_li
+                    .push(MutationEntry::delete(&name_key).with_assertion(Assertion::Exist));
                 }
               }
-              mutation_li.push(MutationEntry::delete(&install_key).with_assertion(Assertion::Exist));
+              mutation_li
+                .push(MutationEntry::delete(&install_key).with_assertion(Assertion::Exist));
             }
             mutation_li.push(MutationEntry::delete(&resource_key).with_assertion(Assertion::Exist));
             mutation_li.push(MutationEntry::delete(&db_org_index_key(db_id)));
@@ -698,7 +708,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
           _ => return Err(Error::CorruptValue),
         }
       };
-      match self.mutate(ts, mutation_li, &task_key, budget).await {
+      match self.mutate_meta(ts, mutation_li, &task_key, budget).await {
         Ok(_) if final_step => return Ok(()),
         Ok(_) => {
           attempt = 1;

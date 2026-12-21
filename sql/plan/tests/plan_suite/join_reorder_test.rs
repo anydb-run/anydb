@@ -3,7 +3,7 @@
 use std::{error, num::NonZeroU32};
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, OrgId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, LockStrength, LockWait, OrgId, SchemaId, SqlType, TableId,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta};
 use anydb_expr::{BinaryOp, ExprNode};
@@ -175,7 +175,6 @@ fn push_scan(
   let id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 1,
-    scope_id: None,
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -378,7 +377,6 @@ fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload(
     schema_id: SchemaId::new(1),
     table_id: TableId::new(42),
     name: "item",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1001,
     col_li: &[("id", SqlType::Int8)],
   })

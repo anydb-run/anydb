@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_kv::KvClient;
@@ -13,8 +13,8 @@ use anydb_store::{SqlTxn, SqlTxnCfg};
 /// Result type shared by every integration test.
 pub type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Two-column row table, optionally scoped.
-pub fn table_meta(scope: Option<u64>) -> TableMeta {
+/// Two-column row table.
+pub fn table_meta() -> TableMeta {
   TableMeta {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
@@ -23,7 +23,6 @@ pub fn table_meta(scope: Option<u64>) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: scope.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -64,19 +63,17 @@ pub async fn begin(
   Ok(txn)
 }
 
-/// Drives the paged epoch reclamation entry until one table or scope is
-/// exhausted.
+/// Drives the paged epoch reclamation entry until one table is exhausted.
 pub async fn gc_ssi_epoch_all<B: KvClient>(
   txn: &SqlTxn<B>,
   phys_table_id: i64,
-  scope_id: Option<ScopeId>,
   safe_watermark_ts: Option<u64>,
 ) -> Result<usize, Box<dyn error::Error>> {
   let mut deleted = 0_usize;
   let mut cursor = Vec::new();
   loop {
     let (page_deleted, next) = txn
-      .gc_ssi_epoch_page(phys_table_id, scope_id, safe_watermark_ts, &cursor)
+      .gc_ssi_epoch_page(phys_table_id, safe_watermark_ts, &cursor)
       .await?;
     deleted += page_deleted;
     let Some(next) = next else {

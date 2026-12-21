@@ -1,7 +1,7 @@
 //! Safe-point gated GC and GC task finalisation tests.
 
 use anydb_base::{
-  ColId, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId, ScopeId, TableId, TimeoutBudget,
+  ColId, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId, TableId, TimeoutBudget,
   tso_physical_ms,
 };
 use anydb_catalog::{
@@ -30,7 +30,7 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let mut meta = table_meta(1, 10, 2048, None);
+    let mut meta = table_meta(1, 10, 2048);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -142,7 +142,7 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let mut meta = table_meta(1, 10, 2048, Some(7));
+    let mut meta = table_meta(1, 10, 2048);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -160,8 +160,8 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
     let outcome = executor
       .truncate_table(&meta, TimeoutBudget::empty())
       .await?;
-    assert_eq!(outcome.old_scope_id, Some(7));
-    assert_ne!(outcome.new_scope_id, Some(7));
+    let new_phys = outcome.new_phys_table_id.ok_or("missing new physical id")?;
+    assert_ne!(new_phys, meta.phys_table_id);
     let task = executor
       .gc_pending_li(TimeoutBudget::empty())
       .await?
@@ -190,7 +190,7 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
     )
     .await?
     .ok_or("missing table")?;
-    assert_eq!(updated.scope_id, outcome.new_scope_id.map(ScopeId::new));
+    assert_eq!(updated.phys_table_id, new_phys);
     let new_store = TableStore::new(updated, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     assert!(
@@ -424,7 +424,7 @@ fn gc_finalise_is_idempotent() -> TestResult {
     let queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let (start, end) = table_range(1024);
-    let task = GcTask::new(1, 1, 1_000, 1024, None, vec![(start, end)]);
+    let task = GcTask::new(1, 1, 1_000, 1024, vec![(start, end)]);
     queue.persist(&kv, &task, TimeoutBudget::empty()).await?;
     let mut first = task.clone();
     first.drop_ts = 1_000;
@@ -447,14 +447,14 @@ fn gc_validate_task_rejects_a_cross_table_range() -> TestResult {
     let queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let (start, end) = table_range(2048);
-    let mut task = GcTask::new(1, 1, 1_000, 1024, None, vec![(start, end)]);
+    let mut task = GcTask::new(1, 1, 1_000, 1024, vec![(start, end)]);
     task.drop_ts = 1_000;
     assert!(matches!(
       queue.persist(&kv, &task, TimeoutBudget::empty()).await,
       Err(DdlError::UnsafeRange(_))
     ));
     let (start, end) = table_range(1024);
-    let mut ok = GcTask::new(2, 1, 1_000, 1024, None, vec![(start, end)]);
+    let mut ok = GcTask::new(2, 1, 1_000, 1024, vec![(start, end)]);
     ok.drop_ts = 1_000;
     queue
       .persist(&kv, &ok, TimeoutBudget::empty())
@@ -477,7 +477,7 @@ fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
     // `persist` validates, so write the raw row directly; the drain itself must
     // reject it without blocking the valid task behind it.
     let (corrupt_start, corrupt_end) = table_range(2048);
-    let mut corrupt = GcTask::new(1, 1, 1_000, 1024, None, vec![(corrupt_start, corrupt_end)]);
+    let mut corrupt = GcTask::new(1, 1, 1_000, 1024, vec![(corrupt_start, corrupt_end)]);
     corrupt.drop_ts = 1_000;
     corrupt.stamp_keyspace(&codec, KeyspaceSlot::Sys);
     let corrupt_key = gc_task_key(

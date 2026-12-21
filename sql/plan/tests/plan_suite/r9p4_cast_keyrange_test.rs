@@ -4,7 +4,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyRange, OrgId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, KeyRange, OrgId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -34,7 +34,6 @@ fn cast_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "cast_orders",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1035,
     col_li: &[
       ("id", SqlType::Int8),
@@ -95,7 +94,6 @@ fn scan_plan(table: &TableSnapshot) -> Result<(PlanIr, PlanId), Error> {
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: table.meta.table_id,
     schema_sig: 1,
-    scope_id: table.meta.scope_id,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -128,7 +126,7 @@ fn literal_typmod_cast_stays_unpruned() {
   // `varchar(2)` carries typmod 2 + VARHDRSZ.
   let cast_lit = cast(&mut plan, lit, SqlType::Varchar, 6);
   let pred = compare(&mut plan, BinaryOp::Eq, col, cast_lit);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(!pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 }
@@ -140,7 +138,7 @@ fn unmodified_text_cast_is_still_pruned() {
   let lit = expr(&mut plan, ExprNode::Text("abc"), SqlType::Text).expect("text");
   let cast_lit = cast(&mut plan, lit, SqlType::Varchar, -1);
   let pred = compare(&mut plan, BinaryOp::Eq, col, cast_lit);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(pruned.range_li.len(), 1);
 }
@@ -228,7 +226,7 @@ fn literal_narrowing_overflow_is_not_pruned() {
   let wide = expr(&mut plan, ExprNode::Int4(40_000), SqlType::Int4).expect("int4");
   let narrow = cast(&mut plan, wide, SqlType::Int2, -1);
   let pred = compare(&mut plan, BinaryOp::Eq, col, narrow);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(!pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 }

@@ -240,7 +240,6 @@ fn table_meta(
     name: name.into(),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id.get()).unwrap_or(0),
     phys_table_id: FIRST_USER_PHYS_TABLE_ID + i64::try_from(table_id.get()).unwrap_or(0),
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -289,7 +288,7 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
     probe.reset_scan_cnt();
     assert!(
       catalog
-        .schema_exists_by_name(org_id, db_id, "PUBLIC", budget)
+        .schema_exists_by_name(org_id, db_id, "public", budget)
         .await?
     );
     assert!(
@@ -355,7 +354,7 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
     probe.reset_scan_cnt();
     assert!(
       !catalog
-        .table_exists_by_name(org_id, db_id, s1, "orders", budget)
+        .table_exists_by_name(org_id, db_id, s1, "Orders", budget)
         .await?
     );
     assert!(

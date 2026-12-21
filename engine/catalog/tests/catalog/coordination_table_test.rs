@@ -2,7 +2,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
   TimeoutCeiling,
 };
 use anydb_catalog::{
@@ -51,7 +51,6 @@ fn table_meta(pg_oid: u32) -> TableMeta {
     name: "t".into(),
     pg_oid,
     phys_table_id: 2048,
-    scope_id: Some(ScopeId::new(9)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

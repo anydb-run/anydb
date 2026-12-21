@@ -52,11 +52,7 @@ static ALLOC: CountingAlloc = CountingAlloc;
 #[test]
 fn r11k8_covered_value_writes_handle_without_intermediate_vector()
 -> Result<(), Box<dyn error::Error>> {
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(7),
+  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(7),
     vec![ColId::new(1)],
   )
   .with_handle_kind(HandleKind::CommonHandle)

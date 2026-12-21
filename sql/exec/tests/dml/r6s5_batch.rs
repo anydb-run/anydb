@@ -249,14 +249,12 @@ mod r6s5_batch_test {
     index_prefix_into(
       meta.phys_table_id,
       IndexId::new(1),
-      meta.scope_id,
       &mut idx_one,
     )?;
     let mut idx_two = IndexKeyBuf::new();
     index_prefix_into(
       meta.phys_table_id,
       IndexId::new(2),
-      meta.scope_id,
       &mut idx_two,
     )?;
     let mut bound_li = vec![
@@ -283,7 +281,6 @@ mod r6s5_batch_test {
     let spec_one = IndexSpec::from_meta(
       meta.org_id,
       meta.phys_table_id,
-      meta.scope_id,
       &meta.index_li[0],
       None,
       None,
@@ -291,7 +288,6 @@ mod r6s5_batch_test {
     let spec_two = IndexSpec::from_meta(
       meta.org_id,
       meta.phys_table_id,
-      meta.scope_id,
       &meta.index_li[1],
       None,
       None,

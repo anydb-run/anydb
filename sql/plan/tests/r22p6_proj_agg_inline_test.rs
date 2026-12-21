@@ -30,7 +30,6 @@ fn push_scan(plan: &mut PlanIr, col_cnt: u32) -> Result<PlanId, Error> {
   plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: None,
     sys_col_li: Vec::new(),

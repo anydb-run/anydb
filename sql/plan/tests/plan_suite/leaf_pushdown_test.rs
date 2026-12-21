@@ -1,6 +1,6 @@
 //! Per-leaf DAG pushdown under a join, with a distinct index per leaf.
 
-use anydb_base::{ColId, IndexId, ScopeId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, IndexId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, IndexScanNode, JoinNode, PlanId, PlanIr, PlanNode, ScanNode,
@@ -16,7 +16,6 @@ fn index_leaf(
   plan: &mut PlanIr,
   table_id: u64,
   index_id: u64,
-  scope_id: Option<ScopeId>,
   bound: i64,
 ) -> Result<PlanId, Error> {
   plan.push_col_ref(ColId::new(1))?;
@@ -35,7 +34,6 @@ fn index_leaf(
     table_id: TableId::new(table_id),
     index_id: IndexId::new(index_id),
     schema_sig: 1,
-    scope_id,
     col_li: 0..1,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -47,10 +45,10 @@ fn index_leaf(
 }
 
 #[test]
-fn each_join_leaf_keeps_its_own_index_and_scope() -> Result<(), Error> {
+fn each_join_leaf_keeps_its_own_index() -> Result<(), Error> {
   let mut plan = PlanIr::new();
-  let left = index_leaf(&mut plan, 1, 11, Some(ScopeId::new(5)), 10)?;
-  let right = index_leaf(&mut plan, 2, 22, None, 20)?;
+  let left = index_leaf(&mut plan, 1, 11, 10)?;
+  let right = index_leaf(&mut plan, 2, 22, 20)?;
   let root = plan.push_node(PlanNode::Join(JoinNode {
     kind: JoinKind::Inner,
     left,
@@ -65,13 +63,9 @@ fn each_join_leaf_keeps_its_own_index_and_scope() -> Result<(), Error> {
 
   assert_eq!(leaf_li[0].scan_plan_id, Some(left));
   assert_eq!(leaf_li[0].table_id, Some(TableId::new(1)));
-  assert_eq!(leaf_li[0].plan.scope_id, Some(ScopeId::new(5)));
   match leaf_li[0].plan.exec_li.first() {
-    Some(TiKvExec::IndexScan {
-      index_id, scope_id, ..
-    }) => {
+    Some(TiKvExec::IndexScan { index_id, .. }) => {
       assert_eq!(*index_id, IndexId::new(11));
-      assert_eq!(*scope_id, Some(ScopeId::new(5)));
     }
     other => panic!("left leaf must scan its own index, got {other:?}"),
   }
@@ -79,7 +73,6 @@ fn each_join_leaf_keeps_its_own_index_and_scope() -> Result<(), Error> {
 
   assert_eq!(leaf_li[1].scan_plan_id, Some(right));
   assert_eq!(leaf_li[1].table_id, Some(TableId::new(2)));
-  assert!(leaf_li[1].plan.scope_id.is_none());
   match leaf_li[1].plan.exec_li.first() {
     Some(TiKvExec::IndexScan { index_id, .. }) => assert_eq!(*index_id, IndexId::new(22)),
     other => panic!("right leaf must scan its own index, got {other:?}"),
@@ -90,8 +83,8 @@ fn each_join_leaf_keeps_its_own_index_and_scope() -> Result<(), Error> {
 #[test]
 fn operators_above_the_join_do_not_hide_its_leaves() -> Result<(), Error> {
   let mut plan = PlanIr::new();
-  let left = index_leaf(&mut plan, 1, 11, None, 10)?;
-  let right = index_leaf(&mut plan, 2, 22, None, 20)?;
+  let left = index_leaf(&mut plan, 1, 11, 10)?;
+  let right = index_leaf(&mut plan, 2, 22, 20)?;
   let join = plan.push_node(PlanNode::Join(JoinNode {
     kind: JoinKind::Inner,
     left,
@@ -118,8 +111,8 @@ fn operators_above_the_join_do_not_hide_its_leaves() -> Result<(), Error> {
 #[test]
 fn each_leaf_resolves_its_own_context() -> Result<(), Error> {
   let mut plan = PlanIr::new();
-  let left = index_leaf(&mut plan, 1, 11, None, 10)?;
-  let right = index_leaf(&mut plan, 2, 22, None, 20)?;
+  let left = index_leaf(&mut plan, 1, 11, 10)?;
+  let right = index_leaf(&mut plan, 2, 22, 20)?;
   let root = plan.push_node(PlanNode::Join(JoinNode {
     kind: JoinKind::Inner,
     left,
@@ -150,8 +143,8 @@ fn each_leaf_resolves_its_own_context() -> Result<(), Error> {
 #[test]
 fn a_partitioned_union_splits_into_one_leaf_per_branch() -> Result<(), Error> {
   let mut plan = PlanIr::new();
-  let left = index_leaf(&mut plan, 3, 11, None, 10)?;
-  let right = index_leaf(&mut plan, 3, 22, None, 20)?;
+  let left = index_leaf(&mut plan, 3, 11, 10)?;
+  let right = index_leaf(&mut plan, 3, 22, 20)?;
   let root = plan.push_node(PlanNode::SetOp {
     op: SetOpKind::Union,
     all: true,
@@ -176,7 +169,6 @@ fn a_plan_without_a_join_is_one_leaf() -> Result<(), Error> {
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(3),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..0,
     key_slot: None,
     sys_col_li: Vec::new(),

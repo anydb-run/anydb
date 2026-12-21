@@ -70,10 +70,7 @@ struct HookClient {
 }
 
 impl HookClient {
-  fn new(
-    cluster: &MockCluster,
-    release_key: Vec<u8>,
-  ) -> Result<Self, Box<dyn error::Error>> {
+  fn new(cluster: &MockCluster, release_key: Vec<u8>) -> Result<Self, Box<dyn error::Error>> {
     Ok(Self {
       inner: MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
       fault: Rc::new(Cell::new(Fault::None)),
@@ -210,7 +207,10 @@ impl KvClient for HookClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -294,9 +294,7 @@ async fn holder_keys_for(
   let begin = table_lock_holder_prefix(scope.org_id, scope.db_id, scope.table_id);
   let end = strinc(&begin).ok_or("missing holder prefix end")?;
   let ts = catalog.backend().tso().await?;
-  let (rows, _) = catalog
-    .scan_page_at(begin, end, ts, 64, budget)
-    .await?;
+  let (rows, _) = catalog.scan_page_at(begin, end, ts, 64, budget).await?;
   Ok(
     rows
       .into_iter()
@@ -353,10 +351,7 @@ async fn assert_exclusive_reacquirable(
       .is_empty()
   );
   assert!(catalog.release_table_lock(scope, next, 7, budget).await?);
-  assert_eq!(
-    catalog.get_raw(&guard_key(scope), budget).await?,
-    None
-  );
+  assert_eq!(catalog.get_raw(&guard_key(scope), budget).await?, None);
   Ok(())
 }
 

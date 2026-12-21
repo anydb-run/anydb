@@ -1,14 +1,13 @@
-//! RPN predicate-range extraction and scope-bound comparison builders.
+//! RPN predicate-range extraction and comparison builders.
 
 use core::mem;
 
-use anydb_base::{KeyBound, KeyRange, ScopeId};
+use anydb_base::KeyRange;
 use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue};
 
 use super::{
-  ColumnRange, LikeRange, OR_CHAIN_LIMIT, clamp_range, commute_comparison, comparison_column_range,
-  intersect_list, is_text_type, like_column_range, max_lower, min_upper, normalize, prefix_bound,
-  scope_prefix,
+  ColumnRange, LikeRange, OR_CHAIN_LIMIT, commute_comparison, comparison_column_range,
+  intersect_list, is_text_type, like_column_range, max_lower, min_upper, normalize,
   value::{RangeValue, empty_range, encode_col, literal_value},
 };
 use crate::{Result, ir::PlanRef};
@@ -20,11 +19,10 @@ pub(super) struct RangeOut {
   pub(super) leaf_cnt: usize,
 }
 
-/// Leading primary-key column and optional Mode A scope of one scan.
+/// Leading primary-key column of one scan.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PruneKey {
   pub(super) key_slot: u32,
-  pub(super) scope_id: Option<ScopeId>,
 }
 
 /// Builds the key ranges implied by one boolean predicate.
@@ -162,17 +160,6 @@ pub(super) fn next_fixed_tail_key(key: &[u8]) -> Option<Vec<u8>> {
   Some(out)
 }
 
-/// Applies the optional Mode A scope prefix to one column-local range.
-fn scoped_range(scope_id: Option<ScopeId>, begin: KeyBound, end: KeyBound) -> KeyRange {
-  match scope_id {
-    Some(scope) => {
-      let prefix = scope_prefix(scope);
-      KeyRange::with_bound(prefix_bound(&prefix, begin), prefix_bound(&prefix, end))
-    }
-    None => KeyRange::with_bound(begin, end),
-  }
-}
-
 fn comparison_range(
   plan: &PlanRef<'_>,
   op: BinaryOp,
@@ -181,7 +168,7 @@ fn comparison_range(
   key: PruneKey,
   param_value_li: &[Option<ParamValue<'_>>],
 ) -> Result<Option<(KeyRange, bool)>> {
-  let PruneKey { key_slot, scope_id } = key;
+  let PruneKey { key_slot } = key;
   let (op, column, literal) = if is_column(plan, left, key_slot) {
     (op, left, right)
   } else if is_column(plan, right, key_slot) {
@@ -212,10 +199,7 @@ fn comparison_range(
       LikeRange::Necessary { begin, end } => (begin, end, false),
       LikeRange::Unprunable => return Ok(None),
     };
-    let range = scoped_range(scope_id, begin, end);
-    let Some(range) = bind_scope(range, scope_id) else {
-      return Ok(Some((empty_range(), exact)));
-    };
+    let range = KeyRange::with_bound(begin, end);
     return Ok(Some((range, exact)));
   }
   let Some(col_key) = encode_col(col_ty, &value)? else {
@@ -224,22 +208,9 @@ fn comparison_range(
   let range = match comparison_column_range(col_ty, &col_key, op) {
     None => return Ok(None),
     Some(ColumnRange::Empty) => return Ok(Some((empty_range(), true))),
-    Some(ColumnRange::Bounds { begin, end }) => scoped_range(scope_id, begin, end),
-  };
-  let Some(range) = bind_scope(range, scope_id) else {
-    // The literal lies outside the scan scope: the predicate can never match,
-    // so an empty range prunes the whole scan.
-    return Ok(Some((empty_range(), true)));
+    Some(ColumnRange::Bounds { begin, end }) => KeyRange::with_bound(begin, end),
   };
   Ok(Some((range, true)))
-}
-
-/// Restricts one range to the Mode A scope and reports an empty intersection.
-fn bind_scope(range: KeyRange, scope_id: Option<ScopeId>) -> Option<KeyRange> {
-  match scope_id {
-    Some(scope) => clamp_range(&range, scope),
-    None => Some(range),
-  }
 }
 
 fn is_column(plan: &PlanRef<'_>, id: ExprId, slot: u32) -> bool {

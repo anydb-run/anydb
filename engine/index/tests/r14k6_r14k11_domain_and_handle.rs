@@ -13,11 +13,7 @@ use anydb_tuple::{
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn make_spec(unique: bool, handle_kind: HandleKind, include: Vec<ColId>) -> IndexSpec {
-  IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(19),
+  IndexSpec::new(OrgId::new(1), 1024, IndexId::new(19),
     vec![ColId::new(1), ColId::new(2)],
   )
   .with_unique(unique)

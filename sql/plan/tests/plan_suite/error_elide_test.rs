@@ -14,7 +14,6 @@ fn scan(plan: &mut PlanIr, filter: Option<ExprId>) {
   let _ = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..1,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

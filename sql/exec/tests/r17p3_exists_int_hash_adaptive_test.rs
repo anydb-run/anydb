@@ -74,7 +74,6 @@ fn lineitem_meta(with_note: bool) -> TableMeta {
     name: "lineitem".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 4096,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -295,7 +294,6 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: usize) -> ExecResult<Pla
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: None,
     sys_col_li: Vec::new(),

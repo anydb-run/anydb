@@ -1,7 +1,6 @@
 use core::mem::replace;
 use std::collections::hash_map::Entry;
 
-use anydb_base::ScopeId;
 use ihash::{HashMapExt, hash64};
 use smallvec::SmallVec;
 
@@ -70,7 +69,7 @@ struct ChildBatchMeta {
 }
 
 /// Cache key for compiled unique-probe metadata of a child partition.
-type ChildMetaKey = (i64, Option<ScopeId>);
+type ChildMetaKey = i64;
 
 /// Per-batch cache of compiled child-partition unique-probe metadata.
 type ChildMetaMap = HashMap<ChildMetaKey, ChildBatchMeta>;
@@ -302,10 +301,7 @@ impl<B: KvClient> InsertExec<B> {
       .map(Box::new);
     let (handle, pk_key, probe_key_li) = match &routed {
       Some(target) => {
-        let cache_key = (
-          target.store.meta().phys_table_id,
-          target.store.meta().scope_id,
-        );
+        let cache_key = target.store.meta().phys_table_id;
         let meta = match child_meta_map.entry(cache_key) {
           Entry::Occupied(entry) => entry.into_mut(),
           Entry::Vacant(entry) => {
@@ -404,7 +400,7 @@ impl<B: KvClient> InsertExec<B> {
       let target = row.routed.as_deref();
       let store = target.map_or(self.store.as_ref(), |target| &target.store);
       let meta = store.meta();
-      if !seen.insert((meta.phys_table_id, meta.scope_id)) {
+      if !seen.insert(meta.phys_table_id) {
         continue;
       }
       if let Some(target) = target {
@@ -434,10 +430,7 @@ impl<B: KvClient> InsertExec<B> {
     }
     let (store, child_meta) = match &row.routed {
       Some(target) => {
-        let key = (
-          target.store.meta().phys_table_id,
-          target.store.meta().scope_id,
-        );
+        let key = target.store.meta().phys_table_id;
         (&target.store, prep.child_meta_map.get(&key))
       }
       None => (self.store.as_ref(), None),

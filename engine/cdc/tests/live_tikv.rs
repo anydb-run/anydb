@@ -4,6 +4,8 @@
 //! hermetic; an explicit run without `ANYDB_TIKV_PD` fails immediately instead
 //! of skipping.
 
+#![recursion_limit = "256"]
+
 use std::{
   env, error, io, process,
   rc::Rc,

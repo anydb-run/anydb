@@ -589,4 +589,3 @@ fn releasing_the_finite_lease_first_returns_only_its_own_layer() -> TestResult {
   plane.release_conn(next)?;
   Ok(())
 }
-

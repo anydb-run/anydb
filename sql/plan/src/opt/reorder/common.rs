@@ -251,7 +251,6 @@ fn scan_eq(plan: &PlanRef<'_>, a_id: PlanId, b: &ScanNode) -> bool {
   };
   a.table_id == b.table_id
     && a.schema_sig == b.schema_sig
-    && a.scope_id == b.scope_id
     && a.key_slot == b.key_slot
     && a.tier_policy == b.tier_policy
     && a.sys_col_li == b.sys_col_li

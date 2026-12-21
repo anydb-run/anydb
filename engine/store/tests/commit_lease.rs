@@ -31,7 +31,6 @@ fn table_meta(table_id: TableId, version: u64) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024 + table_id.get() as i64,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -168,7 +167,7 @@ fn savepoint_downgrade_conflict_settles_local_state_and_can_retry() -> TestResul
     txn.put(b"inner-only", b"v")?;
     // The serializable bookkeeping of the inner depth must be trimmed together
     // with its overlay write.
-    txn.note_table_write(1024, None, b"inner-only");
+    txn.note_table_write(1024, b"inner-only");
     assert_eq!(txn.base_assertion_depth(b"inner-only"), Some(2));
     assert_eq!(txn.epoch_write_key_li().count(), 1);
     // A concurrent writer commits this row after the transaction started but

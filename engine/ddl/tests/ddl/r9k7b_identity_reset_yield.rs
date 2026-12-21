@@ -61,7 +61,7 @@ fn r9k7b_restart_identity_without_auto_columns_writes_no_watermark() -> TestResu
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 80, 81_920, None);
+    let meta = table_meta(1, 80, 81_920);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let budget = TimeoutBudget::empty();
     executor.create_table(&meta, budget).await?;
@@ -92,7 +92,7 @@ fn r9k7b_restart_identity_batches_multiple_auto_columns_in_one_transaction() -> 
     let cluster = MockCluster::new();
     cluster.set_one_pc(false);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 81, 82_944, None);
+    let mut meta = table_meta(1, 81, 82_944);
     meta.identity_col = Some(ColId::new(1));
     let mut serial = ColumnMeta::new(ColId::new(2), "seq_b", SqlType::Int8);
     serial.default_val = Some(OwnedDatum::Text("nextval('seq_b')".into()));

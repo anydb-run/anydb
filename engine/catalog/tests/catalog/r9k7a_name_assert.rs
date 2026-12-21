@@ -3,7 +3,7 @@
 use std::{error, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
   TimeoutCeiling,
 };
 use anydb_catalog::{
@@ -62,7 +62,6 @@ fn table_meta(
   name: &str,
   pg_oid: u32,
   phys_table_id: i64,
-  scope_id: u64,
 ) -> TableMeta {
   TableMeta {
     org_id: OrgId::new(1),
@@ -72,7 +71,6 @@ fn table_meta(
     name: name.into(),
     pg_oid,
     phys_table_id,
-    scope_id: Some(ScopeId::new(scope_id)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -152,15 +150,15 @@ fn r9k7a_move_rename_keeps_source_name_range_clean_and_rejects_collision() -> Te
       .put_schema(&schema(org_id, db_id, dst_schema, "dst"), budget)
       .await?;
 
-    let orders = table_meta(src_schema, 4, "orders", FIRST_USER_OID + 1, 2048, 9);
-    let taken = table_meta(dst_schema, 5, "taken", FIRST_USER_OID + 2, 2049, 10);
+    let orders = table_meta(src_schema, 4, "orders", FIRST_USER_OID + 1, 2048);
+    let taken = table_meta(dst_schema, 5, "taken", FIRST_USER_OID + 2, 2049);
     catalog.register_table(&orders, 1, budget).await?;
     catalog.register_table(&taken, 1, budget).await?;
 
     // Moving onto an existing destination name must fail without touching either side.
     let mut conflict = orders.clone();
     conflict.schema_id = dst_schema;
-    conflict.name = "TAKEN".into();
+    conflict.name = "taken".into();
     assert!(
       catalog
         .move_table_with_ext(src_schema, &conflict, 2, &TableExtList::default(), budget)
@@ -362,8 +360,8 @@ fn r9k7a_concurrent_register_same_table_name_has_one_winner() -> TestResult {
       .put_schema(&schema(org_id, db_id, schema_id, "public"), budget)
       .await?;
 
-    let meta_a = table_meta(schema_id, 4, "orders", FIRST_USER_OID + 1, 2048, 9);
-    let meta_b = table_meta(schema_id, 5, "orders", FIRST_USER_OID + 2, 2049, 10);
+    let meta_a = table_meta(schema_id, 4, "orders", FIRST_USER_OID + 1, 2048);
+    let meta_b = table_meta(schema_id, 5, "orders", FIRST_USER_OID + 2, 2049);
     let (res_a, res_b) = hio::join(
       cat_a.register_table(&meta_a, 1, budget),
       cat_b.register_table(&meta_b, 1, budget),

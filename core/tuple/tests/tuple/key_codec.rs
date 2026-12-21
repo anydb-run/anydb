@@ -1,11 +1,9 @@
 //! Relative logical key vectors aligned with TiKV `table.rs`.
 
-use anydb_base::KeyBound;
 use anydb_tuple::{
   CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, KeyBuf, MIN_COMMON_HANDLE_LEN,
   decode_common_handle_index_value, decode_i64, decode_memcmp, encode_common_handle_index_value,
-  encode_i64, encode_index_key, encode_memcmp, encode_scope_datum, push_record_prefix,
-  scope_index_range, scope_range,
+  encode_i64, encode_index_key, encode_memcmp, push_record_prefix,
 };
 
 use super::TestResult;
@@ -109,33 +107,6 @@ fn clustered_index_value_layout() -> TestResult {
   trailing.push(0xFF);
   assert!(decode_common_handle_index_value(&trailing).is_err());
   Ok(())
-}
-
-#[test]
-fn scope_datum_and_range() {
-  assert_eq!(encode_scope_datum(7), [0x04, 0, 0, 0, 0, 0, 0, 0, 7]);
-
-  let range = scope_range(1, 7);
-  let mut begin = RECORD_PREFIX.to_vec();
-  begin.extend_from_slice(&[0x04, 0, 0, 0, 0, 0, 0, 0, 7]);
-  let mut end = RECORD_PREFIX.to_vec();
-  end.extend_from_slice(&[0x04, 0, 0, 0, 0, 0, 0, 0, 8]);
-  assert_eq!(range.begin, KeyBound::Included(begin));
-  assert_eq!(range.end, KeyBound::Excluded(end));
-
-  let max_range = scope_range(1, u64::MAX);
-  let max_end = {
-    let mut end = RECORD_PREFIX.to_vec();
-    end.push(0x05);
-    end
-  };
-  assert_eq!(max_range.end, KeyBound::Excluded(max_end));
-
-  let index_range = scope_index_range(1, 2, 7);
-  let mut begin = INDEX_PREFIX.to_vec();
-  begin.extend_from_slice(&encode_i64(2));
-  begin.extend_from_slice(&[0x04, 0, 0, 0, 0, 0, 0, 0, 7]);
-  assert_eq!(index_range.begin, KeyBound::Included(begin));
 }
 
 #[test]

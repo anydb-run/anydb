@@ -294,7 +294,7 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let seed_meta = table_meta(1, 200, 204_800, None);
+    let seed_meta = table_meta(1, 200, 204_800);
     let store = TableStore::new(seed_meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     for (handle, name) in [
@@ -421,7 +421,7 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 201, 205_824, None);
+    let meta = table_meta(1, 201, 205_824);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     for (handle, name) in [(1_i64, "alpha"), (2, "beta"), (3, "gamma")] {
@@ -485,7 +485,7 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 202, 206_848, None);
+    let mut meta = table_meta(1, 202, 206_848);
     meta
       .column_li
       .push(ColumnMeta::new(ColId::new(3), "embedding", SqlType::Vector));
@@ -535,7 +535,6 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
             call: call(&abort),
             target: HnswBuildTarget {
               phys_table_id: meta.phys_table_id,
-              scope_id: meta.scope_id,
             },
           },
         },
@@ -553,7 +552,6 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
     let spec = KvHnsw {
       phys_table_id: report.meta.phys_table_id,
       index_id,
-      scope_id: report.meta.scope_id,
     };
     let vector_index = KvHnswIndex::new(backend(&cluster)?, spec, VectorMetric::L2, 16)?;
     for handle in [1_i64, 2] {

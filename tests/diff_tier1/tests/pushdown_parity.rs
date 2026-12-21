@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use anydb::{AnyDbConfig, QueryOutcome, auth::auth_lookup};
 use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, StorageTier, TableId,
+  DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_copr::{column_ref, order_by};
@@ -63,7 +63,6 @@ fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(100),
     name: "m",
-    scope_id: ScopeId::new(7),
     phys_table_id: PHYS_TABLE_ID,
     col_li: &[
       ("id", SqlType::Int8),

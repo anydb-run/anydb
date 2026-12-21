@@ -26,7 +26,7 @@ mod validate;
 
 use std::time::Instant;
 
-use anydb_base::{LeaseOwnerId, ScopeId, cas_backoff_wait, next_key, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, cas_backoff_wait, next_key, tso_physical_ms};
 use anydb_catalog::{
   FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li_at, is_cas_conflict,
   node_lease_key,
@@ -46,9 +46,8 @@ use super::{
 use crate::{
   error::{Error, Result},
   scope::{
-    encode_epoch, is_within_scope_bounds, is_within_table_bounds, overlaps_user_table_space,
-    ssi_full_table_interval_li, ssi_range_interval_li, ssi_scope_range, ssi_table_range,
-    ssi_write_key,
+    encode_epoch, is_within_table_bounds, overlaps_user_table_space, ssi_range_interval_li,
+    ssi_table_range, ssi_write_key,
   },
 };
 
@@ -93,55 +92,22 @@ impl Drop for SsiSnapshotProof {
 }
 
 impl<B: KvClient> SqlTxn<B> {
-  /// Tracks the predicate epoch interval `[begin, end)` of one table or scope.
+  /// Tracks the predicate epoch interval `[begin, end)` of one physical table.
   ///
-  /// An empty `(begin, end)` pair covers the entire table or scope. Ranges
-  /// spanning `_i`, `_r` or raw key space are decomposed into disjoint epoch
-  /// intervals so every writable key inside `[begin, end)` is covered.
+  /// An empty `(begin, end)` pair covers the entire table. Ranges spanning
+  /// `_i`, `_r` or raw key space are decomposed into disjoint epoch intervals
+  /// so every writable key inside `[begin, end)` is covered.
   pub async fn track_range_epoch(
     &mut self,
     phys_table_id: i64,
-    scope_id: Option<ScopeId>,
     begin: &[u8],
     end: &[u8],
   ) -> Result<()> {
     self.guard()?;
-    if scope_id == Some(ScopeId(0)) {
-      return Err(Error::Unsupported("Mode A scope id must be non-zero"));
-    }
     if !self.isolation.is_serializable() {
       return Ok(());
     }
-    let interval_li = ssi_range_interval_li(phys_table_id, scope_id, begin, end);
-    if interval_li.is_empty() {
-      return Ok(());
-    }
-    let range_epoch_li = &mut self.write().range_epoch_li;
-    for (ssi_begin, ssi_end) in interval_li {
-      range_epoch_li.insert(ssi_begin, ssi_end);
-    }
-    Ok(())
-  }
-
-  /// Tracks the predicate epoch intervals covering `[begin, end)` across an
-  /// entire physical table (both unscoped Mode B and all intersecting Mode A
-  /// scopes).
-  pub async fn track_full_table_range_epoch(
-    &mut self,
-    phys_table_id: i64,
-    begin: &[u8],
-    end: &[u8],
-  ) -> Result<()> {
-    self.guard()?;
-    if phys_table_id < FIRST_USER_PHYS_TABLE_ID {
-      return Err(Error::Unsupported(
-        "physical table id must be at least 1024",
-      ));
-    }
-    if !self.isolation.is_serializable() {
-      return Ok(());
-    }
-    let interval_li = ssi_full_table_interval_li(phys_table_id, begin, end);
+    let interval_li = ssi_range_interval_li(phys_table_id, begin, end);
     if interval_li.is_empty() {
       return Ok(());
     }
@@ -171,34 +137,7 @@ impl<B: KvClient> SqlTxn<B> {
           ));
         }
       }
-      ScanScope::Table {
-        phys_table_id,
-        scope_id,
-      } => {
-        if phys_table_id < FIRST_USER_PHYS_TABLE_ID {
-          return Err(Error::Unsupported(
-            "physical table id must be at least 1024",
-          ));
-        }
-        if scope_id == Some(ScopeId(0)) {
-          return Err(Error::Unsupported("Mode A scope id must be non-zero"));
-        }
-        if self.isolation.is_serializable() {
-          if !is_within_table_bounds(phys_table_id, begin, end) {
-            return Err(Error::Unsupported(
-              "serializable table scan escapes physical table bounds",
-            ));
-          }
-          if let Some(tenant) = scope_id
-            && !is_within_scope_bounds(phys_table_id, tenant, begin, end)
-          {
-            return Err(Error::Unsupported(
-              "serializable scoped scan escapes tenant scope bounds",
-            ));
-          }
-        }
-      }
-      ScanScope::FullTable { phys_table_id } => {
+      ScanScope::Table { phys_table_id } => {
         if phys_table_id < FIRST_USER_PHYS_TABLE_ID {
           return Err(Error::Unsupported(
             "physical table id must be at least 1024",
@@ -206,7 +145,7 @@ impl<B: KvClient> SqlTxn<B> {
         }
         if self.isolation.is_serializable() && !is_within_table_bounds(phys_table_id, begin, end) {
           return Err(Error::Unsupported(
-            "serializable full-table scan escapes physical table bounds",
+            "serializable table scan escapes physical table bounds",
           ));
         }
       }
@@ -221,21 +160,14 @@ impl<B: KvClient> SqlTxn<B> {
   /// predicate candidate list has no bounded key range and tracks the whole
   /// table scope. A caller that passes [`ReadShape::Point`] therefore costs no
   /// extra coordination read and no extra prewrite lock.
-  pub async fn track_read(
-    &mut self,
-    shape: ReadShape,
-    phys_table_id: i64,
-    scope_id: Option<ScopeId>,
-  ) -> Result<()> {
+  pub async fn track_read(&mut self, shape: ReadShape, phys_table_id: i64) -> Result<()> {
     match shape {
       ReadShape::Point => {
         self.guard()?;
         Ok(())
       }
       ReadShape::Predicate => {
-        self
-          .track_range_epoch(phys_table_id, scope_id, &[], &[])
-          .await?;
+        self.track_range_epoch(phys_table_id, &[], &[]).await?;
         Ok(())
       }
     }
@@ -263,17 +195,9 @@ impl<B: KvClient> SqlTxn<B> {
       let (eff_begin, eff_end) = effective_scan_bounds(begin, end, limit, reverse, &pair_li);
       match scope {
         ScanScope::System => {}
-        ScanScope::Table {
-          phys_table_id,
-          scope_id,
-        } => {
+        ScanScope::Table { phys_table_id } => {
           self
-            .track_range_epoch(phys_table_id, scope_id, &eff_begin, &eff_end)
-            .await?;
-        }
-        ScanScope::FullTable { phys_table_id } => {
-          self
-            .track_full_table_range_epoch(phys_table_id, &eff_begin, &eff_end)
+            .track_range_epoch(phys_table_id, &eff_begin, &eff_end)
             .await?;
         }
       }
@@ -285,21 +209,13 @@ impl<B: KvClient> SqlTxn<B> {
   /// interval for `(target.0, target.1)`.
   pub async fn scan_scoped(
     &mut self,
-    target: (i64, Option<ScopeId>),
+    phys_table_id: i64,
     range: (&[u8], &[u8]),
     limit: u32,
     reverse: bool,
   ) -> Result<PairLi> {
     self
-      .scan_in_scope(
-        ScanScope::Table {
-          phys_table_id: target.0,
-          scope_id: target.1,
-        },
-        range,
-        limit,
-        reverse,
-      )
+      .scan_in_scope(ScanScope::Table { phys_table_id }, range, limit, reverse)
       .await
   }
 
@@ -307,17 +223,13 @@ impl<B: KvClient> SqlTxn<B> {
   /// effective SSI interval actually consumed by the page.
   pub async fn scan_scoped_multi_page(
     &mut self,
-    target: (i64, Option<ScopeId>),
+    phys_table_id: i64,
     range_li: &[anydb_kv::ScanRange],
     limit: u32,
     byte_max: usize,
   ) -> Result<Vec<(PairLi, bool)>> {
     self.guard()?;
-    let (phys_table_id, scope_id) = target;
-    let scope = ScanScope::Table {
-      phys_table_id,
-      scope_id,
-    };
+    let scope = ScanScope::Table { phys_table_id };
     for (begin, end) in range_li {
       if let Err(err) = self.validate_scan_scope(scope, begin, end) {
         return self.settle(Err(err));
@@ -342,32 +254,24 @@ impl<B: KvClient> SqlTxn<B> {
             end.clone()
           };
           self
-            .track_range_epoch(phys_table_id, scope_id, begin, &eff_end)
+            .track_range_epoch(phys_table_id, begin, &eff_end)
             .await?;
         } else {
-          self
-            .track_range_epoch(phys_table_id, scope_id, begin, end)
-            .await?;
+          self.track_range_epoch(phys_table_id, begin, end).await?;
         }
       }
     }
     Ok(page_li)
   }
 
-  /// Records that this transaction wrote one key of a table or scope.
+  /// Records that this transaction wrote one key of a physical table.
   ///
-  /// The epoch key preserves `(scope, domain, key)` ordering inside the table's
-  /// `_s` prefix, so single-region writes stay 1PC and disjoint ranges never
-  /// collide.
-  pub fn note_table_write(
-    &mut self,
-    phys_table_id: i64,
-    scope_id: Option<ScopeId>,
-    row_key: &[u8],
-  ) {
+  /// The epoch key preserves `(domain, key)` ordering inside the table's `_s`
+  /// prefix, so single-region writes stay 1PC and disjoint ranges never collide.
+  pub fn note_table_write(&mut self, phys_table_id: i64, row_key: &[u8]) {
     if self.isolation.is_serializable() {
       let depth = self.depth;
-      let key = ssi_write_key(phys_table_id, scope_id, row_key);
+      let key = ssi_write_key(phys_table_id, row_key);
       self
         .write()
         .epoch_write_li
@@ -593,15 +497,15 @@ impl<B: KvClient> SqlTxn<B> {
   pub async fn gc_ssi_epoch_page(
     &self,
     phys_table_id: i64,
-    scope_id: Option<ScopeId>,
     safe_watermark_ts: Option<u64>,
     cursor: &[u8],
   ) -> Result<(usize, Option<Vec<u8>>)> {
-    let (begin, end) = match scope_id {
-      Some(scope) => ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds(),
-      None => ssi_table_range(phys_table_id).to_kv_bounds(),
+    let (begin, end) = ssi_table_range(phys_table_id).to_kv_bounds();
+    let start = if cursor.is_empty() {
+      begin
+    } else {
+      cursor.to_vec()
     };
-    let start = if cursor.is_empty() { begin } else { cursor.to_vec() };
     if !end.is_empty() && start.as_slice() >= end.as_slice() {
       return Ok((0, None));
     }
@@ -712,4 +616,3 @@ impl<B: KvClient> SqlTxn<B> {
     }
   }
 }
-

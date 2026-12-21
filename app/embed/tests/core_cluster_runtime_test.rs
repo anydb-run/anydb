@@ -11,8 +11,7 @@ use anydb::{
   runtime::{CoreClusterRuntime, GrpcFeed, SafePointRegistration},
 };
 use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceId, KeyspaceSlot, LeaseOwnerId, OrgId, RoleId, TimeoutBudget,
-  TimeoutKind, Tso,
+  DatabaseId, EngineKind, KeyspaceSlot, LeaseOwnerId, OrgId, TimeoutBudget, TimeoutKind, Tso,
 };
 use anydb_catalog::{
   Catalog, GcLease, SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, gc_lease_key, table_boundary,
@@ -20,7 +19,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::{CdcChange, InvalidationKey};
 use anydb_ddl::{Error as DdlError, GcAdvance, GcQueue, GcRun};
-use anydb_engine_spi::{CdcOrigin, ChangeOp, UsageSinkSpi};
+use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{GcLeaseStamp, GetReq, KeyspaceCodec, KvClient, KvError, ReadMode, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_runtime::{Error as RuntimeError, runtime::advance_gc_with_pd};
@@ -176,33 +175,6 @@ fn five_keyspace_views_stay_isolated() -> TestResult {
         get(backend, &cluster, &key).await?,
         Some(expected),
         "slot {slot:?} observed another keyspace"
-      );
-    }
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn explicit_keyspace_id_resolves_one_shared_view() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let id = KeyspaceId::new(7)?;
-    let cfg = AnyDbConfig {
-      keyspace_id: Some(id),
-      ..AnyDbConfig::default()
-    };
-    let runtime = mock_cluster_runtime(&cfg, &EngineKind::ALL).await?;
-    let set = runtime.keyspace();
-    // A single-keyspace deployment shares one codec across the control plane
-    // and every engine plane, and the reported name must match that codec.
-    assert_eq!(runtime.sys_keyspace_name(), set.sys_codec().name());
-    assert_eq!(set.sys_codec().name(), "ks_7");
-    for engine in EngineKind::ALL {
-      assert_eq!(
-        set.keyspace_id(KeyspaceSlot::Engine(engine)),
-        Some(id),
-        "engine {engine} did not share the explicit keyspace"
       );
     }
     Ok::<(), Box<dyn error::Error>>(())

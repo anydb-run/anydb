@@ -21,11 +21,7 @@ fn make_spec(
   handle_kind: HandleKind,
   include: Vec<ColId>,
 ) -> IndexSpec {
-  IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(14),
+  IndexSpec::new(OrgId::new(1), 1024, IndexId::new(14),
     vec![ColId::new(1)],
   )
   .with_unique(unique)

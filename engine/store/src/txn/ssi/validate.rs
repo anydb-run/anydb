@@ -12,7 +12,10 @@ use hipstr::LocalHipStr;
 use smallvec::SmallVec;
 
 use super::super::types::{SCAN_PAGE_MAX, SsiRange};
-use crate::{error::{Error, Result}, scope::decode_epoch};
+use crate::{
+  error::{Error, Result},
+  scope::decode_epoch,
+};
 
 type KeyBoundPair<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
 type EpochRow = (Vec<u8>, Vec<u8>);

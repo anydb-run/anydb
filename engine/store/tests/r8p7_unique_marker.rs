@@ -20,7 +20,7 @@ use support::{begin, table_meta};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn unique_store() -> Result<TableStore, Error> {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut index = IndexMeta::new(
     IndexId::new(7),
     "r8p7_u",

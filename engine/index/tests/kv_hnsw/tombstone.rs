@@ -19,7 +19,6 @@ fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(22),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?;
     for node in 7..11_u64 {
@@ -88,7 +87,6 @@ fn tombstone_cleanup_hides_removed_node_without_full_level_scan() -> TestResult 
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(52),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(
       MockTiKvClient::new(cluster.clone(), codec.clone()),
@@ -144,7 +142,6 @@ fn cached_rows_observe_a_cross_instance_tombstone() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(61),
-      scope_id: None,
     };
     let mut left = KvHnswIndex::new(
       MockTiKvClient::new(cluster.clone(), codec.clone()),
@@ -197,7 +194,6 @@ fn tombstone_is_invisible_and_queued_until_flush() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(62),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(
       MockTiKvClient::new(cluster.clone(), codec.clone()),
@@ -244,7 +240,6 @@ fn merge_recovers_entry_through_tombstoned_neighbors() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(31),
-      scope_id: None,
     };
 
     // Persist two chains `0 - 1 - 3` and `0 - 2 - 4` by hand. The state entry

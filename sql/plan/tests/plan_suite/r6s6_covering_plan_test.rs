@@ -1,6 +1,6 @@
 //! Shared covering-scan plan validation and cost selection tests.
 
-use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, SqlType, TableId};
 use anydb_catalog::IndexMeta;
 use anydb_plan::{
   SystemColumn, TableSnapshot,
@@ -21,7 +21,6 @@ fn snapshot() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
     name: "items",
-    scope_id: ScopeId::new(5),
     phys_table_id: 1024,
     col_li: &[
       ("id", SqlType::Int8),
@@ -45,7 +44,6 @@ fn covering_plan_maps_integer_keys_and_include_columns() {
   let plan = build_covering_scan_plan(&CoveringCheck {
     table: &snap.meta,
     index: &idx,
-    scan_scope_id: snap.meta.scope_id,
     projection_li: &proj,
     used_slot_li: None,
     sys_col_li: &[],
@@ -82,7 +80,6 @@ fn covering_plan_maps_integer_keys_and_include_columns() {
   let key_only = build_covering_scan_plan(&CoveringCheck {
     table: &snap.meta,
     index: &idx,
-    scan_scope_id: snap.meta.scope_id,
     projection_li: &[ColId::new(2)],
     used_slot_li: None,
     sys_col_li: &[],
@@ -113,7 +110,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
       index: &idx_num,
-      scan_scope_id: snap.meta.scope_id,
       projection_li: &[ColId::new(5)],
       used_slot_li: None,
       sys_col_li: &[],
@@ -125,7 +121,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
       index: &idx_flt,
-      scan_scope_id: snap.meta.scope_id,
       projection_li: &[ColId::new(6)],
       used_slot_li: None,
       sys_col_li: &[],
@@ -139,7 +134,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
       index: &idx_num_inc,
-      scan_scope_id: snap.meta.scope_id,
       projection_li: &[ColId::new(2), ColId::new(5)],
       used_slot_li: None,
       sys_col_li: &[],
@@ -153,7 +147,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
       index: &idx_k,
-      scan_scope_id: snap.meta.scope_id,
       projection_li: &[ColId::new(2)],
       used_slot_li: None,
       sys_col_li: &[SystemColumn::Xmin],
@@ -165,7 +158,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
       index: &idx_k,
-      scan_scope_id: snap.meta.scope_id,
       projection_li: &[ColId::new(2)],
       used_slot_li: None,
       sys_col_li: &[],
@@ -177,7 +169,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
       index: &idx_k,
-      scan_scope_id: None,
       projection_li: &[ColId::new(2)],
       used_slot_li: None,
       sys_col_li: &[],
@@ -189,7 +180,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
       index: &idx_k,
-      scan_scope_id: snap.meta.scope_id,
       projection_li: &[ColId::new(999)],
       used_slot_li: None,
       sys_col_li: &[],
@@ -203,7 +193,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
   let sparse = build_covering_scan_plan(&CoveringCheck {
     table: &snap.meta,
     index: &idx_k,
-    scan_scope_id: snap.meta.scope_id,
     projection_li: &wide,
     used_slot_li: Some(&[1]),
     sys_col_li: &[],

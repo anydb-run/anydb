@@ -26,7 +26,7 @@ use anydb_kv::{
   },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{TableStore, index_scope_range};
+use anydb_store::{TableStore, index_range};
 use hio::{MockRuntime, yield_now};
 use hio_sync::AbortSource;
 
@@ -371,7 +371,7 @@ impl KvClient for ObserveBackend {
 
 fn index_bounds(meta: &TableMeta, index: &IndexMeta) -> TestResult<KeyBounds> {
   let index_id = i64::try_from(index.index_id.get()).map_err(|_| "index id overflows")?;
-  Ok(index_scope_range(meta.phys_table_id, index_id, meta.scope_id).to_kv_bounds())
+  Ok(index_range(meta.phys_table_id, index_id).to_kv_bounds())
 }
 
 fn unique_row(handle: i64) -> RowFieldLi {
@@ -441,7 +441,7 @@ fn unique_backfill_sorts_locally_without_get_probe() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 90, 92_160, None);
+    let meta = table_meta(1, 90, 92_160);
     let row_li: Vec<_> = (1..=40_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();
@@ -506,7 +506,7 @@ fn backfill_scans_regions_concurrently_with_configured_cap() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 91, 93_184, None);
+    let meta = table_meta(1, 91, 93_184);
     let row_li: Vec<_> = (1..=12_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();
@@ -576,7 +576,7 @@ fn unique_backfill_reports_a_local_duplicate_without_probe() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 92, 94_208, None);
+    let meta = table_meta(1, 92, 94_208);
     let mut row_li = Vec::new();
     for handle in 1..=10_i64 {
       let name = if handle == 1 || handle == 10 {
@@ -637,7 +637,7 @@ fn unique_backfill_reports_duplicates_across_scan_groups() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 93, 95_232, None);
+    let meta = table_meta(1, 93, 95_232);
     let mut row_li = Vec::new();
     for handle in 1..=6_i64 {
       let name = if handle == 1 || handle == 6 {
@@ -700,7 +700,7 @@ fn backfill_tolerates_an_entry_written_by_concurrent_dml() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 94, 96_256, None);
+    let mut meta = table_meta(1, 94, 96_256);
     let index_id = IndexId::new(95);
     let mut index = IndexMeta::new(
       index_id,
@@ -711,7 +711,7 @@ fn backfill_tolerates_an_entry_written_by_concurrent_dml() -> TestResult {
     index.unique = true;
     index.state = IndexState::WriteReorg;
     meta.index_li.push(index.clone());
-    let seed_meta = table_meta(1, 94, 96_256, None);
+    let seed_meta = table_meta(1, 94, 96_256);
     let row_li = vec![(1_i64, named_row(1, "a")), (2, named_row(2, "b"))];
     insert_row_li(&cluster, &seed_meta, &row_li).await?;
     let store = TableStore::new(meta.clone(), ColId::new(1))?;

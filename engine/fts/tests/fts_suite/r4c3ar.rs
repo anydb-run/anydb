@@ -19,7 +19,7 @@ use crate::support::{
 fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(5002, IndexId::new(72), None);
+    let cfg = GinConfig::new(5002, IndexId::new(72));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let handle = Handle::Int(5);
@@ -101,7 +101,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
 fn prefix_query_keeps_live_lexeme_of_a_partially_tombstoned_prefix() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5003, IndexId::new(73), None))?;
+    let gin = ShardedGin::new(GinConfig::new(5003, IndexId::new(73)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     insert_text(&gin, &mut txn, &alloc, &handle(0), "alpha").await?;
@@ -143,7 +143,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
 {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5009, IndexId::new(79), None))?;
+    let gin = ShardedGin::new(GinConfig::new(5009, IndexId::new(79)))?;
     let alloc = allocator(&cluster)?;
     let key_handle = handle(1);
     let insert_ms = generation_start(3);
@@ -220,7 +220,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
 
 #[test]
 fn delta_key_rejects_an_offset_outside_the_shard() -> Result<(), TestError> {
-  let gin = ShardedGin::new(GinConfig::new(5004, IndexId::new(74), None))?;
+  let gin = ShardedGin::new(GinConfig::new(5004, IndexId::new(74)))?;
   let over = CHUNK_DOC_CNT as u32;
   let err = gin
     .key()
@@ -242,7 +242,7 @@ fn delta_key_rejects_an_offset_outside_the_shard() -> Result<(), TestError> {
 
 #[test]
 fn span_stays_inside_its_own_tag_range() -> Result<(), TestError> {
-  let gin = ShardedGin::new(GinConfig::new(5005, IndexId::new(75), None))?;
+  let gin = ShardedGin::new(GinConfig::new(5005, IndexId::new(75)))?;
   let mut chunk_end = gin.key().chunk_prefix();
   *chunk_end.last_mut().ok_or("empty chunk prefix")? += 1;
   // An escaped lexeme built from arbitrary bytes may end in 0xFF, so its
@@ -269,7 +269,7 @@ fn span_stays_inside_its_own_tag_range() -> Result<(), TestError> {
 fn newer_generation_row_is_reported_pending() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5006, IndexId::new(76), None))?;
+    let gin = ShardedGin::new(GinConfig::new(5006, IndexId::new(76)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     {
@@ -310,7 +310,7 @@ fn wide_prefix_scan_streams_one_lexeme_run_at_a_time() -> Result<(), TestError> 
     const DOC_CNT: usize = 1_300;
     const TAIL_CNT: usize = 40;
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5007, IndexId::new(77), None))?;
+    let gin = ShardedGin::new(GinConfig::new(5007, IndexId::new(77)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     for idx in 0..DOC_CNT {

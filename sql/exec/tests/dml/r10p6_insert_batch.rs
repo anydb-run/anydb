@@ -117,7 +117,7 @@ fn r10p6_batched_insert_tracks_routed_child_predicate_epoch() -> TestResult {
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(
       txn.lock().await.range_epoch_li(),
-      &[ssi_range_bounds(2048, None, &[], &[])]
+      &[ssi_range_bounds(2048, &[], &[])]
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

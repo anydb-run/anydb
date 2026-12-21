@@ -178,7 +178,7 @@ fn concurrent_hot_lexeme_writers_append_private_rows() -> Result<(), TestError> 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(3072, IndexId::new(61), None))?;
+    let gin = ShardedGin::new(GinConfig::new(3072, IndexId::new(61)))?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));
     // Two open transactions index the same hot lexemes without sharing a row.
@@ -246,7 +246,7 @@ fn multi_lexeme_update_uses_one_batched_read_and_one_commit_pass() -> Result<(),
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(3073, IndexId::new(62), None))?;
+    let gin = ShardedGin::new(GinConfig::new(3073, IndexId::new(62)))?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));
     let mut txn = begin(&cluster).await?;
@@ -303,7 +303,7 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(3074, IndexId::new(63), None);
+    let cfg = GinConfig::new(3074, IndexId::new(63));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));
@@ -397,7 +397,7 @@ fn lexeme_query_reads_only_its_own_delta_span() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(3075, IndexId::new(64), None))?;
+    let gin = ShardedGin::new(GinConfig::new(3075, IndexId::new(64)))?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));
     let mut txn = begin(&cluster).await?;

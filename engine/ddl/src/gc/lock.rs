@@ -14,10 +14,7 @@ use anydb_kv::{
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use super::{GcDrain, GcQueue, GcRange, GcRun, GcTarget};
-use crate::{
-  INTERNAL_DDL_SOURCE,
-  error::Result,
-};
+use crate::{INTERNAL_DDL_SOURCE, error::Result};
 
 /// Sub-row tag storing one keyspace's contiguous lock-resolution progress in `SYS_GC_LEASE`.
 pub const GC_LOCK_PROGRESS_ROW_TAG: u8 = b'p';

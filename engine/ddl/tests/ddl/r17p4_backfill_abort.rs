@@ -73,7 +73,7 @@ fn backfill_aborts_failing_page_without_writing_column() -> TestResult {
     ] {
       let cluster = MockCluster::new();
       seed_parent(&cluster, 1).await?;
-      let meta = table_meta(1, table_id, phys, None);
+      let meta = table_meta(1, table_id, phys);
       let store = TableStore::new(meta.clone(), ColId::new(1))?;
       let mut txn = begin(&cluster).await?;
       for handle in 1..=4 {
@@ -125,7 +125,7 @@ fn backfill_async_passes_row_and_keeps_real_null_distinct() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 105, 14_336, None);
+    let meta = table_meta(1, 105, 14_336);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=3 {

@@ -21,7 +21,7 @@ fn int_row(id: i64, value: i64) -> Vec<(ColId, OwnedDatum)> {
 }
 
 fn indexed_meta() -> anydb_catalog::TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li[1] = ColumnMeta::new(ColId::new(2), "v", SqlType::Int4);
   meta.index_li.push(IndexMeta::new(
     IndexId::new(7),
@@ -166,7 +166,7 @@ fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResu
 
 #[test]
 fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li[1] = ColumnMeta::new(ColId::new(2), "v", SqlType::Int4);
   let mut dropped = ColumnMeta::new(ColId::new(3), "gone", SqlType::Int4);
   dropped.dropped = true;

@@ -10,27 +10,30 @@ use core::result::Result as CoreResult;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, OrgId, SchemaId, ScopeId, TableId,
-  TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, strinc, tso_physical_ms,
+  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, MetaUsageDelta, OrgId, SchemaId, TableId,
+  TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, record_meta_usage_delta, strinc,
+  tso_physical_ms,
 };
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{GetReq, KvClient, KvError, MutOp, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_tuple::{ID_LEN, PREFIX_LEN};
 use hipstr::LocalHipStr;
 
 use crate::{
   cache::{CachedTable, CatalogCache, CatalogInvalidation},
   error::{Error, Result},
   key::{
-    CatalogNameKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_EXT,
-    SYS_META_VIEW, advisory_lock_table_prefix, cancel_signal_key, cancel_signal_prefix, db_key,
-    db_name_key, db_norm_key, db_org_prefix, gc_lease_key, is_user_oid, meta_name_db_prefix,
-    meta_name_key, meta_name_schema_prefix, meta_object_db_prefix, meta_object_key,
-    meta_object_schema_prefix, node_lease_key, node_lease_prefix, obj_db_prefix, obj_key,
-    oid_db_prefix, oid_key, oid_value, parse_cancel_signal_key, parse_meta_object_key,
-    parse_schema_key, parse_table_lock_holder_key, repl_slot_prefix, repl_snapshot_prefix,
-    schema_db_prefix, schema_diff_db_prefix, schema_diff_prefix, schema_key, schema_ver_key,
-    sub_lease_key, table_lock_guard_key, table_lock_holder_key, table_lock_holder_prefix,
-    table_scoped_name,
+    CatalogNameKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_DB,
+    SYS_META_EXT, SYS_META_NAME, SYS_META_OBJ, SYS_META_OID, SYS_META_SCHEMA, SYS_META_VIEW,
+    SYS_SCHEMA_VER, SYS_STATS, advisory_lock_table_prefix, cancel_signal_key, cancel_signal_prefix,
+    db_key, db_name_key, db_norm_key, db_org_prefix, gc_lease_key, is_user_oid,
+    meta_name_db_prefix, meta_name_key, meta_name_schema_prefix, meta_object_db_prefix,
+    meta_object_key, meta_object_schema_prefix, node_lease_key, node_lease_prefix, obj_db_prefix,
+    obj_key, oid_db_prefix, oid_key, oid_value, parse_cancel_signal_key, parse_db_key,
+    parse_db_name_key, parse_meta_object_key, parse_schema_key, parse_table_lock_holder_key,
+    repl_slot_prefix, repl_snapshot_prefix, schema_db_prefix, schema_diff_db_prefix,
+    schema_diff_prefix, schema_key, schema_ver_key, sub_lease_key, table_id_of,
+    table_lock_guard_key, table_lock_holder_key, table_lock_holder_prefix, table_scoped_name,
   },
   lease::{
     AdvisoryLock, AdvisoryLockId, CancelSignal, GcLease, LeaseOwnerKind, NodeLease, SubLease,
@@ -40,7 +43,7 @@ use crate::{
     DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, OrgPolicy, SchemaDiff, SchemaVer,
     TableExtList, TableKey, TableMeta,
   },
-  txn::{REQUEST_SOURCE, commit_mutation_li, commit_mutation_li_at, is_cas_conflict},
+  txn::{REQUEST_SOURCE, commit_mutation_li_at, is_cas_conflict},
 };
 
 /// Default number of tables kept resident by one core.
@@ -107,6 +110,119 @@ pub struct Catalog<B: KvClient> {
   cache: CatalogCache,
   /// Per-instance scopes verified to have neither guard nor holder rows.
   table_lock_empty: table_lock::TableLockEmptyCache,
+}
+
+/// Whether a catalog key belongs to a billed metadata table.
+fn catalog_meta_table(key: &[u8]) -> bool {
+  let Some(table_id) = table_id_of(key) else {
+    return false;
+  };
+  matches!(
+    table_id,
+    SYS_META_DB | SYS_META_SCHEMA | SYS_META_OBJ | SYS_META_OID | SYS_META_NAME | SYS_META_VIEW
+      ..=SYS_META_EXT | SYS_SCHEMA_VER | SYS_STATS
+  )
+}
+
+/// Reads one big-endian `u64` from `raw` without allocating.
+fn read_key_u64(raw: &[u8], offset: usize) -> Option<u64> {
+  let bytes: [u8; ID_LEN] = raw
+    .get(offset..offset.saturating_add(ID_LEN))?
+    .try_into()
+    .ok()?;
+  Some(u64::from_be_bytes(bytes))
+}
+
+/// Resolves the `(org, database)` owner encoded in one metadata key.
+fn catalog_meta_owner(key: &[u8]) -> Option<(OrgId, DatabaseId)> {
+  let table_id = table_id_of(key)?;
+  let raw = key.get(PREFIX_LEN..)?;
+  let (org_id, db_id) = match table_id {
+    SYS_META_DB => {
+      if let Some((org_id, db_id)) = parse_db_key(key) {
+        (org_id, db_id)
+      } else if let Some((org_id, _)) = parse_db_name_key(key) {
+        (org_id, 0)
+      } else {
+        (
+          read_key_u64(raw, 1)?,
+          read_key_u64(raw, 1 + ID_LEN).unwrap_or(0),
+        )
+      }
+    }
+    SYS_META_SCHEMA
+    | SYS_META_OBJ
+    | SYS_META_OID
+    | SYS_META_NAME
+    | SYS_META_VIEW..=SYS_META_EXT
+    | SYS_SCHEMA_VER
+    | SYS_STATS => (
+      read_key_u64(raw, 0)?,
+      read_key_u64(raw, ID_LEN).unwrap_or(0),
+    ),
+    _ => return None,
+  };
+  Some((OrgId::new(org_id), DatabaseId::new(db_id)))
+}
+
+/// Converts one byte count to a non-negative `i64` with saturation.
+fn clamp_meta_byte(byte: usize) -> i64 {
+  i64::try_from(byte).unwrap_or(i64::MAX)
+}
+
+/// Builds grouped metadata deltas from tracked mutations and their old values.
+fn catalog_meta_delta_li(
+  mutation_li: &[MutationEntry],
+  tracked_li: &[(usize, &[u8])],
+  old_li: &[Option<Vec<u8>>],
+) -> Vec<(OrgId, DatabaseId, MetaUsageDelta)> {
+  let mut out: Vec<(OrgId, DatabaseId, MetaUsageDelta)> = Vec::new();
+  for ((index, key), old) in tracked_li.iter().zip(old_li) {
+    let Some(entry) = mutation_li.get(*index) else {
+      continue;
+    };
+    let Some((org_id, db_id)) = catalog_meta_owner(key) else {
+      continue;
+    };
+    let old_len = old.as_ref().map_or(0, Vec::len);
+    let (byte_delta, exist_delta) = match entry.op {
+      MutOp::Put => {
+        let new_len = entry.key.len().saturating_add(entry.value.len());
+        (
+          clamp_meta_byte(new_len).saturating_sub(clamp_meta_byte(old_len)),
+          i64::from(old.is_none()),
+        )
+      }
+      MutOp::Delete if old.is_some() => {
+        let old_byte = entry.key.len().saturating_add(old_len);
+        (clamp_meta_byte(old_byte).saturating_neg(), -1)
+      }
+      _ => continue,
+    };
+    if byte_delta == 0 && exist_delta == 0 {
+      continue;
+    }
+    let table_id = table_id_of(key);
+    let mut delta = MetaUsageDelta::new(byte_delta, 0, 0, 0);
+    if exist_delta != 0 {
+      if table_id == Some(SYS_META_DB) && parse_db_key(key).is_some() {
+        delta.db_cnt_delta = exist_delta;
+      } else if table_id == Some(SYS_META_OBJ) {
+        delta.table_cnt_delta = exist_delta;
+      } else if matches!(table_id, Some(SYS_META_VIEW..=SYS_META_EXT)) {
+        delta.obj_cnt_delta = exist_delta;
+      }
+    }
+    if let Some((_, _, total)) = out
+      .iter_mut()
+      .find(|(org, db, _)| *org == org_id && *db == db_id)
+    {
+      total.add(delta);
+    } else {
+      out.push((org_id, db_id, delta));
+    }
+  }
+  out
 }
 
 pub use database::RenameDatabaseReq;
@@ -276,8 +392,8 @@ impl<B: KvClient> Catalog<B> {
     primary: &[u8],
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    let fut = commit_mutation_li(&self.backend, mutation_li, primary, budget, REQUEST_SOURCE);
-    Ok(cold_stack(fut).await?)
+    let start_ts = self.backend.tso().await?;
+    self.mutate_at(start_ts, mutation_li, primary, budget).await
   }
 
   /// Commits mutations read at `start_ts`.
@@ -288,6 +404,38 @@ impl<B: KvClient> Catalog<B> {
     primary: &[u8],
     budget: TimeoutBudget,
   ) -> Result<u64> {
+    let tracked_li: Vec<(usize, &[u8])> = mutation_li
+      .iter()
+      .enumerate()
+      .filter(|(_, entry)| {
+        matches!(entry.op, MutOp::Put | MutOp::Delete) && catalog_meta_table(entry.key.as_slice())
+      })
+      .map(|(index, entry)| (index, entry.key.as_slice()))
+      .collect();
+    let mut read_key_li: Vec<&[u8]> = Vec::new();
+    let mut read_slot_li: Vec<usize> = Vec::new();
+    for (slot, (index, key)) in tracked_li.iter().enumerate() {
+      let entry = mutation_li.get(*index);
+      if entry.is_some_and(|entry| {
+        entry.op == MutOp::Put && entry.assertion == Some(Assertion::NotExist)
+      }) {
+        continue;
+      }
+      read_key_li.push(*key);
+      read_slot_li.push(slot);
+    }
+    let read_li = if read_key_li.is_empty() {
+      Vec::new()
+    } else {
+      self.get_li_at(&read_key_li, start_ts, budget).await?
+    };
+    let mut old_li = vec![None; tracked_li.len()];
+    for (slot, value) in read_slot_li.into_iter().zip(read_li) {
+      if let Some(old) = old_li.get_mut(slot) {
+        *old = value;
+      }
+    }
+    let delta_li = catalog_meta_delta_li(&mutation_li, &tracked_li, &old_li);
     let fut = commit_mutation_li_at(
       &self.backend,
       start_ts,
@@ -296,7 +444,11 @@ impl<B: KvClient> Catalog<B> {
       budget,
       REQUEST_SOURCE,
     );
-    Ok(cold_stack(fut).await?)
+    let commit_ts = cold_stack(fut).await?;
+    for (org_id, db_id, delta) in delta_li {
+      record_meta_usage_delta(org_id, db_id, delta);
+    }
+    Ok(commit_ts)
   }
 
   /// Scans one logical range at a fresh snapshot.
@@ -471,16 +623,10 @@ fn validate_table(meta: &TableMeta) -> Result<()> {
   if meta.pg_oid != 0 && meta.pg_oid < FIRST_USER_OID {
     return Err(Error::ReservedOid { oid: meta.pg_oid });
   }
-  match meta.scope_id {
-    Some(ScopeId(0)) => Err(Error::InvalidTable {
-      reason: "Mode A scope id must be non-zero",
-    }),
-    Some(_) if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID => Err(Error::InvalidTable {
-      reason: "Mode A shared template id must be >= 1024",
-    }),
-    None if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID => Err(Error::InvalidTable {
-      reason: "Mode B needs a physical table id >= 1024",
-    }),
-    _ => Ok(()),
+  if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID {
+    return Err(Error::InvalidTable {
+      reason: "table needs a physical table id >= 1024",
+    });
   }
+  Ok(())
 }

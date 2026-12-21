@@ -53,13 +53,6 @@ fn encode_table_body(
   w.text(meta.name.as_str())?;
   w.u32(meta.pg_oid);
   w.i64(meta.phys_table_id);
-  match meta.scope_id {
-    Some(scope) => {
-      w.u8(1);
-      w.u64(scope.get());
-    }
-    None => w.u8(0),
-  }
   w.u8(u8::from(meta.temporary));
   w.u8(u8::from(meta.unlogged));
   w.u8(meta.replica_identity as u8);
@@ -381,11 +374,6 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
   let name = r.text()?;
   let pg_oid = r.u32()?;
   let phys_table_id = r.i64()?;
-  let scope_id = match r.u8()? {
-    0 => None,
-    1 => Some(ScopeId::new(r.u64()?)),
-    _ => return Err(Error::CorruptValue),
-  };
   let temporary = read_bool(&mut r)?;
   let unlogged = read_bool(&mut r)?;
   let replica_identity = ReplicaIdentity::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
@@ -451,7 +439,6 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
     name,
     pg_oid,
     phys_table_id,
-    scope_id,
     temporary,
     unlogged,
     replica_identity,

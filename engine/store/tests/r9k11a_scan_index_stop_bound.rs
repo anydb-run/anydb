@@ -31,7 +31,7 @@ fn r9k11a_scan_index_honors_bounds_forward_reverse_and_empty() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut meta = table_meta(None);
+    let mut meta = table_meta();
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx_name",

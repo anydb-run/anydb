@@ -270,9 +270,8 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
     }
     let _ = write!(
       out,
-      "{{ \"TableId\": {}, \"ScopeId\": {}, \"StartKey\": ",
-      IntText(range.table_id),
-      IntText(range.scope_id)
+      "{{ \"TableId\": {}, \"StartKey\": ",
+      IntText(range.table_id)
     );
     write_json_string(&range.start_key, out);
     out.push_str(", \"EndKey\": ");

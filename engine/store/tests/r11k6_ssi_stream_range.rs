@@ -158,7 +158,7 @@ async fn seed_epochs(
     let mut txn = begin(cluster, cfg.clone()).await?;
     let batch_end = (next + EPOCH_BATCH - 1).min(last);
     for id in next..=batch_end {
-      txn.note_table_write(PHYS_TABLE, None, &store.row_key(&Handle::Int(id)));
+      txn.note_table_write(PHYS_TABLE, &store.row_key(&Handle::Int(id)));
     }
     txn.put(b"seed-marker", &next.to_be_bytes())?;
     txn.commit().await?;
@@ -174,7 +174,7 @@ fn r11k6_streaming_validation_peak_is_bounded_by_page_buffer() -> TestResult {
     let mut peak_li = Vec::new();
     for epoch_n in PAGES {
       let cluster = MockCluster::new();
-      let store = TableStore::new(table_meta(None), ColId::new(1))?;
+      let store = TableStore::new(table_meta(), ColId::new(1))?;
       let cfg = serializable_cfg();
       seed_epochs(&cluster, &store, &cfg, epoch_n).await?;
 
@@ -205,7 +205,7 @@ fn r11k6_new_and_rewritten_epoch_keys_conflict() -> TestResult {
   rt.block_on(async {
     for (op, row_id) in [("new-epoch", 6_i64), ("rewrite-epoch", 5_i64)] {
       let cluster = MockCluster::new();
-      let store = TableStore::new(table_meta(None), ColId::new(1))?;
+      let store = TableStore::new(table_meta(), ColId::new(1))?;
       let cfg = serializable_cfg();
       seed_rows(&cluster, &store, &cfg).await?;
 
@@ -216,7 +216,7 @@ fn r11k6_new_and_rewritten_epoch_keys_conflict() -> TestResult {
         .await?;
 
       let mut writer = begin(&cluster, cfg.clone()).await?;
-      writer.note_table_write(PHYS_TABLE, None, &store.row_key(&Handle::Int(row_id)));
+      writer.note_table_write(PHYS_TABLE, &store.row_key(&Handle::Int(row_id)));
       writer.put(b"writer-marker", b"changed")?;
       writer.commit().await?;
 
@@ -241,7 +241,7 @@ fn r11k6_old_snapshot_only_reclaimed_epoch_commits() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     seed_rows(&cluster, &store, &cfg).await?;
 
@@ -253,7 +253,7 @@ fn r11k6_old_snapshot_only_reclaimed_epoch_commits() -> TestResult {
 
     let mut gc = begin(&cluster, SqlTxnCfg::new()).await?;
     let deleted =
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?;
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?;
     assert!(deleted >= 2, "historical epoch keys must be reclaimed");
     gc.rollback().await?;
 
@@ -301,7 +301,7 @@ fn r11k6_cross_page_lock_conflict_reports_40001() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     seed_rows(&cluster, &store, &cfg).await?;
 
@@ -313,10 +313,10 @@ fn r11k6_cross_page_lock_conflict_reports_40001() -> TestResult {
       .await?;
 
     let own_key_li: Vec<Vec<u8>> = (3..3 + 1_024)
-      .map(|id| ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(id))))
+      .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
       .collect();
     prewrite_lock_keys(&client, &own_key_li, reader.start_ts()).await?;
-    let conflict_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(3 + 1_024)));
+    let conflict_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(3 + 1_024)));
     prewrite_lock_keys(&client, &[conflict_key], cluster.tso_one()).await?;
 
     cluster.clear_scan_lock_log();
@@ -527,7 +527,7 @@ fn r11k6_expired_snapshot_failure_terminates_transaction() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     seed_rows(&cluster, &store, &cfg).await?;
 
@@ -565,7 +565,7 @@ fn r11k6_cancel_during_validation_rolls_back_locks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut cfg = serializable_cfg();
     cfg.kv.forbid_one_pc = true;
     cfg.kv.forbid_async_commit = true;

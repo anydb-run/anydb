@@ -26,7 +26,6 @@ fn common_handle_index_scan_requests_every_handle_column() -> TestResult {
     table_id: TableId::new(4),
     index_id: IndexId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -41,7 +40,6 @@ fn common_handle_index_scan_requests_every_handle_column() -> TestResult {
     index_id: IndexId::new(1),
     primary_col_id_len: 1,
     primary_col_id_li: vec![ColId::new(2)],
-    scope_id: None,
   }]);
   pushdown.output_offset_li = vec![0, 1];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
@@ -71,7 +69,6 @@ fn index_lookup_lowers_to_an_index_scan_leaf() -> TestResult {
     table_id: TableId::new(4),
     index_id: IndexId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -85,7 +82,6 @@ fn index_lookup_lowers_to_an_index_scan_leaf() -> TestResult {
     index_id: IndexId::new(1),
     primary_col_id_len: 1,
     primary_col_id_li: vec![ColId::new(1)],
-    scope_id: None,
   }]);
   pushdown.output_offset_li = vec![0, 1];
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
@@ -119,7 +115,6 @@ fn partial_average_compiles_with_the_wire_expanded_width() -> TestResult {
     TiKvExec::TableScan {
       desc: false,
       primary_col_id_li: vec![ColId::new(1)],
-      scope_id: None,
     },
     TiKvExec::PartialAgg {
       group_by_li: Vec::new(),
@@ -207,7 +202,6 @@ fn partial_aggregate_layout_tracks_states_groups_and_field_types() -> TestResult
     TiKvExec::TableScan {
       desc: false,
       primary_col_id_li: vec![ColId::new(1)],
-      scope_id: None,
     },
     TiKvExec::PartialAgg {
       group_by_li: vec![ExprId(1)],
@@ -291,7 +285,6 @@ fn non_covering_lookup_compiles_against_its_logical_projection() -> TestResult {
     table_id: TableId::new(4),
     index_id: IndexId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -305,7 +298,6 @@ fn non_covering_lookup_compiles_against_its_logical_projection() -> TestResult {
     index_id: IndexId::new(1),
     primary_col_id_len: 1,
     primary_col_id_li: vec![ColId::new(1)],
-    scope_id: None,
   }]);
   // The index side emits only `(key, handle)` wire columns, while the lookup
   // stage names three table columns before projection.

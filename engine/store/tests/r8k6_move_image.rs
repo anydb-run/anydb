@@ -12,7 +12,7 @@ mod support;
 use support::{TestResult, begin, table_meta};
 
 fn unique_meta(phys_table_id: i64) -> TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.phys_table_id = phys_table_id;
   let mut index = IndexMeta::new(
     IndexId::new(7),

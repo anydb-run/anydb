@@ -7,7 +7,7 @@ use core::ops::Deref;
 use std::{net::SocketAddr, path::PathBuf};
 
 use anydb_autoid::AutoIdCfg;
-use anydb_base::{KeyspaceId, TimeoutCeiling};
+use anydb_base::TimeoutCeiling;
 /// Retry policy shared with the TiKV client and every CDC reconnect loop.
 ///
 /// The runtime does not redefine the backoff fields: `anydb_kv::RetryCfg` is
@@ -278,8 +278,6 @@ pub struct AnyDbConfig {
   pub pd_endpoint_li: Vec<String>,
   /// Keyspace name.
   pub keyspace: String,
-  /// Explicit keyspace identifier, or `None` to resolve it through PD.
-  pub keyspace_id: Option<KeyspaceId>,
   /// Create the keyspace through the PD HTTP API when it is missing.
   pub auto_create_keyspace: bool,
   /// Globally unique compute-node identifier, or `None` to derive one at boot.
@@ -351,7 +349,6 @@ impl Default for AnyDbConfig {
     Self {
       pd_endpoint_li: vec![String::from(DEFAULT_PD_ENDPOINT)],
       keyspace: DEFAULT_KEYSPACE.to_owned(),
-      keyspace_id: None,
       auto_create_keyspace: true,
       node_id: None,
       worker_core_cnt: 1,

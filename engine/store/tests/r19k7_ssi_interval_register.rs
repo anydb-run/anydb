@@ -9,7 +9,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, ColId, OwnedDatum, ScopeId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, ColId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::FIRST_NORMAL_TXID;
 use anydb_index::Handle;
 use anydb_kv::{
@@ -398,7 +398,6 @@ async fn begin_counted(
 
 fn assert_canonical_and_matches_model(
   store: &TableStore,
-  scope_id: Option<ScopeId>,
   actual_li: &[Pair],
   model_set: &BTreeSet<i64>,
 ) -> TestResult {
@@ -428,7 +427,7 @@ fn assert_canonical_and_matches_model(
       (Some(s), Some(last)) => {
         let lo = store.row_key(&Handle::Int(s));
         let hi = store.row_key(&Handle::Int(last + 1));
-        expected_li.push(ssi_range_bounds(PHYS_TABLE, scope_id, &lo, &hi));
+        expected_li.push(ssi_range_bounds(PHYS_TABLE, &lo, &hi));
         start = Some(point);
         prev = Some(point);
       }
@@ -438,7 +437,7 @@ fn assert_canonical_and_matches_model(
   if let (Some(s), Some(last)) = (start, prev) {
     let lo = store.row_key(&Handle::Int(s));
     let hi = store.row_key(&Handle::Int(last + 1));
-    expected_li.push(ssi_range_bounds(PHYS_TABLE, scope_id, &lo, &hi));
+    expected_li.push(ssi_range_bounds(PHYS_TABLE, &lo, &hi));
   }
 
   assert_eq!(actual_li, expected_li.as_slice());
@@ -447,7 +446,6 @@ fn assert_canonical_and_matches_model(
   for point in 0..DOMAIN_MAX {
     let probe = ssi_range_bounds(
       PHYS_TABLE,
-      scope_id,
       &store.row_key(&Handle::Int(point)),
       &store.row_key(&Handle::Int(point + 1)),
     )
@@ -463,7 +461,6 @@ fn assert_canonical_and_matches_model(
 async fn run_case(
   cluster: &MockCluster,
   store: &TableStore,
-  scope_id: Option<ScopeId>,
   input_li: &[(i64, i64)],
 ) -> TestResult {
   let mut txn = begin(cluster, serial_cfg()).await?;
@@ -472,13 +469,13 @@ async fn run_case(
     let lo_key = store.row_key(&Handle::Int(lo));
     let hi_key = store.row_key(&Handle::Int(hi));
     txn
-      .track_range_epoch(PHYS_TABLE, scope_id, &lo_key, &hi_key)
+      .track_range_epoch(PHYS_TABLE, &lo_key, &hi_key)
       .await?;
     for point in lo..hi {
       model_set.insert(point);
     }
   }
-  assert_canonical_and_matches_model(store, scope_id, txn.range_epoch_li(), &model_set)?;
+  assert_canonical_and_matches_model(store, txn.range_epoch_li(), &model_set)?;
   txn.rollback().await?;
   Ok(())
 }
@@ -488,22 +485,20 @@ fn range_epoch_matches_point_set_model_on_all_shapes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
-    let scoped_store = TableStore::new(table_meta(Some(7)), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
 
     // Empty and inverted intervals.
-    run_case(&cluster, &store, None, &[]).await?;
-    run_case(&cluster, &store, None, &[(10, 10), (20, 15), (0, 0)]).await?;
+    run_case(&cluster, &store, &[]).await?;
+    run_case(&cluster, &store, &[(10, 10), (20, 15), (0, 0)]).await?;
 
     // Adjacent ascending, descending, and bridge merge.
     let adj_asc: Vec<(i64, i64)> = (0..32).map(|i| (i, i + 1)).collect();
     let adj_desc: Vec<(i64, i64)> = (0..32).rev().map(|i| (i, i + 1)).collect();
-    run_case(&cluster, &store, None, &adj_asc).await?;
-    run_case(&cluster, &store, None, &adj_desc).await?;
+    run_case(&cluster, &store, &adj_asc).await?;
+    run_case(&cluster, &store, &adj_desc).await?;
     run_case(
       &cluster,
       &store,
-      None,
       &[(10, 15), (20, 25), (30, 35), (15, 20), (25, 30)],
     )
     .await?;
@@ -512,7 +507,6 @@ fn range_epoch_matches_point_set_model_on_all_shapes() -> TestResult {
     run_case(
       &cluster,
       &store,
-      None,
       &[
         (10, 40),
         (10, 40),
@@ -526,7 +520,6 @@ fn range_epoch_matches_point_set_model_on_all_shapes() -> TestResult {
     run_case(
       &cluster,
       &store,
-      None,
       &[(2, 4), (6, 8), (10, 12), (14, 16), (0, 18)],
     )
     .await?;
@@ -534,8 +527,8 @@ fn range_epoch_matches_point_set_model_on_all_shapes() -> TestResult {
     // Discrete intervals with gaps must never be filled.
     let discrete: Vec<(i64, i64)> = (0..32).map(|i| (2 * i, 2 * i + 1)).collect();
     let discrete_rev: Vec<(i64, i64)> = discrete.iter().copied().rev().collect();
-    run_case(&cluster, &store, None, &discrete).await?;
-    run_case(&cluster, &store, None, &discrete_rev).await?;
+    run_case(&cluster, &store, &discrete).await?;
+    run_case(&cluster, &store, &discrete_rev).await?;
 
     // Out-of-order pseudo-random mixture (deterministic LCG).
     let mut seed = 0x51a7_2b9d_u64;
@@ -547,8 +540,7 @@ fn range_epoch_matches_point_set_model_on_all_shapes() -> TestResult {
       let width = i64::try_from((seed >> 32) % 6)?;
       shuffled.push((lo, lo + width));
     }
-    run_case(&cluster, &store, None, &shuffled).await?;
-    run_case(&cluster, &scoped_store, Some(ScopeId::new(7)), &shuffled).await?;
+    run_case(&cluster, &store, &shuffled).await?;
     Ok(())
   })
 }
@@ -608,7 +600,7 @@ fn discrete_4096_registration_is_nlogn_bounded_and_rpc_free() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let (mut txn, client) = begin_counted(&cluster, serial_cfg()).await?;
     let key_li: Vec<Pair> = (0..DISCRETE_N)
       .map(|i| {
@@ -622,7 +614,7 @@ fn discrete_4096_registration_is_nlogn_bounded_and_rpc_free() -> TestResult {
     client.reset();
     reset_peak();
     for (lo, hi) in &key_li {
-      txn.track_range_epoch(PHYS_TABLE, None, lo, hi).await?;
+      txn.track_range_epoch(PHYS_TABLE, lo, hi).await?;
     }
     let reg_peak = peak_bytes();
     let reg_rpc = client.counts();
@@ -647,12 +639,12 @@ fn discrete_4096_registration_is_nlogn_bounded_and_rpc_free() -> TestResult {
     let (mut dup_txn, dup_client) = begin_counted(&cluster, serial_cfg()).await?;
     let (first_lo, first_hi) = &key_li[0];
     dup_txn
-      .track_range_epoch(PHYS_TABLE, None, first_lo, first_hi)
+      .track_range_epoch(PHYS_TABLE, first_lo, first_hi)
       .await?;
     reset_peak();
     for _ in 0..DISCRETE_N {
       dup_txn
-        .track_range_epoch(PHYS_TABLE, None, first_lo, first_hi)
+        .track_range_epoch(PHYS_TABLE, first_lo, first_hi)
         .await?;
     }
     let dup_peak = peak_bytes();
@@ -678,17 +670,14 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
 
     // Reader tracks discrete [0,1), [2,3), [4,5).
     // Writer inserts in gap key 1 -> must NOT conflict.
     let mut reader_gap = begin(&cluster, serial_cfg()).await?;
     for i in 0..3_i64 {
       reader_gap
-        .track_range_epoch(
-          PHYS_TABLE,
-          None,
-          &store.row_key(&Handle::Int(2 * i)),
+        .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(2 * i)),
           &store.row_key(&Handle::Int(2 * i + 1)),
         )
         .await?;
@@ -704,10 +693,7 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
     let mut reader_hit = begin(&cluster, serial_cfg()).await?;
     for i in 0..3_i64 {
       reader_hit
-        .track_range_epoch(
-          PHYS_TABLE,
-          None,
-          &store.row_key(&Handle::Int(2 * i)),
+        .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(2 * i)),
           &store.row_key(&Handle::Int(2 * i + 1)),
         )
         .await?;
@@ -725,28 +711,19 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
     // Adjacent ranges [10, 20) and [20, 30) coalesce into [10, 30).
     let mut reader_adj = begin(&cluster, serial_cfg()).await?;
     reader_adj
-      .track_range_epoch(
-        PHYS_TABLE,
-        None,
-        &store.row_key(&Handle::Int(10)),
+      .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(10)),
         &store.row_key(&Handle::Int(20)),
       )
       .await?;
     reader_adj
-      .track_range_epoch(
-        PHYS_TABLE,
-        None,
-        &store.row_key(&Handle::Int(20)),
+      .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(20)),
         &store.row_key(&Handle::Int(30)),
       )
       .await?;
     assert_eq!(reader_adj.range_epoch_li().len(), 1);
     assert_eq!(
       reader_adj.range_epoch_li()[0],
-      ssi_range_bounds(
-        PHYS_TABLE,
-        None,
-        &store.row_key(&Handle::Int(10)),
+      ssi_range_bounds(PHYS_TABLE, &store.row_key(&Handle::Int(10)),
         &store.row_key(&Handle::Int(30)),
       )
     );
@@ -763,10 +740,7 @@ fn discrete_gap_and_merged_interval_commit_semantics_unchanged() -> TestResult {
     // Upper excluded bound 30 does not conflict with [10, 30).
     let mut reader_edge = begin(&cluster, serial_cfg()).await?;
     reader_edge
-      .track_range_epoch(
-        PHYS_TABLE,
-        None,
-        &store.row_key(&Handle::Int(10)),
+      .track_range_epoch(PHYS_TABLE, &store.row_key(&Handle::Int(10)),
         &store.row_key(&Handle::Int(30)),
       )
       .await?;

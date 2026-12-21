@@ -3,7 +3,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum, ScopeId};
+use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum};
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row, ScalarValue};
 use anydb_tuple::{
   CLUSTERED_NON_UNIQUE_INDEX_VALUE, CLUSTERED_VALUE_HEAD, NON_UNIQUE_INDEX_VALUE,
@@ -19,7 +19,6 @@ fn unique_common_spec() -> IndexSpec {
   IndexSpec::new(
     OrgId::new(1),
     1024,
-    Some(ScopeId::new(7)),
     IndexId::new(9),
     vec![ColId::new(2)],
   )
@@ -69,11 +68,7 @@ fn common_handle_unique_null_and_non_null_share_version_1() -> TestResult {
   assert!(spec.decode(&forged_legacy).is_err());
   assert!(spec.value_is_strict_unique(&forged_legacy.value).is_err());
 
-  let int_spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(9),
+  let int_spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(9),
     vec![ColId::new(2)],
   )
   .with_unique(true);
@@ -95,11 +90,7 @@ fn strict_unique_entry_rejects_handle_kind_mismatch() -> TestResult {
   let common_spec = unique_common_spec();
   assert!(common_spec.entry(&row, &Handle::Int(7)).is_err());
 
-  let int_spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(9),
+  let int_spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(9),
     vec![ColId::new(2)],
   )
   .with_unique(true);

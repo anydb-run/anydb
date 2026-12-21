@@ -1,11 +1,11 @@
 //! r9p1 regressions: integer primary-key ranges advance typed logical values
 //! instead of truncating tagged keys through `strinc`.
 
-use anydb_base::{KeyBound, KeyRange, ScopeId, SqlType};
+use anydb_base::{KeyBound, KeyRange, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   ExprTy, PlanIr,
-  opt::{literal_key_bytes, prune_scan, scope_prefix, scope_range},
+  opt::{literal_key_bytes, prune_scan},
 };
 use anydb_tuple::INT_TAG;
 
@@ -51,7 +51,7 @@ fn le_boundary_uses_the_next_encoded_value() {
       "value {value}: upper bound must not truncate"
     );
     let pred = compare(&mut plan, BinaryOp::Le, col, literal);
-    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
     assert!(pruned.full);
     assert_eq!(
       pruned.range_li,
@@ -70,24 +70,11 @@ fn le_max_folds_to_the_full_scope() {
   let col = column(&mut plan, SqlType::Int8);
   let (literal, _) = encoded_i64(&mut plan, i64::MAX);
   let pred = compare(&mut plan, BinaryOp::Le, col, literal);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 
-  let scope = ScopeId::new(9);
-  let prefix = scope_prefix(scope);
-  let mut plan = PlanIr::new();
-  let col = column(&mut plan, SqlType::Int8);
-  let (literal, _) = encoded_i64(&mut plan, i64::MAX);
-  let pred = compare(&mut plan, BinaryOp::Le, col, literal);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, Some(scope)).expect("prune");
-  assert!(pruned.full);
-  assert_eq!(pruned.range_li, vec![scope_range(scope)]);
-  assert!(
-    matches!(&pruned.range_li[0].begin, KeyBound::Included(key) if key == &prefix),
-    "begin={:?}",
-    pruned.range_li[0].begin
-  );
+
 }
 
 #[test]
@@ -96,7 +83,7 @@ fn eq_and_gt_at_max_use_unbounded_and_empty_ranges() {
   let col = column(&mut plan, SqlType::Int8);
   let (literal, key) = encoded_i64(&mut plan, i64::MAX);
   let pred = compare(&mut plan, BinaryOp::Eq, col, literal);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(
     pruned.range_li,
@@ -107,7 +94,7 @@ fn eq_and_gt_at_max_use_unbounded_and_empty_ranges() {
   );
 
   let pred = compare(&mut plan, BinaryOp::Gt, col, literal);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert!(pruned.range_li.iter().all(KeyRange::is_empty));
 }
@@ -120,7 +107,7 @@ fn unsigned_boundary_also_advances_in_the_logical_domain() {
   let next_literal = expr(&mut plan, ExprNode::Uint1(255), SqlType::Uint1);
   let next = literal_key_bytes(&plan.as_ref(), SqlType::Uint1, next_literal).expect("next key");
   let pred = compare(&mut plan, BinaryOp::Le, col, max);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(
     pruned.range_li,
@@ -132,7 +119,7 @@ fn unsigned_boundary_also_advances_in_the_logical_domain() {
 
   let max = expr(&mut plan, ExprNode::Uint1(255), SqlType::Uint1);
   let pred = compare(&mut plan, BinaryOp::Le, col, max);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 }

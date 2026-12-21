@@ -8,7 +8,7 @@
 
 use core::ops::Range;
 
-use anydb_base::{ColId, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, SqlType, TableId};
 use anydb_catalog::ConstraintMeta;
 use anydb_expr::{BinaryOp as PlanBinaryOp, CastContext, ExprId, ExprNode, FuncId, can_cast};
 use anydb_sql_dialect::SqlDialect;
@@ -643,7 +643,6 @@ pub fn push_table_source(plan: &mut PlanIr, table: &TableSnapshot) -> Result<()>
   plan.push_source(SourceRef {
     table_id: table.meta.table_id,
     schema_sig: table.meta.table_version,
-    scope_id: table.meta.scope_id,
   });
   Ok(())
 }
@@ -668,7 +667,7 @@ pub fn push_assignment_col(plan: &mut PlanIr, col_id: ColId, value: ExprId) -> R
 
 /// Records foreign-key validation scans for one data-modification target.
 ///
-/// `resolve` maps each foreign key to its referenced `(table_id, scope_id)`;
+/// `resolve` maps each foreign key to its referenced `table_id`;
 /// returning `None` skips the key, and an error aborts the statement.
 pub fn push_fk_scan_li<F>(
   plan: &mut PlanIr,
@@ -676,11 +675,11 @@ pub fn push_fk_scan_li<F>(
   mut resolve: F,
 ) -> Result<Range<u32>>
 where
-  F: FnMut(&ForeignKey) -> Result<Option<(TableId, Option<ScopeId>)>>,
+  F: FnMut(&ForeignKey) -> Result<Option<TableId>>,
 {
   let start = plan.mark_fk_scan();
   for fk in &table.fk_li {
-    let Some((table_id, scope_id)) = resolve(fk)? else {
+    let Some(table_id) = resolve(fk)? else {
       continue;
     };
     let col_start = plan.mark_col_ref();
@@ -688,11 +687,7 @@ where
       plan.push_col_ref(*col_id)?;
     }
     let col_li = plan.col_range_tail(col_start)?;
-    plan.push_fk_scan(FkScan {
-      table_id,
-      scope_id,
-      col_li,
-    })?;
+    plan.push_fk_scan(FkScan { table_id, col_li })?;
   }
   plan.fk_range_tail(start)
 }

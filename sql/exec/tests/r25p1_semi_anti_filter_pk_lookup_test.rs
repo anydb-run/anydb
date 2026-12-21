@@ -77,7 +77,6 @@ fn detail_meta() -> TableMeta {
     name: "detail".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 4096,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -184,7 +183,6 @@ fn build_filter_scan_join_plan(cfg: &BuildPlanCfg) -> TestResult<(TestPlanIr, Pl
   let scan_id = plan.push_node(PlanNodeIr::Scan(Box::new(ScanNode {
     table_id: TableId::new(4),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..4,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

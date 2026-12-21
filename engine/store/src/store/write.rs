@@ -4,7 +4,7 @@
 //! and all maintained index mutations) before touching the transaction, so a
 //! failure never leaves a half-written row or index entry in the overlay.
 
-use anydb_base::{ColId, OwnedDatum};
+use anydb_base::{ColId, OwnedDatum, RawUsageDelta};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
   Error as IndexError, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row,
@@ -67,10 +67,11 @@ impl TableStore {
       assertion_li.push(assertion);
       mutation_li.push(mutation);
     }
-    let byte = checked_byte_add(len_u64(raw.len())?, index_byte_total)?;
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &row_key);
+    let row_byte = checked_byte_add(len_u64(row_key.len())?, len_u64(raw.len())?)?;
+    let byte = checked_byte_add(row_byte, index_byte_total)?;
+    txn.note_table_write(self.meta.phys_table_id, &row_key);
     for mutation in &mutation_li {
-      txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &mutation.key);
+      txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }
     match row_assertion {
       Some(assertion) => txn.put_with_assertion(&row_key, &raw, assertion)?,
@@ -79,7 +80,12 @@ impl TableStore {
     for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
-    txn.record_usage_delta(byte_add_delta(byte), 1);
+    txn.record_usage(RawUsageDelta {
+      storage_byte_delta: byte_add_delta(byte),
+      write_row_cnt: 1,
+      write_byte: byte,
+      ..RawUsageDelta::default()
+    });
     Ok(())
   }
 
@@ -135,16 +141,29 @@ impl TableStore {
         }
       }
     }
-    let before_byte = checked_byte_add(old_raw_len, index_byte_total)?;
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
+    let row_key_len = len_u64(key.len())?;
+    let before_byte = checked_byte_add(
+      checked_byte_add(row_key_len, old_raw_len)?,
+      index_byte_total,
+    )?;
+    let mut write_byte = row_key_len;
     for mutation in &mutation_li {
-      txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &mutation.key);
+      write_byte = checked_byte_add(write_byte, mutation_byte_size(mutation)?)?;
+    }
+    txn.note_table_write(self.meta.phys_table_id, &key);
+    for mutation in &mutation_li {
+      txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }
     for mutation in &mutation_li {
       apply_mutation(txn, mutation)?;
     }
     txn.delete(&key)?;
-    txn.record_usage_delta(byte_remove_delta(before_byte), 1);
+    txn.record_usage(RawUsageDelta {
+      storage_byte_delta: byte_remove_delta(before_byte),
+      write_row_cnt: 1,
+      write_byte,
+      ..RawUsageDelta::default()
+    });
     Ok(true)
   }
 
@@ -202,9 +221,15 @@ impl TableStore {
     let new_row = self.build_row(value_li);
     let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
     let new_raw_len = len_u64(new_raw.len())?;
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
+    let key_len = len_u64(key.len())?;
+    txn.note_table_write(self.meta.phys_table_id, &key);
     txn.put(&key, &new_raw)?;
-    txn.record_usage_delta(byte_diff(new_raw_len, old_raw_len), 1);
+    txn.record_usage(RawUsageDelta {
+      storage_byte_delta: byte_diff(new_raw_len, old_raw_len),
+      write_row_cnt: 1,
+      write_byte: checked_byte_add(key_len, new_raw_len)?,
+      ..RawUsageDelta::default()
+    });
     Ok(())
   }
 
@@ -289,17 +314,31 @@ impl TableStore {
       }
     }
     let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
-    let before_byte = checked_byte_add(old_raw_len, old_index_byte)?;
-    let after_byte = checked_byte_add(len_u64(new_raw.len())?, new_index_byte)?;
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
+    let key_len = len_u64(key.len())?;
+    let before_byte = checked_byte_add(checked_byte_add(key_len, old_raw_len)?, old_index_byte)?;
+    let after_byte = checked_byte_add(
+      checked_byte_add(key_len, len_u64(new_raw.len())?)?,
+      new_index_byte,
+    )?;
+    let mut write_byte = key_len;
+    write_byte = checked_byte_add(write_byte, len_u64(new_raw.len())?)?;
     for mutation in &mutation_li {
-      txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &mutation.key);
+      write_byte = checked_byte_add(write_byte, mutation_byte_size(mutation)?)?;
+    }
+    txn.note_table_write(self.meta.phys_table_id, &key);
+    for mutation in &mutation_li {
+      txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }
     for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
     txn.put(&key, &new_raw)?;
-    txn.record_usage_delta(byte_diff(after_byte, before_byte), 1);
+    txn.record_usage(RawUsageDelta {
+      storage_byte_delta: byte_diff(after_byte, before_byte),
+      write_row_cnt: 1,
+      write_byte,
+      ..RawUsageDelta::default()
+    });
     Ok(true)
   }
 
@@ -380,7 +419,11 @@ impl TableStore {
       storage_byte = checked_byte_add(storage_byte, byte)?;
       txn.put(&entry.key, &entry.value)?;
     }
-    txn.record_usage_delta(byte_add_delta(storage_byte), 0);
+    txn.record_usage(RawUsageDelta {
+      storage_byte_delta: byte_add_delta(storage_byte),
+      write_byte: storage_byte,
+      ..RawUsageDelta::default()
+    });
     Ok(())
   }
 

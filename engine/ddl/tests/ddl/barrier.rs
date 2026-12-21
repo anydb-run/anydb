@@ -270,7 +270,7 @@ fn column_backfill_arms_and_releases_its_safe_point() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 40, 4_096, None);
+    let meta = table_meta(1, 40, 4_096);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
@@ -308,7 +308,7 @@ fn gin_backfill_arms_and_releases_its_safe_point() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 41, 4_097, None);
+    let meta = table_meta(1, 41, 4_097);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
@@ -354,7 +354,7 @@ fn hnsw_backfill_arms_and_releases_its_safe_point() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 42, 4_098, None);
+    let mut meta = table_meta(1, 42, 4_098);
     let vector = ColumnMeta::new(ColId::new(3), "embedding", SqlType::Vector);
     meta.column_li.push(vector);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -393,7 +393,6 @@ fn hnsw_backfill_arms_and_releases_its_safe_point() -> TestResult {
             call: call(&abort),
             target: HnswBuildTarget {
               phys_table_id: meta.phys_table_id,
-              scope_id: meta.scope_id,
             },
           },
         },

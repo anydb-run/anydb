@@ -1,4 +1,4 @@
-use anydb_base::{ColId, IndexId, OwnedDatum, ScopeId, SqlType, TierPolicy, TimeoutBudget};
+use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TierPolicy, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_exec::{ExecContext, compile_rc_as};
 use anydb_expr::{BinaryOp, ExprNode};
@@ -10,98 +10,7 @@ use anydb_store::TableStore;
 use hio::{MockRuntime, sync::Mutex};
 use std::{cell::RefCell, rc::Rc};
 
-use super::{TestResult, int, text, ty, table_meta, selective_stats, begin, StoreLeaf, OrPlanSpec, build_or_plan, collect_rows};
-
-#[test]
-fn index_merge_mode_a_scoped_table_pk_branch_returns_matching_rows_without_cross_scope_leak()
--> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let mut meta7 = table_meta();
-    meta7.scope_id = Some(ScopeId::new(7));
-    let mut meta8 = meta7.clone();
-    meta8.scope_id = Some(ScopeId::new(8));
-
-    let store7 = TableStore::new(meta7.clone(), ColId::new(1))?;
-    let store8 = TableStore::new(meta8, ColId::new(1))?;
-    let mut seed_txn = begin(&cluster).await?;
-
-    // Seed matching keys in both scopes sharing the same physical table id.
-    for (id, a, b, tag) in [
-      (1_i64, 10_i64, 100_i64, "s7_pk"),
-      (2, 20, 200, "s7_idx"),
-      (3, 30, 300, "s7_skip"),
-    ] {
-      store7.insert(
-        &mut seed_txn,
-        &Handle::Int(id),
-        &[
-          (ColId::new(1), int(id)),
-          (ColId::new(2), int(a)),
-          (ColId::new(3), int(b)),
-          (ColId::new(4), text(tag)),
-        ],
-      )?;
-    }
-    for (id, a, b, tag) in [
-      (1_i64, 10_i64, 200_i64, "s8_leak"),
-      (2, 20, 200, "s8_leak2"),
-    ] {
-      store8.insert(
-        &mut seed_txn,
-        &Handle::Int(id),
-        &[
-          (ColId::new(1), int(id)),
-          (ColId::new(2), int(a)),
-          (ColId::new(3), int(b)),
-          (ColId::new(4), text(tag)),
-        ],
-      )?;
-    }
-    seed_txn.commit().await?;
-
-    let read_txn = Rc::new(Mutex::new(begin(&cluster).await?));
-    // `id = 1 OR b = 200` combines PK branch and secondary index branch inside scope 7.
-    let (mut plan, scan_id) = build_or_plan(
-      &meta7,
-      OrPlanSpec {
-        col_left: 0,
-        op_left: BinaryOp::Eq,
-        val_left: 1,
-        col_right: 2,
-        op_right: BinaryOp::Eq,
-        val_right: 200,
-        extra_tag: None,
-      },
-    )?;
-    let snap = TableSnapshot::from_meta(meta7.clone());
-    let stats = selective_stats(meta7.table_id);
-    assert!(OptimizerPipeline::plan_index_merge(
-      &mut plan, &snap, &stats
-    ));
-    let merge = plan.index_merge_of(scan_id).expect("scoped PK + idx merge");
-    assert_eq!(merge.branch_li[0].index_id, None);
-    assert_eq!(merge.branch_li[1].index_id, Some(IndexId::new(102)));
-
-    let leaf = Rc::new(RefCell::new(StoreLeaf {
-      meta: meta7,
-      txn: read_txn,
-    }));
-    let mut exec = compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(Rc::new(plan), leaf)?;
-    let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let rows = collect_rows(&mut exec, &mut ctx).await?;
-    assert_eq!(
-      rows,
-      vec![
-        vec![int(1), int(10), int(100), text("s7_pk")],
-        vec![int(2), int(20), int(200), text("s7_idx")],
-      ]
-    );
-    Ok(())
-  })
-}
+use super::{TestResult, int, text, ty, table_meta, selective_stats, begin, StoreLeaf, collect_rows};
 
 #[test]
 fn index_merge_executes_typed_date_cast_and_skips_unsafe_cross_family_cast() -> TestResult {
@@ -190,7 +99,6 @@ fn index_merge_executes_typed_date_cast_and_skips_unsafe_cross_family_cast() -> 
     let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: meta.table_id,
       schema_sig: 1,
-      scope_id: meta.scope_id,
       col_li: c_start..c_end,
       key_slot: Some(0),
       sys_col_li: Vec::new(),
@@ -318,7 +226,6 @@ fn index_merge_executes_typed_date_cast_and_skips_unsafe_cross_family_cast() -> 
     let unsafe_scan = unsafe_plan.push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: meta.table_id,
       schema_sig: 1,
-      scope_id: meta.scope_id,
       col_li: u_start..u_end,
       key_slot: Some(0),
       sys_col_li: Vec::new(),

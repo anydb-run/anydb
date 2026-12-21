@@ -197,12 +197,27 @@ impl KvClient for FaultClient {
     self.inner.window(store_id)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -350,7 +365,6 @@ fn table_meta(org_id: OrgId, db_id: DatabaseId, table_id: u64, name: &str) -> Ta
     name: name.into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: FIRST_USER_PHYS_TABLE_ID,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

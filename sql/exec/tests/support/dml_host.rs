@@ -387,17 +387,12 @@ impl DmlHostSpi<MockTiKvClient> for TestDmlHost {
     txn: &mut SqlTxn<MockTiKvClient>,
     store: &TableStore,
   ) -> impl Future<Output = Result<()>> {
-    let target = self.track_predicate_epoch.then(|| {
-      let meta = store.meta();
-      (meta.phys_table_id, meta.scope_id)
-    });
+    let target = self.track_predicate_epoch.then(|| store.meta().phys_table_id);
     async move {
-      if let Some((phys_table_id, scope_id)) = target
+      if let Some(phys_table_id) = target
         && txn.isolation().is_serializable()
       {
-        txn
-          .track_range_epoch(phys_table_id, scope_id, &[], &[])
-          .await?;
+        txn.track_range_epoch(phys_table_id, &[], &[]).await?;
       }
       Ok(())
     }

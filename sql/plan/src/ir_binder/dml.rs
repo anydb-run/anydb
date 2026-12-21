@@ -80,7 +80,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let node = self.plan.push_node(PlanNode::Insert(Box::new(InsertNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: table.meta.scope_id,
       col_li,
       source_plan,
       source_li,
@@ -338,7 +337,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let node = self.plan.push_node(PlanNode::Update(Box::new(UpdateNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: table.meta.scope_id,
       assignment_li,
       from_plan_li: 0..0,
       filter,
@@ -415,7 +413,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let node = self.plan.push_node(PlanNode::Delete(Box::new(DeleteNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: table.meta.scope_id,
       using_plan_li: 0..0,
       filter,
       returning_li,
@@ -512,7 +509,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     let node = self.plan.push_node(PlanNode::Merge(Box::new(MergeNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: table.meta.scope_id,
       source,
       on,
       using_filter: None,
@@ -698,7 +694,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       else {
         return Ok(None);
       };
-      Ok(Some((referenced.meta.table_id, referenced.meta.scope_id)))
+      Ok(Some(referenced.meta.table_id))
     })
   }
 }

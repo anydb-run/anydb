@@ -10,7 +10,7 @@ use core::{cell::Cell, ops::RangeInclusive};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{
-  DatabaseId, EngineKind, OrgId, PhysExtent, RoleId, SchemaId, ScopeId, TableId, TimeoutBudget,
+  DatabaseId, EngineKind, OrgId, PhysExtent, RoleId, SchemaId, TableId, TimeoutBudget,
   biject64,
 };
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID};
@@ -152,15 +152,6 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     Ok(TableId::new(
       self
         .alloc_global_sharded(AutoIdKind::Table, now_ms, budget)
-        .await? as u64,
-    ))
-  }
-
-  /// Allocates one Mode A isolation scope across 64 sharded rows.
-  pub async fn next_scope_id(&self, now_ms: u64, budget: TimeoutBudget) -> Result<ScopeId> {
-    Ok(ScopeId::new(
-      self
-        .alloc_global_sharded(AutoIdKind::Scope, now_ms, budget)
         .await? as u64,
     ))
   }

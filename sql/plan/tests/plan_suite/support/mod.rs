@@ -1,7 +1,7 @@
 //! Test-only helpers shared by the plan integration tests.
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, IndexId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, EngineKind, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId,
   TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
@@ -81,7 +81,6 @@ pub fn build_scan(
   plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..col_cnt,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -127,7 +126,6 @@ pub fn oracle_table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> Ta
     name: LocalHipStr::from(String::from(name)),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(1),
     phys_table_id: 1_024 + table_id as i64,
-    scope_id: Some(ScopeId::new(7)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -147,7 +145,7 @@ pub fn oracle_table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> Ta
   TableSnapshot::from_meta(meta)
 }
 
-/// Builds the Mode A table fixture shared by the binder dialect tests.
+/// Builds the table fixture shared by the binder dialect tests.
 pub fn fixture_table(
   schema_id: SchemaId,
   table_id: TableId,
@@ -160,7 +158,6 @@ pub fn fixture_table(
     schema_id,
     table_id,
     name,
-    scope_id: ScopeId::new(7),
     phys_table_id: 1_024 + table_id.get() as i64,
     col_li,
   })
@@ -183,7 +180,7 @@ pub fn cache_key(text: &str) -> PlanKey {
   )
 }
 
-/// Description of a Mode A table built by [`shared_table`].
+/// Description of a table built by [`shared_table`].
 #[derive(Debug, Clone, Copy)]
 pub struct SharedTableSpec<'a> {
   /// Owning org.
@@ -196,8 +193,6 @@ pub struct SharedTableSpec<'a> {
   pub table_id: TableId,
   /// Table name.
   pub name: &'a str,
-  /// Mode A isolation scope.
-  pub scope_id: ScopeId,
   /// Shared physical template id.
   pub phys_table_id: i64,
   /// Columns in declaration order.
@@ -212,7 +207,6 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> TableSnapshot {
     schema_id,
     table_id,
     name,
-    scope_id,
     phys_table_id,
     col_li,
   } = spec;
@@ -231,7 +225,6 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> TableSnapshot {
     name: LocalHipStr::from(name),
     pg_oid: FIRST_USER_OID + table_id.get() as u32,
     phys_table_id,
-    scope_id: Some(scope_id),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

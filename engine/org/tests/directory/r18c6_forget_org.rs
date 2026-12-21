@@ -8,8 +8,7 @@ use anydb_org::{OrgCache, OrgInvalidation};
 use crate::support::login::login_snapshot;
 
 #[test]
-fn forget_org_drops_only_target_identities_and_handles_missing_org()
--> Result<(), Box<dyn Error>> {
+fn forget_org_drops_only_target_identities_and_handles_missing_org() -> Result<(), Box<dyn Error>> {
   let cache = OrgCache::new(16)?;
   let mut snap1 = login_snapshot();
   snap1.meta.org_id = OrgId::new(1);

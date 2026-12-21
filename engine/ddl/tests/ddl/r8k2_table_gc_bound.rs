@@ -69,8 +69,8 @@ async fn truncate_case(count: i64) -> TestResult {
   let codec = cluster.codec("anydb")?;
   let budget = TimeoutBudget::empty();
   let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-  let old_meta = table_meta(1, 10, 1279, None);
-  let mut adj_meta = table_meta(1, 11, 1280, None);
+  let old_meta = table_meta(1, 10, 1279);
+  let mut adj_meta = table_meta(1, 11, 1280);
   adj_meta.name = "adj".into();
   executor.create_table(&old_meta, budget).await?;
   executor.create_table(&adj_meta, budget).await?;
@@ -160,8 +160,8 @@ async fn drop_recreate_case(count: i64) -> TestResult {
   let codec = cluster.codec("anydb")?;
   let budget = TimeoutBudget::empty();
   let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-  let old_meta = table_meta(1, 10, 1279, None);
-  let mut adj_meta = table_meta(1, 11, 1280, None);
+  let old_meta = table_meta(1, 10, 1279);
+  let mut adj_meta = table_meta(1, 11, 1280);
   adj_meta.name = "adj".into();
   executor.create_table(&old_meta, budget).await?;
   executor.create_table(&adj_meta, budget).await?;
@@ -174,7 +174,7 @@ async fn drop_recreate_case(count: i64) -> TestResult {
 
   let drop = executor.drop_table(&old_meta, budget).await?;
   assert!(drop.gc_task_id.is_some());
-  let new_meta = table_meta(1, 10, 1400, None);
+  let new_meta = table_meta(1, 10, 1400);
   executor.create_table(&new_meta, budget).await?;
   let new_key = fill_rows(&cluster, &new_meta, 2).await?;
   let new_physical = codec.pack_key(&new_key);
@@ -231,7 +231,7 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let meta = table_meta(1, 10, 1279, None);
+    let meta = table_meta(1, 10, 1279);
     let key = fill_rows(&cluster, &meta, 1_025).await?;
     let physical = codec.pack_key(&key);
     let ts = cluster.tso_one();

@@ -14,7 +14,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
     self.plan.push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: table.meta.scope_id,
       col_li,
       key_slot: primary_key_slot(table),
       sys_col_li: system_col_li::<D>(table),
@@ -70,7 +69,6 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           name: view.name.clone(),
           pg_oid: 0,
           phys_table_id: i64::from(view.view_id),
-          scope_id: None,
           temporary: false,
           unlogged: false,
           replica_identity: ReplicaIdentity::Default,

@@ -111,7 +111,7 @@ impl GinStore for AssertProbeStore<'_> {
 fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(6101, IndexId::new(111), None))?;
+    let gin = ShardedGin::new(GinConfig::new(6101, IndexId::new(111)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(7);
     let old_doc = {
@@ -221,7 +221,7 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
 fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(6102, IndexId::new(112), None))?;
+    let gin = ShardedGin::new(GinConfig::new(6102, IndexId::new(112)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(9);
     let handle_key = gin.key().handle_key(&shared);
@@ -279,7 +279,7 @@ fn sequential_update_stays_unchanged() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
     let alloc = allocator(&cluster)?;
-    let gin = ShardedGin::new(GinConfig::new(6103, IndexId::new(113), None))?;
+    let gin = ShardedGin::new(GinConfig::new(6103, IndexId::new(113)))?;
     let shared = handle(11);
     let mut txn = begin(&cluster).await?;
     let first = insert_text(&gin, &mut txn, &alloc, &shared, "alpha").await?;

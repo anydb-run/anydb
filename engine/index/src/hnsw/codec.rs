@@ -331,8 +331,6 @@ pub struct KvHnsw {
   pub phys_table_id: i64,
   /// Index id.
   pub index_id: IndexId,
-  /// Mode A isolation scope.
-  pub scope_id: Option<anydb_base::ScopeId>,
 }
 
 impl KvHnsw {
@@ -343,9 +341,6 @@ impl KvHnsw {
     }
     if i64::try_from(self.index_id.get()).is_err() {
       return Err(Error::IdOverflow);
-    }
-    if self.scope_id == Some(anydb_base::ScopeId(0)) {
-      return Err(Error::InvalidSpec("Mode A scope id must be non-zero"));
     }
     Ok(())
   }
@@ -372,15 +367,11 @@ impl KvHnsw {
     level_of(node, m, max_level)
   }
 
-  /// Builds the shared `t{phys}_i{index}{scope?}` prefix.
+  /// Builds the shared `t{phys}_i{index}` prefix.
   pub fn base_prefix(&self) -> Result<Vec<u8>> {
     self.validate()?;
-    let mut col = Vec::new();
-    if let Some(scope) = self.scope_id {
-      col.extend_from_slice(&anydb_tuple::encode_scope_datum(scope.get()));
-    }
     let index_id = i64::try_from(self.index_id.get()).map_err(|_| Error::IdOverflow)?;
-    Ok(anydb_tuple::encode_index_key(self.phys_table_id, index_id, &col, None).into_vec())
+    Ok(anydb_tuple::encode_index_key(self.phys_table_id, index_id, &[], None).into_vec())
   }
 
   /// Key of the graph metadata row.

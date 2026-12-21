@@ -16,7 +16,6 @@ fn finish(mut plan: PlanIr) -> Result<PlanIr, Error> {
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -88,7 +87,6 @@ fn a_correlated_scalar_subquery_prunes_both_scans_and_remaps_outer_ref() -> Resu
   let inner_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(2),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -131,7 +129,6 @@ fn a_correlated_scalar_subquery_prunes_both_scans_and_remaps_outer_ref() -> Resu
   let outer_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 3..6,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -206,7 +203,6 @@ fn a_correlated_exists_remaps_every_residual_outer_reference() -> Result<(), Err
   let inner_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(2),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -264,7 +260,6 @@ fn a_correlated_exists_remaps_every_residual_outer_reference() -> Result<(), Err
   let outer_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 3..6,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -344,7 +339,6 @@ fn a_materialized_cte_keeps_its_output_layout_while_pruning_inputs() -> Result<(
   let body_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -444,7 +438,6 @@ fn an_in_subquery_left_operand_is_remapped_when_pruning() -> Result<(), Error> {
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

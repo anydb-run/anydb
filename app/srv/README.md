@@ -97,7 +97,6 @@ Build the server with `cargo build -p anydb_srv --all-features --bin anydbd`, th
 
 - `--config <PATH>`: Load a `.nt` configuration file.
 - `--keyspace <NAME>`: API v2 keyspace name, defaults to `anydb`.
-- `--keyspace-id <24-BIT>`: Explicit keyspace identifier.
 - `--auto-create-keyspace <true|false>`: Create the keyspace via PD API v2 when missing, enabled by default; an explicit `false` overrides the default.
 - `--worker-core-cnt <N>`: Number of SQL worker cores; plus 1 Infra core.
 - `--pin-cpu-li <0,2,4>`: Explicit CPU affinity list.
@@ -158,4 +157,3 @@ Each management endpoint connection is handled in an independent task. Read requ
 ## Network and kernel
 
 The listener enables `SO_REUSEPORT` and `TCP_DEFER_ACCEPT`, and sets keep-alive and best-effort `TCP_USER_TIMEOUT` for connections. It relies solely on automatic tuning of the sysctls `tcp_rmem` / `tcp_wmem` / `tcp_moderate_rcvbuf`, does not clamp `SO_RCVBUF`, and avoids disabling automatic receive-window tuning.
-

@@ -221,7 +221,7 @@ impl<B: KvClient> IndexSide<B> {
       {
         let mut txn = ctx.race(txn.lock()).await?;
         ctx
-          .race(txn.track_range_epoch(table.phys_table_id, table.scope_id, &self.start, &self.stop))
+          .race(txn.track_range_epoch(table.phys_table_id, &self.start, &self.stop))
           .await?
           .map_err(Error::from)?;
       }
@@ -373,14 +373,8 @@ impl<B: KvClient> IndexLookUpExec<B> {
       .as_deref()
       .map(|raw| compile_expr(raw, slot_col_li))
       .transpose()?;
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      meta.scope_id,
-      &index,
-      pred,
-      expr,
-    )?
+    let spec =
+      IndexSpec::from_meta(meta.org_id, meta.phys_table_id, &index, pred, expr)?
     .with_handle_kind(store.handle_layout().handle_kind());
     let (start, stop) = key_range_pair(&store.index_range(&index)?);
     let pk_col_li = pk_col_li(meta).map_or_else(|| vec![store.handle_col()], <[ColId]>::to_vec);
@@ -666,7 +660,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
         let lim = u32::try_from(page_size).unwrap_or(u32::MAX);
         ctx
           .race(txn.scan_scoped(
-            (meta.phys_table_id, meta.scope_id),
+            meta.phys_table_id,
             (&index.start, &index.stop),
             lim,
             index.reverse,

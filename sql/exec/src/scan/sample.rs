@@ -164,7 +164,7 @@ impl<B: KvClient> TableSampleExec<B> {
         } = self;
         if let Some(store) = store_li.get(store_idx) {
           let meta = store.meta();
-          let target = (meta.phys_table_id, meta.scope_id);
+          let target = meta.phys_table_id;
           let oid = meta.pg_oid;
           let eff_proj = effective_projection::<D>(
             projection,

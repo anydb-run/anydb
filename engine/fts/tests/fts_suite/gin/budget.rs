@@ -18,7 +18,7 @@ fn not_query_streams_the_complement_without_the_universe() -> Result<(), TestErr
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1032, IndexId::new(32), None))?;
+    let gin = ShardedGin::new(GinConfig::new(1032, IndexId::new(32)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     let mut indexed_li = Vec::new();
@@ -66,7 +66,7 @@ fn empty_intersection_consumes_every_stacked_operand() -> Result<(), TestError> 
   rt.block_on(async {
     let cluster = MockCluster::new();
     let gin = ShardedGin::new(
-      GinConfig::new(1033, IndexId::new(33), None).with_tokenizer(TsConfig::Simple),
+      GinConfig::new(1033, IndexId::new(33)).with_tokenizer(TsConfig::Simple),
     )?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -137,7 +137,7 @@ fn all_doc_set_pages_across_prefix_range_pages() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1041, IndexId::new(41), None))?;
+    let gin = ShardedGin::new(GinConfig::new(1041, IndexId::new(41)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     for index in 0..doc_cnt {
@@ -160,7 +160,7 @@ fn expired_budget_is_rejected_before_a_prefix_scan() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1042, IndexId::new(42), None))?;
+    let gin = ShardedGin::new(GinConfig::new(1042, IndexId::new(42)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     insert_text(&gin, &mut txn, &alloc, &handle(1), "alpha").await?;
@@ -184,7 +184,7 @@ fn expired_budget_is_rejected_before_a_lexeme_scan() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(1043, IndexId::new(43), None))?;
+    let gin = ShardedGin::new(GinConfig::new(1043, IndexId::new(43)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     insert_text(&gin, &mut txn, &alloc, &handle(1), "alpha beta").await?;

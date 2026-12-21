@@ -2,7 +2,7 @@
 
 use core::mem::take;
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use ihash::HashMap;
 
 /// Default entry threshold triggering an early batch handoff.
@@ -10,8 +10,8 @@ pub const LOCAL_USAGE_FLUSH_THRESHOLD: usize = 4_096;
 /// Hard cap on distinct keys retained on one worker core during an outage.
 pub const LOCAL_USAGE_HARD_CAP: usize = 65_536;
 
-/// Aggregation key: organization, database and UTC hour bucket.
-pub type LocalUsageKey = (OrgId, DatabaseId, u64);
+/// Aggregation key: organization, database, session user and UTC hour bucket.
+pub type LocalUsageKey = (OrgId, DatabaseId, UserId, u64);
 
 /// Worker-local raw usage map owned by one core.
 pub type LocalUsageBatch = HashMap<LocalUsageKey, RawUsageDelta>;
@@ -85,20 +85,21 @@ impl LocalUsageMap {
     self.dropped_cnt
   }
 
-  /// Folds one raw delta into `(org, db, hour)`.
+  /// Folds one raw delta into `(org, db, user, hour)`.
   ///
   /// Returns `false` when a new key exceeds the hard cap and was dropped.
   pub fn record(
     &mut self,
     org: OrgId,
     db: DatabaseId,
+    user: UserId,
     hour: u64,
     delta: RawUsageDelta,
   ) -> bool {
     if delta.is_zero() {
       return true;
     }
-    let key = (org, db, hour);
+    let key = (org, db, user, hour);
     if let Some(entry) = self.map.get_mut(&key) {
       entry.add(delta);
       if entry.is_zero() {
@@ -114,9 +115,22 @@ impl LocalUsageMap {
     true
   }
 
-  /// Folds one storage byte delta into `(org, db, hour)`.
-  pub fn record_storage(&mut self, org: OrgId, db: DatabaseId, hour: u64, storage_byte_delta: i64) -> bool {
-    self.record(org, db, hour, RawUsageDelta::new(0, 0, storage_byte_delta))
+  /// Folds one storage byte delta into `(org, db, user, hour)`.
+  pub fn record_storage(
+    &mut self,
+    org: OrgId,
+    db: DatabaseId,
+    user: UserId,
+    hour: u64,
+    storage_byte_delta: i64,
+  ) -> bool {
+    self.record(
+      org,
+      db,
+      user,
+      hour,
+      RawUsageDelta::new(0, 0, storage_byte_delta),
+    )
   }
 
   /// Swaps out the accumulated batch in O(1).

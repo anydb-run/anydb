@@ -14,7 +14,7 @@ mod support;
 use support::{TestResult, begin, table_meta};
 
 fn multi_kind_meta() -> TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
     ColumnMeta::new(ColId::new(2), "v_int", SqlType::Int8),
@@ -77,12 +77,12 @@ fn non_btree_indexes_emit_zero_btree_keys_on_dml() -> TestResult {
     txn.commit().await?;
 
     let mut scan_txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    let btree_range = index_range(meta.phys_table_id, IndexId::new(1), None)?;
+    let btree_range = index_range(meta.phys_table_id, IndexId::new(1))?;
     let (btree_begin, btree_end) = btree_range.to_kv_bounds();
     let btree_li = scan_txn.scan(&btree_begin, &btree_end, 64).await?;
     assert_eq!(btree_li.len(), 2, "B-tree index maintains rows");
 
-    let gin_range = index_range(meta.phys_table_id, IndexId::new(2), None)?;
+    let gin_range = index_range(meta.phys_table_id, IndexId::new(2))?;
     let (gin_begin, gin_end) = gin_range.to_kv_bounds();
     let gin_li = scan_txn.scan(&gin_begin, &gin_end, 64).await?;
     assert!(
@@ -90,7 +90,7 @@ fn non_btree_indexes_emit_zero_btree_keys_on_dml() -> TestResult {
       "GIN prefix must stay free of B-tree entries"
     );
 
-    let hnsw_range = index_range(meta.phys_table_id, IndexId::new(3), None)?;
+    let hnsw_range = index_range(meta.phys_table_id, IndexId::new(3))?;
     let (hnsw_begin, hnsw_end) = hnsw_range.to_kv_bounds();
     let hnsw_li = scan_txn.scan(&hnsw_begin, &hnsw_end, 64).await?;
     assert!(

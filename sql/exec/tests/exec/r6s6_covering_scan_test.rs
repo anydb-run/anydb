@@ -247,7 +247,6 @@ fn table_meta(include_col_li: Vec<ColId>) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -340,7 +339,6 @@ fn local_covering_scan_reads_zero_base_rows_across_sizes_and_duplicates() -> Tes
     let key_cov = build_covering_scan_plan(&CoveringCheck {
       table: &meta,
       index: &idx,
-      scan_scope_id: None,
       projection_li: &key_proj,
       used_slot_li: None,
       sys_col_li: &[],
@@ -369,7 +367,6 @@ fn local_covering_scan_reads_zero_base_rows_across_sizes_and_duplicates() -> Tes
     let cov_plan = build_covering_scan_plan(&CoveringCheck {
       table: &meta,
       index: &idx,
-      scan_scope_id: None,
       projection_li: &cov_proj,
       used_slot_li: None,
       sys_col_li: &[],
@@ -410,7 +407,6 @@ fn local_covering_scan_reads_zero_base_rows_across_sizes_and_duplicates() -> Tes
       build_covering_scan_plan(&CoveringCheck {
         table: &meta,
         index: &idx,
-        scan_scope_id: None,
         projection_li: &full_proj,
         used_slot_li: None,
         sys_col_li: &[],
@@ -452,7 +448,6 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
     let spec = IndexSpec::from_meta(
       meta.org_id,
       meta.phys_table_id,
-      meta.scope_id,
       &idx,
       None,
       None,
@@ -494,7 +489,6 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
     let cov_plan = build_covering_scan_plan(&CoveringCheck {
       table: &meta,
       index: &idx,
-      scan_scope_id: None,
       projection_li: &proj,
       used_slot_li: None,
       sys_col_li: &[],
@@ -607,7 +601,6 @@ fn empty_serializable_covering_scan_tracks_epoch() -> TestResult {
     let cov_plan = build_covering_scan_plan(&CoveringCheck {
       table: &meta,
       index: &idx,
-      scan_scope_id: None,
       projection_li: &proj,
       used_slot_li: None,
       sys_col_li: &[],
@@ -675,7 +668,6 @@ fn covering_scan_rejects_out_of_range_date_and_bool() -> TestResult {
     let cov_plan = build_covering_scan_plan(&CoveringCheck {
       table: &meta,
       index: &idx,
-      scan_scope_id: None,
       projection_li: &proj,
       used_slot_li: None,
       sys_col_li: &[],
@@ -692,7 +684,7 @@ fn covering_scan_rejects_out_of_range_date_and_bool() -> TestResult {
       encode_key(&KeyDatum::Int(bool_wire), &mut col_raw)?;
       let mut tail = Vec::new();
       Handle::Int(id).write_index_tail(&mut tail);
-      let mut key = index_prefix(meta.phys_table_id, idx.index_id, None)?;
+      let mut key = index_prefix(meta.phys_table_id, idx.index_id)?;
       key.extend_from_slice(&col_raw);
       key.extend_from_slice(&tail);
       let mut val = vec![LOCAL_INCLUDE_TAG];

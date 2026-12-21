@@ -55,7 +55,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     // An older serializable snapshot pins every row written after it.
@@ -72,7 +72,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     }
 
     let key_li: Vec<Vec<u8>> = (1..=BATCH_ROWS)
-      .map(|id| ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(id))))
+      .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
       .collect();
     for key in &key_li {
       assert!(
@@ -84,7 +84,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
     // The watermark predates every write, so nothing is historical yet.
     assert_eq!(
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(early_watermark)).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(early_watermark)).await?,
       0
     );
     for key in &key_li {
@@ -98,7 +98,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     let safe_ts = cluster.tso_one();
     let prewrites_before = cluster.prewrite_call_cnt();
     assert_eq!(
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(safe_ts)).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(safe_ts)).await?,
       BATCH_ROWS as usize
     );
     assert!(
@@ -123,7 +123,7 @@ fn r9k14_in_flight_conflicts_survive_epoch_gc() -> TestResult {
       let cluster = MockCluster::new();
       let codec = cluster.codec("anydb")?;
       let client = MockTiKvClient::new(cluster.clone(), codec);
-      let store = TableStore::new(table_meta(None), ColId::new(1))?;
+      let store = TableStore::new(table_meta(), ColId::new(1))?;
       let cfg = serializable_cfg();
 
       let mut setup = begin(&cluster, cfg.clone()).await?;
@@ -141,12 +141,12 @@ fn r9k14_in_flight_conflicts_survive_epoch_gc() -> TestResult {
           .is_empty()
       );
 
-      let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
+      let old_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(5)));
       assert!(raw_get(&client, &old_key).await?.is_some());
       let gc = begin(&cluster, SqlTxnCfg::new()).await?;
       // Reclaim historical epochs while the reader is still in flight.
       assert!(
-        gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?
+        gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?
           >= 2
       );
       assert!(raw_get(&client, &old_key).await?.is_none());
@@ -184,7 +184,7 @@ fn r9k14_keys_newer_than_active_watermark_are_kept_and_still_conflict() -> TestR
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     let mut setup = begin(&cluster, cfg.clone()).await?;
@@ -204,11 +204,11 @@ fn r9k14_keys_newer_than_active_watermark_are_kept_and_still_conflict() -> TestR
     store.insert(&mut writer, &Handle::Int(6), &row(6, "six"))?;
     writer.commit().await?;
 
-    let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
-    let new_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(6)));
+    let old_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(5)));
+    let new_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(6)));
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_eq!(
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?,
       1
     );
     assert!(raw_get(&client, &old_key).await?.is_none());
@@ -235,7 +235,7 @@ fn r10k12_gc_historical_epoch_does_not_abort_serializable_reader() -> TestResult
       let cluster = MockCluster::new();
       let codec = cluster.codec("anydb")?;
       let client = MockTiKvClient::new(cluster.clone(), codec);
-      let store = TableStore::new(table_meta(None), ColId::new(1))?;
+      let store = TableStore::new(table_meta(), ColId::new(1))?;
       let cfg = serializable_cfg();
 
       let mut setup = begin(&cluster, cfg.clone()).await?;
@@ -249,10 +249,10 @@ fn r10k12_gc_historical_epoch_does_not_abort_serializable_reader() -> TestResult
         .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
         .await?;
 
-      let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
+      let old_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(5)));
       let gc = begin(&cluster, SqlTxnCfg::new()).await?;
       assert!(
-        gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?
+        gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?
           >= 1,
         "historical epoch key must be reclaimed"
       );
@@ -280,7 +280,7 @@ fn r10k12_gc_still_detects_concurrent_predicate_write() -> TestResult {
         let cluster = MockCluster::new();
         let codec = cluster.codec("anydb")?;
         let client = MockTiKvClient::new(cluster.clone(), codec);
-        let store = TableStore::new(table_meta(None), ColId::new(1))?;
+        let store = TableStore::new(table_meta(), ColId::new(1))?;
         let cfg = serializable_cfg();
 
         let mut setup = begin(&cluster, cfg.clone()).await?;
@@ -294,10 +294,10 @@ fn r10k12_gc_still_detects_concurrent_predicate_write() -> TestResult {
           .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
           .await?;
 
-        let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
+        let old_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(5)));
         let gc = begin(&cluster, SqlTxnCfg::new()).await?;
         assert!(
-          gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?
+          gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(reader.start_ts())).await?
             >= 1
         );
         assert!(raw_get(&client, &old_key).await?.is_none());

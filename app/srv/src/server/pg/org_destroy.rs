@@ -12,7 +12,10 @@ use std::rc::Rc;
 use anydb::EngineCtx;
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_kv::KvClient;
-use anydb_org::{OrgDestroyError, OrgDestroySpi, TiKvOrgStore, register_org_destroy_handler};
+use anydb_org::{
+  DbCleanupBatch, DbRetireError, DbRetireSpi, DbRetireTarget, OrgDestroyError, OrgDestroySpi,
+  TiKvOrgStore, register_db_retire_handler, register_org_destroy_handler,
+};
 
 use crate::error::{Error, Result};
 
@@ -81,6 +84,42 @@ impl<B: KvClient> OrgDestroySpi for PgOrgDestroy<B> {
   }
 }
 
+/// PostgreSQL retirement hook bound to one worker core.
+struct PgDbRetire<B: KvClient> {
+  /// Worker engine used to drain sessions and drop one retired database.
+  engine: Rc<EngineCtx<B>>,
+}
+
+impl<B: KvClient> DbRetireSpi for PgDbRetire<B> {
+  type Error = DbRetireError;
+
+  async fn prepare_db_retire(
+    &self,
+    target: DbRetireTarget,
+    budget: TimeoutBudget,
+  ) -> CoreResult<(), Self::Error> {
+    self
+      .engine
+      .prepare_database_retire(target.org_id, target.db_id, budget)
+      .await
+      .map_err(|err| DbRetireError::new(format!("{} ({})", err.message, err.sqlstate)))
+  }
+
+  async fn cleanup_db_batch(
+    &self,
+    target: DbRetireTarget,
+    cursor: &[u8],
+    budget: TimeoutBudget,
+  ) -> CoreResult<DbCleanupBatch, Self::Error> {
+    let (cursor, done) = self
+      .engine
+      .cleanup_database_retire_batch(target.org_id, target.db_id, cursor, budget)
+      .await
+      .map_err(|err| DbRetireError::new(format!("{} ({})", err.message, err.sqlstate)))?;
+    Ok(DbCleanupBatch { cursor, done })
+  }
+}
+
 /// Registers the PostgreSQL org-destroy hook and returns its control store.
 ///
 /// The caller spawns the shared resume task once every module listener of the
@@ -96,6 +135,12 @@ where
     Rc::new(PgOrgDestroy {
       engine: Rc::clone(engine),
       store: store.clone(),
+    }),
+  );
+  register_db_retire_handler(
+    EngineKind::Pg,
+    Rc::new(PgDbRetire {
+      engine: Rc::clone(engine),
     }),
   );
   Ok(store)

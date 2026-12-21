@@ -617,7 +617,6 @@ fn compiler_chooses_pk_prefix_lookup_join() -> TestResult {
     let inner = plan.push_node(PlanNodeIr::Scan(Box::new(ScanNode {
       table_id: TableId::new(4),
       schema_sig: 0,
-      scope_id: None,
       col_li: 0..3,
       key_slot: Some(0),
       sys_col_li: Vec::new(),

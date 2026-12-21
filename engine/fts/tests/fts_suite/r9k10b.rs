@@ -18,7 +18,7 @@ use crate::support::{
 
 fn test_gin(phys: i64, index: u64) -> Result<ShardedGin, TestError> {
   Ok(ShardedGin::new(
-    GinConfig::new(phys, IndexId::new(index), None),
+    GinConfig::new(phys, IndexId::new(index)),
   )?)
 }
 

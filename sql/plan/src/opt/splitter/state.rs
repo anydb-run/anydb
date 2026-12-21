@@ -1,6 +1,6 @@
 //! Coprocessor / root task model (`attach2Task`) for post-order pushdown splitting.
 
-use anydb_base::{ScopeId, SqlType, TierPolicy};
+use anydb_base::{SqlType, TierPolicy};
 use anydb_expr::ExprId;
 
 use crate::ir::{AggregateNode, IndexScanNode, PlanId, ScanNode, SortKey, WindowNode};
@@ -157,7 +157,6 @@ pub(crate) struct CopTask {
   pub(crate) scan_id: PlanId,
   pub(crate) key_slot: Option<u32>,
   pub(crate) scan_col_cnt: u32,
-  pub(crate) scope_id: Option<ScopeId>,
   pub(crate) tier_policy: Option<TierPolicy>,
   /// Conjunctive filters below the shape-changing boundary.
   pub(crate) filter_li: Vec<ExprId>,
@@ -199,7 +198,6 @@ pub(crate) struct RootTask {
   pub(crate) scan: ScanPick,
   pub(crate) scan_id: Option<PlanId>,
   pub(crate) scan_col_cnt: u32,
-  pub(crate) scope_id: Option<ScopeId>,
   pub(crate) tier_policy: Option<TierPolicy>,
   pub(crate) has_join: bool,
   pub(crate) unsupported: bool,
@@ -219,13 +217,6 @@ pub(crate) enum Task {
 }
 
 impl Task {
-  pub(crate) fn scope_id(&self) -> Option<ScopeId> {
-    match self {
-      Self::Cop(cop) => cop.scope_id,
-      Self::Root(root) => root.scope_id,
-    }
-  }
-
   pub(crate) fn tier_policy(&self) -> Option<TierPolicy> {
     match self {
       Self::Cop(cop) => cop.tier_policy,

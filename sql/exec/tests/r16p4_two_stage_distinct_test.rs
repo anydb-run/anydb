@@ -68,7 +68,6 @@ fn push_scan(plan: &mut PlanIr, col_cnt: u32) -> Result<PlanId, Box<dyn error::E
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: None,
     sys_col_li: Vec::new(),
@@ -125,7 +124,6 @@ fn hits_table() -> TableMeta {
     name: "hits".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

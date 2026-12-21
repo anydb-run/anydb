@@ -39,7 +39,6 @@ fn table_meta() -> TableMeta {
     name: "items".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 4096,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -268,7 +267,6 @@ fn build_or_plan(meta: &TableMeta, spec: OrPlanSpec) -> TestResult<(PlanIr, Plan
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: meta.table_id,
     schema_sig: 1,
-    scope_id: meta.scope_id,
     col_li: c_start..c_end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

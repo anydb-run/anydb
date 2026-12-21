@@ -62,10 +62,7 @@ fn repl_key_parsers_reject_malformed_rows() {
   assert_eq!(parse_repl_slot_key(&truncated), None);
 
   let overlong = "a".repeat(REPL_NAME_MAX_LEN + 1);
-  assert_eq!(
-    parse_repl_slot_key(&repl_slot_key(1, 2, &overlong)),
-    None
-  );
+  assert_eq!(parse_repl_slot_key(&repl_slot_key(1, 2, &overlong)), None);
   assert_eq!(
     parse_repl_snapshot_key(&repl_snapshot_key(1, 2, &overlong)),
     None

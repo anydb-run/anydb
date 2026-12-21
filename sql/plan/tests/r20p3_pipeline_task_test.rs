@@ -36,7 +36,6 @@ fn add_scan(plan: &mut PlanIr, table_id: u64, col_cnt: u32) -> Result<PlanId, an
     col_li: start..end,
     filter: None,
     key_slot: Some(0),
-    scope_id: None,
     sys_col_li: Vec::new(),
     order_li: Vec::new(),
     tier_policy: TierPolicy::HOT_ONLY,

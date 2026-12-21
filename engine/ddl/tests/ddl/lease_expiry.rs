@@ -420,7 +420,7 @@ fn fenced_backfill_stops_on_takeover_without_rolling_back_the_index() -> TestRes
     let pd = RecordingPd::new(&cluster);
     let budget = TimeoutBudget::empty();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 4, 1024, None);
+    let meta = table_meta(1, 4, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;

@@ -3,25 +3,25 @@
 use std::time::Instant;
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{OwnedDatum, ScopeId, TimeoutBudget, next_key, tso_physical_ms};
+use anydb_base::{OwnedDatum, TimeoutBudget, next_key, tso_physical_ms};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, CatalogNameKind, ColumnMeta, FIRST_USER_OID, SchemaDiffKind, TableExtList,
   TableMeta, autoid_key, db_key, gc_task_open_key, meta_name_key, obj_key, oid_key, schema_key,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::{ssi_scope_range, ssi_table_range};
+use anydb_store::ssi_table_range;
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 use log::warn;
 
 use super::{
-  DdlExecutor, ResetTableByte, SchemaEpoch, detached_abort, index_id_li, is_retryable_write,
-  table_pair_li, validate_column_li, validate_same_identity, validate_table,
+  DdlExecutor, ResetTableByte, SchemaEpoch, detached_abort, is_retryable_write, table_pair_li,
+  validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
   error::{Error, Result},
-  gc::{GcTask, physical_range_li, scope_range_li},
+  gc::{GcTask, physical_range_li},
   job::{TableLease, commit_mutation_li_at},
 };
 
@@ -112,8 +112,6 @@ impl<B: KvClient> DdlExecutor<B> {
       table_version: meta.table_version,
       old_phys_table_id: meta.phys_table_id,
       new_phys_table_id: Some(meta.phys_table_id),
-      old_scope_id: meta.scope_id.map(ScopeId::get),
-      new_scope_id: meta.scope_id.map(ScopeId::get),
       gc_task_id: None,
       reset_byte_li: Vec::new(),
     })
@@ -168,7 +166,7 @@ impl<B: KvClient> DdlExecutor<B> {
     validate_table(meta)?;
     validate_column_li(meta)?;
     // Allocate the replacement identity exactly once. Allocating inside the CAS
-    // retry would leak one physical table or scope id per conflict.
+    // retry would leak one physical table id per conflict.
     let probe_ts = self.backend.tso().await?;
     let (probe, _) = self.read_current(meta, probe_ts, budget).await?;
     validate_same_identity(&probe, meta)?;
@@ -178,18 +176,11 @@ impl<B: KvClient> DdlExecutor<B> {
       ));
     }
     let now_ms = tso_physical_ms(probe_ts);
-    let candidate_scope = match probe.scope_id {
-      Some(_) => Some(self.alloc.next_scope_id(now_ms, budget).await?),
-      None => None,
-    };
-    let candidate_phys = match probe.scope_id {
-      Some(_) => None,
-      None => Some(
-        self
-          .alloc_database_phys_table_id(meta.org_id, meta.db_id, now_ms, budget)
-          .await?,
-      ),
-    };
+    let candidate_phys = Some(
+      self
+        .alloc_database_phys_table_id(meta.org_id, meta.db_id, now_ms, budget)
+        .await?,
+    );
     let task_id = self.next_task_id(probe_ts, budget).await?;
     let (outcome, fence) = self
       .retry_schema_cas(budget, |start_ts| async move {
@@ -200,43 +191,19 @@ impl<B: KvClient> DdlExecutor<B> {
             "concurrent ddl changed the table descriptor",
           ));
         }
-        let index_id_li = index_id_li(&current)?;
         let mut next = current.clone();
         next.table_version = next.table_version.saturating_add(1);
-        let (old_phys, new_phys, old_scope, new_scope, range_li) = match current.scope_id {
-          Some(scope) => {
-            let next_scope = candidate_scope.ok_or(Error::InvalidTable(
-              "truncate identity changed concurrently",
-            ))?;
-            next.scope_id = Some(next_scope);
-            (
-              current.phys_table_id,
-              current.phys_table_id,
-              Some(scope.get()),
-              Some(next_scope.get()),
-              scope_range_li(current.phys_table_id, scope.get(), &index_id_li),
-            )
-          }
-          None => {
-            let next_phys = candidate_phys.ok_or(Error::InvalidTable(
-              "truncate identity changed concurrently",
-            ))?;
-            next.phys_table_id = next_phys;
-            (
-              current.phys_table_id,
-              next_phys,
-              None,
-              None,
-              physical_range_li(current.phys_table_id),
-            )
-          }
-        };
+        let new_phys = candidate_phys.ok_or(Error::InvalidTable(
+          "truncate identity changed concurrently",
+        ))?;
+        next.phys_table_id = new_phys;
+        let old_phys = current.phys_table_id;
+        let range_li = physical_range_li(old_phys);
         let mut task = GcTask::new(
           task_id,
           current.org_id.get(),
           start_ts,
           old_phys,
-          old_scope,
           range_li,
         );
         task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
@@ -272,8 +239,6 @@ impl<B: KvClient> DdlExecutor<B> {
           table_version: next.table_version,
           old_phys_table_id: old_phys,
           new_phys_table_id: Some(new_phys),
-          old_scope_id: old_scope,
-          new_scope_id: new_scope,
           gc_task_id: Some(task_id),
           reset_byte_li: vec![ResetTableByte::for_table(&current)],
         };
@@ -285,11 +250,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // SSI epochs of the retired identity are purged in bounded batches; the
     // GC task already owns the same range, so partial cleanup stays reclaimable.
     if let Err(err) = self
-      .purge_ssi_range(
-        outcome.old_phys_table_id,
-        outcome.old_scope_id.map(ScopeId::new),
-        budget,
-      )
+      .purge_ssi_range(outcome.old_phys_table_id, budget)
       .await
     {
       warn!(
@@ -340,11 +301,7 @@ impl<B: KvClient> DdlExecutor<B> {
             "concurrent ddl changed the table descriptor",
           ));
         }
-        let index_id_li = index_id_li(&current)?;
-        let range_li = match current.scope_id {
-          Some(scope) => scope_range_li(current.phys_table_id, scope.get(), &index_id_li),
-          None => physical_range_li(current.phys_table_id),
-        };
+        let range_li = physical_range_li(current.phys_table_id);
         let task_id = if queue_gc {
           Some(self.next_task_id(start_ts, budget).await?)
         } else {
@@ -356,7 +313,6 @@ impl<B: KvClient> DdlExecutor<B> {
             current.org_id.get(),
             start_ts,
             current.phys_table_id,
-            current.scope_id.map(ScopeId::get),
             range_li,
           );
           task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
@@ -404,8 +360,6 @@ impl<B: KvClient> DdlExecutor<B> {
           table_version: current.table_version,
           old_phys_table_id: current.phys_table_id,
           new_phys_table_id: None,
-          old_scope_id: current.scope_id.map(ScopeId::get),
-          new_scope_id: None,
           gc_task_id: task_id,
           reset_byte_li: vec![ResetTableByte::for_table(&current)],
         };
@@ -417,9 +371,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // SSI epochs are purged in bounded batches after the descriptor drop has
     // committed. The GC task covers the same physical range, so a partial
     // purge only leaves reclaimable metadata instead of failing the drop.
-    if let Err(err) = self
-      .purge_ssi_range(meta.phys_table_id, meta.scope_id, budget)
-      .await
+    if let Err(err) = self.purge_ssi_range(meta.phys_table_id, budget).await
     {
       warn!(
         "SSI epochs of dropped table {} stayed for GC: {err}",
@@ -489,8 +441,6 @@ impl<B: KvClient> DdlExecutor<B> {
           table_version: next.table_version,
           old_phys_table_id: next.phys_table_id,
           new_phys_table_id: Some(next.phys_table_id),
-          old_scope_id: next.scope_id.map(ScopeId::get),
-          new_scope_id: next.scope_id.map(ScopeId::get),
           gc_task_id: None,
           reset_byte_li: Vec::new(),
         };
@@ -502,19 +452,11 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(outcome)
   }
 
-  /// Removes every SSI range-epoch key below one table or scope range in
-  /// bounded batches so one transaction never exceeds the batch byte budget.
-  async fn purge_ssi_range(
-    &self,
-    phys_table_id: i64,
-    scope_id: Option<ScopeId>,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
+  /// Removes every SSI range-epoch key of one table in bounded batches so one
+  /// transaction never exceeds the batch byte budget.
+  async fn purge_ssi_range(&self, phys_table_id: i64, budget: TimeoutBudget) -> Result<()> {
     const SSI_DELETE_PAGE: u32 = 1_024;
-    let (begin, end) = match scope_id {
-      Some(scope) => ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds(),
-      None => ssi_table_range(phys_table_id).to_kv_bounds(),
-    };
+    let (begin, end) = ssi_table_range(phys_table_id).to_kv_bounds();
     let mut cursor = begin;
     loop {
       let start_ts = self.backend.tso().await?;
@@ -721,9 +663,7 @@ impl<B: KvClient> DdlExecutor<B> {
             )
             .await?
             .ok_or(Error::TableNotFound(snapshot.table_id.get()))?;
-          if current.phys_table_id != snapshot.phys_table_id
-            || current.scope_id != snapshot.scope_id
-          {
+          if current.phys_table_id != snapshot.phys_table_id {
             return Err(Error::InvalidTable(
               "concurrent ddl changed the physical table identity",
             ));

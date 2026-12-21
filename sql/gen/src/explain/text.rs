@@ -241,9 +241,8 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
   for range in &dag.range_li {
     let _ = writeln!(
       out,
-      "  KeyRange table_id={} scope_id={} [{}, {})",
+      "  KeyRange table_id={} [{}, {})",
       IntText(range.table_id),
-      IntText(range.scope_id),
       range.start_key,
       range.end_key
     );

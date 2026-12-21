@@ -19,7 +19,6 @@ fn single_col_table(sql_type: SqlType) -> TableMeta {
     name: "t".into(),
     pg_oid: 20_000,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -47,8 +46,6 @@ fn decode_row_rejects_unmapped_sql_types_explicitly() -> TestResult {
   )?;
   for sql_type in [
     SqlType::Point,
-    SqlType::MacAddr,
-    SqlType::Xml,
     SqlType::PgSnapshot,
   ] {
     let meta = single_col_table(sql_type);

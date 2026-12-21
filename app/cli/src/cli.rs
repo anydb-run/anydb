@@ -1,6 +1,12 @@
 //! Command-line grammar and global configuration resolution.
 
-use std::{env, fs, path::Path};
+use std::{
+  env,
+  ffi::OsString,
+  fs,
+  io::{self, Write as _},
+  path::Path,
+};
 
 use clap_args::{
   ArgAction,
@@ -25,7 +31,81 @@ pub const PASSWORD_ENV: &str = "PGPASSWORD";
 
 /// Parses the process arguments, returning `None` after help or version.
 pub fn parse_arg() -> Option<ArgMatches> {
-  clap_args::parse(PROJECT, VERSION, configure_cmd)
+  let arg_li = rewrite_usage_user_args(env::args_os());
+  let cmd = configure_cmd(
+    Command::new(PROJECT)
+      .disable_version_flag(true)
+      .disable_help_flag(true)
+      .arg(Arg::new("version").short('v').long("version").action(ArgAction::SetTrue))
+      .arg(Arg::new("vv").long("vv").action(ArgAction::SetTrue))
+      .arg(Arg::new("help").short('h').long("help").action(ArgAction::SetTrue)),
+  );
+  if let Ok(matches) = cmd
+    .clone()
+    .ignore_errors(true)
+    .try_get_matches_from(arg_li.clone())
+  {
+    if matches.get_flag("help") {
+      let _ = cmd.clone().print_help();
+      return None;
+    }
+    if matches.get_flag("version") {
+      write_version_line(&format!("{}.{}.{}", VERSION[0], VERSION[1], VERSION[2]));
+      return None;
+    }
+    if matches.get_flag("vv") {
+      write_version_line(&format!(
+        "ver:{}.{}.{}",
+        VERSION[0], VERSION[1], VERSION[2]
+      ));
+      return None;
+    }
+  }
+  let matches = cmd.get_matches_from(arg_li);
+  Some(matches)
+}
+
+fn write_version_line(line: &str) {
+  let mut out = io::stdout();
+  let _ = out.write_all(line.as_bytes());
+  let _ = out.write_all(b"\n");
+  let _ = out.flush();
+}
+
+/// Rewrites `--user <id>` after `usage`/`billing` into the local filter flag.
+fn rewrite_usage_user_args(
+  arg_li: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
+  let mut out = Vec::new();
+  let mut in_usage = false;
+  let mut iter = arg_li.into_iter().peekable();
+  while let Some(arg) = iter.next() {
+    let text = arg.to_string_lossy();
+    if matches!(text.as_ref(), "usage" | "billing") {
+      in_usage = true;
+      out.push(arg);
+      continue;
+    }
+    if in_usage && text == "--user" {
+      let numeric = iter
+        .peek()
+        .and_then(|next| next.to_str())
+        .is_some_and(|next| next.parse::<u64>().is_ok());
+      if numeric {
+        out.push(OsString::from("--user-id"));
+        continue;
+      }
+    }
+    if in_usage
+      && let Some(value) = text.strip_prefix("--user=")
+      && value.parse::<u64>().is_ok()
+    {
+      out.push(OsString::from(format!("--user-id={value}")));
+      continue;
+    }
+    out.push(arg);
+  }
+  out
 }
 
 /// Builds the complete command tree.
@@ -391,6 +471,12 @@ fn usage_cmd() -> Command {
         .about("Show database usage")
         .arg(org_id_arg()),
     )
+    .subcommand(
+      Command::new("user")
+        .about("Show per-user usage")
+        .arg(org_id_arg())
+        .arg(usage_user_arg()),
+    )
 }
 
 fn billing_cmd() -> Command {
@@ -402,6 +488,13 @@ fn billing_cmd() -> Command {
         .about("Show the current billing period")
         .arg(limit_arg())
         .arg(org_id_arg()),
+    )
+    .subcommand(
+      Command::new("user")
+        .about("Show per-user usage")
+        .arg(limit_arg())
+        .arg(org_id_arg())
+        .arg(usage_user_arg()),
     )
     .subcommand(
       Command::new("hourly")
@@ -590,4 +683,11 @@ fn org_id_arg() -> Arg {
     .long("org-id")
     .value_name("ID")
     .help("Filter by org identifier")
+}
+
+fn usage_user_arg() -> Arg {
+  Arg::new("user-id")
+    .long("user-id")
+    .value_name("ID")
+    .help("Filter by user identifier")
 }

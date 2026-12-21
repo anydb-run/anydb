@@ -1,6 +1,6 @@
 //! Statement compile request and prepared-plan cache key.
 
-use anydb_base::{RoleId, ScopeId};
+use anydb_base::RoleId;
 
 use super::{Cmd, RlsPolicy, RlsSecurity};
 
@@ -18,8 +18,6 @@ pub struct RlsRequest<'a> {
   pub force_rls: bool,
   /// Whether RLS is enabled on the table.
   pub rls_enabled: bool,
-  /// Mode A scope that always applies.
-  pub mode_a_scope: Option<ScopeId>,
   /// Statement shape.
   pub cmd: Cmd,
   /// View security context.
@@ -49,7 +47,6 @@ impl<'a> RlsRequest<'a> {
       is_owner: false,
       force_rls: false,
       rls_enabled: true,
-      mode_a_scope: None,
       cmd,
       security: RlsSecurity::Invoker,
       policy_version: 0,
@@ -86,13 +83,6 @@ impl<'a> RlsRequest<'a> {
   #[inline]
   pub const fn with_rls_enabled(mut self, rls_enabled: bool) -> Self {
     self.rls_enabled = rls_enabled;
-    self
-  }
-
-  /// Attaches a Mode A scope.
-  #[inline]
-  pub const fn with_scope(mut self, mode_a_scope: Option<ScopeId>) -> Self {
-    self.mode_a_scope = mode_a_scope;
     self
   }
 
@@ -160,8 +150,6 @@ pub struct PlanCacheKey {
   pub bypass_rls: bool,
   /// Catalog policy version.
   pub policy_version: u64,
-  /// Mode A scope baked into the compiled predicates.
-  pub mode_a_scope: Option<ScopeId>,
   /// Logical table of the plan.
   pub table_id: u64,
   /// Statement shape.

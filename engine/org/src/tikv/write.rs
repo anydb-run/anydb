@@ -228,7 +228,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       task.dbs_cleared = true;
       let mutation_li =
         vec![MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::Exist)];
-      match self.mutate(ts, mutation_li, &key, budget).await {
+      match self.mutate_meta(ts, mutation_li, &key, budget).await {
         Ok(_) => return Ok(()),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -304,7 +304,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
           };
           let mutation_li =
             vec![MutationEntry::put(&main_key, &row.encode()?).with_assertion(Assertion::Exist)];
-          match self.mutate(ts, mutation_li, &main_key, budget).await {
+          match self.mutate_meta(ts, mutation_li, &main_key, budget).await {
             Ok(_) => return Ok(()),
             Err(err) => retry_cas(&mut attempt, err, budget).await?,
           }
@@ -341,7 +341,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::put(&main_key, &row.encode()?).with_assertion(Assertion::Exist),
         MutationEntry::put(&task_key, &task.encode()?).with_assertion(Assertion::NotExist),
       ];
-      match self.mutate(ts, mutation_li, &main_key, budget).await {
+      match self.mutate_meta(ts, mutation_li, &main_key, budget).await {
         Ok(_) => return Ok(()),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -392,7 +392,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       };
       let mutation_li =
         vec![MutationEntry::put(&main_key, &row.encode()?).with_assertion(Assertion::Exist)];
-      self.mutate(ts, mutation_li, &main_key, budget).await?;
+      self.mutate_meta(ts, mutation_li, &main_key, budget).await?;
     }
     let engine_li = self.destroy_manifest_engines(org_id, budget).await?;
     let mut step_li = Vec::with_capacity(engine_li.len());
@@ -559,7 +559,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     let task_key = org_destroy_key(org_id);
     mutation_li
       .push(MutationEntry::put(&task_key, &next_task.encode()?).with_assertion(Assertion::Exist));
-    self.mutate(ts, mutation_li, &primary, budget).await?;
+    self.mutate_meta(ts, mutation_li, &primary, budget).await?;
     self
       .finish_org_destroy_task(org_id, next_task, budget)
       .await
@@ -645,7 +645,10 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
         for (key, raw) in &pair_li {
           push_destroy_stage_mutation(stage, org_id, key, raw, &mut mutation_li)?;
         }
-        match self.mutate(ts, mutation_li, &progress_key, budget).await {
+        match self
+          .mutate_meta(ts, mutation_li, &progress_key, budget)
+          .await
+        {
           Ok(_) => {
             attempt = 1;
             continue 'round;
@@ -789,7 +792,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     let progress_key = org_destroy_progress_key(org_id);
     let start_ts = self.backend.tso().await?;
     self
-      .mutate(
+      .mutate_meta(
         start_ts,
         vec![
           MutationEntry::delete(&key),
@@ -825,7 +828,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
         row,
       ];
-      match self.mutate(start_ts, mutation_li, &key, budget).await {
+      match self.mutate_meta(start_ts, mutation_li, &key, budget).await {
         Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }

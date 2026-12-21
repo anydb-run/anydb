@@ -29,7 +29,6 @@ fn table_meta(name: &str) -> TableMeta {
     name: name.into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: FIRST_USER_PHYS_TABLE_ID,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -14,14 +14,14 @@ mod support;
 
 use support::{TestResult, begin, row_a, table_meta};
 
-fn table_with_phys_id(phys_table_id: i64, scope_id: Option<u64>) -> TableMeta {
-  let mut meta = table_meta(scope_id);
+fn table_with_phys_id(phys_table_id: i64) -> TableMeta {
+  let mut meta = table_meta();
   meta.phys_table_id = phys_table_id;
   meta
 }
 
 fn indexed_meta() -> TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li[1] = ColumnMeta::new(ColId::new(2), "v", SqlType::Text);
   meta.index_li.push(IndexMeta::new(
     IndexId::new(7),
@@ -60,8 +60,8 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store_a = TableStore::new(table_with_phys_id(1024, None), ColId::new(1))?;
-    let store_b = TableStore::new(table_with_phys_id(1025, None), ColId::new(1))?;
+    let store_a = TableStore::new(table_with_phys_id(1024), ColId::new(1))?;
+    let store_b = TableStore::new(table_with_phys_id(1025), ColId::new(1))?;
     let h1 = Handle::Int(1);
     let h2 = Handle::Int(2);
     let proj = [ColId::new(1), ColId::new(2)];
@@ -170,20 +170,12 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     );
     r.rollback().await?;
 
-    // Same table_id and handle across different Mode A scopes.
-    let s1 = TableStore::new(table_with_phys_id(2048, Some(1)), ColId::new(1))?;
-    let s2 = TableStore::new(table_with_phys_id(2048, Some(2)), ColId::new(1))?;
+    // Same table_id and handle across different API v2 keyspaces.
+    let s1 = TableStore::new(table_with_phys_id(2048), ColId::new(1))?;
     let k_s1 = s1.row_key(&h1);
-    let k_s2 = s2.row_key(&h1);
     let ks0 = codec.id();
     let v_s1 = encode_row_xmin(&text_row(1, "s1"), 11, RowKeyAad::new(ks0, &k_s1))?;
     assert!(RowV2::parse(&v_s1, RowKeyAad::new(ks0, &k_s1)).is_ok());
-    assert_checksum_err(
-      s2.decode(&v_s1, &proj, RowKeyAad::new(ks0, &k_s2)),
-      "cross-scope decode",
-    );
-
-    // Same table_id, scope_id, and handle across different API v2 keyspaces.
     let ks1 = anydb_base::KeyspaceId::new(ks0.get() + 1)?;
     assert_checksum_err(
       s1.decode(&v_s1, &proj, RowKeyAad::new(ks1, &k_s1)),
@@ -221,7 +213,7 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
 fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cases = [("unindexed", table_meta(None)), ("indexed", indexed_meta())];
+    let cases = [("unindexed", table_meta()), ("indexed", indexed_meta())];
     for (label, meta) in cases {
       let cluster = MockCluster::new();
       let store = TableStore::new(meta, ColId::new(1))?;

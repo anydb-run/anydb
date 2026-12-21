@@ -101,13 +101,12 @@ impl<B: KvClient> PointGetExec<B> {
       let mut txn = ctx.race(self.txn.lock()).await?;
       let meta = self.store.meta();
       let phys_table_id = meta.phys_table_id;
-      let scope_id = meta.scope_id;
       // The pessimistic lock on every probed row already excludes a phantom of
       // that primary key, and `batch_get_for_update` records the keys it did
       // acquire in the serializable read set. Declaring the point shape keeps
       // the predicate epoch out of the locking path entirely.
       ctx
-        .race(txn.track_read(self.shape, phys_table_id, scope_id))
+        .race(txn.track_read(self.shape, phys_table_id))
         .await?
         .map_err(Error::from)?;
       let decode_spec = LockedDecodeSpec {
@@ -145,7 +144,6 @@ impl<B: KvClient> PointGetExec<B> {
     let meta = self.store.meta();
     let oid = meta.pg_oid;
     let phys_table_id = meta.phys_table_id;
-    let scope_id = meta.scope_id;
     let value_li = {
       let mut txn = ctx.race(self.txn.lock()).await?;
       // A pure primary-key equality probe only depends on the row keys
@@ -154,7 +152,7 @@ impl<B: KvClient> PointGetExec<B> {
       // one coordination read per bucket and one prewrite lock per bucket for
       // no extra protection.
       ctx
-        .race(txn.track_read(self.shape, phys_table_id, scope_id))
+        .race(txn.track_read(self.shape, phys_table_id))
         .await?
         .map_err(Error::from)?;
       let key_li: Vec<Vec<u8>> = self

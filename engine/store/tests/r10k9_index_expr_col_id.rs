@@ -44,7 +44,7 @@ fn col_bytes(col: u32) -> Vec<u8> {
 }
 
 fn dropped_prefix_meta() -> anydb_catalog::TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut dropped = ColumnMeta::new(ColId::new(2), "a", SqlType::Int8);
   dropped.dropped = true;
   meta.column_li = vec![

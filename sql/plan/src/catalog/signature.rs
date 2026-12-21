@@ -20,10 +20,6 @@ pub fn schema_signature(table: &TableSnapshot) -> u64 {
   hasher.write_u64(meta.table_id.get());
   hasher.write_u64(meta.table_version);
   hasher.write_u64(meta.pg_oid.into());
-  hasher.write_u8(u8::from(meta.scope_id.is_some()));
-  if let Some(scope_id) = meta.scope_id {
-    hasher.write_u64(scope_id.get());
-  }
   hasher.write_u8(meta.tier_policy.tier as u8);
   hasher.write_u8(meta.tier_policy.write_policy as u8);
   hasher.write_u64(meta.tier_policy.cold_after_sec);

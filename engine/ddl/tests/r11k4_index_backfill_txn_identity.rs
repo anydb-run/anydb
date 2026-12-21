@@ -30,7 +30,7 @@ use anydb_kv::{
   },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_scope_range};
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_range};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -90,7 +90,6 @@ fn table_meta(org: u64, table_id: u64, phys_table_id: i64) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(u32::MAX),
     phys_table_id,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -240,7 +239,7 @@ impl RecordBackend {
 
 fn index_bounds(meta: &TableMeta, index: &IndexMeta) -> TestResult<KeyBounds> {
   let index_id = i64::try_from(index.index_id.get()).map_err(|_| "index id overflows")?;
-  Ok(index_scope_range(meta.phys_table_id, index_id, meta.scope_id).to_kv_bounds())
+  Ok(index_range(meta.phys_table_id, index_id).to_kv_bounds())
 }
 
 impl KvIdentity for RecordBackend {

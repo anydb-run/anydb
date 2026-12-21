@@ -91,7 +91,6 @@ fn global_meta_domains_use_disjoint_shards() -> TestResult {
 
     let mut schema_seen = Vec::new();
     let mut table_seen = Vec::new();
-    let mut scope_seen = Vec::new();
     for node in [&node_a, &node_b] {
       for _ in 0..32 {
         let schema = node.next_schema_id(0, budget).await?.get();
@@ -102,9 +101,6 @@ fn global_meta_domains_use_disjoint_shards() -> TestResult {
         assert_eq!(col_key.column_table_id(), table);
         assert!(!table_seen.contains(&table));
         table_seen.push(table);
-        let scope = node.next_scope_id(0, budget).await?.get();
-        assert!(!scope_seen.contains(&scope));
-        scope_seen.push(scope);
       }
     }
     Ok::<(), Box<dyn error::Error>>(())

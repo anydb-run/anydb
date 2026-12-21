@@ -31,7 +31,7 @@ fn backfill_rejects_a_conflicting_existing_unique_entry() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 95, 97_280, None);
+    let mut meta = table_meta(1, 95, 97_280);
     let index_id = IndexId::new(96);
     let mut index = IndexMeta::new(
       index_id,
@@ -42,7 +42,7 @@ fn backfill_rejects_a_conflicting_existing_unique_entry() -> TestResult {
     index.unique = true;
     index.state = IndexState::WriteReorg;
     meta.index_li.push(index.clone());
-    let seed_meta = table_meta(1, 95, 97_280, None);
+    let seed_meta = table_meta(1, 95, 97_280);
     let row_li = vec![(1_i64, named_row(1, "a")), (2, named_row(2, "b"))];
     insert_row_li(&cluster, &seed_meta, &row_li).await?;
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -89,7 +89,7 @@ fn backfill_resumes_from_its_durable_group_checkpoint() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 96, 98_304, None);
+    let mut meta = table_meta(1, 96, 98_304);
     let index_id = IndexId::new(97);
     let mut index = IndexMeta::new(
       index_id,
@@ -100,7 +100,7 @@ fn backfill_resumes_from_its_durable_group_checkpoint() -> TestResult {
     index.unique = true;
     index.state = IndexState::WriteReorg;
     meta.index_li.push(index.clone());
-    let seed_meta = table_meta(1, 96, 98_304, None);
+    let seed_meta = table_meta(1, 96, 98_304);
     let row_li: Vec<_> = (1..=6_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();
@@ -195,7 +195,7 @@ fn cancelled_create_index_rolls_back_and_queues_gc() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 97, 99_328, None);
+    let meta = table_meta(1, 97, 99_328);
     let row_li: Vec<_> = (1..=6_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();
@@ -263,7 +263,7 @@ fn backfill_retries_a_write_conflict_on_the_same_scan_batch() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 100, 101_376, None);
+    let mut meta = table_meta(1, 100, 101_376);
     let index_id = IndexId::new(100);
     let mut index = IndexMeta::new(
       index_id,
@@ -274,7 +274,7 @@ fn backfill_retries_a_write_conflict_on_the_same_scan_batch() -> TestResult {
     index.unique = true;
     index.state = IndexState::WriteReorg;
     meta.index_li.push(index.clone());
-    let seed_meta = table_meta(1, 100, 101_376, None);
+    let seed_meta = table_meta(1, 100, 101_376);
     let row_li: Vec<_> = (1..=6_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();
@@ -327,8 +327,8 @@ fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let phys_table_id = 100_352;
-    let left_meta = table_meta(1, 98, phys_table_id, Some(11));
-    let mut right_meta = table_meta(1, 99, phys_table_id, Some(12));
+    let left_meta = table_meta(1, 98, phys_table_id);
+    let mut right_meta = table_meta(1, 99, phys_table_id);
     right_meta.name = "t_right".into();
     let left_row_li = vec![
       (1_i64, named_row(1, "a")),
@@ -431,7 +431,7 @@ fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 110, 103_424, None);
+    let mut meta = table_meta(1, 110, 103_424);
     let index_id = IndexId::new(110);
     let mut index = IndexMeta::new(
       index_id,
@@ -442,7 +442,7 @@ fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
     index.unique = true;
     index.state = IndexState::WriteReorg;
     meta.index_li.push(index.clone());
-    let seed_meta = table_meta(1, 110, 103_424, None);
+    let seed_meta = table_meta(1, 110, 103_424);
     let row_li: Vec<_> = (1..=6_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();
@@ -534,7 +534,7 @@ fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 111, 104_448, None);
+    let mut meta = table_meta(1, 111, 104_448);
     let index_id = IndexId::new(111);
     let mut index = IndexMeta::new(
       index_id,
@@ -545,7 +545,7 @@ fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
     index.unique = true;
     index.state = IndexState::WriteReorg;
     meta.index_li.push(index.clone());
-    let seed_meta = table_meta(1, 111, 104_448, None);
+    let seed_meta = table_meta(1, 111, 104_448);
     let row_li: Vec<_> = (1..=4_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();
@@ -591,7 +591,7 @@ fn backfill_retries_only_the_conflicting_chunk_without_shrinking_pages() -> Test
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 112, 105_472, None);
+    let meta = table_meta(1, 112, 105_472);
     let row_li: Vec<_> = (1..=4_100_i64)
       .map(|handle| (handle, unique_row(handle)))
       .collect();

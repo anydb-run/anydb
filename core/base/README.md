@@ -49,7 +49,7 @@ fn main() -> Result<(), Error> {
 ### Identity and Privileges
 
 - `OrgId`: a `u64` org identifier; `SYS` is 0 and reserved for the system catalog. `check_user` rejects the system org.
-- `DatabaseId`, `SchemaId`, `TableId`, `ScopeId`, `ColId`, `IndexId`, `RoleId`, `Oid`: four-level namespace and catalog object identifiers (`ScopeId` provides leading isolation for Mode A shared templates; `ColId` also serves as the Fory Tag ID).
+- `DatabaseId`, `SchemaId`, `TableId`, `ColId`, `IndexId`, `RoleId`, `Oid`: four-level namespace and catalog object identifiers.
 - `RoleScope`: the administrative breadth of a role — `ClusterSuperuser`, `OrgAdmin`, `DatabaseScoped`. It is the single definition across the entire repository; `to_u8` / `from_u8` are provided for metadata encoding and decoding.
 - `StorageEpoch`: the storage generation. `advance` is used for O(1) truncation and to isolate stale tasks.
 - `PrivFlag`: privilege bits for `USAGE`, `CREATE`, `CONNECT`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, and `MAINTAIN`, with support for bitwise operations and the `ALL` combination.

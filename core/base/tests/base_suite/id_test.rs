@@ -1,4 +1,4 @@
-use anydb_base::{DatabaseId, OrgId, PrivFlag, SchemaId, ScopeId, StorageEpoch, TableId};
+use anydb_base::{DatabaseId, OrgId, PrivFlag, SchemaId, StorageEpoch, TableId};
 
 #[test]
 fn org_zero_is_the_system_catalog_slot() {
@@ -8,11 +8,7 @@ fn org_zero_is_the_system_catalog_slot() {
   let db = DatabaseId::new(11);
   let schema = SchemaId::new(22);
   let table = TableId::new(33);
-  let scope = ScopeId::new(44);
-  assert_eq!(
-    (db.get(), schema.get(), table.get(), scope.get()),
-    (11, 22, 33, 44)
-  );
+  assert_eq!((db.get(), schema.get(), table.get()), (11, 22, 33));
 }
 
 #[test]

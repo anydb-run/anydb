@@ -1,11 +1,11 @@
 //! Catalog namespace, allocator, cache and CDC invalidation behaviour.
 
 use core::num::NonZeroU32;
-use std::{error, time::Instant};
+use std::error;
 
 use anydb_base::{
   BoundedLru, ColId, DatabaseId, EngineKind, IndexId, KeyBound, LeaseOwnerId, OrgId, OwnedDatum,
-  RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, Error,
@@ -13,9 +13,9 @@ use anydb_catalog::{
   MetaObject, MetaStream, ObjHeader, ReplicaIdentity, SchemaState, TableKey, TableMeta, db_key,
   is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key,
 };
-use anydb_kv::{CdcEvent, CdcOp, unsafe_destroy_range};
+use anydb_kv::{CdcEvent, CdcOp};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_tuple::{encode_i64, encode_scope_datum, scope_range};
+use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -26,7 +26,6 @@ fn table_meta(
   schema: u64,
   table: u64,
   phys: i64,
-  scope: Option<u64>,
 ) -> TableMeta {
   TableMeta {
     org_id: OrgId::new(org),
@@ -36,7 +35,6 @@ fn table_meta(
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: phys,
-    scope_id: scope.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -55,75 +53,12 @@ fn table_meta(
   }
 }
 
-fn row_key(phys: i64, scope: Option<u64>, handle: &[u8]) -> Vec<u8> {
+fn row_key(phys: i64, handle: &[u8]) -> Vec<u8> {
   let mut key = vec![b't'];
   key.extend_from_slice(&encode_i64(phys));
   key.extend_from_slice(b"_r");
-  if let Some(scope) = scope {
-    key.extend_from_slice(&encode_scope_datum(scope));
-  }
   key.extend_from_slice(handle);
   key
-}
-
-#[test]
-fn mode_a_scope_never_overlap_and_drop_only_one_scope() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let phys = FIRST_USER_PHYS_TABLE_ID;
-    let scope_a = 11;
-    let scope_b = 12;
-
-    let range_a = scope_range(phys, scope_a);
-    let range_b = scope_range(phys, scope_b);
-    match (&range_a.end, &range_b.begin) {
-      (KeyBound::Excluded(end_a), KeyBound::Included(begin_b)) => {
-        assert!(end_a.as_slice() <= begin_b.as_slice());
-      }
-      _ => return Err(Error::CorruptKey),
-    }
-
-    let key_a = row_key(phys, Some(scope_a), b"pk");
-    let key_b = row_key(phys, Some(scope_b), b"pk");
-    let (begin_a, end_a) = match (&range_a.begin, &range_a.end) {
-      (KeyBound::Included(begin), KeyBound::Excluded(end)) => (begin.clone(), end.clone()),
-      _ => return Err(Error::CorruptKey),
-    };
-    assert!(key_a.as_slice() >= begin_a.as_slice() && key_a.as_slice() < end_a.as_slice());
-    assert!(key_b.as_slice() < begin_a.as_slice() || key_b.as_slice() >= end_a.as_slice());
-
-    let physical_a = codec.pack_key(&key_a);
-    let physical_b = codec.pack_key(&key_b);
-    let ts = cluster.tso_one();
-    cluster.commit_write(
-      vec![
-        (physical_a.clone(), Some(b"a".to_vec())),
-        (physical_b.clone(), Some(b"b".to_vec())),
-      ],
-      ts,
-      ts + 1,
-      0,
-    );
-
-    unsafe_destroy_range(
-      &kv,
-      &begin_a,
-      &end_a,
-      FIRST_USER_PHYS_TABLE_ID,
-      TimeoutBudget::empty(),
-      Instant::now(),
-    )
-    .await?;
-
-    let resident = cluster.key_li();
-    assert!(!resident.contains(&physical_a));
-    assert!(resident.contains(&physical_b));
-    Ok::<(), anydb_catalog::Error>(())
-  })?;
-  Ok(())
 }
 
 #[test]
@@ -144,7 +79,7 @@ fn oid_and_object_key_keep_the_bootstrap_reservation() -> TestResult {
     RoleId::new(1),
   )));
   assert!(is_meta_key(&anydb_org::org_key(OrgId::new(1))));
-  assert!(!is_meta_key(&row_key(FIRST_USER_PHYS_TABLE_ID, None, b"x")));
+  assert!(!is_meta_key(&row_key(FIRST_USER_PHYS_TABLE_ID, b"x")));
   Ok(())
 }
 
@@ -334,8 +269,8 @@ fn reclaim_returns_half_the_slot_to_the_executor() -> TestResult {
 #[test]
 fn invalidation_evicts_only_the_target_table() -> TestResult {
   let cache = CatalogCache::new(8)?;
-  let first = table_meta(1, 2, 3, 4, 1024, None);
-  let second = table_meta(1, 2, 3, 5, 1025, None);
+  let first = table_meta(1, 2, 3, 4, 1024);
+  let second = table_meta(1, 2, 3, 5, 1025);
   cache.put(first.clone());
   cache.put(second.clone());
   assert!(
@@ -418,7 +353,7 @@ fn cdc_meta_stream_project_table_event_into_invalidation() -> TestResult {
     _ => return Err("unexpected meta stream bounds".into()),
   }
   let foreign = CdcEvent {
-    key: row_key(FIRST_USER_PHYS_TABLE_ID, None, b"pk"),
+    key: row_key(FIRST_USER_PHYS_TABLE_ID, b"pk"),
     ..event
   };
   assert!(MetaStream::invalidation(&foreign).is_none());
@@ -493,7 +428,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       Some(lease)
     );
 
-    let mut meta = table_meta(7, 9, 3, 11, 2048, None);
+    let mut meta = table_meta(7, 9, 3, 11, 2048);
     meta.name = "orders".into();
     meta.pg_oid = FIRST_USER_OID + 1;
     meta.temporary = true;
@@ -589,15 +524,7 @@ fn catalog_reject_invalid_table_bound() -> TestResult {
     let kv = MockTiKvClient::new(cluster.clone(), codec);
     let catalog = Catalog::new(kv)?;
 
-    let mut meta = table_meta(1, 1, 1, 1, 1024, Some(0));
-    assert!(matches!(
-      catalog
-        .register_table(&meta, 1, TimeoutBudget::empty())
-        .await,
-      Err(Error::InvalidTable { .. })
-    ));
-
-    meta.scope_id = None;
+    let mut meta = table_meta(1, 1, 1, 1, 1024);
     meta.phys_table_id = 1;
     assert!(matches!(
       catalog
@@ -625,17 +552,5 @@ fn catalog_reject_invalid_table_bound() -> TestResult {
     ));
     Ok::<(), Error>(())
   })?;
-  Ok(())
-}
-
-#[test]
-fn mode_b_dedicated_and_mode_a_shared_table_metadata_validate() -> TestResult {
-  let shared = table_meta(1, 2, 3, 4, 1024, Some(77));
-  assert!(shared.is_shared());
-  assert_eq!(shared.scope_id, Some(ScopeId::new(77)));
-  let dedicated = table_meta(1, 2, 3, 5, 2048, None);
-  assert!(!dedicated.is_shared());
-  let index = IndexMeta::new(IndexId::new(1), "idx", FIRST_USER_OID, vec![ColId::new(1)]);
-  assert_eq!(index.key_col_li.len(), 1);
   Ok(())
 }

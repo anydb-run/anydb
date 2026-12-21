@@ -20,7 +20,6 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(14),
-      scope_id: None,
     };
     let budget = TimeoutBudget::empty();
     let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?;

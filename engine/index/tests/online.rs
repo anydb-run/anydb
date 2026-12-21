@@ -52,11 +52,7 @@ fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
     cluster.set_one_pc(true);
     let codec = cluster.codec("anydb")?;
     let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let spec = IndexSpec::new(
-      OrgId::new(1),
-      1024,
-      None,
-      IndexId::new(7),
+    let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(7),
       vec![ColId::new(1)],
     );
     let mutation_li = vec![
@@ -95,11 +91,7 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
       assert_eq!(state, next);
     }
 
-    let spec = IndexSpec::new(
-      OrgId::new(1),
-      4096,
-      None,
-      IndexId::new(9),
+    let spec = IndexSpec::new(OrgId::new(1), 4096, IndexId::new(9),
       vec![ColId::new(1)],
     )
     .with_state(IndexState::WriteReorg);

@@ -3,7 +3,7 @@
 
 use core::{marker::PhantomData, ops::Range};
 
-use anydb_base::{ColId, KeyRange, OwnedDatum, ScopeId, SqlType, StorageTier};
+use anydb_base::{ColId, KeyRange, OwnedDatum, SqlType, StorageTier};
 use anydb_expr::{
   BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, ParamValue, PushdownGuard,
   SchemaHint, TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
@@ -23,9 +23,7 @@ use crate::{
   },
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
-    keyrange::{
-      intersect_list, literal_key_bytes, prune_scan_with_params, register_scope_col, scope_range,
-    },
+    keyrange::{intersect_list, literal_key_bytes, prune_scan_with_params},
     param_schema_hint_with_value,
     read::ReadStrategy,
   },
@@ -77,7 +75,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       Task::Cop(cop) => self.finish_root(RootTask {
         scan_id: Some(cop.scan_id),
         scan_col_cnt: cop.scan_col_cnt,
-        scope_id: cop.scope_id,
         tier_policy: cop.tier_policy,
         out_ty_li: cop.out_ty_li.clone(),
         cop: Some(*cop),
@@ -92,7 +89,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     let Some(cop) = root.cop.take() else {
       return self.finish_barrier_root(root);
     };
-    let scope_id = cop.scope_id;
     let tier_policy = cop.tier_policy.unwrap_or(self.ctx.tier_policy);
     let scan_table_id = cop.scan.table_id();
     let scan_plan_id = Some(cop.scan_id);
@@ -112,8 +108,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         read: self.read_strategy(),
         range_li: Vec::new(),
         paging_size: 0,
-        scope_id,
-        has_join: root.has_join,
+          has_join: root.has_join,
         runtime_filter: None,
         output_offset_li: offset_li,
         out_field_li,
@@ -136,7 +131,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       &cop.filter_li,
       &cop.rls_filter_li,
       cop.rls,
-      scope_id,
     )?;
     let has_above_filter = !root.above_pred_li.is_empty();
     let runtime_filter = if root.is_barrier {
@@ -168,21 +162,19 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           && order_preserved
           && sort_slots_ok
           && self.sort_pushdown_safe(sort_key_li, slots_are_scan, cop.rls);
-        let primary_col_id_len = handle_cnt + if index.scope_id.is_some() { 1 } else { 0 };
+        let primary_col_id_len = handle_cnt;
         exec_li.push(if index.index_only {
           TiKvExec::IndexScan {
             desc,
             index_id: index.index_id,
             primary_col_id_len,
             primary_col_id_li: primary_col_id_li.clone(),
-            scope_id: index.scope_id,
           }
         } else {
           TiKvExec::IndexLookUp {
             index_id: index.index_id,
             primary_col_id_len,
             primary_col_id_li: primary_col_id_li.clone(),
-            scope_id: index.scope_id,
           }
         });
       } else {
@@ -208,7 +200,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         exec_li.push(TiKvExec::TableScan {
           desc,
           primary_col_id_li: primary_col_id_li.clone(),
-          scope_id: scan.scope_id,
         });
       } else {
         local_li.push(LocalExec::KvScan);
@@ -223,8 +214,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         read: self.read_strategy(),
         range_li,
         paging_size,
-        scope_id,
-        has_join: root.has_join,
+          has_join: root.has_join,
         runtime_filter,
         output_offset_li: offset_li,
         out_field_li,
@@ -393,7 +383,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       read: self.read_strategy(),
       range_li,
       paging_size,
-      scope_id,
       has_join: root.has_join,
       runtime_filter,
       output_offset_li: offset_li,
@@ -408,7 +397,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Finalizes a coordinator-only [`RootTask`] with no attached [`CopTask`].
   fn finish_barrier_root(&self, root: RootTask) -> Result<PushdownPlan> {
-    let scope_id = root.scope_id;
     let tier_policy = root.tier_policy.unwrap_or(self.ctx.tier_policy);
     let scan_table_id = root.scan.table_id();
     let offset_li = output_offset_li(out_col_cnt_of(&root.out_ty_li, root.scan_col_cnt));
@@ -452,8 +440,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         read: self.read_strategy(),
         range_li: Vec::new(),
         paging_size: 0,
-        scope_id,
-        has_join: root.has_join,
+          has_join: root.has_join,
         runtime_filter: None,
         output_offset_li: offset_li,
         out_field_li: root.out_ty_li,
@@ -480,7 +467,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       &root.scan_filter_li,
       &root.rls_filter_li,
       !root.rls_filter_li.is_empty(),
-      scope_id,
     )?;
     Ok(PushdownPlan {
       exec_li: Vec::new(),
@@ -488,7 +474,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       read: self.read_strategy(),
       range_li,
       paging_size: self.ctx.paging_size,
-      scope_id,
       has_join: root.has_join,
       runtime_filter: None,
       output_offset_li: offset_li,
@@ -689,18 +674,13 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Handle columns forwarded with an index or table scan.
   fn scan_handle_col_id_li(&self, scan: &ScanPick) -> Vec<ColId> {
-    let mut out = match scan {
+    let out = match scan {
       ScanPick::Index(index) => {
         handle_col_id_li(&self.plan, index, self.index_handle_col_cnt(index))
       }
       ScanPick::Base(scan) => primary_col_id_li(&self.plan, scan),
       ScanPick::None => Vec::new(),
     };
-    if let Some(index) = scan.index() {
-      register_scope_col(&mut out, index.scope_id);
-    } else if let Some(scan) = scan.base() {
-      register_scope_col(&mut out, scan.scope_id);
-    }
     out
   }
 }

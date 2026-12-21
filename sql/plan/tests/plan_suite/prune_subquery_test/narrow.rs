@@ -10,7 +10,6 @@ fn an_uncorrelated_subquery_plan_is_pruned_to_its_output() -> Result<(), Error> 
   let inner_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(2),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -38,7 +37,6 @@ fn an_uncorrelated_subquery_plan_is_pruned_to_its_output() -> Result<(), Error> 
   let outer_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 2..4,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -110,7 +108,6 @@ fn filter_output_narrows_to_columns_required_above() -> Result<(), Error> {
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -198,7 +195,6 @@ fn subquery_filters_keep_their_shape_when_narrowing() -> Result<(), Error> {
   let sub_scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(2),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

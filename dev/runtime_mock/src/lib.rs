@@ -5,9 +5,9 @@
 //! runtime keeps only its real TiKV, PD and gRPC defaults while a test or an
 //! embedded development binary injects this assembly instead.
 
-use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot, RootScope};
+use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
-use anydb_kv::{KeyspaceCodec, resolve_keyspace, resolve_keyspace_layout};
+use anydb_kv::{KeyspaceCodec, resolve_keyspace_layout};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_runtime::{
   AnyDbConfig, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, Error, Result,
@@ -74,33 +74,17 @@ pub async fn mock_keyspace_set(
   let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
     .map_err(|err| Error::Config(Box::new(format!("invalid keyspace prefix: {err}"))))?;
   let mut view_li = Vec::with_capacity(enabled_li.len().saturating_add(1));
-  match cfg.keyspace_id {
-    Some(id) => {
-      let codec = resolve_keyspace(cluster, &RootScope::Id(id), cfg.auto_create_keyspace)
-        .await
-        .map_err(|err| Error::Kv(Box::new(err)))?;
-      for slot in slot_li(enabled_li) {
-        view_li.push((
-          slot,
-          codec.clone(),
-          MockTiKvClient::new(cluster.clone(), codec.clone()),
-        ));
-      }
-    }
-    None => {
-      let resolved = resolve_keyspace_layout(
-        cluster,
-        &layout,
-        &slot_li(enabled_li),
-        cfg.auto_create_keyspace,
-      )
-      .await
-      .map_err(|err| Error::Kv(Box::new(err)))?;
-      for (slot, codec) in resolved {
-        let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-        view_li.push((slot, codec, client));
-      }
-    }
+  let resolved = resolve_keyspace_layout(
+    cluster,
+    &layout,
+    &slot_li(enabled_li),
+    cfg.auto_create_keyspace,
+  )
+  .await
+  .map_err(|err| Error::Kv(Box::new(err)))?;
+  for (slot, codec) in resolved {
+    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    view_li.push((slot, codec, client));
   }
   CoreKeyspaceSet::from_view_li(layout, view_li)
 }

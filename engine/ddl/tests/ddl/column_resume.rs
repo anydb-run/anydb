@@ -34,7 +34,7 @@ fn add_column_resumes_from_a_persisted_write_only_phase() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 60, 61_440, None);
+    let meta = table_meta(1, 60, 61_440);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut mid = reload(&cluster, 60).await?;
@@ -137,7 +137,7 @@ fn drop_column_resumes_from_a_persisted_write_only_phase() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 61, 62_464, None);
+    let meta = table_meta(1, 61, 62_464);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let mut mid = reload(&cluster, 61).await?;

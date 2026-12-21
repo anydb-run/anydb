@@ -21,7 +21,7 @@ fn batch_get_layers_overlay_and_catalog_defaults() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut meta = table_meta(None);
+    let mut meta = table_meta();
     let mut extra = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     extra.missing_val = Some(OwnedDatum::Int4(7));
     meta.column_li.push(extra);
@@ -80,7 +80,7 @@ fn single_handle_batch_get_matches_point_get_and_overlay() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
     writer.commit().await?;
@@ -128,55 +128,11 @@ fn single_handle_batch_get_matches_point_get_and_overlay() -> TestResult {
 }
 
 #[test]
-fn mode_a_scope_isolates_row_and_scan() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store_one = TableStore::new(table_meta(Some(1)), ColId::new(1))?;
-    let store_two = TableStore::new(table_meta(Some(2)), ColId::new(1))?;
-    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    store_one.insert(&mut txn, &Handle::Int(1), &row_a())?;
-    txn.commit().await?;
-
-    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    let projection = [ColId::new(1), ColId::new(2)];
-    let own = store_one
-      .get(&mut txn, &Handle::Int(1), &projection)
-      .await?;
-    assert!(own.is_some());
-    let foreign = store_two
-      .get(&mut txn, &Handle::Int(1), &projection)
-      .await?;
-    assert!(foreign.is_none());
-    let own_li = store_one
-      .scan(&mut txn, None, None, 100, &projection)
-      .await?;
-    assert_eq!(own_li.len(), 1);
-    let foreign_li = store_two
-      .scan(&mut txn, None, None, 100, &projection)
-      .await?;
-    assert!(foreign_li.is_empty());
-    txn.rollback().await?;
-
-    let codec = cluster.codec("anydb")?;
-    let physical = codec.pack_key(&store_one.row_key(&Handle::Int(1)));
-    let scope_datum = anydb_tuple::encode_scope_datum(1);
-    assert!(
-      physical
-        .windows(scope_datum.len())
-        .any(|window| window == scope_datum)
-    );
-    assert!(cluster.get_value(&physical, u64::MAX).is_some());
-    Ok(())
-  })
-}
-
-#[test]
 fn row_default_is_not_written_at_insert_time() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut meta = table_meta(None);
+    let mut meta = table_meta();
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     column.missing_val = Some(OwnedDatum::Int4(42));
     meta.column_li.push(column);
@@ -244,7 +200,7 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let meta = table_meta(None);
+    let meta = table_meta();
     let default_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let codec = cluster.codec("anydb")?;
     let key = default_store.row_key(&Handle::Int(1));
@@ -308,7 +264,7 @@ fn failed_index_evaluation_leaves_no_partial_row_or_usage() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut meta = table_meta(None);
+    let mut meta = table_meta();
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "ok",
@@ -339,7 +295,7 @@ fn covering_index_delete_uses_the_key_only_projection() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let mut meta = table_meta(None);
+    let mut meta = table_meta();
     let mut index = IndexMeta::new(
       IndexId::new(8),
       "covering",
@@ -380,7 +336,7 @@ fn covering_index_delete_uses_the_key_only_projection() -> TestResult {
 
 #[test]
 fn backfill_honors_the_ddl_state_and_reuses_one_spec() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.index_li.push(IndexMeta::new(
     IndexId::new(7),
     "idx",
@@ -402,7 +358,7 @@ fn backfill_honors_the_ddl_state_and_reuses_one_spec() -> TestResult {
 
 #[test]
 fn non_expression_index_payload_is_rejected() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut expr = IndexMeta::new(
     IndexId::new(9),
     "idx_expr",
@@ -416,7 +372,7 @@ fn non_expression_index_payload_is_rejected() -> TestResult {
     .ok_or("a SQL-text expression payload must fail the store")?;
   assert_eq!(err.sqlstate(), anydb_base::SQLSTATE_DATA_EXCEPTION);
 
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut pred = IndexMeta::new(
     IndexId::new(10),
     "idx_pred",
@@ -437,8 +393,8 @@ fn row_span_uses_the_prefix_range_upper_bound() -> TestResult {
   use anydb_base::PrefixRange;
   use anydb_store::row_prefix;
 
-  let store = TableStore::new(table_meta(None), ColId::new(1))?;
-  let prefix = row_prefix(1024, None);
+  let store = TableStore::new(table_meta(), ColId::new(1))?;
+  let prefix = row_prefix(1024);
   let expected = PrefixRange::new(&prefix)
     .end()
     .expect("table prefix has a finite successor")
@@ -452,7 +408,7 @@ fn row_span_uses_the_prefix_range_upper_bound() -> TestResult {
 
 #[test]
 fn index_id_overflow_is_reported_instead_of_truncated() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut index = IndexMeta::new(
     IndexId::new(u64::MAX),
     "i",

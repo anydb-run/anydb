@@ -15,14 +15,14 @@ use hipstr::LocalHipStr;
 use support::*;
 
 fn event(
-  scope_id: u32,
+  queue_scope: u32,
   kind: Event,
   col_idx: u32,
   old_id: Option<i32>,
   new_id: Option<i32>,
 ) -> AfterEvent {
   AfterEvent {
-    scope_id,
+    queue_scope,
     event: kind,
     target_col_li_idx: col_idx,
     old: old_id.map(|id| {

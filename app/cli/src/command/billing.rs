@@ -60,6 +60,21 @@ async fn billing_cmd<W: Write>(
       )?;
       query_and_write(client, cfg, &sql, out).await
     }
+    "user" => {
+      let mut filter = org_filter(matches)?;
+      if let Some(user_id) = user_filter_id(matches)? {
+        if filter.is_empty() {
+          filter = format!(" WHERE user_id = {user_id}");
+        } else {
+          filter.push_str(&format!(" AND user_id = {user_id}"));
+        }
+      }
+      let limit = number(matches, "limit")?.unwrap_or(DEFAULT_LIMIT);
+      let sql = format!(
+        "SELECT * FROM pg_stat_user_usage{filter} ORDER BY total_bytes DESC LIMIT {limit}"
+      );
+      query_and_write(client, cfg, &sql, out).await
+    }
     "export" => export(client, cfg, matches, out).await,
     other => Err(Error::Invalid(format!(
       "unknown billing subcommand `{other}`"
@@ -86,6 +101,20 @@ async fn export<W: Write>(
       &order_bucket("bucket_date"),
       matches,
     )?,
+    "user" => {
+      let mut filter = org_filter(matches)?;
+      if let Some(user_id) = user_filter_id(matches)? {
+        if filter.is_empty() {
+          filter = format!(" WHERE user_id = {user_id}");
+        } else {
+          filter.push_str(&format!(" AND user_id = {user_id}"));
+        }
+      }
+      let limit = number(matches, "limit")?.unwrap_or(DEFAULT_LIMIT);
+      format!(
+        "SELECT * FROM pg_stat_user_usage{filter} ORDER BY total_bytes DESC LIMIT {limit}"
+      )
+    }
     other => {
       return Err(Error::Invalid(format!(
         "unknown billing export kind `{other}`"
@@ -124,4 +153,15 @@ fn order_current() -> &'static str {
 
 fn order_bucket(column: &str) -> String {
   format!("{column} DESC")
+}
+
+fn user_filter_id(matches: &ArgMatches) -> Result<Option<u64>> {
+  if let Some(user_id) = number(matches, "user-id")? {
+    return Ok(Some(user_id));
+  }
+  Ok(
+    matches
+      .get_one::<String>("user")
+      .and_then(|raw| raw.parse::<u64>().ok()),
+  )
 }

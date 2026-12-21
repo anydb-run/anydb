@@ -272,14 +272,7 @@ impl<B: KvClient> AnalyzeExec<B> {
       .ok_or(Error::Analyze(
         "analyzed index is missing from the table metadata",
       ))?;
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      meta.scope_id,
-      index,
-      None,
-      None,
-    )?;
+    let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, None, None)?;
     let begin = spec.prefix()?;
     let end = strinc(&begin).ok_or(Error::Analyze("index prefix has no successor"))?;
     Ok((begin, end))

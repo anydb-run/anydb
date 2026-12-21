@@ -15,13 +15,15 @@ use super::GcRange;
 use crate::error::{Error, Result};
 
 /// Current big-endian envelope version of one task.
-const GC_TASK_VERSION: u8 = 7;
+const GC_TASK_VERSION: u8 = 8;
 /// Prefix tag of a verified SQL physical table.
 const PREFIX_SQL: u8 = 0;
 /// Prefix tag of a Valkey container version interval.
 const PREFIX_VALKEY: u8 = 1;
 /// Prefix tag of a Valkey org generation interval.
 const PREFIX_VALKEY_GEN: u8 = 2;
+/// Prefix tag of a SQL usage-accounting task for one physical table.
+const PREFIX_USAGE_SQL: u8 = 3;
 
 /// Verified safe prefix that owns every range of one GC task.
 ///
@@ -51,6 +53,17 @@ pub enum GcPrefix {
     /// Org generation that became unreachable.
     org_gen: u64,
   },
+  /// Paged storage-accounting work over sub-ranges of one SQL physical table.
+  SqlUsage {
+    /// Physical table that owns every range.
+    phys_table_id: i64,
+    /// Database whose owner receives the storage adjustment.
+    db_id: u64,
+    /// UTC hour bucket of the adjustment.
+    at_hour: u64,
+    /// Sign of the byte adjustment: `1` for additions, `-1` for deductions.
+    sign: i8,
+  },
 }
 
 /// Target of one Valkey container-version GC task.
@@ -78,6 +91,7 @@ impl GcPrefix {
         version,
       } => valkey_version_bounds(OrgId::new(org_id), org_gen, space, db_id, version),
       Self::ValkeyGen { org_gen } => valkey_gen_range(OrgId::new(org_id), org_gen),
+      Self::SqlUsage { phys_table_id, .. } => super::table_range(phys_table_id),
     }
   }
 
@@ -85,7 +99,7 @@ impl GcPrefix {
   #[inline]
   pub const fn phys_table_id(self) -> Option<i64> {
     match self {
-      Self::Sql(phys_table_id) => Some(phys_table_id),
+      Self::Sql(phys_table_id) | Self::SqlUsage { phys_table_id, .. } => Some(phys_table_id),
       Self::Valkey { .. } | Self::ValkeyGen { .. } => None,
     }
   }
@@ -111,8 +125,6 @@ pub struct GcTask {
   pub drop_start_ts: u64,
   /// Verified namespace every range must stay inside.
   pub prefix: GcPrefix,
-  /// Mode A scope that became unreachable, when applicable.
-  pub scope_id: Option<u64>,
   /// Logical ranges to destroy.
   pub range_li: Vec<GcRange>,
 }
@@ -124,7 +136,6 @@ impl GcTask {
     org_id: u64,
     drop_start_ts: u64,
     phys_table_id: i64,
-    scope_id: Option<u64>,
     range_li: Vec<GcRange>,
   ) -> Self {
     Self::with_prefix(
@@ -132,7 +143,6 @@ impl GcTask {
       org_id,
       drop_start_ts,
       GcPrefix::Sql(phys_table_id),
-      scope_id,
       range_li,
     )
   }
@@ -143,7 +153,6 @@ impl GcTask {
     org_id: u64,
     drop_start_ts: u64,
     prefix: GcPrefix,
-    scope_id: Option<u64>,
     range_li: Vec<GcRange>,
   ) -> Self {
     Self {
@@ -154,9 +163,34 @@ impl GcTask {
       drop_ts: 0,
       drop_start_ts,
       prefix,
-      scope_id,
       range_li,
     }
+  }
+
+  /// Builds one paged SQL storage-accounting task over remaining sub-ranges.
+  #[allow(clippy::too_many_arguments)]
+  pub fn usage(
+    task_id: u64,
+    org_id: u64,
+    drop_start_ts: u64,
+    phys_table_id: i64,
+    db_id: u64,
+    at_hour: u64,
+    adding: bool,
+    range_li: Vec<GcRange>,
+  ) -> Self {
+    Self::with_prefix(
+      task_id,
+      org_id,
+      drop_start_ts,
+      GcPrefix::SqlUsage {
+        phys_table_id,
+        db_id,
+        at_hour,
+        sign: if adding { 1 } else { -1 },
+      },
+      range_li,
+    )
   }
 
   /// Builds a Valkey task covering one container version.
@@ -177,7 +211,6 @@ impl GcTask {
         db_id: target.db_id,
         version: target.version,
       },
-      None,
       range_li,
     )
   }
@@ -195,7 +228,6 @@ impl GcTask {
       org_id,
       drop_start_ts,
       GcPrefix::ValkeyGen { org_gen },
-      None,
       range_li,
     )
   }
@@ -229,13 +261,6 @@ impl GcTask {
       core.u64(self.drop_ts);
       core.u64(self.drop_start_ts);
       encode_prefix(core, self.prefix);
-      match self.scope_id {
-        Some(scope) => {
-          core.u8(1);
-          core.u64(scope);
-        }
-        None => core.u8(0),
-      }
       let range_cnt =
         u32::try_from(self.range_li.len()).map_err(|_| Error::InvalidJob("too many GC ranges"))?;
       core.u32(range_cnt);
@@ -260,7 +285,7 @@ impl GcTask {
 
   /// Decodes the current envelope core.
   fn decode_body(envelope: &mut EnvelopeReader<'_>) -> Result<Self> {
-    let (task_id, org_id, keyspace_id, slot, drop_ts, drop_start_ts, prefix, scope_id, range_li) = {
+    let (task_id, org_id, keyspace_id, slot, drop_ts, drop_start_ts, prefix, range_li) = {
       let core = envelope.core();
       let task_id = core.u64()?;
       let org_id = core.u64()?;
@@ -268,11 +293,6 @@ impl GcTask {
       let drop_ts = core.u64()?;
       let drop_start_ts = core.u64()?;
       let prefix = decode_prefix(core)?;
-      let scope_id = match core.u8()? {
-        0 => None,
-        1 => Some(core.u64()?),
-        _ => return Err(Error::InvalidJob("invalid GC task scope tag")),
-      };
       let range_cnt = core.u32()? as usize;
       let mut range_li = Vec::with_capacity(range_cnt.min(64));
       for _ in 0..range_cnt {
@@ -288,7 +308,6 @@ impl GcTask {
         drop_ts,
         drop_start_ts,
         prefix,
-        scope_id,
         range_li,
       )
     };
@@ -300,7 +319,6 @@ impl GcTask {
       drop_ts,
       drop_start_ts,
       prefix,
-      scope_id,
       range_li,
     })
   }
@@ -328,6 +346,18 @@ fn encode_prefix(core: &mut WireWriter, prefix: GcPrefix) {
     GcPrefix::ValkeyGen { org_gen } => {
       core.u8(PREFIX_VALKEY_GEN);
       core.u64(org_gen);
+    }
+    GcPrefix::SqlUsage {
+      phys_table_id,
+      db_id,
+      at_hour,
+      sign,
+    } => {
+      core.u8(PREFIX_USAGE_SQL);
+      core.i64(phys_table_id);
+      core.u64(db_id);
+      core.u64(at_hour);
+      core.i8(sign);
     }
   }
 }
@@ -371,6 +401,21 @@ fn decode_prefix(core: &mut WireReader<'_>) -> Result<GcPrefix> {
     PREFIX_VALKEY_GEN => Ok(GcPrefix::ValkeyGen {
       org_gen: core.u64()?,
     }),
+    PREFIX_USAGE_SQL => {
+      let phys_table_id = core.i64()?;
+      let db_id = core.u64()?;
+      let at_hour = core.u64()?;
+      let sign = core.i8()?;
+      if sign != 1 && sign != -1 {
+        return Err(Error::InvalidJob("invalid GC usage task sign"));
+      }
+      Ok(GcPrefix::SqlUsage {
+        phys_table_id,
+        db_id,
+        at_hour,
+        sign,
+      })
+    }
     _ => Err(Error::InvalidJob("invalid GC task prefix tag")),
   }
 }

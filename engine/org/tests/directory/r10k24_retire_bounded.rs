@@ -4,8 +4,7 @@ use core::cell::{Cell, RefCell};
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  AdaptiveWindow, AuthCredential, DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget,
-  UserId,
+  AdaptiveWindow, AuthCredential, DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, UserId,
 };
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -77,7 +76,10 @@ impl KvClient for FaultClient {
   }
 
   async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if req.begin.starts_with(self.state.ticket_prefix.borrow().as_slice()) {
+    if req
+      .begin
+      .starts_with(self.state.ticket_prefix.borrow().as_slice())
+    {
       self.state.ticket_scan_ts_li.borrow_mut().push(req.ts);
     }
     self.inner.scan(req).await
@@ -125,12 +127,27 @@ impl KvClient for FaultClient {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

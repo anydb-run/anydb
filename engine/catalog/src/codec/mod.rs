@@ -7,7 +7,7 @@
 //! large allocation.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, PhysExtent, RoleId, SchemaId, ScopeId, SqlType,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, PhysExtent, RoleId, SchemaId, SqlType,
   StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
 };
 

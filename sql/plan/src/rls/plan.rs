@@ -1,6 +1,6 @@
 //! Compiled plans, evaluation and row contexts.
 
-use anydb_base::{RoleId, SQLSTATE_INSUFFICIENT_PRIVILEGE, ScopeId};
+use anydb_base::{RoleId, SQLSTATE_INSUFFICIENT_PRIVILEGE};
 use ihash::HashMap;
 
 use super::{
@@ -10,16 +10,14 @@ use super::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RlsPlan {
-  /// Effective `USING` filter, including any Mode A scope.
+  /// Effective `USING` filter.
   pub using: Option<RlsExpr>,
-  /// Effective `WITH CHECK` filter, including any Mode A scope.
+  /// Effective `WITH CHECK` filter.
   pub check: Option<RlsExpr>,
-  /// Per-action `USING` predicates, including the Mode A scope.
+  /// Per-action `USING` predicates.
   pub branch_using_li: Vec<(PolicyCmd, RlsExpr)>,
-  /// Per-action `WITH CHECK` branches, including the Mode A scope.
+  /// Per-action `WITH CHECK` branches.
   pub branch_check_li: Vec<CheckBranch>,
-  /// Mode A scope predicate, kept even when `BYPASSRLS` skips policies.
-  pub scope: Option<RlsExpr>,
   /// Pushdown split of [`Self::using`].
   pub barrier: SecurityBarrier,
   /// Prepared-plan cache key.
@@ -47,7 +45,6 @@ impl RlsPlan {
 
   /// Enforces the `WITH CHECK` filter for one new row.
   pub fn enforce_check(&self, row: &RlsRow) -> RlsResult<()> {
-    self.check_scope(row)?;
     let Some(expr) = &self.check else {
       return Ok(());
     };
@@ -70,7 +67,6 @@ impl RlsPlan {
     let Some(descriptor) = self.branch_check_li.iter().find(|item| item.cmd == branch) else {
       return Ok(());
     };
-    self.check_scope(row)?;
     if descriptor.expr.eval(row)? {
       return Ok(());
     }
@@ -91,23 +87,13 @@ impl RlsPlan {
   pub const fn sqlstate(&self) -> &'static str {
     SQLSTATE_INSUFFICIENT_PRIVILEGE
   }
-
-  /// Rejects a row outside the Mode A scope before any policy predicate runs.
-  pub(super) fn check_scope(&self, row: &RlsRow) -> RlsResult<()> {
-    match &self.scope {
-      Some(scope) if !scope.eval(row)? => Err(RlsError::ScopeViolation),
-      _ => Ok(()),
-    }
-  }
 }
 
-/// Partially evaluated row: predicate values plus the Mode A scope.
+/// Partially evaluated row: predicate values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RlsRow {
   /// Value of every predicate referenced by the plan.
   pub pred_li: HashMap<Box<str>, bool>,
-  /// Scope id of the row, when the table is Mode A.
-  pub scope_id: Option<ScopeId>,
 }
 
 impl RlsRow {
@@ -128,13 +114,6 @@ impl RlsRow {
   #[inline]
   pub fn with_pred(mut self, name: impl Into<Box<str>>, value: bool) -> Self {
     self.set(name, value);
-    self
-  }
-
-  /// Records the Mode A scope of the row.
-  #[inline]
-  pub const fn with_scope(mut self, scope_id: Option<ScopeId>) -> Self {
-    self.scope_id = scope_id;
     self
   }
 }

@@ -140,7 +140,7 @@ pub struct KvHnswIndex<B: KvClient> {
   metric: VectorMetric,
   upper: UpperLayerCache,
   vector_cache: BoundedLru<u64, Rc<[f32]>>,
-  /// Logical base prefix, `t{phys}_i{index}{scope?}` unless the owner injected
+  /// Logical base prefix, `t{phys}_i{index}` unless the owner injected
   /// its own keyspace prefix.
   prefix: Vec<u8>,
   /// Build degree used when this writer creates the configuration row.

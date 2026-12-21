@@ -9,7 +9,7 @@ use anydb_kv_proto::tipb;
 use anydb_plan::{
   AggItem, column_hint, numeric_bounds,
   opt::{
-    PushdownPlan, SCOPE_COL_ID, TiKvExec, param_schema_hint_with_value,
+    PushdownPlan, TiKvExec, param_schema_hint_with_value,
     splitter::{ResolvedAggExpr, resolve_agg_operand},
   },
 };
@@ -549,9 +549,7 @@ fn compile_dag_scan(
       // zero-column table scan reports every row as absent. `COUNT(*)` prunes
       // the scan to zero columns; expose the synthetic integer handle when
       // possible so TiKV stays key-only, otherwise keep one physical column.
-      if col_li.is_empty()
-        && table.scope_id.is_none()
-        && table.try_handle_kind()? == HandleKind::IntHandle
+      if col_li.is_empty() && table.try_handle_kind()? == HandleKind::IntHandle
       {
         let mut dag = DagPlan::table_scan(table.phys_table_id, vec![synthetic_handle_column()]);
         if *desc {
@@ -570,7 +568,7 @@ fn compile_dag_scan(
         col_li.push(fallback);
       }
       let pk_li = pk_col_li(table).unwrap_or(&[]);
-      let int_handle_col = (table.scope_id.is_none() && pk_li.len() == 1)
+      let int_handle_col = (pk_li.len() == 1)
         .then(|| pk_li[0])
         .filter(|cid| {
           table
@@ -694,17 +692,12 @@ fn compile_dag_index(
     .iter()
     .find(|index| index.index_id == index_id)
     .ok_or(Error::Invalid("pushed index is missing from the table"))?;
-  let (column_info_li, mut row_ty, primary_wire_li) =
+  let (column_info_li, row_ty, primary_wire_li) =
     index_scan_col_li(table, &index.key_col_li, primary_col_id_li)?;
-  let scoped = table.scope_id.is_some();
   let hint_li = index
     .key_col_li
     .iter()
-    .chain(
-      primary_col_id_li
-        .iter()
-        .filter(|col_id| !scoped || **col_id != SCOPE_COL_ID),
-    )
+    .chain(primary_col_id_li.iter())
     .map(|col_id| {
       table
         .column(*col_id)
@@ -725,16 +718,6 @@ fn compile_dag_index(
     } = &mut dag.root
   {
     *node_desc = true;
-  }
-  if scoped {
-    let mut proj_li = Vec::with_capacity(row_ty.len().saturating_sub(1));
-    for (idx, ty) in row_ty.iter().enumerate().skip(1) {
-      let slot =
-        u32::try_from(idx).map_err(|_| Error::Invalid("column offset exceeds the wire width"))?;
-      proj_li.push(column_ref(slot, *ty));
-    }
-    row_ty.remove(0);
-    dag = dag.with_projection(proj_li);
   }
   Ok((dag, row_ty, hint_li))
 }

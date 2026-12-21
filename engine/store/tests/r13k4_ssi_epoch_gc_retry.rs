@@ -331,7 +331,7 @@ fn conflicting_batch_retry_uses_fresh_txn_and_preserves_concurrent_update() -> T
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     let mut setup = begin(&cluster, cfg).await?;
@@ -341,7 +341,7 @@ fn conflicting_batch_retry_uses_fresh_txn_and_preserves_concurrent_update() -> T
     setup.commit().await?;
 
     let key_li: Vec<Vec<u8>> = (1..=4)
-      .map(|id| ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(id))))
+      .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
       .collect();
     let safe_ts = cluster.tso_one();
     let concurrent_value = 42_u64.to_be_bytes().to_vec();
@@ -354,7 +354,7 @@ fn conflicting_batch_retry_uses_fresh_txn_and_preserves_concurrent_update() -> T
 
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
     assert_eq!(
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(safe_ts)).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(safe_ts)).await?,
       3
     );
 
@@ -394,7 +394,7 @@ fn conflict_free_batch_deletes_in_one_commit() -> TestResult {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     let mut setup = begin(&cluster, cfg).await?;
@@ -403,7 +403,7 @@ fn conflict_free_batch_deletes_in_one_commit() -> TestResult {
     }
     setup.commit().await?;
     let key_li: Vec<Vec<u8>> = (1..=5)
-      .map(|id| ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(id))))
+      .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
       .collect();
     let safe_ts = cluster.tso_one();
 
@@ -412,7 +412,7 @@ fn conflict_free_batch_deletes_in_one_commit() -> TestResult {
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
     let prewrites_before = cluster.prewrite_call_cnt();
     assert_eq!(
-      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(safe_ts)).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, Some(safe_ts)).await?,
       5
     );
     assert_eq!(cluster.prewrite_call_cnt(), prewrites_before + 1);
@@ -435,7 +435,7 @@ fn commit_reply_loss_verifies_decision_and_later_page_clears_rest() -> TestResul
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     let total = 260_i64;
@@ -448,7 +448,7 @@ fn commit_reply_loss_verifies_decision_and_later_page_clears_rest() -> TestResul
       setup.commit().await?;
     }
     let key_li: Vec<Vec<u8>> = (1..=total)
-      .map(|id| ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(id))))
+      .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
       .collect();
     // Split inside the first page so its 256-key batch needs classic 2PC.
     assert!(
@@ -464,7 +464,7 @@ fn commit_reply_loss_verifies_decision_and_later_page_clears_rest() -> TestResul
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
 
     let (first_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &[])
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
       .await?;
     assert_eq!(first_deleted, 256);
     assert!(next.is_some());
@@ -481,7 +481,7 @@ fn commit_reply_loss_verifies_decision_and_later_page_clears_rest() -> TestResul
 
     let cursor = next.unwrap_or_default();
     let (second_deleted, next) = gc
-      .gc_ssi_epoch_page(PHYS_TABLE, None, Some(safe_ts), &cursor)
+      .gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &cursor)
       .await?;
     assert_eq!(second_deleted, (total - 256) as usize);
     assert!(next.is_none());

@@ -65,7 +65,7 @@ impl GinBackfillHost for AbortSecondPageHost {
 
 async fn seed_gin_table(cluster: &MockCluster) -> TestResult<(TableMeta, Vec<Vec<u8>>)> {
   seed_parent(cluster, 1).await?;
-  let meta = table_meta(1, 60, 61_440, None);
+  let meta = table_meta(1, 60, 61_440);
   let store = TableStore::new(meta.clone(), ColId::new(1))?;
   let mut writer = begin(cluster).await?;
   for handle in 1..=3 {

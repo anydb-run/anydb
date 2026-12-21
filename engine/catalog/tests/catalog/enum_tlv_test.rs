@@ -22,7 +22,6 @@ fn table(enum_oid: Option<u32>) -> TableMeta {
     name: "t".into(),
     pg_oid: 20_000,
     phys_table_id: 1_031,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

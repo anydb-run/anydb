@@ -3,7 +3,7 @@
 use core::{cmp::Ordering, mem::take};
 use std::time::Instant;
 
-use anydb_base::{KeyRange, KeyspaceSlot, LeaseOwnerId, ScopeId, TimeoutBudget, TimeoutKind, Tso};
+use anydb_base::{KeyRange, KeyspaceSlot, LeaseOwnerId, TimeoutBudget, TimeoutKind, Tso};
 use anydb_catalog::{
   Catalog, LeaseOwnerKind, TableLockAcquire, TableLockHolderId, TableLockScope, TableMeta,
   autoid_table_end, autoid_table_prefix, obj_key,
@@ -11,7 +11,7 @@ use anydb_catalog::{
 use anydb_cdc::{SafePointLease, SafePointRegistration};
 use anydb_kv::{GcBound, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::{row_scope_range, ssi_scope_range};
+use anydb_store::{row_range, ssi_table_range};
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 use log::warn;
@@ -56,7 +56,7 @@ impl<P: GcPd> SharedFlashbackBarrier<'_, P> {
 }
 
 impl<B: KvClient> DdlExecutor<B> {
-  /// Restores one shared (Mode A) table with a bounded transactional diff.
+  /// Restores one table with a bounded transactional diff.
   ///
   /// An exclusive durable table lock fences concurrent DML while the diff
   /// runs, and a unique per-call PD GC barrier pins the transaction safe point
@@ -78,9 +78,6 @@ impl<B: KvClient> DdlExecutor<B> {
     let DdlCall { budget, abort } = call;
     validate_table(meta)?;
     super::validate_column_li(meta)?;
-    meta.scope_id.ok_or(Error::FlashbackRejected(
-      "shared flashback requires a Mode A table",
-    ))?;
     if target_ts == 0 {
       return Err(Error::FlashbackRejected(
         "target timestamp must be non-zero",
@@ -118,9 +115,6 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<FlashbackOutcome> {
-    let scope = meta.scope_id.ok_or(Error::FlashbackRejected(
-      "shared flashback requires a Mode A table",
-    ))?;
     let current_ts = self.backend().tso().await?;
     if target_ts >= current_ts {
       return Err(Error::FlashbackRejected(
@@ -204,7 +198,6 @@ impl<B: KvClient> DdlExecutor<B> {
         &mut barrier,
         SharedDiff {
           meta,
-          scope,
           target_ts,
           current_ts,
           budget,
@@ -237,7 +230,6 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<FlashbackOutcome> {
     let SharedDiff {
       meta,
-      scope,
       target_ts,
       current_ts,
       budget,
@@ -257,7 +249,6 @@ impl<B: KvClient> DdlExecutor<B> {
       .await?
       .ok_or(Error::TableNotFound(meta.table_id.get()))?;
     if current.table_version != meta.table_version
-      || current.scope_id != meta.scope_id
       || current.column_li != meta.column_li
       || current.index_li != meta.index_li
     {
@@ -281,7 +272,6 @@ impl<B: KvClient> DdlExecutor<B> {
     )
     .await?
       && (target_meta.table_version != meta.table_version
-        || target_meta.scope_id != meta.scope_id
         || target_meta.column_li != meta.column_li
         || target_meta.index_li != meta.index_li)
     {
@@ -296,9 +286,9 @@ impl<B: KvClient> DdlExecutor<B> {
       meta.table_id.get(),
     );
     let mut writer = DiffWriter::new(self.backend(), current_ts, budget, obj, meta.table_version);
-    let mut range_li = vec![row_scope_range(meta.phys_table_id, Some(scope))];
-    range_li.extend(index_range_li(meta, scope)?);
-    range_li.push(ssi_scope_range(meta.phys_table_id, Some(scope)));
+    let mut range_li = vec![row_range(meta.phys_table_id)];
+    range_li.extend(index_range_li(meta)?);
+    range_li.push(ssi_table_range(meta.phys_table_id));
     let autoid_range = KeyRange::new(
       autoid_table_prefix(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
       autoid_table_end(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
@@ -553,7 +543,6 @@ impl<B: KvClient> SharedTableLock<B> {
 /// Inputs of one shared flashback diff.
 struct SharedDiff<'a> {
   meta: &'a TableMeta,
-  scope: ScopeId,
   target_ts: u64,
   current_ts: u64,
   budget: TimeoutBudget,

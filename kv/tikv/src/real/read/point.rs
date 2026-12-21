@@ -25,6 +25,7 @@ use crate::{
   lock::ResolvedLockCache,
   region::RegionMeta,
   txn::ReadMode,
+  usage::is_internal,
 };
 
 /// Key/value pairs returned by one region read.
@@ -47,6 +48,16 @@ struct BatchGetTask {
 }
 
 impl TiKvClient {
+  /// Adds logical read bytes only when the request belongs to an org bill.
+  pub(super) fn record_billed_read_byte(&self, request_source: Option<&str>, byte_cnt: u64) {
+    if byte_cnt == 0 || is_internal(request_source) {
+      return;
+    }
+    let mut usage = self.usage.get();
+    usage.processed_byte_cnt = usage.processed_byte_cnt.saturating_add(byte_cnt);
+    self.usage.set(usage);
+  }
+
   /// Reads one batch of keys in the caller-selected routing mode.
   ///
   /// A replica that is not ready surfaces [`KvError::DataNotReady`] to the
@@ -125,6 +136,7 @@ impl TiKvClient {
         }
       }
       let mut pair_li = Vec::with_capacity(resp.pair_li.len());
+      let mut fallback_byte = 0_u64;
       if resolve_li.is_empty() {
         for pair in resp.pair_li {
           let kvrpcpb::KvPair { error, key, value } = pair;
@@ -135,10 +147,19 @@ impl TiKvClient {
             }
             continue;
           }
+          fallback_byte = fallback_byte.saturating_add(
+            u64::try_from(key.len().saturating_add(value.len())).unwrap_or(u64::MAX),
+          );
           pair_li.push((key, value));
         }
       }
       if resolve_li.is_empty() {
+        if detail
+          .as_deref()
+          .is_none_or(|detail| detail.scan_detail_v2.is_none())
+        {
+          self.record_billed_read_byte(request_source, fallback_byte);
+        }
         self.record_extra_read_rows(
           request_source,
           detail.as_deref(),
@@ -246,6 +267,13 @@ impl TiKvClient {
         }
         let detail = resp.exec_detail_v2.as_deref();
         self.record_usage(req.request_source.as_deref(), detail);
+        if detail.is_none_or(|detail| detail.scan_detail_v2.is_none()) {
+          let value_byte = if resp.not_found { 0 } else { resp.value.len() };
+          self.record_billed_read_byte(
+            req.request_source.as_deref(),
+            u64::try_from(key.len().saturating_add(value_byte)).unwrap_or(u64::MAX),
+          );
+        }
         let fallback_rows = u64::from(!resp.not_found);
         self.record_extra_read_rows(req.request_source.as_deref(), detail, 0, fallback_rows);
         return Ok((!resp.not_found).then_some(resp.value));
@@ -415,6 +443,20 @@ impl TiKvClient {
         let detail = resp.exec_detail_v2;
         self.record_usage(req.request_source.as_deref(), detail.as_deref());
         let fallback_rows = u64::try_from(resp.pair_li.len()).unwrap_or(u64::MAX);
+        let mut fallback_byte = 0_u64;
+        if detail
+          .as_deref()
+          .is_none_or(|detail| detail.scan_detail_v2.is_none())
+        {
+          for pair in &resp.pair_li {
+            if pair.error.is_none() {
+              fallback_byte = fallback_byte.saturating_add(
+                u64::try_from(pair.key.len().saturating_add(pair.value.len())).unwrap_or(u64::MAX),
+              );
+            }
+          }
+          self.record_billed_read_byte(req.request_source.as_deref(), fallback_byte);
+        }
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
             return Err(Self::key_error(error));

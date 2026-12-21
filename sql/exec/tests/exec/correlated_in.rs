@@ -125,7 +125,6 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: usize) -> ExecResult<Pla
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: None,
     sys_col_li: Vec::new(),

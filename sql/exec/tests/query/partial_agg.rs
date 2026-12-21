@@ -457,7 +457,6 @@ fn partial_avg_plan(having_threshold: Option<&str>) -> Result<PartialPlan, Box<d
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..1,
     key_slot: None,
     sys_col_li: Vec::new(),

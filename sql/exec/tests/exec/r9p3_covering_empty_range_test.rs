@@ -41,7 +41,6 @@ fn table_meta() -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -113,7 +112,6 @@ fn covering_plan(
   build_covering_scan_plan(&CoveringCheck {
     table: meta,
     index: idx,
-    scan_scope_id: None,
     projection_li: proj,
     used_slot_li: None,
     sys_col_li: &[],
@@ -133,7 +131,6 @@ fn r9p3_dag_covering_contradictory_range_returns_empty() -> TestResult {
     let spec = IndexSpec::from_meta(
       meta.org_id,
       meta.phys_table_id,
-      meta.scope_id,
       &idx,
       None,
       None,
@@ -201,7 +198,6 @@ fn r9p3_local_covering_contradictory_range_returns_empty() -> TestResult {
     let spec = IndexSpec::from_meta(
       meta.org_id,
       meta.phys_table_id,
-      meta.scope_id,
       &idx,
       None,
       None,

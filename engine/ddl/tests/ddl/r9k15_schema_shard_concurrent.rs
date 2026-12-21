@@ -20,8 +20,8 @@ fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
     let executor_b = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let budget = TimeoutBudget::empty();
-    let meta_a = table_meta(1, 30, 4096, None);
-    let meta_b = table_meta(2, 31, 4097, None);
+    let meta_a = table_meta(1, 30, 4096);
+    let meta_b = table_meta(2, 31, 4097);
 
     let (res_a, res_b) = hio::join(
       executor_a.create_table(&meta_a, budget),

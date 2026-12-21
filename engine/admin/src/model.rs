@@ -303,6 +303,18 @@ pub struct UsageReading {
   pub write_row_cnt: u64,
   /// Closing live logical storage bytes.
   pub storage_byte: u64,
+  /// Logical bytes read from storage.
+  #[serde(default)]
+  pub read_byte: u64,
+  /// Logical bytes written to storage.
+  #[serde(default)]
+  pub write_byte: u64,
+  /// Logical business data bytes.
+  #[serde(default)]
+  pub data_byte: u64,
+  /// Logical metadata bytes.
+  #[serde(default)]
+  pub meta_byte: u64,
   /// Source confirmation completeness.
   #[serde(default)]
   pub gap: UsageGapStatus,
@@ -322,8 +334,28 @@ impl UsageReading {
       read_row_cnt,
       write_row_cnt,
       storage_byte,
+      read_byte: 0,
+      write_byte: 0,
+      data_byte: storage_byte,
+      meta_byte: 0,
       gap: UsageGapStatus::Confirmed,
     }
+  }
+
+  /// Attaches logical read and write byte counters.
+  #[must_use]
+  pub const fn with_io_byte(mut self, read_byte: u64, write_byte: u64) -> Self {
+    self.read_byte = read_byte;
+    self.write_byte = write_byte;
+    self
+  }
+
+  /// Attaches the data and metadata storage split.
+  #[must_use]
+  pub const fn with_space_split(mut self, data_byte: u64, meta_byte: u64) -> Self {
+    self.data_byte = data_byte;
+    self.meta_byte = meta_byte;
+    self
   }
 
   /// Attaches an explicit gap status.
@@ -351,6 +383,22 @@ impl UsageReading {
       total.write_row_cnt = total
         .write_row_cnt
         .checked_add(share.write_row_cnt)
+        .ok_or(Error::Snapshot)?;
+      total.read_byte = total
+        .read_byte
+        .checked_add(share.read_byte)
+        .ok_or(Error::Snapshot)?;
+      total.write_byte = total
+        .write_byte
+        .checked_add(share.write_byte)
+        .ok_or(Error::Snapshot)?;
+      total.data_byte = total
+        .data_byte
+        .checked_add(share.data_byte)
+        .ok_or(Error::Snapshot)?;
+      total.meta_byte = total
+        .meta_byte
+        .checked_add(share.meta_byte)
         .ok_or(Error::Snapshot)?;
       total.storage_byte = total
         .storage_byte

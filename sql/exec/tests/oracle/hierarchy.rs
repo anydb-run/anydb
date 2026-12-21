@@ -3,7 +3,7 @@
 use std::{cell::RefCell, collections::VecDeque, error, rc::Rc};
 
 use anydb_base::{
-  ColId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
@@ -68,7 +68,6 @@ fn table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> TableSnapshot
     name: LocalHipStr::from(String::from(name)),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(1),
     phys_table_id: 1_024 + table_id as i64,
-    scope_id: Some(ScopeId::new(7)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

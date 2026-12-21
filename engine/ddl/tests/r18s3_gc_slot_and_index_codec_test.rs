@@ -20,14 +20,14 @@ fn stamp_keyspace_uses_explicit_slot_ignoring_name_suffix() -> TestResult {
   let suffixed = cluster.codec("custom_pg")?;
   let plain = cluster.codec("plain")?;
 
-  let mut sys_task = GcTask::new(1, 1, 1_000, 1024, None, vec![table_range(1024)]);
+  let mut sys_task = GcTask::new(1, 1, 1_000, 1024, vec![table_range(1024)]);
   sys_task.stamp_keyspace(&suffixed, KeyspaceSlot::Sys);
   assert_eq!(sys_task.keyspace_id, suffixed.id().get());
   assert_eq!(sys_task.slot, KeyspaceSlot::Sys);
   let decoded_sys = GcTask::decode(&sys_task.encode()?)?;
   assert_eq!(decoded_sys.slot, KeyspaceSlot::Sys);
 
-  let mut pg_task = GcTask::new(2, 1, 1_000, 1024, None, vec![table_range(1024)]);
+  let mut pg_task = GcTask::new(2, 1, 1_000, 1024, vec![table_range(1024)]);
   pg_task.stamp_keyspace(&plain, KeyspaceSlot::Engine(EngineKind::Pg));
   assert_eq!(pg_task.keyspace_id, plain.id().get());
   assert_eq!(pg_task.slot, KeyspaceSlot::Engine(EngineKind::Pg));

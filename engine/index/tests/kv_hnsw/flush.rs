@@ -17,7 +17,6 @@ fn hnsw_flush_merges_in_batches_and_keeps_graph_searchable() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(21),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 64)?;
     for node in 0..5_u64 {
@@ -50,7 +49,6 @@ fn hnsw_independent_writers_share_state_without_losing_the_entry() -> TestResult
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(23),
-      scope_id: None,
     };
     let mut left = KvHnswIndex::new(
       MockTiKvClient::new(cluster.clone(), codec.clone()),
@@ -103,7 +101,6 @@ fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(24),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 32)?;
     for node in 0..2_u64 {
@@ -135,7 +132,6 @@ fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(51),
-      scope_id: None,
     };
     let mut left = KvHnswIndex::new(
       MockTiKvClient::new(cluster.clone(), codec.clone()),

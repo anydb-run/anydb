@@ -37,6 +37,21 @@ fn parse_match(arg_li: &[&str]) -> ArgMatches {
     .expect("arguments parse")
 }
 
+#[test]
+fn usage_user_filter_parses() {
+  let parsed = parse_match(&["usage", "user", "--user-id", "7"]);
+  let Some(("usage", usage)) = parsed.subcommand() else {
+    panic!("missing usage subcommand");
+  };
+  let Some(("user", user)) = usage.subcommand() else {
+    panic!("missing usage user subcommand");
+  };
+  assert_eq!(
+    user.get_one::<String>("user-id").map(String::as_str),
+    Some("7")
+  );
+}
+
 fn temp_path(tag: &str) -> PathBuf {
   env::temp_dir().join(format!("anydb_cli_{}_{tag}.nt", process::id()))
 }

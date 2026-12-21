@@ -257,7 +257,7 @@ fn prune_scan_matches_intersection_union_and_empty_bounds() {
     SqlType::Bool,
   );
   let point = push(&mut plan, ExprNode::And(ge, le), SqlType::Bool);
-  let pruned = prune_scan(&plan.as_ref(), Some(point), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(point), 0).expect("prune");
   assert!(pruned.full);
   let k5 = literal_key_bytes(&plan.as_ref(), SqlType::Int8, five).expect("key 5");
   let k6 = literal_key_bytes(&plan.as_ref(), SqlType::Int8, six).expect("key 6");
@@ -289,7 +289,7 @@ fn prune_scan_matches_intersection_union_and_empty_bounds() {
     SqlType::Bool,
   );
   let empty = push(&mut plan, ExprNode::And(gt_five, lt_six), SqlType::Bool);
-  let pruned = prune_scan(&plan.as_ref(), Some(empty), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(empty), 0).expect("prune");
   assert!(pruned.full);
   assert!(pruned.range_li.is_empty());
 
@@ -314,7 +314,7 @@ fn prune_scan_matches_intersection_union_and_empty_bounds() {
     SqlType::Bool,
   );
   let whole = push(&mut plan, ExprNode::Or(le, gt), SqlType::Bool);
-  let pruned = prune_scan(&plan.as_ref(), Some(whole), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(whole), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 }

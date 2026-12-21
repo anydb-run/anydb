@@ -28,7 +28,6 @@ fn table_meta(policy: TierPolicy) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -79,24 +78,23 @@ async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn 
 }
 
 fn row_byte(row: &[(ColId, OwnedDatum)]) -> Result<u64, Box<dyn error::Error>> {
+  let key_len = row_key_byte()?;
   let aad = RowKeyAad::new(
     KeyspaceId::default(),
     b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
   );
   let len = encode_row_xmin(row, 1, aad)?.len();
-  Ok(u64::try_from(len)?)
+  Ok(key_len + u64::try_from(len)?)
+}
+
+fn row_key_byte() -> Result<u64, Box<dyn error::Error>> {
+  let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
+  Ok(u64::try_from(store.row_key(&Handle::Int(1)).len())?)
 }
 
 fn index_entry(meta: &TableMeta, name: &str) -> Result<IndexEntry, Box<dyn error::Error>> {
   let index = meta.index_li.first().ok_or("index is missing")?;
-  let spec = IndexSpec::from_meta(
-    meta.org_id,
-    meta.phys_table_id,
-    meta.scope_id,
-    index,
-    None,
-    None,
-  )?;
+  let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, None, None)?;
   let handle = Handle::Int(1);
   let row = Row::new()
     .with_field(ColId::new(1), OwnedDatum::Int8(1))
@@ -110,6 +108,11 @@ fn index_entry_byte(meta: &TableMeta, name: &str) -> Result<u64, Box<dyn error::
   let entry = index_entry(meta, name)?;
   let byte = entry.key.len() + entry.value.len();
   Ok(u64::try_from(byte)?)
+}
+
+fn index_entry_key_byte(meta: &TableMeta, name: &str) -> Result<u64, Box<dyn error::Error>> {
+  let entry = index_entry(meta, name)?;
+  Ok(u64::try_from(entry.key.len())?)
 }
 
 #[test]
@@ -156,12 +159,16 @@ fn usage_tracks_row_and_savepoint_lifecycle() -> TestResult {
     let handle = Handle::Int(1);
 
     store.insert(&mut txn, &handle, &row_a())?;
-    let inserted = RawUsageDelta::new(0, 1, i64::try_from(row_byte(&row_a())?)?);
+    let insert_byte = row_byte(&row_a())?;
+    let inserted =
+      RawUsageDelta::new(0, 1, i64::try_from(insert_byte)?).with_io_byte(0, insert_byte);
     assert_eq!(txn.usage_pending(), inserted);
 
     txn.savepoint("s1")?;
     store.update(&mut txn, &handle, &row_b()).await?;
-    let updated = RawUsageDelta::new(0, 2, i64::try_from(row_byte(&row_b())?)?);
+    let update_byte = row_byte(&row_b())?;
+    let updated = RawUsageDelta::new(0, 2, i64::try_from(update_byte)?)
+      .with_io_byte(0, insert_byte + update_byte);
     assert_eq!(txn.usage_pending(), updated);
 
     txn.rollback_to_savepoint("s1").await?;
@@ -184,10 +191,13 @@ fn savepoint_release_merges_object_transitions_in_order() -> TestResult {
     let handle = Handle::Int(1);
 
     store.insert(&mut txn, &handle, &row_a())?;
+    let insert_byte = row_byte(&row_a())?;
     txn.savepoint("s1")?;
     store.update(&mut txn, &handle, &row_b()).await?;
     txn.release_savepoint("s1")?;
-    let merged = RawUsageDelta::new(0, 2, i64::try_from(row_byte(&row_b())?)?);
+    let update_byte = row_byte(&row_b())?;
+    let merged = RawUsageDelta::new(0, 2, i64::try_from(update_byte)?)
+      .with_io_byte(0, insert_byte + update_byte);
     assert_eq!(txn.usage_pending(), merged);
     assert_eq!(txn.commit().await?.usage, merged);
     Ok(())
@@ -213,12 +223,17 @@ fn update_index_bytes_keep_exact_holder_and_object_boundaries() -> TestResult {
     let update_byte = row_byte(&row_b())? + index_entry_byte(&meta, "a longer replacement value")?;
 
     store.insert(&mut txn, &handle, &row_a())?;
-    let inserted = RawUsageDelta::new(0, 1, i64::try_from(insert_byte)?);
+    let inserted =
+      RawUsageDelta::new(0, 1, i64::try_from(insert_byte)?).with_io_byte(0, insert_byte);
     assert_eq!(txn.usage_pending(), inserted);
 
     txn.savepoint("s1")?;
     store.update(&mut txn, &handle, &row_b()).await?;
-    let updated = RawUsageDelta::new(0, 2, i64::try_from(update_byte)?);
+    let update_write_byte = row_byte(&row_b())?
+      + index_entry_key_byte(&meta, "alpha")?
+      + index_entry_byte(&meta, "a longer replacement value")?;
+    let updated = RawUsageDelta::new(0, 2, i64::try_from(update_byte)?)
+      .with_io_byte(0, insert_byte + update_write_byte);
     assert_eq!(txn.usage_pending(), updated);
 
     txn.rollback_to_savepoint("s1").await?;
@@ -254,7 +269,10 @@ fn update_include_value_keeps_exact_holder_bytes() -> TestResult {
     store.update(&mut txn, &handle, &row_b()).await?;
     assert_eq!(
       txn.usage_pending(),
-      RawUsageDelta::new(0, 2, i64::try_from(update_byte)?)
+      RawUsageDelta::new(0, 2, i64::try_from(update_byte)?).with_io_byte(
+        0,
+        insert_byte + row_byte(&row_b())? + index_entry_byte(&meta, "a longer replacement value")?
+      )
     );
     assert_eq!(
       insert_byte,
@@ -283,7 +301,11 @@ fn delete_emits_exact_before_holder_including_index_bytes() -> TestResult {
 
     store.insert(&mut txn, &handle, &row_a())?;
     assert!(store.delete(&mut txn, &handle).await?);
-    assert_eq!(txn.usage_pending(), RawUsageDelta::new(0, 2, 0));
+    let delete_write = row_key_byte()? + index_entry_key_byte(&meta, "alpha")?;
+    assert_eq!(
+      txn.usage_pending(),
+      RawUsageDelta::new(0, 2, 0).with_io_byte(0, insert_byte + delete_write)
+    );
     assert!(insert_byte > 0);
     Ok(())
   })
@@ -332,6 +354,7 @@ fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
     assert_eq!(
       txn.usage_pending(),
       RawUsageDelta::new(0, 1, i64::try_from(raw_byte + entry_byte)?)
+        .with_io_byte(0, raw_byte + entry_byte)
     );
     Ok(())
   })

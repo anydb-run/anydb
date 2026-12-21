@@ -30,7 +30,7 @@ fn pipeline_instantiates_over_simulator_backend() -> TestResult {
       start_ts,
       Vec::new(),
     )
-    .with_epoch(Rc::clone(&txn), 1024, None);
+    .with_epoch(Rc::clone(&txn), 1024);
     let scan: ScanExec<MockTiKvClient> = ScanExec::Dag(dag);
     let mut phys: PhysExec<MockTiKvClient> = PhysExec::Scan(Box::new(scan));
     let state: Rc<RefCell<SequenceState<MockTiKvClient>>> =

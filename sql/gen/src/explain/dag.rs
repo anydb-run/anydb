@@ -1,6 +1,6 @@
 //! TiKV coprocessor DAG model derived from the real pushdown decision.
 
-use anydb_base::{KeyBound, ScopeId};
+use anydb_base::KeyBound;
 use anydb_plan::opt::{DagRuntimeStat, PushdownPlan, ReplicaRead as PlanReplicaRead, TiKvExec};
 
 /// One operator packed into the TiKV coprocessor DAG.
@@ -29,13 +29,11 @@ impl TiKvOperator {
   }
 }
 
-/// Mode A clamped key range shipped to TiKV.
+/// Key range shipped to TiKV.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRangeDetail {
   /// Physical table id.
   pub table_id: i64,
-  /// Mode A scope id, or zero for Mode B.
-  pub scope_id: u64,
   /// Inclusive lower key, rendered as hex.
   pub start_key: String,
   /// Exclusive upper key, rendered as hex.
@@ -255,31 +253,25 @@ fn operator_li(push: &PushdownPlan) -> Vec<TiKvOperator> {
       TiKvExec::TableScan {
         desc,
         primary_col_id_li,
-        scope_id,
       } => TiKvOperator::new("TableScan")
         .with_detail("desc", desc.to_string())
-        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string())
         .with_detail("handle_col_cnt", primary_col_id_li.len().to_string()),
       TiKvExec::IndexScan {
         desc,
         index_id,
         primary_col_id_len,
-        scope_id,
         ..
       } => TiKvOperator::new("IndexScan")
         .with_detail("index_id", index_id.get().to_string())
         .with_detail("desc", desc.to_string())
-        .with_detail("handle_col_len", primary_col_id_len.to_string())
-        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
+        .with_detail("handle_col_len", primary_col_id_len.to_string()),
       TiKvExec::IndexLookUp {
         index_id,
         primary_col_id_len,
-        scope_id,
         ..
       } => TiKvOperator::new("IndexLookUp")
         .with_detail("index_id", index_id.get().to_string())
-        .with_detail("handle_col_len", primary_col_id_len.to_string())
-        .with_detail("scope_id", scope_id.map_or(0, ScopeId::get).to_string()),
+        .with_detail("handle_col_len", primary_col_id_len.to_string()),
       TiKvExec::Selection { pred_li } => {
         TiKvOperator::new("Selection").with_detail("predicates", pred_li.len().to_string())
       }
@@ -321,13 +313,11 @@ fn range_detail_li(push: &PushdownPlan) -> Vec<KeyRangeDetail> {
   let table_id = push
     .scan_table_id
     .map_or(0, |table| i64::try_from(table.get()).unwrap_or(i64::MAX));
-  let scope_id = push.scope_id.map_or(0, ScopeId::get);
   push
     .range_li
     .iter()
     .map(|range| KeyRangeDetail {
       table_id,
-      scope_id,
       start_key: bound_hex(&range.begin),
       end_key: bound_hex(&range.end),
     })

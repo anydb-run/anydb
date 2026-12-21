@@ -154,7 +154,6 @@ The `LEAKPROOF` barrier splits the policy predicate into two parts:
 
 User-supplied non-leakproof conditions are never evaluated before the policy predicate; `1 / (secret - 10)` cannot see rows hidden by the policy. `AND` is split term by term, and if any `OR` branch is non-leakproof, the entire `OR` stays local.
 
-In Mode A, the `_scope_id` predicate is always added to `using` and `check`, and is positioned under `BYPASSRLS`. Superusers can only cross rows within the same database, not across organizations.
 
 The plan cache key `PlanCacheKey { role_id, bypass_rls, policy_version, mode_a_scope }` includes the effective role after resolving the view's security context, plus the Mode A scope baked into the predicate. A `SECURITY DEFINER` view matches policies as the owner role and explicitly carries the owner's `bypass_rls`/`is_owner` flags via `SecurityMode::definer`, so even a caller holding `BYPASSRLS` or table-owner identity cannot escalate privileges through the function; `SECURITY INVOKER` uses the caller's own flags.
 

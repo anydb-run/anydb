@@ -261,7 +261,6 @@ pub fn table_with(
     name: LocalHipStr::from("t"),
     pg_oid: 16_384,
     phys_table_id: 1,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

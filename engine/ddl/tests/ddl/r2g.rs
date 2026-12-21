@@ -71,7 +71,7 @@ fn table_locks_isolate_tables_instead_of_whole_shards() -> TestResult {
 
 #[test]
 fn gc_task_v7_is_big_endian_and_rejects_old_envelope() -> TestResult {
-  let mut task = GcTask::new(7, 3, 90, 1024, None, vec![(vec![b'a'], vec![b'z'])]);
+  let mut task = GcTask::new(7, 3, 90, 1024, vec![(vec![b'a'], vec![b'z'])]);
   task.drop_ts = 100;
   let raw = task.encode()?;
   assert_eq!(raw[0], 7, "version 7 envelope");
@@ -142,47 +142,26 @@ fn dropping_a_table_removes_every_ssi_range_epoch() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let budget = TimeoutBudget::empty();
-    // Keep a peer Mode A scope alive on the same shared physical table so we
-    // verify drop removes only the target scope's SSI range-epoch metadata.
-    let peer_meta = table_meta(1, 29, 4097, Some(1));
-    executor.create_table(&peer_meta, budget).await?;
-    let peer_ssi_key = ssi_write_key(
-      peer_meta.phys_table_id,
-      peer_meta.scope_id,
-      &row_prefix(peer_meta.phys_table_id, peer_meta.scope_id),
-    );
-    catalog
-      .put_raw(&peer_ssi_key, &5_u64.to_be_bytes(), budget)
-      .await?;
-
-    for (table_id, phys_table_id, scope) in [(30, 4096, None), (31, 4097, Some(9))] {
-      let mut meta = table_meta(1, table_id, phys_table_id, scope);
-      meta.name = format!("t{table_id}").into();
-      executor.create_table(&meta, budget).await?;
-      let scope_id = meta.scope_id;
-      let mut key_li = Vec::new();
-      for id in [1_i64, 42, 1000] {
-        let mut row_key = row_prefix(meta.phys_table_id, scope_id);
-        row_key.extend_from_slice(&anydb_tuple::encode_i64(id));
-        key_li.push(ssi_write_key(meta.phys_table_id, scope_id, &row_key));
-      }
-      key_li.push(ssi_write_key(meta.phys_table_id, scope_id, b"raw-epoch"));
-      for key in &key_li {
-        catalog.put_raw(key, &1_u64.to_be_bytes(), budget).await?;
-      }
-      executor.drop_table(&meta, budget).await?;
-      for key in &key_li {
-        assert!(
-          catalog.get_raw(key, budget).await?.is_none(),
-          "a dropped table must not leak any SSI range-epoch key"
-        );
-      }
+    let mut meta = table_meta(1, 30, 4096);
+    meta.name = "t30".into();
+    executor.create_table(&meta, budget).await?;
+    let mut key_li = Vec::new();
+    for id in [1_i64, 42, 1000] {
+      let mut row_key = row_prefix(meta.phys_table_id);
+      row_key.extend_from_slice(&anydb_tuple::encode_i64(id));
+      key_li.push(ssi_write_key(meta.phys_table_id, &row_key));
     }
-    assert_eq!(
-      catalog.get_raw(&peer_ssi_key, budget).await?.as_deref(),
-      Some(5_u64.to_be_bytes().as_slice()),
-      "dropping a sibling Mode A scope must preserve other scopes' SSI metadata"
-    );
+    key_li.push(ssi_write_key(meta.phys_table_id, b"raw-epoch"));
+    for key in &key_li {
+      catalog.put_raw(key, &1_u64.to_be_bytes(), budget).await?;
+    }
+    executor.drop_table(&meta, budget).await?;
+    for key in &key_li {
+      assert!(
+        catalog.get_raw(key, budget).await?.is_none(),
+        "a dropped table must not leak any SSI range-epoch key"
+      );
+    }
     Ok(())
   })
 }
@@ -196,13 +175,13 @@ fn dropping_a_table_purges_multiple_ssi_epoch_pages() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let budget = TimeoutBudget::empty();
-    let meta = table_meta(1, 40, 4100, None);
+    let meta = table_meta(1, 40, 4100);
     executor.create_table(&meta, budget).await?;
     let mut key_li = Vec::new();
     for id in 0..1_100_i64 {
-      let mut row_key = row_prefix(meta.phys_table_id, meta.scope_id);
+      let mut row_key = row_prefix(meta.phys_table_id);
       row_key.extend_from_slice(&anydb_tuple::encode_i64(id));
-      let key = ssi_write_key(meta.phys_table_id, meta.scope_id, &row_key);
+      let key = ssi_write_key(meta.phys_table_id, &row_key);
       catalog.put_raw(&key, &1_u64.to_be_bytes(), budget).await?;
       key_li.push(key);
     }
@@ -223,7 +202,7 @@ fn large_sql_range_still_uses_range_destruction() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let meta = table_meta(1, 1, 1024, None);
+    let meta = table_meta(1, 1, 1024);
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(0), &row_a())?;

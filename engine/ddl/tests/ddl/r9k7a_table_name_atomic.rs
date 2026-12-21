@@ -47,7 +47,7 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
     let budget = TimeoutBudget::empty();
     let org_id = OrgId::new(1);
 
-    let mut meta = table_meta(1, 40, 8192, None);
+    let mut meta = table_meta(1, 40, 8192);
     meta.name = "orders".into();
     executor.create_table(&meta, budget).await?;
     assert!(
@@ -72,7 +72,7 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
     );
 
     // A concurrent duplicate name cannot overwrite the existing table.
-    let mut dup = table_meta(1, 41, 8193, None);
+    let mut dup = table_meta(1, 41, 8193);
     dup.name = "orders".into();
     assert!(
       executor.create_table(&dup, budget).await.is_err(),
@@ -112,7 +112,7 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
     assert!(name_rows(&cluster, budget).await?.is_empty());
 
     // The freed name can be reused by a fresh descriptor.
-    let mut next = table_meta(1, 42, 8194, None);
+    let mut next = table_meta(1, 42, 8194);
     next.name = "orders".into();
     executor.create_table(&next, budget).await?;
     assert_eq!(
@@ -163,9 +163,9 @@ fn r9k7a_concurrent_same_name_create_has_one_winner() -> TestResult {
     let exec_b = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let budget = TimeoutBudget::empty();
 
-    let mut meta_a = table_meta(1, 50, 9000, None);
+    let mut meta_a = table_meta(1, 50, 9000);
     meta_a.name = "race".into();
-    let mut meta_b = table_meta(1, 51, 9001, None);
+    let mut meta_b = table_meta(1, 51, 9001);
     meta_b.name = "race".into();
     let (res_a, res_b) = hio::join(
       exec_a.create_table(&meta_a, budget),

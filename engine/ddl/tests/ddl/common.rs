@@ -5,7 +5,7 @@ use std::{cell::Cell, io::Error as IoError, rc::Rc, time::Instant};
 
 use anydb_base::{
   AdaptiveWindow, ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId,
-  ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, Error as CatalogError, FIRST_NORMAL_TXID, FIRST_USER_OID, GcLease,
@@ -177,7 +177,7 @@ pub fn drain_run(stamp: GcLeaseStamp, abort: &AbortToken) -> GcDrain<'_> {
 
 /// A finalized SQL task covering its own physical table.
 pub fn table_gc_task(id: u64, phys: i64, drop_ts: u64) -> GcTask {
-  let mut task = GcTask::new(id, 1, 1_000, phys, None, vec![table_range(phys)]);
+  let mut task = GcTask::new(id, 1, 1_000, phys, vec![table_range(phys)]);
   task.drop_ts = drop_ts;
   task
 }
@@ -224,7 +224,7 @@ pub async fn drained(
 }
 
 /// Descriptor shared by most fixtures.
-pub fn table_meta(org: u64, table_id: u64, phys: i64, scope: Option<u64>) -> TableMeta {
+pub fn table_meta(org: u64, table_id: u64, phys: i64) -> TableMeta {
   TableMeta {
     org_id: OrgId::new(org),
     db_id: DatabaseId::new(DB_ID),
@@ -233,7 +233,6 @@ pub fn table_meta(org: u64, table_id: u64, phys: i64, scope: Option<u64>) -> Tab
     name: "t".into(),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(u32::MAX),
     phys_table_id: phys,
-    scope_id: scope.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

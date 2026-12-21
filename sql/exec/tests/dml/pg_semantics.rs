@@ -500,7 +500,6 @@ fn dml_correlated_subqueries_are_classified_as_per_row() {
   plan.node_li.push(PlanNode::Insert(Box::new(InsertNode {
     table_id: TableId::new(4),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..0,
     source_plan: None,
     source_li: 0..1,

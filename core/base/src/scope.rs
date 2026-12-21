@@ -3,7 +3,7 @@
 //! TiKV API v2 reserves the leading `b'x'` byte plus a 24-bit big-endian
 //! `keyspace_id` (`0..=0x00FF_FFFF`, 4 bytes total) for cluster-level isolation.
 //! Unlimited `u64` orgs, databases and schemas live *inside* that root scope
-//! via physical table IDs (Mode B) or comparable `_scope_id` handles (Mode A).
+//! via physical table IDs.
 
 use core::ops::Deref;
 
@@ -157,8 +157,6 @@ pub enum RootScope {
   Default,
   /// Named API v2 keyspace resolved via PD `Keyspace/LoadKeyspace`.
   Named(LocalHipStr<'static>),
-  /// Explicit numeric 24-bit API v2 keyspace ID.
-  Id(KeyspaceId),
 }
 
 impl RootScope {
@@ -181,12 +179,11 @@ impl RootScope {
     Ok(Self::Named(LocalHipStr::from(name)))
   }
 
-  /// Returns the keyspace name if [`RootScope::Default`] or [`RootScope::Named`].
+  /// Returns the keyspace name.
   pub fn keyspace_name(&self) -> Option<&str> {
     match self {
       Self::Default => Some(DEFAULT_KEYSPACE_PREFIX),
       Self::Named(name) => Some(name.as_str()),
-      Self::Id(_) => None,
     }
   }
 }

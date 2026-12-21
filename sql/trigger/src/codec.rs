@@ -85,7 +85,7 @@ pub(crate) fn encode_after_segment(item_li: &[AfterEvent]) -> Result<Vec<u8>, En
       | (u8::from(item.old.is_some()) << 2)
       | (u8::from(item.new.is_some()) << 3);
     out.push(flags);
-    out.extend_from_slice(&item.scope_id.to_le_bytes());
+    out.extend_from_slice(&item.queue_scope.to_le_bytes());
     out.extend_from_slice(&item.target_col_li_idx.to_le_bytes());
     if let Some(old) = &item.old {
       encode_row(old, &mut out)?;
@@ -117,7 +117,7 @@ pub(crate) fn decode_after_segment(raw: &[u8]) -> Result<Vec<AfterEvent>, Engine
     };
     let has_old = flags & 0x04 != 0;
     let has_new = flags & 0x08 != 0;
-    let scope_id = take_u32(raw_body, &mut offset)?;
+    let queue_scope = take_u32(raw_body, &mut offset)?;
     let target_col_li_idx = take_u32(raw_body, &mut offset)?;
     let old = if has_old {
       Some(decode_row(raw_body, &mut offset)?)
@@ -130,7 +130,7 @@ pub(crate) fn decode_after_segment(raw: &[u8]) -> Result<Vec<AfterEvent>, Engine
       None
     };
     item_li.push(AfterEvent {
-      scope_id,
+      queue_scope,
       event,
       target_col_li_idx,
       old,

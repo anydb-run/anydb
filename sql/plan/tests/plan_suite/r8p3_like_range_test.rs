@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use std::borrow::Cow;
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, IndexId, KeyBound, KeyRange, OrgId, SchemaId, ScopeId, SqlType,
+  ColId, DatabaseId, Datum, IndexId, KeyBound, KeyRange, OrgId, SchemaId, SqlType,
   TableId, TierPolicy,
 };
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
@@ -135,7 +135,7 @@ fn r8p3_like_constant_patterns_keep_the_expected_depth() {
     let col = column(&mut plan, SqlType::Text);
     let lit = expr_id(&mut plan, ExprNode::Text(pattern), SqlType::Text);
     let pred = compare(&mut plan, BinaryOp::Like, col, lit);
-    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
     assert_eq!(pruned.full, full, "pattern {pattern:?}");
     if unprunable {
       assert_eq!(
@@ -155,7 +155,7 @@ fn r8p3_exhaustive_short_patterns_contain_every_match() {
   for pattern in &patterns {
     let (plan, pred) = like_param_plan(pattern);
     let plan_ref = plan.as_ref();
-    let pruned = prune_scan(&plan_ref, Some(pred), 0, None).expect("prune");
+    let pruned = prune_scan(&plan_ref, Some(pred), 0).expect("prune");
     for text in &texts {
       let col_li = [Datum::Text(text.as_str())];
       let param_li = [Datum::Text(pattern.as_str())];
@@ -195,7 +195,7 @@ fn r8p3_literals_on_the_left_of_like_never_prune() {
   let col = column(&mut plan, SqlType::Text);
   let lit = expr_id(&mut plan, ExprNode::Text("ab%"), SqlType::Text);
   let pred = compare(&mut plan, BinaryOp::Like, lit, col);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(!pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 
@@ -207,7 +207,7 @@ fn r8p3_literals_on_the_left_of_like_never_prune() {
   let lit_b = expr_id(&mut plan, ExprNode::Text("cd%"), SqlType::Text);
   let right = compare(&mut plan, BinaryOp::Like, lit_b, col_b);
   let pred = expr_id(&mut plan, ExprNode::And(left, right), SqlType::Bool);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(
     !pruned.full,
     "reversed LIKE conjuncts must keep the original predicate"
@@ -222,7 +222,7 @@ fn r8p3_literals_on_the_left_of_like_never_prune() {
   let lit_b = expr_id(&mut plan, ExprNode::Text("cd%"), SqlType::Text);
   let right = compare(&mut plan, BinaryOp::Like, col_b, lit_b);
   let pred = expr_id(&mut plan, ExprNode::And(left, right), SqlType::Bool);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert!(pruned.range_li.is_empty());
 
@@ -234,7 +234,7 @@ fn r8p3_literals_on_the_left_of_like_never_prune() {
   let lit_b = expr_id(&mut plan, ExprNode::Text("cd%"), SqlType::Text);
   let right = compare(&mut plan, BinaryOp::Like, col_b, lit_b);
   let pred = expr_id(&mut plan, ExprNode::Or(left, right), SqlType::Bool);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(pruned.range_li.len(), 2);
 }
@@ -252,7 +252,7 @@ fn r8p3_reversed_comparisons_remain_prunable() {
     let col = column(&mut plan, SqlType::Int8);
     let lit = expr_id(&mut plan, ExprNode::Int8(7), SqlType::Int8);
     let pred = compare(&mut plan, op, lit, col);
-    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
     assert!(pruned.full, "op {op:?} must still commute");
     assert_eq!(pruned.range_li.len(), 1);
     assert!(!pruned.range_li[0].is_empty());
@@ -271,7 +271,7 @@ fn r8p3_like_params_resolve_bound_values_and_leave_unbound_unpruned() {
 
   let bound = [Some(ParamValue::Text("ab%"))];
   let pruned =
-    keyrange::prune_scan_with_params(&plan.as_ref(), Some(pred), 0, None, &bound).expect("prune");
+    keyrange::prune_scan_with_params(&plan.as_ref(), Some(pred), 0, &bound).expect("prune");
   assert!(pruned.full);
   assert_eq!(pruned.range_li.len(), 1);
   assert!(pruned.range_li[0].contains(&text_key("ab%")));
@@ -279,7 +279,7 @@ fn r8p3_like_params_resolve_bound_values_and_leave_unbound_unpruned() {
 
   let unbound = [None];
   let pruned =
-    keyrange::prune_scan_with_params(&plan.as_ref(), Some(pred), 0, None, &unbound).expect("prune");
+    keyrange::prune_scan_with_params(&plan.as_ref(), Some(pred), 0, &unbound).expect("prune");
   assert!(!pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 }
@@ -290,7 +290,7 @@ fn r8p3_null_like_pattern_never_prunes() {
   let col = column(&mut plan, SqlType::Text);
   let null = expr_id(&mut plan, ExprNode::Null, SqlType::Text);
   let pred = compare(&mut plan, BinaryOp::Like, col, null);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(!pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 }
@@ -302,7 +302,6 @@ fn like_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "like_orders",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1036,
     col_li: &[
       ("id", SqlType::Int8),
@@ -363,7 +362,6 @@ fn like_scan_plan(table: &TableSnapshot) -> Result<(PlanIr, PlanId), Error> {
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: table.meta.table_id,
     schema_sig: 1,
-    scope_id: table.meta.scope_id,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -461,7 +459,6 @@ fn r8p3_index_merge_keeps_forward_like_range() -> Result<(), Error> {
   let mut expected = index_prefix(
     table.meta.phys_table_id,
     IndexId::new(201),
-    table.meta.scope_id,
   )
   .map_err(|_| Error::Internal("index prefix"))?;
   expected.extend_from_slice(&text_key("ab"));

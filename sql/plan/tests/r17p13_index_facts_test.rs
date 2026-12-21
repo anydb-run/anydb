@@ -4,7 +4,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, IndexState,
@@ -53,7 +53,6 @@ fn build_meta(index_li: Vec<IndexMeta>) -> TableMeta {
     name: LocalHipStr::from("event"),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1,
-    scope_id: Some(ScopeId::new(1)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

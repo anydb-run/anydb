@@ -86,6 +86,5 @@ fn main() -> Result<(), anydb_tuple::Error> {
 - Row key: `b't' || encode_i64(table_id) || b"_r" || handle`.
 - Index key: `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id) || column_values || [handle]`.
 - `encode_common_handle_index_value`: `IndexValueForClusteredIndexVersion1`, encoded as `tail_len | 125 | 1 | 127 | u16_be(length) | handle`; when the length is 9 bytes or fewer, TiKV may misread it as the legacy encoding, so overly short handles are rejected.
-- `encode_scope_datum`: in Mode A, `_scope_id` is encoded as `[0x04, u64_be(scope_id)]`; `scope_range` / `scope_index_range` yields the half-open interval for that scope, with an upper bound of `u64::MAX` encoded as `[0x05]`.
 - `encode_memcmp` / `decode_memcmp`: TiKV in-memory comparable strings, grouped in 8-byte blocks, zero-padded, and followed by a `0xFF - pad_bytes` marker.
 

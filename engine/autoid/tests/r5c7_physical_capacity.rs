@@ -197,7 +197,7 @@ fn phys_extent_domain_stays_strictly_below_2_to_30_while_64bit_table_encodes_cle
         assert!(range_end.is_empty());
       }
 
-      let mut row_key = row_prefix(id, None);
+      let mut row_key = row_prefix(id);
       row_key.extend_from_slice(b"row");
       assert!(row_key.starts_with(&bound));
       let col_key = AutoIdKey::column(1, 1, u64::try_from(id)?, 1);

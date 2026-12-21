@@ -65,7 +65,6 @@ fn build_ordered_scan_plan(with_limit: Option<i64>) -> Result<BuiltPlan, Box<dyn
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(TABLE_ID),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: None,
     sys_col_li: Vec::new(),

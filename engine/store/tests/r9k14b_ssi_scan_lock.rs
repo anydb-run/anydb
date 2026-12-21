@@ -29,7 +29,7 @@ fn r9k14b_unsupported_scan_lock_fails_serializable_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     let mut reader = begin(&cluster, cfg.clone()).await?;
@@ -58,7 +58,7 @@ fn r9k14b_real_lock_conflict_still_reports_serialization() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     let mut setup = begin(&cluster, cfg.clone()).await?;
@@ -92,7 +92,7 @@ fn r9k14b_conflict_free_serializable_commit_succeeds() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
     let lo = Handle::Int(1).encode_handle();

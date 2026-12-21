@@ -8,7 +8,6 @@ anydb's unbounded `u64` directory, dual-mode physical layout, and millisecond-le
 
 The four-level `OrgId -> DatabaseId -> SchemaId -> TableId` namespace has no upper limit. Metadata is stored in reserved system tables where `phys_table_id` ranges from `1..=1023`. Individual objects are queried on demand, and in-memory residency scales only with the number of hot tables.
 
-The directory supports two physical forms simultaneously. Mode A lets multiple logical tables share a single template physical table, using a globally unique `scope_id` as a leading isolation prefix. Mode B assigns each table its own independent `phys_table_id`. After a DDL commit, the CDC metadata stream broadcasts fixed-length invalidation messages, and each SQL core precisely evicts a single cache entry without triggering a full rebuild.
 
 - [Usage](#usage)
 - [Interfaces](#interfaces)
@@ -47,8 +46,6 @@ All system tables follow the `b't' || encode_i64(id) || b"_r"` format and can di
 
 ### Dual-mode physical layout
 
-- When `TableMeta::scope_id` is `Some`, Mode A is in effect: the leading `Datum::U64` is encoded as `[0x04, u64_be(scope_id)]`, and `scope_range` yields the exact boundary `[scope, scope + 1)`.
-- When `scope_id` is `None`, Mode B is in effect: `phys_table_id` falls in `1024..=i64::MAX`.
 - Physical tables, schemas, views, sequences, OIDs, row numbers, GIN document numbers, GC task numbers, and DDL job numbers are all allocated via `anydb_autoid`'s stateless monotonic window. All compute nodes share the same watermark row.
 
 ### Caching and invalidation
@@ -60,7 +57,6 @@ All system tables follow the `b't' || encode_i64(id) || b"_r"` format and can di
 
 ### Metadata model
 
-- `TableMeta`: `pg_oid`, `phys_table_id`, `scope_id`, `temporary`, `unlogged`, `replica_identity`, `relallfrozen`, `table_version`, columns, constraints, and indexes.
 - `ColumnMeta`: `col_id >= 1`; `default_val` supports zero-rewrite column addition in Row v2; `attgenerated` distinguishes between regular, stored-generated, and virtual-generated columns.
 - `ConstraintMeta`: Supports first-class `NOT NULL` constraints in PostgreSQL 17+ (`contype = 'n'`), as well as `conenforced` and `conperiod`.
 - `IndexMeta`: Stores the byte representation of the ordinality expression, `nulls_not_distinct`, `INCLUDE` columns, and online status.

@@ -11,6 +11,7 @@ use std::{
 use anydb_base::Tso;
 use hio::{
   Either, JoinHandle, select,
+  chan::{TryRecvErr, oneshot::OneshotRx},
   sync::{Notify, TryRecvError, mpsc},
   time::{timeout_at, try_now_ns},
   try_spawn_local,
@@ -106,6 +107,17 @@ pub trait TsoSource {
   ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
     None
   }
+
+  /// Enqueues one batch synchronously onto a lock-free cross-core FIFO ring.
+  ///
+  /// Returning `None` lets the batcher fall back to the async path when the
+  /// ring is under backpressure.
+  fn try_enqueue_tso_batch_oneshot(
+    &self,
+    _count: u32,
+  ) -> Option<OneshotRx<KvResult<TsoAlloc>>> {
+    None
+  }
 }
 
 impl<T: TsoSource + ?Sized> TsoSource for Rc<T> {
@@ -119,15 +131,51 @@ impl<T: TsoSource + ?Sized> TsoSource for Rc<T> {
   ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
     (**self).try_enqueue_tso_batch(count)
   }
+
+  fn try_enqueue_tso_batch_oneshot(&self, count: u32) -> Option<OneshotRx<KvResult<TsoAlloc>>> {
+    (**self).try_enqueue_tso_batch_oneshot(count)
+  }
 }
 
 /// Waiter channel of one queued timestamp request.
 type Waiter = mpsc::Sender<KvResult<u64>>;
 
+/// Result channel of one dispatched batch, either the legacy mpsc receiver
+/// returned by [`TsoSource::try_enqueue_tso_batch`] or the lock-free oneshot
+/// receiver used by the cross-core TSO mesh.
+enum BatchResultRx {
+  Mpsc(mpsc::Receiver<KvResult<TsoAlloc>>),
+  Oneshot(OneshotRx<KvResult<TsoAlloc>>),
+}
+
+impl BatchResultRx {
+  fn try_recv(&mut self) -> Option<KvResult<TsoAlloc>> {
+    match self {
+      Self::Mpsc(rx) => match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Closed) => Some(Err(KvError::RegionError(TXT_TASK_CLOSED))),
+      },
+      Self::Oneshot(rx) => match rx.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvErr::Empty) => None,
+        Err(TryRecvErr::Closed) => Some(Err(KvError::RegionError(TXT_TASK_CLOSED))),
+      },
+    }
+  }
+
+  async fn recv(&mut self) -> Option<KvResult<TsoAlloc>> {
+    match self {
+      Self::Mpsc(rx) => rx.recv().await,
+      Self::Oneshot(rx) => (&mut *rx).await.ok(),
+    }
+  }
+}
+
 /// One dispatched batch waiting for its source call to finish.
 struct InflightBatch {
   start_ns: Option<u64>,
-  result_rx: mpsc::Receiver<KvResult<TsoAlloc>>,
+  result_rx: BatchResultRx,
   waiter_li: Vec<Waiter>,
 }
 
@@ -167,14 +215,9 @@ impl<S: TsoSource + 'static> BatchState<S> {
       // Deliver completed batches in dispatch order. A later batch that
       // finished first stays buffered in its own channel until its turn.
       while !inflight.is_empty() {
-        let ready = match inflight.front_mut() {
-          Some(front) => match front.result_rx.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Closed) => Some(Err(KvError::RegionError(TXT_TASK_CLOSED))),
-          },
-          None => None,
-        };
+        let ready = inflight
+          .front_mut()
+          .and_then(|front| front.result_rx.try_recv());
         let Some(result) = ready else {
           break;
         };
@@ -280,12 +323,20 @@ impl<S: TsoSource + 'static> BatchState<S> {
     waiter_li: Vec<Waiter>,
   ) {
     let count = u32::try_from(waiter_li.len()).unwrap_or(u32::MAX);
+    if let Some(result_rx) = self.source.try_enqueue_tso_batch_oneshot(count) {
+      inflight.push_back(InflightBatch {
+        start_ns: now_ns(),
+        result_rx: BatchResultRx::Oneshot(result_rx),
+        waiter_li,
+      });
+      return;
+    }
     if let Some(enqueued) = self.source.try_enqueue_tso_batch(count) {
       match enqueued {
         Ok(result_rx) => {
           inflight.push_back(InflightBatch {
             start_ns: now_ns(),
-            result_rx,
+            result_rx: BatchResultRx::Mpsc(result_rx),
             waiter_li,
           });
         }
@@ -306,7 +357,7 @@ impl<S: TsoSource + 'static> BatchState<S> {
         handle.detach();
         inflight.push_back(InflightBatch {
           start_ns,
-          result_rx,
+          result_rx: BatchResultRx::Mpsc(result_rx),
           waiter_li,
         });
       }

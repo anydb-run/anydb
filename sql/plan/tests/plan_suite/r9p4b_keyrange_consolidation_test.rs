@@ -4,7 +4,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, KeyRange, OrgId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, IndexId, KeyBound, KeyRange, OrgId, SchemaId, SqlType, TableId,
   TierPolicy,
 };
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
@@ -32,7 +32,6 @@ fn plan_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "consolidate",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1034,
     col_li: &[
       ("id", SqlType::Int8),
@@ -89,7 +88,6 @@ fn scan_plan(table: &TableSnapshot) -> Result<(PlanIr, PlanId), Error> {
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: table.meta.table_id,
     schema_sig: 1,
-    scope_id: table.meta.scope_id,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -115,7 +113,7 @@ fn r9p4b_gt_excluded_lower_matches_logical_successor_bytes() {
       "value {value}"
     );
     let pred = compare(&mut plan, BinaryOp::Gt, col, literal);
-    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
     assert!(pruned.full);
     assert_eq!(
       pruned.range_li,
@@ -134,7 +132,7 @@ fn r9p4b_like_prefix_matches_shared_bounds() {
   let col = column(&mut plan, 0, SqlType::Text);
   let pattern = expr(&mut plan, ExprNode::Text("abc%"), SqlType::Text).expect("pattern");
   let pred = compare(&mut plan, BinaryOp::Like, col, pattern);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   let lower_lit = expr(&mut plan, ExprNode::Text("abc"), SqlType::Text).expect("lower");
   let upper_lit = expr(&mut plan, ExprNode::Text("abd"), SqlType::Text).expect("upper");
@@ -183,14 +181,13 @@ fn r9p4b_index_merge_excluded_lower_matches_prune_scan() -> Result<(), Error> {
   let col = column(&mut expected_plan, 0, SqlType::Int8);
   let lit = expr(&mut expected_plan, ExprNode::Int8(255), SqlType::Int8)?;
   let pred = compare(&mut expected_plan, BinaryOp::Gt, col, lit);
-  let pruned = prune_scan(&expected_plan.as_ref(), Some(pred), 0, None)?;
+  let pruned = prune_scan(&expected_plan.as_ref(), Some(pred), 0)?;
   let KeyBound::Included(expected_col) = &pruned.range_li[0].begin else {
     panic!("expected included lower bound");
   };
   let prefix = index_prefix(
     table.meta.phys_table_id,
     IndexId::new(201),
-    table.meta.scope_id,
   )
   .map_err(|_| Error::Internal("index prefix"))?;
   let mut expected = prefix;

@@ -22,11 +22,7 @@ fn row(name: &str) -> Row {
 }
 
 fn local_spec(phys_table_id: i64) -> IndexSpec {
-  IndexSpec::new(
-    OrgId::new(1),
-    phys_table_id,
-    None,
-    IndexId::new(4),
+  IndexSpec::new(OrgId::new(1), phys_table_id, IndexId::new(4),
     vec![ColId::new(1)],
   )
 }

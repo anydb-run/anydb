@@ -15,7 +15,7 @@ mod support;
 use support::{TestResult, begin, table_meta};
 
 fn unique_meta(nulls_not_distinct: bool, with_include: bool) -> TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
     ColumnMeta::new(ColId::new(2), "code", SqlType::Text),

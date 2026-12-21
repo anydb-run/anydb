@@ -5,7 +5,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  ColId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta, TxIdAllocator};
 use anydb_exec::{
@@ -36,7 +36,6 @@ fn table_meta() -> TableMeta {
     name: LocalHipStr::from(String::from("M")),
     pg_oid: FIRST_USER_OID + 19,
     phys_table_id: 1_043,
-    scope_id: Some(ScopeId::new(7)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

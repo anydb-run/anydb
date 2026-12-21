@@ -83,7 +83,7 @@ pub use hash::{
 };
 pub use id::{
   ColId, DatabaseId, HandleKind, IndexId, Oid, OrgId, OrgScope, PhysExtent, PrivFlag, RoleId,
-  RoleScope, SchemaId, ScopeId, StorageEpoch, TableId, UserId, UserOrgId,
+  RoleScope, SchemaId, StorageEpoch, TableId, UserId, UserOrgId,
 };
 pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{
@@ -146,7 +146,9 @@ pub use tier::{StorageTier, TierPolicy, TierWritePolicy};
 pub use timeout::{
   EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, resolve_conn_limit,
 };
-pub use usage::RawUsageDelta;
+pub use usage::{
+  MetaUsageDelta, MetaUsageSink, RawUsageDelta, record_meta_usage_delta, set_meta_usage_sink,
+};
 pub use vector::{VectorBracket, parse_vector_text};
 pub use version::{TSO_LOGICAL_BIT, Tso, tso_physical_ms};
 pub use weighted_sieve::WeightedSieve;

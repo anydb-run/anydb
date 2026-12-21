@@ -128,6 +128,7 @@ impl TiKvClient {
         let source = Some(req.request_source.as_str());
         let mut retry = false;
         let mut accepted_cnt = 0_u64;
+        let mut accepted_byte = 0_u64;
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
             match Self::key_error(error) {
@@ -147,6 +148,9 @@ impl TiKvClient {
             }
           }
           region_cursor = next_key(&pair.key);
+          accepted_byte = accepted_byte.saturating_add(
+            u64::try_from(pair.key.len().saturating_add(pair.value.len())).unwrap_or(u64::MAX),
+          );
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
           progressed = true;
           accepted_cnt = accepted_cnt.saturating_add(1);
@@ -155,6 +159,7 @@ impl TiKvClient {
           round = RequestRound::new(req.budget, self.abort());
           regrouped = 0;
         }
+        self.record_billed_read_byte(source, accepted_byte);
         self.record_extra_read_rows(source, None, 0, accepted_cnt);
         if retry {
           continue;
@@ -292,6 +297,7 @@ impl TiKvClient {
         let source = Some(req.request_source.as_str());
         let mut retry = false;
         let mut accepted_cnt = 0_u64;
+        let mut accepted_byte = 0_u64;
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
             match Self::key_error(error) {
@@ -311,6 +317,9 @@ impl TiKvClient {
             }
           }
           region_upper = pair.key.to_vec();
+          accepted_byte = accepted_byte.saturating_add(
+            u64::try_from(pair.key.len().saturating_add(pair.value.len())).unwrap_or(u64::MAX),
+          );
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
           progressed = true;
           accepted_cnt = accepted_cnt.saturating_add(1);
@@ -319,6 +328,7 @@ impl TiKvClient {
           round = RequestRound::new(req.budget, self.abort());
           regrouped = 0;
         }
+        self.record_billed_read_byte(source, accepted_byte);
         self.record_extra_read_rows(source, None, 0, accepted_cnt);
         if retry {
           continue;

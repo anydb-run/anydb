@@ -1,6 +1,6 @@
 //! Byte-key layout of one sharded GIN index.
 //!
-//! Every key lives under one shared `t{phys}_i{index}{scope}` prefix:
+//! Every key lives under one shared `t{phys}_i{index}` prefix:
 //!
 //! - `0x00 || lexeme || 0x01 || u48_be(chunk)`: one compressed shard holding a
 //!   `roaring::RoaringBitmap` of at most `2^16` document offsets;
@@ -25,7 +25,7 @@
 //! row and the write path or a background pass folds the rows of one
 //! `(lexeme, chunk)` group back into the compressed shard.
 
-use anydb_base::{HandleKind, IndexId, ScopeId, strinc};
+use anydb_base::{HandleKind, IndexId, strinc};
 use anydb_fts_core::TsConfig;
 use anydb_index::{Error as AnydbIndexError, Handle};
 
@@ -78,12 +78,10 @@ const U48_MAX: u64 = 1 << 48;
 /// Physical identity and tokenizer of one GIN index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GinConfig {
-  /// Physical table identifier shared by Mode B tables and Mode A templates.
+  /// Physical table identifier.
   pub phys_table_id: i64,
   /// Index identifier.
   pub index_id: IndexId,
-  /// Optional Mode A scope, embedded as `[0x04, u64_be]`.
-  pub scope_id: Option<ScopeId>,
   /// Tokenizer configuration applied by [`crate::ShardedGin::insert_text`].
   pub tokenizer: TsConfig,
 }
@@ -91,11 +89,10 @@ pub struct GinConfig {
 impl GinConfig {
   /// Builds one configuration.
   #[inline]
-  pub const fn new(phys_table_id: i64, index_id: IndexId, scope_id: Option<ScopeId>) -> Self {
+  pub const fn new(phys_table_id: i64, index_id: IndexId) -> Self {
     Self {
       phys_table_id,
       index_id,
-      scope_id,
       tokenizer: TsConfig::Simple,
     }
   }
@@ -146,9 +143,9 @@ pub struct GinKeySpace {
 }
 
 impl GinKeySpace {
-  /// Builds the shared `t{phys}_i{index}{scope}` prefix.
+  /// Builds the shared `t{phys}_i{index}` prefix.
   pub fn new(cfg: GinConfig) -> Result<Self> {
-    let prefix = anydb_index::index_prefix(cfg.phys_table_id, cfg.index_id, cfg.scope_id)?;
+    let prefix = anydb_index::index_prefix(cfg.phys_table_id, cfg.index_id)?;
     Ok(Self { cfg, prefix })
   }
 

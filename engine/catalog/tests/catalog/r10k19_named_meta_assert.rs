@@ -3,9 +3,7 @@
 
 use std::error;
 
-use anydb_base::{
-  DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
   Catalog, CatalogNameKind, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject, MetaObjectKey,
   db_name_key, meta_name_key,
@@ -42,12 +40,7 @@ fn database_meta(db_id: DatabaseId, name: &str) -> DatabaseMeta {
   }
 }
 
-fn schema_meta(
-  org_id: OrgId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  name: &str,
-) -> MetaObject {
+fn schema_meta(org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId, name: &str) -> MetaObject {
   MetaObject {
     org_id,
     db_id,
@@ -162,7 +155,7 @@ fn r10k19_seeded_database_public_name_key_resists_duplicate_schema() -> TestResu
     );
     let (res_a, res_b) = hio::join(
       cat_a.register_schema(
-        &schema_meta(org_id, db_id, SchemaId::new(3), "PUBLIC"),
+        &schema_meta(org_id, db_id, SchemaId::new(3), "public"),
         budget,
       ),
       cat_b.register_schema(
@@ -211,7 +204,7 @@ fn r10k19_concurrent_schema_create_same_name_has_one_winner() -> TestResult {
       .await?;
 
     let schema_a = schema_meta(org_id, db_id, SchemaId::new(3), "foo");
-    let schema_b = schema_meta(org_id, db_id, SchemaId::new(4), "FOO");
+    let schema_b = schema_meta(org_id, db_id, SchemaId::new(4), "foo");
     let (res_a, res_b) = hio::join(
       cat_a.register_schema(&schema_a, budget),
       cat_b.register_schema(&schema_b, budget),
@@ -227,13 +220,7 @@ fn r10k19_concurrent_schema_create_same_name_has_one_winner() -> TestResult {
     assert_eq!(
       cat_a
         .get_raw(
-          &meta_name_key(
-            org_id.get(),
-            db_id.get(),
-            0,
-            CatalogNameKind::Schema,
-            "foo",
-          ),
+          &meta_name_key(org_id.get(), db_id.get(), 0, CatalogNameKind::Schema, "foo",),
           budget,
         )
         .await?,
@@ -281,7 +268,7 @@ fn r10k19_concurrent_schema_rename_same_target_has_one_winner() -> TestResult {
       .await?;
 
     let rename_a = schema_meta(org_id, db_id, SchemaId::new(3), "target");
-    let rename_b = schema_meta(org_id, db_id, SchemaId::new(4), "TARGET");
+    let rename_b = schema_meta(org_id, db_id, SchemaId::new(4), "target");
     let (res_a, res_b) = hio::join(
       cat_a.update_schema(&rename_a, budget),
       cat_b.update_schema(&rename_b, budget),
@@ -379,8 +366,8 @@ fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename(
       catalog
         .put_named_meta_object(
           CatalogNameKind::Routine,
-          "F",
-          &object_meta(org_id, db_id, schema_id, 8, "F"),
+          "f",
+          &object_meta(org_id, db_id, schema_id, 8, "f"),
           None,
           budget,
         )
@@ -423,7 +410,12 @@ fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename(
     );
     assert_eq!(
       catalog
-        .get_named_meta_object(CatalogNameKind::Routine, (org_id, db_id, schema_id), "g", budget)
+        .get_named_meta_object(
+          CatalogNameKind::Routine,
+          (org_id, db_id, schema_id),
+          "g",
+          budget
+        )
         .await?
         .map(|meta| meta.object_id),
       Some(9)
@@ -560,7 +552,10 @@ fn r10k19_concurrent_schema_drop_and_view_move_keep_name_and_rows_consistent() -
         Some("v".into())
       );
     } else {
-      assert!(dst_name.is_none(), "failed move must not publish a name key");
+      assert!(
+        dst_name.is_none(),
+        "failed move must not publish a name key"
+      );
       assert!(
         cat_a
           .get_view(org_id, db_id, dst_schema, 7, budget)
@@ -632,7 +627,10 @@ fn r10k19_db_named_move_requires_existing_name_and_survives_concurrent_delete() 
         Some((dst_schema, 10))
       );
     } else {
-      assert!(name_raw.is_none(), "deleted extension must drop its name key");
+      assert!(
+        name_raw.is_none(),
+        "deleted extension must drop its name key"
+      );
       assert!(
         cat_a
           .get_db_named_meta_object(CatalogNameKind::Extension, org_id, db_id, "ext", budget)

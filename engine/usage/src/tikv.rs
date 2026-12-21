@@ -15,21 +15,21 @@ use std::time::Instant;
 
 use anydb_base::{EngineKind, KeyRange, TimeoutBudget, cas_backoff_wait, next_key};
 use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_tuple::KeyBuf;
 use hio_sync::AbortToken;
-use ihash::HashMap;
 
 use crate::{
   Error, Result,
-  bucket::{UsageRow, UsageTarget, decode_raw_delta},
+  bucket::{UsageRow, UsageTarget, decode_meta_delta, decode_raw_delta},
   cancel::{cold_fut, ensure_live, race},
   key::{
-    SYS_USAGE_RAW_HOURLY, SYS_USAGE_STORAGE_CHECKPOINT, checkpoint_key, decode_checkpoint_key,
-    decode_raw_hourly_key, raw_retention_range, record_table_id,
+    SYS_USAGE_DB_SUMMARY, SYS_USAGE_META_LEDGER, SYS_USAGE_ORG_SUMMARY, SYS_USAGE_RAW_HOURLY,
+    SYS_USAGE_USER_SUMMARY, decode_db_summary_key, decode_meta_ledger_key, decode_org_summary_key,
+    decode_raw_hourly_key, decode_user_summary_key, record_table_id,
   },
-  storage::StorageCheckpoint,
   store::UsageStore,
+  summary::{DbSummary, MonthSummary, OrgSpaceSummary, UserSpaceSummary},
 };
 
 pub const REQUEST_SOURCE: &str = "internal_usage";
@@ -46,7 +46,6 @@ pub const WRITE_CONCURRENCY: usize = 8;
 /// Number of engine keyspace slots.
 pub const ENGINE_CNT: usize = EngineKind::ALL.len();
 type ChunkFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
-type CheckpointGroup = ((u64, u64), Vec<(u64, i64)>);
 
 /// Raw usage store backed by one TiKV client per keyspace.
 pub struct TiKvUsageStore<B: KvClient + Clone + 'static> {
@@ -89,10 +88,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     abort: &AbortToken,
   ) -> Result<()> {
     let backend = self.client(target)?;
-    let mut target_row_li: Vec<&UsageRow> = row_li
-      .iter()
-      .filter(|row| row.target == target)
-      .collect();
+    let mut target_row_li: Vec<&UsageRow> =
+      row_li.iter().filter(|row| row.target == target).collect();
     if target_row_li.is_empty() {
       return Ok(());
     }
@@ -108,11 +105,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       for &(start, end) in wave {
         let slice = &target_row_li[start..end];
         fut_li.push(Box::pin(write_chunk(
-          backend,
-          initial_ts,
-          slice,
-          budget,
-          abort,
+          backend, initial_ts, slice, budget, abort,
         )));
       }
       join_all_results(fut_li).await?;
@@ -174,7 +167,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         REQUEST_SOURCE,
       )
       .await
-      .map_err(map_commit_err)?;
+      .map_err(Error::Kv)?;
       cursor = next_key(&last_key);
       if page_cnt < SCAN_PAGE_CNT as usize {
         break;
@@ -249,171 +242,6 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     })
     .await?
   }
-
-  /// Sweeps expired raw hourly rows in `[0, end_bucket)` for every target.
-  ///
-  /// Each page folds its `storage_byte_delta` into the database checkpoint
-  /// before deleting the scanned prefix rows, so unexpired rows are never
-  /// scanned and a limited budget always makes monotonic progress.
-  ///
-  /// # Errors
-  ///
-  /// Returns cancellation or backend failures.
-  pub async fn sweep_expired<I: IntoIterator<Item = UsageTarget>>(
-    &self,
-    target_li: I,
-    _begin_bucket: u64,
-    end_bucket: u64,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<usize> {
-    if end_bucket == 0 {
-      return Ok(0);
-    }
-    let mut removed = 0_usize;
-    let no_budget = TimeoutBudget::empty();
-    for target in target_li {
-      if matches!(target, UsageTarget::Sys) {
-        continue;
-      }
-      let backend = self.client(target)?;
-      let range = raw_retention_range(end_bucket);
-      let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
-        continue;
-      };
-      loop {
-        if abort.is_aborted() {
-          return Err(Error::Canceled);
-        }
-        if budget.expired_kind(Instant::now()).is_some() {
-          break;
-        }
-        if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
-          break;
-        }
-        let ts = backend.tso().await?;
-        let pair_li = backend
-          .scan(ScanReq {
-            begin: cursor.clone(),
-            end: end.clone(),
-            limit: SCAN_PAGE_CNT,
-            ts,
-            mode: ReadMode::Leader,
-            busy_threshold_ms: 0,
-            not_fill_cache: true,
-            request_source: REQUEST_SOURCE.into(),
-            budget: no_budget,
-            now: Instant::now(),
-          })
-          .await?;
-        if pair_li.is_empty() {
-          break;
-        }
-        let page_cnt = pair_li.len();
-        let last_key = pair_li
-          .last()
-          .map(|(key, _)| key.clone())
-          .ok_or(Error::CorruptValue)?;
-        let mut group_map = HashMap::<(u64, u64), Vec<(u64, i64)>>::default();
-        for (key, value) in &pair_li {
-          let raw = decode_raw_hourly_key(key).ok_or(Error::CorruptValue)?;
-          let delta = decode_raw_delta(value)?;
-          group_map
-            .entry((raw.org_id, raw.db_id))
-            .or_default()
-            .push((raw.hour, delta.storage_byte_delta));
-        }
-        let mut group_li: Vec<CheckpointGroup> = group_map.into_iter().collect();
-        group_li.sort_unstable_by_key(|(key, _)| *key);
-        let key_li: Vec<Vec<u8>> = group_li
-          .iter()
-          .map(|((org, db), _)| checkpoint_key(*org, *db).to_vec())
-          .collect();
-        let value_li = backend
-          .get(GetReq {
-            key_li,
-            ts,
-            mode: ReadMode::Leader,
-            budget: no_budget,
-            now: Instant::now(),
-            request_source: Some(REQUEST_SOURCE.into()),
-          })
-          .await?;
-        let mut checkpoint_row_li = Vec::with_capacity(group_li.len());
-        for (idx, ((org, db), entry_li)) in group_li.iter().enumerate() {
-          let old = match value_li.get(idx).and_then(Option::as_deref) {
-            Some(value) => StorageCheckpoint::decode(value)?,
-            None => StorageCheckpoint::default(),
-          };
-          let mut next = old;
-          let folded_cnt = next.fold_hours(entry_li)?;
-          if folded_cnt == 0 {
-            continue;
-          }
-          let encoded = next.encode();
-          checkpoint_row_li.push(UsageRow {
-            target,
-            key: checkpoint_key(*org, *db),
-            value: KeyBuf::from_slice(&encoded),
-          });
-        }
-        checkpoint_row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-        let primary = checkpoint_row_li
-          .first()
-          .map(|row| row.key.as_slice())
-          .or_else(|| pair_li.first().map(|(key, _)| key.as_slice()))
-          .ok_or(Error::CorruptValue)?
-          .to_vec();
-        let mut start_ts = ts;
-        for round in 0..MAX_CAS_ROUND {
-          let mut mutation_li =
-            Vec::with_capacity(checkpoint_row_li.len().saturating_add(pair_li.len()));
-          for row in &checkpoint_row_li {
-            mutation_li.push(MutationEntry::put(
-              row.key.as_slice(),
-              row.value.as_slice(),
-            ));
-          }
-          for (key, _) in &pair_li {
-            mutation_li.push(MutationEntry::delete(key.as_slice()));
-          }
-          match commit_mutation_li_at(
-            backend,
-            start_ts,
-            mutation_li,
-            primary.as_slice(),
-            no_budget,
-            REQUEST_SOURCE,
-          )
-          .await
-          {
-            Ok(_) => break,
-            Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
-              cas_backoff_wait(round.saturating_add(1), no_budget).await?;
-              start_ts = backend.tso().await?;
-            }
-            Err(err) if is_cas_conflict(&err) => {
-              return Err(Error::Conflict {
-                attempt: MAX_CAS_ROUND,
-              });
-            }
-            Err(err) => return Err(map_commit_err(err)),
-          }
-        }
-        removed = removed.saturating_add(page_cnt);
-        cursor = next_key(&last_key);
-        if page_cnt < SCAN_PAGE_CNT as usize {
-          break;
-        }
-        hio::yield_now().await;
-      }
-    }
-    Ok(removed)
-  }
-}
-
-fn map_commit_err(err: KvError) -> Error {
-  Error::Kv(err)
 }
 
 impl<B: KvClient + Clone + 'static> UsageStore for TiKvUsageStore<B> {
@@ -483,9 +311,30 @@ fn validate_write_row(target: UsageTarget, row: &UsageRow) -> Result<()> {
       decode_raw_hourly_key(&row.key).ok_or(Error::InvalidUsage)?;
       decode_raw_delta(&row.value)?;
     }
-    Some(SYS_USAGE_STORAGE_CHECKPOINT) => {
-      decode_checkpoint_key(&row.key).ok_or(Error::InvalidUsage)?;
-      StorageCheckpoint::decode(&row.value)?;
+    Some(SYS_USAGE_META_LEDGER) => {
+      decode_meta_ledger_key(&row.key).ok_or(Error::InvalidUsage)?;
+      decode_meta_delta(&row.value)?;
+    }
+    Some(SYS_USAGE_DB_SUMMARY) => {
+      decode_db_summary_key(&row.key).ok_or(Error::InvalidUsage)?;
+      DbSummary::decode(&row.value)?;
+    }
+    Some(SYS_USAGE_USER_SUMMARY) => {
+      let (_org_id, _user_id, month) =
+        decode_user_summary_key(&row.key).ok_or(Error::InvalidUsage)?;
+      if month == 0 {
+        UserSpaceSummary::decode(&row.value)?;
+      } else {
+        MonthSummary::decode(&row.value)?;
+      }
+    }
+    Some(SYS_USAGE_ORG_SUMMARY) => {
+      let (_org_id, month) = decode_org_summary_key(&row.key).ok_or(Error::InvalidUsage)?;
+      if month == 0 {
+        OrgSpaceSummary::decode(&row.value)?;
+      } else {
+        MonthSummary::decode(&row.value)?;
+      }
     }
     _ => return Err(Error::InvalidUsage),
   }
@@ -534,7 +383,14 @@ async fn write_chunk<B: KvClient + Clone + 'static>(
       .map(|row| MutationEntry::put(row.key.as_slice(), row.value.as_slice()))
       .collect();
     match cold_fut(|| {
-      commit_mutation_li_at(backend, start_ts, mutation_li, primary, budget, REQUEST_SOURCE)
+      commit_mutation_li_at(
+        backend,
+        start_ts,
+        mutation_li,
+        primary,
+        budget,
+        REQUEST_SOURCE,
+      )
     })
     .await
     {

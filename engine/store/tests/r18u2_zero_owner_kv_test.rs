@@ -26,7 +26,7 @@ fn row_val(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
 }
 
 fn covering_indexed_meta() -> anydb_catalog::TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta
     .column_li
     .push(ColumnMeta::new(ColId::new(3), "note", SqlType::Text));
@@ -56,7 +56,7 @@ fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> Test
     let cluster = MockCluster::new();
     cluster.set_one_pc(true);
     let codec = cluster.codec("anydb")?;
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let handle = Handle::Int(1);
     let row_key = store.row_key(&handle);
 
@@ -131,7 +131,7 @@ fn r18u2_row_lock_halves_lock_count_and_supports_skip_locked() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut seed = begin(&cluster, SqlTxnCfg::new().optimistic()).await?;
     store.insert(&mut seed, &Handle::Int(1), &row_val(1, "one"))?;
     store.insert(&mut seed, &Handle::Int(2), &row_val(2, "two"))?;

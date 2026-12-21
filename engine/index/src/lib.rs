@@ -2,7 +2,7 @@
 //! backfill.
 //!
 //! Keys are emitted in the exact shape TiKV 9 `IndexScanExecutor` expects:
-//! `t{phys_id}_i{index_id}{scope?}{key columns}{handle?}`. Unique integer
+//! `t{phys_id}_i{index_id}{key columns}{handle?}`. Unique integer
 //! handles store raw big-endian bytes, non-unique integer handles append
 //! `[INT_TAG, encode_i64(v)]`, unique common handles use
 //! `IndexValueForClusteredIndexVersion1`, `NULLS DISTINCT` demotes

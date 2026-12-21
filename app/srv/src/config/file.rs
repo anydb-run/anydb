@@ -104,8 +104,6 @@ pub struct UsageFileCfg {
 pub struct FileCfg {
   /// API v2 keyspace prefix shared by every engine.
   pub keyspace_prefix: Option<String>,
-  /// Explicit 24-bit keyspace identifier.
-  pub keyspace_id: Option<u32>,
   /// Globally unique compute-node identifier.
   pub node_id: Option<u32>,
   /// Create the keyspace through PD when it is missing.

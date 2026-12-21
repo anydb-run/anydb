@@ -17,7 +17,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 type SnapshotRowLi = (Vec<CoprRow>, Vec<Vec<u8>>);
 type CoprResult = Result<Rc<CoprClient<MockTiKvClient>>, Box<dyn error::Error>>;
 
-fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> TableMeta {
+fn table_meta(pk_col_li: Vec<ColId>) -> TableMeta {
   TableMeta {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
@@ -26,7 +26,6 @@ fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> T
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -85,7 +84,7 @@ async fn begin_cfg(
 
 /// Table meta with one extra non-indexed column.
 fn wide_table_meta(pk_col_li: Vec<ColId>) -> TableMeta {
-  let mut meta = table_meta(pk_col_li, None);
+  let mut meta = table_meta(pk_col_li);
   meta
     .column_li
     .push(ColumnMeta::new(ColId::new(3), "age", SqlType::Int8));
@@ -142,7 +141,7 @@ fn integer_primary_key_requests_the_synthetic_handle_column() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut exec = lookup(store, txn, &cluster)?;
     let plan = exec.dag_plan()?.ok_or("missing DAG plan")?;
     let ExecNode::IndexScan {
@@ -174,7 +173,7 @@ fn text_primary_key_requests_every_handle_column() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
-    let store = TableStore::new(table_meta(vec![ColId::new(2)], None), ColId::new(2))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(2)]), ColId::new(2))?;
     let mut exec = lookup(store, txn, &cluster)?;
     let plan = exec.dag_plan()?.ok_or("missing DAG plan")?;
     let ExecNode::IndexScan {
@@ -195,29 +194,12 @@ fn text_primary_key_requests_every_handle_column() -> TestResult {
 }
 
 #[test]
-fn scoped_tables_keep_the_local_index_scan() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let txn = Rc::new(Mutex::new(begin(&cluster).await?));
-    let store = TableStore::new(
-      table_meta(vec![ColId::new(1)], Some(anydb_base::ScopeId(7))),
-      ColId::new(1),
-    )?;
-    let mut exec = lookup(store, txn, &cluster)?;
-    assert!(exec.dag_plan()?.is_none());
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
 fn local_index_scan_has_no_dag_plan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut exec = IndexLookUpExec::from_index(
       store,
       txn,
@@ -242,7 +224,7 @@ fn pushed_index_scan_feeds_the_handle_lookup_from_local_writes() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let mut txn = begin(&cluster).await?;
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     for (id, name) in [(1_i64, "a"), (2, "b")] {
       store.insert(
         &mut txn,
@@ -297,7 +279,6 @@ fn pushed_index_scan_serves_a_non_covering_projection() -> TestResult {
     let spec = IndexSpec::from_meta(
       table.org_id,
       table.phys_table_id,
-      table.scope_id,
       &index,
       None,
       None,
@@ -351,7 +332,7 @@ fn empty_serializable_dag_lookup_tracks_the_index_range_epoch() -> TestResult {
         .with_isolation(IsolationLevel::Serializable)
     };
     let reader = begin_cfg(&cluster, serial()).await?;
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let txn = Rc::new(Mutex::new(reader));
     let exec = lookup(store, Rc::clone(&txn), &cluster)?;
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
@@ -362,7 +343,7 @@ fn empty_serializable_dag_lookup_tracks_the_index_range_epoch() -> TestResult {
     assert!(exec.next_chunk(&mut ctx).await?.is_none());
 
     let mut writer = begin_cfg(&cluster, serial()).await?;
-    TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?.insert(
+    TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?.insert(
       &mut writer,
       &Handle::Int(1),
       &[
@@ -396,7 +377,7 @@ fn serializable_dag_lookup_tracks_only_the_narrow_index_range() -> TestResult {
         .with_isolation(IsolationLevel::Serializable)
     };
     commit_snapshot(&cluster, &[(500, "m500"), (600, "n600")]).await?;
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let index = store.meta().index_li[0].clone();
     let mut lo = store.index_range(&index)?.to_kv_bounds().0;
     encode_key(&KeyDatum::Bytea(b"m".as_slice().into()), &mut lo)?;
@@ -410,11 +391,11 @@ fn serializable_dag_lookup_tracks_only_the_narrow_index_range() -> TestResult {
     assert_eq!(got, vec!["m500"]);
     assert_eq!(
       txn.lock().await.range_epoch_li(),
-      &[ssi_range_bounds(1024, None, &lo, &hi)]
+      &[ssi_range_bounds(1024, &lo, &hi)]
     );
 
     let mut writer = begin_cfg(&cluster, serial()).await?;
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     store.insert(
       &mut writer,
       &Handle::Int(999),
@@ -441,7 +422,7 @@ fn serializable_local_lookup_tracks_only_the_narrow_index_range() -> TestResult 
         .with_isolation(IsolationLevel::Serializable)
     };
     commit_snapshot(&cluster, &[(500, "m500"), (600, "n600")]).await?;
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let index = store.meta().index_li[0].clone();
     let mut lo = store.index_range(&index)?.to_kv_bounds().0;
     encode_key(&KeyDatum::Bytea(b"m".as_slice().into()), &mut lo)?;
@@ -455,11 +436,11 @@ fn serializable_local_lookup_tracks_only_the_narrow_index_range() -> TestResult 
     assert_eq!(got, vec!["m500"]);
     assert_eq!(
       txn.lock().await.range_epoch_li(),
-      &[ssi_range_bounds(1024, None, &lo, &hi)]
+      &[ssi_range_bounds(1024, &lo, &hi)]
     );
 
     let mut writer = begin_cfg(&cluster, serial()).await?;
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     store.insert(
       &mut writer,
       &Handle::Int(999),

@@ -48,6 +48,10 @@ fn encode_reading(w: &mut Writer, reading: UsageReading) {
   w.u64(reading.read_row_cnt);
   w.u64(reading.write_row_cnt);
   w.u64(reading.storage_byte);
+  w.u64(reading.read_byte);
+  w.u64(reading.write_byte);
+  w.u64(reading.data_byte);
+  w.u64(reading.meta_byte);
   encode_gap(w, reading.gap);
 }
 
@@ -57,6 +61,10 @@ fn decode_reading(r: &mut Reader<'_>) -> Result<UsageReading> {
     read_row_cnt: r.u64().map_err(corrupt)?,
     write_row_cnt: r.u64().map_err(corrupt)?,
     storage_byte: r.u64().map_err(corrupt)?,
+    read_byte: r.u64().map_err(corrupt)?,
+    write_byte: r.u64().map_err(corrupt)?,
+    data_byte: r.u64().map_err(corrupt)?,
+    meta_byte: r.u64().map_err(corrupt)?,
     gap: decode_gap(r)?,
   })
 }

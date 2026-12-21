@@ -5,7 +5,7 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
   TableId, TierPolicy,
 };
 use anydb_catalog::{
@@ -28,7 +28,6 @@ fn base_meta() -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -80,11 +79,10 @@ fn overlay_delta_respects_retargeted_immutable_index_layout() -> TestResult {
     let old_spec = IndexSpec::new(
       OrgId::new(1),
       1024,
-      Some(ScopeId::new(8)),
       IndexId::new(7),
       vec![ColId::new(1)],
     );
-    let new_spec = old_spec.with_scope(Some(ScopeId::new(9)))?;
+    let new_spec = old_spec.with_phys_table_id(2048)?;
     let old_entry = old_spec.entry(&row, &handle)?.ok_or("missing old entry")?;
     let new_entry = new_spec.entry(&row, &handle)?.ok_or("missing new entry")?;
 

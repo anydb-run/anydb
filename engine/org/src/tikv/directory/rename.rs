@@ -101,7 +101,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::put(&new_key, &generation.to_be_bytes()).with_assertion(Assertion::NotExist),
         MutationEntry::put(&resource_key, &updated.encode()?).with_assertion(Assertion::Exist),
       ];
-      match self.mutate(ts, mutation_li, &org_key(org_id), budget).await {
+      match self
+        .mutate_meta(ts, mutation_li, &org_key(org_id), budget)
+        .await
+      {
         Ok(_) => return Ok(updated),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }

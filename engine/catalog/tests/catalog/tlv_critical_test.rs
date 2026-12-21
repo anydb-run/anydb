@@ -26,7 +26,6 @@ fn table() -> TableMeta {
     name: "orders".into(),
     pg_oid: 16_384,
     phys_table_id: 2_048,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -70,7 +70,6 @@ fn table_meta(name: &str, phys_table_id: i64, col_li: Vec<ColumnMeta>, pk_li: Ve
     name: name.into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -542,7 +541,6 @@ fn compiler_lowers_semi_and_anti_semi_to_pk_lookup_left_only() -> TestResult {
         let inner = plan.push_node(PlanNodeIr::Scan(Box::new(ScanNode {
           table_id: TableId::new(4),
           schema_sig: 0,
-          scope_id: None,
           col_li: 0..3,
           key_slot: Some(0),
           sys_col_li: Vec::new(),

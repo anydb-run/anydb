@@ -8,11 +8,11 @@
 use core::array;
 use std::rc::Rc;
 
-use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot, RootScope};
+use anydb_base::{EngineKind, KeyspaceId, KeyspaceLayout, KeyspaceSlot};
 use anydb_grpc::{GrpcCompression as WireCompression, GrpcCompressionCfg as WireCompressionCfg};
 use anydb_kv::{
   KeyspaceCodec, KvClient, PdClient, TiKvClient, TiKvTransport, connect_transport,
-  resolve_keyspace, resolve_keyspace_layout,
+  resolve_keyspace_layout,
 };
 
 use super::resource_group::verify_pd_resource_groups;
@@ -206,27 +206,17 @@ impl CoreKeyspaceSet<TiKvClient> {
       .map_err(Error::from)?
       .with_copr_cache_cfg(cfg.copr_cache_cfg());
     let mut view_li: [Option<KeyspaceView<TiKvClient>>; SLOT_CNT] = array::from_fn(|_| None);
-    match cfg.keyspace_id {
-      Some(id) => {
-        let codec = resolve_keyspace(&**pd, &RootScope::Id(id), cfg.auto_create_keyspace)
-          .await
-          .map_err(Error::from)?;
-        fill_single(&transport, &mut view_li, codec, enabled_li, &policy);
-      }
-      None => {
-        let resolved = resolve_keyspace_layout(
-          &**pd,
-          &layout,
-          &slot_li(enabled_li),
-          cfg.auto_create_keyspace,
-        )
-        .await
-        .map_err(Error::from)?;
-        for (slot, codec) in resolved {
-          transport.register_keyspace(slot, codec.clone());
-          view_li[slot_index(slot)] = Some(grouped_view(&transport, slot, codec, &policy));
-        }
-      }
+    let resolved = resolve_keyspace_layout(
+      &**pd,
+      &layout,
+      &slot_li(enabled_li),
+      cfg.auto_create_keyspace,
+    )
+    .await
+    .map_err(Error::from)?;
+    for (slot, codec) in resolved {
+      transport.register_keyspace(slot, codec.clone());
+      view_li[slot_index(slot)] = Some(grouped_view(&transport, slot, codec, &policy));
     }
     Self::assemble(layout, view_li, Some(transport))
   }
@@ -272,20 +262,6 @@ const fn slot_index(slot: KeyspaceSlot) -> usize {
   match slot {
     KeyspaceSlot::Sys => 0,
     KeyspaceSlot::Engine(engine) => engine as usize + 1,
-  }
-}
-
-/// Fills every enabled slot with the same real single-keyspace view.
-fn fill_single(
-  transport: &TiKvTransport,
-  view_li: &mut [Option<KeyspaceView<TiKvClient>>; SLOT_CNT],
-  codec: KeyspaceCodec,
-  enabled_li: &[EngineKind],
-  policy: &ResourceGroupPolicy,
-) {
-  for slot in slot_li(enabled_li) {
-    transport.register_keyspace(slot, codec.clone());
-    view_li[slot_index(slot)] = Some(grouped_view(transport, slot, codec.clone(), policy));
   }
 }
 

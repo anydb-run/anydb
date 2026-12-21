@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, ScopeId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
@@ -19,7 +19,6 @@ fn jsonb_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "jsonb_orders",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1035,
     col_li: &[
       ("id", SqlType::Int8),
@@ -80,7 +79,6 @@ fn scan_plan(table: &TableSnapshot) -> Result<(PlanIr, PlanId), Error> {
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: table.meta.table_id,
     schema_sig: 1,
-    scope_id: table.meta.scope_id,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

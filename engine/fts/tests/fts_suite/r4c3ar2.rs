@@ -17,7 +17,7 @@ use crate::support::{
 fn unknown_delta_key_version_is_rejected() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5004, IndexId::new(74), None))?;
+    let gin = ShardedGin::new(GinConfig::new(5004, IndexId::new(74)))?;
     let mut key = gin.key().delta_key(7, "hot", 0, 1)?;
     // Layout after the version byte: escaped lexeme (3) + separator (1) + the
     // fixed 14-byte suffix.
@@ -39,7 +39,7 @@ fn unknown_delta_key_version_is_rejected() -> Result<(), TestError> {
 fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5005, IndexId::new(75), None))?;
+    let gin = ShardedGin::new(GinConfig::new(5005, IndexId::new(75)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     let mut store = TiKvGinStore::new(&mut txn);
@@ -101,7 +101,7 @@ fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
 fn full_pass_reports_done_after_draining() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5006, IndexId::new(76), None))?;
+    let gin = ShardedGin::new(GinConfig::new(5006, IndexId::new(76)))?;
     let mut txn = begin(&cluster).await?;
     let report: CompactReport = gin
       .compact_at(

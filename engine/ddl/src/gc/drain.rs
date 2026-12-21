@@ -210,10 +210,9 @@ impl GcQueue {
   /// destroyed through its own backend and coordinator, and it is gated by the
   /// GC state of that same keyspace: borrowing the scanning keyspace's safe
   /// point would destroy data another keyspace still protects with a PD 9
-  /// `GcBarrier`. An unstamped task (`keyspace_id == 0`), or a call with no
-  /// targets, keeps the scanning backend for single-keyspace deployments. A
-  /// stamped task whose keyspace is not owned by this runtime is left untouched
-  /// for the runtime that does own it.
+  /// `GcBarrier`. An unstamped task (`keyspace_id == 0`) is rejected as invalid
+  /// by the queue classifier. A stamped task whose keyspace is not owned by this
+  /// runtime is left untouched for the runtime that does own it.
   pub async fn drain_routed<P: GcPd, B: KvClient>(
     &mut self,
     route: GcRoute<'_, B, P>,
@@ -352,6 +351,7 @@ impl GcQueue {
         }
         match tag.classify(keyspace_id, &raw) {
           QueueRow::Task(task) => {
+            let usage = matches!(task.prefix, GcPrefix::SqlUsage { .. });
             let retired = match tag {
               GcQueueTag::Final => self.handle_final_task(ctx, &task, bound, &key).await?,
               GcQueueTag::Quarantine => {
@@ -359,6 +359,11 @@ impl GcQueue {
               }
             };
             done = done.saturating_add(retired);
+            // A paged accounting task must finish before the later destroy
+            // task of the same table becomes eligible in key order.
+            if usage && matches!(tag, GcQueueTag::Final) && retired == 0 {
+              return Ok(done);
+            }
           }
           QueueRow::Poison => poison_key_li.push(key),
           QueueRow::Leave => {}
@@ -398,6 +403,9 @@ impl GcQueue {
     ) else {
       return Ok(0);
     };
+    if matches!(task.prefix, GcPrefix::SqlUsage { .. }) {
+      return super::usage::step_usage_task(task_backend, key, task, ctx.budget, ctx.abort).await;
+    }
     let retire = RetireTask {
       coordinator: task_coordinator,
       backend: task_backend,
@@ -680,7 +688,7 @@ fn select_task_target<'a, B: KvClient>(
   scan_keyspace: u32,
   task: &GcTask,
 ) -> Option<(&'a B, &'a GcCoordinator)> {
-  if task.keyspace_id == 0 || task.keyspace_id == scan_keyspace {
+  if task.keyspace_id == scan_keyspace {
     Some((backend, coordinator))
   } else {
     target_li

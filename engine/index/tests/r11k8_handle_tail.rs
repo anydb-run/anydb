@@ -91,11 +91,7 @@ fn row_with(key: OwnedDatum, label: &'static str) -> Row {
 }
 
 fn non_unique_spec(handle_kind: HandleKind) -> IndexSpec {
-  IndexSpec::new(
-    OrgId::new(1),
-    PHYS_TABLE,
-    None,
-    IndexId::new(INDEX_ID),
+  IndexSpec::new(OrgId::new(1), PHYS_TABLE, IndexId::new(INDEX_ID),
     vec![ColId::new(1)],
   )
   .with_handle_kind(handle_kind)

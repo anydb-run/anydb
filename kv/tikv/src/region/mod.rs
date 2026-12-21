@@ -16,8 +16,13 @@ use anydb_kv_proto::metapb;
 use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
 use ihash::{HashMap, HashMapExt};
 
+mod mesh;
 mod recover;
 
+pub(crate) use mesh::{
+  MESH_L1_REGION_CAPACITY, MESH_L2_SHARD_CAPACITY, RegionRouteMesh, build_region_mesh_endpoints,
+  clear_region_mesh, current_region_mesh,
+};
 pub(crate) use recover::decode_region_bound;
 use recover::epoch_older;
 pub use recover::{RegionRecovery, recover_region_error};
@@ -296,6 +301,7 @@ impl ReclaimHook for CacheReclaim {
 pub struct LocalRegionCache {
   state: Rc<RefCell<CacheState>>,
   reclaim: Option<ReclaimId>,
+  mesh: Option<Rc<RegionRouteMesh>>,
 }
 
 impl LocalRegionCache {
@@ -314,7 +320,18 @@ impl LocalRegionCache {
       state: Rc::clone(&state),
     }))
     .ok();
-    Self { state, reclaim }
+    Self {
+      state,
+      reclaim,
+      mesh: None,
+    }
+  }
+
+  /// Creates a compact node-mesh L1 cache attached to the shared route mesh.
+  pub(crate) fn new_with_mesh(capacity: usize, mesh: Option<Rc<RegionRouteMesh>>) -> Self {
+    let mut cache = Self::new(capacity);
+    cache.mesh = mesh;
+    cache
   }
 
   /// Number of resident regions.
@@ -387,43 +404,49 @@ impl LocalRegionCache {
   /// reporting when an older epoch snapshot was rejected.
   pub(crate) fn insert_route(&mut self, meta: RegionMeta) -> RouteInsert {
     let start = meta.start_key.clone();
-    let mut state = self.state.borrow_mut();
-    // A delayed response must never regress a newer epoch. One borrowed lookup
-    // both checks the cached epoch and exposes the previous start key.
-    let old = state.by_id.get(&meta.id).cloned();
-    if let Some(old) = &old
-      && epoch_older(&meta.epoch, &old.epoch)
-    {
-      return RouteInsert::RejectedStale(Rc::clone(old));
+    let inserted = {
+      let mut state = self.state.borrow_mut();
+      // A delayed response must never regress a newer epoch. One borrowed lookup
+      // both checks the cached epoch and exposes the previous start key.
+      let old = state.by_id.get(&meta.id).cloned();
+      if let Some(old) = &old
+        && epoch_older(&meta.epoch, &old.epoch)
+      {
+        return RouteInsert::RejectedStale(Rc::clone(old));
+      }
+      // A merge can move an existing region's start key leftward. Remove the
+      // previous start-key slot first, otherwise it stays resident forever and
+      // `invalidate(region_id)` can no longer reach it through `by_id`.
+      if let Some(old) = &old
+        && old.start_key != meta.start_key
+        && state
+          .map
+          .get(old.start_key.as_slice())
+          .is_some_and(|cached| cached.id == meta.id)
+      {
+        state.map.remove(old.start_key.as_slice());
+      }
+      let stale_li = collect_overlap_keys(&state, &start, &meta.end_key, Some(meta.id));
+      for key in stale_li {
+        evict_slot(&mut state, &key);
+      }
+      let shared = Rc::new(meta);
+      if let Some(old) = state.map.insert(start, Rc::clone(&shared))
+        && old.id != shared.id
+      {
+        state.by_id.remove(&old.id);
+        state.stamp.remove(&old.id);
+      }
+      state.by_id.insert(shared.id, Rc::clone(&shared));
+      state.stamp.entry(shared.id).or_insert_with(|| Cell::new(0));
+      state.touch(shared.id);
+      state.evict_to_capacity();
+      shared
+    };
+    if let Some(mesh) = &self.mesh {
+      mesh.broadcast_upsert(&inserted);
     }
-    // A merge can move an existing region's start key leftward. Remove the
-    // previous start-key slot first, otherwise it stays resident forever and
-    // `invalidate(region_id)` can no longer reach it through `by_id`.
-    if let Some(old) = &old
-      && old.start_key != meta.start_key
-      && state
-        .map
-        .get(old.start_key.as_slice())
-        .is_some_and(|cached| cached.id == meta.id)
-    {
-      state.map.remove(old.start_key.as_slice());
-    }
-    let stale_li = collect_overlap_keys(&state, &start, &meta.end_key, Some(meta.id));
-    for key in stale_li {
-      evict_slot(&mut state, &key);
-    }
-    let shared = Rc::new(meta);
-    if let Some(old) = state.map.insert(start, Rc::clone(&shared))
-      && old.id != shared.id
-    {
-      state.by_id.remove(&old.id);
-      state.stamp.remove(&old.id);
-    }
-    state.by_id.insert(shared.id, Rc::clone(&shared));
-    state.stamp.entry(shared.id).or_insert_with(|| Cell::new(0));
-    state.touch(shared.id);
-    state.evict_to_capacity();
-    RouteInsert::Inserted(shared)
+    RouteInsert::Inserted(inserted)
   }
 
   /// Inserts a batch of regions returned by one PD scan.
@@ -435,15 +458,23 @@ impl LocalRegionCache {
 
   /// Evicts every region whose interval overlaps `[start, end)`.
   pub fn invalidate_range(&mut self, start: &[u8], end: &[u8]) {
-    let mut state = self.state.borrow_mut();
-    for key in collect_overlap_keys(&state, start, end, None) {
-      evict_slot(&mut state, &key);
+    {
+      let mut state = self.state.borrow_mut();
+      for key in collect_overlap_keys(&state, start, end, None) {
+        evict_slot(&mut state, &key);
+      }
+    }
+    if let Some(mesh) = &self.mesh {
+      mesh.broadcast_range(start, end);
     }
   }
 
   /// Evicts one region by identifier.
   pub fn invalidate(&mut self, region_id: u64) {
     self.state.borrow_mut().remove_by_id(region_id);
+    if let Some(mesh) = &self.mesh {
+      mesh.broadcast_region(region_id);
+    }
   }
 
   /// Updates the cached leader of one region without a PD round trip.
@@ -455,6 +486,9 @@ impl LocalRegionCache {
       meta.leader = Some(*leader);
       meta.store_id = leader.store_id;
     });
+    if let Some(mesh) = &self.mesh {
+      mesh.broadcast_region(region_id);
+    }
   }
 
   /// Drops cached bucket boundaries whose version a TiKV response superseded.
@@ -476,6 +510,9 @@ impl LocalRegionCache {
     };
     if stale {
       self.update_meta(region_id, |meta| meta.bucket = None);
+      if let Some(mesh) = &self.mesh {
+        mesh.broadcast_region(region_id);
+      }
     }
   }
 
@@ -484,11 +521,17 @@ impl LocalRegionCache {
     self.update_meta(region_id, |meta| {
       meta.bucket = Some(BucketMeta { version, key_li });
     });
+    if let Some(mesh) = &self.mesh {
+      mesh.broadcast_region(region_id);
+    }
   }
 
   /// Drops the bucket boundaries so the next request skips bucket routing.
   pub fn clear_bucket(&mut self, region_id: u64) {
     self.update_meta(region_id, |meta| meta.bucket = None);
+    if let Some(mesh) = &self.mesh {
+      mesh.broadcast_region(region_id);
+    }
   }
 
   /// Applies `mutate` to the cached metadata of one region in place.

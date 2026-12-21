@@ -1,13 +1,13 @@
 //! Binder semantics: folding, symmetric BETWEEN, limit scope and types.
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  DatabaseId, EngineKind, Error as BaseError, KeyRange, OrgId, RoleId, SchemaId, SqlType, TableId,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   AggFunc, BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, PlanNode,
   RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
-  opt::{LocalExec, SplitterCtx, TiKvPushdownSplitter, scope_range},
+  opt::{LocalExec, SplitterCtx, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
@@ -320,7 +320,7 @@ fn table_without_primary_key_keeps_its_range_and_sort() {
   let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())
     .expect("split");
-  assert_eq!(split.range_li, vec![scope_range(ScopeId::new(7))]);
+  assert_eq!(split.range_li, vec![KeyRange::all()]);
   assert!(split.has_local(|local| matches!(local, LocalExec::Sort)));
 }
 

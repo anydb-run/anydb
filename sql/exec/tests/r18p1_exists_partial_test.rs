@@ -110,7 +110,6 @@ fn push_plain_scan(
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(u64::from(table_id)),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

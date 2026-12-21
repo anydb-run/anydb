@@ -2,12 +2,12 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{ColId, Error as BaseError, IndexId, ScopeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{ColId, Error as BaseError, IndexId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{IndexKind, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key, obj_key};
 use anydb_index::Error as IndexError;
 use anydb_kv::{GcPd, KvClient, KvError, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::{Error as StoreError, index_scope_range};
+use anydb_store::{Error as StoreError, index_range};
 use hio_sync::AbortToken;
 
 use super::{
@@ -490,11 +490,9 @@ impl<B: KvClient> DdlExecutor<B> {
         // A partitioned HNSW build writes every leaf node into the parent
         // physical graph, so the orphaned range must be taken from that
         // explicit target instead of the leaf descriptor.
-        let (phys_table_id, scope_id) = hnsw_target
-          .map_or((current.phys_table_id, current.scope_id), |target| {
-            (target.phys_table_id, target.scope_id)
-          });
-        let range = index_scope_range(phys_table_id, index_key_id, scope_id).to_kv_bounds();
+        let phys_table_id =
+          hnsw_target.map_or(current.phys_table_id, |target| target.phys_table_id);
+        let range = index_range(phys_table_id, index_key_id).to_kv_bounds();
         current.index_li.retain(|item| item.index_id != index_id);
         current.table_version = current.table_version.saturating_add(1);
         let task_id = self.next_task_id(start_ts, budget).await?;
@@ -503,7 +501,6 @@ impl<B: KvClient> DdlExecutor<B> {
           current.org_id.get(),
           start_ts,
           phys_table_id,
-          scope_id.map(ScopeId::get),
           vec![range],
         );
         task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);

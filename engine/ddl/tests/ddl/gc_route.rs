@@ -29,7 +29,7 @@ fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
       write_li.push((pg_codec.pack_key(&key), Some(vec![1_u8])));
     }
     cluster.commit_write(write_li, ts, ts, 0);
-    let mut task = GcTask::new(ts, 1, ts, 1024, None, vec![range.clone()]);
+    let mut task = GcTask::new(ts, 1, ts, 1024, vec![range.clone()]);
     task.drop_ts = ts;
     task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineKind::Pg));
     // Deliberately store the row in the control plane: routing must follow the
@@ -107,7 +107,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
       write_li.push((pg_codec.pack_key(&key), Some(vec![1_u8])));
     }
     cluster.commit_write(write_li, ts, ts, 0);
-    let mut task = GcTask::new(2, 1, ts, 1024, None, vec![range.clone()]);
+    let mut task = GcTask::new(2, 1, ts, 1024, vec![range.clone()]);
     task.drop_ts = ts;
     task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineKind::Pg));
     let key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);

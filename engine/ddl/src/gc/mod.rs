@@ -10,20 +10,17 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  KeyspaceSlot, ScopeId, TSO_LOGICAL_BIT, TimeoutBudget, next_key, strinc,
-};
+use anydb_base::{KeyspaceSlot, TSO_LOGICAL_BIT, TimeoutBudget, next_key, strinc};
 use anydb_catalog::{
-  FIRST_USER_PHYS_TABLE_ID, SYS_GC_LEASE_TABLE, commit_mutation_li,
-  commit_mutation_li_at, gc_task_done_key, gc_task_final_prefix, gc_task_key, gc_task_open_key,
-  gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict,
+  FIRST_USER_PHYS_TABLE_ID, SYS_GC_LEASE_TABLE, commit_mutation_li, commit_mutation_li_at,
+  gc_task_done_key, gc_task_final_prefix, gc_task_key, gc_task_open_key, gc_task_open_prefix,
+  gc_task_quarantine_prefix, is_cas_conflict,
 };
 use anydb_kv::{
   GcBarrier, GcCoordinator, GcLeaseStamp, GcLockProof, GcPd, GcSafePointAdvance, GcState, GetReq,
   KvClient, KvError, MutationEntry, ReadMode, ScanReq, TxnSafePointAdvance,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::{index_scope_range, row_scope_range, ssi_scope_range};
 use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use log::warn;
@@ -34,6 +31,7 @@ mod advance;
 mod drain;
 mod lock;
 mod task;
+mod usage;
 pub use task::{GcPrefix, GcTask, ValkeyGcTarget};
 
 /// One half-open logical range.
@@ -65,13 +63,8 @@ impl<'a, B: KvClient> GcTarget<'a, B> {
   }
 
   /// Whether a task stamped with a routing identity belongs to this target.
-  ///
-  /// An unstamped task (`keyspace_id == 0`) never matches, keeping routing
-  /// explicit per keyspace and slot.
   fn matches(&self, task: &GcTask) -> bool {
-    task.keyspace_id != 0
-      && self.backend.keyspace().id().get() == task.keyspace_id
-      && self.slot == task.slot
+    self.backend.keyspace().id().get() == task.keyspace_id && self.slot == task.slot
   }
 }
 
@@ -175,28 +168,14 @@ fn expected_extent_end(start: i64) -> Option<i64> {
   if start < boundary || (start - boundary) % 65_536 != 0 {
     return None;
   }
-  start
-    .checked_add(65_536)
-    .filter(|end| *end <= BAND_END)
+  start.checked_add(65_536).filter(|end| *end <= BAND_END)
 }
 
-/// Row, index and SSI range-epoch ranges of one Mode A scope.
-pub fn scope_range_li(phys_table_id: i64, scope_id: u64, index_id_li: &[i64]) -> Vec<GcRange> {
-  let scope = ScopeId::new(scope_id);
-  let mut out = Vec::with_capacity(2 + index_id_li.len());
-  out.push(row_scope_range(phys_table_id, Some(scope)).to_kv_bounds());
-  for &index_id in index_id_li {
-    out.push(index_scope_range(phys_table_id, index_id, Some(scope)).to_kv_bounds());
-  }
-  out.push(ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds());
-  out
-}
-
-/// Range of one Mode B physical table.
+/// Range of one physical table.
 ///
-/// `table_range` already covers both the row space and every secondary index
-/// because they share the `b't' || table_id` prefix, so appending per-index
-/// ranges here would multiply the cluster-wide broadcast.
+/// `table_range` already covers rows, secondary indexes and SSI epochs because
+/// they share the `b't' || table_id` prefix, so appending per-index ranges here
+/// would multiply the cluster-wide broadcast.
 pub fn physical_range_li(phys_table_id: i64) -> Vec<GcRange> {
   vec![table_range(phys_table_id)]
 }
@@ -242,6 +221,9 @@ const GC_TASK_DONE_VALUE: u8 = 1;
 /// must cover exactly one container version interval, because that is the only
 /// shape the storage layer accepts for `unsafe_destroy_range`.
 fn validate_task(task: &GcTask) -> Result<()> {
+  if task.keyspace_id == 0 {
+    return Err(Error::InvalidJob("GC task has no keyspace identity"));
+  }
   // A zero org owns no Valkey keyspace, so such a task would hand the
   // storage layer a reserved prefix it always rejects.
   if matches!(
@@ -257,7 +239,9 @@ fn validate_task(task: &GcTask) -> Result<()> {
   }
   let range_upper = match task.prefix {
     GcPrefix::Sql(_) => vec![TABLE_PREFIX + 1],
-    GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => prefix_end.clone(),
+    GcPrefix::SqlUsage { .. }
+    | GcPrefix::Valkey { .. }
+    | GcPrefix::ValkeyGen { .. } => prefix_end.clone(),
   };
   for (start, end) in &task.range_li {
     if start.is_empty() || end.is_empty() || start >= end {
@@ -265,6 +249,7 @@ fn validate_task(task: &GcTask) -> Result<()> {
     }
     let start_ok = match task.prefix {
       GcPrefix::Sql(_) => start == &prefix_start,
+      GcPrefix::SqlUsage { .. } => start >= &prefix_start && end <= &prefix_end,
       GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => start >= &prefix_start,
     };
     if !start_ok || end > &range_upper {
@@ -274,6 +259,7 @@ fn validate_task(task: &GcTask) -> Result<()> {
     }
     match task.prefix {
       GcPrefix::Sql(_) => validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?,
+      GcPrefix::SqlUsage { .. } => {}
       GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => {
         if start != &prefix_start || end != &prefix_end {
           return Err(Error::UnsafeRange(
@@ -445,11 +431,7 @@ impl GcQueue {
         "finalising a task requires a drop timestamp",
       ));
     }
-    let keyspace_id = if task.keyspace_id == 0 {
-      backend.keyspace().id().get()
-    } else {
-      task.keyspace_id
-    };
+    let keyspace_id = task.keyspace_id;
     let open_key = gc_task_open_key(keyspace_id, task.org_id, task.task_id);
     let done_key = gc_task_done_key(keyspace_id, task.org_id, task.task_id);
     let lookup_final_key = gc_task_key(keyspace_id, task.drop_ts, task.org_id, task.task_id);
@@ -479,9 +461,6 @@ impl GcQueue {
       return Ok(());
     }
     let mut finalised = current;
-    if finalised.keyspace_id == 0 {
-      finalised.stamp_keyspace(backend.keyspace(), finalised.slot);
-    }
     finalised.drop_ts = task.drop_ts.max(finalised.drop_start_ts);
     validate_task(&finalised)?;
     let final_key = gc_task_key(
@@ -519,9 +498,6 @@ impl GcQueue {
     budget: TimeoutBudget,
   ) -> Result<GcTask> {
     task.drop_ts = task.drop_ts.max(task.drop_start_ts).max(start_ts);
-    if task.keyspace_id == 0 {
-      task.stamp_keyspace(backend.keyspace(), task.slot);
-    }
     validate_task(&task)?;
     let open_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let final_key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
@@ -541,7 +517,6 @@ impl GcQueue {
     .await?;
     Ok(task)
   }
-
 }
 
 /// Half-open range of one Valkey container version in one physical space.

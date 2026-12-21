@@ -2,9 +2,7 @@
 
 use core::{mem::size_of, ops::Range};
 
-use anydb_base::{
-  ColId, DatabaseId, IndexId, RoleScope, ScopeId, SqlType, TableId, TierPolicy, Tso,
-};
+use anydb_base::{ColId, DatabaseId, IndexId, RoleScope, SqlType, TableId, TierPolicy, Tso};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_expr::ExprId;
 use anydb_sql_ir::{JoinKind, NullOrder, SetOpKind, SortDir};
@@ -115,8 +113,6 @@ impl SystemColumn {
 pub struct FkScan {
   /// Referenced relation.
   pub table_id: TableId,
-  /// Mode A scope of the referenced relation.
-  pub scope_id: Option<ScopeId>,
   /// Constrained columns of the written row.
   pub col_li: Range<u32>,
 }
@@ -178,8 +174,6 @@ pub struct ScanNode {
   pub table_id: TableId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Mode A isolation scope; always copied from the catalog descriptor.
-  pub scope_id: Option<ScopeId>,
   /// Index into [`PlanRef::col_ref_li`].
   pub col_li: Range<u32>,
   /// Row slot of the leading primary-key column; `None` without a primary key.
@@ -210,8 +204,6 @@ pub struct IndexScanNode {
   pub index_id: IndexId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Mode A isolation scope.
-  pub scope_id: Option<ScopeId>,
   /// Index into [`PlanRef::col_ref_li`], key columns first.
   pub col_li: Range<u32>,
   /// Row slot of the leading index key column; `None` when the index has no key.
@@ -295,7 +287,6 @@ impl IndexScanNode {
     build_covering_scan_plan(&CoveringCheck {
       table,
       index,
-      scan_scope_id: self.scope_id,
       projection_li,
       used_slot_li,
       sys_col_li: &self.sys_col_li,
@@ -592,20 +583,6 @@ pub enum PlanNode {
 }
 
 impl PlanNode {
-  /// Mode A scope bound onto this node, if any.
-  pub fn scope_id(&self) -> Option<ScopeId> {
-    match self {
-      Self::Scan(scan) => scan.scope_id,
-      Self::IndexScan(scan) => scan.scope_id,
-      Self::Insert(insert) => insert.scope_id,
-      Self::Update(update) => update.scope_id,
-      Self::Delete(delete) => delete.scope_id,
-      Self::Merge(merge) => merge.scope_id,
-      Self::Copy(copy) => copy.scope_id,
-      _ => None,
-    }
-  }
-
   /// Heap bytes behind the node payload.
   ///
   /// The node table charges one pointer per boxed variant and covers every

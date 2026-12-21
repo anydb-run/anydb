@@ -326,7 +326,6 @@ fn update_plan(
   let update_id = plan.push_node(PlanNode::Update(Box::new(UpdateNode {
     table_id: TableId::new(4),
     schema_sig: 0,
-    scope_id: None,
     assignment_li: start..end,
     from_plan_li: 0..0,
     filter: Some(filter),

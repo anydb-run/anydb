@@ -32,7 +32,7 @@ fn drop_column_keeps_index_predicate_column_ids_after_prefix_drop() -> TestResul
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 22, 9220, None);
+    let mut meta = table_meta(1, 22, 9220);
     meta.column_li = vec![
       ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
       ColumnMeta::new(ColId::new(2), "a", SqlType::Int8),
@@ -73,7 +73,7 @@ fn r10p23_handle_col_is_shared_across_crates() {
   use anydb_base::{ColId, IndexId};
   use anydb_catalog::{ColumnMeta, IndexMeta, TableMeta};
 
-  let mut meta: TableMeta = table_meta(1, 4, 1024, None);
+  let mut meta: TableMeta = table_meta(1, 4, 1024);
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "dropped", SqlType::Text),
     ColumnMeta::new(ColId::new(2), "key", SqlType::Int8),

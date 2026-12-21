@@ -6,7 +6,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{RawUsageDelta, ScopeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{RawUsageDelta, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::SchemaFence;
 use anydb_kv::{TxnCfg, TxnMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -55,20 +55,13 @@ pub enum ReadShape {
 /// Explicit SSI tracking target for a bounded serializable scan.
 ///
 /// Callers supply the descriptor-backed key domain instead of letting the
-/// transaction router sniff `ScopeId` or table layout from raw key bytes.
+/// transaction router sniff table layout from raw key bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanScope {
   /// Non-user-table or system-table key space disjoint from user tables.
   System,
-  /// One exclusive (Mode B) user table (`None`) or one Mode A tenant scope.
+  /// One physical user table.
   Table {
-    /// Physical table identifier (`>= FIRST_USER_PHYS_TABLE_ID`).
-    phys_table_id: i64,
-    /// `Some(scope)` for Mode A, `None` for Mode B.
-    scope_id: Option<ScopeId>,
-  },
-  /// Every scope (unscoped and all Mode A scopes) of one physical user table.
-  FullTable {
     /// Physical table identifier (`>= FIRST_USER_PHYS_TABLE_ID`).
     phys_table_id: i64,
   },

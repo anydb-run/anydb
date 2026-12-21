@@ -183,7 +183,7 @@ impl TableStore {
     }
     txn
       .scan_scoped(
-        (self.meta.phys_table_id, self.meta.scope_id),
+        self.meta.phys_table_id,
         (&start, &stop),
         limit,
         reverse,
@@ -225,7 +225,7 @@ impl TableStore {
     }
     let page_li = txn
       .scan_scoped_multi_page(
-        (self.meta.phys_table_id, self.meta.scope_id),
+        self.meta.phys_table_id,
         &span_li,
         limit,
         byte_max,
@@ -403,7 +403,7 @@ impl TableStore {
     };
     txn
       .scan_scoped(
-        (self.meta.phys_table_id, self.meta.scope_id),
+        self.meta.phys_table_id,
         (&start, &stop),
         limit,
         reverse,

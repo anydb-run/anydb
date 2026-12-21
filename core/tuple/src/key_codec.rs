@@ -4,13 +4,10 @@
 //! carries the API v2 keyspace prefix: the single prefix choke point is
 //! `kv/tikv`, which reuses [`anydb_base::KeyspaceId`].
 
-use anydb_base::{KeyBound, KeyRange, strinc};
+use anydb_base::strinc;
 use smallvec::{Array, SmallVec};
 
-use crate::{
-  datum_codec::UINT_TAG,
-  error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 /// Stack buffer for one relative logical key.
 pub type KeyBuf = SmallVec<[u8; 64]>;
@@ -139,9 +136,6 @@ pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
 /// precedes strict unique common-handle entries.
 pub const CLUSTERED_NON_UNIQUE_INDEX_VALUE: [u8; 3] = [0, INDEX_VERSION_FLAG, INDEX_VERSION];
 
-/// Tag immediately above the comparable `u64` tag, used as the exclusive upper
-/// bound when the scope identifier is `u64::MAX`.
-pub const SCOPE_UPPER_TAG: u8 = 0x05;
 
 /// Bytes per memcomparable group.
 pub(crate) const ENC_GROUP_SIZE: usize = 8;
@@ -268,28 +262,6 @@ pub fn decode_common_handle_index_value(raw: &[u8]) -> Result<&[u8]> {
   Ok(handle)
 }
 
-/// Encodes a `_scope_id` as a TiKV `Datum::U64`: `[0x04, u64_be(scope_id)]`.
-///
-/// The TiKV datum tag keeps the prefix compatible with `datum::split_datum`.
-#[inline]
-pub fn encode_scope_datum(scope_id: u64) -> [u8; 1 + ID_LEN] {
-  let mut out = [0_u8; 1 + ID_LEN];
-  out[0] = UINT_TAG;
-  out[1..].copy_from_slice(&scope_id.to_be_bytes());
-  out
-}
-
-/// Exclusive upper datum for `scope_id`, or `[0x05]` at `u64::MAX`.
-fn scope_end(scope_id: u64) -> SmallVec<[u8; 1 + ID_LEN]> {
-  if scope_id == u64::MAX {
-    let mut out = SmallVec::new();
-    out.push(SCOPE_UPPER_TAG);
-    out
-  } else {
-    SmallVec::from_buf(encode_scope_datum(scope_id + 1))
-  }
-}
-
 /// Exclusive upper bound of one physical table namespace.
 ///
 /// The range of table `table_id` ends at the full prefix of the next table id.
@@ -307,33 +279,11 @@ pub fn table_end(table_id: i64) -> Vec<u8> {
   }
 }
 
-/// Decodes one `[UINT_TAG, u64_be(scope_id)]` scope datum.
-#[inline]
-pub fn decode_scope_datum(raw: &[u8]) -> Option<u64> {
-  if raw.len() != 1 + ID_LEN || raw[0] != UINT_TAG {
-    return None;
-  }
-  let value: [u8; ID_LEN] = raw[1..].try_into().ok()?;
-  Some(u64::from_be_bytes(value))
-}
-
-/// Replaces the trailing scope datum of `start` with its exclusive successor.
-fn scope_range_end(start: &[u8], scope_id: u64) -> Vec<u8> {
-  let head_len = start.len() - (1 + ID_LEN);
-  let scope_tail = scope_end(scope_id);
-  let mut end = Vec::with_capacity(head_len + scope_tail.len());
-  end.extend_from_slice(&start[..head_len]);
-  end.extend_from_slice(&scope_tail);
-  end
-}
-
 /// Derives the unique exclusive upper bound of one SQL destroy range.
 ///
 /// The rule is shared with every producer of table, row, index and SSI ranges:
 /// - a bare table boundary `t{id}` ends at [`table_end`];
-/// - a row or index prefix ends at the successor of its own scope datum or
-///   prefix;
-/// - an SSI prefix ends at its lexicographic successor.
+/// - a row, index or SSI prefix ends at its lexicographic successor.
 ///
 /// Returns `None` for a malformed or unrecognised start, so a tampered bound
 /// can never widen a destruction beyond its own table or domain interval.
@@ -346,75 +296,17 @@ pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
   }
   let (sep, rest) = tail.split_at_checked(2)?;
   if sep == RECORD_PREFIX_SEP {
-    return if rest.is_empty() {
-      strinc(start)
-    } else {
-      let scope_id = decode_scope_datum(rest)?;
-      Some(scope_range_end(start, scope_id))
-    };
+    return rest.is_empty().then(|| strinc(start)).flatten();
   }
   if sep == INDEX_PREFIX_SEP {
     let (index_raw, after_index) = rest.split_at_checked(ID_LEN)?;
     decode_i64(index_raw).ok()?;
-    return if after_index.is_empty() {
-      strinc(start)
-    } else {
-      let scope_id = decode_scope_datum(after_index)?;
-      Some(scope_range_end(start, scope_id))
-    };
+    return after_index.is_empty().then(|| strinc(start)).flatten();
   }
   if sep == *b"_s" {
     return strinc(start);
   }
   None
-}
-
-/// Builds one scope range from a fixed-width prefix writer.
-///
-/// Both bounds are written directly into their final heap buffers so routing
-/// through a stack `SmallVec` never allocates twice.
-fn scoped_range(
-  prefix_capacity: usize,
-  write_prefix: impl Fn(&mut Vec<u8>),
-  scope_id: u64,
-) -> KeyRange {
-  let capacity = prefix_capacity + 1 + ID_LEN;
-  let mut begin = Vec::with_capacity(capacity);
-  write_prefix(&mut begin);
-  begin.extend_from_slice(&encode_scope_datum(scope_id));
-
-  let mut end = Vec::with_capacity(capacity);
-  write_prefix(&mut end);
-  end.extend_from_slice(&scope_end(scope_id));
-
-  KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end))
-}
-
-/// Prefix-only range of one Mode A scope: `[0x04, scope]` and its successor.
-///
-/// The endpoints exclude any table or index prefix so plan-side key ranges can
-/// clamp column-local bounds before a record or index key is assembled.
-pub fn scope_prefix_range(scope_id: u64) -> KeyRange {
-  scoped_range(0, |_| {}, scope_id)
-}
-
-/// Row range for one Mode A scope: every `t{table}_r[0x04, scope]` key.
-pub fn scope_range(table_id: i64, scope_id: u64) -> KeyRange {
-  scoped_range(
-    PREFIX_LEN,
-    |out| push_record_prefix(out, table_id),
-    scope_id,
-  )
-}
-
-/// Index range for one Mode A scope: every
-/// `t{table}_i{index}[0x04, scope]` key.
-pub fn scope_index_range(table_id: i64, index_id: i64, scope_id: u64) -> KeyRange {
-  scoped_range(
-    PREFIX_LEN + ID_LEN,
-    |out| push_index_prefix(out, table_id, index_id),
-    scope_id,
-  )
 }
 
 /// Writes the memcomparable (ascending) encoding of `raw`.

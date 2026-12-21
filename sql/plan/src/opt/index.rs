@@ -9,7 +9,7 @@
 
 use core::ops::BitOr;
 
-use anydb_base::{ColId, OwnedDatum, ScopeId, SqlType};
+use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_expr::{BinaryOp, ExprId, ExprIr, UnaryOp};
 use anydb_index::{ScalarValue, index_key_order_preserving};
@@ -497,8 +497,6 @@ pub struct CoveringCheck<'a> {
   pub table: &'a TableMeta,
   /// Candidate secondary index metadata.
   pub index: &'a IndexMeta,
-  /// Isolation scope bound on the scan node.
-  pub scan_scope_id: Option<ScopeId>,
   /// Columns in scan projection order.
   pub projection_li: &'a [ColId],
   /// Optional subset of scan slots actually read by enclosing operators.
@@ -535,7 +533,7 @@ fn covering_source(
 /// Builds the shared covering-scan descriptor when every required column is
 /// losslessly reconstructible from `index` without base-table lookup.
 pub fn build_covering_scan_plan(req: &CoveringCheck<'_>) -> Option<CoveringScanPlan> {
-  if !is_index_usable(req.index) || req.has_lock || req.scan_scope_id != req.table.scope_id {
+  if !is_index_usable(req.index) || req.has_lock {
     return None;
   }
   let used_slot_li = match req.used_slot_li {

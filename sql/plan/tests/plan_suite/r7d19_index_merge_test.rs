@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, OrgId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, KeyBound, OrgId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, TableMeta};
 use anydb_expr::{BinaryOp, ExprNode};
@@ -26,7 +26,6 @@ fn orders_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "orders",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1034,
     col_li: &[
       ("id", SqlType::Int8),
@@ -156,7 +155,6 @@ fn build_or_scan_plan(
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: table.meta.table_id,
     schema_sig: 1,
-    scope_id: table.meta.scope_id,
     col_li: c_start..c_end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -301,13 +299,12 @@ fn plan_index_merge_supports_primary_key_plus_secondary_index_and_skips_unindexe
 }
 
 #[test]
-fn plan_index_merge_pk_branch_keeps_unscoped_bounds_for_mode_a_shared_tables() -> Result<(), Error>
+fn plan_index_merge_pk_branch_keeps_handle_bounds() -> Result<(), Error>
 {
   let table = orders_table();
   let stats = stats_with_rows(table.meta.table_id, 100_000, 1_000);
-  // Mode A scoped table with single Int8 PK (`id = 5 OR b = 42`):
-  // `TableStore::row_span` prepends `cached_row_prefix` (with `scope_id`), so
-  // the PK branch range must be unscoped 8-byte `encode_i64(5)`.
+  // Single Int8 PK (`id = 5 OR b = 42`): `TableStore::row_span` prepends
+  // `cached_row_prefix`, so the PK branch range is bare 8-byte `encode_i64(5)`.
   let (mut plan, scan_id) = build_or_scan_plan(&table, 0, 5, 2, 42, BinaryOp::Eq)?;
   assert!(OptimizerPipeline::plan_index_merge(
     &mut plan, &table, &stats
@@ -320,11 +317,11 @@ fn plan_index_merge_pk_branch_keeps_unscoped_bounds_for_mode_a_shared_tables() -
   assert_eq!(
     pk_start.len(),
     8,
-    "IntHandle PK bound on Mode A scoped table must not prepend scope_prefix"
+    "IntHandle PK bound must stay a bare handle"
   );
   assert_eq!(pk_start.as_slice(), &anydb_tuple::encode_i64(5));
 
-  // Mode A scoped CommonHandle PK (`(id, a)`) also keeps unscoped key bounds.
+  // CommonHandle PK (`(id, a)`) also keeps bare key bounds.
   let mut common_meta = table.meta.clone();
   common_meta.constraint_li[0].col_li = vec![ColId::new(1), ColId::new(2)];
   let common_snap = TableSnapshot::from_meta(common_meta);
@@ -377,7 +374,6 @@ fn plan_index_merge_rejects_unsafe_casts_and_coerces_typed_literals() -> Result<
     let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: snap.meta.table_id,
       schema_sig: 1,
-      scope_id: snap.meta.scope_id,
       col_li: c_start..c_end,
       key_slot: Some(0),
       sys_col_li: Vec::new(),

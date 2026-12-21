@@ -606,3 +606,33 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn org_destroy_pages_are_cursor_bounded() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = open_store(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    for idx in [301_u64, 302, 303] {
+      let org = OrgId::new(idx);
+      seed_org(&store, org, &format!("page_org_{idx}")).await?;
+      store.begin_org_destroy(org, budget).await?;
+    }
+    let mut cursor = Vec::new();
+    let mut seen = 0_usize;
+    loop {
+      let page = store.pending_destroy_page(&cursor, 1, budget).await?;
+      assert!(page.task_li.len() <= 1);
+      seen = seen.saturating_add(page.task_li.len());
+      let Some(next) = page.next_cursor else {
+        break;
+      };
+      assert_ne!(next, cursor);
+      cursor = next;
+    }
+    assert_eq!(seen, 3);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

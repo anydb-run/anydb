@@ -98,13 +98,7 @@ impl GcQueue {
     }
     let owner_id = LeaseOwnerId::new(stamp.owner_id);
     if catalog
-      .publish_ssi_safe_point(
-        keyspace_id,
-        owner_id,
-        stamp.lease_epoch,
-        watermark,
-        budget,
-      )
+      .publish_ssi_safe_point(keyspace_id, owner_id, stamp.lease_epoch, watermark, budget)
       .await?
       .is_none()
     {
@@ -331,4 +325,3 @@ async fn collect_ssi_node_proof<B: KvClient>(
   proof_li.sort_unstable_by_key(|proof| proof.node_id);
   Ok(proof_li)
 }
-

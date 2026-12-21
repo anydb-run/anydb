@@ -13,7 +13,7 @@ fn phrase_search_verifies_stored_vectors_after_compaction() -> Result<(), TestEr
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(1024, IndexId::new(8), None);
+    let cfg = GinConfig::new(1024, IndexId::new(8));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -49,7 +49,7 @@ fn negated_phrase_rechecks_documents_with_reordered_terms() -> Result<(), TestEr
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(1024, IndexId::new(12), None);
+    let cfg = GinConfig::new(1024, IndexId::new(12));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -85,7 +85,7 @@ fn not_inside_phrase_keeps_position_level_candidates() -> Result<(), TestError> 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(1030, IndexId::new(13), None);
+    let cfg = GinConfig::new(1030, IndexId::new(13));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;

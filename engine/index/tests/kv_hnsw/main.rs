@@ -2,7 +2,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{IndexId, KeyBound, ScopeId, TimeoutBudget};
+use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{
   Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric, decode_adjacency, decode_vector,
   encode_adjacency, encode_vector,
@@ -18,32 +18,9 @@ mod tombstone;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 #[test]
-fn kv_hnsw_scope_isolation_and_vector_wire_roundtrip() -> TestResult {
+fn kv_hnsw_vector_wire_roundtrip() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let left = KvHnsw {
-      phys_table_id: 1024,
-      index_id: IndexId::new(3),
-      scope_id: Some(ScopeId::new(1)),
-    };
-    let right = KvHnsw {
-      phys_table_id: 1024,
-      index_id: IndexId::new(3),
-      scope_id: Some(ScopeId::new(2)),
-    };
-    assert_ne!(left.adjacency_key(0, 9)?, right.adjacency_key(0, 9)?);
-    assert_ne!(left.tombstone_key(9)?, right.tombstone_key(9)?);
-    assert_ne!(left.meta_key()?, right.meta_key()?);
-    assert_ne!(left.state_key()?, right.state_key()?);
-    let range = left.adjacency_range(0)?;
-    let foreign = right.adjacency_key(0, 9)?;
-    match (&range.begin, &range.end) {
-      (KeyBound::Included(begin), KeyBound::Excluded(end)) => {
-        assert!(foreign.as_slice() < begin.as_slice() || foreign.as_slice() >= end.as_slice());
-      }
-      _ => return Err(Error::CorruptEntry("unexpected adjacency range")),
-    }
-
     let vector = vec![0.125_f32, -0.25, 0.5, 1.0];
     let raw = encode_vector(&vector)?;
     assert_eq!(decode_vector(&raw)?, vector);
@@ -67,7 +44,6 @@ fn kv_hnsw_index_flush_and_search() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(5),
-      scope_id: Some(ScopeId::new(9)),
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 32)?;
     index
@@ -105,7 +81,6 @@ fn kv_hnsw_reject_invalid_layout() -> TestResult {
     KvHnsw {
       phys_table_id: 1,
       index_id: IndexId::new(1),
-      scope_id: None,
     }
     .validate()
     .is_err()
@@ -114,7 +89,6 @@ fn kv_hnsw_reject_invalid_layout() -> TestResult {
     KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(1),
-      scope_id: Some(ScopeId::new(0)),
     }
     .validate()
     .is_err()
@@ -132,7 +106,6 @@ fn batch_put_and_enqueue_becomes_searchable_after_flush() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(12),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 32)?;
     let vectors = [[0.0_f32, 0.0], [0.1, 0.0], [0.2, 0.0]];
@@ -190,7 +163,6 @@ fn rewriting_a_node_drops_its_stale_higher_level_adjacency() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(13),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 8)?;
     let warm: Rc<[u64]> = Rc::from(&[7_u64, 8][..]);
@@ -219,7 +191,6 @@ fn evicted_cache_still_serves_search_from_the_same_snapshot() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(11),
-      scope_id: None,
     };
     let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 1)?;
     for node in 0..16_u64 {

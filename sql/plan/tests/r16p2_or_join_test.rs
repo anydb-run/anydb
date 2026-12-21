@@ -5,7 +5,7 @@
 use core::num::NonZeroU32;
 use std::error;
 
-use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
 };
@@ -76,7 +76,6 @@ fn push_scan_pk(
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 1,
-    scope_id: None,
     col_li: start..end,
     key_slot,
     sys_col_li: Vec::new(),
@@ -541,7 +540,6 @@ fn q9_star_schema_joins_dimensions_before_lineitem_with_smaller_build_side() -> 
     name: "partsupp".into(),
     pg_oid: FIRST_USER_OID + 2,
     phys_table_id: 2,
-    scope_id: Some(ScopeId::new(1)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

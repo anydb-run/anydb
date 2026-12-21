@@ -60,7 +60,6 @@ impl<B: KvClient> DdlExecutor<B> {
         org_id.get(),
         start_ts,
         extent.start_phys_id,
-        None,
         vec![extent_range(extent.start_phys_id, extent.end_phys_id)],
       );
       task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);

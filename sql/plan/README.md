@@ -76,9 +76,7 @@ Overloading resolution order is exact match, binary compatibility, implicit-conv
 
 ## Mode A boundaries
 
-When the catalog returns `scope_id: Some(...)`, plans for table scan, index scan, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, and foreign-key checks are all hard-bound to the same `scope_id`.
 
-The optimizer then clamps all key ranges to `[0x04 || u64_be(scope_id), 0x04 || u64_be(scope_id + 1))` (capping the maximum scope at `0x05`) and registers the virtual `SCOPE_COL_ID` at handle position 0, aligning with TiKV's `DecodeCommonHandle`. Range boundaries are encoded using the comparable-datum format of `anydb_tuple`, ensuring numeric values are ordered by magnitude rather than lexicographically.
 
 ## Pushdown rules
 
@@ -113,7 +111,6 @@ The optimizer then clamps all key ranges to `[0x04 || u64_be(scope_id), 0x04 || 
 - `SchemaSnapshot`: Builds an offline catalog from DDL, using the same `anydb_catalog` row model as the online catalog.
 - `Binder` and `bind_sql`: Bind a SQL statement into a `PlanIr`.
 - `TiKvPushdownSplitter` and `split_per_leaf`: Split a logical plan into `TiKvExec` and `LocalExec`, maintaining separate index and range contexts for each leaf according to join barriers.
-- `prune_scan`, `scope_range`, and `register_scope_col`: Key-range pruning and alignment with Mode A handles.
 - `analyze_aggregate`, `detect_partition_top_n`, and `detect_vector_top_n`: Pushdown validity checks.
 - `OptimizerPipeline`: The statistics-driven entry point that reads `SYS_STATS`, responsible for cardinality estimation, join reordering, and point selectivity.
 - `select_index`, `IndexProbe`, and `IndexPredicate`: Score and select secondary indexes based on equality prefixes, ranges, coverage, and sort order; completely unrelated indexes return `None`.

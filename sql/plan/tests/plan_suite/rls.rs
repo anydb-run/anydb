@@ -1,7 +1,7 @@
 //! Policy composition, `WITH CHECK`, role inheritance, the `LEAKPROOF`
-//! barrier and Mode A scope isolation.
+//! barrier.
 
-use anydb_base::{RoleId, ScopeId};
+use anydb_base::RoleId;
 use anydb_plan::rls::{
   Cmd, PlanCacheKey, PolicyCmd, RlsError, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow,
   RlsSecurity, cmd_applies,
@@ -348,44 +348,6 @@ fn leakproof_barrier_keeps_unsafe_predicates_local() {
 }
 
 #[test]
-fn mode_a_scope_stays_below_bypass_rls() {
-  let policy_li = vec![permissive(
-    1,
-    PolicyCmd::Select,
-    Some(RlsExpr::pred("denied", false)),
-  )];
-  let req = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
-    .with_bypass(true)
-    .with_scope(Some(ScopeId(5)));
-  let plan = RlsPlanner::compile(&req).expect("compile");
-  assert!(plan.bypassed);
-  assert!(plan.applied_policy_li.is_empty());
-  assert_eq!(plan.using, Some(RlsExpr::Scope(ScopeId(5))));
-  assert_eq!(plan.barrier.pushdown, RlsExpr::Scope(ScopeId(5)));
-
-  assert!(
-    plan
-      .visible(&RlsRow::new().with_scope(Some(ScopeId(5))))
-      .expect("eval")
-  );
-  assert!(
-    !plan
-      .visible(&RlsRow::new().with_scope(Some(ScopeId(6))))
-      .expect("eval")
-  );
-
-  let insert = RlsRequest::new(TABLE, ROLE, Cmd::Insert, &policy_li)
-    .with_bypass(true)
-    .with_scope(Some(ScopeId(5)));
-  let plan = RlsPlanner::compile(&insert).expect("compile");
-  let err = plan
-    .enforce(Cmd::Insert, &RlsRow::new().with_scope(Some(ScopeId(6))))
-    .expect_err("scope violation");
-  assert!(matches!(err, RlsError::ScopeViolation));
-  assert_eq!(err.sqlstate(), "42501");
-}
-
-#[test]
 fn plan_cache_key_tracks_role_bypass_rls_and_membership() {
   let policy_li = vec![permissive(1, PolicyCmd::Select, None)];
   let base = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li).with_version(7);
@@ -406,15 +368,6 @@ fn plan_cache_key_tracks_role_bypass_rls_and_membership() {
     key,
     RlsPlanner::compile(&version).expect("version").cache_key
   );
-  let scoped = RlsRequest::new(TABLE, ROLE, Cmd::Select, &policy_li)
-    .with_version(7)
-    .with_scope(Some(ScopeId(5)));
-  assert_ne!(
-    key,
-    RlsPlanner::compile(&scoped).expect("scope").cache_key,
-    "a cached plan must not cross a Mode A scope"
-  );
-
   // ENABLE/DISABLE ROW LEVEL SECURITY must not share a cached plan, even
   // though both compile to a bypassed plan.
   let disabled = base.clone().with_rls_enabled(false);
@@ -443,7 +396,6 @@ fn plan_cache_key_tracks_role_bypass_rls_and_membership() {
     role_id: ROLE,
     bypass_rls: false,
     policy_version: 7,
-    mode_a_scope: None,
     table_id: TABLE,
     cmd: Cmd::Select,
     rls_enabled: true,

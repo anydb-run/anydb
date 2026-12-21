@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  ColId, DatabaseId, HandleKind, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
   TableId, TierPolicy,
 };
 use anydb_catalog::{
@@ -25,7 +25,6 @@ fn base_meta(column_li: Vec<ColumnMeta>) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None::<ScopeId>,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

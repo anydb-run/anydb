@@ -1,9 +1,7 @@
 //! TiKV-compatible index keys, clustered-index values and handle decoding.
 //!
-//! Keys are `t{phys_id}_i{index_id}{scope?}{key columns}{handle?}`. A Mode A
-//! scope is the leading comparable `Datum::U64` `[0x04, u64_be]`, so a shared
-//! physical table remains a normal TiKV index whose range is clamped to one
-//! scope. Unique common-handle values always carry the versioned
+//! Keys are `t{phys_id}_i{index_id}{key columns}{handle?}`. Unique
+//! common-handle values always carry the versioned
 //! `IndexValueForClusteredIndexVersion1` header, even when the handle is short.
 //!
 //! TiKV 9 `IndexScanExecutor` reads a unique integer handle value as a raw
@@ -11,11 +9,11 @@
 //! `[INT_TAG, encode_i64(v)]`; both forms are reproduced exactly here.
 //!
 //! Hot key construction writes into a reusable `SmallVec<[u8; 96]>`, so the
-//! intermediate scope, column and handle bytes never allocate.
+//! intermediate column and handle bytes never allocate.
 
 use std::{borrow::Cow, net::IpAddr};
 
-use anydb_base::{Datum, HandleKind, IndexId, KeyRange, ScopeId, SqlType};
+use anydb_base::{Datum, HandleKind, IndexId, KeyRange, SqlType};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
 pub use anydb_tuple::CLUSTERED_VALUE_HEAD_LEN;
@@ -24,8 +22,7 @@ use anydb_tuple::{
   TupleBuf, VectorFloat32Ref,
   decode_common_handle_index_value, decode_i64, decode_key, decode_value,
   encode_common_handle_index_value, encode_date_wire, encode_i64, encode_key,
-  encode_numeric_key_into, encode_scope_datum, encode_value, key_datum_len, push_index_prefix,
-  scope_index_range, value_datum_len,
+  encode_numeric_key_into, encode_value, key_datum_len, push_index_prefix, value_datum_len,
 };
 use smallvec::SmallVec;
 
@@ -671,16 +668,9 @@ pub(crate) fn decode_covering_value_into(
 }
 
 /// Validates the physical identity shared by every index key helper.
-pub fn validate_layout(
-  phys_table_id: i64,
-  index_id: IndexId,
-  scope_id: Option<ScopeId>,
-) -> Result<()> {
+pub fn validate_layout(phys_table_id: i64, index_id: IndexId) -> Result<()> {
   if phys_table_id < FIRST_USER_PHYS_TABLE_ID {
     return Err(Error::InvalidSpec("physical table id must be >= 1024"));
-  }
-  if scope_id == Some(ScopeId(0)) {
-    return Err(Error::InvalidSpec("Mode A scope id must be non-zero"));
   }
   if index_id.get() > i64::MAX as u64 {
     return Err(Error::IdOverflow);
@@ -694,43 +684,28 @@ pub(crate) fn index_id_of(index_id: IndexId) -> Result<i64> {
   i64::try_from(index_id.get()).map_err(|_| Error::IdOverflow)
 }
 
-/// Writes the shared `t{phys}_i{index}{scope?}` prefix into `out`.
+/// Writes the shared `t{phys}_i{index}` prefix into `out`.
 pub fn index_prefix_into(
   phys_table_id: i64,
   index_id: IndexId,
-  scope_id: Option<ScopeId>,
   out: &mut IndexKeyBuf,
 ) -> Result<()> {
-  validate_layout(phys_table_id, index_id, scope_id)?;
+  validate_layout(phys_table_id, index_id)?;
   push_index_prefix(out, phys_table_id, index_id_of(index_id)?);
-  if let Some(scope) = scope_id {
-    out.extend_from_slice(&encode_scope_datum(scope.get()));
-  }
   Ok(())
 }
 
-/// Builds the shared `t{phys}_i{index}` prefix, including the Mode A scope.
-pub fn index_prefix(
-  phys_table_id: i64,
-  index_id: IndexId,
-  scope_id: Option<ScopeId>,
-) -> Result<Vec<u8>> {
+/// Builds the shared `t{phys}_i{index}` prefix.
+pub fn index_prefix(phys_table_id: i64, index_id: IndexId) -> Result<Vec<u8>> {
   let mut out = IndexKeyBuf::new();
-  index_prefix_into(phys_table_id, index_id, scope_id, &mut out)?;
+  index_prefix_into(phys_table_id, index_id, &mut out)?;
   Ok(out.into_vec())
 }
 
 /// Half-open range covering every entry of one index.
-pub fn index_range(
-  phys_table_id: i64,
-  index_id: IndexId,
-  scope_id: Option<ScopeId>,
-) -> Result<KeyRange> {
-  validate_layout(phys_table_id, index_id, scope_id)?;
-  Ok(match scope_id {
-    Some(scope) => scope_index_range(phys_table_id, index_id_of(index_id)?, scope.get()),
-    None => KeyRange::prefix_range(&index_prefix(phys_table_id, index_id, None)?),
-  })
+pub fn index_range(phys_table_id: i64, index_id: IndexId) -> Result<KeyRange> {
+  validate_layout(phys_table_id, index_id)?;
+  Ok(KeyRange::prefix_range(&index_prefix(phys_table_id, index_id)?))
 }
 
 /// One encoded index mutation.

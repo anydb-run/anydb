@@ -13,7 +13,7 @@ fn keyspace_id_enforces_24_bit_limit_and_api_v2_prefix() {
 }
 
 #[test]
-fn root_scope_default_named_and_numeric_id() {
+fn root_scope_default_and_named() {
   assert_eq!(RootScope::default(), RootScope::Default);
   assert_eq!(RootScope::default().keyspace_name(), Some("anydb"));
 
@@ -21,10 +21,6 @@ fn root_scope_default_named_and_numeric_id() {
   assert_eq!(named.keyspace_name(), Some("prod_cluster"));
   assert!(RootScope::named("").is_err());
   assert!(RootScope::named("a/b").is_err());
-
-  let numeric = RootScope::Id(KeyspaceId::new(7).unwrap());
-  assert_eq!(numeric.keyspace_name(), None);
-  assert!(KeyspaceId::new(MAX_KEYSPACE_ID + 1).is_err());
 }
 
 #[test]

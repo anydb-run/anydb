@@ -36,11 +36,7 @@ fn encode_datum(value: &[f32]) -> BoxResult<Vec<u8>> {
 
 #[test]
 fn r8p2_index_vector_key_order_matches_sql_comparator() -> TestResult {
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(31),
+  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(31),
     vec![ColId::new(1)],
   )
   .with_unique(true);
@@ -102,11 +98,7 @@ fn r8p2_index_vector_key_order_matches_sql_comparator() -> TestResult {
 
 #[test]
 fn r8p2_index_vector_key_zero_equality_and_unique_probe() -> TestResult {
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(32),
+  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(32),
     vec![ColId::new(1)],
   )
   .with_unique(true);
@@ -144,11 +136,7 @@ fn r8p2_index_vector_key_zero_equality_and_unique_probe() -> TestResult {
 
 #[test]
 fn r8p2_index_vector_composite_following_columns() -> TestResult {
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(33),
+  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(33),
     vec![ColId::new(1), ColId::new(2)],
   )
   .with_unique(true);
@@ -179,11 +167,7 @@ fn r8p2_index_vector_composite_following_columns() -> TestResult {
 
 #[test]
 fn r8p2_index_vector_include_keeps_raw_sign_bits() -> TestResult {
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(34),
+  let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(34),
     vec![ColId::new(1)],
   )
   .with_unique(false)

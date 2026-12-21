@@ -60,7 +60,6 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: u32) -> TestResult<PlanI
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 1,
-    scope_id: None,
     col_li: start..end,
     key_slot: (table_id == 41).then_some(0),
     sys_col_li: Vec::new(),

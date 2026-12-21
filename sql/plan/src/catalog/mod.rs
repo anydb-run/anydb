@@ -6,7 +6,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, EnumTypeMeta, FkAction, FkMatch, IndexMeta, TableMeta,
 };
@@ -137,12 +137,6 @@ impl TableSnapshot {
   /// Iterates over enabled row-security policies.
   pub fn enabled_policy_li(&self) -> impl Iterator<Item = &PolicyMeta> {
     self.policy_li.iter().filter(|policy| policy.enabled)
-  }
-
-  /// Mode A isolation scope.
-  #[inline]
-  pub fn scope_id(&self) -> Option<ScopeId> {
-    self.meta.scope_id
   }
 }
 

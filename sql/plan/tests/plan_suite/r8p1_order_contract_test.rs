@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, SqlType, TableId};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprNode, FuncId, RoutineId};
 use anydb_plan::{
@@ -21,7 +21,6 @@ fn keyed_table() -> anydb_plan::TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "physical_order",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1035,
     col_li: &[("id", SqlType::Int8), ("k", SqlType::Int8)],
   });
@@ -77,7 +76,6 @@ fn plan_with_leaf(table: &anydb_plan::TableSnapshot, index_scan: bool) -> Result
       table_id: table.meta.table_id,
       index_id: table.meta.index_li[0].index_id,
       schema_sig: 1,
-      scope_id: table.meta.scope_id,
       col_li: 0..2,
       key_slot: Some(1),
       sys_col_li: Vec::new(),
@@ -90,7 +88,6 @@ fn plan_with_leaf(table: &anydb_plan::TableSnapshot, index_scan: bool) -> Result
     plan.push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: table.meta.table_id,
       schema_sig: 1,
-      scope_id: table.meta.scope_id,
       col_li: 0..2,
       key_slot: Some(0),
       sys_col_li: Vec::new(),
@@ -181,7 +178,6 @@ fn attach_scan(
   plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(10),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(1)),
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

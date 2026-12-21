@@ -2,8 +2,6 @@
 
 use core::mem;
 
-use anydb_base::ScopeId;
-
 use super::{RlsError, RlsPred, RlsResult, RlsRow};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,8 +12,6 @@ pub enum RlsExpr {
   False,
   /// One caller-supplied predicate.
   Pred(RlsPred),
-  /// Mode A `_scope_id = id`.
-  Scope(ScopeId),
   /// Every operand must hold.
   And(Vec<Self>),
   /// At least one operand must hold.
@@ -39,7 +35,7 @@ impl Drop for RlsExpr {
 
 fn is_trivial_rls(expr: &RlsExpr) -> bool {
   match expr {
-    RlsExpr::True | RlsExpr::False | RlsExpr::Pred(_) | RlsExpr::Scope(_) => true,
+    RlsExpr::True | RlsExpr::False | RlsExpr::Pred(_) => true,
     RlsExpr::And(item_li) | RlsExpr::Or(item_li) => item_li.is_empty(),
     RlsExpr::Not(inner) => matches!(**inner, RlsExpr::True | RlsExpr::False),
   }
@@ -47,7 +43,7 @@ fn is_trivial_rls(expr: &RlsExpr) -> bool {
 
 fn drain_rls(expr: &mut RlsExpr, stack: &mut Vec<RlsExpr>) {
   match expr {
-    RlsExpr::True | RlsExpr::False | RlsExpr::Pred(_) | RlsExpr::Scope(_) => {}
+    RlsExpr::True | RlsExpr::False | RlsExpr::Pred(_) => {}
     RlsExpr::And(item_li) | RlsExpr::Or(item_li) => {
       for item in mem::take(item_li) {
         stack.push(item);
@@ -115,7 +111,7 @@ impl RlsExpr {
         Self::Pred(pred) => pred.leakproof = true,
         Self::And(item_li) | Self::Or(item_li) => stack.extend(item_li.iter_mut()),
         Self::Not(inner) => stack.push(inner.as_mut()),
-        Self::True | Self::False | Self::Scope(_) => {}
+        Self::True | Self::False => {}
       }
     }
     self
@@ -126,7 +122,7 @@ impl RlsExpr {
     let mut stack = vec![self];
     while let Some(node) = stack.pop() {
       match node {
-        Self::True | Self::False | Self::Scope(_) => {}
+        Self::True | Self::False => {}
         Self::Pred(pred) => {
           if !pred.leakproof {
             return false;
@@ -163,7 +159,7 @@ impl RlsExpr {
         }
         Self::And(item_li) | Self::Or(item_li) => stack.extend(item_li.iter()),
         Self::Not(inner) => stack.push(inner.as_ref()),
-        Self::True | Self::False | Self::Scope(_) => {}
+        Self::True | Self::False => {}
       }
     }
     false
@@ -202,7 +198,6 @@ impl RlsExpr {
         .get(pred.name.as_ref())
         .copied()
         .ok_or_else(|| RlsError::MissingPredicate(pred.name.clone())),
-      Self::Scope(scope) => Ok(row.scope_id == Some(*scope)),
       Self::And(item_li) => {
         for item in item_li {
           if !item.eval(row)? {

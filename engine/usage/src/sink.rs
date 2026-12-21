@@ -4,8 +4,8 @@ use core::{cell::Cell, mem::take, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
-  EngineKind, Error as BaseError, RawUsageDelta, Result as BaseResult, TimeoutBudget, now_ms,
-  random_fill,
+  EngineKind, Error as BaseError, MetaUsageDelta, RawUsageDelta, Result as BaseResult,
+  TimeoutBudget, now_ms, random_fill,
 };
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::KvClient;
@@ -14,12 +14,12 @@ use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, ones
 use hio_sync::AbortToken;
 
 use crate::{
-  TiKvUsageStore,
-  bucket::{UsageRow, UsageTarget, encode_raw_delta},
+  HOUR_MS, TiKvUsageStore,
+  bucket::{UsageRow, UsageTarget, encode_meta_delta, encode_raw_delta},
   cancel::{ensure_live, race},
   error::{Error, Result},
-  HOUR_MS,
-  key::{RawUsageKey, raw_hourly_key},
+  key::{MetaUsageKey, RawUsageKey, meta_ledger_key, raw_hourly_key},
+  meta::{LocalMetaUsageBatch, LocalMetaUsageKey, UnifiedMetaUsageBatch},
   store::UsageStore,
 };
 
@@ -42,6 +42,8 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 pub(crate) enum UsageMsg {
   /// One worker-aggregated raw usage batch transferred via `mem::take`.
   Batch(LocalUsageBatch),
+  /// One worker-aggregated metadata usage batch transferred via `mem::take`.
+  MetaBatch(LocalMetaUsageBatch),
   /// A flush acknowledgement that fires after the next durable write.
   Flush(OneshotTx<Result<()>>),
 }
@@ -67,6 +69,7 @@ impl UsageSender {
 /// Sendable consumer endpoint of one worker-to-Infra usage ring.
 pub struct UsageReceiver {
   rx: AsyncRx<UsageRing>,
+  pending_meta: Option<LocalMetaUsageBatch>,
 }
 
 impl UsageReceiver {
@@ -101,10 +104,34 @@ impl UsageReceiver {
   ) -> Result<Option<LocalUsageBatch>> {
     match race(budget, abort, self.rx.recv()).await? {
       Ok(UsageMsg::Batch(batch)) => Ok(Some(batch)),
+      Ok(UsageMsg::MetaBatch(batch)) => {
+        self.pending_meta = Some(batch);
+        Ok(None)
+      }
       Ok(UsageMsg::Flush(ack_tx)) => {
         let _ = ack_tx.send(Err(Error::NotDurable));
         Ok(None)
       }
+      Err(_) => Err(Error::ChannelClosed),
+    }
+  }
+
+  /// Awaits one worker-aggregated metadata batch.
+  ///
+  /// # Errors
+  ///
+  /// Returns timeout, cancellation or channel-closed failures.
+  pub async fn recv_meta(
+    &mut self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<Option<LocalMetaUsageBatch>> {
+    if let Some(batch) = self.pending_meta.take() {
+      return Ok(Some(batch));
+    }
+    match race(budget, abort, self.rx.recv()).await? {
+      Ok(UsageMsg::MetaBatch(batch)) => Ok(Some(batch)),
+      Ok(UsageMsg::Batch(_) | UsageMsg::Flush(_)) => Ok(None),
       Err(_) => Err(Error::ChannelClosed),
     }
   }
@@ -114,7 +141,13 @@ impl UsageReceiver {
 #[must_use]
 pub fn channel_pair(cap: usize) -> (UsageSender, UsageReceiver) {
   let (tx, rx) = mpsc::bounded_async::<UsageMsg>(cap.max(1));
-  (UsageSender { tx }, UsageReceiver { rx })
+  (
+    UsageSender { tx },
+    UsageReceiver {
+      rx,
+      pending_meta: None,
+    },
+  )
 }
 
 /// Worker-core sink that hands aggregated batches to the Infra core.
@@ -150,6 +183,26 @@ impl UsageSink {
       Ok(()) => Ok(()),
       Err(
         TrySendErr::Full(UsageMsg::Batch(batch)) | TrySendErr::Closed(UsageMsg::Batch(batch)),
+      ) => Err(batch),
+      Err(_) => Ok(()),
+    }
+  }
+
+  /// Sends one pre-aggregated worker metadata batch without blocking.
+  ///
+  /// Returns ownership of the batch when the ring is full or closed.
+  pub fn try_send_meta_batch(
+    &self,
+    batch: LocalMetaUsageBatch,
+  ) -> CoreResult<(), LocalMetaUsageBatch> {
+    if batch.is_empty() {
+      return Ok(());
+    }
+    match self.tx.try_send(UsageMsg::MetaBatch(batch)) {
+      Ok(()) => Ok(()),
+      Err(
+        TrySendErr::Full(UsageMsg::MetaBatch(batch))
+        | TrySendErr::Closed(UsageMsg::MetaBatch(batch)),
       ) => Err(batch),
       Err(_) => Ok(()),
     }
@@ -200,6 +253,7 @@ impl UsageSinkSpi for UsageSink {
 pub struct UsageCollector {
   rx: AsyncRx<UsageRing>,
   batch: UnifiedUsageBatch,
+  meta_batch: UnifiedMetaUsageBatch,
   closed: bool,
   node_id: u64,
   engine: EngineKind,
@@ -217,6 +271,7 @@ impl UsageCollector {
     Self {
       rx,
       batch: UnifiedUsageBatch::new(),
+      meta_batch: UnifiedMetaUsageBatch::new(),
       closed: false,
       node_id,
       engine: EngineKind::Pg,
@@ -239,6 +294,7 @@ impl UsageCollector {
   #[must_use]
   pub fn with_batch_limits(mut self, high_water_cap: usize, rotate_cap: usize) -> Self {
     self.batch = UnifiedUsageBatch::with_caps(high_water_cap, rotate_cap);
+    self.meta_batch = UnifiedMetaUsageBatch::with_caps(high_water_cap, rotate_cap);
     self
   }
 
@@ -270,9 +326,21 @@ impl UsageCollector {
     &self.batch
   }
 
+  /// Borrows the unified metadata batch.
+  #[inline]
+  #[must_use]
+  pub const fn meta_batch(&self) -> &UnifiedMetaUsageBatch {
+    &self.meta_batch
+  }
+
   /// Folds one worker batch into the unified batch.
   pub fn ingest_batch(&mut self, batch: LocalUsageBatch) -> usize {
     self.batch.merge_local(batch)
+  }
+
+  /// Folds one worker metadata batch into the unified metadata batch.
+  pub fn ingest_meta_batch(&mut self, batch: LocalMetaUsageBatch) -> usize {
+    self.meta_batch.merge_local(batch)
   }
 
   /// Unified flush deadline for the pending batch.
@@ -280,13 +348,20 @@ impl UsageCollector {
     self.flush_interval_ms = u64::try_from(interval.as_millis())
       .unwrap_or(u64::MAX)
       .max(1);
-    if self.batch.dirty_cnt() == 0 && self.pending_ack_li.is_empty() && !self.retry {
+    if self.batch.dirty_cnt() == 0
+      && self.meta_batch.dirty_cnt() == 0
+      && self.pending_ack_li.is_empty()
+      && !self.retry
+    {
       self.window_start = None;
       return None;
     }
     let interval = if self.retry {
       interval.min(RETRY_DELAY)
-    } else if !self.pending_ack_li.is_empty() || self.batch.high_water() {
+    } else if !self.pending_ack_li.is_empty()
+      || self.batch.high_water()
+      || self.meta_batch.high_water()
+    {
       return Some(Duration::ZERO);
     } else {
       interval
@@ -326,6 +401,11 @@ impl UsageCollector {
           self.ingest_batch(batch);
           folded = folded.saturating_add(len);
         }
+        Ok(UsageMsg::MetaBatch(batch)) => {
+          let len = batch.len();
+          self.ingest_meta_batch(batch);
+          folded = folded.saturating_add(len);
+        }
         Ok(UsageMsg::Flush(ack_tx)) => self.pending_ack_li.push(ack_tx),
         Err(TryRecvErr::Empty) => break,
         Err(TryRecvErr::Closed) => {
@@ -343,14 +423,14 @@ impl UsageCollector {
   /// Storage and row deltas share one batch, so the high-water check covers
   /// both without a separate CPU-only condition.
   pub fn backpressured(&self) -> bool {
-    self.retry && self.batch.high_water()
+    self.retry && (self.batch.high_water() || self.meta_batch.high_water())
   }
 
   /// Whether the pending batch reached its high-water mark.
   #[inline]
   #[must_use]
   pub fn pending_high_water(&self) -> bool {
-    self.batch.high_water()
+    self.batch.high_water() || self.meta_batch.high_water()
   }
 
   /// Whether every worker sender already dropped.
@@ -363,8 +443,9 @@ impl UsageCollector {
   /// Detaches current dirty buckets into an asynchronous [`FlushJob`].
   pub fn prepare_flush(&mut self, _now: Instant) -> Option<FlushJob> {
     let dirty_li = self.batch.take_dirty_li();
+    let meta_dirty_li = self.meta_batch.take_dirty_li();
     let ack_li = take(&mut self.pending_ack_li);
-    if dirty_li.is_empty() && ack_li.is_empty() {
+    if dirty_li.is_empty() && meta_dirty_li.is_empty() && ack_li.is_empty() {
       return None;
     }
     self.window_start = None;
@@ -373,6 +454,7 @@ impl UsageCollector {
       engine: self.engine,
       boot_epoch: self.boot_epoch,
       dirty_li,
+      meta_dirty_li,
       ack_li,
     })
   }
@@ -381,6 +463,9 @@ impl UsageCollector {
   pub fn restore_flush_job(&mut self, job: FlushJob) {
     let key_li: Vec<UsageBucketKey> = job.dirty_li.iter().map(|(key, _)| *key).collect();
     self.batch.restore_dirty_li(&key_li);
+    let meta_key_li: Vec<LocalMetaUsageKey> =
+      job.meta_dirty_li.iter().map(|(key, _)| *key).collect();
+    self.meta_batch.restore_dirty_li(&meta_key_li);
     self.pending_ack_li.extend(job.ack_li);
     self.defer_retry();
   }
@@ -398,14 +483,20 @@ impl UsageCollector {
     if let Some(err) = done.first_err {
       let key_li: Vec<UsageBucketKey> = done.dirty_li.iter().map(|(key, _)| *key).collect();
       self.batch.restore_dirty_li(&key_li);
+      let meta_key_li: Vec<LocalMetaUsageKey> =
+        done.meta_dirty_li.iter().map(|(key, _)| *key).collect();
+      self.meta_batch.restore_dirty_li(&meta_key_li);
       self.pending_ack_li.extend(done.ack_li);
       self.defer_retry();
       return Err(err);
     }
     self.evict_expired_buckets();
-    if self.batch.needs_rotate() && self.batch.is_clean() {
+    if (self.batch.needs_rotate() || self.meta_batch.needs_rotate())
+      && self.batch.is_clean()
+      && self.meta_batch.is_clean()
+    {
       let next_epoch = default_boot_epoch()?;
-      if self.batch.clear_if_clean() {
+      if self.batch.clear_if_clean() && self.meta_batch.clear_if_clean() {
         self.boot_epoch = Some(next_epoch);
       }
     }
@@ -433,24 +524,30 @@ impl UsageCollector {
     ensure_live(budget, abort)?;
     let boot_epoch = self.ensure_epoch(store, budget, abort).await?;
     let dirty_li = self.batch.take_dirty_li();
+    let meta_dirty_li = self.meta_batch.take_dirty_li();
     let ack_li = take(&mut self.pending_ack_li);
-    if dirty_li.is_empty() && ack_li.is_empty() {
+    if dirty_li.is_empty() && meta_dirty_li.is_empty() && ack_li.is_empty() {
       self.retry = false;
       return Ok(0);
     }
     let target = UsageTarget::Engine(self.engine);
-    let row_li = build_rows(target, self.node_id, boot_epoch, &dirty_li);
+    let row_li = build_rows(target, self.node_id, boot_epoch, &dirty_li, &meta_dirty_li);
     let row_cnt = row_li.len();
     if let Err(err) = store.write_target(target, &row_li, budget, abort).await {
       let key_li: Vec<UsageBucketKey> = dirty_li.iter().map(|(key, _)| *key).collect();
       self.batch.restore_dirty_li(&key_li);
+      let meta_key_li: Vec<LocalMetaUsageKey> = meta_dirty_li.iter().map(|(key, _)| *key).collect();
+      self.meta_batch.restore_dirty_li(&meta_key_li);
       self.pending_ack_li.extend(ack_li);
       return Err(err);
     }
     self.evict_expired_buckets();
-    if self.batch.needs_rotate() && self.batch.is_clean() {
+    if (self.batch.needs_rotate() || self.meta_batch.needs_rotate())
+      && self.batch.is_clean()
+      && self.meta_batch.is_clean()
+    {
       let next_epoch = default_boot_epoch()?;
-      if self.batch.clear_if_clean() {
+      if self.batch.clear_if_clean() && self.meta_batch.clear_if_clean() {
         self.boot_epoch = Some(next_epoch);
       }
     }
@@ -466,6 +563,7 @@ impl UsageCollector {
     let horizon_ms = self.flush_interval_ms.saturating_mul(2);
     let cutoff_hour = now.saturating_sub(horizon_ms) / HOUR_MS;
     self.batch.evict_clean_before(cutoff_hour);
+    self.meta_batch.evict_clean_before(cutoff_hour);
   }
 
   async fn ensure_epoch<S: UsageStore>(
@@ -491,6 +589,7 @@ pub struct FlushJob {
   engine: EngineKind,
   boot_epoch: Option<u64>,
   dirty_li: Vec<(UsageBucketKey, RawUsageDelta)>,
+  meta_dirty_li: Vec<(LocalMetaUsageKey, MetaUsageDelta)>,
   ack_li: Vec<OneshotTx<Result<()>>>,
 }
 
@@ -500,6 +599,7 @@ pub struct FlushDone {
   written_cnt: usize,
   first_err: Option<Error>,
   dirty_li: Vec<(UsageBucketKey, RawUsageDelta)>,
+  meta_dirty_li: Vec<(LocalMetaUsageKey, MetaUsageDelta)>,
   ack_li: Vec<OneshotTx<Result<()>>>,
 }
 
@@ -516,6 +616,7 @@ impl FlushJob {
       engine,
       mut boot_epoch,
       dirty_li,
+      meta_dirty_li,
       ack_li,
     } = self;
     if let Err(err) = ensure_live(budget, abort) {
@@ -524,6 +625,7 @@ impl FlushJob {
         written_cnt: 0,
         first_err: Some(err),
         dirty_li,
+        meta_dirty_li,
         ack_li,
       };
     }
@@ -540,6 +642,7 @@ impl FlushJob {
             written_cnt: 0,
             first_err: Some(err),
             dirty_li,
+            meta_dirty_li,
             ack_li,
           };
         }
@@ -549,13 +652,14 @@ impl FlushJob {
             written_cnt: 0,
             first_err: Some(err),
             dirty_li,
+            meta_dirty_li,
             ack_li,
           };
         }
       },
     };
     let target = UsageTarget::Engine(engine);
-    let row_li = build_rows(target, node_id, epoch, &dirty_li);
+    let row_li = build_rows(target, node_id, epoch, &dirty_li, &meta_dirty_li);
     let written_cnt = row_li.len();
     match store.write_target(target, &row_li, budget, abort).await {
       Ok(()) => FlushDone {
@@ -563,6 +667,7 @@ impl FlushJob {
         written_cnt,
         first_err: None,
         dirty_li: Vec::new(),
+        meta_dirty_li: Vec::new(),
         ack_li,
       },
       Err(err) => FlushDone {
@@ -570,6 +675,7 @@ impl FlushJob {
         written_cnt: 0,
         first_err: Some(err),
         dirty_li,
+        meta_dirty_li,
         ack_li,
       },
     }
@@ -581,17 +687,34 @@ fn build_rows(
   node_id: u64,
   boot_epoch: u64,
   dirty_li: &[(UsageBucketKey, RawUsageDelta)],
+  meta_dirty_li: &[(LocalMetaUsageKey, MetaUsageDelta)],
 ) -> Vec<UsageRow> {
-  let mut row_li = Vec::with_capacity(dirty_li.len());
-  for &((org, db, hour), delta) in dirty_li {
+  let mut row_li = Vec::with_capacity(dirty_li.len().saturating_add(meta_dirty_li.len()));
+  for &((org, db, user, hour), delta) in dirty_li {
     let key = raw_hourly_key(&RawUsageKey {
+      hour,
+      org_id: org.get(),
+      db_id: db.get(),
+      user_id: user.get(),
+      node_id,
+      boot_epoch,
+    });
+    let encoded = encode_raw_delta(delta);
+    row_li.push(UsageRow {
+      target,
+      key,
+      value: KeyBuf::from_vec(encoded.to_vec()),
+    });
+  }
+  for &((org, db, hour), delta) in meta_dirty_li {
+    let key = meta_ledger_key(&MetaUsageKey {
       hour,
       org_id: org.get(),
       db_id: db.get(),
       node_id,
       boot_epoch,
     });
-    let encoded = encode_raw_delta(delta);
+    let encoded = encode_meta_delta(delta);
     row_li.push(UsageRow {
       target,
       key,
@@ -613,7 +736,10 @@ pub fn channel(cap: usize) -> (UsageSink, UsageCollector) {
 #[must_use]
 pub fn channel_with_id(cap: usize, node_id: u64, boot_epoch: u64) -> (UsageSink, UsageCollector) {
   let (sender, receiver) = channel_pair(cap);
-  (sender.sink(), receiver.into_collector_with_id(node_id, boot_epoch, EngineKind::Pg))
+  (
+    sender.sink(),
+    receiver.into_collector_with_id(node_id, boot_epoch, EngineKind::Pg),
+  )
 }
 
 /// Draws one boot epoch from `fill`.

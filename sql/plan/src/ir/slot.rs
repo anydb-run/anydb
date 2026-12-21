@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use anydb_base::{ScopeId, SqlInterval, SqlType, TableId, write_date, write_timestamp};
+use anydb_base::{SqlInterval, SqlType, TableId, write_date, write_timestamp};
 use hipstr::LocalHipStr;
 
 /// Index of one plan node.
@@ -194,6 +194,4 @@ pub struct SourceRef {
   pub table_id: TableId,
   /// Schema signature observed while binding.
   pub schema_sig: u64,
-  /// Mode A scope bound onto every access.
-  pub scope_id: Option<ScopeId>,
 }

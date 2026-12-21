@@ -15,9 +15,7 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, auth::auth_lookup};
-use anydb_base::{
-  EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg, UsageSlice,
-};
+use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
 use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
 use anydb_org::{OrgMeta, OrgRole};
@@ -225,12 +223,29 @@ fn billing_view_is_read_only_and_org_scoped() -> TestResult {
     let (beta, beta_db, bob) = engine
       .seed("beta", "beta_db", "bob", TimeoutCeiling::default())
       .await?;
-    let alice_role_id = alice.role_id;
     let mut acme_session = session_for(&engine, acme.clone(), acme_db.clone(), alice);
     let mut beta_session = session_for(&engine, beta.clone(), beta_db, bob);
 
+    // Every raw usage view exposes the three-dimensional counters and the
+    // five view column layouts match r29p4.
+    for sql in [
+      "SELECT org_id, org_name, db_cnt, table_cnt, storage_byte, read_row_cnt, write_row_cnt, period_start, period_end FROM pg_catalog.pg_stat_org_usage",
+      "SELECT org_id, db_id, db_name, table_cnt, storage_byte, read_row_cnt, write_row_cnt, period_start, period_end FROM pg_catalog.pg_stat_database_usage",
+      "SELECT org_id, db_id, bucket_start, storage_byte, read_row_cnt, write_row_cnt FROM pg_catalog.pg_billing_usage_hourly",
+      "SELECT org_id, db_id, bucket_date, storage_byte, read_row_cnt, write_row_cnt FROM pg_catalog.pg_billing_usage_daily",
+      "SELECT org_id, db_id, period_start, storage_byte, read_row_cnt, write_row_cnt FROM pg_catalog.pg_billing_current",
+    ] {
+      let out = value(execute(&mut acme_session, sql).await)?;
+      assert!(!out.col_li.is_empty(), "{sql} has no columns");
+    }
+    for column in [concat!("query", "_cnt"), concat!("row_", "write_cnt")] {
+      let sql = format!("SELECT {column} FROM pg_catalog.pg_billing_current");
+      let diag = fail(execute(&mut acme_session, &sql).await)?;
+      assert_eq!(diag.sqlstate, "42703", "{sql}: {}", diag.message);
+    }
+
     // The scope-derived views describe every visible database, while the
-    // hourly and daily views only report committed rollup buckets. A freshly
+    // hourly and daily views only report committed raw buckets. A freshly
     // seeded org has no historical bucket, so those two views must stay
     // empty instead of fabricating a row from the current counters.
     for (view, has_row) in [
@@ -260,38 +275,40 @@ fn billing_view_is_read_only_and_org_scoped() -> TestResult {
       assert!(out.row_li.is_empty(), "{view} leaked a row across orgs");
     }
 
-    // A committed usage slice becomes visible in its own org's current view
+    // Committed user writes become visible in their own org's current view
     // and never in a sibling org's.
-    let mut slice = UsageSlice::new(EngineKind::Pg, 0, acme.org_id, acme_db.db_id, alice_role_id);
-    slice.read_op_cnt = 11;
-    slice.write_op_cnt = 7;
-    engine.record_usage_compaction(slice);
+    for sql in [
+      "CREATE TABLE billing_probe (id int primary key, payload text)",
+      "INSERT INTO billing_probe VALUES (1, 'alpha')",
+    ] {
+      value(execute(&mut acme_session, sql).await)?;
+    }
     let out = value(
       execute(
         &mut acme_session,
-        "SELECT query_cnt, row_write_cnt FROM pg_catalog.pg_billing_current",
+        "SELECT storage_byte, read_row_cnt, write_row_cnt FROM pg_catalog.pg_billing_current",
       )
       .await,
     )?;
     let row_li = text_row_li(&out);
     let row = row_li.first().ok_or("missing current billing row")?;
-    assert_eq!(row.first().map(String::as_str), Some("18"));
-    assert_eq!(row.get(1).map(String::as_str), Some("7"));
+    let storage_byte: i64 = row.first().ok_or("missing storage_byte")?.parse()?;
+    let write_row_cnt: u64 = row.get(2).ok_or("missing write_row_cnt")?.parse()?;
+    assert!(storage_byte > 0, "committed writes must report storage bytes");
+    assert!(write_row_cnt > 0, "committed writes must report written rows");
     let out = value(
       execute(
         &mut beta_session,
-        "SELECT query_cnt FROM pg_catalog.pg_billing_current",
+        "SELECT storage_byte, read_row_cnt, write_row_cnt FROM pg_catalog.pg_billing_current",
       )
       .await,
     )?;
     let beta_row_li = text_row_li(&out);
     assert!(!beta_row_li.is_empty(), "beta lost its own billing row");
     for row in beta_row_li {
-      assert_eq!(
-        row.first().map(String::as_str),
-        Some("0"),
-        "a sibling org saw the committed slice"
-      );
+      assert_eq!(row.first().map(String::as_str), Some("0"));
+      assert_eq!(row.get(1).map(String::as_str), Some("0"));
+      assert_eq!(row.get(2).map(String::as_str), Some("0"));
     }
 
     let out = value(
@@ -369,7 +386,7 @@ fn billing_view_is_read_only_and_org_scoped() -> TestResult {
 
     for sql in [
       "INSERT INTO pg_catalog.pg_billing_current SELECT * FROM pg_catalog.pg_billing_current",
-      "UPDATE pg_catalog.pg_billing_current SET storage_bytes = 1",
+      "UPDATE pg_catalog.pg_billing_current SET storage_byte = 1",
       "DELETE FROM pg_catalog.pg_billing_current",
     ] {
       let diag = fail(execute(&mut acme_session, sql).await)?;

@@ -81,10 +81,7 @@ impl KvTxnRpc for CountingClient {
     self.inner.pessimistic_rollback(req).await
   }
 
-  async fn check_secondary_lock(
-    &self,
-    req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     self.inner.check_secondary_lock(req).await
   }
 
@@ -179,7 +176,10 @@ impl KvClient for CountingClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

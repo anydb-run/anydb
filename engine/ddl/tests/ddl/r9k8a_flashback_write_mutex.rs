@@ -81,7 +81,7 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 40, 40_960, Some(4));
+    let meta = table_meta(1, 40, 40_960);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -204,7 +204,7 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
     data_catalog
       .put_raw(&schema_key(1, DB_ID, SCHEMA_ID), b"schema", budget)
       .await?;
-    let meta = table_meta(1, 41, 41_984, Some(5));
+    let meta = table_meta(1, 41, 41_984);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let executor =
       DdlExecutor::new(data.clone(), DEFAULT_DDL_SHARD_CNT, 1)?.with_sys_backend(sys.clone())?;
@@ -274,7 +274,7 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 41, 41_984, Some(5));
+    let meta = table_meta(1, 41, 41_984);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let budget = TimeoutBudget::empty();
@@ -285,12 +285,9 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
-    let ssi_key = ssi_write_key(
-      meta.phys_table_id,
-      meta.scope_id,
-      &store.row_key(&Handle::Int(1)),
+    let ssi_key = ssi_write_key(meta.phys_table_id, &store.row_key(&Handle::Int(1)),
     );
-    let raw_ssi_key = ssi_write_key(meta.phys_table_id, meta.scope_id, b"raw-epoch");
+    let raw_ssi_key = ssi_write_key(meta.phys_table_id, b"raw-epoch");
     let auto_a = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 1);
     let auto_b = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 2);
     let auto_c = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 3);
@@ -309,7 +306,7 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
       .await?;
     let target_ts = cluster.tso_one();
 
-    let extra_ssi_key = ssi_write_key(meta.phys_table_id, meta.scope_id, b"after-target");
+    let extra_ssi_key = ssi_write_key(meta.phys_table_id, b"after-target");
     catalog
       .put_raw_li(
         &[
@@ -375,7 +372,7 @@ fn r10k18_dead_node_flashback_lock_is_reclaimed() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 42, 43_008, Some(6));
+    let meta = table_meta(1, 42, 43_008);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;

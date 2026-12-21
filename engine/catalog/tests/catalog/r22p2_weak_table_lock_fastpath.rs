@@ -100,10 +100,7 @@ impl KvTxnRpc for CountingClient {
     self.inner.pessimistic_rollback(req).await
   }
 
-  async fn check_secondary_lock(
-    &self,
-    req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     self.inner.check_secondary_lock(req).await
   }
 
@@ -199,7 +196,10 @@ impl KvClient for CountingClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -244,7 +244,12 @@ fn weak_modes_skip_rpc_when_warm_and_conflict_on_strong_locks() -> TestResult {
     cat.set_table_lock_snapshot_lease(now_ms().saturating_add(30_000), 0);
 
     // Cold table must not skip TiKV verification for any mode.
-    for mode in [ACCESS_SHARE, ROW_SHARE, ROW_EXCLUSIVE, SHARE_UPDATE_EXCLUSIVE] {
+    for mode in [
+      ACCESS_SHARE,
+      ROW_SHARE,
+      ROW_EXCLUSIVE,
+      SHARE_UPDATE_EXCLUSIVE,
+    ] {
       assert!(!cat.can_skip_durable_weak_table_lock(tbl, mode));
     }
 
@@ -317,7 +322,11 @@ fn weak_modes_skip_rpc_when_warm_and_conflict_on_strong_locks() -> TestResult {
         .await?,
       TableLockAcquire::Conflict
     );
-    assert!(cat.release_table_lock(tbl, other, EXCLUSIVE, budget).await?);
+    assert!(
+      cat
+        .release_table_lock(tbl, other, EXCLUSIVE, budget)
+        .await?
+    );
 
     // `guard_mask: None` invalidates the scope and forces TiKV verification.
     cat.apply_table_lock_cdc(tbl, Some(0));

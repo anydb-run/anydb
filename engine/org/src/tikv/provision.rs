@@ -445,7 +445,7 @@ impl<B: KvClient + 'static> TiKvOrgStore<B> {
       &db_org_index_key(job.db_id),
       &h.row.org_id.get().to_be_bytes(),
     ));
-    self.mutate(ts, writes, &h.key, h.budget).await?;
+    self.mutate_meta(ts, writes, &h.key, h.budget).await?;
     Ok(job)
   }
 
@@ -472,7 +472,7 @@ impl<B: KvClient + 'static> TiKvOrgStore<B> {
       MutationEntry::delete(&resource).with_assertion(Assertion::Exist),
       MutationEntry::delete(&db_org_index_key(job.db_id)),
     ];
-    self.mutate(ts, writes, &request, h.budget).await?;
+    self.mutate_meta(ts, writes, &request, h.budget).await?;
     Ok(())
   }
 
@@ -588,7 +588,7 @@ impl<B: KvClient + 'static> TiKvOrgStore<B> {
         MutationEntry::put(&h.key, &job.encode(h.space, &h.fingerprint))
           .with_assertion(Assertion::Exist),
       ]);
-      self.mutate(ts, writes, &h.key, h.budget).await?;
+      self.mutate_meta(ts, writes, &h.key, h.budget).await?;
     }
     job.reservation.name = current_name;
     Ok(DbReceipt {

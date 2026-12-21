@@ -43,7 +43,6 @@ fn table_meta(column_li: Vec<ColumnMeta>, constraint_li: Vec<ConstraintMeta>) ->
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

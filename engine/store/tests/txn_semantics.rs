@@ -1,7 +1,7 @@
 //! Isolation, lock-strength, savepoint, retry and assertion semantics.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId,
+  ColId, DatabaseId, IndexId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId,
   SqlType, TableId, TierPolicy, strinc,
 };
 use anydb_catalog::{
@@ -19,7 +19,7 @@ type TxnResult = Result<SqlTxn<MockTiKvClient>, Error>;
 
 const PHYS_TABLE_ID: i64 = 1024;
 
-fn table_meta(scope: Option<u64>) -> TableMeta {
+fn table_meta() -> TableMeta {
   TableMeta {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
@@ -28,7 +28,6 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: PHYS_TABLE_ID,
-    scope_id: scope.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -51,7 +50,7 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
 }
 
 fn unique_meta() -> TableMeta {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut index = IndexMeta::new(
     IndexId::new(7),
     "uq_name",
@@ -649,8 +648,8 @@ fn direct_serializable_scan_tracks_the_table_epoch() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
-    let begin_key = row_prefix(PHYS_TABLE_ID, None);
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let begin_key = row_prefix(PHYS_TABLE_ID);
     let end_key = strinc(&begin_key).ok_or(Error::Unsupported("missing upper bound"))?;
     let mut reader = begin(&cluster, serial_cfg()).await?;
     // Under r19k2, serializable user-table scans require explicit descriptor scope.

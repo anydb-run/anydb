@@ -1,6 +1,6 @@
 //! Splitter data model: TiKV operators, local operators and analysis results.
 
-use anydb_base::{ColId, IndexId, KeyRange, OwnedDatum, ScopeId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, IndexId, KeyRange, OwnedDatum, SqlType, TableId, TierPolicy};
 use anydb_catalog::IndexMeta;
 use anydb_expr::{ColumnHint, ExprId, FuncId};
 use anydb_sql_dialect::SessionMode;
@@ -18,10 +18,8 @@ pub enum TiKvExec {
   TableScan {
     /// Reverse scan.
     desc: bool,
-    /// Handle columns; the virtual scope column is first in Mode A.
+    /// Handle columns.
     primary_col_id_li: Vec<ColId>,
-    /// Mode A scope.
-    scope_id: Option<ScopeId>,
   },
   /// `IndexScan` over a secondary index.
   IndexScan {
@@ -29,23 +27,19 @@ pub enum TiKvExec {
     desc: bool,
     /// Chosen index.
     index_id: IndexId,
-    /// Number of handle columns after scope registration.
+    /// Number of handle columns.
     primary_col_id_len: u32,
     /// Handle columns aligned with `primary_col_id_len`.
     primary_col_id_li: Vec<ColId>,
-    /// Mode A scope.
-    scope_id: Option<ScopeId>,
   },
   /// `IndexLookUp` combining an index scan with a table lookup.
   IndexLookUp {
     /// Chosen index.
     index_id: IndexId,
-    /// Number of handle columns after scope registration.
+    /// Number of handle columns.
     primary_col_id_len: u32,
     /// Handle columns aligned with `primary_col_id_len`.
     primary_col_id_li: Vec<ColId>,
-    /// Mode A scope.
-    scope_id: Option<ScopeId>,
   },
   /// `Selection` with conjunctive predicates.
   Selection {
@@ -194,8 +188,6 @@ pub struct PushdownPlan {
   pub range_li: Vec<KeyRange>,
   /// Paging size selected for the DAG.
   pub paging_size: u32,
-  /// Mode A scope.
-  pub scope_id: Option<ScopeId>,
   /// Whether a join prevented pushdown.
   pub has_join: bool,
   /// Runtime filter hint derived from large static `IN` lists.

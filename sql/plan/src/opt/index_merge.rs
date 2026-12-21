@@ -7,7 +7,7 @@
 //! an [`IndexMergePlan`] side-table entry onto the carrier [`ScanNode`].
 
 use anydb_base::{
-  ColId, Datum, HandleKind, KeyBound, KeyRange, OwnedDatum, ScopeId, SqlType, TableId, strinc,
+  ColId, Datum, HandleKind, KeyBound, KeyRange, OwnedDatum, SqlType, TableId, strinc,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprNode, UnaryOp, cast_datum};

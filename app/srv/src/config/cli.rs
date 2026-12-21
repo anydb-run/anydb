@@ -3,7 +3,6 @@
 use core::str::FromStr;
 use std::net::SocketAddr;
 
-use anydb_base::KeyspaceId;
 use anydb_net::TlsMode;
 use clap_args::clap::{Arg, ArgMatches, Command};
 
@@ -35,7 +34,6 @@ fn daemon_arg_li() -> Vec<Arg> {
       .long("keyspace-prefix")
       .num_args(1)
       .help("API v2 keyspace prefix shared by every engine"),
-    text_arg("keyspace-id", "explicit 24-bit keyspace identifier"),
     text_arg(
       "auto-create-keyspace",
       "create the keyspace through PD when absent (true or false)",
@@ -169,14 +167,6 @@ pub(super) fn parse_cpu_li(raw: &str) -> Result<Vec<u16>> {
         .map_err(|_| Error::Invalid(format!("invalid CPU id `{item}`")))
     })
     .collect()
-}
-
-/// Parses a 24-bit keyspace identifier.
-pub(super) fn parse_keyspace_id(raw: &str) -> Result<KeyspaceId> {
-  let id: u32 = raw
-    .parse()
-    .map_err(|_| Error::Invalid(format!("invalid keyspace id `{raw}`")))?;
-  KeyspaceId::new(id).map_err(|err| Error::Invalid(err.to_string()))
 }
 
 /// Parses a listener address.

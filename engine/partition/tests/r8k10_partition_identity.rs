@@ -50,7 +50,6 @@ fn r8k10_local_partitions_keep_same_value_and_handle_distinct() -> TestResult {
     IndexSpec::new(
       OrgId::new(1),
       phys_table_id,
-      None,
       IndexId::new(4),
       vec![ColId::new(2)],
     )

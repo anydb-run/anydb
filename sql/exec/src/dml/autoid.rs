@@ -206,14 +206,7 @@ pub(crate) fn compile_probe_li(
       None => None,
     };
     let meta = store.meta();
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      meta.scope_id,
-      index,
-      pred,
-      expr,
-    )?
+    let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, pred, expr)?
     .with_handle_kind(store.handle_layout().handle_kind());
     out.push(UniqueProbe {
       meta: index.clone(),

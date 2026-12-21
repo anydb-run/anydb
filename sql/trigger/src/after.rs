@@ -1,6 +1,6 @@
 //! Unified `AFTER` trigger event queue with `work_mem`-bounded disk spill.
 //!
-//! Each affected row is encoded once as `(scope_id, event, target_col_li_idx,
+//! Each affected row is encoded once as `(queue_scope, event, target_col_li_idx,
 //! old_opt, new_opt)` inside a single [`AfterQueue`] backed by one
 //! [`TransitionSpill`]. Savepoints truncate rolled-back events and discard
 //! spilled tail segments cleanly.
@@ -19,7 +19,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq)]
 pub struct AfterEvent {
   /// Caller-defined scope identifier (`0` for statement-local queues).
-  pub scope_id: u32,
+  pub queue_scope: u32,
   /// Row-level event kind.
   pub event: Event,
   /// Index into the caller's target-column list table.

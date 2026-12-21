@@ -32,7 +32,6 @@ fn push_scan(
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 1,
-    scope_id: None,
     col_li: start..end,
     key_slot,
     sys_col_li: Vec::new(),

@@ -2,9 +2,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OrgId, RoleScope, TimeoutBudget, UserId,
-};
+use anydb_base::{AuthCredential, DatabaseId, EngineKind, OrgId, RoleScope, TimeoutBudget, UserId};
 use anydb_kv::KvClient;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{

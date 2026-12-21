@@ -1,7 +1,7 @@
 //! Pushdown safety: fallbacks, index projections, top-N, casts and row security.
 
 use anydb_base::{
-  ColId, IndexId, ScopeId, SqlType, StorageEpoch, StorageTier, TableId, TierPolicy,
+  ColId, IndexId, SqlType, StorageEpoch, StorageTier, TableId, TierPolicy,
   TierWritePolicy, Tso,
 };
 use anydb_catalog::IndexMeta;
@@ -10,7 +10,7 @@ use anydb_plan::{
   AggregateNode, Error, IndexScanNode, JoinNode, OuterRef, PlanId, PlanIr, PlanNode, ProjectItem,
   ScanNode, ScanRoute, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFunc, WindowItem,
   WindowNode,
-  opt::{LocalExec, SplitterCtx, TiKvExec, detect_vector_top_n, scope_range},
+  opt::{LocalExec, SplitterCtx, TiKvExec, detect_vector_top_n},
 };
 use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
 
@@ -43,7 +43,6 @@ fn non_covering_index_fallback_keeps_every_upper_operator() -> Result<(), Error>
     table_id: TableId::new(1),
     index_id: IndexId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..1,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -344,7 +343,6 @@ fn non_covering_index_pushes_index_look_up() -> Result<(), Error> {
     table_id: TableId::new(1),
     index_id: IndexId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -576,12 +574,11 @@ fn subquery_reference_is_not_leakproof_across_the_barrier() -> Result<(), Error>
 }
 
 #[test]
-fn join_subtree_propagates_scope_and_tier_route() -> Result<(), Error> {
+fn join_subtree_propagates_tier_route() -> Result<(), Error> {
   let mut plan = PlanIr::new();
   let left = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(3)),
     col_li: 0..1,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -592,7 +589,6 @@ fn join_subtree_propagates_scope_and_tier_route() -> Result<(), Error> {
   let right = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(2),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(3)),
     col_li: 0..1,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -608,8 +604,6 @@ fn join_subtree_propagates_scope_and_tier_route() -> Result<(), Error> {
   }))?;
   let plan = plan.with_root(root);
   let split = split_plan(&plan, SplitterCtx::default())?;
-  assert_eq!(split.scope_id, Some(ScopeId::new(3)));
-  assert_eq!(split.range_li, vec![scope_range(ScopeId::new(3))]);
   assert_eq!(
     split.scan_route,
     ScanRoute::HybridUnion {

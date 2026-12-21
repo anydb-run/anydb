@@ -2,7 +2,7 @@
 
 use core::{mem::size_of, ops::Range};
 
-use anydb_base::{ColId, IndexId, LockStrength, LockWait, PrivFlag, ScopeId, TableId};
+use anydb_base::{ColId, IndexId, LockStrength, LockWait, PrivFlag, TableId};
 use anydb_expr::ExprId;
 use anydb_sql_ir::ParamRef;
 use hipstr::LocalHipStr;
@@ -123,8 +123,6 @@ pub struct InsertNode {
   pub table_id: TableId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Mode A isolation scope.
-  pub scope_id: Option<ScopeId>,
   /// Target columns in [`PlanRef::col_ref_li`].
   pub col_li: Range<u32>,
   /// Source plan for `INSERT ... SELECT`.
@@ -177,8 +175,6 @@ pub struct UpdateNode {
   pub table_id: TableId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Mode A isolation scope.
-  pub scope_id: Option<ScopeId>,
   /// Assignments.
   pub assignment_li: Range<u32>,
   /// `FROM` plans.
@@ -217,8 +213,6 @@ pub struct DeleteNode {
   pub table_id: TableId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Mode A isolation scope.
-  pub scope_id: Option<ScopeId>,
   /// `USING` plans.
   pub using_plan_li: Range<u32>,
   /// Row filter, including row security.
@@ -289,8 +283,6 @@ pub struct MergeNode {
   pub table_id: TableId,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Mode A isolation scope.
-  pub scope_id: Option<ScopeId>,
   /// Source rows.
   pub source: PlanId,
   /// `ON` join condition.
@@ -413,8 +405,6 @@ pub struct CopyNode {
   pub table_id: Option<TableId>,
   /// Pinned schema signature.
   pub schema_sig: u64,
-  /// Mode A isolation scope.
-  pub scope_id: Option<ScopeId>,
   /// Copied columns in [`PlanRef::col_ref_li`].
   pub col_li: Range<u32>,
   /// Copied query.

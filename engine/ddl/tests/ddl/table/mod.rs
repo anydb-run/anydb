@@ -34,7 +34,7 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 4, 1024, None);
+    let meta = table_meta(1, 4, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
@@ -205,9 +205,9 @@ fn sharded_queue_lets_org_progress_independently() -> TestResult {
     seed_parent(&cluster, org_b).await?;
     seed_parent(&cluster, 1).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-    let mut meta_a = table_meta(1, 10, 1024, None);
+    let mut meta_a = table_meta(1, 10, 1024);
     meta_a.pg_oid = FIRST_USER_OID + 10;
-    let mut meta_b = table_meta(org_b, 11, 1028, None);
+    let mut meta_b = table_meta(org_b, 11, 1028);
     meta_b.pg_oid = FIRST_USER_OID + 11;
     let next_b = queue.next(shard_b, budget).await?.ok_or("missing job")?;
     assert_eq!(next_b.org_id, org_b);
@@ -244,7 +244,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let meta = table_meta(1, 10, 1024, None);
+    let meta = table_meta(1, 10, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_n(1, "one"))?;
@@ -294,7 +294,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     txn.rollback().await?;
 
     // Volatile default: one distinct value per existing row.
-    let mut volatile_meta = table_meta(1, 12, 2048, None);
+    let mut volatile_meta = table_meta(1, 12, 2048);
     volatile_meta.name = "t_volatile".into();
     let volatile_store = TableStore::new(volatile_meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
@@ -362,7 +362,7 @@ fn drop_column_reverses_to_absent_and_hides_the_column() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 13, 3072, None);
+    let meta = table_meta(1, 13, 3072);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_n(1, "keep"))?;
@@ -408,7 +408,7 @@ fn create_table_rejects_missing_parent_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let meta = table_meta(1, 14, 4096, None);
+    let meta = table_meta(1, 14, 4096);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let err = executor
       .create_table(&meta, TimeoutBudget::empty())
@@ -428,7 +428,7 @@ fn schema_version_cas_conflict_retries() -> TestResult {
     seed_parent(&cluster, 1).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     cluster.inject_prewrite_conflict();
-    let meta = table_meta(1, 15, 5120, None);
+    let meta = table_meta(1, 15, 5120);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     assert!(
       load_table(
@@ -493,7 +493,7 @@ fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let meta = table_meta(1, 16, 6144, None);
+    let meta = table_meta(1, 16, 6144);
     let mut txn = begin(&cluster).await?;
     txn.put(b"data-key", b"value")?;
     let dml = txn.commit().await?;
@@ -545,7 +545,7 @@ fn ddl_one_pc_skips_the_redundant_commit_rpc() -> TestResult {
     cluster.set_one_pc(true);
     let base_prewrite = cluster.prewrite_call_cnt();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-    let meta = table_meta(1, 20, 8192, None);
+    let meta = table_meta(1, 20, 8192);
     let outcome = executor.create_table(&meta, TimeoutBudget::empty()).await?;
     assert!(outcome.commit_ts > 0);
     assert_eq!(cluster.commit_call_cnt(), 0);
@@ -604,7 +604,7 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 31, 9216, None);
+    let meta = table_meta(1, 31, 9216);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let node_id = NodeId::new(1).ok_or("invalid node id")?;
@@ -667,7 +667,7 @@ fn drop_identity_column_clears_the_identity_marker() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 15, 5120, None);
+    let mut meta = table_meta(1, 15, 5120);
     meta.identity_col = Some(ColId::new(2));
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
@@ -729,7 +729,7 @@ fn drop_column_rejects_an_unverifiable_expression_index() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 21, 9216, None);
+    let mut meta = table_meta(1, 21, 9216);
     let mut index = IndexMeta::new(IndexId::new(5), "expr_idx", FIRST_USER_OID + 21, Vec::new());
     index.expr_raw = Some(b"lower(name)".to_vec());
     meta.index_li.push(index);

@@ -18,7 +18,7 @@ pub use opener::TikvOpener;
 #[doc(hidden)]
 pub use org_destroy_resume::{
   ORG_DESTROY_RESUME_BACKOFF_MAX, ORG_DESTROY_RESUME_BACKOFF_MIN, resume_org_destroy_loop,
-  spawn_org_destroy_resume_task,
+  spawn_gc_recovery_task, spawn_org_destroy_resume_task,
 };
 pub use serve::serve_instance;
 pub(crate) use serve::serve_with_plugin_set;

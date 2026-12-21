@@ -63,7 +63,6 @@ fn table_meta() -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -106,7 +105,6 @@ fn compile_dag_lowers_descending_table_scan_regular_and_handle_only() -> TestRes
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(4),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -118,13 +116,11 @@ fn compile_dag_lowers_descending_table_scan_regular_and_handle_only() -> TestRes
     exec_li: vec![TiKvExec::TableScan {
       desc: true,
       primary_col_id_li: vec![ColId::new(1)],
-      scope_id: None,
     }],
     local_li: Vec::new(),
     read: ReadStrategy::store_batch(),
     range_li: Vec::new(),
     paging_size: 64,
-    scope_id: None,
     has_join: false,
     runtime_filter: None,
     output_offset_li: vec![0, 1],
@@ -151,7 +147,6 @@ fn compile_dag_lowers_descending_table_scan_regular_and_handle_only() -> TestRes
   let empty_scan = empty_plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(4),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..0,
     key_slot: None,
     sys_col_li: Vec::new(),

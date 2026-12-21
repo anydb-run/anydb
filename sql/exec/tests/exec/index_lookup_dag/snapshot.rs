@@ -11,11 +11,10 @@ use std::{error, rc::Rc};
 use super::{TestResult, SnapshotRowLi, table_meta, begin, lookup_local, lookup};
 
 fn snapshot_row_li(row_li: &[(i64, &str)]) -> Result<SnapshotRowLi, Box<dyn error::Error>> {
-  let table = table_meta(vec![ColId::new(1)], None);
+  let table = table_meta(vec![ColId::new(1)]);
   let spec = IndexSpec::from_meta(
     table.org_id,
     table.phys_table_id,
-    table.scope_id,
     &table.index_li[0],
     None,
     None,
@@ -55,7 +54,7 @@ async fn commit_snapshot_split(
   row_li: &[(i64, &str)],
   split_every: usize,
 ) -> Result<(), Box<dyn error::Error>> {
-  let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+  let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
   let mut txn = begin(cluster).await?;
   for &(id, name) in row_li {
     store.insert(
@@ -88,7 +87,7 @@ pub(super) async fn commit_snapshot(
   cluster: &MockCluster,
   row_li: &[(i64, &str)],
 ) -> Result<(), Box<dyn error::Error>> {
-  let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+  let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
   let mut txn = begin(cluster).await?;
   for &(id, name) in row_li {
     store.insert(
@@ -131,7 +130,7 @@ fn pushed_index_scan_merges_an_updated_key_across_pages() -> TestResult {
       .collect();
     commit_snapshot(&cluster, &row_li).await?;
 
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store
       .update(
@@ -169,7 +168,7 @@ fn pushed_index_scan_merges_deletes_with_reverse_and_limit() -> TestResult {
       .collect();
     commit_snapshot(&cluster, &row_li).await?;
 
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     assert!(store.delete(&mut txn, &Handle::Int(0)).await?);
     assert!(store.delete(&mut txn, &Handle::Int(299)).await?);
@@ -178,7 +177,7 @@ fn pushed_index_scan_merges_deletes_with_reverse_and_limit() -> TestResult {
     let forward = run_names(lookup(store, Rc::clone(&txn), &cluster)?.with_limit(5)).await?;
     assert_eq!(forward, vec!["n001", "n002", "n003", "n004", "n005"]);
 
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let reverse = run_names(
       lookup(store, txn, &cluster)?
         .with_reverse(true)
@@ -196,7 +195,7 @@ fn pushed_index_scan_merges_savepoint_rollback() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(
       &mut txn,
@@ -230,7 +229,7 @@ fn pushed_index_scan_keeps_uncommitted_local_writes_private() -> TestResult {
     let cluster = MockCluster::new();
     commit_snapshot(&cluster, &[(1, "a")]).await?;
 
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(
       &mut txn,
@@ -252,7 +251,7 @@ fn pushed_index_scan_keeps_uncommitted_local_writes_private() -> TestResult {
       .await?;
 
     let own = run_names(lookup(
-      TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?,
+      TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?,
       Rc::new(Mutex::new(txn)),
       &cluster,
     )?)
@@ -261,7 +260,7 @@ fn pushed_index_scan_keeps_uncommitted_local_writes_private() -> TestResult {
 
     let peer_txn = begin(&cluster).await?;
     let peer = run_names(lookup(
-      TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?,
+      TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?,
       Rc::new(Mutex::new(peer_txn)),
       &cluster,
     )?)
@@ -285,7 +284,7 @@ fn pushed_prefetch_index_scan_matches_local_merge_across_regions() -> TestResult
       .collect();
     commit_snapshot_split(&cluster, &row_li, 5).await?;
 
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     assert!(store.delete(&mut txn, &Handle::Int(0)).await?);
     assert!(store.delete(&mut txn, &Handle::Int(39)).await?);
@@ -325,7 +324,7 @@ fn pushed_prefetch_index_scan_matches_local_merge_across_regions() -> TestResult
       (false, Some(7)),
       (true, Some(7)),
     ] {
-      let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+      let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
       let mut pushed = lookup(store, Rc::clone(&txn), &cluster)?;
       if reverse {
         pushed = pushed.with_reverse(true);
@@ -335,7 +334,7 @@ fn pushed_prefetch_index_scan_matches_local_merge_across_regions() -> TestResult
       }
       let pushed_row_li = run_names(pushed).await?;
 
-      let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+      let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
       let mut local = lookup_local(store, Rc::clone(&txn))?;
       if reverse {
         local = local.with_reverse(true);
@@ -353,7 +352,7 @@ fn pushed_prefetch_index_scan_matches_local_merge_across_regions() -> TestResult
       }
     }
 
-    let store = TableStore::new(table_meta(vec![ColId::new(1)], None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let full = run_names(lookup(store, txn, &cluster)?).await?;
     assert_eq!(full.len(), 39);
     assert!(full.contains(&String::from("a005")));

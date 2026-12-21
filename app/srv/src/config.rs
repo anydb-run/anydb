@@ -11,7 +11,7 @@ use anydb::{
   AnyDbConfig, BackoffCfg, GrpcCompression, GrpcCompressionCfg,
   config::{DEFAULT_PD_ENDPOINT, DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL},
 };
-use anydb_base::{EngineKind, KeyspaceId, TimeoutCeiling};
+use anydb_base::{EngineKind, TimeoutCeiling};
 use anydb_net::TlsMode;
 use clap_args::clap::ArgMatches;
 
@@ -35,8 +35,7 @@ mod notify;
 
 pub use cli::{configure_cmd, parse_arg};
 use cli::{
-  parse_addr, parse_bool, parse_cpu_li, parse_keyspace_id, parse_or, parse_tls_mode, parse_u64,
-  split_csv, text,
+  parse_addr, parse_bool, parse_cpu_li, parse_or, parse_tls_mode, parse_u64, split_csv, text,
 };
 pub use file::{AutoIdFileCfg, EngineFileCfg, FileCfg, TikvFileCfg, UsageFileCfg, ValkeyFileCfg};
 pub use listener::engine_cfg_of;
@@ -173,13 +172,6 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     maxmemory_policy,
     notify_keyspace_events,
   };
-  let keyspace_id = match text(matches, "keyspace-id") {
-    Some(raw) => Some(parse_keyspace_id(&raw)?),
-    None => match file.keyspace_id {
-      Some(id) => Some(KeyspaceId::new(id).map_err(|err| Error::Invalid(err.to_string()))?),
-      None => None,
-    },
-  };
   let node_id = parse_or(matches, "node-id", file.node_id)?;
   let worker_core_cnt = match text(matches, "worker-core-cnt") {
     Some(raw) => raw
@@ -260,7 +252,6 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
   let engine = AnyDbConfig {
     pd_endpoint_li,
     keyspace,
-    keyspace_id,
     node_id,
     auto_create_keyspace: match text(matches, "auto-create-keyspace") {
       Some(raw) => parse_bool(&raw, "auto-create-keyspace")?,

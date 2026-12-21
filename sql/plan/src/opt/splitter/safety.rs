@@ -264,13 +264,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     filter_li: &[ExprId],
     rls_filter_li: &[ExprId],
     rls: bool,
-    scope_id: Option<ScopeId>,
   ) -> Result<Vec<KeyRange>> {
     let Some(key_slot) = key_slot else {
-      return Ok(vec![match scope_id {
-        Some(scope) => scope_range(scope),
-        None => KeyRange::all(),
-      }]);
+      return Ok(vec![KeyRange::all()]);
     };
     let (_, param_value_li) = param_schema_hint_with_value(
       self.plan.slot_li,
@@ -284,25 +280,14 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if rls && !rls_filter_li.contains(&filter) && !is_leakproof(&self.plan, filter) {
         continue;
       }
-      let next = prune_scan_with_params(
-        &self.plan,
-        Some(filter),
-        key_slot,
-        scope_id,
-        &param_value_li,
-      )?
-      .range_li;
+      let next = prune_scan_with_params(&self.plan, Some(filter), key_slot, &param_value_li)?
+        .range_li;
       acc = Some(match acc {
         Some(current) => intersect_list(&current, &next),
         None => next,
       });
     }
-    Ok(acc.unwrap_or_else(|| {
-      vec![match scope_id {
-        Some(scope) => scope_range(scope),
-        None => KeyRange::all(),
-      }]
-    }))
+    Ok(acc.unwrap_or_else(|| vec![KeyRange::all()]))
   }
 
   /// Splits `cop.filter_li` into pushed `TiKvExec::Selection` and retained

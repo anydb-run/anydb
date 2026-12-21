@@ -55,16 +55,6 @@ fn next_child_of(node: &PlanNode, done: u8) -> Option<PlanId> {
   }
 }
 
-/// Merges the Mode A scopes of a join subtree.
-fn merge_scope(left: Option<ScopeId>, right: Option<ScopeId>) -> Option<ScopeId> {
-  match (left, right) {
-    (Some(left), Some(right)) if left == right => Some(left),
-    (Some(left), None) => Some(left),
-    (None, Some(right)) => Some(right),
-    _ => None,
-  }
-}
-
 /// Updates `spec` with one `Limit` operator, marking nested or `WITH TIES`
 /// bounds non-constant so row counts stay on the coordinator.
 fn apply_limit(
@@ -103,14 +93,12 @@ fn apply_limit(
 fn promote_to_root(cop: CopTask) -> Box<RootTask> {
   let scan_id = Some(cop.scan_id);
   let scan_col_cnt = cop.scan_col_cnt;
-  let scope_id = cop.scope_id;
   let tier_policy = cop.tier_policy;
   let out_ty_li = cop.out_ty_li.clone();
   Box::new(RootTask {
     cop: Some(cop),
     scan_id,
     scan_col_cnt,
-    scope_id,
     tier_policy,
     out_ty_li,
     ..RootTask::default()
@@ -124,7 +112,6 @@ fn barrier_from_cop(cop: CopTask) -> Box<RootTask> {
     scan: cop.scan,
     scan_id: Some(cop.scan_id),
     scan_col_cnt: cop.scan_col_cnt,
-    scope_id: cop.scope_id,
     tier_policy: cop.tier_policy,
     scan_filter_li: cop.filter_li,
     rls_filter_li: cop.rls_filter_li,
@@ -309,7 +296,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         Ok(Task::Root(Box::new(RootTask {
           has_join: true,
           is_barrier: true,
-          scope_id: merge_scope(left.scope_id(), right.scope_id()),
           tier_policy: left.tier_policy().or_else(|| right.tier_policy()),
           ..RootTask::default()
         })))
@@ -354,7 +340,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         scan: ScanPick::Base(Box::new(scan.clone())),
         scan_id: Some(id),
         scan_col_cnt,
-        scope_id: scan.scope_id,
         tier_policy: Some(scan.tier_policy),
         scan_filter_li: filter_li,
         rls_filter_li,
@@ -367,7 +352,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       scan_id: id,
       key_slot: scan.key_slot,
       scan_col_cnt,
-      scope_id: scan.scope_id,
       tier_policy: Some(scan.tier_policy),
       filter_li,
       rls_filter_li,
@@ -394,7 +378,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       scan_id: id,
       key_slot: scan.key_slot,
       scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
-      scope_id: scan.scope_id,
       tier_policy: Some(scan.tier_policy),
       filter_li,
       rls_filter_li,

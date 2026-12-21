@@ -2,14 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, ScopeId, TableId, TimeoutBudget};
+use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, TableId, TimeoutBudget};
 use anydb_catalog::{
   CatalogNameKind, ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta,
   IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key, oid_value,
 };
 use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::{decode_row, index_scope_range};
+use anydb_store::{decode_row, index_range};
 use hio_sync::{AbortSource, AbortToken};
 
 use super::DdlExecutor;
@@ -112,10 +112,6 @@ pub struct DdlOutcome {
   pub old_phys_table_id: i64,
   /// New physical table id, absent for `DROP TABLE`.
   pub new_phys_table_id: Option<i64>,
-  /// Old Mode A scope, absent for Mode B.
-  pub old_scope_id: Option<u64>,
-  /// New Mode A scope, absent for Mode B and `DROP TABLE`.
-  pub new_scope_id: Option<u64>,
   /// Queued GC task, when ranges became unreachable.
   pub gc_task_id: Option<u64>,
   /// Logical byte counters to clear on commit.
@@ -263,8 +259,6 @@ pub struct DdlCall<'a> {
 pub struct HnswBuildTarget {
   /// Physical table that owns the graph and index rows.
   pub phys_table_id: i64,
-  /// Mode A isolation scope of that physical table.
-  pub scope_id: Option<ScopeId>,
 }
 
 /// Deadline and explicit physical target of one partitioned HNSW build.
@@ -431,7 +425,7 @@ impl<B: KvClient> DdlExecutor<B> {
 
 /// Rejects a descriptor that moved its physical identity.
 pub(crate) fn validate_same_identity(current: &TableMeta, meta: &TableMeta) -> Result<()> {
-  if current.phys_table_id != meta.phys_table_id || current.scope_id != meta.scope_id {
+  if current.phys_table_id != meta.phys_table_id {
     return Err(Error::InvalidTable(
       "concurrent ddl changed the physical table identity",
     ));
@@ -484,9 +478,6 @@ pub(crate) fn validate_table(meta: &TableMeta) -> Result<()> {
       "physical table id must be at least 1024",
     ));
   }
-  if meta.scope_id == Some(ScopeId(0)) {
-    return Err(Error::InvalidTable("Mode A scope id must be non-zero"));
-  }
   if meta.pg_oid < FIRST_USER_OID {
     return Err(Error::InvalidTable(
       "pg_oid is reserved for builtin objects",
@@ -537,12 +528,12 @@ pub(crate) fn index_id_li(meta: &TableMeta) -> Result<Vec<i64>> {
     .collect()
 }
 
-/// Ranges of every secondary index of one Mode A scope.
-pub(crate) fn index_range_li(meta: &TableMeta, scope: ScopeId) -> Result<Vec<KeyRange>> {
+/// Ranges of every secondary index of one physical table.
+pub(crate) fn index_range_li(meta: &TableMeta) -> Result<Vec<KeyRange>> {
   Ok(
     index_id_li(meta)?
       .into_iter()
-      .map(|index_id| index_scope_range(meta.phys_table_id, index_id, Some(scope)))
+      .map(|index_id| index_range(meta.phys_table_id, index_id))
       .collect(),
   )
 }

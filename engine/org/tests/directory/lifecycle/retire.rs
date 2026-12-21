@@ -8,7 +8,7 @@ use anydb_kv_mock::MockCluster;
 use anydb_org::{
   DbRequest, DbResourceState, DbResourceVisibility, DbRetirePhase, EnabledEngineSet, Error,
   OrgDestroySpi, register_db_retire_handler, register_org_destroy_handler,
-  unregister_org_destroy_hook,
+  unregister_db_retire_hook, unregister_org_destroy_hook,
 };
 use hio::MockRuntime;
 
@@ -366,6 +366,74 @@ fn suspend_last_drop_and_engine_disable_do_not_drop_the_org() -> TestResult {
       store.lookup_db(req, budget).await,
       Err(Error::UnknownOrg)
     ));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn retire_pages_are_cursor_bounded_and_missing_hook_stays_pending() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = open_store(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let org = bind_only_pg(&store, 2, 42, budget).await?;
+    let engine = Engine::new(EngineKind::Pg);
+    let mut db_li = Vec::new();
+    for (idx, name) in ["retire_a", "retire_b", "retire_c"].into_iter().enumerate() {
+      let receipt = store
+        .create_db(
+          DbRequest {
+            source: 2,
+            binding: 42,
+            namespace: 0,
+            ticket: u64::try_from(idx + 1)?,
+          },
+          &engine,
+          name,
+          b"fixture",
+          budget,
+        )
+        .await?;
+      db_li.push((receipt.resource.db_id, receipt.resource.reservation.token));
+    }
+
+    unregister_db_retire_hook(EngineKind::Pg);
+    assert!(matches!(
+      store.delete_db(org, db_li[0].0, db_li[0].1, budget).await,
+      Err(Error::DbRetirePending { .. })
+    ));
+    let pending = store.pending_db_retire_li(budget).await?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].phase, DbRetirePhase::Prepare);
+
+    let handler = Rc::new(RetireHandler::new(1));
+    handler.fail_cleanup_at.set(Some(1));
+    register_db_retire_handler(EngineKind::Pg, Rc::clone(&handler));
+    let _guard = RetireGuard(EngineKind::Pg);
+    for &(db_id, generation) in &db_li[1..] {
+      assert!(
+        store
+          .delete_db(org, db_id, generation, budget)
+          .await
+          .is_err()
+      );
+    }
+
+    let mut cursor = Vec::new();
+    let mut seen = 0_usize;
+    loop {
+      let page = store.pending_db_retire_page(&cursor, 1, budget).await?;
+      assert!(page.task_li.len() <= 1);
+      seen = seen.saturating_add(page.task_li.len());
+      let Some(next) = page.next_cursor else {
+        break;
+      };
+      assert_ne!(next, cursor);
+      cursor = next;
+    }
+    assert_eq!(seen, 3);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

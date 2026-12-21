@@ -6,11 +6,13 @@ use anydb_admin_core::{AdminIdentity, OrgAdminSpi, TiKvAdminPlane, UserAdminSpi}
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso, UserId,
 };
+use anydb_catalog::table_prefix_with;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{
   EnabledEngineSet, OrgMeta, OrgMetaRow, OrgRole, UserRecord, org_key, org_role_key, user_key,
 };
+use anydb_tuple::ID_LEN;
 use hio::MockRuntime;
 
 fn budget() -> TimeoutBudget {
@@ -42,6 +44,20 @@ fn org_meta(org_id: u64) -> OrgMeta {
 }
 
 type SeedPair = (Vec<u8>, Vec<u8>);
+
+fn role_user_index_key(
+  org_id: OrgId,
+  user_id: UserId,
+  engine: EngineKind,
+  role_id: RoleId,
+) -> Vec<u8> {
+  let mut out = table_prefix_with(15, ID_LEN * 2);
+  out.extend_from_slice(&org_id.get().to_be_bytes());
+  out.extend_from_slice(&user_id.get().to_be_bytes());
+  out.push(engine as u8);
+  out.extend_from_slice(&role_id.get().to_be_bytes());
+  out
+}
 
 fn seed_row_li(cluster: &MockCluster, codec: &KeyspaceCodec, pair_li: Vec<SeedPair>) {
   let write_li = pair_li
@@ -109,6 +125,10 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
             org_role_key(target_org, EngineKind::Pg, role.role_id),
             role.encode()?,
           ));
+          role_pair_li.push((
+            role_user_index_key(target_org, user_id, EngineKind::Pg, role.role_id),
+            Vec::new(),
+          ));
         }
       }
     }
@@ -168,8 +188,8 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
     assert_eq!(user_page.item_li.len(), 10);
     assert_eq!(
       user_scan_cnt,
-      1 + EngineKind::ALL.len() as u64,
-      "user page must scan one user page plus one role scan per engine"
+      1 + 10,
+      "user page must scan one user page plus one reverse role scan per user"
     );
     assert!(user_page.item_li.iter().all(|user| user.enabled));
     let limit_li = cluster.scan_limit_li();

@@ -171,35 +171,28 @@ fn r8k2_sql_guard_accepts_next_table_bounds_and_rejects_tampering() {
 }
 
 #[test]
-fn r8k2_sql_guard_limits_scope_and_index_ranges_to_their_own_interval() {
-  use anydb_tuple::{scope_index_range, scope_range};
+fn r8k2_sql_guard_limits_table_and_index_ranges_to_their_own_interval() {
   let codec = codec();
-  for range in [
-    scope_range(1279, 7).to_kv_bounds(),
-    scope_index_range(1279, 9, 7).to_kv_bounds(),
-  ] {
-    let (start, end) = physical_range(&codec, &range.0, &range.1);
-    codec
-      .validate_unsafe_destroy_range(&start, &end, MIN_PHYSICAL_TABLE_ID)
-      .expect("a produced scope or index interval stays valid");
-  }
-  let (start, _) = scope_range(1279, 7).to_kv_bounds();
-  let (_, wide_end) = scope_range(1279, 8).to_kv_bounds();
-  let (physical_start, physical_wide) = physical_range(&codec, &start, &wide_end);
-  assert!(
-    codec
-      .validate_unsafe_destroy_range(&physical_start, &physical_wide, MIN_PHYSICAL_TABLE_ID)
-      .is_err(),
-    "a scope interval must not widen into the next scope"
-  );
-  let (_, table_end) = sql_table_range(1279);
-  let (_, physical_table_end) = physical_range(&codec, &start, &table_end);
-  assert!(
-    codec
-      .validate_unsafe_destroy_range(&physical_start, &physical_table_end, MIN_PHYSICAL_TABLE_ID,)
-      .is_err(),
-    "a scope interval must not widen into the whole table"
-  );
+  let (start, end) = sql_table_range(1279);
+  let (physical_start, physical_end) = physical_range(&codec, &start, &end);
+  codec
+    .validate_unsafe_destroy_range(&physical_start, &physical_end, MIN_PHYSICAL_TABLE_ID)
+    .expect("a produced table interval stays valid");
+
+  let mut index_prefix = Vec::new();
+  anydb_tuple::push_index_prefix(&mut index_prefix, 1279, 9);
+  let index_end =
+    anydb_tuple::sql_range_end(&index_prefix).expect("index prefix has no upper bound");
+  assert!(index_end <= end);
+  let (physical_index_start, physical_index_end) =
+    physical_range(&codec, &index_prefix, &index_end);
+  codec
+    .validate_unsafe_destroy_range(
+      &physical_index_start,
+      &physical_index_end,
+      MIN_PHYSICAL_TABLE_ID,
+    )
+    .expect("a produced index interval stays valid");
 }
 
 #[test]

@@ -1,16 +1,19 @@
 //! r11k7: shared GC drain pagination and prefix upper bound for both queues.
 
+use std::slice;
+
 use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_catalog::{
-  Catalog, commit_mutation_li, gc_task_done_key, gc_task_key, gc_task_quarantine_key,
+  Catalog, commit_mutation_li, gc_task_done_key, gc_task_key, gc_task_open_key,
+  gc_task_quarantine_key,
 };
-use anydb_ddl::{GcQueue, GcRoute, GcTask, table_range};
+use anydb_ddl::{Error as DdlError, GcQueue, GcRoute, GcTask, table_range};
 use anydb_kv::{GcBound, GcCoordinator, GcLeaseStamp, KeyspaceCodec, KvClient, MutationEntry};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 
-use super::common::{AbortAfterScan, TestResult, abort_token, arm_gc_lease, backend, drain_run};
+use super::common::{AbortAfterScan, TestError, TestResult, abort_token, arm_gc_lease, backend, drain_run};
 
 const PAGE: u64 = 256;
 const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
@@ -29,7 +32,7 @@ fn bound(ts: u64) -> GcBound {
 }
 
 fn task(keyspace_id: u32, org_id: u64, task_id: u64, drop_ts: u64) -> GcTask {
-  let mut task = GcTask::new(task_id, org_id, 1_000, 1024, None, vec![table_range(1024)]);
+  let mut task = GcTask::new(task_id, org_id, 1_000, 1024, vec![table_range(1024)]);
   task.keyspace_id = keyspace_id;
   task.drop_ts = drop_ts;
   task
@@ -64,10 +67,10 @@ async fn seed(
     }
   }
   if primary.is_empty() {
-    return Ok(());
+    return Ok::<(), TestError>(());
   }
   commit_mutation_li(kv, mutation_li, &primary, budget, "test").await?;
-  Ok(())
+  Ok::<(), TestError>(())
 }
 
 async fn drain<B: KvClient>(
@@ -115,7 +118,7 @@ async fn assert_clean(
       );
     }
   }
-  Ok(())
+  Ok::<(), TestError>(())
 }
 
 async fn scenario(
@@ -152,7 +155,7 @@ fn r11k7_empty_page_for_both_queues() -> TestResult {
       assert_eq!(done, 0);
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
     }
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
@@ -176,7 +179,7 @@ fn r11k7_full_page_trailing_zero_and_overflow_for_both_queues() -> TestResult {
         scenario(tag, &cluster, &kv, &task_li, 1_000).await?;
       }
     }
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
@@ -195,7 +198,7 @@ fn r11k7_max_keyspace_all_ones_suffix_for_both_queues() -> TestResult {
         .collect();
       scenario(tag, &cluster, &kv, &task_li, u64::MAX).await?;
     }
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
@@ -237,7 +240,7 @@ fn r11k7_cancel_then_rescan_for_both_queues() -> TestResult {
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
       assert_clean(&kv, tag, &task_li, budget).await?;
     }
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
@@ -251,29 +254,19 @@ fn r11k7_short_scan_pages_do_not_truncate_queue() -> TestResult {
       let kv = backend(&cluster)?;
       let keyspace_id = codec.id().get();
       let budget = TimeoutBudget::empty();
-      let task_li: Vec<_> = (1..=5)
-        .map(|id| task(keyspace_id, 1, id, 1_000))
-        .collect();
+      let task_li: Vec<_> = (1..=5).map(|id| task(keyspace_id, 1, id, 1_000)).collect();
       let mut queue = GcQueue::new();
       seed(&kv, tag, &task_li, budget).await?;
       let stamp = arm_gc_lease(&kv, keyspace_id).await?;
       let abort = abort_token();
       let (short_kv, _) = AbortAfterScan::new(kv.clone(), u32::MAX);
       let short_kv = short_kv.with_scan_cap(1);
-      let done = drain(
-        &mut queue,
-        &cluster,
-        &short_kv,
-        stamp,
-        &abort,
-        bound(1_000),
-      )
-      .await?;
+      let done = drain(&mut queue, &cluster, &short_kv, stamp, &abort, bound(1_000)).await?;
       assert_eq!(done, task_li.len());
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
       assert_clean(&kv, tag, &task_li, budget).await?;
     }
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
@@ -310,7 +303,7 @@ fn r11k7_malformed_row_cleanup_differs_by_queue() -> TestResult {
         "live malformed rows are deleted while quarantined rows stay"
       );
     }
-    Ok(())
+    Ok::<(), TestError>(())
   })
 }
 
@@ -362,6 +355,78 @@ fn r11k7_failed_quarantine_retry_stays_retryable() -> TestResult {
       vec![(codec.pack_key(&range.0), codec.pack_key(&range.1))]
     );
     assert!(queue.pending_li(&kv, budget).await?.is_empty());
-    Ok(())
+    Ok::<(), TestError>(())
   })
+}
+
+#[test]
+fn r11k7_unstamped_task_is_rejected_not_routed() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let zero = KeyspaceId::new(0).map_err(|err| err.to_string())?;
+    let kv = MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(zero, "anydb_sys"));
+    let budget = TimeoutBudget::empty();
+    let unstamped = task(0, 1, 1, 1_000);
+    let key = task_key(Tag::Final, &unstamped);
+    seed(&kv, Tag::Final, slice::from_ref(&unstamped), budget).await?;
+    let mut queue = GcQueue::new();
+    let stamp = arm_gc_lease(&kv, 0).await?;
+    let abort = abort_token();
+    let done = drain(&mut queue, &cluster, &kv, stamp, &abort, bound(1_000)).await?;
+    assert_eq!(
+      done, 0,
+      "an unstamped task must not destroy the scan keyspace"
+    );
+    let catalog = Catalog::new(kv.clone())?;
+    assert!(
+      catalog.get_raw(&key, budget).await?.is_none(),
+      "an unstamped task must be removed as an invalid poison row"
+    );
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
+    assert!(cluster.destroy_li().is_empty());
+    Ok::<(), TestError>(())
+  })?;
+  Ok::<(), TestError>(())
+}
+
+#[test]
+fn r11k7_unstamped_finalise_and_open_repair_are_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let zero = KeyspaceId::new(0).map_err(|err| err.to_string())?;
+    let kv = MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(zero, "anydb_sys"));
+    let budget = TimeoutBudget::empty();
+    let queue = GcQueue::new();
+    let unstamped_final = task(0, 1, 11, 1_000);
+    assert!(matches!(
+      queue.finalise(&kv, &unstamped_final, budget).await,
+      Err(DdlError::InvalidJob(_))
+    ));
+
+    let open = task(0, 1, 12, 0);
+    let key = gc_task_open_key(open.keyspace_id, open.org_id, open.task_id);
+    commit_mutation_li(
+      &kv,
+      vec![MutationEntry::put(&key, &open.encode()?)],
+      &key,
+      budget,
+      "test",
+    )
+    .await?;
+    let mut queue = GcQueue::new();
+    let stamp = arm_gc_lease(&kv, 0).await?;
+    let abort = abort_token();
+    let done = drain(&mut queue, &cluster, &kv, stamp, &abort, bound(1_000)).await?;
+    assert_eq!(done, 0);
+    let catalog = Catalog::new(kv.clone())?;
+    assert!(
+      catalog.get_raw(&key, budget).await?.is_none(),
+      "an unstamped open task must be quarantined as a poison row"
+    );
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
+    Ok::<(), TestError>(())
+  })?;
+  Ok::<(), TestError>(())
 }

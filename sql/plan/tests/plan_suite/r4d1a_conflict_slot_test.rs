@@ -11,7 +11,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, SchemaState,
   TableMeta,
@@ -90,7 +90,6 @@ fn snapshot(column_li: Vec<ColumnMeta>, constraint_li: Vec<ConstraintMeta>) -> T
     name: LocalHipStr::from("t"),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1_024,
-    scope_id: Some(ScopeId::new(7)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

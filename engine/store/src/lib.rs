@@ -1,9 +1,9 @@
-//! Table rows, Mode A scoping and the SQL transaction router.
+//! Table rows and the SQL transaction router.
 //!
 //! The crate is the last mile between SQL DML and TiKV: it encodes persistent
 //! rows in the authenticated Row Format v2 layout (fixed nine-byte trailer with
-//! whole-frame CRC32 and `xmin`), keeps every Mode A read and write
-//! inside one `_scope_id`, and drives pessimistic, optimistic and pipelined
+//! whole-frame CRC32 and `xmin`), keeps every read and write inside one
+//! physical table namespace, and drives pessimistic, optimistic and pipelined
 //! transactions through [`SqlTxn`].
 //!
 //! `SAVEPOINT` state never touches TiKV until a subtransaction rolls back; a
@@ -28,9 +28,8 @@ pub use datum::{
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{
-  SSI_PREFIX_SEP, SsiInterval, decode_epoch, index_scope_range, row_prefix, row_scope_range,
-  ssi_full_table_interval_li, ssi_range_bounds, ssi_range_interval_li, ssi_scope_prefix,
-  ssi_scope_range, ssi_table_range, ssi_write_key,
+  SSI_PREFIX_SEP, SsiInterval, decode_epoch, index_range, row_prefix, row_range, ssi_range_bounds,
+  ssi_range_interval_li, ssi_table_range, ssi_write_key,
 };
 pub use store::TableStore;
 pub use txn::{

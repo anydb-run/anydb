@@ -66,7 +66,6 @@ fn push_scan(plan: &mut PlanIr, col_cnt: u32) -> Result<PlanId, Box<dyn error::E
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: None,
     sys_col_li: Vec::new(),
@@ -131,7 +130,6 @@ fn hits_table() -> TableMeta {
     name: "hits".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 2048,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -454,7 +452,6 @@ fn streamed_partial_agg_enables_stream_final_agg_and_merges_region_boundary() ->
     scan_plan_id: Some(scan),
     scan_table_id: Some(table.table_id),
     scan_route: ScanRoute::HotTiKv,
-    scope_id: None,
     has_join: false,
     runtime_filter: None,
     out_field_li: Vec::new(),
@@ -463,7 +460,6 @@ fn streamed_partial_agg_enables_stream_final_agg_and_merges_region_boundary() ->
       TiKvExec::TableScan {
         desc: false,
         primary_col_id_li: vec![ColId::new(1)],
-        scope_id: None,
       },
       TiKvExec::PartialAgg {
         group_by_li: vec![key],

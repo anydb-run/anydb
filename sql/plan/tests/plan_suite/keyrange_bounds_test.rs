@@ -100,7 +100,7 @@ fn non_sargable_and_branch_keeps_the_filter_marked() {
     ExprNode::And(sargable, non_sargable),
     SqlType::Bool,
   );
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(!pruned.full, "a lost conjunct must keep the filter");
   assert_eq!(pruned.range_li.len(), 1);
 }
@@ -112,7 +112,7 @@ fn like_prefix_is_exact_only_for_a_trailing_percent() {
     let col = column(&mut plan, SqlType::Text);
     let literal = expr(&mut plan, ExprNode::Text(pattern), SqlType::Text);
     let pred = compare(&mut plan, BinaryOp::Like, col, literal);
-    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+    let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
     assert_eq!(pruned.full, expected, "pattern {pattern}");
   }
 }
@@ -126,7 +126,7 @@ fn text_literal_parameter_bounds_the_key_range() {
     .expect("literal slot");
   let literal = expr(&mut plan, ExprNode::Param(slot), SqlType::Text);
   let pred = compare(&mut plan, BinaryOp::Eq, col, literal);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   let expected = literal_key_bytes(&plan.as_ref(), SqlType::Text, literal).expect("bound bytes");
   assert_eq!(pruned.range_li[0].begin.as_key(), Some(expected.as_slice()));
@@ -147,7 +147,7 @@ fn narrowing_cast_and_out_of_width_literal_stay_unpruned() {
     SqlType::Int1,
   );
   let pred = compare(&mut plan, BinaryOp::Eq, col, cast);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(!pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 
@@ -155,7 +155,7 @@ fn narrowing_cast_and_out_of_width_literal_stay_unpruned() {
   let col = column(&mut plan, SqlType::Int1);
   let wide = expr(&mut plan, ExprNode::Int4(300), SqlType::Int4);
   let pred = compare(&mut plan, BinaryOp::Eq, col, wide);
-  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
+  let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(!pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
 }

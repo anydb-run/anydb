@@ -28,6 +28,7 @@ use hio::{
 use super::{
   opener::TikvOpener,
   org_destroy::install_pg_org_destroy,
+  org_destroy_resume::spawn_gc_recovery_task,
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::WorkerCancel,
 };
@@ -173,7 +174,7 @@ where
   // Register the PostgreSQL cleanup hook before any module listener starts so
   // DROP ORG and recovery see the same engine hook on every worker core.
   let _ = install_default_share();
-  install_pg_org_destroy(&engine)?;
+  let org_store = install_pg_org_destroy(&engine)?;
   let core = current_net_core();
   let mut handle_li = Vec::new();
   let idle_group = IdlePoolGroup::default();
@@ -301,6 +302,9 @@ where
       stop.trigger();
       return Err(err);
     }
+  }
+  if is_first {
+    spawn_gc_recovery_task(org_store, Rc::clone(&engine), &stop);
   }
   if let (Some((mut tls_net, tls_server_cfg)), Some(tls_cancel)) = (tls_cfg, cancel.tls) {
     tls_net.cancel = cancel.hub.clone();

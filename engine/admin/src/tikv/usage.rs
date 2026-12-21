@@ -513,7 +513,18 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       limit,
       budget,
     } = req;
-    identity.require_viewer()?;
+    let own_user = if identity.scope == anydb_base::RoleScope::DatabaseScoped {
+      let user_id = identity
+        .user_id
+        .ok_or(Error::Forbidden("usage detail requires a bound user"))?;
+      if user_id.get() == 0 {
+        return Err(Error::Forbidden("usage detail requires a bound user"));
+      }
+      Some(user_id)
+    } else {
+      identity.require_viewer()?;
+      None
+    };
     if let Some(m) = month
       && !valid_month(m)
     {
@@ -524,6 +535,15 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     {
       return Err(Error::Snapshot);
     }
+    let user_id = match own_user {
+      Some(own) => {
+        if user_id.is_some_and(|requested| requested != own) {
+          return Err(Error::Forbidden("cross-user usage access denied"));
+        }
+        Some(own)
+      }
+      None => user_id,
+    };
     let limit = Self::page_limit(limit);
     let prefix = if identity.is_platform_admin() && org_id.is_none() {
       usage_detail_all_prefix()

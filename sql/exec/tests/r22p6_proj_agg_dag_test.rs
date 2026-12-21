@@ -74,7 +74,6 @@ fn lineitem_table() -> TableMeta {
     name: "lineitem".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 4096,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -171,7 +170,6 @@ fn build_q1_plan() -> BuiltPlan {
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..7,
     key_slot: None,
     sys_col_li: Vec::new(),
@@ -440,7 +438,6 @@ fn dag_compile_rejects_uninlineable_project_agg_operand() -> TestResult {
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..2,
     key_slot: None,
     sys_col_li: Vec::new(),
@@ -481,7 +478,6 @@ fn dag_compile_rejects_uninlineable_project_agg_operand() -> TestResult {
       TiKvExec::TableScan {
         desc: false,
         primary_col_id_li: Vec::new(),
-        scope_id: None,
       },
       TiKvExec::PartialAgg {
         group_by_li: Vec::new(),
@@ -493,7 +489,6 @@ fn dag_compile_rejects_uninlineable_project_agg_operand() -> TestResult {
     read: ReadStrategy::store_batch(),
     range_li: Vec::new(),
     paging_size: 0,
-    scope_id: None,
     has_join: false,
     runtime_filter: None,
     output_offset_li: vec![0],

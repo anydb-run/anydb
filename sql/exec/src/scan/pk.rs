@@ -324,9 +324,6 @@ pub(crate) fn encode_pk_prefix_ordered(
 
 /// Declared type of one pushed key or output column.
 pub(crate) fn column_ty(table: &TableMeta, col: ColId) -> Result<SqlType> {
-  if col == SCOPE_COL_ID {
-    return Ok(SqlType::Uint8);
-  }
   table
     .column(col)
     .map(|column| column.pg_type)
@@ -335,21 +332,6 @@ pub(crate) fn column_ty(table: &TableMeta, col: ColId) -> Result<SqlType> {
 
 /// Builds one `ColumnInfo` of a pushed scan.
 pub(crate) fn column_info_of(table: &TableMeta, col: ColId, pk_handle: bool) -> Result<ColumnInfo> {
-  if col == SCOPE_COL_ID {
-    let field = storage_field_type(SqlType::Uint8);
-    return Ok(ColumnInfo {
-      column_id: i64::from(col.get()),
-      tp: field.tp,
-      collation: field.collate,
-      column_len: field.flen,
-      decimal: field.decimal,
-      flag: i32::try_from(field.flag).unwrap_or(0),
-      elem_li: Vec::new(),
-      default_val: Vec::new(),
-      pk_handle,
-      array: false,
-    });
-  }
   let column = table
     .column(col)
     .ok_or(Error::Invalid("pushed column is missing from the table"))?;
@@ -399,38 +381,20 @@ pub(crate) type IndexScanColLi = (Vec<ColumnInfo>, Vec<SqlType>, Vec<i64>);
 /// A signed integer primary key is not stored in a secondary index entry, so
 /// TiKV exposes it through the synthetic column `-1` and expects no
 /// `primary_column_ids` list; every other key appends its real handle columns.
-/// For a Mode A scoped table, `SCOPE_COL_ID` is placed at key column index 0
-/// and omitted from `primary_column_ids`.
 pub(crate) fn index_scan_col_li(
   table: &TableMeta,
   key_col_li: &[ColId],
   primary_col_id_li: &[ColId],
 ) -> Result<IndexScanColLi> {
-  let scoped = table.scope_id.is_some();
-  let handle_col_li: Vec<ColId> = if scoped {
-    primary_col_id_li
-      .iter()
-      .copied()
-      .filter(|col| *col != SCOPE_COL_ID)
-      .collect()
-  } else {
-    primary_col_id_li.to_vec()
-  };
-  let scope_extra = usize::from(scoped);
-  let mut column_info_li =
-    Vec::with_capacity(scope_extra + key_col_li.len() + handle_col_li.len());
-  let mut row_ty = Vec::with_capacity(scope_extra + key_col_li.len() + handle_col_li.len());
-  if scoped {
-    column_info_li.push(column_info_of(table, SCOPE_COL_ID, false)?);
-    row_ty.push(column_ty(table, SCOPE_COL_ID)?);
-  }
+  let handle_col_li: Vec<ColId> = primary_col_id_li.to_vec();
+  let mut column_info_li = Vec::with_capacity(key_col_li.len() + handle_col_li.len());
+  let mut row_ty = Vec::with_capacity(key_col_li.len() + handle_col_li.len());
   for col in key_col_li {
     column_info_li.push(column_info_of(table, *col, false)?);
     row_ty.push(column_ty(table, *col)?);
   }
-  let int_handle = !scoped
-    && matches!(handle_col_li.as_slice(), [single]
-      if table.column(*single).is_some_and(|col| is_int_handle_ty(col.pg_type)));
+  let int_handle = matches!(handle_col_li.as_slice(), [single]
+    if table.column(*single).is_some_and(|col| is_int_handle_ty(col.pg_type)));
   let primary_wire_li = if int_handle {
     let pk_col = handle_col_li[0];
     column_info_li.push(ColumnInfo {

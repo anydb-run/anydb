@@ -19,9 +19,9 @@ use anydb_kv::{
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{
   AclRecord, DbCleanupBatch, DbEngine, DbInstall, DbRequest, DbRetireSpi, DbRetireTarget,
-  EnabledEngineSet, InstallFuture, OrgLoader, OrgRole,
-  PlatformRoleBinding, Result as OrgResult, RoleMember, TiKvOrgStore, db_resource_key,
-  platform_binding_key, register_db_retire_handler, unregister_db_retire_hook,
+  EnabledEngineSet, InstallFuture, OrgLoader, OrgRole, PlatformRoleBinding, Result as OrgResult,
+  RoleMember, TiKvOrgStore, db_resource_key, platform_binding_key, register_db_retire_handler,
+  unregister_db_retire_hook,
 };
 use hio::MockRuntime;
 
@@ -176,10 +176,7 @@ impl KvClient for FaultClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self
-      .inner
-      .warm_prefix(start, end, max_region, budget)
-      .await
+    self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
   async fn warm_suffix(
@@ -397,8 +394,8 @@ fn retire_deletes_dedicated_role_acl_binding_and_membership_edges() -> TestResul
       )
       .await?;
     let dedicated = receipt.resource.role_id;
-    let (first, _) = seed_role_associations(&store, &cluster, &codec, org, dedicated, budget)
-      .await?;
+    let (first, _) =
+      seed_role_associations(&store, &cluster, &codec, org, dedicated, budget).await?;
     register_db_retire_handler(EngineKind::Pg, Rc::new(RetireHandler));
     let _guard = RetireGuard;
     store
@@ -429,7 +426,12 @@ fn retire_deletes_dedicated_role_acl_binding_and_membership_edges() -> TestResul
     assert!(snapshot.binding_li.is_empty());
     assert_eq!(snapshot.acl_li.len(), 1);
     assert_eq!(snapshot.acl_li[0].role_id, first);
-    assert!(snapshot.role_li.iter().all(|role| role.role_id != dedicated));
+    assert!(
+      snapshot
+        .role_li
+        .iter()
+        .all(|role| role.role_id != dedicated)
+    );
     assert!(store.list_role_member_li(org, budget).await?.is_empty());
     Ok::<(), Box<dyn error::Error>>(())
   })?;

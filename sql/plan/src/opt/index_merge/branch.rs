@@ -35,7 +35,6 @@ pub(super) struct OrPlanCtx<'a> {
 pub(super) struct BranchBuildReq<'a> {
   pub(super) plan: &'a PlanRef<'a>,
   pub(super) meta: &'a TableMeta,
-  pub(super) scope_id: Option<ScopeId>,
   pub(super) eq_prefix_len: usize,
   pub(super) range_after_prefix: bool,
   pub(super) col_preds: &'a [ColPred],
@@ -108,7 +107,6 @@ pub(super) fn try_plan_or_expr(ctx: &OrPlanCtx<'_>, or_expr: ExprId) -> Option<I
     let req = BranchBuildReq {
       plan,
       meta,
-      scope_id: scan.scope_id,
       eq_prefix_len: match choice {
         IndexMergeBranchChoice::Index(idx_choice) => idx_choice.eq_prefix_len,
         IndexMergeBranchChoice::PrimaryKey { eq_prefix_len, .. } => *eq_prefix_len,
@@ -144,14 +142,13 @@ fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option
   let BranchBuildReq {
     plan,
     meta,
-    scope_id,
     eq_prefix_len,
     range_after_prefix,
     col_preds,
     filter,
     selectivity,
   } = *req;
-  let base_prefix = index_prefix(meta.phys_table_id, index.index_id, scope_id).ok()?;
+  let base_prefix = index_prefix(meta.phys_table_id, index.index_id).ok()?;
   let mut prefix_buf = IndexKeyBuf::from_slice(&base_prefix);
 
   for &col_id in index.key_col_li.iter().take(eq_prefix_len) {
@@ -216,9 +213,8 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
   let pk_cols = primary_key_col_li(meta)?;
   let matched_len = eq_prefix_len + usize::from(range_after_prefix);
   let key_col_li = pk_cols[..matched_len.min(pk_cols.len())].to_vec();
-  // `TableStore::row_span` prepends `cached_row_prefix` (including any Mode A
-  // scope prefix), so PK branch bounds stay unscoped handle bounds regardless of
-  // `scope_id`.
+  // `TableStore::row_span` prepends `cached_row_prefix`, so PK branch bounds
+  // stay bare handle bounds.
   let int_handle = meta.handle_kind() == HandleKind::IntHandle;
 
   if int_handle {

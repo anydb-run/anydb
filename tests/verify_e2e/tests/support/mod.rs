@@ -37,9 +37,6 @@ fn resolve_keyspace(
   cluster: &MockCluster,
   cfg: &AnyDbConfig,
 ) -> Result<KeyspaceCodec, VerifyError> {
-  if let Some(id) = cfg.keyspace_id {
-    return Ok(KeyspaceCodec::new(id, &cfg.keyspace));
-  }
   match cluster.codec(&cfg.keyspace) {
     Ok(codec) => Ok(codec),
     Err(_) if cfg.auto_create_keyspace => {

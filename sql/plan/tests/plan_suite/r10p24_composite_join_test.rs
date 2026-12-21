@@ -3,7 +3,7 @@
 use std::{error, num::NonZeroU32};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, IndexId, OrgId, SchemaId, SqlType, TableId,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, IndexMeta,
@@ -42,7 +42,6 @@ fn table_meta(
     schema_id: SchemaId::new(1),
     table_id: TableId::new(table_id),
     name: "t",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1000 + table_id as i64,
     col_li,
   });
@@ -119,7 +118,6 @@ fn push_scan(
   let id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 1,
-    scope_id: None,
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

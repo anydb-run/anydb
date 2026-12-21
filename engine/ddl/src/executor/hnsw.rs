@@ -60,14 +60,10 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
     };
     let result = async {
       let col_id = hnsw_key_column(meta, index)?;
-      let (phys_table_id, scope_id) = target
-        .map_or((meta.phys_table_id, meta.scope_id), |target| {
-          (target.phys_table_id, target.scope_id)
-        });
+      let phys_table_id = target.map_or(meta.phys_table_id, |target| target.phys_table_id);
       let spec = KvHnsw {
         phys_table_id,
         index_id: index.index_id,
-        scope_id,
       };
       let mut vector_index = KvHnswIndex::new(
         self.backend().clone(),

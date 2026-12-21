@@ -25,7 +25,7 @@ pub use executor::{
 };
 pub use gc::{
   GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcPrefix, GcQueue, GcRange, GcRoute, GcRun, GcTarget,
-  GcTask, ValkeyGcTarget, extent_range, physical_range_li, scope_range_li, table_range,
+  GcTask, ValkeyGcTarget, extent_range, physical_range_li, table_range,
   validate_range,
   valkey_gen_range, valkey_version_range,
 };

@@ -7,7 +7,7 @@
 //! selection rules come from `select::group_rows` instead of two parallel
 //! implementations.
 
-use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   PolicyMeta, PolicyRequest, PolicySet, PolicyState, SecurityMode, TableSnapshot, evaluate_policy,
   rls::{Cmd, PolicyCmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
@@ -36,7 +36,6 @@ fn table(policy_li: Vec<PolicyMeta>) -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(TABLE_ID),
     name: "doc",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1,
     col_li: &[("id", SqlType::Int8)],
   });

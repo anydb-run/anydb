@@ -355,7 +355,7 @@ fn shared_transport_multiplexes_keyspace_client_with_strict_prefix_and_usage_iso
     }
 
     // Verify independent usage counters per client.
-    for (idx, handle) in handle_li.iter().enumerate() {
+    for (_idx, handle) in handle_li.iter().enumerate() {
       assert!(!handle.usage().is_zero());
       let taken = handle.take_usage();
       assert!(!taken.is_zero());

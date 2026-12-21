@@ -19,7 +19,7 @@ fn bound(ts: u64) -> GcBound {
 }
 
 fn mk_task(id: u64, org: u64, drop_ts: u64) -> GcTask {
-  let mut task = GcTask::new(id, org, 1_000, 1024, None, vec![table_range(1024)]);
+  let mut task = GcTask::new(id, org, 1_000, 1024, vec![table_range(1024)]);
   task.drop_ts = drop_ts;
   task
 }
@@ -239,7 +239,7 @@ fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult 
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
-    let open = GcTask::new(7, 1, 1_000, 1024, None, vec![table_range(1024)]);
+    let open = GcTask::new(7, 1, 1_000, 1024, vec![table_range(1024)]);
     queue.persist(&kv, &open, budget).await?;
     let coordinator = GcCoordinator::new(&codec, 0);
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;

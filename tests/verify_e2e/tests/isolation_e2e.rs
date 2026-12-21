@@ -448,7 +448,7 @@ fn billing_view_is_write_protected_and_projects_per_scope() -> TestResult {
   assert!(is_billing_view(BILLING_USAGE_HOURLY_OID));
   for sql in [
     "INSERT INTO pg_billing_current (org_id) VALUES (1)",
-    "UPDATE pg_billing_current SET cpu_ms = 1",
+    "UPDATE pg_billing_current SET storage_byte = 1",
     "DELETE FROM pg_billing_current",
     "COPY pg_billing_current FROM STDIN",
     "ALTER TABLE pg_billing_current ADD COLUMN x int8",

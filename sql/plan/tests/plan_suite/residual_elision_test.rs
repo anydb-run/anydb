@@ -17,7 +17,6 @@ fn scan(plan: &mut PlanIr, filter: Option<ExprId>) -> Result<anydb_plan::PlanId,
   plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

@@ -3,7 +3,7 @@
 use core::slice::from_ref;
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  ColId, DatabaseId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
   TableId, TierPolicy, TimeoutKind,
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
@@ -14,7 +14,7 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Error>;
 
-fn table_meta(scope: Option<u64>) -> TableMeta {
+fn table_meta() -> TableMeta {
   TableMeta {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
@@ -23,7 +23,6 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: scope.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -80,7 +79,7 @@ fn batch_get_for_update_locks_and_returns_committed_rows() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let codec = cluster.codec("anydb")?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
@@ -108,7 +107,7 @@ fn batch_get_for_update_returns_missing_and_overlay_values() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     store.insert(&mut txn, &Handle::Int(1), &row(1, "alpha"))?;
     let key_li = vec![
@@ -138,7 +137,7 @@ fn batch_get_for_update_skips_a_locked_key() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let mut owner = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let key_1 = store.row_key(&Handle::Int(1));
@@ -169,7 +168,7 @@ fn batch_get_for_update_empty_input_respects_txn_state() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let mut active = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let empty = active
@@ -217,7 +216,7 @@ fn batch_get_for_update_deduplicates_repeated_keys() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_1 = store.row_key(&Handle::Int(1));
     let key_2 = store.row_key(&Handle::Int(2));
@@ -258,7 +257,7 @@ fn batch_get_for_update_deduplicates_skip_locked_keys() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_1 = store.row_key(&Handle::Int(1));
     let key_2 = store.row_key(&Handle::Int(2));
@@ -292,7 +291,7 @@ fn batch_get_for_update_overlay_delete_returns_none_and_locks() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let codec = cluster.codec("anydb")?;
     let key = store.row_key(&Handle::Int(1));
@@ -317,7 +316,7 @@ fn batch_get_for_update_no_wait_conflict_leaves_no_partial_lock() -> TestResult 
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let codec = cluster.codec("anydb")?;
     let key_1 = store.row_key(&Handle::Int(1));
@@ -356,7 +355,7 @@ fn batch_get_for_update_block_times_out() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key = store.row_key(&Handle::Int(1));
     let mut owner = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
@@ -429,7 +428,7 @@ fn serializable_skip_locked_commits_without_read_set_pollution() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_1 = store.row_key(&Handle::Int(1));
     let key_2 = store.row_key(&Handle::Int(2));
@@ -606,7 +605,7 @@ fn batch_get_for_update_row_li_locks_rows_in_one_call() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_li = vec![
       store.row_key(&Handle::Int(1)),
@@ -642,7 +641,7 @@ fn table_store_batch_get_for_update_decodes_rows() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let row_li = store

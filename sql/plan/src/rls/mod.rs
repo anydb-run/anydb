@@ -16,8 +16,6 @@
 //! Non-`LEAKPROOF` predicates must never run before the policy predicates:
 //! [`RlsExpr::split_pushdown`] keeps them above the security barrier, so a
 //! division-by-zero in a user qualifier cannot observe a row the policy hides.
-//! The Mode A `_scope_id` predicate is leakproof and stays below `BYPASSRLS`,
-//! because bypassing row policies never crosses an org boundary.
 
 use core::result::Result as CoreResult;
 
@@ -58,10 +56,6 @@ pub enum RlsError {
   /// No permissive policy authorizes the command.
   #[error("row-level security denies every row for this command")]
   DefaultDeny,
-
-  /// The Mode A `_scope_id` predicate rejected the row.
-  #[error("row-level security scope check rejected the row")]
-  ScopeViolation,
 
   /// A policy expression refers to a predicate the caller did not evaluate.
   #[error("row-level security predicate {0:?} has no value")]

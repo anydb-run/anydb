@@ -214,9 +214,6 @@ pub type MockServer = Server<
 
 /// Resolves the configured keyspace, auto-creating it when requested.
 fn resolve_keyspace(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<KeyspaceCodec, TestError> {
-  if let Some(id) = cfg.keyspace_id {
-    return Ok(KeyspaceCodec::new(id, &cfg.keyspace));
-  }
   match cluster.codec(&cfg.keyspace) {
     Ok(codec) => Ok(codec),
     Err(_) if cfg.auto_create_keyspace => {
@@ -303,15 +300,13 @@ pub struct SharedTableSpec<'a> {
   pub table_id: anydb_base::TableId,
   /// Table name.
   pub name: &'a str,
-  /// Mode A isolation scope.
-  pub scope_id: anydb_base::ScopeId,
   /// Shared physical template id.
   pub phys_table_id: i64,
   /// Columns in declaration order.
   pub col_li: &'a [(&'a str, anydb_base::SqlType)],
 }
 
-/// Convenience constructor for a Mode A table in tests.
+/// Convenience constructor for a table in tests.
 pub fn shared_table(spec: SharedTableSpec<'_>) -> anydb_plan::TableSnapshot {
   use anydb_base::{ColId, RoleId, TierPolicy};
   use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
@@ -321,7 +316,6 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> anydb_plan::TableSnapshot {
     schema_id,
     table_id,
     name,
-    scope_id,
     phys_table_id,
     col_li,
   } = spec;
@@ -340,7 +334,6 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> anydb_plan::TableSnapshot {
     name: name.into(),
     pg_oid: FIRST_USER_OID + table_id.get() as u32,
     phys_table_id,
-    scope_id: Some(scope_id),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

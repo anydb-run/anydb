@@ -47,7 +47,6 @@ fn push_scan(
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot,
     sys_col_li: Vec::new(),
@@ -73,7 +72,6 @@ fn push_index_scan(
     table_id: TableId::new(1),
     index_id: IndexId::new(7),
     schema_sig: 0,
-    scope_id: None,
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

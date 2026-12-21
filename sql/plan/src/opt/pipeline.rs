@@ -6,7 +6,7 @@
 //! [`crate::catalog::StatsCatalogSpi`], so no caller has to pass a placeholder
 //! statistics source just to reach the stateless rules.
 
-use anydb_base::{ColId, ScopeId};
+use anydb_base::ColId;
 use anydb_catalog::TableMeta;
 use anydb_expr::{EvalPolicy, ExprId, ExprNode, FuncId};
 use anydb_sql_ir::SetOpKind;
@@ -47,16 +47,14 @@ impl OptimizerPipeline {
   /// Extracts the SARGable key ranges of one scan filter.
   ///
   /// The caller passes the slot of the primary-key column inside the scan row.
-  /// Ranges are sorted, merged and clamped to the Mode A scope. This is the
-  /// entry point the embedding executor bridge uses in place of its own range
-  /// matcher.
+  /// Ranges are sorted and merged. This is the entry point the embedding
+  /// executor bridge uses in place of its own range matcher.
   pub fn scan_range(
     plan: &PlanRef<'_>,
     filter: Option<ExprId>,
     key_slot: u32,
-    scope_id: Option<ScopeId>,
   ) -> Result<PruneResult> {
-    prune_scan(plan, filter, key_slot, scope_id)
+    prune_scan(plan, filter, key_slot)
   }
 
   /// Recognizes a composite primary-key point lookup.

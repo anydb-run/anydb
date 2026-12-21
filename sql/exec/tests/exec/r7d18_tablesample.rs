@@ -298,7 +298,6 @@ fn compiled_tablesample_plan_wraps_table_scan_leaf() -> TestResult {
     let scan_id = plan.push_node(PlanNode::Scan(Box::new(anydb_plan::ScanNode {
       table_id: TableId::new(4),
       schema_sig: 0,
-      scope_id: None,
       col_li: 0..2,
       key_slot: None,
       sys_col_li: Vec::new(),

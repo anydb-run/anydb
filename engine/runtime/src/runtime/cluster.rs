@@ -280,10 +280,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   }
 
   /// Local name of the control-plane keyspace.
-  ///
-  /// The resolved codec owns the authoritative name, so a single-keyspace
-  /// deployment that pins an explicit `keyspace_id` reports the same name its
-  /// backends actually use instead of the layout-derived default.
+  /// The resolved codec owns the authoritative name.
   #[must_use]
   pub fn sys_keyspace_name(&self) -> &str {
     self.keyspace.sys_codec().name()

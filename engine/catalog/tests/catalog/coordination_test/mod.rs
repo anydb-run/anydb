@@ -4,13 +4,12 @@ mod lease_matrix;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, RoleId, SchemaId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, Catalog,
-  LeaseOwnerKind,
-  CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, FIRST_USER_OID,
+  CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, FIRST_USER_OID, LeaseOwnerKind,
   MAX_CANCEL_SECRET_LEN, MetaKind, MetaObject, NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff,
   SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList, TableKey, TableMeta, enum_key,
   ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
@@ -72,7 +71,6 @@ fn table_meta(pg_oid: u32) -> TableMeta {
     name: "t".into(),
     pg_oid,
     phys_table_id: 2048,
-    scope_id: Some(ScopeId::new(9)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -629,4 +627,3 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
   })?;
   Ok(())
 }
-

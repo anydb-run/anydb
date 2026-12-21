@@ -113,17 +113,24 @@ fn invalid_value_is_reported() {
   );
   assert!(
     config::build_cfg(
-      &matches(&["anydb", "--keyspace-id", "16777216"]),
-      FileCfg::default()
-    )
-    .is_err()
-  );
-  assert!(
-    config::build_cfg(
       &matches(&["anydb", "--pg-plain-listen", "not-an-address"]),
       FileCfg::default()
     )
     .is_err()
+  );
+}
+
+#[test]
+fn explicit_keyspace_id_option_is_gone() {
+  assert!(
+    serde_nt::from_str::<FileCfg>("keyspace_id: 7\n").is_err(),
+    "the .nt file must reject the removed keyspace_id key"
+  );
+  assert!(
+    configure_cmd(Command::new("anydbd"))
+      .try_get_matches_from(["anydbd", "--keyspace-id", "7"])
+      .is_err(),
+    "the CLI must reject the removed --keyspace-id option"
   );
 }
 

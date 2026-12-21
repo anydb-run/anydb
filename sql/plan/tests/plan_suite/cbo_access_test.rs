@@ -1,6 +1,6 @@
 //! Cost-based access path choice between a scan and a secondary index.
 
-use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   TableSnapshot,
   opt::{AccessPath, AccessProbe, IndexPredicate, IndexProbe, select_access_path},
@@ -15,7 +15,6 @@ fn table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
     name: "event",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1,
     col_li: &[
       ("id", SqlType::Int8),

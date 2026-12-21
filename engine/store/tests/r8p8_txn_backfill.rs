@@ -20,7 +20,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 type IndexedStoreResult = Result<(TableStore, IndexMeta), Box<dyn error::Error>>;
 
 fn indexed_store() -> IndexedStoreResult {
-  let mut meta = support::table_meta(None);
+  let mut meta = support::table_meta();
   meta.tier_policy = TierPolicy::HOT_ONLY;
   meta.index_li.push(IndexMeta::new(
     IndexId::new(10),
@@ -38,7 +38,7 @@ fn r8p8_page_rejects_duplicate_from_previous_page_through_write_set() -> TestRes
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let base = TableStore::new(support::table_meta(None), ColId::new(1))?;
+    let base = TableStore::new(support::table_meta(), ColId::new(1))?;
     let (indexed, index) = indexed_store()?;
     let spec = indexed.prepare_backfill(&index)?;
     let projection = spec.referenced_col_li();
@@ -96,7 +96,7 @@ fn r8p8_flushed_uncommitted_rows_feed_page_backfill() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let base = TableStore::new(support::table_meta(None), ColId::new(1))?;
+    let base = TableStore::new(support::table_meta(), ColId::new(1))?;
     let (indexed, index) = indexed_store()?;
     let spec = indexed.prepare_backfill(&index)?;
     let projection = spec.referenced_col_li();

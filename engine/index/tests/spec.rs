@@ -74,11 +74,7 @@ fn unique_null_distinct_with_include_preserves_payload() -> TestResult {
 
 #[test]
 fn include_col_decode_without_table_lookup() -> TestResult {
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    2048,
-    None,
-    IndexId::new(3),
+  let spec = IndexSpec::new(OrgId::new(1), 2048, IndexId::new(3),
     vec![ColId::new(1)],
   )
   .with_include(vec![ColId::new(2)]);
@@ -119,11 +115,7 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
     &encode_expr(&predicate_node, &[], ExprId(2))?,
     vec![ColId::new(1)],
   )?;
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    2048,
-    None,
-    IndexId::new(4),
+  let spec = IndexSpec::new(OrgId::new(1), 2048, IndexId::new(4),
     vec![ColId::new(1)],
   )
   .with_state(IndexState::WriteOnly)
@@ -152,7 +144,7 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
     &encode_expr(&expr_node, &[], ExprId(2))?,
     vec![ColId::new(1)],
   )?;
-  let expr_spec = IndexSpec::new(OrgId::new(1), 2048, None, IndexId::new(5), Vec::new())
+  let expr_spec = IndexSpec::new(OrgId::new(1), 2048, IndexId::new(5), Vec::new())
     .with_unique(true)
     .with_expression(expr);
   let entry = expr_spec
@@ -333,13 +325,13 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
 fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
   let mut meta = IndexMeta::new(IndexId::new(3), "attr", 16_384, vec![ColId::new(1)]);
   meta.key_attr_li = vec![IndexKeyAttr::new("c", "")];
-  let spec = IndexSpec::from_meta(OrgId::new(1), 1024, None, &meta, None, None)?;
+  let spec = IndexSpec::from_meta(OrgId::new(1), 1024, &meta, None, None)?;
   assert_eq!(spec.key_attr_li.len(), 1);
   assert_eq!(spec.key_attr_li[0].collation.as_str(), "c");
 
   meta.key_attr_li = vec![IndexKeyAttr::new("c", ""), IndexKeyAttr::new("d", "")];
   assert!(
-    IndexSpec::from_meta(OrgId::new(1), 1024, None, &meta, None, None).is_err(),
+    IndexSpec::from_meta(OrgId::new(1), 1024, &meta, None, None).is_err(),
     "misaligned key attributes were accepted"
   );
 
@@ -360,7 +352,7 @@ fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
     vec![ColId::new(1)],
   )?;
   assert!(
-    IndexSpec::from_meta(OrgId::new(1), 1024, None, &expr_meta, None, Some(expr)).is_err(),
+    IndexSpec::from_meta(OrgId::new(1), 1024, &expr_meta, None, Some(expr)).is_err(),
     "expression index accepted key attributes"
   );
   Ok(())
@@ -407,11 +399,7 @@ fn untouched_check_ignores_non_indexed_columns_only() -> TestResult {
   let same = row(b"pk", 7, "alpha");
   assert!(spec.is_untouched(&old, &same));
 
-  let covering = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(8),
+  let covering = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(8),
     vec![ColId::new(1)],
   )
   .with_include(vec![ColId::new(2)]);
@@ -421,11 +409,7 @@ fn untouched_check_ignores_non_indexed_columns_only() -> TestResult {
 
 #[test]
 fn r14k1_is_untouched_distinguishes_representation_differences() -> TestResult {
-  let plain = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(9),
+  let plain = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(9),
     vec![ColId::new(1)],
   )
   .with_include(vec![ColId::new(2)]);

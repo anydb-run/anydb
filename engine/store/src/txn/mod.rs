@@ -41,8 +41,8 @@ use types::{
 
 use crate::error::{Error, Result};
 
-/// One inline savepoint usage entry: depth, storage byte delta and write rows.
-type UsageEntry = (u32, i64, u64);
+/// One inline savepoint usage entry: depth and raw usage delta.
+type UsageEntry = (u32, RawUsageDelta);
 
 /// One SQL transaction over a static KV client.
 ///
@@ -275,31 +275,24 @@ impl<B: KvClient> SqlTxn<B> {
   /// entry, so each DML row costs one scalar addition and no allocation.
   #[inline]
   pub fn record_usage_delta(&mut self, storage_byte_delta: i64, write_row_cnt: u64) {
-    if storage_byte_delta == 0 && write_row_cnt == 0 {
-      return;
-    }
-    self.usage_total.storage_byte_delta = self
-      .usage_total
-      .storage_byte_delta
-      .saturating_add(storage_byte_delta);
-    self.usage_total.write_row_cnt = self.usage_total.write_row_cnt.saturating_add(write_row_cnt);
-    let depth = u32::from(self.depth);
-    if let Some(last) = self.usage_stack.last_mut()
-      && last.0 == depth
-    {
-      last.1 = last.1.saturating_add(storage_byte_delta);
-      last.2 = last.2.saturating_add(write_row_cnt);
-      return;
-    }
-    self
-      .usage_stack
-      .push((depth, storage_byte_delta, write_row_cnt));
+    self.record_usage(RawUsageDelta::new(0, write_row_cnt, storage_byte_delta));
   }
 
   /// Records one raw scalar delta at the current savepoint depth.
   #[inline]
   pub fn record_usage(&mut self, delta: RawUsageDelta) {
-    self.record_usage_delta(delta.storage_byte_delta, delta.write_row_cnt);
+    if delta.is_zero() {
+      return;
+    }
+    self.usage_total.add(delta);
+    let depth = u32::from(self.depth);
+    if let Some(last) = self.usage_stack.last_mut()
+      && last.0 == depth
+    {
+      last.1.add(delta);
+      return;
+    }
+    self.usage_stack.push((depth, delta));
   }
 
   /// Uncommitted scalar usage of the whole transaction.
@@ -311,9 +304,8 @@ impl<B: KvClient> SqlTxn<B> {
   /// Rebuilds the running total after a savepoint truncation.
   fn recompute_usage_total(&mut self) {
     let mut total = RawUsageDelta::default();
-    for &(_, storage_byte_delta, write_row_cnt) in &self.usage_stack {
-      total.storage_byte_delta = total.storage_byte_delta.saturating_add(storage_byte_delta);
-      total.write_row_cnt = total.write_row_cnt.saturating_add(write_row_cnt);
+    for &(_, delta) in &self.usage_stack {
+      total.add(delta);
     }
     self.usage_total = total;
   }
@@ -330,10 +322,9 @@ impl<B: KvClient> SqlTxn<B> {
     let mut index = 1;
     while index < self.usage_stack.len() {
       if self.usage_stack[index - 1].0 == self.usage_stack[index].0 {
-        let (_, storage, rows) = self.usage_stack.remove(index);
+        let (_, delta) = self.usage_stack.remove(index);
         if let Some(prev) = self.usage_stack.get_mut(index - 1) {
-          prev.1 = prev.1.saturating_add(storage);
-          prev.2 = prev.2.saturating_add(rows);
+          prev.1.add(delta);
         }
       } else {
         index += 1;

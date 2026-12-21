@@ -141,14 +141,8 @@ impl<B: KvClient> IndexMergeExec<B> {
       .as_deref()
       .map(|raw| compile_expr(raw, slot_col_li))
       .transpose()?;
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      meta.scope_id,
-      &index,
-      pred,
-      expr,
-    )?
+    let spec =
+      IndexSpec::from_meta(meta.org_id, meta.phys_table_id, &index, pred, expr)?
     .with_handle_kind(self.store.handle_layout().handle_kind());
     self.branch_li.push(IndexMergeBranchExec::Secondary {
       spec: Box::new(spec),
@@ -246,7 +240,7 @@ impl<B: KvClient> IndexMergeExec<B> {
               let mut txn = ctx.race(self.txn.lock()).await?;
               ctx
                 .race(txn.scan_scoped(
-                  (meta.phys_table_id, meta.scope_id),
+                  meta.phys_table_id,
                   (&cur_start, &orig_stop),
                   lim,
                   false,

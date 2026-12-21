@@ -1,8 +1,8 @@
-//! One table's row store: Row v2 encoding, Mode A scoping and DML.
+//! One table's row store: Row v2 encoding and DML.
 //!
 //! Every key this type emits starts with the row prefix returned by
-//! [`TableStore::row_prefix`], which already carries the `_scope_id` datum for
-//! a Mode A table. A caller cannot address a row outside the table it opened.
+//! [`TableStore::row_prefix`]. A caller cannot address a row outside the table
+//! it opened.
 //!
 //! Maintenance metadata is resolved once in [`TableStore::new`]: the index
 //! positions that take part in DML and the exact column projections each write
@@ -14,7 +14,7 @@ mod write;
 
 use std::borrow::Cow;
 
-use anydb_base::{ColId, HandleKind, KeyRange, OwnedDatum, PrefixRange, ScopeId};
+use anydb_base::{ColId, HandleKind, KeyRange, OwnedDatum, PrefixRange};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, HandleLayout, IndexMeta, IndexState, TableMeta};
 use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
 use anydb_tuple::RowKeyAad;
@@ -26,7 +26,7 @@ use crate::{
     decode_row_with_xmin, parse_prepared_row,
   },
   error::{Error, Result},
-  scope::{row_prefix, row_scope_range},
+  scope::{row_prefix, row_range},
 };
 
 /// Inclusive start and exclusive end key bounds for table scans.
@@ -59,9 +59,6 @@ impl TableStore {
       return Err(Error::Unsupported(
         "physical table id must be at least 1024",
       ));
-    }
-    if meta.scope_id == Some(ScopeId(0)) {
-      return Err(Error::Unsupported("Mode A scope id must be non-zero"));
     }
     if meta.column(handle_col).is_none() {
       return Err(Error::MissingColumn(handle_col));
@@ -97,8 +94,8 @@ impl TableStore {
         push_unique(&mut maintain_projection, col_id);
       }
     }
-    let cached_row_prefix = SmallVec::from_vec(row_prefix(meta.phys_table_id, meta.scope_id));
-    let cached_row_upper = row_upper(&meta, &cached_row_prefix).map(SmallVec::from_vec);
+    let cached_row_prefix = SmallVec::from_vec(row_prefix(meta.phys_table_id));
+    let cached_row_upper = row_upper(&cached_row_prefix).map(SmallVec::from_vec);
     let max_col_id = meta
       .column_li
       .iter()
@@ -196,18 +193,14 @@ impl TableStore {
       .collect()
   }
 
-  /// Half-open row range clamped to one table or Mode A scope.
+  /// Half-open row range of one physical table.
   pub fn row_range(&self) -> KeyRange {
-    row_scope_range(self.meta.phys_table_id, self.meta.scope_id)
+    row_range(self.meta.phys_table_id)
   }
 
-  /// Half-open range of one secondary index clamped to the same scope.
+  /// Half-open range of one secondary index of the same table.
   pub fn index_range(&self, index: &IndexMeta) -> Result<KeyRange> {
-    Ok(index_range(
-      self.meta.phys_table_id,
-      index.index_id,
-      self.meta.scope_id,
-    )?)
+    Ok(index_range(self.meta.phys_table_id, index.index_id)?)
   }
 
   /// Parses a stored row into a two-phase decoder, verifying its CRC32 against `aad`.
@@ -339,18 +332,12 @@ impl TableStore {
   }
 }
 
-/// Upper exclusive bound of one table or Mode A scope.
+/// Upper exclusive bound of one physical table row prefix.
 ///
 /// `None` means the prefix has no finite successor, so the caller must scan to
 /// the keyspace edge instead of substituting an empty upper bound.
-fn row_upper(meta: &TableMeta, prefix: &[u8]) -> Option<Vec<u8>> {
-  match meta.scope_id {
-    Some(_) => {
-      let range = row_scope_range(meta.phys_table_id, meta.scope_id);
-      range.end.as_key().map(<[u8]>::to_vec)
-    }
-    None => PrefixRange::new(prefix).end().map(<[u8]>::to_vec),
-  }
+fn row_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+  PrefixRange::new(prefix).end().map(<[u8]>::to_vec)
 }
 
 /// Appends one column when it is not already present.
@@ -392,14 +379,7 @@ fn compile_index_spec(
     return Ok(None);
   }
   Ok(Some(
-    IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      meta.scope_id,
-      index,
-      pred,
-      expr,
-    )?
+    IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, pred, expr)?
     .with_handle_kind(handle_kind),
   ))
 }

@@ -72,11 +72,6 @@ define_id!(
   "Identifies one logical table inside a schema."
 );
 define_id!(
-  ScopeId,
-  u64,
-  "Identifies one Mode A shared-template isolation scope prefixed as [0x04, scope_id_be]."
-);
-define_id!(
   ColId,
   u32,
   "Identifies one column; also used as the Apache Fory tag id."

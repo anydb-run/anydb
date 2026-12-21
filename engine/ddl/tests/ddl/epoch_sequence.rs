@@ -37,7 +37,7 @@ fn ddl_shards_schema_versions_by_org_and_database() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
 
     executor
-      .create_table(&table_meta(1, 4, 1024, None), budget)
+      .create_table(&table_meta(1, 4, 1024), budget)
       .await?;
     let ver_a = ver_row(&catalog, &schema_ver_key(1, DB_ID), budget).await?;
     assert_eq!(ver_a.version, 1);
@@ -45,13 +45,13 @@ fn ddl_shards_schema_versions_by_org_and_database() -> TestResult {
     // A second org publishes through its own version row instead of
     // contending on or advancing the first org's sequence.
     executor
-      .create_table(&table_meta(2, 5, 1025, None), budget)
+      .create_table(&table_meta(2, 5, 1025), budget)
       .await?;
     let ver_b = ver_row(&catalog, &schema_ver_key(2, DB_ID), budget).await?;
     assert_eq!(ver_b.version, 1);
 
     // A follow-up DDL of org A only advances org A's database row.
-    let mut third = table_meta(1, 6, 1026, None);
+    let mut third = table_meta(1, 6, 1026);
     third.name = "u".into();
     executor.create_table(&third, budget).await?;
     let ver_a2 = ver_row(&catalog, &schema_ver_key(1, DB_ID), budget).await?;

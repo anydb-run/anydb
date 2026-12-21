@@ -11,7 +11,7 @@ use prost::Message as _;
 type KeyPair = (Vec<u8>, Vec<u8>);
 
 /// SSI predicate epoch source of one DAG scan.
-type EpochSource<B> = (Rc<Mutex<SqlTxn<B>>>, i64, Option<anydb_base::ScopeId>);
+type EpochSource<B> = (Rc<Mutex<SqlTxn<B>>>, i64);
 
 /// Wire comparison domain shared by probe-side runtime filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,13 +227,8 @@ impl<B: KvClient> TiKvDagExec<B> {
   }
 
   /// Registers the SSI epoch source used to track each scanned range.
-  pub fn with_epoch(
-    mut self,
-    txn: Rc<Mutex<SqlTxn<B>>>,
-    phys_table_id: i64,
-    scope_id: Option<anydb_base::ScopeId>,
-  ) -> Self {
-    self.epoch = Some((txn, phys_table_id, scope_id));
+  pub fn with_epoch(mut self, txn: Rc<Mutex<SqlTxn<B>>>, phys_table_id: i64) -> Self {
+    self.epoch = Some((txn, phys_table_id));
     self
   }
 
@@ -262,12 +257,12 @@ impl<B: KvClient> TiKvDagExec<B> {
     end: &[u8],
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let Some((txn, phys_table_id, scope_id)) = &self.epoch else {
+    let Some((txn, phys_table_id)) = &self.epoch else {
       return Ok(());
     };
     let mut txn = ctx.race(txn.lock()).await?;
     ctx
-      .race(txn.track_range_epoch(*phys_table_id, *scope_id, begin, end))
+      .race(txn.track_range_epoch(*phys_table_id, begin, end))
       .await?
       .map_err(Error::from)?;
     Ok(())

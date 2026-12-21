@@ -9,7 +9,7 @@ use anydb_ddl::{
 use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv::{GcCoordinator, KvClient};
 use anydb_kv_mock::MockCluster;
-use anydb_store::{RowKeyAad, TableStore, index_scope_range};
+use anydb_store::{RowKeyAad, TableStore, index_range};
 use hio::MockRuntime;
 
 use super::common::{
@@ -49,7 +49,7 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 4, 1024, None);
+    let meta = table_meta(1, 4, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
@@ -136,7 +136,7 @@ fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
     );
     // A crashed build left the index in WriteReorg and its rows unbackfilled.
     index.state = IndexState::WriteReorg;
-    let mut meta = table_meta(1, 4, 1024, None);
+    let mut meta = table_meta(1, 4, 1024);
     meta.index_li.push(index.clone());
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
@@ -190,7 +190,7 @@ fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
       vec![ColId::new(2)],
     );
     index.state = IndexState::WriteReorg;
-    let mut meta = table_meta(1, 5, 1280, None);
+    let mut meta = table_meta(1, 5, 1280);
     meta.index_li.push(index.clone());
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
@@ -264,7 +264,7 @@ fn column_backfill_skips_rows_that_already_carry_the_column() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 6, 1536, None);
+    let meta = table_meta(1, 6, 1536);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     for handle in 1..=3_i64 {
@@ -335,7 +335,7 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 7, 1792, None);
+    let meta = table_meta(1, 7, 1792);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     for handle in 1..=3_i64 {
@@ -370,7 +370,7 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
     assert!(report.gc_task_id.is_some());
     let task_li = executor.gc_pending_li(TimeoutBudget::empty()).await?;
     assert_eq!(task_li.len(), 1);
-    let expected = index_scope_range(report.meta.phys_table_id, 15, report.meta.scope_id);
+    let expected = index_range(report.meta.phys_table_id, 15);
     assert_eq!(
       task_li[0].range_li[0].0,
       expected
@@ -417,7 +417,7 @@ fn drop_index_persists_removal_of_an_already_absent_entry() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 9, 2304, None);
+    let mut meta = table_meta(1, 9, 2304);
     let index_id = IndexId::new(17);
     let mut index = IndexMeta::new(
       index_id,
@@ -457,7 +457,7 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 8, 2048, None);
+    let meta = table_meta(1, 8, 2048);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     // Duplicate values make the unique build fail during its WriteReorg phase.
@@ -539,7 +539,7 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
-    let meta = table_meta(1, 21, 5120, None);
+    let meta = table_meta(1, 21, 5120);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=6 {
@@ -609,7 +609,7 @@ fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 23, 7168, None);
+    let meta = table_meta(1, 23, 7168);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=3 {
@@ -657,7 +657,7 @@ fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 22, 6144, None);
+    let meta = table_meta(1, 22, 6144);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=5 {
@@ -705,7 +705,7 @@ fn tail_backfill_page_advances_the_durable_cursor() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 50, 51_200, None);
+    let meta = table_meta(1, 50, 51_200);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;

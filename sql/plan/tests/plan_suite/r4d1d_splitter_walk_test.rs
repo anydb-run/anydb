@@ -17,7 +17,6 @@ fn base_scan(plan: &mut PlanIr) -> Result<PlanId, Error> {
   plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: 0..1,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

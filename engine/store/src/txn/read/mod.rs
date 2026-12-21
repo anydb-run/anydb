@@ -445,7 +445,11 @@ impl<B: KvClient> SqlTxn<B> {
     } else {
       let (cap, _) = scan_limit(limit);
       let txn_limit = u32::try_from(cap).unwrap_or(u32::MAX);
-      let result = self.txn.scan_multi(range_li, txn_limit).await.map_err(Error::from);
+      let result = self
+        .txn
+        .scan_multi(range_li, txn_limit)
+        .await
+        .map_err(Error::from);
       self.settle(result)?
     };
     let range_cnt = range_li.len();
@@ -461,9 +465,7 @@ impl<B: KvClient> SqlTxn<B> {
       let (kept, has_more) = trim_page(pair_li, limit, quota, end);
       if byte_max != 0 {
         let used = kept.iter().fold(0usize, |sum, (key, raw)| {
-          sum
-            .saturating_add(key.len())
-            .saturating_add(raw.len())
+          sum.saturating_add(key.len()).saturating_add(raw.len())
         });
         remaining = remaining.saturating_sub(used);
       }

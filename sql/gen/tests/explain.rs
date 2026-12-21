@@ -1,6 +1,6 @@
 //! `EXPLAIN` text/JSON schema tests, including pgAdmin 4 compatibility.
 
-use anydb_base::{ColId, IndexId, LockStrength, PrivFlag, ScopeId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, IndexId, LockStrength, PrivFlag, SqlType, TableId, TierPolicy};
 use anydb_expr::ExprId;
 use anydb_gen::{
   CopCache, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
@@ -31,7 +31,6 @@ fn sample_plan() -> PlanIr {
     .push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: TableId::new(1),
       schema_sig: 1,
-      scope_id: Some(ScopeId::new(7)),
       col_li: 0..0,
       key_slot: Some(0),
       sys_col_li: Vec::new(),
@@ -76,7 +75,6 @@ fn explain_renders_semi_and_anti_semi_joins() {
       .push_node(PlanNode::Scan(Box::new(ScanNode {
         table_id: TableId::new(1),
         schema_sig: 1,
-        scope_id: None,
         col_li: 0..0,
         key_slot: Some(0),
         sys_col_li: Vec::new(),
@@ -89,7 +87,6 @@ fn explain_renders_semi_and_anti_semi_joins() {
       .push_node(PlanNode::Scan(Box::new(ScanNode {
         table_id: TableId::new(2),
         schema_sig: 1,
-        scope_id: None,
         col_li: 0..0,
         key_slot: Some(0),
         sys_col_li: Vec::new(),
@@ -277,7 +274,6 @@ fn insert_conflict_select_is_annotated() {
     .push_node(PlanNode::Insert(Box::new(anydb_plan::InsertNode {
       table_id: TableId::new(1),
       schema_sig: 1,
-      scope_id: None,
       col_li: 0..0,
       source_plan: None,
       source_li: 0..0,
@@ -416,7 +412,6 @@ fn tikv_dag_is_bottom_up_and_range_is_real() {
     .push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: TableId::new(1),
       schema_sig: 1,
-      scope_id: Some(ScopeId::new(7)),
       col_li: 0..0,
       key_slot: Some(0),
       sys_col_li: Vec::new(),
@@ -447,7 +442,6 @@ fn index_scan_label_and_relation_are_emitted() {
       table_id: TableId::new(2),
       index_id: IndexId::new(3),
       schema_sig: 1,
-      scope_id: None,
       col_li: 0..0,
       key_slot: Some(0),
       sys_col_li: Vec::new(),
@@ -490,7 +484,6 @@ fn cbo_cost_and_physical_join_are_rendered() {
       .push_node(PlanNode::Scan(Box::new(ScanNode {
         table_id: TableId::new(table_id),
         schema_sig: 1,
-        scope_id: None,
         col_li: 0..0,
         key_slot: Some(0),
         sys_col_li: Vec::new(),
@@ -676,7 +669,6 @@ fn dag_maps_read_strategy_and_tikv_exec_detail() {
     .push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: TableId::new(1),
       schema_sig: 1,
-      scope_id: None,
       col_li: 0..0,
       key_slot: Some(0),
       sys_col_li: Vec::new(),
@@ -734,7 +726,6 @@ fn index_merge_renders_in_text_and_json_explain() {
     .push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: TableId::new(2),
       schema_sig: 1,
-      scope_id: None,
       col_li: 0..0,
       key_slot: Some(0),
       sys_col_li: Vec::new(),

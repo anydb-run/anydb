@@ -1,6 +1,6 @@
 //! Protocol-neutral row-security policy selection.
 
-use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   PolicyMeta, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, TableSnapshot,
   evaluate_policy, policy_applies, rls::Cmd, select_policy, select_using_policy,
@@ -35,7 +35,6 @@ fn table(name: &str, policy_li: Vec<PolicyMeta>) -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
     name,
-    scope_id: ScopeId::new(1),
     phys_table_id: 1,
     col_li: &[("id", SqlType::Int8)],
   });

@@ -18,7 +18,6 @@ fn spec(index_id: u64) -> KvHnsw {
   KvHnsw {
     phys_table_id: 1024,
     index_id: IndexId::new(index_id),
-    scope_id: None,
   }
 }
 

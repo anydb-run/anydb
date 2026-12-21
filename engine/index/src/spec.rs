@@ -8,7 +8,7 @@
 //! to non-unique and appends the handle, while `NULLS NOT DISTINCT` keeps the
 //! strict key and enforces uniqueness across `NULL` groups.
 
-use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, ScopeId, SqlType};
+use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, SqlType};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{CLUSTERED_NON_UNIQUE_INDEX_VALUE, NON_UNIQUE_INDEX_VALUE};
 
@@ -70,12 +70,11 @@ impl IndexSpec {
   pub fn new(
     org_id: OrgId,
     phys_table_id: i64,
-    scope_id: Option<ScopeId>,
     index_id: IndexId,
     key_col_li: Vec<ColId>,
   ) -> Self {
     Self {
-      layout: IndexLayoutState::new(org_id, phys_table_id, scope_id, index_id),
+      layout: IndexLayoutState::new(org_id, phys_table_id, index_id),
       handle_kind: HandleKind::IntHandle,
       key_col_li,
       key_attr_li: Vec::new(),
@@ -94,16 +93,10 @@ impl IndexSpec {
     self.layout.org_id()
   }
 
-  /// Physical table id, shared (Mode A) or dedicated (Mode B).
+  /// Physical table id.
   #[inline]
   pub const fn phys_table_id(&self) -> i64 {
     self.layout.phys_table_id()
-  }
-
-  /// Mode A isolation scope.
-  #[inline]
-  pub const fn scope_id(&self) -> Option<ScopeId> {
-    self.layout.scope_id()
   }
 
   /// Index identifier.
@@ -119,13 +112,8 @@ impl IndexSpec {
   }
 
   /// Rebuilds this specification for a new physical target without mutating `self`.
-  pub fn retarget(
-    &self,
-    phys_table_id: i64,
-    scope_id: Option<ScopeId>,
-    index_id: IndexId,
-  ) -> Result<Self> {
-    let layout = IndexLayoutState::try_new(self.org_id(), phys_table_id, scope_id, index_id)?;
+  pub fn retarget(&self, phys_table_id: i64, index_id: IndexId) -> Result<Self> {
+    let layout = IndexLayoutState::try_new(self.org_id(), phys_table_id, index_id)?;
     let mut rebuilt = self.clone();
     rebuilt.layout = layout;
     Ok(rebuilt)
@@ -133,17 +121,12 @@ impl IndexSpec {
 
   /// Rebuilds this specification against a different physical table id.
   pub fn with_phys_table_id(&self, phys_table_id: i64) -> Result<Self> {
-    self.retarget(phys_table_id, self.scope_id(), self.index_id())
-  }
-
-  /// Rebuilds this specification against a different Mode A scope id.
-  pub fn with_scope(&self, scope_id: Option<ScopeId>) -> Result<Self> {
-    self.retarget(self.phys_table_id(), scope_id, self.index_id())
+    self.retarget(phys_table_id, self.index_id())
   }
 
   /// Rebuilds this specification against a different index id.
   pub fn with_index_id(&self, index_id: IndexId) -> Result<Self> {
-    self.retarget(self.phys_table_id(), self.scope_id(), index_id)
+    self.retarget(self.phys_table_id(), index_id)
   }
 
   /// Shared immutable key prefix built once with the layout.
@@ -165,7 +148,6 @@ impl IndexSpec {
   pub fn from_meta(
     org_id: OrgId,
     phys_table_id: i64,
-    scope_id: Option<ScopeId>,
     meta: &IndexMeta,
     pred: Option<ExprPlan>,
     expr: Option<ExprPlan>,
@@ -179,7 +161,7 @@ impl IndexSpec {
     if meta.expr_raw.is_none() && meta.key_col_li.is_empty() {
       return Err(Error::InvalidSpec("index has no key columns"));
     }
-    let layout = IndexLayoutState::try_new(org_id, phys_table_id, scope_id, meta.index_id)?;
+    let layout = IndexLayoutState::try_new(org_id, phys_table_id, meta.index_id)?;
     let spec = Self {
       layout,
       handle_kind: HandleKind::IntHandle,

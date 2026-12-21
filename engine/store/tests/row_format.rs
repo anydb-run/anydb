@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
   TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
@@ -39,7 +39,7 @@ fn encode_layout_row(
   Ok(payload)
 }
 
-fn table_meta(scope: Option<u64>) -> TableMeta {
+fn table_meta() -> TableMeta {
   TableMeta {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
@@ -48,7 +48,6 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: scope.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -79,7 +78,7 @@ fn row_a() -> Vec<(ColId, OwnedDatum)> {
 
 #[test]
 fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut big = ColumnMeta::new(ColId::new(300), "big", SqlType::Int4);
   big.missing_val = Some(OwnedDatum::Int4(7));
   meta.column_li.push(big);
@@ -158,7 +157,7 @@ fn row_v2_payloads_are_tagless_and_crc32_covers_entire_frame() -> TestResult {
 
 #[test]
 fn partial_projection_authenticates_frame_without_decoding_other_columns() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
     ColumnMeta::new(ColId::new(2), "bad", SqlType::Text),
@@ -195,7 +194,7 @@ fn partial_projection_authenticates_frame_without_decoding_other_columns() -> Te
 
 #[test]
 fn row_v2_decode_reads_the_tagless_layout() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta
     .column_li
     .push(ColumnMeta::new(ColId::new(3), "emb", SqlType::Vector));
@@ -217,7 +216,7 @@ fn row_v2_decode_reads_the_tagless_layout() -> TestResult {
 
 #[test]
 fn float_v2_payload_requires_eight_byte_width() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "score", SqlType::Float8)];
   let aad = test_aad();
   let mut raw = vec![0_u8; 9];
@@ -254,7 +253,7 @@ fn row_v2_round_trip_extension_types_and_arrays() {
     }
     col_li.push(col);
   }
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.name = "ext_all".into();
   meta.column_li = col_li;
 
@@ -299,7 +298,7 @@ fn row_v2_native_temporal_and_decimal_roundtrip() -> TestResult {
   use anydb_base::SqlDecimal;
   use jiff::Timestamp as JiffTimestamp;
 
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
     ColumnMeta::new(ColId::new(2), "d", SqlType::Date),
@@ -329,7 +328,7 @@ fn row_v2_native_temporal_and_decimal_roundtrip() -> TestResult {
 fn row_v2_extension_types_and_concrete_arrays_roundtrip() -> TestResult {
   use anydb_base::SqlArray;
 
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "year", SqlType::Year),
     ColumnMeta::new(ColId::new(2), "set64", SqlType::Set64),
@@ -362,7 +361,7 @@ fn row_v2_extension_types_and_concrete_arrays_roundtrip() -> TestResult {
 
 #[test]
 fn corrupt_integer_width_is_rejected_instead_of_truncated() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "x", SqlType::Int1)];
   let aad = test_aad();
   let raw = encode_row(&[(ColId::new(1), OwnedDatum::Int2(300))], aad)?;
@@ -380,10 +379,9 @@ fn decode_epoch_rejects_corrupt_width() -> TestResult {
 
 #[test]
 fn catalog_meta_key_roundtrips_through_encoded_descriptor() -> TestResult {
-  let meta = table_meta(Some(5));
+  let meta = table_meta();
   let raw = meta.encode(7)?;
   let decoded = TableMeta::decode(&raw)?;
-  assert_eq!(decoded.scope_id, meta.scope_id);
   assert_eq!(decoded.table_version, meta.table_version);
   assert!(obj_key(1, 2, 3, 4).starts_with(b"t"));
   Ok(())
@@ -393,7 +391,7 @@ fn catalog_meta_key_roundtrips_through_encoded_descriptor() -> TestResult {
 fn numeric_non_finite_and_wide_values_round_trip() -> TestResult {
   use anydb_base::SqlDecimal;
 
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "n", SqlType::Numeric)];
   let nan: SqlDecimal = "NaN".parse()?;
   let inf: SqlDecimal = "Infinity".parse()?;
@@ -414,7 +412,7 @@ fn numeric_non_finite_and_wide_values_round_trip() -> TestResult {
 fn numeric_typmod_restores_declared_scale() -> TestResult {
   use anydb_base::SqlDecimal;
 
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let mut column = ColumnMeta::new(ColId::new(1), "qty", SqlType::Numeric);
   column.typmod = ((15 << 16) | 2) + 4;
   column.missing_val = Some(OwnedDatum::Numeric("5".parse()?));
@@ -460,7 +458,7 @@ fn numeric_typmod_restores_declared_scale() -> TestResult {
 
 #[test]
 fn date_wire_domain_enforced_on_main_row() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)];
   let aad = test_aad();
   for day in [i32::MIN, i32::MIN + 1, 0, i32::MAX - 1, i32::MAX] {
@@ -490,7 +488,7 @@ fn date_wire_domain_enforced_on_main_row() -> TestResult {
 
 #[test]
 fn bool_domain_enforced_on_main_row() -> TestResult {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "b", SqlType::Bool)];
   let aad = test_aad();
   for flag in [false, true] {

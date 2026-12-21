@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, SqlType, TableId};
 use anydb_catalog::{ConstraintKind, ConstraintMeta};
 use anydb_plan::{
   TableSnapshot,
@@ -22,7 +22,6 @@ fn table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
     name: "event",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1,
     col_li: &[
       ("org", SqlType::Int8),

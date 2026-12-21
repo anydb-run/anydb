@@ -217,7 +217,7 @@ fn add_column_waits_every_phase() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 70, 71_680, None);
+    let meta = table_meta(1, 70, 71_680);
     let counter = BarrierCounter::new(backend(&cluster)?);
     let executor = DdlExecutor::new(counter.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -248,7 +248,7 @@ fn volatile_default_add_column_waits_every_phase() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 71, 72_704, None);
+    let meta = table_meta(1, 71, 72_704);
     let counter = BarrierCounter::new(backend(&cluster)?);
     let executor = DdlExecutor::new(counter.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -287,7 +287,7 @@ fn drop_column_waits_every_phase() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 72, 73_728, None);
+    let meta = table_meta(1, 72, 73_728);
     let counter = BarrierCounter::new(backend(&cluster)?);
     let executor = DdlExecutor::new(counter.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;

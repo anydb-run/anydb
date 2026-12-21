@@ -4,7 +4,7 @@
 use std::{error, num::NonZeroU32};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
@@ -61,7 +61,6 @@ fn build_meta(table_id: u64, col_li: &[(&str, SqlType)], idx_li: Vec<IndexMeta>)
     name: LocalHipStr::from("tbl"),
     pg_oid: FIRST_USER_OID + table_id as u32,
     phys_table_id: table_id as i64,
-    scope_id: Some(ScopeId::new(1)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -93,7 +92,6 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: u32) -> Result<PlanId, B
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(1)),
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

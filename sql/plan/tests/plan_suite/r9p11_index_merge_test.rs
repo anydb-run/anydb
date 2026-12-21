@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, OrgId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, KeyBound, OrgId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprNode};
@@ -22,7 +22,6 @@ fn orders_table() -> TableSnapshot {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(10),
     name: "orders",
-    scope_id: ScopeId::new(1),
     phys_table_id: 1034,
     col_li: &[
       ("id", SqlType::Int8),
@@ -130,7 +129,6 @@ fn build_range_or_plan(
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: table.meta.table_id,
     schema_sig: 1,
-    scope_id: table.meta.scope_id,
     col_li: c_start..c_end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

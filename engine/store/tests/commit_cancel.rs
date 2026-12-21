@@ -271,7 +271,7 @@ fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestR
     let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
     txn.put(b"k-ssi", b"v-ssi")?;
-    txn.note_table_write(1024, None, b"k-ssi");
+    txn.note_table_write(1024, b"k-ssi");
     txn.notify(b"n-ssi".to_vec())?;
 
     pend.set(true);
@@ -311,7 +311,7 @@ fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
     let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
     txn.put(b"ddl-k", b"ddl-v")?;
-    txn.note_table_write(1024, None, b"ddl-k");
+    txn.note_table_write(1024, b"ddl-k");
     txn.notify(b"n-ddl".to_vec())?;
 
     pend.set(true);
@@ -360,7 +360,7 @@ fn cancel_during_stage_ssi_write_rollback_clears_lock_and_notice() -> TestResult
       .await?;
     assert_eq!(cluster.lock_cnt(), 1);
     txn.put(b"k-rb", b"v-rb")?;
-    txn.note_table_write(1024, None, b"k-rb");
+    txn.note_table_write(1024, b"k-rb");
     txn.notify(b"n-rb".to_vec())?;
 
     pend.set(true);
@@ -551,7 +551,7 @@ fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResul
     let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
     let _ = txn.get(b"rk").await?;
     txn.put(b"wk", b"wv")?;
-    txn.note_table_write(1024, None, b"wk");
+    txn.note_table_write(1024, b"wk");
     txn.notify(b"n-conflict".to_vec())?;
 
     pend.set(true);
@@ -630,7 +630,7 @@ fn cancel_during_flushed_prewrite_retries_and_rolls_back() -> TestResult {
     let mut txn_ssi = SqlTxn::begin(client_ssi, two_pc_serial_cfg()).await?;
     let ssi_start_ts = txn_ssi.start_ts();
     txn_ssi.put(b"fl-ssi", b"ssi-v")?;
-    txn_ssi.note_table_write(1024, None, b"fl-ssi");
+    txn_ssi.note_table_write(1024, b"fl-ssi");
     assert_eq!(txn_ssi.flush_chunk().await?, 1);
     pend_ssi.set(true);
     let outcome_ssi = hio::select(txn_ssi.commit(), wait_flag(entered_ssi)).await;

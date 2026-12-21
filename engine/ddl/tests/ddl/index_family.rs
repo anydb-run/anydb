@@ -112,7 +112,7 @@ fn index_definition_mismatch_rejects_a_different_family() -> TestResult {
       vec![ColId::new(2)],
     );
     existing.state = IndexState::WriteReorg;
-    let mut meta = table_meta(1, 31, 31744, None);
+    let mut meta = table_meta(1, 31, 31744);
     meta.index_li.push(existing);
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -146,7 +146,7 @@ fn hnsw_build_writes_vector_rows_and_no_btree_keys() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 32, 32768, None);
+    let mut meta = table_meta(1, 32, 32768);
     meta
       .column_li
       .push(ColumnMeta::new(ColId::new(3), "embedding", SqlType::Vector));
@@ -216,7 +216,6 @@ fn hnsw_build_writes_vector_rows_and_no_btree_keys() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: report.meta.phys_table_id,
       index_id,
-      scope_id: report.meta.scope_id,
     };
     let vector_index = KvHnswIndex::new(backend(&cluster)?, spec, VectorMetric::L2, 16)?;
     let found = vector_index
@@ -244,7 +243,7 @@ fn hnsw_build_skips_null_vectors() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 34, 34816, None);
+    let mut meta = table_meta(1, 34, 34816);
     meta
       .column_li
       .push(ColumnMeta::new(ColId::new(3), "embedding", SqlType::Vector));
@@ -295,7 +294,6 @@ fn hnsw_build_skips_null_vectors() -> TestResult {
     let spec = KvHnsw {
       phys_table_id: report.meta.phys_table_id,
       index_id,
-      scope_id: report.meta.scope_id,
     };
     let vector_index = KvHnswIndex::new(backend(&cluster)?, spec, VectorMetric::L2, 16)?;
     let found = vector_index
@@ -320,7 +318,7 @@ fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 33, 33792, None);
+    let meta = table_meta(1, 33, 33792);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
@@ -370,7 +368,7 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 35, 35840, None);
+    let meta = table_meta(1, 35, 35840);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
@@ -395,7 +393,7 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
       AutoIdCfg::default(),
     )
     .map_err(|err| err.to_string())?;
-    let gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id, meta.scope_id))
+    let gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id))
       .map_err(|err| err.to_string())?;
     let mut txn = begin(&cluster).await?;
     let mut host = TxnGinHost::new(
@@ -424,7 +422,7 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
     assert_eq!(report.backfilled_n, 2);
     txn.commit().await?;
 
-    let query_gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id, meta.scope_id))
+    let query_gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id))
       .map_err(|err| err.to_string())?;
     let mut reader = begin(&cluster).await?;
     let mut gin_store = TiKvGinStore::new(&mut reader);
@@ -464,7 +462,7 @@ fn a_timed_out_build_still_rolls_back_on_a_fresh_cleanup_budget() -> TestResult 
     let cluster = MockCluster::new();
     let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 36, 36_864, None);
+    let meta = table_meta(1, 36, 36_864);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;

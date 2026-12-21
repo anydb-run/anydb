@@ -48,7 +48,6 @@ fn scan(plan: &mut PlanIr, col_len: u32) -> Result<PlanId, Box<dyn error::Error>
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 1,
-    scope_id: None,
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -204,7 +203,7 @@ fn filter_pushes_through_project_and_enables_range_prune() -> TestResult {
   assert_eq!(slots_of(&plan, pushed_pred), vec![0]);
   assert!(matches!(plan.node(scan_id), Some(PlanNode::Scan(_))));
 
-  let pruned = OptimizerPipeline::scan_range(&plan.as_ref(), Some(pushed_pred), 0, None)?;
+  let pruned = OptimizerPipeline::scan_range(&plan.as_ref(), Some(pushed_pred), 0)?;
   assert_eq!(pruned.range_li.len(), 1);
   assert_ne!(pruned.range_li[0], KeyRange::all());
   assert!(!pruned.range_li[0].is_empty());

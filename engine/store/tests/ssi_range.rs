@@ -11,18 +11,18 @@ use anydb_kv::{
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
-  IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds, ssi_scope_range,
-  ssi_write_key,
+  IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds,
+  ssi_table_range, ssi_write_key,
 };
-use anydb_tuple::{KeyDatum, encode_key, encode_scope_datum};
+use anydb_tuple::{KeyDatum, encode_key};
 use hio::MockRuntime;
 
 mod support;
 
 use support::{TestResult, begin, row_a, table_meta};
 
-fn indexed_meta(scope: Option<u64>) -> TableMeta {
-  let mut meta = table_meta(scope);
+fn indexed_meta() -> TableMeta {
+  let mut meta = table_meta();
   meta.index_li.push(IndexMeta::new(
     IndexId::new(7),
     "idx_name",
@@ -54,7 +54,7 @@ fn disjoint_row_range_scans_have_no_false_serialization_conflict() -> TestResult
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -101,7 +101,7 @@ fn intersecting_row_range_writes_trigger_40001() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -151,7 +151,7 @@ fn secondary_index_range_distinguishes_disjoint_and_intersecting_writes() -> Tes
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let meta = indexed_meta(None);
+    let meta = indexed_meta();
     let index = meta.index_li[0].clone();
     let store = TableStore::new(meta, ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
@@ -247,7 +247,7 @@ fn overlapping_write_skew_across_range_scans_triggers_40001() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -301,7 +301,7 @@ fn single_row_serializable_write_uses_one_pc_even_when_system_table_is_split() -
         .is_some()
     );
 
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -340,7 +340,7 @@ fn point_get_skips_predicate_epoch_and_detects_same_key_conflict() -> TestResult
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -385,8 +385,8 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(Some(9)), ColId::new(1))?;
-    let peer_store = TableStore::new(table_meta(Some(10)), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let peer_store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -394,20 +394,13 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
     let lo = store.row_key(&Handle::Int(10));
     let hi = store.row_key(&Handle::Int(20));
 
-    // Scope isolation: scanning scope 9 does not conflict with writes in scope 10.
     let mut reader = begin(&cluster, cfg.clone()).await?;
-    reader
-      .track_range_epoch(1024, Some(9.into()), &lo, &hi)
-      .await?;
-    assert_eq!(
-      reader.range_epoch_li(),
-      &[ssi_range_bounds(1024, Some(9.into()), &lo, &hi)]
-    );
+    reader.track_range_epoch(1024, &lo, &hi).await?;
+    assert_eq!(reader.range_epoch_li(), &[ssi_range_bounds(1024, &lo, &hi)]);
     // Overlapping sub-range merges cleanly without duplicating intervals.
     reader
       .track_range_epoch(
         1024,
-        Some(9.into()),
         &store.row_key(&Handle::Int(15)),
         &store.row_key(&Handle::Int(25)),
       )
@@ -415,20 +408,26 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
     assert_eq!(reader.range_epoch_li().len(), 1);
     assert_eq!(
       reader.range_epoch_li()[0],
-      ssi_range_bounds(1024, Some(9.into()), &lo, &store.row_key(&Handle::Int(25)))
+      ssi_range_bounds(1024, &lo, &store.row_key(&Handle::Int(25)))
     );
 
     let mut peer_writer = begin(&cluster, cfg.clone()).await?;
     peer_store.insert(&mut peer_writer, &Handle::Int(12), &row(12, "peer"))?;
     peer_writer.commit().await?;
-    reader.commit().await?;
+    assert_eq!(
+      reader
+        .commit()
+        .await
+        .err()
+        .ok_or("expected tracked range conflict")?
+        .sqlstate(),
+      "40001"
+    );
 
-    // Explicit full-scope registration catches any write in that scope.
+    // Explicit full-table registration catches any write in that table.
     let mut full_reader = begin(&cluster, cfg.clone()).await?;
-    full_reader
-      .track_range_epoch(1024, Some(9.into()), &[], &[])
-      .await?;
-    let full_range = ssi_scope_range(1024, Some(9.into())).to_kv_bounds();
+    full_reader.track_range_epoch(1024, &[], &[]).await?;
+    let full_range = ssi_table_range(1024).to_kv_bounds();
     assert_eq!(full_reader.range_epoch_li(), &[full_range]);
 
     let mut writer = begin(&cluster, cfg).await?;
@@ -440,44 +439,39 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
         .commit()
         .await
         .err()
-        .ok_or("expected full-scope conflict")?
+        .ok_or("expected full-table conflict")?
         .sqlstate(),
       "40001"
     );
 
-    // Every generated SSI write key lies inside its scope range.
-    let wkey = ssi_write_key(1024, Some(9.into()), &lo);
-    let scope_bounds = ssi_scope_range(1024, Some(9.into())).to_kv_bounds();
-    assert!(wkey >= scope_bounds.0 && wkey < scope_bounds.1);
+    // Every generated SSI write key lies inside its table range.
+    let wkey = ssi_write_key(1024, &lo);
+    let table_bounds = ssi_table_range(1024).to_kv_bounds();
+    assert!(wkey >= table_bounds.0 && wkey < table_bounds.1);
     Ok(())
   })
 }
 
 #[test]
-fn second_direct_scan_on_uint_tag_mode_b_table_still_tracks_unscoped_epoch() -> TestResult {
+fn second_direct_scan_on_disjoint_ranges_still_tracks_epoch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
 
-    let mut first_begin = row_prefix(1024, None);
-    first_begin.extend_from_slice(&encode_scope_datum(77));
+    let mut first_begin = row_prefix(1024);
+    first_begin.push(0x04);
     let first_end = strinc(&first_begin).ok_or("missing first upper bound")?;
 
-    let mut second_begin = row_prefix(1024, None);
-    second_begin.extend_from_slice(&encode_scope_datum(88));
+    let mut second_begin = row_prefix(1024);
+    second_begin.push(0x05);
     let second_end = strinc(&second_begin).ok_or("missing second upper bound")?;
 
-    // First scan uses an explicit Mode B table scope over a `0x04`-prefixed
-    // handle range; second scan uses another disjoint `0x04`-prefixed range
-    // inside the same transaction. Direct unscoped `scan` is rejected before
-    // any storage read.
     let mode_b = ScanScope::Table {
       phys_table_id: 1024,
-      scope_id: None,
     };
     let mut reader = begin(&cluster, cfg.clone()).await?;
     assert!(reader.scan(&first_begin, &first_end, 16).await.is_err());
@@ -497,12 +491,10 @@ fn second_direct_scan_on_uint_tag_mode_b_table_still_tracks_unscoped_epoch() -> 
         .is_empty()
     );
 
-    // Concurrent Mode B insert into the SECOND scanned interval registers an
-    // unscoped `_s` write key; `reader` must still detect it and abort `40001`.
     let mut writer = begin(&cluster, cfg).await?;
     store.insert(
       &mut writer,
-      &Handle::Common(encode_scope_datum(88).to_vec()),
+      &Handle::Common(vec![0x05, b'k']),
       &row_a(),
     )?;
     writer.commit().await?;
@@ -511,7 +503,7 @@ fn second_direct_scan_on_uint_tag_mode_b_table_still_tracks_unscoped_epoch() -> 
       .commit()
       .await
       .err()
-      .ok_or("expected second-scan unscoped phantom conflict")?;
+      .ok_or("expected second-scan phantom conflict")?;
     assert_eq!(err.sqlstate(), "40001");
     Ok(())
   })
@@ -523,7 +515,7 @@ fn pending_async_commit_lock_in_range_with_low_min_commit_ts_triggers_40001() ->
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let store = TableStore::new(table_meta(None), ColId::new(1))?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -544,7 +536,7 @@ fn pending_async_commit_lock_in_range_with_low_min_commit_ts_triggers_40001() ->
 
     // Leave a pending async-commit lock inside the scanned `_s` predicate
     // interval whose `min_commit_ts <= reader.start_ts()`.
-    let ssi_key = ssi_write_key(1024, None, &store.row_key(&Handle::Int(5)));
+    let ssi_key = ssi_write_key(1024, &store.row_key(&Handle::Int(5)));
     let writer_client = MockTiKvClient::new(cluster.clone(), codec);
     let _resp = writer_client
       .prewrite(PrewriteReq {

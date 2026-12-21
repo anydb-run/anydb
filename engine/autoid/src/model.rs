@@ -224,8 +224,6 @@ pub enum AutoIdKind {
   Schema,
   /// Logical table id.
   Table,
-  /// Mode A isolation scope.
-  Scope,
   /// Logical view id.
   View,
   /// Sequence object id.
@@ -266,7 +264,6 @@ impl AutoIdKind {
       Self::Database => 7,
       Self::Schema => 8,
       Self::Table => 9,
-      Self::Scope => 10,
       Self::View => 11,
       Self::Sequence => 12,
       Self::RowId => 13,
@@ -302,7 +299,6 @@ impl AutoIdKind {
       | Self::Database
       | Self::Schema
       | Self::Table
-      | Self::Scope
       | Self::View
       | Self::Sequence
       | Self::RowId

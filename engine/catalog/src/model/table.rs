@@ -3,7 +3,7 @@
 use core::{mem::size_of, num::NonZeroU32, slice};
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
   TableId, TierPolicy,
 };
 use hipstr::LocalHipStr;
@@ -516,10 +516,8 @@ pub struct TableMeta {
   pub name: LocalHipStr<'static>,
   /// PostgreSQL OID.
   pub pg_oid: u32,
-  /// Mode B dedicated physical table, or the Mode A shared template id.
+  /// Dedicated physical table id.
   pub phys_table_id: i64,
-  /// Mode A isolation scope; `None` for Mode B.
-  pub scope_id: Option<ScopeId>,
   /// Temporary table.
   pub temporary: bool,
   /// Unlogged table.
@@ -590,12 +588,6 @@ impl TableMeta {
       }
     }
     Ok(Some(constraint.col_li.as_slice()))
-  }
-
-  /// Whether this table uses a Mode A shared physical template.
-  #[inline]
-  pub fn is_shared(&self) -> bool {
-    self.scope_id.is_some()
   }
 
   /// Validated physical row-handle layout derived from the persisted primary key.

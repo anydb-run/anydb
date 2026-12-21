@@ -20,7 +20,7 @@ fn shared_flashback_restores_the_stale_snapshot_without_freezing() -> TestResult
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 10, 1024, Some(1));
+    let meta = table_meta(1, 10, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
@@ -73,7 +73,7 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let mut meta = table_meta(1, 10, 2048, Some(7));
+    let mut meta = table_meta(1, 10, 2048);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
       "idx",
@@ -111,14 +111,7 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
       .scan_index(&mut txn, index, (None, None), 100, false)
       .await?;
     assert_eq!(entry_li.len(), 1);
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      meta.scope_id,
-      index,
-      None,
-      None,
-    )?;
+    let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, None, None)?;
     let decoded = spec.decode(&IndexEntry {
       key: entry_li[0].0.clone(),
       value: entry_li[0].1.clone(),
@@ -143,7 +136,7 @@ fn shared_flashback_uses_a_unique_barrier_and_removes_it() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 11, 2304, Some(2));
+    let meta = table_meta(1, 11, 2304);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
@@ -185,7 +178,7 @@ fn shared_flashback_rejects_a_table_altered_after_the_target() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
-    let meta = table_meta(1, 12, 2560, Some(3));
+    let meta = table_meta(1, 12, 2560);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;

@@ -7,9 +7,8 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, CatalogInvalidation,
-  LeaseOwnerKind,
-  DatabaseMeta, Error, LockMode, LockReq, LockWake, NodeLease, SchemaFence, SchemaValidator,
-  advisory_owner_raw, node_lease_key, schema_ver_key, view_key,
+  DatabaseMeta, Error, LeaseOwnerKind, LockMode, LockReq, LockWake, NodeLease, SchemaFence,
+  SchemaValidator, advisory_owner_raw, node_lease_key, schema_ver_key, view_key,
 };
 use anydb_kv::KvClient;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};

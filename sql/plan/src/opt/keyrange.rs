@@ -1,20 +1,11 @@
-//! SARGable predicate extraction and Mode A key-range clamping.
-//!
-//! TiKV stores a Mode A row under `0x04 || u64_be(scope_id) || row`. The
-//! optimizer must therefore intersect every pruned range with that scope
-//! prefix, and register the virtual `SCOPE_COL_ID`. For `TableScan`,
-//! `SCOPE_COL_ID` leads the common handle; for `IndexScan`, wire builders place
-//! `SCOPE_COL_ID` at key column index 0 and omit it from `primary_column_ids`.
+//! SARGable predicate extraction and key-range normalization.
 
 use core::{cmp::Ordering, mem};
 use std::{borrow::Cow, str};
 
-use anydb_base::{ColId, KeyBound, KeyRange, ScopeId, SqlType, strinc};
+use anydb_base::{KeyBound, KeyRange, SqlType, strinc};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue};
-use anydb_tuple::{
-  INT_TAG, UINT_TAG, decode_i64, encode_i64, encode_key, encode_scope_datum, scope_prefix_range,
-};
-pub use anydb_tuple::{SCOPE_UPPER_TAG, UINT_TAG as SCOPE_KEY_PREFIX};
+use anydb_tuple::{INT_TAG, UINT_TAG, decode_i64, encode_i64, encode_key};
 
 mod extract;
 mod value;
@@ -30,32 +21,10 @@ use crate::{
   ir::{BoundValue, PlanRef, Slot},
 };
 
-/// Virtual column carrying the Mode A scope in a decoded common handle.
-pub const SCOPE_COL_ID: ColId = ColId(0);
-
 /// An `IN` list at or above this many `OR` leaves becomes a runtime Bloom hint.
 pub(crate) const OR_CHAIN_LIMIT: usize = 128;
 /// Width of one tagged fixed-width key column: one tag byte plus `u64`.
 const FIXED_KEY_LEN: usize = 1 + mem::size_of::<u64>();
-
-/// Encoded prefix shared by every row of one Mode A scope.
-pub fn scope_prefix(scope_id: ScopeId) -> Vec<u8> {
-  encode_scope_datum(scope_id.get()).to_vec()
-}
-
-/// Half-open key range holding every row of one Mode A scope.
-pub fn scope_range(scope_id: ScopeId) -> KeyRange {
-  scope_prefix_range(scope_id.get())
-}
-
-/// Intersects one range with the Mode A scope, dropping empty results.
-pub fn clamp_range(range: &KeyRange, scope_id: ScopeId) -> Option<KeyRange> {
-  let scope = scope_range(scope_id);
-  let begin = max_lower(range.begin.clone(), scope.begin);
-  let end = min_upper(range.end.clone(), scope.end);
-  let clamped = KeyRange { begin, end };
-  (!clamped.is_empty()).then_some(clamped)
-}
 
 /// Orders two lower bounds and returns the tighter endpoint.
 pub fn max_lower(left: KeyBound, right: KeyBound) -> KeyBound {
@@ -152,40 +121,12 @@ pub fn literal_text<'a>(plan: &'a PlanRef<'_>, mut expr: ExprId) -> Option<&'a s
   }
 }
 
-/// Registers the virtual scope column at position zero.
-///
-/// For `TableScan`, `SCOPE_COL_ID` leads the common row handle; for
-/// `IndexScan`, the DAG wire builder promotes `SCOPE_COL_ID` to key column
-/// index 0 and strips it from `primary_column_ids`.
-pub fn register_scope_col(primary_col_id_li: &mut Vec<ColId>, scope_id: Option<ScopeId>) -> usize {
-  match scope_id {
-    Some(_) => {
-      if primary_col_id_li.first() != Some(&SCOPE_COL_ID) {
-        primary_col_id_li.insert(0, SCOPE_COL_ID);
-      }
-      1
-    }
-    None => 0,
-  }
-}
-
-/// Number of handle columns after the virtual scope column is registered.
-pub fn index_scope_col_len(base_len: u32, scope_id: Option<ScopeId>) -> u32 {
-  if scope_id.is_some() {
-    base_len.saturating_add(1)
-  } else {
-    base_len
-  }
-}
-
-/// One pruned scan: sorted, non-overlapping ranges inside the scope.
+/// One pruned scan: sorted, non-overlapping key ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PruneResult {
   /// Extracted ranges. Empty with `full == true` means the predicate is
   /// unsatisfiable; empty with `full == false` means the scan is unprunable.
   pub range_li: Vec<KeyRange>,
-  /// Mode A scope that was applied.
-  pub scope_id: Option<ScopeId>,
   /// Whether every predicate was SARGable.
   pub full: bool,
 }
@@ -193,15 +134,9 @@ pub struct PruneResult {
 /// Extracts SARGable ranges from one scan filter.
 ///
 /// `key_slot` is the slot of the primary-key column inside the scan row. The
-/// returned ranges are sorted, non-overlapping and clamped to the Mode A
-/// scope when the table is shared.
-pub fn prune_scan(
-  plan: &PlanRef<'_>,
-  filter: Option<ExprId>,
-  key_slot: u32,
-  scope_id: Option<ScopeId>,
-) -> Result<PruneResult> {
-  prune_scan_with_params(plan, filter, key_slot, scope_id, &[])
+/// returned ranges are sorted and non-overlapping.
+pub fn prune_scan(plan: &PlanRef<'_>, filter: Option<ExprId>, key_slot: u32) -> Result<PruneResult> {
+  prune_scan_with_params(plan, filter, key_slot, &[])
 }
 
 /// Extracts SARGable ranges while resolving runtime parameter slots.
@@ -214,31 +149,23 @@ pub fn prune_scan_with_params(
   plan: &PlanRef<'_>,
   filter: Option<ExprId>,
   key_slot: u32,
-  scope_id: Option<ScopeId>,
   param_value_li: &[Option<ParamValue<'_>>],
 ) -> Result<PruneResult> {
-  let scope_range = || match scope_id {
-    Some(scope) => scope_range(scope),
-    None => KeyRange::all(),
-  };
   let Some(filter) = filter else {
     return Ok(PruneResult {
-      range_li: vec![scope_range()],
-      scope_id,
+      range_li: vec![KeyRange::all()],
       full: false,
     });
   };
-  let key = PruneKey { key_slot, scope_id };
+  let key = PruneKey { key_slot };
   let Some(out) = range_expr(plan, filter, key, param_value_li)? else {
     return Ok(PruneResult {
-      range_li: vec![scope_range()],
-      scope_id,
+      range_li: vec![KeyRange::all()],
       full: false,
     });
   };
   Ok(PruneResult {
     range_li: normalize(out.range_li),
-    scope_id,
     full: out.full,
   })
 }

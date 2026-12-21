@@ -21,7 +21,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
     const LEXEME_PER_DOC: usize = 2;
     let cluster = MockCluster::new();
     let gin =
-      ShardedGin::new(GinConfig::new(6001, IndexId::new(101), None))?;
+      ShardedGin::new(GinConfig::new(6001, IndexId::new(101)))?;
     let alloc = allocator(&cluster)?;
 
     let mut left = begin(&cluster).await?;
@@ -103,7 +103,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
 fn compaction_skips_the_active_generation() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(6002, IndexId::new(102), None))?;
+    let gin = ShardedGin::new(GinConfig::new(6002, IndexId::new(102)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     gin

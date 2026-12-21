@@ -2,7 +2,7 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::{IndexId, KeyRange, OrgId, OwnedDatum, ScopeId, SqlDecimal};
+use anydb_base::{IndexId, KeyRange, OrgId, OwnedDatum, SqlDecimal};
 
 use crate::{
   error::{Error, Result},
@@ -15,8 +15,6 @@ use crate::{
 pub(crate) enum LayoutError {
   /// Physical table id is below the user table namespace.
   PhysTableId,
-  /// Mode A scope id is zero.
-  ZeroScopeId,
   /// Index id overflows the signed 64-bit storage width.
   IdOverflow,
 }
@@ -27,17 +25,15 @@ impl LayoutError {
   pub(crate) const fn into_error(self) -> Error {
     match self {
       Self::PhysTableId => Error::InvalidSpec("physical table id must be >= 1024"),
-      Self::ZeroScopeId => Error::InvalidSpec("Mode A scope id must be non-zero"),
       Self::IdOverflow => Error::IdOverflow,
     }
   }
 
   /// Classifies a layout validation failure produced by `index_prefix_into`.
   #[inline]
-  fn from_err(err: Error, scope_id: Option<ScopeId>) -> Self {
+  fn from_err(err: Error) -> Self {
     match err {
       Error::IdOverflow => Self::IdOverflow,
-      _ if scope_id == Some(ScopeId(0)) => Self::ZeroScopeId,
       _ => Self::PhysTableId,
     }
   }
@@ -48,7 +44,6 @@ impl LayoutError {
 pub(crate) struct IndexLayout {
   org_id: OrgId,
   phys_table_id: i64,
-  scope_id: Option<ScopeId>,
   index_id: IndexId,
   prefix: Vec<u8>,
   range: KeyRange,
@@ -60,18 +55,15 @@ impl IndexLayout {
   pub(crate) fn build(
     org_id: OrgId,
     phys_table_id: i64,
-    scope_id: Option<ScopeId>,
     index_id: IndexId,
   ) -> CoreResult<Self, LayoutError> {
     let mut buf = IndexKeyBuf::new();
-    index_prefix_into(phys_table_id, index_id, scope_id, &mut buf)
-      .map_err(|err| LayoutError::from_err(err, scope_id))?;
+    index_prefix_into(phys_table_id, index_id, &mut buf).map_err(LayoutError::from_err)?;
     let prefix = buf.into_vec();
     let range = KeyRange::prefix_range(&prefix);
     Ok(Self {
       org_id,
       phys_table_id,
-      scope_id,
       index_id,
       prefix,
       range,
@@ -93,7 +85,7 @@ impl IndexLayout {
 ///
 /// The identity fields live strictly inside this type and are never exposed
 /// mutably, so the encoded prefix and range can never drift away from the
-/// physical table, scope or index id.
+/// physical table and index id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IndexLayoutState {
   /// Identity passed layout validation; `prefix` and `range` match it exactly.
@@ -103,7 +95,6 @@ pub(crate) enum IndexLayoutState {
   Invalid {
     org_id: OrgId,
     phys_table_id: i64,
-    scope_id: Option<ScopeId>,
     index_id: IndexId,
     err: LayoutError,
   },
@@ -111,18 +102,12 @@ pub(crate) enum IndexLayoutState {
 
 impl IndexLayoutState {
   /// Builds a layout state, recording any validation failure without panicking.
-  pub(crate) fn new(
-    org_id: OrgId,
-    phys_table_id: i64,
-    scope_id: Option<ScopeId>,
-    index_id: IndexId,
-  ) -> Self {
-    match IndexLayout::build(org_id, phys_table_id, scope_id, index_id) {
+  pub(crate) fn new(org_id: OrgId, phys_table_id: i64, index_id: IndexId) -> Self {
+    match IndexLayout::build(org_id, phys_table_id, index_id) {
       Ok(layout) => Self::Valid(layout),
       Err(err) => Self::Invalid {
         org_id,
         phys_table_id,
-        scope_id,
         index_id,
         err,
       },
@@ -130,13 +115,8 @@ impl IndexLayoutState {
   }
 
   /// Builds a validated layout state or fails immediately.
-  pub(crate) fn try_new(
-    org_id: OrgId,
-    phys_table_id: i64,
-    scope_id: Option<ScopeId>,
-    index_id: IndexId,
-  ) -> Result<Self> {
-    IndexLayout::build(org_id, phys_table_id, scope_id, index_id)
+  pub(crate) fn try_new(org_id: OrgId, phys_table_id: i64, index_id: IndexId) -> Result<Self> {
+    IndexLayout::build(org_id, phys_table_id, index_id)
       .map(Self::Valid)
       .map_err(LayoutError::into_error)
   }
@@ -163,14 +143,6 @@ impl IndexLayoutState {
     match self {
       Self::Valid(layout) => layout.phys_table_id,
       Self::Invalid { phys_table_id, .. } => *phys_table_id,
-    }
-  }
-
-  #[inline]
-  pub(crate) const fn scope_id(&self) -> Option<ScopeId> {
-    match self {
-      Self::Valid(layout) => layout.scope_id,
-      Self::Invalid { scope_id, .. } => *scope_id,
     }
   }
 

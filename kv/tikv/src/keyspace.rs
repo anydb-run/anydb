@@ -398,7 +398,9 @@ fn expected_phys_extent_end(start: i64) -> Option<i64> {
   let mut boundary = MIN_PHYSICAL_TABLE_ID;
   for size in SIZE_LI {
     if start == boundary {
-      return start.checked_add(size).filter(|end| *end <= PHYS_EXTENT_BAND_END);
+      return start
+        .checked_add(size)
+        .filter(|end| *end <= PHYS_EXTENT_BAND_END);
     }
     boundary = boundary.checked_add(size)?;
   }
@@ -555,19 +557,6 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
   scope: &RootScope,
   auto_create: bool,
 ) -> KvResult<KeyspaceCodec> {
-  if let RootScope::Id(id) = scope {
-    // An explicit identifier skips the name lookup, but a metadata record
-    // that is reachable under the conventional name must still be enabled;
-    // silently accepting a disabled or foreign keyspace would route an org
-    // into storage that the control plane already fenced off.
-    let name = format!("ks_{}", id.get());
-    if let Some(meta) = source.load_keyspace(&name).await?
-      && meta.id == Some(id.get())
-    {
-      return enabled_codec(&meta);
-    }
-    return Ok(KeyspaceCodec::new(*id, &name));
-  }
   let name = scope
     .keyspace_name()
     .ok_or(KvError::InvalidKeyspace("missing keyspace name"))?;

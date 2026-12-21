@@ -1,6 +1,6 @@
 //! Unified raw usage batch with independent water, rotation and hard caps.
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use ihash::{HashMap, HashSet};
 
 use super::LocalUsageBatch;
@@ -13,7 +13,7 @@ pub const BILLING_ROTATE_CAP: usize = 1_048_576;
 pub const BILLING_HARD_CAP: usize = 2_097_152;
 
 /// Bucket identity inside a [`UnifiedUsageBatch`].
-pub type UsageBucketKey = (OrgId, DatabaseId, u64);
+pub type UsageBucketKey = (OrgId, DatabaseId, UserId, u64);
 
 /// Unified cumulative raw usage batch with one boot epoch.
 pub struct UnifiedUsageBatch {
@@ -34,21 +34,13 @@ impl UnifiedUsageBatch {
   /// Creates an empty batch with production capacity ceilings.
   #[must_use]
   pub fn new() -> Self {
-    Self::with_limits(
-      BILLING_HIGH_WATER_CAP,
-      BILLING_ROTATE_CAP,
-      BILLING_HARD_CAP,
-    )
+    Self::with_limits(BILLING_HIGH_WATER_CAP, BILLING_ROTATE_CAP, BILLING_HARD_CAP)
   }
 
   /// Creates an empty batch with explicit high-water and rotation caps.
   #[must_use]
   pub fn with_caps(high_water_cap: usize, rotate_cap: usize) -> Self {
-    Self::with_limits(
-      high_water_cap,
-      rotate_cap,
-      high_water_cap.max(rotate_cap),
-    )
+    Self::with_limits(high_water_cap, rotate_cap, high_water_cap.max(rotate_cap))
   }
 
   /// Creates an empty batch with explicit water, rotation and hard caps.
@@ -184,7 +176,7 @@ impl UnifiedUsageBatch {
     let evict_li: Vec<UsageBucketKey> = self
       .pending
       .keys()
-      .filter(|key| key.2 < cutoff_hour && !self.dirty.contains(key))
+      .filter(|key| key.3 < cutoff_hour && !self.dirty.contains(key))
       .copied()
       .collect();
     let evicted = evict_li.len();

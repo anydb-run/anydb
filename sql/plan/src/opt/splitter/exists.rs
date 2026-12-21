@@ -407,7 +407,6 @@ impl ExistsPartialAggSpec {
     exec_li.push(TiKvExec::TableScan {
       desc: false,
       primary_col_id_li: primary_col_id_li.clone(),
-      scope_id: scan.scope_id,
     });
     if !pred_li.is_empty() {
       exec_li.push(TiKvExec::Selection { pred_li });
@@ -424,7 +423,6 @@ impl ExistsPartialAggSpec {
       read,
       range_li: Vec::new(),
       paging_size: 0,
-      scope_id: scan.scope_id,
       has_join: false,
       runtime_filter: None,
       output_offset_li: (0..out_len).collect(),

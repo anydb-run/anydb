@@ -21,9 +21,6 @@ fn typed_handle(ty_li: &[SqlType], val_li: &[OwnedDatum]) -> Option<Handle> {
 
 /// Returns whether TiKV `IndexScanExecutor` can decode all key columns of `index`.
 fn index_supports_copr(table: &TableMeta, index: &IndexMeta) -> bool {
-  if table.scope_id.is_some() {
-    return false;
-  }
   let mut key_type_li = Vec::with_capacity(index.key_col_li.len());
   for &cid in &index.key_col_li {
     let Some(col) = table.column(cid) else {
@@ -188,7 +185,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
         let lim = u32::try_from(page_size).unwrap_or(u32::MAX);
         ctx
           .race(txn.scan_scoped(
-            (meta.phys_table_id, meta.scope_id),
+            meta.phys_table_id,
             (&index.start, &index.stop),
             lim,
             index.reverse,

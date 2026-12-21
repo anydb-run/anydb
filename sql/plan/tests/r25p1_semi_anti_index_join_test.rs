@@ -3,7 +3,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, ScopeId, SqlType, TableId, TierPolicy};
+use anydb_base::{ColId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   StatsCatalog,
@@ -37,7 +37,6 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: u32) -> TestResult<PlanI
   Ok(plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(table_id),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(1)),
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),

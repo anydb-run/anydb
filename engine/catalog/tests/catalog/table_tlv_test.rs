@@ -1,7 +1,7 @@
 //! Canonical single-format body and optional dialect TLV round-trips.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, ForeignKeyMeta, IndexKind, IndexMeta, MariaDbTableExt,
@@ -23,7 +23,6 @@ fn table_meta() -> TableMeta {
     name: "orders".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 2048,
-    scope_id: Some(ScopeId::new(5)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

@@ -23,8 +23,7 @@ use anydb_org::{
   PlatformRoleBinding, Result as OrgResult, RoleMember, TiKvOrgStore, platform_binding_key,
   register_db_retire_handler, unregister_db_retire_hook,
 };
-use hio::MockRuntime;
-use hio::sync::Notify;
+use hio::{MockRuntime, sync::Notify};
 
 use crate::support::login::login_snapshot;
 
@@ -171,11 +170,23 @@ impl KvClient for GateClient {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self
       .inner
       .warm_suffix(lower, upper, max_region, budget)
@@ -262,7 +273,6 @@ async fn bind_only_pg<B: KvClient + Clone + 'static>(
   Ok(org)
 }
 
-
 fn role(org: OrgId, role_id: u64, name: &str, scope: RoleScope) -> OrgRole {
   let mut base = login_snapshot().role_li[0].clone();
   base.org_id = org;
@@ -296,10 +306,7 @@ async fn pg_org<B: KvClient + Clone + 'static>(
 ) -> TestResult<OrgId> {
   let org = store.ensure_bound_org(2, 42, budget).await?;
   store
-    .ensure_allocation(
-      &EngineAllocation::new(org, EngineKind::Pg, 1, 0),
-      budget,
-    )
+    .ensure_allocation(&EngineAllocation::new(org, EngineKind::Pg, 1, 0), budget)
     .await?;
   Ok(org)
 }
@@ -404,7 +411,9 @@ fn drop_role_clears_acl_binding_and_guards_last_admin() -> TestResult {
       Err(Error::LastAdmin)
     ));
     assert!(matches!(
-      store.drop_role(org, EngineKind::Pg, admin.role_id, budget).await,
+      store
+        .drop_role(org, EngineKind::Pg, admin.role_id, budget)
+        .await,
       Err(Error::LastAdmin)
     ));
 
@@ -502,8 +511,12 @@ fn concurrent_role_inheritance_edges_serialize_and_reject_cycle() -> TestResult 
         )
         .await?;
     }
-    store.grant_role_member(&member(org, 31, 32), budget).await?;
-    store.grant_role_member(&member(org, 33, 34), budget).await?;
+    store
+      .grant_role_member(&member(org, 31, 32), budget)
+      .await?;
+    store
+      .grant_role_member(&member(org, 33, 34), budget)
+      .await?;
 
     gate.armed.set(true);
     let (first, second) = hio::join(
@@ -586,14 +599,18 @@ fn suspended_and_destroying_org_reject_rbac_writes() -> TestResult {
       Err(Error::OrgSuspended)
     ));
     assert!(matches!(
-      store
-        .grant_role_member(&member(org, 41, 42), budget)
-        .await,
+      store.grant_role_member(&member(org, 41, 42), budget).await,
       Err(Error::OrgSuspended)
     ));
     assert!(matches!(
       store
-        .revoke_role_member(org, EngineKind::Pg, RoleId::new(41), RoleId::new(42), budget)
+        .revoke_role_member(
+          org,
+          EngineKind::Pg,
+          RoleId::new(41),
+          RoleId::new(42),
+          budget
+        )
         .await,
       Err(Error::OrgSuspended)
     ));
@@ -635,9 +652,7 @@ fn suspended_and_destroying_org_reject_rbac_writes() -> TestResult {
       Err(Error::OrgDestroyPending { .. })
     ));
     assert!(matches!(
-      store
-        .grant_role_member(&member(org, 41, 42), budget)
-        .await,
+      store.grant_role_member(&member(org, 41, 42), budget).await,
       Err(Error::OrgDestroyPending { .. })
     ));
     assert!(matches!(
