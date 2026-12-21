@@ -60,15 +60,26 @@ pub(super) fn join_child_survivals(
   (left_survival, right_survival)
 }
 
+pub(super) struct PlaceAggReq<'a> {
+  pub(super) target_id: PlanId,
+  pub(super) gby_cols: &'a [u32],
+  pub(super) agg_items: &'a [PendingAgg],
+  pub(super) slot_ty: &'a HashMap<u32, ExprTy>,
+  pub(super) join_survival: f64,
+}
+
 pub(super) fn try_place_partial_agg(
   plan: &mut PlanIr,
-  target_id: PlanId,
-  req_gby_cols: &[u32],
-  agg_items: &[PendingAgg],
-  slot_ty: &HashMap<u32, ExprTy>,
-  join_survival: f64,
+  req: PlaceAggReq<'_>,
   ctx: &ReorderContext<'_>,
 ) -> Option<PushedSubtree> {
+  let PlaceAggReq {
+    target_id,
+    gby_cols: req_gby_cols,
+    agg_items,
+    slot_ty,
+    join_survival,
+  } = req;
   if ctx.dml_cte_set.contains(&target_id)
     || plan.sequence_of(target_id).is_some()
     || plan.hierarchy_of(target_id).is_some()
@@ -201,9 +212,12 @@ fn partial_agg_profitable(
   let post_join_rows = (rows * survival).max(1.0);
 
   // When a selective peer join already shrinks surviving rows near or below
-  // the partial group count, aggregating before the join wastes CPU/memory
-  // and risks spilling a large hash table whose groups are mostly discarded.
-  if survival < 1.0 && post_join_rows <= groups * MIN_SURVIVAL_GAIN {
+  // a high-cardinality group count, aggregating before the join wastes
+  // CPU/memory and risks spilling a large hash table whose groups are discarded.
+  if groups > HASH_CACHE_GROUP_LIMIT
+    && survival < 1.0
+    && post_join_rows <= groups * MIN_SURVIVAL_GAIN
+  {
     return false;
   }
 

@@ -349,7 +349,12 @@ fn brute_force_best_cost(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> f64 {
             let rows = (row_li[sub] * row_li[other] * sel).max(1.0);
             let build = row_li[sub].min(row_li[other]);
             let probe = row_li[sub].max(row_li[other]);
-            let hash = build + probe;
+            let probe_factor = if build > 4_096.0 {
+              0.05_f64.mul_add((build / 4_096.0).log2(), 1.0)
+            } else {
+              1.0
+            };
+            let hash = 2.0_f64.mul_add(build, probe_factor.mul_add(probe, 0.25 * rows));
             let merge = if has_equi && ord_li[sub] && ord_li[other] { probe + rows } else { f64::INFINITY };
             let (j_cost, is_merge) = if !has_equi {
               (build * probe, false)

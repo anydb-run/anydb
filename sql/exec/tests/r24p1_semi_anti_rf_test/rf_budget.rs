@@ -248,10 +248,10 @@ fn runtime_filter_two_key_budget_downgrades_second_inset_to_range() -> TestResul
       }
     };
 
-    // 57 * 160 = 9120 B fits in 16 KiB for col0; col1 (also 57 keys) overflows
-    // the remaining budget and degrades to Range (Geint + Leint).
-    let int_rows: Vec<DataRow> = (1..=57_i64)
-      .map(|i| vec![OwnedDatum::Int8(i), OwnedDatum::Int8(i * 10)])
+    // 200 exact keys fit in the 16 KiB budget for col0; col1 (also 200 keys)
+    // overflows the remaining budget and degrades to Range (Geint + Leint).
+    let int_rows: Vec<DataRow> = (1..=200_i64)
+      .map(|i| vec![OwnedDatum::Int8(i), OwnedDatum::Int8(i * 5)])
       .collect();
     let sent = run(3001, SqlType::Int8, int_rows).await?;
     let cond = rf_find_selection(&sent[0].root).expect("selection present");
@@ -261,7 +261,7 @@ fn runtime_filter_two_key_budget_downgrades_second_inset_to_range() -> TestResul
     assert_eq!(cond[2].sig, ScalarFuncSig::Leint as i32);
 
     // Date col1 cannot degrade to Range when budget is exhausted: keep col0 InSet only.
-    let date_rows: Vec<DataRow> = (1..=57_i32)
+    let date_rows: Vec<DataRow> = (1..=200_i32)
       .map(|i| vec![OwnedDatum::Int8(i64::from(i)), OwnedDatum::Date(100 + i)])
       .collect();
     let sent = run(3002, SqlType::Date, date_rows).await?;
@@ -270,7 +270,7 @@ fn runtime_filter_two_key_budget_downgrades_second_inset_to_range() -> TestResul
     assert_eq!(cond[0].sig, ScalarFuncSig::LogicalOr as i32);
 
     // Wide span (> 1024) on col1 skips Range fallback: keep col0 InSet only.
-    let wide_rows: Vec<DataRow> = (1..=57_i64)
+    let wide_rows: Vec<DataRow> = (1..=200_i64)
       .map(|i| vec![OwnedDatum::Int8(i), OwnedDatum::Int8(i * 100)])
       .collect();
     let sent = run(3001, SqlType::Int8, wide_rows).await?;

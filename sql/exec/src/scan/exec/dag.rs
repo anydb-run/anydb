@@ -556,7 +556,7 @@ fn rf_literal_expr(value: ProbeFilterValue, sql_ty: SqlType) -> Expr {
       val: encode_i64(val).to_vec(),
       child_li: Vec::new(),
       sig: 0,
-      field_type: Some(storage_field_type(sql_ty)),
+      field_type: Some(rf_field_type(sql_ty)),
       rpn_arg_len: 0,
       has_distinct: false,
       order_by_li: Vec::new(),
@@ -567,7 +567,7 @@ fn rf_literal_expr(value: ProbeFilterValue, sql_ty: SqlType) -> Expr {
       val: val.to_be_bytes().to_vec(),
       child_li: Vec::new(),
       sig: 0,
-      field_type: Some(storage_field_type(SqlType::Uint8)),
+      field_type: Some(rf_field_type(SqlType::Uint8)),
       rpn_arg_len: 0,
       has_distinct: false,
       order_by_li: Vec::new(),
@@ -576,13 +576,34 @@ fn rf_literal_expr(value: ProbeFilterValue, sql_ty: SqlType) -> Expr {
   }
 }
 
+/// Minimal wire `FieldType` for runtime-filter expressions.
+///
+/// Only the type code and unsigned flag affect integer comparisons; omitting
+/// the unspecified length/scale and collation metadata keeps large membership
+/// sets within [`RUNTIME_FILTER_MAX_BYTE`].
+fn rf_field_type(sql_ty: SqlType) -> FieldType {
+  let full = storage_field_type(sql_ty);
+  FieldType {
+    tp: full.tp,
+    flag: full.flag,
+    ..FieldType::default()
+  }
+}
+
+/// Builds a compact runtime-filter column reference.
+fn rf_column_ref(slot: u32, sql_ty: SqlType) -> Expr {
+  let mut col = column_ref(slot, sql_ty);
+  col.field_type = Some(rf_field_type(sql_ty));
+  col
+}
+
 fn rf_scalar_expr(sig: ScalarFuncSig, child_li: Vec<Expr>) -> Expr {
   Expr {
     tp: ExprType::ScalarFunc as i32,
     val: Vec::new(),
     child_li,
     sig: sig as i32,
-    field_type: Some(storage_field_type(SqlType::Bool)),
+    field_type: Some(rf_field_type(SqlType::Bool)),
     rpn_arg_len: 0,
     has_distinct: false,
     order_by_li: Vec::new(),
@@ -682,7 +703,7 @@ fn build_probe_filter_expr_li(
       Some(vec![rf_scalar_expr(
         ScalarFuncSig::Eqint,
         vec![
-          column_ref(slot, target_ty),
+          rf_column_ref(slot, target_ty),
           rf_literal_expr(*value, target_ty),
         ],
       )])
@@ -695,7 +716,7 @@ fn build_probe_filter_expr_li(
     } => {
       let (slot, target_ty) =
         resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
-      let col = column_ref(slot, target_ty);
+      let col = rf_column_ref(slot, target_ty);
       Some(vec![
         rf_scalar_expr(
           ScalarFuncSig::Geint,
@@ -714,7 +735,7 @@ fn build_probe_filter_expr_li(
     } => {
       let (slot, target_ty) =
         resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
-      let col = column_ref(slot, target_ty);
+      let col = rf_column_ref(slot, target_ty);
       Some(vec![build_balanced_or(&col, target_ty, value_li)?])
     }
   }

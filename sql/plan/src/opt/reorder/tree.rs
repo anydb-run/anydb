@@ -1,7 +1,7 @@
 //! Plan tree structural helpers for join reordering: parent counting,
 //! width tracking, subquery traversal, and non-join operator optimization.
 
-use core::ops::Range;
+use core::{mem::swap, ops::Range};
 
 use anydb_base::TableId;
 use anydb_expr::{ExprId, ExprNode, FuncId};
@@ -19,6 +19,7 @@ use super::{
   },
 };
 use crate::{
+  catalog::StatsCatalogSpi,
   ir::{AggregateNode, JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot, WindowNode},
   opt::{
     join::{JoinKindPlan, index_lookup_join_cost},
@@ -328,9 +329,30 @@ pub(super) fn optimize_barrier_join(
     ctx.changed = true;
   }
 
+  let mut left_w = left_out.width;
+  let mut right_w = right_out.width;
+  let mut swapped = false;
+  let mut swapped_slot_map = Vec::new();
+  let preserve_index_join =
+    prefers_index_lookup_join(&plan.as_ref(), &join, left_out.width, ctx.stats);
+  if !preserve_index_join
+    && let Some(map) = super::outer_swap::maybe_swap_outer_join_build_side(
+      plan,
+      &mut join,
+      &left_out,
+      &right_out,
+      is_lateral_right,
+      ctx,
+    )
+  {
+    swapped_slot_map = map;
+    swap(&mut left_w, &mut right_w);
+    swapped = true;
+  }
+
   let phys_kind = if is_lateral_right {
     JoinKindPlan::NestedLoopJoin
-  } else if let (Some(on), Some(lw)) = (join.on, left_out.width) {
+  } else if let (Some(on), Some(lw)) = (join.on, left_w) {
     if has_equi_conjunct(&plan.as_ref(), on, lw) {
       JoinKindPlan::HashJoin
     } else {
@@ -362,7 +384,7 @@ pub(super) fn optimize_barrier_join(
     }
   }
 
-  let total_width = match (join.kind, left_out.width, right_out.width) {
+  let total_width = match (join.kind, left_w, right_w) {
     (JoinKind::Semi | JoinKind::AntiSemi, Some(lw), _) => Some(lw),
     (JoinKind::LeftOuterSemi | JoinKind::AntiLeftOuterSemi, Some(lw), _) => Some(lw + 1),
     (_, Some(lw), Some(rw)) => Some(lw + rw),
@@ -383,7 +405,13 @@ pub(super) fn optimize_barrier_join(
         Vec::new()
       }
     }
-    _ => combined_map,
+    _ => {
+      if swapped {
+        swapped_slot_map
+      } else {
+        combined_map
+      }
+    }
   };
   if let Some(slot) = plan.node_mut(id) {
     *slot = PlanNode::Join(join);
@@ -574,6 +602,32 @@ pub(super) fn collect_expr_sub_li(
 pub(super) fn node_width(plan: &PlanRef<'_>, root: PlanId) -> Option<usize> {
   let mut active = HashSet::new();
   node_width_inner(plan, root, &mut active)
+}
+
+/// Whether the original `LEFT` join orientation would select a batched
+/// primary-key lookup join, which requires the lookup target on the right.
+fn prefers_index_lookup_join(
+  plan: &PlanRef<'_>,
+  join: &JoinNode,
+  left_width: Option<usize>,
+  stats: &dyn StatsCatalogSpi,
+) -> bool {
+  if join.kind != JoinKind::Left {
+    return false;
+  }
+  let (Some(on), Some(lw)) = (join.on, left_width) else {
+    return false;
+  };
+  if !has_equi_conjunct(plan, on, lw) {
+    return false;
+  }
+  let Some(scan_table_id) = unwrap_pure_filter_scan(plan, join.right) else {
+    return false;
+  };
+  let left_rows = estimate_subtree_row_cnt(plan, join.left, stats);
+  let base_right_rows = stats.table_row_cnt(scan_table_id).max(1.0);
+  let sel = 1.0 / base_right_rows;
+  index_lookup_join_cost(left_rows, base_right_rows, sel) < left_rows + base_right_rows
 }
 
 fn node_width_inner(plan: &PlanRef<'_>, id: PlanId, active: &mut HashSet<PlanId>) -> Option<usize> {

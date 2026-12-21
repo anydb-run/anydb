@@ -12,9 +12,9 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{
   ReorderContext, SubtreeOut,
   agg_push_helper::{
-    agg_items_all_plain_col, agg_out_ty, collect_expr_cols, expr_has_or, expr_is_pure_no_volatile,
-    has_count_or_sum, is_decomposable_agg, is_plain_col, is_safe_passthrough_expr,
-    join_child_survivals, push_sided_slot, try_place_partial_agg,
+    PlaceAggReq, agg_items_all_plain_col, agg_out_ty, collect_expr_cols, expr_has_or,
+    expr_is_pure_no_volatile, has_count_or_sum, is_decomposable_agg, is_plain_col,
+    is_safe_passthrough_expr, join_child_survivals, push_sided_slot, try_place_partial_agg,
   },
   cost::estimate_subtree_row_cnt,
   remap::{ExprRemapper, range_usize, subst_expr_columns},
@@ -783,5 +783,15 @@ fn push_agg_recursive(
     return None;
   }
 
-  try_place_partial_agg(plan, target_id, req_gby_cols, agg_items, slot_ty, join_survival, ctx.reorder)
+  try_place_partial_agg(
+    plan,
+    PlaceAggReq {
+      target_id,
+      gby_cols: req_gby_cols,
+      agg_items,
+      slot_ty,
+      join_survival,
+    },
+    ctx.reorder,
+  )
 }

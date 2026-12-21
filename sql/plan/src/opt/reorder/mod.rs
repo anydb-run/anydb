@@ -18,6 +18,7 @@ mod graph;
 mod null_check;
 mod null_reject;
 pub(super) mod outer_remap;
+mod outer_swap;
 pub(crate) mod remap;
 mod task;
 mod tree;

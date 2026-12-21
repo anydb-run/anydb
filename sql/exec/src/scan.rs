@@ -88,6 +88,7 @@ include!("scan/registry.rs");
 include!("scan/exec/source.rs");
 
 include!("scan/exec/dag.rs");
+include!("scan/exec/dag_rf.rs");
 
 include!("scan/exec/copr.rs");
 

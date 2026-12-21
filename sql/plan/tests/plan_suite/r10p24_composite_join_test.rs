@@ -74,7 +74,7 @@ fn table_meta(
 fn encode_table(phys_id: i64, row_cnt: u64, col_ndv_li: &[(i64, u64)]) -> Vec<u8> {
   let mut out = Vec::new();
   out.extend_from_slice(b"PST0");
-  out.push(2);
+  out.push(3);
   out.extend_from_slice(&phys_id.to_le_bytes());
   out.extend_from_slice(&row_cnt.to_le_bytes());
   out.extend_from_slice(&(col_ndv_li.len() as u32).to_le_bytes());

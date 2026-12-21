@@ -18,7 +18,7 @@ use crate::{
 };
 
 const SYS_STATS_MAGIC: [u8; 4] = *b"PST0";
-const SYS_STATS_VERSION: u8 = 2;
+const SYS_STATS_VERSION: u8 = 3;
 
 /// Read-only statistics source used by the cost-based optimizer.
 pub trait StatsCatalogSpi {
@@ -351,7 +351,7 @@ fn decode_sys_stats_payload(data: &[u8]) -> Result<DecodedSysTable> {
   let _table_id = reader.i64()?;
   let row_cnt = reader.u64()?;
   let col_cnt = reader.u32()? as usize;
-  if col_cnt > reader.remaining() / 32 + 1 {
+  if col_cnt > reader.remaining() / 38 {
     return Err(Error::InvalidPlan("SYS_STATS column count exceeds payload"));
   }
   let mut col_li = Vec::with_capacity(col_cnt);
@@ -382,14 +382,15 @@ fn decode_sys_stats_payload(data: &[u8]) -> Result<DecodedSysTable> {
       None
     };
     if reader.u8()? == 1 {
-      let rank_cnt = reader.u32()? as usize;
-      if rank_cnt > reader.remaining() / 4 {
+      let _mask = reader.u64()?;
+      let hash_cnt = reader.u32()? as usize;
+      if hash_cnt > reader.remaining() / 8 {
         return Err(Error::InvalidPlan("SYS_STATS sketch exceeds payload"));
       }
-      let _ = reader.take(rank_cnt * 4)?;
+      let _ = reader.take(hash_cnt * 8)?;
     }
     let mcv_cnt = reader.u32()? as usize;
-    if mcv_cnt > reader.remaining() / 12 + 1 {
+    if mcv_cnt > reader.remaining() / 12 {
       return Err(Error::InvalidPlan("SYS_STATS MCV count exceeds payload"));
     }
     let mut mcv_li = Vec::with_capacity(mcv_cnt);

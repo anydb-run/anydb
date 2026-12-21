@@ -348,6 +348,47 @@ impl<B: KvClient> AggregateExec<B> {
     self
   }
 
+  /// Whether grouping outputs each group column directly without NULL
+  /// padding, so a filter on a grouping key can be pushed below the aggregate.
+  ///
+  /// An empty grouping-set list uses all grouping columns. A single set is
+  /// accepted only when it covers every grouping column; multiple sets or a
+  /// partial set may emit NULL grouping keys and are rejected.
+  pub(crate) fn probe_rf_passthrough(&self) -> bool {
+    match self.grouping_set_li.as_slice() {
+      [] => true,
+      [set] => self
+        .group_col_li
+        .iter()
+        .all(|col| set.contains(col)),
+      _ => false,
+    }
+  }
+
+  /// Maps one aggregate output column onto its input grouping column.
+  ///
+  /// Returns `None` for aggregate value columns and whenever grouping-set
+  /// semantics make the group key unavailable for pushdown.
+  #[inline]
+  pub(crate) fn probe_rf_group_input_col(&self, out_col: usize) -> Option<usize> {
+    if !self.probe_rf_passthrough() {
+      return None;
+    }
+    self.group_col_li.get(out_col).copied()
+  }
+
+  /// Borrows the aggregate input operator.
+  #[inline]
+  pub(crate) fn input(&self) -> &PhysExec<B> {
+    &self.input
+  }
+
+  /// Mutably borrows the aggregate input operator.
+  #[inline]
+  pub(crate) fn input_mut(&mut self) -> &mut PhysExec<B> {
+    &mut self.input
+  }
+
   /// Takes the configured device or builds one from the context spill directory.
   fn take_spill<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,

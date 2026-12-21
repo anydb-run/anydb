@@ -6,32 +6,28 @@ use anydb_tuple::encode_date_wire;
 
 use crate::scan::{
   ProbeFilterFamily, ProbeFilterPred, ProbeFilterValue, RUNTIME_FILTER_MAX_BYTE,
-  RUNTIME_FILTER_MAX_RANGE_SPAN, probe_filter_family,
+  RUNTIME_FILTER_MAX_RANGE_SPAN, probe_filter_encoded_byte, probe_filter_family,
 };
 
 /// Maximum build rows eligible for probe-side runtime filter extraction.
-const RUNTIME_FILTER_MAX_BUILD_ROW: usize = 4096;
+const RUNTIME_FILTER_MAX_BUILD_ROW: usize = 64 * 1024;
 /// Maximum distinct build keys emitted as an exact balanced `OR` membership set.
-const RUNTIME_FILTER_MAX_IN_CARD: usize = 64;
-
-/// Approximate encoded wire size of one `Eqint(col, lit)` leaf plus its `OR`
-/// parent node; exact byte caps are re-checked with `prost::Message::encoded_len`
-/// inside `TiKvDagExec::inject_runtime_filter`.
-const EST_IN_ENTRY_BYTE: usize = 160;
-/// Approximate encoded wire size of one `Geint`/`Leint` range pair.
-const EST_RANGE_BYTE: usize = 96;
+const RUNTIME_FILTER_MAX_IN_CARD: usize = 256;
+/// Inline `SmallVec` capacity for exact build-key lists; larger lists spill to
+/// the heap while still bounded by [`RUNTIME_FILTER_MAX_IN_CARD`].
+const RUNTIME_FILTER_INLINE_CARD: usize = 64;
 
 /// Tracks min/max bounds and a small exact distinct set for one key column.
 enum KeyBoundAcc {
   Signed {
     min: i64,
     max: i64,
-    in_li: Option<SmallVec<[i64; RUNTIME_FILTER_MAX_IN_CARD]>>,
+    in_li: Option<SmallVec<[i64; RUNTIME_FILTER_INLINE_CARD]>>,
   },
   Unsigned {
     min: u64,
     max: u64,
-    in_li: Option<SmallVec<[u64; RUNTIME_FILTER_MAX_IN_CARD]>>,
+    in_li: Option<SmallVec<[u64; RUNTIME_FILTER_INLINE_CARD]>>,
   },
 }
 
@@ -103,85 +99,79 @@ impl KeyBoundAcc {
     match self {
       Self::Signed { min, max, in_li } => {
         if min == max {
-          let cost = EST_IN_ENTRY_BYTE;
-          if cost > *remaining_byte {
-            return None;
-          }
-          *remaining_byte = remaining_byte.saturating_sub(cost);
-          return Some(ProbeFilterPred::Eq {
+          let pred = ProbeFilterPred::Eq {
             probe_col,
             sql_ty,
             value: ProbeFilterValue::Int(min),
-          });
+          };
+          return take_budgeted(pred, remaining_byte);
         }
         if let Some(mut list) = in_li {
-          let est_byte = list.len().saturating_mul(EST_IN_ENTRY_BYTE);
-          if est_byte <= *remaining_byte {
-            list.sort_unstable();
-            *remaining_byte = remaining_byte.saturating_sub(est_byte);
-            return Some(ProbeFilterPred::InSet {
-              probe_col,
-              sql_ty,
-              value_li: list.into_iter().map(ProbeFilterValue::Int).collect(),
-            });
+          list.sort_unstable();
+          let pred = ProbeFilterPred::InSet {
+            probe_col,
+            sql_ty,
+            value_li: list.into_iter().map(ProbeFilterValue::Int).collect(),
+          };
+          if let Some(pred) = take_budgeted(pred, remaining_byte) {
+            return Some(pred);
           }
         }
         // Date wire values are bit-packed and non-contiguous, so skip Range.
         if sql_ty == SqlType::Date || max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
           return None;
         }
-        if EST_RANGE_BYTE > *remaining_byte {
-          return None;
-        }
-        *remaining_byte = remaining_byte.saturating_sub(EST_RANGE_BYTE);
-        Some(ProbeFilterPred::Range {
+        let pred = ProbeFilterPred::Range {
           probe_col,
           sql_ty,
           min: ProbeFilterValue::Int(min),
           max: ProbeFilterValue::Int(max),
-        })
+        };
+        take_budgeted(pred, remaining_byte)
       }
       Self::Unsigned { min, max, in_li } => {
         if min == max {
-          let cost = EST_IN_ENTRY_BYTE;
-          if cost > *remaining_byte {
-            return None;
-          }
-          *remaining_byte = remaining_byte.saturating_sub(cost);
-          return Some(ProbeFilterPred::Eq {
+          let pred = ProbeFilterPred::Eq {
             probe_col,
             sql_ty,
             value: ProbeFilterValue::Uint(min),
-          });
+          };
+          return take_budgeted(pred, remaining_byte);
         }
         if let Some(mut list) = in_li {
-          let est_byte = list.len().saturating_mul(EST_IN_ENTRY_BYTE);
-          if est_byte <= *remaining_byte {
-            list.sort_unstable();
-            *remaining_byte = remaining_byte.saturating_sub(est_byte);
-            return Some(ProbeFilterPred::InSet {
-              probe_col,
-              sql_ty,
-              value_li: list.into_iter().map(ProbeFilterValue::Uint).collect(),
-            });
+          list.sort_unstable();
+          let pred = ProbeFilterPred::InSet {
+            probe_col,
+            sql_ty,
+            value_li: list.into_iter().map(ProbeFilterValue::Uint).collect(),
+          };
+          if let Some(pred) = take_budgeted(pred, remaining_byte) {
+            return Some(pred);
           }
         }
         if sql_ty == SqlType::Date || max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
           return None;
         }
-        if EST_RANGE_BYTE > *remaining_byte {
-          return None;
-        }
-        *remaining_byte = remaining_byte.saturating_sub(EST_RANGE_BYTE);
-        Some(ProbeFilterPred::Range {
+        let pred = ProbeFilterPred::Range {
           probe_col,
           sql_ty,
           min: ProbeFilterValue::Uint(min),
           max: ProbeFilterValue::Uint(max),
-        })
+        };
+        take_budgeted(pred, remaining_byte)
       }
     }
   }
+}
+
+/// Consumes one predicate from the shared byte budget when it fits.
+fn take_budgeted(pred: ProbeFilterPred, remaining_byte: &mut usize) -> Option<ProbeFilterPred> {
+  let cost = probe_filter_encoded_byte(&pred);
+  if cost > *remaining_byte {
+    return None;
+  }
+  *remaining_byte = remaining_byte.saturating_sub(cost);
+  Some(pred)
 }
 
 fn extract_probe_filter_value(datum: Datum<'_>, family: ProbeFilterFamily) -> Option<ProbeFilterValue> {
@@ -209,6 +199,7 @@ fn has_probe_dag<B: KvClient>(exec: &PhysExec<B>) -> bool {
     PhysExec::Scan(scan) => matches!(scan.as_ref(), ScanExec::Dag(_)),
     PhysExec::Filter(filter) => has_probe_dag(&filter.input),
     PhysExec::Project(project) => !project.has_unnest && has_probe_dag(&project.input),
+    PhysExec::Aggregate(agg) => agg.probe_rf_passthrough() && has_probe_dag(agg.input()),
     _ => false,
   }
 }
@@ -273,6 +264,60 @@ fn inject_into_probe_dag<B: KvClient>(exec: &mut PhysExec<B>, pred_li: &[ProbeFi
         return false;
       }
       inject_into_probe_dag(&mut project.input, &mapped_li)
+    }
+    PhysExec::Aggregate(agg) => {
+      let mapped_li = {
+        let mut mapped_li = Vec::with_capacity(pred_li.len());
+        for pred in pred_li {
+          let mapped = match pred {
+            ProbeFilterPred::AlwaysFalse => ProbeFilterPred::AlwaysFalse,
+            ProbeFilterPred::Eq {
+              probe_col,
+              sql_ty,
+              value,
+            } => match agg.probe_rf_group_input_col(*probe_col) {
+              Some(inner) => ProbeFilterPred::Eq {
+                probe_col: inner,
+                sql_ty: *sql_ty,
+                value: *value,
+              },
+              None => continue,
+            },
+            ProbeFilterPred::Range {
+              probe_col,
+              sql_ty,
+              min,
+              max,
+            } => match agg.probe_rf_group_input_col(*probe_col) {
+              Some(inner) => ProbeFilterPred::Range {
+                probe_col: inner,
+                sql_ty: *sql_ty,
+                min: *min,
+                max: *max,
+              },
+              None => continue,
+            },
+            ProbeFilterPred::InSet {
+              probe_col,
+              sql_ty,
+              value_li,
+            } => match agg.probe_rf_group_input_col(*probe_col) {
+              Some(inner) => ProbeFilterPred::InSet {
+                probe_col: inner,
+                sql_ty: *sql_ty,
+                value_li: value_li.clone(),
+              },
+              None => continue,
+            },
+          };
+          mapped_li.push(mapped);
+        }
+        mapped_li
+      };
+      if mapped_li.is_empty() {
+        return false;
+      }
+      inject_into_probe_dag(agg.input_mut(), &mapped_li)
     }
     _ => false,
   }
