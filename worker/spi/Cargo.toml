@@ -1,0 +1,18 @@
+[package]
+name = "anydb_worker_spi"
+description = "Pure path-addressed !Send worker, trigger, D1-style SQL binding, and host capability contracts for anydb"
+keywords = ["worker", "wasm", "spi", "fetch", "d1"]
+categories = ["database-implementations", "web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_kv_spi.workspace = true
+thiserror.workspace = true

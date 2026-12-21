@@ -22,6 +22,8 @@ members = [
   "kv/compact_spi",
   "kv/compact_sched",
   "kv/compact_worker",
+  "worker/spi",
+  "worker/host",
   "kv/proto",
   "kv/copr",
   "kv/grpc",
@@ -170,6 +172,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_compact_worker]
 path = "kv/compact_worker"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_worker_spi]
+path = "worker/spi"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_worker_host]
+path = "worker/host"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_proto]

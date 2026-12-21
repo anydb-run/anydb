@@ -1192,6 +1192,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_worker_host"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_mock",
+ "anydb_kv_spi",
+ "anydb_obj_api",
+ "anydb_worker_spi",
+ "hio",
+ "hio_cert",
+ "hio_req",
+ "hio_tls",
+ "rcgen",
+ "rustls",
+]
+
+[[package]]
+name = "anydb_worker_spi"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_spi",
+ "thiserror",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"

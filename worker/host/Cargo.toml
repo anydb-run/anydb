@@ -1,0 +1,45 @@
+[package]
+name = "anydb_worker_host"
+description = "Per-core !Send hio-based fetch, connect (TCP/TLS/STARTTLS), egress policy, and storage/error bridges for anydb workers"
+keywords = ["worker", "fetch", "sockets", "tls", "hio"]
+categories = ["network-programming", "asynchronous", "database-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_kv_spi.workspace = true
+anydb_obj_api.workspace = true
+anydb_worker_spi.workspace = true
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "dns",
+  "req",
+  "tls",
+  "sync"
+] }
+hio_req.workspace = true
+hio_tls.workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+hio = { workspace = true, features = [
+  "tcp",
+  "dns",
+  "req",
+  "tls",
+  "sync",
+  "macro"
+] }
+hio_cert.workspace = true
+rcgen = { workspace = true, default-features = false, features = ["ring"] }
+rustls = { workspace = true, default-features = false, features = [
+  "std",
+  "tls12"
+] }

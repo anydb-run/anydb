@@ -1,0 +1,148 @@
+//! Outbound TCP, direct TLS, and STARTTLS sockets built on `hio::tcp` + `hio_tls`.
+
+use std::time::Duration;
+
+use anydb_worker_spi::{SocketHost, SocketStream, WorkerErr, WorkerResult};
+use hio::{
+  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  tcp::{self, TcpStream},
+  time::timeout,
+};
+use hio_tls::{TlsConnector, TlsStream};
+
+use crate::egress::EgressPolicy;
+
+enum InnerStream {
+  Plain(TcpStream),
+  Tls(Box<TlsStream<TcpStream>>),
+}
+
+/// Duplex TCP or TLS socket stream supporting half-close and STARTTLS upgrade.
+pub struct HioSocketStream {
+  inner: InnerStream,
+  tls: Option<TlsConnector>,
+}
+
+impl SocketStream for HioSocketStream {
+  async fn read(&mut self, max_len: usize, dur: Duration) -> WorkerResult<Vec<u8>> {
+    if max_len == 0 {
+      return Ok(Vec::new());
+    }
+    let buf = vec![0_u8; max_len];
+    let (res, mut out) = match &mut self.inner {
+      InnerStream::Plain(s) => timeout(dur, s.read(buf))
+        .await
+        .map_err(|_| WorkerErr::Timeout)?,
+      InnerStream::Tls(s) => timeout(dur, s.read(buf))
+        .await
+        .map_err(|_| WorkerErr::Timeout)?,
+    };
+    let n = res.map_err(|e| WorkerErr::Io(e.to_string().into()))?;
+    out.truncate(n);
+    Ok(out)
+  }
+
+  async fn write_all(&mut self, buf: &[u8], dur: Duration) -> WorkerResult<()> {
+    let owned = buf.to_vec();
+    match &mut self.inner {
+      InnerStream::Plain(s) => {
+        let (res, _) = timeout(dur, s.write_all(owned))
+          .await
+          .map_err(|_| WorkerErr::Timeout)?;
+        res.map_err(|e| WorkerErr::Io(e.to_string().into()))?;
+        timeout(dur, s.flush())
+          .await
+          .map_err(|_| WorkerErr::Timeout)?
+          .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
+      }
+      InnerStream::Tls(s) => {
+        let (res, _) = timeout(dur, s.write_all(owned))
+          .await
+          .map_err(|_| WorkerErr::Timeout)?;
+        res.map_err(|e| WorkerErr::Io(e.to_string().into()))?;
+        timeout(dur, s.flush())
+          .await
+          .map_err(|_| WorkerErr::Timeout)?
+          .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
+      }
+    }
+    Ok(())
+  }
+
+  async fn shutdown_write(&mut self) -> WorkerResult<()> {
+    match &mut self.inner {
+      InnerStream::Plain(s) => s
+        .shutdown()
+        .await
+        .map_err(|e| WorkerErr::Io(e.to_string().into())),
+      InnerStream::Tls(s) => s
+        .shutdown()
+        .await
+        .map_err(|e| WorkerErr::Io(e.to_string().into())),
+    }
+  }
+
+  async fn upgrade_tls(self, server_name: &str, dur: Duration) -> WorkerResult<Self> {
+    let connector = self
+      .tls
+      .clone()
+      .ok_or_else(|| WorkerErr::InvalidState(Box::from("TLS connector not configured")))?;
+    let tcp = match self.inner {
+      InnerStream::Plain(s) => s,
+      InnerStream::Tls(_) => {
+        return Err(WorkerErr::InvalidState(Box::from(
+          "stream already upgraded to TLS",
+        )));
+      }
+    };
+    let tls_stream = timeout(dur, connector.connect(server_name, tcp))
+      .await
+      .map_err(|_| WorkerErr::Timeout)?
+      .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
+    Ok(Self {
+      inner: InnerStream::Tls(Box::new(tls_stream)),
+      tls: self.tls,
+    })
+  }
+}
+
+/// Outbound socket dialer enforcing [`EgressPolicy`] over `hio::tcp` and `hio_tls`.
+#[derive(Clone)]
+pub struct HioSocketHost {
+  egress: EgressPolicy,
+  tls: Option<TlsConnector>,
+}
+
+impl HioSocketHost {
+  /// Constructs a plain-TCP dialer enforcing `egress`.
+  pub fn new(egress: EgressPolicy) -> Self {
+    Self { egress, tls: None }
+  }
+
+  /// Attaches a `hio_tls::TlsConnector` enabling direct TLS and STARTTLS.
+  pub fn with_tls(mut self, tls: TlsConnector) -> Self {
+    self.tls = Some(tls);
+    self
+  }
+}
+
+impl SocketHost for HioSocketHost {
+  type Stream = HioSocketStream;
+
+  async fn connect_tcp(&self, host: &str, port: u16, dur: Duration) -> WorkerResult<Self::Stream> {
+    self.egress.check_host(host)?;
+    let tcp = timeout(dur, tcp::connect_host(host, port))
+      .await
+      .map_err(|_| WorkerErr::Timeout)?
+      .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
+    Ok(HioSocketStream {
+      inner: InnerStream::Plain(tcp),
+      tls: self.tls.clone(),
+    })
+  }
+
+  async fn connect_tls(&self, host: &str, port: u16, dur: Duration) -> WorkerResult<Self::Stream> {
+    let plain = self.connect_tcp(host, port, dur).await?;
+    plain.upgrade_tls(host, dur).await
+  }
+}
