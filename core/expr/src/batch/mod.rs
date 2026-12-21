@@ -16,10 +16,18 @@ use crate::{
 mod mask;
 mod project;
 mod simd;
+mod tree;
+mod tree_arith;
+mod tree_buf;
+mod tree_cmp;
+mod tree_dec;
+mod tree_extract;
 
 pub use project::ColumnSink;
 use project::simd_project;
 use simd::simd_mask;
+pub use tree::{eval_batch_mask_with_policy, eval_batch_tree};
+pub use tree_buf::{BatchCol, BatchScratch};
 
 /// Bits in one selection word.
 pub(super) const WORD_BIT: usize = 64;
@@ -34,7 +42,11 @@ pub fn eval_batch_mask<'a, V: ColumnView>(
   view: &V,
   param_li: &[Datum<'a>],
 ) -> Result<Option<Vec<u64>>> {
-  simd_mask(ir, root, view, param_li)
+  if let Some(mask) = simd_mask(ir, root, view, param_li)? {
+    return Ok(Some(mask));
+  }
+  let mut scratch = BatchScratch::new();
+  eval_batch_mask_with_policy(ir, root, view, param_li, EvalPolicy::default(), &mut scratch)
 }
 
 /// Evaluates `root` into an arbitrary scalar sink over any column view.

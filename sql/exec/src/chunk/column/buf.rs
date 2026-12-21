@@ -3,10 +3,11 @@
 //! Every buffer keeps one contiguous value array plus a compact null bitmap.
 
 use core::mem::{replace, size_of};
+use std::sync::OnceLock;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
 
-use super::WORD_BIT;
+use super::{ColumnVec, WORD_BIT};
 use crate::error::{Error, Result};
 
 /// Compact validity bitmap shared by every typed lane.
@@ -179,6 +180,16 @@ impl<T> FixedBuf<T> {
   #[inline]
   pub(crate) fn null_word_li(&self) -> Option<&[u64]> {
     self.null.as_ref().map(ValidityBitmap::word_li)
+  }
+
+  /// Builds a fixed-width buffer directly from materialized values and optional
+  /// null bitmap words (bit `1` = NULL).
+  pub(crate) fn from_parts(ty: SqlType, value_li: Vec<T>, null_word_li: Vec<u64>) -> Self {
+    let null = (!null_word_li.is_empty() && null_word_li.iter().any(|&w| w != 0))
+      .then_some(ValidityBitmap {
+        word_li: null_word_li,
+      });
+    Self { ty, value_li, null }
   }
 }
 
@@ -417,6 +428,25 @@ impl BitBuf {
   pub(crate) fn null_word_li(&self) -> Option<&[u64]> {
     self.null.as_ref().map(ValidityBitmap::word_li)
   }
+
+  /// Builds a bit-packed bool buffer directly from packed value and null words.
+  pub(crate) fn from_parts(
+    ty: SqlType,
+    bit_li: Vec<u64>,
+    len: usize,
+    null_word_li: Vec<u64>,
+  ) -> Self {
+    let null = (!null_word_li.is_empty() && null_word_li.iter().any(|&w| w != 0))
+      .then_some(ValidityBitmap {
+        word_li: null_word_li,
+      });
+    Self {
+      ty,
+      bit_li,
+      len,
+      null,
+    }
+  }
 }
 
 /// Fallback lane for scalar types without a compact buffer.
@@ -488,4 +518,70 @@ pub(crate) fn push_fixed_null<T>(buf: &mut FixedBuf<T>, value: T) {
     .get_or_insert_with(ValidityBitmap::default)
     .set(row);
   buf.value_li.push(value);
+}
+
+impl ColumnVec {
+  /// Borrows the contiguous `date` lane (days since Unix epoch).
+  pub fn date_lane(&self) -> Option<&[i32]> {
+    match self {
+      Self::Date(buf) => Some(&buf.value_li),
+      _ => None,
+    }
+  }
+
+  /// Borrows the contiguous UTF-8 text payload and offset table.
+  pub fn text_lane(&self) -> Option<anydb_base::TextLane<'_>> {
+    match self {
+      Self::Text(buf) => Some((&buf.buf_li, &buf.off_li)),
+      _ => None,
+    }
+  }
+
+  /// Builds an `int4` lane directly from materialized values and null words.
+  pub fn from_i32_parts(ty: SqlType, val_li: Vec<i32>, null_li: Vec<u64>) -> Self {
+    Self::Int4(FixedBuf::from_parts(ty, val_li, null_li))
+  }
+
+  /// Builds an `int8` lane directly from materialized values and null words.
+  pub fn from_i64_parts(ty: SqlType, val_li: Vec<i64>, null_li: Vec<u64>) -> Self {
+    Self::Int8(FixedBuf::from_parts(ty, val_li, null_li))
+  }
+
+  /// Builds a `float4` lane directly from materialized values and null words.
+  pub fn from_f32_parts(ty: SqlType, val_li: Vec<f32>, null_li: Vec<u64>) -> Self {
+    Self::Float4(FixedBuf::from_parts(ty, val_li, null_li))
+  }
+
+  /// Builds a `float8` lane directly from materialized values and null words.
+  pub fn from_f64_parts(ty: SqlType, val_li: Vec<f64>, null_li: Vec<u64>) -> Self {
+    Self::Float8(FixedBuf::from_parts(ty, val_li, null_li))
+  }
+
+  /// Builds a `date` lane directly from materialized values and null words.
+  pub fn from_date_parts(ty: SqlType, val_li: Vec<i32>, null_li: Vec<u64>) -> Self {
+    Self::Date(FixedBuf::from_parts(ty, val_li, null_li))
+  }
+
+  /// Builds a 64-bit decimal lane directly from materialized values and null words.
+  pub fn from_dec64_parts(ty: SqlType, val_li: Vec<i64>, scale: i16, null_li: Vec<u64>) -> Self {
+    Self::Decimal64 {
+      buf: FixedBuf::from_parts(ty, val_li, null_li),
+      scale,
+      cache: OnceLock::new(),
+    }
+  }
+
+  /// Builds a 128-bit decimal lane directly from materialized values and null words.
+  pub fn from_dec128_parts(ty: SqlType, val_li: Vec<i128>, scale: i16, null_li: Vec<u64>) -> Self {
+    Self::Decimal128 {
+      buf: FixedBuf::from_parts(ty, val_li, null_li),
+      scale,
+      cache: OnceLock::new(),
+    }
+  }
+
+  /// Builds a `bool` lane directly from bit-packed values and null words.
+  pub fn from_bool_parts(ty: SqlType, bit_li: Vec<u64>, len: usize, null_li: Vec<u64>) -> Self {
+    Self::Bool(BitBuf::from_parts(ty, bit_li, len, null_li))
+  }
 }

@@ -60,7 +60,7 @@ pub use cancel::{GuardedError, guarded, guarded_wait};
 pub use checksum::{Crc32, crc32};
 pub use clock::{now_ms, now_us, update_wall_clock};
 pub use cold::{ColdStack, cold_pin, cold_stack};
-pub use column_view::{ColumnView, VIEW_WORD_BIT};
+pub use column_view::{ColumnView, TextLane, VIEW_WORD_BIT};
 pub use credential::{AuthCredential, CredentialKind};
 pub use crypto::{
   MD5_LEN, Md5, SHA256_LEN, Sha1, ct_eq, hmac_sha1, hmac_sha256, hmac_sha256_parts, md5,

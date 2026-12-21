@@ -331,7 +331,7 @@ impl<'a> ExprIr<'a> {
   ///
   /// Shared by the evaluator, batch driver and pushdown classifier so every
   /// consumer walks the same operand shapes.
-  pub(crate) fn for_each_child(&self, node: &ExprNode, mut visit: impl FnMut(ExprId)) {
+  pub fn for_each_child(&self, node: &ExprNode, mut visit: impl FnMut(ExprId)) {
     match node {
       ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => visit(*arg),
       ExprNode::Binary { left, right, .. }

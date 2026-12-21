@@ -4,6 +4,7 @@ use core::{
   cmp::Ordering,
   future::Future,
   mem::{replace, size_of, take},
+  ops::Range,
   pin::Pin,
   slice::from_ref,
 };
@@ -13,8 +14,9 @@ use anydb_base::{
   Datum, MAX_SMALL_SCALE, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType,
   jsonb_build_array, jsonb_build_object,
 };
+use anydb_expr::ExprNode;
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_plan::AggFunc;
+use anydb_plan::{AggFunc, PlanIr};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive, num_bigint::BigInt};
@@ -25,7 +27,7 @@ use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   checkpoint::try_sort_by_fallback,
-  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
+  chunk::{ColumnVec, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
   context::ExecContext,
   eq_key::encode_eq_key_col_li,
   error::{Error, Result},
@@ -49,6 +51,8 @@ include!("aggregate/finalize.rs");
 include!("aggregate/distinct.rs");
 
 include!("aggregate/partial.rs");
+
+include!("aggregate/int_fast.rs");
 
 include!("aggregate/hash.rs");
 

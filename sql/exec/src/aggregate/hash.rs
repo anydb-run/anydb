@@ -166,6 +166,13 @@ enum AggOut {
     /// First live group.
     cursor: usize,
   },
+  /// Resident single-integer-key flat table, drained directly into chunks.
+  IntMemory {
+    /// Compact flat table.
+    table: IntGroupTable,
+    /// First live group.
+    cursor: usize,
+  },
   /// Grace-spilled output, loaded one partition at a time.
   Spilled(SpillOut),
   /// Coordinator partial groups spilled as partitioned encoded batches.
@@ -306,7 +313,11 @@ impl<B: KvClient> AggregateExec<B> {
         .first()
         .cloned()
         .unwrap_or_else(|| self.group_col_li.clone());
-      let (mut group_li, manager, group_spill) = self.fold_stream(ctx, &set).await?;
+      let (mut group_li, int_table, manager, group_spill) = self.fold_stream(ctx, &set).await?;
+      if let Some(table) = int_table {
+        self.output = AggOut::IntMemory { table, cursor: 0 };
+        return Ok(());
+      }
       if group_li.is_empty() && set.is_empty() {
         let mut state = self.new_state();
         init_empty_percentile(&self.agg_li, &mut state, ctx)?;
@@ -353,11 +364,14 @@ impl<B: KvClient> AggregateExec<B> {
     set: &[usize],
   ) -> Result<(
     GroupValueLi,
+    Option<IntGroupTable>,
     Option<SpillManager<SpillBackend>>,
     Option<GroupSpillOut>,
   )> {
     let work_mem = effective_work_mem(self.work_mem, ctx);
     let mut table = GroupTable::new();
+    let int_plan = IntFastPlan::try_new(set, &self.agg_li, self.input.out_ty());
+    let mut int_table = int_plan.as_ref().map(IntGroupTable::new);
     let mut manager: Option<SpillManager<SpillBackend>> = None;
     let mut spiller: Option<AggPartitionSpiller> = None;
     let mut group_spill: Option<GroupSpillOut> = None;
@@ -395,10 +409,12 @@ impl<B: KvClient> AggregateExec<B> {
         {
           match run.send_chunk(ctx, &chunk).await? {
             ChunkStatus::Sent => {
+              int_table = None;
               parallel_run = Some(run);
               continue;
             }
             ChunkStatus::Overflow => {
+              int_table = None;
               run
                 .finish(ctx, &mut table, work_mem, &mut group_spill)
                 .await?;
@@ -423,7 +439,24 @@ impl<B: KvClient> AggregateExec<B> {
       }
       let row_cnt = chunk.row_len();
       let mut spill_from = None;
-      {
+      if let (Some(plan), Some(fast)) = (int_plan.as_ref(), int_table.as_mut()) {
+        match fast.fold_chunk(plan, &chunk, work_mem, ctx)? {
+          IntFoldOutcome::Done => continue,
+          IntFoldOutcome::SpillFrom(start) => {
+            if let Some(finished_fast) = int_table.take() {
+              table.byte = finished_fast.byte();
+              table.group_li = finished_fast.into_group_value_li();
+            }
+            spill_from = Some(start);
+          }
+          IntFoldOutcome::Fallback => {
+            if let Some(finished_fast) = int_table.take() {
+              table = finished_fast.into_group_table()?;
+            }
+          }
+        }
+      }
+      if spill_from.is_none() {
         let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
         for index in 0..row_cnt {
           ctx.tick(index)?;
@@ -469,9 +502,12 @@ impl<B: KvClient> AggregateExec<B> {
         table.byte = 0;
         out.append(groups, ctx).await?;
       }
-      return Ok((Vec::new(), manager, group_spill));
+      return Ok((Vec::new(), None, manager, group_spill));
     }
-    Ok((table.group_li, manager, group_spill))
+    if manager.is_none() && group_spill.is_none() && int_table.is_some() {
+      return Ok((Vec::new(), int_table, None, None));
+    }
+    Ok((table.group_li, None, manager, group_spill))
   }
 
   /// Retains the whole input once for multiple grouping sets.
@@ -665,6 +701,25 @@ impl<B: KvClient> AggregateExec<B> {
             group_li,
             cursor: end,
           };
+          return Ok(Some(chunk));
+        }
+        AggOut::IntMemory { table, cursor } => {
+          if cursor >= table.group_len() {
+            let next = self.start_multi_set(ctx).await?;
+            self.output = next;
+            continue;
+          }
+          let end = cursor
+            .saturating_add(DEFAULT_CHUNK_ROW_CNT)
+            .min(table.group_len());
+          let chunk = table.emit_page(
+            cursor..end,
+            &self.group_col_li,
+            &self.agg_li,
+            &self.out_ty,
+            ctx,
+          )?;
+          self.output = AggOut::IntMemory { table, cursor: end };
           return Ok(Some(chunk));
         }
         AggOut::Spilled(mut out) => match self.spill_next(&mut out, ctx).await? {

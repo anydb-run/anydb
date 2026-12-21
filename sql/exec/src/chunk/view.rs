@@ -3,7 +3,7 @@
 //! The vector kernel only needs lanes, null words and the selection mapping, so
 //! the writable container exposes those through this separate module.
 
-use anydb_base::{ColumnView, SqlType};
+use anydb_base::{ColumnView, SqlType, TextLane};
 
 use super::DataChunk;
 
@@ -57,6 +57,22 @@ impl ColumnView for DataChunk {
 
   fn f64_lane(&self, col: usize) -> Option<&[f64]> {
     self.col_li.get(col)?.f64_lane()
+  }
+
+  fn decimal64_lane(&self, col: usize) -> Option<(&[i64], i16)> {
+    self.col_li.get(col)?.decimal64_lane()
+  }
+
+  fn decimal128_lane(&self, col: usize) -> Option<(&[i128], i16)> {
+    self.col_li.get(col)?.decimal128_lane()
+  }
+
+  fn date_lane(&self, col: usize) -> Option<&[i32]> {
+    self.col_li.get(col)?.date_lane()
+  }
+
+  fn text_lane(&self, col: usize) -> Option<TextLane<'_>> {
+    self.col_li.get(col)?.text_lane()
   }
 
   fn bool_at(&self, col: usize, row: usize) -> Option<bool> {

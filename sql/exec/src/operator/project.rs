@@ -1,4 +1,4 @@
-use anydb_expr::Error as ExprError;
+use anydb_expr::{BatchCol, BatchScratch, Error as ExprError};
 use anydb_plan::PlanRef;
 use anydb_engine_spi::PluginFuncDef;
 
@@ -295,6 +295,7 @@ pub struct ProjectExec<B: KvClient = TiKvClient> {
   input: Box<PhysExec<B>>,
   item_li: Vec<ScalarExpr>,
   has_unnest: bool,
+  scratch: BatchScratch,
 }
 
 impl<B: KvClient> ProjectExec<B> {
@@ -306,6 +307,7 @@ impl<B: KvClient> ProjectExec<B> {
       input,
       item_li,
       has_unnest,
+      scratch: BatchScratch::new(),
     }
   }
 
@@ -331,104 +333,153 @@ impl<B: KvClient> ProjectExec<B> {
 
   /// Projects expressions while preserving a sparse selection over the input.
   ///
-  /// Identity columns move their input lane unchanged, while an expression
-  /// column is evaluated only for selected physical rows and padded with `NULL`
-  /// elsewhere so the output selection keeps pointing at the same physical
-  /// indices.
+  /// Identity columns move their input lane unchanged, pure bound trees run
+  /// through the columnar evaluator (dense or sparse), and any remaining cold
+  /// expressions share a single physical row loop reading only referenced cols.
   async fn project_sparse<D: SqlDialect, P: SysViewHostSpi>(
-    &self,
+    &mut self,
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<DataChunk> {
     let physical_row_cnt = chunk.physical_row_len();
-    let active_li = match chunk.sel_row_li() {
-      None => vec![true; physical_row_cnt],
-      Some(sel_row_li) => {
-        let mut active_li = vec![false; physical_row_cnt];
-        for (index, &row) in sel_row_li.iter().enumerate() {
-          ctx.tick(index)?;
-          if let Some(active) = active_li.get_mut(row as usize) {
-            *active = true;
-          }
-        }
-        active_li
-      }
-    };
-    let mut out_slot_li: Vec<Option<ColumnVec>> = Vec::with_capacity(self.item_li.len());
-    let mut datum_li = Vec::with_capacity(chunk.col_len());
-    let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
+    let sel_row_li = chunk.sel_row_li();
+    let mut out_slot_li: Vec<Option<ColumnVec>> =
+      vec![None; self.item_li.len()];
+    let mut fallback_li: Vec<(usize, SqlType, &ScalarExpr)> = Vec::new();
     for (out_col, item) in self.item_li.iter().enumerate() {
       let ty = self.out_ty.get(out_col).copied().ok_or(Error::RowWidth)?;
       if let ScalarExpr::Col(col) = item
         && chunk.lane(*col).is_some_and(|lane| lane.ty() == ty)
       {
-        out_slot_li.push(None);
         continue;
       }
-      let needs_row = item.needs_row();
-      let mut lane = ColumnVec::with_capacity(ty, physical_row_cnt);
-      // A dense input lets a pure bound arithmetic item fill its lane with the
-      // vector kernel instead of one evaluation per physical row.
-      if chunk.sel_row_li().is_none()
-        && let ScalarExpr::Bound(bound) = item
+      if let ScalarExpr::Bound(bound) = item
         && let BoundScalar { plan, expr, slot } = &**bound
         && slot.outer_li.is_empty()
         && slot.subquery_li.is_empty()
         && slot.subquery_shared.is_none()
         && slot.outer_shared.is_none()
+        && slot.col_map.is_none()
       {
         let plan_ref = PlanIr::as_ref(plan);
         let mut expanded_li = Vec::new();
-        if vector_result_matches(&plan_ref, *expr, &chunk, ty)
+        if plan_ref.expr_ty(*expr).sql_type == ty
           && anydb_expr::is_pure_vectorizable(&plan_ref.expr, *expr)
-          // The kernel indexes constants by plan slot id, so the slot table
-          // expands into a slot-aligned vector before the batch runs.
           && let Some(param_li) = slot_aligned_param_li(slot, &plan_ref, &mut expanded_li)
         {
-          let mut sink = LaneSink { lane: &mut lane };
-          if anydb_expr::eval_batch_project_into(
+          if sel_row_li.is_none() && vector_result_matches(&plan_ref, *expr, &chunk, ty) {
+            let mut lane = ColumnVec::with_capacity(ty, physical_row_cnt);
+            let mut sink = LaneSink { lane: &mut lane };
+            if anydb_expr::eval_batch_project_into(
+              &plan_ref.expr,
+              *expr,
+              &chunk,
+              &param_li,
+              ctx.policy(),
+              &mut sink,
+            )? {
+              if let Some(slot_out) = out_slot_li.get_mut(out_col) {
+                *slot_out = Some(lane);
+              }
+              continue;
+            }
+          }
+          if let Some(batch_col) = anydb_expr::eval_batch_tree(
             &plan_ref.expr,
             *expr,
             &chunk,
             &param_li,
             ctx.policy(),
-            &mut sink,
-          )? {
-            out_slot_li.push(Some(lane));
+            &mut self.scratch,
+          )? && let Some(lane) = batch_col_to_lane(
+            batch_col,
+            ty,
+            physical_row_cnt,
+            sel_row_li,
+            &mut self.scratch,
+          ) {
+            if let Some(slot_out) = out_slot_li.get_mut(out_col) {
+              *slot_out = Some(lane);
+            }
             continue;
           }
         }
       }
-      if pure_bound_item(item) {
+      fallback_li.push((out_col, ty, item));
+    }
+    if !fallback_li.is_empty() {
+      let active_li = match sel_row_li {
+        None => vec![true; physical_row_cnt],
+        Some(sel) => {
+          let mut active_li = vec![false; physical_row_cnt];
+          for (index, &row) in sel.iter().enumerate() {
+            ctx.tick(index)?;
+            if let Some(active) = active_li.get_mut(row as usize) {
+              *active = true;
+            }
+          }
+          active_li
+        }
+      };
+      let mut used_col_li: Vec<usize> = Vec::new();
+      let mut full_row = false;
+      for &(_, _, item) in &fallback_li {
+        if item.needs_row() || !collect_item_used_cols(item, &mut used_col_li) {
+          full_row = true;
+          break;
+        }
+      }
+      let any_needs_row = fallback_li.iter().any(|&(_, _, item)| item.needs_row());
+      let all_pure = fallback_li
+        .iter()
+        .all(|&(_, _, item)| pure_bound_item(item));
+      let mut lane_li: Vec<ColumnVec> = fallback_li
+        .iter()
+        .map(|&(_, ty, _)| ColumnVec::with_capacity(ty, physical_row_cnt))
+        .collect();
+      let mut datum_li = vec![Datum::Null; chunk.col_len()];
+      let mut value_li = if any_needs_row {
+        vec![OwnedDatum::Null; chunk.col_len()]
+      } else {
+        Vec::new()
+      };
+      if all_pure {
         for physical in 0..physical_row_cnt {
           ctx.tick(physical)?;
           if !active_li.get(physical).copied().unwrap_or(false) {
-            lane.push_null()?;
+            for lane in &mut lane_li {
+              lane.push_null()?;
+            }
             continue;
           }
-          let value = if needs_row {
-            value_li.fill(OwnedDatum::Null);
-            for col in 0..value_li.len() {
-              if let Some(value) = chunk.physical_owned(physical, col)
-                && let Some(slot) = value_li.get_mut(col)
-              {
-                *slot = value;
+          if full_row {
+            chunk.physical_datum_li_into(physical, &mut datum_li)?;
+          } else {
+            for &col in &used_col_li {
+              if let Some(slot) = datum_li.get_mut(col) {
+                *slot = chunk
+                  .lane(col)
+                  .and_then(|l| l.datum(physical))
+                  .unwrap_or(Datum::Null);
               }
             }
-            item.eval_in(&value_li, ctx)?
-          } else {
-            chunk.physical_datum_li_into(physical, &mut datum_li)?;
-            item.eval_with_col_li_in(&[], &datum_li, ctx)?
-          };
-          lane.push_datum(value.as_datum())?;
+          }
+          for (idx, &(_, _, item)) in fallback_li.iter().enumerate() {
+            let value = item.eval_with_col_li_in(&[], &datum_li, ctx)?;
+            if let Some(lane) = lane_li.get_mut(idx) {
+              lane.push_datum(value.as_datum())?;
+            }
+          }
         }
       } else {
         eval_batch_async(ctx, physical_row_cnt, |ctx, physical| {
           if !active_li.get(physical).copied().unwrap_or(false) {
-            lane.push_null()?;
+            for lane in &mut lane_li {
+              lane.push_null()?;
+            }
             return Ok(());
           }
-          let value = if needs_row {
+          if any_needs_row {
             value_li.fill(OwnedDatum::Null);
             for col in 0..value_li.len() {
               if let Some(value) = chunk.physical_owned(physical, col)
@@ -437,17 +488,40 @@ impl<B: KvClient> ProjectExec<B> {
                 *slot = value;
               }
             }
-            item.eval_in(&value_li, ctx)?
-          } else {
-            chunk.physical_datum_li_into(physical, &mut datum_li)?;
-            item.eval_with_col_li_in(&[], &datum_li, ctx)?
-          };
-          lane.push_datum(value.as_datum())?;
+          }
+          if !fallback_li.iter().all(|&(_, _, item)| item.needs_row()) {
+            if full_row {
+              chunk.physical_datum_li_into(physical, &mut datum_li)?;
+            } else {
+              for &col in &used_col_li {
+                if let Some(slot) = datum_li.get_mut(col) {
+                  *slot = chunk
+                    .lane(col)
+                    .and_then(|l| l.datum(physical))
+                    .unwrap_or(Datum::Null);
+                }
+              }
+            }
+          }
+          for (idx, &(_, _, item)) in fallback_li.iter().enumerate() {
+            let value = if item.needs_row() {
+              item.eval_in(&value_li, ctx)?
+            } else {
+              item.eval_with_col_li_in(&[], &datum_li, ctx)?
+            };
+            if let Some(lane) = lane_li.get_mut(idx) {
+              lane.push_datum(value.as_datum())?;
+            }
+          }
           Ok(())
         })
         .await?;
       }
-      out_slot_li.push(Some(lane));
+      for ((out_col, _, _), lane) in fallback_li.into_iter().zip(lane_li) {
+        if let Some(slot_out) = out_slot_li.get_mut(out_col) {
+          *slot_out = Some(lane);
+        }
+      }
     }
     let (lane_li, row_cnt, sel_row_li) = chunk.take_lane_li();
     let mut input_slot_li: Vec<Option<ColumnVec>> = lane_li.into_iter().map(Some).collect();

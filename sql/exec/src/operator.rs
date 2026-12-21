@@ -71,6 +71,8 @@ use crate::{
 
 include!("operator/pipeline.rs");
 
+include!("operator/project_batch.rs");
+
 include!("operator/project.rs");
 
 include!("operator/distinct.rs");

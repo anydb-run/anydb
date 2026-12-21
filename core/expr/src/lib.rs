@@ -19,7 +19,10 @@ mod pushdown;
 mod scratch;
 mod text;
 
-pub use batch::{ColumnSink, eval_batch_mask, eval_batch_project_into, is_pure_vectorizable};
+pub use batch::{
+  BatchCol, BatchScratch, ColumnSink, eval_batch_mask, eval_batch_mask_with_policy,
+  eval_batch_project_into, eval_batch_tree, is_pure_vectorizable,
+};
 pub use cast::{CastContext, TypeClass, can_cast, type_class};
 pub use effect::EvalEffect;
 pub use error::{Error, Result, TypeMismatchData};

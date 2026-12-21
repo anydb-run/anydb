@@ -11,6 +11,9 @@ use crate::SqlType;
 /// Bits in one validity word.
 pub const VIEW_WORD_BIT: usize = 64;
 
+/// Borrowed UTF-8 text payload and offset table indexed by physical row.
+pub type TextLane<'a> = (&'a [u8], &'a [u32]);
+
 /// One read-only batch of typed columns.
 ///
 /// Logical rows are the rows an operator currently emits. A sparse selection
@@ -59,6 +62,26 @@ pub trait ColumnView {
 
   /// Contiguous `float4` lane indexed by physical row.
   fn f32_lane(&self, _col: usize) -> Option<&[f32]> {
+    None
+  }
+
+  /// Contiguous 64-bit decimal coefficients and scale indexed by physical row.
+  fn decimal64_lane(&self, _col: usize) -> Option<(&[i64], i16)> {
+    None
+  }
+
+  /// Contiguous 128-bit decimal coefficients and scale indexed by physical row.
+  fn decimal128_lane(&self, _col: usize) -> Option<(&[i128], i16)> {
+    None
+  }
+
+  /// Contiguous `date` lane (days since Unix epoch) indexed by physical row.
+  fn date_lane(&self, _col: usize) -> Option<&[i32]> {
+    None
+  }
+
+  /// Contiguous UTF-8 text payload and offset table indexed by physical row.
+  fn text_lane(&self, _col: usize) -> Option<TextLane<'_>> {
     None
   }
 

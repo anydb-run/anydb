@@ -511,6 +511,7 @@ pub struct FilterExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   pred: Box<Predicate>,
+  scratch: anydb_expr::BatchScratch,
 }
 
 impl<B: KvClient> FilterExec<B> {
@@ -520,6 +521,7 @@ impl<B: KvClient> FilterExec<B> {
       out_ty,
       input,
       pred: Box::new(pred),
+      scratch: anydb_expr::BatchScratch::new(),
     }
   }
 
@@ -532,9 +534,9 @@ impl<B: KvClient> FilterExec<B> {
       let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
         return Ok(None);
       };
-      // A pure bound predicate either runs as one SIMD mask or as a plain loop
-      // at a single batch checkpoint; only impure shapes need per-row replay.
-      let mask = if let Some(mask) = self.vector_mask(&chunk)? {
+      // A pure bound predicate either runs as one SIMD/tree mask or as a plain
+      // loop at a single batch checkpoint; only impure shapes need replay.
+      let mask = if let Some(mask) = self.vector_mask(&chunk, ctx.policy())? {
         mask
       } else if self.pure_bound() {
         self.scalar_mask(&chunk, ctx)?
@@ -557,7 +559,11 @@ impl<B: KvClient> FilterExec<B> {
 
   /// Builds the filter mask with the vector kernel when the predicate is a
   /// direct pure bound expression over supported column types.
-  fn vector_mask(&self, chunk: &DataChunk) -> Result<Option<Vec<u64>>> {
+  fn vector_mask(
+    &mut self,
+    chunk: &DataChunk,
+    policy: anydb_expr::EvalPolicy,
+  ) -> Result<Option<Vec<u64>>> {
     let Predicate::Bound(ScalarExpr::Bound(bound)) = &*self.pred else {
       return Ok(None);
     };
@@ -569,18 +575,56 @@ impl<B: KvClient> FilterExec<B> {
     if !anydb_expr::is_pure_vectorizable(&plan_ref.expr, *expr) {
       return Ok(None);
     }
-    // The kernel indexes constants by plan slot id, so the slot table expands
-    // into a slot-aligned vector before the batch runs.
     let mut expanded_li = Vec::new();
     let Some(param_li) = slot_aligned_param_li(slot, &plan_ref, &mut expanded_li) else {
       return Ok(None);
     };
-    Ok(anydb_expr::eval_batch_mask(
+    if policy.empty_str_is_null || policy.overflow_saturate || policy.div_by_zero_null {
+      return Ok(anydb_expr::eval_batch_mask_with_policy(
+        &plan_ref.expr,
+        *expr,
+        chunk,
+        &param_li,
+        policy,
+        &mut self.scratch,
+      )?);
+    }
+    if let Some(mask) = anydb_expr::eval_batch_mask(&plan_ref.expr, *expr, chunk, &param_li)? {
+      return Ok(Some(mask));
+    }
+    Ok(anydb_expr::eval_batch_mask_with_policy(
       &plan_ref.expr,
       *expr,
       chunk,
       &param_li,
+      policy,
+      &mut self.scratch,
     )?)
+  }
+
+  /// Collects input columns referenced by a bound predicate when static
+  /// enumeration is possible.
+  fn used_col_li(&self) -> Option<Vec<usize>> {
+    let Predicate::Bound(ScalarExpr::Bound(bound)) = &*self.pred else {
+      return None;
+    };
+    if !Self::pure_slot(&bound.slot) {
+      return None;
+    }
+    let plan_ref = PlanIr::as_ref(&bound.plan);
+    let mut out = Vec::new();
+    let mut stack = vec![bound.expr];
+    while let Some(id) = stack.pop() {
+      let node = plan_ref.expr.node(id)?;
+      if let ExprNode::Column(col) = node {
+        let col = *col as usize;
+        if !out.contains(&col) {
+          out.push(col);
+        }
+      }
+      plan_ref.expr.for_each_child(node, |child| stack.push(child));
+    }
+    Some(out)
   }
 
   /// Whether the predicate is a pure bound expression.
@@ -609,8 +653,13 @@ impl<B: KvClient> FilterExec<B> {
   ) -> Result<Vec<u64>> {
     let row_cnt = chunk.row_len();
     let needs_row = self.pred.needs_row();
-    let mut datum_li = Vec::with_capacity(chunk.col_len());
-    let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
+    let used_cols = (!needs_row).then(|| self.used_col_li()).flatten();
+    let mut datum_li = vec![Datum::Null; chunk.col_len()];
+    let mut value_li = if needs_row {
+      vec![OwnedDatum::Null; chunk.col_len()]
+    } else {
+      Vec::new()
+    };
     let mut mask = vec![0u64; row_cnt.div_ceil(64)];
     for row in 0..row_cnt {
       ctx.tick(row)?;
@@ -625,7 +674,18 @@ impl<B: KvClient> FilterExec<B> {
         }
         self.pred.matches_in(&value_li, ctx)?
       } else {
-        chunk.datum_li_into(row, &mut datum_li)?;
+        if let Some(cols) = &used_cols {
+          let phys = chunk.physical_row(row);
+          for &col in cols {
+            if let Some(slot) = datum_li.get_mut(col) {
+              *slot = phys
+                .and_then(|p| chunk.lane(col).and_then(|l| l.datum(p)))
+                .unwrap_or(Datum::Null);
+            }
+          }
+        } else {
+          chunk.datum_li_into(row, &mut datum_li)?;
+        }
         self.pred.holds_with_col_li_in(&[], &datum_li, ctx)?
       };
       if matched && let Some(word) = mask.get_mut(row / 64) {
@@ -643,8 +703,13 @@ impl<B: KvClient> FilterExec<B> {
   ) -> Result<Vec<u64>> {
     let row_cnt = chunk.row_len();
     let needs_row = self.pred.needs_row();
-    let mut datum_li = Vec::with_capacity(chunk.col_len());
-    let mut value_li = vec![OwnedDatum::Null; chunk.col_len()];
+    let used_cols = (!needs_row).then(|| self.used_col_li()).flatten();
+    let mut datum_li = vec![Datum::Null; chunk.col_len()];
+    let mut value_li = if needs_row {
+      vec![OwnedDatum::Null; chunk.col_len()]
+    } else {
+      Vec::new()
+    };
     let mut mask = vec![0u64; row_cnt.div_ceil(64)];
     eval_batch_async(ctx, row_cnt, |ctx, row| {
       let matched = if needs_row {
@@ -658,7 +723,18 @@ impl<B: KvClient> FilterExec<B> {
         }
         self.pred.matches_in(&value_li, ctx)?
       } else {
-        chunk.datum_li_into(row, &mut datum_li)?;
+        if let Some(cols) = &used_cols {
+          let phys = chunk.physical_row(row);
+          for &col in cols {
+            if let Some(slot) = datum_li.get_mut(col) {
+              *slot = phys
+                .and_then(|p| chunk.lane(col).and_then(|l| l.datum(p)))
+                .unwrap_or(Datum::Null);
+            }
+          }
+        } else {
+          chunk.datum_li_into(row, &mut datum_li)?;
+        }
         self.pred.holds_with_col_li_in(&[], &datum_li, ctx)?
       };
       if matched && let Some(word) = mask.get_mut(row / 64) {
