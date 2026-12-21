@@ -1,9 +1,8 @@
-//! Systematic Cauchy Reed-Solomon encoder and reconstructor.
+//! Systematic Cauchy Reed-Solomon encoder and reconstructor backed by `ec_simd`.
 
-use crate::{
-  error::{EcErr, EcResult},
-  gf,
-};
+use ec_simd::{Codec as SimdCodec, Error as SimdErr};
+
+use crate::error::{EcErr, EcResult};
 
 /// Immutable erasure coding layout for one storage pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,35 +45,20 @@ impl EcProfile {
   }
 }
 
-/// Systematic Cauchy Reed-Solomon codec.
+/// Systematic Cauchy Reed-Solomon codec delegating GF(2^8) SIMD math to `ec_simd`.
 #[derive(Debug, Clone)]
 pub struct EcCodec {
   profile: EcProfile,
-  /// Row-major `total_cnt x data_cnt` coding matrix (top `data_cnt` rows = identity).
-  matrix: Vec<u8>,
+  inner: SimdCodec,
 }
 
 impl EcCodec {
   /// Builds a codec for `profile`.
   pub fn new(profile: EcProfile) -> EcResult<Self> {
     EcProfile::new(profile.data_cnt, profile.parity_cnt, profile.stripe_byte)?;
-    let k = usize::from(profile.data_cnt);
-    let m = usize::from(profile.parity_cnt);
-    let total = k + m;
-    let mut matrix = vec![0_u8; total * k];
-    for r in 0..k {
-      matrix[r * k + r] = 1;
-    }
-    // Cauchy block: row i in 0..m, col j in 0..k => 1 / (x_i ^ y_j)
-    // with disjoint x_i = i and y_j = m + j.
-    for i in 0..m {
-      let x = i as u8;
-      for j in 0..k {
-        let y = (m + j) as u8;
-        matrix[(k + i) * k + j] = gf::inv(x ^ y);
-      }
-    }
-    Ok(Self { profile, matrix })
+    let inner = SimdCodec::new(usize::from(profile.data_cnt), usize::from(profile.parity_cnt))
+      .map_err(map_simd_err)?;
+    Ok(Self { profile, inner })
   }
 
   /// Profile owned by this codec.
@@ -108,16 +92,15 @@ impl EcCodec {
         let copy_len = (data.len() - start).min(unit);
         slot[dst_off..dst_off + copy_len].copy_from_slice(&data[start..start + copy_len]);
       }
-      for p in 0..m {
-        let row_off = (k + p) * k;
-        let (data_part, parity_part) = shard_li.split_at_mut(k);
-        let dst = &mut parity_part[p][dst_off..dst_off + unit];
-        for (d, d_shard) in data_part.iter().enumerate() {
-          let coeff = self.matrix[row_off + d];
-          gf::mul_add_slice(dst, &d_shard[dst_off..dst_off + unit], coeff);
-        }
-      }
     }
+
+    let (data_part, parity_part) = shard_li.split_at_mut(k);
+    let data_ref: Vec<&[u8]> = data_part.iter().map(Vec::as_slice).collect();
+    let mut parity_mut: Vec<&mut [u8]> = parity_part.iter_mut().map(Vec::as_mut_slice).collect();
+    self
+      .inner
+      .encode(&data_ref, &mut parity_mut)
+      .map_err(map_simd_err)?;
     Ok(shard_li)
   }
 
@@ -125,16 +108,14 @@ impl EcCodec {
   /// original `orig_len` bytes.
   pub fn reconstruct(&self, shard_li: &mut [Option<Vec<u8>>], orig_len: usize) -> EcResult<Vec<u8>> {
     let k = usize::from(self.profile.data_cnt);
-    let m = usize::from(self.profile.parity_cnt);
-    let total = k + m;
+    let total = self.profile.total_cnt();
     if shard_li.len() != total {
       return Err(EcErr::ShardCountMismatch);
     }
 
-    let mut present_li = Vec::with_capacity(k);
-    let mut missing_li = Vec::new();
     let mut shard_len = None;
-    for (idx, slot) in shard_li.iter().enumerate() {
+    let mut present_li = Vec::with_capacity(total);
+    for slot in shard_li.iter() {
       match slot {
         Some(buf) => {
           match shard_len {
@@ -142,19 +123,10 @@ impl EcCodec {
             Some(expected) if expected != buf.len() => return Err(EcErr::ShardLenMismatch),
             Some(_) => {}
           }
-          if present_li.len() < k {
-            present_li.push(idx);
-          }
+          present_li.push(true);
         }
-        None => missing_li.push(idx),
+        None => present_li.push(false),
       }
-    }
-
-    if missing_li.len() > m {
-      return Err(EcErr::TooManyMissing {
-        missing: missing_li.len(),
-        max_parity: m,
-      });
     }
 
     let unit = self.profile.shard_stripe_byte();
@@ -163,41 +135,20 @@ impl EcCodec {
       return Err(EcErr::ShardLenMismatch);
     }
 
-    if !missing_li.is_empty() {
-      let mut sub = Vec::with_capacity(k * k);
-      for &row_idx in &present_li {
-        let base = row_idx * k;
-        sub.extend_from_slice(&self.matrix[base..base + k]);
-      }
-      let inv_sub = gf::invert_matrix(&sub, k)?;
-
-      let missing_data_li: Vec<usize> = missing_li.iter().copied().filter(|&i| i < k).collect();
-      if !missing_data_li.is_empty() {
-        let mut rebuilt_data = vec![vec![0_u8; shard_len]; missing_data_li.len()];
-        for (out_pos, &d_idx) in missing_data_li.iter().enumerate() {
-          for (col_pos, &src_idx) in present_li.iter().enumerate() {
-            let coeff = inv_sub[d_idx * k + col_pos];
-            if let Some(src_buf) = shard_li[src_idx].as_deref() {
-              gf::mul_add_slice(&mut rebuilt_data[out_pos], src_buf, coeff);
-            }
-          }
+    if present_li.iter().any(|&p| !p) {
+      let mut work: Vec<Vec<u8>> = shard_li
+        .iter()
+        .map(|slot| slot.clone().unwrap_or_else(|| vec![0_u8; shard_len]))
+        .collect();
+      let mut refs: Vec<&mut [u8]> = work.iter_mut().map(Vec::as_mut_slice).collect();
+      self
+        .inner
+        .reconstruct(&mut refs, &present_li)
+        .map_err(map_simd_err)?;
+      for (idx, buf) in work.into_iter().enumerate() {
+        if !present_li[idx] {
+          shard_li[idx] = Some(buf);
         }
-        for (d_idx, buf) in missing_data_li.into_iter().zip(rebuilt_data) {
-          shard_li[d_idx] = Some(buf);
-        }
-      }
-
-      let missing_parity_li: Vec<usize> = missing_li.into_iter().filter(|&i| i >= k).collect();
-      for p_idx in missing_parity_li {
-        let mut parity_buf = vec![0_u8; shard_len];
-        let row_off = p_idx * k;
-        for d in 0..k {
-          let coeff = self.matrix[row_off + d];
-          if let Some(src_buf) = shard_li[d].as_deref() {
-            gf::mul_add_slice(&mut parity_buf, src_buf, coeff);
-          }
-        }
-        shard_li[p_idx] = Some(parity_buf);
       }
     }
 
@@ -219,5 +170,20 @@ impl EcCodec {
       }
     }
     Ok(out)
+  }
+}
+
+fn map_simd_err(err: SimdErr) -> EcErr {
+  match err {
+    SimdErr::InvalidProfile | SimdErr::SingularMatrix => EcErr::InvalidProfile,
+    SimdErr::ShardCountMismatch { .. } => EcErr::ShardCountMismatch,
+    SimdErr::ShardLenMismatch { .. } => EcErr::ShardLenMismatch,
+    SimdErr::TooManyMissing {
+      missing,
+      max_parity,
+    } => EcErr::TooManyMissing {
+      missing,
+      max_parity,
+    },
   }
 }

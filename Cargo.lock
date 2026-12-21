@@ -569,6 +569,7 @@ name = "anydb_obj_ec"
 version = "0.1.0"
 dependencies = [
  "anydb_obj_api",
+ "ec_simd",
  "thiserror",
 ]
 
@@ -1613,6 +1614,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "ec_simd"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b7760872c4288717de00c777c4f2f49f21f3dea1f8fd9b9c6c8af5e702ebf55"
+dependencies = [
+ "fearless_simd",
+ "thiserror",
 ]
 
 [[package]]
