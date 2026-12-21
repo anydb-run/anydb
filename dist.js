@@ -187,12 +187,31 @@ const ensureTag = async (dir, name, tag, dryRun) => {
   await $({ cwd: dir })`git tag -a ${tag} -m ${`release ${tag}`}`
 }
 
+const githubHttpsFromSsh = (remote) => {
+  const prefix = 'git@github.com:'
+  if (!remote.startsWith(prefix)) return ''
+  return `https://github.com/${remote.slice(prefix.length)}`
+}
+
 const pushRepo = async (dir, name, remote, refSpecs, dryRun) => {
   if (dryRun) {
     console.log(`[dry-run][${name}] git push ${remote} ${refSpecs.join(' ')}`)
     return
   }
-  await $({ cwd: dir })`git push ${remote} ${refSpecs}`
+  const fallback = githubHttpsFromSsh(remote)
+  if (!fallback) {
+    await $({ cwd: dir })`git push ${remote} ${refSpecs}`
+    return
+  }
+  const sshRes = await $({
+    cwd: dir,
+    nothrow: true
+  })`git push ${remote} ${refSpecs}`
+  if (sshRes.exitCode === 0) return
+  console.log(
+    `[${name}] SSH push to ${remote} failed (exit ${sshRes.exitCode}); retrying via HTTPS (${fallback})...`
+  )
+  await $({ cwd: dir })`git push ${fallback} ${refSpecs}`
 }
 
 const main = async () => {
