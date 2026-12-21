@@ -237,6 +237,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_compact"
+version = "0.1.0"
+dependencies = [
+ "hio",
+ "serde",
+ "serde_nt",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_copr"
 version = "0.1.0"
 dependencies = [
@@ -499,6 +509,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_kv_compact_sched"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_compact_spi",
+ "anydb_obj_api",
+ "hio",
+]
+
+[[package]]
 name = "anydb_kv_compact_spi"
 version = "0.1.0"
 dependencies = [
@@ -506,6 +525,18 @@ dependencies = [
  "crc32fast",
  "hio",
  "thiserror",
+]
+
+[[package]]
+name = "anydb_kv_compact_worker"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_compact_sched",
+ "anydb_kv_compact_spi",
+ "anydb_obj_api",
+ "crc32fast",
+ "hio",
+ "ihash",
 ]
 
 [[package]]

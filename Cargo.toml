@@ -16,6 +16,8 @@ members = [
   "obj/pool",
   "obj/wal_rep",
   "kv/compact_spi",
+  "kv/compact_sched",
+  "kv/compact_worker",
   "kv/proto",
   "kv/copr",
   "kv/grpc",
@@ -40,6 +42,7 @@ members = [
   "app/embed",
   "app/srv",
   "app/cli",
+  "app/compact",
   "net",
   "engine/org",
   "engine/usage",
@@ -139,6 +142,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_compact_spi]
 path = "kv/compact_spi"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_compact_sched]
+path = "kv/compact_sched"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_compact_worker]
+path = "kv/compact_worker"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_proto]
@@ -278,6 +289,10 @@ version = "0.1.1"
 [workspace.dependencies.anydb_cli]
 path = "app/cli"
 version = "0.1.2"
+
+[workspace.dependencies.anydb_compact]
+path = "app/compact"
+version = "0.1.0"
 
 [workspace.dependencies.hio]
 version = "0.2.2"

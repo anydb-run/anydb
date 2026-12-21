@@ -1,0 +1,28 @@
+[package]
+name = "anydb_kv_compact_worker"
+description = "Stateless remote LSM compaction worker, ASST merger, and watermark-safe GC for anydb"
+keywords = ["compaction", "worker", "gc", "lsm", "object-storage"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["role-compact"]
+role-compact = []
+
+[dependencies]
+anydb_kv_compact_spi.workspace = true
+anydb_obj_api.workspace = true
+crc32fast.workspace = true
+ihash.workspace = true
+
+[dev-dependencies]
+anydb_kv_compact_sched.workspace = true
+hio.workspace = true

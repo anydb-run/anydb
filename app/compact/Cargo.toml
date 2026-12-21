@@ -1,0 +1,28 @@
+[package]
+name = "anydb_compact"
+description = "Standalone stateless compaction and GC daemon (anydb-compactd)"
+keywords = ["compaction", "daemon", "lsm", "gc", "anydb"]
+categories = ["database-implementations", "command-line-utilities"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "anydb-compactd"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["role-compact"]
+role-compact = []
+
+[dependencies]
+hio.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_nt.workspace = true
+thiserror.workspace = true
