@@ -33,6 +33,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.build_byte = 0;
     self.build_handle_li.clear();
     self.bucket.clear();
+    self.flat_build_keys.clear();
     self.filter = None;
     self.matched.clear();
     self.initialized = false;
@@ -433,13 +434,20 @@ impl<B: KvClient> HashJoinExec<B> {
     } else {
       None
     };
-    let matcher = ColKeyMatcher::new(chunk, &self.build_chunk_li, &key_pair_li);
+    let matcher = ColKeyMatcher::new(
+      chunk,
+      &self.build_chunk_li,
+      &key_pair_li,
+      &self.flat_build_keys,
+    );
     let mut probe_row = start.probe_row;
     let mut resume_cursor = start.cursor;
     let mut resume_found = start.found;
     while probe_row < row_cnt {
       let (mut cursor, mut found) = if resume_cursor == EMPTY_CHAIN {
-        ctx.tick(probe_row)?;
+        if probe_row & 63 == 0 {
+          ctx.tick(probe_row)?;
+        }
         let Some(hash) = hash_li.get(probe_row).copied().flatten() else {
           match self.kind {
             JoinKind::Left | JoinKind::Full => {
@@ -487,33 +495,46 @@ impl<B: KvClient> HashJoinExec<B> {
       let probe_phys_u32 = resolve_probe_phys(sel_li, probe_row)?;
       let probe_phys = probe_phys_u32 as usize;
       while cursor != EMPTY_CHAIN {
-        ctx.tick(chain_tick)?;
+        if chain_tick & 63 == 0 {
+          ctx.tick(chain_tick)?;
+        }
         chain_tick = chain_tick.saturating_add(1);
         let index = cursor as usize;
         cursor = self.bucket.next(cursor);
-        let Some(handle) = self.build_handle_li.get(index).copied() else {
-          continue;
-        };
-        let build_chunk_idx = handle.chunk as usize;
-        let build_chunk = self
-          .build_chunk_li
-          .get(build_chunk_idx)
-          .ok_or(Error::RowWidth)?;
-        let build_row = handle.row as usize;
         if self.kind.emits_build_only()
           && self.matched.get(index).copied().unwrap_or(false)
         {
           continue;
         }
-        if !matcher.eq_row(
-          probe_row,
-          probe_phys,
-          build_chunk_idx,
-          build_chunk,
-          build_row,
-        )? {
-          continue;
-        }
+        let handle = match matcher.try_eq_flat(probe_phys, index)? {
+          Some(false) => continue,
+          Some(true) => {
+            let Some(handle) = self.build_handle_li.get(index).copied() else {
+              continue;
+            };
+            handle
+          }
+          None => {
+            let Some(handle) = self.build_handle_li.get(index).copied() else {
+              continue;
+            };
+            let build_chunk_idx = handle.chunk as usize;
+            let build_chunk = self
+              .build_chunk_li
+              .get(build_chunk_idx)
+              .ok_or(Error::RowWidth)?;
+            if !matcher.eq_row(
+              probe_row,
+              probe_phys,
+              build_chunk_idx,
+              build_chunk,
+              handle.row as usize,
+            )? {
+              continue;
+            }
+            handle
+          }
+        };
         found = true;
         if let Some(slot) = self.matched.get_mut(index) {
           *slot = true;
@@ -636,7 +657,12 @@ impl<B: KvClient> HashJoinExec<B> {
     } else {
       None
     };
-    let matcher = ColKeyMatcher::new(chunk, &self.build_chunk_li, &key_pair_li);
+    let matcher = ColKeyMatcher::new(
+      chunk,
+      &self.build_chunk_li,
+      &key_pair_li,
+      &self.flat_build_keys,
+    );
     let cand_limit = DEFAULT_CHUNK_ROW_CNT.saturating_sub(1).max(1);
     let mut cand_li = Vec::with_capacity(cand_limit.min(64));
     let mut probe_row = start.probe_row;
@@ -693,32 +719,46 @@ impl<B: KvClient> HashJoinExec<B> {
         let mut next_cursor = cursor;
         cand_li.clear();
         while next_cursor != EMPTY_CHAIN && cand_li.len() < cand_limit {
-          ctx.tick(chain_tick)?;
+          if chain_tick & 63 == 0 {
+            ctx.tick(chain_tick)?;
+          }
           chain_tick = chain_tick.saturating_add(1);
           let index = next_cursor as usize;
           next_cursor = self.bucket.next(next_cursor);
-          let Some(handle) = self.build_handle_li.get(index).copied() else {
-            continue;
-          };
           if self.kind.emits_build_only()
             && self.matched.get(index).copied().unwrap_or(false)
           {
             continue;
           }
-          let build_chunk_idx = handle.chunk as usize;
-          let build_chunk = self
-            .build_chunk_li
-            .get(build_chunk_idx)
-            .ok_or(Error::RowWidth)?;
-          if !matcher.eq_row(
-            probe_row,
-            probe_phys,
-            build_chunk_idx,
-            build_chunk,
-            handle.row as usize,
-          )? {
-            continue;
-          }
+          let handle = match matcher.try_eq_flat(probe_phys, index)? {
+            Some(false) => continue,
+            Some(true) => {
+              let Some(handle) = self.build_handle_li.get(index).copied() else {
+                continue;
+              };
+              handle
+            }
+            None => {
+              let Some(handle) = self.build_handle_li.get(index).copied() else {
+                continue;
+              };
+              let build_chunk_idx = handle.chunk as usize;
+              let build_chunk = self
+                .build_chunk_li
+                .get(build_chunk_idx)
+                .ok_or(Error::RowWidth)?;
+              if !matcher.eq_row(
+                probe_row,
+                probe_phys,
+                build_chunk_idx,
+                build_chunk,
+                handle.row as usize,
+              )? {
+                continue;
+              }
+              handle
+            }
+          };
           cand_li.push(ResidualCandidate { index, handle });
         }
         if cand_li.is_empty() {

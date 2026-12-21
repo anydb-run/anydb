@@ -296,8 +296,163 @@ fn resolve_build_phys(sel_li: Option<&[u32]>, logical_row: usize) -> Result<usiz
   }
 }
 
+/// Checks whether an integer column slice fits losslessly inside signed `i64`.
+#[inline]
+const fn int_slice_fits_i64(slice: IntSlice<'_>) -> bool {
+  !matches!(slice, IntSlice::Uint8(..))
+}
+
+/// Reads one physical integer cell as `Option<i64>` without boxing a `Datum`.
+#[inline]
+fn int_slice_i64(slice: IntSlice<'_>, phys: usize) -> Result<Option<i64>> {
+  let check_null = |words: Option<&[u64]>| {
+    words.is_some_and(|w| {
+      w.get(phys / 64)
+        .is_some_and(|word| word & (1_u64 << (phys % 64)) != 0)
+    })
+  };
+  match slice {
+    IntSlice::Int1(s, w) => {
+      if check_null(w) {
+        return Ok(None);
+      }
+      Ok(Some(i64::from(*s.get(phys).ok_or(Error::RowWidth)?)))
+    }
+    IntSlice::Int2(s, w) => {
+      if check_null(w) {
+        return Ok(None);
+      }
+      Ok(Some(i64::from(*s.get(phys).ok_or(Error::RowWidth)?)))
+    }
+    IntSlice::Int4(s, w) => {
+      if check_null(w) {
+        return Ok(None);
+      }
+      Ok(Some(i64::from(*s.get(phys).ok_or(Error::RowWidth)?)))
+    }
+    IntSlice::Int8(s, w) => {
+      if check_null(w) {
+        return Ok(None);
+      }
+      Ok(Some(*s.get(phys).ok_or(Error::RowWidth)?))
+    }
+    IntSlice::Uint1(s, w) => {
+      if check_null(w) {
+        return Ok(None);
+      }
+      Ok(Some(i64::from(*s.get(phys).ok_or(Error::RowWidth)?)))
+    }
+    IntSlice::Uint2(s, w) => {
+      if check_null(w) {
+        return Ok(None);
+      }
+      Ok(Some(i64::from(*s.get(phys).ok_or(Error::RowWidth)?)))
+    }
+    IntSlice::Uint4(s, w) => {
+      if check_null(w) {
+        return Ok(None);
+      }
+      Ok(Some(i64::from(*s.get(phys).ok_or(Error::RowWidth)?)))
+    }
+    IntSlice::Uint8(..) => Err(Error::RowWidth),
+  }
+}
+
+/// Contiguous flattened integer build keys aligned 1-to-1 with `build_handle_li`.
+///
+/// Reduces single/dual-integer probe chain walks from 6 pointer hops down to
+/// direct array indexing with zero per-probe-chunk heap allocation.
+#[derive(Default)]
+enum FlatBuildKeys {
+  #[default]
+  None,
+  SingleI64(Vec<i64>),
+  DualI64(Vec<(i64, i64)>),
+}
+
+impl FlatBuildKeys {
+  fn clear(&mut self) {
+    *self = Self::None;
+  }
+
+  fn build(build_chunk_li: &[DataChunk], build_key_li: &[ScalarExpr], row_cnt: usize) -> Self {
+    if build_chunk_li.is_empty() || row_cnt == 0 {
+      return Self::None;
+    }
+    match build_key_li {
+      [ScalarExpr::Col(b0)] => {
+        let mut out = Vec::with_capacity(row_cnt);
+        for chunk in build_chunk_li {
+          let Some(slice) = chunk.lane(*b0).and_then(IntSlice::from_lane) else {
+            return Self::None;
+          };
+          if !int_slice_fits_i64(slice) {
+            return Self::None;
+          }
+          let sel = chunk.sel_row_li();
+          for row in 0..chunk.row_len() {
+            let Ok(phys) = resolve_build_phys(sel, row) else {
+              return Self::None;
+            };
+            match int_slice_i64(slice, phys) {
+              Ok(Some(v)) => out.push(v),
+              Ok(None) => out.push(0),
+              Err(_) => return Self::None,
+            }
+          }
+        }
+        Self::SingleI64(out)
+      }
+      [ScalarExpr::Col(b0), ScalarExpr::Col(b1)] => {
+        let mut out = Vec::with_capacity(row_cnt);
+        for chunk in build_chunk_li {
+          let (Some(s0), Some(s1)) = (
+            chunk.lane(*b0).and_then(IntSlice::from_lane),
+            chunk.lane(*b1).and_then(IntSlice::from_lane),
+          ) else {
+            return Self::None;
+          };
+          if !int_slice_fits_i64(s0) || !int_slice_fits_i64(s1) {
+            return Self::None;
+          }
+          let sel = chunk.sel_row_li();
+          for row in 0..chunk.row_len() {
+            let Ok(phys) = resolve_build_phys(sel, row) else {
+              return Self::None;
+            };
+            match (int_slice_i64(s0, phys), int_slice_i64(s1, phys)) {
+              (Ok(Some(v0)), Ok(Some(v1))) => out.push((v0, v1)),
+              (Ok(_), Ok(_)) => out.push((0, 0)),
+              _ => return Self::None,
+            }
+          }
+        }
+        Self::DualI64(out)
+      }
+      _ => Self::None,
+    }
+  }
+
+  fn byte(&self) -> usize {
+    match self {
+      Self::None => 0,
+      Self::SingleI64(v) => v.capacity().saturating_mul(size_of::<i64>()),
+      Self::DualI64(v) => v.capacity().saturating_mul(size_of::<(i64, i64)>()),
+    }
+  }
+}
+
 /// Pre-resolved zero-`Datum` integer key matching strategy.
 enum ColKeyMatchKind<'a> {
+  FlatSingleInt {
+    probe: IntSlice<'a>,
+    build_k: &'a [i64],
+  },
+  FlatDualInt {
+    probe0: IntSlice<'a>,
+    probe1: IntSlice<'a>,
+    build_k2: &'a [(i64, i64)],
+  },
   SingleInt {
     probe: IntSlice<'a>,
     build_li: Vec<Option<IntSlice<'a>>>,
@@ -323,9 +478,35 @@ impl<'a> ColKeyMatcher<'a> {
     probe_chunk: &'a DataChunk,
     build_chunk_li: &'a [DataChunk],
     key_pair_li: &'a [(usize, usize)],
+    flat_keys: &'a FlatBuildKeys,
   ) -> Self {
-    let kind = match key_pair_li {
-      [(probe_col, build_col)] => probe_chunk
+    let kind = match (key_pair_li, flat_keys) {
+      ([(probe_col, _)], FlatBuildKeys::SingleI64(build_k)) => probe_chunk
+        .lane(*probe_col)
+        .and_then(IntSlice::from_lane)
+        .filter(|s| int_slice_fits_i64(*s))
+        .map_or(ColKeyMatchKind::General, |probe| ColKeyMatchKind::FlatSingleInt {
+          probe,
+          build_k,
+        }),
+      ([(p0, _), (p1, _)], FlatBuildKeys::DualI64(build_k2)) => match (
+        probe_chunk
+          .lane(*p0)
+          .and_then(IntSlice::from_lane)
+          .filter(|s| int_slice_fits_i64(*s)),
+        probe_chunk
+          .lane(*p1)
+          .and_then(IntSlice::from_lane)
+          .filter(|s| int_slice_fits_i64(*s)),
+      ) {
+        (Some(probe0), Some(probe1)) => ColKeyMatchKind::FlatDualInt {
+          probe0,
+          probe1,
+          build_k2,
+        },
+        _ => ColKeyMatchKind::General,
+      },
+      ([(probe_col, build_col)], _) => probe_chunk
         .lane(*probe_col)
         .and_then(IntSlice::from_lane)
         .map_or(ColKeyMatchKind::General, |probe| {
@@ -335,7 +516,7 @@ impl<'a> ColKeyMatcher<'a> {
             .collect();
           ColKeyMatchKind::SingleInt { probe, build_li }
         }),
-      [(p0, b0), (p1, b1)] => match (
+      ([(p0, b0), (p1, b1)], _) => match (
         probe_chunk.lane(*p0).and_then(IntSlice::from_lane),
         probe_chunk.lane(*p1).and_then(IntSlice::from_lane),
       ) {
@@ -366,6 +547,39 @@ impl<'a> ColKeyMatcher<'a> {
     }
   }
 
+  /// Fast flattened equality check requiring zero `build_handle_li` / `build_chunk_li` reads.
+  #[inline]
+  fn try_eq_flat(&self, probe_phys: usize, build_idx: usize) -> Result<Option<bool>> {
+    match &self.kind {
+      ColKeyMatchKind::FlatSingleInt { probe, build_k } => {
+        let Some(&bk) = build_k.get(build_idx) else {
+          return Ok(Some(false));
+        };
+        let Some(pk) = int_slice_i64(*probe, probe_phys)? else {
+          return Ok(Some(false));
+        };
+        Ok(Some(pk == bk))
+      }
+      ColKeyMatchKind::FlatDualInt {
+        probe0,
+        probe1,
+        build_k2,
+      } => {
+        let Some(&(b0, b1)) = build_k2.get(build_idx) else {
+          return Ok(Some(false));
+        };
+        let (Some(p0), Some(p1)) = (
+          int_slice_i64(*probe0, probe_phys)?,
+          int_slice_i64(*probe1, probe_phys)?,
+        ) else {
+          return Ok(Some(false));
+        };
+        Ok(Some(p0 == b0 && p1 == b1))
+      }
+      _ => Ok(None),
+    }
+  }
+
   #[inline]
   fn eq_row(
     &self,
@@ -376,6 +590,7 @@ impl<'a> ColKeyMatcher<'a> {
     build_row: usize,
   ) -> Result<bool> {
     match &self.kind {
+      ColKeyMatchKind::FlatSingleInt { .. } | ColKeyMatchKind::FlatDualInt { .. } => {}
       ColKeyMatchKind::SingleInt { probe, build_li } => {
         if let Some(Some(build)) = build_li.get(build_chunk_idx) {
           let build_phys = resolve_build_phys(build_chunk.sel_row_li(), build_row)?;
@@ -460,6 +675,7 @@ impl<B: KvClient> HashJoinExec<B> {
           .saturating_mul(size_of::<DataChunk>()),
       )
       .saturating_add(self.bucket.byte())
+      .saturating_add(self.flat_build_keys.byte())
       .saturating_add(self.matched.capacity())
       .saturating_add(
         self

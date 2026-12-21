@@ -145,6 +145,7 @@ impl<B: KvClient> HashJoinExec<B> {
       build_byte: 0,
       build_handle_li: Vec::new(),
       bucket: FlatHashTable::new(0),
+      flat_build_keys: FlatBuildKeys::None,
       exact_int_hash,
       filter: None,
       matched: Vec::new(),
@@ -251,6 +252,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.build_chunk_li.clear();
     self.build_handle_li.clear();
     self.bucket.release();
+    self.flat_build_keys.clear();
     self.matched.clear();
     self.null_build_idx_li.clear();
     self.pending_probe = None;
@@ -293,6 +295,7 @@ impl<B: KvClient> HashJoinExec<B> {
       manager = manager.with_collation_is_binary(self.collation_is_binary);
       let accumulated_li = take(&mut self.build_chunk_li);
       self.bucket.release();
+      self.flat_build_keys.clear();
       self.build_byte = 0;
       self.null_build_idx_li = Vec::new();
       self.build_handle_li = Vec::new();
@@ -434,6 +437,11 @@ impl<B: KvClient> HashJoinExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let Some(mut build_spill) = self.parallel.remote_build_spill.take() else {
+      self.flat_build_keys = FlatBuildKeys::build(
+        &self.build_chunk_li,
+        &self.build_key_li,
+        self.build_handle_li.len(),
+      );
       self.filter = self.build_runtime_filter(self.work_mem.max(1), ctx).await?;
       self.initialized = true;
       return Ok(());

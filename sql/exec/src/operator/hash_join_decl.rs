@@ -137,6 +137,8 @@ pub struct HashJoinExec<B: KvClient = TiKvClient> {
   build_byte: usize,
   build_handle_li: Vec<RowHandle>,
   bucket: FlatHashTable,
+  /// Contiguous integer build keys aligned with `build_handle_li`.
+  flat_build_keys: FlatBuildKeys,
   /// Hash integer keys exactly when build and probe share an integer domain.
   exact_int_hash: bool,
   filter: Option<Box<RuntimeFilter>>,

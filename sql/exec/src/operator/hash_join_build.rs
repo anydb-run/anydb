@@ -175,21 +175,22 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(())
   }
 
-  /// Projects one incoming build batch onto the retained build columns.
+  /// Projects one incoming build batch onto the retained columns in `O(cols)`.
   fn project_build_chunk(&self, chunk: DataChunk) -> Result<DataChunk> {
     if !self.build_proj_active() {
       return Ok(chunk);
     }
-    let row_len = chunk.row_len();
-    let mut col_li = Vec::with_capacity(self.build_keep_col_li.len());
+    let (lane_li, row_cnt, sel_row_li) = chunk.take_lane_li();
+    let mut slot_li: Vec<Option<ColumnVec>> = lane_li.into_iter().map(Some).collect();
+    let mut out_lane_li = Vec::with_capacity(self.build_keep_col_li.len());
     for &orig in &self.build_keep_col_li {
-      let mut values = Vec::with_capacity(row_len);
-      for row in 0..row_len {
-        values.push(chunk.owned(row, orig).ok_or(Error::RowWidth)?);
-      }
-      col_li.push(values);
+      let lane = slot_li
+        .get_mut(orig)
+        .and_then(Option::take)
+        .ok_or(Error::RowWidth)?;
+      out_lane_li.push(lane);
     }
-    DataChunk::from_column(self.build_proj_ty.clone(), col_li)
+    DataChunk::from_lane_li(self.build_proj_ty.clone(), out_lane_li, row_cnt, sel_row_li)
   }
 
   /// Copies one original build column value from a stored build chunk.
@@ -244,6 +245,7 @@ impl<B: KvClient> HashJoinExec<B> {
         // Release the resident bucket, handles and match metadata before
         // partitioning so Grace buffers do not overlap the old build state.
         self.bucket.release();
+        self.flat_build_keys.clear();
         self.build_byte = 0;
         self.null_build_idx_li = Vec::new();
         self.build_handle_li = Vec::new();
@@ -277,6 +279,11 @@ impl<B: KvClient> HashJoinExec<B> {
       self.initialized = true;
       return Ok(());
     }
+    self.flat_build_keys = FlatBuildKeys::build(
+      &self.build_chunk_li,
+      &self.build_key_li,
+      self.build_handle_li.len(),
+    );
     self.filter = self.build_runtime_filter(work_mem, ctx).await?;
     self.push_probe_runtime_filter();
     self.initialized = true;

@@ -43,6 +43,26 @@ fn released_table_peak_after_push_matches_fresh_table() {
 }
 
 #[test]
+fn flat_hash_table_head_insert_duplicates_and_grow() {
+  let mut hashes: Vec<Option<u64>> = Vec::new();
+  for k in 0..120_u64 {
+    hashes.push(Some(k * 17 + 3));
+    if k % 5 == 0 {
+      hashes.push(None);
+      hashes.push(Some(k * 17 + 3));
+    }
+  }
+  let mut table = FlatHashTable::new(0);
+  table.push_many(&hashes);
+  assert!(table.byte() > 0);
+  assert!(table.peak_after_push_byte(64) >= table.byte());
+  // Releasing keeps peak estimate aligned with a fresh empty table.
+  table.release();
+  let fresh = FlatHashTable::new(0);
+  assert_eq!(table.peak_after_push_byte(200), fresh.peak_after_push_byte(200));
+}
+
+#[test]
 fn seed_rows_and_capacity_share_the_writer_budget() {
   let row_li = vec![vec![OwnedDatum::Int8(1)]];
   let retained = setop_row_li_byte(&row_li, 16);
