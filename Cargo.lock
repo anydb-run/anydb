@@ -1282,6 +1282,7 @@ dependencies = [
  "ihash",
  "log",
  "log_init",
+ "sd_reload",
  "serde",
  "serde_nt",
  "thiserror",

@@ -22,7 +22,7 @@ default = ["role-compact"]
 role-compact = []
 
 [dependencies]
-sd_reload = "0.2.0"
+sd_reload.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true
 thiserror.workspace = true

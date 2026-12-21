@@ -75,6 +75,7 @@ anydb_plugin = { workspace = true, default-features = false }
 anydb_plugin_spi.workspace = true
 ihash.workspace = true
 log_init.workspace = true
+sd_reload.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true
 thiserror.workspace = true
@@ -109,3 +110,7 @@ path = "tests/tls_test.rs"
 [[test]]
 name = "wire_test"
 path = "tests/wire_test.rs"
+
+[[test]]
+name = "reload_test"
+path = "tests/reload_test.rs"

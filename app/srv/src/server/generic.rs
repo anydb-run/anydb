@@ -1,6 +1,6 @@
 //! Non-PostgreSQL engine listener assembly.
 
-use core::{cell::RefCell, future::Future, num::NonZeroU16};
+use core::{cell::RefCell, future::Future, num::NonZeroU16, time::Duration};
 use std::{env, rc::Rc};
 
 use anydb::{RuntimeMetric, module_li, runtime::unique_node_id};
@@ -17,6 +17,7 @@ use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
+  reload::spawn_reload_watcher,
   server::{
     bootstrap::{
       ListenerHandle, ServerBootstrap, await_listener_li, finalize_core_outcome,
@@ -222,6 +223,11 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
         spawn_stop_bridge(stop.clone(), my_rx, external_rx);
         if ctx.core_idx == 0 {
           spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
+          spawn_reload_watcher(
+            stop.clone(),
+            signal_tx_li.clone(),
+            Duration::from_millis(worker_cfg.shutdown_grace_ms),
+          );
           boot.spawn_admin(
             worker_cfg.admin_listen,
             AdminState::new(boot.snapshot(node_id, 0), None, None, Some(stat_rx)),

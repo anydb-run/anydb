@@ -565,6 +565,9 @@ version = "1.0.0"
 [workspace.dependencies.rcgen]
 version = "0.14.12"
 
+[workspace.dependencies.sd_reload]
+version = "0.2.0"
+
 [workspace.dependencies.regex]
 version = "1.13.2"
 

@@ -1,5 +1,6 @@
 //! Pinned `N + 1` topology: one Infra core plus PostgreSQL SQL workers.
 
+use core::time::Duration;
 use std::rc::Rc;
 
 use anydb::cluster::{EmbedClusterHook, PeerDbReq};
@@ -27,6 +28,7 @@ use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
   error::{Error, Result},
+  reload::spawn_reload_watcher,
   server::{
     bootstrap::{
       ServerBootstrap, finalize_core_outcome, spawn_signal_fanout, spawn_stop_bridge, stat_bus,
@@ -247,6 +249,11 @@ pub(crate) fn topology_until_with_plugin_set(
         let stop = boot.stop().clone();
         if idx == 1 {
           spawn_signal_fanout(stop.clone(), stop_tx_li.clone());
+          spawn_reload_watcher(
+            stop.clone(),
+            stop_tx_li.clone(),
+            Duration::from_millis(worker_cfg.shutdown_grace_ms),
+          );
         }
         spawn_stop_bridge(stop.clone(), my_stop_rx, external_rx);
         let core_stop_tx_li = stop_tx_li.clone();

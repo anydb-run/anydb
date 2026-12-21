@@ -10,6 +10,7 @@ pub mod app;
 pub mod config;
 pub mod error;
 pub mod net_tune;
+pub mod reload;
 pub mod server;
 
 pub use config::DaemonCfg;
