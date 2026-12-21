@@ -266,6 +266,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_cluster_consensus"
+version = "0.1.0"
+dependencies = [
+ "anydb_cluster_hash",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_cluster_hash"
+version = "0.1.0"
+dependencies = [
+ "ihash",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_cluster_hlc"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_spi",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_cluster_route"
+version = "0.1.0"
+dependencies = [
+ "anydb_cluster_hash",
+ "anydb_cluster_topo",
+ "anydb_obj_api",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_cluster_topo"
+version = "0.1.0"
+dependencies = [
+ "anydb_cluster_hash",
+ "anydb_obj_api",
+ "ihash",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_compact"
 version = "0.1.0"
 dependencies = [

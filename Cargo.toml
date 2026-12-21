@@ -20,6 +20,11 @@ members = [
   "cache/mem",
   "cache/disk",
   "cache/hybrid",
+  "cluster/hlc",
+  "cluster/hash",
+  "cluster/consensus",
+  "cluster/topo",
+  "cluster/route",
   "kv/spi",
   "kv/compact_spi",
   "kv/compact_sched",
@@ -170,6 +175,26 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_cache_hybrid]
 path = "cache/hybrid"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cluster_hlc]
+path = "cluster/hlc"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cluster_hash]
+path = "cluster/hash"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cluster_consensus]
+path = "cluster/consensus"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cluster_topo]
+path = "cluster/topo"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cluster_route]
+path = "cluster/route"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_spi]
