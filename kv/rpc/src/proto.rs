@@ -1,0 +1,171 @@
+//! `icode` wire messages and structured `StaleEpoch` hint encoding for shard KV RPC.
+
+use anydb_cluster_hash::{NodeId, ShardId};
+use anydb_obj_api::Epoch;
+use thiserror::Error;
+
+/// Service identifier for shard KV internal RPCs.
+pub const SVC_KV: u32 = 0x20;
+/// `get(shard, epoch, key) -> Option<val>`.
+pub const M_GET: u32 = 1;
+/// `put(shard, epoch, key, val) -> ()`.
+pub const M_PUT: u32 = 2;
+/// `delete(shard, epoch, key) -> ()`.
+pub const M_DELETE: u32 = 3;
+/// `scan(shard, epoch, start, end, reverse, limit) -> Vec<(key, val)>`.
+pub const M_SCAN: u32 = 4;
+
+/// Status code indicating a shard ownership epoch mismatch with optional `hint_owner`.
+pub const ERR_STALE_EPOCH: u16 = 1;
+/// Status code indicating the target shard is not hosted locally.
+pub const ERR_NOT_HELD: u16 = 2;
+/// Status code for generic internal KV RPC failures.
+pub const ERR_INTERNAL: u16 = 3;
+
+/// Structured KV RPC error carrying routing hints on failover.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum KvRpcErr {
+  /// Target node rejected the call because shard ownership moved to a newer epoch.
+  #[error("stale epoch for {shard}, expected {expected}")]
+  StaleEpoch {
+    /// Target shard id.
+    shard: ShardId,
+    /// Authoritative epoch reported by the server.
+    expected: Epoch,
+    /// Optional replacement owner hint for fast client refresh.
+    hint_owner: Option<NodeId>,
+  },
+  /// Target shard is not hosted on the responding node.
+  #[error("shard {0} not held")]
+  NotHeld(ShardId),
+  /// Transport or backend error message.
+  #[error("kv rpc error: {0}")]
+  Internal(Box<str>),
+}
+
+/// Request message for `M_GET`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvGetReq {
+  /// Target shard id.
+  pub shard_id: u64,
+  /// Caller-expected shard epoch.
+  pub epoch: u64,
+  /// Key bytes.
+  pub key: Vec<u8>,
+}
+
+/// Response message for `M_GET`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvGetResp {
+  /// `true` when `val` is present.
+  pub found: bool,
+  /// Value bytes when `found` is `true`.
+  pub val: Vec<u8>,
+}
+
+/// Request message for `M_PUT`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvPutReq {
+  /// Target shard id.
+  pub shard_id: u64,
+  /// Caller-expected shard epoch.
+  pub epoch: u64,
+  /// Key bytes.
+  pub key: Vec<u8>,
+  /// Value bytes.
+  pub val: Vec<u8>,
+}
+
+/// Request message for `M_DELETE`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvDeleteReq {
+  /// Target shard id.
+  pub shard_id: u64,
+  /// Caller-expected shard epoch.
+  pub epoch: u64,
+  /// Key bytes.
+  pub key: Vec<u8>,
+}
+
+/// Request message for `M_SCAN`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvScanReq {
+  /// Target shard id.
+  pub shard_id: u64,
+  /// Caller-expected shard epoch.
+  pub epoch: u64,
+  /// Inclusive lower bound.
+  pub start: Vec<u8>,
+  /// Exclusive upper bound (empty means unbounded).
+  pub end: Vec<u8>,
+  /// Scan descending when `true`.
+  pub reverse: bool,
+  /// Maximum items returned.
+  pub limit: u32,
+}
+
+/// Single key/value entry inside [`KvScanResp`].
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvScanItem {
+  /// Key bytes.
+  pub key: Vec<u8>,
+  /// Value bytes.
+  pub val: Vec<u8>,
+}
+
+/// Response message for `M_SCAN`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvScanResp {
+  /// Ordered key/value pairs matching the scan bounds.
+  pub item_li: Vec<KvScanItem>,
+}
+
+/// Empty acknowledgement payload for `M_PUT` and `M_DELETE`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvAck {
+  /// Always `true`.
+  pub ok: bool,
+}
+
+/// Encodes [`KvRpcErr`] into `(status_code, status_message)` for `hio_rpc`.
+pub fn encode_err(err: &KvRpcErr) -> (u16, String) {
+  match err {
+    KvRpcErr::StaleEpoch {
+      shard,
+      expected,
+      hint_owner,
+    } => {
+      let hint = hint_owner.map_or(0_u64, |n| n.0);
+      let has_hint = u8::from(hint_owner.is_some());
+      (
+        ERR_STALE_EPOCH,
+        format!("{}:{}:{has_hint}:{hint}", shard.0, expected.0),
+      )
+    }
+    KvRpcErr::NotHeld(shard) => (ERR_NOT_HELD, shard.0.to_string()),
+    KvRpcErr::Internal(msg) => (ERR_INTERNAL, msg.as_ref().to_owned()),
+  }
+}
+
+/// Decodes `(status_code, status_message)` back into [`KvRpcErr`].
+pub fn decode_err(code: u16, msg: &str) -> KvRpcErr {
+  match code {
+    ERR_STALE_EPOCH => {
+      let mut parts = msg.split(':');
+      let shard = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+      let expected = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+      let has_hint = parts.next() == Some("1");
+      let hint = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+      KvRpcErr::StaleEpoch {
+        shard: ShardId(shard),
+        expected: Epoch(expected),
+        hint_owner: if has_hint { Some(NodeId(hint)) } else { None },
+      }
+    }
+    ERR_NOT_HELD => {
+      let shard = msg.parse().unwrap_or(0);
+      KvRpcErr::NotHeld(ShardId(shard))
+    }
+    _ => KvRpcErr::Internal(Box::from(msg)),
+  }
+}

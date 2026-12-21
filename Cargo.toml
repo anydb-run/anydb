@@ -29,6 +29,8 @@ members = [
   "kv/format",
   "kv/lsm",
   "kv/txn",
+  "kv/shard",
+  "kv/rpc",
   "kv/compact_spi",
   "kv/compact_sched",
   "kv/compact_worker",
@@ -214,6 +216,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_txn]
 path = "kv/txn"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_shard]
+path = "kv/shard"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_rpc]
+path = "kv/rpc"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_compact_spi]

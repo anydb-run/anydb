@@ -687,6 +687,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_kv_rpc"
+version = "0.1.0"
+dependencies = [
+ "anydb_cache_disk",
+ "anydb_cache_hybrid",
+ "anydb_cluster_hash",
+ "anydb_cluster_route",
+ "anydb_cluster_topo",
+ "anydb_kv_shard",
+ "anydb_obj_api",
+ "hio",
+ "hio_quic_plain",
+ "hio_rpc",
+ "hio_trait",
+ "icode",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_kv_shard"
+version = "0.1.0"
+dependencies = [
+ "anydb_cache_disk",
+ "anydb_cache_hybrid",
+ "anydb_cluster_hash",
+ "anydb_cluster_topo",
+ "anydb_kv_format",
+ "anydb_kv_lsm",
+ "anydb_obj_api",
+ "hio",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_kv_spi"
 version = "0.1.0"
 dependencies = [

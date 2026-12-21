@@ -1,0 +1,32 @@
+[package]
+name = "anydb_kv_rpc"
+description = "Sharded KV RPC server and auto-routing client over hio_rpc and ClusterRouter for anydb"
+keywords = ["kv", "rpc", "quic", "routing", "icode"]
+categories = ["database-implementations", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_cluster_hash.workspace = true
+anydb_cluster_route.workspace = true
+anydb_cluster_topo.workspace = true
+anydb_kv_shard.workspace = true
+anydb_obj_api.workspace = true
+hio_quic_plain.workspace = true
+hio_rpc.workspace = true
+hio_trait.workspace = true
+icode.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_cache_disk.workspace = true
+anydb_cache_hybrid.workspace = true
+hio = { workspace = true, features = ["udp", "net", "macro"] }
