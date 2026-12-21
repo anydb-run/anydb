@@ -23,10 +23,10 @@ use hio::{
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Expected foreground group identifier matching `anydb_grpc::sched::OLTP_GROUP`.
-const OLTP_GROUP_ID: u8 = 1;
-/// Expected background group identifier matching `anydb_grpc::sched::BACKGROUND_GROUP`.
-const BACKGROUND_GROUP_ID: u8 = 2;
+/// Expected foreground group identifier (`SchedGroup::DEFAULT`).
+const OLTP_GROUP_ID: u8 = 0;
+/// Expected background group identifier (`1`, 1:4 ratio against `DEFAULT_SHARE`).
+const BACKGROUND_GROUP_ID: u8 = 1;
 
 /// Fake auth plane recording the scheduling group that drives `flush_grace`.
 struct RecordingLeaseAuth {
@@ -108,9 +108,9 @@ fn serve_instance_installs_two_level_shares_and_preserves_org_groups() -> TestRe
     sleep(Duration::from_millis(100)).await;
     let oltp = SchedGroup::from_raw(OLTP_GROUP_ID).ok_or("missing oltp group")?;
     let bg = SchedGroup::from_raw(BACKGROUND_GROUP_ID).ok_or("missing background group")?;
-    assert_eq!(group_share(oltp), 4_000);
-    assert_eq!(group_share(bg), 1_000);
-    assert!(group_share(oltp) > group_share(bg));
+    assert_eq!(group_share(oltp), DEFAULT_SHARE);
+    assert_eq!(group_share(bg), 250);
+    assert_eq!(group_share(oltp), group_share(bg) * 4);
     // Per-organization WFQ slots `3..=7` stay untouched at DEFAULT_SHARE.
     for raw_id in 3_u8..=7 {
       if let Some(org_group) = SchedGroup::from_raw(raw_id) {
