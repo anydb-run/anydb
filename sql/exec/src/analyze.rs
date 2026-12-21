@@ -20,7 +20,7 @@ use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_tuple::{KeyDatum, decode as decode_key_datum, encode_i64};
 use hio::sync::Mutex;
-use ihash::{HashMap, HashMapExt, IHasher};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, IHasher};
 use prost::Message as _;
 
 use crate::{

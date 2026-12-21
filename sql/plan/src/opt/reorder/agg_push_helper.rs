@@ -2,17 +2,21 @@
 
 use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_sql_ir::JoinKind;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   ReorderContext,
   agg_pushdown::{PendingAgg, PushedSubtree},
   cost::{col_source_li, estimate_group_cnt, estimate_subtree_row_cnt},
+  selectivity::estimate_join_on_selectivity,
   tree::node_width,
 };
 use crate::{
   catalog::StatsCatalogSpi,
-  ir::{AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
+  ir::{
+    AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot,
+  },
   opt::{
     keyrange::is_lossless_widening_cast,
     predicate_pushdown::is_pushdown_safe_expr,
@@ -20,12 +24,49 @@ use crate::{
   },
 };
 
+/// Computes the downstream join survival ratio `(0, 1]` for each child of `join`.
+///
+/// Outer-preserving sides (`LEFT` of `LEFT JOIN`, `RIGHT` of `RIGHT JOIN`)
+/// keep `parent_survival` unchanged because unmatched rows survive the join.
+pub(super) fn join_child_survivals(
+  plan: &PlanRef<'_>,
+  join: &JoinNode,
+  parent_survival: f64,
+  stats: &dyn StatsCatalogSpi,
+) -> (f64, f64) {
+  let left_filter = join.kind != JoinKind::Left;
+  let right_filter = join.kind != JoinKind::Right;
+  if !left_filter && !right_filter {
+    return (parent_survival, parent_survival);
+  }
+  let mut src_memo = HashMap::new();
+  let left_src_li = col_source_li(plan, join.left, &mut src_memo);
+  let right_src_li = col_source_li(plan, join.right, &mut src_memo);
+  let join_sel = join.on.map_or(1.0, |on| {
+    estimate_join_on_selectivity(plan, on, &left_src_li, &right_src_li, stats)
+  });
+  let left_survival = if left_filter {
+    let peer_rows = estimate_subtree_row_cnt(plan, join.right, stats);
+    (parent_survival * (peer_rows * join_sel).clamp(1e-9, 1.0)).clamp(1e-9, 1.0)
+  } else {
+    parent_survival
+  };
+  let right_survival = if right_filter {
+    let peer_rows = estimate_subtree_row_cnt(plan, join.left, stats);
+    (parent_survival * (peer_rows * join_sel).clamp(1e-9, 1.0)).clamp(1e-9, 1.0)
+  } else {
+    parent_survival
+  };
+  (left_survival, right_survival)
+}
+
 pub(super) fn try_place_partial_agg(
   plan: &mut PlanIr,
   target_id: PlanId,
   req_gby_cols: &[u32],
   agg_items: &[PendingAgg],
   slot_ty: &HashMap<u32, ExprTy>,
+  join_survival: f64,
   ctx: &ReorderContext<'_>,
 ) -> Option<PushedSubtree> {
   if ctx.dml_cte_set.contains(&target_id)
@@ -54,7 +95,7 @@ pub(super) fn try_place_partial_agg(
       let slot_usize: Vec<usize> = req_gby_cols.iter().map(|&s| s as usize).collect();
       let est_groups = estimate_group_cnt(child_rows, &slot_usize, &src_li, ctx.stats)?;
       let out_width = req_gby_cols.len() + agg_items.len();
-      if !partial_agg_profitable(child_rows, est_groups, width, out_width) {
+      if !partial_agg_profitable(child_rows, est_groups, width, out_width, join_survival) {
         return None;
       }
     }
@@ -135,30 +176,58 @@ pub(super) fn try_place_partial_agg(
 
 /// Compares estimated execution cost with and without a partial aggregate on
 /// one join input (aligned with the `cost.rs` unit scale: `0.01` per row and
-/// `0.1` fixed operator overhead), accounting for hash-table build/probe work,
-/// downstream join input/output shrinkage, row-width narrowing and final
-/// aggregate input savings.
+/// `0.1` fixed operator overhead), accounting for selective downstream joins,
+/// cache/spill overhead on high-cardinality group tables, row-width narrowing
+/// and final aggregate input savings.
 fn partial_agg_profitable(
   child_rows: f64,
   est_groups: f64,
   in_width: usize,
   out_width: usize,
+  join_survival: f64,
 ) -> bool {
   const OP_FIXED_COST: f64 = 0.1;
   const HASH_ROW_COST: f64 = 0.01;
+  const HASH_GROUP_BUILD_COST: f64 = 0.02;
+  const HASH_CACHE_GROUP_LIMIT: f64 = 16_384.0;
+  const HIGH_GROUP_PENALTY_SLOPE: f64 = 0.5;
   const JOIN_BASE_COST: f64 = 0.01;
   const WIDTH_WEIGHT: f64 = 0.1;
+  const MIN_SURVIVAL_GAIN: f64 = 4.0;
 
   let rows = child_rows.max(1.0);
   let groups = est_groups.clamp(1.0, rows);
+  let survival = join_survival.clamp(1e-9, 1.0);
+  let post_join_rows = (rows * survival).max(1.0);
+
+  // When a selective peer join already shrinks surviving rows near or below
+  // the partial group count, aggregating before the join wastes CPU/memory
+  // and risks spilling a large hash table whose groups are mostly discarded.
+  if survival < 1.0 && post_join_rows <= groups * MIN_SURVIVAL_GAIN {
+    return false;
+  }
+
   let w_in = in_width.max(1) as f64;
   let w_out = out_width.max(1) as f64;
   let join_in_row = JOIN_BASE_COST * WIDTH_WEIGHT.mul_add(w_in, 1.0);
   let join_out_row = JOIN_BASE_COST * WIDTH_WEIGHT.mul_add(w_out, 1.0);
+  let group_factor = if groups > HASH_CACHE_GROUP_LIMIT {
+    HIGH_GROUP_PENALTY_SLOPE.mul_add((groups / HASH_CACHE_GROUP_LIMIT).log2(), 1.0)
+  } else {
+    1.0
+  };
 
-  let no_push_cost = rows * (2.0 * join_in_row + HASH_ROW_COST);
-  let partial_agg_cost = OP_FIXED_COST + (rows + groups) * HASH_ROW_COST;
-  let push_cost = partial_agg_cost + groups * (2.0 * join_out_row + HASH_ROW_COST);
+  let no_push_final_groups = groups.min(post_join_rows);
+  let no_push_cost = rows * join_in_row
+    + post_join_rows * (join_in_row + HASH_ROW_COST)
+    + no_push_final_groups * HASH_GROUP_BUILD_COST;
+  let partial_agg_cost = OP_FIXED_COST
+    + rows * HASH_ROW_COST * group_factor
+    + groups * HASH_GROUP_BUILD_COST * group_factor;
+  let post_join_after_push = (groups * survival).max(1.0);
+  let push_cost = partial_agg_cost
+    + groups * join_out_row
+    + post_join_after_push * (join_out_row + HASH_ROW_COST);
   push_cost < no_push_cost
 }
 
@@ -388,6 +457,16 @@ fn subtree_has_table_stat(plan: &PlanRef<'_>, root: PlanId, stats: &dyn StatsCat
     }
   }
   false
+}
+
+pub(super) fn expr_has_or(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut found = false;
+  visit_expr(plan, root, &mut |_, node| {
+    if matches!(node, ExprNode::Or(..)) {
+      found = true;
+    }
+  });
+  found
 }
 
 pub(super) const fn agg_out_ty(func: AggFunc, arg_ty: Option<SqlType>) -> SqlType {

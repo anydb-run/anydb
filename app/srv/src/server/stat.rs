@@ -12,15 +12,14 @@ use std::rc::Rc;
 use anydb::RuntimeMetric;
 use anydb_net::{CoreStat as ServerStat, Shutdown};
 use hio::{
-  Either, WakeHookId,
+  Either,
   chan::{MAsyncTx, mpmc},
-  register_wake_hook, select,
-  sync::Notify,
+  select,
   time::{sleep, wall_clock_us},
-  try_spawn_local_in, unregister_wake_hook,
+  try_spawn_local_in,
 };
 
-use super::pg::sched::BACKGROUND_GROUP;
+use super::{hook::WakeTap, pg::sched::BACKGROUND_GROUP};
 use crate::admin::CoreStatReport;
 
 /// Shortest spacing between two changed-sample publications.
@@ -38,9 +37,7 @@ pub fn spawn_stat_reporter(
   let report_stat = Rc::clone(stat_li);
   let report_stop = stop.clone();
   if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-    let wake = Rc::new(Notify::new());
-    let hook_wake = Rc::clone(&wake);
-    let hook_id: WakeHookId = register_wake_hook(Rc::new(move || hook_wake.notify_one()));
+    let mut tap: Option<WakeTap> = None;
     let mut last_report: Option<CoreStatReport> = None;
     let mut last_send_us = 0_u64;
     loop {
@@ -65,24 +62,29 @@ pub fn spawn_stat_reporter(
         break;
       }
       // A changed sample that was rate-limited still needs one wake after the
-      // window closes, so arm one short timer only while that change is pending.
+      // window closes; drop the wake tap first so core wakes do not spin here.
       let pending = changed && elapsed < CORE_STAT_MIN_INTERVAL_US && last_send_us != 0;
-      let wait = async {
-        if pending {
-          let remaining = CORE_STAT_MIN_INTERVAL_US.saturating_sub(elapsed);
-          let _ = select(wake.notified(), sleep(Duration::from_micros(remaining))).await;
-        } else {
-          wake.notified().await;
-        }
+      let stop_hit = if pending {
+        tap = None;
+        let remaining = CORE_STAT_MIN_INTERVAL_US.saturating_sub(elapsed);
+        matches!(
+          select(report_stop.wait(), sleep(Duration::from_micros(remaining))).await,
+          Either::Left(())
+        )
+      } else {
+        let idle_tap = tap.get_or_insert_with(WakeTap::register);
+        matches!(
+          select(report_stop.wait(), idle_tap.wait()).await,
+          Either::Left(())
+        )
       };
-      if let Either::Left(()) = select(report_stop.wait(), wait).await {
+      if stop_hit {
         let final_sample =
           CoreStatReport::from_worker(worker_idx, false, &report_metric, &report_stat.borrow());
         let _ = stat_tx.try_send(final_sample);
         break;
       }
     }
-    let _ = unregister_wake_hook(hook_id);
   }) {
     log::debug!("anydbd: failed to spawn stat reporter for worker {worker_idx}: {err}");
   }

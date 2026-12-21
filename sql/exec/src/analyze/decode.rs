@@ -15,7 +15,7 @@ pub fn decode_analyze_resp(data: &[u8]) -> Result<AnalyzeResp> {
   let table_id = reader.i64()?;
   let row_cnt = reader.u64()?;
   let column_cnt = reader.u32()? as usize;
-  if column_cnt > reader.remaining() / 32 + 1 {
+  if column_cnt > reader.remaining() / 38 {
     return Err(Error::Analyze("column count exceeds payload"));
   }
   let mut column_li = Vec::with_capacity(column_cnt);
@@ -48,20 +48,21 @@ pub fn decode_analyze_resp(data: &[u8]) -> Result<AnalyzeResp> {
       None
     };
     let sketch = if reader.u8()? == 1 {
-      let row_cnt = reader.u32()? as usize;
-      if row_cnt > reader.remaining() / 4 {
-        return Err(Error::Analyze("sketch row count exceeds payload"));
+      let mask = reader.u64()?;
+      let hash_cnt = reader.u32()? as usize;
+      if hash_cnt > reader.remaining() / 8 {
+        return Err(Error::Analyze("sketch hash count exceeds payload"));
       }
-      let mut rank_li = Vec::with_capacity(row_cnt);
-      for _ in 0..row_cnt {
-        rank_li.push(reader.u32()?);
+      let mut hashset_li = Vec::with_capacity(hash_cnt);
+      for _ in 0..hash_cnt {
+        hashset_li.push(reader.u64()?);
       }
-      Some(FmSketch { rank_li })
+      Some(FmSketch::from_proto(mask, &hashset_li))
     } else {
       None
     };
     let mcv_cnt = reader.u32()? as usize;
-    if mcv_cnt > reader.remaining() / 12 + 1 {
+    if mcv_cnt > reader.remaining() / 12 {
       return Err(Error::Analyze("MCV count exceeds payload"));
     }
     let mut mcv_li = Vec::with_capacity(mcv_cnt);
@@ -123,7 +124,7 @@ fn decode_native_analyze(plan: &AnalyzePlan, raw_li: &[Vec<u8>]) -> Result<Analy
 fn collector_sketch(collector: Option<&tipb::SampleCollector>) -> Option<FmSketch> {
   collector
     .and_then(|collector| collector.fm_sketch.as_ref())
-    .map(|sketch| FmSketch::from_mask(sketch.mask))
+    .map(|sketch| FmSketch::from_proto(sketch.mask, &sketch.hashset_li))
 }
 
 /// Heavy hitters reported by the count-min sketch of one collector.
@@ -250,7 +251,6 @@ fn merge_analyze_resp(acc: &mut Option<AnalyzeResp>, resp: AnalyzeResp, bucket_c
   for (left, right) in current.column_li.iter_mut().zip(resp.column_li) {
     left.row_cnt = left.row_cnt.saturating_add(right.row_cnt);
     left.null_cnt = left.null_cnt.saturating_add(right.null_cnt);
-    left.ndv = left.ndv.max(right.ndv);
     // Every region contributes its own buckets and heavy hitters; keeping only
     // the first region would describe a fraction of the table.
     match (&mut left.histogram, right.histogram) {
@@ -265,6 +265,10 @@ fn merge_analyze_resp(acc: &mut Option<AnalyzeResp>, resp: AnalyzeResp, bucket_c
       (slot @ None, Some(right_sketch)) => *slot = Some(right_sketch),
       _ => {}
     }
+    left.ndv = left.sketch.as_ref().map_or_else(
+      || left.ndv.saturating_add(right.ndv).min(left.row_cnt),
+      FmSketch::ndv,
+    );
     if !right.mcv_li.is_empty() {
       merge_mcv(&mut left.mcv_li, right.mcv_li);
     }

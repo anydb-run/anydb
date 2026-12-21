@@ -290,3 +290,160 @@ fn datum_eq(left: Datum<'_>, right: Datum<'_>) -> bool {
     (left, right) => cmp_datum(&left.into_owned(), &right.into_owned()) == Ordering::Equal,
   }
 }
+
+/// Resolves one logical build row index against the optional sparse selection.
+#[inline]
+fn resolve_build_phys(sel_li: Option<&[u32]>, logical_row: usize) -> Result<usize> {
+  match sel_li {
+    None => Ok(logical_row),
+    Some(sel) => sel
+      .get(logical_row)
+      .map(|&phys| phys as usize)
+      .ok_or(Error::RowWidth),
+  }
+}
+
+/// Pre-resolved zero-`Datum` integer key matching strategy.
+enum ColKeyMatchKind<'a> {
+  SingleInt {
+    probe: IntSlice<'a>,
+    build_li: Vec<Option<IntSlice<'a>>>,
+  },
+  DualInt {
+    probe0: IntSlice<'a>,
+    probe1: IntSlice<'a>,
+    build0_li: Vec<Option<IntSlice<'a>>>,
+    build1_li: Vec<Option<IntSlice<'a>>>,
+  },
+  General,
+}
+
+/// Pre-resolved zero-`Datum` integer key matcher hoisted outside the chain loop.
+struct ColKeyMatcher<'a> {
+  probe_chunk: &'a DataChunk,
+  key_pair_li: &'a [(usize, usize)],
+  kind: ColKeyMatchKind<'a>,
+}
+
+impl<'a> ColKeyMatcher<'a> {
+  fn new(
+    probe_chunk: &'a DataChunk,
+    build_chunk_li: &'a [DataChunk],
+    key_pair_li: &'a [(usize, usize)],
+  ) -> Self {
+    let kind = match key_pair_li {
+      [(probe_col, build_col)] => probe_chunk
+        .lane(*probe_col)
+        .and_then(IntSlice::from_lane)
+        .map_or(ColKeyMatchKind::General, |probe| {
+          let build_li = build_chunk_li
+            .iter()
+            .map(|chunk| chunk.lane(*build_col).and_then(IntSlice::from_lane))
+            .collect();
+          ColKeyMatchKind::SingleInt { probe, build_li }
+        }),
+      [(p0, b0), (p1, b1)] => match (
+        probe_chunk.lane(*p0).and_then(IntSlice::from_lane),
+        probe_chunk.lane(*p1).and_then(IntSlice::from_lane),
+      ) {
+        (Some(probe0), Some(probe1)) => {
+          let build0_li = build_chunk_li
+            .iter()
+            .map(|chunk| chunk.lane(*b0).and_then(IntSlice::from_lane))
+            .collect();
+          let build1_li = build_chunk_li
+            .iter()
+            .map(|chunk| chunk.lane(*b1).and_then(IntSlice::from_lane))
+            .collect();
+          ColKeyMatchKind::DualInt {
+            probe0,
+            probe1,
+            build0_li,
+            build1_li,
+          }
+        }
+        _ => ColKeyMatchKind::General,
+      },
+      _ => ColKeyMatchKind::General,
+    };
+    Self {
+      probe_chunk,
+      key_pair_li,
+      kind,
+    }
+  }
+
+  #[inline]
+  fn eq_row(
+    &self,
+    probe_row: usize,
+    probe_phys: usize,
+    build_chunk_idx: usize,
+    build_chunk: &DataChunk,
+    build_row: usize,
+  ) -> Result<bool> {
+    match &self.kind {
+      ColKeyMatchKind::SingleInt { probe, build_li } => {
+        if let Some(Some(build)) = build_li.get(build_chunk_idx) {
+          let build_phys = resolve_build_phys(build_chunk.sel_row_li(), build_row)?;
+          return probe.eq_at(probe_phys, *build, build_phys);
+        }
+      }
+      ColKeyMatchKind::DualInt {
+        probe0,
+        probe1,
+        build0_li,
+        build1_li,
+      } => {
+        if let (Some(Some(build0)), Some(Some(build1))) = (
+          build0_li.get(build_chunk_idx),
+          build1_li.get(build_chunk_idx),
+        ) {
+          let build_phys = resolve_build_phys(build_chunk.sel_row_li(), build_row)?;
+          return Ok(
+            probe0.eq_at(probe_phys, *build0, build_phys)?
+              && probe1.eq_at(probe_phys, *build1, build_phys)?,
+          );
+        }
+      }
+      ColKeyMatchKind::General => {}
+    }
+    for &(probe_col, build_col) in self.key_pair_li {
+      let left = self
+        .probe_chunk
+        .datum(probe_row, probe_col)
+        .ok_or(Error::RowWidth)?;
+      let right = build_chunk
+        .datum(build_row, build_col)
+        .ok_or(Error::RowWidth)?;
+      if !datum_eq(left, right) {
+        return Ok(false);
+      }
+    }
+    Ok(true)
+  }
+}
+
+/// Computes `may_contain_opt_slice` into stack buffer (or heap fallback) for
+/// `hash_li[base..row_cnt]`.
+fn probe_rf_slice<'a>(
+  filter: &RuntimeFilter,
+  hash_li: &[Option<u64>],
+  base: usize,
+  row_cnt: usize,
+  buf: &'a mut [bool; DEFAULT_CHUNK_ROW_CNT],
+  vec: &'a mut Vec<bool>,
+) -> Option<&'a [bool]> {
+  if !filter.is_enabled() {
+    return None;
+  }
+  let rf_hashes = hash_li.get(base..row_cnt.min(hash_li.len()))?;
+  if rf_hashes.len() <= buf.len() {
+    filter.may_contain_opt_slice(rf_hashes, &mut buf[..rf_hashes.len()]);
+    Some(&buf[..rf_hashes.len()])
+  } else {
+    vec.resize(rf_hashes.len(), true);
+    filter.may_contain_opt_slice(rf_hashes, vec);
+    Some(vec.as_slice())
+  }
+}

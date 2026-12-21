@@ -286,7 +286,9 @@ impl CostEstimator<'_> {
             }
           });
         let join_self = match kind {
-          JoinKindPlan::HashJoin => (left_rows + right_rows + rows).mul_add(0.01, 0.1),
+          JoinKindPlan::HashJoin => {
+            crate::opt::join::hash_join_work(right_rows, left_rows, rows).mul_add(0.01, 0.1)
+          }
           JoinKindPlan::MergeJoin => (right_rows + rows).mul_add(0.01, 0.1),
           JoinKindPlan::NestedLoopJoin => (left_rows * right_rows).mul_add(0.01, rows * 0.01 + 0.1),
         };

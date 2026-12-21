@@ -19,7 +19,8 @@ mod batch_hash;
 mod direct_hash;
 use direct_hash::{DirectHash, direct_hash_exact, direct_hash_unified};
 pub(crate) use batch_hash::{
-  hash_exact_int_col_batch, hash_exact_int_multi_batch, hash_unified_col_batch,
+  IntSlice, hash_exact_int_col_batch, hash_exact_int_multi_batch,
+  hash_exact_int_multi_batch_filtered, hash_unified_col_batch,
 };
 pub(crate) use direct_hash::{combine_int_hash, direct_int_hash_datum};
 

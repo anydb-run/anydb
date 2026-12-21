@@ -215,14 +215,14 @@ fn datum_bytes(value: &[u8]) -> Vec<u8> {
 }
 
 fn analyze_collector(count: i64, mask: u64, mcv: &[(&str, u64)]) -> tipb::SampleCollector {
+  let hashset_li: Vec<u64> = (0..mcv.len() as u64)
+    .map(|index| index.wrapping_mul(mask.saturating_add(1)))
+    .collect();
   tipb::SampleCollector {
     sample_li: Vec::new(),
     null_count: 0,
     count,
-    fm_sketch: Some(Box::new(tipb::FmSketch {
-      mask,
-      hashset_li: Vec::new(),
-    })),
+    fm_sketch: Some(Box::new(tipb::FmSketch { mask, hashset_li })),
     cm_sketch: Some(Box::new(tipb::CmSketch {
       row_li: Vec::new(),
       top_n_li: mcv

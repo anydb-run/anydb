@@ -90,7 +90,13 @@ impl<B: KvClient> HashJoinExec<B> {
     if let Some(mut pending) = self.pending_probe.take() {
       ctx.checkpoint().await?;
       let (out, resume) = if pending.col_fast_path {
-        self.probe_chunk_col_sync(&pending.chunk, &pending.hash_li, pending.cursor, ctx)?
+        self.probe_chunk_col_sync(
+          &pending.chunk,
+          &pending.hash_li,
+          pending.cursor,
+          pending.rf_applied,
+          ctx,
+        )?
       } else {
         self
           .probe_chunk_general(&pending.chunk, &pending.hash_li, pending.cursor, ctx)
@@ -112,15 +118,16 @@ impl<B: KvClient> HashJoinExec<B> {
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
       if col_fast_path {
-        let hash_li = self.hash_batch_col(&chunk, &self.probe_key_li)?;
+        let (hash_li, rf_applied) = self.hash_batch_col_filtered(&chunk, &self.probe_key_li)?;
         let (out, resume) =
-          self.probe_chunk_col_sync(&chunk, &hash_li, ProbeCursor::START, ctx)?;
+          self.probe_chunk_col_sync(&chunk, &hash_li, ProbeCursor::START, rf_applied, ctx)?;
         if let Some(cursor) = resume {
           self.pending_probe = Some(Box::new(PendingProbe {
             chunk,
             hash_li,
             cursor,
             col_fast_path: true,
+            rf_applied,
           }));
         }
         if let Some(out) = out {
@@ -138,6 +145,7 @@ impl<B: KvClient> HashJoinExec<B> {
           hash_li,
           cursor,
           col_fast_path: false,
+          rf_applied: false,
         }));
       }
       if let Some(out) = out {
@@ -174,6 +182,33 @@ impl<B: KvClient> HashJoinExec<B> {
     let row_cnt = chunk.row_len();
     let sel_li = chunk.sel_row_li();
     let mut match_buf = MatchBuf::new(probe_only_kind, row_cnt.saturating_sub(start.probe_row));
+    let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+    let rf_base = start.probe_row;
+    let mut rf_pass_buf = [true; DEFAULT_CHUNK_ROW_CNT];
+    let mut rf_pass_vec = Vec::new();
+    let rf_active = self
+      .filter
+      .as_ref()
+      .is_some_and(|filter| {
+        filter.is_enabled()
+          && !(self.kind == JoinKind::AntiNullAware && filter.forbids_anti_shortcut())
+      });
+    let rf_pass = if rf_active && let Some(filter) = &self.filter {
+      if self.probe_key_li.len() == 1 {
+        probe_rf_slice(filter, hash_li, rf_base, row_cnt, &mut rf_pass_buf, &mut rf_pass_vec)
+      } else if let Some(ScalarExpr::Col(col)) = self.probe_key_li.first() {
+        let key0_hashes = if self.exact_int_hash {
+          hash_exact_int_col_batch(chunk, *col)?
+        } else {
+          hash_unified_col_batch(chunk, *col, key0_ty)?
+        };
+        probe_rf_slice(filter, &key0_hashes, rf_base, row_cnt, &mut rf_pass_buf, &mut rf_pass_vec)
+      } else {
+        None
+      }
+    } else {
+      None
+    };
     let mut probe_row = start.probe_row;
     let mut resume_cursor = start.cursor;
     let mut resume_found = start.found;
@@ -208,43 +243,38 @@ impl<B: KvClient> HashJoinExec<B> {
           }
           continue;
         };
-        if let Some(filter) = &self.filter
-          && !(self.kind == JoinKind::AntiNullAware && filter.forbids_anti_shortcut())
+        let may_contain = if let Some(pass) = rf_pass {
+          pass
+            .get(probe_row.saturating_sub(rf_base))
+            .copied()
+            .unwrap_or(true)
+        } else if rf_active
+          && let Some(filter) = &self.filter
+          && let Some(key) = self.probe_key_li.first()
         {
-          let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
-          let may_contain = if self.probe_key_li.len() == 1 {
-            filter.may_contain_hash(hash)
-          } else {
-            match self.probe_key_li.first() {
-              Some(ScalarExpr::Col(col)) => chunk
-                .datum(probe_row, *col)
-                .is_none_or(|key| filter.may_contain_datum(key, key0_ty)),
-              Some(key) => {
-                let row = owned_row(chunk, probe_row)?;
-                let value = eval_row_async(ctx, |ctx| key.eval_in(&row, ctx)).await?;
-                filter.may_contain(&value, key0_ty)
-              }
-              None => true,
+          let row = owned_row(chunk, probe_row)?;
+          let value = eval_row_async(ctx, |ctx| key.eval_in(&row, ctx)).await?;
+          filter.may_contain(&value, key0_ty)
+        } else {
+          true
+        };
+        if !may_contain {
+          match self.kind {
+            JoinKind::Left | JoinKind::Full => {
+              let phys = resolve_probe_phys(sel_li, probe_row)?;
+              match_buf.push_joined(phys, None);
             }
-          };
-          if !may_contain {
-            match self.kind {
-              JoinKind::Left | JoinKind::Full => {
-                let phys = resolve_probe_phys(sel_li, probe_row)?;
-                match_buf.push_joined(phys, None);
-              }
-              JoinKind::Anti | JoinKind::AntiNullAware => {
-                match_buf.push_probe_only(probe_row);
-              }
-              _ => {}
+            JoinKind::Anti | JoinKind::AntiNullAware => {
+              match_buf.push_probe_only(probe_row);
             }
-            probe_row = probe_row.saturating_add(1);
-            if match_buf.is_full() {
-              let out = self.emit_match_buf(chunk, &match_buf)?;
-              return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
-            }
-            continue;
+            _ => {}
           }
+          probe_row = probe_row.saturating_add(1);
+          if match_buf.is_full() {
+            let out = self.emit_match_buf(chunk, &match_buf)?;
+            return Ok((Some(out), ProbeCursor::at_row(probe_row, row_cnt)));
+          }
+          continue;
         }
         (self.bucket.lookup(hash).unwrap_or(EMPTY_CHAIN), false)
       } else {
@@ -339,6 +369,7 @@ impl<B: KvClient> HashJoinExec<B> {
     chunk: &DataChunk,
     hash_li: &[Option<u64>],
     start: ProbeCursor,
+    rf_applied: bool,
     ctx: &ExecContext<D, P, B>,
   ) -> Result<ProbeBatch> {
     let mut key_pair_li: SmallVec<[(usize, usize); 4]> =
@@ -349,11 +380,7 @@ impl<B: KvClient> HashJoinExec<B> {
       };
       key_pair_li.push((*probe_col, *build_col));
     }
-    let single_key = if let [(probe_col, build_col)] = key_pair_li.as_slice() {
-      Some((*probe_col, *build_col))
-    } else {
-      None
-    };
+    let single_key = key_pair_li.len() == 1;
     let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
     let key0_probe_col = key_pair_li.first().map(|(probe_col, _)| *probe_col);
     let probe_only_kind = matches!(self.kind, JoinKind::Semi | JoinKind::Anti);
@@ -365,22 +392,26 @@ impl<B: KvClient> HashJoinExec<B> {
     let rf_base = start.probe_row;
     let mut rf_pass_buf = [true; DEFAULT_CHUNK_ROW_CNT];
     let mut rf_pass_vec = Vec::new();
-    let rf_pass = if single_key.is_some()
+    let rf_pass = if !rf_applied
       && let Some(filter) = &self.filter
       && filter.is_enabled()
-      && let Some(rf_hashes) = hash_li.get(rf_base..row_cnt.min(hash_li.len()))
     {
-      if rf_hashes.len() <= rf_pass_buf.len() {
-        filter.may_contain_opt_slice(rf_hashes, &mut rf_pass_buf[..rf_hashes.len()]);
-        Some(&rf_pass_buf[..rf_hashes.len()])
+      if single_key {
+        probe_rf_slice(filter, hash_li, rf_base, row_cnt, &mut rf_pass_buf, &mut rf_pass_vec)
+      } else if let Some(col) = key0_probe_col {
+        let key0_hashes = if self.exact_int_hash {
+          hash_exact_int_col_batch(chunk, col)?
+        } else {
+          hash_unified_col_batch(chunk, col, key0_ty)?
+        };
+        probe_rf_slice(filter, &key0_hashes, rf_base, row_cnt, &mut rf_pass_buf, &mut rf_pass_vec)
       } else {
-        rf_pass_vec.resize(rf_hashes.len(), true);
-        filter.may_contain_opt_slice(rf_hashes, &mut rf_pass_vec);
-        Some(rf_pass_vec.as_slice())
+        None
       }
     } else {
       None
     };
+    let matcher = ColKeyMatcher::new(chunk, &self.build_chunk_li, &key_pair_li);
     let mut probe_row = start.probe_row;
     let mut resume_cursor = start.cursor;
     let mut resume_found = start.found;
@@ -406,21 +437,9 @@ impl<B: KvClient> HashJoinExec<B> {
           }
           continue;
         };
-        let may_contain = if let Some(pass) = rf_pass {
-          pass
-            .get(probe_row.saturating_sub(rf_base))
-            .copied()
-            .unwrap_or(true)
-        } else if single_key.is_none()
-          && let Some(filter) = &self.filter
-          && let Some(col) = key0_probe_col
-        {
-          chunk
-            .datum(probe_row, col)
-            .is_none_or(|key| filter.may_contain_datum(key, key0_ty))
-        } else {
-          true
-        };
+        let may_contain = rf_pass
+          .and_then(|pass| pass.get(probe_row.saturating_sub(rf_base)).copied())
+          .unwrap_or(true);
         if !may_contain {
           if emit_unmatched_probe {
             let phys = resolve_probe_phys(sel_li, probe_row)?;
@@ -443,6 +462,8 @@ impl<B: KvClient> HashJoinExec<B> {
         resume_found = false;
         state
       };
+      let probe_phys_u32 = resolve_probe_phys(sel_li, probe_row)?;
+      let probe_phys = probe_phys_u32 as usize;
       while cursor != EMPTY_CHAIN {
         ctx.tick(chain_tick)?;
         chain_tick = chain_tick.saturating_add(1);
@@ -451,32 +472,13 @@ impl<B: KvClient> HashJoinExec<B> {
         let Some(handle) = self.build_handle_li.get(index).copied() else {
           continue;
         };
+        let build_chunk_idx = handle.chunk as usize;
         let build_chunk = self
           .build_chunk_li
-          .get(handle.chunk as usize)
+          .get(build_chunk_idx)
           .ok_or(Error::RowWidth)?;
         let build_row = handle.row as usize;
-        let matched = if let Some((probe_col, build_col)) = single_key {
-          let left = chunk.datum(probe_row, probe_col).ok_or(Error::RowWidth)?;
-          let right = build_chunk
-            .datum(build_row, build_col)
-            .ok_or(Error::RowWidth)?;
-          datum_eq(left, right)
-        } else {
-          let mut eq = true;
-          for &(probe_col, build_col) in &key_pair_li {
-            let left = chunk.datum(probe_row, probe_col).ok_or(Error::RowWidth)?;
-            let right = build_chunk
-              .datum(build_row, build_col)
-              .ok_or(Error::RowWidth)?;
-            if !datum_eq(left, right) {
-              eq = false;
-              break;
-            }
-          }
-          eq
-        };
-        if !matched {
+        if !matcher.eq_row(probe_row, probe_phys, build_chunk_idx, build_chunk, build_row)? {
           continue;
         }
         found = true;
@@ -486,8 +488,7 @@ impl<B: KvClient> HashJoinExec<B> {
         if probe_only_kind {
           break;
         }
-        let phys = resolve_probe_phys(sel_li, probe_row)?;
-        match_buf.push_joined(phys, Some(handle));
+        match_buf.push_joined(probe_phys_u32, Some(handle));
         if match_buf.is_full() {
           self.chain_tick = chain_tick;
           let out = self.emit_match_buf(chunk, &match_buf)?;
@@ -507,8 +508,7 @@ impl<B: KvClient> HashJoinExec<B> {
         JoinKind::Semi if found => match_buf.push_probe_only(probe_row),
         JoinKind::Anti if !found => match_buf.push_probe_only(probe_row),
         JoinKind::Left | JoinKind::Full if !found => {
-          let phys = resolve_probe_phys(sel_li, probe_row)?;
-          match_buf.push_joined(phys, None);
+          match_buf.push_joined(probe_phys_u32, None);
         }
         _ => {}
       }

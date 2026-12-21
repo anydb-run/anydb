@@ -52,7 +52,7 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let backend = AnalyzeBackend {
       inner: MockTiKvClient::new(cluster.clone(), codec),
-      raw_li: vec![analyze_columns_raw(3, 1, &[("alpha", 2), ("beta", 1)])],
+      raw_li: vec![analyze_columns_raw(3, 0, &[("alpha", 2), ("beta", 1)])],
     };
     let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
     txn.set_write_xid(FIRST_NORMAL_TXID)?;
@@ -594,7 +594,7 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let backend = AnalyzeBackend {
       inner: MockTiKvClient::new(cluster.clone(), codec),
-      raw_li: vec![analyze_index_raw(3, 1, &[("x", 2), ("y", 1)])],
+      raw_li: vec![analyze_index_raw(3, 0, &[("x", 2), ("y", 1)])],
     };
     let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
     txn.set_write_xid(FIRST_NORMAL_TXID)?;

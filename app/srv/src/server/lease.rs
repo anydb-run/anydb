@@ -115,7 +115,8 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
         }
         remain_pending = auth.pending_grace_cnt() > 0;
       }
-      let stop_hit = if remain_pending {
+      let active_conn = auth.lease_cnt() > 0;
+      let stop_hit = if remain_pending || active_conn {
         tap = None;
         matches!(
           select(sweep_stop.wait(), sleep(GRACE_SWEEP_STEP)).await,

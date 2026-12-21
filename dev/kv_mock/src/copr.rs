@@ -1,6 +1,6 @@
 //! In-memory coprocessor plan execution.
 
-use std::{cmp::Ordering, collections::BinaryHeap};
+use std::{cmp::Ordering, collections::BinaryHeap, hash::Hasher as _};
 
 use anydb_base::SqlDecimal;
 use anydb_kv::{
@@ -8,7 +8,7 @@ use anydb_kv::{
 };
 use anydb_kv_proto::tipb;
 use anydb_tuple::{TABLE_PREFIX, decode_i64};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, IHasher};
 use prost::Message;
 use smallvec::SmallVec;
 
@@ -619,12 +619,19 @@ fn analyze_collector(row_li: &[CoprRow], col_li: &[usize]) -> tipb::SampleCollec
     }
     *freq.entry(row_text(row, col_li)).or_default() += 1;
   }
-  let ndv = freq.len() as u64;
-  let mask = if ndv == 0 {
-    0
-  } else {
-    1_u64 << (u64::BITS - 1 - ndv.leading_zeros())
-  };
+  const MOCK_FM_MAX_SIZE: usize = 1_000;
+  let mut mask = 0_u64;
+  let mut hash_set: HashSet<u64> = HashSet::default();
+  for key in freq.keys() {
+    let mut hasher = IHasher::new();
+    hasher.write(key.as_bytes());
+    let hash = hasher.finish();
+    if (hash & mask) == 0 && hash_set.insert(hash) && hash_set.len() > MOCK_FM_MAX_SIZE {
+      mask = mask.saturating_mul(2).saturating_add(1);
+      hash_set.retain(|&v| (v & mask) == 0);
+    }
+  }
+  let hashset_li: Vec<u64> = hash_set.into_iter().collect();
   let mut mcv_li: Vec<(String, u64)> = freq.into_iter().collect();
   mcv_li.sort_unstable_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
   mcv_li.truncate(8);
@@ -639,10 +646,7 @@ fn analyze_collector(row_li: &[CoprRow], col_li: &[usize]) -> tipb::SampleCollec
     sample_li: Vec::new(),
     null_count,
     count: i64::try_from(row_li.len()).unwrap_or(i64::MAX),
-    fm_sketch: Some(Box::new(tipb::FmSketch {
-      mask,
-      hashset_li: Vec::new(),
-    })),
+    fm_sketch: Some(Box::new(tipb::FmSketch { mask, hashset_li })),
     cm_sketch: Some(Box::new(tipb::CmSketch {
       row_li: Vec::new(),
       top_n_li,

@@ -67,6 +67,8 @@ struct PendingProbe {
   cursor: ProbeCursor,
   /// Whether the paused probe uses the synchronous pure-column fast path.
   col_fast_path: bool,
+  /// Whether the runtime filter has already been applied to `hash_li`.
+  rf_applied: bool,
 }
 
 /// Hash join with build/probe swap, runtime filter and exact bucket probing.

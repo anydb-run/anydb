@@ -7,93 +7,104 @@ pub const REQUEST_SOURCE: &str = "internal_stats";
 pub const TABLE_STAT_COL: i64 = -1;
 
 const RESP_MAGIC: [u8; 4] = *b"PST0";
-const RESP_VERSION: u8 = 2;
+const RESP_VERSION: u8 = 3;
 /// Number of most-common values retained per column or index.
 const MCV_CNT: usize = 8;
-/// Number of FM-sketch hash rows written per column.
+/// Default maximum hashset size of one FM-sketch estimator.
 ///
-/// The Flajolet-Martin estimator halves its relative error for every fourfold
-/// increase in rows, so 64 rows keep the estimate useful while staying a few
-/// bytes per analyzed column.
-const FM_ROW_CNT: usize = 64;
+/// Matches the TiDB/TiKV level-by-level FM-sketch model while bounding memory
+/// per tenant and column to ~1,000 retained hashes (~3% standard error).
+const FM_SKETCH_SIZE: usize = 1_000;
 /// Wire `sketch_size` requested from TiKV; zero disables the sketch upstream.
-const FM_SKETCH_SIZE: i64 = FM_ROW_CNT as i64;
+const FM_SKETCH_WIRE_SIZE: i64 = FM_SKETCH_SIZE as i64;
 
-/// One FM-sketch counter row.
+/// Level-by-level Flajolet-Martin sketch matching the TiDB/TiKV estimator.
 ///
-/// The sketch keeps the largest trailing-zero rank observed per row. Its NDV
-/// estimate is exact enough for the planner and, unlike the CMSketch, needs
-/// only a fixed four-byte counter per row.
+/// Retains unique 64-bit hashes whose trailing-zero pattern matches `mask`
+/// (`(hash & mask) == 0`). Whenever the retained set exceeds `max_size`,
+/// `mask` advances to `mask * 2 + 1` and hashes failing the new mask are
+/// pruned, so `(mask + 1) * hashset.len()` estimates the distinct count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FmSketch {
-  /// Largest rank observed per hash row.
-  pub rank_li: Vec<u32>,
+  /// Binary mask tracking the current trailing-zero level (`2^r - 1`).
+  pub mask: u64,
+  /// Unique retained hashes matching `(hash & mask) == 0`.
+  pub hashset: HashSet<u64>,
+  /// Maximum retained hash count before advancing `mask`.
+  pub max_size: usize,
 }
 
 impl FmSketch {
-  /// Creates an empty sketch with `row_cnt` hash rows.
-  pub fn new(row_cnt: usize) -> Self {
+  /// Creates an empty sketch capped at `max_size` retained hashes.
+  pub fn new(max_size: usize) -> Self {
+    let max_size = max_size.max(1);
     Self {
-      rank_li: vec![0; row_cnt.max(1)],
+      mask: 0,
+      hashset: HashSet::with_capacity(max_size.min(FM_SKETCH_SIZE)),
+      max_size,
     }
+  }
+
+  /// Inserts one 64-bit hash value, advancing `mask` when exceeding `max_size`.
+  fn insert_hash(&mut self, hash: u64) {
+    if (hash & self.mask) != 0 {
+      return;
+    }
+    if self.hashset.contains(&hash) {
+      return;
+    }
+    self.hashset.insert(hash);
+    if self.hashset.len() > self.max_size {
+      self.mask = self.mask.saturating_mul(2).saturating_add(1);
+      self.filter_hashes();
+    }
+  }
+
+  /// Drops retained hashes that no longer satisfy the current `mask`.
+  fn filter_hashes(&mut self) {
+    let mask = self.mask;
+    self.hashset.retain(|&hash| (hash & mask) == 0);
   }
 
   /// Adds one canonical key.
   pub fn add(&mut self, key: &[u8]) {
-    for (row, rank) in self.rank_li.iter_mut().enumerate() {
-      let mut hasher = IHasher::new();
-      hasher.write(&(row as u64).to_le_bytes());
-      hasher.write(key);
-      let hash = hasher.finish();
-      let observed = hash.trailing_zeros().saturating_add(1);
-      *rank = (*rank).max(observed.min(u32::BITS));
-    }
+    let mut hasher = IHasher::new();
+    hasher.write(key);
+    self.insert_hash(hasher.finish());
   }
 
-  /// Builds the local sketch from a TiKV `FmSketch` mask.
+  /// Builds the local sketch from a TiKV `FmSketch` protobuf payload.
   ///
-  /// TiKV sets bit `i` of `mask` when an observed hash has `i` trailing zeros.
-  /// [`Self::add`] stores that observation one-based (`i + 1`) and clamps it to
-  /// the counter width, so the highest set bit index plus one is the rank the
-  /// mask stands for. The distinct count is therefore the Flajolet-Martin
-  /// estimate of the highest rank seen, not the number of set bits.
-  pub fn from_mask(mask: u64) -> Self {
-    if mask == 0 {
-      return Self {
-        rank_li: vec![0; FM_ROW_CNT],
-      };
+  /// Retains hashes matching `(hash & mask) == 0` and advances `mask` if the
+  /// incoming set exceeds [`FM_SKETCH_SIZE`].
+  pub fn from_proto(mask: u64, hashset_li: &[u64]) -> Self {
+    let mut sketch = Self {
+      mask,
+      hashset: HashSet::with_capacity(hashset_li.len().min(FM_SKETCH_SIZE)),
+      max_size: FM_SKETCH_SIZE,
+    };
+    for &hash in hashset_li {
+      sketch.insert_hash(hash);
     }
-    let top_bit = u64::BITS
-      .saturating_sub(1)
-      .saturating_sub(mask.leading_zeros());
-    let rank = top_bit.saturating_add(1).min(u32::BITS);
-    Self {
-      rank_li: vec![rank; FM_ROW_CNT],
-    }
+    sketch
   }
 
   /// Estimated distinct value count.
   pub fn ndv(&self) -> u64 {
-    if self.rank_li.is_empty() || self.rank_li.iter().all(|rank| *rank == 0) {
-      return 0;
-    }
-    let sum: u64 = self.rank_li.iter().map(|rank| u64::from(*rank)).sum();
-    let mean = sum as f64 / self.rank_li.len() as f64;
-    let estimate = 2_f64.powf(mean) * 0.773_51;
-    if estimate.is_finite() && estimate >= 1.0 {
-      estimate.round() as u64
-    } else {
-      1
-    }
+    self
+      .mask
+      .saturating_add(1)
+      .saturating_mul(self.hashset.len() as u64)
   }
 
-  /// Merges another sketch of the same width, keeping the largest rank.
+  /// Merges another sketch by adopting the larger `mask` and inserting hashes.
   pub fn merge(&mut self, other: Self) {
-    if self.rank_li.len() != other.rank_li.len() {
-      return;
+    if self.mask < other.mask {
+      self.mask = other.mask;
+      self.filter_hashes();
     }
-    for (left, right) in self.rank_li.iter_mut().zip(other.rank_li) {
-      *left = (*left).max(right);
+    for hash in other.hashset {
+      self.insert_hash(hash);
     }
   }
 }
@@ -282,7 +293,7 @@ impl<B: KvClient> AnalyzeExec<B> {
       _ => Some(Box::new(tipb::AnalyzeColumnsReq {
         bucket_size: i64::from(self.plan.bucket_cnt),
         sample_size,
-        sketch_size: FM_SKETCH_SIZE,
+        sketch_size: FM_SKETCH_WIRE_SIZE,
         column_info_li: column_info_li.clone(),
         cmsketch_depth: Some(i32::try_from(self.plan.cmsketch_depth).unwrap_or(i32::MAX)),
         cmsketch_width: Some(i32::try_from(self.plan.cmsketch_width).unwrap_or(i32::MAX)),
@@ -300,7 +311,7 @@ impl<B: KvClient> AnalyzeExec<B> {
         cmsketch_depth: Some(i32::try_from(self.plan.cmsketch_depth).unwrap_or(i32::MAX)),
         cmsketch_width: Some(i32::try_from(self.plan.cmsketch_width).unwrap_or(i32::MAX)),
         sample_size,
-        sketch_size: FM_SKETCH_SIZE,
+        sketch_size: FM_SKETCH_WIRE_SIZE,
         top_n_size: None,
         version: None,
       })),
@@ -419,9 +430,10 @@ pub fn encode_analyze_resp(resp: &AnalyzeResp) -> Vec<u8> {
     match &col.sketch {
       Some(sketch) => {
         out.push(1);
-        out.extend_from_slice(&(sketch.rank_li.len() as u32).to_le_bytes());
-        for rank in &sketch.rank_li {
-          out.extend_from_slice(&rank.to_le_bytes());
+        out.extend_from_slice(&sketch.mask.to_le_bytes());
+        out.extend_from_slice(&(sketch.hashset.len() as u32).to_le_bytes());
+        for &hash in &sketch.hashset {
+          out.extend_from_slice(&hash.to_le_bytes());
         }
       }
       None => out.push(0),

@@ -763,28 +763,30 @@ fn choose_join_kind(
   if merge < hash { JoinKindPlan::MergeJoin } else { JoinKindPlan::HashJoin }
 }
 
+/// Hash-join work estimate over build, probe and output row counts.
+///
+/// Charges higher build cost than probe cost (hashing, insertion and
+/// materialization), emission cost per output row, and a gentle logarithmic
+/// probe penalty once the build table exceeds L2-cache scale.
+pub(crate) fn hash_join_work(build_row_cnt: f64, probe_row_cnt: f64, out_row_cnt: f64) -> f64 {
+  let (build, probe, out) = (build_row_cnt.max(1.0), probe_row_cnt.max(1.0), out_row_cnt.max(1.0));
+  let probe_factor =
+    if build > 4_096.0 { 0.05_f64.mul_add((build / 4_096.0).log2(), 1.0) } else { 1.0 };
+  2.0_f64.mul_add(build, probe_factor.mul_add(probe, 0.25 * out))
+}
+
 /// Cost of one join algorithm over the given build, probe and output cardinalities.
 fn join_cost(kind: JoinKindPlan, build_row_cnt: f64, probe_row_cnt: f64, out_row_cnt: f64) -> f64 {
   match kind {
-    JoinKindPlan::HashJoin => build_row_cnt.max(1.0) + probe_row_cnt.max(1.0),
+    JoinKindPlan::HashJoin => hash_join_work(build_row_cnt, probe_row_cnt, out_row_cnt),
     JoinKindPlan::MergeJoin => probe_row_cnt.max(1.0) + out_row_cnt.max(1.0),
     JoinKindPlan::NestedLoopJoin => build_row_cnt.max(1.0) * probe_row_cnt.max(1.0),
   }
 }
 
 /// Runtime filter hint of one chosen hash join.
-///
-/// `has_null` mirrors the real nullability of the equality key columns and
-/// `collation_is_binary` their collation, so the storage layer can decide
-/// hashability from column facts instead of assumptions.
-fn hash_join_hint(
-  kind: JoinKindPlan,
-  edge: Option<&JoinEdge>,
-  build_row_cnt: f64,
-) -> Option<RuntimeFilterHint> {
-  if kind != JoinKindPlan::HashJoin {
-    return None;
-  }
+fn hash_join_hint(kind: JoinKindPlan, edge: Option<&JoinEdge>, build_row_cnt: f64) -> Option<RuntimeFilterHint> {
+  if kind != JoinKindPlan::HashJoin { return None; }
   let edge = edge?;
   Some(RuntimeFilterHint {
     kind: RuntimeFilterKind::HashJoinBuild,

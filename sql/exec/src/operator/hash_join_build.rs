@@ -1,8 +1,11 @@
 use crate::runtime_filter::{
-  canonical_encode_datum_into_exact, canonical_encode_into_exact, combine_int_hash,
+  IntSlice, canonical_encode_datum_into_exact, canonical_encode_into_exact, combine_int_hash,
   direct_int_hash_datum, hash_exact_int_col_batch, hash_exact_int_multi_batch,
-  hash_unified_col_batch,
+  hash_exact_int_multi_batch_filtered, hash_unified_col_batch,
 };
+
+/// Pre-filtered column hash batch paired with whether the runtime filter ran.
+type FilteredHashBatch = (Vec<Option<u64>>, bool);
 
 /// Rows buffered per Grace partition before flushing one run file.
 const GRACE_SPILL_BATCH_ROW_CNT: usize = 256;
@@ -529,6 +532,82 @@ impl<B: KvClient> HashJoinExec<B> {
       });
     }
     Ok(hash_li)
+  }
+
+  /// Hashes a pure-column batch, pre-filtering multi-key probes on `key0` via
+  /// the runtime filter so rejected rows skip reading and hashing `key1..`.
+  fn hash_batch_col_filtered(
+    &self,
+    chunk: &DataChunk,
+    key_li: &[ScalarExpr],
+  ) -> Result<FilteredHashBatch> {
+    let Some(filter) = &self.filter else {
+      return Ok((self.hash_batch_col(chunk, key_li)?, false));
+    };
+    if !filter.is_enabled() || key_li.len() <= 1 {
+      return Ok((self.hash_batch_col(chunk, key_li)?, false));
+    }
+    let Some(ScalarExpr::Col(key0_col)) = key_li.first() else {
+      return Ok((self.hash_batch_col(chunk, key_li)?, false));
+    };
+    let row_len = chunk.row_len();
+    let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+    let key0_hashes = if self.exact_int_hash {
+      hash_exact_int_col_batch(chunk, *key0_col)?
+    } else {
+      hash_unified_col_batch(chunk, *key0_col, key0_ty)?
+    };
+    let mut rf_pass_buf = [true; DEFAULT_CHUNK_ROW_CNT];
+    let mut rf_pass_vec = Vec::new();
+    let rf_pass = if row_len <= rf_pass_buf.len() {
+      filter.may_contain_opt_slice(&key0_hashes, &mut rf_pass_buf[..row_len]);
+      &rf_pass_buf[..row_len]
+    } else {
+      rf_pass_vec.resize(row_len, true);
+      filter.may_contain_opt_slice(&key0_hashes, &mut rf_pass_vec);
+      rf_pass_vec.as_slice()
+    };
+    if self.exact_int_hash {
+      let mut col_li: SmallVec<[usize; 8]> = SmallVec::with_capacity(key_li.len());
+      for key in key_li {
+        let ScalarExpr::Col(col) = key else {
+          return Err(Error::RowWidth);
+        };
+        col_li.push(*col);
+      }
+      return Ok((
+        hash_exact_int_multi_batch_filtered(chunk, &col_li, &key0_hashes, rf_pass)?,
+        true,
+      ));
+    }
+    let mut hash_li = Vec::with_capacity(row_len);
+    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
+    for row in 0..row_len {
+      if !rf_pass.get(row).copied().unwrap_or(true)
+        || key0_hashes.get(row).copied().flatten().is_none()
+      {
+        hash_li.push(None);
+        continue;
+      }
+      let mut hasher = IHasher::new();
+      let mut is_null = false;
+      for (idx, key) in key_li.iter().enumerate() {
+        let ScalarExpr::Col(col) = key else {
+          return Err(Error::RowWidth);
+        };
+        let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
+        raw.clear();
+        let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+        if canonical_encode_datum_into(value, key_ty, &mut raw).is_none() {
+          is_null = true;
+          break;
+        }
+        hasher.write(&(raw.len() as u32).to_le_bytes());
+        hasher.write(&raw);
+      }
+      hash_li.push((!is_null).then_some(hasher.finish()));
+    }
+    Ok((hash_li, true))
   }
 
   /// Hashes a whole column-keyed batch directly from typed lanes when possible.

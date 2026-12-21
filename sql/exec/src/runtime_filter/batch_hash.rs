@@ -120,9 +120,29 @@ pub(crate) fn hash_unified_col_batch(
   Ok(out)
 }
 
+/// Borrowed exact integer value for zero-`Datum` equality comparison.
+#[derive(Clone, Copy)]
+pub(crate) enum IntVal {
+  Signed(i64),
+  Unsigned(u64),
+}
+
+impl IntVal {
+  /// Exact numeric equality across signed and unsigned widths.
+  #[inline]
+  pub(crate) const fn eq_val(self, other: Self) -> bool {
+    match (self, other) {
+      (Self::Signed(left), Self::Signed(right)) => left == right,
+      (Self::Unsigned(left), Self::Unsigned(right)) => left == right,
+      (Self::Signed(left), Self::Unsigned(right)) => left >= 0 && (left as u64) == right,
+      (Self::Unsigned(left), Self::Signed(right)) => right >= 0 && left == (right as u64),
+    }
+  }
+}
+
 /// Borrowed fixed-width integer lane plus its optional active null bitmap.
 #[derive(Clone, Copy)]
-enum IntSlice<'a> {
+pub(crate) enum IntSlice<'a> {
   Int1(&'a [i8], Option<&'a [u64]>),
   Int2(&'a [i16], Option<&'a [u64]>),
   Int4(&'a [i32], Option<&'a [u64]>),
@@ -134,7 +154,7 @@ enum IntSlice<'a> {
 }
 
 impl<'a> IntSlice<'a> {
-  fn from_lane(lane: &'a ColumnVec) -> Option<Self> {
+  pub(crate) fn from_lane(lane: &'a ColumnVec) -> Option<Self> {
     let null_words = active_null_words(lane);
     Some(match lane {
       ColumnVec::Int1(buf) => Self::Int1(&buf.value_li, null_words),
@@ -147,6 +167,61 @@ impl<'a> IntSlice<'a> {
       ColumnVec::Uint8(buf) => Self::Uint8(&buf.value_li, null_words),
       _ => return None,
     })
+  }
+
+  #[inline]
+  fn read_val(self, phys: usize) -> Result<Option<IntVal>> {
+    macro_rules! read_one {
+      ($slice:expr, $words:expr, $ctor:expr) => {{
+        if $words.is_some_and(|w| is_null_bit(w, phys)) {
+          return Ok(None);
+        }
+        let &val = $slice.get(phys).ok_or(Error::RowWidth)?;
+        Ok(Some($ctor(val)))
+      }};
+    }
+    match self {
+      Self::Int1(slice, words) => read_one!(slice, words, |v| IntVal::Signed(i64::from(v))),
+      Self::Int2(slice, words) => read_one!(slice, words, |v| IntVal::Signed(i64::from(v))),
+      Self::Int4(slice, words) => read_one!(slice, words, |v| IntVal::Signed(i64::from(v))),
+      Self::Int8(slice, words) => read_one!(slice, words, IntVal::Signed),
+      Self::Uint1(slice, words) => read_one!(slice, words, |v| IntVal::Unsigned(u64::from(v))),
+      Self::Uint2(slice, words) => read_one!(slice, words, |v| IntVal::Unsigned(u64::from(v))),
+      Self::Uint4(slice, words) => read_one!(slice, words, |v| IntVal::Unsigned(u64::from(v))),
+      Self::Uint8(slice, words) => read_one!(slice, words, IntVal::Unsigned),
+    }
+  }
+
+  /// Exact SQL equality between two physical integer cells without boxing `Datum`.
+  #[inline]
+  pub(crate) fn eq_at(self, left_phys: usize, right: Self, right_phys: usize) -> Result<bool> {
+    match (self, right) {
+      (Self::Int4(left, None), Self::Int4(right, None)) => Ok(
+        *left.get(left_phys).ok_or(Error::RowWidth)?
+          == *right.get(right_phys).ok_or(Error::RowWidth)?,
+      ),
+      (Self::Int8(left, None), Self::Int8(right, None)) => Ok(
+        *left.get(left_phys).ok_or(Error::RowWidth)?
+          == *right.get(right_phys).ok_or(Error::RowWidth)?,
+      ),
+      (Self::Uint4(left, None), Self::Uint4(right, None)) => Ok(
+        *left.get(left_phys).ok_or(Error::RowWidth)?
+          == *right.get(right_phys).ok_or(Error::RowWidth)?,
+      ),
+      (Self::Uint8(left, None), Self::Uint8(right, None)) => Ok(
+        *left.get(left_phys).ok_or(Error::RowWidth)?
+          == *right.get(right_phys).ok_or(Error::RowWidth)?,
+      ),
+      _ => {
+        let Some(left) = self.read_val(left_phys)? else {
+          return Ok(false);
+        };
+        let Some(right) = right.read_val(right_phys)? else {
+          return Ok(false);
+        };
+        Ok(left.eq_val(right))
+      }
+    }
   }
 
   #[inline]
@@ -295,6 +370,102 @@ fn hash_dense_pair(
     }
     _ => Ok(false),
   }
+}
+
+/// Computes multi-column exact integer hashes only for rows passing `rf_pass`.
+///
+/// Reuses precomputed `key0_hashes` so rejected rows never read or hash `key1..`.
+pub(crate) fn hash_exact_int_multi_batch_filtered(
+  chunk: &DataChunk,
+  col_li: &[usize],
+  key0_hashes: &[Option<u64>],
+  rf_pass: &[bool],
+) -> Result<Vec<Option<u64>>> {
+  let row_len = chunk.row_len();
+  let sel_li = chunk.sel_row_li();
+  let tail_col_li = col_li.get(1..).unwrap_or(&[]);
+  let mut out = Vec::with_capacity(row_len);
+  let mut tail_slice_li: SmallVec<[IntSlice<'_>; 7]> = SmallVec::with_capacity(tail_col_li.len());
+  let mut all_typed = true;
+  for &col in tail_col_li {
+    let lane = chunk.lane(col).ok_or(Error::RowWidth)?;
+    match IntSlice::from_lane(lane) {
+      Some(slice) => tail_slice_li.push(slice),
+      None => {
+        all_typed = false;
+        break;
+      }
+    }
+  }
+  if all_typed {
+    if let Some(sel) = sel_li {
+      for (row, &phys) in sel.iter().enumerate() {
+        if !rf_pass.get(row).copied().unwrap_or(true) {
+          out.push(None);
+          continue;
+        }
+        let Some(h0) = key0_hashes.get(row).copied().flatten() else {
+          out.push(None);
+          continue;
+        };
+        let mut acc = combine_int_hash(0, h0);
+        let phys = phys as usize;
+        let mut is_null = false;
+        for &slice in &tail_slice_li {
+          let Some(elem_hash) = slice.hash_at(phys)? else {
+            is_null = true;
+            break;
+          };
+          acc = combine_int_hash(acc, elem_hash);
+        }
+        out.push((!is_null).then_some(acc));
+      }
+    } else {
+      for row in 0..row_len {
+        if !rf_pass.get(row).copied().unwrap_or(true) {
+          out.push(None);
+          continue;
+        }
+        let Some(h0) = key0_hashes.get(row).copied().flatten() else {
+          out.push(None);
+          continue;
+        };
+        let mut acc = combine_int_hash(0, h0);
+        let mut is_null = false;
+        for &slice in &tail_slice_li {
+          let Some(elem_hash) = slice.hash_at(row)? else {
+            is_null = true;
+            break;
+          };
+          acc = combine_int_hash(acc, elem_hash);
+        }
+        out.push((!is_null).then_some(acc));
+      }
+    }
+    return Ok(out);
+  }
+  for row in 0..row_len {
+    if !rf_pass.get(row).copied().unwrap_or(true) {
+      out.push(None);
+      continue;
+    }
+    let Some(h0) = key0_hashes.get(row).copied().flatten() else {
+      out.push(None);
+      continue;
+    };
+    let mut acc = combine_int_hash(0, h0);
+    let mut is_null = false;
+    for &col in tail_col_li {
+      let value = chunk.datum(row, col).ok_or(Error::RowWidth)?;
+      let Some(elem_hash) = direct_int_hash_datum(value) else {
+        is_null = true;
+        break;
+      };
+      acc = combine_int_hash(acc, elem_hash);
+    }
+    out.push((!is_null).then_some(acc));
+  }
+  Ok(out)
 }
 
 #[inline]

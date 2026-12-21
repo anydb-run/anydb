@@ -12,19 +12,16 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{
   ReorderContext, SubtreeOut,
   agg_push_helper::{
-    agg_items_all_plain_col, agg_out_ty, collect_expr_cols, expr_is_pure_no_volatile,
-    has_count_or_sum, is_decomposable_agg, is_plain_col, is_safe_passthrough_expr, push_sided_slot,
-    try_place_partial_agg,
+    agg_items_all_plain_col, agg_out_ty, collect_expr_cols, expr_has_or, expr_is_pure_no_volatile,
+    has_count_or_sum, is_decomposable_agg, is_plain_col, is_safe_passthrough_expr,
+    join_child_survivals, push_sided_slot, try_place_partial_agg,
   },
   cost::estimate_subtree_row_cnt,
   remap::{ExprRemapper, range_usize, subst_expr_columns},
   tree::node_width,
 };
-use crate::{
-  ir::{
-    AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, Slot,
-  },
-  opt::splitter::visit_expr,
+use crate::ir::{
+  AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, Slot,
 };
 
 #[derive(Clone)]
@@ -149,6 +146,7 @@ pub(super) fn try_push_agg_down(
         slot_ty: &slot_ty,
         on_nullable_side: false,
         allow_count_sum: true,
+        join_survival: 1.0,
       },
       &mut push_ctx,
     )?
@@ -443,6 +441,7 @@ struct PushReq<'a> {
   slot_ty: &'a HashMap<u32, ExprTy>,
   on_nullable_side: bool,
   allow_count_sum: bool,
+  join_survival: f64,
 }
 
 fn push_agg_recursive(
@@ -457,6 +456,7 @@ fn push_agg_recursive(
     slot_ty,
     on_nullable_side,
     allow_count_sum,
+    join_survival,
   } = req;
   if agg_items.is_empty() {
     return None;
@@ -651,6 +651,12 @@ fn push_agg_recursive(
       }
     }
 
+    let (left_survival, right_survival) = if push_left_ok || push_right_ok {
+      let plan_ref = plan.as_ref();
+      join_child_survivals(&plan_ref, &join, join_survival, ctx.reorder.stats)
+    } else {
+      (join_survival, join_survival)
+    };
     let left_res = if push_left_ok {
       push_agg_recursive(
         plan,
@@ -661,6 +667,7 @@ fn push_agg_recursive(
           slot_ty: &join_slot_ty,
           on_nullable_side: left_nullable,
           allow_count_sum: allow_count_sum && !right_cs && !unpushable_cs,
+          join_survival: left_survival,
         },
         ctx,
       )
@@ -677,6 +684,7 @@ fn push_agg_recursive(
           slot_ty: &right_slot_ty,
           on_nullable_side: right_nullable,
           allow_count_sum: allow_count_sum && !left_cs && !unpushable_cs,
+          join_survival: right_survival,
         },
         ctx,
       )
@@ -775,22 +783,5 @@ fn push_agg_recursive(
     return None;
   }
 
-  try_place_partial_agg(
-    plan,
-    target_id,
-    req_gby_cols,
-    agg_items,
-    slot_ty,
-    ctx.reorder,
-  )
-}
-
-fn expr_has_or(plan: &PlanRef<'_>, root: ExprId) -> bool {
-  let mut found = false;
-  visit_expr(plan, root, &mut |_, node| {
-    if matches!(node, ExprNode::Or(..)) {
-      found = true;
-    }
-  });
-  found
+  try_place_partial_agg(plan, target_id, req_gby_cols, agg_items, slot_ty, join_survival, ctx.reorder)
 }
