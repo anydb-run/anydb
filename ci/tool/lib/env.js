@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
@@ -34,6 +35,7 @@ const PROCESS_OVERRIDE_KEYS = [
   'APT_MIRROR',
   'ZIG_MIRROR',
   'GH_PROXY',
+  'CARGO_REGISTRY_MIRROR',
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'NO_PROXY',
@@ -105,6 +107,7 @@ export const envLoad = async (
     map.BASE_IMAGE_OVERRIDE ||
     `${registry}/${map.BASE_IMAGE_REPO}:${map.BASE_IMAGE_TAG}@${map.BASE_IMAGE_DIGEST}`
   map.BUILDER_IMAGE = `${map.BUILDER_IMAGE_REPO}:${map.BUILDER_IMAGE_TAG}`
+  map.BUILDER_CACHE_IMAGE = `${map.BUILDER_IMAGE_REPO}:${map.BUILDER_CACHE_TAG || 'buildcache'}`
   return {
     profile,
     map,
@@ -112,6 +115,25 @@ export const envLoad = async (
     envFiles,
     targets: targetListParse(map)
   }
+}
+
+// Computes a content-addressed tag for the CI builder image definition.
+export const builderContentTag = async () => {
+  const hash = createHash('sha256')
+  const files = [
+    join(CI_DIR, 'Dockerfile'),
+    join(CI_DIR, 'entrypoint.sh'),
+    BASE_ENV_PATH,
+    envProfilePath('ci')
+  ]
+  const contents = await Promise.all(
+    files.map((file) => Bun.file(file).arrayBuffer())
+  )
+  for (const buf of contents) {
+    hash.update(new Uint8Array(buf))
+    hash.update('\0')
+  }
+  return `sha-${hash.digest('hex').slice(0, 12)}`
 }
 
 // Builds explicit child env for docker compose so profile values beat stale shell vars.
@@ -122,7 +144,8 @@ export const composeEnvFor = (loaded) => ({
   RUSTUP_DIST_SERVER: loaded.map.RUSTUP_DIST_SERVER || '',
   RUSTUP_UPDATE_ROOT: loaded.map.RUSTUP_UPDATE_ROOT || '',
   ZIG_MIRROR: loaded.map.ZIG_MIRROR || '',
-  GH_PROXY: loaded.map.GH_PROXY || ''
+  GH_PROXY: loaded.map.GH_PROXY || '',
+  CARGO_REGISTRY_MIRROR: loaded.map.CARGO_REGISTRY_MIRROR || ''
 })
 
 // Updates only changed keys in place while preserving comments and blank lines.

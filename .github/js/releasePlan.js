@@ -1,8 +1,11 @@
 #!/usr/bin/env bun
-import { envLoad } from '../../ci/tool/lib/env.js'
+import { builderContentTag, envLoad } from '../../ci/tool/lib/env.js'
 import { ghOutputAppend } from './lib/gh.js'
 
-const { map: envMap, targets: targetList } = await envLoad('ci')
+const [{ map: envMap, targets: targetList }, contentTag] = await Promise.all([
+  envLoad('ci'),
+  builderContentTag()
+])
 const targets = targetList.map((item) => item.target)
 const ref = (process.env.RELEASE_REF || '').trim()
 
@@ -19,6 +22,8 @@ ghOutputAppend({
   ref,
   targets: JSON.stringify(targets),
   target_count: String(targets.length),
-  builder_image: envMap.BUILDER_IMAGE,
+  builder_image: `${envMap.BUILDER_IMAGE_REPO}:${contentTag}`,
+  builder_latest_image: envMap.BUILDER_IMAGE,
+  builder_cache_image: envMap.BUILDER_CACHE_IMAGE,
   is_prerelease: String(versionPart.includes('-'))
 })

@@ -32,6 +32,7 @@ services:
       TARGET: ${TARGET:-all}
       SMOKE_ONLY: ${SMOKE_ONLY:-0}
       OUT_DIR: /out
+      RUSTUP_TOOLCHAIN: ${RUST_NIGHTLY}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
@@ -41,6 +42,7 @@ services:
     volumes:
       - ..:/src:ro
       - ../dist:/out
+      - ./entrypoint.sh:/usr/local/bin/anydb-build:ro
       - cargo-registry:/usr/local/cargo/registry
       - cargo-git:/usr/local/cargo/git
       - cargo-target:/target

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { envLoad } from '../../ci/tool/lib/env.js'
+import { builderContentTag, envLoad } from '../../ci/tool/lib/env.js'
 import { capture, ghEnvAppend, ghOutputAppend, run } from './lib/gh.js'
 
 const ENV_EXPORT_KEYS = [
@@ -12,7 +12,8 @@ const ENV_EXPORT_KEYS = [
   'MACOS_SDK_VERSION',
   'XWIN_ARCH',
   'TARGETS',
-  'BUILDER_IMAGE'
+  'BUILDER_IMAGE',
+  'BUILDER_CACHE_IMAGE'
 ]
 
 await run(['bun', './ci/tool/bump.js'])
@@ -41,9 +42,16 @@ if (changed) {
   if (diffStat.stdout) console.log(diffStat.stdout)
 }
 
-const { map: envMap } = await envLoad('ci')
+const [{ map: envMap }, contentTag] = await Promise.all([
+  envLoad('ci'),
+  builderContentTag()
+])
 const dateTag = new Date().toISOString().slice(0, 10).replaceAll('-', '')
-const pairs = { DATE_TAG: dateTag }
+const pairs = {
+  DATE_TAG: dateTag,
+  BUILDER_CONTENT_IMAGE: `${envMap.BUILDER_IMAGE_REPO}:${contentTag}`,
+  BUILDER_DATED_IMAGE: `${envMap.BUILDER_IMAGE_REPO}:${dateTag}`
+}
 for (const key of ENV_EXPORT_KEYS) {
   pairs[key] = envMap[key] || ''
 }

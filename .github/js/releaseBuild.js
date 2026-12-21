@@ -75,6 +75,8 @@ await run([
   'OUT_DIR=/out',
   '-e',
   'SMOKE_ONLY=0',
+  '-e',
+  `RUSTUP_TOOLCHAIN=${loaded.map.RUST_NIGHTLY}`,
   '-v',
   `${ANYDB_DIR}:/src:ro`,
   '-v',

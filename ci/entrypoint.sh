@@ -8,6 +8,30 @@ for v in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
   fi
 done
 
+# Pin rustup to the toolchain baked into the image instead of floating `nightly`
+# from `/src/rust-toolchain.toml`.
+if [ -n "${RUST_NIGHTLY:-}" ]; then
+  export RUSTUP_TOOLCHAIN="${RUST_NIGHTLY}"
+fi
+
+# Show cargo download/compile progress in CI logs (overrides .cargo/config.toml quiet=true).
+export CARGO_TERM_QUIET=false
+
+# Configure an optional crates.io sparse mirror for local builds without editing Cargo.toml.
+if [ -n "${CARGO_REGISTRY_MIRROR:-}" ]; then
+  mkdir -p "${CARGO_HOME:-/usr/local/cargo}"
+  cat > "${CARGO_HOME:-/usr/local/cargo}/config.toml" <<EOF
+[http]
+multiplexing = false
+
+[source.crates-io]
+replace-with = "mirror"
+
+[source.mirror]
+registry = "${CARGO_REGISTRY_MIRROR}"
+EOF
+fi
+
 PRODUCT_PREFIX="${PRODUCT_PREFIX:-anydb.pg}"
 LINUX_GLIBC="${LINUX_GLIBC:-2.41}"
 MACOS_DEPLOY_TARGET="${MACOS_DEPLOY_TARGET:-26.0}"

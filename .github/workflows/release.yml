@@ -13,7 +13,7 @@ on:
 
 permissions:
   contents: write
-  packages: read
+  packages: write
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -27,6 +27,8 @@ jobs:
       targets: ${{ steps.meta.outputs.targets }}
       target_count: ${{ steps.meta.outputs.target_count }}
       builder_image: ${{ steps.meta.outputs.builder_image }}
+      builder_latest_image: ${{ steps.meta.outputs.builder_latest_image }}
+      builder_cache_image: ${{ steps.meta.outputs.builder_cache_image }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - name: Checkout anydb
@@ -43,8 +45,62 @@ jobs:
           RELEASE_REF: ${{ inputs.tag || github.ref_name }}
         run: bun ./.github/js/releasePlan.js
 
-  build:
+  builder:
     needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout anydb
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check content-addressed builder image
+        id: check
+        run: bun ./.github/js/builderCheck.js
+
+      - name: Setup Docker Buildx
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and cache builder image
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: ./ci
+          file: ./ci/Dockerfile
+          push: true
+          tags: |
+            ${{ env.BUILDER_CONTENT_IMAGE }}
+            ${{ env.BUILDER_IMAGE }}
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+            RUST_NIGHTLY=${{ env.RUST_NIGHTLY }}
+            ZIG_VERSION=${{ env.ZIG_VERSION }}
+            CARGO_ZIGBUILD_VERSION=${{ env.CARGO_ZIGBUILD_VERSION }}
+            CARGO_XWIN_VERSION=${{ env.CARGO_XWIN_VERSION }}
+            APPLE_CODESIGN_VERSION=${{ env.APPLE_CODESIGN_VERSION }}
+            MACOS_SDK_VERSION=${{ env.MACOS_SDK_VERSION }}
+            XWIN_ARCH=${{ env.XWIN_ARCH }}
+            TARGETS=${{ env.TARGETS }}
+          cache-from: |
+            type=registry,ref=${{ env.BUILDER_CACHE_IMAGE }}
+            type=gha,scope=builder
+          cache-to: |
+            type=registry,ref=${{ env.BUILDER_CACHE_IMAGE }},mode=max
+            type=gha,scope=builder,mode=max
+
+  build:
+    needs: [plan, builder]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -95,6 +151,14 @@ jobs:
           key: target-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'db/pg/Cargo.lock', 'ci/env/base.env') }}
           restore-keys: |
             target-${{ matrix.target }}-
+
+      - name: Cache Zig cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/anydb-zig
+          key: zig-${{ matrix.target }}-${{ hashFiles('ci/env/base.env') }}
+          restore-keys: |
+            zig-${{ matrix.target }}-
 
       - name: Build and compress release archive
         env:

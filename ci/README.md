@@ -68,7 +68,7 @@ bun ./ci/tool/verify.js
 
 工作流位于 `.github/workflows/`，全部逻辑脚本抽离在 `.github/js/` 下（基于 `bun` 运行）：
 
-- `release.yml`：仅在推送 `pg-v*` 标签或手动触发时执行，按 `TARGETS` 并发矩阵拉取预构建镜像完成编译、打包并发布 GitHub Release。
-- `builder-update.yml`：每周一 UTC 03:00 定时或手动触发，运行 `bump.js` 检测上游更新；仅在存在变更或强制重建时先构建并冒烟验证新镜像，验证通过后再推送 GHCR 并用组织级机密 `CI_BOT_SSH_KEY` 回推 AtomGit 主仓。
+- `release.yml`：仅在推送 `pg-v*` 标签或手动触发时执行，先由 `builder` 任务按内容摘要标签（`sha-<12>`）检查或构建共享镜像并复用 GHCR `buildcache` 与 GitHub Actions BuildKit 缓存，再按 `TARGETS` 并发矩阵拉取该镜像完成编译（复用 Cargo、`/target` 与 Zig 缓存）、打包并发布 GitHub Release。
+- `builder-update.yml`：每周一 UTC 03:00 定时或手动触发，运行 `bump.js` 检测上游更新；仅在存在变更或强制重建时先借用 GHCR `buildcache` 与 GitHub Actions BuildKit 缓存构建并冒烟验证新镜像，验证通过后再推送 `latest`、`sha-<12>`、日期标签与更新后的 `buildcache`，并用组织级机密 `CI_BOT_SSH_KEY` 回推 AtomGit 主仓。
 
 组织级机密可在外层工作区运行 `bun ./tool/ghOrgSecret.js` 生成并上传，再将输出的公钥添加到 AtomGit。

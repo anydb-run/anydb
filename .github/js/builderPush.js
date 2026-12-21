@@ -2,6 +2,7 @@
 import { run } from './lib/gh.js'
 
 const builderImage = (process.env.BUILDER_IMAGE || '').trim()
+const contentImage = (process.env.BUILDER_CONTENT_IMAGE || '').trim()
 const dateTag = (process.env.DATE_TAG || '').trim()
 const smokeImage = (process.env.SMOKE_IMAGE || 'anydb-builder:smoke').trim()
 
@@ -11,9 +12,10 @@ if (!builderImage || !dateTag) {
 
 const colon = builderImage.lastIndexOf(':')
 const imageRepo = colon >= 0 ? builderImage.slice(0, colon) : builderImage
-const datedImage = `${imageRepo}:${dateTag}`
+const targets = [builderImage, `${imageRepo}:${dateTag}`]
+if (contentImage) targets.push(contentImage)
 
-await run(['docker', 'tag', smokeImage, builderImage])
-await run(['docker', 'tag', smokeImage, datedImage])
-await run(['docker', 'push', builderImage])
-await run(['docker', 'push', datedImage])
+for (const target of targets) {
+  await run(['docker', 'tag', smokeImage, target])
+  await run(['docker', 'push', target])
+}
