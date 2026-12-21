@@ -13,6 +13,8 @@ perf.data*
 /git/
 /docker/data/
 /docker/anydb/.dist/
+/dist/
+/ci/env/local.override.env
 .DS_Store
 *.swp
 *.swo

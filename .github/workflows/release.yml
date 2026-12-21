@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'pg-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (e.g. pg-v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.meta.outputs.ref }}
+      targets: ${{ steps.meta.outputs.targets }}
+      target_count: ${{ steps.meta.outputs.target_count }}
+      builder_image: ${{ steps.meta.outputs.builder_image }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout anydb
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Read build configuration
+        id: meta
+        env:
+          RELEASE_REF: ${{ inputs.tag || github.ref_name }}
+        run: bun ./.github/js/releasePlan.js
+
+  build:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    steps:
+      - name: Checkout anydb
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+
+      - name: Checkout anydb-pg (matching tag)
+        id: pg_tag
+        continue-on-error: true
+        uses: actions/checkout@v7
+        with:
+          repository: anydb-run/anydb-pg
+          ref: ${{ needs.plan.outputs.ref }}
+          path: db/pg
+
+      - name: Checkout anydb-pg (fallback to main)
+        if: steps.pg_tag.outcome != 'success'
+        uses: actions/checkout@v7
+        with:
+          repository: anydb-run/anydb-pg
+          ref: main
+          path: db/pg
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache Cargo registry and git
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/anydb-cargo/registry/index
+            ~/.cache/anydb-cargo/registry/cache
+            ~/.cache/anydb-cargo/git/db
+          key: cargo-${{ hashFiles('Cargo.lock', 'db/pg/Cargo.lock', 'ci/env/base.env') }}
+          restore-keys: |
+            cargo-${{ hashFiles('Cargo.lock', 'db/pg/Cargo.lock') }}-
+            cargo-
+
+      - name: Cache target build directory
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/anydb-target/${{ matrix.target }}
+          key: target-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'db/pg/Cargo.lock', 'ci/env/base.env') }}
+          restore-keys: |
+            target-${{ matrix.target }}-
+
+      - name: Build and compress release archive
+        env:
+          BUILDER_IMAGE: ${{ needs.plan.outputs.builder_image }}
+          TARGET: ${{ matrix.target }}
+        run: bun ./.github/js/releaseBuild.js
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.zst
+          if-no-files-found: error
+
+  release:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout anydb scripts
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt and verify count
+        env:
+          EXPECTED_COUNT: ${{ needs.plan.outputs.target_count }}
+        run: bun ./.github/js/releaseChecksums.js
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.plan.outputs.ref }}
+          name: ${{ needs.plan.outputs.ref }}
+          prerelease: ${{ needs.plan.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: dist/*

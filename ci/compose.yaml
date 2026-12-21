@@ -1,0 +1,53 @@
+services:
+  builder:
+    image: ${BUILDER_IMAGE_REPO}:${BUILDER_IMAGE_TAG}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${DOCKER_REGISTRY}/${BASE_IMAGE_REPO}:${BASE_IMAGE_TAG}@${BASE_IMAGE_DIGEST}
+        RUST_NIGHTLY: ${RUST_NIGHTLY}
+        ZIG_VERSION: ${ZIG_VERSION}
+        CARGO_ZIGBUILD_VERSION: ${CARGO_ZIGBUILD_VERSION}
+        CARGO_XWIN_VERSION: ${CARGO_XWIN_VERSION}
+        APPLE_CODESIGN_VERSION: ${APPLE_CODESIGN_VERSION}
+        MACOS_SDK_VERSION: ${MACOS_SDK_VERSION}
+        XWIN_ARCH: ${XWIN_ARCH}
+        TARGETS: ${TARGETS}
+        APT_MIRROR: ${APT_MIRROR:-}
+        RUSTUP_DIST_SERVER: ${RUSTUP_DIST_SERVER:-}
+        RUSTUP_UPDATE_ROOT: ${RUSTUP_UPDATE_ROOT:-}
+        GH_PROXY: ${GH_PROXY:-}
+        ZIG_MIRROR: ${ZIG_MIRROR:-}
+        HTTP_PROXY: ${HTTP_PROXY:-}
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+        NO_PROXY: ${NO_PROXY:-}
+        http_proxy: ${http_proxy:-}
+        https_proxy: ${https_proxy:-}
+        no_proxy: ${no_proxy:-}
+    env_file:
+      - ./env/base.env
+      - ./env/${ANYDB_CI_ENV:-local}.env
+    environment:
+      TARGET: ${TARGET:-all}
+      SMOKE_ONLY: ${SMOKE_ONLY:-0}
+      OUT_DIR: /out
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+      http_proxy: ${http_proxy:-}
+      https_proxy: ${https_proxy:-}
+      no_proxy: ${no_proxy:-}
+    volumes:
+      - ..:/src:ro
+      - ../dist:/out
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - cargo-target:/target
+      - zig-cache:/root/.cache/zig
+
+volumes:
+  cargo-registry:
+  cargo-git:
+  cargo-target:
+  zig-cache:

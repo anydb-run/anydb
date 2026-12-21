@@ -1,0 +1,94 @@
+name: Builder Update
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Rebuild and push builder image even if no version changed'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: builder-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout anydb
+        uses: actions/checkout@v7
+
+      - name: Checkout anydb-pg for smoke check
+        uses: actions/checkout@v7
+        with:
+          repository: anydb-run/anydb-pg
+          ref: main
+          path: db/pg
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install JS dev dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Bump workflow actions and build.env versions
+        id: bump
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bun ./.github/js/builderBump.js
+
+      - name: Setup Docker Buildx
+        if: steps.bump.outputs.changed == 'true' || inputs.force_rebuild
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build candidate builder image
+        if: steps.bump.outputs.changed == 'true' || inputs.force_rebuild
+        uses: docker/build-push-action@v7
+        with:
+          context: ./ci
+          file: ./ci/Dockerfile
+          load: true
+          push: false
+          tags: anydb-builder:smoke
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE }}
+            RUST_NIGHTLY=${{ env.RUST_NIGHTLY }}
+            ZIG_VERSION=${{ env.ZIG_VERSION }}
+            CARGO_ZIGBUILD_VERSION=${{ env.CARGO_ZIGBUILD_VERSION }}
+            CARGO_XWIN_VERSION=${{ env.CARGO_XWIN_VERSION }}
+            APPLE_CODESIGN_VERSION=${{ env.APPLE_CODESIGN_VERSION }}
+            MACOS_SDK_VERSION=${{ env.MACOS_SDK_VERSION }}
+            XWIN_ARCH=${{ env.XWIN_ARCH }}
+            TARGETS=${{ env.TARGETS }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test candidate builder image
+        if: steps.bump.outputs.changed == 'true' || inputs.force_rebuild
+        run: bun ./.github/js/builderSmoke.js
+
+      - name: Login to GHCR
+        if: steps.bump.outputs.changed == 'true' || inputs.force_rebuild
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push verified builder image to GHCR
+        if: steps.bump.outputs.changed == 'true' || inputs.force_rebuild
+        run: bun ./.github/js/builderPush.js
+
+      - name: Push updated config back to AtomGit
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          CI_BOT_SSH_KEY: ${{ secrets.CI_BOT_SSH_KEY }}
+        run: bun ./.github/js/builderCommit.js
