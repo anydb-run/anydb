@@ -11,10 +11,7 @@ use std::{
 };
 
 use anydb_compact::{DEFAULT_CONFIG_PATH, load_config, validate_config};
-use sd_reload::{
-  DrainGate, Signal, install, notify_ready, notify_reloading, notify_status, notify_stopping,
-  reexec, take,
-};
+use sd_reload::{DrainGate, GracefulReload, Signal, platform};
 
 const DEFAULT_BIN_PATH: &str = "/opt/bin/anydb-compactd";
 
@@ -101,15 +98,16 @@ fn run_main() -> ExitCode {
     return ExitCode::SUCCESS;
   }
 
-  if let Err(err) = install() {
+  let reload = platform();
+  if let Err(err) = reload.install_signals() {
     let msg = format!("signal handler install failed: {err}\n");
     let _ = io::stderr().write_all(msg.as_bytes());
     return ExitCode::FAILURE;
   }
 
   let gate = DrainGate::new();
-  let _ = notify_status("ready");
-  let _ = notify_ready();
+  let _ = reload.notify_status("ready");
+  let _ = reload.notify_ready();
   let ready_msg = format!(
     "anydb-compactd ready node={} listen={} endpoint={}\n",
     cfg.node_id, cfg.listen_addr, cfg.obj_endpoint
@@ -120,35 +118,24 @@ fn run_main() -> ExitCode {
   loop {
     let wait_ms = cfg.poll_ms.clamp(10, 200);
     let drain_timeout = Duration::from_millis(cfg.lease_timeout_ms);
-    if let Some(sig) = take() {
+    if let Some(sig) = reload.take_signal() {
       match sig {
         Signal::Reload => {
-          let _ = notify_reloading();
-          if let Err(err) = gate.wait_drained(drain_timeout) {
-            let msg = format!("reload drain warning: {err}\n");
-            let _ = io::stderr().write_all(msg.as_bytes());
+          let mut next_cfg = None;
+          let res = reload.reload_with_drain(&gate, drain_timeout, &bin_path, &orig_arg_li, || {
+            next_cfg = Some(load_config(&cfg_path).map_err(|e| io::Error::other(e.to_string()))?);
+            Ok(())
+          });
+          if let Some(loaded) = next_cfg {
+            cfg = loaded;
           }
-          match load_config(&cfg_path) {
-            Ok(next_cfg) => {
-              cfg = next_cfg;
-              if let Err(err) = reexec(&bin_path, &orig_arg_li) {
-                let msg = format!("reexec failed, staying online: {err}\n");
-                let _ = io::stderr().write_all(msg.as_bytes());
-                gate.cancel_drain();
-                let _ = notify_ready();
-              }
-            }
-            Err(err) => {
-              let msg = format!("reload config invalid, staying online: {err}\n");
-              let _ = io::stderr().write_all(msg.as_bytes());
-              gate.cancel_drain();
-              let _ = notify_ready();
-            }
+          if let Err(err) = res {
+            let msg = format!("reload aborted, staying online: {err}\n");
+            let _ = io::stderr().write_all(msg.as_bytes());
           }
         }
         Signal::Shutdown => {
-          let _ = notify_stopping();
-          let _ = gate.wait_drained(drain_timeout);
+          let _ = reload.shutdown_with_drain(&gate, drain_timeout);
           return ExitCode::SUCCESS;
         }
       }

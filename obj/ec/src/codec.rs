@@ -175,7 +175,7 @@ impl EcCodec {
 
 fn map_simd_err(err: SimdErr) -> EcErr {
   match err {
-    SimdErr::InvalidProfile | SimdErr::SingularMatrix => EcErr::InvalidProfile,
+    SimdErr::InvalidProfile => EcErr::InvalidProfile,
     SimdErr::ShardCountMismatch { .. } => EcErr::ShardCountMismatch,
     SimdErr::ShardLenMismatch { .. } => EcErr::ShardLenMismatch,
     SimdErr::TooManyMissing {
