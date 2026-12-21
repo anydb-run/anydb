@@ -287,6 +287,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_cron_sched"
+version = "0.1.0"
+dependencies = [
+ "anydb_cron_spi",
+ "anydb_kv_mock",
+ "anydb_kv_spi",
+ "anydb_worker_host",
+ "anydb_worker_spi",
+ "hio",
+ "serde",
+ "sonic-rs",
+]
+
+[[package]]
+name = "anydb_cron_spi"
+version = "0.1.0"
+dependencies = [
+ "anydb_worker_spi",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_ddl"
 version = "0.1.2"
 dependencies = [
@@ -1189,6 +1211,23 @@ dependencies = [
  "anydb_store",
  "anydb_tuple",
  "hio",
+]
+
+[[package]]
+name = "anydb_worker_deploy"
+version = "0.1.0"
+dependencies = [
+ "anydb_cron_sched",
+ "anydb_cron_spi",
+ "anydb_kv_mock",
+ "anydb_obj_api",
+ "anydb_worker_spi",
+ "crc32fast",
+ "hio",
+ "ihash",
+ "serde",
+ "sonic-rs",
+ "thiserror",
 ]
 
 [[package]]

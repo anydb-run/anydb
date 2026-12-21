@@ -1,0 +1,29 @@
+[package]
+name = "anydb_worker_deploy"
+description = "Multi-chunk ESM worker bundle manifest, atomic object-store deployer, and cron reconciler for anydb"
+keywords = ["worker", "deploy", "bundle", "manifest", "cron"]
+categories = ["database-implementations", "web-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_cron_spi.workspace = true
+anydb_obj_api.workspace = true
+anydb_worker_spi.workspace = true
+crc32fast.workspace = true
+ihash.workspace = true
+serde = { workspace = true, features = ["derive"] }
+sonic-rs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_cron_sched.workspace = true
+anydb_kv_mock.workspace = true
+hio = { workspace = true, features = ["macro"] }

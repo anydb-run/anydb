@@ -1,0 +1,29 @@
+//! Structured error types for cron parsing, storage, and scheduling.
+
+use thiserror::Error;
+
+/// Compact structured cron error (`<= 96` bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CronErr {
+  /// Invalid cron expression syntax or out-of-range field.
+  #[error("invalid cron expression: {0}")]
+  InvalidExpr(Box<str>),
+  /// Timezone offset outside `[-43200, 50400]` seconds.
+  #[error("invalid timezone offset")]
+  InvalidTz,
+  /// Target job identifier does not exist.
+  #[error("cron job not found")]
+  JobNotFound,
+  /// Caller shard owner epoch is behind the authoritative epoch.
+  #[error("shard owner epoch fenced")]
+  EpochFenced,
+  /// Backing store failure.
+  #[error("cron store error: {0}")]
+  Store(Box<str>),
+  /// Target execution failure.
+  #[error("cron target error: {0}")]
+  Target(Box<str>),
+}
+
+/// Convenience result alias for cron SPI operations.
+pub type CronResult<T> = Result<T, CronErr>;

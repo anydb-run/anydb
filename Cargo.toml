@@ -24,6 +24,9 @@ members = [
   "kv/compact_worker",
   "worker/spi",
   "worker/host",
+  "worker/deploy",
+  "cron/spi",
+  "cron/sched",
   "kv/proto",
   "kv/copr",
   "kv/grpc",
@@ -180,6 +183,18 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_worker_host]
 path = "worker/host"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_worker_deploy]
+path = "worker/deploy"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cron_spi]
+path = "cron/spi"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_cron_sched]
+path = "cron/sched"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_proto]
