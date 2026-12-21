@@ -674,6 +674,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_obj_heal"
+version = "0.1.0"
+dependencies = [
+ "anydb_obj_api",
+ "anydb_obj_ec",
+ "hio",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_obj_pool"
 version = "0.1.0"
 dependencies = [
@@ -683,6 +693,18 @@ dependencies = [
  "hio",
  "ihash",
  "thiserror",
+]
+
+[[package]]
+name = "anydb_obj_server"
+version = "0.1.0"
+dependencies = [
+ "anydb_obj_api",
+ "hio",
+ "hio_quic_plain",
+ "hio_rpc",
+ "hio_trait",
+ "icode",
 ]
 
 [[package]]
@@ -2318,6 +2340,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "hio_quic_core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cdf64e8305100a89b98a60ab8392caf4c3c3f73ff18037e1a82b6d75118c63"
+dependencies = [
+ "hio_quic_dcid",
+ "hio_trait",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
+name = "hio_quic_dcid"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "becc3093356ab169c64e40806e697bb749f9c5b92b83470c2cd8a606ed05494e"
+
+[[package]]
+name = "hio_quic_plain"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fcee0e51ffc48a17eaaa1257c4ae8fbf90a9e969a30930be2cc1d946cde53d6c"
+dependencies = [
+ "crc32fast",
+ "fastrand",
+ "hio_buf",
+ "hio_exec",
+ "hio_net",
+ "hio_quic_core",
+ "hio_quic_dcid",
+ "hio_trait",
+ "hio_udp",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
 name = "hio_reactor"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2355,6 +2414,21 @@ dependencies = [
  "smallvec",
  "thiserror",
  "webpki-roots",
+]
+
+[[package]]
+name = "hio_rpc"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58f54fc1e8cb9f043e941ab48c009256ef503615605600e2bb270ede9064e136"
+dependencies = [
+ "hio_exec",
+ "hio_quic_core",
+ "hio_quic_plain",
+ "hio_trait",
+ "icode",
+ "ihash",
+ "thiserror",
 ]
 
 [[package]]
@@ -2531,6 +2605,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
+]
+
+[[package]]
+name = "icode"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bb1fd1efe765d2ff7911addcca7c70b87fe32b29ed439955b9e8b23a29b031b"
+dependencies = [
+ "fearless_simd",
+ "icode_derive",
+ "thiserror",
+ "typeid",
+]
+
+[[package]]
+name = "icode_derive"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "796cc42b8bb5f7f50f4c166dda232826871f4d5be12a53363af69291172cde06"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3897,6 +3994,12 @@ name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+
+[[package]]
+name = "typeid"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
 
 [[package]]
 name = "typenum"

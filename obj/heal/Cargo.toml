@@ -1,0 +1,22 @@
+[package]
+name = "anydb_obj_heal"
+description = "Background bitrot shard healer and rate-limited pool rebalancer for anydb object storage"
+keywords = ["object-storage", "erasure-coding", "bitrot", "rebalance", "heal"]
+categories = ["database-implementations", "filesystem"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_obj_api.workspace = true
+anydb_obj_ec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hio = { workspace = true, features = ["macro"] }

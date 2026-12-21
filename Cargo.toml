@@ -15,6 +15,8 @@ members = [
   "obj/disk",
   "obj/pool",
   "obj/wal_rep",
+  "obj/server",
+  "obj/heal",
   "cache/mem",
   "cache/disk",
   "cache/hybrid",
@@ -148,6 +150,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_obj_wal_rep]
 path = "obj/wal_rep"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_server]
+path = "obj/server"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_heal]
+path = "obj/heal"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_cache_mem]
@@ -367,6 +377,15 @@ version = "0.2.1"
 
 [workspace.dependencies.hio_mesh]
 version = "0.2.1"
+
+[workspace.dependencies.hio_quic_plain]
+version = "0.1.0"
+
+[workspace.dependencies.hio_rpc]
+version = "0.1.0"
+
+[workspace.dependencies.icode]
+version = "0.3.0"
 
 [workspace.dependencies.thiserror]
 version = "2.0.21"

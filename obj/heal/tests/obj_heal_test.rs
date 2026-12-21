@@ -1,0 +1,138 @@
+use std::{cell::Cell, mem::size_of};
+
+use anydb_obj_api::{
+  Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
+};
+use anydb_obj_ec::{EcCodec, EcProfile};
+use anydb_obj_heal::{BitrotHealer, HealCfg, HealErr, PoolRebalancer, RebalanceCfg};
+
+#[derive(Clone)]
+struct FaultDrive {
+  inner: MemObjStore,
+  corrupt_once: Cell<bool>,
+}
+
+impl FaultDrive {
+  fn new(corrupt_once: bool) -> Self {
+    Self {
+      inner: MemObjStore::new(),
+      corrupt_once: Cell::new(corrupt_once),
+    }
+  }
+}
+
+impl ObjStore for FaultDrive {
+  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+    self.inner.put(key, data, mode).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+    if self.corrupt_once.get() {
+      self.corrupt_once.set(false);
+      return Err(ObjErr::Corrupt {
+        expected: 0x1111,
+        actual: 0x2222,
+      });
+    }
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
+    self.inner.list_prefix(prefix, limit).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+#[hio::test]
+async fn bitrot_healer_repairs_corrupt_and_missing_ec_shards() {
+  assert!(size_of::<HealErr>() <= 96);
+
+  let profile = EcProfile::new(4, 2, 1024).unwrap();
+  let codec = EcCodec::new(profile).unwrap();
+  let payload: Vec<u8> = (0_usize..5000).map(|i| (i % 251) as u8).collect();
+  let encoded = codec.encode(&payload).unwrap();
+
+  let drive_li: Vec<FaultDrive> = (0..6).map(|i| FaultDrive::new(i == 1)).collect();
+  let key_li: Vec<ObjKey> = (0..6)
+    .map(|i| ObjKey::parse(&format!("ec/obj1/shard_{i}")).unwrap())
+    .collect();
+
+  for i in 0..6 {
+    drive_li[i]
+      .put(&key_li[i], &encoded[i], PutMode::Overwrite)
+      .await
+      .unwrap();
+  }
+  // Delete shard 4 to simulate a lost drive alongside corrupt shard 1.
+  drive_li[4].delete(&key_li[4]).await.unwrap();
+
+  let healer = BitrotHealer::new(codec, HealCfg::default());
+  let stats = healer
+    .heal_object(&drive_li, &key_li, payload.len())
+    .await
+    .unwrap();
+  assert_eq!(stats.corrupt_or_missing, 2);
+  assert_eq!(stats.rebuilt_shard, 2);
+  assert_eq!(stats.rebuilt_obj, 1);
+
+  // Every drive now holds exact original shard bytes.
+  for i in 0..6 {
+    assert_eq!(drive_li[i].get(&key_li[i]).await.unwrap(), encoded[i]);
+  }
+}
+
+#[hio::test]
+async fn pool_rebalancer_migrates_in_bounded_passes() {
+  let old_pool = MemObjStore::new();
+  let new_pool = MemObjStore::new();
+  for i in 0..4_u32 {
+    let key = ObjKey::parse(&format!("cold/obj_{i}")).unwrap();
+    old_pool
+      .put(&key, format!("payload-{i}").as_bytes(), PutMode::IfAbsent)
+      .await
+      .unwrap();
+  }
+
+  let reb = PoolRebalancer::new(RebalanceCfg {
+    max_obj_per_pass: 2,
+    max_byte_per_pass: 1024,
+  });
+  let p1 = reb
+    .rebalance_prefix(&old_pool, &new_pool, "cold/")
+    .await
+    .unwrap();
+  assert_eq!(p1.migrated, 2);
+  assert_eq!(old_pool.list_prefix("cold/", 10).await.unwrap().len(), 2);
+  assert_eq!(new_pool.list_prefix("cold/", 10).await.unwrap().len(), 2);
+
+  let p2 = reb
+    .rebalance_prefix(&old_pool, &new_pool, "cold/")
+    .await
+    .unwrap();
+  assert_eq!(p2.migrated, 2);
+  assert_eq!(old_pool.list_prefix("cold/", 10).await.unwrap().len(), 0);
+  assert_eq!(new_pool.list_prefix("cold/", 10).await.unwrap().len(), 4);
+
+  for i in 0..4_u32 {
+    let key = ObjKey::parse(&format!("cold/obj_{i}")).unwrap();
+    assert_eq!(
+      new_pool.get(&key).await.unwrap(),
+      format!("payload-{i}").as_bytes()
+    );
+  }
+}
