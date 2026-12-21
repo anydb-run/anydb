@@ -4,8 +4,8 @@ use anydb_compact::{ConfigErr, load_config, parse_config};
 
 const VALID_NT: &str = "\
 node_id: n1
-listen_addr: 10.88.0.3:9310
-obj_endpoint: http://10.88.0.1:9000
+listen_addr: 198.51.100.2:9310
+obj_endpoint: http://198.51.100.1:9000
 work_dir: /var/lib/anydb/compact
 poll_ms: 500
 heartbeat_ms: 2000
@@ -18,7 +18,7 @@ max_job_cnt: 4
 fn parses_valid_compact_nt_and_rejects_bad_configs() {
   let cfg = parse_config(VALID_NT).unwrap();
   assert_eq!(cfg.node_id, "n1");
-  assert_eq!(cfg.listen_addr, "10.88.0.3:9310");
+  assert_eq!(cfg.listen_addr, "198.51.100.2:9310");
   assert_eq!(cfg.max_job_cnt, 4);
 
   let bad_lease = VALID_NT.replace("lease_timeout_ms: 10000", "lease_timeout_ms: 2000");
