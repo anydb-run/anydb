@@ -136,122 +136,14 @@ pub(crate) fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(())
 }
 
-use crate::{eq_key::encode_eq_key_col_li, parallel::build_desc};
+use crate::parallel::build_desc;
 
-/// Encodes the group-table key straight from borrowed column lanes.
-///
-/// A single integer or text key is written directly into the shared key buffer,
-/// so the common hash-aggregate shape allocates nothing per row; every other
-/// shape keeps the length-prefixed canonical encoding.
-fn encode_group_key_into_small(
-  col_li: &[Datum<'_>],
-  key_col_li: &[usize],
-  out: &mut SmallVec<[u8; 32]>,
-  _raw: &mut SmallVec<[u8; 64]>,
-) -> Result<()> {
-  if let [col] = key_col_li {
-    let value = col_li.get(*col).copied().ok_or(Error::RowWidth)?;
-    out.clear();
-    if encode_single_key(value, out) {
-      return Ok(());
-    }
-  }
-  encode_eq_key_col_li(col_li, key_col_li, out)
-}
+mod hash_key;
 
-/// Encodes the spill-partition key, which must match the row-key form.
-fn encode_col_key_into_small(
-  col_li: &[Datum<'_>],
-  key_col_li: &[usize],
-  out: &mut SmallVec<[u8; 32]>,
-  _raw: &mut SmallVec<[u8; 64]>,
-) -> Result<()> {
-  encode_eq_key_col_li(col_li, key_col_li, out)
-}
-
-/// Writes one single-column group key, returning `false` for unsupported types.
-fn encode_single_key(value: Datum<'_>, out: &mut SmallVec<[u8; 32]>) -> bool {
-  match value {
-    Datum::Null => out.push(0),
-    Datum::Int1(item) => integer_key(i64::from(item), out),
-    Datum::Int2(item) => integer_key(i64::from(item), out),
-    Datum::Int4(item) => integer_key(i64::from(item), out),
-    Datum::Int8(item) => integer_key(item, out),
-    Datum::Uint1(item) => integer_key(i64::from(item), out),
-    Datum::Uint2(item) => integer_key(i64::from(item), out),
-    Datum::Uint4(item) => integer_key(i64::from(item), out),
-    Datum::Uint8(item) => match i64::try_from(item) {
-      Ok(item) => integer_key(item, out),
-      Err(_) => return false,
-    },
-    Datum::Text(text) => {
-      out.push(2);
-      out.extend_from_slice(text.as_bytes());
-    }
-    _ => return false,
-  }
-  true
-}
-
-/// Writes a tagged little-endian integer key.
-fn integer_key(value: i64, out: &mut SmallVec<[u8; 32]>) {
-  out.push(1);
-  out.extend_from_slice(&value.to_le_bytes());
-}
-
-/// Copies the grouped key values out of their lanes.
-fn group_value_of_col_li(col_li: &[Datum<'_>], set: &[usize]) -> Result<Vec<OwnedDatum>> {
-  let mut out = Vec::with_capacity(set.len());
-  for col in set {
-    out.push(
-      col_li
-        .get(*col)
-        .copied()
-        .map(Datum::into_owned)
-        .ok_or(Error::Invalid("group column index is out of range"))?,
-    );
-  }
-  Ok(out)
-}
-
-/// Salted hash partition used by recursive sub-partition spill.
-///
-/// Re-mixes the base hash with `salt` via `splitmix64` so keys colliding in
-/// the low partition bits actually spread across sub-partitions at each depth.
-fn group_part_salted(
-  value: &[OwnedDatum],
-  dense: &[usize],
-  salt: u64,
-  out: &mut SmallVec<[u8; 32]>,
-) -> Result<u16> {
-  out.clear();
-  encode_row_key_into_small(value, dense, out)?;
-  let h = ihash::hash64(out.as_slice());
-  let mixed = if salt == 0 {
-    h
-  } else {
-    splitmix64(h.wrapping_add(salt))
-  };
-  Ok((mixed % u64::from(AGG_PART_CNT)) as u16)
-}
-
-/// Salted partition of one full input row under its grouping set.
-fn group_part_set_salted(
-  row: &[OwnedDatum],
-  set: &[usize],
-  salt: u64,
-  out: &mut SmallVec<[u8; 32]>,
-) -> Result<u16> {
-  out.clear();
-  encode_row_key_into_small(row, set, out)?;
-  let h = ihash::hash64(out.as_slice());
-  let mixed = if salt == 0 {
-    h
-  } else {
-    splitmix64(h.wrapping_add(salt))
-  };
-  Ok((mixed % u64::from(AGG_PART_CNT)) as u16)
-}
+use self::hash_key::{
+  encode_col_key_into_small, encode_group_key_into_small, encode_single_key, group_part_salted,
+  group_part_set_salted, group_value_of_col_li,
+};
 
 /// Input batches retained for multiple grouping sets.
 enum InputRows {

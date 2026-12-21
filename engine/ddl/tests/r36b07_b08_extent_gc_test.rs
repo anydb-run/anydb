@@ -1,0 +1,251 @@
+//! Regression tests for `r36b07` (separate keyspace `TRUNCATE` reads engine
+//! catalog plane instead of `sys_backend`) and `r36b08` (`GcPrefix::SqlExtent`
+//! non-grid extents and `GcPrefix::Sql` secondary index sub-ranges).
+
+use core::error;
+
+use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
+use anydb_base::{
+  ColId, DatabaseId, IndexId, KeyspaceSlot, NodeId, OrgId, PhysExtent, RoleId,
+  SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
+};
+use anydb_catalog::{
+  Catalog, ColumnMeta, DatabaseMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, GcLease, IndexMeta,
+  ReplicaIdentity, TableMeta, advisory_owner_raw, db_key, gc_lease_key, schema_key,
+};
+use anydb_ddl::{
+  DEFAULT_DDL_SHARD_CNT, DdlExecutor, GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcQueue, GcRoute,
+  GcTask, validate_range,
+};
+use anydb_kv::{GcCoordinator, GcLeaseStamp, MutationEntry};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_store::index_range;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+use hipstr::LocalHipStr;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+const ORG_ID: OrgId = OrgId::new(1);
+const DB_ID: DatabaseId = DatabaseId::new(2);
+const SCHEMA_ID: SchemaId = SchemaId::new(3);
+
+fn user_table(table_id: u64, phys_table_id: i64) -> TableMeta {
+  TableMeta {
+    org_id: ORG_ID,
+    db_id: DB_ID,
+    schema_id: SCHEMA_ID,
+    table_id: TableId::new(table_id),
+    name: LocalHipStr::from(format!("t_{table_id}")),
+    pg_oid: FIRST_USER_OID + table_id as u32,
+    phys_table_id,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
+    relallfrozen: 0,
+    table_version: 1,
+    identity_col: None,
+    column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: vec![IndexMeta::new(
+      IndexId::new(7),
+      "idx_id",
+      FIRST_USER_OID + 100 + table_id as u32,
+      vec![ColId::new(1)],
+    )],
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+async fn install_lease(
+  client: &MockTiKvClient,
+  cluster: &MockCluster,
+  budget: TimeoutBudget,
+) -> Result<GcLeaseStamp, Box<dyn error::Error>> {
+  let node_id = NodeId::new(1).ok_or("invalid node id")?;
+  let owner = advisory_owner_raw(node_id, 0);
+  let _ts = cluster.tso_one();
+  let key = gc_lease_key(client.keyspace().id().get());
+  let lease = GcLease {
+    owner_id: owner,
+    lease_epoch: 1,
+    expire_ts_ms: u64::MAX,
+  };
+  anydb_catalog::commit_mutation_li(
+    client,
+    vec![MutationEntry::put(&key, &lease.encode())],
+    &key,
+    budget,
+    "test",
+  )
+  .await?;
+  Ok(GcLeaseStamp {
+    keyspace_id: client.keyspace().id().get(),
+    owner_id: owner.get(),
+    lease_epoch: lease.lease_epoch,
+  })
+}
+
+#[test]
+fn r36b07_truncate_uses_engine_backend_not_sys_backend_on_split_keyspaces() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("anydb_pg");
+    let sys_client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let data_client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb_pg")?);
+    let budget = TimeoutBudget::empty();
+
+    let data_catalog = Catalog::new(data_client.clone())?;
+    let mut db_meta = DatabaseMeta {
+      pg_oid: 16_384,
+      db_id: DB_ID,
+      owner_role_id: RoleId::new(1),
+      name: LocalHipStr::from("split_db"),
+      datlocale: LocalHipStr::from("C"),
+      datlocprovider: 'c',
+      encoding: 6,
+      collate: LocalHipStr::from("C"),
+      ctype: LocalHipStr::from("C"),
+      ..DatabaseMeta::default()
+    };
+    assert!(db_meta.append_phys_extent(PhysExtent::new(
+      FIRST_USER_PHYS_TABLE_ID,
+      FIRST_USER_PHYS_TABLE_ID + 64,
+    )?));
+    let first_phys = db_meta.take_phys_table_id().ok_or("missing phys id")?;
+    // Database descriptor lives only in the engine keyspace (`anydb_pg`).
+    data_catalog
+      .register_database(ORG_ID, &db_meta, None, budget)
+      .await?;
+    data_catalog
+      .put_raw(&schema_key(ORG_ID.get(), DB_ID.get(), SCHEMA_ID.get()), b"s", budget)
+      .await?;
+    let sys_catalog = Catalog::new(sys_client.clone())?;
+    assert!(
+      sys_catalog
+        .get_raw(&db_key(ORG_ID.get(), DB_ID.get()), budget)
+        .await?
+        .is_none()
+    );
+
+    let meta = user_table(10, first_phys);
+    let executor = DdlExecutor::new(data_client.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_sys_backend(sys_client.clone())?
+      .with_keyspace_slot(KeyspaceSlot::Engine(anydb_base::EngineKind::Pg));
+    executor.create_table(&meta, budget).await?;
+    let outcome = executor.truncate_table(&meta, budget).await?;
+    assert_ne!(outcome.new_phys_table_id, Some(meta.phys_table_id));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let budget = TimeoutBudget::empty();
+    let abort = AbortSource::new();
+
+    // Verify 19-byte secondary index range `t{phys}_i{idx}` passes `validate_task`
+    // and drains without being quarantined.
+    let phys_id = FIRST_USER_PHYS_TABLE_ID + 5;
+    let idx_range = index_range(phys_id, 7).to_kv_bounds();
+    let mut idx_task = GcTask::new(100, ORG_ID.get(), 1, phys_id, vec![idx_range]);
+    idx_task.drop_ts = cluster.tso_one();
+    idx_task.stamp_keyspace(&codec, KeyspaceSlot::Sys);
+    let queue = GcQueue::new();
+    queue.persist(&client, &idx_task, budget).await?;
+
+    // Verify concurrent / alternating `next_phys_extent` calls produce legal
+    // extents even when offset from any fixed modulo grid, and `enqueue_phys_extent_li`
+    // queues `GcPrefix::SqlExtent` tasks that pass `validate_range`,
+    // `KeyspaceCodec::validate_unsafe_destroy_range`, and `drain`.
+    let alloc_a = SysIdAllocator::new(TiKvAutoIdStore::new(client.clone()), AutoIdCfg::default())?;
+    let alloc_b = SysIdAllocator::new(TiKvAutoIdStore::new(client.clone()), AutoIdCfg::default())?;
+    let ext1 = alloc_a.next_phys_extent(0, budget).await?;
+    let ext2 = alloc_b.next_phys_extent(0, budget).await?;
+    let ext3 = alloc_a.next_phys_extent(0, budget).await?;
+    assert_eq!(ext1.len(), 64);
+    assert_eq!(ext2.len(), 256);
+    assert_eq!(ext3.len(), 1_024);
+
+    // Explicitly verify a non-grid-aligned extent of valid size 256 passes both
+    // `validate_range` and `validate_unsafe_destroy_range`.
+    let shifted = PhysExtent::new(FIRST_USER_PHYS_TABLE_ID + 13, FIRST_USER_PHYS_TABLE_ID + 13 + 256)?;
+    let (s, e) = anydb_ddl::extent_range(shifted.start_phys_id, shifted.end_phys_id);
+    validate_range(&s, &e, FIRST_USER_PHYS_TABLE_ID)?;
+    codec.validate_unsafe_destroy_range(
+      &codec.pack_key(&s),
+      &codec.pack_key(&e),
+      FIRST_USER_PHYS_TABLE_ID,
+    )?;
+
+    // Invalid extent lengths must still be rejected by both guards.
+    let (bad_s, bad_e) =
+      anydb_ddl::extent_range(FIRST_USER_PHYS_TABLE_ID, FIRST_USER_PHYS_TABLE_ID + 100);
+    assert!(validate_range(&bad_s, &bad_e, FIRST_USER_PHYS_TABLE_ID).is_err());
+    assert!(
+      codec
+        .validate_unsafe_destroy_range(
+          &codec.pack_key(&bad_s),
+          &codec.pack_key(&bad_e),
+          FIRST_USER_PHYS_TABLE_ID,
+        )
+        .is_err()
+    );
+
+    let mut executor = DdlExecutor::new(client.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
+    let queued = executor
+      .enqueue_phys_extent_li(ORG_ID, &[ext1, ext2, ext3, shifted], budget)
+      .await?;
+    assert_eq!(queued.len(), 4);
+
+    let stamp = install_lease(&client, &cluster, budget).await?;
+    cluster.advance_physical_ms(GC_LIFE_TIME_MS + 5_000);
+    let now_ts = cluster.tso_one();
+    let coordinator = GcCoordinator::new(&codec, 0);
+    let mut bound = coordinator
+      .advance(&cluster, now_ts, 600, budget, Some(&abort.token()))
+      .await?;
+    bound.gc_safe_point = cluster.advance_gc_safe_point(codec.id().get(), bound.txn_safe_point)?;
+    let gc = executor.gc_mut();
+    let drained = gc
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          pd: &cluster,
+        },
+        &coordinator,
+        &client,
+        bound,
+        GcDrain {
+          stamp,
+          budget,
+          abort: &abort.token(),
+        },
+      )
+      .await?;
+    assert!(drained >= 4);
+    assert!(
+      gc.pending_li(&client, budget).await?.is_empty(),
+      "neither DROP INDEX nor non-grid extent tasks may enter quarantine"
+    );
+    let _ = GcAdvance {
+      stamp,
+      candidate: now_ts,
+      ttl: 600,
+    };
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

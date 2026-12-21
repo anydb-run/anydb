@@ -74,6 +74,11 @@ impl<B: KvClient> Catalog<B> {
     self.table_lock_empty.remove(table_lock_scope_key(scope));
   }
 
+  /// Drops every cached table-lock scope entry owned by `org_id`.
+  pub fn invalidate_table_lock_org(&self, org_id: u64) {
+    self.table_lock_empty.remove_org(org_id);
+  }
+
   /// Drops every cached table-lock scope entry in this catalog instance.
   pub fn clear_table_lock_empty(&self) {
     self.table_lock_empty.clear();

@@ -295,19 +295,7 @@ fn dollar_delim_at(bytes: &[u8], index: usize) -> Option<&[u8]> {
   }
 }
 
-/// Quotes one SQL identifier.
-pub fn quote_ident(name: &str) -> String {
-  let mut out = String::with_capacity(name.len() + 2);
-  out.push('"');
-  for ch in name.chars() {
-    if ch == '"' {
-      out.push('"');
-    }
-    out.push(ch);
-  }
-  out.push('"');
-  out
-}
+pub use anydb_pg_proto::quote_ident;
 
 /// Quotes one SQL string literal.
 pub fn quote_literal(value: &str) -> String {

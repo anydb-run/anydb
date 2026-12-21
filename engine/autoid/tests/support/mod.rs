@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdStore, BoundedAutoIdCache, FetchReq, Result as AutoResult,
 };
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, phys_extent_step_for};
 use ihash::HashMap;
 
 /// In-memory watermark table.
@@ -70,6 +70,27 @@ impl AutoIdStore for MemAutoIdStore {
       return Err(AutoIdErr::Overflow { max: req.type_max });
     }
     state.water.insert(req.key, end);
+    Ok((current + 1, end, 0))
+  }
+
+  async fn fetch_phys_extent(
+    &self,
+    key: AutoIdKey,
+    first: i64,
+    type_max: i64,
+    _budget: TimeoutBudget,
+  ) -> AutoResult<(i64, i64, u64)> {
+    let mut state = self.state.borrow_mut();
+    state.fetch_cnt = state.fetch_cnt.saturating_add(1);
+    let floor = first.saturating_sub(1);
+    let current = state.water.get(&key).copied().unwrap_or(floor).max(floor);
+    let used = u64::try_from(current.saturating_sub(floor).max(0)).unwrap_or(u64::MAX);
+    let step = phys_extent_step_for(used);
+    if type_max.saturating_sub(current) < step {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    let end = current.saturating_add(step);
+    state.water.insert(key, end);
     Ok((current + 1, end, 0))
   }
 
@@ -205,6 +226,28 @@ impl AutoIdStore for MockStore {
       });
     }
     let window = self.inner.fetch_add(req, budget).await?;
+    if self.pause_after_fetch.replace(false) {
+      hio::yield_now().await;
+    }
+    Ok(window)
+  }
+
+  async fn fetch_phys_extent(
+    &self,
+    key: AutoIdKey,
+    first: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> AutoResult<(i64, i64, u64)> {
+    if self.fail_next_fetch.replace(false) {
+      return Err(AutoIdErr::Config {
+        reason: "injected fetch failure",
+      });
+    }
+    let window = self
+      .inner
+      .fetch_phys_extent(key, first, type_max, budget)
+      .await?;
     if self.pause_after_fetch.replace(false) {
       hio::yield_now().await;
     }

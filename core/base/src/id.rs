@@ -474,6 +474,53 @@ impl HandleKind {
   }
 }
 
+/// Step sizes of allocator-issued contiguous physical table extents.
+pub const PHYS_EXTENT_SIZE_LI: [i64; 5] = [64, 256, 1_024, 4_096, 65_536];
+
+/// Exclusive upper bound of the contiguous physical table extent band.
+///
+/// Extents live strictly below `2^30`, keeping them disjoint from sharded
+/// single physical table identifiers starting at `2^30`.
+pub const PHYS_EXTENT_BAND_END: i64 = 1_i64 << 30;
+
+/// Returns whether `[start_id, end_id)` is a legal physical extent interval.
+///
+/// Validity is derived from explicit persisted bounds and allowed extent
+/// lengths rather than assuming a lock-free global modulo grid.
+#[inline]
+pub const fn is_valid_phys_extent_range(start_id: i64, end_id: i64, min_phys_id: i64) -> bool {
+  if start_id < min_phys_id || start_id >= end_id || end_id > PHYS_EXTENT_BAND_END {
+    return false;
+  }
+  let Some(len) = end_id.checked_sub(start_id) else {
+    return false;
+  };
+  let mut idx = 0;
+  while idx < PHYS_EXTENT_SIZE_LI.len() {
+    if len == PHYS_EXTENT_SIZE_LI[idx] {
+      return true;
+    }
+    idx += 1;
+  }
+  false
+}
+
+/// Computes the next physical extent length from how many ids were already allocated.
+#[inline]
+pub const fn phys_extent_step_for(used_ids: u64) -> i64 {
+  let mut acc = 0_u64;
+  let mut idx = 0;
+  while idx < PHYS_EXTENT_SIZE_LI.len() {
+    let step = PHYS_EXTENT_SIZE_LI[idx];
+    acc = acc.saturating_add(step as u64);
+    if used_ids < acc {
+      return step;
+    }
+    idx += 1;
+  }
+  PHYS_EXTENT_SIZE_LI[PHYS_EXTENT_SIZE_LI.len() - 1]
+}
+
 /// Contiguous half-open range of physical identifiers.
 ///
 /// One extent spans the physical tables of every database inside an org, so

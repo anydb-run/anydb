@@ -3,12 +3,15 @@
 use core::cell::{Cell, RefCell};
 use std::{error, rc::Rc};
 
-use anydb_base::{EngineKind, OrgId, TimeoutBudget};
+use anydb_base::{
+  AuthCredential, EngineKind, MetaUsageDelta, OrgId, RoleId, RoleScope, TimeoutBudget,
+  TimeoutCeiling, set_meta_usage_sink,
+};
 use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{
   EnabledEngineSet, EngineAllocation, Error, OrgDestroyPhase, OrgDestroySpi, OrgDestroyStep,
-  OrgDestroyTask, OrgLoader, OrgMeta, TiKvOrgStore, register_org_destroy_handler,
+  OrgDestroyTask, OrgLoader, OrgMeta, OrgRole, TiKvOrgStore, register_org_destroy_handler,
   unregister_org_destroy_hook,
 };
 use hio::MockRuntime;
@@ -424,6 +427,67 @@ fn offline_engine_record_blocks_recreation_until_resume_completes() -> TestResul
     );
     store.ensure_org(&meta, TimeoutBudget::empty()).await?;
     unregister_org_destroy_hook(EngineKind::Valkey);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn org_delete_after_role_and_user_conserve_metadata_usage() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let store = store()?;
+    let budget = TimeoutBudget::empty();
+    let org = OrgId::new(19);
+    let event_li = Rc::new(RefCell::new(Vec::new()));
+    let sink_event_li = Rc::clone(&event_li);
+    set_meta_usage_sink(Some(Rc::new(move |org_id, db_id, delta| {
+      sink_event_li.borrow_mut().push((org_id, db_id, delta));
+    })));
+    seed_org(&store, org, "acct").await?;
+    let role = OrgRole {
+      org_id: org,
+      role_id: RoleId::new(21),
+      user_id: None,
+      engine: EngineKind::Valkey,
+      pg_oid: 0,
+      name: "reader".into(),
+      credential: AuthCredential::None,
+      scope: RoleScope::OrgAdmin,
+      allowed_db_id: None,
+      can_login: true,
+      can_create_db: false,
+      can_create_role: false,
+      bypass_rls: false,
+      can_replicate: false,
+      conn_limit: -1,
+      valid_until_us: None,
+      timeout_ceiling: TimeoutCeiling::strict_multi_org(),
+    };
+    store.create_role(&role, budget).await?;
+    store.create_user(org, "alice", None, budget).await?;
+    let created = event_li.borrow().iter().map(|event| event.2).fold(
+      MetaUsageDelta::default(),
+      |mut sum, delta| {
+        sum.add(delta);
+        sum
+      },
+    );
+    assert!(created.meta_byte_delta > 0);
+    assert!(created.obj_cnt_delta > 0);
+    let handler = Rc::new(TestHandler::new(63));
+    register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
+    store.delete_org(org, budget).await?;
+    unregister_org_destroy_hook(EngineKind::Valkey);
+    set_meta_usage_sink(None);
+    let total = event_li.borrow().iter().map(|event| event.2).fold(
+      MetaUsageDelta::default(),
+      |mut sum, delta| {
+        sum.add(delta);
+        sum
+      },
+    );
+    assert!(total.is_zero(), "unbalanced org metadata usage: {total:?}");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

@@ -40,58 +40,54 @@ fn stale_read_hedges_slow_replica_and_keeps_fast_path_unamplified() -> TestResul
     let srv_slow = Rc::clone(&slow_store);
     let srv_slow_all = Rc::clone(&slow_all);
 
-    let on_unary: UnaryHandler = Rc::new(move |stream_id, raw| {
+    let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, item| {
       let srv_log = Rc::clone(&srv_log);
       let srv_slow = Rc::clone(&srv_slow);
       let srv_slow_all = Rc::clone(&srv_slow_all);
       Box::pin(async move {
-        let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
-          return Vec::new();
-        };
-        let ctx = req.context.as_ref();
-        let store_id = ctx.and_then(|c| c.peer).map_or(0, |p| p.store_id);
-        let stale_flag = ctx.is_some_and(|c| c.stale_read);
-        srv_log.borrow_mut().push((store_id, stale_flag));
-        if srv_slow_all.get() || store_id == srv_slow.get() {
-          sleep(Duration::from_millis(80)).await;
+        match item.cmd {
+          Some(batch_req::Cmd::Get(get_req)) => {
+            let ctx = get_req.context.as_ref();
+            let store_id = ctx.and_then(|c| c.peer).map_or(0, |p| p.store_id);
+            let stale_flag = ctx.is_some_and(|c| c.stale_read);
+            srv_log.borrow_mut().push((store_id, stale_flag));
+            if srv_slow_all.get() || store_id == srv_slow.get() {
+              sleep(Duration::from_millis(80)).await;
+            }
+            let batch_resp = BatchCommandsResponse {
+              response_li: vec![BatchResp {
+                cmd: Some(batch_resp::Cmd::Get(GetResponse {
+                  value: b"stale-val".to_vec(),
+                  ..GetResponse::default()
+                })),
+              }],
+              request_id_li: vec![req_id],
+              ..BatchCommandsResponse::default()
+            };
+            stream_data_frame_bytes(stream_id, &batch_resp)
+          }
+          Some(batch_req::Cmd::Coprocessor(req)) => {
+            let ctx = req.context.as_ref();
+            let store_id = ctx.and_then(|c| c.peer).map_or(0, |p| p.store_id);
+            let stale_flag = ctx.is_some_and(|c| c.stale_read);
+            srv_log.borrow_mut().push((store_id, stale_flag));
+            if srv_slow_all.get() || store_id == srv_slow.get() {
+              sleep(Duration::from_millis(80)).await;
+            }
+            copr_batch_frame(
+              stream_id,
+              req_id,
+              coprocessor::Response {
+                data: encode_int_rows(&[42]),
+                ..coprocessor::Response::default()
+              },
+            )
+          }
+          _ => Vec::new(),
         }
-        let resp = coprocessor::Response {
-          data: encode_int_rows(&[42]),
-          ..coprocessor::Response::default()
-        };
-        unary_frame_bytes(stream_id, &resp)
       })
     });
-    let batch_log = Rc::clone(&call_log_li);
-    let batch_slow = Rc::clone(&slow_store);
-    let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, req| {
-      let batch_log = Rc::clone(&batch_log);
-      let batch_slow = Rc::clone(&batch_slow);
-      Box::pin(async move {
-        let Some(batch_req::Cmd::Get(get_req)) = req.cmd else {
-          return Vec::new();
-        };
-        let ctx = get_req.context.as_ref();
-        let store_id = ctx.and_then(|c| c.peer).map_or(0, |p| p.store_id);
-        let stale_flag = ctx.is_some_and(|c| c.stale_read);
-        batch_log.borrow_mut().push((store_id, stale_flag));
-        if store_id == batch_slow.get() {
-          sleep(Duration::from_millis(80)).await;
-        }
-        let resp = BatchResp {
-          cmd: Some(batch_resp::Cmd::Get(GetResponse {
-            value: b"stale-val".to_vec(),
-            ..GetResponse::default()
-          })),
-        };
-        let batch_resp = BatchCommandsResponse {
-          response_li: vec![resp],
-          request_id_li: vec![req_id],
-          ..BatchCommandsResponse::default()
-        };
-        stream_data_frame_bytes(stream_id, &batch_resp)
-      })
-    });
+    let on_unary: UnaryHandler = Rc::new(|_, _| Box::pin(async { Vec::new() }));
 
     let transport = spawn_concurrent_tcp_transport(on_unary, on_batch).await?;
     let meta = seed_three_peer_region(&transport, &codec, 1, 2, 3);
@@ -224,74 +220,69 @@ fn stale_read_falls_back_on_data_not_ready_and_avoids_slow_health_score() -> Tes
     let srv_unready = Rc::clone(&unready_store);
     let srv_all = Rc::clone(&unready_all);
     let srv_seen = Rc::clone(&seen_store_li);
-    let on_unary: UnaryHandler = Rc::new(move |stream_id, raw| {
+    let batch_feedback = Rc::clone(&emit_slow_feedback);
+    let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, item| {
       let srv_unready = Rc::clone(&srv_unready);
       let srv_all = Rc::clone(&srv_all);
       let srv_seen = Rc::clone(&srv_seen);
-      Box::pin(async move {
-        let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
-          return Vec::new();
-        };
-        let store_id = req
-          .context
-          .as_ref()
-          .and_then(|c| c.peer)
-          .map_or(0, |p| p.store_id);
-        srv_seen.borrow_mut().push(store_id);
-        let resp = if srv_all.get() || store_id == srv_unready.get() {
-          coprocessor::Response {
-            region_error: Some(Box::new(data_not_ready_err(1))),
-            ..coprocessor::Response::default()
-          }
-        } else {
-          coprocessor::Response {
-            data: encode_int_rows(&[7]),
-            ..coprocessor::Response::default()
-          }
-        };
-        unary_frame_bytes(stream_id, &resp)
-      })
-    });
-
-    let batch_seen = Rc::clone(&seen_store_li);
-    let batch_feedback = Rc::clone(&emit_slow_feedback);
-    let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, req| {
-      let batch_seen = Rc::clone(&batch_seen);
       let batch_feedback = Rc::clone(&batch_feedback);
       Box::pin(async move {
-        let Some(batch_req::Cmd::Get(get_req)) = req.cmd else {
-          return Vec::new();
-        };
-        let store_id = get_req
-          .context
-          .as_ref()
-          .and_then(|c| c.peer)
-          .map_or(0, |p| p.store_id);
-        batch_seen.borrow_mut().push(store_id);
-        let feedback = if batch_feedback.get() && store_id == 2 {
-          Some(HealthFeedback {
-            store_id: 2,
-            feedback_seq_no: 1,
-            slow_score: 20,
-          })
-        } else {
-          None
-        };
-        let resp = BatchResp {
-          cmd: Some(batch_resp::Cmd::Get(GetResponse {
-            value: b"ok".to_vec(),
-            ..GetResponse::default()
-          })),
-        };
-        let batch_resp = BatchCommandsResponse {
-          response_li: vec![resp],
-          request_id_li: vec![req_id],
-          health_feedback: feedback,
-          ..BatchCommandsResponse::default()
-        };
-        stream_data_frame_bytes(stream_id, &batch_resp)
+        match item.cmd {
+          Some(batch_req::Cmd::Coprocessor(req)) => {
+            let store_id = req
+              .context
+              .as_ref()
+              .and_then(|c| c.peer)
+              .map_or(0, |p| p.store_id);
+            srv_seen.borrow_mut().push(store_id);
+            let resp = if srv_all.get() || store_id == srv_unready.get() {
+              coprocessor::Response {
+                region_error: Some(Box::new(data_not_ready_err(1))),
+                ..coprocessor::Response::default()
+              }
+            } else {
+              coprocessor::Response {
+                data: encode_int_rows(&[7]),
+                ..coprocessor::Response::default()
+              }
+            };
+            copr_batch_frame(stream_id, req_id, resp)
+          }
+          Some(batch_req::Cmd::Get(get_req)) => {
+            let store_id = get_req
+              .context
+              .as_ref()
+              .and_then(|c| c.peer)
+              .map_or(0, |p| p.store_id);
+            srv_seen.borrow_mut().push(store_id);
+            let feedback = if batch_feedback.get() && store_id == 2 {
+              Some(HealthFeedback {
+                store_id: 2,
+                feedback_seq_no: 1,
+                slow_score: 20,
+              })
+            } else {
+              None
+            };
+            let resp = BatchResp {
+              cmd: Some(batch_resp::Cmd::Get(GetResponse {
+                value: b"ok".to_vec(),
+                ..GetResponse::default()
+              })),
+            };
+            let batch_resp = BatchCommandsResponse {
+              response_li: vec![resp],
+              request_id_li: vec![req_id],
+              health_feedback: feedback,
+              ..BatchCommandsResponse::default()
+            };
+            stream_data_frame_bytes(stream_id, &batch_resp)
+          }
+          _ => Vec::new(),
+        }
       })
     });
+    let on_unary: UnaryHandler = Rc::new(|_, _| Box::pin(async { Vec::new() }));
 
     let transport = spawn_concurrent_mock_transport(&rt, on_unary, on_batch)?;
     let meta = seed_three_peer_region(&transport, &codec, 1, 2, 3);
@@ -387,12 +378,12 @@ fn desc_store_batch_stale_read_hedges_slow_replica_and_switches_unready() -> Tes
     let srv_slow = Rc::clone(&slow_store);
     let srv_unready = Rc::clone(&unready_store);
     let srv_calls = Rc::clone(&call_store_li);
-    let on_unary: UnaryHandler = Rc::new(move |stream_id, raw| {
+    let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, item| {
       let srv_slow = Rc::clone(&srv_slow);
       let srv_unready = Rc::clone(&srv_unready);
       let srv_calls = Rc::clone(&srv_calls);
       Box::pin(async move {
-        let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
+        let Some(batch_req::Cmd::Coprocessor(req)) = item.cmd else {
           return Vec::new();
         };
         let ctx = req.context.as_ref();
@@ -422,10 +413,10 @@ fn desc_store_batch_stale_read_hedges_slow_replica_and_switches_unready() -> Tes
             ..coprocessor::Response::default()
           }
         };
-        unary_frame_bytes(stream_id, &resp)
+        copr_batch_frame(stream_id, req_id, resp)
       })
     });
-    let on_batch: BatchHandler = Rc::new(|_, _, _| Box::pin(async { Vec::new() }));
+    let on_unary: UnaryHandler = Rc::new(|_, _| Box::pin(async { Vec::new() }));
     let transport = spawn_concurrent_tcp_transport(on_unary, on_batch).await?;
 
     // Seed two regions both replicated across Stores {1 (leader), 2 (follower), 3 (follower)}.

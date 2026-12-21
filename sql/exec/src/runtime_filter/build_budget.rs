@@ -49,7 +49,8 @@ fn bf8_build_peak_byte(key_cnt: usize, hash_cap: usize) -> Option<usize> {
 
 /// Peak bytes of constructing either filter body while the input hash vector
 /// is still resident.
-pub(super) fn filter_build_peak_byte(key_cnt: usize, hash_cap: usize) -> Option<usize> {
+#[doc(hidden)]
+pub fn filter_build_peak_byte(key_cnt: usize, hash_cap: usize) -> Option<usize> {
   let hash_byte = hash_cap.checked_mul(size_of::<u64>())?;
   if key_cnt <= MAX_BLOOM_KEY_CNT {
     Some(hash_byte.saturating_add(bloom_byte_for_keys(key_cnt)?))
@@ -63,7 +64,8 @@ impl RuntimeFilter {
   ///
   /// Exceeding `budget_byte` disables the filter optimization instead of
   /// failing the query; all temporary buffers are released on return.
-  pub(crate) fn build_mode_budget<'a, I>(
+  #[doc(hidden)]
+  pub fn build_mode_budget<'a, I>(
     key_li: I,
     ty: SqlType,
     build_has_null: bool,
@@ -111,30 +113,3 @@ impl RuntimeFilter {
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use core::mem::size_of;
-
-  use anydb_base::{Datum, SqlType};
-
-  use super::{NumericHash, RuntimeFilter, filter_build_peak_byte};
-  use crate::runtime_filter::MAX_BLOOM_KEY_CNT;
-
-  #[test]
-  fn bf8_budget_includes_hash_vector_and_build_scratch() {
-    let key_cnt = MAX_BLOOM_KEY_CNT.saturating_add(1);
-    let hash_byte = key_cnt.saturating_mul(size_of::<u64>());
-    let peak = filter_build_peak_byte(key_cnt, key_cnt).expect("bf8 peak");
-    assert!(peak > hash_byte);
-    let values: Vec<i64> = (0..key_cnt as i64).collect();
-    let filter = RuntimeFilter::build_mode_budget(
-      values.iter().map(|&value| Datum::Int8(value)),
-      SqlType::Int8,
-      false,
-      NumericHash::ExactInt,
-      hash_byte,
-    )
-    .expect("budget build");
-    assert!(!filter.is_enabled());
-  }
-}

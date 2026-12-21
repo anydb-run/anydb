@@ -3,11 +3,11 @@
 use core::cell::RefCell;
 use std::{path::PathBuf, rc::Rc};
 
-use anydb_base::SqlType;
+use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_dialect::{NoSysView, PgDialect, SqlDialect};
-use ihash::HashMap;
+use hio::chan::{AsyncRx, RecvErr, spsc};
 
 use crate::{
   chunk::DataChunk,
@@ -18,7 +18,7 @@ use crate::{
   parallel::{
     bus::{
       JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
-      join_reply_channel,
+      join_reply_channel, join_reply_tx,
     },
     plan::{SendPredicate, SendScalar, map_error},
     wire::WireChunk,
@@ -125,7 +125,7 @@ impl ParallelJoinRun {
       return None;
     }
     let job_id = client.next_job_id();
-    let (reply_tx, reply_rx) = join_reply_channel();
+    let mut reply_rx = join_reply_channel();
     let peer_li: Vec<usize> = (0..client.worker_cnt())
       .filter(|&worker| worker != client.worker_idx())
       .collect();
@@ -133,18 +133,18 @@ impl ParallelJoinRun {
       return None;
     }
     for &peer in &peer_li {
+      let reply = join_reply_tx(&mut reply_rx);
       let job = ParallelJob::JoinInit {
         job_id,
         desc: Box::new(desc.clone()),
         spill_dir: spill_dir.clone(),
-        reply: reply_tx.clone(),
+        reply,
       };
       if !client.send(peer, job).await {
         client.cancel(job_id);
         return None;
       }
     }
-    drop(reply_tx);
     Some(Self {
       job_id,
       client,
@@ -184,9 +184,9 @@ impl ParallelJoinRun {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<ParallelReply> {
-    let reply = match ctx.race_abort(self.reply_rx.recv()).await? {
+    let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
       Ok(reply) => reply,
-      Err(_) => {
+      Err(RecvErr) => {
         self.client.cancel(self.job_id);
         return Err(Error::Invalid("parallel join reply channel closed"));
       }
@@ -237,16 +237,13 @@ impl Drop for WorkerJoinJob {
   }
 }
 
-/// Map of active join jobs owned by one worker core.
-pub(crate) type JoinJobMap = HashMap<u64, WorkerJoinJob>;
-
 /// Sends one worker reply with bounded backpressure.
-async fn send_join_reply(reply: &JoinReplyTx, message: ParallelReply) -> Result<()> {
+async fn send_join_reply(reply: &mut JoinReplyTx, message: ParallelReply) -> Result<()> {
   reply.send(message).await.map_err(|_| Error::Canceled)
 }
 
 /// Reports a worker failure when the coordinator is still listening.
-async fn send_join_error(reply: &JoinReplyTx, kind: ParallelError) {
+async fn send_join_error(reply: &mut JoinReplyTx, kind: ParallelError) {
   let _ = reply.send(ParallelReply::Error { kind }).await;
 }
 
@@ -268,7 +265,7 @@ async fn drive_probe_chunk<D: SqlDialect, P: SysViewHostSpi>(
     };
     let wire = WireChunk::encode(&out)?;
     send_join_reply(
-      &job.reply,
+      &mut job.reply,
       ParallelReply::JoinOut {
         job_id,
         worker: worker_idx,
@@ -279,7 +276,7 @@ async fn drive_probe_chunk<D: SqlDialect, P: SysViewHostSpi>(
     .await?;
   }
   send_join_reply(
-    &job.reply,
+    &mut job.reply,
     ParallelReply::JoinOut {
       job_id,
       worker: worker_idx,
@@ -298,14 +295,6 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
   ctx: &mut ExecContext<D, P, TiKvClient>,
 ) -> Result<()> {
   job.join.remote_probe_finish_start(ctx).await?;
-  if job.send_matched {
-    let bits = job.join.remote_matched_bits();
-    send_join_reply(
-      &job.reply,
-      ParallelReply::JoinMatched { job_id, bits },
-    )
-    .await?;
-  }
   loop {
     if job.reply.is_closed() {
       return Err(Error::Canceled);
@@ -315,7 +304,7 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
     };
     let wire = WireChunk::encode(&out)?;
     send_join_reply(
-      &job.reply,
+      &mut job.reply,
       ParallelReply::JoinOut {
         job_id,
         worker: worker_idx,
@@ -325,8 +314,16 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
     )
     .await?;
   }
+  if job.send_matched {
+    let bits = job.join.remote_matched_bits();
+    send_join_reply(
+      &mut job.reply,
+      ParallelReply::JoinMatched { job_id, bits },
+    )
+    .await?;
+  }
   send_join_reply(
-    &job.reply,
+    &mut job.reply,
     ParallelReply::JoinOut {
       job_id,
       worker: worker_idx,
@@ -337,158 +334,166 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
   .await
 }
 
-/// Handles one join protocol message on a worker core.
-pub(crate) async fn handle_join_job(
+/// Runs one parallel hash join job task on the worker core.
+pub(crate) async fn run_join_job(
   worker_idx: usize,
-  jobs: &mut HashMap<u64, WorkerJoinJob>,
-  ctx: &mut ExecContext<PgDialect, NoSysView, TiKvClient>,
-  job: ParallelJob,
+  mut rx: AsyncRx<spsc::Seg<ParallelJob>>,
+  init: ParallelJob,
 ) {
-  match job {
-    ParallelJob::JoinInit {
-      job_id,
-      desc,
-      spill_dir,
-      reply,
-    } => {
-      if reply.is_closed() {
-        return;
-      }
-      let (config, mode, now_micro, time_zone) = match (*desc).into_local() {
-        Ok(local) => local,
-        Err(err) => {
-          send_join_error(&reply, map_error(err)).await;
-          return;
+  let mut ctx = ExecContext::<PgDialect, NoSysView, TiKvClient>::new_in(TimeoutBudget::empty());
+  let mut job: Option<WorkerJoinJob> = None;
+  let mut next = Some(init);
+  loop {
+    let message = match next.take() {
+      Some(message) => message,
+      None => match rx.recv().await {
+        Ok(message) => message,
+        Err(_) => break,
+      },
+    };
+    match message {
+      ParallelJob::JoinInit {
+        job_id: _,
+        desc,
+        spill_dir,
+        mut reply,
+      } => {
+        if reply.is_closed() {
+          continue;
         }
-      };
-      let budget = config.budget.max(1);
-      let kind = config.kind;
-      let send_matched = matches!(mode, JoinShuffleMode::Broadcast)
-        && matches!(kind, JoinKind::Right | JoinKind::Full);
-      let mut join = HashJoinExec::<TiKvClient>::remote_new(config);
-      if let Some(dir) = spill_dir {
-        let build = SpillManager::new(
-          SpillBackend::Hio(HioSpillDevice::new(dir.clone())),
-          budget,
-        );
-        let probe = SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(dir)), budget);
-        join.remote_set_spill(build, probe);
-      }
-      if let Err(err) = join.remote_begin() {
-        join.remote_release();
-        send_join_error(&reply, map_error(err)).await;
-        return;
-      }
-      let effect = time_zone.map(|name| {
-        let mut effect = EvalEffect::default();
-        effect.set_time_zone_name(&name);
-        Rc::new(RefCell::new(effect))
-      });
-      jobs.insert(
-        job_id,
-        WorkerJoinJob {
+        let (config, mode, now_micro, time_zone) = match (*desc).into_local() {
+          Ok(local) => local,
+          Err(err) => {
+            send_join_error(&mut reply, map_error(err)).await;
+            continue;
+          }
+        };
+        let budget = config.budget.max(1);
+        let kind = config.kind;
+        let send_matched = matches!(mode, JoinShuffleMode::Broadcast)
+          && matches!(kind, JoinKind::Right | JoinKind::Full);
+        let mut join = HashJoinExec::<TiKvClient>::remote_new(config);
+        if let Some(dir) = spill_dir {
+          let build = SpillManager::new(
+            SpillBackend::Hio(HioSpillDevice::new(dir.clone())),
+            budget,
+          );
+          let probe = SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(dir)), budget);
+          join.remote_set_spill(build, probe);
+        }
+        if let Err(err) = join.remote_begin() {
+          join.remote_release();
+          send_join_error(&mut reply, map_error(err)).await;
+          continue;
+        }
+        let effect = time_zone.map(|name| {
+          let mut effect = EvalEffect::default();
+          effect.set_time_zone_name(&name);
+          Rc::new(RefCell::new(effect))
+        });
+        job = Some(WorkerJoinJob {
           join,
           now_micro,
           effect,
           send_matched,
           reply,
-        },
-      );
-    }
-    ParallelJob::JoinBuild { job_id, chunk } => {
-      let Some(job) = jobs.get_mut(&job_id) else {
-        return;
-      };
-      if job.reply.is_closed() {
-        jobs.remove(&job_id);
-        return;
+        });
       }
-      let chunk = match chunk.decode() {
-        Ok(chunk) => chunk,
-        Err(err) => {
-          if let Some(job) = jobs.remove(&job_id) {
-            send_join_error(&job.reply, map_error(err)).await;
-          }
-          return;
+      ParallelJob::JoinBuild { job_id: _, chunk } => {
+        let Some(current) = job.as_mut() else {
+          continue;
+        };
+        if current.reply.is_closed() {
+          job = None;
+          continue;
         }
-      };
-      ctx.now_micro = job.now_micro;
-      ctx.effect = job.effect.clone();
-      if let Err(err) = job.join.remote_build_chunk(chunk, ctx).await
-        && let Some(job) = jobs.remove(&job_id)
-      {
-        send_join_error(&job.reply, map_error(err)).await;
-      }
-    }
-    ParallelJob::JoinBuildDone { job_id } => {
-      let Some(job) = jobs.get_mut(&job_id) else {
-        return;
-      };
-      if job.reply.is_closed() {
-        jobs.remove(&job_id);
-        return;
-      }
-      ctx.now_micro = job.now_micro;
-      ctx.effect = job.effect.clone();
-      match job.join.remote_build_finish(ctx).await {
-        Ok(()) => {
-          if send_join_reply(
-            &job.reply,
-            ParallelReply::JoinBuildDone {
-              job_id,
-              worker: worker_idx,
-            },
-          )
-          .await
-          .is_err()
-          {
-            jobs.remove(&job_id);
+        let chunk = match chunk.decode() {
+          Ok(chunk) => chunk,
+          Err(err) => {
+            if let Some(mut current) = job.take() {
+              send_join_error(&mut current.reply, map_error(err)).await;
+            }
+            continue;
           }
-        }
-        Err(err) => {
-          if let Some(job) = jobs.remove(&job_id) {
-            send_join_error(&job.reply, map_error(err)).await;
-          }
+        };
+        ctx.now_micro = current.now_micro;
+        ctx.effect = current.effect.clone();
+        if let Err(err) = current.join.remote_build_chunk(chunk, &mut ctx).await
+          && let Some(mut current) = job.take()
+        {
+          send_join_error(&mut current.reply, map_error(err)).await;
         }
       }
-    }
-    ParallelJob::JoinProbe { job_id, chunk } => {
-      let Some(job) = jobs.get_mut(&job_id) else {
-        return;
-      };
-      if job.reply.is_closed() {
-        jobs.remove(&job_id);
-        return;
-      }
-      let chunk = match chunk.decode() {
-        Ok(chunk) => chunk,
-        Err(err) => {
-          if let Some(job) = jobs.remove(&job_id) {
-            send_join_error(&job.reply, map_error(err)).await;
-          }
-          return;
+      ParallelJob::JoinBuildDone { job_id } => {
+        let Some(current) = job.as_mut() else {
+          continue;
+        };
+        if current.reply.is_closed() {
+          job = None;
+          continue;
         }
-      };
-      ctx.now_micro = job.now_micro;
-      ctx.effect = job.effect.clone();
-      let result = drive_probe_chunk(job, worker_idx, job_id, chunk, ctx).await;
-      if let Err(err) = result
-        && let Some(job) = jobs.remove(&job_id)
-      {
-        send_join_error(&job.reply, map_error(err)).await;
+        ctx.now_micro = current.now_micro;
+        ctx.effect = current.effect.clone();
+        match current.join.remote_build_finish(&mut ctx).await {
+          Ok(()) => {
+            if send_join_reply(
+              &mut current.reply,
+              ParallelReply::JoinBuildDone {
+                job_id,
+                worker: worker_idx,
+              },
+            )
+            .await
+            .is_err()
+            {
+              job = None;
+            }
+          }
+          Err(err) => {
+            if let Some(mut current) = job.take() {
+              send_join_error(&mut current.reply, map_error(err)).await;
+            }
+          }
+        }
       }
-    }
-    ParallelJob::JoinProbeDone { job_id } => {
-      let Some(mut job) = jobs.remove(&job_id) else {
-        return;
-      };
-      ctx.now_micro = job.now_micro;
-      ctx.effect = job.effect.clone();
-      let result = drive_probe_finish(&mut job, worker_idx, job_id, ctx).await;
-      if let Err(err) = result {
-        send_join_error(&job.reply, map_error(err)).await;
+      ParallelJob::JoinProbe { job_id, chunk } => {
+        let Some(current) = job.as_mut() else {
+          continue;
+        };
+        if current.reply.is_closed() {
+          job = None;
+          continue;
+        }
+        let chunk = match chunk.decode() {
+          Ok(chunk) => chunk,
+          Err(err) => {
+            if let Some(mut current) = job.take() {
+              send_join_error(&mut current.reply, map_error(err)).await;
+            }
+            continue;
+          }
+        };
+        ctx.now_micro = current.now_micro;
+        ctx.effect = current.effect.clone();
+        let result = drive_probe_chunk(current, worker_idx, job_id, chunk, &mut ctx).await;
+        if let Err(err) = result
+          && let Some(mut current) = job.take()
+        {
+          send_join_error(&mut current.reply, map_error(err)).await;
+        }
       }
+      ParallelJob::JoinProbeDone { job_id } => {
+        let Some(mut current) = job.take() else {
+          continue;
+        };
+        ctx.now_micro = current.now_micro;
+        ctx.effect = current.effect.clone();
+        let result = drive_probe_finish(&mut current, worker_idx, job_id, &mut ctx).await;
+        if let Err(err) = result {
+          send_join_error(&mut current.reply, map_error(err)).await;
+        }
+      }
+      _ => {}
     }
-    _ => {}
   }
 }

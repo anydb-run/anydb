@@ -217,6 +217,15 @@ fn check_tso_header(header: Option<&tsopb::ResponseHeader>) -> KvResult<()> {
   })
 }
 
+/// Whether a TSO response error means the stream leader must be rediscovered.
+///
+/// Header errors such as `NOT_BOOTSTRAPPED` or `CLUSTER_MISMATCHED` arrive as
+/// [`KvError::PdError`] rather than a retryable gRPC status; the old leader can
+/// no longer serve this stream and the request must follow the new primary.
+fn is_refreshable_error(error: &KvError) -> bool {
+  is_leader_error(error) || matches!(error, KvError::PdError { .. })
+}
+
 /// Drives the persistent stream until the client owning `weak` is dropped.
 pub(super) async fn drive<H: TsoHost>(weak: Weak<H>, pipe: Rc<TsoPipe>) {
   let mut stream: Option<TsoStream> = None;
@@ -456,7 +465,7 @@ async fn handle_response<H: TsoHost>(
   let answer = response.into_answer();
   if let Err(error) = answer.header_ok {
     *stream = None;
-    if is_leader_error(&error) && !sent.retried {
+    if is_refreshable_error(&error) && !sent.retried {
       let retry_li = collect_retry(Some(sent), inflight, &error);
       retry_after_follow(weak, pipe, retry_li).await;
     } else {

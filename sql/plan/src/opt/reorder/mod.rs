@@ -21,13 +21,11 @@ mod outer_swap;
 pub(crate) mod remap;
 mod sel_const;
 mod selectivity;
-mod task;
 mod tree;
 
 pub use cost::estimate_plan_cost;
 use graph::{is_component_entry, reorder_component};
 use remap::{ExprRemapper, range_usize, remap_expr_ref_range, remap_sort_range};
-pub use task::{BestTask, PropHash, RequiredProp, TaskKind, TaskMemo, find_best_task};
 use tree::{
   count_parent, node_width, optimize_agg, optimize_barrier_join, optimize_expr_subquery_li,
   optimize_project, optimize_scan_filter, optimize_window,

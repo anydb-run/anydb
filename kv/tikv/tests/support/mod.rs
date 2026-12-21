@@ -11,7 +11,10 @@ use std::{
 
 use anydb_grpc::{GrpcChannel, GrpcError, H2Cfg};
 use anydb_kv::{KeyspaceCodec, KvError, LocalRegionCache, PdClient, RegionMeta, TiKvTransport};
-use anydb_kv_proto::{cdcpb, errorpb, metapb, pdpb};
+use anydb_kv_proto::{
+  cdcpb, coprocessor, errorpb, metapb, pdpb,
+  tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req, batch_resp},
+};
 use anydb_tuple::encode_memcmp;
 use hio::{
   IoError, IoResult, JoinHandle,
@@ -23,6 +26,7 @@ use hio::{
 use hio_trait::ErrorKind;
 use prost::Message;
 
+pub mod http;
 pub mod tso;
 
 pub type TestResult = Result<(), KvError>;
@@ -132,6 +136,8 @@ pub struct H2Server<Rx, Tx> {
   rx: Rx,
   tx: Tx,
   buf_li: Vec<(u32, Vec<u8>)>,
+  batch_stream_li: Vec<u32>,
+  pub(crate) unary_stream_li: Vec<u32>,
 }
 
 impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
@@ -140,6 +146,8 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
       rx,
       tx,
       buf_li: Vec::new(),
+      batch_stream_li: Vec::new(),
+      unary_stream_li: Vec::new(),
     }
   }
 
@@ -173,6 +181,16 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
   pub async fn send_msg<M: Message>(&mut self, id: u32, msg: &M) -> IoResult<()> {
     let payload = grpc_payload(msg);
     write_raw(&mut self.tx, &h2_frame(FRAME_DATA, 0, id, &payload)).await
+  }
+
+  /// Sends one multiplexed `BatchCommands` response, opening response headers
+  /// once per stream and keeping the stream open for later frames.
+  pub async fn send_batch_msg<M: Message>(&mut self, id: u32, msg: &M) -> IoResult<()> {
+    if !self.batch_stream_li.contains(&id) {
+      self.batch_stream_li.push(id);
+      self.send_head(id, false).await?;
+    }
+    self.send_msg(id, msg).await
   }
 
   /// Sends one response head, body and OK trailer in a single write so the peer
@@ -237,8 +255,16 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
       }
       let (kind, flag, id, payload) = read_frame(&mut self.rx).await?;
       match kind {
-        FRAME_HEADERS => on_head(id, flag & FLAG_END_HEADERS != 0, &payload),
+        FRAME_HEADERS => {
+          if flag & FLAG_END_STREAM != 0 && !self.unary_stream_li.contains(&id) {
+            self.unary_stream_li.push(id);
+          }
+          on_head(id, flag & FLAG_END_HEADERS != 0, &payload);
+        }
         FRAME_DATA => {
+          if flag & FLAG_END_STREAM != 0 && !self.unary_stream_li.contains(&id) {
+            self.unary_stream_li.push(id);
+          }
           if let Some((_, buf)) = self.buf_li.iter_mut().find(|(sid, _)| *sid == id) {
             buf.extend_from_slice(&payload);
           } else {
@@ -277,6 +303,37 @@ pub fn encode(raw: &[u8]) -> Vec<u8> {
   let mut out = Vec::new();
   encode_memcmp(raw, &mut out);
   out
+}
+
+/// Extracts every coprocessor command and its request id from one batch frame.
+pub fn decode_batch_copr(raw: &[u8]) -> Option<Vec<(u64, coprocessor::Request)>> {
+  let batch = BatchCommandsRequest::decode(raw).ok()?;
+  if batch.request_li.len() != batch.request_id_li.len() {
+    return None;
+  }
+  let mut out = Vec::with_capacity(batch.request_li.len());
+  for (req, req_id) in batch.request_li.into_iter().zip(batch.request_id_li) {
+    match req.cmd {
+      Some(batch_req::Cmd::Coprocessor(req)) => out.push((req_id, req)),
+      _ => return None,
+    }
+  }
+  Some(out)
+}
+
+/// Wraps one batch command response with its echoed request id.
+pub fn batch_response(req_id: u64, cmd: batch_resp::Cmd) -> BatchCommandsResponse {
+  BatchCommandsResponse {
+    response_li: vec![BatchResp { cmd: Some(cmd) }],
+    request_id_li: vec![req_id],
+    health_feedback: None,
+    transport_layer_load: 0,
+  }
+}
+
+/// Wraps one coprocessor response into a `BatchCommands` response frame.
+pub fn batch_copr_response(req_id: u64, resp: coprocessor::Response) -> BatchCommandsResponse {
+  batch_response(req_id, batch_resp::Cmd::Coprocessor(resp))
 }
 
 pub fn ok_header() -> pdpb::ResponseHeader {

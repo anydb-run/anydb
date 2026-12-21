@@ -3,14 +3,15 @@
 use core::error::Error;
 
 use anydb_base::{ColId, SqlType, TableId, TierPolicy};
-use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_catalog::TableMeta;
 use anydb_plan::{
-  AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ScanNode, StmtKind,
+  AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, OuterRef, PlanId, PlanIr, PlanNode, ScanNode,
+  Slot, SortKey, StmtKind,
   catalog::StatsCatalog,
   opt::{ColumnStat, OptimizerPipeline, PlanCost, TableStat, index_merge::TableMetaLookup},
 };
-use anydb_sql_ir::{JoinKind, SetOpKind};
+use anydb_sql_ir::{JoinKind, NullOrder, SetOpKind, SortDir};
 use ihash::HashMap;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -478,5 +479,227 @@ fn identical_small_aggregates_over_shared_scan_are_reused() -> TestResult {
   );
   assert_eq!(plan.cte_li.len(), 2, "scan and aggregate both materialize once");
   assert!(plan.cte_li.iter().all(|cte| cte.materialized));
+  Ok(())
+}
+
+type AggBuilder<'a> = dyn Fn(&mut PlanIr, PlanId) -> TestResult<PlanId> + 'a;
+
+fn push_call(
+  plan: &mut PlanIr,
+  id: FuncId,
+  args: &[ExprId],
+  out_ty: ExprTy,
+) -> TestResult<ExprId> {
+  let start = u32::try_from(plan.expr_arg_li.len())?;
+  plan.expr_arg_li.extend_from_slice(args);
+  let end = u32::try_from(plan.expr_arg_li.len())?;
+  Ok(plan.push_expr(ExprNode::FuncCall { id, arg_li: start..end }, out_ty)?)
+}
+
+fn push_custom_agg(
+  plan: &mut PlanIr,
+  input: PlanId,
+  group_expr: Option<ExprId>,
+  item: AggItem,
+) -> TestResult<PlanId> {
+  let group_li = if let Some(expr) = group_expr {
+    let start = plan.mark_expr_ref();
+    plan.push_expr_ref(expr)?;
+    plan.range_tail(start)?
+  } else {
+    0..0
+  };
+  let agg_idx = plan.push_agg_item(item)?;
+  let agg_ref = plan.push_agg_ref(agg_idx)?;
+  Ok(plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input,
+    group_li,
+    agg_li: agg_ref..agg_ref + 1,
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?)
+}
+
+fn push_unary_agg_item(func: AggFunc, arg: ExprId) -> AggItem {
+  AggItem {
+    func,
+    arg: Some(arg),
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+    within_group_dir: None,
+  }
+}
+
+#[test]
+fn impure_or_outer_aggregate_expressions_are_not_reused() -> TestResult {
+  let check = |label: &str, build_agg: &AggBuilder<'_>| -> TestResult {
+    let mut plan = PlanIr::new();
+    plan.stmt_kind = StmtKind::Select;
+    let left_scan = push_scan(&mut plan, 50, 2)?;
+    let right_scan = push_scan(&mut plan, 50, 2)?;
+    let left_agg = build_agg(&mut plan, left_scan)?;
+    let right_agg = build_agg(&mut plan, right_scan)?;
+    let root = plan.push_node(PlanNode::SetOp {
+      op: SetOpKind::Union,
+      all: true,
+      left: left_agg,
+      right: right_agg,
+    })?;
+    plan.root = root;
+    let stats = small_stats();
+    let _ = OptimizerPipeline::reorder_join(&mut plan, &stats);
+    let Some(PlanNode::SetOp {
+      left: new_left,
+      right: new_right,
+      ..
+    }) = plan.node(plan.root)
+    else {
+      return Err(format!("{label}: expected SetOp root").into());
+    };
+    assert_ne!(
+      new_left, new_right,
+      "{label}: unsafe aggregates must stay distinct"
+    );
+    assert!(
+      plan
+        .cte_li
+        .iter()
+        .all(|cte| !matches!(plan.node(cte.body), Some(PlanNode::Aggregate(_)))),
+      "{label}: unsafe aggregate must never materialize in a shared CTE"
+    );
+    Ok(())
+  };
+
+  // Volatile aggregate argument: SUM(random()).
+  check("random arg", &|plan, input| {
+    let arg = push_call(plan, FuncId::Random, &[], FLOAT_TY)?;
+    push_custom_agg(plan, input, None, push_unary_agg_item(AggFunc::Sum, arg))
+  })?;
+
+  // Side-effecting nextval() argument (ExtFunc).
+  check("nextval arg", &|plan, input| {
+    let seq = plan.push_expr(
+      ExprNode::Text("seq_x"),
+      ExprTy {
+        sql_type: SqlType::Text,
+        nullable: false,
+      },
+    )?;
+    let arg = push_call(plan, FuncId::ExtFunc, &[seq], INT8_TY)?;
+    push_custom_agg(plan, input, None, push_unary_agg_item(AggFunc::Sum, arg))
+  })?;
+
+  // Volatile GROUP BY key.
+  check("random group key", &|plan, input| {
+    let group = push_call(plan, FuncId::Random, &[], INT8_TY)?;
+    let arg = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
+    push_custom_agg(
+      plan,
+      input,
+      Some(group),
+      push_unary_agg_item(AggFunc::Avg, arg),
+    )
+  })?;
+
+  // Outer reference used as a GROUP BY key.
+  check("outer group key", &|plan, input| {
+    let slot = u32::try_from(plan.slot_li.len())?;
+    plan
+      .slot_li
+      .push(Slot::OuterRef(OuterRef { depth: 1, col_slot: 0 }));
+    let group = plan.push_expr(ExprNode::Param(slot), INT8_TY)?;
+    let arg = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
+    push_custom_agg(
+      plan,
+      input,
+      Some(group),
+      push_unary_agg_item(AggFunc::Avg, arg),
+    )
+  })?;
+
+  // Throwing FILTER predicate.
+  check("division filter", &|plan, input| {
+    let arg = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
+    let one = plan.push_expr(ExprNode::Int8(1), INT8_TY)?;
+    let filter = plan.push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Div,
+        left: one,
+        right: arg,
+      },
+      BOOL_TY,
+    )?;
+    let mut item = push_unary_agg_item(AggFunc::Sum, arg);
+    item.filter = Some(filter);
+    push_custom_agg(plan, input, None, item)
+  })?;
+
+  // Volatile aggregate-local ORDER BY key.
+  check("random order key", &|plan, input| {
+    let arg = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
+    let key = push_call(plan, FuncId::Random, &[], INT8_TY)?;
+    let start = u32::try_from(plan.sort_key_li.len())?;
+    plan.sort_key_li.push(SortKey {
+      expr: key,
+      dir: SortDir::Asc,
+      null_order: NullOrder::Default,
+    });
+    let end = u32::try_from(plan.sort_key_li.len())?;
+    let mut item = push_unary_agg_item(AggFunc::Sum, arg);
+    item.order_li = start..end;
+    push_custom_agg(plan, input, None, item)
+  })?;
+
+  Ok(())
+}
+
+#[test]
+fn lateral_subtree_is_not_hoisted_into_a_shared_materialized_cte() -> TestResult {
+  let mut plan = PlanIr::new();
+  plan.stmt_kind = StmtKind::Select;
+  let scan = push_scan(&mut plan, 50, 2)?;
+  let outside = push_small_agg(&mut plan, scan)?;
+  let inside = push_small_agg(&mut plan, scan)?;
+  let lateral = plan.push_node(PlanNode::Lateral {
+    input: inside,
+    depth: 0,
+  })?;
+  let root = plan.push_node(PlanNode::SetOp {
+    op: SetOpKind::Union,
+    all: true,
+    left: outside,
+    right: lateral,
+  })?;
+  plan.root = root;
+  let stats = small_stats();
+  let _ = OptimizerPipeline::reorder_join(&mut plan, &stats);
+  let Some(PlanNode::SetOp {
+    left: new_left,
+    right: new_right,
+    ..
+  }) = plan.node(plan.root)
+  else {
+    return Err("expected SetOp root".into());
+  };
+  assert_ne!(
+    new_left, new_right,
+    "aggregate outside a Lateral must not merge with the Lateral body"
+  );
+  assert!(
+    plan
+      .cte_li
+      .iter()
+      .all(|cte| !matches!(plan.node(cte.body), Some(PlanNode::Aggregate(_)))),
+    "Lateral body must not be hoisted into a shared aggregate CTE"
+  );
+  let Some(PlanNode::Lateral { input, .. }) = plan.node(*new_right) else {
+    return Err("expected right branch to remain a Lateral".into());
+  };
+  assert_eq!(
+    *input, inside,
+    "Lateral input must keep its own per-row aggregate"
+  );
   Ok(())
 }

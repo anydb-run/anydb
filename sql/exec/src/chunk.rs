@@ -223,7 +223,8 @@ impl DataChunk {
   ///
   /// Decoders that inherently produce one owning row at a time use this; it
   /// avoids a row-major intermediate batch before the values reach the lanes.
-  pub(crate) fn from_owned_row_li(col_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Result<Self> {
+  #[doc(hidden)]
+  pub fn from_owned_row_li(col_ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Result<Self> {
     if col_ty.is_empty() {
       return Self::with_row_cnt(col_ty, row_li.len());
     }

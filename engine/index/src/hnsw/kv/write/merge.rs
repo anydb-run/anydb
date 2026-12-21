@@ -23,6 +23,7 @@ impl<B: KvClient> KvHnswIndex<B> {
 
   /// Runs one merge attempt that re-reads the whole batch after a conflict.
   async fn flush_delta_once(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
+    self.clear_observed();
     let start_ts = self.backend.tso().await?;
     // A merge must observe the snapshot exactly, so it bypasses the warm
     // read-through caches instead of clearing them for every unrelated node.
@@ -228,9 +229,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       } else {
         state.delete_epoch.max(ctx.ts)
       },
-      graph_epoch: state
-        .graph_epoch
-        .saturating_add(u64::from(graph_changed)),
+      graph_epoch: state.graph_epoch.saturating_add(u64::from(graph_changed)),
     };
     // Only a real state change needs the state row, so two merges over
     // disjoint nodes do not serialize on an unchanged CAS key.

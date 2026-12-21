@@ -72,6 +72,7 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
       .create_index(&meta, index, ColId::new(1), 2, pd_req(&pd, call(&abort)))
       .await?;
     assert_eq!(report.backfilled_n, 5);
+    assert!(report.backfilled_byte > 0);
     assert_eq!(
       report.meta.index(index_id).map(|index| index.state),
       Some(IndexState::Public)

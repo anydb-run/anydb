@@ -64,6 +64,11 @@ pub use region::{
   BucketMeta, DEFAULT_REGION_CAPACITY, LocalRegionCache, RegionMeta, RegionRecovery,
   recover_region_error,
 };
+#[doc(hidden)]
+pub use region::{
+  L2Entry, L2RouteCache, MESH_L1_REGION_CAPACITY, MESH_L2_SHARD_CAPACITY, RegionMeshService,
+  RegionRouteMesh, RouteQuerySource, build_region_mesh_test,
+};
 pub use retry::{RetryCfg, RetryClass, RetryFailure, retry_delay, run_with_retry};
 pub use transport::TiKvTransport;
 pub use txn::{

@@ -142,7 +142,9 @@ fn small_build_probe() -> (Rows, Rows) {
     (None, 99),
     (Some(4), 40),
   ];
-  let probe = vec![
+  // Keep the probe above PARALLEL_MIN_ROWS so short-query passthrough does
+  // not hide the cross-core broadcast path.
+  let mut probe = vec![
     (Some(1), 100),
     (Some(2), 200),
     (Some(3), 300),
@@ -150,6 +152,9 @@ fn small_build_probe() -> (Rows, Rows) {
     (Some(4), 500),
     (Some(4), 501),
   ];
+  probe.extend(
+    (0..260).map(|idx| (Some(10_000 + idx), 1_000 + idx)),
+  );
   (build, probe)
 }
 
@@ -392,8 +397,10 @@ fn abort_cancels_parallel_hash_join_and_retry_matches() -> TestResult {
 #[test]
 fn parallel_join_limit_drop_releases_workers_for_next_job() -> TestResult {
   let build: Vec<(Option<i64>, i64)> = (0..80).map(|idx| (Some(1), idx)).collect();
-  let probe: Vec<(Option<i64>, i64)> =
+  let mut probe: Vec<(Option<i64>, i64)> =
     (0..80).map(|idx| (Some(1), idx + 1_000)).collect();
+  // Extra unmatched probe rows keep the join above the short-query gate.
+  probe.extend((0..200).map(|idx| (Some(2), idx + 2_000)));
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let local = run_join(JoinCfg {

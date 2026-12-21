@@ -1,85 +1,8 @@
-//! Minimal PD HTTP API v2 GET client and microservice endpoint discovery.
+//! PD HTTP API v2 GET client and microservice endpoint discovery.
 
-use std::{str, time::Instant};
+pub(super) use crate::http::get_text;
 
-use anydb_base::TimeoutBudget;
-use anydb_grpc::GrpcError;
-use hio::{
-  buf::{LocalBufMut, WriteRentExt},
-  tcp::connect_host,
-  time::timeout_at,
-};
-use hio_req::{H1Conn, ReqError};
-
-use crate::error::{KvError, KvResult};
-
-/// Largest discovery body retained from one HTTP response.
-const MAX_DISCOVERY_BODY: usize = 64 * 1024;
-
-/// Issues one plain HTTP GET bounded by `budget` and returns the response body.
-pub(super) async fn get_text(base_url: &str, path: &str, budget: TimeoutBudget) -> KvResult<String> {
-  if !base_url.starts_with("http://") {
-    return Err(KvError::RegionError("pd url must start with http://"));
-  }
-  let (auth, _) = hio_req::parse_url(base_url)
-    .map_err(|_| KvError::RegionError("pd url must be a plain http://host:port URL"))?;
-  let fut = exchange_get(auth.host(), auth.port(), path);
-  match budget.effective_deadline() {
-    Some(deadline) => timeout_at(deadline, fut)
-      .await
-      .map_err(|_| KvError::Timeout(budget.expired_kind_or_default(Instant::now(), anydb_base::TimeoutKind::Statement)))?,
-    None => fut.await,
-  }
-}
-
-/// Sends one GET, validates a 2xx status and reads a bounded body.
-async fn exchange_get(host: &str, port: u16, path: &str) -> KvResult<String> {
-  let io = connect_host(host, port)
-    .await
-    .map_err(|error| KvError::Grpc(GrpcError::Io(error)))?;
-  let mut conn = H1Conn::new(io);
-  let head = format!(
-    "GET {path} HTTP/1.1\r\nhost: {host}\r\naccept: application/json\r\nconnection: close\r\n\r\n"
-  );
-  let mut req = LocalBufMut::with_cap(head.len());
-  req.put_slice(head.as_bytes());
-  conn
-    .io()
-    .write_all(req.freeze())
-    .await
-    .0
-    .map_err(|error| KvError::Grpc(GrpcError::Io(error)))?;
-  let resp = conn.read_final_head(false).await.map_err(req_error)?;
-  let status = resp.status();
-  if !(200..300).contains(&status) {
-    return Err(KvError::RegionError("pd microservice discovery request failed"));
-  }
-  let mut body = Vec::new();
-  loop {
-    match conn.read_body_chunk().await {
-      Ok(Some(chunk)) => {
-        let remain = MAX_DISCOVERY_BODY.saturating_sub(body.len());
-        if chunk.len() > remain {
-          body.extend_from_slice(&chunk[..remain]);
-          return Ok(String::from_utf8_lossy(&body).into_owned());
-        }
-        body.extend_from_slice(chunk);
-      }
-      Ok(None) => return Ok(String::from_utf8_lossy(&body).into_owned()),
-      Err(ReqError::UnexpectedEof) => return Ok(String::from_utf8_lossy(&body).into_owned()),
-      Err(error) => return Err(req_error(error)),
-    }
-  }
-}
-
-/// Maps one HTTP framing failure into the client error vocabulary.
-fn req_error(error: ReqError) -> KvError {
-  match error {
-    ReqError::Timeout => KvError::Timeout(anydb_base::TimeoutKind::Statement),
-    ReqError::Io(inner) => KvError::Grpc(GrpcError::Io(hio::IoError::from(inner))),
-    _ => KvError::RegionError("pd microservice discovery request failed"),
-  }
-}
+use std::str;
 
 /// Parses the JSON array returned by `/pd/api/v2/ms/members/{service}`.
 ///

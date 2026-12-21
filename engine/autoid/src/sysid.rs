@@ -25,32 +25,6 @@ use crate::{
   store::AutoIdStore,
 };
 
-/// Length of each physical extent level.
-///
-/// A lazy first table starts a 64-identifier extent and every exhausted level
-/// quadruples the next one, so a catalog with many small tables pays a few
-/// large reservations instead of one CAS per table.
-const PHYS_EXTENT_SIZE: [u64; 5] = [64, 256, 1_024, 4_096, 65_536];
-/// Last identifier of the reserved extent floor, one below the first extent.
-const PHYS_EXTENT_FLOOR: i64 = FIRST_USER_PHYS_TABLE_ID - 1;
-
-/// Picks the extent level from the shared durable watermark.
-///
-/// The cumulative level sizes partition the extents already reserved, so two
-/// nodes reading the same watermark choose the same level and a node restart
-/// resumes the same growth instead of starting from a process-local zero.
-fn extent_level(watermark: i64) -> usize {
-  let used = u64::try_from(watermark.saturating_sub(PHYS_EXTENT_FLOOR).max(0)).unwrap_or(u64::MAX);
-  let mut acc = 0_u64;
-  for (level, size) in PHYS_EXTENT_SIZE.iter().enumerate() {
-    acc = acc.saturating_add(*size);
-    if used < acc {
-      return level;
-    }
-  }
-  PHYS_EXTENT_SIZE.len() - 1
-}
-
 /// Stateless allocator over every cluster-global identifier domain.
 pub struct SysIdAllocator<S: AutoIdStore> {
   cache: BoundedAutoIdCache<S>,
@@ -289,34 +263,19 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
 
   /// Allocates one lazy physical table extent.
   ///
-  /// The first extent of a fresh cluster covers 64 identifiers above the
-  /// catalog's user physical-table floor, and each exhausted level quadruples
-  /// the next reservation up to 65,536. Extents own a dedicated contiguous
-  /// watermark; the level is derived from that shared watermark instead of a
-  /// process-local cursor, so every node converges on the same extent size.
-  pub async fn next_phys_extent(&self, now_ms: u64, budget: TimeoutBudget) -> Result<PhysExtent> {
+  /// The extent length is computed inside the `AutoIdStore` transaction from
+  /// the authoritative watermark rather than a stale process-local cache, so
+  /// concurrent cores never pick mismatched growth steps.
+  pub async fn next_phys_extent(&self, _now_ms: u64, budget: TimeoutBudget) -> Result<PhysExtent> {
     check_budget(&budget)?;
     let kind = AutoIdKind::PhysExtent;
     let key = AutoIdKey::system(kind, 0, 0);
-    // Read the durable watermark only once on a cold cache; warm allocations
-    // follow the locally cached upper bound with zero extra `rebase(0)` RPC.
-    let watermark = match self.cache.cached_end(key) {
-      Some(end) => end,
-      None => {
-        self
-          .cache
-          .store()
-          .rebase(key, 0, kind.max_val(), budget)
-          .await?
-      }
-    };
-    let size = PHYS_EXTENT_SIZE[extent_level(watermark)];
-    let range = self
+    let (start, end_inclusive, _commit_ts) = self
       .cache
-      .alloc_batch_budget(key, kind, size, now_ms, budget)
+      .store()
+      .fetch_phys_extent(key, kind.first_val(), kind.max_val(), budget)
       .await?;
-    let start = *range.start();
-    let end = range.end().checked_add(1).ok_or(AutoIdErr::Overflow {
+    let end = end_inclusive.checked_add(1).ok_or(AutoIdErr::Overflow {
       max: kind.max_val(),
     })?;
     PhysExtent::new(start, end).map_err(|_| AutoIdErr::Overflow {

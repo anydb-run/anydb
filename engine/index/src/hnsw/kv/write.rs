@@ -19,8 +19,7 @@ use crate::{
   error::{Error, Result},
   hnsw::{
     codec::{
-      HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row, encode_adjacency,
-      encode_vector,
+      HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row, encode_adjacency, encode_vector,
     },
     graph::{degree_of, level_of},
     metric::{ord_distance, validate_vector},
@@ -67,6 +66,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// The delta row is committed through the shared catalog commit kernel, so
   /// the queue survives node restarts and is visible to every node.
   pub async fn enqueue(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
+    self.clear_observed();
     let key = self.delta_key(node);
     self
       .commit_fresh(vec![MutationEntry::put(&key, &MARKER_VALUE)], &key, budget)
@@ -95,6 +95,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     let mut attempt = 0_u32;
     let (config, level0_li, graph_epoch) = loop {
       let result: WriteStaged = async {
+        self.clear_observed();
         let start_ts = self.backend.tso().await?;
         let (config_missing, config, state, state_exists) = self
           .config_for_write(start_ts, vector.len(), budget)
@@ -104,12 +105,8 @@ impl<B: KvClient> KvHnswIndex<B> {
           .await?;
         let tombstone_set = self.load_tombstone_set(start_ts, &[node], budget).await?;
         let mut mutation_li = Vec::with_capacity(6);
-        let level0_li = self.stage_node_batch(
-          &write_li,
-          &existing,
-          &tombstone_set,
-          &mut mutation_li,
-        )?;
+        let level0_li =
+          self.stage_node_batch(&write_li, &existing, &tombstone_set, &mut mutation_li)?;
         self
           .stage_pending_mapping_li(&[node], start_ts, budget, &mut mutation_li)
           .await?;
@@ -253,6 +250,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     dim: usize,
     budget: TimeoutBudget,
   ) -> Result<(HnswConfig, Vec<Vec<u64>>, u64)> {
+    self.clear_observed();
     let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
     let (config_missing, config, state, state_exists) =
       self.config_for_write(start_ts, dim, budget).await?;
@@ -263,12 +261,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       .load_tombstone_set(start_ts, &node_id_li, budget)
       .await?;
     let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1 + extra_li.len());
-    let level0_li = self.stage_node_batch(
-      node_li,
-      &existing,
-      &tombstone_set,
-      &mut mutation_li,
-    )?;
+    let level0_li = self.stage_node_batch(node_li, &existing, &tombstone_set, &mut mutation_li)?;
     for write in node_li {
       mutation_li.push(MutationEntry::put(
         &self.delta_key(write.node),
@@ -293,8 +286,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     );
     if config_missing {
       mutation_li.push(
-        MutationEntry::put(&self.meta_key(), &config.encode()?)
-          .with_assertion(Assertion::NotExist),
+        MutationEntry::put(&self.meta_key(), &config.encode()?).with_assertion(Assertion::NotExist),
       );
     }
     mutation_li.extend(extra_li);
@@ -337,11 +329,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   ) -> Result<()> {
     let mutation = MutationEntry::delete(marker_key).with_assertion(Assertion::Exist);
     self
-      .commit_at(
-        vec![mutation],
-        marker_key,
-        ReadCtx::read(start_ts, budget),
-      )
+      .commit_at(vec![mutation], marker_key, ReadCtx::read(start_ts, budget))
       .await?;
     Ok(())
   }
@@ -371,6 +359,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     if key_li.is_empty() {
       return Ok(AdjRowMap::new());
     }
+    let observe_key_li = key_li.clone();
     let value_li = self
       .backend
       .get(GetReq {
@@ -382,6 +371,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&observe_key_li, &value_li);
     let mut out = AdjRowMap::with_capacity(key_level_li.len());
     for ((node, level), raw) in key_level_li.into_iter().zip(value_li) {
       if let Some(raw) = raw {
@@ -443,6 +433,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       .iter()
       .map(|&node| self.tombstone_key(node))
       .collect();
+    let observe_key_li = key_li.clone();
     let value_li = self
       .backend
       .get(GetReq {
@@ -454,6 +445,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&observe_key_li, &value_li);
     let mut out = HashSet::with_capacity(node_li.len());
     for (&node, raw) in node_li.iter().zip(value_li) {
       if raw.is_some() {
@@ -470,10 +462,11 @@ impl<B: KvClient> KvHnswIndex<B> {
     dim: usize,
     budget: TimeoutBudget,
   ) -> Result<(bool, HnswConfig, HnswState, bool)> {
+    let key_li = vec![self.meta_key(), self.state_key()];
     let value_li = self
       .backend
       .get(GetReq {
-        key_li: vec![self.meta_key(), self.state_key()],
+        key_li: key_li.clone(),
         ts: start_ts,
         mode: ReadMode::Leader,
         budget,
@@ -481,6 +474,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&key_li, &value_li);
     let mut value_li = value_li.into_iter();
     let config_row = match value_li.next().flatten() {
       Some(raw) => Some(HnswConfig::decode(&raw)?),
@@ -529,21 +523,15 @@ impl<B: KvClient> KvHnswIndex<B> {
     start_ts: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self.clear_observed();
     let tombstone_key = self.tombstone_key(node);
     let delta_key = self.delta_key(node);
     let mut mutation_li = Vec::with_capacity(2 + extra_li.len());
-    mutation_li.push(MutationEntry::put(
-      &tombstone_key,
-      &start_ts.to_be_bytes(),
-    ));
+    mutation_li.push(MutationEntry::put(&tombstone_key, &start_ts.to_be_bytes()));
     mutation_li.push(MutationEntry::put(&delta_key, &MARKER_VALUE));
     mutation_li.extend(extra_li);
     self
-      .commit_at(
-        mutation_li,
-        &tombstone_key,
-        ReadCtx::read(start_ts, budget),
-      )
+      .commit_at(mutation_li, &tombstone_key, ReadCtx::read(start_ts, budget))
       .await?;
     self.pending.insert(node);
     self.vector_cache.remove(&node);

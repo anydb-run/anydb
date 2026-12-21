@@ -24,6 +24,8 @@ const PREFIX_VALKEY: u8 = 1;
 const PREFIX_VALKEY_GEN: u8 = 2;
 /// Prefix tag of a SQL usage-accounting task for one physical table.
 const PREFIX_USAGE_SQL: u8 = 3;
+/// Prefix tag of a verified SQL contiguous physical extent.
+const PREFIX_SQL_EXTENT: u8 = 4;
 
 /// Verified safe prefix that owns every range of one GC task.
 ///
@@ -37,6 +39,13 @@ const PREFIX_USAGE_SQL: u8 = 3;
 pub enum GcPrefix {
   /// SQL physical table `t{phys_table_id}`.
   Sql(i64),
+  /// Contiguous SQL physical extent `[start_phys_id, end_phys_id)`.
+  SqlExtent {
+    /// First physical table id, inclusive.
+    start_phys_id: i64,
+    /// Exclusive upper physical table id.
+    end_phys_id: i64,
+  },
   /// Valkey container version `v{org}{org_gen}{space}{db_id}V{version}`.
   Valkey {
     /// Org generation that owns the container.
@@ -79,11 +88,35 @@ pub struct ValkeyGcTarget {
   pub version: u64,
 }
 
+/// Context for one paged SQL storage-accounting GC task.
+pub struct GcTaskCtx {
+  /// Globally unique task identifier allocated from `SYS_AUTOID`.
+  pub task_id: u64,
+  /// Org that owns the accounted database.
+  pub org_id: u64,
+  /// Transaction start timestamp of the DDL that created this task.
+  pub drop_start_ts: u64,
+  /// Physical table whose remaining sub-ranges are accounted.
+  pub phys_table_id: i64,
+  /// Database whose owner receives the storage adjustment.
+  pub db_id: u64,
+  /// UTC hour bucket of the adjustment.
+  pub at_hour: u64,
+  /// Whether the adjustment adds (`true`) or deducts (`false`) bytes.
+  pub adding: bool,
+  /// Logical ranges to account.
+  pub range_li: Vec<GcRange>,
+}
+
 impl GcPrefix {
   /// Half-open range covered by this prefix.
   pub fn bounds(self, org_id: u64) -> (Vec<u8>, Vec<u8>) {
     match self {
       Self::Sql(phys_table_id) => super::table_range(phys_table_id),
+      Self::SqlExtent {
+        start_phys_id,
+        end_phys_id,
+      } => super::extent_range(start_phys_id, end_phys_id),
       Self::Valkey {
         org_gen,
         space,
@@ -99,7 +132,12 @@ impl GcPrefix {
   #[inline]
   pub const fn phys_table_id(self) -> Option<i64> {
     match self {
-      Self::Sql(phys_table_id) | Self::SqlUsage { phys_table_id, .. } => Some(phys_table_id),
+      Self::Sql(phys_table_id)
+      | Self::SqlExtent {
+        start_phys_id: phys_table_id,
+        ..
+      }
+      | Self::SqlUsage { phys_table_id, .. } => Some(phys_table_id),
       Self::Valkey { .. } | Self::ValkeyGen { .. } => None,
     }
   }
@@ -147,6 +185,26 @@ impl GcTask {
     )
   }
 
+  /// Builds a SQL task covering one contiguous physical table extent.
+  pub fn extent(
+    task_id: u64,
+    org_id: u64,
+    drop_start_ts: u64,
+    start_phys_id: i64,
+    end_phys_id: i64,
+  ) -> Self {
+    Self::with_prefix(
+      task_id,
+      org_id,
+      drop_start_ts,
+      GcPrefix::SqlExtent {
+        start_phys_id,
+        end_phys_id,
+      },
+      vec![super::extent_range(start_phys_id, end_phys_id)],
+    )
+  }
+
   /// Builds an open task over any verified safe prefix.
   pub fn with_prefix(
     task_id: u64,
@@ -168,17 +226,17 @@ impl GcTask {
   }
 
   /// Builds one paged SQL storage-accounting task over remaining sub-ranges.
-  #[allow(clippy::too_many_arguments)]
-  pub fn usage(
-    task_id: u64,
-    org_id: u64,
-    drop_start_ts: u64,
-    phys_table_id: i64,
-    db_id: u64,
-    at_hour: u64,
-    adding: bool,
-    range_li: Vec<GcRange>,
-  ) -> Self {
+  pub fn usage(ctx: GcTaskCtx) -> Self {
+    let GcTaskCtx {
+      task_id,
+      org_id,
+      drop_start_ts,
+      phys_table_id,
+      db_id,
+      at_hour,
+      adding,
+      range_li,
+    } = ctx;
     Self::with_prefix(
       task_id,
       org_id,
@@ -331,6 +389,14 @@ fn encode_prefix(core: &mut WireWriter, prefix: GcPrefix) {
       core.u8(PREFIX_SQL);
       core.i64(phys_table_id);
     }
+    GcPrefix::SqlExtent {
+      start_phys_id,
+      end_phys_id,
+    } => {
+      core.u8(PREFIX_SQL_EXTENT);
+      core.i64(start_phys_id);
+      core.i64(end_phys_id);
+    }
     GcPrefix::Valkey {
       org_gen,
       space,
@@ -385,6 +451,10 @@ fn decode_slot(tag: u8) -> Result<KeyspaceSlot> {
 fn decode_prefix(core: &mut WireReader<'_>) -> Result<GcPrefix> {
   match core.u8()? {
     PREFIX_SQL => Ok(GcPrefix::Sql(core.i64()?)),
+    PREFIX_SQL_EXTENT => Ok(GcPrefix::SqlExtent {
+      start_phys_id: core.i64()?,
+      end_phys_id: core.i64()?,
+    }),
     PREFIX_VALKEY => {
       let org_gen = core.u64()?;
       let space = core.u8()?;

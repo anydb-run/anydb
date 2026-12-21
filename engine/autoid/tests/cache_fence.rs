@@ -55,6 +55,19 @@ impl AutoIdStore for GatedStore {
     self.inner.fetch_add(req, budget).await
   }
 
+  async fn fetch_phys_extent(
+    &self,
+    key: AutoIdKey,
+    first: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> AutoResult<(i64, i64, u64)> {
+    self
+      .inner
+      .fetch_phys_extent(key, first, type_max, budget)
+      .await
+  }
+
   async fn rebase(
     &self,
     key: AutoIdKey,

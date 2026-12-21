@@ -7,18 +7,179 @@
 //! letting `AVG`/`SUM`/`MIN`/`MAX` propagate `NULL`.
 
 use anydb_base::SqlType;
-use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use anydb_sql_ir::JoinKind;
 
 use super::{
   UsageCounts, and_expr_li, compute_plan_width, expr_has_subquery, expr_max_outer_depth,
   inner_subtree_clean, rebuild_inner, remap_corr_expr, rewrite_expr, strip_inner_filters,
+  visit_children, visit_node_exprs,
 };
-use crate::ir::{
-  AggFunc, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, Slot, SubqueryRef,
+use crate::{
+  ir::{AggFunc, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, Slot, SubqueryRef},
+  opt::{keyrange::is_lossless_widening_cast, splitter::visit_expr},
 };
 
 const MAX_WRAPPER_DEPTH: usize = 128;
+
+/// Whether a cast cannot raise for any input of its source type.
+fn non_throwing_cast(from: SqlType, to: SqlType, type_mod: i32) -> bool {
+  if is_lossless_widening_cast(from, to, type_mod) {
+    return true;
+  }
+  if type_mod >= 0 {
+    return false;
+  }
+  matches!(
+    (from, to),
+    (
+      SqlType::Int1
+        | SqlType::Int2
+        | SqlType::Int4
+        | SqlType::Int8
+        | SqlType::Int128
+        | SqlType::Uint1
+        | SqlType::Uint2
+        | SqlType::Uint4
+        | SqlType::Uint8
+        | SqlType::Uint128,
+      SqlType::Float4 | SqlType::Float8 | SqlType::Numeric,
+    ) | (SqlType::Float4, SqlType::Float8)
+  )
+}
+
+/// Whether a binary operator is deterministic and cannot raise on typed inputs.
+fn safe_binary_op(op: BinaryOp) -> bool {
+  matches!(
+    op,
+    BinaryOp::Eq
+      | BinaryOp::Ne
+      | BinaryOp::Lt
+      | BinaryOp::Le
+      | BinaryOp::Gt
+      | BinaryOp::Ge
+      | BinaryOp::BitAnd
+      | BinaryOp::BitOr
+      | BinaryOp::BitXor
+      | BinaryOp::Add
+      | BinaryOp::Sub
+      | BinaryOp::Mul
+  )
+}
+
+/// Whether a unary operator is deterministic and cannot raise on typed inputs.
+fn safe_unary_op(op: UnaryOp) -> bool {
+  matches!(
+    op,
+    UnaryOp::Neg
+      | UnaryOp::Not
+      | UnaryOp::BitNot
+      | UnaryOp::IsNull
+      | UnaryOp::IsNotNull
+      | UnaryOp::IsTrue
+      | UnaryOp::IsFalse
+      | UnaryOp::IsUnknown
+  )
+}
+
+/// Whether `root` is pure, non-throwing and safe to evaluate outside the
+/// correlated subquery iteration.
+fn expr_pure_non_throwing(plan: &PlanIr, root: ExprId, allow_aggregate_slot: bool) -> bool {
+  let pref = plan.as_ref();
+  let mut ok = true;
+  visit_expr(&pref, root, &mut |id, node| {
+    if !ok {
+      return;
+    }
+    if plan
+      .expr_set_returning_li
+      .get(id.index())
+      .copied()
+      .unwrap_or(false)
+    {
+      ok = false;
+      return;
+    }
+    match node {
+      ExprNode::Null
+      | ExprNode::Bool(_)
+      | ExprNode::Int1(_)
+      | ExprNode::Uint1(_)
+      | ExprNode::Int2(_)
+      | ExprNode::Uint2(_)
+      | ExprNode::Int4(_)
+      | ExprNode::Uint4(_)
+      | ExprNode::Int8(_)
+      | ExprNode::Uint8(_)
+      | ExprNode::Int128(_)
+      | ExprNode::Uint128(_)
+      | ExprNode::Float4(_)
+      | ExprNode::Float8(_)
+      | ExprNode::Text(_)
+      | ExprNode::Bytea(_)
+      | ExprNode::Uuid(_)
+      | ExprNode::Column(_)
+      | ExprNode::And(..)
+      | ExprNode::Or(..)
+      | ExprNode::Not(_)
+      | ExprNode::IsDistinct { .. }
+      | ExprNode::Case { .. }
+      | ExprNode::Coalesce(_)
+      | ExprNode::NullIf(..) => {}
+      ExprNode::Param(slot) => {
+        ok = match plan.slot_li.get(*slot as usize) {
+          Some(Slot::Literal(_) | Slot::Param(_)) => true,
+          Some(Slot::Aggregate(_)) => allow_aggregate_slot,
+          _ => false,
+        };
+      }
+      ExprNode::Unary { op, .. } => ok = safe_unary_op(*op),
+      ExprNode::Binary { op, .. } => ok = safe_binary_op(*op),
+      ExprNode::Cast { arg, to, type_mod } => {
+        ok = non_throwing_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod);
+      }
+      ExprNode::FuncCall { id: func, .. } => ok = func.is_pure_total(),
+      ExprNode::SqlUdf(_) => ok = false,
+    }
+  });
+  ok
+}
+
+/// Whether every expression inside the inner subquery subtree is safe to move
+/// into the unconditional grouped aggregate.
+fn inner_subtree_pure(plan: &PlanIr, root: PlanId, local_li: &[ExprId]) -> bool {
+  if local_li
+    .iter()
+    .any(|&expr| !expr_pure_non_throwing(plan, expr, false))
+  {
+    return false;
+  }
+  let mut stack = vec![root];
+  let mut seen = vec![false; plan.node_li.len()];
+  while let Some(id) = stack.pop() {
+    let Some(flag) = seen.get_mut(id.index()) else {
+      return false;
+    };
+    if *flag {
+      continue;
+    }
+    *flag = true;
+    let Some(node) = plan.node(id) else {
+      return false;
+    };
+    if !(id == root && matches!(node, PlanNode::Scan(_) | PlanNode::IndexScan(_))) {
+      let mut ok = true;
+      visit_node_exprs(plan, node, |expr| {
+        ok &= expr_pure_non_throwing(plan, expr, false);
+      });
+      if !ok {
+        return false;
+      }
+    }
+    visit_children(node, |child| stack.push(child));
+  }
+  true
+}
 
 enum ScalarAggTarget {
   Bare {
@@ -53,6 +214,11 @@ pub(super) fn lower_scalar_agg(
   } else {
     None
   };
+  if let Some(expr) = proj_target
+    && !expr_pure_non_throwing(plan, expr, true)
+  {
+    return None;
+  }
   let PlanNode::Aggregate(agg) = plan.node(cur)?.clone() else {
     return None;
   };
@@ -70,10 +236,21 @@ pub(super) fn lower_scalar_agg(
     let item = plan.agg_item_li.get(item_idx as usize)?;
     for opt in [item.arg, item.delim, item.filter] {
       if let Some(e) = opt
-        && (expr_max_outer_depth(plan, e) > 0 || expr_has_subquery(plan, e))
+        && (expr_max_outer_depth(plan, e) > 0
+          || expr_has_subquery(plan, e)
+          || !expr_pure_non_throwing(plan, e, false))
       {
         return None;
       }
+    }
+    let order_slice = plan
+      .sort_key_li
+      .get(item.order_li.start as usize..item.order_li.end as usize)?;
+    if order_slice
+      .iter()
+      .any(|key| !expr_pure_non_throwing(plan, key.expr, false))
+    {
+      return None;
     }
   }
   let target = resolve_scalar_agg_target(plan, proj_target, &agg_refs)?;
@@ -89,7 +266,10 @@ pub(super) fn lower_scalar_agg(
     return None;
   }
   let (inner_base, local_li, corr_li) = strip_inner_filters(plan, agg.input)?;
-  if corr_li.is_empty() || !inner_subtree_clean(plan, inner_base, true) {
+  if corr_li.is_empty()
+    || !inner_subtree_clean(plan, inner_base, true)
+    || !inner_subtree_pure(plan, inner_base, &local_li)
+  {
     return None;
   }
   let inner_w = compute_plan_width(plan, inner_base)?;
@@ -329,11 +509,27 @@ fn validate_wrapper_expr(plan: &PlanIr, root: ExprId, expected_agg_idx: u32) -> 
         }
       },
       ExprNode::Column(_) | ExprNode::SqlUdf(_) => return None,
-      ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
+      ExprNode::Unary { op, arg } => {
+        if !safe_unary_op(*op) {
+          return None;
+        }
         stack.push((*arg, next_depth));
       }
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
+      ExprNode::Not(arg) => stack.push((*arg, next_depth)),
+      ExprNode::Cast { arg, to, type_mod } => {
+        if !non_throwing_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod) {
+          return None;
+        }
+        stack.push((*arg, next_depth));
+      }
+      ExprNode::Binary { op, left, right } => {
+        if !safe_binary_op(*op) {
+          return None;
+        }
+        stack.push((*left, next_depth));
+        stack.push((*right, next_depth));
+      }
+      ExprNode::And(left, right)
       | ExprNode::Or(left, right)
       | ExprNode::IsDistinct { left, right, .. }
       | ExprNode::NullIf(left, right) => {

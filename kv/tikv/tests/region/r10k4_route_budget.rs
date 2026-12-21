@@ -1,6 +1,7 @@
 //! r10k4: warm routing and store batching honor the caller's timeout budget.
 
 use std::{
+  cell::Cell,
   error::Error,
   net::Ipv4Addr,
   rc::Rc,
@@ -15,7 +16,7 @@ use anydb_kv::{
 };
 use anydb_kv_proto::{
   coprocessor,
-  pdpb::{GetRegionResponse, ResponseHeader},
+  pdpb::{BatchScanRegionsRequest, GetRegionResponse, ResponseHeader},
   tikvpb::BatchResp,
 };
 use hio::{
@@ -182,4 +183,49 @@ fn warm_suffix_times_out_when_pd_blocks() -> TestResult {
     let _ = boot_task.await;
     Ok::<(), Box<dyn Error>>(())
   })
+}
+
+#[test]
+fn warm_prefix_batches_contiguous_regions_into_one_scan() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let store = spawn_batch_store(Rc::new(|_, _| Box::pin(async { BatchResp::default() })))?;
+    let seen_limit = Rc::new(Cell::new(0_i32));
+    let limit_ref = Rc::clone(&seen_limit);
+    let pd = spawn_scripted_pd(
+      store,
+      Rc::new(move |_, req: BatchScanRegionsRequest| {
+        limit_ref.set(req.limit);
+        Box::pin(async move {
+          (0..64_u64)
+            .map(|idx| {
+              let start = if idx == 0 {
+                Vec::new()
+              } else {
+                vec![b'a', idx as u8]
+              };
+              let end = if idx == 63 {
+                Vec::new()
+              } else {
+                vec![b'a', (idx + 1) as u8]
+              };
+              ready_pd_region(idx + 1, &start, &end, 1)
+            })
+            .collect()
+        })
+      }),
+    )
+    .await?;
+    let client = pd.transport.client_for(test_codec());
+    *client.cache().borrow_mut() = LocalRegionCache::new(128);
+    client
+      .warm_prefix(b"a", b"z", 64, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(pd.scan_cnt.get(), 1, "one BatchScanRegions must warm every region");
+    assert_eq!(seen_limit.get(), 64);
+    assert_eq!(client.cache().borrow().len(), 64);
+    pd.shutdown().await;
+    Ok::<(), Box<dyn Error>>(())
+  })?;
+  Ok(())
 }

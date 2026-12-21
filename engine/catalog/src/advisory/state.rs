@@ -408,6 +408,16 @@ impl HeldLock {
     }
   }
 
+  /// Drops local tracking for any mode whose durable lease row vanished.
+  pub(super) fn prune_dead_modes(&mut self, shared_alive: bool, excl_alive: bool) {
+    if !shared_alive {
+      self.shared.clear();
+    }
+    if !excl_alive {
+      self.excl = None;
+    }
+  }
+
   /// Clears one session's counts of the selected acquisition class.
   pub(super) fn clear(&mut self, session: u64, xact: bool, both: bool) {
     let clear_count = |count: &mut SessionCount| {

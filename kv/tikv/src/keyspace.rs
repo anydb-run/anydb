@@ -10,7 +10,8 @@ use std::{cell::RefCell, time::Instant};
 
 use anydb_base::{
   Error, KeyspaceId, KeyspaceLayout, KeyspaceSlot, KeyspaceUpperBound, RootScope, TimeoutBudget,
-  TimeoutKind, ValkeyDomain, validate_valkey_destroy_range, valkey_key_domain,
+  TimeoutKind, ValkeyDomain, is_valid_phys_extent_range, validate_valkey_destroy_range,
+  valkey_key_domain,
 };
 use anydb_kv_proto::{
   coprocessor,
@@ -386,32 +387,6 @@ impl KeyspaceCodec {
   }
 }
 
-/// Exclusive upper bound of the contiguous physical table extent band.
-pub const PHYS_EXTENT_BAND_END: i64 = 1_i64 << 30;
-
-/// Exclusive end of the allocator-issued contiguous extent starting at `start`.
-fn expected_phys_extent_end(start: i64) -> Option<i64> {
-  if start < MIN_PHYSICAL_TABLE_ID {
-    return None;
-  }
-  const SIZE_LI: [i64; 5] = [64, 256, 1_024, 4_096, 65_536];
-  let mut boundary = MIN_PHYSICAL_TABLE_ID;
-  for size in SIZE_LI {
-    if start == boundary {
-      return start
-        .checked_add(size)
-        .filter(|end| *end <= PHYS_EXTENT_BAND_END);
-    }
-    boundary = boundary.checked_add(size)?;
-  }
-  if start < boundary || (start - boundary) % 65_536 != 0 {
-    return None;
-  }
-  start
-    .checked_add(65_536)
-    .filter(|end| *end <= PHYS_EXTENT_BAND_END)
-}
-
 /// Whether `[start, end)` is one complete allocator-issued physical extent.
 fn is_phys_extent_range(
   logical_start: &[u8],
@@ -434,10 +409,7 @@ fn is_phys_extent_range(
   let Ok(end_id) = decode_i64(raw_end) else {
     return false;
   };
-  start_id >= min_phys_table_id.max(MIN_PHYSICAL_TABLE_ID)
-    && start_id < end_id
-    && end_id <= PHYS_EXTENT_BAND_END
-    && expected_phys_extent_end(start_id) == Some(end_id)
+  is_valid_phys_extent_range(start_id, end_id, min_phys_table_id.max(MIN_PHYSICAL_TABLE_ID))
 }
 
 /// Resolves the layered group of one request source against registered policies.

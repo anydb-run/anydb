@@ -1,7 +1,9 @@
 //! Configurable `DmlHostSpi` test double built on top of [`BaseHost`].
 
-use core::cell::{Cell, RefCell};
-use core::future::Future;
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+};
 use std::rc::Rc;
 
 use anydb_base::{ColId, OwnedDatum};
@@ -235,12 +237,12 @@ impl TestDmlHost {
   pub fn on_before_row(
     mut self,
     f: impl FnMut(
-        DmlEvent,
-        &mut DataRow,
-        Option<&[OwnedDatum]>,
-        (&TableStore, &[ColId]),
-      ) -> Result<BeforeOutcome>
-      + 'static,
+      DmlEvent,
+      &mut DataRow,
+      Option<&[OwnedDatum]>,
+      (&TableStore, &[ColId]),
+    ) -> Result<BeforeOutcome>
+    + 'static,
   ) -> Self {
     self.on_before_row = Some(Box::new(f));
     self
@@ -387,7 +389,9 @@ impl DmlHostSpi<MockTiKvClient> for TestDmlHost {
     txn: &mut SqlTxn<MockTiKvClient>,
     store: &TableStore,
   ) -> impl Future<Output = Result<()>> {
-    let target = self.track_predicate_epoch.then(|| store.meta().phys_table_id);
+    let target = self
+      .track_predicate_epoch
+      .then(|| store.meta().phys_table_id);
     async move {
       if let Some(phys_table_id) = target
         && txn.isolation().is_serializable()

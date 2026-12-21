@@ -329,12 +329,12 @@ impl<S: CdcSource> CdcPipeline<S> {
       }
     };
     let mut event_li = Vec::new();
+    let mut pending_resolved_li = Vec::with_capacity(ready_li.len());
     let mut first_err = None;
     for (idx, result) in ready_li {
       match result {
         Ok(batch) => {
-          self.client_resolved_li[idx] =
-            self.client_resolved_li[idx].max(Tso::new(batch.resolved_ts));
+          pending_resolved_li.push((idx, Tso::new(batch.resolved_ts)));
           event_li.extend(batch.event_li);
         }
         Err(err) => {
@@ -353,6 +353,7 @@ impl<S: CdcSource> CdcPipeline<S> {
     // watermark would break monotonicity.
     for event in &event_li {
       if event.commit_ts < self.emitted_ts.get() {
+        self.abort.abort();
         return Err(Error::ResolvedTsRegressed {
           prev: self.emitted_ts.get(),
           next: event.commit_ts,
@@ -364,6 +365,7 @@ impl<S: CdcSource> CdcPipeline<S> {
     // its container metadata arrives. Events above the minimum client
     // watermark stay in `event_heap` until every range has resolved past them.
     if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
+      self.abort.abort();
       return Err(Error::Aborted);
     }
     let incoming_bytes = event_li
@@ -373,6 +375,10 @@ impl<S: CdcSource> CdcPipeline<S> {
     if self.buffered_cnt() + event_li.len() > self.spill_cap
       || self.buffered_bytes.saturating_add(incoming_bytes) > self.spill_max_bytes
     {
+      // Once polled events cannot fit the hard memory budget, abort the
+      // pipeline so the caller rebuilds from the last committed checkpoint
+      // instead of silently retrying past dropped rows.
+      self.abort.abort();
       return Err(spill_backpressure());
     }
     event_li.sort_by(|left, right| {
@@ -381,6 +387,7 @@ impl<S: CdcSource> CdcPipeline<S> {
         .then_with(|| left.key.cmp(&right.key))
     });
     if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
+      self.abort.abort();
       return Err(Error::Aborted);
     }
     for event in event_li {
@@ -390,6 +397,11 @@ impl<S: CdcSource> CdcPipeline<S> {
         event.old_value.as_deref(),
       ));
       self.event_heap.push(event.commit_ts, event.start_ts, event);
+    }
+    // Advance client watermarks only after every event in the round passed
+    // validation, memory admission and enqueue.
+    for (idx, resolved) in pending_resolved_li {
+      self.client_resolved_li[idx] = self.client_resolved_li[idx].max(resolved);
     }
     // A multi-range round can only advance to the slowest client's watermark.
     let resolved_ts = self

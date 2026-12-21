@@ -64,10 +64,10 @@ fn desc_store_batch_with_buckets_orders_sub_ranges_descending() -> TestResult {
     let codec = KeyspaceCodec::new(KeyspaceId::new(3)?, "anydb_pg");
     let sent_range_li: SentRangeLi = Rc::new(RefCell::new(Vec::new()));
     let srv_range_li = Rc::clone(&sent_range_li);
-    let on_unary: UnaryHandler = Rc::new(move |stream_id, raw| {
+    let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, item| {
       let srv_range_li = Rc::clone(&srv_range_li);
       Box::pin(async move {
-        let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
+        let Some(batch_req::Cmd::Coprocessor(req)) = item.cmd else {
           return Vec::new();
         };
         let mut range_li = vec![(req.range_li[0].start.clone(), req.range_li[0].end.clone())];
@@ -97,10 +97,10 @@ fn desc_store_batch_with_buckets_orders_sub_ranges_descending() -> TestResult {
           ],
           ..coprocessor::Response::default()
         };
-        unary_frame_bytes(stream_id, &resp)
+        copr_batch_frame(stream_id, req_id, resp)
       })
     });
-    let on_batch: BatchHandler = Rc::new(|_, _, _| Box::pin(async { Vec::new() }));
+    let on_unary: UnaryHandler = Rc::new(|_, _| Box::pin(async { Vec::new() }));
     let transport = spawn_concurrent_mock_transport(&rt, on_unary, on_batch)?;
 
     // Seed two regions on Store 1, with Region 2 holding 3 bucket sub-ranges:
@@ -202,7 +202,7 @@ fn desc_multi_store_split_fanout_preserves_descending_order() -> TestResult {
       if srv.handshake().await.is_err() {
         return;
       }
-      let mut round2_pending: Vec<(u32, u64)> = Vec::new();
+      let mut round2_pending: Vec<(u32, u64, u64)> = Vec::new();
       loop {
         let Ok((stream_id, raw)) = srv.next_grpc_msg().await else {
           break;
@@ -213,78 +213,88 @@ fn desc_multi_store_split_fanout_preserves_descending_order() -> TestResult {
           }
           continue;
         }
-        let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
+        let Some(copr_li) = decode_batch_copr(raw.as_slice()) else {
           break;
         };
-        let store_id = req
-          .context
-          .as_ref()
-          .and_then(|ctx| ctx.peer)
-          .map_or(0, |p| p.store_id);
-        if !round1_done.get() {
-          round1_done.set(true);
-          srv_round_li.borrow_mut().push(vec![store_id]);
-          // Descending round 1 on Store 1:
-          //   Head [m, end) splits into r30 [m, p) on Store 2 and r31 [p, end) on Store 3.
-          //   Task 1 [g, m) moves to Store 4.
-          //   Task 2 [prefix, g) succeeds on Store 1 ([2, 1]).
-          let r30 = pb_region(
-            30,
-            &codec_srv.pack_key(b"m"),
-            &codec_srv.pack_key(b"p"),
-            2,
-            2,
-          );
-          let r31 = pb_region(31, &codec_srv.pack_key(b"p"), codec_srv.end_key(), 3, 2);
-          let r20 = pb_region(
-            20,
-            &codec_srv.pack_key(b"g"),
-            &codec_srv.pack_key(b"m"),
-            4,
-            2,
-          );
-          let resp = coprocessor::Response {
-            region_error: Some(Box::new(epoch_not_match(vec![r30, r31]))),
-            batch_response_li: vec![
-              coprocessor::StoreBatchTaskResponse {
-                task_id: req.task_li[1].task_id,
-                data: encode_int_rows(&[2, 1]),
-                ..coprocessor::StoreBatchTaskResponse::default()
-              },
-              coprocessor::StoreBatchTaskResponse {
-                task_id: req.task_li[0].task_id,
-                region_error: Some(Box::new(epoch_not_match(vec![r20]))),
-                ..coprocessor::StoreBatchTaskResponse::default()
-              },
-            ],
-            ..coprocessor::Response::default()
-          };
-          if send_unary(&mut srv, stream_id, &resp).await.is_err() {
-            break;
-          }
-          continue;
-        }
-
-        round2_pending.push((stream_id, store_id));
-        if round2_pending.len() == 3 {
-          // Reply in ascending store_id order (Store 2 -> Store 3 -> Store 4) so
-          // `JoinGuard::join_next()` receives out-of-order completions.
-          round2_pending.sort_by_key(|item| item.1);
-          let store_li: Vec<u64> = round2_pending.iter().map(|item| item.1).collect();
-          srv_round_li.borrow_mut().push(store_li);
-          for (sid, store) in round2_pending.drain(..) {
-            let data = match store {
-              3 => encode_int_rows(&[6]),
-              2 => encode_int_rows(&[5]),
-              4 => encode_int_rows(&[4, 3]),
-              _ => encode_int_rows(&[]),
-            };
+        for (req_id, req) in copr_li {
+          let store_id = req
+            .context
+            .as_ref()
+            .and_then(|ctx| ctx.peer)
+            .map_or(0, |p| p.store_id);
+          if !round1_done.get() {
+            round1_done.set(true);
+            srv_round_li.borrow_mut().push(vec![store_id]);
+            // Descending round 1 on Store 1:
+            //   Head [m, end) splits into r30 [m, p) on Store 2 and r31 [p, end) on Store 3.
+            //   Task 1 [g, m) moves to Store 4.
+            //   Task 2 [prefix, g) succeeds on Store 1 ([2, 1]).
+            let r30 = pb_region(
+              30,
+              &codec_srv.pack_key(b"m"),
+              &codec_srv.pack_key(b"p"),
+              2,
+              2,
+            );
+            let r31 = pb_region(31, &codec_srv.pack_key(b"p"), codec_srv.end_key(), 3, 2);
+            let r20 = pb_region(
+              20,
+              &codec_srv.pack_key(b"g"),
+              &codec_srv.pack_key(b"m"),
+              4,
+              2,
+            );
             let resp = coprocessor::Response {
-              data,
+              region_error: Some(Box::new(epoch_not_match(vec![r30, r31]))),
+              batch_response_li: vec![
+                coprocessor::StoreBatchTaskResponse {
+                  task_id: req.task_li[1].task_id,
+                  data: encode_int_rows(&[2, 1]),
+                  ..coprocessor::StoreBatchTaskResponse::default()
+                },
+                coprocessor::StoreBatchTaskResponse {
+                  task_id: req.task_li[0].task_id,
+                  region_error: Some(Box::new(epoch_not_match(vec![r20]))),
+                  ..coprocessor::StoreBatchTaskResponse::default()
+                },
+              ],
               ..coprocessor::Response::default()
             };
-            if send_unary(&mut srv, sid, &resp).await.is_err() {
+            if srv
+              .send_batch_msg(stream_id, &batch_copr_response(req_id, resp))
+              .await
+              .is_err()
+            {
               return;
+            }
+            continue;
+          }
+
+          round2_pending.push((stream_id, req_id, store_id));
+          if round2_pending.len() == 3 {
+            // Reply in ascending store_id order (Store 2 -> Store 3 -> Store 4) so
+            // `JoinGuard::join_next()` receives out-of-order completions.
+            round2_pending.sort_by_key(|item| item.2);
+            let store_li: Vec<u64> = round2_pending.iter().map(|item| item.2).collect();
+            srv_round_li.borrow_mut().push(store_li);
+            for (sid, req_id, store) in round2_pending.drain(..) {
+              let data = match store {
+                3 => encode_int_rows(&[6]),
+                2 => encode_int_rows(&[5]),
+                4 => encode_int_rows(&[4, 3]),
+                _ => encode_int_rows(&[]),
+              };
+              let resp = coprocessor::Response {
+                data,
+                ..coprocessor::Response::default()
+              };
+              if srv
+                .send_batch_msg(sid, &batch_copr_response(req_id, resp))
+                .await
+                .is_err()
+              {
+                return;
+              }
             }
           }
         }

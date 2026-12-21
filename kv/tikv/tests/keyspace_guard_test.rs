@@ -198,7 +198,13 @@ fn r8k2_sql_guard_limits_table_and_index_ranges_to_their_own_interval() {
 #[test]
 fn r32b03_sql_guard_accepts_one_complete_phys_extent() {
   let codec = codec();
-  for (start_id, end_id) in [(1024_i64, 1088_i64), (1088, 1344), (72_000, 137_536)] {
+  for (start_id, end_id) in [
+    (1024_i64, 1088_i64),
+    (1088, 1344),
+    (72_000, 137_536),
+    (1025, 1089),
+    (1024, 2048),
+  ] {
     let (start, _) = sql_table_range(start_id);
     let (end, _) = sql_table_range(end_id);
     let (physical_start, physical_end) = physical_range(&codec, &start, &end);
@@ -206,13 +212,7 @@ fn r32b03_sql_guard_accepts_one_complete_phys_extent() {
       .validate_unsafe_destroy_range(&physical_start, &physical_end, MIN_PHYSICAL_TABLE_ID)
       .unwrap_or_else(|err| panic!("extent {start_id}..{end_id} rejected: {err}"));
   }
-  for (start_id, end_id) in [
-    (1024_i64, 1344_i64),
-    (1025, 1089),
-    (1024, 1089),
-    (1023, 1087),
-    (1024, 2048),
-  ] {
+  for (start_id, end_id) in [(1024_i64, 1344_i64), (1024, 1089), (1023, 1087)] {
     let (start, _) = sql_table_range(start_id);
     let (end, _) = sql_table_range(end_id);
     let (physical_start, physical_end) = physical_range(&codec, &start, &end);

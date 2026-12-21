@@ -64,17 +64,36 @@ impl Default for DatabaseMeta {
 
 impl DatabaseMeta {
   /// Allocates the next physical table id from the database extent list.
+  ///
+  /// When concurrent allocations append non-adjacent extents, this skips any
+  /// foreign gap strictly above `phys_alloc_cursor` and advances monotonically
+  /// so no identifier is ever handed out twice.
   pub fn take_phys_table_id(&mut self) -> Option<i64> {
-    let id = self.phys_alloc_cursor;
-    if !self.phys_extent_li.iter().any(|extent| extent.contains(id)) {
-      return None;
-    }
+    let cursor = self.phys_alloc_cursor;
+    let id = if self
+      .phys_extent_li
+      .iter()
+      .any(|extent| extent.contains(cursor))
+    {
+      cursor
+    } else {
+      self
+        .phys_extent_li
+        .iter()
+        .filter(|extent| !extent.is_empty() && extent.start_phys_id >= cursor)
+        .map(|extent| extent.start_phys_id)
+        .min()?
+    };
     let next = id.checked_add(1)?;
     self.phys_alloc_cursor = next;
     Some(id)
   }
 
   /// Appends one newly reserved physical extent without permitting overlap.
+  ///
+  /// An existing usable extent at or above `phys_alloc_cursor` keeps its
+  /// cursor untouched so a concurrent retry appending a spare extent never
+  /// strands identifiers inside the active extent.
   pub fn append_phys_extent(&mut self, extent: PhysExtent) -> bool {
     if extent.is_empty() || extent.start_phys_id < FIRST_USER_PHYS_TABLE_ID {
       return false;
@@ -85,8 +104,12 @@ impl DatabaseMeta {
     }) {
       return false;
     }
+    let has_usable = self
+      .phys_extent_li
+      .iter()
+      .any(|existing| !existing.is_empty() && existing.end_phys_id > self.phys_alloc_cursor);
     self.phys_extent_li.push(extent);
-    if self.phys_alloc_cursor < extent.start_phys_id {
+    if !has_usable && self.phys_alloc_cursor < extent.start_phys_id {
       self.phys_alloc_cursor = extent.start_phys_id;
     }
     true

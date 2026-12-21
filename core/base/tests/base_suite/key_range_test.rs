@@ -124,3 +124,45 @@ fn adjacent_excluded_bound_enclosing_no_key_are_empty() {
   );
   assert!(!nonempty.is_empty());
 }
+
+#[test]
+fn r36b16_merge_li_orders_mixed_bounds_by_key_then_inclusivity() {
+  let left = KeyRange::with_bound(
+    KeyBound::Included(b"c".to_vec()),
+    KeyBound::Included(b"d".to_vec()),
+  );
+  let right = KeyRange::with_bound(
+    KeyBound::Excluded(b"a".to_vec()),
+    KeyBound::Included(b"b".to_vec()),
+  );
+  let merged = KeyRange::merge_li(vec![left.clone(), right.clone()]);
+  assert_eq!(merged, vec![right, left]);
+
+  let closed_end = KeyRange::with_bound(
+    KeyBound::Included(b"x".to_vec()),
+    KeyBound::Included(b"a".to_vec()),
+  );
+  let open_end = KeyRange::with_bound(
+    KeyBound::Included(b"x".to_vec()),
+    KeyBound::Excluded(b"z".to_vec()),
+  );
+  let merged = KeyRange::merge_li(vec![
+    KeyRange::with_bound(
+      KeyBound::Included(b"a".to_vec()),
+      KeyBound::Included(b"c".to_vec()),
+    ),
+    KeyRange::with_bound(
+      KeyBound::Included(b"a".to_vec()),
+      KeyBound::Excluded(b"z".to_vec()),
+    ),
+  ]);
+  assert_eq!(
+    merged,
+    vec![KeyRange::with_bound(
+      KeyBound::Included(b"a".to_vec()),
+      KeyBound::Excluded(b"z".to_vec()),
+    )]
+  );
+  assert!(closed_end.is_empty());
+  assert!(!open_end.is_empty());
+}

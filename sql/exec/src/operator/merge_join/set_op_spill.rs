@@ -210,7 +210,8 @@ impl SetOpPartWriter {
 }
 
 /// Retained bytes of one buffered spill seed row list.
-fn setop_row_li_byte(row_li: &[DataRow], capacity: usize) -> usize {
+#[doc(hidden)]
+pub fn setop_row_li_byte(row_li: &[DataRow], capacity: usize) -> usize {
   row_li.iter().fold(
     capacity.saturating_mul(size_of::<DataRow>()),
     |used, row| used.saturating_add(row_work_mem_byte(row)),
@@ -225,7 +226,8 @@ fn setop_tail_byte(tail: Option<&(DataChunk, usize)>) -> usize {
 }
 
 /// Remaining budget for a partition writer after retaining buffered seeds.
-fn setop_writer_budget(budget: usize, retained_byte: usize) -> usize {
+#[doc(hidden)]
+pub fn setop_writer_budget(budget: usize, retained_byte: usize) -> usize {
   budget.saturating_sub(retained_byte).max(1)
 }
 
@@ -667,18 +669,3 @@ impl<B: KvClient> SetOpExec<B> {
   }
 }
 
-#[cfg(test)]
-mod setop_spill_tests {
-  use anydb_base::OwnedDatum;
-
-  use super::{setop_row_li_byte, setop_writer_budget};
-
-  #[test]
-  fn seed_rows_and_capacity_share_the_writer_budget() {
-    let row_li = vec![vec![OwnedDatum::Int8(1)]];
-    let retained = setop_row_li_byte(&row_li, 16);
-    assert!(retained > 0);
-    assert_eq!(setop_writer_budget(1_024, retained), 1_024 - retained);
-    assert_eq!(setop_writer_budget(1_024, 4_096), 1);
-  }
-}

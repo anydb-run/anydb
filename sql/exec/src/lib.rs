@@ -97,6 +97,13 @@ pub use runtime_filter::{
   BLOB_BF8, MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob,
   probe_range_blob, range_blob,
 };
+#[doc(hidden)]
+pub use operator::{
+  FlatHashTable, RecursiveRun, RemoteJoinConfig, recursive_row_work_mem_byte_for_test,
+  setop_row_li_byte, setop_writer_budget,
+};
+#[doc(hidden)]
+pub use runtime_filter::{FilterBuildCfg, NumericHash, filter_build_peak_byte};
 pub use scan::{
   ChunkRowsExec, IndexLookUpExec, IndexMergeExec, NestedExec, PointGetExec, RowChunkSource,
   SampleMethod, ScanExec, SysScanExec, SysScanHandle, SysScanRegistry, TableRangeLi,

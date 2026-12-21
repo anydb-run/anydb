@@ -22,6 +22,7 @@ fn cfg() -> WindowCfg {
     increase_step: 1,
     paging_step: 4,
     rtt_ceiling_us: 0,
+    transport_load_ceiling: 75,
   }
 }
 
@@ -75,6 +76,47 @@ fn rtt_ceiling_throttles_a_healthy_score() {
   assert_eq!(win.limit(), 2);
   win.record_feedback(None, 1, 100);
   assert_eq!(win.limit(), 3);
+}
+
+#[test]
+fn transport_load_ceiling_throttles_and_recovers() {
+  let win = AdaptiveWindow::new(cfg());
+  assert_eq!(win.limit(), 4);
+
+  // A load equal to the ceiling is still healthy and grows the window.
+  win.record_transport_load(75);
+  assert_eq!(win.limit(), 8);
+
+  // One unit above the ceiling throttles with the smallest shrink step.
+  win.record_transport_load(76);
+  assert_eq!(win.limit(), 4);
+
+  // An anomalous load clamps to the maximum shrink instead of overflowing.
+  win.record_transport_load(u64::MAX);
+  assert_eq!(win.limit(), 1);
+
+  // Low load recovers along the regular healthy path.
+  for _ in 0..4 {
+    win.record_transport_load(0);
+  }
+  assert_eq!(win.limit(), 5);
+}
+
+#[test]
+fn transport_load_combines_with_deduped_health_feedback() {
+  let win = AdaptiveWindow::new(cfg());
+
+  // The transport load alone throttles even when the health score is healthy.
+  win.record_feedback_with_load(Some(1), 1, 0, 76);
+  assert_eq!(win.limit(), 2);
+
+  // The repeated health sequence is ignored, but the fresh low load recovers.
+  win.record_feedback_with_load(Some(1), 8, 0, 0);
+  assert_eq!(win.limit(), 3);
+
+  // A heavier transport load dominates a healthy health score.
+  win.record_feedback_with_load(Some(2), 1, 0, 76);
+  assert_eq!(win.limit(), 2);
 }
 
 #[test]

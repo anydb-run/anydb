@@ -1,0 +1,220 @@
+//! r36b01: nested parallel dispatch, bounded replies and spill backpressure.
+
+use std::{
+  env, error, fs,
+  path::PathBuf,
+  process, rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+use anydb_exec::{
+  AggSpec, AggregateExec, DataRow, ExecContext, HashJoinExec, JoinKind, PhysExec, ScalarExpr,
+  ValuesExec, datum_text,
+  parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
+};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_plan::AggFunc;
+use anydb_sql_dialect::{NoSysView, PgDialect};
+use hio::{MockRuntime, Runtime};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+type TestCtx = ExecContext<PgDialect, NoSysView, MockTiKvClient>;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+  fn new(tag: &str) -> Result<Self, Box<dyn error::Error>> {
+    let nanos = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .map(|d| d.as_nanos())
+      .unwrap_or_default();
+    let path = env::temp_dir().join(format!("anydb-r36b01-{tag}-{}-{nanos}", process::id()));
+    fs::create_dir_all(&path)?;
+    Ok(Self(path))
+  }
+}
+
+impl Drop for TempDir {
+  fn drop(&mut self) {
+    let _ = fs::remove_dir_all(&self.0);
+  }
+}
+
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+  Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
+}
+
+async fn run_parallel(
+  exec: &mut PhysExec<MockTiKvClient>,
+  worker_cnt: usize,
+  spill_dir: Option<PathBuf>,
+) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
+  let mut endpoint_li = ParallelEndpoint::build(worker_cnt, PARALLEL_QUEUE_CAP);
+  let first = endpoint_li.pop().ok_or("missing first endpoint")?;
+  let (client0, worker0) = first.split();
+  spawn_worker(worker0);
+  let mut _clients = Vec::new();
+  for endpoint in endpoint_li {
+    let (client, worker) = endpoint.split();
+    spawn_worker(worker);
+    _clients.push(client);
+  }
+  let mut ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::new(client0));
+  if let Some(dir) = spill_dir {
+    ctx = ctx.with_spill_dir(dir);
+  }
+  let mut out = Vec::new();
+  while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+    out.extend(chunk.row_iter());
+  }
+  sort_rows(&mut out);
+  Ok(out)
+}
+
+fn sort_rows(out: &mut [DataRow]) {
+  out.sort_by_key(|row| row.iter().map(datum_text).collect::<Vec<_>>());
+}
+
+fn build_join_child(build: &[(i64, i64)], probe: &[(i64, i64)]) -> PhysExec<MockTiKvClient> {
+  let build_row_li: Vec<DataRow> = build
+    .iter()
+    .map(|&(id, k)| vec![OwnedDatum::Int8(id), OwnedDatum::Int8(k)])
+    .collect();
+  let probe_row_li: Vec<DataRow> = probe
+    .iter()
+    .map(|&(id, v)| vec![OwnedDatum::Int8(id), OwnedDatum::Int8(v)])
+    .collect();
+  let join = HashJoinExec::new(
+    value_exec(vec![SqlType::Int8, SqlType::Int8], build_row_li),
+    value_exec(vec![SqlType::Int8, SqlType::Int8], probe_row_li),
+    vec![ScalarExpr::Col(0)],
+    vec![ScalarExpr::Col(0)],
+    JoinKind::Inner,
+    vec![SqlType::Int8; 4],
+  );
+  PhysExec::HashJoin(Box::new(join))
+}
+
+fn build_agg_over_join(build: &[(i64, i64)], probe: &[(i64, i64)]) -> PhysExec<MockTiKvClient> {
+  let join = build_join_child(build, probe);
+  let agg = AggregateExec::new(
+    Box::new(join),
+    vec![3],
+    Vec::new(),
+    vec![
+      AggSpec::count_star(),
+      AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1))),
+    ],
+    vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+  );
+  PhysExec::Aggregate(Box::new(agg))
+}
+
+#[test]
+fn two_core_nested_agg_over_join_does_not_deadlock() -> TestResult {
+  // One probe row fans out to 5_500 build rows: the join worker sends six
+  // JoinOut batches plus one end marker, exceeding PARALLEL_REPLY_CAP = 4.
+  // The coordinator forwards the first batch to AggregateExec which starts a
+  // second job on the same peer; that must not deadlock the worker.
+  let build: Vec<(i64, i64)> = (0..5_500).map(|idx| (1, idx % 50)).collect();
+  let probe = vec![(1, 7)];
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut local = build_agg_over_join(&build, &probe);
+    let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty());
+    let mut expected = Vec::new();
+    while let Some(chunk) = local.next_chunk(&mut local_ctx).await? {
+      expected.extend(chunk.row_iter());
+    }
+    sort_rows(&mut expected);
+
+    let mut parallel = build_agg_over_join(&build, &probe);
+    let actual = run_parallel(&mut parallel, 2, None).await?;
+    assert_eq!(actual.len(), 50);
+    assert_eq!(actual, expected);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn nested_hash_join_matches_local_on_two_cores() -> TestResult {
+  // Inner join fans out > 5 output batches; outer join nests over it.
+  let make_nested = || {
+    let inner_build: Vec<DataRow> = (0..5_300)
+      .map(|idx| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(idx % 7)])
+      .collect();
+    let inner_probe = vec![vec![OwnedDatum::Int8(1), OwnedDatum::Int8(11)]];
+    let inner = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], inner_build),
+      value_exec(vec![SqlType::Int8, SqlType::Int8], inner_probe),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8; 4],
+    );
+    let outer_build = vec![vec![OwnedDatum::Int8(1), OwnedDatum::Int8(9)]];
+    HashJoinExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], outer_build),
+      Box::new(PhysExec::HashJoin(Box::new(inner))),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8; 6],
+    )
+  };
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut local = PhysExec::HashJoin(Box::new(make_nested()));
+    let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty());
+    let mut expected = Vec::new();
+    while let Some(chunk) = local.next_chunk(&mut local_ctx).await? {
+      expected.extend(chunk.row_iter());
+    }
+    sort_rows(&mut expected);
+
+    let mut parallel = PhysExec::HashJoin(Box::new(make_nested()));
+    let actual = run_parallel(&mut parallel, 2, None).await?;
+    assert_eq!(actual.len(), 5_300);
+    assert_eq!(actual, expected);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn small_work_mem_parallel_agg_reply_stays_bounded() -> TestResult {
+  let spill = TempDir::new("spill")?;
+  let build: Vec<(i64, i64)> = (0..2_000).map(|idx| (1, idx % 1_000)).collect();
+  let probe = vec![(1, 5)];
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let mut local = build_agg_over_join(&build, &probe);
+    let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty());
+    let mut expected = Vec::new();
+    while let Some(chunk) = local.next_chunk(&mut local_ctx).await? {
+      expected.extend(chunk.row_iter());
+    }
+    sort_rows(&mut expected);
+
+    let join = build_join_child(&build, &probe);
+    let agg = AggregateExec::new(
+      Box::new(join),
+      vec![3],
+      Vec::new(),
+      vec![
+        AggSpec::count_star(),
+        AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1))),
+      ],
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(8 * 1024);
+    let mut exec = PhysExec::Aggregate(Box::new(agg));
+    let actual = run_parallel(&mut exec, 3, Some(spill.0.clone())).await?;
+    assert_eq!(actual.len(), 1_000);
+    assert_eq!(actual, expected);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

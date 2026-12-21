@@ -32,7 +32,9 @@ use hio::{
 use hipstr::LocalHipStr;
 use mock::mock_pair;
 use prost::Message;
-use support::{H2Server, send_unary, shared_test_transport};
+use support::{
+  H2Server, batch_copr_response, decode_batch_copr, send_unary, shared_test_transport,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 type OrderedServer = (TiKvTransport, Rc<RefCell<Vec<usize>>>);
@@ -88,21 +90,21 @@ fn spawn_concurrent_ordered_server(
     if srv.handshake().await.is_err() {
       return;
     }
-    let mut pending: Vec<(u32, coprocessor::Request)> = Vec::new();
+    let mut pending: Vec<(u32, u64, coprocessor::Request)> = Vec::new();
     loop {
       let Ok((stream_id, raw)) = srv.next_grpc_msg().await else {
         break;
       };
-      if let Ok(req) = coprocessor::Request::decode(raw.as_slice())
-        && !req.range_li.is_empty()
-      {
-        pending.push((stream_id, req));
+      if let Some(req_li) = decode_batch_copr(raw.as_slice()) {
+        for (req_id, req) in req_li {
+          pending.push((stream_id, req_id, req));
+        }
         if pending.len() == 3 {
           srv_batch_size_li.borrow_mut().push(pending.len());
           // Reply in reverse arrival order (or middle, last, first) to test ordered slot merge.
           let order = [2_usize, 0, 1];
           for idx in order {
-            let (sid, req) = &pending[idx];
+            let (sid, req_id, req) = &pending[idx];
             let desc = tipb::DagRequest::decode(req.data.as_slice())
               .ok()
               .and_then(|dag| dag.executor_li.first().cloned())
@@ -113,7 +115,11 @@ fn spawn_concurrent_ordered_server(
               data,
               ..coprocessor::Response::default()
             };
-            if send_unary(&mut srv, *sid, &resp).await.is_err() {
+            if srv
+              .send_batch_msg(*sid, &batch_copr_response(*req_id, resp))
+              .await
+              .is_err()
+            {
               return;
             }
           }
@@ -257,6 +263,7 @@ fn multi_region_asc_and_desc_fetch_concurrently_and_deliver_ordered() -> TestRes
 async fn reply_cached_region<R, W>(
   srv: &mut H2Server<R, W>,
   sid: u32,
+  req_id: u64,
   req: coprocessor::Request,
   srv_active: &Cell<usize>,
 ) -> bool
@@ -299,7 +306,10 @@ where
     ..coprocessor::Response::default()
   };
   srv_active.set(srv_active.get().saturating_sub(1));
-  send_unary(srv, sid, &resp).await.is_ok()
+  srv
+    .send_batch_msg(sid, &batch_copr_response(req_id, resp))
+    .await
+    .is_ok()
 }
 
 /// Spawns a single-store HTTP/2 mock server recording peak concurrent RPCs.
@@ -319,31 +329,31 @@ fn spawn_bounded_cache_server(
     if srv.handshake().await.is_err() {
       return;
     }
-    let mut pending: Vec<(u32, coprocessor::Request)> = Vec::new();
+    let mut pending: Vec<(u32, u64, coprocessor::Request)> = Vec::new();
     let mut seen_cnt = 0_usize;
     loop {
       let Ok((stream_id, raw)) = srv.next_grpc_msg().await else {
         break;
       };
-      if let Ok(req) = coprocessor::Request::decode(raw.as_slice())
-        && !req.range_li.is_empty()
-      {
-        seen_cnt = seen_cnt.saturating_add(1);
-        let now_active = srv_active.get().saturating_add(1);
-        srv_active.set(now_active);
-        srv_peak.set(srv_peak.get().max(now_active));
-        pending.push((stream_id, req));
-        // Hold up to `max_inflight` requests so any excess spawned tasks are observable.
-        if pending.len() >= max_inflight || seen_cnt >= total_region {
-          let flush_cnt = if seen_cnt >= total_region {
-            pending.len()
-          } else {
-            1
-          };
-          for _ in 0..flush_cnt {
-            let (sid, held) = pending.remove(0);
-            if !reply_cached_region(&mut srv, sid, held, &srv_active).await {
-              return;
+      if let Some(req_li) = decode_batch_copr(raw.as_slice()) {
+        for (req_id, req) in req_li {
+          seen_cnt = seen_cnt.saturating_add(1);
+          let now_active = srv_active.get().saturating_add(1);
+          srv_active.set(now_active);
+          srv_peak.set(srv_peak.get().max(now_active));
+          pending.push((stream_id, req_id, req));
+          // Hold up to `max_inflight` requests so any excess spawned tasks are observable.
+          if pending.len() >= max_inflight || seen_cnt >= total_region {
+            let flush_cnt = if seen_cnt >= total_region {
+              pending.len()
+            } else {
+              1
+            };
+            for _ in 0..flush_cnt {
+              let (sid, req_id, held) = pending.remove(0);
+              if !reply_cached_region(&mut srv, sid, req_id, held, &srv_active).await {
+                return;
+              }
             }
           }
         }

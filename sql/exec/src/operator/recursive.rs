@@ -20,7 +20,8 @@ fn push_pk_join_row(
 ///
 /// The seed is emitted immediately; each iteration dedups the new rows against
 /// the whole result and keeps only the fresh rows as the next delta.
-struct RecursiveRun {
+#[doc(hidden)]
+pub struct RecursiveRun {
   union_all: bool,
   key_li: Vec<usize>,
   seen: HashSet<Vec<u8>>,
@@ -31,8 +32,14 @@ struct RecursiveRun {
   delta_byte: usize,
 }
 
+#[doc(hidden)]
+pub fn recursive_row_work_mem_byte_for_test(row: &DataRow) -> usize {
+  row_work_mem_byte(row)
+}
+
 impl RecursiveRun {
-  fn new(out_col_cnt: usize, union_all: bool, work_mem: usize) -> Self {
+  #[doc(hidden)]
+  pub fn new(out_col_cnt: usize, union_all: bool, work_mem: usize) -> Self {
     Self {
       union_all,
       key_li: (0..out_col_cnt).collect(),
@@ -45,6 +52,11 @@ impl RecursiveRun {
     }
   }
 
+  #[doc(hidden)]
+  pub fn retained_byte_for_test(&self) -> usize {
+    self.retained_byte
+  }
+
   /// Charges bytes against the budget before retaining any new state.
   fn charge(&mut self, byte: usize) -> Result<()> {
     self.retained_byte = self.retained_byte.saturating_add(byte);
@@ -52,7 +64,8 @@ impl RecursiveRun {
   }
 
   /// Records one fresh row in `seen` and charges both retained copies.
-  fn accept_row(&mut self, row: &DataRow) -> Result<bool> {
+  #[doc(hidden)]
+  pub fn accept_row(&mut self, row: &DataRow) -> Result<bool> {
     if !self.union_all {
       let key = row_key(row, &self.key_li)?;
       if !self.seen.insert(key.clone()) {
@@ -630,29 +643,3 @@ impl<B: KvClient> ExecutorMeta for PkLookupJoinExec<B> {
   }
 }
 
-#[cfg(test)]
-mod work_mem_boundary_test {
-  use super::*;
-
-  #[test]
-  fn recursive_state_rejects_budget_overflow_at_exact_boundary() {
-    let row = vec![OwnedDatum::Int8(7)];
-    let row_byte = row_work_mem_byte(&row);
-    let two_row_byte = row_byte.saturating_mul(2);
-    let mut exact = RecursiveRun::new(1, true, two_row_byte);
-    assert!(exact.accept_row(&row).is_ok());
-    assert_eq!(exact.retained_byte, two_row_byte);
-    let mut over = RecursiveRun::new(1, true, two_row_byte.saturating_sub(1));
-    assert!(matches!(over.accept_row(&row), Err(Error::WorkMemExceeded)));
-  }
-
-  #[test]
-  fn recursive_union_dedup_does_not_charge_duplicate_rows() {
-    let row = vec![OwnedDatum::Int8(7)];
-    let mut run = RecursiveRun::new(1, false, usize::MAX);
-    assert!(run.accept_row(&row).is_ok());
-    let used = run.retained_byte;
-    assert!(matches!(run.accept_row(&row), Ok(false)));
-    assert_eq!(run.retained_byte, used);
-  }
-}

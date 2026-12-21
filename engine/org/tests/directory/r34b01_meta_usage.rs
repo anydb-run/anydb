@@ -47,6 +47,11 @@ fn org_directory_mutations_emit_metadata_deltas() -> TestResult {
       assert!(!events[0].2.is_zero());
       assert_ne!(events[0].2, MetaUsageDelta::default());
     }
+    event_li.borrow_mut().clear();
+    for _ in 0..8 {
+      store.upsert_org(&meta, budget).await?;
+    }
+    assert!(event_li.borrow().is_empty());
     set_meta_usage_sink(None);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

@@ -479,11 +479,6 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_key(key)
   }
 
-  /// Returns the last reserved inclusive upper bound of a resident key.
-  pub(crate) fn cached_end(&self, key: AutoIdKey) -> Option<i64> {
-    self.state.borrow().slot_of(key).map(|slot| slot.end)
-  }
-
   /// Drops every resident window of one org and returns the drop count.
   pub fn invalidate_org(&self, org_id: u64) -> usize {
     let mut state = self.state.borrow_mut();

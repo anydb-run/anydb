@@ -645,3 +645,87 @@ fn decorrelated_scalar_agg_retires_subquery_slot_before_narrow_prune() -> TestRe
   );
   Ok(())
 }
+
+#[test]
+fn exists_projection_cast_requires_lossless_widening() -> TestResult {
+  // Casting text to int4 can raise on a matched row and must not be dropped.
+  let mut plan = PlanIr::new();
+  let outer = push_scan(&mut plan, 1, &[1, 2], None)?;
+  let inner_key = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let outer_ref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
+  let corr = push_eq(&mut plan, inner_key, outer_ref)?;
+  let inner = push_scan(&mut plan, 2, &[1, 2], Some(corr))?;
+  let bad = plan.push_expr(ExprNode::Text("bad"), ty(SqlType::Text, false))?;
+  let cast = plan.push_expr(
+    ExprNode::Cast {
+      arg: bad,
+      to: SqlType::Int4,
+      type_mod: -1,
+    },
+    ty(SqlType::Int4, true),
+  )?;
+  let item = plan.push_project_item(ProjectItem {
+    expr: cast,
+    name_id: 0,
+  })?;
+  let proj = plan.push_node(PlanNode::Project {
+    input: inner,
+    item_li: item..item + 1,
+  })?;
+  let exists = push_exists_slot(&mut plan, proj)?;
+  let root = plan.push_node(PlanNode::Filter {
+    input: outer,
+    pred: exists,
+  })?;
+  let mut plan = plan.with_root(root);
+  assert!(
+    !OptimizerPipeline::decorrelate(&mut plan),
+    "EXISTS projection with throwing text->int4 cast must not decorrelate"
+  );
+  assert!(matches!(
+    plan.node(plan.root()),
+    Some(PlanNode::Filter { .. })
+  ));
+  assert!(
+    plan.slot_li
+      .iter()
+      .any(|slot| matches!(slot, Slot::Subquery(_)))
+  );
+
+  // A lossless widening cast in the projection still decorrelates.
+  let mut widen = PlanIr::new();
+  let outer = push_scan(&mut widen, 1, &[1, 2], None)?;
+  let inner_key = widen.push_expr(ExprNode::Column(1), ty(SqlType::Int8, true))?;
+  let outer_ref = push_outer_ref(&mut widen, 1, 0, SqlType::Int8)?;
+  let corr = push_eq(&mut widen, inner_key, outer_ref)?;
+  let inner = push_scan(&mut widen, 2, &[1, 2], Some(corr))?;
+  let narrow = widen.push_expr(ExprNode::Column(0), ty(SqlType::Int4, true))?;
+  let cast = widen.push_expr(
+    ExprNode::Cast {
+      arg: narrow,
+      to: SqlType::Int8,
+      type_mod: -1,
+    },
+    ty(SqlType::Int8, true),
+  )?;
+  let item = widen.push_project_item(ProjectItem {
+    expr: cast,
+    name_id: 0,
+  })?;
+  let proj = widen.push_node(PlanNode::Project {
+    input: inner,
+    item_li: item..item + 1,
+  })?;
+  let exists = push_exists_slot(&mut widen, proj)?;
+  let root = widen.push_node(PlanNode::Filter {
+    input: outer,
+    pred: exists,
+  })?;
+  let mut widen = widen.with_root(root);
+  assert!(OptimizerPipeline::decorrelate(&mut widen));
+  let PlanNode::Join(join) = widen.node(widen.root()).ok_or("missing root")? else {
+    return Err("expected SemiJoin for lossless widening projection".into());
+  };
+  assert_eq!(join.kind, JoinKind::Semi);
+  Ok(())
+}

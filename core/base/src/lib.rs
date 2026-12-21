@@ -82,8 +82,9 @@ pub use hash::{
   SPLITMIX_GAMMA, SPLITMIX_MIX1, SPLITMIX_MIX2, biject64, splitmix64, unbiject64, xxh3_64,
 };
 pub use id::{
-  ColId, DatabaseId, HandleKind, IndexId, Oid, OrgId, OrgScope, PhysExtent, PrivFlag, RoleId,
-  RoleScope, SchemaId, StorageEpoch, TableId, UserId, UserOrgId,
+  ColId, DatabaseId, HandleKind, IndexId, Oid, OrgId, OrgScope, PHYS_EXTENT_BAND_END,
+  PHYS_EXTENT_SIZE_LI, PhysExtent, PrivFlag, RoleId, RoleScope, SchemaId, StorageEpoch, TableId,
+  UserId, UserOrgId, is_valid_phys_extent_range, phys_extent_step_for,
 };
 pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{

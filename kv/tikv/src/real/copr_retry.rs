@@ -233,9 +233,10 @@ impl TiKvClient {
         ctx.record_time_stat = true;
       }
       request.context = Some(ctx);
+      let single_region = call.range_li.len() <= 1;
       let resp = match self
         .transport
-        .copr_call(target_store_id, request, spec.budget, attempt_at)
+        .copr_call(target_store_id, request, spec.budget, attempt_at, single_region)
         .await
       {
         Ok(resp) => resp,

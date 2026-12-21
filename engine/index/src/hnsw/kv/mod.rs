@@ -7,13 +7,23 @@
 //! reloads from TiKV at the same timestamp, so an evicted vector can never
 //! disappear from a result set.
 
-use std::{cell::Cell, rc::Rc, time::Instant};
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_base::{BoundedLru, TimeoutBudget, next_key, strinc};
-use anydb_catalog::{commit_mutation_li, commit_mutation_li_at};
+use anydb_catalog::commit_mutation_li_at;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+/// Callback receiving one committed HNSW graph byte delta and its commit timestamp.
+pub type HnswUsageSink = Rc<dyn Fn(i64, u64)>;
+
+/// One logical key/value row observed by an HNSW scan.
+type RowPair = (Vec<u8>, Vec<u8>);
 
 use crate::{
   error::{Error, Result},
@@ -29,6 +39,7 @@ use crate::{
 
 mod mapping;
 mod search;
+mod usage;
 mod write;
 
 pub use mapping::HandleSpace;
@@ -155,6 +166,14 @@ pub struct KvHnswIndex<B: KvClient> {
   pending: HashSet<u64>,
   /// Handle bindings staged for the next vector write.
   pending_bind: mapping::PendingBind,
+  /// Optional sink receiving committed graph byte deltas immediately.
+  usage_sink: Option<HnswUsageSink>,
+  /// Unreported signed byte delta of committed graph rows.
+  usage_delta: Cell<i64>,
+  /// Commit timestamp of the newest unreported graph write.
+  usage_ts: Cell<u64>,
+  /// Observed physical width of every key read by the current write attempt.
+  observed_byte: RefCell<HashMap<Vec<u8>, u64>>,
 }
 
 /// One read snapshot plus the in-batch adjacency overlay of a merge.
@@ -192,6 +211,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   pub fn new(backend: B, spec: KvHnsw, metric: VectorMetric, cache_cap: usize) -> Result<Self> {
     spec.validate()?;
     let prefix = spec.base_prefix()?;
+    let usage_sink = usage::ambient_sink(&prefix);
     Ok(Self {
       backend,
       spec,
@@ -206,6 +226,10 @@ impl<B: KvClient> KvHnswIndex<B> {
       epoch: Cell::new(0),
       pending: HashSet::new(),
       pending_bind: mapping::PendingBind::default(),
+      usage_sink,
+      usage_delta: Cell::new(0),
+      usage_ts: Cell::new(0),
+      observed_byte: RefCell::new(HashMap::new()),
     })
   }
 
@@ -220,6 +244,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     if prefix.is_empty() {
       return Err(Error::InvalidSpec("logical prefix must be non-empty"));
     }
+    self.usage_sink = usage::ambient_sink(&prefix);
     self.prefix = prefix;
     Ok(self)
   }
@@ -395,7 +420,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
-    let Some(raw) = self.get_row_at(&self.reverse_key(handle), ts, budget).await? else {
+    let Some(raw) = self
+      .get_row_at(&self.reverse_key(handle), ts, budget)
+      .await?
+    else {
       return Ok(None);
     };
     let node = raw
@@ -430,10 +458,11 @@ impl<B: KvClient> KvHnswIndex<B> {
   async fn load_meta(&self, ctx: ReadCtx<'_>) -> Result<(Option<HnswConfig>, HnswState)> {
     let config_key = self.meta_key();
     let state_key = self.state_key();
+    let key_li = vec![config_key, state_key];
     let value_li = self
       .backend
       .get(GetReq {
-        key_li: vec![config_key, state_key],
+        key_li: key_li.clone(),
         ts: ctx.ts,
         mode: ReadMode::Leader,
         budget: ctx.budget,
@@ -441,6 +470,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&key_li, &value_li);
     let mut value_li = value_li.into_iter();
     let config = match value_li.next().flatten() {
       Some(raw) => Some(HnswConfig::decode(&raw)?),
@@ -497,6 +527,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     if key_li.is_empty() {
       return Ok(out);
     }
+    let observe_key_li = key_li.clone();
     let value_li = self
       .backend
       .get(GetReq {
@@ -508,6 +539,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&observe_key_li, &value_li);
     for (level, raw) in key_level_li.into_iter().zip(value_li) {
       let Some(raw) = raw else {
         continue;
@@ -588,6 +620,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     if key_li.is_empty() {
       return Ok(out);
     }
+    let observe_key_li = key_li.clone();
     let value_li = self
       .backend
       .get(GetReq {
@@ -599,6 +632,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&observe_key_li, &value_li);
     for ((id, kind), raw) in key_meta_li.into_iter().zip(value_li) {
       let Some(slot) = out.get_mut(&id) else {
         continue;
@@ -656,6 +690,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       let pair_li = self
         .scan_page(cursor.clone(), end.clone(), page, ctx)
         .await?;
+      self.observe_pairs(&pair_li);
       let exhausted = pair_li.len() < page as usize;
       let last = pair_li.last().map(|(key, _)| key.clone());
       out.extend(pair_li);
@@ -709,7 +744,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     primary: &[u8],
     ctx: ReadCtx<'_>,
   ) -> Result<()> {
-    commit_mutation_li_at(
+    let usage_delta = self
+      .commit_usage_delta(&mutation_li, ctx.ts, ctx.budget)
+      .await?;
+    let commit_ts = commit_mutation_li_at(
       &self.backend,
       ctx.ts,
       mutation_li,
@@ -718,6 +756,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       REQUEST_SOURCE,
     )
     .await?;
+    self.record_committed_usage(usage_delta, commit_ts);
     Ok(())
   }
 
@@ -728,8 +767,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     primary: &[u8],
     budget: TimeoutBudget,
   ) -> Result<()> {
-    commit_mutation_li(&self.backend, mutation_li, primary, budget, REQUEST_SOURCE).await?;
-    Ok(())
+    let start_ts = self.backend.tso().await?;
+    self
+      .commit_at(mutation_li, primary, ReadCtx::read(start_ts, budget))
+      .await
   }
 
   /// Immutable configuration with the given vector dimension.

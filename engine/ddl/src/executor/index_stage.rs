@@ -68,6 +68,7 @@ pub(super) struct IndexBuildStage<S: StageState> {
   meta: TableMeta,
   index_id: IndexId,
   backfilled_n: usize,
+  backfilled_byte: u64,
   _stage: PhantomData<S>,
 }
 
@@ -78,6 +79,7 @@ impl<S: StageState> IndexBuildStage<S> {
       meta,
       index_id,
       backfilled_n: 0,
+      backfilled_byte: 0,
       _stage: PhantomData,
     }
   }
@@ -96,6 +98,7 @@ impl<S: StageState> IndexBuildStage<S> {
       meta: self.meta,
       index_id: self.index_id,
       backfilled_n: self.backfilled_n,
+      backfilled_byte: self.backfilled_byte,
       _stage: PhantomData,
     }
   }
@@ -106,6 +109,7 @@ impl<S: StageState> IndexBuildStage<S> {
       meta: self.meta,
       commit_ts,
       backfilled_n: self.backfilled_n,
+      backfilled_byte: self.backfilled_byte,
       job_id: 0,
       shard: 0,
     }
@@ -263,7 +267,7 @@ impl<B: KvClient> DdlExecutor<B> {
       abort: run.abort,
       pd: run.pd,
     };
-    let backfilled_n = match &reorg_index.kind {
+    let (backfilled_n, backfilled_byte) = match &reorg_index.kind {
       IndexKind::BTree => {
         let projection = backfill_projection(&stage.meta, &reorg_index, &store)?;
         let spec = store.prepare_backfill(&reorg_index)?;
@@ -282,17 +286,20 @@ impl<B: KvClient> DdlExecutor<B> {
           .await?
       }
       IndexKind::Hnsw { .. } => {
-        self
+        let backfilled_n = self
           .backfill_hnsw(family, run.hnsw_target, &mut *run.job, run.lease, backfill)
-          .await?
+          .await?;
+        (backfilled_n, 0)
       }
       IndexKind::Gin { .. } => {
-        self
+        let backfilled_n = self
           .backfill_gin(family, &mut *run.job, run.lease, backfill, &mut *run.gin)
-          .await?
+          .await?;
+        (backfilled_n, 0)
       }
     };
     stage.backfilled_n = backfilled_n;
+    stage.backfilled_byte = backfilled_byte;
     Ok(stage.transition())
   }
 
@@ -343,6 +350,7 @@ pub(super) fn public_report(meta: TableMeta) -> CreateIndexReport {
     meta,
     commit_ts: 0,
     backfilled_n: 0,
+    backfilled_byte: 0,
     job_id: 0,
     shard: 0,
   }

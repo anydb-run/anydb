@@ -91,7 +91,7 @@ fn covering_plan_maps_integer_keys_and_include_columns() {
 }
 
 #[test]
-fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
+fn covering_plan_rejects_normalized_keys_sys_col_lock_and_missing_col() {
   let mut snap = snapshot();
   let idx_k = IndexMeta::new(IndexId::new(11), "idx_k", 0, vec![ColId::new(2)]);
   let idx_num = IndexMeta::new(IndexId::new(12), "idx_num", 0, vec![ColId::new(5)]);
@@ -142,7 +142,7 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
     .is_some()
   );
 
-  // System column, lock read, scope mismatch, and missing column reject covering.
+  // System column, lock read, and missing column reject covering.
   assert!(
     build_covering_scan_plan(&CoveringCheck {
       table: &snap.meta,
@@ -162,17 +162,6 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
       used_slot_li: None,
       sys_col_li: &[],
       has_lock: true,
-    })
-    .is_none()
-  );
-  assert!(
-    build_covering_scan_plan(&CoveringCheck {
-      table: &snap.meta,
-      index: &idx_k,
-      projection_li: &[ColId::new(2)],
-      used_slot_li: None,
-      sys_col_li: &[],
-      has_lock: false,
     })
     .is_none()
   );

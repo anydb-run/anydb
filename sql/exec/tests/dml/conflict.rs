@@ -75,11 +75,17 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
       copr,
       plan,
     )));
+    let event_li = Rc::new(RefCell::new(Vec::new()));
+    let sink_event_li = Rc::clone(&event_li);
+    set_meta_usage_sink(Some(Rc::new(move |org_id, db_id, delta| {
+      sink_event_li.borrow_mut().push((org_id, db_id, delta));
+    })));
     let chunk = pull(
       &mut exec,
       &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()),
     )
     .await?;
+    set_meta_usage_sink(None);
     assert!(chunk.is_none());
 
     let PhysExec::Analyze(analyze) = &exec else {
@@ -101,12 +107,35 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     assert_eq!(resp.column_li[0].ndv, 2);
     assert!(resp.column_li[0].sketch.is_some());
 
-    let key = stats_key(OrgId::new(1), DatabaseId::new(2), 1024, 2);
+    let org_id = OrgId::new(1);
+    let db_id = DatabaseId::new(2);
+    let key = stats_key(org_id, db_id, 1024, 2);
+    let table_key = stats_key(org_id, db_id, 1024, TABLE_STAT_COL);
+    let mut expected_byte = 0_i64;
     let raw = {
       let mut txn = txn.lock().await;
+      for stat_key in [&table_key, &key] {
+        let raw = txn.get(stat_key).await?.ok_or("missing SYS_STATS row")?;
+        expected_byte =
+          expected_byte.saturating_add(i64::try_from(stat_key.len().saturating_add(raw.len()))?);
+      }
       txn.get(&key).await?
     }
     .ok_or("missing SYS_STATS row")?;
+    {
+      let events = event_li.borrow();
+      assert!(!events.is_empty());
+      assert!(
+        events
+          .iter()
+          .all(|event| event.0 == org_id && event.1 == db_id)
+      );
+      let total = events
+        .iter()
+        .map(|event| event.2.meta_byte_delta)
+        .fold(0_i64, i64::saturating_add);
+      assert_eq!(total, expected_byte);
+    }
     let decoded = decode_analyze_resp(&raw)?;
     assert_eq!(decoded.table_id, 1024);
     assert_eq!(decoded.column_li[0].column_id, 2);

@@ -191,6 +191,8 @@ const MIN_SHRINK_PCT: u32 = 50;
 const MAX_SHRINK_PCT: u32 = 90;
 /// Score used when only the measured RTT crosses its ceiling.
 const RTT_SLOW_SCORE: u32 = 2;
+/// Default transport layer load ceiling; loads above it throttle the window.
+const DEFAULT_TRANSPORT_LOAD_CEILING: u64 = 75;
 
 /// Adapts the in-flight window and paging size to store health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +215,8 @@ pub struct WindowCfg {
   pub paging_step: u32,
   /// RTT above which a sample counts as throttled; zero disables the check.
   pub rtt_ceiling_us: u64,
+  /// Transport layer load above which a sample counts as throttled.
+  pub transport_load_ceiling: u64,
 }
 
 impl WindowCfg {
@@ -229,6 +233,7 @@ impl WindowCfg {
       increase_step: 1,
       paging_step: 16,
       rtt_ceiling_us: 0,
+      transport_load_ceiling: DEFAULT_TRANSPORT_LOAD_CEILING,
     }
   }
 }
@@ -273,6 +278,7 @@ impl AdaptiveWindow {
       increase_step: cfg.increase_step.max(1),
       paging_step: cfg.paging_step.max(1),
       rtt_ceiling_us: cfg.rtt_ceiling_us,
+      transport_load_ceiling: cfg.transport_load_ceiling.max(1),
     };
     Self {
       sem: Semaphore::new(init_cwnd as usize),
@@ -304,15 +310,64 @@ impl AdaptiveWindow {
   /// doubles the window during slow start or grows it additively once
   /// `ssthresh` is reached.
   pub fn record_feedback(&self, feedback_seq_no: Option<u64>, slow_score: u32, rtt_us: u64) {
-    if let Some(seq) = feedback_seq_no {
-      if seq <= self.last_feedback_seq.get() {
-        return;
+    self.record_sample(feedback_seq_no, Some(slow_score), rtt_us, None);
+  }
+
+  /// Applies one store health sample together with its transport layer load.
+  ///
+  /// The health score keeps its sequence deduplication while the per-frame
+  /// transport load is always folded into the effective throttling score.
+  pub fn record_feedback_with_load(
+    &self,
+    feedback_seq_no: Option<u64>,
+    slow_score: u32,
+    rtt_us: u64,
+    transport_layer_load: u64,
+  ) {
+    self.record_sample(
+      feedback_seq_no,
+      Some(slow_score),
+      rtt_us,
+      Some(transport_layer_load),
+    );
+  }
+
+  /// Applies a transport layer load sample without a health feedback snapshot.
+  pub fn record_transport_load(&self, transport_layer_load: u64) {
+    self.record_sample(None, None, 0, Some(transport_layer_load));
+  }
+
+  fn record_sample(
+    &self,
+    feedback_seq_no: Option<u64>,
+    slow_score: Option<u32>,
+    rtt_us: u64,
+    transport_layer_load: Option<u64>,
+  ) {
+    let health_score = match feedback_seq_no {
+      Some(seq) => {
+        if seq <= self.last_feedback_seq.get() {
+          None
+        } else {
+          self.last_feedback_seq.set(seq);
+          slow_score
+        }
       }
-      self.last_feedback_seq.set(seq);
-    }
+      None => slow_score,
+    };
+    let load_score = transport_layer_load
+      .map(|load| transport_load_score(load, self.cfg.transport_load_ceiling));
+    let Some(score) = (match (health_score, load_score) {
+      (Some(health), Some(load)) => Some(health.max(load)),
+      (Some(health), None) => Some(health),
+      (None, Some(load)) => Some(load),
+      (None, None) => None,
+    }) else {
+      return;
+    };
     let over_rtt = self.cfg.rtt_ceiling_us != 0 && rtt_us > self.cfg.rtt_ceiling_us;
-    if slow_score > HEALTHY_SLOW_SCORE || over_rtt {
-      self.on_throttled(slow_score.max(RTT_SLOW_SCORE));
+    if score > HEALTHY_SLOW_SCORE || over_rtt {
+      self.on_throttled(score.max(RTT_SLOW_SCORE));
     } else {
       self.on_healthy();
     }
@@ -369,4 +424,17 @@ impl AdaptiveWindow {
       .await?
       .map_err(|_| FlowError::Closed)
   }
+}
+
+/// Maps a transport layer load sample into the bounded slowdown score range.
+#[inline]
+fn transport_load_score(load: u64, ceiling: u64) -> u32 {
+  if load <= ceiling {
+    return HEALTHY_SLOW_SCORE;
+  }
+  let over = (load - ceiling).min(ceiling);
+  let span = u128::from(MAX_SLOW_SCORE - THROTTLE_SLOW_SCORE);
+  // `over <= ceiling` bounds the addition to `span`, so it fits in `u32`.
+  let add = (u128::from(over) * span / u128::from(ceiling)) as u32;
+  THROTTLE_SLOW_SCORE + add
 }

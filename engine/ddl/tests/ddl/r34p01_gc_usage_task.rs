@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, strinc};
-use anydb_catalog::gc_task_key;
-use anydb_ddl::{GcQueue, GcTask, table_range};
+use anydb_catalog::{gc_task_key, gc_task_prefix};
+use anydb_ddl::{GcQueue, GcTask, GcTaskCtx, table_range};
 use anydb_kv::{GcCoordinator, GetReq, KvClient, ReadMode, ScanReq};
 use anydb_kv_mock::MockCluster;
 use anydb_tuple::push_record_prefix;
@@ -16,10 +16,16 @@ use super::common::{TestResult, abort_token, advance_gc, backend, drained};
 #[test]
 fn usage_task_roundtrips_subranges_and_sign() -> TestResult {
   let phys = 1024;
-  let mut task = GcTask::usage(7, 3, 11, phys, 19, 2_001, false, vec![(
-    table_range(phys).0,
-    table_range(phys).1,
-  )]);
+  let mut task = GcTask::usage(GcTaskCtx {
+    task_id: 7,
+    org_id: 3,
+    drop_start_ts: 11,
+    phys_table_id: phys,
+    db_id: 19,
+    at_hour: 2_001,
+    adding: false,
+    range_li: vec![(table_range(phys).0, table_range(phys).1)],
+  });
   task.drop_ts = 10;
   let decoded = GcTask::decode(&task.encode()?)?;
   assert_eq!(decoded, task);
@@ -54,16 +60,16 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     let write_ts = cluster.tso_one();
     cluster.commit_write(write_li, write_ts, write_ts, 0);
     let scan_ts = cluster.tso_one();
-    let mut task = GcTask::usage(
-      9,
-      5,
-      11,
-      1024,
-      7,
-      scan_ts / 3_600_000,
-      false,
-      vec![(begin, end)],
-    );
+    let mut task = GcTask::usage(GcTaskCtx {
+      task_id: 9,
+      org_id: 5,
+      drop_start_ts: 11,
+      phys_table_id: 1024,
+      db_id: 7,
+      at_hour: scan_ts / 3_600_000,
+      adding: false,
+      range_li: vec![(begin, end)],
+    });
     task.drop_start_ts = scan_ts.saturating_add(1);
     task.drop_ts = 1_000;
     GcQueue::new().persist(&kv, &task, budget).await?;
@@ -123,13 +129,41 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
       .await?;
     assert_eq!(pair_li.len(), 2);
     let mut total_delta = 0_i64;
-    for (_, value) in pair_li {
+    let mut page_seq_li = Vec::with_capacity(pair_li.len());
+    for (key, value) in pair_li {
       assert_eq!(value.len(), 40);
       let delta = i64::from_le_bytes(value[32..].try_into().map_err(|_| "short delta")?);
       assert!(delta < 0);
       total_delta = total_delta.saturating_add(delta);
+      let seq = u64::from_be_bytes(
+        key[key.len() - 8..]
+          .try_into()
+          .map_err(|_| "short page sequence")?,
+      );
+      page_seq_li.push(seq);
     }
     assert_eq!(total_delta, -i64::try_from(expected_byte).unwrap_or(i64::MAX));
+    assert_eq!(page_seq_li, vec![1, 2], "page identity must be monotonic");
+    let task_prefix = gc_task_prefix();
+    let task_end = strinc(&task_prefix).ok_or("GC task prefix has no successor")?;
+    let task_pair_li = kv
+      .scan(ScanReq {
+        begin: task_prefix,
+        end: task_end,
+        limit: 16,
+        ts: cluster.tso_one(),
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: LocalHipStr::from("test"),
+        budget,
+        now: Instant::now(),
+      })
+      .await?;
+    assert!(
+      task_pair_li.is_empty(),
+      "retired usage task must clear its page sequence progress row"
+    );
     Ok(())
   })
 }

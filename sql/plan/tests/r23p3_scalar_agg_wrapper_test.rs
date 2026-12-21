@@ -153,6 +153,75 @@ fn build_project_scalar_agg_plan(
   Ok(plan.with_root(root))
 }
 
+fn build_scalar_agg_plan_with(
+  agg_ty: ExprTy,
+  build_item: impl FnOnce(&mut PlanIr, ExprId) -> TestResult<AggItem>,
+  build_wrapper: impl FnOnce(&mut PlanIr, ExprId) -> TestResult<ExprId>,
+) -> TestResult<PlanIr> {
+  let mut plan = PlanIr::new();
+  let outer = push_scan(&mut plan, 1, &[1, 2], None)?;
+  let inner_key = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let inner_val = plan.push_expr(ExprNode::Column(1), ty(SqlType::Float8, true))?;
+  let outer_key_ref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
+  let corr_eq = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: inner_key,
+      right: outer_key_ref,
+    },
+    ty(SqlType::Bool, true),
+  )?;
+  let inner = push_scan(&mut plan, 2, &[1, 2], Some(corr_eq))?;
+  let item = build_item(&mut plan, inner_val)?;
+  let agg_idx = plan.push_agg_item(item)?;
+  let agg_ref = plan.push_agg_ref(agg_idx)?;
+  let agg_node = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: inner,
+    group_li: 0..0,
+    agg_li: agg_ref..agg_ref + 1,
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  let agg_expr = push_agg_slot(&mut plan, agg_idx, agg_ty)?;
+  let wrapped_expr = build_wrapper(&mut plan, agg_expr)?;
+  let p_item = plan.push_project_item(ProjectItem {
+    expr: wrapped_expr,
+    name_id: 0,
+  })?;
+  let sub_proj = plan.push_node(PlanNode::Project {
+    input: agg_node,
+    item_li: p_item..p_item + 1,
+  })?;
+  let wrapped_sql_ty = plan.expr_ty(wrapped_expr).sql_type;
+  let scalar = push_scalar_slot(&mut plan, sub_proj, wrapped_sql_ty)?;
+  let outer_c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let i0 = plan.push_project_item(ProjectItem {
+    expr: outer_c0,
+    name_id: 0,
+  })?;
+  let i1 = plan.push_project_item(ProjectItem {
+    expr: scalar,
+    name_id: 0,
+  })?;
+  let root = plan.push_node(PlanNode::Project {
+    input: outer,
+    item_li: i0..i1 + 1,
+  })?;
+  Ok(plan.with_root(root))
+}
+
+fn agg_item_with(func: AggFunc, arg: Option<ExprId>) -> AggItem {
+  AggItem {
+    func,
+    arg,
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+    within_group_dir: None,
+  }
+}
+
 fn find_left_join(plan: &PlanIr, start: PlanId) -> Option<&JoinNode> {
   let mut stack = vec![start];
   while let Some(id) = stack.pop() {
@@ -666,5 +735,236 @@ fn scalar_agg_project_column_zero_decorrelates() -> TestResult {
     .ok_or("Column(0) scalar aggregate must lower to a Left Join")?;
   assert_eq!(join.kind, JoinKind::Left);
   assert!(matches!(plan.node(join.right), Some(PlanNode::Aggregate(_))));
+  Ok(())
+}
+
+#[test]
+fn impure_or_throwing_scalar_agg_items_and_wrappers_are_rejected() -> TestResult {
+  let assert_rejected = |plan: &mut PlanIr, label: &str| {
+    assert!(
+      !OptimizerPipeline::decorrelate(plan),
+      "expected {label} to block scalar aggregate decorrelation"
+    );
+    assert!(
+      plan.slot_li.iter().any(|slot| matches!(slot, Slot::Subquery(_))),
+      "{label}: subquery slot must remain"
+    );
+  };
+
+  // Throwing division/modulo in the aggregate argument.
+  for op in [BinaryOp::Div, BinaryOp::Mod] {
+    let mut plan = build_scalar_agg_plan_with(
+      ty(SqlType::Float8, true),
+      move |p, inner_val| {
+        let one = p.push_expr(ExprNode::Float8(1.0), ty(SqlType::Float8, false))?;
+        let arg = p.push_expr(
+          ExprNode::Binary {
+            op,
+            left: one,
+            right: inner_val,
+          },
+          ty(SqlType::Float8, true),
+        )?;
+        Ok(agg_item_with(AggFunc::Sum, Some(arg)))
+      },
+      |_, agg| Ok(agg),
+    )?;
+    assert_rejected(&mut plan, "division/modulo aggregate argument");
+  }
+
+  // Volatile function in the aggregate argument: SUM(random()).
+  let mut volatile_arg = build_scalar_agg_plan_with(
+    ty(SqlType::Float8, true),
+    |p, _inner_val| {
+      let call = push_func(p, FuncId::Random, &[], ty(SqlType::Float8, true))?;
+      Ok(agg_item_with(AggFunc::Sum, Some(call)))
+    },
+    |_, agg| Ok(agg),
+  )?;
+  assert_rejected(&mut volatile_arg, "volatile aggregate argument");
+
+  // Side-effecting nextval() aggregate argument.
+  let mut nextval_arg = build_scalar_agg_plan_with(
+    ty(SqlType::Int8, true),
+    |p, _inner_val| {
+      let seq = p.push_expr(ExprNode::Text("seq_x"), ty(SqlType::Text, false))?;
+      let call = push_func(p, FuncId::ExtFunc, &[seq], ty(SqlType::Int8, true))?;
+      Ok(agg_item_with(AggFunc::Sum, Some(call)))
+    },
+    |_, agg| Ok(agg),
+  )?;
+  assert_rejected(&mut nextval_arg, "nextval aggregate argument");
+
+  // User-defined function argument.
+  let mut udf_arg = build_scalar_agg_plan_with(
+    ty(SqlType::Float8, true),
+    |p, _inner_val| {
+      let rid = RoutineId::new(1).ok_or("invalid routine id")?;
+      let udf = p.push_expr(ExprNode::SqlUdf(rid), ty(SqlType::Float8, true))?;
+      Ok(agg_item_with(AggFunc::Sum, Some(udf)))
+    },
+    |_, agg| Ok(agg),
+  )?;
+  assert_rejected(&mut udf_arg, "UDF aggregate argument");
+
+  // Throwing FILTER predicate.
+  let mut throwing_filter = build_scalar_agg_plan_with(
+    ty(SqlType::Float8, true),
+    |p, inner_val| {
+      let one = p.push_expr(ExprNode::Float8(1.0), ty(SqlType::Float8, false))?;
+      let filter = p.push_expr(
+        ExprNode::Binary {
+          op: BinaryOp::Div,
+          left: one,
+          right: inner_val,
+        },
+        ty(SqlType::Bool, true),
+      )?;
+      let mut item = agg_item_with(AggFunc::Sum, Some(inner_val));
+      item.filter = Some(filter);
+      Ok(item)
+    },
+    |_, agg| Ok(agg),
+  )?;
+  assert_rejected(&mut throwing_filter, "throwing aggregate filter");
+
+  // Throwing delimiter expression.
+  let mut throwing_delim = build_scalar_agg_plan_with(
+    ty(SqlType::Float8, true),
+    |p, inner_val| {
+      let one = p.push_expr(ExprNode::Float8(1.0), ty(SqlType::Float8, false))?;
+      let delim = p.push_expr(
+        ExprNode::Binary {
+          op: BinaryOp::Div,
+          left: one,
+          right: inner_val,
+        },
+        ty(SqlType::Float8, true),
+      )?;
+      let mut item = agg_item_with(AggFunc::Sum, Some(inner_val));
+      item.delim = Some(delim);
+      Ok(item)
+    },
+    |_, agg| Ok(agg),
+  )?;
+  assert_rejected(&mut throwing_delim, "throwing aggregate delimiter");
+
+  // Division in the scalar wrapper around the aggregate.
+  let mut wrapper_div = build_project_scalar_agg_plan(
+    AggFunc::Avg,
+    Some(SqlType::Float8),
+    ty(SqlType::Float8, true),
+    |p, agg| {
+      let two = p.push_expr(ExprNode::Float8(2.0), ty(SqlType::Float8, false))?;
+      Ok(p.push_expr(
+        ExprNode::Binary {
+          op: BinaryOp::Div,
+          left: agg,
+          right: two,
+        },
+        ty(SqlType::Float8, true),
+      )?)
+    },
+  )?;
+  assert_rejected(&mut wrapper_div, "division scalar wrapper");
+
+  // Narrowing cast in the scalar wrapper.
+  let mut wrapper_narrow = build_project_scalar_agg_plan(
+    AggFunc::Avg,
+    Some(SqlType::Float8),
+    ty(SqlType::Float8, true),
+    |p, agg| {
+      Ok(p.push_expr(
+        ExprNode::Cast {
+          arg: agg,
+          to: SqlType::Int4,
+          type_mod: -1,
+        },
+        ty(SqlType::Int4, true),
+      )?)
+    },
+  )?;
+  assert_rejected(&mut wrapper_narrow, "narrowing scalar wrapper cast");
+
+  // Throwing expression inside an inner projection below the aggregate.
+  let mut plan = PlanIr::new();
+  let outer = push_scan(&mut plan, 1, &[1, 2], None)?;
+  let inner_scan = push_scan(&mut plan, 2, &[1, 2], None)?;
+  let key = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let val = plan.push_expr(ExprNode::Column(1), ty(SqlType::Float8, true))?;
+  let one = plan.push_expr(ExprNode::Float8(1.0), ty(SqlType::Float8, false))?;
+  let div = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Div,
+      left: one,
+      right: val,
+    },
+    ty(SqlType::Float8, true),
+  )?;
+  let it0 = plan.push_project_item(ProjectItem {
+    expr: key,
+    name_id: 0,
+  })?;
+  let it1 = plan.push_project_item(ProjectItem {
+    expr: div,
+    name_id: 1,
+  })?;
+  let inner_proj = plan.push_node(PlanNode::Project {
+    input: inner_scan,
+    item_li: it0..it1 + 1,
+  })?;
+  let proj_key = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let outer_ref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
+  let corr = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: proj_key,
+      right: outer_ref,
+    },
+    ty(SqlType::Bool, true),
+  )?;
+  let inner_filter = plan.push_node(PlanNode::Filter {
+    input: inner_proj,
+    pred: corr,
+  })?;
+  let agg_arg = plan.push_expr(ExprNode::Column(1), ty(SqlType::Float8, true))?;
+  let agg_idx = push_agg_item(&mut plan, AggFunc::Sum, Some(agg_arg))?;
+  let agg_ref = plan.push_agg_ref(agg_idx)?;
+  let agg_node = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: inner_filter,
+    group_li: 0..0,
+    agg_li: agg_ref..agg_ref + 1,
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  let agg_expr = push_agg_slot(&mut plan, agg_idx, ty(SqlType::Float8, true))?;
+  let p_item = plan.push_project_item(ProjectItem {
+    expr: agg_expr,
+    name_id: 0,
+  })?;
+  let sub_proj = plan.push_node(PlanNode::Project {
+    input: agg_node,
+    item_li: p_item..p_item + 1,
+  })?;
+  let scalar = push_scalar_slot(&mut plan, sub_proj, SqlType::Float8)?;
+  let outer_c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let i0 = plan.push_project_item(ProjectItem {
+    expr: outer_c0,
+    name_id: 0,
+  })?;
+  let i1 = plan.push_project_item(ProjectItem {
+    expr: scalar,
+    name_id: 1,
+  })?;
+  let root = plan.push_node(PlanNode::Project {
+    input: outer,
+    item_li: i0..i1 + 1,
+  })?;
+  let mut inner_proj_plan = plan.with_root(root);
+  assert_rejected(
+    &mut inner_proj_plan,
+    "throwing inner projection below aggregate",
+  );
+
   Ok(())
 }

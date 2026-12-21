@@ -7,6 +7,32 @@ fn extract_i64_li(batch: &CoprBatch) -> Vec<i64> {
     .collect()
 }
 
+fn merge_resp(
+  first: &Cell<bool>,
+  current_li: &[Region],
+  dataset: &[(Vec<u8>, i64)],
+  desc: bool,
+  req: &coprocessor::Request,
+) -> coprocessor::Response {
+  if first.replace(false) {
+    return coprocessor::Response {
+      region_error: Some(Box::new(errorpb::Error {
+        epoch_not_match: Some(Box::new(errorpb::EpochNotMatch {
+          current_region_li: current_li.to_vec(),
+        })),
+        ..errorpb::Error::default()
+      })),
+      ..coprocessor::Response::default()
+    };
+  }
+  let range = &req.range_li[0];
+  let val_li = select_rows(dataset, &range.start, &range.end, desc);
+  coprocessor::Response {
+    data: encode_int_rows(&val_li),
+    ..coprocessor::Response::default()
+  }
+}
+
 fn copr_req(
   range: coprocessor::KeyRange,
   desc: bool,
@@ -80,6 +106,7 @@ fn spawn_merge_handlers(
   let first = Rc::new(Cell::new(true));
   let srv_first = Rc::clone(&first);
   let srv_dataset = dataset.clone();
+  let batch_current = current_li.clone();
   let on_unary: UnaryHandler = Rc::new(move |stream_id, raw| {
     let srv_first = Rc::clone(&srv_first);
     let srv_dataset = srv_dataset.clone();
@@ -88,32 +115,25 @@ fn spawn_merge_handlers(
       let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
         return Vec::new();
       };
-      let resp = if srv_first.replace(false) {
-        coprocessor::Response {
-          region_error: Some(Box::new(errorpb::Error {
-            epoch_not_match: Some(Box::new(errorpb::EpochNotMatch {
-              current_region_li: current_li,
-            })),
-            ..errorpb::Error::default()
-          })),
-          ..coprocessor::Response::default()
-        }
-      } else {
-        let range = &req.range_li[0];
-        let val_li = select_rows(&srv_dataset, &range.start, &range.end, desc);
-        coprocessor::Response {
-          data: encode_int_rows(&val_li),
-          ..coprocessor::Response::default()
-        }
-      };
+      let resp = merge_resp(&srv_first, &current_li, &srv_dataset, desc, &req);
       unary_frame_bytes(stream_id, &resp)
     })
   });
-  let on_batch: BatchHandler = Rc::new(|stream_id, req_id, _req| {
-    let resp = BatchResp {
-      cmd: Some(batch_resp::Cmd::Empty(Default::default())),
-    };
-    Box::pin(async move { batch_reply_bytes(stream_id, req_id, resp) })
+  let batch_first = Rc::clone(&first);
+  let batch_dataset = dataset.clone();
+  let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, batch| {
+    let first = Rc::clone(&batch_first);
+    let dataset = batch_dataset.clone();
+    let current_li = batch_current.clone();
+    Box::pin(async move {
+      let cmd = match batch.cmd {
+        Some(batch_req::Cmd::Coprocessor(req)) => {
+          batch_resp::Cmd::Coprocessor(merge_resp(&first, &current_li, &dataset, desc, &req))
+        }
+        _ => batch_resp::Cmd::Empty(Default::default()),
+      };
+      batch_reply_bytes(stream_id, req_id, BatchResp { cmd: Some(cmd) })
+    })
   });
   (on_unary, on_batch)
 }
@@ -374,6 +394,26 @@ fn seed_lock_regions(client: &TiKvClient, codec: &KeyspaceCodec, keys: &[Vec<u8>
   }
 }
 
+fn locked_copr_resp(
+  locked: &RefCell<HashSet<u64>>,
+  lock_key: &HashMap<u64, Vec<u8>>,
+  req: &coprocessor::Request,
+) -> coprocessor::Response {
+  let region_id = req.context.as_ref().map_or(0, |ctx| ctx.region_id);
+  if locked.borrow_mut().insert(region_id) {
+    let key = lock_key.get(&region_id).cloned().unwrap_or_default();
+    coprocessor::Response {
+      locked: Some(Box::new(lock_info(key))),
+      ..coprocessor::Response::default()
+    }
+  } else {
+    coprocessor::Response {
+      data: encode_int_rows(&[i64::try_from(region_id).unwrap_or(0)]),
+      ..coprocessor::Response::default()
+    }
+  }
+}
+
 #[test]
 fn scan_and_copr_reset_round_across_twenty_regions() -> TestResult {
   let rt = Runtime::new()?;
@@ -417,10 +457,20 @@ fn scan_and_copr_reset_round_across_twenty_regions() -> TestResult {
     for desc in [false, true] {
       let locked = Rc::new(RefCell::new(HashSet::new()));
       let srv_locked = Rc::clone(&locked);
+      let srv_lock_key: HashMap<u64, Vec<u8>> = dataset
+        .iter()
+        .enumerate()
+        .map(|(idx, (key, _))| (u64::try_from(idx + 1).unwrap_or(1), key.clone()))
+        .collect();
+      let batch_lock_key = srv_lock_key.clone();
       let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, req| {
         let srv_locked = Rc::clone(&srv_locked);
+        let srv_lock_key = batch_lock_key.clone();
         Box::pin(async move {
           let cmd = match req.cmd.as_ref() {
+            Some(batch_req::Cmd::Coprocessor(copr)) => {
+              batch_resp::Cmd::Coprocessor(locked_copr_resp(&srv_locked, &srv_lock_key, copr))
+            }
             Some(batch_req::Cmd::CheckTxnStatus(_)) => {
               batch_resp::Cmd::CheckTxnStatus(CheckTxnStatusResponse {
                 action: Action::TtlExpireRollback as i32,
@@ -437,11 +487,6 @@ fn scan_and_copr_reset_round_across_twenty_regions() -> TestResult {
         })
       });
       let srv_locked = Rc::clone(&locked);
-      let srv_lock_key: HashMap<u64, Vec<u8>> = dataset
-        .iter()
-        .enumerate()
-        .map(|(idx, (key, _))| (u64::try_from(idx + 1).unwrap_or(1), key.clone()))
-        .collect();
       let on_unary: UnaryHandler = Rc::new(move |stream_id, raw| {
         let srv_locked = Rc::clone(&srv_locked);
         let srv_lock_key = srv_lock_key.clone();
@@ -449,19 +494,7 @@ fn scan_and_copr_reset_round_across_twenty_regions() -> TestResult {
           let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
             return Vec::new();
           };
-          let region_id = req.context.as_ref().map_or(0, |ctx| ctx.region_id);
-          let resp = if srv_locked.borrow_mut().insert(region_id) {
-            let key = srv_lock_key.get(&region_id).cloned().unwrap_or_default();
-            coprocessor::Response {
-              locked: Some(Box::new(lock_info(key))),
-              ..coprocessor::Response::default()
-            }
-          } else {
-            coprocessor::Response {
-              data: encode_int_rows(&[i64::try_from(region_id).unwrap_or(0)]),
-              ..coprocessor::Response::default()
-            }
-          };
+          let resp = locked_copr_resp(&srv_locked, &srv_lock_key, &req);
           unary_frame_bytes(stream_id, &resp)
         })
       });

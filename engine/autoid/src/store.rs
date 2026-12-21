@@ -8,7 +8,7 @@
 use core::future::Future;
 use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, cas_backoff_wait};
+use anydb_base::{TimeoutBudget, cas_backoff_wait, phys_extent_step_for};
 use anydb_catalog::{
   autoid_db_end, autoid_db_prefix, autoid_key, autoid_org_end, autoid_org_prefix, autoid_table_end,
   autoid_table_prefix, commit_mutation_li_at, is_cas_conflict,
@@ -76,6 +76,18 @@ pub trait AutoIdStore {
   fn fetch_add(
     &self,
     req: FetchReq,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<(i64, i64, u64)>> + '_;
+
+  /// Atomically reserves the next contiguous physical table extent using the
+  /// authoritative watermark read inside the same transaction.
+  ///
+  /// Returns `(start, end_inclusive, commit_ts)`.
+  fn fetch_phys_extent(
+    &self,
+    key: AutoIdKey,
+    first: i64,
+    type_max: i64,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<(i64, i64, u64)>> + '_;
 
@@ -293,6 +305,50 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       if end <= current {
         return Err(AutoIdErr::Overflow { max: req.type_max });
       }
+      let assertion = if seen.is_some() {
+        Assertion::Exist
+      } else {
+        Assertion::NotExist
+      };
+      let mutation = MutationEntry::put(&raw_key, &end.to_be_bytes()).with_assertion(assertion);
+      match self
+        .mutate(start_ts, vec![mutation], &raw_key, budget)
+        .await
+      {
+        Ok(commit_ts) => return Ok((current + 1, end, commit_ts)),
+        Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
+          backoff(attempt, budget).await?;
+        }
+        Err(err) if is_auto_conflict(&err) => {}
+        Err(err) => return Err(err),
+      }
+    }
+    Err(AutoIdErr::Conflict {
+      attempt: MAX_CAS_ROUND,
+    })
+  }
+
+  async fn fetch_phys_extent(
+    &self,
+    key: AutoIdKey,
+    first: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> Result<(i64, i64, u64)> {
+    let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
+    let floor = first.saturating_sub(1);
+    for attempt in 0..MAX_CAS_ROUND {
+      check_budget(&budget)?;
+      let start_ts = self.client.tso().await?;
+      let seen = self.read(&raw_key, start_ts, budget).await?;
+      let current = seen.unwrap_or(floor).max(floor);
+      let used = u64::try_from(current.saturating_sub(floor).max(0)).unwrap_or(u64::MAX);
+      let step = phys_extent_step_for(used);
+      if type_max.saturating_sub(current) < step {
+        // Never emit a partial extent: every persisted extent must keep a valid length.
+        return Err(AutoIdErr::Overflow { max: type_max });
+      }
+      let end = current.saturating_add(step);
       let assertion = if seen.is_some() {
         Assertion::Exist
       } else {

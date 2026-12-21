@@ -644,9 +644,10 @@ impl TiKvClient {
         connection_id: 0,
         connection_alias: String::new(),
       };
+      let single_region = entry_li.len() == 1;
       match self
         .transport
-        .copr_call(target_store_id, request, req.budget, at)
+        .copr_call(target_store_id, request, req.budget, at, single_region)
         .await
       {
         Ok(resp) => {

@@ -254,7 +254,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::put(&name_key, &user_id.get().to_be_bytes())
           .with_assertion(Assertion::NotExist),
       ];
-      match self.mutate(start, mutation_li, &key, budget).await {
+      match self.mutate_meta(start, mutation_li, &key, budget).await {
         Ok(commit_ts) => return Ok((user, Some(Tso::new(commit_ts)))),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -449,7 +449,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::put(&role_key, &role.encode()?).with_assertion(Assertion::Exist),
         MutationEntry::put(&role_user_index_key(org_id, user_id, engine, role_id), &[]),
       ];
-      match self.mutate(start, mutation_li, &role_key, budget).await {
+      match self
+        .mutate_meta(start, mutation_li, &role_key, budget)
+        .await
+      {
         Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -485,7 +488,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
         MutationEntry::put(&role_key, &role.encode()?).with_assertion(Assertion::Exist),
       ];
-      match self.mutate(start, mutation_li, &role_key, budget).await {
+      match self
+        .mutate_meta(start, mutation_li, &role_key, budget)
+        .await
+      {
         Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -527,7 +533,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::put(&fence_key, &start.to_be_bytes()),
         MutationEntry::put(&key, &user.encode()?).with_assertion(Assertion::Exist),
       ];
-      match self.mutate(start, mutation_li, &fence_key, budget).await {
+      match self
+        .mutate_meta(start, mutation_li, &fence_key, budget)
+        .await
+      {
         Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -588,7 +597,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::put(&fwd_key, &[]).with_assertion(Assertion::NotExist),
         MutationEntry::put(&rev_key, &[]).with_assertion(Assertion::NotExist),
       ];
-      match self.mutate(start, mutation_li, &fwd_key, budget).await {
+      match self.mutate_meta(start, mutation_li, &fwd_key, budget).await {
         Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -624,7 +633,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::delete(&fwd_key),
         MutationEntry::delete(&rev_key),
       ];
-      match self.mutate(start, mutation_li, &fwd_key, budget).await {
+      match self.mutate_meta(start, mutation_li, &fwd_key, budget).await {
         Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
@@ -779,7 +788,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       {
         mutation_li.push(MutationEntry::delete(&name_key));
       }
-      match self.mutate(start, mutation_li, &key, budget).await {
+      match self.mutate_meta(start, mutation_li, &key, budget).await {
         Ok(commit_ts) => {
           self.purge_user_grants(org_id, user_id, budget).await?;
           return Ok(Some(Tso::new(commit_ts)));

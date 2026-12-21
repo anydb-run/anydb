@@ -26,7 +26,9 @@ use hio::MockRuntime;
 use hipstr::LocalHipStr;
 use mock::mock_pair;
 use prost::Message;
-use support::{H2Server, send_unary, shared_test_transport};
+use support::{
+  H2Server, batch_copr_response, decode_batch_copr, send_unary, shared_test_transport,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 type RecordedReq = (Vec<coprocessor::KeyRange>, Vec<Vec<coprocessor::KeyRange>>);
@@ -71,30 +73,50 @@ fn spawn_capture_server(rt: &MockRuntime) -> TestResult<CaptureServer> {
       let Ok((stream_id, raw)) = srv.next_grpc_msg().await else {
         break;
       };
-      let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
-        break;
-      };
-      let batch_range_li = req
-        .task_li
-        .iter()
-        .map(|task| task.range_li.clone())
-        .collect();
-      srv_recorded
-        .borrow_mut()
-        .push((req.range_li.clone(), batch_range_li));
-      let resp = coprocessor::Response {
-        batch_response_li: req
+      let is_unary = srv.unary_stream_li.contains(&stream_id);
+      let mut copr_li = Vec::new();
+      if is_unary {
+        let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
+          break;
+        };
+        copr_li.push((0, req));
+      } else {
+        let Some(batch_li) = decode_batch_copr(raw.as_slice()) else {
+          break;
+        };
+        copr_li.extend(batch_li);
+      }
+      for (req_id, req) in copr_li {
+        let batch_range_li = req
           .task_li
           .iter()
-          .map(|task| coprocessor::StoreBatchTaskResponse {
-            task_id: task.task_id,
-            ..coprocessor::StoreBatchTaskResponse::default()
-          })
-          .collect(),
-        ..coprocessor::Response::default()
-      };
-      if send_unary(&mut srv, stream_id, &resp).await.is_err() {
-        break;
+          .map(|task| task.range_li.clone())
+          .collect();
+        srv_recorded
+          .borrow_mut()
+          .push((req.range_li.clone(), batch_range_li));
+        let resp = coprocessor::Response {
+          batch_response_li: req
+            .task_li
+            .iter()
+            .map(|task| coprocessor::StoreBatchTaskResponse {
+              task_id: task.task_id,
+              ..coprocessor::StoreBatchTaskResponse::default()
+            })
+            .collect(),
+          ..coprocessor::Response::default()
+        };
+        if is_unary {
+          if send_unary(&mut srv, stream_id, &resp).await.is_err() {
+            return;
+          }
+        } else if srv
+          .send_batch_msg(stream_id, &batch_copr_response(req_id, resp))
+          .await
+          .is_err()
+        {
+          return;
+        }
       }
     }
   })

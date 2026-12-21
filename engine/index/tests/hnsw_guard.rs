@@ -98,11 +98,12 @@ fn state_entry(
 
 /// Writes one state row that names `entry` at level zero.
 fn state_row(entry: u64) -> Vec<u8> {
-  let mut state = vec![2_u8];
+  let mut state = vec![3_u8];
   state.extend_from_slice(&0_u32.to_le_bytes());
   state.extend_from_slice(&0_u64.to_be_bytes());
   state.push(1);
   state.extend_from_slice(&entry.to_be_bytes());
+  state.extend_from_slice(&0_u64.to_be_bytes());
   state
 }
 

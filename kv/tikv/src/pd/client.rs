@@ -39,11 +39,19 @@ use crate::{
   keyspace::{KEYSPACE_CREATE_TIMEOUT, KeyspaceSource},
 };
 
+mod gc;
+mod inner;
+
+use inner::{ensure_query_driver, http_base_of, member_client_addr_li};
+
 /// Number of attempts of one PD RPC before its error is returned.
 const PD_RPC_ATTEMPT_CNT: u32 = 2;
 
 /// Default deadline of one queued QueryRegion call.
-const QUERY_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const QUERY_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cooldown window of one failed router endpoint.
+const QUERY_ROUTER_COOLDOWN_NS: u64 = 5_000_000_000;
 
 /// Resident driver handle of the QueryRegion pipeline.
 struct QueryGuard {
@@ -85,6 +93,7 @@ struct PdInner {
   keyspace_id: Cell<Option<u32>>,
   keyspace_group_id: Cell<u32>,
   router_ep: RefCell<Vec<QueryCandidate>>,
+  router_fail_until_li: RefCell<Vec<(String, u64)>>,
   router_cursor: Cell<usize>,
   pd_ep: RefCell<Vec<QueryCandidate>>,
   tso_channel: RefCell<Rc<GrpcChannel>>,
@@ -94,232 +103,6 @@ struct PdInner {
   tso_guard: TsoGuard,
   query_pipe: Rc<QueryPipe>,
   query_guard: QueryGuard,
-}
-
-impl PdInner {
-  /// Current channel snapshot; callers never hold the cell across an await.
-  fn channel(&self) -> Rc<GrpcChannel> {
-    Rc::clone(&self.channel.borrow())
-  }
-
-  /// Request header shared by every PD call.
-  fn header(&self) -> pdpb::RequestHeader {
-    request_header(self.cluster_id, &self.caller_id)
-  }
-
-  /// Rebuilds the PD QueryRegion candidate pool from the leader and members.
-  async fn set_pd_candidates(
-    &self,
-    leader_addr: &str,
-    leader_channel: &Rc<GrpcChannel>,
-    member_addr_li: Vec<String>,
-    cfg: H2Cfg,
-  ) {
-    let leader_norm = leader_url(leader_addr)
-      .ok()
-      .unwrap_or_else(|| leader_addr.to_owned());
-    let mut candidate_li = vec![QueryCandidate {
-      addr: leader_norm.clone(),
-      channel: Rc::clone(leader_channel),
-      path: path::pd::QUERY_REGION,
-    }];
-    for addr in member_addr_li {
-      if addr == leader_norm || candidate_li.iter().any(|entry| entry.addr == addr) {
-        continue;
-      }
-      if let Ok(opened) = connect_channel(&addr, cfg).await {
-        candidate_li.push(QueryCandidate {
-          addr,
-          channel: Rc::new(opened),
-          path: path::pd::QUERY_REGION,
-        });
-      }
-    }
-    *self.pd_ep.borrow_mut() = candidate_li;
-  }
-
-  /// Discovers the independent router microservice members over PD HTTP v2.
-  async fn refresh_router_candidates(&self) -> KvResult<()> {
-    let base = http_base_of(&self.leader_addr.borrow())?;
-    let mut raw_li = match get_text(&base, "/pd/api/v2/ms/members/router", rpc_budget()).await {
-      Ok(body) => {
-        let addr_li = parse_member_addr_li(&body);
-        if addr_li.is_empty() {
-          parse_json_string_li(&body)
-        } else {
-          addr_li
-        }
-      }
-      Err(_) => Vec::new(),
-    };
-    if raw_li.is_empty() {
-      let body = get_text(&base, "/pd/api/v2/ms/primary/router", rpc_budget()).await?;
-      if let Some(addr) = parse_primary_addr(&body) {
-        raw_li.push(addr);
-      }
-    }
-    let cfg = self.channel().cfg();
-    let mut candidate_li = Vec::new();
-    for raw in raw_li {
-      let Some(addr) = normalize_service_addr(&raw) else {
-        continue;
-      };
-      if candidate_li
-        .iter()
-        .any(|entry: &QueryCandidate| entry.addr == addr)
-      {
-        continue;
-      }
-      if let Ok(channel) = connect_channel(&addr, cfg).await {
-        candidate_li.push(QueryCandidate {
-          addr,
-          channel: Rc::new(channel),
-          path: path::router::QUERY_REGION,
-        });
-      }
-    }
-    if candidate_li.is_empty() {
-      return Err(KvError::RegionError(
-        "no reachable router microservice endpoint",
-      ));
-    }
-    *self.router_ep.borrow_mut() = candidate_li;
-    Ok(())
-  }
-
-  /// Refreshes the TSO microservice endpoints from HTTP discovery.
-  async fn refresh_tso_addr_li(&self) -> KvResult<Vec<String>> {
-    let base = http_base_of(&self.leader_addr.borrow())?;
-    let mut raw_li = match get_text(&base, "/pd/api/v2/ms/members/tso", rpc_budget()).await {
-      Ok(body) => {
-        let addr_li = parse_member_addr_li(&body);
-        if addr_li.is_empty() {
-          parse_json_string_li(&body)
-        } else {
-          addr_li
-        }
-      }
-      Err(_) => Vec::new(),
-    };
-    if raw_li.is_empty() {
-      let body = get_text(&base, "/pd/api/v2/ms/primary/tso", rpc_budget()).await?;
-      if let Some(addr) = parse_primary_addr(&body) {
-        raw_li.push(addr);
-      }
-    }
-    let mut addr_li = Vec::new();
-    for raw in raw_li {
-      if let Some(addr) = normalize_service_addr(&raw)
-        && !addr_li.contains(&addr)
-      {
-        addr_li.push(addr);
-      }
-    }
-    *self.tso_addr_li.borrow_mut() = addr_li.clone();
-    Ok(addr_li)
-  }
-
-  /// Resolves the keyspace group primary through `FindGroupByKeyspaceID`.
-  async fn refresh_tso_primary(&self) -> KvResult<()> {
-    let mut addr_li = self.tso_addr_li.borrow().clone();
-    if addr_li.is_empty() {
-      addr_li = self.refresh_tso_addr_li().await?;
-    }
-    if addr_li.is_empty() {
-      return Err(KvError::RegionError("no tso microservice endpoint"));
-    }
-    let keyspace_id = self.keyspace_id.get().unwrap_or(0);
-    let cfg = self.channel().cfg();
-    let start = self.tso_cursor.get() % addr_li.len();
-    let mut last_error = None;
-    for offset in 0..addr_li.len() {
-      let idx = (start + offset) % addr_li.len();
-      let addr = addr_li[idx].clone();
-      match resolve_tso_primary(&addr, cfg, self.cluster_id, keyspace_id).await {
-        Ok((primary_addr, channel, group_id)) => {
-          self.tso_cursor.set(idx.wrapping_add(1));
-          self.keyspace_group_id.set(group_id);
-          self
-            .tso_pipe
-            .set_api_mode(true, Some(keyspace_id), group_id);
-          *self.tso_channel.borrow_mut() = channel;
-          let _ = primary_addr;
-          return Ok(());
-        }
-        Err(error) => last_error = Some(error),
-      }
-    }
-    Err(last_error.unwrap_or(KvError::RegionError("tso primary discovery failed")))
-  }
-
-  /// Rediscovers QueryRegion serving endpoints for the current service mode.
-  async fn refresh_query_candidates(&self) -> KvResult<()> {
-    if self.service_mode.get() == pdpb::ServiceMode::ApiSvcMode as i32 {
-      if self.refresh_router_candidates().await.is_ok() {
-        return Ok(());
-      }
-      PdInner::follow_leader_inner(self).await?;
-      return self.refresh_router_candidates().await;
-    }
-    self.follow_leader_inner().await
-  }
-
-  /// Re-discovers the leader and reconnects the channel after a failure.
-  async fn follow_leader(&self) -> KvResult<()> {
-    let _refresh = self.tso_pipe.begin_refresh();
-    self.follow_leader_inner().await
-  }
-
-  /// Probes members and switches channel without touching the TSO pipeline.
-  async fn follow_leader_inner(&self) -> KvResult<()> {
-    let cfg = self.channel().cfg();
-    if let Some((addr, channel, member_addr_li)) = self.probe_leader(&self.channel(), cfg).await {
-      self
-        .set_pd_candidates(&addr, &channel, member_addr_li, cfg)
-        .await;
-      *self.leader_addr.borrow_mut() = addr;
-      *self.channel.borrow_mut() = channel;
-      return Ok(());
-    }
-    for endpoint in &self.endpoint_li {
-      let Ok(opened) = connect_channel(endpoint, cfg).await else {
-        continue;
-      };
-      let opened = Rc::new(opened);
-      if let Some((addr, channel, member_addr_li)) = self.probe_leader(&opened, cfg).await {
-        self
-          .set_pd_candidates(&addr, &channel, member_addr_li, cfg)
-          .await;
-        *self.leader_addr.borrow_mut() = addr;
-        *self.channel.borrow_mut() = channel;
-        return Ok(());
-      }
-    }
-    Err(KvError::RegionError(
-      "pd failover has no reachable endpoint",
-    ))
-  }
-
-  /// Asks one open member for the leader and connects to the reported address.
-  async fn probe_leader(
-    &self,
-    channel: &Rc<GrpcChannel>,
-    cfg: H2Cfg,
-  ) -> Option<(String, Rc<GrpcChannel>, Vec<String>)> {
-    let req = pdpb::GetMembersRequest {
-      header: Some(self.header()),
-    };
-    let resp: pdpb::GetMembersResponse = channel
-      .unary(path::pd::GET_MEMBERS, &req, rpc_budget(), Instant::now())
-      .await
-      .ok()?;
-    check_header(resp.header.as_ref()).ok()?;
-    let addr = leader_address(&resp)?;
-    let target = leader_url(&addr).ok()?;
-    let opened = connect_channel(&target, cfg).await.ok()?;
-    let member_addr_li = member_client_addr_li(&resp);
-    Some((addr, Rc::new(opened), member_addr_li))
-  }
 }
 
 impl TsoHost for PdInner {
@@ -343,131 +126,37 @@ impl TsoHost for PdInner {
 impl QueryHost for PdInner {
   fn query_candidate_li(&self) -> Vec<QueryCandidate> {
     if self.service_mode.get() == pdpb::ServiceMode::ApiSvcMode as i32 {
-      self.router_ep.borrow().clone()
+      let now = try_now_ns().unwrap_or(0);
+      let mut fail_li = self.router_fail_until_li.borrow_mut();
+      fail_li.retain(|(_, until)| *until > now);
+      let router_ep = self.router_ep.borrow();
+      let healthy_li: Vec<QueryCandidate> = router_ep
+        .iter()
+        .filter(|candidate| !fail_li.iter().any(|(addr, _)| addr == &candidate.addr))
+        .cloned()
+        .collect();
+      if healthy_li.is_empty() { router_ep.clone() } else { healthy_li }
     } else {
-      self.pd_ep.borrow().clone()
+      // Single-node PD mode must only query the elected leader; followers do
+      // not run RegionSyncer and would answer RegionNotFound forever.
+      self.pd_ep.borrow().iter().take(1).cloned().collect()
     }
+  }
+
+  fn query_mark_failure(&self, candidate: &QueryCandidate) {
+    if self.service_mode.get() != pdpb::ServiceMode::ApiSvcMode as i32 {
+      return;
+    }
+    let until = try_now_ns().unwrap_or(0).saturating_add(QUERY_ROUTER_COOLDOWN_NS);
+    let mut fail_li = self.router_fail_until_li.borrow_mut();
+    fail_li.retain(|(addr, _)| addr != &candidate.addr);
+    fail_li.push((candidate.addr.clone(), until));
   }
 
   async fn query_refresh(&self) -> KvResult<()> {
     self.refresh_query_candidates().await
   }
 }
-
-/// Builds a plain HTTP base URL from one configured or discovered PD address.
-fn http_base_of(addr: &str) -> KvResult<String> {
-  let trimmed = addr.trim_end_matches('/');
-  let rest = match trimmed.split_once("://") {
-    Some(("http", rest)) => rest,
-    Some((..)) => {
-      return Err(KvError::RegionError("pd http url must use http://"));
-    }
-    None => trimmed,
-  };
-  if rest.is_empty() {
-    return Err(KvError::RegionError("pd http url is empty"));
-  }
-  Ok(format!("http://{rest}"))
-}
-
-/// Extracts normalized client addresses of every PD member in a response.
-fn member_client_addr_li(resp: &pdpb::GetMembersResponse) -> Vec<String> {
-  let mut out = Vec::new();
-  for member in &resp.member_li {
-    let Some(url) = member.client_url_li.first() else {
-      continue;
-    };
-    let Ok(addr) = leader_url(url) else {
-      continue;
-    };
-    if !out.contains(&addr) {
-      out.push(addr);
-    }
-  }
-  out
-}
-
-/// Rejects a `tsopb.TSO` response carrying a non-Ok status.
-fn check_tsopb_header(header: Option<&tsopb::ResponseHeader>) -> KvResult<()> {
-  let Some(error) = header.and_then(|header| header.error.as_ref()) else {
-    return Ok(());
-  };
-  if error.r#type == tsopb::ErrorType::Ok as i32 {
-    return Ok(());
-  }
-  Err(KvError::PdError {
-    error_type: error.r#type,
-    message: error.message.clone().into_boxed_str(),
-  })
-}
-
-/// Calls `FindGroupByKeyspaceID` and connects to the reported primary member.
-async fn resolve_tso_primary(
-  addr: &str,
-  cfg: H2Cfg,
-  cluster_id: u64,
-  keyspace_id: u32,
-) -> KvResult<(String, Rc<GrpcChannel>, u32)> {
-  let channel = Rc::new(connect_channel(addr, cfg).await?);
-  let req = tsopb::FindGroupByKeyspaceIDRequest {
-    header: Some(tsopb::RequestHeader {
-      cluster_id,
-      sender_id: 0,
-      keyspace_id: Some(keyspace_id),
-      keyspace_group_id: 0,
-      callee_id: String::new(),
-    }),
-    keyspace_id: Some(keyspace_id),
-    mod_revision: 0,
-  };
-  let resp: tsopb::FindGroupByKeyspaceIDResponse = channel
-    .unary(
-      path::tso::FIND_GROUP_BY_KEYSPACE_ID,
-      &req,
-      rpc_budget(),
-      Instant::now(),
-    )
-    .await?;
-  check_tsopb_header(resp.header.as_ref())?;
-  let group = resp
-    .keyspace_group
-    .ok_or(KvError::RegionError("tso keyspace group is missing"))?;
-  let group_id = group.id;
-  let primary_raw = group
-    .member_li
-    .iter()
-    .find(|member| member.is_primary)
-    .or_else(|| group.member_li.first())
-    .map(|member| member.address.clone());
-  let primary_addr = match primary_raw {
-    Some(raw) => {
-      normalize_service_addr(&raw).ok_or(KvError::RegionError("tso primary address is invalid"))?
-    }
-    None => addr.to_owned(),
-  };
-  let channel = if primary_addr == addr {
-    channel
-  } else {
-    Rc::new(connect_channel(&primary_addr, cfg).await?)
-  };
-  Ok((primary_addr, channel, group_id))
-}
-
-/// Starts the resident QueryRegion driver once for this PD client.
-fn ensure_query_driver(inner: &Rc<PdInner>) -> KvResult<()> {
-  if inner.query_guard.started() {
-    return Ok(());
-  }
-  let pipe = Rc::clone(&inner.query_pipe);
-  let weak = Rc::downgrade(inner);
-  let handle = try_spawn_local(async move {
-    drive_query::<PdInner>(weak, pipe).await;
-  })
-  .map_err(|_| KvError::RegionError("pd query region driver unavailable"))?;
-  inner.query_guard.install(handle);
-  Ok(())
-}
-
 /// PD member and leader discovery over one h2c channel.
 pub struct PdClient {
   inner: Rc<PdInner>,
@@ -588,6 +277,7 @@ impl PdClient {
         keyspace_id: Cell::new(None),
         keyspace_group_id: Cell::new(0),
         router_ep: RefCell::new(Vec::new()),
+        router_fail_until_li: RefCell::new(Vec::new()),
         router_cursor: Cell::new(0),
         pd_ep: RefCell::new(vec![QueryCandidate {
           addr: leader_norm,
@@ -608,6 +298,23 @@ impl PdClient {
   /// Wraps an already connected PD channel.
   pub fn with_channel(channel: GrpcChannel, cluster_id: u64, leader_addr: String) -> Self {
     Self::with_shared_channel(Rc::new(channel), cluster_id, leader_addr)
+  }
+
+  /// Builds one API-service client with an explicit router candidate pool.
+  #[doc(hidden)]
+  pub async fn with_router_pool_for_test(
+    channel: GrpcChannel, cluster_id: u64, leader_addr: String, router_addr_li: Vec<String>,
+  ) -> KvResult<Self> {
+    let client = Self::with_channel(channel, cluster_id, leader_addr);
+    client.inner.service_mode.set(pdpb::ServiceMode::ApiSvcMode as i32);
+    let cfg = client.h2_cfg();
+    let mut candidate_li = Vec::with_capacity(router_addr_li.len());
+    for addr in router_addr_li {
+      let router_channel = connect_channel(&addr, cfg).await?;
+      candidate_li.push(QueryCandidate { addr, channel: Rc::new(router_channel), path: path::router::QUERY_REGION });
+    }
+    *client.inner.router_ep.borrow_mut() = candidate_li;
+    Ok(client)
   }
 
   /// Wraps a channel shared with another single-core client.
@@ -909,6 +616,7 @@ impl PdClient {
     req: pdpb::QueryRegionRequest,
     budget: TimeoutBudget,
   ) -> KvResult<pdpb::QueryRegionResponse> {
+    if let Some(kind) = budget.expired_kind(Instant::now()) { return Err(KvError::Timeout(kind)); }
     let inner = &self.inner;
     ensure_query_driver(inner)?;
     let req = pdpb::QueryRegionRequest {
@@ -1048,95 +756,6 @@ impl TsoSource for PdClient {
   }
 }
 
-impl GcPd for PdClient {
-  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    let req = pdpb::GetGcStateRequest {
-      header: Some(self.header()),
-      keyspace_scope: Some(keyspace_scope(keyspace_id)?),
-    };
-    let resp: pdpb::GetGcStateResponse = self.call(path::pd::GET_GC_STATE, &req).await?;
-    let state = resp
-      .gc_state
-      .ok_or(KvError::RegionError("pd gc state is missing"))?;
-    GcState::from_pd(keyspace_id, state)
-  }
-
-  async fn advance_txn_safe_point(
-    &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<TxnSafePointAdvance> {
-    let req = pdpb::AdvanceTxnSafePointRequest {
-      header: Some(self.header()),
-      keyspace_scope: Some(keyspace_scope(keyspace_id)?),
-      target,
-    };
-    let resp: pdpb::AdvanceTxnSafePointResponse =
-      self.call(path::pd::ADVANCE_TXN_SAFE_POINT, &req).await?;
-    Ok(TxnSafePointAdvance {
-      old_txn_safe_point: resp.old_txn_safe_point,
-      new_txn_safe_point: resp.new_txn_safe_point,
-      blocker_description: resp.blocker_description,
-    })
-  }
-
-  async fn advance_gc_safe_point(
-    &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<GcSafePointAdvance> {
-    let req = pdpb::AdvanceGcSafePointRequest {
-      header: Some(self.header()),
-      keyspace_scope: Some(keyspace_scope(keyspace_id)?),
-      target,
-    };
-    let resp: pdpb::AdvanceGcSafePointResponse =
-      self.call(path::pd::ADVANCE_GC_SAFE_POINT, &req).await?;
-    Ok(GcSafePointAdvance {
-      old_gc_safe_point: resp.old_gc_safe_point,
-      new_gc_safe_point: resp.new_gc_safe_point,
-    })
-  }
-
-  async fn set_gc_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_second: i64,
-  ) -> KvResult<GcBarrier> {
-    GcCoordinator::validate_service_id(keyspace_id, barrier_id)?;
-    let req = pdpb::SetGcBarrierRequest {
-      header: Some(self.header()),
-      keyspace_scope: Some(keyspace_scope(keyspace_id)?),
-      barrier_id: barrier_id.to_owned(),
-      barrier_ts,
-      ttl_second,
-    };
-    let resp: pdpb::SetGcBarrierResponse = self.call(path::pd::SET_GC_BARRIER, &req).await?;
-    resp
-      .new_barrier_info
-      .map(GcBarrier::from)
-      .ok_or(KvError::RegionError(
-        "pd set gc barrier returned no barrier",
-      ))
-  }
-
-  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    GcCoordinator::validate_service_id(keyspace_id, barrier_id)?;
-    let req = pdpb::DeleteGcBarrierRequest {
-      header: Some(self.header()),
-      keyspace_scope: Some(keyspace_scope(keyspace_id)?),
-      barrier_id: barrier_id.to_owned(),
-    };
-    let resp: pdpb::DeleteGcBarrierResponse = self.call(path::pd::DELETE_GC_BARRIER, &req).await?;
-    // PD omits deleted_barrier_info when a lease expired or a retry won the race.
-    if resp.header.is_none() {
-      return Err(KvError::RegionError("pd delete gc barrier missing header"));
-    }
-    Ok(())
-  }
-}
 
 /// Response type carrying a PD response header.
 trait PdResp {

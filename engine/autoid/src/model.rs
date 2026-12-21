@@ -337,7 +337,7 @@ pub const GLOBAL_SEQ_MAX: u64 = (i64::MAX as u64) >> GLOBAL_SHARD_BITS;
 /// physical table ids starting at `PHYS_TABLE_BAND_BASE` (`2^30`) up to
 /// `AutoIdKind::PhysTable.max_val()` (`i64::MAX`), so the two physical-id
 /// domains never overlap while keeping full 63-bit positive `i64` capacity.
-pub const PHYS_EXTENT_BAND_END: i64 = 1_i64 << 30;
+pub use anydb_base::PHYS_EXTENT_BAND_END;
 /// First identifier of the sharded single physical table band.
 pub const PHYS_TABLE_BAND_BASE: i64 = 1_i64 << 30;
 

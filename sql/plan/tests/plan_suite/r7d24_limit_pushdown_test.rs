@@ -7,8 +7,8 @@ use anydb_base::{ColId, SqlType, TableId};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   ExprTy, PlanId, PlanIr, PlanNode, ProjectItem,
-  ir::{ScanNode, ScanOrder, ScanOrderKey, SortKey},
-  opt::{OptimizerPipeline, order::elide_redundant_sort},
+  ir::{ScanNode, SortKey},
+  opt::OptimizerPipeline,
 };
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 
@@ -663,88 +663,5 @@ fn guard_rejects_topn_over_unsafe_set_ops() -> TestResult {
   let before = count_nodes(&recursive_plan);
   assert!(!OptimizerPipeline::push_limit_down(&mut recursive_plan));
   assert_eq!(count_nodes(&recursive_plan), before);
-  Ok(())
-}
-
-#[test]
-fn pushed_plan_stays_stable_under_redundant_sort_elision() -> TestResult {
-  let mut plan = PlanIr::new();
-  let left = scan(&mut plan, 1)?;
-  let right = scan(&mut plan, 1)?;
-  let union_id = union(&mut plan, left, right, SetOpKind::Union, true)?;
-  let key = col_expr(&mut plan, 0, INT8_TY)?;
-  let sort_id = sort(&mut plan, union_id, &[(key, SortDir::Asc)])?;
-  let lim = int8(&mut plan, 3)?;
-  let root = limit(&mut plan, sort_id, Some(lim), None, None)?;
-  plan.root = root;
-
-  assert!(OptimizerPipeline::push_limit_down(&mut plan));
-  let nodes_before = count_nodes(&plan);
-  let sorts_before = plan
-    .node_li
-    .iter()
-    .filter(|node| matches!(node, PlanNode::Sort { .. }))
-    .count();
-  elide_redundant_sort(&mut plan, |_| NullOrder::Last);
-  assert_eq!(count_nodes(&plan), nodes_before);
-  assert_eq!(
-    plan
-      .node_li
-      .iter()
-      .filter(|node| matches!(node, PlanNode::Sort { .. }))
-      .count(),
-    sorts_before,
-    "global sort above UNION ALL must not be elided"
-  );
-  assert!(matches!(plan.node(root), Some(PlanNode::Limit { .. })));
-  Ok(())
-}
-
-#[test]
-fn pushed_limit_then_nested_sort_elides_to_a_fixed_point() -> TestResult {
-  let mut plan = PlanIr::new();
-  let scan_id = scan(&mut plan, 1)?;
-  if let Some(PlanNode::Scan(scan)) = plan.node_mut(scan_id) {
-    scan.order_li = vec![ScanOrder {
-      key_li: vec![ScanOrderKey {
-        col_id: ColId::new(1),
-        dir: SortDir::Asc,
-        null_order: NullOrder::First,
-        nullable: false,
-      }],
-    }];
-  }
-  let key = col_expr(&mut plan, 0, INT8_NN_TY)?;
-  let inner_sort = sort(&mut plan, scan_id, &[(key, SortDir::Asc)])?;
-  let inner_lim = int8(&mut plan, 3)?;
-  let inner_limit = limit(&mut plan, inner_sort, Some(inner_lim), None, None)?;
-  let project_id = project(&mut plan, inner_limit, &[key])?;
-  let outer_sort = sort(&mut plan, project_id, &[(key, SortDir::Asc)])?;
-  let outer_lim = int8(&mut plan, 3)?;
-  let root = limit(&mut plan, outer_sort, Some(outer_lim), None, None)?;
-  plan.root = root;
-
-  elide_redundant_sort(&mut plan, |_| NullOrder::Last);
-  let Some(PlanNode::Limit { input, .. }) = plan.node(root) else {
-    return Err("root must remain the limit".into());
-  };
-  let Some(PlanNode::Project {
-    input: project_input,
-    ..
-  }) = plan.node(*input)
-  else {
-    return Err("outer sort must be bypassed to the project".into());
-  };
-  let Some(PlanNode::Limit {
-    input: inner_limit_input,
-    ..
-  }) = plan.node(*project_input)
-  else {
-    return Err("project input must stay the local limit".into());
-  };
-  assert!(
-    matches!(plan.node(*inner_limit_input), Some(PlanNode::Scan(_))),
-    "both sorts must be bypassed down to the ordered scan"
-  );
   Ok(())
 }

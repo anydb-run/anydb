@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use anydb_base::{
   Datum, MAX_SMALL_SCALE, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType,
-  jsonb_build_array, jsonb_build_object, splitmix64,
+  jsonb_build_array, jsonb_build_object,
 };
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::AggFunc;
@@ -27,6 +27,7 @@ use crate::{
   checkpoint::try_sort_by_fallback,
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
   context::ExecContext,
+  eq_key::encode_eq_key_col_li,
   error::{Error, Result},
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},

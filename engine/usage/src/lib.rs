@@ -42,6 +42,7 @@ pub use meta::{
   LOCAL_META_FLUSH_THRESHOLD, LOCAL_META_HARD_CAP, LocalMetaUsageBatch, LocalMetaUsageKey,
   LocalMetaUsageMap, META_HARD_CAP, META_HIGH_WATER_CAP, META_ROTATE_CAP, UnifiedMetaUsageBatch,
 };
+pub use ops::UsageCtx;
 pub use progress::{SETTLE_GRACE_MS, settleable_hour_from_ms};
 pub use sink::{
   BILLING_HARD_CAP, BILLING_HIGH_WATER_CAP, BILLING_ROTATE_CAP, DEFAULT_USAGE_FLUSH_INTERVAL_MS,

@@ -131,9 +131,9 @@ pub struct LeaseReq {
   pub node_id: NodeId,
   /// Process-incarnation nonce of the asking node.
   pub owner_id: LeaseOwnerId,
-  /// Minimum grant that still satisfies the caller.
+  /// Absolute minimum grant required by the caller (existing base plus need).
   pub min_granted: u32,
-  /// Largest additional grant requested by one round.
+  /// Maximum additional credits requested on top of the current grant.
   pub max_granted: u32,
   /// Lease time-to-live in PD TSO physical milliseconds.
   pub ttl_ms: u64,

@@ -205,7 +205,9 @@ impl<B: KvClient> Catalog<B> {
           return Err(Error::CorruptKey);
         }
         if !lock.is_live(now_ms) {
-          if owner != template.owner_id {
+          if owner == template.owner_id && row_shared == shared {
+            self_existing = true;
+          } else {
             expired_key_li.push(key);
           }
           continue;
@@ -331,36 +333,63 @@ impl<B: KvClient> Catalog<B> {
     let (org_id, db_id, id) = key;
     let guard_key = advisory_guard_key(org_id, db_id, id);
     let holder_key = advisory_holder_key(org_id, db_id, id, owner_id, shared);
+    let begin = advisory_holder_prefix(org_id, db_id, id);
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
       let start_ts = self.backend.tso().await?;
-      let Some(raw) = self.get_at(&holder_key, start_ts, budget).await? else {
-        return Ok(false);
-      };
-      let current = AdvisoryLock::decode(&raw)?;
-      if current.owner_id != owner_id {
+      let pair_li = self.scan_at(&begin, &end, start_ts, budget).await?;
+      let mut found = false;
+      let mut other_exists = false;
+      for (row_key, raw) in pair_li {
+        let Some((key_org, key_db, key_id, owner, row_shared)) =
+          parse_advisory_holder_key(&row_key)
+        else {
+          continue;
+        };
+        if key_org != org_id || key_db != db_id || key_id != id {
+          continue;
+        }
+        if owner == owner_id && row_shared == shared {
+          let current = AdvisoryLock::decode(&raw)?;
+          if current.owner_id != owner_id {
+            return Err(Error::CorruptKey);
+          }
+          found = true;
+        } else {
+          other_exists = true;
+        }
+      }
+      if !found {
         return Ok(false);
       }
       let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
-      let guard_next = guard_raw
-        .as_deref()
-        .map(GcLease::decode_counter)
-        .transpose()?
-        .unwrap_or(0)
-        .saturating_add(1);
-      let mutation_li = vec![
-        MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
-          if guard_raw.is_some() {
-            Assertion::Exist
-          } else {
-            Assertion::NotExist
-          },
-        ),
-        MutationEntry::delete(&holder_key).with_assertion(Assertion::Exist),
-      ];
-      match self
-        .mutate_at(start_ts, mutation_li, &guard_key, budget)
-        .await
-      {
+      let mut mutation_li = Vec::with_capacity(2);
+      if other_exists {
+        let guard_next = guard_raw
+          .as_deref()
+          .map(GcLease::decode_counter)
+          .transpose()?
+          .unwrap_or(0)
+          .saturating_add(1);
+        mutation_li.push(
+          MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
+            if guard_raw.is_some() {
+              Assertion::Exist
+            } else {
+              Assertion::NotExist
+            },
+          ),
+        );
+      } else if guard_raw.is_some() {
+        mutation_li.push(MutationEntry::delete(&guard_key).with_assertion(Assertion::Exist));
+      }
+      mutation_li.push(MutationEntry::delete(&holder_key).with_assertion(Assertion::Exist));
+      let primary = if other_exists || guard_raw.is_some() {
+        &guard_key
+      } else {
+        &holder_key
+      };
+      match self.mutate_at(start_ts, mutation_li, primary, budget).await {
         Ok(_) => return Ok(true),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -452,11 +481,16 @@ impl<B: KvClient> Catalog<B> {
       let start_ts = self.backend.tso().await?;
       let pair_li = self.scan_at(&begin, &end, start_ts, budget).await?;
       let mut key_li = Vec::new();
+      let mut other_exists = false;
       for (key, raw) in pair_li {
         let Some((key_org, key_db, key_id, owner, _)) = parse_advisory_holder_key(&key) else {
           continue;
         };
-        if key_org != org_id || key_db != db_id || key_id != id || owner != owner_id {
+        if key_org != org_id || key_db != db_id || key_id != id {
+          continue;
+        }
+        if owner != owner_id {
+          other_exists = true;
           continue;
         }
         let lock = AdvisoryLock::decode(&raw)?;
@@ -469,28 +503,35 @@ impl<B: KvClient> Catalog<B> {
         return Ok(false);
       }
       let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
-      let guard_next = guard_raw
-        .as_deref()
-        .map(GcLease::decode_counter)
-        .transpose()?
-        .unwrap_or(0)
-        .saturating_add(1);
-      let mut mutation_li = vec![
-        MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
-          if guard_raw.is_some() {
-            Assertion::Exist
-          } else {
-            Assertion::NotExist
-          },
-        ),
-      ];
-      for key in key_li {
-        mutation_li.push(MutationEntry::delete(&key));
+      let mut mutation_li = Vec::with_capacity(key_li.len() + 1);
+      if other_exists {
+        let guard_next = guard_raw
+          .as_deref()
+          .map(GcLease::decode_counter)
+          .transpose()?
+          .unwrap_or(0)
+          .saturating_add(1);
+        mutation_li.push(
+          MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
+            if guard_raw.is_some() {
+              Assertion::Exist
+            } else {
+              Assertion::NotExist
+            },
+          ),
+        );
+      } else if guard_raw.is_some() {
+        mutation_li.push(MutationEntry::delete(&guard_key).with_assertion(Assertion::Exist));
       }
-      match self
-        .mutate_at(start_ts, mutation_li, &guard_key, budget)
-        .await
-      {
+      for key in &key_li {
+        mutation_li.push(MutationEntry::delete(key));
+      }
+      let primary = if other_exists || guard_raw.is_some() {
+        &guard_key
+      } else {
+        &key_li[0]
+      };
+      match self.mutate_at(start_ts, mutation_li, primary, budget).await {
         Ok(_) => return Ok(true),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
         Err(err) => return Err(err),

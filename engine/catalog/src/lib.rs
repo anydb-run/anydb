@@ -29,8 +29,8 @@ pub mod wire;
 pub use advisory::{AdvisoryLockManager, LockMode, LockReq, LockWake, MeshLockWake};
 pub use cache::{CachedTable, CatalogCache, CatalogInvalidation};
 pub use catalog::{
-  CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, DEFAULT_CACHE_CAP, RawPair,
-  RenameDatabaseReq, scan_range_page, scan_range_page_req,
+  CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, DEFAULT_CACHE_CAP,
+  DatabasePhysTableAlloc, RawPair, RenameDatabaseReq, scan_range_page, scan_range_page_req,
 };
 pub use codec::{decode_column, decode_index, encode_column, encode_index};
 pub use epoch::{SchemaPublish, SchemaPublishReq, SchemaVerState, schema_publish_li};

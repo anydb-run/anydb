@@ -18,6 +18,8 @@ use crate::error::Result;
 mod batch_hash;
 mod bloom;
 mod build_budget;
+#[doc(hidden)]
+pub use build_budget::filter_build_peak_byte;
 mod direct_hash;
 pub(crate) use batch_hash::{
   IntSlice, hash_exact_int_col_batch, hash_exact_int_multi_batch,
@@ -39,12 +41,13 @@ pub const BLOB_RANGE: u8 = 3;
 
 /// Configuration of a budgeted columnar runtime-filter build.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FilterBuildCfg {
-  pub(crate) ty: SqlType,
-  pub(crate) collation_is_binary: bool,
-  pub(crate) exact_int_hash: bool,
-  pub(crate) build_has_null: bool,
-  pub(crate) budget_byte: usize,
+#[doc(hidden)]
+pub struct FilterBuildCfg {
+  pub ty: SqlType,
+  pub collation_is_binary: bool,
+  pub exact_int_hash: bool,
+  pub build_has_null: bool,
+  pub budget_byte: usize,
 }
 
 /// Numeric hash domain of one key column.

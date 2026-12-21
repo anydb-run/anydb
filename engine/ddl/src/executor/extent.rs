@@ -1,46 +1,15 @@
-//! Database physical extent allocation and extent GC task queuing.
+//! Physical extent GC task queuing.
 
-use anydb_base::{DatabaseId, OrgId, PhysExtent, TimeoutBudget};
-use anydb_catalog::{Catalog, gc_task_open_key};
+use anydb_base::{OrgId, PhysExtent, TimeoutBudget};
+use anydb_catalog::gc_task_open_key;
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use log::warn;
 
 use super::DdlExecutor;
-use crate::{
-  error::{Error, Result},
-  gc::{GcTask, extent_range},
-};
+use crate::{error::Result, gc::GcTask};
 
 impl<B: KvClient> DdlExecutor<B> {
-  /// Allocates the next physical table id from the owning database extents.
-  pub(super) async fn alloc_database_phys_table_id(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    now_ms: u64,
-    budget: TimeoutBudget,
-  ) -> Result<i64> {
-    let catalog = Catalog::new(self.sys_backend.clone())?;
-    let mut meta = catalog
-      .get_database(org_id, db_id, budget)
-      .await?
-      .ok_or(Error::InvalidTable("parent database is not published"))?;
-    let id = loop {
-      if let Some(id) = meta.take_phys_table_id() {
-        break id;
-      }
-      let extent = self.alloc.next_phys_extent(now_ms, budget).await?;
-      if !meta.append_phys_extent(extent) {
-        return Err(Error::InvalidTable(
-          "database physical extent allocation overflow",
-        ));
-      }
-    };
-    catalog.update_database(org_id, &meta, None, budget).await?;
-    Ok(id)
-  }
-
   /// Durably queues one `SYS_GC_TASK` for every non-empty physical extent.
   pub async fn enqueue_phys_extent_li(
     &self,
@@ -55,12 +24,12 @@ impl<B: KvClient> DdlExecutor<B> {
       }
       let start_ts = self.backend.tso().await?;
       let task_id = self.next_task_id(start_ts, budget).await?;
-      let mut task = GcTask::new(
+      let mut task = GcTask::extent(
         task_id,
         org_id.get(),
         start_ts,
         extent.start_phys_id,
-        vec![extent_range(extent.start_phys_id, extent.end_phys_id)],
+        extent.end_phys_id,
       );
       task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
       let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);

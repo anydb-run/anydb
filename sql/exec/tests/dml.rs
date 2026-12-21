@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! `INSERT ... ON CONFLICT`, deferred AutoID, COPY and limit enforcement.
 
 use core::num::NonZeroU32;
@@ -12,6 +14,7 @@ use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAut
 use anydb_base::{
   AdaptiveWindow, ColId, DatabaseId, IndexId, LockStrength, OrgId, OwnedDatum, RoleId, SchemaId,
   SqlDecimal, SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutBudget,
+  set_meta_usage_sink,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, GeneratedKind,
@@ -23,9 +26,9 @@ use anydb_exec::{
   DeleteExec, DmlCorrelatedSubquery, DmlHostSpi, Error as ExecError, ExecContext, InsertCfg,
   InsertExec, LeafBuildCtx, LeafBuilder, MergeActionSpec, MergeCfg, MergeExec, MergeWhen,
   OuterRowCell, PartitionTarget, PhysExec, Predicate, Result as ExecResult, ReturningSpec,
-  ScalarExpr, SlotValue, SubqueryCell, UpdateCfg, UpdateExec, ValuesExec, compile_as, copy_to_text,
-  decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li, parse_copy,
-  pk_handle_of_value, stats_key,
+  ScalarExpr, SlotValue, SubqueryCell, TABLE_STAT_COL, UpdateCfg, UpdateExec, ValuesExec,
+  compile_as, copy_to_text, decode_analyze_resp, deferred_auto_id, encode_pk_handle_for_col_li,
+  parse_copy, pk_handle_of_value, stats_key,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{Handle, encode_expr};

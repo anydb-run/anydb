@@ -1,4 +1,4 @@
-use anydb_base::TimeoutBudget;
+use anydb_base::{MetaUsageDelta, TimeoutBudget, record_meta_usage_delta};
 use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, Catalog, scan_range_page};
 
 /// One half-open logical key range.
@@ -352,9 +352,11 @@ impl<B: KvClient> AnalyzeExec<B> {
     let db_id = self.store.meta().db_id;
     let table_key = stats_key(org_id, db_id, resp.table_id, TABLE_STAT_COL);
     let mut txn = ctx.race(self.txn.lock()).await?;
-    txn
-      .put(&table_key, &encode_analyze_resp(resp))
-      .map_err(Error::from)?;
+    let table_value = encode_analyze_resp(resp);
+    let table_old = txn.get(&table_key).await.map_err(Error::from)?;
+    let table_delta = stats_meta_delta(&table_key, table_old.as_deref(), &table_value);
+    txn.put(&table_key, &table_value).map_err(Error::from)?;
+    record_meta_usage_delta(org_id, db_id, table_delta);
     for col in &resp.column_li {
       let single = AnalyzeResp {
         table_id: resp.table_id,
@@ -362,12 +364,23 @@ impl<B: KvClient> AnalyzeExec<B> {
         column_li: vec![col.clone()],
       };
       let key = stats_key(org_id, db_id, resp.table_id, col.column_id);
-      txn
-        .put(&key, &encode_analyze_resp(&single))
-        .map_err(Error::from)?;
+      let value = encode_analyze_resp(&single);
+      let old = txn.get(&key).await.map_err(Error::from)?;
+      let delta = stats_meta_delta(&key, old.as_deref(), &value);
+      txn.put(&key, &value).map_err(Error::from)?;
+      record_meta_usage_delta(org_id, db_id, delta);
     }
     Ok(())
   }
+}
+
+fn stats_meta_delta(key: &[u8], old: Option<&[u8]>, value: &[u8]) -> MetaUsageDelta {
+  let old_byte = old.map_or(0, |raw| key.len().saturating_add(raw.len()));
+  let new_byte = key.len().saturating_add(value.len());
+  let byte_delta = i64::try_from(new_byte)
+    .unwrap_or(i64::MAX)
+    .saturating_sub(i64::try_from(old_byte).unwrap_or(i64::MAX));
+  MetaUsageDelta::new(byte_delta, 0, 0, 0)
 }
 
 impl<B: KvClient> ExecutorMeta for AnalyzeExec<B> {

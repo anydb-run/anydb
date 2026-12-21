@@ -396,6 +396,8 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   }
 
   /// Reconciles one owner's durable mode rows with the projected local modes.
+  /// Returns `(shared_alive, excl_alive)` without short-circuiting so a lost
+  /// shared row never leaves a live exclusive row orphaned.
   async fn reconcile_modes(
     &self,
     key: HeldKey,
@@ -403,9 +405,9 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     before: (bool, bool),
     after: (bool, bool),
     budget: TimeoutBudget,
-  ) -> Result<bool> {
+  ) -> Result<(bool, bool)> {
     let Some(owner) = owner else {
-      return Ok(true);
+      return Ok((true, true));
     };
     if before.0 && !after.0 {
       self
@@ -426,37 +428,28 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       kind: key.2.kind,
       lock_id: key.2.value,
     };
-    if after.0
-      && self
+    let shared_alive = !after.0
+      || self
         .catalog
         .renew_advisory_holder((key.0, key.1), template, true, self.ttl_ms, budget)
         .await?
-        .is_none()
-    {
-      return Ok(false);
-    }
-    if after.1
-      && self
+        .is_some();
+    let excl_alive = !after.1
+      || self
         .catalog
         .renew_advisory_holder((key.0, key.1), template, false, self.ttl_ms, budget)
         .await?
-        .is_none()
-    {
-      return Ok(false);
-    }
-    Ok(true)
+        .is_some();
+    Ok((shared_alive, excl_alive))
   }
 
   /// Applies one released acquisition to the local slot after its remote call
   /// won.
-  fn commit_release(&self, key: HeldKey, req: LockReq, alive: bool) {
+  fn commit_release(&self, key: HeldKey, req: LockReq, alive: (bool, bool)) {
     let mut held = self.held.borrow_mut();
-    if !alive {
-      held.remove(&key);
-      return;
-    }
     let empty = match held.get_mut(&key) {
       Some(entry) => {
+        entry.prune_dead_modes(alive.0, alive.1);
         let _ = entry.take_one(req.session, req.shared, req.mode.is_transaction());
         entry.is_empty()
       }
@@ -468,14 +461,11 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   }
 
   /// Applies one planned clear to the local slot after its remote call won.
-  fn commit_clear(&self, key: HeldKey, session: u64, xact: bool, both: bool, alive: bool) {
+  fn commit_clear(&self, key: HeldKey, session: u64, xact: bool, both: bool, alive: (bool, bool)) {
     let mut held = self.held.borrow_mut();
-    if !alive {
-      held.remove(&key);
-      return;
-    }
     let empty = match held.get_mut(&key) {
       Some(entry) => {
+        entry.prune_dead_modes(alive.0, alive.1);
         entry.clear(session, xact, both);
         entry.is_empty()
       }
@@ -510,7 +500,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       .reconcile_modes(key, owner, before, after, budget)
       .await?;
     self.commit_release(key, req, alive);
-    if !alive {
+    if !alive.0 || !alive.1 {
       return Err(Error::CorruptValue);
     }
     Ok(true)
@@ -609,7 +599,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       {
         Ok(alive) => {
           self.commit_clear(key, session, xact, both, alive);
-          if !alive {
+          if !alive.0 || !alive.1 {
             first_err.get_or_insert(Error::CorruptValue);
           }
         }
@@ -660,23 +650,27 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         kind: id.kind,
         lock_id: id.value,
       };
-      let mut alive = true;
-      if has_shared {
-        alive = self
+      let shared_alive = !has_shared
+        || self
           .catalog
           .renew_advisory_holder((org_id, db_id), template, true, self.ttl_ms, budget)
           .await?
           .is_some();
-      }
-      if alive && has_exclusive {
-        alive = self
+      let excl_alive = !has_exclusive
+        || self
           .catalog
           .renew_advisory_holder((org_id, db_id), template, false, self.ttl_ms, budget)
           .await?
           .is_some();
-      }
-      if !alive {
-        self.held.borrow_mut().remove(&key);
+      if !shared_alive || !excl_alive {
+        let mut held = self.held.borrow_mut();
+        let empty = held.get_mut(&key).is_some_and(|entry| {
+          entry.prune_dead_modes(shared_alive, excl_alive);
+          entry.is_empty()
+        });
+        if empty {
+          held.remove(&key);
+        }
       }
     }
     Ok(())

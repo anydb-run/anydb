@@ -88,7 +88,7 @@ fn kv_hnsw_reject_invalid_layout() -> TestResult {
   assert!(
     KvHnsw {
       phys_table_id: 1024,
-      index_id: IndexId::new(1),
+      index_id: IndexId::new(u64::MAX),
     }
     .validate()
     .is_err()

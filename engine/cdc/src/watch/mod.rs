@@ -190,12 +190,16 @@ impl InvalidationKey {
       | Self::DatabaseDropped { org_id, .. }
       | Self::Schema { org_id, .. }
       | Self::Org { org_id }
-      | Self::OrgRevoked { org_id, .. }
       | Self::AutoId { org_id, .. }
       | Self::Partition { org_id, .. }
       | Self::Stats { org_id, .. }
       | Self::TableLock { org_id, .. } => Some(org_id),
-      Self::All | Self::OrgName { .. } | Self::Advisory | Self::NodeLease => None,
+      // `OrgRevoked` is a non-droppable security fence and must reach every core.
+      Self::All
+      | Self::OrgRevoked { .. }
+      | Self::OrgName { .. }
+      | Self::Advisory
+      | Self::NodeLease => None,
     }
   }
 

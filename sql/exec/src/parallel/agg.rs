@@ -7,11 +7,7 @@ use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::{
-  Either,
-  mesh::{InboxRx, InboxTx, inbox_channel},
-};
-use ihash::HashMap;
+use hio::chan::{AsyncRx, RecvErr, spsc};
 
 use crate::{
   aggregate::{
@@ -23,16 +19,15 @@ use crate::{
   error::{Error, Result},
   eval::SysViewHostSpi,
   parallel::{
-    bus::{ParallelClient, ParallelError, ParallelJob, ParallelReply, ParallelWorker},
-    hash_join::{JoinJobMap, handle_join_job},
+    bus::{
+      JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
+      join_reply_channel, join_reply_tx,
+    },
     plan::{ParallelAggDesc, map_error},
     wire::{WireChunk, decode_groups, encode_groups},
   },
   spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
-
-/// Check cancellation every this many rows inside one peer batch.
-const CANCEL_CHECK_INTERVAL: usize = 64;
 
 /// Minimum batch row count before a hash aggregate goes parallel.
 pub const PARALLEL_MIN_ROWS: usize = 256;
@@ -51,8 +46,7 @@ pub(crate) struct ParallelAggRun {
   job_id: u64,
   client: Rc<ParallelClient>,
   desc: ParallelAggDesc,
-  reply_tx: InboxTx<ParallelReply>,
-  reply_rx: InboxRx<ParallelReply>,
+  reply_rx: JoinReplyRx,
   peer_li: Vec<usize>,
   partition_li: Vec<Vec<usize>>,
   spill_dir: Option<PathBuf>,
@@ -71,7 +65,7 @@ impl ParallelAggRun {
       return None;
     }
     let job_id = client.next_job_id();
-    let (reply_tx, reply_rx) = inbox_channel::<ParallelReply>();
+    let mut reply_rx = join_reply_channel();
     let peer_li: Vec<usize> = (0..client.worker_cnt())
       .filter(|&worker| worker != client.worker_idx())
       .collect();
@@ -79,11 +73,12 @@ impl ParallelAggRun {
       return None;
     }
     for &peer in &peer_li {
+      let reply = join_reply_tx(&mut reply_rx);
       let job = ParallelJob::Init {
         job_id,
         desc: desc.clone(),
         spill_dir: spill_dir.clone(),
-        reply: reply_tx.clone(),
+        reply,
       };
       if !client.send(peer, job).await {
         client.cancel(job_id);
@@ -94,7 +89,6 @@ impl ParallelAggRun {
       job_id,
       client,
       desc,
-      reply_tx,
       reply_rx,
       partition_li: vec![Vec::new(); peer_li.len()],
       peer_li,
@@ -142,9 +136,12 @@ impl ParallelAggRun {
     }
     let mut overflow = false;
     for _ in 0..sent {
-      let Some(reply) = ctx.race_abort(self.reply_rx.recv()).await? else {
-        self.client.cancel(self.job_id);
-        return Err(Error::Invalid("parallel aggregate reply channel closed"));
+      let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
+        Ok(reply) => reply,
+        Err(RecvErr) => {
+          self.client.cancel(self.job_id);
+          return Err(Error::Invalid("parallel aggregate reply channel closed"));
+        }
       };
       match reply {
         ParallelReply::ChunkDone {
@@ -201,11 +198,12 @@ impl ParallelAggRun {
     }
     if two_phase {
       for &peer in &self.peer_li {
+        let reply = join_reply_tx(&mut self.reply_rx);
         let job = ParallelJob::Init {
           job_id: self.job_id,
           desc: self.desc.clone(),
           spill_dir: self.spill_dir.clone(),
-          reply: self.reply_tx.clone(),
+          reply,
         };
         let sent_ok = ctx.race_abort(self.client.send(peer, job)).await?;
         if !sent_ok {
@@ -221,9 +219,12 @@ impl ParallelAggRun {
       Vec::new()
     };
     while received.iter().any(|done| !done) {
-      let Some(reply) = ctx.race_abort(self.reply_rx.recv()).await? else {
-        self.client.cancel(self.job_id);
-        return Err(Error::Invalid("parallel aggregate reply channel closed"));
+      let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
+        Ok(reply) => reply,
+        Err(RecvErr) => {
+          self.client.cancel(self.job_id);
+          return Err(Error::Invalid("parallel aggregate reply channel closed"));
+        }
       };
       match reply {
         ParallelReply::Done {
@@ -306,9 +307,12 @@ impl ParallelAggRun {
       }
       let mut final_done = vec![false; peer_cnt];
       while final_done.iter().any(|done| !done) {
-        let Some(reply) = ctx.race_abort(self.reply_rx.recv()).await? else {
-          self.client.cancel(self.job_id);
-          return Err(Error::Invalid("parallel aggregate reply channel closed"));
+        let reply = match ctx.race_abort(self.reply_rx.recv_async()).await? {
+          Ok(reply) => reply,
+          Err(RecvErr) => {
+            self.client.cancel(self.job_id);
+            return Err(Error::Invalid("parallel aggregate reply channel closed"));
+          }
         };
         match reply {
           ParallelReply::Done {
@@ -410,82 +414,53 @@ struct WorkerAggJob {
   spill: Option<SpillManager<SpillBackend>>,
   now_micro: i64,
   effect: Option<Rc<RefCell<EvalEffect>>>,
-  reply: InboxTx<ParallelReply>,
+  reply: JoinReplyTx,
 }
 
-/// Runs the worker service of one SQL core until its queues close.
-pub(crate) async fn run_worker(mut worker: ParallelWorker) {
-  let mut jobs: HashMap<u64, WorkerAggJob> = HashMap::default();
-  let mut join_jobs: JoinJobMap = HashMap::default();
+/// Same-core job mailbox receiver owned by one spawned job task.
+type LocalJobRx = AsyncRx<spsc::Seg<ParallelJob>>;
+
+/// Runs one aggregate job task on the worker core.
+pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: ParallelJob) {
   let mut ctx = ExecContext::<PgDialect, NoSysView, TiKvClient>::new_in(TimeoutBudget::empty());
+  let mut job: Option<WorkerAggJob> = None;
+  let mut next = Some(init);
   loop {
-    let event = {
-      let ParallelWorker { rx, cancel_rx, .. } = &mut worker;
-      hio::select(rx.recv(), cancel_rx.recv()).await
-    };
-    match event {
-      Either::Left(Ok(job)) => match job {
-        ParallelJob::JoinInit { .. }
-        | ParallelJob::JoinBuild { .. }
-        | ParallelJob::JoinBuildDone { .. }
-        | ParallelJob::JoinProbe { .. }
-        | ParallelJob::JoinProbeDone { .. } => {
-          Box::pin(handle_join_job(
-            worker.worker_idx,
-            &mut join_jobs,
-            &mut ctx,
-            job,
-          ))
-          .await;
-        }
-        job => {
-          handle_job(&mut worker, &mut jobs, &mut ctx, job).await;
-        }
+    let message = match next.take() {
+      Some(message) => message,
+      None => match rx.recv().await {
+        Ok(message) => message,
+        Err(_) => break,
       },
-      Either::Left(Err(_)) => break,
-      Either::Right(Some(job_id)) => {
-        jobs.remove(&job_id);
-        join_jobs.remove(&job_id);
-      }
-      Either::Right(None) => break,
-    }
-  }
-}
-
-/// Handles one incoming request on a worker core.
-async fn handle_job(
-  worker: &mut ParallelWorker,
-  jobs: &mut HashMap<u64, WorkerAggJob>,
-  ctx: &mut ExecContext<PgDialect, NoSysView, TiKvClient>,
-  job: ParallelJob,
-) {
-  match job {
-    ParallelJob::Init {
-      job_id,
-      desc,
-      spill_dir,
-      reply,
-    } => {
-      if reply.is_closed() {
-        return;
-      }
-      let (agg_li, set, budget, now_micro, time_zone) = match desc.into_local() {
-        Ok(local) => local,
-        Err(err) => {
-          let _ = reply.send(ParallelReply::Error {
-            kind: map_error(err),
-          });
-          return;
+    };
+    match message {
+      ParallelJob::Init {
+        job_id: _,
+        desc,
+        spill_dir,
+        reply,
+      } => {
+        if reply.is_closed() {
+          continue;
         }
-      };
-      let effect = time_zone.map(|name| {
-        let mut effect = EvalEffect::default();
-        effect.set_time_zone_name(&name);
-        Rc::new(RefCell::new(effect))
-      });
-      jobs.insert(
-        job_id,
-        WorkerAggJob {
+        let (agg_li, set, budget, now_micro, time_zone) = match desc.into_local() {
+          Ok(local) => local,
+          Err(err) => {
+            let mut reply = reply;
+            let _ = reply
+              .send(ParallelReply::Error {
+                kind: map_error(err),
+              })
+              .await;
+            continue;
+          }
+        };
+        let effect = time_zone.map(|name| {
+          let mut effect = EvalEffect::default();
+          effect.set_time_zone_name(&name);
+          Rc::new(RefCell::new(effect))
+        });
+        job = Some(WorkerAggJob {
           agg_li,
           set,
           table: GroupTable::new(),
@@ -496,131 +471,138 @@ async fn handle_job(
           now_micro,
           effect,
           reply,
-        },
-      );
-    }
-    ParallelJob::Chunk { job_id, chunk } => {
-      let chunk = match chunk.decode() {
-        Ok(chunk) => chunk,
-        Err(err) => {
-          if let Some(job) = jobs.remove(&job_id) {
-            let _ = job.reply.send(ParallelReply::Error {
-              kind: map_error(err),
-            });
-          }
-          return;
-        }
-      };
-      let Some(job) = jobs.get(&job_id) else {
-        return;
-      };
-      if job.reply.is_closed() {
-        jobs.remove(&job_id);
-        return;
+        });
       }
-      let mut cancel_li: Vec<u64> = Vec::new();
-      let result = {
-        let Some(job) = jobs.get_mut(&job_id) else {
-          return;
-        };
-        ctx.now_micro = job.now_micro;
-        ctx.effect = job.effect.clone();
-        let WorkerAggJob {
-          agg_li, set, table, ..
-        } = job;
-        fold_chunk_for_parallel(agg_li, set, table, &chunk, ctx, |row| {
-          if row % CANCEL_CHECK_INTERVAL == 0 {
-            while let Some(cancel_id) = worker.cancel_rx.try_pop() {
-              if cancel_id == job_id {
-                return Err(Error::Canceled);
-              }
-              cancel_li.push(cancel_id);
+      ParallelJob::Chunk { job_id, chunk } => {
+        let chunk = match chunk.decode() {
+          Ok(chunk) => chunk,
+          Err(err) => {
+            if let Some(mut job) = job.take() {
+              let _ = job
+                .reply
+                .send(ParallelReply::Error {
+                  kind: map_error(err),
+                })
+                .await;
             }
+            continue;
           }
-          Ok(())
-        })
-      };
-      for cancel_id in cancel_li {
-        if cancel_id != job_id {
-          jobs.remove(&cancel_id);
+        };
+        let Some(current) = job.as_mut() else {
+          continue;
+        };
+        if current.reply.is_closed() {
+          job = None;
+          continue;
+        }
+        let result = {
+          let WorkerAggJob {
+            agg_li,
+            set,
+            table,
+            now_micro,
+            effect,
+            ..
+          } = current;
+          ctx.now_micro = *now_micro;
+          ctx.effect = effect.clone();
+          fold_chunk_for_parallel(agg_li, set, table, &chunk, &ctx, |_| Ok(()))
+        };
+        if let Err(err) = result {
+          if matches!(err, Error::Canceled) {
+            job = None;
+            continue;
+          }
+          if let Some(mut job) = job.take() {
+            let _ = job
+              .reply
+              .send(ParallelReply::Error {
+                kind: map_error(err),
+              })
+              .await;
+          }
+          continue;
+        }
+        let Some(current) = job.as_mut() else {
+          continue;
+        };
+        if let Err(err) = maybe_spill_table(current, &mut ctx).await {
+          if let Some(mut job) = job.take() {
+            let _ = job
+              .reply
+              .send(ParallelReply::Error {
+                kind: map_error(err),
+              })
+              .await;
+          }
+          continue;
+        }
+        let reply = ParallelReply::ChunkDone {
+          job_id,
+          overflow: current.overflow,
+        };
+        if current.reply.send(reply).await.is_err() {
+          job = None;
         }
       }
-      if let Err(err) = result {
-        if matches!(err, Error::Canceled) {
-          jobs.remove(&job_id);
-          return;
+      ParallelJob::Partial {
+        job_id: _,
+        group_bytes,
+      } => {
+        let Some(current) = job.as_mut() else {
+          continue;
+        };
+        let group_li = match decode_groups(&group_bytes) {
+          Ok(group_li) => group_li,
+          Err(err) => {
+            if let Some(mut job) = job.take() {
+              let _ = job
+                .reply
+                .send(ParallelReply::Error {
+                  kind: map_error(err),
+                })
+                .await;
+            }
+            continue;
+          }
+        };
+        if let Err(err) = merge_group_li(&mut current.table, group_li) {
+          if let Some(mut job) = job.take() {
+            let _ = job
+              .reply
+              .send(ParallelReply::Error {
+                kind: map_error(err),
+              })
+              .await;
+          }
+          continue;
         }
-        if let Some(job) = jobs.remove(&job_id) {
-          let _ = job.reply.send(ParallelReply::Error {
-            kind: map_error(err),
-          });
-        }
-        return;
-      }
-      let Some(job) = jobs.get_mut(&job_id) else {
-        return;
-      };
-      if let Err(err) = maybe_spill_table(job, ctx).await {
-        if let Some(job) = jobs.remove(&job_id) {
-          let _ = job.reply.send(ParallelReply::Error {
-            kind: map_error(err),
-          });
-        }
-        return;
-      }
-      let reply = ParallelReply::ChunkDone {
-        job_id,
-        overflow: job.overflow,
-      };
-      if job.reply.send(reply).is_err() {
-        jobs.remove(&job_id);
-      }
-    }
-    ParallelJob::Partial {
-      job_id,
-      group_bytes,
-    } => {
-      let Some(job) = jobs.get_mut(&job_id) else {
-        return;
-      };
-      let group_li = match decode_groups(&group_bytes) {
-        Ok(group_li) => group_li,
-        Err(err) => {
-          if let Some(job) = jobs.remove(&job_id) {
-            let _ = job.reply.send(ParallelReply::Error {
+        if let Err(err) = maybe_spill_table(current, &mut ctx).await
+          && let Some(mut job) = job.take()
+        {
+          let _ = job
+            .reply
+            .send(ParallelReply::Error {
               kind: map_error(err),
-            });
-          }
-          return;
+            })
+            .await;
         }
-      };
-      if let Err(err) = merge_group_li(&mut job.table, group_li) {
-        if let Some(job) = jobs.remove(&job_id) {
-          let _ = job.reply.send(ParallelReply::Error {
-            kind: map_error(err),
-          });
+      }
+      ParallelJob::Finish { job_id } => {
+        let Some(mut current) = job.take() else {
+          continue;
+        };
+        if let Err(err) = send_job_groups(job_id, worker_idx, &mut current, &mut ctx).await {
+          let _ = current
+            .reply
+            .send(ParallelReply::Error {
+              kind: map_error(err),
+            })
+            .await;
         }
-        return;
       }
-      if let Err(err) = maybe_spill_table(job, ctx).await
-        && let Some(job) = jobs.remove(&job_id)
-      {
-        let _ = job.reply.send(ParallelReply::Error {
-          kind: map_error(err),
-        });
-      }
+      _ => {}
     }
-    ParallelJob::Finish { job_id } => {
-      let Some(mut job) = jobs.remove(&job_id) else {
-        return;
-      };
-      if let Err(err) = send_job_groups(job_id, worker.worker_idx, &mut job, ctx).await {
-        let _ = job.reply.send(ParallelReply::Error {
-          kind: map_error(err),
-        });
-      }
-    }
-    _ => {}
   }
 }
 
@@ -713,6 +695,7 @@ async fn send_job_groups(
           group_bytes: raw,
           last: false,
         })
+        .await
         .is_err()
       {
         return Ok(());
@@ -729,18 +712,22 @@ async fn send_job_groups(
         group_bytes: raw,
         last: false,
       })
+      .await
       .is_err()
     {
       return Ok(());
     }
   }
   if !has_spill {
-    let _ = job.reply.send(ParallelReply::Done {
-      job_id,
-      worker: worker_idx,
-      group_bytes: Vec::new(),
-      last: true,
-    });
+    let _ = job
+      .reply
+      .send(ParallelReply::Done {
+        job_id,
+        worker: worker_idx,
+        group_bytes: Vec::new(),
+        last: true,
+      })
+      .await;
     return Ok(());
   }
   let Some(mut manager) = job.spill.take() else {
@@ -761,6 +748,7 @@ async fn send_job_groups(
           group_bytes: raw.as_slice().to_vec(),
           last: false,
         })
+        .await
         .is_err()
       {
         return Ok(());
@@ -768,16 +756,21 @@ async fn send_job_groups(
     }
   }
   drop(reader_li);
-  let _ = job.reply.send(ParallelReply::Done {
-    job_id,
-    worker: worker_idx,
-    group_bytes: Vec::new(),
-    last: true,
-  });
+  let _ = job
+    .reply
+    .send(ParallelReply::Done {
+      job_id,
+      worker: worker_idx,
+      group_bytes: Vec::new(),
+      last: true,
+    })
+    .await;
   Ok(())
 }
 
 /// Converts a compact worker error into a coordinator error.
+pub(crate) use crate::parallel::bus::run_worker;
+
 pub(crate) fn parallel_error(kind: ParallelError) -> Error {
   match kind {
     ParallelError::Canceled => Error::Canceled,

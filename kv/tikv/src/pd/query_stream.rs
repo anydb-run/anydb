@@ -22,7 +22,7 @@ use hio::{
   time::{timeout_at, try_now_ns},
 };
 
-use super::client_util::check_header;
+use super::{client::QUERY_RPC_TIMEOUT, client_util::check_header};
 use crate::error::{KvError, KvResult};
 
 /// Maximum lookups merged into one QueryRegion frame.
@@ -110,6 +110,8 @@ pub(super) trait QueryHost: Sized + 'static {
   fn query_candidate_li(&self) -> Vec<QueryCandidate>;
   /// Rediscovers the serving PD leader, router pool or TSO endpoints.
   fn query_refresh(&self) -> impl Future<Output = KvResult<()>>;
+  /// Cools down one failed router endpoint.
+  fn query_mark_failure(&self, _candidate: &QueryCandidate) {}
 }
 
 /// One persistent bidirectional stream bound to one candidate.
@@ -164,12 +166,15 @@ pub(super) async fn drive<H: QueryHost>(weak: Weak<H>, pipe: Rc<QueryPipe>) {
     if batch.is_empty() {
       continue;
     }
-    let deadline = batch
+    let now = now_ns();
+    let max_deadline = batch
       .iter()
       .map(|call| call.deadline_ns)
-      .min()
-      .unwrap_or_else(|| now_ns().saturating_add(1));
-    if deadline <= now_ns() {
+      .max()
+      .unwrap_or_else(|| now.saturating_add(1));
+    let timeout_cap = u64::try_from(QUERY_RPC_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+    let deadline = max_deadline.min(now.saturating_add(timeout_cap));
+    if deadline <= now {
       fail_calls(batch, &timeout_error());
       continue;
     }
@@ -185,6 +190,7 @@ pub(super) async fn drive<H: QueryHost>(weak: Weak<H>, pipe: Rc<QueryPipe>) {
           stream_li[idx] = Some(QueryStream { sender, receiver });
         }
         Err(error) => {
+          host.query_mark_failure(candidate);
           let error = KvError::from(error);
           retry_or_fail(&weak, &pipe, batch, &error, false).await;
           continue;
@@ -206,6 +212,7 @@ pub(super) async fn drive<H: QueryHost>(weak: Weak<H>, pipe: Rc<QueryPipe>) {
     };
     if let Err(error) = sent {
       stream_li[idx] = None;
+      host.query_mark_failure(candidate);
       retry_or_fail(&weak, &pipe, batch, &KvError::from(error), false).await;
       continue;
     }
@@ -236,6 +243,7 @@ pub(super) async fn drive<H: QueryHost>(weak: Weak<H>, pipe: Rc<QueryPipe>) {
         if is_timeout {
           fail_calls(batch, &error);
         } else {
+          host.query_mark_failure(candidate);
           retry_or_fail(&weak, &pipe, batch, &error, false).await;
         }
         continue;
@@ -243,19 +251,26 @@ pub(super) async fn drive<H: QueryHost>(weak: Weak<H>, pipe: Rc<QueryPipe>) {
     };
     if let Err(error) = check_header(resp.header.as_ref()) {
       stream_li[idx] = None;
+      host.query_mark_failure(candidate);
       retry_or_fail(&weak, &pipe, batch, &error, false).await;
       continue;
     }
     match split_response(&resp, &shape) {
       Ok(resp_li) => {
+        let now = now_ns();
         for (call, resp) in batch.into_iter().zip(resp_li) {
-          let _ = call.tx.try_send(Ok(resp));
+          if call.deadline_ns <= now {
+            let _ = call.tx.try_send(Err(timeout_error()));
+          } else {
+            let _ = call.tx.try_send(Ok(resp));
+          }
         }
       }
       Err(error) => {
         // A length mismatch means the stream delivered a frame that cannot
         // belong to this ordered request; discard the stream and retry once.
         stream_li[idx] = None;
+        host.query_mark_failure(candidate);
         retry_or_fail(&weak, &pipe, batch, &error, false).await;
       }
     }
@@ -277,9 +292,11 @@ fn take_batch(
   let mut key_bytes = 0_usize;
   let mut lookup_cnt = 0_usize;
   loop {
+    let now = now_ns();
     let next = {
       let mut queue = pipe.queue.borrow_mut();
       match queue.front() {
+        Some(call) if call.tx.is_closed() || call.deadline_ns <= now => queue.pop_front(),
         Some(call)
           if !batch.is_empty()
             && (lookup_cnt.saturating_add(call_lookup_cnt(call)) > MAX_BATCH_LOOKUP
@@ -287,12 +304,17 @@ fn take_batch(
         {
           None
         }
-        _ => queue.pop_front(),
+        Some(_) => queue.pop_front(),
+        None => None,
       }
     };
     let Some(call) = next else {
       break;
     };
+    if call.tx.is_closed() || call.deadline_ns <= now_ns() {
+      let _ = call.tx.try_send(Err(timeout_error()));
+      continue;
+    }
     if batch.is_empty() {
       header = call.header.clone();
     }
@@ -472,18 +494,16 @@ fn fail_all(pipe: &Rc<QueryPipe>, error: &KvError) {
 /// Drops closed or expired calls from the front of the queue.
 fn prune_queue(pipe: &Rc<QueryPipe>) {
   let now = now_ns();
-  loop {
-    let removed = {
-      let mut queue = pipe.queue.borrow_mut();
-      match queue.front() {
-        None => return,
-        Some(call) if call.tx.is_closed() || call.deadline_ns <= now => queue.pop_front(),
-        Some(_) => return,
-      }
-    };
-    let Some(call) = removed else {
+  let mut queue = pipe.queue.borrow_mut();
+  let len = queue.len();
+  for _ in 0..len {
+    let Some(call) = queue.pop_front() else {
       return;
     };
-    let _ = call.tx.try_send(Err(timeout_error()));
+    if call.tx.is_closed() || call.deadline_ns <= now {
+      let _ = call.tx.try_send(Err(timeout_error()));
+    } else {
+      queue.push_back(call);
+    }
   }
 }

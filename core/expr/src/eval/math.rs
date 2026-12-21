@@ -101,7 +101,7 @@ fn unary_float<'a>(arg_li: &[Datum<'a>], id: FuncId, apply: fn(f64) -> f64) -> R
   Ok(Datum::Float8(apply(as_f64(arg(arg_li, 0, id)?)?)))
 }
 
-/// `round`; `numeric` keeps its type and rounds half away from zero.
+/// `round`; `numeric` rounds half away from zero while `float8` uses IEEE 754 round-half-to-even.
 fn round<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   match arg(arg_li, 0, id)? {
     Datum::Numeric(value) if arg_li.len() == 1 => {
@@ -111,7 +111,7 @@ fn round<'a>(arg_li: &[Datum<'a>], id: FuncId, ctx: &'a EvalCtx<'a>) -> Result<D
       let scale = as_i64(arg(arg_li, 1, id)?)?;
       Ok(Datum::Numeric(ctx.alloc_numeric(value.round(scale))))
     }
-    value => Ok(Datum::Float8(as_f64(value)?.round())),
+    value => Ok(Datum::Float8(as_f64(value)?.round_ties_even())),
   }
 }
 

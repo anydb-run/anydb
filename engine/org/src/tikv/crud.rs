@@ -11,16 +11,16 @@
 use std::time::Instant;
 
 use anydb_base::{
-  DatabaseId, EngineKind, MetaUsageDelta, OrgId, PrefixRange, RoleId, TimeoutBudget,
-  TimeoutCeiling, Tso, next_key, record_meta_usage_delta,
+  EngineKind, OrgId, PrefixRange, TimeoutBudget, TimeoutCeiling, Tso, next_key,
 };
-use anydb_catalog::table_id_of;
-use anydb_kv::{GetReq, MutOp, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{REQUEST_SOURCE, TiKvOrgStore, is_conflict, retry_cas};
 
+mod member;
+mod meta;
 mod role;
 mod user;
 
@@ -32,19 +32,15 @@ use validate::{validate_role_limit, validate_role_update};
 use crate::{
   error::{Error, Result},
   key::{
-    SYS_ORG, SYS_ORG_ACL, SYS_ORG_ACL_DOC, SYS_ORG_ALLOC, SYS_ORG_BINDING, SYS_ORG_DB,
-    SYS_ORG_ROLE, acl_key, decode_u64_be, engine_alloc_key, org_binding_key, org_binding_org_key,
-    org_binding_org_prefix, org_destroy_key, org_id_of, org_key, org_main_prefix, org_name_key,
+    acl_key, decode_u64_be, engine_alloc_key, org_binding_key, org_binding_org_key,
+    org_binding_org_prefix, org_destroy_key, org_key, org_main_prefix, org_name_key,
     org_rbac_fence_key, org_role_key, org_role_member_key, org_role_member_org_prefix,
     org_role_member_prefix, org_role_member_rev_key, org_role_member_rev_prefix, org_role_name_key,
     parse_acl_key, parse_org_binding_org_key, parse_org_key, parse_role_member_key,
     platform_binding_key,
   },
-  model::{EnabledEngineSet, EngineAllocation, OrgMeta, OrgMetaRow, OrgRole, RoleMember},
+  model::{EnabledEngineSet, EngineAllocation, OrgMeta, OrgMetaRow, OrgRole},
 };
-
-/// Rows read by one membership scan round trip.
-const MEMBER_SCAN_LIMIT: u32 = 512;
 
 fn insert_org(meta: &OrgMeta, main_key: &[u8], name_key: &[u8]) -> Result<Vec<MutationEntry>> {
   let row = OrgMetaRow {
@@ -58,108 +54,7 @@ fn insert_org(meta: &OrgMeta, main_key: &[u8], name_key: &[u8]) -> Result<Vec<Mu
   ])
 }
 
-/// Whether an org key belongs to a billed control-plane metadata table.
-fn org_meta_table(key: &[u8]) -> bool {
-  let Some(table_id) = table_id_of(key) else {
-    return false;
-  };
-  matches!(
-    table_id,
-    SYS_ORG
-      | SYS_ORG_ALLOC
-      | SYS_ORG_ROLE
-      | SYS_ORG_ACL
-      | SYS_ORG_BINDING
-      | SYS_ORG_ACL_DOC
-      | SYS_ORG_DB
-  )
-}
-
-/// Converts one byte count to a non-negative `i64` with saturation.
-fn clamp_org_meta_byte(byte: usize) -> i64 {
-  i64::try_from(byte).unwrap_or(i64::MAX)
-}
-
-/// Builds one org control-plane delta from tracked mutations and old values.
-fn org_meta_delta(
-  mutation_li: &[MutationEntry],
-  tracked_li: &[(usize, &[u8])],
-  old_li: &[Option<Vec<u8>>],
-) -> Option<(OrgId, MetaUsageDelta)> {
-  let org_id = tracked_li
-    .iter()
-    .find_map(|(_, key)| org_id_of(key))
-    .or_else(|| mutation_li.iter().find_map(|entry| org_id_of(&entry.key)))?;
-  let mut total = MetaUsageDelta::default();
-  for ((index, _key), old) in tracked_li.iter().zip(old_li) {
-    let Some(entry) = mutation_li.get(*index) else {
-      continue;
-    };
-    let old_len = old.as_ref().map_or(0, Vec::len);
-    let (byte_delta, exist_delta) = match entry.op {
-      MutOp::Put => {
-        let new_len = entry.key.len().saturating_add(entry.value.len());
-        (
-          clamp_org_meta_byte(new_len).saturating_sub(clamp_org_meta_byte(old_len)),
-          i64::from(old.is_none()),
-        )
-      }
-      MutOp::Delete if old.is_some() => {
-        let old_byte = entry.key.len().saturating_add(old_len);
-        (clamp_org_meta_byte(old_byte).saturating_neg(), -1)
-      }
-      _ => continue,
-    };
-    if byte_delta == 0 && exist_delta == 0 {
-      continue;
-    }
-    total.meta_byte_delta = total.meta_byte_delta.saturating_add(byte_delta);
-    total.obj_cnt_delta = total.obj_cnt_delta.saturating_add(exist_delta);
-  }
-  (!total.is_zero()).then_some((org_id, total))
-}
-
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
-  /// Commits one mutation list and reports its committed metadata delta.
-  pub(crate) async fn mutate_meta(
-    &self,
-    start_ts: u64,
-    mutation_li: Vec<MutationEntry>,
-    primary: &[u8],
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
-    let tracked_li: Vec<(usize, &[u8])> = mutation_li
-      .iter()
-      .enumerate()
-      .filter(|(_, entry)| {
-        matches!(entry.op, MutOp::Put | MutOp::Delete) && org_meta_table(entry.key.as_slice())
-      })
-      .map(|(index, entry)| (index, entry.key.as_slice()))
-      .collect();
-    let old_li = if tracked_li.is_empty() {
-      Vec::new()
-    } else {
-      let key_li = tracked_li.iter().map(|(_, key)| (*key).to_vec()).collect();
-      self
-        .backend
-        .get(GetReq {
-          key_li,
-          ts: start_ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: Some(REQUEST_SOURCE.into()),
-        })
-        .await?
-    };
-    let delta = org_meta_delta(&mutation_li, &tracked_li, &old_li);
-    let commit_ts = self.mutate(start_ts, mutation_li, primary, budget).await?;
-    if let Some((org_id, delta)) = delta {
-      record_meta_usage_delta(org_id, DatabaseId::new(0), delta);
-    }
-    Ok(commit_ts)
-  }
-
   /// Upserts one org primary row and its routing-name index.
   ///
   /// A rename deletes the old index row and inserts the new one with
@@ -634,240 +529,4 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     Ok(Some(Tso::new(commit_ts)))
   }
 
-  /// Grants `member.role_id` to `member.member_id` with both edges atomically.
-  ///
-  /// The org RBAC fence row is written in the same transaction, so concurrent
-  /// inheritance writers conflict and retry instead of forming a write-skew
-  /// cycle from disjoint edge locks.
-  pub async fn grant_role_member(&self, member: &RoleMember, budget: TimeoutBudget) -> Result<Tso> {
-    let mut attempt = 1;
-    loop {
-      let start_ts = self.backend.tso().await?;
-      self.active_org_at(member.org_id, start_ts, budget).await?;
-      let role_key = org_role_key(member.org_id, member.engine, member.role_id);
-      let member_key = org_role_key(member.org_id, member.engine, member.member_id);
-      if self.get_one(&role_key, start_ts, budget).await?.is_none() {
-        return Err(Error::RoleNotFound {
-          org_id: member.org_id,
-          role_id: member.role_id,
-        });
-      }
-      if self.get_one(&member_key, start_ts, budget).await?.is_none() {
-        return Err(Error::RoleNotFound {
-          org_id: member.org_id,
-          role_id: member.member_id,
-        });
-      }
-      if self.creates_cycle(member, start_ts, budget).await? {
-        return Err(Error::InvalidRole {
-          reason: "role membership cycle",
-        });
-      }
-      let forward = org_role_member_key(
-        member.org_id,
-        member.engine,
-        member.role_id,
-        member.member_id,
-      );
-      let reverse = org_role_member_rev_key(
-        member.org_id,
-        member.engine,
-        member.member_id,
-        member.role_id,
-      );
-      let mutation_li = vec![
-        MutationEntry::lock(&org_key(member.org_id)).with_assertion(Assertion::Exist),
-        MutationEntry::put(&org_rbac_fence_key(member.org_id), &start_ts.to_be_bytes()),
-        MutationEntry::lock(&role_key),
-        MutationEntry::lock(&member_key),
-        MutationEntry::put(&forward, &member.encode_flag()),
-        MutationEntry::put(&reverse, &[]),
-      ];
-      match self
-        .mutate_meta(start_ts, mutation_li, &forward, budget)
-        .await
-      {
-        Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
-        Err(err) => retry_cas(&mut attempt, err, budget).await?,
-      }
-    }
-  }
-
-  /// Revokes one membership edge and both of its index directions.
-  pub async fn revoke_role_member(
-    &self,
-    org_id: OrgId,
-    engine: EngineKind,
-    role_id: RoleId,
-    member_id: RoleId,
-    budget: TimeoutBudget,
-  ) -> Result<Tso> {
-    let mut attempt = 1;
-    loop {
-      let start_ts = self.backend.tso().await?;
-      self.active_org_at(org_id, start_ts, budget).await?;
-      let forward = org_role_member_key(org_id, engine, role_id, member_id);
-      let reverse = org_role_member_rev_key(org_id, engine, member_id, role_id);
-      let mutation_li = vec![
-        MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
-        MutationEntry::put(&org_rbac_fence_key(org_id), &start_ts.to_be_bytes()),
-        MutationEntry::delete(&forward),
-        MutationEntry::delete(&reverse),
-      ];
-      match self
-        .mutate_meta(start_ts, mutation_li, &forward, budget)
-        .await
-      {
-        Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
-        Err(err) => retry_cas(&mut attempt, err, budget).await?,
-      }
-    }
-  }
-
-  /// Lists every membership edge of one org.
-  pub async fn list_role_member_li(
-    &self,
-    org_id: OrgId,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<RoleMember>> {
-    let read_ts = self.backend.tso().await?;
-    let pair_li = self
-      .scan_all(org_role_member_org_prefix(org_id), read_ts, budget)
-      .await?;
-    let mut member_li = Vec::with_capacity(pair_li.len());
-    for (key, raw) in pair_li {
-      let Some((key_org, engine, role_id, member_id, rev)) = parse_role_member_key(&key) else {
-        return Err(Error::CorruptKey);
-      };
-      if key_org != org_id || rev {
-        return Err(Error::CorruptKey);
-      }
-      member_li.push(RoleMember::decode_flag(
-        key_org, engine, role_id, member_id, &raw,
-      )?);
-    }
-    Ok(member_li)
-  }
-
-  /// Walks the forward edges of `member_id` to reject a cycle.
-  async fn creates_cycle(
-    &self,
-    member: &RoleMember,
-    read_ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    if member.role_id == member.member_id {
-      return Ok(true);
-    }
-    let mut visited = HashSet::with_capacity(16);
-    let mut pending = vec![member.member_id];
-    while let Some(current) = pending.pop() {
-      if !visited.insert(current) {
-        continue;
-      }
-      let prefix = org_role_member_prefix(member.org_id, member.engine, current);
-      let mut begin = prefix.clone();
-      let end = PrefixRange::new(&prefix)
-        .end()
-        .map(<[u8]>::to_vec)
-        .unwrap_or_default();
-      loop {
-        let pair_li = self
-          .backend
-          .scan(ScanReq {
-            begin: begin.clone(),
-            end: end.clone(),
-            limit: MEMBER_SCAN_LIMIT,
-            ts: read_ts,
-            mode: ReadMode::Leader,
-            busy_threshold_ms: 0,
-            not_fill_cache: true,
-            request_source: REQUEST_SOURCE.into(),
-            budget,
-            now: Instant::now(),
-          })
-          .await?;
-        let cnt = pair_li.len();
-        for (key, _) in &pair_li {
-          let Some((_, _, _, granted, rev)) = parse_role_member_key(key) else {
-            return Err(Error::CorruptKey);
-          };
-          if rev {
-            continue;
-          }
-          if granted == member.role_id {
-            return Ok(true);
-          }
-          pending.push(granted);
-        }
-        let Some((last, _)) = pair_li.last() else {
-          break;
-        };
-        begin = next_key(last);
-        if cnt < MEMBER_SCAN_LIMIT as usize {
-          break;
-        }
-      }
-    }
-    Ok(false)
-  }
-
-  /// Maps a create-role conflict to the exact role diagnostic.
-  async fn map_create_role_conflict(
-    &self,
-    error: Error,
-    role: &OrgRole,
-    budget: TimeoutBudget,
-  ) -> Result<Tso> {
-    if !is_conflict(&error) {
-      return Err(error);
-    }
-    if self
-      .get_role_by_name(role.org_id, role.engine, role.name.as_str(), budget)
-      .await?
-      .is_some()
-      || self
-        .get_role(role.org_id, role.engine, role.role_id, budget)
-        .await?
-        .is_some()
-    {
-      return Err(Error::RoleExists {
-        org_id: role.org_id,
-        name: role.name.to_string(),
-      });
-    }
-    Err(error)
-  }
-
-  /// Maps an alter-role conflict to the exact role diagnostic.
-  async fn map_alter_role_conflict(
-    &self,
-    error: Error,
-    role: &OrgRole,
-    budget: TimeoutBudget,
-  ) -> Result<Tso> {
-    if !is_conflict(&error) {
-      return Err(error);
-    }
-    if self
-      .get_role(role.org_id, role.engine, role.role_id, budget)
-      .await?
-      .is_none()
-    {
-      return Err(Error::RoleNotFound {
-        org_id: role.org_id,
-        role_id: role.role_id,
-      });
-    }
-    match self
-      .get_role_by_name(role.org_id, role.engine, role.name.as_str(), budget)
-      .await?
-    {
-      Some(other) if other.role_id != role.role_id => Err(Error::RoleExists {
-        org_id: role.org_id,
-        name: role.name.to_string(),
-      }),
-      _ => Err(error),
-    }
-  }
 }

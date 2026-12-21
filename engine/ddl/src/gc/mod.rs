@@ -10,7 +10,9 @@
 
 use std::time::Instant;
 
-use anydb_base::{KeyspaceSlot, TSO_LOGICAL_BIT, TimeoutBudget, next_key, strinc};
+use anydb_base::{
+  KeyspaceSlot, TSO_LOGICAL_BIT, TimeoutBudget, is_valid_phys_extent_range, next_key, strinc,
+};
 use anydb_catalog::{
   FIRST_USER_PHYS_TABLE_ID, SYS_GC_LEASE_TABLE, commit_mutation_li, commit_mutation_li_at,
   gc_task_done_key, gc_task_final_prefix, gc_task_key, gc_task_open_key, gc_task_open_prefix,
@@ -32,7 +34,7 @@ mod drain;
 mod lock;
 mod task;
 mod usage;
-pub use task::{GcPrefix, GcTask, ValkeyGcTarget};
+pub use task::{GcPrefix, GcTask, GcTaskCtx, ValkeyGcTarget};
 
 /// One half-open logical range.
 pub type GcRange = (Vec<u8>, Vec<u8>);
@@ -151,26 +153,6 @@ pub fn extent_range(start_phys_id: i64, end_phys_id: i64) -> GcRange {
   (table_range(start_phys_id).0, table_range(end_phys_id).0)
 }
 
-/// Exclusive end of the allocator-issued contiguous extent starting at `start`.
-fn expected_extent_end(start: i64) -> Option<i64> {
-  if start < FIRST_USER_PHYS_TABLE_ID {
-    return None;
-  }
-  const SIZE_LI: [i64; 5] = [64, 256, 1_024, 4_096, 65_536];
-  const BAND_END: i64 = 1_i64 << 30;
-  let mut boundary = FIRST_USER_PHYS_TABLE_ID;
-  for size in SIZE_LI {
-    if start == boundary {
-      return start.checked_add(size).filter(|end| *end <= BAND_END);
-    }
-    boundary = boundary.checked_add(size)?;
-  }
-  if start < boundary || (start - boundary) % 65_536 != 0 {
-    return None;
-  }
-  start.checked_add(65_536).filter(|end| *end <= BAND_END)
-}
-
 /// Range of one physical table.
 ///
 /// `table_range` already covers rows, secondary indexes and SSI epochs because
@@ -197,11 +179,12 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
   }
   let expected = sql_range_end(start).ok_or(Error::UnsafeRange("malformed table range"))?;
   if end != expected.as_slice() {
-    let extent_ok = end
-      .strip_prefix(&[TABLE_PREFIX])
-      .filter(|raw| raw.len() == ID_LEN)
-      .and_then(|raw| decode_i64(raw).ok())
-      .is_some_and(|end_id| expected_extent_end(table) == Some(end_id));
+    let extent_ok = raw.len() == ID_LEN
+      && end
+        .strip_prefix(&[TABLE_PREFIX])
+        .filter(|tail| tail.len() == ID_LEN)
+        .and_then(|tail| decode_i64(tail).ok())
+        .is_some_and(|end_id| is_valid_phys_extent_range(table, end_id, min_phys_table_id));
     if !extent_ok {
       return Err(Error::UnsafeRange(
         "range end does not match the table interval",
@@ -233,23 +216,26 @@ fn validate_task(task: &GcTask) -> Result<()> {
   {
     return Err(Error::UnsafeRange("valkey GC task uses the reserved org"));
   }
+  if let GcPrefix::SqlExtent {
+    start_phys_id,
+    end_phys_id,
+  } = task.prefix
+    && !is_valid_phys_extent_range(start_phys_id, end_phys_id, FIRST_USER_PHYS_TABLE_ID)
+  {
+    return Err(Error::UnsafeRange("invalid physical extent GC range"));
+  }
   let (prefix_start, prefix_end) = task.prefix.bounds(task.org_id);
   if prefix_start >= prefix_end {
     return Err(Error::UnsafeRange("empty GC safe prefix"));
   }
-  let range_upper = match task.prefix {
-    GcPrefix::Sql(_) => vec![TABLE_PREFIX + 1],
-    GcPrefix::SqlUsage { .. }
-    | GcPrefix::Valkey { .. }
-    | GcPrefix::ValkeyGen { .. } => prefix_end.clone(),
-  };
+  let range_upper = prefix_end.clone();
   for (start, end) in &task.range_li {
     if start.is_empty() || end.is_empty() || start >= end {
       return Err(Error::UnsafeRange("range must be a non-empty interval"));
     }
     let start_ok = match task.prefix {
-      GcPrefix::Sql(_) => start == &prefix_start,
-      GcPrefix::SqlUsage { .. } => start >= &prefix_start && end <= &prefix_end,
+      GcPrefix::Sql(_) | GcPrefix::SqlUsage { .. } => start >= &prefix_start && end <= &prefix_end,
+      GcPrefix::SqlExtent { .. } => start == &prefix_start && end == &prefix_end,
       GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => start >= &prefix_start,
     };
     if !start_ok || end > &range_upper {
@@ -258,7 +244,9 @@ fn validate_task(task: &GcTask) -> Result<()> {
       ));
     }
     match task.prefix {
-      GcPrefix::Sql(_) => validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?,
+      GcPrefix::Sql(_) | GcPrefix::SqlExtent { .. } => {
+        validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?;
+      }
       GcPrefix::SqlUsage { .. } => {}
       GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => {
         if start != &prefix_start || end != &prefix_end {

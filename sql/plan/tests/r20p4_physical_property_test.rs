@@ -1,6 +1,6 @@
 //! Tests for `r20p4`: explicit `PhysicalProperty` propagation, mixed-direction
 //! group prefix streaming, multi-column composite PK/index `Sort` elimination,
-//! and order-preserving chain penetration across `Sort`/`StreamAgg`/`MergeJoin`/`IndexJoin`.
+//! and the non-swapping join ordering contract.
 
 use std::error;
 
@@ -14,8 +14,8 @@ use anydb_plan::{
   opt::{
     JoinKindPlan, LocalExec, ReorderReport, SplitterCtx, TiKvExec, TiKvPushdownSplitter,
     order::{
-      PhysicalProperty, SortItem, derive_physical_property, elide_redundant_sort, input_sorted,
-      order_satisfies_group, resolve_group_order_with_report, resolve_sort_with_report,
+      PhysicalProperty, SortItem, order_satisfies_group, resolve_group_order_with_report,
+      resolve_sort_with_report,
     },
   },
 };
@@ -170,64 +170,13 @@ fn physical_property_satisfies_mixed_dir_group_and_fixed_cols() {
 }
 
 #[test]
-fn order_chain_penetrates_sort_stream_agg_and_merge_or_index_join() -> TestResult {
-  // Sort(outer: c0 ASC) -> Sort(inner: c0 ASC, c1 DESC) -> Scan
-  let mut plan = PlanIr::new();
-  let scan = push_scan(&mut plan, &[1, 2], Some(0), None, Vec::new())?;
-  let c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
-  let c1 = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, false))?;
-  let s_in = plan.mark_sort_key();
-  plan.push_sort_key(SortKey { expr: c0, dir: SortDir::Asc, null_order: NullOrder::First })?;
-  plan.push_sort_key(SortKey { expr: c1, dir: SortDir::Desc, null_order: NullOrder::Last })?;
-  let inner_keys = plan.sort_range_tail(s_in)?;
-  let inner_sort = plan.push_node(PlanNode::Sort { input: scan, key_li: inner_keys })?;
-  let s_out = plan.mark_sort_key();
-  plan.push_sort_key(SortKey { expr: c0, dir: SortDir::Asc, null_order: NullOrder::First })?;
-  let outer_keys = plan.sort_range_tail(s_out)?;
-  let outer_sort = plan.push_node(PlanNode::Sort { input: inner_sort, key_li: outer_keys.clone() })?;
-  plan.root = outer_sort;
-
-  // Derived property keeps mixed directions from inner Sort.
-  let prop = derive_physical_property(&plan.as_ref(), inner_sort, None, &|_| NullOrder::Last)
-    .ok_or("expected derived property from Sort")?;
-  assert_eq!(prop.sort_item_li.len(), 2);
-  assert_eq!(prop.sort_item_li[0].dir, SortDir::Asc);
-  assert_eq!(prop.sort_item_li[1].dir, SortDir::Desc);
-
-  // Outer Sort is elided while inner Sort stays intact.
-  elide_redundant_sort(&mut plan, |_| NullOrder::Last);
-  assert_eq!(plan.root, inner_sort);
-
-  // GroupOrderContract over mixed-direction Sort is guaranteed.
-  let grp_contract = resolve_group_order_with_report(&plan.as_ref(), inner_sort, &[c0, c1], None)
-    .ok_or("expected guaranteed GroupOrderContract")?;
-  assert!(grp_contract.is_guaranteed());
-
-  // Sort -> StreamAgg -> Scan(pk: c1, c2) penetrates Aggregate and verifies both.
-  let mut plan = PlanIr::new();
+fn join_order_contract_accepts_only_non_swapping_pk_lookup() -> TestResult {
   let pk_asc = ScanOrder {
     key_li: vec![
       key(1, SortDir::Asc, NullOrder::First, false),
       key(2, SortDir::Asc, NullOrder::First, false),
     ],
   };
-  let scan = push_scan(&mut plan, &[1, 2], Some(0), None, vec![pk_asc.clone()])?;
-  let c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
-  let c1 = plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, false))?;
-  let agg = push_agg(&mut plan, scan, &[c0, c1])?;
-  let sort_start = plan.mark_sort_key();
-  plan.push_sort_key(SortKey { expr: c0, dir: SortDir::Asc, null_order: NullOrder::Last })?;
-  let keys = plan.sort_range_tail(sort_start)?;
-  let key_slice = plan.sort_key_li[keys.start as usize..keys.end as usize].to_vec();
-  assert!(input_sorted(&plan.as_ref(), agg, &key_slice, &|_| NullOrder::Last));
-  // Wrong leading column must not bypass Sort.
-  let bad_start = plan.mark_sort_key();
-  plan.push_sort_key(SortKey { expr: c1, dir: SortDir::Asc, null_order: NullOrder::Last })?;
-  let bad_keys = plan.sort_range_tail(bad_start)?;
-  let bad_slice = plan.sort_key_li[bad_keys.start as usize..bad_keys.end as usize].to_vec();
-  assert!(!input_sorted(&plan.as_ref(), agg, &bad_slice, &|_| NullOrder::Last));
-
-  // MergeJoin / IndexJoin in ReorderReport propagate left order; HashJoin does not.
   let mut plan = PlanIr::new();
   let left = push_scan(&mut plan, &[1, 2], Some(0), None, vec![pk_asc.clone()])?;
   let right = push_scan(&mut plan, &[10], Some(0), None, Vec::new())?;
@@ -242,22 +191,56 @@ fn order_chain_penetrates_sort_stream_agg_and_merge_or_index_join() -> TestResul
   let proj = plan.push_node(PlanNode::Project { input: join_id, item_li: p0..p0 + 1 })?;
   let sort_key = SortKey { expr: c0, dir: SortDir::Asc, null_order: NullOrder::Last };
 
-  // Without report (possible HashJoin), propagation is refused.
+  // Without report no join algorithm is known to preserve left order.
   assert!(resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], None, &|_| NullOrder::Last).is_none());
 
+  // MergeJoin has no executor, so its old order-preservation claim is refused.
   let mut merge_report = ReorderReport::default();
   merge_report.join_kind_li.insert(join_id, JoinKindPlan::MergeJoin);
-  let contract = resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], Some(&merge_report), &|_| NullOrder::Last)
-    .ok_or("expected MergeJoin sort propagation")?;
-  assert_eq!(contract.leaf(), left);
-  assert!(contract.accepts(&pk_asc));
+  assert!(resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], Some(&merge_report), &|_| NullOrder::Last).is_none());
 
+  // Left/semi PkLookupJoin lowers without swapping output and keeps left order.
   let mut index_report = ReorderReport::default();
   index_report.index_join_li.insert(join_id);
   let contract = resolve_sort_with_report(&plan.as_ref(), proj, &[sort_key], Some(&index_report), &|_| NullOrder::Last)
-    .ok_or("expected IndexJoin sort propagation")?;
+    .ok_or("expected PkLookupJoin sort propagation")?;
   assert_eq!(contract.leaf(), left);
   assert!(contract.accepts(&pk_asc));
+
+  // Inner PkLookupJoin may swap output sides, so left order must not propagate.
+  let mut inner_plan = PlanIr::new();
+  let inner_left = push_scan(&mut inner_plan, &[1, 2], Some(0), None, vec![pk_asc])?;
+  let inner_right = push_scan(&mut inner_plan, &[10], Some(0), None, Vec::new())?;
+  let inner_join = inner_plan.push_node(PlanNode::Join(JoinNode {
+    kind: JoinKind::Inner,
+    left: inner_left,
+    right: inner_right,
+    on: None,
+  }))?;
+  let inner_c0 = inner_plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
+  let inner_item = inner_plan.push_project_item(ProjectItem { expr: inner_c0, name_id: 0 })?;
+  let inner_proj = inner_plan.push_node(PlanNode::Project {
+    input: inner_join,
+    item_li: inner_item..inner_item + 1,
+  })?;
+  let inner_key = SortKey { expr: inner_c0, dir: SortDir::Asc, null_order: NullOrder::Last };
+  let mut inner_report = ReorderReport::default();
+  inner_report.index_join_li.insert(inner_join);
+  assert!(resolve_sort_with_report(&inner_plan.as_ref(), inner_proj, &[inner_key], Some(&inner_report), &|_| NullOrder::Last).is_none());
+
+  // A guaranteed Sort still satisfies a group-order contract.
+  let mut sort_plan = PlanIr::new();
+  let sort_scan = push_scan(&mut sort_plan, &[1, 2], Some(0), None, Vec::new())?;
+  let sc0 = sort_plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, false))?;
+  let sc1 = sort_plan.push_expr(ExprNode::Column(1), ty(SqlType::Int8, false))?;
+  let s_in = sort_plan.mark_sort_key();
+  sort_plan.push_sort_key(SortKey { expr: sc0, dir: SortDir::Asc, null_order: NullOrder::First })?;
+  sort_plan.push_sort_key(SortKey { expr: sc1, dir: SortDir::Desc, null_order: NullOrder::Last })?;
+  let inner_keys = sort_plan.sort_range_tail(s_in)?;
+  let inner_sort = sort_plan.push_node(PlanNode::Sort { input: sort_scan, key_li: inner_keys })?;
+  let grp_contract = resolve_group_order_with_report(&sort_plan.as_ref(), inner_sort, &[sc0, sc1], None)
+    .ok_or("expected guaranteed GroupOrderContract")?;
+  assert!(grp_contract.is_guaranteed());
   Ok(())
 }
 

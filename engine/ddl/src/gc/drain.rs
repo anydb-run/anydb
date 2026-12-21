@@ -525,7 +525,10 @@ impl GcQueue {
     start: &[u8],
     end: &[u8],
   ) -> Result<bool> {
-    if !matches!(retire.task.prefix, GcPrefix::Sql(_)) {
+    if !matches!(
+      retire.task.prefix,
+      GcPrefix::Sql(_) | GcPrefix::SqlExtent { .. }
+    ) {
       return Ok(false);
     }
     let ts = retire.backend.tso().await?;

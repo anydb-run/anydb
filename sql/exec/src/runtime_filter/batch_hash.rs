@@ -572,7 +572,8 @@ impl RuntimeFilter {
   ///
   /// Bloom construction streams hashes into a raw byte filter; exceeding the
   /// temporary memory budget disables the optimization instead of failing.
-  pub(crate) fn build_from_col_chunks(
+  #[doc(hidden)]
+  pub fn build_from_col_chunks(
     chunk_li: &[DataChunk],
     col: usize,
     cfg: FilterBuildCfg,
@@ -735,31 +736,3 @@ impl RuntimeFilter {
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use core::mem::size_of;
-
-  use anydb_base::{OwnedDatum, SqlType};
-
-  use super::{DataChunk, FilterBuildCfg, MAX_BLOOM_KEY_CNT, RuntimeFilter};
-  use crate::error::Result;
-
-  #[test]
-  fn bf8_columnar_budget_counts_growth_and_scratch() -> Result<()> {
-    let row_cnt = MAX_BLOOM_KEY_CNT.saturating_add(1);
-    let row_li: Vec<_> = (0..row_cnt)
-      .map(|value| vec![OwnedDatum::Int8(value as i64)])
-      .collect();
-    let chunk = DataChunk::from_row_iter(vec![SqlType::Int8], row_li)?;
-    let cfg = FilterBuildCfg {
-      ty: SqlType::Int8,
-      collation_is_binary: true,
-      exact_int_hash: true,
-      build_has_null: false,
-      budget_byte: row_cnt.saturating_mul(size_of::<u64>()),
-    };
-    let filter = RuntimeFilter::build_from_col_chunks(&[chunk], 0, cfg)?;
-    assert!(!filter.is_enabled());
-    Ok(())
-  }
-}

@@ -1,6 +1,9 @@
 //! Regression coverage for independent ledgers, three-tier summaries and lazy settlement.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  slice::from_ref,
+};
 use std::{error, result::Result as StdResult};
 
 use anydb_base::{
@@ -13,305 +16,34 @@ use anydb_usage::{
   LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch, LocalUsageMap, META_LEDGER_KEY_LEN,
   META_VALUE_LEN, MONTH_SUMMARY_VALUE_LEN, MonthSummary, ORG_SPACE_VALUE_LEN, OrgSpaceSummary,
   RAW_KEY_LEN, RAW_VALUE_LEN, RawUsageKey, Result, SYS_USAGE_RAW_HOURLY, TiKvUsageStore,
-  USER_SPACE_VALUE_LEN, USER_SUMMARY_KEY_LEN, UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageRow,
-  UsageRow as RowAlias, UsageStore, UsageTarget, UserSpaceSummary, channel_pair, current_hour_ms,
-  db_summary_key,
-  decode_db_summary_key as decode_db_key, decode_meta_delta, decode_meta_ledger_key,
-  decode_raw_delta, decode_raw_hourly_key, decode_user_summary_key, encode_meta_delta,
-  encode_raw_delta, meta_ledger_key, meta_retention_range, month_end_hour, month_of_hour,
-  month_start_hour, next_month, org_summary_key, prev_month, raw_hour_range, raw_hourly_key,
-  raw_retention_range, table_range, user_summary_key,
+  USER_SPACE_VALUE_LEN, USER_SUMMARY_KEY_LEN, UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageCtx,
+  UsageRow, UsageRow as RowAlias, UsageStore, UsageTarget, UserSpaceSummary, channel_pair,
+  current_hour_ms, db_summary_key, decode_db_summary_key as decode_db_key, decode_meta_delta,
+  decode_meta_ledger_key, decode_raw_delta, decode_raw_hourly_key, decode_user_summary_key,
+  encode_meta_delta, encode_raw_delta, meta_ledger_key, meta_retention_range, month_end_hour,
+  month_of_hour, month_start_hour, next_month, org_summary_key, prev_month, raw_hour_range,
+  raw_hourly_key, raw_retention_range, table_range, user_summary_key,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 
-type TestResult = StdResult<(), Box<dyn error::Error>>;
+#[path = "raw_usage/support.rs"]
+mod support;
 
-struct MemoryStore {
-  epoch_calls: Cell<u32>,
-  fail_next: Cell<bool>,
-  rows: RefCell<Vec<UsageRow>>,
-}
+use support::*;
 
-impl MemoryStore {
-  fn new() -> Self {
-    Self {
-      epoch_calls: Cell::new(0),
-      fail_next: Cell::new(false),
-      rows: RefCell::default(),
-    }
-  }
-}
-
-impl UsageStore for MemoryStore {
-  async fn writer_epoch(&self) -> Result<u64> {
-    self.epoch_calls.set(self.epoch_calls.get() + 1);
-    Ok(42)
-  }
-
-  async fn write_target(
-    &self,
-    target: UsageTarget,
-    row_li: &[UsageRow],
-    _budget: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> Result<()> {
-    if self.fail_next.replace(false) {
-      return Err(Error::InvalidUsage);
-    }
-    self
-      .rows
-      .borrow_mut()
-      .extend(row_li.iter().filter(|row| row.target == target).cloned());
-    Ok(())
-  }
-
-  async fn scan_range(
-    &self,
-    _target: UsageTarget,
-    _range: &KeyRange,
-    _budget: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> Result<Vec<RowAlias>> {
-    Ok(Vec::new())
-  }
-
-  async fn delete_range(
-    &self,
-    _target: UsageTarget,
-    _range: &KeyRange,
-    _budget: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> Result<()> {
-    Ok(())
-  }
-}
-
-fn empty_budget() -> TimeoutBudget {
-  TimeoutBudget::empty()
-}
-
-fn test_abort() -> (AbortSource, AbortToken) {
-  let source = AbortSource::new();
-  let token = source.token();
-  (source, token)
-}
-
-fn raw_row(
+fn usage_ctx<'a>(
   target: UsageTarget,
-  hour: u64,
-  org: u64,
-  db: u64,
-  user: u64,
-  delta: RawUsageDelta,
-) -> UsageRow {
-  UsageRow {
+  org_id: OrgId,
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+) -> UsageCtx<'a> {
+  UsageCtx {
     target,
-    key: raw_hourly_key(&RawUsageKey {
-      hour,
-      org_id: org,
-      db_id: db,
-      user_id: user,
-      node_id: 1,
-      boot_epoch: 2,
-    }),
-    value: KeyBuf::from_vec(encode_raw_delta(delta).to_vec()),
+    org_id,
+    budget,
+    abort,
   }
-}
-
-fn meta_row(target: UsageTarget, hour: u64, org: u64, db: u64, delta: MetaUsageDelta) -> UsageRow {
-  UsageRow {
-    target,
-    key: meta_ledger_key(&anydb_usage::MetaUsageKey {
-      hour,
-      org_id: org,
-      db_id: db,
-      node_id: 1,
-      boot_epoch: 2,
-    }),
-    value: KeyBuf::from_vec(encode_meta_delta(delta).to_vec()),
-  }
-}
-
-async fn open_store() -> Result<(MockCluster, TiKvUsageStore<MockTiKvClient>)> {
-  let cluster = MockCluster::new();
-  cluster.add_keyspace("anydb_pg");
-  let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-  let engine = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb_pg")?);
-  Ok((
-    cluster,
-    TiKvUsageStore::new(sys).with_engine(EngineKind::Pg, engine),
-  ))
-}
-
-#[test]
-fn raw_meta_and_summary_layouts_are_fixed_width() {
-  let raw_key = raw_hourly_key(&RawUsageKey {
-    hour: 9,
-    org_id: 3,
-    db_id: 5,
-    user_id: 7,
-    node_id: 11,
-    boot_epoch: 13,
-  });
-  assert_eq!(raw_key.len(), RAW_KEY_LEN);
-  let decoded = decode_raw_hourly_key(&raw_key).expect("valid raw key");
-  assert_eq!((decoded.org_id, decoded.db_id, decoded.user_id), (3, 5, 7));
-  assert_eq!((decoded.node_id, decoded.boot_epoch), (11, 13));
-
-  let delta = RawUsageDelta::new(13, 17, -42).with_io_byte(1_001, 2_002);
-  let encoded = encode_raw_delta(delta);
-  assert_eq!(encoded.len(), RAW_VALUE_LEN);
-  assert_eq!(decode_raw_delta(&encoded).expect("valid raw value"), delta);
-  assert!(matches!(
-    decode_raw_delta(&encoded[..RAW_VALUE_LEN - 1]),
-    Err(Error::CorruptValue)
-  ));
-
-  let meta_key = meta_ledger_key(&anydb_usage::MetaUsageKey {
-    hour: 9,
-    org_id: 3,
-    db_id: 5,
-    node_id: 11,
-    boot_epoch: 13,
-  });
-  assert_eq!(meta_key.len(), META_LEDGER_KEY_LEN);
-  let meta = decode_meta_ledger_key(&meta_key).expect("valid meta key");
-  assert_eq!((meta.hour, meta.org_id, meta.db_id), (9, 3, 5));
-  let meta_delta = MetaUsageDelta::new(1_234, 2, 3, 4);
-  let meta_encoded = encode_meta_delta(meta_delta);
-  assert_eq!(meta_encoded.len(), META_VALUE_LEN);
-  assert_eq!(
-    decode_meta_delta(&meta_encoded).expect("valid meta value"),
-    meta_delta
-  );
-
-  let db = DbSummary {
-    owner_user_id: 7,
-    as_of_hour: 100,
-    data_byte: 1_000,
-    meta_byte: 200,
-    table_cnt: 3,
-    obj_cnt: 4,
-  };
-  assert_eq!(DbSummary::decode(&db.encode()).expect("db"), db);
-  assert_eq!(db.encode().len(), DB_SUMMARY_VALUE_LEN);
-  assert_eq!(db_summary_key(1, 2).len(), DB_SUMMARY_KEY_LEN);
-  assert_eq!(
-    decode_db_key(&db_summary_key(1, 2)).expect("db key"),
-    (1, 2)
-  );
-
-  let user_space = UserSpaceSummary {
-    as_of_hour: 100,
-    db_cnt: 1,
-    table_cnt: 2,
-    obj_cnt: 3,
-    data_byte: 4_000,
-    meta_byte: 500,
-  };
-  assert_eq!(
-    UserSpaceSummary::decode(&user_space.encode()).expect("user space"),
-    user_space
-  );
-  assert_eq!(user_space.encode().len(), USER_SPACE_VALUE_LEN);
-  let org_space = OrgSpaceSummary {
-    as_of_hour: 100,
-    db_cnt: 1,
-    table_cnt: 2,
-    obj_cnt: 3,
-    data_byte: 4_000,
-    meta_byte: 500,
-    org_meta_byte: 77,
-  };
-  assert_eq!(
-    OrgSpaceSummary::decode(&org_space.encode()).expect("org space"),
-    org_space
-  );
-  assert_eq!(org_space.encode().len(), ORG_SPACE_VALUE_LEN);
-  assert_eq!(user_summary_key(1, 2, 202601).len(), USER_SUMMARY_KEY_LEN);
-  assert_eq!(
-    decode_user_summary_key(&user_summary_key(1, 2, 202601)).expect("user summary key"),
-    (1, 2, 202601)
-  );
-
-  let month = MonthSummary {
-    settled_until_hour: 50,
-    read_row_cnt: 1,
-    write_row_cnt: 2,
-    read_byte: 3,
-    write_byte: 4,
-    settled_byte_hour: u128::MAX - 7,
-  };
-  let month_encoded = month.encode();
-  assert_eq!(month_encoded.len(), MONTH_SUMMARY_VALUE_LEN);
-  assert_eq!(MonthSummary::decode(&month_encoded).expect("month"), month);
-
-  let jan_start = month_start_hour(202401);
-  assert_eq!(month_of_hour(jan_start), 202401);
-  assert_eq!(next_month(202412), 202501);
-  assert_eq!(prev_month(202501), 202412);
-  assert_eq!(month_end_hour(202402) - month_start_hour(202402), 29 * 24);
-}
-
-#[test]
-fn local_maps_keep_raw_and_metadata_buffers_independent() {
-  let mut raw = LocalUsageMap::with_limits(1, 2);
-  let user = UserId::new(3);
-  assert!(raw.record(
-    OrgId::new(1),
-    DatabaseId::new(1),
-    user,
-    1,
-    RawUsageDelta::new(1, 0, 0)
-  ));
-  assert!(raw.record(
-    OrgId::new(1),
-    DatabaseId::new(1),
-    user,
-    2,
-    RawUsageDelta::new(0, 1, 0)
-  ));
-  assert!(!raw.record(
-    OrgId::new(1),
-    DatabaseId::new(1),
-    user,
-    3,
-    RawUsageDelta::new(0, 0, 1)
-  ));
-  assert_eq!(raw.dropped_cnt(), 1);
-  assert_eq!(raw.len(), 2);
-
-  let mut meta = LocalMetaUsageMap::with_limits(1, 4);
-  assert!(meta.record(
-    OrgId::new(1),
-    DatabaseId::new(1),
-    1,
-    MetaUsageDelta::new(128, 1, 0, 0)
-  ));
-  assert!(!meta.is_empty());
-  assert_eq!(meta.len(), 1);
-  assert_eq!(raw.len(), 2);
-  assert_eq!(LOCAL_META_HARD_CAP, 16_384);
-  assert_eq!(meta.take_batch().len(), 1);
-  assert!(meta.is_empty());
-
-  let mut unified = UnifiedUsageBatch::with_limits(1, 3, 4);
-  assert!(unified.record(
-    (OrgId::new(1), DatabaseId::new(1), user, 1),
-    RawUsageDelta::new(1, 0, 0)
-  ));
-  assert!(unified.high_water());
-  let mut unified_meta = UnifiedMetaUsageBatch::with_limits(1, 3, 4);
-  assert!(unified_meta.record(
-    (OrgId::new(1), DatabaseId::new(1), 1),
-    MetaUsageDelta::new(10, 0, 0, 0)
-  ));
-  assert!(unified_meta.high_water());
-  assert_eq!(
-    unified_meta.get((OrgId::new(1), DatabaseId::new(1), 1)),
-    Some(MetaUsageDelta::new(10, 0, 0, 0))
-  );
 }
 
 #[test]
@@ -465,13 +197,10 @@ fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
     let month = month_of_hour(hour);
     let owner_month = store
       .read_user_month(
-        target,
-        OrgId::new(org),
+        usage_ctx(target, OrgId::new(org), empty_budget(), &abort),
         owner,
         month,
         hour + 1,
-        empty_budget(),
-        &abort,
       )
       .await?
       .ok_or("owner month")?;
@@ -481,13 +210,10 @@ fn fold_multi_user_storage_conserves_and_tracks_traffic() -> TestResult {
     assert_eq!(owner_month.write_byte, 400);
     let other_month = store
       .read_user_month(
-        target,
-        OrgId::new(org),
+        usage_ctx(target, OrgId::new(org), empty_budget(), &abort),
         other,
         month,
         hour + 1,
-        empty_budget(),
-        &abort,
       )
       .await?
       .ok_or("other month")?;
@@ -560,7 +286,7 @@ fn fold_meta_only_updates_database_user_and_org_without_raw_rows() -> TestResult
       .await?
       .ok_or("org")?;
     assert_eq!(org_space.meta_byte, 4_096);
-    assert_eq!(org_space.db_cnt, 1);
+    assert_eq!(org_space.db_cnt, 0);
     assert_eq!(org_space.table_cnt, 2);
     assert_eq!(org_space.obj_cnt, 3);
     Ok::<(), Box<dyn error::Error>>(())
@@ -627,13 +353,18 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
     );
     assert_eq!(
       store
-        .user_byte_hour(target, org, user, month, hour, empty_budget(), &abort)
+        .user_byte_hour(
+          usage_ctx(target, org, empty_budget(), &abort),
+          user,
+          month,
+          hour,
+        )
         .await?,
       u128::from(total) * u128::from(hour)
     );
     assert_eq!(
       store
-        .org_byte_hour(target, org, month, hour, empty_budget(), &abort)
+        .org_byte_hour(usage_ctx(target, org, empty_budget(), &abort), month, hour)
         .await?,
       u128::from(total) * u128::from(hour)
     );
@@ -660,6 +391,7 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       meta_byte: 500,
       table_cnt: 2,
       obj_cnt: 3,
+      retired_at_hour: None,
     };
     let user_space = UserSpaceSummary {
       as_of_hour: 1,
@@ -700,7 +432,13 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       .await?;
 
     store
-      .transfer_db_owner(target, org, db, from, to, 50, empty_budget(), &abort)
+      .transfer_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        from,
+        to,
+        50,
+      )
       .await?;
     let after_transfer = store
       .read_db_summary(target, org, db, empty_budget(), &abort)
@@ -728,15 +466,15 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
     );
 
     let retired = store
-      .retire_db_summary(target, org, db, 60, empty_budget(), &abort)
+      .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, 60)
       .await?;
     assert!(retired.is_some());
-    assert!(
-      store
-        .read_db_summary(target, org, db, empty_budget(), &abort)
-        .await?
-        .is_none()
-    );
+    let tombstone = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("tombstone")?;
+    assert_eq!(tombstone.retired_at_hour, Some(60));
+    assert!(!tombstone.has_usage());
     let to_after = store
       .read_user_space(target, org, to, empty_budget(), &abort)
       .await?
@@ -779,7 +517,11 @@ fn cross_month_fold_freezes_old_month_and_starts_new_month() -> TestResult {
       .fold_sealed_hours([target], jan_last + 1, empty_budget(), &abort)
       .await?;
     let jan_integral = store
-      .org_byte_hour(target, org, 202601, jan_last + 1, empty_budget(), &abort)
+      .org_byte_hour(
+        usage_ctx(target, org, empty_budget(), &abort),
+        202601,
+        jan_last + 1,
+      )
       .await?;
     assert_eq!(jan_integral, 1_000);
 
@@ -798,10 +540,18 @@ fn cross_month_fold_freezes_old_month_and_starts_new_month() -> TestResult {
       .fold_sealed_hours([target], feb_hour + 1, empty_budget(), &abort)
       .await?;
     let jan_after = store
-      .org_byte_hour(target, org, 202601, feb_hour + 1, empty_budget(), &abort)
+      .org_byte_hour(
+        usage_ctx(target, org, empty_budget(), &abort),
+        202601,
+        feb_hour + 1,
+      )
       .await?;
     let feb_integral = store
-      .org_byte_hour(target, org, 202602, feb_hour + 1, empty_budget(), &abort)
+      .org_byte_hour(
+        usage_ctx(target, org, empty_budget(), &abort),
+        202602,
+        feb_hour + 1,
+      )
       .await?;
     assert_eq!(jan_after, 1_000);
     assert_eq!(feb_integral, 1_000 * 10 + 2_000);
@@ -811,7 +561,538 @@ fn cross_month_fold_freezes_old_month_and_starts_new_month() -> TestResult {
 }
 
 #[test]
+fn registered_owner_owns_folded_usage_and_transfer_retire_conserve() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineKind::Pg);
+    let (_source, abort) = test_abort();
+    let org = OrgId::new(50);
+    let db = DatabaseId::new(60);
+    let owner = UserId::new(11);
+    let new_owner = UserId::new(12);
+    let hour = 100_u64;
+
+    store
+      .register_db_owner(usage_ctx(target, org, empty_budget(), &abort), db, owner, 1)
+      .await?;
+    let registered = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("registered summary")?;
+    assert_eq!(registered.owner_user_id, owner.get());
+    assert_eq!(registered.total_byte(), 0);
+
+    let rows = vec![
+      raw_row(
+        target,
+        hour,
+        org.get(),
+        db.get(),
+        owner.get(),
+        RawUsageDelta::new(3, 4, 4_096).with_io_byte(10, 20),
+      ),
+      meta_row(
+        target,
+        hour,
+        org.get(),
+        db.get(),
+        MetaUsageDelta::new(2_048, 1, 2, 3),
+      ),
+    ];
+    store
+      .write_target(target, &rows, empty_budget(), &abort)
+      .await?;
+    store
+      .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
+      .await?;
+
+    let db_after = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("db summary")?;
+    assert_eq!(db_after.owner_user_id, owner.get());
+    assert_eq!((db_after.data_byte, db_after.meta_byte), (4_096, 2_048));
+    assert_eq!((db_after.table_cnt, db_after.obj_cnt), (2, 3));
+    let owner_space = store
+      .read_user_space(target, org, owner, empty_budget(), &abort)
+      .await?
+      .ok_or("owner space")?;
+    assert_eq!(owner_space.db_cnt, 1);
+    assert_eq!((owner_space.table_cnt, owner_space.obj_cnt), (2, 3));
+    assert_eq!(
+      (owner_space.data_byte, owner_space.meta_byte),
+      (4_096, 2_048)
+    );
+    let zero_space = store
+      .read_user_space(target, org, UserId::new(0), empty_budget(), &abort)
+      .await?;
+    assert_eq!(zero_space.map_or(0, UserSpaceSummary::total_byte), 0);
+    let org_before = store
+      .read_org_space(target, org, empty_budget(), &abort)
+      .await?
+      .ok_or("org space")?;
+    assert_eq!(org_before.data_byte, 4_096);
+    assert_eq!(org_before.meta_byte, 2_048);
+    assert_eq!(org_before.db_cnt, 1);
+
+    store
+      .transfer_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        owner,
+        new_owner,
+        hour + 2,
+      )
+      .await?;
+    let db_moved = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("moved db summary")?;
+    assert_eq!(db_moved.owner_user_id, new_owner.get());
+    let old_space = store
+      .read_user_space(target, org, owner, empty_budget(), &abort)
+      .await?
+      .ok_or("old owner space")?;
+    assert_eq!(old_space.total_byte(), 0);
+    assert_eq!(old_space.db_cnt, 0);
+    let new_space = store
+      .read_user_space(target, org, new_owner, empty_budget(), &abort)
+      .await?
+      .ok_or("new owner space")?;
+    assert_eq!(new_space.total_byte(), 6_144);
+    assert_eq!(new_space.db_cnt, 1);
+    let org_moved = store
+      .read_org_space(target, org, empty_budget(), &abort)
+      .await?
+      .ok_or("org moved")?;
+    assert_eq!(org_moved.total_byte(), org_before.total_byte());
+
+    let retired = store
+      .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, hour + 3)
+      .await?;
+    assert!(retired.is_some());
+    let tombstone = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("tombstone")?;
+    assert_eq!(tombstone.retired_at_hour, Some(hour + 3));
+    assert!(!tombstone.has_usage());
+    let new_after = store
+      .read_user_space(target, org, new_owner, empty_budget(), &abort)
+      .await?
+      .ok_or("new owner after retire")?;
+    assert_eq!(new_after.total_byte(), 0);
+    assert_eq!(new_after.db_cnt, 0);
+    let org_final = store
+      .read_org_space(target, org, empty_budget(), &abort)
+      .await?
+      .ok_or("org final")?;
+    assert_eq!(org_final.data_byte, 0);
+    assert_eq!(org_final.meta_byte, 0);
+    assert_eq!(org_final.db_cnt, 0);
+    assert_eq!(org_final.table_cnt, 0);
+    assert_eq!(org_final.obj_cnt, 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineKind::Pg);
+    let (_source, abort) = test_abort();
+    let org = OrgId::new(70);
+    let db = DatabaseId::new(80);
+    let owner = UserId::new(21);
+    let hour = 50_u64;
+
+    let row = meta_row(
+      target,
+      hour,
+      org.get(),
+      db.get(),
+      MetaUsageDelta::new(1_024, 1, 1, 1),
+    );
+    store
+      .write_target(target, &[row], empty_budget(), &abort)
+      .await?;
+    store
+      .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
+      .await?;
+    let placeholder = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("placeholder summary")?;
+    assert_eq!(placeholder.owner_user_id, 0);
+    assert_eq!(placeholder.total_byte(), 1_024);
+
+    store
+      .register_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        owner,
+        hour + 1,
+      )
+      .await?;
+    let adopted = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("adopted summary")?;
+    assert_eq!(adopted.owner_user_id, owner.get());
+    let owner_space = store
+      .read_user_space(target, org, owner, empty_budget(), &abort)
+      .await?
+      .ok_or("owner space")?;
+    assert_eq!(owner_space.total_byte(), 1_024);
+    assert_eq!(owner_space.db_cnt, 1);
+    let zero_space = store
+      .read_user_space(target, org, UserId::new(0), empty_budget(), &abort)
+      .await?
+      .ok_or("zero space")?;
+    assert_eq!(zero_space.total_byte(), 0);
+    assert_eq!(zero_space.db_cnt, 0);
+
+    let fresh_db = DatabaseId::new(81);
+    let fresh_owner = UserId::new(22);
+    store
+      .register_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        fresh_db,
+        fresh_owner,
+        52,
+      )
+      .await?;
+    let retired = store
+      .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), fresh_db, 53)
+      .await?;
+    assert!(retired.is_some());
+    let tombstone = store
+      .read_db_summary(target, org, fresh_db, empty_budget(), &abort)
+      .await?
+      .ok_or("tombstone")?;
+    assert_eq!(tombstone.retired_at_hour, Some(53));
+    assert!(!tombstone.has_usage());
+    let stale = meta_row(
+      target,
+      54,
+      org.get(),
+      fresh_db.get(),
+      MetaUsageDelta::new(-128, -1, 0, 0),
+    );
+    store
+      .write_target(target, &[stale], empty_budget(), &abort)
+      .await?;
+    store
+      .fold_sealed_hours([target], 55, empty_budget(), &abort)
+      .await?;
+    let after_stale = store
+      .read_db_summary(target, org, fresh_db, empty_budget(), &abort)
+      .await?
+      .ok_or("tombstone after stale delta")?;
+    assert_eq!(after_stale.retired_at_hour, Some(53));
+    assert!(!after_stale.has_usage());
+    let org_final = store
+      .read_org_space(target, org, empty_budget(), &abort)
+      .await?
+      .ok_or("org final")?;
+    assert!(org_final.data_byte <= 1_024);
+    assert!(org_final.meta_byte <= 1_024);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn table_ranges_cover_all_usage_tables() {
   let range = table_range(SYS_USAGE_RAW_HOURLY);
   assert!(range.try_to_kv_bounds().is_some());
+}
+
+#[test]
+fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineKind::Pg);
+    let (_source, abort) = test_abort();
+    let org = OrgId::new(90);
+    let db = DatabaseId::new(91);
+    let owner = UserId::new(5);
+    let hour = 100_u64;
+    store
+      .register_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        owner,
+        hour,
+      )
+      .await?;
+    store
+      .write_target(
+        target,
+        &[raw_row(
+          target,
+          hour,
+          org.get(),
+          db.get(),
+          owner.get(),
+          RawUsageDelta::new(0, 0, 4_096),
+        )],
+        empty_budget(),
+        &abort,
+      )
+      .await?;
+    store
+      .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, hour)
+      .await?;
+    assert_eq!(
+      store
+        .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
+        .await?,
+      1
+    );
+    let tombstone = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("tombstone")?;
+    assert_eq!(tombstone.retired_at_hour, Some(hour));
+    assert!(!tombstone.has_usage());
+    assert_eq!(tombstone.owner_user_id, owner.get());
+    let owner_space = store
+      .read_user_space(target, org, owner, empty_budget(), &abort)
+      .await?
+      .ok_or("owner space")?;
+    assert_eq!(owner_space.total_byte(), 0);
+    assert_eq!(owner_space.db_cnt, 0);
+    let org_space = store
+      .read_org_space(target, org, empty_budget(), &abort)
+      .await?
+      .ok_or("org space")?;
+    assert_eq!(org_space.total_byte(), 0);
+    assert_eq!(org_space.db_cnt, 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn register_retire_orders_keep_single_db_cnt_authority() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let target = UsageTarget::Engine(EngineKind::Pg);
+    let (_source, abort) = test_abort();
+    for fold_first in [false, true] {
+      let (_cluster, store) = open_store().await?;
+      let org = OrgId::new(95);
+      let db = DatabaseId::new(96);
+      let owner = UserId::new(6);
+      let hour = 200_u64;
+      let row = meta_row(
+        target,
+        hour,
+        org.get(),
+        db.get(),
+        MetaUsageDelta::new(1_024, 1, 0, 0),
+      );
+      if fold_first {
+        store
+          .write_target(target, from_ref(&row), empty_budget(), &abort)
+          .await?;
+        assert_eq!(
+          store
+            .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
+            .await?,
+          1
+        );
+        store
+          .register_db_owner(
+            usage_ctx(target, org, empty_budget(), &abort),
+            db,
+            owner,
+            hour + 1,
+          )
+          .await?;
+      } else {
+        store
+          .register_db_owner(
+            usage_ctx(target, org, empty_budget(), &abort),
+            db,
+            owner,
+            hour,
+          )
+          .await?;
+        store
+          .write_target(target, &[row], empty_budget(), &abort)
+          .await?;
+        assert_eq!(
+          store
+            .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
+            .await?,
+          1
+        );
+      }
+      let owner_space = store
+        .read_user_space(target, org, owner, empty_budget(), &abort)
+        .await?
+        .ok_or("owner space")?;
+      let org_space = store
+        .read_org_space(target, org, empty_budget(), &abort)
+        .await?
+        .ok_or("org space")?;
+      assert_eq!(owner_space.db_cnt, 1);
+      assert_eq!(org_space.db_cnt, 1);
+      store
+        .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, hour + 2)
+        .await?;
+      let owner_after = store
+        .read_user_space(target, org, owner, empty_budget(), &abort)
+        .await?
+        .ok_or("owner after")?;
+      let org_after = store
+        .read_org_space(target, org, empty_budget(), &abort)
+        .await?
+        .ok_or("org after")?;
+      assert_eq!(owner_after.db_cnt, 0);
+      assert_eq!(org_after.db_cnt, 0);
+      assert_eq!(owner_after.total_byte(), 0);
+      assert_eq!(org_after.total_byte(), 0);
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+async fn assert_idle_month_integrals(
+  store: &TiKvUsageStore<MockTiKvClient>,
+  target: UsageTarget,
+  org: OrgId,
+  user: UserId,
+  total_byte: u64,
+  abort: &AbortToken,
+) -> TestResult {
+  let jan_hour = month_start_hour(202601) + 14 * 24;
+  let mar_start = month_start_hour(202603);
+  let expected_jan = u128::from(total_byte)
+    .saturating_mul(u128::from(month_end_hour(202601).saturating_sub(jan_hour)));
+  let expected_feb = u128::from(total_byte).saturating_mul(u128::from(
+    month_end_hour(202602).saturating_sub(month_start_hour(202602)),
+  ));
+  let user_jan = store
+    .read_user_month(
+      usage_ctx(target, org, empty_budget(), abort),
+      user,
+      202601,
+      mar_start,
+    )
+    .await?
+    .ok_or("user january summary")?;
+  let user_feb = store
+    .read_user_month(
+      usage_ctx(target, org, empty_budget(), abort),
+      user,
+      202602,
+      mar_start,
+    )
+    .await?
+    .ok_or("user february summary")?;
+  let org_jan = store
+    .read_org_month(
+      usage_ctx(target, org, empty_budget(), abort),
+      202601,
+      mar_start,
+    )
+    .await?
+    .ok_or("org january summary")?;
+  let org_feb = store
+    .read_org_month(
+      usage_ctx(target, org, empty_budget(), abort),
+      202602,
+      mar_start,
+    )
+    .await?
+    .ok_or("org february summary")?;
+  assert_eq!(user_jan.settled_byte_hour, expected_jan);
+  assert_eq!(user_feb.settled_byte_hour, expected_feb);
+  assert_eq!(org_jan.settled_byte_hour, expected_jan);
+  assert_eq!(org_feb.settled_byte_hour, expected_feb);
+  Ok(())
+}
+
+#[test]
+fn retire_after_idle_months_preserves_historical_integrals() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineKind::Pg);
+    let (_source, abort) = test_abort();
+    let org = OrgId::new(110);
+    let db = DatabaseId::new(111);
+    let owner = UserId::new(7);
+    let total_byte = 100_000_000_000_i64;
+    let jan_hour = month_start_hour(202601) + 14 * 24;
+    let mar_start = month_start_hour(202603);
+    store
+      .register_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        owner,
+        jan_hour,
+      )
+      .await?;
+    store
+      .write_target(
+        target,
+        &[raw_row(
+          target,
+          jan_hour,
+          org.get(),
+          db.get(),
+          owner.get(),
+          RawUsageDelta::new(0, 0, total_byte),
+        )],
+        empty_budget(),
+        &abort,
+      )
+      .await?;
+    assert_eq!(
+      store
+        .fold_sealed_hours([target], jan_hour + 1, empty_budget(), &abort)
+        .await?,
+      1
+    );
+    // No rows or folds happen across February.
+    store
+      .retire_db_summary(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        mar_start,
+      )
+      .await?;
+    assert_idle_month_integrals(
+      &store,
+      target,
+      org,
+      owner,
+      u64::try_from(total_byte)?,
+      &abort,
+    )
+    .await?;
+    let tombstone = store
+      .read_db_summary(target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("tombstone")?;
+    assert_eq!(tombstone.retired_at_hour, Some(mar_start));
+    let owner_after = store
+      .read_user_space(target, org, owner, empty_budget(), &abort)
+      .await?
+      .ok_or("owner after")?;
+    assert_eq!(owner_after.total_byte(), 0);
+    assert_eq!(owner_after.db_cnt, 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
 }

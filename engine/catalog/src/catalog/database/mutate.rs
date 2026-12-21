@@ -1,10 +1,106 @@
 //! Database delete, rename and update transactions.
 
-use anydb_base::Tso;
+use core::future::Future;
+
+use anydb_base::{PhysExtent, Tso};
 
 use super::{super::*, DELETE_CHUNK, DbUpdateReq, RenameDatabaseReq, validate_db_policy};
 
+/// Retry budget for concurrent physical table id allocations on one database row.
+const PHYS_ALLOC_CONFLICT_RETRY_MAX: u32 = 128;
+
+/// Outcome of one atomic database physical table id allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabasePhysTableAlloc {
+  /// Newly allocated physical table identifier.
+  pub phys_table_id: i64,
+  /// New physical extent attached to `meta` during this allocation, if any.
+  pub appended_extent: Option<PhysExtent>,
+  /// Committed `DatabaseMeta` snapshot containing the advanced cursor and extents.
+  pub meta: DatabaseMeta,
+}
+
 impl<B: KvClient> Catalog<B> {
+  /// Atomically allocates the next physical table id from one database row.
+  ///
+  /// The descriptor read, cursor advance, optional extent append and conditional
+  /// write share one `start_ts`, preventing duplicate physical table identifiers
+  /// or lost extents under concurrent `CREATE TABLE` and `TRUNCATE`. Any extent
+  /// reserved before a CAS conflict is retained and appended on retry so no
+  /// reserved extent can ever leak.
+  pub async fn alloc_database_phys_table_id<F, Fut, E>(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+    mut next_extent: F,
+  ) -> CoreResult<DatabasePhysTableAlloc, E>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = CoreResult<PhysExtent, E>>,
+    E: From<Error>,
+  {
+    reject_reserved_db(db_id).map_err(E::from)?;
+    let db_row_key = db_key(org_id.get(), db_id.get());
+    let mut reserved_extent: Option<PhysExtent> = None;
+    let mut attempt = 0_u32;
+    loop {
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(E::from(Error::Kv(KvError::Timeout(kind))));
+      }
+      let start_ts = self
+        .backend
+        .tso()
+        .await
+        .map_err(|err| E::from(Error::from(err)))?;
+      let Some(raw) = self
+        .get_at(&db_row_key, start_ts, budget)
+        .await
+        .map_err(E::from)?
+      else {
+        return Err(E::from(Error::DatabaseNotFound { org_id, db_id }));
+      };
+      let mut meta = DatabaseMeta::decode(&raw).map_err(E::from)?;
+      if let Some(ext) = reserved_extent
+        && !meta.append_phys_extent(ext)
+      {
+        return Err(E::from(Error::CorruptValue));
+      }
+      let phys_table_id = match meta.take_phys_table_id() {
+        Some(id) => id,
+        None => {
+          let ext = next_extent().await?;
+          reserved_extent = Some(ext);
+          if !meta.append_phys_extent(ext) {
+            return Err(E::from(Error::CorruptValue));
+          }
+          meta
+            .take_phys_table_id()
+            .ok_or_else(|| E::from(Error::CorruptValue))?
+        }
+      };
+      let encoded = meta.encode().map_err(E::from)?;
+      let mutation_li =
+        vec![MutationEntry::put(&db_row_key, &encoded).with_assertion(Assertion::Exist)];
+      match self
+        .mutate_at(start_ts, mutation_li, &db_row_key, budget)
+        .await
+      {
+        Ok(_) => {
+          return Ok(DatabasePhysTableAlloc {
+            phys_table_id,
+            appended_extent: reserved_extent,
+            meta,
+          });
+        }
+        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < PHYS_ALLOC_CONFLICT_RETRY_MAX => {
+          attempt = attempt.saturating_add(1);
+          hio::maybe_yield().await;
+        }
+        Err(err) => return Err(E::from(err)),
+      }
+    }
+  }
   /// Deletes one database descriptor plus every schema, object, reverse-OID,
   /// object-level catalog, replication slot and snapshot row that belongs to it.
   ///

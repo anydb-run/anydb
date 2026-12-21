@@ -19,18 +19,20 @@ use ihash::{HashMap, HashMapExt};
 mod mesh;
 mod recover;
 
-pub(crate) use mesh::{
-  MESH_L1_REGION_CAPACITY, MESH_L2_SHARD_CAPACITY, RegionRouteMesh, build_region_mesh_endpoints,
-  clear_region_mesh, current_region_mesh,
+pub(crate) use mesh::{build_region_mesh_endpoints, clear_region_mesh, current_region_mesh};
+#[doc(hidden)]
+pub use mesh::{
+  L2Entry, L2RouteCache, MESH_L1_REGION_CAPACITY, MESH_L2_SHARD_CAPACITY, RegionMeshService,
+  RegionRouteMesh, RouteQuerySource, build_region_mesh_test,
 };
 pub(crate) use recover::decode_region_bound;
 use recover::epoch_older;
 pub use recover::{RegionRecovery, recover_region_error};
 
-use crate::{error::KvResult, txn::ReadMode};
+mod meta;
+pub use meta::{BucketMeta, RegionMeta};
 
-/// Key/value pairs of one bucket split.
-type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
+use crate::{error::KvResult, txn::ReadMode};
 
 /// One region split entry: metadata plus the clipped sub-range.
 pub(crate) type RegionSplitLi = Vec<(Rc<RegionMeta>, Vec<u8>, Vec<u8>)>;
@@ -58,145 +60,6 @@ pub const DEFAULT_REGION_CAPACITY: usize = 16_384;
 /// Number of adjacent regions prefetched by one miss.
 pub const PREFETCH_REGION_CNT: i32 = 64;
 
-/// Hot bucket boundaries reported for one region.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BucketMeta {
-  /// Bucket version reported by TiKV.
-  pub version: u64,
-  /// Ordered bucket boundaries including the region start and end.
-  pub key_li: Vec<Vec<u8>>,
-}
-
-impl BucketMeta {
-  /// Builds bucket boundaries from one PD `metapb::Buckets` entry.
-  ///
-  /// PD encodes every boundary with MemComparable order, so each key is
-  /// decoded back into a plain physical key.
-  pub fn from_pd(bucket: &metapb::Buckets) -> KvResult<Self> {
-    Ok(Self {
-      version: bucket.version,
-      key_li: bucket
-        .key_li
-        .iter()
-        .map(|raw| decode_region_bound(raw))
-        .collect::<KvResult<Vec<_>>>()?,
-    })
-  }
-
-  /// Splits `[start, end)` at the bucket boundaries, clamped to the region.
-  pub fn sub_range_li(&self, start: &[u8], end: &[u8]) -> PairLi {
-    let mut out = Vec::new();
-    let mut lower = start.to_vec();
-    for key in &self.key_li {
-      if key.as_slice() <= lower.as_slice() || key.as_slice() >= end {
-        continue;
-      }
-      out.push((lower.clone(), key.clone()));
-      lower = key.clone();
-    }
-    if lower.as_slice() < end {
-      out.push((lower, end.to_vec()));
-    }
-    out
-  }
-}
-
-/// Routing metadata of one region.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegionMeta {
-  /// Region identifier.
-  pub id: u64,
-  /// Inclusive start key; empty means the beginning of the keyspace.
-  pub start_key: Vec<u8>,
-  /// Exclusive end key; empty means the end of the keyspace.
-  pub end_key: Vec<u8>,
-  /// Region epoch used to detect stale metadata.
-  pub epoch: metapb::RegionEpoch,
-  /// Current leader peer.
-  pub leader: Option<metapb::Peer>,
-  /// Full Raft peer list for follower/stale routing.
-  pub peer_li: Vec<metapb::Peer>,
-  /// Latest known Raft term for stale-leader rejection.
-  pub term: u64,
-  /// Store serving the leader.
-  pub store_id: u64,
-  /// Bucket boundaries when TiKV reported them.
-  pub bucket: Option<BucketMeta>,
-}
-
-impl RegionMeta {
-  /// Whether one peer is a routable voter replica.
-  ///
-  /// Learner replicas, witnesses and peers whose store has not been assigned
-  /// yet must never receive routed reads or writes.
-  #[inline]
-  pub(crate) const fn is_routable_voter(peer: &metapb::Peer) -> bool {
-    peer.store_id != 0 && !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32
-  }
-
-  /// Builds routing metadata from one PD region and its leader.
-  pub fn from_pd(region: &metapb::Region, leader: Option<&metapb::Peer>) -> Self {
-    Self::from_pd_owned(region.clone(), leader.cloned())
-  }
-
-  /// Moves the peer list and encoded bounds out of a PD response.
-  pub(crate) fn from_pd_owned(region: metapb::Region, leader: Option<metapb::Peer>) -> Self {
-    Self {
-      id: region.id,
-      start_key: region.start_key,
-      end_key: region.end_key,
-      epoch: region.region_epoch.unwrap_or(metapb::RegionEpoch {
-        conf_ver: 0,
-        version: 0,
-      }),
-      store_id: leader.as_ref().map_or(0, |peer| peer.store_id),
-      leader,
-      peer_li: region.peer_li,
-      term: 0,
-      bucket: None,
-    }
-  }
-
-  /// Picks the peer serving `mode`, round-robin across non-leader replicas for follower/stale reads.
-  pub fn select_peer(&self, mode: ReadMode, cursor: usize) -> Option<&metapb::Peer> {
-    if mode.is_follower() || mode.is_stale() {
-      let leader_id = self.leader.as_ref().map(|peer| peer.id);
-      let follower_cnt = self
-        .peer_li
-        .iter()
-        .filter(|peer| Some(peer.id) != leader_id && Self::is_routable_voter(peer))
-        .count();
-      if follower_cnt > 0 {
-        return self
-          .peer_li
-          .iter()
-          .filter(|peer| Some(peer.id) != leader_id && Self::is_routable_voter(peer))
-          .nth(cursor % follower_cnt);
-      }
-    }
-    self.leader.as_ref()
-  }
-
-  /// Whether `key` lies inside this region.
-  #[inline]
-  pub fn contains(&self, key: &[u8]) -> bool {
-    key >= self.start_key.as_slice() && (self.end_key.is_empty() || key < self.end_key.as_slice())
-  }
-
-  /// Whether this metadata carries a routable leader peer (`store_id != 0`).
-  #[inline]
-  pub fn has_leader(&self) -> bool {
-    self.store_id != 0 && self.leader.as_ref().is_some_and(|peer| peer.store_id != 0)
-  }
-
-  /// Whether this region intersects the half-open range `[start, end)`.
-  #[inline]
-  pub fn overlaps(&self, start: &[u8], end: &[u8]) -> bool {
-    let upper_ok = self.end_key.is_empty() || start < self.end_key.as_slice();
-    let lower_ok = end.is_empty() || self.start_key.as_slice() < end;
-    upper_ok && lower_ok
-  }
-}
 
 /// Mutable state shared with the reclaim hook.
 ///
@@ -328,7 +191,8 @@ impl LocalRegionCache {
   }
 
   /// Creates a compact node-mesh L1 cache attached to the shared route mesh.
-  pub(crate) fn new_with_mesh(capacity: usize, mesh: Option<Rc<RegionRouteMesh>>) -> Self {
+  #[doc(hidden)]
+  pub fn new_with_mesh(capacity: usize, mesh: Option<Rc<RegionRouteMesh>>) -> Self {
     let mut cache = Self::new(capacity);
     cache.mesh = mesh;
     cache
@@ -443,13 +307,18 @@ impl LocalRegionCache {
       state.evict_to_capacity();
       shared
     };
-    if let Some(mesh) = &self.mesh {
-      mesh.broadcast_upsert(&inserted);
-    }
     RouteInsert::Inserted(inserted)
   }
 
   /// Inserts a batch of regions returned by one PD scan.
+  #[doc(hidden)]
+  pub fn insert_route_rejected_stale_for_test(&mut self, meta: RegionMeta) -> Option<Rc<RegionMeta>> {
+    match self.insert_route(meta) {
+      RouteInsert::RejectedStale(old) => Some(old),
+      RouteInsert::Inserted(_) => None,
+    }
+  }
+
   pub fn insert_li(&mut self, meta_li: impl IntoIterator<Item = RegionMeta>) {
     for meta in meta_li {
       self.insert(meta);
@@ -698,25 +567,39 @@ fn collect_overlap_keys(
   end: &[u8],
   skip_id: Option<u64>,
 ) -> Vec<Vec<u8>> {
+  collect_overlap_keys_by(
+    &state.map,
+    start,
+    end,
+    skip_id,
+    |meta| meta.id,
+    |meta, start, end| meta.overlaps(start, end),
+  )
+}
+
+/// Collects every key whose interval overlaps `[start, end)` in `O(log R + K)`.
+pub(super) fn collect_overlap_keys_by<T>(
+  map: &BTreeMap<Vec<u8>, T>,
+  start: &[u8],
+  end: &[u8],
+  skip_id: Option<u64>,
+  id_of: impl Fn(&T) -> u64,
+  overlaps: impl Fn(&T, &[u8], &[u8]) -> bool,
+) -> Vec<Vec<u8>> {
   let mut out = Vec::new();
-  let lower = state
-    .map
+  let lower = map
     .range::<[u8], _>((Bound::Unbounded, Bound::Included(start)))
     .next_back()
     .map(|(key, _)| key.as_slice());
   let iter = match lower {
-    Some(key) => state
-      .map
-      .range::<[u8], _>((Bound::Included(key), Bound::Unbounded)),
-    None => state
-      .map
-      .range::<[u8], _>((Bound::Unbounded, Bound::Unbounded)),
+    Some(key) => map.range::<[u8], _>((Bound::Included(key), Bound::Unbounded)),
+    None => map.range::<[u8], _>((Bound::Unbounded, Bound::Unbounded)),
   };
-  for (candidate, meta) in iter {
+  for (candidate, entry) in iter {
     if !end.is_empty() && candidate.as_slice() >= end {
       break;
     }
-    if skip_id != Some(meta.id) && meta.overlaps(start, end) {
+    if skip_id != Some(id_of(entry)) && overlaps(entry, start, end) {
       out.push(candidate.clone());
     }
   }
@@ -775,40 +658,3 @@ impl Default for LocalRegionCache {
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  fn cached(id: u64, start: &[u8], end: &[u8], version: u64) -> RegionMeta {
-    RegionMeta {
-      id,
-      start_key: start.to_vec(),
-      end_key: end.to_vec(),
-      epoch: metapb::RegionEpoch {
-        conf_ver: 1,
-        version,
-      },
-      leader: None,
-      peer_li: Vec::new(),
-      term: 0,
-      store_id: id,
-      bucket: None,
-    }
-  }
-
-  #[test]
-  fn insert_route_rejects_stale_epoch_and_retains_entry() {
-    let mut cache = LocalRegionCache::new(8);
-    cache.insert(cached(1, b"a", b"z", 2));
-    let current = Rc::clone(&cache.by_id(1).expect("resident"));
-    match cache.insert_route(cached(1, b"a", b"m", 1)) {
-      RouteInsert::RejectedStale(old) => {
-        assert!(Rc::ptr_eq(&old, &current));
-        assert_eq!(old.end_key, b"z");
-      }
-      RouteInsert::Inserted(_) => panic!("stale route must be rejected"),
-    }
-    assert!(Rc::ptr_eq(&cache.by_id(1).expect("kept"), &current));
-    assert_eq!(cache.len(), 1);
-  }
-}

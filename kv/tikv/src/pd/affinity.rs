@@ -2,13 +2,7 @@
 
 use core::fmt::Write as _;
 
-use anydb_base::TimeoutKind;
-use hio::{
-  buf::{LocalBufMut, WriteRentExt},
-  tcp::connect_host,
-  time::timeout_at,
-};
-use hio_req::H1Conn;
+use crate::http::request_status;
 
 /// One start/end key pair sent to the PD affinity-group API.
 type AffinityRange = (Vec<u8>, Vec<u8>);
@@ -65,61 +59,13 @@ fn affinity_ranges_json(range_li: &[AffinityRange]) -> String {
   out
 }
 
-/// Sends one affinity API HTTP request and returns its numeric status.
-async fn affinity_http(
-  method: &str,
-  base_url: &str,
-  path: &str,
-  body: &str,
-  budget: TimeoutBudget,
-) -> KvResult<u16> {
-  if !base_url.starts_with("http://") {
-    return Err(KvError::RegionError("pd url must start with http://"));
-  }
-  let (auth, _) = hio_req::parse_url(base_url)
-    .map_err(|_| KvError::RegionError("pd url must be a plain http://host:port URL"))?;
-  let fut = affinity_exchange(method, auth.host(), auth.port(), path, body);
-  let status = match budget.effective_deadline() {
-    Some(deadline) => timeout_at(deadline, fut).await.map_err(|_| {
-      KvError::Timeout(budget.expired_kind_or_default(Instant::now(), TimeoutKind::Statement))
-    })??,
-    None => fut.await?,
-  };
-  Ok(status)
-}
-
-/// Performs one plain HTTP/1.1 API v2 request with `connection: close`.
-async fn affinity_exchange(
-  method: &str,
-  host: &str,
-  port: u16,
-  path: &str,
-  body: &str,
-) -> KvResult<u16> {
-  let io = connect_host(host, port)
-    .await
-    .map_err(|error| KvError::Grpc(anydb_grpc::GrpcError::Io(error)))?;
-  let mut conn = H1Conn::new(io);
-  let mut head = String::with_capacity(160 + host.len() + path.len());
-  let _ = write!(
-    head,
-    "{method} {path} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-    body.len()
-  );
-  let mut req = LocalBufMut::with_cap(head.len() + body.len());
-  req.put_slice(head.as_bytes());
-  req.put_slice(body.as_bytes());
-  conn
-    .io()
-    .write_all(req.freeze())
-    .await
-    .0
-    .map_err(|error| KvError::Grpc(anydb_grpc::GrpcError::Io(error)))?;
-  let resp = conn
-    .read_final_head(false)
-    .await
-    .map_err(|_| KvError::RegionError("pd affinity http request failed"))?;
-  Ok(resp.status())
+/// Checks one affinity group path identifier against the PD API constraint.
+fn valid_affinity_group_id(group_id: &str) -> bool {
+  !group_id.is_empty()
+    && group_id.len() <= 64
+    && group_id
+      .bytes()
+      .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 impl PdClient {
@@ -140,7 +86,7 @@ impl PdClient {
       escape_json_str(group_id),
       affinity_ranges_json(range_li)
     );
-    let status = affinity_http(
+    let status = request_status(
       "POST",
       &self.http_base()?,
       "/pd/api/v2/affinity-groups",
@@ -166,7 +112,7 @@ impl PdClient {
       escape_json_str(group_id),
       affinity_ranges_json(add_range_li)
     );
-    let status = affinity_http(
+    let status = request_status(
       "PATCH",
       &self.http_base()?,
       "/pd/api/v2/affinity-groups",
@@ -189,18 +135,15 @@ impl PdClient {
     force: bool,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
+    if !valid_affinity_group_id(group_id) {
+      return Err(KvError::RegionError("pd affinity group id is invalid"));
+    }
     let path = if force {
-      format!(
-        "/pd/api/v2/affinity-groups/{}?force=true",
-        escape_json_str(group_id)
-      )
+      format!("/pd/api/v2/affinity-groups/{group_id}?force=true")
     } else {
-      format!(
-        "/pd/api/v2/affinity-groups/{}",
-        escape_json_str(group_id)
-      )
+      format!("/pd/api/v2/affinity-groups/{group_id}")
     };
-    let status = affinity_http("DELETE", &self.http_base()?, &path, "", budget).await?;
+    let status = request_status("DELETE", &self.http_base()?, &path, "", budget).await?;
     if (200..300).contains(&status) || status == 404 {
       return Ok(());
     }

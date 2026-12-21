@@ -22,7 +22,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   ScanRoute,
   ir::SortKey,
-  opt::{PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec, order::elide_redundant_sort},
+  opt::{PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
@@ -223,11 +223,6 @@ fn compile_uses_stream_agg_over_mixed_dir_sort_and_elides_outer_sort() -> TestRe
         vec![OwnedDatum::Int8(2), OwnedDatum::Int8(5)],
       ]
     );
-    // Plan-level check verifies outer Sort is elided cleanly while inner Sort remains.
-    let mut elided = sort_plan;
-    elide_redundant_sort(&mut elided, |_| NullOrder::Last);
-    assert_eq!(elided.root, inner_sort);
-
     // Aggregate(GROUP BY c0, c1, COUNT(*)) above Sort(c0 ASC, c1 DESC) uses streaming O(1) mode.
     let g_start = u32::try_from(plan.expr_ref_li.len())?;
     plan.push_expr_ref(c0)?;

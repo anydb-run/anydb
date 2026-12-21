@@ -39,13 +39,18 @@ fn catalog_metadata_create_and_drop_conserve_bytes() -> TestResult {
       assert_eq!(events.len(), 1);
       assert_eq!(events[0].0, org_id);
       assert_eq!(events[0].1, db_id);
-      assert_eq!(events[0].2, MetaUsageDelta::new(expected_byte, 1, 0, 0));
+      assert_eq!(events[0].2, MetaUsageDelta::new(expected_byte, 0, 0, 0));
     }
+    let overwrite = vec![2_u8; value.len()];
+    for _ in 0..8 {
+      catalog.put_raw(&key, &overwrite, budget).await?;
+    }
+    assert_eq!(event_li.borrow().len(), 1);
     catalog.delete_raw_li(from_ref(&key), budget).await?;
     {
       let events = event_li.borrow();
       assert_eq!(events.len(), 2);
-      assert_eq!(events[1].2, MetaUsageDelta::new(-expected_byte, -1, 0, 0));
+      assert_eq!(events[1].2, MetaUsageDelta::new(-expected_byte, 0, 0, 0));
       let total = events[0].2;
       let mut sum = total;
       sum.add(events[1].2);

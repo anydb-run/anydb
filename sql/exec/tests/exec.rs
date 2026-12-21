@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! End-to-end executor behaviour over the deterministic mock cluster.
 
 use std::{
@@ -152,6 +154,8 @@ mod dag_pushdown;
 mod index_lookup_dag;
 #[path = "exec/r22p7_r22p8_hash_join.rs"]
 mod r22p7_r22p8_hash_join;
+#[path = "exec/r36b17_parallel_join.rs"]
+mod r36b17_parallel_join;
 #[path = "exec/r4d2a_lossless_dedup.rs"]
 mod r4d2a_lossless_dedup;
 #[path = "exec/r4d2a_scan_reexec.rs"]

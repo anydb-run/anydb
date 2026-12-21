@@ -5,8 +5,9 @@ use std::time::Instant;
 use anydb_autoid::AutoIdKey;
 use anydb_base::{OwnedDatum, TimeoutBudget, next_key, tso_physical_ms};
 use anydb_catalog::{
-  AUTOID_KIND_COLUMN, CatalogNameKind, ColumnMeta, FIRST_USER_OID, SchemaDiffKind, TableExtList,
-  TableMeta, autoid_key, db_key, gc_task_open_key, meta_name_key, obj_key, oid_key, schema_key,
+  AUTOID_KIND_COLUMN, Catalog, CatalogNameKind, ColumnMeta, Error as CatalogError, FIRST_USER_OID,
+  SchemaDiffKind, TableExtList, TableMeta, autoid_key, db_key, gc_task_open_key, meta_name_key,
+  obj_key, oid_key, schema_key,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -176,11 +177,23 @@ impl<B: KvClient> DdlExecutor<B> {
       ));
     }
     let now_ms = tso_physical_ms(probe_ts);
-    let candidate_phys = Some(
-      self
-        .alloc_database_phys_table_id(meta.org_id, meta.db_id, now_ms, budget)
-        .await?,
-    );
+    let catalog = Catalog::new(self.backend.clone())?;
+    let alloc = catalog
+      .alloc_database_phys_table_id(meta.org_id, meta.db_id, budget, || async {
+        self
+          .alloc
+          .next_phys_extent(now_ms, budget)
+          .await
+          .map_err(Error::from)
+      })
+      .await
+      .map_err(|err| match err {
+        Error::Catalog(inner) if matches!(*inner, CatalogError::DatabaseNotFound { .. }) => {
+          Error::InvalidTable("parent database is not published")
+        }
+        other => other,
+      })?;
+    let candidate_phys = Some(alloc.phys_table_id);
     let task_id = self.next_task_id(probe_ts, budget).await?;
     let (outcome, fence) = self
       .retry_schema_cas(budget, |start_ts| async move {

@@ -1,9 +1,12 @@
 //! Fixed-width database, user and organization materialized summaries.
 
-use crate::{Error, Result};
+use crate::{
+  Error, Result,
+  key::{month_end_hour, month_of_hour, month_start_hour, next_month},
+};
 
 /// Fixed encoded width of one database summary value.
-pub const DB_SUMMARY_VALUE_LEN: usize = 48;
+pub const DB_SUMMARY_VALUE_LEN: usize = 56;
 /// Fixed encoded width of one user space summary (`month = 0`).
 pub const USER_SPACE_VALUE_LEN: usize = 48;
 /// Fixed encoded width of one user monthly summary (`month != 0`).
@@ -45,6 +48,9 @@ pub fn apply_signed_count(current: u64, delta: i64) -> Result<u64> {
   u64::try_from(next).map_err(|_| Error::CorruptValue)
 }
 
+/// Sentinel marking an active (non-tombstone) database summary.
+const NEVER_RETIRED: u64 = u64::MAX;
+
 /// Folded materialized summary of one database.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DbSummary {
@@ -60,10 +66,12 @@ pub struct DbSummary {
   pub table_cnt: u64,
   /// Current logical object count.
   pub obj_cnt: u64,
+  /// Hour at which this database was retired, if it is now a tombstone.
+  pub retired_at_hour: Option<u64>,
 }
 
 impl DbSummary {
-  /// Encodes the summary as 48 fixed little-endian bytes.
+  /// Encodes the summary as 56 fixed little-endian bytes.
   #[inline]
   #[must_use]
   pub fn encode(self) -> [u8; DB_SUMMARY_VALUE_LEN] {
@@ -74,10 +82,11 @@ impl DbSummary {
       self.meta_byte,
       self.table_cnt,
       self.obj_cnt,
+      self.retired_at_hour.unwrap_or(NEVER_RETIRED),
     ])
   }
 
-  /// Decodes one 48-byte database summary.
+  /// Decodes one 56-byte database summary.
   ///
   /// # Errors
   ///
@@ -87,6 +96,7 @@ impl DbSummary {
     if value.len() != DB_SUMMARY_VALUE_LEN {
       return Err(Error::CorruptValue);
     }
+    let retired = decode_u64(value, 6)?;
     Ok(Self {
       owner_user_id: decode_u64(value, 0)?,
       as_of_hour: decode_u64(value, 1)?,
@@ -94,6 +104,7 @@ impl DbSummary {
       meta_byte: decode_u64(value, 3)?,
       table_cnt: decode_u64(value, 4)?,
       obj_cnt: decode_u64(value, 5)?,
+      retired_at_hour: (retired != NEVER_RETIRED).then_some(retired),
     })
   }
 
@@ -102,6 +113,13 @@ impl DbSummary {
   #[must_use]
   pub const fn total_byte(self) -> u64 {
     self.data_byte.saturating_add(self.meta_byte)
+  }
+
+  /// Whether any database usage counter is non-zero.
+  #[inline]
+  #[must_use]
+  pub const fn has_usage(self) -> bool {
+    self.data_byte != 0 || self.meta_byte != 0 || self.table_cnt != 0 || self.obj_cnt != 0
   }
 }
 
@@ -343,4 +361,62 @@ impl MonthSummary {
     let pending = u128::from(total_byte).saturating_mul(span);
     self.settled_byte_hour.saturating_add(pending)
   }
+}
+
+/// Returns every calendar month from `from_hour` through `to_hour`, inclusive.
+///
+/// A zero `from_hour` starts at the target month because no stock history
+/// exists before the first summary update.
+#[must_use]
+pub fn month_chain(from_hour: u64, to_hour: u64) -> Vec<u32> {
+  let end = month_of_hour(to_hour);
+  let start = if from_hour == 0 {
+    end
+  } else {
+    month_of_hour(from_hour).min(end)
+  };
+  let mut out = Vec::new();
+  let mut month = start;
+  loop {
+    out.push(month);
+    if month == end {
+      break;
+    }
+    let next = next_month(month);
+    if next <= month {
+      break;
+    }
+    month = next;
+  }
+  out
+}
+
+/// Seals one idle month at `old_total` up to `until_hour`.
+///
+/// Existing settled hours are preserved and the accrual is clipped to the
+/// month's own calendar range.
+///
+/// # Errors
+///
+/// Returns [`Error::CorruptValue`] on integral overflow.
+pub fn settle_idle_month(
+  existing: Option<MonthSummary>,
+  month: u32,
+  floor_hour: u64,
+  until_hour: u64,
+  old_total: u64,
+) -> Result<MonthSummary> {
+  let month_start = month_start_hour(month);
+  let month_end = month_end_hour(month);
+  let floor = floor_hour.max(month_start);
+  let until = until_hour.min(month_end);
+  let mut summary = existing.unwrap_or(MonthSummary {
+    settled_until_hour: floor,
+    ..MonthSummary::default()
+  });
+  if summary.settled_until_hour < floor {
+    summary.settled_until_hour = floor;
+  }
+  summary.accrue_until(old_total, until)?;
+  Ok(summary)
 }

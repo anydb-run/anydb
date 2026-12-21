@@ -674,14 +674,13 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Handle columns forwarded with an index or table scan.
   fn scan_handle_col_id_li(&self, scan: &ScanPick) -> Vec<ColId> {
-    let out = match scan {
+    match scan {
       ScanPick::Index(index) => {
         handle_col_id_li(&self.plan, index, self.index_handle_col_cnt(index))
       }
       ScanPick::Base(scan) => primary_col_id_li(&self.plan, scan),
       ScanPick::None => Vec::new(),
-    };
-    out
+    }
   }
 }
 

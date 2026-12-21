@@ -188,6 +188,68 @@ fn pd_tso_stream_leader_switch_retries_once() -> TestResult {
 }
 
 #[test]
+fn pd_tso_stream_header_error_switches_leader() -> TestResult {
+  let rt = Runtime::new().map_err(|_| KvError::RegionError("runtime"))?;
+  rt.block_on(async {
+    let listener = listen((Ipv4Addr::LOCALHOST, 0)).map_err(|_| KvError::RegionError("listen"))?;
+    let addr = listener
+      .local_addr()
+      .map_err(|_| KvError::RegionError("local addr"))?;
+    let addr_text = addr.to_string();
+    let server_addr = addr_text.clone();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let server = try_spawn_local(async move {
+      let mut srv = accept_pd(&listener).await?;
+      let (id1, raw1) = srv.next_grpc_msg().await?;
+      let req1 = decode_tso(&raw1)?;
+      assert_eq!(req1.count, 1);
+      srv.send_head(id1, false).await?;
+      let rejected = pdpb::TsoResponse {
+        header: Some(pdpb::ResponseHeader {
+          cluster_id: 9,
+          error: Some(pdpb::Error {
+            r#type: pdpb::ErrorType::NotBootstrapped as i32,
+            message: String::from("cluster is not bootstrapped"),
+          }),
+        }),
+        count: 0,
+        timestamp: None,
+      };
+      srv.send_msg(id1, &rejected).await?;
+      let (member_id, raw_member) = srv.next_grpc_msg().await?;
+      let _ = pdpb::GetMembersRequest::decode(raw_member.as_slice())
+        .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+      send_unary(&mut srv, member_id, &member_resp(&server_addr)).await?;
+      let mut leader = accept_pd(&listener).await?;
+      let (id2, raw2) = timeout_at(
+        Instant::now() + Duration::from_secs(2),
+        leader.next_grpc_msg(),
+      )
+      .await
+      .map_err(|_| IoError::new(ErrorKind::TimedOut))??;
+      let req2 = decode_tso(&raw2)?;
+      assert_eq!(req2.count, 1);
+      leader.send_head(id2, false).await?;
+      leader.send_msg(id2, &tso_resp(1, 200, 43)).await?;
+      let _ = stop_rx.await;
+      Ok::<(), IoError>(())
+    })
+    .map_err(|_| KvError::RegionError("spawn server"))?;
+
+    let channel = GrpcChannel::connect("127.0.0.1", addr.port(), H2Cfg::default())
+      .await
+      .map_err(KvError::from)?;
+    let pd = Rc::new(PdClient::with_channel(channel, 9, addr_text));
+    let alloc = timed_tso(&pd, 1).await?;
+    assert_eq!(alloc.logical_end, 43);
+    let _ = stop_tx.send(());
+    server.await.map_err(|_| join_err())?.map_err(io_err)?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn pd_tso_stream_does_not_retry_second_failure() -> TestResult {
   let rt = Runtime::new().map_err(|_| KvError::RegionError("runtime"))?;
   rt.block_on(async {

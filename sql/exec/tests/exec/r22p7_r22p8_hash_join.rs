@@ -20,13 +20,13 @@ use anydb_tuple::{decode_i64, encode_date_wire};
 use super::*;
 
 #[derive(Clone)]
-struct RecordingKvClient {
+pub(super) struct RecordingKvClient {
   inner: MockTiKvClient,
-  dag_li: Rc<RefCell<Vec<DagPlan>>>,
+  pub(super) dag_li: Rc<RefCell<Vec<DagPlan>>>,
 }
 
 impl RecordingKvClient {
-  fn new(inner: MockTiKvClient) -> Self {
+  pub(super) fn new(inner: MockTiKvClient) -> Self {
     Self {
       inner,
       dag_li: Rc::new(RefCell::new(Vec::new())),
@@ -181,7 +181,7 @@ impl KvClient for RecordingKvClient {
   }
 }
 
-fn col_info(col_id: i64, sql_ty: SqlType) -> tipb::ColumnInfo {
+pub(super) fn col_info(col_id: i64, sql_ty: SqlType) -> tipb::ColumnInfo {
   tipb::ColumnInfo {
     column_id: col_id,
     tp: storage_field_type(sql_ty).tp,
@@ -190,11 +190,11 @@ fn col_info(col_id: i64, sql_ty: SqlType) -> tipb::ColumnInfo {
   }
 }
 
-fn rec_ctx() -> ExecContext<PgDialect, NoSysView, RecordingKvClient> {
+pub(super) fn rec_ctx() -> ExecContext<PgDialect, NoSysView, RecordingKvClient> {
   ExecContext::new_in(TimeoutBudget::empty())
 }
 
-fn rec_values(
+pub(super) fn rec_values(
   ty: Vec<SqlType>,
   row_li: Vec<DataRow>,
 ) -> Box<PhysExec<RecordingKvClient>> {
@@ -222,7 +222,7 @@ fn sort_rows(rows: &mut [DataRow]) {
   });
 }
 
-fn probe_dag(
+pub(super) fn probe_dag(
   client: RecordingKvClient,
   start_ts: u64,
   plan: DagPlan,
@@ -233,7 +233,7 @@ fn probe_dag(
   )))))
 }
 
-fn find_selection_cond_li(node: &ExecNode) -> Option<&[Expr]> {
+pub(super) fn find_selection_cond_li(node: &ExecNode) -> Option<&[Expr]> {
   match node {
     ExecNode::Selection { condition_li, .. } => Some(condition_li.as_slice()),
     ExecNode::Projection { child, .. }

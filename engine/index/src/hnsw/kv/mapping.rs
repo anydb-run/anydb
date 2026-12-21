@@ -21,7 +21,7 @@
 use std::time::Instant;
 
 use anydb_base::{Error as AnydbBaseError, TimeoutBudget, cas_backoff_wait};
-use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
+use anydb_catalog::is_cas_conflict;
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hipstr::LocalHipStr;
@@ -177,6 +177,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<u64> {
+    self.clear_observed();
     let raw = handle.encode_handle();
     if raw.is_empty() {
       return Err(Error::InvalidSpec("empty handle mapping"));
@@ -255,6 +256,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   async fn alloc_node_seq(&self, budget: TimeoutBudget) -> Result<u64> {
     let key = self.node_seq_key();
     for attempt in 0..ALLOC_RETRY_MAX {
+      self.clear_observed();
       let start_ts = self.backend.tso().await?;
       let seen = self.get_row_at(&key, start_ts, budget).await?;
       let current = match seen.as_deref() {
@@ -272,21 +274,18 @@ impl<B: KvClient> KvHnswIndex<B> {
       };
       let mutation =
         MutationEntry::put(&key, &(candidate as i64).to_be_bytes()).with_assertion(assertion);
-      match commit_mutation_li_at(
-        &self.backend,
-        start_ts,
-        vec![mutation],
-        &key,
-        budget,
-        REQUEST_SOURCE,
-      )
-      .await
+      match self
+        .commit_at(vec![mutation], &key, super::ReadCtx::read(start_ts, budget))
+        .await
       {
-        Ok(_) => return Ok(candidate),
-        Err(err) if is_cas_conflict(&err) && attempt + 1 < ALLOC_RETRY_MAX => {
+        Ok(()) => return Ok(candidate),
+        Err(err)
+          if matches!(&err, Error::Kv(kv) if is_cas_conflict(kv))
+            && attempt + 1 < ALLOC_RETRY_MAX =>
+        {
           wait_retry(attempt, budget).await?;
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
       }
     }
     Err(Error::Kv(KvError::Conflict))
@@ -329,6 +328,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       key_li.push(self.handle_key(*node));
       key_li.push(self.reverse_key_raw(*space, raw));
     }
+    let observe_key_li = key_li.clone();
     let value_li = self
       .backend
       .get(GetReq {
@@ -340,6 +340,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&observe_key_li, &value_li);
     let mut value_li = value_li.into_iter();
     let mut seen_node: SeenNodeMap<'_> = HashMap::with_capacity(pair_li.len());
     let mut seen_handle: SeenHandleMap<'_> = HashMap::with_capacity(pair_li.len());
@@ -395,6 +396,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       return Ok(Vec::new());
     }
     let key_li: Vec<Vec<u8>> = node_li.iter().map(|&node| self.handle_key(node)).collect();
+    let observe_key_li = key_li.clone();
     let value_li = self
       .backend
       .get(GetReq {
@@ -406,6 +408,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&observe_key_li, &value_li);
     let mut out = Vec::new();
     for (&node, raw) in node_li.iter().zip(value_li) {
       let Some(raw) = raw else {
@@ -432,10 +435,11 @@ impl<B: KvClient> KvHnswIndex<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<Vec<u8>>> {
+    let key_li = vec![key.to_vec()];
     let value_li = self
       .backend
       .get(GetReq {
-        key_li: vec![key.to_vec()],
+        key_li: key_li.clone(),
         ts,
         mode: ReadMode::Leader,
         budget,
@@ -443,6 +447,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
       })
       .await?;
+    self.observe_get(&key_li, &value_li);
     Ok(value_li.into_iter().next().flatten())
   }
 

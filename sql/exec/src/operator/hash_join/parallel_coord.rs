@@ -1,3 +1,5 @@
+use crate::parallel::PARALLEL_MIN_ROWS;
+
 impl<B: KvClient> HashJoinExec<B> {
   async fn parallel_dispatch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
@@ -179,6 +181,33 @@ impl<B: KvClient> HashJoinExec<B> {
       self.reset()?;
       return Ok(false);
     }
+    let build_row = pending_li
+      .iter()
+      .fold(0usize, |sum, chunk| sum.saturating_add(chunk.row_len()));
+    if mode == JoinShuffleMode::Broadcast {
+      let saved = take(&mut self.build_chunk_li);
+      self.build_chunk_li = take(&mut pending_li);
+      self.push_probe_runtime_filter();
+      pending_li = take(&mut self.build_chunk_li);
+      self.build_chunk_li = saved;
+    }
+    let first_chunk = {
+      let Some(probe) = self.probe.as_mut() else {
+        self.reset()?;
+        return Ok(false);
+      };
+      next_boxed(probe, ctx).await?
+    };
+    let Some(chunk) = first_chunk else {
+      self.reset()?;
+      return Ok(false);
+    };
+    if chunk.row_len() < PARALLEL_MIN_ROWS && build_row < PARALLEL_MIN_ROWS {
+      self.reset()?;
+      return Ok(false);
+    }
+    ctx.checkpoint().await?;
+    let first_probe = chunk;
     let time_zone = ctx
       .effect()
       .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect()))
@@ -243,6 +272,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.parallel_build_barrier(&mut run, ctx).await?;
     self.parallel.mode = Some(mode);
     self.parallel.run = Some(run);
+    self.parallel_send_probe(first_probe, ctx).await?;
     Ok(true)
   }
 

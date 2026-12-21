@@ -7,6 +7,7 @@
 
 use core::{
   array,
+  cell::Cell,
   future::{Future, poll_fn},
   pin::Pin,
   task::Poll,
@@ -51,6 +52,7 @@ type ChunkFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
 pub struct TiKvUsageStore<B: KvClient + Clone + 'static> {
   sys: B,
   engine_slot: [Option<B>; ENGINE_CNT],
+  folded_hour: [Cell<u64>; ENGINE_CNT],
 }
 
 impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
@@ -59,6 +61,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     Self {
       sys,
       engine_slot: array::from_fn(|_| None),
+      folded_hour: array::from_fn(|_| Cell::new(0)),
     }
   }
 
@@ -76,6 +79,20 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       UsageTarget::Engine(engine) => self.engine_slot[engine as usize]
         .as_ref()
         .ok_or(Error::MissingTarget(target)),
+    }
+  }
+
+  pub(crate) fn folded_hour(&self, target: UsageTarget) -> u64 {
+    match target {
+      UsageTarget::Sys => 0,
+      UsageTarget::Engine(engine) => self.folded_hour[engine as usize].get(),
+    }
+  }
+
+  pub(crate) fn advance_folded_hour(&self, target: UsageTarget, hour: u64) {
+    if let UsageTarget::Engine(engine) = target {
+      let slot = &self.folded_hour[engine as usize];
+      slot.set(slot.get().max(hour));
     }
   }
 
@@ -154,20 +171,46 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         .last()
         .map(|(key, _)| key.clone())
         .ok_or(Error::CorruptValue)?;
+      let watermark = self.folded_hour(target);
       let mutation_li: Vec<MutationEntry> = pair_li
         .iter()
+        .filter(|(key, _)| deletion_before_watermark(key, watermark))
         .map(|(key, _)| MutationEntry::delete(key.as_slice()))
         .collect();
-      commit_mutation_li_at(
-        backend,
-        ts,
-        mutation_li,
-        last_key.as_slice(),
-        budget,
-        REQUEST_SOURCE,
-      )
-      .await
-      .map_err(Error::Kv)?;
+      if !mutation_li.is_empty() {
+        let primary = mutation_li
+          .last()
+          .map(|entry| entry.key.clone())
+          .ok_or(Error::CorruptValue)?;
+        let mut start_ts = ts;
+        for round in 0..MAX_CAS_ROUND {
+          ensure_live(budget, abort)?;
+          match cold_fut(|| {
+            commit_mutation_li_at(
+              backend,
+              start_ts,
+              mutation_li.clone(),
+              primary.as_slice(),
+              budget,
+              REQUEST_SOURCE,
+            )
+          })
+          .await
+          {
+            Ok(_) => break,
+            Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
+              cold_fut(|| cas_backoff_wait(round.saturating_add(1), budget)).await?;
+              start_ts = cold_fut(|| backend.tso()).await?;
+            }
+            Err(err) if is_cas_conflict(&err) => {
+              return Err(Error::Conflict {
+                attempt: MAX_CAS_ROUND,
+              });
+            }
+            Err(err) => return Err(Error::Kv(err)),
+          }
+        }
+      }
       cursor = next_key(&last_key);
       if page_cnt < SCAN_PAGE_CNT as usize {
         break;
@@ -298,6 +341,18 @@ impl<B: KvClient + Clone + 'static> UsageStore for TiKvUsageStore<B> {
       )
     })
     .await?
+  }
+}
+
+fn deletion_before_watermark(key: &[u8], watermark: u64) -> bool {
+  match record_table_id(key) {
+    Some(SYS_USAGE_RAW_HOURLY) => {
+      decode_raw_hourly_key(key).is_some_and(|parsed| parsed.hour < watermark)
+    }
+    Some(SYS_USAGE_META_LEDGER) => {
+      decode_meta_ledger_key(key).is_some_and(|parsed| parsed.hour < watermark)
+    }
+    _ => false,
   }
 }
 

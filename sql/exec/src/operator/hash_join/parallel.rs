@@ -16,18 +16,19 @@ pub(crate) struct JoinSpec {
 }
 
 /// Configuration rebuilt on a worker core for one remote hash join.
-pub(crate) struct RemoteJoinConfig {
-  pub(crate) build_ty: Vec<SqlType>,
-  pub(crate) probe_ty: Vec<SqlType>,
-  pub(crate) build_key_li: Vec<ScalarExpr>,
-  pub(crate) probe_key_li: Vec<ScalarExpr>,
-  pub(crate) kind: JoinKind,
-  pub(crate) out_ty: Vec<SqlType>,
-  pub(crate) residual: Option<Predicate>,
-  pub(crate) collation_is_binary: bool,
-  pub(crate) budget: usize,
-  pub(crate) build_out_col_li: Option<Vec<usize>>,
-  pub(crate) suppress_unmatched_build: bool,
+#[doc(hidden)]
+pub struct RemoteJoinConfig {
+  pub build_ty: Vec<SqlType>,
+  pub probe_ty: Vec<SqlType>,
+  pub build_key_li: Vec<ScalarExpr>,
+  pub probe_key_li: Vec<ScalarExpr>,
+  pub kind: JoinKind,
+  pub out_ty: Vec<SqlType>,
+  pub residual: Option<Predicate>,
+  pub collation_is_binary: bool,
+  pub budget: usize,
+  pub build_out_col_li: Option<Vec<usize>>,
+  pub suppress_unmatched_build: bool,
 }
 
 /// Pending coordinator replies for one join request phase.
@@ -185,7 +186,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Builds a worker-side join operator whose inputs are fed over the bus.
-  pub(crate) fn remote_new(config: RemoteJoinConfig) -> Self {
+  #[doc(hidden)]
+  pub fn remote_new(config: RemoteJoinConfig) -> Self {
     let mut exec = Self::new_with(
       None,
       None,
@@ -207,7 +209,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Prepares remote projection and Grace partition buffers before any batch.
-  pub(crate) fn remote_begin(&mut self) -> Result<()> {
+  #[doc(hidden)]
+  pub fn remote_begin(&mut self) -> Result<()> {
     if !self.build_proj_ready {
       self.prepare_build_proj()?;
     }
@@ -267,7 +270,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Absorbs one build batch into the remote build table or Grace spill.
-  pub(crate) async fn remote_build_chunk<D: SqlDialect, P: SysViewHostSpi>(
+  #[doc(hidden)]
+  pub async fn remote_build_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
@@ -421,7 +425,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Seals the remote build side and materializes the probe runtime filter.
-  pub(crate) async fn remote_build_finish<D: SqlDialect, P: SysViewHostSpi>(
+  #[doc(hidden)]
+  pub async fn remote_build_finish<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
@@ -441,7 +446,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Probes one remote batch, partitioning Grace or staging one resident batch.
-  pub(crate) async fn remote_probe_begin<D: SqlDialect, P: SysViewHostSpi>(
+  #[doc(hidden)]
+  pub async fn remote_probe_begin<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
@@ -509,7 +515,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Produces the next bounded output batch from the staged probe chunk.
-  pub(crate) async fn remote_probe_next<D: SqlDialect, P: SysViewHostSpi>(
+  #[doc(hidden)]
+  pub async fn remote_probe_next<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -548,7 +555,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Seals the remote probe side before streaming trailing output batches.
-  pub(crate) async fn remote_probe_finish_start<D: SqlDialect, P: SysViewHostSpi>(
+  #[doc(hidden)]
+  pub async fn remote_probe_finish_start<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
@@ -577,7 +585,8 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Streams the next trailing output batch after the probe side is sealed.
-  pub(crate) async fn remote_probe_finish_next<D: SqlDialect, P: SysViewHostSpi>(
+  #[doc(hidden)]
+  pub async fn remote_probe_finish_next<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -608,8 +617,14 @@ impl<B: KvClient> HashJoinExec<B> {
     }
   }
 
+  #[doc(hidden)]
+  pub fn grace_active_for_test(&self) -> bool {
+    self.grace_state.grace
+  }
+
   /// Packs resident and Grace build match flags into a little-endian bitset.
-  pub(crate) fn remote_matched_bits(&self) -> Vec<u8> {
+  #[doc(hidden)]
+  pub fn remote_matched_bits(&self) -> Vec<u8> {
     let mut bits = vec![0_u8; self.matched.len().div_ceil(8)];
     for (index, matched) in self.matched.iter().enumerate() {
       if *matched
@@ -624,73 +639,3 @@ impl<B: KvClient> HashJoinExec<B> {
 
 include!("parallel_coord.rs");
 
-#[cfg(test)]
-mod parallel_grace_tests {
-  use super::*;
-  use crate::{chunk::DataChunk, context::ExecContext, expr::ScalarExpr};
-  use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
-  use anydb_kv_mock::MockTiKvClient;
-  use anydb_sql_dialect::{NoSysView, PgDialect};
-  use std::{
-    env, error::Error as StdError, fs, process,
-    result::Result as StdResult,
-    time::{SystemTime, UNIX_EPOCH},
-  };
-
-  type TestCtx = ExecContext<PgDialect, NoSysView, MockTiKvClient>;
-
-  fn test_row(key: i64, value: i64) -> Vec<OwnedDatum> {
-    vec![OwnedDatum::Int8(key), OwnedDatum::Int8(value)]
-  }
-
-  #[test]
-  fn broadcast_full_grace_marks_global_matched_bits() -> StdResult<(), Box<dyn StdError>> {
-    let rt = hio::Runtime::new()?;
-    rt.block_on(async {
-      let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
-      let dir = env::temp_dir().join(format!(
-        "anydb-parallel-grace-{}-{nanos}",
-        process::id()
-      ));
-      fs::create_dir_all(&dir)?;
-      let mut ctx = TestCtx::new_in(TimeoutBudget::empty()).with_spill_dir(dir.clone());
-      let config = RemoteJoinConfig {
-        build_ty: vec![SqlType::Int8, SqlType::Int8],
-        probe_ty: vec![SqlType::Int8, SqlType::Int8],
-        build_key_li: vec![ScalarExpr::Col(0)],
-        probe_key_li: vec![ScalarExpr::Col(0)],
-        kind: JoinKind::Full,
-        out_ty: vec![SqlType::Int8; 4],
-        residual: None,
-        collation_is_binary: true,
-        budget: 1,
-        build_out_col_li: None,
-        suppress_unmatched_build: true,
-      };
-      let mut join = HashJoinExec::<MockTiKvClient>::remote_new(config);
-      join.remote_begin()?;
-      let build = DataChunk::from_owned_row_li(
-        vec![SqlType::Int8, SqlType::Int8],
-        vec![test_row(1, 10), test_row(2, 20)],
-      )?;
-      join.remote_build_chunk(build, &mut ctx).await?;
-      join.remote_build_finish(&mut ctx).await?;
-      assert!(join.grace_state.grace);
-      let probe = DataChunk::from_owned_row_li(
-        vec![SqlType::Int8, SqlType::Int8],
-        vec![test_row(1, 100)],
-      )?;
-      join.remote_probe_begin(probe, &mut ctx).await?;
-      while join.remote_probe_next(&mut ctx).await?.is_some() {}
-      join.remote_probe_finish_start(&mut ctx).await?;
-      while join.remote_probe_finish_next(&mut ctx).await?.is_some() {}
-      let bits = join.remote_matched_bits();
-      assert_eq!(bits.first().copied().unwrap_or(0) & 0b11, 0b01);
-      let _ = fs::remove_dir_all(dir);
-      Ok(())
-    })
-  }
-}

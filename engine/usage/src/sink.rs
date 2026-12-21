@@ -14,7 +14,7 @@ use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, ones
 use hio_sync::AbortToken;
 
 use crate::{
-  HOUR_MS, TiKvUsageStore,
+  HOUR_MS, SETTLE_GRACE_MS, TiKvUsageStore,
   bucket::{UsageRow, UsageTarget, encode_meta_delta, encode_raw_delta},
   cancel::{ensure_live, race},
   error::{Error, Result},
@@ -335,12 +335,35 @@ impl UsageCollector {
 
   /// Folds one worker batch into the unified batch.
   pub fn ingest_batch(&mut self, batch: LocalUsageBatch) -> usize {
+    self.evict_for_capacity(batch.len(), 0);
     self.batch.merge_local(batch)
   }
 
   /// Folds one worker metadata batch into the unified metadata batch.
   pub fn ingest_meta_batch(&mut self, batch: LocalMetaUsageBatch) -> usize {
+    self.evict_for_capacity(0, batch.len());
     self.meta_batch.merge_local(batch)
+  }
+
+  fn evict_for_capacity(&mut self, incoming_raw: usize, incoming_meta: usize) {
+    let over_raw = self.batch.len().saturating_add(incoming_raw) > self.batch.hard_cap();
+    let over_meta =
+      self.meta_batch.len().saturating_add(incoming_meta) > self.meta_batch.hard_cap();
+    if !(over_raw || over_meta) {
+      return;
+    }
+    if self.boot_epoch.is_none() || !self.batch.is_clean() || !self.meta_batch.is_clean() {
+      return;
+    }
+    if self.batch.is_empty() && self.meta_batch.is_empty() {
+      return;
+    }
+    let Ok(next_epoch) = default_boot_epoch() else {
+      return;
+    };
+    if self.batch.clear_if_clean() && self.meta_batch.clear_if_clean() {
+      self.boot_epoch = Some(next_epoch);
+    }
   }
 
   /// Unified flush deadline for the pending batch.
@@ -559,11 +582,22 @@ impl UsageCollector {
   }
 
   fn evict_expired_buckets(&mut self) {
-    let now = current_hour_ms();
-    let horizon_ms = self.flush_interval_ms.saturating_mul(2);
-    let cutoff_hour = now.saturating_sub(horizon_ms) / HOUR_MS;
-    self.batch.evict_clean_before(cutoff_hour);
-    self.meta_batch.evict_clean_before(cutoff_hour);
+    self.evict_expired_buckets_at(current_hour_ms());
+  }
+
+  /// Evicts clean hour buckets whose settle window has fully elapsed at `now_ms`.
+  ///
+  /// Returns the number of evicted raw and metadata buckets.
+  pub fn evict_expired_buckets_at(&mut self, now_ms: u64) -> usize {
+    let horizon_ms = self
+      .flush_interval_ms
+      .saturating_mul(2)
+      .max(SETTLE_GRACE_MS.saturating_add(1));
+    let cutoff_hour = now_ms.saturating_sub(horizon_ms) / HOUR_MS;
+    self
+      .batch
+      .evict_clean_before(cutoff_hour)
+      .saturating_add(self.meta_batch.evict_clean_before(cutoff_hour))
   }
 
   async fn ensure_epoch<S: UsageStore>(

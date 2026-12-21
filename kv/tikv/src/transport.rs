@@ -7,10 +7,9 @@
 //! per-keyspace prefix isolation and independent billing counters.
 
 use std::{
-  borrow::Cow,
   cell::{Cell, RefCell},
   rc::{Rc, Weak},
-  time::Instant,
+  time::{Duration, Instant},
 };
 
 use anydb_base::{
@@ -49,55 +48,17 @@ use self::tso_mesh::{
   TSO_MESH_RING_CAP, TsoMeshSource, build_tso_mesh_endpoints, clear_tso_mesh, current_tso_mesh,
 };
 
+mod addr;
+mod state;
+
+pub(crate) use self::state::StoreConn;
+use self::state::{StoreMap, TsoSourceKind, WindowMap};
+
+pub(crate) use self::addr::{is_conn_gone, parse_addr};
+use self::addr::pick_copr_resp;
+
 /// Largest coprocessor payload multiplexed in a `BatchCommands` frame.
 const COPR_MUX_MAX_BYTE_CNT: usize = 4 * 1024 * 1024;
-
-/// Per-store connection pool entry.
-pub(crate) struct StoreConn {
-  /// Channel of the store.
-  pub(crate) channel: Rc<GrpcChannel>,
-  /// Multiplexed small-RPC stream of the store.
-  pub(crate) mux: Rc<BatchCmdMux>,
-}
-
-/// Pool of per-store connections resolved lazily from PD or the local list.
-type StoreMap = HashMap<u64, Rc<StoreConn>>;
-
-/// Adaptive per-store concurrency windows.
-type WindowMap = HashMap<u64, Rc<AdaptiveWindow>>;
-
-/// TSO source owned by one transport: direct for the single-core path or the
-/// lock-free worker endpoint for a node-level mesh worker core.
-enum TsoSourceKind {
-  Direct(Rc<PdClient>),
-  Mesh(TsoMeshSource),
-}
-
-impl TsoSource for TsoSourceKind {
-  async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
-    match self {
-      Self::Direct(pd) => pd.tso_batch(count).await,
-      Self::Mesh(source) => source.tso_batch(count).await,
-    }
-  }
-
-  fn try_enqueue_tso_batch(
-    &self,
-    count: u32,
-  ) -> Option<KvResult<mpsc::Receiver<KvResult<TsoAlloc>>>> {
-    match self {
-      Self::Direct(pd) => TsoSource::try_enqueue_tso_batch(pd, count),
-      Self::Mesh(_) => None,
-    }
-  }
-
-  fn try_enqueue_tso_batch_oneshot(&self, count: u32) -> Option<OneshotRx<KvResult<TsoAlloc>>> {
-    match self {
-      Self::Direct(_) => None,
-      Self::Mesh(source) => source.try_enqueue_tso_batch_oneshot(count),
-    }
-  }
-}
 
 /// Node mesh service starter closure run on the Infra core.
 pub type MeshStarter = Box<dyn FnOnce(Rc<PdClient>, AbortToken) + Send>;
@@ -379,6 +340,16 @@ impl TiKvTransport {
     ring_cap: usize,
   ) -> KvResult<NodeMeshEndpoints> {
     build_tso_mesh_endpoints(worker_cnt, ring_cap)
+  }
+
+  /// Test hook building an in-runtime TSO mesh with an explicit coalesce window.
+  #[doc(hidden)]
+  pub fn build_tso_mesh_for_test(
+    worker_cnt: usize,
+    ring_cap: usize,
+    coalesce: Duration,
+  ) -> KvResult<(tso_mesh::TsoMeshService, Vec<tso_mesh::TsoMeshSource>)> {
+    tso_mesh::build_tso_mesh_test(worker_cnt, ring_cap, coalesce)
   }
 
   /// Builds node-level region route mesh endpoints for `worker_cnt` SQL cores.
@@ -714,7 +685,12 @@ impl TiKvTransport {
     let batch = tikvpb::BatchReq { cmd: Some(cmd) };
     match mux.submit(batch, budget, now).await {
       Ok(resp) => {
-        self.observe_feedback(store_id, &window, mux.health_feedback());
+        self.observe_feedback(
+          store_id,
+          &window,
+          mux.health_feedback(),
+          mux.transport_layer_load(),
+        );
         let cmd = resp
           .cmd
           .ok_or(KvError::RegionError("empty batch command response"))?;
@@ -730,17 +706,26 @@ impl TiKvTransport {
     }
   }
 
-  /// Sends one coprocessor RPC over the store mux unless its single packet
-  /// exceeds the multiplexed frame budget, in which case the unary stream is
-  /// kept so an oversized streaming page cannot monopolize the shared queue.
+  /// Sends one coprocessor RPC over the OLTP mux only for small single-region
+  /// requests; scans, ANALYZE, cache-bypassing and StoreBatch work use unary.
   pub(crate) async fn copr_call(
     &self,
     store_id: u64,
     request: coprocessor::Request,
     budget: TimeoutBudget,
     now: Instant,
+    single_region: bool,
   ) -> KvResult<coprocessor::Response> {
-    if request.encoded_len() <= COPR_MUX_MAX_BYTE_CNT {
+    let mux_eligible = single_region
+      && request.tp != coprocessor::REQ_TYPE_ANALYZE
+      && request.paging_size == 0
+      && request.task_li.is_empty()
+      && !request
+        .context
+        .as_ref()
+        .is_some_and(|ctx| ctx.not_fill_cache)
+      && request.encoded_len() <= COPR_MUX_MAX_BYTE_CNT;
+    if mux_eligible {
       return self
         .kv_call(
           store_id,
@@ -777,44 +762,24 @@ impl TiKvTransport {
     store_id: u64,
     window: &Rc<AdaptiveWindow>,
     feedback: Option<HealthFeedback>,
+    transport_layer_load: Option<u64>,
   ) {
     let Some(feedback) = feedback else {
+      if let Some(load) = transport_layer_load {
+        window.record_transport_load(load);
+      }
       return;
     };
     let seq = feedback.feedback_seq_no;
-    let score = u32::try_from(feedback.slow_score.max(1)).unwrap_or(1);
+    // `max(1)` keeps the score positive, so widening to `u32` is lossless.
+    let score = feedback.slow_score.max(1) as u32;
     // The window owns the sequence deduplication, so a cached snapshot is
     // applied once per connection.
-    window.record_feedback((seq != 0).then_some(seq), score, 0);
+    let seq = (seq != 0).then_some(seq);
+    match transport_layer_load {
+      Some(load) => window.record_feedback_with_load(seq, score, 0, load),
+      None => window.record_feedback(seq, score, 0),
+    }
     self.record_health(store_id, score);
   }
-}
-
-/// Extracts a coprocessor response from a multiplexed batch reply.
-fn pick_copr_resp(cmd: tikvpb::batch_resp::Cmd) -> KvResult<coprocessor::Response> {
-  match cmd {
-    tikvpb::batch_resp::Cmd::Coprocessor(resp) => Ok(resp),
-    _ => Err(KvError::RegionError("unexpected batch command response")),
-  }
-}
-
-/// Parses one endpoint, tolerating a client URL with a scheme.
-///
-/// Every store and PD address goes through the same parser so a malformed
-/// host, a zero port or userinfo is rejected before any socket is opened.
-pub(crate) fn parse_addr(addr: &str) -> KvResult<hio_req::SmolAuth> {
-  let raw = if addr.contains("://") {
-    Cow::Borrowed(addr)
-  } else {
-    Cow::Owned(format!("http://{addr}"))
-  };
-  let (auth, _) =
-    hio_req::parse_url(&raw).map_err(|_| KvError::RegionError("address must be host:port"))?;
-  Ok(auth)
-}
-
-/// Whether a transport failure means the pooled connection is gone.
-#[inline]
-pub(crate) fn is_conn_gone(error: &GrpcError) -> bool {
-  matches!(error, GrpcError::Closed | GrpcError::Io(_))
 }

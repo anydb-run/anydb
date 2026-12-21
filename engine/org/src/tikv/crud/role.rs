@@ -81,7 +81,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         .with_assertion(Assertion::NotExist),
     ];
     match self
-      .mutate(start_ts, mutation_li, &role_row_key, budget)
+      .mutate_meta(start_ts, mutation_li, &role_row_key, budget)
       .await
     {
       Ok(commit_ts) => Ok(Tso::new(commit_ts)),
@@ -151,7 +151,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
     }
     match self
-      .mutate(start_ts, mutation_li, &role_row_key, budget)
+      .mutate_meta(start_ts, mutation_li, &role_row_key, budget)
       .await
     {
       Ok(commit_ts) => Ok(Tso::new(commit_ts)),
@@ -218,7 +218,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       )));
     }
     let commit_ts = self
-      .mutate(start_ts, mutation_li, &role_row_key, budget)
+      .mutate_meta(start_ts, mutation_li, &role_row_key, budget)
       .await?;
     let acl_begin = acl_key(org_id, engine, role_id, "");
     self.purge_role_acl(org_id, acl_begin, budget).await?;
@@ -273,7 +273,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         mutation_li.push(MutationEntry::delete(key));
       }
       let primary = pair_li[0].0.clone();
-      match self.mutate(ts, mutation_li, &primary, budget).await {
+      match self.mutate_meta(ts, mutation_li, &primary, budget).await {
         Ok(_) => {}
         Err(err) if is_conflict(&err) => continue,
         Err(err) => return Err(err),
@@ -350,7 +350,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         mutation_li.push(MutationEntry::delete(key));
       }
       let primary = key_li[0].clone();
-      match self.mutate(ts, mutation_li, &primary, budget).await {
+      match self.mutate_meta(ts, mutation_li, &primary, budget).await {
         Ok(_) => {}
         Err(err) if is_conflict(&err) => continue,
         Err(err) => return Err(err),
@@ -758,7 +758,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         mutation_li.push(MutationEntry::delete(&grant_key(org_id, db_id, user_id)));
       }
       let primary = pair_li[0].0.clone();
-      match self.mutate(ts, mutation_li, &primary, budget).await {
+      match self.mutate_meta(ts, mutation_li, &primary, budget).await {
         Ok(_) => {}
         Err(err) if is_conflict(&err) => continue,
         Err(err) => return Err(err),

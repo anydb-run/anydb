@@ -14,7 +14,6 @@ pub(crate) use bus::{ParallelJob, ParallelReply};
 pub(crate) use hash_join::{JoinShuffleMode, ParallelJoinDesc, ParallelJoinRun};
 pub(crate) use plan::{SendScalar, build_desc, build_predicate, build_scalar};
 pub(crate) use shard::shard_row_li;
-pub use shard::{ScanRange, shard_scan_ranges};
 pub(crate) use wire::{WireChunk, decode_groups, encode_groups};
 
 /// Spawns the request service of one SQL worker on the current core.

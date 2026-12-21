@@ -169,6 +169,8 @@ pub struct CreateIndexReport {
   pub commit_ts: u64,
   /// Rows visited by the snapshot backfill.
   pub backfilled_n: usize,
+  /// Key and value bytes of index entries newly written by the snapshot backfill.
+  pub backfilled_byte: u64,
   /// Persisted `SYS_DDL_JOB` identifier.
   pub job_id: u64,
   /// Shard that holds the job row.

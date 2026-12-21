@@ -92,6 +92,7 @@ fn reuse_aggregates(plan: &mut PlanIr, root: PlanId, ctx: &ReorderContext<'_>) -
     };
     if agg.having.is_some()
       || !agg.grouping_set_li.is_empty()
+      || !agg_reusable(&plan.as_ref(), &agg)
       || estimate_subtree_row_cnt(&plan.as_ref(), id, ctx.stats) > COMMON_SUBPLAN_MAX_ROWS
     {
       continue;
@@ -156,12 +157,14 @@ fn collect_candidates(plan: &PlanIr, root: PlanId) -> Vec<PlanId> {
 
 fn push_child_li(node: &PlanNode, out: &mut Vec<PlanId>) {
   match node {
+    // A `Lateral` body is evaluated per outer row and may carry outer
+    // references, so its children must never be hoisted into a shared CTE.
+    PlanNode::Lateral { .. } => {}
     PlanNode::Filter { input, .. }
     | PlanNode::Project { input, .. }
     | PlanNode::Sort { input, .. }
     | PlanNode::Limit { input, .. }
     | PlanNode::Distinct { input, .. }
-    | PlanNode::Lateral { input, .. }
     | PlanNode::CteRef(input) => out.push(*input),
     PlanNode::Aggregate(agg) => out.push(agg.input),
     PlanNode::Window(win) => out.push(win.input),
@@ -257,6 +260,54 @@ fn scan_eq(plan: &PlanRef<'_>, a_id: PlanId, b: &ScanNode) -> bool {
     && a.order_li == b.order_li
     && a_col == b_col
     && opt_expr_eq(plan, a.filter, b.filter)
+}
+
+/// Whether every aggregate input, group key and ordering key is side-effect
+/// free and safe to materialize once for all former consumers.
+fn agg_reusable(plan: &PlanRef<'_>, agg: &AggregateNode) -> bool {
+  let Some(group_slice) = plan
+    .expr_ref_li
+    .get(agg.group_li.start as usize..agg.group_li.end as usize)
+  else {
+    return false;
+  };
+  if group_slice
+    .iter()
+    .any(|&expr| !is_pushdown_safe_expr(plan, expr))
+  {
+    return false;
+  }
+  let Some(agg_ref_slice) = plan
+    .agg_ref_li
+    .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
+  else {
+    return false;
+  };
+  for &agg_ref in agg_ref_slice {
+    let Some(item) = plan.agg_item_li.get(agg_ref as usize) else {
+      return false;
+    };
+    if [item.arg, item.delim, item.filter]
+      .into_iter()
+      .flatten()
+      .any(|expr| !is_pushdown_safe_expr(plan, expr))
+    {
+      return false;
+    }
+    let Some(sort_slice) = plan
+      .sort_key_li
+      .get(item.order_li.start as usize..item.order_li.end as usize)
+    else {
+      return false;
+    };
+    if sort_slice
+      .iter()
+      .any(|key| !is_pushdown_safe_expr(plan, key.expr))
+    {
+      return false;
+    }
+  }
+  true
 }
 
 fn agg_out_ty_li(plan: &PlanRef<'_>, agg: &AggregateNode) -> Option<Vec<SqlType>> {

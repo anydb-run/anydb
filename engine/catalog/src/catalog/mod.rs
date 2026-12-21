@@ -185,18 +185,20 @@ fn catalog_meta_delta_li(
       continue;
     };
     let old_len = old.as_ref().map_or(0, Vec::len);
+    let old_byte = if old.is_some() {
+      entry.key.len().saturating_add(old_len)
+    } else {
+      0
+    };
     let (byte_delta, exist_delta) = match entry.op {
       MutOp::Put => {
         let new_len = entry.key.len().saturating_add(entry.value.len());
         (
-          clamp_meta_byte(new_len).saturating_sub(clamp_meta_byte(old_len)),
+          clamp_meta_byte(new_len).saturating_sub(clamp_meta_byte(old_byte)),
           i64::from(old.is_none()),
         )
       }
-      MutOp::Delete if old.is_some() => {
-        let old_byte = entry.key.len().saturating_add(old_len);
-        (clamp_meta_byte(old_byte).saturating_neg(), -1)
-      }
+      MutOp::Delete if old.is_some() => (clamp_meta_byte(old_byte).saturating_neg(), -1),
       _ => continue,
     };
     if byte_delta == 0 && exist_delta == 0 {
@@ -205,9 +207,7 @@ fn catalog_meta_delta_li(
     let table_id = table_id_of(key);
     let mut delta = MetaUsageDelta::new(byte_delta, 0, 0, 0);
     if exist_delta != 0 {
-      if table_id == Some(SYS_META_DB) && parse_db_key(key).is_some() {
-        delta.db_cnt_delta = exist_delta;
-      } else if table_id == Some(SYS_META_OBJ) {
+      if table_id == Some(SYS_META_OBJ) {
         delta.table_cnt_delta = exist_delta;
       } else if matches!(table_id, Some(SYS_META_VIEW..=SYS_META_EXT)) {
         delta.obj_cnt_delta = exist_delta;
@@ -225,7 +225,7 @@ fn catalog_meta_delta_li(
   out
 }
 
-pub use database::RenameDatabaseReq;
+pub use database::{DatabasePhysTableAlloc, RenameDatabaseReq};
 mod cancel;
 mod coordination;
 mod database;

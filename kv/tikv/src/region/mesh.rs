@@ -7,10 +7,10 @@
 //! `QueryRegion` per batch. Updates and invalidations are broadcast over the
 //! same ordered rings so stale routes cannot survive a split.
 
-use core::{future::Future, ops::Bound};
+use core::{cell::Cell, future::Future, ops::Bound};
 use std::{
   cell::RefCell,
-  collections::BTreeMap,
+  collections::{BTreeMap, VecDeque},
   hash::Hasher,
   rc::Rc,
   time::Instant,
@@ -18,7 +18,6 @@ use std::{
 
 use anydb_base::{FlowError, SingleFlight, TimeoutBudget, precheck, with_budget};
 use anydb_kv_proto::{metapb, pdpb};
-use anydb_tuple::encode_memcmp;
 use hio::{
   Either,
   chan::{
@@ -32,7 +31,10 @@ use hio::{
 };
 use ihash::{HashMap, HashMapExt, IHasher};
 
-use super::{RegionMeta, recover::decode_region_bound};
+use super::{
+  collect_overlap_keys_by,
+  recover::{decode_region_bound, epoch_older},
+};
 use crate::{
   error::{KvError, KvResult},
   pd::PdClient,
@@ -65,7 +67,6 @@ struct RouteFetchMsg {
 /// Message travelling over one directed core-to-shard SPSC ring.
 enum MeshMsg {
   Query(Box<RegionQueryMsg>),
-  Upsert { entry: Box<pdpb::RegionResponse> },
   InvalidateRegion { id: u64 },
   InvalidateRange { start: Vec<u8>, end: Vec<u8> },
 }
@@ -78,11 +79,12 @@ type RegionMeshStarter = Box<dyn FnOnce(Rc<PdClient>, AbortToken) + Send>;
 type RegionMeshEndpoints = (RegionMeshStarter, Vec<RegionMeshInstaller>);
 
 /// One L2 route entry decoded for comparisons and kept in PD wire shape.
-struct L2Entry {
-  id: u64,
-  start: Vec<u8>,
-  end: Vec<u8>,
-  raw: pdpb::RegionResponse,
+#[doc(hidden)]
+pub struct L2Entry {
+  pub id: u64,
+  pub start: Vec<u8>,
+  pub end: Vec<u8>,
+  pub raw: pdpb::RegionResponse,
 }
 
 impl L2Entry {
@@ -99,81 +101,153 @@ impl L2Entry {
       .as_ref()
       .is_some_and(|peer| peer.store_id != 0)
   }
+
+  fn epoch(&self) -> Option<&metapb::RegionEpoch> {
+    self
+      .raw
+      .region
+      .as_ref()
+      .and_then(|region| region.region_epoch.as_ref())
+  }
+
+  fn older_than(&self, other: &Self) -> bool {
+    match (self.epoch(), other.epoch()) {
+      (Some(next), Some(current)) => epoch_older(next, current),
+      _ => false,
+    }
+  }
 }
 
 /// Bounded L2 route table owned by one shard core.
-struct L2RouteCache {
+#[doc(hidden)]
+pub struct L2RouteCache {
   cap: usize,
   map: BTreeMap<Vec<u8>, L2Entry>,
   by_id: HashMap<u64, Vec<u8>>,
+  stamp: HashMap<u64, Cell<u64>>,
+  ring: RefCell<VecDeque<(u64, u64)>>,
+  clock: Cell<u64>,
 }
 
 impl L2RouteCache {
-  fn new(cap: usize) -> Self {
+  #[doc(hidden)]
+  pub fn new(cap: usize) -> Self {
     Self {
       cap: cap.max(1),
       map: BTreeMap::new(),
       by_id: HashMap::new(),
+      stamp: HashMap::new(),
+      ring: RefCell::new(VecDeque::new()),
+      clock: Cell::new(0),
+    }
+  }
+
+  fn touch(&self, id: u64) {
+    let next = self.clock.get().saturating_add(1);
+    self.clock.set(next);
+    if let Some(stamp) = self.stamp.get(&id) {
+      stamp.set(next);
+    }
+    let mut ring = self.ring.borrow_mut();
+    ring.push_back((next, id));
+    let ring_cap = self.cap.saturating_mul(8).max(64);
+    while ring.len() > ring_cap {
+      ring.pop_front();
+    }
+  }
+
+  fn remove_start(&mut self, start: &[u8]) {
+    if let Some(entry) = self.map.remove(start) {
+      if self
+        .by_id
+        .get(&entry.id)
+        .is_some_and(|known| known.as_slice() == start)
+      {
+        self.by_id.remove(&entry.id);
+      }
+      self.stamp.remove(&entry.id);
     }
   }
 
   fn remove_id(&mut self, id: u64) {
-    if let Some(start) = self.by_id.remove(&id)
-      && self.map.get(start.as_slice()).is_some_and(|entry| entry.id == id)
+    self.stamp.remove(&id);
+    let Some(start) = self.by_id.remove(&id) else {
+      return;
+    };
+    if self
+      .map
+      .get(start.as_slice())
+      .is_some_and(|entry| entry.id == id)
     {
       self.map.remove(start.as_slice());
     }
   }
 
-  fn evict_to_capacity(&mut self) {
-    while self.map.len() > self.cap {
-      let Some((_, entry)) = self.map.pop_first() else {
+  fn evict_one(&mut self) -> bool {
+    loop {
+      let candidate = self.ring.borrow_mut().pop_front();
+      let Some((stamp, region_id)) = candidate else {
         break;
       };
-      if self.by_id.get(&entry.id).is_some_and(|start| start == &entry.start) {
-        self.by_id.remove(&entry.id);
+      if self.stamp.get(&region_id).map(Cell::get) == Some(stamp) {
+        self.remove_id(region_id);
+        return true;
       }
     }
+    let victim = self.by_id.keys().next().copied();
+    let Some(region_id) = victim else {
+      return false;
+    };
+    self.remove_id(region_id);
+    true
   }
 
-  fn insert_entry(&mut self, entry: L2Entry) {
+  fn evict_to_capacity(&mut self) {
+    while self.map.len() > self.cap && self.evict_one() {}
+  }
+
+  #[doc(hidden)]
+  pub fn entry_len_for_test(&self) -> usize {
+    self.map.len()
+  }
+
+  #[doc(hidden)]
+  pub fn insert_entry(&mut self, entry: L2Entry) {
     if !entry.ready() {
       self.remove_id(entry.id);
       return;
     }
-    if let Some(old_start) = self.by_id.get(&entry.id).cloned() {
-      if let Some(old) = self.map.get(old_start.as_slice()) {
-        let new_epoch = entry
-          .raw
-          .region
-          .as_ref()
-          .and_then(|region| region.region_epoch);
-        let old_epoch = old.raw.region.as_ref().and_then(|region| region.region_epoch);
-        if let (Some(new), Some(old)) = (new_epoch, old_epoch)
-          && (new.version < old.version
-            || (new.version == old.version && new.conf_ver < old.conf_ver))
-        {
-          return;
-        }
-      }
-      if self.map.get(old_start.as_slice()).is_some_and(|old| old.id == entry.id) {
-        self.map.remove(old_start.as_slice());
-      }
-      self.by_id.remove(&entry.id);
+    if let Some(old_start) = self.by_id.get(&entry.id).cloned()
+      && let Some(old) = self.map.get(old_start.as_slice())
+      && entry.older_than(old)
+    {
+      return;
     }
-    let stale_key_li = self
-      .map
-      .iter()
-      .filter(|(_, old)| old.id != entry.id && old.overlaps(&entry.start, &entry.end))
-      .map(|(key, _)| key.clone())
-      .collect::<Vec<_>>();
-    for key in stale_key_li {
-      if let Some(old) = self.map.remove(key.as_slice()) {
-        self.by_id.remove(&old.id);
+    let overlap_key_li = collect_overlap_keys_by(
+      &self.map,
+      &entry.start,
+      &entry.end,
+      Some(entry.id),
+      |old| old.id,
+      |old, start, end| old.overlaps(start, end),
+    );
+    for key in &overlap_key_li {
+      if let Some(old) = self.map.get(key.as_slice())
+        && entry.older_than(old)
+      {
+        return;
       }
     }
-    self.by_id.insert(entry.id, entry.start.clone());
-    self.map.insert(entry.start.clone(), entry);
+    let id = entry.id;
+    let start = entry.start.clone();
+    self.remove_id(id);
+    for key in overlap_key_li {
+      self.remove_start(key.as_slice());
+    }
+    self.by_id.insert(id, start.clone());
+    self.stamp.insert(id, Cell::new(0));
+    self.map.insert(start, entry);
+    self.touch(id);
     self.evict_to_capacity();
   }
 
@@ -185,39 +259,38 @@ impl L2RouteCache {
     }
   }
 
-  fn upsert(&mut self, entry: pdpb::RegionResponse) {
-    if let Some(decoded) = decode_entry(&entry) {
-      self.insert_entry(decoded);
-    } else if let Some(id) = entry.region.as_ref().map(|region| region.id) {
-      self.remove_id(id);
-    }
-  }
-
   fn invalidate_region(&mut self, id: u64) {
     self.remove_id(id);
   }
 
-  fn invalidate_range(&mut self, start: &[u8], end: &[u8]) {
-    let stale = self
-      .map
-      .iter()
-      .filter(|(_, entry)| entry.overlaps(start, end))
-      .map(|(key, _)| key.clone())
-      .collect::<Vec<_>>();
+  #[doc(hidden)]
+  pub fn invalidate_range(&mut self, start: &[u8], end: &[u8]) {
+    let stale = collect_overlap_keys_by(
+      &self.map,
+      start,
+      end,
+      None,
+      |old| old.id,
+      |old, start, end| old.overlaps(start, end),
+    );
     for key in stale {
-      if let Some(entry) = self.map.remove(key.as_slice()) {
-        self.by_id.remove(&entry.id);
-      }
+      self.remove_start(key.as_slice());
     }
   }
 
   fn lookup_id(&self, id: u64) -> Option<&L2Entry> {
     let start = self.by_id.get(&id)?;
-    self.map.get(start.as_slice()).filter(|entry| entry.ready())
+    self
+      .map
+      .get(start.as_slice())
+      .filter(|entry| entry.ready())
   }
 
   fn covering(&self, key: &[u8]) -> Option<&L2Entry> {
-    let (_, entry) = self.map.range::<[u8], _>((Bound::Unbounded, Bound::Included(key))).next_back()?;
+    let (_, entry) = self
+      .map
+      .range::<[u8], _>((Bound::Unbounded, Bound::Included(key)))
+      .next_back()?;
     if entry.end.is_empty() || key < entry.end.as_slice() {
       entry.ready().then_some(entry)
     } else {
@@ -226,20 +299,29 @@ impl L2RouteCache {
   }
 
   fn before(&self, key: &[u8]) -> Option<&L2Entry> {
-    let (_, entry) = self.map.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key))).next_back()?;
+    let (_, entry) = self
+      .map
+      .range::<[u8], _>((Bound::Unbounded, Bound::Excluded(key)))
+      .next_back()?;
     let covers = entry.end.is_empty() || key <= entry.end.as_slice();
     (covers && entry.ready()).then_some(entry)
   }
 
   /// Resolves one PD query entirely from the node L2 table when possible.
-  fn lookup(&self, req: &pdpb::QueryRegionRequest) -> Option<pdpb::QueryRegionResponse> {
+  #[doc(hidden)]
+  pub fn lookup(&self, req: &pdpb::QueryRegionRequest) -> Option<pdpb::QueryRegionResponse> {
     if req.key_li.is_empty() && req.prev_key_li.is_empty() && req.id_li.is_empty() {
       return None;
     }
+    let need_bucket = req.need_bucket;
     let mut resp = pdpb::QueryRegionResponse::default();
     for raw in &req.key_li {
       let key = decode_region_bound(raw).ok()?;
       let entry = self.covering(&key)?;
+      if need_bucket && entry.raw.bucket.is_none() {
+        return None;
+      }
+      self.touch(entry.id);
       resp.key_id_map.push(entry.id);
       resp
         .regions_by_id
@@ -249,6 +331,10 @@ impl L2RouteCache {
     for raw in &req.prev_key_li {
       let key = decode_region_bound(raw).ok()?;
       let entry = self.before(&key)?;
+      if need_bucket && entry.raw.bucket.is_none() {
+        return None;
+      }
+      self.touch(entry.id);
       resp.prev_key_id_map.push(entry.id);
       resp
         .regions_by_id
@@ -257,6 +343,10 @@ impl L2RouteCache {
     }
     for &id in &req.id_li {
       let entry = self.lookup_id(id)?;
+      if need_bucket && entry.raw.bucket.is_none() {
+        return None;
+      }
+      self.touch(entry.id);
       resp
         .regions_by_id
         .entry(entry.id)
@@ -276,55 +366,6 @@ fn decode_entry(entry: &pdpb::RegionResponse) -> Option<L2Entry> {
     start,
     end,
     raw: entry.clone(),
-  })
-}
-
-/// Encodes one decoded [`RegionMeta`] back into the PD response wire shape.
-fn region_response(meta: &RegionMeta) -> Option<pdpb::RegionResponse> {
-  let encode_bound = |key: &[u8]| -> Vec<u8> {
-    if key.is_empty() {
-      return Vec::new();
-    }
-    let mut out = Vec::with_capacity(key.len() + key.len() / 8 + 9);
-    encode_memcmp(key, &mut out);
-    out
-  };
-  let bucket = meta.bucket.as_ref().map(|bucket| {
-    let key_li = bucket
-      .key_li
-      .iter()
-      .map(|key| {
-        if key.is_empty() {
-          Vec::new()
-        } else {
-          let mut out = Vec::with_capacity(key.len() + key.len() / 8 + 9);
-          encode_memcmp(key, &mut out);
-          out
-        }
-      })
-      .collect();
-    metapb::Buckets {
-      region_id: meta.id,
-      version: bucket.version,
-      key_li,
-      stat: None,
-      period_in_ms: 0,
-    }
-  });
-  let region = metapb::Region {
-    id: meta.id,
-    start_key: encode_bound(&meta.start_key),
-    end_key: encode_bound(&meta.end_key),
-    region_epoch: Some(meta.epoch),
-    peer_li: meta.peer_li.clone(),
-    ..Default::default()
-  };
-  Some(pdpb::RegionResponse {
-    region: Some(region),
-    leader: meta.leader,
-    down_peer_li: Vec::new(),
-    pending_peer_li: Vec::new(),
-    bucket,
   })
 }
 
@@ -353,24 +394,91 @@ fn flight_key(req: &pdpb::QueryRegionRequest) -> Vec<u8> {
   Vec::new()
 }
 
+type RecentRespMap = Rc<RefCell<BTreeMap<Vec<u8>, pdpb::QueryRegionResponse>>>;
+
+struct LocalShard {
+  cache: Rc<RefCell<L2RouteCache>>,
+  recent: RecentRespMap,
+  flight: Rc<SingleFlight<Vec<u8>>>,
+  infra_tx: InfraTx,
+  abort: AbortToken,
+}
+
+struct ControlQueue {
+  tx_li: Rc<Vec<ShardTxSlot>>,
+  pending: RefCell<VecDeque<(usize, MeshMsg)>>,
+  draining: Cell<bool>,
+}
+
+fn try_send_control(tx_li: &[ShardTxSlot], owner: usize, msg: MeshMsg) -> Result<(), MeshMsg> {
+  let Some(slot) = tx_li.get(owner).and_then(Option::as_ref) else {
+    return Err(msg);
+  };
+  let Ok(tx) = slot.try_lock() else {
+    return Err(msg);
+  };
+  tx.try_send(msg).map_err(|err| err.into_inner())
+}
+
+impl ControlQueue {
+  fn new(tx_li: Rc<Vec<ShardTxSlot>>) -> Self {
+    Self {
+      tx_li,
+      pending: RefCell::new(VecDeque::new()),
+      draining: Cell::new(false),
+    }
+  }
+
+  fn enqueue(self: &Rc<Self>, owner: usize, msg: MeshMsg) {
+    let msg = match try_send_control(&self.tx_li, owner, msg) {
+      Ok(()) => return,
+      Err(msg) => msg,
+    };
+    self.pending.borrow_mut().push_back((owner, msg));
+    if self.draining.get() {
+      return;
+    }
+    self.draining.set(true);
+    let queue = Rc::clone(self);
+    let task = async move {
+      let _ = queue.drain_claimed().await;
+    };
+    match try_spawn_local(task) {
+      Ok(handle) => handle.detach(),
+      Err(_) => self.draining.set(false),
+    }
+  }
+
+  async fn drain_claimed(&self) -> KvResult<()> {
+    loop {
+      let next = self.pending.borrow_mut().pop_front();
+      let Some((owner, msg)) = next else {
+        self.draining.set(false);
+        return Ok(());
+      };
+      let Some(slot) = self.tx_li.get(owner).and_then(Option::as_ref) else {
+        continue;
+      };
+      let mut tx = slot.lock().await;
+      if tx.send(msg).await.is_err() {
+        self.draining.set(false);
+        return Err(KvError::RegionError("region mesh shard closed"));
+      }
+    }
+  }
+}
+
 /// Worker-core endpoint of the two-level region route mesh.
-pub(crate) struct RegionRouteMesh {
+#[doc(hidden)]
+pub struct RegionRouteMesh {
   worker_cnt: usize,
-  tx_li: Vec<ShardTxSlot>,
+  self_idx: usize,
+  tx_li: Rc<Vec<ShardTxSlot>>,
+  control: Rc<ControlQueue>,
+  local: Rc<LocalShard>,
 }
 
 impl RegionRouteMesh {
-  /// Sends one control message to the shard owning `owner` without blocking.
-  fn try_send_control(&self, owner: usize, msg: MeshMsg) -> bool {
-    let Some(slot) = self.tx_li.get(owner).and_then(Option::as_ref) else {
-      return false;
-    };
-    let Ok(tx) = slot.try_lock() else {
-      return false;
-    };
-    tx.try_send(msg).is_ok()
-  }
-
   async fn send_shard(&self, owner: usize, msg: MeshMsg) -> KvResult<()> {
     let Some(slot) = self.tx_li.get(owner).and_then(Option::as_ref) else {
       return Err(KvError::RegionError("region mesh shard sender missing"));
@@ -382,46 +490,103 @@ impl RegionRouteMesh {
       .map_err(|_| KvError::RegionError("region mesh shard closed"))
   }
 
-  pub(crate) fn broadcast_upsert(&self, meta: &RegionMeta) {
-    let Some(entry) = region_response(meta) else {
-      return;
-    };
-    for owner in 0..self.worker_cnt {
-      let _ = self.try_send_control(
-        owner,
-        MeshMsg::Upsert {
-          entry: Box::new(entry.clone()),
-        },
-      );
+  async fn flush_controls(&self) -> KvResult<()> {
+    loop {
+      while self.control.draining.get() {
+        hio::yield_now().await;
+      }
+      if self.control.pending.borrow().is_empty() {
+        return Ok(());
+      }
+      self.control.draining.set(true);
+      self.control.drain_claimed().await?;
     }
   }
 
   pub(crate) fn broadcast_region(&self, id: u64) {
+    self.local.cache.borrow_mut().invalidate_region(id);
+    self.local.recent.borrow_mut().clear();
     for owner in 0..self.worker_cnt {
-      let _ = self.try_send_control(owner, MeshMsg::InvalidateRegion { id });
+      if owner != self.self_idx {
+        self
+          .control
+          .enqueue(owner, MeshMsg::InvalidateRegion { id });
+      }
     }
   }
 
   pub(crate) fn broadcast_range(&self, start: &[u8], end: &[u8]) {
+    self
+      .local
+      .cache
+      .borrow_mut()
+      .invalidate_range(start, end);
+    self.local.recent.borrow_mut().clear();
     for owner in 0..self.worker_cnt {
-      let _ = self.try_send_control(
-        owner,
-        MeshMsg::InvalidateRange {
-          start: start.to_vec(),
-          end: end.to_vec(),
-        },
-      );
+      if owner != self.self_idx {
+        self.control.enqueue(
+          owner,
+          MeshMsg::InvalidateRange {
+            start: start.to_vec(),
+            end: end.to_vec(),
+          },
+        );
+      }
     }
   }
 
   /// Node-level QueryRegion proxy: L1 miss routes to one hash shard and only a
   /// shard miss reaches the Infra core's single PD `QueryRegion` stream.
-  pub(crate) async fn query_region_with(
+  #[doc(hidden)]
+  pub async fn query_region_with(
     &self,
     req: pdpb::QueryRegionRequest,
     budget: TimeoutBudget,
   ) -> KvResult<pdpb::QueryRegionResponse> {
+    self.flush_controls().await?;
     let owner = shard_of(self.worker_cnt, &req);
+    if owner == self.self_idx {
+      let (reply, reply_rx) = oneshot::channel();
+      let reply_slot = Rc::new(RefCell::new(Some(reply)));
+      let task_slot = Rc::clone(&reply_slot);
+      let task_cache = Rc::clone(&self.local.cache);
+      let task_recent = Rc::clone(&self.local.recent);
+      let task_flight = Rc::clone(&self.local.flight);
+      let task_infra = Rc::clone(&self.local.infra_tx);
+      let task_abort = self.local.abort.clone();
+      let task = async move {
+        let Some(reply) = task_slot.borrow_mut().take() else {
+          return;
+        };
+        serve_query(
+          task_cache,
+          task_recent,
+          task_flight,
+          task_infra,
+          RegionQueryMsg {
+            req,
+            budget,
+            reply,
+          },
+          task_abort,
+        )
+        .await;
+      };
+      match try_spawn_local(task) {
+        Ok(handle) => handle.detach(),
+        Err(_) => {
+          if let Some(reply) = reply_slot.borrow_mut().take() {
+            let _ = reply.send(Err(KvError::RegionError(
+              "region mesh local query spawn failed",
+            )));
+          }
+        }
+      }
+      return match reply_rx.await {
+        Ok(result) => result,
+        Err(_) => Err(KvError::RegionError("region mesh query reply closed")),
+      };
+    }
     let (reply, mut reply_rx) = oneshot::channel();
     let msg = MeshMsg::Query(Box::new(RegionQueryMsg {
       req,
@@ -473,7 +638,8 @@ fn install_region_mesh(handle: Rc<RegionRouteMesh>, abort: AbortSource) {
 }
 
 /// Node-level source executing one single-flight `QueryRegion` miss.
-pub(crate) trait RouteQuerySource: Clone + 'static {
+#[doc(hidden)]
+pub trait RouteQuerySource: Clone + 'static {
   /// Issues one bounded PD `QueryRegion` request.
   fn query_region_with(
     &self,
@@ -494,30 +660,46 @@ impl RouteQuerySource for Rc<PdClient> {
 }
 
 /// Infra-core service receiving L2 misses and forwarding them to PD.
-pub(crate) struct RegionMeshService {
+#[doc(hidden)]
+pub struct RegionMeshService {
   mux: Mux<spsc::Ring<RouteFetchMsg>>,
 }
 
 impl RegionMeshService {
   /// Issues one PD `QueryRegion` per shard miss until aborted.
-  pub(crate) async fn run<S: RouteQuerySource>(mut self, source: S, abort: AbortToken) {
+  #[doc(hidden)]
+  pub async fn run<S: RouteQuerySource>(mut self, source: S, abort: AbortToken) {
     loop {
       match select(self.mux.recv_async(), abort.aborted()).await {
         Either::Left(Ok(msg)) => {
-          if msg.reply.is_closed() {
+          let RouteFetchMsg { req, budget, reply } = msg;
+          if reply.is_closed() {
             continue;
           }
+          let reply_slot = Rc::new(RefCell::new(Some(reply)));
+          let task_slot = Rc::clone(&reply_slot);
           let task_source = source.clone();
           let task_abort = abort.clone();
-          if let Ok(handle) = try_spawn_local(async move {
-            if msg.reply.is_closed() || task_abort.is_aborted() {
-              let _ = msg.reply.send(Err(KvError::Flow(FlowError::Canceled)));
+          let task = async move {
+            let Some(reply) = task_slot.borrow_mut().take() else {
+              return;
+            };
+            if reply.is_closed() || task_abort.is_aborted() {
+              let _ = reply.send(Err(KvError::Flow(FlowError::Canceled)));
               return;
             }
-            let result = task_source.query_region_with(msg.req, msg.budget).await;
-            let _ = msg.reply.send(result);
-          }) {
-            handle.detach();
+            let result = task_source.query_region_with(req, budget).await;
+            let _ = reply.send(result);
+          };
+          match try_spawn_local(task) {
+            Ok(handle) => handle.detach(),
+            Err(_) => {
+              if let Some(reply) = reply_slot.borrow_mut().take() {
+                let _ = reply.send(Err(KvError::RegionError(
+                  "region mesh query spawn failed",
+                )));
+              }
+            }
           }
         }
         Either::Left(Err(_)) | Either::Right(()) => break,
@@ -530,6 +712,7 @@ impl RegionMeshService {
 async fn serve_shard(
   mut mux: Mux<spsc::Ring<MeshMsg>>,
   cache: Rc<RefCell<L2RouteCache>>,
+  recent: RecentRespMap,
   flight: Rc<SingleFlight<Vec<u8>>>,
   infra_tx: Rc<Mutex<AsyncTx<spsc::Ring<RouteFetchMsg>>>>,
   abort: AbortToken,
@@ -541,20 +724,50 @@ async fn serve_shard(
     };
     match msg {
       MeshMsg::Query(query) => {
+        let RegionQueryMsg { req, budget, reply } = *query;
+        let reply_slot = Rc::new(RefCell::new(Some(reply)));
+        let task_slot = Rc::clone(&reply_slot);
         let spawn_cache = Rc::clone(&cache);
+        let spawn_recent = Rc::clone(&recent);
         let spawn_flight = Rc::clone(&flight);
         let spawn_infra = Rc::clone(&infra_tx);
         let task_abort = abort.clone();
-        if let Ok(handle) = try_spawn_local(async move {
-          serve_query(spawn_cache, spawn_flight, spawn_infra, *query, task_abort).await;
-        }) {
-          handle.detach();
+        let task = async move {
+          let Some(reply) = task_slot.borrow_mut().take() else {
+            return;
+          };
+          serve_query(
+            spawn_cache,
+            spawn_recent,
+            spawn_flight,
+            spawn_infra,
+            RegionQueryMsg {
+              req,
+              budget,
+              reply,
+            },
+            task_abort,
+          )
+          .await;
+        };
+        match try_spawn_local(task) {
+          Ok(handle) => handle.detach(),
+          Err(_) => {
+            if let Some(reply) = reply_slot.borrow_mut().take() {
+              let _ = reply.send(Err(KvError::RegionError(
+                "region mesh shard query spawn failed",
+              )));
+            }
+          }
         }
       }
-      MeshMsg::Upsert { entry } => cache.borrow_mut().upsert(*entry),
-      MeshMsg::InvalidateRegion { id } => cache.borrow_mut().invalidate_region(id),
+      MeshMsg::InvalidateRegion { id } => {
+        cache.borrow_mut().invalidate_region(id);
+        recent.borrow_mut().clear();
+      }
       MeshMsg::InvalidateRange { start, end } => {
         cache.borrow_mut().invalidate_range(&start, &end);
+        recent.borrow_mut().clear();
       }
     }
   }
@@ -562,6 +775,7 @@ async fn serve_shard(
 
 async fn serve_query(
   cache: Rc<RefCell<L2RouteCache>>,
+  recent: RecentRespMap,
   flight: Rc<SingleFlight<Vec<u8>>>,
   infra_tx: InfraTx,
   query: RegionQueryMsg,
@@ -575,11 +789,16 @@ async fn serve_query(
   if reply.is_closed() {
     return;
   }
+  if let Err(flow) = precheck(budget, Instant::now(), Some(&abort)) {
+    let _ = reply.send(Err(map_flow(flow)));
+    return;
+  }
   if let Some(resp) = cache.borrow().lookup(&req) {
     let _ = reply.send(Ok(resp));
     return;
   }
   let key = flight_key(&req);
+  let mut waited = false;
   loop {
     if reply.is_closed() {
       return;
@@ -592,9 +811,17 @@ async fn serve_query(
       let _ = reply.send(Ok(resp));
       return;
     }
+    if waited
+      && let Some(resp) = recent.borrow().get(&key).cloned()
+    {
+      let _ = reply.send(Ok(resp));
+      return;
+    }
     if let Some(lead) = flight.enter(key.clone()) {
+      recent.borrow_mut().remove(&key);
       let result = fetch_remote(&infra_tx, req.clone(), budget, &abort).await;
       if let Ok(resp) = &result {
+        recent.borrow_mut().insert(key.clone(), resp.clone());
         cache.borrow_mut().insert_response(resp);
       }
       drop(lead);
@@ -602,7 +829,7 @@ async fn serve_query(
       return;
     }
     match with_budget(flight.wait(&key), budget, Instant::now(), Some(&abort)).await {
-      Ok(()) => {}
+      Ok(()) => waited = true,
       Err(flow) => {
         let _ = reply.send(Err(map_flow(flow)));
         return;
@@ -656,8 +883,11 @@ fn build_region_parts(
   let mut tx_matrix: Vec<Vec<Option<ShardTx>>> = (0..worker_cnt)
     .map(|_| (0..worker_cnt).map(|_| None).collect())
     .collect();
-  for row in &mut tx_matrix {
+  for (from, row) in tx_matrix.iter_mut().enumerate() {
     for (to, cell) in row.iter_mut().enumerate() {
+      if from == to {
+        continue;
+      }
       let Some(mux) = mux_li.get_mut(to) else {
         return Err(KvError::RegionError("region mesh shard missing"));
       };
@@ -695,24 +925,41 @@ pub(crate) fn build_region_mesh(
 ) -> KvResult<(RegionMeshService, Vec<RegionMeshInstaller>)> {
   let (service, node_li) = build_region_parts(worker_cnt)?;
   let mut installers = Vec::with_capacity(worker_cnt);
-  for parts in node_li {
+  for (self_idx, parts) in node_li.into_iter().enumerate() {
     let cap = l2_cap.max(1);
     installers.push(Box::new(move || {
-      let tx_li = parts.row.into_iter().map(|slot| slot.map(Mutex::new)).collect();
-      let handle = Rc::new(RegionRouteMesh { worker_cnt, tx_li });
       let abort = AbortSource::new();
       let cache = Rc::new(RefCell::new(L2RouteCache::new(cap)));
+      let recent = Rc::new(RefCell::new(BTreeMap::new()));
       let flight = Rc::new(SingleFlight::new());
       let infra_tx = Rc::new(Mutex::new(parts.infra_tx));
+      let local = Rc::new(LocalShard {
+        cache: Rc::clone(&cache),
+        recent: Rc::clone(&recent),
+        flight: Rc::clone(&flight),
+        infra_tx: Rc::clone(&infra_tx),
+        abort: abort.token(),
+      });
+      let tx_li: Rc<Vec<ShardTxSlot>> = Rc::new(
+        parts
+          .row
+          .into_iter()
+          .map(|slot| slot.map(Mutex::new))
+          .collect(),
+      );
+      let control = Rc::new(ControlQueue::new(Rc::clone(&tx_li)));
+      let handle = Rc::new(RegionRouteMesh {
+        worker_cnt,
+        self_idx,
+        tx_li,
+        control,
+        local,
+      });
       let token = abort.token();
-      if let Ok(task) = try_spawn_local(serve_shard(
-        parts.mux,
-        cache,
-        flight,
-        infra_tx,
-        token,
-      )) {
-        task.detach();
+      let task = serve_shard(parts.mux, cache, recent, flight, infra_tx, token);
+      match try_spawn_local(task) {
+        Ok(task) => task.detach(),
+        Err(err) => panic!("region mesh shard spawn failed: {err}"),
       }
       install_region_mesh(handle, abort);
     }) as RegionMeshInstaller);
@@ -727,33 +974,58 @@ pub(crate) fn build_region_mesh_endpoints(
 ) -> KvResult<RegionMeshEndpoints> {
   let (service, installers) = build_region_mesh(worker_cnt, l2_cap)?;
   let starter = Box::new(move |pd: Rc<PdClient>, abort: AbortToken| {
-    if let Ok(handle) = try_spawn_local(service.run(pd, abort)) {
-      handle.detach();
+    let task = service.run(pd, abort);
+    match try_spawn_local(task) {
+      Ok(handle) => handle.detach(),
+      Err(err) => panic!("region mesh service spawn failed: {err}"),
     }
   });
   Ok((starter, installers))
 }
 
 /// Test handle set for one in-runtime route mesh.
-#[cfg(test)]
-type RegionMeshTestParts = (RegionMeshService, Vec<Rc<RegionRouteMesh>>, Vec<AbortSource>);
+#[doc(hidden)]
+pub type RegionMeshTestParts = (RegionMeshService, Vec<Rc<RegionRouteMesh>>, Vec<AbortSource>);
 
 /// Builds independent shard handles in one runtime for mesh unit tests.
-#[cfg(test)]
-fn build_region_mesh_test(worker_cnt: usize, l2_cap: usize) -> KvResult<RegionMeshTestParts> {
+#[doc(hidden)]
+pub fn build_region_mesh_test(worker_cnt: usize, l2_cap: usize) -> KvResult<RegionMeshTestParts> {
   let (service, node_li) = build_region_parts(worker_cnt)?;
   let mut handles = Vec::with_capacity(worker_cnt);
   let mut aborts = Vec::with_capacity(worker_cnt);
-  for parts in node_li {
-    let tx_li = parts.row.into_iter().map(|slot| slot.map(Mutex::new)).collect();
-    let handle = Rc::new(RegionRouteMesh { worker_cnt, tx_li });
+  for (self_idx, parts) in node_li.into_iter().enumerate() {
     let abort = AbortSource::new();
     let cache = Rc::new(RefCell::new(L2RouteCache::new(l2_cap.max(1))));
+    let recent = Rc::new(RefCell::new(BTreeMap::new()));
     let flight = Rc::new(SingleFlight::new());
     let infra_tx = Rc::new(Mutex::new(parts.infra_tx));
+    let local = Rc::new(LocalShard {
+      cache: Rc::clone(&cache),
+      recent: Rc::clone(&recent),
+      flight: Rc::clone(&flight),
+      infra_tx: Rc::clone(&infra_tx),
+      abort: abort.token(),
+    });
+    let tx_li: Rc<Vec<ShardTxSlot>> = Rc::new(
+      parts
+        .row
+        .into_iter()
+        .map(|slot| slot.map(Mutex::new))
+        .collect(),
+    );
+    let control = Rc::new(ControlQueue::new(Rc::clone(&tx_li)));
+    let handle = Rc::new(RegionRouteMesh {
+      worker_cnt,
+      self_idx,
+      tx_li,
+      control,
+      local,
+    });
     let token = abort.token();
-    let task = try_spawn_local(serve_shard(parts.mux, cache, flight, infra_tx, token))
-      .map_err(|_| KvError::RegionError("spawn shard"))?;
+    let task = try_spawn_local(serve_shard(
+      parts.mux, cache, recent, flight, infra_tx, token,
+    ))
+    .map_err(|_| KvError::RegionError("spawn shard"))?;
     task.detach();
     handles.push(handle);
     aborts.push(abort);
@@ -761,6 +1033,3 @@ fn build_region_mesh_test(worker_cnt: usize, l2_cap: usize) -> KvResult<RegionMe
   Ok((service, handles, aborts))
 }
 
-#[cfg(test)]
-#[path = "mesh_tests.rs"]
-mod tests;

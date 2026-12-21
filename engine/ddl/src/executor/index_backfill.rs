@@ -122,7 +122,7 @@ impl<B: KvClient> DdlExecutor<B> {
     job: &mut DdlJob,
     lease: &TableLease<'_, B>,
     run: BackfillRun<'_, P>,
-  ) -> Result<usize> {
+  ) -> Result<(usize, u64)> {
     let BackfillRun {
       batch,
       budget,
@@ -153,6 +153,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut dirty = false;
     let result = async {
       let mut scanned = 0_usize;
+      let mut written_byte = 0_u64;
       for group in task_li.chunks(concurrency) {
         if abort.is_aborted() {
           return Err(Error::Timeout(TimeoutKind::Statement));
@@ -181,7 +182,7 @@ impl<B: KvClient> DdlExecutor<B> {
         let stream = sorter
           .finish()
           .map_err(|err| map_sort_error(err, ctx.index))?;
-        self
+        let group_byte = self
           .import_entries(
             &ctx,
             stream,
@@ -192,6 +193,7 @@ impl<B: KvClient> DdlExecutor<B> {
             },
           )
           .await?;
+        written_byte = written_byte.saturating_add(group_byte);
         scanned = scanned.saturating_add(group_scan.scanned);
         applied_n = applied_n.saturating_add(group_scan.scanned as u64);
         if let Some(last_key) = group_scan.max_key {
@@ -212,7 +214,7 @@ impl<B: KvClient> DdlExecutor<B> {
         self.queue.checkpoint(job, lease, budget).await?;
         dirty = false;
       }
-      Ok(scanned)
+      Ok((scanned, written_byte))
     }
     .await;
     let released = match barrier {
@@ -229,7 +231,7 @@ impl<B: KvClient> DdlExecutor<B> {
       log::warn!("index backfill checkpoint of committed groups failed: {err}");
     }
     match (result, released) {
-      (Ok(scanned), Ok(())) => Ok(scanned),
+      (Ok(outcome), Ok(())) => Ok(outcome),
       (Ok(_), Err(err)) => Err(err),
       (Err(err), _) => Err(err),
     }
@@ -360,10 +362,11 @@ impl<B: KvClient> DdlExecutor<B> {
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
     mut state: ImportState<'_, '_, P>,
-  ) -> Result<()> {
+  ) -> Result<u64> {
     let DdlCall { budget, abort } = call;
     let mut chunk = Vec::new();
     let mut chunk_byte = 0_usize;
+    let mut written_byte = 0_u64;
     loop {
       if abort.is_aborted() {
         return Err(Error::Timeout(TimeoutKind::Statement));
@@ -385,9 +388,11 @@ impl<B: KvClient> DdlExecutor<B> {
         && (chunk.len() >= IMPORT_ENTRY_CNT
           || chunk_byte.saturating_add(entry_byte) >= IMPORT_BYTE_CNT)
       {
-        self
-          .write_chunk_with_retry(ctx, &chunk, call, lease, &mut state)
-          .await?;
+        written_byte = written_byte.saturating_add(
+          self
+            .write_chunk_with_retry(ctx, &chunk, call, lease, &mut state)
+            .await?,
+        );
         chunk.clear();
         chunk_byte = 0;
         maybe_yield().await;
@@ -396,11 +401,13 @@ impl<B: KvClient> DdlExecutor<B> {
       chunk.push(KvMutation::put(key, value));
     }
     if !chunk.is_empty() {
-      self
-        .write_chunk_with_retry(ctx, &chunk, call, lease, &mut state)
-        .await?;
+      written_byte = written_byte.saturating_add(
+        self
+          .write_chunk_with_retry(ctx, &chunk, call, lease, &mut state)
+          .await?,
+      );
     }
-    Ok(())
+    Ok(written_byte)
   }
 
   /// Commits one chunk, retrying only that chunk when a concurrent writer
@@ -416,7 +423,7 @@ impl<B: KvClient> DdlExecutor<B> {
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
     state: &mut ImportState<'_, '_, P>,
-  ) -> Result<()> {
+  ) -> Result<u64> {
     let DdlCall { budget, abort } = call;
     let mut retry = 0_u8;
     let mut check_unique = false;
@@ -434,7 +441,7 @@ impl<B: KvClient> DdlExecutor<B> {
       let ts = self.backend().tso().await?;
       let kept = self.reconcile_chunk(ctx, ts, chunk, budget).await?;
       if kept.is_empty() {
-        return Ok(());
+        return Ok(0);
       }
       let kept = if check_unique {
         self.filter_existing_unique(ctx, ts, &kept, budget).await?
@@ -442,10 +449,10 @@ impl<B: KvClient> DdlExecutor<B> {
         kept
       };
       if kept.is_empty() {
-        return Ok(());
+        return Ok(0);
       }
       match self.write_chunk(ctx, ts, &kept, budget).await {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(chunk_entry_byte(&kept)),
         Err(err) if is_retryable_write(&err) => {
           lease.validate(budget).await?;
           if retry >= CHUNK_RETRY_MAX {
@@ -461,7 +468,7 @@ impl<B: KvClient> DdlExecutor<B> {
         Err(err) if is_undetermined_commit(&err) => {
           let verify_ts = self.backend().tso().await?;
           if self.chunk_present(verify_ts, &kept, budget).await? {
-            return Ok(());
+            return Ok(chunk_entry_byte(&kept));
           }
           if retry >= CHUNK_RETRY_MAX {
             return Err(err);
@@ -631,6 +638,18 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     Ok(keep_li)
   }
+}
+
+/// Key and value bytes of the index entries in one import chunk.
+fn chunk_entry_byte(chunk: &[KvMutation]) -> u64 {
+  chunk.iter().fold(0_u64, |total, mutation| {
+    let key_byte = u64::try_from(mutation.key.len()).unwrap_or(u64::MAX);
+    let value_byte = mutation
+      .value
+      .as_ref()
+      .map_or(0, |value| u64::try_from(value.len()).unwrap_or(u64::MAX));
+    total.saturating_add(key_byte).saturating_add(value_byte)
+  })
 }
 
 /// Scans and decodes one main-table page into index entries.

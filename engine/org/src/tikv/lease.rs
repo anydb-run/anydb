@@ -91,7 +91,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       }
       let available = req.global_cap.saturating_sub(other_live_sum);
       let base = self_slice.map_or(0, |slice| slice.granted);
-      let want = base.saturating_add(req.max_granted.max(req.min_granted));
+      let want = base.saturating_add(req.max_granted).max(req.min_granted);
       let granted = want.min(available);
       if granted < req.min_granted {
         if mutation_li.is_empty() {

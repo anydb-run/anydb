@@ -345,9 +345,7 @@ const fn civil_from_days(days: i64) -> (i64, i64) {
   let year = yoe + era * 400;
   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
   let mp = (5 * doy + 2) / 153;
-  let day = doy - (153 * mp + 2) / 5 + 1;
   let month = if mp < 10 { mp + 3 } else { mp - 9 };
-  let _ = day;
   (year + if month <= 2 { 1 } else { 0 }, month)
 }
 

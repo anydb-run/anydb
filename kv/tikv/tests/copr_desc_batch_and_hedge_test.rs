@@ -52,8 +52,8 @@ use mock::mock_pair;
 use prost::Message;
 use support::{
   FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FRAME_DATA, FRAME_HEADERS, FRAME_PING, H2Server,
-  MAX_DATA, encode_hpack_literal, grpc_payload, h2_frame, handshake_with_settings, read_frame,
-  send_unary, shared_test_transport, write_raw,
+  MAX_DATA, batch_copr_response, decode_batch_copr, encode_hpack_literal, grpc_payload, h2_frame,
+  handshake_with_settings, read_frame, send_unary, shared_test_transport, write_raw,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -254,6 +254,10 @@ fn stream_data_frame_bytes<M: Message>(stream_id: u32, msg: &M) -> Vec<u8> {
   out
 }
 
+fn copr_batch_frame(stream_id: u32, req_id: u64, resp: coprocessor::Response) -> Vec<u8> {
+  stream_data_frame_bytes(stream_id, &batch_copr_response(req_id, resp))
+}
+
 async fn run_h2_mock_loop<Rx: AsyncReadRent, Tx: AsyncWriteRent + 'static>(
   mut rx: Rx,
   mut tx: Tx,
@@ -410,12 +414,12 @@ fn spawn_desc_single_store_split_server(
   let sent_range_li: SentRangeLi = Rc::new(RefCell::new(Vec::new()));
   let srv_range_li = Rc::clone(&sent_range_li);
   let round = Rc::new(Cell::new(0_usize));
-  let on_unary: UnaryHandler = Rc::new(move |stream_id, raw| {
+  let on_batch: BatchHandler = Rc::new(move |stream_id, req_id, item| {
     let srv_range_li = Rc::clone(&srv_range_li);
     let round = Rc::clone(&round);
     let codec = codec.clone();
     Box::pin(async move {
-      let Ok(req) = coprocessor::Request::decode(raw.as_slice()) else {
+      let Some(batch_req::Cmd::Coprocessor(req)) = item.cmd else {
         return Vec::new();
       };
       let next_round = round.get().saturating_add(1);
@@ -506,10 +510,10 @@ fn spawn_desc_single_store_split_server(
           ..coprocessor::Response::default()
         }
       };
-      unary_frame_bytes(stream_id, &resp)
+      copr_batch_frame(stream_id, req_id, resp)
     })
   });
-  let on_batch: BatchHandler = Rc::new(|_, _, _| Box::pin(async { Vec::new() }));
+  let on_unary: UnaryHandler = Rc::new(|_, _| Box::pin(async { Vec::new() }));
   let transport = spawn_concurrent_mock_transport(rt, on_unary, on_batch)?;
   Ok((transport, sent_range_li))
 }

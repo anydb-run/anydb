@@ -9,9 +9,8 @@ use std::{
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, Error, ExecContext, PhysExec, TiKvDagExec, ValuesExec,
-  datum_text,
-  parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, ScanRange, spawn_worker},
+  AggSpec, AggregateExec, DataRow, Error, ExecContext, PhysExec, ValuesExec, datum_text,
+  parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
 use anydb_kv_mock::MockTiKvClient;
 use anydb_plan::AggFunc;
@@ -250,25 +249,6 @@ fn abort_during_shuffle_cancels_and_retry_matches() -> TestResult {
     drop((client1, client2, client3));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
-  Ok(())
-}
-
-#[test]
-fn range_shards_cover_disjoint_balanced_ranges() -> TestResult {
-  let range_li: Vec<ScanRange> = (0..8_u8)
-    .map(|index| (vec![index * 2], vec![index * 2 + 2]))
-    .collect();
-  let shard_li = TiKvDagExec::<MockTiKvClient>::shard_range_li(&range_li, 4);
-  assert_eq!(shard_li.len(), 4);
-  assert!(shard_li.iter().all(|shard| shard.len() == 2));
-  let mut flat = Vec::new();
-  for shard in &shard_li {
-    for range in shard {
-      flat.push(range.clone());
-    }
-  }
-  assert_eq!(flat, range_li);
-  assert!(TiKvDagExec::<MockTiKvClient>::shard_range_li(&range_li, 0).len() == 1);
   Ok(())
 }
 

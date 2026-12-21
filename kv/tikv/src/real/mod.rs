@@ -30,10 +30,11 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget, precheck};
+use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget, precheck, with_budget};
 use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{coprocessor, kvrpcpb};
 use hio::sync::{AbortSource, AbortToken};
+use anydb_tuple::encode_memcmp;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 pub(super) use support::{copr_wire_range_li, decode_region_bound, empty_copr_batch};
@@ -592,23 +593,46 @@ impl TiKvClient {
       end.to_vec()
     };
     let limit = max_region.clamp(1, REGION_WARM_MAX as usize);
-    let mut cursor = start.to_vec();
-    let mut walked = 0_usize;
-    while cursor.as_slice() < end_key.as_slice() && walked < limit {
-      precheck(budget, Instant::now(), Some(&self.abort)).map_err(map_flow_error)?;
-      let meta = self.region_for_async_with(&cursor, budget).await?;
-      let next = if meta.end_key.is_empty() {
-        end_key.clone()
-      } else {
-        meta.end_key.clone()
-      };
-      if next.as_slice() <= cursor.as_slice() {
-        break;
-      }
-      cursor = next;
-      walked = walked.saturating_add(1);
+    if start >= end_key.as_slice() {
+      return Ok(());
     }
-    Ok(())
+    precheck(budget, Instant::now(), Some(&self.abort)).map_err(map_flow_error)?;
+    let (mce_start, mce_end) = self.keyspace.mce_bound();
+    let range_start = if start.is_empty() {
+      mce_start.clone()
+    } else {
+      let mut bound = Vec::with_capacity(start.len() + 16);
+      encode_memcmp(start, &mut bound);
+      if bound.as_slice() < mce_start.as_slice() {
+        mce_start
+      } else {
+        bound
+      }
+    };
+    let range_end = if end.is_empty() {
+      mce_end
+    } else {
+      let mut bound = Vec::with_capacity(end_key.len() + 16);
+      encode_memcmp(&end_key, &mut bound);
+      bound
+    };
+    if range_start.as_slice() >= range_end.as_slice() {
+      return Ok(());
+    }
+    let pd = self.transport.pd();
+    let limit_i32 = i32::try_from(limit).unwrap_or(i32::MAX);
+    let request = pd.scan_region(&range_start, &range_end, limit_i32);
+    let mut entry_li = with_budget(request, budget, Instant::now(), Some(&self.abort)).await.map_err(map_flow_error)??;
+    if entry_li.is_empty() {
+      return Err(KvError::RegionError("region refresh did not cover the key"));
+    }
+    entry_li.truncate(limit);
+    let _ = self.apply_refresh_entries(start, entry_li, 0)?;
+    if self.find_ready_cached(start).is_some() {
+      Ok(())
+    } else {
+      Err(KvError::RegionError("region refresh did not cover the key"))
+    }
   }
 
   /// Warms at most `max_region` contiguous regions ending at `upper`.

@@ -4,6 +4,7 @@ mod mutate;
 
 use anydb_base::Tso;
 use ihash::HashMap;
+pub use mutate::DatabasePhysTableAlloc;
 
 use super::*;
 use crate::key::{

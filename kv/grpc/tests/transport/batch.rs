@@ -63,6 +63,7 @@ fn batch_mux_dispatches_health_and_cleans_timed_out_slot() -> TestResult {
 
     let channel = GrpcChannel::from_split("test", client.clone(), client, H2Cfg::default())?;
     let mux = BatchCmdMux::open(&channel)?;
+    assert_eq!(mux.transport_layer_load(), None);
     let req = empty_req(1);
     let resp = mux
       .submit(req, TimeoutBudget::empty(), Instant::now())
@@ -72,6 +73,7 @@ fn batch_mux_dispatches_health_and_cleans_timed_out_slot() -> TestResult {
       _ => return Err("unexpected batch response".into()),
     }
     assert_eq!(mux.health_feedback().map(|h| h.slow_score), Some(77));
+    assert_eq!(mux.transport_layer_load(), Some(280));
 
     let dropped = empty_req(99);
     let deadline = Instant::now() + Duration::from_millis(20);
@@ -81,6 +83,51 @@ fn batch_mux_dispatches_health_and_cleans_timed_out_slot() -> TestResult {
       Err(err) => err,
     };
     assert!(matches!(err, GrpcError::Timeout(_)));
+    let _ = release_tx.send(());
+    srv.await??;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn batch_mux_updates_transport_layer_load_per_frame() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (client, server_io) = mock_pair(&rt)?;
+    let (release_tx, release_rx) = oneshot::channel();
+    let srv = hio::try_spawn_local(async move {
+      let mut s = Server::new(server_io);
+      s.handshake().await?;
+      let id = s.accept_batch().await?;
+      for load in [280_u64, 0] {
+        let raw = s.next_data().await?.1;
+        let req = decode_batch_request(&raw)?;
+        let test_id = match req.request_li[0].cmd.as_ref() {
+          Some(BatchCmd::Empty(empty)) => empty.test_id,
+          _ => 0,
+        };
+        let resp = BatchCommandsResponse {
+          response_li: vec![empty_resp(test_id)],
+          request_id_li: req.request_id_li,
+          transport_layer_load: load,
+          health_feedback: None,
+        };
+        s.send_data(id, &grpc_payload(&resp), false).await?;
+      }
+      let _ = release_rx.await;
+      Ok::<(), hio::IoError>(())
+    })?;
+
+    let channel = GrpcChannel::from_split("test", client.clone(), client, H2Cfg::default())?;
+    let mux = BatchCmdMux::open(&channel)?;
+    assert_eq!(mux.transport_layer_load(), None);
+    for (test_id, expected_load) in [(1_u64, 280_u64), (2, 0)] {
+      mux
+        .submit(empty_req(test_id), TimeoutBudget::empty(), Instant::now())
+        .await?;
+      assert_eq!(mux.transport_layer_load(), Some(expected_load));
+    }
     let _ = release_tx.send(());
     srv.await??;
     Ok::<(), Box<dyn error::Error>>(())

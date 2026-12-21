@@ -130,6 +130,18 @@ impl TableLockCache {
     self.guard_mask_map.borrow_mut().remove(&key);
   }
 
+  /// Drops every cached table-lock scope belonging to `org_id`.
+  pub(super) fn remove_org(&self, org_id: u64) {
+    self
+      .empty_scopes
+      .borrow_mut()
+      .retain(|key| key.org_id != org_id);
+    self
+      .guard_mask_map
+      .borrow_mut()
+      .retain(|key, _| key.org_id != org_id);
+  }
+
   pub(super) fn clear(&self) {
     self.empty_scopes.borrow_mut().clear();
     self.guard_mask_map.borrow_mut().clear();

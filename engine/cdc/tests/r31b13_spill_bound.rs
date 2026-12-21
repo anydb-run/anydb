@@ -176,6 +176,9 @@ fn a_frame_above_the_hard_count_bound_is_rejected() -> TestResult {
     assert!(matches!(result, Err(Error::Kv(KvError::Cdc(_)))));
     assert_eq!(pipeline.buffered_cnt(), 0);
     assert_eq!(pipeline.buffered_bytes(), 0);
+    assert_eq!(pipeline.resolved_ts(), Tso::ZERO);
+    // Overflow aborts the pipeline so a retry cannot skip dropped rows.
+    assert!(matches!(pipeline.poll().await, Err(Error::Aborted)));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -201,6 +204,9 @@ fn a_frame_above_the_hard_byte_bound_is_rejected() -> TestResult {
     assert!(matches!(result, Err(Error::Kv(KvError::Cdc(_)))));
     assert_eq!(pipeline.buffered_cnt(), 0);
     assert_eq!(pipeline.buffered_bytes(), 0);
+    assert_eq!(pipeline.resolved_ts(), Tso::ZERO);
+    // Overflow aborts the pipeline so a retry cannot skip dropped rows.
+    assert!(matches!(pipeline.poll().await, Err(Error::Aborted)));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

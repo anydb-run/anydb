@@ -74,7 +74,7 @@ fn layered_resource_groups_map_workload_sources() -> TestResult {
       .map(|ctx| {
         ctx
           .resource_control_context
-          .and_then(|control| Some(control.resource_group_name))
+          .map(|control| control.resource_group_name)
           .unwrap_or_default()
       })
   };
@@ -607,6 +607,115 @@ fn destroy_range_carries_client_and_per_request_resource_group() -> TestResult {
 
     pd.shutdown().await;
     store.shutdown().await;
+    Ok::<(), Box<dyn Error>>(())
+  })
+}
+
+#[test]
+fn transport_layer_load_drives_window_and_recovers() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let codec = test_codec();
+    let (client_io, server_io) = mock_pair(&rt)?;
+    let channel = GrpcChannel::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv = try_spawn_local(async move {
+      let mut srv = H2Server::new(server_io.clone(), server_io);
+      srv.handshake().await?;
+      let (store_id_stream, store_raw) = srv.next_grpc_msg().await?;
+      let store_req = GetStoreRequest::decode(store_raw.as_slice())
+        .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+      let store_resp = GetStoreResponse {
+        header: Some(ResponseHeader {
+          cluster_id: 9,
+          error: None,
+        }),
+        store: Some(Store {
+          id: store_req.store_id,
+          address: String::from("test://bootstrap"),
+          state: StoreState::Up as i32,
+          ..Default::default()
+        }),
+      };
+      send_unary(&mut srv, store_id_stream, &store_resp).await?;
+
+      let mut load_li = [280_u64, 0, 0].into_iter();
+      let mut head_sent = false;
+      let mut stop_rx = stop_rx;
+      loop {
+        let next = match select(srv.next_grpc_msg(), &mut stop_rx).await {
+          Either::Left(Ok(pair)) => pair,
+          Either::Left(Err(_)) | Either::Right(_) => break,
+        };
+        let (stream_id, raw) = next;
+        let batch = BatchCommandsRequest::decode(raw.as_slice())
+          .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+        if !head_sent {
+          srv.send_head(stream_id, false).await?;
+          head_sent = true;
+        }
+        let Some(load) = load_li.next() else {
+          break;
+        };
+        let mut resp_li = Vec::with_capacity(batch.request_li.len());
+        for req in batch.request_li {
+          let Some(batch_req::Cmd::Get(_)) = req.cmd else {
+            return Err(IoError::new(ErrorKind::InvalidData));
+          };
+          resp_li.push(BatchResp {
+            cmd: Some(batch_resp::Cmd::Get(GetResponse {
+              value: b"ok".to_vec(),
+              ..Default::default()
+            })),
+          });
+        }
+        srv
+          .send_msg(
+            stream_id,
+            &BatchCommandsResponse {
+              response_li: resp_li,
+              request_id_li: batch.request_id_li,
+              transport_layer_load: load,
+              health_feedback: None,
+            },
+          )
+          .await?;
+      }
+      Ok::<(), IoError>(())
+    })?;
+
+    let transport = shared_test_transport(channel, 9);
+    seed_region_cache(
+      &mut transport.cache().borrow_mut(),
+      &codec,
+      &[b"a".to_vec()],
+      1,
+    );
+    let client = transport.client_for(codec.clone());
+    let get_req = || GetReq {
+      key_li: vec![b"a".to_vec()],
+      ts: 10,
+      mode: ReadMode::Leader,
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+      request_source: None,
+    };
+
+    let before = client.window(1).limit();
+    assert_eq!(client.get(get_req()).await?, vec![Some(b"ok".to_vec())]);
+    let throttled = client.window(1).limit();
+    assert!(throttled < before);
+    assert_eq!(transport.health_score(1), None);
+
+    assert_eq!(client.get(get_req()).await?, vec![Some(b"ok".to_vec())]);
+    let recovered = client.window(1).limit();
+    assert!(recovered > throttled);
+
+    assert_eq!(client.get(get_req()).await?, vec![Some(b"ok".to_vec())]);
+    assert!(client.window(1).limit() > recovered);
+
+    let _ = stop_tx.send(());
+    let _ = srv.await;
     Ok::<(), Box<dyn Error>>(())
   })
 }
