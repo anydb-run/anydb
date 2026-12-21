@@ -1,0 +1,159 @@
+use std::{
+  env, fs,
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anydb_cache_disk::{RegionCache, RegionCfg};
+use anydb_cache_hybrid::HybridCache;
+use anydb_cluster_hlc::{HlcClock, MockWallClock};
+use anydb_kv_lsm::{LsmCfg, LsmEngine};
+use anydb_kv_spi::{CommitMode, HlcTs, KeyRange, KvErr, KvStore, KvTxn, WriteCond};
+use anydb_kv_txn::{LsmKvStore, decode_mvcc_key, encode_mvcc_key};
+use anydb_obj_api::{Epoch, MemObjStore};
+
+async fn make_store(
+  tag: &str,
+  shard_cnt: u64,
+  epoch: u64,
+) -> (PathBuf, LsmKvStore<MemObjStore, MockWallClock>) {
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb-txn-{tag}-{}-{nonce}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  let _ = fs::create_dir_all(&dir);
+
+  let obj = MemObjStore::new();
+  let mut shard_li = Vec::with_capacity(shard_cnt as usize);
+  for sid in 0..shard_cnt {
+    let cache_dir = dir.join(format!("cache-{sid}"));
+    let disk = RegionCache::open(RegionCfg::new(&cache_dir, 2, 16 * 1024))
+      .await
+      .unwrap();
+    let cache = HybridCache::new(512 * 1024, disk, obj.clone());
+    let lsm = LsmEngine::open(LsmCfg::new(sid, Epoch(epoch)), obj.clone(), cache)
+      .await
+      .unwrap();
+    shard_li.push(lsm);
+  }
+  let clock = HlcClock::new(MockWallClock::new(10_000), 500).unwrap();
+  (dir, LsmKvStore::new(clock, shard_li, epoch).unwrap())
+}
+
+#[test]
+fn mvcc_key_ordering_and_round_trip() {
+  let k_old = encode_mvcc_key(b"a\x00b", HlcTs::new(100, 1));
+  let k_new = encode_mvcc_key(b"a\x00b", HlcTs::new(100, 2));
+  assert!(k_new < k_old, "newer ts must sort before older ts");
+  assert_eq!(
+    decode_mvcc_key(&k_new),
+    Some((b"a\x00b".to_vec(), HlcTs::new(100, 2)))
+  );
+  let k_next = encode_mvcc_key(b"a\x00c", HlcTs::new(500, 0));
+  assert!(k_old < k_next);
+}
+
+#[hio::test]
+async fn single_shard_snapshot_isolation_conflict_and_conditions() {
+  let (dir, store) = make_store("single", 1, 5).await;
+
+  let mut tx0 = store.begin(None).await.unwrap();
+  tx0.put(b"k1".to_vec(), b"v1".to_vec()).unwrap();
+  let res0 = tx0.commit(None).await.unwrap();
+  assert_eq!(res0.mode, CommitMode::SingleShard);
+
+  // Two concurrent transactions start at the same snapshot.
+  let mut tx_a = store.begin(None).await.unwrap();
+  let mut tx_b = store.begin(None).await.unwrap();
+  assert_eq!(tx_a.get(b"k1", None).await.unwrap(), Some(b"v1".to_vec()));
+  assert_eq!(tx_b.get(b"k1", None).await.unwrap(), Some(b"v1".to_vec()));
+
+  // A commits first; B must still see old snapshot v1 and fail on commit with Conflict.
+  tx_a.put(b"k1".to_vec(), b"va".to_vec()).unwrap();
+  tx_a.commit(None).await.unwrap();
+  assert_eq!(tx_b.get(b"k1", None).await.unwrap(), Some(b"v1".to_vec()));
+  tx_b.put(b"k1".to_vec(), b"vb".to_vec()).unwrap();
+  assert_eq!(tx_b.commit(None).await.unwrap_err(), KvErr::Conflict);
+  assert_eq!(store.get(b"k1", None, None).await.unwrap(), Some(b"va".to_vec()));
+
+  // IfAbsent and EpochAtLeast guards.
+  let mut tx_dup = store.begin(None).await.unwrap();
+  tx_dup
+    .put_cond(b"k1".to_vec(), b"dup".to_vec(), WriteCond::IfAbsent)
+    .unwrap();
+  assert_eq!(tx_dup.commit(None).await.unwrap_err(), KvErr::AlreadyExists);
+
+  let mut tx_stale = store.begin(None).await.unwrap();
+  tx_stale
+    .put_cond(b"k2".to_vec(), b"x".to_vec(), WriteCond::EpochAtLeast(6))
+    .unwrap();
+  assert_eq!(
+    tx_stale.commit(None).await.unwrap_err(),
+    KvErr::StaleEpoch {
+      expected: 6,
+      actual: 5,
+    }
+  );
+  assert_eq!(store.active_lock_cnt(), 0);
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn cross_shard_2pc_commit_and_rollback_atomicity() {
+  let (dir, store) = make_store("2pc", 4, 1).await;
+
+  // Find two keys that land on distinct virtual shards.
+  let k_a = b"acct:0".to_vec();
+  let s_a = store.shard_for(&k_a).unwrap();
+  let mut k_b = b"acct:1".to_vec();
+  for i in 1..100 {
+    let cand = format!("acct:{i}").into_bytes();
+    if store.shard_for(&cand).unwrap() != s_a {
+      k_b = cand;
+      break;
+    }
+  }
+  assert_ne!(store.shard_for(&k_a).unwrap(), store.shard_for(&k_b).unwrap());
+
+  // Successful cross-shard 2PC commit.
+  let mut tx = store.begin(None).await.unwrap();
+  tx.put(k_a.clone(), b"100".to_vec()).unwrap();
+  tx.put(k_b.clone(), b"200".to_vec()).unwrap();
+  let res = tx.commit(None).await.unwrap();
+  assert_eq!(res.mode, CommitMode::CrossShard2pc);
+  assert_eq!(store.active_lock_cnt(), 0);
+  assert_eq!(store.get(&k_a, None, None).await.unwrap(), Some(b"100".to_vec()));
+  assert_eq!(store.get(&k_b, None, None).await.unwrap(), Some(b"200".to_vec()));
+
+  // Secondary-shard conflict must abort atomically with zero partial write or leaked lock.
+  let mut tx_fail = store.begin(None).await.unwrap();
+  let mut tx_race = store.begin(None).await.unwrap();
+  tx_race.put(k_b.clone(), b"race".to_vec()).unwrap();
+  tx_race.commit(None).await.unwrap();
+
+  tx_fail.put(k_a.clone(), b"partial".to_vec()).unwrap();
+  tx_fail.put(k_b.clone(), b"stale".to_vec()).unwrap();
+  assert_eq!(tx_fail.commit(None).await.unwrap_err(), KvErr::Conflict);
+  assert_eq!(store.active_lock_cnt(), 0);
+  assert_eq!(store.get(&k_a, None, None).await.unwrap(), Some(b"100".to_vec()));
+  assert_eq!(store.get(&k_b, None, None).await.unwrap(), Some(b"race".to_vec()));
+
+  // Bounded forward and reverse scan including read-your-own-writes delete.
+  let mut tx_scan = store.begin(None).await.unwrap();
+  tx_scan.delete(k_a.clone()).unwrap();
+  tx_scan.put(b"acct:zzz".to_vec(), b"end".to_vec()).unwrap();
+  let fwd = tx_scan
+    .scan(&KeyRange::forward(b"acct:", b"acct:~", 10), None)
+    .await
+    .unwrap();
+  assert_eq!(fwd.len(), 2);
+  let rev = tx_scan
+    .scan(&KeyRange::reverse(b"acct:", b"acct:~", 1), None)
+    .await
+    .unwrap();
+  assert_eq!(rev[0].key, b"acct:zzz");
+
+  let _ = fs::remove_dir_all(&dir);
+}

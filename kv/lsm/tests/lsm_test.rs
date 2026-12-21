@@ -1,0 +1,137 @@
+use core::mem::size_of;
+use std::{
+  env, fs,
+  path::PathBuf,
+  process,
+  time::{SystemTime, UNIX_EPOCH},
+};
+
+use anydb_cache_disk::{RegionCache, RegionCfg};
+use anydb_cache_hybrid::HybridCache;
+use anydb_kv_format::MIN_BLOCK_SIZE;
+use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
+use anydb_obj_api::{Epoch, MemObjStore};
+
+async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache) {
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let path = env::temp_dir().join(format!("anydb-lsm-{tag}-{}-{nonce}", process::id()));
+  let _ = fs::remove_dir_all(&path);
+  let _ = fs::create_dir_all(&path);
+  let disk = RegionCache::open(RegionCfg::new(&path, 2, 16 * 1024))
+    .await
+    .unwrap();
+  (path, disk)
+}
+
+#[hio::test]
+async fn put_get_delete_flush_and_hybrid_cache_hits() {
+  assert!(size_of::<LsmErr>() <= 96);
+
+  let (dir, disk) = temp_disk_cache("basic").await;
+  let obj = MemObjStore::new();
+  let cache = HybridCache::new(1024 * 1024, disk, obj.clone());
+  let mut cfg = LsmCfg::new(1, Epoch(1));
+  cfg.block_size_byte = MIN_BLOCK_SIZE;
+  cfg.memtable_max_byte = 64 * 1024;
+
+  let lsm = LsmEngine::open(cfg, obj.clone(), cache).await.unwrap();
+  for i in 0..150_u32 {
+    let k = format!("row:{i:05}");
+    let v = format!("value-{i:05}-padding-0123456789");
+    lsm.put(k.into_bytes(), v.into_bytes()).await.unwrap();
+  }
+  lsm.delete(b"row:00010".to_vec()).await.unwrap();
+
+  let sst = lsm.flush().await.unwrap().unwrap();
+  assert!(sst.entry_cnt == 150);
+
+  // First read fetches exact footer + filter + index + data block from ObjStore.
+  let v1 = lsm.get(b"row:00042").await.unwrap().unwrap();
+  assert_eq!(v1, b"value-00042-padding-0123456789");
+  let stats1 = lsm.cache_stats();
+  assert!(stats1.obj_fetch >= 4);
+
+  // Second read hits S3Fifo memory cache directly with zero extra object fetches.
+  let v2 = lsm.get(b"row:00042").await.unwrap().unwrap();
+  assert_eq!(v2, v1);
+  let stats2 = lsm.cache_stats();
+  assert_eq!(stats2.obj_fetch, stats1.obj_fetch);
+  assert!(stats2.mem_hit >= 4);
+
+  // Tombstone suppresses flushed value.
+  assert_eq!(lsm.get(b"row:00010").await.unwrap(), None);
+
+  // Scan respects bounds, reverse flag, and limit.
+  let fwd = lsm.scan(b"row:00008", b"row:00013", false, 10).await.unwrap();
+  let fwd_keys: Vec<Vec<u8>> = fwd.into_iter().map(|(k, _)| k).collect();
+  assert_eq!(
+    fwd_keys,
+    vec![
+      b"row:00008".to_vec(),
+      b"row:00009".to_vec(),
+      b"row:00011".to_vec(),
+      b"row:00012".to_vec(),
+    ]
+  );
+  let rev = lsm.scan(b"row:00008", b"row:00013", true, 2).await.unwrap();
+  assert_eq!(rev[0].0, b"row:00012");
+  assert_eq!(rev[1].0, b"row:00011");
+
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn async_wal_sync_wal_recovery_and_epoch_fence() {
+  let (dir1, disk1) = temp_disk_cache("rec1").await;
+  let obj = MemObjStore::new();
+  let cache1 = HybridCache::new(512 * 1024, disk1, obj.clone());
+  let mut cfg = LsmCfg::new(7, Epoch(3));
+  cfg.durability = DurabilityMode::AsyncBatch;
+
+  let engine1 = LsmEngine::open(cfg, obj.clone(), cache1).await.unwrap();
+  engine1.put(b"a".to_vec(), b"1".to_vec()).await.unwrap();
+  engine1.flush().await.unwrap();
+
+  // Async batch write persisted on explicit flush_wal.
+  engine1.put(b"b".to_vec(), b"2".to_vec()).await.unwrap();
+  assert!(engine1.flush_wal().await.unwrap().is_some());
+
+  // SyncWal write persisted immediately.
+  engine1
+    .write_batch(
+      vec![anydb_kv_format::WalOp::put(b"c".to_vec(), b"3".to_vec())],
+      Some(DurabilityMode::SyncWal),
+    )
+    .await
+    .unwrap();
+
+  // Takeover with higher epoch fences old owner and recovers all committed keys.
+  let (dir2, disk2) = temp_disk_cache("rec2").await;
+  let cache2 = HybridCache::new(512 * 1024, disk2, obj.clone());
+  let cfg2 = LsmCfg::new(7, Epoch(4));
+  let engine2 = LsmEngine::open(cfg2, obj.clone(), cache2).await.unwrap();
+  assert_eq!(engine2.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+  assert_eq!(engine2.get(b"b").await.unwrap(), Some(b"2".to_vec()));
+  assert_eq!(engine2.get(b"c").await.unwrap(), Some(b"3".to_vec()));
+
+  // Old owner write must be rejected with LsmErr::Fenced.
+  let err = engine1
+    .write_batch(
+      vec![anydb_kv_format::WalOp::put(b"x".to_vec(), b"bad".to_vec())],
+      Some(DurabilityMode::SyncWal),
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(
+    err,
+    LsmErr::Fenced {
+      expected: Epoch(4),
+      actual: Epoch(3),
+    }
+  );
+
+  let _ = fs::remove_dir_all(&dir1);
+  let _ = fs::remove_dir_all(&dir2);
+}

@@ -1,0 +1,193 @@
+use core::mem::size_of;
+
+use anydb_kv_format::{
+  BlockBuilder, BloomFilter, DataBlock, EntryKind, FOOTER_LEN, FormatErr, MIN_BLOCK_SIZE, Manifest,
+  SstBuilder, SstFooter, SstIndex, SstMeta, WalOp, WalRecord, decode_manifest, decode_wal_stream,
+  encode_manifest, encode_wal_frame,
+};
+
+#[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
+struct ManifestV2 {
+  shard_id: u64,
+  epoch: u64,
+  next_sst_id: u64,
+  wal_flushed_seq: u64,
+  low_watermark_seq: u64,
+  sst_li: Vec<SstMeta>,
+  // Forward-compatible extra field added in a newer release.
+  region_tag: String,
+}
+
+#[test]
+fn error_size_within_limit() {
+  assert!(size_of::<FormatErr>() <= 96);
+}
+
+#[test]
+fn block_prefix_compression_binary_search_and_crc() {
+  let mut builder = BlockBuilder::new();
+  for i in 0..80_u32 {
+    let key = format!("tenant:0001:row:{i:05}");
+    if i % 10 == 0 {
+      builder.push(key.as_bytes(), EntryKind::Delete, b"");
+    } else {
+      let val = format!("val-{i:05}");
+      builder.push(key.as_bytes(), EntryKind::Put, val.as_bytes());
+    }
+  }
+  let raw = builder.finish();
+  let block = DataBlock::decode(&raw).unwrap();
+  assert_eq!(block.entry_li().unwrap().len(), 80);
+
+  let hit = block.get(b"tenant:0001:row:00037").unwrap().unwrap();
+  assert_eq!(hit, (EntryKind::Put, b"val-00037".to_vec()));
+  let tomb = block.get(b"tenant:0001:row:00020").unwrap().unwrap();
+  assert_eq!(tomb, (EntryKind::Delete, Vec::new()));
+  assert!(block.get(b"tenant:0001:row:00099").unwrap().is_none());
+
+  // Flip one byte to verify CRC rejection.
+  let mut corrupt = raw;
+  corrupt[10] ^= 0x55;
+  assert!(matches!(
+    DataBlock::decode(&corrupt),
+    Err(FormatErr::CorruptCrc { .. })
+  ));
+}
+
+#[test]
+fn bloom_filter_zero_false_negatives_and_low_fp() {
+  let key_li: Vec<Vec<u8>> = (0..500_u32).map(|i| format!("k:{i:06}").into_bytes()).collect();
+  let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+  let filter = BloomFilter::build(&ref_li, 10);
+  let encoded = filter.encode();
+  let decoded = BloomFilter::decode(&encoded).unwrap();
+
+  for k in &ref_li {
+    assert!(decoded.may_contain(k));
+  }
+  let mut fp = 0_usize;
+  for i in 1000..2000_u32 {
+    let k = format!("miss:{i:06}");
+    if decoded.may_contain(k.as_bytes()) {
+      fp += 1;
+    }
+  }
+  assert!(fp < 50, "unexpected false positive count {fp}/1000");
+
+  let mut bad = encoded;
+  bad[0] ^= 1;
+  assert!(matches!(
+    BloomFilter::decode(&bad),
+    Err(FormatErr::CorruptCrc { .. })
+  ));
+}
+
+#[test]
+fn sst_round_trip_and_exact_range_slices() {
+  let mut builder = SstBuilder::new(MIN_BLOCK_SIZE);
+  for i in 0..400_u32 {
+    let k = format!("key:{i:06}");
+    let v = format!("value-payload-{i:06}-xxxxxxxxxxxxxxxx");
+    builder.push(k.as_bytes(), EntryKind::Put, v.as_bytes());
+  }
+  let built = builder.finish().unwrap();
+  assert!(built.block_cnt >= 2);
+  assert_eq!(built.entry_cnt, 400);
+
+  // Decode footer from exact last 48 bytes.
+  let f_start = built.bytes.len() - FOOTER_LEN;
+  let footer = SstFooter::decode(&built.bytes[f_start..]).unwrap();
+  assert_eq!(footer, built.footer);
+
+  // Read bloom filter slice directly.
+  let f_end = footer.filter_off as usize + footer.filter_len as usize;
+  let filter = BloomFilter::decode(&built.bytes[footer.filter_off as usize..f_end]).unwrap();
+  assert!(filter.may_contain(b"key:000250"));
+
+  // Read index slice directly and resolve exact data block.
+  let i_end = footer.index_off as usize + footer.index_len as usize;
+  let index = SstIndex::decode_checked(&built.bytes[footer.index_off as usize..i_end]).unwrap();
+  let entry = index.find_block(b"key:000250").unwrap();
+  let b_start = entry.handle.off as usize;
+  let b_end = b_start + entry.handle.len as usize;
+  let block = DataBlock::decode(&built.bytes[b_start..b_end]).unwrap();
+  let val = block.get(b"key:000250").unwrap().unwrap();
+  assert_eq!(val.0, EntryKind::Put);
+  assert_eq!(val.1, b"value-payload-000250-xxxxxxxxxxxxxxxx");
+}
+
+#[test]
+fn wal_stream_recovery_and_corruption_detection() {
+  let r1 = WalRecord {
+    seq: 1,
+    op_li: vec![WalOp::put(b"a".to_vec(), b"1".to_vec())],
+  };
+  let r2 = WalRecord {
+    seq: 2,
+    op_li: vec![
+      WalOp::put(b"b".to_vec(), b"2".to_vec()),
+      WalOp::delete(b"a".to_vec()),
+    ],
+  };
+  let mut stream = encode_wal_frame(&r1);
+  let valid_len = stream.len();
+  stream.extend_from_slice(&encode_wal_frame(&r2));
+
+  // Full recovery.
+  let full = decode_wal_stream(&stream).unwrap();
+  assert!(!full.truncated_tail);
+  assert_eq!(full.record_li, vec![r1.clone(), r2]);
+
+  // Partial crash tail ignored safely.
+  let torn = decode_wal_stream(&stream[..valid_len + 10]).unwrap();
+  assert!(torn.truncated_tail);
+  assert_eq!(torn.valid_byte, valid_len);
+  assert_eq!(torn.record_li, vec![r1]);
+
+  // Mid-stream payload bit flip rejected with CorruptCrc.
+  let mut bad = stream;
+  bad[valid_len - 1] ^= 0xFF;
+  assert!(matches!(
+    decode_wal_stream(&bad),
+    Err(FormatErr::CorruptCrc { .. })
+  ));
+}
+
+#[test]
+fn manifest_icode_round_trip_and_v2_evolution() {
+  let m = Manifest {
+    shard_id: 42,
+    epoch: 7,
+    next_sst_id: 12,
+    wal_flushed_seq: 99,
+    low_watermark_seq: 50,
+    sst_li: vec![SstMeta {
+      sst_id: 11,
+      level: 0,
+      obj_key: String::from("shard/42/sst/00000000000000000011"),
+      min_key: b"a".to_vec(),
+      max_key: b"z".to_vec(),
+      size_byte: 8192,
+      entry_cnt: 128,
+    }],
+  };
+  let encoded = encode_manifest(&m);
+  let decoded = decode_manifest(&encoded).unwrap();
+  assert_eq!(decoded, m);
+
+  // Older Manifest reader decodes a ManifestV2 payload with an appended field cleanly.
+  let v2 = ManifestV2 {
+    shard_id: 42,
+    epoch: 8,
+    next_sst_id: 13,
+    wal_flushed_seq: 100,
+    low_watermark_seq: 55,
+    sst_li: m.sst_li.clone(),
+    region_tag: String::from("ap-east-1"),
+  };
+  let v2_bytes = icode::encode(&v2);
+  let compat: Manifest = icode::decode(&v2_bytes).unwrap();
+  assert_eq!(compat.epoch, 8);
+  assert_eq!(compat.wal_flushed_seq, 100);
+  assert_eq!(compat.sst_li, m.sst_li);
+}

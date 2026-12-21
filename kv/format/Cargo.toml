@@ -1,0 +1,19 @@
+[package]
+name = "anydb_kv_format"
+description = "Fine-grained SST block, Bloom filter, WAL frame, and icode Manifest format for anydb"
+keywords = ["lsm", "sst", "wal", "manifest", "icode"]
+categories = ["database-implementations", "encoding"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+icode.workspace = true
+thiserror.workspace = true

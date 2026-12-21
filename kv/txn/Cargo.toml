@@ -1,0 +1,29 @@
+[package]
+name = "anydb_kv_txn"
+description = "HLC-based single-shard zero-network MVCC and cross-shard 2PC transaction engine for anydb"
+keywords = ["mvcc", "hlc", "2pc", "transaction", "kv"]
+categories = ["database-implementations", "concurrency"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_cluster_hash.workspace = true
+anydb_cluster_hlc.workspace = true
+anydb_kv_format.workspace = true
+anydb_kv_lsm.workspace = true
+anydb_kv_spi.workspace = true
+anydb_obj_api.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_cache_disk.workspace = true
+anydb_cache_hybrid.workspace = true
+hio = { workspace = true, features = ["macro"] }

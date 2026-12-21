@@ -638,6 +638,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_kv_format"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "icode",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_kv_lsm"
+version = "0.1.0"
+dependencies = [
+ "anydb_cache_disk",
+ "anydb_cache_hybrid",
+ "anydb_kv_format",
+ "anydb_obj_api",
+ "hio",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_kv_mock"
 version = "0.1.0"
 dependencies = [
@@ -669,6 +690,23 @@ dependencies = [
 name = "anydb_kv_spi"
 version = "0.1.0"
 dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_kv_txn"
+version = "0.1.0"
+dependencies = [
+ "anydb_cache_disk",
+ "anydb_cache_hybrid",
+ "anydb_cluster_hash",
+ "anydb_cluster_hlc",
+ "anydb_kv_format",
+ "anydb_kv_lsm",
+ "anydb_kv_spi",
+ "anydb_obj_api",
+ "hio",
+ "ihash",
  "thiserror",
 ]
 

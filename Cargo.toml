@@ -26,6 +26,9 @@ members = [
   "cluster/topo",
   "cluster/route",
   "kv/spi",
+  "kv/format",
+  "kv/lsm",
+  "kv/txn",
   "kv/compact_spi",
   "kv/compact_sched",
   "kv/compact_worker",
@@ -199,6 +202,18 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_spi]
 path = "kv/spi"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_format]
+path = "kv/format"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_lsm]
+path = "kv/lsm"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_txn]
+path = "kv/txn"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_compact_spi]
