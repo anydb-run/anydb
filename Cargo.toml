@@ -10,6 +10,9 @@ members = [
   "core/tuple",
   "core/expr",
   "core/frame",
+  "obj/api",
+  "obj/ec",
+  "obj/disk",
   "kv/proto",
   "kv/copr",
   "kv/grpc",
@@ -110,6 +113,18 @@ version = "0.1.2"
 [workspace.dependencies.anydb_frame]
 path = "core/frame"
 version = "0.1.1"
+
+[workspace.dependencies.anydb_obj_api]
+path = "obj/api"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_ec]
+path = "obj/ec"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_disk]
+path = "obj/disk"
+version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_proto]
 path = "kv/proto"

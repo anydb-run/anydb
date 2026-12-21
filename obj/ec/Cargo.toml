@@ -1,0 +1,18 @@
+[package]
+name = "anydb_obj_ec"
+description = "Reed-Solomon erasure coding with Cauchy matrices and exact byte-range stripe planning"
+keywords = ["erasure-coding", "reed-solomon", "storage", "simd"]
+categories = ["algorithms", "database-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_obj_api.workspace = true
+thiserror.workspace = true

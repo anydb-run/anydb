@@ -1,0 +1,20 @@
+[package]
+name = "anydb_obj_disk"
+description = "Per-core asynchronous local block object store on hio with CRC32C bitrot detection"
+keywords = ["object-storage", "disk", "hio", "crc32c"]
+categories = ["database-implementations", "filesystem"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_obj_api.workspace = true
+crc32fast.workspace = true
+hio = { workspace = true, features = ["fs"] }
+ihash.workspace = true
