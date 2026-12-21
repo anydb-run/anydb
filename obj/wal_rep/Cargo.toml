@@ -1,0 +1,21 @@
+[package]
+name = "anydb_obj_wal_rep"
+description = "Multi-replica quorum WAL and Manifest object channel with atomic EpochFence"
+keywords = ["object-storage", "wal", "quorum", "epoch-fence"]
+categories = ["database-implementations", "concurrency"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_obj_api.workspace = true
+ihash.workspace = true
+
+[dev-dependencies]
+hio.workspace = true

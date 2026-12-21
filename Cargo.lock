@@ -573,6 +573,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_obj_pool"
+version = "0.1.0"
+dependencies = [
+ "anydb_obj_api",
+ "anydb_obj_ec",
+ "crc32fast",
+ "hio",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_obj_wal_rep"
+version = "0.1.0"
+dependencies = [
+ "anydb_obj_api",
+ "hio",
+ "ihash",
+]
+
+[[package]]
 name = "anydb_org"
 version = "0.1.2"
 dependencies = [

@@ -13,6 +13,8 @@ members = [
   "obj/api",
   "obj/ec",
   "obj/disk",
+  "obj/pool",
+  "obj/wal_rep",
   "kv/proto",
   "kv/copr",
   "kv/grpc",
@@ -124,6 +126,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_obj_disk]
 path = "obj/disk"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_pool]
+path = "obj/pool"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_obj_wal_rep]
+path = "obj/wal_rep"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_kv_proto]
