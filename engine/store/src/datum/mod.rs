@@ -16,14 +16,18 @@ mod decode;
 use core::{
   fmt::{self, Write as _},
   result::Result as StdResult,
+  str::from_utf8,
 };
 
-use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
+use anydb_base::{
+  ColId, Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType, apply_numeric_scale,
+};
 use anydb_catalog::ColumnMeta;
 use anydb_tuple::{
-  RowFieldLen, RowKeyAad, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_comparable_f64,
-  decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire, encode_decimal_value,
-  encode_row_layout, encode_row_layout_xmin, encode_v2_i64, encode_v2_u64, encode_value_f64,
+  RowFieldLen, RowKeyAad, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_bool_i64,
+  decode_comparable_f64, decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire,
+  encode_decimal_value, encode_row_layout_reserved, encode_row_layout_xmin_reserved, encode_v2_i64,
+  encode_v2_u64, encode_value_f64, row_header_len,
 };
 pub use decode::{
   DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row,
@@ -32,7 +36,9 @@ pub use decode::{
 };
 use decode::{bytea_datum, int_datum, uint_datum, unpack_timestamp};
 use hipstr::LocalHipByt;
+use ipnet::IpNet;
 use smallvec::SmallVec;
+use uuid::Uuid;
 
 use crate::error::{Error, Result};
 
@@ -270,36 +276,242 @@ fn stack_text<'a>(buf: &'a mut [u8], value: &impl fmt::Display) -> StdResult<&'a
   Ok(writer.finish())
 }
 
+/// One decoded Row v2 cell borrowing the source frame whenever possible.
+#[derive(Debug, Clone)]
+pub enum DecodedCell<'a> {
+  /// Value decoded without heap allocation by borrowing from the Row v2 frame.
+  Borrowed(Datum<'a>),
+  /// Value whose representation requires an owned allocation (`numeric`, `jsonb`, `vector`, `array`).
+  Owned(OwnedDatum),
+}
+
+/// Decodes one tagless Row v2 column payload, borrowing text and bytea slices
+/// directly from `raw` to avoid per-column heap allocations.
+pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<DecodedCell<'a>> {
+  let pg_type = column.pg_type;
+  if pg_type.is_array() || pg_type == SqlType::AnyArray {
+    return Ok(DecodedCell::Owned(decode_v2_col(raw, pg_type)?));
+  }
+  let borrowed = match pg_type {
+    SqlType::Text
+    | SqlType::Name
+    | SqlType::Char
+    | SqlType::Varchar
+    | SqlType::Clob
+    | SqlType::Cstring
+    | SqlType::Unknown
+    | SqlType::Json
+    | SqlType::Xml
+    | SqlType::MacAddr
+    | SqlType::MacAddr8
+    | SqlType::Bit
+    | SqlType::VarBit
+    | SqlType::TsVector
+    | SqlType::TsQuery => Datum::Text(from_utf8(raw).map_err(|_| Error::CorruptRow("text payload"))?),
+    SqlType::Bpchar => Datum::Text(
+      from_utf8(raw)
+        .map_err(|_| Error::CorruptRow("text payload"))?
+        .trim_end_matches(' '),
+    ),
+    SqlType::Bytea | SqlType::Raw | SqlType::Blob => Datum::Bytea(raw),
+    SqlType::Bool => {
+      Datum::Bool(decode_bool_i64(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("bool out of range"))?)
+    }
+    SqlType::Int1 => Datum::Int1(
+      i8::try_from(decode_v2_i64(raw)?).map_err(|_| Error::CorruptRow("int1 out of range"))?,
+    ),
+    SqlType::Int2 | SqlType::Year => Datum::Int2(
+      i16::try_from(decode_v2_i64(raw)?).map_err(|_| Error::CorruptRow("int2 out of range"))?,
+    ),
+    SqlType::Int4 => Datum::Int4(
+      i32::try_from(decode_v2_i64(raw)?).map_err(|_| Error::CorruptRow("int4 out of range"))?,
+    ),
+    SqlType::Int8 => Datum::Int8(decode_v2_i64(raw)?),
+    SqlType::Uint1 => Datum::Uint1(
+      u8::try_from(decode_v2_u64(raw)?).map_err(|_| Error::CorruptRow("uint1 out of range"))?,
+    ),
+    SqlType::Uint2 => Datum::Uint2(
+      u16::try_from(decode_v2_u64(raw)?).map_err(|_| Error::CorruptRow("uint2 out of range"))?,
+    ),
+    SqlType::Uint4 | SqlType::Xid | SqlType::Cid => Datum::Uint4(
+      u32::try_from(decode_v2_u64(raw)?).map_err(|_| Error::CorruptRow("uint4 out of range"))?,
+    ),
+    SqlType::Oid
+    | SqlType::Regproc
+    | SqlType::Regprocedure
+    | SqlType::Regoper
+    | SqlType::Regoperator
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regconfig
+    | SqlType::Regdictionary
+    | SqlType::Regnamespace
+    | SqlType::Regrole
+    | SqlType::Regcollation => Datum::Oid(
+      u32::try_from(decode_v2_u64(raw)?).map_err(|_| Error::CorruptRow("oid out of range"))?,
+    ),
+    SqlType::Uint8 | SqlType::Set64 | SqlType::PgLsn | SqlType::Xid8 => {
+      Datum::Uint8(decode_v2_u64(raw)?)
+    }
+    SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => {
+      let chunk: [u8; 8] = raw
+        .try_into()
+        .map_err(|_| Error::CorruptRow("float v2 payload"))?;
+      let value = decode_comparable_f64(u64::from_be_bytes(chunk));
+      match pg_type {
+        SqlType::Float4 | SqlType::BinaryFloat => Datum::Float4(value as f32),
+        _ => Datum::Float8(value),
+      }
+    }
+    SqlType::Int128 => {
+      let chunk: [u8; 16] = raw
+        .try_into()
+        .map_err(|_| Error::CorruptRow("i128 v2 payload"))?;
+      Datum::Int128(i128::from_le_bytes(chunk).into())
+    }
+    SqlType::Uint128 => {
+      let chunk: [u8; 16] = raw
+        .try_into()
+        .map_err(|_| Error::CorruptRow("u128 v2 payload"))?;
+      Datum::Uint128(u128::from_le_bytes(chunk).into())
+    }
+    SqlType::Uuid => Datum::Uuid(Uuid::from_slice(raw).map_err(|_| Error::CorruptRow("uuid"))?),
+    SqlType::Date => Datum::Date(
+      decode_date_wire(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("date day count"))?,
+    ),
+    SqlType::Timestamp | SqlType::TimestampTz => {
+      Datum::Timestamp(unpack_timestamp(decode_v2_i64(raw)?)?)
+    }
+    SqlType::Time => Datum::Time(decode_v2_i64(raw)?),
+    SqlType::TimeTz => {
+      let chunk: [u8; 12] = raw
+        .try_into()
+        .map_err(|_| Error::CorruptRow("timetz payload"))?;
+      let micro = i64::from_be_bytes(
+        chunk[0..8]
+          .try_into()
+          .map_err(|_| Error::CorruptRow("timetz microsecond"))?,
+      );
+      let offset = i32::from_be_bytes(
+        chunk[8..12]
+          .try_into()
+          .map_err(|_| Error::CorruptRow("timetz offset"))?,
+      );
+      Datum::TimeTz(micro, offset)
+    }
+    SqlType::Interval => {
+      let chunk: [u8; 16] = raw
+        .try_into()
+        .map_err(|_| Error::CorruptRow("interval payload"))?;
+      let month = i32::from_be_bytes(
+        chunk[0..4]
+          .try_into()
+          .map_err(|_| Error::CorruptRow("interval month"))?,
+      );
+      let day = i32::from_be_bytes(
+        chunk[4..8]
+          .try_into()
+          .map_err(|_| Error::CorruptRow("interval day"))?,
+      );
+      let micro = i64::from_be_bytes(
+        chunk[8..16]
+          .try_into()
+          .map_err(|_| Error::CorruptRow("interval microsecond"))?,
+      );
+      Datum::Interval(SqlInterval { month, day, micro })
+    }
+    SqlType::Inet | SqlType::Cidr => Datum::Inet(
+      from_utf8(raw)
+        .ok()
+        .and_then(|text| text.parse::<IpNet>().ok())
+        .ok_or(Error::CorruptRow("inet payload"))?,
+    ),
+    _ => {
+      let owned = apply_numeric_scale(decode_v2_col(raw, pg_type)?, column.numeric_scale());
+      return Ok(DecodedCell::Owned(owned));
+    }
+  };
+  Ok(DecodedCell::Borrowed(borrowed))
+}
+
 /// Inline column metadata stack capacity for single-buffer row encoding.
 const ENCODE_STACK_CAP: usize = 32;
+/// Fixed trailer byte width appended to persistent Row v2 frames.
+const PERSISTENT_TRAILER_LEN: usize = 9;
+/// Maximum column identifier encodable in the compact Row v2 layout.
+const SMALL_ROW_ID_MAX: u32 = u8::MAX as u32;
 
-/// Encodes one row into a single buffer, appending the nine-byte trailer when `trailer` is `Some`.
-fn encode_row_into(
+/// Encodes one row into a pre-sized buffer with reserved header space,
+/// avoiding payload shifts and repeated reallocations on the common path.
+fn encode_row_into_with_cap(
   value_li: &[(ColId, OwnedDatum)],
   trailer: Option<(u32, RowKeyAad<'_>)>,
+  cap_hint: usize,
 ) -> Result<Vec<u8>> {
-  let mut sorted: SmallVec<[(u32, &OwnedDatum); ENCODE_STACK_CAP]> =
-    SmallVec::with_capacity(value_li.len());
-  sorted.extend(value_li.iter().map(|(col_id, value)| (col_id.get(), value)));
-  if !sorted.is_sorted_by_key(|(col_id, _)| *col_id) {
-    sorted.sort_unstable_by_key(|(col_id, _)| *col_id);
-  }
-  let mut out = Vec::with_capacity(value_li.len().saturating_mul(16));
-  let mut field_li: SmallVec<[RowFieldLen; ENCODE_STACK_CAP]> =
-    SmallVec::with_capacity(sorted.len());
-  for &(col_id, value) in &sorted {
-    let id = i64::from(col_id);
-    if matches!(value, OwnedDatum::Null) {
-      field_li.push(RowFieldLen::new(id, None));
-      continue;
+  let mut non_null_cnt = 0_usize;
+  let mut null_cnt = 0_usize;
+  let mut max_id = 0_u32;
+  let mut prev_id = 0_u32;
+  let mut already_sorted = true;
+  for (col_id, value) in value_li {
+    let id = col_id.get();
+    if id < prev_id {
+      already_sorted = false;
     }
-    let start = out.len();
-    encode_v2_col(value, &mut out)?;
-    field_li.push(RowFieldLen::new(id, Some(out.len() - start)));
+    prev_id = id;
+    max_id = max_id.max(id);
+    if matches!(value, OwnedDatum::Null) {
+      null_cnt += 1;
+    } else {
+      non_null_cnt += 1;
+    }
+  }
+  let est_big = max_id > SMALL_ROW_ID_MAX || cap_hint.saturating_sub(64) > u16::MAX as usize;
+  let reserved_head = row_header_len(non_null_cnt, null_cnt, est_big);
+  let trailer_len = if trailer.is_some() {
+    PERSISTENT_TRAILER_LEN
+  } else {
+    0
+  };
+  let min_cap = reserved_head
+    .saturating_add(value_li.len().saturating_mul(16))
+    .saturating_add(trailer_len);
+  let mut out = Vec::with_capacity(cap_hint.max(min_cap));
+  out.resize(reserved_head, 0);
+  let mut field_li: SmallVec<[RowFieldLen; ENCODE_STACK_CAP]> =
+    SmallVec::with_capacity(value_li.len());
+  if already_sorted {
+    for (col_id, value) in value_li {
+      let id = i64::from(col_id.get());
+      if matches!(value, OwnedDatum::Null) {
+        field_li.push(RowFieldLen::new(id, None));
+        continue;
+      }
+      let start = out.len();
+      encode_v2_col(value, &mut out)?;
+      field_li.push(RowFieldLen::new(id, Some(out.len() - start)));
+    }
+  } else {
+    let mut sorted: SmallVec<[(u32, &OwnedDatum); ENCODE_STACK_CAP]> =
+      SmallVec::with_capacity(value_li.len());
+    sorted.extend(value_li.iter().map(|(col_id, value)| (col_id.get(), value)));
+    sorted.sort_unstable_by_key(|(col_id, _)| *col_id);
+    for &(col_id, value) in &sorted {
+      let id = i64::from(col_id);
+      if matches!(value, OwnedDatum::Null) {
+        field_li.push(RowFieldLen::new(id, None));
+        continue;
+      }
+      let start = out.len();
+      encode_v2_col(value, &mut out)?;
+      field_li.push(RowFieldLen::new(id, Some(out.len() - start)));
+    }
   }
   match trailer {
-    Some((xmin, aad)) => encode_row_layout_xmin(&field_li, &mut out, xmin, aad)?,
-    None => encode_row_layout(&field_li, &mut out)?,
+    Some((xmin, aad)) => {
+      encode_row_layout_xmin_reserved(&field_li, &mut out, reserved_head, xmin, aad)?
+    }
+    None => encode_row_layout_reserved(&field_li, &mut out, reserved_head)?,
   }
   Ok(out)
 }
@@ -318,7 +530,18 @@ pub fn encode_row_xmin(
   xmin: u32,
   aad: RowKeyAad<'_>,
 ) -> Result<Vec<u8>> {
-  encode_row_into(value_li, Some((xmin, aad)))
+  encode_row_into_with_cap(value_li, Some((xmin, aad)), 0)
+}
+
+/// Encodes one persistent row with an initial buffer capacity hint to avoid
+/// reallocations when updating an existing row of known size.
+pub fn encode_row_xmin_with_cap(
+  value_li: &[(ColId, OwnedDatum)],
+  xmin: u32,
+  aad: RowKeyAad<'_>,
+  cap_hint: usize,
+) -> Result<Vec<u8>> {
+  encode_row_into_with_cap(value_li, Some((xmin, aad)), cap_hint)
 }
 
 /// Encodes one plain tail-less row for canonical temporary comparisons.
@@ -326,7 +549,7 @@ pub fn encode_row_xmin(
 /// Never write the output of this function to persistent storage; pair it
 /// strictly with [`decode_canonical_row`].
 pub fn encode_canonical_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
-  encode_row_into(value_li, None)
+  encode_row_into_with_cap(value_li, None, 0)
 }
 
 /// Materializes a column missing-row fill value, or `NULL` when none is set.

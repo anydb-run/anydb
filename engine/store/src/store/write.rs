@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 
 use super::{MUTATION_INLINE, TableStore};
 use crate::{
-  datum::encode_row_xmin,
+  datum::{encode_row_xmin, encode_row_xmin_with_cap},
   error::{Error, Result},
   txn::{SqlTxn, types::LocalKeyState},
 };
@@ -44,28 +44,36 @@ impl TableStore {
   ) -> Result<()> {
     self.check_writable()?;
     let xmin = txn.write_xid()?;
-    let row = self.build_row(value_li);
     let row_key = self.row_key(handle);
     let aad = RowKeyAad::new(txn.keyspace_id(), &row_key);
-    let raw = encode_row_xmin(row.field_li(), xmin, aad)?;
+    let (raw, row_opt) =
+      if self.maintain_pos_li.is_empty() && self.matches_live_columns_ordered(value_li) {
+        (encode_row_xmin_with_cap(value_li, xmin, aad, 0)?, None)
+      } else {
+        let row = self.build_row(value_li);
+        let raw = encode_row_xmin(row.field_li(), xmin, aad)?;
+        (raw, Some(row))
+      };
     let row_assertion = strict_insert_assertion(txn, &row_key)?;
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
     let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
     let mut index_byte_total = 0_u64;
-    for &pos in &self.maintain_pos_li {
-      let Some((spec, state)) = self.maintain_spec(pos) else {
-        continue;
-      };
-      let Some(mutation) = Maintainer::with_state(spec, state).on_insert(&row, handle)? else {
-        continue;
-      };
-      index_byte_total = checked_byte_add(index_byte_total, mutation_byte_size(&mutation)?)?;
-      let assertion = match strict_unique_assertion(spec, mutation.value.as_deref())? {
-        Some(_) => strict_insert_assertion(txn, &mutation.key)?,
-        None => None,
-      };
-      assertion_li.push(assertion);
-      mutation_li.push(mutation);
+    if let Some(row) = row_opt.as_ref() {
+      for &pos in &self.maintain_pos_li {
+        let Some((spec, state)) = self.maintain_spec(pos) else {
+          continue;
+        };
+        let Some(mutation) = Maintainer::with_state(spec, state).on_insert(row, handle)? else {
+          continue;
+        };
+        index_byte_total = checked_byte_add(index_byte_total, mutation_byte_size(&mutation)?)?;
+        let assertion = match strict_unique_assertion(spec, mutation.value.as_deref())? {
+          Some(_) => strict_insert_assertion(txn, &mutation.key)?,
+          None => None,
+        };
+        assertion_li.push(assertion);
+        mutation_li.push(mutation);
+      }
     }
     let row_byte = checked_byte_add(len_u64(row_key.len())?, len_u64(raw.len())?)?;
     let byte = checked_byte_add(row_byte, index_byte_total)?;
@@ -208,6 +216,26 @@ impl TableStore {
     Ok(true)
   }
 
+  /// Whether `value_li` matches every live catalog column exactly in ascending `ColId` order.
+  fn matches_live_columns_ordered(&self, value_li: &[(ColId, OwnedDatum)]) -> bool {
+    let mut iter = value_li.iter();
+    let mut prev_id = 0_u32;
+    for column in &self.meta.column_li {
+      if column.dropped {
+        continue;
+      }
+      let Some((col_id, _)) = iter.next() else {
+        return false;
+      };
+      let id = col_id.get();
+      if *col_id != column.col_id || id <= prev_id {
+        return false;
+      }
+      prev_id = id;
+    }
+    iter.next().is_none()
+  }
+
   /// Writes one unindexed row update and records any byte-size delta.
   fn write_unindexed_update<B: KvClient>(
     &self,
@@ -218,8 +246,13 @@ impl TableStore {
     old_raw_len: u64,
   ) -> Result<()> {
     let aad = RowKeyAad::new(txn.keyspace_id(), &key);
-    let new_row = self.build_row(value_li);
-    let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
+    let cap_hint = usize::try_from(old_raw_len).unwrap_or(0).saturating_add(64);
+    let new_raw = if self.matches_live_columns_ordered(value_li) {
+      encode_row_xmin_with_cap(value_li, xmin, aad, cap_hint)?
+    } else {
+      let new_row = self.build_row(value_li);
+      encode_row_xmin_with_cap(new_row.field_li(), xmin, aad, cap_hint)?
+    };
     let new_raw_len = len_u64(new_raw.len())?;
     let key_len = len_u64(key.len())?;
     txn.note_table_write(self.meta.phys_table_id, &key);

@@ -22,9 +22,9 @@ pub use anydb_base::RawUsageDelta;
 pub use anydb_kv_proto::kvrpcpb::Assertion;
 pub use anydb_tuple::RowKeyAad;
 pub use datum::{
-  PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row, decode_row_projected,
-  decode_row_sparse, decode_row_with_lookup, encode_canonical_row, encode_row, encode_row_xmin,
-  parse_prepared_row,
+  DecodedCell, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row, decode_row_projected,
+  decode_row_sparse, decode_row_with_lookup, decode_v2_col_borrowed, default_value,
+  encode_canonical_row, encode_row, encode_row_xmin, encode_row_xmin_with_cap, parse_prepared_row,
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{

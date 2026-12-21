@@ -34,7 +34,8 @@ pub use key_codec::{
   table_end,
 };
 pub use row_v2::{
-  RowCell, RowFieldLen, RowKeyAad, RowV2, encode_row_layout, encode_row_layout_xmin,
+  RowCell, RowFieldLen, RowKeyAad, RowV2, encode_row_layout, encode_row_layout_reserved,
+  encode_row_layout_xmin, encode_row_layout_xmin_reserved, row_header_len,
 };
 pub use tikv_wire::{
   MAX_TIKV_NUMERIC_PREC, MAX_TIKV_NUMERIC_SCALE, encode_tikv_column_default,

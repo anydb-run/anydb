@@ -18,7 +18,10 @@ mod decode;
 mod encode;
 
 use anydb_base::KeyspaceId;
-pub use encode::{RowFieldLen, encode_row_layout, encode_row_layout_xmin};
+pub use encode::{
+  RowFieldLen, encode_row_layout, encode_row_layout_reserved, encode_row_layout_xmin,
+  encode_row_layout_xmin_reserved, row_header_len,
+};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::little_endian::{U16, U32},

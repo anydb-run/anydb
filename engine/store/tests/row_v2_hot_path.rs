@@ -3,18 +3,27 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, Datum, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal,
+  SqlInterval, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_index::Handle;
+use anydb_kv_mock::MockCluster;
 use anydb_store::{
-  RowDecodeCtx, RowKeyAad, decode_canonical_row, decode_row, decode_row_projected,
-  decode_row_sparse, encode_canonical_row, encode_row, encode_row_xmin, parse_prepared_row,
+  DecodedCell, RowDecodeCtx, RowKeyAad, SqlTxnCfg, TableStore, decode_canonical_row, decode_row,
+  decode_row_projected, decode_row_sparse, decode_v2_col_borrowed, encode_canonical_row,
+  encode_row, encode_row_xmin, encode_row_xmin_with_cap, parse_prepared_row,
 };
-use anydb_tuple::{Error as TupleError, RowV2, decode_v2_i64, encode_value_f64};
+use anydb_tuple::{
+  Error as TupleError, RowFieldLen, RowV2, decode_v2_i64, encode_row_layout_reserved,
+  encode_row_layout_xmin_reserved, encode_value_f64, row_header_len,
+};
 use crc32fast::Hasher;
+use hio::MockRuntime;
 use hipstr::LocalHipByt;
 use jiff::Timestamp;
+
+mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -351,5 +360,190 @@ fn encode_row_xmin_round_trips_numeric_bytea_and_big_col_id() -> TestResult {
       (ColId::new(300), OwnedDatum::Text("big-col".into())),
     ]
   );
+  Ok(())
+}
+
+#[test]
+fn reserved_header_encoder_matches_exact_shrink_grow_and_empty_layouts() -> TestResult {
+  let aad = test_aad();
+  let field_li = [
+    RowFieldLen::new(1, Some(5)),
+    RowFieldLen::new(2, None),
+    RowFieldLen::new(3, Some(4)),
+  ];
+  let payload = b"alphaxyzw";
+  let exact_head = row_header_len(2, 1, false);
+  let mut expected = payload.to_vec();
+  encode_row_layout_xmin_reserved(&field_li, &mut expected, 0, 77, aad)?;
+
+  for reserved in [0, 3, exact_head, exact_head + 19] {
+    let mut buf = vec![0xAA; reserved];
+    buf.extend_from_slice(payload);
+    encode_row_layout_xmin_reserved(&field_li, &mut buf, reserved, 77, aad)?;
+    assert_eq!(buf, expected, "reserved={reserved}");
+  }
+
+  // Payload crossing u16::MAX flips the frame to FLAG_BIG even with compact reserved head.
+  let big_payload_len = usize::from(u16::MAX) + 16;
+  let big_field_li = [RowFieldLen::new(1, Some(big_payload_len))];
+  let small_head = row_header_len(1, 0, false);
+  let mut big_buf = vec![0; small_head];
+  big_buf.resize(small_head + big_payload_len, b'z');
+  encode_row_layout_xmin_reserved(&big_field_li, &mut big_buf, small_head, 9, aad)?;
+  let parsed_big = RowV2::parse(&big_buf, aad)?;
+  assert_eq!(parsed_big.extra(), 9);
+  assert_eq!(parsed_big.get(1)?.map(<[u8]>::len), Some(big_payload_len));
+
+  // Empty row and plain reserved layout.
+  let mut empty = vec![0; row_header_len(0, 0, false)];
+  encode_row_layout_reserved(&[], &mut empty, row_header_len(0, 0, false))?;
+  assert_eq!(RowV2::parse_plain(&empty)?.byte_len(), empty.len());
+  Ok(())
+}
+
+#[test]
+fn encode_row_xmin_with_cap_matches_encode_row_xmin_and_borrowed_decode_matches() -> TestResult {
+  let aad = test_aad();
+  let mut meta = table_meta();
+  meta.column_li = vec![
+    ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+    ColumnMeta::new(ColId::new(2), "txt", SqlType::Varchar),
+    ColumnMeta::new(ColId::new(3), "bp", SqlType::Bpchar),
+    ColumnMeta::new(ColId::new(4), "bin", SqlType::Bytea),
+    ColumnMeta::new(ColId::new(5), "flag", SqlType::Bool),
+    ColumnMeta::new(ColId::new(6), "f8", SqlType::Float8),
+    ColumnMeta::new(ColId::new(7), "d", SqlType::Date),
+    ColumnMeta::new(ColId::new(8), "iv", SqlType::Interval),
+    ColumnMeta::new(ColId::new(9), "num", SqlType::Numeric),
+  ];
+  let long_str = "x".repeat(120);
+  let ordered_row = vec![
+    (ColId::new(1), OwnedDatum::Int8(42)),
+    (ColId::new(2), OwnedDatum::Text(long_str.as_str().into())),
+    (ColId::new(3), OwnedDatum::Text("padded   ".into())),
+    (
+      ColId::new(4),
+      OwnedDatum::Bytea(LocalHipByt::from(b"\x00\xab\xff".as_slice())),
+    ),
+    (ColId::new(5), OwnedDatum::Bool(true)),
+    (ColId::new(6), OwnedDatum::Float8(3.25)),
+    (ColId::new(7), OwnedDatum::Date(19_000)),
+    (
+      ColId::new(8),
+      OwnedDatum::Interval(SqlInterval {
+        month: 1,
+        day: 2,
+        micro: 3,
+      }),
+    ),
+    (ColId::new(9), OwnedDatum::Numeric("12.34".parse()?)),
+  ];
+  let base = encode_row_xmin(&ordered_row, 55, aad)?;
+  let hinted = encode_row_xmin_with_cap(&ordered_row, 55, aad, base.len() + 64)?;
+  assert_eq!(base, hinted);
+
+  // Unsorted input must produce the exact same frame as sorted input.
+  let mut shuffled = ordered_row.clone();
+  shuffled.reverse();
+  assert_eq!(encode_row_xmin_with_cap(&shuffled, 55, aad, 0)?, base);
+
+  let parsed = RowV2::parse(&hinted, aad)?;
+  for (col_meta, (_, expected)) in meta.column_li.iter().zip(&ordered_row) {
+    let raw_col = parsed
+      .get(i64::from(col_meta.col_id.get()))?
+      .ok_or("missing col")?;
+    let cell = decode_v2_col_borrowed(raw_col, col_meta)?;
+    let actual = match cell {
+      DecodedCell::Borrowed(datum) => {
+        assert!(
+          !matches!(col_meta.pg_type, SqlType::Numeric),
+          "numeric uses Owned fallback"
+        );
+        if col_meta.pg_type == SqlType::Varchar {
+          assert!(matches!(datum, Datum::Text(_)));
+        }
+        datum.into_owned()
+      }
+      DecodedCell::Owned(owned) => {
+        assert_eq!(col_meta.pg_type, SqlType::Numeric);
+        owned
+      }
+    };
+    let expected_cmp = if col_meta.pg_type == SqlType::Bpchar {
+      OwnedDatum::Text("padded".into())
+    } else {
+      expected.clone()
+    };
+    assert_eq!(actual, expected_cmp, "col {}", col_meta.name.as_str());
+  }
+  Ok(())
+}
+
+#[test]
+fn update_with_verified_old_handles_full_and_partial_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut meta = table_meta();
+    let mut added = ColumnMeta::new(ColId::new(4), "extra", SqlType::Int4);
+    added.missing_val = Some(OwnedDatum::Int4(9));
+    meta.column_li.push(added);
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let handle = Handle::Int(1);
+    let key = store.row_key(&handle);
+
+    let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let init = vec![
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("a".repeat(80).into())),
+      (ColId::new(3), OwnedDatum::Text("b".repeat(80).into())),
+      (ColId::new(4), OwnedDatum::Int4(10)),
+    ];
+    store.insert(&mut txn, &handle, &init)?;
+    txn.commit().await?;
+
+    // Full ordered live-column update skips build_row.
+    let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let old_raw = txn.get(&key).await?.ok_or("missing row")?;
+    let full_update = vec![
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("c".repeat(90).into())),
+      (ColId::new(3), OwnedDatum::Text("d".repeat(90).into())),
+      (ColId::new(4), OwnedDatum::Int4(20)),
+    ];
+    assert!(
+      store
+        .update_with_verified_old(&mut txn, &handle, &full_update, old_raw.len())
+        .await?
+    );
+    txn.commit().await?;
+
+    // Partial update falls back to build_row and fills missing_val.
+    let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let old_raw = txn.get(&key).await?.ok_or("missing row")?;
+    let partial = vec![
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("only-two".into())),
+      (ColId::new(3), OwnedDatum::Null),
+    ];
+    assert!(
+      store
+        .update_with_verified_old(&mut txn, &handle, &partial, old_raw.len())
+        .await?
+    );
+    txn.commit().await?;
+
+    let mut reader = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let proj = [ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)];
+    let row = store
+      .get(&mut reader, &handle, &proj)
+      .await?
+      .ok_or("missing row")?;
+    assert_eq!(row[0].1, OwnedDatum::Int8(1));
+    assert_eq!(row[1].1, OwnedDatum::Text("only-two".into()));
+    assert_eq!(row[2].1, OwnedDatum::Null);
+    assert_eq!(row[3].1, OwnedDatum::Int4(9));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
   Ok(())
 }

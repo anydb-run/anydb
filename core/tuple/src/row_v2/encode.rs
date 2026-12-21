@@ -1,16 +1,20 @@
 //! Row v2 encoder with whole-frame AAD-bound CRC32 trailer.
 
-use smallvec::SmallVec;
 use zerocopy::IntoBytes;
 
 use super::{
   CHECKSUM_TRAILER_LEN, FLAG_BIG, FLAG_CHECKSUM, ID_MAX, ID_MIN, ROW_VERSION, RowKeyAad,
   RowV2Header, SMALL_ID_MAX, checksum::write_checksum_trailer,
 };
-use crate::{
-  error::{Error, Result},
-  key_codec::TupleBuf,
-};
+use crate::error::{Error, Result};
+
+/// Exact byte width of a Row v2 header, identifier lists and offset table.
+#[inline]
+pub const fn row_header_len(non_null_cnt: usize, null_cnt: usize, big: bool) -> usize {
+  let id_w = if big { 4 } else { 1 };
+  let off_w = if big { 4 } else { 2 };
+  6 + (non_null_cnt + null_cnt) * id_w + non_null_cnt * off_w
+}
 
 /// One field of a row whose value bytes are already concatenated in a payload.
 ///
@@ -38,7 +42,16 @@ impl RowFieldLen {
 /// Reserved for canonical temporary comparisons; persistent rows must use
 /// [`encode_row_layout_xmin`].
 pub fn encode_row_layout(field_li: &[RowFieldLen], payload: &mut Vec<u8>) -> Result<()> {
-  encode_layout_inner(field_li, payload, None)
+  encode_layout_reserved_inner(field_li, payload, 0, None)
+}
+
+/// Writes the plain tail-less v2 layout into a buffer that reserved `reserved_head` leading bytes.
+pub fn encode_row_layout_reserved(
+  field_li: &[RowFieldLen],
+  buf: &mut Vec<u8>,
+  reserved_head: usize,
+) -> Result<()> {
+  encode_layout_reserved_inner(field_li, buf, reserved_head, None)
 }
 
 /// Prepends the v2 layout and appends the authenticated nine-byte trailer bound to `aad`.
@@ -52,15 +65,36 @@ pub fn encode_row_layout_xmin(
   xmin: u32,
   aad: RowKeyAad<'_>,
 ) -> Result<()> {
-  encode_layout_inner(field_li, payload, Some((xmin, aad)))
+  encode_layout_reserved_inner(field_li, payload, 0, Some((xmin, aad)))
 }
 
-/// Shared single-buffer layout builder with an optional persistent trailer.
-fn encode_layout_inner(
+/// Writes the v2 layout and nine-byte trailer into a buffer that reserved `reserved_head` leading bytes.
+///
+/// When `reserved_head` equals the exact final header length, the payload is
+/// never shifted and the header is written directly in place.
+pub fn encode_row_layout_xmin_reserved(
   field_li: &[RowFieldLen],
-  payload: &mut Vec<u8>,
+  buf: &mut Vec<u8>,
+  reserved_head: usize,
+  xmin: u32,
+  aad: RowKeyAad<'_>,
+) -> Result<()> {
+  encode_layout_reserved_inner(field_li, buf, reserved_head, Some((xmin, aad)))
+}
+
+/// Shared single-buffer layout builder with pre-reserved header space and an optional persistent trailer.
+fn encode_layout_reserved_inner(
+  field_li: &[RowFieldLen],
+  buf: &mut Vec<u8>,
+  reserved_head: usize,
   trailer: Option<(u32, RowKeyAad<'_>)>,
 ) -> Result<()> {
+  if reserved_head > buf.len() {
+    return Err(Error::InvalidLength {
+      kind: "row reserved header",
+      actual: reserved_head,
+    });
+  }
   let mut payload_len = 0_usize;
   let mut max_id = 0_i64;
   let mut non_null_cnt = 0_usize;
@@ -87,31 +121,39 @@ fn encode_layout_inner(
       actual: non_null_cnt.max(null_cnt),
     });
   }
-  if payload_len != payload.len() {
+  let actual_payload_len = buf.len() - reserved_head;
+  if payload_len != actual_payload_len {
     return Err(Error::InvalidLength {
       kind: "row payload",
-      actual: payload.len(),
+      actual: actual_payload_len,
     });
   }
   if payload_len > u32::MAX as usize {
     return Err(Error::OffsetOverflow);
   }
   let big = payload_len > u16::MAX as usize || max_id > SMALL_ID_MAX;
-  let id_w = if big { 4 } else { 1 };
-  let off_w = if big { 4 } else { 2 };
-  let header_len = 6 + (non_null_cnt + null_cnt) * id_w + non_null_cnt * off_w;
+  let header_len = row_header_len(non_null_cnt, null_cnt, big);
   let trailer_len = if trailer.is_some() {
     CHECKSUM_TRAILER_LEN
   } else {
     0
   };
   let trailer_pos = header_len + payload_len;
-  payload.resize(trailer_pos + trailer_len, 0);
-  if payload_len > 0 {
-    payload.copy_within(0..payload_len, header_len);
+  let total_len = trailer_pos + trailer_len;
+  if header_len == reserved_head {
+    buf.resize(total_len, 0);
+  } else if header_len > reserved_head {
+    buf.resize(total_len, 0);
+    if payload_len > 0 {
+      buf.copy_within(reserved_head..reserved_head + payload_len, header_len);
+    }
+  } else {
+    if payload_len > 0 {
+      buf.copy_within(reserved_head..reserved_head + payload_len, header_len);
+    }
+    buf.resize(total_len, 0);
   }
 
-  let mut head: SmallVec<[u8; 64]> = SmallVec::with_capacity(header_len);
   let mut flag = 0_u8;
   if big {
     flag |= FLAG_BIG;
@@ -125,23 +167,25 @@ fn encode_layout_inner(
     non_null_cnt: (non_null_cnt as u16).into(),
     null_cnt: (null_cnt as u16).into(),
   };
-  head.extend_from_slice(header.as_bytes());
+  let head = &mut buf[..header_len];
+  let header_bytes = header.as_bytes();
+  let mut pos = header_bytes.len();
+  head[..pos].copy_from_slice(header_bytes);
   for field in field_li.iter().filter(|field| field.len.is_some()) {
-    push_id(&mut head, big, field.id);
+    write_id(head, &mut pos, big, field.id);
   }
   for field in field_li.iter().filter(|field| field.len.is_none()) {
-    push_id(&mut head, big, field.id);
+    write_id(head, &mut pos, big, field.id);
   }
   let mut offset = 0_usize;
   for field in field_li {
     if let Some(len) = field.len {
       offset += len;
-      push_offset(&mut head, big, offset);
+      write_offset(head, &mut pos, big, offset);
     }
   }
-  payload[..header_len].copy_from_slice(&head);
   if let Some((xmin, aad)) = trailer {
-    write_checksum_trailer(payload, trailer_pos, xmin, aad)?;
+    write_checksum_trailer(buf, trailer_pos, xmin, aad)?;
   }
   Ok(())
 }
@@ -157,25 +201,32 @@ fn validate_id(id: i64) -> Result<()> {
   }
 }
 
-/// Appends one identifier in the width selected by `big`.
-fn push_id<B: TupleBuf>(out: &mut B, big: bool, id: i64) {
+/// Writes one identifier directly into the pre-sized header slice.
+#[inline]
+fn write_id(head: &mut [u8], pos: &mut usize, big: bool, id: i64) {
   if big {
-    out.extend_from_slice(&(id as u32).to_le_bytes());
+    let bytes = (id as u32).to_le_bytes();
+    head[*pos..*pos + 4].copy_from_slice(&bytes);
+    *pos += 4;
   } else {
-    out.push(id as u8);
+    head[*pos] = id as u8;
+    *pos += 1;
   }
 }
 
-/// Appends one cumulative offset in the width selected by `big`.
+/// Writes one cumulative offset directly into the pre-sized header slice.
 ///
 /// `big` is set exactly when `payload_len` exceeds `u16::MAX`, and every
-/// offset is at most `payload_len`, so the chosen width always fits and no
-/// fallible narrowing remains on the encoding path.
+/// offset is at most `payload_len`, so the chosen width always fits.
 #[inline]
-fn push_offset<B: TupleBuf>(out: &mut B, big: bool, offset: usize) {
+fn write_offset(head: &mut [u8], pos: &mut usize, big: bool, offset: usize) {
   if big {
-    out.extend_from_slice(&(offset as u32).to_le_bytes());
+    let bytes = (offset as u32).to_le_bytes();
+    head[*pos..*pos + 4].copy_from_slice(&bytes);
+    *pos += 4;
   } else {
-    out.extend_from_slice(&(offset as u16).to_le_bytes());
+    let bytes = (offset as u16).to_le_bytes();
+    head[*pos..*pos + 2].copy_from_slice(&bytes);
+    *pos += 2;
   }
 }
