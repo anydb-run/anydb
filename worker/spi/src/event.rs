@@ -52,3 +52,24 @@ pub struct ErrorRecord {
   /// Final delivery attempt count.
   pub attempt: u32,
 }
+
+/// Zero-HTTP structured outcome returned by an in-process trigger invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerOutcome {
+  /// Event processed successfully and may be acknowledged.
+  Ack,
+  /// Transient failure eligible for exponential backoff retry.
+  Retry {
+    /// Machine-readable error code.
+    code: Box<str>,
+    /// Human-readable error summary.
+    msg: Box<str>,
+  },
+  /// Permanent failure acknowledged immediately and recorded in the error sink.
+  Reject {
+    /// Machine-readable error code.
+    code: Box<str>,
+    /// Human-readable error summary.
+    msg: Box<str>,
+  },
+}

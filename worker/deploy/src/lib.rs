@@ -5,5 +5,6 @@ mod manifest;
 
 pub use deployer::WorkerDeployer;
 pub use manifest::{
-  BUNDLE_SCHEMA_VER, BundleBinding, BundleChunk, BundleManifest, DeployErr, DeployResult,
+  BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
+  DeployResult,
 };

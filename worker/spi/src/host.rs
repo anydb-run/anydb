@@ -8,6 +8,7 @@ use crate::{
   error::WorkerResult,
   event::ErrorRecord,
   http::{WorkerReq, WorkerRes},
+  obj::{ObjGetOpt, ObjGetRes, ObjInfo, ObjListOpt, ObjListRes, ObjPutOpt},
   sql::{SqlMeta, SqlRes, SqlRow, SqlStmt},
 };
 
@@ -69,24 +70,29 @@ pub trait SocketHost {
   ) -> impl Future<Output = WorkerResult<Self::Stream>>;
 }
 
-/// Object-storage capability used to fetch JS/Wasm bundles and tenant objects.
+/// Cloudflare R2-compatible in-process object storage capability (zero HTTP).
 pub trait ObjHost {
-  /// Reads full object bytes by key.
-  fn get(&self, key: &str) -> impl Future<Output = WorkerResult<Vec<u8>>>;
+  /// Reads object metadata without fetching payload bytes (R2 `head`).
+  fn head(&self, key: &str) -> impl Future<Output = WorkerResult<Option<ObjInfo>>>;
 
-  /// Reads an exact byte slice `[off, off + len)` from an object.
-  fn range_read(
+  /// Reads an object with optional exact byte-range and ETag preconditions (R2 `get`).
+  fn get(&self, key: &str, opt: ObjGetOpt) -> impl Future<Output = WorkerResult<ObjGetRes>>;
+
+  /// Writes object bytes honoring `Overwrite` or `IfAbsent` mode (R2 `put`).
+  ///
+  /// Returns `Ok(None)` when `IfAbsent` detects an existing object.
+  fn put(
     &self,
     key: &str,
-    off: u64,
-    len: u32,
-  ) -> impl Future<Output = WorkerResult<Vec<u8>>>;
+    data: &[u8],
+    opt: ObjPutOpt,
+  ) -> impl Future<Output = WorkerResult<Option<ObjInfo>>>;
 
-  /// Writes object bytes under `key`.
-  fn put(&self, key: &str, data: &[u8]) -> impl Future<Output = WorkerResult<()>>;
+  /// Deletes a batch of keys, returning the number of objects actually removed (R2 `delete`).
+  fn delete_batch(&self, key_li: &[&str]) -> impl Future<Output = WorkerResult<usize>>;
 
-  /// Deletes an object by key, returning `true` if it existed.
-  fn delete(&self, key: &str) -> impl Future<Output = WorkerResult<bool>>;
+  /// Lists objects under an optional prefix with cursor pagination and delimiter grouping (R2 `list`).
+  fn list(&self, opt: ObjListOpt) -> impl Future<Output = WorkerResult<ObjListRes>>;
 }
 
 /// Low-level KV database bridge exposed to trusted internal workers.

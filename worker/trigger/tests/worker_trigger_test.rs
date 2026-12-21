@@ -3,31 +3,40 @@ use std::{cell::RefCell, mem::size_of, rc::Rc};
 use anydb_kv_mock::spi::MemKvStore;
 use anydb_kv_spi::{HlcTs, KeyRange, KvStore, KvTxn};
 use anydb_worker_host::{ERROR_KEY_PREFIX, KvErrorSink};
-use anydb_worker_spi::{FnPath, TriggerEvent, TriggerSource, WorkerReq, WorkerRes, WorkerResult};
+use anydb_worker_spi::{FnPath, TriggerEvent, TriggerOutcome, TriggerSource};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, RuleRouter, TriggerDispatcher, TriggerErr, TriggerOutbox,
   TriggerRule, WorkerInvoker,
 };
 
-type SeenReqLi = Rc<RefCell<Vec<(String, WorkerReq)>>>;
+type SeenEventLi = Rc<RefCell<Vec<(String, Vec<u64>)>>>;
 
 #[derive(Clone)]
 struct MockInvoker {
-  status: u16,
-  seen: SeenReqLi,
+  outcome: TriggerOutcome,
+  seen: SeenEventLi,
 }
 
 impl WorkerInvoker for MockInvoker {
-  async fn invoke(&self, path: &FnPath, req: WorkerReq) -> WorkerResult<WorkerRes> {
+  async fn invoke_trigger(&self, path: &FnPath, event: &TriggerEvent) -> TriggerOutcome {
     self
       .seen
       .borrow_mut()
-      .push((path.module.as_ref().to_owned(), req));
-    Ok(WorkerRes {
-      status: self.status,
-      header_li: Vec::new(),
-      body: Vec::new(),
-    })
+      .push((path.module.as_ref().to_owned(), vec![event.event_id]));
+    self.outcome.clone()
+  }
+
+  async fn invoke_trigger_batch(
+    &self,
+    path: &FnPath,
+    event_li: &[TriggerEvent],
+  ) -> Vec<TriggerOutcome> {
+    let ids: Vec<u64> = event_li.iter().map(|e| e.event_id).collect();
+    self
+      .seen
+      .borrow_mut()
+      .push((path.module.as_ref().to_owned(), ids));
+    vec![self.outcome.clone(); event_li.len()]
   }
 }
 
@@ -52,7 +61,7 @@ fn sample_item(event_id: u64, is_alert_rule: bool, max_retry: u32) -> OutboxItem
 }
 
 #[hio::test]
-async fn rule_router_tx_rollback_commit_backoff_and_alert_loop_guard() {
+async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   assert!(size_of::<TriggerErr>() <= 96);
 
   // Rule matching: exact PG table & wildcard object prefix.
@@ -98,10 +107,13 @@ async fn rule_router_tx_rollback_commit_backoff_and_alert_loop_guard() {
   tx_abort.rollback().await.unwrap();
   assert!(outbox.poll_ready(5000, 10).await.unwrap().is_empty());
 
-  // Committed transaction delivers POST with event headers.
+  // Two committed events to the same target coalesce into a single micro-batch call.
   let mut tx_ok = kv.begin(None).await.unwrap();
   outbox
     .enqueue_in_txn(&mut tx_ok, &sample_item(2, false, 2))
+    .unwrap();
+  outbox
+    .enqueue_in_txn(&mut tx_ok, &sample_item(20, false, 2))
     .unwrap();
   tx_ok.commit(None).await.unwrap();
 
@@ -109,43 +121,40 @@ async fn rule_router_tx_rollback_commit_backoff_and_alert_loop_guard() {
   let disp_ok = TriggerDispatcher::new(
     outbox.clone(),
     MockInvoker {
-      status: 200,
+      outcome: TriggerOutcome::Ack,
       seen: Rc::clone(&seen),
     },
     KvErrorSink::new(kv.clone()),
   );
   let stats = disp_ok.dispatch_once(1000, 10).await.unwrap();
-  assert_eq!(stats.delivered, 1);
+  assert_eq!(stats.delivered, 2);
+  assert_eq!(stats.batch_call_cnt, 1);
   assert_eq!(seen.borrow().len(), 1);
-  assert!(
-    seen.borrow()[0]
-      .1
-      .header_li
-      .iter()
-      .any(|h| &*h.name == "x-anydb-event-id" && &*h.val == "2")
-  );
+  assert_eq!(seen.borrow()[0].1, vec![2, 20]);
 
-  // 503 retries with exponential backoff until max_retry=2, then emits ErrorRecord.
+  // Retryable outcome retries with exponential backoff until max_retry=2, then emits ErrorRecord.
   let mut tx_retry = kv.begin(None).await.unwrap();
   outbox
     .enqueue_in_txn(&mut tx_retry, &sample_item(3, false, 2))
     .unwrap();
   tx_retry.commit(None).await.unwrap();
 
-  let disp_503 = TriggerDispatcher::new(
+  let disp_retry = TriggerDispatcher::new(
     outbox.clone(),
     MockInvoker {
-      status: 503,
+      outcome: TriggerOutcome::Retry {
+        code: Box::from("TEMP_ERR"),
+        msg: Box::from("busy"),
+      },
       seen: Rc::clone(&seen),
     },
     KvErrorSink::new(kv.clone()),
   );
-  let r1 = disp_503.dispatch_once(1000, 10).await.unwrap();
+  let r1 = disp_retry.dispatch_once(1000, 10).await.unwrap();
   assert_eq!(r1.retried, 1);
   assert_eq!(r1.terminal_failed, 0);
-  // Before backoff window (1000 + 100 = 1100), not polled.
-  assert_eq!(disp_503.dispatch_once(1050, 10).await.unwrap().polled, 0);
-  let r2 = disp_503.dispatch_once(1100, 10).await.unwrap();
+  assert_eq!(disp_retry.dispatch_once(1050, 10).await.unwrap().polled, 0);
+  let r2 = disp_retry.dispatch_once(1100, 10).await.unwrap();
   assert_eq!(r2.terminal_failed, 1);
 
   let err_rows = kv
@@ -157,7 +166,28 @@ async fn rule_router_tx_rollback_commit_backoff_and_alert_loop_guard() {
     .await
     .unwrap();
   assert_eq!(err_rows.len(), 1);
-  assert!(String::from_utf8_lossy(&err_rows[0].val).contains("HTTP_503"));
+  assert!(String::from_utf8_lossy(&err_rows[0].val).contains("TEMP_ERR"));
+
+  // Permanent Reject records error immediately without backoff.
+  let mut tx_rej = kv.begin(None).await.unwrap();
+  outbox
+    .enqueue_in_txn(&mut tx_rej, &sample_item(5, false, 5))
+    .unwrap();
+  tx_rej.commit(None).await.unwrap();
+  let disp_rej = TriggerDispatcher::new(
+    outbox.clone(),
+    MockInvoker {
+      outcome: TriggerOutcome::Reject {
+        code: Box::from("BAD_EVENT"),
+        msg: Box::from("invalid payload"),
+      },
+      seen: Rc::clone(&seen),
+    },
+    KvErrorSink::new(kv.clone()),
+  );
+  let rr = disp_rej.dispatch_once(1150, 10).await.unwrap();
+  assert_eq!(rr.terminal_failed, 1);
+  assert_eq!(rr.retried, 0);
 
   // Failing alert rule suppresses ErrorSink recursion.
   let mut tx_alert = kv.begin(None).await.unwrap();
@@ -165,7 +195,7 @@ async fn rule_router_tx_rollback_commit_backoff_and_alert_loop_guard() {
     .enqueue_in_txn(&mut tx_alert, &sample_item(4, true, 1))
     .unwrap();
   tx_alert.commit(None).await.unwrap();
-  let ra = disp_503.dispatch_once(1200, 10).await.unwrap();
+  let ra = disp_retry.dispatch_once(1200, 10).await.unwrap();
   assert_eq!(ra.terminal_failed, 1);
   assert_eq!(ra.alert_loop_suppressed, 1);
   let err_rows_after = kv
@@ -176,5 +206,5 @@ async fn rule_router_tx_rollback_commit_backoff_and_alert_loop_guard() {
     )
     .await
     .unwrap();
-  assert_eq!(err_rows_after.len(), 1);
+  assert_eq!(err_rows_after.len(), 2);
 }

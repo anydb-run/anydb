@@ -1311,6 +1311,7 @@ dependencies = [
  "hio_cert",
  "hio_req",
  "hio_tls",
+ "ihash",
  "rcgen",
  "rustls",
 ]

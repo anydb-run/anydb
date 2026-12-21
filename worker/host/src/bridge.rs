@@ -1,61 +1,283 @@
 //! Adapters bridging `ObjStore`, `KvStore`, and summary error records to worker SPI.
 
 use anydb_kv_spi::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_obj_api::{ObjKey, ObjStore, PutMode, RangeSpec};
-use anydb_worker_spi::{DbHost, ErrorRecord, ErrorSink, ObjHost, WorkerErr, WorkerResult};
+use anydb_obj_api::{ObjErr, ObjKey, ObjMeta, ObjStore, PutMode, RangeSpec};
+use anydb_worker_spi::{
+  DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjInfo, ObjListOpt,
+  ObjListRes, ObjPutMode, ObjPutOpt, ObjRange, WorkerErr, WorkerResult,
+};
+use ihash::{HashSet, HashSetExt};
 
 /// Canonical key prefix for summary error records written by [`KvErrorSink`].
 pub const ERROR_KEY_PREFIX: &str = "sys/err/";
 
-/// Adapter implementing [`ObjHost`] directly over any `anydb_obj_api::ObjStore`.
+/// Adapter implementing Cloudflare R2-compatible [`ObjHost`] directly over `ObjStore`.
 #[derive(Clone)]
 pub struct ObjHostAdapter<S> {
   store: S,
+  scope_prefix: Option<Box<str>>,
+  read_only: bool,
 }
 
 impl<S: ObjStore> ObjHostAdapter<S> {
-  /// Wraps an object store handle.
+  /// Wraps an object store handle with unscoped read-write access (for system/bundle loading).
   pub fn new(store: S) -> Self {
-    Self { store }
+    Self {
+      store,
+      scope_prefix: None,
+      read_only: false,
+    }
+  }
+
+  /// Wraps an object store handle restricted to keys beneath `prefix` with optional read-only mode.
+  pub fn scoped(store: S, prefix: &str, read_only: bool) -> WorkerResult<Self> {
+    let trimmed = prefix.trim_matches('/');
+    validate_rel_segments(trimmed, true)?;
+    Ok(Self {
+      store,
+      scope_prefix: Some(Box::from(format!("{trimmed}/"))),
+      read_only,
+    })
+  }
+
+  fn resolve_key(&self, raw: &str) -> WorkerResult<ObjKey> {
+    validate_rel_segments(raw, false)?;
+    let full = match &self.scope_prefix {
+      Some(prefix) => format!("{prefix}{raw}"),
+      None => raw.to_owned(),
+    };
+    ObjKey::parse(&full).map_err(|e| WorkerErr::Obj(e.to_string().into()))
+  }
+
+  fn resolve_prefix(&self, raw: Option<&str>) -> WorkerResult<String> {
+    let rel = raw.unwrap_or("");
+    if !rel.is_empty() {
+      validate_prefix_segments(rel)?;
+    }
+    Ok(match &self.scope_prefix {
+      Some(prefix) => format!("{prefix}{rel}"),
+      None => rel.to_owned(),
+    })
+  }
+
+  fn strip_scope<'a>(&self, full: &'a str) -> Option<&'a str> {
+    match &self.scope_prefix {
+      Some(prefix) => full.strip_prefix(prefix.as_ref()),
+      None => Some(full),
+    }
+  }
+
+  fn to_info(&self, meta: ObjMeta, range: Option<ObjRange>) -> Option<ObjInfo> {
+    let rel = self.strip_scope(meta.key.as_str())?;
+    Some(ObjInfo {
+      key: Box::from(rel),
+      size_byte: meta.size_byte,
+      etag: meta.etag,
+      crc32c: meta.crc32c,
+      version: meta.version,
+      range,
+    })
+  }
+
+  fn ensure_writable(&self) -> WorkerResult<()> {
+    if self.read_only {
+      return Err(WorkerErr::EgressDenied(Box::from(
+        "bucket binding is read-only",
+      )));
+    }
+    Ok(())
   }
 }
 
+fn validate_rel_segments(raw: &str, allow_single: bool) -> WorkerResult<()> {
+  if raw.is_empty() || raw.starts_with('/') || raw.ends_with('/') {
+    return Err(WorkerErr::InvalidPath(
+      format!("invalid object key `{raw}`").into(),
+    ));
+  }
+  let mut seg_cnt = 0_usize;
+  for seg in raw.split('/') {
+    seg_cnt += 1;
+    if seg.is_empty()
+      || seg == "."
+      || seg == ".."
+      || seg.bytes().any(|b| b == 0 || b == b'\\')
+    {
+      return Err(WorkerErr::EgressDenied(
+        format!("path traversal or invalid segment in `{raw}`").into(),
+      ));
+    }
+  }
+  if !allow_single && seg_cnt == 0 {
+    return Err(WorkerErr::InvalidPath(Box::from("empty object key")));
+  }
+  Ok(())
+}
+
+fn validate_prefix_segments(raw: &str) -> WorkerResult<()> {
+  if raw.starts_with('/') || raw.bytes().any(|b| b == 0 || b == b'\\') {
+    return Err(WorkerErr::EgressDenied(
+      format!("invalid prefix `{raw}`").into(),
+    ));
+  }
+  for seg in raw.split('/') {
+    if seg == "." || seg == ".." {
+      return Err(WorkerErr::EgressDenied(
+        format!("path traversal in prefix `{raw}`").into(),
+      ));
+    }
+  }
+  Ok(())
+}
+
 impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
-  async fn get(&self, key: &str) -> WorkerResult<Vec<u8>> {
-    let obj_key = ObjKey::parse(key).map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-    self
-      .store
-      .get(&obj_key)
-      .await
-      .map_err(|e| WorkerErr::Obj(e.to_string().into()))
+  async fn head(&self, key: &str) -> WorkerResult<Option<ObjInfo>> {
+    let obj_key = self.resolve_key(key)?;
+    match self.store.head(&obj_key).await {
+      Ok(meta) => Ok(self.to_info(meta, None)),
+      Err(ObjErr::NotFound) => Ok(None),
+      Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
+    }
   }
 
-  async fn range_read(&self, key: &str, off: u64, len: u32) -> WorkerResult<Vec<u8>> {
-    let obj_key = ObjKey::parse(key).map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-    self
-      .store
-      .range_read(&obj_key, RangeSpec { off, len })
-      .await
-      .map_err(|e| WorkerErr::Obj(e.to_string().into()))
+  async fn get(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
+    let obj_key = self.resolve_key(key)?;
+    let meta = match self.store.head(&obj_key).await {
+      Ok(meta) => meta,
+      Err(ObjErr::NotFound) => return Ok(ObjGetRes::NotFound),
+      Err(e) => return Err(WorkerErr::Obj(e.to_string().into())),
+    };
+    if let Some(cond) = opt.only_if {
+      let match_ok = cond.etag_matches.is_none_or(|etag| meta.etag == etag);
+      let not_match_ok = cond
+        .etag_does_not_match
+        .is_none_or(|etag| meta.etag != etag);
+      if !match_ok || !not_match_ok {
+        return match self.to_info(meta, None) {
+          Some(info) => Ok(ObjGetRes::PreconditionFailed(info)),
+          None => Ok(ObjGetRes::NotFound),
+        };
+      }
+    }
+    let data = match opt.range {
+      Some(r) => self
+        .store
+        .range_read(
+          &obj_key,
+          RangeSpec {
+            off: r.offset,
+            len: r.length,
+          },
+        )
+        .await
+        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?,
+      None => self
+        .store
+        .get(&obj_key)
+        .await
+        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?,
+    };
+    match self.to_info(meta, opt.range) {
+      Some(info) => Ok(ObjGetRes::Body(ObjBody { info, data })),
+      None => Ok(ObjGetRes::NotFound),
+    }
   }
 
-  async fn put(&self, key: &str, data: &[u8]) -> WorkerResult<()> {
-    let obj_key = ObjKey::parse(key).map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-    self
-      .store
-      .put(&obj_key, data, PutMode::Overwrite)
-      .await
-      .map(|_| ())
-      .map_err(|e| WorkerErr::Obj(e.to_string().into()))
+  async fn put(
+    &self,
+    key: &str,
+    data: &[u8],
+    opt: ObjPutOpt,
+  ) -> WorkerResult<Option<ObjInfo>> {
+    self.ensure_writable()?;
+    let obj_key = self.resolve_key(key)?;
+    let mode = match opt.mode {
+      ObjPutMode::Overwrite => PutMode::Overwrite,
+      ObjPutMode::IfAbsent => PutMode::IfAbsent,
+    };
+    match self.store.put(&obj_key, data, mode).await {
+      Ok(meta) => Ok(self.to_info(meta, None)),
+      Err(ObjErr::AlreadyExists) => Ok(None),
+      Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
+    }
   }
 
-  async fn delete(&self, key: &str) -> WorkerResult<bool> {
-    let obj_key = ObjKey::parse(key).map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-    self
+  async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
+    self.ensure_writable()?;
+    let mut deleted = 0_usize;
+    for raw in key_li {
+      let obj_key = self.resolve_key(raw)?;
+      let existed = self
+        .store
+        .delete(&obj_key)
+        .await
+        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+      if existed {
+        deleted += 1;
+      }
+    }
+    Ok(deleted)
+  }
+
+  async fn list(&self, opt: ObjListOpt) -> WorkerResult<ObjListRes> {
+    if opt.limit == 0 {
+      return Ok(ObjListRes::default());
+    }
+    let full_prefix = self.resolve_prefix(opt.prefix.as_deref())?;
+    // Request extra entries to detect truncation after cursor filtering and delimiter folding.
+    let raw_meta_li = self
       .store
-      .delete(&obj_key)
+      .list_prefix(&full_prefix, usize::MAX)
       .await
-      .map_err(|e| WorkerErr::Obj(e.to_string().into()))
+      .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+
+    let mut object_li = Vec::new();
+    let mut delimited_prefix_li = Vec::new();
+    let mut seen_prefix: HashSet<String> = HashSet::new();
+    let mut truncated = false;
+    let mut last_key: Option<Box<str>> = None;
+    let base_rel = opt.prefix.as_deref().unwrap_or("");
+
+    for meta in raw_meta_li {
+      let Some(info) = self.to_info(meta, None) else {
+        continue;
+      };
+      if let Some(cursor) = opt.cursor.as_deref()
+        && info.key.as_ref() <= cursor
+      {
+        continue;
+      }
+      if let Some(delim) = opt.delimiter.as_deref()
+        && !delim.is_empty()
+        && let Some(rest) = info.key.strip_prefix(base_rel)
+        && let Some(pos) = rest.find(delim)
+      {
+        let group = format!("{base_rel}{}", &rest[..pos + delim.len()]);
+        if !seen_prefix.contains(&group) {
+          if object_li.len() + delimited_prefix_li.len() >= opt.limit {
+            truncated = true;
+            break;
+          }
+          seen_prefix.insert(group.clone());
+          last_key = Some(info.key);
+          delimited_prefix_li.push(group.into_boxed_str());
+        }
+        continue;
+      }
+      if object_li.len() + delimited_prefix_li.len() >= opt.limit {
+        truncated = true;
+        break;
+      }
+      last_key = Some(info.key.clone());
+      object_li.push(info);
+    }
+
+    Ok(ObjListRes {
+      object_li,
+      delimited_prefix_li,
+      truncated,
+      cursor: if truncated { last_key } else { None },
+    })
   }
 }
 

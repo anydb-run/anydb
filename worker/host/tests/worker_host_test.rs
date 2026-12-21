@@ -8,8 +8,8 @@ use anydb_worker_host::{
   ObjHostAdapter,
 };
 use anydb_worker_spi::{
-  DbHost, ErrorRecord, ErrorSink, FetchHost, ObjHost, SocketHost, SocketStream, WorkerErr,
-  WorkerMethod, WorkerReq,
+  DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
+  ObjPutMode, ObjPutOpt, ObjRange, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -243,23 +243,114 @@ async fn socket_host_tcp_half_close_and_tls() {
 
 #[hio::test]
 async fn obj_db_and_error_sink_adapters() {
-  let obj = ObjHostAdapter::new(MemObjStore::new());
-  obj
-    .put("worker/1/ops/cert/index.js", b"export default {}")
+  let mem_obj = MemObjStore::new();
+  let obj = ObjHostAdapter::scoped(mem_obj.clone(), "tenant/7", false).unwrap();
+  // Cross-tenant traversal must be rejected.
+  assert!(matches!(
+    obj.head("../tenant/8/secret.txt").await,
+    Err(WorkerErr::EgressDenied(_))
+  ));
+  let m1 = obj
+    .put("ops/cert/index.js", b"export default {}", ObjPutOpt::default())
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(&*m1.key, "ops/cert/index.js");
+  // IfAbsent returns Ok(None) when object already exists.
+  assert!(
+    obj
+      .put(
+        "ops/cert/index.js",
+        b"overwrite",
+        ObjPutOpt {
+          mode: ObjPutMode::IfAbsent,
+          ..ObjPutOpt::default()
+        },
+      )
+      .await
+      .unwrap()
+      .is_none()
+  );
+  // head + conditional get + exact byte range read.
+  assert_eq!(obj.head("missing.js").await.unwrap(), None);
+  let head = obj.head("ops/cert/index.js").await.unwrap().unwrap();
+  assert_eq!(head.etag, m1.etag);
+  let failed = obj
+    .get(
+      "ops/cert/index.js",
+      ObjGetOpt {
+        range: None,
+        only_if: Some(ObjOnlyIf {
+          etag_matches: Some(m1.etag.wrapping_add(1)),
+          etag_does_not_match: None,
+        }),
+      },
+    )
     .await
     .unwrap();
+  assert!(matches!(failed, ObjGetRes::PreconditionFailed(_)));
+  let sliced = obj
+    .get(
+      "ops/cert/index.js",
+      ObjGetOpt {
+        range: Some(ObjRange {
+          offset: 7,
+          length: 7,
+        }),
+        only_if: Some(ObjOnlyIf {
+          etag_matches: Some(m1.etag),
+          etag_does_not_match: None,
+        }),
+      },
+    )
+    .await
+    .unwrap();
+  match sliced {
+    ObjGetRes::Body(body) => assert_eq!(body.data, b"default"),
+    other => panic!("unexpected get outcome: {other:?}"),
+  }
+  // R2-style list with delimiter folding & cursor pagination.
+  obj.put("assets/a.txt", b"a", ObjPutOpt::default()).await.unwrap();
+  obj.put("assets/b.txt", b"b", ObjPutOpt::default()).await.unwrap();
+  obj.put("assets/sub/c.txt", b"c", ObjPutOpt::default()).await.unwrap();
+  let page1 = obj
+    .list(ObjListOpt {
+      prefix: Some(Box::from("assets/")),
+      limit: 2,
+      cursor: None,
+      delimiter: Some(Box::from("/")),
+    })
+    .await
+    .unwrap();
+  assert_eq!(page1.object_li.len(), 2);
+  assert!(page1.truncated);
+  assert!(page1.cursor.is_some());
+  let page2 = obj
+    .list(ObjListOpt {
+      prefix: Some(Box::from("assets/")),
+      limit: 2,
+      cursor: page1.cursor,
+      delimiter: Some(Box::from("/")),
+    })
+    .await
+    .unwrap();
+  assert_eq!(page2.delimited_prefix_li, vec![Box::from("assets/sub/")]);
+  assert!(!page2.truncated);
+
+  // Read-only binding rejects put and delete_batch.
+  let ro = ObjHostAdapter::scoped(mem_obj, "tenant/7", true).unwrap();
+  assert!(matches!(
+    ro.put("assets/d.txt", b"d", ObjPutOpt::default()).await,
+    Err(WorkerErr::EgressDenied(_))
+  ));
+  assert!(matches!(
+    ro.delete_batch(&["assets/a.txt"]).await,
+    Err(WorkerErr::EgressDenied(_))
+  ));
   assert_eq!(
-    obj.get("worker/1/ops/cert/index.js").await.unwrap(),
-    b"export default {}"
+    obj.delete_batch(&["ops/cert/index.js", "missing.js"]).await.unwrap(),
+    1
   );
-  assert_eq!(
-    obj
-      .range_read("worker/1/ops/cert/index.js", 7, 7)
-      .await
-      .unwrap(),
-    b"default"
-  );
-  assert!(obj.delete("worker/1/ops/cert/index.js").await.unwrap());
 
   let kv = MemKvStore::new();
   let db = DbHostAdapter::new(kv.clone());

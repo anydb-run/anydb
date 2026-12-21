@@ -1,18 +1,37 @@
-//! Asynchronous webhook-style trigger dispatcher with exponential backoff and loop guard.
+//! Zero-HTTP in-process trigger dispatcher with micro-batching, backoff, and loop guard.
 
 use std::future::Future;
 
-use anydb_worker_spi::{
-  ErrorRecord, ErrorSink, FnPath, HeaderItem, TriggerSource, WorkerErr, WorkerMethod, WorkerReq,
-  WorkerRes, WorkerResult,
+use anydb_worker_spi::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome};
+
+use crate::{
+  error::TriggerResult,
+  outbox::{OutboxItem, TriggerOutbox},
 };
 
-use crate::{error::TriggerResult, outbox::TriggerOutbox};
-
-/// Target worker runtime invoker bound to each trigger dispatcher.
+/// In-process trigger target invoker bound to each trigger dispatcher (zero HTTP overhead).
 pub trait WorkerInvoker {
-  /// Invokes the worker function addressed by `path` with an internal HTTP request.
-  fn invoke(&self, path: &FnPath, req: WorkerReq) -> impl Future<Output = WorkerResult<WorkerRes>>;
+  /// Dispatches a single trigger event directly inside the runtime process.
+  fn invoke_trigger(
+    &self,
+    path: &FnPath,
+    event: &TriggerEvent,
+  ) -> impl Future<Output = TriggerOutcome>;
+
+  /// Dispatches a micro-batch of trigger events sharing the same target `path`.
+  fn invoke_trigger_batch(
+    &self,
+    path: &FnPath,
+    event_li: &[TriggerEvent],
+  ) -> impl Future<Output = Vec<TriggerOutcome>> {
+    async move {
+      let mut out = Vec::with_capacity(event_li.len());
+      for ev in event_li {
+        out.push(self.invoke_trigger(path, ev).await);
+      }
+      out
+    }
+  }
 }
 
 /// Summary counters returned by one [`TriggerDispatcher::dispatch_once`] pass.
@@ -20,11 +39,13 @@ pub trait WorkerInvoker {
 pub struct DispatchStats {
   /// Ready outbox items polled.
   pub polled: usize,
-  /// Items delivered with HTTP 2xx status.
+  /// Items acknowledged cleanly via [`TriggerOutcome::Ack`].
   pub delivered: usize,
+  /// Micro-batches executed via [`WorkerInvoker::invoke_trigger_batch`].
+  pub batch_call_cnt: usize,
   /// Retryable items rescheduled with exponential backoff.
   pub retried: usize,
-  /// Items terminally acknowledged after error or retry exhaustion.
+  /// Items terminally acknowledged after rejection or retry exhaustion.
   pub terminal_failed: usize,
   /// Terminal alert-rule failures suppressed from `ErrorSink` to avoid infinite recursion.
   pub alert_loop_suppressed: usize,
@@ -38,7 +59,7 @@ pub struct TriggerDispatcher<O, I, E> {
 }
 
 impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E> {
-  /// Creates a dispatcher wired to outbox, worker invoker, and summary error sink.
+  /// Creates a dispatcher wired to outbox, in-process invoker, and summary error sink.
   pub fn new(outbox: O, invoker: I, err_sink: E) -> Self {
     Self {
       outbox,
@@ -48,6 +69,9 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
   }
 
   /// Dispatches up to `max_inflight` ready items due at or before `now_ms`.
+  ///
+  /// Ready events targeting the same [`FnPath`] are coalesced into a single
+  /// [`WorkerInvoker::invoke_trigger_batch`] call to amortize host boundary overhead.
   pub async fn dispatch_once(
     &self,
     now_ms: u64,
@@ -59,87 +83,87 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       ..DispatchStats::default()
     };
 
+    let mut group_li: Vec<(FnPath, Vec<OutboxItem>)> = Vec::new();
     for item in item_li {
-      let req = WorkerReq {
-        method: WorkerMethod::Post,
-        url: item.target_path.sub_path.clone(),
-        header_li: vec![
-          HeaderItem::new("x-anydb-event-id", item.event.event_id.to_string()),
-          HeaderItem::new("x-anydb-source", source_label(item.event.source)),
-          HeaderItem::new("x-anydb-source-path", item.event.source_path.as_ref()),
-          HeaderItem::new("x-anydb-event-kind", item.event.event_kind.as_ref()),
-          HeaderItem::new("x-anydb-hlc-ms", item.event.ts.physical_ms.to_string()),
-          HeaderItem::new("x-anydb-attempt", item.event.attempt.to_string()),
-        ],
-        body: item.event.payload.clone(),
-      };
-
-      let outcome = self.invoker.invoke(&item.target_path, req).await;
-      let (retryable, err_code, err_msg) = match outcome {
-        Ok(res) if (200..300).contains(&res.status) => {
-          self.outbox.ack(&item).await?;
-          stats.delivered += 1;
-          continue;
-        }
-        Ok(res) if res.status >= 500 => (
-          true,
-          format!("HTTP_{}", res.status),
-          format!("worker returned status {}", res.status),
-        ),
-        Ok(res) => (
-          false,
-          format!("HTTP_{}", res.status),
-          format!("worker rejected request with status {}", res.status),
-        ),
-        Err(WorkerErr::Timeout) => (
-          true,
-          String::from("TIMEOUT"),
-          String::from("worker invocation timed out"),
-        ),
-        Err(WorkerErr::Io(msg)) => (true, String::from("IO"), msg.into_string()),
-        Err(other) => (false, String::from("WORKER_ERR"), other.to_string()),
-      };
-
-      if retryable && item.event.attempt < item.max_retry {
-        let shift = item.event.attempt.saturating_sub(1).min(10);
-        let delay = item.base_backoff_ms.saturating_mul(1_u64 << shift);
-        let next_ms = now_ms.saturating_add(delay);
-        self
-          .outbox
-          .reschedule(&item, next_ms, item.event.attempt + 1)
-          .await?;
-        stats.retried += 1;
+      if let Some(pos) = group_li.iter().position(|(p, _)| p == &item.target_path) {
+        group_li[pos].1.push(item);
       } else {
-        self.outbox.ack(&item).await?;
-        stats.terminal_failed += 1;
-        if item.is_alert_rule {
-          stats.alert_loop_suppressed += 1;
-        } else {
-          let _ = self
-            .err_sink
-            .record_error(ErrorRecord {
-              event_id: item.event.event_id,
-              tenant_id: item.tenant_id,
-              target_path: format!("/{}", item.target_path.module).into(),
-              err_code: err_code.into_boxed_str(),
-              err_msg: err_msg.into_boxed_str(),
-              ts: item.event.ts,
-              attempt: item.event.attempt,
-            })
-            .await;
+        let path = item.target_path.clone();
+        group_li.push((path, vec![item]));
+      }
+    }
+
+    for (path, group) in group_li {
+      if group.len() == 1 {
+        let Some(item) = group.into_iter().next() else {
+          continue;
+        };
+        let outcome = self.invoker.invoke_trigger(&path, &item.event).await;
+        self.apply_outcome(now_ms, item, outcome, &mut stats).await?;
+      } else {
+        let event_li: Vec<TriggerEvent> = group.iter().map(|item| item.event.clone()).collect();
+        let outcome_li = self.invoker.invoke_trigger_batch(&path, &event_li).await;
+        stats.batch_call_cnt += 1;
+        let mut outcome_iter = outcome_li.into_iter();
+        for item in group {
+          let outcome = outcome_iter.next().unwrap_or_else(|| TriggerOutcome::Retry {
+            code: Box::from("BATCH_SHORT_REPLY"),
+            msg: Box::from("invoker returned fewer outcomes than events"),
+          });
+          self.apply_outcome(now_ms, item, outcome, &mut stats).await?;
         }
       }
     }
 
     Ok(stats)
   }
-}
 
-fn source_label(src: TriggerSource) -> &'static str {
-  match src {
-    TriggerSource::Pg => "pg",
-    TriggerSource::Kv => "kv",
-    TriggerSource::Cron => "cron",
-    TriggerSource::Manual => "manual",
+  async fn apply_outcome(
+    &self,
+    now_ms: u64,
+    item: OutboxItem,
+    outcome: TriggerOutcome,
+    stats: &mut DispatchStats,
+  ) -> TriggerResult<()> {
+    let (retryable, err_code, err_msg) = match outcome {
+      TriggerOutcome::Ack => {
+        self.outbox.ack(&item).await?;
+        stats.delivered += 1;
+        return Ok(());
+      }
+      TriggerOutcome::Retry { code, msg } => (true, code, msg),
+      TriggerOutcome::Reject { code, msg } => (false, code, msg),
+    };
+
+    if retryable && item.event.attempt < item.max_retry {
+      let shift = item.event.attempt.saturating_sub(1).min(10);
+      let delay = item.base_backoff_ms.saturating_mul(1_u64 << shift);
+      let next_ms = now_ms.saturating_add(delay);
+      self
+        .outbox
+        .reschedule(&item, next_ms, item.event.attempt + 1)
+        .await?;
+      stats.retried += 1;
+    } else {
+      self.outbox.ack(&item).await?;
+      stats.terminal_failed += 1;
+      if item.is_alert_rule {
+        stats.alert_loop_suppressed += 1;
+      } else {
+        let _ = self
+          .err_sink
+          .record_error(ErrorRecord {
+            event_id: item.event.event_id,
+            tenant_id: item.tenant_id,
+            target_path: format!("/{}", item.target_path.module).into(),
+            err_code,
+            err_msg,
+            ts: item.event.ts,
+            attempt: item.event.attempt,
+          })
+          .await;
+      }
+    }
+    Ok(())
   }
 }

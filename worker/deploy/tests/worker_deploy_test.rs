@@ -5,7 +5,8 @@ use anydb_cron_spi::CronStore;
 use anydb_kv_mock::spi::MemKvStore;
 use anydb_obj_api::MemObjStore;
 use anydb_worker_deploy::{
-  BUNDLE_SCHEMA_VER, BundleBinding, BundleChunk, BundleManifest, DeployErr, WorkerDeployer,
+  BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
+  WorkerDeployer,
 };
 use crc32fast::Hasher;
 
@@ -48,6 +49,11 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
       db_name: String::from("ops"),
       read_only: false,
     }],
+    bucket_li: vec![BucketBundleBinding {
+      binding: String::from("CERTS"),
+      prefix: String::from("certs/prod"),
+      read_only: false,
+    }],
     cron_li: vec![String::from("* * * * *")],
     etag: String::new(),
   };
@@ -81,6 +87,14 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   let mut bad = manifest.clone();
   bad.entry = String::from("../evil.js");
   assert!(bad.validate().is_err());
+
+  // Reject bucket binding colliding with DB binding or containing traversal.
+  let mut dup_bucket = manifest.clone();
+  dup_bucket.bucket_li[0].binding = String::from("OPS");
+  assert!(dup_bucket.validate().is_err());
+  let mut bad_bucket = manifest.clone();
+  bad_bucket.bucket_li[0].prefix = String::from("certs/../leak");
+  assert!(bad_bucket.validate().is_err());
 
   // Re-deploying with two crons reconciles cleanly (replaces old job).
   let mut v2 = manifest;

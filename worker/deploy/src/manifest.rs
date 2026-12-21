@@ -55,6 +55,18 @@ pub struct BundleBinding {
   pub read_only: bool,
 }
 
+/// In-process Cloudflare R2-style object storage binding declared by a worker bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketBundleBinding {
+  /// Environment variable name (e.g. `ASSETS` or `CERTS`).
+  pub binding: String,
+  /// Isolated key prefix inside the tenant object store namespace.
+  pub prefix: String,
+  /// Whether this binding forbids writes and deletes.
+  #[serde(default)]
+  pub read_only: bool,
+}
+
 /// Immutable bundle manifest written alongside chunks in object storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleManifest {
@@ -71,6 +83,9 @@ pub struct BundleManifest {
   /// In-process database bindings injected into `env.<BINDING>`.
   #[serde(default)]
   pub binding_li: Vec<BundleBinding>,
+  /// In-process R2-style object storage bindings injected into `env.<BUCKET>`.
+  #[serde(default)]
+  pub bucket_li: Vec<BucketBundleBinding>,
   /// Cron schedules reconciled on deploy targeting `worker:///{name}/__scheduled`.
   #[serde(default)]
   pub cron_li: Vec<String>,
@@ -126,6 +141,20 @@ impl BundleManifest {
       }
     }
 
+    for bucket in &self.bucket_li {
+      if bucket.binding.trim().is_empty() {
+        return Err(DeployErr::InvalidManifest(Box::from(
+          "empty bucket binding name",
+        )));
+      }
+      validate_rel_path(&bucket.prefix, "bucket prefix")?;
+      if !seen_bind.insert(bucket.binding.as_str()) {
+        return Err(DeployErr::InvalidManifest(
+          format!("duplicate binding `{}`", bucket.binding).into(),
+        ));
+      }
+    }
+
     for expr in &self.cron_li {
       CronExpr::parse(expr)
         .map_err(|e| DeployErr::InvalidManifest(format!("bad cron `{expr}`: {e}").into()))?;
@@ -159,6 +188,15 @@ impl BundleManifest {
       h.update(&[0]);
       h.update(b.db_name.as_bytes());
       h.update(&[u8::from(b.read_only)]);
+    }
+
+    let mut buckets: Vec<&BucketBundleBinding> = self.bucket_li.iter().collect();
+    buckets.sort_by(|a, b| a.binding.cmp(&b.binding));
+    for bk in buckets {
+      h.update(bk.binding.as_bytes());
+      h.update(&[0]);
+      h.update(bk.prefix.as_bytes());
+      h.update(&[u8::from(bk.read_only)]);
     }
 
     let mut crons: Vec<&str> = self.cron_li.iter().map(String::as_str).collect();
