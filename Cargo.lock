@@ -183,6 +183,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_cache_hybrid"
+version = "0.1.0"
+dependencies = [
+ "anydb_cache_disk",
+ "anydb_cache_mem",
+ "anydb_obj_api",
+ "hio",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_cache_mem"
 version = "0.1.0"
 dependencies = [

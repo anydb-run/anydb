@@ -1,0 +1,24 @@
+[package]
+name = "anydb_cache_hybrid"
+description = "Per-core fine-grained SST block hybrid cache with singleflight exact RangeRead"
+keywords = ["cache", "hybrid", "sst", "range-read", "singleflight"]
+categories = ["caching", "database-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_cache_disk.workspace = true
+anydb_cache_mem.workspace = true
+anydb_obj_api.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hio.workspace = true
