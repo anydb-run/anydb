@@ -113,6 +113,12 @@ pub enum EngineError {
   /// A relation has too many triggers for the compact dispatch table.
   #[error("too many triggers on one relation")]
   TriggerLimitExceeded,
+  /// `anydb.invoke()` was given an invalid argument or path literal.
+  #[error("{0}")]
+  InvalidInvokePath(&'static str),
+  /// `anydb.invoke()` can only be registered on `AFTER` triggers.
+  #[error("anydb.invoke() triggers must be AFTER triggers")]
+  InvokeMustBeAfter,
 }
 
 impl EngineError {
@@ -131,7 +137,9 @@ impl EngineError {
       Self::TransitionNotAfter
       | Self::TransitionOldOnInsert
       | Self::TransitionNewOnDelete
-      | Self::TransitionAliasSame => SQLSTATE_INVALID_OBJECT_DEFINITION,
+      | Self::TransitionAliasSame
+      | Self::InvalidInvokePath(_)
+      | Self::InvokeMustBeAfter => SQLSTATE_INVALID_OBJECT_DEFINITION,
       Self::RowTruncate
       | Self::InsteadOfStatement
       | Self::InsteadOfWhen

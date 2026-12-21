@@ -25,6 +25,7 @@ mod after;
 mod codec;
 mod error;
 mod host;
+mod invoke;
 mod meta;
 mod row;
 mod runner;
@@ -34,6 +35,11 @@ mod stack;
 pub use after::{AfterEvent, AfterQueue, AfterQueueCursor};
 pub use error::{EngineError, Error, HostFailure, SQLSTATE_DUPLICATE_COLUMN, SQLSTATE_STACK_DEPTH};
 pub use host::TriggerHost;
+pub use invoke::{
+  ANYDB_INVOKE_FN, DEFAULT_INVOKE_BACKOFF_MS, DEFAULT_INVOKE_MAX_RETRY, INVOKE_OUTBOX_END,
+  INVOKE_OUTBOX_PREFIX, InvokeOutboxEntry, invoke_outbox_key, is_anydb_invoke_fn,
+  is_anydb_invoke_parts, parse_invoke_path, push_json_str, split_invoke_target,
+};
 pub use meta::{
   Enable, Event, EventSet, Level, PHASE_CNT, ReplRole, Timing, TransitionName, TriggerMask,
   TriggerMeta, TriggerSet,
