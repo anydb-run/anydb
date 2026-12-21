@@ -75,6 +75,7 @@ members = [
   "sql/vm",
   "tests/diff_tier1",
   "tests/verify_e2e",
+  "demo/ops_cert",
   "dev/kv_mock",
   "dev/runtime_mock"
 ]

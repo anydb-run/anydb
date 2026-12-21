@@ -387,6 +387,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_demo_ops_cert"
+version = "0.1.0"
+dependencies = [
+ "anydb_cron_sched",
+ "anydb_cron_spi",
+ "anydb_kv_spi",
+ "anydb_obj_api",
+ "anydb_worker_deploy",
+ "anydb_worker_host",
+ "anydb_worker_spi",
+ "anydb_worker_trigger",
+ "anydb_worker_v8",
+ "hio",
+ "ihash",
+ "serde",
+ "sonic-rs",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_diff_tier1"
 version = "0.1.1"
 dependencies = [
@@ -928,6 +948,7 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cdc",
+ "anydb_cron_spi",
  "anydb_ddl",
  "anydb_engine_spi",
  "anydb_exec",

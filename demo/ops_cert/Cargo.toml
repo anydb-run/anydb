@@ -1,0 +1,30 @@
+[package]
+name = "anydb_demo_ops_cert"
+description = "End-to-end demo crate wiring certificate state machines, cron scanning, object-stored JS workers, path triggers, connect/fetch egress, and summary error alerts"
+keywords = ["anydb", "demo", "worker", "cron", "certificate"]
+categories = ["database-implementations", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_cron_sched.workspace = true
+anydb_cron_spi.workspace = true
+anydb_kv_spi.workspace = true
+anydb_obj_api.workspace = true
+anydb_worker_deploy.workspace = true
+anydb_worker_host.workspace = true
+anydb_worker_spi.workspace = true
+anydb_worker_trigger.workspace = true
+anydb_worker_v8.workspace = true
+hio = { workspace = true, features = ["macro"] }
+ihash.workspace = true
+serde.workspace = true
+sonic-rs.workspace = true
+thiserror.workspace = true
