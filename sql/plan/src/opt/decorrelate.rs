@@ -10,6 +10,9 @@
 //! 3. Lowers correlated scalar aggregate subqueries (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG`)
 //!    with equality-only correlation into `JoinKind::Left` over a grouped
 //!    `Aggregate`, rewriting empty-group `COUNT` to `COALESCE(cnt, 0)`.
+//! 4. Lowers [`SubqueryKind::In`] predicates into `JoinKind::Semi`, promoting
+//!    key-unique grouped subqueries to `JoinKind::Inner` so join reordering sees
+//!    them.
 
 use core::ops::Range;
 
@@ -18,6 +21,7 @@ use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_sql_ir::JoinKind;
 
 mod expr;
+mod in_subquery;
 mod scalar_agg;
 
 use expr::{
@@ -25,6 +29,7 @@ use expr::{
   extract_int_const, inner_subtree_clean, remap_corr_expr, rewrite_expr,
   unwrap_array_subquery_slot, visit_node_exprs,
 };
+use in_subquery::{lower_in_to_join, match_in_conjunct};
 use scalar_agg::lower_scalar_agg;
 
 use crate::{
@@ -327,7 +332,14 @@ fn build_postorder(plan: &PlanIr, counts: &UsageCounts) -> Vec<PlanId> {
 
 fn decorrelate_plan_nodes(plan: &mut PlanIr) -> bool {
   let has_sub = plan.slot_li.iter().any(|s| {
-    matches!(s, Slot::Subquery(r) if matches!(r.kind, SubqueryKind::Exists | SubqueryKind::Scalar))
+    matches!(
+      s,
+      Slot::Subquery(r)
+        if matches!(
+          r.kind,
+          SubqueryKind::Exists | SubqueryKind::Scalar | SubqueryKind::In
+        )
+    )
   });
   if plan.node_li.is_empty() || !has_sub {
     return false;
@@ -407,6 +419,28 @@ fn try_decorrelate_filter(
   let (mut cur_w, mut widened, mut changed) = (orig_w, false, false);
   let mut kept_li = Vec::with_capacity(sub_li.len());
   for conj in sub_li {
+    if let Some((slot, sub_ref)) = match_in_conjunct(plan, conj)
+      && counts.unique_subquery(slot, sub_ref.plan)
+      && let Some((join_id, extra_w)) = lower_in_to_join(
+        plan,
+        JoinTarget {
+          left: cur_in,
+          orig_w,
+          cur_w,
+        },
+        &sub_ref,
+        counts,
+      )
+    {
+      if let Some(e) = plan.slot_li.get_mut(slot as usize) {
+        *e = Slot::Literal(BoundValue::Text(String::new()));
+      }
+      cur_in = join_id;
+      cur_w = cur_w.saturating_add(extra_w);
+      widened |= extra_w > 0;
+      changed = true;
+      continue;
+    }
     if let Some((slot, sub_ref, kind)) = match_exists_conjunct(plan, conj)
       && counts.unique_subquery(slot, sub_ref.plan)
       && let Some(join_id) = lower_exists_to_join(
@@ -453,10 +487,10 @@ fn try_decorrelate_filter(
     *slot = join_node;
     return true;
   }
-  let Some(new_pred) = and_expr_li(plan, &kept_li) else {
-    return false;
-  };
   if !widened {
+    let Some(new_pred) = and_expr_li(plan, &kept_li) else {
+      return false;
+    };
     let Some(slot) = plan.node_mut(filter_id) else {
       return false;
     };
@@ -466,11 +500,19 @@ fn try_decorrelate_filter(
     };
     return true;
   }
-  let Ok(inner_filter) = plan.push_node(PlanNode::Filter {
-    input: cur_in,
-    pred: new_pred,
-  }) else {
-    return false;
+  let inner_filter = if kept_li.is_empty() {
+    cur_in
+  } else {
+    let Some(new_pred) = and_expr_li(plan, &kept_li) else {
+      return false;
+    };
+    let Ok(inner_filter) = plan.push_node(PlanNode::Filter {
+      input: cur_in,
+      pred: new_pred,
+    }) else {
+      return false;
+    };
+    inner_filter
   };
   let Ok(item_start) = u32::try_from(plan.project_item_li.len()) else {
     return false;
@@ -766,4 +808,3 @@ fn rebuild_inner(
     },
   }
 }
-

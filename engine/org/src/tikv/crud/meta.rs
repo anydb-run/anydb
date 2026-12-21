@@ -2,11 +2,11 @@
 
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, MetaUsageDelta, OrgId, TimeoutBudget, record_meta_usage_delta};
+use anydb_base::{MetaUsageDelta, OrgId, TimeoutBudget};
 use anydb_catalog::table_id_of;
 use anydb_kv::{GetReq, MutOp, MutationEntry, ReadMode};
 
-use super::{REQUEST_SOURCE, TiKvOrgStore};
+use super::{OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore};
 use crate::{
   error::Result,
   key::{
@@ -78,7 +78,7 @@ fn org_meta_delta(
   (!total.is_zero()).then_some((org_id, total))
 }
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Commits one mutation list and reports its committed metadata delta.
   pub(crate) async fn mutate_meta(
     &self,
@@ -114,7 +114,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     let delta = org_meta_delta(&mutation_li, &tracked_li, &old_li);
     let commit_ts = self.mutate(start_ts, mutation_li, primary, budget).await?;
     if let Some((org_id, delta)) = delta {
-      record_meta_usage_delta(org_id, DatabaseId::new(0), delta);
+      self.meta_usage.record_org_meta(org_id, delta);
     }
     Ok(commit_ts)
   }

@@ -2,7 +2,7 @@
 //!
 //! The daemon assembly binds the admin listener of the real `serve_instance`
 //! flow, and a raw HTTP/1.1 client probes every route: rendering, method
-//! handling (`HEAD` answers head-only), the bounded JSON usage report and the
+//! handling (`HEAD` answers head-only), the retired usage route and the
 //! not-found fallback. Framing itself is owned by `hio::srv`; the contract
 //! under test is that every endpoint and body survives the migration.
 
@@ -145,9 +145,8 @@ fn admin_routes_survive_the_hio_srv_migration() -> TestResult {
       admin_addr
     );
     let usage = probe(admin_addr, usage_request).await?;
-    assert!(usage.starts_with("HTTP/1.1 200 OK\r\n"), "{usage}");
-    assert!(usage.contains("application/json"));
-    assert!(usage.contains("{\"hourly\":[],\"daily\":[]}"));
+    assert!(usage.starts_with("HTTP/1.1 404 Not Found\r\n"), "{usage}");
+    assert!(usage.ends_with("not found\n"), "{usage}");
 
     let miss_request = format!(
       "GET /nope HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",

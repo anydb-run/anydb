@@ -2,20 +2,16 @@
 //!
 //! The binary payload is `precision(1) | fraction(1) | words`, with nine
 //! digits per big-endian word and a sign bit in the first payload byte.
-
 use core::{mem::size_of, str::from_utf8};
-
 use anydb_base::SqlDecimal;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::little_endian::U32,
 };
-
 use crate::{
   error::{Error, Result},
   key_codec::TupleBuf,
   varint::{decode_var_u64, encode_var_u64},
 };
-
 /// Largest precision the TiKV nine-word buffer can represent.
 const DECIMAL_MAX_PRECISION: u8 = 81;
 /// Largest fractional digit count a MySQL `DECIMAL` column accepts.
@@ -38,7 +34,8 @@ const I128_DIGIT_LEN: usize = 40;
 const CHUNK_DECIMAL_LEN: usize = 40;
 /// Stack buffer for one chunk decimal's canonical text.
 const CHUNK_TEXT_LEN: usize = 84;
-
+type ChunkParts = (i128, i16, u8);
+type ChunkWords = ([u32; WORD_BUF_LEN], usize, usize, usize);
 /// The fixed 40-byte TiKV 9 chunk `Decimal` struct, words little-endian.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
@@ -49,9 +46,7 @@ struct ChunkDecimal {
   negative: u8,
   word_buf: [U32; WORD_BUF_LEN],
 }
-
 const _: () = assert!(size_of::<ChunkDecimal>() == CHUNK_DECIMAL_LEN);
-
 /// Bytes needed for `0..=9` leading digits.
 const DIG_TO_BYTE: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
 const TEN_POW: [u32; 10] = [
@@ -66,7 +61,21 @@ const TEN_POW: [u32; 10] = [
   100_000_000,
   1_000_000_000,
 ];
-
+/// Barrett reciprocals for the common fractional widths `0..=8`.
+///
+/// Multiplying a chunk word by `ceil(2^64 / 10^exp)` and shifting right by 64
+/// is exact for every word value below `1_000_000_000`.
+const TEN_POW_RECIP: [u64; 9] = [
+  0,
+  1_844_674_407_370_955_162,
+  184_467_440_737_095_517,
+  18_446_744_073_709_552,
+  1_844_674_407_370_956,
+  184_467_440_737_096,
+  18_446_744_073_710,
+  1_844_674_407_371,
+  184_467_440_738,
+];
 /// A validated borrowed `MyDecimal` payload.
 #[derive(Debug, Clone, Copy)]
 struct DecimalRef<'a> {
@@ -74,7 +83,6 @@ struct DecimalRef<'a> {
   precision: u8,
   fraction: u8,
 }
-
 impl<'a> DecimalRef<'a> {
   /// Validates one complete `MyDecimal` payload.
   fn new(raw: &'a [u8]) -> Result<Self> {
@@ -88,13 +96,11 @@ impl<'a> DecimalRef<'a> {
       fraction,
     })
   }
-
   /// Borrowed payload after the header.
   #[inline]
   fn payload(&self) -> &'a [u8] {
     &self.raw[DECIMAL_HEAD_LEN..]
   }
-
   /// Writes the canonical plain decimal text without an exponent.
   fn write_text(&self, out: &mut Vec<u8>) -> Result<()> {
     let mut int_buf = [b'0'; DECIMAL_MAX_PRECISION as usize];
@@ -108,7 +114,6 @@ impl<'a> DecimalRef<'a> {
         push_digit_li(&mut int_buf, &mut int_len, value, width)
       }
     })?;
-
     let zero = int_buf[..int_len].iter().all(|digit| *digit == b'0')
       && frac_buf[..frac_len].iter().all(|digit| *digit == b'0');
     if negative && !zero {
@@ -129,7 +134,6 @@ impl<'a> DecimalRef<'a> {
     }
     Ok(())
   }
-
   /// Returns the unscaled coefficient and scale when they fit `i128`.
   ///
   /// This is the allocation-free path for ordinary values; callers fall back
@@ -153,7 +157,6 @@ impl<'a> DecimalRef<'a> {
       i16::from(self.fraction),
     ))
   }
-
   /// Validates and visits every word group in payload order.
   ///
   /// `visit` receives the decoded value, its digit width and whether the group
@@ -204,7 +207,6 @@ impl<'a> DecimalRef<'a> {
     Ok(negative)
   }
 }
-
 /// Encodes canonical finite decimal text into a `MyDecimal` payload.
 ///
 /// The text must be an optional `-` followed by ASCII digits and an optional
@@ -253,7 +255,6 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   if int_cnt.div_ceil(DIGIT_PER_WORD) + frac_cnt.div_ceil(DIGIT_PER_WORD) > WORD_BUF_LEN {
     return Err(Error::Decimal);
   }
-
   out.push(precision);
   out.push(fraction);
   let mask = if negative { u32::MAX } else { 0 };
@@ -287,14 +288,12 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   }
   Ok(())
 }
-
 /// Marker byte for negative infinity in a stored datum payload.
 pub const DECIMAL_NEG_INFINITY: u8 = 0x00;
 /// Marker byte for positive infinity in a stored datum payload.
 pub const DECIMAL_INFINITY: u8 = 0xFE;
 /// Marker byte for `NaN` in a stored datum payload.
 pub const DECIMAL_NAN: u8 = 0xFF;
-
 /// Encodes every `numeric` value into one self-describing datum payload.
 ///
 /// A finite value keeps the exact TiKV `MyDecimal` bytes, whose first byte is
@@ -334,7 +333,6 @@ pub fn encode_decimal_value<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> Res
     }
   }
 }
-
 /// Decodes one self-describing datum payload produced by [`encode_decimal_value`].
 ///
 /// The three non-finite markers must be the complete payload. A compact or
@@ -349,7 +347,6 @@ pub fn decode_decimal(raw: &[u8]) -> Result<SqlDecimal> {
     _ => decode_numeric(raw),
   }
 }
-
 /// Decodes the length-prefixed canonical text of an extended numeric payload.
 fn decode_extended(raw: &[u8]) -> Result<SqlDecimal> {
   let (len, used) = decode_var_u64(raw).map_err(|_| Error::Decimal)?;
@@ -368,7 +365,6 @@ fn decode_extended(raw: &[u8]) -> Result<SqlDecimal> {
   }
   Ok(value)
 }
-
 /// Decodes a `MyDecimal` payload into a [`SqlDecimal`] without re-parsing text
 /// for values whose unscaled coefficient fits `i128`.
 pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
@@ -383,14 +379,39 @@ pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
     .parse()
     .map_err(|_| Error::Decimal)
 }
-
 /// Decodes one 40-byte TiKV 9 chunk `Decimal` struct into a [`SqlDecimal`].
 #[inline]
 pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
   let chunk = ChunkDecimal::ref_from_bytes(raw).map_err(|_| Error::Decimal)?;
   decode_chunk_cell(chunk)
 }
-
+/// Decodes one 40-byte TiKV 9 chunk `Decimal` into fixed coefficient parts.
+///
+/// Returns `Ok(None)` for valid values whose precision exceeds 38 digits or
+/// whose coefficient cannot fit `i128`; callers must then fall back to
+/// [`decode_chunk_decimal`]. Malformed cells still return [`Error::Decimal`].
+#[inline]
+pub fn decode_chunk_decimal_parts(raw: &[u8]) -> Result<Option<ChunkParts>> {
+  let chunk = ChunkDecimal::ref_from_bytes(raw).map_err(|_| Error::Decimal)?;
+  let int_cnt = usize::from(chunk.int_cnt);
+  let frac_cnt = usize::from(chunk.frac_cnt);
+  let negative = chunk.negative;
+  if negative <= 1 && int_cnt <= DIGIT_PER_WORD && frac_cnt <= DIGIT_PER_WORD {
+    let (coef, scale) = decode_small_chunk_parts(chunk, int_cnt, frac_cnt)?;
+    return Ok(Some((coef, scale, precision_u8(int_cnt + frac_cnt)?)));
+  }
+  let (word_li, used, int_word_total, lead) =
+    chunk_large_words(chunk, int_cnt, frac_cnt, negative)?;
+  let Some((coef, scale)) =
+    fixed_chunk_value(&word_li[..used], int_word_total, int_cnt, frac_cnt, lead, negative)
+  else {
+    return Ok(None);
+  };
+  Ok(Some((coef, scale, precision_u8(int_cnt + frac_cnt)?)))
+}
+/// Validates a chunk decimal's precision field and floors it at one digit.
+#[inline]
+fn precision_u8(digit_cnt: usize) -> Result<u8> { Ok(u8::try_from(digit_cnt).map_err(|_| Error::Decimal)?.max(1)) }
 /// Decodes a validated chunk cell, keeping the common two-word path inline.
 #[inline]
 fn decode_chunk_cell(chunk: &ChunkDecimal) -> Result<SqlDecimal> {
@@ -398,18 +419,18 @@ fn decode_chunk_cell(chunk: &ChunkDecimal) -> Result<SqlDecimal> {
   let frac_cnt = usize::from(chunk.frac_cnt);
   let negative = chunk.negative;
   if negative <= 1 && int_cnt <= DIGIT_PER_WORD && frac_cnt <= DIGIT_PER_WORD {
-    return decode_small_chunk(chunk, int_cnt, frac_cnt);
+    let (coef, scale) = decode_small_chunk_parts(chunk, int_cnt, frac_cnt)?;
+    return Ok(SqlDecimal::small(coef, scale));
   }
   decode_large_chunk(chunk, int_cnt, frac_cnt, negative)
 }
-
-/// Common two-word chunk decimal path using only `i64` multiply-add.
+/// Common two-word chunk decimal path using multiply-add and Barrett shifts.
 #[inline]
-fn decode_small_chunk(
+fn decode_small_chunk_parts(
   chunk: &ChunkDecimal,
   int_cnt: usize,
   frac_cnt: usize,
-) -> Result<SqlDecimal> {
+) -> Result<(i128, i16)> {
   let mut mag = 0_i64;
   let mut frac_idx = 0_usize;
   if int_cnt > 0 {
@@ -427,32 +448,21 @@ fn decode_small_chunk(
     }
     let frac_val = match DIGIT_PER_WORD - frac_cnt {
       0 => wf,
-      1 => wf / 10,
-      2 => wf / 100,
-      3 => wf / 1_000,
-      4 => wf / 10_000,
-      5 => wf / 100_000,
-      6 => wf / 1_000_000,
-      7 => wf / 10_000_000,
-      8 => wf / 100_000_000,
+      exp @ 1..=8 => ((u128::from(wf) * u128::from(TEN_POW_RECIP[exp])) >> 64) as u32,
       _ => return Err(Error::Decimal),
     };
     mag = mag * i64::from(TEN_POW[frac_cnt]) + i64::from(frac_val);
   }
   let coef = if chunk.negative == 1 { -mag } else { mag };
-  Ok(SqlDecimal::small(
-    i128::from(coef),
-    i16::from(chunk.frac_cnt),
-  ))
+  Ok((i128::from(coef), i16::from(chunk.frac_cnt)))
 }
-
-/// Multi-word chunk decimal path using `u128` coefficients or canonical text.
-fn decode_large_chunk(
+/// Validates and unpacks the word groups of a multi-word decimal cell.
+fn chunk_large_words(
   chunk: &ChunkDecimal,
   int_cnt: usize,
   frac_cnt: usize,
   negative: u8,
-) -> Result<SqlDecimal> {
+) -> Result<ChunkWords> {
   if negative > 1
     || int_cnt > usize::from(DECIMAL_MAX_PRECISION)
     || frac_cnt > usize::from(DECIMAL_MAX_PRECISION)
@@ -479,15 +489,21 @@ fn decode_large_chunk(
   if lead > 0 && word_li[0] >= TEN_POW[lead] {
     return Err(Error::Decimal);
   }
-  if let Some(value) = small_chunk_value(
-    &word_li[..used],
-    int_word_total,
-    int_cnt,
-    frac_cnt,
-    lead,
-    negative,
-  ) {
-    return Ok(value);
+  Ok((word_li, used, int_word_total, lead))
+}
+/// Multi-word chunk decimal path using `u128` coefficients or canonical text.
+fn decode_large_chunk(
+  chunk: &ChunkDecimal,
+  int_cnt: usize,
+  frac_cnt: usize,
+  negative: u8,
+) -> Result<SqlDecimal> {
+  let (word_li, used, int_word_total, lead) =
+    chunk_large_words(chunk, int_cnt, frac_cnt, negative)?;
+  if let Some((coef, scale)) =
+    fixed_chunk_value(&word_li[..used], int_word_total, int_cnt, frac_cnt, lead, negative)
+  {
+    return Ok(SqlDecimal::small(coef, scale));
   }
   let zero = word_li[..used].iter().all(|word| *word == 0);
   let mut text = [0_u8; CHUNK_TEXT_LEN];
@@ -515,7 +531,7 @@ fn decode_large_chunk(
     text[len] = b'.';
     len += 1;
     let frac_start = len;
-    for word in &word_li[int_word_total..] {
+    for word in &word_li[int_word_total..used] {
       push_digit_li(&mut text, &mut len, *word, DIGIT_PER_WORD)?;
     }
     len = frac_start + frac_cnt;
@@ -525,16 +541,15 @@ fn decode_large_chunk(
     .parse()
     .map_err(|_| Error::Decimal)
 }
-
 /// Builds the exact `i128` coefficient of a chunk decimal when it fits.
-fn small_chunk_value(
+fn fixed_chunk_value(
   word_li: &[u32],
   int_word_total: usize,
   int_cnt: usize,
   frac_cnt: usize,
   lead: usize,
   negative: u8,
-) -> Option<SqlDecimal> {
+) -> Option<(i128, i16)> {
   if int_cnt + frac_cnt > 38 {
     return None;
   }
@@ -566,9 +581,8 @@ fn small_chunk_value(
   } else {
     coef
   };
-  Some(SqlDecimal::small(coef, i16::try_from(frac_cnt).ok()?))
+  Some((coef, i16::try_from(frac_cnt).ok()?))
 }
-
 /// Rank byte for negative infinity in a numeric sort key.
 const KEY_NEG_INFINITY: u8 = 0x00;
 /// Rank byte for a negative finite value.
@@ -581,7 +595,6 @@ const KEY_POSITIVE: u8 = 0x03;
 const KEY_INFINITY: u8 = 0x04;
 /// Rank byte for `NaN`.
 const KEY_NAN: u8 = 0x05;
-
 /// Order-preserving key bytes for PostgreSQL `numeric`.
 ///
 /// The key starts with a rank byte (`-Infinity < negative < zero < positive <
@@ -639,7 +652,6 @@ pub fn encode_numeric_key_into<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> 
       return Ok(());
     }
   };
-
   // Format `|coef|` on the stack; trimming the coefficient's trailing zeros
   // mirrors `BigDecimal::normalized` without any heap allocation.
   let mut buf = [0_u8; I128_DIGIT_LEN];
@@ -674,21 +686,18 @@ pub fn encode_numeric_key_into<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> 
   }
   Ok(())
 }
-
 /// Bitwise-complements the key body so negative magnitudes sort first.
 fn complement_from<B: TupleBuf>(out: &mut B, start: usize) {
   for byte in &mut out.as_mut_slice()[start..] {
     *byte = !*byte;
   }
 }
-
 /// Returns the encoded payload length of one `MyDecimal` header.
 ///
 /// The caller may use this to slice the first datum out of a larger frame.
 pub(crate) fn encoded_len(raw: &[u8]) -> Result<usize> {
   header(raw).map(|(_, _, len)| len)
 }
-
 /// Parses and validates the header of one `MyDecimal` payload.
 fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
   let (&precision, tail) = raw.split_first().ok_or(Error::Decimal)?;
@@ -718,14 +727,12 @@ fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
   }
   Ok((precision, fraction, len))
 }
-
 /// Splits a digit count into full nine-digit words and a leading remainder.
 #[inline]
 const fn split_word_cnt(cnt: usize) -> (usize, usize) {
   let word = cnt / DIGIT_PER_WORD;
   (word, cnt - word * DIGIT_PER_WORD)
 }
-
 /// Reads one word, sign-extending sub-word widths like TiKV `read_word`.
 fn read_word(raw: &[u8], cursor: &mut usize, size: usize, first: &mut bool) -> Result<u32> {
   if size == 0 {
@@ -759,7 +766,6 @@ fn read_word(raw: &[u8], cursor: &mut usize, size: usize, first: &mut bool) -> R
   };
   Ok(value)
 }
-
 /// Writes one word of `width` bytes, applying the complement mask and the
 /// leading sign-bit flip.
 fn write_word<B: TupleBuf>(out: &mut B, value: u32, width: usize, mask: u32, written: &mut usize) {
@@ -773,14 +779,12 @@ fn write_word<B: TupleBuf>(out: &mut B, value: u32, width: usize, mask: u32, wri
   }
   *written += width;
 }
-
 /// Parses one group of at most nine ASCII digits.
 fn group_value(digit_li: &[u8]) -> u32 {
   digit_li
     .iter()
     .fold(0_u32, |value, digit| value * 10 + u32::from(digit - b'0'))
 }
-
 /// Writes exactly `width` zero-padded digits of `value`.
 fn push_digit_li(buf: &mut [u8], len: &mut usize, value: u32, width: usize) -> Result<()> {
   if *len + width > buf.len() {

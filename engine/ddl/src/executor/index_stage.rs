@@ -18,7 +18,8 @@ use hio_sync::AbortToken;
 use super::{
   CreateIndexReport, DdlExecutor, GinBackfillHost, HnswBuildTarget,
   family::FamilyBuild,
-  index_build::{BackfillCtx, BackfillRun, backfill_projection},
+  hnsw::HnswBackfillRun,
+  index_build::{BackfillCtx, BackfillRun, HnswUsageLog, backfill_projection},
   set_index_state,
 };
 use crate::{
@@ -134,6 +135,7 @@ pub(super) struct StageRun<'a, 'b, B: KvClient, G, P: GcPd> {
   pub(super) pd: Option<&'a P>,
   pub(super) gin: &'a mut G,
   pub(super) handle_col: ColId,
+  pub(super) usage_log: Option<&'a HnswUsageLog>,
 }
 
 impl<B: KvClient> DdlExecutor<B> {
@@ -286,10 +288,13 @@ impl<B: KvClient> DdlExecutor<B> {
           .await?
       }
       IndexKind::Hnsw { .. } => {
-        let backfilled_n = self
+        let backfill = HnswBackfillRun {
+          run: backfill,
+          usage_log: run.usage_log,
+        };
+        self
           .backfill_hnsw(family, run.hnsw_target, &mut *run.job, run.lease, backfill)
-          .await?;
-        (backfilled_n, 0)
+          .await?
       }
       IndexKind::Gin { .. } => {
         let backfilled_n = self

@@ -90,7 +90,7 @@ pub use role_index::RoleMemberIndex;
 pub use store::OrgRow;
 pub use tikv::{
   ConnLeaseStore, DB_RESOURCE_PAGE_MAX, DbRename, LeaseReq, MAX_CAS_ROUND, REQUEST_SOURCE,
-  DbRetirePage, OrgDestroyPage, ResourceGroupClient, TiKvOrgStore,
+  DbRetirePage, OrgDestroyPage, OrgMetaRecorder, ResourceGroupClient, TiKvOrgStore,
   provision::{DbEngine, DbInstall, DbReceipt, InstallFuture},
   reserve::{DbRequest, DbReservation},
 };

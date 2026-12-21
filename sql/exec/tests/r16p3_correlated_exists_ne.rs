@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r16p3: O(1) `TwoDistinct` handling for correlated `EXISTS`/`NOT EXISTS` with
 //! `<>` residuals (hash-decorrelated and primary-key prefix probe paths) plus
 //! filtered non-partial correlated scalar aggregation.

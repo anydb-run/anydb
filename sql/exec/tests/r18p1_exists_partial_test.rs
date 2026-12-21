@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r18p1 executor tests: `HashExists` `PartialAgg` (`Dedupe` / `MinMax`)
 //! consumption, SQL 3VL / NULL semantics, multi-region merging, and safe fallback.
 

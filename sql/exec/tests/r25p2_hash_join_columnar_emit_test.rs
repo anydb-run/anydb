@@ -159,7 +159,11 @@ fn empty_build_and_null_keys_across_all_join_kinds() -> TestResult {
       )));
       let (row_li, _) = drain(&mut exec).await?;
       match kind {
-        JoinKind::Inner | JoinKind::Right | JoinKind::Semi => assert!(row_li.is_empty(), "{kind:?}"),
+        JoinKind::Inner
+        | JoinKind::Right
+        | JoinKind::Semi
+        | JoinKind::RightSemi
+        | JoinKind::RightAnti => assert!(row_li.is_empty(), "{kind:?}"),
         JoinKind::Left | JoinKind::Full => {
           assert_eq!(row_li.len(), 3, "{kind:?}");
           assert!(row_li.iter().all(|row| row[2].is_null() && row[3].is_null()));

@@ -7,8 +7,10 @@ use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::{HashSet, HashSetExt};
 
-use super::super::{REQUEST_SOURCE, TiKvOrgStore, is_conflict, retry_cas};
-use super::*;
+use super::{
+  super::{OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore, is_conflict, retry_cas},
+  *,
+};
 use crate::{
   error::{Error, Result},
   key::{
@@ -21,8 +23,7 @@ use crate::{
 /// Rows read by one membership scan round trip.
 const MEMBER_SCAN_LIMIT: u32 = 512;
 
-
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Grants `member.role_id` to `member.member_id` with both edges atomically.
   ///
   /// The org RBAC fence row is written in the same transaction, so concurrent
@@ -70,7 +71,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::lock(&role_key),
         MutationEntry::lock(&member_key),
         MutationEntry::put(&forward, &member.encode_flag()),
-        MutationEntry::put(&reverse, &[]),
+        MutationEntry::put(&reverse, &member.encode_flag()),
       ];
       match self
         .mutate_meta(start_ts, mutation_li, &forward, budget)

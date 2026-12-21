@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r18p1 executor tests: `StreamAgg` O(1) memory, cross-batch group
 //! boundaries, NULL grouping, `reset()`, and compiler physical-order selection.
 

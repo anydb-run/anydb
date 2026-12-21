@@ -8,17 +8,17 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   super::{
-    REQUEST_SOURCE, TiKvOrgStore,
+    OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore,
     provision::{InstallLocator, parse_install_locator},
   },
   DB_RESOURCE_PAGE_MAX,
 };
 use crate::{
-  Error, Result,
+  DbInstall, DbReservation, Error, Result,
   error::check_budget,
   key::{
-    db_install_key, db_resource_all_prefix, db_resource_key, decode_u64_be, org_binding_key,
-    org_key, parse_db_resource_key,
+    db_install_key, db_request_key, db_resource_all_prefix, db_resource_key, decode_u64_be,
+    org_binding_key, org_key, parse_db_resource_key,
   },
   model::{BillingCursor, BillingResource, BillingResourcePage, DbResource, OrgMetaRow},
 };
@@ -34,7 +34,123 @@ struct Candidate {
   ticket: u64,
 }
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
+  /// Reads one database billing resource at a single snapshot timestamp.
+  ///
+  /// The resource, install handoff, organization and binding rows all come
+  /// from the same TSO. The install payload is decoded through
+  /// [`DbInstall::parse_job`] so the six nonzero identifiers are validated,
+  /// and the binding row must still point back to `org_id`.
+  ///
+  /// Retiring resources stay visible with `retired = true`; a missing or
+  /// unpublished install returns [`Error::ProvisionPending`].
+  pub async fn get_billing_resource(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<BillingResource>> {
+    check_budget(&budget)?;
+    let ts = self.backend.tso().await?;
+    let Some(resource_raw) = self
+      .get_one(&db_resource_key(org_id, db_id), ts, budget)
+      .await?
+    else {
+      return Ok(None);
+    };
+    let resource = DbResource::decode(&resource_raw)?;
+    if resource.org_id != org_id || resource.db_id != db_id {
+      return Err(Error::CorruptValue);
+    }
+    let mut raw_li = self
+      .get_many(
+        &[db_install_key(org_id, resource.generation), org_key(org_id)],
+        ts,
+        budget,
+      )
+      .await?;
+    let org_raw = raw_li.pop().ok_or(Error::CorruptKey)?;
+    let install_raw = raw_li.pop().ok_or(Error::ProvisionPending)?;
+    let Some(install_raw) = install_raw else {
+      return Err(Error::ProvisionPending);
+    };
+    let locator = parse_install_locator(&install_raw)?;
+    if locator.db_id != resource.db_id {
+      return Err(Error::CorruptValue);
+    }
+    let retired = resource.is_retired();
+    let reservation = if retired {
+      DbReservation {
+        org_id,
+        token: resource.generation,
+        engine: resource.engine,
+        name: resource.name.clone(),
+        source: locator.source,
+        binding: locator.binding,
+        namespace: resource.namespace,
+        ticket: locator.ticket,
+      }
+    } else {
+      let req_key = db_request_key(org_id, locator.source, resource.namespace, locator.ticket);
+      let req_raw = self
+        .get_one(&req_key, ts, budget)
+        .await?
+        .ok_or(Error::CorruptKey)?;
+      let reservation = DbReservation::decode(org_id, &req_raw)?;
+      if reservation.token != resource.generation
+        || reservation.engine != resource.engine
+        || reservation.namespace != resource.namespace
+        || reservation.source != locator.source
+        || reservation.binding != locator.binding
+        || reservation.ticket != locator.ticket
+      {
+        return Err(Error::CorruptValue);
+      }
+      reservation
+    };
+    let job = DbInstall::parse_job(&install_raw, &reservation)?;
+    if job.db_id != resource.db_id {
+      return Err(Error::CorruptValue);
+    }
+    if !job.ready {
+      return Err(Error::ProvisionPending);
+    }
+    let Some(binding_raw) = self
+      .get_one(
+        &org_binding_key(reservation.source, reservation.binding),
+        ts,
+        budget,
+      )
+      .await?
+    else {
+      return Err(Error::CorruptKey);
+    };
+    let bound_org = OrgId::new(decode_u64_be(&binding_raw)?);
+    if bound_org != org_id {
+      return Err(Error::CorruptValue);
+    }
+    let org_raw = org_raw.ok_or(Error::UnknownOrg)?;
+    let meta = OrgMetaRow::decode(&org_raw)?.meta;
+    if meta.org_id != org_id {
+      return Err(Error::CorruptKey);
+    }
+    Ok(Some(BillingResource {
+      org_id,
+      org_name: meta.name,
+      db_id,
+      engine: resource.engine,
+      name: resource.name,
+      namespace: resource.namespace,
+      source: reservation.source,
+      binding: reservation.binding,
+      ticket: reservation.ticket,
+      generation: resource.generation,
+      user_id: job.user_id,
+      role_id: job.role_id,
+      retired,
+    }))
+  }
+
   /// Pages every provisioned database resource in the directory, including
   /// retiring rows, joined with its reservation and install identity.
   ///
@@ -102,7 +218,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
       let mut missing_org_li = Vec::new();
       let mut seen_org = HashSet::new();
-      for &(org_id, _, _) in &resource_li {
+      for &(org_id, ..) in &resource_li {
         if !org_meta_map.contains_key(&org_id) && seen_org.insert(org_id) {
           missing_org_li.push(org_id);
         }

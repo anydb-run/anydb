@@ -1,6 +1,6 @@
 //! r5a2b: `ExecPluginCallCtx::scope()` reads the active `(org, database, db_gen)` scope from `plugin_reg`.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, vec::IntoIter};
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope};
@@ -52,6 +52,8 @@ impl SysViewProviderSpi for ScopeTestProvider {
 }
 
 impl SysViewHostSpi for ScopeTestProvider {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     Err(ExecError::Invalid(if name.is_empty() {
       "empty builtin"
@@ -88,8 +90,8 @@ impl SysViewHostSpi for ScopeTestProvider {
     None
   }
 
-  fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    Ok(Vec::new())
+  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
+    Ok(Vec::new().into_iter())
   }
 
   fn exec_spi(

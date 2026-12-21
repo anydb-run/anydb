@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use anydb_base::{EngineKind, KeyRange, TimeoutBudget, cas_backoff_wait, next_key};
 use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
-use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{KvClient, KvResult, MutationEntry, ReadMode, ScanReq};
 use anydb_tuple::KeyBuf;
 use hio_sync::AbortToken;
 
@@ -47,6 +47,48 @@ pub const WRITE_CONCURRENCY: usize = 8;
 /// Number of engine keyspace slots.
 pub const ENGINE_CNT: usize = EngineKind::ALL.len();
 type ChunkFut<'a> = Pin<Box<dyn Future<Output = Result<()>> + 'a>>;
+
+/// Outcome of one bounded CAS commit attempt.
+pub(crate) enum CasAttempt<T> {
+  /// The attempt completed with `T`.
+  Done(T),
+  /// The optimistic commit lost a CAS race and may be retried.
+  Conflict,
+}
+
+/// Classifies one commit result into a completed attempt, retryable conflict,
+/// or fatal store failure.
+pub(crate) fn cas_commit_result<T, V>(result: KvResult<V>, value: T) -> Result<CasAttempt<T>> {
+  match result {
+    Ok(_) => Ok(CasAttempt::Done(value)),
+    Err(err) if is_cas_conflict(&err) => Ok(CasAttempt::Conflict),
+    Err(err) => Err(Error::Kv(err)),
+  }
+}
+
+/// Runs one optimistic commit attempt with bounded CAS backoff retries.
+pub(crate) async fn retry_cas<T, F, Fut>(budget: TimeoutBudget, mut attempt: F) -> Result<T>
+where
+  F: FnMut(u32) -> Fut,
+  Fut: Future<Output = Result<CasAttempt<T>>>,
+{
+  let mut round = 0_u32;
+  loop {
+    match attempt(round).await? {
+      CasAttempt::Done(value) => return Ok(value),
+      CasAttempt::Conflict => {
+        let next = round.saturating_add(1);
+        if next >= MAX_CAS_ROUND {
+          return Err(Error::Conflict {
+            attempt: MAX_CAS_ROUND,
+          });
+        }
+        cas_backoff_wait(next, budget).await?;
+        round = next;
+      }
+    }
+  }
+}
 
 /// Raw usage store backed by one TiKV client per keyspace.
 pub struct TiKvUsageStore<B: KvClient + Clone + 'static> {
@@ -182,34 +224,31 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           .last()
           .map(|entry| entry.key.clone())
           .ok_or(Error::CorruptValue)?;
-        let mut start_ts = ts;
-        for round in 0..MAX_CAS_ROUND {
-          ensure_live(budget, abort)?;
-          match cold_fut(|| {
-            commit_mutation_li_at(
-              backend,
-              start_ts,
-              mutation_li.clone(),
-              primary.as_slice(),
-              budget,
-              REQUEST_SOURCE,
-            )
-          })
-          .await
-          {
-            Ok(_) => break,
-            Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
-              cold_fut(|| cas_backoff_wait(round.saturating_add(1), budget)).await?;
-              start_ts = cold_fut(|| backend.tso()).await?;
-            }
-            Err(err) if is_cas_conflict(&err) => {
-              return Err(Error::Conflict {
-                attempt: MAX_CAS_ROUND,
-              });
-            }
-            Err(err) => return Err(Error::Kv(err)),
+        retry_cas(budget, |round| {
+          let mutation_li = &mutation_li;
+          let primary = primary.as_slice();
+          async move {
+            let start_ts = if round == 0 {
+              ts
+            } else {
+              cold_fut(|| backend.tso()).await?
+            };
+            ensure_live(budget, abort)?;
+            let result = cold_fut(|| {
+              commit_mutation_li_at(
+                backend,
+                start_ts,
+                mutation_li.clone(),
+                primary,
+                budget,
+                REQUEST_SOURCE,
+              )
+            })
+            .await;
+            cas_commit_result(result, ())
           }
-        }
+        })
+        .await?;
       }
       cursor = next_key(&last_key);
       if page_cnt < SCAN_PAGE_CNT as usize {
@@ -430,14 +469,18 @@ async fn write_chunk<B: KvClient + Clone + 'static>(
   let Some(primary) = row_li.first().map(|row| row.key.as_slice()) else {
     return Ok(());
   };
-  let mut start_ts = initial_ts;
-  for round in 0..MAX_CAS_ROUND {
+  retry_cas(budget, |round| async move {
+    let start_ts = if round == 0 {
+      initial_ts
+    } else {
+      cold_fut(|| backend.tso()).await?
+    };
     ensure_live(budget, abort)?;
     let mutation_li: Vec<MutationEntry> = row_li
       .iter()
       .map(|row| MutationEntry::put(row.key.as_slice(), row.value.as_slice()))
       .collect();
-    match cold_fut(|| {
+    let result = cold_fut(|| {
       commit_mutation_li_at(
         backend,
         start_ts,
@@ -447,24 +490,11 @@ async fn write_chunk<B: KvClient + Clone + 'static>(
         REQUEST_SOURCE,
       )
     })
-    .await
-    {
-      Ok(_) => return Ok(()),
-      Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
-        cold_fut(|| cas_backoff_wait(round.saturating_add(1), budget)).await?;
-        start_ts = cold_fut(|| backend.tso()).await?;
-      }
-      Err(err) if is_cas_conflict(&err) => {
-        return Err(Error::Conflict {
-          attempt: MAX_CAS_ROUND,
-        });
-      }
-      Err(err) => return Err(err.into()),
-    }
-  }
-  Err(Error::Conflict {
-    attempt: MAX_CAS_ROUND,
+    .await;
+    cas_commit_result(result, ())
   })
+  .await?;
+  Ok(())
 }
 
 /// Polls a bounded wave of chunk write futures concurrently without `Arc`/`Mutex`.

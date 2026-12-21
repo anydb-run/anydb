@@ -4,7 +4,8 @@
 //! keep one byte buffer plus a `u32` offset table, and every lane carries a
 //! compact null bitmap.
 
-use core::str::from_utf8;
+use core::{mem::replace, str::from_utf8};
+use std::sync::OnceLock;
 
 use anydb_base::{
   CompactI128, CompactU128, Datum, JsonbDoc, JsonbRef, OwnedDatum, SqlDecimal, SqlInterval, SqlType,
@@ -13,11 +14,13 @@ use hipstr::{LocalHipByt, LocalHipStr};
 use jiff::Timestamp;
 use uuid::Uuid;
 
+use super::DataChunk;
 use crate::error::{Error, Result};
 
 mod append;
 mod buf;
 mod gather;
+use gather::{fixed_decimal_cache, fixed_decimal_cache_byte_len};
 use buf::{BitBuf, ByteBuf, FixedBuf, OwnedBuf, push_fixed_null};
 
 /// Bits in one null-map word.
@@ -72,6 +75,18 @@ pub(crate) enum ColumnVec {
   Oid(FixedBuf<u32>),
   /// `numeric` / `money` stored natively without `OwnedDatum` boxing.
   Decimal(FixedBuf<SqlDecimal>),
+  /// Fixed-scale signed 64-bit decimal coefficient, precision at most 18.
+  Decimal64 {
+    buf: FixedBuf<i64>,
+    scale: i16,
+    cache: OnceLock<Vec<SqlDecimal>>,
+  },
+  /// Fixed-scale signed 128-bit decimal coefficient, precision at most 38.
+  Decimal128 {
+    buf: FixedBuf<i128>,
+    scale: i16,
+    cache: OnceLock<Vec<SqlDecimal>>,
+  },
   /// `text` and the other UTF-8 string types.
   Text(ByteBuf),
   /// `bytea`.
@@ -113,7 +128,11 @@ impl ColumnVec {
       SqlType::Uint128 => Self::Uint128(FixedBuf::with_capacity(ty, cap)),
       SqlType::TimeTz => Self::TimeTz(FixedBuf::with_capacity(ty, cap)),
       SqlType::Oid => Self::Oid(FixedBuf::with_capacity(ty, cap)),
-      SqlType::Numeric | SqlType::Money => Self::Decimal(FixedBuf::with_capacity(ty, cap)),
+      SqlType::Numeric | SqlType::Money => Self::Decimal64 {
+        buf: FixedBuf::with_capacity(ty, cap),
+        scale: 0,
+        cache: OnceLock::new(),
+      },
       SqlType::Text
       | SqlType::Char
       | SqlType::Name
@@ -152,6 +171,8 @@ impl ColumnVec {
       Self::TimeTz(buf) => buf.ty,
       Self::Oid(buf) => buf.ty,
       Self::Decimal(buf) => buf.ty,
+      Self::Decimal64 { buf, .. } => buf.ty,
+      Self::Decimal128 { buf, .. } => buf.ty,
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.ty,
       Self::Owned(buf) => buf.ty,
     }
@@ -182,6 +203,8 @@ impl ColumnVec {
       Self::TimeTz(buf) => buf.len(),
       Self::Oid(buf) => buf.len(),
       Self::Decimal(buf) => buf.len(),
+      Self::Decimal64 { buf, .. } => buf.len(),
+      Self::Decimal128 { buf, .. } => buf.len(),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.len(),
       Self::Owned(buf) => buf.len(),
     }
@@ -212,6 +235,8 @@ impl ColumnVec {
       Self::TimeTz(buf) => buf.is_null(row),
       Self::Oid(buf) => buf.is_null(row),
       Self::Decimal(buf) => buf.is_null(row),
+      Self::Decimal64 { buf, .. } => buf.is_null(row),
+      Self::Decimal128 { buf, .. } => buf.is_null(row),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.is_null(row),
       Self::Owned(buf) => buf.value_li.get(row).is_none_or(OwnedDatum::is_null),
     }
@@ -242,6 +267,11 @@ impl ColumnVec {
   pub fn push_datum(&mut self, value: Datum<'_>) -> Result<()> {
     if value.is_null() {
       return self.push_null();
+    }
+    if let Datum::Numeric(decimal) = value
+      && self.push_numeric(decimal)?
+    {
+      return Ok(());
     }
     if self.try_push(value)? {
       return Ok(());
@@ -277,6 +307,14 @@ impl ColumnVec {
       Self::TimeTz(buf) => push_fixed_null(buf, (0, 0)),
       Self::Oid(buf) => push_fixed_null(buf, 0),
       Self::Decimal(buf) => push_fixed_null(buf, SqlDecimal::from(0_i64)),
+      Self::Decimal64 { buf, cache, .. } => {
+        push_fixed_null(buf, 0_i64);
+        cache.take();
+      }
+      Self::Decimal128 { buf, cache, .. } => {
+        push_fixed_null(buf, 0_i128);
+        cache.take();
+      }
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => return buf.push_null(),
       Self::Owned(buf) => buf.push(OwnedDatum::Null),
     }
@@ -361,6 +399,12 @@ impl ColumnVec {
       }
       Self::Oid(buf) => Datum::Oid(*buf.value_li.get(row)?),
       Self::Decimal(buf) => Datum::Numeric(buf.value_li.get(row)?),
+      Self::Decimal64 { buf, scale, cache } => {
+        Datum::Numeric(fixed_decimal_cache(cache, &buf.value_li, *scale).get(row)?)
+      }
+      Self::Decimal128 { buf, scale, cache } => {
+        Datum::Numeric(fixed_decimal_cache(cache, &buf.value_li, *scale).get(row)?)
+      }
       Self::Text(buf) => Datum::Text(from_utf8(buf.slice(row)).ok()?),
       Self::Bytea(buf) => Datum::Bytea(buf.slice(row)),
       Self::Jsonb(buf) => Datum::Jsonb(JsonbRef::from_bytes(buf.slice(row))?),
@@ -401,6 +445,13 @@ impl ColumnVec {
       }
       Self::Oid(buf) => OwnedDatum::Oid(*buf.value_li.get(row)?),
       Self::Decimal(buf) => OwnedDatum::Numeric(buf.value_li.get(row)?.clone()),
+      Self::Decimal64 { buf, scale, .. } => OwnedDatum::Numeric(SqlDecimal::small(
+        i128::from(*buf.value_li.get(row)?),
+        *scale,
+      )),
+      Self::Decimal128 { buf, scale, .. } => {
+        OwnedDatum::Numeric(SqlDecimal::small(*buf.value_li.get(row)?, *scale))
+      }
       Self::Text(buf) => OwnedDatum::Text(text_owned(buf.slice(row))?),
       Self::Bytea(buf) => OwnedDatum::Bytea(LocalHipByt::from(buf.slice(row))),
       Self::Jsonb(buf) => OwnedDatum::Jsonb(JsonbDoc::from_vec(buf.slice(row).to_vec())?),
@@ -432,6 +483,14 @@ impl ColumnVec {
       Self::TimeTz(buf) => buf.truncate(len),
       Self::Oid(buf) => buf.truncate(len),
       Self::Decimal(buf) => buf.truncate(len),
+      Self::Decimal64 { buf, cache, .. } => {
+        buf.truncate(len);
+        cache.take();
+      }
+      Self::Decimal128 { buf, cache, .. } => {
+        buf.truncate(len);
+        cache.take();
+      }
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.truncate(len),
       Self::Owned(buf) => buf.truncate(len),
     }
@@ -461,6 +520,22 @@ impl ColumnVec {
       Self::TimeTz(buf) => Self::TimeTz(buf.take_front(at)),
       Self::Oid(buf) => Self::Oid(buf.take_front(at)),
       Self::Decimal(buf) => Self::Decimal(buf.take_front(at)),
+      Self::Decimal64 { buf, scale, cache } => {
+        cache.take();
+        Self::Decimal64 {
+          buf: buf.take_front(at),
+          scale: *scale,
+          cache: OnceLock::new(),
+        }
+      }
+      Self::Decimal128 { buf, scale, cache } => {
+        cache.take();
+        Self::Decimal128 {
+          buf: buf.take_front(at),
+          scale: *scale,
+          cache: OnceLock::new(),
+        }
+      }
       Self::Text(buf) => Self::Text(buf.take_front(at)?),
       Self::Bytea(buf) => Self::Bytea(buf.take_front(at)?),
       Self::Jsonb(buf) => Self::Jsonb(buf.take_front(at)?),
@@ -492,6 +567,12 @@ impl ColumnVec {
       Self::TimeTz(buf) => buf.byte_len(),
       Self::Oid(buf) => buf.byte_len(),
       Self::Decimal(buf) => decimal_byte_len(buf),
+      Self::Decimal64 { buf, cache, .. } => {
+        buf.byte_len().saturating_add(fixed_decimal_cache_byte_len(cache))
+      }
+      Self::Decimal128 { buf, cache, .. } => {
+        buf.byte_len().saturating_add(fixed_decimal_cache_byte_len(cache))
+      }
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.byte_len(),
       Self::Owned(buf) => buf.byte_len(),
     }
@@ -533,6 +614,22 @@ impl ColumnVec {
   pub fn decimal_lane(&self) -> Option<&[SqlDecimal]> {
     match self {
       Self::Decimal(buf) => Some(&buf.value_li),
+      _ => None,
+    }
+  }
+
+  /// Borrows the contiguous 64-bit decimal coefficients and scale.
+  pub fn decimal64_lane(&self) -> Option<(&[i64], i16)> {
+    match self {
+      Self::Decimal64 { buf, scale, .. } => Some((&buf.value_li, *scale)),
+      _ => None,
+    }
+  }
+
+  /// Borrows the contiguous 128-bit decimal coefficients and scale.
+  pub fn decimal128_lane(&self) -> Option<(&[i128], i16)> {
+    match self {
+      Self::Decimal128 { buf, scale, .. } => Some((&buf.value_li, *scale)),
       _ => None,
     }
   }
@@ -621,6 +718,8 @@ impl ColumnVec {
       Self::TimeTz(buf) => buf.null_word_li(),
       Self::Oid(buf) => buf.null_word_li(),
       Self::Decimal(buf) => buf.null_word_li(),
+      Self::Decimal64 { buf, .. } => buf.null_word_li(),
+      Self::Decimal128 { buf, .. } => buf.null_word_li(),
       Self::Text(buf) | Self::Bytea(buf) | Self::Jsonb(buf) => buf.null_word_li(),
       Self::Owned(_) => None,
     }
@@ -641,4 +740,61 @@ fn decimal_byte_len(buf: &FixedBuf<SqlDecimal>) -> usize {
 fn text_owned(raw: &[u8]) -> Option<LocalHipStr<'static>> {
   let text = from_utf8(raw).ok()?;
   Some(LocalHipStr::from(text))
+}
+
+impl ColumnVec {
+  /// Converts a fixed decimal lane into the legacy lane losslessly.
+  pub(super) fn promote_decimal_to_legacy(&mut self) {
+    let (ty, scale, old64, old128) = match self {
+      Self::Decimal64 { buf, scale, .. } => (
+        buf.ty,
+        *scale,
+        Some(replace(buf, FixedBuf::with_capacity(buf.ty, 0))),
+        None,
+      ),
+      Self::Decimal128 { buf, scale, .. } => (
+        buf.ty,
+        *scale,
+        None,
+        Some(replace(buf, FixedBuf::with_capacity(buf.ty, 0))),
+      ),
+      _ => return,
+    };
+    let capacity = old64.as_ref().map_or(0, |buf| buf.len())
+      + old128.as_ref().map_or(0, |buf| buf.len());
+    let mut next = FixedBuf::with_capacity(ty, capacity);
+    if let Some(old) = old64 {
+      for (row, &value) in old.value_li.iter().enumerate() {
+        if old.is_null(row) {
+          push_fixed_null(&mut next, SqlDecimal::from(0_i64));
+        } else {
+          next.push(SqlDecimal::small(i128::from(value), scale));
+        }
+      }
+    }
+    if let Some(old) = old128 {
+      for (row, &value) in old.value_li.iter().enumerate() {
+        if old.is_null(row) {
+          push_fixed_null(&mut next, SqlDecimal::from(0_i64));
+        } else {
+          next.push(SqlDecimal::small(value, scale));
+        }
+      }
+    }
+    *self = Self::Decimal(next);
+  }
+}
+
+impl DataChunk {
+  /// Borrows the contiguous 64-bit decimal coefficients and scale.
+  #[inline]
+  pub fn decimal64_lane(&self, col: usize) -> Option<(&[i64], i16)> {
+    self.col_li.get(col)?.decimal64_lane()
+  }
+
+  /// Borrows the contiguous 128-bit decimal coefficients and scale.
+  #[inline]
+  pub fn decimal128_lane(&self, col: usize) -> Option<(&[i128], i16)> {
+    self.col_li.get(col)?.decimal128_lane()
+  }
 }

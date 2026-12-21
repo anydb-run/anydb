@@ -9,8 +9,8 @@
 //! delegated to the single catalog transaction kernel.
 
 mod crud;
-mod lease;
 mod directory;
+mod lease;
 mod node_lease;
 pub(crate) mod provision;
 pub(crate) mod reserve;
@@ -20,13 +20,12 @@ mod write;
 use std::time::Instant;
 
 use anydb_base::{
-  EngineKind, LeaseOwnerId, NodeId, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso,
-  cas_backoff_wait, next_key, tso_physical_ms,
+  DatabaseId, EngineKind, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, NodeId, OrgId, PrefixRange,
+  RoleId, TimeoutBudget, Tso, cas_backoff_wait, next_key, tso_physical_ms,
 };
 use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-pub use directory::{DB_RESOURCE_PAGE_MAX, DbRename};
-pub use directory::DbRetirePage;
+pub use directory::{DB_RESOURCE_PAGE_MAX, DbRename, DbRetirePage};
 use ihash::HashMap;
 pub use resource_group::ResourceGroupClient;
 pub use write::OrgDestroyPage;
@@ -37,8 +36,8 @@ use crate::{
   error::{Error, Result, check_budget},
   key::{
     ConnLeaseScope, acl_key, acl_prefix, decode_u64_be, engine_alloc_key, engine_alloc_prefix,
-    grant_org_prefix, grant_rev_org_prefix, grant_user_prefix, org_key, org_name_key,
-    org_role_key, org_role_name_key, org_role_prefix, parse_grant_rev_key, platform_binding_key,
+    grant_org_prefix, grant_rev_org_prefix, grant_user_prefix, org_key, org_name_key, org_role_key,
+    org_role_name_key, org_role_prefix, parse_grant_rev_key, platform_binding_key,
     platform_binding_prefix, user_key, user_name_org_prefix, user_org_prefix,
   },
   lookup::OrgLoader,
@@ -180,10 +179,28 @@ pub trait ConnLeaseStore {
   ) -> impl Future<Output = Result<u32>>;
 }
 
+/// Destination receiving committed org control-plane metadata deltas.
+pub trait OrgMetaRecorder: Clone {
+  /// Records one committed org-wide metadata delta.
+  fn record_org_meta(&self, org_id: OrgId, delta: MetaUsageDelta);
+}
+
+impl OrgMetaRecorder for () {
+  #[inline]
+  fn record_org_meta(&self, _org_id: OrgId, _delta: MetaUsageDelta) {}
+}
+
+impl OrgMetaRecorder for MetaUsageCtx {
+  fn record_org_meta(&self, org_id: OrgId, delta: MetaUsageDelta) {
+    self.record(org_id, DatabaseId::new(0), delta);
+  }
+}
+
 /// TiKV-backed org loader and quota store.
 #[derive(Clone)]
-pub struct TiKvOrgStore<B: KvClient + Clone + 'static> {
+pub struct TiKvOrgStore<B: KvClient + Clone + 'static, R: OrgMetaRecorder = ()> {
   backend: B,
+  meta_usage: R,
 }
 
 /// Whether one control-plane error is an optimistic CAS conflict.
@@ -208,11 +225,40 @@ pub(super) async fn retry_cas(attempt: &mut u32, err: Error, budget: TimeoutBudg
 /// One decoded peer slice row: its durable key, node and slice payload.
 type PeerSlice = (Vec<u8>, NodeId, ConnLeaseSlice);
 
-impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
-  /// Binds the store to one cloneable transaction client.
+impl<B: KvClient + Clone + 'static> TiKvOrgStore<B, ()> {
+  /// Creates a store without metadata usage recording.
+  ///
+  /// Prefer [`Self::with_meta_usage`] for production writers. The explicit
+  /// `without_metering` name documents callers that intentionally skip billing.
   #[inline]
   pub fn new(backend: B) -> Self {
-    Self { backend }
+    Self::without_metering(backend)
+  }
+
+  /// Binds the store to one transaction client with no metadata recorder.
+  #[inline]
+  pub fn without_metering(backend: B) -> Self {
+    Self {
+      backend,
+      meta_usage: (),
+    }
+  }
+}
+
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
+  /// Binds the store to an explicit metadata usage recorder.
+  #[inline]
+  pub fn with_meta_usage(backend: B, meta_usage: R) -> Self {
+    Self {
+      backend,
+      meta_usage,
+    }
+  }
+
+  /// Borrows the metadata usage recorder receiving committed org deltas.
+  #[inline]
+  pub fn meta_usage(&self) -> &R {
+    &self.meta_usage
   }
 
   /// Reads one key at `ts`, returning its value when it exists.
@@ -534,7 +580,11 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     let alloc_key = engine_alloc_key(org_id, engine);
     let role_name_key = org_role_name_key(org_id, engine, role_name);
     let mut head_li = self
-      .get_many(&[main_key.clone(), alloc_key.clone(), role_name_key.clone()], read_ts, budget)
+      .get_many(
+        &[main_key.clone(), alloc_key.clone(), role_name_key.clone()],
+        read_ts,
+        budget,
+      )
       .await?
       .into_iter();
     let Some(main_raw) = head_li.next().flatten() else {
@@ -656,7 +706,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
   }
 }
 
-impl<B: KvClient + Clone + 'static> OrgLoader for TiKvOrgStore<B> {
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> OrgLoader for TiKvOrgStore<B, R> {
   async fn load_by_name(&self, name: &str, budget: TimeoutBudget) -> Result<Option<OrgSnapshot>> {
     let read_ts = self.backend.tso().await?;
     let Some(raw) = self.get_one(&org_name_key(name), read_ts, budget).await? else {
@@ -674,7 +724,7 @@ impl<B: KvClient + Clone + 'static> OrgLoader for TiKvOrgStore<B> {
   }
 }
 
-impl<B: KvClient + Clone + 'static> IdentityLoader for TiKvOrgStore<B> {
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> IdentityLoader for TiKvOrgStore<B, R> {
   fn load_identity<'a>(
     &'a self,
     org_name: &'a str,

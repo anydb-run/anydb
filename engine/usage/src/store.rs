@@ -6,8 +6,7 @@ use anydb_base::{KeyRange, TimeoutBudget};
 use hio_sync::AbortToken;
 
 use crate::{
-  bucket::UsageRow,
-  bucket::UsageTarget,
+  bucket::{UsageRow, UsageTarget},
   error::Result,
   sink::default_boot_epoch,
 };

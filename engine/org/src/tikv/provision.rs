@@ -14,7 +14,7 @@ use anydb_tuple::ID_LEN;
 use hipstr::LocalHipStr;
 use ihash::hash64;
 
-use super::{TiKvOrgStore, retry_cas};
+use super::{OrgMetaRecorder, TiKvOrgStore, retry_cas};
 use crate::{
   DbRequest, DbReservation, DbResource, EngineAllocation, Error, OrgMeta, OrgRole, Result,
   UserRecord,
@@ -255,7 +255,7 @@ struct Handoff<'a> {
   budget: TimeoutBudget,
 }
 
-impl<B: KvClient + 'static> TiKvOrgStore<B> {
+impl<B: KvClient + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Read the published result of a ticket in one snapshot. A historical
   /// receipt never grants access or reactivates a revoked login.
   pub async fn lookup_db(

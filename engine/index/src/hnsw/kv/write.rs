@@ -67,9 +67,15 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// the queue survives node restarts and is visible to every node.
   pub async fn enqueue(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
     self.clear_observed();
+    let start_ts = self.backend.tso().await?;
     let key = self.delta_key(node);
+    let _ = self.get_row_at(&key, start_ts, budget).await?;
     self
-      .commit_fresh(vec![MutationEntry::put(&key, &MARKER_VALUE)], &key, budget)
+      .commit_at(
+        vec![MutationEntry::put(&key, &MARKER_VALUE)],
+        &key,
+        ReadCtx::read(start_ts, budget),
+      )
       .await?;
     self.pending.insert(node);
     Ok(())
@@ -103,7 +109,9 @@ impl<B: KvClient> KvHnswIndex<B> {
         let existing = self
           .load_existing_adjacency(start_ts, &[node], config, budget)
           .await?;
-        let tombstone_set = self.load_tombstone_set(start_ts, &[node], budget).await?;
+        let tombstone_set = self
+          .load_tombstone_set(start_ts, &[node], false, budget)
+          .await?;
         let mut mutation_li = Vec::with_capacity(6);
         let level0_li =
           self.stage_node_batch(&write_li, &existing, &tombstone_set, &mut mutation_li)?;
@@ -258,15 +266,13 @@ impl<B: KvClient> KvHnswIndex<B> {
       .load_existing_adjacency(start_ts, &node_id_li, config, budget)
       .await?;
     let tombstone_set = self
-      .load_tombstone_set(start_ts, &node_id_li, budget)
+      .load_tombstone_set(start_ts, &node_id_li, true, budget)
       .await?;
     let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1 + extra_li.len());
     let level0_li = self.stage_node_batch(node_li, &existing, &tombstone_set, &mut mutation_li)?;
     for write in node_li {
-      mutation_li.push(MutationEntry::put(
-        &self.delta_key(write.node),
-        &MARKER_VALUE,
-      ));
+      let key = self.delta_key(write.node);
+      mutation_li.push(MutationEntry::put(&key, &MARKER_VALUE));
     }
     self
       .stage_pending_mapping_li(&node_id_li, start_ts, budget, &mut mutation_li)
@@ -346,18 +352,20 @@ impl<B: KvClient> KvHnswIndex<B> {
     config: HnswConfig,
     budget: TimeoutBudget,
   ) -> Result<AdjRowMap> {
-    let mut key_li = Vec::new();
-    let mut key_level_li = Vec::new();
+    if node_li.is_empty() {
+      return Ok(AdjRowMap::new());
+    }
+    let mut key_li = Vec::with_capacity(node_li.len() * 2);
+    let mut key_kind_li = Vec::with_capacity(node_li.len() * 2);
     for &node in node_li {
+      key_li.push(self.vector_key(node));
+      key_kind_li.push((node, None));
       let level = level_of(node, config.m, config.max_level);
       for layer in 0..=level {
         let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
         key_li.push(self.adjacency_key(layer_u8, node));
-        key_level_li.push((node, layer_u8));
+        key_kind_li.push((node, Some(layer_u8)));
       }
-    }
-    if key_li.is_empty() {
-      return Ok(AdjRowMap::new());
     }
     let observe_key_li = key_li.clone();
     let value_li = self
@@ -372,9 +380,9 @@ impl<B: KvClient> KvHnswIndex<B> {
       })
       .await?;
     self.observe_get(&observe_key_li, &value_li);
-    let mut out = AdjRowMap::with_capacity(key_level_li.len());
-    for ((node, level), raw) in key_level_li.into_iter().zip(value_li) {
-      if let Some(raw) = raw {
+    let mut out = AdjRowMap::with_capacity(key_kind_li.len());
+    for ((node, level), raw) in key_kind_li.into_iter().zip(value_li) {
+      if let (Some(level), Some(raw)) = (level, raw) {
         out.insert((node, level), decode_node_row(&raw)?.neighbor_li);
       }
     }
@@ -394,10 +402,9 @@ impl<B: KvClient> KvHnswIndex<B> {
   ) -> Result<Vec<Vec<u64>>> {
     let mut level0_li = Vec::with_capacity(node_li.len());
     for write in node_li {
-      mutation_li.push(MutationEntry::put(
-        &self.vector_key(write.node),
-        &encode_vector(write.vector)?,
-      ));
+      let vector_key = self.vector_key(write.node);
+      let vector_value = encode_vector(write.vector)?;
+      mutation_li.push(MutationEntry::put(&vector_key, &vector_value));
       let mut neighbor_li = if write.neighbor_li.is_empty() {
         existing.get(&(write.node, 0)).cloned().unwrap_or_default()
       } else {
@@ -405,8 +412,9 @@ impl<B: KvClient> KvHnswIndex<B> {
       };
       neighbor_li.sort_unstable();
       neighbor_li.dedup();
+      let adjacency_key = self.adjacency_key(0, write.node);
       mutation_li.push(MutationEntry::put(
-        &self.adjacency_key(0, write.node),
+        &adjacency_key,
         &encode_adjacency(&neighbor_li),
       ));
       // Only a node that was previously tombstoned needs its tombstone
@@ -420,19 +428,35 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Loads which of `node_li` currently carry a tombstone row.
+  ///
+  /// The same batched read records the old width of every tombstone key and,
+  /// when `include_delta` is set, every pending-merge key so usage accounting
+  /// never guesses their previous size from instance-local state.
   async fn load_tombstone_set(
     &self,
     start_ts: u64,
     node_li: &[u64],
+    include_delta: bool,
     budget: TimeoutBudget,
   ) -> Result<HashSet<u64>> {
     if node_li.is_empty() {
       return Ok(HashSet::new());
     }
-    let key_li: Vec<Vec<u8>> = node_li
-      .iter()
-      .map(|&node| self.tombstone_key(node))
-      .collect();
+    let key_cap = if include_delta {
+      node_li.len().saturating_mul(2)
+    } else {
+      node_li.len()
+    };
+    let mut key_li = Vec::with_capacity(key_cap);
+    let mut key_kind_li = Vec::with_capacity(key_cap);
+    for &node in node_li {
+      key_li.push(self.tombstone_key(node));
+      key_kind_li.push((node, true));
+      if include_delta {
+        key_li.push(self.delta_key(node));
+        key_kind_li.push((node, false));
+      }
+    }
     let observe_key_li = key_li.clone();
     let value_li = self
       .backend
@@ -447,8 +471,8 @@ impl<B: KvClient> KvHnswIndex<B> {
       .await?;
     self.observe_get(&observe_key_li, &value_li);
     let mut out = HashSet::with_capacity(node_li.len());
-    for (&node, raw) in node_li.iter().zip(value_li) {
-      if raw.is_some() {
+    for ((node, is_tombstone), raw) in key_kind_li.into_iter().zip(value_li) {
+      if is_tombstone && raw.is_some() {
         out.insert(node);
       }
     }
@@ -526,6 +550,9 @@ impl<B: KvClient> KvHnswIndex<B> {
     self.clear_observed();
     let tombstone_key = self.tombstone_key(node);
     let delta_key = self.delta_key(node);
+    let _ = self
+      .load_tombstone_set(start_ts, &[node], true, budget)
+      .await?;
     let mut mutation_li = Vec::with_capacity(2 + extra_li.len());
     mutation_li.push(MutationEntry::put(&tombstone_key, &start_ts.to_be_bytes()));
     mutation_li.push(MutationEntry::put(&delta_key, &MARKER_VALUE));

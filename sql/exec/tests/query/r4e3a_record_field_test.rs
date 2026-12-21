@@ -1,6 +1,7 @@
 //! `RECORD_FIELD_FUNC` routing through the dialect record-field decoder.
 
 use core::cell::Cell;
+use std::vec::IntoIter;
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType};
 use anydb_exec::{
@@ -66,6 +67,8 @@ impl SysViewProviderSpi for RecordHost {
 }
 
 impl SysViewHostSpi for RecordHost {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     Ok(OwnedDatum::Null)
   }
@@ -119,8 +122,8 @@ impl SysViewHostSpi for RecordHost {
     None
   }
 
-  fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    Ok(Vec::new())
+  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
+    Ok(Vec::new().into_iter())
   }
 
   fn exec_spi(

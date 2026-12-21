@@ -419,6 +419,7 @@ fn r8k1_reverse_split_recovery_replays_unread_segment() -> TestResult {
       term: 1,
       store_id: 1,
       bucket: None,
+      context_cache: Default::default(),
     };
     client.cache().borrow_mut().insert(old);
 

@@ -121,6 +121,13 @@ impl DbSummary {
   pub const fn has_usage(self) -> bool {
     self.data_byte != 0 || self.meta_byte != 0 || self.table_cnt != 0 || self.obj_cnt != 0
   }
+
+  /// Whether this summary is a retired database tombstone.
+  #[inline]
+  #[must_use]
+  pub const fn is_retired(self) -> bool {
+    self.retired_at_hour.is_some()
+  }
 }
 
 /// Real-time space stock of one user (`month = 0`).

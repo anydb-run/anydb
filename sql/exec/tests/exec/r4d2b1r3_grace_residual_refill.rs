@@ -8,7 +8,7 @@
 //! join.
 
 use core::cell::{Cell, RefCell};
-use std::{collections::VecDeque, env, error, fs, process, rc::Rc};
+use std::{collections::VecDeque, env, error, fs, process, rc::Rc, vec::IntoIter};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -112,6 +112,8 @@ impl SysViewProviderSpi for MockSeqHost {
 }
 
 impl SysViewHostSpi for MockSeqHost {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     if name == "row_seq" {
       let value = self.seq_next.get();
@@ -166,8 +168,8 @@ impl SysViewHostSpi for MockSeqHost {
     None
   }
 
-  fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    Ok(Vec::new())
+  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
+    Ok(Vec::new().into_iter())
   }
 
   fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {

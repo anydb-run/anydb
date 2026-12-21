@@ -1,5 +1,8 @@
 use core::cell::Cell;
 use std::thread_local;
+use std::vec::IntoIter;
+
+use crate::scan::RowChunkSource;
 
 use anydb_sql_dialect::NoSysView;
 use hio::sync::AbortToken;
@@ -55,11 +58,39 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
 
-  /// Materializes one virtual relation.
+  /// Cursor of one open virtual-relation scan.
+  type ScanCursor: RowChunkSource + 'static;
+
+  /// Opens a streaming scan of one virtual relation.
   ///
   /// `key_opt` carries an optional point-lookup key, such as the
   /// `pg_attribute.attrelid` OID pushed down from a filter.
-  fn materialize_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<Vec<DataRow>>;
+  fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<Self::ScanCursor>;
+
+  /// Pulls the next bounded chunk from one open scan cursor.
+  ///
+  /// Providers override this when their cursor can honor an exact row limit;
+  /// the default drains one bounded chunk from the chunk source.
+  fn next_scan_chunk(
+    &self,
+    scan: &mut Self::ScanCursor,
+    limit: usize,
+  ) -> Result<Option<Vec<DataRow>>> {
+    let cap = limit.max(1);
+    let mut row_li = Vec::with_capacity(cap);
+    while row_li.len() < cap {
+      match scan.next_chunk()? {
+        Some(chunk) if chunk.is_empty() => {}
+        Some(chunk) => row_li.extend(chunk),
+        None => break,
+      }
+    }
+    if row_li.is_empty() {
+      Ok(None)
+    } else {
+      Ok(Some(row_li))
+    }
+  }
 
   /// Executes one plugin `SPI_execute` call.
   fn exec_spi(&self, sql: &str, read_only: bool, max_row: u64) -> PluginResult<PluginSqlResult>;
@@ -93,7 +124,15 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
 ///
 /// Every lookup reports the missing context, so an unsupported relation yields
 /// a regular undefined-relation diagnostic instead of a silent empty scan.
+impl RowChunkSource for IntoIter<DataRow> {
+  fn next_chunk(&mut self) -> Result<Option<Vec<DataRow>>> {
+    Ok(self.next().map(|row| vec![row]))
+  }
+}
+
 impl SysViewHostSpi for NoSysView {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
     Err(Error::Invalid(
       "session context is missing for system function",
@@ -108,7 +147,7 @@ impl SysViewHostSpi for NoSysView {
     None
   }
 
-  fn materialize_scan(&self, view_id: u32, _key_opt: Option<u32>) -> Result<Vec<DataRow>> {
+  fn open_scan(&self, view_id: u32, _key_opt: Option<u32>) -> Result<Self::ScanCursor> {
     Err(Error::UnknownRelation(view_id.to_string().into_boxed_str()))
   }
 
@@ -244,15 +283,41 @@ impl<'a, P: SysViewHostSpi> EvalEnv<'a, P> {
 /// Rows up to this width evaluate without touching the heap.
 const LANE_INLINE_CNT: usize = 32;
 
+/// Shared storage of open virtual-scan cursors.
+type ScanCursorStore<P> = Rc<RefCell<Vec<Option<<P as SysViewHostSpi>::ScanCursor>>>>;
+
+/// Lease for one open virtual-scan cursor.
+///
+/// Dropping the lease releases the scan slot and decrements the live cursor
+/// count, so early `LIMIT` termination closes the provider scan promptly.
+pub struct SysScanLease {
+  id: usize,
+  live: Rc<Cell<usize>>,
+  closed: Rc<RefCell<Vec<usize>>>,
+}
+
+impl Drop for SysScanLease {
+  fn drop(&mut self) {
+    self.live.set(self.live.get().saturating_sub(1));
+    self.closed.borrow_mut().push(self.id);
+  }
+}
+
 /// System-view provider plus plugin services used by one statement.
 #[derive(Clone)]
-pub struct SysEvalHost<P: SysViewProviderSpi = NoSysView> {
+pub struct SysEvalHost<P: SysViewHostSpi = NoSysView> {
   /// Dialect provider carrying the session and catalog snapshot.
   pub provider: P,
   /// Optional per-core extension function/GUC registry.
   pub plugin_reg: Option<Rc<RefCell<dyn PluginRegistryView>>>,
   /// Open virtual-scan cursors shared by every operator of the statement.
   pub scan_reg: SysScanRegistry,
+  /// Streaming cursors owned by open virtual scans of this host.
+  scan_cursor_li: ScanCursorStore<P>,
+  /// Handle slots released by dropped scan leases.
+  scan_closed_li: Rc<RefCell<Vec<usize>>>,
+  /// Number of leases that have not been dropped yet.
+  scan_live_cnt: Rc<Cell<usize>>,
   /// Cancellation token of the statement owning this host.
   pub abort: Option<AbortToken>,
   /// Statement deadline observed by extension callbacks.
@@ -261,13 +326,16 @@ pub struct SysEvalHost<P: SysViewProviderSpi = NoSysView> {
   pub effect: Option<Rc<RefCell<EvalEffect>>>,
 }
 
-impl<P: SysViewProviderSpi> SysEvalHost<P> {
+impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Builds a baseline host without extensions or SPI callbacks.
   pub fn new(provider: P) -> Self {
     Self {
       provider,
       plugin_reg: None,
       scan_reg: SysScanRegistry::default(),
+      scan_cursor_li: Rc::new(RefCell::new(Vec::new())),
+      scan_closed_li: Rc::new(RefCell::new(Vec::new())),
+      scan_live_cnt: Rc::new(Cell::new(0)),
       abort: None,
       budget: Cell::new(TimeoutBudget::empty()),
       effect: None,
@@ -373,14 +441,55 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
     self.provider.setting(name)
   }
 
-  /// Materializes one virtual system relation with an optional point lookup.
-  pub fn materialize_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<Vec<DataRow>> {
-    self.provider.materialize_scan(view_id, key_opt)
+  /// Opens one streaming virtual system scan with an optional point lookup.
+  pub fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> Result<SysScanLease> {
+    let cursor = self.provider.open_scan(view_id, key_opt)?;
+    let mut cursor_li = self.scan_cursor_li.borrow_mut();
+    for id in self.scan_closed_li.borrow_mut().drain(..) {
+      if let Some(slot) = cursor_li.get_mut(id) {
+        *slot = None;
+      }
+    }
+    let id = cursor_li.iter().position(Option::is_none).unwrap_or(cursor_li.len());
+    if id == cursor_li.len() {
+      cursor_li.push(Some(cursor));
+    } else {
+      cursor_li[id] = Some(cursor);
+    }
+    self.scan_live_cnt.set(self.scan_live_cnt.get() + 1);
+    Ok(SysScanLease {
+      id,
+      live: Rc::clone(&self.scan_live_cnt),
+      closed: Rc::clone(&self.scan_closed_li),
+    })
+  }
+
+  /// Pulls the next bounded chunk from one open virtual system scan.
+  pub fn next_scan_chunk(
+    &self,
+    lease: &mut SysScanLease,
+    limit: usize,
+  ) -> Result<Option<Vec<DataRow>>> {
+    let mut cursor_li = self.scan_cursor_li.borrow_mut();
+    let Some(Some(cursor)) = cursor_li.get_mut(lease.id) else {
+      return Ok(None);
+    };
+    match self.provider.next_scan_chunk(cursor, limit) {
+      Ok(Some(row_li)) => Ok(Some(row_li)),
+      Ok(None) => {
+        cursor_li[lease.id] = None;
+        Ok(None)
+      }
+      Err(err) => {
+        cursor_li[lease.id] = None;
+        Err(err)
+      }
+    }
   }
 
   /// Number of virtual scans that are open but not exhausted.
   pub fn open_scan_cnt(&self) -> usize {
-    self.scan_reg.open_scan_cnt()
+    self.scan_live_cnt.get()
   }
 
   /// Waits until any contended advisory lock changes state.

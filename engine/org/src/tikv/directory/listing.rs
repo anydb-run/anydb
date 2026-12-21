@@ -9,7 +9,7 @@ use anydb_base::{
 use anydb_kv::{GetReq, ReadMode, ScanReq};
 
 use super::{
-  super::{REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator},
+  super::{OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator},
   DB_RESOURCE_PAGE_MAX,
 };
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
   model::{DbResourceEntry, DbResourcePage, DbResourceState, DbResourceVisibility, UserRecord},
 };
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Reads one batch of keys at the same snapshot timestamp.
   pub(in crate::tikv) async fn get_many(
     &self,
@@ -145,7 +145,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     let mut install_key_li = Vec::with_capacity(entry_li.len());
     for (idx, entry) in entry_li.iter().enumerate() {
       install_idx_li.push(idx);
-      install_key_li.push(db_install_key(entry.resource.org_id, entry.resource.generation));
+      install_key_li.push(db_install_key(
+        entry.resource.org_id,
+        entry.resource.generation,
+      ));
     }
     let install_raw_li = self.get_many(&install_key_li, ts, budget).await?;
     let mut user_li = Vec::with_capacity(entry_li.len());
@@ -345,7 +348,11 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         state_li[idx] = DbResourceState::Unavailable;
         continue;
       }
-      role_key_li.push(org_role_key(resource.org_id, resource.engine, locator.role_id));
+      role_key_li.push(org_role_key(
+        resource.org_id,
+        resource.engine,
+        locator.role_id,
+      ));
       live_li.push((idx, locator));
     }
     let role_raw_li = self.get_many(&role_key_li, ts, budget).await?;

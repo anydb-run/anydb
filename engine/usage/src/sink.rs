@@ -4,21 +4,17 @@ use core::{cell::Cell, mem::take, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
-  EngineKind, Error as BaseError, MetaUsageDelta, RawUsageDelta, Result as BaseResult,
-  TimeoutBudget, now_ms, random_fill,
+  EngineKind, Error as BaseError, Result as BaseResult, TimeoutBudget, now_ms, random_fill,
 };
 use anydb_engine_spi::UsageSinkSpi;
-use anydb_kv::KvClient;
-use anydb_tuple::KeyBuf;
 use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, oneshot};
 use hio_sync::AbortToken;
 
 use crate::{
-  HOUR_MS, SETTLE_GRACE_MS, TiKvUsageStore,
-  bucket::{UsageRow, UsageTarget, encode_meta_delta, encode_raw_delta},
+  HOUR_MS, SETTLE_GRACE_MS,
+  bucket::UsageTarget,
   cancel::{ensure_live, race},
   error::{Error, Result},
-  key::{MetaUsageKey, RawUsageKey, meta_ledger_key, raw_hourly_key},
   meta::{LocalMetaUsageBatch, LocalMetaUsageKey, UnifiedMetaUsageBatch},
   store::UsageStore,
 };
@@ -32,6 +28,9 @@ pub use batch::{
 pub use local::{
   LOCAL_USAGE_FLUSH_THRESHOLD, LOCAL_USAGE_HARD_CAP, LocalUsageBatch, LocalUsageKey, LocalUsageMap,
 };
+
+mod job;
+use job::build_rows;
 
 /// Default flush period assumed before the runtime supplies its real interval.
 pub const DEFAULT_USAGE_FLUSH_INTERVAL_MS: u64 = 120_000;
@@ -69,7 +68,6 @@ impl UsageSender {
 /// Sendable consumer endpoint of one worker-to-Infra usage ring.
 pub struct UsageReceiver {
   rx: AsyncRx<UsageRing>,
-  pending_meta: Option<LocalMetaUsageBatch>,
 }
 
 impl UsageReceiver {
@@ -91,63 +89,13 @@ impl UsageReceiver {
   ) -> UsageCollector {
     UsageCollector::new(self.rx, Some(boot_epoch), node_id).with_engine(engine)
   }
-
-  /// Awaits one worker-aggregated batch, honoring deadline and abort token.
-  ///
-  /// # Errors
-  ///
-  /// Returns timeout, cancellation or channel-closed failures.
-  pub async fn recv(
-    &mut self,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<Option<LocalUsageBatch>> {
-    match race(budget, abort, self.rx.recv()).await? {
-      Ok(UsageMsg::Batch(batch)) => Ok(Some(batch)),
-      Ok(UsageMsg::MetaBatch(batch)) => {
-        self.pending_meta = Some(batch);
-        Ok(None)
-      }
-      Ok(UsageMsg::Flush(ack_tx)) => {
-        let _ = ack_tx.send(Err(Error::NotDurable));
-        Ok(None)
-      }
-      Err(_) => Err(Error::ChannelClosed),
-    }
-  }
-
-  /// Awaits one worker-aggregated metadata batch.
-  ///
-  /// # Errors
-  ///
-  /// Returns timeout, cancellation or channel-closed failures.
-  pub async fn recv_meta(
-    &mut self,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<Option<LocalMetaUsageBatch>> {
-    if let Some(batch) = self.pending_meta.take() {
-      return Ok(Some(batch));
-    }
-    match race(budget, abort, self.rx.recv()).await? {
-      Ok(UsageMsg::MetaBatch(batch)) => Ok(Some(batch)),
-      Ok(UsageMsg::Batch(_) | UsageMsg::Flush(_)) => Ok(None),
-      Err(_) => Err(Error::ChannelClosed),
-    }
-  }
 }
 
 /// Creates a bounded worker-to-Infra channel split across two sendable halves.
 #[must_use]
 pub fn channel_pair(cap: usize) -> (UsageSender, UsageReceiver) {
   let (tx, rx) = mpsc::bounded_async::<UsageMsg>(cap.max(1));
-  (
-    UsageSender { tx },
-    UsageReceiver {
-      rx,
-      pending_meta: None,
-    },
-  )
+  (UsageSender { tx }, UsageReceiver { rx })
 }
 
 /// Worker-core sink that hands aggregated batches to the Infra core.
@@ -463,73 +411,6 @@ impl UsageCollector {
     self.closed
   }
 
-  /// Detaches current dirty buckets into an asynchronous [`FlushJob`].
-  pub fn prepare_flush(&mut self, _now: Instant) -> Option<FlushJob> {
-    let dirty_li = self.batch.take_dirty_li();
-    let meta_dirty_li = self.meta_batch.take_dirty_li();
-    let ack_li = take(&mut self.pending_ack_li);
-    if dirty_li.is_empty() && meta_dirty_li.is_empty() && ack_li.is_empty() {
-      return None;
-    }
-    self.window_start = None;
-    Some(FlushJob {
-      node_id: self.node_id,
-      engine: self.engine,
-      boot_epoch: self.boot_epoch,
-      dirty_li,
-      meta_dirty_li,
-      ack_li,
-    })
-  }
-
-  /// Restores an unstarted [`FlushJob`] when the background channel rejects it.
-  pub fn restore_flush_job(&mut self, job: FlushJob) {
-    let key_li: Vec<UsageBucketKey> = job.dirty_li.iter().map(|(key, _)| *key).collect();
-    self.batch.restore_dirty_li(&key_li);
-    let meta_key_li: Vec<LocalMetaUsageKey> =
-      job.meta_dirty_li.iter().map(|(key, _)| *key).collect();
-    self.meta_batch.restore_dirty_li(&meta_key_li);
-    self.pending_ack_li.extend(job.ack_li);
-    self.defer_retry();
-  }
-
-  /// Applies the outcome of a detached [`FlushJob`] back onto this collector.
-  ///
-  /// # Errors
-  ///
-  /// Returns the first store, timeout or cancellation error after restoring
-  /// every failed bucket for idempotent retry.
-  pub fn apply_flush_done(&mut self, done: FlushDone) -> Result<usize> {
-    if let Some(epoch) = done.boot_epoch {
-      self.boot_epoch = Some(epoch);
-    }
-    if let Some(err) = done.first_err {
-      let key_li: Vec<UsageBucketKey> = done.dirty_li.iter().map(|(key, _)| *key).collect();
-      self.batch.restore_dirty_li(&key_li);
-      let meta_key_li: Vec<LocalMetaUsageKey> =
-        done.meta_dirty_li.iter().map(|(key, _)| *key).collect();
-      self.meta_batch.restore_dirty_li(&meta_key_li);
-      self.pending_ack_li.extend(done.ack_li);
-      self.defer_retry();
-      return Err(err);
-    }
-    self.evict_expired_buckets();
-    if (self.batch.needs_rotate() || self.meta_batch.needs_rotate())
-      && self.batch.is_clean()
-      && self.meta_batch.is_clean()
-    {
-      let next_epoch = default_boot_epoch()?;
-      if self.batch.clear_if_clean() && self.meta_batch.clear_if_clean() {
-        self.boot_epoch = Some(next_epoch);
-      }
-    }
-    self.retry = false;
-    for ack_tx in done.ack_li {
-      let _ = ack_tx.send(Ok(()));
-    }
-    Ok(done.written_cnt)
-  }
-
   /// Drains ready batches and blind-overwrites every dirty bucket.
   ///
   /// # Errors
@@ -615,148 +496,6 @@ impl UsageCollector {
       }
     }
   }
-}
-
-/// Self-contained flush job detached from [`UsageCollector`].
-pub struct FlushJob {
-  node_id: u64,
-  engine: EngineKind,
-  boot_epoch: Option<u64>,
-  dirty_li: Vec<(UsageBucketKey, RawUsageDelta)>,
-  meta_dirty_li: Vec<(LocalMetaUsageKey, MetaUsageDelta)>,
-  ack_li: Vec<OneshotTx<Result<()>>>,
-}
-
-/// Outcome returned by [`FlushJob::execute`] back to the collector.
-pub struct FlushDone {
-  boot_epoch: Option<u64>,
-  written_cnt: usize,
-  first_err: Option<Error>,
-  dirty_li: Vec<(UsageBucketKey, RawUsageDelta)>,
-  meta_dirty_li: Vec<(LocalMetaUsageKey, MetaUsageDelta)>,
-  ack_li: Vec<OneshotTx<Result<()>>>,
-}
-
-impl FlushJob {
-  /// Executes the detached flush against `store`.
-  pub async fn execute<B: KvClient + Clone + 'static>(
-    self,
-    store: &TiKvUsageStore<B>,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> FlushDone {
-    let Self {
-      node_id,
-      engine,
-      mut boot_epoch,
-      dirty_li,
-      meta_dirty_li,
-      ack_li,
-    } = self;
-    if let Err(err) = ensure_live(budget, abort) {
-      return FlushDone {
-        boot_epoch,
-        written_cnt: 0,
-        first_err: Some(err),
-        dirty_li,
-        meta_dirty_li,
-        ack_li,
-      };
-    }
-    let epoch = match boot_epoch {
-      Some(epoch) => epoch,
-      None => match race(budget, abort, store.writer_epoch()).await {
-        Ok(Ok(epoch)) => {
-          boot_epoch = Some(epoch);
-          epoch
-        }
-        Ok(Err(err)) => {
-          return FlushDone {
-            boot_epoch,
-            written_cnt: 0,
-            first_err: Some(err),
-            dirty_li,
-            meta_dirty_li,
-            ack_li,
-          };
-        }
-        Err(err) => {
-          return FlushDone {
-            boot_epoch,
-            written_cnt: 0,
-            first_err: Some(err),
-            dirty_li,
-            meta_dirty_li,
-            ack_li,
-          };
-        }
-      },
-    };
-    let target = UsageTarget::Engine(engine);
-    let row_li = build_rows(target, node_id, epoch, &dirty_li, &meta_dirty_li);
-    let written_cnt = row_li.len();
-    match store.write_target(target, &row_li, budget, abort).await {
-      Ok(()) => FlushDone {
-        boot_epoch,
-        written_cnt,
-        first_err: None,
-        dirty_li: Vec::new(),
-        meta_dirty_li: Vec::new(),
-        ack_li,
-      },
-      Err(err) => FlushDone {
-        boot_epoch,
-        written_cnt: 0,
-        first_err: Some(err),
-        dirty_li,
-        meta_dirty_li,
-        ack_li,
-      },
-    }
-  }
-}
-
-fn build_rows(
-  target: UsageTarget,
-  node_id: u64,
-  boot_epoch: u64,
-  dirty_li: &[(UsageBucketKey, RawUsageDelta)],
-  meta_dirty_li: &[(LocalMetaUsageKey, MetaUsageDelta)],
-) -> Vec<UsageRow> {
-  let mut row_li = Vec::with_capacity(dirty_li.len().saturating_add(meta_dirty_li.len()));
-  for &((org, db, user, hour), delta) in dirty_li {
-    let key = raw_hourly_key(&RawUsageKey {
-      hour,
-      org_id: org.get(),
-      db_id: db.get(),
-      user_id: user.get(),
-      node_id,
-      boot_epoch,
-    });
-    let encoded = encode_raw_delta(delta);
-    row_li.push(UsageRow {
-      target,
-      key,
-      value: KeyBuf::from_vec(encoded.to_vec()),
-    });
-  }
-  for &((org, db, hour), delta) in meta_dirty_li {
-    let key = meta_ledger_key(&MetaUsageKey {
-      hour,
-      org_id: org.get(),
-      db_id: db.get(),
-      node_id,
-      boot_epoch,
-    });
-    let encoded = encode_meta_delta(delta);
-    row_li.push(UsageRow {
-      target,
-      key,
-      value: KeyBuf::from_vec(encoded.to_vec()),
-    });
-  }
-  row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-  row_li
 }
 
 /// Creates a channel for a single writer at node zero.

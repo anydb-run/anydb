@@ -591,7 +591,8 @@ fn columnar_copr_decimal_bulk_copy_handles_nulls_slice_and_scale() -> TestResult
 
   // Scaled projection across all rows restores scale 2 and preserves NULL.
   let scaled = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[SqlType::Numeric], &[], &[Some(2)])?;
-  assert!(scaled.decimal_lane(0).is_some());
+  assert!(scaled.decimal64_lane(0).is_some());
+  assert!(scaled.decimal_lane(0).is_none());
   assert_eq!(scaled.owned(0, 0), Some(OwnedDatum::Numeric("12.50".parse()?)));
   assert_eq!(scaled.owned(1, 0), Some(OwnedDatum::Null));
   assert_eq!(
@@ -612,7 +613,7 @@ fn columnar_copr_decimal_bulk_copy_handles_nulls_slice_and_scale() -> TestResult
   )?;
   let unscaled_dense =
     copr_chunk_slice(&dense_batch, 0, 2, &[SqlType::Money], &[], &[None])?;
-  assert!(unscaled_dense.decimal_lane(0).is_some());
+  assert!(unscaled_dense.decimal64_lane(0).is_some());
   assert_eq!(
     unscaled_dense.owned(0, 0),
     Some(OwnedDatum::Numeric("1.50".parse()?))

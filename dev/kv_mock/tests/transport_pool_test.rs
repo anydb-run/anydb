@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Per-store connection pooling, store eviction and warm point-get allocation
 //! behaviour of the shared `TiKvTransport`.
 

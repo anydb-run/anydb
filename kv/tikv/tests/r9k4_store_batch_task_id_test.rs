@@ -125,6 +125,7 @@ fn seed_two_regions(transport: &TiKvTransport, codec: &KeyspaceCodec) -> Vec<Cop
       term: 1,
       store_id: 1,
       bucket: None,
+      context_cache: Default::default(),
     });
     task_li.push(CoprTask {
       region_id: id,

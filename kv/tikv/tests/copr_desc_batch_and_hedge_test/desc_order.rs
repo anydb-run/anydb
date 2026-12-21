@@ -127,6 +127,7 @@ fn desc_store_batch_with_buckets_orders_sub_ranges_descending() -> TestResult {
         term: 1,
         store_id: 1,
         bucket: None,
+        context_cache: Default::default(),
       });
       let p2 = peer(2, 1);
       cache.insert(RegionMeta {
@@ -145,6 +146,7 @@ fn desc_store_batch_with_buckets_orders_sub_ranges_descending() -> TestResult {
           version: 1,
           key_li: vec![r2_start.clone(), b_i.clone(), b_k.clone(), r2_end.clone()],
         }),
+        context_cache: Default::default(),
       });
     }
     let task_li = vec![

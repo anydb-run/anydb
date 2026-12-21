@@ -8,7 +8,7 @@ use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::ID_LEN;
 use hipstr::LocalHipStr;
 
-use super::{TiKvOrgStore, retry_cas};
+use super::{OrgMetaRecorder, TiKvOrgStore, retry_cas};
 use crate::{
   DbInstall, DbResource,
   error::{Error, Result, check_budget},
@@ -115,7 +115,7 @@ impl DbReservation {
   }
 }
 
-impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Claim a name and a request atomically. Re-read both indexes on a CAS race.
   pub(super) async fn reserve_db(
     &self,
@@ -238,7 +238,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       MutationEntry::put(&key, &raw).with_assertion(Assertion::NotExist),
       MutationEntry::put(&index, &ts.to_be_bytes()).with_assertion(Assertion::NotExist),
     ];
-    self.mutate(ts, mutation_li, &key, budget).await?;
+    self.mutate_meta(ts, mutation_li, &key, budget).await?;
     Ok(Some((reservation, meta, ts)))
   }
 }

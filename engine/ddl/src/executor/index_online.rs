@@ -8,7 +8,7 @@ use super::{
   CreateIndexReport, DdlCall, DdlExecutor, GinBackfillHost, HnswBuildCall, HnswBuildTarget,
   IndexBuildReq, NoGinHost, SafePointReq,
   index::cleanup_budget,
-  index_build::{IndexBuild, validate_build},
+  index_build::{HnswUsageLog, IndexBuild, validate_build},
 };
 use crate::{
   error::{Error, Result},
@@ -21,6 +21,7 @@ struct CreateIndexCall<'a> {
   index: IndexMeta,
   handle_col: ColId,
   batch: u32,
+  usage_log: Option<&'a HnswUsageLog>,
 }
 
 impl<B: KvClient> DdlExecutor<B> {
@@ -102,6 +103,7 @@ impl<B: KvClient> DdlExecutor<B> {
           index,
           handle_col,
           batch,
+          usage_log: None,
         },
         call,
         &mut NoGinHost,
@@ -132,6 +134,7 @@ impl<B: KvClient> DdlExecutor<B> {
           index,
           handle_col,
           batch,
+          usage_log: None,
         },
         call,
         gin,
@@ -165,6 +168,37 @@ impl<B: KvClient> DdlExecutor<B> {
           index,
           handle_col,
           batch,
+          usage_log: None,
+        },
+        req.call,
+        &mut NoGinHost,
+        Some(req.target),
+        pd,
+      )
+      .await
+  }
+
+  /// Builds one HNSW index while collecting signed graph byte deltas for both
+  /// successful and failed builds.
+  pub async fn create_index_hnsw_observed<P: GcPd>(
+    &self,
+    meta: &TableMeta,
+    index: IndexMeta,
+    req: SafePointReq<'_, HnswBuildCall<'_>, P>,
+    usage_log: &HnswUsageLog,
+  ) -> Result<CreateIndexReport>
+  where
+    B: Clone,
+  {
+    let SafePointReq { pd, req } = req;
+    self
+      .create_index_inner(
+        CreateIndexCall {
+          meta,
+          index,
+          handle_col: super::handle_col(meta),
+          batch: 1_024,
+          usage_log: Some(usage_log),
         },
         req.call,
         &mut NoGinHost,
@@ -192,6 +226,7 @@ impl<B: KvClient> DdlExecutor<B> {
       index,
       handle_col,
       batch,
+      usage_log,
     } = spec;
     let DdlCall { budget, .. } = call;
     super::validate_table(meta)?;
@@ -243,6 +278,7 @@ impl<B: KvClient> DdlExecutor<B> {
             batch,
             hnsw_target,
             pd: Some(pd),
+            usage_log,
           },
           &mut job,
           &lease,

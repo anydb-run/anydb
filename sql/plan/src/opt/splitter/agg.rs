@@ -550,6 +550,30 @@ pub fn expr_eq(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
           type_mod: mb,
         },
       ) if ta == tb && ma == mb => stack.push((*aa, *ab)),
+      (
+        ExprNode::Case {
+          when_li: wa,
+          default: da,
+        },
+        ExprNode::Case {
+          when_li: wb,
+          default: db,
+        },
+      ) => {
+        let (Some(sa), Some(sb)) = (
+          plan.expr.arg_slice(wa.clone()),
+          plan.expr.arg_slice(wb.clone()),
+        ) else {
+          return false;
+        };
+        if sa.len() != sb.len() {
+          return false;
+        }
+        for (&ca, &cb) in sa.iter().zip(sb.iter()) {
+          stack.push((ca, cb));
+        }
+        stack.push((*da, *db));
+      }
       (ExprNode::FuncCall { id: fa, arg_li: ra }, ExprNode::FuncCall { id: fb, arg_li: rb })
         if fa == fb =>
       {

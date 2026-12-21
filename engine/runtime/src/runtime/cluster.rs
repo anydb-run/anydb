@@ -90,7 +90,7 @@ impl CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed> {
     let policy = cfg.resource_group_policy()?;
     let internal_keyspace = keyspace.with_resource_groups(policy.internal(), policy.internal());
     let transport = keyspace.transport().cloned();
-    let catalog = Rc::new(Catalog::new(internal_keyspace.sys().clone())?);
+    let catalog = Rc::new(Catalog::without_metering(internal_keyspace.sys().clone())?);
     let node_id = match cfg.node_id {
       Some(node_id) => node_id,
       None => unique_node_id()?,
@@ -123,7 +123,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   ///
   /// Returns a catalog construction failure.
   pub fn from_part(node_id: u32, keyspace: CoreKeyspaceSet<B>, gc: G) -> Result<Self> {
-    let catalog = Rc::new(Catalog::new(keyspace.sys().clone())?);
+    let catalog = Rc::new(Catalog::without_metering(keyspace.sys().clone())?);
     let transport = keyspace.transport().cloned();
     let internal_keyspace = keyspace.clone();
     Ok(Self {
@@ -190,7 +190,9 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   ///
   /// Returns a configuration failure when no control-plane backend exists.
   pub fn sys_org_store(&self) -> Result<TiKvOrgStore<B>> {
-    Ok(TiKvOrgStore::new(self.internal_keyspace.sys().clone()))
+    Ok(TiKvOrgStore::without_metering(
+      self.internal_keyspace.sys().clone(),
+    ))
   }
 
   /// Opens one worker core's org plane over `<prefix>_sys`.

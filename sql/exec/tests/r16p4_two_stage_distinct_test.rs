@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r16p4: two-stage `COUNT(DISTINCT)` partial aggregate execution,
 //! `Aggregate -> Project -> Filter -> Scan` partial input skipping, `HAVING`,
 //! and `compile_dag_plan` layout checks.

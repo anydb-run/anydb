@@ -257,11 +257,20 @@ where
     // A `LEFT`, `SEMI`, or `ANTI SEMI` join whose right side is a primary-key
     // prefix lookup probes the inner table in deduplicated multi-range batches.
     // Only this orientation is valid: swapping sides would change semantics.
-    let pk_kind = match join.kind {
-      AstJoinKind::Left => Some(JoinKind::Left),
-      AstJoinKind::Semi => Some(JoinKind::Semi),
-      AstJoinKind::AntiSemi => Some(JoinKind::Anti),
-      _ => None,
+    let build_left = matches!(join.kind, AstJoinKind::Semi | AstJoinKind::AntiSemi)
+      && self
+        .reorder_report
+        .as_deref()
+        .is_some_and(|report| report.semi_build_left_li.contains(&join_id));
+    let pk_kind = if build_left {
+      None
+    } else {
+      match join.kind {
+        AstJoinKind::Left => Some(JoinKind::Left),
+        AstJoinKind::Semi => Some(JoinKind::Semi),
+        AstJoinKind::AntiSemi => Some(JoinKind::Anti),
+        _ => None,
+      }
     };
     let unwrapped_filter_scan =
       if pk_kind.is_some() && join.on.is_some() && self.allow_pk_lookup(join_id) {
@@ -345,7 +354,9 @@ where
       Some(expr) => self.equi_key_li(&[expr], left.schema().len())?,
       None => ((Vec::new(), Vec::new()), Vec::new()),
     };
-    let semi_opt = matches!(join.kind, AstJoinKind::Semi | AstJoinKind::AntiSemi)
+    let raw_residual = (!residual_li.is_empty())
+      .then(|| Predicate::And(residual_li.iter().map(|e| self.pred(*e)).collect()));
+    let semi_opt = (!build_left && matches!(join.kind, AstJoinKind::Semi | AstJoinKind::AntiSemi))
       .then(|| {
         self.try_build_semi_partial_agg(
           join.right,
@@ -357,20 +368,56 @@ where
       })
       .transpose()?
       .flatten();
-    let (build_exec, build_keys, residual_pred) = semi_opt.unwrap_or_else(|| {
+    let (build_exec, probe_exec, build_keys, probe_keys, exec_kind, residual_pred) = if build_left {
+      let left_len = left.schema().len();
+      let right_len = right.schema().len();
+      let mut col_map = Vec::with_capacity(left_len.saturating_add(right_len));
+      for index in 0..left_len {
+        col_map.push(
+          u32::try_from(right_len.saturating_add(index))
+            .map_err(|_| Error::Invalid("join width exceeds residual column map"))?,
+        );
+      }
+      for index in 0..right_len {
+        col_map.push(
+          u32::try_from(index)
+            .map_err(|_| Error::Invalid("join width exceeds residual column map"))?,
+        );
+      }
+      let col_map = Rc::new(col_map);
+      let residual_pred = raw_residual
+        .map(|pred| self.remap_predicate_col_map(pred, Rc::clone(&col_map)));
+      let flipped = match join.kind {
+        AstJoinKind::Semi => JoinKind::RightSemi,
+        AstJoinKind::AntiSemi => JoinKind::RightAnti,
+        _ => kind,
+      };
       (
+        Box::new(left),
         Box::new(right),
+        probe_key_li,
         build_key_li,
-        (!residual_li.is_empty())
-          .then(|| Predicate::And(residual_li.iter().map(|e| self.pred(*e)).collect())),
+        flipped,
+        residual_pred,
       )
-    });
+    } else {
+      let (build_exec, build_keys, residual_pred) =
+        semi_opt.unwrap_or_else(|| (Box::new(right), build_key_li, raw_residual));
+      (
+        build_exec,
+        Box::new(left),
+        build_keys,
+        probe_key_li,
+        kind,
+        residual_pred,
+      )
+    };
     let mut exec = HashJoinExec::new(
       build_exec,
-      Box::new(left),
+      probe_exec,
       build_keys,
-      probe_key_li,
-      kind,
+      probe_keys,
+      exec_kind,
       out_ty,
     )
     .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
@@ -387,6 +434,87 @@ where
       exec = exec.with_residual(pred);
     }
     Ok(PhysExec::<B>::HashJoin(Box::new(exec)))
+  }
+
+  /// Remaps residual expression columns from `left || right` to `probe || build`.
+  fn remap_predicate_col_map(
+    &self,
+    pred: Predicate,
+    col_map: Rc<Vec<u32>>,
+  ) -> Predicate {
+    fn remap_scalar(expr: ScalarExpr, col_map: &Rc<Vec<u32>>) -> ScalarExpr {
+      match expr {
+        ScalarExpr::Col(col) => ScalarExpr::Col(
+          col_map
+            .get(col)
+            .copied()
+            .and_then(|mapped| usize::try_from(mapped).ok())
+            .unwrap_or(col),
+        ),
+        ScalarExpr::Bound(mut bound) => {
+          let mut slot = (*bound.slot).clone();
+          slot.col_map = Some(Rc::clone(col_map));
+          bound.slot = Rc::new(slot);
+          ScalarExpr::Bound(bound)
+        }
+        ScalarExpr::ColOffset { inner, offset } => ScalarExpr::ColOffset {
+          inner: Box::new(remap_scalar(*inner, col_map)),
+          offset,
+        },
+        other => other,
+      }
+    }
+    match pred {
+      Predicate::Always(value) => Predicate::Always(value),
+      Predicate::IsNull(expr) => Predicate::IsNull(remap_scalar(expr, &col_map)),
+      Predicate::IsNotNull(expr) => Predicate::IsNotNull(remap_scalar(expr, &col_map)),
+      Predicate::Eq(left, right) => {
+        Predicate::Eq(remap_scalar(left, &col_map), remap_scalar(right, &col_map))
+      }
+      Predicate::Ne(left, right) => {
+        Predicate::Ne(remap_scalar(left, &col_map), remap_scalar(right, &col_map))
+      }
+      Predicate::Lt(left, right) => {
+        Predicate::Lt(remap_scalar(left, &col_map), remap_scalar(right, &col_map))
+      }
+      Predicate::Le(left, right) => {
+        Predicate::Le(remap_scalar(left, &col_map), remap_scalar(right, &col_map))
+      }
+      Predicate::Gt(left, right) => {
+        Predicate::Gt(remap_scalar(left, &col_map), remap_scalar(right, &col_map))
+      }
+      Predicate::Ge(left, right) => {
+        Predicate::Ge(remap_scalar(left, &col_map), remap_scalar(right, &col_map))
+      }
+      Predicate::In {
+        expr,
+        value_li,
+        negated,
+      } => Predicate::In {
+        expr: remap_scalar(expr, &col_map),
+        value_li: value_li
+          .into_iter()
+          .map(|value| remap_scalar(value, &col_map))
+          .collect(),
+        negated,
+      },
+      Predicate::And(pred_li) => Predicate::And(
+        pred_li
+          .into_iter()
+          .map(|pred| self.remap_predicate_col_map(pred, Rc::clone(&col_map)))
+          .collect(),
+      ),
+      Predicate::Or(pred_li) => Predicate::Or(
+        pred_li
+          .into_iter()
+          .map(|pred| self.remap_predicate_col_map(pred, Rc::clone(&col_map)))
+          .collect(),
+      ),
+      Predicate::Not(inner) => {
+        Predicate::Not(Box::new(self.remap_predicate_col_map(*inner, col_map)))
+      }
+      Predicate::Bound(expr) => Predicate::Bound(remap_scalar(expr, &col_map)),
+    }
   }
 
   /// Builds an inner or cross join with an enclosing `WHERE` filter folded in,

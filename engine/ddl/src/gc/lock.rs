@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_base::{TimeoutBudget, WireReader, WireWriter, tso_physical_ms};
 use anydb_catalog::{
   GcLease, SYS_GC_LEASE, commit_mutation_li_at, gc_lease_key, table_prefix_with,
 };
@@ -495,45 +495,44 @@ impl GcQueue {
   }
 }
 
-fn push_bytes(out: &mut Vec<u8>, slice: &[u8]) -> KvResult<()> {
-  let len = u32::try_from(slice.len())
-    .map_err(|_| KvError::RegionError("gc lock range bound exceeds u32"))?;
-  out.extend_from_slice(&len.to_be_bytes());
-  out.extend_from_slice(slice);
-  Ok(())
-}
-
-fn push_usize_u64(out: &mut Vec<u8>, value: usize) {
-  let raw = u64::try_from(value).unwrap_or(u64::MAX);
-  out.extend_from_slice(&raw.to_be_bytes());
-}
-
 fn encode_progress(progress: &GcLockProgress) -> KvResult<Vec<u8>> {
-  let mut out = Vec::with_capacity(
+  let mut wire = WireWriter::with_capacity(
     1 + 4 + 8 + 16 + 8 + 8 + 8 + progress.range_start.len() + progress.range_end.len() + 48,
   );
-  out.push(STATE_CODEC_VERSION);
-  out.extend_from_slice(&progress.keyspace_id.to_be_bytes());
-  out.extend_from_slice(&progress.lease_epoch.to_be_bytes());
-  out.extend_from_slice(&progress.owner_id);
-  out.extend_from_slice(&progress.txn_safe_point.to_be_bytes());
-  out.extend_from_slice(&progress.max_version.to_be_bytes());
-  push_bytes(&mut out, &progress.range_start)?;
-  push_bytes(&mut out, &progress.range_end)?;
+  wire.u8(STATE_CODEC_VERSION);
+  wire.u32(progress.keyspace_id);
+  wire.u64(progress.lease_epoch);
+  wire.buf.extend_from_slice(&progress.owner_id);
+  wire.u64(progress.txn_safe_point);
+  wire.u64(progress.max_version);
+  write_bytes(&mut wire, &progress.range_start)?;
+  write_bytes(&mut wire, &progress.range_end)?;
   match &progress.confirmed_end {
-    ConfirmedEnd::Empty => out.push(0),
+    ConfirmedEnd::Empty => wire.u8(0),
     ConfirmedEnd::Key(key) => {
-      out.push(1);
-      push_bytes(&mut out, key)?;
+      wire.u8(1);
+      write_bytes(&mut wire, key)?;
     }
-    ConfirmedEnd::Complete => out.push(2),
+    ConfirmedEnd::Complete => wire.u8(2),
   }
-  push_usize_u64(&mut out, progress.metric.scanned_region_cnt);
-  push_usize_u64(&mut out, progress.metric.rpc_round_cnt);
-  push_usize_u64(&mut out, progress.metric.resolved_lock_cnt);
-  push_usize_u64(&mut out, progress.metric.peak_batch_byte);
-  push_usize_u64(&mut out, progress.metric.peak_batch_lock_cnt);
-  Ok(out)
+  write_usize(&mut wire, progress.metric.scanned_region_cnt)?;
+  write_usize(&mut wire, progress.metric.rpc_round_cnt)?;
+  write_usize(&mut wire, progress.metric.resolved_lock_cnt)?;
+  write_usize(&mut wire, progress.metric.peak_batch_byte)?;
+  write_usize(&mut wire, progress.metric.peak_batch_lock_cnt)?;
+  Ok(wire.buf)
+}
+
+fn write_bytes(wire: &mut WireWriter, raw: &[u8]) -> KvResult<()> {
+  wire
+    .raw(raw)
+    .map_err(|_| KvError::RegionError("gc lock range bound exceeds u32"))
+}
+
+fn write_usize(wire: &mut WireWriter, value: usize) -> KvResult<()> {
+  let raw = u64::try_from(value).map_err(|_| KvError::RegionError("gc lock metric exceeds u64"))?;
+  wire.u64(raw);
+  Ok(())
 }
 
 fn encode_proof(proof: &GcLockProof) -> KvResult<Vec<u8>> {
@@ -550,75 +549,46 @@ fn encode_proof(proof: &GcLockProof) -> KvResult<Vec<u8>> {
   })
 }
 
-struct Cursor<'a> {
-  raw: &'a [u8],
+fn corrupt_state() -> KvError {
+  KvError::RegionError("corrupt gc lock state")
 }
 
-impl<'a> Cursor<'a> {
-  fn take(&mut self, n: usize) -> KvResult<&'a [u8]> {
-    if self.raw.len() < n {
-      return Err(KvError::RegionError("corrupt gc lock state"));
-    }
-    let (head, tail) = self.raw.split_at(n);
-    self.raw = tail;
-    Ok(head)
+fn read_usize(reader: &mut WireReader<'_>) -> KvResult<usize> {
+  let value = reader.u64().map_err(|_| corrupt_state())?;
+  if value == u64::MAX {
+    return Err(corrupt_state());
   }
-
-  fn u8(&mut self) -> KvResult<u8> {
-    Ok(self.take(1)?[0])
-  }
-
-  fn u32(&mut self) -> KvResult<u32> {
-    let raw = self.take(4)?;
-    Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
-  }
-
-  fn u64(&mut self) -> KvResult<u64> {
-    let raw = self.take(8)?;
-    Ok(u64::from_be_bytes([
-      raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]))
-  }
-
-  fn usize(&mut self) -> KvResult<usize> {
-    let val = self.u64()?;
-    Ok(usize::try_from(val).unwrap_or(usize::MAX))
-  }
-
-  fn bytes(&mut self) -> KvResult<Vec<u8>> {
-    let len = usize::try_from(self.u32()?).unwrap_or(usize::MAX);
-    Ok(self.take(len)?.to_vec())
-  }
+  usize::try_from(value).map_err(|_| corrupt_state())
 }
 
 fn decode_progress(raw: &[u8]) -> KvResult<GcLockProgress> {
-  let mut c = Cursor { raw };
-  if c.u8()? != STATE_CODEC_VERSION {
+  let mut reader = WireReader::new(raw);
+  if reader.u8().map_err(|_| corrupt_state())? != STATE_CODEC_VERSION {
     return Err(KvError::RegionError("unsupported gc lock state version"));
   }
-  let keyspace_id = c.u32()?;
-  let lease_epoch = c.u64()?;
-  let owner_slice = c.take(16)?;
+  let keyspace_id = reader.u32().map_err(|_| corrupt_state())?;
+  let lease_epoch = reader.u64().map_err(|_| corrupt_state())?;
+  let owner_slice = reader.take(16).map_err(|_| corrupt_state())?;
   let mut owner_id = [0_u8; 16];
   owner_id.copy_from_slice(owner_slice);
-  let txn_safe_point = c.u64()?;
-  let max_version = c.u64()?;
-  let range_start = c.bytes()?;
-  let range_end = c.bytes()?;
-  let confirmed_end = match c.u8()? {
+  let txn_safe_point = reader.u64().map_err(|_| corrupt_state())?;
+  let max_version = reader.u64().map_err(|_| corrupt_state())?;
+  let range_start = reader.raw().map_err(|_| corrupt_state())?.to_vec();
+  let range_end = reader.raw().map_err(|_| corrupt_state())?.to_vec();
+  let confirmed_end = match reader.u8().map_err(|_| corrupt_state())? {
     0 => ConfirmedEnd::Empty,
-    1 => ConfirmedEnd::Key(c.bytes()?),
+    1 => ConfirmedEnd::Key(reader.raw().map_err(|_| corrupt_state())?.to_vec()),
     2 => ConfirmedEnd::Complete,
     _ => return Err(KvError::RegionError("corrupt gc lock confirmed_end")),
   };
   let metric = GcLockMetric {
-    scanned_region_cnt: c.usize()?,
-    rpc_round_cnt: c.usize()?,
-    resolved_lock_cnt: c.usize()?,
-    peak_batch_byte: c.usize()?,
-    peak_batch_lock_cnt: c.usize()?,
+    scanned_region_cnt: read_usize(&mut reader)?,
+    rpc_round_cnt: read_usize(&mut reader)?,
+    resolved_lock_cnt: read_usize(&mut reader)?,
+    peak_batch_byte: read_usize(&mut reader)?,
+    peak_batch_lock_cnt: read_usize(&mut reader)?,
   };
-  if !c.raw.is_empty() {
+  if !reader.is_empty() {
     return Err(KvError::RegionError("trailing bytes in gc lock state"));
   }
   Ok(GcLockProgress {

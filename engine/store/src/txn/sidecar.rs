@@ -11,13 +11,12 @@ use super::SqlTxn;
 use crate::usage::sidecar_object_byte;
 
 impl<B: KvClient> SqlTxn<B> {
-  /// Registers one physical sidecar key prefix for write-layer accounting.
-  pub fn track_sidecar_prefix(&mut self, prefix: &[u8]) {
-    if prefix.is_empty() || self.sidecar_prefix_li.iter().any(|item| item == prefix) {
-      return;
-    }
-    self.sidecar_prefix_li.push(prefix.to_vec());
-  }
+  /// Legacy sidecar prefix hook retained for callers that still pass a prefix.
+  ///
+  /// Accounting uses the explicit `record_sidecar_object` byte deltas, so no
+  /// prefix state is stored or scanned.
+  #[inline]
+  pub fn track_sidecar_prefix(&mut self, _prefix: &[u8]) {}
 
   /// Records an already-computed signed sidecar storage byte delta.
   #[inline]
@@ -35,7 +34,4 @@ impl<B: KvClient> SqlTxn<B> {
       .saturating_sub(i64::try_from(before).unwrap_or(i64::MAX));
     self.record_sidecar_delta(delta);
   }
-
-  /// Keeps the flush path free of commit-time sidecar reconciliation.
-  pub(super) fn note_flushed_sidecar_overlay(&mut self, _overlay: &super::types::MutationOverlay) {}
 }

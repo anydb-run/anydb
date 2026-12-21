@@ -1,15 +1,17 @@
 //! Wire-format decoding straight into [`CoprColumnData`] buffers.
 
-use core::str::from_utf8;
+use core::{mem::{replace, take}, str::from_utf8};
 
 use anydb_base::SqlDecimal;
 use anydb_kv_proto::tipb::{self, FieldType};
 use anydb_tuple::{
   Error as TupleError, MyTime, NANO_PER_MICRO, VectorFloat32Ref, decode_chunk_decimal,
+  decode_chunk_decimal_parts,
 };
 
 use super::{
   CoprColumnData, DECIMAL_CELL_LEN, FIXED_CELL_LEN_4, FIXED_CELL_LEN_8, bitmap_is_null,
+  buf::append_bitmap,
 };
 use crate::{
   copr::{
@@ -241,6 +243,77 @@ fn decode_decimal_col(
   null_bitmap: Option<Vec<u8>>,
 ) -> KvResult<CoprColumnData> {
   let (cell_li, _) = data.as_chunks::<DECIMAL_CELL_LEN>();
+  if let Some(col) = decode_decimal_fixed(cell_li, bitmap, &null_bitmap)? {
+    return Ok(col);
+  }
+  decode_decimal_legacy(cell_li, bitmap, null_bitmap)
+}
+
+/// Decodes uniform-scale small chunk cells directly into a Copy decimal lane.
+fn decode_decimal_fixed(
+  cell_li: &[[u8; DECIMAL_CELL_LEN]],
+  bitmap: Option<&[u8]>,
+  null_bitmap: &Option<Vec<u8>>,
+) -> KvResult<Option<CoprColumnData>> {
+  let mut values64 = Vec::with_capacity(cell_li.len());
+  let mut values128: Option<Vec<i128>> = None;
+  let mut scale: Option<i16> = None;
+  let mut fits_i64 = true;
+  for (row, cell) in cell_li.iter().enumerate() {
+    if bitmap_is_null(bitmap, row) {
+      if let Some(values) = values128.as_mut() {
+        values.push(0);
+      } else {
+        values64.push(0);
+      }
+      continue;
+    }
+    let parts = decode_chunk_decimal_parts(cell)
+      .map_err(|_| KvError::Coprocessor("invalid decimal chunk cell"))?;
+    let Some((coef, frac, precision)) = parts else {
+      return Ok(None);
+    };
+    if *scale.get_or_insert(frac) != frac {
+      return Ok(None);
+    }
+    if fits_i64
+      && precision <= 18
+      && let Ok(value) = i64::try_from(coef)
+    {
+      values64.push(value);
+      continue;
+    }
+    if fits_i64 {
+      let mut promoted = Vec::with_capacity(cell_li.len());
+      promoted.extend(values64.drain(..).map(i128::from));
+      promoted.push(coef);
+      values128 = Some(promoted);
+      fits_i64 = false;
+    } else if let Some(values) = values128.as_mut() {
+      values.push(coef);
+    }
+  }
+  let scale = scale.unwrap_or(0);
+  if fits_i64 {
+    return Ok(Some(CoprColumnData::Decimal64 {
+      value_li: values64,
+      scale,
+      null_bitmap: null_bitmap.clone(),
+    }));
+  }
+  Ok(Some(CoprColumnData::Decimal128 {
+    value_li: values128.unwrap_or_default(),
+    scale,
+    null_bitmap: null_bitmap.clone(),
+  }))
+}
+
+/// Decodes mixed-scale or wide chunk cells into legacy `SqlDecimal` values.
+fn decode_decimal_legacy(
+  cell_li: &[[u8; DECIMAL_CELL_LEN]],
+  bitmap: Option<&[u8]>,
+  null_bitmap: Option<Vec<u8>>,
+) -> KvResult<CoprColumnData> {
   let mut value_li = Vec::with_capacity(cell_li.len());
   match bitmap {
     None => {
@@ -413,4 +486,138 @@ fn take_byte_slice<'a>(cursor: &mut &'a [u8], len: usize) -> KvResult<&'a [u8]> 
     .ok_or(KvError::Coprocessor("truncated chunk payload"))?;
   *cursor = tail;
   Ok(head)
+}
+
+impl CoprColumnData {
+  /// Converts any decimal-family column into legacy `SqlDecimal` values.
+  fn into_decimal_parts(self) -> (Vec<SqlDecimal>, Option<Vec<u8>>) {
+    match self {
+      Self::Decimal {
+        value_li,
+        null_bitmap,
+      } => (value_li, null_bitmap),
+      Self::Decimal64 {
+        value_li,
+        scale,
+        null_bitmap,
+      } => (
+        value_li
+          .into_iter()
+          .map(|value| SqlDecimal::small(i128::from(value), scale))
+          .collect(),
+        null_bitmap,
+      ),
+      Self::Decimal128 {
+        value_li,
+        scale,
+        null_bitmap,
+      } => (
+        value_li
+          .into_iter()
+          .map(|value| SqlDecimal::small(value, scale))
+          .collect(),
+        null_bitmap,
+      ),
+      _ => unreachable!("non-decimal column passed to decimal conversion"),
+    }
+  }
+}
+
+/// Appends two decimal-family columns, promoting narrow variants when lossless.
+pub(super) fn append_decimal_family(
+  left: &mut CoprColumnData,
+  right: CoprColumnData,
+  left_len: usize,
+  right_len: usize,
+) -> KvResult<()> {
+  let mut replacement = None;
+  if let CoprColumnData::Decimal64 {
+    value_li: left_value,
+    scale: left_scale,
+    null_bitmap: left_bitmap,
+  } = left
+  {
+    match &right {
+      CoprColumnData::Decimal64 {
+        value_li: right_value,
+        scale: right_scale,
+        null_bitmap: right_bitmap,
+      } if *left_scale == *right_scale => {
+        left_value.extend_from_slice(right_value);
+        append_bitmap(left_bitmap, left_len, right_bitmap.as_deref(), right_len);
+        return Ok(());
+      }
+      CoprColumnData::Decimal128 {
+        value_li: right_value,
+        scale: right_scale,
+        null_bitmap: right_bitmap,
+      } if *left_scale == *right_scale => {
+        let old = take(left_value);
+        let mut combined = Vec::with_capacity(old.len().saturating_add(right_value.len()));
+        combined.extend(old.into_iter().map(i128::from));
+        combined.extend(right_value.iter().copied());
+        let mut bitmap = left_bitmap.take();
+        append_bitmap(&mut bitmap, left_len, right_bitmap.as_deref(), right_len);
+        replacement = Some(CoprColumnData::Decimal128 {
+          value_li: combined,
+          scale: *right_scale,
+          null_bitmap: bitmap,
+        });
+      }
+      _ => {}
+    }
+  }
+  if let Some(new_left) = replacement {
+    *left = new_left;
+    return Ok(());
+  }
+  if let CoprColumnData::Decimal128 {
+    value_li: left_value,
+    scale: left_scale,
+    null_bitmap: left_bitmap,
+  } = left
+  {
+    match &right {
+      CoprColumnData::Decimal128 {
+        value_li: right_value,
+        scale: right_scale,
+        null_bitmap: right_bitmap,
+      } if *left_scale == *right_scale => {
+        left_value.extend_from_slice(right_value);
+        append_bitmap(left_bitmap, left_len, right_bitmap.as_deref(), right_len);
+        return Ok(());
+      }
+      CoprColumnData::Decimal64 {
+        value_li: right_value,
+        scale: right_scale,
+        null_bitmap: right_bitmap,
+      } if *left_scale == *right_scale => {
+        left_value.extend(right_value.iter().map(|value| i128::from(*value)));
+        append_bitmap(left_bitmap, left_len, right_bitmap.as_deref(), right_len);
+        return Ok(());
+      }
+      _ => {}
+    }
+  }
+  let left_owned = replace(
+    left,
+    CoprColumnData::Decimal {
+      value_li: Vec::new(),
+      null_bitmap: None,
+    },
+  );
+  let (mut left_value, mut left_bitmap) = left_owned.into_decimal_parts();
+  let (right_value, right_bitmap) = right.into_decimal_parts();
+  left_value.extend(right_value);
+  append_bitmap(
+    &mut left_bitmap,
+    left_len,
+    right_bitmap.as_deref(),
+    right_len,
+  );
+  *left = CoprColumnData::Decimal {
+    value_li: left_value,
+    null_bitmap: left_bitmap,
+  };
+  Ok(())
 }

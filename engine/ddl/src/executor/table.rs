@@ -177,7 +177,7 @@ impl<B: KvClient> DdlExecutor<B> {
       ));
     }
     let now_ms = tso_physical_ms(probe_ts);
-    let catalog = Catalog::new(self.backend.clone())?;
+    let catalog = Catalog::with_meta_usage(self.backend.clone(), self.meta_usage.clone())?;
     let alloc = catalog
       .alloc_database_phys_table_id(meta.org_id, meta.db_id, budget, || async {
         self
@@ -403,9 +403,21 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     budget: TimeoutBudget,
   ) -> Result<super::DdlOutcome> {
+    self.alter_table_with_abort(meta, budget, None).await
+  }
+
+  /// Publishes a changed descriptor while honoring an outer abort token.
+  pub async fn alter_table_with_abort(
+    &self,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+    abort: Option<&AbortToken>,
+  ) -> Result<super::DdlOutcome> {
     let start_ts = self.backend.tso().await?;
     let (_current, ext_li) = self.read_current(meta, start_ts, budget).await?;
-    self.alter_table_with_ext(meta, &ext_li, budget).await
+    self
+      .alter_table_with_ext_abort(meta, &ext_li, budget, abort)
+      .await
   }
 
   /// Publishes a descriptor with explicit dialect extensions.
@@ -414,6 +426,18 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     ext_li: &TableExtList,
     budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    self
+      .alter_table_with_ext_abort(meta, ext_li, budget, None)
+      .await
+  }
+
+  async fn alter_table_with_ext_abort(
+    &self,
+    meta: &TableMeta,
+    ext_li: &TableExtList,
+    budget: TimeoutBudget,
+    abort: Option<&AbortToken>,
   ) -> Result<super::DdlOutcome> {
     validate_table(meta)?;
     validate_column_li(meta)?;
@@ -460,8 +484,9 @@ impl<B: KvClient> DdlExecutor<B> {
         Ok((outcome, fence))
       })
       .await?;
-    let abort = detached_abort();
-    self.wait_schema_convergence(fence, budget, &abort).await?;
+    let detached = detached_abort();
+    let abort = abort.unwrap_or(&detached);
+    self.wait_schema_convergence(fence, budget, abort).await?;
     Ok(outcome)
   }
 

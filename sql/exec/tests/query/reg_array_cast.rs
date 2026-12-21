@@ -1,5 +1,7 @@
 //! `reg*[]` catalog casts and `reg*::text` host rendering.
 
+use std::vec::IntoIter;
+
 use anydb_base::{OwnedDatum, SchemaId, SqlType};
 use anydb_exec::{
   DataRow, Error as ExecError, EvalEnv, Result as ExecResult, SlotValue, SysEvalHost,
@@ -50,6 +52,8 @@ impl SysViewProviderSpi for RegProvider {
 }
 
 impl SysViewHostSpi for RegProvider {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
     Err(ExecError::Invalid("composite rows are unsupported"))
   }
@@ -99,7 +103,7 @@ impl SysViewHostSpi for RegProvider {
     None
   }
 
-  fn materialize_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
+  fn open_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
     Err(ExecError::UnknownRelation(oid.to_string().into_boxed_str()))
   }
 

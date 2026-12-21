@@ -2,7 +2,7 @@
 //! filter pushdown) and `r22p8` (synchronous pure-column `HashJoinExec` probe
 //! fast path with direct integer hashing and buffered row emission).
 
-use anydb_base::AdaptiveWindow;
+use anydb_base::{AdaptiveWindow, next_key, strinc};
 use anydb_copr::column_ref;
 use anydb_kv::{
   CoprReq, DestroyReq, ExecNode, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
@@ -15,14 +15,19 @@ use anydb_kv::{
   storage_field_type,
 };
 use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
-use anydb_tuple::{decode_i64, encode_date_wire};
+use anydb_store::row_prefix;
+use anydb_tuple::{decode_i64, encode_date_wire, encode_i64};
 
 use super::*;
+
+type RecordedRange = (Vec<u8>, Vec<u8>);
+type RecordedRequestRangeLi = Vec<Vec<RecordedRange>>;
 
 #[derive(Clone)]
 pub(super) struct RecordingKvClient {
   inner: MockTiKvClient,
   pub(super) dag_li: Rc<RefCell<Vec<DagPlan>>>,
+  pub(super) req_range_li: Rc<RefCell<RecordedRequestRangeLi>>,
 }
 
 impl RecordingKvClient {
@@ -30,6 +35,7 @@ impl RecordingKvClient {
     Self {
       inner,
       dag_li: Rc::new(RefCell::new(Vec::new())),
+      req_range_li: Rc::new(RefCell::new(Vec::new())),
     }
   }
 }
@@ -129,6 +135,13 @@ impl KvClient for RecordingKvClient {
     if let Ok(plan) = DagPlan::from_dag_bytes(req.dag_body()) {
       self.dag_li.borrow_mut().push(plan);
     }
+    self.req_range_li.borrow_mut().push(
+      req
+        .task_li
+        .iter()
+        .map(|task| (task.range.start.clone(), task.range.end.clone()))
+        .collect(),
+    );
     self.inner.coprocessor(req).await
   }
 
@@ -606,11 +619,15 @@ fn r23p2_runtime_filter_row_and_span_gates() -> TestResult {
     let (out, sent) = run(SqlType::Int8, vec![int(&[99]); 65_537], int_plan.clone()).await?;
     assert!(out.is_empty());
     assert!(find_selection_cond_li(&sent[0].root).is_none());
-    // Wide span (> 1024) with distinct > 256 skips Range injection.
+    // Wide spans with distinct > 256 still push Range after dropping the 1024 cap.
     let wide: Vec<DataRow> = (1..=257_i64).map(|i| int(&[i * 5_000])).collect();
-    assert!(find_selection_cond_li(&run(SqlType::Int8, wide, int_plan.clone()).await?.1[0].root).is_none());
+    let (_, sent) = run(SqlType::Int8, wide, int_plan.clone()).await?;
+    let cond = find_selection_cond_li(&sent[0].root).expect("wide range");
+    assert!(cond.len() == 2 && has_sig(&cond[0], ScalarFuncSig::Geint) && has_sig(&cond[1], ScalarFuncSig::Leint));
     let span_1025: Vec<DataRow> = (0..256_i64).chain([1025]).map(|v| int(&[v])).collect();
-    assert!(find_selection_cond_li(&run(SqlType::Int8, span_1025, int_plan.clone()).await?.1[0].root).is_none());
+    let (_, sent) = run(SqlType::Int8, span_1025, int_plan.clone()).await?;
+    let cond = find_selection_cond_li(&sent[0].root).expect("1025-wide range");
+    assert!(cond.len() == 2 && has_sig(&cond[0], ScalarFuncSig::Geint) && has_sig(&cond[1], ScalarFuncSig::Leint));
     // Distinct > 256 with integer span <= 1024 emits Range.
     let span_1024: Vec<DataRow> = (0..256_i64).chain([1024]).map(|v| int(&[v])).collect();
     let (_, sent) = run(SqlType::Int8, span_1024, int_plan.clone()).await?;

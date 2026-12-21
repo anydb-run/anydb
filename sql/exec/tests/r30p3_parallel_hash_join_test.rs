@@ -60,7 +60,11 @@ fn rows(ty: Vec<SqlType>, row_li: &[(Option<i64>, i64)]) -> Box<PhysExec<MockTiK
 
 fn join_width(kind: JoinKind) -> usize {
   match kind {
-    JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware => 2,
+    JoinKind::Semi
+    | JoinKind::Anti
+    | JoinKind::AntiNullAware
+    | JoinKind::RightSemi
+    | JoinKind::RightAnti => 2,
     _ => 4,
   }
 }
@@ -122,7 +126,7 @@ async fn run_join(cfg: JoinCfg) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   Ok(out)
 }
 
-fn all_kinds() -> [JoinKind; 7] {
+fn all_kinds() -> [JoinKind; 9] {
   [
     JoinKind::Inner,
     JoinKind::Left,
@@ -131,6 +135,8 @@ fn all_kinds() -> [JoinKind; 7] {
     JoinKind::Semi,
     JoinKind::Anti,
     JoinKind::AntiNullAware,
+    JoinKind::RightSemi,
+    JoinKind::RightAnti,
   ]
 }
 
@@ -252,6 +258,10 @@ fn parallel_hash_join_residual_matches_local() -> TestResult {
       (JoinKind::Left, None, true),
       (JoinKind::Inner, Some(2048), true),
       (JoinKind::Left, Some(2048), true),
+      (JoinKind::RightSemi, None, true),
+      (JoinKind::RightAnti, None, true),
+      (JoinKind::RightSemi, Some(2048), true),
+      (JoinKind::RightAnti, Some(2048), true),
     ] {
       let local = run_join(JoinCfg {
         kind,

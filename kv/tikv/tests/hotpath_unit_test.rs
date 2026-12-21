@@ -24,7 +24,9 @@ fn region(id: u64, start: &[u8], end: &[u8]) -> RegionMeta {
     term: 0,
     store_id: id,
     bucket: None,
+    context_cache: Default::default(),
   }
+
 }
 
 #[test]

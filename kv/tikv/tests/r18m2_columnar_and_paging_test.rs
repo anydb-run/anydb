@@ -337,11 +337,13 @@ fn columnar_decode_handles_fixed_var_decimal_and_null_bitmap() -> TestResult {
   assert_eq!(batch.col_f64_slice(2), Some([10.25_f64, -5.5, 0.0, 42.125].as_slice()));
   assert!(batch.col_is_null(2, 2));
 
-  let dec_slice = batch.col_decimal_slice(3).ok_or("missing decimal column")?;
-  assert_eq!(dec_slice[0].to_string(), "12.34");
+  let (dec_slice, scale) = batch
+    .col_decimal64_slice(3)
+    .ok_or("missing decimal64 column")?;
+  assert_eq!(scale, 2);
+  assert_eq!(dec_slice, &[1234, 0, -750, 10_000]);
   assert!(batch.col_is_null(3, 1));
-  assert_eq!(dec_slice[2].to_string(), "-7.50");
-  assert_eq!(dec_slice[3].to_string(), "100.00");
+  assert!(batch.col_decimal_slice(3).is_none());
 
   assert_eq!(batch.col_value(4, 0), Some(CoprValue::Text("alpha".into())));
   assert_eq!(batch.col_value(4, 2), Some(CoprValue::Null));

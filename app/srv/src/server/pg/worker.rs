@@ -14,6 +14,7 @@ use anydb_net::{
   CancelRegistry, CoreStat as ServerStat, PID_NODE_MASK, Shutdown, TlsAcceptorSlot, TlsMode,
   TlsSource,
 };
+use anydb_org::{unregister_db_retire_hook, unregister_org_destroy_hook};
 use anydb_pg_net::NetCfg;
 use anydb_pg_server::{CancelCfg, IdlePoolGroup, Listener, Server, ServerCfg};
 use hio::{
@@ -54,6 +55,16 @@ const POSTGRES_ALPN: &[u8] = b"postgresql";
 /// the wake-driven drain below finishes in a few events; the bound only stops a
 /// session that never observes its token from hanging the drop reply.
 const TERMINATE_DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// Removes the thread-local PostgreSQL cleanup hooks registered by one worker.
+struct PgHookGuard;
+
+impl Drop for PgHookGuard {
+  fn drop(&mut self) {
+    unregister_org_destroy_hook(EngineKind::Pg);
+    unregister_db_retire_hook(EngineKind::Pg);
+  }
+}
 
 /// Multi-core sibling channel wiring for cross-core `DROP DATABASE` termination.
 pub(super) struct PeerDbBus {
@@ -175,6 +186,7 @@ where
   // DROP ORG and recovery see the same engine hook on every worker core.
   let _ = install_default_share();
   let org_store = install_pg_org_destroy(&engine)?;
+  let _pg_hook_guard = PgHookGuard;
   let core = current_net_core();
   let mut handle_li = Vec::new();
   let idle_group = IdlePoolGroup::default();

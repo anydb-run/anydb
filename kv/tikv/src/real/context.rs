@@ -1,10 +1,11 @@
 //! Context assembly, lock resolution hooks and error mapping for [`TiKvClient`].
 
-use core::borrow::Borrow;
+use core::{borrow::Borrow, hash::Hasher};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, FlowError, TimeoutBudget};
-use anydb_kv_proto::{errorpb, kvrpcpb};
+use anydb_kv_proto::{errorpb, kvrpcpb, metapb};
+use prost::{Message, bytes::Bytes};
 
 use super::{TiKvClient, retry::verify_primary_with, route::ReadRoute};
 use crate::{
@@ -15,7 +16,70 @@ use crate::{
   region::{RegionMeta, RegionRecovery, recover_region_error},
 };
 
+/// Inputs shared by the full-context and preencoded-context builders.
+struct ContextInput<'a> {
+  meta: &'a RegionMeta,
+  budget: TimeoutBudget,
+  now: Instant,
+  route: ReadRoute<'a>,
+  lock_cache: &'a RefCell<ResolvedLockCache>,
+}
+
 impl TiKvClient {
+  fn with_context_cfg<R>(
+    &self,
+    input: ContextInput<'_>,
+    f: impl FnOnce(ContextCfg<'_>) -> KvResult<R>,
+  ) -> KvResult<R> {
+    let ContextInput {
+      meta,
+      budget,
+      now,
+      route,
+      lock_cache,
+    } = input;
+    let cache = lock_cache.borrow();
+    cache.set_read_ts(route.read_ts);
+    let resolved_lock_li = cache.bypass_start_li(route.read_ts);
+    let committed_lock_li = cache.access_start_li(route.read_ts);
+    let resource_group = route
+      .resource_group
+      .map(str::trim)
+      .filter(|name| !name.is_empty())
+      .unwrap_or_else(|| self.resource_group());
+    let cfg = ContextCfg {
+      cluster_id: self.transport.cluster_id(),
+      budget,
+      now,
+      read_mode: route.mode,
+      txn_source: route.txn_source,
+      resource_group,
+      bucket_version: meta.bucket.as_ref().map_or(0, |bucket| bucket.version),
+      disk_full_allowed: route.disk_full_allowed,
+      is_retry_request: route.is_retry_request,
+      request_source: route.request_source.unwrap_or("external"),
+      resolved_lock_li,
+      committed_lock_li,
+      ..ContextCfg::default()
+    };
+    drop(cache);
+    f(cfg)
+  }
+
+  fn build_context(
+    &self,
+    meta: &RegionMeta,
+    peer: Option<metapb::Peer>,
+    cfg: ContextCfg<'_>,
+  ) -> KvResult<kvrpcpb::Context> {
+    let mut ctx = self.keyspace.build_context(cfg)?;
+    ctx.region_id = meta.id;
+    ctx.region_epoch = Some(meta.epoch);
+    ctx.peer = peer;
+    ctx.term = meta.term;
+    Ok(ctx)
+  }
+
   /// Builds one routing context for a region.
   ///
   /// Resolved-lock hints are scoped to the active request: an uncontended read
@@ -28,39 +92,66 @@ impl TiKvClient {
     route: ReadRoute<'_>,
     lock_cache: &RefCell<ResolvedLockCache>,
   ) -> KvResult<kvrpcpb::Context> {
-    let cache = lock_cache.borrow();
-    cache.set_read_ts(route.read_ts);
-    let resolved_lock_li = cache.bypass_start_li(route.read_ts);
-    let committed_lock_li = cache.access_start_li(route.read_ts);
-    let resource_group = route
-      .resource_group
-      .map(str::trim)
-      .filter(|name| !name.is_empty())
-      .unwrap_or_else(|| self.resource_group());
-    let mut ctx = self.keyspace.build_context(ContextCfg {
-      cluster_id: self.transport.cluster_id(),
-      budget,
-      now,
-      read_mode: route.mode,
-      txn_source: route.txn_source,
-      resource_group,
-      bucket_version: meta.bucket.as_ref().map_or(0, |bucket| bucket.version),
-      disk_full_allowed: route.disk_full_allowed,
-      is_retry_request: route.is_retry_request,
-      resolved_lock_li,
-      committed_lock_li,
-      ..ContextCfg::default()
-    })?;
-    drop(cache);
-    ctx.region_id = meta.id;
-    ctx.region_epoch = Some(meta.epoch);
-    ctx.peer = route.peer.or_else(|| {
+    let peer = route.peer.or_else(|| {
       meta
         .select_peer(route.mode, self.transport.next_peer_cursor())
         .copied()
     });
-    ctx.term = meta.term;
-    Ok(ctx)
+    self.with_context_cfg(
+      ContextInput {
+        meta,
+        budget,
+        now,
+        route,
+        lock_cache,
+      },
+      |cfg| self.build_context(meta, peer, cfg),
+    )
+  }
+
+  /// Returns cached wire bytes of the leader context, rebuilding only on a miss.
+  pub(super) fn context_wire(
+    &self,
+    meta: &RegionMeta,
+    budget: TimeoutBudget,
+    now: Instant,
+    route: ReadRoute<'_>,
+    lock_cache: &RefCell<ResolvedLockCache>,
+  ) -> KvResult<(Bytes, u64)> {
+    let peer = route.peer.or_else(|| {
+      meta
+        .select_peer(route.mode, self.transport.next_peer_cursor())
+        .copied()
+    });
+    self.with_context_cfg(
+      ContextInput {
+        meta,
+        budget,
+        now,
+        route,
+        lock_cache,
+      },
+      |cfg| {
+        if let Some(kind) = cfg.budget.expired_kind(cfg.now) {
+          return Err(KvError::Timeout(kind));
+        }
+        let remaining_ms = cfg.budget.remaining_ms(cfg.now).unwrap_or(0);
+        let key = (cfg.resolved_lock_li.is_empty() && cfg.committed_lock_li.is_empty())
+          .then(|| context_cache_key(self, meta, peer.as_ref(), &cfg));
+        if let Some(key) = key
+          && let Some(wire) = meta.cached_context(key)
+        {
+          return Ok((wire, remaining_ms));
+        }
+        let mut context = self.build_context(meta, peer, cfg)?;
+        context.max_execution_duration_ms = 0;
+        let wire = Bytes::from(context.encode_to_vec());
+        if let Some(key) = key {
+          meta.cache_context(key, wire.clone());
+        }
+        Ok((wire, remaining_ms))
+      },
+    )
   }
 
   /// Resolves one blocking lock into the active request's cache.
@@ -201,4 +292,34 @@ impl TiKvClient {
       }
     }
   }
+}
+
+fn context_cache_key(
+  client: &TiKvClient,
+  meta: &RegionMeta,
+  peer: Option<&metapb::Peer>,
+  cfg: &ContextCfg<'_>,
+) -> u128 {
+  let mut hasher = ihash::IHasher::new();
+  hasher.write_u64(cfg.cluster_id);
+  hasher.write_u64(u64::from(client.keyspace_id().get()));
+  hasher.write_u64(meta.id);
+  hasher.write_u64(meta.epoch.conf_ver);
+  hasher.write_u64(meta.epoch.version);
+  hasher.write_u64(peer.map_or(0, |peer| peer.id));
+  hasher.write_u64(peer.map_or(0, |peer| peer.store_id));
+  hasher.write_u64(meta.term);
+  hasher.write_u64(cfg.bucket_version);
+  hasher.write_u64(cfg.txn_source);
+  hasher.write_u64(cfg.read_mode.isolation_level() as u64);
+  hasher.write_u64(u64::from(cfg.read_mode.is_follower()));
+  hasher.write_u64(u64::from(cfg.read_mode.is_stale()));
+  hasher.write_u64(u64::from(cfg.not_fill_cache));
+  hasher.write_u64(cfg.override_priority);
+  hasher.write_u64(u64::from(cfg.disk_full_allowed));
+  hasher.write_u64(u64::from(cfg.is_retry_request));
+  hasher.write_u64(u64::from(cfg.busy_threshold_ms));
+  hasher.write(cfg.resource_group.as_bytes());
+  hasher.write(cfg.request_source.as_bytes());
+  hasher.finish_u128()
 }

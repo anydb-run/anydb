@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r17p2: functional-dependency reduced `PartialAgg` local merge, derived
 //! column restoration, `HAVING` ordering, and `i32::MIN` overflow checks.
 

@@ -1,5 +1,7 @@
 //! gRPC frame sizing, encoding and compression for BatchCommands.
 
+use anydb_kv_proto::{kvrpcpb::GetRequest, tikvpb::batch_req};
+
 use super::*;
 
 /// Encoded bytes one command adds to a `BatchCommandsRequest` frame.
@@ -78,7 +80,12 @@ where
       writer.put_u8(TAG_REQUEST_LI);
       encode_varint(payload_len as u64, &mut writer);
       let before = writer.buf.len();
-      req.encode_raw(&mut writer);
+      match req.cmd.as_ref() {
+        Some(batch_req::Cmd::Get(get)) if get.preencoded_context.is_some() => {
+          encode_preencoded_get(get, &mut writer);
+        }
+        _ => req.encode_raw(&mut writer),
+      }
       if writer.buf.len() - before != payload_len {
         writer.buf.clear();
         return Err(GrpcError::Protocol(TXT_ENCODE_LEN_MISMATCH));
@@ -104,6 +111,22 @@ where
     None => owned
       .map(LocalBufMut::freeze)
       .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE)),
+  }
+}
+
+/// Writes one `BatchReq::Get` whose context bytes are already encoded.
+fn encode_preencoded_get(get: &GetRequest, writer: &mut ProstBuf<'_>) {
+  writer.put_u8(0x0a);
+  encode_varint(get.encoded_len() as u64, writer);
+  get.write_preencoded_context(writer);
+  if !get.key.is_empty() {
+    writer.put_u8(0x12);
+    encode_varint(get.key.len() as u64, writer);
+    writer.put_slice(&get.key);
+  }
+  if get.version != 0 {
+    writer.put_u8(0x18);
+    encode_varint(get.version, writer);
   }
 }
 

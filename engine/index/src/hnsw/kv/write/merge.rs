@@ -77,6 +77,29 @@ impl<B: KvClient> KvHnswIndex<B> {
         self.config_of(dim)
       }
     };
+    let mut upper_key_li = Vec::new();
+    for node in &pending_li {
+      let level = level_of(*node, config.m, config.max_level);
+      for layer in 1..=level {
+        let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
+        upper_key_li.push(self.adjacency_key(layer_u8, *node));
+      }
+    }
+    if !upper_key_li.is_empty() {
+      let observe_key_li = upper_key_li.clone();
+      let value_li = self
+        .backend
+        .get(GetReq {
+          key_li: upper_key_li,
+          ts: ctx.ts,
+          mode: ReadMode::Leader,
+          budget: ctx.budget,
+          now: Instant::now(),
+          request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
+        })
+        .await?;
+      self.observe_get(&observe_key_li, &value_li);
+    }
 
     // Adjacency rows this merge has already staged. The entry migration reads
     // through it, so an entry promoted by this same batch is visible instead of

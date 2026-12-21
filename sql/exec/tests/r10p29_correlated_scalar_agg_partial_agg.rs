@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r10p29: correlated scalar aggregates merge region-side partial aggregate
 //! rows by correlation key and preserve NULL, empty and memory fallback
 //! semantics.

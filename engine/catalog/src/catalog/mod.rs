@@ -10,9 +10,8 @@ use core::result::Result as CoreResult;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, MetaUsageDelta, OrgId, SchemaId, TableId,
-  TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, record_meta_usage_delta, strinc,
-  tso_physical_ms,
+  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId,
+  TableId, TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, strinc, tso_physical_ms,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutOp, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -110,6 +109,8 @@ pub struct Catalog<B: KvClient> {
   cache: CatalogCache,
   /// Per-instance scopes verified to have neither guard nor holder rows.
   table_lock_empty: table_lock::TableLockEmptyCache,
+  /// Optional explicit metadata usage destination of committed catalog mutations.
+  meta_usage: Option<MetaUsageCtx>,
 }
 
 /// Whether a catalog key belongs to a billed metadata table.
@@ -236,18 +237,63 @@ mod table_lock_cache;
 pub use table_lock_cache::decode_table_lock_guard_mask;
 
 impl<B: KvClient> Catalog<B> {
-  /// Creates a catalog over `backend` with the default cache capacity.
+  /// Creates an unmetered catalog over `backend` with the default cache capacity.
+  ///
+  /// Prefer [`Self::with_meta_usage`] for production writers or the explicit
+  /// [`Self::without_metering`] constructor when metadata accounting is known
+  /// to be unnecessary.
   pub fn new(backend: B) -> Result<Self> {
-    Self::with_capacity(backend, DEFAULT_CACHE_CAP)
+    Self::without_metering(backend)
   }
 
-  /// Creates a catalog over `backend` with an explicit cache capacity.
+  /// Creates an unmetered catalog over `backend` with an explicit cache capacity.
+  ///
+  /// Prefer [`Self::with_capacity_and_meta_usage`] for production writers.
   pub fn with_capacity(backend: B, cap: usize) -> Result<Self> {
+    Self::without_metering_with_capacity(backend, cap)
+  }
+
+  /// Creates a catalog over `backend` with an explicit metadata usage context.
+  pub fn with_meta_usage(backend: B, meta_usage: MetaUsageCtx) -> Result<Self> {
+    Self::with_capacity_and_meta_usage(backend, DEFAULT_CACHE_CAP, meta_usage)
+  }
+
+  /// Creates a catalog with an explicit cache capacity and metadata context.
+  pub fn with_capacity_and_meta_usage(
+    backend: B,
+    cap: usize,
+    meta_usage: MetaUsageCtx,
+  ) -> Result<Self> {
+    Self::with_optional_meta_usage(backend, cap, Some(meta_usage))
+  }
+
+  /// Creates a catalog explicitly opting out of metadata usage recording.
+  pub fn without_metering(backend: B) -> Result<Self> {
+    Self::without_metering_with_capacity(backend, DEFAULT_CACHE_CAP)
+  }
+
+  /// Creates a catalog with explicit cache capacity and no metadata recording.
+  pub fn without_metering_with_capacity(backend: B, cap: usize) -> Result<Self> {
+    Self::with_optional_meta_usage(backend, cap, None)
+  }
+
+  fn with_optional_meta_usage(
+    backend: B,
+    cap: usize,
+    meta_usage: Option<MetaUsageCtx>,
+  ) -> Result<Self> {
     Ok(Self {
       backend,
       cache: CatalogCache::new(cap)?,
       table_lock_empty: table_lock::TableLockEmptyCache::default(),
+      meta_usage,
     })
+  }
+
+  /// Borrows the metadata usage context receiving committed catalog deltas.
+  #[inline]
+  pub fn meta_usage(&self) -> Option<&MetaUsageCtx> {
+    self.meta_usage.as_ref()
   }
 
   /// Borrows the storage backend.
@@ -404,38 +450,42 @@ impl<B: KvClient> Catalog<B> {
     primary: &[u8],
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    let tracked_li: Vec<(usize, &[u8])> = mutation_li
-      .iter()
-      .enumerate()
-      .filter(|(_, entry)| {
-        matches!(entry.op, MutOp::Put | MutOp::Delete) && catalog_meta_table(entry.key.as_slice())
-      })
-      .map(|(index, entry)| (index, entry.key.as_slice()))
-      .collect();
-    let mut read_key_li: Vec<&[u8]> = Vec::new();
-    let mut read_slot_li: Vec<usize> = Vec::new();
-    for (slot, (index, key)) in tracked_li.iter().enumerate() {
-      let entry = mutation_li.get(*index);
-      if entry.is_some_and(|entry| {
-        entry.op == MutOp::Put && entry.assertion == Some(Assertion::NotExist)
-      }) {
-        continue;
+    let delta_li = if self.meta_usage.is_some() {
+      let tracked_li: Vec<(usize, &[u8])> = mutation_li
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+          matches!(entry.op, MutOp::Put | MutOp::Delete) && catalog_meta_table(entry.key.as_slice())
+        })
+        .map(|(index, entry)| (index, entry.key.as_slice()))
+        .collect();
+      let mut read_key_li: Vec<&[u8]> = Vec::new();
+      let mut read_slot_li: Vec<usize> = Vec::new();
+      for (slot, (index, key)) in tracked_li.iter().enumerate() {
+        let entry = mutation_li.get(*index);
+        if entry.is_some_and(|entry| {
+          entry.op == MutOp::Put && entry.assertion == Some(Assertion::NotExist)
+        }) {
+          continue;
+        }
+        read_key_li.push(*key);
+        read_slot_li.push(slot);
       }
-      read_key_li.push(*key);
-      read_slot_li.push(slot);
-    }
-    let read_li = if read_key_li.is_empty() {
-      Vec::new()
+      let read_li = if read_key_li.is_empty() {
+        Vec::new()
+      } else {
+        self.get_li_at(&read_key_li, start_ts, budget).await?
+      };
+      let mut old_li = vec![None; tracked_li.len()];
+      for (slot, value) in read_slot_li.into_iter().zip(read_li) {
+        if let Some(old) = old_li.get_mut(slot) {
+          *old = value;
+        }
+      }
+      catalog_meta_delta_li(&mutation_li, &tracked_li, &old_li)
     } else {
-      self.get_li_at(&read_key_li, start_ts, budget).await?
+      Vec::new()
     };
-    let mut old_li = vec![None; tracked_li.len()];
-    for (slot, value) in read_slot_li.into_iter().zip(read_li) {
-      if let Some(old) = old_li.get_mut(slot) {
-        *old = value;
-      }
-    }
-    let delta_li = catalog_meta_delta_li(&mutation_li, &tracked_li, &old_li);
     let fut = commit_mutation_li_at(
       &self.backend,
       start_ts,
@@ -445,8 +495,10 @@ impl<B: KvClient> Catalog<B> {
       REQUEST_SOURCE,
     );
     let commit_ts = cold_stack(fut).await?;
-    for (org_id, db_id, delta) in delta_li {
-      record_meta_usage_delta(org_id, db_id, delta);
+    if let Some(meta_usage) = &self.meta_usage {
+      for (org_id, db_id, delta) in delta_li {
+        meta_usage.record(org_id, db_id, delta);
+      }
     }
     Ok(commit_ts)
   }

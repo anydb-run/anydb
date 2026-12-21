@@ -1,5 +1,8 @@
 //! Dense column append and bulk coprocessor decimal ingest for [`ColumnVec`].
 
+use core::mem::replace;
+use std::sync::OnceLock;
+
 use anydb_base::{Datum, SqlDecimal, SqlInterval};
 use anydb_tuple::decode_date_wire;
 use jiff::Timestamp;
@@ -400,6 +403,95 @@ impl ColumnVec {
     Ok(())
   }
 
+  /// Bulk-appends a fixed-scale `i64` decimal window into this lane.
+  pub(crate) fn push_decimal64_slice(
+    &mut self,
+    window: &[i64],
+    scale: i16,
+    start: usize,
+    bitmap: Option<&[u8]>,
+    numeric_scale: Option<u16>,
+  ) -> Result<()> {
+    let target_scale = numeric_scale.map(i64::from);
+    if target_scale.is_none_or(|target| target == i64::from(scale))
+      && let Self::Decimal64 {
+        buf,
+        scale: dst_scale,
+        cache,
+      } = self
+      && (buf.len() == 0 || *dst_scale == scale)
+    {
+      if buf.len() == 0 {
+        *dst_scale = scale;
+      }
+      push_copy_window(buf, window, start, bitmap);
+      cache.take();
+      return Ok(());
+    }
+    self.push_fixed_decimal_fallback(
+      window.iter().map(|&value| (i128::from(value), scale)),
+      start,
+      bitmap,
+      target_scale,
+    )
+  }
+
+  /// Bulk-appends a fixed-scale `i128` decimal window into this lane.
+  pub(crate) fn push_decimal128_slice(
+    &mut self,
+    window: &[i128],
+    scale: i16,
+    start: usize,
+    bitmap: Option<&[u8]>,
+    numeric_scale: Option<u16>,
+  ) -> Result<()> {
+    let target_scale = numeric_scale.map(i64::from);
+    if target_scale.is_none_or(|target| target == i64::from(scale))
+      && let Self::Decimal128 {
+        buf,
+        scale: dst_scale,
+        cache,
+      } = self
+      && (buf.len() == 0 || *dst_scale == scale)
+    {
+      if buf.len() == 0 {
+        *dst_scale = scale;
+      }
+      push_copy_window(buf, window, start, bitmap);
+      cache.take();
+      return Ok(());
+    }
+    self.push_fixed_decimal_fallback(
+      window.iter().map(|&value| (value, scale)),
+      start,
+      bitmap,
+      target_scale,
+    )
+  }
+
+  /// Pushes fixed decimal coefficients through the general scalar path.
+  fn push_fixed_decimal_fallback(
+    &mut self,
+    value_li: impl Iterator<Item = (i128, i16)>,
+    start: usize,
+    bitmap: Option<&[u8]>,
+    target_scale: Option<i64>,
+  ) -> Result<()> {
+    for (offset, (coef, scale)) in value_li.enumerate() {
+      if bitmap.is_some_and(|bm| copr_bm_is_null(bm, start.saturating_add(offset))) {
+        self.push_null()?;
+      } else {
+        let decimal = SqlDecimal::small(coef, scale);
+        let scaled = match target_scale {
+          Some(target) if i64::from(scale) != target => decimal.round(target),
+          _ => decimal,
+        };
+        self.push_datum(Datum::Numeric(&scaled))?;
+      }
+    }
+    Ok(())
+  }
+
   /// Appends selected rows of `src` straight into `self` without `Datum` tagging.
   pub(crate) fn append_lane(
     &mut self,
@@ -434,6 +526,28 @@ impl ColumnVec {
       (Self::TimeTz(dst), Self::TimeTz(src)) => append_fixed_dense(dst, src, row_cnt),
       (Self::Oid(dst), Self::Oid(src)) => append_fixed_dense(dst, src, row_cnt),
       (Self::Decimal(dst), Self::Decimal(src)) => append_decimal_dense(dst, src, row_cnt),
+      (
+        Self::Decimal64 { buf: dst, scale: dst_scale, cache },
+        Self::Decimal64 { buf: src, scale: src_scale, .. },
+      ) if *dst_scale == *src_scale || dst.len() == 0 => {
+        if dst.len() == 0 {
+          *dst_scale = *src_scale;
+        }
+        let result = append_fixed_dense(dst, src, row_cnt);
+        cache.take();
+        result
+      }
+      (
+        Self::Decimal128 { buf: dst, scale: dst_scale, cache },
+        Self::Decimal128 { buf: src, scale: src_scale, .. },
+      ) if *dst_scale == *src_scale || dst.len() == 0 => {
+        if dst.len() == 0 {
+          *dst_scale = *src_scale;
+        }
+        let result = append_fixed_dense(dst, src, row_cnt);
+        cache.take();
+        result
+      }
       (Self::Text(dst), Self::Text(src))
       | (Self::Bytea(dst), Self::Bytea(src))
       | (Self::Jsonb(dst), Self::Jsonb(src)) => append_byte_dense(dst, src, row_cnt),
@@ -453,7 +567,163 @@ impl ColumnVec {
   }
 }
 
+impl ColumnVec {
+  /// Appends a numeric value without boxing when a fixed-scale lane fits.
+  pub(super) fn push_numeric(&mut self, value: &SqlDecimal) -> Result<bool> {
+    match self {
+      Self::Decimal(buf) => {
+        buf.push(value.clone());
+        Ok(true)
+      }
+      Self::Decimal64 { .. } => self.push_numeric64(value),
+      Self::Decimal128 { .. } => self.push_numeric128(value),
+      _ => Ok(false),
+    }
+  }
+
+  /// Pushes into a `Decimal64` lane, promoting to 128 bits or legacy when needed.
+  fn push_numeric64(&mut self, value: &SqlDecimal) -> Result<bool> {
+    let Some((coef, value_scale)) = small_decimal_parts(value) else {
+      self.promote_decimal_to_legacy();
+      if let Self::Decimal(buf) = self {
+        buf.push(value.clone());
+      }
+      return Ok(true);
+    };
+    let digits = decimal_digits(coef);
+    if let Self::Decimal64 { buf, scale, cache } = self {
+      if buf.len() == 0 {
+        *scale = value_scale;
+        cache.take();
+      }
+      if *scale == value_scale
+        && value_scale <= 18
+        && digits <= 18
+        && let Ok(narrow) = i64::try_from(coef)
+      {
+        cache.take();
+        buf.push(narrow);
+        return Ok(true);
+      }
+    }
+    if matches!(self, Self::Decimal64 { scale, .. } if *scale == value_scale) && digits <= 38 {
+      self.promote_decimal64_to_128();
+      if let Self::Decimal128 { buf, cache, .. } = self {
+        cache.take();
+        buf.push(coef);
+      }
+      return Ok(true);
+    }
+    self.promote_decimal_to_legacy();
+    if let Self::Decimal(buf) = self {
+      buf.push(SqlDecimal::small(coef, value_scale));
+    }
+    Ok(true)
+  }
+
+  /// Pushes into a `Decimal128` lane, falling back to legacy on mismatch.
+  fn push_numeric128(&mut self, value: &SqlDecimal) -> Result<bool> {
+    let Some((coef, value_scale)) = small_decimal_parts(value) else {
+      self.promote_decimal_to_legacy();
+      if let Self::Decimal(buf) = self {
+        buf.push(value.clone());
+      }
+      return Ok(true);
+    };
+    if let Self::Decimal128 { buf, scale, cache } = self {
+      if buf.len() == 0 {
+        *scale = value_scale;
+        cache.take();
+      }
+      if *scale == value_scale && decimal_digits(coef) <= 38 {
+        cache.take();
+        buf.push(coef);
+        return Ok(true);
+      }
+    }
+    self.promote_decimal_to_legacy();
+    if let Self::Decimal(buf) = self {
+      buf.push(SqlDecimal::small(coef, value_scale));
+    }
+    Ok(true)
+  }
+
+  /// Converts a fixed 64-bit decimal lane into a 128-bit lane losslessly.
+  fn promote_decimal64_to_128(&mut self) {
+    let (ty, old, scale) = match self {
+      Self::Decimal64 { buf, scale, .. } => (
+        buf.ty,
+        replace(buf, FixedBuf::with_capacity(buf.ty, 0)),
+        *scale,
+      ),
+      _ => return,
+    };
+    let mut next = FixedBuf::with_capacity(ty, old.len());
+    for (row, &value) in old.value_li.iter().enumerate() {
+      if old.is_null(row) {
+        push_fixed_null(&mut next, 0_i128);
+      } else {
+        next.push(i128::from(value));
+      }
+    }
+    *self = Self::Decimal128 {
+      buf: next,
+      scale,
+      cache: OnceLock::new(),
+    };
+  }
+
+}
+
+/// Extracts the inline coefficient and scale from a finite `SqlDecimal`.
+fn small_decimal_parts(value: &SqlDecimal) -> Option<(i128, i16)> {
+  match value {
+    SqlDecimal::Small(small) => Some((small.coef(), small.scale())),
+    _ => None,
+  }
+}
+
+/// Counts decimal digits in a signed coefficient.
+fn decimal_digits(coef: i128) -> u32 {
+  let magnitude = coef.unsigned_abs();
+  if magnitude == 0 { 1 } else { magnitude.ilog10() + 1 }
+}
+
 impl DataChunk {
+  /// Bulk-appends a fixed-scale `i64` decimal slice into lane `col`.
+  pub(crate) fn push_decimal64_slice(
+    &mut self,
+    col: usize,
+    window: &[i64],
+    scales: (i16, Option<u16>),
+    start: usize,
+    bitmap: Option<&[u8]>,
+  ) -> Result<()> {
+    let (scale, numeric_scale) = scales;
+    self
+      .col_li
+      .get_mut(col)
+      .ok_or(Error::RowWidth)?
+      .push_decimal64_slice(window, scale, start, bitmap, numeric_scale)
+  }
+
+  /// Bulk-appends a fixed-scale `i128` decimal slice into lane `col`.
+  pub(crate) fn push_decimal128_slice(
+    &mut self,
+    col: usize,
+    window: &[i128],
+    scales: (i16, Option<u16>),
+    start: usize,
+    bitmap: Option<&[u8]>,
+  ) -> Result<()> {
+    let (scale, numeric_scale) = scales;
+    self
+      .col_li
+      .get_mut(col)
+      .ok_or(Error::RowWidth)?
+      .push_decimal128_slice(window, scale, start, bitmap, numeric_scale)
+  }
+
   /// Bulk-appends a signed wire window into lane `col` when its type matches.
   pub(crate) fn push_i64_slice(
     &mut self,

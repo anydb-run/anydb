@@ -10,14 +10,12 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  EngineKind, OrgId, PrefixRange, TimeoutBudget, TimeoutCeiling, Tso, next_key,
-};
+use anydb_base::{EngineKind, OrgId, PrefixRange, TimeoutBudget, TimeoutCeiling, Tso, next_key};
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{REQUEST_SOURCE, TiKvOrgStore, is_conflict, retry_cas};
+use super::{OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore, is_conflict, retry_cas};
 
 mod member;
 mod meta;
@@ -54,7 +52,7 @@ fn insert_org(meta: &OrgMeta, main_key: &[u8], name_key: &[u8]) -> Result<Vec<Mu
   ])
 }
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Upserts one org primary row and its routing-name index.
   ///
   /// A rename deletes the old index row and inserts the new one with
@@ -528,5 +526,4 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       .await?;
     Ok(Some(Tso::new(commit_ts)))
   }
-
 }

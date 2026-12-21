@@ -491,7 +491,7 @@ impl<B: KvClient> SharedTableLock<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Self> {
-    let catalog = Catalog::new(backend)?;
+    let catalog = Catalog::without_metering(backend)?;
     let scope = TableLockScope {
       org_id: meta.org_id.get(),
       db_id: meta.db_id.get(),

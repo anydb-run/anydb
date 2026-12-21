@@ -35,9 +35,7 @@ fn anchor_usage_key_api() {
   let _ = usage_key::raw_hour_range;
   let _ = usage_key::raw_retention_range;
   let _ = usage_key::meta_ledger_key;
-  let _ = usage_key::meta_hourly_key;
   let _ = usage_key::decode_meta_ledger_key;
-  let _ = usage_key::decode_meta_hourly_key;
   let _ = usage_key::decode_meta_hour;
   let _ = usage_key::meta_hour_range;
   let _ = usage_key::meta_retention_range;
@@ -170,7 +168,9 @@ pub(super) async fn step_usage_task<B: KvClient>(
     None
   } else {
     let seq_key = usage_seq_key(task);
-    let page_seq = read_page_seq(backend, &seq_key, budget).await?.saturating_add(1);
+    let page_seq = read_page_seq(backend, &seq_key, budget)
+      .await?
+      .saturating_add(1);
     Some((
       usage_raw_row(task, db_id, at_hour, sign, page_byte, page_seq),
       seq_key,
@@ -182,9 +182,8 @@ pub(super) async fn step_usage_task<B: KvClient>(
   } else {
     let mut updated = task.clone();
     updated.range_li = remaining;
-    let mut mutation_li = vec![
-      MutationEntry::put(task_key, &updated.encode()?).with_assertion(Assertion::Exist),
-    ];
+    let mut mutation_li =
+      vec![MutationEntry::put(task_key, &updated.encode()?).with_assertion(Assertion::Exist)];
     if let Some(((key, value), seq_key, page_seq)) = raw {
       mutation_li.push(MutationEntry::put(&key, &value));
       mutation_li.push(MutationEntry::put(&seq_key, &page_seq.to_be_bytes()));
@@ -212,7 +211,7 @@ async fn finish_task<B: KvClient>(
     MutationEntry::delete(&done_key),
     MutationEntry::delete(&seq_key),
   ];
-  if let Some(((key, value), _, _)) = raw {
+  if let Some(((key, value), ..)) = raw {
     mutation_li.push(MutationEntry::put(&key, &value));
   }
   match commit_mutation_li(backend, mutation_li, task_key, budget, "internal_ddl").await {

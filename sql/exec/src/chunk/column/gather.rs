@@ -4,6 +4,8 @@
 //! null-bitmap checks hoisted out of the row loop, avoiding the per-row
 //! `datum()` -> `into_owned()` -> `try_push()` -> `push_datum()` dispatch.
 
+use std::sync::OnceLock;
+
 use anydb_base::{OwnedDatum, SqlDecimal};
 
 use super::{
@@ -434,6 +436,91 @@ fn gather_decimal_chunks(
   Ok(())
 }
 
+/// Gathers optional `Decimal64` rows when every source shares the scale.
+fn gather_decimal64_chunks(
+  dst: &mut FixedBuf<i64>,
+  scale: &mut i16,
+  src_li: &[&ColumnVec],
+  hit_li: &[Option<(u32, u32)>],
+) -> Result<bool> {
+  let mut typed = Vec::with_capacity(src_li.len());
+  for &src in src_li {
+    match src {
+      ColumnVec::Decimal64 {
+        buf,
+        scale: other,
+        ..
+      } if dst.len() == 0 || *other == *scale => typed.push((buf, *other)),
+      _ => return Ok(false),
+    }
+  }
+  let Some(&(_, source_scale)) = typed.first() else {
+    return Ok(false);
+  };
+  if typed.iter().any(|(_, other)| *other != source_scale) {
+    return Ok(false);
+  }
+  if dst.len() == 0 {
+    *scale = source_scale;
+  }
+  let typed: Vec<&FixedBuf<i64>> = typed.into_iter().map(|(buf, _)| buf).collect();
+  gather_fixed_chunks(dst, &typed, hit_li)?;
+  Ok(true)
+}
+
+/// Gathers optional `Decimal128` rows when every source shares the scale.
+fn gather_decimal128_chunks(
+  dst: &mut FixedBuf<i128>,
+  scale: &mut i16,
+  src_li: &[&ColumnVec],
+  hit_li: &[Option<(u32, u32)>],
+) -> Result<bool> {
+  let mut typed = Vec::with_capacity(src_li.len());
+  for &src in src_li {
+    match src {
+      ColumnVec::Decimal128 {
+        buf,
+        scale: other,
+        ..
+      } if dst.len() == 0 || *other == *scale => typed.push((buf, *other)),
+      _ => return Ok(false),
+    }
+  }
+  let Some(&(_, source_scale)) = typed.first() else {
+    return Ok(false);
+  };
+  if typed.iter().any(|(_, other)| *other != source_scale) {
+    return Ok(false);
+  }
+  if dst.len() == 0 {
+    *scale = source_scale;
+  }
+  let typed: Vec<&FixedBuf<i128>> = typed.into_iter().map(|(buf, _)| buf).collect();
+  gather_fixed_chunks(dst, &typed, hit_li)?;
+  Ok(true)
+}
+
+/// Lazily materializes borrowed legacy decimals for a fixed decimal lane.
+pub(super) fn fixed_decimal_cache<'a, T: Copy + Into<i128>>(
+  cache: &'a OnceLock<Vec<SqlDecimal>>,
+  value_li: &[T],
+  scale: i16,
+) -> &'a [SqlDecimal] {
+  cache.get_or_init(|| {
+    value_li
+      .iter()
+      .map(|value| SqlDecimal::small((*value).into(), scale))
+      .collect()
+  })
+}
+
+/// Reports heap bytes held by a materialized fixed-decimal borrow cache.
+pub(super) fn fixed_decimal_cache_byte_len(cache: &OnceLock<Vec<SqlDecimal>>) -> usize {
+  cache
+    .get()
+    .map_or(0, |value_li| value_li.capacity().saturating_mul(size_of::<SqlDecimal>()))
+}
+
 /// Gathers owned rows directly without `Datum`.
 fn gather_owned_rows(dst: &mut OwnedBuf, src: &OwnedBuf, row_li: &[u32]) -> Result<()> {
   dst.value_li.reserve(row_li.len());
@@ -514,8 +601,11 @@ impl ColumnVec {
     if row_cnt == 0 {
       return Ok(());
     }
-    if let Self::Decimal(buf) = self {
-      buf.value_li.reserve(row_cnt);
+    match self {
+      Self::Decimal(buf) => buf.value_li.reserve(row_cnt),
+      Self::Decimal64 { buf, .. } => buf.value_li.reserve(row_cnt),
+      Self::Decimal128 { buf, .. } => buf.value_li.reserve(row_cnt),
+      _ => {}
     }
     for _ in 0..row_cnt {
       self.push_null()?;
@@ -550,6 +640,72 @@ impl ColumnVec {
       (Self::TimeTz(dst), Self::TimeTz(src)) => gather_fixed_rows(dst, src, row_li),
       (Self::Oid(dst), Self::Oid(src)) => gather_fixed_rows(dst, src, row_li),
       (Self::Decimal(dst), Self::Decimal(src)) => gather_decimal_rows(dst, src, row_li),
+      (
+        Self::Decimal64 {
+          buf: dst,
+          scale: dst_scale,
+          cache,
+        },
+        Self::Decimal64 {
+          buf: src,
+          scale: src_scale,
+          ..
+        },
+      ) if *dst_scale == *src_scale => {
+        let result = gather_fixed_rows(dst, src, row_li);
+        cache.take();
+        result
+      }
+      (
+        Self::Decimal64 {
+          buf: dst,
+          scale: dst_scale,
+          cache,
+        },
+        Self::Decimal64 {
+          buf: src,
+          scale: src_scale,
+          ..
+        },
+      ) if dst.len() == 0 => {
+        *dst_scale = *src_scale;
+        let result = gather_fixed_rows(dst, src, row_li);
+        cache.take();
+        result
+      }
+      (
+        Self::Decimal128 {
+          buf: dst,
+          scale: dst_scale,
+          cache,
+        },
+        Self::Decimal128 {
+          buf: src,
+          scale: src_scale,
+          ..
+        },
+      ) if *dst_scale == *src_scale => {
+        let result = gather_fixed_rows(dst, src, row_li);
+        cache.take();
+        result
+      }
+      (
+        Self::Decimal128 {
+          buf: dst,
+          scale: dst_scale,
+          cache,
+        },
+        Self::Decimal128 {
+          buf: src,
+          scale: src_scale,
+          ..
+        },
+      ) if dst.len() == 0 => {
+        *dst_scale = *src_scale;
+        let result = gather_fixed_rows(dst, src, row_li);
+        cache.take();
+        result
+      }
       (Self::Text(dst), Self::Text(src))
       | (Self::Bytea(dst), Self::Bytea(src))
       | (Self::Jsonb(dst), Self::Jsonb(src)) => gather_byte_rows(dst, src, row_li),
@@ -607,6 +763,18 @@ impl ColumnVec {
       Self::TimeTz(dst) => gather_chunks_arm!(dst, src_li, hit_li, TimeTz, gather_fixed_chunks),
       Self::Oid(dst) => gather_chunks_arm!(dst, src_li, hit_li, Oid, gather_fixed_chunks),
       Self::Decimal(dst) => gather_chunks_arm!(dst, src_li, hit_li, Decimal, gather_decimal_chunks),
+      Self::Decimal64 { buf, scale, cache } => {
+        if gather_decimal64_chunks(buf, scale, src_li, hit_li)? {
+          cache.take();
+          return Ok(());
+        }
+      }
+      Self::Decimal128 { buf, scale, cache } => {
+        if gather_decimal128_chunks(buf, scale, src_li, hit_li)? {
+          cache.take();
+          return Ok(());
+        }
+      }
       Self::Text(dst) => gather_chunks_arm!(dst, src_li, hit_li, Text, gather_byte_chunks),
       Self::Bytea(dst) => gather_chunks_arm!(dst, src_li, hit_li, Bytea, gather_byte_chunks),
       Self::Jsonb(dst) => gather_chunks_arm!(dst, src_li, hit_li, Jsonb, gather_byte_chunks),

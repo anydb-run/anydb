@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Tier-1 SQL, row, completion-tag and SQLSTATE parity against PostgreSQL 19.
 //!
 //! Every statement is executed through the real

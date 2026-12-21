@@ -2,8 +2,10 @@
 
 use core::mem::replace;
 
+use anydb_base::next_key;
 use anydb_copr::{column_ref, int_literal};
 use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
+use anydb_store::row_prefix;
 use anydb_tuple::{decode_i64, encode_i64};
 use prost::Message as _;
 
@@ -81,8 +83,34 @@ pub(crate) enum ProbeFilterPred {
 
 /// Maximum total encoded bytes allowed for all pushed probe filter expressions.
 pub(crate) const RUNTIME_FILTER_MAX_BYTE: usize = 16 * 1024;
-/// Maximum integer value span emitted as a `Geint`/`Leint` range filter.
-pub(crate) const RUNTIME_FILTER_MAX_RANGE_SPAN: u64 = 1024;
+/// Maximum fraction of a value domain a pushed range filter may cover.
+const RANGE_COVERAGE_DENOMINATOR: u64 = 2;
+
+/// Whether a range filter covers a small enough part of its SQL type domain.
+///
+/// The executor has no per-table histogram at this layer, so the declared
+/// type width is a deterministic cardinality proxy: ranges spanning most of
+/// their domain prune almost nothing and stay out of the DAG.
+pub(crate) fn runtime_filter_range_admitted(sql_ty: SqlType, span: u64) -> bool {
+  if sql_ty == SqlType::Date {
+    return false;
+  }
+  let Some(domain_span) = runtime_filter_domain_span(sql_ty) else {
+    return true;
+  };
+  span <= domain_span / RANGE_COVERAGE_DENOMINATOR
+}
+
+fn runtime_filter_domain_span(sql_ty: SqlType) -> Option<u64> {
+  match sql_ty {
+    SqlType::Int1 | SqlType::Uint1 => Some(u64::from(u8::MAX)),
+    SqlType::Int2 | SqlType::Uint2 => Some(u64::from(u16::MAX)),
+    SqlType::Int4 | SqlType::Uint4 | SqlType::Oid => Some(u64::from(u32::MAX)),
+    SqlType::Int8 | SqlType::Uint8 | SqlType::Timestamp | SqlType::TimestampTz => Some(u64::MAX),
+    SqlType::Time => Some(24 * 60 * 60 * 1_000_000),
+    _ => None,
+  }
+}
 
 /// TiKV coprocessor DAG pull.
 ///
@@ -285,8 +313,11 @@ impl<B: KvClient> TiKvDagExec<B> {
   /// `Selection` above its scan leaf.
   ///
   /// Returns `false` when the stream has already started or when the DAG shape
-  /// contains a blocking operator (`Aggregation`, `TopN`, `Limit`) where a
-  /// scan-level filter would alter query semantics.
+  /// contains a blocking operator (`TopN`, `Limit`) where a scan-level filter
+  /// would alter query semantics. A root `Aggregation` is accepted when every
+  /// pushed predicate maps to a direct `GROUP BY` input column, because
+  /// removing complete non-matching groups preserves every retained group's
+  /// aggregate inputs.
   pub(crate) fn inject_runtime_filter(&mut self, pred_li: &[ProbeFilterPred]) -> bool {
     if pred_li.is_empty()
       || self.stream.is_some()
@@ -298,15 +329,12 @@ impl<B: KvClient> TiKvDagExec<B> {
     let Some(scan_col_cnt) = scan_col_cnt_of(&self.plan.root) else {
       return false;
     };
-    let proj_expr_li = match &self.plan.root {
-      ExecNode::Projection { expr_li, .. } => Some(expr_li.as_slice()),
-      _ => None,
-    };
     let mut cond_li: Vec<Expr> = Vec::new();
     let mut used_byte = 0usize;
+    let mut pk_bound: Option<(i64, i64, i64)> = None;
     for pred in pred_li {
       let Some(built_li) =
-        build_probe_filter_expr_li(pred, &self.out_ty, proj_expr_li, scan_col_cnt)
+        build_probe_filter_expr_li(pred, &self.out_ty, &self.plan.root, scan_col_cnt)
       else {
         continue;
       };
@@ -321,7 +349,7 @@ impl<B: KvClient> TiKvDagExec<B> {
           continue;
         };
         let Some(fallback_li) =
-          build_probe_filter_expr_li(&fallback, &self.out_ty, proj_expr_li, scan_col_cnt)
+          build_probe_filter_expr_li(&fallback, &self.out_ty, &self.plan.root, scan_col_cnt)
         else {
           continue;
         };
@@ -333,10 +361,20 @@ impl<B: KvClient> TiKvDagExec<B> {
           continue;
         }
         used_byte = used_byte.saturating_add(fallback_byte);
+        if let Some((table_id, min, max)) =
+          pk_range_for_pred(&self.plan.root, &fallback, &self.out_ty, scan_col_cnt)
+        {
+          accumulate_pk_bound(&mut pk_bound, table_id, min, max);
+        }
         cond_li.extend(fallback_li);
         continue;
       }
       used_byte = used_byte.saturating_add(pred_byte);
+      if let Some((table_id, min, max)) =
+        pk_range_for_pred(&self.plan.root, pred, &self.out_ty, scan_col_cnt)
+      {
+        accumulate_pk_bound(&mut pk_bound, table_id, min, max);
+      }
       cond_li.extend(built_li);
     }
     if cond_li.is_empty() {
@@ -354,7 +392,54 @@ impl<B: KvClient> TiKvDagExec<B> {
     };
     let root = replace(&mut self.plan.root, dummy);
     self.plan.root = attach_selection_above_scan(root, cond_li);
+    if let Some((table_id, min, max)) = pk_bound {
+      self.narrow_primary_range(table_id, min, max);
+    }
     true
+  }
+
+  /// Intersects the physical row spans with the primary-key bounds of a
+  /// pushed runtime filter so unrelated Regions are never contacted.
+  fn narrow_primary_range(&mut self, table_id: i64, min: i64, max: i64) {
+    let prefix = row_prefix(table_id);
+    if !self
+      .range_li
+      .iter()
+      .any(|(start, end)| start.starts_with(&prefix) || end.starts_with(&prefix))
+    {
+      return;
+    }
+    if min > max {
+      self.range_li.clear();
+      self.range_index = 0;
+      self.cursor.clear();
+      return;
+    }
+    let mut low_key = prefix.clone();
+    low_key.extend_from_slice(&encode_i64(min));
+    let mut high_key = prefix;
+    high_key.extend_from_slice(&encode_i64(max));
+    let high_excl = next_key(&high_key);
+    let mut narrowed = Vec::with_capacity(self.range_li.len());
+    for (start, end) in &self.range_li {
+      let new_start = if start.as_slice() < low_key.as_slice() {
+        low_key.clone()
+      } else {
+        start.clone()
+      };
+      let new_end =
+        if end.is_empty() || end.as_slice() > high_excl.as_slice() {
+          high_excl.clone()
+        } else {
+          end.clone()
+        };
+      if new_start < new_end {
+        narrowed.push((new_start, new_end));
+      }
+    }
+    self.range_li = narrowed;
+    self.range_index = 0;
+    self.cursor = self.range_start();
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
@@ -487,7 +572,8 @@ fn scan_col_cnt_of(root: &ExecNode) -> Option<usize> {
       },
       _ => None,
     },
-    ExecNode::Aggregation { .. } | ExecNode::TopN { .. } | ExecNode::Limit { .. } => None,
+    ExecNode::Aggregation { child, .. } => scan_col_cnt_of(child),
+    ExecNode::TopN { .. } | ExecNode::Limit { .. } => None,
   }
 }
 
@@ -507,6 +593,17 @@ fn attach_selection_above_scan(node: ExecNode, cond_li: Vec<Expr>) -> ExecNode {
       expr_li,
       child: Box::new(attach_selection_above_scan(*child, cond_li)),
     },
+    ExecNode::Aggregation {
+      group_by_li,
+      agg_func_li,
+      streamed,
+      child,
+    } => ExecNode::Aggregation {
+      group_by_li,
+      agg_func_li,
+      streamed,
+      child: Box::new(attach_selection_above_scan(*child, cond_li)),
+    },
     scan => ExecNode::Selection {
       condition_li: cond_li,
       child: Box::new(scan),
@@ -515,10 +612,10 @@ fn attach_selection_above_scan(node: ExecNode, cond_li: Vec<Expr>) -> ExecNode {
 }
 
 fn resolve_scan_col(
+  root: &ExecNode,
   probe_col: usize,
   sql_ty: SqlType,
   out_ty: &[SqlType],
-  proj_expr_li: Option<&[Expr]>,
   scan_col_cnt: usize,
 ) -> Option<(u32, SqlType)> {
   let target_ty = out_ty.get(probe_col).copied()?;
@@ -527,21 +624,153 @@ fn resolve_scan_col(
   {
     return None;
   }
-  let scan_col = match proj_expr_li {
-    Some(expr_li) => {
-      let expr = expr_li.get(probe_col)?;
-      if expr.tp != ExprType::ColumnRef as i32 {
-        return None;
-      }
-      usize::try_from(decode_i64(&expr.val).ok()?).ok()?
-    }
-    None => probe_col,
-  };
+  let scan_col = resolve_dag_column(root, probe_col)?;
   if scan_col >= scan_col_cnt {
     return None;
   }
   let slot = u32::try_from(scan_col).ok()?;
   Some((slot, target_ty))
+}
+
+fn resolve_dag_column(node: &ExecNode, slot: usize) -> Option<usize> {
+  match node {
+    ExecNode::TableScan { column_li, .. } | ExecNode::IndexScan { column_li, .. } => {
+      (slot < column_li.len()).then_some(slot)
+    }
+    ExecNode::Selection { child, .. } => resolve_dag_column(child, slot),
+    ExecNode::Projection { expr_li, child } => {
+      let expr = expr_li.get(slot)?;
+      if expr.tp != ExprType::ColumnRef as i32 {
+        return None;
+      }
+      let inner = usize::try_from(decode_i64(&expr.val).ok()?).ok()?;
+      resolve_dag_column(child, inner)
+    }
+    ExecNode::Aggregation {
+      group_by_li,
+      agg_func_li,
+      child,
+      ..
+    } => {
+      let agg_cnt = aggregation_agg_out_cnt(agg_func_li);
+      let group_idx = slot.checked_sub(agg_cnt)?;
+      let expr = group_by_li.get(group_idx)?;
+      if expr.tp != ExprType::ColumnRef as i32 {
+        return None;
+      }
+      let inner = usize::try_from(decode_i64(&expr.val).ok()?).ok()?;
+      resolve_dag_column(child, inner)
+    }
+    ExecNode::TopN { .. } | ExecNode::Limit { .. } => None,
+  }
+}
+
+fn aggregation_agg_out_cnt(agg_func_li: &[Expr]) -> usize {
+  agg_func_li
+    .iter()
+    .map(|expr| usize::from(expr.tp != ExprType::Avg as i32) + 1)
+    .sum()
+}
+
+fn dag_table_scan(node: &ExecNode) -> Option<&ExecNode> {
+  match node {
+    ExecNode::TableScan { .. } | ExecNode::IndexScan { .. } => Some(node),
+    ExecNode::Selection { child, .. }
+    | ExecNode::Projection { child, .. }
+    | ExecNode::Aggregation { child, .. } => dag_table_scan(child),
+    ExecNode::TopN { .. } | ExecNode::Limit { .. } => None,
+  }
+}
+
+fn primary_handle_table_id(root: &ExecNode, slot: u32) -> Option<i64> {
+  let Some(ExecNode::TableScan {
+    table_id,
+    column_li,
+    ..
+  }) = dag_table_scan(root)
+  else {
+    return None;
+  };
+  let column = column_li.get(usize::try_from(slot).ok()?)?;
+  column.pk_handle.then_some(*table_id)
+}
+
+fn signed_pred_bound(pred: &ProbeFilterPred) -> Option<(i64, i64)> {
+  match pred {
+    ProbeFilterPred::Eq {
+      value: ProbeFilterValue::Int(value),
+      ..
+    } => Some((*value, *value)),
+    ProbeFilterPred::Range {
+      min: ProbeFilterValue::Int(min),
+      max: ProbeFilterValue::Int(max),
+      ..
+    } => Some((*min, *max)),
+    ProbeFilterPred::InSet { value_li, .. } => {
+      let mut iter = value_li.iter();
+      let ProbeFilterValue::Int(mut min) = *iter.next()? else {
+        return None;
+      };
+      let mut max = min;
+      for value in iter {
+        let ProbeFilterValue::Int(v) = *value else {
+          return None;
+        };
+        min = min.min(v);
+        max = max.max(v);
+      }
+      Some((min, max))
+    }
+    ProbeFilterPred::AlwaysFalse
+    | ProbeFilterPred::Eq {
+      value: ProbeFilterValue::Uint(_),
+      ..
+    }
+    | ProbeFilterPred::Range {
+      min: ProbeFilterValue::Uint(_),
+      ..
+    }
+    | ProbeFilterPred::Range {
+      max: ProbeFilterValue::Uint(_),
+      ..
+    } => None,
+  }
+}
+
+fn pk_range_for_pred(
+  root: &ExecNode,
+  pred: &ProbeFilterPred,
+  out_ty: &[SqlType],
+  scan_col_cnt: usize,
+) -> Option<(i64, i64, i64)> {
+  let (probe_col, sql_ty) = match pred {
+    ProbeFilterPred::AlwaysFalse => return None,
+    ProbeFilterPred::Eq {
+      probe_col, sql_ty, ..
+    }
+    | ProbeFilterPred::Range {
+      probe_col, sql_ty, ..
+    }
+    | ProbeFilterPred::InSet {
+      probe_col, sql_ty, ..
+    } => (*probe_col, *sql_ty),
+  };
+  let (slot, _) = resolve_scan_col(root, probe_col, sql_ty, out_ty, scan_col_cnt)?;
+  let table_id = primary_handle_table_id(root, slot)?;
+  let (min, max) = signed_pred_bound(pred)?;
+  Some((table_id, min, max))
+}
+
+fn accumulate_pk_bound(
+  bound: &mut Option<(i64, i64, i64)>,
+  table_id: i64,
+  min: i64,
+  max: i64,
+) {
+  *bound = Some(match *bound {
+    Some((cur_table, cur_min, cur_max)) => (cur_table, cur_min.max(min), cur_max.min(max)),
+    None => (table_id, min, max),
+  });
 }
 
 fn rf_literal_expr(value: ProbeFilterValue, sql_ty: SqlType) -> Expr {
@@ -645,7 +874,7 @@ fn inset_range_fallback(pred: &ProbeFilterPred) -> Option<ProbeFilterPred> {
         min = min.min(v);
         max = max.max(v);
       }
-      if max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+      if !runtime_filter_range_admitted(*sql_ty, max.abs_diff(min)) {
         return None;
       }
       Some(ProbeFilterPred::Range {
@@ -664,7 +893,7 @@ fn inset_range_fallback(pred: &ProbeFilterPred) -> Option<ProbeFilterPred> {
         min = min.min(v);
         max = max.max(v);
       }
-      if max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+      if !runtime_filter_range_admitted(*sql_ty, max.abs_diff(min)) {
         return None;
       }
       Some(ProbeFilterPred::Range {
@@ -680,7 +909,7 @@ fn inset_range_fallback(pred: &ProbeFilterPred) -> Option<ProbeFilterPred> {
 fn build_probe_filter_expr_li(
   pred: &ProbeFilterPred,
   out_ty: &[SqlType],
-  proj_expr_li: Option<&[Expr]>,
+  root: &ExecNode,
   scan_col_cnt: usize,
 ) -> Option<Vec<Expr>> {
   match pred {
@@ -694,7 +923,7 @@ fn build_probe_filter_expr_li(
       value,
     } => {
       let (slot, target_ty) =
-        resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
+        resolve_scan_col(root, *probe_col, *sql_ty, out_ty, scan_col_cnt)?;
       Some(vec![rf_scalar_expr(
         ScalarFuncSig::Eqint,
         vec![
@@ -710,7 +939,7 @@ fn build_probe_filter_expr_li(
       max,
     } => {
       let (slot, target_ty) =
-        resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
+        resolve_scan_col(root, *probe_col, *sql_ty, out_ty, scan_col_cnt)?;
       let col = rf_column_ref(slot, target_ty);
       Some(vec![
         rf_scalar_expr(
@@ -729,7 +958,7 @@ fn build_probe_filter_expr_li(
       value_li,
     } => {
       let (slot, target_ty) =
-        resolve_scan_col(*probe_col, *sql_ty, out_ty, proj_expr_li, scan_col_cnt)?;
+        resolve_scan_col(root, *probe_col, *sql_ty, out_ty, scan_col_cnt)?;
       let col = rf_column_ref(slot, target_ty);
       Some(vec![build_balanced_or(&col, target_ty, value_li)?])
     }

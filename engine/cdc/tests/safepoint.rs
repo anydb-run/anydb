@@ -8,14 +8,23 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration, service_id_wide};
 use anydb_kv::{
-  GcBarrier, GcCoordinator, GcLeaseStamp, GcLockCfg, GcPd, GcResolveReq, GcState, KvError,
-  KvResult, NoGcLockStore, NoLeaseGuard, TxnSafePointAdvance,
+  GcBarrier, GcCoordinator, GcLeaseGuard, GcLeaseStamp, GcLockCfg, GcPd, GcResolveReq, GcState,
+  KvError, KvResult, TxnSafePointAdvance,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::{MemoryGcLockStore, MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AllowLeaseGuard;
+
+impl GcLeaseGuard for AllowLeaseGuard {
+  async fn verify_lease(&self, _stamp: GcLeaseStamp, _budget: TimeoutBudget) -> KvResult<bool> {
+    Ok(true)
+  }
+}
 
 /// PD stand-in that rejects a barrier below its transaction safe point.
 struct StrictGcPd {
@@ -333,8 +342,8 @@ fn cdc_barrier_clamps_txn_safe_point_and_lock_resolution_max_version() -> TestRe
             owner_id: [0_u8; 16],
             lease_epoch: 0,
           },
-          guard: &NoLeaseGuard,
-          store: &NoGcLockStore,
+          guard: &AllowLeaseGuard,
+          store: &MemoryGcLockStore::new(),
           range_start: Vec::new(),
           range_end: Vec::new(),
           cfg: GcLockCfg::default(),

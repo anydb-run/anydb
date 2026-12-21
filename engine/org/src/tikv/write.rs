@@ -14,7 +14,7 @@ use anydb_base::{EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso, nex
 use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
-use super::{REQUEST_SOURCE, TiKvOrgStore, retry_cas};
+use super::{OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore, retry_cas};
 use crate::{
   Error,
   destroy::{finish_org_destroy, has_org_destroy_hook, prepare_org_destroy},
@@ -34,7 +34,7 @@ mod task;
 pub use task::OrgDestroyPage;
 use task::*;
 
-impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Records the durable deletion intent and freezes the org before callers run
   /// irreversible work that precedes the org directory removal.
   ///
@@ -677,4 +677,3 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     }
   }
 }
-

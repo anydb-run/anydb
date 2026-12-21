@@ -75,17 +75,11 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
       copr,
       plan,
     )));
-    let event_li = Rc::new(RefCell::new(Vec::new()));
-    let sink_event_li = Rc::clone(&event_li);
-    set_meta_usage_sink(Some(Rc::new(move |org_id, db_id, delta| {
-      sink_event_li.borrow_mut().push((org_id, db_id, delta));
-    })));
     let chunk = pull(
       &mut exec,
       &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()),
     )
     .await?;
-    set_meta_usage_sink(None);
     assert!(chunk.is_none());
 
     let PhysExec::Analyze(analyze) = &exec else {
@@ -123,7 +117,7 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     }
     .ok_or("missing SYS_STATS row")?;
     {
-      let events = event_li.borrow();
+      let events = analyze.meta_usage().take();
       assert!(!events.is_empty());
       assert!(
         events

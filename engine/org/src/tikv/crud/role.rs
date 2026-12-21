@@ -61,7 +61,7 @@ pub(super) fn parse_role_user_index_key(key: &[u8]) -> Option<(OrgId, UserId, En
   ))
 }
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Creates one role primary row and its name index atomically.
   pub async fn create_role(&self, role: &OrgRole, budget: TimeoutBudget) -> Result<Tso> {
     if role.user_id.is_some() {

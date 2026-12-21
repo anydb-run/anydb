@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r22p6: `compile_dag_plan` recursive `Project` arithmetic inlining and
 //! end-to-end mixed `AVG`/`SUM`/`COUNT`/`MIN`/`MAX` parity with unpushed execution.
 

@@ -6,7 +6,7 @@
 
 use anydb_kv::{KvClient, TiKvClient};
 
-use super::TiKvOrgStore;
+use super::{OrgMetaRecorder, TiKvOrgStore};
 
 /// Client that can be rebound to one default TiKV resource group.
 pub trait ResourceGroupClient: KvClient {
@@ -20,16 +20,20 @@ impl ResourceGroupClient for TiKvClient {
   }
 }
 
-impl<B: ResourceGroupClient> TiKvOrgStore<B> {
+impl<B: ResourceGroupClient, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Pins every request of this store to `resource_group`.
   ///
   /// Empty names are normalized by the underlying client; callers pass the
   /// already validated internal resource group of the server configuration.
   #[must_use]
   pub fn with_resource_group(self, resource_group: &str) -> Self {
-    let Self { backend } = self;
+    let Self {
+      backend,
+      meta_usage,
+    } = self;
     Self {
       backend: backend.with_resource_group(resource_group),
+      meta_usage,
     }
   }
 }

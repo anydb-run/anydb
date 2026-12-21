@@ -1,7 +1,7 @@
 //! DDL GC lock-resolution integration with durable `SYS_GC_LEASE` fencing.
 
 use anydb_base::{KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
-use anydb_catalog::Catalog;
+use anydb_catalog::{Catalog, SYS_GC_LEASE, table_prefix_with};
 use anydb_ddl::{Error as DdlError, GcAdvance, GcQueue, GcRoute, GcRun, GcTarget, table_range};
 use anydb_kv::{ConfirmedEnd, GcBound, GcCoordinator, GcLeaseStamp, GcLockCfg, KvError};
 use anydb_kv_mock::MockCluster;
@@ -31,6 +31,61 @@ fn ddl_gc_without_lease_row_is_rejected() -> TestResult {
     assert!(
       matches!(&err, DdlError::Kv(KvError::RegionError(msg)) if msg.contains("lease lost")),
       "unexpected missing-lease error: {err}"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn ddl_gc_lock_progress_rejects_oversize_decode() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let ks = codec.id().get();
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let mut key = table_prefix_with(SYS_GC_LEASE, 1 + 4);
+    key.push(b'p');
+    key.extend_from_slice(&ks.to_be_bytes());
+    let physical = codec.pack_key(&key);
+
+    let mut hdr = Vec::new();
+    hdr.push(1_u8);
+    hdr.extend_from_slice(&ks.to_be_bytes());
+    hdr.extend_from_slice(&1_u64.to_be_bytes());
+    hdr.extend_from_slice(&[0_u8; 16]);
+    hdr.extend_from_slice(&10_u64.to_be_bytes());
+    hdr.extend_from_slice(&9_u64.to_be_bytes());
+
+    let mut oversize = hdr.clone();
+    oversize.extend_from_slice(&u32::MAX.to_be_bytes());
+    let ts = cluster.tso_one();
+    cluster.commit_write(vec![(physical.clone(), Some(oversize))], ts, ts, 0);
+    let err = GcQueue::load_lock_progress(&kv, ks, budget)
+      .await
+      .expect_err("oversize range length must fail decoding");
+    assert!(
+      matches!(err, DdlError::Kv(KvError::RegionError(_))),
+      "{err}"
+    );
+
+    let mut sentinel = hdr;
+    sentinel.extend_from_slice(&0_u32.to_be_bytes());
+    sentinel.extend_from_slice(&0_u32.to_be_bytes());
+    sentinel.push(0);
+    sentinel.extend_from_slice(&u64::MAX.to_be_bytes());
+    for _ in 0..4 {
+      sentinel.extend_from_slice(&0_u64.to_be_bytes());
+    }
+    let ts = cluster.tso_one();
+    cluster.commit_write(vec![(physical, Some(sentinel))], ts, ts, 0);
+    let err = GcQueue::load_lock_progress(&kv, ks, budget)
+      .await
+      .expect_err("overflow sentinel must fail decoding");
+    assert!(
+      matches!(err, DdlError::Kv(KvError::RegionError(_))),
+      "{err}"
     );
     Ok(())
   })

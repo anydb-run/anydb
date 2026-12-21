@@ -29,7 +29,7 @@ pub(super) fn validate_user_name(name: &str) -> Result<()> {
   Ok(())
 }
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Loads one cursor page of user ids granted access to `db_id`.
   pub async fn db_grant_page(
     &self,

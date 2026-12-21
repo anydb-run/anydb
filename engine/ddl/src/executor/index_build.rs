@@ -1,5 +1,8 @@
 //! Shared inputs and validation of one online index build.
 
+use core::cell::RefCell;
+use std::rc::Rc;
+
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::IndexSpec;
@@ -9,6 +12,9 @@ use hio_sync::AbortToken;
 
 use super::{HnswBuildTarget, same_index_definition};
 use crate::error::{Error, Result};
+
+/// Signed HNSW graph byte deltas with their commit timestamps.
+pub(super) type HnswUsageLog = Rc<RefCell<Vec<(i64, u64)>>>;
 
 /// Inputs of one online index build.
 pub(super) struct IndexBuild<'a, P: GcPd = super::safepoint::NoPd> {
@@ -20,6 +26,8 @@ pub(super) struct IndexBuild<'a, P: GcPd = super::safepoint::NoPd> {
   pub(super) hnsw_target: Option<HnswBuildTarget>,
   /// Optional PD handle that pins history for the backfill.
   pub(super) pd: Option<&'a P>,
+  /// Optional collector receiving committed HNSW graph byte deltas.
+  pub(super) usage_log: Option<&'a HnswUsageLog>,
 }
 
 /// Borrowed inputs of one backfill batch.

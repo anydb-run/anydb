@@ -10,10 +10,11 @@ use anydb_kv_proto::{
   errorpb::{self, IncompatibleRequestReason},
   keyspacepb::{KeyspaceMeta, KeyspaceState},
   kvrpcpb::{
-    ApiVersion, Context, KeyError, LockInfo, LockUpgradeConflict, LockUpgradeConflictReason,
-    Mutation, Op, PessimisticLockRequest, ScanLockRequest, ScanLockResponse, SharedLockLost,
-    TxnProtocolVersion,
+    ApiVersion, Context, ExecDetailLite, GetRequest, GetResponse, KeyError, LockInfo,
+    LockUpgradeConflict, LockUpgradeConflictReason, Mutation, Op, PessimisticLockRequest,
+    ScanLockRequest, ScanLockResponse, SharedLockLost, TxnProtocolVersion,
   },
+  metapb::{Peer, RegionEpoch},
   path::{pd::ADVANCE_GC_SAFE_POINT, tikv::KV_SCAN_LOCK},
   pdpb::{
     AdvanceGcSafePointRequest, AdvanceGcSafePointResponse, KeyspaceScope, RequestHeader,
@@ -25,7 +26,7 @@ use anydb_kv_proto::{
     TopN,
   },
 };
-use prost::Message;
+use prost::{Message, bytes::Bytes};
 
 /// Mirror of the `Context` fields whose tags are easy to get wrong.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -617,5 +618,159 @@ fn advance_gc_safe_point_wire_tags_and_path_match_kvproto() -> Result<(), prost:
   assert_eq!(resp_tag.header.as_ref().map(|h| h.cluster_id), Some(9));
   assert_eq!(resp_tag.old_gc_safe_point, 256);
   assert_eq!(resp_tag.new_gc_safe_point, 512);
+  Ok(())
+}
+
+#[test]
+fn preencoded_get_context_matches_message_encoding() -> Result<(), prost::DecodeError> {
+  let context = Context {
+    region_id: 9,
+    region_epoch: Some(RegionEpoch {
+      conf_ver: 2,
+      version: 7,
+    }),
+    peer: Some(Peer {
+      store_id: 5,
+      ..Peer::default()
+    }),
+    max_execution_duration_ms: 4321,
+    api_version: ApiVersion::V2 as i32,
+    keyspace_id: 42,
+    request_source: "external".to_owned(),
+    ..Context::default()
+  };
+  let base_context = Context {
+    max_execution_duration_ms: 0,
+    ..context.clone()
+  };
+  let wire = base_context.encode_to_vec();
+  let preencoded = GetRequest {
+    context: None,
+    preencoded_context: Some(Bytes::from(wire)),
+    preencoded_max_execution_duration_ms: 4321,
+    key: b"row".to_vec(),
+    version: 17,
+  };
+  let plain = GetRequest {
+    context: Some(context.clone()),
+    key: b"row".to_vec(),
+    version: 17,
+    preencoded_context: None,
+    preencoded_max_execution_duration_ms: 0,
+  };
+  assert_eq!(preencoded.encoded_len(), plain.encoded_len());
+  assert_eq!(
+    preencoded.encode_to_vec().len(),
+    plain.encode_to_vec().len()
+  );
+
+  let decoded = GetRequest::decode(preencoded.encode_to_vec().as_slice())?;
+  assert_eq!(decoded.context, Some(context.clone()));
+  assert_eq!(decoded.key, b"row");
+  assert_eq!(decoded.version, 17);
+  assert!(decoded.preencoded_context.is_none());
+
+  let base_wire = base_context.encode_to_vec();
+  let cached_zero = GetRequest {
+    context: None,
+    preencoded_context: Some(Bytes::from(base_wire)),
+    preencoded_max_execution_duration_ms: 0,
+    key: b"row".to_vec(),
+    version: 17,
+  };
+  let plain_zero = GetRequest {
+    context: Some(base_context),
+    key: b"row".to_vec(),
+    version: 17,
+    preencoded_context: None,
+    preencoded_max_execution_duration_ms: 0,
+  };
+  assert_eq!(cached_zero.encoded_len(), plain_zero.encoded_len());
+  assert_eq!(cached_zero.encode_to_vec(), plain_zero.encode_to_vec());
+  Ok(())
+}
+
+/// Mirror of the upstream `ScanDetailV2` fields consumed by point reads.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanDetailWire {
+  #[prost(uint64, tag = "1")]
+  processed_version: u64,
+  #[prost(uint64, tag = "2")]
+  total_version: u64,
+  #[prost(uint64, tag = "8")]
+  processed_version_size: u64,
+}
+
+/// Mirror of `ExecDetailsV2` including unconsumed sub-messages.
+#[derive(Clone, PartialEq, prost::Message)]
+struct ExecDetailsWire {
+  #[prost(message, optional, tag = "2")]
+  scan_detail_v2: Option<ScanDetailWire>,
+  #[prost(message, optional, tag = "3")]
+  write_detail: Option<time_detail_wire::Nested>,
+  #[prost(message, optional, tag = "4")]
+  time_detail_v2: Option<time_detail_wire::Nested>,
+  #[prost(bytes = "vec", tag = "5")]
+  ru_v2: Vec<u8>,
+}
+
+/// Nested placeholders for sub-messages the point-read path skips.
+mod time_detail_wire {
+  /// Opaque nested message payload.
+  #[derive(Clone, PartialEq, prost::Message)]
+  pub struct Nested {
+    /// Arbitrary counter so the payload is non-empty.
+    #[prost(uint64, tag = "1")]
+    pub value: u64,
+  }
+}
+
+/// Mirror of the upstream `GetResponse` envelope.
+#[derive(Clone, PartialEq, prost::Message)]
+struct GetResponseWire {
+  #[prost(bytes = "vec", tag = "3")]
+  value: Vec<u8>,
+  #[prost(bool, tag = "4")]
+  not_found: bool,
+  #[prost(message, optional, tag = "6")]
+  exec_detail_v2: Option<ExecDetailsWire>,
+}
+
+#[test]
+fn get_response_lite_skips_unconsumed_execution_details() -> Result<(), prost::DecodeError> {
+  let wire = GetResponseWire {
+    value: b"value".to_vec(),
+    not_found: false,
+    exec_detail_v2: Some(ExecDetailsWire {
+      scan_detail_v2: Some(ScanDetailWire {
+        processed_version: 11,
+        total_version: 13,
+        processed_version_size: 512,
+      }),
+      write_detail: Some(time_detail_wire::Nested { value: 1 }),
+      time_detail_v2: Some(time_detail_wire::Nested { value: 2 }),
+      ru_v2: vec![0xff; 32],
+    }),
+  };
+  let decoded = GetResponse::decode(wire.encode_to_vec().as_slice())?;
+  assert_eq!(decoded.value, b"value");
+  assert!(!decoded.not_found);
+  assert_eq!(
+    decoded.exec_detail_v2,
+    Some(ExecDetailLite {
+      processed_version: 11,
+      processed_version_size: 512,
+      has_scan_detail: true,
+    })
+  );
+
+  let detail_less = GetResponseWire {
+    value: b"none".to_vec(),
+    not_found: true,
+    exec_detail_v2: None,
+  };
+  let decoded = GetResponse::decode(detail_less.encode_to_vec().as_slice())?;
+  assert!(decoded.not_found);
+  assert_eq!(decoded.exec_detail_v2, None);
   Ok(())
 }

@@ -8,7 +8,9 @@ use anydb_base::{
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
-use super::super::{REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator, retry_cas};
+use super::super::{
+  OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator, retry_cas,
+};
 use crate::{
   DbReservation, DbRetireTask, Error, OrgRole, Result,
   error::check_budget,
@@ -77,7 +79,7 @@ fn encode_dir_cursor(stage: u8, cursor: Vec<u8>) -> Vec<u8> {
   out
 }
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Retires one database generation and drives it to completion.
   ///
   /// The first transaction freezes login, marks the resource retired and writes

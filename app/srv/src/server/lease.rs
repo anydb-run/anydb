@@ -9,13 +9,12 @@
 use core::{future::Future, time::Duration};
 use std::{rc::Rc, time::Instant};
 
-use anydb::PgOrgAuth;
+use anydb::{EmbedOrgStore, PgOrgAuth};
 use anydb_base::TimeoutBudget;
 use anydb_kv::KvClient;
 use anydb_net::Shutdown;
 use anydb_org::{
   ConnLeaseStore, DEFAULT_DISCONNECT_GRACE_MS, OrgLoader, OrgPlane, Result as OrgResult,
-  TiKvOrgStore,
 };
 use hio::{
   Either, select,
@@ -140,8 +139,8 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
 }
 
 impl<B: KvClient> LeasePlane for PgOrgAuth<B> {
-  type Loader = TiKvOrgStore<B>;
-  type Store = TiKvOrgStore<B>;
+  type Loader = EmbedOrgStore<B>;
+  type Store = EmbedOrgStore<B>;
 
   #[inline]
   fn lease_plane(&self) -> &OrgPlane<Self::Loader, Self::Store> {

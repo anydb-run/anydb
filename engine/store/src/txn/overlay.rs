@@ -281,7 +281,6 @@ impl<B: KvClient> SqlTxn<B> {
     }
     let overlay = self.take_overlay();
     self.clear_log();
-    self.note_flushed_sidecar_overlay(&overlay);
     for (key, stack) in &overlay {
       let Some(last) = stack.last() else {
         continue;

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r20p1: end-to-end execution regressions for logical subquery decorrelation
 //! (`SemiJoin`, `AntiSemiJoin`, nested depth >= 2, multi-table outer joins,
 //! NULL three-valued logic, and empty-group `COUNT(*) -> COALESCE(cnt, 0)`).

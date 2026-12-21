@@ -2,7 +2,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{EngineKind, TimeoutBudget};
+use anydb_base::{DatabaseId, EngineKind, TimeoutBudget};
 use anydb_kv_mock::MockCluster;
 use anydb_org::{
   DbRequest, DbResourceState, DbResourceVisibility, Error, SYS_ORG, register_db_retire_handler,
@@ -69,6 +69,11 @@ fn billing_resource_pages_join_reservations_and_include_retiring_rows() -> TestR
           budget
         )
         .await,
+      Err(Error::ProvisionPending)
+    ));
+    let pending_db = (*engine.interrupted_db.borrow()).expect("pending db id");
+    assert!(matches!(
+      store.get_billing_resource(org, pending_db, budget).await,
       Err(Error::ProvisionPending)
     ));
     engine.interrupt.set(false);
@@ -140,6 +145,23 @@ fn billing_resource_pages_join_reservations_and_include_retiring_rows() -> TestR
     assert_eq!(other.source, 3);
     assert_eq!(other.binding, 43);
     assert_eq!(other.namespace, 8);
+    let point = store
+      .get_billing_resource(org, first.resource.db_id, budget)
+      .await?
+      .expect("shop point entry");
+    assert_eq!(point, *shop);
+    let retired_point = store
+      .get_billing_resource(org, second.resource.db_id, budget)
+      .await?
+      .expect("retired point entry");
+    assert!(retired_point.retired);
+    assert_eq!(retired_point.db_id, second.resource.db_id);
+    assert!(
+      store
+        .get_billing_resource(org, DatabaseId::new(u64::MAX), budget)
+        .await?
+        .is_none()
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -189,9 +211,10 @@ fn billing_directory_requires_matching_org_binding() -> TestResult {
       namespace: 7,
       ticket: 1,
     };
-    store
+    let created = store
       .create_db(req, &engine, "shop", b"fixture", budget)
       .await?;
+    let db_id = created.resource.db_id;
     assert_eq!(
       store
         .list_billing_resource_li(None, 10, budget)
@@ -200,6 +223,12 @@ fn billing_directory_requires_matching_org_binding() -> TestResult {
         .len(),
       1
     );
+    assert!(
+      store
+        .get_billing_resource(org, db_id, budget)
+        .await?
+        .is_some()
+    );
 
     // A binding row pointing at another org rejects the directory page.
     rewrite_binding_row(&cluster, 2, 42, Some(org.get() + 1))?;
@@ -207,11 +236,19 @@ fn billing_directory_requires_matching_org_binding() -> TestResult {
       store.list_billing_resource_li(None, 10, budget).await,
       Err(Error::CorruptValue)
     ));
+    assert!(matches!(
+      store.get_billing_resource(org, db_id, budget).await,
+      Err(Error::CorruptValue)
+    ));
 
     // A missing binding row also rejects the directory page.
     rewrite_binding_row(&cluster, 2, 42, None)?;
     assert!(matches!(
       store.list_billing_resource_li(None, 10, budget).await,
+      Err(Error::CorruptKey)
+    ));
+    assert!(matches!(
+      store.get_billing_resource(org, db_id, budget).await,
       Err(Error::CorruptKey)
     ));
     Ok::<(), Box<dyn error::Error>>(())

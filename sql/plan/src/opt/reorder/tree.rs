@@ -383,6 +383,18 @@ pub(super) fn optimize_barrier_join(
       ctx.index_join_li.insert(id);
     }
   }
+  if matches!(join.kind, JoinKind::Semi | JoinKind::AntiSemi)
+    && !is_lateral_right
+    && phys_kind == JoinKindPlan::HashJoin
+    && !ctx.index_join_li.contains(&id)
+  {
+    let plan_ref = plan.as_ref();
+    let left_rows = estimate_subtree_row_cnt(&plan_ref, join.left, ctx.stats);
+    let right_rows = estimate_subtree_row_cnt(&plan_ref, join.right, ctx.stats);
+    if left_rows < right_rows {
+      ctx.semi_build_left_li.insert(id);
+    }
+  }
 
   let total_width = match (join.kind, left_w, right_w) {
     (JoinKind::Semi | JoinKind::AntiSemi, Some(lw), _) => Some(lw),

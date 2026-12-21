@@ -20,8 +20,8 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{
   AclDoc, AclDocKind, AclRecord, DbCleanupBatch, DbEngine, DbInstall, DbRequest, DbRetireSpi,
   DbRetireTarget, EnabledEngineSet, EngineAllocation, Error, InstallFuture, OrgLoader, OrgRole,
-  PlatformRoleBinding, Result as OrgResult, RoleMember, TiKvOrgStore, platform_binding_key,
-  register_db_retire_handler, unregister_db_retire_hook,
+  PlatformRoleBinding, Result as OrgResult, RoleMember, TiKvOrgStore, org_role_member_rev_key,
+  platform_binding_key, register_db_retire_handler, unregister_db_retire_hook,
 };
 use hio::{MockRuntime, sync::Notify};
 
@@ -659,6 +659,41 @@ fn suspended_and_destroying_org_reject_rbac_writes() -> TestResult {
       store.delete_user(org, user.user_id, budget).await,
       Err(Error::OrgDestroyPending { .. })
     ));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn grant_role_member_stores_encoded_flag_on_reverse_edge() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+    let budget = TimeoutBudget::empty();
+    let org = pg_org(&store, budget).await?;
+    store
+      .create_role(&role(org, 51, "granted", RoleScope::DatabaseScoped), budget)
+      .await?;
+    store
+      .create_role(
+        &role(org, 52, "receiver", RoleScope::DatabaseScoped),
+        budget,
+      )
+      .await?;
+    let mut edge = member(org, 51, 52);
+    edge.admin_option = true;
+    edge.inherit_option = false;
+    edge.set_option = true;
+    store.grant_role_member(&edge, budget).await?;
+    let reverse = org_role_member_rev_key(org, EngineKind::Pg, edge.member_id, edge.role_id);
+    let raw = cluster
+      .get_value(&codec.pack_key(&reverse), u64::MAX)
+      .expect("reverse membership row");
+    assert_eq!(raw, edge.encode_flag());
+    assert_eq!(raw.len(), 3);
+    assert_eq!(store.list_role_member_li(org, budget).await?, vec![edge]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

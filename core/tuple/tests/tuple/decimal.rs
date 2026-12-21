@@ -2,7 +2,8 @@
 
 use anydb_base::SqlDecimal;
 use anydb_tuple::{
-  KeyBuf, decode_chunk_decimal, decode_numeric, encode_decimal, encode_numeric_key_into,
+  KeyBuf, decode_chunk_decimal, decode_chunk_decimal_parts, decode_numeric, encode_decimal,
+  encode_numeric_key_into,
 };
 
 use super::TestResult;
@@ -352,5 +353,37 @@ fn chunk_decimal_fast_path_boundaries_and_fallback() -> TestResult {
   assert!(decode_chunk_decimal(&chunk_decimal(0, 2, 0, &[1_000_000_000])).is_err());
   assert!(decode_chunk_decimal(&chunk_decimal(1, 2, 0, &[1, 1_000_000_000])).is_err());
   assert!(decode_chunk_decimal(&chunk_decimal(1, 2, 2, &[1, 500_000_000])).is_err());
+  Ok(())
+}
+
+#[test]
+fn chunk_decimal_barrett_division_and_fixed_parts() -> TestResult {
+  for frac_cnt in 1..=8_u8 {
+    let divisor = 10_u32.pow(u32::from(9 - frac_cnt));
+    for word in [0, 1, 9, 10, 99, 100_000_000, 123_456_789, 999_999_999] {
+      let raw = chunk_decimal(0, frac_cnt, 0, &[word]);
+      let decoded = decode_chunk_decimal(&raw)?;
+      let expected = SqlDecimal::small(i128::from(word / divisor), i16::from(frac_cnt));
+      assert_eq!(decoded, expected, "frac={frac_cnt} word={word}");
+      let parts = decode_chunk_decimal_parts(&raw)?;
+      assert_eq!(
+        parts,
+        Some((i128::from(word / divisor), i16::from(frac_cnt), frac_cnt))
+      );
+    }
+  }
+  let wide = chunk_decimal(20, 0, 0, &[12, 345_678_901, 234_567_890]);
+  assert_eq!(
+    decode_chunk_decimal_parts(&wide)?,
+    Some((12_345_678_901_234_567_890_i128, 0, 20))
+  );
+  let too_wide = chunk_decimal(
+    39,
+    0,
+    0,
+    &[12, 345_678_901, 234_567_890, 123_456_789, 987_654_321],
+  );
+  assert_eq!(decode_chunk_decimal_parts(&too_wide)?, None);
+  assert!(decode_chunk_decimal_parts(&[0_u8; 39]).is_err());
   Ok(())
 }

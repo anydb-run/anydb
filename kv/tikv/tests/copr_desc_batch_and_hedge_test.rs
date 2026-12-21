@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Regression tests for descending multi-region `StoreBatchTask` ordering,
 //! split-retry descending preservation, multi-store fanout descending order,
 //! and bounded `StaleRead` hedge / slow-replica fallback.
@@ -194,6 +196,7 @@ fn seed_three_regions(transport: &TiKvTransport, codec: &KeyspaceCodec) -> Vec<C
       term: 1,
       store_id: 1,
       bucket: None,
+      context_cache: Default::default(),
     });
     task_li.push(CoprTask {
       region_id: id,

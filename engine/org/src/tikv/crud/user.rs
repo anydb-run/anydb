@@ -22,7 +22,7 @@ use helper::validate_user_name;
 
 use super::role::{parse_role_user_index_key, role_user_index_key, role_user_index_prefix};
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   pub(super) async fn list_roles_at(
     &self,
     org_id: OrgId,

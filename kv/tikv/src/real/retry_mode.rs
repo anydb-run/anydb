@@ -75,9 +75,36 @@ impl<'a> RequestRound<'a> {
   }
 }
 
+/// Shared or borrowed route metadata carried across retry attempts.
+#[derive(Clone)]
+pub(super) enum RegionRouteMeta<'a> {
+  /// Caller already held only a borrowed reference.
+  Borrowed(&'a RegionMeta),
+  /// Caller supplied the cache's shared region handle.
+  Shared(Rc<RegionMeta>),
+}
+
+impl<'a> From<&'a RegionMeta> for RegionRouteMeta<'a> {
+  fn from(meta: &'a RegionMeta) -> Self {
+    Self::Borrowed(meta)
+  }
+}
+
+impl<'a> From<&'a Rc<RegionMeta>> for RegionRouteMeta<'a> {
+  fn from(meta: &'a Rc<RegionMeta>) -> Self {
+    Self::Shared(Rc::clone(meta))
+  }
+}
+
+impl<'a> From<Rc<RegionMeta>> for RegionRouteMeta<'a> {
+  fn from(meta: Rc<RegionMeta>) -> Self {
+    Self::Shared(meta)
+  }
+}
+
 /// Inputs defining how `run_region_retry_mode` bounds and routes retries.
 pub(super) struct RetryTarget<'a> {
-  pub(super) meta: &'a RegionMeta,
+  pub(super) meta: RegionRouteMeta<'a>,
   pub(super) budget: TimeoutBudget,
   pub(super) regroup_on_split: bool,
   /// Key actually requested; a split retry must resolve by this key rather than
@@ -232,7 +259,7 @@ pub(super) async fn run_region_retry_mode<T, F, Fut, Refresh, RFut>(
   refresh: Refresh,
 ) -> KvResult<T>
 where
-  F: FnMut(RegionMeta) -> Fut,
+  F: FnMut(Rc<RegionMeta>) -> Fut,
   Fut: Future<Output = Result<T, RegionAttemptError>>,
   Refresh: Fn(Vec<u8>, u32) -> RFut,
   RFut: Future<Output = KvResult<RefreshOutcome>>,
@@ -244,7 +271,10 @@ where
     retry_key,
     cfg,
   } = target;
-  let current = RefCell::new(meta.clone());
+  let current = RefCell::new(match meta {
+    RegionRouteMeta::Borrowed(meta) => Rc::new(meta.clone()),
+    RegionRouteMeta::Shared(meta) => meta,
+  });
   let attempt_cell = RefCell::new(attempt);
   let needs_refresh = Cell::new(false);
   let pending_regroup = Cell::new(false);
@@ -272,7 +302,7 @@ where
                 KvError::RegionError("region split needs regroup"),
               ));
             }
-            *current_ref.borrow_mut() = (*next).clone();
+            *current_ref.borrow_mut() = next;
             needs_refresh_ref.set(false);
           }
           NextRoute::RetryLater { class, error } => {
@@ -286,7 +316,7 @@ where
       let meta_now = current_ref.borrow().clone();
       let fut = {
         let mut build = attempt_ref.borrow_mut();
-        build(meta_now.clone())
+        build(Rc::clone(&meta_now))
       };
       match fut.await {
         Ok(value) => Ok(value),
@@ -312,7 +342,8 @@ where
             ));
           }
           let is_split = error.epoch_not_match.is_some() || error.key_not_in_region.is_some();
-          let recovery = match recover_region_error(&mut cache.borrow_mut(), &meta_now, &error) {
+          let meta_ref = meta_now.as_ref();
+          let recovery = match recover_region_error(&mut cache.borrow_mut(), meta_ref, &error) {
             Ok(recovery) => recovery,
             Err(error) => return Err(RetryFailure::new(RetryClass::Fatal, error)),
           };
@@ -324,18 +355,18 @@ where
           if recovery == RegionRecovery::Unrecovered {
             // The server supplied no inline recovery data, so the stale route
             // cannot be trusted: evict it and resolve the region from PD.
-            cache.borrow_mut().invalidate(meta_now.id);
+            cache.borrow_mut().invalidate(meta_ref.id);
           }
-          let lookup_key = retry_key.unwrap_or(meta_now.start_key.as_slice());
-          match resolve_next_route(cache, meta_now.id, lookup_key, round, refresh_ref).await {
+          let lookup_key = retry_key.unwrap_or(meta_ref.start_key.as_slice());
+          match resolve_next_route(cache, meta_ref.id, lookup_key, round, refresh_ref).await {
             NextRoute::Ready(next) => {
-              if regroup_on_split && (is_split || region_changed(&meta_now, &next)) {
+              if regroup_on_split && (is_split || region_changed(meta_ref, &next)) {
                 return Err(RetryFailure::new(
                   RetryClass::Fatal,
                   KvError::RegionError("region split needs regroup"),
                 ));
               }
-              *current_ref.borrow_mut() = (*next).clone();
+              *current_ref.borrow_mut() = next;
               needs_refresh_ref.set(false);
               Err(RetryFailure::new(class, terminal_region_error(class)))
             }
@@ -359,7 +390,6 @@ where
     Err(error) => Err(map_retry_error(error)),
   }
 }
-
 
 /// Whether a refreshed route changed identity, bounds or split version.
 ///

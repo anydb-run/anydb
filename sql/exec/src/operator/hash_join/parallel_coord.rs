@@ -75,7 +75,7 @@ impl<B: KvClient> HashJoinExec<B> {
       }
       if self.parallel.probe_done {
         if matches!(self.parallel.mode, Some(JoinShuffleMode::Broadcast))
-          && matches!(self.kind, JoinKind::Right | JoinKind::Full)
+          && self.kind.tracks_build_matches()
           && !self.emitted_unmatched
           && let Some(chunk) = self.next_unmatched_build(ctx)?
         {
@@ -235,7 +235,7 @@ impl<B: KvClient> HashJoinExec<B> {
       return Ok(false);
     };
     if mode == JoinShuffleMode::Broadcast {
-      if matches!(self.kind, JoinKind::Right | JoinKind::Full) && !self.build_proj_ready {
+      if self.kind.tracks_build_matches() && !self.build_proj_ready {
         self.prepare_build_proj()?;
       }
       for chunk in pending_li {
@@ -292,7 +292,7 @@ impl<B: KvClient> HashJoinExec<B> {
       };
       run.send(ctx, peer, job).await?;
     }
-    if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+    if self.kind.tracks_build_matches() {
       let projected = self.project_build_chunk(chunk)?;
       self.absorb_build(projected, ctx).await?;
     }

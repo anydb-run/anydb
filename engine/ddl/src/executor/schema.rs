@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutKind, Tso, strinc, tso_physical_ms};
 use anydb_catalog::{
-  NodeLease, NodeLeaseState, NodeLeaseWatch, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
-  TableMeta, node_lease_key, node_lease_prefix, schema_publish_li, schema_ver_key,
+  Error as CatalogError, NodeLease, NodeLeaseState, NodeLeaseWatch, SchemaDiffKind,
+  SchemaPublishReq, SchemaVerState, TableMeta, node_lease_key, node_lease_prefix,
+  schema_publish_li, schema_ver_key,
 };
 use anydb_cdc::CdcChange;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
@@ -98,6 +99,18 @@ impl<B: KvClient> DdlExecutor<B> {
     self
       .wait_schema_convergence_until(fence, None, budget, abort)
       .await
+  }
+
+  /// Waits until every live node applied `fence.epoch`, treating this core's
+  /// own committed fence as proven for its local node without raising the
+  /// node's consumed control watermark.
+  pub async fn schema_barrier_with_local_commit(
+    &self,
+    fence: SchemaEpoch,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<()> {
+    self.wait_schema_convergence(fence, budget, abort).await
   }
 
   /// Records a locally committed DDL phase and waits for convergence.
@@ -321,7 +334,7 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<NodeLease>> {
     let begin = node_lease_prefix();
-    let end = strinc(&begin).unwrap_or_else(|| vec![b'u']);
+    let end = strinc(&begin).ok_or_else(|| Error::Catalog(Box::new(CatalogError::CorruptKey)))?;
     let mut cursor = begin;
     let mut out = Vec::new();
     loop {

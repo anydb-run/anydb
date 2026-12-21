@@ -15,7 +15,7 @@ use super::{
   gc::{GcCoordinator, GcPd},
   lock_state::{
     ConfirmedEnd, GcLeaseGuard, GcLeaseStamp, GcLockCfg, GcLockMetric, GcLockProgress, GcLockProof,
-    GcLockStore, GcResolveReq, GcTxnResolveReport, NoGcLockStore, NoLeaseGuard,
+    GcLockStore, GcResolveReq, GcTxnResolveReport,
   },
 };
 use crate::{
@@ -116,40 +116,6 @@ impl GcCoordinator {
       advance: adv,
       proof,
     })
-  }
-
-  /// Scans and resolves locks across the whole keyspace using default bounds and
-  /// no external lease/progress store.
-  pub async fn resolve_locks<B: KvClient>(
-    &self,
-    backend: &B,
-    actual_txn_safe_point: u64,
-    cfg: GcLockCfg,
-    budget: TimeoutBudget,
-    abort: Option<&AbortToken>,
-  ) -> KvResult<Option<GcLockProof>> {
-    let guard = NoLeaseGuard;
-    let store = NoGcLockStore;
-    self
-      .resolve_locks_with(
-        backend,
-        GcResolveReq {
-          actual_txn_safe_point,
-          stamp: GcLeaseStamp {
-            keyspace_id: self.keyspace().id().get(),
-            owner_id: [0_u8; 16],
-            lease_epoch: 0,
-          },
-          guard: &guard,
-          store: &store,
-          range_start: Vec::new(),
-          range_end: Vec::new(),
-          cfg,
-          budget,
-          abort,
-        },
-      )
-      .await
   }
 
   /// Scans and resolves every lock strictly older than `actual_txn_safe_point`

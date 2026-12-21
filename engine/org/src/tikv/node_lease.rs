@@ -7,13 +7,13 @@ use anydb_catalog::{NodeLease, node_lease_key};
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{REQUEST_SOURCE, TiKvOrgStore, host_node_id};
+use super::{OrgMetaRecorder, REQUEST_SOURCE, TiKvOrgStore, host_node_id};
 use crate::error::{Error, Result};
 
 /// Node lease keys fetched by one point-read request during reconciliation.
 const NODE_LEASE_BATCH: usize = 64;
 
-impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Maps the given slice owners to their node lease expiry.
   ///
   /// A missing entry means the node never registered a lease, so its quota rows

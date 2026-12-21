@@ -3,7 +3,7 @@
 use core::array::from_fn;
 use std::time::Instant;
 
-use anydb_base::{EngineKind, KeyRange, OrgId, TimeoutBudget};
+use anydb_base::{EngineKind, KeyRange, MetaUsageCtx, OrgId, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq, TiKvTxn, TxnCfg, TxnMode};
 use anydb_org::{Error as AnydbOrgError, TiKvOrgStore};
 use anydb_usage::ENGINE_CNT;
@@ -21,7 +21,7 @@ const REQUEST_SOURCE: &str = "admin_plane";
 #[derive(Clone)]
 pub struct TiKvAdminPlane<B: KvClient + Clone + 'static> {
   control: B,
-  org: TiKvOrgStore<B>,
+  org: TiKvOrgStore<B, MetaUsageCtx>,
   platform_org: (OrgId, String),
   engine_slot: [Option<B>; ENGINE_CNT],
 }
@@ -35,13 +35,20 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
   /// organization values.
   #[must_use]
   pub fn new(control: B, platform_org_id: OrgId, platform_name: impl Into<String>) -> Self {
-    let org = TiKvOrgStore::new(control.clone());
+    let org = TiKvOrgStore::with_meta_usage(control.clone(), MetaUsageCtx::new());
     Self {
       control,
       org,
       platform_org: (platform_org_id, platform_name.into()),
       engine_slot: from_fn(|_| None),
     }
+  }
+
+  /// Routes committed admin org-store metadata deltas into an explicit context.
+  #[must_use]
+  pub fn with_meta_usage(mut self, meta_usage: MetaUsageCtx) -> Self {
+    self.org = TiKvOrgStore::with_meta_usage(self.control.clone(), meta_usage);
+    self
   }
 
   /// Attaches an engine data-plane KV client.
@@ -65,7 +72,7 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
 
   /// Returns a reference to the underlying directory store.
   #[must_use]
-  pub const fn org_store(&self) -> &TiKvOrgStore<B> {
+  pub const fn org_store(&self) -> &TiKvOrgStore<B, MetaUsageCtx> {
     &self.org
   }
 

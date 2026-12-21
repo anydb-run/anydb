@@ -236,15 +236,14 @@ impl ParallelEndpoint {
   /// Every ordered core pair gets a dedicated bounded SPSC ring so concurrent
   /// senders never share an MPMC queue. Each receiver multiplexes the rings of
   /// its peers through one `Mux`.
+  ///
+  /// A worker count below two or above the `Mux` slot cap yields no endpoints
+  /// so the caller keeps using its local execution fallback.
   #[must_use]
   pub fn build(worker_cnt: usize, queue_cap: usize) -> Vec<Self> {
-    if worker_cnt < 2 {
+    if !(2..=PARALLEL_SLOT_CAP).contains(&worker_cnt) {
       return Vec::new();
     }
-    assert!(
-      worker_cnt <= PARALLEL_SLOT_CAP,
-      "parallel worker count {worker_cnt} exceeds Mux slot cap {PARALLEL_SLOT_CAP}"
-    );
     let cap = queue_cap.max(2);
     let mut rx_mux_li: Vec<Mux<spsc::Ring<ParallelJob>>> = (0..worker_cnt)
       .map(|_| Mux::new())

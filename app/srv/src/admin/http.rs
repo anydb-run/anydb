@@ -1,10 +1,10 @@
 //! Admin HTTP endpoint served by the shared `hio::srv` server.
 //!
-//! The endpoint keeps its four routes (`/metrics`, `/v1/usage`, `/healthz`,
-//! `/livez`) and their exact bodies. Framing, head bounds, slow-client
+//! The endpoint keeps its three routes (`/metrics`, `/healthz`, `/livez`)
+//! and their exact bodies. Framing, head bounds, slow-client
 //! deadlines, keep-alive and the drain are delegated to `hio::srv`, so this
 //! module only routes: one shared [`AdminState`] renders the metrics snapshot,
-//! folds the latest per-core stat reports and serves the usage rollup.
+//! folds the latest per-core stat reports.
 
 use core::{cell::RefCell, net::SocketAddr, time::Duration};
 use std::rc::Rc;
@@ -114,17 +114,6 @@ async fn healthz(ctx: Ctx<AdminState>) -> Response {
   ))
 }
 
-/// Serves the bounded JSON usage report of one request.
-async fn usage(ctx: Ctx<AdminState>) -> Response {
-  let state = ctx.state();
-  let (_, ready) = current_snapshot(state);
-  respond(&super::route_with_health(
-    ctx.target(),
-    &MetricsSnapshot::default(),
-    ready,
-  ))
-}
-
 /// Answers one unmatched path with the plain `404` body.
 ///
 /// `hio_srv` has no wildcard path: `"*"` compiles to a literal segment and
@@ -221,7 +210,6 @@ pub async fn serve_with_report_and_usage(
   }
   let router = Router::with_state(state)
     .get("/metrics", metrics)
-    .get("/v1/usage", usage)
     .get("/healthz", healthz)
     .get("/livez", livez)
     .layer(NotFoundLayer);

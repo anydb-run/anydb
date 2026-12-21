@@ -16,7 +16,8 @@ use hipstr::LocalHipStr;
 use ihash::hash64;
 
 use crate::{
-  EnabledEngineSet, EngineAllocation, Error, OrgMeta, OrgRole, OrgSnapshot, Result, TiKvOrgStore,
+  EnabledEngineSet, EngineAllocation, Error, OrgMeta, OrgRole, OrgMetaRecorder, OrgSnapshot,
+  Result, TiKvOrgStore,
 };
 
 /// Default deployment org name shared across protocol engines.
@@ -134,8 +135,8 @@ pub fn seed_org_id(name: &str) -> OrgId {
 ///
 /// `RoleId(1)` is only a preference: an operator may already have used it for
 /// another role, so the probe walks a deterministic window from it upward.
-async fn default_role_id<B: KvClient + 'static>(
-  store: &TiKvOrgStore<B>,
+async fn default_role_id<B: KvClient + 'static, R: OrgMetaRecorder>(
+  store: &TiKvOrgStore<B, R>,
   org_id: OrgId,
   engine: EngineKind,
   budget: TimeoutBudget,
@@ -169,8 +170,8 @@ async fn default_role_id<B: KvClient + 'static>(
 }
 
 /// Performs one idempotent bootstrap pass without overwriting existing rows.
-async fn bootstrap_once<B: KvClient + 'static>(
-  store: &TiKvOrgStore<B>,
+async fn bootstrap_once<B: KvClient + 'static, R: OrgMetaRecorder>(
+  store: &TiKvOrgStore<B, R>,
   req: &EngineBootstrapReq<'_>,
 ) -> Result<OrgId> {
   let budget = TimeoutBudget::empty();
@@ -240,8 +241,8 @@ async fn backoff(attempt: u32) {
 /// Returns the first fatal control-plane error, [`Error::Canceled`] once
 /// `is_stopped` returns `true`, or the last retryable error when the attempt
 /// budget ends.
-pub async fn bootstrap_default_engine<B: KvClient + 'static>(
-  store: &TiKvOrgStore<B>,
+pub async fn bootstrap_default_engine<B: KvClient + 'static, R: OrgMetaRecorder>(
+  store: &TiKvOrgStore<B, R>,
   req: &EngineBootstrapReq<'_>,
   is_stopped: impl Fn() -> bool,
 ) -> Result<OrgId> {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Upserts one ACL record into `<prefix>_sys` and returns its commit timestamp.
   ///
   /// The commit timestamp is what the CDC stream publishes, so every peer drops

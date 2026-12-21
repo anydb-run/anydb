@@ -415,10 +415,10 @@ impl<B: KvClient> KvHnswIndex<B> {
         continue;
       };
       let (space, handle_raw) = decode_forward(&raw)?;
+      let reverse_key = self.reverse_key_raw(space, &handle_raw);
       out.push(MutationEntry::delete(&self.handle_key(node)));
-      out.push(MutationEntry::delete(
-        &self.reverse_key_raw(space, &handle_raw),
-      ));
+      self.observe_existing_width(&reverse_key, 8);
+      out.push(MutationEntry::delete(&reverse_key));
     }
     Ok(out)
   }

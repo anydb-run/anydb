@@ -81,6 +81,28 @@ impl CoprBatch {
     }
   }
 
+  /// Borrows a fixed-scale 64-bit decimal coefficient slice and its scale.
+  #[inline]
+  pub fn col_decimal64_slice(&self, col: usize) -> Option<(&[i64], i16)> {
+    match self.col_chunk.as_ref()?.col(col)? {
+      CoprColumnData::Decimal64 {
+        value_li, scale, ..
+      } => Some((value_li, *scale)),
+      _ => None,
+    }
+  }
+
+  /// Borrows a fixed-scale 128-bit decimal coefficient slice and its scale.
+  #[inline]
+  pub fn col_decimal128_slice(&self, col: usize) -> Option<(&[i128], i16)> {
+    match self.col_chunk.as_ref()?.col(col)? {
+      CoprColumnData::Decimal128 {
+        value_li, scale, ..
+      } => Some((value_li, *scale)),
+      _ => None,
+    }
+  }
+
   /// Borrows a validated UTF-8 text column buffer and its `u32` row offset table.
   #[inline]
   pub fn col_text_buf(&self, col: usize) -> Option<VarByteSlice<'_>> {

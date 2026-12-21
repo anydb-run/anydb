@@ -82,6 +82,7 @@ impl<B: KvClient> HashJoinExec<B> {
   /// Attaches the non-equi `ON` conjuncts, evaluated on `probe || build`.
   pub fn with_residual(mut self, residual: Predicate) -> Self {
     self.residual = Some(Box::new(residual));
+    self.prepare_residual_cols();
     self
   }
 
@@ -139,7 +140,8 @@ impl<B: KvClient> HashJoinExec<B> {
       return Ok(());
     }
     if let Some(residual) = &self.residual
-      && !mark_pred_build_col(self.probe_width, residual, &mut mark)
+      && (self.kind.emits_build_only()
+        || !mark_pred_build_col(self.probe_width, residual, &mut mark))
     {
       mark.fill(true);
     }
@@ -310,7 +312,7 @@ impl<B: KvClient> HashJoinExec<B> {
         row: u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?,
       });
     }
-    if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+    if self.kind.tracks_build_matches() {
       self.matched.resize(self.build_handle_li.len(), false);
     }
     self.build_byte = self.build_byte.saturating_add(chunk_retained_byte(&chunk));

@@ -1,6 +1,6 @@
 //! Dialect-generic execution policy and static system-view provider dispatch.
 
-use std::{cmp::Ordering, error::Error as StdError, rc::Rc};
+use std::{cmp::Ordering, error::Error as StdError, rc::Rc, vec::IntoIter};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -60,6 +60,8 @@ impl SysViewProviderSpi for MockProvider {
 }
 
 impl SysViewHostSpi for MockProvider {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
     Err(Error::Invalid("composite rows are unsupported"))
   }
@@ -85,9 +87,9 @@ impl SysViewHostSpi for MockProvider {
     (name == "search_path").then(|| String::from("mock"))
   }
 
-  fn materialize_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
+  fn open_scan(&self, oid: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
     if Self::is_billing_view(oid) {
-      Ok(vec![vec![OwnedDatum::Text("billing".into())]])
+      Ok(vec![vec![OwnedDatum::Text("billing".into())]].into_iter())
     } else {
       Err(Error::UnknownRelation(oid.to_string().into_boxed_str()))
     }
@@ -251,8 +253,9 @@ fn mock_provider_materializes_and_validates_billing_views() {
   assert!(MockProvider::is_system_relation("pg_catalog", "pg_class"));
   assert_eq!(
     MockProvider
-      .materialize_scan(42, None)
-      .expect("billing rows"),
+      .open_scan(42, None)
+      .expect("billing rows")
+      .collect::<Vec<_>>(),
     vec![vec![OwnedDatum::Text("billing".into())]]
   );
 
@@ -263,7 +266,7 @@ fn mock_provider_materializes_and_validates_billing_views() {
   ));
   drop(exec);
   assert!(matches!(
-    MockProvider.materialize_scan(7, None),
+    MockProvider.open_scan(7, None),
     Err(Error::UnknownRelation(_))
   ));
 }
@@ -321,6 +324,8 @@ impl SysViewProviderSpi for TrackingProvider {
 }
 
 impl SysViewHostSpi for TrackingProvider {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
     Err(Error::Invalid("composite rows are unsupported"))
   }
@@ -341,8 +346,8 @@ impl SysViewHostSpi for TrackingProvider {
     None
   }
 
-  fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    Ok((0..4).map(|value| vec![OwnedDatum::Int8(value)]).collect())
+  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
+    Ok((0..4).map(|value| vec![OwnedDatum::Int8(value)]).collect::<Vec<_>>().into_iter())
   }
 
   fn exec_spi(

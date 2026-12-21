@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r10p26: correlated scalar aggregates retain only outer-requested groups
 //! when unrelated inner groups would exceed `work_mem`.
 

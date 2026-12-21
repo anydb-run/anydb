@@ -23,9 +23,11 @@ fn seed_three_peer_region(
     term: 1,
     store_id: leader_store,
     bucket: None,
+    context_cache: Default::default(),
   };
   transport.cache().borrow_mut().insert(meta.clone());
   meta
+
 }
 
 #[test]
@@ -444,6 +446,7 @@ fn desc_store_batch_stale_read_hedges_slow_replica_and_switches_unready() -> Tes
           term: 1,
           store_id: 1,
           bucket: None,
+          context_cache: Default::default(),
         });
         task_li.push(CoprTask {
           region_id: id,

@@ -10,39 +10,8 @@ use super::{
 };
 use crate::errorpb;
 
-/// Read one key at a snapshot.
-#[derive(Clone, PartialEq, Message)]
-pub struct GetRequest {
-  /// Routing context.
-  #[prost(message, optional, tag = "1")]
-  pub context: Option<Context>,
-  /// Key to read.
-  #[prost(bytes = "vec", tag = "2")]
-  pub key: Vec<u8>,
-  /// Snapshot timestamp.
-  #[prost(uint64, tag = "3")]
-  pub version: u64,
-}
-
-/// Result of [`GetRequest`].
-#[derive(Clone, PartialEq, Message)]
-pub struct GetResponse {
-  /// Region error.
-  #[prost(message, optional, boxed, tag = "1")]
-  pub region_error: Option<Box<errorpb::Error>>,
-  /// Key level error.
-  #[prost(message, optional, boxed, tag = "2")]
-  pub error: Option<Box<KeyError>>,
-  /// Value bytes.
-  #[prost(bytes = "vec", tag = "3")]
-  pub value: Vec<u8>,
-  /// Whether the key is absent.
-  #[prost(bool, tag = "4")]
-  pub not_found: bool,
-  /// Execution details.
-  #[prost(message, optional, boxed, tag = "6")]
-  pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
-}
+mod get;
+pub use get::{ExecDetailLite, GetRequest, GetResponse};
 
 /// Scan a key range at a snapshot.
 #[derive(Clone, PartialEq, Message)]

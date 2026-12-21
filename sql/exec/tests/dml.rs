@@ -14,7 +14,6 @@ use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAut
 use anydb_base::{
   AdaptiveWindow, ColId, DatabaseId, IndexId, LockStrength, OrgId, OwnedDatum, RoleId, SchemaId,
   SqlDecimal, SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutBudget,
-  set_meta_usage_sink,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, GeneratedKind,

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r16p1: a single-key `Get` with the `u64::MAX` bypass-TSO sentinel must return
 //! `KvError::KeyLocked` immediately instead of passing `u64::MAX` into
 //! `resolve_locked` / `CheckTxnStatus`.

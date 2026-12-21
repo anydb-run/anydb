@@ -7,8 +7,8 @@ use std::net::Ipv4Addr;
 use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
-  ConfirmedEnd, GcAdvanceReq, GcCoordinator, GcLeaseStamp, GcLockMetric, GcLockProof, GcPd,
-  KeyspaceCodec, KvError, NoGcLockStore, NoLeaseGuard, PdClient,
+  ConfirmedEnd, GcAdvanceReq, GcCoordinator, GcLeaseGuard, GcLeaseStamp, GcLockMetric,
+  GcLockProgress, GcLockProof, GcLockStore, GcPd, KeyspaceCodec, KvError, KvResult, PdClient,
 };
 use anydb_kv_proto::pdpb::{
   AdvanceGcSafePointRequest, AdvanceGcSafePointResponse, DeleteGcBarrierRequest,
@@ -20,6 +20,36 @@ use prost::Message;
 use support::{H2Server, send_unary};
 
 const BARRIER: &str = "anydb_ks7_slot_1";
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AllowLeaseGuard;
+
+impl GcLeaseGuard for AllowLeaseGuard {
+  async fn verify_lease(&self, _stamp: GcLeaseStamp, _budget: TimeoutBudget) -> KvResult<bool> {
+    Ok(true)
+  }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EmptyGcLockStore;
+
+impl GcLockStore for EmptyGcLockStore {
+  async fn load_progress(&self, _keyspace_id: u32) -> KvResult<Option<GcLockProgress>> {
+    Ok(None)
+  }
+
+  async fn save_progress(&self, _progress: &GcLockProgress) -> KvResult<()> {
+    Ok(())
+  }
+
+  async fn save_proof(&self, _proof: &GcLockProof) -> KvResult<()> {
+    Ok(())
+  }
+
+  async fn load_proof(&self, _keyspace_id: u32) -> KvResult<Option<GcLockProof>> {
+    Ok(None)
+  }
+}
 
 #[test]
 fn pd_gc_scope_must_match_request() -> support::TestResult {
@@ -344,8 +374,8 @@ fn pd_advance_gc_safe_point_round_trips_fails_over_and_rejects_global_reread() -
             owner_id: [1_u8; 16],
             lease_epoch: 1,
           },
-          guard: &NoLeaseGuard,
-          store: &NoGcLockStore,
+          guard: &AllowLeaseGuard,
+          store: &EmptyGcLockStore,
           proof: &proof,
           budget: TimeoutBudget::empty(),
           abort: None,

@@ -7,12 +7,7 @@
 //! state across cores.
 
 use core::time::Duration;
-use std::{
-  any::Any,
-  cell::RefCell,
-  collections::VecDeque,
-  rc::Rc,
-};
+use std::{any::Any, cell::RefCell, collections::VecDeque, rc::Rc};
 
 use hio::{
   Either,
@@ -26,8 +21,10 @@ use hio::{
   try_spawn_local,
 };
 
-use crate::pd::{PdClient, TsoAlloc, TsoSource};
-use crate::error::{KvError, KvResult};
+use crate::{
+  error::{KvError, KvResult},
+  pd::{PdClient, TsoAlloc, TsoSource},
+};
 
 /// Depth of each worker-to-Infra TSO aggregation ring.
 pub(crate) const TSO_MESH_RING_CAP: usize = 256;
@@ -94,8 +91,7 @@ impl TsoMeshSource {
     }
     let (reply, reply_rx) = oneshot::channel();
     let mut tx = self.tx.lock().await;
-    tx
-      .send(TsoMeshMsg { count, reply })
+    tx.send(TsoMeshMsg { count, reply })
       .await
       .map_err(|_| KvError::RegionError("tso mesh closed"))?;
     Ok(reply_rx)
@@ -153,20 +149,19 @@ impl TsoMeshService {
       if abort.is_aborted() {
         break;
       }
-      loop {
-        let Some(front) = inflight.front_mut() else {
-          break;
-        };
-        let Some(result) = front.rx.try_recv() else {
-          break;
-        };
+      while let Some(result) = inflight.front_mut().and_then(|front| front.rx.try_recv()) {
         let Some(done) = inflight.pop_front() else {
           break;
         };
         complete_chunk(done.chunk, done.total, result);
       }
       while inflight.len() < depth && !pending.is_empty() {
-        let Some((chunk, total, count)) = take_chunk(&mut pending) else {
+        let Some(MergedBatch {
+          chunk,
+          total,
+          count,
+        }) = take_chunk(&mut pending)
+        else {
           break;
         };
         let batch = start_source_batch(&source, count, chunk, total).await;
@@ -292,8 +287,15 @@ fn drain_mux(
   }
 }
 
+/// One merged worker batch ready for a PD allocation.
+struct MergedBatch {
+  chunk: Vec<TsoMeshMsg>,
+  total: u64,
+  count: u32,
+}
+
 /// Removes cancelled batches and returns the next bounded merged chunk.
-fn take_chunk(pending: &mut VecDeque<TsoMeshMsg>) -> Option<(Vec<TsoMeshMsg>, u64, u32)> {
+fn take_chunk(pending: &mut VecDeque<TsoMeshMsg>) -> Option<MergedBatch> {
   loop {
     let mut chunk = Vec::new();
     let mut total = 0_u64;
@@ -337,7 +339,11 @@ fn take_chunk(pending: &mut VecDeque<TsoMeshMsg>) -> Option<(Vec<TsoMeshMsg>, u6
         continue;
       }
     };
-    return Some((chunk, total, count));
+    return Some(MergedBatch {
+      chunk,
+      total,
+      count,
+    });
   }
 }
 

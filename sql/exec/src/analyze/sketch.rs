@@ -1,4 +1,4 @@
-use anydb_base::{MetaUsageDelta, TimeoutBudget, record_meta_usage_delta};
+use anydb_base::{MetaUsageCtx, MetaUsageDelta, TimeoutBudget};
 use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, Catalog, scan_range_page};
 
 /// One half-open logical key range.
@@ -148,6 +148,7 @@ pub struct AnalyzeExec<B: KvClient = TiKvClient> {
   txn: Rc<Mutex<SqlTxn<B>>>,
   copr: Rc<CoprClient<B>>,
   plan: AnalyzePlan,
+  meta_usage: MetaUsageCtx,
   out_ty: Vec<SqlType>,
   done: bool,
   last_req: Option<tipb::AnalyzeReq>,
@@ -170,11 +171,25 @@ impl<B: KvClient> AnalyzeExec<B> {
       txn,
       copr: copr.into(),
       plan,
+      meta_usage: MetaUsageCtx::new(),
       out_ty: Vec::new(),
       done: false,
       last_req: None,
       last_resp: None,
     }
+  }
+
+  /// Sets the local metadata context collecting published statistics deltas.
+  #[must_use]
+  pub fn with_meta_usage(mut self, meta_usage: MetaUsageCtx) -> Self {
+    self.meta_usage = meta_usage;
+    self
+  }
+
+  /// Borrows the local metadata context receiving published statistics deltas.
+  #[inline]
+  pub fn meta_usage(&self) -> &MetaUsageCtx {
+    &self.meta_usage
   }
 
   /// Native request type, always `REQ_TYPE_ANALYZE` (104).
@@ -356,7 +371,7 @@ impl<B: KvClient> AnalyzeExec<B> {
     let table_old = txn.get(&table_key).await.map_err(Error::from)?;
     let table_delta = stats_meta_delta(&table_key, table_old.as_deref(), &table_value);
     txn.put(&table_key, &table_value).map_err(Error::from)?;
-    record_meta_usage_delta(org_id, db_id, table_delta);
+    self.meta_usage.record(org_id, db_id, table_delta);
     for col in &resp.column_li {
       let single = AnalyzeResp {
         table_id: resp.table_id,
@@ -368,7 +383,7 @@ impl<B: KvClient> AnalyzeExec<B> {
       let old = txn.get(&key).await.map_err(Error::from)?;
       let delta = stats_meta_delta(&key, old.as_deref(), &value);
       txn.put(&key, &value).map_err(Error::from)?;
-      record_meta_usage_delta(org_id, db_id, delta);
+      self.meta_usage.record(org_id, db_id, delta);
     }
     Ok(())
   }

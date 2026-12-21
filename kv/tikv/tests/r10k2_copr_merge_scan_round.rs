@@ -95,7 +95,9 @@ fn region_meta(id: u64, start_key: Vec<u8>, end_key: Vec<u8>) -> RegionMeta {
     term: 1,
     store_id: 1,
     bucket: None,
+    context_cache: Default::default(),
   }
+
 }
 
 fn pb_region(id: u64, start: &[u8], end: &[u8], version: u64) -> Region {

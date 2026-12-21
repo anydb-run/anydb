@@ -1,3 +1,5 @@
+use std::vec::IntoIter;
+
 #[test]
 fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -137,6 +139,8 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
   }
 
   impl SysViewHostSpi for MockAdvisoryHost {
+    type ScanCursor = IntoIter<DataRow>;
+
     fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
       Err(ExecError::Invalid("composite rows are unsupported"))
     }
@@ -167,8 +171,8 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       None
     }
 
-    fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
-      Ok(Vec::new())
+    fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
+      Ok(Vec::new().into_iter())
     }
 
     fn exec_spi(

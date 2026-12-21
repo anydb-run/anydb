@@ -7,7 +7,7 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode, datum_to_text};
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::cost::{ColSource, EdgeEstimate};
+use super::cost::{ColSource, EdgeEstimate, estimate_subtree_row_cnt};
 pub(super) use super::{
   eq_closure::derive_transitive_eq_li,
   sel_const::{
@@ -17,7 +17,7 @@ pub(super) use super::{
 };
 use crate::{
   catalog::StatsCatalogSpi,
-  ir::{PlanId, PlanNode, PlanRef, Slot},
+  ir::{PlanId, PlanNode, PlanRef, Slot, SubqueryKind, SubqueryRef},
   opt::{
     pipeline::DEFAULT_POINT_SELECTIVITY,
     splitter::{conjunct_li, visit_expr},
@@ -52,8 +52,46 @@ pub(super) fn estimate_pred_selectivity(
     Some(ExprNode::Binary { op, left, right }) => {
       estimate_binary_selectivity(plan, *op, *left, *right, src_li, stats)
     }
+    Some(ExprNode::Param(slot)) => match plan.slot_li.get(*slot as usize) {
+      Some(Slot::Subquery(sub)) => estimate_subquery_selectivity(plan, sub, src_li, stats),
+      _ => 0.33,
+    },
     _ => 0.33,
   }
+}
+
+fn estimate_subquery_selectivity(
+  plan: &PlanRef<'_>,
+  sub: &SubqueryRef,
+  src_li: &[ColSource],
+  stats: &dyn StatsCatalogSpi,
+) -> f64 {
+  if !matches!(
+    sub.kind,
+    SubqueryKind::In | SubqueryKind::RowIn | SubqueryKind::Quantified { .. }
+  ) {
+    return 0.33;
+  }
+  let Some(left_li) = plan.expr.arg_slice(sub.left_li.clone()) else {
+    return DEFAULT_POINT_SELECTIVITY;
+  };
+  let Some(&first) = left_li.first() else {
+    return DEFAULT_POINT_SELECTIVITY;
+  };
+  let inner_rows = estimate_subtree_row_cnt(plan, sub.plan, stats).max(1.0);
+  let Some((slot, _)) = unwrap_filter_col_slot(plan, first) else {
+    return DEFAULT_POINT_SELECTIVITY;
+  };
+  let Some(ndv) =
+    col_stat_for_slot(src_li, slot, stats).and_then(|stat| (stat.ndv > 0).then_some(stat.ndv))
+  else {
+    return DEFAULT_POINT_SELECTIVITY;
+  };
+  let mut sel = (inner_rows / ndv as f64).clamp(1e-9, 1.0);
+  for _ in left_li.iter().skip(1) {
+    sel *= DEFAULT_POINT_SELECTIVITY;
+  }
+  sel.clamp(1e-9, 1.0)
 }
 
 struct ColRangeBound {

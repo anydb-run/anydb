@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r7a2c: spilled sort falls back to in-place sorting when work_mem is exceeded.
 
 use std::{

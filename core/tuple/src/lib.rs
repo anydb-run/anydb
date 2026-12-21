@@ -21,7 +21,8 @@ pub use datum_codec::{
 };
 pub use decimal::{
   DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal, decode_decimal,
-  decode_numeric, encode_decimal, encode_decimal_value, encode_numeric_key_into,
+  decode_chunk_decimal_parts, decode_numeric, encode_decimal, encode_decimal_value,
+  encode_numeric_key_into,
 };
 pub use error::Error;
 pub use key_codec::{

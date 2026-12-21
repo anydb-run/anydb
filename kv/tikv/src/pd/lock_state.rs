@@ -194,16 +194,6 @@ pub trait GcLeaseGuard {
   ) -> impl Future<Output = KvResult<bool>>;
 }
 
-/// Guard for callers without an external `SYS_GC_LEASE` store.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoLeaseGuard;
-
-impl GcLeaseGuard for NoLeaseGuard {
-  async fn verify_lease(&self, _stamp: GcLeaseStamp, _budget: TimeoutBudget) -> KvResult<bool> {
-    Ok(true)
-  }
-}
-
 /// Epoch-fenced store for per-keyspace GC lock-resolution progress and proofs.
 pub trait GcLockStore {
   /// Loads the latest persisted progress of `keyspace_id`.
@@ -220,28 +210,6 @@ pub trait GcLockStore {
 
   /// Loads the latest completed proof of `keyspace_id`.
   fn load_proof(&self, keyspace_id: u32) -> impl Future<Output = KvResult<Option<GcLockProof>>>;
-}
-
-/// Stateless no-op store for callers that do not persist checkpoints across runs.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoGcLockStore;
-
-impl GcLockStore for NoGcLockStore {
-  async fn load_progress(&self, _keyspace_id: u32) -> KvResult<Option<GcLockProgress>> {
-    Ok(None)
-  }
-
-  async fn save_progress(&self, _progress: &GcLockProgress) -> KvResult<()> {
-    Ok(())
-  }
-
-  async fn save_proof(&self, _proof: &GcLockProof) -> KvResult<()> {
-    Ok(())
-  }
-
-  async fn load_proof(&self, _keyspace_id: u32) -> KvResult<Option<GcLockProof>> {
-    Ok(None)
-  }
 }
 
 /// Combined outcome of advancing `txn_safe_point` and resolving locks.

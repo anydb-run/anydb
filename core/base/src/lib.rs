@@ -147,9 +147,7 @@ pub use tier::{StorageTier, TierPolicy, TierWritePolicy};
 pub use timeout::{
   EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, resolve_conn_limit,
 };
-pub use usage::{
-  MetaUsageDelta, MetaUsageSink, RawUsageDelta, record_meta_usage_delta, set_meta_usage_sink,
-};
+pub use usage::{MetaUsageCtx, MetaUsageDelta, MetaUsageEntry, RawUsageDelta};
 pub use vector::{VectorBracket, parse_vector_text};
 pub use version::{TSO_LOGICAL_BIT, Tso, tso_physical_ms};
 pub use weighted_sieve::WeightedSieve;

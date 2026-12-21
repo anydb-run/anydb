@@ -6,7 +6,7 @@ use anydb_base::TimeoutBudget;
 use anydb_kv::{
   ConfirmedEnd, GcAdvanceReq, GcCoordinator, GcDestroyVerifiedReq, GcLeaseGuard, GcLeaseStamp,
   GcLockCfg, GcLockMetric, GcLockProof, GcLockStore, GcPd, GcResolveReq, KvError, KvResult,
-  NoGcLockStore, NoLeaseGuard, TiKvTxn, TxnCfg,
+  TiKvTxn, TxnCfg,
 };
 use anydb_kv_mock::{
   MemoryGcLockStore, MockCluster, MockGcAdvanceFault, MockGcAdvanceFaultKind, MockGcStateFault,
@@ -39,6 +39,15 @@ fn table_range(table: i64) -> (Vec<u8>, Vec<u8>) {
     None => vec![b't' + 1],
   };
   (start, end)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AllowLeaseGuard;
+
+impl GcLeaseGuard for AllowLeaseGuard {
+  async fn verify_lease(&self, _stamp: GcLeaseStamp, _budget: TimeoutBudget) -> KvResult<bool> {
+    Ok(true)
+  }
 }
 
 struct ToggleLeaseGuard {
@@ -102,7 +111,7 @@ fn dual_keyspace_global_barrier_and_slow_replica_isolation() -> TestResult {
         GcResolveReq {
           actual_txn_safe_point: 0,
           stamp: stamp_a,
-          guard: &NoLeaseGuard,
+          guard: &AllowLeaseGuard,
           store: &store,
           range_start: Vec::new(),
           range_end: Vec::new(),
@@ -127,8 +136,8 @@ fn dual_keyspace_global_barrier_and_slow_replica_isolation() -> TestResult {
             owner_id: [0xA1_u8; 16],
             lease_epoch: 1,
           },
-          guard: &NoLeaseGuard,
-          store: &NoGcLockStore,
+          guard: &AllowLeaseGuard,
+          store: &MemoryGcLockStore::new(),
           proof: &proof_a,
           budget,
           abort: None,
@@ -145,7 +154,7 @@ fn dual_keyspace_global_barrier_and_slow_replica_isolation() -> TestResult {
         GcAdvanceReq {
           target: 150,
           stamp: stamp_a,
-          guard: &NoLeaseGuard,
+          guard: &AllowLeaseGuard,
           store: &store,
           proof: &proof_a,
           budget,
@@ -258,8 +267,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
             GcAdvanceReq {
               target: 180,
               stamp,
-              guard: &NoLeaseGuard,
-              store: &NoGcLockStore,
+              guard: &AllowLeaseGuard,
+              store: &MemoryGcLockStore::new(),
               proof: bad,
               budget,
               abort: None,
@@ -277,8 +286,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
             GcAdvanceReq {
               target: bad_target,
               stamp,
-              guard: &NoLeaseGuard,
-              store: &NoGcLockStore,
+              guard: &AllowLeaseGuard,
+              store: &MemoryGcLockStore::new(),
               proof: &valid_proof,
               budget,
               abort: None,
@@ -306,8 +315,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
           GcAdvanceReq {
             target: 150,
             stamp,
-            guard: &NoLeaseGuard,
-            store: &NoGcLockStore,
+            guard: &AllowLeaseGuard,
+            store: &MemoryGcLockStore::new(),
             proof: &valid_proof,
             budget,
             abort: None,
@@ -331,8 +340,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
           GcAdvanceReq {
             target: 150,
             stamp,
-            guard: &NoLeaseGuard,
-            store: &NoGcLockStore,
+            guard: &AllowLeaseGuard,
+            store: &MemoryGcLockStore::new(),
             proof: &valid_proof,
             budget,
             abort: None,
@@ -362,8 +371,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
           GcAdvanceReq {
             target: 120,
             stamp,
-            guard: &NoLeaseGuard,
-            store: &NoGcLockStore,
+            guard: &AllowLeaseGuard,
+            store: &MemoryGcLockStore::new(),
             proof: &valid_proof,
             budget,
             abort: None,
@@ -386,8 +395,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
         GcAdvanceReq {
           target: 120,
           stamp,
-          guard: &NoLeaseGuard,
-          store: &NoGcLockStore,
+          guard: &AllowLeaseGuard,
+          store: &MemoryGcLockStore::new(),
           proof: &valid_proof,
           budget,
           abort: None,
@@ -405,8 +414,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
           GcAdvanceReq {
             target: 110,
             stamp,
-            guard: &NoLeaseGuard,
-            store: &NoGcLockStore,
+            guard: &AllowLeaseGuard,
+            store: &MemoryGcLockStore::new(),
             proof: &valid_proof,
             budget,
             abort: None,
@@ -440,8 +449,8 @@ fn incomplete_proof_stale_epoch_regression_and_forged_bound_rejections() -> Test
           GcAdvanceReq {
             target: 150,
             stamp,
-            guard: &NoLeaseGuard,
-            store: &NoGcLockStore,
+            guard: &AllowLeaseGuard,
+            store: &MemoryGcLockStore::new(),
             proof: &valid_proof,
             budget,
             abort: None,
@@ -703,7 +712,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
         GcResolveReq {
           actual_txn_safe_point: 200,
           stamp: stamp_c,
-          guard: &NoLeaseGuard,
+          guard: &AllowLeaseGuard,
           store: &cluster,
           range_start: Vec::new(),
           range_end: Vec::new(),
@@ -721,7 +730,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
           GcAdvanceReq {
             target: 170,
             stamp: stamp_c,
-            guard: &NoLeaseGuard,
+            guard: &AllowLeaseGuard,
             store: &cluster,
             proof: &proof_c,
             budget,
@@ -737,7 +746,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
         GcAdvanceReq {
           target: 200,
           stamp: stamp_c,
-          guard: &NoLeaseGuard,
+          guard: &AllowLeaseGuard,
           store: &cluster,
           proof: &proof_c,
           budget,

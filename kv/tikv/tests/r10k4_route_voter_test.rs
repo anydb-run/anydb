@@ -34,7 +34,9 @@ fn region_with_mixed_peers() -> RegionMeta {
     term: 0,
     store_id: 1,
     bucket: None,
+    context_cache: Default::default(),
   }
+
 }
 
 #[test]
@@ -71,6 +73,7 @@ fn follower_read_falls_back_to_leader_when_no_voter_follower_exists() {
     term: 0,
     store_id: 1,
     bucket: None,
+    context_cache: Default::default(),
   };
   let selected = meta
     .select_peer(ReadMode::Follower, 0)

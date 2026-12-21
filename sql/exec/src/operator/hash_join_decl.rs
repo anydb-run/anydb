@@ -17,8 +17,29 @@ pub enum JoinKind {
   Anti,
   /// Anti join with `NOT IN` three-valued semantics.
   AntiNullAware,
+  /// Semi join with the original left side as build (smaller) and right side as probe.
+  RightSemi,
+  /// Anti join with the original left side as build (smaller) and right side as probe.
+  RightAnti,
   /// Cross product.
   Cross,
+}
+
+impl JoinKind {
+  /// Whether build rows need a match bitmap for trailing output.
+  #[inline]
+  pub(crate) const fn tracks_build_matches(self) -> bool {
+    matches!(
+      self,
+      Self::Right | Self::Full | Self::RightSemi | Self::RightAnti
+    )
+  }
+
+  /// Whether the join emits only build-side rows.
+  #[inline]
+  pub(crate) const fn emits_build_only(self) -> bool {
+    matches!(self, Self::RightSemi | Self::RightAnti)
+  }
 }
 
 /// Empty sentinel inside intrusive hash-join chains.
@@ -107,6 +128,8 @@ pub struct HashJoinExec<B: KvClient = TiKvClient> {
   build_proj_ready: bool,
   key_ty_li: Vec<SqlType>,
   residual: Option<Box<Predicate>>,
+  /// Expression columns read by `residual`, computed once after it is attached.
+  residual_col_li: Option<Vec<usize>>,
   collation_is_binary: bool,
   work_mem: usize,
   build_chunk_li: Vec<DataChunk>,

@@ -39,7 +39,6 @@ fn sidecar_tracks_boundary_and_prefixed_keys_independently() -> TestResult {
     };
 
     let mut txn = begin(&cluster, 55).await?;
-    txn.track_sidecar_prefix(&prefix);
     txn.put(&boundary, b"ab")?;
     txn.put(&next_after_boundary, b"cde")?;
     txn.record_sidecar_object(&boundary, None, Some(b"ab"));
@@ -57,12 +56,10 @@ fn sidecar_tracks_boundary_and_prefixed_keys_independently() -> TestResult {
 fn all_ff_prefix_sidecar_delta_closes_to_zero_on_delete() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cluster = MockCluster::new();
-    let prefix = vec![0xff];
     let first_key = vec![0xff, 0x00, 0x01];
     let last_key = vec![0xff, 0xff, 0x02];
 
     let mut put_txn = begin(&cluster, 66).await?;
-    put_txn.track_sidecar_prefix(&prefix);
     put_txn.put(&first_key, b"first")?;
     put_txn.put(&last_key, b"last-value")?;
     put_txn.record_sidecar_object(&first_key, None, Some(b"first"));
@@ -75,7 +72,6 @@ fn all_ff_prefix_sidecar_delta_closes_to_zero_on_delete() -> TestResult {
     );
 
     let mut del_txn = begin(&cluster, 67).await?;
-    del_txn.track_sidecar_prefix(&prefix);
     del_txn.delete(&first_key)?;
     del_txn.delete(&last_key)?;
     del_txn.record_sidecar_object(&first_key, Some(b"first"), None);

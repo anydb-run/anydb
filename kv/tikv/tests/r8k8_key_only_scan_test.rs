@@ -604,6 +604,7 @@ fn r8k8_key_only_handles_region_split_and_lock_conflict() -> TestResult {
       term: 1,
       store_id: 1,
       bucket: None,
+      context_cache: Default::default(),
     };
     client.cache().borrow_mut().insert(old);
     let key_li = client.scan_key(scan_req(&[], &[], 100)).await?;

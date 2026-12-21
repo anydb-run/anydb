@@ -64,6 +64,18 @@ pub(crate) enum CoprColumnData {
     value_li: Vec<SqlDecimal>,
     null_bitmap: Option<Vec<u8>>,
   },
+  /// Fixed-scale decimal coefficient fitting `i64`, precision at most 18.
+  Decimal64 {
+    value_li: Vec<i64>,
+    scale: i16,
+    null_bitmap: Option<Vec<u8>>,
+  },
+  /// Fixed-scale decimal coefficient fitting `i128`, precision at most 38.
+  Decimal128 {
+    value_li: Vec<i128>,
+    scale: i16,
+    null_bitmap: Option<Vec<u8>>,
+  },
   /// Validated UTF-8 byte stream plus row offset table of length `row_cnt + 1`.
   Text {
     byte_li: Vec<u8>,
@@ -292,6 +304,16 @@ macro_rules! for_each_fixed_col {
         value_li: $v,
         null_bitmap: $b,
       } => $body,
+      CoprColumnData::Decimal64 {
+        value_li: $v,
+        null_bitmap: $b,
+        ..
+      } => $body,
+      CoprColumnData::Decimal128 {
+        value_li: $v,
+        null_bitmap: $b,
+        ..
+      } => $body,
       _ => {}
     }
   };
@@ -310,8 +332,12 @@ impl CoprColumnData {
         value_li: vec![0.0; row_cnt],
         null_bitmap,
       },
-      TP_NEW_DECIMAL => Self::Decimal {
-        value_li: vec![SqlDecimal::from(0_i128); row_cnt],
+      TP_NEW_DECIMAL => Self::Decimal64 {
+        value_li: vec![0_i64; row_cnt],
+        scale: i16::try_from(field.decimal)
+          .ok()
+          .filter(|scale| (0..=38).contains(scale))
+          .unwrap_or(0),
         null_bitmap,
       },
       TP_LONG_LONG | 1 | 2 | 3 | 9 | 13 if field.flag & UNSIGNED_FLAG != 0 => Self::Uint {
@@ -351,6 +377,8 @@ impl CoprColumnData {
       | Self::Float4 { null_bitmap, .. }
       | Self::Float8 { null_bitmap, .. }
       | Self::Decimal { null_bitmap, .. }
+      | Self::Decimal64 { null_bitmap, .. }
+      | Self::Decimal128 { null_bitmap, .. }
       | Self::Text { null_bitmap, .. }
       | Self::Bytea { null_bitmap, .. }
       | Self::Vector { null_bitmap, .. } => null_bitmap.as_deref(),
@@ -372,6 +400,8 @@ impl CoprColumnData {
       Self::Float4 { value_li, .. } => value_li.len().saturating_mul(size_of::<f32>()),
       Self::Float8 { value_li, .. } => value_li.len().saturating_mul(size_of::<f64>()),
       Self::Decimal { value_li, .. } => value_li.len().saturating_mul(size_of::<SqlDecimal>()),
+      Self::Decimal64 { value_li, .. } => value_li.len().saturating_mul(size_of::<i64>()),
+      Self::Decimal128 { value_li, .. } => value_li.len().saturating_mul(size_of::<i128>()),
       Self::Text {
         byte_li, off_li, ..
       }
@@ -401,6 +431,15 @@ impl CoprColumnData {
       Self::Float4 { value_li, .. } => CoprValue::Float(f64::from(*value_li.get(row)?)),
       Self::Float8 { value_li, .. } => CoprValue::Float(*value_li.get(row)?),
       Self::Decimal { value_li, .. } => CoprValue::Decimal(value_li.get(row)?.clone()),
+      Self::Decimal64 {
+        value_li, scale, ..
+      } => CoprValue::Decimal(SqlDecimal::small(
+        i128::from(*value_li.get(row)?),
+        *scale,
+      )),
+      Self::Decimal128 {
+        value_li, scale, ..
+      } => CoprValue::Decimal(SqlDecimal::small(*value_li.get(row)?, *scale)),
       Self::Text {
         byte_li, off_li, ..
       } => {
@@ -424,8 +463,16 @@ impl CoprColumnData {
     })
   }
 
+  /// Whether this column belongs to the decimal storage family.
+  fn is_decimal(&self) -> bool {
+    matches!(self, Self::Decimal { .. } | Self::Decimal64 { .. } | Self::Decimal128 { .. })
+  }
+
   /// Appends `other` onto `self` assuming matching column types.
   fn append(&mut self, other: Self, left_len: usize, right_len: usize) -> KvResult<()> {
+    if self.is_decimal() && other.is_decimal() {
+      return wire::append_decimal_family(self, other, left_len, right_len);
+    }
     macro_rules! append_fixed {
       ($lv:expr, $lb:expr, $rv:expr, $rb:expr) => {{
         $lv.extend($rv);

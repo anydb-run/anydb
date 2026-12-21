@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! r17p3: compact integer hash fast path and adaptive `PkExistsProbe` switching
 //! for correlated `EXISTS` / `NOT EXISTS` (TPC-H Q4 and Q21 shapes).
 

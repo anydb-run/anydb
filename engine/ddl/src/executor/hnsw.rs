@@ -12,7 +12,8 @@ use anydb_store::{RowKeyAad, TableStore};
 use hio::maybe_yield;
 
 use super::{
-  DdlExecutor, HnswBuildTarget, family::FamilyBuild, index_build::BackfillRun,
+  DdlExecutor, HnswBuildTarget, family::FamilyBuild,
+  index_build::{BackfillRun, HnswUsageLog},
   safepoint::BackfillBarrier,
 };
 use crate::{
@@ -27,6 +28,12 @@ const HNSW_FLUSH_BATCH: usize = 256;
 /// Conditional-update attempts of one HNSW backfill page.
 const HNSW_PAGE_RETRY_MAX: u32 = 16;
 
+/// Backfill batch inputs plus the collector for committed graph byte deltas.
+pub(super) struct HnswBackfillRun<'a, P: GcPd> {
+  pub(super) run: BackfillRun<'a, P>,
+  pub(super) usage_log: Option<&'a HnswUsageLog>,
+}
+
 impl<B: KvClient + Clone> DdlExecutor<B> {
   /// Backfills one HNSW index from the table snapshot.
   ///
@@ -39,9 +46,10 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
     target: Option<HnswBuildTarget>,
     job: &mut DdlJob,
     lease: &TableLease<'_, B>,
-    run: BackfillRun<'_, P>,
-  ) -> Result<usize> {
+    run: HnswBackfillRun<'_, P>,
+  ) -> Result<(usize, u64)> {
     let FamilyBuild { meta, index, store } = build;
+    let HnswBackfillRun { run, usage_log } = run;
     let BackfillRun {
       batch,
       budget,
@@ -51,6 +59,18 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
     // Every page reads the same snapshot timestamp; the optional barrier pins
     // history there until the build finishes.
     let read_ts = self.backend().tso().await?;
+    let col_id = hnsw_key_column(meta, index)?;
+    let phys_table_id = target.map_or(meta.phys_table_id, |target| target.phys_table_id);
+    let spec = KvHnsw {
+      phys_table_id,
+      index_id: index.index_id,
+    };
+    let mut vector_index = KvHnswIndex::new(
+      self.backend().clone(),
+      spec,
+      hnsw_metric(index),
+      HNSW_BUILD_CACHE_CAP,
+    )?;
     let mut barrier = match pd {
       Some(pd) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
@@ -59,18 +79,6 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       None => None,
     };
     let result = async {
-      let col_id = hnsw_key_column(meta, index)?;
-      let phys_table_id = target.map_or(meta.phys_table_id, |target| target.phys_table_id);
-      let spec = KvHnsw {
-        phys_table_id,
-        index_id: index.index_id,
-      };
-      let mut vector_index = KvHnswIndex::new(
-        self.backend().clone(),
-        spec,
-        hnsw_metric(index),
-        HNSW_BUILD_CACHE_CAP,
-      )?;
       let checkpoint = job.checkpoint()?;
       let start_cursor = checkpoint.cursor;
       let mut applied_n = checkpoint.applied_n;
@@ -237,8 +245,19 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       Some(barrier) => barrier.release().await,
       None => Ok(()),
     };
+    let (usage_delta, usage_commit_ts) = vector_index.take_usage_delta();
+    if usage_delta != 0
+      && let Some(log) = usage_log
+    {
+      log.borrow_mut().push((usage_delta, usage_commit_ts));
+    }
+    let usage_byte = if usage_delta > 0 {
+      u64::try_from(usage_delta).unwrap_or(u64::MAX)
+    } else {
+      0
+    };
     match (result, released) {
-      (Ok(scanned), Ok(())) => Ok(scanned),
+      (Ok(scanned), Ok(())) => Ok((scanned, usage_byte)),
       (Ok(_), Err(err)) => Err(err),
       (Err(err), _) => Err(err),
     }

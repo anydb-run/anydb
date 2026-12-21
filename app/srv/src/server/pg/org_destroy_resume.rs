@@ -16,7 +16,7 @@ use anydb::EngineCtx;
 use anydb_base::TimeoutBudget;
 use anydb_kv::KvClient;
 use anydb_net::Shutdown;
-use anydb_org::TiKvOrgStore;
+use anydb_org::{OrgMetaRecorder, TiKvOrgStore};
 use hio::{Either, select, time::sleep, try_spawn_local_in};
 
 use super::sched::BACKGROUND_GROUP;
@@ -59,9 +59,10 @@ impl Drop for ActiveGuard {
 ///
 /// A module listener and the PostgreSQL worker startup both call this hook;
 /// the second call on the same thread is a no-op while a task is active.
-pub fn spawn_org_destroy_resume_task<B>(store: TiKvOrgStore<B>, stop: &Shutdown)
+pub fn spawn_org_destroy_resume_task<B, R>(store: TiKvOrgStore<B, R>, stop: &Shutdown)
 where
   B: KvClient,
+  R: OrgMetaRecorder + 'static,
 {
   let claimed = RESUME_ACTIVE.with(|active| {
     if active.get() {
@@ -95,9 +96,14 @@ where
 /// The worker thread registers every engine's cleanup hooks, so running the
 /// durable org-destroy and database-retire recovery here gives all engines a
 /// single lease-holder driver without exposing thread-local hooks to Infra.
-pub fn spawn_gc_recovery_task<B>(store: TiKvOrgStore<B>, engine: Rc<EngineCtx<B>>, stop: &Shutdown)
+pub fn spawn_gc_recovery_task<B, R>(
+  store: TiKvOrgStore<B, R>,
+  engine: Rc<EngineCtx<B>>,
+  stop: &Shutdown,
+)
 where
   B: KvClient,
+  R: OrgMetaRecorder + 'static,
 {
   let stop = stop.clone();
   if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
@@ -108,9 +114,10 @@ where
 }
 
 /// Drives recovery only while this compute node owns the live GC lease.
-async fn gc_recovery_loop<B>(store: TiKvOrgStore<B>, engine: Rc<EngineCtx<B>>, stop: &Shutdown)
+async fn gc_recovery_loop<B, R>(store: TiKvOrgStore<B, R>, engine: Rc<EngineCtx<B>>, stop: &Shutdown)
 where
   B: KvClient,
+  R: OrgMetaRecorder,
 {
   let mut idle = GC_RECOVERY_IDLE_MIN;
   let mut local_idle = GC_RECOVERY_IDLE_MIN;
@@ -156,7 +163,8 @@ where
 }
 
 /// Doubles the empty-scan delay up to [`GC_RECOVERY_IDLE_MAX`].
-fn next_gc_idle_delay(current: Duration) -> Duration {
+#[doc(hidden)]
+pub fn next_gc_idle_delay(current: Duration) -> Duration {
   current.saturating_mul(2).min(GC_RECOVERY_IDLE_MAX)
 }
 
@@ -171,9 +179,10 @@ fn recovery_budget() -> TimeoutBudget {
 
 /// Runs cursor-paged org-destroy and database-retire recovery with fresh
 /// budgets per family, page and task.
-async fn recover_pending_org_and_db<B>(store: &TiKvOrgStore<B>, stop: &Shutdown) -> bool
+async fn recover_pending_org_and_db<B, R>(store: &TiKvOrgStore<B, R>, stop: &Shutdown) -> bool
 where
   B: KvClient,
+  R: OrgMetaRecorder,
 {
   let mut found = false;
   let mut remaining = ORG_RECOVERY_TASK_MAX;
@@ -254,13 +263,14 @@ where
 ///
 /// The loop logs the number of pending tasks on both progress and failure so
 /// operators can distinguish an offline engine from a completed recovery.
-pub async fn resume_org_destroy_loop<B>(
-  store: TiKvOrgStore<B>,
+pub async fn resume_org_destroy_loop<B, R>(
+  store: TiKvOrgStore<B, R>,
   stop: &Shutdown,
   backoff_min: Duration,
   backoff_max: Duration,
 ) where
   B: KvClient,
+  R: OrgMetaRecorder,
 {
   let mut backoff = backoff_min;
   loop {
@@ -314,34 +324,4 @@ pub async fn resume_org_destroy_loop<B>(
 /// Waits one backoff window, reporting whether shutdown interrupted it.
 async fn wait_backoff(stop: &Shutdown, delay: Duration) -> bool {
   matches!(select(stop.wait(), sleep(delay)).await, Either::Left(()))
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn gc_idle_backoff_grows_from_five_to_sixty_seconds() {
-    assert_eq!(GC_RECOVERY_IDLE_MIN, Duration::from_secs(5));
-    assert_eq!(GC_RECOVERY_IDLE_MAX, Duration::from_secs(60));
-    let mut delay = GC_RECOVERY_IDLE_MIN;
-    let mut seen = Vec::new();
-    for _ in 0..8 {
-      seen.push(delay);
-      delay = next_gc_idle_delay(delay);
-    }
-    assert_eq!(
-      seen,
-      vec![
-        Duration::from_secs(5),
-        Duration::from_secs(10),
-        Duration::from_secs(20),
-        Duration::from_secs(40),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-        Duration::from_secs(60),
-      ]
-    );
-  }
 }

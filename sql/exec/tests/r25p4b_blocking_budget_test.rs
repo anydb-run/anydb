@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Blocking operators share one effective budget: operator `work_mem`, the
 //! executor `work_mem` and the configured spill threshold all apply.
 

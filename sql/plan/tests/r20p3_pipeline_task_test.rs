@@ -69,6 +69,24 @@ fn col_gt(plan: &mut PlanIr, slot: u32, value: i64) -> Result<ExprId, anydb_plan
   )
 }
 
+fn case_expr(
+  plan: &mut PlanIr,
+  slot: u32,
+  arm_li: &[(i64, i64)],
+  default_val: i64,
+) -> Result<ExprId, anydb_plan::Error> {
+  let start = plan.mark_expr_arg();
+  for &(when_val, then_val) in arm_li {
+    let when = col_eq(plan, slot, when_val)?;
+    let then = plan.push_expr(ExprNode::Int8(then_val), I8)?;
+    plan.push_expr_arg(when)?;
+    plan.push_expr_arg(then)?;
+  }
+  let default = plan.push_expr(ExprNode::Int8(default_val), I8)?;
+  let when_li = plan.expr_arg_range_tail(start)?;
+  plan.push_expr(ExprNode::Case { when_li, default }, I8)
+}
+
 fn add_agg(
   plan: &mut PlanIr,
   input: PlanId,
@@ -437,6 +455,23 @@ fn public_expr_eq_matches_equivalent_trees() -> TestResult {
   let c = col_eq(&mut plan, 1, 43)?;
   assert!(expr_eq(&plan.as_ref(), a, b));
   assert!(!expr_eq(&plan.as_ref(), a, c));
+  Ok(())
+}
+
+#[test]
+fn public_expr_eq_matches_case_with_distinct_expr_ids() -> TestResult {
+  let mut plan = PlanIr::new();
+  let arms = [(1, 10), (2, 20)];
+  let a = case_expr(&mut plan, 1, &arms, 0)?;
+  let b = case_expr(&mut plan, 1, &arms, 0)?;
+  let then_diff = case_expr(&mut plan, 1, &[(1, 10), (2, 21)], 0)?;
+  let default_diff = case_expr(&mut plan, 1, &arms, 1)?;
+  let arm_cnt_diff = case_expr(&mut plan, 1, &[(1, 10)], 0)?;
+  assert_ne!(a, b);
+  assert!(expr_eq(&plan.as_ref(), a, b));
+  assert!(!expr_eq(&plan.as_ref(), a, then_diff));
+  assert!(!expr_eq(&plan.as_ref(), a, default_diff));
+  assert!(!expr_eq(&plan.as_ref(), a, arm_cnt_diff));
   Ok(())
 }
 

@@ -1,5 +1,9 @@
 //! Region and bucket routing metadata.
 
+use std::cell::RefCell;
+
+use prost::bytes::Bytes;
+
 use super::*;
 
 /// Key/value pairs of one bucket split.
@@ -49,7 +53,7 @@ impl BucketMeta {
 }
 
 /// Routing metadata of one region.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RegionMeta {
   /// Region identifier.
   pub id: u64,
@@ -69,7 +73,26 @@ pub struct RegionMeta {
   pub store_id: u64,
   /// Bucket boundaries when TiKV reported them.
   pub bucket: Option<BucketMeta>,
+  /// Cached preencoded leader context wire bytes keyed by request invariants.
+  #[doc(hidden)]
+  pub context_cache: RefCell<Option<(u128, Bytes)>>,
 }
+
+impl PartialEq for RegionMeta {
+  fn eq(&self, other: &Self) -> bool {
+    self.id == other.id
+      && self.start_key == other.start_key
+      && self.end_key == other.end_key
+      && self.epoch == other.epoch
+      && self.leader == other.leader
+      && self.peer_li == other.peer_li
+      && self.term == other.term
+      && self.store_id == other.store_id
+      && self.bucket == other.bucket
+  }
+}
+
+impl Eq for RegionMeta {}
 
 impl RegionMeta {
   /// Whether one peer is a routable voter replica.
@@ -101,7 +124,22 @@ impl RegionMeta {
       peer_li: region.peer_li,
       term: 0,
       bucket: None,
+      context_cache: RefCell::default(),
     }
+  }
+
+  /// Returns cached preencoded context wire bytes matching `key`.
+  pub(crate) fn cached_context(&self, key: u128) -> Option<Bytes> {
+    let guard = self.context_cache.borrow();
+    guard
+      .as_ref()
+      .filter(|(cached_key, _)| *cached_key == key)
+      .map(|(_, wire)| wire.clone())
+  }
+
+  /// Stores preencoded context wire bytes for `key`.
+  pub(crate) fn cache_context(&self, key: u128, wire: Bytes) {
+    *self.context_cache.borrow_mut() = Some((key, wire));
   }
 
   /// Picks the peer serving `mode`, round-robin across non-leader replicas for follower/stale reads.

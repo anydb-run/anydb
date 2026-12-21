@@ -1,11 +1,8 @@
 //! Raw usage delta layout and saturating accumulation.
 
-use core::{cell::Cell, mem::size_of};
-use std::rc::Rc;
+use core::mem::size_of;
 
-use anydb_base::{
-  DatabaseId, MetaUsageDelta, OrgId, RawUsageDelta, record_meta_usage_delta, set_meta_usage_sink,
-};
+use anydb_base::{DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, RawUsageDelta};
 
 #[test]
 fn raw_usage_delta_is_a_plain_scalar_record() {
@@ -38,29 +35,25 @@ fn meta_usage_delta_accumulates_saturating() {
 }
 
 #[test]
-fn meta_usage_callback_is_per_thread_and_skips_zero() {
-  let count = Rc::new(Cell::new(0_u32));
-  let last = Rc::new(Cell::new((0_u64, 0_u64, 0_i64)));
-  let sink_count = Rc::clone(&count);
-  let sink_last = Rc::clone(&last);
-  set_meta_usage_sink(Some(Rc::new(move |org_id, db_id, delta| {
-    sink_count.set(sink_count.get().saturating_add(1));
-    sink_last.set((org_id.get(), db_id.get(), delta.meta_byte_delta));
-  })));
-  record_meta_usage_delta(OrgId::new(7), DatabaseId::new(9), MetaUsageDelta::default());
-  assert_eq!(count.get(), 0);
-  record_meta_usage_delta(
+fn meta_usage_ctx_records_skips_zero_and_shares_clones() {
+  let ctx = MetaUsageCtx::new();
+  let clone = ctx.clone();
+  ctx.record(OrgId::new(7), DatabaseId::new(9), MetaUsageDelta::default());
+  assert!(ctx.is_empty());
+  clone.record(
     OrgId::new(7),
     DatabaseId::new(9),
     MetaUsageDelta::new(64, 0, 1, 0),
   );
-  assert_eq!(count.get(), 1);
-  assert_eq!(last.get(), (7, 9, 64));
-  set_meta_usage_sink(None);
-  record_meta_usage_delta(
-    OrgId::new(7),
-    DatabaseId::new(9),
-    MetaUsageDelta::new(1, 0, 0, 0),
+  assert!(!ctx.is_empty());
+  assert_eq!(
+    ctx.take(),
+    vec![(
+      OrgId::new(7),
+      DatabaseId::new(9),
+      MetaUsageDelta::new(64, 0, 1, 0)
+    )]
   );
-  assert_eq!(count.get(), 1);
+  assert!(clone.is_empty());
+  assert!(ctx.take().is_empty());
 }

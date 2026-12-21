@@ -48,6 +48,8 @@ pub struct ReorderReport {
   pub runtime_filter_li: HashMap<PlanId, RuntimeFilterHint>,
   /// Join nodes where the planner selected primary-key lookup (`IndexJoin`).
   pub index_join_li: HashSet<PlanId>,
+  /// Semi/anti join nodes whose smaller left input becomes the hash build side.
+  pub semi_build_left_li: HashSet<PlanId>,
 }
 
 pub(super) struct ReorderContext<'a> {
@@ -61,6 +63,7 @@ pub(super) struct ReorderContext<'a> {
   pub(super) join_kind_li: HashMap<PlanId, JoinKindPlan>,
   pub(super) runtime_filter_li: HashMap<PlanId, RuntimeFilterHint>,
   pub(super) index_join_li: HashSet<PlanId>,
+  pub(super) semi_build_left_li: HashSet<PlanId>,
   pub(super) changed: bool,
 }
 
@@ -106,6 +109,7 @@ pub fn reorder_join(plan: &mut PlanIr, stats: &dyn StatsCatalogSpi) -> ReorderRe
     join_kind_li: HashMap::new(),
     runtime_filter_li: HashMap::new(),
     index_join_li: HashSet::new(),
+    semi_build_left_li: HashSet::new(),
     changed: false,
   };
 
@@ -145,6 +149,7 @@ pub fn reorder_join(plan: &mut PlanIr, stats: &dyn StatsCatalogSpi) -> ReorderRe
     join_kind_li: ctx.join_kind_li,
     runtime_filter_li: ctx.runtime_filter_li,
     index_join_li: ctx.index_join_li,
+    semi_build_left_li: ctx.semi_build_left_li,
   }
 }
 

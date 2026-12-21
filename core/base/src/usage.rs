@@ -1,6 +1,6 @@
 //! Scalar raw usage delta crossing engine workers and the Infra collector.
 
-use core::mem::size_of;
+use core::mem::{size_of, take};
 use std::{cell::RefCell, rc::Rc};
 
 use crate::{DatabaseId, OrgId};
@@ -128,31 +128,45 @@ impl MetaUsageDelta {
   }
 }
 
-/// Per-core metadata callback receiving committed directory deltas.
-pub type MetaUsageSink = Rc<dyn Fn(OrgId, DatabaseId, MetaUsageDelta)>;
+/// One committed metadata delta attributed to its owning org and database.
+pub type MetaUsageEntry = (OrgId, DatabaseId, MetaUsageDelta);
 
-thread_local! {
-  /// Metadata sink installed on the current engine core thread.
-  static META_USAGE_SINK: RefCell<Option<MetaUsageSink>> = const { RefCell::new(None) };
+/// Explicit buffer of committed metadata deltas shared by writers and their owner.
+///
+/// Catalog, org, DDL and analyze paths record into the context they were
+/// constructed with, and the engine core drains it at usage flush time. Clones
+/// share the same buffer, so a writer can hand a context to a transient helper
+/// without transferring ownership.
+#[derive(Debug, Clone, Default)]
+pub struct MetaUsageCtx {
+  pending: Rc<RefCell<Vec<MetaUsageEntry>>>,
 }
 
-/// Installs or clears the current core's metadata usage sink.
-pub fn set_meta_usage_sink(sink: Option<MetaUsageSink>) {
-  META_USAGE_SINK.with(|slot| {
-    *slot.borrow_mut() = sink;
-  });
-}
-
-/// Emits one committed metadata delta when a sink is installed.
-#[inline]
-pub fn record_meta_usage_delta(org_id: OrgId, db_id: DatabaseId, delta: MetaUsageDelta) {
-  if delta.is_zero() {
-    return;
+impl MetaUsageCtx {
+  /// Creates an empty metadata usage context.
+  #[must_use]
+  pub fn new() -> Self {
+    Self::default()
   }
-  META_USAGE_SINK.with(|slot| {
-    let Some(sink) = slot.borrow().as_ref().map(Rc::clone) else {
+
+  /// Appends one committed metadata delta, skipping zero deltas.
+  pub fn record(&self, org_id: OrgId, db_id: DatabaseId, delta: MetaUsageDelta) {
+    if delta.is_zero() {
       return;
-    };
-    sink(org_id, db_id, delta);
-  });
+    }
+    self.pending.borrow_mut().push((org_id, db_id, delta));
+  }
+
+  /// Whether no metadata delta is pending.
+  #[must_use]
+  pub fn is_empty(&self) -> bool {
+    self.pending.borrow().is_empty()
+  }
+
+  /// Takes every pending metadata delta in commit order.
+  #[must_use]
+  pub fn take(&self) -> Vec<MetaUsageEntry> {
+    let mut pending = self.pending.borrow_mut();
+    take(&mut *pending)
+  }
 }

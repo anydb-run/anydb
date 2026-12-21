@@ -5,7 +5,9 @@ use anydb_kv::MutationEntry;
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use super::{
-  super::{TiKvOrgStore, provision::parse_install_locator, reserve::valid_name, retry_cas},
+  super::{
+    OrgMetaRecorder, TiKvOrgStore, provision::parse_install_locator, reserve::valid_name, retry_cas,
+  },
   DbRename,
 };
 use crate::{
@@ -14,7 +16,7 @@ use crate::{
   key::{db_install_key, db_name_key, db_resource_key, decode_u64_be, org_key},
 };
 
-impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+impl<B: anydb_kv::KvClient + Clone + 'static, R: OrgMetaRecorder> TiKvOrgStore<B, R> {
   /// Renames one published database in a single transaction.
   ///
   /// The org row, generation, current old name and both unique name indexes are

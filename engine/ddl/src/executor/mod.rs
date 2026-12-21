@@ -12,7 +12,9 @@ use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{BoundedLru, DatabaseId, KeyspaceSlot, LeaseOwnerId, OrgId, TimeoutBudget};
+use anydb_base::{
+  BoundedLru, DatabaseId, KeyspaceSlot, LeaseOwnerId, MetaUsageCtx, OrgId, TimeoutBudget,
+};
 use anydb_catalog::NodeLeaseWatch;
 use anydb_kv::KvClient;
 use hio::sync::{WatchTx, watch};
@@ -109,6 +111,8 @@ pub struct DdlExecutor<B: KvClient> {
   backfill_sort_byte: usize,
   /// Local node whose current watermark outranks the durable lease copy.
   local_node: Option<LocalNode>,
+  /// Explicit metadata usage context receiving catalog write deltas.
+  meta_usage: MetaUsageCtx,
 }
 
 impl<B: KvClient> DdlExecutor<B> {
@@ -139,7 +143,15 @@ impl<B: KvClient> DdlExecutor<B> {
       backfill_concurrency: DEFAULT_BACKFILL_CONCURRENCY,
       backfill_sort_byte: DEFAULT_BACKFILL_SORT_BYTE,
       local_node: None,
+      meta_usage: MetaUsageCtx::new(),
     })
+  }
+
+  /// Routes committed catalog metadata deltas into an explicit context.
+  #[must_use]
+  pub fn with_meta_usage(mut self, meta_usage: MetaUsageCtx) -> Self {
+    self.meta_usage = meta_usage;
+    self
   }
 
   /// Overrides the explicit keyspace slot stamped onto emitted GC tasks.

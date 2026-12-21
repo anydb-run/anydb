@@ -19,7 +19,8 @@ use super::{
   batch_route::{DecodedRoute, decode_route},
   clamp_region_end,
   retry_mode::{
-    RegionAttemptError, RegionErrorView, RetryTarget, region_attempt_error, run_region_retry_mode,
+    RegionAttemptError, RegionErrorView, RegionRouteMeta, RetryTarget, region_attempt_error,
+    run_region_retry_mode,
   },
   route_refresh::{
     RefreshOutcome, RouteDiagEvent, classify_refresh_error, map_flow_error, wait_retry_step,
@@ -39,10 +40,10 @@ use crate::{
 mod walk;
 
 /// Region and read timestamp of one KV retry.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct KvRoute<'a> {
   /// Region serving the request.
-  meta: &'a RegionMeta,
+  meta: RegionRouteMeta<'a>,
   /// Snapshot timestamp of the read; zero for write RPCs.
   pub(super) read_ts: u64,
   /// Read routing mode.
@@ -55,26 +56,29 @@ pub(super) struct KvRoute<'a> {
   retry_key: Option<&'a [u8]>,
   /// Optional follower/stale hedge threshold in milliseconds (`0` uses default).
   busy_threshold_ms: u32,
+  /// Metrics label of the request, applied directly during context assembly.
+  request_source: Option<&'a str>,
 }
 
 impl<'a> KvRoute<'a> {
   /// Builds an ordinary, non-cleanup route.
   #[inline]
-  pub(super) const fn new(meta: &'a RegionMeta, read_ts: u64, mode: ReadMode) -> Self {
+  pub(super) fn new(meta: impl Into<RegionRouteMeta<'a>>, read_ts: u64, mode: ReadMode) -> Self {
     Self {
-      meta,
+      meta: meta.into(),
       read_ts,
       mode,
       cleanup: false,
       regroup: false,
       retry_key: None,
       busy_threshold_ms: 0,
+      request_source: None,
     }
   }
 
   /// Records the key actually requested by this route.
   #[inline]
-  pub(super) const fn at(self, key: &'a [u8]) -> Self {
+  pub(super) fn at(self, key: &'a [u8]) -> Self {
     Self {
       retry_key: Some(key),
       ..self
@@ -83,7 +87,7 @@ impl<'a> KvRoute<'a> {
 
   /// Marks the route as a cleanup request.
   #[inline]
-  pub(super) const fn cleanup(self) -> Self {
+  pub(super) fn cleanup(self) -> Self {
     Self {
       cleanup: true,
       ..self
@@ -92,7 +96,7 @@ impl<'a> KvRoute<'a> {
 
   /// Exits inner retry on `EpochNotMatch`/`KeyNotInRegion` so multi-key callers regroup.
   #[inline]
-  pub(super) const fn regroup(self) -> Self {
+  pub(super) fn regroup(self) -> Self {
     Self {
       regroup: true,
       ..self
@@ -101,9 +105,18 @@ impl<'a> KvRoute<'a> {
 
   /// Overrides the stale-read hedge threshold in milliseconds.
   #[inline]
-  pub(super) const fn busy_threshold_ms(self, busy_threshold_ms: u32) -> Self {
+  pub(super) fn busy_threshold_ms(self, busy_threshold_ms: u32) -> Self {
     Self {
       busy_threshold_ms,
+      ..self
+    }
+  }
+
+  /// Sets the metrics label of the request context.
+  #[inline]
+  pub(super) fn source(self, request_source: Option<&'a str>) -> Self {
+    Self {
+      request_source,
       ..self
     }
   }
@@ -126,6 +139,8 @@ pub(super) struct ReadRoute<'a> {
   pub(super) resource_group: Option<&'a str>,
   /// Optional explicit target peer override.
   pub(super) peer: Option<metapb::Peer>,
+  /// Metrics label of the request.
+  pub(super) request_source: Option<&'a str>,
 }
 
 impl<'a> ReadRoute<'a> {
@@ -140,6 +155,7 @@ impl<'a> ReadRoute<'a> {
       is_retry_request: false,
       resource_group: None,
       peer: None,
+      request_source: None,
     }
   }
 }
@@ -225,71 +241,144 @@ impl TiKvClient {
   /// `build` rebuilds the request from a freshly built context on every
   /// attempt, so `resolved_lock_li` / `committed_lock_li` reflect locks the
   /// previous attempt just resolved.
-  pub(super) async fn kv_retry<Resp, Build, Pick>(
+  pub(super) fn kv_retry<Resp, Build, Pick>(
     &self,
     route: KvRoute<'_>,
     budget: TimeoutBudget,
     build: Build,
     pick: Pick,
     lock_cache: &RefCell<ResolvedLockCache>,
-  ) -> KvResult<Resp>
+  ) -> impl Future<Output = KvResult<Resp>>
   where
     Resp: Message + Default + RegionErrorView,
     Build: FnMut(kvrpcpb::Context) -> tikvpb::batch_req::Cmd,
     Pick: Fn(tikvpb::batch_resp::Cmd) -> Result<Resp, KvError>,
   {
-    let pick_ref = &pick;
     let build_cell = RefCell::new(build);
-    let build_ref = &build_cell;
+    self.kv_retry_prepared(
+      route,
+      budget,
+      move |client, meta_now, now, read_route| {
+        let ctx = client.context(meta_now, budget, now, read_route, lock_cache)?;
+        let store_id = ctx.peer.map_or(meta_now.store_id, |peer| peer.store_id);
+        let cmd = (build_cell.borrow_mut())(ctx);
+        Ok((store_id, cmd))
+      },
+      pick,
+    )
+  }
+
+  /// Sends one point `Get` using the region's cached preencoded leader context.
+  pub(super) fn kv_retry_get<Resp, Pick>(
+    &self,
+    route: KvRoute<'_>,
+    budget: TimeoutBudget,
+    key: Vec<u8>,
+    pick: Pick,
+    lock_cache: &RefCell<ResolvedLockCache>,
+  ) -> impl Future<Output = KvResult<Resp>>
+  where
+    Resp: Message + Default + RegionErrorView,
+    Pick: Fn(tikvpb::batch_resp::Cmd) -> Result<Resp, KvError>,
+  {
+    let version = route.read_ts;
+    let key_cell = RefCell::new(key);
+    self.kv_retry_prepared(
+      route,
+      budget,
+      move |client, meta_now, now, read_route| {
+        let (wire, max_execution_duration_ms) =
+          client.context_wire(meta_now, budget, now, read_route, lock_cache)?;
+        let store_id = read_route
+          .peer
+          .map_or(meta_now.store_id, |peer| peer.store_id);
+        let attempt = kvrpcpb::GetRequest {
+          context: None,
+          preencoded_context: Some(wire),
+          preencoded_max_execution_duration_ms: max_execution_duration_ms,
+          key: key_cell.borrow().clone(),
+          version,
+        };
+        Ok((store_id, tikvpb::batch_req::Cmd::Get(attempt)))
+      },
+      pick,
+    )
+  }
+
+  async fn kv_retry_prepared<Resp, Make, Pick>(
+    &self,
+    route: KvRoute<'_>,
+    budget: TimeoutBudget,
+    make: Make,
+    pick: Pick,
+  ) -> KvResult<Resp>
+  where
+    Resp: Message + Default + RegionErrorView,
+    Make: FnMut(
+      &TiKvClient,
+      &RegionMeta,
+      Instant,
+      ReadRoute<'_>,
+    ) -> KvResult<(u64, tikvpb::batch_req::Cmd)>,
+    Pick: Fn(tikvpb::batch_resp::Cmd) -> Result<Resp, KvError>,
+  {
+    let pick_ref = &pick;
+    let make_cell = RefCell::new(make);
+    let make_ref = &make_cell;
+    let mode = route.mode;
+    let read_ts = route.read_ts;
+    let cleanup = route.cleanup;
+    let regroup = route.regroup;
+    let retry_key = route.retry_key;
+    let busy_threshold_ms = route.busy_threshold_ms;
+    let request_source = route.request_source;
     let mut attempt_no = 0_u32;
     run_region_retry_mode(
       self.transport.cache(),
       RetryTarget {
         meta: route.meta,
         budget,
-        regroup_on_split: route.regroup,
-        retry_key: route.retry_key,
+        regroup_on_split: regroup,
+        retry_key,
         cfg: self.retry_cfg,
       },
       Some(self.abort()),
-      |meta_now| {
+      |meta_now: Rc<RegionMeta>| {
         let retry = attempt_no != 0;
         attempt_no = attempt_no.saturating_add(1);
         async move {
           // Budget expiry and `max_execution_duration_ms` must reflect this
           // attempt, not the moment the caller entered the retry loop.
           let now = Instant::now();
-          let (primary_peer, backup_peer) = if route.mode.is_stale() {
+          let (primary_peer, backup_peer) = if mode.is_stale() {
             select_stale_peer_pair(
               &self.transport,
-              &meta_now,
+              meta_now.as_ref(),
               self.transport.next_peer_cursor(),
             )
           } else {
             (
               meta_now
-                .select_peer(route.mode, self.transport.next_peer_cursor())
+                .as_ref()
+                .select_peer(mode, self.transport.next_peer_cursor())
                 .copied(),
               None,
             )
           };
           let read_route = ReadRoute {
-            mode: route.mode,
+            mode,
             txn_source: 0,
-            read_ts: route.read_ts,
-            disk_full_allowed: route.cleanup,
+            read_ts,
+            disk_full_allowed: cleanup,
             is_retry_request: retry,
             resource_group: None,
             peer: primary_peer,
+            request_source,
           };
-          let primary_ctx = match self.context(&meta_now, budget, now, read_route, lock_cache) {
-            Ok(ctx) => ctx,
-            Err(error) => return Err(RegionAttemptError::Fatal(error)),
+          let (primary_store_id, primary_cmd) = {
+            let mut make = make_ref.borrow_mut();
+            make(self, meta_now.as_ref(), now, read_route).map_err(RegionAttemptError::Fatal)?
           };
-          let primary_store_id = primary_ctx
-            .peer
-            .map_or(meta_now.store_id, |peer| peer.store_id);
-          let primary_cmd = (build_ref.borrow_mut())(primary_ctx);
           let idempotent = matches!(
             &primary_cmd,
             tikvpb::batch_req::Cmd::Get(_)
@@ -298,7 +387,7 @@ impl TiKvClient {
               | tikvpb::batch_req::Cmd::ScanLock(_)
               | tikvpb::batch_req::Cmd::BufferBatchGet(_)
           );
-          let meta_ref = &meta_now;
+          let meta_ref = meta_now.as_ref();
           let send_attempt = |target_store_id: u64, cmd: tikvpb::batch_req::Cmd| async move {
             let resp = match self.kv_call(target_store_id, cmd, pick_ref, budget).await {
               Ok(resp) => resp,
@@ -322,7 +411,7 @@ impl TiKvClient {
                 // cleanup request may keep going on an almost-full store, so a
                 // non-cleanup write fails on the first report instead of burning
                 // its whole budget on retries.
-                if matches!(class, RetryClass::DiskFull { .. }) && !route.cleanup {
+                if matches!(class, RetryClass::DiskFull { .. }) && !cleanup {
                   return Err(RegionAttemptError::Fatal(
                     self.region_error(meta_ref, error),
                   ));
@@ -332,31 +421,26 @@ impl TiKvClient {
               None => Ok(resp),
             }
           };
-          if !route.mode.is_stale() || !idempotent {
+          if !mode.is_stale() || !idempotent {
             return send_attempt(primary_store_id, primary_cmd).await;
           }
           let make_backup = backup_peer.map(|peer| {
             move || async move {
-              let backup_ctx = self
-                .context(
-                  meta_ref,
-                  budget,
-                  Instant::now(),
-                  ReadRoute {
-                    is_retry_request: true,
-                    peer: Some(peer),
-                    ..read_route
-                  },
-                  lock_cache,
-                )
-                .map_err(RegionAttemptError::Fatal)?;
-              let backup_store_id = backup_ctx.peer.map_or(meta_ref.store_id, |p| p.store_id);
-              let backup_cmd = (build_ref.borrow_mut())(backup_ctx);
+              let backup_route = ReadRoute {
+                is_retry_request: true,
+                peer: Some(peer),
+                ..read_route
+              };
+              let (backup_store_id, backup_cmd) = {
+                let mut make = make_ref.borrow_mut();
+                make(self, meta_ref, Instant::now(), backup_route)
+                  .map_err(RegionAttemptError::Fatal)?
+              };
               send_attempt(backup_store_id, backup_cmd).await
             }
           });
           run_stale_hedge(
-            stale_hedge_delay(route.busy_threshold_ms),
+            stale_hedge_delay(busy_threshold_ms),
             budget,
             Some(self.abort()),
             send_attempt(primary_store_id, primary_cmd),
@@ -617,8 +701,11 @@ pub(super) fn pick_resolve_lock(
 /// `kv_retry` hands the freshly built context to the request builder, so the
 /// label is applied in place instead of cloning the whole context.
 pub(super) fn with_source(mut ctx: kvrpcpb::Context, source: Option<&str>) -> kvrpcpb::Context {
-  if let Some(source) = source {
-    ctx.request_source = source.to_owned();
+  if let Some(source) = source
+    && ctx.request_source != source
+  {
+    ctx.request_source.clear();
+    ctx.request_source.push_str(source);
   }
   ctx
 }

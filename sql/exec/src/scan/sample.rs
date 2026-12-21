@@ -1,3 +1,5 @@
+use crate::eval::SysScanLease;
+
 impl<B: KvClient> TableSampleExec<B> {
   /// Creates the sampling executor over one table store.
   pub fn new(
@@ -326,8 +328,8 @@ pub struct SysScanExec {
   view_id: u32,
   /// Optional point-lookup key pushed into the provider, such as `attrelid`.
   attrelid: Option<u32>,
-  /// Open cursor; dropping it closes the scan even on early termination.
-  handle: Option<SysScanHandle>,
+  /// Open streaming cursor; dropping it closes the scan even on early termination.
+  handle: Option<SysScanLease>,
 }
 
 impl SysScanExec {
@@ -371,20 +373,26 @@ impl SysScanExec {
         .sys_host
         .as_ref()
         .ok_or(Error::Invalid("system context is missing"))?;
-      let row_li = host.materialize_scan(self.view_id, self.attrelid)?;
-      if row_li.is_empty() {
-        return Ok(None);
-      }
-      self.handle = Some(host.scan_reg.open(row_li));
+      self.handle = Some(host.open_scan(self.view_id, self.attrelid)?);
     }
-    let Some(handle) = self.handle.as_ref() else {
+    let Some(host) = ctx.sys_host.as_ref() else {
+      self.handle = None;
+      return Err(Error::Invalid("system context is missing"));
+    };
+    let Some(handle) = self.handle.as_mut() else {
       return Ok(None);
     };
-    let row_li = handle.next_batch(DEFAULT_CHUNK_ROW_CNT);
-    if row_li.is_empty() {
-      self.handle = None;
-      return Ok(None);
-    }
+    let row_li = match host.next_scan_chunk(handle, DEFAULT_CHUNK_ROW_CNT)? {
+      Some(row_li) if !row_li.is_empty() => row_li,
+      Some(_) => {
+        self.handle = None;
+        return Ok(None);
+      }
+      None => {
+        self.handle = None;
+        return Ok(None);
+      }
+    };
     Ok(Some(DataChunk::from_owned_row_li(
       self.out_ty.clone(),
       row_li,

@@ -5,7 +5,7 @@
 //! hop. Requests explicitly labelled `internal_*` (GC, CDC, statistics, DDL,
 //! billing compaction and archive) never contribute to an org bill.
 
-use anydb_kv_proto::kvrpcpb::ExecDetailsV2;
+use anydb_kv_proto::kvrpcpb::{ExecDetailLite, ExecDetailsV2};
 
 /// Resources one TiKV request consumed.
 ///
@@ -68,6 +68,29 @@ impl RpcUsage {
     }
   }
 
+  /// Folds one lightweight point-read response into these counters.
+  pub fn accumulate_lite(
+    &mut self,
+    request_source: Option<&str>,
+    details: Option<&ExecDetailLite>,
+  ) {
+    if is_internal(request_source) {
+      return;
+    }
+    let Some(details) = details else {
+      return;
+    };
+    if details.has_scan_detail {
+      self.read_row_cnt = self.read_row_cnt.saturating_add(details.processed_version);
+      self.processed_key_cnt = self
+        .processed_key_cnt
+        .saturating_add(details.processed_version);
+      self.processed_byte_cnt = self
+        .processed_byte_cnt
+        .saturating_add(details.processed_version_size);
+    }
+  }
+
   /// Adds cache-hit read rows to these counters.
   #[inline]
   pub fn add_read_rows(&mut self, row_cnt: u64) {
@@ -81,6 +104,16 @@ impl RpcUsage {
       return;
     }
     self.add_read_rows(row_cnt);
+  }
+
+  /// Takes read rows and processed read bytes, preserving write and key counters.
+  #[inline]
+  pub fn take_read_usage(&mut self) -> (u64, u64) {
+    let read_row_cnt = self.read_row_cnt;
+    let processed_byte_cnt = self.processed_byte_cnt;
+    self.read_row_cnt = 0;
+    self.processed_byte_cnt = 0;
+    (read_row_cnt, processed_byte_cnt)
   }
 
   /// Records value bytes of a write request.

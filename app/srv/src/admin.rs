@@ -1,9 +1,4 @@
 //! Admin HTTP endpoint: Prometheus metrics, liveness and readiness.
-//!
-//! `/v1/usage` reports the node-local in-memory mirror of the worker that owns
-//! the admin listener; the cluster-wide durable bills are persisted per node
-//! under `<prefix>_<engine>` and `<prefix>_sys` tables, so a restarted node
-//! loses only its own in-memory snapshot, never the accounting data.
 
 use core::fmt::Write as _;
 
@@ -11,9 +6,6 @@ use anydb::RuntimeMetric;
 use anydb_net::CoreStat as ServerStat;
 
 pub(crate) mod http;
-
-/// Empty usage report returned when no rollup is attached.
-const EMPTY_USAGE_JSON: &str = "{\"hourly\":[],\"daily\":[]}";
 
 /// Periodic metrics and readiness sample published by one SQL worker core.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -294,11 +286,6 @@ pub fn route_with_health(path: &str, snapshot: &MetricsSnapshot, ready: bool) ->
       content_type: "text/plain; version=0.0.4; charset=utf-8",
       body: snapshot.render(),
     },
-    "/v1/usage" => AdminResponse {
-      status: 200,
-      content_type: "application/json; charset=utf-8",
-      body: String::from(EMPTY_USAGE_JSON),
-    },
     "/healthz" if ready => AdminResponse {
       status: 200,
       content_type: "text/plain; charset=utf-8",
@@ -321,8 +308,6 @@ pub fn route_with_health(path: &str, snapshot: &MetricsSnapshot, ready: bool) ->
     },
   }
 }
-
-/// Builds a JSON error object with a correctly escaped message.
 
 fn split_target(target: &str) -> (&str, &str) {
   match target.split_once('?') {

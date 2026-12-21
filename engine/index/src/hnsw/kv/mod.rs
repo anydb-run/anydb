@@ -19,9 +19,6 @@ use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-/// Callback receiving one committed HNSW graph byte delta and its commit timestamp.
-pub type HnswUsageSink = Rc<dyn Fn(i64, u64)>;
-
 /// One logical key/value row observed by an HNSW scan.
 type RowPair = (Vec<u8>, Vec<u8>);
 
@@ -166,8 +163,6 @@ pub struct KvHnswIndex<B: KvClient> {
   pending: HashSet<u64>,
   /// Handle bindings staged for the next vector write.
   pending_bind: mapping::PendingBind,
-  /// Optional sink receiving committed graph byte deltas immediately.
-  usage_sink: Option<HnswUsageSink>,
   /// Unreported signed byte delta of committed graph rows.
   usage_delta: Cell<i64>,
   /// Commit timestamp of the newest unreported graph write.
@@ -211,7 +206,6 @@ impl<B: KvClient> KvHnswIndex<B> {
   pub fn new(backend: B, spec: KvHnsw, metric: VectorMetric, cache_cap: usize) -> Result<Self> {
     spec.validate()?;
     let prefix = spec.base_prefix()?;
-    let usage_sink = usage::ambient_sink(&prefix);
     Ok(Self {
       backend,
       spec,
@@ -226,7 +220,6 @@ impl<B: KvClient> KvHnswIndex<B> {
       epoch: Cell::new(0),
       pending: HashSet::new(),
       pending_bind: mapping::PendingBind::default(),
-      usage_sink,
       usage_delta: Cell::new(0),
       usage_ts: Cell::new(0),
       observed_byte: RefCell::new(HashMap::new()),
@@ -244,7 +237,6 @@ impl<B: KvClient> KvHnswIndex<B> {
     if prefix.is_empty() {
       return Err(Error::InvalidSpec("logical prefix must be non-empty"));
     }
-    self.usage_sink = usage::ambient_sink(&prefix);
     self.prefix = prefix;
     Ok(self)
   }
@@ -744,9 +736,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     primary: &[u8],
     ctx: ReadCtx<'_>,
   ) -> Result<()> {
-    let usage_delta = self
-      .commit_usage_delta(&mutation_li, ctx.ts, ctx.budget)
-      .await?;
+    let usage_delta = self.commit_usage_delta(&mutation_li);
     let commit_ts = commit_mutation_li_at(
       &self.backend,
       ctx.ts,
@@ -758,19 +748,6 @@ impl<B: KvClient> KvHnswIndex<B> {
     .await?;
     self.record_committed_usage(usage_delta, commit_ts);
     Ok(())
-  }
-
-  /// Commits mutations with a freshly allocated start timestamp.
-  async fn commit_fresh(
-    &self,
-    mutation_li: Vec<MutationEntry>,
-    primary: &[u8],
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let start_ts = self.backend.tso().await?;
-    self
-      .commit_at(mutation_li, primary, ReadCtx::read(start_ts, budget))
-      .await
   }
 
   /// Immutable configuration with the given vector dimension.

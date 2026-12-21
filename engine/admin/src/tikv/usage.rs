@@ -7,9 +7,7 @@ use ihash::HashMap;
 
 use super::TiKvAdminPlane;
 use crate::{
-  codec::{
-    decode_usage_detail, decode_usage_manifest, encode_usage_detail, encode_usage_manifest,
-  },
+  codec::{decode_usage_detail, decode_usage_manifest, encode_usage_detail, encode_usage_manifest},
   error::{Error, Result},
   key::{
     frozen_org_prefix, parse_usage_detail_key, parse_usage_manifest_key, scan_range_from,
@@ -130,10 +128,7 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
 }
 
 impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
-  async fn publish_pending_usage(
-    &self,
-    req: UsagePendingReq<'_>,
-  ) -> Result<bool> {
+  async fn publish_pending_usage(&self, req: UsagePendingReq<'_>) -> Result<bool> {
     let UsagePendingReq {
       identity,
       org_id,
@@ -286,8 +281,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
             revision: prior.revision + 1,
           };
           sealed = true;
-        } else if total.read_row_cnt < prev.read_row_cnt
-          || total.write_row_cnt < prev.write_row_cnt
+        } else if total.read_row_cnt < prev.read_row_cnt || total.write_row_cnt < prev.write_row_cnt
         {
           txn.rollback().await?;
           return Err(Error::Regression);
@@ -334,10 +328,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     Ok(true)
   }
 
-  async fn get_usage_manifest(
-    &self,
-    req: UsageKeyReq<'_>,
-  ) -> Result<Option<UsageManifest>> {
+  async fn get_usage_manifest(&self, req: UsageKeyReq<'_>) -> Result<Option<UsageManifest>> {
     let UsageKeyReq {
       identity,
       org_id,
@@ -363,10 +354,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     }
   }
 
-  async fn get_usage_detail(
-    &self,
-    req: UsageDetailReq<'_>,
-  ) -> Result<Option<UsageManifestDetail>> {
+  async fn get_usage_detail(&self, req: UsageDetailReq<'_>) -> Result<Option<UsageManifestDetail>> {
     let UsageDetailReq {
       identity,
       org_id,
@@ -420,10 +408,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     }
   }
 
-  async fn scan_usage_manifest(
-    &self,
-    req: AdminScanReq<'_>,
-  ) -> Result<Page<UsageManifestRow>> {
+  async fn scan_usage_manifest(&self, req: AdminScanReq<'_>) -> Result<Page<UsageManifestRow>> {
     let AdminScanReq {
       identity,
       org_id,
@@ -500,10 +485,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     Ok(Page { item_li, next })
   }
 
-  async fn scan_usage_detail(
-    &self,
-    req: UsageDetailScanReq<'_>,
-  ) -> Result<Page<UsageDetailRow>> {
+  async fn scan_usage_detail(&self, req: UsageDetailScanReq<'_>) -> Result<Page<UsageDetailRow>> {
     let UsageDetailScanReq {
       identity,
       org_id,
@@ -607,10 +589,8 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
           manifest_key,
         ));
       }
-      let mut unique_manifest_key_li: Vec<Vec<u8>> = cand_li
-        .iter()
-        .map(|cand| cand.6.clone())
-        .collect();
+      let mut unique_manifest_key_li: Vec<Vec<u8>> =
+        cand_li.iter().map(|cand| cand.6.clone()).collect();
       unique_manifest_key_li.sort();
       unique_manifest_key_li.dedup();
       let manifest_raw_li = self
@@ -619,7 +599,9 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       let mut manifest_map: HashMap<Vec<u8>, Option<UsageManifest>> =
         HashMap::with_capacity_and_hasher(unique_manifest_key_li.len(), Default::default());
       for (m_key, m_raw_opt) in unique_manifest_key_li.into_iter().zip(manifest_raw_li) {
-        let m_month = parse_usage_manifest_key(&m_key).ok_or(Error::Corrupt)?.month;
+        let m_month = parse_usage_manifest_key(&m_key)
+          .ok_or(Error::Corrupt)?
+          .month;
         let decoded = m_raw_opt
           .map(|raw| decode_manifest(&raw, m_month))
           .transpose()?;

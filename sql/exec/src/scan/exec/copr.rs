@@ -240,14 +240,28 @@ fn fill_columnar_lane(
     }
     return Ok(true);
   }
-  if matches!(ty, SqlType::Numeric | SqlType::Money)
-    && let Some(slice) = batch.col_decimal_slice(col)
-  {
-    let Some(window) = slice.get(start..end) else {
-      return Ok(false);
-    };
-    chunk.push_decimal_slice(col, window, start, bitmap, numeric_scale)?;
-    return Ok(true);
+  if matches!(ty, SqlType::Numeric | SqlType::Money) {
+    if let Some((slice, scale)) = batch.col_decimal64_slice(col) {
+      let Some(window) = slice.get(start..end) else {
+        return Ok(false);
+      };
+      chunk.push_decimal64_slice(col, window, (scale, numeric_scale), start, bitmap)?;
+      return Ok(true);
+    }
+    if let Some((slice, scale)) = batch.col_decimal128_slice(col) {
+      let Some(window) = slice.get(start..end) else {
+        return Ok(false);
+      };
+      chunk.push_decimal128_slice(col, window, (scale, numeric_scale), start, bitmap)?;
+      return Ok(true);
+    }
+    if let Some(slice) = batch.col_decimal_slice(col) {
+      let Some(window) = slice.get(start..end) else {
+        return Ok(false);
+      };
+      chunk.push_decimal_slice(col, window, start, bitmap, numeric_scale)?;
+      return Ok(true);
+    }
   }
   if ty == SqlType::Vector
     && let Some((val_li, off_li)) = batch.col_vector_buf(col)

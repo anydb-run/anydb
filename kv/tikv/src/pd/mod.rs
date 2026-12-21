@@ -26,7 +26,7 @@ pub use self::{
     ConfirmedEnd, DEFAULT_LOCK_BATCH_BYTE_LIMIT, DEFAULT_LOCK_REGION_CONCURRENCY,
     DEFAULT_LOCK_RESOLVE_CONCURRENCY, DEFAULT_SCAN_LOCK_LIMIT, GcAdvanceReq, GcLeaseGuard,
     GcLeaseStamp, GcLockCfg, GcLockMetric, GcLockProgress, GcLockProof, GcLockStore, GcResolveReq,
-    GcTxnResolveReport, NoGcLockStore, NoLeaseGuard,
+    GcTxnResolveReport,
   },
   tso::{TsoAlloc, TsoBatcher, TsoCfg, TsoSource},
 };

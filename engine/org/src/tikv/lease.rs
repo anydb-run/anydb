@@ -5,11 +5,10 @@ use anydb_kv_proto::kvrpcpb::Assertion;
 
 use super::*;
 use crate::key::{
-  ConnLeaseRow, conn_lease_fence_key, conn_lease_key, conn_lease_scope_prefix,
-  parse_conn_lease_key,
+  ConnLeaseRow, conn_lease_fence_key, conn_lease_key, conn_lease_scope_prefix, parse_conn_lease_key,
 };
 
-impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
+impl<B: KvClient + Clone + 'static, R: OrgMetaRecorder> ConnLeaseStore for TiKvOrgStore<B, R> {
   async fn now_ms(&self) -> Result<u64> {
     let ts = self.backend.tso().await?;
     Ok(tso_physical_ms(ts))

@@ -15,9 +15,10 @@ use anydb_usage::{
   DB_SUMMARY_KEY_LEN, DB_SUMMARY_VALUE_LEN, DbSummary, Error, HOUR_MS, LOCAL_META_HARD_CAP,
   LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch, LocalUsageMap, META_LEDGER_KEY_LEN,
   META_VALUE_LEN, MONTH_SUMMARY_VALUE_LEN, MonthSummary, ORG_SPACE_VALUE_LEN, OrgSpaceSummary,
-  RAW_KEY_LEN, RAW_VALUE_LEN, RawUsageKey, Result, SYS_USAGE_RAW_HOURLY, TiKvUsageStore,
-  USER_SPACE_VALUE_LEN, USER_SUMMARY_KEY_LEN, UnifiedMetaUsageBatch, UnifiedUsageBatch, UsageCtx,
-  UsageRow, UsageRow as RowAlias, UsageStore, UsageTarget, UserSpaceSummary, channel_pair,
+  RAW_KEY_LEN, RAW_VALUE_LEN, RawUsageKey, Result, SYS_USAGE_DB_SUMMARY, SYS_USAGE_RAW_HOURLY,
+  TiKvUsageStore, USER_SPACE_VALUE_LEN, USER_SUMMARY_KEY_LEN, UnifiedMetaUsageBatch,
+  UnifiedUsageBatch, UsageCtx, UsageRow, UsageRow as RowAlias, UsageStore, UsageTarget,
+  UserSpaceSummary, channel_pair,
   current_hour_ms, db_summary_key, decode_db_summary_key as decode_db_key, decode_meta_delta,
   decode_meta_ledger_key, decode_raw_delta, decode_raw_hourly_key, decode_user_summary_key,
   encode_meta_delta, encode_raw_delta, meta_ledger_key, meta_retention_range, month_end_hour,
@@ -44,6 +45,26 @@ fn usage_ctx<'a>(
     budget,
     abort,
   }
+}
+
+async fn read_db_summary_raw(
+  store: &TiKvUsageStore<MockTiKvClient>,
+  target: UsageTarget,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+  abort: &AbortToken,
+) -> StdResult<Option<DbSummary>, Box<dyn error::Error>> {
+  let key = db_summary_key(org_id.get(), db_id.get());
+  let row_li = store
+    .scan_range(target, &table_range(SYS_USAGE_DB_SUMMARY), budget, abort)
+    .await?;
+  for row in row_li {
+    if row.key.as_slice() == key.as_slice() {
+      return Ok(Some(DbSummary::decode(&row.value)?));
+    }
+  }
+  Ok(None)
 }
 
 #[test]
@@ -351,21 +372,25 @@ fn idle_entities_settle_without_folding_writes() -> TestResult {
         .await?,
       0
     );
+    let user_month = store
+      .read_user_month(
+        usage_ctx(target, org, empty_budget(), &abort),
+        user,
+        month,
+        hour,
+      )
+      .await?
+      .ok_or("user month")?;
     assert_eq!(
-      store
-        .user_byte_hour(
-          usage_ctx(target, org, empty_budget(), &abort),
-          user,
-          month,
-          hour,
-        )
-        .await?,
+      user_month.settled_byte_hour,
       u128::from(total) * u128::from(hour)
     );
+    let org_month = store
+      .read_org_month(usage_ctx(target, org, empty_budget(), &abort), month, hour)
+      .await?
+      .ok_or("org month")?;
     assert_eq!(
-      store
-        .org_byte_hour(usage_ctx(target, org, empty_budget(), &abort), month, hour)
-        .await?,
+      org_month.settled_byte_hour,
       u128::from(total) * u128::from(hour)
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -469,8 +494,13 @@ fn transfer_and_retire_conserve_org_user_and_metadata_totals() -> TestResult {
       .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, 60)
       .await?;
     assert!(retired.is_some());
-    let tombstone = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
+    assert!(
+      store
+        .read_db_summary(target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
       .await?
       .ok_or("tombstone")?;
     assert_eq!(tombstone.retired_at_hour, Some(60));
@@ -517,12 +547,14 @@ fn cross_month_fold_freezes_old_month_and_starts_new_month() -> TestResult {
       .fold_sealed_hours([target], jan_last + 1, empty_budget(), &abort)
       .await?;
     let jan_integral = store
-      .org_byte_hour(
+      .read_org_month(
         usage_ctx(target, org, empty_budget(), &abort),
         202601,
         jan_last + 1,
       )
-      .await?;
+      .await?
+      .ok_or("jan month")?
+      .settled_byte_hour;
     assert_eq!(jan_integral, 1_000);
 
     let feb_hour = month_start_hour(202602) + 10;
@@ -540,19 +572,23 @@ fn cross_month_fold_freezes_old_month_and_starts_new_month() -> TestResult {
       .fold_sealed_hours([target], feb_hour + 1, empty_budget(), &abort)
       .await?;
     let jan_after = store
-      .org_byte_hour(
+      .read_org_month(
         usage_ctx(target, org, empty_budget(), &abort),
         202601,
         feb_hour + 1,
       )
-      .await?;
+      .await?
+      .ok_or("jan month after")?
+      .settled_byte_hour;
     let feb_integral = store
-      .org_byte_hour(
+      .read_org_month(
         usage_ctx(target, org, empty_budget(), &abort),
         202602,
         feb_hour + 1,
       )
-      .await?;
+      .await?
+      .ok_or("feb month")?
+      .settled_byte_hour;
     assert_eq!(jan_after, 1_000);
     assert_eq!(feb_integral, 1_000 * 10 + 2_000);
     Ok::<(), Box<dyn error::Error>>(())
@@ -672,8 +708,13 @@ fn registered_owner_owns_folded_usage_and_transfer_retire_conserve() -> TestResu
       .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), db, hour + 3)
       .await?;
     assert!(retired.is_some());
-    let tombstone = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
+    assert!(
+      store
+        .read_db_summary(target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
       .await?
       .ok_or("tombstone")?;
     assert_eq!(tombstone.retired_at_hour, Some(hour + 3));
@@ -770,8 +811,13 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
       .retire_db_summary(usage_ctx(target, org, empty_budget(), &abort), fresh_db, 53)
       .await?;
     assert!(retired.is_some());
-    let tombstone = store
-      .read_db_summary(target, org, fresh_db, empty_budget(), &abort)
+    assert!(
+      store
+        .read_db_summary(target, org, fresh_db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let tombstone = read_db_summary_raw(&store, target, org, fresh_db, empty_budget(), &abort)
       .await?
       .ok_or("tombstone")?;
     assert_eq!(tombstone.retired_at_hour, Some(53));
@@ -789,8 +835,13 @@ fn register_owner_adopts_early_fold_and_retire_ignores_stale_delta() -> TestResu
     store
       .fold_sealed_hours([target], 55, empty_budget(), &abort)
       .await?;
-    let after_stale = store
-      .read_db_summary(target, org, fresh_db, empty_budget(), &abort)
+    assert!(
+      store
+        .read_db_summary(target, org, fresh_db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let after_stale = read_db_summary_raw(&store, target, org, fresh_db, empty_budget(), &abort)
       .await?
       .ok_or("tombstone after stale delta")?;
     assert_eq!(after_stale.retired_at_hour, Some(53));
@@ -855,8 +906,13 @@ fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
         .await?,
       1
     );
-    let tombstone = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
+    assert!(
+      store
+        .read_db_summary(target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
       .await?
       .ok_or("tombstone")?;
     assert_eq!(tombstone.retired_at_hour, Some(hour));
@@ -874,6 +930,105 @@ fn retire_tombstone_ignores_residual_positive_delta() -> TestResult {
       .ok_or("org space")?;
     assert_eq!(org_space.total_byte(), 0);
     assert_eq!(org_space.db_cnt, 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn retired_db_summary_is_hidden_and_cleaned_after_retention() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_cluster, store) = open_store().await?;
+    let target = UsageTarget::Engine(EngineKind::Pg);
+    let (_source, abort) = test_abort();
+    let org = OrgId::new(92);
+    let db = DatabaseId::new(93);
+    let owner = UserId::new(6);
+    let retired_hour = 200_u64;
+    store
+      .register_db_owner(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        owner,
+        retired_hour,
+      )
+      .await?;
+    store
+      .retire_db_summary(
+        usage_ctx(target, org, empty_budget(), &abort),
+        db,
+        retired_hour,
+      )
+      .await?;
+    assert!(
+      store
+        .read_db_summary(target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("tombstone")?;
+    assert_eq!(tombstone.retired_at_hour, Some(retired_hour));
+    assert!(!tombstone.has_usage());
+
+    let before_retention = meta_row(
+      target,
+      retired_hour + 1,
+      org.get(),
+      db.get(),
+      MetaUsageDelta::new(64, 0, 0, 0),
+    );
+    store
+      .write_target(target, &[before_retention], empty_budget(), &abort)
+      .await?;
+    assert_eq!(
+      store
+        .fold_sealed_hours([target], retired_hour + 2, empty_budget(), &abort)
+        .await?,
+      1
+    );
+    assert!(
+      store
+        .read_db_summary(target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let still_retired = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+      .await?
+      .ok_or("retained tombstone")?;
+    assert_eq!(still_retired.retired_at_hour, Some(retired_hour));
+    assert!(!still_retired.has_usage());
+
+    let cleanup_hour = retired_hour + 90 * 24;
+    let cleanup_delta = meta_row(
+      target,
+      cleanup_hour,
+      org.get(),
+      db.get(),
+      MetaUsageDelta::new(1, 0, 0, 0),
+    );
+    store
+      .write_target(target, &[cleanup_delta], empty_budget(), &abort)
+      .await?;
+    assert_eq!(
+      store
+        .fold_sealed_hours([target], cleanup_hour + 1, empty_budget(), &abort)
+        .await?,
+      1
+    );
+    assert!(
+      store
+        .read_db_summary(target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    assert!(
+      read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -1081,8 +1236,13 @@ fn retire_after_idle_months_preserves_historical_integrals() -> TestResult {
       &abort,
     )
     .await?;
-    let tombstone = store
-      .read_db_summary(target, org, db, empty_budget(), &abort)
+    assert!(
+      store
+        .read_db_summary(target, org, db, empty_budget(), &abort)
+        .await?
+        .is_none()
+    );
+    let tombstone = read_db_summary_raw(&store, target, org, db, empty_budget(), &abort)
       .await?
       .ok_or("tombstone")?;
     assert_eq!(tombstone.retired_at_hour, Some(mar_start));

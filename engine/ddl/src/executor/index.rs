@@ -148,6 +148,7 @@ impl<B: KvClient> DdlExecutor<B> {
             batch,
             hnsw_target: None,
             pd: Some(pd),
+            usage_log: None,
           },
           job,
           &lease,
@@ -363,6 +364,7 @@ impl<B: KvClient> DdlExecutor<B> {
       batch,
       hnsw_target,
       pd,
+      usage_log,
     } = build;
     let DdlCall { budget, abort } = call;
     let next = meta.clone();
@@ -377,6 +379,7 @@ impl<B: KvClient> DdlExecutor<B> {
       pd,
       gin,
       handle_col,
+      usage_log,
     };
     match next.index(index_id).map(|existing| existing.state) {
       Some(IndexState::Public) => Ok(public_report(next)),

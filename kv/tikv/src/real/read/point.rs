@@ -13,7 +13,7 @@ use super::{
   super::{
     BATCH_GET_REGION_CONCURRENCY, TiKvClient,
     retry_mode::RequestRound,
-    route::{KvRoute, pick_batch_get, pick_buffer_batch_get, pick_get, with_source},
+    route::{KvRoute, pick_batch_get, pick_buffer_batch_get, pick_get},
     step_regroup,
   },
   budget::{KeyProj, PairProj},
@@ -106,12 +106,13 @@ impl TiKvClient {
       let resp: kvrpcpb::BatchGetResponse = self
         .kv_retry(
           KvRoute::new(&meta, ts, mode)
+            .source(request_source)
             .regroup()
             .at(key_li.first().map_or(&[][..], |k| k.as_slice())),
           budget,
           |ctx| {
             let req = kvrpcpb::BatchGetRequest {
-              context: Some(with_source(ctx, request_source)),
+              context: Some(ctx),
               key_li: key_li.clone(),
               version: ts,
             };
@@ -217,17 +218,13 @@ impl TiKvClient {
       let meta = self.region_for_async_with(&key, req.budget).await?;
       loop {
         let resp: kvrpcpb::GetResponse = match self
-          .kv_retry(
-            KvRoute::new(&meta, req.ts, mode).regroup().at(&key),
+          .kv_retry_get(
+            KvRoute::new(&meta, req.ts, mode)
+              .source(req.request_source.as_deref())
+              .regroup()
+              .at(&key),
             req.budget,
-            |ctx| {
-              let attempt = kvrpcpb::GetRequest {
-                context: Some(with_source(ctx, req.request_source.as_deref())),
-                key: key.clone(),
-                version: req.ts,
-              };
-              tikvpb::batch_req::Cmd::Get(attempt)
-            },
+            key.clone(),
             pick_get,
             &lock_cache,
           )
@@ -265,9 +262,9 @@ impl TiKvClient {
             other => return Err(other),
           }
         }
-        let detail = resp.exec_detail_v2.as_deref();
-        self.record_usage(req.request_source.as_deref(), detail);
-        if detail.is_none_or(|detail| detail.scan_detail_v2.is_none()) {
+        let detail = resp.exec_detail_v2.as_ref();
+        self.record_usage_lite(req.request_source.as_deref(), detail);
+        if detail.is_none_or(|detail| !detail.has_scan_detail) {
           let value_byte = if resp.not_found { 0 } else { resp.value.len() };
           self.record_billed_read_byte(
             req.request_source.as_deref(),
@@ -275,7 +272,7 @@ impl TiKvClient {
           );
         }
         let fallback_rows = u64::from(!resp.not_found);
-        self.record_extra_read_rows(req.request_source.as_deref(), detail, 0, fallback_rows);
+        self.record_extra_read_rows_lite(req.request_source.as_deref(), detail, 0, fallback_rows);
         return Ok((!resp.not_found).then_some(resp.value));
       }
     }
@@ -414,12 +411,13 @@ impl TiKvClient {
         let resp: kvrpcpb::BufferBatchGetResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.start_ts, ReadMode::Leader)
+              .source(req.request_source.as_deref())
               .regroup()
               .at(sent_li.first().map_or(&[][..], |k| k.as_slice())),
             req.budget,
             |ctx| {
               let mut attempt = call.clone();
-              attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
+              attempt.context = Some(ctx);
               tikvpb::batch_req::Cmd::BufferBatchGet(attempt)
             },
             pick_buffer_batch_get,

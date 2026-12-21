@@ -371,7 +371,7 @@ pub(crate) async fn run_join_job(
         let budget = config.budget.max(1);
         let kind = config.kind;
         let send_matched = matches!(mode, JoinShuffleMode::Broadcast)
-          && matches!(kind, JoinKind::Right | JoinKind::Full);
+          && kind.tracks_build_matches();
         let mut join = HashJoinExec::<TiKvClient>::remote_new(config);
         if let Some(dir) = spill_dir {
           let build = SpillManager::new(

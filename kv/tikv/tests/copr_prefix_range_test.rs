@@ -183,6 +183,7 @@ fn prefix_range_split_body() -> TestResult {
       term: 1,
       store_id: 1,
       bucket: None,
+      context_cache: Default::default(),
     };
     transport.cache().borrow_mut().insert(region);
     let client = transport.client_for(codec.clone());

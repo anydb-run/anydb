@@ -30,17 +30,21 @@ pub const DEFAULT_COPR_CACHE_MAX_RANGE_CNT: usize = 0;
 
 /// Nanoseconds in one millisecond.
 const NANOSECOND_PER_MILLISECOND: u64 = 1_000_000;
+/// Upper bound in bytes for a compact cache entry protected from wide scans.
+const COMPACT_ENTRY_MAX_BYTE: usize = 64 * 1024;
+/// Upper bound in bytes for a small TopN response eligible for the reduced latency gate.
+const SMALL_RESULT_MAX_BYTE: usize = 64 * 1024;
 /// Upper bound in bytes for a partial aggregation response eligible for the reduced latency gate.
-const SMALL_AGG_MAX_BYTE: usize = 64 * 1024;
+const SMALL_AGG_MAX_BYTE: usize = 512 * 1024;
 /// Denominator giving the protected compact tier 25% of shard capacity.
 const COMPACT_TIER_DIVISOR: usize = 4;
 
 /// Splits `capacity_byte` into `(compact_cap, large_cap)` without adding budget.
 ///
-/// Below `2 * SMALL_AGG_MAX_BYTE`, all entries share the single compact tier.
+/// Below `2 * COMPACT_ENTRY_MAX_BYTE`, all entries share the single compact tier.
 #[inline]
 const fn tier_caps(capacity_byte: usize) -> (usize, usize) {
-  if capacity_byte < 2 * SMALL_AGG_MAX_BYTE {
+  if capacity_byte < 2 * COMPACT_ENTRY_MAX_BYTE {
     return (capacity_byte, 0);
   }
   let compact = capacity_byte / COMPACT_TIER_DIVISOR;
@@ -276,6 +280,7 @@ pub struct CoprCacheProbe {
   owner_shard: usize,
   is_remote: bool,
   is_agg: bool,
+  is_topn: bool,
 }
 
 impl CoprCacheProbe {
@@ -291,6 +296,7 @@ impl CoprCacheProbe {
       owner_shard: 0,
       is_remote: false,
       is_agg: false,
+      is_topn: false,
     }
   }
 
@@ -338,7 +344,7 @@ impl CoprCacheProbe {
     range_start: Vec<u8>,
     range_end: Vec<u8>,
   ) -> Self {
-    Self { key: Some(key), entry: None, start_ts, paging, range_start, range_end, owner_shard: 0, is_remote: true, is_agg: false }
+    Self { key: Some(key), entry: None, start_ts, paging, range_start, range_end, owner_shard: 0, is_remote: true, is_agg: false, is_topn: false }
   }
 }
 
@@ -348,17 +354,35 @@ fn request_admitted(cfg: &CoprCacheCfg, range_cnt: usize) -> bool {
   cfg.max_range_cnt == 0 || range_cnt <= cfg.max_range_cnt
 }
 
-/// Whether the encoded DAG payload contains a hash or stream aggregation executor.
-fn dag_has_agg(data: &[u8]) -> bool {
-  DagRequest::decode(data).is_ok_and(|dag| {
-    dag.executor_li.iter().any(|exec| {
-      exec.tp == ExecType::TypeAggregation as i32 || exec.tp == ExecType::TypeStreamAgg as i32
-    })
-  })
+/// Executor kinds that qualify for the reduced-latency result-size exemption.
+#[derive(Debug, Clone, Copy, Default)]
+struct DagCacheHint {
+  is_agg: bool,
+  is_topn: bool,
+}
+
+/// Extracts aggregate and TopN presence from one encoded DAG payload.
+fn dag_cache_hint(data: &[u8]) -> DagCacheHint {
+  DagRequest::decode(data).map_or_else(
+    |_| DagCacheHint::default(),
+    |dag| {
+      let mut hint = DagCacheHint::default();
+      for exec in dag.executor_li {
+        hint.is_agg |= exec.tp == ExecType::TypeAggregation as i32
+          || exec.tp == ExecType::TypeStreamAgg as i32;
+        hint.is_topn |= exec.tp == ExecType::TypeTopN as i32;
+      }
+      hint
+    },
+  )
 }
 
 /// Whether the response body and server processing time admit the cache.
-fn response_admitted(cfg: &CoprCacheCfg, resp: &coprocessor::Response, is_agg: bool) -> bool {
+fn response_admitted(
+  cfg: &CoprCacheCfg,
+  resp: &coprocessor::Response,
+  hint: DagCacheHint,
+) -> bool {
   let data_len = resp.data.len();
   if data_len == 0 || data_len > cfg.max_result_byte || data_len > cfg.capacity_byte {
     return false;
@@ -366,7 +390,10 @@ fn response_admitted(cfg: &CoprCacheCfg, resp: &coprocessor::Response, is_agg: b
   let Some(detail) = resp.exec_detail_v2.as_deref() else {
     return false;
   };
-  if is_agg && data_len <= SMALL_AGG_MAX_BYTE {
+  if hint.is_agg && data_len <= SMALL_AGG_MAX_BYTE {
+    return true;
+  }
+  if hint.is_topn && data_len <= SMALL_RESULT_MAX_BYTE {
     return true;
   }
   let process_ns = detail
@@ -588,7 +615,8 @@ impl CoprCache {
       return stat;
     }
     let cost = value.cost(key.len());
-    let (target, other) = if self.large.cap_byte == 0 || value.data.len() <= SMALL_AGG_MAX_BYTE {
+    let (target, other) =
+      if self.large.cap_byte == 0 || value.data.len() <= COMPACT_ENTRY_MAX_BYTE {
       (&mut self.compact, &mut self.large)
     } else {
       (&mut self.large, &mut self.compact)
@@ -619,7 +647,14 @@ impl CoprCache {
   ) -> Option<CoprCacheValue> {
     if !resp.can_be_cached
       || resp.cache_last_version == 0
-      || !response_admitted(cfg, resp, probe.is_agg)
+      || !response_admitted(
+        cfg,
+        resp,
+        DagCacheHint {
+          is_agg: probe.is_agg,
+          is_topn: probe.is_topn,
+        },
+      )
     {
       return None;
     }
@@ -659,6 +694,7 @@ impl CoprCache {
       return None;
     };
     let (range_start, range_end) = request_range_bounds(&req.range_li);
+    let hint = dag_cache_hint(&req.data);
     Some(CoprCacheProbe {
       key: Some(key.into_boxed_slice()),
       entry: None,
@@ -668,7 +704,8 @@ impl CoprCache {
       range_end,
       owner_shard: 0,
       is_remote: false,
-      is_agg: dag_has_agg(&req.data),
+      is_agg: hint.is_agg,
+      is_topn: hint.is_topn,
     })
   }
 

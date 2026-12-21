@@ -77,7 +77,7 @@ impl<B: KvClient> HashJoinExec<B> {
       let hash_byte = row_cnt
         .saturating_mul(size_of::<Option<u64>>())
         .saturating_add(FlatHashTable::estimate_peak_byte(row_cnt))
-        .saturating_add(if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+        .saturating_add(if self.kind.tracks_build_matches() {
           row_cnt
         } else {
           0
@@ -105,12 +105,12 @@ impl<B: KvClient> HashJoinExec<B> {
         hash_li.push(hash);
       }
       self.grace_state.grace_bucket.push_many(&hash_li);
-      if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+      if self.kind.tracks_build_matches() {
         self.grace_state.grace_matched = vec![false; self.grace_state.grace_build_row_li.len()];
       } else {
         self.grace_state.grace_matched.clear();
       }
-    } else if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+    } else if self.kind.tracks_build_matches() {
       // One bit per build row is enough to emit the unmatched build rows of a
       // later block pass without keeping the rows themselves resident.
       self.grace_state.grace_build_hit =
@@ -161,6 +161,14 @@ impl<B: KvClient> HashJoinExec<B> {
   ) -> Result<bool> {
     let probe_only_kind = matches!(
       self.kind,
+      JoinKind::Semi
+        | JoinKind::Anti
+        | JoinKind::AntiNullAware
+        | JoinKind::RightSemi
+        | JoinKind::RightAnti
+    );
+    let short_circuit_match = matches!(
+      self.kind,
       JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
     );
     while state.cursor != EMPTY_CHAIN {
@@ -170,6 +178,16 @@ impl<B: KvClient> HashJoinExec<B> {
       let Some(build_row) = self.grace_state.grace_build_row_li.get(index) else {
         continue;
       };
+      if self.kind.emits_build_only()
+        && self
+          .grace_state
+          .grace_matched
+          .get(index)
+          .copied()
+          .unwrap_or(false)
+      {
+        continue;
+      }
       if !self.key_eq(&state.probe_row, build_row, ctx).await? {
         continue;
       }
@@ -187,8 +205,11 @@ impl<B: KvClient> HashJoinExec<B> {
         *slot = true;
       }
       self.grace_mark_remote_matched(index);
-      if probe_only_kind {
+      if short_circuit_match {
         break;
+      }
+      if probe_only_kind {
+        continue;
       }
       *out_byte = out_byte.saturating_add(row_work_mem_byte(&row));
       out.push(row);
@@ -320,7 +341,7 @@ impl<B: KvClient> HashJoinExec<B> {
             out,
           )?));
         }
-        if matches!(self.kind, JoinKind::Right | JoinKind::Full)
+        if self.kind.tracks_build_matches()
           && !self.parallel.suppress_unmatched_build
           && self.grace_state.grace_emit_build_idx < self.grace_state.grace_build_row_li.len()
         {
@@ -331,17 +352,26 @@ impl<B: KvClient> HashJoinExec<B> {
             let index = self.grace_state.grace_emit_build_idx;
             self.grace_state.grace_emit_build_idx =
               self.grace_state.grace_emit_build_idx.saturating_add(1);
-            if self
+            let matched = self
               .grace_state
               .grace_matched
               .get(index)
               .copied()
-              .unwrap_or(false)
-            {
+              .unwrap_or(false);
+            let emit = match self.kind {
+              JoinKind::RightSemi => matched,
+              JoinKind::Right | JoinKind::Full | JoinKind::RightAnti => !matched,
+              _ => false,
+            };
+            if !emit {
               continue;
             }
             if let Some(build_row) = self.grace_state.grace_build_row_li.get(index) {
-              let mut row = vec![OwnedDatum::Null; self.probe_width];
+              let mut row = if self.kind.emits_build_only() {
+                Vec::with_capacity(self.build_width)
+              } else {
+                vec![OwnedDatum::Null; self.probe_width]
+              };
               self.extend_build_row(&mut row, build_row)?;
               out.push(row);
             }
@@ -451,7 +481,11 @@ impl<B: KvClient> HashJoinExec<B> {
         self.grace_mark_build(self.grace_state.grace_build_block_start.saturating_add(bi));
         if !matches!(
           self.kind,
-          JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
+          JoinKind::Semi
+            | JoinKind::Anti
+            | JoinKind::AntiNullAware
+            | JoinKind::RightSemi
+            | JoinKind::RightAnti
         ) {
           self.grace_state.grace_out_li.push(joined);
         }
@@ -592,9 +626,7 @@ impl<B: KvClient> HashJoinExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<GraceBlockStep> {
-    if !matches!(self.kind, JoinKind::Right | JoinKind::Full)
-      || self.parallel.suppress_unmatched_build
-    {
+    if !self.kind.tracks_build_matches() || self.parallel.suppress_unmatched_build {
       return Ok(GraceBlockStep::PartDone);
     }
     if !self.grace_state.grace_emit_started {
@@ -610,10 +642,20 @@ impl<B: KvClient> HashJoinExec<B> {
       let index = self.grace_state.grace_emit_build_idx;
       self.grace_state.grace_emit_build_idx =
         self.grace_state.grace_emit_build_idx.saturating_add(1);
-      if self.grace_build_hit_at(index) {
+      let hit = self.grace_build_hit_at(index);
+      let emit = match self.kind {
+        JoinKind::RightSemi => hit,
+        JoinKind::Right | JoinKind::Full | JoinKind::RightAnti => !hit,
+        _ => false,
+      };
+      if !emit {
         continue;
       }
-      let mut row = vec![OwnedDatum::Null; self.probe_width];
+      let mut row = if self.kind.emits_build_only() {
+        Vec::with_capacity(self.build_width)
+      } else {
+        vec![OwnedDatum::Null; self.probe_width]
+      };
       self.extend_build_row(&mut row, &build_row)?;
       self.grace_state.grace_out_li.push(row);
       if self.grace_state.grace_out_li.len() >= DEFAULT_CHUNK_ROW_CNT {

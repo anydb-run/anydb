@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Public-API regressions moved out of inline `#[cfg(test)]` modules.
 
 use std::error;

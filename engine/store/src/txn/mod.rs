@@ -77,8 +77,6 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   owner: Option<u64>,
   txid_alloc: Option<Rc<TxIdAllocator<B>>>,
   write_xid: Option<u32>,
-  /// Physical sidecar key prefixes whose writes were registered by the caller.
-  sidecar_prefix_li: Vec<Vec<u8>>,
   outer_lock_lost: bool,
 }
 
@@ -142,7 +140,6 @@ impl<B: KvClient> SqlTxn<B> {
       owner: cfg.owner,
       txid_alloc: None,
       write_xid: None,
-      sidecar_prefix_li: Vec::new(),
       outer_lock_lost: false,
     }
   }
@@ -790,7 +787,6 @@ impl<B: KvClient> SqlTxn<B> {
     self.schema_fence_li.clear();
     self.usage_stack.clear();
     self.usage_total = RawUsageDelta::default();
-    self.sidecar_prefix_li.clear();
     self.depth = 0;
     self.outer_lock_lost = false;
     self.stmt_ts = None;

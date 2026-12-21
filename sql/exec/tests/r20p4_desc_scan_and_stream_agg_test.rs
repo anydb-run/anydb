@@ -1,6 +1,8 @@
 //! Tests for `r20p4`: descending `TableScan` DAG compilation, mixed-direction
 //! `StreamAgg` execution (`O(1)` memory), and redundant outer `Sort` elimination.
 
+#![recursion_limit = "256"]
+
 use core::num::NonZeroU32;
 use std::{cell::RefCell, error, rc::Rc};
 

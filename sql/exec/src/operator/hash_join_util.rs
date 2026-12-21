@@ -479,7 +479,7 @@ impl<B: KvClient> HashJoinExec<B> {
       row_cnt,
     );
     let chunk_cap = grown_vec_cap(self.build_chunk_li.capacity(), self.build_chunk_li.len(), 1);
-    let matched_cap = if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+    let matched_cap = if self.kind.tracks_build_matches() {
       grown_vec_cap(self.matched.capacity(), self.matched.len(), row_cnt)
     } else {
       self.matched.capacity()

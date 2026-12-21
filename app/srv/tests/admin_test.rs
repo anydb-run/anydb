@@ -101,8 +101,8 @@ fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Err
 #[test]
 fn query_colons_and_absolute_targets_do_not_reroute() {
   let usage = route("/v1/usage?cb=http://x/metrics", &snapshot());
-  assert_eq!(usage.status, 200);
-  assert_eq!(usage.body, "{\"hourly\":[],\"daily\":[]}");
+  assert_eq!(usage.status, 404);
+  assert_eq!(usage.body, "not found\n");
   let metrics = route("/metrics?host=127.0.0.1:9187", &snapshot());
   assert_eq!(metrics.status, 200);
   assert!(metrics.body.contains("anydb_up 1"));

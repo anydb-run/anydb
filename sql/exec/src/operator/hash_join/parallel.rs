@@ -138,6 +138,7 @@ impl<B: KvClient> HashJoinExec<B> {
       build_proj_ready: false,
       key_ty_li,
       residual: None,
+      residual_col_li: None,
       collation_is_binary: true,
       work_mem: 64 * 1024 * 1024,
       build_chunk_li: Vec::new(),
@@ -202,6 +203,7 @@ impl<B: KvClient> HashJoinExec<B> {
     );
     exec.work_mem = config.budget.max(1);
     exec.residual = config.residual.map(Box::new);
+    exec.prepare_residual_cols();
     exec.collation_is_binary = config.collation_is_binary;
     exec.build_out_col_li = config.build_out_col_li;
     exec.parallel.suppress_unmatched_build = config.suppress_unmatched_build;
@@ -220,8 +222,8 @@ impl<B: KvClient> HashJoinExec<B> {
     self.parallel.remote_probe_buf_li = (0..=usize::from(GRACE_NULL_PART))
       .map(|_| None)
       .collect();
-    self.parallel.remote_record_matched = self.parallel.suppress_unmatched_build
-      && matches!(self.kind, JoinKind::Right | JoinKind::Full);
+    self.parallel.remote_record_matched =
+      self.parallel.suppress_unmatched_build && self.kind.tracks_build_matches();
     self.parallel.remote_grace_idx_li = if self.parallel.remote_record_matched {
       (0..=usize::from(GRACE_NULL_PART))
         .map(|_| Vec::new())
@@ -261,6 +263,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.build_key_li.clear();
     self.probe_key_li.clear();
     self.residual = None;
+    self.residual_col_li = None;
     self.out_ty.clear();
     self.build_proj_ty.clear();
     self.key_ty_li.clear();
@@ -494,8 +497,11 @@ impl<B: KvClient> HashJoinExec<B> {
     if chunk.row_len() == 0 {
       return Ok(());
     }
-    let col_fast_path = self.residual.is_none()
-      && self.kind != JoinKind::AntiNullAware
+    let col_fast_path = self.kind != JoinKind::AntiNullAware
+      && self
+        .residual
+        .as_deref()
+        .is_none_or(predicate_batch_ready)
       && key_li_is_col(&self.probe_key_li)
       && key_li_is_col(&self.build_key_li)
       && self.probe_key_li.len() == self.build_key_li.len();
@@ -593,9 +599,7 @@ impl<B: KvClient> HashJoinExec<B> {
     if self.grace_state.grace {
       return self.grace_next(ctx).await;
     }
-    if matches!(self.kind, JoinKind::Right | JoinKind::Full)
-      && !self.parallel.suppress_unmatched_build
-    {
+    if self.kind.tracks_build_matches() && !self.parallel.suppress_unmatched_build {
       return self.next_unmatched_build(ctx);
     }
     self.emitted_unmatched = true;

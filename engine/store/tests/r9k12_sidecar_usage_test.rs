@@ -58,7 +58,6 @@ fn commit_path_never_scans_million_legacy_sidecar_rows() -> TestResult {
     let limits_before = cluster.scan_limit_li().len();
 
     let mut txn = begin(&cluster, 77).await?;
-    txn.track_sidecar_prefix(&prefix);
     let touched = prefix.clone();
     txn.put(&touched, b"new")?;
     txn.record_sidecar_object(&touched, None, Some(b"new"));
@@ -98,8 +97,6 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
     };
     let mut txn_a = begin(&cluster, 101).await?;
     let mut txn_b = begin(&cluster, 102).await?;
-    txn_a.track_sidecar_prefix(&prefix);
-    txn_b.track_sidecar_prefix(&prefix);
     txn_a.put(&key_a, b"a")?;
     txn_a.record_sidecar_object(&key_a, None, Some(b"a"));
     let commit_a = txn_a.commit().await?;
@@ -119,7 +116,6 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
 
     // Updating key_a charges only the physical before/after difference.
     let mut txn_u = begin(&cluster, 103).await?;
-    txn_u.track_sidecar_prefix(&prefix);
     txn_u.put(&key_a, b"aaaa")?;
     txn_u.record_sidecar_object(&key_a, Some(b"a"), Some(b"aaaa"));
     let commit_u = txn_u.commit().await?;
@@ -129,7 +125,6 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
 
     // Deleting key_a charges the exact negative previous width.
     let mut txn_d = begin(&cluster, 104).await?;
-    txn_d.track_sidecar_prefix(&prefix);
     txn_d.delete(&key_a)?;
     txn_d.record_sidecar_object(&key_a, Some(b"aaaa"), None);
     let commit_d = txn_d.commit().await?;
@@ -146,7 +141,6 @@ fn flushed_sidecar_writes_report_delta_at_commit() -> TestResult {
     let key = sidecar_key(&prefix, 1);
 
     let mut txn = begin(&cluster, 9).await?;
-    txn.track_sidecar_prefix(&prefix);
     txn.put(&key, b"row")?;
     txn.flush_chunk().await?;
     txn.record_sidecar_object(&key, None, Some(b"row"));

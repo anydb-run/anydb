@@ -469,11 +469,19 @@ fn small_partial_agg_enters_cache_below_default_min_process_ms() -> TestResult {
 #[test]
 fn large_agg_and_fast_non_agg_still_respect_min_process_ms() -> TestResult {
   let mut cache = CoprCache::new(CoprCacheCfg::DEFAULT);
-  // Large partial agg (> 64 KiB) taking 2 ms (< 5 ms) must not be cached.
+  // Large partial agg (> 512 KiB) taking 2 ms (< 5 ms) must not be cached.
   let mut large_req = dag_request_with_exec(ExecType::TypeAggregation);
   let large_probe = cache.prepare(&mut large_req, 22);
-  let mut large_resp = fast_response(&vec![7_u8; 64 * 1024 + 1], 2_000_000, 11);
+  let mut large_resp = fast_response(&vec![7_u8; 512 * 1024 + 1], 2_000_000, 11);
   let stat = cache.finish(&large_probe, 22, &mut large_resp)?;
+  assert_eq!(stat.miss, 1);
+  assert_eq!(cache.len(), 0);
+
+  // Oversized TopN (> 64 KiB) taking 2 ms (< 5 ms) must not be cached.
+  let mut large_topn_req = dag_request_with_exec(ExecType::TypeTopN);
+  let large_topn_probe = cache.prepare(&mut large_topn_req, 24);
+  let mut large_topn_resp = fast_response(&vec![8_u8; 64 * 1024 + 1], 2_000_000, 13);
+  let stat = cache.finish(&large_topn_probe, 24, &mut large_topn_resp)?;
   assert_eq!(stat.miss, 1);
   assert_eq!(cache.len(), 0);
 
@@ -484,6 +492,61 @@ fn large_agg_and_fast_non_agg_still_respect_min_process_ms() -> TestResult {
   let stat = cache.finish(&scan_probe, 23, &mut scan_resp)?;
   assert_eq!(stat.miss, 1);
   assert_eq!(cache.len(), 0);
+  Ok(())
+}
+
+#[test]
+fn small_topn_enters_cache_below_default_min_process_ms() -> TestResult {
+  let mut cache = CoprCache::new(CoprCacheCfg::DEFAULT);
+  let mut req = dag_request_with_exec(ExecType::TypeTopN);
+  let probe = cache.prepare(&mut req, 25);
+  assert!(probe.is_active());
+  let mut resp = fast_response(&vec![3_u8; 8 * 1024], 500_000, 14);
+  let stat = cache.finish(&probe, 25, &mut resp)?;
+  assert_eq!(stat.miss, 1);
+  assert_eq!(stat.write_byte, 8 * 1024);
+  assert_eq!(cache.len(), 1);
+
+  let mut hit_req = dag_request_with_exec(ExecType::TypeTopN);
+  let hit_probe = cache.prepare(&mut hit_req, 25);
+  assert!(hit_probe.has_candidate());
+  assert_eq!(hit_req.cache_if_match_version, 14);
+  let mut hit_resp = coprocessor::Response {
+    is_cache_hit: true,
+    ..coprocessor::Response::default()
+  };
+  let hit_stat = cache.finish(&hit_probe, 25, &mut hit_resp)?;
+  assert_eq!(hit_stat.hit, 1);
+  assert_eq!(hit_resp.data.len(), 8 * 1024);
+  Ok(())
+}
+
+#[test]
+fn wide_partial_agg_enters_cache_below_default_min_process_ms() -> TestResult {
+  for exec_tp in [ExecType::TypeAggregation, ExecType::TypeStreamAgg] {
+    let mut cache = CoprCache::new(CoprCacheCfg::DEFAULT);
+    let mut req = dag_request_with_exec(exec_tp);
+    let probe = cache.prepare(&mut req, 26);
+    assert!(probe.is_active());
+    let data = vec![4_u8; 256 * 1024];
+    let mut resp = fast_response(&data, 500_000, 15);
+    let stat = cache.finish(&probe, 26, &mut resp)?;
+    assert_eq!(stat.miss, 1);
+    assert_eq!(stat.write_byte, 256 * 1024);
+    assert_eq!(cache.len(), 1);
+
+    let mut hit_req = dag_request_with_exec(exec_tp);
+    let hit_probe = cache.prepare(&mut hit_req, 26);
+    assert!(hit_probe.has_candidate());
+    assert_eq!(hit_req.cache_if_match_version, 15);
+    let mut hit_resp = coprocessor::Response {
+      is_cache_hit: true,
+      ..coprocessor::Response::default()
+    };
+    let hit_stat = cache.finish(&hit_probe, 26, &mut hit_resp)?;
+    assert_eq!(hit_stat.hit, 1);
+    assert_eq!(hit_resp.data.len(), 256 * 1024);
+  }
   Ok(())
 }
 

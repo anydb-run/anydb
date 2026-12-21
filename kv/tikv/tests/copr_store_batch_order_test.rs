@@ -162,6 +162,7 @@ fn seed_three_regions(transport: &TiKvTransport, codec: &KeyspaceCodec) -> Vec<C
       term: 1,
       store_id: 1,
       bucket: None,
+      context_cache: Default::default(),
     });
     task_li.push(CoprTask {
       region_id: id,
@@ -196,7 +197,9 @@ fn handle_pd_store(raw: &[u8]) -> Option<pdpb::GetStoreResponse> {
 
 fn decode_copr_msg(is_unary: bool, raw: &[u8]) -> Option<Vec<(u64, coprocessor::Request)>> {
   if is_unary {
-    coprocessor::Request::decode(raw).ok().map(|req| vec![(0, req)])
+    coprocessor::Request::decode(raw)
+      .ok()
+      .map(|req| vec![(0, req)])
   } else {
     decode_batch_copr(raw)
   }
@@ -380,7 +383,8 @@ fn spawn_multi_store_split_server(
       return;
     }
     let mut round1_done = false;
-    let mut round2_pending: Vec<(u32, u64, bool, u64, coprocessor::Request)> = Vec::new();
+    type PendingReq = (u32, u64, bool, u64, coprocessor::Request);
+    let mut round2_pending: Vec<PendingReq> = Vec::new();
     loop {
       let Ok((stream_id, raw)) = srv.next_grpc_msg().await else {
         break;

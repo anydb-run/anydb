@@ -27,6 +27,7 @@ fn seed_region() -> (LocalRegionCache, RegionMeta) {
     term: 0,
     store_id: 0,
     bucket: None,
+    context_cache: Default::default(),
   };
   cache.insert(meta);
   let meta = cache.by_id(1).expect("seeded region");

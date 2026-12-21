@@ -56,8 +56,8 @@ pub use pd::{
   DEFAULT_LOCK_RESOLVE_CONCURRENCY, DEFAULT_SCAN_LOCK_LIMIT, DestroyRangePair, GcAdvanceReq,
   GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcDestroyVerifiedReq, GcLeaseGuard,
   GcLeaseStamp, GcLockCfg, GcLockMetric, GcLockProgress, GcLockProof, GcLockStore, GcPd,
-  GcResolveReq, GcSafePointAdvance, GcState, GcTxnResolveReport, NoGcLockStore, NoLeaseGuard,
-  PdClient, TsoAlloc, TsoBatcher, TsoCfg, TsoSource, TxnSafePointAdvance,
+  GcResolveReq, GcSafePointAdvance, GcState, GcTxnResolveReport, PdClient, TsoAlloc, TsoBatcher,
+  TsoCfg, TsoSource, TxnSafePointAdvance,
 };
 pub use real::TiKvClient;
 pub use region::{

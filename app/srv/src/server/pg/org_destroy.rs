@@ -9,12 +9,12 @@
 use core::result::Result as CoreResult;
 use std::rc::Rc;
 
-use anydb::EngineCtx;
+use anydb::{EmbedOrgStore, EngineCtx};
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_kv::KvClient;
 use anydb_org::{
   DbCleanupBatch, DbRetireError, DbRetireSpi, DbRetireTarget, OrgDestroyError, OrgDestroySpi,
-  TiKvOrgStore, register_db_retire_handler, register_org_destroy_handler,
+  register_db_retire_handler, register_org_destroy_handler,
 };
 
 use crate::error::{Error, Result};
@@ -24,7 +24,7 @@ struct PgOrgDestroy<B: KvClient> {
   /// Worker engine used to finish database drops of one interrupted org.
   engine: Rc<EngineCtx<B>>,
   /// Control-plane store holding the durable org-destroy task progress.
-  store: TiKvOrgStore<B>,
+  store: EmbedOrgStore<B>,
 }
 
 impl<B: KvClient> PgOrgDestroy<B> {
@@ -125,7 +125,7 @@ impl<B: KvClient> DbRetireSpi for PgDbRetire<B> {
 /// The caller spawns the shared resume task once every module listener of the
 /// worker has registered its own engine hook, so an intent recovery sees the
 /// complete handler set.
-pub(crate) fn install_pg_org_destroy<B>(engine: &Rc<EngineCtx<B>>) -> Result<TiKvOrgStore<B>>
+pub(crate) fn install_pg_org_destroy<B>(engine: &Rc<EngineCtx<B>>) -> Result<EmbedOrgStore<B>>
 where
   B: KvClient,
 {

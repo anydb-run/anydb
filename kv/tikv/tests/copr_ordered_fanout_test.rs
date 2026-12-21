@@ -180,6 +180,7 @@ fn multi_region_ordered_body() -> TestResult {
         term: 1,
         store_id: id,
         bucket: None,
+        context_cache: Default::default(),
       });
       task_li.push(CoprTask {
         region_id: id,
@@ -421,6 +422,7 @@ fn copr_cache_fallback_bounds_concurrent_region_tasks() -> TestResult {
         term: 1,
         store_id: 1,
         bucket: None,
+        context_cache: Default::default(),
       });
       task_li.push(CoprTask {
         region_id: id,

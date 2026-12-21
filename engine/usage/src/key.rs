@@ -168,12 +168,6 @@ pub fn meta_ledger_key(key: &MetaUsageKey) -> KeyBuf {
   out
 }
 
-/// Alias of [`meta_ledger_key`] for callers naming the ledger by hour.
-#[must_use]
-pub fn meta_hourly_key(key: &MetaUsageKey) -> KeyBuf {
-  meta_ledger_key(key)
-}
-
 /// Decodes one metadata ledger row key.
 #[must_use]
 pub fn decode_meta_ledger_key(key: &[u8]) -> Option<MetaUsageKey> {
@@ -187,12 +181,6 @@ pub fn decode_meta_ledger_key(key: &[u8]) -> Option<MetaUsageKey> {
     node_id: be_u64(key, PREFIX_LEN + 3 * ID_LEN)?,
     boot_epoch: be_u64(key, PREFIX_LEN + 4 * ID_LEN)?,
   })
-}
-
-/// Alias of [`decode_meta_ledger_key`].
-#[must_use]
-pub fn decode_meta_hourly_key(key: &[u8]) -> Option<MetaUsageKey> {
-  decode_meta_ledger_key(key)
 }
 
 /// Decodes the hour of one metadata ledger row key.

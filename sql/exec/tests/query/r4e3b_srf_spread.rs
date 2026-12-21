@@ -1,6 +1,6 @@
 //! r4e3b: target-list set-returning calls spread into one row per element.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, vec::IntoIter};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -63,6 +63,8 @@ impl SysViewProviderSpi for SpreadHost {
 }
 
 impl SysViewHostSpi for SpreadHost {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     if name != SRF_NAME {
       return Err(ExecError::Invalid("unexpected mock builtin"));
@@ -112,8 +114,8 @@ impl SysViewHostSpi for SpreadHost {
     None
   }
 
-  fn materialize_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    Ok(Vec::new())
+  fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
+    Ok(Vec::new().into_iter())
   }
 
   fn exec_spi(

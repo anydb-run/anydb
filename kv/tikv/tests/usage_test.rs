@@ -103,3 +103,26 @@ fn missing_execution_details_leave_read_rows_to_fallback() {
   assert_eq!(usage.read_row_cnt, 4);
   assert_eq!(usage.processed_key_cnt, 0);
 }
+
+#[test]
+fn take_read_usage_preserves_write_and_key_counters() {
+  let mut usage = RpcUsage {
+    read_row_cnt: 11,
+    processed_key_cnt: 13,
+    processed_byte_cnt: 512,
+    write_byte_cnt: 64,
+  };
+  assert_eq!(usage.take_read_usage(), (11, 512));
+  assert_eq!(
+    usage,
+    RpcUsage {
+      read_row_cnt: 0,
+      processed_key_cnt: 13,
+      processed_byte_cnt: 0,
+      write_byte_cnt: 64,
+    }
+  );
+  assert_eq!(usage.take_read_usage(), (0, 0));
+  assert_eq!(usage.write_byte_cnt, 64);
+  assert_eq!(usage.processed_key_cnt, 13);
+}

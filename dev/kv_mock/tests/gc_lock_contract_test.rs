@@ -11,7 +11,7 @@ use std::{
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
   ConfirmedEnd, GcCoordinator, GcLeaseGuard, GcLeaseStamp, GcLockCfg, GcLockProgress, GcLockProof,
-  GcLockStore, GcPd, GcResolveReq, KvError, KvResult, NoGcLockStore, NoLeaseGuard,
+  GcLockStore, GcPd, GcResolveReq, KvClient, KvError, KvResult,
 };
 use anydb_kv_mock::{
   MemoryGcLockStore, MockCluster, MockScanLockFault, MockScanLockFaultKind, MockTiKvClient,
@@ -21,6 +21,46 @@ use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AllowLeaseGuard;
+
+impl GcLeaseGuard for AllowLeaseGuard {
+  async fn verify_lease(&self, _stamp: GcLeaseStamp, _budget: TimeoutBudget) -> KvResult<bool> {
+    Ok(true)
+  }
+}
+
+async fn resolve_locks_guarded<B: KvClient>(
+  coord: &GcCoordinator,
+  backend: &B,
+  actual_txn_safe_point: u64,
+  cfg: GcLockCfg,
+  budget: TimeoutBudget,
+) -> KvResult<Option<GcLockProof>> {
+  let guard = AllowLeaseGuard;
+  let store = MemoryGcLockStore::new();
+  coord
+    .resolve_locks_with(
+      backend,
+      GcResolveReq {
+        actual_txn_safe_point,
+        stamp: GcLeaseStamp {
+          keyspace_id: coord.keyspace().id().get(),
+          owner_id: [0_u8; 16],
+          lease_epoch: 0,
+        },
+        guard: &guard,
+        store: &store,
+        range_start: Vec::new(),
+        range_end: Vec::new(),
+        cfg,
+        budget,
+        abort: None,
+      },
+    )
+    .await
+}
 
 fn row_key(table: i64, suffix: &[u8]) -> Vec<u8> {
   let mut key = vec![b't'];
@@ -44,15 +84,14 @@ fn zero_safe_point_skips_scan_and_boundary_resolves_only_below_safe_point() -> T
     let coord_a = GcCoordinator::new(&alpha, 1);
 
     // 1. actual_txn_safe_point == 0 must skip scanning and emit no proof.
-    let skipped = coord_a
-      .resolve_locks(
-        &client_a,
-        0,
-        GcLockCfg::default(),
-        TimeoutBudget::empty(),
-        None,
-      )
-      .await?;
+    let skipped = resolve_locks_guarded(
+      &coord_a,
+      &client_a,
+      0,
+      GcLockCfg::default(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
     assert!(skipped.is_none());
     assert_eq!(cluster.scan_lock_call_cnt(), 0);
     assert_eq!(cluster.gc_safe_point(alpha.id().get()), 0);
@@ -80,7 +119,7 @@ fn zero_safe_point_skips_scan_and_boundary_resolves_only_below_safe_point() -> T
             owner_id: [1_u8; 16],
             lease_epoch: 1,
           },
-          guard: &NoLeaseGuard,
+          guard: &AllowLeaseGuard,
           store: &cluster,
           range_start: Vec::new(),
           range_end: Vec::new(),
@@ -110,15 +149,14 @@ fn zero_safe_point_skips_scan_and_boundary_resolves_only_below_safe_point() -> T
     assert_eq!(beta_left[0].1, 140);
 
     // Mismatched backend keyspace must be rejected cleanly.
-    let mismatch = coord_a
-      .resolve_locks(
-        &client_b,
-        150,
-        GcLockCfg::default(),
-        TimeoutBudget::empty(),
-        None,
-      )
-      .await;
+    let mismatch = resolve_locks_guarded(
+      &coord_a,
+      &client_b,
+      150,
+      GcLockCfg::default(),
+      TimeoutBudget::empty(),
+    )
+    .await;
     assert!(matches!(mismatch, Err(KvError::InvalidKeyspace(_))));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -165,8 +203,8 @@ fn global_and_expired_barriers_slow_replica_and_pending_txn_behavior() -> TestRe
             owner_id: [2_u8; 16],
             lease_epoch: 1,
           },
-          guard: &NoLeaseGuard,
-          store: &NoGcLockStore,
+          guard: &AllowLeaseGuard,
+          store: &MemoryGcLockStore::new(),
           range_start: Vec::new(),
           range_end: Vec::new(),
           cfg: GcLockCfg::default(),
@@ -199,8 +237,8 @@ fn global_and_expired_barriers_slow_replica_and_pending_txn_behavior() -> TestRe
             owner_id: [2_u8; 16],
             lease_epoch: 1,
           },
-          guard: &NoLeaseGuard,
-          store: &NoGcLockStore,
+          guard: &AllowLeaseGuard,
+          store: &MemoryGcLockStore::new(),
           range_start: Vec::new(),
           range_end: Vec::new(),
           cfg: GcLockCfg::default(),
@@ -224,9 +262,8 @@ fn global_and_expired_barriers_slow_replica_and_pending_txn_behavior() -> TestRe
     client.seed_lock(&pending_key, &pending_key, 125, 60_000, kvrpcpb::Op::Put);
     let short_budget =
       TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(5)), None, None);
-    let pending_res = coord
-      .resolve_locks(&client, 150, GcLockCfg::default(), short_budget, None)
-      .await;
+    let pending_res =
+      resolve_locks_guarded(&coord, &client, 150, GcLockCfg::default(), short_budget).await;
     assert!(
       pending_res.is_err(),
       "active pending txn lock must block confirmation"
@@ -235,16 +272,15 @@ fn global_and_expired_barriers_slow_replica_and_pending_txn_behavior() -> TestRe
 
     // Expire pending lock; retry completes clean proof and clears stale locks <= 149.
     cluster.expire_lock(125);
-    let final_proof = coord
-      .resolve_locks(
-        &client,
-        150,
-        GcLockCfg::default(),
-        TimeoutBudget::empty(),
-        None,
-      )
-      .await?
-      .ok_or("expected completion proof after pending lock expires")?;
+    let final_proof = resolve_locks_guarded(
+      &coord,
+      &client,
+      150,
+      GcLockCfg::default(),
+      TimeoutBudget::empty(),
+    )
+    .await?
+    .ok_or("expected completion proof after pending lock expires")?;
     assert_eq!(final_proof.max_version, 149);
     assert!(cluster.lock_ts_li(alpha.prefix()).is_empty());
     Ok::<(), Box<dyn error::Error>>(())
@@ -268,19 +304,18 @@ fn lock_free_and_paginated_shared_locks_respect_bounds_and_metrics() -> TestResu
     }
 
     // 1. Lock-free pass scans all regions and produces valid proof with 0 locks resolved.
-    let empty_proof = coord
-      .resolve_locks(
-        &client,
-        150,
-        GcLockCfg {
-          region_concurrency: 2,
-          ..GcLockCfg::default()
-        },
-        TimeoutBudget::empty(),
-        None,
-      )
-      .await?
-      .ok_or("lock-free keyspace must emit proof")?;
+    let empty_proof = resolve_locks_guarded(
+      &coord,
+      &client,
+      150,
+      GcLockCfg {
+        region_concurrency: 2,
+        ..GcLockCfg::default()
+      },
+      TimeoutBudget::empty(),
+    )
+    .await?
+    .ok_or("lock-free keyspace must emit proof")?;
     assert_eq!(empty_proof.metric.resolved_lock_cnt, 0);
     assert!(empty_proof.metric.scanned_region_cnt >= 5);
 
@@ -306,8 +341,7 @@ fn lock_free_and_paginated_shared_locks_respect_bounds_and_metrics() -> TestResu
       region_concurrency: 2,
       resolve_concurrency: 2,
     };
-    let proof = coord
-      .resolve_locks(&client, 150, cfg, TimeoutBudget::empty(), None)
+    let proof = resolve_locks_guarded(&coord, &client, 150, cfg, TimeoutBudget::empty())
       .await?
       .ok_or("shared-lock resolution must complete")?;
     assert_eq!(proof.metric.resolved_lock_cnt, 5);

@@ -10,7 +10,7 @@ use crate::{
   runtime_filter::{FilterBuildCfg, NumericHash},
   scan::{
     ProbeFilterFamily, ProbeFilterPred, ProbeFilterValue, RUNTIME_FILTER_MAX_BYTE,
-    RUNTIME_FILTER_MAX_RANGE_SPAN, probe_filter_encoded_byte, probe_filter_family,
+    probe_filter_encoded_byte, probe_filter_family, runtime_filter_range_admitted,
   },
 };
 
@@ -128,7 +128,7 @@ impl KeyBoundAcc {
           }
         }
         // Date wire values are bit-packed and non-contiguous, so skip Range.
-        if sql_ty == SqlType::Date || max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+        if !runtime_filter_range_admitted(sql_ty, max.abs_diff(min)) {
           return None;
         }
         let pred = ProbeFilterPred::Range {
@@ -159,7 +159,7 @@ impl KeyBoundAcc {
             return Some(pred);
           }
         }
-        if sql_ty == SqlType::Date || max.abs_diff(min) > RUNTIME_FILTER_MAX_RANGE_SPAN {
+        if !runtime_filter_range_admitted(sql_ty, max.abs_diff(min)) {
           return None;
         }
         let pred = ProbeFilterPred::Range {
@@ -340,8 +340,8 @@ fn inject_into_probe_dag<B: KvClient>(exec: &mut PhysExec<B>, pred_li: &[ProbeFi
 
 impl<B: KvClient> HashJoinExec<B> {
   /// Builds and injects bounded equi-join runtime filters into a probe-side
-  /// `TiKvDagExec` `Selection` when join semantics preserve no unmatched probe
-  /// rows (`INNER`, `SEMI`, `RIGHT`).
+  /// `TiKvDagExec` `Selection` when skipping non-matching probe rows preserves
+  /// join semantics (`INNER`, `SEMI`, `RIGHT`, `RIGHT SEMI`, `RIGHT ANTI`).
   fn push_probe_runtime_filter(&mut self) {
     let mut build_row = 0usize;
     for chunk in &self.build_chunk_li {
@@ -352,7 +352,11 @@ impl<B: KvClient> HashJoinExec<B> {
     }
     if !matches!(
       self.kind,
-      JoinKind::Inner | JoinKind::Semi | JoinKind::Right
+      JoinKind::Inner
+        | JoinKind::Semi
+        | JoinKind::Right
+        | JoinKind::RightSemi
+        | JoinKind::RightAnti
     ) {
       return;
     }

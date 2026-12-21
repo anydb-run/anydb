@@ -4,6 +4,7 @@ use std::{
   borrow::Cow,
   cell::{Cell, RefCell},
   rc::Rc,
+  vec::IntoIter,
 };
 
 use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlType, TimeoutBudget};
@@ -73,6 +74,8 @@ impl SysViewProviderSpi for MockPluginHost {
 }
 
 impl SysViewHostSpi for MockPluginHost {
+  type ScanCursor = IntoIter<DataRow>;
+
   fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     Err(ExecError::Invalid(if name.is_empty() {
       "empty builtin name"
@@ -129,14 +132,15 @@ impl SysViewHostSpi for MockPluginHost {
     None
   }
 
-  fn materialize_scan(&self, view_id: u32, _key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
+  fn open_scan(&self, view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
     self.drop_count.set(self.drop_count.get().saturating_add(1));
     match view_id {
       1 => Ok(vec![
         vec![OwnedDatum::Text("row1".into())],
         vec![OwnedDatum::Text("row2".into())],
-      ]),
-      _ => Ok(Vec::new()),
+      ]
+      .into_iter()),
+      _ => Ok(Vec::new().into_iter()),
     }
   }
 
