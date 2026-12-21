@@ -25,6 +25,7 @@ members = [
   "worker/spi",
   "worker/host",
   "worker/deploy",
+  "worker/trigger",
   "cron/spi",
   "cron/sched",
   "kv/proto",
@@ -187,6 +188,10 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_worker_deploy]
 path = "worker/deploy"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_worker_trigger]
+path = "worker/trigger"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_cron_spi]

@@ -1255,6 +1255,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_worker_trigger"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_mock",
+ "anydb_kv_spi",
+ "anydb_worker_host",
+ "anydb_worker_spi",
+ "hio",
+ "serde",
+ "sonic-rs",
+ "thiserror",
+]
+
+[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
