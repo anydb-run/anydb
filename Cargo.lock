@@ -173,6 +173,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_cache_disk"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "hio",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_cache_mem"
+version = "0.1.0"
+dependencies = [
+ "ihash",
+]
+
+[[package]]
 name = "anydb_catalog"
 version = "0.1.2"
 dependencies = [
