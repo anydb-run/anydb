@@ -20,13 +20,16 @@ use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType};
 
 use crate::error::{Error, Result};
 
-mod column;
+pub(crate) mod column;
 mod view;
 pub(crate) use column::ColumnVec;
 use column::WORD_BIT;
 
 /// Physical lanes, physical row count and sparse selection of one batch.
 pub(crate) type LaneTake = (Vec<ColumnVec>, usize, Option<Vec<u32>>);
+
+/// Schema, physical lanes, physical row count and sparse selection of one batch.
+pub(crate) type ChunkParts = (Vec<SqlType>, Vec<ColumnVec>, usize, Option<Vec<u32>>);
 
 /// Preferred row count of one output batch.
 pub const DEFAULT_CHUNK_ROW_CNT: usize = 1024;
@@ -217,6 +220,12 @@ impl DataChunk {
   /// the active rows.
   pub(crate) fn take_lane_li(self) -> LaneTake {
     (self.col_li, self.row_cnt, self.sel_row_li)
+  }
+
+  /// Consumes the batch into its declared schema, physical lanes, physical row
+  /// count and sparse selection.
+  pub(crate) fn into_parts(self) -> ChunkParts {
+    (self.col_ty, self.col_li, self.row_cnt, self.sel_row_li)
   }
 
   /// Creates a batch by appending already owned rows directly into their lanes.

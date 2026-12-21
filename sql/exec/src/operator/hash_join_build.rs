@@ -296,11 +296,24 @@ impl<B: KvClient> HashJoinExec<B> {
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    self.absorb_build_with_hash(chunk, None, ctx).await
+  }
+
+  /// Absorbs one build batch, reusing precomputed key hashes when their length matches.
+  async fn absorb_build_with_hash<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: DataChunk,
+    pre_hash_li: Option<Vec<Option<u64>>>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
     let chunk_idx = u32::try_from(self.build_chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
     let row_len = chunk.row_len();
     let handle_base =
       u32::try_from(self.build_handle_li.len()).map_err(|_| Error::WorkMemExceeded)?;
-    let hash_li = self.hash_batch(&chunk, &self.build_key_li, ctx).await?;
+    let hash_li = match pre_hash_li {
+      Some(hash_li) if hash_li.len() == row_len => hash_li,
+      _ => self.hash_batch(&chunk, &self.build_key_li, ctx).await?,
+    };
     for (row, hash) in hash_li.iter().enumerate() {
       ctx.tick(row)?;
       if hash.is_none() {

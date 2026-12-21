@@ -7,10 +7,10 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
-  DataRow, Error, ExecContext, HashJoinExec, JoinKind, PhysExec, Predicate, ScalarExpr, ValuesExec,
-  datum_text,
+  DataRow, Error, ExecContext, FilterExec, HashJoinExec, JoinKind, PhysExec, Predicate, ScalarExpr,
+  ValuesExec, datum_text,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
 use anydb_kv_mock::MockTiKvClient;
@@ -462,6 +462,199 @@ fn parallel_join_limit_drop_releases_workers_for_next_job() -> TestResult {
     }
     rows.sort_by_key(|row| row.iter().map(datum_text).collect::<Vec<_>>());
     assert_eq!(rows, local);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn parallel_send_chunk_preserves_mixed_types_and_sparse_selection() -> TestResult {
+  let spill = TempDir::new("mixed-types")?;
+  let schema = vec![
+    SqlType::Int8,
+    SqlType::Numeric,
+    SqlType::Text,
+    SqlType::Bool,
+    SqlType::Bytea,
+  ];
+  let out_ty: Vec<SqlType> = schema.iter().copied().chain(schema.iter().copied()).collect();
+  let big_dec: SqlDecimal = "123456789012345678901234567890123456789012.345".parse()?;
+  let make_rows = |cnt: usize, probe: bool| -> Vec<DataRow> {
+    (0..cnt)
+      .map(|idx| {
+        let key = if probe { (idx % 40) as i64 } else { (idx % 30) as i64 };
+        let dec = match idx % 3 {
+          0 => SqlDecimal::small(idx as i128 * 100 + 25, 2),
+          1 => SqlDecimal::small(idx as i128 * 1_000_000_000_000_000_000 + 7, 10),
+          _ => big_dec.clone(),
+        };
+        vec![
+          OwnedDatum::Int8(key),
+          OwnedDatum::Numeric(dec),
+          OwnedDatum::Text(format!("row-{idx}").into()),
+          OwnedDatum::Bool(idx % 2 == 0),
+          OwnedDatum::Bytea(vec![(idx & 0xff) as u8, 0xaa].into()),
+        ]
+      })
+      .collect()
+  };
+
+  let build_rows = make_rows(120, false);
+  let probe_rows = make_rows(800, true);
+  let build_exec_fn = |filter_sparse: bool| -> Box<PhysExec<MockTiKvClient>> {
+    let base = value_exec(schema.clone(), build_rows.clone());
+    if filter_sparse {
+      Box::new(PhysExec::Filter(FilterExec::new(
+        base,
+        Predicate::Eq(ScalarExpr::Col(3), ScalarExpr::Const(OwnedDatum::Bool(true))),
+        schema.clone(),
+      )))
+    } else {
+      base
+    }
+  };
+  let probe_exec_fn = |filter_sparse: bool| -> Box<PhysExec<MockTiKvClient>> {
+    let base = value_exec(schema.clone(), probe_rows.clone());
+    if filter_sparse {
+      Box::new(PhysExec::Filter(FilterExec::new(
+        base,
+        Predicate::Eq(ScalarExpr::Col(3), ScalarExpr::Const(OwnedDatum::Bool(true))),
+        schema.clone(),
+      )))
+    } else {
+      base
+    }
+  };
+
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    for work_mem in [None, Some(2048)] {
+      let mut local_join = HashJoinExec::new(
+        build_exec_fn(true),
+        probe_exec_fn(true),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::Inner,
+        out_ty.clone(),
+      );
+      if let Some(mem) = work_mem {
+        local_join = local_join.with_work_mem(mem);
+      }
+      let mut local_exec = PhysExec::HashJoin(Box::new(local_join));
+      let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_spill_dir(spill.0.clone());
+      let mut expected = Vec::new();
+      while let Some(chunk) = local_exec.next_chunk(&mut local_ctx).await? {
+        expected.extend(chunk.row_iter());
+      }
+      expected.sort_by_key(|row| row.iter().map(datum_text).collect::<Vec<_>>());
+
+      let mut par_join = HashJoinExec::new(
+        build_exec_fn(true),
+        probe_exec_fn(true),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::Inner,
+        out_ty.clone(),
+      );
+      if let Some(mem) = work_mem {
+        par_join = par_join.with_work_mem(mem);
+      }
+      let mut par_exec = PhysExec::HashJoin(Box::new(par_join));
+      let mut endpoint_li = ParallelEndpoint::build(4, PARALLEL_QUEUE_CAP);
+      let first = endpoint_li.pop().ok_or("missing first endpoint")?;
+      let (client0, worker0) = first.split();
+      spawn_worker(worker0);
+      let mut _clients = Vec::new();
+      for endpoint in endpoint_li {
+        let (client, worker) = endpoint.split();
+        spawn_worker(worker);
+        _clients.push(client);
+      }
+      let mut par_ctx = TestCtx::new_in(TimeoutBudget::empty())
+        .with_spill_dir(spill.0.clone())
+        .with_parallel(Rc::new(client0));
+      let mut actual = Vec::new();
+      while let Some(chunk) = par_exec.next_chunk(&mut par_ctx).await? {
+        actual.extend(chunk.row_iter());
+      }
+      actual.sort_by_key(|row| row.iter().map(datum_text).collect::<Vec<_>>());
+      assert_eq!(actual, expected, "work_mem {work_mem:?}");
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn parallel_hash_join_pipelined_multi_batch_coalesces_and_matches_local() -> TestResult {
+  let spill = TempDir::new("pipeline-multi-batch")?;
+  let build: Vec<(Option<i64>, i64)> = (0..300)
+    .map(|idx| (Some(idx % 120), idx))
+    .collect();
+  let probe_rows_data: Vec<DataRow> = (0..5_500)
+    .map(|idx| vec![OwnedDatum::Int8(idx % 150), OwnedDatum::Int8(idx)])
+    .collect();
+  let make_probe = || -> Box<PhysExec<MockTiKvClient>> {
+    Box::new(PhysExec::Filter(FilterExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], probe_rows_data.clone()),
+      Predicate::Lt(ScalarExpr::Col(0), ScalarExpr::Const(OwnedDatum::Int8(30))),
+      vec![SqlType::Int8, SqlType::Int8],
+    )))
+  };
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    for work_mem in [None, Some(4096)] {
+      let mut local_join = HashJoinExec::new(
+        rows(vec![SqlType::Int8, SqlType::Int8], &build),
+        make_probe(),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::Inner,
+        vec![SqlType::Int8; 4],
+      );
+      if let Some(mem) = work_mem {
+        local_join = local_join.with_work_mem(mem);
+      }
+      let mut local_exec = PhysExec::HashJoin(Box::new(local_join));
+      let mut local_ctx = TestCtx::new_in(TimeoutBudget::empty()).with_spill_dir(spill.0.clone());
+      let mut expected = Vec::new();
+      while let Some(chunk) = local_exec.next_chunk(&mut local_ctx).await? {
+        expected.extend(chunk.row_iter());
+      }
+      expected.sort_by_key(|row| row.iter().map(datum_text).collect::<Vec<_>>());
+
+      let mut par_join = HashJoinExec::new(
+        rows(vec![SqlType::Int8, SqlType::Int8], &build),
+        make_probe(),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::Inner,
+        vec![SqlType::Int8; 4],
+      );
+      if let Some(mem) = work_mem {
+        par_join = par_join.with_work_mem(mem);
+      }
+      let mut par_exec = PhysExec::HashJoin(Box::new(par_join));
+      let mut endpoint_li = ParallelEndpoint::build(4, PARALLEL_QUEUE_CAP);
+      let first = endpoint_li.pop().ok_or("missing first endpoint")?;
+      let (client0, worker0) = first.split();
+      spawn_worker(worker0);
+      let mut _clients = Vec::new();
+      for endpoint in endpoint_li {
+        let (client, worker) = endpoint.split();
+        spawn_worker(worker);
+        _clients.push(client);
+      }
+      let mut par_ctx = TestCtx::new_in(TimeoutBudget::empty())
+        .with_spill_dir(spill.0.clone())
+        .with_parallel(Rc::new(client0));
+      let mut actual = Vec::new();
+      while let Some(chunk) = par_exec.next_chunk(&mut par_ctx).await? {
+        actual.extend(chunk.row_iter());
+      }
+      actual.sort_by_key(|row| row.iter().map(datum_text).collect::<Vec<_>>());
+      assert_eq!(actual, expected, "work_mem {work_mem:?}");
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

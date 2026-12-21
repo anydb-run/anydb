@@ -123,3 +123,58 @@ fn rejects_invalid_bool_discriminant() {
   let err = decode_datum(&[1, 2], 0).expect_err("bool byte 2 must fail");
   assert!(matches!(err, Error::Codec("bool")));
 }
+
+#[test]
+fn round_trips_binary_numeric_variants_and_rejects_corrupt_tags() -> TestResult {
+  let big_pos: SqlDecimal = "123456789012345678901234567890123456789012345.6789".parse()?;
+  let big_neg: SqlDecimal = "-987654321098765432109876543210987654321098765.4321".parse()?;
+  let neg_scale_big: SqlDecimal = "1234567890123456789012345678901234567890000000000".parse()?;
+  assert!(!big_pos.is_small());
+  assert!(!big_neg.is_small());
+
+  let small_sample = SqlDecimal::small(-12_345, 2);
+  let mut small_raw = Vec::new();
+  encode_datum(Datum::Numeric(&small_sample), &mut small_raw)?;
+  assert_eq!(small_raw.len(), 1 + 1 + 16 + 2);
+  assert_eq!(small_raw[0], 26);
+  assert_eq!(small_raw[1], 3);
+
+  let sample_li = [
+    SqlDecimal::NaN,
+    SqlDecimal::Infinity,
+    SqlDecimal::NegInfinity,
+    SqlDecimal::small(0, 0),
+    small_sample,
+    SqlDecimal::small(i128::MAX, 38),
+    SqlDecimal::small(i128::MIN, 0),
+    big_pos,
+    big_neg,
+    neg_scale_big,
+  ];
+  for sample in sample_li {
+    let mut raw = Vec::new();
+    encode_datum(Datum::Numeric(&sample), &mut raw)?;
+    let (decoded, used) = decode_datum(&raw, 0)?;
+    assert_eq!(used, raw.len());
+    assert_eq!(decoded, OwnedDatum::Numeric(sample));
+  }
+
+  let bad_kind = decode_datum(&[26, 9], 0).expect_err("invalid numeric kind must fail");
+  assert!(matches!(bad_kind, Error::Codec("unknown numeric kind")));
+
+  let mut bad_scale = vec![26, 3];
+  bad_scale.extend_from_slice(&1_i128.to_be_bytes());
+  bad_scale.extend_from_slice(&39_i16.to_be_bytes());
+  let err = decode_datum(&bad_scale, 0).expect_err("invalid small scale must fail");
+  assert!(matches!(
+    err,
+    Error::Codec("numeric small scale is invalid")
+  ));
+
+  let mut bad_sign = vec![26, 4, 7];
+  bad_sign.extend_from_slice(&0_i64.to_be_bytes());
+  bad_sign.extend_from_slice(&0_u32.to_be_bytes());
+  let err = decode_datum(&bad_sign, 0).expect_err("invalid numeric sign must fail");
+  assert!(matches!(err, Error::Codec("numeric sign is invalid")));
+  Ok(())
+}

@@ -7,7 +7,7 @@ use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_dialect::{NoSysView, PgDialect, SqlDialect};
-use hio::chan::{AsyncRx, RecvErr, spsc};
+use hio::chan::{AsyncRx, RecvErr, TryRecvErr, spsc};
 
 use crate::{
   chunk::DataChunk,
@@ -21,7 +21,7 @@ use crate::{
       join_reply_channel, join_reply_tx,
     },
     plan::{SendPredicate, SendScalar, map_error},
-    wire::WireChunk,
+    wire::SendChunk,
   },
   spill::{HioSpillDevice, SpillBackend, SpillManager},
 };
@@ -198,6 +198,23 @@ impl ParallelJoinRun {
     Ok(reply)
   }
 
+  /// Polls one ready reply without blocking, mapping worker failures and cancellation.
+  pub(crate) fn try_recv(&mut self) -> Result<Option<ParallelReply>> {
+    let reply = match self.reply_rx.try_recv() {
+      Ok(reply) => reply,
+      Err(TryRecvErr::Empty) => return Ok(None),
+      Err(TryRecvErr::Closed) => {
+        self.client.cancel(self.job_id);
+        return Err(Error::Invalid("parallel join reply channel closed"));
+      }
+    };
+    if let ParallelReply::Error { kind } = reply {
+      self.client.cancel(self.job_id);
+      return Err(join_parallel_error(kind));
+    }
+    Ok(Some(reply))
+  }
+
   /// Marks the job complete so dropping the handle does not cancel workers.
   pub(crate) fn finish(&mut self) {
     self.finished = true;
@@ -253,9 +270,13 @@ async fn drive_probe_chunk<D: SqlDialect, P: SysViewHostSpi>(
   worker_idx: usize,
   job_id: u64,
   chunk: DataChunk,
+  hash_li: Option<Vec<Option<u64>>>,
   ctx: &mut ExecContext<D, P, TiKvClient>,
 ) -> Result<()> {
-  job.join.remote_probe_begin(chunk, ctx).await?;
+  job
+    .join
+    .remote_probe_begin_with_hash(chunk, hash_li, ctx)
+    .await?;
   loop {
     if job.reply.is_closed() {
       return Err(Error::Canceled);
@@ -263,13 +284,13 @@ async fn drive_probe_chunk<D: SqlDialect, P: SysViewHostSpi>(
     let Some(out) = job.join.remote_probe_next(ctx).await? else {
       break;
     };
-    let wire = WireChunk::encode(&out)?;
+    let send = SendChunk::from_chunk(out)?;
     send_join_reply(
       &mut job.reply,
       ParallelReply::JoinOut {
         job_id,
         worker: worker_idx,
-        chunk: Some(wire),
+        chunk: Some(send),
         last: false,
       },
     )
@@ -302,13 +323,13 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
     let Some(out) = job.join.remote_probe_finish_next(ctx).await? else {
       break;
     };
-    let wire = WireChunk::encode(&out)?;
+    let send = SendChunk::from_chunk(out)?;
     send_join_reply(
       &mut job.reply,
       ParallelReply::JoinOut {
         job_id,
         worker: worker_idx,
-        chunk: Some(wire),
+        chunk: Some(send),
         last: false,
       },
     )
@@ -399,7 +420,11 @@ pub(crate) async fn run_join_job(
           reply,
         });
       }
-      ParallelJob::JoinBuild { job_id: _, chunk } => {
+      ParallelJob::JoinBuild {
+        job_id: _,
+        chunk,
+        hash_li,
+      } => {
         let Some(current) = job.as_mut() else {
           continue;
         };
@@ -407,7 +432,7 @@ pub(crate) async fn run_join_job(
           job = None;
           continue;
         }
-        let chunk = match chunk.decode() {
+        let chunk = match chunk.into_chunk() {
           Ok(chunk) => chunk,
           Err(err) => {
             if let Some(mut current) = job.take() {
@@ -418,7 +443,10 @@ pub(crate) async fn run_join_job(
         };
         ctx.now_micro = current.now_micro;
         ctx.effect = current.effect.clone();
-        if let Err(err) = current.join.remote_build_chunk(chunk, &mut ctx).await
+        if let Err(err) = current
+          .join
+          .remote_build_chunk_with_hash(chunk, hash_li, &mut ctx)
+          .await
           && let Some(mut current) = job.take()
         {
           send_join_error(&mut current.reply, map_error(err)).await;
@@ -456,7 +484,11 @@ pub(crate) async fn run_join_job(
           }
         }
       }
-      ParallelJob::JoinProbe { job_id, chunk } => {
+      ParallelJob::JoinProbe {
+        job_id,
+        chunk,
+        hash_li,
+      } => {
         let Some(current) = job.as_mut() else {
           continue;
         };
@@ -464,7 +496,7 @@ pub(crate) async fn run_join_job(
           job = None;
           continue;
         }
-        let chunk = match chunk.decode() {
+        let chunk = match chunk.into_chunk() {
           Ok(chunk) => chunk,
           Err(err) => {
             if let Some(mut current) = job.take() {
@@ -475,7 +507,7 @@ pub(crate) async fn run_join_job(
         };
         ctx.now_micro = current.now_micro;
         ctx.effect = current.effect.clone();
-        let result = drive_probe_chunk(current, worker_idx, job_id, chunk, &mut ctx).await;
+        let result = drive_probe_chunk(current, worker_idx, job_id, chunk, hash_li, &mut ctx).await;
         if let Err(err) = result
           && let Some(mut current) = job.take()
         {

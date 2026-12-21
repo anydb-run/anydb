@@ -1,8 +1,8 @@
 // Parallel hash join coordinator orchestration and worker-side streaming entry points.
 
 use crate::parallel::{
-  JoinShuffleMode, ParallelJob, ParallelJoinDesc, ParallelJoinRun, ParallelReply, SendScalar,
-  WireChunk, build_predicate, build_scalar, shard_row_li,
+  JoinShuffleMode, ParallelJob, ParallelJoinDesc, ParallelJoinRun, ParallelReply, SendChunk,
+  SendScalar, build_predicate, build_scalar, shard_row_li,
 };
 
 /// Schema and key specification shared by local and remote join construction.
@@ -29,6 +29,13 @@ pub struct RemoteJoinConfig {
   pub budget: usize,
   pub build_out_col_li: Option<Vec<usize>>,
   pub suppress_unmatched_build: bool,
+}
+
+/// Borrowed build batch paired with its global row offset and optional precomputed hashes.
+struct BuildRecordInput<'a> {
+  chunk: &'a DataChunk,
+  base: u32,
+  pre_hash_li: Option<Vec<Option<u64>>>,
 }
 
 /// Pending coordinator replies for one join request phase.
@@ -86,8 +93,12 @@ struct ParallelState {
   remote_build_row_cnt: u32,
   /// Whether the worker started sealing its trailing probe output.
   remote_finish_started: bool,
-  /// Replies awaited for the current probe chunk.
-  probe_wait: Option<PeerWait>,
+  /// Per-peer in-flight probe requests awaiting their final reply.
+  probe_inflight_li: Vec<usize>,
+  /// Total in-flight probe requests across every peer.
+  probe_inflight_total: usize,
+  /// Whether the coordinator's probe input has reached EOF.
+  probe_input_eof: bool,
   /// Replies awaited after sealing the probe side.
   finish_wait: Option<PeerWait>,
 }
@@ -281,12 +292,22 @@ impl<B: KvClient> HashJoinExec<B> {
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    self.remote_build_chunk_with_hash(chunk, None, ctx).await
+  }
+
+  /// Absorbs one build batch, reusing precomputed key hashes when available.
+  pub(crate) async fn remote_build_chunk_with_hash<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: DataChunk,
+    pre_hash_li: Option<Vec<Option<u64>>>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
     let chunk = self.project_build_chunk(chunk)?;
     let budget = self.work_mem.max(1);
     if self.parallel.remote_build_spill.is_none() {
       let projected = self.projected_absorb_peak_byte(&chunk);
       if projected <= budget && !ctx.mem_pressure().should_spill() {
-        return self.absorb_build(chunk, ctx).await;
+        return self.absorb_build_with_hash(chunk, pre_hash_li, ctx).await;
       }
       let mut manager = match self.spill.take() {
         Some(manager) => manager,
@@ -319,8 +340,11 @@ impl<B: KvClient> HashJoinExec<B> {
           .partition_build_recorded(
             &mut manager,
             &mut buf_li,
-            &accumulated,
-            chunk_base,
+            BuildRecordInput {
+              chunk: &accumulated,
+              base: chunk_base,
+              pre_hash_li: None,
+            },
             ctx,
           )
           .await?;
@@ -335,7 +359,16 @@ impl<B: KvClient> HashJoinExec<B> {
           .ok_or(Error::WorkMemExceeded)?;
       }
       self
-        .partition_build_recorded(&mut manager, &mut buf_li, &chunk, chunk_base, ctx)
+        .partition_build_recorded(
+          &mut manager,
+          &mut buf_li,
+          BuildRecordInput {
+            chunk: &chunk,
+            base: chunk_base,
+            pre_hash_li,
+          },
+          ctx,
+        )
         .await?;
       self.parallel.remote_build_row_cnt = base;
       self.parallel.remote_build_buf_li = buf_li;
@@ -357,7 +390,16 @@ impl<B: KvClient> HashJoinExec<B> {
     };
     let mut buf_li = take(&mut self.parallel.remote_build_buf_li);
     let result = self
-      .partition_build_recorded(&mut manager, &mut buf_li, &chunk, base, ctx)
+      .partition_build_recorded(
+        &mut manager,
+        &mut buf_li,
+        BuildRecordInput {
+          chunk: &chunk,
+          base,
+          pre_hash_li,
+        },
+        ctx,
+      )
       .await;
     self.parallel.remote_build_buf_li = buf_li;
     self.parallel.remote_build_spill = Some(manager);
@@ -381,13 +423,20 @@ impl<B: KvClient> HashJoinExec<B> {
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     part_buf_li: &mut [Option<DataChunk>],
-    chunk: &DataChunk,
-    base: u32,
+    input: BuildRecordInput<'_>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    let BuildRecordInput {
+      chunk,
+      base,
+      pre_hash_li,
+    } = input;
     let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
     let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
-    let hash_li = self.hash_batch(chunk, &self.build_key_li, ctx).await?;
+    let hash_li = match pre_hash_li {
+      Some(hash_li) if hash_li.len() == chunk.row_len() => hash_li,
+      _ => self.hash_batch(chunk, &self.build_key_li, ctx).await?,
+    };
     for (index, hash) in hash_li.iter().enumerate() {
       ctx.tick(index)?;
       let part = match hash {
@@ -463,6 +512,16 @@ impl<B: KvClient> HashJoinExec<B> {
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    self.remote_probe_begin_with_hash(chunk, None, ctx).await
+  }
+
+  /// Probes one remote batch, reusing precomputed key hashes when available.
+  pub(crate) async fn remote_probe_begin_with_hash<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: DataChunk,
+    pre_hash_li: Option<Vec<Option<u64>>>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
     self.pending_probe = None;
     if self.grace_state.grace {
       let mut manager = match self.parallel.remote_probe_spill.take() {
@@ -474,7 +533,10 @@ impl<B: KvClient> HashJoinExec<B> {
       };
       let mut part_li: Vec<Vec<usize>> =
         vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
-      let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
+      let hash_li = match pre_hash_li {
+        Some(hash_li) if hash_li.len() == chunk.row_len() => hash_li,
+        _ => self.hash_batch(&chunk, &self.probe_key_li, ctx).await?,
+      };
       for (index, hash) in hash_li.iter().enumerate() {
         ctx.tick(index)?;
         let part = match hash {
@@ -513,7 +575,9 @@ impl<B: KvClient> HashJoinExec<B> {
       && key_li_is_col(&self.probe_key_li)
       && key_li_is_col(&self.build_key_li)
       && self.probe_key_li.len() == self.build_key_li.len();
-    let (hash_li, rf_applied) = if col_fast_path {
+    let (hash_li, rf_applied) = if let Some(hash_li) = pre_hash_li.filter(|h| h.len() == chunk.row_len()) {
+      (hash_li, false)
+    } else if col_fast_path {
       self.hash_batch_col_filtered(&chunk, &self.probe_key_li)?
     } else {
       (self.hash_batch(&chunk, &self.probe_key_li, ctx).await?, false)

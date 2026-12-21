@@ -24,7 +24,7 @@ use crate::{
       join_reply_channel, join_reply_tx,
     },
     plan::{ParallelAggDesc, map_error},
-    wire::{WireChunk, decode_groups, encode_groups},
+    wire::{SendChunk, decode_groups, encode_groups},
   },
   spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
@@ -121,11 +121,11 @@ impl ParallelAggRun {
         continue;
       }
       let sub_chunk = chunk.select(rows)?;
-      let wire_chunk = WireChunk::encode(&sub_chunk)?;
+      let send_chunk = SendChunk::from_chunk(sub_chunk)?;
       let peer = self.peer_li[slot];
       let job = ParallelJob::Chunk {
         job_id: self.job_id,
-        chunk: wire_chunk,
+        chunk: send_chunk,
       };
       let sent_ok = ctx.race_abort(self.client.send(peer, job)).await?;
       if !sent_ok {
@@ -474,7 +474,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
         });
       }
       ParallelJob::Chunk { job_id, chunk } => {
-        let chunk = match chunk.decode() {
+        let chunk = match chunk.into_chunk() {
           Ok(chunk) => chunk,
           Err(err) => {
             if let Some(mut job) = job.take() {

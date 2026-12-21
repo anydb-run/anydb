@@ -12,7 +12,7 @@ use hio::{
 
 use crate::parallel::{
   agg::run_agg_job, hash_join::{ParallelJoinDesc, run_join_job}, plan::ParallelAggDesc,
-  wire::WireChunk,
+  wire::SendChunk,
 };
 
 /// Capacity of the bounded request queue owned by each SQL worker core.
@@ -84,7 +84,7 @@ pub(crate) enum ParallelJob {
     /// Coordinator-local job identifier.
     job_id: u64,
     /// Rows already partitioned for this core.
-    chunk: WireChunk,
+    chunk: SendChunk,
   },
   /// Shuffles one encoded batch of partial groups to its final partition.
   Partial {
@@ -113,8 +113,10 @@ pub(crate) enum ParallelJob {
   JoinBuild {
     /// Coordinator-local job identifier.
     job_id: u64,
-    /// Encoded build batch.
-    chunk: WireChunk,
+    /// Transferred build batch.
+    chunk: SendChunk,
+    /// Precomputed key hashes from partition routing when available.
+    hash_li: Option<Vec<Option<u64>>>,
   },
   /// Seals the build side and builds the local join filter/table.
   JoinBuildDone {
@@ -125,8 +127,10 @@ pub(crate) enum ParallelJob {
   JoinProbe {
     /// Coordinator-local job identifier.
     job_id: u64,
-    /// Encoded probe batch.
-    chunk: WireChunk,
+    /// Transferred probe batch.
+    chunk: SendChunk,
+    /// Precomputed key hashes from partition routing when available.
+    hash_li: Option<Vec<Option<u64>>>,
   },
   /// Seals the probe side and streams trailing unmatched output.
   JoinProbeDone {
@@ -190,8 +194,8 @@ pub(crate) enum ParallelReply {
     job_id: u64,
     /// Dense index of the replying worker.
     worker: usize,
-    /// Encoded output batch when present.
-    chunk: Option<WireChunk>,
+    /// Transferred output batch when present.
+    chunk: Option<SendChunk>,
     /// Whether this is the final reply of the current request.
     last: bool,
   },

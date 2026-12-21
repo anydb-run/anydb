@@ -1,5 +1,8 @@
 use crate::parallel::PARALLEL_MIN_ROWS;
 
+/// Maximum in-flight probe batches queued per peer before draining replies.
+const PROBE_PIPELINE_DEPTH: usize = 3;
+
 impl<B: KvClient> HashJoinExec<B> {
   async fn parallel_dispatch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
@@ -29,7 +32,9 @@ impl<B: KvClient> HashJoinExec<B> {
     self.parallel.mode = None;
     self.parallel.out_li.clear();
     self.parallel.probe_done = false;
-    self.parallel.probe_wait = None;
+    self.parallel.probe_inflight_li.clear();
+    self.parallel.probe_inflight_total = 0;
+    self.parallel.probe_input_eof = false;
     self.parallel.finish_wait = None;
   }
 
@@ -52,17 +57,9 @@ impl<B: KvClient> HashJoinExec<B> {
       if let Some(chunk) = self.parallel.out_li.pop_front() {
         return Ok(Some(chunk));
       }
-      if let Some(wait) = self.parallel.probe_wait.as_ref() {
-        if wait.remain > 0 {
-          self.parallel_step_wait(ctx, false).await?;
-          continue;
-        }
-        self.parallel.probe_wait = None;
-        continue;
-      }
       if let Some(wait) = self.parallel.finish_wait.as_ref() {
         if wait.remain > 0 {
-          self.parallel_step_wait(ctx, true).await?;
+          self.parallel_step_finish_wait(ctx).await?;
           continue;
         }
         self.parallel.finish_wait = None;
@@ -83,22 +80,43 @@ impl<B: KvClient> HashJoinExec<B> {
         }
         return Ok(None);
       }
-      let next_chunk = {
-        let Some(probe) = self.probe.as_mut() else {
-          self.parallel_finish_probe_start(ctx).await?;
-          continue;
-        };
-        next_boxed(probe, ctx).await?
-      };
-      match next_chunk {
-        Some(chunk) => {
-          ctx.checkpoint().await?;
-          self.parallel_send_probe(chunk, ctx).await?;
-        }
-        None => {
-          self.parallel_finish_probe_start(ctx).await?;
-        }
+      self.parallel_drain_ready_probe_replies()?;
+      if let Some(chunk) = self.parallel.out_li.pop_front() {
+        return Ok(Some(chunk));
       }
+      let max_peer_inflight = self
+        .parallel
+        .probe_inflight_li
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(0);
+      if !self.parallel.probe_input_eof && max_peer_inflight < PROBE_PIPELINE_DEPTH {
+        let next_chunk = {
+          let Some(probe) = self.probe.as_mut() else {
+            self.parallel.probe_input_eof = true;
+            continue;
+          };
+          next_boxed(probe, ctx).await?
+        };
+        match next_chunk {
+          Some(chunk) => {
+            ctx.checkpoint().await?;
+            let chunk = self.parallel_coalesce_probe(chunk, ctx).await?;
+            self.parallel_send_probe(chunk, ctx).await?;
+          }
+          None => {
+            self.parallel.probe_input_eof = true;
+          }
+        }
+        continue;
+      }
+      if self.parallel.probe_inflight_total > 0 {
+        let reply = self.parallel_recv(ctx).await?;
+        self.parallel_apply_probe_reply(reply)?;
+        continue;
+      }
+      self.parallel_finish_probe_start(ctx).await?;
     }
   }
 
@@ -270,8 +288,13 @@ impl<B: KvClient> HashJoinExec<B> {
       }
     }
     self.parallel_build_barrier(&mut run, ctx).await?;
+    let peer_cnt = run.peer_li().len();
     self.parallel.mode = Some(mode);
+    self.parallel.probe_inflight_li = vec![0; peer_cnt];
+    self.parallel.probe_inflight_total = 0;
+    self.parallel.probe_input_eof = false;
     self.parallel.run = Some(run);
+    let first_probe = self.parallel_coalesce_probe(first_probe, ctx).await?;
     self.parallel_send_probe(first_probe, ctx).await?;
     Ok(true)
   }
@@ -282,17 +305,34 @@ impl<B: KvClient> HashJoinExec<B> {
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let wire = WireChunk::encode(&chunk)?;
+    let keep_local = self.kind.tracks_build_matches();
+    let (mut send, local_chunk) = if keep_local {
+      (Some(SendChunk::from_chunk_ref(&chunk)?), Some(chunk))
+    } else {
+      (Some(SendChunk::from_chunk(chunk)?), None)
+    };
     let job_id = run.job_id();
     let peer_li = run.peer_li().to_vec();
-    for peer in peer_li {
+    let last_idx = peer_li.len().saturating_sub(1);
+    for (idx, peer) in peer_li.into_iter().enumerate() {
+      let chunk_msg = if idx == last_idx {
+        send
+          .take()
+          .ok_or(Error::Invalid("broadcast build chunk missing"))?
+      } else {
+        send
+          .as_ref()
+          .ok_or(Error::Invalid("broadcast build chunk missing"))?
+          .clone()
+      };
       let job = ParallelJob::JoinBuild {
         job_id,
-        chunk: wire.clone(),
+        chunk: chunk_msg,
+        hash_li: None,
       };
       run.send(ctx, peer, job).await?;
     }
-    if self.kind.tracks_build_matches() {
+    if let Some(chunk) = local_chunk {
       let projected = self.project_build_chunk(chunk)?;
       self.absorb_build(projected, ctx).await?;
     }
@@ -311,6 +351,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let peer_cnt = run.peer_li().len();
     let hash_li = self.hash_batch(&chunk, &self.build_key_li, ctx).await?;
     let mut row_li = vec![Vec::new(); peer_cnt];
+    let mut part_hash_li: Vec<Vec<Option<u64>>> = vec![Vec::new(); peer_cnt];
     for (row, hash) in hash_li.iter().enumerate() {
       let target = match hash {
         Some(hash) => (hash % peer_cnt as u64) as usize,
@@ -319,25 +360,29 @@ impl<B: KvClient> HashJoinExec<B> {
       if let Some(rows) = row_li.get_mut(target) {
         rows.push(row);
       }
+      if let Some(hashes) = part_hash_li.get_mut(target) {
+        hashes.push(*hash);
+      }
     }
     let job_id = run.job_id();
     let peer_li = run.peer_li().to_vec();
-    for (target, rows) in row_li.iter().enumerate() {
+    for (target, (rows, hashes)) in row_li.into_iter().zip(part_hash_li).enumerate() {
       if rows.is_empty() {
         continue;
       }
       let Some(&peer) = peer_li.get(target) else {
         continue;
       };
-      let sub = chunk.select(rows)?;
-      let wire = WireChunk::encode(&sub)?;
+      let sub = chunk.select(&rows)?;
+      let send = SendChunk::from_chunk(sub)?;
       run
         .send(
           ctx,
           peer,
           ParallelJob::JoinBuild {
             job_id,
-            chunk: wire,
+            chunk: send,
+            hash_li: Some(hashes),
           },
         )
         .await?;
@@ -383,25 +428,60 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(())
   }
 
+  async fn parallel_coalesce_probe<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    mut chunk: DataChunk,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<DataChunk> {
+    while chunk.row_len() < DEFAULT_CHUNK_ROW_CNT {
+      let next_chunk = {
+        let Some(probe) = self.probe.as_mut() else {
+          self.parallel.probe_input_eof = true;
+          break;
+        };
+        next_boxed(probe, ctx).await?
+      };
+      match next_chunk {
+        Some(more) => {
+          ctx.checkpoint().await?;
+          if !more.is_empty() {
+            chunk.append(&more)?;
+          }
+        }
+        None => {
+          self.parallel.probe_input_eof = true;
+          break;
+        }
+      }
+    }
+    Ok(chunk)
+  }
+
   async fn parallel_send_probe<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    if chunk.is_empty() {
+      return Ok(());
+    }
     let Some(run) = self.parallel.run.take() else {
       return Err(Error::Invalid("parallel join run is inactive"));
     };
     let peer_li = run.peer_li().to_vec();
     let peer_cnt = peer_li.len();
     let job_id = run.job_id();
-    let mut sent = vec![false; peer_cnt];
-    let rows_li = if self.parallel.mode == Some(JoinShuffleMode::Broadcast) {
+    if self.parallel.probe_inflight_li.len() != peer_cnt {
+      self.parallel.probe_inflight_li.resize(peer_cnt, 0);
+    }
+    let (rows_li, hash_part_li) = if self.parallel.mode == Some(JoinShuffleMode::Broadcast) {
       let mut row_li = vec![Vec::new(); peer_cnt];
       shard_row_li(chunk.row_len(), peer_cnt, &mut row_li);
-      row_li
+      (row_li, None)
     } else {
       let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
       let mut row_li = vec![Vec::new(); peer_cnt];
+      let mut part_hash_li: Vec<Vec<Option<u64>>> = vec![Vec::new(); peer_cnt];
       for (row, hash) in hash_li.iter().enumerate() {
         let target = match hash {
           Some(hash) => (hash % peer_cnt as u64) as usize,
@@ -410,39 +490,40 @@ impl<B: KvClient> HashJoinExec<B> {
         if let Some(rows) = row_li.get_mut(target) {
           rows.push(row);
         }
+        if let Some(hashes) = part_hash_li.get_mut(target) {
+          hashes.push(*hash);
+        }
       }
-      row_li
+      (row_li, Some(part_hash_li))
     };
-    for (slot, rows) in rows_li.iter().enumerate() {
+    let mut hash_part_iter = hash_part_li.into_iter().flatten();
+    for (slot, rows) in rows_li.into_iter().enumerate() {
+      let hashes = hash_part_iter.next();
       if rows.is_empty() {
         continue;
       }
       let Some(&peer) = peer_li.get(slot) else {
         continue;
       };
-      let sub = chunk.select(rows)?;
-      let wire = WireChunk::encode(&sub)?;
+      let sub = chunk.select(&rows)?;
+      let send = SendChunk::from_chunk(sub)?;
       run
         .send(
           ctx,
           peer,
           ParallelJob::JoinProbe {
             job_id,
-            chunk: wire,
+            chunk: send,
+            hash_li: hashes,
           },
         )
         .await?;
-      if let Some(flag) = sent.get_mut(slot) {
-        *flag = true;
+      if let Some(cnt) = self.parallel.probe_inflight_li.get_mut(slot) {
+        *cnt = cnt.saturating_add(1);
       }
+      self.parallel.probe_inflight_total = self.parallel.probe_inflight_total.saturating_add(1);
     }
-    let remain = sent.iter().filter(|flag| **flag).count();
     self.parallel.run = Some(run);
-    self.parallel.probe_wait = (remain > 0).then_some(PeerWait {
-      sent,
-      done: vec![false; peer_cnt],
-      remain,
-    });
     Ok(())
   }
 
@@ -470,25 +551,69 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(())
   }
 
-  async fn parallel_step_wait<D: SqlDialect, P: SysViewHostSpi>(
+  fn parallel_drain_ready_probe_replies(&mut self) -> Result<()> {
+    while self.parallel.probe_inflight_total > 0 {
+      let Some(run) = self.parallel.run.as_mut() else {
+        return Err(Error::Invalid("parallel join run is inactive"));
+      };
+      let Some(reply) = run.try_recv()? else {
+        break;
+      };
+      self.parallel_apply_probe_reply(reply)?;
+    }
+    Ok(())
+  }
+
+  fn parallel_apply_probe_reply(&mut self, reply: ParallelReply) -> Result<()> {
+    let Some(run) = self.parallel.run.as_ref() else {
+      return Err(Error::Invalid("parallel join run is inactive"));
+    };
+    let job_id = run.job_id();
+    let peer_li = run.peer_li().to_vec();
+    match reply {
+      ParallelReply::JoinOut {
+        job_id: reply_job,
+        worker,
+        chunk,
+        last,
+      } if reply_job == job_id => {
+        let Some(slot) = peer_li.iter().position(|&peer| peer == worker) else {
+          return Err(Error::Invalid("parallel join reply from unknown worker"));
+        };
+        let inflight = self
+          .parallel
+          .probe_inflight_li
+          .get(slot)
+          .copied()
+          .unwrap_or(0);
+        if inflight == 0 {
+          return Err(Error::Invalid("parallel join probe reply from idle worker"));
+        }
+        if let Some(send) = chunk {
+          self.parallel.out_li.push_back(send.into_chunk()?);
+        }
+        if last {
+          if let Some(cnt) = self.parallel.probe_inflight_li.get_mut(slot) {
+            *cnt = cnt.saturating_sub(1);
+          }
+          self.parallel.probe_inflight_total = self.parallel.probe_inflight_total.saturating_sub(1);
+        }
+        Ok(())
+      }
+      _ => Err(Error::Invalid("unexpected parallel join probe reply")),
+    }
+  }
+
+  async fn parallel_step_finish_wait<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
-    finish: bool,
   ) -> Result<()> {
-    let Some(mut wait) = (if finish {
-      self.parallel.finish_wait.take()
-    } else {
-      self.parallel.probe_wait.take()
-    }) else {
+    let Some(mut wait) = self.parallel.finish_wait.take() else {
       return Ok(());
     };
     let reply = self.parallel_recv(ctx).await?;
-    let result = self.parallel_apply_reply(&mut wait, reply, finish);
-    if finish {
-      self.parallel.finish_wait = Some(wait);
-    } else {
-      self.parallel.probe_wait = Some(wait);
-    }
+    let result = self.parallel_apply_finish_reply(&mut wait, reply);
+    self.parallel.finish_wait = Some(wait);
     result
   }
 
@@ -509,11 +634,10 @@ impl<B: KvClient> HashJoinExec<B> {
     }
   }
 
-  fn parallel_apply_reply(
+  fn parallel_apply_finish_reply(
     &mut self,
     wait: &mut PeerWait,
     reply: ParallelReply,
-    finish: bool,
   ) -> Result<()> {
     let Some(run) = self.parallel.run.as_ref() else {
       return Err(Error::Invalid("parallel join run is inactive"));
@@ -531,10 +655,10 @@ impl<B: KvClient> HashJoinExec<B> {
           return Err(Error::Invalid("parallel join reply from unknown worker"));
         };
         if !wait.sent.get(slot).copied().unwrap_or(false) {
-          return Err(Error::Invalid("parallel join probe reply from idle worker"));
+          return Err(Error::Invalid("parallel join finish reply from idle worker"));
         }
-        if let Some(wire) = chunk {
-          self.parallel.out_li.push_back(wire.decode()?);
+        if let Some(send) = chunk {
+          self.parallel.out_li.push_back(send.into_chunk()?);
         }
         if last {
           wait.complete(slot);
@@ -548,11 +672,7 @@ impl<B: KvClient> HashJoinExec<B> {
         self.parallel_or_matched(&bits);
         Ok(())
       }
-      _ => Err(Error::Invalid(if finish {
-        "unexpected parallel join finish reply"
-      } else {
-        "unexpected parallel join probe reply"
-      })),
+      _ => Err(Error::Invalid("unexpected parallel join finish reply")),
     }
   }
 

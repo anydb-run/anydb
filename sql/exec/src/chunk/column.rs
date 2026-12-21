@@ -18,7 +18,7 @@ use super::DataChunk;
 use crate::error::{Error, Result};
 
 mod append;
-mod buf;
+pub(crate) mod buf;
 mod gather;
 use gather::{fixed_decimal_cache, fixed_decimal_cache_byte_len};
 use buf::{BitBuf, ByteBuf, FixedBuf, OwnedBuf, push_fixed_null};

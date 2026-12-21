@@ -8,6 +8,10 @@
 
 use core::mem;
 
+use bigdecimal::{
+  BigDecimal,
+  num_bigint::{BigInt, Sign},
+};
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -16,7 +20,7 @@ use crate::{
   datum::{Datum, OwnedDatum, SqlInterval},
   error::{Error, Result},
   json::JsonbDoc,
-  numeric::SqlDecimal,
+  numeric::{MAX_SMALL_SCALE, SqlDecimal},
   wire::{WireReader, WireWriter},
 };
 
@@ -48,6 +52,16 @@ const TAG_JSONB: u8 = 24;
 const TAG_INET: u8 = 25;
 const TAG_NUMERIC: u8 = 26;
 const TAG_ARRAY: u8 = 27;
+
+const NUMERIC_NAN: u8 = 0;
+const NUMERIC_INF: u8 = 1;
+const NUMERIC_NEG_INF: u8 = 2;
+const NUMERIC_SMALL: u8 = 3;
+const NUMERIC_BIG: u8 = 4;
+
+const SIGN_ZERO: u8 = 0;
+const SIGN_MINUS: u8 = 1;
+const SIGN_PLUS: u8 = 2;
 
 /// Appends one tagged binary datum to `out`.
 pub fn encode_datum(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
@@ -175,7 +189,29 @@ fn encode_datum_wire(value: Datum<'_>, w: &mut WireWriter) -> Result<()> {
     }
     Datum::Numeric(v) => {
       w.u8(TAG_NUMERIC);
-      w.display(v)?;
+      match v {
+        SqlDecimal::NaN => w.u8(NUMERIC_NAN),
+        SqlDecimal::Infinity => w.u8(NUMERIC_INF),
+        SqlDecimal::NegInfinity => w.u8(NUMERIC_NEG_INF),
+        SqlDecimal::Small(small) => {
+          w.u8(NUMERIC_SMALL);
+          w.i128(small.coef());
+          w.i16(small.scale());
+        }
+        SqlDecimal::Big(big) => {
+          let (unscaled, scale) = big.as_bigint_and_exponent();
+          let (sign, mag) = unscaled.to_bytes_be();
+          let sign_byte = match sign {
+            Sign::NoSign => SIGN_ZERO,
+            Sign::Minus => SIGN_MINUS,
+            Sign::Plus => SIGN_PLUS,
+          };
+          w.u8(NUMERIC_BIG);
+          w.u8(sign_byte);
+          w.i64(scale);
+          w.raw(&mag)?;
+        }
+      }
     }
     Datum::Array(v) => {
       w.u8(TAG_ARRAY);
@@ -267,12 +303,33 @@ fn decode_datum_wire(r: &mut WireReader<'_>) -> Result<OwnedDatum> {
       OwnedDatum::Inet(net)
     }
     TAG_NUMERIC => {
-      let text = r
-        .str_ref()
-        .map_err(|_| Error::Codec("numeric is not UTF-8"))?;
-      let num: SqlDecimal = text
-        .parse()
-        .map_err(|_| Error::Codec("numeric is invalid"))?;
+      let kind = r.u8().map_err(|_| Error::Codec("numeric kind"))?;
+      let num = match kind {
+        NUMERIC_NAN => SqlDecimal::NaN,
+        NUMERIC_INF => SqlDecimal::Infinity,
+        NUMERIC_NEG_INF => SqlDecimal::NegInfinity,
+        NUMERIC_SMALL => {
+          let coef = r.i128()?;
+          let scale = r.i16()?;
+          if !(0..=MAX_SMALL_SCALE).contains(&scale) {
+            return Err(Error::Codec("numeric small scale is invalid"));
+          }
+          SqlDecimal::small(coef, scale)
+        }
+        NUMERIC_BIG => {
+          let sign = match r.u8().map_err(|_| Error::Codec("numeric sign"))? {
+            SIGN_ZERO => Sign::NoSign,
+            SIGN_MINUS => Sign::Minus,
+            SIGN_PLUS => Sign::Plus,
+            _ => return Err(Error::Codec("numeric sign is invalid")),
+          };
+          let scale = r.i64()?;
+          let mag = r.raw()?;
+          let unscaled = BigInt::from_bytes_be(sign, mag);
+          SqlDecimal::finite(BigDecimal::new(unscaled, scale))
+        }
+        _ => return Err(Error::Codec("unknown numeric kind")),
+      };
       OwnedDatum::Numeric(num)
     }
     TAG_ARRAY => {

@@ -1,41 +1,269 @@
-//! Wire encoding of column batches and localized aggregate states.
+//! Zero-codec ownership transfer of column batches and localized aggregate states.
 
-use core::str::{FromStr, from_utf8};
+use std::sync::OnceLock;
 
-use anydb_base::{Error as BaseError, OwnedDatum, SqlType, decode_datum, encode_datum};
-use bigdecimal::BigDecimal;
+use anydb_base::{
+  Error as BaseError, OwnedDatum, SqlDecimal, SqlInterval, SqlType, decode_datum, encode_datum,
+};
+use jiff::Timestamp;
+use uuid::Uuid;
 
 use crate::{
   aggregate::{AggState, GroupState, GroupValueLi, PartialVar, SumDecimal, SumMode},
-  chunk::DataChunk,
+  chunk::{
+    DataChunk,
+    column::{
+      ColumnVec,
+      buf::{BitBuf, ByteBuf, FixedBuf, OwnedBuf},
+    },
+  },
   error::{Error, Result},
-  spill::{decode_chunk, encode_chunk_range},
 };
 
-/// Columnar batch encoded into a `Send` payload.
+/// One `Send`-safe column lane transferred across cores without datum boxing.
+///
+/// Native buffers move directly in `O(cols)` time; only the `!Send`
+/// [`ColumnVec::Owned`] fallback serializes its elements.
 #[derive(Clone)]
-pub(crate) struct WireChunk {
-  col_ty: Vec<SqlType>,
-  row_cnt: usize,
-  payload: Vec<u8>,
+enum SendLane {
+  Bool(BitBuf),
+  Int1(FixedBuf<i8>),
+  Int2(FixedBuf<i16>),
+  Int4(FixedBuf<i32>),
+  Int8(FixedBuf<i64>),
+  Uint1(FixedBuf<u8>),
+  Uint2(FixedBuf<u16>),
+  Uint4(FixedBuf<u32>),
+  Uint8(FixedBuf<u64>),
+  Float4(FixedBuf<f32>),
+  Float8(FixedBuf<f64>),
+  Date(FixedBuf<i32>),
+  Time(FixedBuf<i64>),
+  Timestamp(FixedBuf<Timestamp>),
+  Interval(FixedBuf<SqlInterval>),
+  Uuid(FixedBuf<Uuid>),
+  Int128(FixedBuf<i128>),
+  Uint128(FixedBuf<u128>),
+  TimeTz(FixedBuf<(i64, i32)>),
+  Oid(FixedBuf<u32>),
+  Decimal(FixedBuf<SqlDecimal>),
+  Decimal64 {
+    buf: FixedBuf<i64>,
+    scale: i16,
+  },
+  Decimal128 {
+    buf: FixedBuf<i128>,
+    scale: i16,
+  },
+  Text(ByteBuf),
+  Bytea(ByteBuf),
+  Jsonb(ByteBuf),
+  OwnedEncoded {
+    ty: SqlType,
+    row_cnt: usize,
+    payload: Vec<u8>,
+  },
 }
 
-impl WireChunk {
-  /// Encodes one selected batch without sharing core-local allocations.
-  pub(crate) fn encode(chunk: &DataChunk) -> Result<Self> {
-    let col_ty = chunk.col_ty().to_vec();
-    let row_cnt = chunk.row_len();
-    let payload = encode_chunk_range(&col_ty, chunk, 0, row_cnt)?;
-    Ok(Self {
-      col_ty,
-      row_cnt,
-      payload,
+impl SendLane {
+  /// Moves one physical lane into its `Send` carrier without per-row encoding.
+  fn from_col(col: ColumnVec) -> Result<Self> {
+    Ok(match col {
+      ColumnVec::Bool(buf) => Self::Bool(buf),
+      ColumnVec::Int1(buf) => Self::Int1(buf),
+      ColumnVec::Int2(buf) => Self::Int2(buf),
+      ColumnVec::Int4(buf) => Self::Int4(buf),
+      ColumnVec::Int8(buf) => Self::Int8(buf),
+      ColumnVec::Uint1(buf) => Self::Uint1(buf),
+      ColumnVec::Uint2(buf) => Self::Uint2(buf),
+      ColumnVec::Uint4(buf) => Self::Uint4(buf),
+      ColumnVec::Uint8(buf) => Self::Uint8(buf),
+      ColumnVec::Float4(buf) => Self::Float4(buf),
+      ColumnVec::Float8(buf) => Self::Float8(buf),
+      ColumnVec::Date(buf) => Self::Date(buf),
+      ColumnVec::Time(buf) => Self::Time(buf),
+      ColumnVec::Timestamp(buf) => Self::Timestamp(buf),
+      ColumnVec::Interval(buf) => Self::Interval(buf),
+      ColumnVec::Uuid(buf) => Self::Uuid(buf),
+      ColumnVec::Int128(buf) => Self::Int128(buf),
+      ColumnVec::Uint128(buf) => Self::Uint128(buf),
+      ColumnVec::TimeTz(buf) => Self::TimeTz(buf),
+      ColumnVec::Oid(buf) => Self::Oid(buf),
+      ColumnVec::Decimal(buf) => Self::Decimal(buf),
+      ColumnVec::Decimal64 { buf, scale, .. } => Self::Decimal64 { buf, scale },
+      ColumnVec::Decimal128 { buf, scale, .. } => Self::Decimal128 { buf, scale },
+      ColumnVec::Text(buf) => Self::Text(buf),
+      ColumnVec::Bytea(buf) => Self::Bytea(buf),
+      ColumnVec::Jsonb(buf) => Self::Jsonb(buf),
+      ColumnVec::Owned(buf) => encode_owned_lane(&buf)?,
     })
   }
 
-  /// Decodes the batch on the destination core.
-  pub(crate) fn decode(self) -> Result<DataChunk> {
-    decode_chunk(&self.col_ty, &self.payload, self.row_cnt)
+  /// Clones one physical lane into its `Send` carrier without per-row encoding.
+  fn from_col_ref(col: &ColumnVec) -> Result<Self> {
+    Ok(match col {
+      ColumnVec::Bool(buf) => Self::Bool(buf.clone()),
+      ColumnVec::Int1(buf) => Self::Int1(buf.clone()),
+      ColumnVec::Int2(buf) => Self::Int2(buf.clone()),
+      ColumnVec::Int4(buf) => Self::Int4(buf.clone()),
+      ColumnVec::Int8(buf) => Self::Int8(buf.clone()),
+      ColumnVec::Uint1(buf) => Self::Uint1(buf.clone()),
+      ColumnVec::Uint2(buf) => Self::Uint2(buf.clone()),
+      ColumnVec::Uint4(buf) => Self::Uint4(buf.clone()),
+      ColumnVec::Uint8(buf) => Self::Uint8(buf.clone()),
+      ColumnVec::Float4(buf) => Self::Float4(buf.clone()),
+      ColumnVec::Float8(buf) => Self::Float8(buf.clone()),
+      ColumnVec::Date(buf) => Self::Date(buf.clone()),
+      ColumnVec::Time(buf) => Self::Time(buf.clone()),
+      ColumnVec::Timestamp(buf) => Self::Timestamp(buf.clone()),
+      ColumnVec::Interval(buf) => Self::Interval(buf.clone()),
+      ColumnVec::Uuid(buf) => Self::Uuid(buf.clone()),
+      ColumnVec::Int128(buf) => Self::Int128(buf.clone()),
+      ColumnVec::Uint128(buf) => Self::Uint128(buf.clone()),
+      ColumnVec::TimeTz(buf) => Self::TimeTz(buf.clone()),
+      ColumnVec::Oid(buf) => Self::Oid(buf.clone()),
+      ColumnVec::Decimal(buf) => Self::Decimal(buf.clone()),
+      ColumnVec::Decimal64 { buf, scale, .. } => Self::Decimal64 {
+        buf: buf.clone(),
+        scale: *scale,
+      },
+      ColumnVec::Decimal128 { buf, scale, .. } => Self::Decimal128 {
+        buf: buf.clone(),
+        scale: *scale,
+      },
+      ColumnVec::Text(buf) => Self::Text(buf.clone()),
+      ColumnVec::Bytea(buf) => Self::Bytea(buf.clone()),
+      ColumnVec::Jsonb(buf) => Self::Jsonb(buf.clone()),
+      ColumnVec::Owned(buf) => encode_owned_lane(buf)?,
+    })
+  }
+
+  /// Restores the carrier into a destination-core [`ColumnVec`].
+  fn into_col(self) -> Result<ColumnVec> {
+    Ok(match self {
+      Self::Bool(buf) => ColumnVec::Bool(buf),
+      Self::Int1(buf) => ColumnVec::Int1(buf),
+      Self::Int2(buf) => ColumnVec::Int2(buf),
+      Self::Int4(buf) => ColumnVec::Int4(buf),
+      Self::Int8(buf) => ColumnVec::Int8(buf),
+      Self::Uint1(buf) => ColumnVec::Uint1(buf),
+      Self::Uint2(buf) => ColumnVec::Uint2(buf),
+      Self::Uint4(buf) => ColumnVec::Uint4(buf),
+      Self::Uint8(buf) => ColumnVec::Uint8(buf),
+      Self::Float4(buf) => ColumnVec::Float4(buf),
+      Self::Float8(buf) => ColumnVec::Float8(buf),
+      Self::Date(buf) => ColumnVec::Date(buf),
+      Self::Time(buf) => ColumnVec::Time(buf),
+      Self::Timestamp(buf) => ColumnVec::Timestamp(buf),
+      Self::Interval(buf) => ColumnVec::Interval(buf),
+      Self::Uuid(buf) => ColumnVec::Uuid(buf),
+      Self::Int128(buf) => ColumnVec::Int128(buf),
+      Self::Uint128(buf) => ColumnVec::Uint128(buf),
+      Self::TimeTz(buf) => ColumnVec::TimeTz(buf),
+      Self::Oid(buf) => ColumnVec::Oid(buf),
+      Self::Decimal(buf) => ColumnVec::Decimal(buf),
+      Self::Decimal64 { buf, scale } => ColumnVec::Decimal64 {
+        buf,
+        scale,
+        cache: OnceLock::new(),
+      },
+      Self::Decimal128 { buf, scale } => ColumnVec::Decimal128 {
+        buf,
+        scale,
+        cache: OnceLock::new(),
+      },
+      Self::Text(buf) => ColumnVec::Text(buf),
+      Self::Bytea(buf) => ColumnVec::Bytea(buf),
+      Self::Jsonb(buf) => ColumnVec::Jsonb(buf),
+      Self::OwnedEncoded {
+        ty,
+        row_cnt,
+        payload,
+      } => ColumnVec::Owned(decode_owned_lane(ty, row_cnt, &payload)?),
+    })
+  }
+}
+
+fn encode_owned_lane(buf: &OwnedBuf) -> Result<SendLane> {
+  let row_cnt = buf.value_li.len();
+  let mut payload = Vec::with_capacity(row_cnt.saturating_mul(16));
+  for value in &buf.value_li {
+    encode_datum(value.as_datum(), &mut payload).map_err(map_codec_err)?;
+  }
+  Ok(SendLane::OwnedEncoded {
+    ty: buf.ty,
+    row_cnt,
+    payload,
+  })
+}
+
+fn decode_owned_lane(ty: SqlType, row_cnt: usize, payload: &[u8]) -> Result<OwnedBuf> {
+  let mut out = OwnedBuf::with_capacity(ty, row_cnt);
+  let mut offset = 0usize;
+  for _ in 0..row_cnt {
+    out.push(take_datum(payload, &mut offset)?);
+  }
+  if offset != payload.len() {
+    return Err(Error::CorruptSpill(
+      "trailing bytes after encoded owned lane",
+    ));
+  }
+  Ok(out)
+}
+
+/// Columnar batch moved across cores with `O(cols)` native-buffer transfer.
+#[derive(Clone)]
+pub(crate) struct SendChunk {
+  col_ty: Vec<SqlType>,
+  col_li: Vec<SendLane>,
+  row_cnt: usize,
+  sel_row_li: Option<Vec<u32>>,
+}
+
+const _: fn() = || {
+  fn assert_send<T: Send>() {}
+  assert_send::<SendChunk>();
+};
+
+impl SendChunk {
+  /// Transfers ownership of one batch into a `Send` container without encoding native lanes.
+  pub(crate) fn from_chunk(chunk: DataChunk) -> Result<Self> {
+    let (col_ty, raw_col_li, row_cnt, sel_row_li) = chunk.into_parts();
+    let mut col_li = Vec::with_capacity(raw_col_li.len());
+    for col in raw_col_li {
+      col_li.push(SendLane::from_col(col)?);
+    }
+    Ok(Self {
+      col_ty,
+      col_li,
+      row_cnt,
+      sel_row_li,
+    })
+  }
+
+  /// Clones native lane buffers into a `Send` container when the caller retains `chunk`.
+  pub(crate) fn from_chunk_ref(chunk: &DataChunk) -> Result<Self> {
+    let col_ty = chunk.col_ty().to_vec();
+    let mut col_li = Vec::with_capacity(col_ty.len());
+    for col_idx in 0..col_ty.len() {
+      let lane = chunk.lane(col_idx).ok_or(Error::RowWidth)?;
+      col_li.push(SendLane::from_col_ref(lane)?);
+    }
+    Ok(Self {
+      col_ty,
+      col_li,
+      row_cnt: chunk.physical_row_len(),
+      sel_row_li: chunk.sel_row_li().map(<[u32]>::to_vec),
+    })
+  }
+
+  /// Moves the column buffers back into a destination-core [`DataChunk`].
+  pub(crate) fn into_chunk(self) -> Result<DataChunk> {
+    let mut col_li = Vec::with_capacity(self.col_li.len());
+    for lane in self.col_li {
+      col_li.push(lane.into_col()?);
+    }
+    DataChunk::from_lane_li(self.col_ty, col_li, self.row_cnt, self.sel_row_li)
   }
 }
 
@@ -279,9 +507,8 @@ fn encode_sum_parts(
   match dec {
     Some(dec) => {
       out.push(1);
-      let text = dec.to_big_decimal().to_string();
-      put_u32(out, text.len())?;
-      out.extend_from_slice(text.as_bytes());
+      let sql_dec = SqlDecimal::finite(dec.to_big_decimal());
+      encode_datum(anydb_base::Datum::Numeric(&sql_dec), out).map_err(map_codec_err)?;
     }
     None => out.push(0),
   }
@@ -305,11 +532,12 @@ fn decode_sum_parts(raw: &[u8], offset: &mut usize) -> Result<DecodedSumParts> {
   let dec = match take_u8(raw, offset)? {
     0 => None,
     1 => {
-      let len = take_u32(raw, offset)? as usize;
-      let bytes = take_slice(raw, offset, len)?;
-      let text = from_utf8(bytes).map_err(|_| Error::CorruptSpill("sum decimal is not UTF-8"))?;
-      let big =
-        BigDecimal::from_str(text).map_err(|_| Error::CorruptSpill("sum decimal is malformed"))?;
+      let OwnedDatum::Numeric(sql_dec) = take_datum(raw, offset)? else {
+        return Err(Error::CorruptSpill("sum decimal datum type mismatch"));
+      };
+      let big = sql_dec
+        .to_big_decimal()
+        .ok_or(Error::CorruptSpill("sum decimal is not finite"))?;
       Some(SumDecimal::from_big(big))
     }
     _ => return Err(Error::CorruptSpill("invalid sum decimal marker")),
