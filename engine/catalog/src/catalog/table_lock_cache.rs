@@ -227,10 +227,7 @@ pub(super) fn decode_guard(current: Option<&[u8]>) -> Result<Option<GuardState>>
 /// Returns `None` for malformed payloads so CDC consumers fall back to TiKV.
 #[must_use]
 pub fn decode_table_lock_guard_mask(raw: &[u8]) -> Option<u16> {
-  decode_guard(Some(raw))
-    .ok()
-    .flatten()
-    .map(|(_, mask)| mask)
+  decode_guard(Some(raw)).ok().flatten().map(|(_, mask)| mask)
 }
 
 /// Mode-mask bits that conflict with `mode`.

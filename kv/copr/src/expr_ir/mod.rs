@@ -5,8 +5,8 @@ mod sig;
 pub(crate) use sig::func_expr;
 use sig::{
   abs_sig, binary_sig, case_when_sig, cast_sig, cast_type_mod_affected, coalesce_sig,
-  compile_date_trunc_ts, compile_extract_ts, date_trunc_unit_micro, extract_unit_spec,
-  is_false_sig, is_null_sig, is_true_sig, null_eq_sig, unary_neg_sig,
+  compile_date_trunc_ts, compile_extract_ts, is_false_sig, is_null_sig, is_true_sig, null_eq_sig,
+  unary_neg_sig,
 };
 
 use std::cell::RefCell;
@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use anydb_base::{Error as BaseError, SqlType};
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, ParamValue, SchemaHint,
-  UnaryOp, is_tikv_pushable,
+  UnaryOp, date_trunc_ts_unit_micro, extract_ts_unit_spec, is_tikv_pushable,
 };
 use anydb_kv::{KvError, KvResult, numeric_field_type, wider_sql_type};
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
@@ -70,7 +70,6 @@ fn try_compile_temporal(
   ir: &ExprIr<'_>,
   root: ExprId,
   schema: &SchemaHint<'_>,
-  policy: EvalPolicy,
   memo: &KindMemo,
 ) -> KvResult<Option<tipb::Expr>> {
   let Some(ExprNode::FuncCall { id, arg_li }) = ir.node(root) else {
@@ -91,19 +90,16 @@ fn try_compile_temporal(
   if infer_kind(ir, *ts_id, schema, memo) != SqlType::Timestamp {
     return Ok(None);
   }
-  if is_tikv_pushable(ir, *ts_id, schema, policy).is_local() {
-    return Err(KvError::Coprocessor("expression must stay local"));
-  }
   let ts = compile_node(ir, *ts_id, schema, memo)?;
   let compiled = match id {
     FuncId::DateTruncTs => {
-      let Some(unit_micro) = date_trunc_unit_micro(unit) else {
+      let Some(unit_micro) = date_trunc_ts_unit_micro(unit) else {
         return Ok(None);
       };
       compile_date_trunc_ts(ts, unit_micro)
     }
     FuncId::ExtractTs => {
-      let Some((unit_micro, modulo)) = extract_unit_spec(unit) else {
+      let Some((unit_micro, modulo)) = extract_ts_unit_spec(unit) else {
         return Ok(None);
       };
       compile_extract_ts(ts, unit_micro, modulo)
@@ -121,9 +117,6 @@ pub fn compile_expr_ir(
   policy: EvalPolicy,
 ) -> KvResult<tipb::Expr> {
   let memo = RefCell::new(vec![None; ir.node_li().len()]);
-  if let Some(compiled) = try_compile_temporal(ir, root, schema, policy, &memo)? {
-    return Ok(compiled);
-  }
   if is_tikv_pushable(ir, root, schema, policy).is_local() {
     return Err(KvError::Coprocessor("expression must stay local"));
   }
@@ -453,6 +446,9 @@ fn compile_node(
       Ok(scalar(cast_sig(from, wire_kind(*to))?, *to, vec![child]))
     }
     ExprNode::FuncCall { id: func, arg_li } => {
+      if let Some(compiled) = try_compile_temporal(ir, id, schema, memo)? {
+        return Ok(compiled);
+      }
       let arg_id_li = ir
         .arg_slice(arg_li.clone())
         .ok_or(KvError::Coprocessor("function argument range is invalid"))?;
@@ -524,4 +520,3 @@ fn compile_param(value: Option<ParamValue<'_>>) -> KvResult<tipb::Expr> {
     ),
   })
 }
-

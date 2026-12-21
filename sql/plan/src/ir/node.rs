@@ -254,6 +254,8 @@ pub struct CoveringColSpec {
   pub col_id: ColId,
   /// Declared SQL type in the base table.
   pub sql_type: SqlType,
+  /// Declared numeric scale for `numeric(p, s)` columns.
+  pub numeric_scale: Option<u16>,
   /// Source inside the index entry, or `None` when the slot is unreferenced.
   pub source: Option<CoveringSource>,
 }

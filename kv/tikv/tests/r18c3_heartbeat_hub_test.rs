@@ -375,7 +375,7 @@ fn r18c3_transport_keyspace_isolation_and_clean_abort() -> TestResult {
               })),
             };
           }
-          BatchResp { cmd: None }
+          batch_h2::ok_batch_resp(&req)
         })
       }
     }))?;
@@ -400,6 +400,8 @@ fn r18c3_transport_keyspace_isolation_and_clean_abort() -> TestResult {
     let mut long_sys_txn =
       TiKvTxn::begin_at(long_sys_client, ttl_cfg(30), TimeoutBudget::empty(), 102).await?;
     long_sys_txn.ensure_primary(b"sys_long");
+    long_sys_txn.put(b"sys_long", b"v")?;
+    long_sys_txn.flush_chunk().await?;
 
     let short_pg_abort = AbortSource::new();
     let short_pg_client = transport
@@ -415,6 +417,8 @@ fn r18c3_transport_keyspace_isolation_and_clean_abort() -> TestResult {
     let mut long_pg_txn =
       TiKvTxn::begin_at(long_pg_client, ttl_cfg(30), TimeoutBudget::empty(), 202).await?;
     long_pg_txn.ensure_primary(b"pg_long");
+    long_pg_txn.put(b"pg_long", b"v")?;
+    long_pg_txn.flush_chunk().await?;
 
     assert_eq!(
       transport.heartbeat_hub_cnt(),
@@ -494,6 +498,7 @@ fn r18c3_concurrent_heartbeat_no_hol_blocking() -> TestResult {
     let mut slow_txn =
       TiKvTxn::begin_at(backend.clone(), ttl_cfg(30), TimeoutBudget::empty(), 1).await?;
     slow_txn.ensure_primary(b"slow");
+    slow_txn.lock(&[b"slow".to_vec()], true).await?;
 
     // Wait until the slow heartbeat RPC is actively blocked in flight.
     backend.slow_entered.notified().await;
@@ -501,6 +506,7 @@ fn r18c3_concurrent_heartbeat_no_hol_blocking() -> TestResult {
     let mut fast_txn =
       TiKvTxn::begin_at(backend.clone(), ttl_cfg(30), TimeoutBudget::empty(), 2).await?;
     fast_txn.ensure_primary(b"fast");
+    fast_txn.lock(&[b"fast".to_vec()], true).await?;
 
     for _ in 0..8 {
       sleep(Duration::from_millis(12)).await;
@@ -530,6 +536,7 @@ fn r18c3_notify_churn_does_not_starve_due_lease() -> TestResult {
     let mut long_txn =
       TiKvTxn::begin_at(backend.clone(), ttl_cfg(30), TimeoutBudget::empty(), 1).await?;
     long_txn.ensure_primary(b"long");
+    long_txn.lock(&[b"long".to_vec()], true).await?;
 
     let stop = Rc::new(Cell::new(false));
     let churn_backend = backend.clone();
@@ -542,6 +549,7 @@ fn r18c3_notify_churn_does_not_starve_due_lease() -> TestResult {
             .await;
         if let Ok(mut txn) = short_txn {
           txn.ensure_primary(b"short");
+          let _ = txn.lock(&[b"short".to_vec()], true).await;
           let _ = txn.rollback().await;
         }
         ts = ts.wrapping_add(1);

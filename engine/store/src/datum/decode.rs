@@ -53,6 +53,19 @@ pub(super) fn uint_datum(value: u64, pg_type: SqlType) -> Result<OwnedDatum> {
     SqlType::Oid => {
       OwnedDatum::Oid(u32::try_from(value).map_err(|_| Error::CorruptRow("oid out of range"))?)
     }
+    SqlType::Regproc
+    | SqlType::Regprocedure
+    | SqlType::Regoper
+    | SqlType::Regoperator
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regconfig
+    | SqlType::Regdictionary
+    | SqlType::Regnamespace
+    | SqlType::Regrole
+    | SqlType::Regcollation => OwnedDatum::Oid(
+      u32::try_from(value).map_err(|_| Error::CorruptRow("register type out of range"))?,
+    ),
     SqlType::Set64 => OwnedDatum::Uint8(value),
     _ => OwnedDatum::Uint8(value),
   })
@@ -66,8 +79,12 @@ pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     | SqlType::Char
     | SqlType::Varchar
     | SqlType::Clob
+    | SqlType::Cstring
     | SqlType::Unknown
     | SqlType::Json
+    | SqlType::Xml
+    | SqlType::MacAddr
+    | SqlType::MacAddr8
     | SqlType::Bit
     | SqlType::VarBit
     | SqlType::TsVector

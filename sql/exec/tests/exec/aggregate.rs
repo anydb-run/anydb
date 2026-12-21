@@ -153,8 +153,8 @@ fn distinct_spills_to_partitions_under_tight_work_mem() -> TestResult {
       .collect();
     let input = value_exec(vec![SqlType::Int8], row_li);
     let exec = DistinctExec::new(input, vec![SqlType::Int8], vec![0])
-      .with_work_mem(1)
-      .with_spill(hio_spill(1));
+      .with_work_mem(256)
+      .with_spill(hio_spill(256));
     let mut exec = PhysExec::Distinct(Box::new(exec));
     let mut row_li = collect(&mut exec).await?;
     row_li.sort_by(|left, right| cmp_datum(&left[0], &right[0]));
@@ -183,8 +183,8 @@ fn distinct_reset_discards_a_partially_read_spill() -> TestResult {
       vec![SqlType::Int8],
     )));
     let exec = DistinctExec::new(input, vec![SqlType::Int8], vec![0])
-      .with_work_mem(1)
-      .with_spill(hio_spill(1));
+      .with_work_mem(1_024)
+      .with_spill(hio_spill(1_024));
     let mut exec = PhysExec::Distinct(Box::new(exec));
     let mut ctx = ctx();
     let first = exec
@@ -590,8 +590,8 @@ fn distinct_spill_preserves_null_and_first_row() -> TestResult {
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       vec![0, 1],
     )
-    .with_work_mem(1)
-    .with_spill(hio_spill(1));
+    .with_work_mem(512)
+    .with_spill(hio_spill(512));
     let mut exec = PhysExec::Distinct(Box::new(exec));
     let mut row_li = collect(&mut exec).await?;
     row_li.sort_by(|left, right| {

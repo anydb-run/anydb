@@ -145,8 +145,8 @@ fn diag_fields_project_table_schema_and_datatype() {
 }
 
 #[test]
-fn into_more_than_one_row_raises_too_many_rows() {
-  let body = block(vec![RoutineStmt::Execute(Box::new(ExecuteStmt {
+fn into_more_than_one_row_takes_first_unless_strict() {
+  let non_strict = block(vec![RoutineStmt::Execute(Box::new(ExecuteStmt {
     source: SqlSource::Static("SELECT 1 UNION ALL SELECT 2".into()),
     arg_li: Vec::new(),
     into_li: vec![RoutinePlace::Variable("v".into())],
@@ -155,7 +155,22 @@ fn into_more_than_one_row_raises_too_many_rows() {
   let host = TestHost::with_row_li(vec![vec![OwnedDatum::Int8(1)], vec![OwnedDatum::Int8(2)]]);
   let mut vm = RoutineVm::new(host);
   bind(&mut vm, "v");
-  let err = block_on(vm.run(&body)).expect_err("two rows cannot fit one INTO target");
+  block_on(vm.run(&non_strict)).expect("non-strict INTO takes the first row");
+  assert_eq!(
+    vm.scope().lookup("v"),
+    Some(&VarValue::Scalar(OwnedDatum::Int8(1)))
+  );
+
+  let strict = block(vec![RoutineStmt::Execute(Box::new(ExecuteStmt {
+    source: SqlSource::Static("SELECT 1 UNION ALL SELECT 2".into()),
+    arg_li: Vec::new(),
+    into_li: vec![RoutinePlace::Variable("v".into())],
+    strict: true,
+  }))]);
+  let host = TestHost::with_row_li(vec![vec![OwnedDatum::Int8(1)], vec![OwnedDatum::Int8(2)]]);
+  let mut vm = RoutineVm::new(host);
+  bind(&mut vm, "v");
+  let err = block_on(vm.run(&strict)).expect_err("strict INTO rejects a second row");
   assert_eq!(err, Error::TooManyRows);
   assert_eq!(err.sqlstate(), Some(SqlState::TOO_MANY_ROWS));
 }

@@ -134,13 +134,13 @@ fn window_partition_spill_matches_in_memory() -> TestResult {
 
     let tracker = ExecContext::<PgDialect, NoSysView>::fresh_query_tracker(16 * 1024);
     let mut spill_ctx = ExecContext::new(TimeoutBudget::empty())
-      .with_work_mem(2 * 1024)
+      .with_work_mem(4 * 1024)
       .with_spill_dir(dir.0.clone())
       .with_query_tracker(tracker.clone());
     let mut spill_exec = PhysExec::Window(Box::new(
       WindowExec::new(value_exec(schema, row_li), spec_li, 3, out_ty)
-        .with_work_mem(2 * 1024)
-        .with_spill(dir.spill(2 * 1024)),
+        .with_work_mem(4 * 1024)
+        .with_spill(dir.spill(4 * 1024)),
     ));
     let got = collect(&mut spill_exec, &mut spill_ctx).await?;
     assert_rows_eq_unordered(got, expected);

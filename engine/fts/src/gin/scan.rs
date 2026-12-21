@@ -89,25 +89,30 @@ impl ShardedGin {
       return Ok(DocSet::new());
     }
     let mut out = DocSet::new();
-    self
+    let has_chunk = self
       .chunk_prefix_run(store, prefix, &mut out, budget)
       .await?;
-    self.delta_only_run(store, prefix, &mut out, budget).await?;
+    self
+      .delta_only_run(store, prefix, has_chunk, &mut out, budget)
+      .await?;
     Ok(out)
   }
 
   /// Streams the chunk rows of `prefix`, one lexeme run at a time.
+  ///
+  /// Returns whether the prefix has any compressed chunk row at all.
   async fn chunk_prefix_run(
     &self,
     store: &mut impl GinStore,
     prefix: &str,
     out: &mut DocSet,
     budget: TimeoutBudget,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     let span = self.key.chunk_prefix_span(prefix);
     let mut cursor = span.begin;
     let mut run_escaped = Vec::new();
     let mut run: BTreeMap<u64, RoaringBitmap> = BTreeMap::new();
+    let mut has_chunk = false;
     loop {
       let page = store
         .scan(&cursor, span.end.as_deref(), SCAN_PAGE, budget)
@@ -118,6 +123,7 @@ impl ShardedGin {
       let short = page.len() < SCAN_PAGE as usize;
       cursor = next_key(last_key);
       for (key, value) in page {
+        has_chunk = true;
         let (escaped, chunk) = self
           .key
           .parse_chunk_key(&key)
@@ -143,7 +149,7 @@ impl ShardedGin {
         .overlay_run(store, &run_escaped, run, out, budget)
         .await?;
     }
-    Ok(())
+    Ok(has_chunk)
   }
 
   /// Overlays one lexeme's deltas onto its chunk run and merges it into `out`.
@@ -173,6 +179,7 @@ impl ShardedGin {
     &self,
     store: &mut impl GinStore,
     prefix: &str,
+    has_chunk: bool,
     out: &mut DocSet,
     budget: TimeoutBudget,
   ) -> Result<()> {
@@ -195,7 +202,7 @@ impl ShardedGin {
         if !run.is_empty() && escaped != run_escaped.as_slice() {
           let done = mem::take(&mut run);
           self
-            .merge_delta_only(store, &run_escaped, done, out, budget)
+            .merge_delta_only(store, &run_escaped, (done, has_chunk), out, budget)
             .await?;
         }
         if run.is_empty() {
@@ -210,7 +217,7 @@ impl ShardedGin {
     }
     if !run.is_empty() {
       self
-        .merge_delta_only(store, &run_escaped, run, out, budget)
+        .merge_delta_only(store, &run_escaped, (run, has_chunk), out, budget)
         .await?;
     }
     Ok(())
@@ -221,19 +228,22 @@ impl ShardedGin {
     &self,
     store: &mut impl GinStore,
     escaped: &[u8],
-    run: BTreeMap<u64, DeltaOverlay>,
+    delta: (BTreeMap<u64, DeltaOverlay>, bool),
     out: &mut DocSet,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    // A lexeme with a chunk row was overlaid by the chunk walk, so its deltas
-    // are already part of `out`. One bounded probe keeps the check independent
-    // of how many lexemes the prefix covers.
-    let span = self.key.chunk_escaped_span(escaped);
-    let probe = store
-      .scan(&span.begin, span.end.as_deref(), 1, budget)
-      .await?;
-    if !probe.is_empty() {
-      return Ok(());
+    let (run, has_chunk) = delta;
+    if has_chunk {
+      // A lexeme with a chunk row was overlaid by the chunk walk, so its
+      // deltas are already part of `out`. One bounded probe keeps the check
+      // independent of how many lexemes the prefix covers.
+      let span = self.key.chunk_escaped_span(escaped);
+      let probe = store
+        .scan(&span.begin, span.end.as_deref(), 1, budget)
+        .await?;
+      if !probe.is_empty() {
+        return Ok(());
+      }
     }
     for (chunk, delta) in run {
       let mut bitmap = RoaringBitmap::new();

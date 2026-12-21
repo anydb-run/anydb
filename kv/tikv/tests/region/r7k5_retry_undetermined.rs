@@ -98,7 +98,7 @@ fn retry_mode_refresh_backoff_converges_and_respects_budget_and_abort() -> TestR
       Rc::new(move |seq, _| {
         Box::pin(async move {
           match seq {
-            1 | 2 => vec![make_pd_region(2, &[], &[], 2, None)],
+            1 | 2 | 4 => vec![make_pd_region(2, &[], &[], 2, None)],
             _ => vec![ready_pd_region(2, &[], &[], 2)],
           }
         })

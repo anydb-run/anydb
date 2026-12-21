@@ -436,18 +436,23 @@ impl TiKvClient {
     Ok(())
   }
 
-  pub(super) async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    let physical_li: Vec<Vec<u8>> = req
+  pub(super) async fn pessimistic_rollback(&self, mut req: RollbackReq) -> KvResult<()> {
+    req.key_li = req
       .key_li
       .iter()
       .map(|key| self.keyspace.pack_key(key))
       .collect();
+    self.pessimistic_rollback_physical(req).await
+  }
+
+  /// Rolls back pessimistic locks whose keys are already physical.
+  pub(super) async fn pessimistic_rollback_physical(&self, req: RollbackReq) -> KvResult<()> {
     let start_ts = req.start_ts;
     let for_update_ts = req.for_update_ts;
     let budget = req.budget;
     run_key_regroup(
       self,
-      physical_li,
+      req.key_li,
       budget,
       PESSIMISTIC_ROLLBACK_LABEL,
       |meta, key_li| {

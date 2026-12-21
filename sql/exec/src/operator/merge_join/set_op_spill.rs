@@ -98,11 +98,14 @@ struct SetOpPartWriter {
   key_col_li: Vec<usize>,
   key_buf: Vec<u8>,
   buf_li: Vec<Vec<DataRow>>,
+  buf_byte_li: Vec<usize>,
+  buf_byte: usize,
+  budget: usize,
   depth: u8,
 }
 
 impl SetOpPartWriter {
-  fn new(out_ty: Vec<SqlType>, depth: u8) -> Self {
+  fn new(out_ty: Vec<SqlType>, depth: u8, budget: usize) -> Self {
     let key_col_li = (0..out_ty.len()).collect();
     let buf_li = (0..usize::from(DISTINCT_PART_CNT))
       .map(|_| Vec::new())
@@ -112,6 +115,9 @@ impl SetOpPartWriter {
       key_col_li,
       key_buf: Vec::new(),
       buf_li,
+      buf_byte_li: vec![0; usize::from(DISTINCT_PART_CNT)],
+      buf_byte: 0,
+      budget,
       depth,
     }
   }
@@ -122,15 +128,25 @@ impl SetOpPartWriter {
     row: DataRow,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    let row_byte = row_work_mem_byte(&row);
+    if self.buf_byte.saturating_add(row_byte) > self.budget {
+      self.flush_all(manager, ctx).await?;
+    }
     encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
     let part = setop_partition(&self.key_buf, self.depth);
+    let mut part_byte = self.buf_byte_li.get(part).copied().unwrap_or(0);
     let full = {
       let Some(buf) = self.buf_li.get_mut(part) else {
         return Ok(());
       };
       buf.push(row);
-      buf.len() >= DISTINCT_SPILL_BATCH_ROW_CNT
+      part_byte = part_byte.saturating_add(row_byte);
+      self.buf_byte = self.buf_byte.saturating_add(row_byte);
+      buf.len() >= DISTINCT_SPILL_BATCH_ROW_CNT || part_byte > self.budget
     };
+    if let Some(slot) = self.buf_byte_li.get_mut(part) {
+      *slot = part_byte;
+    }
     if full && let Ok(part_u16) = u16::try_from(part) {
       self.flush_part(manager, part_u16, ctx).await?;
     }
@@ -150,6 +166,12 @@ impl SetOpPartWriter {
       return Ok(());
     }
     let row_li = take(buf);
+    let part_byte = self
+      .buf_byte_li
+      .get_mut(usize::from(part))
+      .map(take)
+      .unwrap_or(0);
+    self.buf_byte = self.buf_byte.saturating_sub(part_byte);
     let chunk = DataChunk::from_owned_row_li(self.out_ty.clone(), row_li)?;
     manager
       .write_run(part, &chunk, RunFilterKind::None, ctx)
@@ -158,6 +180,15 @@ impl SetOpPartWriter {
   }
 
   async fn finish<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+    &mut self,
+    manager: &mut SpillManager<SpillBackend>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    self.flush_all(manager, ctx).await?;
+    Ok(())
+  }
+
+  async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,
@@ -179,7 +210,10 @@ struct SetOpSpillSeed {
   right_exhausted: bool,
 }
 
-type SpillPair = (SpillManager<SpillBackend>, Option<SpillManager<SpillBackend>>);
+type SpillPair = (
+  SpillManager<SpillBackend>,
+  Option<SpillManager<SpillBackend>>,
+);
 
 impl<B: KvClient> SetOpExec<B> {
   fn acquire_spill_pair<D: SqlDialect, P: SysViewHostSpi>(
@@ -243,7 +277,8 @@ impl<B: KvClient> SetOpExec<B> {
   ) -> Result<()> {
     let need_right = self.kind != SetOpKind::Union;
     let (mut left_spill, mut right_spill) = self.acquire_spill_pair(need_right, ctx)?;
-    let mut left_writer = SetOpPartWriter::new(self.out_ty.clone(), 0);
+    let budget = effective_work_mem(self.work_mem, ctx);
+    let mut left_writer = SetOpPartWriter::new(self.out_ty.clone(), 0, budget);
     let left_exec = (!seed.left_exhausted).then_some(self.left.as_mut());
     Self::drain_into_writer(
       &mut left_writer,
@@ -260,7 +295,7 @@ impl<B: KvClient> SetOpExec<B> {
       let Some(right_mgr) = right_spill.as_mut() else {
         return Err(Error::WorkMemExceeded);
       };
-      let mut right_writer = SetOpPartWriter::new(self.out_ty.clone(), 0);
+      let mut right_writer = SetOpPartWriter::new(self.out_ty.clone(), 0, budget);
       Self::drain_into_writer(
         &mut right_writer,
         right_mgr,
@@ -328,7 +363,8 @@ impl<B: KvClient> SetOpExec<B> {
       .left_spill
       .part_reader_li(part, &self.out_ty, None, ctx)
       .await?;
-    let mut left_writer = SetOpPartWriter::new(self.out_ty.clone(), next_depth);
+    let budget = effective_work_mem(self.work_mem, ctx);
+    let mut left_writer = SetOpPartWriter::new(self.out_ty.clone(), next_depth, budget);
     for reader in &mut left_reader_li {
       while let Some(row) = reader.next_row(ctx).await? {
         ctx.checkpoint().await?;
@@ -339,13 +375,12 @@ impl<B: KvClient> SetOpExec<B> {
     left_writer.finish(&mut new_left, ctx).await?;
     frame.left_spill.drop_part(part);
 
-    if let (Some(old_right), Some(new_right_mgr)) =
-      (frame.right_spill.as_mut(), new_right.as_mut())
+    if let (Some(old_right), Some(new_right_mgr)) = (frame.right_spill.as_mut(), new_right.as_mut())
     {
       let mut right_reader_li = old_right
         .part_reader_li(part, &self.out_ty, None, ctx)
         .await?;
-      let mut right_writer = SetOpPartWriter::new(self.out_ty.clone(), next_depth);
+      let mut right_writer = SetOpPartWriter::new(self.out_ty.clone(), next_depth, budget);
       for reader in &mut right_reader_li {
         while let Some(row) = reader.next_row(ctx).await? {
           ctx.checkpoint().await?;
@@ -466,6 +501,13 @@ impl<B: KvClient> SetOpExec<B> {
               }
               state.part_mem_byte = next_byte;
               state.part_seen.insert(state.key_buf.clone());
+              let row_byte = row_work_mem_byte(&row);
+              let next_row_byte = state.part_mem_byte.saturating_add(row_byte);
+              if next_row_byte > budget || mem_guard.grow(row_byte).is_err() {
+                overflow = true;
+                break 'dedup_left;
+              }
+              state.part_mem_byte = next_row_byte;
               state.out_li.push(row);
             }
           }
@@ -508,7 +550,7 @@ impl<B: KvClient> SetOpExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
-    let budget = self.work_mem.min(ctx.work_mem).max(1);
+    let budget = effective_work_mem(self.work_mem, ctx);
     let key_col_li: Vec<usize> = (0..self.out_ty.len()).collect();
     loop {
       ctx.checkpoint().await?;

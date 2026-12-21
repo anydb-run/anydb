@@ -278,17 +278,21 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
     }
     let mut cursor = self.host.open_cursor(sql.as_str(), &arg_li).await?;
     let row = cursor.next_row().await;
-    // PostgreSQL raises `TOO_MANY_ROWS` as soon as a second row exists, whether
-    // or not the statement is `STRICT`.
-    let extra = match &row {
-      Ok(Some(_)) => cursor.next_row().await,
-      _ => Ok(None),
+    // Only `INTO STRICT` probes for a second row; a non-strict `INTO` takes
+    // the first row and discards the rest.
+    let extra = if execute.strict {
+      match &row {
+        Ok(Some(_)) => cursor.next_row().await,
+        _ => Ok(None),
+      }
+    } else {
+      Ok(None)
     };
     let closed = self.host.close_cursor(cursor).await;
     let row = row?;
     let extra = extra?;
     closed?;
-    if extra.is_some() {
+    if execute.strict && extra.is_some() {
       return Err(Error::TooManyRows);
     }
     match row {

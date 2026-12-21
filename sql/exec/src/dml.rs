@@ -14,9 +14,7 @@ use anydb_autoid::{AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   ColId, HandleKind, IndexId, LockStrength, LockWait, OwnedDatum, SqlType, TimeoutBudget,
 };
-use anydb_index::{
-  ExprPlan, Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow, compile_expr,
-};
+use anydb_index::{Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow, compile_expr};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{MergeMatch, ParamRef};
@@ -33,7 +31,7 @@ use crate::{
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
-  expr::{Predicate, ScalarExpr, as_bool},
+  expr::{Predicate, ScalarExpr},
   operator::{ExecutorMeta, PhysExec, collect_work_mem_async},
   runtime_filter::canonical_encode,
   scan::{datum_to_i64, encode_pk_handle_for_col_li, project_row},

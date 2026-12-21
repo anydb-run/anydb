@@ -268,16 +268,23 @@ impl<B: KvClient> InsertExec<B> {
       (Some(col_li), None) => Some(col_li).filter(|col_li| !col_li.is_empty()),
       (None, _) => None,
     };
+    // A routed child owns its own index identifiers, so map every parent
+    // arbiter index id onto the matching child index before probing.
+    let arbiter_index_li = if routed.is_some() {
+      remap_arbiter_index_li(self.store.meta(), store.meta(), &self.arbiter_index_li)
+    } else {
+      self.arbiter_index_li.clone()
+    };
     let mut sorted_pk = pk_col_li.clone();
     sorted_pk.sort_unstable();
     sorted_pk.dedup();
     let pk_arbiter = match column_arbiter {
-      None => self.arbiter_index_li.is_empty(),
-      Some(col_li) => self.arbiter_index_li.is_empty() && col_li == sorted_pk.as_slice(),
+      None => arbiter_index_li.is_empty(),
+      Some(col_li) => arbiter_index_li.is_empty() && col_li == sorted_pk.as_slice(),
     };
     let arbiter = match column_arbiter {
-      Some(col_li) if self.arbiter_index_li.is_empty() => ArbiterFilter::Column(col_li),
-      _ if !self.arbiter_index_li.is_empty() => ArbiterFilter::Index(&self.arbiter_index_li),
+      Some(col_li) if arbiter_index_li.is_empty() => ArbiterFilter::Column(col_li),
+      _ if !arbiter_index_li.is_empty() => ArbiterFilter::Index(&arbiter_index_li),
       _ => ArbiterFilter::All,
     };
     // The arbiter is probed first: a match skips the whole insert, so an
@@ -308,7 +315,7 @@ impl<B: KvClient> InsertExec<B> {
     {
       return Ok(Some((found.0, found.1)));
     }
-    if column_arbiter.is_none() && self.arbiter_index_li.is_empty() {
+    if column_arbiter.is_none() && arbiter_index_li.is_empty() {
       // A targetless conflict clause absorbs any constraint; there is no
       // remaining non-arbiter constraint to report.
       return Ok(None);
@@ -318,8 +325,8 @@ impl<B: KvClient> InsertExec<B> {
       return Err(Error::DuplicateKey);
     }
     let non_arbiter = match column_arbiter {
-      Some(col_li) if self.arbiter_index_li.is_empty() => ArbiterFilter::NonColumn(col_li),
-      _ if !self.arbiter_index_li.is_empty() => ArbiterFilter::NonIndex(&self.arbiter_index_li),
+      Some(col_li) if arbiter_index_li.is_empty() => ArbiterFilter::NonColumn(col_li),
+      _ if !arbiter_index_li.is_empty() => ArbiterFilter::NonIndex(&arbiter_index_li),
       _ => ArbiterFilter::All,
     };
     if unique_conflict_detail(
@@ -731,4 +738,39 @@ fn project_into(
         .unwrap_or(OwnedDatum::Null)
     })
     .collect()
+}
+
+/// Maps parent arbiter index identifiers onto a routed partition child.
+///
+/// ATTACH PARTITION inherits indexes under fresh child identifiers while
+/// preserving their names, so the parent ids carried by the bound conflict
+/// plan never address the child's probes directly.
+fn remap_arbiter_index_li(
+  parent: &anydb_catalog::TableMeta,
+  child: &anydb_catalog::TableMeta,
+  parent_index_li: &[IndexId],
+) -> Vec<IndexId> {
+  let mut out = Vec::with_capacity(parent_index_li.len());
+  for parent_index_id in parent_index_li {
+    let Some(parent_idx) = parent
+      .index_li
+      .iter()
+      .find(|index| index.index_id == *parent_index_id)
+    else {
+      continue;
+    };
+    let Some(child_idx) = child.index_li.iter().find(|index| {
+      index.unique
+        && index
+          .name
+          .as_str()
+          .eq_ignore_ascii_case(parent_idx.name.as_str())
+    }) else {
+      continue;
+    };
+    out.push(child_idx.index_id);
+  }
+  out.sort_unstable();
+  out.dedup();
+  out
 }

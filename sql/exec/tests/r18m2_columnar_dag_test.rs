@@ -313,6 +313,64 @@ fn columnar_copr_chunk_of_decodes_all_fixed_width_int_family_types() -> TestResu
   Ok(())
 }
 
+#[test]
+fn columnar_copr_chunk_of_decodes_unsigned_wire_lanes() -> TestResult {
+  fn encode_u64_li(value_li: &[u64]) -> Vec<u8> {
+    let raw: Vec<[u8; 8]> = value_li.iter().map(|value| value.to_le_bytes()).collect();
+    let ref_li: Vec<&[u8]> = raw.iter().map(<[u8; 8]>::as_slice).collect();
+    encode_fixed_col(&ref_li, &[1])
+  }
+
+  let mut row_data = Vec::new();
+  row_data.extend_from_slice(&encode_u64_li(&[u64::MAX, 123, 0]));
+  row_data.extend_from_slice(&encode_u64_li(&[1, 99, 0]));
+  row_data.extend_from_slice(&encode_u64_li(&[7, u64::MAX, i64::MAX as u64]));
+  row_data.extend_from_slice(&encode_u64_li(&[u64::from(u32::MAX), u64::MAX, 0]));
+
+  let fields = vec![
+    field_type(SqlType::Uint8),
+    field_type(SqlType::Uint8),
+    field_type(SqlType::Uint8),
+    field_type(SqlType::Uint8),
+  ];
+  let mut batch = CoprBatch::default();
+  decode_select(&mut batch, &wrap_chunk(row_data), &fields)?;
+  assert!(batch.is_columnar());
+
+  let out_ty = [
+    SqlType::Uint8,
+    SqlType::Bool,
+    SqlType::Int8,
+    SqlType::Uint4,
+  ];
+  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), &out_ty, &[], &[])?;
+  assert_eq!(chunk.row_len(), 3);
+  assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Uint8(u64::MAX)));
+  assert_eq!(chunk.owned(1, 0), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 0), Some(OwnedDatum::Uint8(0)));
+  assert_eq!(chunk.owned(0, 1), Some(OwnedDatum::Bool(true)));
+  assert_eq!(chunk.owned(1, 1), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 1), Some(OwnedDatum::Bool(false)));
+  assert_eq!(chunk.owned(0, 2), Some(OwnedDatum::Int8(7)));
+  assert_eq!(chunk.owned(1, 2), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 2), Some(OwnedDatum::Int8(i64::MAX)));
+  assert_eq!(
+    chunk.owned(0, 3),
+    Some(OwnedDatum::Uint4(u32::MAX))
+  );
+  assert_eq!(chunk.owned(1, 3), Some(OwnedDatum::Null));
+  assert_eq!(chunk.owned(2, 3), Some(OwnedDatum::Uint4(0)));
+
+  let mut overflow = CoprBatch::default();
+  decode_select(
+    &mut overflow,
+    &wrap_chunk(encode_u64_li(&[u64::from(u32::MAX) + 1, 0, 0])),
+    &[field_type(SqlType::Uint8)],
+  )?;
+  assert!(copr_chunk_slice(&overflow, 0, overflow.row_cnt(), &[SqlType::Uint4], &[], &[]).is_err());
+  Ok(())
+}
+
 /// Mock client serving one large columnar batch once and recording `range_li`.
 struct ColumnarBatchClient {
   inner: MockTiKvClient,

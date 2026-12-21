@@ -604,6 +604,7 @@ pub fn build_covering_scan_plan(req: &CoveringCheck<'_>) -> Option<CoveringScanP
     col_li.push(CoveringColSpec {
       col_id,
       sql_type,
+      numeric_scale: req.table.column(col_id).and_then(|col| col.numeric_scale()),
       source,
     });
   }
@@ -615,4 +616,3 @@ pub fn build_covering_scan_plan(req: &CoveringCheck<'_>) -> Option<CoveringScanP
     needs_include,
   })
 }
-

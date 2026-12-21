@@ -263,15 +263,17 @@ where
         let lookup_key = retry_key.unwrap_or(meta_now.start_key.as_slice());
         match resolve_next_route(cache, meta_now.id, lookup_key, round, refresh_ref).await {
           NextRoute::Ready(next) => {
-            *current_ref.borrow_mut() = (*next).clone();
-            needs_refresh_ref.set(false);
-            if pending_regroup_ref.get() {
-              pending_regroup_ref.set(false);
+            if regroup_on_split
+              && (pending_regroup_ref.replace(false) || region_changed(&meta_now, &next))
+            {
+              needs_refresh_ref.set(false);
               return Err(RetryFailure::new(
                 RetryClass::Fatal,
                 KvError::RegionError("region split needs regroup"),
               ));
             }
+            *current_ref.borrow_mut() = (*next).clone();
+            needs_refresh_ref.set(false);
           }
           NextRoute::RetryLater { class, error } => {
             return Err(RetryFailure::new(class, error));
@@ -327,14 +329,14 @@ where
           let lookup_key = retry_key.unwrap_or(meta_now.start_key.as_slice());
           match resolve_next_route(cache, meta_now.id, lookup_key, round, refresh_ref).await {
             NextRoute::Ready(next) => {
-              *current_ref.borrow_mut() = (*next).clone();
-              needs_refresh_ref.set(false);
-              if regroup_on_split && is_split {
+              if regroup_on_split && (is_split || region_changed(&meta_now, &next)) {
                 return Err(RetryFailure::new(
                   RetryClass::Fatal,
                   KvError::RegionError("region split needs regroup"),
                 ));
               }
+              *current_ref.borrow_mut() = (*next).clone();
+              needs_refresh_ref.set(false);
               Err(RetryFailure::new(class, terminal_region_error(class)))
             }
             NextRoute::RetryLater {
@@ -356,6 +358,19 @@ where
     Ok(value) => Ok(value),
     Err(error) => Err(map_retry_error(error)),
   }
+}
+
+
+/// Whether a refreshed route changed identity, bounds or split version.
+///
+/// TiKV silently truncates a forward scan to the region end, so any topology
+/// change must force the caller to regroup instead of resuming past rows the
+/// new region does not cover.
+fn region_changed(old: &RegionMeta, new: &RegionMeta) -> bool {
+  old.id != new.id
+    || old.start_key != new.start_key
+    || old.end_key != new.end_key
+    || old.epoch.version != new.epoch.version
 }
 
 /// Unwraps an expired budget reported by the shared retry loop.

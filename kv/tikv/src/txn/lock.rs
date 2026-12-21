@@ -2,7 +2,9 @@
 
 use std::{mem::take, time::Instant};
 
-use anydb_base::{AbortableBackoff, Error, ExpBackoff, TimeoutBudget, TimeoutKind};
+use anydb_base::{
+  AbortableBackoff, Error, ExpBackoff, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind,
+};
 use anydb_grpc::sched::BACKGROUND_GROUP;
 use hio::{sync::AbortSource, try_spawn_local_in};
 use ihash::{HashMap, HashMapExt};
@@ -124,13 +126,11 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       .ok_or(KvError::RegionError("pessimistic lock without primary"))?;
     let first_lock = self.state.lock_li.is_empty();
     // A reentrant key still reaches the backend so a server-side lock loss is
-    // detected, but it is excluded from cancellation cleanup: a sibling region
-    // failure must never release a lock this transaction already held.
-    // Shared-to-exclusive upgrades count as new because they change strength.
-    let new_mask: Vec<bool> = key_li
-      .iter()
-      .map(|key| !self.state.has_lock(key) || (!is_shared && self.state.is_shared_lock(key)))
-      .collect();
+    // detected, but every key this transaction already holds, including a
+    // shared lock being upgraded to exclusive, is excluded from cancellation
+    // cleanup: `PessimisticRollback` would otherwise delete the outer shared
+    // lock completely because TiKV cannot downgrade it back to shared.
+    let new_mask: Vec<bool> = key_li.iter().map(|key| !self.state.has_lock(key)).collect();
     let request_key_li: Vec<Vec<u8>> = key_li
       .iter()
       .zip(&new_mask)
@@ -195,7 +195,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         self.state.start_ts,
         self.state.for_update_ts,
       );
-      let lock_result = self.client.pessimistic_lock(req).await;
+      let now_phys = (self.approx.now_ts(now) >> TSO_LOGICAL_BIT)
+        .max(self.state.for_update_ts >> TSO_LOGICAL_BIT);
+      let lock_result = self.client.pessimistic_lock_at(req, now_phys).await;
       if cancel_guard_disarmable(&lock_result) {
         cancel_guard.disarm();
       }
@@ -267,6 +269,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
             return Err(KvError::Timeout(kind));
           }
           conflict_retry += 1;
+          self.approx.observe(conflict_ts, Instant::now());
           self.state.for_update_ts = self.state.for_update_ts.max(conflict_ts);
           continue;
         }

@@ -428,10 +428,24 @@ fn flatten_join_tree(
   base_off: usize,
   out: &mut FlattenCollector<'_>,
 ) -> Option<()> {
-  let join = if ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) <= 1
+  let flattenable_node = ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) <= 1
     && !ctx.dml_cte_set.contains(&id)
     && plan.sequence_of(id).is_none()
-    && plan.hierarchy_of(id).is_none()
+    && plan.hierarchy_of(id).is_none();
+  if flattenable_node
+    && let Some(PlanNode::Filter { input, pred }) = plan.node(id).cloned()
+  {
+    let width = node_width(&plan.as_ref(), input)?;
+    let pred = shift_to_component(plan, pred, base_off, width)?;
+    let mut raw_li = Vec::new();
+    let mut stay_li = Vec::new();
+    split_filter_pred(plan, pred, &mut raw_li, &mut stay_li);
+    if stay_li.is_empty() {
+      out.raw_pred_li.extend(raw_li);
+      return flatten_join_tree(plan, input, ctx, base_off, out);
+    }
+  }
+  let join = if flattenable_node
     && let Some(PlanNode::Join(join)) = plan.node(id)
     && is_flattenable_join(plan, join, ctx)
   {
@@ -445,19 +459,8 @@ fn flatten_join_tree(
     if let Some(on) = on {
       // Inner join predicates are relative to their subtree slots; shift
       // them into the flattened component coordinate space.
-      let on = if base_off == 0 {
-        on
-      } else {
-        let total_w = left_w.checked_add(right_w)?;
-        let mut col_map = Vec::with_capacity(total_w);
-        for slot in 0..total_w {
-          col_map.push(u32::try_from(slot.checked_add(base_off)?).ok()?);
-        }
-        let empty_sub = HashMap::new();
-        let mut remapper = ExprRemapper::default();
-        let mut remapped_outer = HashSet::new();
-        remapper.remap(plan, on, &col_map, &empty_sub, &mut remapped_outer)?
-      };
+      let total_w = left_w.checked_add(right_w)?;
+      let on = shift_to_component(plan, on, base_off, total_w)?;
       split_filter_pred(plan, on, out.raw_pred_li, out.stay_pred_li);
     }
     flatten_join_tree(plan, left, ctx, base_off, out)?;
@@ -467,6 +470,26 @@ fn flatten_join_tree(
   }
   out.leaf_id_li.push(id);
   Some(())
+}
+
+/// Shifts one expression's column slots by `base_off` into component space.
+fn shift_to_component(
+  plan: &mut PlanIr,
+  expr: ExprId,
+  base_off: usize,
+  width: usize,
+) -> Option<ExprId> {
+  if base_off == 0 {
+    return Some(expr);
+  }
+  let mut col_map = Vec::with_capacity(width);
+  for slot in 0..width {
+    col_map.push(u32::try_from(slot.checked_add(base_off)?).ok()?);
+  }
+  let empty_sub = HashMap::new();
+  let mut remapper = ExprRemapper::default();
+  let mut remapped_outer = HashSet::new();
+  remapper.remap(plan, expr, &col_map, &empty_sub, &mut remapped_outer)
 }
 
 fn split_filter_pred(

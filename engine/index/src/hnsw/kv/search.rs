@@ -1,17 +1,18 @@
 //! HNSW reads: greedy descent, layer search and the bounded fallback.
 
 use core::cmp::Reverse;
-use std::{collections::BinaryHeap, rc::Rc};
+use std::{collections::BinaryHeap, rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, next_key, strinc};
-use anydb_kv::KvClient;
+use anydb_kv::{GetReq, KvClient, ReadMode};
+use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{KvHnswIndex, NodeData, ReadCtx, SCAN_PAGE};
+use super::{KvHnswIndex, NodeData, REQUEST_SOURCE, ReadCtx, SCAN_PAGE};
 use crate::{
   error::{Error, Result},
   hnsw::{
-    codec::{HnswConfig, KvHnsw, VECTOR_TAG},
+    codec::{HnswConfig, KvHnsw, decode_vector},
     graph::level_of,
     metric::{Candidate, ord_distance, validate_vector},
   },
@@ -421,55 +422,86 @@ impl<B: KvClient> KvHnswIndex<B> {
     pending_set: &HashSet<u64>,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
-    let prefix = self.tag_key(VECTOR_TAG);
-    let end = strinc(&prefix).unwrap_or_default();
-    let mut cursor = prefix.clone();
     let mut pending_best: Option<(u64, usize)> = None;
-    loop {
-      let pair_li = self
-        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
-        .await?;
-      let exhausted = pair_li.len() < SCAN_PAGE as usize;
-      if !pair_li.is_empty() {
-        let mut node_li = Vec::with_capacity(pair_li.len());
-        for (key, _) in &pair_li {
-          node_li.push(KvHnsw::node_of(&prefix, key)?);
-        }
-        let data_li = self.load_node_li(0, &node_li, ctx).await?;
-        let mut best: Option<(u64, usize)> = None;
-        for node in node_li {
-          let Some(data) = data_li.get(&node) else {
-            continue;
-          };
-          if data.tombstone || !usable_vector(data.vector.as_deref(), config.dim) {
-            continue;
-          }
-          let level = level_of(node, config.m, config.max_level);
-          let slot = if pending_set.contains(&node) {
-            &mut pending_best
-          } else {
-            &mut best
-          };
-          if prefers_node(node, level, *slot) {
-            *slot = Some((node, level));
-          }
-        }
-        if let Some(best) = best {
-          return Ok(Some(best));
-        }
-      }
-      if exhausted {
-        return Ok(pending_best);
-      }
-      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
-        return Ok(None);
+    // Probe adjacency rows from the highest level downward so a deleted top
+    // entry promotes a live node at its true highest level instead of falling
+    // back to a level-0 node whose empty upper adjacency would degrade the
+    // whole graph to a single layer.
+    for level in (0..=config.max_level).rev() {
+      let Ok(level_u8) = u8::try_from(level) else {
+        break;
       };
-      let next = next_key(&last);
-      if next <= cursor {
-        return Ok(None);
+      let prefix = self.adjacency_level_prefix(level_u8);
+      let end = strinc(&prefix).unwrap_or_default();
+      let mut cursor = prefix.clone();
+      let mut best: Option<u64> = None;
+      loop {
+        let pair_li = self
+          .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
+          .await?;
+        let exhausted = pair_li.len() < SCAN_PAGE as usize;
+        if !pair_li.is_empty() {
+          let mut node_li = Vec::with_capacity(pair_li.len());
+          for (key, _) in &pair_li {
+            node_li.push(KvHnsw::node_of(&prefix, key)?);
+          }
+          let mut key_li = Vec::with_capacity(node_li.len() * 2);
+          for &node in &node_li {
+            key_li.push(self.vector_key(node));
+            key_li.push(self.tombstone_key(node));
+          }
+          let value_li = self
+            .backend
+            .get(GetReq {
+              key_li,
+              ts: ctx.ts,
+              mode: ReadMode::Leader,
+              budget: ctx.budget,
+              now: Instant::now(),
+              request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
+            })
+            .await?;
+          let mut value_li = value_li.into_iter();
+          for node in node_li {
+            let vector_raw = value_li.next().flatten();
+            let tombstone = value_li.next().flatten().is_some();
+            if tombstone {
+              continue;
+            }
+            let Some(raw) = vector_raw else {
+              continue;
+            };
+            let vector = decode_vector(&raw)?;
+            if !usable_vector(Some(&vector), config.dim) {
+              continue;
+            }
+            let node_level = level_of(node, config.m, config.max_level);
+            if pending_set.contains(&node) {
+              if prefers_node(node, node_level, pending_best) {
+                pending_best = Some((node, node_level));
+              }
+            } else if best.is_none_or(|current| node < current) {
+              best = Some(node);
+            }
+          }
+        }
+        if exhausted {
+          break;
+        }
+        let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+          break;
+        };
+        let next = next_key(&last);
+        if next <= cursor {
+          break;
+        }
+        cursor = next;
       }
-      cursor = next;
+      if let Some(node) = best {
+        return Ok(Some((node, level)));
+      }
     }
+    Ok(pending_best)
   }
 
   /// Scans live vectors still queued for merge and keeps the `k` closest.

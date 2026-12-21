@@ -2,8 +2,7 @@
 
 use anydb_base::Tso;
 
-use super::{DELETE_CHUNK, DbUpdateReq, RenameDatabaseReq, validate_db_policy};
-use super::super::*;
+use super::{super::*, DELETE_CHUNK, DbUpdateReq, RenameDatabaseReq, validate_db_policy};
 
 impl<B: KvClient> Catalog<B> {
   /// Deletes one database descriptor plus every schema, object, reverse-OID,
@@ -364,7 +363,6 @@ impl<B: KvClient> Catalog<B> {
       Err(err) => Err(err),
     }
   }
-
 }
 
 /// Decodes an optional reverse normalized-name payload, falling back to `fallback`.
@@ -374,7 +372,6 @@ fn decode_norm_name(raw: Option<&[u8]>, fallback: &str) -> Result<String> {
     None => Ok(fallback.to_owned()),
   }
 }
-
 
 /// Every child key range owned by one database generation.
 fn db_child_prefix_li(org_id: OrgId, db_id: DatabaseId) -> Vec<Vec<u8>> {

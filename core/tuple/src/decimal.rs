@@ -1,14 +1,7 @@
 //! TiKV 9 `MyDecimal` wire codec and PostgreSQL `numeric` key ordering.
 //!
-//! The binary payload is `precision(1) | fraction(1) | words`. A word holds up
-//! to nine decimal digits in big-endian order, and the high bit of the first
-//! payload byte records the sign. Negative values complement every word before
-//! the first byte flips its high bit, exactly like `tidb_query_datatype`'s
-//! `DecimalEncoder::write_decimal` and `DecimalDecoder::read_decimal`.
-//!
-//! Decoding sign-extends one-, two- and three-byte words before applying the
-//! complement mask, which is the part `read_word` in TiKV performs with
-//! `i8`/`i32` casts.
+//! The binary payload is `precision(1) | fraction(1) | words`, with nine
+//! digits per big-endian word and a sign bit in the first payload byte.
 
 use core::{mem::size_of, str::from_utf8};
 
@@ -46,11 +39,7 @@ const CHUNK_DECIMAL_LEN: usize = 40;
 /// Stack buffer for one chunk decimal's canonical text.
 const CHUNK_TEXT_LEN: usize = 84;
 
-/// The fixed 40-byte TiKV 9 chunk `Decimal` struct.
-///
-/// `int_cnt | frac_cnt | result_frac_cnt | negative | word_buf[9]`, with every
-/// word in little-endian byte order. Reading through this view removes the
-/// hand-maintained word offset.
+/// The fixed 40-byte TiKV 9 chunk `Decimal` struct, words little-endian.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct ChunkDecimal {
@@ -61,12 +50,10 @@ struct ChunkDecimal {
   word_buf: [U32; WORD_BUF_LEN],
 }
 
-// The chunk view must cover the exact TiKV 9 wire width.
 const _: () = assert!(size_of::<ChunkDecimal>() == CHUNK_DECIMAL_LEN);
 
 /// Bytes needed for `0..=9` leading digits.
 const DIG_TO_BYTE: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
-/// Powers of ten used by the word validators.
 const TEN_POW: [u32; 10] = [
   1,
   10,
@@ -398,57 +385,74 @@ pub fn decode_numeric(raw: &[u8]) -> Result<SqlDecimal> {
 }
 
 /// Decodes one 40-byte TiKV 9 chunk `Decimal` struct into a [`SqlDecimal`].
-///
-/// The struct is `int_cnt | frac_cnt | _result_frac_cnt | negative |
-/// word_buf[9]`, and each word is stored in little-endian byte order. Integer
-/// words hold up to nine digits, the first one carrying `int_cnt % 9` digits
-/// when that remainder is non-zero. Fraction words are left-aligned, and the
-/// last one is truncated to `frac_cnt` digits. Every zero magnitude collapses
-/// to positive zero.
+#[inline]
 pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
   let chunk = ChunkDecimal::ref_from_bytes(raw).map_err(|_| Error::Decimal)?;
+  decode_chunk_cell(chunk)
+}
+
+/// Decodes a validated chunk cell, keeping the common two-word path inline.
+#[inline]
+fn decode_chunk_cell(chunk: &ChunkDecimal) -> Result<SqlDecimal> {
   let int_cnt = usize::from(chunk.int_cnt);
   let frac_cnt = usize::from(chunk.frac_cnt);
   let negative = chunk.negative;
-  // Common fast path: at most 9 integer digits and 9 fractional digits fit in
-  // at most two words and a single `i64` multiply-add, skipping the 9-word
-  // zero-init buffer, loops, and `i128` math while keeping every bound check.
   if negative <= 1 && int_cnt <= DIGIT_PER_WORD && frac_cnt <= DIGIT_PER_WORD {
-    let mut mag = 0_i64;
-    let mut frac_idx = 0_usize;
-    if int_cnt > 0 {
-      let w0 = chunk.word_buf[0].get();
-      if w0 >= TEN_POW[int_cnt] {
-        return Err(Error::Decimal);
-      }
-      mag = i64::from(w0);
-      frac_idx = 1;
-    }
-    if frac_cnt > 0 {
-      let wf = chunk.word_buf[frac_idx].get();
-      if wf > WORD_MAX {
-        return Err(Error::Decimal);
-      }
-      let frac_val = match DIGIT_PER_WORD - frac_cnt {
-        0 => wf,
-        1 => wf / 10,
-        2 => wf / 100,
-        3 => wf / 1_000,
-        4 => wf / 10_000,
-        5 => wf / 100_000,
-        6 => wf / 1_000_000,
-        7 => wf / 10_000_000,
-        8 => wf / 100_000_000,
-        _ => return Err(Error::Decimal),
-      };
-      mag = mag * i64::from(TEN_POW[frac_cnt]) + i64::from(frac_val);
-    }
-    let coef = if negative == 1 { -mag } else { mag };
-    return Ok(SqlDecimal::small(
-      i128::from(coef),
-      i16::from(chunk.frac_cnt),
-    ));
+    return decode_small_chunk(chunk, int_cnt, frac_cnt);
   }
+  decode_large_chunk(chunk, int_cnt, frac_cnt, negative)
+}
+
+/// Common two-word chunk decimal path using only `i64` multiply-add.
+#[inline]
+fn decode_small_chunk(
+  chunk: &ChunkDecimal,
+  int_cnt: usize,
+  frac_cnt: usize,
+) -> Result<SqlDecimal> {
+  let mut mag = 0_i64;
+  let mut frac_idx = 0_usize;
+  if int_cnt > 0 {
+    let w0 = chunk.word_buf[0].get();
+    if w0 >= TEN_POW[int_cnt] {
+      return Err(Error::Decimal);
+    }
+    mag = i64::from(w0);
+    frac_idx = 1;
+  }
+  if frac_cnt > 0 {
+    let wf = chunk.word_buf[frac_idx].get();
+    if wf > WORD_MAX {
+      return Err(Error::Decimal);
+    }
+    let frac_val = match DIGIT_PER_WORD - frac_cnt {
+      0 => wf,
+      1 => wf / 10,
+      2 => wf / 100,
+      3 => wf / 1_000,
+      4 => wf / 10_000,
+      5 => wf / 100_000,
+      6 => wf / 1_000_000,
+      7 => wf / 10_000_000,
+      8 => wf / 100_000_000,
+      _ => return Err(Error::Decimal),
+    };
+    mag = mag * i64::from(TEN_POW[frac_cnt]) + i64::from(frac_val);
+  }
+  let coef = if chunk.negative == 1 { -mag } else { mag };
+  Ok(SqlDecimal::small(
+    i128::from(coef),
+    i16::from(chunk.frac_cnt),
+  ))
+}
+
+/// Multi-word chunk decimal path using `u128` coefficients or canonical text.
+fn decode_large_chunk(
+  chunk: &ChunkDecimal,
+  int_cnt: usize,
+  frac_cnt: usize,
+  negative: u8,
+) -> Result<SqlDecimal> {
   if negative > 1
     || int_cnt > usize::from(DECIMAL_MAX_PRECISION)
     || frac_cnt > usize::from(DECIMAL_MAX_PRECISION)
@@ -475,8 +479,6 @@ pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
   if lead > 0 && word_li[0] >= TEN_POW[lead] {
     return Err(Error::Decimal);
   }
-  // A coefficient of at most 38 digits fits `i128`, so the common chunk skips
-  // the canonical text round trip entirely.
   if let Some(value) = small_chunk_value(
     &word_li[..used],
     int_word_total,
@@ -525,9 +527,6 @@ pub fn decode_chunk_decimal(raw: &[u8]) -> Result<SqlDecimal> {
 }
 
 /// Builds the exact `i128` coefficient of a chunk decimal when it fits.
-///
-/// Every chunk word holds nine digits except the leading integer word, so the
-/// digit count is known without formatting text.
 fn small_chunk_value(
   word_li: &[u32],
   int_word_total: usize,

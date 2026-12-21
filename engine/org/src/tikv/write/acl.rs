@@ -31,9 +31,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     let key = acl_key(org_id, engine, role_id, pattern);
-    self
-      .mutate_active_org_row(org_id, key, None, budget)
-      .await
+    self.mutate_active_org_row(org_id, key, None, budget).await
   }
 
   /// Upserts one generic ACL document and returns its commit timestamp.
@@ -55,9 +53,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     let key = acl_doc_key(org_id, engine, kind.as_u8(), name);
-    self
-      .mutate_active_org_row(org_id, key, None, budget)
-      .await
+    self.mutate_active_org_row(org_id, key, None, budget).await
   }
 
   /// Lists every generic ACL document of one engine inside an org.

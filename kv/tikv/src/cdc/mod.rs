@@ -97,4 +97,10 @@ pub trait CdcSource {
   /// A failed read must surface as an error so a missing old value is never
   /// mistaken for an insert.
   fn read_at(&self, key: Vec<u8>, ts: u64) -> impl Future<Output = KvResult<Option<Vec<u8>>>>;
+
+  /// Whether the server natively fills `old_value` when `ReadOldValue` is
+  /// requested, in which case an empty slice is the authoritative `None`.
+  fn supports_server_old_value(&self) -> bool {
+    false
+  }
 }

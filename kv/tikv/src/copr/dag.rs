@@ -529,6 +529,14 @@ impl DagPlan {
     })
   }
 
+  /// Whether the plan contains a pushed partial aggregation.
+  #[inline]
+  pub fn contains_partial_agg(&self) -> bool {
+    node_has(&self.root, &|node| {
+      matches!(node, ExecNode::Aggregation { .. })
+    })
+  }
+
   /// Number of output columns of the root executor.
   #[inline]
   pub fn out_col_cnt(&self) -> usize {

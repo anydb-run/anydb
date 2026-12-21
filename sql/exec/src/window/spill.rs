@@ -80,11 +80,14 @@ struct WindowPartWriter {
   part_col_li: Vec<usize>,
   key_buf: Vec<u8>,
   buf_li: Vec<Vec<DataRow>>,
+  buf_byte_li: Vec<usize>,
+  buf_byte: usize,
+  budget: usize,
   depth: u8,
 }
 
 impl WindowPartWriter {
-  fn new(input_ty: Vec<SqlType>, part_col_li: Vec<usize>, depth: u8) -> Self {
+  fn new(input_ty: Vec<SqlType>, part_col_li: Vec<usize>, depth: u8, budget: usize) -> Self {
     let buf_li = (0..usize::from(WINDOW_PART_CNT))
       .map(|_| Vec::new())
       .collect();
@@ -93,6 +96,9 @@ impl WindowPartWriter {
       part_col_li,
       key_buf: Vec::new(),
       buf_li,
+      buf_byte_li: vec![0; usize::from(WINDOW_PART_CNT)],
+      buf_byte: 0,
+      budget,
       depth,
     }
   }
@@ -103,15 +109,25 @@ impl WindowPartWriter {
     row: DataRow,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    let row_byte = row_work_mem_byte(&row);
+    if self.buf_byte.saturating_add(row_byte) > self.budget {
+      self.flush_all(manager, ctx).await?;
+    }
     encode_row_key_into(&row, &self.part_col_li, &mut self.key_buf)?;
     let part = window_partition(&self.key_buf, self.depth);
+    let mut part_byte = self.buf_byte_li.get(part).copied().unwrap_or(0);
     let full = {
       let Some(buf) = self.buf_li.get_mut(part) else {
         return Ok(());
       };
       buf.push(row);
-      buf.len() >= WINDOW_SPILL_BATCH_ROW_CNT
+      part_byte = part_byte.saturating_add(row_byte);
+      self.buf_byte = self.buf_byte.saturating_add(row_byte);
+      buf.len() >= WINDOW_SPILL_BATCH_ROW_CNT || part_byte > self.budget
     };
+    if let Some(slot) = self.buf_byte_li.get_mut(part) {
+      *slot = part_byte;
+    }
     if full && let Ok(part_u16) = u16::try_from(part) {
       self.flush_part(manager, part_u16, ctx).await?;
     }
@@ -131,6 +147,12 @@ impl WindowPartWriter {
       return Ok(());
     }
     let row_li = take(buf);
+    let part_byte = self
+      .buf_byte_li
+      .get_mut(usize::from(part))
+      .map(take)
+      .unwrap_or(0);
+    self.buf_byte = self.buf_byte.saturating_sub(part_byte);
     let chunk = WindowSpillChunk::from_owned_row_li(self.input_ty.clone(), row_li)?;
     manager
       .write_run(part, &chunk, RunFilterKind::None, ctx)
@@ -139,6 +161,15 @@ impl WindowPartWriter {
   }
 
   async fn finish<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+    &mut self,
+    manager: &mut SpillManager<SpillBackend>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    self.flush_all(manager, ctx).await?;
+    Ok(())
+  }
+
+  async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,
@@ -190,7 +221,8 @@ impl<B: KvClient> WindowExec<B> {
       Some(manager) => manager,
       None => context_spill(ctx)?,
     };
-    let mut writer = WindowPartWriter::new(input_ty.clone(), part_col_li.clone(), 0);
+    let budget = effective_work_mem(self.work_mem, ctx);
+    let mut writer = WindowPartWriter::new(input_ty.clone(), part_col_li.clone(), 0, budget);
     for (index, row) in row_li.into_iter().enumerate() {
       ctx.tick(index)?;
       writer.push_row(&mut manager, row, ctx).await?;
@@ -253,8 +285,13 @@ impl<B: KvClient> WindowExec<B> {
       .spill
       .part_reader_li(part, &state.input_ty, None, ctx)
       .await?;
-    let mut writer =
-      WindowPartWriter::new(state.input_ty.clone(), state.part_col_li.clone(), next_depth);
+    let budget = effective_work_mem(self.work_mem, ctx);
+    let mut writer = WindowPartWriter::new(
+      state.input_ty.clone(),
+      state.part_col_li.clone(),
+      next_depth,
+      budget,
+    );
     for reader in &mut reader_li {
       while let Some(row) = reader.next_row(ctx).await? {
         ctx.checkpoint().await?;
@@ -277,7 +314,7 @@ impl<B: KvClient> WindowExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
-    let budget = self.work_mem.min(ctx.work_mem).max(1);
+    let budget = effective_work_mem(self.work_mem, ctx);
     loop {
       ctx.checkpoint().await?;
       if let Some(state) = self.spill_state.as_mut()
@@ -362,9 +399,6 @@ impl<B: KvClient> WindowExec<B> {
         }
         drop(reader_li);
         drop(mem_guard);
-        if !overflow {
-          frame.spill.drop_part(part);
-        }
       }
       if overflow {
         drop(bucket_row_li);
@@ -375,8 +409,18 @@ impl<B: KvClient> WindowExec<B> {
         // Single partition exceeds `work_mem` and cannot be split further.
         return Err(Error::WorkMemExceeded);
       }
-      let out = self.eval_batch(bucket_row_li, bucket_byte, ctx).await?;
-      if let Some(state) = self.spill_state.as_mut() {
+      let out = match self.eval_batch(bucket_row_li, bucket_byte, ctx).await {
+        Ok(out) => out,
+        Err(Error::WorkMemExceeded) if multi_key && depth < WINDOW_MAX_SPILL_DEPTH => {
+          self.repartition_top_part(part, depth, ctx).await?;
+          continue;
+        }
+        Err(err) => return Err(err),
+      };
+      if let Some(state) = self.spill_state.as_mut()
+        && let Some(frame) = state.frame_li.last_mut()
+      {
+        frame.spill.drop_part(part);
         state.out_li = out;
         state.out_cursor = 0;
       }

@@ -605,13 +605,16 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   }
 
   /// Publishes the current primary to the heartbeat task.
+  ///
+  /// Registering the lease here would fire before the primary lock exists on
+  /// TiKV, letting the server answer `TxnNotFound` and drop a lease the
+  /// transaction still needs. Heartbeat registration happens only when a
+  /// pessimistic lock lands or a flush chunk is about to be sent.
   fn sync_primary(&mut self) {
     let primary = self.state.primary.clone();
-    *self.primary_cell.borrow_mut() = primary.clone();
-    match (primary.is_some(), self.heartbeat.is_some()) {
-      (true, false) => self.start_heartbeat(),
-      (false, true) => self.stop_heartbeat(),
-      _ => {}
+    *self.primary_cell.borrow_mut() = primary;
+    if self.state.primary.is_none() && self.heartbeat.is_some() {
+      self.stop_heartbeat();
     }
   }
 }

@@ -325,6 +325,7 @@ fn r9k3_heartbeat_ttl_anchored_to_transaction_start() -> TestResult {
     // Even past the base lease the first renewal must describe the whole lifetime.
     thread::sleep(Duration::from_millis(READ_ONLY_MS));
     txn.put(b"p", b"v")?;
+    txn.lock(&[b"p".to_vec()], false).await?;
     wait_heartbeat(&backend).await;
     {
       let req_li = backend.heartbeat_req_li.borrow();
@@ -401,6 +402,7 @@ fn r10k3_heartbeat_timeout_is_retried() -> TestResult {
     backend.heartbeat_timeout_cnt.set(2);
     let mut txn = begin_ttl(backend.clone(), 120).await?;
     txn.ensure_primary(b"p");
+    txn.lock(&[b"p".to_vec()], true).await?;
     let deadline = Instant::now() + Duration::from_secs(2);
     while backend.heartbeat_req_li.borrow().is_empty() && Instant::now() < deadline {
       sleep(Duration::from_millis(50)).await;

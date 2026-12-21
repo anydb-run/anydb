@@ -1,6 +1,10 @@
+use core::{mem::size_of, slice::from_ref};
+
 use anydb_base::SqlDiag;
 
-use crate::{expr::Predicate, scan::datum_to_i64};
+use crate::{
+  chunk::ensure_work_mem, expr::Predicate, operator::effective_work_mem, scan::datum_to_i64,
+};
 
 #[path = "exec/spec.rs"]
 mod spec;
@@ -8,6 +12,47 @@ mod spec;
 include!("spill.rs");
 
 pub use spec::{FrameBound, FrameSpec, WindowFuncSpec, WindowSpec};
+
+/// Running memory charge for one [`WindowExec::eval_batch`] call.
+struct EvalMem {
+  used: usize,
+  limit: usize,
+}
+
+impl EvalMem {
+  fn new(used: usize, limit: usize) -> Result<Self> {
+    ensure_work_mem(used, limit)?;
+    Ok(Self { used, limit })
+  }
+
+  fn charge(&mut self, bytes: usize) -> Result<()> {
+    let next = self.used.saturating_add(bytes);
+    ensure_work_mem(next, self.limit)?;
+    self.used = next;
+    Ok(())
+  }
+
+  fn release(&mut self, bytes: usize) {
+    self.used = self.used.saturating_sub(bytes);
+  }
+}
+
+/// Heap plus inline bytes of a vector's payload and header.
+fn window_vec_byte(len: usize, elem_size: usize) -> usize {
+  len.saturating_mul(elem_size).saturating_add(24)
+}
+
+/// Estimated heap bytes of one partition-key map entry.
+fn window_key_byte(key_len: usize) -> usize {
+  key_len
+    .saturating_add(size_of::<Vec<u8>>())
+    .saturating_add(40)
+}
+
+/// Bytes added to a row when one computed value is appended to it.
+fn value_work_mem_byte(value: &OwnedDatum) -> usize {
+  row_work_mem_byte(from_ref(value)).saturating_sub(24)
+}
 
 /// Peer and group layout of one sorted partition.
 struct PeerLayout {
@@ -84,34 +129,45 @@ impl<B: KvClient> WindowExec<B> {
 
   async fn eval_batch<D: SqlDialect, P: SysViewHostSpi>(
     &self,
-    row_li: Vec<DataRow>,
+    mut row_li: Vec<DataRow>,
     sort_base_byte: usize,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Vec<DataRow>> {
-    let budget = self.work_mem.min(ctx.work_mem).max(1);
+    let budget = effective_work_mem(self.work_mem, ctx);
+    let mut mem = EvalMem::new(sort_base_byte, budget)?;
     let _mem_guard = ctx.reserve_mem(sort_base_byte)?;
-    let mut result_li: Vec<Vec<OwnedDatum>> = Vec::with_capacity(row_li.len());
-    for (index, row) in row_li.iter().enumerate() {
-      ctx.tick(index)?;
-      result_li.push(row.iter().take(self.input_col_len).cloned().collect());
-    }
-    let mut order_map: Vec<usize> = Vec::with_capacity(row_li.len());
-    for index in 0..row_li.len() {
-      ctx.tick(index)?;
-      order_map.push(index);
-    }
+    let row_cnt = row_li.len();
+    let mut order_map: Vec<usize> = if self.spec_li.is_empty() {
+      let order_cost = window_vec_byte(row_cnt, size_of::<usize>());
+      mem.charge(order_cost)?;
+      (0..row_cnt).collect()
+    } else {
+      Vec::new()
+    };
+    let mut first_order: Option<Vec<usize>> = None;
     for (spec_index, spec) in self.spec_li.iter().enumerate() {
       ctx.checkpoint().await?;
-      let partition_li = partition_li(&row_li, &spec.partition_col_li, ctx)?;
-      let mut value_li: Vec<OwnedDatum> = vec![OwnedDatum::Null; row_li.len()];
+      let (partition_li, map_byte) = partition_li(&row_li, &spec.partition_col_li, &mut mem, ctx)?;
+      mem.release(map_byte);
+      let value_cost = window_vec_byte(row_cnt, size_of::<OwnedDatum>());
+      mem.charge(value_cost)?;
+      let mut value_li: Vec<OwnedDatum> = vec![OwnedDatum::Null; row_cnt];
       let frame = match spec.frame {
         Some(frame) => frame,
         None => default_frame(&spec.order_key_li),
       };
-      let mut spec_order = Vec::with_capacity(row_li.len());
+      if spec_index == 0 {
+        let order_cost = window_vec_byte(row_cnt, size_of::<usize>());
+        mem.charge(order_cost)?;
+        first_order = Some(Vec::with_capacity(row_cnt));
+      }
       for partition in partition_li {
         ctx.checkpoint().await?;
         let mut index_li = partition;
+        let part_cost = index_li
+          .len()
+          .saturating_mul(size_of::<usize>())
+          .saturating_add(size_of::<Vec<usize>>());
         let mut cmp = |left: &usize, right: &usize| {
           row_li
             .get(*left)
@@ -124,7 +180,7 @@ impl<B: KvClient> WindowExec<B> {
           &mut index_li,
           &mut cmp,
           || ctx.checkpoint_sync(),
-          Some((sort_base_byte, budget)),
+          Some((mem.used, budget)),
         ) {
           Err(Error::WorkMemExceeded) => {
             try_sort_by_in_place(&mut index_li, &mut cmp, || ctx.checkpoint_sync())?
@@ -143,23 +199,36 @@ impl<B: KvClient> WindowExec<B> {
           },
           ctx,
         )?;
-        spec_order.extend(index_li);
-      }
-      if spec_index == 0 {
-        order_map = spec_order;
+        if spec_index == 0
+          && let Some(order) = first_order.as_mut()
+        {
+          order.extend(index_li);
+        }
+        mem.release(part_cost);
       }
       for (index, value) in value_li.into_iter().enumerate() {
         ctx.tick(index)?;
-        if let Some(row) = result_li.get_mut(index) {
+        if let Some(row) = row_li.get_mut(index) {
+          let value_byte = value_work_mem_byte(&value);
+          mem.charge(value_byte)?;
           row.push(value);
         }
       }
+      mem.release(value_cost);
     }
-    let mut out = Vec::with_capacity(result_li.len());
+    if let Some(order) = first_order {
+      order_map = order;
+    }
+    let mut out = Vec::with_capacity(row_li.len());
     for (output_index, index) in order_map.into_iter().enumerate() {
       ctx.tick(output_index)?;
-      if let Some(mut row) = result_li.get_mut(index).map(take) {
+      if let Some(mut row) = row_li.get_mut(index).map(take) {
+        let before = row_work_mem_byte(&row);
         row.truncate(self.out_ty.len());
+        let after = row_work_mem_byte(&row);
+        if before > after {
+          mem.release(before - after);
+        }
         out.push(row);
       }
     }
@@ -192,13 +261,13 @@ impl<B: KvClient> WindowExec<B> {
         validate_frame(frame, &spec.order_key_li, &[])?;
       }
     }
-    let budget = self.work_mem.min(ctx.work_mem).max(1);
+    let budget = effective_work_mem(self.work_mem, ctx);
     let shared_part = shared_partition_col_li(&self.spec_li).map(<[usize]>::to_vec);
     if !self.can_spill(ctx) || shared_part.is_none() {
       let row_li = collect_work_mem_async(&mut self.input, ctx, budget).await?;
-      let sort_base_byte = row_li
-        .iter()
-        .fold(0usize, |used, row| used.saturating_add(row_work_mem_byte(row)));
+      let sort_base_byte = row_li.iter().fold(0usize, |used, row| {
+        used.saturating_add(row_work_mem_byte(row))
+      });
       self.output_li = self.eval_batch(row_li, sort_base_byte, ctx).await?;
       self.initialized = true;
       return Ok(());
@@ -311,18 +380,22 @@ fn shifted_position(position: usize, offset: i64) -> Option<usize> {
 fn partition_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   row_li: &[DataRow],
   partition_col_li: &[usize],
+  mem: &mut EvalMem,
   ctx: &ExecContext<D, P, B>,
-) -> Result<Vec<Vec<usize>>> {
+) -> Result<(Vec<Vec<usize>>, usize)> {
   if partition_col_li.is_empty() {
+    mem.charge(size_of::<Vec<usize>>())?;
+    mem.charge(row_li.len().saturating_mul(size_of::<usize>()))?;
     let mut partition = Vec::with_capacity(row_li.len());
     for index in 0..row_li.len() {
       ctx.tick(index)?;
       partition.push(index);
     }
-    return Ok(vec![partition]);
+    return Ok((vec![partition], 0));
   }
   let mut map: HashMap<Vec<u8>, usize> = HashMap::default();
   let mut out: Vec<Vec<usize>> = Vec::new();
+  let mut map_byte = 0usize;
   for (index, row) in row_li.iter().enumerate() {
     ctx.tick(index)?;
     let key = row_key(row, partition_col_li)?;
@@ -330,16 +403,21 @@ fn partition_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       Some(slot) => *slot,
       None => {
         let slot = out.len();
+        let key_cost = window_key_byte(key.len());
+        mem.charge(key_cost)?;
+        map_byte = map_byte.saturating_add(key_cost);
+        mem.charge(size_of::<Vec<usize>>())?;
         map.insert(key, slot);
         out.push(Vec::new());
         slot
       }
     };
+    mem.charge(size_of::<usize>())?;
     if let Some(partition) = out.get_mut(slot) {
       partition.push(index);
     }
   }
-  Ok(out)
+  Ok((out, map_byte))
 }
 
 struct PartitionOut<'a> {

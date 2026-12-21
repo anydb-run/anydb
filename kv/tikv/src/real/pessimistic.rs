@@ -49,6 +49,8 @@ struct RegionLockCfg {
   lock_ttl: u64,
   /// `for_update_ts` to attach.
   for_update_ts: u64,
+  /// Current cluster physical time estimate in milliseconds.
+  now_phys: u64,
   /// Server-side wait budget; `-1` means `NOWAIT`.
   wait_timeout: i64,
   /// Return the current value through `LockedWithConflict`.
@@ -65,13 +67,14 @@ struct RegionLockCfg {
 
 impl RegionLockCfg {
   /// Extracts the scalar fields of `req` and packs the primary key once.
-  fn new(req: &PessimisticReq, primary: Vec<u8>) -> Self {
+  fn new(req: &PessimisticReq, primary: Vec<u8>, now_phys: u64) -> Self {
     Self {
       primary,
       held_key_li: req.held_key_li.clone(),
       start_ts: req.start_ts,
       lock_ttl: req.lock_ttl,
       for_update_ts: req.for_update_ts,
+      now_phys,
       wait_timeout: req.wait_timeout,
       return_value: req.return_value,
       first_lock: req.first_lock,
@@ -259,7 +262,6 @@ impl TiKvClient {
     // A blocking lock is resolved through `LockResolver` and the request is
     // re-issued; NOWAIT or unresolvable failures abort keys locked so far.
     let mut round = RequestRound::new(cfg.budget, self.abort());
-    let started_at = Instant::now();
     let resp: kvrpcpb::PessimisticLockResponse = loop {
       let resp = match self
         .kv_retry(
@@ -309,7 +311,7 @@ impl TiKvClient {
             let lock = *lock;
             let cached = self.status_cache.borrow().get(lock.lock_ts).is_some()
               || lock_cache.borrow().get(lock.lock_ts).is_some();
-            if !cached && !pessimistic_lock_may_be_expired(&lock, cfg.start_ts, started_at) {
+            if !cached && !pessimistic_lock_may_be_expired(&lock, cfg.now_phys) {
               // Return an active blocking lock immediately so the outer
               // transaction loop backs off with jitter and refreshes
               // `for_update_ts` instead of piling on `CheckTxnStatus` RPCs.
@@ -405,6 +407,17 @@ impl TiKvClient {
   }
 
   pub(super) async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
+    let now_phys = req.for_update_ts >> TSO_LOGICAL_BIT;
+    self.pessimistic_lock_at(req, now_phys).await
+  }
+
+  /// Locks keys using the caller's current physical time estimate in
+  /// milliseconds to decide whether a blocking lock may have expired.
+  pub(super) async fn pessimistic_lock_at(
+    &self,
+    req: PessimisticReq,
+    now_phys: u64,
+  ) -> KvResult<PessimisticResp> {
     let physical_li: Vec<Vec<u8>> = req
       .key_li
       .iter()
@@ -412,7 +425,7 @@ impl TiKvClient {
       .collect();
     let primary = self.keyspace.pack_key(&req.primary);
     let force = req.force_single;
-    let cfg = RegionLockCfg::new(&req, primary);
+    let cfg = RegionLockCfg::new(&req, primary, now_phys);
     let mut val_map: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::with_capacity(physical_li.len());
     let mut force_li = Vec::new();
     // Regions register their keys as soon as they lock them, so this list is
@@ -592,14 +605,13 @@ fn apply_region(
 ///
 /// Active locks with remaining TTL skip `CheckTxnStatus` storms and return
 /// straight to the outer jittered retry loop. Zero-TTL locks or locks whose
-/// `lock_ts + ttl` already passed the caller's physical clock still enter lock
-/// resolution so crashed transactions are reclaimed promptly.
-fn pessimistic_lock_may_be_expired(lock: &LockedKey, start_ts: u64, started_at: Instant) -> bool {
+/// `lock_ts + ttl` already passed the transaction's current physical clock
+/// estimate still enter lock resolution so crashed transactions are reclaimed
+/// promptly, regardless of when the transaction started.
+fn pessimistic_lock_may_be_expired(lock: &LockedKey, now_phys: u64) -> bool {
   if lock.ttl == 0 {
     return true;
   }
-  let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-  let now_phys = (start_ts >> TSO_LOGICAL_BIT).saturating_add(elapsed_ms);
   let lock_phys = lock.lock_ts >> TSO_LOGICAL_BIT;
   lock_phys.saturating_add(lock.ttl) <= now_phys
 }

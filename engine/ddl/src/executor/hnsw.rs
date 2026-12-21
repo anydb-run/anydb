@@ -2,10 +2,12 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind};
-use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_index::{Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv::{GcPd, GetReq, KvClient, ReadMode, ScanReq};
+use anydb_base::{
+  ColId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind, cas_backoff_wait,
+};
+use anydb_catalog::{IndexMeta, TableMeta, is_cas_conflict};
+use anydb_index::{Error as IndexError, Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
+use anydb_kv::{GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_store::{RowKeyAad, TableStore};
 use hio::maybe_yield;
 
@@ -22,6 +24,8 @@ use crate::{
 const HNSW_BUILD_CACHE_CAP: usize = 4_096;
 /// Adjacency nodes merged by one bounded `flush_delta` round.
 const HNSW_FLUSH_BATCH: usize = 256;
+/// Conditional-update attempts of one HNSW backfill page.
+const HNSW_PAGE_RETRY_MAX: u32 = 16;
 
 impl<B: KvClient + Clone> DdlExecutor<B> {
   /// Backfills one HNSW index from the table snapshot.
@@ -138,31 +142,49 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
             let handle = store.decode_row_handle(key)?;
             row_li.push((handle, vector));
           }
-          // Drop rows updated or deleted after the snapshot so a stale vector
-          // never overwrites a concurrent DML write or resurrects a deleted row.
-          let row_li = self
-            .current_hnsw_row_li(store, col_id, row_li, budget)
-            .await?;
-          let mut node_li = Vec::with_capacity(row_li.len());
-          for (handle, vector) in row_li {
-            // The bind writes the persisted mapping pair, so the graph node is
-            // reachable through the same authoritative handle the DML write
-            // path binds, and an integer node keeps its primary-key bit
-            // pattern across the build and the DML eras.
-            let node = vector_index.bind_node(&handle, budget).await?;
-            node_li.push((node, vector));
+          let mut attempt = 0_u32;
+          loop {
+            let start_ts = self.backend().tso().await?;
+            // Re-read the main rows at the graph write snapshot and fence the
+            // same transaction with same-value main-row writes. A concurrent
+            // DML commit then conflicts with the graph write instead of being
+            // overwritten by a stale backfill vector or resurrecting a delete.
+            let current_li = self
+              .current_hnsw_row_li(store, col_id, &row_li, start_ts, budget)
+              .await?;
+            let mut node_li = Vec::with_capacity(current_li.len());
+            for (handle, vector, _) in &current_li {
+              // The bind writes the persisted mapping pair, so the graph node
+              // is reachable through the same authoritative handle the DML
+              // write path binds.
+              let node = vector_index.bind_node_at(handle, start_ts, budget).await?;
+              node_li.push((node, vector.as_slice()));
+            }
+            let write_li: Vec<NodeWrite<'_>> = node_li
+              .iter()
+              .map(|(node, vector)| NodeWrite {
+                node: *node,
+                vector,
+                neighbor_li: &[],
+              })
+              .collect();
+            let mut extra_li = Vec::with_capacity(current_li.len());
+            for (handle, _, raw) in &current_li {
+              let row_key = store.row_key(handle);
+              extra_li.push(MutationEntry::put(&row_key, raw));
+            }
+            match vector_index
+              .put_and_enqueue_batch_at(&write_li, extra_li, start_ts, budget)
+              .await
+            {
+              Ok(()) => break,
+              Err(err) if is_hnsw_conflict(&err) && attempt + 1 < HNSW_PAGE_RETRY_MAX => {
+                cas_backoff_wait(attempt, budget).await?;
+                attempt = attempt.saturating_add(1);
+              }
+              Err(err) => return Err(err.into()),
+            }
           }
-          let write_li: Vec<NodeWrite<'_>> = node_li
-            .iter()
-            .map(|(node, vector)| NodeWrite {
-              node: *node,
-              vector,
-              neighbor_li: &[],
-            })
-            .collect();
-          vector_index
-            .put_and_enqueue_batch(&write_li, budget)
-            .await?;
           scanned = scanned.saturating_add(pair_li.len());
           applied_n = applied_n.saturating_add(pair_li.len() as u64);
           effective = used.saturating_mul(2).min(batch);
@@ -234,13 +256,14 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
     &self,
     store: &TableStore,
     col_id: ColId,
-    row_li: Vec<(Handle, Vec<f32>)>,
+    row_li: &[(Handle, Vec<f32>)],
+    ts: u64,
     budget: TimeoutBudget,
-  ) -> Result<Vec<(Handle, Vec<f32>)>> {
+  ) -> Result<Vec<(Handle, Vec<f32>, Vec<u8>)>> {
     if row_li.is_empty() {
-      return Ok(row_li);
+      return Ok(Vec::new());
     }
-    let ts = self.backend().tso().await?;
+    let keyspace_id = self.backend().keyspace().id();
     let key_li: Vec<Vec<u8>> = row_li
       .iter()
       .map(|(handle, _)| store.row_key(handle))
@@ -256,21 +279,25 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
         request_source: Some(crate::INTERNAL_DDL_SOURCE),
       })
       .await?;
-    let keyspace_id = self.backend().keyspace().id();
     let mut keep_li = Vec::with_capacity(row_li.len());
-    for (((handle, vector), key), raw) in row_li.into_iter().zip(&key_li).zip(raw_li) {
+    for (((handle, vector), key), raw) in row_li.iter().zip(&key_li).zip(raw_li) {
       let Some(raw) = raw else {
         continue;
       };
       let value_li = store.decode_projected(&raw, &[col_id], RowKeyAad::new(keyspace_id, key))?;
       if let Some(OwnedDatum::Vector(current)) = value_li.into_iter().next()
-        && current == vector
+        && current.as_slice() == vector.as_slice()
       {
-        keep_li.push((handle, vector));
+        keep_li.push((handle.clone(), vector.clone(), raw));
       }
     }
     Ok(keep_li)
   }
+}
+
+/// Whether one HNSW graph write failure is an optimistic conflict.
+fn is_hnsw_conflict(err: &IndexError) -> bool {
+  matches!(err, IndexError::Kv(kv) if is_cas_conflict(kv))
 }
 
 /// Validates the single vector key column of one HNSW index.

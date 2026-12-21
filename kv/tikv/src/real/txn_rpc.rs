@@ -31,6 +31,18 @@ impl KvTxnRpc for TiKvClient {
     TiKvClient::pessimistic_rollback(self, req).await
   }
 
+  async fn pessimistic_rollback_physical(&self, req: RollbackReq) -> KvResult<()> {
+    TiKvClient::pessimistic_rollback_physical(self, req).await
+  }
+
+  async fn pessimistic_lock_at(
+    &self,
+    req: PessimisticReq,
+    now_phys: u64,
+  ) -> KvResult<PessimisticResp> {
+    TiKvClient::pessimistic_lock_at(self, req, now_phys).await
+  }
+
   async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     TiKvClient::check_secondary_lock(self, req).await
   }

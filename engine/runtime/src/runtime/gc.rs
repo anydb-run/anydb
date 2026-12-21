@@ -10,12 +10,9 @@
 
 use core::{cell::RefCell, mem::take};
 
-use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget};
-use anydb_ddl::{GcAdvance, GcQueue, GcRun, GcTarget, Result as DdlResult};
+use anydb_ddl::{GcQueue, GcRun};
 use anydb_kv::{GcCoordinator, GcPd, KvClient};
-use hio_sync::AbortToken;
 
-use super::{cdc::CdcFeedSpi, cluster::CoreClusterRuntime};
 use crate::error::{Error, Result};
 
 /// Mutable queue of catalog rows awaiting safe-point destruction.
@@ -68,67 +65,4 @@ pub async fn advance_gc_with_pd<P: GcPd, B: KvClient>(
   }
   let mut guard = QueueGuard::take(slot);
   Ok(guard.queue.advance_and_drain(gc, pd, backend, run).await?)
-}
-
-/// Advances and drains one keyspace with per-task backend routing.
-async fn advance_gc_routed<P: GcPd, B: KvClient>(
-  slot: &RefCell<CatalogGcQueue>,
-  pd: &P,
-  target_li: &[GcTarget<'_, B>],
-  scan: &GcTarget<'_, B>,
-  run: GcRun<'_>,
-) -> DdlResult<usize> {
-  let mut guard = QueueGuard::take(slot);
-  guard
-    .queue
-    .advance_and_drain_routed(target_li, &scan.coordinator, pd, scan.backend, run)
-    .await
-}
-
-impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
-  /// Advances the control-plane GC safe point and drains one eligible batch.
-  ///
-  /// `budget` is the deadline shared by every storage call of this tick; the
-  /// caller passes its own budget instead of the runtime inventing one.
-  ///
-  /// # Errors
-  ///
-  /// Returns the GC advance/drain failure.
-  pub async fn advance_gc(
-    &self,
-    policy: GcAdvance,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<usize> {
-    if policy.ttl <= 0 {
-      return Err(Error::config("gc ttl must be positive"));
-    }
-    // Every enabled slot is a routing target, so a task is destroyed through
-    // the backend named in its row instead of the backend whose task page
-    // happened to contain it.
-    let space = &self.internal_keyspace;
-    let mut target_li = Vec::with_capacity(1 + EngineKind::ALL.len());
-    target_li.push(GcTarget::new(KeyspaceSlot::Sys, space.sys()));
-    for engine in EngineKind::ALL {
-      if let Some(backend) = space.engine(engine) {
-        target_li.push(GcTarget::new(KeyspaceSlot::Engine(engine), backend));
-      }
-    }
-    let mut done = 0_usize;
-    for scan in &target_li {
-      // The caller supplies the lease owner and epoch; each target keyspace
-      // must still store a live `SYS_GC_LEASE` row matching that identity.
-      let mut target_policy = policy;
-      target_policy.stamp.keyspace_id = scan.coordinator.keyspace().id().get();
-      let run = GcRun {
-        policy: target_policy,
-        budget,
-        abort,
-      };
-      done += advance_gc_routed(&self.gc_queue, &*self.gc, &target_li, scan, run)
-        .await
-        .map_err(Error::from)?;
-    }
-    Ok(done)
-  }
 }

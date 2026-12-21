@@ -32,7 +32,7 @@ impl<B: KvClient> Catalog<B> {
         Some(tid) => table_scoped_name(tid, old_meta.name.as_str()),
         None => old_meta.name.to_string(),
       };
-      if !old_index_name.eq_ignore_ascii_case(index_name) {
+      if old_index_name != index_name {
         old_name_to_delete = Some(meta_name_key(
           meta.org_id.get(),
           meta.db_id.get(),
@@ -130,7 +130,7 @@ impl<B: KvClient> Catalog<B> {
     let mut write_name = true;
     if let Some(old_raw) = self.get_at(&key, start_ts, budget).await? {
       let old_meta = MetaObject::decode(&old_raw)?;
-      if !old_meta.name.eq_ignore_ascii_case(meta.name.as_str()) {
+      if old_meta.name != meta.name {
         old_name_to_delete = Some(meta_name_key(
           meta.org_id.get(),
           meta.db_id.get(),
@@ -222,7 +222,7 @@ impl<B: KvClient> Catalog<B> {
       .map(MetaObject::decode)
       .transpose()?
     {
-      Some(old_meta) if old_meta.name.eq_ignore_ascii_case(meta.name.as_str()) => {
+      Some(old_meta) if old_meta.name == meta.name => {
         // Database-scoped names keep the same key across schemas, so the
         // existing entry is rewritten with its new schema pointer.
         mutation_li.push(MutationEntry::put(&name_key, &val).with_assertion(Assertion::Exist));
@@ -309,7 +309,7 @@ impl<B: KvClient> Catalog<B> {
     )
   }
 
-  /// Loads one object descriptor of `kind` by case-folded name in `scope` via O(1) point reads.
+  /// Loads one object descriptor of `kind` by exact name in `scope` via O(1) point reads.
   pub async fn get_meta_object_by_name(
     &self,
     kind: MetaKind,

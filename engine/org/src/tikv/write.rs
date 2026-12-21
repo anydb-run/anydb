@@ -15,7 +15,7 @@ use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::ID_LEN;
 
-use super::{TiKvOrgStore, retry_cas};
+use super::{REQUEST_SOURCE, TiKvOrgStore, retry_cas};
 use crate::{
   Error,
   destroy::{finish_org_destroy, has_org_destroy_hook, prepare_org_destroy},
@@ -40,11 +40,15 @@ mod acl;
 
 const DESTROY_BATCH_ROWS: u32 = 64;
 /// Number of cleanup stages before the final directory transaction.
-const DESTROY_STAGE_CNT: u32 = 15;
+const DESTROY_STAGE_CNT: u32 = 16;
 /// Cleanup stage that removes reversed org source bindings.
 const DESTROY_STAGE_BINDING: u32 = 13;
 /// Cleanup stage that turns database tickets into tombstones.
 const DESTROY_STAGE_REQUEST: u32 = 14;
+/// Cleanup stage that removes org RBAC secondary index rows.
+const DESTROY_STAGE_RBAC_INDEX: u32 = 15;
+/// Reserved metadata slot holding org RBAC secondary indexes.
+const ORG_RBAC_INDEX_TABLE: i64 = 15;
 /// Trailing tag of the resumable org-destroy cleanup progress row.
 const DESTROY_PROGRESS_TAG: u8 = b'p';
 /// Format byte of the org-destroy cleanup progress payload.
@@ -116,6 +120,11 @@ fn destroy_stage_prefix(stage: u32, org_id: OrgId) -> Result<Vec<u8>> {
     12 => db_retire_prefix(org_id),
     DESTROY_STAGE_BINDING => org_binding_org_prefix(org_id),
     DESTROY_STAGE_REQUEST => db_request_org_prefix(org_id),
+    DESTROY_STAGE_RBAC_INDEX => {
+      let mut out = anydb_catalog::table_prefix_with(ORG_RBAC_INDEX_TABLE, ID_LEN);
+      out.extend_from_slice(&org_id.get().to_be_bytes());
+      out
+    }
     _ => return Err(Error::CorruptValue),
   };
   Ok(prefix)
@@ -433,18 +442,47 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
       alloc_li[idx] = true;
     }
-    let resource_pair = self
-      .scan_all(db_resource_prefix(org_id), ts, budget)
-      .await?;
-    for (_, raw) in &resource_pair {
-      let resource = DbResource::decode(raw)?;
-      if resource.org_id != org_id {
-        return Err(Error::CorruptKey);
+    let prefix = db_resource_prefix(org_id);
+    let end = PrefixRange::new(&prefix)
+      .end()
+      .map(<[u8]>::to_vec)
+      .unwrap_or_default();
+    let mut cursor = prefix;
+    loop {
+      check_budget(&budget)?;
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: cursor.clone(),
+          end: end.clone(),
+          limit: 256,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let Some(last) = pair_li.last() else {
+        break;
+      };
+      let full = pair_li.len() == 256;
+      cursor = next_key(&last.0);
+      for (_, raw) in &pair_li {
+        let resource = DbResource::decode(raw)?;
+        if resource.org_id != org_id {
+          return Err(Error::CorruptKey);
+        }
+        if !alloc_li[resource.engine as usize] {
+          return Err(Error::OrgDestroy(String::from(
+            "org resource manifest is incomplete: database resource lacks engine allocation",
+          )));
+        }
       }
-      if !alloc_li[resource.engine as usize] {
-        return Err(Error::OrgDestroy(String::from(
-          "org resource manifest is incomplete: database resource lacks engine allocation",
-        )));
+      if !full {
+        break;
       }
     }
     let mut engine_li = Vec::new();
@@ -757,5 +795,4 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
     }
   }
-
 }

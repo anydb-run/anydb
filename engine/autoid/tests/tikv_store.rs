@@ -3,12 +3,12 @@
 use std::{error, time::Instant};
 
 use anydb_autoid::{
-  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, FetchReq,
-  TiKvAutoIdStore,
+  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, AutoIdSlot, AutoIdStore, BoundedAutoIdCache,
+  FetchReq, TiKvAutoIdStore,
 };
 use anydb_base::{TimeoutBudget, TimeoutKind, now_ms};
 use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_key};
-use anydb_kv::KvError;
+use anydb_kv::{KvClient, KvError};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
@@ -516,6 +516,78 @@ fn remove_table_boundary_never_swallows_system_oid_or_adjacent_db() -> TestResul
         .alloc_one_budget(edge_oid, AutoIdKind::Oid, 0, TimeoutBudget::empty())
         .await?,
       anydb_catalog::FIRST_USER_OID as i64 + 8
+    );
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn reset_writes_peer_marker_and_remove_deletes_it() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let client = MockTiKvClient::new(cluster, codec);
+    let store = TiKvAutoIdStore::new(client.clone());
+    let budget = TimeoutBudget::empty();
+    let key = auto_key(1, 7, 3);
+    let marker_key = autoid_key(
+      1,
+      7,
+      AUTOID_KIND_COLUMN,
+      0,
+      3 | AutoIdSlot::RESET_MARKER_BIT,
+    );
+    assert!(
+      client
+        .get(anydb_kv::GetReq {
+          key_li: vec![marker_key.clone()],
+          ts: client.tso().await?,
+          mode: anydb_kv::ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: None,
+        })
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .is_none()
+    );
+    assert_eq!(store.reset(key, 100, i64::MAX, budget).await?, 100);
+    assert!(
+      client
+        .get(anydb_kv::GetReq {
+          key_li: vec![marker_key.clone()],
+          ts: client.tso().await?,
+          mode: anydb_kv::ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: None,
+        })
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .is_some()
+    );
+    store.remove(key, budget).await?;
+    assert!(
+      client
+        .get(anydb_kv::GetReq {
+          key_li: vec![marker_key],
+          ts: client.tso().await?,
+          mode: anydb_kv::ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: None,
+        })
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .is_none()
     );
     Ok::<(), AutoIdErr>(())
   })?;

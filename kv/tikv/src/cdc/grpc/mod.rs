@@ -677,6 +677,10 @@ impl CdcSource for GrpcCdcSource {
     })
   }
 
+  fn supports_server_old_value(&self) -> bool {
+    true
+  }
+
   async fn read_at(&self, key: Vec<u8>, ts: u64) -> KvResult<Option<Vec<u8>>> {
     let Some(kv) = self.kv.as_ref() else {
       return Ok(None);

@@ -37,10 +37,10 @@ fn col_name(col_id: ColId) -> Option<String> {
 #[test]
 fn row_comparison_deparses_to_standard_sql_syntax() -> Result<(), Box<dyn error::Error>> {
   for (op, want) in [
-    (FuncId::RowLt, "((a, b) < (10, 20))"),
-    (FuncId::RowLe, "((a, b) <= (10, 20))"),
-    (FuncId::RowGt, "((a, b) > (10, 20))"),
-    (FuncId::RowGe, "((a, b) >= (10, 20))"),
+    (FuncId::RowLt, "((\"a\", \"b\") < (10, 20))"),
+    (FuncId::RowLe, "((\"a\", \"b\") <= (10, 20))"),
+    (FuncId::RowGt, "((\"a\", \"b\") > (10, 20))"),
+    (FuncId::RowGe, "((\"a\", \"b\") >= (10, 20))"),
   ] {
     let plan = row_cmp_plan(op)?;
     assert_eq!(deparse_expr(&plan, col_name)?, want);
@@ -60,6 +60,17 @@ fn row_comparison_deparse_rejects_odd_arity() -> Result<(), Box<dyn error::Error
   let arg_li = [ExprId(0)];
   let plan = compile_expr(&encode_expr(&node_li, &arg_li, ExprId(1))?, Vec::new())?;
   assert!(deparse_expr(&plan, |_| None).is_err());
+  Ok(())
+}
+
+#[test]
+fn reserved_keyword_column_is_quoted_for_reparse() -> Result<(), Box<dyn error::Error>> {
+  let raw = encode_expr(&[ExprNode::Column(1)], &[], ExprId(0))?;
+  let plan = compile_expr(&raw, vec![ColId::new(1)])?;
+  assert_eq!(
+    deparse_expr(&plan, |_| Some(String::from("order")))?,
+    "\"order\""
+  );
   Ok(())
 }
 

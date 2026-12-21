@@ -159,6 +159,89 @@ impl KeyRange {
       ),
     }
   }
+
+  /// Merges overlapping or adjacent ranges into ascending disjoint ranges.
+  ///
+  /// Empty ranges are dropped. Ranges that only touch at a key are merged
+  /// unless both sides exclude that key, in which case the key itself would
+  /// be lost.
+  pub fn merge_li(range_li: Vec<Self>) -> Vec<Self> {
+    fn begin_cmp(left: &KeyBound, right: &KeyBound) -> Ordering {
+      match (left, right) {
+        (KeyBound::Unbounded, KeyBound::Unbounded) => Ordering::Equal,
+        (KeyBound::Unbounded, _) => Ordering::Less,
+        (_, KeyBound::Unbounded) => Ordering::Greater,
+        (KeyBound::Included(left), KeyBound::Included(right))
+        | (KeyBound::Excluded(left), KeyBound::Excluded(right)) => left.cmp(right),
+        (KeyBound::Included(_), KeyBound::Excluded(_)) => Ordering::Less,
+        (KeyBound::Excluded(_), KeyBound::Included(_)) => Ordering::Greater,
+      }
+    }
+
+    fn end_cmp(left: &KeyBound, right: &KeyBound) -> Ordering {
+      match (left, right) {
+        (KeyBound::Unbounded, KeyBound::Unbounded) => Ordering::Equal,
+        (KeyBound::Unbounded, _) => Ordering::Greater,
+        (_, KeyBound::Unbounded) => Ordering::Less,
+        (KeyBound::Included(left), KeyBound::Included(right))
+        | (KeyBound::Excluded(left), KeyBound::Excluded(right)) => left.cmp(right),
+        (KeyBound::Included(_), KeyBound::Excluded(_)) => Ordering::Greater,
+        (KeyBound::Excluded(_), KeyBound::Included(_)) => Ordering::Less,
+      }
+    }
+
+    fn touches(prev_end: &KeyBound, next_begin: &KeyBound) -> bool {
+      match (prev_end, next_begin) {
+        (KeyBound::Unbounded, _) | (_, KeyBound::Unbounded) => true,
+        (
+          KeyBound::Included(prev_key) | KeyBound::Excluded(prev_key),
+          KeyBound::Included(next_key) | KeyBound::Excluded(next_key),
+        ) => match prev_key.cmp(next_key) {
+          Ordering::Less => true,
+          Ordering::Greater => false,
+          Ordering::Equal => !matches!(
+            (prev_end, next_begin),
+            (KeyBound::Excluded(_), KeyBound::Excluded(_))
+          ),
+        },
+      }
+    }
+
+    let mut range_li: Vec<Self> = range_li
+      .into_iter()
+      .filter(|range| !range.is_empty())
+      .collect();
+    range_li.sort_by(|left, right| {
+      begin_cmp(&left.begin, &right.begin).then_with(|| end_cmp(&left.end, &right.end))
+    });
+    let mut merged: Vec<Self> = Vec::with_capacity(range_li.len());
+    for range in range_li {
+      if let Some(prev) = merged.last_mut()
+        && touches(&prev.end, &range.begin)
+      {
+        if end_cmp(&range.end, &prev.end) == Ordering::Greater {
+          prev.end = range.end;
+        }
+        continue;
+      }
+      merged.push(range);
+    }
+    merged
+  }
+
+  /// Advances a paginated scan cursor past `last_key` inside this range.
+  ///
+  /// Returns `None` when the successor leaves the range or cannot make
+  /// progress. Callers must advance every non-empty page regardless of page
+  /// length, because a TiKV scan may return a short non-empty page across a
+  /// region boundary; only an empty page or `None` terminates the scan.
+  pub fn next_page_cursor(&self, cursor: &[u8], last_key: &[u8]) -> Option<Vec<u8>> {
+    let next = next_key(last_key);
+    if next.as_slice() <= cursor || !self.contains(&next) {
+      return None;
+    }
+    Some(next)
+  }
 }
 
 impl Default for KeyRange {
@@ -275,5 +358,41 @@ impl PrefixRange {
       None => KeyBound::Unbounded,
     };
     KeyRange::with_bound(KeyBound::Included(self.begin.clone()), end)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn merge_li_joins_overlapping_and_adjacent_ranges() {
+    let range_li = vec![
+      KeyRange::new(b"m", b"p"),
+      KeyRange::new(b"a", b"b"),
+      KeyRange::new(b"b", b"d"),
+      KeyRange::new(b"c", b"e"),
+      KeyRange::new(b"x", b"x"),
+    ];
+    assert_eq!(
+      KeyRange::merge_li(range_li),
+      vec![KeyRange::new(b"a", b"e"), KeyRange::new(b"m", b"p")]
+    );
+  }
+
+  #[test]
+  fn next_page_cursor_continues_after_short_page() {
+    let range = KeyRange::prefix_range(b"p");
+    let cursor = b"pa".to_vec();
+    assert_eq!(
+      range.next_page_cursor(&cursor, b"pa"),
+      Some(b"pa\0".to_vec()),
+      "a short non-empty page must still advance the cursor"
+    );
+    assert_eq!(
+      range.next_page_cursor(&cursor, b"pz"),
+      None,
+      "the successor outside the prefix range ends the scan"
+    );
   }
 }

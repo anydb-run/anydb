@@ -12,7 +12,6 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
 use anydb_catalog::Catalog;
 use anydb_cdc::PipelineCfg;
-use anydb_ddl::GcQueue;
 use anydb_kv::{
   ClusterBackend, GcCoordinator, GcPd, KvClient, PdClient, TiKvClient, TiKvTransport,
 };
@@ -23,7 +22,6 @@ use ihash::{HashSet, HashSetExt};
 
 use super::{
   cdc::{CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed},
-  gc::CatalogGcQueue,
   keyspace::CoreKeyspaceSet,
 };
 use crate::{
@@ -58,8 +56,6 @@ pub struct CoreClusterRuntime<
   pub(crate) catalog: Rc<Catalog<B>>,
   /// Cross-engine usage rollup exposed by the admin surface.
   pub(crate) usage_rollup: Rc<RefCell<UsageRollup>>,
-  /// Catalog rows awaiting safe-point destruction.
-  pub(crate) gc_queue: RefCell<CatalogGcQueue>,
   /// GC safe-point and barrier control plane.
   pub(crate) gc: Rc<G>,
   /// Static CDC feed body selected by this runtime.
@@ -114,7 +110,6 @@ impl CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed> {
       transport,
       catalog,
       usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
-      gc_queue: RefCell::new(GcQueue::new()),
       gc,
       cdc: PhantomData,
     })
@@ -142,7 +137,6 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
       transport,
       catalog,
       usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
-      gc_queue: RefCell::new(GcQueue::new()),
       gc: Rc::new(gc),
       cdc: PhantomData,
     })

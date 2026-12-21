@@ -2,7 +2,9 @@
 
 use anydb_base::SqlType;
 use anydb_copr::compile_expr_ir;
-use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, SchemaHint, UnaryOp};
+use anydb_expr::{
+  BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, UnaryOp,
+};
 use anydb_kv::{KvResult, field_tp::TP_LONG_LONG};
 use anydb_kv_proto::tipb::{Expr, ScalarFuncSig};
 
@@ -100,6 +102,24 @@ fn type_mod_cast_is_rejected() -> KvResult<()> {
   ];
   compile(&plain, &[], ExprId(1), &hint_li)?;
   Ok(())
+}
+
+#[test]
+fn lower_and_upper_do_not_compile_to_identity_signatures() {
+  let hint_li = [ColumnHint::new(SqlType::Text)];
+  for func in [FuncId::Lower, FuncId::Upper] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::FuncCall {
+        id: func,
+        arg_li: 0..1,
+      },
+    ];
+    assert!(
+      compile(&node_li, &[ExprId(0)], ExprId(1), &hint_li).is_err(),
+      "{func:?} must not compile to TiKV's identity signature"
+    );
+  }
 }
 
 #[test]

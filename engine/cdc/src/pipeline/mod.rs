@@ -26,18 +26,19 @@
 
 mod types;
 
-pub use types::{
-  CdcChange, CdcChangeBatch, CdcKeyRange, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
-};
-use std::{collections::VecDeque, future::poll_fn, task::Poll};
+use std::{collections::VecDeque, future::poll_fn, mem::size_of, task::Poll};
 
 use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso, cpu};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{
-  CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KvIdentity, TiKvClient,
+  CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KvError, KvIdentity,
+  TiKvClient,
 };
 use hio::{Either, select};
 use hio_sync::{AbortSource, AbortToken};
+pub use types::{
+  CdcChange, CdcChangeBatch, CdcKeyRange, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
+};
 
 use crate::{Error, ResolvedHeap, Result, SafePointRegistration};
 
@@ -48,6 +49,9 @@ pub struct CdcPipeline<S> {
   slot: KeyspaceSlot,
   filter_loop: bool,
   batch_max: usize,
+  spill_cap: usize,
+  spill_max_bytes: usize,
+  buffered_bytes: usize,
   spill_li: VecDeque<CdcChange>,
   key_range_li: Vec<CdcKeyRange>,
   client_resolved_li: Vec<Tso>,
@@ -67,6 +71,9 @@ impl<S: CdcSource> CdcPipeline<S> {
       slot: cfg.slot,
       filter_loop: cfg.filter_loop,
       batch_max: cfg.batch_max.max(1),
+      spill_cap: cfg.spill_cap.max(1),
+      spill_max_bytes: cfg.spill_max_bytes.max(1),
+      buffered_bytes: 0,
       spill_li: VecDeque::new(),
       key_range_li: cfg.key_range_li,
       client_resolved_li,
@@ -120,6 +127,31 @@ impl<S: CdcSource> CdcPipeline<S> {
   #[inline]
   pub fn spill_cnt(&self) -> usize {
     self.spill_li.len()
+  }
+
+  /// Number of events waiting in the reorder heap and spill buffer.
+  #[inline]
+  pub fn buffered_cnt(&self) -> usize {
+    self.event_heap.len() + self.spill_li.len()
+  }
+
+  /// Payload bytes waiting in the reorder heap and spill buffer.
+  #[inline]
+  pub const fn buffered_bytes(&self) -> usize {
+    self.buffered_bytes
+  }
+
+  /// Whether the ordered buffer reached its hard count or byte bound.
+  #[inline]
+  fn at_spill_cap(&self) -> bool {
+    self.buffered_cnt() >= self.spill_cap || self.buffered_bytes >= self.spill_max_bytes
+  }
+
+  /// Whether the ordered buffer is close enough to apply fast-range backpressure.
+  #[inline]
+  fn near_spill_cap(&self) -> bool {
+    self.buffered_cnt() >= self.spill_cap.div_ceil(2)
+      || self.buffered_bytes >= self.spill_max_bytes.div_ceil(2)
   }
 
   /// Whether a change is buffered above the emitted watermark.
@@ -236,7 +268,27 @@ impl<S: CdcSource> CdcPipeline<S> {
     if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
       return Err(Error::Aborted);
     }
+    if self.at_spill_cap() {
+      return Err(spill_backpressure());
+    }
     let abort = self.abort.token();
+    // When the buffer is near its bound and one range lags the minimum
+    // watermark, poll only the lagging ranges. The leading range is paused so
+    // it can neither grow the buffer without bound nor cancel the lagging
+    // range's pending poll before it can make progress.
+    let min_resolved = self
+      .client_resolved_li
+      .iter()
+      .copied()
+      .min()
+      .unwrap_or(self.source_resolved_ts);
+    let max_resolved = self
+      .client_resolved_li
+      .iter()
+      .copied()
+      .max()
+      .unwrap_or(self.source_resolved_ts);
+    let gate_fast = self.near_spill_cap() && max_resolved > min_resolved;
     // Poll every per-range client concurrently and collect every sub-future
     // that is ready in the same wakeup. Pending clients are cancelled and
     // retried by the next fetch, so a slow range cannot head-of-line block a
@@ -245,13 +297,15 @@ impl<S: CdcSource> CdcPipeline<S> {
       let mut fut_li: Vec<_> = self
         .client_li
         .iter_mut()
-        .map(|client| Box::pin(client.poll()))
+        .enumerate()
+        .filter(|(idx, _)| !gate_fast || self.client_resolved_li[*idx] == min_resolved)
+        .map(|(idx, client)| (idx, Box::pin(client.poll())))
         .collect();
       let race = poll_fn(|cx| {
         let mut ready = Vec::new();
-        for (idx, fut) in fut_li.iter_mut().enumerate() {
+        for (idx, fut) in &mut fut_li {
           if let Poll::Ready(result) = fut.as_mut().poll(cx) {
-            ready.push((idx, result));
+            ready.push((*idx, result));
           }
         }
         if ready.is_empty() {
@@ -310,6 +364,15 @@ impl<S: CdcSource> CdcPipeline<S> {
     // its container metadata arrives. Events above the minimum client
     // watermark stay in `event_heap` until every range has resolved past them.
     cpu::checkpoint()?;
+    let incoming_bytes = event_li
+      .iter()
+      .map(|event| payload_bytes(&event.key, event.value.len(), event.old_value.as_deref()))
+      .sum::<usize>();
+    if self.buffered_cnt() + event_li.len() > self.spill_cap
+      || self.buffered_bytes.saturating_add(incoming_bytes) > self.spill_max_bytes
+    {
+      return Err(spill_backpressure());
+    }
     event_li.sort_by(|left, right| {
       (left.commit_ts, left.start_ts)
         .cmp(&(right.commit_ts, right.start_ts))
@@ -317,9 +380,12 @@ impl<S: CdcSource> CdcPipeline<S> {
     });
     cpu::checkpoint()?;
     for event in event_li {
-      self
-        .event_heap
-        .push(event.commit_ts, event.start_ts, event);
+      self.buffered_bytes = self.buffered_bytes.saturating_add(payload_bytes(
+        &event.key,
+        event.value.len(),
+        event.old_value.as_deref(),
+      ));
+      self.event_heap.push(event.commit_ts, event.start_ts, event);
     }
     // A multi-range round can only advance to the slowest client's watermark.
     let resolved_ts = self
@@ -332,6 +398,9 @@ impl<S: CdcSource> CdcPipeline<S> {
     while let Some(entry) = self.event_heap.pop_ready(self.source_resolved_ts.get()) {
       let change = change_of(entry.item);
       if self.filter_loop && change.origin.is_replica() {
+        self.buffered_bytes = self
+          .buffered_bytes
+          .saturating_sub(change_payload_bytes(&change));
         continue;
       }
       self.spill_li.push_back(change);
@@ -410,6 +479,8 @@ impl<S: CdcSource> CdcPipeline<S> {
       });
     }
     let change_li: Vec<CdcChange> = self.spill_li.drain(..take).collect();
+    let drained_bytes: usize = change_li.iter().map(change_payload_bytes).sum();
+    self.buffered_bytes = self.buffered_bytes.saturating_sub(drained_bytes);
     self.emitted_ts = batch_ts;
     Ok(CdcChangeBatch {
       slot: self.slot,
@@ -505,7 +576,12 @@ impl<S: CdcSource> CdcPipeline<S> {
       };
       sink.encode_batch(&logical, timeout, abort).await?
     };
-    self.spill_li.drain(..take);
+    let drained_bytes: usize = self
+      .spill_li
+      .drain(..take)
+      .map(|change| change_payload_bytes(&change))
+      .sum();
+    self.buffered_bytes = self.buffered_bytes.saturating_sub(drained_bytes);
     self.emitted_ts = batch_ts;
     Ok(Some((batch_ts, frame)))
   }
@@ -577,6 +653,30 @@ impl CdcPipeline<GrpcCdcSource> {
 #[inline]
 fn txn_key(change: &CdcChange) -> (u64, u64) {
   (change.commit_ts.get(), change.start_ts.get())
+}
+
+/// Payload bytes attributed to one buffered key/value pair.
+#[inline]
+fn payload_bytes(key: &[u8], value_len: usize, old_value: Option<&[u8]>) -> usize {
+  size_of::<CdcChange>()
+    .saturating_add(key.len())
+    .saturating_add(value_len)
+    .saturating_add(old_value.map_or(0, <[u8]>::len))
+}
+
+/// Payload bytes attributed to one buffered change.
+#[inline]
+fn change_payload_bytes(change: &CdcChange) -> usize {
+  payload_bytes(
+    &change.key,
+    change.value.as_ref().map_or(0, Vec::len),
+    change.old_value.as_deref(),
+  )
+}
+
+/// Backpressure failure raised when the spill buffer exceeds its hard bound.
+fn spill_backpressure() -> Error {
+  Error::Kv(KvError::Cdc("cdc pipeline spill buffer exceeded its bound"))
 }
 
 /// Converts one client event into the owned pipeline view.

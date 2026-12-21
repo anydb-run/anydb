@@ -541,6 +541,30 @@ fn regexp_replace_pushdown_requires_exact_literals() {
   ];
   assert!(policy(&optional_group).is_local());
 
+  let top_level_alternation = [
+    ExprNode::Column(0),
+    ExprNode::Text(r"^a|b"),
+    ExprNode::Text(r"Z"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(policy(&top_level_alternation).is_local());
+
+  let branch_group = [
+    ExprNode::Column(0),
+    ExprNode::Text(r"^(?:(a)|b)"),
+    ExprNode::Text(r"\1"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(policy(&branch_group).is_local());
+
+  let nested_branch = [
+    ExprNode::Column(0),
+    ExprNode::Text(r"^(?:a|b)c$"),
+    ExprNode::Text(r"Z"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(!policy(&nested_branch).is_local());
+
   let pattern_column = [
     ExprNode::Column(0),
     ExprNode::Column(1),

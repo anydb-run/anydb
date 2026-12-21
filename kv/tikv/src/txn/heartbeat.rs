@@ -10,9 +10,22 @@ use super::{TiKvTxn, hub::HeartbeatLease};
 use crate::backend::{KvClient, RollbackReq};
 
 impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
-  /// Registers the lease with the per-core heartbeat hub once.
+  /// Registers the lease with the per-core heartbeat hub when it is not live.
+  ///
+  /// The cached hub handle is only a cache: the hub may have removed the entry
+  /// after `TxnNotFound` or too many transient failures, so a later lock or
+  /// flush must re-register instead of treating the stale handle as proof that
+  /// the lease is still being renewed.
   pub(super) fn start_heartbeat(&mut self) {
-    if self.heartbeat.is_some() || self.state.primary.is_none() {
+    if self.state.primary.is_none() {
+      return;
+    }
+    let start_ts = self.state.start_ts;
+    if self
+      .heartbeat
+      .as_ref()
+      .is_some_and(|hub| hub.contains(start_ts))
+    {
       return;
     }
     let Some(hub) = self.client.heartbeat_hub() else {

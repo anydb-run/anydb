@@ -206,7 +206,7 @@ impl<B: KvClient> TiKvDagExec<B> {
   /// stream before truncating, so the executor disables paging above them even
   /// when the splitter selected a page size.
   pub fn paging_size(&self) -> u32 {
-    if self.plan.disables_paging() || plan_has_partial_agg(&self.plan.root) {
+    if self.plan.disables_paging() || self.plan.contains_partial_agg() {
       0
     } else {
       self.paging_size
@@ -738,17 +738,6 @@ fn build_probe_filter_expr_li(
       let col = rf_column_ref(slot, target_ty);
       Some(vec![build_balanced_or(&col, target_ty, value_li)?])
     }
-  }
-}
-
-fn plan_has_partial_agg(node: &ExecNode) -> bool {
-  match node {
-    ExecNode::Aggregation { .. } => true,
-    ExecNode::Selection { child, .. }
-    | ExecNode::Projection { child, .. }
-    | ExecNode::TopN { child, .. }
-    | ExecNode::Limit { child, .. } => plan_has_partial_agg(child),
-    ExecNode::TableScan { .. } | ExecNode::IndexScan { .. } => false,
   }
 }
 

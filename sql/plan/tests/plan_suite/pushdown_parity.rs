@@ -656,8 +656,6 @@ fn text_builtin_lowers_to_utf8_signature() {
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let one_arg = [ExprId(0)];
   for (id, sig) in [
-    (FuncId::Lower, ScalarFuncSig::Lower),
-    (FuncId::Upper, ScalarFuncSig::Upper),
     (FuncId::Length, ScalarFuncSig::CharLengthUtf8),
     (FuncId::OctetLength, ScalarFuncSig::Length),
   ] {
@@ -701,6 +699,15 @@ fn text_builtin_lowers_to_utf8_signature() {
     &text_hint,
     ScalarFuncSig::Substring3ArgsUtf8,
   );
+}
+
+#[test]
+fn lower_and_upper_stay_local() {
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  for id in [FuncId::Lower, FuncId::Upper] {
+    let node_li = [ExprNode::Column(0), ExprNode::FuncCall { id, arg_li: 0..1 }];
+    assert_local(&node_li, ExprId(1), &text_hint);
+  }
 }
 
 #[test]

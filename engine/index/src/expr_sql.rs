@@ -111,7 +111,18 @@ where
         .copied()
         .ok_or(Error::InvalidSpec("column slot out of range"))?;
       match col_name(col_id) {
-        Some(name) => write_ident(&name, out),
+        Some(name) => {
+          // Always quote: the index layer has no dialect keyword table, so a
+          // bare identifier could be a reserved word and fail to reparse.
+          out.push('"');
+          for ch in name.chars() {
+            if ch == '"' {
+              out.push('"');
+            }
+            out.push(ch);
+          }
+          out.push('"');
+        }
         None => {
           let _ = write!(out, "att{}", col_id.get());
         }
@@ -414,29 +425,6 @@ fn write_uuid(bytes: &[u8; 16], out: &mut String) {
     let _ = write!(out, "{b:02x}");
   }
   out.push_str("'::uuid");
-}
-
-fn write_ident(ident: &str, out: &mut String) {
-  let plain = !ident.is_empty()
-    && ident.bytes().enumerate().all(|(i, b)| match (i, b) {
-      (0, b'a'..=b'z' | b'_') => true,
-      (0, _) => false,
-      (_, b'a'..=b'z' | b'0'..=b'9' | b'_') => true,
-      _ => false,
-    });
-  if plain {
-    out.push_str(ident);
-    return;
-  }
-  out.push('"');
-  for ch in ident.chars() {
-    if ch == '"' {
-      out.push_str("\"\"");
-    } else {
-      out.push(ch);
-    }
-  }
-  out.push('"');
 }
 
 fn sql_cast_type(ty: SqlType) -> &'static str {

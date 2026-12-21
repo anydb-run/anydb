@@ -5,7 +5,7 @@ use super::*;
 /// Largest user display name accepted by the directory.
 const USER_NAME_MAX_BYTE: usize = 128;
 
-pub(super) fn role_holds_admin(role: &OrgRole, meta: &OrgMeta, now_us: u64) -> bool {
+pub(crate) fn role_holds_admin(role: &OrgRole, meta: &OrgMeta, now_us: u64) -> bool {
   // `conn_limit = 0` denies new logins but does not remove the role's admin
   // capability; PostgreSQL allows setting the last administrator to zero
   // without deleting the role or downgrading its scope.
@@ -13,18 +13,6 @@ pub(super) fn role_holds_admin(role: &OrgRole, meta: &OrgMeta, now_us: u64) -> b
     && meta.enabled_engine_set.contains(role.engine)
     && role.can_login
     && role.valid_until_us.is_none_or(|until| until > now_us)
-}
-
-pub(super) fn binding_scope_map(
-  binding_li: &[PlatformRoleBinding],
-) -> HashMap<(EngineKind, RoleId), RoleScope> {
-  let mut map = HashMap::with_capacity(binding_li.len());
-  for binding in binding_li {
-    if binding.enabled {
-      map.insert((binding.engine, binding.role_id), binding.scope);
-    }
-  }
-  map
 }
 
 pub(super) fn validate_user_name(name: &str) -> Result<()> {
@@ -190,4 +178,3 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     Ok((meta, user_li, role_li, now_us))
   }
 }
-

@@ -16,18 +16,17 @@
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 
+pub(super) use super::table_lock_cache::TableLockEmptyCache;
 use super::{
-  *,
   table_lock_cache::{
     GuardState, ROW_EXCLUSIVE_MODE, TABLE_LOCK_GUARD_LEN, TableLockPending, decode_guard,
     table_lock_scope_key,
   },
+  *,
 };
 use crate::table_lock::{
   TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope, table_lock_mode_conflict,
 };
-
-pub(super) use super::table_lock_cache::TableLockEmptyCache;
 
 /// Marks an in-progress table-lock application abandoned when its future is
 /// dropped before confirmation or explicit cleanup handoff.
@@ -72,9 +71,7 @@ fn guard_put(key: &[u8], current: Option<GuardState>, mask: u16) -> MutationEntr
 impl<B: KvClient> Catalog<B> {
   /// Drops the cached table-lock state for one relation scope.
   pub fn invalidate_table_lock_empty(&self, scope: TableLockScope) {
-    self
-      .table_lock_empty
-      .remove(table_lock_scope_key(scope));
+    self.table_lock_empty.remove(table_lock_scope_key(scope));
   }
 
   /// Drops every cached table-lock scope entry in this catalog instance.
@@ -109,8 +106,9 @@ impl<B: KvClient> Catalog<B> {
 
   /// Whether the compute node behind `owner_id` no longer holds a live lease.
   ///
-  /// A missing node lease is treated as live, matching the advisory conflict
-  /// path: only an explicitly expired heartbeat lets a holder be reclaimed.
+  /// A missing node lease means the node shut down and published its lease
+  /// deletion, so its remaining table locks are reclaimable; only an opaque
+  /// holder without a node lease stays live.
   async fn table_lock_owner_gone(
     &self,
     owner_id: LeaseOwnerId,
@@ -126,7 +124,7 @@ impl<B: KvClient> Catalog<B> {
       },
     };
     let Some(lease) = self.get_node_lease(node_id.get(), budget).await? else {
-      return Ok(false);
+      return Ok(true);
     };
     Ok(!lease.is_live(now_ms) || lease.node_id != node_id)
   }
@@ -205,9 +203,7 @@ impl<B: KvClient> Catalog<B> {
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
-    self
-      .drain_table_lock_pending_scope(scope, budget)
-      .await?;
+    self.drain_table_lock_pending_scope(scope, budget).await?;
     let mut cas_attempt = 0_u32;
     loop {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
@@ -288,9 +284,8 @@ impl<B: KvClient> Catalog<B> {
       }
       mode_mask |= 1_u16 << mode;
       if !already_owned {
-        mutation_li.push(
-          MutationEntry::put(&next_key, &next.encode()).with_assertion(Assertion::NotExist),
-        );
+        mutation_li
+          .push(MutationEntry::put(&next_key, &next.encode()).with_assertion(Assertion::NotExist));
       }
       mutation_li.push(guard_put(&guard_key, guard, mode_mask));
       // Evict any cached empty-scope entry before writing so local read-only
@@ -416,12 +411,7 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<()> {
     if pending.old_mask & (1_u8 << pending.mode) == 0 {
       self
-        .release_table_lock_inner(
-          pending.scope,
-          pending.holder,
-          pending.mode,
-          budget,
-        )
+        .release_table_lock_inner(pending.scope, pending.holder, pending.mode, budget)
         .await?;
     }
     self.table_lock_empty.remove_pending(pending.req_id);
@@ -501,9 +491,7 @@ impl<B: KvClient> Catalog<B> {
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
-    self
-      .drain_table_lock_pending_scope(scope, budget)
-      .await?;
+    self.drain_table_lock_pending_scope(scope, budget).await?;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
     let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
@@ -518,7 +506,7 @@ impl<B: KvClient> Catalog<B> {
     }
     let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
     for (key, raw) in &pair_li {
-      let Some((_, _, _, row_owner, row_holder, _, _)) = parse_table_lock_holder_key(key) else {
+      let Some((_, _, _, row_owner, row_holder, ..)) = parse_table_lock_holder_key(key) else {
         continue;
       };
       if row_owner == holder.owner_id && row_holder == holder.holder_id {
@@ -551,9 +539,7 @@ impl<B: KvClient> Catalog<B> {
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    self
-      .drain_table_lock_pending_scope(scope, budget)
-      .await?;
+    self.drain_table_lock_pending_scope(scope, budget).await?;
     self
       .release_table_lock_inner(scope, holder, mode, budget)
       .await
@@ -592,8 +578,7 @@ impl<B: KvClient> Catalog<B> {
       let mut other_exists = false;
       let mut mode_mask = 0_u16;
       for (key, _) in &pair_li {
-        let Some((_, _, _, row_owner, row_holder, row_mode, _)) =
-          parse_table_lock_holder_key(key)
+        let Some((_, _, _, row_owner, row_holder, row_mode, _)) = parse_table_lock_holder_key(key)
         else {
           continue;
         };

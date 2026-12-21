@@ -270,6 +270,54 @@ pub(super) struct HeldLock {
 }
 
 impl HeldLock {
+  /// Whether any shared acquisition remains on this core.
+  #[inline]
+  pub(super) fn has_shared(&self) -> bool {
+    !self.shared.is_empty()
+  }
+
+  /// Whether any exclusive acquisition remains on this core.
+  #[inline]
+  pub(super) fn has_exclusive(&self) -> bool {
+    self.excl.is_some()
+  }
+
+  /// Projects `(shared_remaining, exclusive_remaining)` after taking one
+  /// acquisition, without mutating the slot.
+  pub(super) fn take_modes(&self, session: u64, shared: bool, xact: bool) -> (bool, bool) {
+    let mut shared_rem = !self.shared.is_empty();
+    let mut excl_rem = self.excl.is_some();
+    if shared {
+      if let Some(count) = self.shared.get(&session) {
+        let left = count.count_of(xact) == 1 && count.count_of(!xact) == 0;
+        if left {
+          shared_rem = self.shared.len() > 1;
+        }
+      }
+    } else if let Some((owner, count)) = &self.excl
+      && *owner == session
+      && count.count_of(xact) == 1
+      && count.count_of(!xact) == 0
+    {
+      excl_rem = false;
+    }
+    (shared_rem, excl_rem)
+  }
+
+  /// Projects `(shared_remaining, exclusive_remaining)` after clearing one
+  /// session class, without mutating the slot.
+  pub(super) fn clear_modes(&self, session: u64, xact: bool, both: bool) -> (bool, bool) {
+    let excl_rem = self
+      .excl
+      .as_ref()
+      .is_some_and(|(owner, count)| *owner != session || !count.after_clear(xact, both).is_empty());
+    let shared_rem = self
+      .shared
+      .iter()
+      .any(|(other, count)| *other != session || !count.after_clear(xact, both).is_empty());
+    (shared_rem, excl_rem)
+  }
+
   /// Whether no acquisition remains.
   #[inline]
   pub(super) fn is_empty(&self) -> bool {
@@ -319,39 +367,6 @@ impl HeldLock {
     self
       .count_of(session, shared)
       .is_some_and(|count| count.count_of(xact) > 0)
-  }
-
-  /// Whether taking one acquisition would leave no acquisition of this lease.
-  ///
-  /// The read-only projection lets a release decide the durable action before
-  /// it suspends on the remote call, so a failed or cancelled call leaves the
-  /// local counts untouched.
-  pub(super) fn take_one_leaves_empty(&self, session: u64, shared: bool, xact: bool) -> bool {
-    let Some(count) = self.count_of(session, shared) else {
-      return false;
-    };
-    if count.count_of(xact) != 1 || count.count_of(!xact) != 0 {
-      return false;
-    }
-    let other_holder = if shared {
-      self.excl.is_some() || self.shared.len() > 1
-    } else {
-      !self.shared.is_empty()
-    };
-    !other_holder
-  }
-
-  /// Whether clearing the selected class would leave no acquisition behind.
-  pub(super) fn clear_leaves_empty(&self, session: u64, xact: bool, both: bool) -> bool {
-    if let Some((owner, count)) = self.excl
-      && (owner != session || !count.after_clear(xact, both).is_empty())
-    {
-      return false;
-    }
-    self
-      .shared
-      .iter()
-      .all(|(other, count)| *other == session && count.after_clear(xact, both).is_empty())
   }
 
   /// Whether a request of `session` conflicts with another local holder.

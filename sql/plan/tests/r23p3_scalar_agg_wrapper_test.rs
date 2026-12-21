@@ -611,3 +611,61 @@ fn unsafe_wrappers_are_rejected_without_mutating_plan() -> TestResult {
 
   Ok(())
 }
+
+#[test]
+fn scalar_agg_project_column_zero_decorrelates() -> TestResult {
+  let mut plan = PlanIr::new();
+  let outer = push_scan(&mut plan, 1, &[1, 2], None)?;
+  let inner_key = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let outer_ref = push_outer_ref(&mut plan, 1, 0, SqlType::Int8)?;
+  let corr_eq = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: inner_key,
+      right: outer_ref,
+    },
+    ty(SqlType::Bool, true),
+  )?;
+  let inner = push_scan(&mut plan, 2, &[1, 2], Some(corr_eq))?;
+  let agg_arg = plan.push_expr(ExprNode::Column(1), ty(SqlType::Float8, true))?;
+  let agg_idx = push_agg_item(&mut plan, AggFunc::Avg, Some(agg_arg))?;
+  let agg_ref = plan.push_agg_ref(agg_idx)?;
+  let agg_node = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: inner,
+    group_li: 0..0,
+    agg_li: agg_ref..agg_ref + 1,
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  let col_zero = plan.push_expr(ExprNode::Column(0), ty(SqlType::Float8, true))?;
+  let p_item = plan.push_project_item(ProjectItem {
+    expr: col_zero,
+    name_id: 0,
+  })?;
+  let sub_proj = plan.push_node(PlanNode::Project {
+    input: agg_node,
+    item_li: p_item..p_item + 1,
+  })?;
+  let scalar = push_scalar_slot(&mut plan, sub_proj, SqlType::Float8)?;
+  let outer_c0 = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8, true))?;
+  let i0 = plan.push_project_item(ProjectItem {
+    expr: outer_c0,
+    name_id: 0,
+  })?;
+  let i1 = plan.push_project_item(ProjectItem {
+    expr: scalar,
+    name_id: 0,
+  })?;
+  let root = plan.push_node(PlanNode::Project {
+    input: outer,
+    item_li: i0..i1 + 1,
+  })?;
+  let mut plan = plan.with_root(root);
+  assert!(OptimizerPipeline::decorrelate(&mut plan));
+  assert_no_subquery_slots(&plan);
+  let join = find_left_join(&plan, plan.root())
+    .ok_or("Column(0) scalar aggregate must lower to a Left Join")?;
+  assert_eq!(join.kind, JoinKind::Left);
+  assert!(matches!(plan.node(join.right), Some(PlanNode::Aggregate(_))));
+  Ok(())
+}

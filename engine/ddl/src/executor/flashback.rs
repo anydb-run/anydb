@@ -34,6 +34,27 @@ const FLASHBACK_TABLE_LOCK_MODE: u8 = 7;
 /// Holder identifier of the single flashback table-lock owner.
 const FLASHBACK_TABLE_LOCK_HOLDER: u64 = 0;
 
+/// GC barriers pinning both the data keyspace and the control-plane keyspace.
+///
+/// A shared table's rows and `SYS_AUTOID` counter live in different keyspaces,
+/// so the flashback must pin both safe points for the whole diff and release
+/// both on every exit path.
+struct SharedFlashbackBarrier<'a, P: GcPd> {
+  data: SafePointLease<'a, P>,
+  sys: Option<SafePointLease<'a, P>>,
+}
+
+impl<P: GcPd> SharedFlashbackBarrier<'_, P> {
+  /// Renews every held barrier once its renewal interval elapses.
+  async fn renew_if_due(&mut self) -> Result<()> {
+    self.data.renew_if_due().await?;
+    if let Some(sys) = &mut self.sys {
+      sys.renew_if_due().await?;
+    }
+    Ok(())
+  }
+}
+
 impl<B: KvClient> DdlExecutor<B> {
   /// Restores one shared (Mode A) table with a bounded transactional diff.
   ///
@@ -107,12 +128,14 @@ impl<B: KvClient> DdlExecutor<B> {
       ));
     }
     let keyspace_id = self.backend().keyspace().id().get();
-    let state = pd.get_gc_state(keyspace_id).await?;
-    let safe = GcBound::from_state(&state);
-    if target_ts < safe.min() {
-      return Err(Error::FlashbackRejected(
-        "target timestamp is below the GC safe point",
-      ));
+    let sys_keyspace_id = self.sys_backend().keyspace().id().get();
+    for keyspace in [keyspace_id, sys_keyspace_id] {
+      let state = pd.get_gc_state(keyspace).await?;
+      if target_ts < GcBound::from_state(&state).min() {
+        return Err(Error::FlashbackRejected(
+          "target timestamp is below the GC safe point",
+        ));
+      }
     }
     // A task identifier makes the barrier unique per call, so two concurrent
     // flashbacks never overwrite each other's protected timestamp.
@@ -122,26 +145,63 @@ impl<B: KvClient> DdlExecutor<B> {
     registration
       .arm(pd, Tso::new(target_ts), FLASHBACK_BARRIER_TTL_SEC)
       .await?;
-    let protected = pd.get_gc_state(keyspace_id).await?;
-    if protected.txn_safe_point > target_ts || GcBound::from_state(&protected).min() > target_ts {
+    let sys_registration = (sys_keyspace_id != keyspace_id).then(|| {
+      SafePointRegistration::new(self.sys_backend().keyspace(), KeyspaceSlot::Sys, 0, nonce)
+    });
+    if let Some(sys) = &sys_registration
+      && let Err(err) = sys
+        .arm(pd, Tso::new(target_ts), FLASHBACK_BARRIER_TTL_SEC)
+        .await
+    {
+      if let Err(release_err) = registration.release(pd).await {
+        warn!("flashback data barrier released after sys arm failure: {release_err}");
+      }
+      return Err(Error::Cdc(Box::new(err)));
+    }
+    let mut pin_ok = true;
+    for keyspace in [keyspace_id, sys_keyspace_id] {
+      let protected = pd.get_gc_state(keyspace).await?;
+      if protected.txn_safe_point > target_ts || GcBound::from_state(&protected).min() > target_ts {
+        pin_ok = false;
+        break;
+      }
+    }
+    if !pin_ok {
       if let Err(err) = registration.release(pd).await {
         warn!("flashback barrier released without pinning the safe point: {err}");
+      }
+      if let Some(sys) = &sys_registration
+        && let Err(err) = sys.release(pd).await
+      {
+        warn!("flashback sys barrier released without pinning the safe point: {err}");
       }
       return Err(Error::FlashbackRejected(
         "gc barrier did not pin the transaction safe point",
       ));
     }
     let release = registration.clone();
-    let mut lease = SafePointLease::new(
-      registration,
-      pd,
-      Tso::new(target_ts),
-      FLASHBACK_BARRIER_TTL_SEC,
-      FLASHBACK_BARRIER_RENEW_SEC,
-    );
+    let sys_release = sys_registration.clone();
+    let mut barrier = SharedFlashbackBarrier {
+      data: SafePointLease::new(
+        registration,
+        pd,
+        Tso::new(target_ts),
+        FLASHBACK_BARRIER_TTL_SEC,
+        FLASHBACK_BARRIER_RENEW_SEC,
+      ),
+      sys: sys_registration.map(|sys| {
+        SafePointLease::new(
+          sys,
+          pd,
+          Tso::new(target_ts),
+          FLASHBACK_BARRIER_TTL_SEC,
+          FLASHBACK_BARRIER_RENEW_SEC,
+        )
+      }),
+    };
     let result = self
       .apply_shared_diff(
-        &mut lease,
+        &mut barrier,
         SharedDiff {
           meta,
           scope,
@@ -155,9 +215,16 @@ impl<B: KvClient> DdlExecutor<B> {
     // A barrier that cannot be released keeps the safe point pinned, so the
     // failure is reported instead of being swallowed by the diff result.
     let release_result = release.release(pd).await;
-    match (result, release_result) {
-      (Ok(outcome), Ok(_)) => Ok(outcome),
-      (Ok(_), Err(err)) => Err(Error::Cdc(Box::new(err))),
+    let sys_release_result = match sys_release {
+      Some(sys) => Some(sys.release(pd).await),
+      None => None,
+    };
+    let release_err = release_result
+      .err()
+      .or_else(|| sys_release_result.and_then(|res| res.err()));
+    match (result, release_err) {
+      (Ok(outcome), None) => Ok(outcome),
+      (Ok(_), Some(err)) => Err(Error::Cdc(Box::new(err))),
       (Err(err), _) => Err(err),
     }
   }
@@ -165,7 +232,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Streams the row and index diffs and commits them in bounded batches.
   async fn apply_shared_diff<P: GcPd>(
     &self,
-    lease: &mut SafePointLease<'_, P>,
+    barrier: &mut SharedFlashbackBarrier<'_, P>,
     ctx: SharedDiff<'_>,
   ) -> Result<FlashbackOutcome> {
     let SharedDiff {
@@ -241,15 +308,9 @@ impl<B: KvClient> DdlExecutor<B> {
     for range in &range_li {
       let span = range.to_kv_bounds();
       for span in self.backfill_task_li_on(self.backend(), &span) {
-        lease.renew_if_due().await?;
+        barrier.renew_if_due().await?;
         let (applied, deleted) = self
-          .diff_snapshot_chunked(
-            &span,
-            (target_ts, current_ts),
-            &mut writer,
-            abort,
-            lease,
-          )
+          .diff_snapshot_chunked(&span, (target_ts, current_ts), &mut writer, abort, barrier)
           .await?;
         applied_n += applied;
         deleted_n += deleted;
@@ -259,18 +320,17 @@ impl<B: KvClient> DdlExecutor<B> {
     // `SYS_AUTOID` lives in the control plane, so its restore uses the system
     // backend while the table rows and indexes above use the data backend.
     let autoid_span = autoid_range.to_kv_bounds();
-    let mut autoid_writer =
-      DiffWriter::new_without_guard(self.sys_backend(), current_ts, budget);
+    let mut autoid_writer = DiffWriter::new_without_guard(self.sys_backend(), current_ts, budget);
     let autoid_before = applied_n + deleted_n;
     for span in self.backfill_task_li_on(self.sys_backend(), &autoid_span) {
-      lease.renew_if_due().await?;
+      barrier.renew_if_due().await?;
       let (applied, deleted) = self
         .diff_snapshot_chunked(
           &span,
           (target_ts, current_ts),
           &mut autoid_writer,
           abort,
-          lease,
+          barrier,
         )
         .await?;
       applied_n += applied;
@@ -297,7 +357,7 @@ impl<B: KvClient> DdlExecutor<B> {
     ts_pair: (u64, u64),
     writer: &mut DiffWriter<'_, B>,
     abort: &AbortToken,
-    lease: &mut SafePointLease<'_, P>,
+    barrier: &mut SharedFlashbackBarrier<'_, P>,
   ) -> Result<(usize, usize)> {
     let (target_ts, current_ts) = ts_pair;
     let (begin, end) = (span.0.as_slice(), span.1.as_slice());
@@ -311,13 +371,25 @@ impl<B: KvClient> DdlExecutor<B> {
       if let Some(kind) = writer.budget.expired_kind(Instant::now()) {
         return Err(Error::Timeout(kind));
       }
-      lease.renew_if_due().await?;
-      let stale_li =
-        scan_at_limit(writer.backend, &cursor, end, target_ts, ReadMode::StaleRead, writer.budget)
-        .await?;
-      let current_li =
-        scan_at_limit(writer.backend, &cursor, end, current_ts, ReadMode::Leader, writer.budget)
-        .await?;
+      barrier.renew_if_due().await?;
+      let stale_li = scan_at_limit(
+        writer.backend,
+        &cursor,
+        end,
+        target_ts,
+        ReadMode::StaleRead,
+        writer.budget,
+      )
+      .await?;
+      let current_li = scan_at_limit(
+        writer.backend,
+        &cursor,
+        end,
+        current_ts,
+        ReadMode::Leader,
+        writer.budget,
+      )
+      .await?;
       let page_cap = match (
         stale_li.len() >= FLASHBACK_SCAN_PAGE as usize,
         current_li.len() >= FLASHBACK_SCAN_PAGE as usize,

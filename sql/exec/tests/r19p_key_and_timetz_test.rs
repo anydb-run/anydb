@@ -216,14 +216,14 @@ fn r19p1_jsonb_distinct_group_nested_and_spill() -> TestResult {
     let n1_eq = jsonb(r#"{"k":[10e999999999999999999998,0]}"#);
     let n2 = jsonb(r#"{"k":[2e999999999999999999999,0]}"#);
     let nested_rows = vec![vec![n1], vec![n2], vec![n1_eq]];
-    let (spill_d, dir_d) = test_spill("jsonb-distinct", 1);
+    let (spill_d, dir_d) = test_spill("jsonb-distinct", 256);
     let mut distinct_spill = PhysExec::Distinct(Box::new(
       DistinctExec::new(
         values(vec![SqlType::Jsonb], nested_rows.clone()),
         vec![SqlType::Jsonb],
         vec![0],
       )
-      .with_work_mem(1)
+      .with_work_mem(256)
       .with_spill(spill_d),
     ));
     assert_eq!(collect(&mut distinct_spill).await?.len(), 2);

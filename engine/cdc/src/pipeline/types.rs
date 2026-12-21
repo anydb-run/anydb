@@ -11,6 +11,9 @@ pub const DEFAULT_BATCH_MAX: usize = 1024;
 /// Default capacity bound of the ordered spill buffer.
 pub const DEFAULT_SPILL_CAP: usize = 8192;
 
+/// Default payload byte bound of the ordered spill buffer.
+const DEFAULT_SPILL_MAX_BYTES: usize = 64 << 20;
+
 /// Logical half-open key range observed by one feed.
 pub type CdcKeyRange = (Vec<u8>, Vec<u8>);
 
@@ -27,6 +30,10 @@ pub struct PipelineCfg {
   pub old_value: bool,
   /// Maximum changes per emitted batch.
   pub batch_max: usize,
+  /// Maximum changes waiting in the reorder heap and spill buffer.
+  pub spill_cap: usize,
+  /// Maximum payload bytes waiting in the reorder heap and spill buffer.
+  pub spill_max_bytes: usize,
   /// Sorted, disjoint logical key ranges observed by the feed.
   ///
   /// An empty list subscribes to the whole keyspace. A narrowed list lets the
@@ -52,6 +59,8 @@ impl PipelineCfg {
       filter_loop: true,
       old_value: true,
       batch_max: DEFAULT_BATCH_MAX,
+      spill_cap: DEFAULT_SPILL_CAP,
+      spill_max_bytes: DEFAULT_SPILL_MAX_BYTES,
       key_range_li: Vec::new(),
     }
   }
@@ -218,4 +227,3 @@ impl CdcChangeBatch {
     }))
   }
 }
-

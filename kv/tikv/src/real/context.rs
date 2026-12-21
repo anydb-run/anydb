@@ -122,12 +122,9 @@ impl TiKvClient {
         conflict_ts: conflict.conflict_commit_ts,
       };
     }
-    if !error.retryable.is_empty() {
-      return KvError::Conflict;
-    }
-    if !error.abort.is_empty() {
-      return KvError::RegionError("tikv aborted the request");
-    }
+    // Structured protobuf fields must win over the legacy retryable/abort
+    // text: TiKV fills `retryable` alongside `txn_lock_not_found` and other
+    // terminal errors, so reading the text first would hide the exact class.
     if error.deadlock.is_some() {
       return KvError::Deadlock;
     }
@@ -161,6 +158,12 @@ impl TiKvClient {
       || error.commit_ts_too_large.is_some()
     {
       return KvError::Conflict;
+    }
+    if !error.retryable.is_empty() {
+      return KvError::Conflict;
+    }
+    if !error.abort.is_empty() {
+      return KvError::RegionError("tikv aborted the request");
     }
     KvError::RegionError("key error from tikv")
   }

@@ -12,6 +12,17 @@ const DISTINCT_PART_CNT: u16 = 16;
 /// Rows accumulated per hash partition before one spill batch is sealed.
 const DISTINCT_SPILL_BATCH_ROW_CNT: usize = 256;
 
+/// Effective memory budget shared by every blocking operator.
+///
+/// The operator's own budget, the executor `work_mem` and the configured
+/// spill threshold all apply; the smallest non-zero value wins.
+pub(crate) fn effective_work_mem<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  work_mem: usize,
+  ctx: &ExecContext<D, P, B>,
+) -> usize {
+  work_mem.min(ctx.work_mem).min(ctx.spill_budget()).max(1)
+}
+
 /// Hash partition of one encoded key.
 #[inline]
 fn distinct_partition(key: &[u8]) -> usize {
@@ -40,6 +51,12 @@ pub struct DistinctExec<B: KvClient = TiKvClient> {
   key_buf: Vec<u8>,
   /// Rows waiting in each hash partition for one compact spill batch.
   part_buf_li: Vec<Vec<DataRow>>,
+  /// Bytes retained by each pending partition batch.
+  part_buf_byte_li: Vec<usize>,
+  /// Bytes retained by all pending partition batches.
+  part_buf_byte: usize,
+  /// Bytes retained by the per-partition seed key sets.
+  seed_byte: usize,
   done: bool,
   spill: Option<SpillManager<SpillBackend>>,
   work_mem: usize,
@@ -67,6 +84,9 @@ impl<B: KvClient> DistinctExec<B> {
       part_buf_li: (0..usize::from(DISTINCT_PART_CNT))
         .map(|_| Vec::new())
         .collect(),
+      part_buf_byte_li: vec![0; usize::from(DISTINCT_PART_CNT)],
+      part_buf_byte: 0,
+      seed_byte: 0,
       done: false,
       spill: None,
       work_mem: 64 * 1024 * 1024,
@@ -108,6 +128,9 @@ impl<B: KvClient> DistinctExec<B> {
     for buf in &mut self.part_buf_li {
       buf.clear();
     }
+    self.part_buf_byte_li.fill(0);
+    self.part_buf_byte = 0;
+    self.seed_byte = 0;
     self.done = false;
     self.spilling = false;
     self.part_cursor = 0;
@@ -125,7 +148,7 @@ impl<B: KvClient> DistinctExec<B> {
     if self.spilling {
       return self.next_spill_chunk(ctx).await;
     }
-    let work_mem = self.work_mem.min(ctx.work_mem).max(1);
+    let work_mem = effective_work_mem(self.work_mem, ctx);
     while !self.done {
       ctx.checkpoint().await?;
       if self.chunk.is_none() {
@@ -192,6 +215,7 @@ impl<B: KvClient> DistinctExec<B> {
     row_cursor: usize,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    let budget = effective_work_mem(self.work_mem, ctx);
     let mut manager = match self.spill.take() {
       Some(manager) => manager,
       None => context_spill(ctx)?,
@@ -199,14 +223,17 @@ impl<B: KvClient> DistinctExec<B> {
     let mut seed_part_li: Vec<HashSet<Vec<u8>>> = (0..usize::from(DISTINCT_PART_CNT))
       .map(|_| HashSet::default())
       .collect();
+    let mut seed_byte = 0usize;
     let seen = take(&mut self.seen);
     for (index, key) in seen.into_iter().enumerate() {
       ctx.tick(index)?;
+      seed_byte = seed_byte.saturating_add(distinct_key_byte(key.len()));
       let part = distinct_partition(&key);
       if let Some(slot) = seed_part_li.get_mut(part) {
         slot.insert(key);
       }
     }
+    self.seed_byte = seed_byte;
     let pending = take(&mut self.pending);
     // Pending rows were never emitted, so their keys are not part of the seed
     // set that suppresses duplicates against already returned rows.
@@ -220,14 +247,14 @@ impl<B: KvClient> DistinctExec<B> {
     }
     for (index, row) in pending.into_iter().enumerate() {
       ctx.tick(index)?;
-      self.stage_spill_row(&mut manager, row, ctx).await?;
+      self.stage_spill_row(&mut manager, row, budget, ctx).await?;
     }
     for index in row_cursor..chunk.row_len() {
       ctx.tick(index)?;
       let row = chunk
         .row(index)
         .ok_or(Error::Invalid("distinct input row is missing"))?;
-      self.stage_spill_row(&mut manager, row, ctx).await?;
+      self.stage_spill_row(&mut manager, row, budget, ctx).await?;
     }
     drop(chunk);
     while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
@@ -237,12 +264,10 @@ impl<B: KvClient> DistinctExec<B> {
         let row = chunk
           .row(index)
           .ok_or(Error::Invalid("distinct input row is missing"))?;
-        self.stage_spill_row(&mut manager, row, ctx).await?;
+        self.stage_spill_row(&mut manager, row, budget, ctx).await?;
       }
     }
-    for part in 0..DISTINCT_PART_CNT {
-      self.flush_spill_part(&mut manager, part, ctx).await?;
-    }
+    self.flush_all_spill_parts(&mut manager, ctx).await?;
     self.done = true;
     self.spill = Some(manager);
     self.seed_part_li = seed_part_li;
@@ -257,22 +282,50 @@ impl<B: KvClient> DistinctExec<B> {
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     row: DataRow,
+    budget: usize,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    let row_byte = row_work_mem_byte(&row);
+    if self
+      .seed_byte
+      .saturating_add(self.part_buf_byte)
+      .saturating_add(row_byte)
+      > budget
+    {
+      self.flush_all_spill_parts(manager, ctx).await?;
+    }
     encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
     let part = distinct_partition(&self.key_buf);
+    let mut part_byte = self.part_buf_byte_li.get(part).copied().unwrap_or(0);
     let full = {
       let Some(buf) = self.part_buf_li.get_mut(part) else {
         return Ok(());
       };
       buf.push(row);
+      part_byte = part_byte.saturating_add(row_byte);
+      self.part_buf_byte = self.part_buf_byte.saturating_add(row_byte);
       buf.len() >= DISTINCT_SPILL_BATCH_ROW_CNT
+        || self.seed_byte.saturating_add(self.part_buf_byte) > budget
     };
+    if let Some(slot) = self.part_buf_byte_li.get_mut(part) {
+      *slot = part_byte;
+    }
     if full {
       let Ok(part_u16) = u16::try_from(part) else {
         return Ok(());
       };
       self.flush_spill_part(manager, part_u16, ctx).await?;
+    }
+    Ok(())
+  }
+
+  async fn flush_all_spill_parts<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    manager: &mut SpillManager<SpillBackend>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    for part in 0..DISTINCT_PART_CNT {
+      self.flush_spill_part(manager, part, ctx).await?;
     }
     Ok(())
   }
@@ -292,6 +345,12 @@ impl<B: KvClient> DistinctExec<B> {
       return Ok(());
     }
     let row_li = take(buf);
+    let part_byte = self
+      .part_buf_byte_li
+      .get_mut(usize::from(part))
+      .map(take)
+      .unwrap_or(0);
+    self.part_buf_byte = self.part_buf_byte.saturating_sub(part_byte);
     let chunk = DataChunk::from_owned_row_li(out_ty, row_li)?;
     manager
       .write_run(part, &chunk, RunFilterKind::None, ctx)
@@ -304,10 +363,12 @@ impl<B: KvClient> DistinctExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    let budget = effective_work_mem(self.work_mem, ctx);
     loop {
       if self.part_cursor >= DISTINCT_PART_CNT {
         self.spill = None;
         self.seed_part_li.clear();
+        self.seed_byte = 0;
         self.part_seen.clear();
         self.part_reader_li.clear();
         return Ok(None);
@@ -320,13 +381,14 @@ impl<B: KvClient> DistinctExec<B> {
           .get_mut(part_index)
           .map(take)
           .unwrap_or_default();
-        self.seen_byte = self
-          .part_seen
-          .iter()
-          .fold(0usize, |acc, key| acc.saturating_add(distinct_key_byte(key.len())));
+        self.seen_byte = self.part_seen.iter().fold(0usize, |acc, key| {
+          acc.saturating_add(distinct_key_byte(key.len()))
+        });
+        self.seed_byte = self.seed_byte.saturating_sub(self.seen_byte);
         if usize::from(part).saturating_add(1) >= usize::from(DISTINCT_PART_CNT) {
           self.seed_part_li.clear();
           self.seed_part_li.shrink_to_fit();
+          self.seed_byte = 0;
         }
         let Some(mut manager) = self.spill.take() else {
           return Ok(None);
@@ -349,7 +411,7 @@ impl<B: KvClient> DistinctExec<B> {
           let key = self.key_buf.clone();
           self.part_seen.insert(key);
           self.seen_byte = self.seen_byte.saturating_add(key_byte);
-          ensure_work_mem(self.seen_byte, ctx.work_mem)?;
+          ensure_work_mem(self.seen_byte, budget)?;
           out.push(row);
         }
       }

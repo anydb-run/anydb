@@ -114,12 +114,27 @@ impl KvClient for ProbeKv {
     self.inner.window(store_id)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -290,14 +305,36 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
     probe.reset_scan_cnt();
     assert!(
       catalog
-        .table_exists_by_name(org_id, db_id, s1, "orders", budget)
+        .table_exists_by_name(org_id, db_id, s1, "Orders", budget)
         .await?
     );
     assert!(
       catalog
-        .get_table_by_name(org_id, db_id, s1, "ORDERS", budget)
+        .get_table_by_name(org_id, db_id, s1, "Orders", budget)
         .await?
         .is_some()
+    );
+    assert!(
+      !catalog
+        .table_exists_by_name(org_id, db_id, s1, "orders", budget)
+        .await?,
+      "quoted names differing only in case must stay distinct"
+    );
+    let lower = table_meta(org_id, db_id, s1, TableId::new(101), "orders");
+    catalog
+      .register_table_with_ext(&lower, 1, &TableExtList::default(), budget)
+      .await?;
+    assert!(
+      catalog
+        .table_exists_by_name(org_id, db_id, s1, "orders", budget)
+        .await?
+    );
+    assert_eq!(
+      catalog
+        .get_table_by_name(org_id, db_id, s1, "orders", budget)
+        .await?
+        .map(|(meta, _)| meta.table_id),
+      Some(TableId::new(101))
     );
     assert!(
       !catalog
@@ -321,7 +358,7 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
     );
     assert!(
       catalog
-        .table_exists_by_name(org_id, db_id, s2, "orders_v2", budget)
+        .table_exists_by_name(org_id, db_id, s2, "Orders_V2", budget)
         .await?
     );
     assert_eq!(probe.scan_cnt(), 0);
@@ -376,12 +413,12 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
     probe.reset_scan_cnt();
     assert!(
       catalog
-        .meta_object_exists_by_name(MetaKind::View, (org_id, db_id, s1), "v_summary", budget)
+        .meta_object_exists_by_name(MetaKind::View, (org_id, db_id, s1), "V_Summary", budget)
         .await?
     );
     assert!(
       catalog
-        .get_db_named_meta_object(CatalogNameKind::Extension, org_id, db_id, "PG_TRGM", budget)
+        .get_db_named_meta_object(CatalogNameKind::Extension, org_id, db_id, "pg_trgm", budget)
         .await?
         .is_some()
     );
@@ -390,7 +427,7 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
         .get_named_meta_object(
           CatalogNameKind::Policy,
           (org_id, db_id, s2),
-          &table_scoped_name(t1.get(), "P1"),
+          &table_scoped_name(t1.get(), "p1"),
           budget,
         )
         .await?
@@ -401,7 +438,7 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
         .get_named_meta_object(
           CatalogNameKind::Policy,
           (org_id, db_id, s2),
-          &table_scoped_name(t1.get() + 1, "P1"),
+          &table_scoped_name(t1.get() + 1, "p1"),
           budget,
         )
         .await?
@@ -434,7 +471,7 @@ fn point_name_lookups_execute_without_scans() -> TestResult {
     probe.reset_scan_cnt();
     assert!(
       !catalog
-        .table_exists_by_name(org_id, db_id, s2, "orders_v2", budget)
+        .table_exists_by_name(org_id, db_id, s2, "Orders_V2", budget)
         .await?
     );
     assert!(

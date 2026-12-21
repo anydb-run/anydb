@@ -1,3 +1,6 @@
+/// Default memory budget of one window partition.
+const WINDOW_WORK_MEM: usize = 64 * 1024 * 1024;
+
 impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
@@ -54,7 +57,10 @@ where
     }
     let base = window.input_col_len as usize;
     let mut exec = PhysExec::<B>::Window(Box::new(
-      WindowExec::new(Box::new(child), spec_li, base, result_ty).with_dialect::<D>(),
+      WindowExec::new(Box::new(child), spec_li, base, result_ty)
+        .with_dialect::<D>()
+        .with_work_mem(self.spill_budget(WINDOW_WORK_MEM))
+        .with_spill(self.spill_manager(WINDOW_WORK_MEM)),
     ));
     if let Some(qualify) = window.qualify {
       let pred = self.lane_pred(qualify, SlotLane::Window, base, window_ref_li);
@@ -74,7 +80,12 @@ where
   /// The subplan is compiled once against a shared slot cell that receives the
   /// current left row, so `Slot::OuterRef` resolves at evaluation time. Each
   /// iteration only resets the pipeline and replaces the cell contents.
-  fn build_lateral_join(&mut self, join: JoinNode, right: PlanId, depth: u16) -> Result<PhysExec<B>> {
+  fn build_lateral_join(
+    &mut self,
+    join: JoinNode,
+    right: PlanId,
+    depth: u16,
+  ) -> Result<PhysExec<B>> {
     if depth > 1 {
       return Err(Error::Unsupported("nested LATERAL binding"));
     }
@@ -165,13 +176,9 @@ where
     );
     let child = compiler.build(step)?;
     let child = compiler.wrap_subquery(step, child)?;
-    Ok(PhysExec::<B>::RecursiveCte(Box::new(RecursiveCteExec::new(
-      Box::new(seed),
-      Box::new(child),
-      all,
-      out_ty,
-      delta,
-    ))))
+    Ok(PhysExec::<B>::RecursiveCte(Box::new(
+      RecursiveCteExec::new(Box::new(seed), Box::new(child), all, out_ty, delta),
+    )))
   }
 
   /// Whether the planner selected primary-key lookup join for `join_id`.
@@ -233,7 +240,9 @@ where
     match filter_pred_li {
       [] => None,
       [single] => Some(self.pred(*single)),
-      many => Some(Predicate::And(many.iter().map(|expr| self.pred(*expr)).collect())),
+      many => Some(Predicate::And(
+        many.iter().map(|expr| self.pred(*expr)).collect(),
+      )),
     }
   }
 
@@ -254,14 +263,12 @@ where
       AstJoinKind::AntiSemi => Some(JoinKind::Anti),
       _ => None,
     };
-    let unwrapped_filter_scan = if pk_kind.is_some()
-      && join.on.is_some()
-      && self.allow_pk_lookup(join_id)
-    {
-      self.unwrap_pk_lookup_filter_scan(join.right)
-    } else {
-      None
-    };
+    let unwrapped_filter_scan =
+      if pk_kind.is_some() && join.on.is_some() && self.allow_pk_lookup(join_id) {
+        self.unwrap_pk_lookup_filter_scan(join.right)
+      } else {
+        None
+      };
     let (mut right, filter_pred_li) = match unwrapped_filter_scan {
       Some((scan_id, pred_li)) => (self.build(scan_id)?, pred_li),
       None => (self.build(join.right)?, Vec::new()),
@@ -318,11 +325,7 @@ where
     }
     if let Some(filter_pred) = self.combine_filter_pred_li(&filter_pred_li) {
       let right_out_ty = right.schema().to_vec();
-      right = PhysExec::<B>::Filter(FilterExec::new(
-        Box::new(right),
-        filter_pred,
-        right_out_ty,
-      ));
+      right = PhysExec::<B>::Filter(FilterExec::new(Box::new(right), filter_pred, right_out_ty));
     }
     let kind = match join.kind {
       AstJoinKind::Inner => JoinKind::Inner,
@@ -343,16 +346,36 @@ where
       None => ((Vec::new(), Vec::new()), Vec::new()),
     };
     let semi_opt = matches!(join.kind, AstJoinKind::Semi | AstJoinKind::AntiSemi)
-      .then(|| self.try_build_semi_partial_agg(join.right, left.schema(), right.schema(), &build_key_li, &residual_li))
-      .transpose()?.flatten();
-    let (build_exec, build_keys, residual_pred) = semi_opt.unwrap_or_else(|| (
-      Box::new(right), build_key_li,
-      (!residual_li.is_empty()).then(|| Predicate::And(residual_li.iter().map(|e| self.pred(*e)).collect())),
-    ));
-    let mut exec = HashJoinExec::new(build_exec, Box::new(left), build_keys, probe_key_li, kind, out_ty)
-      .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
-      .with_spill(self.spill_manager(HASH_JOIN_WORK_MEM))
-      .with_probe_spill(self.spill_manager(HASH_JOIN_WORK_MEM));
+      .then(|| {
+        self.try_build_semi_partial_agg(
+          join.right,
+          left.schema(),
+          right.schema(),
+          &build_key_li,
+          &residual_li,
+        )
+      })
+      .transpose()?
+      .flatten();
+    let (build_exec, build_keys, residual_pred) = semi_opt.unwrap_or_else(|| {
+      (
+        Box::new(right),
+        build_key_li,
+        (!residual_li.is_empty())
+          .then(|| Predicate::And(residual_li.iter().map(|e| self.pred(*e)).collect())),
+      )
+    });
+    let mut exec = HashJoinExec::new(
+      build_exec,
+      Box::new(left),
+      build_keys,
+      probe_key_li,
+      kind,
+      out_ty,
+    )
+    .with_work_mem(self.spill_budget(HASH_JOIN_WORK_MEM))
+    .with_spill(self.spill_manager(HASH_JOIN_WORK_MEM))
+    .with_probe_spill(self.spill_manager(HASH_JOIN_WORK_MEM));
     if let Some(hint) = self
       .reorder_report
       .as_deref()
@@ -360,7 +383,9 @@ where
     {
       exec = exec.with_collation_is_binary(hint.collation_is_binary);
     }
-    if let Some(pred) = residual_pred { exec = exec.with_residual(pred); }
+    if let Some(pred) = residual_pred {
+      exec = exec.with_residual(pred);
+    }
     Ok(PhysExec::<B>::HashJoin(Box::new(exec)))
   }
 

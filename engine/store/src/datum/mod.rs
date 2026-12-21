@@ -124,7 +124,20 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     | SqlType::Oid
     | SqlType::Set64
     | SqlType::Xid
-    | SqlType::Cid => uint_datum(decode_v2_u64(raw)?, pg_type)?,
+    | SqlType::Cid
+    | SqlType::PgLsn
+    | SqlType::Xid8
+    | SqlType::Regproc
+    | SqlType::Regprocedure
+    | SqlType::Regoper
+    | SqlType::Regoperator
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Regconfig
+    | SqlType::Regdictionary
+    | SqlType::Regnamespace
+    | SqlType::Regrole
+    | SqlType::Regcollation => uint_datum(decode_v2_u64(raw)?, pg_type)?,
     SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => {
       let chunk: [u8; 8] = raw
         .try_into()
@@ -319,6 +332,9 @@ pub fn encode_canonical_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>>
 /// Materializes a column missing-row fill value, or `NULL` when none is set.
 pub fn default_value(column: &ColumnMeta) -> Result<OwnedDatum> {
   match &column.missing_val {
+    Some(OwnedDatum::Text(text)) if column.pg_type == SqlType::Bpchar => {
+      Ok(OwnedDatum::Text(text.as_str().trim_end_matches(' ').into()))
+    }
     Some(missing) => Ok(missing.clone()),
     None => Ok(OwnedDatum::Null),
   }

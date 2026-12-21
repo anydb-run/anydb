@@ -9,9 +9,10 @@ use anydb::{
   AnyDbInstance, CdcFeedSpi, CdcOpen, EngineCtx, cluster::EmbedClusterHook,
   runtime::verify_configured_resource_groups,
 };
-use anydb_base::{EngineKind, NodeId, TimeoutBudget};
+use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
+use anydb_org::worker_node_id;
 use anydb_plugin_spi::PluginSet;
 use hio::{
   Either,
@@ -208,10 +209,10 @@ where
   .map_err(|err| Error::Server(format!("failed to spawn infra_tick task: {err}")))?;
 
   // All listeners in single-event-loop mode share one node-level org plane
-  // keyed by the compute node's raw id so only one slice row is registered per
-  // scope instead of one per worker.
+  // keyed by the packed worker id of core 0 so only one slice row is
+  // registered per scope and the host node lease probe resolves it.
   let shared_auth = auth_of(&engine, 0)?;
-  if let Some(node_id) = NodeId::new(u64::from(engine.node_id_wire())) {
+  if let Some(node_id) = worker_node_id(engine.node_id_wire(), 0) {
     shared_auth.plane().set_lease_node_id(node_id);
   }
   spawn_lease_renew_task(Rc::new(shared_auth.clone()), "pg", boot.stop());
@@ -283,11 +284,7 @@ where
   let _ = timeout(Duration::from_millis(500), tick_handle).await;
   // Release every held connection quota slice immediately before releasing the
   // compute node lease so a restarted node reuses capacity without waiting for TTL.
-  let stop_budget = TimeoutBudget::new(
-    Some(Instant::now() + NODE_LEASE_STOP_TIMEOUT),
-    None,
-    None,
-  );
+  let stop_budget = TimeoutBudget::new(Some(Instant::now() + NODE_LEASE_STOP_TIMEOUT), None, None);
   let stop_abort = AbortSource::new();
   if let Err(err) = shared_auth.stop(stop_budget, &stop_abort.token()).await {
     log::debug!("anydbd: shared org plane shutdown flush failed: {err}");

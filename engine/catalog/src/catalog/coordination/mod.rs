@@ -421,11 +421,7 @@ impl<B: KvClient> Catalog<B> {
 
   /// Reads the durable SSI GC safe point of one keyspace, or zero when no GC
   /// round has published a proven deletion boundary yet.
-  pub async fn get_ssi_safe_point(
-    &self,
-    keyspace_id: u32,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
+  pub async fn get_ssi_safe_point(&self, keyspace_id: u32, budget: TimeoutBudget) -> Result<u64> {
     let raw = self
       .get_raw(&GcLease::ssi_safe_point_key(keyspace_id), budget)
       .await?;
@@ -453,9 +449,8 @@ impl<B: KvClient> Catalog<B> {
     }
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let lease_raw = self
-      .get_at(&gc_lease_key(keyspace_id), start_ts, budget)
-      .await?;
+    let lease_key = gc_lease_key(keyspace_id);
+    let lease_raw = self.get_at(&lease_key, start_ts, budget).await?;
     let Some(lease) = lease_raw.as_deref().map(GcLease::decode).transpose()? else {
       return Ok(None);
     };
@@ -473,27 +468,28 @@ impl<B: KvClient> Catalog<B> {
       return Ok(Some(current));
     }
     let encoded = GcLease::encode_counter(safe_ts);
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &encoded,
-        budget,
-      )
-      .await?
-    {
-      return Ok(None);
+    let assertion = if current_raw.is_some() {
+      Assertion::Exist
+    } else {
+      Assertion::NotExist
+    };
+    // The lease read above is only a precheck; the same transaction locks the
+    // lease row so a concurrent takeover conflicts and can never let a stale
+    // coordinator advance the safe point.
+    let mutation_li = vec![
+      MutationEntry::lock(&lease_key).with_assertion(Assertion::Exist),
+      MutationEntry::put(&key, &encoded).with_assertion(assertion),
+    ];
+    match self.mutate_at(start_ts, mutation_li, &key, budget).await {
+      Ok(_) => {}
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => return Ok(None),
+      Err(err) => return Err(err),
     }
     Ok(Some(safe_ts))
   }
 
   /// Advances and returns the incarnation generation of one compute node.
-  pub async fn bump_node_generation(
-    &self,
-    node_id: u64,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
+  pub async fn bump_node_generation(&self, node_id: u64, budget: TimeoutBudget) -> Result<u64> {
     let key = GcLease::node_generation_key(node_id);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
       let start_ts = self.backend.tso().await?;
@@ -668,5 +664,4 @@ impl<B: KvClient> Catalog<B> {
       .lease_release::<NodeLease>(&node_lease_key(node_id), owner_id, None, budget)
       .await
   }
-
 }

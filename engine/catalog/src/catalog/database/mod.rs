@@ -7,8 +7,7 @@ use ihash::HashMap;
 
 use super::*;
 use crate::key::{
-  SYS_SCHEMA_VER, db_generation_key, parse_schema_diff_key, parse_schema_ver_key,
-  table_prefix_with,
+  SYS_SCHEMA_VER, db_generation_key, parse_schema_diff_key, parse_schema_ver_key, table_prefix_with,
 };
 
 /// Inputs for an atomic database rename.
@@ -188,8 +187,7 @@ impl<B: KvClient> Catalog<B> {
       }
       let mut delete_key_li = Vec::new();
       for (key, _) in pair_li {
-        let (key_org, key_db, version) =
-          parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
+        let (key_org, key_db, version) = parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
         if key_org == org_id && key_db == db_id && version < watermark {
           delete_key_li.push(key);
         }
@@ -528,10 +526,8 @@ fn validate_db_policy(meta: &DatabaseMeta, org_policy: Option<OrgPolicy>) -> Res
   check_conn_limit(meta.max_conn, org_max_conn)
 }
 
-
 /// Decodes one big-endian `u64` stored in `db_name_key`.
 fn decode_u64_be(raw: &[u8]) -> Result<u64> {
   let bytes: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptValue)?;
   Ok(u64::from_be_bytes(bytes))
 }
-

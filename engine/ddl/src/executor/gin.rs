@@ -2,15 +2,14 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, TimeoutBudget, TimeoutKind};
+use anydb_base::TimeoutKind;
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_kv::{GcPd, GetReq, KvClient, ReadMode, ScanReq};
-use anydb_store::TableStore;
+use anydb_kv::{GcPd, KvClient, ReadMode, ScanReq};
 use hio::maybe_yield;
 
 use super::{
-  DdlExecutor, GinBackfillHost, GinPage, GinRow, decode_projected, family::FamilyBuild,
-  index_build::BackfillRun, safepoint::BackfillBarrier,
+  DdlExecutor, GinBackfillHost, GinPage, family::FamilyBuild, index_build::BackfillRun,
+  safepoint::BackfillBarrier,
 };
 use crate::{
   error::{Error, Result},
@@ -103,11 +102,9 @@ impl<B: KvClient> DdlExecutor<B> {
           let Some(last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
             break;
           };
-          // Drop rows updated or deleted after the snapshot so the host never
-          // writes a stale posting over a concurrent DML write.
-          let row_li = self
-            .current_gin_row_li(index, store, pair_li, budget)
-            .await?;
+          // The host validates each row against its own write transaction so
+          // the main-row check and posting write share one conflict boundary.
+          let row_li = pair_li;
           let applied = gin
             .apply_page(
               GinPage {
@@ -181,69 +178,6 @@ impl<B: KvClient> DdlExecutor<B> {
     }
   }
 
-  /// Keeps snapshot rows whose current indexed columns still match the snapshot.
-  ///
-  /// The current rows are read at a fresh snapshot before handing the page to
-  /// the host, so a row updated or deleted after the snapshot is never written
-  /// with its stale value.
-  async fn current_gin_row_li(
-    &self,
-    index: &IndexMeta,
-    store: &TableStore,
-    pair_li: Vec<GinRow>,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<GinRow>> {
-    if pair_li.is_empty() {
-      return Ok(pair_li);
-    }
-    let ts = self.backend().tso().await?;
-    let key_li: Vec<Vec<u8>> = pair_li.iter().map(|(key, _)| key.clone()).collect();
-    let raw_li = self
-      .backend()
-      .get(GetReq {
-        key_li,
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?;
-    let keyspace_id = self.backend().keyspace().id();
-    let projection = gin_compare_projection(index, store);
-    let mut keep_li = Vec::with_capacity(pair_li.len());
-    for ((key, old_raw), raw) in pair_li.into_iter().zip(raw_li) {
-      let Some(current_raw) = raw else {
-        continue;
-      };
-      if current_raw == old_raw {
-        keep_li.push((key, old_raw));
-        continue;
-      }
-      let aad = anydb_store::RowKeyAad::new(keyspace_id, &key);
-      let old_li = decode_projected(store, &old_raw, &projection, aad)?;
-      let current_li = decode_projected(store, &current_raw, &projection, aad)?;
-      if old_li == current_li {
-        keep_li.push((key, old_raw));
-      }
-    }
-    Ok(keep_li)
-  }
-}
-
-/// Columns compared to decide whether a snapshot row still matches the table.
-fn gin_compare_projection(index: &IndexMeta, store: &TableStore) -> Vec<ColId> {
-  if index.expr_raw.is_some() || index.pred_raw.is_some() {
-    return store.full_projection();
-  }
-  let mut projection = index.key_col_li.clone();
-  for column in &index.include_col_li {
-    if !projection.contains(column) {
-      projection.push(*column);
-    }
-  }
-  projection.sort_unstable_by_key(|column| column.get());
-  projection
 }
 
 /// Ensures one GIN request carries a usable key definition.

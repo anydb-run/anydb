@@ -388,6 +388,11 @@ impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
     Ok(())
   }
 
+  /// Whether `start_ts` still has a live lease in this hub.
+  pub fn contains(&self, start_ts: u64) -> bool {
+    self.core.entry_map.borrow().contains_key(&start_ts)
+  }
+
   /// Removes one transaction lease synchronously from both the registry and
   /// the timer heap.
   pub fn unregister(&self, start_ts: u64) {

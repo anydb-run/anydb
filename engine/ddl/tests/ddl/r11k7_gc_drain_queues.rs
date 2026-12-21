@@ -242,6 +242,42 @@ fn r11k7_cancel_then_rescan_for_both_queues() -> TestResult {
 }
 
 #[test]
+fn r11k7_short_scan_pages_do_not_truncate_queue() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    for tag in [Tag::Final, Tag::Quarantine] {
+      let cluster = MockCluster::new();
+      let codec = cluster.codec("anydb")?;
+      let kv = backend(&cluster)?;
+      let keyspace_id = codec.id().get();
+      let budget = TimeoutBudget::empty();
+      let task_li: Vec<_> = (1..=5)
+        .map(|id| task(keyspace_id, 1, id, 1_000))
+        .collect();
+      let mut queue = GcQueue::new();
+      seed(&kv, tag, &task_li, budget).await?;
+      let stamp = arm_gc_lease(&kv, keyspace_id).await?;
+      let abort = abort_token();
+      let (short_kv, _) = AbortAfterScan::new(kv.clone(), u32::MAX);
+      let short_kv = short_kv.with_scan_cap(1);
+      let done = drain(
+        &mut queue,
+        &cluster,
+        &short_kv,
+        stamp,
+        &abort,
+        bound(1_000),
+      )
+      .await?;
+      assert_eq!(done, task_li.len());
+      assert!(queue.pending_li(&kv, budget).await?.is_empty());
+      assert_clean(&kv, tag, &task_li, budget).await?;
+    }
+    Ok(())
+  })
+}
+
+#[test]
 fn r11k7_malformed_row_cleanup_differs_by_queue() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

@@ -367,6 +367,7 @@ pub struct AbortAfterScan {
   inner: MockTiKvClient,
   source: Rc<AbortSource>,
   remaining: Rc<Cell<u32>>,
+  scan_cap: u32,
 }
 
 impl AbortAfterScan {
@@ -379,9 +380,16 @@ impl AbortAfterScan {
         inner,
         source,
         remaining: Rc::new(Cell::new(after)),
+        scan_cap: 0,
       },
       token,
     )
+  }
+
+  /// Caps every forwarded scan page to `scan_cap` rows when nonzero.
+  pub fn with_scan_cap(mut self, scan_cap: u32) -> Self {
+    self.scan_cap = scan_cap;
+    self
   }
 }
 
@@ -450,7 +458,10 @@ impl KvClient for AbortAfterScan {
     self.inner.get(req).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+  async fn scan(&self, mut req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    if self.scan_cap > 0 {
+      req.limit = req.limit.min(self.scan_cap);
+    }
     let left = self.remaining.get();
     if left > 0 {
       self.remaining.set(left - 1);

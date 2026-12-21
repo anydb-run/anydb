@@ -1,6 +1,6 @@
 //! CDC client bounds: checkpoint ordering, read failures and queue caps.
 
-use std::{cell::RefCell, error};
+use std::{cell::{Cell, RefCell}, error, rc::Rc};
 
 use anydb_base::KeyspaceId;
 use anydb_kv::{
@@ -322,6 +322,56 @@ fn cdc_pending_shard_delivery_handles_foreign_row_and_mixed_timestamps() -> Test
     assert_eq!(tail.event_li[0].key, b"valid_last");
     assert_eq!(tail.resolved_ts, 100);
     assert_eq!(client.checkpoint_ts(), 100);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+struct ServerOldValueSource {
+  frames: RefCell<Vec<CdcPollResp>>,
+  read_cnt: Rc<Cell<usize>>,
+}
+
+impl CdcSource for ServerOldValueSource {
+  async fn poll_commit(&self, _req: CdcPollReq) -> KvResult<CdcPollResp> {
+    let mut frames = self.frames.borrow_mut();
+    if frames.is_empty() {
+      return Ok(CdcPollResp::default());
+    }
+    Ok(frames.remove(0))
+  }
+
+  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> KvResult<Option<Vec<u8>>> {
+    self.read_cnt.set(self.read_cnt.get() + 1);
+    Ok(Some(b"remote".to_vec()))
+  }
+
+  fn supports_server_old_value(&self) -> bool {
+    true
+  }
+}
+
+#[test]
+fn cdc_server_old_value_source_never_issues_remote_reads_for_inserts() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let keyspace = codec()?;
+    let read_cnt = Rc::new(Cell::new(0_usize));
+    let row_li = (0..64)
+      .map(|idx| {
+        let key = format!("k{idx:03}");
+        row(&keyspace, key.as_bytes(), 10, b"v", b"")
+      })
+      .collect();
+    let source = ServerOldValueSource {
+      frames: RefCell::new(vec![frame(row_li, 100)]),
+      read_cnt: Rc::clone(&read_cnt),
+    };
+    let mut client = CdcClient::subscribe(source, keyspace, 0, false, true);
+    let batch = client.poll().await?;
+    assert_eq!(batch.event_li.len(), 64);
+    assert!(batch.event_li.iter().all(|event| event.op == CdcOp::Insert));
+    assert_eq!(read_cnt.get(), 0, "server old value must not be re-read");
     Ok::<(), KvError>(())
   })?;
   Ok(())

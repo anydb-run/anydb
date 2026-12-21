@@ -415,10 +415,15 @@ impl<S: CdcSource> CdcClient<S> {
 
   /// Classifies one raw row and recovers its previous value when needed.
   async fn old_value_of(&mut self, row: &EventRow) -> KvResult<(CdcOp, Option<Vec<u8>>)> {
+    // A source that honoured `ReadOldValue` already reported the exact old
+    // value, so an empty slice means "none existed" and must not trigger a
+    // remote snapshot read per insert.
+    let may_recover =
+      self.extra_op_old_value && !self.source.supports_server_old_value();
     if row.op_type == OpType::Delete as i32 {
       let old_value = if !row.old_value.is_empty() {
         Some(row.old_value.clone())
-      } else if self.extra_op_old_value {
+      } else if may_recover {
         self.recover_old_value(row).await?
       } else {
         None
@@ -428,7 +433,7 @@ impl<S: CdcSource> CdcClient<S> {
     if !row.old_value.is_empty() {
       return Ok((CdcOp::Update, Some(row.old_value.clone())));
     }
-    if self.extra_op_old_value {
+    if may_recover {
       return Ok(match self.recover_old_value(row).await? {
         Some(old) => (CdcOp::Update, Some(old)),
         None => (CdcOp::Insert, None),

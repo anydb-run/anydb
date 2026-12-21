@@ -560,3 +560,36 @@ fn sustained_structured_conflict_stops_at_the_round_limit() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn cancelled_shared_to_exclusive_upgrade_keeps_outer_shared_lock() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = RecordingBackend::new(None);
+    let mut txn = txn_with(backend.clone()).await?;
+    txn.ensure_primary(b"k");
+    txn.lock_shared(&[b"k".to_vec()], false).await?;
+    backend.pessimistic_blocked.set(true);
+    let entered = Rc::clone(&backend.pessimistic_entered);
+    let key_li = vec![b"k".to_vec()];
+    let outcome = hio::select(txn.lock(&key_li, false), wait_flag(entered)).await;
+    assert!(matches!(outcome, Either::Right(())));
+    {
+      let req_li = backend.pessimistic_req_li.borrow();
+      let upgrade = req_li
+        .last()
+        .ok_or(KvError::RegionError("missing upgrade request"))?;
+      assert_eq!(upgrade.held_key_li, key_li);
+    }
+    for _ in 0..16 {
+      hio::yield_now().await;
+    }
+    assert!(
+      backend.pessimistic_rollback_li.borrow().is_empty(),
+      "cancelling an upgrade must not roll back the outer shared lock"
+    );
+    assert!(txn.state().is_shared_lock(b"k"));
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}

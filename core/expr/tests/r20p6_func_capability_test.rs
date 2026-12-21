@@ -226,3 +226,31 @@ fn temporal_ts_pushdown_policy_is_unified_in_anydb_expr() {
     TiKvPushdownPolicy::ExactPushable
   );
 }
+
+#[test]
+fn lower_and_upper_never_push_down_because_tikv_signatures_are_identity() {
+  let text_col = [ColumnHint::new(SqlType::Text)];
+  let arg_li = [ExprId(0)];
+  for func in [FuncId::Lower, FuncId::Upper] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::FuncCall {
+        id: func,
+        arg_li: 0..1,
+      },
+    ];
+    let ir = ExprIr::new(&node_li, &arg_li);
+    for policy in [EvalPolicy::PG, EvalPolicy::ORACLE] {
+      assert!(
+        is_tikv_pushable(
+          &ir,
+          ExprId(1),
+          &SchemaHint::new(&text_col, &[]),
+          policy
+        )
+        .is_local(),
+        "{func:?} must stay local under the C collation"
+      );
+    }
+  }
+}

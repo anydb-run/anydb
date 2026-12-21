@@ -1,5 +1,5 @@
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, Tso, UserId,
+  AuthCredential, DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, Tso, UserId,
   tso_physical_ms,
 };
 use anydb_kv::MutationEntry;
@@ -17,8 +17,10 @@ use crate::{
   model::{DbGrant, DbResource, OrgMeta, OrgRole, PlatformRoleBinding, UserRecord},
 };
 
-mod helper;
-use helper::{binding_scope_map, role_holds_admin, validate_user_name};
+pub(super) mod helper;
+use helper::validate_user_name;
+
+use super::role::{parse_role_user_index_key, role_user_index_key, role_user_index_prefix};
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   pub(super) async fn list_roles_at(
@@ -103,9 +105,8 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
 
   /// Rejects an alter or drop that would leave the org without any active admin.
   ///
-  /// `replacement` is the post-change role row for an alter and `None` for a
-  /// drop, so a rename or credential rotation of the last admin stays allowed
-  /// while a downgrade or deletion is refused.
+  /// A non-admin target returns after one point read of its platform binding, so
+  /// ordinary role changes never scan the org role directory.
   pub(super) async fn ensure_admin_role_remains(
     &self,
     meta: &OrgMeta,
@@ -114,46 +115,30 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let org_id = target.org_id;
-    let ((role_li, user_li), binding_li) = hio::try_join(
-      hio::try_join(
-        self.list_roles_at(org_id, ts, budget),
-        self.list_users_at(org_id, ts, budget),
-      ),
-      self.list_bindings_at(org_id, ts, budget),
-    )
-    .await?;
-    let active_user: HashSet<UserId> = user_li
-      .into_iter()
-      .filter(|user| !user.disabled)
-      .map(|user| user.user_id)
-      .collect();
-    let binding_map = binding_scope_map(&binding_li);
-    let now_us = tso_physical_ms(ts).saturating_mul(1_000);
-    let is_admin = |role: &OrgRole| {
-      role_holds_admin(role, meta, now_us)
-        && binding_map
-          .get(&(role.engine, role.role_id))
-          .map_or(role.scope, |&scope| scope.min(role.scope))
-          <= RoleScope::OrgAdmin
-        && role.user_id.is_none_or(|owner| active_user.contains(&owner))
-    };
-    let is_target = |role: &OrgRole| role.engine == target.engine && role.role_id == target.role_id;
-    if !role_li.iter().any(|role| is_target(role) && is_admin(role)) {
+    if !self.role_is_admin_at(meta, target, ts, budget).await? {
       return Ok(());
     }
-    if replacement.is_some_and(is_admin) {
+    if let Some(replacement) = replacement
+      && self.role_is_admin_at(meta, replacement, ts, budget).await?
+    {
       return Ok(());
     }
-    if role_li
-      .iter()
-      .any(|role| !is_target(role) && is_admin(role))
+    if self
+      .has_other_admin_at(
+        meta,
+        Some((target.engine, target.role_id)),
+        None,
+        ts,
+        budget,
+      )
+      .await?
     {
       return Ok(());
     }
     Err(Error::LastAdmin)
   }
 
+  /// Rejects disabling one user when it owns or leaves no active admin.
   async fn ensure_admin_remains(
     &self,
     org_id: OrgId,
@@ -162,47 +147,46 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let ((role_li, user_li), binding_li) = hio::try_join(
-      hio::try_join(
-        self.list_roles_at(org_id, ts, budget),
-        self.list_users_at(org_id, ts, budget),
-      ),
-      self.list_bindings_at(org_id, ts, budget),
-    )
-    .await?;
-    let active_user: HashSet<UserId> = user_li
-      .into_iter()
-      .filter(|user| !user.disabled)
-      .map(|user| user.user_id)
-      .collect();
-    let binding_map = binding_scope_map(&binding_li);
-    let now_us = tso_physical_ms(ts).saturating_mul(1_000);
-    let is_admin = |role: &OrgRole| {
-      role_holds_admin(role, meta, now_us)
-        && binding_map
-          .get(&(role.engine, role.role_id))
-          .map_or(role.scope, |&scope| scope.min(role.scope))
-          <= RoleScope::OrgAdmin
-    };
-    if !role_li
-      .iter()
-      .any(|role| role.user_id == Some(disabling) && is_admin(role))
+    // The reverse (user, role) index limits the owning-role check to this user.
+    let role_row_li = self
+      .scan_all(role_user_index_prefix(org_id, disabling), ts, budget)
+      .await?;
+    let mut owns_admin = false;
+    for (key, _) in role_row_li {
+      let Some((key_org, key_user, engine, role_id)) = parse_role_user_index_key(&key) else {
+        return Err(Error::CorruptKey);
+      };
+      if key_org != org_id || key_user != disabling {
+        return Err(Error::CorruptKey);
+      }
+      let Some(raw) = self
+        .get_one(&org_role_key(org_id, engine, role_id), ts, budget)
+        .await?
+      else {
+        continue;
+      };
+      let role = OrgRole::decode(&raw)?;
+      if role.org_id != org_id || role.engine != engine || role.role_id != role_id {
+        return Err(Error::CorruptKey);
+      }
+      if self
+        .role_is_admin_capable_at(meta, &role, ts, budget)
+        .await?
+      {
+        owns_admin = true;
+        break;
+      }
+    }
+    if !owns_admin {
+      return Ok(());
+    }
+    if self
+      .has_other_admin_at(meta, None, Some(disabling), ts, budget)
+      .await?
     {
       return Ok(());
     }
-    let survivor = role_li.iter().any(|role| {
-      if !is_admin(role) {
-        return false;
-      }
-      match role.user_id {
-        None => true,
-        Some(owner) => owner != disabling && active_user.contains(&owner),
-      }
-    });
-    if !survivor {
-      return Err(Error::LastAdmin);
-    }
-    Ok(())
+    Err(Error::LastAdmin)
   }
 
   /// Creates one user master record and its organization-scoped name index.
@@ -349,7 +333,12 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     after: Option<UserId>,
     limit: u32,
     budget: TimeoutBudget,
-  ) -> Result<(Option<OrgMeta>, Vec<UserRecord>, Vec<OrgRole>, Option<UserId>)> {
+  ) -> Result<(
+    Option<OrgMeta>,
+    Vec<UserRecord>,
+    Vec<OrgRole>,
+    Option<UserId>,
+  )> {
     let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
     let ts = self.backend.tso().await?;
     let prefix = user_org_prefix(org_id);
@@ -392,7 +381,9 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       return Ok((None, user_li, Vec::new(), None));
     }
     let meta = self.org_at(org_id, ts, budget).await?;
-    let role_li = self.list_roles_at(org_id, ts, budget).await?;
+    let role_li = self
+      .roles_for_users_at(org_id, &user_li, ts, budget)
+      .await?;
     let next = if has_more {
       user_li.last().map(|user| user.user_id)
     } else {
@@ -456,6 +447,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         MutationEntry::lock(&user_key(org_id, user_id)).with_assertion(Assertion::Exist),
         MutationEntry::put(&org_rbac_fence_key(org_id), &start.to_be_bytes()),
         MutationEntry::put(&role_key, &role.encode()?).with_assertion(Assertion::Exist),
+        MutationEntry::put(&role_user_index_key(org_id, user_id, engine, role_id), &[]),
       ];
       match self.mutate(start, mutation_li, &role_key, budget).await {
         Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
@@ -728,8 +720,9 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
 
   /// Deletes one user record after its owned resources have been transferred.
   ///
-  /// Historical usage rows are intentionally untouched and the user id is
-  /// never reused because ids are allocated from the control-plane TSO.
+  /// The user row and its unique indexes are removed first to freeze the
+  /// identity, then database grants are deleted in bounded 64-row batches so a
+  /// high-degree user never exceeds one TiKV transaction size.
   pub async fn delete_user(
     &self,
     org_id: OrgId,
@@ -751,6 +744,29 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       if user.dedicated_db_id.is_some() {
         return Err(Error::UserOwnsResource { org_id, user_id });
       }
+      let role_prefix = role_user_index_prefix(org_id, user_id);
+      let role_end = PrefixRange::new(&role_prefix)
+        .end()
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+      let owned_role_li = self
+        .backend
+        .scan(ScanReq {
+          begin: role_prefix,
+          end: role_end,
+          limit: 1,
+          ts: start,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      if !owned_role_li.is_empty() {
+        return Err(Error::UserOwnsResource { org_id, user_id });
+      }
       let mut mutation_li = vec![
         MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
         MutationEntry::put(&org_rbac_fence_key(org_id), &start.to_be_bytes()),
@@ -763,22 +779,11 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       {
         mutation_li.push(MutationEntry::delete(&name_key));
       }
-      let role_li = self.list_roles_at(org_id, start, budget).await?;
-      if role_li.iter().any(|role| role.user_id == Some(user_id)) {
-        return Err(Error::UserOwnsResource { org_id, user_id });
-      }
-      for (rev_key, _) in self
-        .scan_all(grant_user_prefix(org_id, user_id), start, budget)
-        .await?
-      {
-        let Some((_, _, db_id)) = parse_grant_rev_key(&rev_key) else {
-          return Err(Error::CorruptKey);
-        };
-        mutation_li.push(MutationEntry::delete(&rev_key));
-        mutation_li.push(MutationEntry::delete(&grant_key(org_id, db_id, user_id)));
-      }
       match self.mutate(start, mutation_li, &key, budget).await {
-        Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
+        Ok(commit_ts) => {
+          self.purge_user_grants(org_id, user_id, budget).await?;
+          return Ok(Some(Tso::new(commit_ts)));
+        }
         Err(err) => retry_cas(&mut attempt, err, budget).await?,
       }
     }

@@ -39,7 +39,22 @@ use crate::error::{Error, Result};
 /// comparable encoding, so they keep element order and canonical equality.
 #[inline]
 pub const fn index_key_order_preserving(ty: SqlType) -> bool {
-  !matches!(ty, SqlType::Jsonb)
+  !matches!(
+    ty,
+    SqlType::Jsonb
+      | SqlType::Int4Range
+      | SqlType::Int8Range
+      | SqlType::NumRange
+      | SqlType::TsRange
+      | SqlType::TsTzRange
+      | SqlType::DateRange
+      | SqlType::Int4MultiRange
+      | SqlType::Int8MultiRange
+      | SqlType::NumMultiRange
+      | SqlType::TsMultiRange
+      | SqlType::TsTzMultiRange
+      | SqlType::DateMultiRange
+  )
 }
 
 /// Local value tag of a non-unique index that carries `INCLUDE` columns.

@@ -82,6 +82,11 @@ enum Task {
 
 /// Evaluates a flat expression for one row.
 pub fn eval_row<'a>(ir: &ExprIr<'_>, root: ExprId, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  if let Some(node) = ir.node(root)
+    && let Some(value) = eval_leaf(node, ctx)
+  {
+    return Ok(normalize(ctx, value?));
+  }
   let mut task_li: SmallVec<[Task; 24]> = SmallVec::new();
   let mut val_li: SmallVec<[Datum<'a>; 16]> = SmallVec::new();
   // A cyclic IR can make a `CASE` arm jump to the next arm without growing the
@@ -326,6 +331,49 @@ fn arg_at(ir: &ExprIr<'_>, index: u32) -> Result<ExprId> {
   ir.arg(index).ok_or(Error::BadExprId(index))
 }
 
+/// Evaluates one leaf node without touching the task or value stacks.
+#[inline]
+fn eval_leaf<'a>(node: &ExprNode, ctx: &'a EvalCtx<'a>) -> Option<Result<Datum<'a>>> {
+  Some(Ok(match node {
+    ExprNode::Null => Datum::Null,
+    ExprNode::Bool(value) => Datum::Bool(*value),
+    ExprNode::Int1(value) => Datum::Int1(*value),
+    ExprNode::Uint1(value) => Datum::Uint1(*value),
+    ExprNode::Int2(value) => Datum::Int2(*value),
+    ExprNode::Uint2(value) => Datum::Uint2(*value),
+    ExprNode::Int4(value) => Datum::Int4(*value),
+    ExprNode::Uint4(value) => Datum::Uint4(*value),
+    ExprNode::Int8(value) => Datum::Int8(*value),
+    ExprNode::Uint8(value) => Datum::Uint8(*value),
+    ExprNode::Int128(value) => Datum::Int128(*value),
+    ExprNode::Uint128(value) => Datum::Uint128(*value),
+    ExprNode::Float4(value) => Datum::Float4(*value),
+    ExprNode::Float8(value) => Datum::Float8(*value),
+    ExprNode::Text(text) => normalize(ctx, Datum::Text(text)),
+    ExprNode::Bytea(raw) => Datum::Bytea(raw),
+    ExprNode::Uuid(raw) => Datum::Uuid(Uuid::from_bytes(*raw)),
+    ExprNode::Column(slot) => match ctx.column(*slot) {
+      Ok(value) => normalize(ctx, value),
+      Err(error) => return Some(Err(error)),
+    },
+    ExprNode::Param(slot) => match ctx.param(*slot) {
+      Ok(value) => normalize(ctx, value),
+      Err(error) => return Some(Err(error)),
+    },
+    _ => return None,
+  }))
+}
+
+/// Evaluates a child node directly when it is a leaf, skipping task frames.
+#[inline]
+fn eval_leaf_id<'a>(
+  ir: &ExprIr<'_>,
+  id: ExprId,
+  ctx: &'a EvalCtx<'a>,
+) -> Option<Result<Datum<'a>>> {
+  ir.node(id).and_then(|node| eval_leaf(node, ctx))
+}
+
 /// Schedules work for one node.
 fn eval_node<'a>(
   ir: &ExprIr<'_>,
@@ -336,31 +384,31 @@ fn eval_node<'a>(
   case_tail_cnt: &mut usize,
 ) -> Result<()> {
   let node = ir.node(id).ok_or(Error::BadExprId(id.0))?;
+  if let Some(value) = eval_leaf(node, ctx) {
+    val_li.push(value?);
+    return Ok(());
+  }
   match node {
-    ExprNode::Null => val_li.push(Datum::Null),
-    ExprNode::Bool(value) => val_li.push(Datum::Bool(*value)),
-    ExprNode::Int1(value) => val_li.push(Datum::Int1(*value)),
-    ExprNode::Uint1(value) => val_li.push(Datum::Uint1(*value)),
-    ExprNode::Int2(value) => val_li.push(Datum::Int2(*value)),
-    ExprNode::Uint2(value) => val_li.push(Datum::Uint2(*value)),
-    ExprNode::Int4(value) => val_li.push(Datum::Int4(*value)),
-    ExprNode::Uint4(value) => val_li.push(Datum::Uint4(*value)),
-    ExprNode::Int8(value) => val_li.push(Datum::Int8(*value)),
-    ExprNode::Uint8(value) => val_li.push(Datum::Uint8(*value)),
-    ExprNode::Int128(value) => val_li.push(Datum::Int128(*value)),
-    ExprNode::Uint128(value) => val_li.push(Datum::Uint128(*value)),
-    ExprNode::Float4(value) => val_li.push(Datum::Float4(*value)),
-    ExprNode::Float8(value) => val_li.push(Datum::Float8(*value)),
-    ExprNode::Text(text) => val_li.push(normalize(ctx, Datum::Text(text))),
-    ExprNode::Bytea(raw) => val_li.push(Datum::Bytea(raw)),
-    ExprNode::Uuid(raw) => val_li.push(Datum::Uuid(Uuid::from_bytes(*raw))),
-    ExprNode::Column(slot) => val_li.push(normalize(ctx, ctx.column(*slot)?)),
-    ExprNode::Param(slot) => val_li.push(normalize(ctx, ctx.param(*slot)?)),
     ExprNode::Unary { op, arg } => {
+      if let Some(value) = eval_leaf_id(ir, *arg, ctx) {
+        val_li.push(normalize(ctx, op::eval_unary(*op, value?, ctx)?));
+        return Ok(());
+      }
       task_li.push(Task::Unary(*op));
       task_li.push(Task::Eval(*arg));
     }
     ExprNode::Binary { op, left, right } => {
+      if let Some(left_value) = eval_leaf_id(ir, *left, ctx) {
+        let left_value = left_value?;
+        if let Some(right_value) = eval_leaf_id(ir, *right, ctx) {
+          let right_value = right_value?;
+          val_li.push(normalize(
+            ctx,
+            op::eval_binary(*op, left_value, right_value, ctx)?,
+          ));
+          return Ok(());
+        }
+      }
       task_li.push(Task::Binary(*op));
       task_li.push(Task::Eval(*right));
       task_li.push(Task::Eval(*left));
@@ -374,6 +422,10 @@ fn eval_node<'a>(
       task_li.push(Task::Eval(*left));
     }
     ExprNode::Not(arg) => {
+      if let Some(value) = eval_leaf_id(ir, *arg, ctx) {
+        val_li.push(normalize(ctx, op::eval_unary(UnaryOp::Not, value?, ctx)?));
+        return Ok(());
+      }
       task_li.push(Task::Unary(UnaryOp::Not));
       task_li.push(Task::Eval(*arg));
     }
@@ -430,6 +482,13 @@ fn eval_node<'a>(
       task_li.push(Task::Eval(*left));
     }
     ExprNode::Cast { arg, to, type_mod } => {
+      if let Some(value) = eval_leaf_id(ir, *arg, ctx) {
+        val_li.push(normalize(
+          ctx,
+          op::cast_value_mod(value?, *to, *type_mod, ctx)?,
+        ));
+        return Ok(());
+      }
       task_li.push(Task::Cast {
         to: *to,
         type_mod: *type_mod,
@@ -474,6 +533,7 @@ fn eval_node<'a>(
         }
       }
     }
+    _ => {}
   }
   Ok(())
 }

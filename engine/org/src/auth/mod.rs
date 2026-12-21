@@ -500,7 +500,9 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
       if abort.is_aborted() {
         return Err(Error::Canceled);
       }
-      let observed = self.cache.observe_org(identity.org_id);
+      let observed = self
+        .cache
+        .observe_org_name(identity.org_id, identity.org_name.as_str());
       let Some(lead) = self.flight.enter(key.clone()) else {
         guarded_wait(self.flight.wait(&key), budget, abort).await?;
         match self.acquire_with_lookup(lookup, budget, abort).await {
@@ -509,18 +511,23 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
           Err(error) => return Err(error),
         }
       };
-      let loaded = guarded(
-        self.loader.load_by_id(identity.org_id, budget),
-        budget,
-        abort,
-      )
-      .await;
+      let loaded = match self.identity.as_ref() {
+        Some(hook) => guarded((hook.load)(
+          &self.loader, identity.org_name.as_str(), identity.engine,
+          identity.role_name.as_str(), budget,
+        ), budget, abort).await,
+        None => guarded(self.loader.load_by_id(identity.org_id, budget), budget, abort).await,
+      };
       match loaded? {
         None => return Err(Error::UnknownOrg),
         Some(snapshot) => {
-          let installed = self.cache.install_if_fresh(snapshot, observed);
+          let installed = if self.identity.is_some() {
+            self.cache.install_identity_if_fresh(snapshot, observed).is_some()
+          } else {
+            self.cache.install_if_fresh(snapshot, observed).is_some()
+          };
           drop(lead);
-          if installed.is_none() {
+          if !installed {
             continue;
           }
           return self.acquire_with_lookup(lookup, budget, abort).await;

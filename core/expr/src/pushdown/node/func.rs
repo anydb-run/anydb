@@ -154,15 +154,9 @@ fn func_class(
           .is_some_and(|info| is_text(info.kind) || info.kind == Some(SqlType::Bytea));
       (if safe { base } else { local }, SqlType::Int4)
     }
-    // The byte-wise TiKV variants fold ASCII only, which is exactly what the C
-    // collation does; any locale-aware folding must stay local.
-    FuncId::Lower | FuncId::Upper => {
-      let safe = arg_li.len() == 1
-        && arg_li.first().is_some_and(|info| is_text(info.kind))
-        && collation == CollationHint::C
-        && !eval_policy.empty_str_is_null;
-      (if safe { base } else { local }, SqlType::Text)
-    }
+    // TiKV's `Lower` and `Upper` signatures are identity no-ops over binary
+    // strings, so case folding must always stay local.
+    FuncId::Lower | FuncId::Upper => (local, SqlType::Text),
     // TiKV's `Rtrim` removes only trailing ASCII spaces and propagates NULL,
     // which matches PostgreSQL's single-argument `rtrim` under the C collation.
     FuncId::Rtrim => {
@@ -380,7 +374,7 @@ fn regexp_replace_literal_safe(pattern: &str, replacement: &str) -> bool {
   let Ok(regex) = regex::Regex::new(pattern) else {
     return false;
   };
-  if !pattern.starts_with('^') || pattern.contains('\n') {
+  if !pattern.starts_with('^') || pattern.contains('\n') || has_top_level_alternation(pattern) {
     return false;
   }
   if !pattern_flags_safe(pattern) {
@@ -413,6 +407,39 @@ fn regexp_replace_literal_safe(pattern: &str, replacement: &str) -> bool {
   regex.captures_len() == 2
     && reference_li.iter().all(|digit| *digit == 1)
     && capture_group_mandatory(pattern)
+}
+
+/// Whether an unescaped `|` appears outside every group and character class.
+fn has_top_level_alternation(pattern: &str) -> bool {
+  let bytes = pattern.as_bytes();
+  let mut depth = 0_u32;
+  let mut index = 0;
+  while index < bytes.len() {
+    match bytes[index] {
+      b'\\' => index += 2,
+      b'[' => {
+        index += 1;
+        while index < bytes.len() && bytes[index] != b']' {
+          if bytes[index] == b'\\' {
+            index += 1;
+          }
+          index += 1;
+        }
+        index += 1;
+      }
+      b'(' => {
+        depth = depth.saturating_add(1);
+        index += 1;
+      }
+      b')' => {
+        depth = depth.saturating_sub(1);
+        index += 1;
+      }
+      b'|' if depth == 0 => return true,
+      _ => index += 1,
+    }
+  }
+  false
 }
 
 /// Rejects inline regex flags and lookaround groups TiKV cannot compile.
@@ -448,6 +475,7 @@ fn capture_group_mandatory(pattern: &str) -> bool {
     noncapturing: bool,
     parent: Option<usize>,
     optional: bool,
+    has_alt: bool,
   }
   let bytes = pattern.as_bytes();
   let mut group_li: Vec<CaptureGroup> = Vec::new();
@@ -479,6 +507,7 @@ fn capture_group_mandatory(pattern: &str) -> bool {
           noncapturing,
           parent,
           optional: false,
+          has_alt: false,
         });
         stack.push(group_li.len() - 1);
         index += if noncapturing { 3 } else { 1 };
@@ -497,6 +526,12 @@ fn capture_group_mandatory(pattern: &str) -> bool {
           let capture_group = &mut group_li[group];
           capture_group.end = index;
           capture_group.optional = optional;
+        }
+        index += 1;
+      }
+      b'|' => {
+        if let Some(&top) = stack.last() {
+          group_li[top].has_alt = true;
         }
         index += 1;
       }
@@ -519,8 +554,9 @@ fn capture_group_mandatory(pattern: &str) -> bool {
       noncapturing: _,
       parent: next_parent,
       optional,
+      has_alt,
     } = group_li[group];
-    if optional {
+    if optional || has_alt {
       return false;
     }
     parent = next_parent;

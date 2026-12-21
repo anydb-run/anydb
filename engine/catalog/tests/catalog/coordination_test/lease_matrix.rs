@@ -194,3 +194,114 @@ fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn shared_advisory_holders_coexist_and_block_exclusive() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let owner_a = LeaseOwnerId::new([1; 16]);
+    let owner_b = LeaseOwnerId::new([2; 16]);
+    let owner_c = LeaseOwnerId::new([3; 16]);
+    let id = AdvisoryLockId::new(AdvisoryKind::Big, 42);
+    let template = |owner_id| AdvisoryLock {
+      owner_id,
+      owner_kind: LeaseOwnerKind::Node,
+      expire_ts_ms: 0,
+      kind: id.kind,
+      lock_id: id.value,
+    };
+    assert!(
+      catalog
+        .acquire_advisory_holder((1, 2), template(owner_a), true, 60_000, budget)
+        .await?
+        .is_some()
+    );
+    assert!(
+      catalog
+        .acquire_advisory_holder((1, 2), template(owner_b), true, 60_000, budget)
+        .await?
+        .is_some()
+    );
+    assert!(
+      catalog
+        .acquire_advisory_holder((1, 2), template(owner_c), false, 60_000, budget)
+        .await?
+        .is_none(),
+      "a shared holder must block a cross-owner exclusive acquire"
+    );
+    let holder_li = catalog.list_advisory_holder_li(1, 2, id, budget).await?;
+    assert_eq!(holder_li.len(), 2);
+    assert!(holder_li.iter().all(|(_, shared, _)| *shared));
+    assert!(
+      catalog
+        .release_advisory_holder((1, 2, id), owner_a, true, budget)
+        .await?
+    );
+    assert!(
+      catalog
+        .release_advisory_holder((1, 2, id), owner_b, true, budget)
+        .await?
+    );
+    assert!(
+      catalog
+        .acquire_advisory_holder((1, 2), template(owner_c), false, 60_000, budget)
+        .await?
+        .is_some()
+    );
+    assert!(
+      catalog
+        .release_advisory_holder((1, 2, id), owner_c, false, budget)
+        .await?
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn ssi_safe_point_requires_current_gc_lease_owner() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let owner_a = LeaseOwnerId::new([1; 16]);
+    let owner_b = LeaseOwnerId::new([2; 16]);
+    let lease_a = catalog
+      .acquire_gc_lease(11, owner_a, 1, 60_000, budget)
+      .await?
+      .ok_or("lease a")?;
+    assert_eq!(
+      catalog
+        .publish_ssi_safe_point(11, owner_a, lease_a.lease_epoch, 50, budget)
+        .await?,
+      Some(50)
+    );
+    let stale_lease_key = anydb_catalog::gc_lease_key(11);
+    let stale_raw = catalog
+      .get_raw(&stale_lease_key, budget)
+      .await?
+      .ok_or("lease row")?;
+    let lease_value = anydb_catalog::GcLease::decode(&stale_raw)?;
+    let takeover = anydb_catalog::GcLease {
+      owner_id: owner_b,
+      lease_epoch: lease_value.lease_epoch.saturating_add(1),
+      expire_ts_ms: u64::MAX,
+    };
+    catalog
+      .put_raw(&stale_lease_key, &takeover.encode(), budget)
+      .await?;
+    assert!(
+      catalog
+        .publish_ssi_safe_point(11, owner_a, lease_a.lease_epoch, 100, budget)
+        .await?
+        .is_none()
+    );
+    assert_eq!(catalog.get_ssi_safe_point(11, budget).await?, 50);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

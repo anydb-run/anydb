@@ -254,7 +254,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       && root.agg.is_none()
       && root.window.is_none()
       && !root.distinct
-      && !root.local_sort;
+      && !root.local_sort
+      && root.project_depth == 0;
     let simple_input = root.agg.is_none() && root.window.is_none() && !root.distinct;
 
     // 1. Direct projection over scan (when no agg/window/sort/above-filter blocks it).

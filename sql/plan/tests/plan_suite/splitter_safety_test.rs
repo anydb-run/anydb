@@ -378,6 +378,85 @@ fn non_covering_index_pushes_index_look_up() -> Result<(), Error> {
   Ok(())
 }
 
+fn srf_project_scan_plan() -> Result<(PlanIr, PlanId), Error> {
+  let mut plan = PlanIr::new();
+  let srf = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
+  plan.mark_set_returning(srf)?;
+  let scan = build_scan(&mut plan, 1, None)?;
+  let name = plan.push_name("series")?;
+  let item = plan.push_project_item(ProjectItem {
+    expr: srf,
+    name_id: name,
+  })?;
+  let project = plan.push_node(PlanNode::Project {
+    input: scan,
+    item_li: item..item.saturating_add(1),
+  })?;
+  Ok((plan, project))
+}
+
+#[test]
+fn set_returning_projection_blocks_limit_pushdown() -> Result<(), Error> {
+  let (mut plan, project) = srf_project_scan_plan()?;
+  let five = expr(&mut plan, ExprNode::Int8(5), SqlType::Int8)?;
+  let root = plan.push_node(PlanNode::Limit {
+    input: project,
+    limit: Some(five),
+    offset: None,
+    ties: None,
+  })?;
+  let plan = plan.with_root(root);
+  let split = split_plan(&plan, SplitterCtx::default())?;
+  assert!(
+    !split.has_exec(|exec| matches!(exec, TiKvExec::Limit { .. } | TiKvExec::Projection { .. })),
+    "limit and projection must not cross a set-returning projection"
+  );
+  assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
+  Ok(())
+}
+
+#[test]
+fn set_returning_projection_blocks_topn_pushdown() -> Result<(), Error> {
+  let mut plan = PlanIr::new();
+  let srf = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
+  plan.mark_set_returning(srf)?;
+  let scan = build_scan(&mut plan, 2, None)?;
+  let sort_expr = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
+  let key = plan.push_sort_key(SortKey {
+    expr: sort_expr,
+    dir: SortDir::Asc,
+    null_order: NullOrder::First,
+  })?;
+  let sort = plan.push_node(PlanNode::Sort {
+    input: scan,
+    key_li: key..key.saturating_add(1),
+  })?;
+  let name = plan.push_name("series")?;
+  let item = plan.push_project_item(ProjectItem {
+    expr: srf,
+    name_id: name,
+  })?;
+  let project = plan.push_node(PlanNode::Project {
+    input: sort,
+    item_li: item..item.saturating_add(1),
+  })?;
+  let five = expr(&mut plan, ExprNode::Int8(5), SqlType::Int8)?;
+  let root = plan.push_node(PlanNode::Limit {
+    input: project,
+    limit: Some(five),
+    offset: None,
+    ties: None,
+  })?;
+  let plan = plan.with_root(root);
+  let split = split_plan(&plan, SplitterCtx::default())?;
+  assert!(
+    !split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. } | TiKvExec::Limit { .. })),
+    "top-N must not truncate below a set-returning projection"
+  );
+  assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
+  Ok(())
+}
+
 fn cast_filter(from: SqlType, to: SqlType) -> Result<PlanIr, Error> {
   let mut plan = PlanIr::new();
   let col = expr(&mut plan, ExprNode::Column(0), from)?;

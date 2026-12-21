@@ -11,6 +11,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 mod agg_push_helper;
 mod agg_pushdown;
 mod cost;
+mod common;
 mod eq_closure;
 mod sel_const;
 mod selectivity;
@@ -114,6 +115,9 @@ pub fn reorder_join(plan: &mut PlanIr, stats: &dyn StatsCatalogSpi) -> ReorderRe
 
   let out = optimize_subtree(plan, entry_root, true, &mut ctx);
   let mut final_root = out.root;
+  if common::reuse_common_subplan(plan, final_root, &ctx) {
+    ctx.changed = true;
+  }
   if !plan.output_li.is_empty()
     && !out.slot_map.is_empty()
     && out

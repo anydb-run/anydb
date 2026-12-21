@@ -332,14 +332,24 @@ impl<B: KvClient> PkLookupJoinExec<B> {
       if unique_handle_li.is_empty() && unique_prefix_li.is_empty() {
         // Every outer key is `NULL`, so no lookup can match; `LEFT JOIN` emits
         // NULL-extended rows and `ANTI` emits the unmatched outer rows as-is.
-        let out_row_li: Vec<DataRow> = match self.join_kind {
-          JoinKind::Left => outer_batch
-            .into_iter()
-            .map(|outer_row| self.null_extended(outer_row))
-            .collect(),
-          JoinKind::Anti => outer_batch,
-          _ => Vec::new(),
-        };
+        let mut out_row_li: Vec<DataRow> = Vec::new();
+        let mut out_byte = 0usize;
+        match self.join_kind {
+          JoinKind::Left => {
+            for (index, outer_row) in outer_batch.into_iter().enumerate() {
+              ctx.tick(index)?;
+              let row = self.null_extended(outer_row);
+              push_pk_join_row(&mut out_row_li, &mut out_byte, row, ctx.work_mem)?;
+            }
+          }
+          JoinKind::Anti => {
+            for (index, outer_row) in outer_batch.into_iter().enumerate() {
+              ctx.tick(index)?;
+              push_pk_join_row(&mut out_row_li, &mut out_byte, outer_row, ctx.work_mem)?;
+            }
+          }
+          _ => {}
+        }
         if !out_row_li.is_empty() {
           return Ok(Some(DataChunk::from_row_iter(
             self.out_ty.clone(),
@@ -545,6 +555,7 @@ impl<B: KvClient> PkLookupJoinExec<B> {
         resolved_li.push(kept_li);
       }
       let mut out_row_li = Vec::with_capacity(outer_batch.len());
+      let mut out_byte = 0usize;
       for (output_index, (outer_row, slot_opt)) in
         outer_batch.into_iter().zip(row_slot_li).enumerate()
       {
@@ -554,8 +565,13 @@ impl<B: KvClient> PkLookupJoinExec<B> {
           .map_or(&[][..], Vec::as_slice);
         if inner_row_li.is_empty() {
           match self.join_kind {
-            JoinKind::Left => out_row_li.push(self.null_extended(outer_row)),
-            JoinKind::Anti => out_row_li.push(outer_row),
+            JoinKind::Left => {
+              let row = self.null_extended(outer_row);
+              push_pk_join_row(&mut out_row_li, &mut out_byte, row, ctx.work_mem)?;
+            }
+            JoinKind::Anti => {
+              push_pk_join_row(&mut out_row_li, &mut out_byte, outer_row, ctx.work_mem)?;
+            }
             _ => {}
           }
           continue;
@@ -571,19 +587,27 @@ impl<B: KvClient> PkLookupJoinExec<B> {
             if is_semi_like {
               break;
             }
-            out_row_li.push(combined);
+            push_pk_join_row(&mut out_row_li, &mut out_byte, combined, ctx.work_mem)?;
           } else {
             matched = true;
             if is_semi_like {
               break;
             }
-            out_row_li.push(self.combine_row(&outer_row, inner_row));
+            let combined = self.combine_row(&outer_row, inner_row);
+            push_pk_join_row(&mut out_row_li, &mut out_byte, combined, ctx.work_mem)?;
           }
         }
         match self.join_kind {
-          JoinKind::Semi if matched => out_row_li.push(outer_row),
-          JoinKind::Anti if !matched => out_row_li.push(outer_row),
-          JoinKind::Left if !matched => out_row_li.push(self.null_extended(outer_row)),
+          JoinKind::Semi if matched => {
+            push_pk_join_row(&mut out_row_li, &mut out_byte, outer_row, ctx.work_mem)?;
+          }
+          JoinKind::Anti if !matched => {
+            push_pk_join_row(&mut out_row_li, &mut out_byte, outer_row, ctx.work_mem)?;
+          }
+          JoinKind::Left if !matched => {
+            let row = self.null_extended(outer_row);
+            push_pk_join_row(&mut out_row_li, &mut out_byte, row, ctx.work_mem)?;
+          }
           _ => {}
         }
       }
@@ -603,5 +627,32 @@ impl<B: KvClient> ExecutorMeta for PkLookupJoinExec<B> {
   }
   fn out_ty(&self) -> &[SqlType] {
     &self.out_ty
+  }
+}
+
+#[cfg(test)]
+mod work_mem_boundary_test {
+  use super::*;
+
+  #[test]
+  fn recursive_state_rejects_budget_overflow_at_exact_boundary() {
+    let row = vec![OwnedDatum::Int8(7)];
+    let row_byte = row_work_mem_byte(&row);
+    let two_row_byte = row_byte.saturating_mul(2);
+    let mut exact = RecursiveRun::new(1, true, two_row_byte);
+    assert!(exact.accept_row(&row).is_ok());
+    assert_eq!(exact.retained_byte, two_row_byte);
+    let mut over = RecursiveRun::new(1, true, two_row_byte.saturating_sub(1));
+    assert!(matches!(over.accept_row(&row), Err(Error::WorkMemExceeded)));
+  }
+
+  #[test]
+  fn recursive_union_dedup_does_not_charge_duplicate_rows() {
+    let row = vec![OwnedDatum::Int8(7)];
+    let mut run = RecursiveRun::new(1, false, usize::MAX);
+    assert!(run.accept_row(&row).is_ok());
+    let used = run.retained_byte;
+    assert!(matches!(run.accept_row(&row), Ok(false)));
+    assert_eq!(run.retained_byte, used);
   }
 }

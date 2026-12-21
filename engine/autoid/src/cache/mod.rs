@@ -56,6 +56,16 @@ pub struct AutoIdSlot {
   pub has_batch: bool,
 }
 
+impl AutoIdSlot {
+  /// High bit of `sub_id` reserved for a peer reset marker row.
+  ///
+  /// A reset writes both the authoritative watermark and a marker under the
+  /// same `(org, db, kind, object_id)` with this bit set, so a CDC consumer
+  /// can tell an explicit reset apart from an ordinary monotonic reservation
+  /// and evict every peer window without relying on the watermark direction.
+  pub const RESET_MARKER_BIT: u64 = 1_u64 << 63;
+}
+
 /// One requested refill window.
 struct RefillReq {
   step: u64,
@@ -373,6 +383,22 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Drops one durable watermark together with its resident window.
   pub async fn remove_budget(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
     self.store.remove(key, budget).await?;
+    let mut state = self.state.borrow_mut();
+    state.fence_in_flight(key);
+    state.evict_key(key);
+    Ok(())
+  }
+
+  /// Broadcasts a cluster-wide cache eviction without moving the watermark.
+  ///
+  /// `ALTER SEQUENCE` option changes keep the durable watermark monotonic but
+  /// must make every core abandon windows reserved under the old parameters.
+  pub async fn invalidate_cluster_budget(
+    &self,
+    key: AutoIdKey,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.store.touch_reset_marker(key, budget).await?;
     let mut state = self.state.borrow_mut();
     state.fence_in_flight(key);
     state.evict_key(key);

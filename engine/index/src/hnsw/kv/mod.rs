@@ -149,6 +149,8 @@ pub struct KvHnswIndex<B: KvClient> {
   ef_construction: usize,
   /// Last decoded configuration, so cleanup knows the level ceiling.
   config: Cell<Option<HnswConfig>>,
+  /// Last observed graph epoch; a newer epoch invalidates both caches.
+  epoch: Cell<u64>,
   /// Nodes this handle committed to the queue and has not drained yet.
   pending: HashSet<u64>,
   /// Handle bindings staged for the next vector write.
@@ -201,6 +203,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       m: DEFAULT_HNSW_M,
       ef_construction: DEFAULT_HNSW_EF_CONSTRUCTION,
       config: Cell::new(None),
+      epoch: Cell::new(0),
       pending: HashSet::new(),
       pending_bind: mapping::PendingBind::default(),
     })
@@ -276,6 +279,13 @@ impl<B: KvClient> KvHnswIndex<B> {
     let mut key = self.tag_key(ADJACENCY_TAG);
     key.push(level);
     key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+    key
+  }
+
+  /// Prefix covering every adjacency row of one level.
+  fn adjacency_level_prefix(&self, level: u8) -> Vec<u8> {
+    let mut key = self.tag_key(ADJACENCY_TAG);
+    key.push(level);
     key
   }
 
@@ -448,6 +458,11 @@ impl<B: KvClient> KvHnswIndex<B> {
       Some(raw) => HnswState::decode(&raw)?,
       None => HnswState::default(),
     };
+    if state.graph_epoch != self.epoch.get() {
+      self.upper.clear();
+      self.vector_cache.clear();
+      self.epoch.set(state.graph_epoch);
+    }
     Ok((config, state))
   }
 

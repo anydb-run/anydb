@@ -41,7 +41,7 @@ pub(crate) const MARKER_VALUE: [u8; 1] = [1];
 /// Version of the immutable index configuration row.
 const CONFIG_VERSION: u8 = 4;
 /// Version of the mutable graph state row.
-const STATE_VERSION: u8 = 2;
+const STATE_VERSION: u8 = 3;
 /// Version of one adjacency row.
 const NODE_VERSION: u8 = 2;
 /// Largest adjacency count one row may declare.
@@ -252,12 +252,14 @@ pub(crate) struct HnswState {
   pub(crate) entry: Option<u64>,
   pub(crate) top_level: usize,
   pub(crate) delete_epoch: u64,
+  /// Monotonic graph version used to invalidate cross-node caches.
+  pub(crate) graph_epoch: u64,
 }
 
 impl HnswState {
   /// Encodes the mutable state row.
   pub(crate) fn encode(self) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(22);
+    let mut out = Vec::with_capacity(30);
     out.push(STATE_VERSION);
     out.extend_from_slice(
       &u32::try_from(self.top_level)
@@ -272,6 +274,7 @@ impl HnswState {
       }
       None => out.push(0),
     }
+    out.extend_from_slice(&self.graph_epoch.to_be_bytes());
     Ok(out)
   }
 
@@ -291,7 +294,7 @@ impl HnswState {
       .map(u64::from_be_bytes)
       .ok_or(Error::CorruptEntry("hnsw state delete epoch"))?;
     let present = *raw.get(13).ok_or(Error::CorruptEntry("hnsw state entry"))?;
-    let (entry, len) = match present {
+    let (entry, mut offset) = match present {
       0 => (None, 14),
       1 => {
         let entry = raw
@@ -303,13 +306,20 @@ impl HnswState {
       }
       _ => return Err(Error::CorruptEntry("hnsw state entry flag")),
     };
-    if raw.len() != len {
+    let graph_epoch = raw
+      .get(offset..offset + 8)
+      .and_then(|chunk| <[u8; 8]>::try_from(chunk).ok())
+      .map(u64::from_be_bytes)
+      .ok_or(Error::CorruptEntry("hnsw state graph epoch"))?;
+    offset += 8;
+    if raw.len() != offset {
       return Err(Error::CorruptEntry("hnsw state trailing bytes"));
     }
     Ok(Self {
       entry,
       top_level,
       delete_epoch,
+      graph_epoch,
     })
   }
 }

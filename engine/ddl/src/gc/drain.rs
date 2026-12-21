@@ -10,7 +10,7 @@
 use core::slice;
 use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, TimeoutKind, next_key, strinc};
+use anydb_base::{KeyRange, TimeoutBudget, TimeoutKind, strinc};
 use anydb_catalog::{
   commit_mutation_li, gc_task_done_key, gc_task_final_keyspace_prefix, gc_task_key,
   gc_task_open_keyspace_prefix, gc_task_quarantine_key, gc_task_quarantine_keyspace_prefix,
@@ -38,11 +38,6 @@ const GC_SMALL_RANGE_KEYS: usize = 1_024;
 const GC_SMALL_RANGE_BYTE_MAX: usize = 1 << 20;
 /// Deletions committed by one small-range MVCC batch.
 const GC_DELETE_BATCH: usize = 256;
-/// Exclusive upper bound of one tagged GC task prefix.
-fn prefix_end(prefix: &[u8]) -> Result<Vec<u8>> {
-  strinc(prefix).ok_or(Error::UnsafeRange("GC task prefix has no successor"))
-}
-
 /// One durable GC task queue scanned by a drain pass.
 #[derive(Clone, Copy)]
 enum GcQueueTag {
@@ -70,7 +65,8 @@ impl GcQueueTag {
   /// Exclusive end of one keyspace queue the bound can retire.
   fn scan_end(self, keyspace_id: u32, bound: GcBound) -> Result<Vec<u8>> {
     if bound.min() == u64::MAX {
-      prefix_end(&self.prefix(keyspace_id))
+      let prefix = self.prefix(keyspace_id);
+      strinc(&prefix).ok_or(Error::UnsafeRange("GC task prefix has no successor"))
     } else {
       Ok(self.key(keyspace_id, bound.min() + 1))
     }
@@ -292,7 +288,7 @@ impl GcQueue {
     keyspace_id: u32,
   ) -> Result<Vec<(Vec<u8>, GcTask)>> {
     let begin = gc_task_open_keyspace_prefix(keyspace_id);
-    let end = prefix_end(&begin)?;
+    let (begin, end) = KeyRange::prefix_range(&begin).to_kv_bounds();
     let pair_li = ctx.scan(begin, end).await?;
     let mut out = Vec::new();
     let mut poison_key_li = Vec::new();
@@ -336,17 +332,19 @@ impl GcQueue {
     bound: GcBound,
   ) -> Result<usize> {
     let end = tag.scan_end(keyspace_id, bound)?;
-    let mut cursor = tag.prefix(keyspace_id);
+    let range = KeyRange::new(tag.prefix(keyspace_id), end);
+    let (begin, end) = range.to_kv_bounds();
+    let mut cursor = begin;
     let mut done = 0_usize;
     loop {
       if ctx.abort.is_aborted() {
         break;
       }
       let pair_li = ctx.scan(cursor.clone(), end.clone()).await?;
-      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+      let Some((last_key, _)) = pair_li.last() else {
         break;
       };
-      let full_page = pair_li.len() == GC_TASK_PAGE as usize;
+      let last_key = last_key.clone();
       let mut poison_key_li = Vec::new();
       for (key, raw) in pair_li {
         if ctx.abort.is_aborted() {
@@ -369,13 +367,13 @@ impl GcQueue {
       if !poison_key_li.is_empty() && !ctx.abort.is_aborted() {
         Self::delete_task_li(ctx.backend, poison_key_li, ctx.budget).await?;
       }
-      if ctx.abort.is_aborted() || !full_page {
+      if ctx.abort.is_aborted() {
         break;
       }
-      cursor = next_key(&last);
-      if cursor >= end {
+      let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
         break;
-      }
+      };
+      cursor = next;
     }
     Ok(done)
   }

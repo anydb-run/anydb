@@ -233,10 +233,25 @@ fn r9k3a_first_register_in_executor_starts_driver_and_renews() -> TestResult {
     let backend = HubBackend::new();
     let mut txn = TiKvTxn::begin(backend.clone(), ttl_cfg(30), TimeoutBudget::empty()).await?;
     txn.ensure_primary(b"p");
+    assert!(
+      backend.hub().is_empty(),
+      "primary setup alone must not register a heartbeat before a lock lands"
+    );
+    txn.lock(&[b"p".to_vec()], true).await?;
     assert_eq!(
       backend.hub().len(),
       1,
       "the first registration records the lease"
+    );
+    // A lease removed by the hub after TxnNotFound must be re-registered by a
+    // later lock instead of being hidden by a stale cached handle.
+    backend.hub().unregister(txn.start_ts());
+    assert!(backend.hub().is_empty());
+    txn.lock(&[b"p".to_vec()], true).await?;
+    assert_eq!(
+      backend.hub().len(),
+      1,
+      "a later lock must re-register a removed lease"
     );
     // Two renewals prove the driver task was actually started by registration.
     wait_heartbeats(&backend, 2).await;
@@ -276,7 +291,7 @@ fn r9k3a_register_without_executor_reports_failure_and_retries() -> TestResult {
   assert!(backend.heartbeat_req_li.borrow().is_empty());
   // The same hub and transaction retry successfully once an executor is entered.
   rt.block_on(async {
-    txn.ensure_primary(b"p");
+    txn.lock(&[b"p".to_vec()], true).await?;
     assert_eq!(hub.len(), 1, "retry registers the previously failed lease");
     wait_heartbeats(&backend, 1).await;
     assert!(

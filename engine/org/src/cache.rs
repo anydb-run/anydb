@@ -26,6 +26,8 @@ use crate::{
 
 /// Default lifetime of one unknown-org negative cache entry.
 pub const DEFAULT_NEG_CACHE_TTL_MS: u64 = 5_000;
+/// Default resident-byte ceiling of one org snapshot cache.
+pub const DEFAULT_ORG_CACHE_BYTE_CAP: usize = 256 * 1024 * 1024;
 
 /// Smallest negative-cache capacity.
 const NEG_CACHE_MIN_CAP: usize = 16;
@@ -258,6 +260,8 @@ impl fmt::Debug for OrgEntry {
 /// Secondary state kept beside the snapshot LRU.
 pub(crate) struct CacheMeta {
   pub(crate) cap: usize,
+  pub(crate) byte_cap: usize,
+  pub(crate) byte_cnt: usize,
   pub(crate) name_index: HashMap<LocalHipStr<'static>, OrgId>,
   pub(crate) neg: BoundedLru<LocalHipStr<'static>, Instant>,
   /// Reverse bucket of resident org names, keyed by name hash.
@@ -395,6 +399,11 @@ pub struct OrgCache {
 impl OrgCache {
   /// Creates a cache holding at most `cap` orgs.
   pub fn new(cap: usize) -> Result<Self> {
+    Self::with_byte_cap(cap, DEFAULT_ORG_CACHE_BYTE_CAP)
+  }
+
+  /// Creates a cache bounded by both an entry count and a resident-byte ceiling.
+  pub fn with_byte_cap(cap: usize, byte_cap: usize) -> Result<Self> {
     let lru = BoundedLru::with_reclaim(cap).map_err(|_| Error::Capacity { cap })?;
     let neg_cap = cap
       .saturating_mul(4)
@@ -406,6 +415,8 @@ impl OrgCache {
       identity_flight: SingleFlight::new(),
       meta: RefCell::new(CacheMeta {
         cap,
+        byte_cap,
+        byte_cnt: 0,
         name_index: HashMap::with_capacity(cap),
         neg,
         pos_bucket: HashMap::new(),
@@ -428,6 +439,12 @@ impl OrgCache {
     self.lru.len()
   }
 
+  /// Resident bytes accounted by the org snapshot cache.
+  #[inline]
+  pub fn resident_bytes(&self) -> usize {
+    self.meta.borrow().byte_cnt
+  }
+
   /// Name entries examined by every name-hash invalidation so far.
   #[inline]
   pub fn name_probe_cnt(&self) -> u64 {
@@ -445,20 +462,38 @@ impl OrgCache {
     let org_id = snapshot.meta.org_id;
     let name = snapshot.meta.name.clone();
     let entry = Rc::new(OrgEntry::new(snapshot));
+    let entry_bytes = entry.resident_bytes();
     let mut meta = self.meta.borrow_mut();
+    if entry_bytes > meta.byte_cap {
+      return entry;
+    }
     if let Some(previous) = self.lru.peek(&org_id) {
       let previous_name = previous.name();
       if previous_name != name.as_str() {
         meta.unindex_name(previous_name);
       }
     }
+    if let Some(previous) = self.lru.remove(&org_id) {
+      meta.byte_cnt = meta.byte_cnt.saturating_sub(previous.resident_bytes());
+    }
     // A renamed org and a name reuse both drop the previous owner's row
     // together with its reverse-bucket entry.
     meta.unindex_name(name.as_str());
+    while meta.byte_cnt.saturating_add(entry_bytes) > meta.byte_cap
+      || self.lru.len() >= meta.cap
+    {
+      let Some((_, evicted)) = self.lru.pop_tail() else {
+        break;
+      };
+      meta.byte_cnt = meta.byte_cnt.saturating_sub(evicted.resident_bytes());
+      meta.unindex_name(evicted.name());
+    }
     if let Some((_, evicted)) = self.lru.insert(org_id, Rc::clone(&entry)) {
+      meta.byte_cnt = meta.byte_cnt.saturating_sub(evicted.resident_bytes());
       let evicted_name = evicted.name();
       meta.unindex_name(evicted_name);
     }
+    meta.byte_cnt = meta.byte_cnt.saturating_add(entry_bytes);
     if meta.neg.remove(name.as_str()).is_some() {
       meta.unindex_absent(name.as_str());
     }
@@ -577,6 +612,20 @@ impl OrgCache {
     }
   }
 
+  /// Captures both the org and routing-name observations before a reload.
+  pub fn observe_org_name(&self, org_id: OrgId, name: &str) -> CacheObserved {
+    let meta = self.meta.borrow();
+    let name_hash = ihash::hash64(name.as_bytes());
+    CacheObserved {
+      clear_gen: meta.clear_gen,
+      org: Some((org_id, meta.org_epoch.get(&org_id).copied().unwrap_or(0))),
+      name_hash: Some((
+        name_hash,
+        meta.name_epoch.get(&name_hash).copied().unwrap_or(0),
+      )),
+    }
+  }
+
   /// Applies one `engine/cdc` invalidation message.
   pub fn apply_invalidation(&self, msg: OrgInvalidation) {
     let mut meta = self.meta.borrow_mut();
@@ -604,7 +653,9 @@ impl OrgCache {
           if let Some(entry) = self.lru.peek(&org_id) {
             let name = entry.name();
             if ihash::hash64(name.as_bytes()) == name_hash {
-              self.lru.remove(&org_id);
+              if let Some(entry) = self.lru.remove(&org_id) {
+                meta.byte_cnt = meta.byte_cnt.saturating_sub(entry.resident_bytes());
+              }
               meta.unindex_name(name);
             }
           }
@@ -619,6 +670,7 @@ impl OrgCache {
       }
       OrgInvalidationTarget::All => {
         self.lru.clear();
+        meta.byte_cnt = 0;
         meta.name_index.clear();
         meta.neg.clear();
         meta.pos_bucket.clear();
@@ -703,6 +755,7 @@ impl OrgCache {
     if !evicted.is_empty() {
       let mut meta = self.meta.borrow_mut();
       for (_, entry) in evicted {
+        meta.byte_cnt = meta.byte_cnt.saturating_sub(entry.resident_bytes());
         meta.unindex_name(entry.name());
       }
     }
@@ -714,6 +767,7 @@ impl OrgCache {
     self.lru.clear();
     self.identity.borrow_mut().clear();
     let mut meta = self.meta.borrow_mut();
+    meta.byte_cnt = 0;
     meta.name_index.clear();
     meta.neg.clear();
     meta.pos_bucket.clear();
@@ -727,6 +781,7 @@ impl OrgCache {
     let Some(entry) = self.lru.remove(&org_id) else {
       return;
     };
+    meta.byte_cnt = meta.byte_cnt.saturating_sub(entry.resident_bytes());
     meta.unindex_name(entry.name());
   }
 }

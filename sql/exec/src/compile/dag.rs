@@ -47,27 +47,6 @@ impl CompiledDag {
   }
 }
 
-trait ContainsPartialAgg {
-  /// Whether the tree contains a pushed partial aggregation.
-  fn contains_partial_agg(&self) -> bool;
-}
-
-impl ContainsPartialAgg for DagPlan {
-  fn contains_partial_agg(&self) -> bool {
-    fn walk(node: &ExecNode) -> bool {
-      match node {
-        ExecNode::Aggregation { .. } => true,
-        ExecNode::Selection { child, .. }
-        | ExecNode::Projection { child, .. }
-        | ExecNode::TopN { child, .. }
-        | ExecNode::Limit { child, .. } => walk(child),
-        ExecNode::TableScan { .. } | ExecNode::IndexScan { .. } => false,
-      }
-    }
-    walk(&self.root)
-  }
-}
-
 /// Schema and catalog facts the compiler needs beyond [`PushdownPlan`].
 ///
 /// `PushdownPlan` carries only operator shapes and expression identifiers.

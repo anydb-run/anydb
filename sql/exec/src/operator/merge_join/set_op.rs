@@ -64,7 +64,7 @@ impl<B: KvClient> SetOpExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let budget = self.work_mem.min(ctx.work_mem).max(1);
+    let budget = effective_work_mem(self.work_mem, ctx);
     let mut mem_guard = ctx.reserve_mem(0)?;
     let mut left_row_li = Vec::new();
     let mut left_byte = 0usize;
@@ -114,7 +114,9 @@ impl<B: KvClient> SetOpExec<B> {
           continue;
         };
         let row_byte = row_work_mem_byte(&row);
-        let next_byte = left_byte.saturating_add(right_byte).saturating_add(row_byte);
+        let next_byte = left_byte
+          .saturating_add(right_byte)
+          .saturating_add(row_byte);
         if next_byte > budget
           || ctx.mem_pressure().should_spill()
           || mem_guard.grow(row_byte).is_err()
@@ -147,28 +149,40 @@ impl<B: KvClient> SetOpExec<B> {
     let key_li: Vec<usize> = (0..width).collect();
     let mut seen: HashSet<Vec<u8>> = HashSet::default();
     let mut seen_byte = 0usize;
+    let mut out_byte = 0usize;
     let mut out = Vec::new();
     let mut spill_needed = false;
     match self.kind {
       SetOpKind::Union => {
-        for (idx, row) in left_row_li
-          .iter()
-          .chain(right_row_li.iter())
-          .enumerate()
-        {
+        for (idx, row) in left_row_li.iter().chain(right_row_li.iter()).enumerate() {
           ctx.tick(idx)?;
           let key = row_key(row, &key_li)?;
           let key_cost = distinct_key_byte(key.len());
+          let row_byte = row_work_mem_byte(row);
           if self.all {
+            let next_byte = total_input_byte
+              .saturating_add(out_byte)
+              .saturating_add(row_byte);
+            if next_byte > budget || mem_guard.grow(row_byte).is_err() {
+              spill_needed = true;
+              break;
+            }
+            out_byte = out_byte.saturating_add(row_byte);
             out.push(row.clone());
           } else if seen.insert(key) {
             seen_byte = seen_byte.saturating_add(key_cost);
-            if total_input_byte.saturating_add(seen_byte) > budget
+            let next_byte = total_input_byte
+              .saturating_add(seen_byte)
+              .saturating_add(out_byte)
+              .saturating_add(row_byte);
+            if next_byte > budget
               || mem_guard.grow(key_cost).is_err()
+              || mem_guard.grow(row_byte).is_err()
             {
               spill_needed = true;
               break;
             }
+            out_byte = out_byte.saturating_add(row_byte);
             out.push(row.clone());
           }
         }
@@ -197,16 +211,23 @@ impl<B: KvClient> SetOpExec<B> {
           for (idx, row) in left_row_li.iter().enumerate() {
             ctx.tick(idx)?;
             let key = row_key(row, &key_li)?;
+            let row_byte = row_work_mem_byte(row);
+            let distinct_key = if self.all {
+              0
+            } else {
+              distinct_key_byte(key.len())
+            };
+            let mut emit = false;
             if self.kind == SetOpKind::Intersect {
               if self.all {
                 if let Some(cnt) = right_cnt.get_mut(&key)
                   && *cnt > 0
                 {
                   *cnt -= 1;
-                  out.push(row.clone());
+                  emit = true;
                 }
-              } else if right_cnt.contains_key(&key) && seen.insert(key) {
-                out.push(row.clone());
+              } else if right_cnt.contains_key(&key) && !seen.contains(key.as_slice()) {
+                emit = true;
               }
             } else if self.all {
               if let Some(cnt) = right_cnt.get_mut(&key)
@@ -215,10 +236,31 @@ impl<B: KvClient> SetOpExec<B> {
                 *cnt -= 1;
                 continue;
               }
-              out.push(row.clone());
-            } else if !right_cnt.contains_key(&key) && seen.insert(key) {
-              out.push(row.clone());
+              emit = true;
+            } else if !right_cnt.contains_key(&key) && !seen.contains(key.as_slice()) {
+              emit = true;
             }
+            if !emit {
+              continue;
+            }
+            let next_seen = seen_byte.saturating_add(distinct_key);
+            let next_byte = total_input_byte
+              .saturating_add(next_seen)
+              .saturating_add(out_byte)
+              .saturating_add(row_byte);
+            if next_byte > budget
+              || mem_guard.grow(distinct_key).is_err()
+              || mem_guard.grow(row_byte).is_err()
+            {
+              spill_needed = true;
+              break;
+            }
+            if distinct_key != 0 {
+              seen_byte = next_seen;
+              seen.insert(key);
+            }
+            out_byte = out_byte.saturating_add(row_byte);
+            out.push(row.clone());
           }
         }
       }

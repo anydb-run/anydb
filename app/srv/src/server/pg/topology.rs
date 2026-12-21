@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use anydb::cluster::{EmbedClusterHook, PeerDbReq};
-use anydb_base::{EngineKind, LeaseOwnerId, NodeId};
+use anydb_base::{EngineKind, LeaseOwnerId};
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_CORE_CNT, Shutdown};
+use anydb_org::worker_node_id;
 use anydb_pg_server::CancelCfg;
 use anydb_plugin_spi::PluginSet;
 use hio::{
@@ -221,8 +222,7 @@ pub(crate) fn topology_until_with_plugin_set(
   node_lease_recv_tx
     .try_send(node_lease_rx)
     .map_err(|_| Error::Server(String::from("node lease receiver routing failed")))?;
-  let node_owner =
-    LeaseOwnerId::generate().map_err(|err| Error::Server(err.to_string()))?;
+  let node_owner = LeaseOwnerId::generate().map_err(|err| Error::Server(err.to_string()))?;
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
   let boot_li = anydb::run_topology_with_plugin_set_and_usage(
@@ -286,7 +286,9 @@ pub(crate) fn topology_until_with_plugin_set(
                     "node lease receiver was not routed to the first SQL worker",
                   ))
                 })?;
-                let node_id = NodeId::new(u64::from(engine.node_id_wire())).ok_or_else(|| {
+                // Quota slices are keyed by the packed worker id so the host
+                // node lease probe resolves the compute node correctly.
+                let node_id = worker_node_id(engine.node_id_wire(), 0).ok_or_else(|| {
                   Error::Server(String::from("invalid compute node id for lease hub"))
                 })?;
                 let store = engine

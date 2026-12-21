@@ -135,8 +135,6 @@ impl<B: KvClient> DeferredAutoId<B> {
 pub(crate) struct UniqueProbe {
   /// Index metadata.
   meta: anydb_catalog::IndexMeta,
-  /// Compiled partial predicate.
-  pred: Option<ExprPlan>,
   /// Prebuilt index specification shared by every conflict probe.
   spec: IndexSpec,
 }
@@ -220,13 +218,12 @@ pub(crate) fn compile_probe_li(
       meta.phys_table_id,
       meta.scope_id,
       index,
-      pred.clone(),
+      pred,
       expr,
     )?
     .with_handle_kind(store.handle_layout().handle_kind());
     out.push(UniqueProbe {
       meta: index.clone(),
-      pred,
       spec,
     });
   }
@@ -303,11 +300,7 @@ pub(crate) fn unique_probe_key_slot_li(
   }
   let mut out = Vec::with_capacity(probe_li.len());
   for probe in probe_li {
-    if let Some(pred) = &probe.pred
-      && !pred
-        .eval(&index_row)
-        .is_ok_and(|value| as_bool(&value).unwrap_or(false))
-    {
+    if !probe.spec.admits(&index_row)? {
       out.push(None);
       continue;
     }
@@ -380,11 +373,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       continue;
     }
     // A partial index only holds rows that satisfy its predicate.
-    if let Some(pred) = &probe.pred
-      && !pred
-        .eval(&index_row)
-        .is_ok_and(|value| as_bool(&value).unwrap_or(false))
-    {
+    if !probe.spec.admits(&index_row)? {
       continue;
     }
     let probe_handle = own_handle

@@ -4,7 +4,8 @@ use std::io;
 
 use anydb_base::{Error as BaseError, FlowError, TimeoutKind};
 use anydb_grpc::{GrpcError, GrpcStatus};
-use anydb_kv::KvError;
+use anydb_kv::{KvError, TiKvClient};
+use anydb_kv_proto::kvrpcpb::KeyError;
 use anydb_tuple::Error;
 use hio::IoError;
 
@@ -234,4 +235,17 @@ fn base_conversion_keeps_the_sqlstate_of_each_supported_class() {
     let sqlstate = kv.sqlstate();
     assert_eq!(BaseError::from(kv).sqlstate(), sqlstate);
   }
+}
+
+#[test]
+fn structured_txn_lock_not_found_wins_over_retryable_text() {
+  let error = KeyError {
+    retryable: "txn lock not found".to_owned(),
+    txn_lock_not_found: Some(Box::default()),
+    ..KeyError::default()
+  };
+  assert!(matches!(
+    TiKvClient::key_error(error),
+    KvError::TxnLockNotFound
+  ));
 }

@@ -1,5 +1,7 @@
 // Plan node lowering into physical operators.
 
+/// Default memory budget of one set operation.
+const SETOP_WORK_MEM: usize = 64 * 1024 * 1024;
 
 impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
 where
@@ -140,8 +142,7 @@ where
           let mut scalar_expr_li = Vec::new();
           for &expr in &corr_expr_li {
             let scalar_corr = expr_subquery_li(&plan_ref, expr).iter().any(|reference| {
-              reference.kind == SubqueryKind::Scalar
-                && plan_uses_outer(&plan_ref, reference.plan)
+              reference.kind == SubqueryKind::Scalar && plan_uses_outer(&plan_ref, reference.plan)
             });
             if scalar_corr {
               scalar_expr_li.push(expr);
@@ -431,9 +432,11 @@ where
         let left = Box::new(self.build(left)?);
         let right = Box::new(self.build(right)?);
         let out_ty = left.schema().to_vec();
-        Ok(PhysExec::<B>::SetOp(Box::new(SetOpExec::new(
-          left, right, op, all, out_ty,
-        ))))
+        Ok(PhysExec::<B>::SetOp(Box::new(
+          SetOpExec::new(left, right, op, all, out_ty)
+            .with_work_mem(self.spill_budget(SETOP_WORK_MEM))
+            .with_spill(self.spill_manager(SETOP_WORK_MEM)),
+        )))
       }
       PlanNode::Lateral { input, .. } => self.build(input),
       PlanNode::CteRef(inner) => {

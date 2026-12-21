@@ -46,7 +46,7 @@ impl<B: KvClient> Catalog<B> {
       && let Some(old_raw) = self.get_at(&key, start_ts, budget).await?
     {
       let old_meta = MetaObject::decode(&old_raw)?;
-      if !old_meta.name.eq_ignore_ascii_case(meta.name.as_str()) {
+      if old_meta.name != meta.name {
         old_name_to_delete = Some(meta_name_key(
           meta.org_id.get(),
           meta.db_id.get(),
@@ -103,7 +103,7 @@ impl<B: KvClient> Catalog<B> {
     )
   }
 
-  /// Loads one schema descriptor by case-folded name via O(1) point lookups.
+  /// Loads one schema descriptor by exact name via O(1) point lookups.
   pub async fn get_schema_by_name(
     &self,
     org_id: OrgId,

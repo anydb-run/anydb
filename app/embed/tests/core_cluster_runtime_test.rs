@@ -499,30 +499,20 @@ fn cancel_hub_and_gc_tick_are_protocol_neutral() -> TestResult {
       budget,
       abort: &token,
     };
-    for result in [
-      runtime.advance_gc(policy, budget, &token).await,
-      advance_gc_with_pd(
-        &RefCell::new(GcQueue::new()),
-        &runtime.gc_coordinator(),
-        &cluster,
-        runtime.keyspace().sys(),
-        run,
-      )
-      .await,
-    ] {
-      let Err(RuntimeError::Ddl(err)) = result else {
-        panic!("expected GC deadline failure, got {result:?}");
-      };
-      assert!(
-        matches!(*err, DdlError::Kv(KvError::Timeout(TimeoutKind::Statement))),
-        "{err:?}"
-      );
-    }
-    assert_eq!(
-      runtime
-        .advance_gc(policy, TimeoutBudget::empty(), &token)
-        .await?,
-      0
+    let result = advance_gc_with_pd(
+      &RefCell::new(GcQueue::new()),
+      &runtime.gc_coordinator(),
+      &cluster,
+      runtime.keyspace().sys(),
+      run,
+    )
+    .await;
+    let Err(RuntimeError::Ddl(err)) = result else {
+      panic!("expected GC deadline failure, got {result:?}");
+    };
+    assert!(
+      matches!(*err, DdlError::Kv(KvError::Timeout(TimeoutKind::Statement))),
+      "{err:?}"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

@@ -96,7 +96,7 @@ fn date_trunc_microsecond_is_identity_and_bound_param_unit_works() -> KvResult<(
 #[test]
 fn extract_minute_and_hour_ts_lower_to_decimal_cast() -> KvResult<()> {
   let hint_li = [ColumnHint::new(SqlType::Timestamp)];
-  for unit in ["minute", "minutes", "HOUR"] {
+  for unit in ["minute", "minutes", "HOUR", "HOURS"] {
     let node_li = [
       ExprNode::Text(unit),
       ExprNode::Column(0),
@@ -113,6 +113,30 @@ fn extract_minute_and_hour_ts_lower_to_decimal_cast() -> KvResult<()> {
     assert!(contains_sig(&expr, ScalarFuncSig::CaseWhenInt));
     assert!(contains_sig(&expr, ScalarFuncSig::PlusInt));
   }
+  Ok(())
+}
+
+#[test]
+fn nested_temporal_ts_functions_and_uppercase_plural_units_compile() -> KvResult<()> {
+  let hint_li = [ColumnHint::new(SqlType::Timestamp)];
+  let node_li = [
+    ExprNode::Text("DAYS"),
+    ExprNode::Column(0),
+    ExprNode::FuncCall {
+      id: FuncId::DateTruncTs,
+      arg_li: 0..2,
+    },
+    ExprNode::Text("hours"),
+    ExprNode::FuncCall {
+      id: FuncId::ExtractTs,
+      arg_li: 2..4,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1), ExprId(3), ExprId(2)];
+  let expr = compile(&node_li, &arg_li, ExprId(4), &hint_li, &[], &[])?;
+  assert_eq!(expr.sig, ScalarFuncSig::CastIntAsDecimal as i32);
+  assert!(contains_sig(&expr, ScalarFuncSig::ModInt));
+  assert!(contains_sig(&expr, ScalarFuncSig::CaseWhenInt));
   Ok(())
 }
 

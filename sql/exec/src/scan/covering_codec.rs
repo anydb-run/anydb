@@ -1,3 +1,4 @@
+use anydb_base::apply_numeric_scale;
 use anydb_tuple::{decode_bool_i64, decode_date_wire};
 
 /// Converts a decoded integer or null `ScalarValue` into a typed `OwnedDatum`.
@@ -36,7 +37,11 @@ fn scalar_int_to_datum(val: &ScalarValue, ty: SqlType) -> Result<OwnedDatum> {
 }
 
 /// Reconstructs one `INCLUDE` `ScalarValue` into its exact `OwnedDatum`.
-fn scalar_include_to_datum(val: &ScalarValue, ty: SqlType) -> Result<OwnedDatum> {
+fn scalar_include_to_datum(
+  val: &ScalarValue,
+  ty: SqlType,
+  numeric_scale: Option<u16>,
+) -> Result<OwnedDatum> {
   match val {
     ScalarValue::Null => Ok(OwnedDatum::Null),
     ScalarValue::Int(_) | ScalarValue::Uint(_) => scalar_int_to_datum(val, ty),
@@ -46,13 +51,17 @@ fn scalar_include_to_datum(val: &ScalarValue, ty: SqlType) -> Result<OwnedDatum>
       _ => Err(Error::Invalid("covering include float type mismatch")),
     },
     ScalarValue::Vector(vec) if ty == SqlType::Vector => Ok(OwnedDatum::Vector(vec.clone())),
-    ScalarValue::Raw(raw) => decode_include_raw(raw, ty),
+    ScalarValue::Raw(raw) => decode_include_raw(raw, ty, numeric_scale),
     _ => Err(Error::Invalid("covering include scalar type mismatch")),
   }
 }
 
 /// Decodes one lossless `INCLUDE` byte payload into `OwnedDatum`.
-fn decode_include_raw(raw: &[u8], ty: SqlType) -> Result<OwnedDatum> {
+fn decode_include_raw(
+  raw: &[u8],
+  ty: SqlType,
+  numeric_scale: Option<u16>,
+) -> Result<OwnedDatum> {
   match ty {
     SqlType::Int128 => {
       let arr: [u8; 16] = raw
@@ -69,12 +78,17 @@ fn decode_include_raw(raw: &[u8], ty: SqlType) -> Result<OwnedDatum> {
     SqlType::Text
     | SqlType::Varchar
     | SqlType::Char
-    | SqlType::Bpchar
     | SqlType::Name
     | SqlType::Clob
     | SqlType::Json => {
       let text = from_utf8(raw).map_err(|_| Error::Invalid("covering text is not valid UTF-8"))?;
       Ok(OwnedDatum::Text(LocalHipStr::from(text)))
+    }
+    SqlType::Bpchar => {
+      let text = from_utf8(raw).map_err(|_| Error::Invalid("covering text is not valid UTF-8"))?;
+      Ok(OwnedDatum::Text(LocalHipStr::from(
+        text.trim_end_matches(' '),
+      )))
     }
     SqlType::Bytea | SqlType::Raw | SqlType::Blob => {
       Ok(OwnedDatum::Bytea(LocalHipByt::from(raw)))
@@ -133,7 +147,7 @@ fn decode_include_raw(raw: &[u8], ty: SqlType) -> Result<OwnedDatum> {
             .map_err(|_| Error::Invalid("covering numeric payload is invalid"))?,
         ),
       };
-      Ok(OwnedDatum::Numeric(dec))
+      Ok(apply_numeric_scale(OwnedDatum::Numeric(dec), numeric_scale))
     }
     SqlType::Inet | SqlType::Cidr => {
       let text = from_utf8(raw).map_err(|_| Error::Invalid("covering inet is not UTF-8"))?;
@@ -177,7 +191,7 @@ fn materialize_covering_row(
         let scalar = include_buf
           .get(buf_pos)
           .ok_or(Error::Invalid("covering include buffer out of bounds"))?;
-        scalar_include_to_datum(scalar, col.sql_type)?
+        scalar_include_to_datum(scalar, col.sql_type, col.numeric_scale)?
       }
     };
     out_row.push(val);

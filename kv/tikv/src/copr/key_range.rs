@@ -4,6 +4,7 @@
 //! (`ref/competitor/tidb/pkg/store/copr/{key_ranges.go,coprocessor.go}`):
 //! each half-open range `[start, end)` treats an empty `end` as `+inf`.
 
+use anydb_base::{KeyBound, KeyRange as CoreKeyRange, next_key};
 use anydb_kv_proto::coprocessor::KeyRange;
 
 /// Ordered, non-empty list of half-open coprocessor key ranges `[start, end)`.
@@ -13,11 +14,32 @@ pub(crate) struct KeyRanges {
 }
 
 impl KeyRanges {
-  /// Builds a range list dropping any empty `[start, end)` interval.
+  /// Builds a sorted, merged range list dropping empty intervals.
   pub(crate) fn new(range_li: Vec<KeyRange>) -> Self {
-    let range_li = range_li
+    let core_li = range_li
       .into_iter()
-      .filter(|range| range.end.is_empty() || range.start < range.end)
+      .map(|range| {
+        let end = if range.end.is_empty() {
+          KeyBound::Unbounded
+        } else {
+          KeyBound::Excluded(range.end)
+        };
+        CoreKeyRange::with_bound(KeyBound::Included(range.start), end)
+      });
+    let range_li = CoreKeyRange::merge_li(core_li.collect())
+      .into_iter()
+      .map(|range| KeyRange {
+        start: match range.begin {
+          KeyBound::Unbounded => Vec::new(),
+          KeyBound::Included(key) => key,
+          KeyBound::Excluded(key) => next_key(&key),
+        },
+        end: match range.end {
+          KeyBound::Unbounded => Vec::new(),
+          KeyBound::Excluded(key) => key,
+          KeyBound::Included(key) => next_key(&key),
+        },
+      })
       .collect();
     Self { range_li }
   }

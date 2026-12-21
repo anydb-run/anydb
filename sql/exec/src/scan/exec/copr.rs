@@ -152,35 +152,6 @@ struct ColLaneSpec<'a> {
   bitmap: Option<&'a [u8]>,
 }
 
-/// Projects one contiguous `i64`-backed columnar slice directly into a chunk lane.
-///
-/// Checking the null bitmap before `convert` ensures garbage payload values
-/// stored behind `NULL` slots never trigger spurious range or domain errors.
-fn fill_i64_lane(
-  chunk: &mut DataChunk,
-  col: usize,
-  start: usize,
-  window: &[i64],
-  bitmap: Option<&[u8]>,
-  mut convert: impl FnMut(i64) -> Result<Datum<'static>>,
-) -> Result<()> {
-  if bitmap.is_none() {
-    for &v in window {
-      chunk.push_cell(col, convert(v)?)?;
-    }
-  } else {
-    for (offset, &v) in window.iter().enumerate() {
-      let datum = if col_bm_is_null(bitmap, start.saturating_add(offset)) {
-        Datum::Null
-      } else {
-        convert(v)?
-      };
-      chunk.push_cell(col, datum)?;
-    }
-  }
-  Ok(())
-}
-
 /// Fast column-major projection for wire types matching the target `SqlType`.
 fn fill_columnar_lane(
   chunk: &mut DataChunk,
@@ -197,114 +168,26 @@ fn fill_columnar_lane(
   } = spec;
   if let Some(slice) = batch.col_i64_slice(col)
     && let Some(window) = slice.get(start..end)
+    && chunk.push_i64_slice(col, window, start, bitmap)?
   {
-    match ty {
-      SqlType::Int8 => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| Ok(Datum::Int8(v)))?;
-        return Ok(true);
-      }
-      SqlType::Int4 => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| {
-          Ok(Datum::Int4(i32::try_from(v).map_err(|_| int_range_error())?))
-        })?;
-        return Ok(true);
-      }
-      SqlType::Int2 | SqlType::Year => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| {
-          Ok(Datum::Int2(i16::try_from(v).map_err(|_| int_range_error())?))
-        })?;
-        return Ok(true);
-      }
-      SqlType::Int1 => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| {
-          Ok(Datum::Int1(i8::try_from(v).map_err(|_| int_range_error())?))
-        })?;
-        return Ok(true);
-      }
-      SqlType::Bool => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| {
-          Ok(Datum::Bool(
-            decode_bool_i64(v).ok_or(Error::Invalid("coprocessor boolean is out of range"))?,
-          ))
-        })?;
-        return Ok(true);
-      }
-      SqlType::Date => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| {
-          Ok(Datum::Date(
-            decode_date_wire(v).ok_or(Error::Invalid("coprocessor date is out of range"))?,
-          ))
-        })?;
-        return Ok(true);
-      }
-      SqlType::Time => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| Ok(Datum::Time(v)))?;
-        return Ok(true);
-      }
-      SqlType::Timestamp | SqlType::TimestampTz => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| {
-          Ok(Datum::Timestamp(
-            Timestamp::from_microsecond(v)
-              .map_err(|_| Error::Invalid("coprocessor timestamp is out of range"))?,
-          ))
-        })?;
-        return Ok(true);
-      }
-      SqlType::Interval => {
-        fill_i64_lane(chunk, col, start, window, bitmap, |v| {
-          Ok(Datum::Interval(anydb_base::SqlInterval {
-            month: 0,
-            day: 0,
-            micro: v,
-          }))
-        })?;
-        return Ok(true);
-      }
-      _ => {}
-    }
-  }
-  if ty == SqlType::Float8
-    && let Some(slice) = batch.col_f64_slice(col)
-  {
-    let Some(window) = slice.get(start..end) else {
-      return Ok(false);
-    };
-    if bitmap.is_none() {
-      for &v in window {
-        chunk.push_cell(col, Datum::Float8(v))?;
-      }
-    } else {
-      for (offset, &v) in window.iter().enumerate() {
-        let datum = if col_bm_is_null(bitmap, start.saturating_add(offset)) {
-          Datum::Null
-        } else {
-          Datum::Float8(v)
-        };
-        chunk.push_cell(col, datum)?;
-      }
-    }
     return Ok(true);
   }
-  if ty == SqlType::Float4
-    && let Some(slice) = batch.col_f32_slice(col)
+  if let Some(slice) = batch.col_u64_slice(col)
+    && let Some(window) = slice.get(start..end)
+    && chunk.push_u64_slice(col, window, start, bitmap)?
   {
-    let Some(window) = slice.get(start..end) else {
-      return Ok(false);
-    };
-    if bitmap.is_none() {
-      for &v in window {
-        chunk.push_cell(col, Datum::Float4(v))?;
-      }
-    } else {
-      for (offset, &v) in window.iter().enumerate() {
-        let datum = if col_bm_is_null(bitmap, start.saturating_add(offset)) {
-          Datum::Null
-        } else {
-          Datum::Float4(v)
-        };
-        chunk.push_cell(col, datum)?;
-      }
-    }
+    return Ok(true);
+  }
+  if let Some(slice) = batch.col_f64_slice(col)
+    && let Some(window) = slice.get(start..end)
+    && chunk.push_f64_slice(col, window, start, bitmap)
+  {
+    return Ok(true);
+  }
+  if let Some(slice) = batch.col_f32_slice(col)
+    && let Some(window) = slice.get(start..end)
+    && chunk.push_f32_slice(col, window, start, bitmap)
+  {
     return Ok(true);
   }
   if is_text_ty(ty)

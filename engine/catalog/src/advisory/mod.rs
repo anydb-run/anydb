@@ -23,6 +23,9 @@ use anydb_kv::{KvClient, KvError};
 use hio::{sync::Notify, time::timeout};
 use ihash::{HashMap, HashMapExt};
 use state::{ClearClass, HeldKey, HeldLock};
+
+/// One synchronously queued durable release: owner and shared flag mask.
+type PendingRelease = (LeaseOwnerId, u8);
 pub use state::{LockMode, LockReq, LockWake, MeshLockWake};
 
 use crate::{
@@ -44,20 +47,10 @@ fn advisory_owner_normalize(node_id: Option<NodeId>, owner_id: LeaseOwnerId) -> 
   LeaseOwnerId::new(raw)
 }
 
-/// Action derived under `KeyGuard` to complete an unlock against the durable store.
-enum ReleaseAction {
-  /// The last local holder left; delete the durable lease if recorded.
-  Delete(Option<LeaseOwnerId>),
-  /// Other local holders remain; renew the lease without removing the entry.
-  Renew(LeaseOwnerId),
-}
-
 /// Exclusive in-flight slot of one [`HeldKey`].
 ///
-/// The manager is single-core but not single-task: `release` or `flush_pending`
-/// suspends inside its durable CAS while another task may inspect `held`. Every
-/// async operation on one key owns this guard across all its awaits, so a peer
-/// never observes or mutates a half-updated entry of the same key.
+/// One async operation owns this guard across all its awaits, so a peer never
+/// observes or mutates a half-updated entry of the same key.
 struct KeyGuard<'a, B: KvClient> {
   mgr: &'a AdvisoryLockManager<B>,
   key: HeldKey,
@@ -82,7 +75,7 @@ pub struct AdvisoryLockManager<B: KvClient> {
   in_flight: RefCell<HashMap<HeldKey, Rc<Notify>>>,
   /// Leases a disconnected session released synchronously, keyed so repeated
   /// disconnects or a same-core re-acquire never race a queued release.
-  pending: RefCell<HashMap<HeldKey, LeaseOwnerId>>,
+  pending: RefCell<HashMap<HeldKey, PendingRelease>>,
 }
 
 impl<B: KvClient> AdvisoryLockManager<B> {
@@ -172,11 +165,19 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       if key.0 != org_id || key.1 != db_id || !entry.holds(session) {
         continue;
       }
+      let owner = entry.owner_id;
+      let before = (entry.has_shared(), entry.has_exclusive());
+      let after = entry.clear_modes(session, false, true);
       entry.clear(session, false, true);
-      if entry.is_empty() {
-        if let Some(owner) = entry.owner_id {
-          pending.insert(*key, owner);
+      if let Some(owner) = owner {
+        let mask = (u8::from(before.0 && !after.0)) | (u8::from(before.1 && !after.1) << 1);
+        if mask != 0 {
+          let slot = pending.entry(*key).or_insert((owner, 0));
+          slot.0 = owner;
+          slot.1 |= mask;
         }
+      }
+      if entry.is_empty() {
         remove_li.push(*key);
       }
     }
@@ -191,19 +192,33 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   /// `stage_release_all` and `lock_key(key)`: in that case `self.held` already
   /// owns the durable lease again and this method must not delete it.
   async fn flush_key_locked(&self, key: HeldKey, budget: TimeoutBudget) -> Result<()> {
-    let Some(owner) = self.pending.borrow_mut().remove(&key) else {
+    let Some((owner, mask)) = self.pending.borrow_mut().remove(&key) else {
       return Ok(());
     };
     if self.held.borrow().contains_key(&key) {
       return Ok(());
     }
-    if let Err(err) = self
-      .catalog
-      .release_advisory_lock(key.0, key.1, key.2, owner, budget)
-      .await
-    {
+    let mut result = Ok(());
+    if mask & 1 != 0 {
+      result = self
+        .catalog
+        .release_advisory_holder(key, owner, true, budget)
+        .await
+        .map(|_| ());
+    }
+    if result.is_ok() && mask & 2 != 0 {
+      result = self
+        .catalog
+        .release_advisory_holder(key, owner, false, budget)
+        .await
+        .map(|_| ());
+    }
+    if let Err(err) = result {
       if !self.held.borrow().contains_key(&key) {
-        self.pending.borrow_mut().entry(key).or_insert(owner);
+        let mut pending = self.pending.borrow_mut();
+        let slot = pending.entry(key).or_insert((owner, 0));
+        slot.0 = owner;
+        slot.1 |= mask;
       }
       return Err(err);
     }
@@ -221,10 +236,6 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   }
 
   /// Waits until no other operation owns `key`, then reserves its slot.
-  ///
-  /// The map probe yields the exact notifier the current owner broadcasts on. A
-  /// single-core executor has no suspension point between the probe and the
-  /// first poll of `notified`, so a completion cannot slip into that window.
   async fn lock_key(&self, key: HeldKey) -> KeyGuard<'_, B> {
     loop {
       let wait = self.in_flight.borrow().get(&key).map(Rc::clone);
@@ -251,40 +262,24 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     let key = req.held_key();
     let _guard = self.lock_key(key).await;
     self.flush_key_locked(key, budget).await?;
-    let (local_ok, need_lease) = {
+    let local_ok = {
       let held = self.held.borrow();
-      match held.get(&key) {
-        None => (true, true),
-        Some(entry) => (
-          entry.compatible(req.session, req.shared),
-          entry.owner_id.is_none(),
-        ),
-      }
+      held
+        .get(&key)
+        .is_none_or(|entry| entry.compatible(req.session, req.shared))
     };
     if !local_ok {
       return Ok(false);
     }
-    let acquired = if need_lease {
-      self.acquire_durable(req, budget).await?
-    } else {
-      None
-    };
-    if need_lease && acquired.is_none() {
+    let Some(owner) = self.acquire_durable(req, budget).await? else {
       return Ok(false);
-    }
-    // A concurrent task on this core may have recorded a conflicting holder
-    // while this one was suspended, so re-check before committing the count.
+    };
     let mut held = self.held.borrow_mut();
     let entry = held.entry(key).or_default();
     if !entry.compatible(req.session, req.shared) {
       return Ok(false);
     }
-    if let Some(owner) = acquired {
-      entry.owner_id = Some(owner);
-    }
-    if entry.owner_id.is_none() {
-      return Ok(false);
-    }
+    entry.owner_id = Some(owner);
     entry.record(req.session, req.shared, req.mode.is_transaction());
     Ok(true)
   }
@@ -312,42 +307,52 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       kind: req.id.kind,
       lock_id: req.id.value,
     };
-    if let Some(lock) = self
-      .catalog
-      .acquire_advisory_lock(req.org_id, req.db_id, template, self.ttl_ms, budget)
-      .await?
-    {
-      return Ok(Some(lock.owner_id));
-    }
-    let Some(current) = self
-      .catalog
-      .get_advisory_lock(req.org_id, req.db_id, req.id, budget)
-      .await?
-    else {
-      return Ok(None);
-    };
-    let now_ms = self.now_ms().await?;
-    // A live TTL is not enough: reclaim lazily when the recorded owner's node
-    // heartbeat is already gone instead of waiting for the lock TTL.
-    if current.is_live(now_ms) && self.owner_live(&current, now_ms, budget, true).await? {
-      return Ok(None);
-    }
-    // Reclaim with a compare-and-delete on the recorded owner, so a peer that
-    // took it over concurrently is never erased.
-    if !self
-      .catalog
-      .delete_advisory_lock_if_owner(req.org_id, req.db_id, req.id, current.owner_id, budget)
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(
-      self
+    for _ in 0..2 {
+      if let Some(lock) = self
         .catalog
-        .acquire_advisory_lock(req.org_id, req.db_id, template, self.ttl_ms, budget)
+        .acquire_advisory_holder(
+          (req.org_id, req.db_id),
+          template,
+          req.shared,
+          self.ttl_ms,
+          budget,
+        )
         .await?
-        .map(|lock| lock.owner_id),
-    )
+      {
+        return Ok(Some(lock.owner_id));
+      }
+      let row_li = self
+        .catalog
+        .list_advisory_holder_li(req.org_id, req.db_id, req.id, budget)
+        .await?;
+      if row_li.is_empty() {
+        return Ok(None);
+      }
+      let now_ms = self.now_ms().await?;
+      let mut reclaimed = false;
+      for (owner, row_shared, lock) in row_li {
+        if owner == template.owner_id {
+          continue;
+        }
+        if req.shared && row_shared {
+          continue;
+        }
+        if lock.is_live(now_ms) && self.owner_live(&lock, now_ms, budget, true).await? {
+          return Ok(None);
+        }
+        if self
+          .catalog
+          .delete_advisory_lock_if_owner(req.org_id, req.db_id, req.id, owner, budget)
+          .await?
+        {
+          reclaimed = true;
+        }
+      }
+      if !reclaimed {
+        return Ok(None);
+      }
+    }
+    Ok(None)
   }
 
   /// Acquires one lock, waiting for a change notification while it is held.
@@ -390,82 +395,56 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     }
   }
 
-  /// Completes the durable release or renewal of one planned action.
-  ///
-  /// Returns whether the durable lease still exists. The caller removes the
-  /// local slot only after this completes, so a failed or cancelled remote call
-  /// leaves the renewal handle in place and the release can be retried.
-  async fn apply_release_action(
+  /// Reconciles one owner's durable mode rows with the projected local modes.
+  async fn reconcile_modes(
     &self,
     key: HeldKey,
-    action: ReleaseAction,
+    owner: Option<LeaseOwnerId>,
+    before: (bool, bool),
+    after: (bool, bool),
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    match action {
-      ReleaseAction::Delete(Some(owner)) => {
-        self
-          .catalog
-          .release_advisory_lock(key.0, key.1, key.2, owner, budget)
-          .await?;
-        Ok(true)
-      }
-      ReleaseAction::Delete(None) => Ok(true),
-      ReleaseAction::Renew(owner) => {
-        let template = AdvisoryLock {
-          owner_id: owner,
-          owner_kind: self.owner_kind(),
-          expire_ts_ms: 0,
-          kind: key.2.kind,
-          lock_id: key.2.value,
-        };
-        Ok(
-          self
-            .catalog
-            .renew_advisory_lock(key.0, key.1, template, self.ttl_ms, budget)
-            .await?
-            .is_some(),
-        )
-      }
+    let Some(owner) = owner else {
+      return Ok(true);
+    };
+    if before.0 && !after.0 {
+      self
+        .catalog
+        .release_advisory_holder(key, owner, true, budget)
+        .await?;
     }
-  }
-
-  /// Plans the durable action of taking one acquisition without mutating state.
-  fn take_action(&self, key: HeldKey, req: LockReq) -> Option<ReleaseAction> {
-    let xact = req.mode.is_transaction();
-    let held = self.held.borrow();
-    let entry = held.get(&key)?;
-    if !entry.has_one(req.session, req.shared, xact) {
-      return None;
+    if before.1 && !after.1 {
+      self
+        .catalog
+        .release_advisory_holder(key, owner, false, budget)
+        .await?;
     }
-    match entry.owner_id {
-      Some(owner) if !entry.take_one_leaves_empty(req.session, req.shared, xact) => {
-        Some(ReleaseAction::Renew(owner))
-      }
-      Some(owner) => Some(ReleaseAction::Delete(Some(owner))),
-      None => Some(ReleaseAction::Delete(None)),
+    let template = AdvisoryLock {
+      owner_id: owner,
+      owner_kind: self.owner_kind(),
+      expire_ts_ms: 0,
+      kind: key.2.kind,
+      lock_id: key.2.value,
+    };
+    if after.0
+      && self
+        .catalog
+        .renew_advisory_holder((key.0, key.1), template, true, self.ttl_ms, budget)
+        .await?
+        .is_none()
+    {
+      return Ok(false);
     }
-  }
-
-  /// Plans the durable action of clearing one session class without mutation.
-  fn clear_action(
-    &self,
-    key: HeldKey,
-    session: u64,
-    xact: bool,
-    both: bool,
-  ) -> Option<ReleaseAction> {
-    let held = self.held.borrow();
-    let entry = held.get(&key)?;
-    if !entry.holds_class(session, xact, both) {
-      return None;
+    if after.1
+      && self
+        .catalog
+        .renew_advisory_holder((key.0, key.1), template, false, self.ttl_ms, budget)
+        .await?
+        .is_none()
+    {
+      return Ok(false);
     }
-    match entry.owner_id {
-      Some(owner) if !entry.clear_leaves_empty(session, xact, both) => {
-        Some(ReleaseAction::Renew(owner))
-      }
-      Some(owner) => Some(ReleaseAction::Delete(Some(owner))),
-      None => Some(ReleaseAction::Delete(None)),
-    }
+    Ok(true)
   }
 
   /// Applies one released acquisition to the local slot after its remote call
@@ -513,10 +492,23 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     let key = req.held_key();
     let _guard = self.lock_key(key).await;
     self.flush_key_locked(key, budget).await?;
-    let Some(action) = self.take_action(key, req) else {
-      return Ok(false);
+    let plan = {
+      let held = self.held.borrow();
+      let Some(entry) = held.get(&key) else {
+        return Ok(false);
+      };
+      let xact = req.mode.is_transaction();
+      if !entry.has_one(req.session, req.shared, xact) {
+        return Ok(false);
+      }
+      let before = (entry.has_shared(), entry.has_exclusive());
+      let after = entry.take_modes(req.session, req.shared, xact);
+      (entry.owner_id, before, after)
     };
-    let alive = self.apply_release_action(key, action, budget).await?;
+    let (owner, before, after) = plan;
+    let alive = self
+      .reconcile_modes(key, owner, before, after, budget)
+      .await?;
     self.commit_release(key, req, alive);
     if !alive {
       return Err(Error::CorruptValue);
@@ -595,10 +587,26 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       if let Err(err) = self.flush_key_locked(key, budget).await {
         first_err.get_or_insert(err);
       }
-      let Some(action) = self.clear_action(key, session, xact, both) else {
+      let plan = {
+        let held = self.held.borrow();
+        let Some(entry) = held.get(&key) else {
+          continue;
+        };
+        if !entry.holds_class(session, xact, both) {
+          None
+        } else {
+          let before = (entry.has_shared(), entry.has_exclusive());
+          let after = entry.clear_modes(session, xact, both);
+          Some((entry.owner_id, before, after))
+        }
+      };
+      let Some((owner, before, after)) = plan else {
         continue;
       };
-      match self.apply_release_action(key, action, budget).await {
+      match self
+        .reconcile_modes(key, owner, before, after, budget)
+        .await
+      {
         Ok(alive) => {
           self.commit_clear(key, session, xact, both, alive);
           if !alive {
@@ -628,21 +636,20 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   /// Extends every live lease owned by this core.
   pub async fn renew_all(&self, budget: TimeoutBudget) -> Result<()> {
     self.flush_pending(budget).await?;
-    let scope_li: Vec<(HeldKey, LeaseOwnerId)> = {
+    let scope_li: Vec<(HeldKey, LeaseOwnerId, bool, bool)> = {
       let held = self.held.borrow();
       held
         .iter()
         .filter_map(|(key, entry)| {
           let owner = entry.owner_id?;
-          (!entry.is_empty()).then_some((*key, owner))
+          let modes = (entry.has_shared(), entry.has_exclusive());
+          (modes.0 || modes.1).then_some((*key, owner, modes.0, modes.1))
         })
         .collect()
     };
-    for ((org_id, db_id, id), owner) in scope_li {
+    for ((org_id, db_id, id), owner, has_shared, has_exclusive) in scope_li {
       let key = (org_id, db_id, id);
       let _guard = self.lock_key(key).await;
-      // A concurrent release may have dropped this entry before the guard was
-      // granted, so the snapshot is only a candidate list.
       if !self.held.borrow().contains_key(&key) {
         continue;
       }
@@ -653,12 +660,22 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         kind: id.kind,
         lock_id: id.value,
       };
-      if self
-        .catalog
-        .renew_advisory_lock(org_id, db_id, template, self.ttl_ms, budget)
-        .await?
-        .is_none()
-      {
+      let mut alive = true;
+      if has_shared {
+        alive = self
+          .catalog
+          .renew_advisory_holder((org_id, db_id), template, true, self.ttl_ms, budget)
+          .await?
+          .is_some();
+      }
+      if alive && has_exclusive {
+        alive = self
+          .catalog
+          .renew_advisory_holder((org_id, db_id), template, false, self.ttl_ms, budget)
+          .await?
+          .is_some();
+      }
+      if !alive {
         self.held.borrow_mut().remove(&key);
       }
     }
@@ -698,9 +715,6 @@ impl<B: KvClient> AdvisoryLockManager<B> {
 
   /// Reclaims at most `page_limit` leases starting after `cursor` whose
   /// recorded holder node is no longer live.
-  ///
-  /// Returns `(reclaimed, next_cursor)`. `next_cursor` is `None` once the scan
-  /// reaches the end of `SYS_ADVISORY_LOCK`.
   pub async fn sweep_expired_holder_page(
     &self,
     cursor: Option<&[u8]>,

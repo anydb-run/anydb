@@ -251,9 +251,10 @@ fn decode_decimal_col(
       }
     }
     Some(bitmap) => {
+      let zero = SqlDecimal::from(0_i128);
       for (row, cell) in cell_li.iter().enumerate() {
         if bitmap_is_null(Some(bitmap), row) {
-          value_li.push(SqlDecimal::from(0_i128));
+          value_li.push(zero.clone());
         } else {
           let dec = decode_chunk_decimal(cell)
             .map_err(|_| KvError::Coprocessor("invalid decimal chunk cell"))?;

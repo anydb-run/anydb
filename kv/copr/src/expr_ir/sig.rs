@@ -315,46 +315,6 @@ pub(super) fn cast_sig(from: Kind, to: Kind) -> KvResult<ScalarFuncSig> {
   })
 }
 
-/// Returns the fixed microsecond width for a supported `date_trunc` unit.
-///
-/// Only fixed-width clock units match TiKV integer arithmetic over plain
-/// microsecond `timestamp` storage; calendar units (`week`, `month`, `year`,
-/// etc.) stay local.
-pub(super) fn date_trunc_unit_micro(unit: &str) -> Option<i64> {
-  let singular = unit.strip_suffix('s').unwrap_or(unit);
-  if singular.eq_ignore_ascii_case("microsecond") {
-    Some(1)
-  } else if singular.eq_ignore_ascii_case("millisecond") {
-    Some(1_000)
-  } else if singular.eq_ignore_ascii_case("second") {
-    Some(1_000_000)
-  } else if singular.eq_ignore_ascii_case("minute") {
-    Some(60_000_000)
-  } else if singular.eq_ignore_ascii_case("hour") {
-    Some(3_600_000_000)
-  } else if singular.eq_ignore_ascii_case("day") {
-    Some(86_400_000_000)
-  } else {
-    None
-  }
-}
-
-/// Returns `(unit_micro, modulo)` for a supported integer-valued `extract` unit.
-///
-/// Only `minute` (`0..=59`) and `hour` (`0..=23`) produce exact integers for
-/// plain microsecond `timestamp` storage; `second` carries fractional
-/// microseconds in PostgreSQL, and calendar units stay local.
-pub(super) fn extract_unit_spec(unit: &str) -> Option<(i64, i64)> {
-  let singular = unit.strip_suffix('s').unwrap_or(unit);
-  if singular.eq_ignore_ascii_case("minute") {
-    Some((60_000_000, 60))
-  } else if singular.eq_ignore_ascii_case("hour") {
-    Some((3_600_000_000, 24))
-  } else {
-    None
-  }
-}
-
 /// Compiles `date_trunc(unit, ts)` over plain microsecond `timestamp` storage.
 ///
 /// Uses Euclidean floor truncation: `(t - (t % U)) - (if t % U < 0 { U } else { 0 })`.
@@ -482,10 +442,6 @@ pub(crate) fn func_expr(
     )),
     // `bit_length` counts raw bytes, matching the local UTF-8 byte semantics.
     FuncId::BitLength => Ok(scalar(ScalarFuncSig::BitLength, SqlType::Int4, arg_expr_li)),
-    // The byte-wise variants map ASCII only, matching PostgreSQL's C
-    // collation; locale-aware case folding stays local.
-    FuncId::Lower => Ok(scalar(ScalarFuncSig::Lower, SqlType::Text, arg_expr_li)),
-    FuncId::Upper => Ok(scalar(ScalarFuncSig::Upper, SqlType::Text, arg_expr_li)),
     // TiKV removes trailing ASCII spaces and propagates NULL, matching the
     // single-argument PostgreSQL `rtrim` under the C collation.
     FuncId::Rtrim => Ok(scalar(ScalarFuncSig::Rtrim, SqlType::Text, arg_expr_li)),

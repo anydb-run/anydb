@@ -335,7 +335,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     ) {
       boxed_fut(|| {
         with_budget(
-          backend.pessimistic_rollback(RollbackReq {
+          backend.pessimistic_rollback_physical(RollbackReq {
             key_li: vec![lock.key.clone()],
             start_ts: lock.lock_ts,
             for_update_ts: lock.for_update_ts,

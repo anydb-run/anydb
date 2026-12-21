@@ -8,6 +8,21 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// crash never leaves a half-linked level and a large graph is never loaded
   /// into memory at once.
   pub async fn flush_delta(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
+    let mut attempt = 0_u32;
+    loop {
+      match self.flush_delta_once(limit, budget).await {
+        Ok(processed) => return Ok(processed),
+        Err(err) if is_conflict(&err) && attempt + 1 < WRITE_RETRY_MAX => {
+          wait_retry(attempt, budget).await?;
+          attempt = attempt.saturating_add(1);
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }
+
+  /// Runs one merge attempt that re-reads the whole batch after a conflict.
+  async fn flush_delta_once(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
     let start_ts = self.backend.tso().await?;
     // A merge must observe the snapshot exactly, so it bypasses the warm
     // read-through caches instead of clearing them for every unrelated node.
@@ -202,6 +217,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       Some(entry) => Some(entry),
       None => self.entry_fallback(config, &pending_set, ctx).await?,
     };
+    let graph_changed = !overlay.is_empty() || !cleanup_li.is_empty();
     let next_state = HnswState {
       entry: next_entry.map(|(entry, _)| entry),
       top_level: next_entry.map_or(0, |(_, top)| top),
@@ -212,6 +228,9 @@ impl<B: KvClient> KvHnswIndex<B> {
       } else {
         state.delete_epoch.max(ctx.ts)
       },
+      graph_epoch: state
+        .graph_epoch
+        .saturating_add(u64::from(graph_changed)),
     };
     // Only a real state change needs the state row, so two merges over
     // disjoint nodes do not serialize on an unchanged CAS key.
@@ -228,6 +247,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       .map(|mutation| mutation.key.clone())
       .ok_or(Error::InvalidSpec("merge batch has no mutation"))?;
     self.commit_at(mutation_li, &primary, ctx).await?;
+    self.epoch.set(next_state.graph_epoch);
 
     // Only the rows this merge rewrote are stale; every unrelated warm entry
     // stays cached for the next search.

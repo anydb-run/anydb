@@ -100,6 +100,19 @@ fn array_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 /// Depth guard of a recursive CTE.
 const RECURSIVE_MAX_DEPTH: u32 = 1_000;
 
+/// Charges one lateral output row against the shared effective budget.
+fn push_lateral_row(
+  output_li: &mut Vec<DataRow>,
+  used_byte: &mut usize,
+  row: DataRow,
+  budget: usize,
+) -> Result<()> {
+  *used_byte = used_byte.saturating_add(row_work_mem_byte(&row));
+  ensure_work_mem(*used_byte, budget)?;
+  output_li.push(row);
+  Ok(())
+}
+
 /// Restores the enclosing row stack even if a rebuilt right side fails.
 struct OuterScopeGuard {
   cell: OuterRowCell,
@@ -135,6 +148,7 @@ pub struct LateralJoinExec<B: KvClient = TiKvClient> {
   outer: OuterRowCell,
   kind: JoinKind,
   right_width: usize,
+  work_mem: usize,
   output_li: Vec<DataRow>,
   cursor: usize,
   /// Partially consumed left batch, kept across pulls.
@@ -167,12 +181,19 @@ impl<B: KvClient> LateralJoinExec<B> {
       outer,
       kind,
       right_width,
+      work_mem: usize::MAX,
       output_li: Vec::new(),
       cursor: 0,
       left_chunk: None,
       left_row: 0,
       left_done: false,
     }
+  }
+
+  /// Replaces the memory budget of the lateral output buffer.
+  pub const fn with_work_mem(mut self, work_mem: usize) -> Self {
+    self.work_mem = work_mem;
+    self
   }
 
   /// Restarts both inputs and clears the materialized join output.
@@ -208,12 +229,20 @@ impl<B: KvClient> LateralJoinExec<B> {
     stack.extend(parent_stack.iter().cloned());
     *self.outer.borrow_mut() = stack;
     self.right.reset()?;
-    // The right side is bounded by `work_mem`: a nested pipeline larger than
-    // the budget reports `WorkMemExceeded` instead of growing without bound.
-    let right_li = collect_work_mem_async(&mut self.right, ctx, ctx.work_mem).await?;
+    let budget = effective_work_mem(self.work_mem, ctx);
+    // The right side and the combined output share one effective budget: a
+    // nested pipeline larger than the budget reports `WorkMemExceeded` instead
+    // of growing without bound.
+    let right_li = collect_work_mem_async(&mut self.right, ctx, budget).await?;
+    let mut right_remaining = right_li.iter().fold(0usize, |used, row| {
+      used.saturating_add(row_work_mem_byte(row))
+    });
+    let mut out_byte = 0usize;
     let mut found = false;
     for (index, right_row) in right_li.into_iter().enumerate() {
       ctx.tick(index)?;
+      let right_byte = row_work_mem_byte(&right_row);
+      right_remaining = right_remaining.saturating_sub(right_byte);
       let mut combined = left_row.clone();
       combined.extend(right_row);
       let keep = match &self.on {
@@ -230,15 +259,25 @@ impl<B: KvClient> LateralJoinExec<B> {
       ) {
         break;
       }
+      let combined_byte = row_work_mem_byte(&combined);
+      let next_byte = right_remaining
+        .saturating_add(out_byte)
+        .saturating_add(combined_byte);
+      ensure_work_mem(next_byte, budget)?;
+      out_byte = out_byte.saturating_add(combined_byte);
       self.output_li.push(combined);
     }
     match self.kind {
-      JoinKind::Semi if found => self.output_li.push(left_row),
-      JoinKind::Anti | JoinKind::AntiNullAware if !found => self.output_li.push(left_row),
+      JoinKind::Semi if found => {
+        push_lateral_row(&mut self.output_li, &mut out_byte, left_row, budget)?;
+      }
+      JoinKind::Anti | JoinKind::AntiNullAware if !found => {
+        push_lateral_row(&mut self.output_li, &mut out_byte, left_row, budget)?;
+      }
       JoinKind::Left if !found => {
         let mut row = left_row;
         row.extend(repeat_n(OwnedDatum::Null, self.right_width));
-        self.output_li.push(row);
+        push_lateral_row(&mut self.output_li, &mut out_byte, row, budget)?;
       }
       _ => {}
     }

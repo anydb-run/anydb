@@ -7,10 +7,7 @@
 use anydb_base::LeaseOwnerId;
 
 use super::*;
-use crate::{
-  TableLockHolderId, TableLockScope,
-  lease::{AdvisoryKind, AdvisoryLockId},
-};
+use crate::{TableLockHolderId, TableLockScope, lease::AdvisoryLockId};
 
 /// Key of one cluster-wide compute node lease.
 pub fn node_lease_key(node_id: u64) -> Vec<u8> {
@@ -57,19 +54,6 @@ pub fn advisory_lock_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
 /// Prefix covering every advisory lock in the cluster.
 pub fn advisory_lock_table_prefix() -> Vec<u8> {
   table_prefix(SYS_ADVISORY_LOCK)
-}
-
-/// Parses one advisory lock key into `(org, database, identity)`.
-pub fn parse_advisory_lock_key(key: &[u8]) -> Option<(u64, u64, AdvisoryLockId)> {
-  let raw = strip_table_prefix(key, SYS_ADVISORY_LOCK)?;
-  if raw.len() != ID_LEN * 3 + 1 {
-    return None;
-  }
-  let org_id = read_u64(raw.get(..8)?)?;
-  let db_id = read_u64(raw.get(8..16)?)?;
-  let kind = AdvisoryKind::from_repr(*raw.get(16)?)?;
-  let value = read_u64(raw.get(17..25)?)?;
-  Some((org_id, db_id, AdvisoryLockId::new(kind, value)))
 }
 
 /// Key of one inbound replication subscription lease.

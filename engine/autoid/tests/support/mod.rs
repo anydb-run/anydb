@@ -101,7 +101,7 @@ impl AutoIdStore for MemAutoIdStore {
     type_max: i64,
     budget: TimeoutBudget,
   ) -> AutoResult<i64> {
-    self.rebase(key, next_val.max(0), type_max, budget).await
+    self.rebase(key, next_val, type_max, budget).await
   }
 
   async fn reset(
@@ -114,9 +114,8 @@ impl AutoIdStore for MemAutoIdStore {
     if next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
-    let next = next_val.max(0);
-    self.state.borrow_mut().water.insert(key, next);
-    Ok(next)
+    self.state.borrow_mut().water.insert(key, next_val);
+    Ok(next_val)
   }
 
   async fn remove(&self, key: AutoIdKey, _budget: TimeoutBudget) -> AutoResult<()> {

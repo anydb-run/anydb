@@ -42,6 +42,65 @@ fn partial_seq_index(id: u64) -> IndexMeta {
   index
 }
 
+/// A compiled partial unique index over `name` guarded by `seq / 0 > 0`.
+fn partial_div_zero_index(id: u64) -> IndexMeta {
+  let raw = encode_expr(
+    &[
+      ExprNode::Column(3),
+      ExprNode::Int8(0),
+      ExprNode::Binary {
+        op: BinaryOp::Div,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+      ExprNode::Int8(0),
+      ExprNode::Binary {
+        op: BinaryOp::Gt,
+        left: ExprId(2),
+        right: ExprId(3),
+      },
+    ],
+    &[],
+    ExprId(4),
+  )
+  .expect("predicate bytes");
+  let mut index = unique_index(id, vec![ColId::new(2)]);
+  index.pred_raw = Some(raw);
+  index
+}
+
+#[test]
+fn partial_unique_predicate_error_propagates_during_probe() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let mut meta = table_meta();
+    meta.index_li = vec![partial_div_zero_index(1)];
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
+      vec![vec![int(1), text("a"), int(0)]],
+    )));
+    let mut cfg = insert_cfg(Vec::new());
+    cfg.col_li = vec![ColId::new(1), ColId::new(2), ColId::new(3)];
+    let mut exec = PhysExec::Insert(Box::new(InsertExec::new(
+      TableStore::new(meta, ColId::new(1))?,
+      txn,
+      input,
+      cfg,
+    )?));
+    let err = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("a failing partial predicate must propagate its evaluation error");
+    assert_eq!(err.sqlstate(), "22012");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
 #[test]
 fn nulls_distinct_rows_never_conflict_or_use_handle_zero() -> TestResult {
   let rt = MockRuntime::new()?;

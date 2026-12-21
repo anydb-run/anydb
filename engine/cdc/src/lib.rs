@@ -32,17 +32,12 @@
 
 mod error;
 mod heap;
-mod inbound;
 mod pipeline;
 mod safepoint;
 mod watch;
 
 pub use error::{Error, Result};
 pub use heap::{HeapEntry, ResolvedHeap};
-pub use inbound::{
-  CdcMutation, InboundChange, InboundGroup, to_kv_mutation_li, validate_inbound_batch,
-  validate_inbound_group,
-};
 pub use pipeline::{
   CdcChange, CdcChangeBatch, CdcPipeline, DEFAULT_BATCH_MAX, DEFAULT_SPILL_CAP, PipelineCfg,
 };

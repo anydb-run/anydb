@@ -170,8 +170,29 @@ pub trait KvTxnRpc: KvIdentity + Clone + 'static {
     req: PessimisticReq,
   ) -> impl Future<Output = KvResult<PessimisticResp>>;
 
-  /// Rolls back pessimistic locks.
+  /// Rolls back pessimistic locks addressed by logical keys.
   fn pessimistic_rollback(&self, req: RollbackReq) -> impl Future<Output = KvResult<()>>;
+
+  /// Rolls back pessimistic locks addressed by already-packed physical keys.
+  ///
+  /// Lock resolution reads physical keys from TiKV lock info, so it must never
+  /// pass them through the logical-key packing entry a second time.
+  fn pessimistic_rollback_physical(
+    &self,
+    req: RollbackReq,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.pessimistic_rollback(req)
+  }
+
+  /// Acquires pessimistic locks using the caller's current physical time
+  /// estimate in milliseconds to judge whether a blocking lock expired.
+  fn pessimistic_lock_at(
+    &self,
+    req: PessimisticReq,
+    _now_phys: u64,
+  ) -> impl Future<Output = KvResult<PessimisticResp>> {
+    self.pessimistic_lock(req)
+  }
 
   /// Probes the secondary locks of an async-commit transaction.
   fn check_secondary_lock(

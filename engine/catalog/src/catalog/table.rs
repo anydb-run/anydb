@@ -379,7 +379,7 @@ impl<B: KvClient> Catalog<B> {
         if let Some(raw) = old_raw.as_deref() {
           let (old_meta, _, old_epoch) = TableMeta::decode_with_ext_epoch(raw)?;
           prior_epoch = old_epoch;
-          if !old_meta.name.eq_ignore_ascii_case(meta.name.as_str()) {
+          if old_meta.name != meta.name {
             old_name_to_delete = Some(meta_name_key(
               meta.org_id.get(),
               meta.db_id.get(),
@@ -619,7 +619,7 @@ impl<B: KvClient> Catalog<B> {
     Ok(self.get_at(&obj, ts, budget).await?.is_some())
   }
 
-  /// Loads one table descriptor together with its extensions by case-folded name in O(1) point reads.
+  /// Loads one table descriptor together with its extensions by exact name in O(1) point reads.
   pub async fn get_table_by_name(
     &self,
     org_id: OrgId,

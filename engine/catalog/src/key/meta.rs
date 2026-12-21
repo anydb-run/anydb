@@ -517,9 +517,12 @@ pub fn table_scoped_name(table_id: u64, name: &str) -> String {
   format!("{table_id}:{name}")
 }
 
-/// Key of one case-folded object name lookup row inside [`SYS_META_NAME`].
+/// Key of one normalized object name lookup row inside [`SYS_META_NAME`].
 ///
-/// Layout: `t || encode_i64(SYS_META_NAME) || b"_r" || org(8) || db(8) || schema(8) || tag(1) || name_lower_utf8`.
+/// Layout: `t || encode_i64(SYS_META_NAME) || b"_r" || org(8) || db(8) || schema(8) || tag(1) || name_utf8`.
+/// Name normalization belongs to the SQL dialect before this layer; the key
+/// stores the exact UTF-8 bytes so quoted identifiers with distinct case stay
+/// distinct in both the persistent directory and the in-memory catalog.
 /// Database-scoped entries (`Schema`, `Extension`) pass `schema_id = 0`.
 pub fn meta_name_key(
   org_id: u64,
@@ -533,9 +536,7 @@ pub fn meta_name_key(
   push_u64(&mut out, db_id);
   push_u64(&mut out, schema_id);
   out.push(kind.tag());
-  for byte in name.bytes() {
-    out.push(byte.to_ascii_lowercase());
-  }
+  out.extend_from_slice(name.as_bytes());
   out
 }
 

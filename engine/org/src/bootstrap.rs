@@ -140,15 +140,28 @@ async fn default_role_id<B: KvClient + 'static>(
   engine: EngineKind,
   budget: TimeoutBudget,
 ) -> Result<RoleId> {
-  for offset in 0..DEFAULT_ROLE_ID_PROBE_CNT {
-    let role_id = RoleId::new(DEFAULT_ROLE_ID.get().saturating_add(offset));
-    if store
-      .get_role(org_id, engine, role_id, budget)
-      .await?
-      .is_none()
+  let id_li = store
+    .role_id_in_window(
+      org_id,
+      engine,
+      DEFAULT_ROLE_ID,
+      DEFAULT_ROLE_ID_PROBE_CNT,
+      budget,
+    )
+    .await?;
+  let mut used = [false; DEFAULT_ROLE_ID_PROBE_CNT as usize];
+  for role_id in id_li {
+    let Some(offset) = role_id.get().checked_sub(DEFAULT_ROLE_ID.get()) else {
+      continue;
+    };
+    if let Ok(slot) = usize::try_from(offset)
+      && let Some(entry) = used.get_mut(slot)
     {
-      return Ok(role_id);
+      *entry = true;
     }
+  }
+  if let Some(offset) = used.iter().position(|taken| !*taken) {
+    return Ok(RoleId::new(DEFAULT_ROLE_ID.get() + offset as u64));
   }
   Err(Error::InvalidRole {
     reason: "no free default role identifier",

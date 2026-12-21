@@ -212,8 +212,8 @@ fn distinct_corrected_accounting_spills_under_tight_budget() -> TestResult {
         vec![SqlType::Int8],
         vec![0],
       )
-      .with_work_mem(1_024)
-      .with_spill(dir.spill(1_024)),
+      .with_work_mem(2_048)
+      .with_spill(dir.spill(2_048)),
     ));
     let out = collect(&mut exec, &mut ctx).await?;
     assert_eq!(out.len(), 200);

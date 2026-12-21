@@ -247,10 +247,10 @@ fn r9k7a_meta_object_name_writes_reject_collision_without_overwrite() -> TestRes
     catalog.put_view(&view(7, "v1"), budget).await?;
     assert!(
       catalog
-        .register_meta_object(MetaKind::View, &view(8, "V1"), budget)
+        .register_meta_object(MetaKind::View, &view(8, "v1"), budget)
         .await
         .is_err(),
-      "case-folded duplicate object name must fail"
+      "duplicate object name must fail"
     );
     assert_eq!(
       catalog
@@ -361,7 +361,7 @@ fn r9k7a_concurrent_register_same_table_name_has_one_winner() -> TestResult {
       .await?;
 
     let meta_a = table_meta(schema_id, 4, "orders", FIRST_USER_OID + 1, 2048, 9);
-    let meta_b = table_meta(schema_id, 5, "ORDERS", FIRST_USER_OID + 2, 2049, 10);
+    let meta_b = table_meta(schema_id, 5, "orders", FIRST_USER_OID + 2, 2049, 10);
     let (res_a, res_b) = hio::join(
       cat_a.register_table(&meta_a, 1, budget),
       cat_b.register_table(&meta_b, 1, budget),

@@ -17,6 +17,7 @@ use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use crate::{
+  cache::AutoIdSlot,
   error::{AutoIdErr, Result, check_budget},
   model::AutoIdKey,
 };
@@ -111,6 +112,17 @@ pub trait AutoIdStore {
   /// Drops one sequence watermark.
   fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> impl Future<Output = Result<()>> + '_;
 
+  /// Writes a reset marker row that broadcasts a cluster-wide window eviction
+  /// without moving the durable watermark.
+  fn touch_reset_marker(
+    &self,
+    key: AutoIdKey,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>> + '_ {
+    let _ = (key, budget);
+    async move { Ok(()) }
+  }
+
   /// Drops every column watermark of one logical table.
   fn remove_table(
     &self,
@@ -150,6 +162,17 @@ impl<B: KvClient> TiKvAutoIdStore<B> {
 }
 
 impl<B: KvClient> TiKvAutoIdStore<B> {
+  /// Key of the reset marker row sharing one sequence's object prefix.
+  fn reset_marker_key(key: AutoIdKey) -> Vec<u8> {
+    autoid_key(
+      key.org_id,
+      key.db_id,
+      key.kind,
+      key.object_id,
+      key.sub_id | AutoIdSlot::RESET_MARKER_BIT,
+    )
+  }
+
   /// Reads one watermark at `start_ts`.
   async fn read(&self, key: &[u8], start_ts: u64, budget: TimeoutBudget) -> Result<Option<i64>> {
     let value_li = self
@@ -345,7 +368,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   ) -> Result<i64> {
     // Both operations only raise the watermark; `rebase` already returns the
     // resident value when it is ahead, so the alias keeps one CAS loop.
-    self.rebase(key, next_val.max(0), type_max, budget).await
+    self.rebase(key, next_val, type_max, budget).await
   }
 
   async fn reset(
@@ -358,8 +381,8 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     if next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
-    let next = next_val.max(0);
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
+    let marker_key = Self::reset_marker_key(key);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
@@ -369,12 +392,12 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       } else {
         Assertion::NotExist
       };
-      let mutation = MutationEntry::put(&raw_key, &next.to_be_bytes()).with_assertion(assertion);
-      match self
-        .mutate(start_ts, vec![mutation], &raw_key, budget)
-        .await
-      {
-        Ok(_commit_ts) => return Ok(next),
+      let mutation_li = vec![
+        MutationEntry::put(&raw_key, &next_val.to_be_bytes()).with_assertion(assertion),
+        MutationEntry::put(&marker_key, &next_val.to_be_bytes()),
+      ];
+      match self.mutate(start_ts, mutation_li, &raw_key, budget).await {
+        Ok(_commit_ts) => return Ok(next_val),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
         }
@@ -389,18 +412,15 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
 
   async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
+    let marker_key = Self::reset_marker_key(key);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
-      match self
-        .mutate(
-          start_ts,
-          vec![MutationEntry::delete(&raw_key)],
-          &raw_key,
-          budget,
-        )
-        .await
-      {
+      let mutation_li = vec![
+        MutationEntry::delete(&raw_key),
+        MutationEntry::delete(&marker_key),
+      ];
+      match self.mutate(start_ts, mutation_li, &raw_key, budget).await {
         Ok(_commit_ts) => return Ok(()),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
@@ -412,6 +432,22 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     Err(AutoIdErr::Conflict {
       attempt: MAX_CAS_ROUND,
     })
+  }
+
+  async fn touch_reset_marker(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
+    check_budget(&budget)?;
+    let marker_key = Self::reset_marker_key(key);
+    let start_ts = self.client.tso().await?;
+    let value = start_ts.to_be_bytes();
+    self
+      .mutate(
+        start_ts,
+        vec![MutationEntry::put(&marker_key, &value)],
+        &marker_key,
+        budget,
+      )
+      .await?;
+    Ok(())
   }
 
   async fn remove_table(
