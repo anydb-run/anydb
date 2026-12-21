@@ -2,7 +2,9 @@
 //! `KvError::KeyLocked` immediately instead of passing `u64::MAX` into
 //! `resolve_locked` / `CheckTxnStatus`.
 
-use hio::{Either, IoResult, JoinHandle, Runtime, chan::oneshot, select, tcp::listen, try_spawn_local};
+use hio::{
+  Either, IoResult, JoinHandle, Runtime, chan::oneshot, select, tcp::listen, try_spawn_local,
+};
 #[path = "support/batch_h2.rs"]
 pub mod batch_h2;
 pub mod support;
@@ -21,9 +23,7 @@ use anydb_kv::{
   GetReq, KeyspaceCodec, KvClient, KvError, PdClient, ReadMode, RetryCfg, TiKvTransport,
 };
 use anydb_kv_proto::{
-  kvrpcpb::{
-    Action, CheckTxnStatusResponse, GetResponse, KeyError, LockInfo, ResolveLockResponse,
-  },
+  kvrpcpb::{Action, CheckTxnStatusResponse, GetResponse, KeyError, LockInfo, ResolveLockResponse},
   metapb::{Peer, Region, RegionEpoch, Store, StoreState},
   pdpb::{
     BatchScanRegionsRequest, BatchScanRegionsResponse, GetRegionRequest, GetRegionResponse,
@@ -33,7 +33,10 @@ use anydb_kv_proto::{
 };
 use batch_h2::{ok_batch_resp, spawn_batch_store};
 use prost::Message;
-use support::{H2Server, bootstrap_channel, ok_header, send_unary};
+use support::{
+  H2Server, bootstrap_channel, decode_query_region, ok_header, query_region_resp, send_query_reply,
+  send_unary,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -97,22 +100,27 @@ async fn spawn_route_pd(store_addr: String, region: PdRegion) -> Result<RoutePd,
     let (rx, tx) = stream.into_split();
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
+    let mut query_head: Option<u32> = None;
     loop {
       let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
         Either::Left(Ok(pair)) => pair,
         Either::Left(Err(_)) | Either::Right(_) => break,
       };
       let header = Some(ok_header());
-      if BatchScanRegionsRequest::decode(raw.as_slice())
-        .is_ok_and(|scan| !scan.range_li.is_empty())
+
+      if let Some(qreq) = decode_query_region(raw.as_slice()) {
+        let resp = query_region_resp(&qreq, vec![region.clone()]);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+        continue;
+      }
+      if BatchScanRegionsRequest::decode(raw.as_slice()).is_ok_and(|scan| !scan.range_li.is_empty())
       {
         let resp = BatchScanRegionsResponse {
           header,
           region_li: vec![region.clone()],
         };
         send_unary(&mut srv, id, &resp).await?;
-      } else if GetRegionRequest::decode(raw.as_slice())
-        .is_ok_and(|req| !req.region_key.is_empty())
+      } else if GetRegionRequest::decode(raw.as_slice()).is_ok_and(|req| !req.region_key.is_empty())
       {
         let resp = GetRegionResponse {
           header,

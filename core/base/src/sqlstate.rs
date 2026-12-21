@@ -66,6 +66,8 @@ pub const SQLSTATE_DATA_EXCEPTION: &str = "22000";
 pub(crate) const SQLSTATE_INVALID_AUTHORIZATION: &str = "28000";
 /// `internal_error`.
 pub const SQLSTATE_INTERNAL_ERROR: &str = "XX000";
+/// `data_corrupted`.
+pub const SQLSTATE_DATA_CORRUPTED: &str = "XX001";
 /// `undefined_object`.
 pub const SQLSTATE_UNDEFINED_OBJECT: &str = "42704";
 /// `undefined_column`.

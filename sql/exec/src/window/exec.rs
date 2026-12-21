@@ -42,6 +42,9 @@ fn window_vec_byte(len: usize, elem_size: usize) -> usize {
   len.saturating_mul(elem_size).saturating_add(24)
 }
 
+/// Partition index groups and the bytes retained by their key map.
+type PartitionIndexResult = (Vec<Vec<usize>>, usize);
+
 /// Estimated heap bytes of one partition-key map entry.
 fn window_key_byte(key_len: usize) -> usize {
   key_len
@@ -137,6 +140,7 @@ impl<B: KvClient> WindowExec<B> {
     let mut mem = EvalMem::new(sort_base_byte, budget)?;
     let _mem_guard = ctx.reserve_mem(sort_base_byte)?;
     let row_cnt = row_li.len();
+    mem.charge(window_vec_byte(row_cnt, size_of::<DataRow>()))?;
     let mut order_map: Vec<usize> = if self.spec_li.is_empty() {
       let order_cost = window_vec_byte(row_cnt, size_of::<usize>());
       mem.charge(order_cost)?;
@@ -147,6 +151,16 @@ impl<B: KvClient> WindowExec<B> {
     let mut first_order: Option<Vec<usize>> = None;
     for (spec_index, spec) in self.spec_li.iter().enumerate() {
       ctx.checkpoint().await?;
+      let has_range = spec.frame.is_some_and(|frame| frame.has_range_offset());
+      let layout_cost = row_cnt
+        .saturating_mul(5 * size_of::<usize>())
+        .saturating_add((if has_range { 5 } else { 4 }) * size_of::<Vec<usize>>())
+        .saturating_add(if has_range {
+          row_cnt.saturating_mul(size_of::<OwnedDatum>())
+        } else {
+          0
+        });
+      mem.charge(layout_cost)?;
       let (partition_li, map_byte) = partition_li(&row_li, &spec.partition_col_li, &mut mem, ctx)?;
       mem.release(map_byte);
       let value_cost = window_vec_byte(row_cnt, size_of::<OwnedDatum>());
@@ -215,6 +229,7 @@ impl<B: KvClient> WindowExec<B> {
         }
       }
       mem.release(value_cost);
+      mem.release(layout_cost);
     }
     if let Some(order) = first_order {
       order_map = order;
@@ -382,7 +397,7 @@ fn partition_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   partition_col_li: &[usize],
   mem: &mut EvalMem,
   ctx: &ExecContext<D, P, B>,
-) -> Result<(Vec<Vec<usize>>, usize)> {
+) -> Result<PartitionIndexResult> {
   if partition_col_li.is_empty() {
     mem.charge(size_of::<Vec<usize>>())?;
     mem.charge(row_li.len().saturating_mul(size_of::<usize>()))?;

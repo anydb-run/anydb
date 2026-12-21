@@ -1,4 +1,4 @@
-//! Sidecar commit-path bounds and database-level delta accounting without `b'u'` keys.
+//! Sidecar scalar accounting and commit-path bounds without `b'u'` keys.
 
 use std::error;
 
@@ -61,17 +61,14 @@ fn commit_path_never_scans_million_legacy_sidecar_rows() -> TestResult {
     txn.track_sidecar_prefix(&prefix);
     let touched = prefix.clone();
     txn.put(&touched, b"new")?;
+    txn.record_sidecar_object(&touched, None, Some(b"new"));
     let outcome = txn.commit().await?;
 
     assert_eq!(cluster.scan_call_cnt(), scans_before);
     assert_eq!(cluster.scan_limit_li().len(), limits_before);
-    assert_eq!(outcome.usage.object_li.len(), 1);
-    let object = &outcome.usage.object_li[0];
-    assert_eq!(object.key, touched);
-    assert!(object.before.is_none());
-    let holder = object.after.ok_or("touched sidecar has no holder")?;
-    assert_eq!(holder.owner, None);
-    assert_eq!(holder.byte, sidecar_object_byte(&touched, b"new"));
+    let expected = i64::try_from(sidecar_object_byte(&touched, b"new"))?;
+    assert_eq!(outcome.usage.storage_byte_delta, expected);
+    assert_eq!(outcome.usage.write_row_cnt, 0);
     let owner_start = codec.pack_key(b"u");
     let owner_end = codec.pack_key(b"v");
     assert!(
@@ -104,52 +101,39 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
     txn_a.track_sidecar_prefix(&prefix);
     txn_b.track_sidecar_prefix(&prefix);
     txn_a.put(&key_a, b"a")?;
+    txn_a.record_sidecar_object(&key_a, None, Some(b"a"));
     let commit_a = txn_a.commit().await?;
     txn_b.put(&key_b, b"bb")?;
+    txn_b.record_sidecar_object(&key_b, None, Some(b"bb"));
     let commit_b = txn_b.commit().await?;
 
     assert_eq!(cluster.scan_call_cnt(), scans_before);
-    assert_eq!(commit_a.usage.object_li.len(), 1);
-    assert_eq!(commit_b.usage.object_li.len(), 1);
-    let a_after = commit_a.usage.object_li[0]
-      .after
-      .ok_or("missing after for key_a")?;
-    let b_after = commit_b.usage.object_li[0]
-      .after
-      .ok_or("missing after for key_b")?;
-    assert_eq!(a_after.owner, None);
-    assert_eq!(a_after.byte, sidecar_object_byte(&key_a, b"a"));
-    assert_eq!(b_after.owner, None);
-    assert_eq!(b_after.byte, sidecar_object_byte(&key_b, b"bb"));
+    assert_eq!(
+      commit_a.usage.storage_byte_delta,
+      i64::try_from(sidecar_object_byte(&key_a, b"a"))?
+    );
+    assert_eq!(
+      commit_b.usage.storage_byte_delta,
+      i64::try_from(sidecar_object_byte(&key_b, b"bb"))?
+    );
 
-    // Updating key_a emits the exact physical before/after diff against start_ts.
+    // Updating key_a charges only the physical before/after difference.
     let mut txn_u = begin(&cluster, 103).await?;
     txn_u.track_sidecar_prefix(&prefix);
     txn_u.put(&key_a, b"aaaa")?;
+    txn_u.record_sidecar_object(&key_a, Some(b"a"), Some(b"aaaa"));
     let commit_u = txn_u.commit().await?;
-    assert_eq!(commit_u.usage.object_li.len(), 1);
-    let u_obj = &commit_u.usage.object_li[0];
-    assert_eq!(
-      u_obj.before.map(|h| (h.owner, h.byte)),
-      Some((None, sidecar_object_byte(&key_a, b"a")))
-    );
-    assert_eq!(
-      u_obj.after.map(|h| (h.owner, h.byte)),
-      Some((None, sidecar_object_byte(&key_a, b"aaaa")))
-    );
+    let before = i64::try_from(sidecar_object_byte(&key_a, b"a"))?;
+    let after = i64::try_from(sidecar_object_byte(&key_a, b"aaaa"))?;
+    assert_eq!(commit_u.usage.storage_byte_delta, after - before);
 
-    // Deleting key_a emits exact before -> None transition.
+    // Deleting key_a charges the exact negative previous width.
     let mut txn_d = begin(&cluster, 104).await?;
     txn_d.track_sidecar_prefix(&prefix);
     txn_d.delete(&key_a)?;
+    txn_d.record_sidecar_object(&key_a, Some(b"aaaa"), None);
     let commit_d = txn_d.commit().await?;
-    assert_eq!(commit_d.usage.object_li.len(), 1);
-    let d_obj = &commit_d.usage.object_li[0];
-    assert_eq!(
-      d_obj.before.map(|h| (h.owner, h.byte)),
-      Some((None, sidecar_object_byte(&key_a, b"aaaa")))
-    );
-    assert!(d_obj.after.is_none());
+    assert_eq!(commit_d.usage.storage_byte_delta, -after);
     Ok(())
   }))
 }
@@ -165,14 +149,12 @@ fn flushed_sidecar_writes_report_delta_at_commit() -> TestResult {
     txn.track_sidecar_prefix(&prefix);
     txn.put(&key, b"row")?;
     txn.flush_chunk().await?;
+    txn.record_sidecar_object(&key, None, Some(b"row"));
     let outcome = txn.commit().await?;
 
-    assert_eq!(outcome.usage.object_li.len(), 1);
-    let obj = &outcome.usage.object_li[0];
-    assert!(obj.before.is_none());
     assert_eq!(
-      obj.after.map(|h| (h.owner, h.byte)),
-      Some((None, sidecar_object_byte(&key, b"row")))
+      outcome.usage.storage_byte_delta,
+      i64::try_from(sidecar_object_byte(&key, b"row"))?
     );
     Ok(())
   }))

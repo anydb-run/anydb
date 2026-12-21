@@ -5,7 +5,7 @@ use std::{cell::Cell, error, rc::Rc};
 use anydb_kv::{
   BucketMeta, KvError, KvResult, LocalRegionCache, RegionMeta, TsoAlloc, TsoBatcher, TsoSource,
 };
-use anydb_kv_proto::metapb::RegionEpoch;
+use anydb_kv_proto::metapb::{Peer, RegionEpoch};
 use hio::{MockRuntime, yield_now};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -145,4 +145,100 @@ fn tso_batcher_releases_its_state_when_every_clone_drops() -> TestResult {
     Ok::<(), KvError>(())
   })?;
   Ok(())
+}
+
+fn assert_same_rc(cache: &LocalRegionCache, id: u64) -> Rc<RegionMeta> {
+  let by_id = cache.by_id(id).expect("cached region");
+  let listed = cache
+    .region_li()
+    .into_iter()
+    .find(|meta| meta.id == id)
+    .expect("listed region");
+  assert!(
+    Rc::ptr_eq(&by_id, &listed),
+    "map and by_id must share one Rc for region {id}"
+  );
+  by_id
+}
+
+#[test]
+fn merged_region_moves_start_key_and_invalidate_leaves_no_orphan() {
+  let mut cache = LocalRegionCache::new(8);
+  cache.insert(region(1, b"m", b"z"));
+  let mut merged = region(1, b"a", b"z");
+  merged.epoch.version = 2;
+  cache.insert(merged);
+  assert_eq!(cache.len(), 1);
+  assert_eq!(cache.find(b"a").expect("new start").id, 1);
+  assert_eq!(cache.find(b"m").expect("old slot").id, 1);
+  cache.invalidate(1);
+  assert_eq!(cache.len(), 0);
+  assert!(cache.by_id(1).is_none());
+  assert!(cache.find(b"a").is_none());
+  assert!(cache.region_li().is_empty());
+}
+
+#[test]
+fn overlap_eviction_keeps_hole_predecessor_and_clears_old_slots() {
+  let mut cache = LocalRegionCache::new(8);
+  cache.insert(region(1, b"a", b"c"));
+  cache.insert(region(2, b"d", b"f"));
+  cache.insert(region(3, b"f", b"h"));
+  // Filling the [c, d) hole must not evict either neighbour across the gap.
+  cache.insert(region(4, b"c", b"d"));
+  assert_eq!(cache.len(), 4);
+  for id in 1..=4 {
+    assert!(cache.by_id(id).is_some());
+  }
+  let mut merged = region(10, b"b", b"g");
+  merged.epoch.version = 2;
+  cache.insert(merged);
+  assert_eq!(cache.len(), 1);
+  for id in 1..=4 {
+    assert!(cache.by_id(id).is_none());
+  }
+  assert_eq!(cache.find(b"b").expect("new region").id, 10);
+  assert_eq!(cache.find(b"f").expect("new region").id, 10);
+}
+
+#[test]
+fn metadata_updates_replace_shared_rc_and_touch_recency() {
+  let mut cache = LocalRegionCache::new(2);
+  cache.insert(region(1, b"a", b"m"));
+  cache.insert(region(2, b"m", b"z"));
+  let before = cache.by_id(1).expect("resident");
+  let leader = Peer {
+    id: 11,
+    store_id: 7,
+    role: 0,
+    is_witness: false,
+  };
+  cache.set_leader(1, &leader);
+  let updated = assert_same_rc(&cache, 1);
+  assert!(!Rc::ptr_eq(&before, &updated));
+  assert_eq!(updated.store_id, 7);
+  assert_eq!(updated.leader.as_ref().map(|peer| peer.store_id), Some(7));
+
+  cache.set_bucket(1, 3, vec![b"a".to_vec(), b"m".to_vec()]);
+  let bucket = assert_same_rc(&cache, 1);
+  assert_eq!(bucket.bucket.as_ref().map(|bucket| bucket.version), Some(3));
+  assert!(!Rc::ptr_eq(&updated, &bucket));
+
+  cache.clear_bucket(1);
+  let cleared = assert_same_rc(&cache, 1);
+  assert!(cleared.bucket.is_none());
+  assert!(!Rc::ptr_eq(&bucket, &cleared));
+
+  cache.set_bucket(1, 3, vec![b"a".to_vec(), b"m".to_vec()]);
+  let bumped_before = assert_same_rc(&cache, 1);
+  cache.advance_bucket_version(1, 4);
+  let bumped = assert_same_rc(&cache, 1);
+  assert!(bumped.bucket.is_none());
+  assert!(!Rc::ptr_eq(&bumped_before, &bumped));
+
+  // Every metadata update touches region 1, so region 2 is least recent.
+  cache.insert(region(3, b"z", b""));
+  assert_eq!(cache.len(), 2);
+  assert!(cache.by_id(1).is_some());
+  assert!(cache.by_id(2).is_none());
 }

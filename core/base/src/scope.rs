@@ -615,8 +615,9 @@ fn check_destroy_space(space: u8) -> Result<()> {
 
 /// Parses one database head and applies the shared destroy guards.
 fn parse_destroy_db_head(start: &[u8]) -> Result<(ValkeyDbHead, &[u8])> {
-  let (head, rest) = parse_valkey_db_head(start)
-    .ok_or(Error::Scope("valkey range uses reserved org or unknown space"))?;
+  let (head, rest) = parse_valkey_db_head(start).ok_or(Error::Scope(
+    "valkey range uses reserved org or unknown space",
+  ))?;
   check_destroy_org_gen(head.org_gen)?;
   check_destroy_space(head.space)?;
   Ok((head, rest))

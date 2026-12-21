@@ -104,7 +104,11 @@ pub(super) fn const_text(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<String>
   }
 }
 
-pub(super) fn cast_to_ty(datum: OwnedDatum, from_ty: SqlType, to_ty: SqlType) -> Option<OwnedDatum> {
+pub(super) fn cast_to_ty(
+  datum: OwnedDatum,
+  from_ty: SqlType,
+  to_ty: SqlType,
+) -> Option<OwnedDatum> {
   let is_text = |t: SqlType| {
     matches!(
       t,

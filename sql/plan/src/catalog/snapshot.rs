@@ -83,9 +83,7 @@ impl CatalogView for CatalogSnapshotView<'_> {
   }
 
   fn table_by_name_fold(&self, schema_id: SchemaId, name: &str) -> Option<&TableSnapshot> {
-    self.table_li.iter().find(|table| {
-      table.meta.schema_id == schema_id && table.meta.name.as_str().eq_ignore_ascii_case(name)
-    })
+    find_table_by_name_fold(self.table_li, schema_id, name)
   }
 
   fn table_by_id(&self, table_id: TableId) -> Option<&TableSnapshot> {
@@ -103,10 +101,7 @@ impl CatalogView for CatalogSnapshotView<'_> {
   }
 
   fn view_by_name_fold(&self, schema_id: SchemaId, name: &str) -> Option<&ViewMeta> {
-    self
-      .view_li
-      .iter()
-      .find(|view| view.schema_id == schema_id && view.name.as_str().eq_ignore_ascii_case(name))
+    find_view_by_name_fold(self.view_li, schema_id, name)
   }
 
   fn sequence_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&SequenceMeta> {
@@ -236,10 +231,6 @@ impl SnapshotIndex {
   }
 }
 
-fn hip(text: impl AsRef<str>) -> LocalHipStr<'static> {
-  LocalHipStr::from(text.as_ref())
-}
-
 /// Fully materialized offline schema built from a DDL script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaSnapshot {
@@ -307,11 +298,6 @@ impl SchemaSnapshot {
     let position = self.table_li.len();
     self.index.index_table(position, &table);
     self.table_li.push(table);
-  }
-
-  /// Records a `(role, member)` grant edge so RLS policy role resolution sees membership.
-  pub fn with_role_member(&mut self, role: &str, member: &str) {
-    self.role_member_li.push((hip(role), hip(member)));
   }
 
   /// Database identifier this snapshot models.
@@ -404,9 +390,7 @@ impl CatalogView for SchemaSnapshot {
   }
 
   fn table_by_name_fold(&self, schema_id: SchemaId, name: &str) -> Option<&TableSnapshot> {
-    self.table_li.iter().find(|table| {
-      table.meta.schema_id == schema_id && table.meta.name.as_str().eq_ignore_ascii_case(name)
-    })
+    find_table_by_name_fold(&self.table_li, schema_id, name)
   }
 
   fn table_by_id(&self, table_id: TableId) -> Option<&TableSnapshot> {
@@ -427,10 +411,7 @@ impl CatalogView for SchemaSnapshot {
   }
 
   fn view_by_name_fold(&self, schema_id: SchemaId, name: &str) -> Option<&ViewMeta> {
-    self
-      .view_li
-      .iter()
-      .find(|view| view.schema_id == schema_id && view.name.as_str().eq_ignore_ascii_case(name))
+    find_view_by_name_fold(&self.view_li, schema_id, name)
   }
 
   fn sequence_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&SequenceMeta> {
@@ -493,4 +474,26 @@ impl CatalogView for SchemaSnapshot {
   fn plugin_type(&self, _name: &str) -> Option<PluginTypeDef> {
     None
   }
+}
+
+/// Case-insensitive table lookup over a detached table snapshot slice.
+fn find_table_by_name_fold<'a>(
+  table_li: &'a [TableSnapshot],
+  schema_id: SchemaId,
+  name: &str,
+) -> Option<&'a TableSnapshot> {
+  table_li.iter().find(|table| {
+    table.meta.schema_id == schema_id && table.meta.name.as_str().eq_ignore_ascii_case(name)
+  })
+}
+
+/// Case-insensitive view lookup over a detached view metadata slice.
+fn find_view_by_name_fold<'a>(
+  view_li: &'a [ViewMeta],
+  schema_id: SchemaId,
+  name: &str,
+) -> Option<&'a ViewMeta> {
+  view_li
+    .iter()
+    .find(|view| view.schema_id == schema_id && view.name.as_str().eq_ignore_ascii_case(name))
 }

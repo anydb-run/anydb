@@ -173,6 +173,7 @@ fn payload_for(payload: &WatchPayload) -> WatchPayload {
 pub(super) fn collect_sys_target_li(
   sub_slot_li: &[Option<WatchSub>],
   sys_meta_li: &[usize],
+  allowed_mask: Option<&[u64]>,
   mask: &mut [u8],
   out: &mut Vec<(usize, WatchKind)>,
 ) -> usize {
@@ -181,6 +182,12 @@ pub(super) fn collect_sys_target_li(
   let mut matched = 0_usize;
   for &slot in sys_meta_li {
     if let Some(sub) = sub_slot_li.get(slot).and_then(Option::as_ref) {
+      if let Some(bits) = allowed_mask {
+        let word = bits.get(sub.core / 64).copied().unwrap_or(0);
+        if word & (1_u64 << (sub.core % 64)) == 0 {
+          continue;
+        }
+      }
       matched += 1;
       push_target(sub, mask, out);
     }

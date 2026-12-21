@@ -24,7 +24,7 @@ impl Default for FlatHashTable {
 }
 
 impl FlatHashTable {
-  const INIT_CAP: usize = 1024;
+  const INIT_CAP: usize = 64;
 
   fn new(row_hint: usize) -> Self {
     let cap = row_hint
@@ -49,8 +49,21 @@ impl FlatHashTable {
     self.slot_cnt = 0;
   }
 
+  /// Releases every slot and chain allocation before switching to Grace.
+  fn release(&mut self) {
+    self.head_li = Vec::new();
+    self.tail_li = Vec::new();
+    self.next_li = Vec::new();
+    self.row_hash_li = Vec::new();
+    self.slot_cnt = 0;
+    self.mask = 0;
+  }
+
   /// Appends one batch of build rows, linking every non-null hash.
   fn push_many(&mut self, hash_li: &[Option<u64>]) {
+    if self.head_li.is_empty() {
+      *self = Self::new(0);
+    }
     self.next_li.reserve(hash_li.len());
     self.row_hash_li.reserve(hash_li.len());
     for hash in hash_li {
@@ -97,6 +110,9 @@ impl FlatHashTable {
   /// Returns the first build row of one hash chain.
   #[inline]
   fn lookup(&self, hash: u64) -> Option<u32> {
+    if self.head_li.is_empty() {
+      return None;
+    }
     let hash = hash as u32;
     let mut slot = (hash as usize) & self.mask;
     loop {
@@ -118,6 +134,74 @@ impl FlatHashTable {
       .get(row as usize)
       .copied()
       .unwrap_or(FLAT_EMPTY)
+  }
+
+  /// Retained bytes of the four table arrays.
+  fn byte(&self) -> usize {
+    self
+      .head_li
+      .capacity()
+      .saturating_add(self.tail_li.capacity())
+      .saturating_add(self.next_li.capacity())
+      .saturating_add(self.row_hash_li.capacity())
+      .saturating_mul(size_of::<u32>())
+  }
+
+  /// Worst-case retained bytes after pushing `add_rows` more build rows,
+  /// including the transient old and new slot arrays during the last grow.
+  fn peak_after_push_byte(&self, add_rows: usize) -> usize {
+    let final_slots = self.slot_cnt.saturating_add(add_rows);
+    let old_cap = self.head_li.len();
+    let mut cap = old_cap.max(Self::INIT_CAP);
+    while cap.saturating_mul(3) <= final_slots.saturating_mul(4) {
+      let next = cap.saturating_mul(2);
+      if next <= cap {
+        break;
+      }
+      cap = next;
+    }
+    let slot_peak = if cap > old_cap {
+      let previous = if old_cap == 0 {
+        if cap > Self::INIT_CAP { cap / 2 } else { 0 }
+      } else {
+        cap / 2
+      };
+      previous
+        .saturating_add(cap)
+        .saturating_mul(2 * size_of::<u32>())
+    } else {
+      cap.saturating_mul(2 * size_of::<u32>())
+    };
+    let next_cap = grown_vec_cap(self.next_li.capacity(), self.next_li.len(), add_rows);
+    let hash_cap = grown_vec_cap(
+      self.row_hash_li.capacity(),
+      self.row_hash_li.len(),
+      add_rows,
+    );
+    slot_peak
+      .saturating_add(next_cap.saturating_mul(size_of::<u32>()))
+      .saturating_add(hash_cap.saturating_mul(size_of::<u32>()))
+  }
+
+  /// Peak bytes of a freshly cleared table holding `row_cnt` build rows.
+  fn estimate_peak_byte(row_cnt: usize) -> usize {
+    let mut cap = Self::INIT_CAP;
+    while cap.saturating_mul(3) <= row_cnt.saturating_mul(4) {
+      let next = cap.saturating_mul(2);
+      if next <= cap {
+        break;
+      }
+      cap = next;
+    }
+    let slot_peak = if cap > Self::INIT_CAP {
+      (cap / 2)
+        .saturating_add(cap)
+        .saturating_mul(2 * size_of::<u32>())
+    } else {
+      cap.saturating_mul(2 * size_of::<u32>())
+    };
+    let chain_cap = grown_vec_cap(0, 0, row_cnt).max(row_cnt.saturating_mul(2));
+    slot_peak.saturating_add(chain_cap.saturating_mul(2 * size_of::<u32>()))
   }
 
   /// Rehashes the occupied slot chains after the load factor crossed three
@@ -146,5 +230,34 @@ impl FlatHashTable {
       self.tail_li[slot] = tail;
       self.slot_cnt = self.slot_cnt.saturating_add(1);
     }
+  }
+}
+
+/// Conservative next `Vec` capacity when `add` elements are reserved.
+fn grown_vec_cap(cap: usize, len: usize, add: usize) -> usize {
+  let need = len.saturating_add(add);
+  if need <= cap {
+    cap
+  } else {
+    need.max(cap.saturating_mul(2))
+  }
+}
+
+#[cfg(test)]
+mod flat_hash_tests {
+  use super::FlatHashTable;
+
+  #[test]
+  fn released_table_peak_after_push_matches_fresh_table() {
+    let hashes: Vec<Option<u64>> = (0..200_u64).map(Some).collect();
+    let mut table = FlatHashTable::new(0);
+    table.push_many(&hashes);
+    table.release();
+    let fresh = FlatHashTable::new(0);
+    assert_eq!(
+      table.peak_after_push_byte(hashes.len()),
+      fresh.peak_after_push_byte(hashes.len())
+    );
+    assert!(table.peak_after_push_byte(hashes.len()) > table.byte());
   }
 }

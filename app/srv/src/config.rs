@@ -293,7 +293,6 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
       .flush_interval_ms
       .unwrap_or(base.usage_flush_interval_ms),
     usage_hourly_retention_day: usage.hourly_retention_day.unwrap_or(90),
-    usage_daily_retention_month: usage.daily_retention_month.unwrap_or(24),
     ..base
   };
   let engine = engine.validate()?.into_inner();

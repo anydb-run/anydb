@@ -80,61 +80,6 @@ pub(crate) async fn eval_default_cell<B: KvClient, H: DmlHostSpi<B>>(
   host.coerce_value(store, col_id, value)
 }
 
-/// Builds one deferred identity descriptor.
-pub fn deferred_auto_id<B: KvClient>(
-  cache: impl Into<Rc<AutoIdCache<B>>>,
-  key: AutoIdKey,
-  kind: AutoIdKind,
-  col: usize,
-  defer: bool,
-) -> DeferredAutoId<B> {
-  DeferredAutoId {
-    cache: cache.into(),
-    key,
-    kind,
-    sql_type: SqlType::Int8,
-    col,
-    defer,
-    zero_is_auto: false,
-    fetch_cnt: Cell::new(0),
-  }
-}
-
-fn now_ms() -> u64 {
-  u64::try_from(anydb_base::now_us() / 1_000).unwrap_or(0)
-}
-
-/// Whether an integer datum carries an explicit zero.
-fn is_zero_integer(value: &OwnedDatum) -> bool {
-  match value {
-    OwnedDatum::Int1(item) => *item == 0,
-    OwnedDatum::Int2(item) => *item == 0,
-    OwnedDatum::Int4(item) => *item == 0,
-    OwnedDatum::Int8(item) => *item == 0,
-    OwnedDatum::Uint1(item) => *item == 0,
-    OwnedDatum::Uint2(item) => *item == 0,
-    OwnedDatum::Uint4(item) => *item == 0,
-    OwnedDatum::Uint8(item) => *item == 0,
-    _ => false,
-  }
-}
-
-/// Builds a generated identifier in the declared integer type of its column.
-fn auto_datum(sql_type: SqlType, id: i64) -> OwnedDatum {
-  match sql_type {
-    SqlType::Int1 => i8::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int1),
-    SqlType::Int2 | SqlType::Year => {
-      i16::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int2)
-    }
-    SqlType::Int4 => i32::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int4),
-    SqlType::Uint1 => u8::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint1),
-    SqlType::Uint2 => u16::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint2),
-    SqlType::Uint4 => u32::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint4),
-    SqlType::Uint8 => u64::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint8),
-    _ => OwnedDatum::Int8(id),
-  }
-}
-
 /// Side a bare `RETURNING` projection reads when `OLD`/`NEW` is not explicit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BareSide {
@@ -662,15 +607,25 @@ where
       handle_li.push(handle);
     }
     let raw_li = lock_dml_key_li(txn, &key_li, &[], ctx).await?;
-    for (((&index, handle), key), raw) in
-      fallback_idx_li.iter().zip(handle_li).zip(&key_li).zip(raw_li)
+    for (((&index, handle), key), raw) in fallback_idx_li
+      .iter()
+      .zip(handle_li)
+      .zip(&key_li)
+      .zip(raw_li)
     {
       let (candidate, fresh_slot) = &mut pending_li[index];
       candidate.target = None;
       candidate.routed_pk = None;
       candidate.handle = handle;
       *fresh_slot = raw
-        .map(|raw| fresh_from_raw(store, raw, &default_full, anydb_store::RowKeyAad::new(keyspace_id, key)))
+        .map(|raw| {
+          fresh_from_raw(
+            store,
+            raw,
+            &default_full,
+            anydb_store::RowKeyAad::new(keyspace_id, key),
+          )
+        })
         .transpose()?;
     }
   }
@@ -796,4 +751,42 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     .insert(txn, &new_handle, &value_li)
     .map_err(Error::from)?;
   Ok(Some(new_handle))
+}
+
+/// Rows produced but not yet exposed by a `RETURNING` batch.
+pub(crate) fn pending_returning_row(row_li: &[DataRow], cursor: usize) -> usize {
+  row_li.len().saturating_sub(cursor)
+}
+
+/// Moves the next bounded `RETURNING` batch out, or ends the statement.
+pub(crate) fn take_returning_batch(
+  row_li: &mut Vec<DataRow>,
+  cursor: &mut usize,
+  out_ty: &[SqlType],
+  done: &mut bool,
+) -> Result<Option<DataChunk>> {
+  let Some(slice) = take_row_slice(row_li, cursor) else {
+    *done = true;
+    return Ok(None);
+  };
+  Ok(Some(DataChunk::from_row_iter(out_ty.to_vec(), slice)?))
+}
+
+/// Full-projection pieces shared by DML target configurations.
+pub(crate) struct FullTableCfg {
+  /// Projected columns in row order.
+  pub(crate) projection: Vec<ColId>,
+  /// Primary-key columns in key order.
+  pub(crate) pk_col_li: Vec<ColId>,
+  /// `RETURNING` output types.
+  pub(crate) out_ty: Vec<SqlType>,
+}
+
+/// Builds the shared full-projection pieces of one DML target configuration.
+pub(crate) fn full_table_cfg(store: &TableStore, out_ty: Vec<SqlType>) -> Result<FullTableCfg> {
+  Ok(FullTableCfg {
+    projection: store.full_projection(),
+    pk_col_li: declared_pk_col_li(store)?,
+    out_ty,
+  })
 }

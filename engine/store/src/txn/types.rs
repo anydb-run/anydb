@@ -6,7 +6,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{ScopeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{RawUsageDelta, ScopeId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::SchemaFence;
 use anydb_kv::{TxnCfg, TxnMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -305,26 +305,6 @@ pub enum LocalKeyState {
   Occupied,
 }
 
-/// Billing holder and encoded logical bytes of one object state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct UsageHolder {
-  /// Durable object owner identifier; `None` is the unassigned holder.
-  pub owner: Option<u64>,
-  /// Encoded row value bytes plus every maintained index entry of the row.
-  pub byte: u64,
-}
-
-/// One exact transition of a logical object's holder and encoded size.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageObject {
-  /// Stable physical row key identifying the logical object.
-  pub key: Vec<u8>,
-  /// Holder and byte count before the committed mutation.
-  pub before: Option<UsageHolder>,
-  /// Holder and byte count after the committed mutation.
-  pub after: Option<UsageHolder>,
-}
-
 /// Result of a successful commit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxnOutcome {
@@ -333,126 +313,8 @@ pub struct TxnOutcome {
   pub commit_ts: u64,
   /// Notifications that become visible after the commit.
   pub notice_li: Vec<Notice>,
-  /// Logical object transitions and rows this commit made durable.
-  pub usage: UsageDelta,
-}
-
-/// Logical storage change of one statement or savepoint.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UsageDelta {
-  /// Exact per-object holder and byte transitions in statement order.
-  pub object_li: Vec<UsageObject>,
-}
-
-impl UsageDelta {
-  /// Adds another delta into this one.
-  #[inline]
-  pub fn add(&mut self, other: Self) {
-    self.object_li.extend(other.object_li);
-  }
-
-  /// Whether the delta records no change.
-  #[inline]
-  pub fn is_zero(&self) -> bool {
-    self.object_li.is_empty()
-  }
-}
-
-/// One savepoint-tagged usage record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UsageEntry {
-  /// Savepoint depth that produced the change.
-  depth: u16,
-  /// Recorded change.
-  delta: UsageDelta,
-}
-
-/// Savepoint-safe stack of logical storage changes.
-///
-/// Writes record a delta at the current savepoint depth. Consecutive records at
-/// one depth fold into a single entry, so space stays O(depth) instead of
-/// growing with the number of rows. `RELEASE` retags the subtransaction
-/// records to the parent depth and `ROLLBACK TO` drops them, so a rolled-back
-/// statement never reaches an org bill. Only [`Self::commit`] drains the
-/// stack into the committed delta.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TxnUsageBuf {
-  /// Records in statement order.
-  entry_li: Vec<UsageEntry>,
-}
-
-impl TxnUsageBuf {
-  /// Creates an empty buffer.
-  #[inline]
-  pub const fn new() -> Self {
-    Self {
-      entry_li: Vec::new(),
-    }
-  }
-
-  /// Records one change at `depth`, folding into the previous entry of the
-  /// same depth.
-  #[inline]
-  pub fn record(&mut self, depth: u16, delta: UsageDelta) {
-    if delta.is_zero() {
-      return;
-    }
-    if let Some(last) = self.entry_li.last_mut()
-      && last.depth == depth
-    {
-      last.delta.add(delta);
-      return;
-    }
-    self.entry_li.push(UsageEntry { depth, delta });
-  }
-
-  /// Sum of every uncommitted record.
-  pub fn pending(&self) -> UsageDelta {
-    let mut out = UsageDelta::default();
-    for entry in &self.entry_li {
-      out.add(entry.delta.clone());
-    }
-    out
-  }
-
-  /// Retags records of `depth` and below to `parent` after `RELEASE`.
-  pub fn release_to(&mut self, depth: u16, parent: u16) {
-    for entry in &mut self.entry_li {
-      if entry.depth >= depth {
-        entry.depth = parent;
-      }
-    }
-  }
-
-  /// Drops the records a `ROLLBACK TO` reverses.
-  pub fn discard_from(&mut self, depth: u16) {
-    self.entry_li.retain(|entry| entry.depth < depth);
-  }
-
-  /// Drains the stack into the delta of a successful commit.
-  pub fn commit(&mut self) -> UsageDelta {
-    let out = self.pending();
-    self.entry_li.clear();
-    out
-  }
-
-  /// Drops every uncommitted record.
-  #[inline]
-  pub fn rollback(&mut self) {
-    self.entry_li.clear();
-  }
-
-  /// Number of recorded changes.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.entry_li.len()
-  }
-
-  /// Whether no change is recorded.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.entry_li.is_empty()
-  }
+  /// Scalar storage and write-row delta this commit made durable.
+  pub usage: RawUsageDelta,
 }
 
 /// Transaction settings resolved from the session and org policy.

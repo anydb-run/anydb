@@ -39,7 +39,9 @@ pub fn factor_or_predicates(plan: &mut PlanIr) -> bool {
     let (pred_opt, slot_owner) = {
       let plan_ref = plan.as_ref();
       match plan_ref.node(node_id) {
-        Some(PlanNode::Filter { input, pred }) => (Some(*pred), build_slot_owner(&plan_ref, *input)),
+        Some(PlanNode::Filter { input, pred }) => {
+          (Some(*pred), build_slot_owner(&plan_ref, *input))
+        }
         Some(PlanNode::Scan(scan)) => (scan.filter, Vec::new()),
         Some(PlanNode::IndexScan(scan)) => (scan.filter, Vec::new()),
         Some(PlanNode::Join(join)) => (
@@ -58,7 +60,8 @@ pub fn factor_or_predicates(plan: &mut PlanIr) -> bool {
       let plan_ref = plan.as_ref();
       conjunct_li(&plan_ref, pred)
     };
-    let Ok(rewritten) = rewrite_expr(plan, pred, &slot_owner, &mut existing_li, &mut changed) else {
+    let Ok(rewritten) = rewrite_expr(plan, pred, &slot_owner, &mut existing_li, &mut changed)
+    else {
       continue;
     };
     if rewritten == pred {
@@ -402,8 +405,7 @@ fn is_cmp_or_range_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
       ..
     } => true,
     ExprNode::Or(left, right) | ExprNode::And(left, right) => {
-      is_cmp_or_range_expr(plan, *left, depth + 1)
-        && is_cmp_or_range_expr(plan, *right, depth + 1)
+      is_cmp_or_range_expr(plan, *left, depth + 1) && is_cmp_or_range_expr(plan, *right, depth + 1)
     }
     _ => false,
   }
@@ -532,15 +534,14 @@ fn collect_slot_owner(
 
 fn leaf_width(plan: &PlanRef<'_>, node: &PlanNode) -> usize {
   match node {
-    PlanNode::Scan(scan) => {
-      (scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len()
-    }
+    PlanNode::Scan(scan) => (scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len(),
     PlanNode::IndexScan(scan) => {
       (scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len()
     }
     PlanNode::Project { item_li, .. } => (item_li.end - item_li.start) as usize,
     PlanNode::Aggregate(agg) => {
-      (agg.group_li.end - agg.group_li.start) as usize + (agg.agg_li.end - agg.agg_li.start) as usize
+      (agg.group_li.end - agg.group_li.start) as usize
+        + (agg.agg_li.end - agg.agg_li.start) as usize
     }
     PlanNode::Window(win) => {
       win.input_col_len as usize + (win.window_li.end - win.window_li.start) as usize
@@ -549,9 +550,7 @@ fn leaf_width(plan: &PlanRef<'_>, node: &PlanNode) -> usize {
     PlanNode::TableFunc(tf) => tf.col_len as usize,
     PlanNode::ViewScan(view) => view.col_len as usize,
     PlanNode::SysViewScan(view) => view.col_len as usize,
-    PlanNode::SetOp { left, .. } => plan
-      .node(*left)
-      .map_or(0, |child| leaf_width(plan, child)),
+    PlanNode::SetOp { left, .. } => plan.node(*left).map_or(0, |child| leaf_width(plan, child)),
     _ => 0,
   }
 }
@@ -644,10 +643,9 @@ fn is_safe_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
           .arg_slice(arg_li.clone())
           .is_some_and(|arg_li| arg_li.iter().all(|&arg| child_safe(arg)))
     }
-    ExprNode::Case { .. }
-    | ExprNode::Coalesce(_)
-    | ExprNode::NullIf(..)
-    | ExprNode::SqlUdf(_) => false,
+    ExprNode::Case { .. } | ExprNode::Coalesce(_) | ExprNode::NullIf(..) | ExprNode::SqlUdf(_) => {
+      false
+    }
   }
 }
 
@@ -679,9 +677,18 @@ fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
 
 fn encode_bound_key(value: &BoundValue, buf: &mut Vec<u8>) {
   match value {
-    BoundValue::Text(s) => { buf.push(0); push_bytes(buf, s.as_bytes()); }
-    BoundValue::Bytea(b) => { buf.push(1); push_bytes(buf, b); }
-    BoundValue::Numeric(s) => { buf.push(2); push_bytes(buf, s.as_bytes()); }
+    BoundValue::Text(s) => {
+      buf.push(0);
+      push_bytes(buf, s.as_bytes());
+    }
+    BoundValue::Bytea(b) => {
+      buf.push(1);
+      push_bytes(buf, b);
+    }
+    BoundValue::Numeric(s) => {
+      buf.push(2);
+      push_bytes(buf, s.as_bytes());
+    }
     BoundValue::Date(d) => push_tag(buf, 3, &d.to_le_bytes()),
     BoundValue::Timestamp(t) => push_tag(buf, 4, &t.to_le_bytes()),
     BoundValue::Interval(iv) => {
@@ -699,7 +706,9 @@ fn encode_arg_key(plan: &PlanRef<'_>, range: &Range<u32>, depth: u32, buf: &mut 
     return true;
   };
   push_tag(buf, 1, &(arg_li.len() as u32).to_le_bytes());
-  arg_li.iter().all(|&arg| encode_expr_key(plan, arg, depth, buf))
+  arg_li
+    .iter()
+    .all(|&arg| encode_expr_key(plan, arg, depth, buf))
 }
 
 fn encode_expr_key(plan: &PlanRef<'_>, id: ExprId, depth: u32, buf: &mut Vec<u8>) -> bool {
@@ -723,32 +732,102 @@ fn encode_expr_key(plan: &PlanRef<'_>, id: ExprId, depth: u32, buf: &mut Vec<u8>
     ExprNode::Uint8(v) => push_tag(buf, 9, &v.to_le_bytes()),
     ExprNode::Int128(v) => push_tag(buf, 10, &v.get().to_le_bytes()),
     ExprNode::Uint128(v) => push_tag(buf, 11, &v.get().to_le_bytes()),
-    ExprNode::Float4(v) if v.is_nan() => { buf.extend_from_slice(&[12, 1]); buf.extend_from_slice(&id.0.to_le_bytes()); }
-    ExprNode::Float4(v) => { buf.extend_from_slice(&[12, 0]); buf.extend_from_slice(&(if *v == 0.0 { 0.0_f32 } else { *v }).to_bits().to_le_bytes()); }
-    ExprNode::Float8(v) if v.is_nan() => { buf.extend_from_slice(&[13, 1]); buf.extend_from_slice(&id.0.to_le_bytes()); }
-    ExprNode::Float8(v) => { buf.extend_from_slice(&[13, 0]); buf.extend_from_slice(&(if *v == 0.0 { 0.0_f64 } else { *v }).to_bits().to_le_bytes()); }
-    ExprNode::Text(s) => { buf.push(14); push_bytes(buf, s.as_bytes()); }
-    ExprNode::Bytea(b) => { buf.push(15); push_bytes(buf, b); }
+    ExprNode::Float4(v) if v.is_nan() => {
+      buf.extend_from_slice(&[12, 1]);
+      buf.extend_from_slice(&id.0.to_le_bytes());
+    }
+    ExprNode::Float4(v) => {
+      buf.extend_from_slice(&[12, 0]);
+      buf.extend_from_slice(
+        &(if *v == 0.0 { 0.0_f32 } else { *v })
+          .to_bits()
+          .to_le_bytes(),
+      );
+    }
+    ExprNode::Float8(v) if v.is_nan() => {
+      buf.extend_from_slice(&[13, 1]);
+      buf.extend_from_slice(&id.0.to_le_bytes());
+    }
+    ExprNode::Float8(v) => {
+      buf.extend_from_slice(&[13, 0]);
+      buf.extend_from_slice(
+        &(if *v == 0.0 { 0.0_f64 } else { *v })
+          .to_bits()
+          .to_le_bytes(),
+      );
+    }
+    ExprNode::Text(s) => {
+      buf.push(14);
+      push_bytes(buf, s.as_bytes());
+    }
+    ExprNode::Bytea(b) => {
+      buf.push(15);
+      push_bytes(buf, b);
+    }
     ExprNode::Uuid(u) => push_tag(buf, 16, u),
     ExprNode::Column(c) => push_tag(buf, 17, &c.to_le_bytes()),
     ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize) {
-      Some(Slot::Literal(lit)) => { buf.extend_from_slice(&[18, 1]); encode_bound_key(lit, buf); }
-      _ => { buf.extend_from_slice(&[18, 0]); buf.extend_from_slice(&slot.to_le_bytes()); }
+      Some(Slot::Literal(lit)) => {
+        buf.extend_from_slice(&[18, 1]);
+        encode_bound_key(lit, buf);
+      }
+      _ => {
+        buf.extend_from_slice(&[18, 0]);
+        buf.extend_from_slice(&slot.to_le_bytes());
+      }
     },
-    ExprNode::Unary { op, arg } => { buf.extend_from_slice(&[19, *op as u8]); return encode_expr_key(plan, *arg, next, buf); }
-    ExprNode::Binary { op, left, right } => { buf.extend_from_slice(&[20, *op as u8]); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
-    ExprNode::And(left, right) => { buf.push(21); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
-    ExprNode::Or(left, right) => { buf.push(22); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
-    ExprNode::Not(arg) => { buf.push(23); return encode_expr_key(plan, *arg, next, buf); }
-    ExprNode::IsDistinct { left, right, negated } => { buf.extend_from_slice(&[24, u8::from(*negated)]); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
-    ExprNode::Case { when_li, default } => { buf.push(25); return encode_expr_key(plan, *default, next, buf) && encode_arg_key(plan, when_li, next, buf); }
-    ExprNode::Coalesce(range) => { buf.push(26); return encode_arg_key(plan, range, next, buf); }
-    ExprNode::NullIf(left, right) => { buf.push(27); return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf); }
-    ExprNode::Cast { arg, to, type_mod } => { push_tag(buf, 28, &to.type_id().to_le_bytes()); buf.extend_from_slice(&type_mod.to_le_bytes()); return encode_expr_key(plan, *arg, next, buf); }
+    ExprNode::Unary { op, arg } => {
+      buf.extend_from_slice(&[19, *op as u8]);
+      return encode_expr_key(plan, *arg, next, buf);
+    }
+    ExprNode::Binary { op, left, right } => {
+      buf.extend_from_slice(&[20, *op as u8]);
+      return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf);
+    }
+    ExprNode::And(left, right) => {
+      buf.push(21);
+      return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf);
+    }
+    ExprNode::Or(left, right) => {
+      buf.push(22);
+      return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf);
+    }
+    ExprNode::Not(arg) => {
+      buf.push(23);
+      return encode_expr_key(plan, *arg, next, buf);
+    }
+    ExprNode::IsDistinct {
+      left,
+      right,
+      negated,
+    } => {
+      buf.extend_from_slice(&[24, u8::from(*negated)]);
+      return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf);
+    }
+    ExprNode::Case { when_li, default } => {
+      buf.push(25);
+      return encode_expr_key(plan, *default, next, buf)
+        && encode_arg_key(plan, when_li, next, buf);
+    }
+    ExprNode::Coalesce(range) => {
+      buf.push(26);
+      return encode_arg_key(plan, range, next, buf);
+    }
+    ExprNode::NullIf(left, right) => {
+      buf.push(27);
+      return encode_expr_key(plan, *left, next, buf) && encode_expr_key(plan, *right, next, buf);
+    }
+    ExprNode::Cast { arg, to, type_mod } => {
+      push_tag(buf, 28, &to.type_id().to_le_bytes());
+      buf.extend_from_slice(&type_mod.to_le_bytes());
+      return encode_expr_key(plan, *arg, next, buf);
+    }
     ExprNode::FuncCall { id: func, arg_li } => {
       buf.push(29);
       push_bytes(buf, func.sql_name().as_bytes());
-      if let FuncId::SqlUdf(rid) = func { buf.extend_from_slice(&rid.get().to_le_bytes()); }
+      if let FuncId::SqlUdf(rid) = func {
+        buf.extend_from_slice(&rid.get().to_le_bytes());
+      }
       return encode_arg_key(plan, arg_li, next, buf);
     }
     ExprNode::SqlUdf(rid) => push_tag(buf, 30, &rid.get().to_le_bytes()),

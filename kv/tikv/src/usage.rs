@@ -13,8 +13,8 @@ use anydb_kv_proto::kvrpcpb::ExecDetailsV2;
 /// figure takes a snapshot before the statement and subtracts it afterwards.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RpcUsage {
-  /// TiKV CPU time in nanoseconds.
-  pub tikv_cpu_ns: u64,
+  /// Versions processed by read requests.
+  pub read_row_cnt: u64,
   /// Versions processed by scans.
   pub processed_key_cnt: u64,
   /// Bytes of processed versions.
@@ -27,7 +27,7 @@ impl RpcUsage {
   /// Adds one request's counters.
   #[inline]
   pub fn add(&mut self, other: Self) {
-    self.tikv_cpu_ns = self.tikv_cpu_ns.saturating_add(other.tikv_cpu_ns);
+    self.read_row_cnt = self.read_row_cnt.saturating_add(other.read_row_cnt);
     self.processed_key_cnt = self
       .processed_key_cnt
       .saturating_add(other.processed_key_cnt);
@@ -40,7 +40,7 @@ impl RpcUsage {
   /// Whether every counter is zero.
   #[inline]
   pub const fn is_zero(self) -> bool {
-    self.tikv_cpu_ns == 0
+    self.read_row_cnt == 0
       && self.processed_key_cnt == 0
       && self.processed_byte_cnt == 0
       && self.write_byte_cnt == 0
@@ -57,10 +57,8 @@ impl RpcUsage {
     let Some(details) = details else {
       return;
     };
-    if let Some(time) = details.time_detail_v2 {
-      self.tikv_cpu_ns = self.tikv_cpu_ns.saturating_add(time.process_wall_time_ns);
-    }
     if let Some(scan) = details.scan_detail_v2 {
+      self.read_row_cnt = self.read_row_cnt.saturating_add(scan.processed_version);
       self.processed_key_cnt = self
         .processed_key_cnt
         .saturating_add(scan.processed_version);
@@ -68,9 +66,21 @@ impl RpcUsage {
         .processed_byte_cnt
         .saturating_add(scan.processed_version_size);
     }
-    if let Some(write) = details.write_detail {
-      self.tikv_cpu_ns = self.tikv_cpu_ns.saturating_add(write.process_nano);
+  }
+
+  /// Adds cache-hit read rows to these counters.
+  #[inline]
+  pub fn add_read_rows(&mut self, row_cnt: u64) {
+    self.read_row_cnt = self.read_row_cnt.saturating_add(row_cnt);
+  }
+
+  /// Adds read rows only when the request belongs to an org bill.
+  #[inline]
+  pub fn add_billed_read_rows(&mut self, request_source: Option<&str>, row_cnt: u64) {
+    if is_internal(request_source) {
+      return;
     }
+    self.add_read_rows(row_cnt);
   }
 
   /// Records value bytes of a write request.

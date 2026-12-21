@@ -481,6 +481,45 @@ impl<'a> PlanRef<'a> {
       .unwrap_or(false)
   }
 
+  /// Whether any expression node in the subtree rooted at `root` is set-returning.
+  pub fn expr_contains_srf(&self, root: ExprId) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+      if self.is_set_returning(id) {
+        return true;
+      }
+      let Some(node) = self.expr.node(id) else {
+        continue;
+      };
+      match node {
+        ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+          stack.push(*arg);
+        }
+        ExprNode::Binary { left, right, .. }
+        | ExprNode::And(left, right)
+        | ExprNode::Or(left, right)
+        | ExprNode::IsDistinct { left, right, .. }
+        | ExprNode::NullIf(left, right) => {
+          stack.push(*left);
+          stack.push(*right);
+        }
+        ExprNode::Case { when_li, default } => {
+          stack.push(*default);
+          if let Some(arg_li) = self.expr.arg_slice(when_li.clone()) {
+            stack.extend(arg_li.iter().copied());
+          }
+        }
+        ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+          if let Some(arg_li) = self.expr.arg_slice(range.clone()) {
+            stack.extend(arg_li.iter().copied());
+          }
+        }
+        _ => {}
+      }
+    }
+    false
+  }
+
   /// Borrows a plan node.
   #[inline]
   pub fn node(&self, id: PlanId) -> Option<&'a PlanNode> {

@@ -178,6 +178,27 @@ pub enum InvalidationKey {
 }
 
 impl InvalidationKey {
+  /// Organization whose cache interest gates delivery of this invalidation.
+  ///
+  /// Control-plane keys without an organization identity are node-wide and
+  /// must reach every worker core.
+  #[inline]
+  pub const fn routing_org_id(self) -> Option<OrgId> {
+    match self {
+      Self::Table { org_id, .. }
+      | Self::Database { org_id, .. }
+      | Self::DatabaseDropped { org_id, .. }
+      | Self::Schema { org_id, .. }
+      | Self::Org { org_id }
+      | Self::OrgRevoked { org_id, .. }
+      | Self::AutoId { org_id, .. }
+      | Self::Partition { org_id, .. }
+      | Self::Stats { org_id, .. }
+      | Self::TableLock { org_id, .. } => Some(org_id),
+      Self::All | Self::OrgName { .. } | Self::Advisory | Self::NodeLease => None,
+    }
+  }
+
   /// Whether this key revokes organization access for one engine.
   #[inline]
   pub(crate) const fn is_org_revoked(self) -> bool {

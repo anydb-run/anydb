@@ -281,11 +281,7 @@ pub fn spawn_signal_fanout(stop: Shutdown, stop_tx_li: Vec<StopTx>) {
 }
 
 /// Bridges the external stop source and this worker's internal stop bus.
-pub fn spawn_stop_bridge(
-  stop: Shutdown,
-  internal: Option<StopRx>,
-  external: MAsyncRx<mpmc::Null>,
-) {
+pub fn spawn_stop_bridge(stop: Shutdown, internal: Option<StopRx>, external: MAsyncRx<mpmc::Null>) {
   spawn_local(async move {
     match internal {
       Some(rx) => {

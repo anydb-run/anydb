@@ -36,7 +36,10 @@ use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
 use hio::{Either, IoResult, JoinHandle, chan::oneshot, select, try_spawn_local};
 use hipstr::LocalHipStr;
 use prost::Message;
-use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
+use support::{
+  H2Server, bootstrap_channel, decode_query_region, encode, ok_header, query_region_resp,
+  send_query_reply, send_unary,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type RawRow = (Vec<u8>, Vec<u8>);
@@ -95,12 +98,23 @@ async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RouteP
     let (rx, tx) = stream.into_split();
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
+    let mut query_head: Option<u32> = None;
     loop {
       let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
         Either::Left(Ok(pair)) => pair,
         Either::Left(Err(_)) | Either::Right(_) => break,
       };
       let header = Some(ok_header());
+
+      if let Some(qreq) = decode_query_region(raw.as_slice()) {
+        let region_li = match handler(PdRequest::Region).await {
+          PdReply::Region(region) => region.map(|region| *region).into_iter().collect(),
+          PdReply::Scan(region_li) => region_li,
+        };
+        let resp = query_region_resp(&qreq, region_li);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+        continue;
+      }
       if let Ok(scan) = BatchScanRegionsRequest::decode(raw.as_slice())
         && !scan.range_li.is_empty()
       {

@@ -46,7 +46,11 @@ pub(super) fn derive_transitive_eq_li(
   {
     let plan_ref = plan.as_ref();
     for &(expr, leaf_a, leaf_b) in pair_pred_li {
-      let Some(ExprNode::Binary { op: BinaryOp::Eq, left, right }) = plan_ref.expr.node(expr)
+      let Some(ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+      }) = plan_ref.expr.node(expr)
       else {
         continue;
       };
@@ -68,8 +72,22 @@ pub(super) fn derive_transitive_eq_li(
       if l_leaf == r_leaf || (l_leaf.min(r_leaf), l_leaf.max(r_leaf)) != (leaf_a, leaf_b) {
         continue;
       }
-      let li = register_eq_node(&mut slot_to_node, &mut node_li, &mut parent, l_leaf, *ls, l_ty);
-      let ri = register_eq_node(&mut slot_to_node, &mut node_li, &mut parent, r_leaf, *rs, r_ty);
+      let li = register_eq_node(
+        &mut slot_to_node,
+        &mut node_li,
+        &mut parent,
+        l_leaf,
+        *ls,
+        l_ty,
+      );
+      let ri = register_eq_node(
+        &mut slot_to_node,
+        &mut node_li,
+        &mut parent,
+        r_leaf,
+        *rs,
+        r_ty,
+      );
       union_eq(&mut parent, li, ri);
       raw_edge_li.push((li, leaf_a, leaf_b));
     }
@@ -78,7 +96,7 @@ pub(super) fn derive_transitive_eq_li(
   let mut class_map: HashMap<usize, EqClass> = HashMap::new();
   for (idx, &info) in node_li.iter().enumerate() {
     let entry = class_map.entry(find_eq(&mut parent, idx)).or_default();
-    if !entry.0.iter().any(|&(leaf, _, _)| leaf == info.0) {
+    if !entry.0.iter().any(|&(leaf, ..)| leaf == info.0) {
       entry.0.push(info);
     }
   }
@@ -94,7 +112,9 @@ pub(super) fn derive_transitive_eq_li(
   let mut root_li: Vec<usize> = class_map.keys().copied().collect();
   root_li.sort_unstable();
   for root in root_li {
-    let Some((mut rep_li, existing_set)) = class_map.remove(&root) else { continue };
+    let Some((mut rep_li, existing_set)) = class_map.remove(&root) else {
+      continue;
+    };
     if rep_li.len() < 3 || rep_li.len() > MAX_CLOSURE_LEAF {
       continue;
     }
@@ -102,7 +122,7 @@ pub(super) fn derive_transitive_eq_li(
       class_bit_map.insert(root, 1u64 << next_bit);
       next_bit = next_bit.saturating_add(1);
     }
-    rep_li.sort_unstable_by_key(|&(leaf, _, _)| leaf);
+    rep_li.sort_unstable_by_key(|&(leaf, ..)| leaf);
     for (i, &(la, slot_a, ty_a)) in rep_li.iter().enumerate() {
       for &(lb, slot_b, ty_b) in &rep_li[i + 1..] {
         if existing_set.contains(&(la, lb)) {
@@ -114,7 +134,14 @@ pub(super) fn derive_transitive_eq_li(
         ) else {
           continue;
         };
-        if let Ok(eq) = plan.push_expr(ExprNode::Binary { op: BinaryOp::Eq, left, right }, BOOL_TY) {
+        if let Ok(eq) = plan.push_expr(
+          ExprNode::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+          },
+          BOOL_TY,
+        ) {
           derived_li.push((eq, la, lb));
         }
       }
@@ -126,11 +153,16 @@ pub(super) fn derive_transitive_eq_li(
       slot_class_map.insert(key, bit);
     }
   }
-  TransitiveEqOut { derived_li, slot_class_map }
+  TransitiveEqOut {
+    derived_li,
+    slot_class_map,
+  }
 }
 
 fn slot_leaf_idx(leaf_span_li: &[(usize, usize)], slot: usize) -> Option<usize> {
-  leaf_span_li.iter().position(|&(start, end)| slot >= start && slot < end)
+  leaf_span_li
+    .iter()
+    .position(|&(start, end)| slot >= start && slot < end)
 }
 
 fn register_eq_node(

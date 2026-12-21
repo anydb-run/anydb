@@ -257,7 +257,6 @@ pub(super) fn key_datum<'a>(col_ty: SqlType, value: &'a RangeValue) -> Option<Ke
   }
 }
 
-
 pub(super) const fn is_int_type(ty: SqlType) -> bool {
   matches!(
     ty,
@@ -276,7 +275,6 @@ const fn is_float_type(ty: SqlType) -> bool {
   matches!(ty, SqlType::Float4 | SqlType::Float8)
 }
 
-
 /// Whether one key column encodes as a tag byte plus one ordered 64-bit tail.
 pub(super) const fn is_fixed_tail_type(ty: SqlType) -> bool {
   matches!(
@@ -291,7 +289,6 @@ pub(super) const fn is_fixed_tail_type(ty: SqlType) -> bool {
       | SqlType::Year
   )
 }
-
 
 pub(super) const fn signed_int_rank(ty: SqlType) -> Option<u8> {
   match ty {

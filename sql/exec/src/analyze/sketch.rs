@@ -1,3 +1,6 @@
+use anydb_base::TimeoutBudget;
+use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, Catalog, scan_range_page};
+
 /// One half-open logical key range.
 type KeyPair = (Vec<u8>, Vec<u8>);
 
@@ -389,16 +392,71 @@ impl<B: KvClient> ExecutorMeta for AnalyzeExec<B> {
 /// followed by unsigned big-endian org, database, table and column
 /// identifiers. [`TABLE_STAT_COL`] encodes the table-level summary as
 /// `u64::MAX` because column identifiers never reach that value.
-pub fn stats_key(org_id: OrgId, db_id: DatabaseId, table_id: i64, column_id: i64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(49);
+pub fn stats_table_prefix(org_id: OrgId, db_id: DatabaseId, table_id: i64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(35);
   out.push(b't');
   out.extend_from_slice(&encode_i64(SYS_STATS));
   out.extend_from_slice(b"_r");
   out.extend_from_slice(&org_id.get().to_be_bytes());
   out.extend_from_slice(&db_id.get().to_be_bytes());
   out.extend_from_slice(&u64::try_from(table_id).unwrap_or(u64::MAX).to_be_bytes());
+  out
+}
+
+pub fn stats_key(org_id: OrgId, db_id: DatabaseId, table_id: i64, column_id: i64) -> Vec<u8> {
+  let mut out = stats_table_prefix(org_id, db_id, table_id);
   out.extend_from_slice(&u64::try_from(column_id).unwrap_or(u64::MAX).to_be_bytes());
   out
+}
+
+/// Deletes every `SYS_STATS` row whose key starts with one physical table's
+/// prefix, covering the table summary and all column keys before batch delete.
+pub async fn delete_stats_table<B: KvClient>(
+  catalog: &Catalog<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  table_id: i64,
+  budget: TimeoutBudget,
+) -> Result<()> {
+  let mut begin = stats_table_prefix(org_id, db_id, table_id);
+  let Some(end) = strinc(&begin) else {
+    return Err(Error::Analyze("SYS_STATS table prefix has no successor"));
+  };
+  let ts = catalog.backend().tso().await?;
+  loop {
+    let (pair_li, next) = scan_range_page(
+      catalog.backend(),
+      begin.clone(),
+      end.clone(),
+      ts,
+      CATALOG_SCAN_PAGE_ROW_MAX,
+      budget,
+    )
+    .await?;
+    if pair_li.is_empty() {
+      break;
+    }
+    let key_li: Vec<Vec<u8>> = pair_li.into_iter().map(|(key, _)| key).collect();
+    catalog.delete_raw_li(&key_li, budget).await?;
+    let Some(next) = next else {
+      break;
+    };
+    begin = next;
+  }
+  Ok(())
+}
+
+impl AnalyzeResp {
+  /// Deletes all `SYS_STATS` rows of one retired physical table.
+  pub async fn delete_table_stats<B: KvClient>(
+    catalog: &Catalog<B>,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    table_id: i64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    delete_stats_table(catalog, org_id, db_id, table_id, budget).await
+  }
 }
 
 /// Encodes one statistics payload.

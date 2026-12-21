@@ -5,12 +5,12 @@
 //! [`TiKvGinStore`] is the production adapter over one [`SqlTxn`].
 
 use core::future::Future;
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{DatabaseId, Error as AnydbBaseError, IndexId, OrgId, TimeoutBudget, TimeoutKind};
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_store::{Assertion, SqlTxn};
+use anydb_store::{Assertion, SqlTxn, sidecar_object_byte};
 
 use crate::{
   KvPair,
@@ -227,13 +227,17 @@ pub trait GinStore {
 /// One TiKV SQL transaction presented as a [`GinStore`].
 pub struct TiKvGinStore<'a, B: KvClient = TiKvClient> {
   txn: &'a mut SqlTxn<B>,
+  seen: BTreeMap<Vec<u8>, Option<u64>>,
 }
 
 impl<'a, B: KvClient> TiKvGinStore<'a, B> {
   /// Wraps one open transaction.
   #[inline]
   pub fn new(txn: &'a mut SqlTxn<B>) -> Self {
-    Self { txn }
+    Self {
+      txn,
+      seen: BTreeMap::new(),
+    }
   }
 
   /// Borrows the wrapped transaction.
@@ -251,12 +255,44 @@ impl<B: KvClient> TiKvGinStore<'_, B> {
     self.txn.set_budget(budget);
     Ok(())
   }
+
+  /// Tracks one observed or written value width so the next transition is exact.
+  fn remember(&mut self, key: &[u8], width: Option<u64>) {
+    self.seen.insert(key.to_vec(), width);
+  }
+
+  /// Takes the last value width observed for `key` inside this adapter.
+  fn before_width(&self, key: &[u8]) -> Option<u64> {
+    self.seen.get(key).copied().flatten()
+  }
+
+  /// Records one put transition after the transaction accepted the write.
+  fn record_put(&mut self, key: &[u8], before: Option<u64>, value: &[u8]) {
+    let after = sidecar_object_byte(key, value);
+    let delta = i64::try_from(after)
+      .unwrap_or(i64::MAX)
+      .saturating_sub(i64::try_from(before.unwrap_or(0)).unwrap_or(i64::MAX));
+    self.txn.record_sidecar_delta(delta);
+    self.remember(key, Some(after));
+  }
+
+  /// Records one delete transition after the transaction accepted the delete.
+  fn record_delete(&mut self, key: &[u8], before: Option<u64>) {
+    let delta = i64::try_from(before.unwrap_or(0))
+      .unwrap_or(i64::MAX)
+      .saturating_neg();
+    self.txn.record_sidecar_delta(delta);
+    self.remember(key, None);
+  }
 }
 
 impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
   async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
     self.arm(budget)?;
-    self.txn.get(key).await.map_err(Error::from)
+    let value = self.txn.get(key).await.map_err(Error::from)?;
+    let width = value.as_deref().map(|raw| sidecar_object_byte(key, raw));
+    self.remember(key, width);
+    Ok(value)
   }
 
   async fn batch_get(
@@ -265,12 +301,22 @@ impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<Option<Vec<u8>>>> {
     self.arm(budget)?;
-    self.txn.batch_get(key_li).await.map_err(Error::from)
+    let value_li = self.txn.batch_get(key_li).await.map_err(Error::from)?;
+    for (key, value) in key_li.iter().zip(value_li.iter()) {
+      let width = value
+        .as_deref()
+        .map(|raw| sidecar_object_byte(key, raw));
+      self.remember(key, width);
+    }
+    Ok(value_li)
   }
 
   async fn put(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> Result<()> {
     self.arm(budget)?;
-    self.txn.put(key, value).map_err(Error::from)
+    let before = self.before_width(key);
+    self.txn.put(key, value).map_err(Error::from)?;
+    self.record_put(key, before, value);
+    Ok(())
   }
 
   async fn put_with_assertion(
@@ -281,15 +327,21 @@ impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.arm(budget)?;
+    let before = self.before_width(key);
     self
       .txn
       .put_with_assertion(key, value, assertion)
-      .map_err(Error::from)
+      .map_err(Error::from)?;
+    self.record_put(key, before, value);
+    Ok(())
   }
 
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<()> {
     self.arm(budget)?;
-    self.txn.delete(key).map_err(Error::from)
+    let before = self.before_width(key);
+    self.txn.delete(key).map_err(Error::from)?;
+    self.record_delete(key, before);
+    Ok(())
   }
 
   async fn delete_with_assertion(
@@ -299,10 +351,13 @@ impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.arm(budget)?;
+    let before = self.before_width(key);
     self
       .txn
       .delete_with_assertion(key, assertion)
-      .map_err(Error::from)
+      .map_err(Error::from)?;
+    self.record_delete(key, before);
+    Ok(())
   }
 
   async fn scan(
@@ -313,11 +368,15 @@ impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<KvPair>> {
     self.arm(budget)?;
-    self
+    let pair_li = self
       .txn
       .scan(begin, end.unwrap_or_default(), limit)
       .await
-      .map_err(Error::from)
+      .map_err(Error::from)?;
+    for (key, value) in &pair_li {
+      self.remember(key, Some(sidecar_object_byte(key, value)));
+    }
+    Ok(pair_li)
   }
 }
 

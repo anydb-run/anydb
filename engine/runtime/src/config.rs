@@ -13,7 +13,7 @@ use anydb_base::{KeyspaceId, TimeoutCeiling};
 /// The runtime does not redefine the backoff fields: `anydb_kv::RetryCfg` is
 /// the single source, so a reconnect schedule and a request retry can never
 /// drift apart.
-pub use anydb_kv::{CoprCacheCfg, RetryCfg, RetryCfg as BackoffCfg};
+pub use anydb_kv::{CoprCacheCfg, KeyspaceCodec, RetryCfg, RetryCfg as BackoffCfg};
 use anydb_net::TlsMode;
 
 use crate::error::{Error, Result};
@@ -29,15 +29,21 @@ pub const DEFAULT_PAGING_MIN: usize = 64;
 /// Rows requested once the paging ramp reaches its ceiling.
 pub const DEFAULT_PAGING_MAX: usize = 1024;
 /// Default interval between two usage flushes.
-pub const DEFAULT_USAGE_FLUSH_MS: u64 = 60_000;
+pub const DEFAULT_USAGE_FLUSH_MS: u64 = 120_000;
 /// Hourly usage buckets kept online.
 pub const DEFAULT_USAGE_HOURLY_RETENTION_DAY: u32 = 90;
-/// Daily usage buckets kept online.
-pub const DEFAULT_USAGE_DAILY_RETENTION_MONTH: u32 = 24;
 /// Default TiKV resource group of user traffic.
 pub const DEFAULT_RESOURCE_GROUP_EXTERNAL: &str = "anydb_external";
 /// Default TiKV resource group of internal maintenance traffic.
 pub const DEFAULT_RESOURCE_GROUP_INTERNAL: &str = "anydb_internal";
+/// Default TiKV resource group of priority OLTP traffic.
+pub const DEFAULT_RESOURCE_GROUP_OLTP_HIGH: &str = "anydb_oltp_high";
+/// Default TiKV resource group of large scans, aggregation and bulk loads.
+pub const DEFAULT_RESOURCE_GROUP_OLAP_BATCH: &str = "anydb_olap_batch";
+/// Default TiKV resource group of throttled noisy-tenant traffic.
+pub const DEFAULT_RESOURCE_GROUP_THROTTLED: &str = "anydb_throttled";
+/// Default TiKV resource group of background DDL, GC and backfill work.
+pub const DEFAULT_RESOURCE_GROUP_INTERNAL_BG: &str = "anydb_internal_bg";
 /// Resource group reserved by TiKV; configuration must never fall back to it.
 const RESERVED_RESOURCE_GROUP: &str = "default";
 
@@ -48,16 +54,32 @@ pub enum TrafficClass {
   External,
   /// Internal background work such as GC, sync and maintenance.
   Internal,
+  /// Interactive priority OLTP work.
+  OltpHigh,
+  /// Standard OLTP work.
+  OltpStd,
+  /// Large scans, aggregation and bulk loads.
+  OlapBatch,
+  /// Throttled noisy-tenant work.
+  Throttled,
+  /// Internal metadata maintenance.
+  InternalMeta,
+  /// Internal DDL, GC and backfill work.
+  InternalBg,
 }
 
-/// Validated pair of dedicated TiKV resource groups.
+/// Validated fixed bounded pool of dedicated TiKV resource groups.
 ///
 /// The policy is built only from server configuration and exposes no setter,
 /// so a client protocol parameter cannot override the group of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceGroupPolicy {
   external: String,
+  oltp_high: String,
+  olap_batch: String,
+  throttled: String,
   internal: String,
+  internal_bg: String,
 }
 
 impl ResourceGroupPolicy {
@@ -68,17 +90,58 @@ impl ResourceGroupPolicy {
   /// Returns [`Error::Config`] when a name is empty, names the reserved
   /// `default` group or when both traffic classes share one group.
   pub fn new(external: &str, internal: &str) -> Result<Self> {
-    let external = check_resource_group("resource_group_external", external)?;
-    let internal = check_resource_group("resource_group_internal", internal)?;
-    if external == internal {
-      return Err(Error::config(
-        "resource_group_external and resource_group_internal must be distinct",
-      ));
+    Self::from_fields(
+      external,
+      DEFAULT_RESOURCE_GROUP_OLTP_HIGH,
+      DEFAULT_RESOURCE_GROUP_OLAP_BATCH,
+      DEFAULT_RESOURCE_GROUP_THROTTLED,
+      internal,
+      DEFAULT_RESOURCE_GROUP_INTERNAL_BG,
+    )
+  }
+
+  /// Validates the six bounded resource groups of the layered policy.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Config`] when a name is empty, names the reserved
+  /// `default` group or when two traffic layers share one group.
+  pub fn from_fields(
+    external: &str,
+    oltp_high: &str,
+    olap_batch: &str,
+    throttled: &str,
+    internal: &str,
+    internal_bg: &str,
+  ) -> Result<Self> {
+    let field_li = [
+      ("resource_group_external", external),
+      ("resource_group_oltp_high", oltp_high),
+      ("resource_group_olap_batch", olap_batch),
+      ("resource_group_throttled", throttled),
+      ("resource_group_internal", internal),
+      ("resource_group_internal_bg", internal_bg),
+    ];
+    let mut name_li = [""; 6];
+    for (idx, (field, name)) in field_li.iter().enumerate() {
+      let name = check_resource_group(field, name)?;
+      if let Some(prev) = name_li[..idx].iter().find(|prev| **prev == name) {
+        return Err(Error::config(format!(
+          "{field} conflicts with `{prev}`; every resource group must be distinct"
+        )));
+      }
+      name_li[idx] = name;
     }
-    Ok(Self {
-      external: external.to_owned(),
-      internal: internal.to_owned(),
-    })
+    let policy = Self {
+      external: name_li[0].to_owned(),
+      oltp_high: name_li[1].to_owned(),
+      olap_batch: name_li[2].to_owned(),
+      throttled: name_li[3].to_owned(),
+      internal: name_li[4].to_owned(),
+      internal_bg: name_li[5].to_owned(),
+    };
+    KeyspaceCodec::register_layered_resource_groups(policy.layered_groups());
+    Ok(policy)
   }
 
   /// Resource group of user traffic.
@@ -93,12 +156,65 @@ impl ResourceGroupPolicy {
     &self.internal
   }
 
+  /// Resource group of priority OLTP traffic.
+  #[inline]
+  pub fn oltp_high(&self) -> &str {
+    &self.oltp_high
+  }
+
+  /// Resource group of standard OLTP traffic.
+  #[inline]
+  pub fn oltp_std(&self) -> &str {
+    &self.external
+  }
+
+  /// Resource group of large scans, aggregation and bulk loads.
+  #[inline]
+  pub fn olap_batch(&self) -> &str {
+    &self.olap_batch
+  }
+
+  /// Resource group of throttled noisy-tenant traffic.
+  #[inline]
+  pub fn throttled(&self) -> &str {
+    &self.throttled
+  }
+
+  /// Resource group of internal metadata maintenance.
+  #[inline]
+  pub fn internal_meta(&self) -> &str {
+    &self.internal
+  }
+
+  /// Resource group of internal DDL, GC and backfill work.
+  #[inline]
+  pub fn internal_bg(&self) -> &str {
+    &self.internal_bg
+  }
+
+  /// All six resource groups in registry layer order.
+  #[inline]
+  pub fn layered_groups(&self) -> [&str; 6] {
+    [
+      self.oltp_high(),
+      self.oltp_std(),
+      self.olap_batch(),
+      self.throttled(),
+      self.internal_meta(),
+      self.internal_bg(),
+    ]
+  }
+
   /// Resource group of one traffic class.
   #[inline]
   pub fn group(&self, class: TrafficClass) -> &str {
     match class {
-      TrafficClass::External => self.external(),
-      TrafficClass::Internal => self.internal(),
+      TrafficClass::External | TrafficClass::OltpStd => self.oltp_std(),
+      TrafficClass::Internal | TrafficClass::InternalMeta => self.internal_meta(),
+      TrafficClass::OltpHigh => self.oltp_high(),
+      TrafficClass::OlapBatch => self.olap_batch(),
+      TrafficClass::Throttled => self.throttled(),
+      TrafficClass::InternalBg => self.internal_bg(),
     }
   }
 }
@@ -190,8 +306,16 @@ pub struct AnyDbConfig {
   pub enable_rc_check_ts: bool,
   /// TiKV resource group of user traffic.
   pub resource_group_external: String,
+  /// TiKV resource group of priority OLTP traffic.
+  pub resource_group_oltp_high: String,
+  /// TiKV resource group of large scans, aggregation and bulk loads.
+  pub resource_group_olap_batch: String,
+  /// TiKV resource group of throttled noisy-tenant traffic.
+  pub resource_group_throttled: String,
   /// TiKV resource group of internal maintenance traffic.
   pub resource_group_internal: String,
+  /// TiKV resource group of background DDL, GC and backfill work.
+  pub resource_group_internal_bg: String,
   /// Retry and reconnect backoff policy.
   pub backoff_cfg: BackoffCfg,
   /// Creation-time template for `CREATE ORG`; zero means unlimited.
@@ -219,8 +343,6 @@ pub struct AnyDbConfig {
   pub usage_flush_interval_ms: u64,
   /// Hourly usage retention in days.
   pub usage_hourly_retention_day: u32,
-  /// Daily usage retention in months.
-  pub usage_daily_retention_month: u32,
 }
 
 impl Default for AnyDbConfig {
@@ -243,7 +365,11 @@ impl Default for AnyDbConfig {
       replica_read_busy_threshold_ms: 100,
       enable_rc_check_ts: true,
       resource_group_external: String::from(DEFAULT_RESOURCE_GROUP_EXTERNAL),
+      resource_group_oltp_high: String::from(DEFAULT_RESOURCE_GROUP_OLTP_HIGH),
+      resource_group_olap_batch: String::from(DEFAULT_RESOURCE_GROUP_OLAP_BATCH),
+      resource_group_throttled: String::from(DEFAULT_RESOURCE_GROUP_THROTTLED),
       resource_group_internal: String::from(DEFAULT_RESOURCE_GROUP_INTERNAL),
+      resource_group_internal_bg: String::from(DEFAULT_RESOURCE_GROUP_INTERNAL_BG),
       backoff_cfg: BackoffCfg::default(),
       default_org_timeout: TimeoutCeiling::default(),
       autoid: AutoIdCfg::default(),
@@ -256,7 +382,6 @@ impl Default for AnyDbConfig {
       grpc_compression: GrpcCompressionCfg::default(),
       usage_flush_interval_ms: DEFAULT_USAGE_FLUSH_MS,
       usage_hourly_retention_day: DEFAULT_USAGE_HOURLY_RETENTION_DAY,
-      usage_daily_retention_month: DEFAULT_USAGE_DAILY_RETENTION_MONTH,
     }
   }
 }
@@ -288,10 +413,20 @@ impl AnyDbConfig {
     if self.keyspace.is_empty() {
       return Err(Error::config("keyspace must not be empty"));
     }
-    let resource_group =
-      ResourceGroupPolicy::new(&self.resource_group_external, &self.resource_group_internal)?;
+    let resource_group = ResourceGroupPolicy::from_fields(
+      &self.resource_group_external,
+      &self.resource_group_oltp_high,
+      &self.resource_group_olap_batch,
+      &self.resource_group_throttled,
+      &self.resource_group_internal,
+      &self.resource_group_internal_bg,
+    )?;
     self.resource_group_external = resource_group.external().to_owned();
+    self.resource_group_oltp_high = resource_group.oltp_high().to_owned();
+    self.resource_group_olap_batch = resource_group.olap_batch().to_owned();
+    self.resource_group_throttled = resource_group.throttled().to_owned();
     self.resource_group_internal = resource_group.internal().to_owned();
+    self.resource_group_internal_bg = resource_group.internal_bg().to_owned();
     self.autoid.validate()?;
     if !self.copr_cache.is_valid() {
       return Err(Error::config(
@@ -320,7 +455,14 @@ impl AnyDbConfig {
   ///
   /// Returns [`Error::Config`] for an unusable resource group configuration.
   pub fn resource_group_policy(&self) -> Result<ResourceGroupPolicy> {
-    ResourceGroupPolicy::new(&self.resource_group_external, &self.resource_group_internal)
+    ResourceGroupPolicy::from_fields(
+      &self.resource_group_external,
+      &self.resource_group_oltp_high,
+      &self.resource_group_olap_batch,
+      &self.resource_group_throttled,
+      &self.resource_group_internal,
+      &self.resource_group_internal_bg,
+    )
   }
 
   /// Validated client-side coprocessor cache configuration.

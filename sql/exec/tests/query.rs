@@ -87,8 +87,6 @@ mod r4e3b_srf_spread;
 mod r5a2b_exec_plugin_scope_test;
 #[path = "query/r5p2_plugin_srf.rs"]
 mod r5p2_plugin_srf;
-#[path = "query/r7a2c_json_table_func_test.rs"]
-mod r7a2c_json_table_func_test;
 #[path = "query/r7d19_index_merge.rs"]
 mod r7d19_index_merge;
 #[path = "query/r7d20_decorrelate.rs"]

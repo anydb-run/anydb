@@ -56,8 +56,9 @@ fn reuse_scans(plan: &mut PlanIr, root: PlanId, ctx: &ReorderContext<'_>) -> boo
     let Some(out_ty) = scan_out_ty(&plan.as_ref(), &scan, ctx.stats) else {
       continue;
     };
-    if let Some(&canonical) =
-      canonical_li.iter().find(|&&other| scan_eq(&plan.as_ref(), other, &scan))
+    if let Some(&canonical) = canonical_li
+      .iter()
+      .find(|&&other| scan_eq(&plan.as_ref(), other, &scan))
     {
       replaced.insert(id, canonical);
       if !plan.cte_li.iter().any(|cte| cte.body == canonical) {
@@ -350,21 +351,16 @@ fn agg_item_eq(plan: &PlanRef<'_>, a_idx: u32, b_idx: u32) -> bool {
 
 fn sort_range_eq(plan: &PlanRef<'_>, a: Range<u32>, b: Range<u32>) -> bool {
   let (Some(a_slice), Some(b_slice)) = (
-    plan
-      .sort_key_li
-      .get(a.start as usize..a.end as usize),
-    plan
-      .sort_key_li
-      .get(b.start as usize..b.end as usize),
+    plan.sort_key_li.get(a.start as usize..a.end as usize),
+    plan.sort_key_li.get(b.start as usize..b.end as usize),
   ) else {
     return false;
   };
   a_slice.len() == b_slice.len()
-    && a_slice.iter().zip(b_slice).all(|(x, y)| {
-      x.dir == y.dir
-        && x.null_order == y.null_order
-        && expr_eq(plan, x.expr, y.expr)
-    })
+    && a_slice
+      .iter()
+      .zip(b_slice)
+      .all(|(x, y)| x.dir == y.dir && x.null_order == y.null_order && expr_eq(plan, x.expr, y.expr))
 }
 
 fn opt_expr_eq(plan: &PlanRef<'_>, a: Option<ExprId>, b: Option<ExprId>) -> bool {
@@ -396,10 +392,9 @@ fn expr_eq(plan: &PlanRef<'_>, a: ExprId, b: ExprId) -> bool {
       return false;
     };
     match (nx, ny) {
-      (
-        ExprNode::Unary { op: ao, arg: aa },
-        ExprNode::Unary { op: bo, arg: ba },
-      ) if ao == bo => stack.push((*aa, *ba)),
+      (ExprNode::Unary { op: ao, arg: aa }, ExprNode::Unary { op: bo, arg: ba }) if ao == bo => {
+        stack.push((*aa, *ba))
+      }
       (
         ExprNode::Binary {
           op: ao,
@@ -460,7 +455,10 @@ fn expr_eq(plan: &PlanRef<'_>, a: ExprId, b: ExprId) -> bool {
         stack.extend(a_args.iter().copied().zip(b_args.iter().copied()));
       }
       (ExprNode::Coalesce(ar), ExprNode::Coalesce(br)) => {
-        let (Some(a_args), Some(b_args)) = (plan.expr.arg_slice(ar.clone()), plan.expr.arg_slice(br.clone())) else {
+        let (Some(a_args), Some(b_args)) = (
+          plan.expr.arg_slice(ar.clone()),
+          plan.expr.arg_slice(br.clone()),
+        ) else {
           return false;
         };
         if a_args.len() != b_args.len() {
@@ -480,17 +478,13 @@ fn expr_eq(plan: &PlanRef<'_>, a: ExprId, b: ExprId) -> bool {
           type_mod: bm,
         },
       ) if at == bt && am == bm => stack.push((*aa, *ba)),
-      (
-        ExprNode::FuncCall {
-          id: af,
-          arg_li: ar,
-        },
-        ExprNode::FuncCall {
-          id: bf,
-          arg_li: br,
-        },
-      ) if af == bf => {
-        let (Some(a_args), Some(b_args)) = (plan.expr.arg_slice(ar.clone()), plan.expr.arg_slice(br.clone())) else {
+      (ExprNode::FuncCall { id: af, arg_li: ar }, ExprNode::FuncCall { id: bf, arg_li: br })
+        if af == bf =>
+      {
+        let (Some(a_args), Some(b_args)) = (
+          plan.expr.arg_slice(ar.clone()),
+          plan.expr.arg_slice(br.clone()),
+        ) else {
           return false;
         };
         if a_args.len() != b_args.len() {

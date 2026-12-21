@@ -5,8 +5,10 @@ use core::ops::Range;
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 
-use crate::ir::{PlanRef, Slot};
-use crate::opt::keyrange::is_lossless_widening_cast;
+use crate::{
+  ir::{PlanRef, Slot},
+  opt::keyrange::is_lossless_widening_cast,
+};
 
 /// Three-valued logic proof for an expression with a nullified column range.
 #[derive(Debug, Clone, Copy, Default)]

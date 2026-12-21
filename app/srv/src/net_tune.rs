@@ -8,7 +8,6 @@
 
 use core::time::Duration;
 
-use anydb_net::ListenerCfg;
 use anydb_pg_net::NetCfg;
 use hio::net::SockKeepAlive;
 
@@ -22,30 +21,6 @@ pub fn tune_tcp(net: &mut NetCfg) {
   net.tcp_defer_accept = Some(DEFER_ACCEPT_SEC);
   net.keep_alive = Some(keep_alive());
   net.tcp_user_timeout = Some(TCP_USER_TIMEOUT);
-}
-
-/// Protocol-independent listener tuning used by the non-PostgreSQL engines.
-#[must_use]
-pub fn listener_cfg() -> ListenerCfg {
-  ListenerCfg {
-    nodelay: true,
-    tcp_defer_accept: Some(DEFER_ACCEPT_SEC),
-    keep_alive: Some(keep_alive()),
-    tcp_user_timeout: Some(TCP_USER_TIMEOUT),
-  }
-}
-
-/// Listener tuning of a server-first protocol such as MariaDB.
-///
-/// The server greets the client before reading, so `TCP_DEFER_ACCEPT` would
-/// hold every accepted socket until the client sends data or the defer window
-/// expires, delaying the greeting by up to [`DEFER_ACCEPT_SEC`].
-#[must_use]
-pub fn server_first_listener_cfg() -> ListenerCfg {
-  ListenerCfg {
-    tcp_defer_accept: None,
-    ..listener_cfg()
-  }
 }
 
 /// Keep-alive schedule applied to accepted connections.

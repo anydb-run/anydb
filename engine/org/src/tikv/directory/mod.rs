@@ -10,6 +10,8 @@ mod listing;
 mod rename;
 mod retire;
 
+pub use retire::DbRetirePage;
+
 use anydb_base::{DatabaseId, OrgId};
 
 /// Largest page granted by one directory listing request.

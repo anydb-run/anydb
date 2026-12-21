@@ -37,6 +37,8 @@ fn database_meta() -> DatabaseMeta {
     max_conn: 0,
     is_template: false,
     allow_connections: true,
+    phys_extent_li: Vec::new(),
+    phys_alloc_cursor: 0,
   }
 }
 

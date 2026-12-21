@@ -125,7 +125,6 @@ pub(crate) fn guard_satisfied(
   true
 }
 
-
 pub(crate) fn expr_has_arith(plan: &PlanRef<'_>, root: ExprId) -> bool {
   let mut hit = false;
   visit_expr(plan, root, &mut |_id, node| {

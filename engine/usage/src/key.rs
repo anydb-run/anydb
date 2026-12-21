@@ -1,113 +1,51 @@
-//! Logical key layout of engine-local and `<prefix>_sys` usage buckets.
+//! Time-first key layout of the two raw usage tables.
 //!
-//! Every row follows `b't' || encode_i64(table_id) || b"_r"` and then fixed
-//! big-endian identifiers. The table prefix and the whole-table range come from
-//! [`anydb_catalog`], so this module never re-derives a bound.
+//! - `SYS_USAGE_RAW_HOURLY`: `t || encode_i64(table) || _r || hour || org || db || node || epoch`.
+//! - `SYS_USAGE_STORAGE_CHECKPOINT`: `t || encode_i64(table) || _r || org || db`.
 //!
-//! - engine row: `(org, bucket, engine, db, role, node)`;
-//! - org row: `(org, bucket, node)`;
-//! - active directory row: `(shard, bucket, org)`.
-//!
-//! Every row leads with the org or shard so billing windows and retention
-//! sweeps stay contiguous TiKV ranges.
+//! Every identifier is big-endian so range scans remain ordered. Placing
+//! `hour` first lets retention sweep the expired prefix `[0, cutoff_hour)` and
+//! stop without ever reading unexpired hot rows.
 
-use core::mem::size_of;
-
-use anydb_base::{EngineKind, KeyBound, KeyRange, splitmix64};
+use anydb_base::{KeyBound, KeyRange};
 use anydb_catalog::{ZONE_USAGE_BEGIN, ZONE_USAGE_END, table_id_of};
 use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP, push_record_prefix};
-use zerocopy::{
-  FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
-};
 
-use crate::bucket::UsageKey;
+/// Raw per-hour read/write/storage counters for one database.
+pub const SYS_USAGE_RAW_HOURLY: i64 = 196;
+/// Folded storage baseline kept per database.
+pub const SYS_USAGE_STORAGE_CHECKPOINT: i64 = 201;
+/// Exclusive end of every reserved usage system table id.
+pub const SYS_USAGE_TABLE_END: i64 = SYS_USAGE_STORAGE_CHECKPOINT + 1;
 
-/// Hourly buckets in one engine keyspace `<prefix>_<engine>`.
-pub const SYS_USAGE_ENGINE_HOURLY: i64 = 192;
-/// Daily buckets in one engine keyspace `<prefix>_<engine>`.
-pub const SYS_USAGE_ENGINE_DAILY: i64 = 193;
-/// Hourly org total in `<prefix>_sys`.
-pub const SYS_USAGE_ORG_HOURLY: i64 = 194;
-/// Daily org total in `<prefix>_sys`.
-pub const SYS_USAGE_ORG_DAILY: i64 = 195;
-/// Lightweight per-hour activity directory that bounds time-range sweeps.
-pub const SYS_USAGE_ACTIVE_BUCKET: i64 = 197;
-/// Signed occupancy changes grouped by storage owner, UTC hour, node and boot epoch.
-pub const SYS_USAGE_STORAGE_HOURLY: i64 = 198;
-/// Exact CPU time by database, UTC hour, user, node and boot epoch.
-pub const SYS_USAGE_CPU_HOURLY: i64 = 199;
-/// Explicit storage accounting gaps by owner and UTC hour.
-pub const SYS_USAGE_STORAGE_GAP: i64 = 200;
+const _: () = assert!(SYS_USAGE_RAW_HOURLY >= ZONE_USAGE_BEGIN && SYS_USAGE_RAW_HOURLY < ZONE_USAGE_END);
 const _: () =
-  assert!(SYS_USAGE_CPU_HOURLY >= ZONE_USAGE_BEGIN && SYS_USAGE_CPU_HOURLY < ZONE_USAGE_END);
-const _: () = assert!(
-  SYS_USAGE_STORAGE_HOURLY >= ZONE_USAGE_BEGIN && SYS_USAGE_STORAGE_HOURLY < ZONE_USAGE_END
-);
-const _: () =
-  assert!(SYS_USAGE_STORAGE_GAP >= ZONE_USAGE_BEGIN && SYS_USAGE_STORAGE_GAP < ZONE_USAGE_END);
-/// Number of shards that spread the org hash of the activity directory.
-pub const ACTIVE_SHARD_CNT: usize = 16;
+  assert!(SYS_USAGE_STORAGE_CHECKPOINT >= ZONE_USAGE_BEGIN && SYS_USAGE_STORAGE_CHECKPOINT < ZONE_USAGE_END);
+const _: () = assert!(SYS_USAGE_TABLE_END <= ZONE_USAGE_END);
 
-const _: () = assert!(SYS_USAGE_ENGINE_HOURLY >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_ENGINE_DAILY >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_ORG_HOURLY >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_ORG_DAILY >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_ACTIVE_BUCKET >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_ENGINE_HOURLY < ZONE_USAGE_END);
-const _: () = assert!(SYS_USAGE_ENGINE_DAILY < ZONE_USAGE_END);
-const _: () = assert!(SYS_USAGE_ORG_HOURLY < ZONE_USAGE_END);
-const _: () = assert!(SYS_USAGE_ORG_DAILY < ZONE_USAGE_END);
-const _: () = assert!(SYS_USAGE_ACTIVE_BUCKET < ZONE_USAGE_END);
+/// Raw hourly key tail: hour, org, db, node and boot epoch.
+const RAW_TAIL_LEN: usize = 5 * ID_LEN;
+/// Checkpoint key tail: org and db.
+const CHECKPOINT_TAIL_LEN: usize = 2 * ID_LEN;
+/// Exact length of one raw hourly key.
+pub const RAW_KEY_LEN: usize = PREFIX_LEN + RAW_TAIL_LEN;
+/// Exact length of one storage checkpoint key.
+pub const CHECKPOINT_KEY_LEN: usize = PREFIX_LEN + CHECKPOINT_TAIL_LEN;
 
-/// Engine row tail width: org, bucket, engine tag, db, role and node.
-const ENGINE_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 8;
-/// Org row tail width: org, bucket and node.
-const ORG_TAIL_LEN: usize = 8 + 8 + 8;
-/// Active directory row tail width: shard, bucket and org.
-const ACTIVE_TAIL_LEN: usize = 1 + 8 + 8;
-
-/// Fixed big-endian tail of one engine bucket row.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct EngineTail {
-  org_id: U64,
-  bucket: U64,
-  engine: u8,
-  db_id: U64,
-  role_id: U64,
-  node_id: U64,
+/// Decoded identity of one raw hourly row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RawUsageKey {
+  /// UTC hour bucket (`timestamp_ms / HOUR_MS`).
+  pub hour: u64,
+  /// Organization identifier.
+  pub org_id: u64,
+  /// Database identifier.
+  pub db_id: u64,
+  /// Cluster node identifier.
+  pub node_id: u64,
+  /// Node boot epoch isolating process incarnations.
+  pub boot_epoch: u64,
 }
-
-const _: () = assert!(size_of::<EngineTail>() == ENGINE_TAIL_LEN);
-
-/// Fixed big-endian tail of one org total row.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct OrgTail {
-  org_id: U64,
-  bucket: U64,
-  node_id: U64,
-}
-
-const _: () = assert!(size_of::<OrgTail>() == ORG_TAIL_LEN);
-
-/// Fixed big-endian tail of one active directory row.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct ActiveTail {
-  shard: u8,
-  bucket: U64,
-  org_id: U64,
-}
-
-const _: () = assert!(size_of::<ActiveTail>() == ACTIVE_TAIL_LEN);
-
-/// Exact length of one engine row key.
-const ENGINE_KEY_LEN: usize = PREFIX_LEN + ENGINE_TAIL_LEN;
-/// Exact length of one org row key.
-const ORG_KEY_LEN: usize = PREFIX_LEN + ORG_TAIL_LEN;
-/// Exact length of one active directory key.
-const ACTIVE_KEY_LEN: usize = PREFIX_LEN + ACTIVE_TAIL_LEN;
 
 /// Builds one record prefix with exact tail capacity.
 pub(crate) fn prefix_with(table_id: i64, tail_len: usize) -> KeyBuf {
@@ -116,204 +54,88 @@ pub(crate) fn prefix_with(table_id: i64, tail_len: usize) -> KeyBuf {
   out
 }
 
-/// Prefix of one table with an org id after it.
-fn org_prefix_with(table_id: i64, org_id: u64, tail_len: usize) -> KeyBuf {
-  let mut out = prefix_with(table_id, ID_LEN + tail_len);
-  out.extend_from_slice(U64::new(org_id).as_bytes());
+/// Key of one node-exclusive raw hourly row.
+#[must_use]
+pub fn raw_hourly_key(key: &RawUsageKey) -> KeyBuf {
+  let mut out = prefix_with(SYS_USAGE_RAW_HOURLY, RAW_TAIL_LEN);
+  out.extend_from_slice(&key.hour.to_be_bytes());
+  out.extend_from_slice(&key.org_id.to_be_bytes());
+  out.extend_from_slice(&key.db_id.to_be_bytes());
+  out.extend_from_slice(&key.node_id.to_be_bytes());
+  out.extend_from_slice(&key.boot_epoch.to_be_bytes());
   out
 }
 
-/// Key of one engine hourly bucket.
+fn be_u64(bytes: &[u8], offset: usize) -> Option<u64> {
+  let raw: [u8; 8] = bytes.get(offset..offset + 8)?.try_into().ok()?;
+  Some(u64::from_be_bytes(raw))
+}
+
+/// Decodes one raw hourly row key.
 #[must_use]
-pub fn engine_hourly_key(key: &UsageKey, bucket_hour: u64) -> KeyBuf {
-  engine_key(SYS_USAGE_ENGINE_HOURLY, key, bucket_hour)
-}
-
-/// Key of one engine daily bucket.
-#[must_use]
-pub fn engine_daily_key(key: &UsageKey, bucket_day: u64) -> KeyBuf {
-  engine_key(SYS_USAGE_ENGINE_DAILY, key, bucket_day)
-}
-
-/// Key of one engine bucket of `table_id`.
-fn engine_key(table_id: i64, key: &UsageKey, bucket: u64) -> KeyBuf {
-  let mut out = prefix_with(table_id, ENGINE_TAIL_LEN);
-  out.extend_from_slice(
-    EngineTail {
-      org_id: U64::new(key.org_id),
-      bucket: U64::new(bucket),
-      engine: key.engine as u8,
-      db_id: U64::new(key.db_id),
-      role_id: U64::new(key.role_id),
-      node_id: U64::new(key.node_id),
-    }
-    .as_bytes(),
-  );
-  out
-}
-
-/// Key of one cross-engine org hourly total.
-#[must_use]
-pub fn org_hourly_key(org_id: u64, bucket_hour: u64, node_id: u64) -> KeyBuf {
-  org_key(SYS_USAGE_ORG_HOURLY, org_id, bucket_hour, node_id)
-}
-
-/// Key of one cross-engine org daily total.
-#[must_use]
-pub fn org_daily_key(org_id: u64, bucket_day: u64, node_id: u64) -> KeyBuf {
-  org_key(SYS_USAGE_ORG_DAILY, org_id, bucket_day, node_id)
-}
-
-/// Key of one org total bucket of `table_id`.
-fn org_key(table_id: i64, org_id: u64, bucket: u64, node_id: u64) -> KeyBuf {
-  let mut out = prefix_with(table_id, ORG_TAIL_LEN);
-  out.extend_from_slice(
-    OrgTail {
-      org_id: U64::new(org_id),
-      bucket: U64::new(bucket),
-      node_id: U64::new(node_id),
-    }
-    .as_bytes(),
-  );
-  out
-}
-
-/// Shard of one org in the activity directory.
-#[inline]
-#[must_use]
-pub const fn active_shard(org_id: u64) -> u8 {
-  (splitmix64(org_id) & (ACTIVE_SHARD_CNT as u64 - 1)) as u8
-}
-
-/// Key of one org activity marker in one hourly bucket.
-#[must_use]
-pub fn active_bucket_key(org_id: u64, bucket_hour: u64) -> KeyBuf {
-  let mut out = prefix_with(SYS_USAGE_ACTIVE_BUCKET, ACTIVE_TAIL_LEN);
-  out.extend_from_slice(
-    ActiveTail {
-      shard: active_shard(org_id),
-      bucket: U64::new(bucket_hour),
-      org_id: U64::new(org_id),
-    }
-    .as_bytes(),
-  );
-  out
-}
-
-/// Decodes the org and hourly bucket of one activity marker key.
-#[must_use]
-pub fn decode_active_key(key: &[u8]) -> Option<(u64, u64)> {
-  if key.len() != ACTIVE_KEY_LEN || record_table_id(key)? != SYS_USAGE_ACTIVE_BUCKET {
+pub fn decode_raw_hourly_key(key: &[u8]) -> Option<RawUsageKey> {
+  if key.len() != RAW_KEY_LEN || record_table_id(key)? != SYS_USAGE_RAW_HOURLY {
     return None;
   }
-  let Ok(tail) = ActiveTail::ref_from_bytes(key.get(PREFIX_LEN..)?) else {
-    return None;
-  };
-  (tail.shard == active_shard(tail.org_id.get())).then_some((tail.org_id.get(), tail.bucket.get()))
-}
-
-/// Half-open range of one shard between two hourly buckets.
-#[must_use]
-pub fn active_shard_range(shard: u8, begin_bucket: u64, end_bucket: u64) -> KeyRange {
-  let mut prefix = prefix_with(SYS_USAGE_ACTIVE_BUCKET, 1 + 8);
-  prefix.push(shard);
-  let mut begin = prefix.clone();
-  begin.extend_from_slice(U64::new(begin_bucket).as_bytes());
-  let mut end = prefix;
-  end.extend_from_slice(U64::new(end_bucket).as_bytes());
-  KeyRange::with_bound(
-    KeyBound::Included(begin.to_vec()),
-    KeyBound::Excluded(end.to_vec()),
-  )
-}
-
-/// Decodes the table id, identity and bucket of one engine row key.
-#[must_use]
-pub fn decode_engine_key(key: &[u8]) -> Option<(i64, UsageKey, u64)> {
-  if key.len() != ENGINE_KEY_LEN {
-    return None;
-  }
-  let table_id = record_table_id(key)?;
-  if !matches!(table_id, SYS_USAGE_ENGINE_HOURLY | SYS_USAGE_ENGINE_DAILY) {
-    return None;
-  }
-  let Ok(tail) = EngineTail::ref_from_bytes(key.get(PREFIX_LEN..)?) else {
-    return None;
-  };
-  let engine = EngineKind::from_tag(tail.engine)?;
-  Some((
-    table_id,
-    UsageKey {
-      engine,
-      node_id: tail.node_id.get(),
-      org_id: tail.org_id.get(),
-      db_id: tail.db_id.get(),
-      role_id: tail.role_id.get(),
-    },
-    tail.bucket.get(),
-  ))
-}
-
-/// Parsed identity of one org total key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OrgKeyPart {
-  /// Table that owns the row.
-  pub table_id: i64,
-  /// Org identifier.
-  pub org_id: u64,
-  /// Bucket identifier, hourly or daily.
-  pub bucket: u64,
-  /// Cluster node identifier.
-  pub node_id: u64,
-}
-
-/// Decodes the identity of one org total key.
-#[must_use]
-pub fn decode_org_key(key: &[u8]) -> Option<OrgKeyPart> {
-  if key.len() != ORG_KEY_LEN {
-    return None;
-  }
-  let table_id = record_table_id(key)?;
-  if !matches!(table_id, SYS_USAGE_ORG_HOURLY | SYS_USAGE_ORG_DAILY) {
-    return None;
-  }
-  let Ok(tail) = OrgTail::ref_from_bytes(key.get(PREFIX_LEN..)?) else {
-    return None;
-  };
-  Some(OrgKeyPart {
-    table_id,
-    org_id: tail.org_id.get(),
-    bucket: tail.bucket.get(),
-    node_id: tail.node_id.get(),
+  Some(RawUsageKey {
+    hour: be_u64(key, PREFIX_LEN)?,
+    org_id: be_u64(key, PREFIX_LEN + ID_LEN)?,
+    db_id: be_u64(key, PREFIX_LEN + 2 * ID_LEN)?,
+    node_id: be_u64(key, PREFIX_LEN + 3 * ID_LEN)?,
+    boot_epoch: be_u64(key, PREFIX_LEN + 4 * ID_LEN)?,
   })
 }
 
-/// Half-open range of every org row of one org inside `[begin, end)`.
+/// Decodes the hour of one raw hourly row key.
 #[must_use]
-pub fn org_window_range(
-  table_id: i64,
-  org_id: u64,
-  begin_bucket: u64,
-  end_bucket: u64,
-) -> KeyRange {
-  let prefix = org_prefix_with(table_id, org_id, 8);
+pub fn decode_raw_hour(key: &[u8]) -> Option<u64> {
+  decode_raw_hourly_key(key).map(|key| key.hour)
+}
+
+/// Half-open range of raw hourly rows whose hour is in `[begin_hour, end_hour)`.
+#[must_use]
+pub fn raw_hour_range(begin_hour: u64, end_hour: u64) -> KeyRange {
+  let prefix = prefix_with(SYS_USAGE_RAW_HOURLY, 0);
   let mut begin = prefix.clone();
-  begin.extend_from_slice(U64::new(begin_bucket).as_bytes());
+  begin.extend_from_slice(&begin_hour.to_be_bytes());
   let mut end = prefix;
-  end.extend_from_slice(U64::new(end_bucket).as_bytes());
+  end.extend_from_slice(&end_hour.to_be_bytes());
   KeyRange::with_bound(
     KeyBound::Included(begin.to_vec()),
     KeyBound::Excluded(end.to_vec()),
   )
 }
 
-/// Half-open range of every org row up to but excluding `end_bucket`.
+/// Half-open range of every expired raw hourly row with `hour < end_hour`.
 #[must_use]
-pub fn org_retention_range(table_id: i64, org_id: u64, end_bucket: u64) -> KeyRange {
-  org_window_range(table_id, org_id, 0, end_bucket)
+pub fn raw_retention_range(end_hour: u64) -> KeyRange {
+  raw_hour_range(0, end_hour)
 }
 
-/// Whole-table range used by cross-org retention sweeps.
+/// Key of one database storage checkpoint.
+#[must_use]
+pub fn checkpoint_key(org_id: u64, db_id: u64) -> KeyBuf {
+  let mut out = prefix_with(SYS_USAGE_STORAGE_CHECKPOINT, CHECKPOINT_TAIL_LEN);
+  out.extend_from_slice(&org_id.to_be_bytes());
+  out.extend_from_slice(&db_id.to_be_bytes());
+  out
+}
+
+/// Decodes one database storage checkpoint key.
+#[must_use]
+pub fn decode_checkpoint_key(key: &[u8]) -> Option<(u64, u64)> {
+  if key.len() != CHECKPOINT_KEY_LEN
+    || record_table_id(key)? != SYS_USAGE_STORAGE_CHECKPOINT
+  {
+    return None;
+  }
+  Some((
+    be_u64(key, PREFIX_LEN)?,
+    be_u64(key, PREFIX_LEN + ID_LEN)?,
+  ))
+}
+
+/// Whole-table range used by retention sweeps or diagnostics.
 #[must_use]
 pub fn table_range(table_id: i64) -> KeyRange {
   anydb_catalog::table_range(table_id)

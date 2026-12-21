@@ -130,18 +130,6 @@ impl<B: KvClient> TableScanExec<B> {
     self
   }
 
-  /// Whether this is an unbounded forward scan over one base table without system columns.
-  pub fn is_plain_unbounded(&self) -> bool {
-    !self.reverse
-      && self.start.is_none()
-      && self.stop.is_none()
-      && self.range_li.is_empty()
-      && self.store_li.len() == 1
-      && self.parent_meta.is_none()
-      && self.sys_col_li.is_empty()
-      && self.limit == UNBOUNDED_SCAN_LIMIT
-  }
-
   /// Whether this scan targets a single unpartitioned table eligible for PK lookup join.
   pub fn is_pk_lookup_target(&self) -> bool {
     self.store_li.len() == 1

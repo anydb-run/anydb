@@ -10,9 +10,7 @@ use super::{
   partial_agg_streamed,
 };
 use crate::{
-  ir::{
-    AggFunc, AggItem, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, ScanRoute, Slot,
-  },
+  ir::{AggFunc, AggItem, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, ScanRoute, Slot},
   opt::{analyze::REQ_TYPE_DAG, read::ReadStrategy},
 };
 
@@ -292,11 +290,7 @@ impl ExistsPartialAggSpec {
       if let Some((prev_slot, prev_ty, prev_op)) = targets.first_mut() {
         // Cross-column AND or conflicting directions (e.g. Min + Max or MinMax)
         // cannot be answered from one extremum row without false positives.
-        if *prev_slot != slot
-          || *prev_ty != ty
-          || *prev_op != op
-          || op == ExistsBoundOp::MinMax
-        {
+        if *prev_slot != slot || *prev_ty != ty || *prev_op != op || op == ExistsBoundOp::MinMax {
           return None;
         }
       } else {
@@ -346,10 +340,9 @@ impl ExistsPartialAggSpec {
         table_scan_pushdown_ok: true,
         ..SplitterCtx::default()
       };
-      if pred_li
-        .iter()
-        .any(|&pred| !TiKvPushdownSplitter::<D>::pred_pushdown_safe(mini.as_ref(), pred, &splitter_ctx))
-      {
+      if pred_li.iter().any(|&pred| {
+        !TiKvPushdownSplitter::<D>::pred_pushdown_safe(mini.as_ref(), pred, &splitter_ctx)
+      }) {
         return None;
       }
     }

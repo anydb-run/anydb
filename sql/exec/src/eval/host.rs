@@ -224,13 +224,6 @@ impl<'a, P: SysViewHostSpi> EvalEnv<'a, P> {
     }
   }
 
-  /// Attaches the statement timestamp.
-  #[must_use]
-  pub const fn with_now(mut self, now_micro: i64) -> Self {
-    self.now_micro = Some(now_micro);
-    self
-  }
-
   /// Attaches a system-view host.
   #[must_use]
   pub const fn with_host(mut self, host: &'a SysEvalHost<P>) -> Self {
@@ -485,7 +478,6 @@ impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
         .get()
         .expired_kind(Instant::now())
         .is_some()
-      || cpu::checkpoint().is_err()
   }
 
   fn is_request_aborted(&self) -> bool {
@@ -527,4 +519,3 @@ impl<P: SysViewHostSpi> fmt::Debug for SysEvalHost<P> {
     f.debug_struct("SysEvalHost").finish_non_exhaustive()
   }
 }
-

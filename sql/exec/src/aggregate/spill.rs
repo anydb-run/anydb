@@ -4,14 +4,18 @@ const AGG_PART_CNT: u16 = 16;
 struct AggPartitionSpiller {
   part_buf_li: Vec<Option<DataChunk>>,
   flush_row_cnt: usize,
+  flush_byte: usize,
 }
 
 impl AggPartitionSpiller {
-  fn new(work_mem: usize) -> Self {
+  fn new(work_mem: usize, seed_byte: usize) -> Self {
     let flush_row_cnt = (work_mem / (usize::from(AGG_PART_CNT) * 64)).clamp(64, 4_096);
+    let remaining = work_mem.saturating_sub(seed_byte).max(1);
+    let flush_byte = (remaining / usize::from(AGG_PART_CNT)).max(1);
     Self {
       part_buf_li: vec![None; usize::from(AGG_PART_CNT)],
       flush_row_cnt,
+      flush_byte,
     }
   }
 
@@ -44,10 +48,11 @@ impl AggPartitionSpiller {
       let flush_now = match self.part_buf_li.get_mut(part) {
         Some(Some(buf)) => {
           buf.append(&part_chunk)?;
-          buf.row_len() >= self.flush_row_cnt
+          buf.row_len() >= self.flush_row_cnt || buf.byte_len() >= self.flush_byte
         }
         Some(slot @ None) => {
-          let full = part_chunk.row_len() >= self.flush_row_cnt;
+          let full =
+            part_chunk.row_len() >= self.flush_row_cnt || part_chunk.byte_len() >= self.flush_byte;
           *slot = Some(part_chunk);
           full
         }
@@ -78,4 +83,22 @@ impl AggPartitionSpiller {
     }
     Ok(())
   }
+}
+
+/// Whether any aggregate slot can grow without bound inside one group.
+fn agg_state_unbounded(agg_li: &[AggSpec]) -> bool {
+  agg_li.iter().any(|agg| {
+    agg.distinct
+      || matches!(
+        agg.func,
+        AggFunc::StringAgg
+          | AggFunc::ArrayAgg
+          | AggFunc::JsonbAgg
+          | AggFunc::JsonbObjectAgg
+          | AggFunc::JsonAgg
+          | AggFunc::JsonObjectAgg
+          | AggFunc::PercentileCont
+          | AggFunc::PercentileDisc
+      )
+  })
 }

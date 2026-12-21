@@ -1,6 +1,6 @@
 //! Store-wide `UnsafeDestroyRange` fan-out and target filtering.
 
-use std::{future::Future, rc::Rc, time::Instant};
+use std::{cell::RefCell, future::Future, rc::Rc, time::{Duration, Instant}};
 
 use anydb_base::{FlowError, TimeoutBudget, with_budget};
 use anydb_grpc::sched::BACKGROUND_GROUP;
@@ -28,6 +28,36 @@ const ENGINE_LABEL_TIKV: &str = "tikv";
 const ENGINE_LABEL_TIFLASH: &str = "tiflash";
 /// Placement label value for disaggregated TiFlash compute nodes.
 const ENGINE_LABEL_TIFLASH_COMPUTE: &str = "tiflash_compute";
+/// Short freshness window of the PD store snapshot used by range destruction.
+const DESTROY_STORE_CACHE_TTL: Duration = Duration::from_millis(500);
+
+/// Cached PD store snapshot keyed by cluster id and fetch time.
+type DestroyStoreCache = (u64, Instant, Vec<metapb::Store>);
+
+thread_local! {
+  /// Per-core short-lived PD store snapshot `(cluster_id, fetched_at, stores)`.
+  static DESTROY_STORE_CACHE: RefCell<Option<DestroyStoreCache>> =
+    const { RefCell::new(None) };
+}
+
+/// Returns a cached PD store snapshot when it is still within the short TTL.
+fn cached_store_li(cluster_id: u64, now: Instant) -> Option<Vec<metapb::Store>> {
+  DESTROY_STORE_CACHE.with(|cell| {
+    let cache = cell.borrow();
+    let (cached_cluster, fetched_at, store_li) = cache.as_ref()?;
+    if *cached_cluster != cluster_id || now.duration_since(*fetched_at) >= DESTROY_STORE_CACHE_TTL {
+      return None;
+    }
+    Some(store_li.clone())
+  })
+}
+
+/// Stores one fetched PD store snapshot for subsequent destroy tasks.
+fn cache_store_li(cluster_id: u64, store_li: &[metapb::Store]) {
+  DESTROY_STORE_CACHE.with(|cell| {
+    *cell.borrow_mut() = Some((cluster_id, Instant::now(), store_li.to_vec()));
+  });
+}
 
 /// Races `fut` against the statement budget and cooperative abort token.
 async fn await_with_budget<T, F>(
@@ -92,6 +122,13 @@ fn select_target_li(store_li: &[metapb::Store]) -> KvResult<Vec<u64>> {
 }
 
 impl TiKvClient {
+  /// Drops the short-lived PD store snapshot held by this core.
+  pub fn clear_destroy_store_cache(&self) {
+    DESTROY_STORE_CACHE.with(|cell| {
+      *cell.borrow_mut() = None;
+    });
+  }
+
   /// Validates keyspace bounds, selects live/offline TiKV stores, and fans out
   /// `UnsafeDestroyRange` with bounded concurrency.
   pub(super) async fn destroy_range_impl(&self, req: DestroyReq) -> KvResult<()> {
@@ -105,17 +142,31 @@ impl TiKvClient {
       return Err(KvError::Flow(FlowError::Canceled));
     }
 
-    let store_li = await_with_budget(
-      self.transport.pd().get_all_store(),
-      req.budget(),
-      req.now(),
-      &self.abort,
-    )
-    .await??;
+    let cluster_id = self.transport.cluster_id();
+    let store_li = match cached_store_li(cluster_id, Instant::now()) {
+      Some(store_li) => store_li,
+      None => {
+        let store_li = await_with_budget(
+          self.transport.pd().get_all_store(),
+          req.budget(),
+          req.now(),
+          &self.abort,
+        )
+        .await??;
+        cache_store_li(cluster_id, &store_li);
+        store_li
+      }
+    };
     let target_li = select_target_li(&store_li)?;
 
     if let [store_id] = target_li.as_slice() {
-      return self.destroy_store(*store_id, &req).await;
+      return match self.destroy_store(*store_id, &req).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+          self.clear_destroy_store_cache();
+          Err(error)
+        }
+      };
     }
 
     let req_rc = Rc::new(req);
@@ -131,14 +182,25 @@ impl TiKvClient {
           client.destroy_store(store_id, &req_ref).await
         }) {
           Ok(handle) => handle_li.push(handle),
-          Err(_) => self.destroy_store(store_id, &req_rc).await?,
+          Err(_) => {
+            if let Err(error) = self.destroy_store(store_id, &req_rc).await {
+              self.clear_destroy_store_cache();
+              return Err(error);
+            }
+          }
         }
       }
       while let Some(joined) = handle_li.join_next().await {
         match joined {
           Ok(Ok(())) => {}
-          Ok(Err(error)) => return Err(error),
-          Err(_) => return Err(KvError::RegionError("destroy range task failed")),
+          Ok(Err(error)) => {
+            self.clear_destroy_store_cache();
+            return Err(error);
+          }
+          Err(_) => {
+            self.clear_destroy_store_cache();
+            return Err(KvError::RegionError("destroy range task failed"));
+          }
         }
       }
     }

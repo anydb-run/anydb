@@ -37,7 +37,6 @@ use crate::{
     pinned,
     scope::ModuleScope,
     stat::spawn_stat_reporter,
-    usage::new_usage_view,
   },
 };
 
@@ -225,12 +224,11 @@ pub(crate) fn topology_until_with_plugin_set(
   let node_owner = LeaseOwnerId::generate().map_err(|err| Error::Server(err.to_string()))?;
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
-  let boot_li = anydb::run_topology_with_plugin_set_and_usage(
+  let boot_li = anydb::run_topology_with_plugin_set(
     engine_cfg,
     plugin_set,
     &infra_stop_rx,
     &src_rx,
-    None,
     move |idx, engine, inv| {
       let worker_cfg = cfg.clone();
       let cancel_recv_li = cancel_recv_li.clone();
@@ -304,9 +302,6 @@ pub(crate) fn topology_until_with_plugin_set(
               spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
               let scope = Rc::new(ModuleScope::new());
               if local == 0 {
-                // Bounded observation snapshot with zero pending maps and no
-                // per-frame usage_mirror loopback onto worker core 0.
-                let usage_view = new_usage_view();
                 boot.spawn_admin(
                   worker_cfg.admin_listen,
                   AdminState::new(
@@ -314,9 +309,7 @@ pub(crate) fn topology_until_with_plugin_set(
                     None,
                     None,
                     Some(stat_rx),
-                    None,
-                  )
-                  .with_usage_view(usage_view),
+                  ),
                 );
               } else {
                 drop(stat_rx);

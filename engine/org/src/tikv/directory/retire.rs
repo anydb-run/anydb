@@ -31,6 +31,31 @@ const DIR_STAGE_TICKET: u8 = 2;
 /// Cursor stage deleting the remaining resource rows atomically.
 const DIR_STAGE_FINAL: u8 = 3;
 
+/// One bounded page of durable database-retirement tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbRetirePage {
+  /// Decoded retirement tasks on this page.
+  pub task_li: Vec<DbRetireTask>,
+  /// Key cursor for the next page, or `None` when the prefix is exhausted.
+  pub next_cursor: Option<Vec<u8>>,
+}
+
+/// Decodes one database-retirement task row and verifies its key identity.
+fn decode_db_retire_task(key: &[u8], raw: &[u8]) -> Result<DbRetireTask> {
+  let Some((org_id, engine, db_id, generation)) = parse_db_retire_key(key) else {
+    return Err(Error::CorruptKey);
+  };
+  let task = DbRetireTask::decode(raw)?;
+  if task.org_id != org_id
+    || task.engine != engine
+    || task.db_id != db_id
+    || task.generation != generation
+  {
+    return Err(Error::CorruptValue);
+  }
+  Ok(task)
+}
+
 /// Decodes one directory-finalization cursor into its stage and key cursor.
 fn decode_dir_cursor(raw: &[u8]) -> Result<(u8, Vec<u8>)> {
   let Some((stage, cursor)) = raw.split_first() else {
@@ -74,34 +99,31 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
 
   /// Retries every pending database retirement task on this thread.
   pub async fn resume_db_retire(&self, budget: TimeoutBudget) -> Result<usize> {
-    check_budget(&budget)?;
-    let ts = self.backend.tso().await?;
-    let pair_li = self.scan_all(db_retire_all_prefix(), ts, budget).await?;
     let mut done = 0_usize;
     let mut first_err = None;
-    for (key, raw) in pair_li {
-      let Some((org_id, engine, db_id, generation)) = parse_db_retire_key(&key) else {
-        return Err(Error::CorruptKey);
-      };
-      let task = DbRetireTask::decode(&raw)?;
-      if task.org_id != org_id
-        || task.engine != engine
-        || task.db_id != db_id
-        || task.generation != generation
-      {
-        return Err(Error::CorruptValue);
-      }
-      match self
-        .drive_db_retire(org_id, engine, db_id, generation, budget)
-        .await
-      {
-        Ok(()) => done = done.saturating_add(1),
-        Err(err) => {
-          if first_err.is_none() {
-            first_err = Some(err);
+    let mut cursor = Vec::new();
+    loop {
+      check_budget(&budget)?;
+      let page = self
+        .pending_db_retire_page(&cursor, super::SCAN_LIMIT, budget)
+        .await?;
+      for task in page.task_li {
+        match self
+          .drive_db_retire(task.org_id, task.engine, task.db_id, task.generation, budget)
+          .await
+        {
+          Ok(()) => done = done.saturating_add(1),
+          Err(err) => {
+            if first_err.is_none() {
+              first_err = Some(err);
+            }
           }
         }
       }
+      let Some(next) = page.next_cursor else {
+        break;
+      };
+      cursor = next;
     }
     if let Some(err) = first_err {
       return Err(err);
@@ -111,25 +133,42 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
 
   /// Lists every durable database retirement task.
   pub async fn pending_db_retire_li(&self, budget: TimeoutBudget) -> Result<Vec<DbRetireTask>> {
-    check_budget(&budget)?;
-    let ts = self.backend.tso().await?;
-    let pair_li = self.scan_all(db_retire_all_prefix(), ts, budget).await?;
-    let mut task_li = Vec::with_capacity(pair_li.len());
-    for (key, raw) in pair_li {
-      let Some((org_id, engine, db_id, generation)) = parse_db_retire_key(&key) else {
-        return Err(Error::CorruptKey);
+    let mut task_li = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+      let page = self
+        .pending_db_retire_page(&cursor, super::SCAN_LIMIT, budget)
+        .await?;
+      task_li.extend(page.task_li);
+      let Some(next) = page.next_cursor else {
+        break;
       };
-      let task = DbRetireTask::decode(&raw)?;
-      if task.org_id != org_id
-        || task.engine != engine
-        || task.db_id != db_id
-        || task.generation != generation
-      {
-        return Err(Error::CorruptValue);
-      }
-      task_li.push(task);
+      cursor = next;
     }
     Ok(task_li)
+  }
+
+  /// Lists one bounded page of durable database retirement tasks.
+  pub async fn pending_db_retire_page(
+    &self,
+    cursor: &[u8],
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<DbRetirePage> {
+    check_budget(&budget)?;
+    let ts = self.backend.tso().await?;
+    let prefix = db_retire_all_prefix();
+    let (pair_li, next_cursor) = self
+      .scan_prefix_page(&prefix, cursor, limit, ts, budget)
+      .await?;
+    let mut task_li = Vec::with_capacity(pair_li.len());
+    for (key, raw) in pair_li {
+      task_li.push(decode_db_retire_task(&key, &raw)?);
+    }
+    Ok(DbRetirePage {
+      task_li,
+      next_cursor,
+    })
   }
 
   /// Reads one durable retirement task.

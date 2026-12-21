@@ -46,11 +46,9 @@ pub(crate) fn analyze_aggregate_inner(
     return reject("GROUPING SETS, ROLLUP or CUBE");
   }
   let raw_group_li = group_expr_li(plan, agg);
-  if let GroupReduce::Err(reason) =
-    reduce_group_keys(plan, &raw_group_li, proj_li, |expr| {
-      group_key_blacklist(plan, expr, hint_li)
-    })
-  {
+  if let GroupReduce::Err(reason) = reduce_group_keys(plan, &raw_group_li, proj_li, |expr| {
+    group_key_blacklist(plan, expr, hint_li)
+  }) {
     return reject(reason);
   }
   let mut partial: Option<PartialAggKind> = None;
@@ -249,8 +247,10 @@ pub(crate) fn partial_agg_streamed(
   };
   let mut group_col_li = Vec::with_capacity(group_by_li.len());
   for &expr in group_by_li {
-    if matches!(plan.expr_ty(expr).sql_type, SqlType::Float4 | SqlType::Float8)
-      || group_key_blacklist(plan, expr, hint_li).is_some()
+    if matches!(
+      plan.expr_ty(expr).sql_type,
+      SqlType::Float4 | SqlType::Float8
+    ) || group_key_blacklist(plan, expr, hint_li).is_some()
     {
       return false;
     }
@@ -493,8 +493,14 @@ pub fn expr_eq(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
       (ExprNode::Column(x), ExprNode::Column(y)) if x == y => {}
       (ExprNode::Param(x), ExprNode::Param(y)) if x == y => {}
       (
-        ExprNode::Unary { op: op_a, arg: arg_a },
-        ExprNode::Unary { op: op_b, arg: arg_b },
+        ExprNode::Unary {
+          op: op_a,
+          arg: arg_a,
+        },
+        ExprNode::Unary {
+          op: op_b,
+          arg: arg_b,
+        },
       ) if op_a == op_b => stack.push((*arg_a, *arg_b)),
       (
         ExprNode::Binary {
@@ -544,18 +550,13 @@ pub fn expr_eq(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
           type_mod: mb,
         },
       ) if ta == tb && ma == mb => stack.push((*aa, *ab)),
-      (
-        ExprNode::FuncCall {
-          id: fa,
-          arg_li: ra,
-        },
-        ExprNode::FuncCall {
-          id: fb,
-          arg_li: rb,
-        },
-      ) if fa == fb => {
-        let (Some(sa), Some(sb)) = (plan.expr.arg_slice(ra.clone()), plan.expr.arg_slice(rb.clone()))
-        else {
+      (ExprNode::FuncCall { id: fa, arg_li: ra }, ExprNode::FuncCall { id: fb, arg_li: rb })
+        if fa == fb =>
+      {
+        let (Some(sa), Some(sb)) = (
+          plan.expr.arg_slice(ra.clone()),
+          plan.expr.arg_slice(rb.clone()),
+        ) else {
           return false;
         };
         if sa.len() != sb.len() {
@@ -566,8 +567,10 @@ pub fn expr_eq(plan: &PlanRef<'_>, left: ExprId, right: ExprId) -> bool {
         }
       }
       (ExprNode::Coalesce(ra), ExprNode::Coalesce(rb)) => {
-        let (Some(sa), Some(sb)) = (plan.expr.arg_slice(ra.clone()), plan.expr.arg_slice(rb.clone()))
-        else {
+        let (Some(sa), Some(sb)) = (
+          plan.expr.arg_slice(ra.clone()),
+          plan.expr.arg_slice(rb.clone()),
+        ) else {
           return false;
         };
         if sa.len() != sb.len() {

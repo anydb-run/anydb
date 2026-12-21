@@ -1,52 +1,15 @@
 //! Cooperative cancellation and C stack-depth guards for native extensions.
 
-use core::{
-  cell::Cell,
-  ffi::c_int,
-  future::Future,
-  pin::pin,
-  ptr::read_volatile,
-  task::{Context, Poll, Waker},
-};
-use std::{
-  num::NonZeroU32,
-  time::{Duration, Instant},
-};
+use core::{ffi::c_int, ptr::read_volatile};
+use std::time::{Duration, Instant};
 
 use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, Result as BaseResult, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_STATEMENT_TOO_COMPLEX, SqlType, TimeoutBudget, TimeoutKind,
-  cpu::{CpuClock, CpuMeter},
+  DatabaseId, OrgId, OwnedDatum, SQLSTATE_QUERY_CANCELED, SQLSTATE_STATEMENT_TOO_COMPLEX,
+  SqlType, TimeoutBudget, TimeoutKind,
 };
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncDef, PluginRegistry, PluginVolatility};
 use hio_sync::AbortSource;
-
-thread_local! {
-  static CLOCK_NS: Cell<u64> = const { Cell::new(0) };
-  static CLOCK_CALL_CNT: Cell<u64> = const { Cell::new(0) };
-}
-
-struct StepClock;
-
-impl CpuClock for StepClock {
-  fn thread_ns() -> BaseResult<u64> {
-    CLOCK_NS.with(|now| {
-      CLOCK_CALL_CNT.with(|cnt| cnt.set(cnt.get().saturating_add(1)));
-      let next = now.get().saturating_add(1_000_000);
-      now.set(next);
-      Ok(next)
-    })
-  }
-}
-
-fn ready<F: Future>(future: F) -> F::Output {
-  let mut cx = Context::from_waker(Waker::noop());
-  match pin!(future).as_mut().poll(&mut cx) {
-    Poll::Ready(out) => out,
-    Poll::Pending => panic!("test future unexpectedly yielded"),
-  }
-}
 
 unsafe extern "C" {
   /// Process-wide cooperative interrupt flag owned by the C trampoline.
@@ -180,43 +143,6 @@ fn verify_interrupt_pending_balance() {
     0,
     "a ProcessInterrupts siglongjmp must restore InterruptPending"
   );
-
-  CLOCK_NS.with(|cell| cell.set(0));
-  CLOCK_CALL_CNT.with(|cell| cell.set(0));
-  let mut meter = CpuMeter::with_clock::<StepClock>(Some(NonZeroU32::new(1_000).unwrap()));
-  let outcome = ready(meter.track(async {
-    let mut local_host = LocalPluginCallCtx::default();
-    process_probe.eval_scalar(&[], &mut local_host)
-  }));
-  assert!(
-    matches!(outcome, Ok(Ok(OwnedDatum::Int4(1)))),
-    "ProcessInterrupts under a live clock must return normally: {outcome:?}"
-  );
-  assert_eq!(
-    CLOCK_CALL_CNT.with(Cell::get),
-    3,
-    "ProcessInterrupts must sample the CPU clock once per interrupt check"
-  );
-
-  for probe in [&check_probe, &process_probe] {
-    CLOCK_NS.with(|cell| cell.set(0));
-    let mut meter = CpuMeter::with_clock::<StepClock>(Some(NonZeroU32::new(1).unwrap()));
-    let outcome = ready(meter.track(async {
-      let mut cpu_host = LocalPluginCallCtx::default();
-      probe.eval_scalar(&[], &mut cpu_host)
-    }));
-    let error = match outcome {
-      Ok(Err(err)) => err,
-      other => panic!("expected CPU cancellation, got {other:?}"),
-    };
-    assert_eq!(error.sqlstate, SQLSTATE_QUERY_CANCELED);
-    assert!(error.message.contains("CPU"), "{error:?}");
-    assert_eq!(
-      interrupt_pending(),
-      0,
-      "a CPU limit siglongjmp must restore InterruptPending"
-    );
-  }
 
   let shallow = load_probe(&mut abi, &path, "stack_depth_ok");
   let recursive = load_probe(&mut abi, &path, "stack_depth_probe");

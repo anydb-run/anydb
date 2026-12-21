@@ -59,6 +59,13 @@ impl ProbeCursor {
 /// Output batch and optional mid-chunk resume cursor from probing one batch.
 type ProbeBatch = (Option<DataChunk>, Option<ProbeCursor>);
 
+/// Resume cursor of one Grace probe row paused inside a duplicate chain.
+struct GraceProbePending {
+  probe_row: DataRow,
+  cursor: u32,
+  found: bool,
+}
+
 /// Resume cursor kept only when one probe batch produces more than
 /// [`DEFAULT_CHUNK_ROW_CNT`] output rows (e.g. heavy duplicate fan-out).
 struct PendingProbe {
@@ -80,8 +87,8 @@ struct PendingProbe {
 /// nested loop instead of recursively spilling without bound.
 pub struct HashJoinExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
-  build: Box<PhysExec<B>>,
-  probe: Box<PhysExec<B>>,
+  build: Option<Box<PhysExec<B>>>,
+  probe: Option<Box<PhysExec<B>>>,
   build_key_li: Vec<ScalarExpr>,
   probe_key_li: Vec<ScalarExpr>,
   kind: JoinKind,
@@ -103,6 +110,8 @@ pub struct HashJoinExec<B: KvClient = TiKvClient> {
   collation_is_binary: bool,
   work_mem: usize,
   build_chunk_li: Vec<DataChunk>,
+  /// Retained bytes of resident build chunk payloads.
+  build_byte: usize,
   build_handle_li: Vec<RowHandle>,
   bucket: FlatHashTable,
   /// Hash integer keys exactly when build and probe share an integer domain.
@@ -120,8 +129,11 @@ pub struct HashJoinExec<B: KvClient = TiKvClient> {
   null_build_idx_li: Vec<u32>,
   /// Resume state for a probe batch whose output exceeded one micro-batch.
   pending_probe: Option<Box<PendingProbe>>,
+  /// Resume state of a Grace duplicate chain paused at a batch boundary.
+  grace_probe_pending: Option<Box<GraceProbePending>>,
   /// Boxed Grace spilling state keeps the enum variant small.
   grace_state: Box<GraceState>,
   spill: Option<SpillManager<SpillBackend>>,
   probe_spill: Option<SpillManager<SpillBackend>>,
+  parallel: Box<ParallelState>,
 }

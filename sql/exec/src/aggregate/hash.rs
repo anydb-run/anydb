@@ -136,7 +136,7 @@ pub(crate) fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(())
 }
 
-use crate::eq_key::encode_eq_key_col_li;
+use crate::{eq_key::encode_eq_key_col_li, parallel::build_desc};
 
 /// Encodes the group-table key straight from borrowed column lanes.
 ///
@@ -214,7 +214,6 @@ fn group_value_of_col_li(col_li: &[Datum<'_>], set: &[usize]) -> Result<Vec<Owne
   Ok(out)
 }
 
-
 /// Salted hash partition used by recursive sub-partition spill.
 ///
 /// Re-mixes the base hash with `salt` via `splitmix64` so keys colliding in
@@ -277,8 +276,9 @@ enum AggOut {
   },
   /// Grace-spilled output, loaded one partition at a time.
   Spilled(SpillOut),
+  /// Coordinator partial groups spilled as partitioned encoded batches.
+  GroupSpilled(GroupSpillOut),
 }
-
 
 /// Hash aggregation with grouping sets, exact `DISTINCT` and Grace spilling.
 pub struct AggregateExec<B: KvClient = TiKvClient> {
@@ -357,10 +357,7 @@ impl<B: KvClient> AggregateExec<B> {
   pub(crate) fn probe_rf_passthrough(&self) -> bool {
     match self.grouping_set_li.as_slice() {
       [] => true,
-      [set] => self
-        .group_col_li
-        .iter()
-        .all(|col| set.contains(col)),
+      [set] => self.group_col_li.iter().all(|col| set.contains(col)),
       _ => false,
     }
   }
@@ -417,32 +414,34 @@ impl<B: KvClient> AggregateExec<B> {
         .first()
         .cloned()
         .unwrap_or_else(|| self.group_col_li.clone());
-      let (mut group_li, manager) = self.fold_stream(ctx, &set).await?;
+      let (mut group_li, manager, group_spill) = self.fold_stream(ctx, &set).await?;
       if group_li.is_empty() && set.is_empty() {
         let mut state = self.new_state();
         init_empty_percentile(&self.agg_li, &mut state, ctx)?;
         group_li.push((Vec::new(), state));
       }
-      self.output = match manager {
-        Some(manager) => AggOut::Spilled(SpillOut {
+      self.output = if let Some(group_spill) = group_spill {
+        AggOut::GroupSpilled(group_spill)
+      } else if let Some(manager) = manager {
+        AggOut::Spilled(SpillOut {
           manager,
           seed_li: group_li,
           set,
           input_ty: self.input.out_ty().to_vec(),
           part: 0,
           part_end: AGG_PART_CNT,
-          loaded: false,
           group_li: Vec::new(),
           cursor: 0,
           child: None,
           salt: 0,
           depth: 0,
-        }),
-        None => AggOut::Memory {
+        })
+      } else {
+        AggOut::Memory {
           set,
           group_li,
           cursor: 0,
-        },
+        }
       };
       return Ok(());
     }
@@ -460,11 +459,16 @@ impl<B: KvClient> AggregateExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
     set: &[usize],
-  ) -> Result<(GroupValueLi, Option<SpillManager<SpillBackend>>)> {
-    let work_mem = self.work_mem.min(ctx.work_mem).max(1);
+  ) -> Result<(
+    GroupValueLi,
+    Option<SpillManager<SpillBackend>>,
+    Option<GroupSpillOut>,
+  )> {
+    let work_mem = effective_work_mem(self.work_mem, ctx);
     let mut table = GroupTable::new();
     let mut manager: Option<SpillManager<SpillBackend>> = None;
     let mut spiller: Option<AggPartitionSpiller> = None;
+    let mut group_spill: Option<GroupSpillOut> = None;
     let agg_li = self.agg_li.clone();
     let mut fold_cfg = GroupFoldCfg {
       agg_li: &agg_li,
@@ -494,9 +498,8 @@ impl<B: KvClient> AggregateExec<B> {
           .effect()
           .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect()))
           .and_then(|effect| effect.borrow().time_zone_name().map(str::to_owned));
-        if let Some(mut run) =
-          ParallelAggRun::start(client, &agg_li, set, budget.max(1), ctx.now_micro, time_zone)
-            .await
+        if let Some(desc) = build_desc(&agg_li, set, ctx.now_micro, budget.max(1), time_zone)
+          && let Some(mut run) = ParallelAggRun::start(client, desc, ctx.spill_dir.clone()).await
         {
           match run.send_chunk(ctx, &chunk).await? {
             ChunkStatus::Sent => {
@@ -504,7 +507,9 @@ impl<B: KvClient> AggregateExec<B> {
               continue;
             }
             ChunkStatus::Overflow => {
-              run.finish(ctx, &mut table).await?;
+              run
+                .finish(ctx, &mut table, work_mem, &mut group_spill)
+                .await?;
               parallel_tried = true;
               continue;
             }
@@ -516,7 +521,9 @@ impl<B: KvClient> AggregateExec<B> {
           ChunkStatus::Sent => continue,
           ChunkStatus::Overflow => {
             if let Some(mut finished) = parallel_run.take() {
-              finished.finish(ctx, &mut table).await?;
+              finished
+                .finish(ctx, &mut table, work_mem, &mut group_spill)
+                .await?;
             }
             continue;
           }
@@ -547,7 +554,7 @@ impl<B: KvClient> AggregateExec<B> {
       if let Some(start) = spill_from {
         chunk.split_off_front(start)?.ok_or(Error::RowWidth)?;
         let mut next = self.take_spill(ctx)?;
-        let mut next_spiller = AggPartitionSpiller::new(work_mem);
+        let mut next_spiller = AggPartitionSpiller::new(work_mem, table.byte());
         if !chunk.is_empty() {
           next_spiller.push_chunk(&mut next, set, &chunk, ctx).await?;
         }
@@ -556,12 +563,23 @@ impl<B: KvClient> AggregateExec<B> {
       }
     }
     if let Some(mut run) = parallel_run.take() {
-      run.finish(ctx, &mut table).await?;
+      run
+        .finish(ctx, &mut table, work_mem, &mut group_spill)
+        .await?;
     }
     if let (Some(manager), Some(spiller)) = (manager.as_mut(), spiller.take()) {
       spiller.finish(manager, ctx).await?;
     }
-    Ok((table.group_li, manager))
+    if let Some(out) = group_spill.as_mut() {
+      if !table.group_li.is_empty() {
+        let groups = take(&mut table.group_li);
+        table.map.clear();
+        table.byte = 0;
+        out.append(groups, ctx).await?;
+      }
+      return Ok((Vec::new(), manager, group_spill));
+    }
+    Ok((table.group_li, manager, group_spill))
   }
 
   /// Retains the whole input once for multiple grouping sets.
@@ -569,7 +587,7 @@ impl<B: KvClient> AggregateExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<InputRows> {
-    let work_mem = self.work_mem.min(ctx.work_mem).max(1);
+    let work_mem = effective_work_mem(self.work_mem, ctx);
     let mut buffer: Vec<DataChunk> = Vec::new();
     let mut buffer_byte = 0usize;
     let mut manager: Option<SpillManager<SpillBackend>> = None;
@@ -610,7 +628,7 @@ impl<B: KvClient> AggregateExec<B> {
     let Some(input) = self.multi_row.take() else {
       return Ok(AggOut::Empty);
     };
-    let work_mem = self.work_mem.min(ctx.work_mem).max(1);
+    let work_mem = effective_work_mem(self.work_mem, ctx);
     let mut table = GroupTable::new();
     let mut fold_cfg = GroupFoldCfg {
       agg_li: &self.agg_li,
@@ -680,7 +698,9 @@ impl<B: KvClient> AggregateExec<B> {
     for (out_col, col) in self.group_col_li.iter().enumerate() {
       let value = if set.contains(col) {
         let position = set.iter().position(|item| item == col).unwrap_or(0);
-        group_value.get(position).map_or(Datum::Null, OwnedDatum::as_datum)
+        group_value
+          .get(position)
+          .map_or(Datum::Null, OwnedDatum::as_datum)
       } else {
         Datum::Null
       };
@@ -693,7 +713,10 @@ impl<B: KvClient> AggregateExec<B> {
         .copied()
         .unwrap_or(SqlType::Numeric);
       let value = finalize_group_value(agg, agg_index, state, ty, ctx)?;
-      out.push_cell(self.group_col_li.len().saturating_add(agg_index), value.as_datum())?;
+      out.push_cell(
+        self.group_col_li.len().saturating_add(agg_index),
+        value.as_datum(),
+      )?;
     }
     Ok(())
   }
@@ -755,6 +778,13 @@ impl<B: KvClient> AggregateExec<B> {
         AggOut::Spilled(mut out) => match self.spill_next(&mut out, ctx).await? {
           Some(chunk) => {
             self.output = AggOut::Spilled(out);
+            return Ok(Some(chunk));
+          }
+          None => return Ok(None),
+        },
+        AggOut::GroupSpilled(mut out) => match self.group_spill_next(&mut out, ctx).await? {
+          Some(chunk) => {
+            self.output = AggOut::GroupSpilled(out);
             return Ok(Some(chunk));
           }
           None => return Ok(None),

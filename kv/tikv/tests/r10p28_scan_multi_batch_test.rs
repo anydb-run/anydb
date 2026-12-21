@@ -12,13 +12,16 @@ use anydb_kv::{
 };
 use anydb_kv_proto::{
   errorpb, kvrpcpb, metapb,
-  pdpb::{BatchScanRegionsRequest, GetStoreRequest},
+  pdpb::GetStoreRequest,
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req, batch_resp},
 };
 use hio::{ErrorKind, IoError, IoResult, JoinHandle, Runtime, tcp::listen};
 use hipstr::LocalHipStr;
 use prost::Message;
-use support::{H2Server, TestResult, encode, region, scan_resp, send_unary, store_resp};
+use support::{
+  H2Server, TestResult, decode_query_region, encode, query_region_resp, region, send_unary,
+  store_resp,
+};
 
 type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 type CommitMap = Rc<BTreeMap<Vec<u8>, Vec<u8>>>;
@@ -122,10 +125,13 @@ async fn start_cluster(
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
     let (id, raw) = srv.next_grpc_msg().await?;
-    let scan = BatchScanRegionsRequest::decode(raw.as_slice())
-      .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
-    assert!(!scan.range_li.is_empty());
-    send_unary(&mut srv, id, &scan_resp(vec![pd_region])).await?;
+    let query =
+      decode_query_region(raw.as_slice()).ok_or_else(|| IoError::new(ErrorKind::InvalidData))?;
+    assert!(!query.key_li.is_empty());
+    srv.send_head(id, false).await?;
+    srv
+      .send_msg(id, &query_region_resp(&query, vec![pd_region]))
+      .await?;
     let (id, raw) = srv.next_grpc_msg().await?;
     let _ =
       GetStoreRequest::decode(raw.as_slice()).map_err(|_| IoError::new(ErrorKind::InvalidData))?;
@@ -334,15 +340,8 @@ fn scan_multi_isolates_region_error_retry() -> TestResult {
 fn scan_multi_backend_handles_empty_single_and_multi() -> TestResult {
   let rt = Runtime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
-    let (_, client, stats, _task_li) = start_cluster(
-      &[
-        (b"a1", b"va1"),
-        (b"a2", b"va2"),
-        (b"b1", b"vb1"),
-      ],
-      None,
-    )
-    .await?;
+    let (_, client, stats, _task_li) =
+      start_cluster(&[(b"a1", b"va1"), (b"a2", b"va2"), (b"b1", b"vb1")], None).await?;
     let mk_req = |begin: &[u8], end: &[u8]| ScanReq {
       begin: begin.to_vec(),
       end: end.to_vec(),
@@ -372,11 +371,8 @@ fn scan_multi_backend_handles_empty_single_and_multi() -> TestResult {
     );
 
     // Multi range preserves input order and length.
-    let multi_out = KvClient::scan_multi(
-      &client,
-      vec![mk_req(b"b", b"c"), mk_req(b"a", b"b")],
-    )
-    .await?;
+    let multi_out =
+      KvClient::scan_multi(&client, vec![mk_req(b"b", b"c"), mk_req(b"a", b"b")]).await?;
     assert_eq!(
       multi_out,
       vec![

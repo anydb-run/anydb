@@ -27,6 +27,7 @@ mod backfill;
 mod backfill_sort;
 mod column;
 mod column_job;
+mod extent;
 mod family;
 mod flashback;
 mod gin;

@@ -12,11 +12,10 @@ use crate::{
   },
   error::{Error, Result},
   key::{
-    frozen_org_prefix, group_org_prefix, group_org_reverse_key, group_user_org_prefix,
-    group_user_reverse_org_prefix, org_weight_key, parse_group_org_key, parse_usage_detail_key,
-    parse_usage_manifest_key, scan_range_from, usage_detail_all_prefix, usage_detail_key,
-    usage_detail_org_prefix, usage_detail_prefix, usage_manifest_all_prefix, usage_manifest_key,
-    usage_manifest_org_prefix, usage_manifest_prefix,
+    frozen_org_prefix, parse_usage_detail_key, parse_usage_manifest_key, scan_range_from,
+    usage_detail_all_prefix, usage_detail_key, usage_detail_org_prefix, usage_detail_prefix,
+    usage_manifest_all_prefix, usage_manifest_key, usage_manifest_org_prefix,
+    usage_manifest_prefix,
   },
   model::{
     AdminIdentity, Page, UsageDetail, UsageDetailRow, UsageField, UsageManifest, UsageManifestRow,
@@ -62,7 +61,7 @@ fn detail_needs_update(prev: UsageReading, next: UsageReading) -> Result<bool> {
   if same_counters {
     return Ok(false);
   }
-  if next.cpu_us < prev.cpu_us || next.storage_byte_day < prev.storage_byte_day {
+  if next.read_row_cnt < prev.read_row_cnt || next.write_row_cnt < prev.write_row_cnt {
     return Err(Error::Regression);
   }
   Ok(true)
@@ -84,77 +83,18 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     Ok(())
   }
 
-  /// Deletes every organization-scoped admin row of tables 209, 210, 211 and 215,
-  /// including reverse index rows in tables 209 and 210.
+  /// Deletes every organization-scoped frozen-account row of table 211.
   ///
-  /// Usage, bill and payment archives are intentionally retained. Repeated calls
-  /// are idempotent so a resumed org destroy can retry safely.
+  /// Usage archives are intentionally retained. Repeated calls are idempotent
+  /// so a resumed org destroy can retry safely.
   pub async fn purge_org_admin_rows(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<()> {
     let org_raw = org_id.get();
     if org_raw == 0 {
       return Err(Error::InvalidInput("organization id must be positive"));
     }
     let scan_ts = self.control.tso().await?;
-    self.purge_group_org_rows(org_raw, scan_ts, budget).await?;
-    for prefix in [
-      group_user_org_prefix(org_raw),
-      group_user_reverse_org_prefix(org_raw),
-      frozen_org_prefix(org_raw),
-    ] {
-      self.purge_prefix(&prefix, scan_ts, budget).await?;
-    }
-    let weight_key = org_weight_key(org_raw);
-    let mut txn = self.begin_optimistic(budget).await?;
-    if txn.get(&weight_key).await?.is_some() {
-      txn.delete(&weight_key)?;
-      txn.commit().await?;
-    } else {
-      txn.rollback().await?;
-    }
-    Ok(())
-  }
-
-  async fn purge_group_org_rows(
-    &self,
-    org_raw: u64,
-    scan_ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    const BATCH_ROWS: u32 = 256;
-    let prefix = group_org_prefix(org_raw);
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-      Self::check_budget(budget)?;
-      let pair_li = self
-        .scan_range_at(
-          scan_range_from(&prefix, cursor.as_deref()),
-          BATCH_ROWS,
-          scan_ts,
-          budget,
-        )
-        .await?;
-      if pair_li.is_empty() {
-        return Ok(());
-      }
-      let full = pair_li.len() == BATCH_ROWS as usize;
-      cursor = pair_li
-        .last()
-        .and_then(|(k, _)| k.get(prefix.len()..).map(<[u8]>::to_vec));
-      let mut txn = self.begin_optimistic(budget).await?;
-      for (key, _) in &pair_li {
-        let (row_org, group_id) = parse_group_org_key(key).ok_or(Error::Corrupt)?;
-        if row_org != org_raw {
-          txn.rollback().await?;
-          return Err(Error::Corrupt);
-        }
-        txn.delete(key)?;
-        txn.delete(&group_org_reverse_key(row_org, group_id))?;
-      }
-      txn.commit().await?;
-      if !full {
-        return Ok(());
-      }
-    }
+    let prefix = frozen_org_prefix(org_raw);
+    self.purge_prefix(&prefix, scan_ts, budget).await
   }
 
   async fn purge_prefix(&self, prefix: &[u8], scan_ts: u64, budget: TimeoutBudget) -> Result<()> {
@@ -272,11 +212,18 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let total = UsageReading::from_shares(share_li.iter().map(|(_, usage)| usage))?;
-    if total.gap.rejects_zero() && total.storage_byte == 0 && total.storage_byte_day == 0 {
+    if total.gap.rejects_zero()
+      && total.read_row_cnt == 0
+      && total.write_row_cnt == 0
+      && total.storage_byte == 0
+    {
       return Err(Error::Snapshot);
     }
     if share_li.iter().any(|(_, usage)| {
-      usage.gap.rejects_zero() && usage.storage_byte == 0 && usage.storage_byte_day == 0
+      usage.gap.rejects_zero()
+        && usage.read_row_cnt == 0
+        && usage.write_row_cnt == 0
+        && usage.storage_byte == 0
     }) {
       return Err(Error::Snapshot);
     }
@@ -339,7 +286,9 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
             revision: prior.revision + 1,
           };
           sealed = true;
-        } else if total.cpu_us < prev.cpu_us || total.storage_byte_day < prev.storage_byte_day {
+        } else if total.read_row_cnt < prev.read_row_cnt
+          || total.write_row_cnt < prev.write_row_cnt
+        {
           txn.rollback().await?;
           return Err(Error::Regression);
         }

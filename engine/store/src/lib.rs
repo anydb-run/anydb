@@ -18,6 +18,7 @@ mod store;
 mod txn;
 mod usage;
 
+pub use anydb_base::RawUsageDelta;
 pub use anydb_kv_proto::kvrpcpb::Assertion;
 pub use anydb_tuple::RowKeyAad;
 pub use datum::{
@@ -37,7 +38,7 @@ pub use txn::{
   types::{
     DEFAULT_TXN_TIMEOUT, IsolationLevel, LocalKeyState, MutationOverlay, Notice, OverlayEntry,
     ReadShape, RollbackReport, Savepoint, ScanScope, SqlTxnCfg, TxnDdlPolicy, TxnOutcome,
-    TxnStateTag, TxnUsageBuf, UsageDelta, UsageHolder, UsageObject,
+    TxnStateTag,
   },
 };
 pub use usage::sidecar_object_byte;

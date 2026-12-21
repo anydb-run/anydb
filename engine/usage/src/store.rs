@@ -1,9 +1,4 @@
-//! Persistence boundary for encoded usage rows.
-//!
-//! Every method is scoped to one keyspace because TiKV API v2 forbids a
-//! distributed transaction across keyspaces. Node-owned ledger rows include
-//! `(node_id, boot_epoch)` in their keys, so writes are pure blind overwrites
-//! with zero reads, zero cross-node conflicts, and naturally idempotent retries.
+//! Persistence boundary for encoded raw usage rows.
 
 use core::future::Future;
 
@@ -11,22 +6,20 @@ use anydb_base::{KeyRange, TimeoutBudget};
 use hio_sync::AbortToken;
 
 use crate::{
-  bucket::{UsageRow, UsageTarget},
+  bucket::UsageRow,
+  bucket::UsageTarget,
   error::Result,
   sink::default_boot_epoch,
 };
 
 /// Reads and writes encoded usage rows of one keyspace at a time.
 pub trait UsageStore {
-  /// Returns an ordered boot epoch used to isolate rows written by one node
-  /// process from earlier incarnations of the same node.
+  /// Returns an ordered boot epoch isolating one node process incarnation.
   fn writer_epoch(&self) -> impl Future<Output = Result<u64>> {
     async { default_boot_epoch() }
   }
 
-  /// Blind-overwrites encoded rows of exactly one keyspace in large batches.
-  ///
-  /// Retrying the same batch must be idempotent without performing read-modify-write.
+  /// Blind-overwrites encoded rows of exactly one keyspace in bounded batches.
   fn write_target(
     &self,
     target: UsageTarget,

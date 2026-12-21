@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb::PgOrgAuth;
 use anydb_base::{DatabaseId, EngineKind, NodeId, OrgId, TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, advisory_lock_key, node_lease_key};
+use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, node_lease_key};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_org::{ConnLeaseScope, ConnLeaseSlice, conn_lease_key, worker_node_id};
 use hio::{Runtime, sync::AbortSource, time::sleep};
@@ -145,7 +145,7 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
       let mut client_a = connect(&cluster.a).await?;
       exec(&mut client_a, "SELECT pg_advisory_lock(42)").await?;
       let lock_id = AdvisoryLockId::new(AdvisoryKind::Big, 42);
-      let held = cluster
+      let _held = cluster
         .a
         .engine
         .probe()
@@ -190,20 +190,6 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
           .any(|lease| lease.node_id.get() == u64::from(NODE_A)),
         "an expired node lease must leave the peer cluster view"
       );
-      let mut expired = held;
-      expired.expire_ts_ms = 1;
-      cluster
-        .a
-        .engine
-        .probe()
-        .kv
-        .put_raw(
-          &advisory_lock_key(org.org_id.get(), db.db_id.get(), lock_id),
-          &expired.encode(),
-          TimeoutBudget::empty(),
-        )
-        .await
-        .map_err(err_str)?;
       assert_eq!(
         scalar(&mut client_b, "SELECT pg_try_advisory_lock(42)").await?,
         "t"

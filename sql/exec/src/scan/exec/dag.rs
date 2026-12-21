@@ -1,9 +1,10 @@
 // TiKV coprocessor DAG scan.
 
+use core::mem::replace;
+
 use anydb_copr::{column_ref, int_literal};
 use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
 use anydb_tuple::{decode_i64, encode_i64};
-use core::mem::replace;
 use prost::Message as _;
 
 /// One half-open logical key range.
@@ -448,7 +449,6 @@ impl<B: KvClient> TiKvDagExec<B> {
         self.advance_range();
         continue;
       };
-      ctx.usage.record_rpc(batch.usage, Some("external"));
       record_dag_stat(ctx, &batch, self.read_mode, self.paging_size() != 0);
       if batch.row_cnt() == 0 {
         continue;
@@ -782,9 +782,6 @@ fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   stat.byte_read = stat
     .byte_read
     .saturating_add(batch.usage.processed_byte_cnt);
-  stat.tikv_cpu_us = stat
-    .tikv_cpu_us
-    .saturating_add(batch.usage.tikv_cpu_ns / 1_000);
   if read_mode.is_follower() {
     stat.follower_read = stat.follower_read.saturating_add(1);
   } else {

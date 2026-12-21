@@ -7,16 +7,9 @@ fn owned_row(chunk: &DataChunk, row: usize) -> Result<DataRow> {
   Ok(out)
 }
 
-/// Heap bytes retained by one column batch.
-///
-/// Lane buffers cover the payload; the per-row handles and hash-chain links
-/// are charged too so the resident table stays within the same budget.
-fn estimate_chunk_byte(chunk: &DataChunk) -> usize {
-  chunk.byte_len().saturating_add(
-    chunk
-      .row_len()
-      .saturating_mul(size_of::<RowHandle>().saturating_add(size_of::<u32>().saturating_mul(2))),
-  )
+/// Retained bytes of one build chunk payload plus its structural header.
+fn chunk_retained_byte(chunk: &DataChunk) -> usize {
+  chunk.byte_len().saturating_add(size_of::<DataChunk>())
 }
 
 fn key_type_li(key_li: &[ScalarExpr], schema: &[SqlType]) -> Vec<SqlType> {
@@ -445,5 +438,64 @@ fn probe_rf_slice<'a>(
     vec.resize(rf_hashes.len(), true);
     filter.may_contain_opt_slice(rf_hashes, vec);
     Some(vec.as_slice())
+  }
+}
+
+impl<B: KvClient> HashJoinExec<B> {
+  /// Retained build-side bytes from resident chunks, handles, hash chains and
+  /// match metadata, maintained in `O(1)` from vector capacities.
+  fn resident_build_byte(&self) -> usize {
+    self
+      .build_byte
+      .saturating_add(
+        self
+          .build_handle_li
+          .capacity()
+          .saturating_mul(size_of::<RowHandle>()),
+      )
+      .saturating_add(
+        self
+          .build_chunk_li
+          .capacity()
+          .saturating_mul(size_of::<DataChunk>()),
+      )
+      .saturating_add(self.bucket.byte())
+      .saturating_add(self.matched.capacity())
+      .saturating_add(
+        self
+          .null_build_idx_li
+          .capacity()
+          .saturating_mul(size_of::<u32>()),
+      )
+  }
+
+  /// Conservative resident peak after absorbing `chunk`, including capacity
+  /// growth and the transient old/new hash-table arrays during a grow.
+  fn projected_absorb_peak_byte(&self, chunk: &DataChunk) -> usize {
+    let row_cnt = chunk.row_len();
+    let handle_cap = grown_vec_cap(
+      self.build_handle_li.capacity(),
+      self.build_handle_li.len(),
+      row_cnt,
+    );
+    let chunk_cap = grown_vec_cap(self.build_chunk_li.capacity(), self.build_chunk_li.len(), 1);
+    let matched_cap = if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+      grown_vec_cap(self.matched.capacity(), self.matched.len(), row_cnt)
+    } else {
+      self.matched.capacity()
+    };
+    let null_cap = grown_vec_cap(
+      self.null_build_idx_li.capacity(),
+      self.null_build_idx_li.len(),
+      row_cnt,
+    );
+    self
+      .build_byte
+      .saturating_add(chunk_retained_byte(chunk))
+      .saturating_add(handle_cap.saturating_mul(size_of::<RowHandle>()))
+      .saturating_add(chunk_cap.saturating_mul(size_of::<DataChunk>()))
+      .saturating_add(self.bucket.peak_after_push_byte(row_cnt))
+      .saturating_add(matched_cap)
+      .saturating_add(null_cap.saturating_mul(size_of::<u32>()))
   }
 }

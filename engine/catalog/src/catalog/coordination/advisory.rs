@@ -13,8 +13,6 @@ use crate::{AdvisoryKind, SYS_ADVISORY_LOCK};
 
 /// Row tag of one durable advisory holder inside `SYS_ADVISORY_LOCK`.
 const ADVISORY_HOLDER_TAG: u8 = 0x82;
-/// Row tag of the per-lock advisory transition guard.
-const ADVISORY_GUARD_TAG: u8 = 0x83;
 /// Width of one `LeaseOwnerId` embedded in an advisory holder key.
 const ADVISORY_OWNER_LEN: usize = 16;
 
@@ -54,7 +52,7 @@ fn advisory_holder_key(
 }
 
 fn advisory_guard_key(org_id: u64, db_id: u64, id: AdvisoryLockId) -> Vec<u8> {
-  advisory_lock_prefix(org_id, db_id, ADVISORY_GUARD_TAG, id)
+  crate::advisory_lock_key(org_id, db_id, id)
 }
 
 type AdvisoryHolderRow = (u64, u64, AdvisoryLockId, LeaseOwnerId, bool);
@@ -62,7 +60,7 @@ type AdvisoryHolderRow = (u64, u64, AdvisoryLockId, LeaseOwnerId, bool);
 /// Parses one durable advisory holder key into its complete identity.
 fn parse_advisory_holder_key(key: &[u8]) -> Option<AdvisoryHolderRow> {
   if crate::table_id_of(key) != Some(SYS_ADVISORY_LOCK)
-    || key.len() != PREFIX_LEN + ID_LEN * 3 + 1 + ADVISORY_OWNER_LEN + 1
+    || key.len() != PREFIX_LEN + ID_LEN * 3 + 2 + ADVISORY_OWNER_LEN + 1
   {
     return None;
   }
@@ -276,29 +274,50 @@ impl<B: KvClient> Catalog<B> {
     let (org_id, db_id) = scope;
     check_ttl(ttl_ms)?;
     let id = template.id();
+    let guard_key = advisory_guard_key(org_id, db_id, id);
     let holder_key = advisory_holder_key(org_id, db_id, id, template.owner_id, shared);
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let raw = self.get_at(&holder_key, start_ts, budget).await?;
-    let Some(raw) = raw else {
-      return Ok(None);
-    };
-    let current = AdvisoryLock::decode(&raw)?;
-    if !current.is_live(now_ms) || current.owner_id != template.owner_id {
-      return Ok(None);
+    for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
+      let start_ts = self.backend.tso().await?;
+      let now_ms = tso_physical_ms(start_ts);
+      let raw = self.get_at(&holder_key, start_ts, budget).await?;
+      let Some(raw) = raw else {
+        return Ok(None);
+      };
+      let current = AdvisoryLock::decode(&raw)?;
+      if !current.is_live(now_ms) || current.owner_id != template.owner_id {
+        return Ok(None);
+      }
+      let next = AdvisoryLock {
+        expire_ts_ms: now_ms.saturating_add(ttl_ms),
+        ..current
+      };
+      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+      let guard_next = guard_raw
+        .as_deref()
+        .map(GcLease::decode_counter)
+        .transpose()?
+        .unwrap_or(0)
+        .saturating_add(1);
+      let mutation_li = vec![
+        MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
+          if guard_raw.is_some() {
+            Assertion::Exist
+          } else {
+            Assertion::NotExist
+          },
+        ),
+        MutationEntry::put(&holder_key, &next.encode()).with_assertion(Assertion::Exist),
+      ];
+      match self
+        .mutate_at(start_ts, mutation_li, &guard_key, budget)
+        .await
+      {
+        Ok(_) => return Ok(Some(next)),
+        Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
+        Err(err) => return Err(err),
+      }
     }
-    let next = AdvisoryLock {
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      ..current
-    };
-    match self
-      .cas_put_observed(start_ts, &holder_key, Some(&raw), &next.encode(), budget)
-      .await
-    {
-      Ok(true) => Ok(Some(next)),
-      Ok(false) => Ok(None),
-      Err(err) => Err(err),
-    }
+    Ok(None)
   }
 
   /// Deletes one specific shared/exclusive holder row owned by `owner_id`.

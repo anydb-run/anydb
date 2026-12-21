@@ -9,8 +9,8 @@ use anydb_net::{CoreStat as ServerStat, PID_NODE_MASK, Shutdown};
 use hio::{
   chan::{MAsyncRx, mpmc},
   net::NetBufPoolCfg,
-  r#trait::PollMode,
   topo::Placement,
+  r#trait::PollMode,
 };
 
 use crate::{
@@ -224,7 +224,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
           spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
           boot.spawn_admin(
             worker_cfg.admin_listen,
-            AdminState::new(boot.snapshot(node_id, 0), None, None, Some(stat_rx), None),
+            AdminState::new(boot.snapshot(node_id, 0), None, None, Some(stat_rx)),
           );
         } else {
           drop(stat_rx);

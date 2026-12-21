@@ -1,7 +1,9 @@
 //! r22p5: targeted tests for single-mutation `prewrite()` fast path,
 //! `region_cnt()` shortcut for `len <= 1`, and `BatchGet` `u64::MAX` lock guard.
 
-use hio::{Either, IoResult, JoinHandle, Runtime, chan::oneshot, select, tcp::listen, try_spawn_local};
+use hio::{
+  Either, IoResult, JoinHandle, Runtime, chan::oneshot, select, tcp::listen, try_spawn_local,
+};
 #[path = "support/batch_h2.rs"]
 pub mod batch_h2;
 pub mod support;
@@ -36,7 +38,10 @@ use anydb_kv_proto::{
 };
 use batch_h2::{ok_batch_resp, spawn_batch_store};
 use prost::Message;
-use support::{H2Server, bootstrap_channel, ok_header, send_unary};
+use support::{
+  H2Server, bootstrap_channel, decode_query_region, ok_header, query_region_resp, send_query_reply,
+  send_unary,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -100,22 +105,27 @@ async fn spawn_route_pd(store_addr: String, region: PdRegion) -> Result<RoutePd,
     let (rx, tx) = stream.into_split();
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
+    let mut query_head: Option<u32> = None;
     loop {
       let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
         Either::Left(Ok(pair)) => pair,
         Either::Left(Err(_)) | Either::Right(_) => break,
       };
       let header = Some(ok_header());
-      if BatchScanRegionsRequest::decode(raw.as_slice())
-        .is_ok_and(|scan| !scan.range_li.is_empty())
+
+      if let Some(qreq) = decode_query_region(raw.as_slice()) {
+        let resp = query_region_resp(&qreq, vec![region.clone()]);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+        continue;
+      }
+      if BatchScanRegionsRequest::decode(raw.as_slice()).is_ok_and(|scan| !scan.range_li.is_empty())
       {
         let resp = BatchScanRegionsResponse {
           header,
           region_li: vec![region.clone()],
         };
         send_unary(&mut srv, id, &resp).await?;
-      } else if GetRegionRequest::decode(raw.as_slice())
-        .is_ok_and(|req| !req.region_key.is_empty())
+      } else if GetRegionRequest::decode(raw.as_slice()).is_ok_and(|req| !req.region_key.is_empty())
       {
         let resp = GetRegionResponse {
           header,
@@ -166,7 +176,10 @@ fn fast_retry_cfg() -> RetryCfg {
 fn batch_get_with_max_ts_returns_key_locked_without_check_txn_status() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let codec = KeyspaceCodec::new(KeyspaceId::new(42).expect("valid keyspace id"), "ks_r22p5_bg");
+    let codec = KeyspaceCodec::new(
+      KeyspaceId::new(42).expect("valid keyspace id"),
+      "ks_r22p5_bg",
+    );
     let packed_k1 = codec.pack_key(b"k1");
     let packed_k2 = codec.pack_key(b"k2");
     let batch_ts_log = Rc::new(RefCell::new(Vec::<u64>::new()));
@@ -308,7 +321,10 @@ fn batch_get_with_max_ts_returns_key_locked_without_check_txn_status() -> TestRe
 fn prewrite_one_matches_multikey_one_pc_lock_and_region_cnt() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let codec = KeyspaceCodec::new(KeyspaceId::new(43).expect("valid keyspace id"), "ks_r22p5_pw");
+    let codec = KeyspaceCodec::new(
+      KeyspaceId::new(43).expect("valid keyspace id"),
+      "ks_r22p5_pw",
+    );
     let seen_li = Rc::new(RefCell::new(Vec::<PrewriteRequest>::new()));
     let lock_once = Rc::new(Cell::new(false));
     let fail_already_exist = Rc::new(Cell::new(false));
@@ -438,10 +454,7 @@ fn prewrite_one_matches_multikey_one_pc_lock_and_region_cnt() -> TestResult {
       15
     );
     assert_eq!(wire_one.assertion_level, AssertionLevel::Fast as i32);
-    assert_eq!(
-      wire_one.context.as_ref().map(|ctx| ctx.txn_source),
-      Some(9)
-    );
+    assert_eq!(wire_one.context.as_ref().map(|ctx| ctx.txn_source), Some(9));
 
     // 2. Single-mutation lock conflict resolves and retries cleanly.
     lock_once.set(true);

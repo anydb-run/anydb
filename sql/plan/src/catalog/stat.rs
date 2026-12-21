@@ -15,6 +15,7 @@ use crate::{
     pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT},
     stat::{ColumnStat, Histogram, TOP_N_K, TableStat, TopN},
   },
+  payload::{PayloadError, PayloadReader},
 };
 
 const SYS_STATS_MAGIC: [u8; 4] = *b"PST0";
@@ -249,11 +250,7 @@ impl StatsCatalogSpi for StatsCatalog {
 }
 
 fn unique_key_li_from_meta(meta: &TableMeta) -> Vec<Vec<ColId>> {
-  let is_active = |col_id: ColId| {
-    meta
-      .column(col_id)
-      .is_some_and(|column| !column.dropped)
-  };
+  let is_active = |col_id: ColId| meta.column(col_id).is_some_and(|column| !column.dropped);
   let mut out = Vec::new();
   let mut push = |key: &[ColId]| {
     if !key.is_empty() && key.iter().all(|&col_id| is_active(col_id)) {
@@ -340,7 +337,7 @@ fn build_column_stat(
 }
 
 fn decode_sys_stats_payload(data: &[u8]) -> Result<DecodedSysTable> {
-  let mut reader = PayloadReader { data, pos: 0 };
+  let mut reader = PayloadReader::new(data);
   if reader.take(4)? != SYS_STATS_MAGIC {
     return Err(Error::InvalidPlan("bad SYS_STATS magic"));
   }
@@ -412,58 +409,11 @@ fn decode_sys_stats_payload(data: &[u8]) -> Result<DecodedSysTable> {
   Ok(DecodedSysTable { row_cnt, col_li })
 }
 
-struct PayloadReader<'a> {
-  data: &'a [u8],
-  pos: usize,
-}
-
-impl<'a> PayloadReader<'a> {
-  fn remaining(&self) -> usize {
-    self.data.len().saturating_sub(self.pos)
-  }
-
-  fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-    let end = self
-      .pos
-      .checked_add(len)
-      .ok_or(Error::InvalidPlan("SYS_STATS length overflow"))?;
-    let slice = self
-      .data
-      .get(self.pos..end)
-      .ok_or(Error::InvalidPlan("truncated SYS_STATS payload"))?;
-    self.pos = end;
-    Ok(slice)
-  }
-
-  fn u8(&mut self) -> Result<u8> {
-    Ok(self.take(1)?[0])
-  }
-
-  fn u32(&mut self) -> Result<u32> {
-    let raw = self.take(4)?;
-    let mut buf = [0_u8; 4];
-    buf.copy_from_slice(raw);
-    Ok(u32::from_le_bytes(buf))
-  }
-
-  fn u64(&mut self) -> Result<u64> {
-    let raw = self.take(8)?;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(raw);
-    Ok(u64::from_le_bytes(buf))
-  }
-
-  fn i64(&mut self) -> Result<i64> {
-    let raw = self.take(8)?;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(raw);
-    Ok(i64::from_le_bytes(buf))
-  }
-
-  fn f64(&mut self) -> Result<f64> {
-    let raw = self.take(8)?;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(raw);
-    Ok(f64::from_le_bytes(buf))
+impl From<PayloadError> for Error {
+  fn from(error: PayloadError) -> Self {
+    match error {
+      PayloadError::Overflow => Self::InvalidPlan("SYS_STATS length overflow"),
+      PayloadError::Truncated => Self::InvalidPlan("truncated SYS_STATS payload"),
+    }
   }
 }

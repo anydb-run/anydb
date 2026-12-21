@@ -2,6 +2,7 @@
 
 use std::{
   cell::{Cell, RefCell},
+  collections::BTreeMap,
   io,
   net::Ipv4Addr,
   rc::Rc,
@@ -343,6 +344,116 @@ pub fn scan_resp(region_li: Vec<pdpb::PdRegion>) -> pdpb::BatchScanRegionsRespon
     header: Some(ok_header()),
     region_li,
   }
+}
+
+/// Converts one scripted region fixture into a QueryRegion entry.
+pub fn region_response(region: pdpb::PdRegion) -> pdpb::RegionResponse {
+  pdpb::RegionResponse {
+    region: region.region,
+    leader: region.leader,
+    down_peer_li: region.down_peer_li,
+    pending_peer_li: region.pending_peer_li,
+    bucket: region.bucket,
+  }
+}
+
+/// Builds one `QueryRegionResponse` from scripted region fixtures.
+///
+/// Keys map to the region containing them and predecessor keys map to the
+/// region immediately below the key, mirroring PD 9 semantics.
+pub fn query_region_resp(
+  req: &pdpb::QueryRegionRequest,
+  region_li: Vec<pdpb::PdRegion>,
+) -> pdpb::QueryRegionResponse {
+  let region_li: Vec<_> = region_li
+    .into_iter()
+    .filter(|region| region.region.is_some())
+    .collect();
+  let mut key_id_map = Vec::with_capacity(req.key_li.len());
+  let mut prev_key_id_map = Vec::with_capacity(req.prev_key_li.len());
+  let mut regions_by_id = BTreeMap::new();
+  let mut push_region = |region: &pdpb::PdRegion| -> u64 {
+    let id = region.region.as_ref().map_or(0, |meta| meta.id);
+    if id != 0 {
+      regions_by_id
+        .entry(id)
+        .or_insert_with(|| region_response(region.clone()));
+    }
+    id
+  };
+  for key in &req.key_li {
+    let found = region_li.iter().find(|region| {
+      let Some(meta) = region.region.as_ref() else {
+        return false;
+      };
+      key.as_slice() >= meta.start_key.as_slice()
+        && (meta.end_key.is_empty() || key.as_slice() < meta.end_key.as_slice())
+    });
+    key_id_map.push(found.map_or(0, &mut push_region));
+  }
+  for key in &req.prev_key_li {
+    let found = region_li
+      .iter()
+      .find(|region| {
+        let Some(meta) = region.region.as_ref() else {
+          return false;
+        };
+        meta.start_key.as_slice() < key.as_slice()
+          && (meta.end_key.is_empty() || key.as_slice() <= meta.end_key.as_slice())
+      })
+      .or_else(|| {
+        region_li.iter().find(|region| {
+          let Some(meta) = region.region.as_ref() else {
+            return false;
+          };
+          key.as_slice() >= meta.start_key.as_slice()
+            && (meta.end_key.is_empty() || key.as_slice() < meta.end_key.as_slice())
+        })
+      });
+    prev_key_id_map.push(found.map_or(0, &mut push_region));
+  }
+  for &id in &req.id_li {
+    if let Some(region) = region_li
+      .iter()
+      .find(|region| region.region.as_ref().is_some_and(|meta| meta.id == id))
+    {
+      push_region(region);
+    }
+  }
+  pdpb::QueryRegionResponse {
+    header: Some(ok_header()),
+    key_id_map,
+    prev_key_id_map,
+    regions_by_id,
+  }
+}
+
+/// Decodes one `QueryRegionRequest` frame, rejecting unrelated unary messages.
+pub fn decode_query_region(raw: &[u8]) -> Option<pdpb::QueryRegionRequest> {
+  pdpb::QueryRegionRequest::decode(raw)
+    .ok()
+    .filter(|req| !req.key_li.is_empty() || !req.prev_key_li.is_empty() || !req.id_li.is_empty())
+}
+
+/// Sends one QueryRegion response on a persistent stream.
+///
+/// Response HEADERS are written once per stream identifier; subsequent frames
+/// carry DATA only so the bidirectional stream stays open.
+pub async fn send_query_reply<Rx, Tx>(
+  srv: &mut H2Server<Rx, Tx>,
+  id: u32,
+  head_id: &mut Option<u32>,
+  resp: &pdpb::QueryRegionResponse,
+) -> IoResult<()>
+where
+  Rx: AsyncReadRent,
+  Tx: AsyncWriteRent,
+{
+  if *head_id != Some(id) {
+    srv.send_head(id, false).await?;
+    *head_id = Some(id);
+  }
+  srv.send_msg(id, resp).await
 }
 
 pub fn store_resp(address: &str) -> pdpb::GetStoreResponse {

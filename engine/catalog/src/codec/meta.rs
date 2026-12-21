@@ -18,6 +18,14 @@ pub(crate) fn encode_database(meta: &DatabaseMeta) -> Result<Vec<u8>> {
   w.u32(meta.max_conn);
   let flags = u8::from(meta.is_template) | (u8::from(meta.allow_connections) << 1);
   w.u8(flags);
+  let extent_cnt =
+    u32::try_from(meta.phys_extent_li.len()).map_err(|_| Error::CorruptValue)?;
+  w.u32(extent_cnt);
+  for extent in &meta.phys_extent_li {
+    w.i64(extent.start_phys_id);
+    w.i64(extent.end_phys_id);
+  }
+  w.i64(meta.phys_alloc_cursor);
   seal_value(w.buf)
 }
 
@@ -40,6 +48,14 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
     return Err(Error::CorruptValue);
   }
   let (is_template, allow_connections) = ((flags & 1) != 0, (flags & 2) != 0);
+  let extent_cnt = bounded_len(r.u32()?, r.remaining(), 16)?;
+  let mut phys_extent_li = Vec::with_capacity(extent_cnt);
+  for _ in 0..extent_cnt {
+    let start = r.i64()?;
+    let end = r.i64()?;
+    phys_extent_li.push(PhysExtent::new(start, end).map_err(|_| Error::CorruptValue)?);
+  }
+  let phys_alloc_cursor = r.i64()?;
   if !r.is_empty() {
     return Err(Error::CorruptValue);
   }
@@ -57,6 +73,8 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
     max_conn,
     is_template,
     allow_connections,
+    phys_extent_li,
+    phys_alloc_cursor,
   })
 }
 

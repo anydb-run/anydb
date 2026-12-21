@@ -310,7 +310,10 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         self.row_count = 1;
         Ok(Step::Normal)
       }
-      None if execute.strict => Err(Error::NoDataFound),
+      None if execute.strict => Err(Error::Raised(Box::new(Diagnostic::new(
+        SqlState::STRICT_NO_ROW,
+        "INTO clause returned no row",
+      )))),
       None => {
         for place in &execute.into_li {
           self.assign_place(place, OwnedDatum::Null).await?;

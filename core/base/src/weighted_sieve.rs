@@ -621,7 +621,10 @@ where
           let old_w = replace(slot_weight, weight);
           *visited = true;
           prev_val = Some(replace(slot_val, value));
-          state.size_bytes = state.size_bytes.saturating_sub(old_w).saturating_add(weight);
+          state.size_bytes = state
+            .size_bytes
+            .saturating_sub(old_w)
+            .saturating_add(weight);
         }
         while state.size_bytes > state.max_bytes || state.index.len() > state.max_entries {
           match state.evict_one(Some(idx)) {

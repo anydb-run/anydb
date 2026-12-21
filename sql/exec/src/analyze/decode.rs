@@ -1,10 +1,11 @@
+use anydb_plan::payload::{PayloadError, PayloadReader};
 use itoa::Buffer as ItoaBuffer;
 use prost::Message;
 use zmij::Buffer as ZmijBuffer;
 
 /// Decodes one statistics payload.
 pub fn decode_analyze_resp(data: &[u8]) -> Result<AnalyzeResp> {
-  let mut reader = Reader { data, pos: 0 };
+  let mut reader = PayloadReader::new(data);
   if reader.take(4)? != RESP_MAGIC {
     return Err(Error::Analyze("bad magic"));
   }
@@ -184,7 +185,9 @@ fn native_column_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeColumnsResp) -> Re
     let collector = resp
       .collector_li
       .get(position - handle_skip)
-      .ok_or(Error::Analyze("analyze response is missing a column collector"))?;
+      .ok_or(Error::Analyze(
+        "analyze response is missing a column collector",
+      ))?;
     let sketch = collector_sketch(Some(collector));
     let histogram = (plan.primary_col_id.get() == col.get())
       .then(|| pk_hist.clone())
@@ -207,10 +210,9 @@ fn native_column_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeColumnsResp) -> Re
 }
 
 fn native_index_resp(plan: &AnalyzePlan, resp: &tipb::AnalyzeIndexResp) -> Result<AnalyzeResp> {
-  let collector = resp
-    .collector
-    .as_deref()
-    .ok_or(Error::Analyze("analyze index response is missing its collector"))?;
+  let collector = resp.collector.as_deref().ok_or(Error::Analyze(
+    "analyze index response is missing its collector",
+  ))?;
   let row_cnt = u64::try_from(collector.count.max(0)).unwrap_or(0);
   let null_cnt = u64::try_from(collector.null_count.max(0)).unwrap_or(0);
   let sketch = collector_sketch(Some(collector));
@@ -530,7 +532,9 @@ fn tipb_datum(raw: &[u8]) -> Option<TipbDatum<'_>> {
         let raw_slice = raw.get(pos..pos.checked_add(8)?)?;
         pos += 8;
         if field == 5 {
-          value = Some(TipbDatum::Float(f64::from_le_bytes(raw_slice.try_into().ok()?)));
+          value = Some(TipbDatum::Float(f64::from_le_bytes(
+            raw_slice.try_into().ok()?,
+          )));
         }
       }
       2 => {
@@ -618,59 +622,11 @@ fn read_varint(raw: &[u8], mut pos: usize) -> Option<(u64, usize)> {
   Some((value, pos))
 }
 
-/// Bounds-checked payload reader.
-struct Reader<'a> {
-  data: &'a [u8],
-  pos: usize,
-}
-
-impl<'a> Reader<'a> {
-  fn remaining(&self) -> usize {
-    self.data.len().saturating_sub(self.pos)
-  }
-
-  fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-    let end = self
-      .pos
-      .checked_add(len)
-      .ok_or(Error::Analyze("length overflow"))?;
-    let slice = self
-      .data
-      .get(self.pos..end)
-      .ok_or(Error::Analyze("truncated payload"))?;
-    self.pos = end;
-    Ok(slice)
-  }
-
-  fn u8(&mut self) -> Result<u8> {
-    Ok(self.take(1)?[0])
-  }
-
-  fn u32(&mut self) -> Result<u32> {
-    let raw = self.take(4)?;
-    let mut buf = [0_u8; 4];
-    buf.copy_from_slice(raw);
-    Ok(u32::from_le_bytes(buf))
-  }
-
-  fn u64(&mut self) -> Result<u64> {
-    let raw = self.take(8)?;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(raw);
-    Ok(u64::from_le_bytes(buf))
-  }
-
-  fn i64(&mut self) -> Result<i64> {
-    let raw = self.take(8)?;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(raw);
-    Ok(i64::from_le_bytes(buf))
-  }
-
-  fn f64(&mut self) -> Result<f64> {
-    let raw = self.take(8)?;
-    let mut buf = [0_u8; 8];
-    buf.copy_from_slice(raw);
-    Ok(f64::from_le_bytes(buf))
+impl From<PayloadError> for Error {
+  fn from(error: PayloadError) -> Self {
+    match error {
+      PayloadError::Overflow => Self::Analyze("length overflow"),
+      PayloadError::Truncated => Self::Analyze("truncated payload"),
+    }
   }
 }

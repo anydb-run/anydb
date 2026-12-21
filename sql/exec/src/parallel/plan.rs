@@ -10,12 +10,18 @@ use crate::{
   aggregate::AggSpec,
   error::{Error, Result},
   eval::{EvalScratch, SlotValue},
-  expr::{BoundScalar, ScalarExpr},
-  parallel::wire::{decode_datum_li, decode_datum_wire, encode_datum_li, encode_datum_wire},
+  expr::{BoundScalar, Predicate, ScalarExpr},
+  parallel::{
+    bus::ParallelError,
+    wire::{decode_datum_li, decode_datum_wire, encode_datum_li, encode_datum_wire},
+  },
 };
 
 /// Maximum expression tree depth accepted for cross-core evaluation.
 const MAX_SEND_DEPTH: usize = 128;
+
+/// Core-local aggregate inputs rebuilt from one cross-core descriptor.
+type LocalAggDesc = (Vec<AggSpec>, Vec<usize>, usize, i64, Option<String>);
 
 /// One aggregate invocation described without core-local handles.
 #[derive(Debug, Clone)]
@@ -53,6 +59,43 @@ pub(crate) struct SendBound {
   pub(crate) expr: ExprId,
   /// Runtime slot values.
   pub(crate) slot: SendSlot,
+}
+
+/// Send-safe subset of a join residual predicate.
+#[derive(Debug, Clone)]
+pub(crate) enum SendPredicate {
+  /// Constant true or false.
+  Always(bool),
+  /// `expr IS NULL`.
+  IsNull(SendScalar),
+  /// `expr IS NOT NULL`.
+  IsNotNull(SendScalar),
+  /// Binary comparison predicate.
+  Cmp {
+    /// Predicate tag matching the operator variant.
+    op: u8,
+    /// Left operand.
+    left: SendScalar,
+    /// Right operand.
+    right: SendScalar,
+  },
+  /// `expr [NOT] IN (list)`.
+  In {
+    /// Left operand.
+    expr: SendScalar,
+    /// Candidate list.
+    value_li: Vec<SendScalar>,
+    /// Whether the test is negated.
+    negated: bool,
+  },
+  /// Conjunction.
+  And(Vec<SendPredicate>),
+  /// Disjunction.
+  Or(Vec<SendPredicate>),
+  /// Negation.
+  Not(Box<SendPredicate>),
+  /// Bound boolean expression.
+  Bound(SendScalar),
 }
 
 /// Minimal expression plan rebuilt into a full `PlanIr` on the worker core.
@@ -131,9 +174,7 @@ pub(crate) struct ParallelAggDesc {
 
 impl ParallelAggDesc {
   /// Rebuilds core-local aggregate specs and grouping columns on a peer core.
-  pub(crate) fn into_local(
-    self,
-  ) -> Result<(Vec<AggSpec>, Vec<usize>, usize, i64, Option<String>)> {
+  pub(crate) fn into_local(self) -> Result<LocalAggDesc> {
     let agg_li = self
       .agg_li
       .into_iter()
@@ -196,6 +237,124 @@ impl SendScalar {
       }
     })
   }
+}
+
+impl SendPredicate {
+  /// Rebuilds one core-local predicate.
+  pub(crate) fn into_local(self) -> Result<Predicate> {
+    Ok(match self {
+      Self::Always(value) => Predicate::Always(value),
+      Self::IsNull(expr) => Predicate::IsNull(expr.into_local()?),
+      Self::IsNotNull(expr) => Predicate::IsNotNull(expr.into_local()?),
+      Self::Cmp { op, left, right } => {
+        let left = left.into_local()?;
+        let right = right.into_local()?;
+        match op {
+          0 => Predicate::Eq(left, right),
+          1 => Predicate::Ne(left, right),
+          2 => Predicate::Lt(left, right),
+          3 => Predicate::Le(left, right),
+          4 => Predicate::Gt(left, right),
+          _ => Predicate::Ge(left, right),
+        }
+      }
+      Self::In {
+        expr,
+        value_li,
+        negated,
+      } => Predicate::In {
+        expr: expr.into_local()?,
+        value_li: value_li
+          .into_iter()
+          .map(SendScalar::into_local)
+          .collect::<Result<Vec<_>>>()?,
+        negated,
+      },
+      Self::And(pred_li) => Predicate::And(
+        pred_li
+          .into_iter()
+          .map(SendPredicate::into_local)
+          .collect::<Result<Vec<_>>>()?,
+      ),
+      Self::Or(pred_li) => Predicate::Or(
+        pred_li
+          .into_iter()
+          .map(SendPredicate::into_local)
+          .collect::<Result<Vec<_>>>()?,
+      ),
+      Self::Not(pred) => Predicate::Not(Box::new(pred.into_local()?)),
+      Self::Bound(expr) => Predicate::Bound(expr.into_local()?),
+    })
+  }
+}
+
+/// Converts a pure predicate into a send-safe descriptor.
+pub(crate) fn build_predicate(pred: &Predicate, depth: usize) -> Option<SendPredicate> {
+  if depth > MAX_SEND_DEPTH {
+    return None;
+  }
+  let next = depth.saturating_add(1);
+  Some(match pred {
+    Predicate::Always(value) => SendPredicate::Always(*value),
+    Predicate::IsNull(expr) => SendPredicate::IsNull(build_scalar(expr, next)?),
+    Predicate::IsNotNull(expr) => SendPredicate::IsNotNull(build_scalar(expr, next)?),
+    Predicate::Eq(left, right) => SendPredicate::Cmp {
+      op: 0,
+      left: build_scalar(left, next)?,
+      right: build_scalar(right, next)?,
+    },
+    Predicate::Ne(left, right) => SendPredicate::Cmp {
+      op: 1,
+      left: build_scalar(left, next)?,
+      right: build_scalar(right, next)?,
+    },
+    Predicate::Lt(left, right) => SendPredicate::Cmp {
+      op: 2,
+      left: build_scalar(left, next)?,
+      right: build_scalar(right, next)?,
+    },
+    Predicate::Le(left, right) => SendPredicate::Cmp {
+      op: 3,
+      left: build_scalar(left, next)?,
+      right: build_scalar(right, next)?,
+    },
+    Predicate::Gt(left, right) => SendPredicate::Cmp {
+      op: 4,
+      left: build_scalar(left, next)?,
+      right: build_scalar(right, next)?,
+    },
+    Predicate::Ge(left, right) => SendPredicate::Cmp {
+      op: 5,
+      left: build_scalar(left, next)?,
+      right: build_scalar(right, next)?,
+    },
+    Predicate::In {
+      expr,
+      value_li,
+      negated,
+    } => SendPredicate::In {
+      expr: build_scalar(expr, next)?,
+      value_li: value_li
+        .iter()
+        .map(|value| build_scalar(value, next))
+        .collect::<Option<Vec<_>>>()?,
+      negated: *negated,
+    },
+    Predicate::And(pred_li) => SendPredicate::And(
+      pred_li
+        .iter()
+        .map(|pred| build_predicate(pred, next))
+        .collect::<Option<Vec<_>>>()?,
+    ),
+    Predicate::Or(pred_li) => SendPredicate::Or(
+      pred_li
+        .iter()
+        .map(|pred| build_predicate(pred, next))
+        .collect::<Option<Vec<_>>>()?,
+    ),
+    Predicate::Not(pred) => SendPredicate::Not(Box::new(build_predicate(pred, next)?)),
+    Predicate::Bound(expr) => SendPredicate::Bound(build_scalar(expr, next)?),
+  })
 }
 
 /// Builds a parallel aggregate description when every aggregate is mergeable.
@@ -265,7 +424,7 @@ fn is_mergeable_func(func: AggFunc) -> bool {
 }
 
 /// Converts one scalar expression when it needs no core-local state.
-fn build_scalar(expr: &ScalarExpr, depth: usize) -> Option<SendScalar> {
+pub(crate) fn build_scalar(expr: &ScalarExpr, depth: usize) -> Option<SendScalar> {
   if depth > MAX_SEND_DEPTH {
     return None;
   }
@@ -360,11 +519,11 @@ fn expr_is_pure(plan: &PlanIr, id: ExprId, depth: usize) -> bool {
 }
 
 /// Converts an execution failure into the compact cross-core error kind.
-pub(crate) fn map_error(err: Error) -> crate::parallel::bus::ParallelError {
+pub(crate) fn map_error(err: Error) -> ParallelError {
   match err {
-    Error::Canceled => crate::parallel::bus::ParallelError::Canceled,
-    Error::WorkMemExceeded => crate::parallel::bus::ParallelError::WorkMemExceeded,
-    Error::RowWidth => crate::parallel::bus::ParallelError::RowWidth,
-    _ => crate::parallel::bus::ParallelError::Invalid,
+    Error::Canceled => ParallelError::Canceled,
+    Error::WorkMemExceeded => ParallelError::WorkMemExceeded,
+    Error::RowWidth => ParallelError::RowWidth,
+    _ => ParallelError::Invalid,
   }
 }

@@ -20,10 +20,7 @@ use super::{MUTATION_INLINE, TableStore};
 use crate::{
   datum::encode_row_xmin,
   error::{Error, Result},
-  txn::{
-    SqlTxn,
-    types::{LocalKeyState, UsageDelta, UsageHolder, UsageObject},
-  },
+  txn::{SqlTxn, types::LocalKeyState},
 };
 
 /// Inline capacity of the value pairs one row rebuilds from.
@@ -82,13 +79,7 @@ impl TableStore {
     for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
-    txn.record_usage(UsageDelta {
-      object_li: vec![UsageObject {
-        key: row_key,
-        before: None,
-        after: Some(UsageHolder { owner: None, byte }),
-      }],
-    });
+    txn.record_usage_delta(byte_add_delta(byte), 1);
     Ok(())
   }
 
@@ -137,7 +128,8 @@ impl TableStore {
           continue;
         }
         if let Some(entry) = spec.entry(&row, handle)? {
-          let entry_byte = checked_byte_add(len_u64(entry.key.len())?, len_u64(entry.value.len())?)?;
+          let entry_byte =
+            checked_byte_add(len_u64(entry.key.len())?, len_u64(entry.value.len())?)?;
           index_byte_total = checked_byte_add(index_byte_total, entry_byte)?;
           mutation_li.push(KvMutation::delete(entry.key));
         }
@@ -152,16 +144,7 @@ impl TableStore {
       apply_mutation(txn, mutation)?;
     }
     txn.delete(&key)?;
-    txn.record_usage(UsageDelta {
-      object_li: vec![UsageObject {
-        key,
-        before: Some(UsageHolder {
-          owner: None,
-          byte: before_byte,
-        }),
-        after: None,
-      }],
-    });
+    txn.record_usage_delta(byte_remove_delta(before_byte), 1);
     Ok(true)
   }
 
@@ -221,21 +204,7 @@ impl TableStore {
     let new_raw_len = len_u64(new_raw.len())?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
     txn.put(&key, &new_raw)?;
-    if old_raw_len != new_raw_len {
-      txn.record_usage(UsageDelta {
-        object_li: vec![UsageObject {
-          key,
-          before: Some(UsageHolder {
-            owner: None,
-            byte: old_raw_len,
-          }),
-          after: Some(UsageHolder {
-            owner: None,
-            byte: new_raw_len,
-          }),
-        }],
-      });
-    }
+    txn.record_usage_delta(byte_diff(new_raw_len, old_raw_len), 1);
     Ok(())
   }
 
@@ -309,13 +278,12 @@ impl TableStore {
       for mutation in diff_entry_mutation_li(old_entry, new_entry) {
         let new_key =
           mutation.value.is_some() && old_key.as_deref() != Some(mutation.key.as_slice());
-        let assertion = if new_key
-          && strict_unique_assertion(spec, mutation.value.as_deref())?.is_some()
-        {
-          strict_insert_assertion(txn, &mutation.key)?
-        } else {
-          None
-        };
+        let assertion =
+          if new_key && strict_unique_assertion(spec, mutation.value.as_deref())?.is_some() {
+            strict_insert_assertion(txn, &mutation.key)?
+          } else {
+            None
+          };
         mutation_li.push(mutation);
         assertion_li.push(assertion);
       }
@@ -331,21 +299,7 @@ impl TableStore {
       apply_mutation_checked(txn, mutation, *assertion)?;
     }
     txn.put(&key, &new_raw)?;
-    if before_byte != after_byte {
-      txn.record_usage(UsageDelta {
-        object_li: vec![UsageObject {
-          key,
-          before: Some(UsageHolder {
-            owner: None,
-            byte: before_byte,
-          }),
-          after: Some(UsageHolder {
-            owner: None,
-            byte: after_byte,
-          }),
-        }],
-      });
-    }
+    txn.record_usage_delta(byte_diff(after_byte, before_byte), 1);
     Ok(true)
   }
 
@@ -420,17 +374,13 @@ impl TableStore {
         page_key_set.insert(entry.key.as_slice());
       }
     }
-    let mut object_li = Vec::with_capacity(item_li.len());
-    for (row_key, entry) in item_li {
+    let mut storage_byte = 0_u64;
+    for (_, entry) in item_li {
       let byte = checked_byte_add(len_u64(entry.key.len())?, len_u64(entry.value.len())?)?;
+      storage_byte = checked_byte_add(storage_byte, byte)?;
       txn.put(&entry.key, &entry.value)?;
-      object_li.push(UsageObject {
-        key: row_key,
-        before: None,
-        after: Some(UsageHolder { owner: None, byte }),
-      });
     }
-    txn.record_usage(UsageDelta { object_li });
+    txn.record_usage_delta(byte_add_delta(storage_byte), 0);
     Ok(())
   }
 
@@ -530,6 +480,21 @@ fn mutation_byte_size(mutation: &KvMutation) -> Result<u64> {
 /// Width of one encoded value as an unsigned byte count.
 fn len_u64(len: usize) -> Result<u64> {
   u64::try_from(len).map_err(|_| Error::CorruptRow("row byte length overflow"))
+}
+
+/// Converts an unsigned byte addition into a signed usage delta.
+fn byte_add_delta(byte: u64) -> i64 {
+  i64::try_from(byte).unwrap_or(i64::MAX)
+}
+
+/// Converts an unsigned byte removal into a signed usage delta.
+fn byte_remove_delta(byte: u64) -> i64 {
+  byte_add_delta(byte).saturating_neg()
+}
+
+/// Signed difference `after - before` of two unsigned byte totals.
+fn byte_diff(after: u64, before: u64) -> i64 {
+  byte_add_delta(after).saturating_sub(byte_add_delta(before))
 }
 
 /// Checked addition of two usage byte counts.

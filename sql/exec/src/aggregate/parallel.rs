@@ -18,36 +18,59 @@ pub(crate) fn fold_chunk_for_parallel<D: SqlDialect, P: SysViewHostSpi, B: KvCli
   for row in 0..chunk.row_len() {
     ctx.tick(row)?;
     check_row(row)?;
-    fold_group_state(
-      &mut cfg,
-      table,
-      ChunkRow { chunk, row },
-      &mut col_buf,
-      ctx,
-    )?;
+    fold_group_state(&mut cfg, table, ChunkRow { chunk, row }, &mut col_buf, ctx)?;
   }
   Ok(())
 }
 
-/// Partitions the selected rows of one batch by the hash of their group key.
-pub(crate) fn partition_chunk_rows(
+/// Splits one input batch into contiguous row shards assigned to workers.
+///
+/// First-stage workers fold disjoint input shards independently, so the input
+/// path never serializes on the group-key hash.
+pub(crate) fn partition_chunk_rows_sharded(
   chunk: &DataChunk,
-  set: &[usize],
   partition_cnt: usize,
   out_li: &mut [Vec<usize>],
 ) -> Result<()> {
   for rows in out_li.iter_mut() {
     rows.clear();
   }
-  let partition_cnt = partition_cnt.max(1);
-  let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+  let row_cnt = chunk.row_len();
+  let partition_cnt = partition_cnt.min(out_li.len());
+  if row_cnt == 0 || partition_cnt == 0 {
+    return Ok(());
+  }
+  let rows_per_part = row_cnt.div_ceil(partition_cnt);
+  for row in 0..row_cnt {
+    let part = (row / rows_per_part).min(partition_cnt - 1);
+    if let Some(rows) = out_li.get_mut(part) {
+      rows.push(row);
+    }
+  }
+  Ok(())
+}
+
+/// Deterministically shuffles localized groups by the hash of their group key.
+pub(crate) fn partition_groups(
+  group_li: GroupValueLi,
+  partition_cnt: usize,
+  out_li: &mut [GroupValueLi],
+) -> Result<()> {
+  for groups in out_li.iter_mut() {
+    groups.clear();
+  }
+  let partition_cnt = partition_cnt.min(out_li.len()).max(1);
   let mut key_buf = SmallVec::<[u8; 32]>::new();
-  let mut raw_buf = SmallVec::<[u8; 64]>::new();
-  for row in 0..chunk.row_len() {
-    chunk.datum_li_into(row, &mut col_buf)?;
-    encode_group_key_into_small(&col_buf, set, &mut key_buf, &mut raw_buf)?;
-    let partition = (ihash::hash64(key_buf.as_slice()) % partition_cnt as u64) as usize;
-    out_li[partition].push(row);
+  let mut dense = Vec::new();
+  for (value, state) in group_li {
+    dense.clear();
+    dense.extend(0..value.len());
+    key_buf.clear();
+    encode_row_key_into_small(&value, &dense, &mut key_buf)?;
+    let part = (ihash::hash64(key_buf.as_slice()) % partition_cnt as u64) as usize;
+    if let Some(groups) = out_li.get_mut(part) {
+      groups.push((value, state));
+    }
   }
   Ok(())
 }

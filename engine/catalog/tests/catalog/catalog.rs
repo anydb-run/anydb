@@ -449,6 +449,8 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       max_conn: 0,
       is_template: false,
       allow_connections: true,
+      phys_extent_li: Vec::new(),
+      phys_alloc_cursor: 0,
     };
     catalog
       .register_database(org, &db_meta, None, TimeoutBudget::empty())

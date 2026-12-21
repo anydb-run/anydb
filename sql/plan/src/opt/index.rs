@@ -20,14 +20,13 @@ mod cost;
 mod eval;
 mod expr;
 
-use eval::{
-  AccessEvalFacts, CandidateSpec, IndexEvalFacts, choose_best_facts, evaluate_candidate,
-  evaluate_index_facts, index_orders, index_orders_rich,
-};
-
 pub use cost::{
   AccessCost, AccessPath, AccessProbe, IndexMergeBranchChoice, IndexMergeChoice, OrBranchProbe,
   select_access_path, select_index_merge_path,
+};
+use eval::{
+  AccessEvalFacts, CandidateSpec, IndexEvalFacts, choose_best_facts, evaluate_candidate,
+  evaluate_index_facts, index_orders, index_orders_rich,
 };
 pub use expr::index_expression_matches;
 
@@ -489,8 +488,6 @@ pub fn select_scan_access_with_limit<'a>(
   }
   choose_best_facts(&facts_li).map(AccessEvalFacts::into_choice)
 }
-
-
 
 /// Inputs for deciding whether an index scan can read the index without
 /// fetching base-table rows.

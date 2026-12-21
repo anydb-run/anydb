@@ -8,7 +8,7 @@ use anydb_base::{
   ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, Error as CatalogError, FIRST_NORMAL_TXID, FIRST_USER_OID, GcLease,
+  Catalog, ColumnMeta, DatabaseMeta, Error as CatalogError, FIRST_NORMAL_TXID, FIRST_USER_OID, GcLease,
   ReplicaIdentity, TableMeta, advisory_owner_raw, db_key, gc_lease_key, schema_key,
 };
 use anydb_ddl::{
@@ -296,7 +296,15 @@ pub fn backend(cluster: &MockCluster) -> TestResult<MockTiKvClient> {
 pub async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {
   let catalog = Catalog::new(backend(cluster)?)?;
   let budget = TimeoutBudget::empty();
-  catalog.put_raw(&db_key(org, DB_ID), b"db", budget).await?;
+  let database = DatabaseMeta {
+    db_id: DatabaseId::new(DB_ID),
+    name: "db".into(),
+    ..DatabaseMeta::default()
+  };
+  catalog
+    .put_raw(&db_key(org, DB_ID), &database.encode()?, budget)
+    .await?;
+
   catalog
     .put_raw(&schema_key(org, DB_ID, SCHEMA_ID), b"schema", budget)
     .await?;

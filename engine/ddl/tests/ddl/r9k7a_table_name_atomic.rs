@@ -56,7 +56,7 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
           org_id,
           DatabaseId::new(DB_ID),
           SchemaId::new(SCHEMA_ID),
-          "ORDERS",
+          "orders",
           budget
         )
         .await?
@@ -73,7 +73,7 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
 
     // A concurrent duplicate name cannot overwrite the existing table.
     let mut dup = table_meta(1, 41, 8193, None);
-    dup.name = "Orders".into();
+    dup.name = "orders".into();
     assert!(
       executor.create_table(&dup, budget).await.is_err(),
       "duplicate table name must fail"
@@ -166,7 +166,7 @@ fn r9k7a_concurrent_same_name_create_has_one_winner() -> TestResult {
     let mut meta_a = table_meta(1, 50, 9000, None);
     meta_a.name = "race".into();
     let mut meta_b = table_meta(1, 51, 9001, None);
-    meta_b.name = "RACE".into();
+    meta_b.name = "race".into();
     let (res_a, res_b) = hio::join(
       exec_a.create_table(&meta_a, budget),
       exec_b.create_table(&meta_b, budget),

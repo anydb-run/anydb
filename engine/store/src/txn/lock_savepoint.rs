@@ -365,7 +365,7 @@ impl<B: KvClient> SqlTxn<B> {
         notice.depth = parent;
       }
     }
-    self.usage.release_to(depth, parent);
+    self.release_usage_to(depth, parent);
     if let Some(savepoint_log) = self.savepoint_log.as_deref_mut() {
       savepoint_log
         .savepoint_li
@@ -563,7 +563,7 @@ impl<B: KvClient> SqlTxn<B> {
     let before = self.notice_li.len();
     self.notice_li.retain(|notice| notice.depth < depth);
     let removed_notice_n = before - self.notice_li.len();
-    self.usage.discard_from(depth);
+    self.discard_usage_from(depth);
     if let Some(write) = self.write.as_deref_mut() {
       write
         .epoch_write_li

@@ -349,6 +349,38 @@ async fn invalid_windows_keep_the_original_pool_block_or_heap_allocation() {
 }
 
 #[hio::test]
+async fn paired_append_reuses_the_pool_block_and_only_grows_on_overflow() {
+  let pool = BufPool::new();
+  let mut buf = RecvBuf::alloc(&pool, 32);
+  let ptr = buf.as_slice().as_ptr();
+  let cap = buf.cap();
+  buf.push_pair(b"abc", b"def");
+  assert!(matches!(buf, RecvBuf::Pooled(_)));
+  assert_eq!(buf.as_slice().as_ptr(), ptr);
+  assert_eq!(buf.cap(), cap);
+  assert_eq!(buf.as_slice(), b"abcdef");
+  buf.push_pair(b"", b"");
+  buf.push(b"");
+  assert_eq!(buf.as_slice().as_ptr(), ptr);
+  assert_eq!(buf.as_slice(), b"abcdef");
+
+  let mut heap = RecvBuf::Heap(Vec::with_capacity(32));
+  heap.push_pair(b"ab", b"cd");
+  let heap_ptr = heap.as_slice().as_ptr();
+  heap.push_pair(b"e", b"f");
+  assert_eq!(heap.as_slice().as_ptr(), heap_ptr);
+  assert_eq!(heap.as_slice(), b"abcdef");
+
+  let big = [b'x'; 64];
+  buf.push_pair(b"12", &big);
+  assert!(matches!(buf, RecvBuf::Heap(_)));
+  assert_eq!(buf.as_slice().len(), 8 + big.len());
+  assert_eq!(&buf.as_slice()[..8], b"abcdef12");
+  assert!(buf.as_slice()[8..].iter().all(|&byte| byte == b'x'));
+  assert_eq!(pool.total_live_block_cnt(), 0);
+}
+
+#[hio::test]
 async fn managed_read_coalesced_frames_and_deferred_consume_into_idle() -> io::Result<()> {
   let (listener, addr) = listener().await?;
   let stream_cfg = cfg(1024, 4096, 8192);
@@ -357,7 +389,11 @@ async fn managed_read_coalesced_frames_and_deferred_consume_into_idle() -> io::R
     let pool = Rc::clone(&conn.pool);
     let base_live = pool.total_live_block_cnt();
     let mut stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&pool));
-    for (idx, expected) in [(b'1', b"alpha".as_slice()), (b'2', b"beta"), (b'3', b"gamma")] {
+    for (idx, expected) in [
+      (b'1', b"alpha".as_slice()),
+      (b'2', b"beta"),
+      (b'3', b"gamma"),
+    ] {
       let frame = stream
         .read_frame()
         .await
@@ -376,7 +412,11 @@ async fn managed_read_coalesced_frames_and_deferred_consume_into_idle() -> io::R
   let client = async move {
     let mut raw = TcpStream::connect(current_net_core(), addr).await?;
     let mut out = Vec::new();
-    for (tag, body) in [(b'1', b"alpha".as_slice()), (b'2', b"beta"), (b'3', b"gamma")] {
+    for (tag, body) in [
+      (b'1', b"alpha".as_slice()),
+      (b'2', b"beta"),
+      (b'3', b"gamma"),
+    ] {
       out.push(tag);
       out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
       out.extend_from_slice(body);

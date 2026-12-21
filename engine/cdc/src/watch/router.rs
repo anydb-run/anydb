@@ -2,7 +2,7 @@
 
 use core::{marker::PhantomData, mem};
 
-use anydb_base::Tso;
+use anydb_base::{OrgId, Tso};
 use hio::{
   chan::{TrySendErr, mpmc},
   rt::tuning::CoreState,
@@ -213,6 +213,18 @@ impl<W: RemoteWake> WatchRouter<W> {
     self.state.unsubscribe(id)
   }
 
+  /// Enables per-organization delivery filtering for metadata invalidations.
+  pub fn enable_org_routing(&mut self) {
+    self.state.org_routing = true;
+  }
+
+  /// Updates one worker core's cached-org interest bitmap.
+  pub fn set_org_interest(&mut self, core: usize, org_id: OrgId, active: bool) {
+    if core < self.tx_li.len() {
+      self.state.set_org_interest(core, org_id, active);
+    }
+  }
+
   /// Pushes one change into the external-producer inbox.
   pub fn submit(&self, key: impl Into<Vec<u8>>, resolved_ts: Tso) {
     // The receive half lives in the same state, so it cannot be dropped first.
@@ -274,11 +286,27 @@ impl<W: RemoteWake> WatchRouter<W> {
     key: InvalidationKey,
     resolved_ts: Tso,
   ) -> Result<WatchReport> {
+    let mut filter_mask: Option<Vec<u64>> = None;
+    let mut filter_empty = false;
+    if self.state.org_routing
+      && let Some(org_id) = key.routing_org_id()
+    {
+      match self.state.org_interest.get(&org_id) {
+        Some(mask) => filter_mask = Some(mask.clone()),
+        None => filter_empty = true,
+      }
+    }
+    let allowed_mask = if filter_empty {
+      Some(&[][..])
+    } else {
+      filter_mask.as_deref()
+    };
     let matched = {
       let state = &mut self.state;
       collect_sys_target_li(
         &state.sub_slot_li,
         &state.sys_meta_li,
+        allowed_mask,
         &mut state.scratch_mask,
         &mut state.scratch_target,
       )

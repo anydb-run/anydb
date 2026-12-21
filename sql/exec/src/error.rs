@@ -4,9 +4,8 @@ use core::result;
 use std::io;
 
 use anydb_base::{
-  Error as AnydbBaseError, MemReject, SQLSTATE_ACTIVE_SQL_TXN, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_IN_FAILED_TXN, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, SqlDiag,
-  TimeoutKind,
+  Error as AnydbBaseError, MemReject, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
+  SQLSTATE_QUERY_CANCELED, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
@@ -316,10 +315,9 @@ impl Error {
       Self::UnknownRelation(_) => "42P01",
       Self::Index(err) => err.sqlstate(),
       Self::WorkMemExceeded => anydb_base::SQLSTATE_OUT_OF_MEMORY,
-      Self::ChunkOverflow
-      | Self::Invalid(_)
-      | Self::CorruptSpill(_)
-      | Self::Analyze(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
+      Self::ChunkOverflow | Self::Invalid(_) | Self::CorruptSpill(_) | Self::Analyze(_) => {
+        anydb_base::SQLSTATE_DATA_EXCEPTION
+      }
       Self::Io(_) => anydb_base::SQLSTATE_IO_ERROR,
       Self::Frame(_) => anydb_base::SQLSTATE_DATA_EXCEPTION,
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,
@@ -415,11 +413,6 @@ impl Error {
     }
   }
 
-  /// Whether the timeout belongs to the transaction rather than one statement.
-  pub fn is_transaction_timeout(&self) -> bool {
-    self.timeout_kind() == Some(TimeoutKind::Transaction)
-  }
-
   /// Rejects every statement except `ROLLBACK` while the transaction is `'E'`.
   pub fn ensure_active(state: anydb_store::TxnStateTag) -> Result<()> {
     match state {
@@ -435,35 +428,5 @@ impl Error {
       'T' | 'I' => Ok(()),
       _ => Err(Self::Unsupported("unknown transaction state")),
     }
-  }
-
-  /// Aborted-state error used by callers that only hold a tag.
-  pub fn aborted_txn() -> Self {
-    Self::InFailedTransaction
-  }
-
-  /// Active-transaction error used when a statement needs an open transaction.
-  pub fn missing_txn() -> Self {
-    Self::Store(Box::new(AnyDbStoreError::NotActive))
-  }
-
-  /// SQLSTATE of the aborted-state guard.
-  pub const fn aborted_sqlstate() -> &'static str {
-    SQLSTATE_IN_FAILED_TXN
-  }
-
-  /// SQLSTATE of an explicit cancellation.
-  pub const fn cancel_sqlstate() -> &'static str {
-    SQLSTATE_QUERY_CANCELED
-  }
-
-  /// SQLSTATE of a transaction timeout.
-  pub const fn txn_timeout_sqlstate() -> &'static str {
-    SQLSTATE_TRANSACTION_TIMEOUT
-  }
-
-  /// SQLSTATE used when a statement is not allowed to run now.
-  pub const fn active_txn_sqlstate() -> &'static str {
-    SQLSTATE_ACTIVE_SQL_TXN
   }
 }

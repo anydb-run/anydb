@@ -205,7 +205,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   }
 
   /// Whether one expression may cross into TiKV under the dialect policy.
-  pub(super) fn pushable_expr(&self, expr: ExprId, hint: &SchemaHint<'_>, require_leakproof: bool) -> bool {
+  pub(super) fn pushable_expr(
+    &self,
+    expr: ExprId,
+    hint: &SchemaHint<'_>,
+    require_leakproof: bool,
+  ) -> bool {
     if require_leakproof && !is_leakproof(&self.plan, expr) {
       return false;
     }
@@ -498,4 +503,3 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     splitter.pushable_expr(pred, &hint, false)
   }
 }
-

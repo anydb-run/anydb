@@ -1,10 +1,10 @@
 //! Integration tests verifying static-dispatch SPI traits and multi-protocol login routing.
 
-use core::{cell::RefCell, future::Future, mem::size_of, task::Context, time::Duration};
+use core::{future::Future, mem::size_of, task::Context, time::Duration};
 
 use anydb_base::{
   DatabaseId, EngineKind, Error, KeyspaceLayout, OrgId, RoleId, RoleScope, TimeoutBudget,
-  TimeoutCeiling, Tso, UsageSlice,
+  TimeoutCeiling, Tso,
 };
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, ConnLease, DehydratedOverlay, EngineAuthSpi, EngineLoginReq,
@@ -168,16 +168,9 @@ impl ProtocolServerSpi for MockServer {
   }
 }
 
-struct MockUsageCollector {
-  slice_li: RefCell<Vec<UsageSlice>>,
-}
+struct MockUsageCollector;
 
 impl UsageSinkSpi for MockUsageCollector {
-  fn record_slice(&self, slice: UsageSlice) -> bool {
-    self.slice_li.borrow_mut().push(slice);
-    true
-  }
-
   async fn flush(&self) -> Result<(), Error> {
     Ok(())
   }
@@ -351,9 +344,7 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   }
   assert!(idle.restored);
 
-  let collector = MockUsageCollector {
-    slice_li: RefCell::new(Vec::new()),
-  };
+  let collector = MockUsageCollector;
   let identity = SessionIdentity {
     user_id: None,
     engine: EngineKind::Valkey,
@@ -381,17 +372,6 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   let definer = identity.clone().with_definer();
   assert!(!definer.is_superuser);
   assert!(definer.bypass_rls(), "definer rights bypass RLS");
-  let mut slice = UsageSlice::new(
-    identity.engine,
-    1,
-    identity.org_id,
-    identity.db_id,
-    identity.role_id,
-  );
-  slice.write_op_cnt = 1;
-  slice.window_start_ms = 1_000;
-  assert!(collector.record_slice(slice));
-  assert_eq!(collector.slice_li.borrow().len(), 1);
   assert!(block_ready(collector.flush()).is_ok());
 
   let mut repl = MockRepl { last_ts: Tso::ZERO };

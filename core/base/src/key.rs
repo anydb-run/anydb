@@ -197,8 +197,8 @@ impl KeyRange {
           KeyBound::Included(prev_key) | KeyBound::Excluded(prev_key),
           KeyBound::Included(next_key) | KeyBound::Excluded(next_key),
         ) => match prev_key.cmp(next_key) {
-          Ordering::Less => true,
-          Ordering::Greater => false,
+          Ordering::Greater => true,
+          Ordering::Less => false,
           Ordering::Equal => !matches!(
             (prev_end, next_begin),
             (KeyBound::Excluded(_), KeyBound::Excluded(_))
@@ -382,7 +382,7 @@ mod tests {
 
   #[test]
   fn next_page_cursor_continues_after_short_page() {
-    let range = KeyRange::prefix_range(b"p");
+    let range = KeyRange::new(b"pa", b"pz");
     let cursor = b"pa".to_vec();
     assert_eq!(
       range.next_page_cursor(&cursor, b"pa"),
@@ -392,7 +392,7 @@ mod tests {
     assert_eq!(
       range.next_page_cursor(&cursor, b"pz"),
       None,
-      "the successor outside the prefix range ends the scan"
+      "the successor at the range end terminates the scan"
     );
   }
 }

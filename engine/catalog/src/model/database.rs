@@ -1,9 +1,9 @@
 //! Database and org descriptors.
 
-use anydb_base::{DatabaseId, RoleId, TimeoutCeiling};
+use anydb_base::{DatabaseId, PhysExtent, RoleId, TimeoutCeiling};
 use hipstr::LocalHipStr;
 
-use crate::{codec, error::Result};
+use crate::{codec, error::Result, key::FIRST_USER_PHYS_TABLE_ID};
 
 /// One `pg_database` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,10 @@ pub struct DatabaseMeta {
   pub is_template: bool,
   /// Whether new client connections to this database are accepted (`datallowconn`).
   pub allow_connections: bool,
+  /// Contiguous physical table extents owned by this database, in allocation order.
+  pub phys_extent_li: Vec<PhysExtent>,
+  /// Next physical table identifier to hand out from `phys_extent_li`.
+  pub phys_alloc_cursor: i64,
 }
 
 impl Default for DatabaseMeta {
@@ -52,11 +56,42 @@ impl Default for DatabaseMeta {
       max_conn: 0,
       is_template: false,
       allow_connections: true,
+      phys_extent_li: Vec::new(),
+      phys_alloc_cursor: 0,
     }
   }
 }
 
 impl DatabaseMeta {
+  /// Allocates the next physical table id from the database extent list.
+  pub fn take_phys_table_id(&mut self) -> Option<i64> {
+    let id = self.phys_alloc_cursor;
+    if !self.phys_extent_li.iter().any(|extent| extent.contains(id)) {
+      return None;
+    }
+    let next = id.checked_add(1)?;
+    self.phys_alloc_cursor = next;
+    Some(id)
+  }
+
+  /// Appends one newly reserved physical extent without permitting overlap.
+  pub fn append_phys_extent(&mut self, extent: PhysExtent) -> bool {
+    if extent.is_empty() || extent.start_phys_id < FIRST_USER_PHYS_TABLE_ID {
+      return false;
+    }
+    if self.phys_extent_li.iter().any(|existing| {
+      extent.start_phys_id < existing.end_phys_id
+        && existing.start_phys_id < extent.end_phys_id
+    }) {
+      return false;
+    }
+    self.phys_extent_li.push(extent);
+    if self.phys_alloc_cursor < extent.start_phys_id {
+      self.phys_alloc_cursor = extent.start_phys_id;
+    }
+    true
+  }
+
   /// Encodes the descriptor.
   pub fn encode(&self) -> Result<Vec<u8>> {
     codec::encode_database(self)

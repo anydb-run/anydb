@@ -96,6 +96,7 @@ fn destroy_range_sends_to_up_and_offline_and_sets_disk_full_allowed() -> TestRes
       make_store(1, &store1.addr, StoreState::Up, Some("tikv")),
       make_store(3, &store3.addr, StoreState::Offline, Some("tikv")),
     ];
+    client.clear_destroy_store_cache();
     let err = destroy(&client, &start, &end)
       .await
       .expect_err("offline store error must fail destroy_range");
@@ -300,6 +301,7 @@ fn destroy_range_preserves_redo_on_failure_and_topology_change() -> TestResult {
       make_store(2, &store2_new.addr, StoreState::Offline, Some("tikv")),
       make_store(3, &store3_new.addr, StoreState::Up, Some("tikv")),
     ];
+    client.clear_destroy_store_cache();
 
     // Redo must re-read PD snapshot, evict old store 2 connection, and hit all 3 targets.
     destroy(&client, &start, &end).await?;
@@ -313,6 +315,7 @@ fn destroy_range_preserves_redo_on_failure_and_topology_change() -> TestResult {
       make_store(1, &store1.addr, StoreState::Up, Some("tikv")),
       make_store(4, &store4_err.addr, StoreState::Up, Some("tikv")),
     ];
+    client.clear_destroy_store_cache();
     let err = destroy(&client, &start, &end)
       .await
       .expect_err("region_error on store must fail destroy_range");

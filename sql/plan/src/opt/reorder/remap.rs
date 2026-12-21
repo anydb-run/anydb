@@ -6,7 +6,10 @@ use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode};
 use ihash::{HashMap, HashSet, HashSetExt};
 
-use super::outer_remap::remap_outer_ref_in_plan;
+use super::{
+  super::expr_remap::{push_expr_copy, remap_arg_range},
+  outer_remap::remap_outer_ref_in_plan,
+};
 use crate::ir::{AggItem, ExprTy, PlanId, PlanIr, Slot, SubqueryRef, WindowItem};
 
 /// Boolean type used when building combined conjunction predicates.
@@ -338,46 +341,6 @@ fn remap_subquery_ref(
     remap_outer_ref_in_plan(plan, sub_ref.plan, 1, col_map);
   }
   Some(sub_ref)
-}
-
-pub(super) fn remap_arg_range(
-  plan: &mut PlanIr,
-  range: Range<u32>,
-  memo: &[Option<ExprId>],
-) -> Option<Range<u32>> {
-  let old_arg_li = plan.expr_arg_li.get(range_usize(range.clone()))?;
-  let mut new_arg_li = Vec::with_capacity(old_arg_li.len());
-  let mut changed = false;
-  for &arg in old_arg_li {
-    let new_arg = memo.get(arg.index()).copied().flatten()?;
-    changed |= new_arg != arg;
-    new_arg_li.push(new_arg);
-  }
-  if !changed {
-    return Some(range);
-  }
-  let start = u32::try_from(plan.expr_arg_li.len()).ok()?;
-  plan.expr_arg_li.extend(new_arg_li);
-  let end = u32::try_from(plan.expr_arg_li.len()).ok()?;
-  Some(start..end)
-}
-
-pub(super) fn push_expr_copy(plan: &mut PlanIr, orig: ExprId, node: ExprNode) -> Option<ExprId> {
-  let ty = plan.expr_ty(orig);
-  let func_name_idx = plan.func_name_index.get(orig.index()).copied().flatten();
-  let set_returning = plan
-    .expr_set_returning_li
-    .get(orig.index())
-    .copied()
-    .unwrap_or(false);
-  let new_id = plan.push_expr(node, ty).ok()?;
-  if let Some(slot) = plan.func_name_index.get_mut(new_id.index()) {
-    *slot = func_name_idx;
-  }
-  if let Some(slot) = plan.expr_set_returning_li.get_mut(new_id.index()) {
-    *slot = set_returning;
-  }
-  Some(new_id)
 }
 
 /// Remaps `SortKey` ranges against `col_map`.

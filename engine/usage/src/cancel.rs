@@ -1,9 +1,4 @@
 //! Bounded waiting shared by the sink, the collector and every store.
-//!
-//! The runtime is thread-per-core, so cancellation is a cooperative token and
-//! a deadline is an absolute `Instant`. Both are raced against the operation
-//! through `hio::select`, so an aborted or expired flush stops at the next
-//! await point instead of waiting for the backend to answer.
 
 use core::future::Future;
 use std::time::Instant;
@@ -35,9 +30,6 @@ where
 }
 
 /// Runs one operation, racing it against the timeout budget and abort token.
-///
-/// Moving `fut` into [`cold_stack`] before constructing the async state machine
-/// keeps nested `select` frames from multiplying large inner futures.
 pub(crate) fn race<T, F>(
   budget: TimeoutBudget,
   abort: &AbortToken,

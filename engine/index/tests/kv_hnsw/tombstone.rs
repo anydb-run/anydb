@@ -278,10 +278,11 @@ fn merge_recovers_entry_through_tombstoned_neighbors() -> TestResult {
       mutation_li.push(MutationEntry::put(&spec.delta_key(node)?, &[1_u8]));
     }
     let state_key = spec.state_key()?;
-    let mut state = vec![2_u8];
+    let mut state = vec![3_u8];
     state.extend_from_slice(&0_u32.to_le_bytes());
     state.extend_from_slice(&0_u64.to_be_bytes());
     state.push(1);
+    state.extend_from_slice(&0_u64.to_be_bytes());
     state.extend_from_slice(&0_u64.to_be_bytes());
     mutation_li.push(MutationEntry::put(&state_key, &state));
     commit_mutation_li(&kv, mutation_li, &state_key, TimeoutBudget::empty(), "test").await?;

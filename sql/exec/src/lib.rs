@@ -12,6 +12,9 @@
 //! are `anydb_frame` frames with CRC32 and an optional independently checksummed
 //! filter that is dropped when the outer checksum does not match.
 
+#![recursion_limit = "256"]
+
+
 pub(crate) mod aggregate;
 pub(crate) mod analyze;
 pub(crate) mod builtin;

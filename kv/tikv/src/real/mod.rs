@@ -57,7 +57,7 @@ use crate::{
   retry::RetryCfg,
   transport::TiKvTransport,
   txn::{TiKvTxn, TxnCfg},
-  usage::RpcUsage,
+  usage::{RpcUsage, is_internal},
 };
 
 /// Upper bound of regions resolved by one cold-cache warm walk.
@@ -399,6 +399,50 @@ impl TiKvClient {
   #[inline]
   pub fn take_usage(&self) -> RpcUsage {
     self.usage.take()
+  }
+
+  /// Billing read rows accumulated by this client since creation.
+  #[inline]
+  pub fn read_row_cnt(&self) -> u64 {
+    self.usage.get().read_row_cnt
+  }
+
+  /// Billing read rows since the previous call, preserving other counters.
+  #[inline]
+  pub fn take_read_row_cnt(&self) -> u64 {
+    let mut usage = self.usage.get();
+    let rows = usage.read_row_cnt;
+    if rows != 0 {
+      usage.read_row_cnt = 0;
+      self.usage.set(usage);
+    }
+    rows
+  }
+
+  /// Adds read rows not represented by `ExecDetailsV2`, such as scan pair
+  /// fallbacks or coprocessor cache hits, to this client's response accumulator.
+  pub(crate) fn record_extra_read_rows(
+    &self,
+    request_source: Option<&str>,
+    detail: Option<&kvrpcpb::ExecDetailsV2>,
+    cache_keys_read: u64,
+    fallback_rows: u64,
+  ) {
+    if is_internal(request_source) {
+      return;
+    }
+    let has_scan_detail = detail.is_some_and(|detail| detail.scan_detail_v2.is_some());
+    let rows = if has_scan_detail {
+      cache_keys_read
+    } else {
+      fallback_rows.saturating_add(cache_keys_read)
+    };
+    if rows == 0 {
+      return;
+    }
+    let mut usage = self.usage.get();
+    usage.add_read_rows(rows);
+    self.usage.set(usage);
   }
 
   /// Folds one response's execution details into the client counters.

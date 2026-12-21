@@ -4,7 +4,8 @@ use core::result;
 use std::io;
 
 use anydb_base::{
-  SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SqlDiag, TimeoutKind,
+  SQLSTATE_DATA_CORRUPTED, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR,
+  SqlDiag, TimeoutKind,
 };
 use anydb_fts_core::TsError;
 use anydb_index::Error as AnydbIndexError;
@@ -85,12 +86,11 @@ impl Error {
       Self::Timeout(kind) => kind.sqlstate(),
       Self::CorruptRow(_)
       | Self::Bitmap(_)
-      | Self::GinDocId(_)
-      | Self::ShardId(_)
-      | Self::DeltaOffset(_)
       | Self::DeltaKeyVersion(_)
-      | Self::UnsupportedCodec(_)
-      | Self::Alloc(_) => SQLSTATE_INTERNAL_ERROR,
+      | Self::UnsupportedCodec(_) => SQLSTATE_DATA_CORRUPTED,
+      Self::GinDocId(_) | Self::ShardId(_) | Self::DeltaOffset(_) | Self::Alloc(_) => {
+        SQLSTATE_INTERNAL_ERROR
+      }
     }
   }
 

@@ -9,7 +9,6 @@ use core::fmt::Write as _;
 
 use anydb::RuntimeMetric;
 use anydb_net::CoreStat as ServerStat;
-use anydb_usage::{UsageFilter, UsageRollup, UsageView};
 
 pub(crate) mod http;
 
@@ -282,61 +281,23 @@ pub struct AdminResponse {
 /// Routes one request target.
 #[must_use]
 pub fn route(path: &str, snapshot: &MetricsSnapshot) -> AdminResponse {
-  route_with_usage(path, snapshot, true, None)
+  route_with_health(path, snapshot, true)
 }
 
 /// Routes one request target using explicit multi-core readiness state for `/healthz`.
 #[must_use]
 pub fn route_with_health(path: &str, snapshot: &MetricsSnapshot, ready: bool) -> AdminResponse {
-  route_with_usage(path, snapshot, ready, None)
-}
-
-/// Routes one request target with an attached usage rollup.
-#[must_use]
-pub fn route_with_usage(
-  path: &str,
-  snapshot: &MetricsSnapshot,
-  ready: bool,
-  usage: Option<&UsageRollup>,
-) -> AdminResponse {
-  route_with_usage_view(path, snapshot, ready, usage.map(UsageRollup::view))
-}
-
-/// Routes one request target with a pure bounded usage observation view.
-#[must_use]
-pub fn route_with_usage_view(
-  path: &str,
-  snapshot: &MetricsSnapshot,
-  ready: bool,
-  usage: Option<&UsageView>,
-) -> AdminResponse {
-  let (target, query) = split_target(path);
+  let (target, _query) = split_target(path);
   match target {
-    "/metrics" => {
-      let mut body = snapshot.render();
-      if let Some(view) = usage {
-        body.push_str(&view.render_prometheus());
-      }
-      AdminResponse {
-        status: 200,
-        content_type: "text/plain; version=0.0.4; charset=utf-8",
-        body,
-      }
-    }
-    "/v1/usage" => match UsageFilter::parse_query(query) {
-      Ok(filter) => AdminResponse {
-        status: 200,
-        content_type: "application/json; charset=utf-8",
-        body: usage.map_or_else(
-          || String::from(EMPTY_USAGE_JSON),
-          |view| view.render_json(&filter),
-        ),
-      },
-      Err(err) => AdminResponse {
-        status: 400,
-        content_type: "application/json; charset=utf-8",
-        body: json_error(&err.to_string()),
-      },
+    "/metrics" => AdminResponse {
+      status: 200,
+      content_type: "text/plain; version=0.0.4; charset=utf-8",
+      body: snapshot.render(),
+    },
+    "/v1/usage" => AdminResponse {
+      status: 200,
+      content_type: "application/json; charset=utf-8",
+      body: String::from(EMPTY_USAGE_JSON),
     },
     "/healthz" if ready => AdminResponse {
       status: 200,
@@ -362,25 +323,6 @@ pub fn route_with_usage_view(
 }
 
 /// Builds a JSON error object with a correctly escaped message.
-fn json_error(message: &str) -> String {
-  let mut out = String::with_capacity(message.len() + 16);
-  out.push_str("{\"error\":\"");
-  for ch in message.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      ch if (ch as u32) < 0x20 => {
-        let _ = write!(out, "\\u{:04x}", ch as u32);
-      }
-      ch => out.push(ch),
-    }
-  }
-  out.push_str("\"}");
-  out
-}
 
 fn split_target(target: &str) -> (&str, &str) {
   match target.split_once('?') {

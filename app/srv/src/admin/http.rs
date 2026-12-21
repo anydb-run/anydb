@@ -11,7 +11,6 @@ use std::rc::Rc;
 
 use anydb::RuntimeMetric;
 use anydb_net::{CoreStat as ServerStat, Shutdown};
-use anydb_usage::{UsageRollup, UsageView};
 use hio::{
   Either,
   chan::{MAsyncRx, mpmc},
@@ -21,7 +20,7 @@ use hio::{
   srv::{Ctx, Layer, Response, Router, Server, Service, SrvCfg, StatusCode},
 };
 
-use super::{AdminResponse, CoreStatReport, MetricsSnapshot, route_with_usage_view};
+use super::{AdminResponse, CoreStatReport, MetricsSnapshot};
 use crate::error::{Error, Result};
 
 /// Largest request head the admin endpoint accepts.
@@ -41,10 +40,6 @@ pub struct AdminState {
   report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
   /// Latest report of every worker core.
   report_li: Rc<RefCell<Vec<Option<CoreStatReport>>>>,
-  /// Live usage rollup served by the admin endpoint in single-instance mode.
-  usage: Option<Rc<RefCell<UsageRollup>>>,
-  /// Pure bounded observation view served by `/v1/usage` and `/metrics`.
-  usage_view: Option<Rc<RefCell<UsageView>>>,
   /// Shutdown latch shared with the accept loop.
   stop: Shutdown,
 }
@@ -56,7 +51,6 @@ impl AdminState {
     metrics: Option<Rc<RuntimeMetric>>,
     stat_li: Option<Rc<RefCell<Vec<ServerStat>>>>,
     report_rx: Option<MAsyncRx<mpmc::Ring<CoreStatReport>>>,
-    usage: Option<Rc<RefCell<UsageRollup>>>,
   ) -> Self {
     let worker_core_cnt = snapshot.borrow().worker_core_cnt.max(1);
     Self {
@@ -65,17 +59,8 @@ impl AdminState {
       stat_li,
       report_rx,
       report_li: Rc::new(RefCell::new(vec![None; worker_core_cnt])),
-      usage,
-      usage_view: None,
       stop: Shutdown::new(),
     }
-  }
-
-  /// Attaches a pure bounded observation view with zero pending billing maps.
-  #[must_use]
-  pub fn with_usage_view(mut self, view: Rc<RefCell<UsageView>>) -> Self {
-    self.usage_view = Some(view);
-    self
   }
 }
 
@@ -111,7 +96,7 @@ fn current_snapshot(state: &AdminState) -> (MetricsSnapshot, bool) {
 async fn metrics(ctx: Ctx<AdminState>) -> Response {
   let state = ctx.state();
   let (current, ready) = current_snapshot(state);
-  respond(&render_with_state_usage(ctx.target(), &current, ready, state))
+  respond(&super::route_with_health(ctx.target(), &current, ready))
 }
 
 /// Serves the liveness probe, which stays `ok` while the process runs.
@@ -133,32 +118,11 @@ async fn healthz(ctx: Ctx<AdminState>) -> Response {
 async fn usage(ctx: Ctx<AdminState>) -> Response {
   let state = ctx.state();
   let (_, ready) = current_snapshot(state);
-  respond(&render_with_state_usage(
+  respond(&super::route_with_health(
     ctx.target(),
     &MetricsSnapshot::default(),
     ready,
-    state,
   ))
-}
-
-/// Routes a request using the pure observation view whenever present.
-fn render_with_state_usage(
-  target: &str,
-  snapshot: &MetricsSnapshot,
-  ready: bool,
-  state: &AdminState,
-) -> AdminResponse {
-  if let Some(view) = &state.usage_view {
-    let guard = view.borrow();
-    return route_with_usage_view(target, snapshot, ready, Some(&guard));
-  }
-  let guard = state.usage.as_ref().map(|rollup| rollup.borrow());
-  route_with_usage_view(
-    target,
-    snapshot,
-    ready,
-    guard.as_ref().map(|rollup| rollup.view()),
-  )
 }
 
 /// Answers one unmatched path with the plain `404` body.

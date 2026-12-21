@@ -10,12 +10,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_admin_core::{
-  AdminIdentity, FrozenAdminSpi as _, GroupAdminSpi as _, UserAdminSpi as _,
-};
+use anydb_admin_core::{AdminIdentity, FrozenAdminSpi as _};
 use anydb_base::{
-  DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, Tso,
-  cpu::ORG_WEIGHT_DEFAULT,
+  DatabaseId, EngineKind, LeaseOwnerId, OrgId, RoleId, RoleScope, TimeoutBudget, Tso,
 };
 use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -430,6 +427,87 @@ fn normal_suspend_and_resume_do_not_trigger_destroy_recovery() -> TestResult {
 }
 
 #[test]
+fn gc_lease_follower_does_not_scan_org_destroy_tasks() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
+      "anydbd",
+      "--pg-plain-listen",
+      "127.0.0.1:0",
+      "--admin-listen",
+      "127.0.0.1:0",
+      "--valkey-enabled",
+      "false",
+      "--mariadb-enabled",
+      "false",
+      "--oracle-enabled",
+      "false",
+    ])?;
+    let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
+    let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
+    let engine = instance.engine_handle();
+    let store = engine.org_store()?;
+    let org = OrgId::new(4242);
+    store
+      .ensure_org(
+        &OrgMeta {
+          org_id: org,
+          name: "deferred".into(),
+          enabled_engine_set: EnabledEngineSet::ALL,
+          ..OrgMeta::default()
+        },
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    store.begin_org_destroy(org, TimeoutBudget::empty()).await?;
+    let keyspace_id = engine.probe().keyspace.id().get();
+    let owner = LeaseOwnerId::new([7; 16]);
+    let lease = engine
+      .probe()
+      .kv
+      .acquire_gc_lease(keyspace_id, owner, 1, 120_000, TimeoutBudget::empty())
+      .await?
+      .ok_or("pre-acquired GC lease")?;
+    let opener_cluster = cluster;
+    let stop = Shutdown::new();
+    let trigger = stop.clone();
+    let serve = spawn_local(async move {
+      server::serve_instance(
+        cfg,
+        instance,
+        trigger,
+        move |engine: Rc<support::MockEngine>| Ok(support::opener(engine, opener_cluster.clone())),
+        support::hook,
+        support::NoModuleListener,
+      )
+      .await
+    });
+    sleep(Duration::from_millis(250)).await;
+    assert!(
+      store
+        .pending_org_destroy(org, TimeoutBudget::empty())
+        .await?,
+      "non-lease-holder must not scan or recover org destroy tasks"
+    );
+    stop.trigger();
+    serve.await.map_err(|err| err.to_string())??;
+    unregister_org_destroy_hook(EngineKind::Pg);
+    engine
+      .probe()
+      .kv
+      .release_gc_lease(
+        keyspace_id,
+        owner,
+        lease.lease_epoch,
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
@@ -466,28 +544,11 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
       scope: RoleScope::ClusterSuperuser,
       platform: true,
     };
-    plane.set_group(&plat, 9001, 5_000, budget).await?;
-    assert!(
-      plane
-        .grant_org_group(&plat, victim.org_id, 9001, budget)
-        .await?
-    );
-    let (uid, _) = plane
-      .user_create(&plat, Some(victim.org_id), "victim_user", None, budget)
-      .await?;
-    assert!(
-      plane
-        .add_user_group(&plat, Some(victim.org_id), uid, 9001, budget)
-        .await?
-    );
     assert!(
       plane
         .freeze_account(&plat, "victim_login", victim.org_id, budget)
         .await?
     );
-    plane
-      .set_org_weight(&plat, victim.org_id, 2_000, budget)
-      .await?;
     let store = engine.org_store()?;
     store.begin_org_destroy(victim.org_id, budget).await?;
     assert!(
@@ -535,30 +596,11 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
       "PG startup recovery must drop the victim databases"
     );
     assert!(store.pending_destroy_li(budget).await?.is_empty());
-    assert!(
-      plane
-        .list_org_group(&plat, Some(victim.org_id), budget)
-        .await?
-        .is_empty()
-    );
-    assert!(
-      plane
-        .list_user_group(&plat, Some(victim.org_id), None, budget)
-        .await?
-        .is_empty()
-    );
     assert_eq!(
       plane
         .get_frozen_org(&plat, "victim_login", victim.org_id, budget)
         .await?,
       None
-    );
-    assert_eq!(
-      plane
-        .effective_org_weight(victim.org_id, budget)
-        .await?
-        .get(),
-      ORG_WEIGHT_DEFAULT.get()
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

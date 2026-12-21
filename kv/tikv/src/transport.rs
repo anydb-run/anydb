@@ -18,7 +18,7 @@ use anydb_base::{
   TimeoutKind, WindowCfg,
 };
 use anydb_grpc::{BatchCmdMux, GrpcChannel, GrpcError, H2Cfg, sched::install_default_share};
-use anydb_kv_proto::{kvrpcpb::HealthFeedback, metapb, tikvpb};
+use anydb_kv_proto::{coprocessor, kvrpcpb::HealthFeedback, metapb, path, tikvpb};
 use hio::time::timeout_at;
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
@@ -33,6 +33,9 @@ use crate::{
   region::LocalRegionCache,
   txn::{HeartbeatSend, HubCore, TxnHeartbeatHub, spawn_driver},
 };
+
+/// Largest coprocessor payload multiplexed in a `BatchCommands` frame.
+const COPR_MUX_MAX_BYTE_CNT: usize = 4 * 1024 * 1024;
 
 /// Per-store connection pool entry.
 pub(crate) struct StoreConn {
@@ -572,6 +575,47 @@ impl TiKvTransport {
     }
   }
 
+  /// Sends one coprocessor RPC over the store mux unless its single packet
+  /// exceeds the multiplexed frame budget, in which case the unary stream is
+  /// kept so an oversized streaming page cannot monopolize the shared queue.
+  pub(crate) async fn copr_call(
+    &self,
+    store_id: u64,
+    request: coprocessor::Request,
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<coprocessor::Response> {
+    if request.encoded_len() <= COPR_MUX_MAX_BYTE_CNT {
+      return self
+        .kv_call(
+          store_id,
+          tikvpb::batch_req::Cmd::Coprocessor(request),
+          pick_copr_resp,
+          budget,
+        )
+        .await;
+    }
+    let conn = self.store_conn_within(store_id, budget).await?;
+    match conn
+      .channel
+      .unary::<coprocessor::Request, coprocessor::Response>(
+        path::tikv::COPROCESSOR,
+        &request,
+        budget,
+        now,
+      )
+      .await
+    {
+      Ok(resp) => Ok(resp),
+      Err(error) => {
+        if is_conn_gone(&error) {
+          self.evict_store(store_id);
+        }
+        Err(error.into())
+      }
+    }
+  }
+
   /// Applies only a feedback sample whose sequence number is newer.
   fn observe_feedback(
     &self,
@@ -588,6 +632,14 @@ impl TiKvTransport {
     // applied once per connection.
     window.record_feedback((seq != 0).then_some(seq), score, 0);
     self.record_health(store_id, score);
+  }
+}
+
+/// Extracts a coprocessor response from a multiplexed batch reply.
+fn pick_copr_resp(cmd: tikvpb::batch_resp::Cmd) -> KvResult<coprocessor::Response> {
+  match cmd {
+    tikvpb::batch_resp::Cmd::Coprocessor(resp) => Ok(resp),
+    _ => Err(KvError::RegionError("unexpected batch command response")),
   }
 }
 

@@ -121,13 +121,6 @@ impl<B: KvClient> DeferredAutoId<B> {
     self.sql_type = sql_type;
     self
   }
-
-  /// Treats an explicit zero as an auto-generation request.
-  #[must_use]
-  pub const fn with_zero_auto(mut self, zero_is_auto: bool) -> Self {
-    self.zero_is_auto = zero_is_auto;
-    self
-  }
 }
 
 /// One unique index whose entries are probed for a conflicting row.
@@ -482,4 +475,59 @@ pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   };
   let aad = anydb_store::RowKeyAad::new(keyspace_id, &key);
   fresh_from_raw(store, raw, projection, aad).map(Some)
+}
+
+/// Builds one deferred identity descriptor.
+pub fn deferred_auto_id<B: KvClient>(
+  cache: impl Into<Rc<AutoIdCache<B>>>,
+  key: AutoIdKey,
+  kind: AutoIdKind,
+  col: usize,
+  defer: bool,
+) -> DeferredAutoId<B> {
+  DeferredAutoId {
+    cache: cache.into(),
+    key,
+    kind,
+    sql_type: SqlType::Int8,
+    col,
+    defer,
+    zero_is_auto: false,
+    fetch_cnt: Cell::new(0),
+  }
+}
+
+fn now_ms() -> u64 {
+  u64::try_from(anydb_base::now_us() / 1_000).unwrap_or(0)
+}
+
+/// Whether an integer datum carries an explicit zero.
+fn is_zero_integer(value: &OwnedDatum) -> bool {
+  match value {
+    OwnedDatum::Int1(item) => *item == 0,
+    OwnedDatum::Int2(item) => *item == 0,
+    OwnedDatum::Int4(item) => *item == 0,
+    OwnedDatum::Int8(item) => *item == 0,
+    OwnedDatum::Uint1(item) => *item == 0,
+    OwnedDatum::Uint2(item) => *item == 0,
+    OwnedDatum::Uint4(item) => *item == 0,
+    OwnedDatum::Uint8(item) => *item == 0,
+    _ => false,
+  }
+}
+
+/// Builds a generated identifier in the declared integer type of its column.
+fn auto_datum(sql_type: SqlType, id: i64) -> OwnedDatum {
+  match sql_type {
+    SqlType::Int1 => i8::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int1),
+    SqlType::Int2 | SqlType::Year => {
+      i16::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int2)
+    }
+    SqlType::Int4 => i32::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Int4),
+    SqlType::Uint1 => u8::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint1),
+    SqlType::Uint2 => u16::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint2),
+    SqlType::Uint4 => u32::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint4),
+    SqlType::Uint8 => u64::try_from(id).map_or(OwnedDatum::Int8(id), OwnedDatum::Uint8),
+    _ => OwnedDatum::Int8(id),
+  }
 }

@@ -99,7 +99,7 @@ fn delta_varint_adjacency_stays_inline() -> TestResult {
 }
 
 #[test]
-fn config_v4_and_state_v2_are_persisted() -> TestResult {
+fn config_v4_and_state_v3_are_persisted() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -123,7 +123,7 @@ fn config_v4_and_state_v2_are_persisted() -> TestResult {
     let state = cluster
       .get_value(&codec.pack_key(&spec.state_key()?), ts)
       .ok_or(Error::CorruptEntry("missing state row"))?;
-    assert_eq!(state.first(), Some(&2), "state row must be version 2");
+    assert_eq!(state.first(), Some(&3), "state row must be version 3");
     Ok::<(), Error>(())
   })?;
   Ok(())

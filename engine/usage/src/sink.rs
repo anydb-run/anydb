@@ -1,66 +1,48 @@
-//! Worker-side usage sink and Infra-core collector over one `hio::chan` ring.
-//!
-//! The collector accumulates CPU and storage deltas per `(owner, hour)` in
-//! memory under a node-exclusive `(node_id, boot_epoch)` identity. Flushes
-//! blind-overwrite only dirty keys in large concurrent batches with zero
-//! `BatchGet` reads and zero cross-node conflicts. Retries are naturally
-//! idempotent because every write carries the full cumulative total.
+//! Worker-to-Infra raw usage channel, unified batch and collector.
 
-use core::{cell::Cell, result::Result as CoreResult, time::Duration};
+use core::{cell::Cell, mem::take, result::Result as CoreResult, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
-  Error as BaseError, Result as BaseResult, TimeoutBudget, UsageSlice, now_ms, random_fill,
+  EngineKind, Error as BaseError, RawUsageDelta, Result as BaseResult, TimeoutBudget, now_ms,
+  random_fill,
 };
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::KvClient;
+use anydb_tuple::KeyBuf;
 use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, oneshot};
 use hio_sync::AbortToken;
 
 use crate::{
   TiKvUsageStore,
-  bucket::{HOUR_MS, UsageRow, UsageTarget},
-  cancel::{cold_fut, ensure_live, race},
-  cpu::CpuBatch,
+  bucket::{UsageRow, UsageTarget, encode_raw_delta},
+  cancel::{ensure_live, race},
   error::{Error, Result},
-  rollup::UsageRollup,
-  storage::StorageBatch,
+  HOUR_MS,
+  key::{RawUsageKey, raw_hourly_key},
   store::UsageStore,
 };
 
-mod flush;
+mod batch;
 mod local;
 
-pub use flush::{FlushDone, FlushJob, UsageBgFlusher, UsageBgSweeper};
+pub use batch::{
+  BILLING_HARD_CAP, BILLING_HIGH_WATER_CAP, BILLING_ROTATE_CAP, UnifiedUsageBatch, UsageBucketKey,
+};
 pub use local::{
   LOCAL_USAGE_FLUSH_THRESHOLD, LOCAL_USAGE_HARD_CAP, LocalUsageBatch, LocalUsageKey, LocalUsageMap,
-  LocalUsageValue,
 };
 
-/// Default number of messages one flush drains before persisting.
-///
-/// Drains all currently queued batches in one pass so a high-fanout window is
-/// never split into trailing micro-batches.
-pub const DEFAULT_FLUSH_DRAIN_LIMIT: usize = usize::MAX;
-/// High-water ceiling for pending billing buckets before forcing an early flush.
-///
-/// Sized far above typical active-tenant fanout so the 60-300s batch window
-/// remains stable instead of shattering into micro-batches.
-pub const BILLING_HIGH_WATER_CAP: usize = 524_288;
-/// Pending billing bucket count that triggers a post-flush epoch rotation.
-pub const BILLING_ROTATE_CAP: usize = 1_048_576;
+/// Default flush period assumed before the runtime supplies its real interval.
+pub const DEFAULT_USAGE_FLUSH_INTERVAL_MS: u64 = 120_000;
 /// A failed target retries quickly instead of waiting a full reporting window.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
-/// Only calibrate against PD `tso()` within this margin of a UTC hour boundary.
-const HOUR_CALIBRATE_MARGIN_MS: u64 = 30_000;
 
 /// One message on the worker-to-Infra ring.
 pub(crate) enum UsageMsg {
-  /// One fixed-size usage slice.
-  Slice(UsageSlice),
-  /// One worker-aggregated usage batch transferred via `mem::take`.
+  /// One worker-aggregated raw usage batch transferred via `mem::take`.
   Batch(LocalUsageBatch),
-  /// A flush acknowledgement that must fire after the next durable write.
+  /// A flush acknowledgement that fires after the next durable write.
   Flush(OneshotTx<Result<()>>),
 }
 
@@ -88,42 +70,37 @@ pub struct UsageReceiver {
 }
 
 impl UsageReceiver {
-  /// Converts this endpoint into a billing-only collector with an explicit
-  /// node identity. The process `boot_epoch` is allocated lazily via
-  /// [`UsageStore::writer_epoch`] on the first non-empty flush.
+  /// Converts this endpoint into a collector with an explicit node identity.
   #[inline]
   #[must_use]
-  pub fn into_billing_collector(self, node_id: u64) -> UsageCollector {
-    UsageCollector::new(self.rx, None, node_id).billing_only()
-  }
-
-  /// Converts this endpoint into a collector with an explicit node and boot epoch.
-  #[inline]
-  #[must_use]
-  pub fn into_collector(self, node_id: u64, boot_epoch: u64) -> UsageCollector {
-    UsageCollector::new(self.rx, Some(boot_epoch), node_id)
-  }
-
-  /// Ask the store for a boot epoch on the first non-empty flush.
-  #[must_use]
-  pub fn into_lazy_collector(self, node_id: u64) -> UsageCollector {
+  pub fn into_collector(self, node_id: u64) -> UsageCollector {
     UsageCollector::new(self.rx, None, node_id)
   }
 
-  /// Awaits one delivered slice, honoring the timeout budget and abort token.
+  /// Converts this endpoint into a collector with explicit node, epoch and engine.
+  #[inline]
+  #[must_use]
+  pub fn into_collector_with_id(
+    self,
+    node_id: u64,
+    boot_epoch: u64,
+    engine: EngineKind,
+  ) -> UsageCollector {
+    UsageCollector::new(self.rx, Some(boot_epoch), node_id).with_engine(engine)
+  }
+
+  /// Awaits one worker-aggregated batch, honoring deadline and abort token.
   ///
   /// # Errors
   ///
-  /// Returns [`Error::Timeout`] or [`Error::Canceled`] when the wait ends, and
-  /// [`Error::ChannelClosed`] after every producer dropped.
+  /// Returns timeout, cancellation or channel-closed failures.
   pub async fn recv(
     &mut self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> Result<Option<UsageSlice>> {
+  ) -> Result<Option<LocalUsageBatch>> {
     match race(budget, abort, self.rx.recv()).await? {
-      Ok(UsageMsg::Slice(slice)) => Ok(Some(slice)),
-      Ok(UsageMsg::Batch(_)) => Ok(None),
+      Ok(UsageMsg::Batch(batch)) => Ok(Some(batch)),
       Ok(UsageMsg::Flush(ack_tx)) => {
         let _ = ack_tx.send(Err(Error::NotDurable));
         Ok(None)
@@ -140,7 +117,7 @@ pub fn channel_pair(cap: usize) -> (UsageSender, UsageReceiver) {
   (UsageSender { tx }, UsageReceiver { rx })
 }
 
-/// Worker-core sink that hands fixed-size slices to the Infra core.
+/// Worker-core sink that hands aggregated batches to the Infra core.
 pub struct UsageSink {
   tx: MAsyncTx<UsageRing>,
   dropped_cnt: Cell<u64>,
@@ -162,31 +139,18 @@ impl UsageSink {
     self.tx.is_closed()
   }
 
-  /// Wait only for a free ring slot after a non-blocking handoff failed.
+  /// Sends one pre-aggregated worker batch without blocking.
   ///
-  /// # Errors
-  /// Fails when the collector has closed.
-  pub async fn retry_slice(&self, slice: UsageSlice) -> BaseResult<()> {
-    self
-      .tx
-      .send(UsageMsg::Slice(slice))
-      .await
-      .map_err(|_| Error::ChannelClosed.into())
-  }
-
-  /// Sends one pre-aggregated local usage batch without blocking.
-  ///
-  /// # Errors
-  /// Returns ownership of the batch so the worker can keep aggregating locally.
+  /// Returns ownership of the batch when the ring is full or closed.
   pub fn try_send_batch(&self, batch: LocalUsageBatch) -> CoreResult<(), LocalUsageBatch> {
     if batch.is_empty() {
       return Ok(());
     }
     match self.tx.try_send(UsageMsg::Batch(batch)) {
       Ok(()) => Ok(()),
-      Err(TrySendErr::Full(UsageMsg::Batch(batch)) | TrySendErr::Closed(UsageMsg::Batch(batch))) => {
-        Err(batch)
-      }
+      Err(
+        TrySendErr::Full(UsageMsg::Batch(batch)) | TrySendErr::Closed(UsageMsg::Batch(batch)),
+      ) => Err(batch),
       Err(_) => Ok(()),
     }
   }
@@ -198,11 +162,17 @@ impl UsageSink {
     Self::new(self.tx.clone())
   }
 
-  /// Number of slices dropped because the ring was full or closed.
+  /// Number of batches dropped because the ring was full or closed.
   #[inline]
   #[must_use]
   pub fn dropped_cnt(&self) -> u64 {
     self.dropped_cnt.get()
+  }
+
+  fn note_drop(&self) {
+    self
+      .dropped_cnt
+      .set(self.dropped_cnt.get().saturating_add(1));
   }
 }
 
@@ -213,26 +183,12 @@ impl Clone for UsageSink {
 }
 
 impl UsageSinkSpi for UsageSink {
-  fn record_slice(&self, slice: UsageSlice) -> bool {
-    if slice.is_zero() || slice.engine().is_none() {
-      return true;
-    }
-    if self.tx.try_send(UsageMsg::Slice(slice)).is_ok() {
-      return true;
-    }
-    self
-      .dropped_cnt
-      .set(self.dropped_cnt.get().saturating_add(1));
-    false
-  }
-
   async fn flush(&self) -> CoreResult<(), BaseError> {
     let (ack_tx, ack_rx) = oneshot::channel::<Result<()>>();
-    self
-      .tx
-      .send(UsageMsg::Flush(ack_tx))
-      .await
-      .map_err(|_| Error::ChannelClosed)?;
+    if self.tx.send(UsageMsg::Flush(ack_tx)).await.is_err() {
+      self.note_drop();
+      return Err(Error::ChannelClosed.into());
+    }
     match ack_rx.await.map_err(|_| Error::ChannelClosed)? {
       Ok(()) => Ok(()),
       Err(err) => Err(err.into()),
@@ -240,140 +196,97 @@ impl UsageSinkSpi for UsageSink {
   }
 }
 
-/// Infra-core receiver that accumulates CPU, storage and optional diagnostic rollups.
+/// Infra-core collector accumulating one raw usage batch with one boot epoch.
 pub struct UsageCollector {
   rx: AsyncRx<UsageRing>,
-  billing_only: bool,
-  current_hour: u64,
-  cpu: CpuBatch,
-  rollup: UsageRollup,
-  /// Cumulative diagnostic rollup used only when `!billing_only`.
-  diag_rollup: UsageRollup,
-  /// Unified cumulative storage occupancy batch flushed on the same cycle as CPU.
-  pub storage: StorageBatch,
+  batch: UnifiedUsageBatch,
   closed: bool,
   node_id: u64,
+  engine: EngineKind,
   boot_epoch: Option<u64>,
   window_start: Option<Instant>,
-  /// `(anchored_instant, anchored_wall_ms, anchored_physical_ms)`.
-  clock_anchor: Option<(Instant, u64, u64)>,
+  flush_interval_ms: u64,
   retry: bool,
   pending_ack_li: Vec<OneshotTx<Result<()>>>,
 }
 
 impl UsageCollector {
-  /// Persist only sparse CPU and storage metering rows, without diagnostic rows.
-  #[must_use]
-  pub fn billing_only(mut self) -> Self {
-    self.billing_only = true;
-    self
-  }
-
   #[inline]
   #[must_use]
   fn new(rx: AsyncRx<UsageRing>, boot_epoch: Option<u64>, node_id: u64) -> Self {
     Self {
       rx,
-      billing_only: false,
-      current_hour: 0,
-      cpu: CpuBatch::default(),
-      rollup: UsageRollup::new(),
-      diag_rollup: UsageRollup::new(),
-      storage: StorageBatch::default(),
+      batch: UnifiedUsageBatch::new(),
       closed: false,
       node_id,
+      engine: EngineKind::Pg,
       boot_epoch,
       window_start: None,
-      clock_anchor: None,
+      flush_interval_ms: DEFAULT_USAGE_FLUSH_INTERVAL_MS,
       retry: false,
       pending_ack_li: Vec::new(),
     }
   }
 
-  /// Fold the slice returned by recv into this collector's shared batch.
-  pub fn ingest(&mut self, slice: UsageSlice) {
-    self.fold(slice);
+  /// Selects the engine keyspace written by this collector.
+  #[must_use]
+  pub const fn with_engine(mut self, engine: EngineKind) -> Self {
+    self.engine = engine;
+    self
   }
 
-  /// Folds one worker-aggregated local usage batch directly into CPU, rollup
-  /// and storage batches.
-  pub fn ingest_local_batch(
-    &mut self,
-    batch: LocalUsageBatch,
-    mut on_slice: impl FnMut(UsageSlice),
-  ) -> usize {
-    let mut dropped = 0_usize;
-    for (key, value) in batch {
-      if let Some(slice) = value.to_slice(key) {
-        on_slice(slice);
-        self.fold(slice);
-      }
-      if value.has_storage()
-        && let Some(owner) = key.owner()
-        && self
-          .storage
-          .record_preaggregated(
-            owner,
-            key.hour,
-            value.storage_max_at_ms,
-            value.storage_net_byte,
-            value.storage_weighted_byte_ms,
-          )
-          .is_err()
-      {
-        dropped = dropped.saturating_add(1);
-      }
-    }
-    dropped
+  /// Overrides the batch high-water and rotation caps.
+  #[must_use]
+  pub fn with_batch_limits(mut self, high_water_cap: usize, rotate_cap: usize) -> Self {
+    self.batch = UnifiedUsageBatch::with_caps(high_water_cap, rotate_cap);
+    self
   }
 
-  fn fold(&mut self, mut slice: UsageSlice) -> bool {
-    let billed = self.cpu.ingest(&slice);
-    if self.billing_only {
-      return billed;
-    }
-    slice.cpu_ns = 0;
-    self.rollup.ingest(slice) || billed
+  /// Sets the flush period used to size old-hour eviction.
+  #[must_use]
+  pub fn with_flush_interval_ms(mut self, flush_interval_ms: u64) -> Self {
+    self.flush_interval_ms = flush_interval_ms.max(1);
+    self
   }
 
-  /// Estimates the current PD physical clock from the local monotonic/wall anchor.
-  fn estimated_physical_ms(&self, now: Instant) -> u64 {
-    self.clock_anchor.map_or_else(now_ms, |(at, wall_at, base)| {
-      let monotonic =
-        u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
-      let wall = now_ms().saturating_sub(wall_at);
-      base.saturating_add(monotonic.max(wall))
-    })
+  /// Engine keyspace this collector writes.
+  #[inline]
+  #[must_use]
+  pub const fn engine(&self) -> EngineKind {
+    self.engine
   }
 
-  /// Whether PD `tso()` should be queried to calibrate the UTC hour boundary.
-  fn needs_clock_calibration(&self, now: Instant) -> bool {
-    let Some(_) = self.clock_anchor else {
-      return true;
-    };
-    let est_ms = self.estimated_physical_ms(now);
-    let est_hour = est_ms / HOUR_MS;
-    if est_hour > self.current_hour {
-      return true;
-    }
-    ((self.current_hour.saturating_add(1)).saturating_mul(HOUR_MS)).saturating_sub(est_ms)
-      <= HOUR_CALIBRATE_MARGIN_MS
+  /// Current batch boot epoch.
+  #[inline]
+  #[must_use]
+  pub const fn boot_epoch(&self) -> Option<u64> {
+    self.boot_epoch
   }
 
-  /// Unified flush deadline for CPU, storage and diagnostic buckets.
+  /// Borrows the unified batch.
+  #[inline]
+  #[must_use]
+  pub const fn batch(&self) -> &UnifiedUsageBatch {
+    &self.batch
+  }
+
+  /// Folds one worker batch into the unified batch.
+  pub fn ingest_batch(&mut self, batch: LocalUsageBatch) -> usize {
+    self.batch.merge_local(batch)
+  }
+
+  /// Unified flush deadline for the pending batch.
   pub fn flush_in(&mut self, now: Instant, interval: Duration) -> Option<Duration> {
-    if !self.storage.is_ready()
-      && self.cpu.is_empty()
-      && self.rollup.is_empty()
-      && self.pending_ack_li.is_empty()
-      && !self.retry
-    {
+    self.flush_interval_ms = u64::try_from(interval.as_millis())
+      .unwrap_or(u64::MAX)
+      .max(1);
+    if self.batch.dirty_cnt() == 0 && self.pending_ack_li.is_empty() && !self.retry {
       self.window_start = None;
       return None;
     }
     let interval = if self.retry {
       interval.min(RETRY_DELAY)
-    } else if !self.pending_ack_li.is_empty() || self.pending_high_water() {
+    } else if !self.pending_ack_li.is_empty() || self.batch.high_water() {
       return Some(Duration::ZERO);
     } else {
       interval
@@ -382,49 +295,36 @@ impl UsageCollector {
     Some(interval.saturating_sub(now.saturating_duration_since(start)))
   }
 
-  /// Re-arm after a failed write or an unavailable target without spinning.
+  /// Re-arm after a failed write without spinning.
   pub fn defer_retry(&mut self) {
     self.retry = true;
     self.window_start = None;
   }
 
-  /// Drains every ready message, returning how many billable slices were folded.
+  /// Drains every ready message, returning how many buckets were folded.
   pub fn drain(&mut self) -> usize {
-    self.drain_limit(usize::MAX)
+    self.drain_inner(usize::MAX, false)
   }
 
-  /// Drains at most `max_cnt` ring messages and folds the billable ones.
-  pub fn drain_limit_with<F: FnMut(UsageSlice)>(&mut self, max_cnt: usize, on_slice: F) -> usize {
-    self.drain_inner(max_cnt, on_slice, false)
+  /// Drains at most `max_cnt` ring messages.
+  pub fn drain_limit(&mut self, max_cnt: usize) -> usize {
+    self.drain_inner(max_cnt, false)
   }
 
   /// Drains all remaining buffered messages on graceful shutdown.
-  pub fn finish_input(&mut self, on_slice: impl FnMut(UsageSlice)) {
-    self.drain_inner(usize::MAX, on_slice, true);
+  pub fn finish_input(&mut self) -> usize {
+    self.drain_inner(usize::MAX, true)
   }
 
-  fn drain_inner(
-    &mut self,
-    max_cnt: usize,
-    mut on_slice: impl FnMut(UsageSlice),
-    shutdown: bool,
-  ) -> usize {
-    let mut seen = 0_usize;
+  fn drain_inner(&mut self, max_cnt: usize, shutdown: bool) -> usize {
+    let mut seen_cnt = 0_usize;
     let mut folded = 0_usize;
-    while seen < max_cnt && (shutdown || !self.backpressured()) {
+    while seen_cnt < max_cnt && (shutdown || !self.backpressured()) {
       match self.rx.try_recv() {
-        Ok(UsageMsg::Slice(slice)) => {
-          if !slice.is_zero() {
-            on_slice(slice);
-          }
-          if self.fold(slice) {
-            folded = folded.saturating_add(1);
-          }
-        }
         Ok(UsageMsg::Batch(batch)) => {
-          let batch_len = batch.len();
-          self.ingest_local_batch(batch, &mut on_slice);
-          folded = folded.saturating_add(batch_len);
+          let len = batch.len();
+          self.ingest_batch(batch);
+          folded = folded.saturating_add(len);
         }
         Ok(UsageMsg::Flush(ack_tx)) => self.pending_ack_li.push(ack_tx),
         Err(TryRecvErr::Empty) => break,
@@ -433,70 +333,24 @@ impl UsageCollector {
           break;
         }
       }
-      seen = seen.saturating_add(1);
+      seen_cnt = seen_cnt.saturating_add(1);
     }
     folded
   }
 
-  /// Drains at most `max_cnt` accepted slices and discards the mirror callback.
-  pub fn drain_limit(&mut self, max_cnt: usize) -> usize {
-    self.drain_limit_with(max_cnt, |_| {})
-  }
-
-  /// Awaits one delivered slice, honoring the timeout budget and abort token.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::Timeout`] or [`Error::Canceled`] when the wait ends.
-  pub async fn recv(
-    &mut self,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<Option<UsageSlice>> {
-    let msg = race(budget, abort, self.rx.recv()).await?;
-    match msg {
-      Ok(UsageMsg::Slice(slice)) => Ok(Some(slice)),
-      Ok(UsageMsg::Batch(batch)) => {
-        self.ingest_local_batch(batch, |_| {});
-        Ok(None)
-      }
-      Ok(UsageMsg::Flush(ack_tx)) => {
-        self.pending_ack_li.push(ack_tx);
-        Ok(None)
-      }
-      Err(_) => {
-        self.closed = true;
-        Ok(None)
-      }
-    }
-  }
-
-  /// Drops rolled-up buckets older than the hourly and daily retention floors.
-  #[inline]
-  pub fn prune_before(&mut self, min_hour: u64, min_day: u64) {
-    self.rollup.prune_before(min_hour, min_day);
-    self.diag_rollup.prune_before(min_hour, min_day);
-    self.cpu.prune_before(min_hour);
-    self.storage.prune_before(min_hour);
-  }
-
-  /// Accumulated buckets of this collector.
-  #[inline]
-  #[must_use]
-  pub const fn rollup(&self) -> &UsageRollup {
-    &self.rollup
-  }
-
   /// Leave further messages on the bounded ring during a prolonged outage.
+  ///
+  /// Storage and row deltas share one batch, so the high-water check covers
+  /// both without a separate CPU-only condition.
   pub fn backpressured(&self) -> bool {
-    self.retry && self.cpu.high_water()
+    self.retry && self.batch.high_water()
   }
 
-  /// Whether any pending map reached its high-water mark and a flush is due.
+  /// Whether the pending batch reached its high-water mark.
   #[inline]
   #[must_use]
   pub fn pending_high_water(&self) -> bool {
-    self.cpu.high_water() || self.storage.high_water() || self.rollup.pending_high_water()
+    self.batch.high_water()
   }
 
   /// Whether every worker sender already dropped.
@@ -505,20 +359,261 @@ impl UsageCollector {
   pub const fn is_closed(&self) -> bool {
     self.closed
   }
+
+  /// Detaches current dirty buckets into an asynchronous [`FlushJob`].
+  pub fn prepare_flush(&mut self, _now: Instant) -> Option<FlushJob> {
+    let dirty_li = self.batch.take_dirty_li();
+    let ack_li = take(&mut self.pending_ack_li);
+    if dirty_li.is_empty() && ack_li.is_empty() {
+      return None;
+    }
+    self.window_start = None;
+    Some(FlushJob {
+      node_id: self.node_id,
+      engine: self.engine,
+      boot_epoch: self.boot_epoch,
+      dirty_li,
+      ack_li,
+    })
+  }
+
+  /// Restores an unstarted [`FlushJob`] when the background channel rejects it.
+  pub fn restore_flush_job(&mut self, job: FlushJob) {
+    let key_li: Vec<UsageBucketKey> = job.dirty_li.iter().map(|(key, _)| *key).collect();
+    self.batch.restore_dirty_li(&key_li);
+    self.pending_ack_li.extend(job.ack_li);
+    self.defer_retry();
+  }
+
+  /// Applies the outcome of a detached [`FlushJob`] back onto this collector.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first store, timeout or cancellation error after restoring
+  /// every failed bucket for idempotent retry.
+  pub fn apply_flush_done(&mut self, done: FlushDone) -> Result<usize> {
+    if let Some(epoch) = done.boot_epoch {
+      self.boot_epoch = Some(epoch);
+    }
+    if let Some(err) = done.first_err {
+      let key_li: Vec<UsageBucketKey> = done.dirty_li.iter().map(|(key, _)| *key).collect();
+      self.batch.restore_dirty_li(&key_li);
+      self.pending_ack_li.extend(done.ack_li);
+      self.defer_retry();
+      return Err(err);
+    }
+    self.evict_expired_buckets();
+    if self.batch.needs_rotate() && self.batch.is_clean() {
+      let next_epoch = default_boot_epoch()?;
+      if self.batch.clear_if_clean() {
+        self.boot_epoch = Some(next_epoch);
+      }
+    }
+    self.retry = false;
+    for ack_tx in done.ack_li {
+      let _ = ack_tx.send(Ok(()));
+    }
+    Ok(done.written_cnt)
+  }
+
+  /// Drains ready batches and blind-overwrites every dirty bucket.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first store, timeout or cancellation failure while keeping
+  /// every dirty bucket intact for the next idempotent retry.
+  pub async fn flush<S: UsageStore>(
+    &mut self,
+    store: &S,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<usize> {
+    self.defer_retry();
+    self.drain();
+    ensure_live(budget, abort)?;
+    let boot_epoch = self.ensure_epoch(store, budget, abort).await?;
+    let dirty_li = self.batch.take_dirty_li();
+    let ack_li = take(&mut self.pending_ack_li);
+    if dirty_li.is_empty() && ack_li.is_empty() {
+      self.retry = false;
+      return Ok(0);
+    }
+    let target = UsageTarget::Engine(self.engine);
+    let row_li = build_rows(target, self.node_id, boot_epoch, &dirty_li);
+    let row_cnt = row_li.len();
+    if let Err(err) = store.write_target(target, &row_li, budget, abort).await {
+      let key_li: Vec<UsageBucketKey> = dirty_li.iter().map(|(key, _)| *key).collect();
+      self.batch.restore_dirty_li(&key_li);
+      self.pending_ack_li.extend(ack_li);
+      return Err(err);
+    }
+    self.evict_expired_buckets();
+    if self.batch.needs_rotate() && self.batch.is_clean() {
+      let next_epoch = default_boot_epoch()?;
+      if self.batch.clear_if_clean() {
+        self.boot_epoch = Some(next_epoch);
+      }
+    }
+    self.retry = false;
+    for ack_tx in ack_li {
+      let _ = ack_tx.send(Ok(()));
+    }
+    Ok(row_cnt)
+  }
+
+  fn evict_expired_buckets(&mut self) {
+    let now = current_hour_ms();
+    let horizon_ms = self.flush_interval_ms.saturating_mul(2);
+    let cutoff_hour = now.saturating_sub(horizon_ms) / HOUR_MS;
+    self.batch.evict_clean_before(cutoff_hour);
+  }
+
+  async fn ensure_epoch<S: UsageStore>(
+    &mut self,
+    store: &S,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<u64> {
+    match self.boot_epoch {
+      Some(epoch) => Ok(epoch),
+      None => {
+        let epoch = race(budget, abort, store.writer_epoch()).await??;
+        self.boot_epoch = Some(epoch);
+        Ok(epoch)
+      }
+    }
+  }
+}
+
+/// Self-contained flush job detached from [`UsageCollector`].
+pub struct FlushJob {
+  node_id: u64,
+  engine: EngineKind,
+  boot_epoch: Option<u64>,
+  dirty_li: Vec<(UsageBucketKey, RawUsageDelta)>,
+  ack_li: Vec<OneshotTx<Result<()>>>,
+}
+
+/// Outcome returned by [`FlushJob::execute`] back to the collector.
+pub struct FlushDone {
+  boot_epoch: Option<u64>,
+  written_cnt: usize,
+  first_err: Option<Error>,
+  dirty_li: Vec<(UsageBucketKey, RawUsageDelta)>,
+  ack_li: Vec<OneshotTx<Result<()>>>,
+}
+
+impl FlushJob {
+  /// Executes the detached flush against `store`.
+  pub async fn execute<B: KvClient + Clone + 'static>(
+    self,
+    store: &TiKvUsageStore<B>,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> FlushDone {
+    let Self {
+      node_id,
+      engine,
+      mut boot_epoch,
+      dirty_li,
+      ack_li,
+    } = self;
+    if let Err(err) = ensure_live(budget, abort) {
+      return FlushDone {
+        boot_epoch,
+        written_cnt: 0,
+        first_err: Some(err),
+        dirty_li,
+        ack_li,
+      };
+    }
+    let epoch = match boot_epoch {
+      Some(epoch) => epoch,
+      None => match race(budget, abort, store.writer_epoch()).await {
+        Ok(Ok(epoch)) => {
+          boot_epoch = Some(epoch);
+          epoch
+        }
+        Ok(Err(err)) => {
+          return FlushDone {
+            boot_epoch,
+            written_cnt: 0,
+            first_err: Some(err),
+            dirty_li,
+            ack_li,
+          };
+        }
+        Err(err) => {
+          return FlushDone {
+            boot_epoch,
+            written_cnt: 0,
+            first_err: Some(err),
+            dirty_li,
+            ack_li,
+          };
+        }
+      },
+    };
+    let target = UsageTarget::Engine(engine);
+    let row_li = build_rows(target, node_id, epoch, &dirty_li);
+    let written_cnt = row_li.len();
+    match store.write_target(target, &row_li, budget, abort).await {
+      Ok(()) => FlushDone {
+        boot_epoch,
+        written_cnt,
+        first_err: None,
+        dirty_li: Vec::new(),
+        ack_li,
+      },
+      Err(err) => FlushDone {
+        boot_epoch,
+        written_cnt: 0,
+        first_err: Some(err),
+        dirty_li,
+        ack_li,
+      },
+    }
+  }
+}
+
+fn build_rows(
+  target: UsageTarget,
+  node_id: u64,
+  boot_epoch: u64,
+  dirty_li: &[(UsageBucketKey, RawUsageDelta)],
+) -> Vec<UsageRow> {
+  let mut row_li = Vec::with_capacity(dirty_li.len());
+  for &((org, db, hour), delta) in dirty_li {
+    let key = raw_hourly_key(&RawUsageKey {
+      hour,
+      org_id: org.get(),
+      db_id: db.get(),
+      node_id,
+      boot_epoch,
+    });
+    let encoded = encode_raw_delta(delta);
+    row_li.push(UsageRow {
+      target,
+      key,
+      value: KeyBuf::from_vec(encoded.to_vec()),
+    });
+  }
+  row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+  row_li
 }
 
 /// Creates a channel for a single writer at node zero.
 #[must_use]
 pub fn channel(cap: usize) -> (UsageSink, UsageCollector) {
   let (sender, receiver) = channel_pair(cap);
-  (sender.sink(), receiver.into_lazy_collector(0))
+  (sender.sink(), receiver.into_collector(0))
 }
 
 /// Creates a bounded channel with an explicit node and boot epoch identity.
 #[must_use]
 pub fn channel_with_id(cap: usize, node_id: u64, boot_epoch: u64) -> (UsageSink, UsageCollector) {
   let (sender, receiver) = channel_pair(cap);
-  (sender.sink(), receiver.into_collector(node_id, boot_epoch))
+  (sender.sink(), receiver.into_collector_with_id(node_id, boot_epoch, EngineKind::Pg))
 }
 
 /// Draws one boot epoch from `fill`.
@@ -539,4 +634,11 @@ pub fn boot_epoch_from<F: FnMut(&mut [u8]) -> BaseResult<()>>(mut fill: F) -> Re
 /// Forwards the operating-system entropy failure to the first flush.
 pub(crate) fn default_boot_epoch() -> Result<u64> {
   boot_epoch_from(random_fill)
+}
+
+/// Monotonic wall-clock milliseconds helper used by callers stamping hour buckets.
+#[inline]
+#[must_use]
+pub fn current_hour_ms() -> u64 {
+  now_ms()
 }

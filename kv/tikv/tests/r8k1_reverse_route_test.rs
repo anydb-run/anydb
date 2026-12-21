@@ -45,7 +45,10 @@ use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
 use hio::{Either, IoResult, JoinHandle, chan::oneshot, select, time::sleep, try_spawn_local};
 use hipstr::LocalHipStr;
 use prost::Message;
-use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
+use support::{
+  H2Server, bootstrap_channel, decode_query_region, encode, ok_header, query_region_resp,
+  send_query_reply, send_unary,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type RawRow = (Vec<u8>, Vec<u8>);
@@ -102,12 +105,71 @@ async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RouteP
     let (rx, tx) = stream.into_split();
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
+    let mut query_head: Option<u32> = None;
     loop {
       let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
         Either::Left(Ok(pair)) => pair,
         Either::Left(Err(_)) | Either::Right(_) => break,
       };
       let header = Some(ok_header());
+
+      if let Some(qreq) = decode_query_region(raw.as_slice()) {
+        let key = qreq
+          .key_li
+          .first()
+          .or_else(|| qreq.prev_key_li.first())
+          .cloned()
+          .unwrap_or_default();
+        let first_req = PdRequest::Region(GetRegionRequest {
+          header: None,
+          region_key: key.clone(),
+          need_bucket: qreq.need_bucket,
+        });
+        let mut region_li = Vec::new();
+        let scan_req = BatchScanRegionsRequest {
+          header: None,
+          need_bucket: qreq.need_bucket,
+          range_li: Vec::new(),
+          limit: 64,
+          contain_all_key_range: false,
+        };
+        match handler(first_req).await {
+          PdReply::Region(Some(region)) => {
+            let exact = region
+              .region
+              .as_ref()
+              .is_some_and(|meta| meta.start_key == key);
+            let covers = region.region.as_ref().is_some_and(|meta| {
+              key.as_slice() >= meta.start_key.as_slice()
+                && (meta.end_key.is_empty() || key.as_slice() < meta.end_key.as_slice())
+            });
+            if covers || exact {
+              region_li.push(*region);
+              if exact && qreq.prev_key_li.first() == Some(&key) {
+                let second = PdRequest::Region(GetRegionRequest {
+                  header: None,
+                  region_key: key,
+                  need_bucket: qreq.need_bucket,
+                });
+                if let PdReply::Region(Some(prev)) = handler(second).await {
+                  region_li.push(*prev);
+                }
+              }
+            } else if let PdReply::Scan(scan_li) = handler(PdRequest::Scan(scan_req)).await {
+              region_li = scan_li;
+            }
+          }
+          PdReply::Region(None) => {
+            if let PdReply::Scan(scan_li) = handler(PdRequest::Scan(scan_req)).await {
+              region_li = scan_li;
+            }
+          }
+          PdReply::Scan(scan_li) => region_li = scan_li,
+        }
+        let resp = query_region_resp(&qreq, region_li);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+        continue;
+      }
       if let Ok(scan) = BatchScanRegionsRequest::decode(raw.as_slice())
         && !scan.range_li.is_empty()
       {

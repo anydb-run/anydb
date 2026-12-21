@@ -84,10 +84,7 @@ impl SpillManager<SpillBackend> {
   /// Builds an independent empty manager over the same device configuration.
   pub fn fresh(&self) -> Option<Self> {
     let device = self.device()?.fresh();
-    Some(
-      Self::new(device, self.work_mem)
-        .with_collation_is_binary(self.collation_is_binary),
-    )
+    Some(Self::new(device, self.work_mem).with_collation_is_binary(self.collation_is_binary))
   }
 }
 
@@ -310,24 +307,6 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
       }
     }
     Ok(Some(out.unwrap_or_else(|| DataChunk::new(col_ty.to_vec()))))
-  }
-
-  /// Reads every run of one partition.
-  pub async fn read_part<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-    &mut self,
-    part: u16,
-    col_ty: &[SqlType],
-    probe: Option<&RunProbe>,
-    ctx: &mut ExecContext<E, P, B>,
-  ) -> Result<Vec<DataChunk>> {
-    let id_li = self.part_run_li(part);
-    let mut out = Vec::new();
-    for id in id_li {
-      if let Some(chunk) = self.read_run(id, col_ty, probe, ctx).await? {
-        out.push(chunk);
-      }
-    }
-    Ok(out)
   }
 
   /// Opens a streaming reader for every run of one partition.

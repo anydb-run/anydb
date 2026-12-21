@@ -490,10 +490,8 @@ fn followed_by_arith_or_cast(bytes: &[u8], end: usize) -> bool {
   if rest.starts_with(b"--") || rest.starts_with(b"/*") {
     return false;
   }
-  matches!(
-    next,
-    b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|'
-  ) || rest.starts_with(b"::")
+  matches!(next, b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|')
+    || rest.starts_with(b"::")
     || rest.starts_with(b"<<")
     || rest.starts_with(b">>")
 }

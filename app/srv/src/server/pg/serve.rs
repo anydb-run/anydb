@@ -127,7 +127,6 @@ where
   let engine = instance.engine_handle();
   let _ = install_default_share();
   let infra_wake = instance.infra_wake();
-  let usage_rollup = instance.usage_rollup();
   let scope = Rc::new(ModuleScope::new());
   let worker_cnt = instance.worker_core_cnt().max(1);
   let pg_enabled = cfg
@@ -170,7 +169,6 @@ where
       Some(Rc::clone(&engine.metric)),
       Some(Rc::clone(boot.stat_li())),
       None,
-      Some(usage_rollup),
     ),
   );
   let instance = Rc::new(AsyncMutex::new(Some(instance)));

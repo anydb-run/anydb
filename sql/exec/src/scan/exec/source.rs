@@ -3,6 +3,20 @@
 #[cfg(debug_assertions)]
 use core::future::Future;
 
+use crate::parallel::{ScanRange, shard_scan_ranges};
+
+impl<B: KvClient> TiKvDagExec<B> {
+  /// Splits sorted disjoint key ranges into balanced contiguous worker shards.
+  pub fn shard_range_li(range_li: &[ScanRange], shard_cnt: usize) -> Vec<Vec<ScanRange>> {
+    shard_scan_ranges(range_li, shard_cnt)
+  }
+
+  /// Splits this scan's configured key ranges into balanced worker shards.
+  pub fn range_shard_li(&self, shard_cnt: usize) -> Vec<Vec<ScanRange>> {
+    shard_scan_ranges(&self.range_li, shard_cnt)
+  }
+}
+
 /// One static scan source.
 pub enum ScanExec<B: KvClient = TiKvClient> {
   /// TiKV coprocessor DAG pull.
@@ -77,11 +91,6 @@ impl<B: KvClient> ScanExec<B> {
       Self::Nested(exec) => exec.reset()?,
     }
     Ok(())
-  }
-
-  /// Rejects a cold-tier scan when the feature is not compiled.
-  pub fn cold_unavailable() -> Error {
-    Error::Unsupported("cold tier is not compiled into this build")
   }
 }
 

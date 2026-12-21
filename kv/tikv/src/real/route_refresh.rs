@@ -13,12 +13,12 @@ use hio::{sync::AbortToken, time::sleep};
 
 use super::{
   TiKvClient,
-  batch_route::{DecodedRoute, decode_route},
+  batch_route::{DecodedRoute, decode_route, pd_region},
   retry_mode::map_retry_error,
 };
 use crate::{
   error::{KvError, KvResult},
-  region::{PREFETCH_REGION_CNT, RegionMeta, RouteInsert},
+  region::{RegionMeta, RouteInsert},
   retry::{RetryCfg, RetryClass, RetryFailure, retry_delay, run_with_retry},
 };
 
@@ -220,11 +220,12 @@ impl TiKvClient {
     Ok(RefreshOutcome::Uncovered)
   }
 
-  /// Fetches up to [`PREFETCH_REGION_CNT`] adjacent regions from PD once.
+  /// Fetches one region covering `key` through a `QueryRegion` frame.
   pub(super) async fn refresh_region_once(
     &self,
     key: &[u8],
     attempt: u32,
+    budget: TimeoutBudget,
   ) -> KvResult<RefreshOutcome> {
     let pd = self.transport.pd();
     let (mce_start, mce_end) = self.keyspace.mce_bound();
@@ -238,9 +239,21 @@ impl TiKvClient {
     if scan_start.as_slice() >= mce_end.as_slice() {
       scan_start = mce_start.clone();
     }
-    let region_li = pd
-      .scan_region(&scan_start, &mce_end, PREFETCH_REGION_CNT)
-      .await?;
+    let req = pdpb::QueryRegionRequest {
+      header: None,
+      need_bucket: true,
+      id_li: Vec::new(),
+      key_li: vec![scan_start],
+      prev_key_li: Vec::new(),
+    };
+    let resp = pd.query_region_with(req, budget).await?;
+    let mut region_li = Vec::new();
+    if let Some(&id) = resp.key_id_map.first()
+      && id != 0
+      && let Some(entry) = resp.regions_by_id.get(&id)
+    {
+      region_li.push(pd_region(entry.clone()));
+    }
     self.apply_refresh_entries(key, region_li, attempt)
   }
 
@@ -281,9 +294,9 @@ impl TiKvClient {
       let Some(_lead) = self.transport.flight().enter(flight_key) else {
         return Ok(RefreshOutcome::Uncovered);
       };
-      return self.refresh_region_once(key, attempt).await;
+      return self.refresh_region_once(key, attempt, budget).await;
     };
-    self.refresh_region_once(key, attempt).await
+    self.refresh_region_once(key, attempt, budget).await
   }
 
   /// Resolves the region serving `key` under `budget` and `max_attempt`,
@@ -344,7 +357,7 @@ impl TiKvClient {
           if let Some(meta) = self.find_ready_cached(key) {
             return Ok(meta);
           }
-          match self.refresh_region_once(key, round).await {
+          match self.refresh_region_once(key, round, budget).await {
             Ok(RefreshOutcome::Ready(meta)) => Ok(meta),
             Ok(RefreshOutcome::Leaderless { region_id, version }) => {
               self.emit_route_diag(RouteDiagEvent {

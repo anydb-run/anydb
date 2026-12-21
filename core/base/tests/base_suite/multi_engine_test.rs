@@ -1,8 +1,7 @@
 //! Integration tests for shared multi-engine primitives in `anydb_base`.
 
 use anydb_base::{
-  AuthCredential, CredentialKind, DatabaseId, EngineKind, KeyspaceLayout, KeyspaceSlot, OrgId,
-  RoleId, UsageSlice,
+  AuthCredential, CredentialKind, EngineKind, KeyspaceLayout, KeyspaceSlot, RawUsageDelta,
 };
 
 #[test]
@@ -47,36 +46,11 @@ fn credential_debug_never_leaks_secret_byte() {
 }
 
 #[test]
-fn usage_slice_tracks_org_db_role_and_merges() {
-  let mut a = UsageSlice::new(
-    EngineKind::Valkey,
-    7,
-    OrgId::new(100),
-    DatabaseId::new(42),
-    RoleId::new(9),
-  );
-  assert!(a.is_zero());
-  assert_eq!(a.engine(), Some(EngineKind::Valkey));
-
-  a.sql_cpu_us = 150;
-  a.read_op_cnt = 10;
-
-  let mut b = UsageSlice::new(
-    EngineKind::Valkey,
-    7,
-    OrgId::new(100),
-    DatabaseId::new(42),
-    RoleId::new(9),
-  );
-  b.tikv_cpu_us = 320;
-  b.write_op_cnt = 4;
-  b.net_byte_cnt = 2048;
-
-  a.merge(b);
+fn raw_usage_delta_accumulates_scalar_counters() {
+  let mut a = RawUsageDelta::new(10, 4, 2048);
   assert!(!a.is_zero());
-  assert_eq!(a.sql_cpu_us, 150);
-  assert_eq!(a.tikv_cpu_us, 320);
-  assert_eq!(a.read_op_cnt, 10);
-  assert_eq!(a.write_op_cnt, 4);
-  assert_eq!(a.net_byte_cnt, 2048);
+  a.add(RawUsageDelta::new(1, 2, -512));
+  assert_eq!(a.read_row_cnt, 11);
+  assert_eq!(a.write_row_cnt, 6);
+  assert_eq!(a.storage_byte_delta, 1536);
 }

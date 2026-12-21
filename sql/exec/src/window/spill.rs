@@ -110,11 +110,20 @@ impl WindowPartWriter {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let row_byte = row_work_mem_byte(&row);
+    encode_row_key_into(&row, &self.part_col_li, &mut self.key_buf)?;
+    let part = window_partition(&self.key_buf, self.depth);
+    if row_byte > self.budget {
+      if let Ok(part_u16) = u16::try_from(part) {
+        let chunk = WindowSpillChunk::from_owned_row_li(self.input_ty.clone(), vec![row])?;
+        manager
+          .write_run(part_u16, &chunk, RunFilterKind::None, ctx)
+          .await?;
+      }
+      return Ok(());
+    }
     if self.buf_byte.saturating_add(row_byte) > self.budget {
       self.flush_all(manager, ctx).await?;
     }
-    encode_row_key_into(&row, &self.part_col_li, &mut self.key_buf)?;
-    let part = window_partition(&self.key_buf, self.depth);
     let mut part_byte = self.buf_byte_li.get(part).copied().unwrap_or(0);
     let full = {
       let Some(buf) = self.buf_li.get_mut(part) else {
@@ -181,6 +190,32 @@ impl WindowPartWriter {
   }
 }
 
+/// Retained bytes of one buffered spill seed row list.
+fn window_row_li_byte(row_li: &[DataRow], capacity: usize) -> usize {
+  row_li.iter().fold(
+    capacity.saturating_mul(size_of::<DataRow>()),
+    |used, row| used.saturating_add(row_work_mem_byte(row)),
+  )
+}
+
+/// Retained bytes of a partially read input chunk.
+fn window_tail_byte(tail: Option<&(WindowSpillChunk, usize)>) -> usize {
+  tail.map_or(0, |(chunk, _)| {
+    chunk
+      .byte_len()
+      .saturating_add(size_of::<WindowSpillChunk>())
+  })
+}
+
+/// Conservative working memory needed to evaluate one bucket of `row_cnt` rows.
+fn window_eval_reserve_byte(row_cnt: usize, spec_cnt: usize) -> usize {
+  let per_row = size_of::<OwnedDatum>()
+    .saturating_add(size_of::<DataRow>())
+    .saturating_add(7 * size_of::<usize>());
+  let fixed = 192usize.saturating_add(spec_cnt.max(1).saturating_mul(32));
+  row_cnt.saturating_mul(per_row).saturating_add(fixed)
+}
+
 /// Checks whether a spilled partition holds at least two distinct partition keys
 /// without retaining more than one encoded key in memory.
 async fn has_multiple_part_keys<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
@@ -222,7 +257,10 @@ impl<B: KvClient> WindowExec<B> {
       None => context_spill(ctx)?,
     };
     let budget = effective_work_mem(self.work_mem, ctx);
-    let mut writer = WindowPartWriter::new(input_ty.clone(), part_col_li.clone(), 0, budget);
+    let retained_byte = window_row_li_byte(&row_li, row_li.capacity())
+      .saturating_add(window_tail_byte(tail.as_ref()));
+    let writer_budget = budget.saturating_sub(retained_byte).max(1);
+    let mut writer = WindowPartWriter::new(input_ty.clone(), part_col_li.clone(), 0, writer_budget);
     for (index, row) in row_li.into_iter().enumerate() {
       ctx.tick(index)?;
       writer.push_row(&mut manager, row, ctx).await?;
@@ -377,12 +415,21 @@ impl<B: KvClient> WindowExec<B> {
               }
             }
             let row_byte = row_work_mem_byte(&row);
-            let next_byte = bucket_byte.saturating_add(row_byte);
+            let next_cap = if bucket_row_li.len() == bucket_row_li.capacity() {
+              bucket_row_li.capacity().saturating_mul(2).max(4)
+            } else {
+              bucket_row_li.capacity()
+            };
+            let next_row_cnt = bucket_row_li.len().saturating_add(1);
+            let next_byte = bucket_byte
+              .saturating_add(row_byte)
+              .saturating_add(window_vec_byte(next_cap, size_of::<DataRow>()))
+              .saturating_add(window_eval_reserve_byte(next_row_cnt, self.spec_li.len()));
             if next_byte > budget || mem_guard.grow(row_byte).is_err() {
               overflow = true;
               break 'load;
             }
-            bucket_byte = next_byte;
+            bucket_byte = bucket_byte.saturating_add(row_byte);
             bucket_row_li.push(row);
           }
           reader_idx = reader_idx.saturating_add(1);

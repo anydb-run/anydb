@@ -133,15 +133,6 @@ impl ScalarExpr {
     self.eval_at_offset(row, 0, env)
   }
 
-  /// Evaluates the expression against `row` reusing a pre-built `col_li` datum slice.
-  pub fn eval_with_col_li<'a>(
-    &self,
-    row: &'a [OwnedDatum],
-    col_li: &'a [Datum<'a>],
-  ) -> Result<OwnedDatum> {
-    self.eval_with_col_li_env(row, col_li, EvalEnv::<NoSysView>::pg())
-  }
-
   /// Evaluates reusing a column view under an explicit environment.
   ///
   /// `col_li` borrows one column lane per input slot, so a columnar operator
@@ -332,15 +323,6 @@ impl ScalarExpr {
   /// Evaluates the expression as a boolean value.
   pub fn eval_bool(&self, row: &[OwnedDatum]) -> Result<Option<bool>> {
     Ok(as_bool(&self.eval(row)?))
-  }
-
-  /// Evaluates the expression as a boolean under `ctx`.
-  pub fn eval_bool_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-    &self,
-    row: &'a [OwnedDatum],
-    ctx: &'a ExecContext<D, P, B>,
-  ) -> Result<Option<bool>> {
-    Ok(as_bool(&self.eval_in(row, ctx)?))
   }
 }
 
@@ -547,18 +529,16 @@ impl Predicate {
   ) -> Result<Option<bool>> {
     match self {
       Self::Always(value) => Ok(Some(*value)),
-      Self::IsNull(expr) => Ok(Some(
-        expr.eval_with_col_li_env(row, col_li, env)?.is_null(),
-      )),
+      Self::IsNull(expr) => Ok(Some(expr.eval_with_col_li_env(row, col_li, env)?.is_null())),
       Self::IsNotNull(expr) => Ok(Some(
         !expr.eval_with_col_li_env(row, col_li, env)?.is_null(),
       )),
-      Self::Eq(left, right) => compare_with_col_li(left, right, row, col_li, |order| {
-        order.is_eq()
-      }, env),
-      Self::Ne(left, right) => compare_with_col_li(left, right, row, col_li, |order| {
-        !order.is_eq()
-      }, env),
+      Self::Eq(left, right) => {
+        compare_with_col_li(left, right, row, col_li, |order| order.is_eq(), env)
+      }
+      Self::Ne(left, right) => {
+        compare_with_col_li(left, right, row, col_li, |order| !order.is_eq(), env)
+      }
       Self::Lt(left, right) => compare_with_col_li(left, right, row, col_li, Ordering::is_lt, env),
       Self::Le(left, right) => compare_with_col_li(left, right, row, col_li, Ordering::is_le, env),
       Self::Gt(left, right) => compare_with_col_li(left, right, row, col_li, Ordering::is_gt, env),

@@ -5,7 +5,10 @@ use core::ops::Range;
 use anydb_expr::{ExprId, ExprNode};
 use ihash::{HashMap, HashSet, HashSetExt};
 
-use super::remap::{RemapTarget, push_child_expr_li, push_expr_copy, range_usize, remap_expr_node};
+use super::{
+  super::expr_remap::push_expr_copy,
+  remap::{RemapTarget, push_child_expr_li, range_usize, remap_expr_node},
+};
 use crate::ir::{PlanId, PlanIr, PlanNode, ProjectItem, Slot, SortKey};
 
 /// Remaps `Slot::OuterRef` at `target_depth` inside the plan rooted at `root`.

@@ -153,6 +153,33 @@ pub fn table_range(phys_table_id: i64) -> GcRange {
   (start, table_end(phys_table_id))
 }
 
+/// Logical range covering one contiguous physical table extent `[start, end)`.
+pub fn extent_range(start_phys_id: i64, end_phys_id: i64) -> GcRange {
+  (table_range(start_phys_id).0, table_range(end_phys_id).0)
+}
+
+/// Exclusive end of the allocator-issued contiguous extent starting at `start`.
+fn expected_extent_end(start: i64) -> Option<i64> {
+  if start < FIRST_USER_PHYS_TABLE_ID {
+    return None;
+  }
+  const SIZE_LI: [i64; 5] = [64, 256, 1_024, 4_096, 65_536];
+  const BAND_END: i64 = 1_i64 << 30;
+  let mut boundary = FIRST_USER_PHYS_TABLE_ID;
+  for size in SIZE_LI {
+    if start == boundary {
+      return start.checked_add(size).filter(|end| *end <= BAND_END);
+    }
+    boundary = boundary.checked_add(size)?;
+  }
+  if start < boundary || (start - boundary) % 65_536 != 0 {
+    return None;
+  }
+  start
+    .checked_add(65_536)
+    .filter(|end| *end <= BAND_END)
+}
+
 /// Row, index and SSI range-epoch ranges of one Mode A scope.
 pub fn scope_range_li(phys_table_id: i64, scope_id: u64, index_id_li: &[i64]) -> Vec<GcRange> {
   let scope = ScopeId::new(scope_id);
@@ -191,9 +218,16 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
   }
   let expected = sql_range_end(start).ok_or(Error::UnsafeRange("malformed table range"))?;
   if end != expected.as_slice() {
-    return Err(Error::UnsafeRange(
-      "range end does not match the table interval",
-    ));
+    let extent_ok = end
+      .strip_prefix(&[TABLE_PREFIX])
+      .filter(|raw| raw.len() == ID_LEN)
+      .and_then(|raw| decode_i64(raw).ok())
+      .is_some_and(|end_id| expected_extent_end(table) == Some(end_id));
+    if !extent_ok {
+      return Err(Error::UnsafeRange(
+        "range end does not match the table interval",
+      ));
+    }
   }
   Ok(())
 }
@@ -221,11 +255,19 @@ fn validate_task(task: &GcTask) -> Result<()> {
   if prefix_start >= prefix_end {
     return Err(Error::UnsafeRange("empty GC safe prefix"));
   }
+  let range_upper = match task.prefix {
+    GcPrefix::Sql(_) => vec![TABLE_PREFIX + 1],
+    GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => prefix_end.clone(),
+  };
   for (start, end) in &task.range_li {
     if start.is_empty() || end.is_empty() || start >= end {
       return Err(Error::UnsafeRange("range must be a non-empty interval"));
     }
-    if start < &prefix_start || end > &prefix_end {
+    let start_ok = match task.prefix {
+      GcPrefix::Sql(_) => start == &prefix_start,
+      GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => start >= &prefix_start,
+    };
+    if !start_ok || end > &range_upper {
       return Err(Error::UnsafeRange(
         "range escapes the safe prefix that owns the task",
       ));

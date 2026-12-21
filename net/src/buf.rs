@@ -22,6 +22,7 @@ pub enum RecvBuf {
 
 impl RecvBuf {
   /// Allocates a buffer with at least `size` writable bytes.
+  #[inline]
   pub fn alloc(pool: &BufPool, size: usize) -> Self {
     match pool.alloc_for(size.max(1)) {
       Some(buf) => Self::Pooled(buf),
@@ -75,12 +76,17 @@ impl RecvBuf {
   ///
   /// A full pooled block becomes a heap block instead of aborting the process,
   /// so both variants keep the same append contract.
+  #[inline]
   pub fn push(&mut self, src: &[u8]) {
+    if src.is_empty() {
+      return;
+    }
     match self {
       Self::Pooled(buf) => {
         let at = buf.len();
         if buf.cap() - at < src.len() {
-          let mut grown = Vec::with_capacity(at + src.len());
+          let want = at.saturating_add(src.len());
+          let mut grown = Vec::with_capacity(want.max(buf.cap().saturating_mul(2)));
           grown.extend_from_slice(buf.as_slice());
           grown.extend_from_slice(src);
           *self = Self::Heap(grown);
@@ -92,7 +98,40 @@ impl RecvBuf {
     }
   }
 
+  /// Appends two adjacent slices with one capacity check and one length update.
+  ///
+  /// Framing writes a header and a body back-to-back; keeping them in one
+  /// append avoids a second pooled-block touch and a second capacity branch.
+  #[inline]
+  pub fn push_pair(&mut self, prefix: &[u8], body: &[u8]) {
+    let total = prefix.len().saturating_add(body.len());
+    if total == 0 {
+      return;
+    }
+    match self {
+      Self::Pooled(buf) => {
+        let at = buf.len();
+        if buf.cap() - at >= total {
+          let dst = buf.open_mut(at, total);
+          let (head, tail) = dst.split_at_mut(prefix.len());
+          head.copy_from_slice(prefix);
+          tail.copy_from_slice(body);
+          return;
+        }
+      }
+      Self::Heap(vec) => {
+        vec.reserve(total);
+        vec.extend_from_slice(prefix);
+        vec.extend_from_slice(body);
+        return;
+      }
+    }
+    self.push(prefix);
+    self.push(body);
+  }
+
   /// Moves the live bytes starting at `from` to the front and drops the rest.
+  #[inline]
   pub fn compact(&mut self, from: usize) {
     if from == 0 {
       return;

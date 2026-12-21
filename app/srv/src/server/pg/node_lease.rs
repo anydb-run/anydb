@@ -159,13 +159,18 @@ impl NodeScopeState {
   /// Unused credits already reserved by this node and ready for local dispatch.
   #[inline]
   fn unused(&self) -> u32 {
-    self
-      .slice
-      .map_or(0, |slice| slice.granted.saturating_sub(self.total_allocated))
+    self.slice.map_or(0, |slice| {
+      slice.granted.saturating_sub(self.total_allocated)
+    })
   }
 
   /// Grants `add` additional credits from the node pool to `core_id`.
-  fn grant_to_core(&mut self, core_id: u32, add: u32, node_slice: ConnLeaseSlice) -> ConnLeaseSlice {
+  fn grant_to_core(
+    &mut self,
+    core_id: u32,
+    add: u32,
+    node_slice: ConnLeaseSlice,
+  ) -> ConnLeaseSlice {
     let prev = self.allocated.get(&core_id).copied().unwrap_or(0);
     let next = prev.saturating_add(add);
     self.allocated.insert(core_id, next);
@@ -188,11 +193,18 @@ impl NodeScopeState {
 #[inline]
 fn credit_chunk(unused: u32, worker_cnt: usize, min_granted: u32, max_granted: u32) -> u32 {
   let share = unused / u32::try_from(worker_cnt.max(1)).unwrap_or(1);
-  share.max(min_granted).min(unused).min(max_granted.max(min_granted))
+  share
+    .max(min_granted)
+    .min(unused)
+    .min(max_granted.max(min_granted))
 }
 
 /// Polls up to `limit` release futures concurrently with a sliding window.
-async fn run_bounded<T, F, Fut>(item_li: Vec<T>, limit: usize, mut make: F) -> (usize, Option<OrgError>)
+async fn run_bounded<T, F, Fut>(
+  item_li: Vec<T>,
+  limit: usize,
+  mut make: F,
+) -> (usize, Option<OrgError>)
 where
   F: FnMut(T) -> Fut,
   Fut: Future<Output = OrgResult<bool>>,
@@ -382,7 +394,11 @@ impl<S: ConnLeaseStore> NodeLeaseHub<S> {
       .map(|(scope, _)| *scope)
       .collect();
     let (released, failure) = run_bounded(scope_li, NODE_LEASE_RELEASE_CONCURRENCY, |scope| {
-      let budget = TimeoutBudget::new(Instant::now().checked_add(NODE_LEASE_STOP_TIMEOUT), None, None);
+      let budget = TimeoutBudget::new(
+        Instant::now().checked_add(NODE_LEASE_STOP_TIMEOUT),
+        None,
+        None,
+      );
       async move {
         let _lead = self.lock_scope(scope).await;
         let slice = self

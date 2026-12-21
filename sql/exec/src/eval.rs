@@ -10,7 +10,7 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
   Datum, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlArrayBuilder, SqlDecimal, SqlType,
-  TimeoutBudget, cpu, parse_array_text,
+  TimeoutBudget, parse_array_text,
 };
 use anydb_engine_spi::{
   PluginAbort, PluginErr, PluginFuncDef, PluginHost, PluginRegistryView, PluginScope, plugin_err,

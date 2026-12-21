@@ -16,7 +16,12 @@ fn synthetic_route_host(
     })
 }
 
-fn seed_child(store: &TableStore, txn: &mut SqlTxn<MockTiKvClient>, handle: Handle, name: &str) -> TestResult {
+fn seed_child(
+  store: &TableStore,
+  txn: &mut SqlTxn<MockTiKvClient>,
+  handle: Handle,
+  name: &str,
+) -> TestResult {
   store.insert(
     txn,
     &handle,
@@ -67,7 +72,8 @@ fn insert_on_conflict_routes_to_the_child_partition() -> TestResult {
       0,
       Rc::new(RefCell::new(Vec::new())),
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -79,6 +85,92 @@ fn insert_on_conflict_routes_to_the_child_partition() -> TestResult {
       .await?
       .ok_or("the child must own the conflicted row")?;
     assert_eq!(row[1], text("b"));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn upsert_cross_partition_move_registers_destination_row_key() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut part_a = table_meta();
+    part_a.phys_table_id = 2048;
+    let mut part_b = table_meta();
+    part_b.phys_table_id = 3072;
+    let store_a = TableStore::new(part_a.clone(), ColId::new(1))?;
+    let store_b = TableStore::new(part_b.clone(), ColId::new(1))?;
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    store_a.insert(
+      &mut seed,
+      &Handle::Int(1),
+      &[
+        (ColId::new(1), int(1)),
+        (ColId::new(2), text("A")),
+        (ColId::new(3), int(0)),
+      ],
+    )?;
+    seed.commit().await?;
+
+    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("A")], vec![int(1), text("B")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(
+        TableStore::new(table_meta(), ColId::new(1))?,
+        Rc::clone(&txn),
+        input,
+        insert_cfg(Vec::new()),
+      )?
+      .with_conflict(ConflictSpec {
+        action: ConflictActionSpec::Update {
+          set_li: vec![(1, ScalarExpr::Const(text("B")))],
+          where_clause: None,
+        },
+        using_filter: None,
+        check: None,
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
+      }),
+    ));
+    let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
+    let mut host = two_partition_host(parent_store.meta().clone(), vec![part_a, part_b]);
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let error = exec
+      .next_chunk_with_host(&mut ctx, &mut host)
+      .await
+      .expect_err("a later input may not update the moved row again");
+    assert_eq!(error.sqlstate(), "21000");
+    drop(exec);
+    drop(host);
+    txn.lock().await.rollback().await?;
+
+    let mut check = begin(&cluster, SqlTxnCfg::new()).await?;
+    let source = store_a
+      .get_projected_row(
+        &mut check,
+        &Handle::Int(1),
+        &[ColId::new(1), ColId::new(2), ColId::new(3)],
+      )
+      .await?
+      .ok_or("the source partition row must survive the rejected statement")?;
+    assert_eq!(source[1], text("A"));
+    assert!(
+      store_b
+        .get_projected_row(
+          &mut check,
+          &Handle::Int(1),
+          &[ColId::new(1), ColId::new(2), ColId::new(3)],
+        )
+        .await?
+        .is_none(),
+      "the destination partition must stay empty after rollback"
+    );
+    check.rollback().await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -119,7 +211,8 @@ fn update_routes_to_a_child_with_different_column_ids() -> TestResult {
       0,
       Rc::new(RefCell::new(Vec::new())),
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -174,7 +267,8 @@ fn update_pk_less_cross_partition_uses_the_host_handle() -> TestResult {
       100,
       Rc::new(RefCell::new(Vec::new())),
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(

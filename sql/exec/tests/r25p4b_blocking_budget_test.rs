@@ -1,6 +1,7 @@
 //! Blocking operators share one effective budget: operator `work_mem`, the
 //! executor `work_mem` and the configured spill threshold all apply.
 
+use core::mem::size_of;
 use std::{
   env, error, fs,
   path::PathBuf,
@@ -15,7 +16,7 @@ use anydb_exec::{
   WindowFuncSpec, WindowSpec,
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use anydb_sql_ir::{SetOpKind, SortDir};
+use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 use hio::Runtime;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
@@ -69,7 +70,7 @@ fn row_number_spec() -> WindowSpec {
     order_key_li: vec![SortKeySpec {
       col: 0,
       dir: SortDir::Asc,
-      null_order: anydb_sql_ir::NullOrder::First,
+      null_order: NullOrder::First,
     }],
     func: WindowFuncSpec::RowNumber,
     frame: None,
@@ -120,7 +121,7 @@ fn window_uses_smaller_spill_budget_and_accounts_value_buffer() -> TestResult {
 fn setop_accounts_output_copy_and_smaller_spill_budget() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let row_byte = core::mem::size_of::<OwnedDatum>() + 24;
+    let row_byte = size_of::<OwnedDatum>() + 24;
     let left = vec![vec![OwnedDatum::Int8(1)]];
     let mut ctx = ExecContext::new(TimeoutBudget::empty())
       .with_work_mem(row_byte + 100)
@@ -228,6 +229,47 @@ fn lateral_charges_combined_rows_and_applies_smaller_spill_budget() -> TestResul
     let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(800);
     let mut exec = build();
     assert_eq!(drain(&mut exec, &mut ctx).await?.len(), 2);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn window_bucket_peak_reserves_eval_working_memory() -> TestResult {
+  let dir = TempDir::new("window-bucket-peak")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let rows: Vec<DataRow> = (0..10_i64)
+      .map(|value| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(value)])
+      .collect();
+    let spec = WindowSpec {
+      partition_col_li: vec![0],
+      order_key_li: vec![SortKeySpec {
+        col: 1,
+        dir: SortDir::Asc,
+        null_order: NullOrder::First,
+      }],
+      func: WindowFuncSpec::RowNumber,
+      frame: None,
+      filter: None,
+    };
+    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+      .with_work_mem(2_000)
+      .with_spill_dir(dir.0.clone());
+    let mut exec = PhysExec::Window(Box::new(
+      WindowExec::new(
+        value_exec(vec![SqlType::Int8, SqlType::Int8], rows),
+        vec![spec],
+        2,
+        vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+      )
+      .with_work_mem(2_000)
+      .with_spill(dir.spill(2_000)),
+    ));
+    let err = drain(&mut exec, &mut ctx)
+      .await
+      .expect_err("bucket rows and evaluation scratch share one budget");
+    assert!(matches!(err, Error::WorkMemExceeded), "{err:?}");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

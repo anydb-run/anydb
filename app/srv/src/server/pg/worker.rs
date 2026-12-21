@@ -8,8 +8,6 @@ use anydb::{
   cluster::{EmbedClusterHook, IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReq},
   instance::{DEFAULT_ORG, InvalidationRx},
 };
-use anydb_admin_core::TiKvAdminPlane;
-use anydb_org::seed_org_id;
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{
@@ -28,8 +26,8 @@ use hio::{
 };
 
 use super::{
-  opener::TikvOpener, org_destroy::install_pg_org_destroy,
-  org_destroy_resume::spawn_org_destroy_resume_task,
+  opener::TikvOpener,
+  org_destroy::install_pg_org_destroy,
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::WorkerCancel,
 };
@@ -172,19 +170,10 @@ where
     hook,
     module,
   } = ctx;
-  // Hosted queries always have a group, independent of how usage is collected.
-  scope.attach_policy(
-    engine.cpu_policy(),
-    TiKvAdminPlane::new(
-      engine.sys_kv_backend(),
-      seed_org_id(DEFAULT_ORG),
-      DEFAULT_ORG,
-    ),
-  )?;
   // Register the PostgreSQL cleanup hook before any module listener starts so
   // DROP ORG and recovery see the same engine hook on every worker core.
   let _ = install_default_share();
-  let org_destroy_store = install_pg_org_destroy(&engine)?;
+  install_pg_org_destroy(&engine)?;
   let core = current_net_core();
   let mut handle_li = Vec::new();
   let idle_group = IdlePoolGroup::default();
@@ -313,13 +302,6 @@ where
       return Err(err);
     }
   }
-  // The first worker owns the node-level recovery trigger after every module
-  // listener has registered its engine hook; a valkey listener already starts
-  // the same idempotent task through the per-thread guard.
-  if is_first {
-    spawn_org_destroy_resume_task(org_destroy_store, &stop);
-  }
-
   if let (Some((mut tls_net, tls_server_cfg)), Some(tls_cancel)) = (tls_cfg, cancel.tls) {
     tls_net.cancel = cancel.hub.clone();
     let addr = cfg
@@ -340,9 +322,7 @@ where
       },
       auth.clone(),
       Some(tls_cancel),
-      hook(Rc::clone(&engine))
-        .without_notify()
-        .without_cancel(),
+      hook(Rc::clone(&engine)).without_notify().without_cancel(),
     )
     .map_err(|err| Error::Server(err.to_string()))?
     .with_cancel_registry(registry.clone())
@@ -406,8 +386,7 @@ where
 
   let result = await_listener_li(&stop, handle_li).await;
   if stop_auth_on_exit {
-    let stop_budget =
-      TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
+    let stop_budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
     let stop_abort = AbortSource::new();
     if let Err(err) = auth.stop(stop_budget, &stop_abort.token()).await {
       log::debug!("anydbd: worker {worker_core_id} lease plane stop failed: {err}");

@@ -6,7 +6,7 @@
 //! wire protocol, so the PostgreSQL, MariaDB, Oracle and Valkey front ends all
 //! build on the same assembly.
 
-use core::{cell::RefCell, marker::PhantomData};
+use core::marker::PhantomData;
 use std::rc::Rc;
 
 use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
@@ -17,7 +17,7 @@ use anydb_kv::{
 };
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_NODE_MASK};
 use anydb_org::{OrgPlane, TiKvOrgStore};
-use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageRollup, UsageSender, channel_pair};
+use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageSender, channel_pair};
 use ihash::{HashSet, HashSetExt};
 
 use super::{
@@ -54,8 +54,6 @@ pub struct CoreClusterRuntime<
   pub(crate) transport: Option<TiKvTransport>,
   /// Catalog bound to the control-plane keyspace.
   pub(crate) catalog: Rc<Catalog<B>>,
-  /// Cross-engine usage rollup exposed by the admin surface.
-  pub(crate) usage_rollup: Rc<RefCell<UsageRollup>>,
   /// GC safe-point and barrier control plane.
   pub(crate) gc: Rc<G>,
   /// Static CDC feed body selected by this runtime.
@@ -109,7 +107,6 @@ impl CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed> {
       real_pd: Some(pd),
       transport,
       catalog,
-      usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc,
       cdc: PhantomData,
     })
@@ -136,7 +133,6 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
       real_pd: None,
       transport,
       catalog,
-      usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       gc: Rc::new(gc),
       cdc: PhantomData,
     })
@@ -186,12 +182,6 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   #[inline]
   pub fn transport(&self) -> Option<&TiKvTransport> {
     self.transport.as_ref()
-  }
-
-  /// Cross-engine usage rollup exposed by the admin surface.
-  #[inline]
-  pub fn usage_rollup(&self) -> Rc<RefCell<UsageRollup>> {
-    Rc::clone(&self.usage_rollup)
   }
 
   /// TiKV-backed org control-plane store of `<prefix>_sys`.

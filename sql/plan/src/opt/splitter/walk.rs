@@ -156,7 +156,10 @@ fn resolve_project_column(plan: &PlanRef<'_>, input: PlanId, expr: ExprId) -> Op
   if index >= item_li.end {
     return None;
   }
-  plan.project_item_li.get(index as usize).map(|item| item.expr)
+  plan
+    .project_item_li
+    .get(index as usize)
+    .map(|item| item.expr)
 }
 
 /// Whether any expression node in the subtree rooted at `root` is set-returning.

@@ -2,8 +2,8 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{FlowError, TimeoutBudget, precheck, with_budget};
-use anydb_kv_proto::pdpb::{PdKeyRange, PdRegion};
+use anydb_base::{FlowError, TimeoutBudget, precheck};
+use anydb_kv_proto::{pdpb, pdpb::PdRegion};
 use anydb_tuple::encode_memcmp;
 
 use super::{
@@ -18,6 +18,9 @@ use crate::{
 
 /// Bound the combined encoded point boundaries per PD request.
 const BOUNDARY_BYTES: usize = 512 * 1024;
+
+/// Deduplicated raw keys, encoded keys and covered miss count of one frame.
+type QueryBatch = (Vec<Vec<u8>>, Vec<Vec<u8>>, usize);
 
 /// Decoded route entry returned by PD.
 pub(super) enum DecodedRoute {
@@ -45,17 +48,6 @@ pub(super) fn decode_route(entry: PdRegion) -> KvResult<DecodedRoute> {
   }
 }
 
-/// PD compares encoded bytes. Appending zero gives the exclusive successor
-/// of that exact byte string, even for binary keys ending in 0xff.
-fn point_range(key: &[u8]) -> PdKeyRange {
-  let mut start_key = Vec::with_capacity(key.len() + key.len() / 8 + 9);
-  encode_memcmp(key, &mut start_key);
-  let mut end_key = Vec::with_capacity(start_key.len() + 1);
-  end_key.extend_from_slice(&start_key);
-  end_key.push(0);
-  PdKeyRange { start_key, end_key }
-}
-
 /// Assigns contiguous covered keys starting at `miss_li[*pos]` to `meta`.
 fn assign_prefix(
   miss_li: &[(&[u8], usize)],
@@ -73,25 +65,43 @@ fn assign_prefix(
   *pos > start
 }
 
-/// Builds the next PD `BatchScanRegions` range batch from `miss_li`.
-fn build_range_batch(miss_li: &[(&[u8], usize)]) -> (Vec<PdKeyRange>, usize) {
-  let mut range_li = Vec::new();
-  let mut bytes = 0;
-  let mut previous = None;
-  let mut count = 0;
+/// Builds one QueryRegion key frame from the sorted miss list.
+///
+/// Returns the deduplicated raw keys, their memcomparable encodings, and how
+/// many leading miss entries the frame covers.
+fn build_query_batch(miss_li: &[(&[u8], usize)]) -> QueryBatch {
+  let mut raw_li = Vec::new();
+  let mut key_li = Vec::new();
+  let mut bytes = 0_usize;
+  let mut previous: Option<&[u8]> = None;
+  let mut count = 0_usize;
   for &(key, _) in miss_li {
     if previous != Some(key) {
       let size = (key.len() / 8 + 1) * 18 + 1;
-      if range_li.len() == PREFETCH_REGION_CNT as usize || bytes + size > BOUNDARY_BYTES {
+      if key_li.len() == PREFETCH_REGION_CNT as usize || bytes + size > BOUNDARY_BYTES {
         break;
       }
-      range_li.push(point_range(key));
+      let mut encoded = Vec::with_capacity(key.len() + key.len() / 8 + 9);
+      encode_memcmp(key, &mut encoded);
+      key_li.push(encoded);
+      raw_li.push(key.to_vec());
       bytes += size;
       previous = Some(key);
     }
     count += 1;
   }
-  (range_li, count.max(1))
+  (raw_li, key_li, count.max(1))
+}
+
+/// Converts one QueryRegion entry into the shared PD region shape.
+pub(super) fn pd_region(entry: pdpb::RegionResponse) -> pdpb::PdRegion {
+  pdpb::PdRegion {
+    region: entry.region,
+    leader: entry.leader,
+    down_peer_li: entry.down_peer_li,
+    pending_peer_li: entry.pending_peer_li,
+    bucket: entry.bucket,
+  }
 }
 
 impl TiKvClient {
@@ -135,8 +145,8 @@ impl TiKvClient {
     let mut gap_attempt = 0_u32;
     while let Some(&(first, _)) = miss_li.first() {
       precheck(budget, Instant::now(), Some(&self.abort)).map_err(map_flow_error)?;
-      let (range_li, batch_end) = build_range_batch(&miss_li);
-      if range_li.len() <= 1 {
+      let (raw_li, key_li, batch_end) = build_query_batch(&miss_li);
+      if key_li.len() <= 1 {
         let remain = max_attempt.saturating_sub(gap_attempt).max(1);
         let meta = self.region_for_async_bounded(first, budget, remain).await?;
         let mut pos = 0;
@@ -148,22 +158,18 @@ impl TiKvClient {
         gap_attempt = 0;
         continue;
       }
-      let scan_res = with_budget(
-        self
-          .transport
-          .pd()
-          .scan_region_li(range_li, PREFETCH_REGION_CNT, true),
-        budget,
-        Instant::now(),
-        Some(&self.abort),
-      )
-      .await
-      .map_err(map_flow_error)?;
-      let entry_li = match scan_res {
-        Ok(entry_li) => entry_li,
+      let req = pdpb::QueryRegionRequest {
+        header: None,
+        need_bucket: true,
+        id_li: Vec::new(),
+        key_li,
+        prev_key_li: Vec::new(),
+      };
+      let query_res = self.transport.pd().query_region_with(req, budget).await;
+      let resp = match query_res {
+        Ok(resp) => resp,
         Err(error) => {
-          let class = classify_refresh_error(&error);
-          if !class.is_retryable() {
+          if error.timeout_kind().is_some() || !classify_refresh_error(&error).is_retryable() {
             return Err(error);
           }
           gap_attempt = gap_attempt.saturating_add(1);
@@ -180,7 +186,7 @@ impl TiKvClient {
           }
           wait_retry_step(
             self.retry_cfg,
-            class,
+            classify_refresh_error(&error),
             gap_attempt,
             budget,
             &self.abort,
@@ -198,8 +204,27 @@ impl TiKvClient {
       let mut extra_li: Vec<Rc<RegionMeta>> = Vec::new();
       {
         let mut cache = self.cache().borrow_mut();
-        for entry in entry_li {
-          match decode_route(entry)? {
+        for (key_idx, raw_key) in raw_li.iter().enumerate() {
+          let id = resp.key_id_map.get(key_idx).copied().unwrap_or(0);
+          let entry = if id == 0 {
+            None
+          } else {
+            resp.regions_by_id.get(&id).cloned()
+          };
+          let Some(entry) = entry else {
+            if pos < batch_end {
+              let key = raw_key.as_slice();
+              if let Some(meta) = cache
+                .find(key)
+                .filter(|meta| meta.contains(key) && meta.has_leader())
+                && !assign_prefix(&miss_li, &mut pos, &mut route_li, &meta)
+              {
+                extra_li.push(meta);
+              }
+            }
+            continue;
+          };
+          match decode_route(pd_region(entry))? {
             DecodedRoute::Ready(meta) => {
               let region_id = meta.id;
               let version = meta.epoch.version;

@@ -269,16 +269,6 @@ impl OptimizerPipeline {
   }
 }
 
-/// Whether `id` carries side metadata keyed by its node id so replacing the
-/// root id itself would orphan metadata or break recursive back-edges.
-fn is_side_table_root(plan: &PlanIr, id: PlanId) -> bool {
-  plan.recursive_cte_ref(id).is_some()
-    || plan.sequence_of(id).is_some()
-    || plan.hierarchy_of(id).is_some()
-    || plan.cte_of(id).is_some()
-    || plan.dml_cte_li.iter().any(|(root, _)| *root == id)
-}
-
 /// Runs [`predicate_pushdown::push_predicate_down`] over `target` by
 /// temporarily swapping `plan.root`, returning the rewritten root id and
 /// whether any change occurred.
@@ -302,7 +292,7 @@ fn push_predicate_down_all_roots(plan: &mut PlanIr) -> bool {
   for (sub_plan, _) in super::splitter::collect_reachable_subquery_li(&plan.as_ref()) {
     if sub_plan != plan.root
       && sub_plan.index() < plan.node_li.len()
-      && !is_side_table_root(plan, sub_plan)
+      && !predicate_pushdown::is_side_table_root(plan, sub_plan)
       && !sub_roots.contains(&sub_plan)
     {
       sub_roots.push(sub_plan);
@@ -361,7 +351,7 @@ fn push_predicate_down_all_roots(plan: &mut PlanIr) -> bool {
     let mut new_child_li = Vec::with_capacity(child_li.len());
     let mut body_changed = false;
     for child in child_li {
-      if is_side_table_root(plan, child) {
+      if predicate_pushdown::is_side_table_root(plan, child) {
         new_child_li.push(child);
         continue;
       }

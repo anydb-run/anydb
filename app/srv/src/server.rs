@@ -12,12 +12,9 @@ pub mod bootstrap;
 mod generic;
 pub(crate) mod hook;
 pub mod lease;
-pub mod ledger;
 pub mod pg;
-mod policy;
 pub mod scope;
 pub mod stat;
-pub mod usage;
 pub use bootstrap::ListenerHandle;
 pub use generic::{
   ModuleCoreCtx, ModuleListener, RealModuleListener, cluster_node_id, lease_core_id,
@@ -37,19 +34,6 @@ pub async fn run(cfg: DaemonCfg) -> Result<()> {
     log::warn!("anydbd: SIGTERM handling is unavailable: {err}");
   }
   serve(cfg, stop).await
-}
-
-/// Runs the daemon until a shutdown signal or manual trigger with custom `plugin_set`.
-///
-/// # Errors
-///
-/// Returns the first listener or server failure.
-pub async fn run_with_plugin_set(cfg: DaemonCfg, plugin_set: PluginSet) -> Result<()> {
-  let stop = Shutdown::new();
-  if let Err(err) = stop.arm() {
-    log::warn!("anydbd: SIGTERM handling is unavailable: {err}");
-  }
-  serve_with_plugin_set(cfg, plugin_set, stop).await
 }
 
 /// Boots the daemon on the pinned topology with default built-in plugins.

@@ -1,11 +1,12 @@
 //! Memoized expression slot remapping for pruned plan trees.
 
-use core::ops::Range;
-
 use anydb_expr::{ExprId, ExprNode};
 
 use super::super::expr::range_usize;
-use crate::ir::{PlanIr, Slot};
+use crate::{
+  ir::{PlanIr, Slot},
+  opt::expr_remap::{push_expr_copy, remap_arg_range},
+};
 
 /// Reusable memo table for expression remapping.
 ///
@@ -23,7 +24,12 @@ impl ExprRemapper {
   /// The traversal is an explicit post-order over the expression DAG with a
   /// memo table, so shared subexpressions are visited once and deeply nested
   /// expressions cannot overflow the thread stack.
-  pub(super) fn remap(&mut self, plan: &mut PlanIr, root: ExprId, map: &[Option<u32>]) -> Option<ExprId> {
+  pub(super) fn remap(
+    &mut self,
+    plan: &mut PlanIr,
+    root: ExprId,
+    map: &[Option<u32>],
+  ) -> Option<ExprId> {
     if root.index() >= plan.expr_node_li.len() {
       return None;
     }
@@ -278,7 +284,7 @@ fn remap_node(
     }
     ExprNode::Case { when_li, default } => {
       let new_default = child(default)?;
-      let new_range = remap_range(plan, when_li.clone(), memo)?;
+      let new_range = remap_arg_range(plan, when_li.clone(), memo)?;
       if new_default == default && new_range == when_li {
         Some(orig)
       } else {
@@ -293,7 +299,7 @@ fn remap_node(
       }
     }
     ExprNode::Coalesce(arg_li) => {
-      let new_range = remap_range(plan, arg_li.clone(), memo)?;
+      let new_range = remap_arg_range(plan, arg_li.clone(), memo)?;
       if new_range == arg_li {
         Some(orig)
       } else {
@@ -304,7 +310,7 @@ fn remap_node(
       id: func_id,
       arg_li,
     } => {
-      let new_range = remap_range(plan, arg_li.clone(), memo)?;
+      let new_range = remap_arg_range(plan, arg_li.clone(), memo)?;
       if new_range == arg_li {
         Some(orig)
       } else {
@@ -319,44 +325,4 @@ fn remap_node(
       }
     }
   }
-}
-
-fn remap_range(
-  plan: &mut PlanIr,
-  range: Range<u32>,
-  memo: &[Option<ExprId>],
-) -> Option<Range<u32>> {
-  let old_arg_li = plan.expr_arg_li.get(range_usize(range.clone()))?;
-  let mut new_arg_li = Vec::with_capacity(old_arg_li.len());
-  let mut changed = false;
-  for &arg in old_arg_li {
-    let new_arg = memo.get(arg.index()).copied().flatten()?;
-    changed |= new_arg != arg;
-    new_arg_li.push(new_arg);
-  }
-  if !changed {
-    return Some(range);
-  }
-  let start = u32::try_from(plan.expr_arg_li.len()).ok()?;
-  plan.expr_arg_li.extend(new_arg_li);
-  let end = u32::try_from(plan.expr_arg_li.len()).ok()?;
-  Some(start..end)
-}
-
-fn push_expr_copy(plan: &mut PlanIr, orig: ExprId, node: ExprNode) -> Option<ExprId> {
-  let ty = plan.expr_ty(orig);
-  let func_name_idx = plan.func_name_index.get(orig.index()).copied().flatten();
-  let set_returning = plan
-    .expr_set_returning_li
-    .get(orig.index())
-    .copied()
-    .unwrap_or(false);
-  let new_id = plan.push_expr(node, ty).ok()?;
-  if let Some(slot) = plan.func_name_index.get_mut(new_id.index()) {
-    *slot = func_name_idx;
-  }
-  if let Some(slot) = plan.expr_set_returning_li.get_mut(new_id.index()) {
-    *slot = set_returning;
-  }
-  Some(new_id)
 }

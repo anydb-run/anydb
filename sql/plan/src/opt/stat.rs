@@ -704,29 +704,4 @@ impl TableStat {
   pub fn column(&self, index: usize) -> Option<&ColumnStat> {
     self.col_li.get(index)
   }
-
-  /// Cardinality after one equality predicate.
-  pub fn eq_row_cnt(&self, column: usize, value: f64) -> f64 {
-    self
-      .column(column)
-      .map_or(self.row_cnt as f64 * 0.1, |stat| {
-        self.row_cnt as f64 * stat.selectivity_eq(value)
-      })
-  }
-
-  /// Cardinality after one range predicate.
-  pub fn range_row_cnt(&self, column: usize, low: Option<f64>, high: Option<f64>) -> f64 {
-    self
-      .column(column)
-      .map_or(self.row_cnt as f64 / 3.0, |stat| {
-        self.row_cnt as f64 * stat.selectivity_range(low, high)
-      })
-  }
-
-  /// Selectivity of an equi-join on two columns.
-  pub fn join_selectivity(&self, left: usize, right: usize, other: &Self) -> f64 {
-    let left_ndv = self.column(left).map_or(1, |stat| stat.ndv.max(1));
-    let right_ndv = other.column(right).map_or(1, |stat| stat.ndv.max(1));
-    (1.0 / left_ndv.max(right_ndv) as f64).clamp(1e-9, 1.0)
-  }
 }

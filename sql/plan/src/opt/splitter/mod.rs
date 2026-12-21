@@ -18,8 +18,8 @@ use crate::{
   Error, Result,
   context::resolve_null_order,
   ir::{
-    AggFunc, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
-    ScanNode, ScanRoute, Slot, SortKey, StmtKind, SubqueryKind, WindowItem, WindowNode,
+    AggFunc, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef, ScanNode,
+    ScanRoute, Slot, SortKey, StmtKind, SubqueryKind, WindowItem, WindowNode,
   },
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
@@ -350,8 +350,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       && self.sort_pushdown_safe(&pending_sort.key_li, slots_are_scan, cop.rls)
     {
       if pending_sort.key_li.len() == 1
-        && let Some(vector) =
-          detect_vector_top_n(&self.plan, &pending_sort.key_li, Some(limit))
+        && let Some(vector) = detect_vector_top_n(&self.plan, &pending_sort.key_li, Some(limit))
       {
         paging_size = 0;
         exec_li.push(TiKvExec::TopN {
@@ -374,7 +373,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
     }
 
-    let has_cop_sort = cop.sort.as_ref().is_some_and(|sort| !sort.key_li.is_empty());
+    let has_cop_sort = cop
+      .sort
+      .as_ref()
+      .is_some_and(|sort| !sort.key_li.is_empty());
     if (has_cop_sort && !pushed_sort && !pushed_topn) || root.local_sort {
       local_li.push(LocalExec::Sort);
     }
@@ -420,7 +422,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     if root.scan.is_some() {
       local_li.push(LocalExec::KvScan);
     }
-    let pred_li = ordered_local_pred_li(&root.rls_filter_li, &root.scan_filter_li, &root.above_pred_li);
+    let pred_li = ordered_local_pred_li(
+      &root.rls_filter_li,
+      &root.scan_filter_li,
+      &root.above_pred_li,
+    );
     if !pred_li.is_empty() {
       local_li.push(LocalExec::LocalFilter { pred_li });
     }
@@ -531,8 +537,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       return;
     };
     let distinct_expr = single_distinct_count_expr(&self.plan, agg, proj_li);
-    let mut agg_li =
-      Vec::with_capacity(agg.agg_li.end.saturating_sub(agg.agg_li.start) as usize);
+    let mut agg_li = Vec::with_capacity(agg.agg_li.end.saturating_sub(agg.agg_li.start) as usize);
     for index in agg.agg_li.start..agg.agg_li.end {
       let is_distinct = self
         .plan
@@ -666,7 +671,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     if root.window.is_some() {
       local_li.push(LocalExec::WindowAgg);
     }
-    let has_sort = cop.sort.as_ref().is_some_and(|sort| !sort.key_li.is_empty()) || root.local_sort;
+    let has_sort = cop
+      .sort
+      .as_ref()
+      .is_some_and(|sort| !sort.key_li.is_empty())
+      || root.local_sort;
     if has_sort {
       local_li.push(LocalExec::Sort);
     }
@@ -730,20 +739,20 @@ mod proj_inline;
 mod safety;
 mod topn;
 
-pub use agg::{analyze_aggregate, expr_eq};
 pub(crate) use agg::{
   GroupReduce, analyze_aggregate_inner, group_key_blacklist, partial_agg_streamed,
   reduce_group_keys, single_distinct_count_expr,
 };
-pub use proj_inline::{InlinedExpr, ResolvedAggExpr, resolve_agg_operand};
+pub use agg::{analyze_aggregate, expr_eq};
 pub(crate) use corr::{corr_agg_pushdown, scalar_agg_target};
 pub use exists::{
   ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg,
   binary_ne_minmax_safe,
 };
 pub(crate) use guard::*;
-pub use helper::{conjunct_li, supports_probe_runtime_filter};
 pub(crate) use helper::*;
+pub use helper::{conjunct_li, supports_probe_runtime_filter};
+pub use proj_inline::{InlinedExpr, ResolvedAggExpr, resolve_agg_operand};
 pub(crate) use state::{
   CopTask, LimitSpec, PendingAgg, PendingProject, PendingSort, PendingWindow, RootTask, ScanPick,
   Task,

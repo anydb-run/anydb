@@ -1,7 +1,10 @@
+#![recursion_limit = "256"]
 //! r18p2: bounded lock-resolution probes under statement deadlines, active-lock
 //! bypass on `PessimisticLock`, and monotonic `for_update_ts` on `Conflict`.
 
-use hio::{Either, IoResult, JoinHandle, Runtime, chan::oneshot, select, tcp::listen, try_spawn_local};
+use hio::{
+  Either, IoResult, JoinHandle, Runtime, chan::oneshot, select, tcp::listen, try_spawn_local,
+};
 #[path = "support/batch_h2.rs"]
 pub mod batch_h2;
 pub mod support;
@@ -15,7 +18,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{AdaptiveWindow, KeyspaceId, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind, WindowCfg};
+use anydb_base::{
+  AdaptiveWindow, KeyspaceId, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind, WindowCfg,
+};
 use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -37,7 +42,10 @@ fn pessimistic_cfg() -> TxnCfg {
   }
 }
 use anydb_kv_proto::{
-  kvrpcpb::{Action, CheckTxnStatusResponse, KeyError, LockInfo, Op, PessimisticLockResponse, ResolveLockResponse},
+  kvrpcpb::{
+    Action, CheckTxnStatusResponse, KeyError, LockInfo, Op, PessimisticLockResponse,
+    ResolveLockResponse,
+  },
   metapb::{Peer, Region, RegionEpoch, Store, StoreState},
   pdpb::{
     BatchScanRegionsRequest, BatchScanRegionsResponse, GetRegionRequest, GetRegionResponse,
@@ -47,7 +55,10 @@ use anydb_kv_proto::{
 };
 use batch_h2::{ok_batch_resp, spawn_batch_store};
 use prost::Message;
-use support::{H2Server, bootstrap_channel, ok_header, send_unary};
+use support::{
+  H2Server, bootstrap_channel, decode_query_region, ok_header, query_region_resp, send_query_reply,
+  send_unary,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -275,7 +286,8 @@ fn txn_lock_conflict_keeps_for_update_ts_monotonic() -> TestResult {
       .pessimistic_result_li
       .borrow_mut()
       .push_back(Err(KvError::Conflict));
-    let mut txn = TiKvTxn::begin(backend.clone(), pessimistic_cfg(), TimeoutBudget::empty()).await?;
+    let mut txn =
+      TiKvTxn::begin(backend.clone(), pessimistic_cfg(), TimeoutBudget::empty()).await?;
     txn.put(b"hot", b"1")?;
     txn.lock(&[b"hot".to_vec()], false).await?;
     assert_eq!(txn.state().for_update_ts(), 200);
@@ -346,22 +358,27 @@ async fn spawn_route_pd(store_addr: String, region: PdRegion) -> Result<RoutePd,
     let (rx, tx) = stream.into_split();
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
+    let mut query_head: Option<u32> = None;
     loop {
       let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
         Either::Left(Ok(pair)) => pair,
         Either::Left(Err(_)) | Either::Right(_) => break,
       };
       let header = Some(ok_header());
-      if BatchScanRegionsRequest::decode(raw.as_slice())
-        .is_ok_and(|scan| !scan.range_li.is_empty())
+
+      if let Some(qreq) = decode_query_region(raw.as_slice()) {
+        let resp = query_region_resp(&qreq, vec![region.clone()]);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+        continue;
+      }
+      if BatchScanRegionsRequest::decode(raw.as_slice()).is_ok_and(|scan| !scan.range_li.is_empty())
       {
         let resp = BatchScanRegionsResponse {
           header,
           region_li: vec![region.clone()],
         };
         send_unary(&mut srv, id, &resp).await?;
-      } else if GetRegionRequest::decode(raw.as_slice())
-        .is_ok_and(|req| !req.region_key.is_empty())
+      } else if GetRegionRequest::decode(raw.as_slice()).is_ok_and(|req| !req.region_key.is_empty())
       {
         let resp = GetRegionResponse {
           header,
@@ -443,7 +460,9 @@ fn pessimistic_lock_skips_check_txn_status_for_active_lock_and_resolves_expired(
                 };
               }
               BatchResp {
-                cmd: Some(batch_resp::Cmd::PessimisticLock(PessimisticLockResponse::default())),
+                cmd: Some(batch_resp::Cmd::PessimisticLock(
+                  PessimisticLockResponse::default(),
+                )),
               }
             }
             Some(batch_req::Cmd::CheckTxnStatus(_)) => {
@@ -488,8 +507,10 @@ fn pessimistic_lock_skips_check_txn_status_for_active_lock_and_resolves_expired(
     // 2. Expired lock (`ttl == 0`) still enters lock resolution and succeeds.
     return_ttl.set(0);
     let mut expired_txn = TiKvTxn::begin_at(
-      pd.transport
-        .client_for(KeyspaceCodec::new(KeyspaceId::new(43).expect("valid keyspace id"), "ks_r18p2")),
+      pd.transport.client_for(KeyspaceCodec::new(
+        KeyspaceId::new(43).expect("valid keyspace id"),
+        "ks_r18p2",
+      )),
       pessimistic_cfg(),
       TimeoutBudget::empty(),
       111 << TSO_LOGICAL_BIT,

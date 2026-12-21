@@ -9,7 +9,7 @@ use std::{
 
 use anydb_base::TimeoutKind;
 use anydb_grpc::{GrpcChannel, GrpcError, GrpcReceiver, GrpcSender};
-use anydb_kv_proto::{path, pdpb};
+use anydb_kv_proto::{path, pdpb, tsopb};
 use hio::{
   Either, select,
   sync::{Notify, mpsc},
@@ -53,6 +53,12 @@ struct TsoCall {
 pub(super) struct TsoPipe {
   queue: RefCell<VecDeque<TsoCall>>,
   cfg: Cell<TsoCfg>,
+  /// Whether the TSO stream speaks `tsopb.TSO` instead of `pdpb.PD`.
+  api_mode: Cell<bool>,
+  /// Keyspace served by the independent TSO microservice.
+  keyspace_id: Cell<Option<u32>>,
+  /// Keyspace group resolved through `FindGroupByKeyspaceID`.
+  keyspace_group_id: Cell<u32>,
   /// Bumped whenever the leader is refreshed; an older stream must be dropped.
   epoch: Cell<u64>,
   /// Number of leader refreshes currently in progress.
@@ -66,6 +72,9 @@ impl TsoPipe {
     Rc::new(Self {
       queue: RefCell::new(VecDeque::new()),
       cfg: Cell::new(cfg),
+      api_mode: Cell::new(false),
+      keyspace_id: Cell::new(None),
+      keyspace_group_id: Cell::new(0),
       epoch: Cell::new(0),
       refresh_cnt: Cell::new(0),
       notify: Notify::new(),
@@ -82,6 +91,13 @@ impl TsoPipe {
   #[inline]
   pub(super) fn set_cfg(&self, cfg: TsoCfg) {
     self.cfg.set(cfg);
+  }
+
+  /// Switches the stream between monolithic PD and independent TSO mode.
+  pub(super) fn set_api_mode(&self, api_mode: bool, keyspace_id: Option<u32>, group_id: u32) {
+    self.api_mode.set(api_mode);
+    self.keyspace_id.set(keyspace_id);
+    self.keyspace_group_id.set(group_id);
   }
 
   /// Enqueues one TSO batch and wakes the resident driver.
@@ -154,6 +170,53 @@ pub(super) trait TsoHost: Sized + 'static {
   fn tso_follow_leader(&self) -> impl Future<Output = KvResult<()>>;
 }
 
+/// Decoded response of either TSO wire service.
+enum TsoReply {
+  /// Monolithic `pdpb.PD/Tso` response.
+  Pd(pdpb::TsoResponse),
+  /// Independent `tsopb.TSO/Tso` response.
+  Api(tsopb::TsoResponse),
+}
+
+/// Normalizes one TSO response into header, count and timestamp.
+struct TsoAnswer {
+  header_ok: KvResult<()>,
+  count: u32,
+  timestamp: Option<pdpb::Timestamp>,
+}
+
+impl TsoReply {
+  /// Applies the shared response validation and extracts wire fields.
+  fn into_answer(self) -> TsoAnswer {
+    match self {
+      Self::Pd(resp) => TsoAnswer {
+        header_ok: check_header(resp.header.as_ref()),
+        count: resp.count,
+        timestamp: resp.timestamp,
+      },
+      Self::Api(resp) => TsoAnswer {
+        header_ok: check_tso_header(resp.header.as_ref()),
+        count: resp.count,
+        timestamp: resp.timestamp,
+      },
+    }
+  }
+}
+
+/// Rejects a `tsopb.TSO` response carrying a non-Ok status.
+fn check_tso_header(header: Option<&tsopb::ResponseHeader>) -> KvResult<()> {
+  let Some(error) = header.and_then(|header| header.error.as_ref()) else {
+    return Ok(());
+  };
+  if error.r#type == tsopb::ErrorType::Ok as i32 {
+    return Ok(());
+  }
+  Err(KvError::PdError {
+    error_type: error.r#type,
+    message: error.message.clone().into_boxed_str(),
+  })
+}
+
 /// Drives the persistent stream until the client owning `weak` is dropped.
 pub(super) async fn drive<H: TsoHost>(weak: Weak<H>, pipe: Rc<TsoPipe>) {
   let mut stream: Option<TsoStream> = None;
@@ -217,7 +280,12 @@ pub(super) async fn drive<H: TsoHost>(weak: Weak<H>, pipe: Rc<TsoPipe>) {
         fail_inflight(&mut inflight, &error);
         return;
       };
-      match host.tso_channel().bidi_stream(path::pd::TSO, &[]) {
+      let stream_path = if pipe.api_mode.get() {
+        path::tso::TSO
+      } else {
+        path::pd::TSO
+      };
+      match host.tso_channel().bidi_stream(stream_path, &[]) {
         Ok((sender, receiver)) => {
           stream = Some(TsoStream {
             sender,
@@ -253,17 +321,32 @@ pub(super) async fn drive<H: TsoHost>(weak: Weak<H>, pipe: Rc<TsoPipe>) {
       None
     };
     if let Some(call) = next_call {
-      let req = pdpb::TsoRequest {
-        header: Some(call.header.clone()),
-        count: call.count,
-        dc_location: String::new(),
-      };
       let sent = {
         let Some(active) = stream.as_mut() else {
           prepend_call(&pipe, call);
           continue;
         };
-        timeout_at(call.deadline_ns, active.sender.send_msg(&req)).await
+        if pipe.api_mode.get() {
+          let req = tsopb::TsoRequest {
+            header: Some(tsopb::RequestHeader {
+              cluster_id: call.header.cluster_id,
+              sender_id: 0,
+              keyspace_id: pipe.keyspace_id.get(),
+              keyspace_group_id: pipe.keyspace_group_id.get(),
+              callee_id: String::new(),
+            }),
+            count: call.count,
+            dc_location: String::new(),
+          };
+          timeout_at(call.deadline_ns, active.sender.send_msg(&req)).await
+        } else {
+          let req = pdpb::TsoRequest {
+            header: Some(call.header.clone()),
+            count: call.count,
+            dc_location: String::new(),
+          };
+          timeout_at(call.deadline_ns, active.sender.send_msg(&req)).await
+        }
       };
       match sent {
         Ok(Ok(())) => {
@@ -312,13 +395,32 @@ pub(super) async fn drive<H: TsoHost>(weak: Weak<H>, pipe: Rc<TsoPipe>) {
       let Some(active) = stream.as_mut() else {
         continue;
       };
-      let wait = select(
-        pipe.notify.notified(),
-        active.receiver.recv_msg::<pdpb::TsoResponse>(),
-      );
-      match wait_deadline {
-        Some(deadline) => timeout_at(deadline, wait).await.ok(),
-        None => Some(wait.await),
+      if pipe.api_mode.get() {
+        let wait = select(
+          pipe.notify.notified(),
+          active.receiver.recv_msg::<tsopb::TsoResponse>(),
+        );
+        let raw = match wait_deadline {
+          Some(deadline) => timeout_at(deadline, wait).await.ok(),
+          None => Some(wait.await),
+        };
+        raw.map(|outcome| match outcome {
+          Either::Left(()) => Either::Left(()),
+          Either::Right(result) => Either::Right(result.map(TsoReply::Api)),
+        })
+      } else {
+        let wait = select(
+          pipe.notify.notified(),
+          active.receiver.recv_msg::<pdpb::TsoResponse>(),
+        );
+        let raw = match wait_deadline {
+          Some(deadline) => timeout_at(deadline, wait).await.ok(),
+          None => Some(wait.await),
+        };
+        raw.map(|outcome| match outcome {
+          Either::Left(()) => Either::Left(()),
+          Either::Right(result) => Either::Right(result.map(TsoReply::Pd)),
+        })
       }
     };
     let Some(Either::Right(result)) = outcome else {
@@ -334,7 +436,7 @@ async fn handle_response<H: TsoHost>(
   pipe: &Rc<TsoPipe>,
   stream: &mut Option<TsoStream>,
   inflight: &mut VecDeque<TsoCall>,
-  result: Result<pdpb::TsoResponse, GrpcError>,
+  result: Result<TsoReply, GrpcError>,
 ) {
   let Some(sent) = inflight.pop_front() else {
     // A response without a pending request breaks the ordered stream.
@@ -351,7 +453,8 @@ async fn handle_response<H: TsoHost>(
       return;
     }
   };
-  if let Err(error) = check_header(response.header.as_ref()) {
+  let answer = response.into_answer();
+  if let Err(error) = answer.header_ok {
     *stream = None;
     if is_leader_error(&error) && !sent.retried {
       let retry_li = collect_retry(Some(sent), inflight, &error);
@@ -363,7 +466,7 @@ async fn handle_response<H: TsoHost>(
     }
     return;
   }
-  if response.count != sent.count {
+  if answer.count != sent.count {
     let error = KvError::RegionError("pd tso returned a short batch");
     *stream = None;
     fail_call(sent, &error);
@@ -371,7 +474,7 @@ async fn handle_response<H: TsoHost>(
     prepend_queue(pipe, retry_li);
     return;
   }
-  let Some(timestamp) = response.timestamp.as_ref() else {
+  let Some(timestamp) = answer.timestamp.as_ref() else {
     let error = KvError::RegionError("pd tso response missing timestamp");
     *stream = None;
     fail_call(sent, &error);

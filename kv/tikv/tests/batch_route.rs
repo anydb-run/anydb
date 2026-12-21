@@ -9,12 +9,10 @@ use anydb_grpc::{GrpcChannel, H2Cfg};
 use anydb_kv::{
   KeyspaceCodec, KvError, LocalRegionCache, PdClient, RetryCfg, TiKvClient, TiKvTransport, TxnCfg,
 };
-use anydb_kv_proto::pdpb::{
-  BatchScanRegionsRequest, GetStoreRequest, GetStoreResponse, ResponseHeader,
-};
+use anydb_kv_proto::pdpb::{GetStoreRequest, GetStoreResponse, QueryRegionRequest, ResponseHeader};
 use hio::{Either, IoError, Runtime, chan::oneshot, select, tcp::listen};
 use prost::Message;
-use support::{H2Server, bootstrap_channel, encode, region, scan_resp, send_unary};
+use support::{H2Server, bootstrap_channel, encode, query_region_resp, region, send_unary};
 
 #[test]
 fn cold_point_batch_with_eviction_and_missing_coverage() -> support::TestResult {
@@ -27,90 +25,89 @@ fn cold_point_batch_with_eviction_and_missing_coverage() -> support::TestResult 
     let a = encode(&codec.pack_key(b"a\xff"));
     let b = encode(&codec.pack_key(b"b"));
     let c = encode(&codec.pack_key(b"c"));
+    let key_a = encode(&codec.pack_key(b"a"));
     let server = hio::try_spawn_local(async move {
       let (stream, _) = listener.accept().await?;
       let (rx, tx) = stream.into_split();
       let mut srv = H2Server::new(rx, tx);
       srv.handshake().await?;
-      let (id, raw) = srv.next_grpc_msg().await?;
-      let req = BatchScanRegionsRequest::decode(raw.as_slice()).expect("PD request");
-      assert!(req.contain_all_key_range && req.need_bucket);
-      assert_eq!(req.range_li.len(), 3);
-      for (range, expected) in req.range_li.iter().zip([&a, &b, &c]) {
-        assert_eq!(&range.start_key, expected);
-        assert_eq!(range.end_key.strip_suffix(&[0]), Some(expected.as_slice()));
-      }
       let first = region(1, Vec::new(), b.clone(), 1);
-      send_unary(
-        &mut srv,
-        id,
-        &scan_resp(vec![
-          first.clone(),
-          region(2, b, c.clone(), 2),
-          region(3, c, Vec::new(), 3),
-        ]),
-      )
-      .await?;
-      let (id, raw) = srv.next_grpc_msg().await?;
-      let req = BatchScanRegionsRequest::decode(raw.as_slice()).expect("second request");
-      assert_eq!(req.range_li.len(), 2, "the last region is still hot");
-      send_unary(&mut srv, id, &scan_resp(vec![first.clone()])).await?;
-      for _ in 0..2 {
-        let (id, raw) = srv.next_grpc_msg().await?;
-        let req = BatchScanRegionsRequest::decode(raw.as_slice()).expect("uncovered retry");
-        assert_eq!(req.range_li.len(), 1, "only uncovered key b is retried");
-        send_unary(&mut srv, id, &scan_resp(vec![first.clone()])).await?;
-      }
-      let (id, raw) = srv.next_grpc_msg().await?;
-      let req = BatchScanRegionsRequest::decode(raw.as_slice()).expect("wide request");
-      assert_eq!(req.range_li.len(), 64);
-      send_unary(
-        &mut srv,
-        id,
-        &scan_resp(vec![region(4, Vec::new(), Vec::new(), 1)]),
-      )
-      .await?;
-      let (id, _) = srv.next_grpc_msg().await?;
-      send_unary(
-        &mut srv,
-        id,
-        &scan_resp(vec![
-          region(5, Vec::new(), a.clone(), 1),
-          region(6, a, Vec::new(), 2),
-        ]),
-      )
-      .await?;
-      let leaderless = region(7, Vec::new(), Vec::new(), 0);
-      let mut leaderless_cnt = 0_u32;
+      let second = region(2, b.clone(), c.clone(), 2);
+      let third = region(3, c.clone(), Vec::new(), 3);
+      let mut query_head: Option<u32> = None;
+      let mut b_retry = 0_u32;
+      let mut wide_served = false;
+      let mut single_served = false;
       loop {
         let (id, raw) = match select(srv.next_grpc_msg(), &mut stopped).await {
           Either::Left(Ok(pair)) => pair,
           Either::Left(Err(_)) | Either::Right(_) => break,
         };
-        if let Ok(scan) = BatchScanRegionsRequest::decode(raw.as_slice())
-          && !scan.range_li.is_empty()
+        if let Ok(req) = QueryRegionRequest::decode(raw.as_slice())
+          && (!req.key_li.is_empty() || !req.prev_key_li.is_empty() || !req.id_li.is_empty())
         {
-          send_unary(&mut srv, id, &scan_resp(vec![leaderless.clone()])).await?;
-          leaderless_cnt = leaderless_cnt.saturating_add(1);
-          if leaderless_cnt >= 3 {
-            let _ = stopped.await;
-            break;
+          if query_head != Some(id) {
+            srv.send_head(id, false).await?;
+            query_head = Some(id);
           }
-        } else {
-          let _ = GetStoreRequest::decode(raw.as_slice());
-          send_unary(
-            &mut srv,
-            id,
-            &GetStoreResponse {
-              header: Some(ResponseHeader {
-                cluster_id: 9,
-                error: None,
-              }),
-              store: None,
-            },
-          )
-          .await?;
+          if !wide_served && req.key_li.len() == 64 {
+            wide_served = true;
+            let resp = query_region_resp(&req, vec![region(4, Vec::new(), Vec::new(), 1)]);
+            srv.send_msg(id, &resp).await?;
+            continue;
+          }
+          if !single_served
+            && req.key_li.len() == 1
+            && req.key_li.first().is_some_and(|key| key == &key_a)
+          {
+            single_served = true;
+            let resp = query_region_resp(
+              &req,
+              vec![
+                region(5, Vec::new(), a.clone(), 1),
+                region(6, a.clone(), Vec::new(), 2),
+              ],
+            );
+            srv.send_msg(id, &resp).await?;
+            continue;
+          }
+          if req.key_li.len() == 3 && req.key_li == vec![a.clone(), b.clone(), c.clone()] {
+            assert!(req.need_bucket);
+            let resp = query_region_resp(&req, vec![first.clone(), second.clone(), third.clone()]);
+            srv.send_msg(id, &resp).await?;
+            continue;
+          }
+          if single_served && req.key_li.len() == 2 {
+            let resp = query_region_resp(&req, vec![region(7, Vec::new(), Vec::new(), 0)]);
+            srv.send_msg(id, &resp).await?;
+            continue;
+          }
+          if single_served && req.key_li.len() == 1 {
+            let resp = query_region_resp(&req, vec![region(6, a.clone(), Vec::new(), 2)]);
+            srv.send_msg(id, &resp).await?;
+            continue;
+          }
+          if b_retry == 0 && !req.key_li.is_empty() {
+            assert_eq!(req.key_li.len(), 2, "only the cold keys are queried");
+          }
+          b_retry = b_retry.saturating_add(1);
+          let resp = query_region_resp(&req, vec![first.clone()]);
+          srv.send_msg(id, &resp).await?;
+          continue;
         }
+        let _ = GetStoreRequest::decode(raw.as_slice());
+        send_unary(
+          &mut srv,
+          id,
+          &GetStoreResponse {
+            header: Some(ResponseHeader {
+              cluster_id: 9,
+              error: None,
+            }),
+            store: None,
+          },
+        )
+        .await?;
       }
       Ok::<(), IoError>(())
     })

@@ -28,7 +28,7 @@ mod types;
 
 use std::{collections::VecDeque, future::poll_fn, mem::size_of, task::Poll};
 
-use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso, cpu};
+use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_kv::{
   CdcClient, CdcEvent, CdcOp, CdcSource, GcPd, GrpcCdcSource, KeyspaceCodec, KvError, KvIdentity,
@@ -363,7 +363,9 @@ impl<S: CdcSource> CdcPipeline<S> {
     // before their versioned sub-rows, so no slice can expose a sub-row before
     // its container metadata arrives. Events above the minimum client
     // watermark stay in `event_heap` until every range has resolved past them.
-    cpu::checkpoint()?;
+    if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
+      return Err(Error::Aborted);
+    }
     let incoming_bytes = event_li
       .iter()
       .map(|event| payload_bytes(&event.key, event.value.len(), event.old_value.as_deref()))
@@ -378,7 +380,9 @@ impl<S: CdcSource> CdcPipeline<S> {
         .cmp(&(right.commit_ts, right.start_ts))
         .then_with(|| left.key.cmp(&right.key))
     });
-    cpu::checkpoint()?;
+    if self.abort.is_aborted() || external.is_some_and(AbortToken::is_aborted) {
+      return Err(Error::Aborted);
+    }
     for event in event_li {
       self.buffered_bytes = self.buffered_bytes.saturating_add(payload_bytes(
         &event.key,

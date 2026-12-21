@@ -1,4 +1,4 @@
-//! Sidecar delta accounting over boundary keys and `0xff`-prefixed keys.
+//! Sidecar scalar delta accounting over boundary keys and `0xff`-prefixed keys.
 
 use std::error;
 
@@ -42,17 +42,13 @@ fn sidecar_tracks_boundary_and_prefixed_keys_independently() -> TestResult {
     txn.track_sidecar_prefix(&prefix);
     txn.put(&boundary, b"ab")?;
     txn.put(&next_after_boundary, b"cde")?;
+    txn.record_sidecar_object(&boundary, None, Some(b"ab"));
+    txn.record_sidecar_object(&next_after_boundary, None, Some(b"cde"));
     let outcome = txn.commit().await?;
 
-    let mut net = 0_i128;
-    for obj in &outcome.usage.object_li {
-      assert_eq!(obj.after.and_then(|h| h.owner), None);
-      net += i128::from(obj.after.map_or(0, |h| h.byte));
-      net -= i128::from(obj.before.map_or(0, |h| h.byte));
-    }
-    let expected = i128::from(sidecar_object_byte(&boundary, b"ab"))
-      + i128::from(sidecar_object_byte(&next_after_boundary, b"cde"));
-    assert_eq!(net, expected);
+    let expected = i64::try_from(sidecar_object_byte(&boundary, b"ab"))?
+      + i64::try_from(sidecar_object_byte(&next_after_boundary, b"cde"))?;
+    assert_eq!(outcome.usage.storage_byte_delta, expected);
     Ok(())
   }))
 }
@@ -65,29 +61,26 @@ fn all_ff_prefix_sidecar_delta_closes_to_zero_on_delete() -> TestResult {
     let first_key = vec![0xff, 0x00, 0x01];
     let last_key = vec![0xff, 0xff, 0x02];
 
-    let mut net = 0_i128;
     let mut put_txn = begin(&cluster, 66).await?;
     put_txn.track_sidecar_prefix(&prefix);
     put_txn.put(&first_key, b"first")?;
     put_txn.put(&last_key, b"last-value")?;
-    for obj in &put_txn.commit().await?.usage.object_li {
-      net += i128::from(obj.after.map_or(0, |h| h.byte));
-      net -= i128::from(obj.before.map_or(0, |h| h.byte));
-    }
+    put_txn.record_sidecar_object(&first_key, None, Some(b"first"));
+    put_txn.record_sidecar_object(&last_key, None, Some(b"last-value"));
+    let mut net = put_txn.commit().await?.usage.storage_byte_delta;
     assert_eq!(
       net,
-      i128::from(sidecar_object_byte(&first_key, b"first"))
-        + i128::from(sidecar_object_byte(&last_key, b"last-value"))
+      i64::try_from(sidecar_object_byte(&first_key, b"first"))?
+        + i64::try_from(sidecar_object_byte(&last_key, b"last-value"))?
     );
 
     let mut del_txn = begin(&cluster, 67).await?;
     del_txn.track_sidecar_prefix(&prefix);
     del_txn.delete(&first_key)?;
     del_txn.delete(&last_key)?;
-    for obj in &del_txn.commit().await?.usage.object_li {
-      net += i128::from(obj.after.map_or(0, |h| h.byte));
-      net -= i128::from(obj.before.map_or(0, |h| h.byte));
-    }
+    del_txn.record_sidecar_object(&first_key, Some(b"first"), None);
+    del_txn.record_sidecar_object(&last_key, Some(b"last-value"), None);
+    net += del_txn.commit().await?.usage.storage_byte_delta;
     assert_eq!(net, 0);
     Ok(())
   }))

@@ -2,7 +2,13 @@
 
 use anydb_kv::RetryCfg;
 use anydb_net::TlsMode;
-use anydb_runtime::{AnyDbConfig, TlsPolicy, TrafficClass};
+use anydb_runtime::{
+  AnyDbConfig, TlsPolicy, TrafficClass,
+  config::{
+    DEFAULT_RESOURCE_GROUP_INTERNAL_BG, DEFAULT_RESOURCE_GROUP_OLAP_BATCH,
+    DEFAULT_RESOURCE_GROUP_OLTP_HIGH, DEFAULT_RESOURCE_GROUP_THROTTLED,
+  },
+};
 
 #[test]
 fn validated_config_proves_its_invariants_and_derives_tls_policy() {
@@ -106,6 +112,35 @@ fn validated_resource_group_policy_maps_traffic_classes() {
   assert_eq!(policy.internal(), "int_group");
   assert_eq!(policy.group(TrafficClass::External), "ext_group");
   assert_eq!(policy.group(TrafficClass::Internal), "int_group");
+  assert_eq!(policy.oltp_high(), DEFAULT_RESOURCE_GROUP_OLTP_HIGH);
+  assert_eq!(policy.oltp_std(), "ext_group");
+  assert_eq!(policy.olap_batch(), DEFAULT_RESOURCE_GROUP_OLAP_BATCH);
+  assert_eq!(policy.throttled(), DEFAULT_RESOURCE_GROUP_THROTTLED);
+  assert_eq!(policy.internal_meta(), "int_group");
+  assert_eq!(policy.internal_bg(), DEFAULT_RESOURCE_GROUP_INTERNAL_BG);
+  assert_eq!(
+    policy.group(TrafficClass::OltpHigh),
+    DEFAULT_RESOURCE_GROUP_OLTP_HIGH
+  );
+  assert_eq!(
+    policy.group(TrafficClass::OlapBatch),
+    DEFAULT_RESOURCE_GROUP_OLAP_BATCH
+  );
+  assert_eq!(
+    policy.group(TrafficClass::InternalBg),
+    DEFAULT_RESOURCE_GROUP_INTERNAL_BG
+  );
   assert_eq!(cfg.as_inner().resource_group_external, "ext_group");
   assert_eq!(cfg.as_inner().resource_group_internal, "int_group");
+}
+
+#[test]
+fn layered_resource_groups_must_be_distinct() {
+  let err = AnyDbConfig {
+    resource_group_olap_batch: "anydb_external".into(),
+    ..AnyDbConfig::default()
+  }
+  .validate()
+  .expect_err("duplicate layered group must be rejected");
+  assert!(err.to_string().contains("resource_group_olap_batch"));
 }

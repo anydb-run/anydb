@@ -82,11 +82,17 @@ impl RequiredProp {
         *s = s.wrapping_mul(FNV_PRIME);
       }
     };
-    feed(&mut state, &(self.ordered_col_li.len() as u64).to_le_bytes());
+    feed(
+      &mut state,
+      &(self.ordered_col_li.len() as u64).to_le_bytes(),
+    );
     for col in &self.ordered_col_li {
       feed(&mut state, &col.get().to_le_bytes());
     }
-    feed(&mut state, &[u8::from(self.desc), u8::from(self.prefer_cop)]);
+    feed(
+      &mut state,
+      &[u8::from(self.desc), u8::from(self.prefer_cop)],
+    );
     match self.limit {
       Some(lim) => {
         feed(&mut state, &[1]);
@@ -339,12 +345,17 @@ fn compute_best_task<C: TableMetaLookup>(
         TaskKind::Sort,
         prop_hash,
         sort_rows,
-        (unsorted.cpu_cost + sort_cpu, unsorted.io_cost + sort_io, unsorted.net_cost),
+        (
+          unsorted.cpu_cost + sort_cpu,
+          unsorted.io_cost + sort_io,
+          unsorted.net_cost,
+        ),
         true,
       )
     }
     PlanNode::Limit { input, limit, .. } => {
-      let lim_val = limit.and_then(|expr| super::selectivity::const_f64(ctx.plan, expr))
+      let lim_val = limit
+        .and_then(|expr| super::selectivity::const_f64(ctx.plan, expr))
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| v.floor() as u64);
       let child_prop = RequiredProp {
@@ -438,7 +449,8 @@ fn choose_scan_task<C: TableMetaLookup>(
     let merge_rows = merge.estimated_row_cnt.max(1.0);
     let merge_io = (merge_rows * row_width / PAGE_BYTES).max(1.0) * SEQ_PAGE_COST;
     let merge_cpu = merge_rows * CPU_ROW_COST;
-    let merge_net = (merge.branch_li.len() as f64 + (merge_rows / LOOKUP_BATCH_SIZE).ceil().max(1.0))
+    let merge_net = (merge.branch_li.len() as f64
+      + (merge_rows / LOOKUP_BATCH_SIZE).ceil().max(1.0))
       * RPC_ROUND_TRIP_COST
       + merge_rows * row_width * NET_BYTE_COST;
     let merge_total = merge.estimated_cost.max(merge_io + merge_cpu + merge_net);
@@ -506,7 +518,14 @@ fn choose_scan_task<C: TableMetaLookup>(
         AccessPath::IndexMerge => TaskKind::IndexMerge,
         AccessPath::TableScan => TaskKind::TableScan,
       };
-      best = BestTask::leaf(id, kind, prop_hash, acc_cost.row_cnt, (acc_cost.cpu_cost + sort_penalty, io, net), ordered);
+      best = BestTask::leaf(
+        id,
+        kind,
+        prop_hash,
+        acc_cost.row_cnt,
+        (acc_cost.cpu_cost + sort_penalty, io, net),
+        ordered,
+      );
       best.total_cost = total;
       best.access_index_id = Some(choice.index.index_id);
     }
@@ -535,7 +554,10 @@ fn choose_index_scan_task<C: TableMetaLookup>(
     estimate_pred_selectivity(ctx.plan, pred, &src_li, ctx.stats)
   });
   let row_cnt = (table_rows * sel).max(1.0);
-  let row_width = estimate_scan_width(&src_li, ctx.catalog.and_then(|c| c.table_meta(req.table_id)));
+  let row_width = estimate_scan_width(
+    &src_li,
+    ctx.catalog.and_then(|c| c.table_meta(req.table_id)),
+  );
   let entry_bytes = 16.0_f64;
   let io = (row_cnt * entry_bytes / PAGE_BYTES).max(1.0) * SEQ_PAGE_COST
     + if req.index_only {
@@ -552,7 +574,11 @@ fn choose_index_scan_task<C: TableMetaLookup>(
   };
   let mut task = BestTask::leaf(
     req.id,
-    if req.index_only { TaskKind::IndexOnly } else { TaskKind::IndexLookUp },
+    if req.index_only {
+      TaskKind::IndexOnly
+    } else {
+      TaskKind::IndexLookUp
+    },
     req.prop_hash,
     row_cnt,
     (cpu, io, net),
@@ -650,19 +676,30 @@ fn choose_join_task_inner<C: TableMetaLookup>(
     && has_native_order_for_col(ctx.catalog, lt, lc)
     && has_native_order_for_col(ctx.catalog, rt, rc)
   {
-    let l_prop = RequiredProp { ordered_col_li: vec![lc], ..RequiredProp::any() };
-    let r_prop = RequiredProp { ordered_col_li: vec![rc], ..RequiredProp::any() };
+    let l_prop = RequiredProp {
+      ordered_col_li: vec![lc],
+      ..RequiredProp::any()
+    };
+    let r_prop = RequiredProp {
+      ordered_col_li: vec![rc],
+      ..RequiredProp::any()
+    };
     let lo = solve_task(ctx, req.left, &l_prop, memo);
     let ro = solve_task(ctx, req.right, &r_prop, memo);
     let mj_cpu = (probe_rows + out_rows) * CPU_ROW_COST;
-    let mj_total = lo.cpu_cost + ro.cpu_cost + mj_cpu + lo.io_cost + ro.io_cost + lo.net_cost + ro.net_cost;
+    let mj_total =
+      lo.cpu_cost + ro.cpu_cost + mj_cpu + lo.io_cost + ro.io_cost + lo.net_cost + ro.net_cost;
     if lo.ordered && ro.ordered && mj_total < best.total_cost {
       best = BestTask::leaf(
         req.id,
         TaskKind::MergeJoin,
         req.prop_hash,
         out_rows,
-        (lo.cpu_cost + ro.cpu_cost + mj_cpu, lo.io_cost + ro.io_cost, lo.net_cost + ro.net_cost),
+        (
+          lo.cpu_cost + ro.cpu_cost + mj_cpu,
+          lo.io_cost + ro.io_cost,
+          lo.net_cost + ro.net_cost,
+        ),
         true,
       );
     }
@@ -685,7 +722,11 @@ fn choose_join_task_inner<C: TableMetaLookup>(
         TaskKind::IndexJoin,
         req.prop_hash,
         out_rows,
-        (left_task.cpu_cost + idx_cpu, left_task.io_cost + idx_io, left_task.net_cost + idx_net),
+        (
+          left_task.cpu_cost + idx_cpu,
+          left_task.io_cost + idx_io,
+          left_task.net_cost + idx_net,
+        ),
         left_task.ordered && prop.ordered_col_li.is_empty(),
       );
     }
@@ -704,10 +745,17 @@ fn extract_equi_join_key_cols(
 ) -> Option<EquiKeyPair> {
   let lw = left_src_li.len();
   for conj in conjunct_li(plan, on) {
-    let Some(ExprNode::Binary { op: BinaryOp::Eq, left, right }) = plan.expr.node(conj) else {
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    }) = plan.expr.node(conj)
+    else {
       continue;
     };
-    let (Some((ls, _)), Some((rs, _))) = (unwrap_col_slot(plan, *left), unwrap_col_slot(plan, *right)) else {
+    let (Some((ls, _)), Some((rs, _))) =
+      (unwrap_col_slot(plan, *left), unwrap_col_slot(plan, *right))
+    else {
       continue;
     };
     if ls < lw && rs >= lw {
@@ -720,12 +768,19 @@ fn extract_equi_join_key_cols(
   None
 }
 
-fn has_native_order_for_col<C: TableMetaLookup>(catalog: Option<&C>, tid: TableId, cid: ColId) -> bool {
+fn has_native_order_for_col<C: TableMetaLookup>(
+  catalog: Option<&C>,
+  tid: TableId,
+  cid: ColId,
+) -> bool {
   let Some(meta) = catalog.and_then(|c| c.table_meta(tid)) else {
     return false;
   };
   primary_key_col_li(meta).is_some_and(|pk| pk.first() == Some(&cid))
-    || meta.index_li.iter().any(|idx| idx.is_btree() && idx.key_col_li.first() == Some(&cid))
+    || meta
+      .index_li
+      .iter()
+      .any(|idx| idx.is_btree() && idx.key_col_li.first() == Some(&cid))
 }
 
 fn single_scan_table_meta<'a, C: TableMetaLookup>(

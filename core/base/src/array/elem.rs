@@ -611,14 +611,12 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       let rv = from_utf8(r).ok().and_then(|s| s.parse::<SqlDecimal>().ok());
       lv.cmp(&rv)
     }
-    SqlType::TimeTz => {
-      match (decode_time_tz(l), decode_time_tz(r)) {
-        (Some((l_micro, l_off)), Some((r_micro, r_off))) => {
-          timetz_cmp(l_micro, l_off, r_micro, r_off)
-        }
-        _ => l.cmp(r),
+    SqlType::TimeTz => match (decode_time_tz(l), decode_time_tz(r)) {
+      (Some((l_micro, l_off)), Some((r_micro, r_off))) => {
+        timetz_cmp(l_micro, l_off, r_micro, r_off)
       }
-    }
+      _ => l.cmp(r),
+    },
     SqlType::Interval => interval_cmp_micro(l).cmp(&interval_cmp_micro(r)),
     SqlType::Inet | SqlType::Cidr => match (decode_inet_bytes(l), decode_inet_bytes(r)) {
       (Some(lv), Some(rv)) => inet_cmp(&lv, &rv),

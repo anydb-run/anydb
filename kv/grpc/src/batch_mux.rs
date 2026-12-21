@@ -72,6 +72,8 @@ const TAG_REQUEST_LI: u8 = (1 << 3) | 2;
 const TAG_REQUEST_ID_LI: u8 = (2 << 3) | 2;
 /// Largest varint encoding of a 64-bit integer.
 const MAX_VARINT_BYTES: usize = 10;
+/// Upper bound of one packed request-id field: tag, length varint, value.
+const ID_FIELD_MAX_BYTES: usize = 1 + 1 + MAX_VARINT_BYTES;
 /// Shared slab capacity reused across small outbound `BatchCommandsRequest` frames.
 const FRAME_SLAB_CAP: usize = 64 * 1024;
 /// Error text for frames exceeding the gRPC wire length or buffer cap.
@@ -123,7 +125,12 @@ struct WaiterFut<'a> {
 }
 
 impl<'a> WaiterFut<'a> {
-  fn new(shared: &'a MuxShared, key: ReadyKey) -> Self { Self { shared, key: Some(key) } }
+  fn new(shared: &'a MuxShared, key: ReadyKey) -> Self {
+    Self {
+      shared,
+      key: Some(key),
+    }
+  }
 }
 
 impl Future for WaiterFut<'_> {
@@ -212,7 +219,9 @@ struct SpaceWaitGuard<'a>(&'a Cell<usize>);
 
 impl Drop for SpaceWaitGuard<'_> {
   #[inline]
-  fn drop(&mut self) { self.0.set(self.0.get().saturating_sub(1)); }
+  fn drop(&mut self) {
+    self.0.set(self.0.get().saturating_sub(1));
+  }
 }
 
 /// State shared by the mux handle, the flush task and the response pump.
@@ -245,8 +254,12 @@ impl MuxShared {
 
   /// Drops one reservation and wakes submitters only if any are waiting.
   fn release(&self, size: usize) {
-    self.pending_cnt.set(self.pending_cnt.get().saturating_sub(1));
-    self.pending_bytes.set(self.pending_bytes.get().saturating_sub(size));
+    self
+      .pending_cnt
+      .set(self.pending_cnt.get().saturating_sub(1));
+    self
+      .pending_bytes
+      .set(self.pending_bytes.get().saturating_sub(size));
     self.notify_space();
   }
 
@@ -277,10 +290,14 @@ impl MuxShared {
 }
 
 /// Fails every live waiting slot of one coalesced batch.
-fn fail_pending_batch_li(shared: &MuxShared, batch_li: &[(u64, BatchReq, usize)], error: &GrpcError) {
+fn fail_pending_batch_li(
+  shared: &MuxShared,
+  batch_li: &[(u64, BatchReq, usize)],
+  error: &GrpcError,
+) {
   let mut waker_li = Vec::new();
   let mut table = shared.slab.borrow_mut();
-  for &(id, _, _) in batch_li {
+  for &(id, ..) in batch_li {
     if let Some(slot) = table.get_mut(ReadyKey::decode(id)) {
       slot.complete(Err(error.clone()), &mut waker_li);
     }
@@ -346,7 +363,11 @@ async fn flush_once(
       if let Some(fallback) = queue.pending_encoded.take() {
         queue.byte_cnt = queue.byte_cnt.saturating_sub(fallback.size);
         let live = shared.slab.borrow().contains(ReadyKey::decode(fallback.id));
-        if live { FlushBatch::Encoded(fallback.body) } else { FlushBatch::Empty }
+        if live {
+          FlushBatch::Encoded(fallback.body)
+        } else {
+          FlushBatch::Empty
+        }
       } else if queue.queued_li.is_empty() {
         break;
       } else {
@@ -377,7 +398,11 @@ async fn flush_once(
             batch_li.push((item.id, item.req, item.payload_len));
           }
         }
-        if batch_li.is_empty() { FlushBatch::Empty } else { FlushBatch::Raw }
+        if batch_li.is_empty() {
+          FlushBatch::Empty
+        } else {
+          FlushBatch::Raw
+        }
       }
     };
     // Popped commands free queue capacity for parked submitters.
@@ -386,7 +411,9 @@ async fn flush_once(
       FlushBatch::Empty => continue,
       FlushBatch::Encoded(body) => body,
       FlushBatch::Raw => match encode_frame_iter(
-        batch_li.iter().map(|(id, req, payload_len)| (*id, req, *payload_len)),
+        batch_li
+          .iter()
+          .map(|(id, req, payload_len)| (*id, req, *payload_len)),
         compression,
         &shared.encode_buf,
       ) {
@@ -529,7 +556,12 @@ impl BatchCmdMux {
         // `reserve` returning means the queue has room; no other task can run
         // between the check and this push on the single core.
         let mut queue = self.shared.queue.borrow_mut();
-        queue.queued_li.push_back(QueuedCmd { id: request_id, req, payload_len, size });
+        queue.queued_li.push_back(QueuedCmd {
+          id: request_id,
+          req,
+          payload_len,
+          size,
+        });
         queue.byte_cnt += size;
         // Wake only on the idle -> active edge; while `flush_idle` is false,
         // `flush_loop` is unpolled or active and re-checks both queues before parking.
@@ -563,13 +595,22 @@ impl BatchCmdMux {
         let queue_ok = queued_cnt < QUEUE_MAX_CMD_CNT
           && queue.byte_cnt.saturating_add(size) <= QUEUE_MAX_BYTE_CNT;
         if total_ok && queue_ok {
-          self.shared.pending_cnt.set(self.shared.pending_cnt.get() + 1);
-          self.shared.pending_bytes.set(self.shared.pending_bytes.get() + size);
+          self
+            .shared
+            .pending_cnt
+            .set(self.shared.pending_cnt.get() + 1);
+          self
+            .shared
+            .pending_bytes
+            .set(self.shared.pending_bytes.get() + size);
           return Ok(());
         }
       }
       let space = Rc::clone(&self.shared.queue.borrow().space);
-      self.shared.space_waiter_cnt.set(self.shared.space_waiter_cnt.get() + 1);
+      self
+        .shared
+        .space_waiter_cnt
+        .set(self.shared.space_waiter_cnt.get() + 1);
       let _guard = SpaceWaitGuard(&self.shared.space_waiter_cnt);
       space.notified().await;
     }
@@ -577,19 +618,27 @@ impl BatchCmdMux {
 
   /// Number of commands admitted to the stream but not yet answered.
   #[inline]
-  pub fn pending_cmd_cnt(&self) -> usize { self.shared.pending_cnt.get() }
+  pub fn pending_cmd_cnt(&self) -> usize {
+    self.shared.pending_cnt.get()
+  }
 
   /// Frame bytes reserved by [`Self::pending_cmd_cnt`] commands.
   #[inline]
-  pub fn pending_byte_cnt(&self) -> usize { self.shared.pending_bytes.get() }
+  pub fn pending_byte_cnt(&self) -> usize {
+    self.shared.pending_bytes.get()
+  }
 
   /// Whether the stream can still carry commands.
   #[inline]
-  pub fn is_usable(&self) -> bool { !self.shared.dead.get() }
+  pub fn is_usable(&self) -> bool {
+    !self.shared.dead.get()
+  }
 
   /// Latest store health signal seen on the stream.
   #[inline]
-  pub fn health_feedback(&self) -> Option<HealthFeedback> { self.shared.feedback.get() }
+  pub fn health_feedback(&self) -> Option<HealthFeedback> {
+    self.shared.feedback.get()
+  }
 }
 
 impl Drop for BatchCmdMux {
@@ -654,7 +703,7 @@ fn request_frame_size_from_len(payload_len: usize) -> Result<usize, GrpcError> {
     .checked_add(encoded_len_varint(payload_len as u64))
     .and_then(|n| n.checked_add(payload_len))
     .ok_or(GrpcError::Protocol(TXT_BUDGET_EXCEEDED))?;
-  let id_field = 1 + encoded_len_varint(MAX_VARINT_BYTES as u64) + MAX_VARINT_BYTES;
+  let id_field = ID_FIELD_MAX_BYTES;
   let size = GRPC_FRAME_PREFIX_BYTES
     .checked_add(cmd_field)
     .and_then(|n| n.checked_add(id_field))
@@ -681,20 +730,25 @@ where
       .checked_add(1 + encoded_len_varint(payload_len as u64))
       .and_then(|n| n.checked_add(payload_len))
       .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
-    id_bytes = id_bytes.checked_add(encoded_len_varint(id)).ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+    id_bytes = id_bytes
+      .checked_add(encoded_len_varint(id))
+      .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
   }
   body_len = body_len
     .checked_add(1 + encoded_len_varint(id_bytes as u64))
     .and_then(|n| n.checked_add(id_bytes))
     .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
-  let total_len = GRPC_FRAME_PREFIX_BYTES.checked_add(body_len).ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+  let total_len = GRPC_FRAME_PREFIX_BYTES
+    .checked_add(body_len)
+    .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
   let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
   let mut owned = None;
   let mut slab_guard = if total_len <= FRAME_SLAB_CAP {
     let mut buf = slab.borrow_mut();
     buf.clear();
     if buf.remaining_mut() < total_len {
-      *buf = LocalBufMut::try_with_shared_cap(FRAME_SLAB_CAP).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
+      *buf = LocalBufMut::try_with_shared_cap(FRAME_SLAB_CAP)
+        .map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
     }
     Some(buf)
   } else {
@@ -702,7 +756,10 @@ where
   };
   let out = match slab_guard.as_deref_mut() {
     Some(buf) => buf,
-    None => owned.insert(LocalBufMut::try_with_shared_cap(total_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?),
+    None => owned.insert(
+      LocalBufMut::try_with_shared_cap(total_len)
+        .map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?,
+    ),
   };
   out.put_slice(&[0u8; GRPC_FRAME_PREFIX_BYTES]);
   {
@@ -719,34 +776,52 @@ where
     }
     writer.put_u8(TAG_REQUEST_ID_LI);
     encode_varint(id_bytes as u64, &mut writer);
-    for (id, _, _) in cmd_iter {
+    for (id, ..) in cmd_iter {
       encode_varint(id, &mut writer);
     }
   }
-  if let Some(compressed) = try_gzip_frame(&out.as_slice()[GRPC_FRAME_PREFIX_BYTES..], body_len, compression)? {
+  if let Some(compressed) = try_gzip_frame(
+    &out.as_slice()[GRPC_FRAME_PREFIX_BYTES..],
+    body_len,
+    compression,
+  )? {
     out.clear();
     return Ok(compressed);
   }
   out.as_mut_slice()[1..GRPC_FRAME_PREFIX_BYTES].copy_from_slice(&sent.to_be_bytes());
   match slab_guard {
     Some(mut buf) => Ok(buf.split_to_frozen(total_len)),
-    None => owned.map(LocalBufMut::freeze).ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE)),
+    None => owned
+      .map(LocalBufMut::freeze)
+      .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE)),
   }
 }
 
 /// Compresses `payload` with gzip when configured and strictly smaller.
-fn try_gzip_frame(payload: &[u8], body_len: usize, compression: GrpcCompressionCfg) -> Result<Option<LocalBuf>, GrpcError> {
-  let GrpcCompression::Gzip { level, min_byte_cnt } = compression.outbound else {
+fn try_gzip_frame(
+  payload: &[u8],
+  body_len: usize,
+  compression: GrpcCompressionCfg,
+) -> Result<Option<LocalBuf>, GrpcError> {
+  let GrpcCompression::Gzip {
+    level,
+    min_byte_cnt,
+  } = compression.outbound
+  else {
     return Ok(None);
   };
   if body_len < min_byte_cnt {
     return Ok(None);
   }
   let level = level.clamp(1, HTTP_GZIP_MAX_LEVEL as u8);
-  let cfg = GzipCfg::new().with_level(u32::from(level)).map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
+  let cfg = GzipCfg::new()
+    .with_level(u32::from(level))
+    .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
   let mut compressed = Vec::with_capacity(GRPC_FRAME_PREFIX_BYTES + (body_len / 2).max(256));
   compressed.resize(GRPC_FRAME_PREFIX_BYTES, 0);
-  GzipOneShot::new(cfg).compress_into(payload, &mut compressed).map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
+  GzipOneShot::new(cfg)
+    .compress_into(payload, &mut compressed)
+    .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
   let compressed_len = compressed.len() - GRPC_FRAME_PREFIX_BYTES;
   if compressed_len >= body_len {
     return Ok(None);
@@ -765,6 +840,15 @@ struct ProstBuf<'a> {
 // SAFETY: every method either only reports capacity or advances the length
 // over bytes the caller already initialized.
 unsafe impl BufMut for ProstBuf<'_> {
+  #[inline]
+  fn put_u8(&mut self, value: u8) {
+    self.buf.put_u8(value);
+  }
+  #[inline]
+  fn put_slice(&mut self, src: &[u8]) {
+    self.buf.put_slice(src);
+  }
+
   #[inline]
   fn remaining_mut(&self) -> usize {
     self.buf.cap() - self.buf.len()

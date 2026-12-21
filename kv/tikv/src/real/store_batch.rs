@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_grpc::GrpcError;
-use anydb_kv_proto::{coprocessor, metapb::Peer, path};
+use anydb_kv_proto::{coprocessor, metapb::Peer};
 use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt};
 
@@ -25,14 +25,15 @@ use super::{
 };
 use crate::{
   backend::{CoprReq, CoprTask},
-  copr::CoprBatch,
+  copr::{CoprBatch, REQ_TYPE_ANALYZE},
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
+  keyspace::KeyspaceCodec,
   lock::ResolvedLockCache,
   region::RegionMeta,
   retry::{RetryClass, RetryFailure, run_with_retry},
   sched::copr_class,
-  transport::{TiKvTransport, is_conn_gone},
+  transport::TiKvTransport,
   txn::ReadMode,
   usage::RpcUsage,
 };
@@ -617,7 +618,17 @@ impl TiKvClient {
         .map_err(StoreBatchAttemptErr::Rpc)?;
       ctx.busy_threshold_ms = req.busy_threshold_ms;
       ctx.not_fill_cache = req.not_fill_cache;
-      ctx.request_source = req.request_source.to_string();
+      let base_source = req.request_source.as_str();
+      let source = KeyspaceCodec::coprocessor_source(
+        base_source,
+        req.req_type == REQ_TYPE_ANALYZE,
+        req.paging_size != 0,
+        !task_li.is_empty(),
+        req.not_fill_cache,
+        req.is_cache_enabled,
+      )
+      .unwrap_or(base_source);
+      self.keyspace.layer_context(&mut ctx, source);
       let request = coprocessor::Request {
         context: Some(ctx),
         tp: req.req_type,
@@ -633,19 +644,9 @@ impl TiKvClient {
         connection_id: 0,
         connection_alias: String::new(),
       };
-      let conn = self
+      match self
         .transport
-        .store_conn_within(target_store_id, req.budget)
-        .await
-        .map_err(StoreBatchAttemptErr::Rpc)?;
-      match conn
-        .channel
-        .unary::<coprocessor::Request, coprocessor::Response>(
-          path::tikv::COPROCESSOR,
-          &request,
-          req.budget,
-          at,
-        )
+        .copr_call(target_store_id, request, req.budget, at)
         .await
       {
         Ok(resp) => {
@@ -664,12 +665,7 @@ impl TiKvClient {
             Ok((resp, target_store_id))
           }
         }
-        Err(error) => {
-          if is_conn_gone(&error) {
-            self.transport.evict_store(target_store_id);
-          }
-          Err(StoreBatchAttemptErr::Rpc(error.into()))
-        }
+        Err(error) => Err(StoreBatchAttemptErr::Rpc(error)),
       }
     };
 

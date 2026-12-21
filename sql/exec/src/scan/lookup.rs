@@ -257,7 +257,6 @@ impl<B: KvClient> IndexSide<B> {
       self.dag_done = true;
       return Ok(None);
     };
-    ctx.usage.record_rpc(batch.usage, Some("external"));
     Ok(Some(batch))
   }
 

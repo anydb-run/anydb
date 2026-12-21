@@ -4,6 +4,7 @@
 pub mod analyze;
 pub mod decorrelate;
 pub mod elide;
+mod expr_remap;
 pub mod fold;
 pub mod index;
 pub mod index_merge;
@@ -49,8 +50,7 @@ pub use read::{CoprDispatch, ReadStrategy, ReplicaRead, StaleRead};
 pub use reorder::{ReorderReport, estimate_plan_cost, reorder_join};
 pub use splitter::{
   AggAnalysis, DagRuntimeStat, ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec,
-  LeafPushdown,
-  LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PlanCost, PushdownPlan,
+  LeafPushdown, LocalExec, PartialAggKind, PartialColumn, PartitionTopN, PlanCost, PushdownPlan,
   RuntimeFilterHint, RuntimeFilterKind, SplitterCtx, TiKvExec, TiKvPushdownSplitter, VectorTopN,
   analyze_aggregate, analyze_exists_partial_agg, binary_ne_minmax_safe, conjunct_li,
   detect_partition_top_n, detect_vector_top_n, expr_eq,

@@ -28,6 +28,8 @@ struct GraceState {
   grace_build_reader_li: Vec<SpillRunReader<SpillBackend>>,
   grace_build_reader_cursor: usize,
   grace_build_row_cnt: usize,
+  /// Global broadcast build row index of each active partition row.
+  grace_build_global_idx_li: Vec<u32>,
   grace_build_hit: Vec<u64>,
   grace_emit_started: bool,
   grace_out_li: Vec<DataRow>,

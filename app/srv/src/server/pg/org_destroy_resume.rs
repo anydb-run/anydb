@@ -7,7 +7,7 @@
 //! reporting success or dropping the task.
 
 use core::cell::Cell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::KvClient;
@@ -21,6 +21,8 @@ use super::sched::BACKGROUND_GROUP;
 pub const ORG_DESTROY_RESUME_BACKOFF_MIN: Duration = Duration::from_millis(50);
 /// Ceiling of the exponential retry delay.
 pub const ORG_DESTROY_RESUME_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// Deadline granted to one bounded recovery pass.
+pub const ORG_DESTROY_RESUME_PASS_TIMEOUT_MS: u64 = 5_000;
 
 thread_local! {
   /// Whether this worker thread already owns a running resume task.
@@ -83,12 +85,16 @@ pub async fn resume_org_destroy_loop<B>(
 ) where
   B: KvClient,
 {
-  let budget = TimeoutBudget::empty();
   let mut backoff = backoff_min;
   loop {
     if stop.hit() {
       return;
     }
+    let budget = TimeoutBudget::new(
+      Some(Instant::now() + Duration::from_millis(ORG_DESTROY_RESUME_PASS_TIMEOUT_MS)),
+      None,
+      None,
+    );
     let pending = match store.pending_destroy_li(budget).await {
       Ok(task_li) => task_li.len(),
       Err(err) => {

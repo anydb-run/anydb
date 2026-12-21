@@ -1,5 +1,20 @@
 // Aggregate lowering split out of the main plan walker.
 
+/// Whether one aggregate function keeps `O(1)` state per group.
+fn stream_agg_func_bounded(func: AggFunc) -> bool {
+  !matches!(
+    func,
+    AggFunc::StringAgg
+      | AggFunc::ArrayAgg
+      | AggFunc::JsonbAgg
+      | AggFunc::JsonbObjectAgg
+      | AggFunc::JsonAgg
+      | AggFunc::JsonObjectAgg
+      | AggFunc::PercentileCont
+      | AggFunc::PercentileDisc
+  )
+}
+
 impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
@@ -177,6 +192,23 @@ where
   fn aggregate_stream_eligible(&mut self, agg: &AggregateNode) -> Result<bool> {
     if !agg.grouping_set_li.is_empty() {
       return Ok(false);
+    }
+    {
+      let plan_ref = PlanIr::as_ref(&self.plan);
+      let Some(agg_ref_li) = plan_ref
+        .agg_ref_li
+        .get(agg.agg_li.start as usize..agg.agg_li.end as usize)
+      else {
+        return Ok(false);
+      };
+      for &index in agg_ref_li {
+        let Some(item) = plan_ref.agg_item_li.get(index as usize) else {
+          return Ok(false);
+        };
+        if item.distinct || !stream_agg_func_bounded(item.func) {
+          return Ok(false);
+        }
+      }
     }
     let contract = {
       let plan_ref = PlanIr::as_ref(&self.plan);
@@ -374,7 +406,9 @@ where
     let streamed = layout.streamed
       && agg.grouping_set_li.is_empty()
       && distinct_arg.is_none()
-      && spec_li.iter().all(|spec| !spec.distinct)
+      && spec_li
+        .iter()
+        .all(|spec| !spec.distinct && stream_agg_func_bounded(spec.func))
       && group_col_li.iter().all(|&slot| {
         layout
           .out_ty
@@ -570,7 +604,11 @@ fn resolve_partial_group_layout(
     let pushed_li: Vec<ExprId> = match distinct_arg {
       Some(distinct_expr)
         if !pushed_expr_li.is_empty()
-          && expr_eq_plan(plan, pushed_expr_li[pushed_expr_li.len() - 1], distinct_expr)
+          && expr_eq_plan(
+            plan,
+            pushed_expr_li[pushed_expr_li.len() - 1],
+            distinct_expr,
+          )
           && !resolved_group_li
             .iter()
             .any(|&expr| expr_eq_plan(plan, expr, distinct_expr)) =>
@@ -620,11 +658,18 @@ fn match_group_layout(
   let Some(distinct_expr) = distinct_arg else {
     return (group_li.len() == wire_li.len()).then(|| (wire_li.to_vec(), None));
   };
-  if let Some(pos) = group_li.iter().position(|&e| expr_eq_plan(plan, e, distinct_expr)) {
+  if let Some(pos) = group_li
+    .iter()
+    .position(|&e| expr_eq_plan(plan, e, distinct_expr))
+  {
     return (group_li.len() == wire_li.len()).then(|| (wire_li.to_vec(), Some(wire_li[pos])));
   }
-  (group_li.len().saturating_add(1) == wire_li.len())
-    .then(|| (wire_li[..group_li.len()].to_vec(), Some(wire_li[group_li.len()])))
+  (group_li.len().saturating_add(1) == wire_li.len()).then(|| {
+    (
+      wire_li[..group_li.len()].to_vec(),
+      Some(wire_li[group_li.len()]),
+    )
+  })
 }
 
 /// Resolves an expression over a direct `Project`'s output slots into raw scan slots.
@@ -640,11 +685,7 @@ fn resolve_project_expr_exec(
   }
 }
 
-fn expr_identity_on_project_exec(
-  plan: &PlanRef<'_>,
-  root: ExprId,
-  proj_li: &[ExprId],
-) -> bool {
+fn expr_identity_on_project_exec(plan: &PlanRef<'_>, root: ExprId, proj_li: &[ExprId]) -> bool {
   let mut stack = vec![root];
   while let Some(id) = stack.pop() {
     let Some(node) = plan.expr.node(id) else {

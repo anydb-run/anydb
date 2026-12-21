@@ -16,7 +16,11 @@ use super::{
   text::parse_hex_bytea,
 };
 use crate::{
-  datum::Datum, error::Error, json::JsonbDoc, numeric::SqlDecimal, sql_type::SqlType,
+  datum::Datum,
+  error::Error,
+  json::JsonbDoc,
+  numeric::SqlDecimal,
+  sql_type::SqlType,
   vector::{VectorBracket, parse_vector_text},
 };
 

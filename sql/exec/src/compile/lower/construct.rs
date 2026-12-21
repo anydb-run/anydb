@@ -244,14 +244,6 @@ where
     self.wrap_subquery(root, exec)
   }
 
-  /// Lowers one subtree of the plan.
-  pub fn build_subtree(mut self, root: PlanId) -> Result<PhysExec<B>> {
-    self.prepare_decorrelation();
-    self.apply_limit_pushdown();
-    let exec = self.build(root)?;
-    self.wrap_subquery(root, exec)
-  }
-
   fn apply_limit_pushdown(&mut self) {
     if !has_pushdown_candidate(&self.plan) {
       return;
@@ -391,9 +383,7 @@ where
       return Ok(false);
     }
     if let Some(built) = self.prebuilt_leaf.get(&leaf) {
-      return Ok(
-        Self::exec_scan_order(built).is_some_and(|order| contract.accepts(&order)),
-      );
+      return Ok(Self::exec_scan_order(built).is_some_and(|order| contract.accepts(&order)));
     }
     let built = self.build_raw(leaf)?;
     let ordered = Self::exec_scan_order(&built).is_some_and(|order| contract.accepts(&order));
@@ -414,9 +404,7 @@ where
       return Ok(false);
     }
     if let Some(built) = self.prebuilt_leaf.get(&leaf) {
-      return Ok(
-        Self::exec_scan_order(built).is_some_and(|order| contract.accepts(&order)),
-      );
+      return Ok(Self::exec_scan_order(built).is_some_and(|order| contract.accepts(&order)));
     }
     let built = self.build_raw(leaf)?;
     let ordered = Self::exec_scan_order(&built).is_some_and(|order| contract.accepts(&order));

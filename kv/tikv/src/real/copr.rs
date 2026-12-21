@@ -358,16 +358,13 @@ impl TiKvClient {
       out.is_cache_hit |= resp.is_cache_hit;
       out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
       out.cache_stat.add(cache_stat);
-      self.record_usage(
-        Some(req.request_source.as_str()),
-        resp.exec_detail_v2.as_deref(),
-      );
-      sample_detail(
-        out,
-        resp.exec_detail_v2.as_deref(),
-        Some(req.request_source.as_str()),
-      );
+      let source = Some(req.request_source.as_str());
+      let detail = resp.exec_detail_v2.as_deref();
+      self.record_usage(source, detail);
+      self.record_extra_read_rows(source, detail, cache_stat.keys_read, 0);
+      sample_detail(out, detail, source);
       if cache_stat.keys_read > 0 {
+        out.usage.add_read_rows(cache_stat.keys_read);
         out.usage.processed_key_cnt = out
           .usage
           .processed_key_cnt
@@ -582,10 +579,13 @@ impl TiKvClient {
       out.is_cache_hit |= resp.is_cache_hit;
       out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
       out.cache_stat.add(cache_stat);
+      let source = Some(req.request_source.as_str());
       let detail = resp.exec_detail_v2.as_deref();
-      self.record_usage(Some(req.request_source.as_str()), detail);
-      sample_detail(out, detail, Some(req.request_source.as_str()));
+      self.record_usage(source, detail);
+      self.record_extra_read_rows(source, detail, cache_stat.keys_read, 0);
+      sample_detail(out, detail, source);
       if cache_stat.keys_read > 0 {
+        out.usage.add_read_rows(cache_stat.keys_read);
         out.usage.processed_key_cnt = out
           .usage
           .processed_key_cnt

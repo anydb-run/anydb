@@ -113,7 +113,8 @@ impl TiKvClient {
       if let Some(error) = resp.region_error {
         return Err(self.region_error(&meta, error));
       }
-      self.record_usage(request_source, resp.exec_detail_v2.as_deref());
+      let detail = resp.exec_detail_v2;
+      self.record_usage(request_source, detail.as_deref());
       // One round resolves every locked key of the reply before the batch is
       // reissued, instead of resolving one key and resending for each.
       let mut resolve_li: Vec<LockedKey> = Vec::new();
@@ -138,6 +139,12 @@ impl TiKvClient {
         }
       }
       if resolve_li.is_empty() {
+        self.record_extra_read_rows(
+          request_source,
+          detail.as_deref(),
+          0,
+          u64::try_from(pair_li.len()).unwrap_or(u64::MAX),
+        );
         return Ok(pair_li);
       }
       // Never pass the `u64::MAX` bypass-TSO sentinel to `CheckTxnStatus`;
@@ -237,10 +244,10 @@ impl TiKvClient {
             other => return Err(other),
           }
         }
-        self.record_usage(
-          req.request_source.as_deref(),
-          resp.exec_detail_v2.as_deref(),
-        );
+        let detail = resp.exec_detail_v2.as_deref();
+        self.record_usage(req.request_source.as_deref(), detail);
+        let fallback_rows = u64::from(!resp.not_found);
+        self.record_extra_read_rows(req.request_source.as_deref(), detail, 0, fallback_rows);
         return Ok((!resp.not_found).then_some(resp.value));
       }
     }
@@ -405,10 +412,9 @@ impl TiKvClient {
         if let Some(error) = resp.error {
           return Err(Self::key_error(error));
         }
-        self.record_usage(
-          req.request_source.as_deref(),
-          resp.exec_detail_v2.as_deref(),
-        );
+        let detail = resp.exec_detail_v2;
+        self.record_usage(req.request_source.as_deref(), detail.as_deref());
+        let fallback_rows = u64::try_from(resp.pair_li.len()).unwrap_or(u64::MAX);
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
             return Err(Self::key_error(error));
@@ -416,6 +422,12 @@ impl TiKvClient {
           let logical = self.keyspace.strip_key(&pair.key)?;
           value_by_key.insert(logical.to_vec(), pair.value);
         }
+        self.record_extra_read_rows(
+          req.request_source.as_deref(),
+          detail.as_deref(),
+          0,
+          fallback_rows,
+        );
         done_set.extend(sent_li);
       }
       break;

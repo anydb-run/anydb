@@ -21,9 +21,11 @@ mod ssi;
 pub(crate) mod types;
 mod xid;
 
-use std::{collections::BTreeMap, mem::take, rc::Rc, time::Instant};
+use std::{mem::take, rc::Rc, time::Instant};
 
-use anydb_base::{KeyspaceId, LeaseOwnerId, TableId, TimeoutBudget, TimeoutKind, cold_stack};
+use anydb_base::{
+  KeyspaceId, LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack,
+};
 use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
 use anydb_kv::{CommitCheckErr, KvClient, KvError, ReadMode, TiKvClient, TiKvTxn, TxnCfg};
 use anydb_tuple::KeyBuf;
@@ -34,10 +36,13 @@ use overlay::{SavepointLog, TxnWriteState};
 use smallvec::SmallVec;
 use types::{
   IsolationLevel, Notice, STAGED_WRITE_FORBIDDEN, SqlTxnCfg, TsoClock, TxnDdlPolicy, TxnLifecycle,
-  TxnOutcome, TxnStateTag, TxnUsageBuf, UNDETERMINED_COMMIT_MSG, UsageDelta,
+  TxnOutcome, TxnStateTag, UNDETERMINED_COMMIT_MSG,
 };
 
 use crate::error::{Error, Result};
+
+/// One inline savepoint usage entry: depth, storage byte delta and write rows.
+type UsageEntry = (u32, i64, u64);
 
 /// One SQL transaction over a static KV client.
 ///
@@ -65,15 +70,15 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   write: Option<Box<TxnWriteState>>,
   savepoint_log: Option<Box<SavepointLog>>,
   notice_li: Vec<Notice>,
-  usage: TxnUsageBuf,
+  /// Savepoint-tagged scalar storage/row usage: (depth, bytes, rows).
+  usage_stack: SmallVec<[UsageEntry; 4]>,
+  /// Running sum of `usage_stack`, so commit emits its delta in O(1).
+  usage_total: RawUsageDelta,
   owner: Option<u64>,
   txid_alloc: Option<Rc<TxIdAllocator<B>>>,
   write_xid: Option<u32>,
-  /// Physical sidecar key prefixes whose overlay writes are billed as objects.
+  /// Physical sidecar key prefixes whose writes were registered by the caller.
   sidecar_prefix_li: Vec<Vec<u8>>,
-  /// Latest sidecar value moved into a pipelined flush chunk, so commit-time
-  /// accounting still observes writes whose overlay entry was already handed off.
-  sidecar_flushed_after: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
   outer_lock_lost: bool,
 }
 
@@ -90,11 +95,7 @@ impl<B: KvClient> SqlTxn<B> {
   ///
   /// Reuses [`TiKvTxn::begin_at`] and unified initialization while skipping a
   /// duplicate `tso()` RPC when `start_ts` is non-zero.
-  pub async fn begin_with_start_ts(
-    backend: B,
-    mut cfg: SqlTxnCfg,
-    start_ts: u64,
-  ) -> Result<Self> {
+  pub async fn begin_with_start_ts(backend: B, mut cfg: SqlTxnCfg, start_ts: u64) -> Result<Self> {
     if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {
       cfg.kv.read_mode = ReadMode::RcCheckTs;
     }
@@ -136,12 +137,12 @@ impl<B: KvClient> SqlTxn<B> {
       write: None,
       savepoint_log: None,
       notice_li: Vec::new(),
-      usage: TxnUsageBuf::new(),
+      usage_stack: SmallVec::new(),
+      usage_total: RawUsageDelta::default(),
       owner: cfg.owner,
       txid_alloc: None,
       write_xid: None,
       sidecar_prefix_li: Vec::new(),
-      sidecar_flushed_after: BTreeMap::new(),
       outer_lock_lost: false,
     }
   }
@@ -268,22 +269,90 @@ impl<B: KvClient> SqlTxn<B> {
     &self.notice_li
   }
 
-  /// Savepoint-safe logical storage accounting.
+  /// Records one scalar storage and write-row change at the current depth.
+  ///
+  /// Consecutive changes at the same savepoint depth fold into one inline
+  /// entry, so each DML row costs one scalar addition and no allocation.
   #[inline]
-  pub const fn usage(&self) -> &TxnUsageBuf {
-    &self.usage
+  pub fn record_usage_delta(&mut self, storage_byte_delta: i64, write_row_cnt: u64) {
+    if storage_byte_delta == 0 && write_row_cnt == 0 {
+      return;
+    }
+    self.usage_total.storage_byte_delta = self
+      .usage_total
+      .storage_byte_delta
+      .saturating_add(storage_byte_delta);
+    self.usage_total.write_row_cnt = self.usage_total.write_row_cnt.saturating_add(write_row_cnt);
+    let depth = u32::from(self.depth);
+    if let Some(last) = self.usage_stack.last_mut()
+      && last.0 == depth
+    {
+      last.1 = last.1.saturating_add(storage_byte_delta);
+      last.2 = last.2.saturating_add(write_row_cnt);
+      return;
+    }
+    self
+      .usage_stack
+      .push((depth, storage_byte_delta, write_row_cnt));
   }
 
-  /// Records one logical storage change at the current depth.
+  /// Records one raw scalar delta at the current savepoint depth.
   #[inline]
-  pub fn record_usage(&mut self, delta: UsageDelta) {
-    self.usage.record(self.depth, delta);
+  pub fn record_usage(&mut self, delta: RawUsageDelta) {
+    self.record_usage_delta(delta.storage_byte_delta, delta.write_row_cnt);
   }
 
-  /// Uncommitted logical storage change of the whole transaction.
+  /// Uncommitted scalar usage of the whole transaction.
   #[inline]
-  pub fn usage_pending(&self) -> UsageDelta {
-    self.usage.pending()
+  pub const fn usage_pending(&self) -> RawUsageDelta {
+    self.usage_total
+  }
+
+  /// Rebuilds the running total after a savepoint truncation.
+  fn recompute_usage_total(&mut self) {
+    let mut total = RawUsageDelta::default();
+    for &(_, storage_byte_delta, write_row_cnt) in &self.usage_stack {
+      total.storage_byte_delta = total.storage_byte_delta.saturating_add(storage_byte_delta);
+      total.write_row_cnt = total.write_row_cnt.saturating_add(write_row_cnt);
+    }
+    self.usage_total = total;
+  }
+
+  /// Retags usage entries of `depth` and below to `parent` after `RELEASE`.
+  pub(super) fn release_usage_to(&mut self, depth: u16, parent: u16) {
+    let depth = u32::from(depth);
+    let parent = u32::from(parent);
+    for entry in &mut self.usage_stack {
+      if entry.0 >= depth {
+        entry.0 = parent;
+      }
+    }
+    let mut index = 1;
+    while index < self.usage_stack.len() {
+      if self.usage_stack[index - 1].0 == self.usage_stack[index].0 {
+        let (_, storage, rows) = self.usage_stack.remove(index);
+        if let Some(prev) = self.usage_stack.get_mut(index - 1) {
+          prev.1 = prev.1.saturating_add(storage);
+          prev.2 = prev.2.saturating_add(rows);
+        }
+      } else {
+        index += 1;
+      }
+    }
+    self.recompute_usage_total();
+  }
+
+  /// Drops usage entries reversed by `ROLLBACK TO`.
+  pub(super) fn discard_usage_from(&mut self, depth: u16) {
+    let depth = u32::from(depth);
+    self.usage_stack.retain(|entry| entry.0 < depth);
+    self.recompute_usage_total();
+  }
+
+  /// Drains all uncommitted scalar usage into a commit delta in O(1).
+  fn take_usage(&mut self) -> RawUsageDelta {
+    self.usage_stack.clear();
+    take(&mut self.usage_total)
   }
 
   /// Durable owner identifier charged for newly created rows.
@@ -410,10 +479,6 @@ impl<B: KvClient> SqlTxn<B> {
       && self.has_read_set()
       && let Err(err) = self.validate_ssi(start_ts).await
     {
-      self.lifecycle = TxnLifecycle::Failed;
-      return Err(err);
-    }
-    if let Err(err) = self.finalize_sidecar_usage().await {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err);
     }
@@ -617,7 +682,7 @@ impl<B: KvClient> SqlTxn<B> {
   /// Drains notices and usage and returns the session to idle.
   fn finish_committed(&mut self, commit_ts: u64) -> TxnOutcome {
     let notice_li = take(&mut self.notice_li);
-    let usage = self.usage.commit();
+    let usage = self.take_usage();
     self.clear_local();
     self.lifecycle = TxnLifecycle::Idle;
     TxnOutcome {
@@ -732,9 +797,9 @@ impl<B: KvClient> SqlTxn<B> {
     // restarted transaction binds fresh descriptors, so the old fences must not
     // re-validate the post-DDL commit against a stale version.
     self.schema_fence_li.clear();
-    self.usage.rollback();
+    self.usage_stack.clear();
+    self.usage_total = RawUsageDelta::default();
     self.sidecar_prefix_li.clear();
-    self.sidecar_flushed_after.clear();
     self.depth = 0;
     self.outer_lock_lost = false;
     self.stmt_ts = None;

@@ -8,12 +8,12 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{
   ReorderContext, SubtreeOut,
   cost::{ColSource, EdgeEstimate, col_source_li, estimate_subtree_row_cnt},
+  node_width, optimize_expr_subquery_li, optimize_subtree,
+  remap::{ExprRemapper, and_conjunct_li},
   selectivity::{
     SlotEdgeInput, combine_join_selectivity, derive_transitive_eq_li,
     estimate_join_edge_from_slots, unwrap_col_slot,
   },
-  node_width, optimize_expr_subquery_li, optimize_subtree,
-  remap::{ExprRemapper, and_conjunct_li},
 };
 use crate::{
   catalog::StatsCatalogSpi,
@@ -113,13 +113,7 @@ pub(super) fn reorder_component(
     raw_pred_li: &mut raw_pred_li,
     stay_pred_li: &mut stay_pred_li,
   };
-  flatten_join_tree(
-    plan,
-    cur,
-    ctx,
-    0,
-    &mut collector,
-  )?;
+  flatten_join_tree(plan, cur, ctx, 0, &mut collector)?;
   if leaf_id_li.len() < 2 {
     return None;
   }
@@ -211,7 +205,13 @@ pub(super) fn reorder_component(
     let mut remapper = ExprRemapper::default();
     let mut remapped_outer = HashSet::new();
     for &expr in pred_li {
-      remapped_li.push(remapper.remap(plan, expr, &local_map, &ctx.sub_root_map, &mut remapped_outer)?);
+      remapped_li.push(remapper.remap(
+        plan,
+        expr,
+        &local_map,
+        &ctx.sub_root_map,
+        &mut remapped_outer,
+      )?);
     }
     let pred = and_conjunct_li(plan, &remapped_li)?;
     let leaf_id = attach_leaf_filter(plan, leaf.root, pred)?;
@@ -220,7 +220,10 @@ pub(super) fn reorder_component(
 
   let leaf_pk_slot_li: Vec<Option<usize>> = {
     let plan_ref = plan.as_ref();
-    materialized_leaf_li.iter().map(|&root| leaf_pk_slot(&plan_ref, root)).collect()
+    materialized_leaf_li
+      .iter()
+      .map(|&root| leaf_pk_slot(&plan_ref, root))
+      .collect()
   };
 
   // Compute source provenance and cardinalities for each materialized leaf.
@@ -238,7 +241,10 @@ pub(super) fn reorder_component(
 
   // Derive missing transitive equi-join equalities across equivalence classes
   // so star-schema dimensions can join before probing a large fact table.
-  let leaf_span_li: Vec<(usize, usize)> = leaf_li.iter().map(|l| (l.orig_off, l.orig_off + l.width)).collect();
+  let leaf_span_li: Vec<(usize, usize)> = leaf_li
+    .iter()
+    .map(|l| (l.orig_off, l.orig_off + l.width))
+    .collect();
   let raw_pair_li: Vec<(ExprId, usize, usize)> = join_pred_li
     .iter()
     .filter(|e| e.leaf_set.len() == 2)
@@ -246,7 +252,12 @@ pub(super) fn reorder_component(
     .collect();
   let transitive = derive_transitive_eq_li(plan, &leaf_span_li, &raw_pair_li);
   for (expr, a, b) in transitive.derived_li {
-    join_pred_li.push(PredEntry { expr, leaf_set: vec![a, b], placed: false, derived: true });
+    join_pred_li.push(PredEntry {
+      expr,
+      leaf_set: vec![a, b],
+      placed: false,
+      derived: true,
+    });
   }
   let slot_class_map = transitive.slot_class_map;
 
@@ -304,9 +315,7 @@ pub(super) fn reorder_component(
       let first_equi = est_li.iter().find(|est| est.equi);
       let equi = first_equi.is_some();
       let key_type = first_equi.map_or(SqlType::Int8, |est| est.key_type);
-      let key_nullable = est_li
-        .iter()
-        .any(|est| est.equi && est.key_nullable);
+      let key_nullable = est_li.iter().any(|est| est.equi && est.key_nullable);
       let key_col_cnt =
         u16::try_from(est_li.iter().filter(|est| est.equi).count()).unwrap_or(u16::MAX);
       let mut edge = if equi {
@@ -334,14 +343,15 @@ pub(super) fn reorder_component(
             && (b_start..b_end).contains(&right_slot)
           {
             (Some(left_slot - a_start), Some(right_slot - b_start))
-          } else if (a_start..a_end).contains(&right_slot)
-            && (b_start..b_end).contains(&left_slot)
+          } else if (a_start..a_end).contains(&right_slot) && (b_start..b_end).contains(&left_slot)
           {
             (Some(right_slot - a_start), Some(left_slot - b_start))
           } else {
             (None, None)
           };
-          if let Some(&bit) = slot_class_map.get(&(left_slot as u32, plan_ref.expr_ty(*left).sql_type)) {
+          if let Some(&bit) =
+            slot_class_map.get(&(left_slot as u32, plan_ref.expr_ty(*left).sql_type))
+          {
             edge.eq_mask |= bit;
           }
           if a_slot.is_some_and(|slot| leaf_pk_slot_li[a] == Some(slot)) {
@@ -432,9 +442,7 @@ fn flatten_join_tree(
     && !ctx.dml_cte_set.contains(&id)
     && plan.sequence_of(id).is_none()
     && plan.hierarchy_of(id).is_none();
-  if flattenable_node
-    && let Some(PlanNode::Filter { input, pred }) = plan.node(id).cloned()
-  {
+  if flattenable_node && let Some(PlanNode::Filter { input, pred }) = plan.node(id).cloned() {
     let width = node_width(&plan.as_ref(), input)?;
     let pred = shift_to_component(plan, pred, base_off, width)?;
     let mut raw_li = Vec::new();
@@ -771,13 +779,28 @@ fn materialize_join_plan(
     }
     has_real_equi |= matches!(
       plan.expr_ir().node(entry.expr),
-      Some(ExprNode::Binary { op: BinaryOp::Eq, .. })
+      Some(ExprNode::Binary {
+        op: BinaryOp::Eq,
+        ..
+      })
     );
-    on_li.push(remapper.remap(plan, entry.expr, &local_map, &ctx.sub_root_map, &mut remapped_outer)?);
+    on_li.push(remapper.remap(
+      plan,
+      entry.expr,
+      &local_map,
+      &ctx.sub_root_map,
+      &mut remapped_outer,
+    )?);
   }
   if !has_real_equi {
     for expr in derived_li {
-      on_li.push(remapper.remap(plan, expr, &local_map, &ctx.sub_root_map, &mut remapped_outer)?);
+      on_li.push(remapper.remap(
+        plan,
+        expr,
+        &local_map,
+        &ctx.sub_root_map,
+        &mut remapped_outer,
+      )?);
     }
   }
 
@@ -807,8 +830,12 @@ fn materialize_join_plan(
     JoinKindPlan::NestedLoopJoin
   };
   ctx.join_kind_li.insert(join_id, phys_kind);
-  if jp.use_index_join { ctx.index_join_li.insert(join_id); }
-  if let Some(hint) = jp.runtime_filter.clone() { ctx.runtime_filter_li.insert(join_id, hint); }
+  if jp.use_index_join {
+    ctx.index_join_li.insert(join_id);
+  }
+  if let Some(hint) = jp.runtime_filter.clone() {
+    ctx.runtime_filter_li.insert(join_id, hint);
+  }
 
   Some(MaterializedNode {
     plan_id: join_id,

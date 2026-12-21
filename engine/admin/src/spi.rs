@@ -4,7 +4,7 @@
 //! dispatch, keeping all execution strictly `!Send` inside one `hio` worker or
 //! infra core.
 
-use core::{future::Future, num::NonZeroU32};
+use core::future::Future;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UserId};
 use anydb_org::{DbEngine, DbReceipt, DbRequest};
@@ -12,10 +12,8 @@ use anydb_org::{DbEngine, DbReceipt, DbRequest};
 use crate::{
   error::Result,
   model::{
-    AccountFrozen, AdminIdentity, Bill, BillEntryRow, CpuGroup, DbGrantView, DbView,
-    MutationCommit, OrgCpuGroup, OrgView, Page, Payment, PaymentEntryRow, UsageDetail,
-    UsageDetailRow, UsageManifest, UsageManifestRow, UsageReading, UsageVersion, UserCpuGroup,
-    UserView,
+    AccountFrozen, AdminIdentity, DbGrantView, DbView, MutationCommit, OrgView, Page, UsageDetail,
+    UsageDetailRow, UsageManifest, UsageManifestRow, UsageReading, UserView,
   },
 };
 
@@ -100,27 +98,6 @@ pub struct UsageDetailScanReq<'a> {
   pub user_id: Option<UserId>,
   pub after: Option<&'a [u8]>,
   pub limit: usize,
-  pub budget: TimeoutBudget,
-}
-
-/// Request to publish or update one database bill.
-pub struct BillPublishReq<'a> {
-  pub identity: &'a AdminIdentity,
-  pub org_id: OrgId,
-  pub month: u32,
-  pub engine: EngineKind,
-  pub db_id: DatabaseId,
-  pub bill: &'a Bill,
-  pub budget: TimeoutBudget,
-}
-
-/// Request to read the confirmed usage version stamp for one database.
-pub struct UsageVersionReq<'a> {
-  pub identity: &'a AdminIdentity,
-  pub org_id: OrgId,
-  pub month: u32,
-  pub engine: EngineKind,
-  pub db_id: DatabaseId,
   pub budget: TimeoutBudget,
 }
 
@@ -305,126 +282,6 @@ pub trait UserAdminSpi {
   ) -> impl Future<Output = Result<Vec<DbGrantView>>>;
 }
 
-/// CPU group definition, org authorization and user selection operations.
-pub trait GroupAdminSpi {
-  /// Idempotently seeds missing default CPU groups without overwriting operator edits.
-  fn init_default_groups(
-    &self,
-    identity: &AdminIdentity,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>>;
-
-  /// Creates or updates a CPU group limit (platform only).
-  fn set_group(
-    &self,
-    identity: &AdminIdentity,
-    group_id: u32,
-    cpu_ms: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>>;
-
-  /// Deletes a CPU group definition (platform only).
-  fn delete_group(
-    &self,
-    identity: &AdminIdentity,
-    group_id: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Reads one CPU group definition.
-  fn get_group(
-    &self,
-    group_id: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Option<CpuGroup>>>;
-
-  /// Paginates all CPU group definitions.
-  fn list_group_page(
-    &self,
-    after: Option<u32>,
-    limit: usize,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Page<CpuGroup>>>;
-
-  /// Grants a CPU group to an organization (platform only).
-  fn grant_org_group(
-    &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    group_id: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Revokes a CPU group from an organization (platform only).
-  fn revoke_org_group(
-    &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    group_id: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Lists all CPU groups granted to an organization.
-  fn list_org_group(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Vec<OrgCpuGroup>>>;
-
-  /// Atomically selects a granted CPU group for one active organization user.
-  fn add_user_group(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    user_id: UserId,
-    group_id: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Removes a CPU group selection for one organization user.
-  fn remove_user_group(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    user_id: UserId,
-    group_id: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Lists CPU group selections visible to `identity`.
-  fn list_user_group(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    user_id: Option<UserId>,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Vec<UserCpuGroup>>>;
-
-  /// Computes the effective statement CPU limit in milliseconds for `owner`.
-  fn effective_cpu_ms(
-    &self,
-    owner: Option<(OrgId, UserId)>,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<u32>>;
-
-  /// Sets the platform-authorized relative scheduling weight of an organization.
-  fn set_org_weight(
-    &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    weight: u32,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>>;
-
-  /// Reads the effective relative scheduling weight of `org_id`.
-  fn effective_org_weight(
-    &self,
-    org_id: OrgId,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<NonZeroU32>>;
-}
-
 /// Management account freeze marker operations.
 pub trait FrozenAdminSpi {
   /// Marks a management login as frozen for `org_id` (platform only).
@@ -521,72 +378,11 @@ pub enum UsageManifestDetail {
   Confirmed(UsageDetail),
 }
 
-/// Published monthly bill and payment ledger operations.
-pub trait BillAdminSpi {
-  /// Atomically publishes or updates a database bill after checking confirmed usage (platform only).
-  fn publish_bill(
-    &self,
-    req: BillPublishReq<'_>,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Reads and validates one bill against its referenced usage manifest.
-  ///
-  /// Returns `Error::Conflict` when the referenced manifest is missing,
-  /// unconfirmed or its version differs from the bill reference.
-  fn get_bill(
-    &self,
-    req: UsageKeyReq<'_>,
-  ) -> impl Future<Output = Result<Option<Bill>>>;
-
-  /// Scans and validates bill rows visible to `identity`.
-  ///
-  /// Every returned row is checked against its referenced manifest in the same
-  /// snapshot; missing or mismatched manifests fail with `Error::Conflict`.
-  fn scan_bill_page(
-    &self,
-    req: AdminScanReq<'_>,
-  ) -> impl Future<Output = Result<Page<BillEntryRow>>>;
-
-  /// Atomically publishes an idempotent payment record (platform only).
-  fn publish_payment(
-    &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    payment: &Payment,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
-
-  /// Reads one payment record.
-  fn get_payment(
-    &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: u32,
-    transaction: &str,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<Option<Payment>>>;
-
-  /// Scans payment rows visible to `identity`.
-  fn scan_payment_page(
-    &self,
-    req: AdminScanReq<'_>,
-  ) -> impl Future<Output = Result<Page<PaymentEntryRow>>>;
-
-  /// Reads the confirmed usage version stamp for `(org_id, month, engine, db_id)`.
-  fn confirmed_usage_version(
-    &self,
-    req: UsageVersionReq<'_>,
-  ) -> impl Future<Output = Result<UsageVersion>>;
-}
-
 /// Complete protocol-neutral control-plane capability bundle.
 pub trait AdminPlaneSpi:
-  OrgAdminSpi + UserAdminSpi + GroupAdminSpi + FrozenAdminSpi + UsageAdminSpi + BillAdminSpi
+  OrgAdminSpi + UserAdminSpi + FrozenAdminSpi + UsageAdminSpi
 {
 }
 
-impl<T> AdminPlaneSpi for T where
-  T: OrgAdminSpi + UserAdminSpi + GroupAdminSpi + FrozenAdminSpi + UsageAdminSpi + BillAdminSpi
-{
+impl<T> AdminPlaneSpi for T where T: OrgAdminSpi + UserAdminSpi + FrozenAdminSpi + UsageAdminSpi {
 }

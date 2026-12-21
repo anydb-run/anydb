@@ -105,6 +105,7 @@ impl<B: KvClient> AggregateExec<B> {
     state: &mut StreamAggState,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    let work_mem = effective_work_mem(self.work_mem, ctx);
     let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), DEFAULT_CHUNK_ROW_CNT);
     let mut out_rows = 0usize;
     while out_rows < DEFAULT_CHUNK_ROW_CNT {
@@ -169,6 +170,9 @@ impl<B: KvClient> AggregateExec<B> {
             &mut state.distinct_buf,
             ctx,
           )?;
+          if state.cur_state.byte() > work_mem || ctx.mem_pressure().should_spill() {
+            return Err(Error::WorkMemExceeded);
+          }
           if out_rows >= DEFAULT_CHUNK_ROW_CNT {
             emitted_full = true;
             break;

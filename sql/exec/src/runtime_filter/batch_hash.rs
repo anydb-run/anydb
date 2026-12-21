@@ -6,10 +6,11 @@
 
 use anydb_base::SqlType;
 use smallvec::SmallVec;
-use xor_filter::FastLocalBloom;
 
 use super::{
-  FilterBody, MAX_BLOOM_KEY_CNT, NumericHash, RuntimeFilter, bf8_from_hash_li,
+  FilterBody, FilterBuildCfg, MAX_BLOOM_KEY_CNT, NumericHash, RuntimeFilter, bf8_from_hash_li,
+  bloom::{BloomBuilder, BloomFilter, bloom_byte_for_keys},
+  build_budget::{filter_build_peak_byte, vec_growth_capacity},
   canonical_hash_datum, canonical_hash_datum_exact,
   direct_hash::{
     active_null_words, append_fixed_lane_non_null, combine_int_hash, direct_date_hash,
@@ -338,35 +339,31 @@ fn hash_dense_pair(
       let a = $a.get(..row_len).ok_or(Error::RowWidth)?;
       let b = $b.get(..row_len).ok_or(Error::RowWidth)?;
       for (&v0, &v1) in a.iter().zip(b.iter()) {
-        out.push(Some(combine_int_hash(combine_int_hash(0, $fa(v0)), $fb(v1))));
+        out.push(Some(combine_int_hash(
+          combine_int_hash(0, $fa(v0)),
+          $fb(v1),
+        )));
       }
       return Ok(true);
     }};
   }
   match (s0, s1) {
     (IntSlice::Int4(a, None), IntSlice::Int4(b, None)) => {
-      pair_loop!(a, b, |v| direct_i64_hash(i64::from(v)), |v| direct_i64_hash(
-        i64::from(v)
-      ));
+      pair_loop!(
+        a,
+        b,
+        |v| direct_i64_hash(i64::from(v)),
+        |v| direct_i64_hash(i64::from(v))
+      );
     }
     (IntSlice::Int8(a, None), IntSlice::Int8(b, None)) => {
       pair_loop!(a, b, direct_i64_hash, direct_i64_hash);
     }
     (IntSlice::Int4(a, None), IntSlice::Int8(b, None)) => {
-      pair_loop!(
-        a,
-        b,
-        |v| direct_i64_hash(i64::from(v)),
-        direct_i64_hash
-      );
+      pair_loop!(a, b, |v| direct_i64_hash(i64::from(v)), direct_i64_hash);
     }
     (IntSlice::Int8(a, None), IntSlice::Int4(b, None)) => {
-      pair_loop!(
-        a,
-        b,
-        direct_i64_hash,
-        |v| direct_i64_hash(i64::from(v))
-      );
+      pair_loop!(a, b, direct_i64_hash, |v| direct_i64_hash(i64::from(v)));
     }
     _ => Ok(false),
   }
@@ -480,7 +477,12 @@ fn hash_int_slice_row(slice_li: &[IntSlice<'_>], phys: usize) -> Result<Option<u
   Ok(Some(acc))
 }
 
-fn append_col_hashes_exact(chunk: &DataChunk, col: usize, key_ty: SqlType, out: &mut Vec<u64>) {
+fn append_col_hashes_exact(
+  chunk: &DataChunk,
+  col: usize,
+  key_ty: SqlType,
+  out: &mut impl FnMut(u64),
+) {
   let row_len = chunk.row_len();
   let sel_li = chunk.sel_row_li();
   let Some(lane) = chunk.lane(col) else {
@@ -511,14 +513,19 @@ fn append_col_hashes_exact(chunk: &DataChunk, col: usize, key_ty: SqlType, out: 
         if let Some(value) = chunk.datum(row, col)
           && let Some(hash) = canonical_hash_datum_exact(value, key_ty)
         {
-          out.push(hash);
+          out(hash);
         }
       }
     }
   }
 }
 
-fn append_col_hashes_unified(chunk: &DataChunk, col: usize, key_ty: SqlType, out: &mut Vec<u64>) {
+fn append_col_hashes_unified(
+  chunk: &DataChunk,
+  col: usize,
+  key_ty: SqlType,
+  out: &mut impl FnMut(u64),
+) {
   let row_len = chunk.row_len();
   let sel_li = chunk.sel_row_li();
   let Some(lane) = chunk.lane(col) else {
@@ -553,7 +560,7 @@ fn append_col_hashes_unified(chunk: &DataChunk, col: usize, key_ty: SqlType, out
         if let Some(value) = chunk.datum(row, col)
           && let Some(hash) = canonical_hash_datum(value, key_ty)
         {
-          out.push(hash);
+          out(hash);
         }
       }
     }
@@ -562,36 +569,75 @@ fn append_col_hashes_unified(chunk: &DataChunk, col: usize, key_ty: SqlType, out
 
 impl RuntimeFilter {
   /// Builds a filter directly from typed column chunks without per-row `Datum` dispatch.
+  ///
+  /// Bloom construction streams hashes into a raw byte filter; exceeding the
+  /// temporary memory budget disables the optimization instead of failing.
   pub(crate) fn build_from_col_chunks(
     chunk_li: &[DataChunk],
     col: usize,
-    ty: SqlType,
-    collation_is_binary: bool,
-    exact_int_hash: bool,
-    build_has_null: bool,
+    cfg: FilterBuildCfg,
   ) -> Result<Self> {
-    if !exact_int_hash && !collation_is_binary {
-      return Ok(Self {
-        body: None,
-        build_has_null,
-        mode: NumericHash::Unified,
-      });
-    }
-    let mode = if exact_int_hash {
+    let mode = if cfg.exact_int_hash {
       NumericHash::ExactInt
     } else {
       NumericHash::Unified
     };
+    let disabled = || Self {
+      body: None,
+      build_has_null: cfg.build_has_null,
+      mode,
+    };
+    if !cfg.exact_int_hash && !cfg.collation_is_binary {
+      return Ok(disabled());
+    }
     let total_rows: usize = chunk_li.iter().map(DataChunk::row_len).sum();
-    let mut hash_li = Vec::with_capacity(total_rows);
+    if total_rows == 0 {
+      return Ok(disabled());
+    }
+    if total_rows <= MAX_BLOOM_KEY_CNT {
+      let bloom_byte = bloom_byte_for_keys(total_rows).unwrap_or(usize::MAX);
+      if bloom_byte > cfg.budget_byte {
+        return Ok(disabled());
+      }
+      let Some(mut builder) = BloomBuilder::with_key_count(total_rows) else {
+        return Ok(disabled());
+      };
+      let mut push = |hash: u64| builder.push_hash(hash);
+      for chunk in chunk_li {
+        if cfg.exact_int_hash {
+          append_col_hashes_exact(chunk, col, cfg.ty, &mut push);
+        } else {
+          append_col_hashes_unified(chunk, col, cfg.ty, &mut push);
+        }
+      }
+      drop(push);
+      let Some(filter) = builder.finish() else {
+        return Ok(disabled());
+      };
+      return Ok(Self {
+        body: Some(FilterBody::Bloom(filter)),
+        build_has_null: cfg.build_has_null,
+        mode,
+      });
+    }
+    let hash_cap = vec_growth_capacity(total_rows);
+    if filter_build_peak_byte(total_rows, hash_cap).is_none_or(|peak| peak > cfg.budget_byte) {
+      return Ok(disabled());
+    }
+    let mut hash_li = Vec::new();
+    let mut push = |hash: u64| hash_li.push(hash);
     for chunk in chunk_li {
-      if exact_int_hash {
-        append_col_hashes_exact(chunk, col, ty, &mut hash_li);
+      if cfg.exact_int_hash {
+        append_col_hashes_exact(chunk, col, cfg.ty, &mut push);
       } else {
-        append_col_hashes_unified(chunk, col, ty, &mut hash_li);
+        append_col_hashes_unified(chunk, col, cfg.ty, &mut push);
       }
     }
-    Self::from_hash_li(hash_li, build_has_null, mode)
+    drop(push);
+    if hash_li.is_empty() {
+      return Ok(disabled());
+    }
+    Self::from_hash_li(hash_li, cfg.build_has_null, mode)
   }
 
   /// Batch probes optional canonical hashes into `out`, returning `false`
@@ -673,12 +719,12 @@ impl RuntimeFilter {
     }
     let body = if hash_li.len() <= MAX_BLOOM_KEY_CNT {
       FilterBody::Bloom(
-        FastLocalBloom::from_hashes(&hash_li)
-          .map_err(|_| Error::Invalid("runtime filter construction failed"))?,
+        BloomFilter::from_hashes(&hash_li)
+          .ok_or(Error::Invalid("runtime filter construction failed"))?,
       )
     } else {
       FilterBody::Bf8(
-        bf8_from_hash_li(&hash_li).ok_or(Error::Invalid("runtime filter construction failed"))?,
+        bf8_from_hash_li(hash_li).ok_or(Error::Invalid("runtime filter construction failed"))?,
       )
     };
     Ok(Self {
@@ -686,5 +732,34 @@ impl RuntimeFilter {
       build_has_null,
       mode,
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use core::mem::size_of;
+
+  use anydb_base::{OwnedDatum, SqlType};
+
+  use super::{DataChunk, FilterBuildCfg, MAX_BLOOM_KEY_CNT, RuntimeFilter};
+  use crate::error::Result;
+
+  #[test]
+  fn bf8_columnar_budget_counts_growth_and_scratch() -> Result<()> {
+    let row_cnt = MAX_BLOOM_KEY_CNT.saturating_add(1);
+    let row_li: Vec<_> = (0..row_cnt)
+      .map(|value| vec![OwnedDatum::Int8(value as i64)])
+      .collect();
+    let chunk = DataChunk::from_row_iter(vec![SqlType::Int8], row_li)?;
+    let cfg = FilterBuildCfg {
+      ty: SqlType::Int8,
+      collation_is_binary: true,
+      exact_int_hash: true,
+      build_has_null: false,
+      budget_byte: row_cnt.saturating_mul(size_of::<u64>()),
+    };
+    let filter = RuntimeFilter::build_from_col_chunks(&[chunk], 0, cfg)?;
+    assert!(!filter.is_enabled());
+    Ok(())
   }
 }

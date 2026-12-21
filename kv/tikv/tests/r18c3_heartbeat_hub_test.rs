@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Tests for r18c3: per-transport keyspace-isolated heartbeat hubs, clean
 //! abort tokens, synchronous timer heap removal, bounded concurrent fan-out,
 //! and starvation-free renewal scheduling.
@@ -45,7 +46,10 @@ use hio::{
   try_spawn_local,
 };
 use prost::Message;
-use support::{H2Server, bootstrap_channel, ok_header, send_unary};
+use support::{
+  H2Server, bootstrap_channel, decode_query_region, ok_header, query_region_resp, send_query_reply,
+  send_unary,
+};
 
 type TestResult = Result<(), Box<dyn Error>>;
 type SharedHub<B> = Rc<RefCell<Option<Rc<TxnHeartbeatHub<B>>>>>;
@@ -110,22 +114,27 @@ async fn spawn_route_pd(store_addr: String, region: PdRegion) -> Result<RoutePd,
     let (rx, tx) = stream.into_split();
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
+    let mut query_head: Option<u32> = None;
     loop {
       let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
         Either::Left(Ok(pair)) => pair,
         Either::Left(Err(_)) | Either::Right(_) => break,
       };
       let header = Some(ok_header());
-      if BatchScanRegionsRequest::decode(raw.as_slice())
-        .is_ok_and(|scan| !scan.range_li.is_empty())
+
+      if let Some(qreq) = decode_query_region(raw.as_slice()) {
+        let resp = query_region_resp(&qreq, vec![region.clone()]);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+        continue;
+      }
+      if BatchScanRegionsRequest::decode(raw.as_slice()).is_ok_and(|scan| !scan.range_li.is_empty())
       {
         let resp = BatchScanRegionsResponse {
           header,
           region_li: vec![region.clone()],
         };
         send_unary(&mut srv, id, &resp).await?;
-      } else if GetRegionRequest::decode(raw.as_slice())
-        .is_ok_and(|req| !req.region_key.is_empty())
+      } else if GetRegionRequest::decode(raw.as_slice()).is_ok_and(|req| !req.region_key.is_empty())
       {
         let resp = GetRegionResponse {
           header,
@@ -472,9 +481,13 @@ fn r18c3_hundred_thousand_short_txns_heap_zero() -> TestResult {
   rt.block_on(async {
     let backend = HubMock::new(b"", b"");
     for start_ts in 1..=100_000_u64 {
-      let mut txn =
-        TiKvTxn::begin_at(backend.clone(), ttl_cfg(30_000), TimeoutBudget::empty(), start_ts)
-          .await?;
+      let mut txn = TiKvTxn::begin_at(
+        backend.clone(),
+        ttl_cfg(30_000),
+        TimeoutBudget::empty(),
+        start_ts,
+      )
+      .await?;
       txn.ensure_primary(b"k");
       txn.rollback().await?;
     }
@@ -544,9 +557,13 @@ fn r18c3_notify_churn_does_not_starve_due_lease() -> TestResult {
     let churn_task = try_spawn_local(async move {
       let mut ts = 1_000_u64;
       while !churn_stop.get() {
-        let short_txn =
-          TiKvTxn::begin_at(churn_backend.clone(), ttl_cfg(30_000), TimeoutBudget::empty(), ts)
-            .await;
+        let short_txn = TiKvTxn::begin_at(
+          churn_backend.clone(),
+          ttl_cfg(30_000),
+          TimeoutBudget::empty(),
+          ts,
+        )
+        .await;
         if let Ok(mut txn) = short_txn {
           txn.ensure_primary(b"short");
           let _ = txn.lock(&[b"short".to_vec()], true).await;

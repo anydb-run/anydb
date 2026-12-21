@@ -129,11 +129,20 @@ impl SetOpPartWriter {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let row_byte = row_work_mem_byte(&row);
+    encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
+    let part = setop_partition(&self.key_buf, self.depth);
+    if row_byte > self.budget {
+      if let Ok(part_u16) = u16::try_from(part) {
+        let chunk = DataChunk::from_owned_row_li(self.out_ty.clone(), vec![row])?;
+        manager
+          .write_run(part_u16, &chunk, RunFilterKind::None, ctx)
+          .await?;
+      }
+      return Ok(());
+    }
     if self.buf_byte.saturating_add(row_byte) > self.budget {
       self.flush_all(manager, ctx).await?;
     }
-    encode_row_key_into(&row, &self.key_col_li, &mut self.key_buf)?;
-    let part = setop_partition(&self.key_buf, self.depth);
     let mut part_byte = self.buf_byte_li.get(part).copied().unwrap_or(0);
     let full = {
       let Some(buf) = self.buf_li.get_mut(part) else {
@@ -198,6 +207,26 @@ impl SetOpPartWriter {
     }
     Ok(())
   }
+}
+
+/// Retained bytes of one buffered spill seed row list.
+fn setop_row_li_byte(row_li: &[DataRow], capacity: usize) -> usize {
+  row_li.iter().fold(
+    capacity.saturating_mul(size_of::<DataRow>()),
+    |used, row| used.saturating_add(row_work_mem_byte(row)),
+  )
+}
+
+/// Retained bytes of a partially read input chunk.
+fn setop_tail_byte(tail: Option<&(DataChunk, usize)>) -> usize {
+  tail.map_or(0, |(chunk, _)| {
+    chunk.byte_len().saturating_add(size_of::<DataChunk>())
+  })
+}
+
+/// Remaining budget for a partition writer after retaining buffered seeds.
+fn setop_writer_budget(budget: usize, retained_byte: usize) -> usize {
+  budget.saturating_sub(retained_byte).max(1)
 }
 
 /// Inputs buffered when switching `SetOpExec` from memory to disk spill.
@@ -278,7 +307,16 @@ impl<B: KvClient> SetOpExec<B> {
     let need_right = self.kind != SetOpKind::Union;
     let (mut left_spill, mut right_spill) = self.acquire_spill_pair(need_right, ctx)?;
     let budget = effective_work_mem(self.work_mem, ctx);
-    let mut left_writer = SetOpPartWriter::new(self.out_ty.clone(), 0, budget);
+    let left_retained = setop_row_li_byte(&seed.left_row_li, seed.left_row_li.capacity())
+      .saturating_add(setop_tail_byte(seed.left_tail.as_ref()));
+    let right_retained = setop_row_li_byte(&seed.right_row_li, seed.right_row_li.capacity())
+      .saturating_add(setop_tail_byte(seed.right_tail.as_ref()));
+    let total_retained = left_retained.saturating_add(right_retained);
+    let mut left_writer = SetOpPartWriter::new(
+      self.out_ty.clone(),
+      0,
+      setop_writer_budget(budget, total_retained),
+    );
     let left_exec = (!seed.left_exhausted).then_some(self.left.as_mut());
     Self::drain_into_writer(
       &mut left_writer,
@@ -295,7 +333,8 @@ impl<B: KvClient> SetOpExec<B> {
       let Some(right_mgr) = right_spill.as_mut() else {
         return Err(Error::WorkMemExceeded);
       };
-      let mut right_writer = SetOpPartWriter::new(self.out_ty.clone(), 0, budget);
+      let right_budget = setop_writer_budget(budget, right_retained);
+      let mut right_writer = SetOpPartWriter::new(self.out_ty.clone(), 0, right_budget);
       Self::drain_into_writer(
         &mut right_writer,
         right_mgr,
@@ -308,6 +347,7 @@ impl<B: KvClient> SetOpExec<B> {
       right_writer.finish(right_mgr, ctx).await?;
     } else {
       // `UNION` merges both inputs into the same hash partitions for dedup.
+      left_writer.budget = setop_writer_budget(budget, right_retained);
       Self::drain_into_writer(
         &mut left_writer,
         &mut left_spill,
@@ -624,5 +664,21 @@ impl<B: KvClient> SetOpExec<B> {
         }
       }
     }
+  }
+}
+
+#[cfg(test)]
+mod setop_spill_tests {
+  use anydb_base::OwnedDatum;
+
+  use super::{setop_row_li_byte, setop_writer_budget};
+
+  #[test]
+  fn seed_rows_and_capacity_share_the_writer_budget() {
+    let row_li = vec![vec![OwnedDatum::Int8(1)]];
+    let retained = setop_row_li_byte(&row_li, 16);
+    assert!(retained > 0);
+    assert_eq!(setop_writer_budget(1_024, retained), 1_024 - retained);
+    assert_eq!(setop_writer_budget(1_024, 4_096), 1);
   }
 }

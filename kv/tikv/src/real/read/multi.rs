@@ -271,7 +271,6 @@ impl TiKvClient {
                 continue;
               }
             };
-            self.record_usage(Some(source.as_str()), None);
             if let Some(error) = resp.region_error {
               let _ = self.region_error(&task.meta, error);
               fallback_li.push(range_idx);
@@ -284,6 +283,7 @@ impl TiKvClient {
             let pair_cnt = u32::try_from(resp.pair_li.len()).unwrap_or(u32::MAX);
             let mut retry = false;
             let mut fatal = None;
+            let mut accepted_cnt = 0_u64;
             for pair in resp.pair_li {
               if pair.error.is_some() {
                 retry = true;
@@ -298,18 +298,21 @@ impl TiKvClient {
               };
               state.cursor = next_key(&pair.key);
               state.out.push(converted);
+              accepted_cnt = accepted_cnt.saturating_add(1);
               if state.out.len() >= usize::try_from(state.limit).unwrap_or(usize::MAX) {
                 state.done = true;
                 break;
               }
             }
+            self.record_extra_read_rows(Some(source.as_str()), None, 0, accepted_cnt);
+            if retry {
+              fallback_li.push(range_idx);
+              continue;
+            }
+            self.record_usage(Some(source.as_str()), None);
             if let Some(error) = fatal {
               state.done = true;
               err_li[range_idx] = Some(error);
-              continue;
-            }
-            if retry {
-              fallback_li.push(range_idx);
               continue;
             }
             if state.done {

@@ -83,8 +83,8 @@ fn r8k4_due_reads_do_not_grow_with_undue_orgs_and_tasks() -> TestResult {
       assert_eq!(done, 4, "only the fixed due tasks may retire");
       assert_eq!(pending, extra, "every undue task must survive");
       assert!(
-        scan_cnt <= (4 + 3) as u64,
-        "due-only drain must stay within fixed pages and probes, got {scan_cnt}"
+        scan_cnt <= (4 + 4) as u64,
+        "due-only drain must stay within fixed pages, probes and one empty confirmation page, got {scan_cnt}"
       );
       if let Some(base) = baseline {
         assert_eq!(

@@ -361,6 +361,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   ///
   /// Returns [`Error::FrameTooLarge`] when the encoded frame exceeds the
   /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
+  #[inline]
   pub fn push_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
     self.ensure_live()?;
     let total = body
@@ -383,8 +384,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
       Some(second) => second,
       None => self.wbuf.as_mut().ok_or(Error::Cancelled)?,
     };
-    wbuf.push(&head[..C::HEAD_LEN]);
-    wbuf.push(body);
+    wbuf.push_pair(&head[..C::HEAD_LEN], body);
     Ok(())
   }
 
@@ -464,6 +464,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
 
   /// Reserves `need` spare bytes in the tail write segment and lends it to an
   /// encoder, which avoids a scratch vector.
+  #[inline]
   pub fn with_tail<R>(&mut self, need: usize, encode: impl FnOnce(&mut RecvBuf) -> R) -> Result<R> {
     self.ensure_live()?;
     self.reserve_out(need);
@@ -500,7 +501,11 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
     loop {
       // Drop a fully consumed staging buffer so subsequent reads return to the
       // zero-copy managed path and an idle channel holds no pooled block.
-      if self.rbuf.as_ref().is_some_and(|rbuf| rbuf.len() == self.rpos) {
+      if self
+        .rbuf
+        .as_ref()
+        .is_some_and(|rbuf| rbuf.len() == self.rpos)
+      {
         self.rbuf = None;
         self.rpos = 0;
       }
@@ -540,7 +545,11 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
       let head = {
         let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
         let head = &rbuf.as_slice()[self.rpos..self.rpos + C::HEAD_LEN];
-        validate_head(C::parse(head, self.cfg.max_frame)?, C::HEAD_LEN, self.cfg.max_frame)?
+        validate_head(
+          C::parse(head, self.cfg.max_frame)?,
+          C::HEAD_LEN,
+          self.cfg.max_frame,
+        )?
       };
       if avail < head.total {
         self.need(head.total).await?;
@@ -627,6 +636,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   }
 
   /// Reclaims consumed bytes and grows the window gradually toward `want`.
+  #[inline]
   fn reserve_read_window(&mut self, want: usize) {
     let Self {
       rbuf,
@@ -639,6 +649,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   }
 
   /// Reclaims consumed bytes and guarantees `cap - len >= need` afterwards.
+  #[inline]
   fn reserve_exact(&mut self, need: usize) {
     let Self {
       rbuf,
@@ -656,6 +667,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   /// bytes; that frame opens the second segment, so a large batch never copies
   /// the first segment into a grown buffer. Once the second segment exists it is
   /// the only append target and grows in place by moving its own bytes.
+  #[inline]
   fn reserve_out(&mut self, need: usize) {
     if let Some(second) = self.wbuf_b.as_mut() {
       grow_segment(second, &self.pool, self.cfg, need);

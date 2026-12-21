@@ -30,8 +30,10 @@ use crate::{
   error::{Error, Result},
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
-  operator::{ExecutorMeta, PhysExec, encode_row_key_into_small, next_boxed},
-  parallel::{ChunkStatus, PARALLEL_MIN_ROWS, ParallelAggRun},
+  operator::{ExecutorMeta, PhysExec, effective_work_mem, encode_row_key_into_small, next_boxed},
+  parallel::{
+    ChunkStatus, PARALLEL_MIN_ROWS, ParallelAggRun, decode_groups, encode_groups,
+  },
   spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
 

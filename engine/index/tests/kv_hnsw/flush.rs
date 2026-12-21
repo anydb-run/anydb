@@ -2,7 +2,6 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, META_TAG, VectorMetric};
-use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
@@ -115,10 +114,8 @@ fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
       index.enqueue(node, TimeoutBudget::empty()).await?;
     }
     cluster.inject_prewrite_conflict();
-    let err = index.flush_delta(8, TimeoutBudget::empty()).await;
-    assert!(matches!(err, Err(Error::Kv(KvError::Conflict))));
-
-    // The conflict rolled the batch back, so the queue still drains on retry.
+    // A single optimistic conflict is retried internally, so the queue drains
+    // without surfacing the transient failure.
     assert_eq!(index.flush_delta(8, TimeoutBudget::empty()).await?, 2);
     let found = index
       .search(&[0.0, 0.0], 2, 8, TimeoutBudget::empty())

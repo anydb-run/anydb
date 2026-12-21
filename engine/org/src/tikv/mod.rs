@@ -26,8 +26,10 @@ use anydb_base::{
 use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 pub use directory::{DB_RESOURCE_PAGE_MAX, DbRename};
+pub use directory::DbRetirePage;
 use ihash::HashMap;
 pub use resource_group::ResourceGroupClient;
+pub use write::OrgDestroyPage;
 
 use crate::{
   auth::{IdentityFuture, IdentityLoader},
@@ -289,6 +291,52 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
     }
     Ok(())
+  }
+
+  /// Scans one bounded prefix page and returns the continuation key when the
+  /// page has more rows.
+  async fn scan_prefix_page(
+    &self,
+    prefix: &[u8],
+    cursor: &[u8],
+    limit: u32,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)> {
+    let end = PrefixRange::new(prefix)
+      .end()
+      .map(<[u8]>::to_vec)
+      .ok_or(Error::CorruptKey)?;
+    let begin = if cursor.is_empty() {
+      prefix.to_vec()
+    } else {
+      cursor.to_vec()
+    };
+    if !begin.starts_with(prefix) || begin >= end {
+      return Err(Error::CorruptKey);
+    }
+    let limit = limit.max(1);
+    let pair_li = self
+      .backend
+      .scan(ScanReq {
+        begin,
+        end,
+        limit,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: REQUEST_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      })
+      .await?;
+    let next_cursor = if pair_li.len() == limit as usize {
+      pair_li.last().map(|(key, _)| next_key(key))
+    } else {
+      None
+    };
+    Ok((pair_li, next_cursor))
   }
 
   /// Commits one mutation list through the shared transaction kernel.

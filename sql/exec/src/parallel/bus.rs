@@ -1,16 +1,31 @@
 //! Cross-core query message transport built on hio queues.
 
 use core::cell::Cell;
+use std::path::PathBuf;
 
 use hio::{
   chan::{MAsyncRx, MAsyncTx, mpmc},
   mesh::{InboxRx, InboxTx, inbox_channel},
 };
 
-use crate::parallel::{plan::ParallelAggDesc, wire::WireChunk};
+use crate::parallel::{hash_join::ParallelJoinDesc, plan::ParallelAggDesc, wire::WireChunk};
 
 /// Capacity of the bounded request queue owned by each SQL worker core.
 pub const PARALLEL_QUEUE_CAP: usize = 8;
+
+/// Capacity of the bounded reply queue owned by each join coordinator core.
+pub(crate) const PARALLEL_REPLY_CAP: usize = 4;
+
+/// Bounded reply sender used by parallel hash join workers.
+pub(crate) type JoinReplyTx = MAsyncTx<mpmc::Ring<ParallelReply>>;
+
+/// Bounded reply receiver used by parallel hash join coordinators.
+pub(crate) type JoinReplyRx = MAsyncRx<mpmc::Ring<ParallelReply>>;
+
+/// Creates the bounded reply channel of one parallel hash join run.
+pub(crate) fn join_reply_channel() -> (JoinReplyTx, JoinReplyRx) {
+  mpmc::bounded_async::<ParallelReply>(PARALLEL_REPLY_CAP)
+}
 
 /// Compact failure kind returned by a peer core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +48,8 @@ pub(crate) enum ParallelJob {
     job_id: u64,
     /// Self-contained aggregate description.
     desc: ParallelAggDesc,
+    /// Optional spill directory owned by the coordinator context.
+    spill_dir: Option<PathBuf>,
     /// Reply channel of the coordinator.
     reply: InboxTx<ParallelReply>,
   },
@@ -43,8 +60,50 @@ pub(crate) enum ParallelJob {
     /// Rows already partitioned for this core.
     chunk: WireChunk,
   },
+  /// Shuffles one encoded batch of partial groups to its final partition.
+  Partial {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+    /// Encoded localized groups owned by this partition.
+    group_bytes: Vec<u8>,
+  },
   /// Returns the local partial groups and drops the job state.
   Finish {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+  },
+  /// Starts one parallel hash join job on the target core.
+  JoinInit {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+    /// Self-contained join description.
+    desc: Box<ParallelJoinDesc>,
+    /// Optional spill directory owned by the coordinator context.
+    spill_dir: Option<PathBuf>,
+    /// Bounded reply channel of the coordinator.
+    reply: JoinReplyTx,
+  },
+  /// Feeds one build-side batch to a join worker.
+  JoinBuild {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+    /// Encoded build batch.
+    chunk: WireChunk,
+  },
+  /// Seals the build side and builds the local join filter/table.
+  JoinBuildDone {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+  },
+  /// Feeds one probe-side batch to a join worker.
+  JoinProbe {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+    /// Encoded probe batch.
+    chunk: WireChunk,
+  },
+  /// Seals the probe side and streams trailing unmatched output.
+  JoinProbeDone {
     /// Coordinator-local job identifier.
     job_id: u64,
   },
@@ -67,11 +126,38 @@ pub(crate) enum ParallelReply {
     worker: usize,
     /// Encoded localized groups owned by this core.
     group_bytes: Vec<u8>,
+    /// Whether this is the last group batch of the current phase.
+    last: bool,
   },
   /// Reports a failed job.
   Error {
     /// Compact failure kind.
     kind: ParallelError,
+  },
+  /// Confirms that a join worker finished its build phase.
+  JoinBuildDone {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+    /// Dense index of the replying worker.
+    worker: usize,
+  },
+  /// Streams one join output batch or marks the end of a request.
+  JoinOut {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+    /// Dense index of the replying worker.
+    worker: usize,
+    /// Encoded output batch when present.
+    chunk: Option<WireChunk>,
+    /// Whether this is the final reply of the current request.
+    last: bool,
+  },
+  /// Returns broadcast build match bits from one join worker.
+  JoinMatched {
+    /// Coordinator-local job identifier.
+    job_id: u64,
+    /// Packed little-endian match bitset in build row order.
+    bits: Vec<u8>,
   },
 }
 

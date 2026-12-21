@@ -104,7 +104,9 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
       "cross-table batch_get single",
     );
     assert_checksum_err(
-      store_a.batch_get(&mut r, &[h1.clone(), h2.clone()], &proj).await,
+      store_a
+        .batch_get(&mut r, &[h1.clone(), h2.clone()], &proj)
+        .await,
       "cross-table batch_get multi",
     );
     assert_checksum_err(
@@ -118,11 +120,15 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
       "cross-table scan",
     );
     assert_checksum_err(
-      store_a.scan_projected_row_li(&mut r, (None, None), 10, &proj).await,
+      store_a
+        .scan_projected_row_li(&mut r, (None, None), 10, &proj)
+        .await,
       "cross-table scan_projected",
     );
     assert_checksum_err(
-      store_a.scan_sparse(&mut r, (None, None), 10, &proj, &[0]).await,
+      store_a
+        .scan_sparse(&mut r, (None, None), 10, &proj, &[0])
+        .await,
       "cross-table scan_sparse",
     );
     r.rollback().await?;
@@ -154,8 +160,14 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     restore.commit().await?;
 
     let mut r = begin(&cluster, SqlTxnCfg::new()).await?;
-    assert_eq!(store_a.get(&mut r, &h1, &proj).await?, Some(text_row(1, "a1")));
-    assert_eq!(store_a.get(&mut r, &h2, &proj).await?, Some(text_row(2, "a2")));
+    assert_eq!(
+      store_a.get(&mut r, &h1, &proj).await?,
+      Some(text_row(1, "a1"))
+    );
+    assert_eq!(
+      store_a.get(&mut r, &h2, &proj).await?,
+      Some(text_row(2, "a2"))
+    );
     r.rollback().await?;
 
     // Same table_id and handle across different Mode A scopes.
@@ -195,7 +207,10 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     mv.commit().await?;
     let mut r = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_eq!(store_a.get(&mut r, &h1, &proj).await?, None);
-    assert_eq!(store_a.get(&mut r, &h3, &proj).await?, Some(text_row(3, "a1")));
+    assert_eq!(
+      store_a.get(&mut r, &h3, &proj).await?,
+      Some(text_row(3, "a1"))
+    );
     r.rollback().await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -206,10 +221,7 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
 fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cases = [
-      ("unindexed", table_meta(None)),
-      ("indexed", indexed_meta()),
-    ];
+    let cases = [("unindexed", table_meta(None)), ("indexed", indexed_meta())];
     for (label, meta) in cases {
       let cluster = MockCluster::new();
       let store = TableStore::new(meta, ColId::new(1))?;
@@ -234,7 +246,9 @@ fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> Te
         // 1. Caller-supplied locked old row fails before mutating anything.
         let mut t = begin(&cluster, SqlTxnCfg::new()).await?;
         assert_tuple_err(
-          store.update_with_old(&mut t, &handle, &row_a(), Some(bad_raw)).await,
+          store
+            .update_with_old(&mut t, &handle, &row_a(), Some(bad_raw))
+            .await,
           &format!("{label}/{fault_name} update_with_old"),
         );
         assert!(t.overlay().is_none_or(|o| o.is_empty()));
@@ -284,50 +298,35 @@ fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> Te
 
       let mut same = begin(&cluster, SqlTxnCfg::new()).await?;
       assert!(store.update(&mut same, &handle, &row_a()).await?);
-      assert!(same.usage_pending().is_zero(), "{label}: same-size delta must be 0");
+      let same_delta = same.usage_pending();
+      assert_eq!(
+        same_delta.storage_byte_delta, 0,
+        "{label}: same-size byte delta must be 0"
+      );
+      assert_eq!(same_delta.write_row_cnt, 1);
       same.commit().await?;
 
       let longer = text_row(1, "alpha-much-longer-value");
       let mut grow = begin(&cluster, SqlTxnCfg::new()).await?;
       assert!(store.update(&mut grow, &handle, &longer).await?);
       let grow_delta = grow.usage_pending();
-      let grow_obj = grow_delta
-        .object_li
-        .iter()
-        .find(|o| o.key == key)
-        .ok_or("missing grow usage")?;
-      assert!(
-        grow_obj.after.as_ref().ok_or("after")?.byte
-          > grow_obj.before.as_ref().ok_or("before")?.byte
-      );
+      assert!(grow_delta.storage_byte_delta > 0);
+      assert_eq!(grow_delta.write_row_cnt, 1);
       grow.commit().await?;
 
       let shorter = text_row(1, "a");
       let mut shrink = begin(&cluster, SqlTxnCfg::new()).await?;
       assert!(store.update(&mut shrink, &handle, &shorter).await?);
       let shrink_delta = shrink.usage_pending();
-      let shrink_obj = shrink_delta
-        .object_li
-        .iter()
-        .find(|o| o.key == key)
-        .ok_or("missing shrink usage")?;
-      assert!(
-        shrink_obj.after.as_ref().ok_or("after")?.byte
-          < shrink_obj.before.as_ref().ok_or("before")?.byte
-      );
-      let final_after_byte = shrink_obj.after.as_ref().ok_or("after")?.byte;
+      assert!(shrink_delta.storage_byte_delta < 0);
+      assert_eq!(shrink_delta.write_row_cnt, 1);
       shrink.commit().await?;
 
       let mut del = begin(&cluster, SqlTxnCfg::new()).await?;
       assert!(store.delete(&mut del, &handle).await?);
       let del_delta = del.usage_pending();
-      let del_obj = del_delta
-        .object_li
-        .iter()
-        .find(|o| o.key == key)
-        .ok_or("missing delete usage")?;
-      assert_eq!(del_obj.before.as_ref().ok_or("before")?.byte, final_after_byte);
-      assert!(del_obj.after.is_none());
+      assert!(del_delta.storage_byte_delta < 0);
+      assert_eq!(del_delta.write_row_cnt, 1);
       del.commit().await?;
 
       let mut check = begin(&cluster, SqlTxnCfg::new()).await?;

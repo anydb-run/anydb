@@ -14,7 +14,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlKind, DdlQueue,
-  Error as DdlError, load_table, shard_of, table_range, validate_range,
+  Error as DdlError, extent_range, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::Handle;
 use anydb_kv::{CdcPollReq, CdcSource, KeyspaceCodec, KvError, MIN_PHYSICAL_TABLE_ID};
@@ -90,6 +90,12 @@ fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
   bad[0] = b'x';
   assert!(validate_range(&bad, &end, 1024).is_err());
   assert!(validate_range(&start, b"v", 1024).is_err());
+  let extent = extent_range(1024, 1088);
+  assert!(validate_range(&extent.0, &extent.1, 1024).is_ok());
+  let wide = extent_range(1024, 1344);
+  assert!(validate_range(&wide.0, &wide.1, 1024).is_err());
+  let partial = extent_range(1024, 1089);
+  assert!(validate_range(&partial.0, &partial.1, 1024).is_err());
   Ok(())
 }
 

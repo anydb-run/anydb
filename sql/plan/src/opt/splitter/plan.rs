@@ -109,21 +109,6 @@ pub enum PartialAggKind {
   PlainList,
 }
 
-impl PartialAggKind {
-  /// Partial output column order.
-  pub const fn output_order(self) -> &'static [PartialColumn] {
-    match self {
-      Self::Avg => &[PartialColumn::Count, PartialColumn::Sum],
-      Self::VarPop | Self::VarSamp => &[
-        PartialColumn::Count,
-        PartialColumn::Sum,
-        PartialColumn::Variance,
-      ],
-      Self::Plain(_) | Self::PlainList => &[PartialColumn::Sum],
-    }
-  }
-}
-
 /// One column of a partial aggregate result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartialColumn {

@@ -357,10 +357,22 @@ impl DpCtx<'_> {
     let mut cost = left.cost + right.cost + join_cost(kind, build_rows, probe_rows, row_cnt);
     let mut use_index_join = false;
     if sub.count_ones() == 1 && edge_stat.pk_lookup_left {
-      use_index_join |= relax_lookup(&mut cost, right.row_cnt, left.row_cnt, edge_stat.pk_lookup_left_sel, right.cost);
+      use_index_join |= relax_lookup(
+        &mut cost,
+        right.row_cnt,
+        left.row_cnt,
+        edge_stat.pk_lookup_left_sel,
+        right.cost,
+      );
     }
     if other.count_ones() == 1 && edge_stat.pk_lookup_right {
-      use_index_join |= relax_lookup(&mut cost, left.row_cnt, right.row_cnt, edge_stat.pk_lookup_right_sel, left.cost);
+      use_index_join |= relax_lookup(
+        &mut cost,
+        left.row_cnt,
+        right.row_cnt,
+        edge_stat.pk_lookup_right_sel,
+        left.cost,
+      );
     }
     let mask = sub | other;
     if self.plan_li[mask].is_some_and(|idx| cost >= self.arena[idx].cost) {
@@ -414,11 +426,24 @@ impl DpCtx<'_> {
     }
     while comp_li.len() > 1 {
       comp_li.sort_unstable_by(|&a, &b| self.arena[b].row_cnt.total_cmp(&self.arena[a].row_cnt));
-      let (Some(a), Some(b)) = (comp_li.pop(), comp_li.pop()) else { break };
-      let (l_idx, r_idx) = if self.arena[a].row_cnt <= self.arena[b].row_cnt { (a, b) } else { (b, a) };
+      let (Some(a), Some(b)) = (comp_li.pop(), comp_li.pop()) else {
+        break;
+      };
+      let (l_idx, r_idx) = if self.arena[a].row_cnt <= self.arena[b].row_cnt {
+        (a, b)
+      } else {
+        (b, a)
+      };
       let (left, right) = (&self.arena[l_idx], &self.arena[r_idx]);
       let row_cnt = (left.row_cnt * right.row_cnt).max(1.0);
-      let cost = left.cost + right.cost + join_cost(JoinKindPlan::NestedLoopJoin, left.row_cnt, right.row_cnt, row_cnt);
+      let cost = left.cost
+        + right.cost
+        + join_cost(
+          JoinKindPlan::NestedLoopJoin,
+          left.row_cnt,
+          right.row_cnt,
+          row_cnt,
+        );
       comp_li.push(self.arena.len());
       self.arena.push(DpNode {
         kind: JoinKindPlan::NestedLoopJoin,
@@ -445,9 +470,20 @@ pub fn index_lookup_join_cost(outer_rows: f64, leaf_rows: f64, sel: f64) -> f64 
   outer + fetched * 4.0 + rpc_rounds * 2.0
 }
 
-fn relax_lookup(cost: &mut f64, outer_rows: f64, leaf_rows: f64, sel: f64, outer_cost: f64) -> bool {
+fn relax_lookup(
+  cost: &mut f64,
+  outer_rows: f64,
+  leaf_rows: f64,
+  sel: f64,
+  outer_cost: f64,
+) -> bool {
   let cand = outer_cost + index_lookup_join_cost(outer_rows, leaf_rows, sel);
-  if cand < *cost { *cost = cand; true } else { false }
+  if cand < *cost {
+    *cost = cand;
+    true
+  } else {
+    false
+  }
 }
 
 fn dynamic(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> (JoinPlan, DpStat) {
@@ -575,7 +611,11 @@ impl EdgeStat {
 
 /// Combined key facts of every edge between two subsets using pre-sorted
 /// bitmask entries without heap allocation or inner sorting.
-fn edge_between_bits(edge_li: &[EdgeBit<'_>], left_mask: usize, right_mask: usize) -> Option<EdgeStat> {
+fn edge_between_bits(
+  edge_li: &[EdgeBit<'_>],
+  left_mask: usize,
+  right_mask: usize,
+) -> Option<EdgeStat> {
   let mut stat = EdgeStat::new();
   let mut found = false;
   let (mut left_seen, mut right_seen) = (0u64, 0u64);
@@ -637,7 +677,10 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
       let next_ordered = rel_li.get(next).is_some_and(|stat| stat.ordered);
       let next_row_cnt = rel_li.get(next).map_or(1.0, |stat| stat.row_cnt);
       let row_cnt = (plan.row_cnt * next_row_cnt * edge_stat.selectivity).max(1.0);
-      let (build, probe) = (plan.row_cnt.min(next_row_cnt), plan.row_cnt.max(next_row_cnt));
+      let (build, probe) = (
+        plan.row_cnt.min(next_row_cnt),
+        plan.row_cnt.max(next_row_cnt),
+      );
       let kind = choose_join_kind(
         edge_stat.has_equi,
         plan_ordered(&plan, rel_li),
@@ -647,7 +690,10 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
         row_cnt,
       );
       let cost = join_cost(kind, build, probe, row_cnt);
-      if best.as_ref().is_none_or(|(_, _, _, best_cost, ..)| cost < *best_cost) {
+      if best
+        .as_ref()
+        .is_none_or(|(_, _, _, best_cost, ..)| cost < *best_cost)
+      {
         best = Some((next, kind, row_cnt, cost, edge_stat));
       }
     }
@@ -655,8 +701,21 @@ fn greedy(rel_li: &[RelStat], edge_li: &[JoinEdge]) -> JoinPlan {
       if let Some(index) = used.iter().position(|flag| !flag) {
         let leaf = JoinPlan::leaf(index, rel_li[index], ReorderAlgorithm::Greedy);
         let row_cnt = (plan.row_cnt * leaf.row_cnt).max(1.0);
-        let cost = plan.cost + join_cost(JoinKindPlan::NestedLoopJoin, plan.row_cnt, leaf.row_cnt, row_cnt);
-        plan = pair_greedy_plan(plan, leaf, JoinKindPlan::NestedLoopJoin, cost, row_cnt, None);
+        let cost = plan.cost
+          + join_cost(
+            JoinKindPlan::NestedLoopJoin,
+            plan.row_cnt,
+            leaf.row_cnt,
+            row_cnt,
+          );
+        plan = pair_greedy_plan(
+          plan,
+          leaf,
+          JoinKindPlan::NestedLoopJoin,
+          cost,
+          row_cnt,
+          None,
+        );
         used[index] = true;
         joined += 1;
       }
@@ -758,9 +817,23 @@ fn choose_join_kind(
   if !(left_ordered && right_ordered) {
     return JoinKindPlan::HashJoin;
   }
-  let hash = join_cost(JoinKindPlan::HashJoin, build_row_cnt, probe_row_cnt, out_row_cnt);
-  let merge = join_cost(JoinKindPlan::MergeJoin, build_row_cnt, probe_row_cnt, out_row_cnt);
-  if merge < hash { JoinKindPlan::MergeJoin } else { JoinKindPlan::HashJoin }
+  let hash = join_cost(
+    JoinKindPlan::HashJoin,
+    build_row_cnt,
+    probe_row_cnt,
+    out_row_cnt,
+  );
+  let merge = join_cost(
+    JoinKindPlan::MergeJoin,
+    build_row_cnt,
+    probe_row_cnt,
+    out_row_cnt,
+  );
+  if merge < hash {
+    JoinKindPlan::MergeJoin
+  } else {
+    JoinKindPlan::HashJoin
+  }
 }
 
 /// Hash-join work estimate over build, probe and output row counts.
@@ -769,9 +842,16 @@ fn choose_join_kind(
 /// materialization), emission cost per output row, and a gentle logarithmic
 /// probe penalty once the build table exceeds L2-cache scale.
 pub(crate) fn hash_join_work(build_row_cnt: f64, probe_row_cnt: f64, out_row_cnt: f64) -> f64 {
-  let (build, probe, out) = (build_row_cnt.max(1.0), probe_row_cnt.max(1.0), out_row_cnt.max(1.0));
-  let probe_factor =
-    if build > 4_096.0 { 0.05_f64.mul_add((build / 4_096.0).log2(), 1.0) } else { 1.0 };
+  let (build, probe, out) = (
+    build_row_cnt.max(1.0),
+    probe_row_cnt.max(1.0),
+    out_row_cnt.max(1.0),
+  );
+  let probe_factor = if build > 4_096.0 {
+    0.05_f64.mul_add((build / 4_096.0).log2(), 1.0)
+  } else {
+    1.0
+  };
   2.0_f64.mul_add(build, probe_factor.mul_add(probe, 0.25 * out))
 }
 
@@ -785,8 +865,14 @@ fn join_cost(kind: JoinKindPlan, build_row_cnt: f64, probe_row_cnt: f64, out_row
 }
 
 /// Runtime filter hint of one chosen hash join.
-fn hash_join_hint(kind: JoinKindPlan, edge: Option<&JoinEdge>, build_row_cnt: f64) -> Option<RuntimeFilterHint> {
-  if kind != JoinKindPlan::HashJoin { return None; }
+fn hash_join_hint(
+  kind: JoinKindPlan,
+  edge: Option<&JoinEdge>,
+  build_row_cnt: f64,
+) -> Option<RuntimeFilterHint> {
+  if kind != JoinKindPlan::HashJoin {
+    return None;
+  }
   let edge = edge?;
   Some(RuntimeFilterHint {
     kind: RuntimeFilterKind::HashJoinBuild,

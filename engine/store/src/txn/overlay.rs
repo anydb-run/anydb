@@ -10,7 +10,7 @@
 use std::mem::take;
 
 use anydb_index::{Handle, IndexEntry, IndexSpec};
-use anydb_kv::{KvClient, TxnMode};
+use anydb_kv::{KvClient, MutationEntry, TxnMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -215,6 +215,28 @@ impl<B: KvClient> SqlTxn<B> {
     self.guard()?;
     self.push_overlay(key, Some(value.to_vec()), Some(assertion));
     Ok(())
+  }
+
+  /// Buffers one lock-only mutation with a prewrite assertion.
+  ///
+  /// The mutation never writes a value and is recorded directly in the KV
+  /// buffer, so callers stage it only at a commit or autocommit boundary where
+  /// a later savepoint rollback cannot discard it independently.
+  pub fn lock_with_assertion(&mut self, key: &[u8], assertion: Assertion) -> Result<()> {
+    self.guard()?;
+    let primary = self
+      .txn
+      .state()
+      .primary
+      .clone()
+      .unwrap_or_else(|| key.to_vec());
+    self
+      .txn
+      .record_mutation_li(
+        vec![MutationEntry::lock(key).with_assertion(assertion)],
+        &primary,
+      )
+      .map_err(Error::from)
   }
 
   /// Buffers one delete at the current savepoint depth.

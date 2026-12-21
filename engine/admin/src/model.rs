@@ -1,30 +1,20 @@
 //! Protocol-neutral control-plane data models and authorization identity.
 
-use core::{cmp::Ordering, fmt, result};
-use std::iter::repeat_n;
-
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, Tso, UserId};
 use anydb_org::{DbResourceEntry, DbResourceState, OrgMeta, OrgRole, UserRecord};
 use itoa::Buffer;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
+use serde::{Deserialize, Serialize};
 
 use crate::{
   error::{Error, Result},
   rule::{
-    bill::{
-      BillRow, MoneyView, STATUS_PENDING, STATUS_PRICED, STATUS_ZERO, UserBillView,
-      canonical_decimal, check_bill, check_payment, decimal_is_zero, parse_nonzero_u64,
-      valid_month,
-    },
+    bill::{parse_nonzero_u64, valid_month},
     usage::{DetailView, ManifestView, as_of_month_matches, closes_month},
   },
 };
 
 mod billing;
-pub use billing::{
-  Bill, BillEntryRow, BillStatus, Payment, PaymentEntryRow, UsageDetailRow, UsageManifestRow,
-  UserBill,
-};
+pub use billing::{UsageDetailRow, UsageManifestRow};
 
 /// Trusted identity captured from an authenticated management session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -261,35 +251,6 @@ pub struct MutationCommit {
   pub commit_ts: Option<Tso>,
 }
 
-/// CPU group definition row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CpuGroup {
-  /// Positive CPU group identifier.
-  pub group_id: u32,
-  /// Per-statement CPU limit in milliseconds.
-  pub cpu_ms: u32,
-}
-
-/// Organization CPU group grant row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OrgCpuGroup {
-  /// Organization identifier.
-  pub org_id: u64,
-  /// Granted CPU group identifier.
-  pub group_id: u32,
-}
-
-/// User CPU group selection row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserCpuGroup {
-  /// Organization identifier.
-  pub org_id: u64,
-  /// User identifier.
-  pub user_id: u64,
-  /// Selected CPU group identifier.
-  pub group_id: u32,
-}
-
 /// Management account freeze marker row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountFrozen {
@@ -330,38 +291,37 @@ impl UsageGapStatus {
   }
 }
 
-/// Cumulative usage counters for one database or user within a UTC month.
+/// Cumulative raw counters for one database or user within a UTC month.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct UsageReading {
   /// Exclusive upper bound of the reading in UTC milliseconds.
   pub as_of_ms: u64,
-  /// Cumulative CPU time in microseconds.
-  pub cpu_us: u128,
+  /// Committed user rows read from storage.
+  pub read_row_cnt: u64,
+  /// Committed user rows written to storage.
+  pub write_row_cnt: u64,
   /// Closing live logical storage bytes.
   pub storage_byte: u64,
-  /// Cumulative logical storage occupancy in byte-days.
-  pub storage_byte_day: u128,
   /// Source confirmation completeness.
   #[serde(default)]
   pub gap: UsageGapStatus,
 }
 
 impl UsageReading {
-  /// Builds one reading from raw nanoseconds and byte-ms counters.
+  /// Builds one reading from the three raw counters.
   #[must_use]
   pub const fn from_cumulative(
     as_of_ms: u64,
-    cpu_ns: u128,
+    read_row_cnt: u64,
+    write_row_cnt: u64,
     storage_byte: u64,
-    storage_byte_ms: u128,
   ) -> Self {
-    const DAY_MS: u128 = 86_400_000;
     Self {
       as_of_ms,
-      cpu_us: cpu_ns / 1_000,
+      read_row_cnt,
+      write_row_cnt,
       storage_byte,
-      storage_byte_day: storage_byte_ms / DAY_MS,
       gap: UsageGapStatus::Confirmed,
     }
   }
@@ -384,17 +344,17 @@ impl UsageReading {
       if share.as_of_ms != total.as_of_ms {
         return Err(Error::Snapshot);
       }
-      total.cpu_us = total
-        .cpu_us
-        .checked_add(share.cpu_us)
+      total.read_row_cnt = total
+        .read_row_cnt
+        .checked_add(share.read_row_cnt)
+        .ok_or(Error::Snapshot)?;
+      total.write_row_cnt = total
+        .write_row_cnt
+        .checked_add(share.write_row_cnt)
         .ok_or(Error::Snapshot)?;
       total.storage_byte = total
         .storage_byte
         .checked_add(share.storage_byte)
-        .ok_or(Error::Snapshot)?;
-      total.storage_byte_day = total
-        .storage_byte_day
-        .checked_add(share.storage_byte_day)
         .ok_or(Error::Snapshot)?;
       total.gap = total.gap.merge(share.gap);
     }
@@ -488,39 +448,6 @@ impl UsageDetail {
   }
 }
 
-/// Version stamp linking one bill row to a confirmed usage manifest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UsageVersion {
-  /// Upstream source identifier.
-  pub source: u64,
-  /// Organization identifier.
-  pub org: u64,
-  /// UTC billing month (`YYYYMM`).
-  pub month: u32,
-  /// Manifest cutoff in UTC milliseconds.
-  pub as_of_ms: u64,
-  /// Manifest publication revision.
-  #[serde(default)]
-  pub revision: u64,
-}
-
-impl UsageVersion {
-  /// Validates the version stamp against `org` and `month`.
-  pub fn check(&self, org: u64, month: u32) -> Result<()> {
-    if org == 0
-      || self.source == 0
-      || self.org != org
-      || self.month != month
-      || !valid_month(month)
-      || !as_of_month_matches(self.as_of_ms, month)
-    {
-      return Err(Error::Snapshot);
-    }
-    Ok(())
-  }
-}
-
 /// Canonical field key `<engine>:<db_id>` for usage and bill rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageField {
@@ -553,119 +480,3 @@ impl UsageField {
     })
   }
 }
-
-/// Lossless non-negative fixed-point decimal rendered without exponent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Decimal(String);
-
-impl Decimal {
-  /// Parses and canonicalizes a decimal string.
-  pub fn new(raw: impl AsRef<str>) -> Result<Self> {
-    canonical_decimal(raw.as_ref())
-      .map(Self)
-      .ok_or(Error::Snapshot)
-  }
-
-  /// Returns canonical text.
-  #[must_use]
-  pub fn as_str(&self) -> &str {
-    &self.0
-  }
-
-  /// Whether this decimal equals zero.
-  #[must_use]
-  pub fn is_zero(&self) -> bool {
-    decimal_is_zero(&self.0)
-  }
-
-  /// Adds two canonical decimals without loss of precision.
-  pub fn checked_add(&self, other: &Self) -> Option<Self> {
-    let (a_int, a_frac) = self.0.split_once('.').unwrap_or((&self.0, ""));
-    let (b_int, b_frac) = other.0.split_once('.').unwrap_or((&other.0, ""));
-    let scale = a_frac.len().max(b_frac.len());
-    let int_len = a_int.len().max(b_int.len());
-    let pad = |int_part: &str, frac_part: &str| {
-      let mut out = Vec::with_capacity(int_len + scale);
-      out.extend(repeat_n(0_u8, int_len - int_part.len()));
-      out.extend(int_part.bytes().map(|b| b - b'0'));
-      out.extend(frac_part.bytes().map(|b| b - b'0'));
-      out.extend(repeat_n(0_u8, scale - frac_part.len()));
-      out
-    };
-    let a = pad(a_int, a_frac);
-    let b = pad(b_int, b_frac);
-    let mut sum = vec![0_u8; int_len + scale + 1];
-    let mut carry = 0_u8;
-    for idx in (0..a.len()).rev() {
-      let total = a[idx] + b[idx] + carry;
-      sum[idx + 1] = total % 10;
-      carry = total / 10;
-    }
-    sum[0] = carry;
-    let digits: String = sum.into_iter().map(|d| char::from(b'0' + d)).collect();
-    let split = int_len + 1;
-    let text = if scale == 0 {
-      digits
-    } else {
-      [&digits[..split], ".", &digits[split..]].concat()
-    };
-    canonical_decimal(&text).map(Self)
-  }
-}
-
-impl fmt::Display for Decimal {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-
-impl Decimal {
-  /// Compares two canonical fixed-point decimals by numeric value.
-  fn cmp_numeric(&self, other: &Self) -> Ordering {
-    let (a_int, a_frac) = self.0.split_once('.').unwrap_or((&self.0, ""));
-    let (b_int, b_frac) = other.0.split_once('.').unwrap_or((&other.0, ""));
-    a_int
-      .len()
-      .cmp(&b_int.len())
-      .then_with(|| a_int.as_bytes().cmp(b_int.as_bytes()))
-      .then_with(|| a_frac.as_bytes().cmp(b_frac.as_bytes()))
-  }
-}
-
-impl Ord for Decimal {
-  fn cmp(&self, other: &Self) -> Ordering {
-    self.cmp_numeric(other)
-  }
-}
-
-impl PartialOrd for Decimal {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(Ord::cmp(self, other))
-  }
-}
-
-impl Serialize for Decimal {
-  fn serialize<S: Serializer>(&self, serializer: S) -> result::Result<S::Ok, S::Error> {
-    serializer.serialize_str(&self.0)
-  }
-}
-
-impl<'de> Deserialize<'de> for Decimal {
-  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> result::Result<Self, D::Error> {
-    let raw = String::deserialize(deserializer)?;
-    let canonical =
-      canonical_decimal(&raw).ok_or_else(|| DeError::custom("invalid fixed-point decimal"))?;
-    Ok(Self(canonical))
-  }
-}
-
-/// Currency and exact amount pair.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Money {
-  /// Three-letter uppercase ISO currency code.
-  pub currency: String,
-  /// Canonical non-negative decimal amount.
-  pub amount: Decimal,
-}
-

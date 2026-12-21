@@ -14,7 +14,9 @@ use super::{
   UsageCounts, and_expr_li, compute_plan_width, expr_has_subquery, expr_max_outer_depth,
   inner_subtree_clean, rebuild_inner, remap_corr_expr, rewrite_expr, strip_inner_filters,
 };
-use crate::ir::{AggFunc, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, Slot, SubqueryRef};
+use crate::ir::{
+  AggFunc, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, Slot, SubqueryRef,
+};
 
 const MAX_WRAPPER_DEPTH: usize = 128;
 
@@ -40,7 +42,10 @@ pub(super) fn lower_scalar_agg(
 ) -> Option<(PlanId, usize, ExprId)> {
   let mut cur = sub_ref.plan;
   let proj_target = if let PlanNode::Project { input, item_li } = plan.node(cur)?.clone() {
-    let [single] = plan.project_item_li.get(item_li.start as usize..item_li.end as usize)? else {
+    let [single] = plan
+      .project_item_li
+      .get(item_li.start as usize..item_li.end as usize)?
+    else {
       return None;
     };
     cur = input;
@@ -93,17 +98,22 @@ pub(super) fn lower_scalar_agg(
     if expr_has_subquery(plan, pred) || expr_max_outer_depth(plan, pred) != 1 {
       return None;
     }
-    let Some(ExprNode::Binary { op: BinaryOp::Eq, left: lhs, right: rhs }) =
-      plan.expr_node_li.get(pred.index()).cloned()
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: lhs,
+      right: rhs,
+    }) = plan.expr_node_li.get(pred.index()).cloned()
     else {
       return None;
     };
-    let (inner_e, outer_e) =
-      match (expr_max_outer_depth(plan, lhs) > 0, expr_max_outer_depth(plan, rhs) > 0) {
-        (false, true) => (lhs, rhs),
-        (true, false) => (rhs, lhs),
-        _ => return None,
-      };
+    let (inner_e, outer_e) = match (
+      expr_max_outer_depth(plan, lhs) > 0,
+      expr_max_outer_depth(plan, rhs) > 0,
+    ) {
+      (false, true) => (lhs, rhs),
+      (true, false) => (rhs, lhs),
+      _ => return None,
+    };
     let Some(ExprNode::Column(slot)) = plan.expr_node_li.get(inner_e.index()) else {
       return None;
     };
@@ -111,11 +121,14 @@ pub(super) fn lower_scalar_agg(
     if slot as usize >= inner_w {
       return None;
     }
-    let g_idx = group_slots.iter().position(|&s| s == slot).unwrap_or_else(|| {
-      group_slots.push(slot);
-      group_exprs.push(inner_e);
-      group_slots.len() - 1
-    });
+    let g_idx = group_slots
+      .iter()
+      .position(|&s| s == slot)
+      .unwrap_or_else(|| {
+        group_slots.push(slot);
+        group_exprs.push(inner_e);
+        group_slots.len() - 1
+      });
     eq_pairs.push((g_idx, outer_e));
   }
   let clean_inner = rebuild_inner(plan, inner_base, &local_li, counts)?;
@@ -144,8 +157,15 @@ pub(super) fn lower_scalar_agg(
     on_li.push(
       plan
         .push_expr(
-          ExprNode::Binary { op: BinaryOp::Eq, left: rem_outer, right: r_col },
-          ExprTy { sql_type: SqlType::Bool, nullable: true },
+          ExprNode::Binary {
+            op: BinaryOp::Eq,
+            left: rem_outer,
+            right: r_col,
+          },
+          ExprTy {
+            sql_type: SqlType::Bool,
+            nullable: true,
+          },
         )
         .ok()?,
     );
@@ -165,15 +185,27 @@ pub(super) fn lower_scalar_agg(
     ScalarAggTarget::Bare { agg_ty, .. } | ScalarAggTarget::Wrapped { agg_ty, .. } => *agg_ty,
   };
   let col_ty = if is_count {
-    ExprTy { sql_type: SqlType::Int8, nullable: true }
+    ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: true,
+    }
   } else {
-    ExprTy { sql_type: orig_agg_ty.sql_type, nullable: true }
+    ExprTy {
+      sql_type: orig_agg_ty.sql_type,
+      nullable: true,
+    }
   };
   let col_expr = plan.push_expr(ExprNode::Column(agg_slot), col_ty).ok()?;
   // Empty groups evaluate COUNT to 0, whereas SUM/AVG/MIN/MAX propagate NULL.
   let base_repl = if is_count {
     let zero = plan
-      .push_expr(ExprNode::Int8(0), ExprTy { sql_type: SqlType::Int8, nullable: false })
+      .push_expr(
+        ExprNode::Int8(0),
+        ExprTy {
+          sql_type: SqlType::Int8,
+          nullable: false,
+        },
+      )
       .ok()?;
     let start = u32::try_from(plan.expr_arg_li.len()).ok()?;
     plan.expr_arg_li.push(col_expr);
@@ -182,7 +214,10 @@ pub(super) fn lower_scalar_agg(
     plan
       .push_expr(
         ExprNode::Coalesce(start..end),
-        ExprTy { sql_type: SqlType::Int8, nullable: false },
+        ExprTy {
+          sql_type: SqlType::Int8,
+          nullable: false,
+        },
       )
       .ok()?
   } else {
@@ -190,15 +225,15 @@ pub(super) fn lower_scalar_agg(
   };
   let repl = match target {
     ScalarAggTarget::Bare { .. } => base_repl,
-    ScalarAggTarget::Wrapped { agg_item_idx, expr, .. } => {
-      rewrite_expr(plan, expr, &|p, en, _| match en {
-        ExprNode::Param(s) => match p.slot_li.get(*s as usize) {
-          Some(Slot::Aggregate(idx)) if *idx == agg_item_idx => Some(base_repl),
-          _ => None,
-        },
+    ScalarAggTarget::Wrapped {
+      agg_item_idx, expr, ..
+    } => rewrite_expr(plan, expr, &|p, en, _| match en {
+      ExprNode::Param(s) => match p.slot_li.get(*s as usize) {
+        Some(Slot::Aggregate(idx)) if *idx == agg_item_idx => Some(base_repl),
         _ => None,
-      })?
-    }
+      },
+      _ => None,
+    })?,
   };
   Some((join_id, cur_w + group_len + agg_refs.len(), repl))
 }
@@ -218,13 +253,19 @@ fn resolve_scalar_agg_target(
     ExprNode::Param(s) => match plan.slot_li.get(*s as usize)? {
       Slot::Aggregate(idx) => {
         let agg_pos = agg_refs.iter().position(|&r| r == *idx)?;
-        return Some(ScalarAggTarget::Bare { agg_pos, agg_ty: plan.expr_ty(expr) });
+        return Some(ScalarAggTarget::Bare {
+          agg_pos,
+          agg_ty: plan.expr_ty(expr),
+        });
       }
       _ => return None,
     },
     ExprNode::Column(c) => {
       let agg_pos = usize::try_from(*c).ok().filter(|&p| p < agg_refs.len())?;
-      return Some(ScalarAggTarget::Bare { agg_pos, agg_ty: plan.expr_ty(expr) });
+      return Some(ScalarAggTarget::Bare {
+        agg_pos,
+        agg_ty: plan.expr_ty(expr),
+      });
     }
     _ => {}
   }
@@ -233,7 +274,11 @@ fn resolve_scalar_agg_target(
   }
   let agg_item_idx = agg_refs[0];
   let agg_ty = validate_wrapper_expr(plan, expr, agg_item_idx)?;
-  Some(ScalarAggTarget::Wrapped { agg_item_idx, agg_ty, expr })
+  Some(ScalarAggTarget::Wrapped {
+    agg_item_idx,
+    agg_ty,
+    expr,
+  })
 }
 
 /// Validates that `root` is a pure deterministic scalar expression referencing
@@ -245,7 +290,12 @@ fn validate_wrapper_expr(plan: &PlanIr, root: ExprId, expected_agg_idx: u32) -> 
     if depth > MAX_WRAPPER_DEPTH {
       return None;
     }
-    if plan.expr_set_returning_li.get(id.index()).copied().unwrap_or(false) {
+    if plan
+      .expr_set_returning_li
+      .get(id.index())
+      .copied()
+      .unwrap_or(false)
+    {
       return None;
     }
     let next_depth = depth + 1;
@@ -291,7 +341,9 @@ fn validate_wrapper_expr(plan: &PlanIr, root: ExprId, expected_agg_idx: u32) -> 
         stack.push((*right, next_depth));
       }
       ExprNode::Coalesce(range) => {
-        let args = plan.expr_arg_li.get(range.start as usize..range.end as usize)?;
+        let args = plan
+          .expr_arg_li
+          .get(range.start as usize..range.end as usize)?;
         if args.is_empty() {
           return None;
         }
@@ -300,7 +352,9 @@ fn validate_wrapper_expr(plan: &PlanIr, root: ExprId, expected_agg_idx: u32) -> 
         }
       }
       ExprNode::Case { when_li, default } => {
-        let pairs = plan.expr_arg_li.get(when_li.start as usize..when_li.end as usize)?;
+        let pairs = plan
+          .expr_arg_li
+          .get(when_li.start as usize..when_li.end as usize)?;
         if pairs.len() % 2 != 0 {
           return None;
         }
@@ -309,11 +363,16 @@ fn validate_wrapper_expr(plan: &PlanIr, root: ExprId, expected_agg_idx: u32) -> 
           stack.push((arg, next_depth));
         }
       }
-      ExprNode::FuncCall { id: func_id, arg_li } => {
+      ExprNode::FuncCall {
+        id: func_id,
+        arg_li,
+      } => {
         if !func_id.is_pure_total() {
           return None;
         }
-        let args = plan.expr_arg_li.get(arg_li.start as usize..arg_li.end as usize)?;
+        let args = plan
+          .expr_arg_li
+          .get(arg_li.start as usize..arg_li.end as usize)?;
         for &arg in args {
           stack.push((arg, next_depth));
         }

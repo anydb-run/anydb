@@ -130,6 +130,8 @@ fn database_round_trip_canonical_value() -> Result<(), Box<dyn Error>> {
     max_conn: 40,
     is_template: false,
     allow_connections: true,
+    phys_extent_li: Vec::new(),
+    phys_alloc_cursor: 0,
   };
   assert_eq!(DatabaseMeta::decode(&db.encode()?)?, db);
   Ok(())
@@ -158,6 +160,8 @@ fn base_database() -> DatabaseMeta {
     max_conn: 0,
     is_template: false,
     allow_connections: true,
+    phys_extent_li: Vec::new(),
+    phys_alloc_cursor: 0,
   }
 }
 
@@ -184,8 +188,11 @@ fn database_legacy_bytes_without_flags_are_rejected() -> Result<(), Box<dyn Erro
 #[test]
 fn database_reserved_flag_bits_are_rejected() -> Result<(), Box<dyn Error>> {
   let mut raw = base_database().encode()?;
-  let last = raw.len() - 1;
-  raw[last] |= 0b0000_0100;
+  let flags_pos = raw
+    .len()
+    .checked_sub(1 + 4 + 8)
+    .ok_or("encoded database is too short")?;
+  raw[flags_pos] |= 0b0000_0100;
   assert!(DatabaseMeta::decode(&raw).is_err());
   Ok(())
 }

@@ -17,7 +17,8 @@ use hio::{ErrorKind, IoError, Runtime, chan::oneshot, tcp::listen};
 use hipstr::LocalHipStr;
 use prost::Message;
 use support::{
-  H2Server, bootstrap_channel, encode, region, scan_range, scan_resp, send_unary, store_resp,
+  H2Server, bootstrap_channel, decode_query_region, encode, query_region_resp, region, scan_range,
+  scan_resp, send_query_reply, send_unary, store_resp,
 };
 
 fn build_scan_lock_info(key: Vec<u8>, lock_ts: u64, primary: Vec<u8>) -> kvrpcpb::LockInfo {
@@ -105,13 +106,19 @@ fn scan_lock_round_trips_regroups_on_epoch_mismatch_and_validates_keyspace() -> 
       srv.handshake().await?;
       // 1. Initial region covering [start, end)
       let (id, raw) = srv.next_grpc_msg().await?;
-      let _ = scan_range(&raw)?;
-      send_unary(
-        &mut srv,
-        id,
-        &scan_resp(vec![region(10, pd_start, pd_end, 1)]),
-      )
-      .await?;
+      let mut query_head = None;
+      if let Some(query) = decode_query_region(&raw) {
+        let resp = query_region_resp(&query, vec![region(10, pd_start, pd_end, 1)]);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+      } else {
+        let _ = scan_range(&raw)?;
+        send_unary(
+          &mut srv,
+          id,
+          &scan_resp(vec![region(10, pd_start, pd_end, 1)]),
+        )
+        .await?;
+      }
       // 2. Store lookup for store_id = 1
       let (id, _) = srv.next_grpc_msg().await?;
       send_unary(&mut srv, id, &store_resp(&addr)).await?;

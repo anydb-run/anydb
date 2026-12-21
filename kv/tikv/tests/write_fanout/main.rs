@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Shared TiKV write fan-out fixture. Each test owns its servers and cache.
 
 #[path = "../support/batch_h2.rs"]

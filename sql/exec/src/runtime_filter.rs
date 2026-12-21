@@ -11,17 +11,20 @@ use core::{hash::Hasher, iter::repeat_n};
 use anydb_base::{Datum, OwnedDatum, SqlArrayRef, SqlDecimal, SqlType};
 use ihash::IHasher;
 use smallvec::SmallVec;
-use xor_filter::{Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch};
+use xor_filter::{Bf8, Bf8Ref, FastLocalBloomRef, RangeDigestRef, Scratch};
 
 use crate::error::Result;
 
 mod batch_hash;
+mod bloom;
+mod build_budget;
 mod direct_hash;
-use direct_hash::{DirectHash, direct_hash_exact, direct_hash_unified};
 pub(crate) use batch_hash::{
   IntSlice, hash_exact_int_col_batch, hash_exact_int_multi_batch,
   hash_exact_int_multi_batch_filtered, hash_unified_col_batch,
 };
+use bloom::BloomFilter;
+use direct_hash::{DirectHash, direct_hash_exact, direct_hash_unified};
 pub(crate) use direct_hash::{combine_int_hash, direct_int_hash_datum};
 
 /// Builds at or below this key count use a single-pass cache-line Bloom.
@@ -33,6 +36,16 @@ pub const BLOB_BLOOM: u8 = 1;
 pub const BLOB_BF8: u8 = 2;
 /// Blob tag of a sorted-run `RangeDigest`.
 pub const BLOB_RANGE: u8 = 3;
+
+/// Configuration of a budgeted columnar runtime-filter build.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FilterBuildCfg {
+  pub(crate) ty: SqlType,
+  pub(crate) collation_is_binary: bool,
+  pub(crate) exact_int_hash: bool,
+  pub(crate) build_has_null: bool,
+  pub(crate) budget_byte: usize,
+}
 
 /// Numeric hash domain of one key column.
 ///
@@ -122,7 +135,7 @@ impl ByteSink for HashSink {
 
 /// Owned filter body.
 enum FilterBody {
-  Bloom(FastLocalBloom),
+  Bloom(BloomFilter),
   Bf8(Bf8),
 }
 
@@ -502,11 +515,7 @@ impl RuntimeFilter {
   where
     I: IntoIterator<Item = Datum<'a>>,
   {
-    let hash_li: Vec<u64> = key_li
-      .into_iter()
-      .filter_map(|key| hash_datum_mode(key, ty, mode))
-      .collect();
-    Self::from_hash_li(hash_li, build_has_null, mode)
+    Self::build_mode_budget(key_li, ty, build_has_null, mode, usize::MAX)
   }
 
   /// Whether the filter can reject candidates safely.
@@ -604,13 +613,12 @@ impl RuntimeFilter {
   }
 }
 
-/// Builds an 8-bit binary-fuse filter from unordered hashes.
-fn bf8_from_hash_li(hash_li: &[u64]) -> Option<Bf8> {
-  let mut sorted = hash_li.to_vec();
-  sorted.sort_unstable();
-  sorted.dedup();
+/// Builds an 8-bit binary-fuse filter from unordered hashes in place.
+fn bf8_from_hash_li(mut hash_li: Vec<u64>) -> Option<Bf8> {
+  hash_li.sort_unstable();
+  hash_li.dedup();
   let mut scratch = Scratch::new();
-  Bf8::from_sorted_hashes_with(&mut scratch, &sorted).ok()
+  Bf8::from_sorted_hashes_with(&mut scratch, &hash_li).ok()
 }
 
 /// Probes a serialized filter blob; `None` means the blob is unusable.

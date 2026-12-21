@@ -143,14 +143,12 @@ fn leaf_range(
   }))
 }
 
-
 pub(super) fn intersect_range(left: &KeyRange, right: &KeyRange) -> Option<KeyRange> {
   let begin = max_lower(left.begin.clone(), right.begin.clone());
   let end = min_upper(left.end.clone(), right.end.clone());
   let range = KeyRange { begin, end };
   (!range.is_empty()).then_some(range)
 }
-
 
 /// Advances one fixed-width tagged key without truncating a `0xFF` tail.
 pub(super) fn next_fixed_tail_key(key: &[u8]) -> Option<Vec<u8>> {
@@ -244,8 +242,6 @@ fn bind_scope(range: KeyRange, scope_id: Option<ScopeId>) -> Option<KeyRange> {
   }
 }
 
-
 fn is_column(plan: &PlanRef<'_>, id: ExprId, slot: u32) -> bool {
   matches!(plan.expr.node(id), Some(ExprNode::Column(value)) if *value == slot)
 }
-

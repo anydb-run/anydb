@@ -35,10 +35,10 @@ async fn usage_cmd<W: Write>(
   let filter = org_filter(matches)?;
   let sql = match kind {
     "org" => {
-      format!("SELECT * FROM pg_stat_org_usage{filter} ORDER BY storage_byte_sec DESC")
+      format!("SELECT * FROM pg_stat_org_usage{filter} ORDER BY storage_byte DESC")
     }
     "database" => {
-      format!("SELECT * FROM pg_stat_database_usage{filter} ORDER BY storage_byte_sec DESC")
+      format!("SELECT * FROM pg_stat_database_usage{filter} ORDER BY storage_byte DESC")
     }
     other => {
       return Err(Error::Invalid(format!(

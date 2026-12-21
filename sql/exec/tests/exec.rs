@@ -151,6 +151,8 @@ mod correlated_in;
 mod dag_pushdown;
 #[path = "exec/index_lookup_dag.rs"]
 mod index_lookup_dag;
+#[path = "exec/r22p7_r22p8_hash_join.rs"]
+mod r22p7_r22p8_hash_join;
 #[path = "exec/r4d2a_lossless_dedup.rs"]
 mod r4d2a_lossless_dedup;
 #[path = "exec/r4d2a_scan_reexec.rs"]
@@ -167,10 +169,6 @@ mod r4d2b3_spill_codec_test;
 mod r5k4_prefetch_cancel_test;
 #[path = "exec/r6s6_covering_scan_test.rs"]
 mod r6s6_covering_scan_test;
-#[path = "exec/r7a2c_checkpoint_edges.rs"]
-mod r7a2c_checkpoint_edges;
-#[path = "exec/r7a2c_compute_checkpoint.rs"]
-mod r7a2c_compute_checkpoint;
 #[path = "exec/r7a2c_portal_ambient_test.rs"]
 mod r7a2c_portal_ambient_test;
 #[path = "exec/r7a2c_sort_fallback_test.rs"]
@@ -193,8 +191,6 @@ mod r7e5n_exists_prefix_lookup;
 mod r9p3_covering_empty_range_test;
 #[path = "exec/runtime_filter.rs"]
 mod runtime_filter;
-#[path = "exec/r22p7_r22p8_hash_join.rs"]
-mod r22p7_r22p8_hash_join;
 #[path = "exec/sparse_pipeline.rs"]
 mod sparse_pipeline;
 #[path = "exec/spill.rs"]

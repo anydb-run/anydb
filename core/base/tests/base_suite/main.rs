@@ -8,7 +8,6 @@ mod backoff_test;
 mod cancel_test;
 mod cold_stack_test;
 mod container_hardening_test;
-mod cpu_test;
 mod crypto_test;
 mod datum_test;
 mod diag_test;

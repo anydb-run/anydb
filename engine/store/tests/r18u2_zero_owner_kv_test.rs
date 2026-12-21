@@ -7,26 +7,15 @@ use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_index::Handle;
 use anydb_kv_mock::MockCluster;
-use anydb_store::{SqlTxnCfg, TableStore, UsageDelta};
+use anydb_store::{RawUsageDelta, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
 mod support;
 
 use support::{TestResult, begin, table_meta};
 
-fn net_delta(delta: &UsageDelta) -> i128 {
-  let mut net = 0_i128;
-  for obj in &delta.object_li {
-    if let Some(before) = obj.before {
-      assert_eq!(before.owner, None);
-      net -= i128::from(before.byte);
-    }
-    if let Some(after) = obj.after {
-      assert_eq!(after.owner, None);
-      net += i128::from(after.byte);
-    }
-  }
-  net
+fn net_delta(delta: &RawUsageDelta) -> i128 {
+  i128::from(delta.storage_byte_delta)
 }
 
 fn row_val(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
@@ -38,7 +27,9 @@ fn row_val(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
 
 fn covering_indexed_meta() -> anydb_catalog::TableMeta {
   let mut meta = table_meta(None);
-  meta.column_li.push(ColumnMeta::new(ColId::new(3), "note", SqlType::Text));
+  meta
+    .column_li
+    .push(ColumnMeta::new(ColId::new(3), "note", SqlType::Text));
   let mut idx = IndexMeta::new(
     IndexId::new(9),
     "idx_name_inc_note",
@@ -77,7 +68,11 @@ fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> Test
     let mut ins = begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(1))).await?;
     store.insert(&mut ins, &handle, &row_val(1, "alpha"))?;
     assert_eq!(ins.overlay().map_or(0, |o| o.len()), 1);
-    assert!(ins.overlay().is_some_and(|o| o.contains_key(row_key.as_slice())));
+    assert!(
+      ins
+        .overlay()
+        .is_some_and(|o| o.contains_key(row_key.as_slice()))
+    );
     let ins_out = ins.commit().await?;
     balance += net_delta(&ins_out.usage);
     assert!(balance > 0);
@@ -90,15 +85,24 @@ fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> Test
 
     // Same-width point update: writes 1 key, emits no empty usage transition, 1PC.
     let mut same_upd = begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(2))).await?;
-    assert!(store.update(&mut same_upd, &handle, &row_val(1, "bravo")).await?);
+    assert!(
+      store
+        .update(&mut same_upd, &handle, &row_val(1, "bravo"))
+        .await?
+    );
     assert_eq!(same_upd.overlay().map_or(0, |o| o.len()), 1);
     let same_out = same_upd.commit().await?;
-    assert!(same_out.usage.is_zero());
+    assert_eq!(same_out.usage.storage_byte_delta, 0);
+    assert_eq!(same_out.usage.write_row_cnt, 1);
     assert_eq!(cluster.commit_call_cnt(), 0);
 
     // Changing-width point update: writes 1 key, exact byte diff, 1PC.
     let mut upd = begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(2))).await?;
-    assert!(store.update(&mut upd, &handle, &row_val(1, "much-longer-value")).await?);
+    assert!(
+      store
+        .update(&mut upd, &handle, &row_val(1, "much-longer-value"))
+        .await?
+    );
     assert_eq!(upd.overlay().map_or(0, |o| o.len()), 1);
     let upd_out = upd.commit().await?;
     balance += net_delta(&upd_out.usage);
@@ -144,11 +148,7 @@ fn r18u2_row_lock_halves_lock_count_and_supports_skip_locked() -> TestResult {
 
     let mut skipper = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let skip_li = skipper
-      .batch_get_for_update_row_li(
-        &[k1, k2],
-        LockStrength::Update,
-        LockWait::SkipLocked,
-      )
+      .batch_get_for_update_row_li(&[k1, k2], LockStrength::Update, LockWait::SkipLocked)
       .await?;
     assert_eq!(skip_li.len(), 2);
     assert!(skip_li[0].is_none());
@@ -172,21 +172,33 @@ fn r18u2_covering_index_and_rollback_balance_to_zero() -> TestResult {
     let mut balance = 0_i128;
 
     let mut ins = begin(&cluster, SqlTxnCfg::new().with_owner(Some(11))).await?;
-    store.insert(&mut ins, &handle, &covering_row(10, "name", "include-payload"))?;
+    store.insert(
+      &mut ins,
+      &handle,
+      &covering_row(10, "name", "include-payload"),
+    )?;
     balance += net_delta(&ins.commit().await?.usage);
     assert!(balance > 0);
 
     // Rolled-back savepoint and full rollback leave balance untouched.
     let mut sp = begin(&cluster, SqlTxnCfg::new().with_owner(Some(12))).await?;
     sp.savepoint("s1")?;
-    store.insert(&mut sp, &Handle::Int(11), &covering_row(11, "tmp", "tmp-note"))?;
+    store.insert(
+      &mut sp,
+      &Handle::Int(11),
+      &covering_row(11, "tmp", "tmp-note"),
+    )?;
     sp.rollback_to_savepoint("s1").await?;
     balance += net_delta(&sp.commit().await?.usage);
 
     let mut rb = begin(&cluster, SqlTxnCfg::new().with_owner(Some(13))).await?;
     assert!(
       store
-        .update(&mut rb, &handle, &covering_row(10, "new", "longer-include-payload"))
+        .update(
+          &mut rb,
+          &handle,
+          &covering_row(10, "new", "longer-include-payload")
+        )
         .await?
     );
     rb.rollback().await?;
@@ -195,7 +207,11 @@ fn r18u2_covering_index_and_rollback_balance_to_zero() -> TestResult {
     let mut upd = begin(&cluster, SqlTxnCfg::new().with_owner(Some(14))).await?;
     assert!(
       store
-        .update(&mut upd, &handle, &covering_row(10, "new-k", "very-long-include-payload"))
+        .update(
+          &mut upd,
+          &handle,
+          &covering_row(10, "new-k", "very-long-include-payload")
+        )
         .await?
     );
     balance += net_delta(&upd.commit().await?.usage);

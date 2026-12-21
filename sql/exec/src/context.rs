@@ -9,27 +9,20 @@ use core::{
   pin::Pin,
   task::{Context, Poll},
 };
-use std::{
-  path::PathBuf,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{
   DatabaseId, MemLevel, MemPressure, MemReservation, MemTracker, OrgId, OwnedDatum, TimeoutBudget,
-  TimeoutKind, cpu, next_mem_query_id, now_us,
+  TimeoutKind, now_us,
 };
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
-use anydb_sql_dialect::{
-  DialectDiag, DivByZeroMode, NoSysView, OverflowMode, PgDialect, SqlDialect,
-};
+use anydb_sql_dialect::{DivByZeroMode, NoSysView, OverflowMode, PgDialect, SqlDialect};
 use hio::{
   Either,
-  rt::tuning::SchedGroup,
   sync::{AbortFut, AbortToken},
-  time::{Sleep, sleep, sleep_until, timeout_at},
+  time::{Sleep, sleep_until, timeout_at},
 };
 
 use crate::{
@@ -38,6 +31,7 @@ use crate::{
   dml::AutoIdCache,
   error::{Error, Result},
   eval::{SysEvalHost, SysViewHostSpi},
+  parallel::ParallelClient,
   sequence::SequenceState,
 };
 
@@ -47,10 +41,8 @@ pub type SequenceStateCell<B> = Rc<RefCell<SequenceState<B>>>;
 /// One org-database usage bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageDelta {
-  /// Monotonic on-CPU microseconds spent in SQL execution.
-  pub sql_cpu_us: u64,
-  /// TiKV wall-clock CPU microseconds attributed by `ExecDetailsV2`.
-  pub tikv_cpu_us: u64,
+  /// Committed rows read from TiKV.
+  pub read_row_cnt: u64,
   /// Keys scanned or written by TiKV.
   pub processed_key_cnt: u64,
   /// Bytes read from TiKV.
@@ -62,8 +54,7 @@ pub struct UsageDelta {
 impl UsageDelta {
   /// Adds another bucket into this one.
   pub fn add(&mut self, other: Self) {
-    self.sql_cpu_us = self.sql_cpu_us.saturating_add(other.sql_cpu_us);
-    self.tikv_cpu_us = self.tikv_cpu_us.saturating_add(other.tikv_cpu_us);
+    self.read_row_cnt = self.read_row_cnt.saturating_add(other.read_row_cnt);
     self.processed_key_cnt = self
       .processed_key_cnt
       .saturating_add(other.processed_key_cnt);
@@ -75,8 +66,7 @@ impl UsageDelta {
 
   /// Whether the bucket records no usage.
   pub const fn is_zero(self) -> bool {
-    self.sql_cpu_us == 0
-      && self.tikv_cpu_us == 0
+    self.read_row_cnt == 0
       && self.processed_key_cnt == 0
       && self.processed_byte_cnt == 0
       && self.write_byte_cnt == 0
@@ -92,7 +82,6 @@ pub struct UsageAccumulator {
   bound: Option<(OrgId, DatabaseId)>,
   committed: UsageDelta,
   pending: UsageDelta,
-  cpu_remainder_ns: u16,
 }
 
 impl UsageAccumulator {
@@ -101,25 +90,15 @@ impl UsageAccumulator {
     Self::default()
   }
 
-  /// Keep sub-microsecond work across statements and window flushes.
-  pub fn record_sql_cpu_ns(&mut self, ns: u64) {
-    let ns = ns.saturating_add(u64::from(self.cpu_remainder_ns));
-    self.cpu_remainder_ns = (ns % 1000) as u16;
-    self.record_sql_cpu(ns / 1000);
-  }
-
-  /// Records one SQL CPU slice.
-  pub fn record_sql_cpu(&mut self, elapsed_us: u64) {
-    self.pending.sql_cpu_us = self.pending.sql_cpu_us.saturating_add(elapsed_us);
-  }
-
   /// Folds one TiKV response, skipping internal statistics traffic.
   pub fn record_rpc(&mut self, usage: RpcUsage, request_source: Option<&str>) {
     if anydb_kv::is_internal(request_source) {
       return;
     }
-    let cpu_us = usage.tikv_cpu_ns / 1_000;
-    self.pending.tikv_cpu_us = self.pending.tikv_cpu_us.saturating_add(cpu_us);
+    self.pending.read_row_cnt = self
+      .pending
+      .read_row_cnt
+      .saturating_add(usage.read_row_cnt);
     self.pending.processed_key_cnt = self
       .pending
       .processed_key_cnt
@@ -194,8 +173,6 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.
   pub abort: Option<AbortToken>,
-  /// Scheduling weight class of this statement.
-  pub group: SchedGroup,
   /// Memory budget of one operator, in bytes.
   pub work_mem: usize,
   /// Org whose usage this statement accrues.
@@ -223,7 +200,7 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   /// Statement-level hierarchical memory quota tracker (`Core` -> `Query` -> `Operator`).
   pub query_tracker: MemTracker,
   /// Optional cross-core scheduler client shared by analytic operators.
-  pub parallel: Option<Rc<crate::parallel::ParallelClient>>,
+  pub parallel: Option<Rc<ParallelClient>>,
   /// Shared sink for the TiKV DAG runtime counters of the last execution.
   pub dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
   /// Dialect expression policy resolved from the compile-time constants.
@@ -253,15 +230,11 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// Builds a context for an explicit dialect and provider.
   pub fn new_in(budget: TimeoutBudget) -> Self {
     let ambient = AmbientState::new(budget, None);
-    let org = cpu::current_org();
-    let org_id = org.unwrap_or(OrgId::new(0));
-    let group = org.and_then(cpu::org_sched_group).unwrap_or_default();
     Self {
       budget,
       abort: None,
-      group,
       work_mem: 64 * 1024 * 1024,
-      org_id,
+      org_id: OrgId::new(0),
       db_id: DatabaseId::new(0),
       usage: UsageAccumulator::new(),
       max_row: None,
@@ -338,11 +311,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
     self.policy
   }
 
-  /// Maps one engine-neutral failure through the dialect diagnostic policy.
-  pub fn map_base_error(err: &anydb_base::Error) -> DialectDiag {
-    D::map_error(err)
-  }
-
   /// Attaches a cancellation token.
   pub fn with_abort(mut self, abort: AbortToken) -> Self {
     self.abort = Some(abort);
@@ -352,21 +320,15 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
 
   /// Attaches the cross-core scheduler client of the owning SQL worker.
   #[must_use]
-  pub fn with_parallel(mut self, client: Rc<crate::parallel::ParallelClient>) -> Self {
+  pub fn with_parallel(mut self, client: Rc<ParallelClient>) -> Self {
     self.parallel = Some(client);
     self
   }
 
   /// Borrows the attached cross-core scheduler client, when available.
   #[inline]
-  pub fn parallel_client(&self) -> Option<&Rc<crate::parallel::ParallelClient>> {
+  pub fn parallel_client(&self) -> Option<&Rc<ParallelClient>> {
     self.parallel.as_ref()
-  }
-
-  /// Selects the scheduling weight class.
-  pub const fn with_group(mut self, group: SchedGroup) -> Self {
-    self.group = group;
-    self
   }
 
   /// Replaces the per-operator memory budget.
@@ -394,12 +356,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
     self
   }
 
-  /// Creates an operator-level child tracker bounded by `limit`.
-  #[must_use]
-  pub fn operator_tracker(&self, limit: usize) -> MemTracker {
-    self.query_tracker.child_operator(limit)
-  }
-
   /// Highest memory pressure across this query and its ancestors.
   #[inline]
   #[must_use]
@@ -423,22 +379,10 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       .map_err(|_| Error::WorkMemExceeded)
   }
 
-  /// Releases `bytes` charged via [`Self::try_consume_mem`].
-  #[inline]
-  pub fn release_mem(&self, bytes: usize) {
-    self.query_tracker.release(bytes);
-  }
-
   /// Allocates a standalone query tracker capped at `limit`.
   #[must_use]
   pub fn fresh_query_tracker(limit: usize) -> MemTracker {
     MemTracker::new(MemLevel::Query, limit)
-  }
-
-  /// Allocates a query tracker registered on `core` with a unique query id.
-  #[must_use]
-  pub fn core_query_tracker(core: &MemTracker, limit: usize) -> MemTracker {
-    core.child_query(next_mem_query_id(), limit)
   }
 
   /// Attaches the shared DAG runtime counter sink.
@@ -461,9 +405,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   pub fn with_identity(mut self, org: OrgId, db: DatabaseId) -> Self {
     self.org_id = org;
     self.db_id = db;
-    if let Some(group) = cpu::org_sched_group(org) {
-      self.group = group;
-    }
     self
   }
 
@@ -512,12 +453,6 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// once so a large query cannot starve its core.
   pub async fn checkpoint(&mut self) -> Result<()> {
     self.checkpoint_sync()?;
-    if self.org_id.get() != 0 {
-      let pause = cpu::org_pause(self.org_id);
-      if pause != 0 {
-        sleep(Duration::from_nanos(pause)).await;
-      }
-    }
     if hio::need_preempt() {
       hio::maybe_yield().await;
     }

@@ -11,8 +11,7 @@ use anydb_catalog::{
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
-  Error, RowKeyAad, SqlTxn, SqlTxnCfg, TableStore, TxnUsageBuf, UsageDelta, UsageHolder,
-  UsageObject, encode_row_xmin,
+  Error, RawUsageDelta, RowKeyAad, SqlTxn, SqlTxnCfg, TableStore, encode_row_xmin,
 };
 use hio::MockRuntime;
 
@@ -79,20 +78,11 @@ async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn 
   Ok(txn)
 }
 
-fn holder(byte: u64) -> UsageHolder {
-  UsageHolder { owner: None, byte }
-}
-
-fn object(key: Vec<u8>, before: Option<UsageHolder>, after: Option<UsageHolder>) -> UsageObject {
-  UsageObject { key, before, after }
-}
-
-fn delta(object_li: Vec<UsageObject>) -> UsageDelta {
-  UsageDelta { object_li }
-}
-
 fn row_byte(row: &[(ColId, OwnedDatum)]) -> Result<u64, Box<dyn error::Error>> {
-  let aad = RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01");
+  let aad = RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  );
   let len = encode_row_xmin(row, 1, aad)?.len();
   Ok(u64::try_from(len)?)
 }
@@ -164,26 +154,14 @@ fn usage_tracks_row_and_savepoint_lifecycle() -> TestResult {
     let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
-    let key = store.row_key(&handle);
 
     store.insert(&mut txn, &handle, &row_a())?;
-    let inserted = delta(vec![object(
-      key.clone(),
-      None,
-      Some(holder(row_byte(&row_a())?)),
-    )]);
+    let inserted = RawUsageDelta::new(0, 1, i64::try_from(row_byte(&row_a())?)?);
     assert_eq!(txn.usage_pending(), inserted);
 
     txn.savepoint("s1")?;
     store.update(&mut txn, &handle, &row_b()).await?;
-    let updated = delta(vec![
-      object(key.clone(), None, Some(holder(row_byte(&row_a())?))),
-      object(
-        key.clone(),
-        Some(holder(row_byte(&row_a())?)),
-        Some(holder(row_byte(&row_b())?)),
-      ),
-    ]);
+    let updated = RawUsageDelta::new(0, 2, i64::try_from(row_byte(&row_b())?)?);
     assert_eq!(txn.usage_pending(), updated);
 
     txn.rollback_to_savepoint("s1").await?;
@@ -191,7 +169,7 @@ fn usage_tracks_row_and_savepoint_lifecycle() -> TestResult {
 
     let outcome = txn.commit().await?;
     assert_eq!(outcome.usage, inserted);
-    assert_eq!(txn.usage_pending(), UsageDelta::default());
+    assert_eq!(txn.usage_pending(), RawUsageDelta::default());
     Ok(())
   })
 }
@@ -204,20 +182,12 @@ fn savepoint_release_merges_object_transitions_in_order() -> TestResult {
     let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
-    let key = store.row_key(&handle);
 
     store.insert(&mut txn, &handle, &row_a())?;
     txn.savepoint("s1")?;
     store.update(&mut txn, &handle, &row_b()).await?;
     txn.release_savepoint("s1")?;
-    let merged = delta(vec![
-      object(key.clone(), None, Some(holder(row_byte(&row_a())?))),
-      object(
-        key,
-        Some(holder(row_byte(&row_a())?)),
-        Some(holder(row_byte(&row_b())?)),
-      ),
-    ]);
+    let merged = RawUsageDelta::new(0, 2, i64::try_from(row_byte(&row_b())?)?);
     assert_eq!(txn.usage_pending(), merged);
     assert_eq!(txn.commit().await?.usage, merged);
     Ok(())
@@ -239,24 +209,16 @@ fn update_index_bytes_keep_exact_holder_and_object_boundaries() -> TestResult {
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
-    let key = store.row_key(&handle);
     let insert_byte = row_byte(&row_a())? + index_entry_byte(&meta, "alpha")?;
     let update_byte = row_byte(&row_b())? + index_entry_byte(&meta, "a longer replacement value")?;
 
     store.insert(&mut txn, &handle, &row_a())?;
-    let inserted = delta(vec![object(key.clone(), None, Some(holder(insert_byte)))]);
+    let inserted = RawUsageDelta::new(0, 1, i64::try_from(insert_byte)?);
     assert_eq!(txn.usage_pending(), inserted);
 
     txn.savepoint("s1")?;
     store.update(&mut txn, &handle, &row_b()).await?;
-    let updated = delta(vec![
-      object(key.clone(), None, Some(holder(insert_byte))),
-      object(
-        key.clone(),
-        Some(holder(insert_byte)),
-        Some(holder(update_byte)),
-      ),
-    ]);
+    let updated = RawUsageDelta::new(0, 2, i64::try_from(update_byte)?);
     assert_eq!(txn.usage_pending(), updated);
 
     txn.rollback_to_savepoint("s1").await?;
@@ -284,7 +246,6 @@ fn update_include_value_keeps_exact_holder_bytes() -> TestResult {
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
-    let key = store.row_key(&handle);
     let insert_byte = row_byte(&row_a())? + index_entry_byte(&meta, "alpha")?;
     let update_byte = row_byte(&row_b())? + index_entry_byte(&meta, "a longer replacement value")?;
 
@@ -293,10 +254,11 @@ fn update_include_value_keeps_exact_holder_bytes() -> TestResult {
     store.update(&mut txn, &handle, &row_b()).await?;
     assert_eq!(
       txn.usage_pending(),
-      delta(vec![
-        object(key.clone(), None, Some(holder(insert_byte))),
-        object(key, Some(holder(insert_byte)), Some(holder(update_byte))),
-      ])
+      RawUsageDelta::new(0, 2, i64::try_from(update_byte)?)
+    );
+    assert_eq!(
+      insert_byte,
+      row_byte(&row_a())? + index_entry_byte(&meta, "alpha")?
     );
     Ok(())
   })
@@ -317,18 +279,12 @@ fn delete_emits_exact_before_holder_including_index_bytes() -> TestResult {
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
-    let key = store.row_key(&handle);
     let insert_byte = row_byte(&row_a())? + index_entry_byte(&meta, "alpha")?;
 
     store.insert(&mut txn, &handle, &row_a())?;
     assert!(store.delete(&mut txn, &handle).await?);
-    assert_eq!(
-      txn.usage_pending(),
-      delta(vec![
-        object(key.clone(), None, Some(holder(insert_byte))),
-        object(key.clone(), Some(holder(insert_byte)), None),
-      ])
-    );
+    assert_eq!(txn.usage_pending(), RawUsageDelta::new(0, 2, 0));
+    assert!(insert_byte > 0);
     Ok(())
   })
 }
@@ -350,7 +306,6 @@ fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
     let spec = indexed.prepare_backfill(&meta.index_li[0])?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
-    let key = base.row_key(&handle);
     let raw_byte = row_byte(&row_a())?;
     let entry_byte = index_entry_byte(&meta, "alpha")?;
 
@@ -376,10 +331,7 @@ fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
       .await?;
     assert_eq!(
       txn.usage_pending(),
-      delta(vec![
-        object(key.clone(), None, Some(holder(raw_byte))),
-        object(key, None, Some(holder(entry_byte))),
-      ])
+      RawUsageDelta::new(0, 1, i64::try_from(raw_byte + entry_byte)?)
     );
     Ok(())
   })
@@ -401,31 +353,27 @@ fn rollback_discards_all_usage() -> TestResult {
 }
 
 #[test]
-fn usage_buffer_release_and_discard_match_savepoint_depth() {
-  let outer = delta(vec![object(b"outer".to_vec(), None, Some(holder(10)))]);
-  let inner = delta(vec![object(b"inner".to_vec(), Some(holder(5)), None)]);
-  let merged = delta(vec![
-    object(b"outer".to_vec(), None, Some(holder(10))),
-    object(b"outer".to_vec(), None, Some(holder(10))),
-    object(b"inner".to_vec(), Some(holder(5)), None),
-  ]);
-  let mut buf = TxnUsageBuf::new();
-  buf.record(0, outer.clone());
-  buf.record(0, outer.clone());
-  buf.record(2, inner.clone());
-  assert_eq!(buf.len(), 2);
-  assert_eq!(buf.pending(), merged);
-  buf.release_to(2, 1);
-  assert_eq!(buf.pending(), merged);
-  buf.discard_from(1);
-  assert_eq!(
-    buf.pending(),
-    delta(vec![
-      object(b"outer".to_vec(), None, Some(holder(10))),
-      object(b"outer".to_vec(), None, Some(holder(10))),
-    ])
-  );
-  assert_eq!(buf.len(), 1);
-  assert_eq!(buf.commit().object_li.len(), 2);
-  assert!(buf.is_empty());
+fn scalar_usage_folds_same_depth_and_discards_rolled_back_depth() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
+    let mut txn = begin(&cluster).await?;
+    let handle = Handle::Int(1);
+    store.insert(&mut txn, &handle, &row_a())?;
+    txn.savepoint("s1")?;
+    store.update(&mut txn, &handle, &row_b()).await?;
+    let with_inner = txn.usage_pending();
+    assert_eq!(with_inner.write_row_cnt, 2);
+    txn.rollback_to_savepoint("s1").await?;
+    let outer = txn.usage_pending();
+    assert_eq!(outer.write_row_cnt, 1);
+    assert_eq!(
+      outer.storage_byte_delta,
+      i64::try_from(row_byte(&row_a())?)?
+    );
+    txn.rollback().await?;
+    assert!(txn.usage_pending().is_zero());
+    Ok(())
+  })
 }

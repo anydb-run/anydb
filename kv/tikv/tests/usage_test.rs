@@ -1,7 +1,7 @@
 //! Billing counters folded from TiKV execution details.
 
 use anydb_kv::{RpcUsage, is_internal};
-use anydb_kv_proto::kvrpcpb::{ExecDetailsV2, ScanDetailV2, TimeDetailV2, WriteDetail};
+use anydb_kv_proto::kvrpcpb::{ExecDetailsV2, ScanDetailV2, WriteDetail};
 
 fn exec_detail() -> ExecDetailsV2 {
   ExecDetailsV2 {
@@ -10,14 +10,8 @@ fn exec_detail() -> ExecDetailsV2 {
       processed_version_size: 512,
       ..ScanDetailV2::default()
     }),
-    write_detail: Some(WriteDetail {
-      process_nano: 700,
-      ..WriteDetail::default()
-    }),
-    time_detail_v2: Some(TimeDetailV2 {
-      process_wall_time_ns: 1_000,
-      ..TimeDetailV2::default()
-    }),
+    write_detail: Some(WriteDetail::default()),
+    time_detail_v2: None,
   }
 }
 
@@ -25,9 +19,15 @@ fn exec_detail() -> ExecDetailsV2 {
 fn accumulates_scan_and_write_counter() {
   let mut usage = RpcUsage::default();
   usage.accumulate(Some("external"), Some(&exec_detail()));
-  assert_eq!(usage.tikv_cpu_ns, 1_700);
+  assert_eq!(usage.read_row_cnt, 11);
   assert_eq!(usage.processed_key_cnt, 11);
   assert_eq!(usage.processed_byte_cnt, 512);
+  usage.add_read_rows(4);
+  assert_eq!(usage.read_row_cnt, 15);
+  usage.add_billed_read_rows(Some("internal_gc"), 100);
+  assert_eq!(usage.read_row_cnt, 15);
+  usage.add_billed_read_rows(Some("external"), 5);
+  assert_eq!(usage.read_row_cnt, 20);
   usage.add_write_byte(64);
   assert_eq!(usage.write_byte_cnt, 64);
   assert!(!usage.is_zero());
@@ -55,16 +55,16 @@ fn internal_source_is_excluded() {
 #[test]
 fn saturating_add_never_wraps() {
   let a = RpcUsage {
-    tikv_cpu_ns: u64::MAX,
+    read_row_cnt: u64::MAX,
     ..RpcUsage::default()
   };
   let b = RpcUsage {
-    tikv_cpu_ns: 5,
+    read_row_cnt: 5,
     ..RpcUsage::default()
   };
   let mut out = a;
   out.add(b);
-  assert_eq!(out.tikv_cpu_ns, u64::MAX);
+  assert_eq!(out.read_row_cnt, u64::MAX);
 }
 
 #[test]
@@ -82,4 +82,24 @@ fn internal_write_source_is_not_billed() {
   assert_eq!(usage.write_byte_cnt, 128);
   usage.add_billed_write_byte(None, 64);
   assert_eq!(usage.write_byte_cnt, 192);
+}
+
+#[test]
+fn billed_read_rows_exclude_internal_sources() {
+  let mut usage = RpcUsage::default();
+  usage.add_billed_read_rows(Some("internal_gc"), 9);
+  assert_eq!(usage.read_row_cnt, 0);
+  usage.add_billed_read_rows(Some("external"), 3);
+  usage.add_billed_read_rows(None, 4);
+  assert_eq!(usage.read_row_cnt, 7);
+}
+
+#[test]
+fn missing_execution_details_leave_read_rows_to_fallback() {
+  let mut usage = RpcUsage::default();
+  usage.accumulate(Some("external"), None);
+  assert_eq!(usage.read_row_cnt, 0);
+  usage.add_billed_read_rows(Some("external"), 4);
+  assert_eq!(usage.read_row_cnt, 4);
+  assert_eq!(usage.processed_key_cnt, 0);
 }

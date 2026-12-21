@@ -39,6 +39,8 @@ fn db_meta(db: u64, ceiling: TimeoutCeiling, max_conn: u32) -> DatabaseMeta {
     max_conn,
     is_template: false,
     allow_connections: true,
+    phys_extent_li: Vec::new(),
+    phys_alloc_cursor: 0,
   }
 }
 

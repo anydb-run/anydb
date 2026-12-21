@@ -623,11 +623,7 @@ fn index_covers(
 }
 
 /// Whether the index key order after the equality prefix matches the sort.
-pub(super) fn index_orders(
-  order_key_li: &[ColId],
-  order_col_li: &[ColId],
-  prefix: usize,
-) -> bool {
+pub(super) fn index_orders(order_key_li: &[ColId], order_col_li: &[ColId], prefix: usize) -> bool {
   if order_col_li.is_empty() {
     return false;
   }

@@ -74,8 +74,7 @@ fn estimate_and_selectivity(
   let mut bound_li: Vec<(usize, ColRangeBound)> = Vec::new();
   for conj in conjunct_li(plan, expr) {
     if let Some((col_slot, col_ty, eff_op, val_expr)) = extract_const_range_bound(plan, conj) {
-      let eff_ty = col_stat_for_slot(src_li, col_slot, stats)
-        .map_or(col_ty, |stat| stat.kind);
+      let eff_ty = col_stat_for_slot(src_li, col_slot, stats).map_or(col_ty, |stat| stat.kind);
       let is_lower = matches!(eff_op, BinaryOp::Gt | BinaryOp::Ge);
       let inclusive = matches!(eff_op, BinaryOp::Ge | BinaryOp::Le);
       let entry = match bound_li.iter_mut().find(|(slot, _)| *slot == col_slot) {
@@ -119,12 +118,12 @@ fn estimate_and_selectivity(
     let col_stat = col_stat_for_slot(src_li, col_slot, stats);
     let sel = match (bound.lower, bound.upper) {
       (Some(lo), Some(hi)) => estimate_closed_range_sel(plan, col_stat, bound.col_ty, lo, hi),
-      (Some((lo, _)), None) => col_stat.map_or(0.33, |stat| {
-        estimate_range_const_sel(plan, stat, lo, false)
-      }),
-      (None, Some((hi, _))) => col_stat.map_or(0.33, |stat| {
-        estimate_range_const_sel(plan, stat, hi, true)
-      }),
+      (Some((lo, _)), None) => {
+        col_stat.map_or(0.33, |stat| estimate_range_const_sel(plan, stat, lo, false))
+      }
+      (None, Some((hi, _))) => {
+        col_stat.map_or(0.33, |stat| estimate_range_const_sel(plan, stat, hi, true))
+      }
       (None, None) => 1.0,
     };
     sel_li.push(sel);
@@ -160,11 +159,13 @@ fn extract_const_range_bound(
       return None;
     };
   let eff_op = if flipped { flip_cmp(*op) } else { *op };
-  if !matches!(eff_op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) {
+  if !matches!(
+    eff_op,
+    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+  ) {
     return None;
   }
-  if unwrap_filter_col_slot(plan, val_expr).is_some()
-    || const_owned_datum(plan, val_expr).is_none()
+  if unwrap_filter_col_slot(plan, val_expr).is_some() || const_owned_datum(plan, val_expr).is_none()
   {
     return None;
   }
@@ -281,13 +282,21 @@ fn estimate_range_const_sel(
   if col_stat.byte_histogram.is_some()
     && let Some(key) = const_mcv_key(plan, val_expr, col_stat.kind)
   {
-    let (lo, hi) = if is_upper { (None, Some(key.as_slice())) } else { (Some(key.as_slice()), None) };
+    let (lo, hi) = if is_upper {
+      (None, Some(key.as_slice()))
+    } else {
+      (Some(key.as_slice()), None)
+    };
     return col_stat.selectivity_range_bytes(lo, hi).clamp(1e-9, 1.0);
   }
   if col_stat.histogram.is_some()
     && let Some(val) = const_col_f64(plan, val_expr, col_stat.kind)
   {
-    let (lo, hi) = if is_upper { (None, Some(val)) } else { (Some(val), None) };
+    let (lo, hi) = if is_upper {
+      (None, Some(val))
+    } else {
+      (Some(val), None)
+    };
     return col_stat.selectivity_range(lo, hi).clamp(1e-9, 1.0);
   }
   0.33
@@ -408,12 +417,26 @@ pub(super) struct SlotEdgeInput<'a> {
 
 /// Estimates join selectivity and key metadata from already-resolved slots.
 pub(super) fn estimate_join_edge_from_slots(input: SlotEdgeInput<'_>) -> EdgeEstimate {
-  let SlotEdgeInput { key_nullable, l_slot, l_ty, r_slot, r_ty, left_src_li, right_src_li, stats } =
-    input;
+  let SlotEdgeInput {
+    key_nullable,
+    l_slot,
+    l_ty,
+    r_slot,
+    r_ty,
+    left_src_li,
+    right_src_li,
+    stats,
+  } = input;
   let lw = left_src_li.len();
   let (l_src, r_src) = match (l_slot < lw, r_slot < lw) {
-    (true, false) => (left_src_li.get(l_slot).copied().flatten(), right_src_li.get(r_slot - lw).copied().flatten()),
-    (false, true) => (left_src_li.get(r_slot).copied().flatten(), right_src_li.get(l_slot - lw).copied().flatten()),
+    (true, false) => (
+      left_src_li.get(l_slot).copied().flatten(),
+      right_src_li.get(r_slot - lw).copied().flatten(),
+    ),
+    (false, true) => (
+      left_src_li.get(r_slot).copied().flatten(),
+      right_src_li.get(l_slot - lw).copied().flatten(),
+    ),
     _ => (None, None),
   };
   let ndv_l = l_src.and_then(|(tid, cid)| effective_ndv(stats, tid, cid));
@@ -441,17 +464,30 @@ pub(super) fn estimate_join_edge(
   right_src_li: &[ColSource],
   stats: &dyn StatsCatalogSpi,
 ) -> EdgeEstimate {
-  let Some(ExprNode::Binary { op: BinaryOp::Eq, left, right }) = plan.expr.node(expr) else {
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Eq,
+    left,
+    right,
+  }) = plan.expr.node(expr)
+  else {
     return non_join_estimate(0.33);
   };
-  let (Some((l_slot, l_ty)), Some((r_slot, r_ty))) =
-    (unwrap_filter_col_slot(plan, *left), unwrap_filter_col_slot(plan, *right))
-  else {
+  let (Some((l_slot, l_ty)), Some((r_slot, r_ty))) = (
+    unwrap_filter_col_slot(plan, *left),
+    unwrap_filter_col_slot(plan, *right),
+  ) else {
     return non_join_estimate(0.33);
   };
   let key_nullable = plan.expr_ty(*left).nullable || plan.expr_ty(*right).nullable;
   estimate_join_edge_from_slots(SlotEdgeInput {
-    key_nullable, l_slot, l_ty, r_slot, r_ty, left_src_li, right_src_li, stats,
+    key_nullable,
+    l_slot,
+    l_ty,
+    r_slot,
+    r_ty,
+    left_src_li,
+    right_src_li,
+    stats,
   })
 }
 
@@ -481,7 +517,13 @@ pub(super) fn estimate_join_on_selectivity(
         });
         non_join_estimate(estimate_pred_selectivity(plan, conj, combined, stats))
       }
-      (false, false) => non_join_estimate(if matches!(plan.expr.node(conj), Some(ExprNode::Bool(false))) { 1e-9 } else { 1.0 }),
+      (false, false) => non_join_estimate(
+        if matches!(plan.expr.node(conj), Some(ExprNode::Bool(false))) {
+          1e-9
+        } else {
+          1.0
+        },
+      ),
     };
     est_li.push(est);
   }
@@ -508,15 +550,24 @@ pub(super) fn combine_join_selectivity(
   _left_src_li: &[ColSource],
   _right_src_li: &[ColSource],
 ) -> f64 {
-  let (mut left_by_tbl, mut right_by_tbl) =
-    (HashMap::<TableId, Vec<ColId>>::new(), HashMap::<TableId, Vec<ColId>>::new());
+  let (mut left_by_tbl, mut right_by_tbl) = (
+    HashMap::<TableId, Vec<ColId>>::new(),
+    HashMap::<TableId, Vec<ColId>>::new(),
+  );
   for est in est_li.iter().filter(|est| est.equi) {
-    if let Some((tid, col_id)) = est.left_key { left_by_tbl.entry(tid).or_default().push(col_id); }
-    if let Some((tid, col_id)) = est.right_key { right_by_tbl.entry(tid).or_default().push(col_id); }
+    if let Some((tid, col_id)) = est.left_key {
+      left_by_tbl.entry(tid).or_default().push(col_id);
+    }
+    if let Some((tid, col_id)) = est.right_key {
+      right_by_tbl.entry(tid).or_default().push(col_id);
+    }
   }
   let (mut covered_left, mut covered_right) = (HashSet::new(), HashSet::new());
   let mut constraint: Option<f64> = None;
-  for (by_tbl, covered) in [(&left_by_tbl, &mut covered_left), (&right_by_tbl, &mut covered_right)] {
+  for (by_tbl, covered) in [
+    (&left_by_tbl, &mut covered_left),
+    (&right_by_tbl, &mut covered_right),
+  ] {
     for (&tid, col_li) in by_tbl {
       let mut col_set = HashSet::new();
       if let Some(sel) = unique_key_bound(stats, tid, col_li, &mut col_set) {
@@ -539,8 +590,11 @@ pub(super) fn combine_join_selectivity(
       covered_left.insert(lk);
     }
   }
-  let (mut rest, mut best_left, mut best_right) =
-    (1.0_f64, HashMap::<(TableId, ColId), f64>::new(), HashMap::<(TableId, ColId), f64>::new());
+  let (mut rest, mut best_left, mut best_right) = (
+    1.0_f64,
+    HashMap::<(TableId, ColId), f64>::new(),
+    HashMap::<(TableId, ColId), f64>::new(),
+  );
   let mut equi_extra_li: Vec<&EdgeEstimate> = Vec::new();
   for est in est_li {
     let sel = est.selectivity.clamp(1e-9, 1.0);
@@ -557,8 +611,18 @@ pub(super) fn combine_join_selectivity(
       rest *= sel;
       continue;
     }
-    if let Some(lk) = est.left_key { best_left.entry(lk).and_modify(|v| *v = (*v).min(sel)).or_insert(sel); }
-    if let Some(rk) = est.right_key { best_right.entry(rk).and_modify(|v| *v = (*v).min(sel)).or_insert(sel); }
+    if let Some(lk) = est.left_key {
+      best_left
+        .entry(lk)
+        .and_modify(|v| *v = (*v).min(sel))
+        .or_insert(sel);
+    }
+    if let Some(rk) = est.right_key {
+      best_right
+        .entry(rk)
+        .and_modify(|v| *v = (*v).min(sel))
+        .or_insert(sel);
+    }
     equi_extra_li.push(est);
   }
   let (mut used_left, mut used_right) = (HashSet::new(), HashSet::new());

@@ -28,7 +28,16 @@ impl<B: KvClient> HashJoinExec<B> {
     self.grace_state.grace_build_row_li.clear();
     self.grace_state.grace_bucket.clear();
     self.grace_state.grace_matched.clear();
+    self.grace_state.grace_build_global_idx_li.clear();
     self.grace_state.grace_build_row_cnt = build_spill.part_row_cnt(part);
+    if self.parallel.remote_record_matched
+      && let Some(idx_li) = self
+        .parallel
+        .remote_grace_idx_li
+        .get(usize::from(part))
+    {
+      self.grace_state.grace_build_global_idx_li = idx_li.clone();
+    }
     self.grace_state.grace_build_hit.clear();
     self.grace_state.grace_emit_build_idx = 0;
     self.grace_state.grace_emit_started = false;
@@ -43,10 +52,10 @@ impl<B: KvClient> HashJoinExec<B> {
     self.grace_state.grace_build_reader_cursor = 0;
     self.grace_state.grace_out_li.clear();
     self.grace_state.grace_out_cursor = 0;
+    let mut decompressed_byte = 0usize;
     if fits {
       let schema = self.build_proj_ty.clone();
       let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
-      let mut decompressed_byte = 0usize;
       'load_part: for reader in &mut reader_li {
         while let Some(row) = reader.next_row(ctx).await? {
           ctx.checkpoint().await?;
@@ -62,6 +71,21 @@ impl<B: KvClient> HashJoinExec<B> {
         }
       }
       drop(reader_li);
+    }
+    if fits {
+      let row_cnt = self.grace_state.grace_build_row_li.len();
+      let hash_byte = row_cnt
+        .saturating_mul(size_of::<Option<u64>>())
+        .saturating_add(FlatHashTable::estimate_peak_byte(row_cnt))
+        .saturating_add(if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+          row_cnt
+        } else {
+          0
+        });
+      if decompressed_byte.saturating_add(hash_byte) > budget {
+        self.grace_state.grace_build_row_li.clear();
+        fits = false;
+      }
     }
     if fits {
       let col_key = key_li_is_col(&self.build_key_li);
@@ -97,7 +121,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let Some(mut probe_spill) = self.grace_state.grace_probe_spill.take() else {
       return Ok(());
     };
-    let probe_schema = self.probe.schema().to_vec();
+    let probe_schema = self.probe_ty_li();
     self.grace_state.grace_probe_reader_li = probe_spill
       .part_reader_li(part, &probe_schema, None, ctx)
       .await?;
@@ -125,78 +149,123 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(None)
   }
 
-  /// Joins one probe row against the resident partition hash table.
+  /// Advances one resident-partition probe row across a paused duplicate
+  /// chain. Returns `true` after saving the cursor at a batch boundary.
+  async fn grace_probe_resume<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    state: &mut GraceProbePending,
+    out: &mut Vec<DataRow>,
+    out_byte: &mut usize,
+    out_budget: usize,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<bool> {
+    let probe_only_kind = matches!(
+      self.kind,
+      JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
+    );
+    while state.cursor != EMPTY_CHAIN {
+      ctx.tick(out.len())?;
+      let index = state.cursor as usize;
+      state.cursor = self.grace_state.grace_bucket.next(state.cursor);
+      let Some(build_row) = self.grace_state.grace_build_row_li.get(index) else {
+        continue;
+      };
+      if !self.key_eq(&state.probe_row, build_row, ctx).await? {
+        continue;
+      }
+      let row = self.join_row(&state.probe_row, Some(build_row))?;
+      // `eval_row_async` matches the non-grace path: a residual that
+      // triggers `SequenceRefill` or `AdvisoryLockWait` refills the token
+      // or waits and replays instead of surfacing the wait as an error.
+      if let Some(residual) = &self.residual
+        && !eval_row_async(ctx, |ctx| residual.matches_in(&row, ctx)).await?
+      {
+        continue;
+      }
+      state.found = true;
+      if let Some(slot) = self.grace_state.grace_matched.get_mut(index) {
+        *slot = true;
+      }
+      self.grace_mark_remote_matched(index);
+      if probe_only_kind {
+        break;
+      }
+      *out_byte = out_byte.saturating_add(row_work_mem_byte(&row));
+      out.push(row);
+      if out.len() >= DEFAULT_CHUNK_ROW_CNT || *out_byte >= out_budget {
+        return Ok(true);
+      }
+    }
+    let emit_probe = |out: &mut Vec<DataRow>, out_byte: &mut usize, row: DataRow| {
+      *out_byte = out_byte.saturating_add(row_work_mem_byte(&row));
+      out.push(row);
+    };
+    match self.kind {
+      JoinKind::Semi if state.found => emit_probe(out, out_byte, state.probe_row.clone()),
+      JoinKind::Anti if !state.found => emit_probe(out, out_byte, state.probe_row.clone()),
+      JoinKind::AntiNullAware if !state.found => {
+        if !self
+          .anti_probe_excluded_spilled(&state.probe_row, ctx)
+          .await?
+        {
+          emit_probe(out, out_byte, state.probe_row.clone());
+        }
+      }
+      JoinKind::Left | JoinKind::Full if !state.found => {
+        emit_probe(out, out_byte, self.join_row(&state.probe_row, None)?);
+      }
+      _ => {}
+    }
+    Ok(false)
+  }
+
+  /// Joins one probe row against the resident partition hash table, returning
+  /// a resumable cursor when the duplicate chain hits the output boundary.
   async fn grace_join_probe<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
-    probe_row: &[OwnedDatum],
+    probe_row: DataRow,
     out: &mut Vec<DataRow>,
+    out_byte: &mut usize,
+    out_budget: usize,
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<()> {
-    let hash = self.hash_of(probe_row, &self.probe_key_li, ctx).await?;
+  ) -> Result<Option<GraceProbePending>> {
+    let hash = self.hash_of(&probe_row, &self.probe_key_li, ctx).await?;
     let Some(hash) = hash else {
       let null_ok = if self.kind != JoinKind::AntiNullAware {
         true
       } else {
-        !self.anti_probe_excluded_spilled(probe_row, ctx).await?
+        !self.anti_probe_excluded_spilled(&probe_row, ctx).await?
       };
-      match self.kind {
-        JoinKind::Left | JoinKind::Full => out.push(self.join_row(probe_row, None)?),
-        JoinKind::Anti => out.push(probe_row.to_vec()),
-        JoinKind::AntiNullAware if null_ok => out.push(probe_row.to_vec()),
-        _ => {}
-      }
-      return Ok(());
-    };
-    let mut found = false;
-    if let Some(mut cursor) = self.grace_state.grace_bucket.lookup(hash) {
-      let mut chain_step = 0usize;
-      while cursor != EMPTY_CHAIN {
-        ctx.tick(chain_step)?;
-        chain_step = chain_step.saturating_add(1);
-        let index = cursor as usize;
-        cursor = self.grace_state.grace_bucket.next(cursor);
-        let Some(build_row) = self.grace_state.grace_build_row_li.get(index) else {
-          continue;
-        };
-        if !self.key_eq(probe_row, build_row, ctx).await? {
-          continue;
-        }
-        let row = self.join_row(probe_row, Some(build_row))?;
-        // `eval_row_async` matches the non-grace path: a residual that
-        // triggers `SequenceRefill` or `AdvisoryLockWait` refills the token
-        // or waits and replays instead of surfacing the wait as an error.
-        if let Some(residual) = &self.residual
-          && !eval_row_async(ctx, |ctx| residual.matches_in(&row, ctx)).await?
-        {
-          continue;
-        }
-        found = true;
-        if let Some(slot) = self.grace_state.grace_matched.get_mut(index) {
-          *slot = true;
-        }
-        if matches!(
-          self.kind,
-          JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware
-        ) {
-          break;
-        }
+      let row = match self.kind {
+        JoinKind::Left | JoinKind::Full => Some(self.join_row(&probe_row, None)?),
+        JoinKind::Anti => Some(probe_row),
+        JoinKind::AntiNullAware if null_ok => Some(probe_row),
+        _ => None,
+      };
+      if let Some(row) = row {
+        *out_byte = out_byte.saturating_add(row_work_mem_byte(&row));
         out.push(row);
       }
+      return Ok(None);
+    };
+    let cursor = self
+      .grace_state
+      .grace_bucket
+      .lookup(hash)
+      .unwrap_or(EMPTY_CHAIN);
+    let mut state = GraceProbePending {
+      probe_row,
+      cursor,
+      found: false,
+    };
+    if self
+      .grace_probe_resume(&mut state, out, out_byte, out_budget, ctx)
+      .await?
+    {
+      Ok(Some(state))
+    } else {
+      Ok(None)
     }
-    match self.kind {
-      JoinKind::Semi if found => out.push(probe_row.to_vec()),
-      JoinKind::Anti if !found => out.push(probe_row.to_vec()),
-      JoinKind::AntiNullAware if !found => {
-        if !self.anti_probe_excluded_spilled(probe_row, ctx).await? {
-          out.push(probe_row.to_vec());
-        }
-      }
-      JoinKind::Left | JoinKind::Full if !found => {
-        out.push(self.join_row(probe_row, None)?);
-      }
-      _ => {}
-    }
-    Ok(())
   }
 
   /// Streams one Grace partition without materializing either oversized side.
@@ -220,12 +289,30 @@ impl<B: KvClient> HashJoinExec<B> {
       }
       if self.grace_state.grace_fits {
         let mut out = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
-        while out.len() < DEFAULT_CHUNK_ROW_CNT {
+        let mut out_byte = 0usize;
+        let out_budget = self.work_mem.max(1);
+        while out.len() < DEFAULT_CHUNK_ROW_CNT && out_byte < out_budget {
           ctx.tick(out.len())?;
-          let Some(probe_row) = self.grace_probe_row(ctx).await? else {
-            break;
-          };
-          self.grace_join_probe(&probe_row, &mut out, ctx).await?;
+          if let Some(mut state) = self.grace_probe_pending.take() {
+            let paused = self
+              .grace_probe_resume(&mut state, &mut out, &mut out_byte, out_budget, ctx)
+              .await?;
+            if paused {
+              self.grace_probe_pending = Some(state);
+              break;
+            }
+          } else {
+            let Some(probe_row) = self.grace_probe_row(ctx).await? else {
+              break;
+            };
+            if let Some(state) = self
+              .grace_join_probe(probe_row, &mut out, &mut out_byte, out_budget, ctx)
+              .await?
+            {
+              self.grace_probe_pending = Some(Box::new(state));
+              break;
+            }
+          }
         }
         if !out.is_empty() {
           return Ok(Some(DataChunk::from_owned_row_li(
@@ -234,6 +321,7 @@ impl<B: KvClient> HashJoinExec<B> {
           )?));
         }
         if matches!(self.kind, JoinKind::Right | JoinKind::Full)
+          && !self.parallel.suppress_unmatched_build
           && self.grace_state.grace_emit_build_idx < self.grace_state.grace_build_row_li.len()
         {
           while self.grace_state.grace_emit_build_idx < self.grace_state.grace_build_row_li.len()
@@ -504,7 +592,9 @@ impl<B: KvClient> HashJoinExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<GraceBlockStep> {
-    if !matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+    if !matches!(self.kind, JoinKind::Right | JoinKind::Full)
+      || self.parallel.suppress_unmatched_build
+    {
       return Ok(GraceBlockStep::PartDone);
     }
     if !self.grace_state.grace_emit_started {
@@ -542,6 +632,7 @@ impl<B: KvClient> HashJoinExec<B> {
     if let Some(slot) = self.grace_state.grace_build_hit.get_mut(word) {
       *slot |= 1_u64 << bit;
     }
+    self.grace_mark_remote_matched(index);
   }
 
   fn grace_build_hit_at(&self, index: usize) -> bool {
@@ -578,6 +669,16 @@ impl<B: KvClient> HashJoinExec<B> {
     self.grace_state.grace_build_row_li.clear();
     self.grace_state.grace_bucket.clear();
     self.grace_state.grace_matched.clear();
+    self.grace_state.grace_build_global_idx_li.clear();
+    if self.parallel.remote_record_matched
+      && let Some(idx_li) = self
+        .parallel
+        .remote_grace_idx_li
+        .get_mut(usize::from(finished_part))
+    {
+      idx_li.clear();
+      idx_li.shrink_to_fit();
+    }
     self.grace_state.grace_probe_reader_li.clear();
     self.grace_state.grace_probe_cursor = 0;
     self.grace_state.grace_probe_block_li.clear();
@@ -593,6 +694,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.grace_state.grace_emit_started = false;
     self.grace_state.grace_out_li.clear();
     self.grace_state.grace_out_cursor = 0;
+    self.grace_probe_pending = None;
     self.grace_state.grace_part_active = false;
   }
 

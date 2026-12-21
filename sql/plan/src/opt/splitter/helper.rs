@@ -372,9 +372,7 @@ pub(crate) fn in_list_prefers_bloom(
     return true;
   }
   match est_row_cnt {
-    Some(rows) if range_cnt > 1 => {
-      rows <= (range_cnt as u64).saturating_mul(BLOOM_ROWS_PER_RANGE)
-    }
+    Some(rows) if range_cnt > 1 => rows <= (range_cnt as u64).saturating_mul(BLOOM_ROWS_PER_RANGE),
     _ => false,
   }
 }

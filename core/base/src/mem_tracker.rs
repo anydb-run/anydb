@@ -327,7 +327,9 @@ impl MemTracker {
         if canceled {
           continue;
         }
-        let replace = victim.as_ref().is_none_or(|(best_used, _)| used > *best_used);
+        let replace = victim
+          .as_ref()
+          .is_none_or(|(best_used, _)| used > *best_used);
         if replace {
           victim = Some((used, rc));
         }
@@ -385,7 +387,9 @@ impl MemTracker {
         inner.used = inner.used.saturating_sub(bytes);
       }
       let canceled_query_id = if matches!(level, MemLevel::Core | MemLevel::Node) {
-        self.nearest_core().and_then(|core| core.mark_largest_query_canceled())
+        self
+          .nearest_core()
+          .and_then(|core| core.mark_largest_query_canceled())
       } else {
         None
       };

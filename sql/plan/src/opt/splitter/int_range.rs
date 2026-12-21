@@ -458,4 +458,3 @@ pub(super) fn integer_ranges_safe(
   }
   !matches!(memo[root.index()], Some(IntFacts::Bad) | None)
 }
-

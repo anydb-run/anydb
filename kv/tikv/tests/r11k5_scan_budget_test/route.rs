@@ -17,7 +17,10 @@ use prost::Message;
 use super::{
   batch_h2::MockBatchStore,
   fast_retry_cfg,
-  support::{H2Server, bootstrap_channel, encode, ok_header, send_unary},
+  support::{
+    H2Server, bootstrap_channel, decode_query_region, encode, ok_header, query_region_resp,
+    send_query_reply, send_unary,
+  },
 };
 
 pub(super) type PdFuture = Pin<Box<dyn Future<Output = PdReply>>>;
@@ -69,12 +72,34 @@ pub(super) async fn spawn_route_pd(
     let (rx, tx) = stream.into_split();
     let mut srv = H2Server::new(rx, tx);
     srv.handshake().await?;
+    let mut query_head: Option<u32> = None;
     loop {
       let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
         Either::Left(Ok(pair)) => pair,
         Either::Left(Err(_)) | Either::Right(_) => break,
       };
       let header = Some(ok_header());
+
+      if let Some(qreq) = decode_query_region(raw.as_slice()) {
+        let region_key = qreq
+          .key_li
+          .first()
+          .or_else(|| qreq.prev_key_li.first())
+          .cloned()
+          .unwrap_or_default();
+        let get_req = GetRegionRequest {
+          header: None,
+          region_key,
+          need_bucket: qreq.need_bucket,
+        };
+        let region_li = match handler(PdRequest::Region(get_req)).await {
+          PdReply::Region(region) => region.map(|region| *region).into_iter().collect(),
+          PdReply::Scan(region_li) => region_li,
+        };
+        let resp = query_region_resp(&qreq, region_li);
+        send_query_reply(&mut srv, id, &mut query_head, &resp).await?;
+        continue;
+      }
       if let Ok(scan) = BatchScanRegionsRequest::decode(raw.as_slice())
         && !scan.range_li.is_empty()
       {

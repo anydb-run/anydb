@@ -386,6 +386,66 @@ fn on_conflict_do_update_affecting_an_inserted_row_is_21000() -> TestResult {
 }
 
 #[test]
+fn on_conflict_do_update_changing_primary_key_is_21000() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
+    seed_row(&store, &mut seed, 1, "alpha", 0).await?;
+    seed.commit().await?;
+
+    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let input = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("first")], vec![int(2), text("second")]],
+    )));
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(
+        TableStore::new(table_meta(), ColId::new(1))?,
+        Rc::clone(&txn),
+        input,
+        insert_cfg(Vec::new()),
+      )?
+      .with_conflict(ConflictSpec {
+        action: ConflictActionSpec::Update {
+          set_li: vec![(0, ScalarExpr::Const(int(2)))],
+          where_clause: None,
+        },
+        using_filter: None,
+        check: None,
+        skip_unchanged_update: false,
+        allow_repeat_update: false,
+      }),
+    ));
+    let error = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("a later input may not update the moved primary key");
+    assert_eq!(error.sqlstate(), "21000");
+    drop(exec);
+    txn.lock().await.rollback().await?;
+
+    let mut check = begin(&cluster, SqlTxnCfg::new()).await?;
+    let original = store
+      .get_projected_row(
+        &mut check,
+        &Handle::Int(1),
+        &[ColId::new(1), ColId::new(2), ColId::new(3)],
+      )
+      .await?
+      .ok_or("the original row must survive the rejected statement")?;
+    assert_eq!(original[0], int(1));
+    assert_eq!(original[1], text("alpha"));
+    check.rollback().await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn update_from_skips_a_match_filtered_by_where() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

@@ -14,6 +14,7 @@ mod error;
 pub mod ir;
 mod ir_binder;
 pub mod opt;
+pub mod payload;
 pub mod plan_cache;
 pub mod rls;
 

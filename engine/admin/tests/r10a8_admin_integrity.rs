@@ -1,18 +1,13 @@
-//! Cross-check guards for usage publication, scanning, bills and decimals.
+//! Cross-check guards for usage publication, scanning and org cleanup.
 
 use anydb_admin_core::{
-  AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, Error, FrozenAdminSpi, GroupAdminSpi,
-  OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageDetail, UsageManifest, UsageReading,
-  UsageVersion, UserAdminSpi,
+  AdminIdentity, Error, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageDetail,
+  UsageManifest, UsageReading, UserAdminSpi,
   codec::{encode_usage_detail, encode_usage_manifest},
   key::{usage_detail_key, usage_manifest_key},
 };
-use anydb_admin_core::spi::{
-  AdminScanReq, BillPublishReq, DbCreateReq, UsageDetailScanReq, UsageKeyReq, UsageVersionReq,
-};
-use anydb_base::{
-  AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, cpu::ORG_WEIGHT_DEFAULT,
-};
+use anydb_admin_core::spi::{DbCreateReq, UsageDetailScanReq};
+use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult};
 use hio::MockRuntime;
@@ -82,8 +77,9 @@ fn raw_write(cluster: &MockCluster, key: &[u8], value: Option<Vec<u8>>) {
   cluster.commit_write(vec![(physical, value)], start_ts, commit_ts, 0);
 }
 
-fn reading(as_of_ms: u64, cpu_us: u128) -> UsageReading {
-  UsageReading::from_cumulative(as_of_ms, cpu_us * 1_000, 1024, 86_400_000)
+fn reading(as_of_ms: u64, rows: u128) -> UsageReading {
+  let rows = u64::try_from(rows).unwrap_or(u64::MAX).saturating_mul(100);
+  UsageReading::from_cumulative(as_of_ms, rows, rows / 2, 1024)
 }
 
 #[test]
@@ -298,158 +294,6 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
 }
 
 #[test]
-fn bill_reads_reject_missing_or_mismatched_usage_manifest() {
-  let rt = MockRuntime::new().expect("mock runtime");
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("codec"));
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
-    let plat = platform_identity(1);
-    let org_id = plane.org_ensure(&plat, 30, 3, budget()).await.expect("org");
-    let tenant = tenant_identity(org_id.get());
-    let receipt = plane
-      .db_create(DbCreateReq {
-        identity: &tenant,
-        req: DbRequest {
-          source: 30,
-          binding: 3,
-          namespace: 1,
-          ticket: 7103,
-        },
-        engine: &MockPgEngine,
-        name: "prod_db",
-        verifier: b"SCRAM-SHA-256:v1",
-        budget: budget(),
-      })
-      .await
-      .expect("create db");
-    let month = 202503_u32;
-    let db_id = receipt.resource.db_id;
-    let uid = receipt.resource.user_id.get();
-    let mid = utc_ms(2025, 3, 15);
-    let share_li = vec![(uid, reading(mid, 100))];
-    assert!(
-      plane
-        .publish_database_usage(&plat, &receipt, month, &share_li, budget())
-        .await
-        .expect("publish usage")
-    );
-    let version: UsageVersion = plane
-      .confirmed_usage_version(UsageVersionReq {
-        identity: &tenant,
-        org_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id,
-        budget: budget(),
-      })
-      .await
-      .expect("version");
-    let bill = Bill {
-      status: BillStatus::Priced,
-      usage_as_of_ms: mid,
-      usage_version: version,
-      settlement_version: 1,
-      currency: Some("USD".to_owned()),
-      amount: Some(Decimal::new("1.00").expect("dec")),
-      user_detail: Vec::new(),
-      upstream: None,
-      downstream: None,
-    };
-    assert!(
-      plane
-        .publish_bill(BillPublishReq {
-          identity: &plat,
-          org_id,
-          month,
-          engine: EngineKind::Pg,
-          db_id,
-          bill: &bill,
-          budget: budget(),
-        })
-        .await
-        .expect("publish bill")
-    );
-    assert!(
-      plane
-        .get_bill(UsageKeyReq {
-          identity: &tenant,
-          org_id: None,
-          month,
-          engine: EngineKind::Pg,
-          db_id,
-          budget: budget(),
-        })
-        .await
-        .expect("bill read")
-        .is_some()
-    );
-
-    // A later confirmed usage revision invalidates the bill reference.
-    let later = utc_ms(2025, 3, 20);
-    let newer_li = vec![(uid, reading(later, 200))];
-    assert!(
-      plane
-        .publish_database_usage(&plat, &receipt, month, &newer_li, budget())
-        .await
-        .expect("publish newer usage")
-    );
-    assert!(matches!(
-      plane
-        .get_bill(UsageKeyReq {
-          identity: &tenant,
-          org_id: None,
-          month,
-          engine: EngineKind::Pg,
-          db_id,
-          budget: budget(),
-        })
-        .await,
-      Err(Error::Conflict(_))
-    ));
-    assert!(matches!(
-      plane
-        .scan_bill_page(AdminScanReq {
-          identity: &tenant,
-          org_id: None,
-          month: Some(month),
-          after: None,
-          limit: 10,
-          budget: budget(),
-        })
-        .await,
-      Err(Error::Conflict(_))
-    ));
-
-    // Removing the referenced manifest turns the bill into an orphan row.
-    let manifest_key = usage_manifest_key(org_id.get(), month, EngineKind::Pg, db_id.get());
-    raw_write(&cluster, &manifest_key, None);
-    assert!(matches!(
-      plane
-        .get_bill(UsageKeyReq {
-          identity: &tenant,
-          org_id: None,
-          month,
-          engine: EngineKind::Pg,
-          db_id,
-          budget: budget(),
-        })
-        .await,
-      Err(Error::Conflict(_))
-    ));
-  });
-}
-
-#[test]
-fn decimal_ordering_is_numeric() {
-  let ten = Decimal::new("10.00").expect("ten");
-  let two = Decimal::new("2.00").expect("two");
-  assert!(ten > two);
-  assert!(Decimal::new("1.5").expect("a") > Decimal::new("1.49").expect("b"));
-  assert!(Decimal::new("0.09").expect("a") < Decimal::new("0.1").expect("b"));
-}
-
-#[test]
 fn purge_org_admin_rows_is_scoped_and_idempotent() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
@@ -457,40 +301,15 @@ fn purge_org_admin_rows_is_scoped_and_idempotent() {
     let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("codec"));
     let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
-    plane.set_group(&plat, 3, 5_000, budget()).await.expect("group");
     let org_a = plane.org_ensure(&plat, 30, 10, budget()).await.expect("org a");
     let org_b = plane.org_ensure(&plat, 30, 11, budget()).await.expect("org b");
-    let (uid_a, _) = plane
-      .user_create(&plat, Some(org_a), "user_a", None, budget())
-      .await
-      .expect("user a");
-    let (uid_b, _) = plane
-      .user_create(&plat, Some(org_b), "user_b", None, budget())
-      .await
-      .expect("user b");
-    for (org_id, uid) in [(org_a, uid_a), (org_b, uid_b)] {
-      assert!(
-        plane
-          .grant_org_group(&plat, org_id, 3, budget())
-          .await
-          .expect("grant")
-      );
-      assert!(
-        plane
-          .add_user_group(&plat, Some(org_id), uid, 3, budget())
-          .await
-          .expect("add user group")
-      );
+    for org_id in [org_a, org_b] {
       assert!(
         plane
           .freeze_account(&plat, &format!("login_{}", org_id.get()), org_id, budget())
           .await
           .expect("freeze")
       );
-      plane
-        .set_org_weight(&plat, org_id, 2_000, budget())
-        .await
-        .expect("weight");
     }
 
     plane
@@ -502,20 +321,6 @@ fn purge_org_admin_rows_is_scoped_and_idempotent() {
       .await
       .expect("purge a again");
 
-    assert!(
-      plane
-        .list_org_group(&plat, Some(org_a), budget())
-        .await
-        .expect("list a")
-        .is_empty()
-    );
-    assert!(
-      plane
-        .list_user_group(&plat, Some(org_a), None, budget())
-        .await
-        .expect("list user a")
-        .is_empty()
-    );
     assert_eq!(
       plane
         .get_frozen_org(&plat, &format!("login_{}", org_a.get()), org_a, budget())
@@ -525,43 +330,10 @@ fn purge_org_admin_rows_is_scoped_and_idempotent() {
     );
     assert_eq!(
       plane
-        .effective_org_weight(org_a, budget())
-        .await
-        .expect("weight a")
-        .get(),
-      ORG_WEIGHT_DEFAULT.get()
-    );
-
-    assert_eq!(
-      plane
-        .list_org_group(&plat, Some(org_b), budget())
-        .await
-        .expect("list b")
-        .len(),
-      1
-    );
-    assert_eq!(
-      plane
-        .list_user_group(&plat, Some(org_b), None, budget())
-        .await
-        .expect("list user b")
-        .len(),
-      1
-    );
-    assert_eq!(
-      plane
         .get_frozen_org(&plat, &format!("login_{}", org_b.get()), org_b, budget())
         .await
         .expect("frozen b"),
       Some(org_b.get())
-    );
-    assert_eq!(
-      plane
-        .effective_org_weight(org_b, budget())
-        .await
-        .expect("weight b")
-        .get(),
-      2_000
     );
   });
 }

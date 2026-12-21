@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! r11k5: region scan packets stay within the byte budget, compute request
 //! rows from proven key width, and expose a single-row oversized contract.
 

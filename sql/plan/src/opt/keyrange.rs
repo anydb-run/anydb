@@ -243,7 +243,6 @@ pub fn prune_scan_with_params(
   })
 }
 
-
 /// Intersects two sorted, normalized range lists with a linear two-pointer
 /// merge.
 ///
@@ -268,7 +267,6 @@ pub fn intersect_list(left: &[KeyRange], right: &[KeyRange]) -> Vec<KeyRange> {
   }
   out
 }
-
 
 /// Bounds of one comparison predicate in column-key space.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,8 +319,6 @@ pub fn key_successor(col_ty: SqlType, key: &[u8]) -> Option<Vec<u8>> {
   strinc(key)
 }
 
-
-
 /// Builds the canonical bounds of one comparison over an already-encoded key
 /// column, without any enclosing prefix.
 ///
@@ -370,7 +366,6 @@ pub fn int_handle_successor(key: &[u8]) -> Option<Vec<u8>> {
   let next = value.checked_add(1)?;
   Some(encode_i64(next).to_vec())
 }
-
 
 /// Relationship between a `LIKE` pattern's literal prefix and its match set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,7 +476,6 @@ pub fn like_column_range(pattern: &str, encode: impl Fn(&[u8]) -> Option<Vec<u8>
   }
 }
 
-
 /// Returns the equivalent operator after swapping operands, or `None` when
 /// the operator is not commutative.
 ///
@@ -498,7 +492,6 @@ pub const fn commute_comparison(op: BinaryOp) -> Option<BinaryOp> {
   })
 }
 
-
 /// Encodes one literal as a memcomparable key without a scope prefix.
 pub fn literal_key_bytes(plan: &PlanRef<'_>, col_ty: SqlType, literal: ExprId) -> Option<Vec<u8>> {
   let value = literal_value(plan, literal, &[])?;
@@ -507,7 +500,6 @@ pub fn literal_key_bytes(plan: &PlanRef<'_>, col_ty: SqlType, literal: ExprId) -
   encode_key(&datum, &mut out).ok()?;
   Some(out)
 }
-
 
 /// Whether `ty` is a text or bytea column type whose keys preserve LIKE prefixes.
 pub const fn is_text_type(ty: SqlType) -> bool {
@@ -521,7 +513,6 @@ pub const fn is_text_type(ty: SqlType) -> bool {
       | SqlType::Bytea
   )
 }
-
 
 /// Whether `ty` is a character-string type whose casts can change stored bytes.
 pub fn is_text_cast_type(ty: SqlType) -> bool {
@@ -549,8 +540,6 @@ pub fn is_lossless_text_cast(from: SqlType, to: SqlType, type_mod: i32) -> bool 
       )
     )
 }
-
-
 
 /// Whether a column-side cast preserves every value and its sort order.
 ///

@@ -237,7 +237,9 @@ fn decode_datum_wire(r: &mut WireReader<'_>) -> Result<OwnedDatum> {
       micro: r.i64()?,
     }),
     TAG_VECTOR => {
-      let count = r.u32().map_err(|_| Error::Codec("malformed vector payload"))? as usize;
+      let count = r
+        .u32()
+        .map_err(|_| Error::Codec("malformed vector payload"))? as usize;
       let byte_len = count
         .checked_mul(4)
         .ok_or(Error::Codec("malformed vector payload"))?;

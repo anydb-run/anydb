@@ -1,6 +1,6 @@
 //! Bounded cooperative checkpoints shared by synchronous inner loops.
 //!
-//! Operators check cancellation, CPU budget and deadlines at every batch
+//! Operators check cancellation and deadlines at every batch
 //! boundary; loops that can spend an unbounded amount of work inside one batch
 //! advance a tick counter and run the same checkpoint every bounded step.
 //! Fallible adaptive merge sort uses the same tick so a huge in-memory sort
@@ -13,7 +13,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{TimeoutBudget, cpu};
+use anydb_base::TimeoutBudget;
 use hio::sync::AbortToken;
 
 use crate::error::{Error, Result};
@@ -30,7 +30,7 @@ pub const fn tick_due(step: usize) -> bool {
   step & (CHECKPOINT_STRIDE - 1) == CHECKPOINT_STRIDE - 1
 }
 
-/// Cancellation, CPU and deadline state shared by one synchronous loop.
+/// Cancellation and deadline state shared by one synchronous loop.
 #[derive(Clone)]
 pub struct SyncCheckpoint {
   abort: Option<AbortToken>,
@@ -43,7 +43,7 @@ impl SyncCheckpoint {
     Self { abort, budget }
   }
 
-  /// A checkpoint that observes only the thread CPU meter.
+  /// A checkpoint that observes neither cancellation nor a deadline.
   pub const fn none() -> Self {
     Self {
       abort: None,
@@ -63,14 +63,13 @@ impl SyncCheckpoint {
     self.abort.clone()
   }
 
-  /// Checks cancellation, CPU budget and deadlines in that order.
+  /// Checks cancellation and deadlines in that order.
   pub fn check(&self) -> Result<()> {
     if let Some(token) = &self.abort
       && token.is_aborted()
     {
       return Err(Error::Canceled);
     }
-    cpu::checkpoint()?;
     if let Some(kind) = self.budget.expired_kind(Instant::now()) {
       return Err(Error::Timeout(kind));
     }
@@ -192,10 +191,10 @@ impl StepCounter {
 
 /// Runs the active checkpoint on a bounded synchronous-loop step.
 ///
-/// Executor loops with an [`crate::ExecContext`] publish their abort token,
-/// CPU meter and deadline budget through the active thread-local checkpoint,
-/// so synchronous host helpers observe all three without threading a context
-/// through every operator. Without an active context only the CPU meter runs.
+/// Executor loops with an [`crate::ExecContext`] publish their abort token and
+/// deadline budget through the active thread-local checkpoint, so synchronous
+/// host helpers observe both without threading a context through every
+/// operator. Without an active context no constraint applies.
 pub fn checkpoint_tick(step: usize) -> Result<()> {
   if !tick_due(step) {
     return Ok(());
@@ -203,7 +202,7 @@ pub fn checkpoint_tick(step: usize) -> Result<()> {
   if let Some(active) = SyncCheckpoint::current() {
     active.check()
   } else {
-    cpu::checkpoint().map_err(Error::from)
+    Ok(())
   }
 }
 

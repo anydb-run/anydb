@@ -605,3 +605,69 @@ fn distinct_spill_preserves_null_and_first_row() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn hash_agg_respects_smaller_context_spill_budget() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let row_li: Vec<DataRow> = (0..400i64)
+      .map(|value| vec![OwnedDatum::Int8(value), OwnedDatum::Int8(1)])
+      .collect();
+    let exec = AggregateExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], row_li),
+      vec![0],
+      Vec::new(),
+      vec![AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1)))],
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(64 * 1024 * 1024)
+    .with_spill(hio_spill(256));
+    let mut exec = PhysExec::Aggregate(Box::new(exec));
+    let mut run_ctx = ctx()
+      .with_work_mem(64 * 1024 * 1024)
+      .with_spill_work_mem(256);
+    let mut out = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut run_ctx).await? {
+      out.extend(chunk.row_iter());
+    }
+    assert_eq!(out.len(), 400);
+    assert!(out.iter().all(|row| row[1] == OwnedDatum::Int8(1)));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn single_group_unbounded_aggregates_report_memory_limit() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let row_li: Vec<DataRow> = (0..64)
+      .map(|_| vec![OwnedDatum::Text("payload-payload-payload-payload".into())])
+      .collect();
+    for (func, out_ty) in [
+      (AggFunc::ArrayAgg, SqlType::TextArray),
+      (AggFunc::StringAgg, SqlType::Text),
+    ] {
+      let mut spec = AggSpec::new(func, Some(ScalarExpr::Col(0)));
+      if func == AggFunc::StringAgg {
+        spec.delim = Some(ScalarExpr::Const(OwnedDatum::Text(",".into())));
+      }
+      let exec = AggregateExec::new(
+        value_exec(vec![SqlType::Text], row_li.clone()),
+        Vec::new(),
+        Vec::new(),
+        vec![spec],
+        vec![out_ty],
+      )
+      .with_work_mem(512)
+      .with_spill(hio_spill(512));
+      let mut exec = PhysExec::Aggregate(Box::new(exec));
+      let err = collect(&mut exec)
+        .await
+        .expect_err("an unbounded single group must not exceed work_mem");
+      assert!(matches!(err, Error::WorkMemExceeded));
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -7,7 +7,7 @@ use std::{
 
 use anydb_base::TimeoutBudget;
 use anydb_grpc::GrpcError;
-use anydb_kv_proto::{coprocessor, errorpb, kvrpcpb, metapb, path};
+use anydb_kv_proto::{coprocessor, errorpb, kvrpcpb, metapb};
 
 use super::{
   TiKvClient, copr_wire_range_li,
@@ -16,12 +16,12 @@ use super::{
   support::{run_stale_hedge, select_stale_peer_pair, stale_hedge_delay},
 };
 use crate::{
-  copr::CoprCacheStat,
+  copr::{CoprCacheStat, REQ_TYPE_ANALYZE},
   error::{KvError, KvResult},
+  keyspace::KeyspaceCodec,
   lock::ResolvedLockCache,
   region::RegionMeta,
   retry::{RetryClass, RetryFailure, run_with_retry},
-  transport::is_conn_gone,
 };
 
 /// Deadline and per-request lock hints of one coprocessor call.
@@ -210,33 +210,39 @@ impl TiKvClient {
         )
         .map_err(|err| CoprAttemptErr::Fatal(CoprFail::from(err)))?;
       let target_store_id = ctx.peer.map_or(current_ref.store_id, |p| p.store_id);
-      let conn = self
-        .transport
-        .store_conn_within(target_store_id, spec.budget)
-        .await
-        .map_err(|err| CoprAttemptErr::Fatal(CoprFail::from(err)))?;
       // The rebuilt context must keep the caller's metrics label and routing
       // hints; otherwise every retry would fall back to "external" and lose
       // the follower-read / cache hints set by the coprocessor caller.
       carry_copr_route(&mut ctx, call.context.as_ref());
+      let base_source = call
+        .context
+        .as_ref()
+        .map_or("external", |base| base.request_source.as_str());
+      let source = KeyspaceCodec::coprocessor_source(
+        base_source,
+        call.tp == REQ_TYPE_ANALYZE,
+        call.paging_size != 0,
+        !call.task_li.is_empty() || call.range_li.len() > 1,
+        ctx.not_fill_cache,
+        call.is_cache_enabled,
+      )
+      .unwrap_or(base_source);
+      self.keyspace.layer_context(&mut ctx, source);
       let mut request = req_template;
       if request.is_cache_enabled {
         ctx.record_time_stat = true;
       }
       request.context = Some(ctx);
-      let resp: coprocessor::Response = match conn
-        .channel
-        .unary(path::tikv::COPROCESSOR, &request, spec.budget, attempt_at)
+      let resp = match self
+        .transport
+        .copr_call(target_store_id, request, spec.budget, attempt_at)
         .await
       {
         Ok(resp) => resp,
         Err(error) => {
-          if is_conn_gone(&error) {
-            self.transport.evict_store(target_store_id);
-          }
           let retryable = matches!(
-            error,
-            GrpcError::Closed | GrpcError::Unavailable | GrpcError::Io(_)
+            &error,
+            KvError::Grpc(GrpcError::Closed | GrpcError::Unavailable | GrpcError::Io(_))
           );
           let class = if retryable {
             RetryClass::TransientIo
@@ -245,10 +251,7 @@ impl TiKvClient {
           };
           return Err(CoprAttemptErr::Transport {
             retryable,
-            fail: CoprFail {
-              class,
-              error: error.into(),
-            },
+            fail: CoprFail { class, error },
           });
         }
       };

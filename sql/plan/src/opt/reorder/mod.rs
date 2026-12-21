@@ -10,24 +10,24 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 mod agg_push_helper;
 mod agg_pushdown;
-mod cost;
 mod common;
+mod cost;
 mod eq_closure;
-mod sel_const;
-mod selectivity;
 mod graph;
 mod null_check;
 mod null_reject;
 pub(super) mod outer_remap;
 mod outer_swap;
 pub(crate) mod remap;
+mod sel_const;
+mod selectivity;
 mod task;
 mod tree;
 
 pub use cost::estimate_plan_cost;
-pub use task::{BestTask, PropHash, RequiredProp, TaskKind, TaskMemo, find_best_task};
 use graph::{is_component_entry, reorder_component};
 use remap::{ExprRemapper, range_usize, remap_expr_ref_range, remap_sort_range};
+pub use task::{BestTask, PropHash, RequiredProp, TaskKind, TaskMemo, find_best_task};
 use tree::{
   count_parent, node_width, optimize_agg, optimize_barrier_join, optimize_expr_subquery_li,
   optimize_project, optimize_scan_filter, optimize_window,

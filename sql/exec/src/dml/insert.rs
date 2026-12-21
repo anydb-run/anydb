@@ -238,12 +238,6 @@ impl<B: KvClient> InsertExec<B> {
     self.selected_cnt
   }
 
-  /// First generated identifier that was actually inserted as a new row.
-  #[inline]
-  pub const fn first_inserted_auto_id(&self) -> Option<i64> {
-    self.first_inserted_auto
-  }
-
   /// Restarts the input scan and the statement counters.
   pub fn reset(&mut self) -> Result<()> {
     self.input.reset()?;
@@ -320,8 +314,15 @@ impl<B: KvClient> InsertExec<B> {
         && self.run_insert_batch(ctx, host, &mut out).await?
       {
         self.returning_row_li.append(&mut out);
-        if self.pending_returning_row() >= DEFAULT_CHUNK_ROW_CNT {
-          return self.take_returning_batch();
+        if pending_returning_row(&self.returning_row_li, self.returning_cursor)
+          >= DEFAULT_CHUNK_ROW_CNT
+        {
+          return take_returning_batch(
+            &mut self.returning_row_li,
+            &mut self.returning_cursor,
+            &self.out_ty,
+            &mut self.done,
+          );
         }
         continue;
       }
@@ -437,10 +438,8 @@ impl<B: KvClient> InsertExec<B> {
         // catches an in-transaction duplicate and `Assertion::NotExist` catches
         // a committed one. A routed child keeps the probe because its own
         // unique descriptors may differ from the parent's.
-        let probe_remote = multi_insert
-          || routed.is_some()
-          || self.conflict.is_some()
-          || self.force_probe;
+        let probe_remote =
+          multi_insert || routed.is_some() || self.conflict.is_some() || self.force_probe;
         probed_remote = probe_remote;
         conflict = self
           .find_conflict(host, &full_row, routed.as_ref(), probe_remote, ctx)
@@ -537,8 +536,15 @@ impl<B: KvClient> InsertExec<B> {
           )
           .await?;
         self.returning_row_li.append(&mut out);
-        if self.pending_returning_row() >= DEFAULT_CHUNK_ROW_CNT {
-          return self.take_returning_batch();
+        if pending_returning_row(&self.returning_row_li, self.returning_cursor)
+          >= DEFAULT_CHUNK_ROW_CNT
+        {
+          return take_returning_batch(
+            &mut self.returning_row_li,
+            &mut self.returning_cursor,
+            &self.out_ty,
+            &mut self.done,
+          );
         }
         continue;
       }
@@ -560,8 +566,15 @@ impl<B: KvClient> InsertExec<B> {
         .await?;
       if !out.is_empty() {
         self.returning_row_li.append(&mut out);
-        if self.pending_returning_row() >= DEFAULT_CHUNK_ROW_CNT {
-          return self.take_returning_batch();
+        if pending_returning_row(&self.returning_row_li, self.returning_cursor)
+          >= DEFAULT_CHUNK_ROW_CNT
+        {
+          return take_returning_batch(
+            &mut self.returning_row_li,
+            &mut self.returning_cursor,
+            &self.out_ty,
+            &mut self.done,
+          );
         }
       }
     }
@@ -573,29 +586,20 @@ impl<B: KvClient> InsertExec<B> {
       }
       event_li.push(DmlEvent::Insert);
       host.after_stmt_li(&event_li).await?;
-      return self.take_returning_batch();
+      return take_returning_batch(
+        &mut self.returning_row_li,
+        &mut self.returning_cursor,
+        &self.out_ty,
+        &mut self.done,
+      );
     }
     self.done = true;
-    self.take_returning_batch()
-  }
-
-  /// Rows produced but not yet exposed by a `RETURNING` batch.
-  fn pending_returning_row(&self) -> usize {
-    self
-      .returning_row_li
-      .len()
-      .saturating_sub(self.returning_cursor)
-  }
-
-  /// Moves the next bounded `RETURNING` batch out, or ends the statement.
-  fn take_returning_batch(&mut self) -> Result<Option<DataChunk>> {
-    match take_row_slice(&mut self.returning_row_li, &mut self.returning_cursor) {
-      Some(row_li) => Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?)),
-      None => {
-        self.done = true;
-        Ok(None)
-      }
-    }
+    take_returning_batch(
+      &mut self.returning_row_li,
+      &mut self.returning_cursor,
+      &self.out_ty,
+      &mut self.done,
+    )
   }
 
   /// Pairs the input row with the columns the statement actually supplied.
@@ -669,25 +673,22 @@ impl<B: KvClient> InsertExec<B> {
         // explicit identifier is the watermark and not one past it.
         let budget = ctx.budget;
         ctx
-          .race(auto_id.cache.rebase_budget(
-            auto_id.key,
-            auto_id.kind,
-            id,
-            now_ms(),
-            budget,
-          ))
+          .race(
+            auto_id
+              .cache
+              .rebase_budget(auto_id.key, auto_id.kind, id, now_ms(), budget),
+          )
           .await??;
       }
       return Ok(None);
     }
     let budget = ctx.budget;
     let id = ctx
-      .race(auto_id.cache.alloc_one_budget(
-        auto_id.key,
-        auto_id.kind,
-        now_ms(),
-        budget,
-      ))
+      .race(
+        auto_id
+          .cache
+          .alloc_one_budget(auto_id.key, auto_id.kind, now_ms(), budget),
+      )
       .await??;
     auto_id
       .fetch_cnt

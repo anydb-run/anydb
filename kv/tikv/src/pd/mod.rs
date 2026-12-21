@@ -7,9 +7,11 @@
 
 mod client;
 mod client_util;
+mod discovery;
 mod gc;
 mod lock_resolve;
 mod lock_state;
+mod query_stream;
 mod resource_group;
 mod tso;
 mod tso_stream;

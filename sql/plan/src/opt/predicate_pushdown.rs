@@ -221,7 +221,7 @@ fn rewrite_node(plan: &mut PlanIr, id: PlanId, ctx: &mut RewriteCtx) -> Option<P
 ///
 /// Recreating such a node would orphan its side table, and recursive CTEs must
 /// never be rewritten through their back edge.
-fn is_side_table_root(plan: &PlanIr, id: PlanId) -> bool {
+pub(super) fn is_side_table_root(plan: &PlanIr, id: PlanId) -> bool {
   plan.recursive_cte_ref(id).is_some()
     || plan.sequence_of(id).is_some()
     || plan.hierarchy_of(id).is_some()

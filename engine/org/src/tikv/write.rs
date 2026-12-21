@@ -15,7 +15,7 @@ use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::ID_LEN;
 
-use super::{REQUEST_SOURCE, TiKvOrgStore, retry_cas};
+use super::{REQUEST_SOURCE, TiKvOrgStore, crud::ORG_RBAC_INDEX_TABLE, retry_cas};
 use crate::{
   Error,
   destroy::{finish_org_destroy, has_org_destroy_hook, prepare_org_destroy},
@@ -47,12 +47,19 @@ const DESTROY_STAGE_BINDING: u32 = 13;
 const DESTROY_STAGE_REQUEST: u32 = 14;
 /// Cleanup stage that removes org RBAC secondary index rows.
 const DESTROY_STAGE_RBAC_INDEX: u32 = 15;
-/// Reserved metadata slot holding org RBAC secondary indexes.
-const ORG_RBAC_INDEX_TABLE: i64 = 15;
 /// Trailing tag of the resumable org-destroy cleanup progress row.
 const DESTROY_PROGRESS_TAG: u8 = b'p';
 /// Format byte of the org-destroy cleanup progress payload.
 const DESTROY_PROGRESS_FORMAT: u8 = 1;
+
+/// One bounded page of durable org-destroy tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgDestroyPage {
+  /// Decoded tasks on this page, excluding cleanup progress rows.
+  pub task_li: Vec<OrgDestroyTask>,
+  /// Key cursor for the next page, or `None` when the prefix is exhausted.
+  pub next_cursor: Option<Vec<u8>>,
+}
 
 /// Key of the cleanup progress row of one org-destroy task.
 ///
@@ -688,25 +695,44 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
 
   /// Lists every durable org-destroy task awaiting cleanup.
   pub async fn pending_destroy_li(&self, budget: TimeoutBudget) -> Result<Vec<OrgDestroyTask>> {
+    let mut task_li = Vec::new();
+    let mut cursor = Vec::new();
+    loop {
+      let page = self
+        .pending_destroy_page(&cursor, super::SCAN_LIMIT, budget)
+        .await?;
+      task_li.extend(page.task_li);
+      let Some(next) = page.next_cursor else {
+        break;
+      };
+      cursor = next;
+    }
+    Ok(task_li)
+  }
+
+  /// Lists one bounded page of durable org-destroy tasks awaiting cleanup.
+  pub async fn pending_destroy_page(
+    &self,
+    cursor: &[u8],
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<OrgDestroyPage> {
+    check_budget(&budget)?;
     let read_ts = self.backend.tso().await?;
-    let pair_li = self
-      .scan_all(org_destroy_all_prefix(), read_ts, budget)
+    let prefix = org_destroy_all_prefix();
+    let (pair_li, next_cursor) = self
+      .scan_prefix_page(&prefix, cursor, limit, read_ts, budget)
       .await?;
     let mut task_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      if parse_org_destroy_progress_key(&key).is_some() {
-        continue;
+      if let Some(task) = decode_org_destroy_task(&key, &raw)? {
+        task_li.push(task);
       }
-      let Some(org_id) = parse_org_destroy_key(&key) else {
-        return Err(Error::CorruptKey);
-      };
-      let task = OrgDestroyTask::decode(&raw)?;
-      if task.org_id != org_id {
-        return Err(Error::CorruptKey);
-      }
-      task_li.push(task);
     }
-    Ok(task_li)
+    Ok(OrgDestroyPage {
+      task_li,
+      next_cursor,
+    })
   }
 
   /// Whether `org_id` still has any pending engine cleanup task.
@@ -727,19 +753,29 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// offline or failing stay durable and the first failure is returned after
   /// all other tasks have been attempted.
   pub async fn resume_org_destroy(&self, budget: TimeoutBudget) -> Result<usize> {
-    let task_li = self.pending_destroy_li(budget).await?;
     let mut done = 0_usize;
     let mut first_err = None;
-    for task in task_li {
-      let org_id = task.org_id;
-      match self.drive_org_destroy(org_id, task, budget).await {
-        Ok(()) => done = done.saturating_add(1),
-        Err(err) => {
-          if first_err.is_none() {
-            first_err = Some(err);
+    let mut cursor = Vec::new();
+    loop {
+      check_budget(&budget)?;
+      let page = self
+        .pending_destroy_page(&cursor, super::SCAN_LIMIT, budget)
+        .await?;
+      for task in page.task_li {
+        let org_id = task.org_id;
+        match self.drive_org_destroy(org_id, task, budget).await {
+          Ok(()) => done = done.saturating_add(1),
+          Err(err) => {
+            if first_err.is_none() {
+              first_err = Some(err);
+            }
           }
         }
       }
+      let Some(next) = page.next_cursor else {
+        break;
+      };
+      cursor = next;
     }
     if let Some(err) = first_err {
       return Err(err);
@@ -795,4 +831,19 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       }
     }
   }
+}
+
+/// Decodes one org-destroy task row, skipping resumable progress rows.
+fn decode_org_destroy_task(key: &[u8], raw: &[u8]) -> Result<Option<OrgDestroyTask>> {
+  if parse_org_destroy_progress_key(key).is_some() {
+    return Ok(None);
+  }
+  let Some(org_id) = parse_org_destroy_key(key) else {
+    return Err(Error::CorruptKey);
+  };
+  let task = OrgDestroyTask::decode(raw)?;
+  if task.org_id != org_id {
+    return Err(Error::CorruptKey);
+  }
+  Ok(Some(task))
 }

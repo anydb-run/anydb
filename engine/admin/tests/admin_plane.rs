@@ -1,13 +1,11 @@
 //! Integration tests for `anydb_admin_core::TiKvAdminPlane`.
 
 use anydb_admin_core::{
-  AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, Error, FrozenAdminSpi, GroupAdminSpi,
-  OrgAdminSpi, Payment, TiKvAdminPlane, UsageAdminSpi, UsageManifestDetail, UsageReading,
-  UsageVersion, UserAdminSpi, UserBill,
+  AdminIdentity, Error, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi,
+  UsageManifestDetail, UsageReading, UserAdminSpi,
 };
 use anydb_admin_core::spi::{
-  AdminScanReq, BillPublishReq, DbCreateReq, UsageDetailReq, UsageKeyReq, UsagePendingReq,
-  UsageVersionReq,
+  DbCreateReq, UsageDetailReq, UsageKeyReq, UsagePendingReq,
 };
 use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -249,7 +247,7 @@ fn org_db_user_and_grant_flow() {
 }
 
 #[test]
-fn group_policy_and_frozen_lifecycle() {
+fn frozen_lifecycle() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -258,89 +256,8 @@ fn group_policy_and_frozen_lifecycle() {
     let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
-    plane
-      .init_default_groups(&plat, budget())
-      .await
-      .expect("init defaults");
-    assert_eq!(
-      plane
-        .effective_cpu_ms(None, budget())
-        .await
-        .expect("default cpu"),
-      1_000
-    );
-
-    plane
-      .set_group(&plat, 3, 5_000, budget())
-      .await
-      .expect("set group 3");
     let org_id = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get(), RoleScope::OrgAdmin);
-    let (uid, _) = plane
-      .user_create(&tenant, None, "bob", None, budget())
-      .await
-      .expect("create bob");
-
-    // Without org grant, user selection is rejected.
-    assert!(matches!(
-      plane.add_user_group(&tenant, None, uid, 3, budget()).await,
-      Err(Error::GroupNotGranted)
-    ));
-
-    // Grant group 2 and 3 to org, assign to bob, effective is max(30_000, 5_000).
-    assert!(
-      plane
-        .grant_org_group(&plat, org_id, 2, budget())
-        .await
-        .expect("grant 2")
-    );
-    assert!(
-      plane
-        .grant_org_group(&plat, org_id, 3, budget())
-        .await
-        .expect("grant 3")
-    );
-    assert!(
-      plane
-        .add_user_group(&tenant, None, uid, 3, budget())
-        .await
-        .expect("add 3")
-    );
-    assert_eq!(
-      plane
-        .effective_cpu_ms(Some((org_id, uid)), budget())
-        .await
-        .expect("eff 5s"),
-      5_000
-    );
-    assert!(
-      plane
-        .add_user_group(&tenant, None, uid, 2, budget())
-        .await
-        .expect("add 2")
-    );
-    assert_eq!(
-      plane
-        .effective_cpu_ms(Some((org_id, uid)), budget())
-        .await
-        .expect("eff 30s"),
-      30_000
-    );
-
-    // Revoking group 2 from org immediately falls back effective limit to 5_000.
-    assert!(
-      plane
-        .revoke_org_group(&plat, org_id, 2, budget())
-        .await
-        .expect("revoke 2")
-    );
-    assert_eq!(
-      plane
-        .effective_cpu_ms(Some((org_id, uid)), budget())
-        .await
-        .expect("eff 5s after revoke"),
-      5_000
-    );
 
     // Account freeze & pagination with tenant isolation.
     let org_other = plane
@@ -396,7 +313,7 @@ fn group_policy_and_frozen_lifecycle() {
 }
 
 #[test]
-fn usage_bill_and_payment_atomicity() {
+fn usage_manifest_lifecycle() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -469,11 +386,11 @@ fn usage_bill_and_payment_atomicity() {
     let mut share_li = vec![
       (
         default_uid.get(),
-        UsageReading::from_cumulative(mid_month, 100_000, 1024, 86_400_000),
+        UsageReading::from_cumulative(mid_month, 1000, 20, 1024),
       ),
       (
         other_uid.get(),
-        UsageReading::from_cumulative(mid_month, 200_000, 2048, 86_400_000),
+        UsageReading::from_cumulative(mid_month, 2000, 40, 2048),
       ),
     ];
     share_li.sort_by_key(|(uid, _)| *uid);
@@ -489,11 +406,11 @@ fn usage_bill_and_payment_atomicity() {
     let mut regressed_li = vec![
       (
         default_uid.get(),
-        UsageReading::from_cumulative(later, 1_000, 1024, 86_400_000),
+        UsageReading::from_cumulative(later, 10, 1, 1024),
       ),
       (
         other_uid.get(),
-        UsageReading::from_cumulative(later, 2_000, 2048, 86_400_000),
+        UsageReading::from_cumulative(later, 20, 2, 2048),
       ),
     ];
     regressed_li.sort_by_key(|(uid, _)| *uid);
@@ -526,102 +443,5 @@ fn usage_bill_and_payment_atomicity() {
       .expect("manifest exists");
     assert_eq!(manifest.name, "prod_renamed");
 
-    // Bill verified against confirmed usage version.
-    let version: UsageVersion = plane
-      .confirmed_usage_version(UsageVersionReq {
-        identity: &tenant,
-        org_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id,
-        budget: budget(),
-      })
-      .await
-      .expect("confirmed version");
-    let bill = Bill {
-      status: BillStatus::Priced,
-      usage_as_of_ms: mid_month,
-      usage_version: version,
-      settlement_version: 1,
-      currency: Some("USD".to_owned()),
-      amount: Some(Decimal::new("12.50").expect("dec")),
-      user_detail: vec![UserBill {
-        user: default_uid.get(),
-        currency: "USD".to_owned(),
-        amount: Decimal::new("12.50").expect("dec"),
-      }],
-      upstream: None,
-      downstream: None,
-    };
-    assert!(
-      plane
-        .publish_bill(BillPublishReq {
-          identity: &plat,
-          org_id,
-          month,
-          engine: EngineKind::Pg,
-          db_id,
-          bill: &bill,
-          budget: budget(),
-        })
-        .await
-        .expect("publish bill")
-    );
-    let bill_page = plane
-      .scan_bill_page(AdminScanReq {
-        identity: &tenant,
-        org_id: None,
-        month: Some(month),
-        after: None,
-        limit: 10,
-        budget: budget(),
-      })
-      .await
-      .expect("scan bills");
-    assert_eq!(bill_page.item_li.len(), 1);
-    assert_eq!(bill_page.item_li[0].bill, bill);
-
-    // Payment idempotency and conflict.
-    let payment = Payment {
-      transaction: "tx_001".to_owned(),
-      currency: "USD".to_owned(),
-      amount: Decimal::new("12.5").expect("dec"),
-    };
-    assert!(
-      plane
-        .publish_payment(&plat, org_id, month, &payment, budget())
-        .await
-        .expect("pay")
-    );
-    assert!(
-      !plane
-        .publish_payment(&plat, org_id, month, &payment, budget())
-        .await
-        .expect("replay")
-    );
-    let conflict_payment = Payment {
-      transaction: "tx_001".to_owned(),
-      currency: "USD".to_owned(),
-      amount: Decimal::new("99").expect("dec"),
-    };
-    assert!(matches!(
-      plane
-        .publish_payment(&plat, org_id, month, &conflict_payment, budget())
-        .await,
-      Err(Error::Conflict(_))
-    ));
-
-    let pay_page = plane
-      .scan_payment_page(AdminScanReq {
-        identity: &tenant,
-        org_id: None,
-        month: Some(month),
-        after: None,
-        limit: 10,
-        budget: budget(),
-      })
-      .await
-      .expect("scan payments");
-    assert_eq!(pay_page.item_li.len(), 1);
   });
 }

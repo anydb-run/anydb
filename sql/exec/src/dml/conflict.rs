@@ -223,11 +223,7 @@ impl<B: KvClient> InsertExec<B> {
         .map_err(Error::from)?
     } else {
       ctx
-        .race(txn.batch_get_for_update(
-          &key_li,
-          LockStrength::Update,
-          LockWait::Block,
-        ))
+        .race(txn.batch_get_for_update(&key_li, LockStrength::Update, LockWait::Block))
         .await?
         .map_err(Error::from)?
     };
@@ -436,7 +432,7 @@ impl<B: KvClient> InsertExec<B> {
         if !conflict.allow_repeat_update && self.written.contains(&key) {
           return Err(Error::ConflictUpdateTwice);
         }
-        if !conflict.allow_repeat_update && !self.touched.insert(key) {
+        if !conflict.allow_repeat_update && !self.touched.insert(key.clone()) {
           return Err(Error::ConflictUpdateTwice);
         }
         let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
@@ -514,6 +510,10 @@ impl<B: KvClient> InsertExec<B> {
           } else {
             handle_of_row(&dest.store, &dest_full, &dest_row, &dest_pk)?
           };
+          let new_key = dest.store.row_key(&new_handle);
+          if !conflict.allow_repeat_update && new_key != key && self.touched.contains(&new_key) {
+            return Err(Error::ConflictUpdateTwice);
+          }
           let value_li: Vec<(ColId, OwnedDatum)> = dest_full
             .iter()
             .copied()
@@ -521,9 +521,7 @@ impl<B: KvClient> InsertExec<B> {
             .collect();
           let mut txn = ctx.race(self.txn.lock()).await?;
           txn.set_schema_fence(dest.fence);
-          host
-            .track_predicate_epoch(&mut txn, &dest.store)
-            .await?;
+          host.track_predicate_epoch(&mut txn, &dest.store).await?;
           if fresh_row(&dest.store, &mut txn, &new_handle, &dest_full, ctx)
             .await?
             .is_some()
@@ -560,6 +558,9 @@ impl<B: KvClient> InsertExec<B> {
             .store
             .insert(&mut txn, &new_handle, &value_li)
             .map_err(Error::from)?;
+          if new_key != key {
+            self.touched.insert(new_key);
+          }
           host
             .maintain_custom_index(
               DmlEvent::Delete,
@@ -580,6 +581,19 @@ impl<B: KvClient> InsertExec<B> {
             .await?;
           &dest.store
         } else {
+          let updated_key = if pk_col_li.is_empty() {
+            None
+          } else {
+            let new_handle = handle_of_row(store, projection, &updated, &pk_col_li)?;
+            let new_key = store.row_key(&new_handle);
+            (new_key != key).then_some(new_key)
+          };
+          if let Some(new_key) = &updated_key
+            && !conflict.allow_repeat_update
+            && self.touched.contains(new_key)
+          {
+            return Err(Error::ConflictUpdateTwice);
+          }
           let updated_handle = {
             let mut txn = ctx.race(self.txn.lock()).await?;
             replace_row(
@@ -600,6 +614,9 @@ impl<B: KvClient> InsertExec<B> {
           let Some(updated_handle) = updated_handle else {
             return Ok(());
           };
+          if let Some(new_key) = updated_key {
+            self.touched.insert(new_key);
+          }
           host
             .maintain_custom_index(
               DmlEvent::Update,

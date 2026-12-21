@@ -24,10 +24,11 @@ pub struct UpdateCfg {
 impl UpdateCfg {
   /// Builds a configuration over the full table projection.
   pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Result<Self> {
+    let cfg = full_table_cfg(store, out_ty)?;
     Ok(Self {
-      projection: store.full_projection(),
-      pk_col_li: declared_pk_col_li(store)?,
-      out_ty,
+      projection: cfg.projection,
+      pk_col_li: cfg.pk_col_li,
+      out_ty: cfg.out_ty,
       where_pred: None,
     })
   }
@@ -242,7 +243,11 @@ impl<B: KvClient> UpdateExec<B> {
       return Ok(());
     }
     if !self.set_li.iter().all(|(_, expr)| scalar_is_pure(expr))
-      || self.cfg.where_pred.as_ref().is_some_and(|pred| !pred_is_pure(pred))
+      || self
+        .cfg
+        .where_pred
+        .as_ref()
+        .is_some_and(|pred| !pred_is_pure(pred))
     {
       return Ok(());
     }
@@ -317,10 +322,20 @@ impl<B: KvClient> UpdateExec<B> {
         if !self.flushed {
           self.flushed = true;
           host.after_stmt(DmlEvent::Update).await?;
-          return self.take_returning_batch();
+          return take_returning_batch(
+            &mut self.returning_row_li,
+            &mut self.returning_cursor,
+            &self.out_ty,
+            &mut self.done,
+          );
         }
         self.done = true;
-        return self.take_returning_batch();
+        return take_returning_batch(
+          &mut self.returning_row_li,
+          &mut self.returning_cursor,
+          &self.out_ty,
+          &mut self.done,
+        );
       }
       while self.batch_cursor < self.batch_row_li.len() {
         ctx.checkpoint().await?;
@@ -439,8 +454,7 @@ impl<B: KvClient> UpdateExec<B> {
           .await?;
         // A routed child renames or reorders its columns, so every clause bound
         // against the parent order observes the row projected back first.
-        let parent_check_row = (full != src_proj
-          || src_proj != self.cfg.projection.as_slice())
+        let parent_check_row = (full != src_proj || src_proj != self.cfg.projection.as_slice())
           .then(|| parent_order_row(&full, src_proj, &check_row));
         let check_view: &[OwnedDatum] = parent_check_row.as_deref().unwrap_or(&check_row);
         if let Some(corr) = &mut self.correlated {
@@ -664,31 +678,19 @@ impl<B: KvClient> UpdateExec<B> {
         )
         .await?;
         self.returning_row_li.append(&mut out);
-        if self.pending_returning_row() >= DEFAULT_CHUNK_ROW_CNT {
-          return self.take_returning_batch();
+        if pending_returning_row(&self.returning_row_li, self.returning_cursor)
+          >= DEFAULT_CHUNK_ROW_CNT
+        {
+          return take_returning_batch(
+            &mut self.returning_row_li,
+            &mut self.returning_cursor,
+            &self.out_ty,
+            &mut self.done,
+          );
         }
       }
       self.batch_row_li.clear();
       self.batch_cursor = 0;
-    }
-  }
-
-  /// Rows produced but not yet exposed by a `RETURNING` batch.
-  fn pending_returning_row(&self) -> usize {
-    self
-      .returning_row_li
-      .len()
-      .saturating_sub(self.returning_cursor)
-  }
-
-  /// Moves the next bounded `RETURNING` batch out, or ends the statement.
-  fn take_returning_batch(&mut self) -> Result<Option<DataChunk>> {
-    match take_row_slice(&mut self.returning_row_li, &mut self.returning_cursor) {
-      Some(row_li) => Ok(Some(DataChunk::from_row_iter(self.out_ty.clone(), row_li)?)),
-      None => {
-        self.done = true;
-        Ok(None)
-      }
     }
   }
 }

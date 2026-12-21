@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use anydb_base::Tso;
+use anydb_base::{OrgId, Tso};
 use hio_mesh::{InboxRx, InboxTx, inbox_channel};
 use ihash::{HashMap, HashMapExt};
 
@@ -175,6 +175,11 @@ pub(super) struct WatchState {
   pub(super) sub_index: HashMap<WatchId, usize>,
   pub(super) next_id: u64,
   pub(super) sys_meta_dirty: Vec<Option<DirtyMeta>>,
+  /// Whether metadata invalidations are filtered by per-org core interest.
+  pub(super) org_routing: bool,
+  /// Core interest bitmap per organization, stored as 64-core words.
+  pub(super) org_interest: HashMap<OrgId, Vec<u64>>,
+  pub(super) org_words: usize,
   pub(super) scratch_mask: Vec<u8>,
   pub(super) scratch_target: Vec<(usize, WatchKind)>,
   pub(super) scratch_wake_mask: Vec<u8>,
@@ -201,6 +206,9 @@ impl WatchState {
       sub_index: HashMap::new(),
       next_id: 1,
       sys_meta_dirty: (0..core_cnt).map(|_| None).collect(),
+      org_routing: false,
+      org_interest: HashMap::new(),
+      org_words: core_cnt.div_ceil(64).max(1),
       scratch_mask: vec![0; core_cnt],
       scratch_target: Vec::new(),
       scratch_wake_mask: vec![0; core_cnt],
@@ -232,6 +240,33 @@ impl WatchState {
     }
     self.sub_index.insert(id, slot);
     id
+  }
+
+  /// Updates one core's membership in an organization interest bitmap.
+  pub(super) fn set_org_interest(&mut self, core: usize, org_id: OrgId, active: bool) {
+    let word_idx = core / 64;
+    let bit = 1_u64 << (core % 64);
+    if active {
+      let mask = self
+        .org_interest
+        .entry(org_id)
+        .or_insert_with(|| vec![0_u64; self.org_words]);
+      if let Some(word) = mask.get_mut(word_idx) {
+        *word |= bit;
+      }
+      return;
+    }
+    let remove = if let Some(mask) = self.org_interest.get_mut(&org_id) {
+      if let Some(word) = mask.get_mut(word_idx) {
+        *word &= !bit;
+      }
+      mask.iter().all(|word| *word == 0)
+    } else {
+      false
+    };
+    if remove {
+      self.org_interest.remove(&org_id);
+    }
   }
 
   pub(super) fn unsubscribe(&mut self, id: WatchId) -> bool {

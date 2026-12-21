@@ -123,10 +123,11 @@ impl TiKvClient {
           }
         }
         // `ScanResponse` carries no execution details in the TiKV 9 KV
-        // protocol, so a scan only contributes its request source.
-        self.record_usage(Some(req.request_source.as_str()), None);
-        let mut retry = false;
+        // protocol, so returned pairs stand in for processed versions.
         let pair_cnt = resp.pair_li.len();
+        let source = Some(req.request_source.as_str());
+        let mut retry = false;
+        let mut accepted_cnt = 0_u64;
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
             match Self::key_error(error) {
@@ -148,14 +149,17 @@ impl TiKvClient {
           region_cursor = next_key(&pair.key);
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
           progressed = true;
+          accepted_cnt = accepted_cnt.saturating_add(1);
         }
         if progressed {
           round = RequestRound::new(req.budget, self.abort());
           regrouped = 0;
         }
+        self.record_extra_read_rows(source, None, 0, accepted_cnt);
         if retry {
           continue;
         }
+        self.record_usage(source, None);
         if out.len() >= req.limit as usize {
           break 'region;
         }
@@ -283,10 +287,11 @@ impl TiKvClient {
           }
         }
         // `ScanResponse` carries no execution details in the TiKV 9 KV
-        // protocol, so a scan only contributes its request source.
-        self.record_usage(Some(req.request_source.as_str()), None);
-        let mut retry = false;
+        // protocol, so returned pairs stand in for processed versions.
         let pair_cnt = resp.pair_li.len();
+        let source = Some(req.request_source.as_str());
+        let mut retry = false;
+        let mut accepted_cnt = 0_u64;
         for pair in resp.pair_li {
           if let Some(error) = pair.error {
             match Self::key_error(error) {
@@ -308,14 +313,17 @@ impl TiKvClient {
           region_upper = pair.key.to_vec();
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
           progressed = true;
+          accepted_cnt = accepted_cnt.saturating_add(1);
         }
         if progressed {
           round = RequestRound::new(req.budget, self.abort());
           regrouped = 0;
         }
+        self.record_extra_read_rows(source, None, 0, accepted_cnt);
         if retry {
           continue;
         }
+        self.record_usage(source, None);
         if out.len() >= req.limit as usize {
           break 'region;
         }

@@ -1,4 +1,4 @@
-//! Structured errors raised by usage accumulation, persistence and queries.
+//! Structured errors raised by raw usage accumulation and persistence.
 
 use core::result;
 
@@ -10,8 +10,6 @@ use anydb_base::{
 use anydb_kv::KvError;
 use thiserror::Error;
 
-use crate::bucket::UsageTarget;
-
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
 
@@ -21,76 +19,48 @@ pub enum Error {
   /// A base-layer failure forwarded unchanged.
   #[error(transparent)]
   Base(#[from] BaseError),
-
   /// A TiKV client failure forwarded without losing its kind.
   #[error(transparent)]
   Kv(#[from] KvError),
-
   /// The worker-to-Infra usage ring is closed.
   #[error("usage channel is closed")]
   ChannelClosed,
-
-  /// A non-persistent receiver cannot confirm a durable billing flush.
+  /// A non-persistent receiver cannot confirm a durable flush.
   #[error("usage flush requires a durable collector")]
   NotDurable,
-
   /// The worker-to-Infra usage ring is momentarily full.
   #[error("usage channel is full")]
   Full,
-
   /// A newer writer has already committed for this node.
   #[error("usage writer superseded by a newer boot of the same node")]
   StaleWriter,
-
-  /// A source watermark or owner is invalid.
+  /// A source watermark or counter is invalid.
   #[error("invalid usage owner or unconfirmed interval")]
   InvalidUsage,
-
   /// A persisted usage value is malformed.
   #[error("malformed usage value")]
   CorruptValue,
-
   /// A deadline expired while draining, scanning or flushing.
   #[error("{0}")]
   Timeout(TimeoutKind),
-
   /// The caller aborted the operation through its cancellation token.
   #[error("usage operation canceled")]
   Canceled,
-
   /// The optimistic transaction lost every bounded CAS round.
   #[error("usage transaction conflicted after {attempt} attempts")]
   Conflict {
     /// Number of attempts already spent.
     attempt: u32,
   },
-
-  /// A bounded rollup container reached its configured ceiling.
+  /// A bounded usage container reached its configured ceiling.
   #[error("usage capacity of {cap} entries exceeded")]
   Capacity {
     /// Configured capacity in entries.
     cap: usize,
   },
-
   /// No backend was attached for the requested keyspace.
   #[error("no usage backend for target {0:?}")]
-  MissingTarget(UsageTarget),
-
-  /// A `/v1/usage` query parameter is present without a value.
-  #[error("usage query parameter `{0}` requires a value")]
-  MissingQueryValue(&'static str),
-
-  /// A `/v1/usage` integer parameter is malformed.
-  #[error("usage query parameter `{0}` is not a valid integer")]
-  InvalidQueryInt(&'static str),
-
-  /// A `/v1/usage` engine parameter names no supported engine.
-  #[error("unknown usage engine")]
-  UnknownEngine,
-
-  /// A `/v1/usage` bucket parameter names no supported resolution.
-  #[error("unknown usage bucket")]
-  UnknownBucket,
+  MissingTarget(crate::UsageTarget),
 }
 
 impl Error {
@@ -107,10 +77,6 @@ impl Error {
       Self::ChannelClosed | Self::NotDurable | Self::StaleWriter => SQLSTATE_IO_ERROR,
       Self::CorruptValue => SQLSTATE_DATA_EXCEPTION,
       Self::InvalidUsage | Self::MissingTarget(_) => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::MissingQueryValue(_)
-      | Self::InvalidQueryInt(_)
-      | Self::UnknownEngine
-      | Self::UnknownBucket => SQLSTATE_INVALID_PARAMETER_VALUE,
     }
   }
 
@@ -130,11 +96,7 @@ impl Error {
       | Self::ChannelClosed
       | Self::StaleWriter
       | Self::NotDurable
-      | Self::CorruptValue
-      | Self::MissingQueryValue(_)
-      | Self::InvalidQueryInt(_)
-      | Self::UnknownEngine
-      | Self::UnknownBucket => false,
+      | Self::CorruptValue => false,
     }
   }
 
@@ -165,10 +127,6 @@ impl From<Error> for BaseError {
       Error::StaleWriter => Self::Protocol("usage writer superseded"),
       Error::NotDurable => Self::Protocol("usage flush requires a durable collector"),
       Error::CorruptValue => Self::Codec("malformed usage value"),
-      Error::MissingQueryValue(_)
-      | Error::InvalidQueryInt(_)
-      | Error::UnknownEngine
-      | Error::UnknownBucket => Self::Protocol("invalid usage query"),
     }
   }
 }

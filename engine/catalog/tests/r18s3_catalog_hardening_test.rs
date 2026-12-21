@@ -181,6 +181,8 @@ fn catalog_value_decoders_reject_trailing_body_byte() -> TestResult {
     max_conn: 100,
     is_template: false,
     allow_connections: true,
+    phys_extent_li: Vec::new(),
+    phys_alloc_cursor: 0,
   };
   let db_raw = db.encode()?;
   assert!(DatabaseMeta::decode(&db_raw).is_ok());

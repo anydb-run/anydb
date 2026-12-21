@@ -18,8 +18,10 @@ pub mod kvrpcpb;
 pub mod metapb;
 pub mod pdpb;
 pub mod resource_managerpb;
+pub mod routerpb;
 pub mod tikvpb;
 pub mod tipb;
+pub mod tsopb;
 
 /// Fully qualified gRPC method paths.
 pub mod path {
@@ -69,16 +71,16 @@ pub mod path {
   pub mod pd {
     /// Member list.
     pub const GET_MEMBERS: &str = "/pdpb.PD/GetMembers";
+    /// Service mode and microservice endpoint discovery.
+    pub const GET_CLUSTER_INFO: &str = "/pdpb.PD/GetClusterInfo";
     /// Timestamp oracle stream.
     pub const TSO: &str = "/pdpb.PD/Tso";
     /// One store.
     pub const GET_STORE: &str = "/pdpb.PD/GetStore";
     /// Every store.
     pub const GET_ALL_STORES: &str = "/pdpb.PD/GetAllStores";
-    /// Region by key.
-    pub const GET_REGION: &str = "/pdpb.PD/GetRegion";
-    /// Region immediately before a key.
-    pub const GET_PREV_REGION: &str = "/pdpb.PD/GetPrevRegion";
+    /// Bidirectional region query stream.
+    pub const QUERY_REGION: &str = "/pdpb.PD/QueryRegion";
     /// Batch region scan.
     pub const BATCH_SCAN_REGIONS: &str = "/pdpb.PD/BatchScanRegions";
     /// GC state of one keyspace.
@@ -91,6 +93,34 @@ pub mod path {
     pub const ADVANCE_TXN_SAFE_POINT: &str = "/pdpb.PD/AdvanceTxnSafePoint";
     /// Advance the physical GC safe point of a keyspace.
     pub const ADVANCE_GC_SAFE_POINT: &str = "/pdpb.PD/AdvanceGCSafePoint";
+  }
+
+  /// Methods of the independent `routerpb.Router` microservice.
+  pub mod router {
+    /// Region by key.
+    pub const GET_REGION: &str = "/routerpb.Router/GetRegion";
+    /// Region immediately before a key.
+    pub const GET_PREV_REGION: &str = "/routerpb.Router/GetPrevRegion";
+    /// Region by identifier.
+    pub const GET_REGION_BY_ID: &str = "/routerpb.Router/GetRegionByID";
+    /// Bidirectional region query stream.
+    pub const QUERY_REGION: &str = "/routerpb.Router/QueryRegion";
+    /// Batch region scan.
+    pub const BATCH_SCAN_REGIONS: &str = "/routerpb.Router/BatchScanRegions";
+    /// One store.
+    pub const GET_STORE: &str = "/routerpb.Router/GetStore";
+    /// Every store.
+    pub const GET_ALL_STORES: &str = "/routerpb.Router/GetAllStores";
+  }
+
+  /// Methods of the independent `tsopb.TSO` microservice.
+  pub mod tso {
+    /// Timestamp oracle stream.
+    pub const TSO: &str = "/tsopb.TSO/Tso";
+    /// Locate the keyspace group serving one keyspace.
+    pub const FIND_GROUP_BY_KEYSPACE_ID: &str = "/tsopb.TSO/FindGroupByKeyspaceID";
+    /// Minimum timestamp served by one TSO node.
+    pub const GET_MIN_TS: &str = "/tsopb.TSO/GetMinTS";
   }
 
   /// Methods of the `resource_manager.ResourceManager` service.

@@ -41,8 +41,11 @@ pub fn index_order_col_li(meta: &TableMeta, index: &IndexMeta) -> Option<Vec<Col
     return None;
   }
   let ok = |li: &[ColId]| {
-    li.iter()
-      .all(|id| meta.column(*id).is_some_and(|c| index_key_order_preserving(c.pg_type)))
+    li.iter().all(|id| {
+      meta
+        .column(*id)
+        .is_some_and(|c| index_key_order_preserving(c.pg_type))
+    })
   };
   if !ok(&index.key_col_li) {
     return None;
@@ -86,13 +89,21 @@ fn reverse_order(forward: &ScanOrder) -> ScanOrder {
   let key_li = forward
     .key_li
     .iter()
-    .map(|k| ScanOrderKey { dir: SortDir::Desc, null_order: NullOrder::Last, ..*k })
+    .map(|k| ScanOrderKey {
+      dir: SortDir::Desc,
+      null_order: NullOrder::Last,
+      ..*k
+    })
     .collect();
   ScanOrder { key_li }
 }
 
 fn orient_order(forward: ScanOrder, reverse: bool) -> ScanOrder {
-  if reverse { reverse_order(&forward) } else { forward }
+  if reverse {
+    reverse_order(&forward)
+  } else {
+    forward
+  }
 }
 
 /// One resolved sort key after default null placement is applied.
@@ -128,11 +139,21 @@ struct KeyItem {
 fn keys_satisfy_sort(provided: &[KeyItem], required: &[KeyItem], fixed_li: &[KeyId]) -> bool {
   let mut pos = 0usize;
   for query in required {
-    if fixed_li.contains(&query.id) { continue; }
-    while pos < provided.len() && fixed_li.contains(&provided[pos].id) { pos += 1; }
-    let Some(key) = provided.get(pos) else { return false };
-    if key.id != query.id || key.dir != query.dir { return false; }
-    if (query.nullable || key.nullable) && key.null_order != query.null_order { return false; }
+    if fixed_li.contains(&query.id) {
+      continue;
+    }
+    while pos < provided.len() && fixed_li.contains(&provided[pos].id) {
+      pos += 1;
+    }
+    let Some(key) = provided.get(pos) else {
+      return false;
+    };
+    if key.id != query.id || key.dir != query.dir {
+      return false;
+    }
+    if (query.nullable || key.nullable) && key.null_order != query.null_order {
+      return false;
+    }
     pos += 1;
   }
   true
@@ -141,16 +162,27 @@ fn keys_satisfy_sort(provided: &[KeyItem], required: &[KeyItem], fixed_li: &[Key
 /// Checks whether a prefix of `provided` covers all non-fixed entries of
 /// `required`, regardless of per-column sort directions or permutations.
 fn prefix_covers_group<K: PartialEq>(provided: &[K], required: &[K], fixed_li: &[K]) -> bool {
-  if required.is_empty() { return true; }
-  if provided.is_empty() { return false; }
+  if required.is_empty() {
+    return true;
+  }
+  if provided.is_empty() {
+    return false;
+  }
   let mut matched: Vec<bool> = required.iter().map(|id| fixed_li.contains(id)).collect();
   for id in provided {
-    if fixed_li.contains(id) { continue; }
+    if fixed_li.contains(id) {
+      continue;
+    }
     let mut hit = false;
     for (idx, target) in required.iter().enumerate() {
-      if target == id { matched[idx] = true; hit = true; }
+      if target == id {
+        matched[idx] = true;
+        hit = true;
+      }
     }
-    if !hit { break; }
+    if !hit {
+      break;
+    }
   }
   matched.iter().all(|&done| done)
 }
@@ -173,18 +205,37 @@ pub struct PhysicalProperty {
 impl PhysicalProperty {
   /// Builds an unconstrained physical property.
   pub const fn empty() -> Self {
-    Self { sort_item_li: Vec::new(), group_prefix_li: Vec::new(), fixed_li: Vec::new() }
+    Self {
+      sort_item_li: Vec::new(),
+      group_prefix_li: Vec::new(),
+      fixed_li: Vec::new(),
+    }
   }
   /// Builds a physical property from a scan's declared ordering.
   pub fn from_scan_order(order: &ScanOrder) -> Self {
-    let sort_item_li = order.key_li.iter()
-      .map(|k| SortItem { col_id: k.col_id, dir: k.dir, null_order: k.null_order, nullable: k.nullable })
+    let sort_item_li = order
+      .key_li
+      .iter()
+      .map(|k| SortItem {
+        col_id: k.col_id,
+        dir: k.dir,
+        null_order: k.null_order,
+        nullable: k.nullable,
+      })
       .collect();
-    Self { sort_item_li, group_prefix_li: Vec::new(), fixed_li: Vec::new() }
+    Self {
+      sort_item_li,
+      group_prefix_li: Vec::new(),
+      fixed_li: Vec::new(),
+    }
   }
   /// Builds a direction-agnostic group prefix requirement.
   pub const fn with_group_prefix(group_prefix_li: Vec<ColId>, fixed_li: Vec<ColId>) -> Self {
-    Self { sort_item_li: Vec::new(), group_prefix_li, fixed_li }
+    Self {
+      sort_item_li: Vec::new(),
+      group_prefix_li,
+      fixed_li,
+    }
   }
   /// Whether this property has no ordering or grouping requirement.
   pub const fn is_empty(&self) -> bool {
@@ -193,15 +244,28 @@ impl PhysicalProperty {
   /// Whether `self` satisfies every ordering and grouping requirement of `req`.
   pub fn satisfies(&self, req: &Self) -> bool {
     let mut fixed = self.fixed_li.clone();
-    for &col in &req.fixed_li { if !fixed.contains(&col) { fixed.push(col); } }
+    for &col in &req.fixed_li {
+      if !fixed.contains(&col) {
+        fixed.push(col);
+      }
+    }
     if !req.sort_item_li.is_empty() {
       let fixed_k: Vec<KeyId> = fixed.iter().copied().map(KeyId::Col).collect();
-      let to_item = |s: &SortItem| KeyItem { id: KeyId::Col(s.col_id), dir: s.dir, null_order: s.null_order, nullable: s.nullable };
+      let to_item = |s: &SortItem| KeyItem {
+        id: KeyId::Col(s.col_id),
+        dir: s.dir,
+        null_order: s.null_order,
+        nullable: s.nullable,
+      };
       let prov: Vec<KeyItem> = self.sort_item_li.iter().map(to_item).collect();
       let need: Vec<KeyItem> = req.sort_item_li.iter().map(to_item).collect();
-      if !keys_satisfy_sort(&prov, &need, &fixed_k) { return false; }
+      if !keys_satisfy_sort(&prov, &need, &fixed_k) {
+        return false;
+      }
     }
-    if req.group_prefix_li.is_empty() { return true; }
+    if req.group_prefix_li.is_empty() {
+      return true;
+    }
     let prov_cols: Vec<ColId> = if !self.sort_item_li.is_empty() {
       self.sort_item_li.iter().map(|s| s.col_id).collect()
     } else {
@@ -224,17 +288,27 @@ pub struct SortContract {
 impl SortContract {
   /// Plan leaf that must produce the ordered rows.
   pub const fn leaf(&self) -> PlanId {
-    match self.leaf { Some(id) => id, None => PlanId(u32::MAX) }
+    match self.leaf {
+      Some(id) => id,
+      None => PlanId(u32::MAX),
+    }
   }
   /// Optional scan leaf that must produce the ordered rows.
-  pub const fn leaf_opt(&self) -> Option<PlanId> { self.leaf }
+  pub const fn leaf_opt(&self) -> Option<PlanId> {
+    self.leaf
+  }
   /// Whether an intermediate node (such as a `Sort`) already guarantees the order.
-  pub const fn is_guaranteed(&self) -> bool { self.guaranteed }
+  pub const fn is_guaranteed(&self) -> bool {
+    self.guaranteed
+  }
   /// Whether `order` implies every sort key and crossed stream-agg group.
   pub fn accepts(&self, order: &ScanOrder) -> bool {
     self.guaranteed
       || (order_satisfies(order, &self.query_li, &self.fixed_li)
-        && self.required_group_li.iter().all(|g| order_satisfies_group(order, g, &self.fixed_li)))
+        && self
+          .required_group_li
+          .iter()
+          .all(|g| order_satisfies_group(order, g, &self.fixed_li)))
   }
   /// Whether any physical order in `orders` implies this contract.
   pub fn accepts_any(&self, orders: &[ScanOrder]) -> bool {
@@ -259,17 +333,27 @@ pub struct GroupOrderContract {
 impl GroupOrderContract {
   /// Plan leaf that must emit grouped rows contiguously.
   pub const fn leaf(&self) -> PlanId {
-    match self.leaf { Some(id) => id, None => PlanId(u32::MAX) }
+    match self.leaf {
+      Some(id) => id,
+      None => PlanId(u32::MAX),
+    }
   }
   /// Optional scan leaf that must emit grouped rows contiguously.
-  pub const fn leaf_opt(&self) -> Option<PlanId> { self.leaf }
+  pub const fn leaf_opt(&self) -> Option<PlanId> {
+    self.leaf
+  }
   /// Whether an intermediate node (such as a `Sort`) already guarantees contiguity.
-  pub const fn is_guaranteed(&self) -> bool { self.guaranteed }
+  pub const fn is_guaranteed(&self) -> bool {
+    self.guaranteed
+  }
   /// Whether `order` guarantees every identical group arrives contiguously.
   pub fn accepts(&self, order: &ScanOrder) -> bool {
     self.guaranteed
       || (order_satisfies_group(order, &self.group_col_li, &self.fixed_li)
-        && self.required_group_li.iter().all(|g| order_satisfies_group(order, g, &self.fixed_li)))
+        && self
+          .required_group_li
+          .iter()
+          .all(|g| order_satisfies_group(order, g, &self.fixed_li)))
   }
 }
 
@@ -296,32 +380,63 @@ pub(crate) fn order_satisfies(
   let provided: Vec<KeyItem> = order
     .key_li
     .iter()
-    .map(|k| KeyItem { id: KeyId::Col(k.col_id), dir: k.dir, null_order: k.null_order, nullable: k.nullable })
+    .map(|k| KeyItem {
+      id: KeyId::Col(k.col_id),
+      dir: k.dir,
+      null_order: k.null_order,
+      nullable: k.nullable,
+    })
     .collect();
   let required: Vec<KeyItem> = query_li
     .iter()
-    .map(|q| KeyItem { id: KeyId::Col(q.col_id), dir: q.dir, null_order: q.null_order, nullable: q.nullable })
+    .map(|q| KeyItem {
+      id: KeyId::Col(q.col_id),
+      dir: q.dir,
+      null_order: q.null_order,
+      nullable: q.nullable,
+    })
     .collect();
   let fixed_k: Vec<KeyId> = fixed_li.iter().copied().map(KeyId::Col).collect();
   keys_satisfy_sort(&provided, &required, &fixed_k)
 }
 
 const fn norm_dir(dir: SortDir) -> SortDir {
-  if matches!(dir, SortDir::Desc) { SortDir::Desc } else { SortDir::Asc }
+  if matches!(dir, SortDir::Desc) {
+    SortDir::Desc
+  } else {
+    SortDir::Asc
+  }
 }
 
 const fn default_scan_null(dir: SortDir) -> NullOrder {
-  if matches!(dir, SortDir::Desc) { NullOrder::Last } else { NullOrder::First }
+  if matches!(dir, SortDir::Desc) {
+    NullOrder::Last
+  } else {
+    NullOrder::First
+  }
 }
 
 const fn stream_agg_col_ty_safe(ty: SqlType) -> bool {
   matches!(
     ty,
     SqlType::Bool
-      | SqlType::Int1 | SqlType::Uint1 | SqlType::Int2 | SqlType::Uint2
-      | SqlType::Int4 | SqlType::Uint4 | SqlType::Int8 | SqlType::Uint8
-      | SqlType::Int128 | SqlType::Uint128 | SqlType::Date | SqlType::Time
-      | SqlType::Timestamp | SqlType::Oid | SqlType::Uuid | SqlType::Bytea | SqlType::Numeric
+      | SqlType::Int1
+      | SqlType::Uint1
+      | SqlType::Int2
+      | SqlType::Uint2
+      | SqlType::Int4
+      | SqlType::Uint4
+      | SqlType::Int8
+      | SqlType::Uint8
+      | SqlType::Int128
+      | SqlType::Uint128
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::Oid
+      | SqlType::Uuid
+      | SqlType::Bytea
+      | SqlType::Numeric
   )
 }
 
@@ -388,7 +503,14 @@ impl OrderChain {
     }
   }
   fn fixed_cols(&self) -> Vec<ColId> {
-    self.fixed_li.iter().filter_map(|k| match k { KeyId::Col(c) => Some(*c), KeyId::Slot(_) => None }).collect()
+    self
+      .fixed_li
+      .iter()
+      .filter_map(|k| match k {
+        KeyId::Col(c) => Some(*c),
+        KeyId::Slot(_) => None,
+      })
+      .collect()
   }
 }
 
@@ -418,32 +540,73 @@ fn resolve_order_chain(
       PlanNode::Sort { .. } | PlanNode::Scan(_) | PlanNode::IndexScan(_) => break,
       _ => return None,
     }
-    if chain.len() > 256 { return None; }
+    if chain.len() > 256 {
+      return None;
+    }
   }
   let leaf = *chain.last()?;
   let (mut map, mut cur_width, mut fixed_li, sorted_li) = match plan.node(leaf)? {
-    PlanNode::Sort { input: sort_in, key_li } => {
-      let slice = plan.sort_key_li.get(key_li.start as usize..key_li.end as usize)?;
+    PlanNode::Sort {
+      input: sort_in,
+      key_li,
+    } => {
+      let slice = plan
+        .sort_key_li
+        .get(key_li.start as usize..key_li.end as usize)?;
       let mut items = Vec::with_capacity(slice.len());
       for key in slice {
-        let Some(slot) = unwrap_slot(plan, key.expr) else { break };
+        let Some(slot) = unwrap_slot(plan, key.expr) else {
+          break;
+        };
         let dir = norm_dir(key.dir);
-        let null_order = if key.null_order == NullOrder::Default { resolve_null(dir) } else { key.null_order };
-        items.push(KeyItem { id: KeyId::Slot(slot), dir, null_order, nullable: plan.expr_ty(key.expr).nullable });
+        let null_order = if key.null_order == NullOrder::Default {
+          resolve_null(dir)
+        } else {
+          key.null_order
+        };
+        items.push(KeyItem {
+          id: KeyId::Slot(slot),
+          dir,
+          null_order,
+          nullable: plan.expr_ty(key.expr).nullable,
+        });
       }
-      if items.is_empty() { return None; }
-      (None, node_output_width(plan, *sort_in), Vec::new(), Some(items))
+      if items.is_empty() {
+        return None;
+      }
+      (
+        None,
+        node_output_width(plan, *sort_in),
+        Vec::new(),
+        Some(items),
+      )
     }
     PlanNode::Scan(s) => {
-      let init: Vec<Option<KeyId>> = plan.col_ref_li.get(s.col_li.start as usize..s.col_li.end as usize)?.iter().copied().map(|c| Some(KeyId::Col(c))).collect();
+      let init: Vec<Option<KeyId>> = plan
+        .col_ref_li
+        .get(s.col_li.start as usize..s.col_li.end as usize)?
+        .iter()
+        .copied()
+        .map(|c| Some(KeyId::Col(c)))
+        .collect();
       let (w, map, mut fixed) = (Some(init.len()), Some(init), Vec::new());
-      if let Some(pred) = s.filter { collect_eq_fixed_key(plan, pred, &|sl| lookup_map(&map, sl), &mut fixed); }
+      if let Some(pred) = s.filter {
+        collect_eq_fixed_key(plan, pred, &|sl| lookup_map(&map, sl), &mut fixed);
+      }
       (map, w, fixed, None)
     }
     PlanNode::IndexScan(s) => {
-      let init: Vec<Option<KeyId>> = plan.col_ref_li.get(s.col_li.start as usize..s.col_li.end as usize)?.iter().copied().map(|c| Some(KeyId::Col(c))).collect();
+      let init: Vec<Option<KeyId>> = plan
+        .col_ref_li
+        .get(s.col_li.start as usize..s.col_li.end as usize)?
+        .iter()
+        .copied()
+        .map(|c| Some(KeyId::Col(c)))
+        .collect();
       let (w, map, mut fixed) = (Some(init.len()), Some(init), Vec::new());
-      if let Some(pred) = s.filter { collect_eq_fixed_key(plan, pred, &|sl| lookup_map(&map, sl), &mut fixed); }
+      if let Some(pred) = s.filter {
+        collect_eq_fixed_key(plan, pred, &|sl| lookup_map(&map, sl), &mut fixed);
+      }
       (map, w, fixed, None)
     }
     _ => return None,
@@ -451,37 +614,71 @@ fn resolve_order_chain(
   let mut required_group_li = Vec::new();
   for node_id in chain.iter().rev().skip(1) {
     match plan.node(*node_id)? {
-      PlanNode::Filter { pred, .. } => collect_eq_fixed_key(plan, *pred, &|s| lookup_map(&map, s), &mut fixed_li),
+      PlanNode::Filter { pred, .. } => {
+        collect_eq_fixed_key(plan, *pred, &|s| lookup_map(&map, s), &mut fixed_li)
+      }
       PlanNode::Limit { .. } => {}
       PlanNode::Project { item_li, .. } => {
-        let slice = plan.project_item_li.get(item_li.start as usize..item_li.end as usize)?;
-        let next: Vec<Option<KeyId>> = slice.iter().map(|it| unwrap_slot(plan, it.expr).and_then(|s| lookup_map(&map, s))).collect();
+        let slice = plan
+          .project_item_li
+          .get(item_li.start as usize..item_li.end as usize)?;
+        let next: Vec<Option<KeyId>> = slice
+          .iter()
+          .map(|it| unwrap_slot(plan, it.expr).and_then(|s| lookup_map(&map, s)))
+          .collect();
         cur_width = Some(next.len());
         map = Some(next);
       }
       PlanNode::Aggregate(agg) => {
-        let slice = plan.expr_ref_li.get(agg.group_li.start as usize..agg.group_li.end as usize)?;
-        if slice.is_empty() { return None; }
+        let slice = plan
+          .expr_ref_li
+          .get(agg.group_li.start as usize..agg.group_li.end as usize)?;
+        if slice.is_empty() {
+          return None;
+        }
         let agg_cnt = agg.agg_li.end.saturating_sub(agg.agg_li.start) as usize;
-        let (mut group_keys, mut next) = (Vec::with_capacity(slice.len()), Vec::with_capacity(slice.len() + agg_cnt));
+        let (mut group_keys, mut next) = (
+          Vec::with_capacity(slice.len()),
+          Vec::with_capacity(slice.len() + agg_cnt),
+        );
         for &expr in slice {
-          if !stream_agg_col_ty_safe(plan.expr_ty(expr).sql_type) { return None; }
+          if !stream_agg_col_ty_safe(plan.expr_ty(expr).sql_type) {
+            return None;
+          }
           let key = lookup_map(&map, unwrap_slot(plan, expr)?)?;
-          if !group_keys.contains(&key) { group_keys.push(key); }
+          if !group_keys.contains(&key) {
+            group_keys.push(key);
+          }
           next.push(Some(key));
         }
         if let Some(items) = &sorted_li {
           let prov: Vec<KeyId> = items.iter().map(|i| i.id).collect();
-          if !prefix_covers_group(&prov, &group_keys, &fixed_li) { return None; }
+          if !prefix_covers_group(&prov, &group_keys, &fixed_li) {
+            return None;
+          }
         } else {
-          required_group_li.push(group_keys.iter().filter_map(|k| match k { KeyId::Col(c) => Some(*c), KeyId::Slot(_) => None }).collect());
+          required_group_li.push(
+            group_keys
+              .iter()
+              .filter_map(|k| match k {
+                KeyId::Col(c) => Some(*c),
+                KeyId::Slot(_) => None,
+              })
+              .collect(),
+          );
         }
         next.resize(next.len() + agg_cnt, None);
         cur_width = Some(next.len());
         map = Some(next);
       }
       PlanNode::Join(join) => {
-        let extra = if join.kind.emits_left_only() { 0 } else if join.kind.is_outer_semi() { 1 } else { node_output_width(plan, join.right)? };
+        let extra = if join.kind.emits_left_only() {
+          0
+        } else if join.kind.is_outer_semi() {
+          1
+        } else {
+          node_output_width(plan, join.right)?
+        };
         if extra > 0 {
           let left_w = cur_width.or_else(|| node_output_width(plan, join.left))?;
           let mut next = map.unwrap_or_else(|| (0..left_w).map(|i| Some(KeyId::Slot(i))).collect());
@@ -493,7 +690,13 @@ fn resolve_order_chain(
       _ => return None,
     }
   }
-  Some(OrderChain { leaf, map, fixed_li, sorted_li, required_group_li })
+  Some(OrderChain {
+    leaf,
+    map,
+    fixed_li,
+    sorted_li,
+    required_group_li,
+  })
 }
 
 /// Derives the upward-propagated [`PhysicalProperty`] of `input` when known
@@ -509,8 +712,18 @@ pub fn derive_physical_property(
     let sort_item_li = items
       .into_iter()
       .filter_map(|k| match k.id {
-        KeyId::Slot(s) => Some(SortItem { col_id: ColId::new(u32::try_from(s).ok()?), dir: k.dir, null_order: k.null_order, nullable: k.nullable }),
-        KeyId::Col(col_id) => Some(SortItem { col_id, dir: k.dir, null_order: k.null_order, nullable: k.nullable }),
+        KeyId::Slot(s) => Some(SortItem {
+          col_id: ColId::new(u32::try_from(s).ok()?),
+          dir: k.dir,
+          null_order: k.null_order,
+          nullable: k.nullable,
+        }),
+        KeyId::Col(col_id) => Some(SortItem {
+          col_id,
+          dir: k.dir,
+          null_order: k.null_order,
+          nullable: k.nullable,
+        }),
       })
       .collect();
     let fixed_li = chain
@@ -521,11 +734,19 @@ pub fn derive_physical_property(
         KeyId::Col(c) => Some(c),
       })
       .collect();
-    return Some(PhysicalProperty { sort_item_li, group_prefix_li: Vec::new(), fixed_li });
+    return Some(PhysicalProperty {
+      sort_item_li,
+      group_prefix_li: Vec::new(),
+      fixed_li,
+    });
   }
   let order = leaf_order_li(plan, chain.leaf)?.into_iter().next()?;
   let fixed_li = chain.fixed_cols();
-  if !chain.required_group_li.iter().all(|g| order_satisfies_group(&order, g, &fixed_li)) {
+  if !chain
+    .required_group_li
+    .iter()
+    .all(|g| order_satisfies_group(&order, g, &fixed_li))
+  {
     return None;
   }
   let mut prop = PhysicalProperty::from_scan_order(&order);
@@ -562,15 +783,23 @@ pub fn resolve_group_order_with_report(
   }
   if let Some(items) = &chain.sorted_li {
     let prov: Vec<KeyId> = items.iter().map(|i| i.id).collect();
-    return prefix_covers_group(&prov, &group_keys, &chain.fixed_li).then_some(GroupOrderContract {
-      leaf: None,
-      fixed_li: Vec::new(),
-      group_col_li: Vec::new(),
-      required_group_li: Vec::new(),
-      guaranteed: true,
-    });
+    return prefix_covers_group(&prov, &group_keys, &chain.fixed_li).then_some(
+      GroupOrderContract {
+        leaf: None,
+        fixed_li: Vec::new(),
+        group_col_li: Vec::new(),
+        required_group_li: Vec::new(),
+        guaranteed: true,
+      },
+    );
   }
-  let group_col_li = group_keys.into_iter().map(|k| match k { KeyId::Col(c) => Some(c), KeyId::Slot(_) => None }).collect::<Option<Vec<_>>>()?;
+  let group_col_li = group_keys
+    .into_iter()
+    .map(|k| match k {
+      KeyId::Col(c) => Some(c),
+      KeyId::Slot(_) => None,
+    })
+    .collect::<Option<Vec<_>>>()?;
   Some(GroupOrderContract {
     leaf: Some(chain.leaf),
     fixed_li: chain.fixed_cols(),
@@ -606,8 +835,17 @@ pub fn resolve_sort_with_report(
   for key in sort_key_li {
     let id = chain.lookup(unwrap_slot(plan, key.expr)?)?;
     let dir = norm_dir(key.dir);
-    let null_order = if key.null_order == NullOrder::Default { resolve_null(dir) } else { key.null_order };
-    req_items.push(KeyItem { id, dir, null_order, nullable: plan.expr_ty(key.expr).nullable });
+    let null_order = if key.null_order == NullOrder::Default {
+      resolve_null(dir)
+    } else {
+      key.null_order
+    };
+    req_items.push(KeyItem {
+      id,
+      dir,
+      null_order,
+      nullable: plan.expr_ty(key.expr).nullable,
+    });
   }
   if let Some(provided) = &chain.sorted_li {
     return keys_satisfy_sort(provided, &req_items, &chain.fixed_li).then_some(SortContract {
@@ -621,7 +859,12 @@ pub fn resolve_sort_with_report(
   let query_li = req_items
     .into_iter()
     .map(|item| match item.id {
-      KeyId::Col(col_id) => Some(SortKeyQuery { col_id, dir: item.dir, null_order: item.null_order, nullable: item.nullable }),
+      KeyId::Col(col_id) => Some(SortKeyQuery {
+        col_id,
+        dir: item.dir,
+        null_order: item.null_order,
+        nullable: item.nullable,
+      }),
       KeyId::Slot(_) => None,
     })
     .collect::<Option<Vec<_>>>()?;
@@ -668,8 +911,15 @@ fn collect_eq_fixed_key<K: Copy + Eq>(
   let mut stack = vec![pred];
   while let Some(id) = stack.pop() {
     match plan.expr.node(id) {
-      Some(ExprNode::And(left, right)) => { stack.push(*right); stack.push(*left); }
-      Some(ExprNode::Binary { op: BinaryOp::Eq, left, right }) => {
+      Some(ExprNode::And(left, right)) => {
+        stack.push(*right);
+        stack.push(*left);
+      }
+      Some(ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+      }) => {
         let key = if expr_is_const(plan, *right) {
           unwrap_slot(plan, *left).and_then(resolve)
         } else if expr_is_const(plan, *left) {
@@ -677,7 +927,11 @@ fn collect_eq_fixed_key<K: Copy + Eq>(
         } else {
           None
         };
-        if let Some(k) = key && !out.contains(&k) { out.push(k); }
+        if let Some(k) = key
+          && !out.contains(&k)
+        {
+          out.push(k);
+        }
       }
       _ => {}
     }
@@ -685,7 +939,12 @@ fn collect_eq_fixed_key<K: Copy + Eq>(
 }
 
 /// Collects base columns equality-constrained to a constant by `pred`.
-pub fn collect_eq_fixed(plan: &PlanRef<'_>, pred: ExprId, map: &[Option<ColId>], out: &mut Vec<ColId>) {
+pub fn collect_eq_fixed(
+  plan: &PlanRef<'_>,
+  pred: ExprId,
+  map: &[Option<ColId>],
+  out: &mut Vec<ColId>,
+) {
   collect_eq_fixed_key(plan, pred, &|slot| map.get(slot).copied().flatten(), out);
 }
 
@@ -694,29 +953,53 @@ fn expr_is_const(plan: &PlanRef<'_>, root: ExprId) -> bool {
   let mut steps = 0usize;
   while let Some(id) = stack.pop() {
     steps += 1;
-    if steps > 256 || plan.is_set_returning(id) { return false; }
-    let Some(node) = plan.expr.node(id) else { return false };
+    if steps > 256 || plan.is_set_returning(id) {
+      return false;
+    }
+    let Some(node) = plan.expr.node(id) else {
+      return false;
+    };
     match node {
       ExprNode::Column(_) | ExprNode::SqlUdf(_) => return false,
       ExprNode::Param(slot) => {
-        if matches!(plan.slot_li.get(*slot as usize), Some(Slot::Subquery(_) | Slot::OuterRef(_))) { return false; }
+        if matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Subquery(_) | Slot::OuterRef(_))
+        ) {
+          return false;
+        }
       }
-      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => stack.push(*arg),
-      ExprNode::Binary { left, right, .. } | ExprNode::And(left, right) | ExprNode::Or(left, right)
-      | ExprNode::NullIf(left, right) | ExprNode::IsDistinct { left, right, .. } => {
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg)
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::NullIf(left, right)
+      | ExprNode::IsDistinct { left, right, .. } => {
         stack.push(*right);
         stack.push(*left);
       }
-      ExprNode::Case { when_li, default, .. } => {
-        if let Some(arg_li) = plan.expr.arg_slice(when_li.clone()) { stack.extend(arg_li.iter().copied()); }
+      ExprNode::Case {
+        when_li, default, ..
+      } => {
+        if let Some(arg_li) = plan.expr.arg_slice(when_li.clone()) {
+          stack.extend(arg_li.iter().copied());
+        }
         stack.push(*default);
       }
       ExprNode::FuncCall { id, arg_li } => {
-        if id.is_volatile() || *id == FuncId::ExtFunc || matches!(id, FuncId::SqlUdf(_)) { return false; }
-        if let Some(args) = plan.expr.arg_slice(arg_li.clone()) { stack.extend(args.iter().copied()); }
+        if id.is_volatile() || *id == FuncId::ExtFunc || matches!(id, FuncId::SqlUdf(_)) {
+          return false;
+        }
+        if let Some(args) = plan.expr.arg_slice(arg_li.clone()) {
+          stack.extend(args.iter().copied());
+        }
       }
       ExprNode::Coalesce(range) => {
-        if let Some(arg_li) = plan.expr.arg_slice(range.clone()) { stack.extend(arg_li.iter().copied()); }
+        if let Some(arg_li) = plan.expr.arg_slice(range.clone()) {
+          stack.extend(arg_li.iter().copied());
+        }
       }
       _ => {}
     }
@@ -742,9 +1025,18 @@ pub fn elide_redundant_sort(plan: &mut PlanIr, resolve_null: impl Fn(SortDir) ->
     {
       let view = plan.as_ref();
       for idx in 0..node_cnt {
-        if elided[idx] { continue; }
-        let Some(PlanNode::Sort { input, key_li }) = view.node(PlanId(idx as u32)) else { continue };
-        let Some(key_slice) = view.sort_key_li.get(key_li.start as usize..key_li.end as usize) else { continue };
+        if elided[idx] {
+          continue;
+        }
+        let Some(PlanNode::Sort { input, key_li }) = view.node(PlanId(idx as u32)) else {
+          continue;
+        };
+        let Some(key_slice) = view
+          .sort_key_li
+          .get(key_li.start as usize..key_li.end as usize)
+        else {
+          continue;
+        };
         if input_sorted(&view, *input, key_slice, &resolve_null) {
           elided[idx] = true;
           bypass[idx] = Some(*input);
@@ -752,7 +1044,9 @@ pub fn elide_redundant_sort(plan: &mut PlanIr, resolve_null: impl Fn(SortDir) ->
         }
       }
     }
-    if !changed { break; }
+    if !changed {
+      break;
+    }
     apply_sort_bypass(plan, node_cnt, &elided, &bypass);
   }
 }
@@ -760,25 +1054,43 @@ pub fn elide_redundant_sort(plan: &mut PlanIr, resolve_null: impl Fn(SortDir) ->
 fn canonical_sort_id(mut id: PlanId, elided: &[bool], bypass: &[Option<PlanId>]) -> PlanId {
   for _ in 0..elided.len().max(1) {
     let idx = id.index();
-    if !elided.get(idx).copied().unwrap_or(false) { break; }
-    let Some(next) = bypass.get(idx).copied().flatten() else { break };
+    if !elided.get(idx).copied().unwrap_or(false) {
+      break;
+    }
+    let Some(next) = bypass.get(idx).copied().flatten() else {
+      break;
+    };
     id = next;
   }
   id
 }
 
-fn apply_sort_bypass(plan: &mut PlanIr, node_cnt: usize, elided: &[bool], bypass: &[Option<PlanId>]) {
+fn apply_sort_bypass(
+  plan: &mut PlanIr,
+  node_cnt: usize,
+  elided: &[bool],
+  bypass: &[Option<PlanId>],
+) {
   let c = |id: PlanId| canonical_sort_id(id, elided, bypass);
   for node in plan.node_li.iter_mut().take(node_cnt) {
     match node {
-      PlanNode::Filter { input, .. } | PlanNode::Project { input, .. }
-      | PlanNode::Sort { input, .. } | PlanNode::Limit { input, .. }
-      | PlanNode::Distinct { input, .. } | PlanNode::Lateral { input, .. } => *input = c(*input),
+      PlanNode::Filter { input, .. }
+      | PlanNode::Project { input, .. }
+      | PlanNode::Sort { input, .. }
+      | PlanNode::Limit { input, .. }
+      | PlanNode::Distinct { input, .. }
+      | PlanNode::Lateral { input, .. } => *input = c(*input),
       PlanNode::CteRef(input) => *input = c(*input),
       PlanNode::Aggregate(agg) => agg.input = c(agg.input),
       PlanNode::Window(win) => win.input = c(win.input),
-      PlanNode::Join(join) => { join.left = c(join.left); join.right = c(join.right); }
-      PlanNode::SetOp { left, right, .. } => { *left = c(*left); *right = c(*right); }
+      PlanNode::Join(join) => {
+        join.left = c(join.left);
+        join.right = c(join.right);
+      }
+      PlanNode::SetOp { left, right, .. } => {
+        *left = c(*left);
+        *right = c(*right);
+      }
       PlanNode::Explain(exp) => exp.input = c(exp.input),
       _ => {}
     }

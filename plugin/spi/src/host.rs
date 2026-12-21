@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, time::Instant};
 
-use anydb_base::{DatabaseId, OrgId, SQLSTATE_FEATURE_NOT_SUPPORTED, TimeoutBudget, cpu};
+use anydb_base::{DatabaseId, OrgId, SQLSTATE_FEATURE_NOT_SUPPORTED, TimeoutBudget};
 use anydb_engine_spi::{PluginAbort, PluginHost, PluginScope, PluginSqlResult, Result, plugin_err};
 use hio_sync::AbortToken;
 use ihash::HashMap;
@@ -78,7 +78,7 @@ impl PluginHost for LocalPluginCallCtx<'_> {
   }
 
   fn is_aborted(&self) -> bool {
-    self.abort_reason().is_some() || cpu::checkpoint().is_err()
+    self.abort_reason().is_some()
   }
 
   fn is_request_aborted(&self) -> bool {

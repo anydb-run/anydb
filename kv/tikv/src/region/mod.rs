@@ -388,28 +388,27 @@ impl LocalRegionCache {
   pub(crate) fn insert_route(&mut self, meta: RegionMeta) -> RouteInsert {
     let start = meta.start_key.clone();
     let mut state = self.state.borrow_mut();
-    // A delayed response must never regress a newer epoch. Reject an entry
-    // whose version or configuration version is strictly older than what is
-    // already cached for the same region.
-    if let Some(old) = state.by_id.get(&meta.id).cloned()
+    // A delayed response must never regress a newer epoch. One borrowed lookup
+    // both checks the cached epoch and exposes the previous start key.
+    let old = state.by_id.get(&meta.id).cloned();
+    if let Some(old) = &old
       && epoch_older(&meta.epoch, &old.epoch)
     {
-      return RouteInsert::RejectedStale(old);
+      return RouteInsert::RejectedStale(Rc::clone(old));
     }
     // A merge can move an existing region's start key leftward. Remove the
     // previous start-key slot first, otherwise it stays resident forever and
     // `invalidate(region_id)` can no longer reach it through `by_id`.
-    if let Some(old) = state.by_id.get(&meta.id).cloned()
+    if let Some(old) = &old
       && old.start_key != meta.start_key
-      && let btree_map::Entry::Occupied(entry) = state.map.entry(old.start_key.clone())
-      && entry.get().id == meta.id
+      && state
+        .map
+        .get(old.start_key.as_slice())
+        .is_some_and(|cached| cached.id == meta.id)
     {
-      entry.remove();
+      state.map.remove(old.start_key.as_slice());
     }
-    let stale_li: Vec<Vec<u8>> = overlap_key_li(&state, &start, &meta.end_key)
-      .into_iter()
-      .filter(|key| state.map.get(key).is_some_and(|old| old.id != meta.id))
-      .collect();
+    let stale_li = collect_overlap_keys(&state, &start, &meta.end_key, Some(meta.id));
     for key in stale_li {
       evict_slot(&mut state, &key);
     }
@@ -437,7 +436,7 @@ impl LocalRegionCache {
   /// Evicts every region whose interval overlaps `[start, end)`.
   pub fn invalidate_range(&mut self, start: &[u8], end: &[u8]) {
     let mut state = self.state.borrow_mut();
-    for key in overlap_key_li(&state, start, end) {
+    for key in collect_overlap_keys(&state, start, end, None) {
       evict_slot(&mut state, &key);
     }
   }
@@ -492,20 +491,28 @@ impl LocalRegionCache {
     self.update_meta(region_id, |meta| meta.bucket = None);
   }
 
-  /// Applies `mutate` to the cached metadata of one region and re-indexes it.
+  /// Applies `mutate` to the cached metadata of one region in place.
+  ///
+  /// The start key and identifier are unchanged, so the ordered slot is updated
+  /// directly and the identifier index keeps the same key without hashing a
+  /// clone of the start key.
   fn update_meta(&mut self, region_id: u64, mutate: impl FnOnce(&mut RegionMeta)) {
     let mut state = self.state.borrow_mut();
-    let Some(old) = state.by_id.get(&region_id).cloned() else {
-      return;
+    let shared = {
+      let Some(slot) = state.by_id.get_mut(&region_id) else {
+        return;
+      };
+      let mut meta = (**slot).clone();
+      mutate(&mut meta);
+      let shared = Rc::new(meta);
+      *slot = Rc::clone(&shared);
+      shared
     };
-    let mut meta = (*old).clone();
-    mutate(&mut meta);
-    let shared = Rc::new(meta);
-    state
-      .map
-      .insert(shared.start_key.clone(), Rc::clone(&shared));
-    state.by_id.insert(region_id, Rc::clone(&shared));
-    state.stamp.entry(region_id).or_insert_with(|| Cell::new(0));
+    if let Some(map_slot) = state.map.get_mut(shared.start_key.as_slice())
+      && map_slot.id == region_id
+    {
+      *map_slot = Rc::clone(&shared);
+    }
     state.touch(region_id);
   }
 
@@ -636,37 +643,38 @@ impl LocalRegionCache {
   }
 }
 
-/// Start keys of every resident region overlapping `[start, end)`.
+/// Start keys of resident regions overlapping `[start, end)`.
 ///
-/// Both insertion and range invalidation share this walk, so the ordered
-/// `BTreeMap` scan has one implementation instead of a copy per caller.
-fn overlap_key_li(state: &CacheState, start: &[u8], end: &[u8]) -> Vec<Vec<u8>> {
+/// One ascending tree scan checks overlap, skips `skip_id` (the incoming
+/// region's own slot), and clones only keys that must be evicted. A predecessor
+/// ending at or before `start` is separated by a hole and is not selected, and
+/// an overlap-free or self-only insert allocates nothing.
+fn collect_overlap_keys(
+  state: &CacheState,
+  start: &[u8],
+  end: &[u8],
+  skip_id: Option<u64>,
+) -> Vec<Vec<u8>> {
   let mut out = Vec::new();
   let lower = state
     .map
     .range::<[u8], _>((Bound::Unbounded, Bound::Included(start)))
     .next_back()
-    .map(|(key, _)| key.clone());
-  match lower {
-    Some(key) => {
-      for (candidate, meta) in state.map.range(key..) {
-        if !end.is_empty() && candidate.as_slice() >= end {
-          break;
-        }
-        if meta.overlaps(start, end) {
-          out.push(candidate.clone());
-        }
-      }
+    .map(|(key, _)| key.as_slice());
+  let iter = match lower {
+    Some(key) => state
+      .map
+      .range::<[u8], _>((Bound::Included(key), Bound::Unbounded)),
+    None => state
+      .map
+      .range::<[u8], _>((Bound::Unbounded, Bound::Unbounded)),
+  };
+  for (candidate, meta) in iter {
+    if !end.is_empty() && candidate.as_slice() >= end {
+      break;
     }
-    None => {
-      for (candidate, meta) in state.map.iter() {
-        if !end.is_empty() && candidate.as_slice() >= end {
-          break;
-        }
-        if meta.overlaps(start, end) {
-          out.push(candidate.clone());
-        }
-      }
+    if skip_id != Some(meta.id) && meta.overlaps(start, end) {
+      out.push(candidate.clone());
     }
   }
   out
@@ -721,5 +729,43 @@ impl Drop for LocalRegionCache {
 impl Default for LocalRegionCache {
   fn default() -> Self {
     Self::new(DEFAULT_REGION_CAPACITY)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn cached(id: u64, start: &[u8], end: &[u8], version: u64) -> RegionMeta {
+    RegionMeta {
+      id,
+      start_key: start.to_vec(),
+      end_key: end.to_vec(),
+      epoch: metapb::RegionEpoch {
+        conf_ver: 1,
+        version,
+      },
+      leader: None,
+      peer_li: Vec::new(),
+      term: 0,
+      store_id: id,
+      bucket: None,
+    }
+  }
+
+  #[test]
+  fn insert_route_rejects_stale_epoch_and_retains_entry() {
+    let mut cache = LocalRegionCache::new(8);
+    cache.insert(cached(1, b"a", b"z", 2));
+    let current = Rc::clone(&cache.by_id(1).expect("resident"));
+    match cache.insert_route(cached(1, b"a", b"m", 1)) {
+      RouteInsert::RejectedStale(old) => {
+        assert!(Rc::ptr_eq(&old, &current));
+        assert_eq!(old.end_key, b"z");
+      }
+      RouteInsert::Inserted(_) => panic!("stale route must be rejected"),
+    }
+    assert!(Rc::ptr_eq(&cache.by_id(1).expect("kept"), &current));
+    assert_eq!(cache.len(), 1);
   }
 }

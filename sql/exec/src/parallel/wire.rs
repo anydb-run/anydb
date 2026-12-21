@@ -1,20 +1,19 @@
 //! Wire encoding of column batches and localized aggregate states.
 
-use core::str::FromStr;
+use core::str::{FromStr, from_utf8};
 
 use anydb_base::{Error as BaseError, OwnedDatum, SqlType, decode_datum, encode_datum};
 use bigdecimal::BigDecimal;
 
 use crate::{
-  aggregate::{
-    AggState, GroupState, GroupValueLi, PartialVar, SumDecimal, SumMode,
-  },
+  aggregate::{AggState, GroupState, GroupValueLi, PartialVar, SumDecimal, SumMode},
   chunk::DataChunk,
   error::{Error, Result},
   spill::{decode_chunk, encode_chunk_range},
 };
 
 /// Columnar batch encoded into a `Send` payload.
+#[derive(Clone)]
 pub(crate) struct WireChunk {
   col_ty: Vec<SqlType>,
   row_cnt: usize,
@@ -76,7 +75,9 @@ pub(crate) fn decode_datum_li(raw: &[u8]) -> Result<Vec<OwnedDatum>> {
     param_li.push(take_datum(raw, &mut offset)?);
   }
   if offset != raw.len() {
-    return Err(Error::CorruptSpill("trailing bytes after encoded parameter lane"));
+    return Err(Error::CorruptSpill(
+      "trailing bytes after encoded parameter lane",
+    ));
   }
   Ok(param_li)
 }
@@ -287,11 +288,11 @@ fn encode_sum_parts(
   Ok(())
 }
 
+/// Decoded numeric sum state: integer seed, decimal, float seed, mode, count.
+type DecodedSumParts = (i128, Option<SumDecimal>, f64, SumMode, u64);
+
 /// Decodes the shared `SUM`/`AVG` numeric state.
-fn decode_sum_parts(
-  raw: &[u8],
-  offset: &mut usize,
-) -> Result<(i128, Option<SumDecimal>, f64, SumMode, u64)> {
+fn decode_sum_parts(raw: &[u8], offset: &mut usize) -> Result<DecodedSumParts> {
   let mode = match take_u8(raw, offset)? {
     0 => SumMode::Int,
     1 => SumMode::Numeric,
@@ -306,10 +307,9 @@ fn decode_sum_parts(
     1 => {
       let len = take_u32(raw, offset)? as usize;
       let bytes = take_slice(raw, offset, len)?;
-      let text = core::str::from_utf8(bytes)
-        .map_err(|_| Error::CorruptSpill("sum decimal is not UTF-8"))?;
-      let big = BigDecimal::from_str(text)
-        .map_err(|_| Error::CorruptSpill("sum decimal is malformed"))?;
+      let text = from_utf8(bytes).map_err(|_| Error::CorruptSpill("sum decimal is not UTF-8"))?;
+      let big =
+        BigDecimal::from_str(text).map_err(|_| Error::CorruptSpill("sum decimal is malformed"))?;
       Some(SumDecimal::from_big(big))
     }
     _ => return Err(Error::CorruptSpill("invalid sum decimal marker")),

@@ -183,6 +183,97 @@ pub struct GetMembersResponse {
   pub tso_allocator_leader: BTreeMap<String, Member>,
 }
 
+/// Service mode reported by PD 9.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ServiceMode {
+  /// No service mode was reported.
+  UnknownSvcMode = 0,
+  /// PD serves every control-plane endpoint itself.
+  PdSvcMode = 1,
+  /// Region routing and TSO are served by independent microservices.
+  ApiSvcMode = 2,
+}
+
+/// Ask one PD member for its service mode and advertised microservice URLs.
+#[derive(Clone, PartialEq, Message)]
+pub struct GetClusterInfoRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+}
+
+/// Result of [`GetClusterInfoRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct GetClusterInfoResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// Service modes in preference order.
+  #[prost(enumeration = "ServiceMode", repeated, tag = "2")]
+  pub service_mode_li: Vec<i32>,
+  /// TSO microservice endpoints registered with this PD cluster.
+  #[prost(string, repeated, tag = "3")]
+  pub tso_url_li: Vec<String>,
+}
+
+/// Region metadata and health returned by `QueryRegion`.
+#[derive(Clone, PartialEq, Message)]
+pub struct RegionResponse {
+  /// Region metadata.
+  #[prost(message, optional, tag = "1")]
+  pub region: Option<metapb::Region>,
+  /// Current leader.
+  #[prost(message, optional, tag = "2")]
+  pub leader: Option<metapb::Peer>,
+  /// Peers the leader considers down.
+  #[prost(message, repeated, tag = "3")]
+  pub down_peer_li: Vec<PeerStats>,
+  /// Peers that are not working followers.
+  #[prost(message, repeated, tag = "4")]
+  pub pending_peer_li: Vec<metapb::Peer>,
+  /// Bucket boundaries when requested.
+  #[prost(message, optional, tag = "5")]
+  pub bucket: Option<metapb::Buckets>,
+}
+
+/// One bidirectional `QueryRegion` request frame.
+#[derive(Clone, PartialEq, Message)]
+pub struct QueryRegionRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+  /// Include bucket boundaries in the response.
+  #[prost(bool, tag = "2")]
+  pub need_bucket: bool,
+  /// Region identifiers to query.
+  #[prost(uint64, repeated, tag = "3")]
+  pub id_li: Vec<u64>,
+  /// Encoded physical keys to locate.
+  #[prost(bytes = "vec", repeated, tag = "4")]
+  pub key_li: Vec<Vec<u8>>,
+  /// Encoded physical keys whose predecessor region is requested.
+  #[prost(bytes = "vec", repeated, tag = "5")]
+  pub prev_key_li: Vec<Vec<u8>>,
+}
+
+/// Result of one [`QueryRegionRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct QueryRegionResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// Region identifiers corresponding to `key_li`.
+  #[prost(uint64, repeated, tag = "2")]
+  pub key_id_map: Vec<u64>,
+  /// Region identifiers corresponding to `prev_key_li`.
+  #[prost(uint64, repeated, tag = "3")]
+  pub prev_key_id_map: Vec<u64>,
+  /// Regions keyed by identifier.
+  #[prost(btree_map = "uint64, message", tag = "4")]
+  pub regions_by_id: BTreeMap<u64, RegionResponse>,
+}
+
 /// Look a region up by key.
 #[derive(Clone, PartialEq, Message)]
 pub struct GetRegionRequest {

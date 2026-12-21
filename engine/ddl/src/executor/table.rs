@@ -184,7 +184,11 @@ impl<B: KvClient> DdlExecutor<B> {
     };
     let candidate_phys = match probe.scope_id {
       Some(_) => None,
-      None => Some(self.alloc.next_phys_table_id(now_ms, budget).await?),
+      None => Some(
+        self
+          .alloc_database_phys_table_id(meta.org_id, meta.db_id, now_ms, budget)
+          .await?,
+      ),
     };
     let task_id = self.next_task_id(probe_ts, budget).await?;
     let (outcome, fence) = self
@@ -305,6 +309,27 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     budget: TimeoutBudget,
   ) -> Result<super::DdlOutcome> {
+    self.drop_table_inner(meta, true, budget).await
+  }
+
+  /// Detaches one table descriptor without a per-table GC task.
+  ///
+  /// Database and org teardown queue one task per owning `PhysExtent`, so the
+  /// per-table task would be redundant `O(T)` work.
+  pub async fn drop_table_without_gc(
+    &self,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
+    self.drop_table_inner(meta, false, budget).await
+  }
+
+  async fn drop_table_inner(
+    &self,
+    meta: &TableMeta,
+    queue_gc: bool,
+    budget: TimeoutBudget,
+  ) -> Result<super::DdlOutcome> {
     validate_table(meta)?;
     let (outcome, fence) = self
       .retry_schema_cas(budget, |start_ts| async move {
@@ -320,16 +345,23 @@ impl<B: KvClient> DdlExecutor<B> {
           Some(scope) => scope_range_li(current.phys_table_id, scope.get(), &index_id_li),
           None => physical_range_li(current.phys_table_id),
         };
-        let task_id = self.next_task_id(start_ts, budget).await?;
-        let mut task = GcTask::new(
-          task_id,
-          current.org_id.get(),
-          start_ts,
-          current.phys_table_id,
-          current.scope_id.map(ScopeId::get),
-          range_li,
-        );
-        task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
+        let task_id = if queue_gc {
+          Some(self.next_task_id(start_ts, budget).await?)
+        } else {
+          None
+        };
+        let task = task_id.map(|task_id| {
+          let mut task = GcTask::new(
+            task_id,
+            current.org_id.get(),
+            start_ts,
+            current.phys_table_id,
+            current.scope_id.map(ScopeId::get),
+            range_li,
+          );
+          task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
+          task
+        });
         let (mut fence, mut mutation_li) = self
           .schema_mutation_li(&current, start_ts, SchemaDiffKind::Drop, budget)
           .await?;
@@ -352,12 +384,16 @@ impl<B: KvClient> DdlExecutor<B> {
           let oid = oid_key(current.org_id.get(), current.db_id.get(), current.pg_oid);
           mutation_li.push(MutationEntry::delete(&oid).with_assertion(Assertion::Exist));
         }
-        let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
-        mutation_li
-          .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
+        if let Some(task) = task.as_ref() {
+          let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
+          mutation_li
+            .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
+        }
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
         fence.epoch = commit_ts;
-        if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
+        if let Some(task) = task.as_ref()
+          && let Err(err) = self.finalise_task(task, commit_ts, budget).await
+        {
           warn!(
             "GC task {} stayed open after its DDL committed: {err}",
             task.task_id
@@ -370,7 +406,7 @@ impl<B: KvClient> DdlExecutor<B> {
           new_phys_table_id: None,
           old_scope_id: current.scope_id.map(ScopeId::get),
           new_scope_id: None,
-          gc_task_id: Some(task_id),
+          gc_task_id: task_id,
           reset_byte_li: vec![ResetTableByte::for_table(&current)],
         };
         Ok((outcome, fence))

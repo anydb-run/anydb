@@ -6,7 +6,7 @@
 //! before any request reaches TiKV.
 
 use core::time::Duration;
-use std::time::Instant;
+use std::{cell::RefCell, time::Instant};
 
 use anydb_base::{
   Error, KeyspaceId, KeyspaceLayout, KeyspaceSlot, KeyspaceUpperBound, RootScope, TimeoutBudget,
@@ -33,6 +33,29 @@ pub const MIN_PHYSICAL_TABLE_ID: i64 = 1024;
 /// Fallback TiKV resource control group name when none is configured.
 pub const DEFAULT_RESOURCE_GROUP: &str = "default";
 
+/// Number of fixed bounded resource group layers registered by the runtime.
+const LAYERED_GROUP_CNT: usize = 6;
+/// Maximum distinct node policies retained on one core thread.
+const LAYERED_POLICY_MAX_CNT: usize = 8;
+/// Layer slot indices shared with the runtime policy ordering.
+const IDX_OLTP_HIGH: usize = 0;
+const IDX_OLTP_STD: usize = 1;
+const IDX_OLAP_BATCH: usize = 2;
+const IDX_THROTTLED: usize = 3;
+const IDX_INTERNAL_META: usize = 4;
+const IDX_INTERNAL_BG: usize = 5;
+
+/// Fixed bounded resource group layer slots in policy order.
+#[derive(Debug, Clone)]
+struct LayeredGroup {
+  group_li: [LocalHipStr<'static>; LAYERED_GROUP_CNT],
+}
+
+thread_local! {
+  /// Layered resource groups published by the runtime configuration.
+  static LAYERED_GROUP_LI: RefCell<Vec<LayeredGroup>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Initial delay between two `LoadKeyspace` polls while PD enables a new keyspace.
 const KEYSPACE_ENABLE_POLL_DELAY: Duration = Duration::from_millis(50);
 
@@ -55,6 +78,79 @@ pub struct KeyspaceCodec {
 }
 
 impl KeyspaceCodec {
+  /// Request source tag of interactive high-priority OLTP work.
+  pub const SOURCE_OLTP_HIGH: &'static str = "external_oltp_high";
+  /// Request source tag of standard OLTP work.
+  pub const SOURCE_OLTP_STD: &'static str = "external_oltp_std";
+  /// Request source tag of large scans, aggregations and bulk loads.
+  pub const SOURCE_OLAP_BATCH: &'static str = "external_olap_batch";
+  /// Request source tag of throttled noisy-tenant work.
+  pub const SOURCE_THROTTLED: &'static str = "external_throttled";
+
+  /// Registers the six resource groups of one node policy on this core thread.
+  ///
+  /// Order is `oltp_high`, `oltp_std`, `olap_batch`, `throttled`,
+  /// `internal_meta`, `internal_bg`, matching [`Self::layered_groups`] callers.
+  pub fn register_layered_resource_groups(group_li: [&str; LAYERED_GROUP_CNT]) {
+    let group_li = group_li.map(|name| LocalHipStr::from(name.trim()));
+    LAYERED_GROUP_LI.with(|cell| {
+      let mut list = cell.borrow_mut();
+      if let Some(existing) = list
+        .iter_mut()
+        .find(|policy| policy.group_li[1] == group_li[1] || policy.group_li[4] == group_li[4])
+      {
+        existing.group_li = group_li;
+        return;
+      }
+      if list.len() >= LAYERED_POLICY_MAX_CNT {
+        list.remove(0);
+      }
+      list.push(LayeredGroup { group_li });
+    });
+  }
+
+  /// Clears registered layered resource groups on this core thread.
+  pub fn clear_layered_resource_groups() {
+    LAYERED_GROUP_LI.with(|cell| cell.borrow_mut().clear());
+  }
+
+  /// Maps a coprocessor workload shape onto a layered request source tag.
+  ///
+  /// Custom caller labels are preserved; only the generic `external` label is
+  /// refined from plan characteristics instead of a fixed benchmark shape.
+  pub fn coprocessor_source(
+    base: &str,
+    analyze: bool,
+    paging: bool,
+    multi_task: bool,
+    not_fill_cache: bool,
+    cacheable: bool,
+  ) -> Option<&'static str> {
+    let base = base.trim();
+    if !base.is_empty() && base != "external" {
+      return None;
+    }
+    if analyze || paging || multi_task || not_fill_cache {
+      return Some(Self::SOURCE_OLAP_BATCH);
+    }
+    Some(if cacheable {
+      Self::SOURCE_OLTP_HIGH
+    } else {
+      Self::SOURCE_OLTP_STD
+    })
+  }
+
+  /// Applies a layered resource group and source tag to one routing context.
+  pub fn layer_context(&self, ctx: &mut kvrpcpb::Context, source: &str) {
+    ctx.request_source = source.to_owned();
+    let Some(control) = ctx.resource_control_context.as_deref_mut() else {
+      return;
+    };
+    if let Some(group) = resolve_layered_group(&control.resource_group_name, source) {
+      control.resource_group_name = group.as_str().to_owned();
+    }
+  }
+
   /// Builds a codec for an already validated keyspace identifier.
   pub fn new(id: KeyspaceId, name: &str) -> Self {
     Self {
@@ -218,7 +314,9 @@ impl KeyspaceCodec {
     let end_logical = self.strip_key(end).map_err(|_| {
       KvError::UnsafeDestroyRejected("sql range end is outside the configured keyspace")
     })?;
-    if end_logical != expected_end.as_slice() {
+    if end_logical != expected_end.as_slice()
+      && !is_phys_extent_range(logical, end_logical, table, min_phys_table_id)
+    {
       return Err(KvError::UnsafeDestroyRejected(
         "sql range end does not match the table interval",
       ));
@@ -233,11 +331,13 @@ impl KeyspaceCodec {
     }
     let remaining_ms = cfg.budget.remaining_ms(cfg.now).unwrap_or(0);
     let trimmed_group = cfg.resource_group.trim();
-    let resource_group_name = if trimmed_group.is_empty() {
+    let raw_group = if trimmed_group.is_empty() {
       DEFAULT_RESOURCE_GROUP.to_owned()
     } else {
       trimmed_group.to_owned()
     };
+    let resource_group_name = resolve_layered_group(&raw_group, cfg.request_source)
+      .map_or(raw_group, |group| group.as_str().to_owned());
     let resource_control = kvrpcpb::ResourceControlContext {
       resource_group_name,
       penalty: None,
@@ -284,6 +384,96 @@ impl KeyspaceCodec {
       txn_protocol_version: kvrpcpb::TxnProtocolVersion::SharedLock as u32,
     })
   }
+}
+
+/// Exclusive upper bound of the contiguous physical table extent band.
+pub const PHYS_EXTENT_BAND_END: i64 = 1_i64 << 30;
+
+/// Exclusive end of the allocator-issued contiguous extent starting at `start`.
+fn expected_phys_extent_end(start: i64) -> Option<i64> {
+  if start < MIN_PHYSICAL_TABLE_ID {
+    return None;
+  }
+  const SIZE_LI: [i64; 5] = [64, 256, 1_024, 4_096, 65_536];
+  let mut boundary = MIN_PHYSICAL_TABLE_ID;
+  for size in SIZE_LI {
+    if start == boundary {
+      return start.checked_add(size).filter(|end| *end <= PHYS_EXTENT_BAND_END);
+    }
+    boundary = boundary.checked_add(size)?;
+  }
+  if start < boundary || (start - boundary) % 65_536 != 0 {
+    return None;
+  }
+  start
+    .checked_add(65_536)
+    .filter(|end| *end <= PHYS_EXTENT_BAND_END)
+}
+
+/// Whether `[start, end)` is one complete allocator-issued physical extent.
+fn is_phys_extent_range(
+  logical_start: &[u8],
+  logical_end: &[u8],
+  start_id: i64,
+  min_phys_table_id: i64,
+) -> bool {
+  let Some(raw) = logical_start.strip_prefix(&[TABLE_PREFIX]) else {
+    return false;
+  };
+  if raw.len() != ID_LEN {
+    return false;
+  }
+  let Some(raw_end) = logical_end.strip_prefix(&[TABLE_PREFIX]) else {
+    return false;
+  };
+  if raw_end.len() != ID_LEN {
+    return false;
+  }
+  let Ok(end_id) = decode_i64(raw_end) else {
+    return false;
+  };
+  start_id >= min_phys_table_id.max(MIN_PHYSICAL_TABLE_ID)
+    && start_id < end_id
+    && end_id <= PHYS_EXTENT_BAND_END
+    && expected_phys_extent_end(start_id) == Some(end_id)
+}
+
+/// Resolves the layered group of one request source against registered policies.
+fn resolve_layered_group(base: &str, source: &str) -> Option<LocalHipStr<'static>> {
+  let base = base.trim();
+  let source = source.trim();
+  LAYERED_GROUP_LI.with(|cell| {
+    for policy in cell.borrow().iter() {
+      let group_li = &policy.group_li;
+      let is_std = group_li[IDX_OLTP_STD].as_str() == base;
+      let is_meta = group_li[IDX_INTERNAL_META].as_str() == base;
+      if !is_std && !is_meta {
+        continue;
+      }
+      let idx = if source.starts_with("internal_") {
+        if ["ddl", "gc", "backfill", "compact", "stats", "partition"]
+          .iter()
+          .any(|tag| source.contains(tag))
+        {
+          IDX_INTERNAL_BG
+        } else {
+          IDX_INTERNAL_META
+        }
+      } else if !is_std {
+        IDX_INTERNAL_META
+      } else if source.contains("olap") {
+        IDX_OLAP_BATCH
+      } else if source.contains("throttl") {
+        IDX_THROTTLED
+      } else if source.contains("oltp_high") {
+        IDX_OLTP_HIGH
+      } else {
+        IDX_OLTP_STD
+      };
+      return Some(group_li[idx].clone());
+    }
+    None
+  })
 }
 
 /// Extracts the physical table identifier of one logical SQL key.

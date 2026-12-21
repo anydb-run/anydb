@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! r13k6: byte pages consume one bounded snapshot scan stream without
 //! refetching the unconsumed tail of previously fetched large rows.
 

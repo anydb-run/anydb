@@ -9,7 +9,7 @@ use core::{
   slice,
 };
 
-use anydb_base::{Error, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX, cpu};
+use anydb_base::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_STATEMENT_TOO_COMPLEX};
 
 use crate::{
   array::PgArrayHeader,
@@ -302,24 +302,12 @@ pub extern "C" fn check_stack_depth() {
 /// Exported PostgreSQL `ProcessInterrupts`.
 ///
 /// The C trampoline keeps `InterruptPending` set while a `PluginHost` is
-/// mounted, so extension polling loops reach this function. It first polls the
-/// active thread CPU meter, raising `query_canceled` for a CPU budget overrun
-/// and the clock diagnostic for a failed sample, then raises the diagnostic of
-/// the abort reason reported by the mounted host, distinguishing user
-/// cancellation from statement, transaction or lock timeout. The host query
-/// reads no CPU clock, so one interrupt check samples the clock once.
+/// mounted, so extension polling loops reach this function. It raises the
+/// diagnostic of the abort reason reported by the mounted host, distinguishing
+/// user cancellation from statement, transaction or lock timeout.
 #[unsafe(export_name = "ProcessInterrupts")]
 pub extern "C" fn process_interrupts() {
   ffi_guard((), || {
-    if let Err(err) = cpu::checkpoint() {
-      let sqlstate = err.sqlstate();
-      let message = match err {
-        Error::CpuLimit => "query CPU time limit exceeded",
-        _ => "thread CPU clock failed",
-      };
-      // SAFETY: Raised inside the enclosing C trampoline frame.
-      raise_now(sqlstate, message);
-    }
     if let Some(reason) = active_host_abort() {
       // SAFETY: Raised inside the enclosing C trampoline frame.
       raise_now(reason.sqlstate(), reason.message());

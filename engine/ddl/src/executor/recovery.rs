@@ -9,7 +9,7 @@
 use std::collections::hash_map::Entry;
 
 use anydb_base::TimeoutBudget;
-use anydb_catalog::{IndexKind, try_handle_col};
+use anydb_catalog::{IndexKind, TableMeta, try_handle_col};
 use anydb_kv::{GcPd, KvClient};
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt};
@@ -143,6 +143,11 @@ impl<B: KvClient> DdlExecutor<B> {
       return Ok(false);
     }
     let call = DdlCall { budget, abort };
+    if job.kind == DdlKind::AddColumn {
+      return self
+        .recover_add_column(&meta, &job, call, lease, budget)
+        .await;
+    }
     match self
       .resume_index_inner::<NoGinHost, P>(
         ResumeIndexCall {
@@ -173,6 +178,35 @@ impl<B: KvClient> DdlExecutor<B> {
     }
   }
 
+  /// Takes over one expired `ADD COLUMN` job.
+  ///
+  /// Metadata-only phases finish through the normal lifecycle. Row backfills
+  /// need a session evaluator that recovery does not own, so an expired
+  /// backfill is rolled back to keep the table usable for later DDL.
+  async fn recover_add_column(
+    &self,
+    meta: &TableMeta,
+    job: &DdlJob,
+    call: DdlCall<'_>,
+    lease: &ShardLease<'_, B>,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    match self.resume_add_column_job(meta, job.job_id, call).await {
+      Ok(report) if report.backfill.is_none() => Ok(true),
+      Ok(_) => {
+        let _ = self.abort_add_column_job(meta, job.job_id, call).await;
+        Ok(true)
+      }
+      Err(Error::LeaseLost) => Ok(false),
+      Err(Error::InvalidJob(_)) => {
+        let _ = self.abort_add_column_job(meta, job.job_id, call).await;
+        self.fail_job(job, lease, budget).await?;
+        Ok(false)
+      }
+      Err(err) => Err(err),
+    }
+  }
+
   /// Moves one unrecoverable job to the failed archive.
   async fn fail_job(
     &self,
@@ -186,18 +220,28 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 }
 
-/// Whether one active row belongs to the plain B-tree recovery path.
+/// Whether one active row belongs to the recovery path.
 fn recoverable(job: &DdlJob) -> bool {
-  if job.kind != DdlKind::CreateIndex || job.state.is_terminal() {
+  if job.state.is_terminal() {
     return false;
   }
-  match job.checkpoint() {
-    Ok(checkpoint) => checkpoint
-      .index
-      .is_some_and(|index| index.kind == IndexKind::BTree),
-    Err(err) => {
-      log::warn!("DDL recovery skipped job {}: {err}", job.job_id);
-      false
-    }
+  match job.kind {
+    DdlKind::CreateIndex => match job.checkpoint() {
+      Ok(checkpoint) => checkpoint
+        .index
+        .is_some_and(|index| index.kind == IndexKind::BTree),
+      Err(err) => {
+        log::warn!("DDL recovery skipped job {}: {err}", job.job_id);
+        false
+      }
+    },
+    DdlKind::AddColumn => match job.add_column_spec() {
+      Ok(_) => true,
+      Err(err) => {
+        log::warn!("DDL recovery skipped column job {}: {err}", job.job_id);
+        false
+      }
+    },
+    _ => false,
   }
 }

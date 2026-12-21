@@ -10,7 +10,9 @@
 
 use std::time::Instant;
 
-use anydb_base::{EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, TimeoutCeiling, Tso, next_key};
+use anydb_base::{
+  EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, TimeoutCeiling, Tso, next_key,
+};
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -19,18 +21,21 @@ use super::{REQUEST_SOURCE, TiKvOrgStore, is_conflict, retry_cas};
 
 mod role;
 mod user;
+
+pub(crate) use role::ORG_RBAC_INDEX_TABLE;
 mod validate;
 
 use validate::{validate_role_limit, validate_role_update};
+
 use crate::{
   error::{Error, Result},
   key::{
     acl_key, decode_u64_be, engine_alloc_key, org_binding_key, org_binding_org_key,
     org_binding_org_prefix, org_destroy_key, org_key, org_main_prefix, org_name_key,
-    org_rbac_fence_key, org_role_key, org_role_member_key,
-    org_role_member_org_prefix, org_role_member_prefix, org_role_member_rev_key,
-    org_role_member_rev_prefix, org_role_name_key, parse_acl_key, parse_org_binding_org_key,
-    parse_org_key, parse_role_member_key, platform_binding_key,
+    org_rbac_fence_key, org_role_key, org_role_member_key, org_role_member_org_prefix,
+    org_role_member_prefix, org_role_member_rev_key, org_role_member_rev_prefix, org_role_name_key,
+    parse_acl_key, parse_org_binding_org_key, parse_org_key, parse_role_member_key,
+    platform_binding_key,
   },
   model::{EnabledEngineSet, EngineAllocation, OrgMeta, OrgMetaRow, OrgRole, RoleMember},
 };
@@ -566,10 +571,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       );
       let mutation_li = vec![
         MutationEntry::lock(&org_key(member.org_id)).with_assertion(Assertion::Exist),
-        MutationEntry::put(
-          &org_rbac_fence_key(member.org_id),
-          &start_ts.to_be_bytes(),
-        ),
+        MutationEntry::put(&org_rbac_fence_key(member.org_id), &start_ts.to_be_bytes()),
         MutationEntry::lock(&role_key),
         MutationEntry::lock(&member_key),
         MutationEntry::put(&forward, &member.encode_flag()),

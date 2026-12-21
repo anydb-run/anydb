@@ -7,7 +7,10 @@
 use anydb_base::{Datum, SqlDecimal};
 use jiff::Timestamp;
 
-use crate::{chunk::ColumnVec, error::{Error, Result}};
+use crate::{
+  chunk::ColumnVec,
+  error::{Error, Result},
+};
 
 /// Pre-mixed high word for negative two's-complement 64-bit signed integers.
 const NEG_SIGN_MIX: u64 = mix_u64(u64::MAX);
@@ -269,20 +272,22 @@ pub(super) fn append_fixed_lane_non_null<T: Copy>(
   null_words: Option<&[u64]>,
   sel_li: Option<&[u32]>,
   row_len: usize,
-  out: &mut Vec<u64>,
+  out: &mut impl FnMut(u64),
   mut hash_fn: impl FnMut(T) -> u64,
 ) {
   match (sel_li, null_words) {
     (None, None) => {
       if let Some(slice) = value_li.get(..row_len) {
-        out.extend(slice.iter().map(|&value| hash_fn(value)));
+        for &value in slice {
+          out(hash_fn(value));
+        }
       }
     }
     (None, Some(words)) => {
       if let Some(slice) = value_li.get(..row_len) {
         for (phys, &value) in slice.iter().enumerate() {
           if !is_null_bit(words, phys) {
-            out.push(hash_fn(value));
+            out(hash_fn(value));
           }
         }
       }
@@ -290,7 +295,7 @@ pub(super) fn append_fixed_lane_non_null<T: Copy>(
     (Some(sel), None) => {
       for &phys in sel {
         if let Some(&value) = value_li.get(phys as usize) {
-          out.push(hash_fn(value));
+          out(hash_fn(value));
         }
       }
     }
@@ -300,7 +305,7 @@ pub(super) fn append_fixed_lane_non_null<T: Copy>(
         if !is_null_bit(words, phys)
           && let Some(&value) = value_li.get(phys)
         {
-          out.push(hash_fn(value));
+          out(hash_fn(value));
         }
       }
     }

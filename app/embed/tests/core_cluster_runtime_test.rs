@@ -12,7 +12,7 @@ use anydb::{
 };
 use anydb_base::{
   DatabaseId, EngineKind, KeyspaceId, KeyspaceSlot, LeaseOwnerId, OrgId, RoleId, TimeoutBudget,
-  TimeoutKind, Tso, UsageSlice,
+  TimeoutKind, Tso,
 };
 use anydb_catalog::{
   Catalog, GcLease, SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, gc_lease_key, table_boundary,
@@ -249,36 +249,6 @@ fn sys_keyspace_serves_the_org_plane() -> TestResult {
         .await?
         .is_none()
     );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn usage_channel_feeds_the_shared_rollup() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let runtime = runtime().await?;
-    let (sender, receiver) = runtime.open_usage_channel(64);
-    let sink = sender.sink();
-    let mut slice = UsageSlice::new(
-      EngineKind::MariaDb,
-      u64::from(runtime.node_id()),
-      OrgId::new(1),
-      DatabaseId::new(2),
-      RoleId::new(3),
-    );
-    slice.sql_cpu_us = 10;
-    slice.write_op_cnt = 1;
-    assert!(sink.record_slice(slice));
-    let mut collector = receiver.into_collector(u64::from(runtime.node_id()), 1);
-    let rollup = runtime.usage_rollup();
-    let cnt = collector.drain_limit_with(usize::MAX, |slice| {
-      rollup.borrow_mut().ingest(slice);
-    });
-    assert_eq!(cnt, 1);
-    assert!(rollup.borrow().hourly_cnt() > 0);
-    let _store = runtime.usage_store()?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

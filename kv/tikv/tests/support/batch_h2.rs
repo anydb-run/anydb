@@ -21,8 +21,8 @@ use anydb_kv_proto::{
   },
   metapb::{Store, StoreState},
   pdpb::{
-    BatchScanRegionsRequest, BatchScanRegionsResponse, GetStoreRequest, GetStoreResponse, PdRegion,
-    ResponseHeader,
+    BatchScanRegionsRequest, BatchScanRegionsResponse, GetStoreRequest, GetStoreResponse, PdKeyRange, PdRegion,
+    QueryRegionRequest, ResponseHeader,
   },
   tikvpb::{
     BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp, batch_req, batch_resp,
@@ -42,7 +42,8 @@ use prost::Message;
 
 use crate::support::{
   FLAG_ACK, FLAG_END_HEADERS, FLAG_END_STREAM, FRAME_DATA, FRAME_HEADERS, FRAME_PING, MAX_DATA,
-  encode_hpack_literal, grpc_payload, h2_frame, handshake_with_settings, read_frame, write_raw,
+  encode_hpack_literal, grpc_payload, h2_frame, handshake_with_settings, query_region_resp,
+  read_frame, write_raw,
 };
 
 pub type TestResult = Result<(), Box<dyn Error>>;
@@ -535,6 +536,7 @@ pub async fn spawn_batch_pd_with(
     let (mut h2_rx, mut h2_tx) = stream.into_split();
     h2_handshake(&mut h2_rx, &mut h2_tx).await?;
     let mut data_map: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut query_head_id_li: Vec<u32> = Vec::new();
     loop {
       let frame = match select(read_frame(&mut h2_rx), &mut stop_rx).await {
         Either::Left(Ok(frame)) => frame,
@@ -556,6 +558,50 @@ pub async fn spawn_batch_pd_with(
                 cluster_id: CLUSTER_ID,
                 error: None,
               });
+              let is_query = QueryRegionRequest::decode(raw.as_slice())
+                .ok()
+                .filter(|query| {
+                  !query.key_li.is_empty()
+                    || !query.prev_key_li.is_empty()
+                    || !query.id_li.is_empty()
+                });
+              if let Some(query) = is_query {
+                let scan = BatchScanRegionsRequest {
+                  header: None,
+                  need_bucket: query.need_bucket,
+                  range_li: query
+                    .key_li
+                    .iter()
+                    .chain(query.prev_key_li.iter())
+                    .map(|key| {
+                      let mut end_key = key.clone();
+                      end_key.push(0);
+                      PdKeyRange {
+                        start_key: key.clone(),
+                        end_key,
+                      }
+                    })
+                    .collect(),
+                  limit: 64,
+                  contain_all_key_range: true,
+                };
+                let seq = scan_ref.get().saturating_add(1);
+                scan_ref.set(seq);
+                let region_li = handler(seq, scan).await;
+                let resp = query_region_resp(&query, region_li);
+                if !query_head_id_li.contains(&id) {
+                  let mut head = vec![0x88];
+                  encode_hpack_literal(&mut head, b"content-type", b"application/grpc");
+                  write_raw(
+                    &mut h2_tx,
+                    &h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, id, &head),
+                  )
+                  .await?;
+                  query_head_id_li.push(id);
+                }
+                write_raw(&mut h2_tx, &grpc_frame_msg(id, &resp, false)).await?;
+                continue;
+              }
               let mut head = vec![0x88];
               encode_hpack_literal(&mut head, b"content-type", b"application/grpc");
               write_raw(

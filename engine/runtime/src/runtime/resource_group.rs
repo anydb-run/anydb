@@ -4,18 +4,22 @@
 //! connection. A missing group is a configuration failure, never a silent
 //! fallback to the shared `default` group.
 
-use anydb_kv::PdClient;
+use anydb_kv::{KeyspaceCodec, PdClient};
 
 use crate::{
   config::{AnyDbConfig, ResourceGroupPolicy, TrafficClass},
   error::{Error, Result},
 };
 
-/// Resource groups of the two traffic classes in verification order.
-fn resource_group_names(policy: &ResourceGroupPolicy) -> [(TrafficClass, &str); 2] {
+/// Resource groups of the six bounded traffic layers in verification order.
+fn resource_group_names(policy: &ResourceGroupPolicy) -> [(TrafficClass, &str); 6] {
   [
-    (TrafficClass::External, policy.external()),
-    (TrafficClass::Internal, policy.internal()),
+    (TrafficClass::OltpHigh, policy.oltp_high()),
+    (TrafficClass::OltpStd, policy.oltp_std()),
+    (TrafficClass::OlapBatch, policy.olap_batch()),
+    (TrafficClass::Throttled, policy.throttled()),
+    (TrafficClass::InternalMeta, policy.internal_meta()),
+    (TrafficClass::InternalBg, policy.internal_bg()),
   ]
 }
 
@@ -31,13 +35,18 @@ pub async fn verify_pd_resource_groups(pd: &PdClient, policy: &ResourceGroupPoli
       continue;
     }
     let class = match class {
-      TrafficClass::External => "external",
-      TrafficClass::Internal => "internal",
+      TrafficClass::External | TrafficClass::OltpStd => "oltp_std",
+      TrafficClass::Internal | TrafficClass::InternalMeta => "internal_meta",
+      TrafficClass::OltpHigh => "oltp_high",
+      TrafficClass::OlapBatch => "olap_batch",
+      TrafficClass::Throttled => "throttled",
+      TrafficClass::InternalBg => "internal_bg",
     };
     return Err(Error::config(format!(
       "TiKV resource group `{name}` configured for {class} traffic does not exist in PD"
     )));
   }
+  KeyspaceCodec::register_layered_resource_groups(policy.layered_groups());
   Ok(())
 }
 

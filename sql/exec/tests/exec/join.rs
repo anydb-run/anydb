@@ -154,7 +154,10 @@ fn top_n_offset_keeps_a_bounded_window() -> TestResult {
     ));
     let mut exec = PhysExec::Limit(LimitExec::new(Box::new(sort), vec![SqlType::Int8], 2, 1));
     let row_li = collect(&mut exec).await?;
-    assert_eq!(row_li, vec![vec![OwnedDatum::Int8(2)], vec![OwnedDatum::Int8(3)]]);
+    assert_eq!(
+      row_li,
+      vec![vec![OwnedDatum::Int8(2)], vec![OwnedDatum::Int8(3)]]
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -390,10 +393,7 @@ fn grace_hash_join_semi_and_anti_keep_one_copy() -> TestResult {
 fn sorted_reset_drops_previous_spill_runs() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let input = value_exec(
-      vec![SqlType::Int8],
-      vec![int(&[3]), int(&[1]), int(&[2])],
-    );
+    let input = value_exec(vec![SqlType::Int8], vec![int(&[3]), int(&[1]), int(&[2])]);
     let sort = PhysExec::Sort(Box::new(
       SortedExec::new(
         input,
@@ -529,6 +529,138 @@ fn sort_uses_compact_keys_for_a_high_column_slot() -> TestResult {
     assert_eq!(row_li[0][4], OwnedDatum::Int8(10));
     assert_eq!(row_li[1][4], OwnedDatum::Int8(30));
     assert_eq!(row_li[2][4], OwnedDatum::Null);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn hash_join_wide_duplicate_build_rows_stay_within_budget() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let payload = "w".repeat(64);
+    let build_row_li: Vec<DataRow> = (0..120)
+      .map(|value| {
+        vec![
+          OwnedDatum::Int8(1),
+          OwnedDatum::Text(format!("{payload}{value}").into()),
+        ]
+      })
+      .collect();
+    let probe_row_li = vec![vec![OwnedDatum::Int8(1)]];
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Text], build_row_li),
+      value_exec(vec![SqlType::Int8], probe_row_li),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Text],
+    )
+    .with_work_mem(4_096)
+    .with_spill(hio_spill(4_096))
+    .with_probe_spill(hio_spill(4_096));
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), 120);
+    assert!(
+      row_li
+        .iter()
+        .all(|row| row[0] == OwnedDatum::Int8(1) && row[1] == OwnedDatum::Int8(1))
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn grace_duplicate_fanout_resumes_across_output_batches() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let mut build_row_li: Vec<DataRow> = (0..1_500)
+      .map(|value| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(value)])
+      .collect();
+    build_row_li.extend((0..3_000).map(|value| vec![OwnedDatum::Null, OwnedDatum::Int8(value)]));
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], build_row_li),
+      value_exec(vec![SqlType::Int8], vec![vec![OwnedDatum::Int8(1)]]),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(240 * 1024)
+    .with_spill(hio_spill(240 * 1024))
+    .with_probe_spill(hio_spill(240 * 1024));
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
+    let mut run_ctx = ctx();
+    let mut chunk_cnt = 0usize;
+    let mut row_cnt = 0usize;
+    let mut sum = 0i64;
+    while let Some(chunk) = exec.next_chunk(&mut run_ctx).await? {
+      chunk_cnt = chunk_cnt.saturating_add(1);
+      for row in chunk.row_iter() {
+        row_cnt = row_cnt.saturating_add(1);
+        let OwnedDatum::Int8(value) = row[2] else {
+          return Err("duplicate fanout produced a non-integer build value".into());
+        };
+        sum = sum.saturating_add(value);
+      }
+    }
+    assert_eq!(row_cnt, 1_500);
+    assert!(chunk_cnt > 1, "duplicate fanout must resume across batches");
+    assert_eq!(sum, 1_124_250);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn grace_fits_path_accounts_hash_and_match_budget() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let mut build_row_li: Vec<DataRow> = (0..1_500)
+      .map(|value| vec![OwnedDatum::Int8(1), OwnedDatum::Int8(value)])
+      .collect();
+    build_row_li.extend((0..3_000).map(|value| vec![OwnedDatum::Null, OwnedDatum::Int8(value)]));
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Int8, SqlType::Int8], build_row_li),
+      value_exec(vec![SqlType::Int8], vec![vec![OwnedDatum::Int8(1)]]),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
+    )
+    .with_work_mem(160 * 1024)
+    .with_spill(hio_spill(160 * 1024))
+    .with_probe_spill(hio_spill(160 * 1024));
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
+    assert_eq!(collect(&mut exec).await?.len(), 1_500);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn hash_join_small_budget_skips_runtime_filter_without_error() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let build_row_li: Vec<DataRow> = (0..32)
+      .map(|value| vec![OwnedDatum::Text(format!("k{value}").into())])
+      .collect();
+    let probe_row_li = build_row_li.clone();
+    let exec = HashJoinExec::new(
+      value_exec(vec![SqlType::Text], build_row_li),
+      value_exec(vec![SqlType::Text], probe_row_li),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Text, SqlType::Text],
+    )
+    .with_work_mem(1)
+    .with_spill(hio_spill(1))
+    .with_probe_spill(hio_spill(1));
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
+    assert_eq!(collect(&mut exec).await?.len(), 32);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

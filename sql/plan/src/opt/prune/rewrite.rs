@@ -536,4 +536,3 @@ fn rewrite_inner(
   }
   Some((stage, map_li))
 }
-

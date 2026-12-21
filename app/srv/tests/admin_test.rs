@@ -5,12 +5,7 @@ mod support;
 use std::error;
 
 use anydb::AnyDbConfig;
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, UsageSlice};
-use anydb_srv::admin::{
-  CoreStatReport, MetricsSnapshot, route, route_with_health, route_with_usage,
-  route_with_usage_view,
-};
-use anydb_usage::{UsageRollup, UsageView};
+use anydb_srv::admin::{CoreStatReport, MetricsSnapshot, route, route_with_health};
 use hio::MockRuntime;
 
 fn snapshot() -> MetricsSnapshot {
@@ -94,7 +89,6 @@ fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Err
     let mut snap = MetricsSnapshot::default();
     snap.apply_runtime(&metrics);
     assert!(snap.billing_request_cnt >= 2);
-    assert!(snap.usage_flush_cnt >= 2);
     assert_eq!(snap.active_conn, 0);
     assert!(snap.idle_conn >= 1);
     let text = route("/metrics", &snap).body;
@@ -105,82 +99,8 @@ fn live_query_increments_the_exported_counter() -> Result<(), Box<dyn error::Err
 }
 
 #[test]
-fn usage_endpoint_renders_filtered_json_and_metrics() {
-  let mut rollup = UsageRollup::new();
-  let mut slice = UsageSlice::new(
-    EngineKind::Pg,
-    7,
-    OrgId::new(1),
-    DatabaseId::new(2),
-    RoleId::new(3),
-  );
-  slice.sql_cpu_us = 42;
-  slice.tikv_cpu_us = 7;
-  slice.read_op_cnt = 5;
-  slice.window_start_ms = 1_000;
-  rollup.ingest(slice);
-  let mut internal = UsageSlice::new(
-    EngineKind::Pg,
-    7,
-    OrgId::new(0),
-    DatabaseId::new(2),
-    RoleId::new(3),
-  )
-  .with_internal(true);
-  internal.sql_cpu_us = 9;
-  internal.window_start_ms = 1_000;
-  rollup.ingest(internal);
-
-  let response = route_with_usage(
-    "/v1/usage?org_id=1&engine=pg&db_id=2",
-    &snapshot(),
-    true,
-    Some(&rollup),
-  );
-  assert_eq!(response.status, 200);
-  assert_eq!(response.content_type, "application/json; charset=utf-8");
-  assert!(response.body.contains("\"engine\":\"pg\""));
-  assert!(response.body.contains("\"org_id\":1"));
-  assert!(response.body.contains("\"sql_cpu_us\":42"));
-  assert!(response.body.contains("\"tikv_cpu_us\":7"));
-
-  let filtered = route_with_usage("/v1/usage?org_id=9", &snapshot(), true, Some(&rollup));
-  assert_eq!(filtered.body, "{\"hourly\":[],\"daily\":[]}");
-
-  let metrics = route_with_usage("/metrics", &snapshot(), true, Some(&rollup));
-  assert!(metrics.body.contains("anydb_usage_sql_cpu_us_total"));
-  assert!(metrics.body.contains("anydb_usage_read_op_total"));
-  // Non-billable internal work is exported as its own family and never leaks
-  // into the billable org report.
-  assert!(
-    metrics
-      .body
-      .contains("anydb_usage_internal_sql_cpu_us_total{engine=\"pg\",node_id=\"7\"} 9")
-  );
-  assert!(metrics.body.contains("anydb_usage_internal_read_op_total"));
-  assert!(!response.body.contains("\"sql_cpu_us\":9"));
-
-  let empty = route("/v1/usage", &snapshot());
-  assert_eq!(empty.status, 200);
-  assert_eq!(empty.body, "{\"hourly\":[],\"daily\":[]}");
-
-  let invalid = route_with_usage(
-    "/v1/usage?org_id=not-a-number",
-    &snapshot(),
-    true,
-    Some(&rollup),
-  );
-  assert_eq!(invalid.status, 400);
-  assert_eq!(
-    invalid.body,
-    "{\"error\":\"usage query parameter `org_id` is not a valid integer\"}"
-  );
-  assert!(!invalid.body.contains("not-a-number"));
-}
-
-#[test]
 fn query_colons_and_absolute_targets_do_not_reroute() {
-  let usage = route_with_usage("/v1/usage?cb=http://x/metrics", &snapshot(), true, None);
+  let usage = route("/v1/usage?cb=http://x/metrics", &snapshot());
   assert_eq!(usage.status, 200);
   assert_eq!(usage.body, "{\"hourly\":[],\"daily\":[]}");
   let metrics = route("/metrics?host=127.0.0.1:9187", &snapshot());
@@ -260,31 +180,4 @@ fn core_report_aggregates_counter_li_and_draining_healthz() {
   let draining = route_with_health("/healthz", &snap, false);
   assert_eq!(draining.status, 503);
   assert_eq!(draining.body, "draining\n");
-}
-
-#[test]
-fn usage_view_route_serves_bounded_snapshot() {
-  let view = UsageView::new();
-  let mut slice = UsageSlice::new(
-    EngineKind::Pg,
-    3,
-    OrgId::new(11),
-    DatabaseId::new(4),
-    RoleId::new(2),
-  );
-  slice.sql_cpu_us = 88;
-  slice.window_start_ms = 2_000;
-  assert!(view.observe(slice));
-
-  let resp = route_with_usage_view("/v1/usage?org_id=11", &snapshot(), true, Some(&view));
-  assert_eq!(resp.status, 200);
-  assert!(resp.body.contains("\"org_id\":11"));
-  assert!(resp.body.contains("\"sql_cpu_us\":88"));
-
-  let metrics = route_with_usage_view("/metrics", &snapshot(), true, Some(&view));
-  assert!(
-    metrics
-      .body
-      .contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",node_id=\"3\"} 88")
-  );
 }

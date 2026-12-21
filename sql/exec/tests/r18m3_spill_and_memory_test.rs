@@ -8,9 +8,9 @@ use std::{
 use anydb_base::{OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, ChunkRowsExec, DataChunk, DataRow, DistinctExec, Error, ExecContext,
-  HashJoinExec, HioSpillDevice, JoinKind, MAX_MERGE_FANIN, PhysExec, RowChunkSource,
-  RunFilterKind, ScalarExpr, ScanExec, SetOpExec, SortKeySpec, SortedExec, SpillBackend,
-  SpillManager, SpillRunReader, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
+  HashJoinExec, HioSpillDevice, JoinKind, MAX_MERGE_FANIN, PhysExec, RowChunkSource, RunFilterKind,
+  ScalarExpr, ScanExec, SetOpExec, SortKeySpec, SortedExec, SpillBackend, SpillManager,
+  SpillRunReader, ValuesExec, WindowExec, WindowFuncSpec, WindowSpec,
 };
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
@@ -96,10 +96,17 @@ fn spill_run_reader_decodes_columnar_chunks_across_blocks() -> TestResult {
     let schema = vec![SqlType::Int8, SqlType::Text];
     let row_cnt = 2_300usize;
     let row_li: Vec<DataRow> = (0..row_cnt)
-      .map(|i| vec![OwnedDatum::Int8(i as i64), OwnedDatum::Text(format!("row-{i}").into())])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int8(i as i64),
+          OwnedDatum::Text(format!("row-{i}").into()),
+        ]
+      })
       .collect();
     let chunk = DataChunk::from_row_iter(schema.clone(), row_li)?;
-    let id = manager.write_run(0, &chunk, RunFilterKind::None, &mut ctx).await?;
+    let id = manager
+      .write_run(0, &chunk, RunFilterKind::None, &mut ctx)
+      .await?;
     let mut reader = SpillRunReader::open(&manager, id, &schema, None, &mut ctx)
       .await?
       .ok_or("missing reader")?;
@@ -128,11 +135,14 @@ fn hash_join_high_compression_partition_falls_back_cleanly() -> TestResult {
     let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(4 * 1024);
     let payload = "A".repeat(256);
     let build_row_li: Vec<DataRow> = (0..120)
-      .map(|i| vec![OwnedDatum::Int8(i % 4), OwnedDatum::Text(payload.clone().into())])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int8(i % 4),
+          OwnedDatum::Text(payload.clone().into()),
+        ]
+      })
       .collect();
-    let probe_row_li: Vec<DataRow> = (0..4)
-      .map(|i| vec![OwnedDatum::Int8(i)])
-      .collect();
+    let probe_row_li: Vec<DataRow> = (0..4).map(|i| vec![OwnedDatum::Int8(i)]).collect();
     let mut exec = PhysExec::HashJoin(Box::new(
       HashJoinExec::new(
         value_exec(vec![SqlType::Int8, SqlType::Text], build_row_li),
@@ -231,7 +241,12 @@ fn window_and_setop_reject_with_53200_and_release_query_tracker() -> TestResult 
       .with_work_mem(1_024)
       .with_query_tracker(tracker.clone());
     let rows: Vec<DataRow> = (0..100)
-      .map(|i| vec![OwnedDatum::Int8(i), OwnedDatum::Text("payload".repeat(4).into())])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int8(i),
+          OwnedDatum::Text("payload".repeat(4).into()),
+        ]
+      })
       .collect();
     let spec = WindowSpec {
       partition_col_li: Vec::new(),
@@ -276,7 +291,12 @@ fn aggregate_rejects_oversized_single_group_at_max_depth() -> TestResult {
   rt.block_on(async {
     let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(512);
     let rows: Vec<DataRow> = (0..100)
-      .map(|i| vec![OwnedDatum::Int8(1), OwnedDatum::Text(format!("val-{i}-{}", "x".repeat(32)).into())])
+      .map(|i| {
+        vec![
+          OwnedDatum::Int8(1),
+          OwnedDatum::Text(format!("val-{i}-{}", "x".repeat(32)).into()),
+        ]
+      })
       .collect();
     let mut agg_spec = AggSpec::new(AggFunc::StringAgg, Some(ScalarExpr::Col(1)));
     agg_spec.delim = Some(ScalarExpr::Const(OwnedDatum::Text(",".into())));
@@ -293,6 +313,59 @@ fn aggregate_rejects_oversized_single_group_at_max_depth() -> TestResult {
     ));
     let err = collect(&mut exec, &mut ctx).await.unwrap_err();
     assert_eq!(err.sqlstate(), SQLSTATE_OUT_OF_MEMORY);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn aggregate_spill_repartitions_oversized_multigroup_seed() -> TestResult {
+  let dir = TempDir::new("agg-seed")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let row_li: Vec<DataRow> = (0..64_i64)
+      .flat_map(|group| {
+        (0..12_i64).map(move |row| {
+          vec![
+            OwnedDatum::Int8(group),
+            OwnedDatum::Text(format!("g{group}-r{row}-{}", "x".repeat(30)).into()),
+          ]
+        })
+      })
+      .collect();
+    let mut agg_spec = AggSpec::new(AggFunc::StringAgg, Some(ScalarExpr::Col(1)));
+    agg_spec.delim = Some(ScalarExpr::Const(OwnedDatum::Text(",".into())));
+    let schema = vec![SqlType::Int8, SqlType::Text];
+    let out_ty = vec![SqlType::Int8, SqlType::Text];
+
+    let mut mem_ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(16 * 1024 * 1024);
+    let mut mem_exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      value_exec(schema.clone(), row_li.clone()),
+      vec![0],
+      Vec::new(),
+      vec![agg_spec.clone()],
+      out_ty.clone(),
+    )));
+    let mut expected = collect(&mut mem_exec, &mut mem_ctx).await?;
+
+    let mut spill_ctx = ExecContext::new(TimeoutBudget::empty())
+      .with_work_mem(4_096)
+      .with_spill_dir(dir.0.clone());
+    let mut spill_exec = PhysExec::Aggregate(Box::new(
+      AggregateExec::new(
+        value_exec(schema, row_li),
+        vec![0],
+        Vec::new(),
+        vec![agg_spec],
+        out_ty,
+      )
+      .with_work_mem(4_096)
+      .with_spill(dir.spill(4_096)),
+    ));
+    let mut got = collect(&mut spill_exec, &mut spill_ctx).await?;
+    expected.sort_by_key(|row| format!("{:?}", row[0]));
+    got.sort_by_key(|row| format!("{:?}", row[0]));
+    assert_eq!(got, expected);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

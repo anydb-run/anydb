@@ -25,10 +25,13 @@ use anydb_kv::{
 use anydb_kv_proto::{
   coprocessor,
   errorpb::{self, EpochNotMatch, NotLeader},
-  kvrpcpb::{Context, GetResponse, PrewriteResponse, ScanLockResponse, ScanResponse},
+  kvrpcpb::{
+    Context, GetResponse, HealthFeedback, PrewriteResponse, ScanLockResponse, ScanResponse,
+  },
   metapb::{Peer, Region, RegionEpoch, Store, StoreState},
   pdpb::{GetStoreRequest, GetStoreResponse, ResponseHeader},
-  tikvpb::{BatchResp, batch_req, batch_resp},
+  tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req, batch_resp},
+  tipb,
 };
 use anydb_tuple::encode_i64;
 use batch_h2::{spawn_batch_pd, spawn_batch_store};
@@ -48,6 +51,47 @@ use mock::mock_pair;
 
 fn test_codec() -> KeyspaceCodec {
   KeyspaceCodec::new(KeyspaceId::new(11).expect("valid keyspace"), "ks_rg")
+}
+
+#[test]
+fn layered_resource_groups_map_workload_sources() -> TestResult {
+  KeyspaceCodec::register_layered_resource_groups([
+    "grp_high",
+    "grp_std",
+    "grp_olap",
+    "grp_throttled",
+    "grp_meta",
+    "grp_bg",
+  ]);
+  let codec = test_codec();
+  let group_of = |base: &str, source: &str| {
+    codec
+      .build_context(ContextCfg {
+        resource_group: base,
+        request_source: source,
+        ..ContextCfg::default()
+      })
+      .map(|ctx| {
+        ctx
+          .resource_control_context
+          .and_then(|control| Some(control.resource_group_name))
+          .unwrap_or_default()
+      })
+  };
+  assert_eq!(group_of("grp_std", "external_oltp_high")?, "grp_high");
+  assert_eq!(group_of("grp_std", "external_oltp_std")?, "grp_std");
+  assert_eq!(group_of("grp_std", "external_olap_batch")?, "grp_olap");
+  assert_eq!(group_of("grp_std", "external_throttled")?, "grp_throttled");
+  assert_eq!(group_of("grp_std", "internal_ddl")?, "grp_bg");
+  assert_eq!(group_of("grp_std", "internal_catalog")?, "grp_meta");
+  assert_eq!(group_of("grp_meta", "internal_usage")?, "grp_meta");
+  assert_eq!(group_of("grp_std", "custom_label")?, "grp_std");
+  assert_eq!(
+    group_of(DEFAULT_RESOURCE_GROUP, "external")?,
+    DEFAULT_RESOURCE_GROUP
+  );
+  KeyspaceCodec::clear_layered_resource_groups();
+  Ok(())
 }
 
 fn table_key(table_id: i64, suffix: &[u8]) -> Vec<u8> {
@@ -330,6 +374,7 @@ fn coprocessor_and_retry_carry_configured_resource_group() -> TestResult {
       send_unary(&mut srv, store_id_stream, &store_resp).await?;
 
       let mut attempt = 0_u32;
+      let mut head_sent = false;
       let mut stop_rx = stop_rx;
       loop {
         let next = match select(srv.next_grpc_msg(), &mut stop_rx).await {
@@ -337,35 +382,77 @@ fn coprocessor_and_retry_carry_configured_resource_group() -> TestResult {
           Either::Left(Err(_)) | Either::Right(_) => break,
         };
         let (stream_id, raw) = next;
-        let req = coprocessor::Request::decode(raw.as_slice())
+        let batch = BatchCommandsRequest::decode(raw.as_slice())
           .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
-        let group = req
-          .context
-          .as_ref()
-          .and_then(|c| c.resource_control_context.as_ref())
-          .map(|r| r.resource_group_name.clone())
-          .unwrap_or_default();
-        srv_group_li.borrow_mut().push(group);
-        let resp = if attempt == 0 {
-          attempt += 1;
-          coprocessor::Response {
-            region_error: Some(Box::new(errorpb::Error {
-              not_leader: Some(Box::new(NotLeader {
-                region_id: 1,
-                leader: Some(Peer {
-                  id: 1,
-                  store_id: 1,
-                  ..Default::default()
-                }),
+        if !head_sent {
+          srv.send_head(stream_id, false).await?;
+          head_sent = true;
+        }
+        let mut resp_li = Vec::with_capacity(batch.request_li.len());
+        for req in batch.request_li {
+          let Some(batch_req::Cmd::Coprocessor(copr_req)) = req.cmd else {
+            return Err(IoError::new(ErrorKind::InvalidData));
+          };
+          let group = copr_req
+            .context
+            .as_ref()
+            .and_then(|c| c.resource_control_context.as_ref())
+            .map(|r| r.resource_group_name.clone())
+            .unwrap_or_default();
+          srv_group_li.borrow_mut().push(group);
+          let resp = if !copr_req.task_li.is_empty() {
+            let data = tipb::SelectResponse::default().encode_to_vec();
+            coprocessor::Response {
+              data: data.clone(),
+              batch_response_li: copr_req
+                .task_li
+                .iter()
+                .map(|task| coprocessor::StoreBatchTaskResponse {
+                  task_id: task.task_id,
+                  data: data.clone(),
+                  ..coprocessor::StoreBatchTaskResponse::default()
+                })
+                .collect(),
+              ..coprocessor::Response::default()
+            }
+          } else if attempt == 0 {
+            attempt += 1;
+            coprocessor::Response {
+              region_error: Some(Box::new(errorpb::Error {
+                not_leader: Some(Box::new(NotLeader {
+                  region_id: 1,
+                  leader: Some(Peer {
+                    id: 1,
+                    store_id: 1,
+                    ..Default::default()
+                  }),
+                })),
+                ..Default::default()
               })),
               ..Default::default()
-            })),
-            ..Default::default()
-          }
-        } else {
-          coprocessor::Response::default()
-        };
-        send_unary(&mut srv, stream_id, &resp).await?;
+            }
+          } else {
+            coprocessor::Response::default()
+          };
+          resp_li.push(BatchResp {
+            cmd: Some(batch_resp::Cmd::Coprocessor(resp)),
+          });
+        }
+        srv
+          .send_msg(
+            stream_id,
+            &BatchCommandsResponse {
+              response_li: resp_li,
+              request_id_li: batch.request_id_li,
+              transport_layer_load: 7,
+              health_feedback: Some(HealthFeedback {
+                store_id: 1,
+                feedback_seq_no: u64::from(attempt),
+                slow_score: 100,
+              }),
+            },
+          )
+          .await?;
       }
       Ok::<(), IoError>(())
     })?;
@@ -380,6 +467,7 @@ fn coprocessor_and_retry_carry_configured_resource_group() -> TestResult {
     let client = transport
       .client_for(codec.clone())
       .with_resource_group("anydb_internal");
+    let window_before = client.window(1).limit();
     let plan = DagPlan::table_scan(1024, Vec::new());
     let req = CoprReq {
       dag_data: Rc::from(plan.to_dag_request().encode_to_vec()),
@@ -408,11 +496,48 @@ fn coprocessor_and_retry_carry_configured_resource_group() -> TestResult {
       now: Instant::now(),
     };
     client.coprocessor(req).await?;
+    let range = coprocessor::KeyRange {
+      start: codec.pack_key(b"a"),
+      end: codec.pack_key(b"z"),
+    };
+    let store_req = CoprReq {
+      dag_data: Rc::from(plan.to_dag_request().encode_to_vec()),
+      out_field_li: Vec::new(),
+      task_li: vec![
+        CoprTask {
+          region_id: 1,
+          store_id: 1,
+          range: range.clone(),
+        },
+        CoprTask {
+          region_id: 2,
+          store_id: 1,
+          range,
+        },
+      ],
+      desc: false,
+      start_ts: 10,
+      paging_size: 0,
+      is_cache_enabled: false,
+      cache_if_match_version: 0,
+      req_type: REQ_TYPE_DAG,
+      single_region: false,
+      single_page: false,
+      read_mode: ReadMode::Leader,
+      busy_threshold_ms: 0,
+      not_fill_cache: false,
+      request_source: LocalHipStr::from("internal_usage"),
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+    };
+    client.coprocessor(store_req).await?;
+    assert!(client.window(1).limit() < window_before);
     let _ = stop_tx.send(());
     let _ = srv.await;
     assert_eq!(
       seen_group_li.borrow().as_slice(),
       &[
+        String::from("anydb_internal"),
         String::from("anydb_internal"),
         String::from("anydb_internal")
       ]
