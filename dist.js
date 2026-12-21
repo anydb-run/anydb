@@ -211,7 +211,17 @@ const pushRepo = async (dir, name, remote, refSpecs, dryRun) => {
   console.log(
     `[${name}] SSH push to ${remote} failed (exit ${sshRes.exitCode}); retrying via HTTPS (${fallback})...`
   )
-  await $({ cwd: dir })`git push ${fallback} ${refSpecs}`
+  const token = (await $({ quiet: true })`gh auth token`).stdout.trim()
+  const basic = Buffer.from(`x-access-token:${token}`).toString('base64')
+  const prevVerbose = $.verbose
+  $.verbose = 0
+  try {
+    await $({
+      cwd: dir
+    })`git -c ${`http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`} push ${fallback} ${refSpecs}`
+  } finally {
+    $.verbose = prevVerbose
+  }
 }
 
 const main = async () => {
