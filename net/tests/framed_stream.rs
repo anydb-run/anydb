@@ -371,7 +371,7 @@ async fn paired_append_reuses_the_pool_block_and_only_grows_on_overflow() {
   assert_eq!(heap.as_slice().as_ptr(), heap_ptr);
   assert_eq!(heap.as_slice(), b"abcdef");
 
-  let big = [b'x'; 64];
+  let big = vec![b'x'; cap];
   buf.push_pair(b"12", &big);
   assert!(matches!(buf, RecvBuf::Heap(_)));
   assert_eq!(buf.as_slice().len(), 8 + big.len());
@@ -584,6 +584,133 @@ async fn managed_read_enforces_idle_timeout() -> io::Result<()> {
     out.extend_from_slice(b"after-multi");
     raw.write_all(out).await.0?;
     raw.flush().await?;
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn try_read_buffered_frame_handles_coalesced_partial_and_invalid() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 4096, 8192);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let mut stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, conn.pool);
+    assert!(stream.peek_buffered_tag().is_none());
+    assert!(!stream.has_complete_buffered_frame().map_err(io::Error::other)?);
+    assert!(stream.try_read_buffered_frame().map_err(io::Error::other)?.is_none());
+
+    // First call waits for the coalesced pair; second is borrowed synchronously.
+    assert!(stream.wait_buffered_frame().await.map_err(io::Error::other)?);
+    assert_eq!(stream.peek_buffered_tag(), Some(b'B'));
+    assert!(stream.has_complete_buffered_frame().map_err(io::Error::other)?);
+    let f1 = stream
+      .try_read_buffered_frame()
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing B"))?;
+    assert_eq!((f1.tag, f1.body), (b'B', b"bind".as_slice()));
+    assert_eq!(stream.peek_buffered_tag(), Some(b'E'));
+    assert!(stream.has_complete_buffered_frame().map_err(io::Error::other)?);
+    let f2 = stream
+      .try_read_buffered_frame()
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing E"))?;
+    assert_eq!((f2.tag, f2.body), (b'E', b"exec".as_slice()));
+
+    // Wait for the split frame (`S` + "sync").
+    assert!(stream.wait_buffered_frame().await.map_err(io::Error::other)?);
+    assert_eq!(stream.peek_buffered_tag(), Some(b'S'));
+    let f3 = stream
+      .try_read_buffered_frame()
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing S"))?;
+    assert_eq!((f3.tag, f3.body), (b'S', b"sync".as_slice()));
+
+    // Illegal frame header (length 2 < 4) reports an error.
+    assert!(stream.wait_buffered_frame().await.is_err());
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let mut raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut batch = Vec::new();
+    for (tag, body) in [(b'B', b"bind".as_slice()), (b'E', b"exec")] {
+      batch.push(tag);
+      batch.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+      batch.extend_from_slice(body);
+    }
+    raw.write_all(batch).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(20)).await;
+    // Split third frame across two writes.
+    let mut head = vec![b'S'];
+    head.extend_from_slice(&8_u32.to_be_bytes());
+    raw.write_all(head[..3].to_vec()).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(20)).await;
+    let mut tail = head[3..].to_vec();
+    tail.extend_from_slice(b"sync");
+    raw.write_all(tail).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(20)).await;
+    // Send invalid frame header (length = 2).
+    let mut bad = vec![b'Q'];
+    bad.extend_from_slice(&2_u32.to_be_bytes());
+    raw.write_all(bad).await.0?;
+    raw.flush().await?;
+    sleep(Duration::from_millis(20)).await;
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn cancelled_wait_buffered_frame_poisons_rx_only() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 4096, 8192);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let mut stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, conn.pool);
+    // Cancel an idle managed read before any bytes arrive.
+    let timed = timeout(Duration::from_millis(25), stream.wait_buffered_frame()).await;
+    assert!(timed.is_err());
+    assert!(stream.is_poisoned());
+    assert!(matches!(
+      stream.try_read_buffered_frame(),
+      Err(anydb_net::Error::Cancelled)
+    ));
+    assert!(matches!(
+      stream.wait_buffered_frame().await,
+      Err(anydb_net::Error::Cancelled)
+    ));
+    // Outbound writes remain live so final FATAL diagnostics still flush.
+    stream
+      .write_frame(b'E', b"57P01")
+      .await
+      .map_err(io::Error::other)?;
+    stream.flush().await.map_err(io::Error::other)?;
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let mut raw = FramedStream::<_, TagLen>::new(
+      TcpStream::connect(current_net_core(), addr).await?,
+      stream_cfg,
+    );
+    let fatal = raw
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing final frame"))?;
+    assert_eq!((fatal.tag, fatal.body), (b'E', b"57P01".as_slice()));
     Ok::<(), io::Error>(())
   };
   timeout(Duration::from_secs(10), async {

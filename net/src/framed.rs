@@ -97,8 +97,10 @@ pub struct FramedStream<S, C: FrameCodec> {
   wbuf_b: Option<RecvBuf>,
   /// Channel tuning.
   cfg: FrameCfg,
-  /// Set when a cancelled transfer lost buffered bytes.
-  poisoned: Cell<bool>,
+  /// Set when a cancelled inbound transfer lost buffered bytes.
+  rx_poisoned: Cell<bool>,
+  /// Set when a cancelled or failed outbound transfer left the write side inconsistent.
+  tx_poisoned: Cell<bool>,
   /// Wire layout supplied by the protocol.
   codec: PhantomData<C>,
 }
@@ -140,7 +142,8 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
       wbuf: None,
       wbuf_b: None,
       cfg,
-      poisoned: Cell::new(false),
+      rx_poisoned: Cell::new(false),
+      tx_poisoned: Cell::new(false),
       codec: PhantomData,
     }
   }
@@ -220,10 +223,10 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
     self.rbuf.as_ref().map_or(0, |rbuf| rbuf.len() - self.rpos)
   }
 
-  /// Whether a cancelled transfer left this channel desynchronized.
+  /// Whether a cancelled or failed transfer left either direction desynchronized.
   #[inline]
   pub fn is_poisoned(&self) -> bool {
-    self.poisoned.get()
+    self.rx_poisoned.get() || self.tx_poisoned.get()
   }
 
   /// Replaces the per-frame read deadline.
@@ -247,7 +250,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   where
     S: AsyncReadable,
   {
-    self.ensure_live()?;
+    self.ensure_rx_live()?;
     if self.buffered_in() > 0 {
       return self.read_frame_body().await;
     }
@@ -266,7 +269,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   ///
   /// Same failures as [`Self::read_frame`].
   pub async fn read_frame_ready(&mut self) -> Result<Option<Frame<'_>>> {
-    self.ensure_live()?;
+    self.ensure_rx_live()?;
     self.read_frame_body().await
   }
 
@@ -281,7 +284,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
     min_total: usize,
     max_total: usize,
   ) -> Result<LenPacket<'_>> {
-    self.ensure_live()?;
+    self.ensure_rx_live()?;
     self.spill_managed();
     // A packet must hold its own length field and the protocol code.
     let min_total = min_total.max(LEN_FIELD_LEN * 2);
@@ -313,7 +316,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
 
   /// Reads exactly `cnt` bytes and borrows them until the next read.
   pub async fn read_slice(&mut self, cnt: usize) -> Result<&[u8]> {
-    self.ensure_live()?;
+    self.ensure_rx_live()?;
     self.spill_managed();
     self.need(cnt).await?;
     let start = self.rpos;
@@ -333,7 +336,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   where
     S: AsyncReadable,
   {
-    self.ensure_live()?;
+    self.ensure_rx_live()?;
     if self.buffered_in() > 0 {
       return Ok(());
     }
@@ -363,7 +366,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
   #[inline]
   pub fn push_frame(&mut self, tag: u8, body: &[u8]) -> Result<()> {
-    self.ensure_live()?;
+    self.ensure_tx_live()?;
     let total = body
       .len()
       .checked_add(C::HEAD_LEN)
@@ -412,7 +415,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
     if raw.is_empty() {
       return self.flush().await;
     }
-    self.ensure_live()?;
+    self.ensure_tx_live()?;
     self.reserve_out(raw.len());
     let wbuf = match self.wbuf_b.as_mut() {
       Some(second) => second,
@@ -434,7 +437,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   /// flush leaves the connection unusable. Cancelling this future also poisons
   /// the channel, because a partial write may have reached the peer.
   pub async fn flush(&mut self) -> Result<()> {
-    self.ensure_live()?;
+    self.ensure_tx_live()?;
     let Some(first) = self.wbuf.take() else {
       return Ok(());
     };
@@ -442,7 +445,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
     if first.is_empty() && second.as_ref().is_none_or(RecvBuf::is_empty) {
       return Ok(());
     }
-    let poisoned = &self.poisoned;
+    let poisoned = &self.tx_poisoned;
     let res = {
       let mut guard = TransferGuard {
         poisoned,
@@ -456,7 +459,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
       out
     };
     if res.is_err() {
-      self.poisoned.set(true);
+      self.tx_poisoned.set(true);
     }
     res?;
     Ok(())
@@ -466,7 +469,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
   /// encoder, which avoids a scratch vector.
   #[inline]
   pub fn with_tail<R>(&mut self, need: usize, encode: impl FnOnce(&mut RecvBuf) -> R) -> Result<R> {
-    self.ensure_live()?;
+    self.ensure_tx_live()?;
     self.reserve_out(need);
     let buf = match self.wbuf_b.as_mut() {
       Some(second) => second,
@@ -486,21 +489,39 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
     Ok(())
   }
 
-  /// Rejects use after a cancelled transfer.
+  /// Rejects reads after a cancelled inbound transfer.
   #[inline]
-  fn ensure_live(&self) -> Result<()> {
-    if self.poisoned.get() {
+  fn ensure_rx_live(&self) -> Result<()> {
+    if self.rx_poisoned.get() {
       Err(Error::Cancelled)
     } else {
       Ok(())
     }
   }
 
-  /// Reads until a complete frame is buffered.
-  async fn read_frame_body(&mut self) -> Result<Option<Frame<'_>>> {
+  /// Rejects writes after a cancelled or failed outbound transfer.
+  #[inline]
+  fn ensure_tx_live(&self) -> Result<()> {
+    if self.tx_poisoned.get() {
+      Err(Error::Cancelled)
+    } else {
+      Ok(())
+    }
+  }
+
+  /// Whether the underlying transport exposes a managed zero-copy receive window.
+  #[inline]
+  pub fn supports_managed_read(&self) -> bool {
+    self.io.supports_managed_read()
+  }
+
+  /// Advances reads until a complete frame is buffered without consuming it.
+  ///
+  /// Returns `Ok(true)` once [`Self::try_read_buffered_frame`] can borrow the
+  /// frame synchronously, or `Ok(false)` on a clean end of stream.
+  pub async fn wait_buffered_frame(&mut self) -> Result<bool> {
+    self.ensure_rx_live()?;
     loop {
-      // Drop a fully consumed staging buffer so subsequent reads return to the
-      // zero-copy managed path and an idle channel holds no pooled block.
       if self
         .rbuf
         .as_ref()
@@ -511,16 +532,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
       }
       if self.rbuf.is_none() && self.io.supports_managed_read() {
         match self.next_managed_step()? {
-          ManagedStep::Ready(head) => {
-            let start = self.managed_consumed + head.body_at;
-            let end = self.managed_consumed + head.total;
-            self.managed_consumed = end;
-            let raw = self.io.managed_buffered_slice();
-            return Ok(Some(Frame {
-              tag: head.tag,
-              body: &raw[start..end],
-            }));
-          }
+          ManagedStep::Ready(_) => return Ok(true),
           ManagedStep::Spill => {
             self.spill_managed();
             continue;
@@ -528,14 +540,14 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
           ManagedStep::Empty => {
             self.flush_managed();
             if self.fill_managed().await? == 0 {
-              return Ok(None);
+              return Ok(false);
             }
             continue;
           }
         }
       }
       if self.buffered_rbuf() == 0 && self.fill_chunk(self.cfg.read_chunk).await? == 0 {
-        return Ok(None);
+        return Ok(false);
       }
       let avail = self.buffered_rbuf();
       if avail < C::HEAD_LEN {
@@ -555,15 +567,16 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
         self.need(head.total).await?;
         continue;
       }
-      let start = self.rpos + head.body_at;
-      let end = self.rpos + head.total;
-      self.rpos = end;
-      let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
-      return Ok(Some(Frame {
-        tag: head.tag,
-        body: &rbuf.as_slice()[start..end],
-      }));
+      return Ok(true);
     }
+  }
+
+  /// Reads until a complete frame is buffered and returns it borrowed.
+  async fn read_frame_body(&mut self) -> Result<Option<Frame<'_>>> {
+    if !self.wait_buffered_frame().await? {
+      return Ok(None);
+    }
+    self.try_read_buffered_frame()
   }
 
   /// Reads until at least `total` bytes are buffered in `rbuf`.
@@ -618,7 +631,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
       self.rbuf = Some(rbuf);
       return Ok(0);
     }
-    let poisoned = &self.poisoned;
+    let poisoned = &self.rx_poisoned;
     let (res, buf) = {
       let mut guard = TransferGuard {
         poisoned,
@@ -630,7 +643,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
     };
     self.rbuf = Some(buf);
     if res.is_err() {
-      self.poisoned.set(true);
+      self.rx_poisoned.set(true);
     }
     Ok(res?)
   }

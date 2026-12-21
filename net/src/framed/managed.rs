@@ -3,10 +3,12 @@
 use hio::buf::{AsyncReadRent, AsyncWriteRentVec};
 
 use super::{
-  FrameCodec, FrameHead, FramedStream, TransferGuard,
-  codec::validate_head,
+  Frame, FrameCodec, FrameHead, FramedStream, TransferGuard, codec::validate_head,
 };
-use crate::{error::Result, stream::ManagedFrameRead};
+use crate::{
+  error::{Error, Result},
+  stream::ManagedFrameRead,
+};
 
 /// Next step decided after inspecting the pending managed receive slice.
 pub(super) enum ManagedStep {
@@ -19,6 +21,96 @@ pub(super) enum ManagedStep {
 }
 
 impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> FramedStream<S, C> {
+  /// First unread byte in either the staging block or the managed window.
+  #[inline]
+  pub fn peek_buffered_tag(&self) -> Option<u8> {
+    if self.buffered_rbuf() > 0 {
+      return self
+        .rbuf
+        .as_ref()
+        .and_then(|rbuf| rbuf.as_slice().get(self.rpos).copied());
+    }
+    if self.io.supports_managed_read() {
+      return self.managed_slice().first().copied();
+    }
+    None
+  }
+
+  /// Whether at least one complete frame sits in the staging block or managed window.
+  #[inline]
+  pub fn has_complete_buffered_frame(&self) -> Result<bool> {
+    if self.buffered_rbuf() > 0 {
+      let avail = self.buffered_rbuf();
+      if avail < C::HEAD_LEN {
+        return Ok(false);
+      }
+      let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
+      let head = &rbuf.as_slice()[self.rpos..self.rpos + C::HEAD_LEN];
+      let head = validate_head(
+        C::parse(head, self.cfg.max_frame)?,
+        C::HEAD_LEN,
+        self.cfg.max_frame,
+      )?;
+      return Ok(avail >= head.total);
+    }
+    if self.io.supports_managed_read() {
+      return Ok(matches!(self.next_managed_step()?, ManagedStep::Ready(_)));
+    }
+    Ok(false)
+  }
+
+  /// Synchronously borrows one complete buffered frame without I/O or copying.
+  pub fn try_read_buffered_frame(&mut self) -> Result<Option<Frame<'_>>> {
+    self.ensure_rx_live()?;
+    if self
+      .rbuf
+      .as_ref()
+      .is_some_and(|rbuf| rbuf.len() == self.rpos)
+    {
+      self.rbuf = None;
+      self.rpos = 0;
+    }
+    if self.rbuf.is_none() && self.io.supports_managed_read() {
+      return match self.next_managed_step()? {
+        ManagedStep::Ready(head) => {
+          let start = self.managed_consumed + head.body_at;
+          let end = self.managed_consumed + head.total;
+          self.managed_consumed = end;
+          let raw = self.io.managed_buffered_slice();
+          Ok(Some(Frame {
+            tag: head.tag,
+            body: &raw[start..end],
+          }))
+        }
+        ManagedStep::Spill | ManagedStep::Empty => Ok(None),
+      };
+    }
+    let avail = self.buffered_rbuf();
+    if avail < C::HEAD_LEN {
+      return Ok(None);
+    }
+    let head = {
+      let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
+      let head = &rbuf.as_slice()[self.rpos..self.rpos + C::HEAD_LEN];
+      validate_head(
+        C::parse(head, self.cfg.max_frame)?,
+        C::HEAD_LEN,
+        self.cfg.max_frame,
+      )?
+    };
+    if avail < head.total {
+      return Ok(None);
+    }
+    let start = self.rpos + head.body_at;
+    let end = self.rpos + head.total;
+    self.rpos = end;
+    let rbuf = self.rbuf.as_ref().ok_or(Error::UnexpectedEof)?;
+    Ok(Some(Frame {
+      tag: head.tag,
+      body: &rbuf.as_slice()[start..end],
+    }))
+  }
+
   /// Unconsumed bytes currently parked in the transport's managed window.
   #[inline]
   pub(super) fn managed_slice(&self) -> &[u8] {
@@ -78,7 +170,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
 
   /// Fills the transport's managed receive window and returns its unread bytes.
   pub(super) async fn fill_managed(&mut self) -> Result<usize> {
-    let poisoned = &self.poisoned;
+    let poisoned = &self.rx_poisoned;
     let res = {
       let mut guard = TransferGuard {
         poisoned,
@@ -92,7 +184,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead, C: FrameCodec> Fra
       Ok(Some(slice)) => Ok(slice.len()),
       Ok(None) => Ok(0),
       Err(err) => {
-        self.poisoned.set(true);
+        self.rx_poisoned.set(true);
         Err(err.into())
       }
     }
