@@ -222,6 +222,8 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   pub spill_work_mem: usize,
   /// Statement-level hierarchical memory quota tracker (`Core` -> `Query` -> `Operator`).
   pub query_tracker: MemTracker,
+  /// Optional cross-core scheduler client shared by analytic operators.
+  pub parallel: Option<Rc<crate::parallel::ParallelClient>>,
   /// Shared sink for the TiKV DAG runtime counters of the last execution.
   pub dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
   /// Dialect expression policy resolved from the compile-time constants.
@@ -271,6 +273,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       spill_dir: None,
       spill_work_mem: 0,
       query_tracker: MemTracker::new(MemLevel::Query, usize::MAX),
+      parallel: None,
       dag_stat: None,
       policy: dialect_policy::<D>(),
       sys_host: None,
@@ -345,6 +348,19 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
     self.abort = Some(abort);
     self.sync_ambient();
     self
+  }
+
+  /// Attaches the cross-core scheduler client of the owning SQL worker.
+  #[must_use]
+  pub fn with_parallel(mut self, client: Rc<crate::parallel::ParallelClient>) -> Self {
+    self.parallel = Some(client);
+    self
+  }
+
+  /// Borrows the attached cross-core scheduler client, when available.
+  #[inline]
+  pub fn parallel_client(&self) -> Option<&Rc<crate::parallel::ParallelClient>> {
+    self.parallel.as_ref()
   }
 
   /// Selects the scheduling weight class.

@@ -59,17 +59,17 @@ fn finalize_group_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Constant inputs shared by every fold of one grouping set.
-struct GroupFoldCfg<'a> {
-  agg_li: &'a [AggSpec],
-  set: &'a [usize],
-  key_buf: SmallVec<[u8; 32]>,
-  distinct_buf: SmallVec<[u8; 32]>,
+pub(crate) struct GroupFoldCfg<'a> {
+  pub(crate) agg_li: &'a [AggSpec],
+  pub(crate) set: &'a [usize],
+  pub(crate) key_buf: SmallVec<[u8; 32]>,
+  pub(crate) distinct_buf: SmallVec<[u8; 32]>,
   /// Scratch for one multi-column key payload, reused across every row.
-  raw_buf: SmallVec<[u8; 64]>,
+  pub(crate) raw_buf: SmallVec<[u8; 64]>,
 }
 
 /// One selected row of a column batch.
-struct ChunkRow<'a> {
+pub(crate) struct ChunkRow<'a> {
   chunk: &'a DataChunk,
   row: usize,
 }
@@ -78,7 +78,7 @@ struct ChunkRow<'a> {
 ///
 /// `col_buf` is owned by the caller and reused across every row of a batch, so
 /// folding a chunk allocates no per-row column buffer.
-fn fold_group_state<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn fold_group_state<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   cfg: &mut GroupFoldCfg<'_>,
   table: &mut GroupTable,
   chunk_row: ChunkRow<'a>,
@@ -101,7 +101,7 @@ fn fold_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Folds one row read as borrowed column lanes.
-fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   cfg: &mut GroupFoldCfg<'_>,
   table: &mut GroupTable,
   col_li: &[Datum<'_>],
@@ -473,11 +473,54 @@ impl<B: KvClient> AggregateExec<B> {
       distinct_buf: SmallVec::new(),
       raw_buf: SmallVec::new(),
     };
+    let mut parallel_run: Option<ParallelAggRun> = None;
+    let mut parallel_tried = false;
     while let Some(mut chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
       if let (Some(manager), Some(spiller)) = (manager.as_mut(), spiller.as_mut()) {
         spiller.push_chunk(manager, set, &chunk, ctx).await?;
         continue;
+      }
+      if parallel_run.is_none()
+        && !parallel_tried
+        && !set.is_empty()
+        && chunk.row_len() >= PARALLEL_MIN_ROWS
+        && let Some(client) = ctx.parallel.clone()
+      {
+        parallel_tried = true;
+        let core_cnt = client.worker_cnt().max(1);
+        let budget = work_mem / core_cnt;
+        let time_zone = ctx
+          .effect()
+          .or_else(|| ctx.sys_host.as_ref().and_then(|host| host.effect()))
+          .and_then(|effect| effect.borrow().time_zone_name().map(str::to_owned));
+        if let Some(mut run) =
+          ParallelAggRun::start(client, &agg_li, set, budget.max(1), ctx.now_micro, time_zone)
+            .await
+        {
+          match run.send_chunk(ctx, &chunk).await? {
+            ChunkStatus::Sent => {
+              parallel_run = Some(run);
+              continue;
+            }
+            ChunkStatus::Overflow => {
+              run.finish(ctx, &mut table).await?;
+              parallel_tried = true;
+              continue;
+            }
+          }
+        }
+      }
+      if let Some(run) = parallel_run.as_mut() {
+        match run.send_chunk(ctx, &chunk).await? {
+          ChunkStatus::Sent => continue,
+          ChunkStatus::Overflow => {
+            if let Some(mut finished) = parallel_run.take() {
+              finished.finish(ctx, &mut table).await?;
+            }
+            continue;
+          }
+        }
       }
       let row_cnt = chunk.row_len();
       let mut spill_from = None;
@@ -511,6 +554,9 @@ impl<B: KvClient> AggregateExec<B> {
         spiller = Some(next_spiller);
         manager = Some(next);
       }
+    }
+    if let Some(mut run) = parallel_run.take() {
+      run.finish(ctx, &mut table).await?;
     }
     if let (Some(manager), Some(spiller)) = (manager.as_mut(), spiller.take()) {
       spiller.finish(manager, ctx).await?;

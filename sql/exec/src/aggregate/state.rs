@@ -67,6 +67,110 @@ pub(crate) enum AggState {
   },
 }
 impl AggState {
+  /// Merges a commutative partial state produced by another core.
+  pub(crate) fn merge_from(&mut self, other: Self) -> Result<()> {
+    match (self, other) {
+      (Self::Count(total), Self::Count(other)) => {
+        *total = total.saturating_add(other);
+        Ok(())
+      }
+      (
+        Self::Sum {
+          int,
+          dec,
+          float,
+          mode,
+          cnt,
+        },
+        other,
+      )
+      | (
+        Self::Avg {
+          int,
+          dec,
+          float,
+          mode,
+          cnt,
+        },
+        other,
+      ) => merge_sum_parts(int, dec, float, mode, cnt, other),
+      (Self::Min(current), Self::Min(other)) => {
+        if let Some(other) = other
+          && current
+            .as_ref()
+            .is_none_or(|current| cmp_datum(&other, current) == Ordering::Less)
+        {
+          *current = Some(other);
+        }
+        Ok(())
+      }
+      (Self::Max(current), Self::Max(other)) => {
+        if let Some(other) = other
+          && current
+            .as_ref()
+            .is_none_or(|current| cmp_datum(&other, current) == Ordering::Greater)
+        {
+          *current = Some(other);
+        }
+        Ok(())
+      }
+      (
+        Self::BoolAnd {
+          true_cnt,
+          false_cnt,
+        },
+        Self::BoolAnd {
+          true_cnt: other_true,
+          false_cnt: other_false,
+        },
+      ) => {
+        *true_cnt = true_cnt.saturating_add(other_true);
+        *false_cnt = false_cnt.saturating_add(other_false);
+        Ok(())
+      }
+      (
+        Self::BoolOr {
+          true_cnt,
+          false_cnt,
+        },
+        Self::BoolOr {
+          true_cnt: other_true,
+          false_cnt: other_false,
+        },
+      ) => {
+        *true_cnt = true_cnt.saturating_add(other_true);
+        *false_cnt = false_cnt.saturating_add(other_false);
+        Ok(())
+      }
+      (Self::BitAnd(current), Self::BitAnd(other)) => {
+        *current = match (*current, other) {
+          (Some(left), Some(right)) => Some(left & right),
+          (left, right) => left.or(right),
+        };
+        Ok(())
+      }
+      (Self::BitOr(current), Self::BitOr(other)) => {
+        *current = match (*current, other) {
+          (Some(left), Some(right)) => Some(left | right),
+          (left, right) => left.or(right),
+        };
+        Ok(())
+      }
+      (Self::BitXor(current), Self::BitXor(other)) => {
+        *current = match (*current, other) {
+          (Some(left), Some(right)) => Some(left ^ right),
+          (left, right) => left.or(right),
+        };
+        Ok(())
+      }
+      (Self::Var(partial), Self::Var(other)) => {
+        partial.merge(other);
+        Ok(())
+      }
+      _ => Err(Error::Invalid("non-mergeable aggregate state")),
+    }
+  }
+
   pub(crate) fn new(func: AggFunc) -> Self {
     match func {
       AggFunc::Count => Self::Count(0),

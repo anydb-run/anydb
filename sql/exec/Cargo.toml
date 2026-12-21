@@ -21,7 +21,7 @@ mariadb = ["anydb_expr/mariadb"]
 oracle = ["anydb_expr/oracle"]
 
 [dependencies]
-hio = { workspace = true, features = ["fs", "sync"] }
+hio = { workspace = true, features = ["chan", "fs", "mesh", "sync"] }
 hio_buf.workspace = true
 bigdecimal.workspace = true
 enum_dispatch.workspace = true
@@ -54,7 +54,7 @@ zmij.workspace = true
 [dev-dependencies]
 anydb_kv_mock.workspace = true
 
-hio = { workspace = true, features = ["mock", "sync", "fs"] }
+hio = { workspace = true, features = ["chan", "mesh", "mock", "sync", "fs"] }
 
 # Oracle built-ins only evaluate when the shared expression kernel compiles its
 # Oracle module, so this consolidated suite opts into the forwarded feature.

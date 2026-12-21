@@ -28,6 +28,7 @@ pub(crate) mod eval;
 pub(crate) mod expr;
 pub(crate) mod hierarchy;
 pub(crate) mod operator;
+pub mod parallel;
 pub(crate) mod runtime_filter;
 pub(crate) mod scan;
 pub(crate) mod sequence;

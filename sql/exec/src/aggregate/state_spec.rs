@@ -98,7 +98,7 @@ impl SumDecimal {
 
   /// Collapses a finite `BigDecimal` back inline when its scale and
   /// coefficient fit.
-  fn from_big(value: BigDecimal) -> Self {
+  pub(crate) fn from_big(value: BigDecimal) -> Self {
     let (bigint, exp) = value.as_bigint_and_exponent();
     if let Ok(coef) = i128::try_from(&bigint)
       && (0..=i64::from(MAX_SMALL_SCALE)).contains(&exp)
@@ -113,7 +113,7 @@ impl SumDecimal {
   }
 
   /// Converts to a `BigDecimal` for finalization and rare spill paths.
-  fn to_big_decimal(&self) -> BigDecimal {
+  pub(crate) fn to_big_decimal(&self) -> BigDecimal {
     match self {
       Self::Inline { coef, scale } => BigDecimal::new(BigInt::from(*coef), i64::from(*scale)),
       Self::Big(value) => value.clone(),
@@ -244,4 +244,3 @@ fn scale_i128(value: i128, exp: i16) -> Option<i128> {
   }
   value.checked_mul(factor)
 }
-

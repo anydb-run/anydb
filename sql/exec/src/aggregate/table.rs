@@ -1,5 +1,5 @@
 /// One finalized group value together with its aggregate state.
-type GroupValueLi = Vec<(Vec<OwnedDatum>, GroupState)>;
+pub(crate) type GroupValueLi = Vec<(Vec<OwnedDatum>, GroupState)>;
 
 /// Heap bytes retained by one datum beyond its inline slot.
 fn datum_heap_byte(value: &OwnedDatum) -> usize {
@@ -15,8 +15,38 @@ fn datum_heap_byte(value: &OwnedDatum) -> usize {
 }
 
 impl GroupState {
+  /// Borrows the aggregate state slots of this group.
+  pub(crate) fn state_li(&self) -> &[AggState] {
+    &self.state_li
+  }
+
+  /// Rebuilds a group state from decoded aggregate slots.
+  pub(crate) fn from_state_li(state_li: Vec<AggState>) -> Self {
+    let distinct_li = vec![None; state_li.len()];
+    Self {
+      state_li,
+      distinct_li,
+    }
+  }
+
+  /// Merges another commutative group state into this one.
+  pub(crate) fn merge_from(&mut self, other: Self) -> Result<()> {
+    if self.state_li.len() != other.state_li.len() {
+      return Err(Error::Invalid("aggregate state width mismatch"));
+    }
+    if self.distinct_li.iter().flatten().next().is_some()
+      || other.distinct_li.iter().flatten().next().is_some()
+    {
+      return Err(Error::Invalid("non-mergeable distinct aggregate state"));
+    }
+    for (slot, other_slot) in self.state_li.iter_mut().zip(other.state_li) {
+      slot.merge_from(other_slot)?;
+    }
+    Ok(())
+  }
+
   /// Bytes retained by every aggregate state and distinct set.
-  fn byte(&self) -> usize {
+  pub(crate) fn byte(&self) -> usize {
     let state_byte: usize = self.state_li.iter().map(state_slot_byte).sum();
     let distinct_byte: usize = self
       .distinct_li
@@ -88,7 +118,7 @@ fn key_li_byte(keys: &[OwnedDatum]) -> usize {
 }
 
 /// Bytes retained by one group table entry, including its key, state and map bucket.
-fn group_byte(value: &[OwnedDatum], state: &GroupState) -> usize {
+pub(crate) fn group_byte(value: &[OwnedDatum], state: &GroupState) -> usize {
   let map_overhead = size_of::<SmallVec<[u8; 32]>>()
     .saturating_add(size_of::<usize>())
     .saturating_add(64);
@@ -111,15 +141,15 @@ fn group_byte(value: &[OwnedDatum], state: &GroupState) -> usize {
 /// `byte` is updated when a group is created and by the state delta when an
 /// existing group folds another row, so the work-memory check stays O(1) per
 /// input row instead of rescanning every group.
-struct GroupTable {
-  map: HashMap<SmallVec<[u8; 32]>, usize>,
-  group_li: GroupValueLi,
-  byte: usize,
+pub(crate) struct GroupTable {
+  pub(crate) map: HashMap<SmallVec<[u8; 32]>, usize>,
+  pub(crate) group_li: GroupValueLi,
+  pub(crate) byte: usize,
 }
 
 impl GroupTable {
   /// Creates an empty table.
-  fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self {
       map: HashMap::default(),
       group_li: Vec::new(),
@@ -128,7 +158,7 @@ impl GroupTable {
   }
 
   /// Creates an empty table sized for `capacity` groups.
-  fn with_capacity(capacity: usize) -> Self {
+  pub(crate) fn with_capacity(capacity: usize) -> Self {
     Self {
       map: HashMap::default(),
       group_li: Vec::with_capacity(capacity),
@@ -137,13 +167,51 @@ impl GroupTable {
   }
 
   /// Accounted retained bytes of the table.
-  const fn byte(&self) -> usize {
+  pub(crate) const fn byte(&self) -> usize {
     self.byte
   }
 
   /// Appends one new group and accounts its retained bytes.
-  fn push_group(&mut self, value: Vec<OwnedDatum>, state: GroupState) {
+  pub(crate) fn push_group(&mut self, value: Vec<OwnedDatum>, state: GroupState) {
     self.byte = self.byte.saturating_add(group_byte(&value, &state));
     self.group_li.push((value, state));
   }
+}
+
+/// Merges the commutative numeric state of a worker core into the destination.
+fn merge_sum_parts(
+  int: &mut i128,
+  dec: &mut Option<SumDecimal>,
+  float: &mut f64,
+  mode: &mut SumMode,
+  cnt: &mut u64,
+  other: AggState,
+) -> Result<()> {
+  let (other_int, other_dec, other_float, other_mode, other_cnt) = match other {
+    AggState::Sum {
+      int,
+      dec,
+      float,
+      mode,
+      cnt,
+    }
+    | AggState::Avg {
+      int,
+      dec,
+      float,
+      mode,
+      cnt,
+    } => (int, dec, float, mode, cnt),
+    _ => return Err(Error::Invalid("cannot merge incompatible aggregate states")),
+  };
+  let value = match other_mode {
+    SumMode::Int => OwnedDatum::Int128(other_int.into()),
+    SumMode::Numeric => OwnedDatum::Numeric(SqlDecimal::finite(
+      other_dec.map_or_else(|| BigDecimal::from(other_int), |dec| dec.to_big_decimal()),
+    )),
+    SumMode::Float => OwnedDatum::Float8(other_float),
+  };
+  sum_feed(int, dec, float, mode, &value)?;
+  *cnt = cnt.saturating_add(other_cnt);
+  Ok(())
 }

@@ -31,6 +31,7 @@ use crate::{
   eval::SysViewHostSpi,
   expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
   operator::{ExecutorMeta, PhysExec, encode_row_key_into_small, next_boxed},
+  parallel::{ChunkStatus, PARALLEL_MIN_ROWS, ParallelAggRun},
   spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
 };
 
@@ -47,6 +48,8 @@ include!("aggregate/distinct.rs");
 include!("aggregate/partial.rs");
 
 include!("aggregate/hash.rs");
+
+include!("aggregate/parallel.rs");
 
 include!("aggregate/stream.rs");
 

@@ -23,6 +23,8 @@ pub struct EvalEffect {
   pub sleep_sec: f64,
   /// Session time zone used by calendar built-ins.
   time_zone: Option<TimeZone>,
+  /// Original session time zone spelling, kept for cross-core propagation.
+  time_zone_name: Option<String>,
 }
 
 impl EvalEffect {
@@ -33,6 +35,12 @@ impl EvalEffect {
   /// fails a valid statement.
   pub fn set_time_zone_name(&mut self, name: &str) {
     self.time_zone = Some(parse_time_zone(name));
+    self.time_zone_name = Some(name.trim().to_owned());
+  }
+
+  /// Original session time zone spelling, if one was set for this statement.
+  pub fn time_zone_name(&self) -> Option<&str> {
+    self.time_zone_name.as_deref()
   }
 
   /// Session time zone bound to this statement.

@@ -88,5 +88,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   Mode A scope prefixes and pessimistic locks; every TiKV, KV and lock-wait
   await is raced against cancellation and the deadline.
 
+- Cross-core scheduling lives in the `parallel` module: topology creates one
+  bounded `hio::chan::mpmc` request queue and one `hio_mesh::inbox_channel`
+  cancel and reply channel per SQL worker core, coordinators hold a
+  `ParallelClient`, and every worker runs a resident `ParallelWorker`. `HashAgg`
+  goes parallel once an input batch reaches `PARALLEL_MIN_ROWS` and a peer core
+  exists, only for mergeable aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
+  boolean and bit aggregates, variance) with pure argument expressions: groups
+  are hash-partitioned by grouping key, column batches are encoded to the
+  peers, each peer rebuilds the expression plan and slots, folds local groups,
+  and the coordinator merges every partial state. Each peer budget is
+  `work_mem / worker_cnt`; an overflowing peer reports it so the coordinator
+  merges partials and continues locally, and cancellation fans out through the
+  cancel channel. Small batches, `DISTINCT`, `FILTER`, ordered aggregates and
+  non-pure expressions stay on the local core.
 
 ${ ./i18n/en/README.md }
