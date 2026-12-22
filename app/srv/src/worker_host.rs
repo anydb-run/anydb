@@ -1,6 +1,6 @@
 //! Per-core server worker host bridging workerd capabilities to hio and PG.
 
-use core::time::Duration;
+use core::{cell::{Cell, RefCell}, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SqlDiag, TimeoutCeiling};
@@ -10,7 +10,7 @@ use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
 use anydb_worker_spi::{
   BucketBindingSpec, DbBindingSpec, FetchHost, ObjCall, ObjCallRes, ObjHost, SocketHost,
-  SqlCallKind, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerErr,
+  SqlCallKind, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr,
   WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use hipstr::LocalHipStr;
@@ -23,8 +23,9 @@ pub struct ServerWorkerHost<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   fetch: HioFetchHost,
   socket: HioSocketHost,
-  db_map: HashMap<Box<str>, DbBindingSpec>,
-  obj_map: HashMap<Box<str>, ObjHostAdapter<KvObjStore<B>>>,
+  db_map: RefCell<HashMap<(u64, Box<str>), DbBindingSpec>>,
+  obj_map: RefCell<HashMap<(u64, Box<str>), ObjHostAdapter<KvObjStore<B>>>>,
+  active_tenant: Cell<u64>,
 }
 
 fn interpolate(sql: &str, param_li: &[SqlVal]) -> String {
@@ -108,18 +109,51 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     let egress = EgressPolicy::strict();
     let fetch = HioFetchHost::new(egress.clone(), 4)?;
     let socket = HioSocketHost::new(egress);
-    let mut db_map: HashMap<Box<str>, DbBindingSpec> = HashMap::new();
+    let mut db_map: HashMap<(u64, Box<str>), DbBindingSpec> = HashMap::new();
     for spec in db_binding_li {
-      db_map.insert(spec.binding.clone(), spec.clone());
+      db_map.insert((spec.tenant_id, spec.binding.clone()), spec.clone());
     }
-    let mut obj_map: HashMap<Box<str>, ObjHostAdapter<KvObjStore<B>>> = HashMap::new();
+    let mut obj_map: HashMap<(u64, Box<str>), ObjHostAdapter<KvObjStore<B>>> = HashMap::new();
     for spec in bucket_binding_li {
       let store = KvObjStore::new(engine.backend.clone());
       let prefix = format!("tenant/{}/{}", spec.tenant_id, spec.prefix.trim_matches('/'));
       let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
-      obj_map.insert(spec.binding.clone(), adapter);
+      obj_map.insert((spec.tenant_id, spec.binding.clone()), adapter);
     }
-    Ok(Self { engine, fetch, socket, db_map, obj_map })
+    Ok(Self {
+      engine,
+      fetch,
+      socket,
+      db_map: RefCell::new(db_map),
+      obj_map: RefCell::new(obj_map),
+      active_tenant: Cell::new(0),
+    })
+  }
+
+  /// Registers the per-bundle SQL and object bindings and pins the active tenant.
+  pub fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
+    let tenant_id = bundle.path.tenant_id;
+    for spec in &bundle.db_binding_li {
+      self.db_map.borrow_mut().insert((tenant_id, spec.binding.clone()), spec.clone());
+    }
+    for spec in &bundle.bucket_binding_li {
+      let store = KvObjStore::new(self.engine.backend.clone());
+      let prefix = format!("tenant/{tenant_id}/{}", spec.prefix.trim_matches('/'));
+      let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
+      self.obj_map.borrow_mut().insert((tenant_id, spec.binding.clone()), adapter);
+    }
+    self.active_tenant.set(tenant_id);
+    Ok(())
+  }
+
+  fn db_spec(&self, binding: &str) -> WorkerResult<DbBindingSpec> {
+    let key = (self.active_tenant.get(), Box::<str>::from(binding));
+    self
+      .db_map
+      .borrow()
+      .get(&key)
+      .cloned()
+      .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))
   }
 
   fn resolve_identity(&self, spec: &DbBindingSpec) -> WorkerResult<SessionIdentity> {
@@ -276,11 +310,8 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
     _kind: SqlCallKind,
     stmt_li: &[SqlStmt],
   ) -> WorkerResult<Vec<SqlRes>> {
-    let spec = self
-      .db_map
-      .get(binding)
-      .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))?;
-    let identity = self.resolve_identity(spec)?;
+    let spec = self.db_spec(binding)?;
+    let identity = self.resolve_identity(&spec)?;
     let mut out = Vec::with_capacity(stmt_li.len());
     for stmt in stmt_li {
       out.push(Self::exec_stmt(&self.engine, &identity, stmt).await?);
@@ -289,11 +320,8 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
   }
 
   async fn sql_begin(&self, binding: &str) -> WorkerResult<Self::Tx> {
-    let spec = self
-      .db_map
-      .get(binding)
-      .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))?;
-    let identity = self.resolve_identity(spec)?;
+    let spec = self.db_spec(binding)?;
+    let identity = self.resolve_identity(&spec)?;
     let mut session = SessionHandle::new(Rc::clone(&self.engine), identity, true);
     session
       .execute("BEGIN")
@@ -303,11 +331,13 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
   }
 
   async fn obj(&self, binding: &str, call: ObjCall) -> WorkerResult<ObjCallRes> {
+    let key = (self.active_tenant.get(), Box::<str>::from(binding));
     let adapter = self
       .obj_map
-      .get(binding)
-      .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))?
-      .clone();
+      .borrow()
+      .get(&key)
+      .cloned()
+      .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))?;
     match call {
       ObjCall::Head { key } => Ok(ObjCallRes::Head(adapter.head(&key).await?)),
       ObjCall::Get { key, opt } => Ok(ObjCallRes::Get(adapter.get(&key, opt).await?)),
