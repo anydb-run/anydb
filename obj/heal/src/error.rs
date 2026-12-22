@@ -11,6 +11,9 @@ pub enum HealErr {
   /// Underlying object store error.
   #[error("object store error: {0}")]
   Obj(Box<str>),
+  /// Locator switch verification or persistence error.
+  #[error("migration switch error: {0}")]
+  Switch(Box<str>),
   /// Too many shards corrupted or missing to reconstruct the object.
   #[error("object unrecoverable")]
   Unrecoverable,

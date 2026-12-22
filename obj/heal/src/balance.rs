@@ -1,8 +1,11 @@
-//! Rate-limited cold-object rebalancer for online hot-expanded storage pools.
+//! Rate-limited, digest-verified, version-conditional cold-object rebalancer.
 
-use anydb_obj_api::{ObjErr, ObjStore, PutMode};
+use anydb_obj_api::{Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
 
-use crate::error::{HealErr, HealResult};
+use crate::{
+  error::{HealErr, HealResult},
+  switch::{ConditionalDeleteStore, LocatorSwitch, NoopLocatorSwitch, SwitchCommit, meta_matches},
+};
 
 /// Budget limits applied per rebalance pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,18 +25,99 @@ impl Default for RebalanceCfg {
   }
 }
 
-/// Summary counters returned by [`PoolRebalancer::rebalance_prefix`].
+/// Summary counters returned by [`PoolRebalancer::rebalance_prefix_checked`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RebalanceStats {
-  /// Objects moved from source pool to destination pool.
+  /// Newly committed object migrations whose pinned source generation was deleted.
   pub migrated: usize,
-  /// Objects skipped because they already existed in the destination pool.
+  /// Objects skipped due to destination conflict or concurrent source change.
   pub skipped: usize,
-  /// Total payload bytes moved during this pass.
+  /// Objects skipped because destination already held different content.
+  pub conflicts: usize,
+  /// Objects skipped because source changed concurrently after being pinned.
+  pub version_conflicts: usize,
+  /// Previously switch-committed source generations cleaned up during recovery.
+  pub cleaned_up: usize,
+  /// Total payload bytes newly migrated during this pass.
   pub bytes_moved: u64,
 }
 
-/// Gradually migrates cold objects from an older pool to a newly added pool.
+struct HeadCheckedSrc<'a, S>(&'a S);
+
+impl<S: ObjStore> ObjStore for HeadCheckedSrc<'_, S> {
+  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+    self.0.put(key, data, mode).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+    self.0.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.0.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.0.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.0.delete(key).await
+  }
+
+  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
+    self.0.list_prefix(prefix, limit).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.0.fence_epoch(scope, epoch).await
+  }
+}
+
+impl<S: ObjStore> ConditionalDeleteStore for HeadCheckedSrc<'_, S> {
+  async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
+    let cur = match self.0.head(key).await {
+      Ok(meta) => meta,
+      Err(ObjErr::NotFound) => return Ok(false),
+      Err(err) => return Err(err),
+    };
+    if !meta_matches(&cur, expected) {
+      return Ok(false);
+    }
+    self.0.delete(key).await
+  }
+}
+
+async fn verify_dst_matches<D: ObjStore>(
+  dst: &D,
+  key: &ObjKey,
+  src_data: &[u8],
+  src_crc32c: Checksum,
+) -> HealResult<Option<ObjMeta>> {
+  let dst_meta = match dst.head(key).await {
+    Ok(meta) => meta,
+    Err(ObjErr::NotFound) => return Ok(None),
+    Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+  };
+  let dst_data = match dst.get(key).await {
+    Ok(bytes) => bytes,
+    Err(ObjErr::NotFound) => return Ok(None),
+    Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+  };
+  dst_meta
+    .checksum
+    .verify(&dst_data)
+    .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+  if dst_meta.size_byte != src_data.len() as u64
+    || Checksum::crc32c(&dst_data) != src_crc32c
+    || dst_data != src_data
+  {
+    return Ok(None);
+  }
+  Ok(Some(dst_meta))
+}
+
+/// Gradually migrates cold objects with full digest checks and conditional source deletion.
 pub struct PoolRebalancer {
   cfg: RebalanceCfg,
 }
@@ -44,55 +128,172 @@ impl PoolRebalancer {
     Self { cfg }
   }
 
-  /// Copies up to `cfg.max_obj_per_pass` objects under `prefix` from `src` to `dst`,
-  /// verifies destination length, and deletes the source copy.
+  /// Convenience wrapper using head-checked conditional deletion and no external switch journal.
   pub async fn rebalance_prefix<S: ObjStore, D: ObjStore>(
     &self,
     src: &S,
     dst: &D,
     prefix: &str,
   ) -> HealResult<RebalanceStats> {
+    let checked = HeadCheckedSrc(src);
+    self
+      .rebalance_prefix_checked(&checked, dst, &NoopLocatorSwitch, prefix)
+      .await
+  }
+
+  /// Migrates objects under `prefix`, pinning source versions, verifying destination digests,
+  /// committing via `switch`, and deleting only the pinned source generation.
+  pub async fn rebalance_prefix_checked<S, D, C>(
+    &self,
+    src: &S,
+    dst: &D,
+    switch: &C,
+    prefix: &str,
+  ) -> HealResult<RebalanceStats>
+  where
+    S: ConditionalDeleteStore,
+    D: ObjStore,
+    C: LocatorSwitch,
+  {
     let meta_li = src
       .list_prefix(prefix, self.cfg.max_obj_per_pass)
       .await
       .map_err(|e| HealErr::Obj(e.to_string().into()))?;
     let mut stats = RebalanceStats::default();
 
-    for meta in meta_li {
+    for listed in meta_li {
       if stats.migrated >= self.cfg.max_obj_per_pass {
         break;
       }
       if stats.migrated > 0
-        && stats.bytes_moved.saturating_add(meta.size_byte) > self.cfg.max_byte_per_pass
+        && stats.bytes_moved.saturating_add(listed.size_byte) > self.cfg.max_byte_per_pass
       {
         break;
       }
-      let data = src
-        .get(&meta.key)
-        .await
-        .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-      match dst.put(&meta.key, &data, PutMode::IfAbsent).await {
-        Ok(_) => {}
-        Err(ObjErr::AlreadyExists) => {
+
+      // Pin source metadata around payload read so mid-read overwrites are detected.
+      let pinned = match src.head(&listed.key).await {
+        Ok(m) => m,
+        Err(ObjErr::NotFound) => continue,
+        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+      };
+      let data = match src.get(&pinned.key).await {
+        Ok(bytes) => bytes,
+        Err(ObjErr::NotFound) => continue,
+        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+      };
+      let after_get = match src.head(&pinned.key).await {
+        Ok(m) => m,
+        Err(ObjErr::NotFound) => {
           stats.skipped += 1;
+          stats.version_conflicts += 1;
+          continue;
         }
         Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+      };
+      if !meta_matches(&pinned, &after_get) || data.len() as u64 != pinned.size_byte {
+        stats.skipped += 1;
+        stats.version_conflicts += 1;
+        continue;
       }
-      let dst_meta = dst
-        .head(&meta.key)
+      pinned
+        .checksum
+        .verify(&data)
+        .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+      let src_crc32c = Checksum::crc32c(&data);
+
+      // Recovery path: switch already committed for this exact source version.
+      if let Some(committed) = switch.lookup_commit(&pinned.key, pinned.version).await? {
+        if committed.size_byte != pinned.size_byte
+          || committed.checksum != pinned.checksum
+          || verify_dst_matches(dst, &pinned.key, &data, src_crc32c)
+            .await?
+            .is_none()
+        {
+          return Err(HealErr::Switch(Box::from(
+            "committed switch destination failed digest verification",
+          )));
+        }
+        let deleted = src
+          .delete_if_match(&pinned.key, &pinned)
+          .await
+          .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+        if deleted {
+          stats.cleaned_up += 1;
+        } else {
+          stats.skipped += 1;
+          stats.version_conflicts += 1;
+        }
+        continue;
+      }
+
+      // Copy exclusively; verify destination digest before switch commit.
+      let verified_dst = match dst.put(&pinned.key, &data, PutMode::IfAbsent).await {
+        Ok(dst_meta) => {
+          if dst_meta.size_byte != pinned.size_byte {
+            return Err(HealErr::Obj(Box::from(
+              "rebalanced object size mismatch on destination",
+            )));
+          }
+          match verify_dst_matches(dst, &pinned.key, &data, src_crc32c).await? {
+            Some(meta) => meta,
+            None => {
+              return Err(HealErr::Obj(Box::from(
+                "rebalanced object digest mismatch on destination",
+              )));
+            }
+          }
+        }
+        Err(ObjErr::AlreadyExists) => {
+          match verify_dst_matches(dst, &pinned.key, &data, src_crc32c).await? {
+            Some(meta) => meta,
+            None => {
+              stats.conflicts += 1;
+              stats.skipped += 1;
+              continue;
+            }
+          }
+        }
+        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+      };
+
+      // Re-check pinned source version immediately before committing the switch.
+      let pre_switch = match src.head(&pinned.key).await {
+        Ok(m) => m,
+        Err(ObjErr::NotFound) => {
+          stats.skipped += 1;
+          stats.version_conflicts += 1;
+          continue;
+        }
+        Err(err) => return Err(HealErr::Obj(err.to_string().into())),
+      };
+      if !meta_matches(&pinned, &pre_switch) {
+        stats.skipped += 1;
+        stats.version_conflicts += 1;
+        continue;
+      }
+
+      let commit = SwitchCommit {
+        key: pinned.key.clone(),
+        src_version: pinned.version,
+        src_epoch: pinned.epoch,
+        dst_version: verified_dst.version,
+        size_byte: pinned.size_byte,
+        checksum: pinned.checksum,
+      };
+      switch.commit_switch(&commit).await?;
+
+      let deleted = src
+        .delete_if_match(&pinned.key, &pinned)
         .await
         .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-      if dst_meta.size_byte != meta.size_byte {
-        return Err(HealErr::Obj(Box::from(
-          "rebalanced object size mismatch on destination",
-        )));
+      if deleted {
+        stats.migrated += 1;
+        stats.bytes_moved = stats.bytes_moved.saturating_add(pinned.size_byte);
+      } else {
+        stats.skipped += 1;
+        stats.version_conflicts += 1;
       }
-      src
-        .delete(&meta.key)
-        .await
-        .map_err(|e| HealErr::Obj(e.to_string().into()))?;
-      stats.migrated += 1;
-      stats.bytes_moved = stats.bytes_moved.saturating_add(meta.size_byte);
     }
 
     Ok(stats)
