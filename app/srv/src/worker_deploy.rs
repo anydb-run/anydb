@@ -3,6 +3,7 @@
 use anydb_cron_sched::KvCronStore;
 use anydb_kv_spi::KvStore;
 use anydb_worker_deploy::{BundleManifest, WorkerDeployer};
+use anydb_worker_spi::{BundleLoader, FnPath, WorkerBundle, WorkerResult};
 use serde::Deserialize;
 
 use crate::worker_obj::KvObjStore;
@@ -91,5 +92,11 @@ impl<B: KvStore + Clone + 'static> WorkerDeployService<B> {
       .load_current(tenant_id, name)
       .await
       .map_err(|err| err.to_string())
+  }
+}
+
+impl<B: KvStore + Clone + 'static> BundleLoader for WorkerDeployService<B> {
+  async fn load_bundle(&self, path: &FnPath) -> WorkerResult<WorkerBundle> {
+    self.deployer.load_bundle(path).await
   }
 }

@@ -27,6 +27,8 @@ use super::{
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::WorkerCancel,
 };
+#[cfg(feature = "worker_workerd")]
+use crate::worker_runtime::WorkerdRuntime;
 use crate::{
   config::DaemonCfg,
   error::{Error, Result},
@@ -176,25 +178,20 @@ where
     hook,
     module,
   } = ctx;
-  // Construct the per-core embedded worker engine before any listener starts.
+  // Construct the per-core worker runtime before any listener starts.
   #[cfg(feature = "worker_workerd")]
-  let worker_core = crate::worker::WorkerdCore::new(
-    Rc::clone(&engine),
-    &[],
-    &[],
-    64 * 1024 * 1024,
-    8,
-  )
-  .map_err(|err| Error::Server(err.to_string()))?;
+  let worker_runtime = WorkerdRuntime::new(Rc::clone(&engine), 64 * 1024 * 1024, 8)
+    .map_err(|err| Error::Server(err.to_string()))?;
   #[cfg(feature = "worker_workerd")]
   {
     let worker_stop = stop.clone();
     if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      let _worker_core = worker_core;
-      worker_stop.wait().await;
+      worker_runtime.run(worker_stop).await;
     }) {
       stop.trigger();
-      return Err(Error::Server(format!("failed to spawn worker core: {err}")));
+      return Err(Error::Server(format!(
+        "failed to spawn worker runtime: {err}"
+      )));
     }
   }
   // Register the PostgreSQL cleanup hook before any module listener starts so

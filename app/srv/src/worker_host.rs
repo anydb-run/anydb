@@ -1,6 +1,9 @@
 //! Per-core server worker host bridging workerd capabilities to hio and PG.
 
-use core::{cell::{Cell, RefCell}, time::Duration};
+use core::{
+  cell::{Cell, RefCell},
+  time::Duration,
+};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SqlDiag, TimeoutCeiling};
@@ -18,13 +21,17 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::worker_obj::KvObjStore;
 
+type BindingKey = (u64, Box<str>);
+type DbMap = HashMap<BindingKey, DbBindingSpec>;
+type ObjMap<B> = HashMap<BindingKey, ObjHostAdapter<KvObjStore<B>>>;
+
 /// Per-core `!Send` host used by one server worker runtime.
 pub struct ServerWorkerHost<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   fetch: HioFetchHost,
   socket: HioSocketHost,
-  db_map: RefCell<HashMap<(u64, Box<str>), DbBindingSpec>>,
-  obj_map: RefCell<HashMap<(u64, Box<str>), ObjHostAdapter<KvObjStore<B>>>>,
+  db_map: RefCell<DbMap>,
+  obj_map: RefCell<ObjMap<B>>,
   active_tenant: Cell<u64>,
 }
 
@@ -96,7 +103,11 @@ fn sql_diag_err(diag: Box<SqlDiag>) -> WorkerErr {
 }
 
 fn changes_from_tag(tag: &str) -> u64 {
-  tag.rsplit(' ').next().and_then(|v| v.parse().ok()).unwrap_or(0)
+  tag
+    .rsplit(' ')
+    .next()
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(0)
 }
 
 impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
@@ -109,14 +120,18 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     let egress = EgressPolicy::strict();
     let fetch = HioFetchHost::new(egress.clone(), 4)?;
     let socket = HioSocketHost::new(egress);
-    let mut db_map: HashMap<(u64, Box<str>), DbBindingSpec> = HashMap::new();
+    let mut db_map: DbMap = HashMap::new();
     for spec in db_binding_li {
       db_map.insert((spec.tenant_id, spec.binding.clone()), spec.clone());
     }
-    let mut obj_map: HashMap<(u64, Box<str>), ObjHostAdapter<KvObjStore<B>>> = HashMap::new();
+    let mut obj_map: ObjMap<B> = HashMap::new();
     for spec in bucket_binding_li {
       let store = KvObjStore::new(engine.backend.clone());
-      let prefix = format!("tenant/{}/{}", spec.tenant_id, spec.prefix.trim_matches('/'));
+      let prefix = format!(
+        "tenant/{}/{}",
+        spec.tenant_id,
+        spec.prefix.trim_matches('/')
+      );
       let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
       obj_map.insert((spec.tenant_id, spec.binding.clone()), adapter);
     }
@@ -134,13 +149,19 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
   pub fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
     let tenant_id = bundle.path.tenant_id;
     for spec in &bundle.db_binding_li {
-      self.db_map.borrow_mut().insert((tenant_id, spec.binding.clone()), spec.clone());
+      self
+        .db_map
+        .borrow_mut()
+        .insert((tenant_id, spec.binding.clone()), spec.clone());
     }
     for spec in &bundle.bucket_binding_li {
       let store = KvObjStore::new(self.engine.backend.clone());
       let prefix = format!("tenant/{tenant_id}/{}", spec.prefix.trim_matches('/'));
       let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
-      self.obj_map.borrow_mut().insert((tenant_id, spec.binding.clone()), adapter);
+      self
+        .obj_map
+        .borrow_mut()
+        .insert((tenant_id, spec.binding.clone()), adapter);
     }
     self.active_tenant.set(tenant_id);
     Ok(())
@@ -162,7 +183,9 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       let probe = self.engine.probe();
       let dir = probe.dir.borrow();
       let org_name = dir.org_name(org_id).unwrap_or("default").to_owned();
-      let db_id = dir.database(org_id, &spec.db_name).unwrap_or_else(|| DatabaseId::new(1));
+      let db_id = dir
+        .database(org_id, &spec.db_name)
+        .unwrap_or_else(|| DatabaseId::new(1));
       (org_name, db_id)
     };
     Ok(SessionIdentity {
@@ -192,16 +215,17 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     let sql = interpolate(&stmt.sql, &stmt.param_li);
     let started = Instant::now();
     let mut session = SessionHandle::new(Rc::clone(engine), identity.clone(), true);
-    let out = session
-      .execute(&sql)
-      .await
-      .map_err(sql_diag_err)?;
+    let out = session.execute(&sql).await.map_err(sql_diag_err)?;
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let changes = changes_from_tag(&out.tag);
     Ok(SqlRes {
       col_li: out.col_li.into_iter().map(Into::into).collect(),
       row_li: out.row_li.iter().map(|row| decode_row(row)).collect(),
-      meta: SqlMeta { changes, last_row_id: None, duration_us },
+      meta: SqlMeta {
+        changes,
+        last_row_id: None,
+        duration_us,
+      },
     })
   }
 }
@@ -214,22 +238,14 @@ pub struct ServerSqlTx<B: KvStore + Clone + 'static> {
 impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
   async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
     let sql = interpolate(&stmt.sql, &stmt.param_li);
-    let out = self
-      .session
-      .execute(&sql)
-      .await
-      .map_err(sql_diag_err)?;
+    let out = self.session.execute(&sql).await.map_err(sql_diag_err)?;
     Ok(out.row_li.iter().map(|row| decode_row(row)).collect())
   }
 
   async fn query_all(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
     let sql = interpolate(&stmt.sql, &stmt.param_li);
     let started = Instant::now();
-    let out = self
-      .session
-      .execute(&sql)
-      .await
-      .map_err(sql_diag_err)?;
+    let out = self.session.execute(&sql).await.map_err(sql_diag_err)?;
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(SqlRes {
       col_li: out.col_li.into_iter().map(Into::into).collect(),
@@ -245,13 +261,13 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
   async fn exec(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
     let sql = interpolate(&stmt.sql, &stmt.param_li);
     let started = Instant::now();
-    let out = self
-      .session
-      .execute(&sql)
-      .await
-      .map_err(sql_diag_err)?;
+    let out = self.session.execute(&sql).await.map_err(sql_diag_err)?;
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    Ok(SqlMeta { changes: changes_from_tag(&out.tag), last_row_id: None, duration_us })
+    Ok(SqlMeta {
+      changes: changes_from_tag(&out.tag),
+      last_row_id: None,
+      duration_us,
+    })
   }
 
   async fn commit(mut self) -> WorkerResult<()> {
@@ -323,10 +339,7 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
     let spec = self.db_spec(binding)?;
     let identity = self.resolve_identity(&spec)?;
     let mut session = SessionHandle::new(Rc::clone(&self.engine), identity, true);
-    session
-      .execute("BEGIN")
-      .await
-      .map_err(sql_diag_err)?;
+    session.execute("BEGIN").await.map_err(sql_diag_err)?;
     Ok(ServerSqlTx { session })
   }
 

@@ -1,13 +1,18 @@
 //! Compile-time worker engine wiring for per-core daemon loops.
 
 #[cfg(feature = "worker_workerd")]
-pub use anydb_worker_workerd::WorkerdEngine;
-#[cfg(feature = "worker_workerd")]
 use std::rc::Rc;
+
 #[cfg(feature = "worker_workerd")]
 use anydb_pg_engine::EngineCtx;
 #[cfg(feature = "worker_workerd")]
-use anydb_worker_spi::{BucketBindingSpec, DbBindingSpec, WorkerHost, WorkerResult};
+use anydb_worker_spi::{
+  BucketBindingSpec, DbBindingSpec, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle,
+  WorkerEngine, WorkerHost, WorkerResult,
+};
+#[cfg(feature = "worker_workerd")]
+pub use anydb_worker_workerd::WorkerdEngine;
+
 #[cfg(feature = "worker_workerd")]
 use crate::worker_host::ServerWorkerHost;
 
@@ -31,7 +36,11 @@ pub const fn workerd_enabled() -> bool {
 
 /// Constructs a per-core embedded workerd engine bound to `host`.
 #[cfg(feature = "worker_workerd")]
-pub fn new_workerd_engine<H>(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<WorkerdEngine<H>>
+pub fn new_workerd_engine<H>(
+  host: &H,
+  memory_budget: u64,
+  max_workers: usize,
+) -> WorkerResult<WorkerdEngine<H>>
 where
   H: WorkerHost + 'static,
   H::Stream: 'static,
@@ -78,22 +87,21 @@ impl MockWorkerEngine {
 
 #[cfg(feature = "worker_mock")]
 impl anydb_worker_spi::WorkerEngine for MockWorkerEngine {
-  fn preload(&mut self, bundle: &anydb_worker_spi::WorkerBundle) -> anydb_worker_spi::WorkerResult<()> {
+  fn preload(
+    &mut self,
+    bundle: &anydb_worker_spi::WorkerBundle,
+  ) -> anydb_worker_spi::WorkerResult<()> {
     let version = bundle
       .path
       .version
       .as_deref()
       .ok_or_else(|| anydb_worker_spi::WorkerErr::Bundle(Box::from("missing bundle version")))?;
     let tenant_id = bundle.path.tenant_id;
-    if self
-      .cached_li
-      .iter()
-      .any(|entry| {
-        entry.tenant_id == tenant_id
-          && entry.module.as_ref() == bundle.path.module.as_ref()
-          && entry.version.as_ref() == version
-      })
-    {
+    if self.cached_li.iter().any(|entry| {
+      entry.tenant_id == tenant_id
+        && entry.module.as_ref() == bundle.path.module.as_ref()
+        && entry.version.as_ref() == version
+    }) {
       return Ok(());
     }
     self.cached_li.push(MockEntry {
@@ -191,11 +199,43 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
       bucket_binding_li,
     )?);
     let engine = WorkerdEngine::new(host.as_ref(), memory_budget, max_workers)?;
-    Ok(Self { engine, _host: host })
+    Ok(Self {
+      engine,
+      _host: host,
+    })
   }
 
   /// Mutable access to the underlying worker engine.
   pub fn engine_mut(&mut self) -> &mut WorkerdEngine<ServerWorkerHost<B>> {
     &mut self.engine
+  }
+
+  /// Registers one bundle's SQL and object bindings on the per-core host.
+  pub fn prepare_bundle(&self, bundle: &WorkerBundle) -> WorkerResult<()> {
+    self._host.prepare_bundle(bundle)
+  }
+
+  /// Runs one trigger micro-batch against `bundle` using the per-core host.
+  pub async fn call_trigger_batch(
+    &mut self,
+    bundle: &WorkerBundle,
+    event_li: &[TriggerEvent],
+  ) -> WorkerResult<Vec<TriggerOutcome>> {
+    self
+      .engine
+      .call_trigger_batch(bundle, event_li, self._host.as_ref())
+      .await
+  }
+
+  /// Runs one scheduled cron tick against `bundle` using the per-core host.
+  pub async fn call_scheduled(
+    &mut self,
+    bundle: &WorkerBundle,
+    event: &ScheduledEvent,
+  ) -> WorkerResult<()> {
+    self
+      .engine
+      .call_scheduled(bundle, event, self._host.as_ref())
+      .await
   }
 }
