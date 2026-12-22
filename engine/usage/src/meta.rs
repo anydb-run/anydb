@@ -285,7 +285,7 @@ impl UnifiedMetaUsageBatch {
     let evict_li: Vec<LocalMetaUsageKey> = self
       .pending
       .keys()
-      .filter(|key| key.2 < cutoff_hour && !self.dirty.contains(key))
+      .filter(|key| key.2 < cutoff_hour && !self.dirty.contains(*key))
       .copied()
       .collect();
     let evicted = evict_li.len();

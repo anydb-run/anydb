@@ -123,6 +123,7 @@ impl OrgSnapshot {
     if row_li.iter().any(|(key, _)| !seen.insert(key.as_slice())) {
       return Err(Error::CorruptKey);
     }
+    drop(seen);
     Ok(row_li)
   }
 

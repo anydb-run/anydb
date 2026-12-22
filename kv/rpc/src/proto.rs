@@ -14,6 +14,17 @@ pub const M_PUT: u32 = 2;
 pub const M_DELETE: u32 = 3;
 /// `scan(shard, epoch, start, end, reverse, limit) -> Vec<(key, val)>`.
 pub const M_SCAN: u32 = 4;
+/// `query_idem(idem_key) -> KvIdemQueryResp`.
+pub const M_QUERY_IDEM: u32 = 5;
+
+/// Idempotency state: unknown or expired.
+pub const IDEM_UNKNOWN: u8 = 0;
+/// Idempotency state: first attempt currently executing.
+pub const IDEM_IN_FLIGHT: u8 = 1;
+/// Idempotency state: committed with success.
+pub const IDEM_DONE_OK: u8 = 2;
+/// Idempotency state: committed with deterministic error.
+pub const IDEM_DONE_ERR: u8 = 3;
 
 /// Status code indicating a shard ownership epoch mismatch with optional `hint_owner`.
 pub const ERR_STALE_EPOCH: u16 = 1;
@@ -125,6 +136,24 @@ pub struct KvScanResp {
 pub struct KvAck {
   /// Always `true`.
   pub ok: bool,
+}
+
+/// Request message for `M_QUERY_IDEM`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvIdemQueryReq {
+  /// Idempotency key to inspect.
+  pub idem_key: u64,
+}
+
+/// Response message for `M_QUERY_IDEM`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct KvIdemQueryResp {
+  /// Lifecycle state (`IDEM_UNKNOWN` / `IDEM_IN_FLIGHT` / `IDEM_DONE_OK` / `IDEM_DONE_ERR`).
+  pub state: u8,
+  /// Status code when `state == IDEM_DONE_ERR`.
+  pub err_code: u16,
+  /// Error detail when `state == IDEM_DONE_ERR`.
+  pub err_msg: String,
 }
 
 /// Encodes [`KvRpcErr`] into `(status_code, status_message)` for `hio_rpc`.

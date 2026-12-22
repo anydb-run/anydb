@@ -6,13 +6,11 @@
 //! the existing `resume_index` pipeline. Busy tables, damaged rows and other
 //! index families are skipped instead of blocking the rest of the shard.
 
-use std::collections::hash_map::Entry;
-
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{IndexKind, TableMeta, try_handle_col};
 use anydb_kv_spi::KvStore;
 use hio_sync::AbortToken;
-use ihash::{HashMap, HashMapExt};
+use ihash::{Entry, HashMap, HashMapExt};
 
 use super::{
   DdlCall, DdlExecutor, IndexBuildReq, NoGinHost,

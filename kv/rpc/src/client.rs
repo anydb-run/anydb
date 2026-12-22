@@ -8,15 +8,16 @@ use std::{
 
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteResult};
 use anydb_cluster_topo::TopoDelta;
-use hio_rpc::{RpcClient, RpcErr};
+use hio_rpc::{CallBudget, CallOpts, RpcClient, RpcErr};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::NodeId;
 
 use crate::{
   proto::{
-    KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp,
-    M_DELETE, M_GET, M_PUT, M_SCAN, SVC_KV, decode_err,
+    IDEM_UNKNOWN, KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvIdemQueryReq, KvIdemQueryResp,
+    KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp, M_DELETE, M_GET, M_PUT, M_QUERY_IDEM,
+    M_SCAN, SVC_KV, decode_err,
   },
   server::KvLocalStore,
 };
@@ -32,6 +33,7 @@ pub struct KvRpcClient<D: UdpDriver, S> {
   max_retry: u32,
   local_hit_cnt: Cell<u64>,
   remote_rpc_cnt: Cell<u64>,
+  next_idem: Cell<u64>,
 }
 
 impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
@@ -50,7 +52,14 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
       max_retry,
       local_hit_cnt: Cell::new(0),
       remote_rpc_cnt: Cell::new(0),
+      next_idem: Cell::new(1),
     }
+  }
+
+  fn alloc_idem_key(&self) -> u64 {
+    let key = self.next_idem.get();
+    self.next_idem.set(key.wrapping_add(1).max(1));
+    key
   }
 
   /// Registers a remote peer `hio_rpc` client under `node`.
@@ -75,6 +84,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
 
   /// Point read routed to the shard's owning node with `StaleEpoch` auto-retry.
   pub async fn get(&self, key: &[u8], now_ms: u64) -> RouteResult<Option<Vec<u8>>> {
+    let budget = CallBudget::from_timeout(self.timeout);
     let mut router = self.router.borrow().clone();
     let res = router
       .route_with_retry_async(
@@ -103,7 +113,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             key: key.to_vec(),
           };
           let resp: KvGetResp = client
-            .unary(SVC_KV, M_GET, &req, Some(self.timeout))
+            .unary_with_opts(SVC_KV, M_GET, &req, CallOpts::default().with_budget(budget))
             .await
             .map_err(map_rpc_err)?;
           Ok(if resp.found { Some(resp.val) } else { None })
@@ -117,6 +127,20 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
 
   /// Point write routed to the shard's owning node with `StaleEpoch` auto-retry.
   pub async fn put(&self, key: Vec<u8>, val: Vec<u8>, now_ms: u64) -> RouteResult<()> {
+    self
+      .put_with_idem(key, val, now_ms, self.alloc_idem_key())
+      .await
+  }
+
+  /// Point write carrying an explicit idempotency key under one monotonic budget.
+  pub async fn put_with_idem(
+    &self,
+    key: Vec<u8>,
+    val: Vec<u8>,
+    now_ms: u64,
+    idem_key: u64,
+  ) -> RouteResult<()> {
+    let budget = CallBudget::from_timeout(self.timeout);
     let mut router = self.router.borrow().clone();
     let key_ref = key.clone();
     let res = router
@@ -152,7 +176,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               val: v,
             };
             let _: KvAck = client
-              .unary(SVC_KV, M_PUT, &req, Some(self.timeout))
+              .unary_with_opts(
+                SVC_KV,
+                M_PUT,
+                &req,
+                CallOpts::default().with_budget(budget).with_idem_key(idem_key),
+              )
               .await
               .map_err(map_rpc_err)?;
             Ok(())
@@ -167,6 +196,17 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
 
   /// Tombstone delete routed to the shard's owning node with `StaleEpoch` auto-retry.
   pub async fn delete(&self, key: Vec<u8>, now_ms: u64) -> RouteResult<()> {
+    self.delete_with_idem(key, now_ms, self.alloc_idem_key()).await
+  }
+
+  /// Tombstone delete carrying an explicit idempotency key under one monotonic budget.
+  pub async fn delete_with_idem(
+    &self,
+    key: Vec<u8>,
+    now_ms: u64,
+    idem_key: u64,
+  ) -> RouteResult<()> {
+    let budget = CallBudget::from_timeout(self.timeout);
     let mut router = self.router.borrow().clone();
     let key_ref = key.clone();
     let res = router
@@ -200,7 +240,12 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
               key: k,
             };
             let _: KvAck = client
-              .unary(SVC_KV, M_DELETE, &req, Some(self.timeout))
+              .unary_with_opts(
+                SVC_KV,
+                M_DELETE,
+                &req,
+                CallOpts::default().with_budget(budget).with_idem_key(idem_key),
+              )
               .await
               .map_err(map_rpc_err)?;
             Ok(())
@@ -213,6 +258,39 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     res
   }
 
+  /// Queries the terminal outcome of a previously submitted idempotent write.
+  pub async fn query_idem(
+    &self,
+    key: &[u8],
+    now_ms: u64,
+    idem_key: u64,
+  ) -> RouteResult<KvIdemQueryResp> {
+    let budget = CallBudget::from_timeout(self.timeout);
+    let target = self.router.borrow().route(key, now_ms)?;
+    if target.is_local {
+      return Ok(KvIdemQueryResp {
+        state: IDEM_UNKNOWN,
+        err_code: 0,
+        err_msg: String::new(),
+      });
+    }
+    let client = self
+      .peer_map
+      .borrow()
+      .get(&target.owner)
+      .cloned()
+      .ok_or_else(|| RouteErr::Transport(format!("missing peer {}", target.owner).into()))?;
+    client
+      .unary_with_opts(
+        SVC_KV,
+        M_QUERY_IDEM,
+        &KvIdemQueryReq { idem_key },
+        CallOpts::default().with_budget(budget),
+      )
+      .await
+      .map_err(map_rpc_err)
+  }
+
   /// Bounded scan routed by `start` key with `StaleEpoch` auto-retry.
   pub async fn scan(
     &self,
@@ -222,6 +300,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
     limit: u32,
     now_ms: u64,
   ) -> RouteResult<Vec<KvScanItem>> {
+    let budget = CallBudget::from_timeout(self.timeout);
     let mut router = self.router.borrow().clone();
     let res = router
       .route_with_retry_async(
@@ -253,7 +332,7 @@ impl<D: UdpDriver + 'static, S: KvLocalStore> KvRpcClient<D, S> {
             .cloned()
             .ok_or_else(|| RouteErr::Transport(format!("missing peer {}", target.owner).into()))?;
           let resp: KvScanResp = client
-            .unary(SVC_KV, M_SCAN, &req, Some(self.timeout))
+            .unary_with_opts(SVC_KV, M_SCAN, &req, CallOpts::default().with_budget(budget))
             .await
             .map_err(map_rpc_err)?;
           Ok(resp.item_li)

@@ -1,7 +1,6 @@
 use core::mem::replace;
-use std::collections::hash_map::Entry;
 
-use ihash::{HashMapExt, hash64};
+use ihash::{Entry, HashMapExt, hash64};
 use smallvec::SmallVec;
 
 /// Maximum rows combined into one cross-row unique-probe batch.

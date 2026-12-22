@@ -1,7 +1,13 @@
 //! `hio_rpc` server adapter exposing local object storage over unary and streaming RPCs.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::{
+  cell::{Cell, RefCell},
+  future::poll_fn,
+  pin::pin,
+  rc::Rc,
+  task::Poll,
+  time::Duration,
+};
 
 use anydb_obj_api::{
   Epoch, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjListPaginated, ObjResult,
@@ -10,36 +16,54 @@ use anydb_obj_api::{
 use crc32fast::Hasher as Crc32;
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
-  MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg, encode_msg, read_frame,
-  send_err, write_frame,
+  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,
+  MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics,
+  decode_msg, encode_msg, read_frame, send_err, write_frame,
 };
 use hio_trait::UdpDriver;
 
 use crate::proto::{
-  BytesResp, DeleteResp, FenceReq, FenceResp, GetChunkMsg, GetEndMsg, GetStreamInitMsg, KeyReq,
+  BytesResp, DeleteResp, ERR_BACKEND, FenceReq, FenceResp, GetChunkMsg, GetEndMsg,
+  GetStreamInitMsg, IDEM_DONE_ERR, IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN, KeyReq,
   ListPageReqMsg, ListPageRespMsg, ListReq, ListResp, M_DELETE, M_FENCE_EPOCH, M_GET,
-  M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM, M_RANGE_READ, MetaMsg,
-  PutChunkMsg, PutCommitMsg, PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg,
-  encode_obj_err,
+  M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM, M_QUERY_IDEM,
+  M_RANGE_READ, MetaMsg, ObjIdemQueryReq, ObjIdemQueryResp, PutChunkMsg, PutCommitMsg, PutReq,
+  PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg, encode_obj_err,
 };
+
+/// Default maximum tracked idempotency entries per object RPC server.
+const DEFAULT_IDEM_CAP: usize = 4096;
+/// Default retention window for committed object idempotency outcomes.
+const DEFAULT_IDEM_TTL: Duration = Duration::from_secs(60);
 
 /// `hio_rpc` handler dispatching object-storage calls to a local store.
 #[derive(Clone)]
 pub struct ObjRpcHandler<S> {
   store: S,
+  idem: IdemTable,
 }
 
 impl<S: ObjStore + ObjListPaginated + ObjStreamStore + Clone + 'static> ObjRpcHandler<S> {
-  /// Wraps a local object storage backend.
+  /// Wraps a local object storage backend with a default [`IdemTable`].
   pub fn new(store: S) -> Self {
-    Self { store }
+    Self::with_idem(store, IdemTable::new(DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL))
+  }
+
+  /// Wraps a local object storage backend with an explicit [`IdemTable`].
+  pub fn with_idem(store: S, idem: IdemTable) -> Self {
+    Self { store, idem }
+  }
+
+  /// Returns the server-side idempotency table.
+  pub fn idem_table(&self) -> &IdemTable {
+    &self.idem
   }
 }
 
 impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + Clone + 'static>
   RpcHandler<D> for ObjRpcHandler<S>
 {
-  async fn handle(&self, first: RpcFrame, mut stream: PlainStream<D>) -> RpcResult<()> {
+  async fn handle(&self, ctx: CallCtx, first: RpcFrame, mut stream: PlainStream<D>) -> RpcResult<()> {
     if first.service_id != SVC_OBJ {
       return send_err(
         &mut stream,
@@ -50,10 +74,54 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + C
       )
       .await;
     }
+    if let Err(err) = ctx.check() {
+      let (code, msg) = match err {
+        RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
+        _ => (ERR_CANCELED, "request canceled"),
+      };
+      return send_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
+    }
     match first.method_id {
+      M_QUERY_IDEM => {
+        let req: ObjIdemQueryReq = match decode_msg(&first.payload) {
+          Ok(r) => r,
+          Err(err) => {
+            return send_err(&mut stream, SVC_OBJ, M_QUERY_IDEM, 400, &err.to_string()).await;
+          }
+        };
+        let resp = match self.idem.query(req.idem_key) {
+          None => ObjIdemQueryResp {
+            state: IDEM_UNKNOWN,
+            err_code: 0,
+            err_msg: String::new(),
+          },
+          Some(IdemState::InFlight) => ObjIdemQueryResp {
+            state: IDEM_IN_FLIGHT,
+            err_code: 0,
+            err_msg: String::new(),
+          },
+          Some(IdemState::Done(IdemOutcome::Ok(_))) => ObjIdemQueryResp {
+            state: IDEM_DONE_OK,
+            err_code: 0,
+            err_msg: String::new(),
+          },
+          Some(IdemState::Done(IdemOutcome::Err { code, msg })) => ObjIdemQueryResp {
+            state: IDEM_DONE_ERR,
+            err_code: code,
+            err_msg: msg.into_string(),
+          },
+        };
+        let payload = encode_msg(&resp)?;
+        return write_frame(
+          &mut stream,
+          &RpcFrame::new(MsgKind::RespOk, SVC_OBJ, M_QUERY_IDEM, payload),
+          true,
+        )
+        .await;
+      }
       M_PUT_STREAM => {
         let cell = Rc::new(Cell::new(Some(stream)));
-        if let Err(err) = handle_put_stream(&self.store, &first, &cell).await
+        if let Err(err) = handle_put_stream(&self.store, &ctx, &first, &cell).await
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
@@ -63,7 +131,7 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + C
       }
       M_GET_STREAM => {
         let cell = Rc::new(Cell::new(Some(stream)));
-        if let Err(err) = handle_get_stream(&self.store, &first, &cell).await
+        if let Err(err) = handle_get_stream(&self.store, &ctx, &first, &cell).await
           && let Some(mut s) = cell.take()
         {
           let (code, msg) = encode_obj_err(&err);
@@ -74,20 +142,88 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + C
       _ => {}
     }
 
-    let res = dispatch_unary(&self.store, first.method_id, &first.payload).await;
+    let is_mutation = matches!(first.method_id, M_PUT | M_DELETE | M_FENCE_EPOCH);
+    let res = if is_mutation && let Some(idem_key) = ctx.idem_key() {
+      match self.idem.begin(idem_key) {
+        IdemBegin::Cached(IdemOutcome::Ok(payload)) => Ok(payload),
+        IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
+          return send_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
+        }
+        IdemBegin::InFlight(waiter) => {
+          let mut w = pin!(waiter);
+          let mut c = pin!(ctx.cancelled());
+          let waited = poll_fn(|cx| {
+            if let Poll::Ready(out) = w.as_mut().poll(cx) {
+              return Poll::Ready(Some(out));
+            }
+            if c.as_mut().poll(cx).is_ready() {
+              return Poll::Ready(None);
+            }
+            Poll::Pending
+          })
+          .await;
+          match waited {
+            Some(Some(IdemOutcome::Ok(payload))) => Ok(payload),
+            Some(Some(IdemOutcome::Err { code, msg })) => {
+              return send_err(&mut stream, SVC_OBJ, first.method_id, code, &msg).await;
+            }
+            Some(None) => {
+              return send_err(
+                &mut stream,
+                SVC_OBJ,
+                first.method_id,
+                ERR_BACKEND,
+                "in-flight aborted",
+              )
+              .await;
+            }
+            None => {
+              return send_err(
+                &mut stream,
+                SVC_OBJ,
+                first.method_id,
+                ERR_CANCELED,
+                "request canceled",
+              )
+              .await;
+            }
+          }
+        }
+        IdemBegin::Execute(guard) => {
+          if let Err(err) = ctx.check() {
+            let (code, msg) = match err {
+              RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
+              _ => (ERR_CANCELED, "request canceled"),
+            };
+            return send_err(&mut stream, SVC_OBJ, first.method_id, code, msg).await;
+          }
+          let out = dispatch_unary(&self.store, first.method_id, &first.payload).await;
+          match &out {
+            Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
+            Err(ObjErr::StaleEpoch { .. }) => {
+              // Do not cache transient fencing errors as permanent outcomes.
+              drop(guard);
+            }
+            Err(err) => {
+              let (code, msg) = encode_obj_err(err);
+              guard.commit(IdemOutcome::Err {
+                code,
+                msg: msg.into_boxed_str(),
+              });
+            }
+          }
+          out
+        }
+      }
+    } else {
+      dispatch_unary(&self.store, first.method_id, &first.payload).await
+    };
+
     match res {
       Ok(payload) => {
         write_frame(
           &mut stream,
-          &RpcFrame {
-            kind: MsgKind::RespOk,
-            service_id: SVC_OBJ,
-            method_id: first.method_id,
-            err_code: 0,
-            deadline_ms: None,
-            hlc_ms: None,
-            payload,
-          },
+          &RpcFrame::new(MsgKind::RespOk, SVC_OBJ, first.method_id, payload),
           true,
         )
         .await
@@ -189,6 +325,7 @@ type StreamCell<D> = Rc<Cell<Option<PlainStream<D>>>>;
 
 async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
   store: &S,
+  ctx: &CallCtx,
   first: &RpcFrame,
   stream_cell: &StreamCell<D>,
 ) -> ObjResult<()> {
@@ -235,7 +372,9 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
       let total_bytes = Rc::clone(&total_bytes);
       let unacked = Rc::clone(&unacked);
       let hasher = Rc::clone(&hasher);
+      let ctx = ctx.clone();
       async move {
+        ctx.check().map_err(map_ctx_err)?;
         let mut s = stream_cell
           .take()
           .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
@@ -331,15 +470,7 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
     .ok_or_else(|| ObjErr::Protocol("put_stream missing stream handle".into()))?;
   let res = write_frame(
     &mut s,
-    &RpcFrame {
-      kind: MsgKind::RespOk,
-      service_id: SVC_OBJ,
-      method_id: M_PUT_STREAM,
-      err_code: 0,
-      deadline_ms: None,
-      hlc_ms: None,
-      payload,
-    },
+    &RpcFrame::new(MsgKind::RespOk, SVC_OBJ, M_PUT_STREAM, payload),
     true,
   )
   .await
@@ -350,6 +481,7 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
 
 async fn handle_get_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
   store: &S,
+  ctx: &CallCtx,
   first: &RpcFrame,
   stream_cell: &StreamCell<D>,
 ) -> ObjResult<()> {
@@ -385,7 +517,9 @@ async fn handle_get_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
       let stream_cell = Rc::clone(stream_cell);
       let credit = Rc::clone(&credit);
       let seq = Rc::clone(&seq);
+      let ctx = ctx.clone();
       async move {
+        ctx.check().map_err(map_ctx_err)?;
         let mut s = stream_cell
           .take()
           .ok_or_else(|| ObjErr::Protocol("get_stream missing stream handle".into()))?;
@@ -458,15 +592,7 @@ async fn handle_get_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
     .ok_or_else(|| ObjErr::Protocol("get_stream missing stream handle".into()))?;
   let res = write_frame(
     &mut s,
-    &RpcFrame {
-      kind: MsgKind::StreamEnd,
-      service_id: SVC_OBJ,
-      method_id: M_GET_STREAM,
-      err_code: 0,
-      deadline_ms: None,
-      hlc_ms: None,
-      payload: end_payload,
-    },
+    &RpcFrame::new(MsgKind::StreamEnd, SVC_OBJ, M_GET_STREAM, end_payload),
     true,
   )
   .await
@@ -483,23 +609,25 @@ async fn write_stream_msg<D: UdpDriver + 'static, T: icode::Encode>(
   let payload = encode_msg(msg).map_err(map_rpc_err)?;
   write_frame(
     stream,
-    &RpcFrame {
-      kind: MsgKind::StreamItem,
-      service_id: SVC_OBJ,
-      method_id,
-      err_code: 0,
-      deadline_ms: None,
-      hlc_ms: None,
-      payload,
-    },
+    &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, method_id, payload),
     false,
   )
   .await
   .map_err(map_rpc_err)
 }
 
+fn map_ctx_err(err: RpcErr) -> ObjErr {
+  match err {
+    RpcErr::Canceled => ObjErr::Cancelled,
+    other => ObjErr::Backend(other.to_string().into()),
+  }
+}
+
 fn map_rpc_err(err: RpcErr) -> ObjErr {
-  ObjErr::Backend(err.to_string().into())
+  match err {
+    RpcErr::Canceled => ObjErr::Cancelled,
+    other => ObjErr::Backend(other.to_string().into()),
+  }
 }
 
 /// Convenience wrapper running [`ObjRpcHandler`] on a [`PlainEndpoint`].
@@ -511,12 +639,40 @@ pub struct ObjRpcServer<D: UdpDriver, S> {
 impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + Clone + 'static>
   ObjRpcServer<D, S>
 {
-  /// Constructs a peer object server backed by `store`.
+  /// Constructs a peer object server backed by `store` with default limits and idempotency table.
   pub fn new(endpoint: PlainEndpoint<D>, store: S) -> Self {
+    Self::with_limits(endpoint, store, ServerLimits::default())
+  }
+
+  /// Constructs a peer object server with explicit [`ServerLimits`].
+  pub fn with_limits(endpoint: PlainEndpoint<D>, store: S, limits: ServerLimits) -> Self {
     Self {
-      server: RpcServer::new(endpoint),
+      server: RpcServer::with_limits(endpoint, limits),
       handler: ObjRpcHandler::new(store),
     }
+  }
+
+  /// Constructs a peer object server with explicit [`ServerLimits`] and [`IdemTable`].
+  pub fn with_limits_and_idem(
+    endpoint: PlainEndpoint<D>,
+    store: S,
+    limits: ServerLimits,
+    idem: IdemTable,
+  ) -> Self {
+    Self {
+      server: RpcServer::with_limits(endpoint, limits),
+      handler: ObjRpcHandler::with_idem(store, idem),
+    }
+  }
+
+  /// Returns live admission, cancellation, and connection task counters.
+  pub fn metrics(&self) -> ServerMetrics {
+    self.server.metrics()
+  }
+
+  /// Returns the server-side idempotency table.
+  pub fn idem_table(&self) -> &IdemTable {
+    self.handler.idem_table()
   }
 
   /// Begins graceful hot-restart draining.

@@ -1,7 +1,7 @@
 //! Deterministic in-memory host for materialized-view and IVM tests.
 
 use core::{cell::Cell, future::Future};
-use std::{cell::RefCell, collections::hash_map::Entry};
+use std::cell::RefCell;
 
 use anydb_base::TimeoutBudget;
 use anydb_ddl::{
@@ -9,7 +9,7 @@ use anydb_ddl::{
   SwapPhysReq,
 };
 use anydb_engine_spi::DestroyHost;
-use ihash::{HashMap, HashMapExt};
+use ihash::{Entry, HashMap, HashMapExt};
 
 /// In-memory host shared by the materialized-view and IVM tests.
 pub struct MemHost {

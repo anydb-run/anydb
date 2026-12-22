@@ -97,6 +97,7 @@ impl PartitionScheme {
         return Err(Error::DuplicatePartition(part.meta.name.clone()));
       }
     }
+    drop(name_set);
     let mut kind_li: Vec<Option<ValueKind>> = cfg.key_kind_li.iter().copied().map(Some).collect();
     let index = rebuild(&part_li, cfg.strategy, &mut kind_li)?;
     Ok(Self {

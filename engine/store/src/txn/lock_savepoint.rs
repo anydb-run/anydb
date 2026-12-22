@@ -412,6 +412,7 @@ impl<B: KvStore> SqlTxn<B> {
         }
       }
     }
+    drop(seen);
     // Release the KV locks before touching local state; a failed unlock leaves
     // the undo log intact so the caller can retry the release.
     if !release_li.is_empty() {

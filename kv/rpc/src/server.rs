@@ -1,20 +1,28 @@
 //! `hio_rpc` server adapter exposing shard-local KV operations with `StaleEpoch` hints.
 
-use std::{future::Future, rc::Rc};
+use std::{
+  future::{Future, poll_fn},
+  pin::pin,
+  rc::Rc,
+  task::Poll,
+  time::Duration,
+};
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_obj_api::{Epoch, ObjStore};
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
-  MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, decode_msg, encode_msg, send_err,
-  write_frame,
+  CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,
+  MsgKind, RpcErr, RpcFrame, RpcHandler, RpcResult, RpcServer, ServerLimits, ServerMetrics,
+  decode_msg, encode_msg, send_err, write_frame,
 };
 use hio_trait::UdpDriver;
 use memento_hash::{NodeId, ShardId};
 
 use crate::proto::{
-  KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp,
-  M_DELETE, M_GET, M_PUT, M_SCAN, SVC_KV, encode_err,
+  ERR_INTERNAL, IDEM_DONE_ERR, IDEM_DONE_OK, IDEM_IN_FLIGHT, IDEM_UNKNOWN, KvAck, KvDeleteReq,
+  KvGetReq, KvGetResp, KvIdemQueryReq, KvIdemQueryResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq,
+  KvScanResp, M_DELETE, M_GET, M_PUT, M_QUERY_IDEM, M_SCAN, SVC_KV, encode_err,
 };
 
 /// Single-threaded local KV store backend served by [`KvRpcHandler`] and short-circuited by [`crate::KvRpcClient`].
@@ -156,39 +164,152 @@ fn map_shard_err(err: ShardErr) -> KvRpcErr {
   }
 }
 
+/// Default maximum tracked idempotency entries per KV RPC server.
+const DEFAULT_IDEM_CAP: usize = 4096;
+/// Default retention window for committed KV idempotency outcomes.
+const DEFAULT_IDEM_TTL: Duration = Duration::from_secs(60);
+
 /// `hio_rpc` handler serving `SVC_KV` methods over plaintext QUIC.
 #[derive(Clone)]
 pub struct KvRpcHandler<S> {
   store: S,
+  idem: IdemTable,
 }
 
 impl<S: KvLocalStore + Clone + 'static> KvRpcHandler<S> {
-  /// Creates a KV RPC handler backed by `store`.
+  /// Creates a KV RPC handler backed by `store` and a default [`IdemTable`].
   pub fn new(store: S) -> Self {
-    Self { store }
+    Self::with_idem(store, IdemTable::new(DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL))
+  }
+
+  /// Creates a KV RPC handler backed by `store` and an explicit [`IdemTable`].
+  pub fn with_idem(store: S, idem: IdemTable) -> Self {
+    Self { store, idem }
+  }
+
+  /// Returns a handle to the server-side idempotency table.
+  pub fn idem_table(&self) -> &IdemTable {
+    &self.idem
   }
 }
 
 impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> RpcHandler<D> for KvRpcHandler<S> {
-  async fn handle(&self, first: RpcFrame, mut stream: PlainStream<D>) -> RpcResult<()> {
+  async fn handle(&self, ctx: CallCtx, first: RpcFrame, mut stream: PlainStream<D>) -> RpcResult<()> {
     if first.service_id != SVC_KV {
       return send_err(&mut stream, first.service_id, first.method_id, 404, "unknown service")
         .await;
     }
-    let res = dispatch(&self.store, first.method_id, &first.payload).await;
+    if let Err(err) = ctx.check() {
+      let (code, msg) = match err {
+        RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
+        _ => (ERR_CANCELED, "request canceled"),
+      };
+      return send_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+    }
+    if first.method_id == M_QUERY_IDEM {
+      let req: KvIdemQueryReq = match decode_msg(&first.payload) {
+        Ok(r) => r,
+        Err(err) => return send_err(&mut stream, SVC_KV, M_QUERY_IDEM, 400, &err.to_string()).await,
+      };
+      let resp = match self.idem.query(req.idem_key) {
+        None => KvIdemQueryResp {
+          state: IDEM_UNKNOWN,
+          err_code: 0,
+          err_msg: String::new(),
+        },
+        Some(IdemState::InFlight) => KvIdemQueryResp {
+          state: IDEM_IN_FLIGHT,
+          err_code: 0,
+          err_msg: String::new(),
+        },
+        Some(IdemState::Done(IdemOutcome::Ok(_))) => KvIdemQueryResp {
+          state: IDEM_DONE_OK,
+          err_code: 0,
+          err_msg: String::new(),
+        },
+        Some(IdemState::Done(IdemOutcome::Err { code, msg })) => KvIdemQueryResp {
+          state: IDEM_DONE_ERR,
+          err_code: code,
+          err_msg: msg.into_string(),
+        },
+      };
+      let payload = encode_msg(&resp)?;
+      return write_frame(
+        &mut stream,
+        &RpcFrame::new(MsgKind::RespOk, SVC_KV, M_QUERY_IDEM, payload),
+        true,
+      )
+      .await;
+    }
+
+    let is_mutation = matches!(first.method_id, M_PUT | M_DELETE);
+    let res = if is_mutation && let Some(idem_key) = ctx.idem_key() {
+      match self.idem.begin(idem_key) {
+        IdemBegin::Cached(IdemOutcome::Ok(payload)) => Ok(payload),
+        IdemBegin::Cached(IdemOutcome::Err { code, msg }) => {
+          return send_err(&mut stream, SVC_KV, first.method_id, code, &msg).await;
+        }
+        IdemBegin::InFlight(waiter) => {
+          let mut w = pin!(waiter);
+          let mut c = pin!(ctx.cancelled());
+          let waited = poll_fn(|cx| {
+            if let Poll::Ready(out) = w.as_mut().poll(cx) {
+              return Poll::Ready(Some(out));
+            }
+            if c.as_mut().poll(cx).is_ready() {
+              return Poll::Ready(None);
+            }
+            Poll::Pending
+          })
+          .await;
+          match waited {
+            Some(Some(IdemOutcome::Ok(payload))) => Ok(payload),
+            Some(Some(IdemOutcome::Err { code, msg })) => {
+              return send_err(&mut stream, SVC_KV, first.method_id, code, &msg).await;
+            }
+            Some(None) => {
+              return send_err(&mut stream, SVC_KV, first.method_id, ERR_INTERNAL, "in-flight aborted").await;
+            }
+            None => {
+              return send_err(&mut stream, SVC_KV, first.method_id, ERR_CANCELED, "request canceled").await;
+            }
+          }
+        }
+        IdemBegin::Execute(guard) => {
+          if let Err(err) = ctx.check() {
+            let (code, msg) = match err {
+              RpcErr::Timeout => (ERR_DEADLINE_EXCEEDED, "deadline exceeded"),
+              _ => (ERR_CANCELED, "request canceled"),
+            };
+            return send_err(&mut stream, SVC_KV, first.method_id, code, msg).await;
+          }
+          let out = dispatch(&self.store, first.method_id, &first.payload).await;
+          match &out {
+            Ok(payload) => guard.commit(IdemOutcome::Ok(payload.clone())),
+            Err(KvRpcErr::StaleEpoch { .. }) => {
+              // Do not cache transient routing errors as permanent outcomes.
+              drop(guard);
+            }
+            Err(err) => {
+              let (code, msg) = encode_err(err);
+              guard.commit(IdemOutcome::Err {
+                code,
+                msg: msg.into_boxed_str(),
+              });
+            }
+          }
+          out
+        }
+      }
+    } else {
+      dispatch(&self.store, first.method_id, &first.payload).await
+    };
+
     match res {
       Ok(payload) => {
         write_frame(
           &mut stream,
-          &RpcFrame {
-            kind: MsgKind::RespOk,
-            service_id: SVC_KV,
-            method_id: first.method_id,
-            err_code: 0,
-            deadline_ms: None,
-            hlc_ms: None,
-            payload,
-          },
+          &RpcFrame::new(MsgKind::RespOk, SVC_KV, first.method_id, payload),
           true,
         )
         .await
@@ -259,12 +380,40 @@ pub struct KvRpcServer<D: UdpDriver, S> {
 }
 
 impl<D: UdpDriver + 'static, S: KvLocalStore + Clone + 'static> KvRpcServer<D, S> {
-  /// Builds a KV RPC server bound to `endpoint`.
+  /// Builds a KV RPC server bound to `endpoint` with default limits and idempotency table.
   pub fn new(endpoint: PlainEndpoint<D>, store: S) -> Self {
+    Self::with_limits(endpoint, store, ServerLimits::default())
+  }
+
+  /// Builds a KV RPC server with explicit [`ServerLimits`].
+  pub fn with_limits(endpoint: PlainEndpoint<D>, store: S, limits: ServerLimits) -> Self {
     Self {
-      server: RpcServer::new(endpoint),
+      server: RpcServer::with_limits(endpoint, limits),
       handler: KvRpcHandler::new(store),
     }
+  }
+
+  /// Builds a KV RPC server with explicit [`ServerLimits`] and [`IdemTable`].
+  pub fn with_limits_and_idem(
+    endpoint: PlainEndpoint<D>,
+    store: S,
+    limits: ServerLimits,
+    idem: IdemTable,
+  ) -> Self {
+    Self {
+      server: RpcServer::with_limits(endpoint, limits),
+      handler: KvRpcHandler::with_idem(store, idem),
+    }
+  }
+
+  /// Returns live admission, cancellation, and connection task counters.
+  pub fn metrics(&self) -> ServerMetrics {
+    self.server.metrics()
+  }
+
+  /// Returns the server-side idempotency table.
+  pub fn idem_table(&self) -> &IdemTable {
+    self.handler.idem_table()
   }
 
   /// Begins graceful hot-restart draining.

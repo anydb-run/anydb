@@ -26,6 +26,17 @@ pub const M_LIST_PAGE: u32 = 8;
 pub const M_PUT_STREAM: u32 = 9;
 /// Bidirectional chunked download stream with credit-based backpressure.
 pub const M_GET_STREAM: u32 = 10;
+/// `query_idem(idem_key) -> ObjIdemQueryResp`.
+pub const M_QUERY_IDEM: u32 = 11;
+
+/// Idempotency state: unknown or expired.
+pub const IDEM_UNKNOWN: u8 = 0;
+/// Idempotency state: first attempt currently executing.
+pub const IDEM_IN_FLIGHT: u8 = 1;
+/// Idempotency state: committed with success.
+pub const IDEM_DONE_OK: u8 = 2;
+/// Idempotency state: committed with deterministic error.
+pub const IDEM_DONE_ERR: u8 = 3;
 
 pub const ERR_NOT_FOUND: u16 = 1;
 pub const ERR_ALREADY_EXISTS: u16 = 2;
@@ -341,4 +352,22 @@ pub fn decode_obj_err(code: u16, msg: &str) -> ObjErr {
     ERR_BACKEND => ObjErr::Backend(msg.into()),
     _ => ObjErr::Protocol(format!("unknown obj error code {code}: {msg}").into()),
   }
+}
+
+/// Request message for `M_QUERY_IDEM`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct ObjIdemQueryReq {
+  /// Idempotency key to inspect.
+  pub idem_key: u64,
+}
+
+/// Response message for `M_QUERY_IDEM`.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct ObjIdemQueryResp {
+  /// Lifecycle state (`IDEM_UNKNOWN` / `IDEM_IN_FLIGHT` / `IDEM_DONE_OK` / `IDEM_DONE_ERR`).
+  pub state: u8,
+  /// Status code when `state == IDEM_DONE_ERR`.
+  pub err_code: u16,
+  /// Error detail when `state == IDEM_DONE_ERR`.
+  pub err_msg: String,
 }

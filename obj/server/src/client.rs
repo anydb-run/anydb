@@ -8,15 +8,18 @@ use anydb_obj_api::{
 };
 use crc32fast::Hasher as Crc32;
 use hio_quic_plain::PlainStream;
-use hio_rpc::{MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame, write_frame};
+use hio_rpc::{
+  CallBudget, CallOpts, MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame,
+  write_frame,
+};
 use hio_trait::UdpDriver;
 
 use crate::proto::{
-  BytesResp, DeleteResp, FenceReq, FenceResp, GetChunkMsg, GetEndMsg, GetStreamInitMsg, KeyReq,
-  ListPageReqMsg, ListPageRespMsg, ListReq, ListResp, M_DELETE, M_FENCE_EPOCH, M_GET,
-  M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM, M_RANGE_READ, MetaMsg,
-  PutChunkMsg, PutCommitMsg, PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg,
-  decode_obj_err,
+  BytesResp, DeleteResp, FenceReq, FenceResp, GetChunkMsg, GetEndMsg, GetStreamInitMsg,
+  IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, ListReq, ListResp, M_DELETE,
+  M_FENCE_EPOCH, M_GET, M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM,
+  M_QUERY_IDEM, M_RANGE_READ, MetaMsg, ObjIdemQueryReq, ObjIdemQueryResp, PutChunkMsg,
+  PutCommitMsg, PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg, decode_obj_err,
 };
 
 enum Target<D: UdpDriver, S> {
@@ -33,6 +36,7 @@ pub struct PeerObjClient<D: UdpDriver, S> {
   short_circuit_cnt: Cell<u64>,
   remote_rpc_cnt: Cell<u64>,
   peak_inflight: Cell<usize>,
+  next_idem: Cell<u64>,
 }
 
 impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
@@ -43,6 +47,7 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
       short_circuit_cnt: Cell::new(0),
       remote_rpc_cnt: Cell::new(0),
       peak_inflight: Cell::new(0),
+      next_idem: Cell::new(1),
     }
   }
 
@@ -53,6 +58,71 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
       short_circuit_cnt: Cell::new(0),
       remote_rpc_cnt: Cell::new(0),
       peak_inflight: Cell::new(0),
+      next_idem: Cell::new(1),
+    }
+  }
+
+  fn alloc_idem_key(&self) -> u64 {
+    let key = self.next_idem.get();
+    self.next_idem.set(key.wrapping_add(1).max(1));
+    key
+  }
+
+  /// Writes an object using an explicit idempotency key for safe deduplication.
+  pub async fn put_with_idem(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    mode: PutMode,
+    idem_key: u64,
+  ) -> ObjResult<ObjMeta> {
+    if data.len() > MAX_SMALL_OBJ_BYTE {
+      return Err(ObjErr::PayloadTooLarge {
+        limit: MAX_SMALL_OBJ_BYTE,
+        actual: data.len(),
+      });
+    }
+    match &self.target {
+      Target::Local(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.put(key, data, mode).await
+      }
+      Target::Remote { client, timeout } => {
+        self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+        let req = PutReq::from_args(key, data, &mode);
+        let meta: MetaMsg = client
+          .unary_with_opts(
+            SVC_OBJ,
+            M_PUT,
+            &req,
+            CallOpts::default()
+              .with_timeout(*timeout)
+              .with_idem_key(idem_key),
+          )
+          .await
+          .map_err(map_err)?;
+        meta.into_meta()
+      }
+    }
+  }
+
+  /// Queries the terminal outcome of a previously submitted idempotent write.
+  pub async fn query_idem(&self, idem_key: u64) -> ObjResult<ObjIdemQueryResp> {
+    match &self.target {
+      Target::Local(_) => Ok(ObjIdemQueryResp {
+        state: IDEM_UNKNOWN,
+        err_code: 0,
+        err_msg: String::new(),
+      }),
+      Target::Remote { client, timeout } => client
+        .unary(
+          SVC_OBJ,
+          M_QUERY_IDEM,
+          &ObjIdemQueryReq { idem_key },
+          Some(*timeout),
+        )
+        .await
+        .map_err(map_err),
     }
   }
 
@@ -74,27 +144,9 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
 
 impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
   async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
-    if data.len() > MAX_SMALL_OBJ_BYTE {
-      return Err(ObjErr::PayloadTooLarge {
-        limit: MAX_SMALL_OBJ_BYTE,
-        actual: data.len(),
-      });
-    }
-    match &self.target {
-      Target::Local(s) => {
-        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
-        s.put(key, data, mode).await
-      }
-      Target::Remote { client, timeout } => {
-        self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-        let req = PutReq::from_args(key, data, &mode);
-        let meta: MetaMsg = client
-          .unary(SVC_OBJ, M_PUT, &req, Some(*timeout))
-          .await
-          .map_err(map_err)?;
-        meta.into_meta()
-      }
-    }
+    self
+      .put_with_idem(key, data, mode, self.alloc_idem_key())
+      .await
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
@@ -171,7 +223,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
           key: key.as_str().to_owned(),
         };
         let resp: DeleteResp = client
-          .unary(SVC_OBJ, M_DELETE, &req, Some(*timeout))
+          .unary_with_opts(
+            SVC_OBJ,
+            M_DELETE,
+            &req,
+            CallOpts::default()
+              .with_timeout(*timeout)
+              .with_idem_key(self.alloc_idem_key()),
+          )
           .await
           .map_err(map_err)?;
         Ok(resp.deleted)
@@ -217,7 +276,14 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
           epoch: epoch.0,
         };
         let resp: FenceResp = client
-          .unary(SVC_OBJ, M_FENCE_EPOCH, &req, Some(*timeout))
+          .unary_with_opts(
+            SVC_OBJ,
+            M_FENCE_EPOCH,
+            &req,
+            CallOpts::default()
+              .with_timeout(*timeout)
+              .with_idem_key(self.alloc_idem_key()),
+          )
           .await
           .map_err(map_err)?;
         Ok(Epoch(resp.epoch))
@@ -274,8 +340,12 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.put_stream(init, next_chunk).await
       }
-      Target::Remote { client, .. } => {
+      Target::Remote { client, timeout } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+        let budget = CallBudget::from_timeout(*timeout);
+        let Some(rem_ms) = budget.remaining_ms() else {
+          return Err(ObjErr::Backend("rpc timeout".into()));
+        };
         let mut stream = client.open_stream().map_err(map_err)?;
         let init_msg = PutStreamInitMsg::from_args(
           &init.key,
@@ -283,7 +353,7 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
           init.chunk_byte,
           init.max_inflight,
         );
-        write_item(&mut stream, M_PUT_STREAM, &init_msg, false).await?;
+        write_item_with_timeout(&mut stream, M_PUT_STREAM, &init_msg, false, Some(rem_ms)).await?;
 
         let first = read_frame(&mut stream)
           .await
@@ -313,7 +383,15 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         let mut hasher = Crc32::new();
 
         loop {
+          if budget.is_expired() {
+            let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+            return Err(ObjErr::Backend("rpc timeout".into()));
+          }
           while credit == 0 {
+            if budget.is_expired() {
+              let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+              return Err(ObjErr::Backend("rpc timeout".into()));
+            }
             let ctrl = read_frame(&mut stream)
               .await
               .map_err(map_err)?
@@ -376,15 +454,7 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
               let payload = encode_msg(&commit).map_err(map_err)?;
               write_frame(
                 &mut stream,
-                &RpcFrame {
-                  kind: MsgKind::StreamEnd,
-                  service_id: SVC_OBJ,
-                  method_id: M_PUT_STREAM,
-                  err_code: 0,
-                  deadline_ms: None,
-                  hlc_ms: None,
-                  payload,
-                },
+                &RpcFrame::new(MsgKind::StreamEnd, SVC_OBJ, M_PUT_STREAM, payload),
                 true,
               )
               .await
@@ -444,8 +514,12 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
         s.get_stream(req, on_chunk).await
       }
-      Target::Remote { client, .. } => {
+      Target::Remote { client, timeout } => {
         self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+        let budget = CallBudget::from_timeout(*timeout);
+        let Some(rem_ms) = budget.remaining_ms() else {
+          return Err(ObjErr::Backend("rpc timeout".into()));
+        };
         let mut stream = client.open_stream().map_err(map_err)?;
         let (has_range, off, len) = match req.range {
           Some(r) => (true, r.off, r.len),
@@ -459,7 +533,7 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
           chunk_byte: req.chunk_byte as u32,
           max_inflight: req.max_inflight as u8,
         };
-        write_item(&mut stream, M_GET_STREAM, &init_msg, false).await?;
+        write_item_with_timeout(&mut stream, M_GET_STREAM, &init_msg, false, Some(rem_ms)).await?;
 
         let credit_batch = (req.max_inflight / 2).max(1);
         let mut expected_seq = 0_u64;
@@ -467,6 +541,10 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         let mut unacked = 0_usize;
 
         loop {
+          if budget.is_expired() {
+            let _ = client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
+            return Err(ObjErr::Backend("rpc timeout".into()));
+          }
           let frame = read_frame(&mut stream)
             .await
             .map_err(map_err)?
@@ -495,7 +573,10 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
               }
               unacked += 1;
               if unacked >= credit_batch {
-                write_item(
+                // Server may finish sending all chunks and close its receive half
+                // before the final credit grant arrives; keep reading to observe
+                // `StreamEnd` or `RespErr`.
+                if let Err(err) = write_item(
                   &mut stream,
                   M_GET_STREAM,
                   &StreamCreditMsg {
@@ -503,7 +584,11 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
                   },
                   false,
                 )
-                .await?;
+                .await
+                  && !matches!(err, ObjErr::Cancelled)
+                {
+                  return Err(err);
+                }
                 unacked = 0;
               }
             }
@@ -528,18 +613,20 @@ async fn write_item<D: UdpDriver + 'static, T: icode::Encode>(
   msg: &T,
   finish: bool,
 ) -> ObjResult<()> {
+  write_item_with_timeout(stream, method_id, msg, finish, None).await
+}
+
+async fn write_item_with_timeout<D: UdpDriver + 'static, T: icode::Encode>(
+  stream: &mut PlainStream<D>,
+  method_id: u32,
+  msg: &T,
+  finish: bool,
+  timeout_ms: Option<u64>,
+) -> ObjResult<()> {
   let payload = encode_msg(msg).map_err(map_err)?;
   write_frame(
     stream,
-    &RpcFrame {
-      kind: MsgKind::StreamItem,
-      service_id: SVC_OBJ,
-      method_id,
-      err_code: 0,
-      deadline_ms: None,
-      hlc_ms: None,
-      payload,
-    },
+    &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, method_id, payload).with_timeout_ms(timeout_ms),
     finish,
   )
   .await
@@ -548,6 +635,7 @@ async fn write_item<D: UdpDriver + 'static, T: icode::Encode>(
 
 fn map_err(err: RpcErr) -> ObjErr {
   match err {
+    RpcErr::Canceled => ObjErr::Cancelled,
     RpcErr::Status { code, msg } => decode_obj_err(code, &msg),
     other => ObjErr::Backend(other.to_string().into()),
   }
