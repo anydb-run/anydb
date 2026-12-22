@@ -534,23 +534,42 @@ const REMOTE_BASE = 'https://atomgit.com/anydb/',
     })
     return fail_li
   },
+  // One wave per directory depth: a repository is checked out only after every
+  // repository that owns one of its parent directories, so an embedded
+  // repository never appears before the repository around it.
   entriesWaveSync = async (
     entry_li,
     root_dir,
     remote_base,
     mode = DEFAULT_MODE
   ) => {
-    const top_li = entry_li.filter((pair) => !pair[REPO_LOCAL].includes('/')),
-      nested_li = entry_li.filter((pair) => pair[REPO_LOCAL].includes('/')),
-      fail_li = []
-    // Sync top-level repos before nested repos so parent directories exist first.
-    if (top_li.length > 0) {
-      fail_li.push(...(await batchSync(top_li, root_dir, remote_base, mode)))
+    const by_depth = new Map()
+    for (const pair of entry_li) {
+      const depth = pair[REPO_LOCAL].split('/').length - 1
+      if (!by_depth.has(depth)) by_depth.set(depth, [])
+      by_depth.get(depth).push(pair)
     }
-    if (nested_li.length > 0) {
-      fail_li.push(...(await batchSync(nested_li, root_dir, remote_base, mode)))
+    const fail_li = []
+    for (const depth of [...by_depth.keys()].sort((a, b) => a - b)) {
+      fail_li.push(
+        ...(await batchSync(by_depth.get(depth), root_dir, remote_base, mode))
+      )
     }
     return fail_li
+  },
+  // Sync an explicit entry list: the public entry passes the registry read
+  // from its own root, the private outer entry composes public, issue and
+  // other repositories before calling this.
+  syncEntries = async (
+    entry_li,
+    root_dir = ROOT,
+    remote_base = REMOTE_BASE,
+    mode = DEFAULT_MODE
+  ) => {
+    await gitSshLoad(root_dir)
+    const fail_li = await entriesWaveSync(entry_li, root_dir, remote_base, mode)
+    if (fail_li.length > 0) throw [ERR_SYNC_FAIL, fail_li]
+    return entry_li.map((pair) => pair[REPO_LOCAL])
   },
   // Resolve a command line name against the registry. Exact local path wins,
   // then exact remote name, then a local directory prefix, then an unambiguous
@@ -588,6 +607,7 @@ const REMOTE_BASE = 'https://atomgit.com/anydb/',
 
 export const ERR_SYNC_FAIL = 1,
   repoFilter = repoFilterResolve,
+  syncEntryAll = syncEntries,
   GIT_BUSY_LI = [
     'rebase-merge',
     'rebase-apply',
