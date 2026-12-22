@@ -3,8 +3,8 @@
 use core::{mem::size_of, num::NonZeroU32, slice};
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
-  TableId, TierPolicy,
+  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy,
 };
 use hipstr::LocalHipStr;
 use zerocopy::{
@@ -617,18 +617,6 @@ impl TableMeta {
   /// of treating a malformed descriptor as a keyless `IntHandle` table.
   pub fn try_handle_kind(&self) -> Result<HandleKind> {
     self.handle_layout().map(|layout| layout.handle_kind())
-  }
-
-  /// Physical row-handle form kept for the out-of-scope optimizer caller
-  /// (`sql/plan/src/opt/index_merge/branch.rs`).
-  ///
-  /// Storage, DML and new callers must use [`Self::handle_layout`] or
-  /// [`Self::try_handle_kind`].
-  pub fn handle_kind(&self) -> HandleKind {
-    let Ok(layout) = self.handle_layout() else {
-      return HandleKind::IntHandle;
-    };
-    layout.handle_kind()
   }
 
   /// Looks up one column by identifier.

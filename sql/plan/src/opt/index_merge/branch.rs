@@ -214,8 +214,9 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
   let matched_len = eq_prefix_len + usize::from(range_after_prefix);
   let key_col_li = pk_cols[..matched_len.min(pk_cols.len())].to_vec();
   // `TableStore::row_span` prepends `cached_row_prefix`, so PK branch bounds
-  // stay bare handle bounds.
-  let int_handle = meta.handle_kind() == HandleKind::IntHandle;
+  // stay bare handle bounds. A malformed primary-key descriptor has no
+  // trustworthy key layout, so the branch is skipped rather than guessed.
+  let int_handle = matches!(meta.try_handle_kind(), Ok(HandleKind::IntHandle));
 
   if int_handle {
     // IntHandle table keys use raw big-endian `encode_i64` without type tags.
