@@ -4,7 +4,6 @@ use std::{
   io,
   path::{Path, PathBuf},
   rc::Rc,
-  thread,
   time::Duration,
 };
 
@@ -147,27 +146,20 @@ fn reload_reexec_failure_cancels_drain_and_stays_online() {
 }
 
 #[test]
-fn reload_success_waits_for_inflight_guard_and_invokes_handoff() {
+fn reload_success_begins_drain_and_invokes_handoff() {
   let mock = MockReload::with_signal(Signal::Reload);
   let ctrl = ReloadController::new(mock.clone(), sample_cfg(Duration::from_millis(500)));
-  let guard = ctrl.gate().enter().expect("gate starts open");
-  let saw_zero = Cell::new(false);
+  let _guard = ctrl.gate().enter().expect("gate starts open");
+  let saw_in_flight = Cell::new(0);
 
-  let outcome = thread::scope(|scope| {
-    let releaser = scope.spawn(move || {
-      thread::sleep(Duration::from_millis(20));
-      drop(guard);
-    });
-    let res = ctrl.poll_once(|| {
-      saw_zero.set(ctrl.gate().in_flight() == 0);
-      Ok(())
-    });
-    releaser.join().unwrap();
-    res
+  let outcome = ctrl.poll_once(|| {
+    saw_in_flight.set(ctrl.gate().in_flight());
+    Ok(())
   });
 
   assert_eq!(outcome, ReloadOutcome::Reloaded);
-  assert!(saw_zero.get());
+  assert_eq!(saw_in_flight.get(), 1);
+  assert!(ctrl.gate().is_draining());
   let state = mock.state.borrow();
   assert_eq!(state.reexec_li.len(), 1);
   assert_eq!(state.reexec_li[0].0, PathBuf::from("/opt/bin/anydbd"));

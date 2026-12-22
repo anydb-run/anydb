@@ -98,7 +98,6 @@ impl<R: GracefulReload> ReloadController<R> {
       None => ReloadOutcome::Idle,
       Some(Signal::Reload) => match self.backend.reload_with_drain(
         &self.gate,
-        self.cfg.drain_timeout,
         &self.cfg.bin_path,
         &self.cfg.arg_li,
         prepare_handoff,
@@ -107,9 +106,7 @@ impl<R: GracefulReload> ReloadController<R> {
         Err(err) => ReloadOutcome::ReloadAborted(err.to_string().into()),
       },
       Some(Signal::Shutdown) => {
-        let _ = self
-          .backend
-          .shutdown_with_drain(&self.gate, self.cfg.drain_timeout);
+        let _ = self.backend.shutdown_with_drain(&self.gate);
         ReloadOutcome::Shutdown
       }
     }

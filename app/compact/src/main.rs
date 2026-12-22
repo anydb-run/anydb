@@ -117,12 +117,11 @@ fn run_main() -> ExitCode {
   // Poll lifecycle signals until graceful shutdown or in-place binary reload.
   loop {
     let wait_ms = cfg.poll_ms.clamp(10, 200);
-    let drain_timeout = Duration::from_millis(cfg.lease_timeout_ms);
     if let Some(sig) = reload.take_signal() {
       match sig {
         Signal::Reload => {
           let mut next_cfg = None;
-          let res = reload.reload_with_drain(&gate, drain_timeout, &bin_path, &orig_arg_li, || {
+          let res = reload.reload_with_drain(&gate, &bin_path, &orig_arg_li, || {
             next_cfg = Some(load_config(&cfg_path).map_err(|e| io::Error::other(e.to_string()))?);
             Ok(())
           });
@@ -135,7 +134,7 @@ fn run_main() -> ExitCode {
           }
         }
         Signal::Shutdown => {
-          let _ = reload.shutdown_with_drain(&gate, drain_timeout);
+          let _ = reload.shutdown_with_drain(&gate);
           return ExitCode::SUCCESS;
         }
       }

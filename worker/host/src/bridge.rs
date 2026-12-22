@@ -75,7 +75,7 @@ impl<S: ObjStore + ObjListPaginated> ObjHostAdapter<S> {
       key: Box::from(rel),
       size_byte: meta.size_byte,
       etag: meta.etag,
-      crc32c: meta.crc32c,
+      crc32c: meta.checksum.value,
       version: meta.version,
       range,
     })

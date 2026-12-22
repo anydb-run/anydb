@@ -1988,9 +1988,9 @@ dependencies = [
 
 [[package]]
 name = "ec_simd"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626453d82687b6f0723e7d681114046634aec941acb830ae0213df7b5a8a9172"
+checksum = "1e0119f3c02edcaafda63fbcb5437ef841257a4fca5985aea5e825419e4de01e"
 dependencies = [
  "fearless_simd",
  "thiserror",
@@ -4046,9 +4046,9 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "sd_reload"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb451266aaaa03f50b07325e7ff2e2eb856720d5a99fa3fcc1add792402c7a64"
+checksum = "6a8d636f3b6c15f5241f23a9413c1f3548fa44e05412f462851abacb16b15f4d"
 dependencies = [
  "libc",
  "log",
