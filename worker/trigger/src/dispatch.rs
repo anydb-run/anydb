@@ -1,8 +1,8 @@
 //! Zero-HTTP in-process trigger dispatcher with O(B) grouping, strict batching, and error ordering.
 
+use anydb_spi_type::{EngineId, TenantId};
 use std::{future::Future, mem};
 
-use anydb_spi_tenant::{EngineId, TenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome};
 use ihash::{HashMap, HashMapExt};
 

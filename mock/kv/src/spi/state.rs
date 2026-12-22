@@ -12,7 +12,7 @@ use anydb_spi_kv::{
   CdcEvent, CdcOp, CommitMode, KeyRange, KvErr, KvPair, KvResult, LockMode, TenantUsage,
   WriteCond, WriteItem, WriteOp,
 };
-use hio::yield_now;
+use hio_exec::yield_now;
 use hlc_clock::HlcTs;
 use ihash::HashSet;
 use smallvec::SmallVec;

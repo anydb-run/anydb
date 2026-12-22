@@ -7,7 +7,9 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_cache::{MockAdmissionPicker, MockCacheCfg, MockCacheFault, MockHybridCache};
+use anydb_mock_cache::{
+  MockAdmissionPicker, MockCacheCfg, MockCacheFault, MockHybridCache, conformance,
+};
 use anydb_spi_cache::{
   AdmissionPicker, AdmitDecision, BLOCK_KEY_LEN, BlockCache, BlockKey, BlockKind, BlockLoader,
   CacheErr, CacheHint, CacheResult, MAX_BLOCK_BYTE, MIN_BLOCK_BYTE,
@@ -362,4 +364,12 @@ fn singleflight_leader_failure_wakes_follower_cleanly() {
   };
   assert_eq!(recovered.as_slice(), &[0x33; 4096]);
   assert_eq!(retry_loader.calls.get(), 1);
+}
+
+#[test]
+fn block_cache_conformance_suite() {
+  let cache = MockHybridCache::default();
+  let key = make_key(9, 4, 0, 4096, BlockKind::Data);
+  let data = vec![0xab; 4096];
+  drive(conformance::verify_block_cache(&cache, key, &data)).unwrap();
 }

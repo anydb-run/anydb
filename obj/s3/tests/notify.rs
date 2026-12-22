@@ -4,10 +4,8 @@ use anydb_obj_s3::{
   EVENT_OBJECT_REMOVED_DELETE,
 };
 use anydb_tenant::TenantPlane;
-use anydb_spi_tenant::{
-  AuthSession, CapMask, EngineId, EngineMask, EventEmitSpi, EventScope, PrincipalId, TenantId,
-  TriggerCtx,
-};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+use anydb_spi_tenant::{AuthSession, CapMask, EventEmitSpi, EventScope, TriggerCtx};
 
 #[hio::test]
 async fn bucket_notification_projects_into_trigger_rules() {

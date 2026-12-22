@@ -1,6 +1,6 @@
 //! Trigger event envelope and unified summary error record.
 
-use anydb_spi_tenant::{EngineId, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
 use hlc_clock::HlcTs;
 
 /// Trigger envelope delivered to a worker runtime.

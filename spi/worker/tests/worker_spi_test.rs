@@ -1,3 +1,4 @@
+use anydb_spi_type::{EngineId, TenantId};
 use std::{
   future::Future,
   mem::size_of,
@@ -8,7 +9,7 @@ use std::{
 
 use anydb_mock_worker::NoopWorkerHost;
 use anydb_spi_obj::{PutMode, RangeSpec};
-use anydb_spi_tenant::{EngineId, TenantId};
+
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, EmailBinding, EmailBindingSpec, EmailBlobRef,
   EngineStats, ErrorRecord, FnPath, InboundEmailAction, InboundEmailEvent,

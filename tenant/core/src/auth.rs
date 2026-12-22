@@ -1,9 +1,10 @@
 //! Per-core tenant authentication and resource authorization.
 
 use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_type::{PrincipalId, ResourceId, TenantId};
 use anydb_spi_tenant::{
-  AuthReq, AuthSession, CapMask, ConnLease, PrincipalId, ResourceId, TenantAuthSpi, TenantGate,
-  TenantId, TriggerCtx,
+  AuthReq, AuthSession, CapMask, ConnLease, Error as SpiError, Result as SpiResult, TenantAuthSpi,
+  TenantGate, TriggerCtx,
 };
 
 use crate::{
@@ -12,15 +13,26 @@ use crate::{
   plane::TenantPlane,
 };
 
-impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
-  type Err = Error;
+fn to_spi_err(err: Error) -> SpiError {
+  match err {
+    Error::Spi(inner) => inner,
+    Error::Conflict => SpiError::Conflict,
+    Error::NotFound => SpiError::NotFound,
+    Error::GateBlocked => SpiError::GateBlocked,
+    Error::PermissionDenied => SpiError::PermissionDenied,
+    Error::InvalidRow(reason) => SpiError::InvalidRow(Box::from(reason)),
+    Error::Unsupported(reason) => SpiError::InvalidArgument(reason),
+    other => SpiError::Backend(other.to_string().into_boxed_str()),
+  }
+}
 
+impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
   fn check_gate(&self, tenant_id: TenantId) -> TenantGate {
     self.cached_gate(tenant_id)
   }
 
-  async fn authenticate(&self, req: &AuthReq<'_>) -> Result<Option<AuthSession>> {
-    let Some(tenant_id) = self.resolve_tenant(req).await? else {
+  async fn authenticate(&self, req: &AuthReq<'_>) -> SpiResult<Option<AuthSession>> {
+    let Some(tenant_id) = self.resolve_tenant(req).await.map_err(to_spi_err)? else {
       return Ok(None);
     };
     let gate = self.cached_gate(tenant_id);
@@ -29,7 +41,8 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     }
     let Some(principal) = self
       .principal_by_name(tenant_id, req.principal_name)
-      .await?
+      .await
+      .map_err(to_spi_err)?
     else {
       return Ok(None);
     };
@@ -38,7 +51,8 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     }
     let cred_li = self
       .credentials_of(tenant_id, principal.principal_id, req.engine_id)
-      .await?;
+      .await
+      .map_err(to_spi_err)?;
     let matched = cred_li.iter().any(|cred| {
       cred.enabled && cred.kind == req.credential_kind && ct_eq(&cred.secret, req.credential)
     });
@@ -46,7 +60,7 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
       return Ok(None);
     }
     let Some(principal_id) = PrincipalId::new(principal.principal_id) else {
-      return Err(Error::InvalidRow("zero principal id"));
+      return Err(SpiError::InvalidRow(Box::from("zero principal id")));
     };
     Ok(Some(AuthSession {
       tenant_id,
@@ -63,11 +77,15 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     session: &AuthSession,
     resource_id: ResourceId,
     cap: CapMask,
-  ) -> Result<bool> {
-    let Some(tenant_id) = self.resource_tenant(resource_id.get()).await? else {
+  ) -> SpiResult<bool> {
+    let Some(tenant_id) = self
+      .resource_tenant(resource_id.get())
+      .await
+      .map_err(to_spi_err)?
+    else {
       return Ok(false);
     };
-    let Some(meta) = self.load_tenant(tenant_id).await? else {
+    let Some(meta) = self.load_tenant(tenant_id).await.map_err(to_spi_err)? else {
       return Ok(false);
     };
     if tenant_id != session.tenant_id && !(session.is_system && meta.managed_by(session.tenant_id))
@@ -79,14 +97,15 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     }
     let Some(grant) = self
       .get_grant(tenant_id, resource_id.get(), session.principal_id.get())
-      .await?
+      .await
+      .map_err(to_spi_err)?
     else {
       return Ok(false);
     };
     Ok(CapMask::from_raw(grant.cap_mask).contains(cap))
   }
 
-  async fn acquire_lease(&self, session: &AuthSession) -> Result<ConnLease> {
+  async fn acquire_lease(&self, session: &AuthSession) -> SpiResult<ConnLease> {
     let seq = self.lease_seq.get();
     self.lease_seq.set(seq.saturating_add(1));
     Ok(ConnLease::new(
@@ -97,7 +116,7 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     ))
   }
 
-  async fn release_lease(&self, _lease: ConnLease) -> Result<()> {
+  async fn release_lease(&self, _lease: ConnLease) -> SpiResult<()> {
     Ok(())
   }
 }

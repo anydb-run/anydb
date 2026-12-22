@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod conformance;
+
 use std::cell::RefCell;
 
 use anydb_spi_compact::{

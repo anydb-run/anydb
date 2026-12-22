@@ -7,8 +7,8 @@ use std::{
 };
 
 use anydb_mock_net::{
-  HookEvent, MemCoreHook, MemDuplexConn, MemIdleSession, MemTlsWatcher, mem_duplex_pair,
-  mem_duplex_pair_with_abort,
+  HookEvent, MemCoreHook, MemDuplexConn, MemIdleSession, MemTlsWatcher, conformance,
+  mem_duplex_pair, mem_duplex_pair_with_abort,
 };
 use anydb_spi_net::{
   AlignedByteStream, AsyncByteStream, CoreHook, FrameCodec, IdleParkReq, IdleSessionSpi,
@@ -373,4 +373,60 @@ fn tls_watcher_hot_reload_and_close() {
     poll_once(closed_wait.as_mut()),
     Poll::Ready(Err(NetErr::Closed))
   ));
+}
+
+#[test]
+fn net_conformance_suite_passes() {
+  let abort = AbortSource::new();
+  let (mut left, mut right) = mem_duplex_pair(4, abort.token());
+  drive(conformance::check_async_byte_stream(
+    &mut left,
+    &mut right,
+    b"conformance-stream-payload",
+  ))
+  .unwrap();
+
+  let (mut aligned_left, mut aligned_right) = mem_duplex_pair(8, abort.token());
+  drive(conformance::check_aligned_byte_stream(
+    &mut aligned_left,
+    &mut aligned_right,
+    b"conformance-aligned-payload",
+  ))
+  .unwrap();
+
+  let mut codec = LenPrefixCodec { max_frame_len: 16 };
+  let frame_a = b"alpha".to_vec();
+  let frame_b = b"beta-gamma".to_vec();
+  let oversized = vec![0_u8; 32];
+  conformance::check_frame_codec(&mut codec, &frame_a, &frame_b, Some(&oversized)).unwrap();
+
+  let tenant_id = TenantId::new(9).unwrap();
+  let meta = IdleSlotMeta {
+    pid: 77,
+    tenant_id,
+    org_id: OrgId::new(5),
+    db_id: DatabaseId::new(2),
+    admitted: Tso::from_part(2000, 1),
+    deadline_ms: DeadlineMs::new(15_000),
+  };
+  let mut session = MemIdleSession::new(
+    meta,
+    15_000,
+    b"secret-ok".as_slice(),
+    b"state=warm".to_vec(),
+  );
+  conformance::check_idle_session(&mut session, b"secret-ok", b"secret-bad").unwrap();
+
+  let hook = MemCoreHook::new();
+  conformance::check_core_hook(&hook, 0).unwrap();
+
+  let watcher = MemTlsWatcher::new();
+  let snap = drive(conformance::check_tls_reload_watcher(&watcher, 0, || {
+    watcher
+      .rotate(b"cert-conf".as_slice(), ["h2".into()])
+      .map(|_| ())
+      .map_err(|err| Box::from(err.to_string()))
+  }))
+  .unwrap();
+  assert_eq!(snap.ver, 1);
 }

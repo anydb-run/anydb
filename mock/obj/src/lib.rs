@@ -1,5 +1,9 @@
 //! Deterministic in-memory [`ObjStore`] implementation for single-core tests.
 
+#![forbid(unsafe_code)]
+
+pub mod conformance;
+
 use std::{cell::RefCell, collections::BTreeMap, future::Future, rc::Rc};
 
 use ihash::{HashMap, HashMapExt, hash64};

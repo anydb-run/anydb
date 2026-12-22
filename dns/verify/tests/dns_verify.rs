@@ -17,7 +17,8 @@ use anydb_mail_core::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_tenant::{EngineId, EventEmitSpi, EventStageReq, EventTxnSink, TenantId, TriggerCtx};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{EventEmitSpi, EventStageReq, EventTxnSink, TriggerCtx};
 use v6pool::Prefix64;
 
 fn block_on<F: Future>(fut: F) -> F::Output {

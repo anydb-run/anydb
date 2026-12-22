@@ -53,6 +53,18 @@ pub enum Error {
   /// Generic invalid argument.
   #[error("invalid argument: {0}")]
   InvalidArgument(&'static str),
+  /// Tenant backend failure.
+  #[error("tenant backend error: {0}")]
+  Backend(Box<str>),
+  /// Tenant lease failure.
+  #[error("tenant lease error: {0}")]
+  Lease(Box<str>),
+  /// Caller cancelled the operation.
+  #[error("operation cancelled")]
+  Cancelled,
+  /// Operation exceeded its deadline.
+  #[error("operation timed out")]
+  Timeout,
 }
 
 const _: () = assert!(size_of::<Error>() <= 24);

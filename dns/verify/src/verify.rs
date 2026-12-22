@@ -10,10 +10,8 @@ use anydb_mail_core::{
   domain_global_value, encrypt_secret,
 };
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::{
-  EngineId, EventEmitSpi, EventInput, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq,
-  SysTableId, SysTableSpi, TenantId, TriggerCtx,
-};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TriggerCtx};
 use hio_dns::dns_wire::QType;
 use mail_auth_core::{DmarcPolicy, SPF_MAX_DNS_LOOKUP};
 use v6pool::Prefix64;

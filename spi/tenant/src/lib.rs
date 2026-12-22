@@ -1,18 +1,24 @@
 //! Minimal protocol-agnostic contracts shared by all anydb tenant engines.
 //!
-//! This crate intentionally depends only on `thiserror`: it carries no
-//! SQL, KV, network or serialization types, so built-in and third-party engines
-//! can implement the same authentication, resource provisioning and streaming
-//! control-plane table contracts without depending on the storage internals.
+//! Identifiers (`TenantId`, `PrincipalId`, `ResourceId`, `CredentialId`,
+//! `EngineId`, `EngineMask`) are sourced directly from `anydb_spi_type` with
+//! zero cross-crate re-exports.
 
+#![forbid(unsafe_code)]
+
+mod control;
 mod engine;
 mod error;
 mod event;
 mod gate;
-mod id;
+mod schema_id;
 mod session;
 mod table;
 
+pub use control::{
+  EngineAuthSpi, EngineLoginReq, LeasePlaneHost, LeaseRenewSpi, ResolvedLogin, SessionIdentity,
+  TenantDestroySpi, UsageSinkSpi,
+};
 pub use engine::{
   EngineAdapterSpi, EngineChain, EngineEnd, EngineHub, EngineLink, ProvisionReq, ProvisionRes,
   RetireReq, adapter_name, unsupported_provision,
@@ -23,7 +29,7 @@ pub use event::{
   MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
 };
 pub use gate::{AncestorPath, MAX_TENANT_DEPTH, TenantGate};
-pub use id::{CredentialId, EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
+pub use schema_id::sys_table_id;
 pub use session::{
   AuthReq, AuthSession, ConnLease, CredentialMode, CredentialPayload, TenantAuthSpi,
   one_engine_mask, scope_allows,

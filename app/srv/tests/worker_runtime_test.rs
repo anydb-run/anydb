@@ -14,10 +14,8 @@ use anydb_obj_s3::{BucketNotificationConfig, BucketNotificationRule, EVENT_OBJEC
 use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_tenant::{
-  AuthSession, CapMask, EngineId, EngineMask, EventEmitSpi, EventInput, EventScope, EventStageReq,
-  EventTxnSink, PrincipalId, SysTableId, TenantId, TriggerCtx,
-};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
+use anydb_spi_tenant::{AuthSession, CapMask, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, SysTableId, TriggerCtx};
 use anydb_spi_worker::{FnPath, TriggerEvent, WorkerMethod, WorkerReq};
 use anydb_srv::{
   admin::{

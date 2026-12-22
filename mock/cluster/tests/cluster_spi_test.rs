@@ -7,7 +7,8 @@ use core::{
 };
 
 use anydb_mock_cluster::{
-  CrashPoint, CrashableMemLog, MemConsensusDriver, MemLeaseMgr, MemTopoRouter, frame_checksum,
+  CrashPoint, CrashableMemLog, MemConsensusDriver, MemLeaseMgr, MemTopoRouter, conformance,
+  frame_checksum,
 };
 use anydb_spi_cluster::{
   ConsensusDriver, DriverErr, DurableLog, LeaseSpi, LogFrame, MemberInfo, MemberState,
@@ -425,4 +426,67 @@ fn topo_and_three_tier_route_priority() {
   poll_ready(router.clear_override(None, Some(shard))).unwrap();
   let (_, prio_fallback) = poll_ready(router.route_key(key)).unwrap();
   assert_eq!(prio_fallback, RoutePriority::DefaultHash);
+}
+
+#[test]
+fn cluster_conformance_suite() {
+  let mut log = CrashableMemLog::new();
+  let frame_li = [
+    make_frame(1, Epoch(1), b"entry-1"),
+    make_frame(2, Epoch(1), b"entry-2"),
+  ];
+  poll_ready(conformance::verify_durable_log(
+    &mut log,
+    &frame_li,
+    b"snap-v1",
+  ))
+  .unwrap();
+
+  let mut driver = MemConsensusDriver::new(
+    NodeId(1),
+    vec![NodeId(2), NodeId(3)],
+    Epoch(1),
+    true,
+    CrashableMemLog::new(),
+  );
+  poll_ready(conformance::verify_consensus_driver(
+    &mut driver,
+    NodeId(2),
+    b"cmd",
+  ))
+  .unwrap();
+
+  let mut lease_mgr = MemLeaseMgr::new();
+  poll_ready(conformance::verify_lease_spi(
+    &mut lease_mgr,
+    ShardId(7),
+    NodeId(1),
+    NodeId(2),
+  ))
+  .unwrap();
+
+  let mut router = MemTopoRouter::new(NodeId(1), 64);
+  router.upsert_member(make_member(1, MemberState::Active, 1));
+  router.upsert_member(make_member(2, MemberState::Active, 1));
+  router.upsert_member(make_member(3, MemberState::Active, 1));
+  poll_ready(conformance::verify_topo_spi(
+    &router,
+    NodeId(1),
+    NodeId(99),
+  ))
+  .unwrap();
+  let key = b"conf:route:item";
+  let shard = router.shard_for_key(key);
+  poll_ready(conformance::verify_route_spi(
+    &mut router,
+    conformance::RouteCase {
+      key,
+      prefix: b"conf:",
+      shard,
+      leader_a: NodeId(2),
+      leader_b: NodeId(3),
+      epoch: Epoch(2),
+    },
+  ))
+  .unwrap();
 }

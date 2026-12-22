@@ -74,7 +74,7 @@ fn load_bundle_from_obj(
       data,
     });
   }
-  let tid = anydb_spi_tenant::TenantId::new(tenant_id)
+  let tid = anydb_spi_type::TenantId::new(tenant_id)
     .ok_or_else(|| OpsCertErr::Deploy(Box::from("zero tenant_id")))?;
   let path = FnPath::parse_single(tid, name, Some(&manifest.etag))
     .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?;

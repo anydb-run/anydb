@@ -1,10 +1,8 @@
 //! Multi-engine resource directory, principals, credentials and grants.
 
 use anydb_sys_table::{IndexEntry, PutReq, WritePolicy};
-use anydb_spi_tenant::{
-  AuthSession, CapMask, CredentialMode, EngineChain, EngineHub, EngineId, ProvisionReq, ResourceId,
-  RetireReq, TenantId,
-};
+use anydb_spi_type::{EngineId, ResourceId, TenantId};
+use anydb_spi_tenant::{AuthSession, CapMask, CredentialMode, EngineChain, EngineHub, ProvisionReq, RetireReq};
 
 use crate::{
   error::{Error, Result},

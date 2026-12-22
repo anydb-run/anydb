@@ -1,7 +1,6 @@
 //! Cloudflare D1-style in-process SQL binding value and statement types.
 
-use anydb_spi_tenant::TenantId;
-
+use anydb_spi_type::TenantId;
 /// Metadata describing one database binding injected into `env.<BINDING>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbBindingSpec {

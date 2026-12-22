@@ -1,0 +1,24 @@
+[package]
+name = "anydb_mock_tenant"
+description = "Deterministic in-memory simulator and conformance suite for anydb_spi_tenant"
+keywords = ["anydb", "tenant", "mock", "testing"]
+categories = ["database", "development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
+hio_sync.workspace = true
+ihash.workspace = true
+
+[dev-dependencies]
+hio_exec.workspace = true
+hio_trait.workspace = true

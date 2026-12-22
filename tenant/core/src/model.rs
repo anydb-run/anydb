@@ -2,7 +2,8 @@
 
 use core::fmt;
 
-use anydb_spi_tenant::{AncestorPath, EngineMask, TenantGate, TenantId, TriggerCtx};
+use anydb_spi_type::{EngineMask, TenantId};
+use anydb_spi_tenant::{AncestorPath, TenantGate, TriggerCtx};
 
 use crate::error::{Error, Result};
 
@@ -359,7 +360,7 @@ pub struct UsageRecord {
 pub fn envelope_for_rule(
   origin_tenant_id: TenantId,
   runner_tenant_id: TenantId,
-  engine_id: anydb_spi_tenant::EngineId,
+  engine_id: anydb_spi_type::EngineId,
   input: &anydb_spi_tenant::EventInput,
   ctx: TriggerCtx,
   commit_ts: u64,

@@ -16,10 +16,8 @@ use anydb_mail_core::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_tenant::{
-  AuthSession, CapMask, EngineAdapterSpi, EngineHub, EngineId, EngineMask, PrincipalId,
-  SysRowCursor, SysTableId, SysTableSpi,
-};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId};
+use anydb_spi_tenant::{AuthSession, CapMask, EngineAdapterSpi, EngineHub, SysRowCursor, SysTableId, SysTableSpi};
 use anydb_tenant::{ResourceArgs, TenantPlane};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -33,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant(raw: u64) -> anydb_spi_tenant::TenantId {
-  anydb_spi_tenant::TenantId::new(raw).expect("non-zero tenant")
+fn tenant(raw: u64) -> anydb_spi_type::TenantId {
+  anydb_spi_type::TenantId::new(raw).expect("non-zero tenant")
 }
 
 fn plane() -> MailPlane<MemKvStore, MemObjStore> {

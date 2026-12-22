@@ -1,6 +1,6 @@
 //! Event scope, causal trigger context and inline payload envelopes.
 
-use crate::{EngineId, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
 
 /// Maximum inline event payload size.
 pub const MAX_INLINE_PAYLOAD_BYTE: usize = 16 * 1024;

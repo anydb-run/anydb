@@ -2,7 +2,8 @@
 
 use anydb_spi_kv::KvStore;
 use anydb_tenant::{RuleArgs, TenantPlane, TriggerRuleRecord};
-use anydb_spi_tenant::{AuthSession, EngineId, EventScope, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{AuthSession, EventScope};
 
 use crate::error::{Error, Result};
 

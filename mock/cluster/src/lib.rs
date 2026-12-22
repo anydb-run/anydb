@@ -6,6 +6,7 @@
 //! power-loss crash points, torn WAL tails, lease preemption, network
 //! partitions, self-fencing fail-stop, and leader step-down.
 
+pub mod conformance;
 mod consensus;
 mod lease;
 mod log;

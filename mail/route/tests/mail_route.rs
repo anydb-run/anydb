@@ -18,7 +18,8 @@ use anydb_mail_route::{
 };
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi};
 
 const IP_NT: &str = r#"
 host_name: c-us-01

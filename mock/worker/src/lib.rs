@@ -2,6 +2,10 @@
 //! email bindings, and every host capability are rejected so isolated tests can
 //! wire the worker host without IO.
 
+#![forbid(unsafe_code)]
+
+pub mod conformance;
+
 use std::time::Duration;
 
 use anydb_spi_obj::ObjMeta;

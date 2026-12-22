@@ -1,8 +1,7 @@
 //! Per-core `!Send` pluggable worker engine, bundle, and composed host traits.
 
+use anydb_spi_type::TenantId;
 use std::future::Future;
-
-use anydb_spi_tenant::TenantId;
 
 use crate::{
   email::{EmailBindingSpec, InboundEmailAction, InboundEmailEvent},

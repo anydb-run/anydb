@@ -4,7 +4,8 @@ use anydb_mail_core::{
   MailPlane, OUTBOX_DELIVERED, OUTBOX_FAILED, OUTBOX_LEASED, OUTBOX_PENDING, OutboxRecord,
 };
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError};
 
 use crate::error::{Error, Result};
 

@@ -1,6 +1,6 @@
 #![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 
-use anydb_spi_tenant::TenantId;
+use anydb_spi_type::TenantId;
 use anydb_spi_worker::{
   FnPath, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
 };

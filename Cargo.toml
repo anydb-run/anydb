@@ -96,6 +96,8 @@ members = [
   "mock/sql",
   "mock/obj",
   "mock/worker",
+  "mock/cron",
+  "mock/tenant",
   "dev/runtime_mock"
 ]
 
@@ -474,6 +476,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_mock_sql]
 path = "mock/sql"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mock_cron]
+path = "mock/cron"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mock_tenant]
+path = "mock/tenant"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_runtime_mock]

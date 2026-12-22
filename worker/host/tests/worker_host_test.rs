@@ -1,3 +1,4 @@
+use anydb_spi_type::TenantId;
 use std::{
   cell::Cell,
   net::Ipv4Addr,
@@ -9,7 +10,7 @@ use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{PutMode, RangeSpec};
-use anydb_spi_tenant::TenantId;
+
 use anydb_spi_worker::{
   DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
   ObjPutOpt, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,

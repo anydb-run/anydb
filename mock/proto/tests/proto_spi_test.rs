@@ -7,12 +7,12 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_proto::{DestroyOp, MockDestroyHost, MockEventEmit, MockModule};
+use anydb_mock_proto::{DestroyOp, MockDestroyHost, MockEventEmit, MockModule, conformance};
 use anydb_spi_net::NetErr;
 use anydb_spi_proto::{
   DestroyHost, EmptyModule, EventEmitSpi, ModuleChain, ProtoErr, ProtoEvent, ServerModuleSet,
 };
-use anydb_spi_rel::{StaticHandleLayout, TableKind, TableSchema};
+use anydb_spi_rel::{CdcMode, StaticHandleLayout, TableKind, TableSchema, WritePolicy};
 use anydb_spi_type::{
   ColId, ColSchema, DatabaseId, DeadlineMs, EngineId, ResourceId, SqlType, TableId, TenantId,
 };
@@ -42,6 +42,9 @@ const PG_SCHEMA_LI: &[TableSchema] = &[TableSchema {
   col_li: PG_COL_LI,
   handle: StaticHandleLayout::IntPk(ColId::new(1)),
   index_li: &[],
+  cdc_mode: CdcMode::Row,
+  write_policy: WritePolicy::ReadOnly,
+  hidden_col_li: &[],
 }];
 
 const VALKEY_COL_LI: &[ColSchema] = &[ColSchema {
@@ -60,6 +63,9 @@ const VALKEY_SCHEMA_LI: &[TableSchema] = &[
     col_li: VALKEY_COL_LI,
     handle: StaticHandleLayout::IntPk(ColId::new(1)),
     index_li: &[],
+    cdc_mode: CdcMode::Row,
+    write_policy: WritePolicy::ReadOnly,
+    hidden_col_li: &[],
   },
   TableSchema {
     table_id: TableId::new(201),
@@ -69,6 +75,9 @@ const VALKEY_SCHEMA_LI: &[TableSchema] = &[
     col_li: VALKEY_COL_LI,
     handle: StaticHandleLayout::IntPk(ColId::new(1)),
     index_li: &[],
+    cdc_mode: CdcMode::Row,
+    write_policy: WritePolicy::ReadOnly,
+    hidden_col_li: &[],
   },
 ];
 
@@ -169,5 +178,32 @@ fn event_emit_records_and_injects_fault() {
 
     emitter.emit(event.clone()).await.expect("emit ok");
     assert_eq!(emitter.event_li(), &[event]);
+  });
+}
+
+#[test]
+fn proto_conformance_suite_passes() {
+  let pg_mod = MockModule::<0>::new("pg", 5432, PG_SCHEMA_LI);
+  let vk_mod = MockModule::<3>::new("valkey", 6379, VALKEY_SCHEMA_LI);
+  let chain = EmptyModule.chain(pg_mod).chain(vk_mod);
+  conformance::check_server_module_set(&chain, EngineId::PG, EngineId::S3, 2, 3)
+    .expect("server module set conformance");
+
+  block_on(async {
+    let mut host = MockDestroyHost::new();
+    let tenant = TenantId::new(13).expect("non-zero tenant");
+    let db = DatabaseId::new(24);
+    let token = conformance::check_destroy_host(&mut host, tenant, db, DeadlineMs::new(5000))
+      .await
+      .expect("destroy host conformance");
+    assert!(token >= 1);
+
+    let mut emitter = MockEventEmit::new();
+    let res_id = ResourceId::new(77).expect("non-zero resource");
+    let event = ProtoEvent::new(tenant, EngineId::PG, res_id, "ddl", b"create".as_slice());
+    conformance::check_event_emit(&mut emitter, event)
+      .await
+      .expect("event emit conformance");
+    assert_eq!(emitter.event_li().len(), 2);
   });
 }

@@ -2,10 +2,8 @@
 
 use anydb_spi_kv::KvStore;
 use anydb_sys_table::{SysCursor, decode_stored, tenant_main_prefix};
-use anydb_spi_tenant::{
-  SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableId,
-  SysTableSpi, TableError, TableResult, TenantId,
-};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TableResult};
 
 use crate::platform::DnsPlane;
 

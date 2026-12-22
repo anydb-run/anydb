@@ -5,19 +5,20 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_rel::{MemRelEngine, decode_row, encode_row, shard_prefix_of};
+use anydb_mock_rel::{MemRelEngine, conformance, decode_row, encode_row, shard_prefix_of};
 use anydb_spi_rel::{
-  CdcBuf, ColumnMeta, DEFAULT_DDL_BATCH_ROW, DdlJobSpec, DdlJobState, Handle, HandleLayout,
-  IndexKind, IndexMeta, IndexState, OutboxItem, PartBound, PartitionDef, PartitionMeta,
-  PartitionStrategy, Predicate, RawRow, RelAutoId, RelCatalog, RelCdc, RelDdl, RelErr, RelFts,
-  RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint, RowBatch, RowBytes,
-  RowOp, RowRange, SchemaFence, SchemaState, ShardKey, TableKind, TableMeta, TsQuerySpec,
-  UniqueVerdict,
+  CdcBuf, ColumnMeta, DEFAULT_DDL_BATCH_ROW, DatabaseMeta, DdlJobSpec, DdlJobState, Handle,
+  HandleLayout, IndexKind, IndexMeta, IndexState, OutboxItem, PartBound, PartitionDef,
+  PartitionMeta, PartitionStrategy, Predicate, RawRow, RelAutoId, RelCatalog, RelCdc, RelDdl,
+  RelErr, RelFts, RelIndex, RelPartition, RelScan, RelTable, RelTxn, RelUniqueConstraint,
+  RowBatch, RowBytes, RowOp, RowRange, SchemaFence, SchemaState, ShardKey, TableKind, TableMeta,
+  TsQuerySpec, UniqueVerdict,
 };
 use anydb_spi_type::{
   ColId, CommitTs, DatabaseId, Datum, IndexId, OrgId, OwnedDatum, PartitionId, RowRef, SchemaId,
   SchemaVer, SqlType, TableId, TenantId,
 };
+use hlc_clock::HlcTs;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let waker = Waker::noop();
@@ -705,5 +706,77 @@ fn autoid_monotonicity_exhaustion_partition_and_colocation() {
       .expect_err("exhausted");
     assert_eq!(err, RelErr::AutoIdExhausted);
     txn.rollback().await.expect("rollback");
+  });
+}
+
+#[test]
+fn rel_conformance_suite() {
+  let engine = MemRelEngine::new();
+  let org_id = OrgId::new(1);
+  let db_id = DatabaseId::new(1);
+  let table_id = TableId::new(5001);
+  engine.register_database(DatabaseMeta {
+    org_id,
+    db_id,
+    name: "app".into(),
+    encoding: 6,
+    collate: "C".into(),
+    ctype: "C".into(),
+    is_template: false,
+    allow_conn: true,
+  });
+  let meta = user_table_meta(table_id, vec![ColId::new(1)]);
+  engine.register_table(meta);
+  let table = engine.table_handle(table_id).unwrap();
+  let shard_a = ShardKey::new(b"t1");
+  let shard_b = ShardKey::new(b"t2");
+  let handle = Handle::new(1i64.to_be_bytes());
+  let key_col_li = [Datum::Text("a@b.test")];
+
+  conformance::verify_rel_table(
+    &table,
+    &shard_a,
+    &shard_b,
+    &handle,
+    IndexId::new(1),
+    &key_col_li,
+  )
+  .unwrap();
+
+  block_on(async {
+    conformance::verify_rel_catalog(
+      &engine,
+      db_id,
+      org_id,
+      table_id,
+      "public",
+      "account",
+    )
+    .await
+    .unwrap();
+
+    let txn = engine
+      .begin(TenantId::ROOT, db_id, SchemaId::new(1), table_id)
+      .await
+      .unwrap();
+    let v1 = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("a@b.test".into())),
+      (ColId::new(3), OwnedDatum::Text("tag1".into())),
+      (ColId::new(4), OwnedDatum::Text("hello world".into())),
+    ]);
+    let v2 = encode_row(&[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Text("b@b.test".into())),
+      (ColId::new(3), OwnedDatum::Text("tag2".into())),
+      (ColId::new(4), OwnedDatum::Text("updated bio".into())),
+    ]);
+    conformance::verify_rel_txn_and_scan(txn, table_id, &shard_a, &handle, &v1, &v2)
+      .await
+      .unwrap();
+
+    conformance::verify_rel_cdc(&engine, CommitTs::new(HlcTs::new(0, 0)), 1_000, 16)
+      .await
+      .unwrap();
   });
 }

@@ -7,7 +7,8 @@ use anydb_sys_table::{
   StoredValue, ValueVer, decode_stored, decode_tenant_key, encode_stored, prefix_upper,
   tenant_main_prefix, tenant_row_key,
 };
-use anydb_spi_tenant::{EngineId, SysTableId, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::SysTableId;
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerResult};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};

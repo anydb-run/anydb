@@ -6,7 +6,8 @@ use std::{cell::RefCell, path::Path, pin::Pin};
 
 use anydb_dns_core::{DnsPlane, RecordRecord, ZoneRecord, zone_global_key};
 use anydb_spi_kv::{CdcEvent, KvStore};
-use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::SysTableId;
 use dns_wire::{RCode, RData, ResourceRecord};
 use hio_dns::{DnsQuery, DnsZoneReply, DnsZoneSpi};
 use s3fifo::S3Fifo;

@@ -4,8 +4,8 @@ use anydb_cron_sched::KvCronStore;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore};
-use anydb_spi_tenant::TenantId as WorkerTenantId;
-use anydb_spi_type::{Epoch, JobId, TenantId};
+
+use anydb_spi_type::{Epoch, JobId, TenantId, TenantId as WorkerTenantId};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerChunkKind, WorkerErr};
 use anydb_worker_deploy::{

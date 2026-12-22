@@ -4,7 +4,8 @@ use std::{future::Future, time::Duration};
 
 use anydb_spi_kv::{KeyRange, KvPair, WriteItem};
 use anydb_spi_obj::ObjMeta;
-use anydb_spi_tenant::{TenantId, TriggerCtx};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::TriggerCtx;
 
 use crate::{
   email::{EmailBlobRef, OutboundEmailReq, OutboundEmailRes},

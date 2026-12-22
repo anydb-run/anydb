@@ -1,7 +1,8 @@
 //! Tenant-converged change-data-capture invalidation projection.
 
 use anydb_spi_kv::{CdcEvent, CdcOp};
-use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::SysTableId;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{Error, Result, decode_tenant_key};

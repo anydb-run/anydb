@@ -1,9 +1,9 @@
 //! Shared verified-domain resolution helpers.
 
+use anydb_spi_type::TenantId;
 use anydb_spi_kv::KvStore;
 use anydb_mail_core::{domain_global_key, normalize_domain};
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::TenantId;
 
 use crate::{
   MailPlane,

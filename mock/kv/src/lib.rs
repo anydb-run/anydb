@@ -5,6 +5,9 @@
 //! snapshot reads, pessimistic locks, CDC polling, and usage reporting
 //! in-process without external storage services.
 
+#![forbid(unsafe_code)]
+
+pub mod conformance;
 pub mod spi;
 
 pub use spi::{

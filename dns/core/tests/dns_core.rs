@@ -12,10 +12,8 @@ use anydb_dns_core::{
   SynthRecord, cname_slug, explicit_first, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
 };
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_tenant::{
-  EngineAdapterSpi, EngineHub, EngineId, SysRowCursor, SysScanReq, SysTableId, SysTableSpi,
-  TableError, TenantId,
-};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);

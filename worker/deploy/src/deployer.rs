@@ -1,8 +1,8 @@
 //! Atomic object-store bundle uploader, recoverable pointer swap, cron reconciler, and bundle loader.
 
 use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
-use anydb_spi_tenant::TenantId as WorkerTenantId;
-use anydb_spi_type::{JobId, TenantId};
+
+use anydb_spi_type::{JobId, TenantId, TenantId as WorkerTenantId};
 use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ListPageReq, ObjStore, PutMode};
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, FnPath, WorkerBundle, WorkerChunk, WorkerErr,

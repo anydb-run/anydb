@@ -2,10 +2,8 @@
 
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_sys_table::{PutReq, StoredValue, ValueVer, WritePolicy, encode_stored, tenant_row_key};
-use anydb_spi_tenant::{
-  AuthSession, DEFAULT_MAX_DEPTH, EngineId, EventEmitSpi, EventInput, EventScope, EventStageReq,
-  EventTxnSink, HARD_MAX_DEPTH, SysScanReq, SysTableId, TenantId, TriggerCtx,
-};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{AuthSession, DEFAULT_MAX_DEPTH, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, HARD_MAX_DEPTH, SysScanReq, SysTableId, TriggerCtx};
 
 use crate::{
   error::{Error, Result},
@@ -167,7 +165,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Recomputes local rule mask and subtree sys-rule bit with one metadata Put.
   pub async fn refresh_rule_flags(&self, owner: TenantId) -> Result<()> {
     let rule_li = self.load_rules(owner).await?;
-    let mut mask = anydb_spi_tenant::EngineMask::EMPTY;
+    let mut mask = anydb_spi_type::EngineMask::EMPTY;
     let mut subtree_sys = false;
     for rule in rule_li.iter().filter(|rule| rule.enabled) {
       mask.insert(EngineId::new(rule.engine_id));

@@ -1,7 +1,7 @@
 //! Host IP reports, health, IPv4 pools and stateless IPv6 leases.
 
+use anydb_spi_type::TenantId;
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::TenantId;
 
 use crate::{
   error::{Error, Result},

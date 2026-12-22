@@ -1,17 +1,64 @@
 use std::{
+  future::Future,
   mem::size_of,
+  rc::Rc,
+  thread,
   time::{Duration, Instant},
 };
 
-use anydb_mock_kv::spi::{MemKvStore, MockKvCluster};
+use anydb_mock_kv::{
+  conformance,
+  spi::{MemKvStore, MockKvCluster},
+};
 use anydb_spi_kv::{
   CdcOp, CdcSource, CommitMode, KeyRange, KvBatch, KvErr, KvPair, KvStore, KvTxn, LockMode,
   LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_type::{Epoch, TenantId};
-use hio::{Runtime, spawn_local};
-use hio_exec::sleep;
+use hio_exec::{Executor, sleep, spawn_local};
+use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
 use hlc_clock::{HlcClock, HlcErr, HlcTs, MockWallClock};
+
+#[derive(Clone)]
+struct SleepWake;
+
+impl RemoteWake for SleepWake {
+  fn wake(&self) -> IoResult<()> {
+    Ok(())
+  }
+
+  fn wake_from_core(&self, _core: CoreId) -> IoResult<()> {
+    Ok(())
+  }
+}
+
+struct SleepDriver;
+
+impl IoDriver for SleepDriver {
+  type Wake = SleepWake;
+
+  fn local_wake(&self) -> Self::Wake {
+    SleepWake
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    Ok(0)
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    if let Some(dur) = timeout {
+      thread::sleep(dur);
+    }
+    Ok(0)
+  }
+
+  fn reclaim_idle(&self) {}
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let exec = Executor::new(Rc::new(SleepDriver));
+  exec.block_on(fut)
+}
 
 #[test]
 fn kv_err_size_and_hlc_ordering() {
@@ -61,8 +108,7 @@ fn hlc_recovery_respects_drift_bound() {
 
 #[test]
 fn point_batch_scan_and_snapshot_isolation() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemKvStore::new().with_max_key_len(16);
 
     // Seed initial keys via write_batch.
@@ -195,8 +241,7 @@ fn point_batch_scan_and_snapshot_isolation() {
 
 #[test]
 fn conditional_epoch_2pc_deadline_cdc_and_usage() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemKvStore::new().with_shard_prefix_len(1);
     store.set_epoch(3);
 
@@ -275,8 +320,7 @@ fn conditional_epoch_2pc_deadline_cdc_and_usage() {
 
 #[test]
 fn if_present_delete_range_and_lock_lifecycle() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemKvStore::new();
 
     // IfPresent fails on missing key, succeeds once present.
@@ -423,8 +467,7 @@ fn if_present_delete_range_and_lock_lifecycle() {
 
 #[test]
 fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let cluster = MockKvCluster::new();
     let sys = cluster.scoped_by_name("demo_sys").unwrap();
     let pg = cluster.scoped_by_name("demo_pg").unwrap();
@@ -500,8 +543,7 @@ fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
 
 #[test]
 fn scan_into_reuses_kv_batch_without_growth_after_warmup() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemKvStore::new();
     let item_li: Vec<WriteItem> = (0..16_u8)
       .map(|i| WriteItem {
@@ -531,5 +573,20 @@ fn scan_into_reuses_kv_batch_without_growth_after_warmup() {
 
     let first = batch.iter().next().unwrap();
     assert_eq!(first, (b"k/00".as_slice(), b"v/00".as_slice()));
+  });
+}
+
+#[test]
+fn kv_conformance_suite_passes() {
+  block_on(async {
+    let store = MemKvStore::new();
+    conformance::verify_kv_store(&store).await.unwrap();
+    conformance::verify_kv_scan_into_reuse(&store)
+      .await
+      .unwrap();
+    conformance::verify_cdc_source(&store).await.unwrap();
+    conformance::verify_cdc_source_with_writes(&store)
+      .await
+      .unwrap();
   });
 }

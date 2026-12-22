@@ -1,11 +1,12 @@
 //! Per-core authentication cache backed by one reusable 4 MiB DRS scratch buffer.
 
+use anydb_spi_type::TenantId;
 use std::cell::RefCell;
 
 use anydb_spi_kv::KvStore;
 use anydb_mail_core::{MailPlane, VERIFY_VERIFIED};
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::TenantId;
+
 use s3fifo::S3Fifo;
 
 use crate::{

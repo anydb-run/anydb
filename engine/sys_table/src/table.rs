@@ -1,7 +1,8 @@
 //! Declarative record table with atomic multi-index maintenance.
 
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
-use anydb_spi_tenant::{SysScanReq, SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysScanReq, SysTableId};
 use ordkey::encode_bytes;
 
 use crate::{

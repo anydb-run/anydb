@@ -1,11 +1,10 @@
 //! Authentication sessions, protocol-neutral credentials and linear leases.
 
-use core::{fmt, future::Future, result::Result as CoreResult};
+use core::{fmt, future::Future};
 
-use crate::{
-  CapMask, EngineId, EngineMask, EventScope, PrincipalId, ResourceId, Result, TenantGate, TenantId,
-  TriggerCtx,
-};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
+
+use crate::{CapMask, EventScope, Result, TenantGate, TriggerCtx};
 
 /// Credential policy advertised by one engine adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,17 +138,11 @@ impl ConnLease {
 
 /// Per-core `!Send` tenant authentication and authorization contract.
 pub trait TenantAuthSpi {
-  /// Backend error type.
-  type Err;
-
   /// Synchronous gate fast path with zero IO.
   fn check_gate(&self, tenant_id: TenantId) -> TenantGate;
 
   /// Authenticates one protocol credential against a principal.
-  fn authenticate(
-    &self,
-    req: &AuthReq<'_>,
-  ) -> impl Future<Output = CoreResult<Option<AuthSession>, Self::Err>>;
+  fn authenticate(&self, req: &AuthReq<'_>) -> impl Future<Output = Result<Option<AuthSession>>>;
 
   /// Checks whether `session` may perform `cap` on `resource_id`.
   fn authorize(
@@ -157,16 +150,13 @@ pub trait TenantAuthSpi {
     session: &AuthSession,
     resource_id: ResourceId,
     cap: CapMask,
-  ) -> impl Future<Output = CoreResult<bool, Self::Err>>;
+  ) -> impl Future<Output = Result<bool>>;
 
   /// Acquires a connection lease for an authenticated session.
-  fn acquire_lease(
-    &self,
-    session: &AuthSession,
-  ) -> impl Future<Output = CoreResult<ConnLease, Self::Err>>;
+  fn acquire_lease(&self, session: &AuthSession) -> impl Future<Output = Result<ConnLease>>;
 
   /// Releases a previously acquired linear lease.
-  fn release_lease(&self, lease: ConnLease) -> impl Future<Output = CoreResult<(), Self::Err>>;
+  fn release_lease(&self, lease: ConnLease) -> impl Future<Output = Result<()>>;
 }
 
 /// Convenience helper for engines checking an event scope.

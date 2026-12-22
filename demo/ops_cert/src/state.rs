@@ -1,12 +1,12 @@
 //! Typed certificate state tables, D1-style in-process SQL executor, and trigger outbox staging.
 
+use anydb_spi_type::{EngineId, TenantId};
 use std::{
   cell::{Cell, RefCell},
   collections::BTreeMap,
   rc::Rc,
 };
 
-use anydb_spi_tenant::{EngineId, TenantId};
 use anydb_spi_worker::{
   FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TriggerEvent, WorkerErr,
   WorkerResult,

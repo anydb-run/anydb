@@ -13,9 +13,8 @@ use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SqlDiag, Time
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_spi_tenant::{
-  EngineId, EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TenantId, TriggerCtx,
-};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TriggerCtx};
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, FetchHost, ObjHost, SocketHost, SqlHost, SqlMeta, SqlRes,
   SqlRow, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr,

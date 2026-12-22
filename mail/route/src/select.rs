@@ -5,7 +5,8 @@ use anydb_mail_core::{
   V6_COOLDOWN, V6LeaseRecord,
 };
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError};
 use v6pool::Prefix64;
 
 use crate::{

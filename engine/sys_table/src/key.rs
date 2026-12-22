@@ -1,6 +1,7 @@
 //! Order-preserving system table key layout for tenant shards and global entries.
 
-use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::SysTableId;
 use ordkey::{KeyCursor, KeyEncoder, encode_bytes};
 
 /// Prefix of the tenant shard family.

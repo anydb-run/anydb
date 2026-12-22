@@ -18,6 +18,7 @@ anydb_base.workspace = true
 anydb_spi_kv.workspace = true
 anydb_tenant.workspace = true
 anydb_spi_tenant.workspace = true
+anydb_spi_type.workspace = true
 icode.workspace = true
 ihash.workspace = true
 thiserror.workspace = true

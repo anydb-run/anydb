@@ -5,7 +5,8 @@ use core::{future::Future, iter};
 use anydb_dns_core::{SynthRecord, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf};
 use anydb_mail_core::{DKIM_ACTIVE, HostIpRecord, MailPlane};
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi};
 use v6pool::Prefix64;
 
 /// Dynamic synthesis hook for one authoritative lookup miss.

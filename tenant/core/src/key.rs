@@ -1,7 +1,8 @@
 //! Order-preserving primary keys and index values of tenant control tables.
 
 use anydb_sys_table::{global_entry_key, tenant_index_key, tenant_row_key};
-use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::SysTableId;
 use ordkey::{KeyCursor, KeyEncoder};
 
 const TAG_TENANT: u8 = 1;

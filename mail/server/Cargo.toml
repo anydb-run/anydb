@@ -30,6 +30,7 @@ dns = ["recv"]
 workspace = true
 
 [dependencies]
+anydb_spi_type.workspace = true
 blake3 = "1.8.9"
 getrandom = "0.4.4"
 hio_cert_trait = "0.1.1"

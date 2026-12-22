@@ -2,7 +2,9 @@
 
 use core::{error::Error as CoreError, fmt, future::Future, result::Result as CoreResult};
 
-use crate::{EngineId, Error, EventInput, TenantId, TriggerCtx};
+use anydb_spi_type::{EngineId, TenantId};
+
+use crate::{Error, EventInput, TriggerCtx};
 
 /// Maximum rows returned by one bounded scan page.
 pub const DEFAULT_SCAN_LIMIT: usize = 256;

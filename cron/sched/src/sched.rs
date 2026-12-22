@@ -3,8 +3,8 @@
 use std::cell::Cell;
 
 use anydb_spi_cron::{CronAction, CronResult, CronRunRecord, CronRunStatus, CronStore, CronTarget};
-use anydb_spi_tenant::TenantId as WorkerTenantId;
-use anydb_spi_type::Epoch;
+
+use anydb_spi_type::{Epoch, TenantId as WorkerTenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink};
 use cron_tick::CronExpr;
 use hlc_clock::HlcTs;

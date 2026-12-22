@@ -8,7 +8,8 @@ use anydb_mail_core::{
 };
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
-use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, SysTableId, TenantId, TriggerCtx};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, SysTableId, TriggerCtx};
 use anydb_spi_worker::{
   EmailBinding, EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent,
   OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,

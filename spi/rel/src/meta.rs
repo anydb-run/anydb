@@ -651,6 +651,32 @@ pub struct DatabaseMeta {
   pub allow_conn: bool,
 }
 
+/// Change-data-capture projection mode of one static table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum CdcMode {
+  /// Hot internal table excluded from CDC projection.
+  None = 0,
+  /// Standard row-level CDC projection.
+  #[default]
+  Row = 1,
+  /// Coalesced tenant-gate CDC projection.
+  Gate = 2,
+}
+
+/// SQL write permission policy for a static control-plane table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum WritePolicy {
+  /// Strictly read-only from SQL frontends.
+  #[default]
+  ReadOnly = 0,
+  /// Direct SQL writes allowed through shared validation in the same transaction.
+  ControlledDirect = 1,
+  /// Mutated only through control-plane functions or Rust SPIs.
+  ControlPlaneOnly = 2,
+}
+
 /// Compile-time descriptor of a reserved static catalog or system table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableSchema {
@@ -668,6 +694,20 @@ pub struct TableSchema {
   pub handle: StaticHandleLayout,
   /// Static secondary index definitions.
   pub index_li: &'static [IndexSchema],
+  /// Change-data-capture projection mode.
+  pub cdc_mode: CdcMode,
+  /// SQL write permission policy.
+  pub write_policy: WritePolicy,
+  /// Columns hidden from SQL projections (for example credential verifiers).
+  pub hidden_col_li: &'static [ColId],
+}
+
+impl TableSchema {
+  /// Whether `col_id` is hidden from SQL projections.
+  #[inline]
+  pub fn is_hidden(&self, col_id: ColId) -> bool {
+    self.hidden_col_li.contains(&col_id)
+  }
 }
 
 /// Implemented by strongly-typed rows of reserved static tables.

@@ -1,7 +1,6 @@
 //! Email Workers binding, inbound event and outbound send contracts.
 
-use anydb_spi_tenant::TenantId;
-
+use anydb_spi_type::TenantId;
 use crate::http::HeaderItem;
 
 /// Per-worker email binding injected into `env.<BINDING>`.

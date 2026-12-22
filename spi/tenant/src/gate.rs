@@ -2,7 +2,7 @@
 
 use core::{fmt, slice::Iter};
 
-use crate::{EngineId, EngineMask, TenantId};
+use anydb_spi_type::{EngineId, EngineMask, TenantId};
 
 /// Hard maximum tenant nesting depth.
 pub const MAX_TENANT_DEPTH: usize = 16;

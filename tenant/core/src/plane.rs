@@ -11,7 +11,8 @@ use anydb_sys_table::{
   CdcInvalidation, IndexDef, PutReq, SysRecordTable, WritePolicy, project_cdc_batch,
   tenant_main_prefix,
 };
-use anydb_spi_tenant::{AuthSession, EngineMask, SysScanReq, SysTableId, TenantGate, TenantId};
+use anydb_spi_type::{EngineMask, TenantId};
+use anydb_spi_tenant::{AuthSession, SysScanReq, SysTableId, TenantGate};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{

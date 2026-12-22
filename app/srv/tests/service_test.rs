@@ -1,9 +1,10 @@
 //! Compile-time DNS and mail service wiring tests.
 
+use anydb_spi_type::{EngineId, TenantId};
 use std::{env, fs, path::PathBuf, process};
 
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_tenant::{EngineId, TenantId};
+
 use anydb_srv::service::{init_root_mail_base, load_mail_dns_cfg, service_engine_hub};
 use hio::MockRuntime;
 

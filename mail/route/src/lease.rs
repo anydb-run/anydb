@@ -1,8 +1,9 @@
 //! IPv6 lease state transitions: `Active -> Cooldown -> Retired`.
 
+use anydb_spi_type::TenantId;
 use anydb_mail_core::{MailPlane, V6_ACTIVE, V6_COOLDOWN, V6_RETIRED, V6LeaseRecord};
 use anydb_spi_obj::ObjStore;
-use anydb_spi_tenant::TenantId;
+
 use v6pool::Prefix64;
 
 use crate::error::{Error, Result};

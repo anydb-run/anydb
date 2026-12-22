@@ -19,10 +19,8 @@ use anydb_mail_server::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_tenant::{
-  EngineId, EventEmitSpi, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableId,
-  SysTableSpi, TenantId, TriggerCtx,
-};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{EventEmitSpi, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TriggerCtx};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);

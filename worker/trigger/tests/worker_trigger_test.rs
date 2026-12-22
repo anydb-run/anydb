@@ -3,7 +3,8 @@ use std::{cell::RefCell, mem::size_of, rc::Rc};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_sys_table::tenant_main_prefix;
-use anydb_spi_tenant::{EngineId, SysTableId, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::SysTableId;
 use anydb_spi_worker::{FnPath, TriggerEvent, TriggerOutcome};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, RuleRouter, SysErrorSink, TriggerDispatcher, TriggerErr,

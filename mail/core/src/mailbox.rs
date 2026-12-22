@@ -1,7 +1,8 @@
 //! Mail accounts, route rules, messages, attachments and outbox tasks.
 
 use anydb_spi_obj::{ObjKey, ObjStore, PutMode};
-use anydb_spi_tenant::{SysScanReq, SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysScanReq, SysTableId};
 
 use crate::{
   error::{Error, Result},

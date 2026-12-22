@@ -3,8 +3,8 @@
 //! Shared primitive types (`RangeSpec`, `PutMode`, `ObjMeta`) are reused directly
 //! from `anydb_spi_obj` to avoid duplicate definitions across SPI boundaries.
 
+use anydb_spi_type::TenantId;
 use anydb_spi_obj::{ObjMeta, PutMode, RangeSpec};
-use anydb_spi_tenant::TenantId;
 
 /// Metadata describing one object-storage bucket binding injected into `env.<BUCKET>`.
 #[derive(Debug, Clone, PartialEq, Eq)]

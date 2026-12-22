@@ -1,7 +1,8 @@
 use anydb_spi_tenant::{
-  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, EngineId, Error, ProvisionReq,
+  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error, ProvisionReq,
   ProvisionRes, RetireReq,
 };
+use anydb_spi_type::{EngineId, ResourceId};
 
 #[derive(Debug, Clone, Copy)]
 struct CustomEngine;
@@ -32,7 +33,7 @@ impl EngineAdapterSpi for CustomEngine {
 
   async fn provision(&self, req: &ProvisionReq<'_>) -> anydb_spi_tenant::Result<ProvisionRes> {
     Ok(ProvisionRes {
-      resource_id: anydb_spi_tenant::ResourceId::new(req.name.len() as u64).expect("non-zero"),
+      resource_id: ResourceId::new(req.name.len() as u64).expect("non-zero"),
       incarnation: 1,
     })
   }

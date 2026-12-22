@@ -420,6 +420,7 @@ dependencies = [
  "anydb_mock_kv",
  "anydb_spi_kv",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_sys_table",
  "dns_wire",
  "icode",
@@ -440,6 +441,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_sys_table",
  "dns_wire",
  "hio_buf",
@@ -469,6 +471,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "hio_dns",
  "hio_net",
  "hio_trait",
@@ -772,6 +775,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_sys_table",
  "anydb_tenant",
  "drs_kdf",
@@ -794,6 +798,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_sys_table",
  "icode",
  "ihash",
@@ -812,6 +817,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_tenant",
  "blake3",
  "drs_kdf",
@@ -861,14 +867,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_mock_cron"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_cron",
+ "anydb_spi_type",
+ "hio_exec",
+ "hio_trait",
+ "ihash",
+]
+
+[[package]]
 name = "anydb_mock_kv"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_spi_kv",
  "anydb_spi_type",
- "hio",
  "hio_exec",
+ "hio_trait",
  "hlc_clock",
  "ihash",
  "smallvec",
@@ -891,6 +908,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_obj",
  "hio",
+ "hio_trait",
  "ihash",
 ]
 
@@ -941,11 +959,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_mock_tenant"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_tenant",
+ "anydb_spi_type",
+ "hio_exec",
+ "hio_sync",
+ "hio_trait",
+ "ihash",
+]
+
+[[package]]
 name = "anydb_mock_worker"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_spi_worker",
 ]
 
@@ -1028,6 +1059,7 @@ dependencies = [
  "anydb_mock_kv",
  "anydb_spi_kv",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_tenant",
  "hio",
  "icode",
@@ -1570,6 +1602,8 @@ dependencies = [
 name = "anydb_spi_tenant"
 version = "0.1.0"
 dependencies = [
+ "anydb_spi_type",
+ "hio_sync",
  "thiserror",
 ]
 
@@ -1589,6 +1623,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "hlc_clock",
  "thiserror",
 ]
@@ -1718,6 +1753,7 @@ dependencies = [
  "anydb_mock_kv",
  "anydb_spi_kv",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "icode",
  "ihash",
  "ordkey",
@@ -1730,6 +1766,7 @@ dependencies = [
  "anydb_mock_kv",
  "anydb_spi_kv",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_sys_table",
  "hlc_clock",
  "icode",
@@ -1855,6 +1892,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_spi_worker",
  "anydb_sys_table",
  "hio",

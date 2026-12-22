@@ -19,3 +19,4 @@ ihash.workspace = true
 
 [dev-dependencies]
 hio.workspace = true
+hio_trait.workspace = true

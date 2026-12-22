@@ -7,7 +7,8 @@ use anydb_mail_core::{
   OutboundMessageInput, OutboxRecord, blob_ref, placement_for_size,
 };
 use anydb_spi_obj::{ObjKey, ObjStore, PutMode};
-use anydb_spi_tenant::{TenantId, TriggerCtx};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::TriggerCtx;
 
 use crate::{
   MailServer,

@@ -5,7 +5,7 @@ use std::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_compact::{MockCompactFault, MockCompactScheduler};
+use anydb_mock_compact::{MockCompactFault, MockCompactScheduler, conformance};
 use anydb_spi_compact::{
   CompactErr, CompactProgress, CompactScheduler, CompactionJobState, CompactionManifestFence,
   GcWatermark, SstId,
@@ -271,4 +271,20 @@ impl SchedExt for MockCompactScheduler {
   async fn advance_manifest_ver_fut(&self, ver: u64) {
     let _ = self.advance_manifest_ver(ver);
   }
+}
+
+#[test]
+fn compact_scheduler_conformance_suite() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(3), 5, 1_000);
+    conformance::verify_compact_scheduler(
+      &sched,
+      ShardId::new(2),
+      vec![SstId(10), SstId(11)],
+      vec![SstId(20)],
+      "worker-conf",
+    )
+    .await
+    .unwrap();
+  });
 }

@@ -4,9 +4,8 @@ use core::{convert::Infallible, result::Result as CoreResult};
 
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_mail_core::ObjBlobRef;
-use anydb_spi_tenant::{
-  EngineId, EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TenantId, TriggerCtx,
-};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TriggerCtx};
 
 use crate::error::{Error, Result};
 

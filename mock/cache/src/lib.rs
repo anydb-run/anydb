@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod conformance;
+
 use std::{cell::RefCell, collections::VecDeque};
 
 use anydb_spi_cache::{

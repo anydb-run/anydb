@@ -10,7 +10,8 @@ use anydb_mail_core::{InboundMessageInput, MailPlane, OUTBOX_PENDING, raw_object
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_tenant::{SysTableId, TenantId, TriggerCtx};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysTableId, TriggerCtx};
 use anydb_spi_worker::{EmailBindingSpec, EmailBlobRef, OutboundEmailReq, WorkerErr};
 use anydb_sys_table::tenant_row_key;
 use anydb_worker_host::EmailHostAdapter;

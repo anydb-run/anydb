@@ -11,7 +11,8 @@ use anydb_sys_table::{
   global_entry_key, project_cdc_batch, tenant_index_key, tenant_main_prefix, tenant_row_key,
   tenant_shard_prefix,
 };
-use anydb_spi_tenant::{SysScanReq, SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysScanReq, SysTableId};
 use ordkey::KeyEncoder;
 
 fn block_on<F: Future>(fut: F) -> F::Output {

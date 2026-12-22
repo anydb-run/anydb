@@ -1,7 +1,8 @@
 use anydb_spi_tenant::{
-  AncestorPath, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, EngineId,
-  EngineMask, Error, MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, RetireReq, TenantGate, TenantId,
+  AncestorPath, CapMask, CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, Error,
+  MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, RetireReq, TenantGate,
 };
+use anydb_spi_type::{EngineId, EngineMask, ResourceId, TenantId};
 
 fn tenant(raw: u64) -> TenantId {
   TenantId::new(raw).expect("non-zero tenant")
@@ -103,7 +104,7 @@ impl EngineAdapterSpi for TestAdapter {
 
   async fn provision(&self, req: &ProvisionReq<'_>) -> anydb_spi_tenant::Result<ProvisionRes> {
     Ok(ProvisionRes {
-      resource_id: anydb_spi_tenant::ResourceId::new(req.name.len() as u64).expect("non-zero"),
+      resource_id: ResourceId::new(req.name.len() as u64).expect("non-zero"),
       incarnation: 1,
     })
   }

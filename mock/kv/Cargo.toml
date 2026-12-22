@@ -20,10 +20,12 @@ smallvec.workspace = true
 anydb_base.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_type.workspace = true
-hio.workspace = true
 hlc_clock.workspace = true
-hio_exec = "0.2.4"
+hio_exec.workspace = true
 
 [[test]]
 name = "kv_spi_test"
 path = "tests/kv_spi_test.rs"
+
+[dev-dependencies]
+hio_trait.workspace = true

@@ -1,7 +1,6 @@
 //! Path-based worker addressing supporting single modules and bundle subpaths.
 
-use anydb_spi_tenant::TenantId;
-
+use anydb_spi_type::TenantId;
 use crate::error::{WorkerErr, WorkerResult};
 
 /// Tenant-scoped canonical worker function address.

@@ -1,7 +1,8 @@
 //! DNS zones, explicit records, inherited CNAME bases and cascade cleanup.
 
 use anydb_spi_kv::{WriteCond, WriteItem, WriteOp};
-use anydb_spi_tenant::{AncestorPath, SysScanReq, SysTableId, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{AncestorPath, SysScanReq, SysTableId};
 
 use crate::{
   error::{Error, Result},

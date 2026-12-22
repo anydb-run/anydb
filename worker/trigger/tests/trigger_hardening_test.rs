@@ -7,7 +7,8 @@ use std::{
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_worker::NoopWorkerHost;
 use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
-use anydb_spi_tenant::{EngineId, SysTableId, TenantId};
+use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_tenant::SysTableId;
 use anydb_spi_worker::{
   BundleLoader, EngineStats, ErrorRecord, ErrorSink, FnPath, ScheduledEvent,
   TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine,

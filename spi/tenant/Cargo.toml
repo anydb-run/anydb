@@ -24,4 +24,6 @@ workspace = true
 workspace = true
 
 [dependencies]
+anydb_spi_type.workspace = true
+hio_sync.workspace = true
 thiserror.workspace = true

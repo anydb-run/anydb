@@ -9,7 +9,7 @@ use anydb_mock_sql::{
   FLAG_BACKTICK, FLAG_DDL_IMPLICIT_COMMIT, FLAG_DIV_NULL_WARN, FLAG_DML_SATURATE,
   FLAG_EMPTY_IS_NULL, FLAG_FOLD_UPPER, FLAG_OVERFLOW_SATURATE, FLAG_TRIGGER_CREATION_ORDER,
   MockCfgDialect, MockDialect, MockParser, MockReplSink, MockReplSource, MockReplTxn,
-  MockRoutineHost, MockRoutineKind, MockTriggerHost, MockTriggerRule,
+  MockRoutineHost, MockRoutineKind, MockTriggerHost, MockTriggerRule, conformance,
 };
 use anydb_spi_rel::{ColumnMeta, HandleLayout, RelErr, SchemaFence, TableKind, TableMeta};
 use anydb_spi_sql::{
@@ -450,4 +450,79 @@ fn repl_batch_echo_suppression_and_ddl_round_trip() {
   assert_eq!(source.ddl_log_li.len(), 1);
   assert_eq!(source.ddl_log_li[0].fence, fence);
   assert_eq!(source.ddl_log_li[0].table_meta.as_ref(), Some(&meta));
+}
+
+#[test]
+fn sql_conformance_suite_passes() {
+  conformance::check_sql_dialect::<MockDialect>().expect("MockDialect conformance");
+  conformance::check_sql_dialect::<MockCfgDialect<{ FLAG_BACKTICK }>>()
+    .expect("MockCfgDialect backtick conformance");
+  conformance::check_sql_dialect::<MockCfgDialect<{ FLAG_FOLD_UPPER | FLAG_EMPTY_IS_NULL }>>()
+    .expect("MockCfgDialect upper/empty-null conformance");
+
+  let parser = MockParser::default();
+  conformance::check_sql_parser(&parser).expect("parser conformance");
+
+  let mut routine_host = MockRoutineHost::new();
+  routine_host.register(Some("public"), "echo_val", MockRoutineKind::EchoFirst);
+  routine_host.register(
+    Some("public"),
+    "gen_pair",
+    MockRoutineKind::RowSet {
+      col_type_li: vec![SqlType::Int4, SqlType::Text],
+      row_li: vec![vec![OwnedDatum::Int4(1), OwnedDatum::Text("one".into())]],
+    },
+  );
+  let scalar_call = RoutineCall::scalar(
+    Some("public"),
+    "echo_val",
+    vec![OwnedDatum::Int4(7)],
+    vec![SqlType::Int4],
+    SqlType::Int4,
+  );
+  let mut set_call = RoutineCall::scalar(
+    Some("public"),
+    "gen_pair",
+    Vec::new(),
+    Vec::new(),
+    SqlType::Record,
+  );
+  set_call.is_set_returning = true;
+  block_on(conformance::check_routine_host(
+    &mut routine_host,
+    &scalar_call,
+    &RoutineOut::Scalar(OwnedDatum::Int4(7)),
+    Some(&set_call),
+  ))
+  .expect("routine host conformance");
+
+  let table_id = TableId::new(9001);
+  let mut trigger_host = MockTriggerHost::new(4);
+  block_on(conformance::check_trigger_host(&mut trigger_host, table_id))
+    .expect("trigger host conformance");
+
+  let ts = CommitTs::from_part(10_000, 1);
+  let mutation_li = [LogicalMutation {
+    table_id,
+    key: b"k1",
+    change: MutationChange::Put(b"v1"),
+    old_value: None,
+    start_ts: ts,
+    commit_ts: ts,
+    origin: CdcOrigin::Local,
+  }];
+  let batch = LogicalBatch {
+    engine: EngineId::PG,
+    tenant_id: TenantId::ROOT,
+    db_id: DatabaseId::new(10),
+    resolved_ts: ts,
+    mutation_li: &mutation_li,
+  };
+  let mut sink = MockReplSink::new(true);
+  block_on(conformance::check_repl_sink(&mut sink, &batch)).expect("repl sink conformance");
+
+  let frame = sink.encoded_frame_li[0].clone();
+  let mut source = MockReplSource::new(ReplicaTag::new(1).expect("tag"));
+  block_on(conformance::check_repl_source(&mut source, &frame, ts))
+    .expect("repl source conformance");
 }

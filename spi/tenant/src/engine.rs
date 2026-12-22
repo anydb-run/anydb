@@ -2,10 +2,9 @@
 
 use core::future::Future;
 
-use crate::{
-  CredentialMode, CredentialPayload, EngineId, EngineMask, Error, PrincipalId, ResourceId, Result,
-  TenantId,
-};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
+
+use crate::{CredentialMode, CredentialPayload, Error, Result};
 
 /// Resource provisioning request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

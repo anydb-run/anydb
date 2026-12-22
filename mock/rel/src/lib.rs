@@ -7,6 +7,7 @@
 
 mod cap;
 mod codec;
+pub mod conformance;
 mod key;
 mod state;
 mod txn;

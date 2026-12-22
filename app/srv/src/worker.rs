@@ -113,7 +113,7 @@ impl anydb_spi_worker::WorkerEngine for MockWorkerEngine {
     Ok(())
   }
 
-  fn evict(&mut self, tenant_id: anydb_spi_tenant::TenantId, module: &str) -> usize {
+  fn evict(&mut self, tenant_id: anydb_spi_type::TenantId, module: &str) -> usize {
     let before = self.cached_li.len();
     self
       .cached_li

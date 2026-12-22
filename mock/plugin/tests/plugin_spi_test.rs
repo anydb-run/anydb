@@ -7,7 +7,9 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_plugin::{MockPlugin, MockPluginFactory, MockPluginHost, MockPluginRegistry};
+use anydb_mock_plugin::{
+  MockPlugin, MockPluginFactory, MockPluginHost, MockPluginRegistry, conformance,
+};
 use anydb_spi_plugin::{
   PgPlugin, PluginCatalogView, PluginErr, PluginFactory, PluginFuncDef, PluginGucDef, PluginHost,
   PluginIndexAmDef, PluginManifest, PluginOpDef, PluginOutCol, PluginRegistryView, PluginResult,
@@ -248,5 +250,51 @@ fn factory_lifecycle_and_function_invocation() {
         .await,
       Err(PluginErr::Aborted)
     );
+  });
+}
+
+#[test]
+fn plugin_conformance_suite_passes() {
+  block_on(async {
+    let tenant = TenantId::new(17).expect("non-zero tenant");
+    let db = DatabaseId::new(8);
+    let scope = PluginScope::with_gen(tenant, db, 4);
+    let mut host = MockPluginHost::new(tenant, db).with_gen(4);
+    conformance::check_plugin_host(&mut host, tenant, db)
+      .await
+      .expect("plugin host conformance");
+
+    let mut plugin = build_demo_plugin().expect("build demo plugin");
+    let mut registry = MockPluginRegistry::new(scope);
+    registry.register_plugin(&plugin);
+    conformance::check_plugin_catalog_view(
+      &registry,
+      "demo_ext",
+      "demo_add",
+      ARG_INT4_PAIR,
+      "demo_ext.threshold",
+    )
+    .expect("plugin catalog view conformance");
+    conformance::check_plugin_registry_view(
+      &mut registry,
+      "demo_ext",
+      "demo_add",
+      ARG_INT4_PAIR,
+      "demo_ext.threshold",
+      scope,
+    )
+    .expect("plugin registry view conformance");
+
+    let set_arg = [OwnedDatum::Int4(2)];
+    conformance::check_pg_plugin(
+      &mut plugin,
+      &mut host,
+      "demo_add",
+      &[OwnedDatum::Int4(10), OwnedDatum::Int4(32)],
+      &OwnedDatum::Int4(42),
+      Some(("demo_rows", &set_arg)),
+    )
+    .await
+    .expect("pg plugin conformance");
   });
 }

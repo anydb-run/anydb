@@ -21,9 +21,9 @@ pub use cap::{
 pub use cdc::{CdcBatch, CdcBuf, IndexChange, OutboxEntry, OutboxItem, RowChange, RowOp};
 pub use error::{RelErr, RelResult};
 pub use meta::{
-  ColocationId, ColumnMeta, DatabaseMeta, DdlJobState, HandleLayout, IndexKind, IndexMeta,
+  CdcMode, ColocationId, ColumnMeta, DatabaseMeta, DdlJobState, HandleLayout, IndexKind, IndexMeta,
   IndexSchema, IndexState, PartBound, PartitionDef, PartitionMeta, PartitionStrategy, SchemaFence,
-  SchemaState, StaticHandleLayout, StaticTable, TableKind, TableMeta, TableSchema,
+  SchemaState, StaticHandleLayout, StaticTable, TableKind, TableMeta, TableSchema, WritePolicy,
 };
 pub use row::{Handle, IndexRange, KeyBuilder, RawRow, RowBatch, RowBuf, RowBuilder, RowBytes, RowRange, ShardKey};
 pub use txn::{RelCatalog, RelKey, RelRow, RelScan, RelStaticTable, RelTable, RelTxn};
