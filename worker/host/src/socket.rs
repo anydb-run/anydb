@@ -6,8 +6,10 @@ use std::{
 };
 
 use anydb_worker_spi::{SocketHost, SocketStream, WorkerErr, WorkerResult};
-use hio::dns::AddrQType;
-use hio::tcp::{self, TcpStream};
+use hio::{
+  dns::AddrQType,
+  tcp::{self, TcpStream},
+};
 use hio_buf::WriteRentExt;
 use hio_exec::timeout;
 use hio_tls::{TlsConnector, TlsStream};
@@ -161,7 +163,9 @@ impl HioSocketHost {
       let msg = last_err
         .map(|err| err.to_string())
         .unwrap_or_else(|| String::from("no resolved address"));
-      return Err(WorkerErr::Io(format!("resolve `{host}` failed: {msg}").into()));
+      return Err(WorkerErr::Io(
+        format!("resolve `{host}` failed: {msg}").into(),
+      ));
     }
     self.egress.check_resolved(host, &addr_li)?;
     Ok(addr_li)

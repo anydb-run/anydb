@@ -99,6 +99,7 @@ fn load_bundle_from_obj(
         read_only: bk.read_only,
       })
       .collect(),
+    email_binding_li: Vec::new(),
     env_var_li: default_env_vars(),
     quota: WorkerQuota::default(),
   })

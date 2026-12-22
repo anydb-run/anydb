@@ -17,7 +17,7 @@ use anydb_worker_spi::{
   WorkerRes, WorkerResult,
 };
 use anydb_worker_trigger::{
-  DispatchStats, KvTriggerOutbox, TriggerDispatcher, WorkerInvoker, outcome_pad,
+  DispatchStats, KvTriggerOutbox, SysErrorSink, TriggerDispatcher, WorkerInvoker, outcome_pad,
 };
 use hio::{Either, select};
 use hio_exec::sleep;
@@ -173,7 +173,7 @@ impl<B: KvStore + Clone + 'static> CronTarget for InvokerRef<B> {
 }
 
 type CronSched<B> = ShardCronSched<KvCronStore<B>, InvokerRef<B>, KvErrorSink<B>>;
-type TriggerDisp<B> = TriggerDispatcher<KvTriggerOutbox<B>, InvokerRef<B>, KvErrorSink<B>>;
+type TriggerDisp<B> = TriggerDispatcher<KvTriggerOutbox<B>, InvokerRef<B>, SysErrorSink<B>>;
 
 /// Per-core embedded worker runtime driving cron ticks and trigger dispatch.
 pub struct WorkerdRuntime<B: KvStore + Clone + 'static> {
@@ -208,7 +208,7 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
     let dispatcher = TriggerDispatcher::new(
       KvTriggerOutbox::new(backend.clone()),
       InvokerRef(Rc::clone(&invoker)),
-      KvErrorSink::new(backend),
+      SysErrorSink::new(backend),
     );
     Ok(Self {
       deploy,

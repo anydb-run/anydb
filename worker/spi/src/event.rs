@@ -1,27 +1,15 @@
 //! Trigger event envelope and unified summary error record.
 
+use anydb_tenant_spi::{EngineId, TenantId};
 use hlc_clock::HlcTs;
 
-/// Origin subsystem that emitted a trigger event.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerSource {
-  /// Relational table trigger (e.g. PG row insert/update/delete).
-  Pg,
-  /// Low-level KV mutation trigger.
-  Kv,
-  /// Distributed shard-local cron timer.
-  Cron,
-  /// Direct manual or HTTP invocation.
-  Manual,
-}
-
-/// Trigger envelope serialized into an asynchronous worker invocation.
+/// Trigger envelope delivered to a worker runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerEvent {
   /// Unique monotonic event identifier.
   pub event_id: u64,
-  /// Originating subsystem.
-  pub source: TriggerSource,
+  /// Originating engine identifier.
+  pub source: EngineId,
   /// Source identifier such as `cert.cert` or cron job name.
   pub source_path: Box<str>,
   /// Event kind such as `INSERT`, `UPDATE`, `DELETE`, or `TICK`.
@@ -32,6 +20,18 @@ pub struct TriggerEvent {
   pub attempt: u32,
   /// Opaque event payload bytes (typically JSON).
   pub payload: Vec<u8>,
+  /// Tenant that produced the event.
+  pub origin_tenant_id: TenantId,
+  /// Tenant context under which the worker runs.
+  pub runner_tenant_id: TenantId,
+  /// Causal trace identifier shared across hops.
+  pub trace_id: u64,
+  /// Number of trigger hops already executed.
+  pub hop_depth: u8,
+  /// Whether the inline payload was truncated and must be re-read via `locator`.
+  pub truncated: bool,
+  /// Compact locator for truncated payloads.
+  pub locator: Option<Vec<u8>>,
 }
 
 /// Terminal failure record persisted to the summary error table via [`crate::ErrorSink`].

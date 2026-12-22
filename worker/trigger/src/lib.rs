@@ -11,5 +11,5 @@ pub use dispatch::{DispatchStats, TriggerDispatcher, WorkerInvoker};
 pub use driver::{TriggerClock, TriggerLoop, TriggerWake, outcome_pad};
 pub use engine::EngineInvoker;
 pub use error::{TriggerErr, TriggerResult};
-pub use outbox::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
+pub use outbox::{KvTriggerOutbox, OutboxItem, SysErrorSink, SysTriggerOutbox, TriggerOutbox};
 pub use rule::{RuleRouter, TriggerRule};

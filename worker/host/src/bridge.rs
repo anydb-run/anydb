@@ -100,11 +100,7 @@ fn validate_rel_segments(raw: &str, allow_single: bool) -> WorkerResult<()> {
   let mut seg_cnt = 0_usize;
   for seg in raw.split('/') {
     seg_cnt += 1;
-    if seg.is_empty()
-      || seg == "."
-      || seg == ".."
-      || seg.bytes().any(|b| b == 0 || b == b'\\')
-    {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.bytes().any(|b| b == 0 || b == b'\\') {
       return Err(WorkerErr::EgressDenied(
         format!("path traversal or invalid segment in `{raw}`").into(),
       ));
@@ -185,12 +181,7 @@ impl<S: ObjStore + ObjListPaginated> ObjHost for ObjHostAdapter<S> {
     }
   }
 
-  async fn put(
-    &self,
-    key: &str,
-    data: &[u8],
-    opt: ObjPutOpt,
-  ) -> WorkerResult<Option<ObjInfo>> {
+  async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjInfo>> {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
     let mode = match opt.mode {
@@ -242,7 +233,9 @@ impl<S: ObjStore + ObjListPaginated> ObjHost for ObjHostAdapter<S> {
     let base_rel = opt.prefix.as_deref().unwrap_or("");
 
     loop {
-      let remaining = opt.limit.saturating_sub(object_li.len() + delimited_prefix_li.len());
+      let remaining = opt
+        .limit
+        .saturating_sub(object_li.len() + delimited_prefix_li.len());
       if remaining == 0 {
         break;
       }
@@ -307,7 +300,9 @@ impl<S: ObjStore + ObjListPaginated> ObjHost for ObjHostAdapter<S> {
         truncated = true;
         break;
       }
-      cursor_full = page.next_cursor.or_else(|| page_last_full.map(ListCursor::new));
+      cursor_full = page
+        .next_cursor
+        .or_else(|| page_last_full.map(ListCursor::new));
       if cursor_full.is_none() || page_len == 0 {
         break;
       }

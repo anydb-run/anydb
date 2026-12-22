@@ -1586,7 +1586,10 @@ version = "0.1.0"
 dependencies = [
  "anydb_kv_mock",
  "anydb_kv_spi",
+ "anydb_mail_core",
  "anydb_obj_api",
+ "anydb_sys_table",
+ "anydb_tenant_spi",
  "anydb_worker_spi",
  "hio",
  "hio_buf 0.2.4 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -1596,6 +1599,7 @@ dependencies = [
  "hio_tls 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "hlc_clock",
+ "icode",
  "ihash",
  "rcgen",
  "rustls",
@@ -1606,6 +1610,7 @@ name = "anydb_worker_spi"
 version = "0.1.0"
 dependencies = [
  "anydb_kv_spi",
+ "anydb_tenant_spi",
  "hlc_clock",
  "thiserror",
 ]
@@ -1616,13 +1621,14 @@ version = "0.1.0"
 dependencies = [
  "anydb_kv_mock",
  "anydb_kv_spi",
+ "anydb_sys_table",
+ "anydb_tenant_spi",
  "anydb_worker_host",
  "anydb_worker_spi",
  "hio",
  "hlc_clock",
+ "icode",
  "ihash",
- "serde",
- "sonic-rs",
  "thiserror",
 ]
 

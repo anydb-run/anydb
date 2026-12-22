@@ -63,14 +63,14 @@ fn resolve_keyspace(
       .register_keyspace(name)
       .map_err(|err| Error::Kv(Box::new(err)))
   } else {
-    cluster
-      .codec(name)
-      .map_err(|err| Error::Kv(Box::new(err)))
+    cluster.codec(name).map_err(|err| Error::Kv(Box::new(err)))
   }
 }
 
 /// Builds one engine and its backing cluster.
-pub fn engine_parts(cfg: &anydb_runtime::AnyDbConfig) -> anydb_runtime::Result<(MockEngine, MockKvCluster)> {
+pub fn engine_parts(
+  cfg: &anydb_runtime::AnyDbConfig,
+) -> anydb_runtime::Result<(MockEngine, MockKvCluster)> {
   let cluster = MockKvCluster::new();
   let codec = resolve_keyspace(&cluster, &cfg.keyspace, cfg.auto_create_keyspace)?;
   let engine = EngineCtx::from_backend(cluster.scoped(codec), cfg)?;
@@ -87,7 +87,9 @@ pub fn mock_engine(cfg: &anydb_runtime::AnyDbConfig) -> anydb_runtime::Result<Mo
 /// # Errors
 ///
 /// Returns a configuration, topology, catalog, plugin or watcher failure.
-pub async fn new_instance(cfg: anydb_runtime::AnyDbConfig) -> anydb_runtime::Result<(MockInstance, MockKvCluster)> {
+pub async fn new_instance(
+  cfg: anydb_runtime::AnyDbConfig,
+) -> anydb_runtime::Result<(MockInstance, MockKvCluster)> {
   let (engine, cluster) = engine_parts(&cfg)?;
   let instance = AnyDbBuilder::new(cfg)
     .build_with_engine(engine, Tso::ZERO)

@@ -16,10 +16,11 @@ workspace = true
 [dependencies]
 anydb_kv_spi.workspace = true
 anydb_worker_spi.workspace = true
+anydb_sys_table.workspace = true
+anydb_tenant_spi.workspace = true
 hlc_clock.workspace = true
+icode.workspace = true
 ihash.workspace = true
-serde = { workspace = true, features = ["derive"] }
-sonic-rs.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

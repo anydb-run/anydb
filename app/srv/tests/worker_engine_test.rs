@@ -1,6 +1,8 @@
 #![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 
-use anydb_worker_spi::{FnPath, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota};
+use anydb_worker_spi::{
+  FnPath, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
+};
 
 fn test_bundle(module: &str, source: &[u8]) -> WorkerBundle {
   WorkerBundle {
@@ -15,6 +17,7 @@ fn test_bundle(module: &str, source: &[u8]) -> WorkerBundle {
     }],
     db_binding_li: Vec::new(),
     bucket_binding_li: Vec::new(),
+    email_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   }
@@ -34,7 +37,10 @@ fn workerd_engine_constructs_and_preloads_on_hio_runtime() {
   runtime.block_on(async {
     let host = NoopWorkerHost;
     let mut engine = new_workerd_engine(&host, 8 * 1024 * 1024, 4).expect("engine");
-    let bundle = test_bundle("ops/check", b"export default { async fetch() { return new Response('ok'); } };");
+    let bundle = test_bundle(
+      "ops/check",
+      b"export default { async fetch() { return new Response('ok'); } };",
+    );
     engine.preload(&bundle).expect("preload");
     assert_eq!(engine.stats().cached_bundle_cnt, 1);
     assert_eq!(engine.evict(3, "ops/check"), 1);

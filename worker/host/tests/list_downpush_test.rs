@@ -1,7 +1,4 @@
-use std::{
-  cell::Cell,
-  rc::Rc,
-};
+use std::{cell::Cell, rc::Rc};
 
 use anydb_obj_api::{
   Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjKey, ObjListPaginated,

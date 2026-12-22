@@ -4,12 +4,14 @@ use std::{future::Future, time::Duration};
 
 use crate::{
   error::{WorkerErr, WorkerResult},
+  email::{
+    EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent, OutboundEmailReq,
+    OutboundEmailRes,
+  },
   event::{TriggerEvent, TriggerOutcome},
   host::{SocketStream, SqlTx},
   http::{WorkerQuota, WorkerReq, WorkerRes},
-  obj::{
-    BucketBindingSpec, ObjGetOpt, ObjGetRes, ObjInfo, ObjListOpt, ObjListRes, ObjPutOpt,
-  },
+  obj::{BucketBindingSpec, ObjGetOpt, ObjGetRes, ObjInfo, ObjListOpt, ObjListRes, ObjPutOpt},
   path::FnPath,
   sql::{DbBindingSpec, SqlMeta, SqlRes, SqlRow, SqlStmt},
 };
@@ -60,6 +62,8 @@ pub struct WorkerBundle {
   pub db_binding_li: Vec<DbBindingSpec>,
   /// In-process R2-style object storage bindings injected into `env.<BUCKET>`.
   pub bucket_binding_li: Vec<BucketBindingSpec>,
+  /// In-process email bindings injected into `env.<BINDING>`.
+  pub email_binding_li: Vec<EmailBindingSpec>,
   /// Plain string environment variables injected into `env.<NAME>`.
   pub env_var_li: Vec<EnvVarPair>,
   /// Per-invocation resource limits.
@@ -212,6 +216,26 @@ pub trait WorkerHost {
 
   /// Executes one R2-style in-process object storage operation against `binding`.
   fn obj(&self, binding: &str, call: ObjCall) -> impl Future<Output = WorkerResult<ObjCallRes>>;
+
+  /// Sends one outbound email through an in-process email binding.
+  fn send_email(
+    &self,
+    _binding: &str,
+    _req: OutboundEmailReq,
+    _ctx: crate::TriggerCtx,
+  ) -> impl Future<Output = WorkerResult<OutboundEmailRes>> {
+    async move { Err(WorkerErr::EmailDenied(Box::from("send_email disabled"))) }
+  }
+
+  /// Reads one bounded raw email chunk from `obj/`.
+  fn read_email_raw(
+    &self,
+    _blob: &EmailBlobRef,
+    _offset: u64,
+    _len: usize,
+  ) -> impl Future<Output = WorkerResult<Vec<u8>>> {
+    async move { Err(WorkerErr::EmailDenied(Box::from("read_email_raw disabled"))) }
+  }
 }
 
 /// Pluggable per-core `!Send` worker runtime engine contract.
@@ -251,6 +275,16 @@ pub trait WorkerEngine {
     event_li: &[TriggerEvent],
     host: &H,
   ) -> impl Future<Output = WorkerResult<Vec<TriggerOutcome>>>;
+
+  /// Invokes the worker's `email` handler for one inbound message.
+  fn call_email<H: WorkerHost>(
+    &mut self,
+    _bundle: &WorkerBundle,
+    _event: &InboundEmailEvent,
+    _host: &H,
+  ) -> impl Future<Output = WorkerResult<InboundEmailAction>> {
+    async move { Err(WorkerErr::Engine(Box::from("call_email disabled"))) }
+  }
 }
 
 /// Loads immutable worker bundles from object storage or local registries.

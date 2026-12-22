@@ -56,7 +56,10 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerLoop<O, I, E> {
     let now_after = wake.now_ms();
     let due_after = self.dispatcher.next_due_ms().await?;
     if matches!(due_after, Some(due) if due <= now_after) {
-      let stats = self.dispatcher.dispatch_once(now_after, max_inflight).await?;
+      let stats = self
+        .dispatcher
+        .dispatch_once(now_after, max_inflight)
+        .await?;
       return Ok(Some(stats));
     }
     Ok(None)

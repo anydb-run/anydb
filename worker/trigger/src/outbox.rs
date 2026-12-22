@@ -1,28 +1,30 @@
-//! Transactional outbox contract and `KvStore`-backed ordered implementation.
+//! Tenant-sharded transactional trigger outbox over `anydb_sys_table`.
 
-use std::{
-  cell::RefCell,
-  future::Future,
-  rc::Rc,
+use std::{cell::RefCell, future::Future, rc::Rc};
+
+use anydb_kv_spi::{KeyRange, KvPair, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
+use anydb_sys_table::{
+  StoredValue, ValueVer, decode_stored, decode_tenant_key, encode_stored, prefix_upper,
+  tenant_main_prefix, tenant_row_key,
 };
-
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
-use anydb_worker_spi::{FnPath, TriggerEvent, TriggerSource};
+use anydb_tenant_spi::{SysTableId, TenantId};
+use anydb_worker_spi::{EngineId, ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerResult};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
-use serde::{Deserialize, Serialize};
 
 use crate::error::{TriggerErr, TriggerResult};
 
-const OUTBOX_PREFIX: &str = "trg/outbox/";
-const OUTBOX_END: &str = "trg/outboy/";
+const OUTBOX_TABLE: SysTableId = SysTableId::new(99);
+const TRIGGER_ERROR_TABLE: SysTableId = SysTableId::TRIGGER_ERROR;
+const PAGE_SIZE: usize = 4096;
+const ERR_LOOP_DEPTH_EXCEEDED: u16 = 1001;
 
 /// Durable trigger delivery item staged inside the originating transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxItem {
   /// Committed trigger event envelope.
   pub event: TriggerEvent,
-  /// Owning tenant identifier.
+  /// Owning runner tenant identifier.
   pub tenant_id: u64,
   /// Target worker function path.
   pub target_path: FnPath,
@@ -36,107 +38,190 @@ pub struct OutboxItem {
   pub base_backoff_ms: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct SerOutbox {
+#[derive(Debug, icode::Encode, icode::Decode)]
+struct OutboxEntry {
   event_id: u64,
-  source_kind: u8,
+  origin_tenant_id: u64,
+  runner_tenant_id: u64,
+  engine_id: u16,
   source_path: String,
   event_kind: String,
-  ts_ms: u64,
-  ts_logical: u32,
-  attempt: u32,
-  payload: Vec<u8>,
-  tenant_id: u64,
-  mod_name: String,
-  sub_path: String,
-  version: Option<String>,
-  is_alert_rule: bool,
+  commit_ts: u64,
+  trace_id: u64,
+  hop_depth: u8,
+  truncated: bool,
+  locator: Vec<u8>,
+  inline_payload: Vec<u8>,
   next_attempt_ms: u64,
+  rule_id: u64,
+  target_module: String,
+  target_sub_path: String,
+  target_version: Option<String>,
+  attempt: u32,
   max_retry: u32,
   base_backoff_ms: u64,
+  is_alert_rule: bool,
 }
 
-impl From<&OutboxItem> for SerOutbox {
-  fn from(i: &OutboxItem) -> Self {
-    let source_kind = match i.event.source {
-      TriggerSource::Pg => 0,
-      TriggerSource::Kv => 1,
-      TriggerSource::Cron => 2,
-      TriggerSource::Manual => 3,
-    };
+#[derive(Debug, icode::Encode, icode::Decode)]
+struct TriggerErrorRecord {
+  error_id: u64,
+  tenant_id: u64,
+  rule_id: u64,
+  trace_id: u64,
+  hop_depth: u8,
+  error_code: u16,
+  message: String,
+  created_ms: u64,
+}
+
+impl From<&OutboxItem> for OutboxEntry {
+  fn from(item: &OutboxItem) -> Self {
+    let event = &item.event;
     Self {
-      event_id: i.event.event_id,
-      source_kind,
-      source_path: i.event.source_path.as_ref().to_owned(),
-      event_kind: i.event.event_kind.as_ref().to_owned(),
-      ts_ms: i.event.ts.physical_ms,
-      ts_logical: i.event.ts.logical,
-      attempt: i.event.attempt,
-      payload: i.event.payload.clone(),
-      tenant_id: i.tenant_id,
-      mod_name: i.target_path.module.as_ref().to_owned(),
-      sub_path: i.target_path.sub_path.as_ref().to_owned(),
-      version: i.target_path.version.as_deref().map(str::to_owned),
-      is_alert_rule: i.is_alert_rule,
-      next_attempt_ms: i.next_attempt_ms,
-      max_retry: i.max_retry,
-      base_backoff_ms: i.base_backoff_ms,
+      event_id: event.event_id,
+      origin_tenant_id: event.origin_tenant_id.get(),
+      runner_tenant_id: event.runner_tenant_id.get(),
+      engine_id: event.source.get(),
+      source_path: event.source_path.as_ref().to_owned(),
+      event_kind: event.event_kind.as_ref().to_owned(),
+      commit_ts: event.ts.physical_ms,
+      trace_id: event.trace_id,
+      hop_depth: event.hop_depth,
+      truncated: event.truncated,
+      locator: event.locator.clone().unwrap_or_default(),
+      inline_payload: event.payload.clone(),
+      next_attempt_ms: item.next_attempt_ms,
+      rule_id: 0,
+      target_module: item.target_path.module.as_ref().to_owned(),
+      target_sub_path: item.target_path.sub_path.as_ref().to_owned(),
+      target_version: item.target_path.version.as_deref().map(str::to_owned),
+      attempt: event.attempt.max(1),
+      max_retry: item.max_retry.max(1),
+      base_backoff_ms: item.base_backoff_ms,
+      is_alert_rule: item.is_alert_rule,
     }
   }
 }
 
-impl SerOutbox {
+impl OutboxEntry {
   fn into_item(self) -> OutboxItem {
-    let source = match self.source_kind {
-      0 => TriggerSource::Pg,
-      1 => TriggerSource::Kv,
-      2 => TriggerSource::Cron,
-      _ => TriggerSource::Manual,
+    let origin_tenant_id = TenantId::new(self.origin_tenant_id).unwrap_or(TenantId::ROOT);
+    let runner_tenant_id = TenantId::new(self.runner_tenant_id).unwrap_or(origin_tenant_id);
+    let locator = (!self.locator.is_empty()).then_some(self.locator);
+    let module = if self.target_module.is_empty() {
+      String::from(self.source_path.as_str())
+    } else {
+      self.target_module
+    };
+    let sub_path = if self.target_sub_path.is_empty() {
+      String::from("/")
+    } else {
+      self.target_sub_path
     };
     OutboxItem {
       event: TriggerEvent {
         event_id: self.event_id,
-        source,
+        source: EngineId::new(self.engine_id),
         source_path: self.source_path.into_boxed_str(),
         event_kind: self.event_kind.into_boxed_str(),
-        ts: HlcTs::new(self.ts_ms, self.ts_logical),
-        attempt: self.attempt,
-        payload: self.payload,
+        ts: HlcTs::new(self.commit_ts, 0),
+        attempt: self.attempt.max(1),
+        payload: self.inline_payload,
+        origin_tenant_id,
+        runner_tenant_id,
+        trace_id: self.trace_id,
+        hop_depth: self.hop_depth,
+        truncated: self.truncated,
+        locator,
       },
-      tenant_id: self.tenant_id,
+      tenant_id: runner_tenant_id.get(),
       target_path: FnPath {
-        tenant_id: self.tenant_id,
-        module: self.mod_name.into_boxed_str(),
-        sub_path: self.sub_path.into_boxed_str(),
-        version: self.version.map(String::into_boxed_str),
+        tenant_id: runner_tenant_id.get(),
+        module: module.into_boxed_str(),
+        sub_path: sub_path.into_boxed_str(),
+        version: self.target_version.map(String::into_boxed_str),
       },
       is_alert_rule: self.is_alert_rule,
       next_attempt_ms: self.next_attempt_ms,
-      max_retry: self.max_retry,
+      max_retry: self.max_retry.max(1),
       base_backoff_ms: self.base_backoff_ms,
     }
   }
 }
 
-fn outbox_key(next_attempt_ms: u64, tenant_id: u64, event_id: u64) -> Vec<u8> {
-  format!("{OUTBOX_PREFIX}{next_attempt_ms:020}/{tenant_id:020}/{event_id:020}").into_bytes()
+fn outbox_pk(next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(16);
+  out.extend_from_slice(&next_attempt_ms.to_be_bytes());
+  out.extend_from_slice(&event_id.to_be_bytes());
+  out
 }
 
-fn outbox_end_key(now_ms: u64) -> Vec<u8> {
-  match now_ms.checked_add(1) {
-    Some(next) => format!("{OUTBOX_PREFIX}{next:020}/").into_bytes(),
-    None => OUTBOX_END.as_bytes().to_vec(),
-  }
+fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
+  tenant_row_key(origin, OUTBOX_TABLE, &outbox_pk(next_attempt_ms, event_id))
+}
+
+fn wrap_payload(payload: Vec<u8>) -> Vec<u8> {
+  encode_stored(&StoredValue {
+    ver: ValueVer::V1,
+    payload,
+    index_li: Vec::new(),
+  })
+}
+
+fn unwrap_payload(raw: &[u8]) -> TriggerResult<Vec<u8>> {
+  decode_stored(raw)
+    .map(|stored| stored.payload)
+    .map_err(|_| TriggerErr::Codec(Box::from("stored outbox envelope decode")))
 }
 
 fn encode_item(item: &OutboxItem) -> TriggerResult<Vec<u8>> {
-  sonic_rs::to_vec(&SerOutbox::from(item)).map_err(|e| TriggerErr::Codec(e.to_string().into()))
+  Ok(wrap_payload(icode::encode(&OutboxEntry::from(item))))
 }
 
 fn decode_item(raw: &[u8]) -> TriggerResult<OutboxItem> {
-  let ser: SerOutbox =
-    sonic_rs::from_slice(raw).map_err(|e| TriggerErr::Codec(e.to_string().into()))?;
-  Ok(ser.into_item())
+  let payload = unwrap_payload(raw)?;
+  let entry: OutboxEntry =
+    icode::decode(&payload).map_err(|_| TriggerErr::Codec(Box::from("outbox decode")))?;
+  Ok(entry.into_item())
+}
+
+fn decode_outbox_key(key: &[u8]) -> Option<(TenantId, u64, u64)> {
+  let tenant_key = decode_tenant_key(key)?;
+  if tenant_key.is_index || tenant_key.table != OUTBOX_TABLE || tenant_key.row_key.len() != 16 {
+    return None;
+  }
+  let next_attempt_ms = u64::from_be_bytes(tenant_key.row_key[..8].try_into().ok()?);
+  let event_id = u64::from_be_bytes(tenant_key.row_key[8..16].try_into().ok()?);
+  Some((tenant_key.tenant_id, next_attempt_ms, event_id))
+}
+
+fn map_err_code(code: &str) -> u16 {
+  if code == "LOOP_DEPTH_EXCEEDED" {
+    return ERR_LOOP_DEPTH_EXCEEDED;
+  }
+  let raw = ihash::hash64(code.as_bytes()) as u16;
+  if raw == 0 { 1 } else { raw }
+}
+
+fn error_row_item(rec: &ErrorRecord) -> TriggerResult<WriteItem> {
+  let tenant_id = TenantId::new(rec.tenant_id).unwrap_or(TenantId::ROOT);
+  let row = TriggerErrorRecord {
+    error_id: rec.event_id,
+    tenant_id: tenant_id.get(),
+    rule_id: 0,
+    trace_id: rec.event_id,
+    hop_depth: rec.attempt.min(u32::from(u8::MAX)) as u8,
+    error_code: map_err_code(rec.err_code.as_ref()),
+    message: format!("{}: {}", rec.err_code, rec.err_msg),
+    created_ms: rec.ts.physical_ms,
+  };
+  let key = tenant_row_key(tenant_id, TRIGGER_ERROR_TABLE, &rec.event_id.to_be_bytes());
+  Ok(WriteItem {
+    key,
+    op: WriteOp::Put(wrap_payload(icode::encode(&row))),
+    cond: WriteCond::None,
+  })
 }
 
 /// `!Send` transactional trigger outbox contract.
@@ -174,6 +259,18 @@ pub trait TriggerOutbox {
     next_attempt_ms: u64,
     next_attempt: u32,
   ) -> impl Future<Output = TriggerResult<()>>;
+
+  /// Writes one terminal error and deletes the outbox row in one atomic batch.
+  ///
+  /// Returns `Ok(false)` when the backend does not support atomic terminal writes
+  /// and the dispatcher must fall back to `ErrorSink` followed by [`Self::ack`].
+  fn complete_terminal(
+    &self,
+    _item: &OutboxItem,
+    _rec: &ErrorRecord,
+  ) -> impl Future<Output = TriggerResult<bool>> {
+    async move { Ok(false) }
+  }
 }
 
 struct ClaimSet {
@@ -196,31 +293,113 @@ impl ClaimSet {
   }
 }
 
-/// `KvStore`-backed ordered outbox implementation.
+/// Tenant-shard `anydb_sys_table` trigger outbox implementation.
 #[derive(Clone)]
-pub struct KvTriggerOutbox<S> {
+pub struct SysTriggerOutbox<S> {
   store: S,
   claimed: Rc<RefCell<ClaimSet>>,
+  configured_tenant_li: Rc<Vec<TenantId>>,
+  atomic_terminal: bool,
 }
 
-impl<S: KvStore> KvTriggerOutbox<S> {
-  /// Wraps a shard `KvStore` handle.
+/// Backwards-compatible alias for the sharded outbox implementation.
+pub type KvTriggerOutbox<S> = SysTriggerOutbox<S>;
+
+impl<S: KvStore> SysTriggerOutbox<S> {
+  /// Wraps a KV store handle and discovers tenant outbox shards from the store.
   pub fn new(store: S) -> Self {
     Self {
       store,
       claimed: Rc::new(RefCell::new(ClaimSet::new())),
+      configured_tenant_li: Rc::new(Vec::new()),
+      atomic_terminal: true,
     }
+  }
+
+  /// Restricts scans to an explicit tenant shard list instead of all system shards.
+  pub fn with_tenants(store: S, tenant_li: Vec<TenantId>) -> Self {
+    Self {
+      store,
+      claimed: Rc::new(RefCell::new(ClaimSet::new())),
+      configured_tenant_li: Rc::new(tenant_li),
+      atomic_terminal: true,
+    }
+  }
+
+  /// Delegates terminal errors to the configured `ErrorSink` before a separate ack.
+  #[must_use]
+  pub const fn with_external_error_sink(mut self) -> Self {
+    self.atomic_terminal = false;
+    self
+  }
+
+  async fn scan_range(&self, start: Vec<u8>, end: Vec<u8>) -> TriggerResult<Vec<KvPair>> {
+    if !end.is_empty() && start >= end {
+      return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cursor = start;
+    loop {
+      let range = KeyRange::forward(cursor.clone(), end.clone(), PAGE_SIZE);
+      let pair_li = self
+        .store
+        .scan(&range, None, None)
+        .await
+        .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+      let page_len = pair_li.len();
+      out.extend(pair_li);
+      if page_len < PAGE_SIZE {
+        break;
+      }
+      let Some(last) = out.last().map(|pair| &pair.key) else {
+        break;
+      };
+      let mut next = last.clone();
+      next.push(0);
+      cursor = next;
+    }
+    Ok(out)
+  }
+
+  async fn scan_outbox_rows(&self) -> TriggerResult<Vec<(TenantId, OutboxItem)>> {
+    let mut row_li = Vec::new();
+    if self.configured_tenant_li.is_empty() {
+      let start = vec![anydb_sys_table::SYS_PREFIX];
+      let end = prefix_upper(&start).unwrap_or_else(|| vec![anydb_sys_table::SYS_PREFIX + 1]);
+      let pair_li = self.scan_range(start, end).await?;
+      for pair in pair_li {
+        let Some((tenant_id, ..)) = decode_outbox_key(&pair.key) else {
+          continue;
+        };
+        row_li.push((tenant_id, decode_item(&pair.val)?));
+      }
+    } else {
+      for tenant_id in self.configured_tenant_li.iter().copied() {
+        let start = tenant_main_prefix(tenant_id, OUTBOX_TABLE);
+        let end = prefix_upper(&start).unwrap_or_default();
+        let pair_li = self.scan_range(start, end).await?;
+        for pair in pair_li {
+          let Some((row_tenant, ..)) = decode_outbox_key(&pair.key) else {
+            continue;
+          };
+          row_li.push((row_tenant, decode_item(&pair.val)?));
+        }
+      }
+    }
+    Ok(row_li)
   }
 }
 
-impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
+impl<S: KvStore> TriggerOutbox for SysTriggerOutbox<S> {
   fn enqueue_in_txn<T: KvTxn>(&self, txn: &mut T, item: &OutboxItem) -> TriggerResult<()> {
     let val = encode_item(item)?;
+    let key = outbox_key(
+      item.event.origin_tenant_id,
+      item.next_attempt_ms,
+      item.event.event_id,
+    );
     txn
-      .put(
-        outbox_key(item.next_attempt_ms, item.tenant_id, item.event.event_id),
-        val,
-      )
+      .put(key, val)
       .map_err(|e| TriggerErr::Store(e.to_string().into()))
   }
 
@@ -228,15 +407,20 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let range = KeyRange::forward(OUTBOX_PREFIX.as_bytes(), outbox_end_key(now_ms), limit);
-    let pair_li = self
-      .store
-      .scan(&range, None, None)
-      .await
-      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-    let mut out = Vec::with_capacity(pair_li.len());
-    for pair in pair_li {
-      let item = decode_item(&pair.val)?;
+    let mut due_li: Vec<(TenantId, OutboxItem)> = self
+      .scan_outbox_rows()
+      .await?
+      .into_iter()
+      .filter(|(_, item)| item.next_attempt_ms <= now_ms)
+      .collect();
+    due_li.sort_by_key(|(tenant_id, item)| {
+      (item.next_attempt_ms, item.event.event_id, tenant_id.get())
+    });
+    let mut out = Vec::with_capacity(limit.min(due_li.len()));
+    for (_, item) in due_li {
+      if out.len() >= limit {
+        break;
+      }
       if self.claim(&item)? {
         out.push(item);
       }
@@ -245,29 +429,39 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
   }
 
   fn claim(&self, item: &OutboxItem) -> TriggerResult<bool> {
-    Ok(self.claimed.borrow_mut().insert(item.tenant_id, item.event.event_id))
+    Ok(
+      self
+        .claimed
+        .borrow_mut()
+        .insert(item.event.origin_tenant_id.get(), item.event.event_id),
+    )
   }
 
   fn release(&self, item: &OutboxItem) {
-    self.claimed.borrow_mut().remove(item.tenant_id, item.event.event_id);
+    self
+      .claimed
+      .borrow_mut()
+      .remove(item.event.origin_tenant_id.get(), item.event.event_id);
   }
 
   async fn next_due_ms(&self) -> TriggerResult<Option<u64>> {
-    let range = KeyRange::forward(OUTBOX_PREFIX.as_bytes(), OUTBOX_END.as_bytes(), 1);
-    let pair_li = self
-      .store
-      .scan(&range, None, None)
-      .await
-      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
-    match pair_li.first() {
-      Some(pair) => Ok(Some(decode_item(&pair.val)?.next_attempt_ms)),
-      None => Ok(None),
-    }
+    Ok(
+      self
+        .scan_outbox_rows()
+        .await?
+        .into_iter()
+        .map(|(_, item)| item.next_attempt_ms)
+        .min(),
+    )
   }
 
   async fn ack(&self, item: &OutboxItem) -> TriggerResult<()> {
     let del = WriteItem {
-      key: outbox_key(item.next_attempt_ms, item.tenant_id, item.event.event_id),
+      key: outbox_key(
+        item.event.origin_tenant_id,
+        item.next_attempt_ms,
+        item.event.event_id,
+      ),
       op: WriteOp::Delete,
       cond: WriteCond::None,
     };
@@ -275,8 +469,9 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
       .store
       .write_batch(&[del], None)
       .await
-      .map(|_| ())
-      .map_err(|e| TriggerErr::Store(e.to_string().into()))
+      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+    self.release(item);
+    Ok(())
   }
 
   async fn reschedule(
@@ -289,14 +484,15 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
     next.next_attempt_ms = next_attempt_ms;
     next.event.attempt = next_attempt;
     let val = encode_item(&next)?;
+    let origin = item.event.origin_tenant_id;
     let ops = [
       WriteItem {
-        key: outbox_key(item.next_attempt_ms, item.tenant_id, item.event.event_id),
+        key: outbox_key(origin, item.next_attempt_ms, item.event.event_id),
         op: WriteOp::Delete,
         cond: WriteCond::None,
       },
       WriteItem {
-        key: outbox_key(next_attempt_ms, item.tenant_id, item.event.event_id),
+        key: outbox_key(origin, next_attempt_ms, item.event.event_id),
         op: WriteOp::Put(val),
         cond: WriteCond::None,
       },
@@ -308,5 +504,55 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
     self.release(item);
     Ok(())
+  }
+
+  async fn complete_terminal(&self, item: &OutboxItem, rec: &ErrorRecord) -> TriggerResult<bool> {
+    if !self.atomic_terminal {
+      return Ok(false);
+    }
+    let ops = [
+      WriteItem {
+        key: outbox_key(
+          item.event.origin_tenant_id,
+          item.next_attempt_ms,
+          item.event.event_id,
+        ),
+        op: WriteOp::Delete,
+        cond: WriteCond::None,
+      },
+      error_row_item(rec)?,
+    ];
+    self
+      .store
+      .write_batch(&ops, None)
+      .await
+      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+    self.release(item);
+    Ok(true)
+  }
+}
+
+/// Unified `anydb.trigger_error` sink for terminal trigger failures.
+pub struct SysErrorSink<S> {
+  store: S,
+}
+
+impl<S> SysErrorSink<S> {
+  /// Wraps one KV store handle used for the unified trigger error table.
+  pub const fn new(store: S) -> Self {
+    Self { store }
+  }
+}
+
+impl<S: KvStore> ErrorSink for SysErrorSink<S> {
+  async fn record_error(&self, rec: ErrorRecord) -> WorkerResult<()> {
+    let item = error_row_item(&rec)
+      .map_err(|err| anydb_worker_spi::WorkerErr::Db(err.to_string().into()))?;
+    self
+      .store
+      .write_batch(&[item], None)
+      .await
+      .map(|_| ())
+      .map_err(|e| anydb_worker_spi::WorkerErr::Db(e.to_string().into()))
   }
 }

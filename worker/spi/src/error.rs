@@ -44,6 +44,12 @@ pub enum WorkerErr {
   /// Invalid or corrupted worker bundle artifact.
   #[error("worker bundle error: {0}")]
   Bundle(Box<str>),
+  /// Causal trigger recursion exceeded `max_depth`.
+  #[error("loop depth exceeded")]
+  LoopDepthExceeded,
+  /// Email binding or sender domain denied.
+  #[error("email denied: {0}")]
+  EmailDenied(Box<str>),
 }
 
 /// Convenience result alias for worker SPI calls.

@@ -8,7 +8,9 @@ use std::{
 };
 
 use anydb_srv::reload::{ReloadCfg, ReloadController, ReloadOutcome};
-use sd_reload::{Error as ReloadErr, GracefulReload, ListenFd, Result as ReloadRes, Signal, WarnReload};
+use sd_reload::{
+  Error as ReloadErr, GracefulReload, ListenFd, Result as ReloadRes, Signal, WarnReload,
+};
 
 #[derive(Default)]
 struct MockState {
@@ -83,7 +85,9 @@ impl GracefulReload for MockReload {
 
   fn reexec(&self, bin_path: &Path, arg_li: &[OsString]) -> ReloadRes<()> {
     let mut state = self.state.borrow_mut();
-    state.reexec_li.push((bin_path.to_path_buf(), arg_li.to_vec()));
+    state
+      .reexec_li
+      .push((bin_path.to_path_buf(), arg_li.to_vec()));
     if state.fail_reexec {
       return Err(ReloadErr::Io(io::Error::other("exec failed")));
     }

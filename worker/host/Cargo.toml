@@ -15,9 +15,14 @@ workspace = true
 
 [dependencies]
 anydb_kv_spi.workspace = true
+anydb_mail_core.workspace = true
+anydb_sys_table.workspace = true
+anydb_tenant_spi.workspace = true
+icode.workspace = true
 anydb_obj_api.workspace = true
 anydb_worker_spi.workspace = true
 hio = { workspace = true, default-features = false, features = [
+  "epoll",
   "tcp",
   "dns",
   "req",

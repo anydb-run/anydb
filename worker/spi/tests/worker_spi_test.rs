@@ -7,11 +7,11 @@ use std::{
 };
 
 use anydb_worker_spi::{
-  BucketBindingSpec, BundleLoader, DbBindingSpec, EngineStats, FnPath, HeaderItem, NoopWorkerHost,
-  ObjCall, ObjGetOpt, ObjListOpt, ObjOnlyIf, ObjPutMode, ObjPutOpt, ObjRange, ScheduledEvent,
-  SocketStream, SqlCallKind, SqlStmt, SqlTx, SqlVal, TriggerEvent, TriggerOutcome, TriggerSource,
-  WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost, WorkerMethod,
-  WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
+  BucketBindingSpec, BundleLoader, DbBindingSpec, EngineId, EngineStats, FnPath, HeaderItem,
+  NoopWorkerHost, ObjCall, ObjGetOpt, ObjListOpt, ObjOnlyIf, ObjPutMode, ObjPutOpt, ObjRange,
+  ScheduledEvent, SocketStream, SqlCallKind, SqlStmt, SqlTx, SqlVal, TenantId, TriggerEvent,
+  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost,
+  WorkerMethod, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
 use hlc_clock::HlcTs;
 
@@ -242,6 +242,7 @@ fn sample_bundle(size_byte: usize) -> WorkerBundle {
       prefix: Box::from("certs"),
       read_only: false,
     }],
+    email_binding_li: Vec::new(),
     env_var_li: vec![(Box::from("ENV"), Box::from("test"))],
     quota: WorkerQuota::default(),
   }
@@ -285,7 +286,13 @@ fn worker_engine_bundle_and_noop_host_contracts() {
 
   let event_li = vec![TriggerEvent {
     event_id: 1,
-    source: TriggerSource::Pg,
+    source: EngineId::PG,
+    origin_tenant_id: TenantId::ROOT,
+    runner_tenant_id: TenantId::ROOT,
+    trace_id: 1,
+    hop_depth: 0,
+    truncated: false,
+    locator: None,
     source_path: Box::from("cert.cert"),
     event_kind: Box::from("INSERT"),
     ts: HlcTs::new(100, 0),

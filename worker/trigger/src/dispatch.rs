@@ -3,7 +3,7 @@
 use std::{future::Future, mem};
 
 use anydb_worker_spi::{
-  ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome, TriggerSource,
+  EngineId, ErrorRecord, ErrorSink, FnPath, TenantId, TriggerEvent, TriggerOutcome,
 };
 use ihash::{HashMap, HashMapExt};
 
@@ -64,7 +64,13 @@ pub struct TriggerDispatcher<O, I, E> {
 fn event_take(item: &mut OutboxItem) -> TriggerEvent {
   let placeholder = TriggerEvent {
     event_id: 0,
-    source: TriggerSource::Manual,
+    source: EngineId::WORKER,
+    origin_tenant_id: TenantId::ROOT,
+    runner_tenant_id: TenantId::ROOT,
+    trace_id: 1,
+    hop_depth: 0,
+    truncated: false,
+    locator: None,
     source_path: Box::from(""),
     event_kind: Box::from(""),
     ts: item.event.ts,
@@ -147,17 +153,16 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       let mut pair_iter = item_li.into_iter().zip(event_li);
       while let Some((mut item, event)) = pair_iter.next() {
         item.event = event;
-        let outcome = outcome_iter.next().unwrap_or_else(|| {
-          TriggerOutcome::Retry {
+        let outcome = outcome_iter
+          .next()
+          .unwrap_or_else(|| TriggerOutcome::Retry {
             code: Box::from("BATCH_SHORT_REPLY"),
             msg: format!(
               "invoker returned {} outcomes for {} events",
-              outcome_cnt,
-              stats.polled
+              outcome_cnt, stats.polled
             )
             .into(),
-          }
-        });
+          });
         if let Err(err) = self.apply_outcome(now_ms, item, outcome, &mut stats).await {
           for (rem, _) in pair_iter {
             self.outbox.release(&rem);
@@ -230,15 +235,24 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       ts: item.event.ts,
       attempt: item.event.attempt,
     };
-    if let Err(err) = self.err_sink.record_error(rec).await {
-      self.outbox.release(&item);
-      return Err(TriggerErr::Store(
-        format!("error sink write failed: {err}").into(),
-      ));
-    }
-    if let Err(err) = self.outbox.ack(&item).await {
-      self.outbox.release(&item);
-      return Err(err);
+    let handled = match self.outbox.complete_terminal(&item, &rec).await {
+      Ok(handled) => handled,
+      Err(err) => {
+        self.outbox.release(&item);
+        return Err(err);
+      }
+    };
+    if !handled {
+      if let Err(err) = self.err_sink.record_error(rec).await {
+        self.outbox.release(&item);
+        return Err(TriggerErr::Store(
+          format!("error sink write failed: {err}").into(),
+        ));
+      }
+      if let Err(err) = self.outbox.ack(&item).await {
+        self.outbox.release(&item);
+        return Err(err);
+      }
     }
     stats.terminal_failed += 1;
     Ok(())

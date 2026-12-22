@@ -54,7 +54,9 @@ where
         event_li.len()
       ];
     };
-    let res = engine.call_trigger_batch(&bundle, event_li, &self.host).await;
+    let res = engine
+      .call_trigger_batch(&bundle, event_li, &self.host)
+      .await;
     *self.engine.borrow_mut() = Some(engine);
     match res {
       Ok(outcome_li) => outcome_li,

@@ -8,8 +8,8 @@ use anydb_worker_spi::{
 use hio::{
   PlatDriver,
   dns::{AddrList, AddrQType, DnsCfg, Resolver},
+  req::{Client, ClientBuilder},
 };
-use hio::req::{Client, ClientBuilder};
 use hio_buf::LocalBuf;
 use hio_exec::timeout;
 use hio_req::{ReqError, parse_url};
@@ -72,13 +72,20 @@ impl HioFetchHost {
       let msg = last_err
         .map(|err| err.to_string())
         .unwrap_or_else(|| String::from("no resolved address"));
-      return Err(WorkerErr::Io(format!("resolve `{host}` failed: {msg}").into()));
+      return Err(WorkerErr::Io(
+        format!("resolve `{host}` failed: {msg}").into(),
+      ));
     }
     self.egress.check_resolved(host, &addr_li)?;
     Ok(addr_li)
   }
 
-  fn client_for(&self, host: &str, addr_li: &AddrList, timeout_remain: Duration) -> WorkerResult<Client> {
+  fn client_for(
+    &self,
+    host: &str,
+    addr_li: &AddrList,
+    timeout_remain: Duration,
+  ) -> WorkerResult<Client> {
     let cfg = DnsCfg::new().with_host_map([(host.to_owned(), addr_li.clone())]);
     let resolver = Resolver::new(hio::current_net_core(), cfg);
     ClientBuilder::new(Rc::clone(&self.driver))

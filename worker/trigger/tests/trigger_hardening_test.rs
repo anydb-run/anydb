@@ -5,15 +5,17 @@ use std::{
 };
 
 use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
+use anydb_sys_table::{decode_tenant_key, tenant_main_prefix, tenant_row_key};
+use anydb_tenant_spi::{SysTableId, TenantId};
 use anydb_worker_spi::{
-  BundleLoader, EngineStats, ErrorRecord, ErrorSink, FnPath, NoopWorkerHost, ScheduledEvent,
-  TriggerEvent, TriggerOutcome, TriggerSource, WorkerBundle, WorkerChunk, WorkerChunkKind,
+  BundleLoader, EngineId, EngineStats, ErrorRecord, ErrorSink, FnPath, NoopWorkerHost,
+  ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind,
   WorkerEngine, WorkerErr, WorkerHost, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_trigger::{
-  EngineInvoker, KvTriggerOutbox, OutboxItem, TriggerClock, TriggerDispatcher, TriggerLoop,
-  TriggerOutbox, TriggerWake, WorkerInvoker,
+  EngineInvoker, KvTriggerOutbox, OutboxItem, SysTriggerOutbox, TriggerClock, TriggerDispatcher,
+  TriggerLoop, TriggerOutbox, TriggerWake, WorkerInvoker,
 };
 use hlc_clock::HlcTs;
 
@@ -47,12 +49,7 @@ impl WorkerInvoker for CountingInvoker {
     }
     let mut out = Vec::new();
     for i in 0..event_li.len().min(wanted) {
-      out.push(
-        src_li
-          .get(i)
-          .cloned()
-          .unwrap_or(TriggerOutcome::Ack),
-      );
+      out.push(src_li.get(i).cloned().unwrap_or(TriggerOutcome::Ack));
     }
     out
   }
@@ -77,7 +74,13 @@ fn sample_item(event_id: u64, path: &str, max_retry: u32, base_backoff_ms: u64) 
   OutboxItem {
     event: TriggerEvent {
       event_id,
-      source: TriggerSource::Pg,
+      source: EngineId::PG,
+      origin_tenant_id: TenantId::new(7).expect("tenant"),
+      runner_tenant_id: TenantId::new(7).expect("tenant"),
+      trace_id: 1,
+      hop_depth: 0,
+      truncated: false,
+      locator: None,
       source_path: Box::from("pg/ops/cert/cert"),
       event_kind: Box::from("insert"),
       ts: HlcTs::new(1000, 0),
@@ -134,7 +137,7 @@ async fn short_reply_never_acknowledges_missing_events() {
 #[hio::test]
 async fn error_sink_failure_keeps_item_pending_and_restart_writes_once() {
   let kv = MemKvStore::new();
-  let outbox = KvTriggerOutbox::new(kv.clone());
+  let outbox = KvTriggerOutbox::new(kv.clone()).with_external_error_sink();
   let mut txn = kv.begin(None).await.unwrap();
   outbox
     .enqueue_in_txn(&mut txn, &sample_item(9, "/ops/cert/dispatch", 1, 100))
@@ -163,7 +166,7 @@ async fn error_sink_failure_keeps_item_pending_and_restart_writes_once() {
 
   // Simulate a process restart with a fresh outbox and dispatcher over the same KV store.
   let restarted = TriggerDispatcher::new(
-    KvTriggerOutbox::new(kv.clone()),
+    KvTriggerOutbox::new(kv.clone()).with_external_error_sink(),
     CountingInvoker {
       outcome_li: Rc::new(RefCell::new(vec![TriggerOutcome::Reject {
         code: Box::from("BAD_EVENT"),
@@ -180,7 +183,13 @@ async fn error_sink_failure_keeps_item_pending_and_restart_writes_once() {
   let stats = restarted.dispatch_once(1000, 10).await.unwrap();
   assert_eq!(stats.terminal_failed, 1);
   assert_eq!(rec_li.borrow().len(), 1);
-  assert_eq!(KvTriggerOutbox::new(kv.clone()).next_due_ms().await.unwrap(), None);
+  assert_eq!(
+    KvTriggerOutbox::new(kv.clone())
+      .next_due_ms()
+      .await
+      .unwrap(),
+    None
+  );
   let again = restarted.dispatch_once(1000, 10).await.unwrap();
   assert_eq!(again.polled, 0);
   assert_eq!(rec_li.borrow().len(), 1);
@@ -193,10 +202,7 @@ async fn ten_thousand_distinct_paths_group_in_linear_time() {
   let mut txn = kv.begin(None).await.unwrap();
   for id in 1..=10_000_u64 {
     outbox
-      .enqueue_in_txn(
-        &mut txn,
-        &sample_item(id, &format!("/m/{id}"), 1, 100),
-      )
+      .enqueue_in_txn(&mut txn, &sample_item(id, &format!("/m/{id}"), 1, 100))
       .unwrap();
   }
   txn.commit(None).await.unwrap();
@@ -347,12 +353,7 @@ impl WorkerEngine for MockEngine {
     _host: &H,
   ) -> WorkerResult<Vec<TriggerOutcome>> {
     self.seen_li.borrow_mut().push(event_li.len());
-    Ok(
-      event_li
-        .iter()
-        .map(|_| TriggerOutcome::Ack)
-        .collect(),
-    )
+    Ok(event_li.iter().map(|_| TriggerOutcome::Ack).collect())
   }
 }
 
@@ -372,6 +373,7 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
     }],
     db_binding_li: Vec::new(),
     bucket_binding_li: Vec::new(),
+    email_binding_li: Vec::new(),
     env_var_li: Vec::new(),
     quota: WorkerQuota::default(),
   };
@@ -389,7 +391,13 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
   let event_li = vec![
     TriggerEvent {
       event_id: 1,
-      source: TriggerSource::Pg,
+      source: EngineId::PG,
+      origin_tenant_id: TenantId::new(7).expect("tenant"),
+      runner_tenant_id: TenantId::new(7).expect("tenant"),
+      trace_id: 1,
+      hop_depth: 0,
+      truncated: false,
+      locator: None,
       source_path: Box::from("t"),
       event_kind: Box::from("insert"),
       ts: HlcTs::new(1, 0),
@@ -398,7 +406,13 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
     },
     TriggerEvent {
       event_id: 2,
-      source: TriggerSource::Pg,
+      source: EngineId::PG,
+      origin_tenant_id: TenantId::new(7).expect("tenant"),
+      runner_tenant_id: TenantId::new(7).expect("tenant"),
+      trace_id: 1,
+      hop_depth: 0,
+      truncated: false,
+      locator: None,
       source_path: Box::from("t"),
       event_kind: Box::from("insert"),
       ts: HlcTs::new(2, 0),
@@ -410,4 +424,208 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
   assert_eq!(outcomes, vec![TriggerOutcome::Ack, TriggerOutcome::Ack]);
   assert_eq!(load_cnt.get(), 1);
   assert_eq!(seen_li.borrow().as_slice(), &[2]);
+}
+
+#[derive(Clone)]
+struct FailErrorStore {
+  inner: MemKvStore,
+  fail: Rc<Cell<bool>>,
+}
+
+impl KvStore for FailErrorStore {
+  type Txn = <MemKvStore as KvStore>::Txn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    let touches_error = item_li.iter().any(|item| {
+      matches!(item.op, WriteOp::Put(_))
+        && decode_tenant_key(&item.key)
+          .is_some_and(|key| !key.is_index && key.table == SysTableId::TRIGGER_ERROR)
+    });
+    if self.fail.get() && touches_error {
+      return Err(KvErr::Unavailable(Box::from(
+        "injected trigger_error failure",
+      )));
+    }
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
+
+#[hio::test]
+async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
+  let inner = MemKvStore::new();
+  let fail = Rc::new(Cell::new(true));
+  let store = FailErrorStore {
+    inner: inner.clone(),
+    fail: Rc::clone(&fail),
+  };
+  let outbox = SysTriggerOutbox::new(store.clone());
+  let mut txn = store.begin(None).await.unwrap();
+  outbox
+    .enqueue_in_txn(&mut txn, &sample_item(33, "/ops/cert/dispatch", 1, 100))
+    .unwrap();
+  txn.commit(None).await.unwrap();
+  let reject = TriggerOutcome::Reject {
+    code: Box::from("BAD_EVENT"),
+    msg: Box::from("invalid payload"),
+  };
+  let disp = TriggerDispatcher::new(
+    outbox.clone(),
+    CountingInvoker {
+      outcome_li: Rc::new(RefCell::new(vec![reject.clone()])),
+      batch_reply_cnt: Cell::new(1),
+      call_cnt: Rc::new(Cell::new(0)),
+    },
+    RecordingErrorSink {
+      fail: Cell::new(false),
+      rec_li: Rc::new(RefCell::new(Vec::new())),
+    },
+  );
+  assert!(disp.dispatch_once(1000, 10).await.is_err());
+  assert_eq!(outbox.next_due_ms().await.unwrap(), Some(1000));
+  let tenant = TenantId::new(7).expect("tenant");
+  let err_prefix = tenant_main_prefix(tenant, SysTableId::TRIGGER_ERROR);
+  let err_end = anydb_sys_table::prefix_upper(&err_prefix).unwrap();
+  let empty_rows = inner
+    .scan(
+      &KeyRange::forward(err_prefix.clone(), err_end.clone(), 10),
+      None,
+      None,
+    )
+    .await
+    .unwrap();
+  assert!(empty_rows.is_empty());
+
+  fail.set(false);
+  let restarted = TriggerDispatcher::new(
+    SysTriggerOutbox::new(store.clone()),
+    CountingInvoker {
+      outcome_li: Rc::new(RefCell::new(vec![reject])),
+      batch_reply_cnt: Cell::new(1),
+      call_cnt: Rc::new(Cell::new(0)),
+    },
+    RecordingErrorSink {
+      fail: Cell::new(false),
+      rec_li: Rc::new(RefCell::new(Vec::new())),
+    },
+  );
+  let stats = restarted.dispatch_once(1000, 10).await.unwrap();
+  assert_eq!(stats.terminal_failed, 1);
+  let rows = inner
+    .scan(&KeyRange::forward(err_prefix, err_end, 10), None, None)
+    .await
+    .unwrap();
+  assert_eq!(rows.len(), 1);
+  assert!(String::from_utf8_lossy(&rows[0].val).contains("BAD_EVENT"));
+  let decoded = decode_tenant_key(&rows[0].key).expect("tenant key");
+  assert_eq!(decoded.tenant_id, tenant);
+  assert_eq!(decoded.table, SysTableId::TRIGGER_ERROR);
+  assert_eq!(
+    SysTriggerOutbox::new(store).next_due_ms().await.unwrap(),
+    None
+  );
+  let again = restarted.dispatch_once(1000, 10).await.unwrap();
+  assert_eq!(again.polled, 0);
+}
+
+#[hio::test]
+async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encoding() {
+  let kv = MemKvStore::new();
+  let outbox = SysTriggerOutbox::new(kv.clone());
+  let tenant = TenantId::new(7).expect("tenant");
+  let item = sample_item(41, "/ops/cert/dispatch", 1, 100);
+  let mut txn = kv.begin(None).await.unwrap();
+  outbox.enqueue_in_txn(&mut txn, &item).unwrap();
+  txn.commit(None).await.unwrap();
+  let prefix = tenant_main_prefix(tenant, SysTableId::new(99));
+  let end = anydb_sys_table::prefix_upper(&prefix).unwrap();
+  let rows = kv
+    .scan(&KeyRange::forward(prefix, end, 10), None, None)
+    .await
+    .unwrap();
+  assert_eq!(rows.len(), 1);
+  let expected = tenant_row_key(
+    tenant,
+    SysTableId::new(99),
+    &[
+      &item.next_attempt_ms.to_be_bytes()[..],
+      &item.event.event_id.to_be_bytes()[..],
+    ]
+    .concat(),
+  );
+  assert_eq!(rows[0].key, expected);
+  let stored = anydb_sys_table::decode_stored(&rows[0].val).unwrap();
+  let raw: OutboxEntryProbe = icode::decode(&stored.payload).unwrap();
+  assert_eq!(raw.origin_tenant_id, 7);
+  assert_eq!(raw.runner_tenant_id, 7);
+  assert_eq!(raw.target_module, "ops/cert/dispatch");
+  assert_eq!(raw.target_sub_path, "/");
+}
+
+#[derive(icode::Decode)]
+struct OutboxEntryProbe {
+  event_id: u64,
+  origin_tenant_id: u64,
+  runner_tenant_id: u64,
+  engine_id: u16,
+  source_path: String,
+  event_kind: String,
+  commit_ts: u64,
+  trace_id: u64,
+  hop_depth: u8,
+  truncated: bool,
+  locator: Vec<u8>,
+  inline_payload: Vec<u8>,
+  next_attempt_ms: u64,
+  rule_id: u64,
+  target_module: String,
+  target_sub_path: String,
+  target_version: Option<String>,
+  attempt: u32,
+  max_retry: u32,
+  base_backoff_ms: u64,
+  is_alert_rule: bool,
 }

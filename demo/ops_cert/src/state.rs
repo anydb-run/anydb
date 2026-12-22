@@ -7,7 +7,7 @@ use std::{
 };
 
 use anydb_worker_spi::{
-  FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TriggerEvent, TriggerSource, WorkerErr,
+  FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TriggerEvent, EngineId, TenantId, WorkerErr,
   WorkerResult,
 };
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
@@ -344,7 +344,13 @@ impl OpsDbState {
     let item = OutboxItem {
       event: TriggerEvent {
         event_id,
-        source: TriggerSource::Pg,
+        source: EngineId::PG,
+        origin_tenant_id: TenantId::ROOT,
+        runner_tenant_id: TenantId::ROOT,
+        trace_id: 1,
+        hop_depth: 0,
+        truncated: false,
+        locator: None,
         source_path: Box::from(req.source_path),
         event_kind: Box::from(req.event_kind),
         ts: HlcTs::new(now_ms, 0),

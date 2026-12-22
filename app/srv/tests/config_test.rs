@@ -525,8 +525,11 @@ fn postgresql_engine_is_not_required() {
 
 #[test]
 fn single_node_defaults_to_empty_peer_endpoints() {
-  let cfg = config::build_cfg(&matches(&["anydbd", "--peer-endpoint-li", ""]), FileCfg::default())
-    .expect("empty peer endpoints must be allowed for single-node runs");
+  let cfg = config::build_cfg(
+    &matches(&["anydbd", "--peer-endpoint-li", ""]),
+    FileCfg::default(),
+  )
+  .expect("empty peer endpoints must be allowed for single-node runs");
   assert!(cfg.engine.peer_endpoint_li.is_empty());
 }
 

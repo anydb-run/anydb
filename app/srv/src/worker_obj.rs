@@ -52,7 +52,10 @@ fn encode(meta: &ObjMeta, data: &[u8]) -> Vec<u8> {
 
 fn decode(key: ObjKey, raw: &[u8]) -> ObjResult<(ObjMeta, Vec<u8>)> {
   if raw.len() < HEADER_BYTE {
-    return Err(ObjErr::Corrupt { expected: HEADER_BYTE as u32, actual: raw.len() as u32 });
+    return Err(ObjErr::Corrupt {
+      expected: HEADER_BYTE as u32,
+      actual: raw.len() as u32,
+    });
   }
   let version = u64::from_le_bytes(raw[0..8].try_into().expect("version"));
   let etag = u64::from_le_bytes(raw[8..16].try_into().expect("etag"));
@@ -111,7 +114,9 @@ impl<B: KvStore> KvObjStore<B> {
       .map_err(kv_err)?;
     let mut out = Vec::with_capacity(pair_li.len());
     for pair in pair_li {
-      let Some(key) = key_decode(&pair.key) else { continue };
+      let Some(key) = key_decode(&pair.key) else {
+        continue;
+      };
       let (meta, _) = decode(key, &pair.val)?;
       out.push(meta);
     }
@@ -176,7 +181,11 @@ impl<B: KvStore> ObjStore for KvObjStore<B> {
     if self.read_entry(key).await?.is_none() {
       return Ok(false);
     }
-    let item = WriteItem { key: key_encode(key.as_str()), op: WriteOp::Delete, cond: WriteCond::None };
+    let item = WriteItem {
+      key: key_encode(key.as_str()),
+      op: WriteOp::Delete,
+      cond: WriteCond::None,
+    };
     self.kv.write_batch(&[item], None).await.map_err(kv_err)?;
     Ok(true)
   }
@@ -189,14 +198,21 @@ impl<B: KvStore> ObjStore for KvObjStore<B> {
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    let raw = self.kv.get(&fence_key(scope), None, None).await.map_err(kv_err)?;
+    let raw = self
+      .kv
+      .get(&fence_key(scope), None, None)
+      .await
+      .map_err(kv_err)?;
     let current = raw
       .as_deref()
       .and_then(|bytes| bytes.try_into().ok())
       .map(u64::from_be_bytes)
       .unwrap_or(0);
     if epoch.0 < current {
-      return Err(ObjErr::StaleEpoch { expected: Epoch(current), actual: epoch });
+      return Err(ObjErr::StaleEpoch {
+        expected: Epoch(current),
+        actual: epoch,
+      });
     }
     let item = WriteItem {
       key: fence_key(scope),
@@ -225,17 +241,24 @@ impl<B: KvStore> ObjListPaginated for KvObjStore<B> {
       prefix.extend_from_slice(req.prefix.as_bytes());
       prefix
     });
-    let mut item_li = self.list_scan(start, end, req.limit.saturating_add(1)).await?;
+    let mut item_li = self
+      .list_scan(start, end, req.limit.saturating_add(1))
+      .await?;
     let truncated = item_li.len() > req.limit;
     if truncated {
       item_li.truncate(req.limit);
     }
     let next_cursor = if truncated {
-      item_li.last().map(|meta| ListCursor::new(meta.key.as_str()))
+      item_li
+        .last()
+        .map(|meta| ListCursor::new(meta.key.as_str()))
     } else {
       None
     };
-    Ok(ListPage { item_li, next_cursor, truncated })
+    Ok(ListPage {
+      item_li,
+      next_cursor,
+      truncated,
+    })
   }
 }
-

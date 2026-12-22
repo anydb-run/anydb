@@ -9,8 +9,8 @@ use anydb_kv_mock::spi::MemKvStore;
 use anydb_kv_spi::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_obj_api::MemObjStore;
 use anydb_worker_host::{
-  DbHostAdapter, ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost, KvErrorSink,
-  ObjHostAdapter,
+  DbHostAdapter, ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost,
+  KvErrorSink, ObjHostAdapter,
 };
 use anydb_worker_spi::{
   DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
@@ -98,7 +98,9 @@ async fn denied_target_never_opens_a_tcp_connection() {
     .await;
   assert!(matches!(res, Err(WorkerErr::EgressDenied(_))));
   let socket = HioSocketHost::new(EgressPolicy::strict());
-  let res = socket.connect_tcp("127.0.0.1", port, Duration::from_secs(1)).await;
+  let res = socket
+    .connect_tcp("127.0.0.1", port, Duration::from_secs(1))
+    .await;
   assert!(matches!(res, Err(WorkerErr::EgressDenied(_))));
   hio_exec::sleep(Duration::from_millis(80)).await;
   assert_eq!(dial_cnt.get(), 0);
@@ -139,8 +141,7 @@ async fn redirect_and_total_timeout_budget_are_monotonic() {
           sleep(Duration::from_millis(150)).await;
           let _ = sock
             .write_all(
-              b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"
-                .to_vec(),
+              b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow".to_vec(),
             )
             .await;
         }

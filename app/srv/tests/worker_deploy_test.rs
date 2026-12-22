@@ -26,10 +26,17 @@ fn deploy_request_persists_manifest_and_chunks() {
       },
       "chunk_li": [{"path":"index.js","data_b64":"b2s="}]
     }"#;
-    let manifest = service.deploy_json(body.as_bytes(), 100).await.expect("deploy");
+    let manifest = service
+      .deploy_json(body.as_bytes(), 100)
+      .await
+      .expect("deploy");
     assert_eq!(manifest.name, "ops");
     assert_eq!(manifest.chunk_li[0].crc32, "79dcdd47");
-    let loaded = service.load_current(7, "ops").await.expect("load").expect("manifest");
+    let loaded = service
+      .load_current(7, "ops")
+      .await
+      .expect("load")
+      .expect("manifest");
     assert_eq!(loaded.etag, manifest.etag);
   });
 }

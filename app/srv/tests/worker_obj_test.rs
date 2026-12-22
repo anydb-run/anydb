@@ -17,7 +17,10 @@ fn kv_object_roundtrip_and_page() {
     assert_eq!(store.get(&key).await.unwrap(), b"hello");
     assert_eq!(store.head(&key).await.unwrap().size_byte, 5);
     let key2 = ObjKey::parse("a/two").unwrap();
-    store.put(&key2, b"world", PutMode::Overwrite).await.unwrap();
+    store
+      .put(&key2, b"world", PutMode::Overwrite)
+      .await
+      .unwrap();
     let page = store
       .list_page(&ListPageReq {
         prefix: Box::from("a/"),

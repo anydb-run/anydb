@@ -1,12 +1,13 @@
 use std::{cell::RefCell, mem::size_of, rc::Rc};
 
 use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
-use anydb_worker_host::{ERROR_KEY_PREFIX, KvErrorSink};
-use anydb_worker_spi::{FnPath, TriggerEvent, TriggerOutcome, TriggerSource};
+use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_sys_table::tenant_main_prefix;
+use anydb_tenant_spi::{SysTableId, TenantId};
+use anydb_worker_spi::{EngineId, FnPath, TriggerEvent, TriggerOutcome};
 use anydb_worker_trigger::{
-  KvTriggerOutbox, OutboxItem, RuleRouter, TriggerDispatcher, TriggerErr, TriggerOutbox,
-  TriggerRule, WorkerInvoker,
+  KvTriggerOutbox, OutboxItem, RuleRouter, SysErrorSink, TriggerDispatcher, TriggerErr,
+  TriggerOutbox, TriggerRule, WorkerInvoker,
 };
 use hlc_clock::HlcTs;
 
@@ -45,7 +46,13 @@ fn sample_item(event_id: u64, is_alert_rule: bool, max_retry: u32) -> OutboxItem
   OutboxItem {
     event: TriggerEvent {
       event_id,
-      source: TriggerSource::Pg,
+      source: EngineId::PG,
+      origin_tenant_id: TenantId::new(7).expect("tenant"),
+      runner_tenant_id: TenantId::new(7).expect("tenant"),
+      trace_id: 1,
+      hop_depth: 0,
+      truncated: false,
+      locator: None,
       source_path: Box::from("pg/ops/cert/cert"),
       event_kind: Box::from("insert"),
       ts: HlcTs::new(1000, 1),
@@ -125,7 +132,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       outcome: TriggerOutcome::Ack,
       seen: Rc::clone(&seen),
     },
-    KvErrorSink::new(kv.clone()),
+    SysErrorSink::new(kv.clone()),
   );
   let stats = disp_ok.dispatch_once(1000, 10).await.unwrap();
   assert_eq!(stats.delivered, 2);
@@ -149,7 +156,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       },
       seen: Rc::clone(&seen),
     },
-    KvErrorSink::new(kv.clone()),
+    SysErrorSink::new(kv.clone()),
   );
   let r1 = disp_retry.dispatch_once(1000, 10).await.unwrap();
   assert_eq!(r1.retried, 1);
@@ -158,9 +165,11 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   let r2 = disp_retry.dispatch_once(1100, 10).await.unwrap();
   assert_eq!(r2.terminal_failed, 1);
 
+  let err_prefix = tenant_main_prefix(TenantId::new(7).unwrap(), SysTableId::TRIGGER_ERROR);
+  let err_end = anydb_sys_table::prefix_upper(&err_prefix).unwrap();
   let err_rows = kv
     .scan(
-      &KeyRange::forward(ERROR_KEY_PREFIX.as_bytes(), b"sys/erz", 10),
+      &anydb_kv_spi::KeyRange::forward(err_prefix.clone(), err_end.clone(), 10),
       None,
       None,
     )
@@ -184,7 +193,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       },
       seen: Rc::clone(&seen),
     },
-    KvErrorSink::new(kv.clone()),
+    SysErrorSink::new(kv.clone()),
   );
   let rr = disp_rej.dispatch_once(1150, 10).await.unwrap();
   assert_eq!(rr.terminal_failed, 1);
@@ -201,7 +210,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   assert_eq!(ra.alert_loop_suppressed, 1);
   let err_rows_after = kv
     .scan(
-      &KeyRange::forward(ERROR_KEY_PREFIX.as_bytes(), b"sys/erz", 10),
+      &anydb_kv_spi::KeyRange::forward(err_prefix, err_end, 10),
       None,
       None,
     )

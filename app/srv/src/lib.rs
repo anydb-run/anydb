@@ -14,11 +14,11 @@ pub mod reload;
 pub mod server;
 pub mod worker;
 #[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
-pub mod worker_obj;
+pub mod worker_deploy;
 #[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 pub mod worker_host;
 #[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
-pub mod worker_deploy;
+pub mod worker_obj;
 #[cfg(feature = "worker_workerd")]
 pub mod worker_runtime;
 

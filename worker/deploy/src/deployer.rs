@@ -496,6 +496,7 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
           read_only: bucket.read_only,
         })
         .collect(),
+      email_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     })

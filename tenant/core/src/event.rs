@@ -229,6 +229,7 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
           next_ctx,
           req.commit_ts,
         );
+        let target_module = rule.target_fn_path.trim_matches('/').to_owned();
         let entry = OutboxEntry {
           event_id,
           origin_tenant_id: origin.get(),
@@ -243,6 +244,14 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
           locator: envelope.locator.unwrap_or_default(),
           inline_payload: envelope.inline_payload,
           next_attempt_ms: req.commit_ts,
+          rule_id: rule.rule_id,
+          target_module,
+          target_sub_path: String::from("/"),
+          target_version: None,
+          attempt: 1,
+          max_retry: rule.max_retry,
+          base_backoff_ms: rule.base_backoff_ms,
+          is_alert_rule: rule.is_alert_rule,
         };
         let payload = icode::encode(&entry);
         let key = tenant_row_key(

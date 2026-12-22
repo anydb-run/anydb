@@ -21,7 +21,7 @@ use anydb_srv::{
   worker_obj::KvObjStore,
   worker_runtime::WorkerdRuntime,
 };
-use anydb_worker_spi::{FnPath, TriggerEvent, TriggerSource, WorkerMethod, WorkerReq};
+use anydb_worker_spi::{EngineId, FnPath, TenantId, TriggerEvent, WorkerMethod, WorkerReq};
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -74,7 +74,13 @@ fn runtime_runs_cron_and_trigger_against_deployed_bundle() {
     let item = OutboxItem {
       event: TriggerEvent {
         event_id: 42,
-        source: TriggerSource::Manual,
+        source: EngineId::WORKER,
+        origin_tenant_id: TenantId::ROOT,
+        runner_tenant_id: TenantId::ROOT,
+        trace_id: 1,
+        hop_depth: 0,
+        truncated: false,
+        locator: None,
         source_path: Box::from("manual/cert"),
         event_kind: Box::from("renew"),
         ts: HlcTs::new(1000, 0),

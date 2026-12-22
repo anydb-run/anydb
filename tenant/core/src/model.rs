@@ -324,6 +324,22 @@ pub struct OutboxEntry {
   pub inline_payload: Vec<u8>,
   /// Next delivery attempt timestamp.
   pub next_attempt_ms: u64,
+  /// Matched rule identifier.
+  pub rule_id: u64,
+  /// Target worker module path.
+  pub target_module: String,
+  /// Target worker bundle subpath.
+  pub target_sub_path: String,
+  /// Optional immutable worker version pin.
+  pub target_version: Option<String>,
+  /// Current delivery attempt number.
+  pub attempt: u32,
+  /// Maximum delivery attempts before terminal failure.
+  pub max_retry: u32,
+  /// Base exponential backoff delay in milliseconds.
+  pub base_backoff_ms: u64,
+  /// Whether the target rule is an alert rule.
+  pub is_alert_rule: bool,
 }
 
 /// Placeholder usage summary row for the usage control table.
