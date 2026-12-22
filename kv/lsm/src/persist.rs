@@ -168,20 +168,24 @@ pub(crate) async fn publish_manifest_cas<O: ObjStore>(
   Ok(published.version)
 }
 
-pub(crate) fn trim_pending_up_to(pending: &mut VecDeque<WalRecord>, seq: u64) {
-  while pending.front().is_some_and(|r| r.seq <= seq) {
-    let _ = pending.pop_front();
+pub(crate) fn trim_pending_up_to(pending: &mut VecDeque<(WalRecord, usize)>, seq: u64) -> usize {
+  let mut removed_bytes = 0_usize;
+  while pending.front().is_some_and(|(r, _)| r.seq <= seq) {
+    if let Some((_, bytes)) = pending.pop_front() {
+      removed_bytes = removed_bytes.saturating_add(bytes);
+    }
   }
+  removed_bytes
 }
 
 pub(crate) fn build_wal_segments(
-  pending: &VecDeque<WalRecord>,
-  extra: Option<&WalRecord>,
+  pending: &VecDeque<(WalRecord, usize)>,
+  extra: &[WalRecord],
   split_at: Option<u64>,
 ) -> LsmResult<Vec<WalSegment>> {
   let mut before = Vec::new();
   let mut after = Vec::new();
-  for rec in pending {
+  for (rec, _) in pending {
     if let Some(boundary) = split_at
       && rec.seq <= boundary
     {
@@ -190,7 +194,7 @@ pub(crate) fn build_wal_segments(
       after.push(rec.clone());
     }
   }
-  if let Some(rec) = extra {
+  for rec in extra {
     if let Some(boundary) = split_at
       && rec.seq <= boundary
     {

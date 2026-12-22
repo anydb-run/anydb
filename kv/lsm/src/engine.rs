@@ -1,4 +1,4 @@
-//! Per-core `!Send` LSM engine with durable-before-visible SyncWal, CAS Manifest, and cursor replay.
+//! Per-core `!Send` LSM engine with group-commit WAL, backpressure, CAS Manifest, and replay.
 
 use std::{cell::RefCell, collections::VecDeque, mem, rc::Rc};
 
@@ -7,54 +7,22 @@ use anydb_kv_format::{
   DataBlock, EntryKind, FOOTER_LEN, Manifest, SstFilterRef, SstFooter, SstIndexRef, SstMeta, WalOp,
   WalRecord, try_encode_manifest,
 };
-use anydb_obj_api::{Epoch, ObjKey, ObjListPaginated, ObjStore, PutMode};
+use anydb_obj_api::{Epoch, ObjKey, ObjListPaginated, ObjStore};
 use hio_cache::{BlockKind, CacheStats};
 
 use crate::{
-  config::{DurabilityMode, LsmCfg},
+  config::{AsyncLossWindow, DurabilityMode, LsmCfg},
   error::{LsmErr, LsmResult},
   gate::AsyncGate,
-  keys::{map_obj_err, parse_key, wal_key},
-  persist::{
-    build_wal_segments, load_manifest, publish_manifest_cas, trim_pending_up_to, write_sst_once,
+  group::{WaitQueue, validate_wal_ops, wake_all},
+  group_commit::{
+    FlushBusyGuard, ImmLayer, InFlightFlush, Inner, LsmState, WalIoGuard, run_group_commit_leader,
+    submit_sync_write, wait_bp_signal, wait_wal_io_idle,
   },
-  replay::{MemTable, ReplayOut, apply_wal_to_mem, replay_wal_cursor, replay_wal_paginated},
+  keys::{map_obj_err, parse_key, wal_key},
+  persist::{build_wal_segments, load_manifest, publish_manifest_cas, write_sst_once},
+  replay::{MemTable, ReplayOut, replay_wal_cursor, replay_wal_paginated},
 };
-
-struct ImmLayer {
-  max_seq: u64,
-  table: MemTable,
-}
-
-#[derive(Clone)]
-struct InFlightFlush {
-  gen_id: u64,
-  layer_cnt: usize,
-  flushed_seq: u64,
-  sst_meta: Option<SstMeta>,
-}
-
-struct LsmState {
-  active: MemTable,
-  active_byte: usize,
-  active_max_seq: u64,
-  imm_li: Vec<ImmLayer>,
-  pending_wal: VecDeque<WalRecord>,
-  next_seq: u64,
-  durable_wal_seq: u64,
-  manifest: Manifest,
-  manifest_obj_ver: Option<u64>,
-  in_flight_flush: Option<InFlightFlush>,
-}
-
-struct Inner<O> {
-  cfg: LsmCfg,
-  obj: O,
-  cache: HybridCache<O>,
-  wal_gate: AsyncGate,
-  flush_gate: AsyncGate,
-  state: RefCell<LsmState>,
-}
 
 /// Single-threaded SlateDB-style LSM engine backed by object storage and hybrid block cache.
 #[derive(Clone)]
@@ -110,6 +78,19 @@ impl<O: ObjStore> LsmEngine<O> {
           active_max_seq,
           imm_li: Vec::new(),
           pending_wal: VecDeque::new(),
+          pending_wal_bytes: 0,
+          sync_queue: VecDeque::new(),
+          queued_sync_bytes: 0,
+          next_waiter_id: 1,
+          in_flight_wal_bytes: 0,
+          wal_io_busy: false,
+          wal_io_waiters: WaitQueue::new(),
+          flush_busy: false,
+          leader_active: false,
+          leader_waker: None,
+          force_flush_now: false,
+          bp_waiters: WaitQueue::new(),
+          closed: false,
           next_seq,
           durable_wal_seq,
           manifest,
@@ -144,6 +125,23 @@ impl<O: ObjStore> LsmEngine<O> {
     self.inner.state.borrow().next_seq
   }
 
+  /// Returns an observable snapshot of the unpersisted async loss window and queue depth.
+  pub fn async_loss_window(&self) -> AsyncLossWindow {
+    let st = self.inner.state.borrow();
+    AsyncLossWindow {
+      unpersisted_records: st.pending_wal.len(),
+      unpersisted_bytes: st.pending_wal_bytes,
+      acked_seq: st.next_seq.saturating_sub(1),
+      durable_seq: st.durable_wal_seq,
+      frozen_layers: st.imm_li.len(),
+      queued_wal_bytes: st
+        .pending_wal_bytes
+        .saturating_add(st.queued_sync_bytes)
+        .saturating_add(st.in_flight_wal_bytes),
+      closed: st.closed,
+    }
+  }
+
   /// Returns a snapshot of hybrid cache hit and object fetch counters.
   #[inline]
   pub fn cache_stats(&self) -> CacheStats {
@@ -165,78 +163,84 @@ impl<O: ObjStore> LsmEngine<O> {
     self.write_batch(vec![WalOp::delete(key)], None).await
   }
 
-  /// Applies an atomic mutation batch, publishing `SyncWal` writes only after durable ack.
+  /// Applies an atomic mutation batch with group-commit batching and queue backpressure.
   pub async fn write_batch(
     &self,
     op_li: Vec<WalOp>,
     durability: Option<DurabilityMode>,
   ) -> LsmResult<u64> {
+    let approx_bytes = validate_wal_ops(&op_li)?;
+    self.wait_backpressure(approx_bytes).await?;
+
     let mode = durability.unwrap_or(self.inner.cfg.durability);
-    let _wal_guard = self.inner.wal_gate.acquire().await;
+    if mode == DurabilityMode::SyncWal {
+      return submit_sync_write(&self.inner, op_li, approx_bytes).await;
+    }
 
-    let seq = self.inner.state.borrow().next_seq;
-    // Validate replay bounds and operation tags before mutating memory or allocating seq.
-    let rec = WalRecord::new(seq, op_li)?;
-
-    if mode == DurabilityMode::AsyncBatch {
+    // Wait for any in-flight WAL I/O so AsyncBatch never overtakes an uncommitted SyncWal seq.
+    wait_wal_io_idle(&self.inner).await;
+    let wake_leader = {
       let mut st = self.inner.state.borrow_mut();
-      self.apply_visible(&mut st, rec.op_li(), seq);
-      st.pending_wal.push_back(rec);
+      if st.closed {
+        return Err(LsmErr::Closed);
+      }
+      let seq = st.next_seq;
+      let rec = WalRecord::new(seq, op_li)?;
+      self.inner.apply_visible(&mut st, rec.op_li(), seq);
+      st.pending_wal.push_back((rec, approx_bytes));
+      st.pending_wal_bytes = st.pending_wal_bytes.saturating_add(approx_bytes);
       st.next_seq = seq.saturating_add(1);
-      return Ok(seq);
-    }
-
-    let segments = {
-      let st = self.inner.state.borrow();
-      let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
-      build_wal_segments(&st.pending_wal, Some(&rec), split_at)?
+      if st.pending_wal_bytes >= self.inner.cfg.wal_group_max_bytes {
+        st.force_flush_now = true;
+        st.leader_waker.take()
+      } else {
+        None
+      }
     };
-    for (first_seq, last_seq, payload) in segments {
-      let key = wal_key(self.inner.cfg.shard_id, first_seq)?;
-      self
-        .inner
-        .obj
-        .put(&key, &payload, self.fence_mode())
-        .await
-        .map_err(map_obj_err)?;
-      let mut st = self.inner.state.borrow_mut();
-      trim_pending_up_to(&mut st.pending_wal, last_seq);
-      st.durable_wal_seq = st.durable_wal_seq.max(last_seq);
+    if let Some(w) = wake_leader {
+      w.wake();
     }
-
-    let mut st = self.inner.state.borrow_mut();
-    trim_pending_up_to(&mut st.pending_wal, seq);
-    self.apply_visible(&mut st, rec.op_li(), seq);
-    st.next_seq = seq.saturating_add(1);
-    st.durable_wal_seq = st.durable_wal_seq.max(seq);
-    Ok(seq)
+    Ok(self.inner.state.borrow().next_seq.saturating_sub(1))
   }
 
   /// Persists queued async WAL records without draining them before durable confirmation.
   pub async fn flush_wal(&self) -> LsmResult<Option<u64>> {
+    let wake_leader = {
+      let mut st = self.inner.state.borrow_mut();
+      st.force_flush_now = true;
+      st.leader_waker.take()
+    };
+    if let Some(w) = wake_leader {
+      w.wake();
+    }
     let _wal_guard = self.inner.wal_gate.acquire().await;
-    let segments = {
+    let (segments, pending_bytes) = {
       let st = self.inner.state.borrow();
       if st.pending_wal.is_empty() {
         return Ok(None);
       }
       let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
-      build_wal_segments(&st.pending_wal, None, split_at)?
+      (
+        build_wal_segments(&st.pending_wal, &[], split_at)?,
+        st.pending_wal_bytes,
+      )
     };
+    let io_guard = WalIoGuard::enter(&self.inner, pending_bytes);
     let mut final_seq = None;
     for (first_seq, last_seq, payload) in segments {
       let key = wal_key(self.inner.cfg.shard_id, first_seq)?;
       self
         .inner
         .obj
-        .put(&key, &payload, self.fence_mode())
+        .put(&key, &payload, self.inner.fence_mode())
         .await
         .map_err(map_obj_err)?;
       let mut st = self.inner.state.borrow_mut();
-      trim_pending_up_to(&mut st.pending_wal, last_seq);
+      self.inner.trim_pending(&mut st, last_seq);
       st.durable_wal_seq = st.durable_wal_seq.max(last_seq);
       final_seq = Some(last_seq);
     }
+    io_guard.finish();
     Ok(final_seq)
   }
 
@@ -245,6 +249,7 @@ impl<O: ObjStore> LsmEngine<O> {
   /// Frozen layers and WAL records stay intact until Manifest publication succeeds.
   pub async fn flush(&self) -> LsmResult<Option<SstMeta>> {
     let _flush_guard = self.inner.flush_gate.acquire().await;
+    let _busy_guard = FlushBusyGuard::enter(&self.inner);
 
     let inflight = {
       let mut st = self.inner.state.borrow_mut();
@@ -320,15 +325,57 @@ impl<O: ObjStore> LsmEngine<O> {
     )
     .await?;
 
-    let mut st = self.inner.state.borrow_mut();
-    st.manifest = candidate;
-    st.manifest_obj_ver = Some(published_ver);
-    let drain_n = inflight.layer_cnt.min(st.imm_li.len());
-    st.imm_li.drain(..drain_n);
-    trim_pending_up_to(&mut st.pending_wal, inflight.flushed_seq);
-    st.durable_wal_seq = st.durable_wal_seq.max(inflight.flushed_seq);
-    st.in_flight_flush = None;
+    let bp_wakers = {
+      let mut st = self.inner.state.borrow_mut();
+      st.manifest = candidate;
+      st.manifest_obj_ver = Some(published_ver);
+      let drain_n = inflight.layer_cnt.min(st.imm_li.len());
+      st.imm_li.drain(..drain_n);
+      self.inner.trim_pending(&mut st, inflight.flushed_seq);
+      st.durable_wal_seq = st.durable_wal_seq.max(inflight.flushed_seq);
+      st.in_flight_flush = None;
+      st.bp_waiters.take_all()
+    };
+    wake_all(bp_wakers);
     Ok(Some(meta))
+  }
+
+  /// Stops accepting new writes and drains queued sync writes, WAL, and all MemTable layers.
+  pub async fn close(&self) -> LsmResult<()> {
+    let wakers = {
+      let mut st = self.inner.state.borrow_mut();
+      st.closed = true;
+      st.force_flush_now = true;
+      let mut out = st.bp_waiters.take_all();
+      if let Some(w) = st.leader_waker.take() {
+        out.push(w);
+      }
+      out
+    };
+    wake_all(wakers);
+
+    loop {
+      let action = {
+        let mut st = self.inner.state.borrow_mut();
+        if !st.sync_queue.is_empty() && !st.leader_active {
+          st.leader_active = true;
+          1
+        } else if st.leader_active || st.wal_io_busy {
+          2
+        } else {
+          0
+        }
+      };
+      match action {
+        1 => run_group_commit_leader(&self.inner).await,
+        2 => wait_wal_io_idle(&self.inner).await,
+        _ => break,
+      }
+    }
+
+    let _ = self.flush_wal().await?;
+    while self.flush().await?.is_some() {}
+    Ok(())
   }
 
   /// Point read traversing `active -> imm_li -> SST` via Bloom pruning and exact range reads.
@@ -418,16 +465,48 @@ impl<O: ObjStore> LsmEngine<O> {
     Ok(out)
   }
 
-  fn apply_visible(&self, st: &mut LsmState, op_li: &[WalOp], seq: u64) {
-    let mut active_byte = st.active_byte;
-    apply_wal_to_mem(&mut st.active, &mut active_byte, op_li);
-    st.active_byte = active_byte;
-    st.active_max_seq = seq;
-    if st.active_byte >= self.inner.cfg.memtable_max_byte {
-      let table = mem::take(&mut st.active);
-      st.active_byte = 0;
-      st.active_max_seq = 0;
-      st.imm_li.push(ImmLayer { max_seq: seq, table });
+  async fn wait_backpressure(&self, incoming_bytes: usize) -> LsmResult<()> {
+    loop {
+      let action = {
+        let mut st = self.inner.state.borrow_mut();
+        if st.closed {
+          return Err(LsmErr::Closed);
+        }
+        if st.imm_li.len() >= self.inner.cfg.max_imm_layers {
+          if !st.flush_busy { 1 } else { 3 }
+        } else {
+          let queued = st
+            .pending_wal_bytes
+            .saturating_add(st.queued_sync_bytes)
+            .saturating_add(st.in_flight_wal_bytes);
+          if queued > 0 && queued.saturating_add(incoming_bytes) > self.inner.cfg.wal_pending_max_bytes
+          {
+            st.force_flush_now = true;
+            let leader_waker = st.leader_waker.take();
+            if let Some(w) = leader_waker {
+              drop(st);
+              w.wake();
+              continue;
+            }
+            if !st.wal_io_busy && !st.leader_active && !st.pending_wal.is_empty() {
+              2
+            } else {
+              3
+            }
+          } else {
+            return Ok(());
+          }
+        }
+      };
+      match action {
+        1 => {
+          let _ = self.flush().await?;
+        }
+        2 => {
+          let _ = self.flush_wal().await?;
+        }
+        _ => wait_bp_signal(&self.inner).await,
+      }
     }
   }
 
@@ -594,13 +673,6 @@ impl<O: ObjStore> LsmEngine<O> {
       .await
       .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
     Ok(SstFooter::decode(&footer_raw)?)
-  }
-
-  fn fence_mode(&self) -> PutMode {
-    PutMode::Fence {
-      scope: self.inner.cfg.scope.clone(),
-      epoch: self.inner.cfg.epoch,
-    }
   }
 }
 

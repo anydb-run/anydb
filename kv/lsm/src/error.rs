@@ -41,6 +41,9 @@ pub enum LsmErr {
     /// Actual sequence number observed in the segment.
     actual: u64,
   },
+  /// Engine has been gracefully closed and rejects new writes.
+  #[error("lsm engine is closed")]
+  Closed,
 }
 
 /// Convenience result alias for LSM operations.
