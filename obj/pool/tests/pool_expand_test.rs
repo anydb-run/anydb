@@ -12,15 +12,15 @@ fn make_pool(
   let drive_li = (0..drive_cnt)
     .map(|i| DriveSpec::new(format!("{prefix}-d{i}"), MemObjStore::new()))
     .collect();
-  PoolCfg {
-    pool_id: PoolId(pool_id),
+  PoolCfg::new(
+    PoolId(pool_id),
     profile,
     weight,
-    set_li: vec![ErasureSetCfg {
+    vec![ErasureSetCfg {
       set_id: SetId(0),
       drive_li,
     }],
-  }
+  )
 }
 
 #[test]
@@ -82,11 +82,19 @@ fn preflight_rejects_mismatched_profile_duplicate_endpoint_and_offline_drive() {
     .unwrap();
   cluster.commit_expand(t1).unwrap();
 
-  let bad_profile = EcProfile::new(8, 4, 512).unwrap();
+  let bad_profile = EcProfile {
+    data_cnt: 2,
+    parity_cnt: 0,
+    stripe_byte: 512,
+  };
   assert!(matches!(
     cluster.preflight_expand(make_pool(2, "p2", bad_profile, 1)),
-    Err(PoolErr::ProfileMismatch)
+    Err(PoolErr::InvalidProfile(_))
   ));
+
+  // Heterogeneous 8+4 pool is now permitted alongside 4+2 pool 1.
+  let hetero = EcProfile::new(8, 4, 512).unwrap();
+  assert!(cluster.preflight_expand(make_pool(2, "p2", hetero, 1)).is_ok());
 
   let mut dup = make_pool(3, "p3", profile, 1);
   dup.set_li[0].drive_li[0].endpoint = "p1-d0".into();

@@ -17,15 +17,15 @@ fn make_pool(pool_id: u32, profile: EcProfile) -> (PoolCfg<MemObjStore>, Vec<Mem
     .enumerate()
     .map(|(i, s)| DriveSpec::new(format!("p{pool_id}-d{i}"), s.clone()))
     .collect();
-  let cfg = PoolCfg {
-    pool_id: PoolId(pool_id),
+  let cfg = PoolCfg::new(
+    PoolId(pool_id),
     profile,
-    weight: 1,
-    set_li: vec![ErasureSetCfg {
+    1,
+    vec![ErasureSetCfg {
       set_id: SetId(0),
       drive_li,
     }],
-  };
+  );
   (cfg, stores)
 }
 

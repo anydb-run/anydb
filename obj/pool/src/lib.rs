@@ -1,9 +1,16 @@
-//! Immutable erasure-coded storage pools with three-step online hot expansion.
+//! Immutable erasure-coded storage pools with persistent version catalog and hot expansion.
 
+mod catalog;
 mod cluster;
 mod error;
+mod health;
+mod io;
 mod types;
 
 pub use cluster::PoolCluster;
 pub use error::{PoolErr, PoolResult};
-pub use types::{DriveSpec, ErasureSetCfg, ExpandTicket, ObjLocator, PoolCfg};
+pub use health::{DriveHealth, HealthCfg};
+pub use types::{
+  ClusterCfg, DEFAULT_MAX_EC_WIDTH, DEFAULT_POOL_TIER, DriveSpec, ErasureSetCfg, ExpandTicket,
+  HARD_MAX_EC_WIDTH, ObjLocator, PoolCfg, PoolState, single_drive_profile,
+};

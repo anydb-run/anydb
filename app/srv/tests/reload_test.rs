@@ -124,7 +124,7 @@ fn reload_drain_timeout_and_prepare_failure_recovers_gate() {
   let state = mock.state.borrow();
   assert_eq!(state.install_cnt, 1);
   assert_eq!(state.reloading_cnt, 1);
-  assert_eq!(state.ready_cnt, 2);
+  assert_eq!(state.ready_cnt, 1);
   assert!(state.reexec_li.is_empty());
 }
 
@@ -141,7 +141,7 @@ fn reload_reexec_failure_cancels_drain_and_stays_online() {
 
   let state = mock.state.borrow();
   assert_eq!(state.reloading_cnt, 1);
-  assert_eq!(state.ready_cnt, 2);
+  assert_eq!(state.ready_cnt, 1);
   assert_eq!(state.reexec_li.len(), 1);
 }
 

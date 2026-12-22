@@ -1,7 +1,193 @@
-//! Configuration, placement metadata, and preflight ticket types for EC pools.
+//! Configuration, lifecycle state, placement metadata, and codec dispatch for EC pools.
 
-use anydb_obj_api::{Checksum, Epoch, PoolId, SetId};
-use anydb_obj_ec::EcProfile;
+use core::fmt::{Display, Formatter, Result as FmtResult};
+
+use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, PoolId, SetId};
+use anydb_obj_ec::{EcCodec, EcProfile};
+
+use crate::{
+  error::{PoolErr, PoolResult},
+  health::HealthCfg,
+};
+
+/// Default storage class / tier label attached to pools when unspecified.
+pub const DEFAULT_POOL_TIER: &str = "standard";
+/// Default soft ceiling on `data_cnt + parity_cnt` per pool.
+pub const DEFAULT_MAX_EC_WIDTH: u16 = 32;
+/// Protocol hard ceiling on `data_cnt + parity_cnt` (GF(2^8) limit).
+pub const HARD_MAX_EC_WIDTH: u16 = 255;
+
+/// Online lifecycle state of an erasure-coded storage pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PoolState {
+  /// Accepts both new writes and reads.
+  #[default]
+  Active = 1,
+  /// Rejects new writes while continuing to serve reads for existing objects.
+  Draining = 2,
+  /// Fully retired; rejects both writes and reads.
+  Decommissioned = 3,
+}
+
+impl PoolState {
+  /// Returns the canonical wire/catalog byte tag for this state.
+  #[inline]
+  pub const fn tag(self) -> u8 {
+    self as u8
+  }
+
+  /// Parses a catalog byte tag into [`PoolState`].
+  pub fn from_tag(tag: u8) -> PoolResult<Self> {
+    match tag {
+      1 => Ok(Self::Active),
+      2 => Ok(Self::Draining),
+      3 => Ok(Self::Decommissioned),
+      other => Err(PoolErr::InvalidProfile(
+        format!("unknown pool state tag {other}").into(),
+      )),
+    }
+  }
+}
+
+impl Display for PoolState {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    match self {
+      Self::Active => f.write_str("active"),
+      Self::Draining => f.write_str("draining"),
+      Self::Decommissioned => f.write_str("decommissioned"),
+    }
+  }
+}
+
+/// Cluster-wide pool runtime configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterCfg {
+  /// Default checksum algorithm applied to newly written objects.
+  pub checksum_alg: ChecksumAlg,
+  /// Maximum allowed `data_cnt + parity_cnt` per pool (capped at [`HARD_MAX_EC_WIDTH`]).
+  pub max_ec_width: u16,
+  /// Slow-drive and consecutive-fault circuit breaker settings.
+  pub health: HealthCfg,
+}
+
+impl Default for ClusterCfg {
+  fn default() -> Self {
+    Self {
+      checksum_alg: ChecksumAlg::default(),
+      max_ec_width: DEFAULT_MAX_EC_WIDTH,
+      health: HealthCfg::default(),
+    }
+  }
+}
+
+/// Constructs a `1+0` single-drive bypass profile without invoking `ec_simd`.
+#[inline]
+pub const fn single_drive_profile(stripe_byte: u32) -> EcProfile {
+  EcProfile {
+    data_cnt: 1,
+    parity_cnt: 0,
+    stripe_byte,
+  }
+}
+
+/// Per-pool encoding strategy supporting `1+0` direct bypass and arbitrary `K+M` Cauchy RS.
+#[derive(Debug, Clone)]
+pub(crate) enum PoolCodec {
+  Direct { stripe_byte: u32 },
+  Ec(EcCodec),
+}
+
+impl PoolCodec {
+  pub(crate) fn profile(&self) -> EcProfile {
+    match self {
+      Self::Direct { stripe_byte } => single_drive_profile(*stripe_byte),
+      Self::Ec(codec) => codec.profile(),
+    }
+  }
+
+  pub(crate) fn write_quorum(&self) -> usize {
+    match self {
+      Self::Direct { .. } => 1,
+      Self::Ec(codec) => {
+        let p = codec.profile();
+        usize::from(p.data_cnt) + 1
+      }
+    }
+  }
+
+  pub(crate) fn encode(&self, data: &[u8]) -> PoolResult<Vec<Vec<u8>>> {
+    match self {
+      Self::Direct { .. } => Ok(vec![data.to_vec()]),
+      Self::Ec(codec) => Ok(codec.encode(data)?),
+    }
+  }
+
+  pub(crate) fn reconstruct(
+    &self,
+    shard_li: &mut [Option<Vec<u8>>],
+    orig_len: usize,
+  ) -> PoolResult<Vec<u8>> {
+    match self {
+      Self::Direct { .. } => {
+        let Some(Some(buf)) = shard_li.first() else {
+          return Err(PoolErr::Ec(anydb_obj_ec::EcErr::TooManyMissing {
+            missing: 1,
+            max_parity: 0,
+          }));
+        };
+        if buf.len() != orig_len {
+          return Err(PoolErr::Ec(anydb_obj_ec::EcErr::ShardLenMismatch));
+        }
+        Ok(buf.clone())
+      }
+      Self::Ec(codec) => Ok(codec.reconstruct(shard_li, orig_len)?),
+    }
+  }
+}
+
+/// Validates an explicit per-pool `K+M` profile against soft and hard width bounds.
+///
+/// Allows `K >= 1`, `M >= 0` (`M = 0` restricted to `1+0`), removes `K >= M`
+/// restriction so `1+2` triple-replica style pools are supported, and enforces
+/// `K + M <= max_width <= 255`.
+pub(crate) fn validate_pool_profile(profile: EcProfile, max_width: u16) -> PoolResult<PoolCodec> {
+  if profile.data_cnt == 0 {
+    return Err(PoolErr::InvalidProfile("data_cnt must be >= 1".into()));
+  }
+  if profile.stripe_byte < 64 || !profile.stripe_byte.is_multiple_of(u32::from(profile.data_cnt)) {
+    return Err(PoolErr::InvalidProfile(
+      format!(
+        "stripe_byte {} must be >= 64 and divisible by data_cnt {}",
+        profile.stripe_byte, profile.data_cnt
+      )
+      .into(),
+    ));
+  }
+  if profile.parity_cnt == 0 {
+    if profile.data_cnt != 1 {
+      return Err(PoolErr::InvalidProfile(
+        format!(
+          "parity_cnt = 0 is only permitted for 1+0 bypass, got {}+0",
+          profile.data_cnt
+        )
+        .into(),
+      ));
+    }
+    return Ok(PoolCodec::Direct {
+      stripe_byte: profile.stripe_byte,
+    });
+  }
+  let total = u16::from(profile.data_cnt) + u16::from(profile.parity_cnt);
+  let limit = max_width.min(HARD_MAX_EC_WIDTH);
+  if total > limit || total > HARD_MAX_EC_WIDTH {
+    return Err(PoolErr::InvalidProfile(
+      format!("pool width {total} exceeds configured max_ec_width {limit}").into(),
+    ));
+  }
+  let codec = EcCodec::new(profile)?;
+  Ok(PoolCodec::Ec(codec))
+}
 
 /// Single storage drive participating in an erasure set.
 #[derive(Debug, Clone)]
@@ -43,8 +229,34 @@ pub struct PoolCfg<B> {
   pub profile: EcProfile,
   /// Relative write weight used when routing new objects (`0` drains writes).
   pub weight: u32,
+  /// Optional storage class tier label (defaults to `standard`).
+  pub tier: Box<str>,
   /// Erasure sets owned by this pool.
   pub set_li: Vec<ErasureSetCfg<B>>,
+}
+
+impl<B> PoolCfg<B> {
+  /// Constructs a pool descriptor with the default `standard` tier label.
+  pub fn new(
+    pool_id: PoolId,
+    profile: EcProfile,
+    weight: u32,
+    set_li: Vec<ErasureSetCfg<B>>,
+  ) -> Self {
+    Self {
+      pool_id,
+      profile,
+      weight,
+      tier: DEFAULT_POOL_TIER.into(),
+      set_li,
+    }
+  }
+
+  /// Overrides the pool storage tier label.
+  pub fn with_tier(mut self, tier: impl Into<Box<str>>) -> Self {
+    self.tier = tier.into();
+    self
+  }
 }
 
 /// Placement metadata enabling in-place reads after online pool expansion.
@@ -54,8 +266,12 @@ pub struct ObjLocator {
   pub pool_id: PoolId,
   /// Erasure set inside `pool_id` where the object shards live.
   pub set_id: SetId,
+  /// Locked `K+M` layout recorded with this object version.
+  pub profile: EcProfile,
   /// Original unpadded payload length in bytes.
   pub orig_len: u64,
+  /// Deterministic content/version tag.
+  pub etag: u64,
   /// Algorithm-tagged checksum over the full original payload.
   pub checksum: Checksum,
   /// Fencing epoch recorded with the write.

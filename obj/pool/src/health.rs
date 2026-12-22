@@ -1,0 +1,113 @@
+//! Per-drive slow-response and consecutive-fault circuit breaker.
+
+use std::time::{Duration, Instant};
+
+/// Health state tracked per drive endpoint inside an erasure set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriveHealth {
+  /// Drive responds promptly with no recent faults.
+  #[default]
+  Healthy,
+  /// Drive experienced transient faults or slow responses below trip threshold.
+  Degraded,
+  /// Drive is circuit-broken and skipped until cooldown elapses.
+  CircuitOpen,
+}
+
+/// Tuning knobs for per-drive health evaluation and circuit breaking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthCfg {
+  /// Latency at or above this threshold counts as a slow response.
+  pub slow_threshold: Duration,
+  /// Consecutive slow responses or faults before entering [`DriveHealth::Degraded`].
+  pub degraded_threshold: u32,
+  /// Consecutive slow responses or faults before opening the circuit.
+  pub trip_threshold: u32,
+  /// Minimum interval before retrying a circuit-broken drive.
+  pub cooldown: Duration,
+}
+
+impl Default for HealthCfg {
+  fn default() -> Self {
+    Self {
+      slow_threshold: Duration::from_millis(50),
+      degraded_threshold: 2,
+      trip_threshold: 3,
+      cooldown: Duration::from_secs(5),
+    }
+  }
+}
+
+/// Mutable health counters stored per drive (single-core `!Send`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DriveHealthTracker {
+  health: DriveHealth,
+  consecutive_faults: u32,
+  consecutive_slow: u32,
+  opened_at: Option<Instant>,
+  skipped_cnt: u64,
+}
+
+impl DriveHealthTracker {
+  /// Current health classification of the drive.
+  #[inline]
+  pub(crate) const fn health(&self) -> DriveHealth {
+    self.health
+  }
+
+  /// Total number of I/O attempts skipped while the circuit was open.
+  #[inline]
+  pub(crate) const fn skipped_cnt(&self) -> u64 {
+    self.skipped_cnt
+  }
+
+  /// Returns `true` when the drive should be bypassed right now.
+  ///
+  /// When cooldown expires the drive transitions back to [`DriveHealth::Degraded`]
+  /// for a single probe attempt.
+  pub(crate) fn should_skip(&mut self, now: Instant, cfg: &HealthCfg) -> bool {
+    if self.health != DriveHealth::CircuitOpen {
+      return false;
+    }
+    if let Some(opened) = self.opened_at
+      && now.saturating_duration_since(opened) < cfg.cooldown
+    {
+      self.skipped_cnt = self.skipped_cnt.saturating_add(1);
+      return true;
+    }
+    // Cooldown elapsed: allow a half-open probe as Degraded.
+    self.health = DriveHealth::Degraded;
+    self.opened_at = None;
+    false
+  }
+
+  /// Records a completed I/O with its elapsed duration.
+  pub(crate) fn record_ok(&mut self, elapsed: Duration, now: Instant, cfg: &HealthCfg) {
+    if elapsed >= cfg.slow_threshold {
+      self.consecutive_slow = self.consecutive_slow.saturating_add(1);
+      let pressure = self.consecutive_slow.max(self.consecutive_faults);
+      self.update_state(pressure, now, cfg);
+    } else {
+      self.consecutive_faults = 0;
+      self.consecutive_slow = 0;
+      self.health = DriveHealth::Healthy;
+      self.opened_at = None;
+    }
+  }
+
+  /// Records a failed I/O attempt.
+  pub(crate) fn record_err(&mut self, now: Instant, cfg: &HealthCfg) {
+    self.consecutive_faults = self.consecutive_faults.saturating_add(1);
+    let pressure = self.consecutive_faults.max(self.consecutive_slow);
+    self.update_state(pressure, now, cfg);
+  }
+
+  fn update_state(&mut self, pressure: u32, now: Instant, cfg: &HealthCfg) {
+    if pressure >= cfg.trip_threshold.max(1) {
+      self.health = DriveHealth::CircuitOpen;
+      self.opened_at = Some(now);
+    } else if pressure >= cfg.degraded_threshold.max(1) {
+      self.health = DriveHealth::Degraded;
+    }
+  }
+}

@@ -1,86 +1,102 @@
-//! Pool cluster routing, online hot expansion, EC writes, and exact range reads.
+//! Pool cluster topology, persistent bootstrap/tamper verification, expansion, and lifecycle.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_obj_api::{
-  Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjStore, PoolId, PutMode, RangeSpec,
-  SetId,
-};
-use anydb_obj_ec::{EcCodec, EcProfile, map_range};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
+use anydb_obj_api::{ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
+use anydb_obj_ec::EcProfile;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
+  catalog::{PersistedPoolMeta, PersistedSetMeta, PersistedTopo, topo_gen_key, topo_head_key},
   error::{PoolErr, PoolResult},
-  types::{ErasureSetCfg, ExpandTicket, ObjLocator, PoolCfg},
+  health::{DriveHealth, DriveHealthTracker, HealthCfg},
+  types::{
+    ClusterCfg, ErasureSetCfg, ExpandTicket, ObjLocator, PoolCfg, PoolCodec, PoolState,
+    validate_pool_profile,
+  },
 };
 
-struct ActivePool<B> {
-  pool_id: PoolId,
-  weight: u32,
-  codec: EcCodec,
-  set_li: Vec<ErasureSetCfg<B>>,
-  set_idx_map: HashMap<SetId, usize>,
+pub(crate) struct ActivePool<B> {
+  pub(crate) pool_id: PoolId,
+  pub(crate) weight: u32,
+  pub(crate) state: PoolState,
+  pub(crate) tier: Box<str>,
+  pub(crate) codec: PoolCodec,
+  pub(crate) set_li: Vec<ErasureSetCfg<B>>,
+  pub(crate) set_idx_map: HashMap<SetId, usize>,
 }
 
-struct WriteTarget {
-  pool_id: PoolId,
-  set_id: SetId,
-  codec: EcCodec,
-  pool_idx: usize,
-  set_idx: usize,
+pub(crate) struct WriteTarget {
+  pub(crate) pool_id: PoolId,
+  pub(crate) set_id: SetId,
+  pub(crate) codec: PoolCodec,
+  pub(crate) pool_idx: usize,
+  pub(crate) set_idx: usize,
 }
 
-struct ReadTarget<B> {
-  loc: ObjLocator,
-  codec: EcCodec,
-  drive_li: Vec<Option<B>>,
+pub(crate) struct ClusterState<B, M> {
+  pub(crate) cfg: ClusterCfg,
+  pub(crate) meta_store: M,
+  pub(crate) cluster_gen: u64,
+  pub(crate) pool_li: Vec<ActivePool<B>>,
+  pub(crate) pool_idx_map: HashMap<PoolId, usize>,
+  pub(crate) endpoint_set: HashSet<Box<str>>,
+  pub(crate) health_map: HashMap<Box<str>, DriveHealthTracker>,
+  pub(crate) locator_map: HashMap<Box<str>, ObjLocator>,
+  pub(crate) fence_map: HashMap<Box<str>, anydb_obj_api::Epoch>,
+  pub(crate) write_cursor: u64,
+  pub(crate) next_ver: u64,
 }
 
-struct ClusterState<B> {
-  cluster_gen: u64,
-  profile: Option<EcProfile>,
-  pool_li: Vec<ActivePool<B>>,
-  pool_idx_map: HashMap<PoolId, usize>,
-  endpoint_set: HashSet<Box<str>>,
-  locator_map: HashMap<Box<str>, ObjLocator>,
-  fence_map: HashMap<Box<str>, Epoch>,
-  write_cursor: u64,
-  next_ver: u64,
-  checksum_alg: ChecksumAlg,
-}
-
-/// Single-threaded erasure-coded storage pool cluster supporting zero-downtime expansion.
+/// Single-threaded erasure-coded storage pool cluster with persistent version catalog.
 #[derive(Clone)]
-pub struct PoolCluster<B> {
-  state: Rc<RefCell<ClusterState<B>>>,
+pub struct PoolCluster<B, M = MemObjStore> {
+  pub(crate) state: Rc<RefCell<ClusterState<B, M>>>,
 }
 
-impl<B> Default for PoolCluster<B> {
+impl<B> Default for PoolCluster<B, MemObjStore> {
   fn default() -> Self {
     Self::new()
   }
 }
 
-impl<B> PoolCluster<B> {
-  /// Creates an empty pool cluster using CRC32C by default.
+impl<B> PoolCluster<B, MemObjStore> {
+  /// Creates an empty pool cluster using an in-memory catalog and CRC32C defaults.
   pub fn new() -> Self {
-    Self::with_checksum_alg(ChecksumAlg::default())
+    Self::with_cfg(ClusterCfg::default())
   }
 
   /// Creates an empty pool cluster configured with `checksum_alg`.
   pub fn with_checksum_alg(checksum_alg: ChecksumAlg) -> Self {
+    let cfg = ClusterCfg {
+      checksum_alg,
+      ..ClusterCfg::default()
+    };
+    Self::with_cfg(cfg)
+  }
+
+  /// Creates an empty pool cluster with explicit [`ClusterCfg`] and an in-memory catalog.
+  pub fn with_cfg(cfg: ClusterCfg) -> Self {
+    Self::with_meta_store(MemObjStore::new(), cfg)
+  }
+}
+
+impl<B, M> PoolCluster<B, M> {
+  /// Creates an empty pool cluster backed by a caller-supplied persistent catalog store.
+  pub fn with_meta_store(meta_store: M, cfg: ClusterCfg) -> Self {
     Self {
       state: Rc::new(RefCell::new(ClusterState {
+        cfg,
+        meta_store,
         cluster_gen: 0,
-        profile: None,
         pool_li: Vec::new(),
         pool_idx_map: HashMap::new(),
         endpoint_set: HashSet::new(),
+        health_map: HashMap::new(),
         locator_map: HashMap::new(),
         fence_map: HashMap::new(),
         write_cursor: 0,
         next_ver: 1,
-        checksum_alg,
       })),
     }
   }
@@ -90,9 +106,55 @@ impl<B> PoolCluster<B> {
     self.state.borrow().cluster_gen
   }
 
-  /// Number of active pools currently serving reads.
+  /// Number of pools currently registered (including draining or decommissioned pools).
   pub fn pool_cnt(&self) -> usize {
     self.state.borrow().pool_li.len()
+  }
+
+  /// Overrides circuit-breaker parameters at runtime.
+  pub fn set_health_cfg(&self, health: HealthCfg) {
+    self.state.borrow_mut().cfg.health = health;
+  }
+
+  /// Returns the current lifecycle state of `pool_id`.
+  pub fn pool_state(&self, pool_id: PoolId) -> Option<PoolState> {
+    let st = self.state.borrow();
+    let idx = *st.pool_idx_map.get(&pool_id)?;
+    Some(st.pool_li[idx].state)
+  }
+
+  /// Returns the storage tier label of `pool_id`.
+  pub fn pool_tier(&self, pool_id: PoolId) -> Option<Box<str>> {
+    let st = self.state.borrow();
+    let idx = *st.pool_idx_map.get(&pool_id)?;
+    Some(st.pool_li[idx].tier.clone())
+  }
+
+  /// Returns the locked `K+M` erasure profile of `pool_id`.
+  pub fn pool_profile(&self, pool_id: PoolId) -> Option<EcProfile> {
+    let st = self.state.borrow();
+    let idx = *st.pool_idx_map.get(&pool_id)?;
+    Some(st.pool_li[idx].codec.profile())
+  }
+
+  /// Returns the current circuit-breaker health state for `endpoint`.
+  pub fn drive_health(&self, endpoint: &str) -> DriveHealth {
+    self
+      .state
+      .borrow()
+      .health_map
+      .get(endpoint)
+      .map_or(DriveHealth::Healthy, DriveHealthTracker::health)
+  }
+
+  /// Returns how many times I/O was skipped for `endpoint` while circuit-broken.
+  pub fn drive_skipped_cnt(&self, endpoint: &str) -> u64 {
+    self
+      .state
+      .borrow()
+      .health_map
+      .get(endpoint)
+      .map_or(0, DriveHealthTracker::skipped_cnt)
   }
 
   /// Updates the write weight of an existing pool (`0` drains new writes while preserving reads).
@@ -103,6 +165,11 @@ impl<B> PoolCluster<B> {
       .get(&pool_id)
       .ok_or(PoolErr::UnknownPool(pool_id))?;
     state.pool_li[idx].weight = weight;
+    if weight == 0 && state.pool_li[idx].state == PoolState::Active {
+      state.pool_li[idx].state = PoolState::Draining;
+    } else if weight > 0 && state.pool_li[idx].state == PoolState::Draining {
+      state.pool_li[idx].state = PoolState::Active;
+    }
     Ok(())
   }
 
@@ -122,12 +189,14 @@ impl<B> PoolCluster<B> {
     false
   }
 
-  /// Looks up the placement locator for an existing object key.
+  /// Looks up the cached placement locator for an existing object key.
   pub fn locator(&self, key: &ObjKey) -> Option<ObjLocator> {
     self.state.borrow().locator_map.get(key.as_str()).copied()
   }
 
   /// Step 1 of online expansion: validates candidate pool without altering routing.
+  ///
+  /// Heterogeneous pools may freely choose any valid `K+M` policy within `max_ec_width`.
   pub fn preflight_expand(&self, cfg: PoolCfg<B>) -> PoolResult<ExpandTicket<B>> {
     let state = self.state.borrow();
     if state.pool_idx_map.contains_key(&cfg.pool_id) {
@@ -139,15 +208,8 @@ impl<B> PoolCluster<B> {
     if cfg.set_li.is_empty() {
       return Err(PoolErr::EmptyConfig);
     }
-    // Validate EC profile consistency across all pools in the cluster.
-    EcCodec::new(cfg.profile)?;
-    if let Some(existing) = state.profile
-      && existing != cfg.profile
-    {
-      return Err(PoolErr::ProfileMismatch);
-    }
-
-    let expected_drives = cfg.profile.total_cnt();
+    let codec = validate_pool_profile(cfg.profile, state.cfg.max_ec_width)?;
+    let expected_drives = codec.profile().total_cnt();
     let mut seen_endpoint = HashSet::new();
     let mut seen_set = HashSet::new();
     for set in &cfg.set_li {
@@ -178,53 +240,55 @@ impl<B> PoolCluster<B> {
     })
   }
 
-  /// Step 2 of online expansion: atomically attaches a preflighted pool to the routing table.
+  /// Step 2 of online expansion (in-memory): atomically attaches a preflighted pool.
   pub fn commit_expand(&self, ticket: ExpandTicket<B>) -> PoolResult<u64> {
     let mut state = self.state.borrow_mut();
     if ticket.expected_gen != state.cluster_gen {
       return Err(PoolErr::StaleTicket);
     }
-    let cfg = ticket.cfg;
-    let codec = EcCodec::new(cfg.profile)?;
-    let mut set_idx_map = HashMap::with_capacity(cfg.set_li.len());
-    for (idx, set) in cfg.set_li.iter().enumerate() {
-      set_idx_map.insert(set.set_id, idx);
-      for drive in &set.drive_li {
-        state.endpoint_set.insert(drive.endpoint.clone());
-      }
-    }
-
-    let pool_idx = state.pool_li.len();
-    state.pool_idx_map.insert(cfg.pool_id, pool_idx);
-    state.pool_li.push(ActivePool {
-      pool_id: cfg.pool_id,
-      weight: cfg.weight,
-      codec,
-      set_li: cfg.set_li,
-      set_idx_map,
-    });
-    if state.profile.is_none() {
-      state.profile = Some(cfg.profile);
-    }
+    attach_pool(&mut state, ticket.cfg, PoolState::Active)?;
     state.cluster_gen = state.cluster_gen.wrapping_add(1);
     Ok(state.cluster_gen)
   }
 
-  fn select_target(&self) -> PoolResult<WriteTarget> {
+  pub(crate) fn select_target(&self, tier: Option<&str>) -> PoolResult<WriteTarget> {
     let mut state = self.state.borrow_mut();
     if state.pool_li.is_empty() {
       return Err(PoolErr::NoActivePool);
     }
-    let total_weight: u64 = state.pool_li.iter().map(|p| u64::from(p.weight)).sum();
-    if total_weight == 0 {
-      return Err(PoolErr::NoWritablePool);
+    let mut total_weight = 0_u64;
+    for pool in &state.pool_li {
+      if pool.state != PoolState::Active || pool.weight == 0 {
+        continue;
+      }
+      if let Some(want) = tier
+        && pool.tier.as_ref() != want
+      {
+        continue;
+      }
+      total_weight += u64::from(pool.weight);
     }
+    if total_weight == 0 {
+      return if let Some(want) = tier {
+        Err(PoolErr::NoMatchingTier(want.into()))
+      } else {
+        Err(PoolErr::NoWritablePool)
+      };
+    }
+
     let pick = state.write_cursor % total_weight;
     state.write_cursor = state.write_cursor.wrapping_add(1);
-
     let mut acc = 0_u64;
     let mut chosen_pool_idx = 0;
     for (idx, pool) in state.pool_li.iter().enumerate() {
+      if pool.state != PoolState::Active || pool.weight == 0 {
+        continue;
+      }
+      if let Some(want) = tier
+        && pool.tier.as_ref() != want
+      {
+        continue;
+      }
       acc += u64::from(pool.weight);
       if pick < acc {
         chosen_pool_idx = idx;
@@ -242,251 +306,288 @@ impl<B> PoolCluster<B> {
       set_idx,
     })
   }
-}
 
-impl<B: ObjStore + Clone> PoolCluster<B> {
-  /// Step 3 write path: erasure-codes `data` and writes shards across the selected pool/set.
-  pub async fn put_ec(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> PoolResult<ObjMeta> {
-    let alg = self.state.borrow().checksum_alg;
-    let checksum = Checksum::compute(alg, data);
-    self.put_ec_verified(key, data, mode, checksum).await
+  pub(crate) fn snapshot_topology(&self, cluster_gen: u64) -> PersistedTopo {
+    let st = self.state.borrow();
+    snapshot_topology_from(&st, cluster_gen)
   }
 
-  /// Verifies `expected` against `data` before encoding shards, writing drives, or publishing.
-  pub async fn put_ec_verified(
+  pub(crate) fn snapshot_drives_with_health(
     &self,
-    key: &ObjKey,
-    data: &[u8],
-    mode: PutMode,
-    expected: Checksum,
-  ) -> PoolResult<ObjMeta> {
-    expected.verify(data)?;
-    let epoch = self.check_put_mode(key, &mode)?;
-    let target = self.select_target()?;
-    let shard_li = target.codec.encode(data)?;
-    let drive_li = self.snapshot_drives(target.pool_idx, target.set_idx);
-
-    let mut ok_cnt = 0_usize;
-    for (shard_idx, (drive_opt, shard_buf)) in drive_li.into_iter().zip(shard_li).enumerate() {
-      let Some(drive) = drive_opt else {
+    pool_idx: usize,
+    set_idx: usize,
+    now: Instant,
+  ) -> Vec<(Box<str>, Option<B>)>
+  where
+    B: Clone,
+  {
+    let mut st = self.state.borrow_mut();
+    let hcfg = st.cfg.health;
+    let drives: Vec<(Box<str>, bool, B)> = st.pool_li[pool_idx].set_li[set_idx]
+      .drive_li
+      .iter()
+      .map(|d| (d.endpoint.clone(), d.online, d.store.clone()))
+      .collect();
+    let mut out = Vec::with_capacity(drives.len());
+    for (ep, online, store) in drives {
+      if !online {
+        out.push((ep, None));
         continue;
-      };
-      let shard_key = make_shard_key(target.pool_id, target.set_id, key, shard_idx)?;
-      if drive
-        .put(&shard_key, &shard_buf, PutMode::Overwrite)
-        .await
-        .is_ok()
-      {
-        ok_cnt += 1;
       }
+      let skip = st
+        .health_map
+        .entry(ep.clone())
+        .or_default()
+        .should_skip(now, &hcfg);
+      out.push((ep, (!skip).then_some(store)));
+    }
+    out
+  }
+}
+
+fn attach_pool<B, M>(
+  state: &mut ClusterState<B, M>,
+  cfg: PoolCfg<B>,
+  pool_state: PoolState,
+) -> PoolResult<()> {
+  let codec = validate_pool_profile(cfg.profile, state.cfg.max_ec_width)?;
+  let mut set_idx_map = HashMap::with_capacity(cfg.set_li.len());
+  for (idx, set) in cfg.set_li.iter().enumerate() {
+    set_idx_map.insert(set.set_id, idx);
+    for drive in &set.drive_li {
+      state.endpoint_set.insert(drive.endpoint.clone());
+      state
+        .health_map
+        .entry(drive.endpoint.clone())
+        .or_default();
+    }
+  }
+  let pool_idx = state.pool_li.len();
+  state.pool_idx_map.insert(cfg.pool_id, pool_idx);
+  state.pool_li.push(ActivePool {
+    pool_id: cfg.pool_id,
+    weight: cfg.weight,
+    state: pool_state,
+    tier: cfg.tier,
+    codec,
+    set_li: cfg.set_li,
+    set_idx_map,
+  });
+  Ok(())
+}
+
+fn snapshot_topology_from<B, M>(st: &ClusterState<B, M>, cluster_gen: u64) -> PersistedTopo {
+  let pools = st
+    .pool_li
+    .iter()
+    .map(|p| PersistedPoolMeta {
+      pool_id: p.pool_id,
+      profile: p.codec.profile(),
+      weight: p.weight,
+      state: p.state,
+      tier: p.tier.clone(),
+      sets: p
+        .set_li
+        .iter()
+        .map(|s| PersistedSetMeta {
+          set_id: s.set_id,
+          endpoints: s.drive_li.iter().map(|d| d.endpoint.clone()).collect(),
+        })
+        .collect(),
+    })
+    .collect();
+  PersistedTopo {
+    cluster_gen,
+    max_ec_width: st.cfg.max_ec_width,
+    pools,
+  }
+}
+
+pub(crate) async fn load_persisted_topo<M: ObjStore>(meta: &M) -> PoolResult<Option<PersistedTopo>> {
+  let head_key = topo_head_key()?;
+  let mut best = match meta.get(&head_key).await {
+    Ok(raw) => Some(PersistedTopo::decode(&raw)?),
+    Err(ObjErr::NotFound) => None,
+    Err(err) => return Err(err.into()),
+  };
+  // Advance past any generation committed via CAS right before a crash prior to head update.
+  loop {
+    let next_gen = best.as_ref().map_or(1, |t| t.cluster_gen.saturating_add(1));
+    let gkey = topo_gen_key(next_gen)?;
+    match meta.get(&gkey).await {
+      Ok(raw) => {
+        best = Some(PersistedTopo::decode(&raw)?);
+      }
+      Err(ObjErr::NotFound) => break,
+      Err(err) => return Err(err.into()),
+    }
+  }
+  Ok(best)
+}
+
+async fn persist_topo_cas<M: ObjStore>(meta: &M, topo: &PersistedTopo) -> PoolResult<()> {
+  let encoded = topo.encode();
+  let gkey = topo_gen_key(topo.cluster_gen)?;
+  match meta.put(&gkey, &encoded, PutMode::IfAbsent).await {
+    Ok(_) => {}
+    Err(ObjErr::AlreadyExists) => return Err(PoolErr::StaleTicket),
+    Err(err) => return Err(err.into()),
+  }
+  let head_key = topo_head_key()?;
+  meta.put(&head_key, &encoded, PutMode::Overwrite).await?;
+  Ok(())
+}
+
+impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
+  /// Opens a cluster backed by `meta_store`, verifying locked `K+M` profiles on every restart.
+  pub async fn open(
+    meta_store: M,
+    cfg: ClusterCfg,
+    initial_pools: Vec<PoolCfg<B>>,
+  ) -> PoolResult<Self> {
+    let cluster = Self::with_meta_store(meta_store.clone(), cfg);
+    if let Some(persisted) = load_persisted_topo(&meta_store).await? {
+      let mut local_map: HashMap<PoolId, PoolCfg<B>> = HashMap::with_capacity(initial_pools.len());
+      for p in initial_pools {
+        let pid = p.pool_id;
+        if local_map.insert(pid, p).is_some() {
+          return Err(PoolErr::DuplicatePool(pid));
+        }
+      }
+      for pmeta in &persisted.pools {
+        if let Some(local) = local_map.get(&pmeta.pool_id)
+          && local.profile != pmeta.profile
+        {
+          return Err(PoolErr::PoolProfileTampered {
+            pool_id: pmeta.pool_id,
+            expected_k: pmeta.profile.data_cnt,
+            expected_m: pmeta.profile.parity_cnt,
+            actual_k: local.profile.data_cnt,
+            actual_m: local.profile.parity_cnt,
+          });
+        }
+      }
+      let mut st = cluster.state.borrow_mut();
+      st.cluster_gen = persisted.cluster_gen;
+      st.cfg.max_ec_width = st.cfg.max_ec_width.max(persisted.max_ec_width);
+      for pmeta in persisted.pools {
+        if let Some(mut local) = local_map.remove(&pmeta.pool_id) {
+          local.weight = pmeta.weight;
+          local.tier = pmeta.tier;
+          attach_pool(&mut st, local, pmeta.state)?;
+        }
+      }
+      // Attach any newly declared local pools only after validating persisted ones.
+      for (_, extra) in local_map {
+        attach_pool(&mut st, extra, PoolState::Active)?;
+      }
+      drop(st);
+      return Ok(cluster);
     }
 
-    let profile = target.codec.profile();
-    let needed = usize::from(profile.data_cnt) + usize::from(profile.parity_cnt > 0);
-    if ok_cnt < needed {
-      return Err(PoolErr::WriteQuorumFailed {
-        needed,
-        succeeded: ok_cnt,
+    if !initial_pools.is_empty() {
+      let topo = {
+        let mut st = cluster.state.borrow_mut();
+        for p in initial_pools {
+          attach_pool(&mut st, p, PoolState::Active)?;
+        }
+        st.cluster_gen = 1;
+        snapshot_topology_from(&st, 1)
+      };
+      persist_topo_cas(&meta_store, &topo).await?;
+    }
+    Ok(cluster)
+  }
+
+  /// Persists a preflighted expansion atomically using compare-and-swap on `cluster_gen`.
+  pub async fn commit_expand_persisted(&self, ticket: ExpandTicket<B>) -> PoolResult<u64> {
+    let meta = self.state.borrow().meta_store.clone();
+    let persisted_gen = load_persisted_topo(&meta)
+      .await?
+      .map_or(0, |t| t.cluster_gen);
+    let cur_gen = self.state.borrow().cluster_gen.max(persisted_gen);
+    if ticket.expected_gen != cur_gen {
+      return Err(PoolErr::StaleTicket);
+    }
+    let next_gen = cur_gen.saturating_add(1);
+    let mut candidate = self.snapshot_topology(next_gen);
+    let cfg = ticket.cfg;
+    let codec = validate_pool_profile(cfg.profile, self.state.borrow().cfg.max_ec_width)?;
+    candidate.pools.push(PersistedPoolMeta {
+      pool_id: cfg.pool_id,
+      profile: codec.profile(),
+      weight: cfg.weight,
+      state: PoolState::Active,
+      tier: cfg.tier.clone(),
+      sets: cfg
+        .set_li
+        .iter()
+        .map(|s| PersistedSetMeta {
+          set_id: s.set_id,
+          endpoints: s.drive_li.iter().map(|d| d.endpoint.clone()).collect(),
+        })
+        .collect(),
+    });
+    persist_topo_cas(&meta, &candidate).await?;
+
+    let mut st = self.state.borrow_mut();
+    attach_pool(&mut st, cfg, PoolState::Active)?;
+    st.cluster_gen = next_gen;
+    Ok(next_gen)
+  }
+
+  /// Transitions an `Active` pool to `Draining` and persists the new topology generation.
+  pub async fn drain_pool_persisted(&self, pool_id: PoolId) -> PoolResult<u64> {
+    self
+      .transition_pool_persisted(pool_id, PoolState::Draining)
+      .await
+  }
+
+  /// Transitions a `Draining` pool to `Decommissioned` and persists the new topology generation.
+  pub async fn decommission_pool_persisted(&self, pool_id: PoolId) -> PoolResult<u64> {
+    self
+      .transition_pool_persisted(pool_id, PoolState::Decommissioned)
+      .await
+  }
+
+  async fn transition_pool_persisted(
+    &self,
+    pool_id: PoolId,
+    target: PoolState,
+  ) -> PoolResult<u64> {
+    let (meta, cur_state, cur_gen) = {
+      let st = self.state.borrow();
+      let idx = *st
+        .pool_idx_map
+        .get(&pool_id)
+        .ok_or(PoolErr::UnknownPool(pool_id))?;
+      (st.meta_store.clone(), st.pool_li[idx].state, st.cluster_gen)
+    };
+    let allowed = matches!(
+      (cur_state, target),
+      (PoolState::Active, PoolState::Draining)
+        | (PoolState::Draining, PoolState::Decommissioned)
+    );
+    if !allowed {
+      return Err(PoolErr::InvalidStateTransition {
+        pool_id,
+        from: cur_state,
+        to: target,
       });
     }
-
-    let mut state = self.state.borrow_mut();
-    let version = state.next_ver;
-    state.next_ver = state.next_ver.wrapping_add(1);
-    let etag = hash64(data) ^ version;
-    state.locator_map.insert(
-      key.as_str().into(),
-      ObjLocator {
-        pool_id: target.pool_id,
-        set_id: target.set_id,
-        orig_len: data.len() as u64,
-        checksum: expected,
-        epoch,
-        version,
-      },
-    );
-    Ok(ObjMeta {
-      key: key.clone(),
-      size_byte: data.len() as u64,
-      etag,
-      checksum: expected,
-      epoch,
-      version,
-    })
-  }
-
-  /// Reads an entire object from its original pool, reconstructing missing/corrupt shards.
-  pub async fn get_ec(&self, key: &ObjKey) -> PoolResult<Vec<u8>> {
-    let target = self.resolve_for_read(key)?;
-    let mut shard_li = Vec::with_capacity(target.drive_li.len());
-    for (shard_idx, drive_opt) in target.drive_li.into_iter().enumerate() {
-      let Some(drive) = drive_opt else {
-        shard_li.push(None);
-        continue;
-      };
-      let shard_key = make_shard_key(target.loc.pool_id, target.loc.set_id, key, shard_idx)?;
-      match drive.get(&shard_key).await {
-        Ok(buf) => shard_li.push(Some(buf)),
-        Err(_) => shard_li.push(None),
-      }
+    let next_gen = cur_gen.saturating_add(1);
+    let mut topo = self.snapshot_topology(next_gen);
+    if let Some(p) = topo.pools.iter_mut().find(|p| p.pool_id == pool_id) {
+      p.state = target;
+      p.weight = 0;
     }
-    let out = target
-      .codec
-      .reconstruct(&mut shard_li, target.loc.orig_len as usize)?;
-    target.loc.checksum.verify(&out)?;
-    Ok(out)
-  }
-
-  /// Reads an exact byte slice `[off, off + len)`, falling back to stripe reconstruction on fault.
-  pub async fn range_read_ec(&self, key: &ObjKey, range: RangeSpec) -> PoolResult<Vec<u8>> {
-    let ReadTarget {
-      loc,
-      codec,
-      drive_li,
-    } = self.resolve_for_read(key)?;
-    let profile = codec.profile();
-    let plan_li = map_range(&profile, loc.orig_len, range)?;
-    let unit = profile.shard_stripe_byte();
-    let mut out = vec![0_u8; range.len as usize];
-
-    for plan in plan_li {
-      let mut missing_stripe = false;
-      for slice in &plan.slice_li {
-        let Some(drive) = drive_li.get(slice.shard_idx).and_then(Option::as_ref) else {
-          missing_stripe = true;
-          break;
-        };
-        let shard_key = make_shard_key(loc.pool_id, loc.set_id, key, slice.shard_idx)?;
-        let req = RangeSpec {
-          off: slice.shard_off,
-          len: slice.len as u32,
-        };
-        match drive.range_read(&shard_key, req).await {
-          Ok(chunk) if chunk.len() == slice.len => {
-            out[slice.out_off..slice.out_off + slice.len].copy_from_slice(&chunk);
-          }
-          _ => {
-            missing_stripe = true;
-            break;
-          }
-        }
-      }
-
-      if missing_stripe {
-        let mut stripe_shards = Vec::with_capacity(drive_li.len());
-        let stripe_req = RangeSpec {
-          off: plan.stripe_idx * (unit as u64),
-          len: unit as u32,
-        };
-        for (shard_idx, drive_opt) in drive_li.iter().enumerate() {
-          let Some(drive) = drive_opt else {
-            stripe_shards.push(None);
-            continue;
-          };
-          let shard_key = make_shard_key(loc.pool_id, loc.set_id, key, shard_idx)?;
-          match drive.range_read(&shard_key, stripe_req).await {
-            Ok(chunk) if chunk.len() == unit => stripe_shards.push(Some(chunk)),
-            _ => stripe_shards.push(None),
-          }
-        }
-        let stripe_len = (profile.stripe_byte as usize)
-          .min(loc.orig_len.saturating_sub(plan.stripe_idx * u64::from(profile.stripe_byte)) as usize);
-        let rebuilt = codec.reconstruct(&mut stripe_shards, stripe_len)?;
-        for slice in &plan.slice_li {
-          let inner_off = (slice.shard_off - plan.stripe_idx * (unit as u64)) as usize;
-          let src_start = slice.shard_idx * unit + inner_off;
-          out[slice.out_off..slice.out_off + slice.len]
-            .copy_from_slice(&rebuilt[src_start..src_start + slice.len]);
-        }
-      }
+    persist_topo_cas(&meta, &topo).await?;
+    let mut st = self.state.borrow_mut();
+    if let Some(&idx) = st.pool_idx_map.get(&pool_id) {
+      st.pool_li[idx].state = target;
+      st.pool_li[idx].weight = 0;
     }
-
-    Ok(out)
+    st.cluster_gen = next_gen;
+    Ok(next_gen)
   }
-
-  /// Advances the fencing epoch strictly monotonically for `scope`.
-  pub fn fence_epoch(&self, scope: &str, epoch: Epoch) -> PoolResult<Epoch> {
-    let mut state = self.state.borrow_mut();
-    if let Some(&cur) = state.fence_map.get(scope)
-      && epoch <= cur
-    {
-      return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-        expected: Epoch(cur.0.saturating_add(1)),
-        actual: epoch,
-      }));
-    }
-    state.fence_map.insert(scope.into(), epoch);
-    Ok(epoch)
-  }
-
-  fn check_put_mode(&self, key: &ObjKey, mode: &PutMode) -> PoolResult<Epoch> {
-    let state = self.state.borrow();
-    match mode {
-      PutMode::Overwrite => Ok(Epoch(0)),
-      PutMode::IfAbsent => {
-        if state.locator_map.contains_key(key.as_str()) {
-          Err(PoolErr::Obj(ObjErr::AlreadyExists))
-        } else {
-          Ok(Epoch(0))
-        }
-      }
-      PutMode::Fence { scope, epoch } => {
-        if let Some(&fenced) = state.fence_map.get(scope.as_ref())
-          && *epoch < fenced
-        {
-          return Err(PoolErr::Obj(ObjErr::StaleEpoch {
-            expected: fenced,
-            actual: *epoch,
-          }));
-        }
-        Ok(*epoch)
-      }
-    }
-  }
-
-  fn snapshot_drives(&self, pool_idx: usize, set_idx: usize) -> Vec<Option<B>> {
-    let state = self.state.borrow();
-    state.pool_li[pool_idx].set_li[set_idx]
-      .drive_li
-      .iter()
-      .map(|d| d.online.then(|| d.store.clone()))
-      .collect()
-  }
-
-  fn resolve_for_read(&self, key: &ObjKey) -> PoolResult<ReadTarget<B>> {
-    let state = self.state.borrow();
-    let loc = *state
-      .locator_map
-      .get(key.as_str())
-      .ok_or(PoolErr::Obj(ObjErr::NotFound))?;
-    let pool_idx = *state
-      .pool_idx_map
-      .get(&loc.pool_id)
-      .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
-    let pool = &state.pool_li[pool_idx];
-    let set_idx = *pool
-      .set_idx_map
-      .get(&loc.set_id)
-      .ok_or(PoolErr::UnknownPool(loc.pool_id))?;
-    let drive_li = pool.set_li[set_idx]
-      .drive_li
-      .iter()
-      .map(|d| d.online.then(|| d.store.clone()))
-      .collect();
-    Ok(ReadTarget {
-      loc,
-      codec: pool.codec.clone(),
-      drive_li,
-    })
-  }
-}
-
-fn make_shard_key(pool_id: PoolId, set_id: SetId, key: &ObjKey, shard_idx: usize) -> PoolResult<ObjKey> {
-  let raw = format!(
-    "p/{}/s/{}/o/{}/d/{shard_idx}",
-    pool_id.0,
-    set_id.0,
-    key.as_str()
-  );
-  Ok(ObjKey::parse(&raw)?)
 }
