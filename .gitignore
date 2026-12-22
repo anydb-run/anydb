@@ -24,3 +24,9 @@ perf.data*
 .env.*.local
 /.env.sh
 issue/
+/alg/
+/compact/
+/hio/
+/proto/
+/rel/
+/type/
