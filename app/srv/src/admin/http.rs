@@ -7,7 +7,11 @@
 //! folds the latest per-core stat reports.
 
 use core::{cell::RefCell, net::SocketAddr, time::Duration};
-use std::rc::Rc;
+use std::{
+  env,
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
 use anydb_net::Shutdown;
 use anydb_runtime::RuntimeMetric;
@@ -17,8 +21,9 @@ use hio::{
   spawn_local,
   srv::{Ctx, Layer, Response, Router, Server, Service, SrvCfg, StatusCode},
 };
-use hio_chan::{MAsyncRx, mpmc};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::CoreStat as ServerStat;
+use hio_exec::timeout;
 
 use super::{AdminResponse, CoreStatReport, MetricsSnapshot};
 use crate::error::{Error, Result};
@@ -27,6 +32,34 @@ use crate::error::{Error, Result};
 const MAX_HEAD: usize = 8 * 1024;
 /// Deadline for one request head, so a slowloris cannot hold a task forever.
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Reply of one deferred worker deploy request.
+pub enum DeployReply {
+  /// Deploy succeeded with the immutable manifest ETag.
+  Ok(String),
+  /// Deploy failed with a compact diagnostic message.
+  Err(String),
+}
+
+/// Cross-core deploy request handed from the admin listener to a worker core.
+pub struct DeployReq {
+  /// Raw JSON deploy request body.
+  pub body: Vec<u8>,
+  /// Unix timestamp used to compute cron next-fire times.
+  pub now_sec: i64,
+  /// Reply channel answered by the worker core.
+  pub reply: MAsyncTx<mpmc::Ring<DeployReply>>,
+}
+
+/// Deploy request sender held by the admin state.
+pub type DeployTx = MAsyncTx<mpmc::Ring<DeployReq>>;
+/// Deploy request receiver serviced by one worker runtime.
+pub type DeployRx = MAsyncRx<mpmc::Ring<DeployReq>>;
+
+/// Builds the bounded admin-to-worker deploy request channel.
+pub fn deploy_channel() -> (DeployTx, DeployRx) {
+  mpmc::bounded_async(8)
+}
 
 /// Shared state of one admin listener task set.
 pub struct AdminState {
@@ -42,6 +75,8 @@ pub struct AdminState {
   report_li: Rc<RefCell<Vec<Option<CoreStatReport>>>>,
   /// Shutdown latch shared with the accept loop.
   stop: Shutdown,
+  /// Optional worker deploy request sender.
+  deploy_tx: Option<DeployTx>,
 }
 
 impl AdminState {
@@ -60,7 +95,94 @@ impl AdminState {
       report_rx,
       report_li: Rc::new(RefCell::new(vec![None; worker_core_cnt])),
       stop: Shutdown::new(),
+      deploy_tx: None,
     }
+  }
+
+  /// Attaches the worker deploy request sender used by `/api/v1/worker/deploy`.
+  pub fn with_deploy(mut self, deploy_tx: DeployTx) -> Self {
+    self.deploy_tx = Some(deploy_tx);
+    self
+  }
+}
+
+fn json_escape(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len() + 8);
+  for ch in raw.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if c.is_control() => out.push(' '),
+      c => out.push(c),
+    }
+  }
+  out
+}
+
+fn json_response(status: StatusCode, body: String) -> Response {
+  Response::new(status)
+    .header("content-type", "application/json")
+    .body(body.into_bytes())
+}
+
+/// Serves one worker deploy request by forwarding it to the worker runtime core.
+async fn worker_deploy(ctx: Ctx<AdminState>) -> Response {
+  if let Ok(expected) = env::var("ANYDB_DEPLOY_TOKEN")
+    && !expected.is_empty()
+  {
+    let got = ctx
+      .header("authorization")
+      .and_then(|raw| raw.strip_prefix("Bearer "));
+    if got != Some(expected.as_str()) {
+      return json_response(
+        StatusCode::UNAUTHORIZED,
+        String::from("{\"ok\":false,\"error\":\"unauthorized\"}"),
+      );
+    }
+  }
+  let Some(tx) = ctx.state().deploy_tx.as_ref() else {
+    return json_response(
+      StatusCode::SERVICE_UNAVAILABLE,
+      String::from("{\"ok\":false,\"error\":\"worker feature disabled\"}"),
+    );
+  };
+  let now_sec = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|dur| i64::try_from(dur.as_secs()).unwrap_or(i64::MAX))
+    .unwrap_or(0);
+  let (reply_tx, reply_rx) = mpmc::bounded_async(1);
+  let req = DeployReq {
+    body: ctx.body().to_vec(),
+    now_sec,
+    reply: reply_tx,
+  };
+  if tx.send(req).await.is_err() {
+    return json_response(
+      StatusCode::SERVICE_UNAVAILABLE,
+      String::from("{\"ok\":false,\"error\":\"worker runtime unavailable\"}"),
+    );
+  }
+  let reply = match timeout(Duration::from_secs(30), reply_rx.recv()).await {
+    Ok(Ok(reply)) => reply,
+    _ => {
+      return json_response(
+        StatusCode::GATEWAY_TIMEOUT,
+        String::from("{\"ok\":false,\"error\":\"deploy timeout\"}"),
+      );
+    }
+  };
+  match reply {
+    DeployReply::Ok(etag) => json_response(
+      StatusCode::OK,
+      format!("{{\"ok\":true,\"etag\":\"{}\"}}", json_escape(&etag)),
+    ),
+    DeployReply::Err(msg) => json_response(
+      StatusCode::BAD_REQUEST,
+      format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&msg)),
+    ),
   }
 }
 
@@ -212,6 +334,7 @@ pub async fn serve_with_report_and_usage(
     .get("/metrics", metrics)
     .get("/healthz", healthz)
     .get("/livez", livez)
+    .post("/api/v1/worker/deploy", worker_deploy)
     .layer(NotFoundLayer);
   let cfg = SrvCfg {
     max_head_len: MAX_HEAD,

@@ -36,6 +36,9 @@ members = [
   "cron/spi",
   "cron/sched",
   "engine/spi",
+  "engine/sys_table",
+  "tenant/spi",
+  "tenant/core",
   "engine/admin",
   "engine/catalog",
   "engine/autoid",
@@ -113,6 +116,18 @@ version = "0.1.2"
 [workspace.dependencies.anydb_engine_spi]
 path = "engine/spi"
 version = "0.1.2"
+
+[workspace.dependencies.anydb_tenant_spi]
+path = "tenant/spi"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_sys_table]
+path = "engine/sys_table"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_tenant]
+path = "tenant/core"
+version = "0.1.0"
 
 [workspace.dependencies.anydb_admin_core]
 path = "engine/admin"

@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use anydb_runtime::RuntimeMetric;
 use hio_conn::CoreStat as ServerStat;
 
-pub(crate) mod http;
+pub mod http;
 
 /// Periodic metrics and readiness sample published by one SQL worker core.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

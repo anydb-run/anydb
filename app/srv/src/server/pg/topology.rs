@@ -24,6 +24,8 @@ use super::{
   sched::install_default_share,
   worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
+#[cfg(feature = "worker_workerd")]
+use crate::admin::http::deploy_channel;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
@@ -308,16 +310,26 @@ pub(crate) fn topology_until_with_plugin_set(
               install_node_lease_relay(auth.plane(), worker_core_id, node_lease_tx.clone());
               spawn_lease_renew_task(Rc::new(auth.clone()), "pg", &stop);
               let scope = Rc::new(ModuleScope::new());
+              #[cfg(feature = "worker_workerd")]
+              let (deploy_tx, worker_deploy_rx) = if local == 0 {
+                let (tx, rx) = deploy_channel();
+                (Some(tx), Some(rx))
+              } else {
+                (None, None)
+              };
+              #[cfg(not(feature = "worker_workerd"))]
+              let (deploy_tx, worker_deploy_rx) = (None, None);
               if local == 0 {
-                boot.spawn_admin(
-                  worker_cfg.admin_listen,
-                  AdminState::new(
-                    boot.snapshot(engine.node_id_wire(), 1),
-                    None,
-                    None,
-                    Some(stat_rx),
-                  ),
+                let mut admin_state = AdminState::new(
+                  boot.snapshot(engine.node_id_wire(), 1),
+                  None,
+                  None,
+                  Some(stat_rx),
                 );
+                if let Some(tx) = deploy_tx {
+                  admin_state = admin_state.with_deploy(tx);
+                }
+                boot.spawn_admin(worker_cfg.admin_listen, admin_state);
               } else {
                 drop(stat_rx);
               }
@@ -345,6 +357,7 @@ pub(crate) fn topology_until_with_plugin_set(
                   opener: |engine| KvOpener::<_>::new(engine).map_err(Error::Engine),
                   hook: |engine| EmbedClusterHook::new(engine),
                   module: RealModuleListener,
+                  deploy_rx: worker_deploy_rx,
                 })
               })
               .await;

@@ -1312,6 +1312,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_sys_table"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_mock",
+ "anydb_kv_spi",
+ "anydb_tenant_spi",
+ "icode",
+ "ihash",
+ "ordkey",
+]
+
+[[package]]
+name = "anydb_tenant"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_mock",
+ "anydb_kv_spi",
+ "anydb_sys_table",
+ "anydb_tenant_spi",
+ "icode",
+ "ihash",
+ "ordkey",
+]
+
+[[package]]
+name = "anydb_tenant_spi"
+version = "0.1.0"
+
+[[package]]
 name = "anydb_trigger"
 version = "0.1.1"
 dependencies = [

@@ -24,6 +24,8 @@ use super::{
   topology::{CancelPlan, check_cancel_core_cnt, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
+#[cfg(feature = "worker_workerd")]
+use crate::admin::http::deploy_channel;
 use crate::{
   admin::http::AdminState,
   config::DaemonCfg,
@@ -151,18 +153,24 @@ where
     None => None,
   };
   let boot = ServerBootstrap::new(&cfg, stop.clone(), Rc::clone(&engine.metric));
-  boot.spawn_admin(
-    cfg.admin_listen,
-    AdminState::new(
-      boot.snapshot(
-        engine.node_id_wire(),
-        usize::from(instance.core_cnt() > instance.worker_core_cnt()),
-      ),
-      Some(Rc::clone(&engine.metric)),
-      Some(Rc::clone(boot.stat_li())),
-      None,
+  let admin_state = AdminState::new(
+    boot.snapshot(
+      engine.node_id_wire(),
+      usize::from(instance.core_cnt() > instance.worker_core_cnt()),
     ),
+    Some(Rc::clone(&engine.metric)),
+    Some(Rc::clone(boot.stat_li())),
+    None,
   );
+  #[cfg(feature = "worker_workerd")]
+  let (admin_state, worker_deploy_rx) = {
+    let (tx, rx) = deploy_channel();
+    (admin_state.with_deploy(tx), Some(rx))
+  };
+  #[cfg(not(feature = "worker_workerd"))]
+  let worker_deploy_rx = None;
+  boot.spawn_admin(cfg.admin_listen, admin_state);
+  let mut worker_deploy_rx = worker_deploy_rx;
   let instance = Rc::new(AsyncMutex::new(Some(instance)));
   let tick_inst = Rc::clone(&instance);
   let tick_stop = boot.stop().clone();
@@ -229,6 +237,11 @@ where
     let worker_opener = opener.clone();
     let worker_hook = hook.clone();
     let worker_module = module.clone();
+    let worker_deploy_rx = if local == 0 {
+      worker_deploy_rx.take()
+    } else {
+      None
+    };
     let worker_handle = try_spawn_local_in(OLTP_GROUP, async move {
       let result = pinned(|| {
         serve_worker(WorkerCtx {
@@ -252,6 +265,7 @@ where
           opener: worker_opener,
           hook: worker_hook,
           module: worker_module,
+          deploy_rx: worker_deploy_rx,
         })
       })
       .await;

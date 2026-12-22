@@ -21,7 +21,11 @@ use anydb_worker_trigger::{
 use hio::{Either, select};
 use hio_exec::sleep;
 
-use crate::{worker::WorkerdCore, worker_deploy::WorkerDeployService};
+use crate::{
+  admin::http::{DeployReply, DeployReq, DeployRx},
+  worker::WorkerdCore,
+  worker_deploy::WorkerDeployService,
+};
 
 /// Per-core invoker owning one workerd core and resolving bundles from KV.
 struct WorkerdInvoker<B: KvStore + Clone + 'static> {
@@ -227,8 +231,17 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
     Ok((cron, trigger))
   }
 
+  async fn handle_deploy(&self, req: DeployReq) {
+    let res = self.deploy_json(&req.body, req.now_sec).await;
+    let reply = match res {
+      Ok(etag) => DeployReply::Ok(etag),
+      Err(msg) => DeployReply::Err(msg),
+    };
+    let _ = req.reply.try_send(reply);
+  }
+
   /// Runs the per-core worker loop until `stop` latches.
-  pub async fn run(&self, stop: Shutdown) {
+  pub async fn run(&self, stop: Shutdown, mut deploy_rx: Option<DeployRx>) {
     let tick = Duration::from_millis(200);
     loop {
       if stop.hit() {
@@ -241,8 +254,16 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
       if let Err(err) = self.run_once(now_sec, 16, 16).await {
         log::debug!("anydbd: worker runtime tick failed: {err}");
       }
-      match select(sleep(tick), stop.wait()).await {
-        Either::Left(()) | Either::Right(()) => {}
+      if let Some(rx) = deploy_rx.as_mut() {
+        match select(rx.recv(), sleep(tick)).await {
+          Either::Left(Ok(req)) => self.handle_deploy(req).await,
+          Either::Left(Err(_)) => deploy_rx = None,
+          Either::Right(()) => {}
+        }
+      } else {
+        match select(sleep(tick), stop.wait()).await {
+          Either::Left(()) | Either::Right(()) => {}
+        }
       }
     }
   }

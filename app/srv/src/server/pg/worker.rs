@@ -30,6 +30,7 @@ use super::{
 #[cfg(feature = "worker_workerd")]
 use crate::worker_runtime::WorkerdRuntime;
 use crate::{
+  admin::http::DeployRx,
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
@@ -116,6 +117,8 @@ where
   pub(super) hook: H,
   /// Listener assembly of the remaining enabled engine modules.
   pub(super) module: M,
+  /// Deploy request receiver routed to the first worker core.
+  pub(super) deploy_rx: Option<DeployRx>,
 }
 
 /// Waits until the local sessions of one database have unwound.
@@ -177,6 +180,7 @@ where
     opener,
     hook,
     module,
+    deploy_rx,
   } = ctx;
   // Construct the per-core worker runtime before any listener starts.
   #[cfg(feature = "worker_workerd")]
@@ -186,7 +190,7 @@ where
   {
     let worker_stop = stop.clone();
     if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
-      worker_runtime.run(worker_stop).await;
+      worker_runtime.run(worker_stop, deploy_rx).await;
     }) {
       stop.trigger();
       return Err(Error::Server(format!(
@@ -194,6 +198,8 @@ where
       )));
     }
   }
+  #[cfg(not(feature = "worker_workerd"))]
+  let _ = deploy_rx;
   // Register the PostgreSQL cleanup hook before any module listener starts so
   // DROP ORG and recovery see the same engine hook on every worker core.
   let _ = install_default_share();
