@@ -20,7 +20,6 @@ anydb_kv_spi.workspace = true
 anydb_org.workspace = true
 anydb_tuple.workspace = true
 anydb_usage.workspace = true
-hio_sync.workspace = true
 hlc_clock.workspace = true
 ihash.workspace = true
 itoa.workspace = true

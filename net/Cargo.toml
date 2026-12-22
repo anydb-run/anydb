@@ -34,7 +34,6 @@ hio_chan = { version = "0.2.2", features = ["rt"] }
 hio_conn = "0.1.0"
 hio_slab = "0.2.1"
 hio_sync.workspace = true
-hio_tls.workspace = true
 hio_trait.workspace = true
 hipstr.workspace = true
 ihash.workspace = true

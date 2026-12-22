@@ -24,6 +24,18 @@ pub enum DriverErr {
   /// Driver observed an invalid state transition.
   #[error("witness invalid state: {0}")]
   InvalidState(Box<str>),
+  /// RPC transport or protocol failure.
+  #[error("witness rpc error: {0}")]
+  Rpc(Box<str>),
+  /// Peer does not hold a snapshot covering the requested slot.
+  #[error("witness peer has no covering snapshot")]
+  NoSnapshot,
+  /// Snapshot chunk or stream exceeds configured byte budget.
+  #[error("witness snapshot chunk exceeds configured byte budget")]
+  SnapshotBudgetExceeded,
+  /// Witness node has been shut down.
+  #[error("witness node closed")]
+  Closed,
 }
 
 /// Convenience result alias for witness driver operations.

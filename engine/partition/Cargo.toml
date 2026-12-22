@@ -29,7 +29,6 @@ anydb_store.workspace = true
 anydb_kv_mock.workspace = true
 ctor.workspace = true
 hio = { workspace = true, features = ["mock"] }
-hio_mock.workspace = true
 log_init.workspace = true
 anydb_index.workspace = true
 

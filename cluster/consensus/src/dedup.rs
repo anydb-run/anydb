@@ -1,0 +1,92 @@
+//! Bounded FIFO semantic deduplication for idempotent witness envelopes.
+
+use std::collections::VecDeque;
+
+use ihash::{HashSet, HashSetExt};
+use quepaxa_io::{Envelope, Msg, ValueKey};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DedupKey {
+  Decided {
+    slot: u64,
+    origin: u64,
+    seq: u64,
+  },
+  RecordReply {
+    from: u64,
+    slot: u64,
+    req_step: u32,
+    step: u32,
+    first: Option<(u64, u64)>,
+    prev_agg: Option<(u64, u64)>,
+  },
+}
+
+fn opt_key(p: Option<&ValueKey>) -> Option<(u64, u64)> {
+  p.map(|k| (k.origin.0, k.seq))
+}
+
+/// Bounded FIFO deduplication window dropping only provably safe duplicate messages.
+///
+/// `RecordReq`, `CatchUpReq`, `CatchUpReply`, and `Heartbeat` are never semantically
+/// dropped because retransmissions are required for liveness after reconnect or reboot.
+pub(crate) struct EnvelopeDedup {
+  cap: usize,
+  set: HashSet<DedupKey>,
+  order: VecDeque<DedupKey>,
+}
+
+impl EnvelopeDedup {
+  pub(crate) fn new(cap: usize) -> Self {
+    let cap = cap.max(1);
+    Self {
+      cap,
+      set: HashSet::with_capacity(cap.min(1024)),
+      order: VecDeque::with_capacity(cap.min(1024)),
+    }
+  }
+
+  /// Returns `true` if `env` is a safe semantic duplicate that can be skipped.
+  pub(crate) fn check_and_insert(&mut self, env: &Envelope, next_commit_slot: u64) -> bool {
+    let key = match &env.msg {
+      Msg::Decided { slot, proposal } => {
+        if slot.0 < next_commit_slot {
+          return true;
+        }
+        DedupKey::Decided {
+          slot: slot.0,
+          origin: proposal.key.origin.0,
+          seq: proposal.key.seq,
+        }
+      }
+      Msg::RecordReply {
+        slot,
+        req_step,
+        summary,
+      } => DedupKey::RecordReply {
+        from: env.from.0,
+        slot: slot.0,
+        req_step: *req_step,
+        step: summary.step,
+        first: opt_key(summary.first.as_ref().map(|p| &p.key)),
+        prev_agg: opt_key(summary.prev_agg.as_ref().map(|p| &p.key)),
+      },
+      Msg::RecordReq { .. }
+      | Msg::CatchUpReq { .. }
+      | Msg::CatchUpReply { .. }
+      | Msg::Heartbeat { .. } => return false,
+    };
+
+    if self.set.contains(&key) {
+      return true;
+    }
+    if self.order.len() >= self.cap
+      && let Some(oldest) = self.order.pop_front()
+    {
+      self.set.remove(&oldest);
+    }
+    self.set.insert(key);
+    self.order.push_back(key);
+    false
+  }
+}

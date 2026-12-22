@@ -14,8 +14,15 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+hio = { workspace = true, default-features = false, features = ["udp", "net"] }
+hio_quic_plain.workspace = true
+hio_rpc.workspace = true
+hio_trait.workspace = true
 icode.workspace = true
 ihash.workspace = true
 memento_hash.workspace = true
 quepaxa_io.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+hio = { workspace = true, features = ["udp", "net", "macro"] }

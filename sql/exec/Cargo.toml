@@ -21,7 +21,6 @@ mariadb = ["anydb_expr/mariadb"]
 oracle = ["anydb_expr/oracle"]
 
 [dependencies]
-hio_buf.workspace = true
 bigdecimal.workspace = true
 enum_dispatch.workspace = true
 hipstr.workspace = true

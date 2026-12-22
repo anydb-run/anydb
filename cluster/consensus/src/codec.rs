@@ -16,17 +16,24 @@ const FRAME_HEAD_LEN: usize = 4 + 1 + 1 + 8 + 4 + 4;
 /// Upper bound rejecting corrupt oversized frame payloads before allocation.
 const MAX_FRAME_BYTE: usize = 64 * 1024 * 1024;
 
-#[derive(icode::Encode, icode::Decode)]
-struct WireValueKey {
-  origin: u64,
-  seq: u64,
+/// Wire representation of a globally unique consensus value identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct WireValueKey {
+  /// Origin replica identifier.
+  pub origin: u64,
+  /// Sequence number assigned by the origin replica.
+  pub seq: u64,
 }
 
-#[derive(icode::Encode, icode::Decode)]
-struct WireProposal {
-  priority: u64,
-  key: WireValueKey,
-  payload: Vec<u8>,
+/// Wire representation of a priority-ordered consensus proposal.
+#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
+pub struct WireProposal {
+  /// Priority assigned for the current consensus step.
+  pub priority: u64,
+  /// Globally unique value identifier.
+  pub key: WireValueKey,
+  /// Opaque proposal payload bytes.
+  pub payload: Vec<u8>,
 }
 
 #[derive(icode::Encode, icode::Decode)]
@@ -70,7 +77,7 @@ enum WireRecord {
   },
 }
 
-fn to_wire_proposal(p: &Proposal) -> WireProposal {
+pub(crate) fn to_wire_proposal(p: &Proposal) -> WireProposal {
   WireProposal {
     priority: p.priority,
     key: WireValueKey {
@@ -81,7 +88,7 @@ fn to_wire_proposal(p: &Proposal) -> WireProposal {
   }
 }
 
-fn from_wire_proposal(w: WireProposal) -> Proposal {
+pub(crate) fn from_wire_proposal(w: WireProposal) -> Proposal {
   Proposal {
     priority: w.priority,
     key: ValueKey {

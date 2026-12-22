@@ -346,9 +346,6 @@ version = "0.2.3"
 [workspace.dependencies.hio_buf]
 version = "0.2.2"
 
-[workspace.dependencies.hio_mock]
-version = "0.2.1"
-
 [workspace.dependencies.hio_req]
 version = "0.2.2"
 
