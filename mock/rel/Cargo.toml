@@ -1,0 +1,25 @@
+[package]
+name = "anydb_mock_rel"
+description = "Deterministic in-memory relational engine test double for anydb"
+keywords = ["anydb", "relational", "mock", "testing"]
+categories = ["database-implementations", "development-tools::testing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_mock_kv.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_type.workspace = true
+hlc_clock.workspace = true
+ihash.workspace = true
+
+[dev-dependencies]
+hio_exec.workspace = true

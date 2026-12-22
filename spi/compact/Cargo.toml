@@ -1,0 +1,18 @@
+[package]
+name = "anydb_spi_compact"
+description = "Remote compaction scheduler, fencing, and watermark SPI contracts for anydb"
+keywords = ["anydb", "compaction", "spi", "lsm", "fencing"]
+categories = ["database-implementations", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_type.workspace = true
+thiserror.workspace = true

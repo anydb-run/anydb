@@ -1,0 +1,19 @@
+[package]
+name = "anydb_spi_cache"
+description = "Per-core hybrid block cache and admission picker SPI contracts for anydb"
+keywords = ["anydb", "cache", "spi", "tinylfu", "block"]
+categories = ["database-implementations", "caching"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_type.workspace = true
+hio_buf.workspace = true
+thiserror.workspace = true

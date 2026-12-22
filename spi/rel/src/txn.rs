@@ -1,0 +1,175 @@
+//! Catalog, table layout, transaction, scan, and typed static-table contracts.
+
+use core::future::Future;
+
+use anydb_spi_kv::{CommitRes, KeyRange};
+use anydb_spi_type::{
+  ColId, DatabaseId, Datum, IndexId, KeyBuf, OrgId, RowRef, SchemaVer, TableId, Tso,
+};
+
+use crate::{
+  cdc::OutboxItem,
+  error::RelResult,
+  meta::{DatabaseMeta, SchemaFence, TableMeta, TableSchema},
+  row::{Handle, KeyBuilder, RowBatch, RowBuf, RowBuilder, RowBytes, RowRange, ShardKey},
+};
+
+/// Read-only catalog view over databases, tables, and reserved static schemas.
+pub trait RelCatalog {
+  /// Loads the descriptor for `id` inside `db`.
+  fn table_meta(&self, db: DatabaseId, id: TableId) -> impl Future<Output = RelResult<TableMeta>>;
+
+  /// Resolves a table by schema and unqualified name.
+  fn lookup(
+    &self,
+    db: DatabaseId,
+    schema: &str,
+    name: &str,
+  ) -> impl Future<Output = RelResult<Option<TableMeta>>>;
+
+  /// Lists all tables visible inside `db`.
+  fn list_table(&self, db: DatabaseId) -> impl Future<Output = RelResult<Vec<TableMeta>>>;
+
+  /// Lists all databases owned by `org`.
+  fn list_database(&self, org: OrgId) -> impl Future<Output = RelResult<Vec<DatabaseMeta>>>;
+
+  /// Returns the compile-time schema for a reserved static table identifier.
+  fn static_schema(&self, id: TableId) -> Option<&'static TableSchema>;
+
+  /// Current monotonic catalog schema version.
+  fn schema_ver(&self) -> SchemaVer;
+}
+
+/// Compiled physical key layout for one table.
+///
+/// Single-shard colocation invariant: whenever `meta().shard_by` is non-empty
+/// (for example containing `tenant_id`), [`Self::row_key`], [`Self::index_key`],
+/// and [`Self::row_range`] must all share the exact same leading shard prefix
+/// (`b's' || u8(shard_len) || shard_bytes`) so row mutations and all secondary
+/// or unique index updates remain co-located on one shard.
+pub trait RelTable {
+  /// Borrowed table metadata from which this layout was compiled.
+  fn meta(&self) -> &TableMeta;
+
+  /// Encodes the physical key of one row handle within `shard`.
+  fn row_key(&self, shard: &ShardKey, handle: &Handle) -> KeyBuf;
+
+  /// Encodes the physical prefix key of one secondary or unique index entry within `shard`.
+  fn index_key(&self, shard: &ShardKey, index: IndexId, col_li: &[Datum<'_>]) -> KeyBuf;
+
+  /// Returns the half-open key range covering every row of this table within `shard`.
+  fn row_range(&self, shard: &ShardKey) -> KeyRange;
+}
+
+/// Forward or reverse cursor filling a caller-owned contiguous [`RowBatch`].
+pub trait RelScan {
+  /// Clears `out` and appends up to `limit` rows from the scan cursor.
+  ///
+  /// Returns the number of rows written (`0` indicates end of scan).
+  fn next_batch(
+    &mut self,
+    out: &mut RowBatch,
+    limit: usize,
+  ) -> impl Future<Output = RelResult<usize>>;
+}
+
+/// Active snapshot-isolated relational transaction bound to one `!Send` core.
+///
+/// All write operations (`insert`, `update`, `delete`) are async so engines can
+/// atomically read prior rows and maintain secondary, unique, and full-text
+/// indexes inside the same transaction without leaking orphan entries.
+pub trait RelTxn {
+  /// Cursor type produced by [`Self::scan`].
+  type Scan: RelScan;
+
+  /// Snapshot timestamp observed by all reads in this transaction.
+  fn start_ts(&self) -> Tso;
+
+  /// Point read returning an owned [`RowBuf`] to avoid borrowing across async polls.
+  fn get(
+    &self,
+    table: TableId,
+    shard: &ShardKey,
+    handle: &Handle,
+    col_li: &[ColId],
+  ) -> impl Future<Output = RelResult<Option<RowBuf>>>;
+
+  /// Opens a bounded scan cursor within one table and shard.
+  fn scan(&self, table: TableId, range: &RowRange) -> impl Future<Output = RelResult<Self::Scan>>;
+
+  /// Inserts a row and atomically maintains all active secondary, unique, and FTS indexes.
+  fn insert(
+    &mut self,
+    table: TableId,
+    shard: &ShardKey,
+    row: RowBytes<'_>,
+  ) -> impl Future<Output = RelResult<()>>;
+
+  /// Updates an existing row and atomically re-indexes all active secondary, unique, and FTS indexes.
+  fn update(
+    &mut self,
+    table: TableId,
+    shard: &ShardKey,
+    handle: &Handle,
+    row: RowBytes<'_>,
+  ) -> impl Future<Output = RelResult<()>>;
+
+  /// Deletes an existing row and atomically removes all active secondary, unique, and FTS index entries.
+  fn delete(
+    &mut self,
+    table: TableId,
+    shard: &ShardKey,
+    handle: &Handle,
+  ) -> impl Future<Output = RelResult<()>>;
+
+  /// Stages an outbox event committed atomically with this transaction.
+  fn outbox_put(&mut self, item: &OutboxItem) -> RelResult<()>;
+
+  /// Returns the schema version fence pinned to this transaction.
+  fn schema_fence(&self) -> SchemaFence;
+
+  /// Commits all row, index, FTS, and outbox mutations atomically.
+  fn commit(self) -> impl Future<Output = RelResult<CommitRes>>;
+
+  /// Rolls back and discards all staged row, index, FTS, and outbox mutations.
+  fn rollback(self) -> impl Future<Output = RelResult<()>>;
+}
+
+/// Strongly-typed primary key codec for reserved static tables.
+pub trait RelKey: Sized {
+  /// Appends this key into `out`.
+  fn encode(&self, out: &mut KeyBuilder<'_>);
+
+  /// Decodes a key from raw bytes.
+  fn decode(bytes: &[u8]) -> RelResult<Self>;
+}
+
+/// Strongly-typed row codec for reserved static tables.
+pub trait RelRow: Sized {
+  /// Reserved table identifier owning this row type.
+  const TABLE: TableId;
+
+  /// Primary key type addressing rows of this table.
+  type Key: RelKey;
+
+  /// Extracts the primary key of this row.
+  fn key(&self) -> Self::Key;
+
+  /// Encodes this row into `out`.
+  fn encode(&self, out: &mut RowBuilder<'_>);
+
+  /// Decodes a row from a zero-copy [`RowRef`].
+  fn decode(row: &RowRef<'_>) -> RelResult<Self>;
+}
+
+/// Direct zero-SQL typed access helpers for reserved static tables.
+pub trait RelStaticTable: RelRow {
+  /// Reads one typed row by key within `txn`.
+  fn get<T: RelTxn>(txn: &T, key: &Self::Key) -> impl Future<Output = RelResult<Option<Self>>>;
+
+  /// Inserts or replaces one typed row within `txn`.
+  fn put<T: RelTxn>(txn: &mut T, row: &Self) -> impl Future<Output = RelResult<()>>;
+
+  /// Deletes one typed row by key within `txn`.
+  fn remove<T: RelTxn>(txn: &mut T, key: &Self::Key) -> impl Future<Output = RelResult<()>>;
+}

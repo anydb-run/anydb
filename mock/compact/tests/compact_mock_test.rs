@@ -1,0 +1,274 @@
+use std::{
+  future::Future,
+  mem::size_of,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
+
+use anydb_mock_compact::{MockCompactFault, MockCompactScheduler};
+use anydb_spi_compact::{
+  CompactErr, CompactProgress, CompactScheduler, CompactionJobState, CompactionManifestFence,
+  GcWatermark, SstId,
+};
+use anydb_spi_type::{Epoch, ShardId};
+use hio_exec::join;
+
+fn drive<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  for _ in 0..64 {
+    if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+      return val;
+    }
+  }
+  panic!("future did not resolve");
+}
+
+fn fence(epoch: u64, manifest_ver: u64, min_l0_ulid_ms: u64) -> CompactionManifestFence {
+  CompactionManifestFence {
+    compactor_epoch: Epoch(epoch),
+    manifest_ver,
+    min_l0_ulid_ms,
+  }
+}
+
+#[test]
+fn compact_err_size_and_ulid_fence() {
+  assert!(size_of::<CompactErr>() <= 24);
+
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(2), 10, 1000);
+
+    // Epoch mismatch rejected on plan_jobs.
+    assert!(matches!(
+      sched
+        .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, fence(1, 10, 1000), 10)
+        .await,
+      Err(CompactErr::StaleEpoch {
+        expected: Epoch(2),
+        actual: Epoch(1),
+      })
+    ));
+
+    // ULID timestamp regression rejected on plan_jobs.
+    assert!(matches!(
+      sched
+        .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, fence(2, 10, 999), 10)
+        .await,
+      Err(CompactErr::UlidRegression)
+    ));
+
+    // Valid monotonic ULID succeeds.
+    let job = sched
+      .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, fence(2, 10, 1200), 10)
+      .await
+      .unwrap();
+    assert_eq!(job.state, CompactionJobState::Submitted);
+
+    // Regression below updated 1200 ms floor is rejected.
+    assert!(matches!(
+      sched
+        .plan_jobs(ShardId::new(1), vec![SstId(2)], 1, fence(2, 10, 1199), 20)
+        .await,
+      Err(CompactErr::UlidRegression)
+    ));
+  });
+}
+
+#[test]
+fn stale_epoch_rejected_after_reclaim() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(1), 5, 100);
+    let planned = sched
+      .plan_jobs(ShardId::new(9), vec![SstId(10), SstId(11)], 2, fence(1, 5, 100), 10)
+      .await
+      .unwrap();
+    let claimed = sched.claim_job("w1", 20).await.unwrap().unwrap();
+    assert_eq!(claimed.id, planned.id);
+    assert_eq!(claimed.epoch, Epoch(2));
+
+    // Advance clock past lease timeout and reclaim.
+    let now = sched.advance_ms(1000);
+    let reclaimed = sched.reclaim_stale_jobs(now, 500).await.unwrap();
+    assert_eq!(reclaimed, vec![claimed.id]);
+
+    // Stale worker presenting old epoch 2 must be rejected on heartbeat/mark/commit.
+    let progress = CompactProgress {
+      job_id: claimed.id,
+      processed_byte: 1024,
+      total_byte: 4096,
+      output_sst_li: vec![SstId(20)],
+      updated_ms: now,
+    };
+    assert!(matches!(
+      sched.heartbeat_job(claimed.id, "w1", Epoch(2), progress).await,
+      Err(CompactErr::StaleEpoch {
+        expected: Epoch(3),
+        actual: Epoch(2),
+      })
+    ));
+    assert!(matches!(
+      sched
+        .mark_compacted(claimed.id, "w1", Epoch(2), vec![SstId(20)], now)
+        .await,
+      Err(CompactErr::StaleEpoch {
+        expected: Epoch(3),
+        actual: Epoch(2),
+      })
+    ));
+    assert!(matches!(
+      sched.mark_failed(claimed.id, "w1", Epoch(2), "late", now).await,
+      Err(CompactErr::StaleEpoch {
+        expected: Epoch(3),
+        actual: Epoch(2),
+      })
+    ));
+    assert!(matches!(
+      sched.commit_job(claimed.id, Epoch(2), 5, now).await,
+      Err(CompactErr::StaleEpoch {
+        expected: Epoch(3),
+        actual: Epoch(2),
+      })
+    ));
+
+    // New worker claims with bumped epoch 4 and completes cleanly.
+    let reclaimed_job = sched.claim_job("w2", now + 10).await.unwrap().unwrap();
+    assert_eq!(reclaimed_job.epoch, Epoch(4));
+    let compacted = sched
+      .mark_compacted(reclaimed_job.id, "w2", Epoch(4), vec![SstId(30)], now + 20)
+      .await
+      .unwrap();
+    assert_eq!(compacted.state, CompactionJobState::Compacted);
+  });
+}
+
+#[test]
+fn manifest_mismatch_duplicate_commit_and_partial_hang() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(1), 7, 500);
+    let _ = sched
+      .plan_jobs(ShardId::new(1), vec![SstId(1)], 1, fence(1, 7, 500), 10)
+      .await
+      .unwrap();
+    let job = sched.claim_job("w1", 20).await.unwrap().unwrap();
+
+    // Simulate partial progress hang while persisting partial progress snapshot.
+    sched.set_fault(MockCompactFault {
+      hang_progress_cnt: 1,
+      hang_keep_partial: true,
+      ..MockCompactFault::default()
+    });
+    let partial = CompactProgress {
+      job_id: job.id,
+      processed_byte: 2048,
+      total_byte: 8192,
+      output_sst_li: vec![SstId(99)],
+      updated_ms: 30,
+    };
+    assert!(matches!(
+      sched.heartbeat_job(job.id, "w1", job.epoch, partial.clone()).await,
+      Err(CompactErr::Unavailable(_))
+    ));
+    assert_eq!(sched.progress(job.id), Some(partial.clone()));
+
+    // Subsequent heartbeat succeeds after transient hang clears.
+    let hb = sched
+      .heartbeat_job(job.id, "w1", job.epoch, partial)
+      .await
+      .unwrap();
+    assert_eq!(hb.output_sst_li, vec![SstId(99)]);
+
+    let _ = sched
+      .mark_compacted(job.id, "w1", job.epoch, vec![SstId(99)], 40)
+      .await
+      .unwrap();
+
+    // Manifest version mismatch rejected.
+    sched.set_fault(MockCompactFault {
+      manifest_ver_override: Some(9),
+      ..MockCompactFault::default()
+    });
+    assert!(matches!(
+      sched.commit_job(job.id, job.epoch, 7, 50).await,
+      Err(CompactErr::ManifestVersionMismatch {
+        expected: 9,
+        actual: 7,
+      })
+    ));
+
+    // Clear override and commit with exact manifest version 7.
+    sched.set_fault(MockCompactFault::default());
+    let committed = sched.commit_job(job.id, job.epoch, 7, 60).await.unwrap();
+    assert_eq!(committed.state, CompactionJobState::Committed);
+
+    // Duplicate commit rejected.
+    assert!(matches!(
+      sched.commit_job(job.id, job.epoch, 7, 70).await,
+      Err(CompactErr::DuplicateCommit)
+    ));
+  });
+}
+
+#[test]
+fn gc_watermark_monotonic_and_unbounded_load_state() {
+  drive(async {
+    let sched = MockCompactScheduler::new(Epoch(1), 1, 1);
+    let (w1, _) = join(
+      sched.update_gc_watermark(GcWatermark {
+        min_wal_seq: 100,
+        min_manifest_ver: 5,
+      }),
+      sched.advance_manifest_ver_fut(2),
+    )
+    .await;
+    assert_eq!(
+      w1.unwrap(),
+      GcWatermark {
+        min_wal_seq: 100,
+        min_manifest_ver: 5,
+      }
+    );
+
+    // Regressing either WAL sequence or manifest version is rejected.
+    assert!(matches!(
+      sched
+        .update_gc_watermark(GcWatermark {
+          min_wal_seq: 99,
+          min_manifest_ver: 6,
+        })
+        .await,
+      Err(CompactErr::WatermarkRegression)
+    ));
+    assert!(matches!(
+      sched
+        .update_gc_watermark(GcWatermark {
+          min_wal_seq: 100,
+          min_manifest_ver: 4,
+        })
+        .await,
+      Err(CompactErr::WatermarkRegression)
+    ));
+
+    // load_state must NOT silently truncate at 4096 jobs.
+    let f = fence(1, 2, 1);
+    for i in 0..4100_u64 {
+      let _ = sched
+        .plan_jobs(ShardId::new(1), vec![SstId(i)], 1, f, i)
+        .await
+        .unwrap();
+    }
+    let state = sched.load_state().await.unwrap();
+    assert_eq!(state.job_li.len(), 4100);
+  });
+}
+
+trait SchedExt {
+  async fn advance_manifest_ver_fut(&self, ver: u64);
+}
+
+impl SchedExt for MockCompactScheduler {
+  async fn advance_manifest_ver_fut(&self, ver: u64) {
+    let _ = self.advance_manifest_ver(ver);
+  }
+}

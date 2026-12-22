@@ -817,6 +817,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_mock_cache"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_cache",
+ "anydb_spi_type",
+ "crc32fast",
+ "hio_buf",
+ "hio_ctrl",
+ "hio_exec",
+ "ihash",
+]
+
+[[package]]
+name = "anydb_mock_cluster"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_cluster",
+ "anydb_spi_type",
+ "hio_exec",
+ "ihash",
+]
+
+[[package]]
+name = "anydb_mock_compact"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_compact",
+ "anydb_spi_type",
+ "hio_exec",
+ "ihash",
+]
+
+[[package]]
 name = "anydb_mock_kv"
 version = "0.1.0"
 dependencies = [
@@ -835,6 +868,19 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_obj",
  "hio",
+ "ihash",
+]
+
+[[package]]
+name = "anydb_mock_rel"
+version = "0.1.0"
+dependencies = [
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_rel",
+ "anydb_spi_type",
+ "hio_exec",
+ "hlc_clock",
  "ihash",
 ]
 
@@ -1360,6 +1406,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_spi_cache"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "hio_buf",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_cluster"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_compact"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_spi_cron"
 version = "0.1.0"
 dependencies = [
@@ -1383,6 +1454,15 @@ dependencies = [
  "anydb_mock_obj",
  "crc32fast",
  "hio",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_rel"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "thiserror",
 ]
 
