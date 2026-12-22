@@ -21,7 +21,6 @@ anydb_obj_api.workspace = true
 hlc_clock.workspace = true
 ihash.workspace = true
 memento_hash.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 anydb_cache_hybrid.workspace = true

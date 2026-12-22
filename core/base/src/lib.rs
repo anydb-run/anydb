@@ -33,7 +33,6 @@ mod numeric;
 mod pg_err_table;
 mod pg_oid;
 mod pg_type;
-mod sched;
 mod scope;
 mod sql_type;
 mod sqlstate;
@@ -66,9 +65,7 @@ pub use duration::parse_duration_ms;
 pub use engine::{EngineKind, KeyspaceLayout, KeyspaceSlot};
 pub use error::{Error, Result};
 pub use flow::{AdaptiveWindow, FlowError, WindowCfg, precheck, with_budget};
-pub use hash::{
-  SPLITMIX_GAMMA, SPLITMIX_MIX1, SPLITMIX_MIX2, biject64, splitmix64, unbiject64, xxh3_64,
-};
+pub use hash::{SPLITMIX_GAMMA, SPLITMIX_MIX1, SPLITMIX_MIX2, biject64, splitmix64, unbiject64};
 pub use id::{
   ColId, DatabaseId, HandleKind, IndexId, Oid, OrgId, OrgScope, PHYS_EXTENT_BAND_END,
   PHYS_EXTENT_SIZE_LI, PhysExtent, PrivFlag, RoleId, RoleScope, SchemaId, StorageEpoch, TableId,
@@ -93,7 +90,6 @@ pub use numeric::{
 pub use pg_err_table::{PG_ERR_TABLE, PgErrorDef, Severity, lookup_condition};
 pub use pg_oid::OidMap;
 pub use pg_type::{PgTypeMeta, extension_array_element, extension_type};
-pub use sched::{DirtyDebouncer, DirtySignal, TicklessHandle, TicklessScheduler};
 pub use scope::{
   KeyspaceCodec, KeyspaceId, KeyspaceUpperBound, RootScope, SYS_VALKEY_DOMAIN_PREFIX,
   VALKEY_ADMIN_ORG_GEN, VALKEY_DB_HEAD_LEN, VALKEY_DEFAULT_ORG_GEN, VALKEY_GEN_PREFIX_LEN,

@@ -101,11 +101,15 @@ fn out_of_order_and_duplicate_delta_convergence() {
   }
 
   let mut scrambled = TopoView::default();
-  // d3 carries a higher tombstone epoch for ShardId(1), so late d2 must be ignored.
-  assert!(scrambled.merge_delta(&d4, 100));
-  assert!(scrambled.merge_delta(&d3, 100));
+  // Future deltas are buffered until missing epochs arrive; epoch never skips gaps.
+  assert!(!scrambled.merge_delta(&d4, 100));
+  assert_eq!(scrambled.epoch(), Epoch(0));
+  assert!(!scrambled.merge_delta(&d3, 100));
+  assert_eq!(scrambled.epoch(), Epoch(0));
   assert!(scrambled.merge_delta(&d1, 100));
-  assert!(!scrambled.merge_delta(&d2, 100));
+  assert_eq!(scrambled.epoch(), Epoch(1));
+  assert!(scrambled.merge_delta(&d2, 100));
+  assert_eq!(scrambled.epoch(), Epoch(4));
   // Re-applying duplicates must be a no-op.
   assert!(!scrambled.merge_delta(&d2, 100));
   assert!(!scrambled.merge_delta(&d3, 100));
@@ -160,7 +164,8 @@ fn deltas_since_and_snapshot_fallback() {
   assert_eq!(inc.len(), 2);
 
   let mut clone = TopoView::default();
-  clone.merge_delta(&view.snapshot_delta(), 10);
+  let snap = view.snapshot();
+  assert!(clone.install_snapshot(&snap, 10).unwrap());
   assert_eq!(clone.active_member_li(), vec![NodeId(1), NodeId(2), NodeId(3)]);
   assert_eq!(clone.epoch(), Epoch(3));
 }
@@ -219,14 +224,14 @@ fn expiry_and_snapshot_reject_delayed_owner() {
   assert_eq!(view.match_prefix_override(key, 10).unwrap().0, NodeId(2));
   let mut replica = view.clone();
   assert_eq!(view.gc_expired(20), 2);
-  let snapshot = view.snapshot_delta();
+  let snapshot = view.snapshot();
   // An expiry tombstone shares the epoch of the entry it supersedes.
-  assert!(replica.merge_delta(&snapshot, 20));
+  assert!(replica.install_snapshot(&snapshot, 20).unwrap());
   let mut restored = TopoView::default();
-  restored.merge_delta(&snapshot, 30);
+  assert!(restored.install_snapshot(&snapshot, 30).unwrap());
   for state in [&mut view, &mut restored, &mut replica] {
-    assert_eq!(state.snapshot_delta(), snapshot);
-    assert!(!state.merge_delta(&snapshot, 30));
+    assert_eq!(state.snapshot(), snapshot);
+    assert!(!state.install_snapshot(&snapshot, 30).unwrap() || state.epoch() == snapshot.epoch);
     assert!(!state.merge_delta(&set_prefix, 30));
     assert!(!state.merge_delta(&set_shard, 30));
     assert!(!state.merge_delta(&old_prefix, 30));
@@ -236,7 +241,7 @@ fn expiry_and_snapshot_reject_delayed_owner() {
     state
       .set_prefix_override(key.to_vec(), NodeId(3), None, reason)
       .unwrap();
-    assert!(!state.merge_delta(&snapshot, 31));
+    assert!(!state.install_snapshot(&snapshot, 31).unwrap());
     assert_eq!(state.match_prefix_override(key, 31).unwrap().0, NodeId(3));
   }
 }

@@ -21,7 +21,5 @@ anydb_catalog.workspace = true
 anydb_sql_dialect.workspace = true
 lz4_frame.workspace = true
 thiserror.workspace = true
-jiff.workspace = true
-uuid.workspace = true
 hio_sync.workspace = true
 

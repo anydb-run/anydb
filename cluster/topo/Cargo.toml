@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_obj_api.workspace = true
 byte_ancestor = "0.1.0"
+icode.workspace = true
 ihash.workspace = true
 memento_hash.workspace = true
 serde = { workspace = true, features = ["derive"] }

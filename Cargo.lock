@@ -99,7 +99,6 @@ dependencies = [
  "anydb_engine_spi",
  "anydb_kv_mock",
  "anydb_kv_spi",
- "anydb_org",
  "anydb_pg_engine",
  "anydb_runtime",
  "anydb_runtime_mock",
@@ -157,7 +156,6 @@ version = "0.1.4"
 dependencies = [
  "anydb_int",
  "bigdecimal",
- "fastrand",
  "getrandom 0.4.4",
  "hashbrown",
  "hio",
@@ -170,7 +168,6 @@ dependencies = [
  "ipnet",
  "itoa",
  "jiff 1.1.1",
- "libc",
  "ordkey",
  "pg_bytea",
  "sha2 0.11.3",
@@ -208,12 +205,9 @@ dependencies = [
  "hipstr",
  "hlc_clock",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "ipnet",
- "jiff 1.1.1",
  "ordkey",
  "strum",
  "thiserror",
- "uuid",
  "zerocopy",
 ]
 
@@ -292,6 +286,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_obj_api",
  "byte_ancestor",
+ "icode",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "memento_hash",
  "serde",
@@ -657,7 +652,6 @@ dependencies = [
 name = "anydb_kv_rpc"
 version = "0.1.0"
 dependencies = [
- "anydb_cache_hybrid",
  "anydb_cluster_route",
  "anydb_cluster_topo",
  "anydb_kv_shard",
@@ -711,7 +705,6 @@ dependencies = [
  "hlc_clock",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "memento_hash",
- "thiserror",
 ]
 
 [[package]]
@@ -1005,6 +998,7 @@ dependencies = [
  "anydb_sql_vm",
  "hipstr",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "pg_bytea",
  "thiserror",
 ]
 
@@ -1313,11 +1307,9 @@ dependencies = [
  "anydb_sql_dialect",
  "hio_sync",
  "hipstr",
- "jiff 1.1.1",
  "log",
  "lz4_frame",
  "thiserror",
- "uuid",
 ]
 
 [[package]]
@@ -1350,10 +1342,8 @@ dependencies = [
  "hio_sync",
  "hlc_clock",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "itoa",
  "ordkey",
  "thiserror",
- "zerocopy",
 ]
 
 [[package]]
@@ -3330,12 +3320,12 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "memento_hash"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7861e1839364c440ea29d03fb57332f74ed4180ea8cb524a82fd6944802b440"
+checksum = "83e5ef8fb37b57dfcfd88eaed179ebf462121882c26c2c22c72149fb954763e1"
 dependencies = [
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -3953,7 +3943,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -2,7 +2,10 @@
 
 use core::future::Future;
 
-use anydb_cluster_topo::{MemberState, OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView};
+use anydb_cluster_topo::{
+  ApplyOutcome, CatchUpOutcome, MemberState, OverrideReason, OwnerOverride, TopoDelta,
+  TopoSnapshot, TopoView,
+};
 use anydb_obj_api::Epoch;
 use memento_hash::{NodeId, NodeRing, ShardId, bucket_in};
 
@@ -34,13 +37,12 @@ pub struct RouteTarget {
   pub source: RouteSource,
 }
 
-/// Any-node local router combining MementoHash defaults with topology overrides.
+/// Any-node local router combining [`TopoView`]'s incremental MementoHash ring with overrides.
 #[derive(Debug, Clone)]
 pub struct ClusterRouter {
   self_node: NodeId,
   shard_count: u32,
   topo: TopoView,
-  ring: Option<NodeRing>,
 }
 
 impl ClusterRouter {
@@ -49,17 +51,10 @@ impl ClusterRouter {
     if shard_count == 0 {
       return Err(RouteErr::InvalidShardCount);
     }
-    let active_li = topo.active_member_li();
-    let ring = if active_li.is_empty() {
-      None
-    } else {
-      Some(NodeRing::new(&active_li)?)
-    };
     Ok(Self {
       self_node,
       shard_count,
       topo,
-      ring,
     })
   }
 
@@ -67,6 +62,17 @@ impl ClusterRouter {
   #[inline]
   pub const fn topo(&self) -> &TopoView {
     &self.topo
+  }
+
+  /// Borrows the incrementally maintained [`NodeRing`], if any member is active.
+  #[inline]
+  pub const fn ring(&self) -> Option<&NodeRing> {
+    self.topo.ring()
+  }
+
+  /// Exports a full topology snapshot including explicit slot table and replacement chain.
+  pub fn snapshot(&self) -> TopoSnapshot {
+    self.topo.snapshot()
   }
 
   /// Computes the virtual shard id for `key`.
@@ -109,7 +115,7 @@ impl ClusterRouter {
         source: RouteSource::ShardOverride,
       });
     }
-    let ring = self.ring.as_ref().ok_or(RouteErr::NoActiveNode)?;
+    let ring = self.topo.ring().ok_or(RouteErr::NoActiveNode)?;
     let owner = ring.route_shard(shard);
     Ok(RouteTarget {
       shard,
@@ -120,63 +126,52 @@ impl ClusterRouter {
     })
   }
 
-  /// Applies a topology delta and incrementally reconciles the MementoHash ring.
+  /// Applies a topology delta strictly in contiguous commit order, buffering gaps.
+  pub fn apply_ordered(&mut self, delta: TopoDelta, now_ms: u64) -> RouteResult<ApplyOutcome> {
+    Ok(self.topo.apply_ordered(delta, now_ms)?)
+  }
+
+  /// Feeds a sequence of deltas through [`Self::apply_ordered`].
+  pub fn apply_ordered_batch(
+    &mut self,
+    deltas: impl IntoIterator<Item = TopoDelta>,
+    now_ms: u64,
+  ) -> RouteResult<Vec<TopoDelta>> {
+    Ok(self.topo.apply_ordered_batch(deltas, now_ms)?)
+  }
+
+  /// Atomically validates and installs a full [`TopoSnapshot`].
+  pub fn install_snapshot(&mut self, snap: &TopoSnapshot, now_ms: u64) -> RouteResult<bool> {
+    Ok(self.topo.install_snapshot(snap, now_ms)?)
+  }
+
+  /// Synchronizes routing state from `peer` via contiguous deltas or snapshot fallback.
+  pub fn catch_up_from(&mut self, peer: &TopoView, now_ms: u64) -> RouteResult<CatchUpOutcome> {
+    Ok(self.topo.catch_up_from(peer, now_ms)?)
+  }
+
+  /// Applies a topology delta only when contiguous; returns `true` when state advanced.
   pub fn apply_delta(&mut self, delta: &TopoDelta, now_ms: u64) -> RouteResult<bool> {
-    let changed = self.topo.merge_delta(delta, now_ms);
-    if !changed {
-      return Ok(false);
-    }
-    self.sync_ring()?;
-    Ok(true)
+    let outcome = self.topo.apply_ordered(delta.clone(), now_ms)?;
+    Ok(matches!(outcome, ApplyOutcome::Applied(li) if !li.is_empty()))
   }
 
-  fn sync_ring(&mut self) -> RouteResult<()> {
-    let active_li = self.topo.active_member_li();
-    if active_li.is_empty() {
-      self.ring = None;
-      return Ok(());
-    }
-    let Some(ring) = self.ring.as_mut() else {
-      self.ring = Some(NodeRing::new(&active_li)?);
-      return Ok(());
-    };
-    // Add newly active nodes before removing departed ones so ring never empties mid-sync.
-    for &node in &active_li {
-      if !ring.contains(node) {
-        ring.add_node(node)?;
-      }
-    }
-    let existing_li = ring.active_node_li();
-    for node in existing_li {
-      if active_li.binary_search(&node).is_err() {
-        ring.remove_node(node)?;
-      }
-    }
-    Ok(())
-  }
-
-  /// Installs a failover shard override received inside a `StaleEpoch` response hint.
+  /// Installs a failover shard override hint without advancing the contiguous topology epoch.
   pub fn apply_stale_hint(
     &mut self,
     shard: ShardId,
     owner: NodeId,
     epoch: Epoch,
     expire_ms: Option<u64>,
-    now_ms: u64,
+    _now_ms: u64,
   ) -> RouteResult<()> {
-    let delta = TopoDelta {
-      epoch: self.topo.epoch().max(epoch),
-      op_li: vec![TopoOp::SetShardOverride {
-        shard,
-        entry: OwnerOverride {
-          owner,
-          epoch,
-          expire_ms,
-          reason: OverrideReason::Failover,
-        },
-      }],
+    let entry = OwnerOverride {
+      owner,
+      epoch,
+      expire_ms,
+      reason: OverrideReason::Failover,
     };
-    self.apply_delta(&delta, now_ms)?;
+    self.topo.apply_override_hint(shard, entry);
     Ok(())
   }
 
@@ -213,8 +208,13 @@ impl ClusterRouter {
           }
           if let Some(new_owner) = hint_owner {
             self.apply_stale_hint(err_shard, new_owner, expected, None, now_ms)?;
-          } else if let Some(delta) = refresh(err_shard) {
-            self.apply_delta(&delta, now_ms)?;
+          } else if let Some(delta) = refresh(err_shard)
+            && matches!(
+              self.apply_ordered(delta.clone(), now_ms)?,
+              ApplyOutcome::BufferedGap { .. }
+            )
+          {
+            self.topo.apply_delta_override_hints(&delta);
           }
         }
         Err(err) => return Err(err),
@@ -260,8 +260,13 @@ impl ClusterRouter {
           }
           if let Some(new_owner) = hint_owner {
             self.apply_stale_hint(err_shard, new_owner, expected, None, now_ms)?;
-          } else if let Some(delta) = refresh(err_shard).await {
-            self.apply_delta(&delta, now_ms)?;
+          } else if let Some(delta) = refresh(err_shard).await
+            && matches!(
+              self.apply_ordered(delta.clone(), now_ms)?,
+              ApplyOutcome::BufferedGap { .. }
+            )
+          {
+            self.topo.apply_delta_override_hints(&delta);
           }
         }
         Err(err) => return Err(err),

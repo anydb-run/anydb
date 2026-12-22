@@ -15,7 +15,6 @@ workspace = true
 
 [dependencies]
 bigdecimal.workspace = true
-fastrand.workspace = true
 getrandom.workspace = true
 hashbrown.workspace = true
 hipstr.workspace = true
@@ -29,7 +28,6 @@ thiserror.workspace = true
 itoa.workspace = true
 zmij.workspace = true
 uuid.workspace = true
-libc.workspace = true
 pg_bytea = "0.1.0"
 hio_ctrl = "0.1.0"
 hio = { workspace = true, features = ["ctrl"] }

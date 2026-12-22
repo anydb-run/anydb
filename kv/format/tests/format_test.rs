@@ -1,9 +1,9 @@
 use core::mem::size_of;
 
 use anydb_kv_format::{
-  BlockBuilder, DataBlock, EntryKind, FOOTER_LEN, FORMAT_VER, FormatErr, MIN_BLOCK_SIZE, Manifest,
-  SstBuilder, SstFilter, SstFooter, SstIndex, SstMeta, WAL_MAGIC, WalOp, WalRecord,
-  decode_manifest, decode_wal_stream, encode_manifest, encode_wal_frame,
+  BlockBuilder, BlockHandle, DataBlock, EntryKind, FOOTER_LEN, FORMAT_VER, FormatErr,
+  MIN_BLOCK_SIZE, Manifest, SstBuilder, SstFilter, SstFooter, SstIndex, SstMeta, WAL_MAGIC, WalOp,
+  WalRecord, decode_manifest, decode_wal_stream, encode_manifest, encode_wal_frame,
 };
 use crc32fast::hash as crc32;
 
@@ -30,7 +30,9 @@ fn block_prefix_compression_binary_search_and_crc() {
   for i in 0..80_u32 {
     let key = format!("tenant:0001:row:{i:05}");
     if i % 10 == 0 {
-      builder.push(key.as_bytes(), EntryKind::Delete, b"").unwrap();
+      builder
+        .push(key.as_bytes(), EntryKind::Delete, b"")
+        .unwrap();
     } else {
       let val = format!("val-{i:05}");
       builder
@@ -256,6 +258,18 @@ fn invalid_filter_budgets_and_out_of_order_block_push_are_rejected() {
   builder.push(b"k2", EntryKind::Put, b"v2").unwrap();
   assert!(matches!(
     builder.push(b"k1", EntryKind::Put, b"v1"),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+}
+
+#[test]
+fn block_handle_rejects_section_longer_than_u32() {
+  // The largest representable section is stored unchanged.
+  let max = BlockHandle::new(7, u32::MAX as usize).unwrap();
+  assert_eq!((max.off, max.len), (7, u32::MAX));
+  // One byte more must fail instead of persisting a wrapped length.
+  assert!(matches!(
+    BlockHandle::new(7, u32::MAX as usize + 1),
     Err(FormatErr::InvalidBlock(_))
   ));
 }

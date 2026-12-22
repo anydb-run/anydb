@@ -3,13 +3,13 @@
 use core::{cmp::Ordering, mem};
 
 use crc32fast::hash as crc32;
+use xor_filter::DEFAULT_BITS_PER_KEY;
 
 use crate::{
   block::{BlockBuilder, DEFAULT_BLOCK_SIZE, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE},
   error::{FormatErr, FormatResult},
   filter::SstFilter,
 };
-use xor_filter::DEFAULT_BITS_PER_KEY;
 
 /// Explicit SST file magic bytes (`ASST`).
 pub const SST_MAGIC: [u8; 4] = *b"ASST";
@@ -25,6 +25,23 @@ pub struct BlockHandle {
   pub off: u64,
   /// Encoded byte length of the block.
   pub len: u32,
+}
+
+/// Error text for any SST section whose byte length does not fit the stored `u32`.
+const EXCEEDS_U32: &str = "section exceeds u32 length";
+
+fn checked_u32(len: usize) -> FormatResult<u32> {
+  u32::try_from(len).map_err(|_| FormatErr::InvalidBlock(EXCEEDS_U32.into()))
+}
+
+impl BlockHandle {
+  /// Builds a handle from byte positions, rejecting a section longer than `u32::MAX`.
+  pub fn new(off: usize, len: usize) -> FormatResult<Self> {
+    Ok(Self {
+      off: off as u64,
+      len: checked_u32(len)?,
+    })
+  }
 }
 
 /// Index entry bounding one fine-grained data block.
@@ -239,46 +256,42 @@ impl SstBuilder {
     self.entry_cnt += 1;
 
     if self.cur_block.estimated_size() >= self.target_block_byte {
-      self.flush_block();
+      self.flush_block()?;
     }
     Ok(())
   }
 
-  fn flush_block(&mut self) {
+  fn flush_block(&mut self) -> FormatResult<()> {
     if self.cur_block.is_empty() {
-      return;
+      return Ok(());
     }
     let finished = mem::take(&mut self.cur_block).finish();
-    let off = self.buf.len() as u64;
-    let len = u32::try_from(finished.len()).unwrap_or(u32::MAX);
+    let handle = BlockHandle::new(self.buf.len(), finished.len())?;
     self.buf.extend_from_slice(&finished);
     self.index.entry_li.push(IndexEntry {
       first_key: mem::take(&mut self.cur_first),
       last_key: mem::take(&mut self.cur_last),
-      handle: BlockHandle { off, len },
+      handle,
     });
+    Ok(())
   }
 
   /// Finalizes data blocks, Bloom filter, `icode` index, and 48-byte footer.
   pub fn finish(mut self) -> FormatResult<BuiltSst> {
     if self.entry_cnt == 0 {
-      return Err(FormatErr::InvalidBlock(Box::from(
-        "cannot build empty SST",
-      )));
+      return Err(FormatErr::InvalidBlock(Box::from("cannot build empty SST")));
     }
-    self.flush_block();
+    self.flush_block()?;
 
     let key_ref_li: Vec<&[u8]> = self.all_key_li.iter().map(Vec::as_slice).collect();
     let filter_raw = SstFilter::build(&key_ref_li, self.bits_per_key)?.encode();
     let filter_off = self.buf.len() as u64;
-    let filter_len = u32::try_from(filter_raw.len())
-      .map_err(|_| FormatErr::InvalidBlock(Box::from("filter block exceeds u32")))?;
+    let filter_len = checked_u32(filter_raw.len())?;
     self.buf.extend_from_slice(&filter_raw);
 
     let index_raw = self.index.encode_checked();
     let index_off = self.buf.len() as u64;
-    let index_len = u32::try_from(index_raw.len())
-      .map_err(|_| FormatErr::InvalidBlock(Box::from("index block exceeds u32")))?;
+    let index_len = checked_u32(index_raw.len())?;
     self.buf.extend_from_slice(&index_raw);
 
     let footer = SstFooter {

@@ -34,6 +34,15 @@ pub enum TopoErr {
   /// Member network address cannot be empty.
   #[error("member address cannot be empty")]
   EmptyAddr,
+  /// Snapshot payload failed consistency validation.
+  #[error("invalid topology snapshot: {0}")]
+  InvalidSnapshot(&'static str),
+  /// Binary snapshot decoding failed.
+  #[error("topology snapshot codec error: {0}")]
+  Codec(&'static str),
+  /// Underlying consistent hashing ring error.
+  #[error(transparent)]
+  Hash(#[from] memento_hash::Error),
 }
 
 /// Result alias for topology operations.

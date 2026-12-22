@@ -27,5 +27,4 @@ memento_hash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-anydb_cache_hybrid.workspace = true
 hio = { workspace = true, features = ["udp", "net", "macro"] }

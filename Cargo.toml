@@ -149,7 +149,7 @@ version = "0.1.0"
 version = "0.2.0"
 
 [workspace.dependencies.memento_hash]
-version = "0.1.0"
+version = "0.1.2"
 
 [workspace.dependencies.cron_tick]
 version = "0.1.0"
