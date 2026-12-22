@@ -153,11 +153,7 @@ impl EngineChain for EngineEnd {
     Err(Error::EngineNotRegistered)
   }
 
-  async fn provision(
-    &self,
-    _engine_id: EngineId,
-    _req: &ProvisionReq<'_>,
-  ) -> Result<ProvisionRes> {
+  async fn provision(&self, _engine_id: EngineId, _req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
     Err(Error::EngineNotRegistered)
   }
 
@@ -214,11 +210,7 @@ impl<A: EngineAdapterSpi, T: EngineChain> EngineChain for EngineLink<A, T> {
     }
   }
 
-  async fn provision(
-    &self,
-    engine_id: EngineId,
-    req: &ProvisionReq<'_>,
-  ) -> Result<ProvisionRes> {
+  async fn provision(&self, engine_id: EngineId, req: &ProvisionReq<'_>) -> Result<ProvisionRes> {
     if engine_id.get() == A::ENGINE_ID.get() {
       self.adapter.provision(req).await
     } else {

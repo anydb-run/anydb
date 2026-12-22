@@ -5,18 +5,17 @@ use std::collections::VecDeque;
 use anydb_kv_spi::KvStore;
 use anydb_sys_table::{SysCursor, decode_stored, tenant_main_prefix};
 use anydb_tenant_spi::{
-  SysMutation, SysMutateReq, SysMutateRes, SysRow, SysRowCursor, SysScanReq, SysTableId,
+  SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableId,
   SysTableSpi, TableError, TableResult, TenantId,
 };
 
-use crate::{
-  error::Error,
-  plane::TenantPlane,
-};
+use crate::{error::Error, plane::TenantPlane};
+
+type CursorSlot<S> = (TenantId, SysTableId, SysCursor<S>);
 
 /// Multi-tenant streaming cursor over one control-plane table.
 pub struct TenantCursor<S: KvStore + Clone> {
-  cursor_li: Vec<(TenantId, SysTableId, SysCursor<S>)>,
+  cursor_li: Vec<CursorSlot<S>>,
   pos: usize,
   remaining: usize,
 }
@@ -84,7 +83,10 @@ impl<S: KvStore + Clone> SysTableSpi for TenantPlane<S> {
         limit,
         predicate_li: req.predicate_li.clone(),
       };
-      let cursor = table.scan(self.store.clone(), child_req).await.map_err(sys_to_table)?;
+      let cursor = table
+        .scan(self.store.clone(), child_req)
+        .await
+        .map_err(sys_to_table)?;
       cursor_li.push((tenant_id, req.table, cursor));
     }
     Ok(TenantCursor {
@@ -179,4 +181,3 @@ fn sys_to_table(err: anydb_sys_table::Error) -> TableError {
     other => TableError::Backend(other.to_string()),
   }
 }
-

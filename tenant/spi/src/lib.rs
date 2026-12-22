@@ -23,9 +23,7 @@ pub use event::{
   MAX_INLINE_PAYLOAD_BYTE, TriggerCtx,
 };
 pub use gate::{AncestorPath, MAX_TENANT_DEPTH, TenantGate};
-pub use id::{
-  CredentialId, EngineId, EngineMask, PrincipalId, ResourceId, TenantId,
-};
+pub use id::{CredentialId, EngineId, EngineMask, PrincipalId, ResourceId, TenantId};
 pub use session::{
   AuthReq, AuthSession, ConnLease, CredentialMode, CredentialPayload, TenantAuthSpi,
   one_engine_mask, scope_allows,

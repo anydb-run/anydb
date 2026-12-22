@@ -45,7 +45,9 @@ impl AncestorPath {
       return Err(crate::Error::DepthExceeded);
     }
     if !node_li[0].is_root() {
-      return Err(crate::Error::InvalidArgument("ancestor path must start at root"));
+      return Err(crate::Error::InvalidArgument(
+        "ancestor path must start at root",
+      ));
     }
     let mut out = Self::root();
     for node in node_li.iter().skip(1) {

@@ -14,17 +14,13 @@ mod key;
 mod table;
 mod value;
 
+pub use cdc::{CdcInvalidation, cdc_tenant_of, project_cdc_batch, project_cdc_event};
 pub use cursor::SysCursor;
 pub use error::{Error, Result};
 pub use key::{
-  GLOBAL_PREFIX, SYS_PREFIX, TenantKey, decode_tenant_key, global_entry_key,
-  global_entry_prefix, tenant_index_key, tenant_index_prefix, tenant_main_prefix,
-  tenant_row_key, tenant_shard_prefix, prefix_upper, decode_global_key,
+  GLOBAL_PREFIX, SYS_PREFIX, TenantKey, decode_global_key, decode_tenant_key, global_entry_key,
+  global_entry_prefix, prefix_upper, tenant_index_key, tenant_index_prefix, tenant_main_prefix,
+  tenant_row_key, tenant_shard_prefix,
 };
-pub use table::{
-  IndexDef, PutReq, SysRecordTable, WritePolicy,
-};
-pub use value::{
-  IndexEntry, StoredValue, ValueVer, decode_stored, encode_stored,
-};
-pub use cdc::{CdcInvalidation, cdc_tenant_of, project_cdc_batch, project_cdc_event};
+pub use table::{IndexDef, PutReq, SysRecordTable, WritePolicy};
+pub use value::{IndexEntry, StoredValue, ValueVer, decode_stored, encode_stored};

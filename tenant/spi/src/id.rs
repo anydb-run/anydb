@@ -106,9 +106,18 @@ macro_rules! define_id {
   };
 }
 
-define_id!(PrincipalId, "Stable tenant-local login principal identifier.");
-define_id!(ResourceId, "Global logical resource identifier, also the S3 bucket id.");
-define_id!(CredentialId, "Stable identifier of one protocol credential binding.");
+define_id!(
+  PrincipalId,
+  "Stable tenant-local login principal identifier."
+);
+define_id!(
+  ResourceId,
+  "Global logical resource identifier, also the S3 bucket id."
+);
+define_id!(
+  CredentialId,
+  "Stable identifier of one protocol credential binding."
+);
 
 /// Open engine identifier.
 ///

@@ -1,7 +1,7 @@
 //! Order-preserving system table key layout for tenant shards and global entries.
 
-use ordkey::{KeyCursor, KeyEncoder, encode_bytes};
 use anydb_tenant_spi::{SysTableId, TenantId};
+use ordkey::{KeyCursor, KeyEncoder, encode_bytes};
 
 /// Prefix of the tenant shard family.
 pub const SYS_PREFIX: u8 = b's';

@@ -8,7 +8,7 @@ use anydb_pg_engine::EngineCtx;
 #[cfg(feature = "worker_workerd")]
 use anydb_worker_spi::{
   BucketBindingSpec, DbBindingSpec, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle,
-  WorkerEngine, WorkerHost, WorkerResult,
+  WorkerEngine, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 #[cfg(feature = "worker_workerd")]
 pub use anydb_worker_workerd::WorkerdEngine;
@@ -224,6 +224,18 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
     self
       .engine
       .call_trigger_batch(bundle, event_li, self._host.as_ref())
+      .await
+  }
+
+  /// Runs one HTTP fetch invocation against `bundle` using the per-core host.
+  pub async fn call_fetch(
+    &mut self,
+    bundle: &WorkerBundle,
+    req: WorkerReq,
+  ) -> WorkerResult<WorkerRes> {
+    self
+      .engine
+      .call_fetch(bundle, req, self._host.as_ref())
       .await
   }
 

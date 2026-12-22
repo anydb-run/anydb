@@ -27,7 +27,10 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     if gate.blocks_engine(req.engine_id) || (gate.require_tls && !req.is_tls) {
       return Ok(None);
     }
-    let Some(principal) = self.principal_by_name(tenant_id, req.principal_name).await? else {
+    let Some(principal) = self
+      .principal_by_name(tenant_id, req.principal_name)
+      .await?
+    else {
       return Ok(None);
     };
     if !principal.enabled {
@@ -37,9 +40,7 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
       .credentials_of(tenant_id, principal.principal_id, req.engine_id)
       .await?;
     let matched = cred_li.iter().any(|cred| {
-      cred.enabled
-        && cred.kind == req.credential_kind
-        && ct_eq(&cred.secret, req.credential)
+      cred.enabled && cred.kind == req.credential_kind && ct_eq(&cred.secret, req.credential)
     });
     if !matched {
       return Ok(None);
@@ -69,7 +70,8 @@ impl<S: KvStore + Clone> TenantAuthSpi for TenantPlane<S> {
     let Some(meta) = self.load_tenant(tenant_id).await? else {
       return Ok(false);
     };
-    if !meta.managed_by(session.tenant_id) {
+    if tenant_id != session.tenant_id && !(session.is_system && meta.managed_by(session.tenant_id))
+    {
       return Ok(false);
     }
     if session.cap_mask.contains(cap) {

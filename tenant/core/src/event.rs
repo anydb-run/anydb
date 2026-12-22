@@ -1,17 +1,15 @@
 //! Trigger rules, loop-depth breaker and tenant-shard transactional outbox.
 
 use anydb_kv_spi::KvStore;
-use anydb_sys_table::{
-  PutReq, StoredValue, ValueVer, WritePolicy, encode_stored, tenant_row_key,
-};
+use anydb_sys_table::{PutReq, StoredValue, ValueVer, WritePolicy, encode_stored, tenant_row_key};
 use anydb_tenant_spi::{
-  AuthSession, DEFAULT_MAX_DEPTH, EngineId, EventEmitSpi, EventInput, EventScope,
-  EventStageReq, EventTxnSink, HARD_MAX_DEPTH, SysScanReq, SysTableId, TenantId, TriggerCtx,
+  AuthSession, DEFAULT_MAX_DEPTH, EngineId, EventEmitSpi, EventInput, EventScope, EventStageReq,
+  EventTxnSink, HARD_MAX_DEPTH, SysScanReq, SysTableId, TenantId, TriggerCtx,
 };
 
 use crate::{
   error::{Error, Result},
-  key::{outbox_pk, trigger_error_pk, trigger_rule_pk},
+  key::{OUTBOX_TABLE, outbox_pk, trigger_error_pk, trigger_rule_pk},
   model::{
     ERR_LOOP_DEPTH_EXCEEDED, OutboxEntry, RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, TriggerErrorRecord,
     TriggerRuleRecord, envelope_for_rule,
@@ -49,8 +47,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut cursor = self.rules.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
     while let Some(row) = cursor.next_row().await? {
+      let stored = anydb_sys_table::decode_stored(&row.value)
+        .map_err(|_| Error::InvalidRow("rule value decode"))?;
       let record: TriggerRuleRecord =
-        icode::decode(&row.value).map_err(|_| Error::InvalidRow("rule decode"))?;
+        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("rule decode"))?;
       out.push(record);
     }
     self
@@ -106,6 +106,41 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       )
       .await?;
     let _ = self.load_rules(owner).await?;
+    self.refresh_rule_flags(owner).await?;
+    Ok(record)
+  }
+
+  /// Enables or disables one trigger rule and refreshes its owner gate bits.
+  pub async fn set_rule_enabled(
+    &self,
+    owner: TenantId,
+    rule_id: u64,
+    enabled: bool,
+  ) -> Result<TriggerRuleRecord> {
+    let Some(raw) = self
+      .rules
+      .get(&self.store, owner, &trigger_rule_pk(rule_id))
+      .await?
+    else {
+      return Err(Error::NotFound);
+    };
+    let mut record: TriggerRuleRecord =
+      icode::decode(&raw).map_err(|_| Error::InvalidRow("rule decode"))?;
+    record.enabled = enabled;
+    let payload = icode::encode(&record);
+    self
+      .rules
+      .put(
+        &self.store,
+        PutReq {
+          tenant_id: owner,
+          primary_key: trigger_rule_pk(rule_id),
+          payload,
+          index_li: Vec::new(),
+          policy: WritePolicy::Upsert,
+        },
+      )
+      .await?;
     self.refresh_rule_flags(owner).await?;
     Ok(record)
   }
@@ -212,7 +247,7 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
         let payload = icode::encode(&entry);
         let key = tenant_row_key(
           origin,
-          crate::key::OUTBOX_TABLE,
+          OUTBOX_TABLE,
           &outbox_pk(entry.next_attempt_ms, event_id),
         );
         sink.put(key, wrap_payload(&payload));
@@ -311,7 +346,11 @@ fn stage_loop_error<T: EventTxnSink>(
     created_ms: now_ms(),
   };
   let payload = icode::encode(&record);
-  let key = tenant_row_key(origin, SysTableId::TRIGGER_ERROR, &trigger_error_pk(error_id));
+  let key = tenant_row_key(
+    origin,
+    SysTableId::TRIGGER_ERROR,
+    &trigger_error_pk(error_id),
+  );
   sink.put(key, wrap_payload(&payload));
 }
 

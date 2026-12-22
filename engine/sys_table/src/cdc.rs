@@ -4,7 +4,7 @@ use anydb_kv_spi::{CdcEvent, CdcOp};
 use anydb_tenant_spi::{SysTableId, TenantId};
 use ihash::{HashMap, HashMapExt};
 
-use crate::{decode_tenant_key, Error, Result};
+use crate::{Error, Result, decode_tenant_key};
 
 /// Tenant-scoped invalidation kind after CDC convergence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

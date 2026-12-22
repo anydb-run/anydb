@@ -53,7 +53,11 @@ impl SysRecordTable {
   /// Creates a table definition after validating index ids are unique.
   pub fn new(table: SysTableId, index_li: Vec<IndexDef>) -> Result<Self> {
     for (idx, def) in index_li.iter().enumerate() {
-      if index_li.iter().skip(idx + 1).any(|other| other.id == def.id) {
+      if index_li
+        .iter()
+        .skip(idx + 1)
+        .any(|other| other.id == def.id)
+      {
         return Err(Error::InvalidKey("duplicate index id"));
       }
     }
@@ -112,9 +116,12 @@ impl SysRecordTable {
       if self.index_def(entry.id).is_none() {
         return Err(Error::InvalidKey("unknown index id"));
       }
-      if req.index_li.iter().skip(idx + 1).any(|other| {
-        other.id == entry.id && other.key == entry.key
-      }) {
+      if req
+        .index_li
+        .iter()
+        .skip(idx + 1)
+        .any(|other| other.id == entry.id && other.key == entry.key)
+      {
         return Err(Error::Conflict);
       }
     }

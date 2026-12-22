@@ -4,7 +4,7 @@ use core::fmt;
 
 use anydb_tenant_spi::{AncestorPath, EngineMask, TenantGate, TenantId, TriggerCtx};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// Resource is active.
 pub const RESOURCE_ACTIVE: u8 = 0;
@@ -44,6 +44,10 @@ pub struct TenantMeta {
   pub engine_mask: u64,
   /// Timeout ceiling in milliseconds.
   pub timeout_ceiling: u64,
+  /// Maximum direct children; `0` means unlimited.
+  pub child_limit: u32,
+  /// Maximum live resources; `0` means unlimited.
+  pub resource_limit: u32,
   /// Policy epoch.
   pub epoch: u64,
   /// Local trigger rule engine bitmap.
@@ -62,7 +66,7 @@ impl TenantMeta {
     let mut id_li = Vec::with_capacity(self.ancestor_li.len());
     for raw in &self.ancestor_li {
       let Some(id) = TenantId::new(*raw) else {
-        return Err(crate::error::Error::InvalidRow("zero ancestor id"));
+        return Err(Error::InvalidRow("zero ancestor id"));
       };
       id_li.push(id);
     }
@@ -90,6 +94,31 @@ impl TenantMeta {
       .map(|path| path.contains(caller))
       .unwrap_or(false)
   }
+}
+
+/// Capability bit marking a tenant administrator principal.
+pub const CAP_TENANT_ADMIN: u64 = 1 << 63;
+
+/// Parses `#<tenant_id>` flat routes without a global index lookup.
+pub fn parse_tenant_route(raw: &str) -> Option<TenantId> {
+  let digits = raw.strip_prefix('#')?;
+  if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  digits.parse::<u64>().ok().and_then(TenantId::new)
+}
+
+/// Validates one single-label DNS route slug.
+pub fn is_valid_route_slug(slug: &str) -> bool {
+  if slug.is_empty() || slug.len() > 63 {
+    return false;
+  }
+  if slug.starts_with('-') || slug.ends_with('-') {
+    return false;
+  }
+  slug
+    .bytes()
+    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 /// Pending background cascade retirement task.
@@ -340,7 +369,6 @@ pub fn envelope_for_rule(
     inline_payload,
   }
 }
-
 
 /// Length of one self-routing S3/API access key identifier.
 pub const ACCESS_KEY_LEN: usize = 16;

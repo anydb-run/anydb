@@ -13,7 +13,8 @@ use anydb_net::Shutdown;
 use anydb_pg_engine::EngineCtx;
 use anydb_worker_host::KvErrorSink;
 use anydb_worker_spi::{
-  BundleLoader, FnPath, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerResult,
+  BundleLoader, FnPath, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerReq,
+  WorkerRes, WorkerResult,
 };
 use anydb_worker_trigger::{
   DispatchStats, KvTriggerOutbox, TriggerDispatcher, WorkerInvoker, outcome_pad,
@@ -100,6 +101,20 @@ impl<B: KvStore + Clone + 'static> WorkerdInvoker<B> {
     }
   }
 
+  async fn fetch(&self, path: &FnPath, req: WorkerReq) -> Result<WorkerRes, String> {
+    let bundle = self.resolve_bundle(path).await?;
+    let Some(mut core) = self.core.borrow_mut().take() else {
+      return Err(String::from("worker core unavailable"));
+    };
+    if let Err(err) = core.prepare_bundle(&bundle) {
+      *self.core.borrow_mut() = Some(core);
+      return Err(err.to_string());
+    }
+    let res = core.call_fetch(&bundle, req).await;
+    *self.core.borrow_mut() = Some(core);
+    res.map_err(|err| err.to_string())
+  }
+
   async fn scheduled(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
     let CronAction::WorkerFn { path, payload } = &job.action else {
       return Err(CronErr::InvalidExpr(Box::from(
@@ -163,6 +178,7 @@ type TriggerDisp<B> = TriggerDispatcher<KvTriggerOutbox<B>, InvokerRef<B>, KvErr
 /// Per-core embedded worker runtime driving cron ticks and trigger dispatch.
 pub struct WorkerdRuntime<B: KvStore + Clone + 'static> {
   deploy: WorkerDeployService<B>,
+  invoker: Rc<WorkerdInvoker<B>>,
   cron: CronSched<B>,
   dispatcher: TriggerDisp<B>,
 }
@@ -191,11 +207,12 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
     );
     let dispatcher = TriggerDispatcher::new(
       KvTriggerOutbox::new(backend.clone()),
-      InvokerRef(invoker),
+      InvokerRef(Rc::clone(&invoker)),
       KvErrorSink::new(backend),
     );
     Ok(Self {
       deploy,
+      invoker,
       cron,
       dispatcher,
     })
@@ -208,6 +225,17 @@ impl<B: KvStore + Clone + 'static> WorkerdRuntime<B> {
       .deploy_json(body, now_sec)
       .await
       .map(|manifest| manifest.etag)
+  }
+
+  /// Invokes the deployed bundle's `fetch` handler for one tenant module.
+  pub async fn call_fetch(
+    &self,
+    tenant_id: u64,
+    module: &str,
+    req: WorkerReq,
+  ) -> Result<WorkerRes, String> {
+    let path = FnPath::parse_single(tenant_id, module, None).map_err(|err| err.to_string())?;
+    self.invoker.fetch(&path, req).await
   }
 
   /// Runs one cron tick followed by one trigger dispatch pass.

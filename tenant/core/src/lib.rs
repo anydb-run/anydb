@@ -23,10 +23,10 @@ pub use key::{
   tenant_name_index_value, tenant_pk, trigger_error_pk, trigger_rule_pk, usage_pk,
 };
 pub use model::{
-  ACCESS_KEY_LEN, AccessKeyId, CredentialRecord, ERR_LOOP_DEPTH_EXCEEDED, GrantRecord, OutboxEntry, PrincipalRecord,
-  RESOURCE_ACTIVE, RESOURCE_RETIRED, RESOURCE_RETIRING, RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE,
-  ResourceRecord, RetireTask, TenantMeta, TriggerErrorRecord, TriggerRuleRecord, UsageRecord,
-  envelope_for_rule,
+  ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, CredentialRecord, ERR_LOOP_DEPTH_EXCEEDED,
+  GrantRecord, OutboxEntry, PrincipalRecord, RESOURCE_ACTIVE, RESOURCE_RETIRED, RESOURCE_RETIRING,
+  RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, ResourceRecord, RetireTask, TenantMeta, TriggerErrorRecord,
+  TriggerRuleRecord, UsageRecord, envelope_for_rule, is_valid_route_slug, parse_tenant_route,
 };
 pub use plane::TenantPlane;
 pub use resource::ResourceArgs;

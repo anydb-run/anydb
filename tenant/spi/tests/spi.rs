@@ -19,7 +19,10 @@ fn ancestor_path_depth_limit_and_containment() {
   assert_eq!(path.parent_id(), Some(tenant(15)));
   assert_eq!(path.tenant_id(), tenant(16));
   assert_eq!(path.push(tenant(17)), Err(Error::DepthExceeded));
-  assert!(AncestorPath::from_slice(&[tenant(2)]) == Err(Error::InvalidArgument("ancestor path must start at root")));
+  assert!(
+    AncestorPath::from_slice(&[tenant(2)])
+      == Err(Error::InvalidArgument("ancestor path must start at root"))
+  );
 }
 
 #[test]
@@ -116,7 +119,10 @@ fn engine_hub_static_dispatch_and_unknown_engine_rejected() {
   assert!(hub.is_registered(EngineId::new(40)));
   assert!(!hub.is_registered(EngineId::PG));
   assert!(hub.engine_mask().contains(EngineId::new(40)));
-  assert_eq!(hub.credential_mode(EngineId::new(40)), Ok(CredentialMode::Optional));
+  assert_eq!(
+    hub.credential_mode(EngineId::new(40)),
+    Ok(CredentialMode::Optional)
+  );
   assert_eq!(
     hub.validate_resource_name(EngineId::PG, "x"),
     Err(Error::EngineNotRegistered)

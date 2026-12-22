@@ -2,9 +2,7 @@
 
 use core::{error::Error as CoreError, fmt, future::Future, result::Result as CoreResult};
 
-use crate::{
-  EngineId, Error, EventInput, TenantId, TriggerCtx,
-};
+use crate::{EngineId, Error, EventInput, TenantId, TriggerCtx};
 
 /// Maximum rows returned by one bounded scan page.
 pub const DEFAULT_SCAN_LIMIT: usize = 256;

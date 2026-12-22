@@ -166,10 +166,7 @@ pub trait TenantAuthSpi {
   ) -> impl Future<Output = CoreResult<ConnLease, Self::Err>>;
 
   /// Releases a previously acquired linear lease.
-  fn release_lease(
-    &self,
-    lease: ConnLease,
-  ) -> impl Future<Output = CoreResult<(), Self::Err>>;
+  fn release_lease(&self, lease: ConnLease) -> impl Future<Output = CoreResult<(), Self::Err>>;
 }
 
 /// Convenience helper for engines checking an event scope.

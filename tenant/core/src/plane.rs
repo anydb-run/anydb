@@ -1,23 +1,30 @@
 //! Tenant tree storage, gate cache and per-core allocator.
 
 use core::cell::{Cell, RefCell};
-use std::{rc::Rc, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+  rc::Rc,
+  time::{SystemTime, UNIX_EPOCH},
+};
 
-use anydb_kv_spi::{KvStore, KvTxn, LockMode, LockWaitPolicy};
-use anydb_sys_table::{IndexDef, PutReq, SysRecordTable, WritePolicy, tenant_main_prefix};
-use anydb_tenant_spi::{EngineMask, SysScanReq, SysTableId, TenantGate, TenantId};
+use anydb_kv_spi::{CdcEvent, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_sys_table::{
+  CdcInvalidation, IndexDef, PutReq, SysRecordTable, WritePolicy, project_cdc_batch,
+  tenant_main_prefix,
+};
+use anydb_tenant_spi::{AuthSession, EngineMask, SysScanReq, SysTableId, TenantGate, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
   gate::GateSlot,
   key::{
-    alloc_key, child_entry_pk, child_entry_prefix, decode_child_entry_pk, decode_retire_pk,
-    outbox_pk, principal_name_value, principal_pk, resource_name_value, resource_pk,
-    retire_task_pk, retire_task_prefix, route_slug_key, tenant_pk,
+    OUTBOX_TABLE, alloc_key, child_entry_pk, child_entry_prefix, decode_child_entry_pk,
+    decode_retire_pk, principal_name_value, principal_pk, resource_name_value, resource_pk,
+    retire_task_pk, retire_task_prefix, route_slug_key, tenant_pk, trigger_error_pk,
   },
   model::{
-    PrincipalRecord, ResourceRecord, RetireTask, TenantMeta, TriggerErrorRecord, TriggerRuleRecord,
+    CAP_TENANT_ADMIN, PrincipalRecord, ResourceRecord, RetireTask, TenantMeta, TriggerErrorRecord,
+    TriggerRuleRecord, is_valid_route_slug,
   },
 };
 
@@ -78,7 +85,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       rules: SysRecordTable::new(SysTableId::TRIGGER_RULE, Vec::new())?,
       errors: SysRecordTable::new(SysTableId::TRIGGER_ERROR, Vec::new())?,
       usage: SysRecordTable::new(SysTableId::USAGE, Vec::new())?,
-      outbox: SysRecordTable::new(crate::key::OUTBOX_TABLE, Vec::new())?,
+      outbox: SysRecordTable::new(OUTBOX_TABLE, Vec::new())?,
       gate_cache: RefCell::new(HashMap::new()),
       meta_cache: RefCell::new(HashMap::new()),
       rule_cache: RefCell::new(HashMap::new()),
@@ -109,6 +116,8 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       quota_exceeded: false,
       engine_mask: engine_mask.raw(),
       timeout_ceiling: u64::MAX,
+      child_limit: 0,
+      resource_limit: 0,
       epoch: 1,
       has_local_rule_mask: 0,
       has_subtree_sys_rule: false,
@@ -127,7 +136,8 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let Some(raw) = self.tenants.get(&self.store, tenant_id, &key).await? else {
       return Ok(None);
     };
-    let meta: TenantMeta = icode::decode(&raw).map_err(|_| Error::InvalidRow("tenant meta decode"))?;
+    let meta: TenantMeta =
+      icode::decode(&raw).map_err(|_| Error::InvalidRow("tenant meta decode"))?;
     if meta.tenant_id != tenant_id.get() {
       return Err(Error::InvalidRow("tenant id mismatch"));
     }
@@ -153,8 +163,17 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if !parent.managed_by(caller) {
       return Err(Error::PermissionDenied);
     }
-    if route_slug.is_some_and(|slug| slug.is_empty()) {
-      return Err(Error::InvalidRow("empty route slug"));
+    if let Some(slug) = route_slug
+      && !is_valid_route_slug(slug)
+    {
+      return Err(Error::Spi(anydb_tenant_spi::Error::InvalidArgument(
+        "route_slug must be a lowercase DNS label",
+      )));
+    }
+    if parent.child_limit > 0
+      && self.children_of(parent_id).await?.len() >= parent.child_limit as usize
+    {
+      return Err(Error::Spi(anydb_tenant_spi::Error::QuotaExceeded));
     }
     let new_id = TenantId::new(self.alloc_global(b"tenant_id").await?)
       .ok_or(Error::InvalidRow("allocated tenant id overflow"))?;
@@ -172,6 +191,8 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       quota_exceeded: false,
       engine_mask: EngineMask::ALL.raw(),
       timeout_ceiling: u64::MAX,
+      child_limit: 0,
+      resource_limit: 0,
       epoch: 1,
       has_local_rule_mask: 0,
       has_subtree_sys_rule: false,
@@ -179,7 +200,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       updated_ms: now,
     };
     if let Some(slug) = route_slug
-      && self.store.get(&route_slug_key(slug), None, None).await?.is_some()
+      && self
+        .store
+        .get(&route_slug_key(slug), None, None)
+        .await?
+        .is_some()
     {
       return Err(Error::Conflict);
     }
@@ -193,7 +218,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     };
     self.tenants.put(&self.store, child_req).await?;
     if let Err(err) = self.put_tenant_meta(&meta, WritePolicy::CreateOnly).await {
-      let _ = self.tenants.delete(&self.store, parent_id, &child_entry_pk(name)).await;
+      let _ = self
+        .tenants
+        .delete(&self.store, parent_id, &child_entry_pk(name))
+        .await;
       return Err(err);
     }
     if let Some(slug) = route_slug
@@ -202,7 +230,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         .await
     {
       let _ = self.delete_tenant_meta(new_id).await;
-      let _ = self.tenants.delete(&self.store, parent_id, &child_entry_pk(name)).await;
+      let _ = self
+        .tenants
+        .delete(&self.store, parent_id, &child_entry_pk(name))
+        .await;
       return Err(err);
     }
     self.ensure_gate_slot(new_id).await?;
@@ -219,7 +250,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if suspended && target.is_root() {
       return Err(Error::PermissionDenied);
     }
-    self.mutate_tenant(caller, target, |meta| meta.suspended = suspended).await
+    self
+      .mutate_tenant(caller, target, |meta| meta.suspended = suspended)
+      .await
   }
 
   /// Rejects cross-parent tenant moves; ancestor paths are immutable.
@@ -263,8 +296,8 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   pub async fn children_of(&self, parent_id: TenantId) -> Result<Vec<TenantId>> {
     let prefix = child_entry_prefix();
     let start = anydb_sys_table::tenant_row_key(parent_id, SysTableId::TENANT, &prefix);
-    let end = anydb_sys_table::prefix_upper(&start)
-      .ok_or(Error::InvalidRow("unbounded child prefix"))?;
+    let end =
+      anydb_sys_table::prefix_upper(&start).ok_or(Error::InvalidRow("unbounded child prefix"))?;
     let mut req = SysScanReq::new(SysTableId::TENANT, parent_id);
     req.start = Some(start);
     req.end = Some(end);
@@ -280,8 +313,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       if decode_child_entry_pk(pk).is_none() {
         continue;
       }
-      let raw: u64 = icode::decode(&row.value)
-        .map_err(|_| Error::InvalidRow("child id decode"))?;
+      let stored = anydb_sys_table::decode_stored(&row.value)
+        .map_err(|_| Error::InvalidRow("child value decode"))?;
+      let raw: u64 =
+        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("child id decode"))?;
       if let Some(child) = TenantId::new(raw) {
         out.push(child);
       }
@@ -343,16 +378,13 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   pub async fn retire_step(&self) -> Result<bool> {
     let prefix = retire_task_prefix();
     let start = anydb_sys_table::tenant_row_key(TenantId::ROOT, SysTableId::TENANT, &prefix);
-    let end = anydb_sys_table::prefix_upper(&start)
-      .ok_or(Error::InvalidRow("unbounded retire prefix"))?;
+    let end =
+      anydb_sys_table::prefix_upper(&start).ok_or(Error::InvalidRow("unbounded retire prefix"))?;
     let mut req = SysScanReq::new(SysTableId::TENANT, TenantId::ROOT);
     req.start = Some(start);
     req.end = Some(end);
     req.limit = 100_000;
-    let mut cursor = self
-      .tenants
-      .scan(self.store.clone(), req)
-      .await?;
+    let mut cursor = self.tenants.scan(self.store.clone(), req).await?;
     let mut task_li = Vec::new();
     while let Some(row) = cursor.next_row().await? {
       let prefix_len = tenant_main_prefix(TenantId::ROOT, SysTableId::TENANT).len();
@@ -367,7 +399,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if task_li.is_empty() {
       return Ok(false);
     }
-    let mut frozen_parent = None;
+    let mut frozen_parent_li = Vec::new();
     for target in &task_li {
       let Some(meta) = self.load_tenant(*target).await? else {
         self
@@ -385,44 +417,44 @@ impl<S: KvStore + Clone> TenantPlane<S> {
           .await?;
         return Ok(true);
       }
-      if frozen_parent.is_none() {
-        frozen_parent = Some((*target, child_li));
-      }
+      frozen_parent_li.push((*target, child_li));
       let _ = meta;
     }
-    if let Some((target, child_li)) = frozen_parent {
-      for child in child_li {
-        let Some(child_meta) = self.load_tenant(child).await? else {
-          continue;
-        };
-        if !child_meta.suspended {
-          let mut updated = child_meta;
-          updated.suspended = true;
-          updated.epoch = updated.epoch.saturating_add(1);
-          updated.updated_ms = now_ms();
-          self.put_tenant_meta(&updated, WritePolicy::Upsert).await?;
-          self.ensure_gate_slot(child).await?;
+    if !frozen_parent_li.is_empty() {
+      for (target, child_li) in frozen_parent_li {
+        for child in child_li {
+          let Some(child_meta) = self.load_tenant(child).await? else {
+            continue;
+          };
+          if !child_meta.suspended {
+            let mut updated = child_meta;
+            updated.suspended = true;
+            updated.epoch = updated.epoch.saturating_add(1);
+            updated.updated_ms = now_ms();
+            self.put_tenant_meta(&updated, WritePolicy::Upsert).await?;
+            self.ensure_gate_slot(child).await?;
+          }
+          let task = RetireTask {
+            tenant_id: child.get(),
+            parent_id: target.get(),
+            frozen: true,
+            created_ms: now_ms(),
+          };
+          let payload = icode::encode(&task);
+          self
+            .tenants
+            .put(
+              &self.store,
+              PutReq {
+                tenant_id: TenantId::ROOT,
+                primary_key: retire_task_pk(child),
+                payload,
+                index_li: Vec::new(),
+                policy: WritePolicy::Upsert,
+              },
+            )
+            .await?;
         }
-        let task = RetireTask {
-          tenant_id: child.get(),
-          parent_id: target.get(),
-          frozen: true,
-          created_ms: now_ms(),
-        };
-        let payload = icode::encode(&task);
-        self
-          .tenants
-          .put(
-            &self.store,
-            PutReq {
-              tenant_id: TenantId::ROOT,
-              primary_key: retire_task_pk(child),
-              payload,
-              index_li: Vec::new(),
-              policy: WritePolicy::Upsert,
-            },
-          )
-          .await?;
       }
       return Ok(true);
     }
@@ -474,7 +506,11 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   /// Reads one principal row.
-  pub async fn get_principal(&self, tenant_id: TenantId, principal_id: u64) -> Result<Option<PrincipalRecord>> {
+  pub async fn get_principal(
+    &self,
+    tenant_id: TenantId,
+    principal_id: u64,
+  ) -> Result<Option<PrincipalRecord>> {
     let Some(raw) = self
       .principals
       .get(&self.store, tenant_id, &principal_pk(principal_id))
@@ -482,11 +518,17 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     else {
       return Ok(None);
     };
-    Ok(Some(icode::decode(&raw).map_err(|_| Error::InvalidRow("principal decode"))?))
+    Ok(Some(
+      icode::decode(&raw).map_err(|_| Error::InvalidRow("principal decode"))?,
+    ))
   }
 
   /// Reads one resource row.
-  pub async fn get_resource(&self, tenant_id: TenantId, resource_id: u64) -> Result<Option<ResourceRecord>> {
+  pub async fn get_resource(
+    &self,
+    tenant_id: TenantId,
+    resource_id: u64,
+  ) -> Result<Option<ResourceRecord>> {
     let Some(raw) = self
       .resources
       .get(&self.store, tenant_id, &resource_pk(resource_id))
@@ -494,7 +536,9 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     else {
       return Ok(None);
     };
-    Ok(Some(icode::decode(&raw).map_err(|_| Error::InvalidRow("resource decode"))?))
+    Ok(Some(
+      icode::decode(&raw).map_err(|_| Error::InvalidRow("resource decode"))?,
+    ))
   }
 
   /// Returns all resource ids owned by one tenant.
@@ -504,8 +548,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     let mut cursor = self.resources.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
     while let Some(row) = cursor.next_row().await? {
+      let stored = anydb_sys_table::decode_stored(&row.value)
+        .map_err(|_| Error::InvalidRow("resource value decode"))?;
       let record: ResourceRecord =
-        icode::decode(&row.value).map_err(|_| Error::InvalidRow("resource scan decode"))?;
+        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("resource scan decode"))?;
       out.push(record);
     }
     Ok(out)
@@ -519,7 +565,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   ) -> Result<Option<TriggerErrorRecord>> {
     let Some(raw) = self
       .errors
-      .get(&self.store, tenant_id, &crate::key::trigger_error_pk(error_id))
+      .get(&self.store, tenant_id, &trigger_error_pk(error_id))
       .await?
     else {
       return Ok(None);
@@ -569,7 +615,92 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     ))
   }
 
-  pub(crate) async fn put_tenant_meta(&self, meta: &TenantMeta, policy: WritePolicy) -> Result<u64> {
+  /// Disables one principal while protecting the last enabled root administrator.
+  pub async fn disable_principal(
+    &self,
+    caller: &AuthSession,
+    principal_id: u64,
+  ) -> Result<PrincipalRecord> {
+    let tenant_id = caller.tenant_id;
+    let Some(mut record) = self.get_principal(tenant_id, principal_id).await? else {
+      return Err(Error::NotFound);
+    };
+    if record.tenant_id == TenantId::ROOT.get()
+      && record.enabled
+      && record.cap_mask & CAP_TENANT_ADMIN != 0
+    {
+      let mut req = SysScanReq::new(SysTableId::PRINCIPAL, TenantId::ROOT);
+      req.limit = 100_000;
+      let mut cursor = self.principals.scan(self.store.clone(), req).await?;
+      let mut remaining_admin = 0usize;
+      while let Some(row) = cursor.next_row().await? {
+        let stored = anydb_sys_table::decode_stored(&row.value)
+          .map_err(|_| Error::InvalidRow("principal value decode"))?;
+        let other: PrincipalRecord =
+          icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("principal scan decode"))?;
+        if other.enabled
+          && other.principal_id != principal_id
+          && other.cap_mask & CAP_TENANT_ADMIN != 0
+        {
+          remaining_admin += 1;
+        }
+      }
+      if remaining_admin == 0 {
+        return Err(Error::PermissionDenied);
+      }
+    }
+    record.enabled = false;
+    record.updated_ms = now_ms();
+    let payload = icode::encode(&record);
+    self
+      .principals
+      .put(
+        &self.store,
+        PutReq {
+          tenant_id,
+          primary_key: principal_pk(principal_id),
+          payload,
+          index_li: vec![anydb_sys_table::IndexEntry {
+            id: 1,
+            key: principal_name_value(&record.name),
+          }],
+          policy: WritePolicy::Upsert,
+        },
+      )
+      .await?;
+    Ok(record)
+  }
+
+  /// Returns the cached effective gate, populating the slot when absent.
+  pub async fn load_gate(&self, tenant_id: TenantId) -> Result<TenantGate> {
+    self.ensure_gate_slot(tenant_id).await?;
+    Ok(self.cached_gate(tenant_id))
+  }
+
+  /// Applies a CDC page to local gate slots with at most one `Cell::set` per tenant.
+  pub async fn apply_cdc(&self, event_li: &[CdcEvent]) -> Result<usize> {
+    let invalidation_li = project_cdc_batch(event_li, SysTableId::TENANT)?;
+    let mut applied = 0usize;
+    for invalidation in invalidation_li {
+      let CdcInvalidation::GateChanged(tenant_id) = invalidation else {
+        continue;
+      };
+      let existing = self.gate_cache.borrow().get(&tenant_id.get()).cloned();
+      if let Some(slot) = existing
+        && let Some(meta) = self.load_tenant(tenant_id).await?
+      {
+        slot.set_local(meta.gate());
+        applied += 1;
+      }
+    }
+    Ok(applied)
+  }
+
+  pub(crate) async fn put_tenant_meta(
+    &self,
+    meta: &TenantMeta,
+    policy: WritePolicy,
+  ) -> Result<u64> {
     let Some(tenant_id) = TenantId::new(meta.tenant_id) else {
       return Err(Error::InvalidRow("zero tenant id"));
     };
@@ -645,7 +776,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
         3 => SysTableId::GRANT,
         4 => SysTableId::TRIGGER_RULE,
         5 => SysTableId::TRIGGER_ERROR,
-        _ => crate::key::OUTBOX_TABLE,
+        _ => OUTBOX_TABLE,
       };
       let mut req = SysScanReq::new(table_id, tenant_id);
       req.limit = 100_000;
@@ -697,41 +828,37 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   }
 
   pub(crate) async fn ensure_gate_slot(&self, tenant_id: TenantId) -> Result<Rc<GateSlot>> {
-    if let Some(slot) = self.gate_cache.borrow().get(&tenant_id.get()).cloned() {
+    let existing = self.gate_cache.borrow().get(&tenant_id.get()).cloned();
+    if let Some(slot) = existing {
       if let Some(meta) = self.load_tenant(tenant_id).await? {
         slot.set_local(meta.gate());
       }
       return Ok(slot);
     }
-    let meta = self.load_tenant(tenant_id).await?.ok_or(Error::NotFound)?;
-    let parent_slot = match TenantId::new(meta.parent_id) {
-      Some(parent) => Some(self.ensure_gate_slot_boxed(parent).await?),
-      None => None,
-    };
-    let slot = Rc::new(GateSlot::new(meta.gate(), parent_slot));
-    self
-      .gate_cache
-      .borrow_mut()
-      .insert(tenant_id.get(), slot.clone());
-    Ok(slot)
-  }
-
-  async fn ensure_gate_slot_boxed(&self, tenant_id: TenantId) -> Result<Rc<GateSlot>> {
-    let meta = self.load_tenant(tenant_id).await?.ok_or(Error::NotFound)?;
-    if let Some(slot) = self.gate_cache.borrow().get(&tenant_id.get()).cloned() {
-      slot.set_local(meta.gate());
-      return Ok(slot);
+    let mut chain = Vec::new();
+    let mut current = Some(tenant_id);
+    let mut parent_slot = None;
+    while let Some(id) = current {
+      let cached = self.gate_cache.borrow().get(&id.get()).cloned();
+      if let Some(slot) = cached {
+        if let Some(meta) = self.load_tenant(id).await? {
+          slot.set_local(meta.gate());
+        }
+        parent_slot = Some(slot);
+        break;
+      }
+      let meta = self.load_tenant(id).await?.ok_or(Error::NotFound)?;
+      current = TenantId::new(meta.parent_id);
+      chain.push((id, meta));
     }
-    let parent_slot = match TenantId::new(meta.parent_id) {
-      Some(parent) => Some(self.ensure_gate_slot_boxed(parent).await?),
-      None => None,
-    };
-    let slot = Rc::new(GateSlot::new(meta.gate(), parent_slot));
-    self
-      .gate_cache
-      .borrow_mut()
-      .insert(tenant_id.get(), slot.clone());
-    Ok(slot)
+    let mut result = None;
+    for (id, meta) in chain.into_iter().rev() {
+      let slot = Rc::new(GateSlot::new(meta.gate(), parent_slot));
+      self.gate_cache.borrow_mut().insert(id.get(), slot.clone());
+      result = Some(slot.clone());
+      parent_slot = Some(slot);
+    }
+    result.ok_or(Error::NotFound)
   }
 
   /// Loads one tenant metadata into cache synchronously for event/table paths.

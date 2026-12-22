@@ -21,7 +21,7 @@ use anydb_srv::{
   worker_obj::KvObjStore,
   worker_runtime::WorkerdRuntime,
 };
-use anydb_worker_spi::{FnPath, TriggerEvent, TriggerSource};
+use anydb_worker_spi::{FnPath, TriggerEvent, TriggerSource, WorkerMethod, WorkerReq};
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -127,6 +127,22 @@ fn runtime_runs_cron_and_trigger_against_deployed_bundle() {
       .await
       .expect("sql trigger object");
     assert_eq!(sql_data, b"hi");
+
+    let fetch = runtime
+      .call_fetch(
+        7,
+        "ops",
+        WorkerReq {
+          method: WorkerMethod::Get,
+          url: Box::from("https://worker.test/"),
+          header_li: Vec::new(),
+          body: Vec::new(),
+        },
+      )
+      .await
+      .expect("fetch");
+    assert_eq!(fetch.status, 200);
+    assert_eq!(fetch.body, b"ok");
   });
 }
 

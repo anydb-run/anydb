@@ -101,7 +101,11 @@ pub fn route_slug_key(slug: &str) -> Vec<u8> {
 /// Global resource-id entry key carrying the owning tenant.
 pub fn resource_global_key(resource_id: u64, tenant_id: TenantId) -> Vec<u8> {
   let id_bytes = resource_id.to_be_bytes();
-  global_entry_key(SysTableId::RESOURCE, &id_bytes, &tenant_id.get().to_be_bytes())
+  global_entry_key(
+    SysTableId::RESOURCE,
+    &id_bytes,
+    &tenant_id.get().to_be_bytes(),
+  )
 }
 
 /// Prefix of all global resource entries for lookup scans.
@@ -153,7 +157,10 @@ pub fn resource_name_value(namespace: &str, engine_id: u16, name: &str) -> Vec<u
 
 /// Primary key of one grant row.
 pub fn grant_pk(resource_id: u64, principal_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(resource_id).u64(principal_id).finish()
+  KeyEncoder::new()
+    .u64(resource_id)
+    .u64(principal_id)
+    .finish()
 }
 
 /// Primary key of one trigger rule row.
@@ -173,7 +180,10 @@ pub fn usage_pk(engine_id: u16, resource_id: u64) -> Vec<u8> {
 
 /// Primary key of one outbox row ordered by next attempt time.
 pub fn outbox_pk(next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
-  KeyEncoder::new().u64(next_attempt_ms).u64(event_id).finish()
+  KeyEncoder::new()
+    .u64(next_attempt_ms)
+    .u64(event_id)
+    .finish()
 }
 
 /// Full encoded tenant row key for an arbitrary table and primary key.

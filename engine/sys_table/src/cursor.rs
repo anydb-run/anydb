@@ -1,12 +1,10 @@
 //! Bounded constant-memory streaming cursor over a tenant system table.
 
 use anydb_kv_spi::{KeyRange, KvPair, KvStore};
-use anydb_tenant_spi::{SysPredOp, SysPredicate, SysRow, SysRowCursor, SysScanReq};
-use anydb_tenant_spi::TableError;
+use anydb_tenant_spi::{SysPredOp, SysPredicate, SysRow, SysRowCursor, SysScanReq, TableError};
 use ordkey::next_key;
 
-use crate::{Error, decode_stored, prefix_upper};
-use crate::key::tenant_main_prefix;
+use crate::{Error, decode_stored, key::tenant_main_prefix, prefix_upper};
 
 /// Internal page size that bounds per-call KV scan amplification.
 pub const CURSOR_PAGE: usize = 64;
@@ -28,7 +26,9 @@ impl<S: KvStore + Clone> SysCursor<S> {
   /// Creates a cursor over the primary row range of `req`.
   pub async fn new(mut store: S, req: SysScanReq) -> crate::Result<Self> {
     if req.include_subtree {
-      return Err(Error::Unsupported("subtree scan is resolved by the tenant core"));
+      return Err(Error::Unsupported(
+        "subtree scan is resolved by the tenant core",
+      ));
     }
     let prefix = tenant_main_prefix(req.tenant_id, req.table);
     let end = match req.end {
@@ -121,14 +121,11 @@ impl<S: KvStore + Clone> SysCursor<S> {
 
   /// Returns the next matching row through the SPI trait result type.
   pub async fn next_spi(&mut self) -> anydb_tenant_spi::TableResult<Option<SysRow>> {
-    self
-      .next_row()
-      .await
-      .map_err(|err| match err {
-        Error::Kv(kv) => TableError::Backend(kv.to_string()),
-        Error::Contract(err) => TableError::Contract(err),
-        other => TableError::Cursor(other.to_string()),
-      })
+    self.next_row().await.map_err(|err| match err {
+      Error::Kv(kv) => TableError::Backend(kv.to_string()),
+      Error::Contract(err) => TableError::Contract(err),
+      other => TableError::Cursor(other.to_string()),
+    })
   }
 
   fn matches(&self, encoded_value: &[u8]) -> bool {
@@ -164,4 +161,3 @@ fn predicate_matches(payload: &[u8], predicate: &SysPredicate) -> bool {
     SysPredOp::Lte => payload <= predicate.value.as_slice(),
   }
 }
-

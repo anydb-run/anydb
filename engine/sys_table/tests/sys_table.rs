@@ -11,9 +11,7 @@ use anydb_sys_table::{
   global_entry_key, project_cdc_batch, tenant_index_key, tenant_main_prefix, tenant_row_key,
   tenant_shard_prefix,
 };
-use anydb_tenant_spi::{
-  SysScanReq, SysTableId, TenantId,
-};
+use anydb_tenant_spi::{SysScanReq, SysTableId, TenantId};
 use ordkey::KeyEncoder;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -40,10 +38,7 @@ fn idx(text: &str) -> Vec<u8> {
 }
 
 fn entry(id: u8, text: &str) -> IndexEntry {
-  IndexEntry {
-    id,
-    key: idx(text),
-  }
+  IndexEntry { id, key: idx(text) }
 }
 
 fn table() -> SysRecordTable {
@@ -134,11 +129,13 @@ fn primary_and_multi_index_atomic_conflict_rollback() {
       )
       .await
       .expect("update");
-    assert!(table
-      .get_by_index(&store, t1, 1, &idx("alice"))
-      .await
-      .expect("old unique")
-      .is_none());
+    assert!(
+      table
+        .get_by_index(&store, t1, 1, &idx("alice"))
+        .await
+        .expect("old unique")
+        .is_none()
+    );
     assert_eq!(
       table
         .get_by_index(&store, t1, 1, &idx("bob"))
@@ -162,11 +159,13 @@ fn primary_and_multi_index_atomic_conflict_rollback() {
       .await
       .expect("tenant isolation");
     assert!(table.delete(&store, t1, &pk(1)).await.expect("delete"));
-    assert!(table
-      .get_by_index(&store, t1, 2, &idx("group"))
-      .await
-      .expect("index removed")
-      .is_none());
+    assert!(
+      table
+        .get_by_index(&store, t1, 2, &idx("group"))
+        .await
+        .expect("index removed")
+        .is_none()
+    );
   });
 }
 
@@ -198,7 +197,8 @@ fn streaming_cursor_pages_with_bounded_scan_windows() {
     let mut cursor = table.scan(store.clone(), req).await.expect("cursor");
     let mut seen = Vec::new();
     while let Some(row) = cursor.next_row().await.expect("next") {
-      let mut cur = ordkey::KeyCursor::new(&row.key[tenant_main_prefix(t1, SysTableId::MAIL_MESSAGE).len()..]);
+      let mut cur =
+        ordkey::KeyCursor::new(&row.key[tenant_main_prefix(t1, SysTableId::MAIL_MESSAGE).len()..]);
       seen.push(cur.u64().expect("decoded pk"));
     }
     assert_eq!(seen.len(), 150);
@@ -217,11 +217,12 @@ fn tenant_keys_colocate_and_decode_for_cdc() {
   let prefix = tenant_shard_prefix(t1);
   assert!(tenant_main_prefix(t1, SysTableId::TENANT).starts_with(&prefix));
   assert!(tenant_row_key(t1, SysTableId::MAIL_ACCOUNT, &pk(1)).starts_with(&prefix));
-  assert!(tenant_index_key(t1, SysTableId::MAIL_ACCOUNT, 1, &idx("a"), &pk(1), true)
-    .starts_with(&prefix));
+  assert!(
+    tenant_index_key(t1, SysTableId::MAIL_ACCOUNT, 1, &idx("a"), &pk(1), true).starts_with(&prefix)
+  );
   assert!(!tenant_row_key(t2, SysTableId::MAIL_ACCOUNT, &pk(1)).starts_with(&prefix));
-  let decoded = decode_tenant_key(&tenant_row_key(t1, SysTableId::MAIL_ACCOUNT, &pk(9)))
-    .expect("decoded");
+  let decoded =
+    decode_tenant_key(&tenant_row_key(t1, SysTableId::MAIL_ACCOUNT, &pk(9))).expect("decoded");
   assert_eq!(decoded.tenant_id, t1);
   assert_eq!(decoded.table, SysTableId::MAIL_ACCOUNT);
   assert!(!decoded.is_index);
@@ -247,11 +248,8 @@ fn tenant_keys_colocate_and_decode_for_cdc() {
     key: tenant_row_key(t2, SysTableId::MAIL_ACCOUNT, &pk(1)),
     val: None,
   };
-  let projected = project_cdc_batch(
-    &[data_event, gate_event, other_event],
-    SysTableId::TENANT,
-  )
-  .expect("projection");
+  let projected = project_cdc_batch(&[data_event, gate_event, other_event], SysTableId::TENANT)
+    .expect("projection");
   assert_eq!(projected.len(), 2);
   assert_eq!(projected[0], CdcInvalidation::GateChanged(t1));
   assert_eq!(projected[1], CdcInvalidation::DataChanged(t2));

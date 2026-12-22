@@ -45,8 +45,16 @@ impl EngineAdapterSpi for CustomEngine {
 fn main() {
   let hub = EngineHub::new(CustomEngine);
   assert!(hub.is_registered(EngineId::new(64)));
-  assert!(hub.validate_resource_name(EngineId::new(64), "bucket").is_ok());
-  assert!(hub.validate_resource_name(EngineId::new(64), "Bad").is_err());
+  assert!(
+    hub
+      .validate_resource_name(EngineId::new(64), "bucket")
+      .is_ok()
+  );
+  assert!(
+    hub
+      .validate_resource_name(EngineId::new(64), "Bad")
+      .is_err()
+  );
   assert!(matches!(
     hub.credential_mode(EngineId::new(65)),
     Err(Error::EngineNotRegistered)

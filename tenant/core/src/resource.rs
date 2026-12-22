@@ -49,6 +49,19 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
     if !hub.is_registered(args.engine_id) {
       return Err(Error::Spi(anydb_tenant_spi::Error::EngineNotRegistered));
     }
+    if let Some(meta) = self.load_tenant(tenant_id).await?
+      && meta.resource_limit > 0
+    {
+      let live = self
+        .resources_of(tenant_id)
+        .await?
+        .iter()
+        .filter(|record| record.state != RESOURCE_RETIRED)
+        .count();
+      if live >= meta.resource_limit as usize {
+        return Err(Error::Spi(anydb_tenant_spi::Error::QuotaExceeded));
+      }
+    }
     hub.validate_resource_name(args.engine_id, args.name)?;
     let config = hub.parse_config(args.engine_id, args.config)?;
     let resource_id_raw = self.alloc_global(b"resource_id").await?;
@@ -76,12 +89,7 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
       return Err(Error::InvalidRow("adapter reservation mismatch"));
     }
     let credential_id = self
-      .maybe_issue_credential(
-        hub,
-        args,
-        tenant_id,
-        args.caller.principal_id.get(),
-      )
+      .maybe_issue_credential(hub, args, tenant_id, args.caller.principal_id.get())
       .await?;
     let now = now_ms();
     let record = ResourceRecord {
@@ -150,8 +158,7 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
     }
     let req = RetireReq {
       tenant_id,
-      resource_id: ResourceId::new(resource_id)
-        .ok_or(Error::InvalidRow("zero resource id"))?,
+      resource_id: ResourceId::new(resource_id).ok_or(Error::InvalidRow("zero resource id"))?,
       incarnation: record.incarnation,
       force,
     };
@@ -332,16 +339,16 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
     principal_id: u64,
     engine_id: EngineId,
   ) -> Result<Vec<CredentialRecord>> {
-    let mut req = anydb_tenant_spi::SysScanReq::new(
-      anydb_tenant_spi::SysTableId::CREDENTIAL,
-      tenant_id,
-    );
+    let mut req =
+      anydb_tenant_spi::SysScanReq::new(anydb_tenant_spi::SysTableId::CREDENTIAL, tenant_id);
     req.limit = 1024;
     let mut cursor = self.credentials.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
     while let Some(row) = cursor.next_row().await? {
+      let stored = anydb_sys_table::decode_stored(&row.value)
+        .map_err(|_| Error::InvalidRow("credential value decode"))?;
       let record: CredentialRecord =
-        icode::decode(&row.value).map_err(|_| Error::InvalidRow("credential decode"))?;
+        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("credential decode"))?;
       if record.principal_id == principal_id && record.engine_id == engine_id.get() {
         out.push(record);
       }
@@ -359,9 +366,9 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
     let mode = hub.credential_mode(args.engine_id)?;
     match (mode, args.password) {
       (CredentialMode::None, _) | (CredentialMode::Optional, None) => Ok(None),
-      (CredentialMode::Required, None) => Err(Error::Spi(
-        anydb_tenant_spi::Error::InvalidCredential,
-      )),
+      (CredentialMode::Required, None) => {
+        Err(Error::Spi(anydb_tenant_spi::Error::InvalidCredential))
+      }
       (_, Some(password)) => {
         let payload = hub.encode_credential(args.engine_id, 1, password)?;
         let credential_id = self.alloc_global(b"credential_id").await?;
