@@ -1,7 +1,10 @@
 use std::cell::Cell;
 
 use anydb_base::TimeoutBudget;
-use anydb_fts::gin::{GinDocAlloc, GinDocKey};
+use anydb_fts::{
+  error::Result as GinResult,
+  store::{GinDocAlloc, GinDocKey},
+};
 
 /// Hands out a caller-chosen document number sequence so a test can place
 /// documents in explicit shards without indexing 65k rows.
@@ -19,7 +22,7 @@ impl GinDocAlloc for SeqAlloc {
     _key: GinDocKey,
     _now_ms: u64,
     _budget: TimeoutBudget,
-  ) -> anydb_fts::Result<u64> {
+  ) -> GinResult<u64> {
     let id = self.0.get();
     self.0.set(id + 1);
     Ok(id)

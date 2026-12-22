@@ -12,6 +12,7 @@ use anydb_base::{
 };
 use anydb_catalog::{CatalogMutation, Error as CatalogError, commit_mutation_li, commit_txn_mutations};
 use anydb_cdc::{hlc_to_tso, kv_err_sqlstate, tso_to_hlc};
+use anydb_fts::error::Error as FtsError;
 use anydb_kv_spi::{KvErr, KvStore};
 use anydb_store::Error as StoreError;
 use hipstr::HipStr;
@@ -175,7 +176,7 @@ pub enum Error {
 
   /// The full-text posting engine failed.
   #[error(transparent)]
-  Fts(Box<anydb_fts::Error>),
+  Fts(Box<FtsError>),
 
   /// Catalog metadata is malformed or missing.
   #[error(transparent)]
@@ -320,7 +321,7 @@ macro_rules! boxed_from {
 boxed_from! {
   StoreError => Store,
   anydb_cdc::Error => Cdc,
-  anydb_fts::Error => Fts,
+  FtsError => Fts,
   CatalogError => Catalog,
   anydb_base::Error => Base,
   anydb_index::Error => Index,

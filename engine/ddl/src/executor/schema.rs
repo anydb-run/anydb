@@ -13,7 +13,7 @@ use core::{
 };
 use std::time::{Duration, Instant};
 
-use anydb_base::{TimeoutBudget, TimeoutKind, Tso, next_key, strinc, tso_physical_ms};
+use anydb_base::{TimeoutBudget, TimeoutKind, Tso, tso_physical_ms};
 use anydb_catalog::{
   CatalogMutation, Error as CatalogError, NodeLease, NodeLeaseState, NodeLeaseWatch,
   SchemaDiffKind, SchemaPublishReq, SchemaVerState, TableMeta, node_lease_key, node_lease_prefix,
@@ -25,6 +25,7 @@ use hio::{Either, maybe_yield, select};
 use hio_exec::TimerSlot;
 use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
+use ordkey::{next_key, prefix_end};
 
 use super::{DdlExecutor, SchemaEpoch, is_retryable_write};
 use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
@@ -322,7 +323,8 @@ impl<B: KvStore> DdlExecutor<B> {
     deadline: Option<Instant>,
   ) -> Result<Vec<NodeLease>> {
     let begin = node_lease_prefix();
-    let end = strinc(&begin).ok_or_else(|| Error::Catalog(Box::new(CatalogError::CorruptKey)))?;
+    let end =
+      prefix_end(&begin).ok_or_else(|| Error::Catalog(Box::new(CatalogError::CorruptKey)))?;
     let mut cursor = begin;
     let mut out = Vec::new();
     loop {

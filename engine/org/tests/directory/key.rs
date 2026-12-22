@@ -15,6 +15,7 @@ use anydb_org::{
   org_stream_range, parse_conn_lease_key, parse_db_resource_key, parse_db_retire_key,
   parse_org_destroy_key, platform_binding_key, platform_binding_prefix, user_key, user_name_key,
 };
+use ordkey::encode_i64_arr;
 
 #[test]
 fn org_key_leads_with_the_org_id() {
@@ -152,7 +153,7 @@ fn org_stream_range_excludes_table_end_index_key() {
   // Index keys of the exclusive end table sort above the nine-byte bound.
   let mut end_index = Vec::new();
   end_index.push(b't');
-  end_index.extend_from_slice(&anydb_tuple::encode_i64(ORG_TABLE_END));
+  end_index.extend_from_slice(&encode_i64_arr(ORG_TABLE_END));
   end_index.extend_from_slice(b"_i");
   assert!(end_index.as_slice() >= end.as_slice());
   let msg = OrgStream::invalidation(&role, Tso::new(99)).expect("org row must invalidate");

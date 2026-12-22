@@ -14,9 +14,8 @@ mod varint;
 mod vector;
 
 pub use datum_codec::{
-  BYTEA_TAG, INT_TAG, KeyDatum, UINT_TAG, decode_bool_i64, decode_comparable_f64, decode_key,
-  decode_value, encode_key, encode_key_li, encode_value, encode_value_f64, histogram_value,
-  key_datum_len, value_datum_len,
+  BYTEA_TAG, INT_TAG, KeyDatum, UINT_TAG, decode_bool_i64, decode_key, decode_value, encode_key,
+  encode_key_li, encode_value, histogram_value, key_datum_len, value_datum_len,
 };
 pub use decimal::{
   DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal,
@@ -27,10 +26,9 @@ pub use error::Error;
 pub use key_codec::{
   CLUSTERED_NON_UNIQUE_INDEX_VALUE, CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, ID_LEN,
   INDEX_PREFIX_SEP, INT_HANDLE_LEN, KeyBuf, MIN_COMMON_HANDLE_LEN, NON_UNIQUE_INDEX_VALUE,
-  PREFIX_LEN, RECORD_PREFIX_SEP, SIGN_MARK, TABLE_PREFIX, TupleBuf,
-  decode_common_handle_index_value, decode_i64, decode_memcmp, encode_common_handle_index_value,
-  encode_i64, encode_index_key, encode_memcmp, push_index_prefix, push_record_prefix,
-  sql_range_end, table_end,
+  PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, TupleBuf, decode_common_handle_index_value,
+  decode_i64, decode_memcmp, encode_common_handle_index_value, encode_index_key, encode_memcmp,
+  push_index_prefix, push_record_prefix, record_prefix_arr, sql_range_end, table_end,
 };
 pub use row_v2::{
   RowCell, RowFieldLen, RowKeyAad, RowV2, encode_row_layout, encode_row_layout_reserved,

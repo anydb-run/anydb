@@ -1,7 +1,7 @@
 //! Phrase search and negated phrase verification tests.
 
 use anydb_base::IndexId;
-use anydb_fts::gin::{GinConfig, ShardedGin};
+use anydb_fts::{gin::ShardedGin, key::GinConfig};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, WeightMask};
 use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;

@@ -262,6 +262,39 @@ fn sort_multi_level_merge_exceeding_max_fanin() -> TestResult {
 }
 
 #[test]
+fn sort_equal_keys_keep_run_order_across_passes() -> TestResult {
+  let dir = TempDir::new("sort-stable")?;
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+      .with_work_mem(1)
+      .with_spill_dir(dir.0.clone());
+    let mut row_li: Vec<DataRow> = (0..(2 * MAX_MERGE_FANIN + 5) as i64)
+      .map(|i| vec![OwnedDatum::Int8(i % 3), OwnedDatum::Int8(i)])
+      .collect();
+    let schema = vec![SqlType::Int8, SqlType::Int8];
+    let source = OneRowChunkSource { row_li: row_li.clone(), idx: 0 };
+    let input = Box::new(PhysExec::Scan(Box::new(ScanExec::Chunk(
+      ChunkRowsExec::new(schema.clone(), Box::new(source)),
+    ))));
+    let mut exec = PhysExec::Sort(Box::new(
+      SortedExec::new(input, schema, vec![SortKeySpec::desc(0)])
+        .with_work_mem(1)
+        .with_spill(dir.spill(1)),
+    ));
+    row_li.sort_by_key(|row| match row[0] {
+      OwnedDatum::Int8(key) => -key,
+      _ => unreachable!(),
+    });
+    assert_eq!(collect(&mut exec, &mut ctx).await?, row_li);
+    exec.reset()?;
+    assert_eq!(collect(&mut exec, &mut ctx).await?, row_li);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn distinct_corrected_accounting_spills_under_tight_budget() -> TestResult {
   let dir = TempDir::new("distinct-spill")?;
   let rt = Runtime::new()?;

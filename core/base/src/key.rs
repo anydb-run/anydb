@@ -2,6 +2,8 @@
 
 use core::cmp::Ordering;
 
+use ordkey::{next_key, prefix_end};
+
 /// Inclusive start and exclusive end keys of one KV scan.
 pub type KvScanBounds = (Vec<u8>, Vec<u8>);
 
@@ -85,7 +87,7 @@ impl KeyRange {
   /// unbounded and the range reaches the keyspace edge.
   pub fn prefix_range(prefix: &[u8]) -> Self {
     let begin = KeyBound::Included(prefix.to_vec());
-    let end = match strinc(prefix) {
+    let end = match prefix_end(prefix) {
       Some(end) => KeyBound::Excluded(end),
       None => KeyBound::Unbounded,
     };
@@ -259,49 +261,6 @@ impl Default for KeyRange {
   }
 }
 
-/// Position of the last non-`0xFF` byte that a strict prefix successor bumps.
-#[inline]
-fn strinc_pos(prefix: &[u8]) -> Option<usize> {
-  prefix.iter().rposition(|&byte| byte != u8::MAX)
-}
-
-/// Smallest key strictly above every key starting with `prefix`.
-///
-/// Returns `None` when the prefix is empty or consists only of `0xFF` bytes,
-/// because no finite successor exists at the end of the keyspace.
-pub fn strinc(prefix: &[u8]) -> Option<Vec<u8>> {
-  let pos = strinc_pos(prefix)?;
-  let mut next = Vec::with_capacity(pos + 1);
-  next.extend_from_slice(&prefix[..=pos]);
-  next[pos] += 1;
-  Some(next)
-}
-
-/// Replaces `prefix` with its strict successor in place.
-///
-/// Returns `false` and leaves `prefix` unchanged when no finite successor
-/// exists (empty or all-`0xFF`), matching [`strinc`]. The operation allocates
-/// nothing and only shrinks the length.
-pub fn strinc_in_place(prefix: &mut Vec<u8>) -> bool {
-  let Some(pos) = strinc_pos(prefix) else {
-    return false;
-  };
-  prefix[pos] += 1;
-  prefix.truncate(pos + 1);
-  true
-}
-
-/// Immediate successor of one key: the key followed by a zero byte.
-///
-/// Unlike [`strinc`], this always produces a key strictly greater than `key`,
-/// including when `key` ends in `0xFF`, so a paginated scan can always resume.
-pub fn next_key(key: &[u8]) -> Vec<u8> {
-  let mut next = Vec::with_capacity(key.len() + 1);
-  next.extend_from_slice(key);
-  next.push(0);
-  next
-}
-
 /// Half-open key interval covering every key that starts with one prefix.
 ///
 /// The end is `None` when the prefix has no finite successor, so a range never
@@ -320,7 +279,7 @@ impl PrefixRange {
   pub fn new(prefix: &[u8]) -> Self {
     Self {
       begin: prefix.to_vec(),
-      end: strinc(prefix),
+      end: prefix_end(prefix),
     }
   }
 
@@ -358,4 +317,3 @@ impl PrefixRange {
     KeyRange::with_bound(KeyBound::Included(self.begin.clone()), end)
   }
 }
-

@@ -15,9 +15,7 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{
-  EngineKind, Error as BaseError, KeyRange, TimeoutBudget, Tso, cas_backoff_wait, next_key,
-};
+use anydb_base::{EngineKind, Error as BaseError, KeyRange, TimeoutBudget, Tso, cas_backoff_wait};
 use anydb_catalog::{
   CatalogMutation, Error as CatalogError, Result as CatalogResult, commit_mutation_li,
   commit_txn_mutations, is_cas_conflict,
@@ -26,6 +24,7 @@ use anydb_kv_spi::{KeyRange as SpiKeyRange, KvErr, KvStore, KvTxn};
 use anydb_tuple::KeyBuf;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
+use ordkey::next_key;
 
 use crate::{
   Error, Result,

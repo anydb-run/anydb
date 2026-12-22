@@ -3,7 +3,10 @@
 //! The wire layout is a little-endian `u32` dimension followed by that many
 //! little-endian `f32` elements. An empty vector is four zero bytes. `NaN` and
 //! infinity are rejected on every constructor and decoder; the kernels follow
-//! TiKV's accumulation precision exactly so distances match the coprocessor.
+//! the SQL coprocessor's accumulation widths and reduction order.
+
+use ordkey::encode_f32_arr;
+use vec_dist::l2_norm_f32_le;
 
 use crate::{
   error::{Error, Result},
@@ -15,31 +18,11 @@ const F32_LEN: usize = 4;
 /// Width of the dimension header.
 const DIM_LEN: usize = 4;
 
-/// Maps one finite `f32` to a big-endian sortable `u32` ordering value.
-///
-/// `-0.0` collapses to `+0.0` so numerically equal elements share one key,
-/// matching the SQL vector comparator.
+/// SQL considers both signs of zero equal, unlike IEEE total ordering.
 #[inline]
-fn order_bits(value: f32) -> u32 {
-  const SIGN_MARK: u32 = 1 << 31;
-  let bits = if value == 0.0 { 0 } else { value.to_bits() };
-  if bits & SIGN_MARK == 0 {
-    bits | SIGN_MARK
-  } else {
-    !bits
-  }
-}
-
-/// Reverses [`order_bits`].
-#[inline]
-fn order_bits_to_f32(bits: u32) -> f32 {
-  const SIGN_MARK: u32 = 1 << 31;
-  let raw = if bits & SIGN_MARK != 0 {
-    bits & !SIGN_MARK
-  } else {
-    !bits
-  };
-  f32::from_bits(raw)
+fn order_key(raw: [u8; F32_LEN]) -> [u8; F32_LEN] {
+  let value = f32::from_le_bytes(raw);
+  encode_f32_arr(if value == 0.0 { 0.0 } else { value })
 }
 
 /// Decodes an order-preserving vector key and returns its canonical payload.
@@ -64,42 +47,32 @@ pub(crate) fn decode_order_key(data: &[u8]) -> Result<(VectorFloat32Ref<'_>, usi
     .get(span.total..raw_end)
     .ok_or(Error::UnexpectedEof("vector payload"))?;
   let vector = VectorFloat32Ref::new(raw)?;
-  validate_order_matches_raw(&data[..span.total], raw, dim)?;
+  validate_order_matches_raw(&data[..span.total], raw)?;
   Ok((vector, raw_end))
 }
 
 /// Ensures the framed order section and canonical payload describe one vector.
-fn validate_order_matches_raw(order: &[u8], raw: &[u8], dim: usize) -> Result<()> {
-  let mut elem_idx = 0usize;
-  for group in order.as_chunks::<ENC_GROUP_LEN>().0 {
-    let marker = group[ENC_GROUP_SIZE];
-    let pad = usize::from(ENC_MARKER - marker);
-    let keep = if pad == 0 {
-      ENC_GROUP_SIZE
-    } else {
-      ENC_GROUP_SIZE - pad
-    };
-    for chunk in group[..keep].as_chunks::<F32_LEN>().0 {
-      let value = order_bits_to_f32(u32::from_be_bytes(*chunk));
-      let canonical = if value == 0.0 { 0.0_f32 } else { value };
-      let start = elem_idx * F32_LEN;
-      let expected = raw
-        .get(start..start + F32_LEN)
-        .ok_or(Error::VectorLength(raw.len()))?;
-      if canonical.to_le_bytes() != expected {
+fn validate_order_matches_raw(order: &[u8], raw: &[u8]) -> Result<()> {
+  // memcmp_span already checked framing and determined the exact payload length.
+  for (group, values) in order
+    .as_chunks::<ENC_GROUP_LEN>()
+    .0
+    .iter()
+    .zip(raw.chunks(ENC_GROUP_SIZE))
+  {
+    for (key, value) in group
+      .as_chunks::<F32_LEN>()
+      .0
+      .iter()
+      .zip(values.as_chunks::<F32_LEN>().0)
+    {
+      if *value == (-0.0_f32).to_le_bytes() || *key != order_key(*value) {
         return Err(Error::InvalidLength {
           kind: "vector key payload",
           actual: raw.len(),
         });
       }
-      elem_idx += 1;
     }
-    if pad > 0 {
-      break;
-    }
-  }
-  if elem_idx != dim {
-    return Err(Error::VectorLength(raw.len()));
   }
   Ok(())
 }
@@ -246,13 +219,13 @@ impl<'a> VectorFloat32Ref<'a> {
     let (pair_li, tail_li) = elem_li.as_chunks::<2>();
     out.reserve((pair_li.len() + 1) * ENC_GROUP_LEN + elem_li.len() * F32_LEN);
     for pair in pair_li {
-      out.extend_from_slice(&order_bits(f32::from_le_bytes(pair[0])).to_be_bytes());
-      out.extend_from_slice(&order_bits(f32::from_le_bytes(pair[1])).to_be_bytes());
+      out.extend_from_slice(&order_key(pair[0]));
+      out.extend_from_slice(&order_key(pair[1]));
       out.push(ENC_MARKER);
     }
     let mut tail = [0_u8; ENC_GROUP_SIZE];
     if let Some(elem) = tail_li.first() {
-      tail[..F32_LEN].copy_from_slice(&order_bits(f32::from_le_bytes(*elem)).to_be_bytes());
+      tail[..F32_LEN].copy_from_slice(&order_key(*elem));
     }
     let pad = ENC_GROUP_SIZE - tail_li.len() * F32_LEN;
     out.extend_from_slice(&tail);
@@ -269,41 +242,41 @@ impl<'a> VectorFloat32Ref<'a> {
     Ok(decode_order_key(data)?.1)
   }
 
-  /// Ensures both vectors have the same dimension.
-  fn check_dim(&self, other: Self) -> Result<()> {
-    if self.dim() == other.dim() {
-      Ok(())
-    } else {
-      Err(Error::VectorDimMismatch {
+  /// Keep the left-to-right f32 reduction used by SQL pushdown.
+  #[inline]
+  fn fold_pair<T>(&self, other: Self, init: T, mut op: impl FnMut(T, f32, f32) -> T) -> Result<T> {
+    if self.dim() != other.dim() {
+      return Err(Error::VectorDimMismatch {
         left: self.dim(),
         right: other.dim(),
-      })
+      });
     }
+    Ok(
+      self
+        .chunk_li()
+        .iter()
+        .zip(other.chunk_li())
+        .fold(init, |acc, (x, y)| {
+          op(acc, f32::from_le_bytes(*x), f32::from_le_bytes(*y))
+        }),
+    )
   }
 
-  /// Manhattan distance, accumulated in `f32` like TiKV.
+  /// Manhattan distance on the packed little-endian payload.
   pub fn l1_distance(&self, other: Self) -> Result<f64> {
-    self.check_dim(other)?;
-    let mut distance = 0.0_f32;
-    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
-      distance += (f32::from_le_bytes(*left) - f32::from_le_bytes(*right)).abs();
-    }
-    Ok(distance as f64)
+    self
+      .fold_pair(other, 0.0, |sum, x, y| sum + (x - y).abs())
+      .map(f64::from)
   }
 
-  /// Squared Euclidean distance, accumulated in `f32` like TiKV.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::VectorDimMismatch`] when the dimensions differ.
+  /// Squared Euclidean distance on the packed little-endian payload.
   pub(crate) fn l2_squared_distance(&self, other: Self) -> Result<f64> {
-    self.check_dim(other)?;
-    let mut distance = 0.0_f32;
-    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
-      let diff = f32::from_le_bytes(*left) - f32::from_le_bytes(*right);
-      distance += diff * diff;
-    }
-    Ok(distance as f64)
+    self
+      .fold_pair(other, 0.0, |sum, x, y| {
+        let diff = x - y;
+        sum + diff * diff
+      })
+      .map(f64::from)
   }
 
   /// Euclidean distance.
@@ -313,12 +286,9 @@ impl<'a> VectorFloat32Ref<'a> {
 
   /// Dot product, accumulated in `f32` like TiKV.
   pub fn inner_product(&self, other: Self) -> Result<f64> {
-    self.check_dim(other)?;
-    let mut product = 0.0_f32;
-    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
-      product += f32::from_le_bytes(*left) * f32::from_le_bytes(*right);
-    }
-    Ok(product as f64)
+    self
+      .fold_pair(other, 0.0, |sum, x, y| sum + x * y)
+      .map(f64::from)
   }
 
   /// Negative dot product used for maximum-inner-product search.
@@ -331,32 +301,16 @@ impl<'a> VectorFloat32Ref<'a> {
   /// A zero vector makes the similarity undefined, so the result is
   /// [`f64::NAN`]; the expression layer decides how PostgreSQL sees it.
   pub fn cosine_distance(&self, other: Self) -> Result<f64> {
-    self.check_dim(other)?;
-    let mut product = 0.0_f32;
-    let mut norm_left = 0.0_f32;
-    let mut norm_right = 0.0_f32;
-    for (left, right) in self.chunk_li().iter().zip(other.chunk_li()) {
-      let left = f32::from_le_bytes(*left);
-      let right = f32::from_le_bytes(*right);
-      product += left * right;
-      norm_left += left * left;
-      norm_right += right * right;
-    }
-    let similarity = (product as f64) / ((norm_left as f64) * (norm_right as f64)).sqrt();
-    if similarity.is_nan() {
-      return Ok(f64::NAN);
-    }
+    let (dot, left, right) = self.fold_pair(other, (0.0, 0.0, 0.0), |(dot, a, b), x, y| {
+      (dot + x * y, a + x * x, b + y * y)
+    })?;
+    let similarity = f64::from(dot) / (f64::from(left) * f64::from(right)).sqrt();
     Ok(1.0 - similarity.clamp(-1.0, 1.0))
   }
 
-  /// L2 norm, accumulated in `f64` to match pgvector and TiKV.
-  pub fn l2_norm(&self) -> f64 {
-    let mut norm = 0.0_f64;
-    for chunk in self.chunk_li() {
-      let value = f64::from(f32::from_le_bytes(*chunk));
-      norm += value * value;
-    }
-    norm.sqrt()
+  /// L2 norm accumulated in f64.
+  pub fn l2_norm(&self) -> Result<f64> {
+    l2_norm_f32_le(self.raw).map_err(|_| Error::VectorLength(self.raw.len()))
   }
 }
 

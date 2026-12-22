@@ -5,7 +5,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{ColId, IndexId, TimeoutBudget, TimeoutKind, next_key};
+use anydb_base::{ColId, IndexId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJobState, DdlKind, Error as DdlError, load_table,
@@ -14,12 +14,13 @@ use anydb_index::{Handle, Maintainer, Row};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use ordkey::next_key;
 
-use super::super::common::{
-  TestCluster, TestResult, abort_token, backend, begin, call, safe_point_req, seed_parent,
-  table_meta,
-};
 use super::{
+  super::common::{
+    TestCluster, TestResult, abort_token, backend, begin, call, safe_point_req, seed_parent,
+    table_meta,
+  },
   DB_ID, ObserveBackend, RecordingSafePoint, SCHEMA_ID, index_bounds, insert_row_li, named_row,
   submit_index_job, unique_row,
 };
@@ -600,7 +601,10 @@ fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
       "the scan budget must not cap the recovered job execution"
     );
     assert!(safe_point.armed(), "recovery must arm a GC barrier");
-    assert!(safe_point.released(), "recovery must release its GC barrier");
+    assert!(
+      safe_point.released(),
+      "recovery must release its GC barrier"
+    );
     Ok(())
   })
 }

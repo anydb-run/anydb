@@ -25,9 +25,10 @@
 //! row and the write path or a background pass folds the rows of one
 //! `(lexeme, chunk)` group back into the compressed shard.
 
-use anydb_base::{HandleKind, IndexId, strinc};
+use anydb_base::{HandleKind, IndexId};
 use anydb_fts_core::TsConfig;
 use anydb_index::{Error as AnydbIndexError, Handle};
+use ordkey::prefix_end;
 
 use crate::error::{Error, Result};
 
@@ -61,7 +62,7 @@ const DOC_VECTOR_TAG: u8 = 0x06;
 /// [`GinKeySpace::parse_delta`] and must be dropped by a data migration.
 pub const DELTA_KEY_VERSION: u8 = 1;
 /// Separator between an escaped lexeme and its fixed-width suffix.
-const DELTA_SEP: u8 = 0x01;
+pub(crate) const DELTA_SEP: u8 = 0x01;
 /// Escape marker for a literal `0x00` byte.
 const ESCAPE_ZERO: u8 = 0x02;
 /// Escape marker for a literal `0x01` byte.
@@ -82,7 +83,7 @@ pub struct GinConfig {
   pub phys_table_id: i64,
   /// Index identifier.
   pub index_id: IndexId,
-  /// Tokenizer configuration applied by [`crate::ShardedGin::insert_text`].
+  /// Tokenizer configuration applied by [`crate::gin::ShardedGin::insert_text`].
   pub tokenizer: TsConfig,
 }
 
@@ -128,7 +129,7 @@ pub struct ScanSpan {
 /// Either way the scan stops at the exclusive upper tag of its own range instead
 /// of walking into the document rows.
 fn clamp_span(begin: Vec<u8>, tag_end: Vec<u8>) -> ScanSpan {
-  let end = strinc(&begin).filter(|end| end.as_slice() <= tag_end.as_slice());
+  let end = prefix_end(&begin).filter(|end| end.as_slice() <= tag_end.as_slice());
   ScanSpan {
     begin,
     end: Some(end.unwrap_or(tag_end)),
@@ -311,8 +312,11 @@ impl GinKeySpace {
 
   /// Parses a chunk key back into its escaped lexeme and shard id.
   pub fn parse_chunk_key<'a>(&self, key: &'a [u8]) -> Option<(&'a [u8], u64)> {
-    let (escaped, suffix) = split_tag_suffix(key, self.prefix.as_slice(), CHUNK_TAG, 6)?;
-    Some((escaped, read_u48(suffix)?))
+    let body = key
+      .strip_prefix(self.prefix.as_slice())?
+      .strip_prefix(&[CHUNK_TAG])?;
+    let (escaped, suffix) = split_posting::<6>(body)?;
+    Some((escaped, read_u48(suffix)))
   }
 
   /// Document row key `prefix || 0x02 || u64_be(reverse_bits(doc_id))`.
@@ -366,38 +370,11 @@ impl GinKeySpace {
     if version != DELTA_KEY_VERSION {
       return Err(Error::DeltaKeyVersion(version));
     }
-    // The fixed suffix is u32 generation + u48 chunk + u32 offset.
-    let suffix_start = body
-      .len()
-      .checked_sub(14)
-      .ok_or(Error::CorruptRow("delta key"))?;
-    let (head, tail) = body
-      .split_at_checked(suffix_start)
-      .ok_or(Error::CorruptRow("delta key"))?;
-    let separator = head
-      .len()
-      .checked_sub(1)
-      .ok_or(Error::CorruptRow("delta key"))?;
-    if head.get(separator) != Some(&DELTA_SEP) {
-      return Err(Error::CorruptRow("delta key"));
-    }
-    let escaped = head
-      .get(..separator)
-      .ok_or(Error::CorruptRow("delta key"))?;
-    let generation = u32::from_be_bytes(
-      tail
-        .get(..4)
-        .and_then(|raw| raw.try_into().ok())
-        .ok_or(Error::CorruptRow("delta key"))?,
-    );
-    let chunk = read_u48(tail.get(4..10).ok_or(Error::CorruptRow("delta key"))?)
-      .ok_or(Error::CorruptRow("delta key"))?;
-    let offset = u32::from_be_bytes(
-      tail
-        .get(10..14)
-        .and_then(|raw| raw.try_into().ok())
-        .ok_or(Error::CorruptRow("delta key"))?,
-    );
+    let (escaped, tail) = split_posting::<14>(body).ok_or(Error::CorruptRow("delta key"))?;
+    let [a, b, c, d, shard @ .., w, x, y, z] = *tail;
+    let generation = u32::from_be_bytes([a, b, c, d]);
+    let chunk = read_u48(&shard);
+    let offset = u32::from_be_bytes([w, x, y, z]);
     if u64::from(offset) >= CHUNK_DOC_CNT {
       return Err(Error::CorruptRow("delta key"));
     }
@@ -446,29 +423,25 @@ pub(crate) const fn reverse_doc_id(doc_id: u64) -> u64 {
   doc_id.reverse_bits()
 }
 
-/// Escaped lexeme and fixed-width suffix of one parsed key.
-type KeyParts<'a> = (&'a [u8], &'a [u8]);
-
 /// Generation, escaped lexeme, shard and shard-local offset of one delta key.
 type DeltaParts<'a> = (u32, &'a [u8], u64, u32);
 
-/// Splits `prefix || tag || escaped_lexeme || 0x01 || suffix`.
-fn split_tag_suffix<'a>(
-  key: &'a [u8],
-  prefix: &[u8],
-  tag: u8,
-  suffix_len: usize,
-) -> Option<KeyParts<'a>> {
-  let raw = key.strip_prefix(prefix)?;
-  let (found, rest) = raw.split_first()?;
-  if *found != tag {
-    return None;
+type PostingParts<'a, const N: usize> = (&'a [u8], &'a [u8; N]);
+
+/// A separator inside a term would let a malformed key enter an exact scan.
+/// Validate the same byte language for compressed shards and pending changes.
+fn split_posting<const N: usize>(body: &[u8]) -> Option<PostingParts<'_, N>> {
+  let (head, tail) = body.split_last_chunk::<N>()?;
+  let term = head.strip_suffix(&[DELTA_SEP])?;
+  let mut bytes = term.iter();
+  while let Some(&byte) = bytes.next() {
+    match byte {
+      DELTA_SEP => return None,
+      0 if !matches!(bytes.next().copied(), Some(ESCAPE_ZERO | ESCAPE_ONE)) => return None,
+      _ => {}
+    }
   }
-  let separator = rest.len().checked_sub(suffix_len + 1)?;
-  if rest.get(separator) != Some(&DELTA_SEP) {
-    return None;
-  }
-  Some((rest.get(..separator)?, rest.get(separator + 1..)?))
+  Some((term, tail))
 }
 
 /// Appends one 48-bit big-endian shard identifier.
@@ -484,10 +457,10 @@ fn push_u48(out: &mut Vec<u8>, value: u64) -> Result<()> {
 
 /// Reads one 48-bit big-endian shard identifier.
 #[inline]
-fn read_u48(raw: &[u8]) -> Option<u64> {
+fn read_u48(raw: &[u8; 6]) -> u64 {
   let mut buf = [0_u8; 8];
-  buf.get_mut(2..)?.copy_from_slice(raw.get(..6)?);
-  Some(u64::from_be_bytes(buf))
+  buf[2..].copy_from_slice(raw);
+  u64::from_be_bytes(buf)
 }
 
 /// Reads one big-endian `u64`, requiring an exact 8-byte slice.

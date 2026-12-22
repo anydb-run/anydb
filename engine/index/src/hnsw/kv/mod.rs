@@ -12,11 +12,12 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{BoundedLru, TimeoutBudget, next_key, strinc};
+use anydb_base::{BoundedLru, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_txn_mutations};
 use anydb_kv_spi::{KeyRange, KvStore};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ordkey::{next_key, prefix_end};
 
 /// One logical key/value row observed by an HNSW scan.
 type RowPair = (Vec<u8>, Vec<u8>);
@@ -658,7 +659,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     limit: u32,
     ctx: ReadCtx<'_>,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let end = strinc(prefix).unwrap_or_default();
+    let end = prefix_end(prefix).unwrap_or_default();
     let mut out = Vec::new();
     let mut cursor = prefix.to_vec();
     let page = limit.clamp(1, SCAN_PAGE);

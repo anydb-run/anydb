@@ -9,17 +9,24 @@ use std::{
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   KvPair,
-  gin::{GinConfig, GinStore, KvGinStore, ShardedGin},
+  codec::{CODEC_ELIAS_FANO, DELTA_DELETE, DELTA_INSERT, ROW_VERSION, encode_chunk},
+  error::{Error as GinError, Result as GinResult},
+  gin::{ShardedGin, query::EvalOp},
+  key::GinConfig,
+  store::{GinStore, KvGinStore, SCAN_PAGE},
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_kv_spi::WriteCond;
 use anydb_store::SqlTxn;
+use eliasfano::EliasFano;
 use hio::MockRuntime;
+use roaring::RoaringBitmap;
 
 use crate::support::{
-  TestError, allocator, begin, generation_start, handle, search_int_handle_li, write, write_at,
+  TestError, allocator, begin, generation_start, gin, handle, run, search_int_handle_li, write,
+  write_at,
 };
 
 /// One recorded scan bound.
@@ -39,6 +46,7 @@ struct Probe {
   scan_li: RefCell<Vec<ScanBound>>,
   /// Batch-read calls.
   batch_call_cnt: Cell<usize>,
+  truncate_batch: Cell<bool>,
 }
 
 impl Probe {
@@ -50,6 +58,7 @@ impl Probe {
       batch_key_li: RefCell::new(Vec::new()),
       scan_li: RefCell::new(Vec::new()),
       batch_call_cnt: Cell::new(0),
+      truncate_batch: Cell::new(false),
     }
   }
 
@@ -96,7 +105,7 @@ impl<'a> ProbeStore<'a> {
 }
 
 impl GinStore for ProbeStore<'_> {
-  async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<Option<Vec<u8>>> {
+  async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> GinResult<Option<Vec<u8>>> {
     self.probe.get_key_li.borrow_mut().push(key.to_vec());
     self.inner.get(key, budget).await
   }
@@ -105,7 +114,7 @@ impl GinStore for ProbeStore<'_> {
     &mut self,
     key_li: &[Vec<u8>],
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<Vec<Option<Vec<u8>>>> {
+  ) -> GinResult<Vec<Option<Vec<u8>>>> {
     self
       .probe
       .batch_call_cnt
@@ -115,15 +124,14 @@ impl GinStore for ProbeStore<'_> {
       .batch_key_li
       .borrow_mut()
       .extend_from_slice(key_li);
-    self.inner.batch_get(key_li, budget).await
+    let mut result = self.inner.batch_get(key_li, budget).await?;
+    if self.probe.truncate_batch.get() {
+      result.pop();
+    }
+    Ok(result)
   }
 
-  async fn put(
-    &mut self,
-    key: &[u8],
-    value: &[u8],
-    budget: TimeoutBudget,
-  ) -> anydb_fts::Result<()> {
+  async fn put(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> GinResult<()> {
     self.probe.put_key_li.borrow_mut().push(key.to_vec());
     self.inner.put(key, value, budget).await
   }
@@ -134,12 +142,12 @@ impl GinStore for ProbeStore<'_> {
     value: &[u8],
     cond: WriteCond,
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<()> {
+  ) -> GinResult<()> {
     self.probe.put_key_li.borrow_mut().push(key.to_vec());
     self.inner.put_with_cond(key, value, cond, budget).await
   }
 
-  async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<()> {
+  async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> GinResult<()> {
     self.inner.delete(key, budget).await
   }
 
@@ -148,7 +156,7 @@ impl GinStore for ProbeStore<'_> {
     key: &[u8],
     cond: WriteCond,
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<()> {
+  ) -> GinResult<()> {
     self.inner.delete_with_cond(key, cond, budget).await
   }
 
@@ -158,7 +166,7 @@ impl GinStore for ProbeStore<'_> {
     end: Option<&[u8]>,
     limit: u32,
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<Vec<KvPair>> {
+  ) -> GinResult<Vec<KvPair>> {
     self
       .probe
       .scan_li
@@ -358,7 +366,9 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
         )
         .await?
     };
-    let live_key = gin.key().delta_key(6, "alpha", 0, u32::try_from(new_doc_id)?)?;
+    let live_key = gin
+      .key()
+      .delta_key(6, "alpha", 0, u32::try_from(new_doc_id)?)?;
     assert!(
       probe.put_key_li.borrow().contains(&live_key),
       "the re-insert carries its own newer TSO generation"
@@ -439,4 +449,194 @@ fn lexeme_query_reads_only_its_own_delta_span() -> Result<(), TestError> {
     Ok::<(), TestError>(())
   })?;
   Ok(())
+}
+
+#[test]
+fn prefix_merges_escaped_term_and_generations_across_pages() -> Result<(), TestError> {
+  run(async || {
+    let cluster = MockKvCluster::new();
+    let gin = gin(951)?;
+    let mut txn = begin(&cluster).await?;
+    let budget = TimeoutBudget::empty();
+    let probe = Rc::new(Probe::new(&gin));
+    let mut store = ProbeStore::new(&mut txn, Rc::clone(&probe));
+    let key = gin.key();
+    let bitmap = encode_chunk(&RoaringBitmap::from_iter([12, 13]))?;
+    for term in ["aa", "aa\0", "aa\u{1}", "aab"] {
+      store.put(&key.chunk_key(term, 0)?, &bitmap, budget).await?;
+      store
+        .put(&key.delta_key(3, term, 0, 12)?, &[DELTA_DELETE], budget)
+        .await?;
+    }
+    // A tombstone must not remove a hit in another term. Escaped extensions
+    // precede the unextended term in the byte order of stored keys.
+    store
+      .put(&key.delta_key(3, "aa", 0, 13)?, &[DELTA_DELETE], budget)
+      .await?;
+    store
+      .put(&key.delta_key(4, "aa\0", 0, 20)?, &[DELTA_INSERT], budget)
+      .await?;
+    for n in 0..=SCAN_PAGE {
+      store
+        .put(&key.delta_key(1, "aaz", 1, n)?, &[DELTA_INSERT], budget)
+        .await?;
+    }
+    store
+      .put(&key.delta_key(2, "aaz", 1, 0)?, &[DELTA_DELETE], budget)
+      .await?;
+    let result = gin.prefix_doc_set(&mut store, "aa", budget).await?;
+    assert_eq!(result.len(), u64::from(SCAN_PAGE) + 2);
+    assert!(result.contains(13) && result.contains(20));
+    assert!(!result.contains(12) && !result.contains(65536));
+    assert_eq!(probe.scan_li.borrow().len(), 3);
+    Ok(())
+  })
+}
+
+#[test]
+fn sparse_intersection_matches_bitmap_with_delta_and_rejects_bad_tail() -> Result<(), TestError> {
+  run(async || {
+    let cluster = MockKvCluster::new();
+    let gin = gin(952)?;
+    let key = gin.key();
+    let mut txn = begin(&cluster).await?;
+    let mut store = KvGinStore::new(&mut txn);
+    let budget = TimeoutBudget::empty();
+    let mut sparse: RoaringBitmap = (0..2048).map(|i| i * 32 + 3).collect();
+    let encoded = encode_chunk(&sparse)?;
+    assert_eq!(encoded[1], CODEC_ELIAS_FANO);
+    store
+      .put(&key.chunk_key("right", 0)?, &encoded, budget)
+      .await?;
+    for (offset, op) in [(3, DELTA_DELETE), (7, DELTA_INSERT), (11, DELTA_INSERT)] {
+      store
+        .put(&key.delta_key(2, "right", 0, offset)?, &[op], budget)
+        .await?;
+    }
+    sparse.remove(3);
+    sparse.insert(7);
+    sparse.insert(11);
+    let program = [
+      EvalOp::Lexeme("left"),
+      EvalOp::Lexeme("right"),
+      EvalOp::Intersect(2),
+    ];
+    for step in [1, 16, 32, 64, 256, 8192] {
+      let mut left: RoaringBitmap = (3..65536).step_by(step).collect();
+      left.insert(7);
+      left.remove(11);
+      left.insert(65535);
+      store
+        .put(&key.chunk_key("left", 0)?, &encode_chunk(&left)?, budget)
+        .await?;
+      let result = gin.eval_program(&mut store, &program, budget).await?;
+      let expected: Vec<_> = (&left & &sparse).iter().map(u64::from).collect();
+      assert_eq!(result.iter().collect::<Vec<_>>(), expected, "step {step}");
+    }
+    let mut invalid = vec![ROW_VERSION, CODEC_ELIAS_FANO];
+    EliasFano::from_sorted(&[3, 7, 65536])?.encode_to(&mut invalid);
+    store
+      .put(&key.chunk_key("right", 0)?, &invalid, budget)
+      .await?;
+    assert!(matches!(
+      gin.eval_program(&mut store, &program, budget).await,
+      Err(GinError::CorruptRow(_))
+    ));
+    Ok(())
+  })
+}
+
+#[test]
+fn intersection_keeps_batch_alignment_and_postfix_suffix() -> Result<(), TestError> {
+  run(async || {
+    let cluster = MockKvCluster::new();
+    let gin = gin(953)?;
+    let mut txn = begin(&cluster).await?;
+    let probe = Rc::new(Probe::new(&gin));
+    let mut store = ProbeStore::new(&mut txn, Rc::clone(&probe));
+    let budget = TimeoutBudget::empty();
+    let bitmap = encode_chunk(&RoaringBitmap::from_iter([1]))?;
+    for shard in 0..=u64::from(SCAN_PAGE) {
+      store
+        .put(&gin.key().chunk_key("left", shard)?, &bitmap, budget)
+        .await?;
+    }
+    store
+      .put(
+        &gin.key().delta_key(1, "right", u64::from(SCAN_PAGE), 1)?,
+        &[DELTA_INSERT],
+        budget,
+      )
+      .await?;
+    store
+      .put(
+        &gin.key().delta_key(1, "first", 0, 2)?,
+        &[DELTA_INSERT],
+        budget,
+      )
+      .await?;
+    let program = [
+      EvalOp::Lexeme("first"),
+      EvalOp::Lexeme("left"),
+      EvalOp::Lexeme("right"),
+      EvalOp::Intersect(2),
+      EvalOp::Union(2),
+    ];
+    let result = gin.eval_program(&mut store, &program, budget).await?;
+    assert_eq!(
+      result.iter().collect::<Vec<_>>(),
+      [2, u64::from(SCAN_PAGE) * 65536 + 1]
+    );
+    assert_eq!(probe.batch_call_cnt.get(), 2);
+    probe.truncate_batch.set(true);
+    assert!(matches!(
+      gin.eval_program(&mut store, &program, budget).await,
+      Err(GinError::BatchSize { .. })
+    ));
+    Ok(())
+  })
+}
+
+#[test]
+fn mixed_conjunction_probes_first_and_skips_only_its_own_prefix() -> Result<(), TestError> {
+  run(async || {
+    let cluster = MockKvCluster::new();
+    let gin = gin(954)?;
+    let mut txn = begin(&cluster).await?;
+    let probe = Rc::new(Probe::new(&gin));
+    let mut store = ProbeStore::new(&mut txn, Rc::clone(&probe));
+    let budget = TimeoutBudget::empty();
+    for (term, doc) in [("left", 7), ("right", 9), ("other", 19), ("wide", 7)] {
+      store
+        .put(
+          &gin.key().delta_key(1, term, 0, doc)?,
+          &[DELTA_INSERT],
+          budget,
+        )
+        .await?;
+    }
+    let query = (TsQuery::prefix("wi") & TsQuery::lexeme("left") & TsQuery::lexeme("right"))
+      | TsQuery::lexeme("other");
+    assert_eq!(gin.search(&mut store, &query, budget).await?, [19]);
+    assert_eq!(probe.batch_call_cnt.get(), 1);
+    assert_eq!(probe.scan_li.borrow().len(), 5);
+    store
+      .put(
+        &gin.key().delta_key(1, "right", 0, 7)?,
+        &[DELTA_INSERT],
+        budget,
+      )
+      .await?;
+    probe.clear();
+    assert_eq!(gin.search(&mut store, &query, budget).await?, [7, 19]);
+    assert_eq!(probe.scan_li.borrow().len(), 7);
+    for target in [0, 1, 3] {
+      let invalid = [EvalOp::Empty, EvalOp::SkipIfEmpty(target)];
+      assert!(matches!(
+        gin.eval_program(&mut store, &invalid, budget).await,
+        Err(GinError::InvalidQuery)
+      ));
+    }
+    Ok(())
+  })
 }

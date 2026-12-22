@@ -2,13 +2,14 @@
 //! byte budget and effective SSI intervals correct across pages and topology
 //! changes.
 
-use anydb_base::{ColId, OwnedDatum, next_key};
+use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
 use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{
   IsolationLevel, SqlTxnCfg, TableStore, ssi_range_bounds,
 };
 use hio::MockRuntime;
+use ordkey::next_key;
 
 mod support;
 

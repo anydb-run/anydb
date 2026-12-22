@@ -3,8 +3,9 @@
 use anydb_tuple::{
   CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, KeyBuf, MIN_COMMON_HANDLE_LEN,
   decode_common_handle_index_value, decode_i64, decode_memcmp, encode_common_handle_index_value,
-  encode_i64, encode_index_key, encode_memcmp, push_record_prefix,
+  encode_index_key, encode_memcmp, push_record_prefix,
 };
+use ordkey::encode_i64_arr;
 
 use super::TestResult;
 
@@ -14,15 +15,15 @@ const INDEX_PREFIX: &[u8] = &[0x74, 0x80, 0, 0, 0, 0, 0, 0, 1, 0x5F, 0x69];
 #[test]
 fn comparable_i64_round_trip() -> TestResult {
   for value in [i64::MIN, -1, 0, 1, i64::MAX] {
-    let encoded = encode_i64(value);
+    let encoded = encode_i64_arr(value);
     assert_eq!(decode_i64(&encoded)?, value);
   }
-  assert_eq!(encode_i64(0), [0x80, 0, 0, 0, 0, 0, 0, 0]);
+  assert_eq!(encode_i64_arr(0), [0x80, 0, 0, 0, 0, 0, 0, 0]);
   assert_eq!(
-    encode_i64(-1),
+    encode_i64_arr(-1),
     [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
   );
-  assert_eq!(encode_i64(i64::MIN), [0, 0, 0, 0, 0, 0, 0, 0]);
+  assert_eq!(encode_i64_arr(i64::MIN), [0, 0, 0, 0, 0, 0, 0, 0]);
   Ok(())
 }
 
@@ -30,7 +31,7 @@ fn comparable_i64_round_trip() -> TestResult {
 fn row_and_index_key_match_tikv() {
   let mut row = KeyBuf::new();
   push_record_prefix(&mut row, 1);
-  row.extend_from_slice(&encode_i64(1));
+  row.extend_from_slice(&encode_i64_arr(1));
   assert_eq!(
     row.as_slice(),
     &[
@@ -47,7 +48,7 @@ fn row_and_index_key_match_tikv() {
 
   let index = encode_index_key(1, 2, b"abc", None);
   let mut expected = INDEX_PREFIX.to_vec();
-  expected.extend_from_slice(&encode_i64(2));
+  expected.extend_from_slice(&encode_i64_arr(2));
   expected.extend_from_slice(b"abc");
   assert_eq!(index.as_slice(), expected.as_slice());
 }
@@ -68,7 +69,10 @@ fn clustered_index_value_layout() -> TestResult {
   let min_handle = [1_u8, 2, 3, 4];
   assert_eq!(min_handle.len(), MIN_COMMON_HANDLE_LEN);
   let min_val = encode_common_handle_index_value(&min_handle)?;
-  assert_eq!(min_val.len(), CLUSTERED_VALUE_HEAD_LEN + MIN_COMMON_HANDLE_LEN);
+  assert_eq!(
+    min_val.len(),
+    CLUSTERED_VALUE_HEAD_LEN + MIN_COMMON_HANDLE_LEN
+  );
   assert!(min_val.len() > 9);
   assert_eq!(
     decode_common_handle_index_value(&min_val)?,

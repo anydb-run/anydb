@@ -8,16 +8,14 @@
 
 use std::collections::BTreeMap;
 
-use anydb_base::{TimeoutBudget, next_key};
+use anydb_base::TimeoutBudget;
 use anydb_fts_core::TsVector;
 use anydb_index::Handle;
 use anydb_kv_spi::WriteCond;
+use ordkey::next_key;
 use roaring::RoaringBitmap;
 
-use super::{
-  ShardedGin,
-  scan::{DeltaMap, DeltaOverlay, merge_map_delta},
-};
+use super::{ShardedGin, scan::DeltaOverlay};
 use crate::{
   KvPair,
   codec::{
@@ -73,15 +71,8 @@ pub struct CompactReport {
   pub done: bool,
 }
 
-/// One accumulated delta group of a compaction page.
-struct DeltaGroup {
-  /// Escaped lexeme shared by the group.
-  escaped: Vec<u8>,
-  /// Shard owning every document of the group.
-  chunk: u64,
-  /// Merged live and dead offsets.
-  delta: DeltaOverlay,
-}
+/// Both the term and the deletion key borrow the current compaction page.
+type DeltaGroup<'a> = BTreeMap<(&'a [u8], u64), DeltaOverlay>;
 
 /// Bounds of one bounded compaction pass.
 struct CompactPass<'a> {
@@ -222,9 +213,9 @@ impl ShardedGin {
     write_li: &mut Vec<KvPair>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let doc_key = self.key.doc_key(doc_id);
-    let vector_key = self.key.doc_vector_key(doc_id);
-    let raw_li = batch_get_page(store, &[doc_key.clone(), vector_key.clone()], budget).await?;
+    let key_li = [self.key.doc_key(doc_id), self.key.doc_vector_key(doc_id)];
+    let raw_li = batch_get_page(store, &key_li, budget).await?;
+    let [doc_key, vector_key] = key_li;
     // The vector row follows the document row in the batched result order.
     if let Some(raw) = raw_li.get(1).and_then(Option::as_deref) {
       let vector = decode_vector(raw)?;
@@ -407,16 +398,16 @@ impl ShardedGin {
       report.delta_cnt += merged_key_li.len();
       if !group_li.is_empty() {
         let key_li: Vec<Vec<u8>> = group_li
-          .iter()
-          .map(|group| self.key.chunk_key_escaped(&group.escaped, group.chunk))
+          .keys()
+          .map(|&(term, shard)| self.key.chunk_key_escaped(term, shard))
           .collect::<Result<Vec<_>>>()?;
         let raw_li = batch_get_page(store, &key_li, budget).await?;
-        for ((group, chunk_key), raw_opt) in group_li.into_iter().zip(&key_li).zip(raw_li) {
+        for ((group, chunk_key), raw_opt) in group_li.into_values().zip(&key_li).zip(raw_li) {
           let (mut bitmap, existed) = match raw_opt {
             Some(raw) => (decode_chunk(&raw)?, true),
             None => (RoaringBitmap::new(), false),
           };
-          group.delta.apply(&mut bitmap);
+          group.apply(&mut bitmap);
           if bitmap.is_empty() {
             if existed {
               store.delete(chunk_key, budget).await?;
@@ -431,7 +422,7 @@ impl ShardedGin {
         }
       }
       for key in merged_key_li {
-        store.delete(&key, budget).await?;
+        store.delete(key, budget).await?;
       }
       if short || past_end(&cursor, end) {
         drained = true;
@@ -478,33 +469,25 @@ fn stage_delta(
 /// rows of generations strictly older than `current_gen` are merged and
 /// recorded in `merged_key_li` for deletion; `pending_cnt` counts the skipped
 /// active and newer rows.
-fn group_page(
+fn group_page<'a>(
   key: &GinKeySpace,
-  page: &[KvPair],
+  page: &'a [KvPair],
   current_gen: u32,
-  merged_key_li: &mut Vec<Vec<u8>>,
+  merged_key_li: &mut Vec<&'a [u8]>,
   pending_cnt: &mut usize,
-) -> Result<Vec<DeltaGroup>> {
-  let mut merged: DeltaMap = BTreeMap::new();
+) -> Result<DeltaGroup<'a>> {
+  let mut merged = DeltaGroup::new();
   for (raw_key, raw_value) in page {
-    let (row_generation, escaped, chunk, offset) = key.parse_delta(raw_key)?;
-    if row_generation >= current_gen {
+    let (generation, term, chunk, offset) = key.parse_delta(raw_key)?;
+    if generation >= current_gen {
       *pending_cnt += 1;
       continue;
     }
-    let live = decode_delta(raw_value)?;
-    merge_map_delta(&mut merged, escaped, chunk, offset, live);
-    merged_key_li.push(raw_key.clone());
+    merged
+      .entry((term, chunk))
+      .or_default()
+      .record(offset, decode_delta(raw_value)?);
+    merged_key_li.push(raw_key);
   }
-  let mut out = Vec::new();
-  for (escaped, by_chunk) in merged {
-    for (chunk, delta) in by_chunk {
-      out.push(DeltaGroup {
-        escaped: escaped.clone(),
-        chunk,
-        delta,
-      });
-    }
-  }
-  Ok(out)
+  Ok(merged)
 }

@@ -25,9 +25,9 @@ use anydb_base::{
 use anydb_catalog::ColumnMeta;
 use anydb_tuple::{
   RowFieldLen, RowKeyAad, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_bool_i64,
-  decode_comparable_f64, decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire,
-  encode_decimal_value, encode_row_layout_reserved, encode_row_layout_xmin_reserved, encode_v2_i64,
-  encode_v2_u64, encode_value_f64, row_header_len,
+  decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire, encode_decimal_value,
+  encode_row_layout_reserved, encode_row_layout_xmin_reserved, encode_v2_i64, encode_v2_u64,
+  row_header_len,
 };
 pub use decode::{
   DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row,
@@ -37,6 +37,7 @@ pub use decode::{
 use decode::{bytea_datum, int_datum, uint_datum, unpack_timestamp};
 use hipstr::LocalHipByt;
 use ipnet::IpNet;
+use ordkey::{decode_f64_arr, encode_f64_arr};
 use smallvec::SmallVec;
 use uuid::Uuid;
 
@@ -51,7 +52,7 @@ const INET_STACK_CAP: usize = 64;
 /// `write_v2_as_datum`, which expects the type-specific v2 layout rather than
 /// the v1 datum tag + payload produced by [`encode_value`]. Integers therefore
 /// use the minimal little-endian width selected by their value, floats use the
-/// eight-byte `encode_value_f64` form, and variable-length values are raw.
+/// eight-byte `encode_f64_arr` form, and variable-length values are raw.
 pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
   match value {
     OwnedDatum::Null => return Err(Error::Unsupported("null row value")),
@@ -68,10 +69,10 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
     OwnedDatum::Int128(value) => out.extend_from_slice(&value.get().to_le_bytes()),
     OwnedDatum::Uint128(value) => out.extend_from_slice(&value.get().to_le_bytes()),
     OwnedDatum::Float4(value) => {
-      out.extend_from_slice(&encode_value_f64(f64::from(*value)).to_be_bytes());
+      out.extend_from_slice(&encode_f64_arr(f64::from(*value)));
     }
     OwnedDatum::Float8(value) => {
-      out.extend_from_slice(&encode_value_f64(*value).to_be_bytes());
+      out.extend_from_slice(&encode_f64_arr(*value));
     }
     OwnedDatum::Text(value) => out.extend_from_slice(value.as_bytes()),
     OwnedDatum::Bytea(value) => out.extend_from_slice(value.as_slice()),
@@ -148,7 +149,7 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
       let chunk: [u8; 8] = raw
         .try_into()
         .map_err(|_| Error::CorruptRow("float v2 payload"))?;
-      let value = decode_comparable_f64(u64::from_be_bytes(chunk));
+      let value = decode_f64_arr(chunk);
       match pg_type {
         SqlType::Float4 | SqlType::BinaryFloat => OwnedDatum::Float4(value as f32),
         _ => OwnedDatum::Float8(value),
@@ -307,16 +308,18 @@ pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<
     | SqlType::Bit
     | SqlType::VarBit
     | SqlType::TsVector
-    | SqlType::TsQuery => Datum::Text(from_utf8(raw).map_err(|_| Error::CorruptRow("text payload"))?),
+    | SqlType::TsQuery => {
+      Datum::Text(from_utf8(raw).map_err(|_| Error::CorruptRow("text payload"))?)
+    }
     SqlType::Bpchar => Datum::Text(
       from_utf8(raw)
         .map_err(|_| Error::CorruptRow("text payload"))?
         .trim_end_matches(' '),
     ),
     SqlType::Bytea | SqlType::Raw | SqlType::Blob => Datum::Bytea(raw),
-    SqlType::Bool => {
-      Datum::Bool(decode_bool_i64(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("bool out of range"))?)
-    }
+    SqlType::Bool => Datum::Bool(
+      decode_bool_i64(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("bool out of range"))?,
+    ),
     SqlType::Int1 => Datum::Int1(
       i8::try_from(decode_v2_i64(raw)?).map_err(|_| Error::CorruptRow("int1 out of range"))?,
     ),
@@ -357,7 +360,7 @@ pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<
       let chunk: [u8; 8] = raw
         .try_into()
         .map_err(|_| Error::CorruptRow("float v2 payload"))?;
-      let value = decode_comparable_f64(u64::from_be_bytes(chunk));
+      let value = decode_f64_arr(chunk);
       match pg_type {
         SqlType::Float4 | SqlType::BinaryFloat => Datum::Float4(value as f32),
         _ => Datum::Float8(value),
@@ -376,9 +379,9 @@ pub fn decode_v2_col_borrowed<'a>(raw: &'a [u8], column: &ColumnMeta) -> Result<
       Datum::Uint128(u128::from_le_bytes(chunk).into())
     }
     SqlType::Uuid => Datum::Uuid(Uuid::from_slice(raw).map_err(|_| Error::CorruptRow("uuid"))?),
-    SqlType::Date => Datum::Date(
-      decode_date_wire(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("date day count"))?,
-    ),
+    SqlType::Date => {
+      Datum::Date(decode_date_wire(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("date day count"))?)
+    }
     SqlType::Timestamp | SqlType::TimestampTz => {
       Datum::Timestamp(unpack_timestamp(decode_v2_i64(raw)?)?)
     }

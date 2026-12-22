@@ -12,9 +12,10 @@
 use anydb_base::KeyRange;
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_tuple::{
-  ID_LEN, INDEX_PREFIX_SEP, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, decode_i64, encode_i64,
+  ID_LEN, INDEX_PREFIX_SEP, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, decode_i64,
   push_index_prefix, push_record_prefix, table_end,
 };
+use ordkey::encode_i64_arr;
 
 use crate::error::{Error, Result};
 
@@ -59,7 +60,7 @@ pub fn index_range(phys_table_id: i64, index_id: i64) -> KeyRange {
 #[inline]
 pub fn push_ssi_prefix(out: &mut Vec<u8>, phys_table_id: i64) {
   out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(phys_table_id));
+  out.extend_from_slice(&encode_i64_arr(phys_table_id));
   out.extend_from_slice(&SSI_PREFIX_SEP);
 }
 
@@ -202,7 +203,7 @@ pub(crate) fn overlaps_user_table_space(begin: &[u8], end: &[u8]) -> bool {
   }
   let mut user_start = [0_u8; 1 + ID_LEN];
   user_start[0] = TABLE_PREFIX;
-  user_start[1..].copy_from_slice(&encode_i64(FIRST_USER_PHYS_TABLE_ID));
+  user_start[1..].copy_from_slice(&encode_i64_arr(FIRST_USER_PHYS_TABLE_ID));
   let user_end = [TABLE_PREFIX + 1];
   (end.is_empty() || end > user_start.as_slice())
     && (begin.is_empty() || begin < user_end.as_slice())
@@ -215,7 +216,7 @@ pub(crate) fn is_within_table_bounds(phys_table_id: i64, begin: &[u8], end: &[u8
   }
   let mut tbl_start = [0_u8; 1 + ID_LEN];
   tbl_start[0] = TABLE_PREFIX;
-  tbl_start[1..].copy_from_slice(&encode_i64(phys_table_id));
+  tbl_start[1..].copy_from_slice(&encode_i64_arr(phys_table_id));
   let tbl_end = table_end(phys_table_id);
   begin >= tbl_start.as_slice() && end <= tbl_end.as_slice()
 }
@@ -225,7 +226,7 @@ pub(crate) fn is_within_table_bounds(phys_table_id: i64, begin: &[u8], end: &[u8
 fn table_domain_prefix(phys_table_id: i64, sep: [u8; 2]) -> [u8; PREFIX_LEN] {
   let mut out = [0_u8; PREFIX_LEN];
   out[0] = TABLE_PREFIX;
-  out[1..1 + ID_LEN].copy_from_slice(&encode_i64(phys_table_id));
+  out[1..1 + ID_LEN].copy_from_slice(&encode_i64_arr(phys_table_id));
   out[1 + ID_LEN] = sep[0];
   out[1 + ID_LEN + 1] = sep[1];
   out
@@ -290,12 +291,7 @@ fn push_domain_interval(
 }
 
 /// Pushes one raw-domain SSI interval under `prefix`.
-fn push_raw_interval(
-  out: &mut Vec<SsiInterval>,
-  prefix: &[u8],
-  lo: &[u8],
-  hi: Option<&[u8]>,
-) {
+fn push_raw_interval(out: &mut Vec<SsiInterval>, prefix: &[u8], lo: &[u8], hi: Option<&[u8]>) {
   let mut ssi_begin = Vec::with_capacity(prefix.len() + 1 + lo.len());
   ssi_begin.extend_from_slice(prefix);
   ssi_begin.push(SSI_DOMAIN_RAW);

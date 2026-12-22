@@ -17,6 +17,7 @@ use anydb_store::{
 };
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
+use ordkey::prefix_end;
 
 mod support;
 
@@ -354,7 +355,7 @@ fn mode_b_unsigned_handle_scan_tracks_the_table_epoch() -> TestResult {
     // conflicting on a disjoint handle like `Handle::Int(1)`.
     let mut begin_key = row_prefix(1024);
     begin_key.extend_from_slice(&[0x04, 0, 0, 0, 0, 0, 0, 0, 77]);
-    let end_key = anydb_base::strinc(&begin_key).ok_or("missing upper bound")?;
+    let end_key = prefix_end(&begin_key).ok_or("missing upper bound")?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
@@ -418,11 +419,7 @@ fn txn_source_marks_replication_and_pipelined_flush_blocks_savepoint() -> TestRe
     txn.commit().await?;
     let scoped = cluster.scoped_by_name("anydb")?;
     let feed = scoped.poll_cdc(HlcTs::new(0, 0), 16, None).await?;
-    assert!(
-      feed
-        .iter()
-        .any(|ev| ev.key == b"repl")
-    );
+    assert!(feed.iter().any(|ev| ev.key == b"repl"));
 
     let cluster = MockKvCluster::new();
     let mut bulk = begin(&cluster, SqlTxnCfg::new().optimistic()).await?;

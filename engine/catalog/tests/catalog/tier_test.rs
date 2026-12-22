@@ -3,8 +3,8 @@
 use std::error::Error;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, StorageEpoch, StorageTier,
-  TableId, TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, StorageEpoch, StorageTier, TableId,
+  TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
 };
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, FIRST_USER_OID, IndexKeyAttr, IndexMeta, MetaObject, OBJ_HEADER_LEN,
@@ -12,10 +12,11 @@ use anydb_catalog::{
   SchemaDiff, SchemaDiffKind, TableMeta, is_meta_key, is_system_key, node_lease_key, repl_slot_key,
   repl_snapshot_key,
 };
+use ordkey::encode_i64_arr;
 
 fn table_key(table_id: i64) -> Vec<u8> {
   let mut key = vec![b't'];
-  key.extend_from_slice(&anydb_tuple::encode_i64(table_id));
+  key.extend_from_slice(&encode_i64_arr(table_id));
   key.extend_from_slice(b"_r");
   key
 }

@@ -97,7 +97,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     for (key, raw) in pair_li {
       let Some((key_org, key_db, key_id, ..)) = parse_advisory_holder_key(&key) else {
@@ -119,7 +119,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<AdvisoryLock>> {
     let begin = advisory_holder_db_prefix(org_id, db_id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut lock_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -143,7 +143,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<(LeaseOwnerId, bool, AdvisoryLock)>> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut out = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -176,7 +176,7 @@ impl<B: KvStore> Catalog<B> {
     let id = template.id();
     let guard_key = advisory_guard_key(org_id, db_id, id);
     let begin = advisory_holder_prefix(org_id, db_id, id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let holder_key = advisory_holder_key(org_id, db_id, id, template.owner_id, shared);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
       let deadline = budget_deadline(budget)?;
@@ -330,7 +330,7 @@ impl<B: KvStore> Catalog<B> {
     let guard_key = advisory_guard_key(org_id, db_id, id);
     let holder_key = advisory_holder_key(org_id, db_id, id, owner_id, shared);
     let begin = advisory_holder_prefix(org_id, db_id, id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
       let deadline = budget_deadline(budget)?;
       let txn = self.begin_txn(budget).await?;
@@ -444,7 +444,7 @@ impl<B: KvStore> Catalog<B> {
   )> {
     let limit = limit.max(1);
     let begin = cursor.map_or_else(advisory_lock_table_prefix, <[u8]>::to_vec);
-    let end = strinc(&advisory_lock_table_prefix()).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&advisory_lock_table_prefix()).ok_or(Error::CorruptKey)?;
     let ts = self.store_ts_u64(budget).await?;
     let (pair_li, next) = self.scan_page_at(begin, end, ts, limit, budget).await?;
     let mut lock_li = Vec::with_capacity(pair_li.len());
@@ -468,7 +468,7 @@ impl<B: KvStore> Catalog<B> {
   ) -> Result<bool> {
     let guard_key = advisory_guard_key(org_id, db_id, id);
     let begin = advisory_holder_prefix(org_id, db_id, id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
       let deadline = budget_deadline(budget)?;
       let txn = self.begin_txn(budget).await?;
@@ -538,7 +538,7 @@ impl<B: KvStore> Catalog<B> {
   ) -> Result<()> {
     let guard_key = advisory_guard_key(org_id, db_id, id);
     let begin = advisory_holder_prefix(org_id, db_id, id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
       let deadline = budget_deadline(budget)?;
       let txn = self.begin_txn(budget).await?;

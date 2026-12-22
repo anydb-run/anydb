@@ -17,6 +17,7 @@ use anydb_base::{ColId, TimeoutBudget};
 use anydb_engine_spi::DestroyHost;
 use hipstr::{HipStr, LocalHipStr};
 use log::warn;
+use ordkey::next_key;
 
 use crate::error::{Error, Result};
 
@@ -566,7 +567,7 @@ impl SnapshotScan {
           }
         }
         self.previous = Some(row.key.clone());
-        self.cursor = anydb_base::next_key(&row.key);
+        self.cursor = next_key(&row.key);
         self.buf.push_back(row);
       }
       self.exhausted = page.exhausted;

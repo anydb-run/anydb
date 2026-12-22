@@ -18,7 +18,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
   ColId, Datum, JsonbDoc, JsonbRef, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum,
-  SqlDecimal, SqlType, TableId, cold_stack, strinc,
+  SqlDecimal, SqlType, TableId, cold_stack,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into};
@@ -35,6 +35,7 @@ use hipstr::{LocalHipByt, LocalHipStr};
 use ihash::{HashMap, HashSet};
 use itoa::Buffer;
 use jiff::Timestamp;
+use ordkey::prefix_end;
 use uuid::Uuid;
 
 use crate::{

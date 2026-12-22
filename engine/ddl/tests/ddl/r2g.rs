@@ -15,6 +15,7 @@ use anydb_index::Handle;
 use anydb_kv_spi::KvErr;
 use anydb_store::{TableStore, row_prefix, ssi_write_key};
 use hio::MockRuntime;
+use ordkey::encode_i64_arr;
 
 use super::common::{
   DB_ID, TestCluster, TestResult, abort_token, advance_gc, backend, begin, drained, row_a, row_n,
@@ -147,7 +148,7 @@ fn dropping_a_table_removes_every_ssi_range_epoch() -> TestResult {
     let mut key_li = Vec::new();
     for id in [1_i64, 42, 1000] {
       let mut row_key = row_prefix(meta.phys_table_id);
-      row_key.extend_from_slice(&anydb_tuple::encode_i64(id));
+      row_key.extend_from_slice(&encode_i64_arr(id));
       key_li.push(ssi_write_key(meta.phys_table_id, &row_key));
     }
     key_li.push(ssi_write_key(meta.phys_table_id, b"raw-epoch"));
@@ -179,7 +180,7 @@ fn dropping_a_table_purges_multiple_ssi_epoch_pages() -> TestResult {
     let mut key_li = Vec::new();
     for id in 0..1_100_i64 {
       let mut row_key = row_prefix(meta.phys_table_id);
-      row_key.extend_from_slice(&anydb_tuple::encode_i64(id));
+      row_key.extend_from_slice(&encode_i64_arr(id));
       let key = ssi_write_key(meta.phys_table_id, &row_key);
       catalog.put_raw(&key, &1_u64.to_be_bytes(), budget).await?;
       key_li.push(key);

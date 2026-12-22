@@ -7,9 +7,9 @@
 //! folds them into fixed `2^16`-document `roaring` shards.
 //!
 //! The engine keeps no in-memory index state. Document numbers come from the
-//! cluster-wide `anydb_autoid` sequence, [`GinStore`] is an asynchronous
+//! cluster-wide `anydb_autoid` sequence, [`store::GinStore`] is an asynchronous
 //! `!Send` RPITIT that binds directly to a [`anydb_store::SqlTxn`], and
-//! [`gin::KvGinStore`] adapts one transaction to the posting-list keyspace.
+//! [`store::KvGinStore`] adapts one transaction to the posting-list keyspace.
 //! Any number of stateless compute nodes can therefore index and query the
 //! same physical index without coordination beyond the KV store and `SYS_AUTOID`.
 //!
@@ -17,19 +17,11 @@
 //! they live in `anydb_pg_binder` and `anydb_pg_server` respectively.
 
 pub mod codec;
-mod doc_set;
-mod key;
-mod store;
-
+pub mod doc_set;
 pub mod error;
 pub mod gin;
+pub mod key;
+pub mod store;
 
 /// One owned key/value pair of a store scan.
 pub type KvPair = (Vec<u8>, Vec<u8>);
-
-pub use error::{Error, Result};
-pub use gin::{
-  CHUNK_BITS, CHUNK_DOC_CNT, CHUNK_MASK, CompactReport, DELTA_COMPACT_CNT, DocSet, GinConfig,
-  GinDocAlloc, GinDocKey, GinKeySpace, GinStore, GinWriteKey, KvGinStore, SCAN_PAGE, ScanSpan,
-  ShardedGin,
-};

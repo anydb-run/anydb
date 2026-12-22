@@ -208,7 +208,7 @@ impl<B: KvStore> Catalog<B> {
     } = holder;
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
-    let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&prefix).ok_or(Error::CorruptKey)?;
     self.drain_table_lock_pending_scope(scope, budget).await?;
     let mut cas_attempt = 0_u32;
     loop {
@@ -493,7 +493,7 @@ impl<B: KvStore> Catalog<B> {
       table_id,
     } = scope;
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
-    let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&prefix).ok_or(Error::CorruptKey)?;
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     self.drain_table_lock_pending_scope(scope, budget).await?;
     let deadline = budget_deadline(budget)?;
@@ -569,7 +569,7 @@ impl<B: KvStore> Catalog<B> {
     } = holder;
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
-    let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&prefix).ok_or(Error::CorruptKey)?;
     let mut cas_attempt = 0_u32;
     loop {
       let deadline = budget_deadline(budget)?;

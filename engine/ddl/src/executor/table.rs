@@ -1,7 +1,7 @@
 //! Table lifecycle and descriptor CAS writes.
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{OwnedDatum, TimeoutBudget, next_key, tso_physical_ms};
+use anydb_base::{OwnedDatum, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, Catalog, CatalogMutation, CatalogNameKind, ColumnMeta, Error as CatalogError,
   FIRST_USER_OID, SchemaDiffKind, TableExtList, TableMeta, autoid_key, db_key, gc_task_open_key,
@@ -12,6 +12,7 @@ use anydb_store::ssi_table_range;
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 use log::warn;
+use ordkey::next_key;
 
 use super::{
   DdlExecutor, DdlOutcome, ResetTableByte, detached_abort, is_retryable_write, table_pair_li,

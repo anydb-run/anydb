@@ -1,5 +1,5 @@
 //! r9p1 regressions: integer primary-key ranges advance typed logical values
-//! instead of truncating tagged keys through `strinc`.
+//! instead of truncating tagged keys through `prefix_end`.
 
 use anydb_base::{KeyBound, KeyRange, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -73,8 +73,6 @@ fn le_max_folds_to_the_full_scope() {
   let pruned = prune_scan(&plan.as_ref(), Some(pred), 0).expect("prune");
   assert!(pruned.full);
   assert_eq!(pruned.range_li, vec![KeyRange::all()]);
-
-
 }
 
 #[test]

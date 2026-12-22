@@ -6,7 +6,7 @@
 //! through `delete_range`. The probe is a single bounded scan, so a huge table
 //! is never read to decide its track.
 
-use anydb_base::{KeyRange as BaseKeyRange, KeyspaceCodec, TimeoutBudget, TimeoutKind, strinc};
+use anydb_base::{KeyRange as BaseKeyRange, KeyspaceCodec, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{
   CatalogMutation, gc_task_done_key, gc_task_final_keyspace_prefix, gc_task_key,
   gc_task_open_keyspace_prefix, gc_task_quarantine_key, gc_task_quarantine_keyspace_prefix,
@@ -16,6 +16,7 @@ use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvStore, KvTxn, WriteCond};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use log::warn;
+use ordkey::prefix_end;
 
 use super::{
   GC_TASK_PAGE, GcBound, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoSafePoint,
@@ -62,7 +63,7 @@ impl GcQueueTag {
   fn scan_end(self, keyspace_id: u32, bound: GcBound) -> Result<Vec<u8>> {
     if bound.min() == u64::MAX {
       let prefix = self.prefix(keyspace_id);
-      strinc(&prefix).ok_or(Error::UnsafeRange("GC task prefix has no successor"))
+      prefix_end(&prefix).ok_or(Error::UnsafeRange("GC task prefix has no successor"))
     } else {
       Ok(self.key(keyspace_id, bound.min() + 1))
     }

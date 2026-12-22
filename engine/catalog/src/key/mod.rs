@@ -17,11 +17,10 @@ mod meta;
 use core::str;
 
 use anydb_base::{KeyBound, KeyRange};
-use anydb_tuple::{
-  ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, encode_i64, push_record_prefix, table_end,
-};
+use anydb_tuple::{ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, push_record_prefix, table_end};
 pub use coord::*;
 pub use meta::*;
+use ordkey::encode_i64_arr;
 
 /// `pg_database` metadata table.
 pub const SYS_META_DB: i64 = 1;
@@ -245,7 +244,7 @@ const DDL_SHARD_LEASE_TAG: u8 = b'l';
 pub fn table_boundary(table_id: i64) -> Vec<u8> {
   let mut out = Vec::with_capacity(1 + ID_LEN);
   out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table_id));
+  out.extend_from_slice(&encode_i64_arr(table_id));
   out
 }
 

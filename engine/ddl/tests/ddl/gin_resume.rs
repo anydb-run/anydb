@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_base::{ColId, IndexId, TimeoutBudget, TimeoutKind, next_key};
+use anydb_base::{ColId, IndexId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{FIRST_USER_OID, IndexKind, IndexMeta, TableMeta};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error, GinBackfillHost, GinPage, IndexBuildReq,
@@ -12,6 +12,7 @@ use anydb_index::Handle;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortToken;
+use ordkey::next_key;
 
 use super::common::{
   RecordingSafePoint, TestCluster, TestResult, abort_token, backend, begin, call, row_n,

@@ -31,6 +31,7 @@ hio_exec = "0.2.3"
 hlc_clock.workspace = true
 ihash.workspace = true
 itoa.workspace = true
+ordkey = "0.1.0"
 thiserror.workspace = true
 
 [dependencies.anydb_base]

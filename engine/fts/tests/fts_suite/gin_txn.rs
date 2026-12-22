@@ -3,8 +3,10 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{IndexId, TimeoutBudget, TimeoutKind};
 use anydb_fts::{
-  Error as GinError,
-  gin::{GinConfig, GinKeySpace, GinStore, ShardedGin, KvGinStore},
+  error::Error as GinError,
+  gin::ShardedGin,
+  key::{GinConfig, GinKeySpace},
+  store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
 use anydb_kv_mock::spi::MockKvCluster;

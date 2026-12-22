@@ -2,12 +2,13 @@
 
 use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
-use anydb_base::{IndexId, TimeoutBudget, strinc};
+use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
+use ordkey::prefix_end;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -92,7 +93,7 @@ impl KvStore for LoggingStore {
 }
 
 async fn prefix_byte(kv: &ScopedMemKvStore, prefix: &[u8]) -> Result<u64, anydb_kv_spi::KvErr> {
-  let Some(end) = strinc(prefix) else {
+  let Some(end) = prefix_end(prefix) else {
     return Ok(0);
   };
   let pair_li = kv
@@ -201,7 +202,10 @@ fn r36b26_restart_and_repeated_tombstone_old_widths_close_usage() -> TestResult 
     let mut queue_again = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     queue_again.enqueue(node, budget).await?;
     let (queue_delta, _) = queue_again.take_usage_delta();
-    assert_eq!(queue_delta, 0, "existing delta overwrite has zero byte delta");
+    assert_eq!(
+      queue_delta, 0,
+      "existing delta overwrite has zero byte delta"
+    );
 
     let mut tombstone = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     tombstone.mark_tombstone(node, budget).await?;

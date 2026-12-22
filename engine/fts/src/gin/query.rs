@@ -1,6 +1,6 @@
 //! Boolean posting-set evaluation and handle resolution.
 
-use anydb_base::{PrefixRange, TimeoutBudget, next_key};
+use anydb_base::{PrefixRange, TimeoutBudget};
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 
@@ -9,51 +9,18 @@ use crate::{
   codec::{decode_doc, decode_vector},
   doc_set::DocSet,
   error::{Error, Result},
-  key::past_end,
-  store::{GinStore, SCAN_PAGE, batch_get_page, check_budget},
+  key::ScanSpan,
+  store::{GinStore, SCAN_PAGE, Scan, batch_get_page},
 };
 
 impl ShardedGin {
-  /// Resolves document identifiers back to their stored primary-key [`Handle`]s.
-  pub async fn resolve_handle_li(
-    &self,
-    store: &mut impl GinStore,
-    doc_id_li: &[u64],
-    budget: TimeoutBudget,
-  ) -> Result<Vec<Handle>> {
-    self.handle_li_of(store, doc_id_li, budget).await
-  }
-
   /// Every live document id of this index.
   pub async fn all_doc_set(
     &self,
     store: &mut impl GinStore,
     budget: TimeoutBudget,
   ) -> Result<DocSet> {
-    let (begin, end) = PrefixRange::new(&self.key.doc_prefix()).into_bound();
-    let mut out = DocSet::new();
-    let mut cursor = begin;
-    loop {
-      let page = store
-        .scan(&cursor, end.as_deref(), SCAN_PAGE, budget)
-        .await?;
-      let Some((last_key, _)) = page.last() else {
-        break;
-      };
-      let short = page.len() < SCAN_PAGE as usize;
-      cursor = next_key(last_key);
-      for (key, _) in page {
-        let doc_id = self
-          .key
-          .parse_doc_key(&key)
-          .ok_or(Error::CorruptRow("document key"))?;
-        out.insert(doc_id);
-      }
-      if short || past_end(&cursor, end.as_deref()) {
-        break;
-      }
-    }
-    Ok(out)
+    self.complement_doc_set(store, &DocSet::new(), budget).await
   }
 
   /// Evaluates the boolean bitmap of `query`.
@@ -90,16 +57,44 @@ impl ShardedGin {
   ) -> Result<DocSet> {
     let mut stack: Vec<DocSet> = Vec::with_capacity(op_li.len());
     let mut index = 0;
+    let mut run_end = 0;
     while let Some(&op) = op_li.get(index) {
-      if let Some((cnt, lexeme_li)) = lexeme_run(op_li, index) {
-        stack.push(self.intersect_lexeme(store, &lexeme_li, budget).await?);
-        index += cnt + 1;
-        continue;
+      if let EvalOp::Lexeme(driver) = op {
+        // Scan each run once, including the case of a wide union. A trailing
+        // intersection can cover a suffix of a longer run of literals.
+        if index >= run_end {
+          run_end = index
+            + op_li[index..]
+              .iter()
+              .take_while(|op| matches!(op, EvalOp::Lexeme(_)))
+              .count();
+        }
+        if let Some(&EvalOp::Intersect(cnt)) = op_li.get(run_end)
+          && cnt >= 2
+          && cnt == run_end - index
+        {
+          let rest = op_li[index + 1..run_end].iter().filter_map(|op| match op {
+            EvalOp::Lexeme(term) => Some(*term),
+            _ => None,
+          });
+          stack.push(self.intersect_lexeme(store, driver, rest, budget).await?);
+          index = run_end + 1;
+          continue;
+        }
       }
       match op {
         EvalOp::Intersect(0) | EvalOp::Union(0) => return Err(Error::InvalidQuery),
         EvalOp::Lexeme(lexeme) => stack.push(self.lexeme_doc_set(store, lexeme, budget).await?),
         EvalOp::Prefix(prefix) => stack.push(self.prefix_doc_set(store, prefix, budget).await?),
+        EvalOp::SkipIfEmpty(end) => {
+          if end <= index || end > op_li.len() {
+            return Err(Error::InvalidQuery);
+          }
+          if stack.last().ok_or(Error::InvalidQuery)?.is_empty() {
+            index = end;
+            continue;
+          }
+        }
         EvalOp::Empty => stack.push(DocSet::new()),
         EvalOp::All => stack.push(self.all_doc_set(store, budget).await?),
         EvalOp::Not => {
@@ -154,33 +149,18 @@ impl ShardedGin {
     excluded: &DocSet,
     budget: TimeoutBudget,
   ) -> Result<DocSet> {
-    if excluded.is_empty() {
-      return self.all_doc_set(store, budget).await;
-    }
     let (begin, end) = PrefixRange::new(&self.key.doc_prefix()).into_bound();
+    let mut scan = Scan::new(ScanSpan { begin, end });
     let mut out = DocSet::new();
-    let mut cursor = begin;
-    loop {
-      let page = store
-        .scan(&cursor, end.as_deref(), SCAN_PAGE, budget)
-        .await?;
-      let Some((last_key, _)) = page.last() else {
-        break;
-      };
-      let short = page.len() < SCAN_PAGE as usize;
-      cursor = next_key(last_key);
-      for (key, _) in page {
-        let doc_id = self
-          .key
-          .parse_doc_key(&key)
-          .ok_or(Error::CorruptRow("document key"))?;
-        if !excluded.contains(doc_id) {
-          out.insert(doc_id);
-        }
+    while let Some((key, _)) = scan.peek(store, budget).await? {
+      let doc_id = self
+        .key
+        .parse_doc_key(key)
+        .ok_or(Error::CorruptRow("document key"))?;
+      if !excluded.contains(doc_id) {
+        out.insert(doc_id);
       }
-      if short || past_end(&cursor, end.as_deref()) {
-        break;
-      }
+      scan.advance();
     }
     Ok(out)
   }
@@ -201,12 +181,11 @@ impl ShardedGin {
     // Verify one bounded page at a time: a wide `Not` candidate set never
     // holds every stored vector resident at once.
     for chunk in doc_id_li.chunks(SCAN_PAGE as usize) {
-      check_budget(budget)?;
       let key_li: Vec<Vec<u8>> = chunk
         .iter()
         .map(|&id| self.key.doc_vector_key(id))
         .collect();
-      let raw_li = store.batch_get(&key_li, budget).await?;
+      let raw_li = batch_get_page(store, &key_li, budget).await?;
       for (&doc_id, raw_opt) in chunk.iter().zip(raw_li) {
         let raw = raw_opt.ok_or(Error::CorruptRow("document vector row"))?;
         let vector = decode_vector(&raw)?;
@@ -225,37 +204,12 @@ impl ShardedGin {
     query: &TsQuery,
     budget: TimeoutBudget,
   ) -> Result<Vec<Handle>> {
-    let candidate_set = self.eval(store, query, budget).await?;
-    let doc_id_li: Vec<u64> = candidate_set.iter().collect();
-    if doc_id_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    if !query.needs_recheck() {
-      return self.handle_li_of(store, &doc_id_li, budget).await;
-    }
-    // Recheck the cheap stored vectors first, then fetch only the handles of
-    // documents that survive the exact match. Both passes stay page-bounded.
-    let mut matched_li = Vec::new();
-    for chunk in doc_id_li.chunks(SCAN_PAGE as usize) {
-      check_budget(budget)?;
-      let vector_key_li: Vec<Vec<u8>> = chunk
-        .iter()
-        .map(|&id| self.key.doc_vector_key(id))
-        .collect();
-      let vector_raw_li = store.batch_get(&vector_key_li, budget).await?;
-      for (&doc_id, vector_raw) in chunk.iter().zip(vector_raw_li) {
-        let raw = vector_raw.ok_or(Error::CorruptRow("document vector row"))?;
-        let vector = decode_vector(&raw)?;
-        if query.matches(&vector) {
-          matched_li.push(doc_id);
-        }
-      }
-    }
-    self.handle_li_of(store, &matched_li, budget).await
+    let doc_id_li = self.search(store, query, budget).await?;
+    self.resolve_handle_li(store, &doc_id_li, budget).await
   }
 
   /// Resolves document numbers to handles one bounded page at a time.
-  async fn handle_li_of(
+  pub async fn resolve_handle_li(
     &self,
     store: &mut impl GinStore,
     doc_id_li: &[u64],
@@ -263,7 +217,6 @@ impl ShardedGin {
   ) -> Result<Vec<Handle>> {
     let mut handle_li = Vec::with_capacity(doc_id_li.len());
     for chunk in doc_id_li.chunks(SCAN_PAGE as usize) {
-      check_budget(budget)?;
       let key_li: Vec<Vec<u8>> = chunk.iter().map(|&id| self.key.doc_key(id)).collect();
       let raw_li = batch_get_page(store, &key_li, budget).await?;
       for raw_opt in raw_li {
@@ -276,24 +229,6 @@ impl ShardedGin {
   }
 }
 
-/// Recognizes a run of lexemes ending in their own intersection.
-///
-/// `EvalOp` has no owned variant for a lexeme list, so the interpreter detects
-/// the pattern `Lexeme.. Intersect(n)` in place and evaluates it as one
-/// chunk-skip plan.
-fn lexeme_run<'a>(op_li: &[EvalOp<'a>], start: usize) -> Option<(usize, Vec<&'a str>)> {
-  let mut lexeme_li = Vec::new();
-  let mut index = start;
-  while let Some(EvalOp::Lexeme(lexeme)) = op_li.get(index) {
-    lexeme_li.push(*lexeme);
-    index += 1;
-  }
-  match op_li.get(index) {
-    Some(EvalOp::Intersect(cnt)) if *cnt == lexeme_li.len() && *cnt >= 2 => Some((*cnt, lexeme_li)),
-    _ => None,
-  }
-}
-
 /// One instruction of the postfix query program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalOp<'a> {
@@ -301,6 +236,8 @@ pub enum EvalOp<'a> {
   Lexeme(&'a str),
   /// Evaluate one lexeme-prefix posting set.
   Prefix(&'a str),
+  /// Skip to the given forward instruction when the current set is empty.
+  SkipIfEmpty(usize),
   /// Push the empty set.
   Empty,
   /// Push the universe of live documents.
@@ -317,7 +254,6 @@ pub enum EvalOp<'a> {
 
 /// Whether a query subtree contains any `Not` node.
 fn contains_not(query: &TsQuery) -> bool {
-  use TsQuery;
   match query {
     TsQuery::Not(_) => true,
     TsQuery::And(item_li) | TsQuery::Or(item_li) => item_li.iter().any(contains_not),
@@ -328,14 +264,42 @@ fn contains_not(query: &TsQuery) -> bool {
   }
 }
 
-/// Flattens nested conjunctions into their leaf terms.
-fn collect_and_term_li<'a>(item_li: &'a [TsQuery], out: &mut Vec<&'a TsQuery>) {
+/// Flatten a conjunction and separate subtractions in one pass.
+fn collect_and_term_li<'a>(
+  item_li: &'a [TsQuery],
+  positive: &mut Vec<&'a TsQuery>,
+  negative: &mut Vec<&'a TsQuery>,
+) {
   for item in item_li {
-    if let TsQuery::And(nested) = item {
-      collect_and_term_li(nested, out);
-    } else {
-      out.push(item);
+    match item {
+      TsQuery::And(nested) => collect_and_term_li(nested, positive, negative),
+      TsQuery::Not(inner) => negative.push(inner),
+      other => positive.push(other),
     }
+  }
+}
+
+/// Guard one complete operand, including its combining instruction. A jump
+/// preserves the empty accumulator and cannot skip a surrounding disjunction.
+fn compile_guarded<'a>(query: &'a TsQuery, combine: EvalOp<'a>, out: &mut Vec<EvalOp<'a>>) {
+  let guard = out.len();
+  out.push(EvalOp::SkipIfEmpty(0));
+  compile_query(query, out);
+  out.push(combine);
+  out[guard] = EvalOp::SkipIfEmpty(out.len());
+}
+
+fn compile_phrase<'a>(item_li: impl Iterator<Item = &'a TsQuery>, out: &mut Vec<EvalOp<'a>>) {
+  // Exclude negated terms from the candidate bound until positional recheck.
+  let mut count = 0;
+  for item in item_li.filter(|item| !contains_not(item)) {
+    compile_query(item, out);
+    count += 1;
+  }
+  match count {
+    0 => out.push(EvalOp::All),
+    1 => {}
+    n => out.push(EvalOp::Intersect(n)),
   }
 }
 
@@ -345,7 +309,6 @@ fn collect_and_term_li<'a>(item_li: &'a [TsQuery], out: &mut Vec<&'a TsQuery>) {
 /// (`Weighted`, `Phrase`) and keeps a `Not` that needs an exact recheck as the
 /// universe, exactly like the previous recursive evaluator.
 fn compile_query<'a>(query: &'a TsQuery, out: &mut Vec<EvalOp<'a>>) {
-  use TsQuery;
   match query {
     TsQuery::Lexeme(lexeme) => out.push(EvalOp::Lexeme(lexeme)),
     TsQuery::Prefix(prefix) => {
@@ -367,16 +330,9 @@ fn compile_query<'a>(query: &'a TsQuery, out: &mut Vec<EvalOp<'a>>) {
       }
     }
     TsQuery::And(item_li) => {
-      let mut flat = Vec::new();
-      collect_and_term_li(item_li, &mut flat);
       let mut positive_li = Vec::new();
       let mut negative_li = Vec::new();
-      for item in flat {
-        match item {
-          TsQuery::Not(inner) => negative_li.push(inner.as_ref()),
-          other => positive_li.push(other),
-        }
-      }
+      collect_and_term_li(item_li, &mut positive_li, &mut negative_li);
       if positive_li.is_empty() && negative_li.is_empty() {
         out.push(EvalOp::Empty);
         return;
@@ -398,22 +354,23 @@ fn compile_query<'a>(query: &'a TsQuery, out: &mut Vec<EvalOp<'a>>) {
         out.push(EvalOp::Not);
         return;
       }
-      // Selective terms first so an empty intersection short-circuits before
-      // a wide prefix or disjunction scan.
+      // Keep exact terms contiguous so mixed queries also use shard probes.
       positive_li.sort_by_key(|item| query_cost_rank(item));
-      let cnt = positive_li.len();
-      for item in &positive_li {
+      let exact = positive_li.partition_point(|item| matches!(item, TsQuery::Lexeme(_)));
+      let (first, rest) = positive_li.split_at(exact.max(1));
+      for item in first {
         compile_query(item, out);
       }
-      if cnt > 1 {
-        out.push(EvalOp::Intersect(cnt));
+      if first.len() > 1 {
+        out.push(EvalOp::Intersect(first.len()));
+      }
+      for item in rest {
+        compile_guarded(item, EvalOp::Intersect(2), out);
       }
       for inner in negative_li {
-        if inner.needs_recheck() {
-          continue;
+        if !inner.needs_recheck() {
+          compile_guarded(inner, EvalOp::Difference, out);
         }
-        compile_query(inner, out);
-        out.push(EvalOp::Difference);
       }
     }
     TsQuery::Or(item_li) => {
@@ -437,53 +394,19 @@ fn compile_query<'a>(query: &'a TsQuery, out: &mut Vec<EvalOp<'a>>) {
         out.push(EvalOp::Not);
       }
     }
-    TsQuery::Phrase(item_li) => {
-      // A negated phrase item is position-sensitive, so only the non-negated
-      // items bound the candidate set.
-      let mut compiled = 0_usize;
-      for (item, _) in item_li {
-        if contains_not(item) {
-          continue;
-        }
-        compile_query(item, out);
-        compiled += 1;
-      }
-      match compiled {
-        0 => out.push(EvalOp::All),
-        1 => {}
-        cnt => out.push(EvalOp::Intersect(cnt)),
-      }
-    }
+    TsQuery::Phrase(item_li) => compile_phrase(item_li.iter().map(|(item, _)| item), out),
     TsQuery::PhraseRange { left, right, .. } => {
-      // Distance and ordering are verified by the exact recheck; the two
-      // operands only bound the candidate set.
-      let mut compiled = 0_usize;
-      for item in [left.as_ref(), right.as_ref()] {
-        if contains_not(item) {
-          continue;
-        }
-        compile_query(item, out);
-        compiled += 1;
-      }
-      match compiled {
-        0 => out.push(EvalOp::All),
-        1 => {}
-        cnt => out.push(EvalOp::Intersect(cnt)),
-      }
+      compile_phrase([left.as_ref(), right.as_ref()].into_iter(), out)
     }
   }
 }
 
 fn query_cost_rank(query: &TsQuery) -> u8 {
-  use TsQuery;
   match query {
     TsQuery::Lexeme(_) => 0,
-    TsQuery::Weighted { query, .. } => query_cost_rank(query),
-    TsQuery::Prefix(_) => 1,
-    TsQuery::Phrase(_) => 2,
-    TsQuery::PhraseRange { .. } => 2,
-    TsQuery::Or(_) => 3,
-    TsQuery::And(_) => 3,
-    TsQuery::Not(_) => 4,
+    TsQuery::Weighted { .. } => 1,
+    TsQuery::Prefix(_) => 2,
+    TsQuery::Phrase(_) | TsQuery::PhraseRange { .. } => 3,
+    TsQuery::Or(_) | TsQuery::And(_) | TsQuery::Not(_) => 4,
   }
 }

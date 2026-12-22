@@ -8,9 +8,10 @@
 //! removed. ACL writes touch only the row they own, and the commit timestamp
 //! they return is what the CDC stream publishes to invalidate cached snapshots.
 
-use anydb_base::{EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso, next_key};
+use anydb_base::{EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogMutation;
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use ordkey::next_key;
 
 use super::{OrgMetaRecorder, OrgStore, retry_cas};
 use crate::{

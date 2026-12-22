@@ -1,6 +1,7 @@
 //! r8k5 regressions: shared strict prefix successor, in-place carry and paging.
 
-use anydb_base::{KeyBound, KeyRange, next_key, strinc, strinc_in_place};
+use anydb_base::{KeyBound, KeyRange};
+use ordkey::{next_key, prefix_end, prefix_end_in_place};
 
 fn small_keys() -> Vec<Vec<u8>> {
   let mut key_li = vec![Vec::new()];
@@ -26,7 +27,7 @@ fn r8k5_exhaustive_prefix_coverage_matches_starts_with() {
   let key_li = small_keys();
   for prefix in &key_li {
     let range = KeyRange::prefix_range(prefix);
-    let expected_end = strinc(prefix);
+    let expected_end = prefix_end(prefix);
     assert_eq!(
       range.end,
       expected_end.map_or(KeyBound::Unbounded, KeyBound::Excluded),
@@ -45,10 +46,10 @@ fn r8k5_exhaustive_prefix_coverage_matches_starts_with() {
 #[test]
 fn r8k5_in_place_successor_matches_borrowed_without_allocation() {
   for prefix in small_keys() {
-    let expected = strinc(&prefix);
+    let expected = prefix_end(&prefix);
     let mut in_place = prefix.clone();
     let capacity = in_place.capacity();
-    let changed = strinc_in_place(&mut in_place);
+    let changed = prefix_end_in_place(&mut in_place);
     assert_eq!(changed, expected.is_some(), "prefix={prefix:?}");
     assert_eq!(
       in_place,
@@ -60,7 +61,7 @@ fn r8k5_in_place_successor_matches_borrowed_without_allocation() {
 
   let mut reserved = Vec::with_capacity(32);
   reserved.extend_from_slice(&[0x61, 0xff, 0xff]);
-  assert!(strinc_in_place(&mut reserved));
+  assert!(prefix_end_in_place(&mut reserved));
   assert_eq!(reserved, vec![0x62]);
   assert_eq!(reserved.capacity(), 32);
 }
@@ -77,7 +78,7 @@ fn r8k5_single_key_successor_pages_without_gaps_or_duplicates() {
     b"b\0".to_vec(),
   ];
   let prefix = b"a".as_slice();
-  let end = strinc(prefix).expect("prefix successor");
+  let end = prefix_end(prefix).expect("prefix successor");
   assert_eq!(end, b"b".to_vec());
   assert_eq!(next_key(b"a"), b"a\0".to_vec());
   assert!(next_key(b"a") > b"a".to_vec());

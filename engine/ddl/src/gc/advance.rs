@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use anydb_base::{LeaseOwnerId, KeyspaceCodec, TimeoutBudget, next_key, strinc, tso_physical_ms};
+use anydb_base::{KeyspaceCodec, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{Catalog, GcLease, NodeLease, node_lease_prefix};
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use anydb_tuple::TABLE_PREFIX;
+use ordkey::{next_key, prefix_end};
 
 use super::{GC_TASK_PAGE, GcBound, GcDrain, GcLeaseStamp, GcQueue, GcRoute, GcRun, GcTarget, SafePointPlane};
 use crate::error::{Result, budget_deadline, hlc_to_tso_u64};
@@ -32,7 +33,7 @@ impl GcQueue {
     };
     let now_ms = tso_physical_ms(ts);
     let begin = node_lease_prefix();
-    let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
+    let end = prefix_end(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
     let mut cursor = begin;
     let mut oldest: Option<u64> = None;
     loop {
@@ -293,7 +294,7 @@ async fn collect_ssi_node_proof_in_txn<T: KvTxn>(
   let ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(ts);
   let begin = node_lease_prefix();
-  let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
+  let end = prefix_end(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
   let mut cursor = begin;
   let mut lease_li = Vec::new();
   loop {

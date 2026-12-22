@@ -19,13 +19,13 @@ anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
 anydb_pg_server.workspace = true
 anydb_engine_spi.workspace = true
-anydb_tuple.workspace = true
 anydb_net.workspace = true
 anydb_pg_engine = { workspace = true, features = ["builtin_all", "pg_abi"] }
 anydb_runtime.workspace = true
 anydb_kv_spi.workspace = true
 hio_sync.workspace = true
 hio = { workspace = true, features = ["tcp", "tls", "idle", "proc", "mock"] }
+anydb_catalog.workspace = true
 
 [dev-dependencies]
 anydb_srv.workspace = true
@@ -38,7 +38,6 @@ anydb_kv_mock.workspace = true
 anydb_runtime_mock.workspace = true
 
 anydb_autoid.workspace = true
-anydb_catalog.workspace = true
 anydb_pg_repl.workspace = true
 anydb_plan.workspace = true
 anydb_sql_dialect.workspace = true
@@ -48,3 +47,4 @@ hio_conn = "0.1.0"
 hlc_clock.workspace = true
 hio_exec = "0.2.3"
 hio_slab = "0.2.1"
+anydb_tuple.workspace = true

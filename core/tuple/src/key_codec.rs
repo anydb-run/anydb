@@ -4,7 +4,7 @@
 //! carries the API v2 keyspace prefix: the single prefix choke point is
 //! `kv/tikv`, which reuses [`anydb_base::KeyspaceId`].
 
-use anydb_base::strinc;
+use ordkey::{decode_i64_arr, encode_i64_arr, prefix_end};
 use smallvec::{Array, SmallVec};
 
 use crate::error::{Error, Result};
@@ -97,8 +97,6 @@ pub const INDEX_PREFIX_SEP: [u8; 2] = *b"_i";
 pub const ID_LEN: usize = 8;
 /// Width of `b't' || table_id || separator`.
 pub const PREFIX_LEN: usize = 1 + ID_LEN + 2;
-/// Sign bit flipped by the TiKV comparable integer encoding.
-pub const SIGN_MARK: u64 = 1 << 63;
 /// Width of an `IntHandle`.
 pub const INT_HANDLE_LEN: usize = 8;
 
@@ -136,7 +134,6 @@ pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
 /// precedes strict unique common-handle entries.
 pub const CLUSTERED_NON_UNIQUE_INDEX_VALUE: [u8; 3] = [0, INDEX_VERSION_FLAG, INDEX_VERSION];
 
-
 /// Bytes per memcomparable group.
 pub(crate) const ENC_GROUP_SIZE: usize = 8;
 /// Marker stored after a full memcomparable group.
@@ -144,35 +141,34 @@ pub(crate) const ENC_MARKER: u8 = 0xFF;
 /// Width of one memcomparable group including its marker.
 pub(crate) const ENC_GROUP_LEN: usize = ENC_GROUP_SIZE + 1;
 
-/// Encodes a signed integer in TiKV comparable form: the sign bit is flipped
-/// and the result is big-endian.
-#[inline]
-pub fn encode_i64(value: i64) -> [u8; ID_LEN] {
-  ((value as u64) ^ SIGN_MARK).to_be_bytes()
-}
-
 /// Decodes a TiKV comparable signed integer from the first eight bytes.
 #[inline]
 pub fn decode_i64(raw: &[u8]) -> Result<i64> {
-  let chunk = raw.get(..ID_LEN).ok_or(Error::ShortKey("comparable i64"))?;
-  let mut buf = [0_u8; ID_LEN];
-  buf.copy_from_slice(chunk);
-  Ok((u64::from_be_bytes(buf) ^ SIGN_MARK) as i64)
+  let bytes = raw.first_chunk().ok_or(Error::ShortKey("comparable i64"))?;
+  Ok(decode_i64_arr(*bytes))
 }
 
-/// Appends `b't' || encode_i64(table_id) || b"_r"` to `out`.
+/// Fixed record prefix for both static system tables and runtime table IDs.
+pub const fn record_prefix_arr(table_id: i64) -> [u8; PREFIX_LEN] {
+  let mut out = [TABLE_PREFIX; PREFIX_LEN];
+  let (_, rest) = out.split_at_mut(1);
+  let (id, sep) = rest.split_at_mut(ID_LEN);
+  id.copy_from_slice(&encode_i64_arr(table_id));
+  sep.copy_from_slice(&RECORD_PREFIX_SEP);
+  out
+}
+
+/// Appends a table record prefix to a tuple buffer.
 pub fn push_record_prefix<B: TupleBuf>(out: &mut B, table_id: i64) {
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table_id));
-  out.extend_from_slice(&RECORD_PREFIX_SEP);
+  out.extend_from_slice(&record_prefix_arr(table_id));
 }
 
 /// Appends `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id)`.
 pub fn push_index_prefix<B: TupleBuf>(out: &mut B, table_id: i64, index_id: i64) {
   out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(table_id));
+  out.extend_from_slice(&encode_i64_arr(table_id));
   out.extend_from_slice(&INDEX_PREFIX_SEP);
-  out.extend_from_slice(&encode_i64(index_id));
+  out.extend_from_slice(&encode_i64_arr(index_id));
 }
 
 /// Builds `b't' || encode_i64(table_id) || b"_i" || encode_i64(index_id) ||
@@ -226,12 +222,13 @@ pub fn encode_common_handle_index_value(handle: &[u8]) -> Result<KeyBuf> {
 /// Enforces the exact header, declared length within
 /// `[MIN_COMMON_HANDLE_LEN, u16::MAX]`, no truncation and no trailing bytes.
 pub fn decode_common_handle_index_value(raw: &[u8]) -> Result<&[u8]> {
-  let (&head, body) = raw
-    .split_first_chunk::<CLUSTERED_VALUE_HEAD_LEN>()
-    .ok_or(Error::InvalidLength {
-      kind: "clustered index value",
-      actual: raw.len(),
-    })?;
+  let (&head, body) =
+    raw
+      .split_first_chunk::<CLUSTERED_VALUE_HEAD_LEN>()
+      .ok_or(Error::InvalidLength {
+        kind: "clustered index value",
+        actual: raw.len(),
+      })?;
   let [b0, b1, b2, b3, len_hi, len_lo] = head;
   if let Some(&bad) = [b0, b1, b2, b3]
     .iter()
@@ -272,7 +269,7 @@ pub fn table_end(table_id: i64) -> Vec<u8> {
     Some(next) => {
       let mut out = Vec::with_capacity(1 + ID_LEN);
       out.push(TABLE_PREFIX);
-      out.extend_from_slice(&encode_i64(next));
+      out.extend_from_slice(&encode_i64_arr(next));
       out
     }
     None => vec![TABLE_PREFIX + 1],
@@ -296,15 +293,15 @@ pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
   }
   let (sep, rest) = tail.split_at_checked(2)?;
   if sep == RECORD_PREFIX_SEP {
-    return rest.is_empty().then(|| strinc(start)).flatten();
+    return rest.is_empty().then(|| prefix_end(start)).flatten();
   }
   if sep == INDEX_PREFIX_SEP {
     let (index_raw, after_index) = rest.split_at_checked(ID_LEN)?;
     decode_i64(index_raw).ok()?;
-    return after_index.is_empty().then(|| strinc(start)).flatten();
+    return after_index.is_empty().then(|| prefix_end(start)).flatten();
   }
   if sep == *b"_s" {
-    return strinc(start);
+    return prefix_end(start);
   }
   None
 }

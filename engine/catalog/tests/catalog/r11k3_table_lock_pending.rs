@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso, strinc};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::{
   Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, parse_table_lock_holder_key,
   table_lock_guard_key, table_lock_holder_prefix,
@@ -15,6 +15,7 @@ use anydb_kv_spi::{
 };
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
+use ordkey::prefix_end;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -112,7 +113,9 @@ impl KvTxn for HookTxn {
   async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
     if self.client.fail_release_get.get() && key == self.client.release_key.as_slice() {
       self.client.fail_release_get.set(false);
-      return Err(KvErr::Unavailable("injected table-lock cleanup failure".into()));
+      return Err(KvErr::Unavailable(
+        "injected table-lock cleanup failure".into(),
+      ));
     }
     self.inner.get(key, deadline).await
   }
@@ -185,7 +188,9 @@ impl KvStore for HookClient {
   ) -> KvResult<Option<Vec<u8>>> {
     if self.fail_release_get.get() && key == self.release_key.as_slice() {
       self.fail_release_get.set(false);
-      return Err(KvErr::Unavailable("injected table-lock cleanup failure".into()));
+      return Err(KvErr::Unavailable(
+        "injected table-lock cleanup failure".into(),
+      ));
     }
     self.inner.get(key, read_ts, deadline).await
   }
@@ -248,7 +253,7 @@ async fn holder_keys_for(
   budget: TimeoutBudget,
 ) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
   let begin = table_lock_holder_prefix(scope.org_id, scope.db_id, scope.table_id);
-  let end = strinc(&begin).ok_or("missing holder prefix end")?;
+  let end = prefix_end(&begin).ok_or("missing holder prefix end")?;
   let t = catalog.backend().begin(None).await?.start_ts();
   let ts = Tso::compose(t.physical_ms, u64::from(t.logical))?.get();
   let (rows, _) = catalog.scan_page_at(begin, end, ts, 64, budget).await?;

@@ -13,9 +13,10 @@ use anydb_index::{
   Maintainer, Row, ScalarValue,
 };
 use anydb_tuple::{
-  CLUSTERED_NON_UNIQUE_INDEX_VALUE, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE, encode_i64,
-  encode_key, encode_value, push_index_prefix,
+  CLUSTERED_NON_UNIQUE_INDEX_VALUE, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE, encode_key,
+  encode_value, push_index_prefix,
 };
+use ordkey::encode_i64_arr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestError = Box<dyn error::Error>;
@@ -46,7 +47,7 @@ fn expected_tail(handle: &Handle) -> Vec<u8> {
   match handle {
     Handle::Int(value) => {
       let mut out = vec![INT_TAG];
-      out.extend_from_slice(&encode_i64(*value));
+      out.extend_from_slice(&encode_i64_arr(*value));
       out
     }
     Handle::Common(raw) => raw.clone(),
@@ -91,7 +92,10 @@ fn row_with(key: OwnedDatum, label: &'static str) -> Row {
 }
 
 fn non_unique_spec(handle_kind: HandleKind) -> IndexSpec {
-  IndexSpec::new(OrgId::new(1), PHYS_TABLE, IndexId::new(INDEX_ID),
+  IndexSpec::new(
+    OrgId::new(1),
+    PHYS_TABLE,
+    IndexId::new(INDEX_ID),
     vec![ColId::new(1)],
   )
   .with_handle_kind(handle_kind)
@@ -122,7 +126,7 @@ fn r11k8_non_unique_key_tail_bytes_for_int_extremes_and_common_handle() -> TestR
     assert_eq!(entry.value, NON_UNIQUE_INDEX_VALUE.to_vec());
     let tail = &entry.key[entry.key.len() - 9..];
     assert_eq!(tail[0], INT_TAG);
-    assert_eq!(&tail[1..], &encode_i64(value));
+    assert_eq!(&tail[1..], &encode_i64_arr(value));
     let decoded = spec_int.decode(&entry)?;
     assert_eq!(decoded.key_li, vec![ScalarValue::Int(7)]);
     assert_eq!(decoded.handle, handle);

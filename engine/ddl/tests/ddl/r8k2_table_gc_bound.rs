@@ -1,6 +1,6 @@
 //! r8k2: trailing-0xFF table ids must not truncate the GC range bound.
 
-use anydb_base::{ColId, KeyspaceCodec, TimeoutBudget, Tso, strinc};
+use anydb_base::{ColId, KeyspaceCodec, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogMutation, TableMeta, commit_mutation_li, gc_task_key};
 use anydb_cdc::tso_to_hlc;
 use anydb_ddl::{
@@ -11,6 +11,7 @@ use anydb_index::Handle;
 use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_store::TableStore;
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 use super::common::{
   DB_ID, SCHEMA_ID, TestCluster, TestResult, abort_token, advance_gc, arm_gc_lease, backend,
@@ -234,7 +235,7 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
     let physical = codec.pack_key(&key);
     let ts = cluster.tso_one().await?;
     let (start, end) = table_range(1279);
-    let truncated = strinc(&start).ok_or("trailing 0xFF has no strinc")?;
+    let truncated = prefix_end(&start).ok_or("trailing 0xFF has no prefix_end")?;
     assert!(validate_range(&start, &truncated, 1024).is_err());
     assert!(validate_range(&start, b"u", 1024).is_err());
 

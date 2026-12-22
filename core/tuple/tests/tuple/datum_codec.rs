@@ -4,9 +4,10 @@ use std::borrow::Cow;
 
 use anydb_base::Error as AnydbBaseError;
 use anydb_tuple::{
-  Error, KeyDatum, VectorFloat32Ref, decode_bool_i64, decode_comparable_f64, decode_key,
-  decode_value, encode_key, encode_key_li, encode_value,
+  Error, KeyDatum, VectorFloat32Ref, decode_bool_i64, decode_key, decode_value, encode_key,
+  encode_key_li, encode_value,
 };
+use ordkey::decode_f64_arr;
 
 use super::TestResult;
 
@@ -97,7 +98,7 @@ fn float_order_matches_postgres_nan() -> TestResult {
   assert_eq!(&negative_key[1..], &encoded_li[6][1..]);
   let mut nan_raw = [0_u8; 8];
   nan_raw.copy_from_slice(&encoded_li[6][1..]);
-  let decoded = decode_comparable_f64(u64::from_be_bytes(nan_raw));
+  let decoded = decode_f64_arr(nan_raw);
   assert!(decoded.is_nan());
   assert!(decoded.is_sign_positive());
   assert!(encoded_li[6] > encoded_li[5]);
@@ -348,4 +349,20 @@ fn decode_bool_i64_accepts_only_zero_and_one() {
   for bad in [-1_i64, 2, i64::MIN, i64::MAX] {
     assert_eq!(decode_bool_i64(bad), None, "bad={bad}");
   }
+}
+
+#[test]
+fn vector_key_rejects_noncanonical_negative_zero() -> TestResult {
+  let mut key = Vec::new();
+  encode_key(
+    &KeyDatum::Vector(VectorFloat32Ref::from_f32(&[-0.0])?),
+    &mut key,
+  )?;
+  decode_key(&mut key.as_slice())?;
+  key[1..5].copy_from_slice(&ordkey::encode_f32_arr(-0.0));
+  assert!(matches!(
+    decode_key(&mut key.as_slice()),
+    Err(Error::InvalidLength { .. })
+  ));
+  Ok(())
 }

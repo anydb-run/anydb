@@ -1,17 +1,15 @@
 //! Fixtures shared by the CDC pipeline integration tests.
 
 use anydb_base::Tso;
+use anydb_catalog::table_prefix_with;
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, hlc_to_tso};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_kv_spi::{CdcSource, KvErr, KvStore, KvTxn};
-use anydb_tuple::encode_i64;
 use hlc_clock::HlcTs;
 
 /// Builds a row key under a fixed physical table.
 pub fn row_key(handle: &[u8]) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(1024));
-  key.extend_from_slice(b"_r");
+  let mut key = table_prefix_with(1024, handle.len());
   key.extend_from_slice(handle);
   key
 }

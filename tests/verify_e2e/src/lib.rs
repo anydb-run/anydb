@@ -11,11 +11,11 @@ use std::{
 };
 
 use anydb_base::{PgDiag, TimeoutBudget};
+use anydb_catalog::table_prefix_with;
 use anydb_kv_spi::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::Error as EngineError;
-use anydb_tuple::encode_i64;
 use hio::{MockRuntime, current_net_core, tcp::TcpStream};
 use hio_sync::AbortSource;
 
@@ -118,9 +118,7 @@ pub fn pg_error(diag: Box<PgDiag>) -> VerifyError {
 /// Builds one logical table row key `t<table>_r<handle>`.
 #[must_use]
 pub fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(table));
-  key.extend_from_slice(b"_r");
+  let mut key = table_prefix_with(table, handle.len());
   key.extend_from_slice(handle);
   key
 }

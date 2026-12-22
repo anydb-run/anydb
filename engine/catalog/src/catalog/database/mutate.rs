@@ -211,7 +211,7 @@ impl<B: KvStore> Catalog<B> {
     expect_present: bool,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let mut attempt = 0_u32;
     loop {
       let deadline = budget_deadline(budget)?;

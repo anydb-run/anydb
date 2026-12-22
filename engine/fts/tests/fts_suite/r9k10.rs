@@ -2,7 +2,11 @@
 //! only folds closed generations.
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_fts::gin::{DELTA_COMPACT_CNT, GinConfig, GinStore, ShardedGin, KvGinStore};
+use anydb_fts::{
+  gin::{ShardedGin, write::DELTA_COMPACT_CNT},
+  key::GinConfig,
+  store::{GinStore, KvGinStore},
+};
 use anydb_fts_core::TsQuery;
 use anydb_kv_mock::spi::MockKvCluster;
 

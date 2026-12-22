@@ -3,10 +3,11 @@
 use core::cmp::Reverse;
 use std::{collections::BinaryHeap, rc::Rc};
 
-use anydb_base::{TimeoutBudget, next_key, strinc};
+use anydb_base::TimeoutBudget;
 use anydb_kv_spi::{KvStore, KvTxn};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ordkey::{next_key, prefix_end};
 
 use super::{KvHnswIndex, NodeData, ReadCtx, SCAN_PAGE};
 use crate::{
@@ -436,7 +437,7 @@ impl<B: KvStore> KvHnswIndex<B> {
         break;
       };
       let prefix = self.adjacency_level_prefix(level_u8);
-      let end = strinc(&prefix).unwrap_or_default();
+      let end = prefix_end(&prefix).unwrap_or_default();
       let mut cursor = prefix.clone();
       let mut best: Option<u64> = None;
       loop {
@@ -512,7 +513,7 @@ impl<B: KvStore> KvHnswIndex<B> {
     ctx: ReadCtx<'_>,
   ) -> Result<(HashSet<u64>, Vec<(u64, f64)>)> {
     let prefix = self.delta_prefix();
-    let end = strinc(&prefix).unwrap_or_default();
+    let end = prefix_end(&prefix).unwrap_or_default();
     let mut cursor = prefix.clone();
     let mut pending_set: HashSet<u64> = HashSet::new();
     let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k.saturating_add(1));
@@ -585,9 +586,7 @@ impl<B: KvStore> KvHnswIndex<B> {
 fn prefers_node(node: u64, level: usize, best: Option<(u64, usize)>) -> bool {
   match best {
     None => true,
-    Some((best_id, best_level)) => {
-      level > best_level || (level == best_level && node < best_id)
-    }
+    Some((best_id, best_level)) => level > best_level || (level == best_level && node < best_id),
   }
 }
 

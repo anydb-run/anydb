@@ -1,4 +1,5 @@
-use anydb_base::{KeyBound, KeyRange, strinc};
+use anydb_base::{KeyBound, KeyRange};
+use ordkey::prefix_end;
 
 #[test]
 fn prefix_range_stops_at_the_successor() {
@@ -17,7 +18,7 @@ fn all_ff_prefix_reaches_the_keyspace_edge() {
   assert!(matches!(range.end, KeyBound::Unbounded));
   assert!(range.contains(&[0xFF, 0xFF, 0x01]));
   assert!(!range.contains(&[0xFE, 0xFF, 0xFF]));
-  assert_eq!(strinc(&[0xFF, 0xFF]), None);
+  assert_eq!(prefix_end(&[0xFF, 0xFF]), None);
 }
 
 #[test]
@@ -29,10 +30,10 @@ fn empty_prefix_spans_everything() {
 }
 
 #[test]
-fn strinc_increments_the_last_non_ff_byte() {
-  assert_eq!(strinc(&[0x01, 0xFF]), Some(vec![0x02]));
-  assert_eq!(strinc(&[]), None);
-  assert_eq!(strinc(&[0xFF]), None);
+fn prefix_end_increments_the_last_non_ff_byte() {
+  assert_eq!(prefix_end(&[0x01, 0xFF]), Some(vec![0x02]));
+  assert_eq!(prefix_end(&[]), None);
+  assert_eq!(prefix_end(&[0xFF]), None);
 }
 
 #[test]

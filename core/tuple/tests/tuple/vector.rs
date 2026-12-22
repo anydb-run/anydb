@@ -93,7 +93,7 @@ fn distance_kernel_matches_tikv() -> TestResult {
   assert_eq!(l2.powi(2), 25.0);
   assert_eq!(left.inner_product(right)?, 16.0);
   assert_eq!(left.negative_inner_product(right)?, -16.0);
-  assert!((left.l2_norm() - 5.0_f64.sqrt()).abs() < f64::EPSILON);
+  assert!((left.l2_norm()? - 5.0_f64.sqrt()).abs() < f64::EPSILON);
   assert_eq!(left.dim(), 2);
   Ok(())
 }
@@ -118,5 +118,17 @@ fn dimension_mismatch_is_rejected() -> TestResult {
     left.l2_distance(right),
     Err(Error::VectorDimMismatch { left: 1, right: 2 })
   ));
+  Ok(())
+}
+
+#[test]
+fn unaligned_dot_keeps_pushdown_reduction_order() -> TestResult {
+  let mut raw = vec![0];
+  VectorFloat32::from_f32(&[33_554_432.0, 1.0, -33_554_432.0, 1.0])?.encode(&mut raw);
+  let mut cursor = &raw[1..];
+  let left = VectorFloat32Ref::decode(&mut cursor)?;
+  let right = VectorFloat32Ref::from_f32(&[1.0; 4])?;
+  assert_eq!(left.inner_product(right)?, 1.0);
+  assert_eq!(right.l2_norm()?, 2.0);
   Ok(())
 }

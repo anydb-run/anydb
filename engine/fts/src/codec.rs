@@ -38,12 +38,11 @@ pub fn encode_chunk(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
     let sorted: Vec<u64> = bitmap.iter().map(u64::from).collect();
     let ef =
       EliasFano::from_sorted(&sorted).map_err(|_| Error::CorruptRow("eliasfano encode input"))?;
-    let ef_bytes = ef.to_bytes();
-    if ef_bytes.len() < roaring_size {
-      let mut out = Vec::with_capacity(2 + ef_bytes.len());
+    if ef.bytes() < roaring_size {
+      let mut out = Vec::with_capacity(2 + ef.bytes());
       out.push(ROW_VERSION);
       out.push(CODEC_ELIAS_FANO);
-      out.extend_from_slice(&ef_bytes);
+      ef.encode_to(&mut out);
       return Ok(out);
     }
   }
@@ -56,6 +55,19 @@ pub fn encode_chunk(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
 
 /// Decodes one compressed posting shard.
 pub fn decode_chunk(raw: &[u8]) -> Result<RoaringBitmap> {
+  match posting(raw)? {
+    Posting::Bitmap(bitmap) => Ok(bitmap),
+    Posting::Sparse(ef) => Ok(ef.iter().map(|doc| doc as u32).collect()),
+  }
+}
+
+enum Posting<'a> {
+  Bitmap(RoaringBitmap),
+  Sparse(EliasFanoRef<'a>),
+}
+
+/// Validate the full row even when only one offset will be probed.
+fn posting(raw: &[u8]) -> Result<Posting<'_>> {
   let (codec, body) = version_and_codec(raw, "posting shard")?;
   match codec {
     CODEC_ROARING => {
@@ -64,29 +76,77 @@ pub fn decode_chunk(raw: &[u8]) -> Result<RoaringBitmap> {
       if !rest.is_empty() {
         return Err(Error::CorruptRow("posting shard trailing bytes"));
       }
-      if bitmap
-        .max()
-        .is_some_and(|max| u64::from(max) >= CHUNK_DOC_CNT)
-      {
-        return Err(Error::CorruptRow("posting shard document offset"));
-      }
-      Ok(bitmap)
+      check_offset(bitmap.max().map(u64::from))?;
+      Ok(Posting::Bitmap(bitmap))
     }
     CODEC_ELIAS_FANO => {
       let ef =
         EliasFanoRef::from_bytes(body).map_err(|_| Error::CorruptRow("eliasfano posting shard"))?;
-      let mut bitmap = RoaringBitmap::new();
-      for doc in ef.iter() {
-        if doc >= CHUNK_DOC_CNT {
-          return Err(Error::CorruptRow("posting shard document offset"));
-        }
-        bitmap.insert(doc as u32);
-      }
-      Ok(bitmap)
+      // from_bytes validates monotonicity, so the last offset bounds every cast.
+      check_offset(ef.max_val())?;
+      Ok(Posting::Sparse(ef))
     }
-    CODEC_ROARING_TF | CODEC_BLOCK_MAX => Err(Error::UnsupportedCodec(codec)),
     _ => Err(Error::UnsupportedCodec(codec)),
   }
+}
+
+fn check_offset(max: Option<u64>) -> Result<()> {
+  if max.is_some_and(|offset| offset >= CHUNK_DOC_CNT) {
+    return Err(Error::CorruptRow("posting shard document offset"));
+  }
+  Ok(())
+}
+
+/// Intersect a stored shard without expanding sparse postings into a second bitmap.
+pub(crate) fn intersect_chunk(candidate: &mut RoaringBitmap, raw: &[u8]) -> Result<()> {
+  match posting(raw)? {
+    Posting::Bitmap(bitmap) => *candidate &= bitmap,
+    Posting::Sparse(ef) => *candidate = intersect_sparse(candidate, ef),
+  }
+  Ok(())
+}
+
+fn intersect_sparse(candidate: &RoaringBitmap, ef: EliasFanoRef<'_>) -> RoaringBitmap {
+  // A select-index seek costs several sequential comparisons. Use it only
+  // when there are enough postings to skip per surviving candidate.
+  const SEEK_RATIO: u64 = 8;
+  let count = candidate.len();
+  let len = ef.len() as u64;
+  if count > len {
+    return ef
+      .iter()
+      .map(|x| x as u32)
+      .filter(|&x| candidate.contains(x))
+      .collect();
+  }
+  let mut out = RoaringBitmap::new();
+  let mut it = candidate.iter();
+  if count <= len / SEEK_RATIO {
+    while let Some(x) = it.next() {
+      let Some((_, next)) = ef.next_geq(u64::from(x)) else {
+        break;
+      };
+      if next == u64::from(x) {
+        out.insert(x);
+      } else {
+        it.advance_to(next as u32);
+      }
+    }
+  } else {
+    let mut current = it.next();
+    for doc in ef.iter() {
+      let x = doc as u32;
+      while current.is_some_and(|v| v < x) {
+        current = it.next();
+      }
+      let Some(v) = current else { break };
+      if v == x {
+        out.insert(x);
+        current = it.next();
+      }
+    }
+  }
+  out
 }
 
 /// Encodes one stored `tsvector`.

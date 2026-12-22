@@ -75,7 +75,7 @@ fn extreme_integer_equality_ranges_stay_finite() {
 #[test]
 fn uint128_max_equality_range_keeps_a_finite_bound() {
   // `u128::MAX` encodes as an all-`0xFF` tail; the datum tag in front keeps a
-  // finite `strinc` successor, so the range must not degrade to unbounded.
+  // finite `prefix_end` successor, so the range must not degrade to unbounded.
   let mut plan = PlanIr::new();
   let col = column(&mut plan, SqlType::Uint128);
   let bound = expr(

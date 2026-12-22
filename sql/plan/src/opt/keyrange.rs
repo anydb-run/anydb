@@ -3,10 +3,11 @@
 use core::{cmp::Ordering, mem};
 use std::{borrow::Cow, str};
 
-use anydb_base::{Datum, KeyBound, KeyRange, SqlType, strinc};
+use anydb_base::{Datum, KeyBound, KeyRange, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue};
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
-use anydb_tuple::{INT_TAG, UINT_TAG, decode_i64, encode_i64, encode_key};
+use anydb_tuple::{INT_TAG, UINT_TAG, decode_i64, encode_key};
+use ordkey::{encode_i64_arr, prefix_end};
 
 mod extract;
 mod value;
@@ -212,7 +213,7 @@ pub enum ColumnRange {
 /// Advances one encoded key column the way a strict endpoint must.
 ///
 /// Integer columns advance in their logical domain and re-encode, so a tagged
-/// key whose payload ends in `0xFF` is never truncated by `strinc`. Other
+/// key whose payload ends in `0xFF` is never truncated by `prefix_end`. Other
 /// key-column encodings advance to their memcomparable prefix successor.
 pub fn key_successor(col_ty: SqlType, key: &[u8]) -> Option<Vec<u8>> {
   if is_int_type(col_ty) {
@@ -226,7 +227,7 @@ pub fn key_successor(col_ty: SqlType, key: &[u8]) -> Option<Vec<u8>> {
     let next = value.checked_add(1)?;
     let mut out = Vec::with_capacity(FIXED_KEY_LEN);
     out.push(INT_TAG);
-    out.extend_from_slice(&encode_i64(next));
+    out.extend_from_slice(&encode_i64_arr(next));
     return Some(out);
   }
   if is_uint_type(col_ty) {
@@ -248,7 +249,7 @@ pub fn key_successor(col_ty: SqlType, key: &[u8]) -> Option<Vec<u8>> {
       .then(|| next_fixed_tail_key(key))
       .flatten();
   }
-  strinc(key)
+  prefix_end(key)
 }
 
 /// Builds the canonical bounds of one comparison over an already-encoded key
@@ -296,7 +297,7 @@ pub fn int_handle_successor(key: &[u8]) -> Option<Vec<u8>> {
   }
   let value = decode_i64(key).ok()?;
   let next = value.checked_add(1)?;
-  Some(encode_i64(next).to_vec())
+  Some(encode_i64_arr(next).to_vec())
 }
 
 /// Relationship between a `LIKE` pattern's literal prefix and its match set.
@@ -397,7 +398,7 @@ pub fn like_column_range(pattern: &str, encode: impl Fn(&[u8]) -> Option<Vec<u8>
   let Some(lower) = encode(prefix.as_bytes()) else {
     return LikeRange::Unprunable;
   };
-  let upper = strinc(prefix.as_bytes()).and_then(|next| encode(&next));
+  let upper = prefix_end(prefix.as_bytes()).and_then(|next| encode(&next));
   let exact = exact && upper.is_some();
   let begin = KeyBound::Included(lower);
   let end = upper.map_or(KeyBound::Unbounded, KeyBound::Excluded);

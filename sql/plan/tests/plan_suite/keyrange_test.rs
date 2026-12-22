@@ -2,13 +2,14 @@
 
 use std::borrow::Cow;
 
-use anydb_base::{SqlType, strinc};
+use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   ExprTy, PlanIr,
   opt::{literal_key_bytes, prune_scan},
 };
 use anydb_tuple::{INT_TAG, KeyDatum, UINT_TAG, encode_key};
+use ordkey::prefix_end;
 
 fn expr(plan: &mut PlanIr, node: ExprNode, sql_type: SqlType, nullable: bool) -> ExprId {
   plan
@@ -59,7 +60,7 @@ fn like_prefix_upper_bound_includes_longer_matches() {
     "prefix range must admit longer matches"
   );
   let end = range.end.as_key().expect("bounded end");
-  assert!(strinc(b"abc").is_some_and(|next| !end.is_empty() && next.len() <= end.len()));
+  assert!(prefix_end(b"abc").is_some_and(|next| !end.is_empty() && next.len() <= end.len()));
 }
 
 #[test]

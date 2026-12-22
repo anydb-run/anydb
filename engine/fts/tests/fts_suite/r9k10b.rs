@@ -3,9 +3,11 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
-  Error as GinError,
   codec::{DELTA_DELETE, DELTA_INSERT, decode_delta},
-  gin::{GinConfig, GinStore, ShardedGin, KvGinStore},
+  error::Error as GinError,
+  gin::ShardedGin,
+  key::GinConfig,
+  store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;

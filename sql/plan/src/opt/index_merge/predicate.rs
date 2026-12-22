@@ -27,7 +27,7 @@ pub(super) fn encode_range_pred(
     if allow_unbounded_upper && prefix.is_empty() {
       KeyBound::Unbounded
     } else {
-      strinc(prefix).map_or(KeyBound::Unbounded, KeyBound::Excluded)
+      prefix_end(prefix).map_or(KeyBound::Unbounded, KeyBound::Excluded)
     }
   };
   let place = |bound: KeyBound, default: KeyBound| match bound {

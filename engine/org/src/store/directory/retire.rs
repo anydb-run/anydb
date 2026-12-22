@@ -1,10 +1,9 @@
 //! Durable database retirement state machine.
 
-use anydb_base::{
-  DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, Tso, UserId, next_key,
-};
+use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, Tso, UserId};
 use anydb_catalog::CatalogMutation;
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use ordkey::next_key;
 
 use super::super::{
   OrgMetaRecorder, OrgStore, hlc_to_tso_u64, provision::parse_install_locator, retry_cas,

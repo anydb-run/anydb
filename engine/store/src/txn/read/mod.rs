@@ -7,9 +7,9 @@ mod window;
 
 use std::time::Instant;
 
-use anydb_base::next_key;
 use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
+use ordkey::next_key;
 
 use super::{
   SqlTxn,

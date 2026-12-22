@@ -2,7 +2,11 @@
 //! intersection and generational delta cleanup.
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_fts::gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, KvGinStore};
+use anydb_fts::{
+  gin::ShardedGin,
+  key::{CHUNK_DOC_CNT, GinConfig},
+  store::{GinStore, KvGinStore},
+};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;

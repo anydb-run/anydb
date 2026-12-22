@@ -3,12 +3,13 @@
 use core::future::{Future, ready};
 use std::time::Instant;
 
-use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind, next_key};
+use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind};
 use anydb_catalog::CatalogMutation;
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use anydb_store::{TableStore, encode_row_xmin};
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
+use ordkey::next_key;
 
 use super::{
   BackfillJob, BackfillRange, DdlCall, DdlExecutor, is_retryable_write, safepoint::BackfillBarrier,

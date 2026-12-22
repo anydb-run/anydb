@@ -2,7 +2,7 @@
 
 use core::ops::{BitAnd, BitOr, Not};
 
-use anydb_fts::gin::{CHUNK_DOC_CNT, DocSet};
+use anydb_fts::{doc_set::DocSet, key::CHUNK_DOC_CNT};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, ts_rank};
 
 #[test]

@@ -6,7 +6,10 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   KvPair,
-  gin::{GinConfig, GinStore, KvGinStore, ShardedGin},
+  error::Result as GinResult,
+  gin::ShardedGin,
+  key::GinConfig,
+  store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
@@ -31,11 +34,7 @@ struct CondProbeStore<'a> {
 }
 
 impl<'a> CondProbeStore<'a> {
-  fn new(
-    txn: &'a mut SqlTxn<ScopedMemKvStore>,
-    put_li: CondProbe,
-    delete_li: CondProbe,
-  ) -> Self {
+  fn new(txn: &'a mut SqlTxn<ScopedMemKvStore>, put_li: CondProbe, delete_li: CondProbe) -> Self {
     Self {
       inner: KvGinStore::new(txn),
       put_li,
@@ -45,7 +44,7 @@ impl<'a> CondProbeStore<'a> {
 }
 
 impl GinStore for CondProbeStore<'_> {
-  async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<Option<Vec<u8>>> {
+  async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> GinResult<Option<Vec<u8>>> {
     self.inner.get(key, budget).await
   }
 
@@ -53,16 +52,11 @@ impl GinStore for CondProbeStore<'_> {
     &mut self,
     key_li: &[Vec<u8>],
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<Vec<Option<Vec<u8>>>> {
+  ) -> GinResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, budget).await
   }
 
-  async fn put(
-    &mut self,
-    key: &[u8],
-    value: &[u8],
-    budget: TimeoutBudget,
-  ) -> anydb_fts::Result<()> {
+  async fn put(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> GinResult<()> {
     self.inner.put(key, value, budget).await
   }
 
@@ -72,12 +66,12 @@ impl GinStore for CondProbeStore<'_> {
     value: &[u8],
     cond: WriteCond,
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<()> {
+  ) -> GinResult<()> {
     self.put_li.borrow_mut().push((key.to_vec(), cond));
     self.inner.put_with_cond(key, value, cond, budget).await
   }
 
-  async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<()> {
+  async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> GinResult<()> {
     self.inner.delete(key, budget).await
   }
 
@@ -86,7 +80,7 @@ impl GinStore for CondProbeStore<'_> {
     key: &[u8],
     cond: WriteCond,
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<()> {
+  ) -> GinResult<()> {
     self.delete_li.borrow_mut().push((key.to_vec(), cond));
     self.inner.delete_with_cond(key, cond, budget).await
   }
@@ -97,7 +91,7 @@ impl GinStore for CondProbeStore<'_> {
     end: Option<&[u8]>,
     limit: u32,
     budget: TimeoutBudget,
-  ) -> anydb_fts::Result<Vec<KvPair>> {
+  ) -> GinResult<Vec<KvPair>> {
     self.inner.scan(begin, end, limit, budget).await
   }
 }

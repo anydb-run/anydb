@@ -164,7 +164,7 @@ fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option
 
   let range_li = if !range_after_prefix {
     let start = prefix_buf.to_vec();
-    let stop = strinc(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
+    let stop = prefix_end(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
     vec![KeyRange::with_bound(KeyBound::Included(start), stop)]
   } else {
     let range_col = *index.key_col_li.get(eq_prefix_len)?;
@@ -173,7 +173,7 @@ fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option
     }
     let prefix_vec = prefix_buf.to_vec();
     let mut lower = KeyBound::Included(prefix_vec.clone());
-    let mut upper = strinc(&prefix_vec).map_or(KeyBound::Unbounded, KeyBound::Excluded);
+    let mut upper = prefix_end(&prefix_vec).map_or(KeyBound::Unbounded, KeyBound::Excluded);
 
     for pred in col_preds
       .iter()
@@ -226,8 +226,8 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
         .find(|p| p.col_id == col_id && p.class == PredClass::Eq)?;
       let datum = literal_datum(plan, pred.lit_expr, pred.col_ty)?;
       let val = datum_as_i64(&datum)?;
-      let start = encode_i64(val).to_vec();
-      let stop = strinc(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
+      let start = encode_i64_arr(val).to_vec();
+      let stop = prefix_end(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
       return Some(BranchBuild::Branch(IndexMergeBranch {
         index_id: None,
         key_col_li,
@@ -245,7 +245,7 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
     {
       let datum = literal_datum(plan, pred.lit_expr, pred.col_ty)?;
       let val = datum_as_i64(&datum)?;
-      let raw = encode_i64(val).to_vec();
+      let raw = encode_i64_arr(val).to_vec();
       match pred.op {
         BinaryOp::Gt => match int_handle_successor(&raw) {
           Some(next) => lower = max_lower(lower, KeyBound::Included(next)),
@@ -283,7 +283,7 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
 
   let range_li = if !range_after_prefix {
     let start = prefix_buf.to_vec();
-    let stop = strinc(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
+    let stop = prefix_end(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
     vec![KeyRange::with_bound(KeyBound::Included(start), stop)]
   } else {
     let range_col = *pk_cols.get(eq_prefix_len)?;
@@ -299,7 +299,7 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
     let mut upper = if prefix_vec.is_empty() {
       KeyBound::Unbounded
     } else {
-      strinc(&prefix_vec).map_or(KeyBound::Unbounded, KeyBound::Excluded)
+      prefix_end(&prefix_vec).map_or(KeyBound::Unbounded, KeyBound::Excluded)
     };
     for pred in col_preds
       .iter()

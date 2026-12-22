@@ -18,11 +18,11 @@ fn handle_mem_bytes(handle: &Handle) -> usize {
 fn key_range_bounds(range: &KeyRange) -> (Vec<u8>, Vec<u8>) {
   let start = match &range.begin {
     KeyBound::Included(key) => key.clone(),
-    KeyBound::Excluded(key) => strinc(key).unwrap_or_else(|| key.clone()),
+    KeyBound::Excluded(key) => prefix_end(key).unwrap_or_else(|| key.clone()),
     KeyBound::Unbounded => Vec::new(),
   };
   let stop = match &range.end {
-    KeyBound::Included(key) => strinc(key).unwrap_or_default(),
+    KeyBound::Included(key) => prefix_end(key).unwrap_or_default(),
     KeyBound::Excluded(key) => key.clone(),
     KeyBound::Unbounded => Vec::new(),
   };
@@ -108,7 +108,9 @@ impl<B: KvStore> IndexMergeExec<B> {
             .iter()
             .find(|item| item.index_id == index_id)
             .cloned()
-            .ok_or(Error::Invalid("index merge branch references missing index"))?;
+            .ok_or(Error::Invalid(
+              "index merge branch references missing index",
+            ))?;
           let range_li: Vec<KeyPair> = branch.range_li.iter().map(key_range_bounds).collect();
           exec = exec.with_branch_index(index, range_li)?;
         }

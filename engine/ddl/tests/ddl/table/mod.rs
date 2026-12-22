@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{
   ColId, DatabaseId, IndexId, KeyspaceCodec, KeyspaceId, LeaseOwnerId, NodeId, OrgId, OwnedDatum,
-  SqlType, TimeoutBudget, TimeoutKind, strinc,
+  SqlType, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence, SchemaState,
@@ -23,6 +23,7 @@ use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hlc_clock::HlcTs;
+use ordkey::prefix_end;
 
 use super::common::{
   ConflictOnceStore, DB_ID, SCHEMA_ID, TestCluster, TestResult, abort_token, backend, begin, call,
@@ -76,8 +77,8 @@ fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
 
 #[test]
 fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
-  assert_eq!(strinc(&[0xFF, 0xFF]), None);
-  assert_eq!(strinc(b"abc\xff"), Some(b"abd".to_vec()));
+  assert_eq!(prefix_end(&[0xFF, 0xFF]), None);
+  assert_eq!(prefix_end(b"abc\xff"), Some(b"abd".to_vec()));
   let (start, end) = table_range(i64::MAX);
   assert_eq!(start, [vec![b't'], vec![0xFF; 8]].concat());
   assert_eq!(end, vec![b'u']);
@@ -136,7 +137,7 @@ fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
     "a bound skipping the next table must fail"
   );
   let (start_1279, _) = table_range(1279);
-  let truncated_end = strinc(&start_1279).ok_or("trailing 0xFF has no strinc")?;
+  let truncated_end = prefix_end(&start_1279).ok_or("trailing 0xFF has no prefix_end")?;
   assert_ne!(truncated_end, table_range(1279).1);
   assert!(
     validate_range(&start_1279, &truncated_end, 1279).is_err(),

@@ -37,7 +37,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<DatabaseMeta>> {
     let begin = db_org_prefix(org_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut db_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
@@ -85,7 +85,7 @@ impl<B: KvStore> Catalog<B> {
   /// Lists every schema diff record in global version order.
   pub async fn list_schema_diff_li(&self, budget: TimeoutBudget) -> Result<Vec<SchemaDiff>> {
     let begin = schema_diff_prefix();
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut diff_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
@@ -131,7 +131,7 @@ impl<B: KvStore> Catalog<B> {
     }
     let ts = self.store_ts_u64(budget).await?;
     let begin = table_prefix_with(SYS_SCHEMA_VER, 0);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let mut threshold_map: HashMap<(u64, u64), u64> = HashMap::default();
     let mut cursor = begin;
     loop {
@@ -173,7 +173,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<usize> {
     let begin = schema_diff_db_prefix(org_id, db_id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let mut cursor = begin;
     let mut removed = 0_usize;
     let mut attempt = 0_u32;

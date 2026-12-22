@@ -12,10 +12,11 @@ use anydb_plan::{
   TableSnapshot,
   opt::{
     AccessPath, ColumnStat, IndexMergeBranchChoice, IndexPredicate, OptimizerPipeline,
-    OrBranchProbe, SplitterCtx, TableStat, PushdownSplitter, select_index_merge_path,
+    OrBranchProbe, PushdownSplitter, SplitterCtx, TableStat, select_index_merge_path,
   },
 };
 use anydb_sql_dialect::PgDialect;
+use ordkey::encode_i64_arr;
 
 use crate::support::{SharedTableSpec, expr, index, shared_table};
 
@@ -251,8 +252,8 @@ fn plan_index_merge_attaches_plan_when_cheaper_than_seq_scan() -> Result<(), Err
   // Cost estimator and pushdown splitter observe the attached IndexMerge plan.
   let cost_map = OptimizerPipeline::estimate_cost(&plan.as_ref(), plan.root, &stats, None);
   assert!(cost_map[&scan_id].row_cnt < 1_000.0);
-  let push = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root)?;
+  let push =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root)?;
   assert!(push.exec_li.is_empty());
 
   // High selectivity (NDV=2 -> 0.5 per branch) falls back to SeqScan.
@@ -299,8 +300,7 @@ fn plan_index_merge_supports_primary_key_plus_secondary_index_and_skips_unindexe
 }
 
 #[test]
-fn plan_index_merge_pk_branch_keeps_handle_bounds() -> Result<(), Error>
-{
+fn plan_index_merge_pk_branch_keeps_handle_bounds() -> Result<(), Error> {
   let table = orders_table();
   let stats = stats_with_rows(table.meta.table_id, 100_000, 1_000);
   // Single Int8 PK (`id = 5 OR b = 42`): `TableStore::row_span` prepends
@@ -319,7 +319,7 @@ fn plan_index_merge_pk_branch_keeps_handle_bounds() -> Result<(), Error>
     8,
     "IntHandle PK bound must stay a bare handle"
   );
-  assert_eq!(pk_start.as_slice(), &anydb_tuple::encode_i64(5));
+  assert_eq!(pk_start.as_slice(), &encode_i64_arr(5));
 
   // CommonHandle PK (`(id, a)`) also keeps bare key bounds.
   let mut common_meta = table.meta.clone();

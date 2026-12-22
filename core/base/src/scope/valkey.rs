@@ -1,10 +1,11 @@
 //! Valkey keyspace prefix, key layout, and destroy-range validation helpers.
 
+use ordkey::{prefix_end, prefix_end_in_place};
+
 use crate::{
   error::{Error, Result},
   hash::{biject64, unbiject64},
   id::OrgId,
-  key::{strinc, strinc_in_place},
 };
 
 /// Leading byte of every Valkey logical user data key.
@@ -195,7 +196,7 @@ pub fn valkey_org_prefix(org_id: OrgId) -> Vec<u8> {
 /// Builds the strict exclusive end of one org namespace.
 pub fn valkey_org_end(org_id: OrgId) -> Vec<u8> {
   let mut out = valkey_org_prefix(org_id);
-  strinc_in_place(&mut out);
+  prefix_end_in_place(&mut out);
   out
 }
 
@@ -203,7 +204,7 @@ pub fn valkey_org_end(org_id: OrgId) -> Vec<u8> {
 pub fn valkey_org_bounds(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_org_prefix(org_id);
   let mut end = start.clone();
-  strinc_in_place(&mut end);
+  prefix_end_in_place(&mut end);
   (start, end)
 }
 
@@ -219,7 +220,7 @@ pub fn valkey_gen_prefix(org_id: OrgId, org_gen: u64) -> Vec<u8> {
 /// Builds the strict exclusive end of one org generation.
 pub fn valkey_gen_end(org_id: OrgId, org_gen: u64) -> Vec<u8> {
   let mut out = valkey_gen_prefix(org_id, org_gen);
-  strinc_in_place(&mut out);
+  prefix_end_in_place(&mut out);
   out
 }
 
@@ -227,7 +228,7 @@ pub fn valkey_gen_end(org_id: OrgId, org_gen: u64) -> Vec<u8> {
 pub fn valkey_gen_range(org_id: OrgId, org_gen: u64) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_gen_prefix(org_id, org_gen);
   let mut end = start.clone();
-  strinc_in_place(&mut end);
+  prefix_end_in_place(&mut end);
   (start, end)
 }
 
@@ -242,7 +243,7 @@ pub fn valkey_db_head(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec
 /// Builds the strict exclusive end of one physical database.
 pub fn valkey_db_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
   let mut out = valkey_db_head(org_id, org_gen, space, db_id);
-  strinc_in_place(&mut out);
+  prefix_end_in_place(&mut out);
   out
 }
 
@@ -250,7 +251,7 @@ pub fn valkey_db_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<
 pub fn valkey_db_bounds(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_db_head(org_id, org_gen, space, db_id);
   let mut end = start.clone();
-  strinc_in_place(&mut end);
+  prefix_end_in_place(&mut end);
   (start, end)
 }
 
@@ -305,7 +306,7 @@ pub fn valkey_version_end(
   version: u64,
 ) -> Vec<u8> {
   let mut out = valkey_version_start(org_id, org_gen, space, db_id, version);
-  strinc_in_place(&mut out);
+  prefix_end_in_place(&mut out);
   out
 }
 
@@ -323,7 +324,7 @@ pub fn valkey_version_bounds(
 ) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_version_start(org_id, org_gen, space, db_id, version);
   let mut end = start.clone();
-  strinc_in_place(&mut end);
+  prefix_end_in_place(&mut end);
   (start, end)
 }
 
@@ -340,7 +341,7 @@ pub fn valkey_sub_prefix(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u
 /// Builds the strict exclusive end of one sub-key family prefix.
 pub fn valkey_sub_end(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u8> {
   let mut out = valkey_sub_prefix(head, version, sub_tag);
-  strinc_in_place(&mut out);
+  prefix_end_in_place(&mut out);
   out
 }
 
@@ -442,10 +443,10 @@ fn parse_destroy_db_head(start: &[u8]) -> Result<(ValkeyDbHead, &[u8])> {
 /// Validates and parses one half-open Valkey range authorized for `delete_range`.
 ///
 /// Only four exact half-open intervals are legal:
-/// - Whole org: `[v{oid}, strinc(v{oid}))`
-/// - Org generation: `[v{oid}{gen}, strinc(v{oid}{gen}))`
-/// - Physical database: `[v{oid}{gen}{space}{db}, strinc(v{oid}{gen}{space}{db}))`
-/// - Container version: `[v{oid}{gen}{space}{db}V{biject(ver)}, strinc(...))`
+/// - Whole org: `[v{oid}, prefix_end(v{oid}))`
+/// - Org generation: `[v{oid}{gen}, prefix_end(v{oid}{gen}))`
+/// - Physical database: `[v{oid}{gen}{space}{db}, prefix_end(v{oid}{gen}{space}{db}))`
+/// - Container version: `[v{oid}{gen}{space}{db}V{biject(ver)}, prefix_end(...))`
 ///
 /// Rejecting `Control` keys, org `0`, the admin org generation and space,
 /// non-business spaces, metadata prefixes (`M`/`S`), sub-family prefixes, and
@@ -458,7 +459,7 @@ pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDest
       "valkey destroy range does not target data domain",
     ));
   }
-  let want_end = strinc(start).ok_or(Error::Scope("valkey destroy prefix has no successor"))?;
+  let want_end = prefix_end(start).ok_or(Error::Scope("valkey destroy prefix has no successor"))?;
   if end != want_end.as_slice() {
     return Err(Error::Scope(
       "valkey range is not the exact half-open interval",

@@ -505,7 +505,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<TableMeta>> {
     let begin = obj_db_prefix(org_id.get(), db_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
@@ -650,7 +650,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<RawPair>> {
     let begin = obj_db_prefix(org_id.get(), db_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     self.scan_at(&begin, &end, ts, budget).await
   }
 }

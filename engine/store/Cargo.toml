@@ -30,6 +30,7 @@ anydb_index.workspace = true
 anydb_tuple.workspace = true
 anydb_kv_spi.workspace = true
 hlc_clock.workspace = true
+ordkey = "0.1.0"
 
 [dev-dependencies]
 crc32fast.workspace = true

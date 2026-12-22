@@ -8,10 +8,11 @@
 //! so the transaction kernel detects a concurrent writer instead of silently
 //! overwriting it.
 
-use anydb_base::{EngineKind, OrgId, PrefixRange, TimeoutBudget, TimeoutCeiling, Tso, next_key};
+use anydb_base::{EngineKind, OrgId, PrefixRange, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::CatalogMutation;
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ordkey::next_key;
 
 use super::{OrgMetaRecorder, OrgStore, hlc_to_tso_u64, is_conflict, retry_cas};
 

@@ -12,6 +12,7 @@ use anydb_plan::{
   TableSnapshot,
   opt::{ColumnStat, OptimizerPipeline, TableStat},
 };
+use ordkey::encode_i64_arr;
 
 use crate::support::{SharedTableSpec, expr, index, shared_table};
 
@@ -180,7 +181,7 @@ fn plan_index_merge_prunes_contradictory_secondary_branch() -> Result<(), Error>
   let KeyBound::Included(pk_start) = &merge.branch_li[0].range_li[0].begin else {
     panic!("expected included PK bound");
   };
-  assert_eq!(pk_start.as_slice(), &anydb_tuple::encode_i64(1));
+  assert_eq!(pk_start.as_slice(), &encode_i64_arr(1));
   Ok(())
 }
 

@@ -294,7 +294,7 @@ fn key_range_pair(range: &KeyRange) -> (Vec<u8>, Vec<u8>) {
 /// Half-open row-key span of one table store.
 fn table_span(store: &TableStore) -> (Vec<u8>, Vec<u8>) {
   let begin = store.row_prefix();
-  let end = strinc(&begin).unwrap_or_default();
+  let end = prefix_end(&begin).unwrap_or_default();
   (begin, end)
 }
 

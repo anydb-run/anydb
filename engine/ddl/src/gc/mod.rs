@@ -12,16 +12,17 @@ use std::time::Instant;
 
 use anydb_base::{
   KeyspaceCodec, KeyspaceSlot, TSO_LOGICAL_BIT, TimeoutBudget, is_valid_phys_extent_range,
-  next_key, strinc,
 };
 use anydb_catalog::{
   CatalogMutation, FIRST_USER_PHYS_TABLE_ID, gc_task_done_key, gc_task_final_prefix, gc_task_key,
   gc_task_open_key, gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict,
+  table_boundary,
 };
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
-use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, sql_range_end, table_end};
+use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use log::warn;
+use ordkey::{next_key, prefix_end};
 
 use crate::error::{
   Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations, hlc_to_tso_u64,
@@ -124,15 +125,12 @@ pub struct GcRoute<'a, B: KvStore, P: SafePointPlane> {
 /// a truncated prefix successor, so it always names a complete table id even
 /// when the last encoded byte is `0xFF`; the last possible table ends at `b'u'`.
 pub fn table_range(phys_table_id: i64) -> GcRange {
-  let mut start = Vec::with_capacity(1 + ID_LEN);
-  start.push(TABLE_PREFIX);
-  start.extend_from_slice(&encode_i64(phys_table_id));
-  (start, table_end(phys_table_id))
+  (table_boundary(phys_table_id), table_end(phys_table_id))
 }
 
 /// Logical range covering one contiguous physical table extent `[start, end)`.
 pub fn extent_range(start_phys_id: i64, end_phys_id: i64) -> GcRange {
-  (table_range(start_phys_id).0, table_range(end_phys_id).0)
+  (table_boundary(start_phys_id), table_boundary(end_phys_id))
 }
 
 /// Range of one physical table.
@@ -300,7 +298,7 @@ impl GcQueue {
       (gc_task_open_prefix(), true),
       (gc_task_quarantine_prefix(), false),
     ] {
-      let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
+      let end = prefix_end(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
       let mut cursor = begin;
       loop {
         let pair_li = match txn

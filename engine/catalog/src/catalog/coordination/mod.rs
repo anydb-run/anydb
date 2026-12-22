@@ -550,7 +550,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<NodeLease>> {
     let begin = node_lease_prefix();
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let mut lease_li = Vec::new();
     let mut cursor = begin;
     loop {

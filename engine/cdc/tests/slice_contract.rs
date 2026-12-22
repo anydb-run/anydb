@@ -3,18 +3,16 @@
 use std::error;
 
 use anydb_base::{EngineKind, Tso};
+use anydb_catalog::table_prefix_with;
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, hlc_to_tso};
 use anydb_kv_mock::spi::MockKvCluster;
 use anydb_kv_spi::{CdcSource, KvStore, KvTxn};
-use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn row_key(handle: &[u8]) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(1024));
-  key.extend_from_slice(b"_r");
+  let mut key = table_prefix_with(1024, handle.len());
   key.extend_from_slice(handle);
   key
 }

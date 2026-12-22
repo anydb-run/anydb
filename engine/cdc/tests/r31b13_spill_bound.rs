@@ -3,23 +3,16 @@
 use std::{error, time::Instant};
 
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
+use anydb_catalog::table_prefix_with;
 use anydb_cdc::{CdcPipeline, Error, PipelineCfg};
 use anydb_kv_spi::{CdcEvent, CdcOp, CdcSource, KvErr};
-use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn table_boundary(table: i64) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(table));
-  key
-}
-
 fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
-  let mut key = table_boundary(table);
-  key.extend_from_slice(b"_r");
+  let mut key = table_prefix_with(table, handle.len());
   key.extend_from_slice(handle);
   key
 }

@@ -3,7 +3,7 @@
 use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{
-  ColId, IndexId, KeyBound, KeyRange, OwnedDatum, SqlType, TierPolicy, TimeoutBudget, strinc,
+  ColId, IndexId, KeyBound, KeyRange, OwnedDatum, SqlType, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::TableMeta;
 use anydb_exec::{ExecContext, compile_rc_as};
@@ -18,6 +18,7 @@ use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, TableStore};
 use hio::MockRuntime;
 use hio_sync::Mutex;
+use ordkey::{encode_i64_arr, prefix_end};
 
 use crate::index_merge::{
   StoreLeaf, begin, collect_rows, int, selective_stats, table_meta, text, ty,
@@ -173,8 +174,8 @@ async fn seed_rows(store: &TableStore, txn: &mut SqlTxn<ScopedMemKvStore>) -> Te
 }
 
 fn pk_point_range(id: i64) -> KeyRange {
-  let start = anydb_tuple::encode_i64(id).to_vec();
-  let stop = strinc(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
+  let start = encode_i64_arr(id).to_vec();
+  let stop = prefix_end(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
   KeyRange::with_bound(KeyBound::Included(start), stop)
 }
 

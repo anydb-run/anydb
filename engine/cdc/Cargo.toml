@@ -27,7 +27,7 @@ ihash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_catalog.workspace = true
 anydb_kv_mock.workspace = true
 anydb_kv_spi.workspace = true
-anydb_tuple.workspace = true
 hio = { workspace = true, features = ["mock", "tcp"] }

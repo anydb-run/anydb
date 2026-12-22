@@ -3,8 +3,10 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
-  Error as GinError,
-  gin::{CompactReport, GinConfig, ShardedGin, KvGinStore},
+  error::Error as GinError,
+  gin::{ShardedGin, write::CompactReport},
+  key::GinConfig,
+  store::KvGinStore,
 };
 use anydb_kv_mock::spi::MockKvCluster;
 

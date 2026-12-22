@@ -2,6 +2,8 @@
 
 use core::cmp::Ordering;
 
+use vec_dist::l2_norm_f32;
+
 use crate::error::{Error, Result};
 
 /// Distance kernel used by a vector index.
@@ -42,7 +44,7 @@ impl VectorMetric {
       Self::L2 => l2_squared_distance(left, right),
       Self::InnerProduct => -dot(left, right),
       Self::Cosine => {
-        let denom = norm(left) * norm(right);
+        let denom = l2_norm_f32(left) * l2_norm_f32(right);
         if denom == 0.0 {
           // A zero vector has no direction; TiKV reports `NaN` here, which
           // the heap order maps to the worst distance instead of poisoning
@@ -86,11 +88,6 @@ fn dot(left: &[f32], right: &[f32]) -> f64 {
     .zip(right)
     .map(|(left, right)| f64::from(*left) * f64::from(*right))
     .sum()
-}
-
-/// Euclidean norm.
-fn norm(vector: &[f32]) -> f64 {
-  dot(vector, vector).sqrt()
 }
 
 /// Ordering key that maps `NaN` to the worst (largest) distance.

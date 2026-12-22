@@ -3,9 +3,9 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   codec::encode_delta,
-  gin::{
-    CHUNK_DOC_CNT, DELTA_COMPACT_CNT, GinConfig, GinStore, SCAN_PAGE, ShardedGin, KvGinStore,
-  },
+  gin::{ShardedGin, write::DELTA_COMPACT_CNT},
+  key::{CHUNK_DOC_CNT, GinConfig},
+  store::{GinStore, KvGinStore, SCAN_PAGE},
 };
 use anydb_fts_core::{TsQuery, TsVector};
 use anydb_kv_mock::spi::MockKvCluster;

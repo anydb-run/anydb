@@ -2,13 +2,16 @@
 
 use std::error::Error as StdError;
 
-use anydb_base::{TimeoutBudget, next_key};
+use anydb_base::TimeoutBudget;
 use anydb_fts::{
-  KvPair, Result as GinResult,
-  gin::{GinStore, KvGinStore, SCAN_PAGE, ShardedGin},
+  KvPair,
+  error::Result as GinResult,
+  gin::ShardedGin,
+  store::{GinStore, KvGinStore, SCAN_PAGE},
 };
 use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_store::SqlTxn;
+use ordkey::next_key;
 
 /// Scans at most `max` key/value pairs of `[begin, end)` page by page.
 pub async fn page_li(

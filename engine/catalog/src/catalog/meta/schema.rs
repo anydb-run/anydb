@@ -167,7 +167,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
     let begin = schema_db_prefix(org_id.get(), db_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut schema_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
@@ -210,7 +210,7 @@ impl<B: KvStore> Catalog<B> {
       )));
     }
     let name_begin = meta_name_schema_prefix(org_id.get(), db_id.get(), schema_id.get());
-    let name_end = strinc(&name_begin).ok_or(Error::CorruptKey)?;
+    let name_end = prefix_end(&name_begin).ok_or(Error::CorruptKey)?;
     for pair in self
       .backend
       .scan(&KeyRange::forward(name_begin, name_end, usize::MAX), None, deadline)
@@ -220,7 +220,7 @@ impl<B: KvStore> Catalog<B> {
     }
     for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
       let begin = meta_object_schema_prefix(table_id, org_id.get(), db_id.get(), schema_id.get());
-      let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+      let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
       for pair in self
         .backend
         .scan(&KeyRange::forward(begin, end, usize::MAX), None, deadline)

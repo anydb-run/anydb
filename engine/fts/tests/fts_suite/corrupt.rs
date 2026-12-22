@@ -2,8 +2,9 @@
 
 use anydb_base::TimeoutBudget;
 use anydb_fts::{
-  Error as GinError,
-  gin::{GinStore, ShardedGin, KvGinStore},
+  error::Error as GinError,
+  gin::ShardedGin,
+  store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
 use anydb_kv_mock::spi::MockKvCluster;
@@ -169,5 +170,25 @@ fn compaction_keeps_a_corrupt_delta_row_and_reports_it() -> Result<(), TestError
     );
     Ok::<(), TestError>(())
   })?;
+  Ok(())
+}
+
+#[test]
+fn exact_term_rejects_embedded_separator_and_bad_escape() -> Result<(), TestError> {
+  let gin = gin(97)?;
+  let space = gin.key();
+  for extra in [&[1u8][..], &[0], &[0, 4]] {
+    let mut chunk = space.chunk_key("alpha", 0)?;
+    let mut delta = space.delta_key(0, "alpha", 0, 0)?;
+    let pos = chunk.len() - 6;
+    chunk.splice(pos..pos, extra.iter().copied());
+    let pos = delta.len() - 14;
+    delta.splice(pos..pos, extra.iter().copied());
+    assert!(space.parse_chunk_key(&chunk).is_none());
+    assert!(matches!(
+      space.parse_delta(&delta),
+      Err(GinError::CorruptRow(_))
+    ));
+  }
   Ok(())
 }

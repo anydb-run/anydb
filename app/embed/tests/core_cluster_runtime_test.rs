@@ -11,7 +11,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   Catalog, GcLease, SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, gc_lease_key, table_boundary,
-  table_id_of,
+  table_id_of, table_prefix_with,
 };
 use anydb_cdc::{CdcChange, InvalidationKey};
 use anydb_ddl::{Error as DdlError, GcAdvance, GcLeaseStamp, GcQueue, GcRun};
@@ -63,16 +63,9 @@ fn poller_runtime(
   Ok(CoreClusterRuntime::new(1, keyspace)?)
 }
 
-/// Order-preserving signed integer encoding matching the tuple key layout.
-fn encode_i64(value: i64) -> [u8; 8] {
-  ((value as u64) ^ (1_u64 << 63)).to_be_bytes()
-}
-
 /// Builds one reserved-table row key inside the control-plane metadata range.
 fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(table));
-  key.extend_from_slice(b"_r");
+  let mut key = table_prefix_with(table, handle.len());
   key.extend_from_slice(handle);
   key
 }

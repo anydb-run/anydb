@@ -5,10 +5,9 @@
 //! globally sorted entries while dropping identical duplicates and reporting
 //! any conflicting value for the same key.
 
-use core::{cmp::Reverse, mem::size_of};
+use core::{cmp::Ordering, mem::size_of};
 use std::{
   cell::Cell,
-  collections::BinaryHeap,
   env,
   fs::{File, create_dir, remove_dir_all, remove_file},
   io::{BufReader, BufWriter, Error as IoError, ErrorKind, Read, Write},
@@ -18,6 +17,8 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
   vec::IntoIter,
 };
+
+use loser_tree::LoserTree;
 
 /// Maximum run files merged by one merge round.
 const MERGE_FAN_IN: usize = 8;
@@ -32,8 +33,7 @@ thread_local! {
 /// One key/value entry sorted by the external sorter.
 pub(super) type SortEntry = (Vec<u8>, Vec<u8>);
 
-/// Heap item of one spill run carrying its entry and run index.
-type HeapItem = Reverse<(Vec<u8>, Vec<u8>, usize)>;
+type RunTree = LoserTree<SortEntry, fn(&SortEntry, &SortEntry) -> Ordering>;
 
 /// Failure of one external sort step.
 #[derive(Debug)]
@@ -297,41 +297,34 @@ impl RunReader {
 /// K-way merge over sorted spill runs.
 struct MergeStream {
   reader_li: Vec<RunReader>,
-  heap: BinaryHeap<HeapItem>,
+  tree: RunTree,
 }
 
 impl MergeStream {
-  /// Opens every run and seeds the heap with its first key.
+  /// Opens every run and seeds the tournament with its first key.
   fn new(path_li: &[PathBuf]) -> Result<Self, SortError> {
     let mut reader_li = Vec::with_capacity(path_li.len());
-    let mut heap = BinaryHeap::new();
-    for (idx, path) in path_li.iter().enumerate() {
+    let mut head_li = Vec::with_capacity(path_li.len());
+    for path in path_li {
       let mut reader = RunReader {
         reader: BufReader::new(File::open(path)?),
       };
-      if let Some((key, value)) = reader.next_raw()? {
-        heap.push(Reverse((key, value, idx)));
-      }
+      head_li.push(reader.next_raw()?);
       reader_li.push(reader);
     }
-    Ok(Self { reader_li, heap })
+    Ok(Self {
+      reader_li,
+      tree: LoserTree::with_ord(head_li),
+    })
   }
 
   /// Pops the smallest entry and refills its run.
   fn next_raw(&mut self) -> Result<Option<SortEntry>, SortError> {
-    let Some(Reverse((key, value, idx))) = self.heap.pop() else {
+    let Some((idx, _)) = self.tree.peek_winner() else {
       return Ok(None);
     };
-    let Some(reader) = self.reader_li.get_mut(idx) else {
-      return Err(SortError::Io(IoError::new(
-        ErrorKind::InvalidData,
-        "backfill spill run index is out of range",
-      )));
-    };
-    if let Some((next_key, next_value)) = reader.next_raw()? {
-      self.heap.push(Reverse((next_key, next_value, idx)));
-    }
-    Ok(Some((key, value)))
+    let next = self.reader_li[idx].next_raw()?;
+    Ok(self.tree.replace_winner(next).map(|(_, entry)| entry))
   }
 }
 

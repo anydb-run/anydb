@@ -14,21 +14,15 @@ use anydb_catalog::{
   is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key, table_prefix_with,
 };
 use anydb_kv_spi::{CdcEvent, CdcOp};
-use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
+use ordkey::encode_i64_arr;
 
 use super::support::TestCluster;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn table_meta(
-  org: u64,
-  db: u64,
-  schema: u64,
-  table: u64,
-  phys: i64,
-) -> TableMeta {
+fn table_meta(org: u64, db: u64, schema: u64, table: u64, phys: i64) -> TableMeta {
   TableMeta {
     org_id: OrgId::new(org),
     db_id: DatabaseId::new(db),
@@ -57,7 +51,7 @@ fn table_meta(
 
 fn row_key(phys: i64, handle: &[u8]) -> Vec<u8> {
   let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(phys));
+  key.extend_from_slice(&encode_i64_arr(phys));
   key.extend_from_slice(b"_r");
   key.extend_from_slice(handle);
   key

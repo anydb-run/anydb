@@ -147,33 +147,6 @@ fn cmp_key_value(left: &OwnedDatum, right: &OwnedDatum, key: &SortKeySpec) -> Or
   }
 }
 
-/// One min-heap element: the current row of one spilled run reader.
-struct HeapItem {
-  row: DataRow,
-  cursor: usize,
-  key_li: Rc<[SortKeySpec]>,
-}
-
-impl Ord for HeapItem {
-  fn cmp(&self, other: &Self) -> Ordering {
-    cmp_row(&other.row, &self.row, &self.key_li).then_with(|| other.cursor.cmp(&self.cursor))
-  }
-}
-
-impl PartialOrd for HeapItem {
-  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-    Some(self.cmp(other))
-  }
-}
-
-impl Eq for HeapItem {}
-
-impl PartialEq for HeapItem {
-  fn eq(&self, other: &Self) -> bool {
-    self.cmp(other) == Ordering::Equal
-  }
-}
-
 /// One selected row of a retained column batch.
 #[derive(Debug, Clone, Copy)]
 struct RowHandle {

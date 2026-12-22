@@ -281,7 +281,7 @@ impl<B: KvStore> Catalog<B> {
     let (org_id, db_id, schema_id) = scope;
     let begin =
       meta_object_schema_prefix(kind.table_id(), org_id.get(), db_id.get(), schema_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut object_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
@@ -315,7 +315,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
     let begin = meta_object_db_prefix(kind.table_id(), org_id.get(), db_id.get());
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut object_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {

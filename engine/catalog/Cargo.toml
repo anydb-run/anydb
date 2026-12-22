@@ -31,6 +31,7 @@ zerocopy.workspace = true
 hlc_clock.workspace = true
 crc32fast.workspace = true
 hio_exec = "0.2.3"
+ordkey = "0.1.0"
 
 [dev-dependencies]
 anydb_kv_mock.workspace = true

@@ -4,8 +4,9 @@ use std::{
   borrow::Cow, cell::OnceCell, cmp::Ordering, collections::BTreeMap, ops::Bound, vec::IntoIter,
 };
 
-use anydb_base::{TimeoutBudget, next_key};
+use anydb_base::TimeoutBudget;
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use ordkey::next_key;
 use smallvec::SmallVec;
 
 use super::super::types::{SCAN_PAGE_MAX, SsiRange};

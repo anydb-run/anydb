@@ -6,6 +6,7 @@ use anydb_base::TimeoutKind;
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use hio::maybe_yield;
+use ordkey::next_key;
 
 use super::{
   DdlExecutor, GinBackfillHost, GinPage, GinRow, family::FamilyBuild, index::cleanup_budget,
@@ -135,7 +136,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
           gin.commit_page(budget).await?;
           scanned = scanned.saturating_add(page_len);
           applied_n = applied_n.saturating_add(page_len as u64);
-          let next_cursor = anydb_base::next_key(&last_key);
+          let next_cursor = next_key(&last_key);
           job.set_checkpoint(&JobCheckpoint {
             object_id: index.index_id.get(),
             cursor: next_cursor.clone(),

@@ -1,6 +1,6 @@
 //! Online index lifecycle, resumable backfill and rollback tests.
 
-use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget, strinc};
+use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, Error as DdlError, GcQueue,
@@ -10,6 +10,7 @@ use anydb_index::{Handle, Maintainer, Row};
 use anydb_store::{TableStore, index_range};
 use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 use super::common::{
   ConflictOnceStore, DB_ID, RecordingSafePoint, SCHEMA_ID, TestCluster, TestResult, abort_token,
@@ -228,7 +229,7 @@ fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
     let mut job = DdlJob::new(1, 1, DB_ID, SCHEMA_ID, 5, DdlKind::CreateIndex);
     job.set_checkpoint(&JobCheckpoint {
       object_id: index_id.get(),
-      cursor: strinc(&store.row_key(&Handle::Int(2))).ok_or("missing cursor")?,
+      cursor: prefix_end(&store.row_key(&Handle::Int(2))).ok_or("missing cursor")?,
       applied_n: 2,
       index: Some(index.clone()),
     })?;

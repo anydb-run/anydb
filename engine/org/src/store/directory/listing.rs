@@ -2,10 +2,9 @@
 
 use core::slice::from_ref;
 
-use anydb_base::{
-  DatabaseId, OrgId, PrefixRange, TimeoutBudget, UserId, next_key, tso_physical_ms,
-};
+use anydb_base::{DatabaseId, OrgId, PrefixRange, TimeoutBudget, UserId, tso_physical_ms};
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use ordkey::next_key;
 
 use super::{
   super::{OrgMetaRecorder, OrgStore, hlc_to_tso_u64, provision::parse_install_locator},

@@ -252,7 +252,7 @@ impl<B: KvStore> AnalyzeExec<B> {
       ));
     }
     let begin = spec.prefix()?;
-    let end = strinc(&begin).ok_or(Error::Analyze("index prefix has no successor"))?;
+    let end = prefix_end(&begin).ok_or(Error::Analyze("index prefix has no successor"))?;
     Ok((begin, end))
   }
 
@@ -306,10 +306,7 @@ impl<B: KvStore> ExecutorMeta for AnalyzeExec<B> {
 /// identifiers. [`TABLE_STAT_COL`] encodes the table-level summary as
 /// `u64::MAX` because column identifiers never reach that value.
 pub fn stats_table_prefix(org_id: OrgId, db_id: DatabaseId, table_id: i64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(43);
-  out.push(b't');
-  out.extend_from_slice(&encode_i64(SYS_STATS));
-  out.extend_from_slice(b"_r");
+  let mut out = table_prefix_with(SYS_STATS, 4 * size_of::<u64>());
   out.extend_from_slice(&org_id.get().to_be_bytes());
   out.extend_from_slice(&db_id.get().to_be_bytes());
   out.extend_from_slice(&table_id.to_be_bytes());
@@ -332,7 +329,7 @@ pub async fn delete_stats_table<B: KvStore>(
 ) -> Result<()> {
   budget.check(Instant::now()).map_err(Error::from)?;
   let begin = stats_table_prefix(org_id, db_id, table_id);
-  let Some(end) = strinc(&begin) else {
+  let Some(end) = prefix_end(&begin) else {
     return Err(Error::Analyze("SYS_STATS table prefix has no successor"));
   };
   catalog

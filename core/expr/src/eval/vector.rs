@@ -52,7 +52,7 @@ pub(crate) fn call<'a>(
       let right = vector(arg_li, 1, id)?;
       Ok(Datum::Float8(left.negative_inner_product(right)?))
     }
-    FuncId::VecL2Norm => Ok(Datum::Float8(vector(arg_li, 0, id)?.l2_norm())),
+    FuncId::VecL2Norm => Ok(Datum::Float8(vector(arg_li, 0, id)?.l2_norm()?)),
     FuncId::VecDims => {
       let dim = vector(arg_li, 0, id)?.dim();
       let dim = i32::try_from(dim).map_err(|_| Error::NumericOutOfRange("vector dimension"))?;

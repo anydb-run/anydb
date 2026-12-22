@@ -2,9 +2,10 @@
 
 use anydb_base::TimeoutBudget;
 use anydb_fts::{
-  CHUNK_DOC_CNT, Error as GinError,
   codec::{ROW_VERSION, decode_chunk, decode_doc, encode_chunk, encode_doc},
-  gin::{GinStore, KvGinStore},
+  error::Error as GinError,
+  key::CHUNK_DOC_CNT,
+  store::{GinStore, KvGinStore},
 };
 use anydb_index::Handle;
 use anydb_kv_mock::spi::MockKvCluster;

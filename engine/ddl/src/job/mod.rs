@@ -19,13 +19,15 @@ mod lock;
 use core::ptr::eq;
 use std::{cell::RefCell, future::Future};
 
-use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, strinc, tso_physical_ms};
-use anydb_catalog::{CatalogMutation, DdlLease, SYS_DDL_JOB, ddl_shard_lease_key, is_cas_conflict};
+use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
+use anydb_catalog::{
+  CatalogMutation, DdlLease, SYS_DDL_JOB, ddl_shard_lease_key, is_cas_conflict, table_prefix_with,
+};
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
-use anydb_tuple::{TABLE_PREFIX, encode_i64};
 pub use codec::{AddColumnJobSpec, AddColumnMode, DdlJob, DdlJobState, DdlKind, JobCheckpoint};
 use ihash::{HashSet, HashSetExt, hash64};
 pub use lock::TableLease;
+use ordkey::prefix_end;
 
 use crate::error::{
   Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64,
@@ -46,8 +48,6 @@ const ARCHIVE_TAG: u8 = b'a';
 const TABLE_LOCK_TAG: u8 = b'l';
 /// Row marker of one per-table active `ADD COLUMN` job pointer.
 const ADD_COL_PTR_TAG: u8 = b'c';
-/// Record marker shared with the catalog layout.
-const RECORD_MARKER: [u8; 2] = *b"_r";
 /// Fixed number of jobs read per page.
 const JOB_PAGE: u32 = 256;
 /// Offset of the row marker inside a record key.
@@ -131,10 +131,7 @@ fn shard_prefix(tag: u8, shard: u16) -> Vec<u8> {
 
 /// Prefix shared by every row of one `SYS_DDL_JOB` record class.
 fn record_prefix(tag: u8) -> Vec<u8> {
-  let mut out = Vec::with_capacity(14);
-  out.push(TABLE_PREFIX);
-  out.extend_from_slice(&encode_i64(SYS_DDL_JOB));
-  out.extend_from_slice(&RECORD_MARKER);
+  let mut out = table_prefix_with(SYS_DDL_JOB, 3);
   out.push(tag);
   out
 }
@@ -151,7 +148,7 @@ pub(crate) fn archive_range(shard: u16) -> BaseKeyRange {
 
 /// Builds the half-open range of one key prefix.
 fn prefix_range(prefix: Vec<u8>) -> BaseKeyRange {
-  match strinc(&prefix) {
+  match prefix_end(&prefix) {
     Some(end) => BaseKeyRange::new(&prefix, end),
     None => BaseKeyRange::prefix_range(&prefix),
   }

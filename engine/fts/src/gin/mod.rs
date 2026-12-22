@@ -3,26 +3,18 @@
 //! The engine is stateless: no document-id watermark, no resident posting
 //! list, and no reload pass. Document numbers come from the cluster-wide
 //! `anydb_autoid` `GinDoc` sequence, and every read or write runs through the
-//! asynchronous `!Send` [`GinStore`] bound to the caller's transaction.
-//!
-//! The key layout, document set and online write path live in sibling modules;
-//! this module only exposes the shared operator and re-exports the public API
-//! under the historical `anydb_fts::gin::*` paths.
+//! asynchronous `!Send` [`crate::store::GinStore`] bound to the caller's transaction.
 
-mod query;
+pub mod query;
 mod scan;
-mod write;
+pub mod write;
 
 use anydb_base::KeyRange;
 use anydb_fts_core::TsConfig;
-pub use query::EvalOp;
-pub use write::{CompactReport, DELTA_COMPACT_CNT, DELTA_GEN_BITS, generation_of};
 
-use crate::error::Result;
-pub use crate::{
-  doc_set::DocSet,
-  key::{CHUNK_BITS, CHUNK_DOC_CNT, CHUNK_MASK, GinConfig, GinKeySpace, ScanSpan},
-  store::{GinDocAlloc, GinDocKey, GinStore, GinWriteKey, KvGinStore, SCAN_PAGE},
+use crate::{
+  error::Result,
+  key::{GinConfig, GinKeySpace},
 };
 
 /// Stateless sharded posting-list operator.

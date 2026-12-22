@@ -16,17 +16,21 @@ use anydb_store::{
 };
 use anydb_tuple::{
   Error as TupleError, RowFieldLen, RowKeyAad, RowV2, decode_v2_i64, encode_row_layout_reserved,
-  encode_row_layout_xmin_reserved, encode_value_f64, row_header_len,
+  encode_row_layout_xmin_reserved, row_header_len,
 };
 use crc32fast::Hasher;
 use hio::MockRuntime;
 use hipstr::LocalHipByt;
 use jiff::Timestamp;
+use ordkey::encode_f64_arr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn test_aad() -> RowKeyAad<'static> {
-  RowKeyAad::new(KeyspaceId::default(), b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01")
+  RowKeyAad::new(
+    KeyspaceId::default(),
+    b"t\x80\x00\x00\x00\x00\x00\x04\x00_r\x01",
+  )
 }
 
 fn decode_ctx(meta: &TableMeta) -> RowDecodeCtx<'_> {
@@ -180,9 +184,13 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
   }
 
   // Explicit `+Inf` -> `qNaN` substitution inside the payload must fail.
-  let inf_row = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Float8(f64::INFINITY))], 9, aad)?;
-  let inf_bits = encode_value_f64(f64::INFINITY).to_be_bytes();
-  let qnan_bits = encode_value_f64(f64::NAN).to_be_bytes();
+  let inf_row = encode_row_xmin(
+    &[(ColId::new(1), OwnedDatum::Float8(f64::INFINITY))],
+    9,
+    aad,
+  )?;
+  let inf_bits = encode_f64_arr(f64::INFINITY);
+  let qnan_bits = encode_f64_arr(f64::NAN);
   let pos = inf_row
     .windows(8)
     .position(|window| window == inf_bits)
@@ -191,7 +199,9 @@ fn non_finite_floats_empty_null_and_big_dir_detect_every_bit_flip() -> TestResul
   swapped[pos..pos + 8].copy_from_slice(&qnan_bits);
   assert!(matches!(
     decode_row(&swapped, &[], &meta, aad),
-    Err(anydb_store::Error::Tuple(TupleError::ChecksumMismatch { .. }))
+    Err(anydb_store::Error::Tuple(
+      TupleError::ChecksumMismatch { .. }
+    ))
   ));
   Ok(())
 }
@@ -204,7 +214,11 @@ fn persistent_and_canonical_frames_are_strictly_isolated() -> TestResult {
   let canonical = encode_canonical_row(&row)?;
   assert_eq!(canonical[1] & 0x02, 0);
   assert_eq!(
-    decode_canonical_row(&canonical, &[ColId::new(1), ColId::new(2), ColId::new(3)], &meta)?,
+    decode_canonical_row(
+      &canonical,
+      &[ColId::new(1), ColId::new(2), ColId::new(3)],
+      &meta
+    )?,
     row
   );
   assert!(decode_row(&canonical, &[ColId::new(1)], &meta, aad).is_err());
@@ -260,10 +274,7 @@ fn temporal_whole_frame_crc32_round_trips() -> TestResult {
   let aad = test_aad();
   let raw = encode_row(&value_li, aad)?;
   let parsed = RowV2::parse(&raw, aad)?;
-  assert_eq!(
-    decode_v2_i64(parsed.get(3)?.ok_or("missing time")?)?,
-    clock
-  );
+  assert_eq!(decode_v2_i64(parsed.get(3)?.ok_or("missing time")?)?, clock);
 
   let trailer = &raw[raw.len() - 9..];
   assert_eq!(trailer[0], 0x0a);

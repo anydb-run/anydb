@@ -19,9 +19,10 @@ use anydb_int::{ExtInt, Int128, Uint128};
 use anydb_tuple::{
   CLUSTERED_NON_UNIQUE_INDEX_VALUE, INT_HANDLE_LEN, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE,
   TupleBuf, VectorFloat32Ref, decode_common_handle_index_value, decode_i64, decode_key,
-  decode_value, encode_common_handle_index_value, encode_date_wire, encode_i64, encode_key,
+  decode_value, encode_common_handle_index_value, encode_date_wire, encode_key,
   encode_numeric_key_into, encode_value, key_datum_len, push_index_prefix, value_datum_len,
 };
+use ordkey::encode_i64_arr;
 use smallvec::SmallVec;
 
 use crate::error::{Error, Result};
@@ -98,7 +99,7 @@ impl Handle {
   /// this form must not carry the index key tail tag.
   pub fn encode_handle(&self) -> Vec<u8> {
     match self {
-      Self::Int(value) => encode_i64(*value).to_vec(),
+      Self::Int(value) => encode_i64_arr(*value).to_vec(),
       Self::Common(raw) => raw.clone(),
     }
   }
@@ -120,7 +121,7 @@ impl Handle {
     match self {
       Self::Int(value) => {
         out.push(INT_TAG);
-        out.extend_from_slice(&encode_i64(*value));
+        out.extend_from_slice(&encode_i64_arr(*value));
       }
       Self::Common(raw) => out.extend_from_slice(raw),
     }

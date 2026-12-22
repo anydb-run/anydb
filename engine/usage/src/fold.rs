@@ -1,11 +1,12 @@
 //! Time-first sealed-hour folder for business and metadata ledgers.
 
-use anydb_base::{KeyRange, MetaUsageDelta, RawUsageDelta, TimeoutBudget, next_key};
+use anydb_base::{KeyRange, MetaUsageDelta, RawUsageDelta, TimeoutBudget};
 use anydb_catalog::commit_txn_mutations;
 use anydb_kv_spi::{KeyRange as SpiKeyRange, KvPair as SpiKvPair, KvStore, KvTxn};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use ihash::HashSet;
+use ordkey::next_key;
 
 use crate::{
   Error, KvUsageStore, Result, UsageTarget,

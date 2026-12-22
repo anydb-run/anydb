@@ -2,10 +2,11 @@
 
 use std::error::Error;
 
-use anydb_base::{TimeoutBudget, Tso, strinc};
+use anydb_base::{TimeoutBudget, Tso};
 use anydb_catalog::{CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, RawPair};
 use anydb_kv_spi::{KvStore, KvTxn};
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 use super::support::{TestCluster, TestStore};
 
@@ -41,7 +42,7 @@ async fn seed_rows(
 
 async fn collect_all(catalog: &Catalog<TestStore>, ts: u64) -> TestResult<Vec<RawPair>> {
   let begin = b"r8k7/".to_vec();
-  let end = strinc(&begin).ok_or("prefix end")?;
+  let end = prefix_end(&begin).ok_or("prefix end")?;
   let mut cursor = begin;
   let mut out = Vec::new();
   loop {
@@ -85,7 +86,7 @@ fn r8k7_catalog_pages_bound_rows_bytes_and_keep_fixed_snapshot() -> TestResult {
     );
 
     let begin = b"r8k7/".to_vec();
-    let end = strinc(&begin).ok_or("prefix end")?;
+    let end = prefix_end(&begin).ok_or("prefix end")?;
     let snapshot_ts = next_ts(&catalog).await?;
     let (first_page, next) = catalog
       .scan_page_at(
@@ -161,7 +162,7 @@ fn r8k7_catalog_empty_range_issues_one_bounded_page() -> TestResult {
     let catalog = catalog(&cluster)?;
     let ts = next_ts(&catalog).await?;
     let begin = b"r8k7/empty".to_vec();
-    let end = strinc(&begin).ok_or("prefix end")?;
+    let end = prefix_end(&begin).ok_or("prefix end")?;
     let (pair_li, next) = catalog
       .scan_page_at(begin, end, ts, u32::MAX, TimeoutBudget::empty())
       .await?;

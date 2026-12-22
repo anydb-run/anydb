@@ -4,7 +4,7 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, strinc};
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, LeaseOwnerKind,
   LockMode, LockReq, advisory_lock_prefix, advisory_owner_raw,
@@ -15,6 +15,7 @@ use anydb_kv_spi::{
 };
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
+use ordkey::prefix_end;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -180,7 +181,7 @@ async fn scan_advisory_all(
   _budget: TimeoutBudget,
 ) -> Result<Vec<KvPair>, Box<dyn error::Error>> {
   let prefix = advisory_lock_prefix(ORG_ID, DB_ID);
-  let end = strinc(&prefix).ok_or("advisory prefix has no successor")?;
+  let end = prefix_end(&prefix).ok_or("advisory prefix has no successor")?;
   let pair_li = client
     .scan(&KeyRange::forward(prefix, end, 100_000), None, None)
     .await?;

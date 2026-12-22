@@ -3,8 +3,10 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
-  Error as GinError,
-  gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, KvGinStore, generation_of},
+  error::Error as GinError,
+  gin::{ShardedGin, write::generation_of},
+  key::{CHUNK_DOC_CNT, GinConfig},
+  store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;

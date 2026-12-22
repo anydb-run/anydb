@@ -66,6 +66,10 @@ pub enum Error {
   #[error("unsupported GIN row codec {0}")]
   UnsupportedCodec(u8),
 
+  /// The store returned a different number of slots than requested.
+  #[error("GIN batch read expected {expected} slots, got {actual}")]
+  BatchSize { expected: usize, actual: usize },
+
   /// The caller-supplied allocator adapter rejected the request.
   #[error("GIN document number allocation failed: {0}")]
   Alloc(Box<str>),
@@ -107,9 +111,11 @@ impl Error {
       | Self::Bitmap(_)
       | Self::DeltaKeyVersion(_)
       | Self::UnsupportedCodec(_) => SQLSTATE_DATA_CORRUPTED,
-      Self::GinDocId(_) | Self::ShardId(_) | Self::DeltaOffset(_) | Self::Alloc(_) => {
-        SQLSTATE_INTERNAL_ERROR
-      }
+      Self::GinDocId(_)
+      | Self::ShardId(_)
+      | Self::DeltaOffset(_)
+      | Self::BatchSize { .. }
+      | Self::Alloc(_) => SQLSTATE_INTERNAL_ERROR,
     }
   }
 

@@ -14,7 +14,11 @@ use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJobState, Error as DdlError, GinBackfillHost,
   GinPage, IndexBuildReq, Result as DdlResult, table_lock_key,
 };
-use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore, ShardedGin};
+use anydb_fts::{
+  gin::ShardedGin,
+  key::GinConfig,
+  store::{GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore},
+};
 use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
 use anydb_kv_spi::KvStore;

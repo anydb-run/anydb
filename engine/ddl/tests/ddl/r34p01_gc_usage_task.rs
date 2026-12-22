@@ -1,11 +1,12 @@
 //! r34p01: paged GC storage-accounting tasks accumulate raw byte deductions.
 
-use anydb_base::{TimeoutBudget, strinc};
+use anydb_base::TimeoutBudget;
 use anydb_catalog::{gc_task_key, gc_task_prefix};
 use anydb_ddl::{GcQueue, GcTask, GcTaskCtx, table_range};
 use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_tuple::push_record_prefix;
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 use super::common::{TestCluster, TestResult, abort_token, advance_gc, backend, drained};
 
@@ -92,7 +93,7 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     assert!(kv.get(&task_key, None, None).await?.is_none());
     let mut usage_prefix = Vec::new();
     push_record_prefix(&mut usage_prefix, 198);
-    let usage_end = strinc(&usage_prefix).ok_or("usage prefix has no successor")?;
+    let usage_end = prefix_end(&usage_prefix).ok_or("usage prefix has no successor")?;
     let pair_li = kv
       .scan(&KeyRange::forward(usage_prefix, usage_end, 16), None, None)
       .await?;
@@ -114,7 +115,7 @@ fn usage_task_pages_across_drains_and_emits_negative_storage_delta() -> TestResu
     assert_eq!(total_delta, -i64::try_from(expected_byte).unwrap_or(i64::MAX));
     assert_eq!(page_seq_li, vec![1, 2], "page identity must be monotonic");
     let task_prefix = gc_task_prefix();
-    let task_end = strinc(&task_prefix).ok_or("GC task prefix has no successor")?;
+    let task_end = prefix_end(&task_prefix).ok_or("GC task prefix has no successor")?;
     let task_pair_li = kv
       .scan(&KeyRange::forward(task_prefix, task_end, 16), None, None)
       .await?;

@@ -80,7 +80,7 @@ pub use json::{
   jsonb_build_object, jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
   write_datum_json,
 };
-pub use key::{KeyBound, KeyRange, PrefixRange, next_key, strinc, strinc_in_place};
+pub use key::{KeyBound, KeyRange, PrefixRange};
 pub use lock::{LockStrength, LockWait};
 pub use lru::BoundedLru;
 pub use mem_tracker::{

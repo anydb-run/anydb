@@ -10,11 +10,12 @@ use core::result::Result as CoreResult;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId,
-  TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, strinc,
+  DatabaseId, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
+  TimeoutCeiling, Tso, cold_stack,
 };
 use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
+use ordkey::{next_key, prefix_end};
 
 use crate::{
   cache::{CachedTable, CatalogCache, CatalogInvalidation},

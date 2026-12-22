@@ -7,6 +7,7 @@
 //! dimensions) before a kernel runs, and text literals follow pgvector's
 //! `[1, 2, 3]` syntax.
 
+use core::result::Result as CoreResult;
 use std::borrow::Cow;
 
 use anydb_base::{
@@ -28,8 +29,6 @@ const MAX_DIM: usize = 16_000;
 
 /// Borrowed or freshly parsed vector elements.
 type VecCow<'a> = Cow<'a, [f32]>;
-/// A pair of validated vector operands.
-type VecPair<'a> = (VecCow<'a>, VecCow<'a>);
 
 /// PostgreSQL `vector` (`pgvector`) built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]
@@ -264,6 +263,12 @@ fn not_finite_err(value: f32) -> anydb_engine_spi::PluginErr {
 
 fn tuple_err(error: anydb_tuple::Error) -> anydb_engine_spi::PluginErr {
   let sqlstate = match error {
+    Error::VectorDimMismatch { left, right } => {
+      return plugin_err(
+        SQLSTATE_DATA_EXCEPTION,
+        format!("different vector dimensions {left} and {right}"),
+      );
+    }
     Error::LittleEndianOnly => SQLSTATE_FEATURE_NOT_SUPPORTED,
     _ => SQLSTATE_DATA_EXCEPTION,
   };
@@ -335,77 +340,48 @@ fn datum_vec_inner(datum: &OwnedDatum) -> Result<VecCow<'_>> {
   }
 }
 
-fn vector_pair<'a>(arg_li: &'a [OwnedDatum], name: &str) -> Result<VecPair<'a>> {
-  let [left, right] = arg_li else {
-    return Err(arity_err(name, arg_li.len()));
-  };
-  Ok((datum_vec_kernel(left)?, datum_vec_kernel(right)?))
-}
-
-fn check_same_dim(left: &[f32], right: &[f32]) -> Result<()> {
-  if left.len() != right.len() {
-    return Err(plugin_err(
-      SQLSTATE_DATA_EXCEPTION,
-      format!(
-        "different vector dimensions {} and {}",
-        left.len(),
-        right.len()
-      ),
-    ));
-  }
-  Ok(())
-}
-
 fn to_ref(value: &[f32]) -> Result<VectorFloat32Ref<'_>> {
   VectorFloat32Ref::from_f32(value).map_err(tuple_err)
 }
 
+fn metric(
+  arg_li: &[OwnedDatum],
+  name: &str,
+  apply: impl for<'a> FnOnce(VectorFloat32Ref<'a>, VectorFloat32Ref<'a>) -> CoreResult<f64, Error>,
+) -> Result<OwnedDatum> {
+  let [left, right] = arg_li else {
+    return Err(arity_err(name, arg_li.len()));
+  };
+  let left = datum_vec_kernel(left)?;
+  let right = datum_vec_kernel(right)?;
+  apply(to_ref(&left)?, to_ref(&right)?)
+    .map(OwnedDatum::Float8)
+    .map_err(tuple_err)
+}
+
 fn fn_l2_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
-  let (left, right) = vector_pair(arg_li, "l2_distance")?;
-  check_same_dim(&left, &right)?;
-  let distance = to_ref(&left)?
-    .l2_distance(to_ref(&right)?)
-    .map_err(tuple_err)?;
-  Ok(OwnedDatum::Float8(distance))
+  metric(arg_li, "l2_distance", |a, b| a.l2_distance(b))
 }
 
 fn fn_cosine_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
-  let (left, right) = vector_pair(arg_li, "cosine_distance")?;
-  check_same_dim(&left, &right)?;
-  let distance = to_ref(&left)?
-    .cosine_distance(to_ref(&right)?)
-    .map_err(tuple_err)?;
-  Ok(OwnedDatum::Float8(distance))
+  metric(arg_li, "cosine_distance", |a, b| a.cosine_distance(b))
 }
 
 fn fn_inner_product(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
-  let (left, right) = vector_pair(arg_li, "inner_product")?;
-  check_same_dim(&left, &right)?;
-  let product = to_ref(&left)?
-    .inner_product(to_ref(&right)?)
-    .map_err(tuple_err)?;
-  Ok(OwnedDatum::Float8(product))
+  metric(arg_li, "inner_product", |a, b| a.inner_product(b))
 }
 
 fn fn_negative_inner_product(
   arg_li: &[OwnedDatum],
   _host: &mut dyn PluginHost,
 ) -> Result<OwnedDatum> {
-  let (left, right) = vector_pair(arg_li, "vector_negative_inner_product")?;
-  check_same_dim(&left, &right)?;
-  let product = to_ref(&left)?
-    .negative_inner_product(to_ref(&right)?)
-    .map_err(tuple_err)?;
-  Ok(OwnedDatum::Float8(product))
+  metric(arg_li, "vector_negative_inner_product", |a, b| {
+    a.negative_inner_product(b)
+  })
 }
 
 fn fn_l1_distance(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
-  let (left, right) = vector_pair(arg_li, "l1_distance")?;
-  check_same_dim(&left, &right)?;
-  let distance = to_ref(&left)?
-    .l1_distance(to_ref(&right)?)
-    .map_err(tuple_err)?;
-  Ok(OwnedDatum::Float8(distance))
+  metric(arg_li, "l1_distance", |a, b| a.l1_distance(b))
 }
 
 fn fn_vector_dim(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -423,7 +399,9 @@ fn fn_vector_norm(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<O
     return Err(arity_err("vector_norm", arg_li.len()));
   };
   let value = datum_vec_kernel(value)?;
-  Ok(OwnedDatum::Float8(to_ref(&value)?.l2_norm()))
+  Ok(OwnedDatum::Float8(
+    to_ref(&value)?.l2_norm().map_err(tuple_err)?,
+  ))
 }
 
 fn fn_l2_normalize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
@@ -431,7 +409,7 @@ fn fn_l2_normalize(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<
     return Err(arity_err("l2_normalize", arg_li.len()));
   };
   let value = datum_vec_kernel(value)?;
-  let norm = to_ref(&value)?.l2_norm();
+  let norm = to_ref(&value)?.l2_norm().map_err(tuple_err)?;
   if norm == 0.0 {
     return Ok(OwnedDatum::Vector(vec![0.0_f32; value.len()]));
   }

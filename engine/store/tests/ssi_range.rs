@@ -2,7 +2,7 @@
 
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, strinc};
+use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta, table_boundary};
 use anydb_index::Handle;
 use anydb_kv_mock::spi::MockKvCluster;
@@ -12,6 +12,7 @@ use anydb_store::{
 };
 use anydb_tuple::{KeyDatum, encode_key};
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 mod support;
 
@@ -457,11 +458,11 @@ fn second_direct_scan_on_disjoint_ranges_still_tracks_epoch() -> TestResult {
 
     let mut first_begin = row_prefix(1024);
     first_begin.push(0x04);
-    let first_end = strinc(&first_begin).ok_or("missing first upper bound")?;
+    let first_end = prefix_end(&first_begin).ok_or("missing first upper bound")?;
 
     let mut second_begin = row_prefix(1024);
     second_begin.push(0x05);
-    let second_end = strinc(&second_begin).ok_or("missing second upper bound")?;
+    let second_end = prefix_end(&second_begin).ok_or("missing second upper bound")?;
 
     let mode_b = ScanScope::Table {
       phys_table_id: 1024,
@@ -485,11 +486,7 @@ fn second_direct_scan_on_disjoint_ranges_still_tracks_epoch() -> TestResult {
     );
 
     let mut writer = begin(&cluster, cfg).await?;
-    store.insert(
-      &mut writer,
-      &Handle::Common(vec![0x05, b'k']),
-      &row_a(),
-    )?;
+    store.insert(&mut writer, &Handle::Common(vec![0x05, b'k']), &row_a())?;
     writer.commit().await?;
 
     let err = reader

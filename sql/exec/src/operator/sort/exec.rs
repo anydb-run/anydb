@@ -1,4 +1,50 @@
 // External merge sort and bounded top-N execution.
+use loser_tree::LoserTree;
+
+// Capture the ordering once per pass, not in each row. The tree stores only
+// stream indices in its internal nodes and breaks equal keys by input order.
+type RowCmp = Box<dyn Fn(&DataRow, &DataRow) -> Ordering>;
+
+struct RunMerge {
+  reader_li: Vec<SpillRunReader<SpillBackend>>,
+  tree: LoserTree<DataRow, RowCmp>,
+}
+
+impl RunMerge {
+  async fn open<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+    manager: &SpillManager<SpillBackend>,
+    id_li: &[u64],
+    out_ty: &[SqlType],
+    key_li: Rc<[SortKeySpec]>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<Self> {
+    let mut reader_li = Vec::with_capacity(id_li.len());
+    let mut head_li = Vec::with_capacity(id_li.len());
+    for &id in id_li {
+      if let Some(mut reader) = SpillRunReader::open(manager, id, out_ty, None, ctx).await? {
+        head_li.push(reader.next_row(ctx).await?);
+        reader_li.push(reader);
+      }
+    }
+    let cmp: RowCmp = Box::new(move |a, b| cmp_row(a, b, &key_li));
+    Ok(Self {
+      reader_li,
+      tree: LoserTree::new(head_li, cmp),
+    })
+  }
+
+  async fn next<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+    &mut self,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<Option<DataRow>> {
+    let Some((idx, _)) = self.tree.peek_winner() else {
+      return Ok(None);
+    };
+    let next = self.reader_li[idx].next_row(ctx).await?;
+    Ok(self.tree.replace_winner(next).map(|(_, row)| row))
+  }
+}
+
 /// Maximum number of sorted runs merged concurrently in one pass.
 pub const MAX_MERGE_FANIN: usize = 64;
 
@@ -6,7 +52,7 @@ pub const MAX_MERGE_FANIN: usize = 64;
 ///
 /// Sorted runs are written once memory crosses the effective `work_mem`, then
 /// consumed directly through one streaming reader per run. The final K-way
-/// merge is a bounded min-heap, so neither the merge input nor the output is
+/// merge is a bounded loser tree, so neither the merge input nor the output is
 /// materialized.
 pub struct SortedExec<B: KvStore> {
   out_ty: Vec<SqlType>,
@@ -18,8 +64,7 @@ pub struct SortedExec<B: KvStore> {
   mem_chunk_li: Vec<DataChunk>,
   mem_entry_li: Vec<SortEntry>,
   mem_cursor: usize,
-  reader_li: Vec<SpillRunReader<SpillBackend>>,
-  heap: BinaryHeap<HeapItem>,
+  merge: Option<Box<RunMerge>>,
   /// Optional top-N bound; `None` keeps every row.
   limit: Option<usize>,
 }
@@ -37,8 +82,7 @@ impl<B: KvStore> SortedExec<B> {
       mem_chunk_li: Vec::new(),
       mem_entry_li: Vec::new(),
       mem_cursor: 0,
-      reader_li: Vec::new(),
-      heap: BinaryHeap::new(),
+      merge: None,
       limit: None,
     }
   }
@@ -275,21 +319,9 @@ impl<B: KvStore> SortedExec<B> {
       }
       id_li = next_id_li;
     }
-    for id in id_li {
-      let Some(mut reader) = SpillRunReader::open(&manager, id, &self.out_ty, None, ctx).await?
-      else {
-        continue;
-      };
-      let cursor = self.reader_li.len();
-      if let Some(row) = reader.next_row(ctx).await? {
-        self.heap.push(HeapItem {
-          row,
-          cursor,
-          key_li: Rc::clone(&key_li),
-        });
-      }
-      self.reader_li.push(reader);
-    }
+    self.merge = Some(Box::new(
+      RunMerge::open(&manager, &id_li, &self.out_ty, key_li, ctx).await?,
+    ));
     self.spill = Some(manager);
     Ok(())
   }
@@ -302,47 +334,22 @@ impl<B: KvStore> SortedExec<B> {
     key_li: Rc<[SortKeySpec]>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<u64> {
-    let mut reader_li: Vec<SpillRunReader<SpillBackend>> = Vec::with_capacity(batch.len());
-    let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(batch.len());
-    for &id in batch {
-      let Some(mut reader) = SpillRunReader::open(manager, id, &self.out_ty, None, ctx).await?
-      else {
-        continue;
-      };
-      let cursor = reader_li.len();
-      if let Some(row) = reader.next_row(ctx).await? {
-        heap.push(HeapItem {
-          row,
-          cursor,
-          key_li: Rc::clone(&key_li),
-        });
-      }
-      reader_li.push(reader);
-    }
+    let mut merge = RunMerge::open(manager, batch, &self.out_ty, key_li, ctx).await?;
     let mut block_row_li: Vec<DataRow> = Vec::with_capacity(SPILL_BLOCK_ROW_CNT);
     let mut block_len_li: Vec<u32> = Vec::new();
     let mut block_li: Vec<Vec<u8>> = Vec::new();
     let mut total_row_cnt = 0usize;
-    while let Some(item) = heap.pop() {
+    while let Some(row) = merge.next(ctx).await? {
       ctx.tick(total_row_cnt)?;
-      let cursor = item.cursor;
-      block_row_li.push(item.row);
-      total_row_cnt = total_row_cnt.saturating_add(1);
-      if let Some(reader) = reader_li.get_mut(cursor)
-        && let Some(row) = reader.next_row(ctx).await?
-      {
-        heap.push(HeapItem {
-          row,
-          cursor,
-          key_li: item.key_li,
-        });
-      }
+      block_row_li.push(row);
+      total_row_cnt += 1;
       if block_row_li.len() >= SPILL_BLOCK_ROW_CNT {
         let chunk = DataChunk::from_owned_row_li(self.out_ty.clone(), take(&mut block_row_li))?;
         let payload = encode_chunk_range(&self.out_ty, &chunk, 0, chunk.row_len())?;
         let frame = Frame::pack_adaptive(&payload)?;
         block_len_li.push(
-          u32::try_from(frame.len()).map_err(|_| Error::CorruptSpill("spill block is too large"))?,
+          u32::try_from(frame.len())
+            .map_err(|_| Error::CorruptSpill("spill block is too large"))?,
         );
         block_li.push(frame);
       }
@@ -356,7 +363,7 @@ impl<B: KvStore> SortedExec<B> {
       );
       block_li.push(frame);
     }
-    drop(reader_li);
+    drop(merge);
     manager
       .write_block_run(0, total_row_cnt, &block_len_li, &block_li, ctx)
       .await
@@ -369,8 +376,7 @@ impl<B: KvStore> SortedExec<B> {
     self.mem_chunk_li.clear();
     self.mem_entry_li.clear();
     self.mem_cursor = 0;
-    self.reader_li.clear();
-    self.heap.clear();
+    self.merge = None;
     // A reused correlated subquery must not merge runs left by the previous
     // evaluation against the newly produced ones.
     if let Some(spill) = self.spill.as_mut() {
@@ -408,23 +414,17 @@ impl<B: KvStore> SortedExec<B> {
       }
       return Ok(Some(chunk));
     }
+    let Some(merge) = &mut self.merge else {
+      return Ok(None);
+    };
     let mut row_li = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
     while row_li.len() < DEFAULT_CHUNK_ROW_CNT {
       ctx.tick(row_li.len())?;
-      let Some(item) = self.heap.pop() else {
+      let Some(row) = merge.next(ctx).await? else {
+        self.merge = None;
         break;
       };
-      let cursor = item.cursor;
-      row_li.push(item.row);
-      if let Some(reader) = self.reader_li.get_mut(cursor)
-        && let Some(row) = reader.next_row(ctx).await?
-      {
-        self.heap.push(HeapItem {
-          row,
-          cursor,
-          key_li: item.key_li,
-        });
-      }
+      row_li.push(row);
     }
     if row_li.is_empty() {
       return Ok(None);

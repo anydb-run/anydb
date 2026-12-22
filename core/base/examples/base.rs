@@ -9,7 +9,7 @@ fn main() -> Result<(), Error> {
   let org = OrgId::new(7);
   assert_eq!(org.get(), 7);
 
-  // Half-open [prefix, strinc(prefix)) range; an all-0xFF prefix is unbounded.
+  // Half-open [prefix, prefix_end(prefix)) range; an all-0xFF prefix is unbounded.
   let range = KeyRange::prefix_range(b"user:");
   assert!(range.contains(b"user:1"));
 

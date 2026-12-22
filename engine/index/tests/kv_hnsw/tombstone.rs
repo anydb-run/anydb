@@ -1,11 +1,12 @@
 //! Tombstone visibility, bounded cleanup and entry recovery tests.
 
-use anydb_base::{IndexId, TimeoutBudget, strinc};
+use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, encode_adjacency, encode_vector};
 use anydb_kv_mock::spi::MockKvCluster;
 use anydb_kv_spi::{KeyRange, KvStore};
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 use super::{CountingStore, TestResult, state_entry_at};
 
@@ -50,7 +51,7 @@ fn hnsw_tombstone_cleanup_removes_rows_and_migrates_entry() -> TestResult {
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 1);
 
     let base = spec.base_prefix()?;
-    let end = strinc(&base).ok_or(Error::CorruptEntry("scope has no upper bound"))?;
+    let end = prefix_end(&base).ok_or(Error::CorruptEntry("scope has no upper bound"))?;
     let pair_li = kv
       .scan(&KeyRange::forward(base, end, 1_000), None, None)
       .await?;

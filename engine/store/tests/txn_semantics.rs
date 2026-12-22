@@ -1,8 +1,8 @@
 //! Isolation, lock-strength, savepoint, retry and assertion semantics.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId,
-  SqlType, TableId, TierPolicy, strinc,
+  ColId, DatabaseId, IndexId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
+  TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
@@ -12,6 +12,7 @@ use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_kv_spi::KvErr;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, row_prefix};
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 type TestResult = Result<(), Error>;
 type TxnResult = Result<SqlTxn<ScopedMemKvStore>, Error>;
@@ -669,7 +670,7 @@ fn direct_serializable_scan_tracks_the_table_epoch() -> TestResult {
     let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let begin_key = row_prefix(PHYS_TABLE_ID);
-    let end_key = strinc(&begin_key).ok_or(Error::Unsupported("missing upper bound"))?;
+    let end_key = prefix_end(&begin_key).ok_or(Error::Unsupported("missing upper bound"))?;
     let mut reader = begin(&cluster, serial_cfg()).await?;
     // Under r19k2, serializable user-table scans require explicit descriptor scope.
     let err = reader

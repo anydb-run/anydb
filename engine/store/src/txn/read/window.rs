@@ -2,9 +2,9 @@
 
 use core::{mem, ops::Bound};
 
-use anydb_base::next_key;
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
+use ordkey::next_key;
 
 use super::super::{
   SqlTxn,

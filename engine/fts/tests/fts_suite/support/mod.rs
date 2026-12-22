@@ -8,11 +8,14 @@ use std::error::Error as StdError;
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_fts::{
-  Result as GinResult,
+  doc_set::DocSet,
+  error::{Error as GinError, Result as GinResult},
   gin::{
-    CompactReport, DELTA_GEN_BITS, DocSet, GinConfig, GinDocAlloc, GinDocKey, GinWriteKey,
-    KvGinStore, ShardedGin,
+    ShardedGin,
+    write::{CompactReport, DELTA_GEN_BITS},
   },
+  key::GinConfig,
+  store::{GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore},
 };
 use anydb_fts_core::{TsQuery, TsVector};
 use anydb_index::Handle;
@@ -122,7 +125,7 @@ pub async fn search_int_handle_li(
     match handle {
       Handle::Int(value) => out.push(value),
       Handle::Common(_) => {
-        return Err(anydb_fts::Error::CorruptRow(
+        return Err(GinError::CorruptRow(
           "expected an integer primary-key handle",
         ));
       }

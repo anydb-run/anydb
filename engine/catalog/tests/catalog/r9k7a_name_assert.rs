@@ -13,6 +13,7 @@ use anydb_catalog::{
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_kv_spi::{KeyRange, KvStore};
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
@@ -105,7 +106,7 @@ async fn name_rows(
   _budget: TimeoutBudget,
 ) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
   let begin = meta_name_schema_prefix(1, 2, schema_id.get());
-  let end = anydb_base::strinc(&begin).ok_or("name prefix overflow")?;
+  let end = prefix_end(&begin).ok_or("name prefix overflow")?;
   let pair_li = backend
     .scan(&KeyRange::forward(begin, end, 64), None, None)
     .await?;

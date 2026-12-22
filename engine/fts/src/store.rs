@@ -5,16 +5,18 @@
 //! [`KvGinStore`] is the production adapter over one [`SqlTxn`].
 
 use core::future::Future;
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, time::Instant, vec::IntoIter};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{DatabaseId, Error as AnydbBaseError, IndexId, OrgId, TimeoutBudget, TimeoutKind};
 use anydb_kv_spi::{KvStore, WriteCond};
 use anydb_store::{SqlTxn, sidecar_object_byte};
+use ordkey::next_key;
 
 use crate::{
   KvPair,
   error::{Error, Result},
+  key::{ScanSpan, past_end},
 };
 
 /// Maximum key pairs fetched by one store scan page or batch-get chunk.
@@ -303,9 +305,7 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
     self.arm(budget)?;
     let value_li = self.txn.batch_get(key_li).await.map_err(Error::from)?;
     for (key, value) in key_li.iter().zip(value_li.iter()) {
-      let width = value
-        .as_deref()
-        .map(|raw| sidecar_object_byte(key, raw));
+      let width = value.as_deref().map(|raw| sidecar_object_byte(key, raw));
       self.remember(key, width);
     }
     Ok(value_li)
@@ -352,10 +352,7 @@ impl<B: KvStore> GinStore for KvGinStore<'_, B> {
   ) -> Result<()> {
     self.arm(budget)?;
     let before = self.before_width(key);
-    self
-      .txn
-      .delete_with_cond(key, cond)
-      .map_err(Error::from)?;
+    self.txn.delete_with_cond(key, cond).map_err(Error::from)?;
     self.record_delete(key, before);
     Ok(())
   }
@@ -393,19 +390,64 @@ pub(crate) fn check_budget(budget: TimeoutBudget) -> Result<()> {
   })
 }
 
-/// Reads `key_li` in bounded [`SCAN_PAGE`] chunks, checking the budget between
-/// chunks so a wide lookup cannot outlive its statement.
+/// A page cursor owns no transaction borrow, so two ranges can be merged
+/// on the same snapshot. A row stays available until the consumer advances.
+pub(crate) struct Scan {
+  span: ScanSpan,
+  page: IntoIter<KvPair>,
+  done: bool,
+}
+
+impl Scan {
+  pub(crate) fn new(span: ScanSpan) -> Self {
+    Self {
+      span,
+      page: Vec::new().into_iter(),
+      done: false,
+    }
+  }
+
+  pub(crate) async fn peek(
+    &mut self,
+    store: &mut impl GinStore,
+    budget: TimeoutBudget,
+  ) -> Result<Option<&KvPair>> {
+    if self.page.len() == 0 && !self.done {
+      check_budget(budget)?;
+      let end = self.span.end.as_deref();
+      let page = store.scan(&self.span.begin, end, SCAN_PAGE, budget).await?;
+      self.done = page.len() < SCAN_PAGE as usize;
+      if !self.done
+        && let Some((key, _)) = page.last()
+      {
+        self.span.begin = next_key(key);
+        self.done = past_end(&self.span.begin, end);
+      }
+      self.page = page.into_iter();
+    }
+    Ok(self.page.as_slice().first())
+  }
+
+  pub(crate) fn advance(&mut self) {
+    self.page.next();
+  }
+}
+
+/// Every caller bounds its own key page. Missing rows occupy a None slot.
 pub(crate) async fn batch_get_page(
   store: &mut impl GinStore,
   key_li: &[Vec<u8>],
   budget: TimeoutBudget,
 ) -> Result<Vec<Option<Vec<u8>>>> {
-  let mut out = Vec::with_capacity(key_li.len());
-  for chunk in key_li.chunks(SCAN_PAGE as usize) {
-    check_budget(budget)?;
-    out.extend(store.batch_get(chunk, budget).await?);
+  check_budget(budget)?;
+  let raw_li = store.batch_get(key_li, budget).await?;
+  if key_li.len() != raw_li.len() {
+    return Err(Error::BatchSize {
+      expected: key_li.len(),
+      actual: raw_li.len(),
+    });
   }
-  Ok(out)
+  Ok(raw_li)
 }
 
 /// Commits `pair_li` in bounded [`SCAN_PAGE`] batches.

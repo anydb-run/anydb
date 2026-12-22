@@ -5,6 +5,7 @@ use anydb_catalog::{Catalog, CatalogNameKind, TableKey, meta_name_key, meta_name
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
 use anydb_kv_spi::{KeyRange, KvPair, KvStore};
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 use super::common::{
   DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta,
@@ -12,7 +13,7 @@ use super::common::{
 
 async fn name_rows(cluster: &TestCluster) -> TestResult<Vec<KvPair>> {
   let begin = meta_name_schema_prefix(1, DB_ID, SCHEMA_ID);
-  let end = anydb_base::strinc(&begin).ok_or("name prefix overflow")?;
+  let end = prefix_end(&begin).ok_or("name prefix overflow")?;
   let kv = backend(cluster)?;
   Ok(kv.scan(&KeyRange::forward(begin, end, 64), None, None).await?)
 }

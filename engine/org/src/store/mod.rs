@@ -18,12 +18,13 @@ mod write;
 
 use anydb_base::{
   DatabaseId, EngineKind, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, NodeId, OrgId, PrefixRange,
-  RoleId, TimeoutBudget, Tso, cas_backoff_wait, next_key,
+  RoleId, TimeoutBudget, Tso, cas_backoff_wait,
 };
 use anydb_catalog::{CatalogMutation, commit_txn_mutations, is_cas_conflict};
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 pub use directory::{DB_RESOURCE_PAGE_MAX, DbRename, DbRetirePage};
 use hlc_clock::HlcTs;
+use ordkey::next_key;
 pub use write::OrgDestroyPage;
 
 /// Raw `(key, value)` pair returned by internal prefix scans.

@@ -27,6 +27,8 @@ thiserror.workspace = true
 pg_bytea = "0.1.0"
 uuid.workspace = true
 hlc_clock.workspace = true
+ordkey = "0.1.0"
+vec_dist = "0.1.0"
 
 [dev-dependencies]
 anydb_kv_mock.workspace = true

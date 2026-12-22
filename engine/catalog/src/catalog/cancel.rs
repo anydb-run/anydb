@@ -40,7 +40,7 @@ impl<B: KvStore> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<(u32, CancelSignal)>> {
     let begin = cancel_signal_prefix(target_node_id);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let end = prefix_end(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut signal_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {

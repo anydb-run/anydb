@@ -9,23 +9,24 @@
 //! Lexemes whose documents live in disjoint shards are never scanned page by
 //! page.
 
-use std::{collections::BTreeMap, mem, ops::BitOrAssign};
+use core::cmp::Ordering;
+use std::collections::{BTreeMap, btree_map::Entry};
 
-use anydb_base::{TimeoutBudget, next_key};
+use anydb_base::TimeoutBudget;
 use roaring::RoaringBitmap;
 
 use super::ShardedGin;
 use crate::{
-  codec::{decode_chunk, decode_delta},
+  codec::{decode_chunk, decode_delta, intersect_chunk},
   doc_set::DocSet,
   error::{Error, Result},
-  key::{past_end, push_lexeme},
-  store::{GinStore, SCAN_PAGE, batch_get_page},
+  key::{DELTA_SEP, ScanSpan, push_lexeme},
+  store::{GinStore, SCAN_PAGE, Scan, batch_get_page},
 };
 
 /// Final live and dead offsets of one `(lexeme, shard)` after generation merge.
 #[derive(Debug, Default)]
-pub(crate) struct DeltaOverlay {
+pub(super) struct DeltaOverlay {
   /// Document offsets inserted by the newest operation.
   live: RoaringBitmap,
   /// Document offsets tombstoned by the newest operation.
@@ -34,7 +35,7 @@ pub(crate) struct DeltaOverlay {
 
 impl DeltaOverlay {
   /// Applies one operation in ascending generation order.
-  pub(crate) fn record(&mut self, offset: u32, live: bool) {
+  pub(super) fn record(&mut self, offset: u32, live: bool) {
     if live {
       self.dead.remove(offset);
       self.live.insert(offset);
@@ -45,40 +46,53 @@ impl DeltaOverlay {
   }
 
   /// Overlays the accumulated delta onto one shard bitmap; a tombstone wins.
-  pub(crate) fn apply(&self, bitmap: &mut RoaringBitmap) {
+  pub(super) fn apply(&self, bitmap: &mut RoaringBitmap) {
     *bitmap |= &self.live;
     *bitmap -= &self.dead;
   }
 }
 
-/// Pending delta rows grouped by escaped lexeme and shard.
-pub(crate) type DeltaMap = BTreeMap<Vec<u8>, BTreeMap<u64, DeltaOverlay>>;
+type ShardDelta = BTreeMap<u64, DeltaOverlay>;
+
+/// A term is ordered with its separator. An escaped zero sorts before it.
+fn term_order(a: &[u8], b: &[u8]) -> Ordering {
+  a.iter()
+    .chain([&DELTA_SEP])
+    .cmp(b.iter().chain([&DELTA_SEP]))
+}
+
+fn union_chunk(out: &mut DocSet, chunk: u64, bitmap: RoaringBitmap) {
+  if bitmap.is_empty() {
+    return;
+  }
+  match out.chunk_li.entry(chunk) {
+    Entry::Vacant(entry) => {
+      entry.insert(bitmap);
+    }
+    Entry::Occupied(mut entry) => *entry.get_mut() |= bitmap,
+  }
+}
 
 impl ShardedGin {
-  /// Posting set of one lexeme: compressed shards overlaid with live deltas.
+  /// Reads one term and its generation-ordered changes.
   pub async fn lexeme_doc_set(
     &self,
     store: &mut impl GinStore,
     lexeme: &str,
     budget: TimeoutBudget,
   ) -> Result<DocSet> {
-    let mut delta = BTreeMap::new();
-    let escaped = escape(lexeme);
+    let term = escape(lexeme);
     self
-      .lexeme_delta(store, &escaped, &mut delta, budget)
-      .await?;
-    let chunk_li = self
-      .lexeme_chunk_li(store, &escaped, &delta, budget)
-      .await?;
-    Ok(doc_set_of(chunk_li))
+      .read_posting(
+        store,
+        self.key.chunk_escaped_span(&term),
+        self.key.delta_escaped_span(&term),
+        budget,
+      )
+      .await
   }
 
-  /// Posting set of every lexeme starting with `prefix`.
-  ///
-  /// The chunk rows are walked in lexeme order: one lexeme's shards are
-  /// overlaid with that lexeme's pending deltas and merged into the result as
-  /// soon as its run ends, so only one lexeme stays resident. A lexeme that
-  /// exists only in an un-compacted delta contributes afterwards.
+  /// Merge both ordered ranges once, retaining deltas for just one term.
   pub async fn prefix_doc_set(
     &self,
     store: &mut impl GinStore,
@@ -88,363 +102,129 @@ impl ShardedGin {
     if prefix.is_empty() {
       return Ok(DocSet::new());
     }
-    let mut out = DocSet::new();
-    let has_chunk = self
-      .chunk_prefix_run(store, prefix, &mut out, budget)
-      .await?;
     self
-      .delta_only_run(store, prefix, has_chunk, &mut out, budget)
-      .await?;
-    Ok(out)
+      .read_posting(
+        store,
+        self.key.chunk_prefix_span(prefix),
+        self.key.delta_prefix_span(prefix),
+        budget,
+      )
+      .await
   }
 
-  /// Streams the chunk rows of `prefix`, one lexeme run at a time.
-  ///
-  /// Returns whether the prefix has any compressed chunk row at all.
-  async fn chunk_prefix_run(
+  async fn read_posting(
     &self,
     store: &mut impl GinStore,
-    prefix: &str,
-    out: &mut DocSet,
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    let span = self.key.chunk_prefix_span(prefix);
-    let mut cursor = span.begin;
-    let mut run_escaped = Vec::new();
-    let mut run: BTreeMap<u64, RoaringBitmap> = BTreeMap::new();
-    let mut has_chunk = false;
-    loop {
-      let page = store
-        .scan(&cursor, span.end.as_deref(), SCAN_PAGE, budget)
-        .await?;
-      let Some((last_key, _)) = page.last() else {
-        break;
-      };
-      let short = page.len() < SCAN_PAGE as usize;
-      cursor = next_key(last_key);
-      for (key, value) in page {
-        has_chunk = true;
-        let (escaped, chunk) = self
-          .key
-          .parse_chunk_key(&key)
-          .ok_or(Error::CorruptRow("chunk key"))?;
-        if !run.is_empty() && escaped != run_escaped.as_slice() {
-          let done = mem::take(&mut run);
-          self
-            .overlay_run(store, &run_escaped, done, out, budget)
-            .await?;
-        }
-        if run.is_empty() {
-          run_escaped.clear();
-          run_escaped.extend_from_slice(escaped);
-        }
-        run.insert(chunk, decode_chunk(&value)?);
-      }
-      if short || past_end(&cursor, span.end.as_deref()) {
-        break;
-      }
-    }
-    if !run.is_empty() {
-      self
-        .overlay_run(store, &run_escaped, run, out, budget)
-        .await?;
-    }
-    Ok(has_chunk)
-  }
-
-  /// Overlays one lexeme's deltas onto its chunk run and merges it into `out`.
-  async fn overlay_run(
-    &self,
-    store: &mut impl GinStore,
-    escaped: &[u8],
-    mut run: BTreeMap<u64, RoaringBitmap>,
-    out: &mut DocSet,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let mut delta = BTreeMap::new();
-    self
-      .lexeme_delta(store, escaped, &mut delta, budget)
-      .await?;
-    // A delta may cover a shard that has not been compacted yet, so it also
-    // introduces shard numbers the chunk scan did not see.
-    for (&chunk, chunk_delta) in &delta {
-      chunk_delta.apply(run.entry(chunk).or_default());
-    }
-    merge_run(out, run);
-    Ok(())
-  }
-
-  /// Appends the lexemes that exist only as pending deltas.
-  async fn delta_only_run(
-    &self,
-    store: &mut impl GinStore,
-    prefix: &str,
-    has_chunk: bool,
-    out: &mut DocSet,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let span = self.key.delta_prefix_span(prefix);
-    let mut cursor = span.begin;
-    let mut run_escaped = Vec::new();
-    let mut run: BTreeMap<u64, DeltaOverlay> = BTreeMap::new();
-    loop {
-      let page = store
-        .scan(&cursor, span.end.as_deref(), SCAN_PAGE, budget)
-        .await?;
-      let Some((last_key, _)) = page.last() else {
-        break;
-      };
-      let short = page.len() < SCAN_PAGE as usize;
-      cursor = next_key(last_key);
-      for (key, value) in page {
-        let (_, escaped, chunk, offset) = self.key.parse_delta(&key)?;
-        let live = decode_delta(&value)?;
-        if !run.is_empty() && escaped != run_escaped.as_slice() {
-          let done = mem::take(&mut run);
-          self
-            .merge_delta_only(store, &run_escaped, (done, has_chunk), out, budget)
-            .await?;
-        }
-        if run.is_empty() {
-          run_escaped.clear();
-          run_escaped.extend_from_slice(escaped);
-        }
-        merge_chunk_delta(&mut run, chunk, offset, live);
-      }
-      if short || past_end(&cursor, span.end.as_deref()) {
-        break;
-      }
-    }
-    if !run.is_empty() {
-      self
-        .merge_delta_only(store, &run_escaped, (run, has_chunk), out, budget)
-        .await?;
-    }
-    Ok(())
-  }
-
-  /// Merges one delta-only lexeme run unless its chunk rows were already read.
-  async fn merge_delta_only(
-    &self,
-    store: &mut impl GinStore,
-    escaped: &[u8],
-    delta: (BTreeMap<u64, DeltaOverlay>, bool),
-    out: &mut DocSet,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let (run, has_chunk) = delta;
-    if has_chunk {
-      // A lexeme with a chunk row was overlaid by the chunk walk, so its
-      // deltas are already part of `out`. One bounded probe keeps the check
-      // independent of how many lexemes the prefix covers.
-      let span = self.key.chunk_escaped_span(escaped);
-      let probe = store
-        .scan(&span.begin, span.end.as_deref(), 1, budget)
-        .await?;
-      if !probe.is_empty() {
-        return Ok(());
-      }
-    }
-    for (chunk, delta) in run {
-      let mut bitmap = RoaringBitmap::new();
-      delta.apply(&mut bitmap);
-      if !bitmap.is_empty() {
-        out.chunk_li.entry(chunk).or_default().bitor_assign(&bitmap);
-      }
-    }
-    Ok(())
-  }
-
-  /// Intersects several lexemes with a chunk-skip `BatchGet` plan.
-  ///
-  /// The first lexeme drives the shard set; every other lexeme is fetched only
-  /// for the shard numbers the driver already touches.
-  pub(crate) async fn intersect_lexeme(
-    &self,
-    store: &mut impl GinStore,
-    lexeme_li: &[&str],
+    chunk_span: ScanSpan,
+    delta_span: ScanSpan,
     budget: TimeoutBudget,
   ) -> Result<DocSet> {
-    let escaped_li: Vec<Vec<u8>> = lexeme_li.iter().map(|lexeme| escape(lexeme)).collect();
-    let Some((driver, rest)) = escaped_li.split_first() else {
-      return Ok(DocSet::new());
-    };
-    let mut driver_delta = BTreeMap::new();
-    self
-      .lexeme_delta(store, driver, &mut driver_delta, budget)
-      .await?;
-    let mut candidate = self
-      .lexeme_chunk_li(store, driver, &driver_delta, budget)
-      .await?;
-    for escaped in rest {
+    let mut out = DocSet::new();
+    let mut chunks = Scan::new(chunk_span);
+    let mut changes = Scan::new(delta_span);
+    let mut term = Vec::new();
+    loop {
+      let mut delta = ShardDelta::new();
+      term.clear();
+      while let Some((key, raw)) = changes.peek(store, budget).await? {
+        let (_, escaped, shard, offset) = self.key.parse_delta(key)?;
+        if delta.is_empty() {
+          term.extend_from_slice(escaped);
+        } else if escaped != term {
+          break;
+        }
+        delta
+          .entry(shard)
+          .or_default()
+          .record(offset, decode_delta(raw)?);
+        changes.advance();
+      }
+      let drained = delta.is_empty();
+      while let Some((key, raw)) = chunks.peek(store, budget).await? {
+        let (escaped, shard) = self
+          .key
+          .parse_chunk_key(key)
+          .ok_or(Error::CorruptRow("chunk key"))?;
+        if !drained && term_order(escaped, &term) == Ordering::Greater {
+          break;
+        }
+        let mut bitmap = decode_chunk(raw)?;
+        if escaped == term
+          && let Some(change) = delta.remove(&shard)
+        {
+          change.apply(&mut bitmap);
+        }
+        union_chunk(&mut out, shard, bitmap);
+        chunks.advance();
+      }
+      if drained {
+        return Ok(out);
+      }
+      // A delta-only shard contributes its live offsets. A tombstone cannot
+      // remove a document already matched by another term of this prefix.
+      for (shard, change) in delta {
+        union_chunk(&mut out, shard, change.live);
+      }
+    }
+  }
+
+  /// The first term drives the shard set. Probe one candidate page at a time.
+  pub(super) async fn intersect_lexeme<'a>(
+    &self,
+    store: &mut impl GinStore,
+    driver: &str,
+    rest: impl Iterator<Item = &'a str>,
+    budget: TimeoutBudget,
+  ) -> Result<DocSet> {
+    let mut candidate = self.lexeme_doc_set(store, driver, budget).await?;
+    for term in rest {
       if candidate.is_empty() {
         break;
       }
-      let mut delta = BTreeMap::new();
-      self
-        .lexeme_delta(store, escaped, &mut delta, budget)
-        .await?;
-      candidate = self
-        .and_chunk_li(store, escaped, candidate, &delta, budget)
-        .await?;
-    }
-    Ok(doc_set_of(candidate))
-  }
-
-  /// Reads the pending delta rows of one lexeme into `out`.
-  pub(crate) async fn lexeme_delta(
-    &self,
-    store: &mut impl GinStore,
-    escaped: &[u8],
-    out: &mut BTreeMap<u64, DeltaOverlay>,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let span = self.key.delta_escaped_span(escaped);
-    let mut cursor = span.begin;
-    loop {
-      let page = store
-        .scan(&cursor, span.end.as_deref(), SCAN_PAGE, budget)
-        .await?;
-      let Some((last_key, _)) = page.last() else {
-        break;
-      };
-      let short = page.len() < SCAN_PAGE as usize;
-      cursor = next_key(last_key);
-      for (key, value) in page {
-        let (_, found, chunk, offset) = self.key.parse_delta(&key)?;
-        if found != escaped {
+      let term = escape(term);
+      let mut delta = ShardDelta::new();
+      let mut changes = Scan::new(self.key.delta_escaped_span(&term));
+      while let Some((key, raw)) = changes.peek(store, budget).await? {
+        let (_, escaped, shard, offset) = self.key.parse_delta(key)?;
+        if escaped != term {
           return Err(Error::CorruptRow("delta key lexeme"));
         }
-        let live = decode_delta(&value)?;
-        merge_chunk_delta(out, chunk, offset, live);
-      }
-      if short || past_end(&cursor, span.end.as_deref()) {
-        break;
-      }
-    }
-    Ok(())
-  }
-
-  /// Compressed shards of one escaped lexeme overlaid with its deltas.
-  async fn lexeme_chunk_li(
-    &self,
-    store: &mut impl GinStore,
-    escaped: &[u8],
-    delta: &BTreeMap<u64, DeltaOverlay>,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<(u64, RoaringBitmap)>> {
-    let span = self.key.chunk_escaped_span(escaped);
-    let mut by_chunk: BTreeMap<u64, RoaringBitmap> = BTreeMap::new();
-    let mut cursor = span.begin;
-    loop {
-      let page = store
-        .scan(&cursor, span.end.as_deref(), SCAN_PAGE, budget)
-        .await?;
-      let Some((last_key, _)) = page.last() else {
-        break;
-      };
-      let short = page.len() < SCAN_PAGE as usize;
-      cursor = next_key(last_key);
-      for (key, value) in page {
-        let (found, chunk) = self
-          .key
-          .parse_chunk_key(&key)
-          .ok_or(Error::CorruptRow("chunk key"))?;
-        if found != escaped {
-          return Err(Error::CorruptRow("chunk key lexeme"));
+        let live = decode_delta(raw)?;
+        if candidate.chunk_li.contains_key(&shard) {
+          delta.entry(shard).or_default().record(offset, live);
         }
-        let bitmap = decode_chunk(&value)?;
-        if !bitmap.is_empty() {
-          by_chunk.insert(chunk, bitmap);
+        changes.advance();
+      }
+      let mut iter = candidate.chunk_li.iter_mut();
+      let mut key_li = Vec::with_capacity(iter.len().min(SCAN_PAGE as usize));
+      let mut page = Vec::with_capacity(key_li.capacity());
+      while iter.len() > 0 {
+        for (&shard, bitmap) in iter.by_ref().take(SCAN_PAGE as usize) {
+          key_li.push(self.key.chunk_key_escaped(&term, shard)?);
+          page.push((shard, bitmap));
         }
+        let raw_li = batch_get_page(store, &key_li, budget).await?;
+        for ((shard, bitmap), raw) in page.drain(..).zip(raw_li) {
+          match (raw, delta.remove(&shard)) {
+            (Some(raw), None) => intersect_chunk(bitmap, &raw)?,
+            (None, None) => bitmap.clear(),
+            (None, Some(change)) => *bitmap &= change.live,
+            (Some(raw), Some(change)) => {
+              // Intersect first so newly live offsets cannot introduce a
+              // document outside the original candidate set.
+              let added = &*bitmap & change.live;
+              intersect_chunk(bitmap, &raw)?;
+              *bitmap -= change.dead;
+              *bitmap |= added;
+            }
+          }
+        }
+        key_li.clear();
       }
-      if short || past_end(&cursor, span.end.as_deref()) {
-        break;
-      }
+      candidate.chunk_li.retain(|_, bitmap| !bitmap.is_empty());
     }
-    // Deltas may cover a shard that has not been compacted yet, so they also
-    // introduce shard numbers the driver scan did not see.
-    for (&chunk, delta) in delta.iter() {
-      delta.apply(by_chunk.entry(chunk).or_default());
-    }
-    by_chunk.retain(|_, bitmap| !bitmap.is_empty());
-    Ok(by_chunk.into_iter().collect())
+    Ok(candidate)
   }
-
-  /// Intersects one lexeme into the surviving `(shard, bitmap)` pairs.
-  async fn and_chunk_li(
-    &self,
-    store: &mut impl GinStore,
-    escaped: &[u8],
-    candidate: Vec<(u64, RoaringBitmap)>,
-    delta: &BTreeMap<u64, DeltaOverlay>,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<(u64, RoaringBitmap)>> {
-    let mut key_li = Vec::with_capacity(candidate.len());
-    for (chunk, _) in &candidate {
-      key_li.push(self.key.chunk_key_escaped(escaped, *chunk)?);
-    }
-    let raw_li = batch_get_page(store, &key_li, budget).await?;
-    let mut out = Vec::with_capacity(candidate.len());
-    for ((chunk, mut bitmap), raw) in candidate.into_iter().zip(raw_li) {
-      let mut other = match raw {
-        Some(raw) => decode_chunk(&raw)?,
-        None => RoaringBitmap::new(),
-      };
-      if let Some(delta) = delta.get(&chunk) {
-        delta.apply(&mut other);
-      }
-      bitmap &= other;
-      if !bitmap.is_empty() {
-        out.push((chunk, bitmap));
-      }
-    }
-    Ok(out)
-  }
-}
-
-/// Collects one shard bitmap list into a document set.
-fn doc_set_of(chunk_li: Vec<(u64, RoaringBitmap)>) -> DocSet {
-  let mut out = DocSet::new();
-  for (chunk, bitmap) in chunk_li {
-    if !bitmap.is_empty() {
-      out.chunk_li.entry(chunk).or_default().bitor_assign(&bitmap);
-    }
-  }
-  out
-}
-
-/// Merges one lexeme run of shard bitmaps into the document set.
-fn merge_run(out: &mut DocSet, run: BTreeMap<u64, RoaringBitmap>) {
-  for (chunk, bitmap) in run {
-    if !bitmap.is_empty() {
-      out.chunk_li.entry(chunk).or_default().bitor_assign(&bitmap);
-    }
-  }
-}
-
-/// Applies one delta row operation to its accumulated shard delta.
-///
-/// The scan visits delta keys in ascending generation order, so recording
-/// each key's `(offset, operation)` leaves the newest operation per offset.
-fn merge_chunk_delta(out: &mut BTreeMap<u64, DeltaOverlay>, chunk: u64, offset: u32, live: bool) {
-  out.entry(chunk).or_default().record(offset, live);
-}
-
-/// Applies one delta row of `(lexeme, shard)` to the lexeme-major map.
-pub(crate) fn merge_map_delta(
-  out: &mut DeltaMap,
-  escaped: &[u8],
-  chunk: u64,
-  offset: u32,
-  live: bool,
-) {
-  merge_chunk_delta(
-    out.entry(escaped.to_vec()).or_default(),
-    chunk,
-    offset,
-    live,
-  );
 }
 
 /// Escapes one lexeme into its key form.

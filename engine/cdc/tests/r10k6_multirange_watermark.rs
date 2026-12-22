@@ -1,32 +1,19 @@
 //! Multi-range watermark ordering and keyspace isolation over `CdcSource`.
 
-use std::{
-  cell::Cell,
-  error,
-  rc::Rc,
-  time::Instant,
-};
+use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
+use anydb_catalog::{table_boundary, table_prefix_with};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_kv_spi::{CdcEvent, CdcOp, CdcSource, KvErr};
-use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(table));
-  key.extend_from_slice(b"_r");
+  let mut key = table_prefix_with(table, handle.len());
   key.extend_from_slice(handle);
-  key
-}
-
-fn table_boundary(table: i64) -> Vec<u8> {
-  let mut key = vec![b't'];
-  key.extend_from_slice(&encode_i64(table));
   key
 }
 

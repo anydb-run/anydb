@@ -3,11 +3,12 @@
 use std::borrow::Cow;
 
 use anydb_base::Datum;
+use ordkey::{decode_f64_arr, encode_f64_arr, encode_i64_arr};
 
 use crate::{
   decimal,
   error::{Error, Result},
-  key_codec::{TupleBuf, decode_i64, decode_memcmp, encode_i64, encode_memcmp, memcmp_span},
+  key_codec::{TupleBuf, decode_i64, decode_memcmp, encode_memcmp, memcmp_span},
   time::encode_date_wire,
   varint::{decode_var_i64, decode_var_u64, encode_var_i64, encode_var_u64},
   vector::{self, VectorFloat32Ref},
@@ -98,7 +99,7 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
     KeyDatum::Int(value) => {
       if comparable {
         out.push(INT_TAG);
-        out.extend_from_slice(&encode_i64(*value));
+        out.extend_from_slice(&encode_i64_arr(*value));
       } else {
         out.push(VAR_INT_TAG);
         encode_var_i64(*value, out);
@@ -115,12 +116,13 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
     }
     KeyDatum::Float(value) => {
       out.push(FLOAT_TAG);
-      let bit = if comparable {
-        encode_comparable_f64(*value)
-      } else {
-        encode_value_f64(*value)
+      // Keys compare signed zeros and all NaNs as equal. Values retain every bit.
+      let number = match *value {
+        v if comparable && v.is_nan() => f64::NAN,
+        0.0 if comparable => 0.0,
+        v => v,
       };
-      out.extend_from_slice(&bit.to_be_bytes());
+      out.extend_from_slice(&encode_f64_arr(number));
     }
     KeyDatum::Decimal(raw) => {
       if decimal::encoded(raw)?.len() != raw.len() {
@@ -131,7 +133,7 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
     }
     KeyDatum::Duration(value) => {
       out.push(DURATION_TAG);
-      out.extend_from_slice(&encode_i64(*value));
+      out.extend_from_slice(&encode_i64_arr(*value));
     }
     KeyDatum::Json(raw) => {
       if json_len(raw)? != raw.len() {
@@ -206,13 +208,10 @@ fn decode<'a, const KEY: bool>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
       (KeyDatum::Uint(u64::from_be_bytes(buf)), 8)
     }
     FLOAT_TAG => {
-      let chunk = rest.get(..8).ok_or(Error::UnexpectedEof("float datum"))?;
-      let mut buf = [0_u8; 8];
-      buf.copy_from_slice(chunk);
-      (
-        KeyDatum::Float(decode_comparable_f64(u64::from_be_bytes(buf))),
-        8,
-      )
+      let bytes = rest
+        .first_chunk()
+        .ok_or(Error::UnexpectedEof("float datum"))?;
+      (KeyDatum::Float(decode_f64_arr(*bytes)), 8)
     }
     DECIMAL_TAG => {
       let raw = decimal::encoded(rest)?;
@@ -310,53 +309,6 @@ pub const fn decode_bool_i64(value: i64) -> Option<bool> {
     1 => Some(true),
     _ => None,
   }
-}
-
-/// Encodes a float so that PostgreSQL ordering holds after byte comparison.
-///
-/// `-0.0` collapses to `+0.0`, and every `NaN` (including negative payloads)
-/// becomes the canonical positive quiet `NaN` before the sign-bit flip. This
-/// makes `NaN` sort above `+Infinity` and compare equal to itself.
-fn encode_comparable_f64(value: f64) -> u64 {
-  const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
-  const SIGN_MARK: u64 = 1 << 63;
-  let bit = if value.is_nan() {
-    CANONICAL_NAN
-  } else if value == 0.0 {
-    0
-  } else {
-    value.to_bits()
-  };
-  if bit & SIGN_MARK == 0 {
-    bit | SIGN_MARK
-  } else {
-    !bit
-  }
-}
-
-/// Encodes a float value exactly as TiKV's `encode_f64_to_comparable_u64`.
-///
-/// Unlike `encode_comparable_f64`, this keeps the sign of `-0.0` and the raw
-/// `NaN` payload, so value encoding is byte-identical to TiKV.
-pub fn encode_value_f64(value: f64) -> u64 {
-  const SIGN_MARK: u64 = 1 << 63;
-  let bit = value.to_bits();
-  if value.is_sign_positive() {
-    bit | SIGN_MARK
-  } else {
-    !bit
-  }
-}
-
-/// Reverses `encode_comparable_f64` and [`encode_value_f64`].
-pub fn decode_comparable_f64(bit: u64) -> f64 {
-  const SIGN_MARK: u64 = 1 << 63;
-  let raw = if bit & SIGN_MARK != 0 {
-    bit & !SIGN_MARK
-  } else {
-    !bit
-  };
-  f64::from_bits(raw)
 }
 
 /// Length of one binary JSON payload including its type byte.

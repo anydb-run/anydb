@@ -1,7 +1,7 @@
 //! Tombstone reinsertion, reopen sequence, multilingual handles and prefix isolation.
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_fts::gin::{GinConfig, ShardedGin, KvGinStore};
+use anydb_fts::{gin::ShardedGin, key::GinConfig, store::KvGinStore};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_index::Handle;
 use anydb_kv_mock::spi::MockKvCluster;

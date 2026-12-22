@@ -8,7 +8,7 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{ColId, Error as BaseError, KeyspaceId, TimeoutBudget, TimeoutKind, next_key};
+use anydb_base::{ColId, Error as BaseError, KeyspaceId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
   Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch_txn,
@@ -19,6 +19,7 @@ use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
+use ordkey::next_key;
 
 use super::{
   BackfillRange, CheckpointCadence, DdlCall, DdlExecutor,

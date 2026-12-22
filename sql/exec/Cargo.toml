@@ -58,6 +58,8 @@ hio_chan = { version = "0.2.2", features = ["rt"] }
 hio = { workspace = true, features = ["fs", "mesh"] }
 ord_histogram = "0.1.1"
 freq_sketch = "0.1.1"
+ordkey = "0.1.0"
+loser_tree = "0.1.0"
 
 [dev-dependencies]
 anydb_kv_mock.workspace = true

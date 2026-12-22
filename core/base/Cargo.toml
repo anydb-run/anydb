@@ -36,6 +36,7 @@ hio = { workspace = true, features = ["ctrl"] }
 hio_sync.workspace = true
 hio_trait.workspace = true
 hio_exec = "0.2.3"
+ordkey = "0.1.0"
 
 [dev-dependencies]
 hio = { workspace = true, features = ["mock"] }

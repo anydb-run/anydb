@@ -20,9 +20,10 @@ use anydb_ddl::{
 use anydb_index::Handle;
 use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::TableStore;
-use anydb_tuple::{TABLE_PREFIX, encode_i64};
+use anydb_tuple::TABLE_PREFIX;
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
+use ordkey::encode_i64_arr;
 
 use super::common::{
   DB_ID, RecordingSafePoint, SCHEMA_ID, TestCluster, TestResult, TestStore, TestTxn, abort_token,
@@ -97,7 +98,7 @@ impl StealBackend {
   async fn takeover(&self) {
     let mut key = Vec::with_capacity(14 + 24);
     key.push(TABLE_PREFIX);
-    key.extend_from_slice(&encode_i64(SYS_DDL_JOB));
+    key.extend_from_slice(&encode_i64_arr(SYS_DDL_JOB));
     key.extend_from_slice(b"_r");
     key.push(b'l');
     for part in [self.table.0, self.table.1, self.table.2] {
