@@ -4,12 +4,19 @@ use core::{
   cell::{Cell, RefCell},
   time::Duration,
 };
-use std::{rc::Rc, time::Instant};
+use std::{
+  rc::Rc,
+  time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SqlDiag, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_pg_engine::{EngineCtx, SessionHandle};
+use anydb_tenant::TenantPlane;
+use anydb_tenant_spi::{
+  EngineId, EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TenantId, TriggerCtx,
+};
 use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
 use anydb_worker_spi::{
   BucketBindingSpec, DbBindingSpec, FetchHost, ObjCall, ObjCallRes, ObjHost, SocketHost,
@@ -17,7 +24,7 @@ use anydb_worker_spi::{
   WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::worker_obj::KvObjStore;
 
@@ -33,6 +40,25 @@ pub struct ServerWorkerHost<B: KvStore + Clone + 'static> {
   db_map: RefCell<DbMap>,
   obj_map: RefCell<ObjMap<B>>,
   active_tenant: Cell<u64>,
+  trigger_ctx: Cell<TriggerCtx>,
+  trigger_ts: Cell<u64>,
+  plane: TenantPlane<B>,
+  warmed_tenant: RefCell<HashSet<u64>>,
+}
+
+type StagedRow = (Vec<u8>, Vec<u8>);
+
+#[derive(Default)]
+struct EventSink {
+  puts: Vec<StagedRow>,
+}
+
+impl EventTxnSink for EventSink {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+    self.puts.push((key, value));
+  }
+
+  fn delete(&mut self, _key: Vec<u8>) {}
 }
 
 fn interpolate(sql: &str, param_li: &[SqlVal]) -> String {
@@ -135,6 +161,8 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
       obj_map.insert((spec.tenant_id, spec.binding.clone()), adapter);
     }
+    let plane = TenantPlane::new(engine.backend.clone())
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
     Ok(Self {
       engine,
       fetch,
@@ -142,7 +170,80 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       db_map: RefCell::new(db_map),
       obj_map: RefCell::new(obj_map),
       active_tenant: Cell::new(0),
+      trigger_ctx: Cell::new(TriggerCtx::new(0)),
+      trigger_ts: Cell::new(0),
+      plane,
+      warmed_tenant: RefCell::new(HashSet::new()),
     })
+  }
+
+  /// Sets the causal context and commit timestamp of the active invocation.
+  pub fn set_trigger_ctx(&self, ctx: TriggerCtx, ts_ms: u64) {
+    self.trigger_ctx.set(ctx);
+    self.trigger_ts.set(ts_ms);
+  }
+
+  async fn emit_s3_event(
+    &self,
+    tenant_id: u64,
+    binding: &str,
+    key: &str,
+    event_kind: &str,
+    payload: Vec<u8>,
+  ) {
+    let Some(tenant) = TenantId::new(tenant_id) else {
+      return;
+    };
+    if !self.warmed_tenant.borrow().contains(&tenant_id) {
+      if self.plane.prepare_tenant(tenant).await.is_err() {
+        return;
+      }
+      self.warmed_tenant.borrow_mut().insert(tenant_id);
+    }
+    if !self.plane.has_rules(tenant, EngineId::S3, false) {
+      return;
+    }
+    let input = EventInput {
+      engine_id: EngineId::S3,
+      source_path: format!("s3/{binding}/{key}"),
+      event_kind: event_kind.to_owned(),
+      payload,
+    };
+    let commit_ts = match self.trigger_ts.get() {
+      0 => SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0),
+      ts => ts,
+    };
+    let mut sink = EventSink::default();
+    if self
+      .plane
+      .stage_in_txn(
+        &mut sink,
+        &self.trigger_ctx.get(),
+        &EventStageReq {
+          origin_tenant_id: tenant,
+          commit_ts,
+          input: &input,
+        },
+      )
+      .is_err()
+    {
+      return;
+    }
+    let item_li: Vec<WriteItem> = sink
+      .puts
+      .into_iter()
+      .map(|(key, val)| WriteItem {
+        key,
+        op: WriteOp::Put(val),
+        cond: WriteCond::None,
+      })
+      .collect();
+    if !item_li.is_empty() {
+      let _ = self.engine.backend.write_batch(&item_li, None).await;
+    }
   }
 
   /// Registers the per-bundle SQL and object bindings and pins the active tenant.
@@ -354,10 +455,32 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
     match call {
       ObjCall::Head { key } => Ok(ObjCallRes::Head(adapter.head(&key).await?)),
       ObjCall::Get { key, opt } => Ok(ObjCallRes::Get(adapter.get(&key, opt).await?)),
-      ObjCall::Put { key, data, opt } => Ok(ObjCallRes::Put(adapter.put(&key, &data, opt).await?)),
+      ObjCall::Put { key, data, opt } => {
+        let res = adapter.put(&key, &data, opt).await?;
+        if res.is_some() {
+          let payload = format!(
+            "{{\"bucket\":\"{binding}\",\"key\":\"{key}\",\"size\":{}}}",
+            data.len()
+          )
+          .into_bytes();
+          self
+            .emit_s3_event(self.active_tenant.get(), binding, &key, "put", payload)
+            .await;
+        }
+        Ok(ObjCallRes::Put(res))
+      }
       ObjCall::Delete { key_li } => {
         let refs: Vec<&str> = key_li.iter().map(AsRef::as_ref).collect();
-        Ok(ObjCallRes::Deleted(adapter.delete_batch(&refs).await?))
+        let deleted = adapter.delete_batch(&refs).await?;
+        if deleted > 0 {
+          let tenant_id = self.active_tenant.get();
+          for key in &key_li {
+            self
+              .emit_s3_event(tenant_id, binding, key, "delete", b"{}".to_vec())
+              .await;
+          }
+        }
+        Ok(ObjCallRes::Deleted(deleted))
       }
       ObjCall::List { opt } => Ok(ObjCallRes::List(adapter.list(opt).await?)),
     }

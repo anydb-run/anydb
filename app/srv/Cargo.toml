@@ -59,6 +59,8 @@ worker_workerd = [
   "dep:anydb_worker_trigger",
   "dep:anydb_cron_spi",
   "dep:anydb_cron_sched",
+  "dep:anydb_tenant",
+  "dep:anydb_tenant_spi",
   "dep:sonic-rs"
 ]
 worker_mock = [
@@ -68,6 +70,8 @@ worker_mock = [
   "dep:hipstr",
   "dep:anydb_worker_deploy",
   "dep:anydb_cron_sched",
+  "dep:anydb_tenant",
+  "dep:anydb_tenant_spi",
   "dep:sonic-rs"
 ]
 
@@ -104,6 +108,7 @@ hio_ctrl = "0.1.1"
 hio_conn = "0.1.2"
 anydb_pg_engine.workspace = true
 anydb_tenant_spi = { workspace = true, optional = true }
+anydb_tenant = { workspace = true, optional = true }
 anydb_dns_core = { workspace = true, optional = true }
 anydb_dns_server = { workspace = true, optional = true }
 anydb_dns_verify = { workspace = true, optional = true }
@@ -130,6 +135,11 @@ hio = { workspace = true, features = ["net", "signal", "ext", "http1", "srv"] }
 
 [dev-dependencies]
 anydb_cli.workspace = true
+anydb_tenant.workspace = true
+anydb_tenant_spi.workspace = true
+anydb_obj_s3 = { path = "../../obj/s3" }
+anydb_sys_table.workspace = true
+icode.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_kv_mock.workspace = true
 anydb_pg_proto.workspace = true

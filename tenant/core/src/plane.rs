@@ -16,6 +16,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   error::{Error, Result},
+  event::emit_tenant_created,
   gate::GateSlot,
   key::{
     OUTBOX_TABLE, alloc_key, child_entry_pk, child_entry_prefix, decode_child_entry_pk,
@@ -237,6 +238,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       return Err(err);
     }
     self.ensure_gate_slot(new_id).await?;
+    emit_tenant_created(self, new_id, parent_id, now).await?;
     Ok(meta)
   }
 

@@ -13,7 +13,7 @@ mod resource;
 mod view;
 
 pub use error::{Error, Result};
-pub use event::RuleArgs;
+pub use event::{RuleArgs, encode_outbox_row};
 pub use gate::GateSlot;
 pub use key::{
   ALLOC_TABLE, OUTBOX_TABLE, alloc_key, child_entry_pk, child_entry_prefix, decode_child_entry_pk,

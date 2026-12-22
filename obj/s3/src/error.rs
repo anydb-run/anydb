@@ -16,6 +16,8 @@ pub enum Error {
   Decode,
   /// Referenced blob or pack does not exist.
   NotFound,
+  /// Bucket notification projection failed.
+  Notify(Box<str>),
 }
 
 impl fmt::Display for Error {
@@ -25,6 +27,7 @@ impl fmt::Display for Error {
       Self::InvalidKey => f.write_str("object metadata key outside expected subdomain"),
       Self::Decode => f.write_str("object metadata value decode failed"),
       Self::NotFound => f.write_str("object metadata reference not found"),
+      Self::Notify(reason) => write!(f, "bucket notification error: {reason}"),
     }
   }
 }

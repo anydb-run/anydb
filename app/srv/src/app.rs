@@ -4,7 +4,7 @@
 //! configuration entry points, and [`ServerApp::run`] exists solely on a
 //! [`ServerApp<Configured, M>`], which always owns a resolved [`DaemonCfg`].
 
-use std::{path::{Path, PathBuf}, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode};
 
 use anydb_base::EngineKind;
 use anydb_engine_spi::{EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet};
@@ -219,7 +219,7 @@ impl<M: ServerModuleSet> ServerApp<Configured, M> {
   /// Returns a validation, runtime, listener or topology boot failure.
   pub fn run(self) -> Result<()> {
     #[cfg(feature = "dns")]
-    service::validate_startup(Path::new("/etc/anydb"))?;
+    service::validate_startup(std::path::Path::new("/etc/anydb"))?;
     let mut cfg = self.state.0;
     cfg.engine = cfg.engine.validate()?.into_inner();
     if self.module_set.contains_engine(EngineKind::Pg) {

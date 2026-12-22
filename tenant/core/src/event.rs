@@ -1,6 +1,6 @@
 //! Trigger rules, loop-depth breaker and tenant-shard transactional outbox.
 
-use anydb_kv_spi::KvStore;
+use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_sys_table::{PutReq, StoredValue, ValueVer, WritePolicy, encode_stored, tenant_row_key};
 use anydb_tenant_spi::{
   AuthSession, DEFAULT_MAX_DEPTH, EngineId, EventEmitSpi, EventInput, EventScope, EventStageReq,
@@ -40,6 +40,14 @@ pub struct RuleArgs<'a> {
 }
 
 impl<S: KvStore + Clone> TenantPlane<S> {
+  /// Warms tenant metadata, trigger rules and gate cache on this core.
+  pub async fn prepare_tenant(&self, tenant_id: TenantId) -> Result<()> {
+    let _ = self.load_tenant(tenant_id).await?.ok_or(Error::NotFound)?;
+    let _ = self.load_rules(tenant_id).await?;
+    let _ = self.ensure_gate_slot(tenant_id).await?;
+    Ok(())
+  }
+
   /// Loads all trigger rules of one owner tenant into the per-core cache.
   pub async fn load_rules(&self, tenant_id: TenantId) -> Result<Vec<TriggerRuleRecord>> {
     let mut req = SysScanReq::new(SysTableId::TRIGGER_RULE, tenant_id);
@@ -253,18 +261,86 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
           base_backoff_ms: rule.base_backoff_ms,
           is_alert_rule: rule.is_alert_rule,
         };
-        let payload = icode::encode(&entry);
-        let key = tenant_row_key(
-          origin,
-          OUTBOX_TABLE,
-          &outbox_pk(entry.next_attempt_ms, event_id),
-        );
-        sink.put(key, wrap_payload(&payload));
+        let (key, val) = encode_outbox_row(origin, &entry);
+        sink.put(key, val);
         staged += 1;
       }
     }
     Ok(staged)
   }
+}
+
+/// Encodes one tenant-shard outbox row as `(key, stored value)` for SQL engines.
+pub fn encode_outbox_row(origin: TenantId, entry: &OutboxEntry) -> (Vec<u8>, Vec<u8>) {
+  let payload = icode::encode(entry);
+  let key = tenant_row_key(
+    origin,
+    OUTBOX_TABLE,
+    &outbox_pk(entry.next_attempt_ms, entry.event_id),
+  );
+  (key, wrap_payload(&payload))
+}
+
+type StagedRow = (Vec<u8>, Vec<u8>);
+
+#[derive(Default)]
+struct BatchSink {
+  puts: Vec<StagedRow>,
+}
+
+impl EventTxnSink for BatchSink {
+  fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+    self.puts.push((key, value));
+  }
+
+  fn delete(&mut self, _key: Vec<u8>) {}
+}
+
+/// Emits `sys/tenant#create` after a child tenant record becomes visible.
+pub(crate) async fn emit_tenant_created(
+  plane: &TenantPlane<impl KvStore + Clone>,
+  tenant: TenantId,
+  parent: TenantId,
+  now: u64,
+) -> Result<()> {
+  let input = EventInput {
+    engine_id: EngineId::SYS,
+    source_path: String::from("sys/tenant"),
+    event_kind: String::from("create"),
+    payload: format!(
+      "{{\"tenant_id\":{},\"parent_id\":{}}}",
+      tenant.get(),
+      parent.get()
+    )
+    .into_bytes(),
+  };
+  let mut sink = BatchSink::default();
+  let staged = plane.stage_in_txn(
+    &mut sink,
+    &TriggerCtx {
+      trace_id: tenant.get(),
+      hop_depth: 0,
+    },
+    &EventStageReq {
+      origin_tenant_id: tenant,
+      commit_ts: now,
+      input: &input,
+    },
+  )?;
+  if staged == 0 || sink.puts.is_empty() {
+    return Ok(());
+  }
+  let item_li: Vec<WriteItem> = sink
+    .puts
+    .into_iter()
+    .map(|(key, val)| WriteItem {
+      key,
+      op: WriteOp::Put(val),
+      cond: WriteCond::None,
+    })
+    .collect();
+  plane.store.write_batch(&item_li, None).await?;
+  Ok(())
 }
 
 fn rule_applies(
@@ -304,14 +380,19 @@ fn rule_depth(rule: &TriggerRuleRecord) -> u8 {
 }
 
 fn pattern_matches(pattern: &str, source_path: &str, event_kind: &str) -> bool {
+  if let Some((pat_path, pat_kind)) = pattern.split_once('#') {
+    if pat_kind != "*" && !pat_kind.eq_ignore_ascii_case(event_kind) {
+      return false;
+    }
+    return match pat_path.strip_suffix('*') {
+      Some(prefix) => source_path.starts_with(prefix),
+      None => source_path == pat_path,
+    };
+  }
   if let Some(prefix) = pattern.strip_suffix('*') {
     return source_path.starts_with(prefix);
   }
-  if pattern == source_path {
-    return true;
-  }
-  let combined = format!("{source_path}#{event_kind}");
-  combined == pattern
+  pattern == source_path
 }
 
 fn event_id_of(

@@ -221,6 +221,15 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
     bundle: &WorkerBundle,
     event_li: &[TriggerEvent],
   ) -> WorkerResult<Vec<TriggerOutcome>> {
+    if let Some(first) = event_li.first() {
+      self._host.set_trigger_ctx(
+        anydb_worker_spi::TriggerCtx {
+          trace_id: first.trace_id,
+          hop_depth: first.hop_depth,
+        },
+        first.ts.physical_ms,
+      );
+    }
     self
       .engine
       .call_trigger_batch(bundle, event_li, self._host.as_ref())
@@ -234,6 +243,9 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
     req: WorkerReq,
   ) -> WorkerResult<WorkerRes> {
     self
+      ._host
+      .set_trigger_ctx(anydb_worker_spi::TriggerCtx::new(0), 0);
+    self
       .engine
       .call_fetch(bundle, req, self._host.as_ref())
       .await
@@ -245,6 +257,10 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
     bundle: &WorkerBundle,
     event: &ScheduledEvent,
   ) -> WorkerResult<()> {
+    self._host.set_trigger_ctx(
+      anydb_worker_spi::TriggerCtx::new(0),
+      event.scheduled_time_ms,
+    );
     self
       .engine
       .call_scheduled(bundle, event, self._host.as_ref())
