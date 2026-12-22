@@ -11,14 +11,14 @@ use std::{
   rc::Rc,
 };
 
-use anydb_mock_kv::MemKvStore;
-use anydb_spi_kv::KvStore;
 use anydb_mail_core::{MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
 use anydb_mail_server::{
   AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthState, InboundAuthSpi, InboundTxReq, MailServer,
   MailServerConfig, NoopEventEmitter, SubmitTxReq, parse_server_config, route_recipient_for_test,
 };
-use anydb_spi_obj::MemObjStore;
+use anydb_mock_kv::MemKvStore;
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{
   EngineId, EventEmitSpi, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableId,
   SysTableSpi, TenantId, TriggerCtx,

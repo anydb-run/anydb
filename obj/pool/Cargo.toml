@@ -14,6 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_mock_obj.workspace = true
 anydb_spi_obj.workspace = true
 anydb_obj_ec.workspace = true
 crc32fast.workspace = true

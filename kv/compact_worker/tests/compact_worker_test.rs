@@ -1,10 +1,10 @@
 use anydb_kv_compact_sched::{CompactionScheduler, LevelSnapshot, SchedPolicy, SstMeta};
 use anydb_kv_compact_spi::{CompactionsStore, GcWatermark, SstId};
 use anydb_kv_compact_worker::{
-  CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst,
-  sst_obj_key,
+  CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst, sst_obj_key,
 };
-use anydb_spi_obj::{MemObjStore, ObjStore, PutMode};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::{ObjStore, PutMode};
 
 #[test]
 fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
@@ -48,11 +48,19 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
     let orphan = encode_sst(&[]).unwrap();
 
     obj
-      .put(&sst_obj_key(scope, SstId(1)).unwrap(), &sst1, PutMode::IfAbsent)
+      .put(
+        &sst_obj_key(scope, SstId(1)).unwrap(),
+        &sst1,
+        PutMode::IfAbsent,
+      )
       .await
       .unwrap();
     obj
-      .put(&sst_obj_key(scope, SstId(2)).unwrap(), &sst2, PutMode::IfAbsent)
+      .put(
+        &sst_obj_key(scope, SstId(2)).unwrap(),
+        &sst2,
+        PutMode::IfAbsent,
+      )
       .await
       .unwrap();
     obj
@@ -95,7 +103,11 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
     let job = sched.maybe_schedule(&snap, 1000).await.unwrap().unwrap();
 
     // Simulate worker-1 claiming the job and crashing before completion.
-    let _crashed = coord_store.claim_job("worker-1", 1010).await.unwrap().unwrap();
+    let _crashed = coord_store
+      .claim_job("worker-1", 1010)
+      .await
+      .unwrap()
+      .unwrap();
     let reclaimed = sched.reclaim_expired(2010, 500).await.unwrap();
     assert_eq!(reclaimed, vec![job.id]);
 
@@ -152,7 +164,17 @@ fn end_to_end_remote_compaction_reclaim_and_safe_gc() {
       .unwrap();
     assert_eq!(report.deleted_sst_li, vec![SstId(99)]);
     assert_eq!(report.kept_cnt, 2);
-    assert!(obj.head(&sst_obj_key(scope, SstId(1)).unwrap()).await.is_ok());
-    assert!(obj.head(&sst_obj_key(scope, SstId(99)).unwrap()).await.is_err());
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(1)).unwrap())
+        .await
+        .is_ok()
+    );
+    assert!(
+      obj
+        .head(&sst_obj_key(scope, SstId(99)).unwrap())
+        .await
+        .is_err()
+    );
   });
 }

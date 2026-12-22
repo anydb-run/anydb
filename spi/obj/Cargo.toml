@@ -19,4 +19,5 @@ ihash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 hio.workspace = true

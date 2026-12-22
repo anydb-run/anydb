@@ -18,6 +18,7 @@ default = []
 worker_workerd = ["dep:anydb_worker_workerd"]
 
 [dependencies]
+anydb_mock_obj.workspace = true
 anydb_cron_sched.workspace = true
 anydb_spi_cron.workspace = true
 anydb_spi_kv.workspace = true

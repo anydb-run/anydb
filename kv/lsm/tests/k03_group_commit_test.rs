@@ -16,9 +16,10 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
+use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, MemObjStore, ObjKey, ObjListPaginated, ObjMeta, ObjResult,
-  ObjStore, PutMode, RangeSpec,
+  Epoch, ListPage, ListPageReq, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore, PutMode,
+  RangeSpec,
 };
 use hio::{spawn_local, time::sleep};
 use hio_cache::RegionCfg;
@@ -171,7 +172,10 @@ async fn k03_100_sync_writes_coalesce_into_single_wal_put() {
     let eng = e1.clone();
     handles.push(spawn_local(async move {
       eng
-        .put(format!("k:{i:03}").into_bytes(), format!("v:{i:03}").into_bytes())
+        .put(
+          format!("k:{i:03}").into_bytes(),
+          format!("v:{i:03}").into_bytes(),
+        )
         .await
         .unwrap()
     }));
@@ -253,7 +257,10 @@ async fn k03_mixed_async_and_sync_writes_match_on_reopen() {
     handles.push(spawn_local(async move {
       let key = format!("hot:{}", i % 5).into_bytes();
       let val = format!("val:{i:03}").into_bytes();
-      eng.write_batch(vec![WalOp::put(key, val)], Some(mode)).await.unwrap()
+      eng
+        .write_batch(vec![WalOp::put(key, val)], Some(mode))
+        .await
+        .unwrap()
     }));
   }
   for h in handles {
@@ -307,7 +314,10 @@ async fn k03_slow_disk_backpressure_bounds_frozen_layers_and_wal_queue() {
     let st = obj.state.borrow();
     (st.max_frozen, st.max_queued_wal_bytes)
   };
-  assert!(max_frozen <= 2, "frozen layers exceeded budget: {max_frozen}");
+  assert!(
+    max_frozen <= 2,
+    "frozen layers exceeded budget: {max_frozen}"
+  );
   assert!(
     max_queued <= 1024,
     "queued wal bytes exceeded budget: {max_queued}"
@@ -350,7 +360,10 @@ async fn k03_async_loss_window_observability_and_graceful_close() {
   assert_eq!(w2.frozen_layers, 0);
   assert_eq!(w2.durable_seq, 2);
 
-  assert_eq!(e1.put(b"k3".to_vec(), b"v3".to_vec()).await, Err(LsmErr::Closed));
+  assert_eq!(
+    e1.put(b"k3".to_vec(), b"v3".to_vec()).await,
+    Err(LsmErr::Closed)
+  );
   let (dir2, e2) = open_with_cfg("win2", LsmCfg::new(6, Epoch(2)), obj).await;
   assert_eq!(e2.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
   assert_eq!(e2.get(b"k2").await.unwrap(), Some(b"v2".to_vec()));
@@ -371,7 +384,10 @@ async fn k03_leader_cancel_hands_off_to_remaining_waiters() {
   let eng_f = e1.clone();
   let fd = Rc::clone(&follower_done);
   let follower = spawn_local(async move {
-    let seq = eng_f.put(b"follower".to_vec(), b"ok".to_vec()).await.unwrap();
+    let seq = eng_f
+      .put(b"follower".to_vec(), b"ok".to_vec())
+      .await
+      .unwrap();
     fd.set(true);
     seq
   });

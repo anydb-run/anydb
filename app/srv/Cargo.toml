@@ -137,6 +137,7 @@ hio_trait.workspace = true
 hio = { workspace = true, features = ["net", "signal", "ext", "http1", "srv"] }
 
 [dev-dependencies]
+anydb_mock_worker.workspace = true
 anydb_cli.workspace = true
 anydb_tenant.workspace = true
 anydb_spi_tenant.workspace = true

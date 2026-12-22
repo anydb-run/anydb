@@ -20,4 +20,5 @@ hio_cache = "0.1.2"
 tinylfu = "0.1.1"
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 hio_exec = "0.2.4"

@@ -77,6 +77,8 @@ members = [
   "tests/verify_e2e",
   "demo/ops_cert",
   "mock/kv",
+  "mock/obj",
+  "mock/worker",
   "dev/runtime_mock"
 ]
 
@@ -376,6 +378,14 @@ version = "0.1.2"
 [workspace.dependencies.anydb_runtime]
 path = "engine/runtime"
 version = "0.1.1"
+
+[workspace.dependencies.anydb_mock_obj]
+path = "mock/obj"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mock_worker]
+path = "mock/worker"
+version = "0.1.0"
 
 [workspace.dependencies.anydb_mock_kv]
 path = "mock/kv"

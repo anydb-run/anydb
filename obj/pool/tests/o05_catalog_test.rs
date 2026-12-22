@@ -7,14 +7,14 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_spi_obj::{
-  Checksum, Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PoolId, PutMode,
-  RangeSpec, SetId,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{
   ClusterCfg, DriveHealth, DriveSpec, ErasureSetCfg, HealthCfg, PoolCfg, PoolCluster, PoolErr,
   PoolState, PutEcOpts, single_drive_profile,
+};
+use anydb_spi_obj::{
+  Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PoolId, PutMode, RangeSpec, SetId,
 };
 use hio::time::sleep;
 
@@ -207,7 +207,10 @@ async fn o05_cross_instance_reopen_fence_tombstone_and_stale_ticket() {
     .await
     .unwrap();
   assert!(a.delete_ec(&k_del).await.unwrap());
-  assert_eq!(a.fence_epoch_async("shard-1", Epoch(7)).await.unwrap(), Epoch(7));
+  assert_eq!(
+    a.fence_epoch_async("shard-1", Epoch(7)).await.unwrap(),
+    Epoch(7)
+  );
 
   // Two instances concurrently preflight at gen=1 -> only one commit succeeds.
   let b_pre = PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![p1.clone()])
@@ -231,7 +234,10 @@ async fn o05_cross_instance_reopen_fence_tombstone_and_stale_ticket() {
   assert_eq!(reopened.generation(), 2);
   assert_eq!(reopened.pool_cnt(), 2);
   assert_eq!(reopened.get_ec(&k_live).await.unwrap(), b"persisted-live");
-  assert!(matches!(reopened.get_ec(&k_del).await, Err(PoolErr::Obj(ObjErr::NotFound))));
+  assert!(matches!(
+    reopened.get_ec(&k_del).await,
+    Err(PoolErr::Obj(ObjErr::NotFound))
+  ));
   assert!(matches!(
     reopened
       .put_ec(
@@ -278,7 +284,10 @@ async fn o05_heterogeneous_pools_tier_routing_width_cap_and_tamper_refusal() {
       .put_ec_in_tier(&key, &payload, PutMode::IfAbsent, tier)
       .await
       .unwrap();
-    assert_eq!(cluster.locator_async(&key).await.unwrap().unwrap().pool_id, want_pool);
+    assert_eq!(
+      cluster.locator_async(&key).await.unwrap().unwrap().pool_id,
+      want_pool
+    );
     assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
     assert_eq!(
       cluster
@@ -290,7 +299,9 @@ async fn o05_heterogeneous_pools_tier_routing_width_cap_and_tamper_refusal() {
   }
 
   // Degraded tolerance: 1+2 loses 2 drives, 3+3 loses 3 drives, 8+4 loses 4 drives.
-  for ep in ["rep-d0", "rep-d2", "std-d0", "std-d1", "std-d5", "cold-d0", "cold-d3", "cold-d8", "cold-d11"] {
+  for ep in [
+    "rep-d0", "rep-d2", "std-d0", "std-d1", "std-d5", "cold-d0", "cold-d3", "cold-d8", "cold-d11",
+  ] {
     assert!(cluster.set_drive_online(ep, false));
   }
   for (name, _, _, len) in &samples[1..] {
@@ -317,17 +328,26 @@ async fn o05_heterogeneous_pools_tier_routing_width_cap_and_tamper_refusal() {
   let (tampered_std, _) = make_pool(3, "std", EcProfile::new(4, 2, 768).unwrap(), "standard");
   assert!(matches!(
     PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![tampered_std]).await,
-    Err(PoolErr::PoolProfileTampered { pool_id: PoolId(3), .. })
+    Err(PoolErr::PoolProfileTampered {
+      pool_id: PoolId(3),
+      ..
+    })
   ));
   let (tampered_hot, _) = make_pool(1, "hot", EcProfile::new(1, 2, 256).unwrap(), "hot");
   assert!(matches!(
     PoolCluster::open(meta.clone(), ClusterCfg::default(), vec![tampered_hot]).await,
-    Err(PoolErr::PoolProfileTampered { pool_id: PoolId(1), .. })
+    Err(PoolErr::PoolProfileTampered {
+      pool_id: PoolId(1),
+      ..
+    })
   ));
   let (tampered_stripe, _) = make_pool(3, "std", EcProfile::new(3, 3, 1536).unwrap(), "standard");
   assert!(matches!(
     PoolCluster::open(meta, ClusterCfg::default(), vec![tampered_stripe]).await,
-    Err(PoolErr::PoolProfileTampered { pool_id: PoolId(3), .. })
+    Err(PoolErr::PoolProfileTampered {
+      pool_id: PoolId(3),
+      ..
+    })
   ));
 }
 
@@ -347,7 +367,10 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
   let cluster = PoolCluster::open(meta, cfg, vec![p1]).await.unwrap();
   let key = ObjKey::parse("cb/item").unwrap();
   let payload = vec![0x7C_u8; 1024];
-  cluster.put_ec(&key, &payload, PutMode::IfAbsent).await.unwrap();
+  cluster
+    .put_ec(&key, &payload, PutMode::IfAbsent)
+    .await
+    .unwrap();
 
   // Inject slow responses on cb-d0 to trip Healthy -> Degraded -> CircuitOpen.
   drives[0].delay_ms.set(30);
@@ -377,14 +400,22 @@ async fn o05_drive_circuit_breaker_and_pool_decommission_lifecycle() {
   cluster.drain_pool_persisted(PoolId(1)).await.unwrap();
   assert_eq!(cluster.pool_state(PoolId(1)), Some(PoolState::Draining));
   assert!(matches!(
-    cluster.put_ec(&ObjKey::parse("cb/new").unwrap(), b"x", PutMode::IfAbsent).await,
+    cluster
+      .put_ec(&ObjKey::parse("cb/new").unwrap(), b"x", PutMode::IfAbsent)
+      .await,
     Err(PoolErr::NoWritablePool)
   ));
   assert_eq!(cluster.get_ec(&key).await.unwrap(), payload);
 
   // Draining -> Decommissioned retires reads too.
-  cluster.decommission_pool_persisted(PoolId(1)).await.unwrap();
-  assert_eq!(cluster.pool_state(PoolId(1)), Some(PoolState::Decommissioned));
+  cluster
+    .decommission_pool_persisted(PoolId(1))
+    .await
+    .unwrap();
+  assert_eq!(
+    cluster.pool_state(PoolId(1)),
+    Some(PoolState::Decommissioned)
+  );
   assert!(matches!(
     cluster.get_ec(&key).await,
     Err(PoolErr::PoolDecommissioned(PoolId(1)))

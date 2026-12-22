@@ -2,8 +2,9 @@
 
 use core::future::Future;
 
+use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
+  Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
 };
 
 use crate::error::{HealErr, HealResult};
@@ -101,12 +102,8 @@ impl SwitchCommit {
     let src_epoch = Epoch(u64::from_le_bytes([
       f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15],
     ]));
-    let dst_version = u64::from_le_bytes([
-      f[16], f[17], f[18], f[19], f[20], f[21], f[22], f[23],
-    ]);
-    let size_byte = u64::from_le_bytes([
-      f[24], f[25], f[26], f[27], f[28], f[29], f[30], f[31],
-    ]);
+    let dst_version = u64::from_le_bytes([f[16], f[17], f[18], f[19], f[20], f[21], f[22], f[23]]);
+    let size_byte = u64::from_le_bytes([f[24], f[25], f[26], f[27], f[28], f[29], f[30], f[31]]);
     let alg = ChecksumAlg::from_tag(f[32]).map_err(|e| HealErr::Switch(e.to_string().into()))?;
     let checksum_val = u32::from_le_bytes([f[33], f[34], f[35], f[36]]);
     Ok(Self {
@@ -161,8 +158,11 @@ pub trait LocatorSwitch {
 }
 
 fn switch_key(key: &ObjKey, src_version: u64) -> HealResult<ObjKey> {
-  ObjKey::parse(&format!("sys/mig/switch/{src_version:016x}/{}", key.as_str()))
-    .map_err(|e| HealErr::Switch(e.to_string().into()))
+  ObjKey::parse(&format!(
+    "sys/mig/switch/{src_version:016x}/{}",
+    key.as_str()
+  ))
+  .map_err(|e| HealErr::Switch(e.to_string().into()))
 }
 
 /// [`LocatorSwitch`] persisted inside any [`ObjStore`] using `PutMode::IfAbsent`.

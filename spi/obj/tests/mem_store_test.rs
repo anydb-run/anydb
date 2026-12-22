@@ -1,4 +1,5 @@
-use anydb_spi_obj::{Epoch, MemObjStore, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
 use hio::Runtime;
 
 #[test]
@@ -59,7 +60,10 @@ fn mem_store_epoch_fence_and_prefix() {
   let rt = Runtime::new().unwrap();
   rt.block_on(async {
     let store = MemObjStore::new();
-    assert_eq!(store.fence_epoch("shard-7", Epoch(3)).await.unwrap(), Epoch(3));
+    assert_eq!(
+      store.fence_epoch("shard-7", Epoch(3)).await.unwrap(),
+      Epoch(3)
+    );
     assert!(matches!(
       store.fence_epoch("shard-7", Epoch(3)).await,
       Err(ObjErr::StaleEpoch { .. })
@@ -99,7 +103,10 @@ fn mem_store_epoch_fence_and_prefix() {
 
     for name in ["p/01", "p/02", "p/03", "q/01"] {
       let key = ObjKey::parse(name).unwrap();
-      store.put(&key, name.as_bytes(), PutMode::Overwrite).await.unwrap();
+      store
+        .put(&key, name.as_bytes(), PutMode::Overwrite)
+        .await
+        .unwrap();
     }
     let li = store.list_prefix("p/", 2).await.unwrap();
     assert_eq!(li.len(), 2);

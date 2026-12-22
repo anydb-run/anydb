@@ -22,4 +22,5 @@ hio_cache = "0.1.2"
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 hio = { workspace = true, features = ["macro"] }

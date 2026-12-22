@@ -11,14 +11,13 @@ mod path;
 mod sql;
 
 pub use anydb_spi_tenant::{EngineId, EventEnvelope, TenantId, TriggerCtx};
-pub use engine::{
-  BundleLoader, EngineStats, EnvVarPair, NoopSocketStream, NoopSqlTx, NoopWorkerHost, ObjCall,
-  ObjCallRes, ScheduledEvent, SqlCallKind, WorkerBundle, WorkerChunk, WorkerChunkKind,
-  WorkerEngine, WorkerHost,
-};
 pub use email::{
   EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent, OutboundEmailReq,
   OutboundEmailRes,
+};
+pub use engine::{
+  BundleLoader, EngineStats, EnvVarPair, ObjCall, ObjCallRes, ScheduledEvent, SqlCallKind,
+  WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerHost,
 };
 pub use error::{WorkerErr, WorkerResult};
 pub use event::{ErrorRecord, TriggerEvent, TriggerOutcome};

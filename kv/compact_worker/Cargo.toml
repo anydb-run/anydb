@@ -24,5 +24,6 @@ crc32fast.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 anydb_kv_compact_sched.workspace = true
 hio.workspace = true

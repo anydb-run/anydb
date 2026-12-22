@@ -1,7 +1,8 @@
 use anydb_kv_compact_spi::{
   CompactErr, CompactionStatus, CompactionsStore, GcWatermark, SstId, decode_state, encode_state,
 };
-use anydb_spi_obj::{Epoch, MemObjStore};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::Epoch;
 
 #[test]
 fn job_lifecycle_heartbeat_reclaim_and_watermark() {
@@ -71,7 +72,10 @@ fn cas_conflict_and_corrupt_codec_rejected() {
   rt.block_on(async {
     let store = CompactionsStore::new(MemObjStore::new(), "shard-cas");
     let snap = store.load_latest().await.unwrap();
-    let _committed = store.commit_state(snap.version, snap.clone()).await.unwrap();
+    let _committed = store
+      .commit_state(snap.version, snap.clone())
+      .await
+      .unwrap();
 
     // Writing again against the stale snapshot version triggers CasConflict.
     assert!(matches!(

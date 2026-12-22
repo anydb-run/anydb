@@ -24,6 +24,7 @@ ihash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_mock_worker.workspace = true
 anydb_mock_kv.workspace = true
 anydb_worker_host.workspace = true
 hio = { workspace = true, features = ["macro"] }

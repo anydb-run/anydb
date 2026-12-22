@@ -1,5 +1,6 @@
-use anydb_spi_obj::{Epoch, MemObjStore, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
+use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
 
 fn make_group() -> WalRepStore<MemObjStore> {
   WalRepStore::new(vec![
@@ -38,7 +39,10 @@ fn quorum_survives_single_replica_fault_and_enforces_epoch_fence() {
 
     let key = ObjKey::parse("wal/shard-7/0001.wal").unwrap();
     let payload = b"manifest-epoch-5-payload";
-    assert_eq!(wal.fence_epoch("shard-7", Epoch(5)).await.unwrap(), Epoch(5));
+    assert_eq!(
+      wal.fence_epoch("shard-7", Epoch(5)).await.unwrap(),
+      Epoch(5)
+    );
 
     // Stale epoch is hard-rejected by quorum fencing.
     assert!(matches!(
@@ -83,11 +87,19 @@ fn quorum_survives_single_replica_fault_and_enforces_epoch_fence() {
 
     // A second replica failure breaks quorum and rejects writes cleanly.
     assert!(wal.set_online("r1", false));
-    assert!(wal.put(&key, b"no-quorum", PutMode::Overwrite).await.is_err());
+    assert!(
+      wal
+        .put(&key, b"no-quorum", PutMode::Overwrite)
+        .await
+        .is_err()
+    );
 
     // Bringing r2 back restores quorum (r0 + r2); fence advances to epoch 6.
     assert!(wal.set_online("r2", true));
-    assert_eq!(wal.fence_epoch("shard-7", Epoch(6)).await.unwrap(), Epoch(6));
+    assert_eq!(
+      wal.fence_epoch("shard-7", Epoch(6)).await.unwrap(),
+      Epoch(6)
+    );
     assert!(matches!(
       wal
         .put(

@@ -18,9 +18,10 @@ use anydb_kv_format::{FormatErr, MIN_BLOCK_SIZE, WalOp, WalRecord, encode_wal_fr
 use anydb_kv_lsm::{
   DurabilityMode, LsmCfg, LsmEngine, LsmErr, WAL_LIST_PAGE_SIZE, wal_key_str, wal_tail_key_str,
 };
+use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, MemObjStore, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult,
-  ObjStore, PutMode, RangeSpec,
+  Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
+  PutMode, RangeSpec,
 };
 use hio::cache::PlatRegionCache as RegionCache;
 use hio_cache::RegionCfg;
@@ -391,7 +392,10 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
   assert_eq!(e1.put(b"m2".to_vec(), b"v2".to_vec()).await.unwrap(), 2);
   let m_key = ObjKey::parse("shard/4/manifest").unwrap();
   let stale_bytes = obj.get(&m_key).await.unwrap();
-  obj.put(&m_key, &stale_bytes, PutMode::Overwrite).await.unwrap();
+  obj
+    .put(&m_key, &stale_bytes, PutMode::Overwrite)
+    .await
+    .unwrap();
   assert!(matches!(
     e1.flush().await,
     Err(LsmErr::ManifestConflict { .. })
@@ -420,7 +424,8 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
     )
     .unwrap();
     let key = ObjKey::parse(&wal_key_str(5, seq as u64)).unwrap();
-    obj.put(&key, &encode_wal_frame(&rec), PutMode::Overwrite)
+    obj
+      .put(&key, &encode_wal_frame(&rec), PutMode::Overwrite)
       .await
       .unwrap();
   }
@@ -433,7 +438,8 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
   let mut tail_bytes = encode_wal_frame(&tail_rec);
   tail_bytes.extend_from_slice(&[0x41, 0x57, 0x41]);
   let tail_key = ObjKey::parse(&wal_tail_key_str(5, (total + 1) as u64)).unwrap();
-  obj.put(&tail_key, &tail_bytes, PutMode::Overwrite)
+  obj
+    .put(&tail_key, &tail_bytes, PutMode::Overwrite)
     .await
     .unwrap();
 
@@ -452,7 +458,10 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
   let mut sealed = obj.get(&sealed_key).await.unwrap();
   sealed.push(0x99);
   let saved_sealed = obj.get(&sealed_key).await.unwrap();
-  obj.put(&sealed_key, &sealed, PutMode::Overwrite).await.unwrap();
+  obj
+    .put(&sealed_key, &sealed, PutMode::Overwrite)
+    .await
+    .unwrap();
   let (dir2, disk2) = temp_disk_cache("rep2").await;
   let cache2 = HybridCache::new(512 * 1024, disk2, obj.clone());
   let err = LsmEngine::open_paginated(LsmCfg::new(5, Epoch(2)), obj.clone(), cache2)
@@ -461,7 +470,10 @@ async fn k02_cursor_replay_gap_detection_and_sealed_vs_unsealed_tail() {
   assert_eq!(err, Some(LsmErr::Format(FormatErr::Truncated)));
 
   // Deleting a middle sealed segment creates a gap detected by open_paginated.
-  obj.put(&sealed_key, &saved_sealed, PutMode::Overwrite).await.unwrap();
+  obj
+    .put(&sealed_key, &saved_sealed, PutMode::Overwrite)
+    .await
+    .unwrap();
   let gap_key = ObjKey::parse(&wal_key_str(5, 20)).unwrap();
   obj.delete(&gap_key).await.unwrap();
   let (dir3, disk3) = temp_disk_cache("rep3").await;

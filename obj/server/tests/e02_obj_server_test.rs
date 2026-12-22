@@ -6,11 +6,12 @@ use std::{
   time::Duration,
 };
 
-use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, MemObjStore, ObjKey, ObjListPaginated, ObjMeta, ObjResult,
-  ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::{IDEM_DONE_OK, M_PUT, ObjRpcServer, PeerObjClient, PutReq, SVC_OBJ};
+use anydb_spi_obj::{
+  Epoch, ListPage, ListPageReq, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
+};
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{
@@ -74,11 +75,7 @@ impl ObjListPaginated for CountingObj {
 }
 
 impl ObjStreamStore for CountingObj {
-  async fn put_stream<F, Fut>(
-    &self,
-    init: StreamPutInit,
-    next_chunk: F,
-  ) -> ObjResult<ObjMeta>
+  async fn put_stream<F, Fut>(&self, init: StreamPutInit, next_chunk: F) -> ObjResult<ObjMeta>
   where
     F: FnMut() -> Fut,
     Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,

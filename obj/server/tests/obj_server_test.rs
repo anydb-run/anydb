@@ -4,14 +4,15 @@ use std::{
   time::Duration,
 };
 
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, MemObjStore,
-  ObjErr, ObjKey, ObjListPaginated, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
-  StreamPutInit,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::{
   ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, M_PUT, OBJ_WIRE_VERSION, ObjRpcServer,
   PeerObjClient, PutReq, SVC_OBJ, decode_obj_err,
+};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
+  ObjKey, ObjListPaginated, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
+  StreamPutInit,
 };
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
@@ -91,7 +92,10 @@ async fn remote_rpc_and_local_short_circuit() {
     remote.put(&big_key, &oversized, PutMode::Overwrite).await,
     Err(ObjErr::PayloadTooLarge { .. })
   ));
-  assert!(matches!(backing.head(&big_key).await, Err(ObjErr::NotFound)));
+  assert!(matches!(
+    backing.head(&big_key).await,
+    Err(ObjErr::NotFound)
+  ));
 
   // Local short-circuit bypasses RPC and icode completely.
   let local: PeerObjClient<PlatDriver, MemObjStore> = PeerObjClient::local(backing);
@@ -142,8 +146,9 @@ async fn unknown_put_mode_tags_and_malformed_errors_rejected() {
       checksum_alg: digest.alg.tag(),
       checksum_val: digest.value,
     };
-    let res: Result<anydb_obj_server::MetaMsg, RpcErr> =
-      rpc.unary(SVC_OBJ, M_PUT, &req, Some(Duration::from_secs(2))).await;
+    let res: Result<anydb_obj_server::MetaMsg, RpcErr> = rpc
+      .unary(SVC_OBJ, M_PUT, &req, Some(Duration::from_secs(2)))
+      .await;
     match res {
       Err(RpcErr::Status { code, msg }) => {
         assert!(
@@ -206,7 +211,11 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
   for i in 0..17_u32 {
     let name = format!("page/{i:02}");
     remote
-      .put(&ObjKey::parse(&name).unwrap(), name.as_bytes(), PutMode::IfAbsent)
+      .put(
+        &ObjKey::parse(&name).unwrap(),
+        name.as_bytes(),
+        PutMode::IfAbsent,
+      )
       .await
       .unwrap();
     expected.push(name);
@@ -314,5 +323,8 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
     )
     .await;
   assert!(matches!(err, Err(ObjErr::Cancelled)));
-  assert!(matches!(backing.head(&cancel_key).await, Err(ObjErr::NotFound)));
+  assert!(matches!(
+    backing.head(&cancel_key).await,
+    Err(ObjErr::NotFound)
+  ));
 }

@@ -10,7 +10,8 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_topo::{OverrideReason, TopoOp};
 use anydb_kv_lsm::LsmErr;
 use anydb_kv_shard::{HotCfg, ShardErr, ShardMgr};
-use anydb_spi_obj::{Epoch, MemObjStore};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::Epoch;
 use hio_cache::RegionCfg;
 use memento_hash::{NodeId, ShardId};
 
@@ -43,7 +44,10 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   let (dir2, mgr2) = make_mgr("n2", NodeId(2), obj.clone(), HotCfg::default()).await;
 
   let shard = ShardId(7);
-  let lease1 = mgr1.acquire_or_takeover(shard, Epoch(1), 100).await.unwrap();
+  let lease1 = mgr1
+    .acquire_or_takeover(shard, Epoch(1), 100)
+    .await
+    .unwrap();
   assert_eq!(lease1.owner, NodeId(1));
   assert_eq!(lease1.expire_ms, 1_100);
 
@@ -59,7 +63,10 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   eng1.flush_wal().await.unwrap();
 
   // Node 2 takes over with higher epoch, fencing node 1 and recovering WAL.
-  let lease2 = mgr2.acquire_or_takeover(shard, Epoch(2), 1_600).await.unwrap();
+  let lease2 = mgr2
+    .acquire_or_takeover(shard, Epoch(2), 1_600)
+    .await
+    .unwrap();
   assert_eq!(lease2.owner, NodeId(2));
   let eng2 = mgr2.engine(shard, 1_700).unwrap();
   assert_eq!(eng2.get(b"k").await.unwrap(), Some(b"v1".to_vec()));
@@ -67,7 +74,10 @@ async fn lease_renew_expiry_takeover_fence_and_drain() {
   // Old owner write rejected by atomic EpochFence.
   let err = eng1
     .write_batch(
-      vec![anydb_kv_format::WalOp::put(b"k".to_vec(), b"stale".to_vec())],
+      vec![anydb_kv_format::WalOp::put(
+        b"k".to_vec(),
+        b"stale".to_vec(),
+      )],
       Some(anydb_kv_lsm::DurabilityMode::SyncWal),
     )
     .await

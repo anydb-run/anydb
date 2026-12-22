@@ -26,7 +26,7 @@ fn test_bundle(module: &str, source: &[u8]) -> WorkerBundle {
 #[cfg(feature = "worker_workerd")]
 #[test]
 fn workerd_engine_constructs_and_preloads_on_hio_runtime() {
-  use anydb_spi_worker::NoopWorkerHost;
+  use anydb_mock_worker::NoopWorkerHost;
   use anydb_srv::worker::{new_workerd_engine, workerd_enabled};
 
   assert!(workerd_enabled());

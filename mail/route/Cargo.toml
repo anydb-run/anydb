@@ -51,4 +51,5 @@ workspace = true
 workspace = true
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 anydb_mock_kv.workspace = true

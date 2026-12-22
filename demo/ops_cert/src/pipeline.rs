@@ -3,8 +3,8 @@
 use std::{cell::RefCell, rc::Rc, slice::from_ref};
 
 use anydb_cron_sched::{KvCronStore, ShardCronSched, TickStats};
+use anydb_mock_obj::MemObjStore;
 use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronTarget};
-use anydb_spi_obj::MemObjStore;
 use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, EnvVarPair, FnPath, ScheduledEvent, TriggerEvent,
   TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,

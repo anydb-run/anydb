@@ -1,0 +1,17 @@
+[package]
+name = "anydb_mock_worker"
+description = "Deny-all worker stubs for tests: socket, SQL transaction and host"
+keywords = ["database", "serverless", "worker", "mock"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_worker.workspace = true

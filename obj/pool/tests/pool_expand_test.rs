@@ -1,13 +1,9 @@
-use anydb_spi_obj::{MemObjStore, ObjKey, PoolId, PutMode, RangeSpec, SetId};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_spi_obj::{ObjKey, PoolId, PutMode, RangeSpec, SetId};
 
-fn make_pool(
-  pool_id: u32,
-  prefix: &str,
-  profile: EcProfile,
-  weight: u32,
-) -> PoolCfg<MemObjStore> {
+fn make_pool(pool_id: u32, prefix: &str, profile: EcProfile, weight: u32) -> PoolCfg<MemObjStore> {
   let drive_cnt = profile.total_cnt();
   let drive_li = (0..drive_cnt)
     .map(|i| DriveSpec::new(format!("{prefix}-d{i}"), MemObjStore::new()))
@@ -94,7 +90,11 @@ fn preflight_rejects_mismatched_profile_duplicate_endpoint_and_offline_drive() {
 
   // Heterogeneous 8+4 pool is now permitted alongside 4+2 pool 1.
   let hetero = EcProfile::new(8, 4, 512).unwrap();
-  assert!(cluster.preflight_expand(make_pool(2, "p2", hetero, 1)).is_ok());
+  assert!(
+    cluster
+      .preflight_expand(make_pool(2, "p2", hetero, 1))
+      .is_ok()
+  );
 
   let mut dup = make_pool(3, "p3", profile, 1);
   dup.set_li[0].drive_li[0].endpoint = "p1-d0".into();

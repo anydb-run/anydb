@@ -6,12 +6,13 @@ use std::{
   time::Duration,
 };
 
+use anydb_mock_worker::NoopWorkerHost;
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, EngineId, EngineStats, FnPath, HeaderItem,
-  NoopWorkerHost, ObjCall, ObjGetOpt, ObjListOpt, ObjOnlyIf, ObjPutMode, ObjPutOpt, ObjRange,
-  ScheduledEvent, SocketStream, SqlCallKind, SqlStmt, SqlTx, SqlVal, TenantId, TriggerEvent,
-  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost,
-  WorkerMethod, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
+  ObjCall, ObjGetOpt, ObjListOpt, ObjOnlyIf, ObjPutMode, ObjPutOpt, ObjRange, ScheduledEvent,
+  SocketStream, SqlCallKind, SqlStmt, SqlTx, SqlVal, TenantId, TriggerEvent, TriggerOutcome,
+  WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost, WorkerMethod,
+  WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
 use hlc_clock::HlcTs;
 
@@ -321,7 +322,7 @@ fn worker_engine_bundle_and_noop_host_contracts() {
   ));
   let mut stream = match poll_once(host.connect_tcp("example.com", 80, Duration::from_secs(1))) {
     Ok(s) => s,
-    Err(_) => anydb_spi_worker::NoopSocketStream,
+    Err(_) => anydb_mock_worker::NoopSocketStream,
   };
   assert!(matches!(
     poll_once(stream.read(16, Duration::from_secs(1))),
@@ -347,7 +348,7 @@ fn worker_engine_bundle_and_noop_host_contracts() {
     poll_once(host.sql_begin("OPS")),
     Err(WorkerErr::Db(_))
   ));
-  let mut tx = anydb_spi_worker::NoopSqlTx;
+  let mut tx = anydb_mock_worker::NoopSqlTx;
   let stmt = SqlStmt::new("SELECT 1");
   assert!(matches!(
     poll_once(tx.query_raw(&stmt)),
@@ -360,7 +361,7 @@ fn worker_engine_bundle_and_noop_host_contracts() {
   assert!(matches!(poll_once(tx.exec(&stmt)), Err(WorkerErr::Db(_))));
   assert!(matches!(poll_once(tx.commit()), Err(WorkerErr::Db(_))));
   assert!(matches!(
-    poll_once(anydb_spi_worker::NoopSqlTx.rollback()),
+    poll_once(anydb_mock_worker::NoopSqlTx.rollback()),
     Err(WorkerErr::Db(_))
   ));
   assert!(matches!(

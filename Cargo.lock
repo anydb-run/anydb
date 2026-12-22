@@ -181,6 +181,7 @@ dependencies = [
 name = "anydb_cache_hybrid"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "hio",
  "hio_cache",
@@ -352,6 +353,7 @@ name = "anydb_demo_ops_cert"
 version = "0.1.0"
 dependencies = [
  "anydb_cron_sched",
+ "anydb_mock_obj",
  "anydb_spi_cron",
  "anydb_spi_kv",
  "anydb_spi_obj",
@@ -426,6 +428,7 @@ dependencies = [
  "anydb_mail_core",
  "anydb_mail_route",
  "anydb_mock_kv",
+ "anydb_mock_obj",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
@@ -454,6 +457,7 @@ dependencies = [
  "anydb_mail_core",
  "anydb_mail_route",
  "anydb_mock_kv",
+ "anydb_mock_obj",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
@@ -647,6 +651,7 @@ dependencies = [
 name = "anydb_kv_compact_spi"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "crc32fast",
  "hio",
@@ -659,6 +664,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_kv_compact_sched",
  "anydb_kv_compact_spi",
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "crc32fast",
  "hio",
@@ -685,6 +691,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_cache_hybrid",
  "anydb_kv_format",
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "hio",
  "hio_cache",
@@ -717,6 +724,7 @@ dependencies = [
  "anydb_cluster_topo",
  "anydb_kv_format",
  "anydb_kv_lsm",
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "heavy_keeper",
  "hio",
@@ -733,6 +741,7 @@ dependencies = [
  "anydb_cache_hybrid",
  "anydb_kv_format",
  "anydb_kv_lsm",
+ "anydb_mock_obj",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "hio",
@@ -748,6 +757,7 @@ name = "anydb_mail_core"
 version = "0.1.0"
 dependencies = [
  "anydb_mock_kv",
+ "anydb_mock_obj",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
@@ -769,6 +779,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_mail_core",
  "anydb_mock_kv",
+ "anydb_mock_obj",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
@@ -786,6 +797,7 @@ dependencies = [
  "anydb_mail_core",
  "anydb_mail_route",
  "anydb_mock_kv",
+ "anydb_mock_obj",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
@@ -815,6 +827,22 @@ dependencies = [
  "hlc_clock",
  "ihash",
  "smallvec",
+]
+
+[[package]]
+name = "anydb_mock_obj"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_obj",
+ "hio",
+ "ihash",
+]
+
+[[package]]
+name = "anydb_mock_worker"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_worker",
 ]
 
 [[package]]
@@ -868,6 +896,7 @@ dependencies = [
 name = "anydb_obj_heal"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "anydb_obj_ec",
  "anydb_spi_obj",
  "hio",
@@ -878,6 +907,7 @@ dependencies = [
 name = "anydb_obj_pool"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "anydb_obj_ec",
  "anydb_spi_obj",
  "crc32fast",
@@ -905,6 +935,7 @@ dependencies = [
 name = "anydb_obj_server"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "crc32fast",
  "hio",
@@ -918,6 +949,7 @@ dependencies = [
 name = "anydb_obj_wal_rep"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "hio",
  "ihash",
@@ -1348,6 +1380,7 @@ dependencies = [
 name = "anydb_spi_obj"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "crc32fast",
  "hio",
  "ihash",
@@ -1362,6 +1395,7 @@ version = "0.1.0"
 name = "anydb_spi_worker"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_worker",
  "anydb_spi_kv",
  "anydb_spi_tenant",
  "hlc_clock",
@@ -1413,6 +1447,7 @@ dependencies = [
  "anydb_mail_core",
  "anydb_mail_server",
  "anydb_mock_kv",
+ "anydb_mock_worker",
  "anydb_net",
  "anydb_obj_s3",
  "anydb_org",
@@ -1599,6 +1634,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_cron_sched",
  "anydb_mock_kv",
+ "anydb_mock_obj",
  "anydb_spi_cron",
  "anydb_spi_obj",
  "anydb_spi_worker",
@@ -1618,6 +1654,8 @@ version = "0.1.0"
 dependencies = [
  "anydb_mail_core",
  "anydb_mock_kv",
+ "anydb_mock_obj",
+ "anydb_mock_worker",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",
@@ -1642,6 +1680,7 @@ name = "anydb_worker_trigger"
 version = "0.1.0"
 dependencies = [
  "anydb_mock_kv",
+ "anydb_mock_worker",
  "anydb_spi_kv",
  "anydb_spi_tenant",
  "anydb_spi_worker",

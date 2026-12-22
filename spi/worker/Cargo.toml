@@ -18,3 +18,6 @@ anydb_spi_kv.workspace = true
 anydb_spi_tenant.workspace = true
 hlc_clock.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+anydb_mock_worker.workspace = true

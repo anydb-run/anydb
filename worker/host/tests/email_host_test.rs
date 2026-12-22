@@ -6,14 +6,14 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_mock_kv::MemKvStore;
-use anydb_spi_kv::KvStore;
 use anydb_mail_core::{InboundMessageInput, MailPlane, OUTBOX_PENDING, raw_object_key};
-use anydb_spi_obj::MemObjStore;
-use anydb_sys_table::tenant_row_key;
+use anydb_mock_kv::MemKvStore;
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{SysTableId, TenantId, TriggerCtx};
-use anydb_worker_host::EmailHostAdapter;
 use anydb_spi_worker::{EmailBindingSpec, EmailBlobRef, OutboundEmailReq, WorkerErr};
+use anydb_sys_table::tenant_row_key;
+use anydb_worker_host::EmailHostAdapter;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -111,7 +111,10 @@ fn email_binding_send_gate_allowlist_and_loop_depth() {
     assert_eq!(stored_outbox.state, OUTBOX_PENDING);
     assert_eq!(stored_outbox.message_id, res.message_id);
     assert_eq!(stored_outbox.envelope_from, "worker@example.com");
-    assert_eq!(stored_outbox.rcpt_to_li, vec!["rcpt@remote.test".to_owned()]);
+    assert_eq!(
+      stored_outbox.rcpt_to_li,
+      vec!["rcpt@remote.test".to_owned()]
+    );
     let stored_msg = inspect
       .get_message(setup.tenant_id, setup.account_id, res.message_id)
       .await

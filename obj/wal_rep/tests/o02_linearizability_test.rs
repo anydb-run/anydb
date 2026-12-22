@@ -8,12 +8,12 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, MemObjStore, ObjErr, ObjKey,
-  ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
-  StreamPutInit,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta,
+  ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
+};
 use hio::{spawn_local, time::sleep};
 
 #[derive(Clone)]
@@ -190,7 +190,12 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
     assert!(wal.put(&key, b"x", PutMode::Overwrite).await.is_err());
     assert!(wal.get(&key).await.is_err());
     assert!(wal.head(&key).await.is_err());
-    assert!(wal.range_read(&key, RangeSpec { off: 0, len: 1 }).await.is_err());
+    assert!(
+      wal
+        .range_read(&key, RangeSpec { off: 0, len: 1 })
+        .await
+        .is_err()
+    );
     assert!(wal.delete(&key).await.is_err());
     assert!(wal.list_prefix("wal/", 10).await.is_err());
     assert!(wal.list_prefix("wal/", 0).await.is_err());
@@ -216,9 +221,10 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
     );
     assert!(
       wal
-        .put_stream(StreamPutInit::new(key.clone(), PutMode::Overwrite), || async {
-          Ok(None)
-        })
+        .put_stream(
+          StreamPutInit::new(key.clone(), PutMode::Overwrite),
+          || async { Ok(None) }
+        )
         .await
         .is_err()
     );
@@ -306,7 +312,10 @@ async fn o02_pagination_streaming_corrupt_fallback_and_cancel() {
   let (wal, stores) = make_fault_group(3);
   // Corrupt blob reads on replica 0; reads must seamlessly verify and recover from healthy peers.
   let vec_key = ObjKey::parse("vec/123456789").unwrap();
-  let meta = wal.put(&vec_key, b"123456789", PutMode::IfAbsent).await.unwrap();
+  let meta = wal
+    .put(&vec_key, b"123456789", PutMode::IfAbsent)
+    .await
+    .unwrap();
   assert_eq!(meta.checksum, Checksum::crc32c(b"123456789"));
   stores[0].set_corrupt_gets(true);
   assert_eq!(wal.get(&vec_key).await.unwrap(), b"123456789");
@@ -316,17 +325,20 @@ async fn o02_pagination_streaming_corrupt_fallback_and_cancel() {
   let cancel_key = ObjKey::parse("stream/cancel").unwrap();
   let step = Cell::new(0_u8);
   let res = wal
-    .put_stream(StreamPutInit::new(cancel_key.clone(), PutMode::IfAbsent), || {
-      let cur = step.get();
-      step.set(cur + 1);
-      async move {
-        if cur == 0 {
-          Ok(Some(vec![0xAA_u8; 32]))
-        } else {
-          Err(ObjErr::Cancelled)
+    .put_stream(
+      StreamPutInit::new(cancel_key.clone(), PutMode::IfAbsent),
+      || {
+        let cur = step.get();
+        step.set(cur + 1);
+        async move {
+          if cur == 0 {
+            Ok(Some(vec![0xAA_u8; 32]))
+          } else {
+            Err(ObjErr::Cancelled)
+          }
         }
-      }
-    })
+      },
+    )
     .await;
   assert!(matches!(res, Err(ObjErr::Cancelled)));
   assert!(matches!(wal.head(&cancel_key).await, Err(ObjErr::NotFound)));
@@ -336,7 +348,10 @@ async fn o02_pagination_streaming_corrupt_fallback_and_cancel() {
   for i in 0..17_u32 {
     let name = format!("pg/{i:02}");
     let k = ObjKey::parse(&name).unwrap();
-    wal.put(&k, name.as_bytes(), PutMode::IfAbsent).await.unwrap();
+    wal
+      .put(&k, name.as_bytes(), PutMode::IfAbsent)
+      .await
+      .unwrap();
     if i % 4 == 1 {
       assert!(wal.delete(&k).await.unwrap());
     } else {
@@ -434,7 +449,9 @@ fn check_linearizable_dfs(events: &[Event], used: &mut [bool], state: &Option<Ve
 }
 
 fn next_rand(seed: &mut u64) -> u64 {
-  *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+  *seed = seed
+    .wrapping_mul(6364136223846793005)
+    .wrapping_add(1442695040888963407);
   *seed
 }
 

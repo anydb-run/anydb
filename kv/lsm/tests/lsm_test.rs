@@ -9,7 +9,8 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::{FormatErr, MIN_BLOCK_SIZE, WalOp, WalRecord};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
-use anydb_spi_obj::{Epoch, MemObjStore};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::Epoch;
 use hio::cache::PlatRegionCache as RegionCache;
 use hio_cache::RegionCfg;
 

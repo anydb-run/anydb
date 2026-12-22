@@ -1,17 +1,14 @@
 use std::{cell::Cell, mem::size_of, rc::Rc};
 
 use anydb_cron_sched::KvCronStore;
-use anydb_spi_cron::{
-  CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore,
-};
 use anydb_mock_kv::spi::MemKvStore;
-use anydb_spi_obj::{MemObjStore, ObjStore};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_worker::{BundleLoader, FnPath, WorkerChunkKind, WorkerErr};
 use anydb_worker_deploy::{
   BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
   ENCODING_IDENTITY, ENCODING_LZ4, WorkerDeployer,
-};
-use anydb_spi_worker::{
-  BundleLoader, FnPath, WorkerChunkKind, WorkerErr,
 };
 use crc32fast::Hasher;
 
@@ -132,26 +129,22 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   // Reject missing payload, mismatched digest, and traversal in load_chunk.
   assert!(matches!(
     deployer
-      .deploy(
-        manifest.clone(),
-        &payload_li[..1],
-        1_700_000_001
-      )
+      .deploy(manifest.clone(), &payload_li[..1], 1_700_000_001)
       .await,
     Err(DeployErr::ChunkMismatch(_))
   ));
   let mut bad_crc = manifest.clone();
   bad_crc.chunk_li[0].crc32 = String::from("deadbeef");
   assert!(matches!(
-    deployer
-      .deploy(bad_crc, &payload_li, 1_700_000_002)
-      .await,
+    deployer.deploy(bad_crc, &payload_li, 1_700_000_002).await,
     Err(DeployErr::ChunkMismatch(_))
   ));
-  assert!(deployer
-    .load_chunk(7, "ops", &deployed.etag, "../evil.js")
-    .await
-    .is_err());
+  assert!(
+    deployer
+      .load_chunk(7, "ops", &deployed.etag, "../evil.js")
+      .await
+      .is_err()
+  );
 
   // Re-deploying with two crons reconciles cleanly (replaces old job).
   let mut v2 = manifest;
@@ -235,7 +228,10 @@ async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary
     tiny
   );
   let stored_key = format!("worker/7/coder/@{}/mod.wasm", deployed.etag);
-  let stored = obj.get(&anydb_spi_obj::ObjKey::parse(&stored_key).unwrap()).await.unwrap();
+  let stored = obj
+    .get(&anydb_spi_obj::ObjKey::parse(&stored_key).unwrap())
+    .await
+    .unwrap();
   assert_eq!(stored, wasm_like);
 }
 

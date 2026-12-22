@@ -14,13 +14,12 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
+use anydb_kv_txn::LsmKvStore;
+use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{
   KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
 };
-use anydb_kv_txn::LsmKvStore;
-use anydb_spi_obj::{
-  Epoch, MemObjStore, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
-};
+use anydb_spi_obj::{Epoch, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
 use hio::{spawn_local, time::sleep};
 use hio_cache::RegionCfg;
 use hlc_clock::{HlcClock, MockWallClock};
@@ -188,9 +187,14 @@ async fn t02_100_concurrent_if_absent_exactly_one_succeeds() {
       let fail = Rc::clone(&fail2);
       handles2.push(spawn_local(async move {
         let mut tx = s.begin(None).await.unwrap();
-        tx.lock_keys(&[b"pess_key"], LockMode::Exclusive, LockWaitPolicy::Block, None)
-          .await
-          .unwrap();
+        tx.lock_keys(
+          &[b"pess_key"],
+          LockMode::Exclusive,
+          LockWaitPolicy::Block,
+          None,
+        )
+        .await
+        .unwrap();
         tx.put_cond(
           b"pess_key".to_vec(),
           format!("p:{i:03}").into_bytes(),
@@ -221,11 +225,21 @@ async fn t02_unlock_zero_unrelated_wakeups() {
   let mut holder_u = store.begin(None).await.unwrap();
   let mut holder_t = store.begin(None).await.unwrap();
   holder_u
-    .lock_keys(&[b"unrelated"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .lock_keys(
+      &[b"unrelated"],
+      LockMode::Exclusive,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await
     .unwrap();
   holder_t
-    .lock_keys(&[b"target"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .lock_keys(
+      &[b"target"],
+      LockMode::Exclusive,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await
     .unwrap();
 
@@ -237,7 +251,12 @@ async fn t02_unlock_zero_unrelated_wakeups() {
   let wait_u = spawn_local(async move {
     let mut tx = s_u.begin(None).await.unwrap();
     let fut = PollCounter {
-      fut: tx.lock_keys(&[b"unrelated"], LockMode::Exclusive, LockWaitPolicy::Block, None),
+      fut: tx.lock_keys(
+        &[b"unrelated"],
+        LockMode::Exclusive,
+        LockWaitPolicy::Block,
+        None,
+      ),
       count: pu,
     };
     fut.await.unwrap();
@@ -248,7 +267,12 @@ async fn t02_unlock_zero_unrelated_wakeups() {
   let wait_t = spawn_local(async move {
     let mut tx = s_t.begin(None).await.unwrap();
     let fut = PollCounter {
-      fut: tx.lock_keys(&[b"target"], LockMode::Exclusive, LockWaitPolicy::Block, None),
+      fut: tx.lock_keys(
+        &[b"target"],
+        LockMode::Exclusive,
+        LockWaitPolicy::Block,
+        None,
+      ),
       count: pt,
     };
     fut.await.unwrap();
@@ -264,7 +288,12 @@ async fn t02_unlock_zero_unrelated_wakeups() {
     holder_t.unlock_keys(&[b"target"]).await.unwrap();
     sleep(Duration::from_millis(2)).await;
     holder_t
-      .lock_keys(&[b"target"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .lock_keys(
+        &[b"target"],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None,
+      )
       .await
       .unwrap();
   }
@@ -384,7 +413,12 @@ async fn t02_timeout_and_cancel_leave_zero_residue() {
   let (dir, store) = make_yield_store("timeout", 2).await;
   let mut holder = store.begin(None).await.unwrap();
   holder
-    .lock_keys(&[b"busy_k"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .lock_keys(
+      &[b"busy_k"],
+      LockMode::Exclusive,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await
     .unwrap();
 

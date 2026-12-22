@@ -7,19 +7,20 @@ use core::{
 };
 use std::net::Ipv6Addr;
 
-use anydb_mock_kv::MemKvStore;
 use anydb_mail_core::{
   AttachmentInput, DKIM_ACTIVE, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP, Error,
   InboundMessageInput, MailEngineAdapter, MailPlane, ObjBlobRef, Placement, RSA_PQ_SECRET_LEN,
   SECRET_OVERHEAD_LEN, V6LeaseRecord, VERIFY_PENDING, VERIFY_VERIFIED, decrypt_rsa_secret,
   decrypt_secret, dkim_aad, dkim_key_seed, encrypt_secret, placement_for_size, raw_object_key,
 };
-use anydb_spi_obj::{MemObjStore, ObjKey, ObjStore};
-use anydb_tenant::{ResourceArgs, TenantPlane};
+use anydb_mock_kv::MemKvStore;
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_tenant::{
   AuthSession, CapMask, EngineAdapterSpi, EngineHub, EngineId, EngineMask, PrincipalId,
   SysRowCursor, SysTableId, SysTableSpi,
 };
+use anydb_tenant::{ResourceArgs, TenantPlane};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);

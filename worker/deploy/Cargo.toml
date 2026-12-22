@@ -26,6 +26,7 @@ sonic-rs.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 anydb_cron_sched.workspace = true
 anydb_mock_kv.workspace = true
 hio = { workspace = true, features = ["macro"] }

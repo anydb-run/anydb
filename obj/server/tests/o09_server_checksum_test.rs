@@ -5,14 +5,14 @@ use std::{
   time::Duration,
 };
 
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutMode,
-  StreamPutInit,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::{
   ERR_CHECKSUM_ALG_MISMATCH, ERR_UNKNOWN_CHECKSUM_ALG, M_PUT, M_PUT_STREAM, MetaMsg,
   OBJ_WIRE_VERSION, ObjRpcServer, PeerObjClient, PutCommitMsg, PutReq, PutStreamInitMsg, SVC_OBJ,
   decode_obj_err, encode_obj_err,
+};
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutMode, StreamPutInit,
 };
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
@@ -54,16 +54,37 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
 
   // Valid unary put computes CRC32C = 0xe306_9283.
   let ok_key = ObjKey::parse("vec/ok").unwrap();
-  let meta = remote.put(&ok_key, STD_VEC, PutMode::IfAbsent).await.unwrap();
-  assert_eq!(meta.checksum, Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C));
+  let meta = remote
+    .put(&ok_key, STD_VEC, PutMode::IfAbsent)
+    .await
+    .unwrap();
+  assert_eq!(
+    meta.checksum,
+    Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
+  );
 
   // Unary swapped tags, unknown tags, and legacy wire_ver=1 must fail with zero publish.
   let cases = [
-    ("vec/swap-32-as-32c", OBJ_WIRE_VERSION, ChecksumAlg::Crc32c.tag(), EXPECTED_CRC32),
-    ("vec/swap-32c-as-32", OBJ_WIRE_VERSION, ChecksumAlg::Crc32.tag(), EXPECTED_CRC32C),
+    (
+      "vec/swap-32-as-32c",
+      OBJ_WIRE_VERSION,
+      ChecksumAlg::Crc32c.tag(),
+      EXPECTED_CRC32,
+    ),
+    (
+      "vec/swap-32c-as-32",
+      OBJ_WIRE_VERSION,
+      ChecksumAlg::Crc32.tag(),
+      EXPECTED_CRC32C,
+    ),
     ("vec/unknown-0", OBJ_WIRE_VERSION, 0, EXPECTED_CRC32C),
     ("vec/unknown-3", OBJ_WIRE_VERSION, 3, EXPECTED_CRC32C),
-    ("vec/legacy-v1", OBJ_WIRE_VERSION - 1, ChecksumAlg::Crc32c.tag(), EXPECTED_CRC32C),
+    (
+      "vec/legacy-v1",
+      OBJ_WIRE_VERSION - 1,
+      ChecksumAlg::Crc32c.tag(),
+      EXPECTED_CRC32C,
+    ),
   ];
   for (name, wire_ver, alg_tag, val) in cases {
     let req = PutReq {
@@ -76,8 +97,9 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
       checksum_alg: alg_tag,
       checksum_val: val,
     };
-    let res: Result<MetaMsg, RpcErr> =
-      rpc.unary(SVC_OBJ, M_PUT, &req, Some(Duration::from_secs(2))).await;
+    let res: Result<MetaMsg, RpcErr> = rpc
+      .unary(SVC_OBJ, M_PUT, &req, Some(Duration::from_secs(2)))
+      .await;
     match res {
       Err(RpcErr::Status { code, msg }) => {
         let decoded = decode_obj_err(code, &msg);
@@ -108,7 +130,12 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
       .put_stream(
         StreamPutInit::new(key, PutMode::IfAbsent).with_checksum_alg(alg),
         || {
-          let out = if done { None } else { done = true; Some(STD_VEC.to_vec()) };
+          let out = if done {
+            None
+          } else {
+            done = true;
+            Some(STD_VEC.to_vec())
+          };
           async move { Ok(out) }
         },
       )
@@ -129,7 +156,12 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
   );
   write_frame(
     &mut s,
-    &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, M_PUT_STREAM, encode_msg(&init_msg).unwrap()),
+    &RpcFrame::new(
+      MsgKind::StreamItem,
+      SVC_OBJ,
+      M_PUT_STREAM,
+      encode_msg(&init_msg).unwrap(),
+    ),
     false,
   )
   .await
@@ -144,7 +176,12 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
   };
   write_frame(
     &mut s,
-    &RpcFrame::new(MsgKind::StreamEnd, SVC_OBJ, M_PUT_STREAM, encode_msg(&commit).unwrap()),
+    &RpcFrame::new(
+      MsgKind::StreamEnd,
+      SVC_OBJ,
+      M_PUT_STREAM,
+      encode_msg(&commit).unwrap(),
+    ),
     true,
   )
   .await
@@ -158,22 +195,25 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
       actual: ChecksumAlg::Crc32,
     }
   ));
-  assert!(matches!(backing.head(&swap_stream_key).await, Err(ObjErr::NotFound)));
+  assert!(matches!(
+    backing.head(&swap_stream_key).await,
+    Err(ObjErr::NotFound)
+  ));
 
   // Streaming init with legacy wire_ver=1 must be rejected.
   let legacy_key = ObjKey::parse("stream/legacy").unwrap();
   let mut s2 = conn.open_bidi().unwrap();
-  let mut legacy_init = PutStreamInitMsg::from_args(
-    &legacy_key,
-    &PutMode::IfAbsent,
-    64,
-    2,
-    ChecksumAlg::Crc32c,
-  );
+  let mut legacy_init =
+    PutStreamInitMsg::from_args(&legacy_key, &PutMode::IfAbsent, 64, 2, ChecksumAlg::Crc32c);
   legacy_init.wire_ver = OBJ_WIRE_VERSION - 1;
   write_frame(
     &mut s2,
-    &RpcFrame::new(MsgKind::StreamItem, SVC_OBJ, M_PUT_STREAM, encode_msg(&legacy_init).unwrap()),
+    &RpcFrame::new(
+      MsgKind::StreamItem,
+      SVC_OBJ,
+      M_PUT_STREAM,
+      encode_msg(&legacy_init).unwrap(),
+    ),
     true,
   )
   .await
@@ -184,7 +224,10 @@ async fn server_rejects_swapped_checksums_and_legacy_wire_versions() {
     decode_obj_err(resp2.err_code, &String::from_utf8_lossy(&resp2.payload)),
     ObjErr::Protocol(_)
   ));
-  assert!(matches!(backing.head(&legacy_key).await, Err(ObjErr::NotFound)));
+  assert!(matches!(
+    backing.head(&legacy_key).await,
+    Err(ObjErr::NotFound)
+  ));
 
   // Error codec roundtrip and malformed error rejection.
   let mismatch = ObjErr::ChecksumAlgMismatch {

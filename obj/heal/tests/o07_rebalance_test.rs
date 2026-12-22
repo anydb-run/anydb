@@ -3,13 +3,12 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use anydb_spi_obj::{
-  Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_heal::{
   ConditionalDeleteStore, HealErr, HealResult, LocatorSwitch, PoolRebalancer, RebalanceCfg,
   StoreLocatorSwitch, SwitchCommit,
 };
+use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
 
 #[derive(Clone)]
 struct HookSrc {
@@ -71,7 +70,9 @@ impl ObjStore for HookSrc {
 impl ConditionalDeleteStore for HookSrc {
   async fn delete_if_match(&self, key: &ObjKey, expected: &ObjMeta) -> ObjResult<bool> {
     if self.fail_delete.get() {
-      return Err(ObjErr::Backend("injected crash before conditional delete".into()));
+      return Err(ObjErr::Backend(
+        "injected crash before conditional delete".into(),
+      ));
     }
     if self.overwrite_on_delete.get() {
       self.overwrite_on_delete.set(false);
@@ -107,7 +108,9 @@ impl LocatorSwitch for HookSwitch {
 
   async fn commit_switch(&self, commit: &SwitchCommit) -> HealResult<()> {
     if self.fail_commit.get() {
-      return Err(HealErr::Switch(Box::from("injected crash before switch commit")));
+      return Err(HealErr::Switch(Box::from(
+        "injected crash before switch commit",
+      )));
     }
     self.inner.commit_switch(commit).await
   }
@@ -188,11 +191,19 @@ async fn o07_crash_before_switch_commit_recovers_cleanly_without_double_count() 
   let dst = MemObjStore::new();
   let sw = HookSwitch::new(MemObjStore::new());
   let key = ObjKey::parse("obj/pre").unwrap();
-  src.put(&key, b"payload-pre", PutMode::IfAbsent).await.unwrap();
+  src
+    .put(&key, b"payload-pre", PutMode::IfAbsent)
+    .await
+    .unwrap();
 
   let reb = PoolRebalancer::new(RebalanceCfg::default());
   sw.fail_commit.set(true);
-  assert!(reb.rebalance_prefix_checked(&src, &dst, &sw, "obj/").await.is_err());
+  assert!(
+    reb
+      .rebalance_prefix_checked(&src, &dst, &sw, "obj/")
+      .await
+      .is_err()
+  );
   assert_eq!(src.get(&key).await.unwrap(), b"payload-pre");
   assert_eq!(dst.get(&key).await.unwrap(), b"payload-pre");
 
@@ -225,11 +236,19 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
   let sw_meta = MemObjStore::new();
   let sw = HookSwitch::new(sw_meta.clone());
   let key = ObjKey::parse("obj/post").unwrap();
-  src.put(&key, b"payload-post", PutMode::IfAbsent).await.unwrap();
+  src
+    .put(&key, b"payload-post", PutMode::IfAbsent)
+    .await
+    .unwrap();
 
   let reb = PoolRebalancer::new(RebalanceCfg::default());
   src.fail_delete.set(true);
-  assert!(reb.rebalance_prefix_checked(&src, &dst, &sw, "obj/").await.is_err());
+  assert!(
+    reb
+      .rebalance_prefix_checked(&src, &dst, &sw, "obj/")
+      .await
+      .is_err()
+  );
   assert_eq!(src.get(&key).await.unwrap(), b"payload-post");
   assert_eq!(dst.get(&key).await.unwrap(), b"payload-post");
 
@@ -260,7 +279,12 @@ async fn o07_crash_after_switch_commit_cleans_up_without_double_count_or_new_ver
   let k2 = ObjKey::parse("obj/post-race").unwrap();
   src2.put(&k2, b"ver-1", PutMode::IfAbsent).await.unwrap();
   src2.fail_delete.set(true);
-  assert!(reb.rebalance_prefix_checked(&src2, &dst2, &sw2, "obj/").await.is_err());
+  assert!(
+    reb
+      .rebalance_prefix_checked(&src2, &dst2, &sw2, "obj/")
+      .await
+      .is_err()
+  );
   src2.fail_delete.set(false);
   src2.put(&k2, b"ver-2", PutMode::Overwrite).await.unwrap();
 

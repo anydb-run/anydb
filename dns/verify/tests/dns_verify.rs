@@ -11,12 +11,12 @@ use anydb_dns_verify::{
   DIAG_DKIM, DIAG_SPF, LookupSpi, NoopVerifyEmitter, VerifyConfig, VerifyReq, parse_verify_config,
   patrol_nodes, verify_domain,
 };
-use anydb_mock_kv::MemKvStore;
-use anydb_spi_kv::KvStore;
 use anydb_mail_core::{
   MailPlane, VERIFY_DEGRADED, VERIFY_SUSPENDED, VERIFY_VERIFIED, cname_slug, domain_global_key,
 };
-use anydb_spi_obj::MemObjStore;
+use anydb_mock_kv::MemKvStore;
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{EngineId, EventEmitSpi, EventStageReq, EventTxnSink, TenantId, TriggerCtx};
 use v6pool::Prefix64;
 

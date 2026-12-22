@@ -1,17 +1,18 @@
 //! O09 pool tests: CRC32/CRC32C vectors, tag-swap rejection before shard write, and degraded reads.
 
-use anydb_spi_obj::{
-  Checksum, ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
+use anydb_spi_obj::{Checksum, ChecksumAlg, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
 
 const STD_VEC: &[u8] = b"123456789";
 const EXPECTED_CRC32: u32 = 0xcbf4_3926;
 const EXPECTED_CRC32C: u32 = 0xe306_9283;
 
 fn make_pool(pool_id: u32, profile: EcProfile) -> (PoolCfg<MemObjStore>, Vec<MemObjStore>) {
-  let stores: Vec<MemObjStore> = (0..profile.total_cnt()).map(|_| MemObjStore::new()).collect();
+  let stores: Vec<MemObjStore> = (0..profile.total_cnt())
+    .map(|_| MemObjStore::new())
+    .collect();
   let drive_li = stores
     .iter()
     .enumerate()
@@ -66,7 +67,10 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
       .put_ec(&k32c, STD_VEC, PutMode::IfAbsent)
       .await
       .unwrap();
-    assert_eq!(m32c.checksum, Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C));
+    assert_eq!(
+      m32c.checksum,
+      Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
+    );
     assert_eq!(
       cluster.locator(&k32c).unwrap().checksum,
       Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32C)
@@ -77,7 +81,10 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
       .put_ec_verified(&k32, STD_VEC, PutMode::IfAbsent, Checksum::crc32(STD_VEC))
       .await
       .unwrap();
-    assert_eq!(m32.checksum, Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32));
+    assert_eq!(
+      m32.checksum,
+      Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)
+    );
     assert_eq!(
       cluster.locator(&k32).unwrap().checksum,
       Checksum::new(ChecksumAlg::Crc32, EXPECTED_CRC32)

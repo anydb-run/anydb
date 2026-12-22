@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use anydb_spi_obj::MemObjStore;
+use anydb_mock_obj::MemObjStore;
 use anydb_spi_worker::{
   ObjCall, ObjCallRes, ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
 };

@@ -1,10 +1,9 @@
 use std::{cell::Cell, mem::size_of};
 
-use anydb_spi_obj::{
-  Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
-};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::{EcCodec, EcProfile};
 use anydb_obj_heal::{BitrotHealer, HealCfg, HealErr, PoolRebalancer, RebalanceCfg};
+use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
 
 #[derive(Clone)]
 struct FaultDrive {

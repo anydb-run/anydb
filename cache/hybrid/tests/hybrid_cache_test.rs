@@ -12,7 +12,8 @@ use std::{
 };
 
 use anydb_cache_hybrid::{BlockKey, HybridCache, open_region_cache};
-use anydb_spi_obj::{Epoch, MemObjStore, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use anydb_mock_obj::MemObjStore;
+use anydb_spi_obj::{Epoch, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
 use hio_cache::{AlwaysAdmit, BlockKind, CacheHint, HybridCfg, RegionCfg, WritePolicy};
 use hio_exec::{sleep, timeout};
 

@@ -18,4 +18,5 @@ anydb_spi_obj.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]
+anydb_mock_obj.workspace = true
 hio.workspace = true

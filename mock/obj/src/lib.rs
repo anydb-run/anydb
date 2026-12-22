@@ -4,14 +4,10 @@ use std::{cell::RefCell, collections::BTreeMap, future::Future, rc::Rc};
 
 use ihash::{HashMap, HashMapExt, hash64};
 
-use crate::{
-  checksum::{Checksum, ChecksumAlg, ChecksumHasher},
-  error::{ObjErr, ObjResult},
-  store::{ObjListPaginated, ObjStore, ObjStreamStore},
-  types::{
-    Epoch, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjKey, ObjMeta, PutMode,
-    RangeSpec, StreamGetReq, StreamPutInit,
-  },
+use anydb_spi_obj::{
+  Checksum, ChecksumAlg, ChecksumHasher, Epoch, ListCursor, ListPage, ListPageReq,
+  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
+  ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
 };
 
 struct StoredObj {

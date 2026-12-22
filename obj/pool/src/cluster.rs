@@ -2,8 +2,9 @@
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_spi_obj::{ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
+use anydb_mock_obj::MemObjStore;
 use anydb_obj_ec::EcProfile;
+use anydb_spi_obj::{ChecksumAlg, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
@@ -359,10 +360,7 @@ fn attach_pool<B, M>(
     set_idx_map.insert(set.set_id, idx);
     for drive in &set.drive_li {
       state.endpoint_set.insert(drive.endpoint.clone());
-      state
-        .health_map
-        .entry(drive.endpoint.clone())
-        .or_default();
+      state.health_map.entry(drive.endpoint.clone()).or_default();
     }
   }
   let pool_idx = state.pool_li.len();
@@ -406,7 +404,9 @@ fn snapshot_topology_from<B, M>(st: &ClusterState<B, M>, cluster_gen: u64) -> Pe
   }
 }
 
-pub(crate) async fn load_persisted_topo<M: ObjStore>(meta: &M) -> PoolResult<Option<PersistedTopo>> {
+pub(crate) async fn load_persisted_topo<M: ObjStore>(
+  meta: &M,
+) -> PoolResult<Option<PersistedTopo>> {
   let head_key = topo_head_key()?;
   let mut best = match meta.get(&head_key).await {
     Ok(raw) => Some(PersistedTopo::decode(&raw)?),
@@ -553,11 +553,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .await
   }
 
-  async fn transition_pool_persisted(
-    &self,
-    pool_id: PoolId,
-    target: PoolState,
-  ) -> PoolResult<u64> {
+  async fn transition_pool_persisted(&self, pool_id: PoolId, target: PoolState) -> PoolResult<u64> {
     let (meta, cur_state, cur_gen) = {
       let st = self.state.borrow();
       let idx = *st
@@ -568,8 +564,7 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     };
     let allowed = matches!(
       (cur_state, target),
-      (PoolState::Active, PoolState::Draining)
-        | (PoolState::Draining, PoolState::Decommissioned)
+      (PoolState::Active, PoolState::Draining) | (PoolState::Draining, PoolState::Decommissioned)
     );
     if !allowed {
       return Err(PoolErr::InvalidStateTransition {
