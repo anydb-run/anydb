@@ -37,8 +37,12 @@ fuzzystrmatch = ["anydb/fuzzystrmatch", "anydb_plugin/fuzzystrmatch"]
 pgvector = ["anydb/pgvector", "anydb_plugin/pgvector"]
 hstore = ["anydb/hstore", "anydb_plugin/hstore"]
 pgext = ["anydb/pgext", "anydb_plugin/pgext"]
-worker_workerd = ["dep:anydb_worker_workerd", "dep:anydb_worker_spi"]
-worker_mock = ["dep:anydb_worker_spi"]
+worker_workerd = [
+  "dep:anydb_worker_workerd",
+  "dep:anydb_worker_spi",
+  "dep:anydb_obj_api"
+]
+worker_mock = ["dep:anydb_worker_spi", "dep:anydb_obj_api"]
 
 [[bin]]
 name = "anydbd"
@@ -75,6 +79,7 @@ anydb_pg_engine.workspace = true
 anydb_runtime.workspace = true
 anydb_kv_spi.workspace = true
 anydb_worker_spi = { workspace = true, optional = true }
+anydb_obj_api = { workspace = true, optional = true }
 anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
 hio_sync.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
@@ -116,6 +121,10 @@ path = "tests/wire_test.rs"
 [[test]]
 name = "worker_engine_test"
 path = "tests/worker_engine_test.rs"
+
+[[test]]
+name = "worker_obj_test"
+path = "tests/worker_obj_test.rs"
 
 [[test]]
 name = "reload_test"
