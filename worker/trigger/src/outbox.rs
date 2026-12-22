@@ -118,8 +118,8 @@ impl SerOutbox {
   }
 }
 
-fn outbox_key(next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
-  format!("{OUTBOX_PREFIX}{next_attempt_ms:020}/{event_id:020}").into_bytes()
+fn outbox_key(next_attempt_ms: u64, tenant_id: u64, event_id: u64) -> Vec<u8> {
+  format!("{OUTBOX_PREFIX}{next_attempt_ms:020}/{tenant_id:020}/{event_id:020}").into_bytes()
 }
 
 fn outbox_end_key(now_ms: u64) -> Vec<u8> {
@@ -176,11 +176,31 @@ pub trait TriggerOutbox {
   ) -> impl Future<Output = TriggerResult<()>>;
 }
 
+struct ClaimSet {
+  inner: HashSet<(u64, u64)>,
+}
+
+impl ClaimSet {
+  fn new() -> Self {
+    Self {
+      inner: HashSet::new(),
+    }
+  }
+
+  fn insert(&mut self, tenant_id: u64, event_id: u64) -> bool {
+    self.inner.insert((tenant_id, event_id))
+  }
+
+  fn remove(&mut self, tenant_id: u64, event_id: u64) {
+    self.inner.remove(&(tenant_id, event_id));
+  }
+}
+
 /// `KvStore`-backed ordered outbox implementation.
 #[derive(Clone)]
 pub struct KvTriggerOutbox<S> {
   store: S,
-  claimed: Rc<RefCell<HashSet<u64>>>,
+  claimed: Rc<RefCell<ClaimSet>>,
 }
 
 impl<S: KvStore> KvTriggerOutbox<S> {
@@ -188,7 +208,7 @@ impl<S: KvStore> KvTriggerOutbox<S> {
   pub fn new(store: S) -> Self {
     Self {
       store,
-      claimed: Rc::new(RefCell::new(HashSet::new())),
+      claimed: Rc::new(RefCell::new(ClaimSet::new())),
     }
   }
 }
@@ -197,7 +217,10 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
   fn enqueue_in_txn<T: KvTxn>(&self, txn: &mut T, item: &OutboxItem) -> TriggerResult<()> {
     let val = encode_item(item)?;
     txn
-      .put(outbox_key(item.next_attempt_ms, item.event.event_id), val)
+      .put(
+        outbox_key(item.next_attempt_ms, item.tenant_id, item.event.event_id),
+        val,
+      )
       .map_err(|e| TriggerErr::Store(e.to_string().into()))
   }
 
@@ -222,11 +245,11 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
   }
 
   fn claim(&self, item: &OutboxItem) -> TriggerResult<bool> {
-    Ok(self.claimed.borrow_mut().insert(item.event.event_id))
+    Ok(self.claimed.borrow_mut().insert(item.tenant_id, item.event.event_id))
   }
 
   fn release(&self, item: &OutboxItem) {
-    self.claimed.borrow_mut().remove(&item.event.event_id);
+    self.claimed.borrow_mut().remove(item.tenant_id, item.event.event_id);
   }
 
   async fn next_due_ms(&self) -> TriggerResult<Option<u64>> {
@@ -244,7 +267,7 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
 
   async fn ack(&self, item: &OutboxItem) -> TriggerResult<()> {
     let del = WriteItem {
-      key: outbox_key(item.next_attempt_ms, item.event.event_id),
+      key: outbox_key(item.next_attempt_ms, item.tenant_id, item.event.event_id),
       op: WriteOp::Delete,
       cond: WriteCond::None,
     };
@@ -268,12 +291,12 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
     let val = encode_item(&next)?;
     let ops = [
       WriteItem {
-        key: outbox_key(item.next_attempt_ms, item.event.event_id),
+        key: outbox_key(item.next_attempt_ms, item.tenant_id, item.event.event_id),
         op: WriteOp::Delete,
         cond: WriteCond::None,
       },
       WriteItem {
-        key: outbox_key(next_attempt_ms, item.event.event_id),
+        key: outbox_key(next_attempt_ms, item.tenant_id, item.event.event_id),
         op: WriteOp::Put(val),
         cond: WriteCond::None,
       },

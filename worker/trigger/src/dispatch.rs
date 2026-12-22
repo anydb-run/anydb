@@ -118,13 +118,21 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       }
     }
 
-    for (path, group) in group_li {
+    let mut group_iter = group_li.into_iter();
+    while let Some((path, group)) = group_iter.next() {
       if group.len() == 1 {
         let Some(item) = group.into_iter().next() else {
           continue;
         };
         let outcome = self.invoker.invoke_trigger(&path, &item.event).await;
-        self.apply_outcome(now_ms, item, outcome, &mut stats).await?;
+        if let Err(err) = self.apply_outcome(now_ms, item, outcome, &mut stats).await {
+          for (_, rem_group) in group_iter {
+            for rem in rem_group {
+              self.outbox.release(&rem);
+            }
+          }
+          return Err(err);
+        }
         continue;
       }
       let mut item_li = group;
@@ -136,7 +144,8 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       stats.batch_call_cnt += 1;
       let outcome_cnt = outcome_li.len();
       let mut outcome_iter = outcome_li.into_iter();
-      for (mut item, event) in item_li.into_iter().zip(event_li) {
+      let mut pair_iter = item_li.into_iter().zip(event_li);
+      while let Some((mut item, event)) = pair_iter.next() {
         item.event = event;
         let outcome = outcome_iter.next().unwrap_or_else(|| {
           TriggerOutcome::Retry {
@@ -149,7 +158,17 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
             .into(),
           }
         });
-        self.apply_outcome(now_ms, item, outcome, &mut stats).await?;
+        if let Err(err) = self.apply_outcome(now_ms, item, outcome, &mut stats).await {
+          for (rem, _) in pair_iter {
+            self.outbox.release(&rem);
+          }
+          for (_, rem_group) in group_iter {
+            for rem in rem_group {
+              self.outbox.release(&rem);
+            }
+          }
+          return Err(err);
+        }
       }
     }
 
