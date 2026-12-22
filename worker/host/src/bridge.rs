@@ -1,7 +1,9 @@
 //! Adapters bridging `ObjStore`, `KvStore`, and summary error records to worker SPI.
 
 use anydb_kv_spi::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_obj_api::{ObjErr, ObjKey, ObjMeta, ObjStore, PutMode, RangeSpec};
+use anydb_obj_api::{
+  ListCursor, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjStore, PutMode, RangeSpec,
+};
 use anydb_worker_spi::{
   DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjInfo, ObjListOpt,
   ObjListRes, ObjPutMode, ObjPutOpt, ObjRange, WorkerErr, WorkerResult,
@@ -19,7 +21,7 @@ pub struct ObjHostAdapter<S> {
   read_only: bool,
 }
 
-impl<S: ObjStore> ObjHostAdapter<S> {
+impl<S: ObjStore + ObjListPaginated> ObjHostAdapter<S> {
   /// Wraps an object store handle with unscoped read-write access (for system/bundle loading).
   pub fn new(store: S) -> Self {
     Self {
@@ -130,7 +132,7 @@ fn validate_prefix_segments(raw: &str) -> WorkerResult<()> {
   Ok(())
 }
 
-impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
+impl<S: ObjStore + ObjListPaginated> ObjHost for ObjHostAdapter<S> {
   async fn head(&self, key: &str) -> WorkerResult<Option<ObjInfo>> {
     let obj_key = self.resolve_key(key)?;
     match self.store.head(&obj_key).await {
@@ -224,59 +226,98 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
       return Ok(ObjListRes::default());
     }
     let full_prefix = self.resolve_prefix(opt.prefix.as_deref())?;
-    // Request extra entries to detect truncation after cursor filtering and delimiter folding.
-    let raw_meta_li = self
-      .store
-      .list_prefix(&full_prefix, usize::MAX)
-      .await
-      .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-
+    let scope_prefix = self.scope_prefix.as_deref().unwrap_or("");
+    let mut cursor_full = match opt.cursor.as_deref() {
+      Some(cursor) => {
+        validate_rel_segments(cursor, false)?;
+        Some(ListCursor::new(format!("{scope_prefix}{cursor}")))
+      }
+      None => None,
+    };
     let mut object_li = Vec::new();
     let mut delimited_prefix_li = Vec::new();
     let mut seen_prefix: HashSet<String> = HashSet::new();
     let mut truncated = false;
-    let mut last_key: Option<Box<str>> = None;
+    let mut last_rel: Option<Box<str>> = opt.cursor.clone();
     let base_rel = opt.prefix.as_deref().unwrap_or("");
 
-    for meta in raw_meta_li {
-      let Some(info) = self.to_info(meta, None) else {
-        continue;
-      };
-      if let Some(cursor) = opt.cursor.as_deref()
-        && info.key.as_ref() <= cursor
-      {
-        continue;
+    loop {
+      let remaining = opt.limit.saturating_sub(object_li.len() + delimited_prefix_li.len());
+      if remaining == 0 {
+        break;
       }
-      if let Some(delim) = opt.delimiter.as_deref()
-        && !delim.is_empty()
-        && let Some(rest) = info.key.strip_prefix(base_rel)
-        && let Some(pos) = rest.find(delim)
-      {
-        let group = format!("{base_rel}{}", &rest[..pos + delim.len()]);
-        if !seen_prefix.contains(&group) {
-          if object_li.len() + delimited_prefix_li.len() >= opt.limit {
-            truncated = true;
-            break;
+      let page = self
+        .store
+        .list_page(&ListPageReq {
+          prefix: full_prefix.clone().into_boxed_str(),
+          start_after: cursor_full,
+          limit: remaining,
+        })
+        .await
+        .map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
+      let page_len = page.item_li.len();
+      if page_len == 0 {
+        break;
+      }
+      let mut stopped = false;
+      let mut page_last_full: Option<String> = None;
+      let mut page_last_rel: Option<Box<str>> = None;
+      for meta in page.item_li {
+        let Some(info) = self.to_info(meta.clone(), None) else {
+          continue;
+        };
+        page_last_full = Some(meta.key.as_str().to_owned());
+        page_last_rel = Some(info.key.clone());
+        if let Some(delim) = opt.delimiter.as_deref()
+          && !delim.is_empty()
+          && let Some(rest) = info.key.strip_prefix(base_rel)
+          && let Some(pos) = rest.find(delim)
+        {
+          let group = format!("{base_rel}{}", &rest[..pos + delim.len()]);
+          if !seen_prefix.contains(&group) {
+            if object_li.len() + delimited_prefix_li.len() >= opt.limit {
+              stopped = true;
+              truncated = true;
+              break;
+            }
+            seen_prefix.insert(group.clone());
+            delimited_prefix_li.push(group.into_boxed_str());
           }
-          seen_prefix.insert(group.clone());
-          last_key = Some(info.key);
-          delimited_prefix_li.push(group.into_boxed_str());
+          last_rel = page_last_rel.clone();
+          continue;
         }
-        continue;
+        if object_li.len() + delimited_prefix_li.len() >= opt.limit {
+          stopped = true;
+          truncated = true;
+          break;
+        }
+        last_rel = page_last_rel.clone();
+        object_li.push(info);
+      }
+      if stopped {
+        break;
+      }
+      if let Some(last) = page_last_rel {
+        last_rel = Some(last);
+      }
+      if !page.truncated {
+        break;
       }
       if object_li.len() + delimited_prefix_li.len() >= opt.limit {
         truncated = true;
         break;
       }
-      last_key = Some(info.key.clone());
-      object_li.push(info);
+      cursor_full = page.next_cursor.or_else(|| page_last_full.map(ListCursor::new));
+      if cursor_full.is_none() || page_len == 0 {
+        break;
+      }
     }
 
     Ok(ObjListRes {
       object_li,
       delimited_prefix_li,
       truncated,
-      cursor: if truncated { last_key } else { None },
+      cursor: if truncated { last_rel } else { None },
     })
   }
 }
