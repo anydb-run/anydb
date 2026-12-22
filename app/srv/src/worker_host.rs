@@ -3,14 +3,14 @@
 use core::time::Duration;
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SqlDiag, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
 use anydb_worker_spi::{
   BucketBindingSpec, DbBindingSpec, FetchHost, ObjCall, ObjCallRes, ObjHost, SocketHost,
-  SocketStream, SqlCallKind, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerErr,
+  SqlCallKind, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerErr,
   WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use hipstr::LocalHipStr;
@@ -90,6 +90,10 @@ fn decode_row(row: &[Option<Vec<u8>>]) -> SqlRow {
     .collect()
 }
 
+fn sql_diag_err(diag: Box<SqlDiag>) -> WorkerErr {
+  WorkerErr::Db(format!("{} ({})", diag.message, diag.sqlstate).into())
+}
+
 fn changes_from_tag(tag: &str) -> u64 {
   tag.rsplit(' ').next().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
@@ -157,7 +161,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     let out = session
       .execute(&sql)
       .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+      .map_err(sql_diag_err)?;
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let changes = changes_from_tag(&out.tag);
     Ok(SqlRes {
@@ -180,7 +184,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
       .session
       .execute(&sql)
       .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+      .map_err(sql_diag_err)?;
     Ok(out.row_li.iter().map(|row| decode_row(row)).collect())
   }
 
@@ -191,7 +195,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
       .session
       .execute(&sql)
       .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+      .map_err(sql_diag_err)?;
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(SqlRes {
       col_li: out.col_li.into_iter().map(Into::into).collect(),
@@ -211,7 +215,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
       .session
       .execute(&sql)
       .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+      .map_err(sql_diag_err)?;
     let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     Ok(SqlMeta { changes: changes_from_tag(&out.tag), last_row_id: None, duration_us })
   }
@@ -222,7 +226,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
       .execute("COMMIT")
       .await
       .map(|_| ())
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))
+      .map_err(sql_diag_err)
   }
 
   async fn rollback(mut self) -> WorkerResult<()> {
@@ -231,7 +235,7 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
       .execute("ROLLBACK")
       .await
       .map(|_| ())
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))
+      .map_err(sql_diag_err)
   }
 }
 
@@ -294,7 +298,7 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
     session
       .execute("BEGIN")
       .await
-      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+      .map_err(sql_diag_err)?;
     Ok(ServerSqlTx { session })
   }
 
