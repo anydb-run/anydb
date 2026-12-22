@@ -48,6 +48,12 @@ impl<'a> LocalPluginCallCtx<'a> {
     self.budget = Some(budget);
     self
   }
+
+  /// Borrows the cancellation token attached to this call context, if any.
+  #[inline]
+  pub(crate) const fn abort_token(&self) -> Option<&AbortToken> {
+    self.abort
+  }
 }
 
 impl PluginHost for LocalPluginCallCtx<'_> {

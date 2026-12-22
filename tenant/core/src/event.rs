@@ -7,7 +7,7 @@ use anydb_spi_tenant::{AuthSession, DEFAULT_MAX_DEPTH, EventEmitSpi, EventInput,
 
 use crate::{
   error::{Error, Result},
-  key::{OUTBOX_TABLE, outbox_pk, trigger_error_pk, trigger_rule_pk},
+  key::{outbox_key, trigger_error_pk, trigger_rule_pk},
   model::{
     ERR_LOOP_DEPTH_EXCEEDED, OutboxEntry, RULE_SCOPE_SELF, RULE_SCOPE_SUBTREE, TriggerErrorRecord,
     TriggerRuleRecord, envelope_for_rule,
@@ -268,15 +268,20 @@ impl<S: KvStore + Clone> EventEmitSpi for TenantPlane<S> {
   }
 }
 
-/// Encodes one tenant-shard outbox row as `(key, stored value)` for SQL engines.
+const OUTBOX_VALUE_VER_V1: u8 = 1;
+
+/// Encodes one tenant-shard outbox row using the R03 key and v1 payload layout.
 pub fn encode_outbox_row(origin: TenantId, entry: &OutboxEntry) -> (Vec<u8>, Vec<u8>) {
   let payload = icode::encode(entry);
-  let key = tenant_row_key(
-    origin,
-    OUTBOX_TABLE,
-    &outbox_pk(entry.next_attempt_ms, entry.event_id),
-  );
-  (key, wrap_payload(&payload))
+  let key = outbox_key(origin, entry.next_attempt_ms, entry.event_id);
+  (key, wrap_outbox_payload(&payload))
+}
+
+fn wrap_outbox_payload(payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(1 + payload.len());
+  out.push(OUTBOX_VALUE_VER_V1);
+  out.extend_from_slice(payload);
+  out
 }
 
 type StagedRow = (Vec<u8>, Vec<u8>);

@@ -39,6 +39,7 @@ ihash.workspace = true
 [dev-dependencies]
 anydb_mock_obj.workspace = true
 anydb_mock_kv.workspace = true
+anydb_mock_worker.workspace = true
 hio = { workspace = true, features = ["tcp", "dns", "req", "tls", "macro"] }
 hio_cert.workspace = true
 hlc_clock.workspace = true

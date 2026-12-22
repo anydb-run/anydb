@@ -20,6 +20,7 @@ mod name;
 mod registry;
 mod scope;
 mod set;
+mod spi_bridge;
 mod view;
 
 pub use datum::{arity_err, datum_i32, datum_str};
@@ -31,3 +32,4 @@ pub use registry::{
 };
 pub use scope::{BuiltinCatalog, DbPluginState, InstalledSnapshot, PluginDelta, PluginUndoOp};
 pub use set::{PgPlugin, PluginFactory, PluginHook, PluginSet, PluginSpec};
+pub use spi_bridge::{LocalHostBridge, SpiCatalogBridge, SpiHostBridge, SpiRegistryBridge};

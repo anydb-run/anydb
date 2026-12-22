@@ -26,6 +26,7 @@ memento_hash.workspace = true
 ordkey = "0.1.0"
 
 [dev-dependencies]
+anydb_mock_kv.workspace = true
 anydb_mock_obj.workspace = true
 anydb_cache_hybrid.workspace = true
 hio = { workspace = true, features = ["macro"] }

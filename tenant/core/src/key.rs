@@ -8,6 +8,11 @@ use ordkey::{KeyCursor, KeyEncoder};
 const TAG_TENANT: u8 = 1;
 const TAG_CHILD_ENTRY: u8 = 3;
 const TAG_RETIRE_TASK: u8 = 4;
+const R03_SYS_PREFIX: u8 = b's';
+const R03_ROW_TAG: u8 = b'r';
+const R03_TENANT_SHARD_LEN: u16 = 8;
+const R03_OUTBOX_PREFIX_LEN: usize = 1 + 2 + 8 + 8 + 1;
+const R03_OUTBOX_KEY_LEN: usize = R03_OUTBOX_PREFIX_LEN + 16;
 
 /// Internal table id of the tenant-shard trigger outbox.
 pub const OUTBOX_TABLE: SysTableId = SysTableId::new(99);
@@ -185,6 +190,20 @@ pub fn outbox_pk(next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
     .u64(next_attempt_ms)
     .u64(event_id)
     .finish()
+}
+
+/// R03 colocated binary outbox row key matching `worker/trigger`.
+///
+/// Layout: `b's' || 8u16 BE || tenant_id(u64 BE) || 99u64 BE || b'r' || next_attempt_ms(u64 BE) || event_id(u64 BE)`.
+pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(R03_OUTBOX_KEY_LEN);
+  out.push(R03_SYS_PREFIX);
+  out.extend_from_slice(&R03_TENANT_SHARD_LEN.to_be_bytes());
+  out.extend_from_slice(&origin.get().to_be_bytes());
+  out.extend_from_slice(&u64::from(OUTBOX_TABLE.get()).to_be_bytes());
+  out.push(R03_ROW_TAG);
+  out.extend_from_slice(&outbox_pk(next_attempt_ms, event_id));
+  out
 }
 
 /// Full encoded tenant row key for an arbitrary table and primary key.

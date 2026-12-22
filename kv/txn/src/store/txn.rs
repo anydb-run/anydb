@@ -4,13 +4,13 @@ use std::{collections::BTreeMap, mem, time::Instant};
 
 use anydb_kv_format::WalOp;
 use anydb_spi_kv::{
-  CommitMode, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteOp,
+  CommitMode, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvTxn, LockMode,
+  LockWaitPolicy, WriteCond, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
 use hlc_clock::{HlcTs, SysWallClock, WallClock};
 
-use super::{LsmKvStore, check_deadline, lock_mgr::LockReq, map_lsm_err};
+use super::{LsmKvStore, check_deadline, emit_into_batch, emit_pair_li, lock_mgr::LockReq, map_lsm_err};
 use crate::mvcc::{encode_mvcc_key, encode_mvcc_val};
 
 type ShardBatchMap = BTreeMap<usize, Vec<(Vec<u8>, BufferedWrite)>>;
@@ -46,6 +46,46 @@ impl<O, C: WallClock> LsmKvTxn<O, C> {
   }
 }
 
+impl<O: ObjStore, C: WallClock> LsmKvTxn<O, C> {
+  async fn merged_scan_map(
+    &self,
+    range: &KeyRange,
+    deadline: Option<Instant>,
+  ) -> KvResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+    check_deadline(deadline)?;
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
+    if range.limit == 0 {
+      return Ok(BTreeMap::new());
+    }
+    // Fetch unbounded slice when merging local write buffer so limit stays accurate.
+    let mut base_range = range.clone();
+    base_range.limit = usize::MAX;
+    let mut merged = self
+      .store
+      .scan_latest_map(&base_range, self.start_ts)
+      .await?;
+    for (k, w) in &self.buf {
+      if k.as_slice() < range.start.as_slice() {
+        continue;
+      }
+      if !range.end.is_empty() && k.as_slice() >= range.end.as_slice() {
+        continue;
+      }
+      match &w.op {
+        WriteOp::Put(val) => {
+          merged.insert(k.clone(), Some(val.clone()));
+        }
+        WriteOp::Delete => {
+          merged.insert(k.clone(), None);
+        }
+      }
+    }
+    Ok(merged)
+  }
+}
+
 impl<O: ObjStore, C: WallClock> KvTxn for LsmKvTxn<O, C> {
   fn start_ts(&self) -> HlcTs {
     self.start_ts
@@ -76,58 +116,18 @@ impl<O: ObjStore, C: WallClock> KvTxn for LsmKvTxn<O, C> {
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
-    check_deadline(deadline)?;
-    if !range.end.is_empty() && range.start > range.end {
-      return Err(KvErr::InvalidRange);
-    }
-    if range.limit == 0 {
-      return Ok(Vec::new());
-    }
-    // Fetch unbounded slice when merging local write buffer so limit stays accurate.
-    let mut base_range = range.clone();
-    base_range.limit = usize::MAX;
-    let base_rows = self.store.scan_at(&base_range, self.start_ts).await?;
-    let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-    for pair in base_rows {
-      merged.insert(pair.key, Some(pair.val));
-    }
-    for (k, w) in &self.buf {
-      if k.as_slice() < range.start.as_slice() {
-        continue;
-      }
-      if !range.end.is_empty() && k.as_slice() >= range.end.as_slice() {
-        continue;
-      }
-      match &w.op {
-        WriteOp::Put(val) => {
-          merged.insert(k.clone(), Some(val.clone()));
-        }
-        WriteOp::Delete => {
-          merged.insert(k.clone(), None);
-        }
-      }
-    }
-    let mut out = Vec::new();
-    if range.reverse {
-      for (k, v) in merged.into_iter().rev() {
-        if let Some(val) = v {
-          out.push(KvPair { key: k, val });
-          if out.len() >= range.limit {
-            break;
-          }
-        }
-      }
-    } else {
-      for (k, v) in merged {
-        if let Some(val) = v {
-          out.push(KvPair { key: k, val });
-          if out.len() >= range.limit {
-            break;
-          }
-        }
-      }
-    }
-    Ok(out)
+    let merged = self.merged_scan_map(range, deadline).await?;
+    Ok(emit_pair_li(merged, range.reverse, range.limit))
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> KvResult<bool> {
+    let merged = self.merged_scan_map(range, deadline).await?;
+    Ok(emit_into_batch(merged, range.reverse, range.limit, out))
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {

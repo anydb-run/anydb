@@ -17,7 +17,8 @@ pub use event::{RuleArgs, encode_outbox_row};
 pub use gate::GateSlot;
 pub use key::{
   ALLOC_TABLE, OUTBOX_TABLE, alloc_key, child_entry_pk, child_entry_prefix, decode_child_entry_pk,
-  decode_retire_pk, decode_tenant_pk, grant_pk, index_key, outbox_pk, principal_name_value,
+  decode_retire_pk, decode_tenant_pk, grant_pk, index_key, outbox_key, outbox_pk,
+  principal_name_value,
   principal_pk, resource_global_key, resource_global_prefix, resource_name_value, resource_pk,
   retire_task_pk, retire_task_prefix, route_slug_key, row_key, tenant_child_index_value,
   tenant_name_index_value, tenant_pk, trigger_error_pk, trigger_rule_pk, usage_pk,

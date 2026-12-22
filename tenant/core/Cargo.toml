@@ -44,4 +44,5 @@ workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
+anydb_mock_tenant.workspace = true
 hlc_clock.workspace = true

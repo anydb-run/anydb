@@ -166,16 +166,32 @@ fn key_table(key: &[u8]) -> Option<u16> {
   Some(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
+fn is_r03_outbox_key(key: &[u8]) -> bool {
+  if key.len() != 36 || key[0] != b's' || key[19] != b'r' {
+    return false;
+  }
+  let Ok(shard_len) = key[1..3].try_into() else {
+    return false;
+  };
+  let Ok(table_id) = key[11..19].try_into() else {
+    return false;
+  };
+  u16::from_be_bytes(shard_len) == 8 && u64::from_be_bytes(table_id) == 99
+}
+
 fn outbox_entries(sink: &TestSink) -> Vec<(Vec<u8>, OutboxEntry)> {
   sink
     .puts
     .iter()
     .filter_map(|(key, value)| {
-      if key_table(key) != Some(99) {
+      if !is_r03_outbox_key(key) {
         return None;
       }
-      let stored = anydb_sys_table::decode_stored(value).ok()?;
-      let entry = icode::decode::<OutboxEntry>(&stored.payload).ok()?;
+      let (&ver, body) = value.split_first()?;
+      if ver != 1 {
+        return None;
+      }
+      let entry = icode::decode::<OutboxEntry>(body).ok()?;
       Some((key.clone(), entry))
     })
     .collect()
@@ -867,7 +883,12 @@ fn trigger_rules_outbox_loop_breaker_and_truncation() {
     assert!(delta.is_empty(), "staging must not write directly to KV");
     let entries = outbox_entries(&sink);
     assert_eq!(entries.len(), 1);
-    let entry = &entries[0].1;
+    let (outbox_row_key, entry) = &entries[0];
+    assert_eq!(
+      outbox_row_key,
+      &anydb_tenant::outbox_key(child, entry.next_attempt_ms, entry.event_id)
+    );
+    assert_eq!(sink.puts[0].1.first().copied(), Some(1));
     assert_eq!(entry.origin_tenant_id, child.get());
     assert_eq!(entry.runner_tenant_id, child.get());
     assert_eq!(entry.hop_depth, 1);

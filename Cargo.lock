@@ -775,6 +775,7 @@ dependencies = [
  "anydb_cache_hybrid",
  "anydb_kv_format",
  "anydb_kv_lsm",
+ "anydb_mock_kv",
  "anydb_mock_obj",
  "anydb_spi_kv",
  "anydb_spi_obj",
@@ -1476,6 +1477,9 @@ version = "0.1.3"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
+ "anydb_mock_plugin",
+ "anydb_spi_plugin",
+ "anydb_spi_type",
  "hio_sync",
  "ihash",
 ]
@@ -1655,6 +1659,9 @@ name = "anydb_sql_dialect"
 version = "0.1.2"
 dependencies = [
  "anydb_base",
+ "anydb_mock_sql",
+ "anydb_spi_sql",
+ "anydb_spi_type",
  "phf",
 ]
 
@@ -1786,6 +1793,7 @@ name = "anydb_tenant"
 version = "0.1.0"
 dependencies = [
  "anydb_mock_kv",
+ "anydb_mock_tenant",
  "anydb_spi_kv",
  "anydb_spi_tenant",
  "anydb_spi_type",
@@ -1911,6 +1919,7 @@ dependencies = [
  "anydb_mail_core",
  "anydb_mock_kv",
  "anydb_mock_obj",
+ "anydb_mock_worker",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",

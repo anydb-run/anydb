@@ -8,7 +8,7 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Instant};
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{LsmEngine, LsmErr};
 use anydb_spi_kv::{
-  KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteCond, WriteItem, WriteOp,
+  KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteCond, WriteItem, WriteOp,
 };
 use anydb_spi_obj::ObjStore;
 use hlc_clock::{HlcClock, HlcTs, SysWallClock, WallClock};
@@ -129,12 +129,16 @@ impl<O: ObjStore, C: WallClock> LsmKvStore<O, C> {
     }
   }
 
-  async fn scan_at(&self, range: &KeyRange, read_ts: HlcTs) -> KvResult<Vec<KvPair>> {
+  async fn scan_latest_map(
+    &self,
+    range: &KeyRange,
+    read_ts: HlcTs,
+  ) -> KvResult<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
     if !range.end.is_empty() && range.start > range.end {
       return Err(KvErr::InvalidRange);
     }
     if range.limit == 0 {
-      return Ok(Vec::new());
+      return Ok(BTreeMap::new());
     }
     let start_enc = encode_user_prefix(&range.start);
     let end_enc = if range.end.is_empty() {
@@ -168,28 +172,22 @@ impl<O: ObjStore, C: WallClock> LsmKvStore<O, C> {
         latest_map.entry(user_k).or_insert(val);
       }
     }
+    Ok(latest_map)
+  }
 
-    let mut out = Vec::new();
-    if range.reverse {
-      for (k, v) in latest_map.into_iter().rev() {
-        if let Some(val) = v {
-          out.push(KvPair { key: k, val });
-          if out.len() >= range.limit {
-            break;
-          }
-        }
-      }
-    } else {
-      for (k, v) in latest_map {
-        if let Some(val) = v {
-          out.push(KvPair { key: k, val });
-          if out.len() >= range.limit {
-            break;
-          }
-        }
-      }
-    }
-    Ok(out)
+  async fn scan_at(&self, range: &KeyRange, read_ts: HlcTs) -> KvResult<Vec<KvPair>> {
+    let latest_map = self.scan_latest_map(range, read_ts).await?;
+    Ok(emit_pair_li(latest_map, range.reverse, range.limit))
+  }
+
+  async fn scan_into_at(
+    &self,
+    range: &KeyRange,
+    read_ts: HlcTs,
+    out: &mut KvBatch,
+  ) -> KvResult<bool> {
+    let latest_map = self.scan_latest_map(range, read_ts).await?;
+    Ok(emit_into_batch(latest_map, range.reverse, range.limit, out))
   }
 
   fn check_cond(&self, cond: WriteCond, latest_val: Option<&[u8]>) -> KvResult<()> {
@@ -288,6 +286,25 @@ impl<O: ObjStore, C: WallClock> KvStore for LsmKvStore<O, C> {
     self.scan_at(range, ts).await
   }
 
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> KvResult<bool> {
+    check_deadline(deadline)?;
+    let ts = match read_ts {
+      Some(t) => t,
+      None => self
+        .shared
+        .clock
+        .now()
+        .map_err(|e| KvErr::Internal(e.to_string().into()))?,
+    };
+    self.scan_into_at(range, ts, out).await
+  }
+
   async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
     let mut txn = self.begin(deadline).await?;
     for item in item_li {
@@ -364,6 +381,71 @@ impl<O: ObjStore, C: WallClock> KvStore for LsmKvStore<O, C> {
     self.shared.next_txn_id.set(txn_id.saturating_add(1));
     Ok(LsmKvTxn::new(self.clone(), txn_id, start_ts))
   }
+}
+
+fn emit_pair_li(
+  map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+  reverse: bool,
+  limit: usize,
+) -> Vec<KvPair> {
+  if limit == 0 {
+    return Vec::new();
+  }
+  let mut out = Vec::new();
+  if reverse {
+    for (k, v) in map.into_iter().rev() {
+      if let Some(val) = v {
+        out.push(KvPair { key: k, val });
+        if out.len() >= limit {
+          break;
+        }
+      }
+    }
+  } else {
+    for (k, v) in map {
+      if let Some(val) = v {
+        out.push(KvPair { key: k, val });
+        if out.len() >= limit {
+          break;
+        }
+      }
+    }
+  }
+  out
+}
+
+fn emit_into_batch(
+  map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+  reverse: bool,
+  limit: usize,
+  out: &mut KvBatch,
+) -> bool {
+  if limit == 0 {
+    return false;
+  }
+  let mut pushed = 0_usize;
+  let mut push_one = |k: &[u8], v: Option<Vec<u8>>| {
+    if let Some(val) = v {
+      out.push_pair(k, &val);
+      pushed += 1;
+      return pushed >= limit;
+    }
+    false
+  };
+  if reverse {
+    for (k, v) in map.into_iter().rev() {
+      if push_one(&k, v) {
+        return true;
+      }
+    }
+  } else {
+    for (k, v) in map {
+      if push_one(&k, v) {
+        return true;
+      }
+    }
+  }
+  false
 }
 
 fn check_deadline(deadline: Option<Instant>) -> KvResult<()> {
