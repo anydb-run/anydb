@@ -2,7 +2,7 @@
 
 use anydb_spi_obj::{ObjKey, ObjStore, PutMode};
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysScanReq, SysTableId};
+use anydb_spi_tenant::{SysScanReq, sys_table_id};
 
 use crate::{
   error::{Error, Result},
@@ -283,7 +283,7 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     tenant_id: TenantId,
     domain_id: u64,
   ) -> Result<Vec<RouteRuleRecord>> {
-    let mut req = SysScanReq::new(SysTableId::MAIL_ROUTE_RULE, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::MAIL_ROUTE_RULE, tenant_id);
     req.limit = 10_000;
     let mut cursor = self.route_rule.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
@@ -462,7 +462,7 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     let Some(record) = self.get_message(tenant_id, account_id, message_id).await? else {
       return Ok(false);
     };
-    let mut req = SysScanReq::new(SysTableId::MAIL_ATTACHMENT, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::MAIL_ATTACHMENT, tenant_id);
     req.limit = 10_000;
     let mut cursor = self.attachment.scan(self.store.clone(), req).await?;
     let mut part_li = Vec::new();

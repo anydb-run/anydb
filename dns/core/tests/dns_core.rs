@@ -12,8 +12,8 @@ use anydb_dns_core::{
   SynthRecord, cname_slug, explicit_first, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
 };
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError};
+use anydb_spi_type::{EngineId, TableId, TenantId};
+use anydb_spi_tenant::{EngineAdapterSpi, EngineHub, SysRowCursor, SysScanReq, SysTableSpi, TableError, sys_table_id};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -392,7 +392,7 @@ fn cascade_purge_releases_global_keys_and_projection_registers_tables() {
       .await
       .expect("base after purge");
     for table_raw in [16u16, 17, 18] {
-      let table = SysTableId::new(table_raw);
+      let table = TableId::new(u64::from(table_raw));
       let mut cursor = plane
         .scan_stream(SysScanReq::new(table, tenant_id))
         .await
@@ -400,7 +400,7 @@ fn cascade_purge_releases_global_keys_and_projection_registers_tables() {
       let _ = cursor.next().await.expect("next");
     }
     let missing = plane
-      .scan_stream(SysScanReq::new(SysTableId::PRINCIPAL, tenant_id))
+      .scan_stream(SysScanReq::new(sys_table_id::PRINCIPAL, tenant_id))
       .await;
     assert!(matches!(missing, Err(TableError::TableNotFound)));
   });

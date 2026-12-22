@@ -1,7 +1,7 @@
 //! Tenant deletion, cascade retirement queue and per-tenant row cleanup.
 
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_spi_tenant::{SysScanReq, SysTableId};
+use anydb_spi_tenant::{SysScanReq, sys_table_id};
 use anydb_spi_type::TenantId;
 use anydb_sys_table::{PutReq, WritePolicy, prefix_upper, tenant_main_prefix, tenant_row_key};
 
@@ -69,16 +69,16 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Advances the background cascade retirement state machine by one step.
   pub async fn retire_step(&self) -> Result<bool> {
     let prefix = retire_task_prefix();
-    let start = tenant_row_key(TenantId::ROOT, SysTableId::TENANT, &prefix);
+    let start = tenant_row_key(TenantId::ROOT, sys_table_id::TENANT, &prefix);
     let end = prefix_upper(&start).ok_or(Error::InvalidRow("unbounded retire prefix"))?;
-    let mut req = SysScanReq::new(SysTableId::TENANT, TenantId::ROOT);
+    let mut req = SysScanReq::new(sys_table_id::TENANT, TenantId::ROOT);
     req.start = Some(start);
     req.end = Some(end);
     req.limit = 100_000;
     let mut cursor = self.tenants.scan(self.store.clone(), req).await?;
     let mut task_li = Vec::new();
     while let Some(row) = cursor.next_row().await? {
-      let prefix_len = tenant_main_prefix(TenantId::ROOT, SysTableId::TENANT).len();
+      let prefix_len = tenant_main_prefix(TenantId::ROOT, sys_table_id::TENANT).len();
       let pk = row
         .key
         .get(prefix_len..)
@@ -203,12 +203,12 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       (&self.outbox, 6),
     ] {
       let table_id = match kind {
-        0 => SysTableId::RESOURCE,
-        1 => SysTableId::PRINCIPAL,
-        2 => SysTableId::CREDENTIAL,
-        3 => SysTableId::GRANT,
-        4 => SysTableId::TRIGGER_RULE,
-        5 => SysTableId::TRIGGER_ERROR,
+        0 => sys_table_id::RESOURCE,
+        1 => sys_table_id::PRINCIPAL,
+        2 => sys_table_id::CREDENTIAL,
+        3 => sys_table_id::GRANT,
+        4 => sys_table_id::TRIGGER_RULE,
+        5 => sys_table_id::TRIGGER_ERROR,
         _ => OUTBOX_TABLE,
       };
       let mut req = SysScanReq::new(table_id, tenant_id);

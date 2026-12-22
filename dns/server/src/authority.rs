@@ -4,10 +4,10 @@
 use core::{future::Future, result::Result as CoreResult};
 use std::{cell::RefCell, path::Path, pin::Pin};
 
+use anydb_spi_tenant::sys_table_id;
 use anydb_dns_core::{DnsPlane, RecordRecord, ZoneRecord, zone_global_key};
 use anydb_spi_kv::{CdcEvent, KvStore};
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::SysTableId;
 use dns_wire::{RCode, RData, ResourceRecord};
 use hio_dns::{DnsQuery, DnsZoneReply, DnsZoneSpi};
 use s3fifo::S3Fifo;
@@ -138,9 +138,9 @@ impl<S: KvStore + Clone, D: DynamicZoneSpi> AuthorityService<S, D> {
     let Some((tenant_id, table, _is_index)) = anydb_sys_table::cdc_tenant_of(&event.key) else {
       return false;
     };
-    if table.get() == SysTableId::DNS_ZONE.get()
-      || table.get() == SysTableId::DNS_RECORD.get()
-      || table.get() == SysTableId::MAIL_CNAME_BASE.get()
+    if table.get() == sys_table_id::DNS_ZONE.get()
+      || table.get() == sys_table_id::DNS_RECORD.get()
+      || table.get() == sys_table_id::MAIL_CNAME_BASE.get()
     {
       self.invalidate_tenant(tenant_id);
       return true;

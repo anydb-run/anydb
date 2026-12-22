@@ -16,8 +16,8 @@ use anydb_mail_core::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{ObjKey, ObjStore};
-use anydb_spi_type::{EngineId, EngineMask, PrincipalId};
-use anydb_spi_tenant::{AuthSession, CapMask, EngineAdapterSpi, EngineHub, SysRowCursor, SysTableId, SysTableSpi};
+use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TableId};
+use anydb_spi_tenant::{AuthSession, CapMask, EngineAdapterSpi, EngineHub, SysRowCursor, SysTableSpi, sys_table_id};
 use anydb_tenant::{ResourceArgs, TenantPlane};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -577,7 +577,7 @@ fn routes_outbox_infra_and_system_table_projection() {
       .expect("lease");
     assert_eq!(loaded_lease.ipv6_addr, lease.ipv6_addr);
     for table_raw in 32u16..=44 {
-      let table = SysTableId::new(table_raw);
+      let table = TableId::new(u64::from(table_raw));
       let mut cursor = plane
         .scan_stream(anydb_spi_tenant::SysScanReq::new(table, tenant_id))
         .await
@@ -586,7 +586,7 @@ fn routes_outbox_infra_and_system_table_projection() {
     }
     let missing = plane
       .scan_stream(anydb_spi_tenant::SysScanReq::new(
-        SysTableId::PRINCIPAL,
+        sys_table_id::PRINCIPAL,
         tenant_id,
       ))
       .await;

@@ -8,18 +8,22 @@ use anydb_mail_core::{
 };
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, SysTableId, TriggerCtx};
+use anydb_spi_type::{TableId, TenantId};
+use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, TriggerCtx, sys_table_id};
 use anydb_spi_worker::{
   EmailBinding, EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent,
   OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,
 };
-use anydb_sys_table::{StoredValue, ValueVer, encode_stored, tenant_row_key};
 use ihash::{HashMap, HashMapExt};
 
 const LOOP_DEPTH_ERROR_CODE: u16 = 1001;
 const DAY_MS: u64 = 86_400_000;
 const MAX_READ_CHUNK_BYTE: usize = 4 * 1024 * 1024;
+const SYS_PREFIX: u8 = b's';
+const ROW_TAG: u8 = b'r';
+const TENANT_SHARD_LEN: u16 = 8;
+const TENANT_ROW_PREFIX_LEN: usize = 1 + 2 + 8 + 8 + 1;
+const VALUE_VER_V1: u8 = 1;
 
 type SendCounter = HashMap<(u64, u64), u32>;
 
@@ -42,6 +46,24 @@ pub struct EmailHostAdapter<S: KvStore + Clone, O: ObjStore> {
   binding_li: Vec<EmailBindingSpec>,
   max_depth: u8,
   send_cnt: RefCell<SendCounter>,
+}
+
+fn tenant_row_key(tenant_id: TenantId, table_id: TableId, primary_key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(TENANT_ROW_PREFIX_LEN + primary_key.len());
+  out.push(SYS_PREFIX);
+  out.extend_from_slice(&TENANT_SHARD_LEN.to_be_bytes());
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&table_id.get().to_be_bytes());
+  out.push(ROW_TAG);
+  out.extend_from_slice(primary_key);
+  out
+}
+
+fn wrap_payload(payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(1 + payload.len());
+  out.push(VALUE_VER_V1);
+  out.extend_from_slice(payload);
+  out
 }
 
 fn split_mailbox(raw: &str) -> WorkerResult<(String, String)> {
@@ -138,20 +160,14 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
       message: "LOOP_DEPTH_EXCEEDED".to_owned(),
       created_ms: now,
     };
-    let payload = icode::encode(&row);
-    let stored = StoredValue {
-      ver: ValueVer::V1,
-      payload,
-      index_li: Vec::new(),
-    };
     let key = tenant_row_key(
       tenant_id,
-      SysTableId::TRIGGER_ERROR,
+      sys_table_id::TRIGGER_ERROR,
       &error_id.to_be_bytes(),
     );
     let item = WriteItem {
       key,
-      op: WriteOp::Put(encode_stored(&stored)),
+      op: WriteOp::Put(wrap_payload(&icode::encode(&row))),
       cond: WriteCond::None,
     };
     self

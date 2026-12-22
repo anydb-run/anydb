@@ -12,7 +12,7 @@ use anydb_sys_table::{
   tenant_shard_prefix,
 };
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysScanReq, SysTableId};
+use anydb_spi_tenant::{SysScanReq, sys_table_id};
 use ordkey::KeyEncoder;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -44,7 +44,7 @@ fn entry(id: u8, text: &str) -> IndexEntry {
 
 fn table() -> SysRecordTable {
   SysRecordTable::new(
-    SysTableId::MAIL_DOMAIN,
+    sys_table_id::MAIL_DOMAIN,
     vec![
       IndexDef {
         id: 1,
@@ -173,7 +173,7 @@ fn primary_and_multi_index_atomic_conflict_rollback() {
 #[test]
 fn streaming_cursor_pages_with_bounded_scan_windows() {
   let store = MemKvStore::new();
-  let table = SysRecordTable::new(SysTableId::MAIL_MESSAGE, Vec::new()).expect("table");
+  let table = SysRecordTable::new(sys_table_id::MAIL_MESSAGE, Vec::new()).expect("table");
   let t1 = tenant(20);
   block_on(async {
     for id in 1..=200_u64 {
@@ -193,13 +193,13 @@ fn streaming_cursor_pages_with_bounded_scan_windows() {
         .await
         .expect("seed");
     }
-    let mut req = SysScanReq::new(SysTableId::MAIL_MESSAGE, t1);
+    let mut req = SysScanReq::new(sys_table_id::MAIL_MESSAGE, t1);
     req.limit = 150;
     let mut cursor = table.scan(store.clone(), req).await.expect("cursor");
     let mut seen = Vec::new();
     while let Some(row) = cursor.next_row().await.expect("next") {
       let mut cur =
-        ordkey::KeyCursor::new(&row.key[tenant_main_prefix(t1, SysTableId::MAIL_MESSAGE).len()..]);
+        ordkey::KeyCursor::new(&row.key[tenant_main_prefix(t1, sys_table_id::MAIL_MESSAGE).len()..]);
       seen.push(cur.u64().expect("decoded pk"));
     }
     assert_eq!(seen.len(), 150);
@@ -216,40 +216,40 @@ fn tenant_keys_colocate_and_decode_for_cdc() {
   let t1 = tenant(30);
   let t2 = tenant(31);
   let prefix = tenant_shard_prefix(t1);
-  assert!(tenant_main_prefix(t1, SysTableId::TENANT).starts_with(&prefix));
-  assert!(tenant_row_key(t1, SysTableId::MAIL_ACCOUNT, &pk(1)).starts_with(&prefix));
+  assert!(tenant_main_prefix(t1, sys_table_id::TENANT).starts_with(&prefix));
+  assert!(tenant_row_key(t1, sys_table_id::MAIL_ACCOUNT, &pk(1)).starts_with(&prefix));
   assert!(
-    tenant_index_key(t1, SysTableId::MAIL_ACCOUNT, 1, &idx("a"), &pk(1), true).starts_with(&prefix)
+    tenant_index_key(t1, sys_table_id::MAIL_ACCOUNT, 1, &idx("a"), &pk(1), true).starts_with(&prefix)
   );
-  assert!(!tenant_row_key(t2, SysTableId::MAIL_ACCOUNT, &pk(1)).starts_with(&prefix));
+  assert!(!tenant_row_key(t2, sys_table_id::MAIL_ACCOUNT, &pk(1)).starts_with(&prefix));
   let decoded =
-    decode_tenant_key(&tenant_row_key(t1, SysTableId::MAIL_ACCOUNT, &pk(9))).expect("decoded");
+    decode_tenant_key(&tenant_row_key(t1, sys_table_id::MAIL_ACCOUNT, &pk(9))).expect("decoded");
   assert_eq!(decoded.tenant_id, t1);
-  assert_eq!(decoded.table, SysTableId::MAIL_ACCOUNT);
+  assert_eq!(decoded.table, sys_table_id::MAIL_ACCOUNT);
   assert!(!decoded.is_index);
   assert_eq!(decoded.row_key, pk(9));
-  let global = global_entry_key(SysTableId::TENANT, b"acme", &pk(1));
+  let global = global_entry_key(sys_table_id::TENANT, b"acme", &pk(1));
   assert_eq!(global.first().copied(), Some(b'g'));
 
   let gate_event = CdcEvent {
     commit_ts: Default::default(),
     op: CdcOp::Put,
-    key: tenant_row_key(t1, SysTableId::TENANT, &pk(1)),
+    key: tenant_row_key(t1, sys_table_id::TENANT, &pk(1)),
     val: None,
   };
   let data_event = CdcEvent {
     commit_ts: Default::default(),
     op: CdcOp::Put,
-    key: tenant_row_key(t1, SysTableId::MAIL_ACCOUNT, &pk(1)),
+    key: tenant_row_key(t1, sys_table_id::MAIL_ACCOUNT, &pk(1)),
     val: None,
   };
   let other_event = CdcEvent {
     commit_ts: Default::default(),
     op: CdcOp::Put,
-    key: tenant_row_key(t2, SysTableId::MAIL_ACCOUNT, &pk(1)),
+    key: tenant_row_key(t2, sys_table_id::MAIL_ACCOUNT, &pk(1)),
     val: None,
   };
-  let projected = project_cdc_batch(&[data_event, gate_event, other_event], SysTableId::TENANT)
+  let projected = project_cdc_batch(&[data_event, gate_event, other_event], sys_table_id::TENANT)
     .expect("projection");
   assert_eq!(projected.len(), 2);
   assert_eq!(projected[0], CdcInvalidation::GateChanged(t1));

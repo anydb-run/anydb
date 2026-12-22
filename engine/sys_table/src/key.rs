@@ -1,8 +1,12 @@
 //! Order-preserving system table key layout for tenant shards and global entries.
 
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::SysTableId;
+use anydb_spi_type::{TableId, TenantId};
 use ordkey::{KeyCursor, KeyEncoder, encode_bytes};
+
+#[inline]
+fn wire_table_id(table: TableId) -> u16 {
+  u16::try_from(table.get()).unwrap_or(u16::MAX)
+}
 
 /// Prefix of the tenant shard family.
 pub const SYS_PREFIX: u8 = b's';
@@ -18,7 +22,7 @@ pub struct TenantKey {
   /// Owning tenant shard.
   pub tenant_id: TenantId,
   /// Target control-plane table.
-  pub table: SysTableId,
+  pub table: TableId,
   /// Whether this row belongs to a secondary index.
   pub is_index: bool,
   /// Optional secondary index id.
@@ -36,29 +40,29 @@ pub fn tenant_shard_prefix(tenant_id: TenantId) -> Vec<u8> {
 }
 
 /// Prefix covering primary rows of `table` in one tenant shard.
-pub fn tenant_main_prefix(tenant_id: TenantId, table: SysTableId) -> Vec<u8> {
+pub fn tenant_main_prefix(tenant_id: TenantId, table: TableId) -> Vec<u8> {
   KeyEncoder::new()
     .u8(SYS_PREFIX)
     .u64(tenant_id.get())
     .u8(KIND_MAIN)
-    .u16(table.get())
+    .u16(wire_table_id(table))
     .finish()
 }
 
 /// Full primary row key.
-pub fn tenant_row_key(tenant_id: TenantId, table: SysTableId, primary_key: &[u8]) -> Vec<u8> {
+pub fn tenant_row_key(tenant_id: TenantId, table: TableId, primary_key: &[u8]) -> Vec<u8> {
   let mut out = tenant_main_prefix(tenant_id, table);
   out.extend_from_slice(primary_key);
   out
 }
 
 /// Prefix covering one secondary index of `table` in one tenant shard.
-pub fn tenant_index_prefix(tenant_id: TenantId, table: SysTableId, index_id: u8) -> Vec<u8> {
+pub fn tenant_index_prefix(tenant_id: TenantId, table: TableId, index_id: u8) -> Vec<u8> {
   KeyEncoder::new()
     .u8(SYS_PREFIX)
     .u64(tenant_id.get())
     .u8(KIND_INDEX)
-    .u16(table.get())
+    .u16(wire_table_id(table))
     .u8(index_id)
     .finish()
 }
@@ -69,7 +73,7 @@ pub fn tenant_index_prefix(tenant_id: TenantId, table: SysTableId, index_id: u8)
 /// append the encoded primary key so multiple rows may share one index value.
 pub fn tenant_index_key(
   tenant_id: TenantId,
-  table: SysTableId,
+  table: TableId,
   index_id: u8,
   index_value: &[u8],
   primary_key: &[u8],
@@ -84,16 +88,16 @@ pub fn tenant_index_key(
 }
 
 /// Hashed global entry prefix for one reverse lookup route key.
-pub fn global_entry_prefix(table: SysTableId, route_key: &[u8]) -> Vec<u8> {
+pub fn global_entry_prefix(table: TableId, route_key: &[u8]) -> Vec<u8> {
   KeyEncoder::new()
     .u8(GLOBAL_PREFIX)
     .u64(ihash::hash64(route_key))
-    .u16(table.get())
+    .u16(wire_table_id(table))
     .finish()
 }
 
 /// Full global entry key carrying the original route key and row suffix.
-pub fn global_entry_key(table: SysTableId, route_key: &[u8], row_suffix: &[u8]) -> Vec<u8> {
+pub fn global_entry_key(table: TableId, route_key: &[u8], row_suffix: &[u8]) -> Vec<u8> {
   let mut out = global_entry_prefix(table, route_key);
   encode_bytes(route_key, &mut out);
   out.extend_from_slice(row_suffix);
@@ -109,7 +113,7 @@ pub fn decode_tenant_key(key: &[u8]) -> Option<TenantKey> {
   let tenant_raw = cur.u64().ok()?;
   let tenant_id = TenantId::new(tenant_raw)?;
   let kind = cur.u8().ok()?;
-  let table = SysTableId::new(cur.u16().ok()?);
+  let table = TableId::new(u64::from(cur.u16().ok()?));
   match kind {
     KIND_MAIN => Some(TenantKey {
       tenant_id,

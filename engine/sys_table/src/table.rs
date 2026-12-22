@@ -1,8 +1,8 @@
 //! Declarative record table with atomic multi-index maintenance.
 
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysScanReq, SysTableId};
+use anydb_spi_type::{TableId, TenantId};
+use anydb_spi_tenant::SysScanReq;
 use ordkey::encode_bytes;
 
 use crate::{
@@ -46,13 +46,13 @@ pub struct PutReq {
 /// Declarative system record table over a shared KV store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysRecordTable {
-  table: SysTableId,
+  table: TableId,
   index_li: Vec<IndexDef>,
 }
 
 impl SysRecordTable {
   /// Creates a table definition after validating index ids are unique.
-  pub fn new(table: SysTableId, index_li: Vec<IndexDef>) -> Result<Self> {
+  pub fn new(table: TableId, index_li: Vec<IndexDef>) -> Result<Self> {
     for (idx, def) in index_li.iter().enumerate() {
       if index_li
         .iter()
@@ -67,7 +67,7 @@ impl SysRecordTable {
 
   /// Returns the table id.
   #[inline]
-  pub const fn table_id(&self) -> SysTableId {
+  pub const fn table_id(&self) -> TableId {
     self.table
   }
 

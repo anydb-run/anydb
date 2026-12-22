@@ -15,7 +15,7 @@ use anydb_pg_engine::{EngineCtx, SessionHandle};
 use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_spi_obj::{ObjKey, ObjStore};
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
-use anydb_spi_tenant::{AuthSession, CapMask, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, SysTableId, TriggerCtx};
+use anydb_spi_tenant::{AuthSession, CapMask, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, TriggerCtx, sys_table_id};
 use anydb_spi_worker::{FnPath, TriggerEvent, WorkerMethod, WorkerReq};
 use anydb_srv::{
   admin::{
@@ -470,7 +470,7 @@ fn tenant_plane_event_dispatch_and_hop_depth_breaker() {
     assert_eq!(staged_loop, 0);
     assert_eq!(loop_sink.puts.len(), 1);
     let err_key = decode_tenant_key(&loop_sink.puts[0].0).expect("error key");
-    assert_eq!(err_key.table, SysTableId::TRIGGER_ERROR);
+    assert_eq!(err_key.table, sys_table_id::TRIGGER_ERROR);
     let err_stored: StoredValue = decode_stored(&loop_sink.puts[0].1).expect("error stored");
     let rec: TriggerErrorRecord = icode::decode(&err_stored.payload).expect("error record");
     assert_eq!(rec.error_code, ERR_LOOP_DEPTH_EXCEEDED);
@@ -497,7 +497,7 @@ async fn count_obj(store: &MemKvStore, scope: &str) -> usize {
 }
 
 async fn scan_loop_error(store: &MemKvStore, tenant: TenantId) -> bool {
-  let start = tenant_main_prefix(tenant, SysTableId::TRIGGER_ERROR);
+  let start = tenant_main_prefix(tenant, sys_table_id::TRIGGER_ERROR);
   let end = prefix_upper(&start).unwrap_or_default();
   let pair_li = store
     .scan(&KeyRange::forward(start, end, 16), None, None)
@@ -507,7 +507,7 @@ async fn scan_loop_error(store: &MemKvStore, tenant: TenantId) -> bool {
     let Some(tenant_key) = decode_tenant_key(&pair.key) else {
       continue;
     };
-    if tenant_key.table != SysTableId::TRIGGER_ERROR {
+    if tenant_key.table != sys_table_id::TRIGGER_ERROR {
       continue;
     }
     let stored: StoredValue = decode_stored(&pair.val).expect("stored");

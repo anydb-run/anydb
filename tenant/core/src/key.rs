@@ -1,8 +1,8 @@
 //! Order-preserving primary keys and index values of tenant control tables.
 
 use anydb_sys_table::{global_entry_key, tenant_index_key, tenant_row_key};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysTableId, sys_table_id};
+use anydb_spi_type::{TableId, TenantId};
+use anydb_spi_tenant::sys_table_id;
 use ordkey::{KeyCursor, KeyEncoder};
 
 const TAG_TENANT: u8 = 1;
@@ -15,9 +15,9 @@ const R03_OUTBOX_PREFIX_LEN: usize = 1 + 2 + 8 + 8 + 1;
 const R03_OUTBOX_KEY_LEN: usize = R03_OUTBOX_PREFIX_LEN + 16;
 
 /// Internal table id of the tenant-shard trigger outbox.
-pub const OUTBOX_TABLE: SysTableId = SysTableId::new(99);
+pub const OUTBOX_TABLE: TableId = sys_table_id::OUTBOX;
 /// Internal table id of global allocator records.
-pub const ALLOC_TABLE: SysTableId = SysTableId::new(250);
+pub const ALLOC_TABLE: TableId = sys_table_id::GLOBAL_ALLOC;
 
 /// Primary key of one tenant metadata row.
 pub fn tenant_pk(tenant_id: TenantId) -> Vec<u8> {
@@ -101,14 +101,14 @@ pub fn tenant_child_index_value(parent_id: u64, child_id: u64) -> Vec<u8> {
 
 /// Global route-slug entry key.
 pub fn route_slug_key(slug: &str) -> Vec<u8> {
-  global_entry_key(SysTableId::TENANT, slug.as_bytes(), &[])
+  global_entry_key(sys_table_id::TENANT, slug.as_bytes(), &[])
 }
 
 /// Global resource-id entry key carrying the owning tenant.
 pub fn resource_global_key(resource_id: u64, tenant_id: TenantId) -> Vec<u8> {
   let id_bytes = resource_id.to_be_bytes();
   global_entry_key(
-    SysTableId::RESOURCE,
+    sys_table_id::RESOURCE,
     &id_bytes,
     &tenant_id.get().to_be_bytes(),
   )
@@ -117,7 +117,7 @@ pub fn resource_global_key(resource_id: u64, tenant_id: TenantId) -> Vec<u8> {
 /// Prefix of all global resource entries for lookup scans.
 pub fn resource_global_prefix(resource_id: u64) -> Vec<u8> {
   let id_bytes = resource_id.to_be_bytes();
-  let mut out = anydb_sys_table::global_entry_prefix(SysTableId::RESOURCE, &id_bytes);
+  let mut out = anydb_sys_table::global_entry_prefix(sys_table_id::RESOURCE, &id_bytes);
   ordkey::encode_bytes(&id_bytes, &mut out);
   out
 }
@@ -216,14 +216,14 @@ pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<
 }
 
 /// Full encoded tenant row key for an arbitrary table and primary key.
-pub fn row_key(tenant_id: TenantId, table: SysTableId, primary_key: &[u8]) -> Vec<u8> {
+pub fn row_key(tenant_id: TenantId, table: TableId, primary_key: &[u8]) -> Vec<u8> {
   tenant_row_key(tenant_id, table, primary_key)
 }
 
 /// Full encoded tenant index key.
 pub fn index_key(
   tenant_id: TenantId,
-  table: SysTableId,
+  table: TableId,
   index_id: u8,
   index_value: &[u8],
   primary_key: &[u8],

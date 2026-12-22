@@ -2,7 +2,7 @@
 
 use core::{error::Error as CoreError, fmt, future::Future, result::Result as CoreResult};
 
-use anydb_spi_type::{EngineId, TenantId};
+use anydb_spi_type::{EngineId, TableId, TenantId};
 
 use crate::{Error, EventInput, TriggerCtx};
 
@@ -44,139 +44,6 @@ impl From<Error> for TableError {
   }
 }
 
-/// Open control-plane table identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct SysTableId(u16);
-
-impl SysTableId {
-  /// Tenant metadata table.
-  pub const TENANT: Self = Self(1);
-  /// Principal table.
-  pub const PRINCIPAL: Self = Self(2);
-  /// Credential binding table.
-  pub const CREDENTIAL: Self = Self(3);
-  /// Resource directory table.
-  pub const RESOURCE: Self = Self(4);
-  /// Grant table.
-  pub const GRANT: Self = Self(5);
-  /// Usage table.
-  pub const USAGE: Self = Self(6);
-  /// Trigger rule table.
-  pub const TRIGGER_RULE: Self = Self(7);
-  /// Trigger error table.
-  pub const TRIGGER_ERROR: Self = Self(8);
-  /// Authoritative DNS zone table.
-  pub const DNS_ZONE: Self = Self(16);
-  /// Authoritative DNS record table.
-  pub const DNS_RECORD: Self = Self(17);
-  /// Root and tenant CNAME base domain table.
-  pub const MAIL_CNAME_BASE: Self = Self(18);
-  /// Mail domain configuration table.
-  pub const MAIL_DOMAIN: Self = Self(32);
-  /// Mail domain verification state table.
-  pub const MAIL_DOMAIN_CHECK: Self = Self(33);
-  /// Mail DKIM key slot table.
-  pub const MAIL_DKIM_KEY: Self = Self(34);
-  /// Mail account table.
-  pub const MAIL_ACCOUNT: Self = Self(35);
-  /// Mail route rule table.
-  pub const MAIL_ROUTE_RULE: Self = Self(36);
-  /// Mail message table.
-  pub const MAIL_MESSAGE: Self = Self(37);
-  /// Mail attachment table.
-  pub const MAIL_ATTACHMENT: Self = Self(38);
-  /// Mail outbox table.
-  pub const MAIL_OUTBOX: Self = Self(39);
-  /// Mail host IP report table.
-  pub const MAIL_HOST_IP: Self = Self(40);
-  /// Mail host health table.
-  pub const MAIL_HOST_HEALTH: Self = Self(41);
-  /// Mail IP pool table.
-  pub const MAIL_IP_POOL: Self = Self(42);
-  /// Mail IP pool member table.
-  pub const MAIL_IP_POOL_MEMBER: Self = Self(43);
-  /// Mail IPv6 lease table.
-  pub const MAIL_V6_LEASE: Self = Self(44);
-
-  /// Wraps a raw table id.
-  #[inline]
-  pub const fn new(raw: u16) -> Self {
-    Self(raw)
-  }
-
-  /// Returns the raw table id.
-  #[inline]
-  pub const fn get(self) -> u16 {
-    self.0
-  }
-
-  /// Canonical PostgreSQL projection table name.
-  #[inline]
-  pub const fn name(self) -> &'static str {
-    match self.0 {
-      1 => "tenant",
-      2 => "principal",
-      3 => "credential",
-      4 => "resource",
-      5 => "grant",
-      6 => "usage",
-      7 => "trigger_rule",
-      8 => "trigger_error",
-      16 => "dns_zone",
-      17 => "dns_record",
-      18 => "mail_cname_base",
-      32 => "mail_domain",
-      33 => "mail_domain_check",
-      34 => "mail_dkim_key",
-      35 => "mail_account",
-      36 => "mail_route_rule",
-      37 => "mail_message",
-      38 => "mail_attachment",
-      39 => "mail_outbox",
-      40 => "mail_host_ip",
-      41 => "mail_host_health",
-      42 => "mail_ip_pool",
-      43 => "mail_ip_pool_member",
-      44 => "mail_v6_lease",
-      _ => "unknown",
-    }
-  }
-
-  /// Resolves a canonical table name.
-  pub fn from_name(name: &str) -> Option<Self> {
-    const NAME_LI: &[(&str, SysTableId)] = &[
-      ("tenant", SysTableId::TENANT),
-      ("principal", SysTableId::PRINCIPAL),
-      ("credential", SysTableId::CREDENTIAL),
-      ("resource", SysTableId::RESOURCE),
-      ("grant", SysTableId::GRANT),
-      ("usage", SysTableId::USAGE),
-      ("trigger_rule", SysTableId::TRIGGER_RULE),
-      ("trigger_error", SysTableId::TRIGGER_ERROR),
-      ("dns_zone", SysTableId::DNS_ZONE),
-      ("dns_record", SysTableId::DNS_RECORD),
-      ("mail_cname_base", SysTableId::MAIL_CNAME_BASE),
-      ("mail_domain", SysTableId::MAIL_DOMAIN),
-      ("mail_domain_check", SysTableId::MAIL_DOMAIN_CHECK),
-      ("mail_dkim_key", SysTableId::MAIL_DKIM_KEY),
-      ("mail_account", SysTableId::MAIL_ACCOUNT),
-      ("mail_route_rule", SysTableId::MAIL_ROUTE_RULE),
-      ("mail_message", SysTableId::MAIL_MESSAGE),
-      ("mail_attachment", SysTableId::MAIL_ATTACHMENT),
-      ("mail_outbox", SysTableId::MAIL_OUTBOX),
-      ("mail_host_ip", SysTableId::MAIL_HOST_IP),
-      ("mail_host_health", SysTableId::MAIL_HOST_HEALTH),
-      ("mail_ip_pool", SysTableId::MAIL_IP_POOL),
-      ("mail_ip_pool_member", SysTableId::MAIL_IP_POOL_MEMBER),
-      ("mail_v6_lease", SysTableId::MAIL_V6_LEASE),
-    ];
-    NAME_LI
-      .iter()
-      .find_map(|(table_name, id)| (*table_name == name).then_some(*id))
-  }
-}
-
 /// Comparison operator of a column push-down predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SysPredOp {
@@ -207,7 +74,7 @@ pub struct SysPredicate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysScanReq {
   /// Target control-plane table.
-  pub table: SysTableId,
+  pub table: TableId,
   /// Caller tenant used for subtree scoping.
   pub tenant_id: TenantId,
   /// Whether descendants of `tenant_id` are included.
@@ -225,7 +92,7 @@ pub struct SysScanReq {
 impl SysScanReq {
   /// Creates a tenant-scoped scan request with the default page limit.
   #[inline]
-  pub fn new(table: SysTableId, tenant_id: TenantId) -> Self {
+  pub fn new(table: TableId, tenant_id: TenantId) -> Self {
     Self {
       table,
       tenant_id,
@@ -274,7 +141,7 @@ pub enum SysMutation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SysMutateReq {
   /// Target control-plane table.
-  pub table: SysTableId,
+  pub table: TableId,
   /// Tenant shard owning the mutation.
   pub tenant_id: TenantId,
   /// Ordered mutation list applied in one transaction.

@@ -55,7 +55,7 @@ pub(crate) struct GraceSlice {
   pub(crate) release_at_ms: u64,
 }
 
-/// Engine-specific lookup payload returned by [`MockTenantPlane::resolve_auth`].
+/// Engine-specific lookup payload returned by [`anydb_spi_tenant::EngineAuthSpi::resolve_auth`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockEngineLookup {
   /// Resolved authenticated session identity metadata.
@@ -523,7 +523,7 @@ impl MockTenantPlane {
       .remove(&(tenant_id, principal_id, resource_id));
   }
 
-  /// Records pending raw usage deltas to be flushed by [`UsageSinkSpi::flush`].
+  /// Records pending raw usage deltas to be flushed by [`anydb_spi_tenant::UsageSinkSpi::flush`].
   pub fn record_usage(&self, delta_cnt: u64) {
     let mut state = self.state.borrow_mut();
     state.pending_delta_cnt = state.pending_delta_cnt.saturating_add(delta_cnt);

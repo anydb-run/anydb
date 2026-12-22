@@ -11,10 +11,20 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysTableId, TriggerCtx};
+use anydb_spi_tenant::{TriggerCtx, sys_table_id};
 use anydb_spi_worker::{EmailBindingSpec, EmailBlobRef, OutboundEmailReq, WorkerErr};
-use anydb_sys_table::tenant_row_key;
 use anydb_worker_host::EmailHostAdapter;
+
+fn trigger_error_key(tenant_id: TenantId, error_id: u64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(1 + 2 + 8 + 8 + 1 + 8);
+  out.push(b's');
+  out.extend_from_slice(&8_u16.to_be_bytes());
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&sys_table_id::TRIGGER_ERROR.get().to_be_bytes());
+  out.push(b'r');
+  out.extend_from_slice(&error_id.to_be_bytes());
+  out
+}
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -150,23 +160,26 @@ fn email_binding_send_gate_allowlist_and_loop_depth() {
       )
       .await;
     assert_eq!(looped, Err(WorkerErr::LoopDepthExceeded));
-    let key = tenant_row_key(
-      setup.tenant_id,
-      SysTableId::TRIGGER_ERROR,
-      &77_u64.to_be_bytes(),
-    );
+    let key = trigger_error_key(setup.tenant_id, 77);
+    assert_eq!(key.len(), 28);
+    assert_eq!(sys_table_id::TRIGGER_ERROR.get(), 8);
     let row = setup
       .store
       .get(&key, None, None)
       .await
       .expect("get error row")
       .expect("trigger_error row");
-    let stored = anydb_sys_table::decode_stored(&row).expect("stored");
-    let trigger_error: TriggerErrorProbe = icode::decode(&stored.payload).expect("decode");
+    let (&ver, payload) = row.split_first().expect("non-empty trigger_error value");
+    assert_eq!(ver, 1);
+    let trigger_error: TriggerErrorProbe = icode::decode(payload).expect("decode");
+    assert_eq!(trigger_error.error_id, 77);
+    assert_eq!(trigger_error.tenant_id, setup.tenant_id.get());
+    assert_eq!(trigger_error.rule_id, 0);
     assert_eq!(trigger_error.error_code, 1001);
     assert_eq!(trigger_error.message, "LOOP_DEPTH_EXCEEDED");
     assert_eq!(trigger_error.trace_id, 77);
     assert_eq!(trigger_error.hop_depth, 3);
+    assert!(trigger_error.created_ms > 0);
   });
 }
 

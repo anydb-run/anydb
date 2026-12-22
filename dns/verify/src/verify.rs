@@ -11,7 +11,7 @@ use anydb_mail_core::{
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TriggerCtx};
+use anydb_spi_tenant::{EventEmitSpi, EventInput, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableSpi, TriggerCtx, sys_table_id};
 use hio_dns::dns_wire::QType;
 use mail_auth_core::{DmarcPolicy, SPF_MAX_DNS_LOOKUP};
 use v6pool::Prefix64;
@@ -505,7 +505,7 @@ where
   L: LookupSpi,
 {
   let mut cursor = plane
-    .scan_stream(SysScanReq::new(SysTableId::MAIL_HOST_IP, TenantId::ROOT))
+    .scan_stream(SysScanReq::new(sys_table_id::MAIL_HOST_IP, TenantId::ROOT))
     .await?;
   let mut host_li = Vec::new();
   while let Some(row) = cursor.next().await? {

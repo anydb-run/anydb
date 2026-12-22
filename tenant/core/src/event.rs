@@ -3,7 +3,7 @@
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_sys_table::{PutReq, StoredValue, ValueVer, WritePolicy, encode_stored, tenant_row_key};
 use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{AuthSession, DEFAULT_MAX_DEPTH, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, HARD_MAX_DEPTH, SysScanReq, SysTableId, TriggerCtx};
+use anydb_spi_tenant::{AuthSession, DEFAULT_MAX_DEPTH, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, HARD_MAX_DEPTH, SysScanReq, TriggerCtx, sys_table_id};
 
 use crate::{
   error::{Error, Result},
@@ -48,7 +48,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Loads all trigger rules of one owner tenant into the per-core cache.
   pub async fn load_rules(&self, tenant_id: TenantId) -> Result<Vec<TriggerRuleRecord>> {
-    let mut req = SysScanReq::new(SysTableId::TRIGGER_RULE, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::TRIGGER_RULE, tenant_id);
     req.limit = 1024;
     let mut cursor = self.rules.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
@@ -441,7 +441,7 @@ fn stage_loop_error<T: EventTxnSink>(
   let payload = icode::encode(&record);
   let key = tenant_row_key(
     origin,
-    SysTableId::TRIGGER_ERROR,
+    sys_table_id::TRIGGER_ERROR,
     &trigger_error_pk(error_id),
   );
   sink.put(key, wrap_payload(&payload));

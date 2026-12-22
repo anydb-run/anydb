@@ -8,6 +8,7 @@ use core::{
 };
 use std::net::SocketAddr;
 
+use anydb_spi_tenant::sys_table_id;
 use anydb_dns_core::{DnsPlane, RecordReq, encode_name_wire};
 use anydb_dns_server::{
   AuthorityService, DnsServerConfig, MailDynamic, NoDynamic, parse_dns_config, soa_rdata,
@@ -17,7 +18,6 @@ use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::CdcEvent;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::SysTableId;
 use anydb_sys_table::tenant_row_key;
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
@@ -325,7 +325,7 @@ fn cache_hits_and_cdc_precise_invalidation() {
       })
       .await
       .expect("record 3");
-    let key = tenant_row_key(tenant_id, SysTableId::DNS_RECORD, b"row");
+    let key = tenant_row_key(tenant_id, sys_table_id::DNS_RECORD, b"row");
     let event = CdcEvent {
       commit_ts: hlc_clock::HlcTs::new(5, 0),
       op: anydb_spi_kv::CdcOp::Put,

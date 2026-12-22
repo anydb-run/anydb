@@ -1,13 +1,14 @@
 //! Per-core DNS control plane over tenant-sharded system tables.
 
+use anydb_spi_type::TableId;
+use anydb_spi_tenant::sys_table_id;
 use anydb_spi_kv::{KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_sys_table::{IndexDef, SysRecordTable, global_entry_key};
-use anydb_spi_tenant::SysTableId;
 
 use crate::error::{Error, Result};
 
 /// Internal allocator table id.
-pub const DNS_ALLOC_TABLE: SysTableId = SysTableId::new(248);
+pub const DNS_ALLOC_TABLE: TableId = sys_table_id::DNS_ALLOC;
 
 /// Per-core authoritative DNS control plane.
 pub struct DnsPlane<S: KvStore + Clone> {
@@ -23,21 +24,21 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     Ok(Self {
       store,
       zone: SysRecordTable::new(
-        SysTableId::DNS_ZONE,
+        sys_table_id::DNS_ZONE,
         vec![IndexDef {
           id: 1,
           unique: true,
         }],
       )?,
       record: SysRecordTable::new(
-        SysTableId::DNS_RECORD,
+        sys_table_id::DNS_RECORD,
         vec![IndexDef {
           id: 1,
           unique: false,
         }],
       )?,
       cname_base: SysRecordTable::new(
-        SysTableId::MAIL_CNAME_BASE,
+        sys_table_id::MAIL_CNAME_BASE,
         vec![IndexDef {
           id: 1,
           unique: true,
@@ -51,11 +52,11 @@ impl<S: KvStore + Clone> DnsPlane<S> {
     &self.store
   }
 
-  pub(crate) fn table_of(&self, table: SysTableId) -> Option<&SysRecordTable> {
+  pub(crate) fn table_of(&self, table: TableId) -> Option<&SysRecordTable> {
     match table.get() {
-      v if v == SysTableId::DNS_ZONE.get() => Some(&self.zone),
-      v if v == SysTableId::DNS_RECORD.get() => Some(&self.record),
-      v if v == SysTableId::MAIL_CNAME_BASE.get() => Some(&self.cname_base),
+      v if v == sys_table_id::DNS_ZONE.get() => Some(&self.zone),
+      v if v == sys_table_id::DNS_RECORD.get() => Some(&self.record),
+      v if v == sys_table_id::MAIL_CNAME_BASE.get() => Some(&self.cname_base),
       _ => None,
     }
   }

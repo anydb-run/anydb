@@ -13,7 +13,7 @@ use anydb_tenant::{
   ResourceArgs, RuleArgs, TenantPlane, TriggerErrorRecord, is_valid_route_slug, parse_tenant_route,
 };
 use anydb_spi_type::{EngineId, EngineMask, PrincipalId, TenantId};
-use anydb_spi_tenant::{AuthReq, AuthSession, CapMask, CredentialMode, CredentialPayload, DEFAULT_MAX_DEPTH, EngineAdapterSpi, EngineEnd, EngineHub, EngineLink, Error as SpiError, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, SysMutateReq, SysMutation, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TenantAuthSpi, TriggerCtx};
+use anydb_spi_tenant::{AuthReq, AuthSession, CapMask, CredentialMode, CredentialPayload, DEFAULT_MAX_DEPTH, EngineAdapterSpi, EngineEnd, EngineHub, EngineLink, Error as SpiError, EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, MAX_TENANT_DEPTH, ProvisionReq, ProvisionRes, Result as SpiResult, RetireReq, SysMutateReq, SysMutation, SysRowCursor, SysScanReq, SysTableSpi, TenantAuthSpi, TriggerCtx, sys_table_id};
 use hlc_clock::HlcTs;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -202,7 +202,7 @@ fn trigger_errors(sink: &TestSink) -> Vec<TriggerErrorRecord> {
     .puts
     .iter()
     .filter_map(|(key, value)| {
-      if key_table(key) != Some(SysTableId::TRIGGER_ERROR.get()) {
+      if key_table(key).map(u64::from) != Some(sys_table_id::TRIGGER_ERROR.get()) {
         return None;
       }
       let stored = anydb_sys_table::decode_stored(value).ok()?;
@@ -1121,7 +1121,7 @@ fn control_table_stream_is_subtree_scoped_and_mutable() {
       .await
       .expect("two");
     let req = SysScanReq {
-      table: SysTableId::PRINCIPAL,
+      table: sys_table_id::PRINCIPAL,
       tenant_id: parent,
       include_subtree: true,
       start: None,
@@ -1136,7 +1136,7 @@ fn control_table_stream_is_subtree_scoped_and_mutable() {
     }
     assert_eq!(keys.len(), 2, "subtree scan sees parent and child rows");
     let mutate = SysMutateReq {
-      table: SysTableId::USAGE,
+      table: sys_table_id::USAGE,
       tenant_id: child,
       mutation_li: vec![SysMutation::Put {
         key: b"u1".to_vec(),
@@ -1147,7 +1147,7 @@ fn control_table_stream_is_subtree_scoped_and_mutable() {
     assert_eq!(res.applied, 1);
     let mut cursor = plane
       .scan_stream(SysScanReq {
-        table: SysTableId::USAGE,
+        table: sys_table_id::USAGE,
         tenant_id: child,
         include_subtree: false,
         start: None,
@@ -1162,7 +1162,7 @@ fn control_table_stream_is_subtree_scoped_and_mutable() {
     assert_eq!(row.value, b"v1");
     let deleted = plane
       .mutate(SysMutateReq {
-        table: SysTableId::USAGE,
+        table: sys_table_id::USAGE,
         tenant_id: child,
         mutation_li: vec![SysMutation::Delete {
           key: b"u1".to_vec(),
@@ -1173,7 +1173,7 @@ fn control_table_stream_is_subtree_scoped_and_mutable() {
     assert_eq!(deleted.applied, 1);
     let mut cursor = plane
       .scan_stream(SysScanReq {
-        table: SysTableId::USAGE,
+        table: sys_table_id::USAGE,
         tenant_id: child,
         include_subtree: false,
         start: None,
@@ -1185,7 +1185,7 @@ fn control_table_stream_is_subtree_scoped_and_mutable() {
       .expect("scan usage");
     assert!(cursor.next().await.expect("next").is_none());
     let missing = plane
-      .scan_stream(SysScanReq::new(SysTableId::MAIL_DOMAIN, child))
+      .scan_stream(SysScanReq::new(sys_table_id::MAIL_DOMAIN, child))
       .await;
     assert!(matches!(
       missing,

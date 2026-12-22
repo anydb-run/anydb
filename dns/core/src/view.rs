@@ -2,12 +2,12 @@
 
 use anydb_spi_kv::KvStore;
 use anydb_sys_table::{SysCursor, decode_stored, tenant_main_prefix};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TableResult};
+use anydb_spi_type::{TableId, TenantId};
+use anydb_spi_tenant::{SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableSpi, TableError, TableResult};
 
 use crate::platform::DnsPlane;
 
-type DnsCursorState<S> = (TenantId, SysTableId, SysCursor<S>);
+type DnsCursorState<S> = (TenantId, TableId, SysCursor<S>);
 
 /// Bounded streaming cursor over one DNS system table.
 pub struct DnsCursor<S: KvStore + Clone> {

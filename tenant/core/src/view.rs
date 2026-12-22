@@ -4,12 +4,12 @@ use std::collections::VecDeque;
 
 use anydb_spi_kv::KvStore;
 use anydb_sys_table::{SysCursor, decode_stored, tenant_main_prefix};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TableResult};
+use anydb_spi_type::{TableId, TenantId};
+use anydb_spi_tenant::{SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableSpi, TableError, TableResult, sys_table_id};
 
 use crate::{error::Error, plane::TenantPlane};
 
-type CursorSlot<S> = (TenantId, SysTableId, SysCursor<S>);
+type CursorSlot<S> = (TenantId, TableId, SysCursor<S>);
 
 /// Multi-tenant streaming cursor over one control-plane table.
 pub struct TenantCursor<S: KvStore + Clone> {
@@ -130,16 +130,16 @@ impl<S: KvStore + Clone> SysTableSpi for TenantPlane<S> {
 }
 
 impl<S: KvStore + Clone> TenantPlane<S> {
-  pub(crate) fn table_of(&self, table: SysTableId) -> Option<&anydb_sys_table::SysRecordTable> {
+  pub(crate) fn table_of(&self, table: TableId) -> Option<&anydb_sys_table::SysRecordTable> {
     match table.get() {
-      v if v == SysTableId::TENANT.get() => Some(&self.tenants),
-      v if v == SysTableId::PRINCIPAL.get() => Some(&self.principals),
-      v if v == SysTableId::CREDENTIAL.get() => Some(&self.credentials),
-      v if v == SysTableId::RESOURCE.get() => Some(&self.resources),
-      v if v == SysTableId::GRANT.get() => Some(&self.grants),
-      v if v == SysTableId::USAGE.get() => Some(&self.usage),
-      v if v == SysTableId::TRIGGER_RULE.get() => Some(&self.rules),
-      v if v == SysTableId::TRIGGER_ERROR.get() => Some(&self.errors),
+      v if v == sys_table_id::TENANT.get() => Some(&self.tenants),
+      v if v == sys_table_id::PRINCIPAL.get() => Some(&self.principals),
+      v if v == sys_table_id::CREDENTIAL.get() => Some(&self.credentials),
+      v if v == sys_table_id::RESOURCE.get() => Some(&self.resources),
+      v if v == sys_table_id::GRANT.get() => Some(&self.grants),
+      v if v == sys_table_id::USAGE.get() => Some(&self.usage),
+      v if v == sys_table_id::TRIGGER_RULE.get() => Some(&self.rules),
+      v if v == sys_table_id::TRIGGER_ERROR.get() => Some(&self.errors),
       _ => None,
     }
   }

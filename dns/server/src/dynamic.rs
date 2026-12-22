@@ -6,7 +6,7 @@ use anydb_dns_core::{SynthRecord, synth_dkim_txt, synth_fcrdns, synth_mx, synth_
 use anydb_mail_core::{DKIM_ACTIVE, HostIpRecord, MailPlane};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi};
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableSpi, sys_table_id};
 use v6pool::Prefix64;
 
 /// Dynamic synthesis hook for one authoritative lookup miss.
@@ -53,7 +53,7 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailDynamic<S, O> {
   async fn host_ip_li(&self) -> Vec<HostIpRecord> {
     let mut cursor = match self
       .plane
-      .scan_stream(SysScanReq::new(SysTableId::MAIL_HOST_IP, TenantId::ROOT))
+      .scan_stream(SysScanReq::new(sys_table_id::MAIL_HOST_IP, TenantId::ROOT))
       .await
     {
       Ok(cursor) => cursor,

@@ -1,8 +1,7 @@
 //! Tenant-converged change-data-capture invalidation projection.
 
 use anydb_spi_kv::{CdcEvent, CdcOp};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::SysTableId;
+use anydb_spi_type::{TableId, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{Error, Result, decode_tenant_key};
@@ -17,7 +16,7 @@ pub enum CdcInvalidation {
 }
 
 /// Projects one committed CDC event into a tenant invalidation.
-pub fn project_cdc_event(event: &CdcEvent, gate_table: SysTableId) -> Option<CdcInvalidation> {
+pub fn project_cdc_event(event: &CdcEvent, gate_table: TableId) -> Option<CdcInvalidation> {
   if event.op == CdcOp::Delete && event.key.is_empty() {
     return None;
   }
@@ -35,7 +34,7 @@ pub fn project_cdc_event(event: &CdcEvent, gate_table: SysTableId) -> Option<Cdc
 /// update can never be overwritten by an older data invalidation.
 pub fn project_cdc_batch(
   event_li: &[CdcEvent],
-  gate_table: SysTableId,
+  gate_table: TableId,
 ) -> Result<Vec<CdcInvalidation>> {
   let mut order = Vec::new();
   let mut gate_flag: HashMap<u64, bool> = HashMap::new();
@@ -72,7 +71,7 @@ pub fn project_cdc_batch(
 }
 
 /// Returns a zero-cost view of the changed tenant, when the key is a system key.
-pub fn cdc_tenant_of(key: &[u8]) -> Option<(TenantId, SysTableId, bool)> {
+pub fn cdc_tenant_of(key: &[u8]) -> Option<(TenantId, TableId, bool)> {
   let decoded = decode_tenant_key(key)?;
   Some((decoded.tenant_id, decoded.table, decoded.is_index))
 }

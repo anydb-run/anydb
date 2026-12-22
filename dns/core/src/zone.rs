@@ -2,7 +2,7 @@
 
 use anydb_spi_kv::{WriteCond, WriteItem, WriteOp};
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{AncestorPath, SysScanReq, SysTableId};
+use anydb_spi_tenant::{AncestorPath, SysScanReq, sys_table_id};
 
 use crate::{
   error::{Error, Result},
@@ -177,10 +177,10 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
   }
 
   async fn record_pk_of_zone(&self, tenant_id: TenantId, zone_id: u64) -> Result<Vec<Vec<u8>>> {
-    let mut req = SysScanReq::new(SysTableId::DNS_RECORD, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::DNS_RECORD, tenant_id);
     req.limit = 100_000;
     let mut cursor = self.record.scan(self.store.clone(), req).await?;
-    let prefix_len = anydb_sys_table::tenant_main_prefix(tenant_id, SysTableId::DNS_RECORD).len();
+    let prefix_len = anydb_sys_table::tenant_main_prefix(tenant_id, sys_table_id::DNS_RECORD).len();
     let mut out = Vec::new();
     while let Some(row) = cursor.next_row().await? {
       let stored = anydb_sys_table::decode_stored(&row.value)
@@ -255,7 +255,7 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
     rtype: Option<u16>,
   ) -> Result<Vec<RecordRecord>> {
     let owner_norm = dns_wire::normalize_name(raw_owner)?;
-    let mut req = SysScanReq::new(SysTableId::DNS_RECORD, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::DNS_RECORD, tenant_id);
     req.limit = 100_000;
     let mut cursor = self.record.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
@@ -435,7 +435,7 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
 
   /// Lists all CNAME base rows in one tenant shard.
   pub async fn cname_bases_of(&self, tenant_id: TenantId) -> Result<Vec<CnameBaseRecord>> {
-    let mut req = SysScanReq::new(SysTableId::MAIL_CNAME_BASE, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::MAIL_CNAME_BASE, tenant_id);
     req.limit = 10_000;
     let mut cursor = self.cname_base.scan(self.store.clone(), req).await?;
     let mut out: Vec<CnameBaseRecord> = Vec::new();
@@ -534,9 +534,9 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
       }
     }
     for table_id in [
-      SysTableId::DNS_ZONE,
-      SysTableId::DNS_RECORD,
-      SysTableId::MAIL_CNAME_BASE,
+      sys_table_id::DNS_ZONE,
+      sys_table_id::DNS_RECORD,
+      sys_table_id::MAIL_CNAME_BASE,
     ] {
       let Some(table) = self.table_of(table_id) else {
         continue;
@@ -561,7 +561,7 @@ impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
   }
 
   async fn zones_of(&self, tenant_id: TenantId) -> Result<Vec<ZoneRecord>> {
-    let mut req = SysScanReq::new(SysTableId::DNS_ZONE, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::DNS_ZONE, tenant_id);
     req.limit = 100_000;
     let mut cursor = self.zone.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();

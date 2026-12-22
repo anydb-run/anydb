@@ -2,7 +2,10 @@
 
 use anydb_sys_table::{IndexEntry, PutReq, WritePolicy};
 use anydb_spi_type::{EngineId, ResourceId, TenantId};
-use anydb_spi_tenant::{AuthSession, CapMask, CredentialMode, EngineChain, EngineHub, ProvisionReq, RetireReq};
+use anydb_spi_tenant::{
+  AuthSession, CapMask, CredentialMode, EngineChain, EngineHub, ProvisionReq, RetireReq,
+  SysScanReq, sys_table_id,
+};
 
 use crate::{
   error::{Error, Result},
@@ -337,8 +340,7 @@ impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
     principal_id: u64,
     engine_id: EngineId,
   ) -> Result<Vec<CredentialRecord>> {
-    let mut req =
-      anydb_spi_tenant::SysScanReq::new(anydb_spi_tenant::SysTableId::CREDENTIAL, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::CREDENTIAL, tenant_id);
     req.limit = 1024;
     let mut cursor = self.credentials.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();

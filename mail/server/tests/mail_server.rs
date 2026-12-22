@@ -19,8 +19,8 @@ use anydb_mail_server::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::KvStore;
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::{EventEmitSpi, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TriggerCtx};
+use anydb_spi_type::{EngineId, TableId, TenantId};
+use anydb_spi_tenant::{EventEmitSpi, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableSpi, TriggerCtx, sys_table_id};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);
@@ -150,7 +150,7 @@ fn test_addr() -> SocketAddr {
 async fn count_table<S: anydb_spi_kv::KvStore + Clone, O: anydb_spi_obj::ObjStore>(
   plane: &MailPlane<S, O>,
   tenant_id: TenantId,
-  table: SysTableId,
+  table: TableId,
 ) -> usize {
   let mut cursor = plane
     .scan_stream(SysScanReq::new(table, tenant_id))
@@ -429,7 +429,7 @@ fn inbound_route_rules_delivery_events_and_auth_mask() {
     assert!(server.commit_tx(rollback_tx).await.is_err());
     assert_eq!(emitter.staged().len(), before_event_cnt);
     assert_eq!(
-      count_table(server.plane(), setup.tenant_id, SysTableId::MAIL_MESSAGE).await,
+      count_table(server.plane(), setup.tenant_id, sys_table_id::MAIL_MESSAGE).await,
       1
     );
   });

@@ -1,7 +1,7 @@
 //! Order-preserving keys for the 13 mail system tables and object bodies.
 
+use anydb_spi_tenant::sys_table_id;
 use anydb_sys_table::global_entry_key;
-use anydb_spi_tenant::SysTableId;
 use ordkey::KeyEncoder;
 
 use crate::model::{ObjBlobRef, Placement};
@@ -158,7 +158,7 @@ pub fn v6_addr_index(ipv6_addr: &[u8; 16]) -> Vec<u8> {
 /// Global verified-domain CAS key.
 pub fn domain_global_key(domain_norm: &str) -> Vec<u8> {
   global_entry_key(
-    SysTableId::MAIL_DOMAIN,
+    sys_table_id::MAIL_DOMAIN,
     domain_norm.to_ascii_lowercase().as_bytes(),
     &[],
   )

@@ -3,7 +3,7 @@
 use anydb_spi_kv::{WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{AncestorPath, SysScanReq, SysTableId};
+use anydb_spi_tenant::{AncestorPath, SysScanReq, sys_table_id};
 
 use crate::{
   dkim::{RSA_PQ_SECRET_LEN, decrypt_rsa_secret, dkim_aad, dkim_key_seed, generate_rsa_secret},
@@ -295,19 +295,19 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       }
     }
     for table_id in [
-      SysTableId::MAIL_DOMAIN,
-      SysTableId::MAIL_DOMAIN_CHECK,
-      SysTableId::MAIL_DKIM_KEY,
-      SysTableId::MAIL_ACCOUNT,
-      SysTableId::MAIL_ROUTE_RULE,
-      SysTableId::MAIL_MESSAGE,
-      SysTableId::MAIL_ATTACHMENT,
-      SysTableId::MAIL_OUTBOX,
-      SysTableId::MAIL_HOST_IP,
-      SysTableId::MAIL_HOST_HEALTH,
-      SysTableId::MAIL_IP_POOL,
-      SysTableId::MAIL_IP_POOL_MEMBER,
-      SysTableId::MAIL_V6_LEASE,
+      sys_table_id::MAIL_DOMAIN,
+      sys_table_id::MAIL_DOMAIN_CHECK,
+      sys_table_id::MAIL_DKIM_KEY,
+      sys_table_id::MAIL_ACCOUNT,
+      sys_table_id::MAIL_ROUTE_RULE,
+      sys_table_id::MAIL_MESSAGE,
+      sys_table_id::MAIL_ATTACHMENT,
+      sys_table_id::MAIL_OUTBOX,
+      sys_table_id::MAIL_HOST_IP,
+      sys_table_id::MAIL_HOST_HEALTH,
+      sys_table_id::MAIL_IP_POOL,
+      sys_table_id::MAIL_IP_POOL_MEMBER,
+      sys_table_id::MAIL_V6_LEASE,
     ] {
       let Some(table) = self.table_of(table_id) else {
         continue;
@@ -333,7 +333,7 @@ impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   }
 
   async fn scan_domains(&self, tenant_id: TenantId) -> Result<Vec<MailDomainRecord>> {
-    let mut req = SysScanReq::new(SysTableId::MAIL_DOMAIN, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::MAIL_DOMAIN, tenant_id);
     req.limit = 100_000;
     let mut cursor = self.domain.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();

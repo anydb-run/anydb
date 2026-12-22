@@ -80,7 +80,7 @@ impl<'a> RowRef<'a> {
 ///
 /// Inline scalar values live directly in the slot; variable-length payloads
 /// store `(off, len)` spans into either the caller's source bytes or
-/// [`RowScratch::f32_li`] (keeping unaligned vectors safe without `unsafe`).
+/// `f32` scratch buffer inside [`RowScratch`] (keeping unaligned vectors safe without `unsafe`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CellSlot {
   /// SQL `NULL`.
@@ -137,7 +137,7 @@ pub enum CellSlot {
   TimeTz(i64, i32),
   /// Calendar `interval`.
   Interval(SqlInterval),
-  /// Vector element span `(off, len)` inside [`RowScratch::f32_li`].
+  /// Vector element span `(off, len)` inside the `f32` scratch buffer of [`RowScratch`].
   Vector {
     /// Element offset in the scratch `f32` buffer.
     off: u32,

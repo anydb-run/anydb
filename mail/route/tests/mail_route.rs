@@ -19,7 +19,7 @@ use anydb_mail_route::{
 use anydb_mock_kv::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi};
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableSpi, sys_table_id};
 
 const IP_NT: &str = r#"
 host_name: c-us-01
@@ -144,7 +144,7 @@ fn report_pool_membership_and_recovery_self_check() {
       .expect("pool exists");
     assert!(pool.prefer_v6);
     let mut cursor = plane
-      .scan_stream(SysScanReq::new(SysTableId::MAIL_IP_POOL_MEMBER, root))
+      .scan_stream(SysScanReq::new(sys_table_id::MAIL_IP_POOL_MEMBER, root))
       .await
       .expect("scan members");
     let mut members = 0;
@@ -157,7 +157,7 @@ fn report_pool_membership_and_recovery_self_check() {
       .await
       .expect("reapply");
     let mut cursor = plane
-      .scan_stream(SysScanReq::new(SysTableId::MAIL_IP_POOL, root))
+      .scan_stream(SysScanReq::new(sys_table_id::MAIL_IP_POOL, root))
       .await
       .expect("scan pools");
     let mut pools = 0;

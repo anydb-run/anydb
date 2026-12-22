@@ -1,10 +1,28 @@
+use std::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+  thread,
+};
+
 use anydb_mock_obj::{MemObjStore, conformance};
 use anydb_spi_obj::{
   Epoch, ListPage, ListPageReq, ObjAlignedStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
   PutMode, RangeSpec,
 };
-use hio::Runtime;
 use hio_trait::{IoBuf, IoBufMut};
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let mut fut = pin!(fut);
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  loop {
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(out) => return out,
+      Poll::Pending => thread::yield_now(),
+    }
+  }
+}
 
 struct AlignedMemStore(MemObjStore);
 
@@ -92,8 +110,7 @@ fn obj_key_validation() {
 
 #[test]
 fn mem_store_crud_and_range() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemObjStore::new();
     let k1 = ObjKey::parse("sst/a").unwrap();
     let payload = b"0123456789abcdef".to_vec();
@@ -132,8 +149,7 @@ fn mem_store_crud_and_range() {
 
 #[test]
 fn mem_store_epoch_fence_and_prefix() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemObjStore::new();
     assert_eq!(store.fence_epoch("shard-7", Epoch(3)).await.unwrap(), Epoch(3));
     assert!(matches!(
@@ -186,8 +202,7 @@ fn mem_store_epoch_fence_and_prefix() {
 
 #[test]
 fn obj_store_and_aligned_conformance_pass() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemObjStore::new();
     conformance::verify_obj_store(&store).await.unwrap();
     let aligned = AlignedMemStore(store);

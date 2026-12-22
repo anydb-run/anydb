@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_spi_kv::{CdcEvent, KvStore, KvTxn, LockMode, LockWaitPolicy};
-use anydb_spi_tenant::{AuthSession, SysScanReq, SysTableId, TenantGate};
+use anydb_spi_tenant::{AuthSession, SysScanReq, TenantGate, sys_table_id};
 use anydb_spi_type::{EngineMask, TenantId};
 use anydb_sys_table::{
   CdcInvalidation, IndexDef, PutReq, SysRecordTable, WritePolicy, project_cdc_batch,
@@ -63,32 +63,32 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   pub fn new(store: S) -> Result<Self> {
     Ok(Self {
       store,
-      tenants: SysRecordTable::new(SysTableId::TENANT, Vec::new())?,
+      tenants: SysRecordTable::new(sys_table_id::TENANT, Vec::new())?,
       principals: SysRecordTable::new(
-        SysTableId::PRINCIPAL,
+        sys_table_id::PRINCIPAL,
         vec![IndexDef {
           id: 1,
           unique: true,
         }],
       )?,
       credentials: SysRecordTable::new(
-        SysTableId::CREDENTIAL,
+        sys_table_id::CREDENTIAL,
         vec![IndexDef {
           id: 1,
           unique: false,
         }],
       )?,
       resources: SysRecordTable::new(
-        SysTableId::RESOURCE,
+        sys_table_id::RESOURCE,
         vec![IndexDef {
           id: 1,
           unique: true,
         }],
       )?,
-      grants: SysRecordTable::new(SysTableId::GRANT, Vec::new())?,
-      rules: SysRecordTable::new(SysTableId::TRIGGER_RULE, Vec::new())?,
-      errors: SysRecordTable::new(SysTableId::TRIGGER_ERROR, Vec::new())?,
-      usage: SysRecordTable::new(SysTableId::USAGE, Vec::new())?,
+      grants: SysRecordTable::new(sys_table_id::GRANT, Vec::new())?,
+      rules: SysRecordTable::new(sys_table_id::TRIGGER_RULE, Vec::new())?,
+      errors: SysRecordTable::new(sys_table_id::TRIGGER_ERROR, Vec::new())?,
+      usage: SysRecordTable::new(sys_table_id::USAGE, Vec::new())?,
       outbox: SysRecordTable::new(OUTBOX_TABLE, Vec::new())?,
       gate_cache: RefCell::new(HashMap::new()),
       meta_cache: RefCell::new(HashMap::new()),
@@ -300,17 +300,17 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Returns direct children of `parent_id` by scanning its child directory rows.
   pub async fn children_of(&self, parent_id: TenantId) -> Result<Vec<TenantId>> {
     let prefix = child_entry_prefix();
-    let start = anydb_sys_table::tenant_row_key(parent_id, SysTableId::TENANT, &prefix);
+    let start = anydb_sys_table::tenant_row_key(parent_id, sys_table_id::TENANT, &prefix);
     let end =
       anydb_sys_table::prefix_upper(&start).ok_or(Error::InvalidRow("unbounded child prefix"))?;
-    let mut req = SysScanReq::new(SysTableId::TENANT, parent_id);
+    let mut req = SysScanReq::new(sys_table_id::TENANT, parent_id);
     req.start = Some(start);
     req.end = Some(end);
     req.limit = 100_000;
     let mut cursor = self.tenants.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
     while let Some(row) = cursor.next_row().await? {
-      let meta_prefix_len = tenant_main_prefix(parent_id, SysTableId::TENANT).len();
+      let meta_prefix_len = tenant_main_prefix(parent_id, sys_table_id::TENANT).len();
       let pk = row
         .key
         .get(meta_prefix_len..)
@@ -399,7 +399,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Returns all resource ids owned by one tenant.
   pub async fn resources_of(&self, tenant_id: TenantId) -> Result<Vec<ResourceRecord>> {
-    let mut req = SysScanReq::new(SysTableId::RESOURCE, tenant_id);
+    let mut req = SysScanReq::new(sys_table_id::RESOURCE, tenant_id);
     req.limit = 100_000;
     let mut cursor = self.resources.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
@@ -485,7 +485,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       && record.enabled
       && record.cap_mask & CAP_TENANT_ADMIN != 0
     {
-      let mut req = SysScanReq::new(SysTableId::PRINCIPAL, TenantId::ROOT);
+      let mut req = SysScanReq::new(sys_table_id::PRINCIPAL, TenantId::ROOT);
       req.limit = 100_000;
       let mut cursor = self.principals.scan(self.store.clone(), req).await?;
       let mut remaining_admin = 0usize;
@@ -535,7 +535,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
   /// Applies a CDC page to local gate slots with at most one `Cell::set` per tenant.
   pub async fn apply_cdc(&self, event_li: &[CdcEvent]) -> Result<usize> {
-    let invalidation_li = project_cdc_batch(event_li, SysTableId::TENANT)?;
+    let invalidation_li = project_cdc_batch(event_li, sys_table_id::TENANT)?;
     let mut applied = 0usize;
     for invalidation in invalidation_li {
       let CdcInvalidation::GateChanged(tenant_id) = invalidation else {

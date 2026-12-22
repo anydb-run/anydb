@@ -6,7 +6,7 @@ use anydb_mail_core::{
 };
 use anydb_spi_obj::ObjStore;
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError};
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableSpi, TableError, sys_table_id};
 use v6pool::Prefix64;
 
 use crate::{
@@ -74,7 +74,7 @@ async fn scan_health<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   root: TenantId,
 ) -> Result<Vec<HostHealthRecord>> {
   let mut cursor = plane
-    .scan_stream(SysScanReq::new(SysTableId::MAIL_HOST_HEALTH, root))
+    .scan_stream(SysScanReq::new(sys_table_id::MAIL_HOST_HEALTH, root))
     .await
     .map_err(map_scan_err)?;
   let mut out = Vec::new();
@@ -89,7 +89,7 @@ async fn scan_host_ip<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   root: TenantId,
 ) -> Result<Vec<HostIpRecord>> {
   let mut cursor = plane
-    .scan_stream(SysScanReq::new(SysTableId::MAIL_HOST_IP, root))
+    .scan_stream(SysScanReq::new(sys_table_id::MAIL_HOST_IP, root))
     .await
     .map_err(map_scan_err)?;
   let mut out = Vec::new();
@@ -104,7 +104,7 @@ async fn scan_pool_members<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   root: TenantId,
 ) -> Result<Vec<IpPoolMemberRecord>> {
   let mut cursor = plane
-    .scan_stream(SysScanReq::new(SysTableId::MAIL_IP_POOL_MEMBER, root))
+    .scan_stream(SysScanReq::new(sys_table_id::MAIL_IP_POOL_MEMBER, root))
     .await
     .map_err(map_scan_err)?;
   let mut out = Vec::new();

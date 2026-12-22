@@ -1,7 +1,7 @@
 //! Order-preserving keys for authoritative DNS system tables.
 
+use anydb_spi_tenant::sys_table_id;
 use anydb_sys_table::global_entry_key;
-use anydb_spi_tenant::SysTableId;
 use ordkey::KeyEncoder;
 
 /// Primary key of one DNS zone.
@@ -49,7 +49,7 @@ pub fn cname_base_name_index(base_domain_norm: &str) -> Vec<u8> {
 /// Global unique zone entry key.
 pub fn zone_global_key(zone_norm: &str) -> Vec<u8> {
   global_entry_key(
-    SysTableId::DNS_ZONE,
+    sys_table_id::DNS_ZONE,
     zone_norm.to_ascii_lowercase().as_bytes(),
     &[],
   )
@@ -58,7 +58,7 @@ pub fn zone_global_key(zone_norm: &str) -> Vec<u8> {
 /// Global unique CNAME base entry key.
 pub fn cname_base_global_key(base_domain_norm: &str) -> Vec<u8> {
   global_entry_key(
-    SysTableId::MAIL_CNAME_BASE,
+    sys_table_id::MAIL_CNAME_BASE,
     base_domain_norm.to_ascii_lowercase().as_bytes(),
     &[],
   )

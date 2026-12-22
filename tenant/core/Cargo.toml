@@ -24,6 +24,7 @@ workspace = true
 workspace = true
 
 [dependencies]
+anydb_spi_rel.workspace = true
 anydb_spi_type.workspace = true
 ordkey = "0.1.0"
 
@@ -45,4 +46,5 @@ workspace = true
 [dev-dependencies]
 anydb_mock_kv.workspace = true
 anydb_mock_tenant.workspace = true
+anydb_store.workspace = true
 hlc_clock.workspace = true

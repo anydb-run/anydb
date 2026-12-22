@@ -934,7 +934,6 @@ name = "anydb_mock_obj"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_obj",
- "hio",
  "hio_trait",
  "ihash",
 ]
@@ -1804,8 +1803,10 @@ dependencies = [
  "anydb_mock_kv",
  "anydb_mock_tenant",
  "anydb_spi_kv",
+ "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
+ "anydb_store",
  "anydb_sys_table",
  "hlc_clock",
  "icode",
@@ -1934,7 +1935,6 @@ dependencies = [
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_spi_worker",
- "anydb_sys_table",
  "hio",
  "hio_buf",
  "hio_cert",

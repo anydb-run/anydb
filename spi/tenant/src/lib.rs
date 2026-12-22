@@ -36,6 +36,6 @@ pub use session::{
 };
 pub use table::{
   DEFAULT_SCAN_LIMIT, EventEmitSpi, EventStageReq, EventTxnSink, SysMutateReq, SysMutateRes,
-  SysMutation, SysPredOp, SysPredicate, SysRow, SysRowCursor, SysScanReq, SysTableId, SysTableSpi,
-  TableError, TableResult,
+  SysMutation, SysPredOp, SysPredicate, SysRow, SysRowCursor, SysScanReq, SysTableSpi, TableError,
+  TableResult,
 };

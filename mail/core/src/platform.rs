@@ -2,15 +2,16 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use anydb_spi_type::TableId;
+use anydb_spi_tenant::sys_table_id;
 use anydb_spi_kv::{KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_spi_obj::ObjStore;
 use anydb_sys_table::{IndexDef, SysRecordTable, global_entry_key};
-use anydb_spi_tenant::SysTableId;
 
 use crate::error::{Error, Result};
 
 /// Internal allocator table id.
-pub const MAIL_ALLOC_TABLE: SysTableId = SysTableId::new(249);
+pub const MAIL_ALLOC_TABLE: TableId = sys_table_id::MAIL_ALLOC;
 
 /// Per-core mail control plane over a shared KV store and object store.
 pub struct MailPlane<S: KvStore + Clone, O: ObjStore> {
@@ -38,22 +39,22 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       store,
       obj,
       domain: SysRecordTable::new(
-        SysTableId::MAIL_DOMAIN,
+        sys_table_id::MAIL_DOMAIN,
         vec![IndexDef {
           id: 1,
           unique: true,
         }],
       )?,
       domain_check: SysRecordTable::new(
-        SysTableId::MAIL_DOMAIN_CHECK,
+        sys_table_id::MAIL_DOMAIN_CHECK,
         vec![IndexDef {
           id: 1,
           unique: false,
         }],
       )?,
-      dkim: SysRecordTable::new(SysTableId::MAIL_DKIM_KEY, Vec::new())?,
+      dkim: SysRecordTable::new(sys_table_id::MAIL_DKIM_KEY, Vec::new())?,
       account: SysRecordTable::new(
-        SysTableId::MAIL_ACCOUNT,
+        sys_table_id::MAIL_ACCOUNT,
         vec![
           IndexDef {
             id: 1,
@@ -65,9 +66,9 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           },
         ],
       )?,
-      route_rule: SysRecordTable::new(SysTableId::MAIL_ROUTE_RULE, Vec::new())?,
+      route_rule: SysRecordTable::new(sys_table_id::MAIL_ROUTE_RULE, Vec::new())?,
       message: SysRecordTable::new(
-        SysTableId::MAIL_MESSAGE,
+        sys_table_id::MAIL_MESSAGE,
         vec![
           IndexDef {
             id: 1,
@@ -83,32 +84,32 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
           },
         ],
       )?,
-      attachment: SysRecordTable::new(SysTableId::MAIL_ATTACHMENT, Vec::new())?,
+      attachment: SysRecordTable::new(sys_table_id::MAIL_ATTACHMENT, Vec::new())?,
       outbox: SysRecordTable::new(
-        SysTableId::MAIL_OUTBOX,
+        sys_table_id::MAIL_OUTBOX,
         vec![IndexDef {
           id: 1,
           unique: false,
         }],
       )?,
       host_ip: SysRecordTable::new(
-        SysTableId::MAIL_HOST_IP,
+        sys_table_id::MAIL_HOST_IP,
         vec![IndexDef {
           id: 1,
           unique: true,
         }],
       )?,
-      host_health: SysRecordTable::new(SysTableId::MAIL_HOST_HEALTH, Vec::new())?,
+      host_health: SysRecordTable::new(sys_table_id::MAIL_HOST_HEALTH, Vec::new())?,
       ip_pool: SysRecordTable::new(
-        SysTableId::MAIL_IP_POOL,
+        sys_table_id::MAIL_IP_POOL,
         vec![IndexDef {
           id: 1,
           unique: true,
         }],
       )?,
-      pool_member: SysRecordTable::new(SysTableId::MAIL_IP_POOL_MEMBER, Vec::new())?,
+      pool_member: SysRecordTable::new(sys_table_id::MAIL_IP_POOL_MEMBER, Vec::new())?,
       v6_lease: SysRecordTable::new(
-        SysTableId::MAIL_V6_LEASE,
+        sys_table_id::MAIL_V6_LEASE,
         vec![IndexDef {
           id: 1,
           unique: true,
@@ -127,21 +128,21 @@ impl<S: KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     &self.obj
   }
 
-  pub(crate) fn table_of(&self, table: SysTableId) -> Option<&SysRecordTable> {
+  pub(crate) fn table_of(&self, table: TableId) -> Option<&SysRecordTable> {
     match table.get() {
-      v if v == SysTableId::MAIL_DOMAIN.get() => Some(&self.domain),
-      v if v == SysTableId::MAIL_DOMAIN_CHECK.get() => Some(&self.domain_check),
-      v if v == SysTableId::MAIL_DKIM_KEY.get() => Some(&self.dkim),
-      v if v == SysTableId::MAIL_ACCOUNT.get() => Some(&self.account),
-      v if v == SysTableId::MAIL_ROUTE_RULE.get() => Some(&self.route_rule),
-      v if v == SysTableId::MAIL_MESSAGE.get() => Some(&self.message),
-      v if v == SysTableId::MAIL_ATTACHMENT.get() => Some(&self.attachment),
-      v if v == SysTableId::MAIL_OUTBOX.get() => Some(&self.outbox),
-      v if v == SysTableId::MAIL_HOST_IP.get() => Some(&self.host_ip),
-      v if v == SysTableId::MAIL_HOST_HEALTH.get() => Some(&self.host_health),
-      v if v == SysTableId::MAIL_IP_POOL.get() => Some(&self.ip_pool),
-      v if v == SysTableId::MAIL_IP_POOL_MEMBER.get() => Some(&self.pool_member),
-      v if v == SysTableId::MAIL_V6_LEASE.get() => Some(&self.v6_lease),
+      v if v == sys_table_id::MAIL_DOMAIN.get() => Some(&self.domain),
+      v if v == sys_table_id::MAIL_DOMAIN_CHECK.get() => Some(&self.domain_check),
+      v if v == sys_table_id::MAIL_DKIM_KEY.get() => Some(&self.dkim),
+      v if v == sys_table_id::MAIL_ACCOUNT.get() => Some(&self.account),
+      v if v == sys_table_id::MAIL_ROUTE_RULE.get() => Some(&self.route_rule),
+      v if v == sys_table_id::MAIL_MESSAGE.get() => Some(&self.message),
+      v if v == sys_table_id::MAIL_ATTACHMENT.get() => Some(&self.attachment),
+      v if v == sys_table_id::MAIL_OUTBOX.get() => Some(&self.outbox),
+      v if v == sys_table_id::MAIL_HOST_IP.get() => Some(&self.host_ip),
+      v if v == sys_table_id::MAIL_HOST_HEALTH.get() => Some(&self.host_health),
+      v if v == sys_table_id::MAIL_IP_POOL.get() => Some(&self.ip_pool),
+      v if v == sys_table_id::MAIL_IP_POOL_MEMBER.get() => Some(&self.pool_member),
+      v if v == sys_table_id::MAIL_V6_LEASE.get() => Some(&self.v6_lease),
       _ => None,
     }
   }

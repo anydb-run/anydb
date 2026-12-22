@@ -1,24 +1,14 @@
 [package]
 name = "anydb_spi_tenant"
-version = "0.1.0"
+version.workspace = true
 description = "Minimal multi-tenant and multi-engine control-plane SPI contracts for anydb"
 keywords = ["anydb", "tenant", "spi", "control-plane", "engine"]
 categories = ["database"]
-
-[package.edition]
-workspace = true
-
-[package.rust-version]
-workspace = true
-
-[package.license]
-workspace = true
-
-[package.repository]
-workspace = true
-
-[package.homepage]
-workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [lints]
 workspace = true
