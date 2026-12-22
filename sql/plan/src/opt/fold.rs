@@ -7,9 +7,7 @@
 //! logic and error semantics. Date and timestamp midnight comparisons are
 //! normalized so the splitter can push a pure date filter into TiKV.
 
-use core::str::FromStr;
-
-use anydb_base::{Datum, MICRO_PER_DAY, OwnedDatum, SqlDecimal, SqlType};
+use anydb_base::{Datum, MICRO_PER_DAY, OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprNode, FuncId, eval_row};
 
 use crate::ir::{BoundValue, ExprTy, PlanIr, PlanRef, Slot};
@@ -41,26 +39,38 @@ enum Folded {
   Bound(BoundValue),
 }
 
-/// Materialize known query parameters on an execution-local plan only.
-/// Keep the shared plan parameterized so the next execution can bind new values.
+/// Bind direct predicate operands on an execution-local copy. Leave projections
+/// and parameters whose wire type differs from their storage type untouched.
 pub fn specialize_params(plan: &mut PlanIr, params: &[OwnedDatum]) {
   if params.is_empty() {
     return;
   }
-  for node in &mut plan.expr_node_li {
-    let ExprNode::Param(slot) = *node else {
+  for i in 0..plan.expr_node_li.len() {
+    let ExprNode::Binary { op, left, right } = plan.expr_node_li[i] else {
       continue;
     };
-    let Some(Slot::Param(index)) = plan.slot_li.get(slot as usize) else {
+    if !op.is_predicate() {
       continue;
-    };
-    let Some(value) = params.get(*index as usize) else {
-      continue;
-    };
-    match folded_of(value.as_datum()) {
-      Some(Folded::Node(literal)) => *node = literal,
-      Some(Folded::Bound(value)) => plan.slot_li[slot as usize] = Slot::Literal(value),
-      None => {}
+    }
+    for id in [left, right] {
+      let node = &mut plan.expr_node_li[id.index()];
+      let ExprNode::Param(slot) = *node else {
+        continue;
+      };
+      let entry = &mut plan.slot_li[slot as usize];
+      let Slot::Param(index) = *entry else { continue };
+      let Some(value) = params.get(index as usize) else {
+        continue;
+      };
+      let declared = plan.param_li[index as usize].sql_type;
+      if declared != SqlType::Unknown && value.sql_type() != Some(declared) {
+        continue;
+      }
+      match folded_of(value.as_datum()) {
+        Some(Folded::Node(literal)) => *node = literal,
+        Some(Folded::Bound(value)) => *entry = Slot::Literal(value),
+        None => {}
+      }
     }
   }
 }
@@ -73,7 +83,7 @@ fn apply_folded(plan: &mut PlanIr, policy: EvalPolicy) -> bool {
     .slot_li
     .iter()
     .map(|slot| match slot {
-      Slot::Literal(value) => literal_owned(value).unwrap_or(OwnedDatum::Null),
+      Slot::Literal(value) => value.to_datum().unwrap_or(OwnedDatum::Null),
       _ => OwnedDatum::Null,
     })
     .collect();
@@ -159,21 +169,6 @@ fn folded_of(datum: Datum<'_>) -> Option<Folded> {
     | Datum::Array(_) => return None,
   };
   Some(folded)
-}
-
-/// Converts a bound literal slot value into an owned datum for evaluation.
-///
-/// Returns `None` for a malformed slot so a damaged plan never folds an
-/// expression to a value it did not have.
-fn literal_owned(value: &BoundValue) -> Option<OwnedDatum> {
-  Some(match value {
-    BoundValue::Text(text) => OwnedDatum::Text(text.as_str().into()),
-    BoundValue::Bytea(raw) => OwnedDatum::Bytea(raw.as_slice().into()),
-    BoundValue::Numeric(text) => OwnedDatum::Numeric(SqlDecimal::from_str(text).ok()?),
-    BoundValue::Date(day) => OwnedDatum::Date(*day),
-    BoundValue::Timestamp(micro) => OwnedDatum::timestamp_micros(*micro)?,
-    BoundValue::Interval(interval) => OwnedDatum::Interval(*interval),
-  })
 }
 
 /// Whether a node already is a literal leaf that needs no rewrite.
@@ -307,7 +302,7 @@ fn node_foldable(plan: &PlanIr, id: ExprId, node: &ExprNode, out: &[bool]) -> bo
     ExprNode::Column(_) | ExprNode::SqlUdf(_) => false,
     ExprNode::Param(slot) => matches!(
       plan.slot_li.get(*slot as usize),
-      Some(Slot::Literal(value)) if literal_owned(value).is_some()
+      Some(Slot::Literal(value)) if value.to_datum().is_some()
     ),
     ExprNode::Unary { arg, .. } | ExprNode::Not(arg) => child_ok(*arg),
     ExprNode::Cast { arg, .. } => child_ok(*arg),

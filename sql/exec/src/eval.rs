@@ -5,12 +5,12 @@
 //! into a parameter lane, so the shared scalar kernel can evaluate the rest of
 //! the expression without knowing about aggregates, windows or subqueries.
 
-use core::{cell::RefCell, fmt, future::Future, str::FromStr};
+use core::{cell::RefCell, fmt, future::Future};
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
-  Datum, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlArrayBuilder, SqlDecimal, SqlType,
-  TimeoutBudget, parse_array_text,
+  Datum, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlArrayBuilder, SqlType, TimeoutBudget,
+  parse_array_text,
 };
 use anydb_engine_spi::{
   PluginAbort, PluginErr, PluginFuncDef, PluginHost, PluginRegistryView, PluginScope,
@@ -20,9 +20,8 @@ use anydb_expr::{
   EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum_mod, eval_row,
 };
 use anydb_kv_spi::KvStore;
-use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
+use anydb_plan::{PlanIr, PlanRef, Slot};
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
-use bigdecimal::BigDecimal;
 use ihash::HashMap;
 use smallvec::SmallVec;
 

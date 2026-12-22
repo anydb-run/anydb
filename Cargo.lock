@@ -774,6 +774,7 @@ name = "anydb_obj_server"
 version = "0.1.0"
 dependencies = [
  "anydb_obj_api",
+ "crc32fast",
  "hio",
  "hio_quic_plain",
  "hio_rpc",

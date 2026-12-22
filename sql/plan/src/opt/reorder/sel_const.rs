@@ -1,19 +1,15 @@
 //! Constant extraction, key encoding, and column unwrapping helpers for selectivity.
 
-use core::{cmp::Ordering, str::FromStr};
+use core::cmp::Ordering;
 
-use anydb_base::{ColId, Datum, OwnedDatum, SqlDecimal, SqlType, TableId};
+use anydb_base::{ColId, Datum, OwnedDatum, SqlType, TableId};
 use anydb_expr::{
   BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, cast_datum, eval_row,
 };
 use anydb_index::IndexKeyBuf;
 use anydb_tuple::histogram_value;
 
-use crate::{
-  catalog::StatsCatalogSpi,
-  ir::{BoundValue, PlanRef, Slot},
-  stats::frequency_key,
-};
+use crate::{catalog::StatsCatalogSpi, ir::PlanRef, stats::frequency_key};
 
 pub(super) fn effective_ndv(
   stats: &dyn StatsCatalogSpi,
@@ -192,26 +188,7 @@ pub(super) fn const_owned_datum(plan: &PlanRef<'_>, expr: ExprId) -> Option<(Own
       }
       eval_const_temporal_binary(*op, l_datum, r_datum)
     }
-    ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
-      Slot::Literal(BoundValue::Text(s)) => {
-        Some((OwnedDatum::Text(s.clone().into()), SqlType::Text))
-      }
-      Slot::Literal(BoundValue::Bytea(b)) => {
-        Some((OwnedDatum::Bytea(b.clone().into()), SqlType::Bytea))
-      }
-      Slot::Literal(BoundValue::Numeric(s)) => Some((
-        OwnedDatum::Numeric(SqlDecimal::from_str(s.trim()).ok()?),
-        SqlType::Numeric,
-      )),
-      Slot::Literal(BoundValue::Date(day)) => Some((OwnedDatum::Date(*day), SqlType::Date)),
-      Slot::Literal(BoundValue::Timestamp(micro)) => {
-        Some((OwnedDatum::timestamp_micros(*micro)?, SqlType::Timestamp))
-      }
-      Slot::Literal(BoundValue::Interval(iv)) => {
-        Some((OwnedDatum::Interval(*iv), SqlType::Interval))
-      }
-      _ => None,
-    },
+    ExprNode::Param(slot) => plan.slot_li.get(*slot as usize)?.typed_literal(),
     _ => None,
   }
 }

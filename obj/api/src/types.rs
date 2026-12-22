@@ -4,6 +4,13 @@ use core::fmt::{Display, Formatter, Result as FmtResult};
 
 use crate::error::{ObjErr, ObjResult};
 
+/// Maximum payload size accepted by single-frame small-object `put` (4 MiB).
+pub const MAX_SMALL_OBJ_BYTE: usize = 4 * 1024 * 1024;
+/// Default streaming chunk size (256 KiB).
+pub const DEFAULT_CHUNK_BYTE: usize = 256 * 1024;
+/// Hard ceiling on simultaneously in-flight streaming chunks.
+pub const MAX_INFLIGHT_CHUNKS: usize = 8;
+
 /// Identifier of one immutable erasure-coded storage pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PoolId(pub u32);
@@ -38,7 +45,10 @@ impl ObjKey {
     if raw.as_bytes().iter().any(|b| *b == 0 || *b == b'\\') {
       return Err(ObjErr::InvalidKey);
     }
-    if raw.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+    if raw
+      .split('/')
+      .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
       return Err(ObjErr::InvalidKey);
     }
     Ok(Self(raw.into()))
@@ -115,5 +125,146 @@ impl RangeSpec {
       return Err(ObjErr::InvalidRange);
     }
     Ok((self.off, end))
+  }
+}
+
+/// Opaque lexicographical pagination cursor returned by `list_page`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ListCursor(Box<str>);
+
+impl ListCursor {
+  /// Wraps a key string as an exclusive pagination cursor.
+  pub fn new(raw: impl Into<Box<str>>) -> Self {
+    Self(raw.into())
+  }
+
+  /// Borrows the cursor key text.
+  #[inline]
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
+}
+
+impl Display for ListCursor {
+  fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+    f.write_str(&self.0)
+  }
+}
+
+/// Paginated prefix listing request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPageReq {
+  /// Key prefix filter.
+  pub prefix: Box<str>,
+  /// Exclusive lower bound cursor from the previous page.
+  pub start_after: Option<ListCursor>,
+  /// Maximum number of items returned (`0` yields an empty non-truncated page).
+  pub limit: usize,
+}
+
+/// One page of lexicographically ordered object metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+  /// Page entries strictly ordered by key.
+  pub item_li: Vec<ObjMeta>,
+  /// Cursor pointing at the last entry when `truncated` is `true`.
+  pub next_cursor: Option<ListCursor>,
+  /// Whether additional matching objects remain after this page.
+  pub truncated: bool,
+}
+
+/// Header describing a bounded-window streaming upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamPutInit {
+  /// Destination object key.
+  pub key: ObjKey,
+  /// Precondition checked before atomic publish.
+  pub mode: PutMode,
+  /// Maximum bytes per chunk (`1..=MAX_SMALL_OBJ_BYTE`).
+  pub chunk_byte: usize,
+  /// Maximum in-flight unacknowledged chunks (`1..=MAX_INFLIGHT_CHUNKS`).
+  pub max_inflight: usize,
+}
+
+impl StreamPutInit {
+  /// Creates a validated default-sized streaming upload descriptor.
+  pub fn new(key: ObjKey, mode: PutMode) -> Self {
+    Self {
+      key,
+      mode,
+      chunk_byte: DEFAULT_CHUNK_BYTE,
+      max_inflight: MAX_INFLIGHT_CHUNKS,
+    }
+  }
+
+  /// Validates chunk size and in-flight window bounds.
+  pub fn validate(&self) -> ObjResult<()> {
+    if self.chunk_byte == 0 || self.chunk_byte > MAX_SMALL_OBJ_BYTE {
+      return Err(ObjErr::InvalidArg(
+        format!(
+          "chunk_byte {} outside 1..={MAX_SMALL_OBJ_BYTE}",
+          self.chunk_byte
+        )
+        .into(),
+      ));
+    }
+    if self.max_inflight == 0 || self.max_inflight > MAX_INFLIGHT_CHUNKS {
+      return Err(ObjErr::InvalidArg(
+        format!(
+          "max_inflight {} outside 1..={MAX_INFLIGHT_CHUNKS}",
+          self.max_inflight
+        )
+        .into(),
+      ));
+    }
+    Ok(())
+  }
+}
+
+/// Header describing a bounded-window streaming download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamGetReq {
+  /// Source object key.
+  pub key: ObjKey,
+  /// Optional byte subrange; `None` reads the entire object.
+  pub range: Option<RangeSpec>,
+  /// Maximum bytes per delivered chunk (`1..=MAX_SMALL_OBJ_BYTE`).
+  pub chunk_byte: usize,
+  /// Maximum in-flight chunks (`1..=MAX_INFLIGHT_CHUNKS`).
+  pub max_inflight: usize,
+}
+
+impl StreamGetReq {
+  /// Creates a full-object streaming download descriptor with default bounds.
+  pub fn new(key: ObjKey) -> Self {
+    Self {
+      key,
+      range: None,
+      chunk_byte: DEFAULT_CHUNK_BYTE,
+      max_inflight: MAX_INFLIGHT_CHUNKS,
+    }
+  }
+
+  /// Validates chunk size and in-flight window bounds.
+  pub fn validate(&self) -> ObjResult<()> {
+    if self.chunk_byte == 0 || self.chunk_byte > MAX_SMALL_OBJ_BYTE {
+      return Err(ObjErr::InvalidArg(
+        format!(
+          "chunk_byte {} outside 1..={MAX_SMALL_OBJ_BYTE}",
+          self.chunk_byte
+        )
+        .into(),
+      ));
+    }
+    if self.max_inflight == 0 || self.max_inflight > MAX_INFLIGHT_CHUNKS {
+      return Err(ObjErr::InvalidArg(
+        format!(
+          "max_inflight {} outside 1..={MAX_INFLIGHT_CHUNKS}",
+          self.max_inflight
+        )
+        .into(),
+      ));
+    }
+    Ok(())
   }
 }

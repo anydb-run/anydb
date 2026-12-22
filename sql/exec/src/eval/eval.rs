@@ -71,7 +71,9 @@ fn eval_leaf_fast(
         {
           cached.clone()
         } else {
-          literal_datum(val)
+          val
+            .to_datum()
+            .ok_or(Error::Invalid("invalid plan literal"))?
         }
       } else {
         slot_owned(entry, None, slot)?

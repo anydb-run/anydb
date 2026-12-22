@@ -61,23 +61,6 @@ impl SlotValue {
   }
 }
 
-/// Converts one bound literal into an owned datum.
-pub fn literal_datum(value: &BoundValue) -> OwnedDatum {
-  match value {
-    BoundValue::Text(text) => OwnedDatum::Text(text.clone().into()),
-    BoundValue::Bytea(raw) => OwnedDatum::Bytea(raw.clone().into()),
-    BoundValue::Numeric(text) => match BigDecimal::from_str(text) {
-      Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
-      Err(_) => OwnedDatum::Text(text.clone().into()),
-    },
-    BoundValue::Date(day) => OwnedDatum::Date(*day),
-    BoundValue::Timestamp(micro) => {
-      OwnedDatum::timestamp_micros(*micro).unwrap_or(OwnedDatum::Null)
-    }
-    BoundValue::Interval(interval) => OwnedDatum::Interval(*interval),
-  }
-}
-
 /// Resolves one runtime slot to a datum borrowed from the slot values.
 fn slot_datum<'a>(
   entry: &'a Slot,
@@ -85,7 +68,9 @@ fn slot_datum<'a>(
   slot: &'a SlotValue,
 ) -> Result<Datum<'a>> {
   match entry {
-    Slot::Literal(_) => Ok(literal.map_or(Datum::Null, OwnedDatum::as_datum)),
+    Slot::Literal(_) => literal
+      .map(OwnedDatum::as_datum)
+      .ok_or(Error::Invalid("invalid plan literal")),
     Slot::Param(id) => Ok(slot.param(*id).as_datum()),
     Slot::Aggregate(id) => Ok(
       slot
@@ -136,16 +121,15 @@ pub(crate) fn slot_aligned_param_li<'a>(
   plan: &PlanRef<'_>,
   out: &'a mut Vec<OwnedDatum>,
 ) -> Option<Vec<Datum<'a>>> {
-  let resolvable = |entry: &Slot| matches!(entry, Slot::Literal(_) | Slot::Param(_));
-  if !plan.slot_li.iter().all(resolvable) {
-    return None;
-  }
   out.clear();
-  out.extend(plan.slot_li.iter().map(|entry| match entry {
-    Slot::Literal(value) => literal_datum(value),
-    Slot::Param(id) => slot.param(*id).clone(),
-    _ => OwnedDatum::Null,
-  }));
+  out.reserve(plan.slot_li.len());
+  for entry in plan.slot_li {
+    out.push(match entry {
+      Slot::Literal(value) => value.to_datum()?,
+      Slot::Param(id) => slot.param(*id).clone(),
+      _ => return None,
+    });
+  }
   Some(out.iter().map(OwnedDatum::as_datum).collect())
 }
 

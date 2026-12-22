@@ -29,6 +29,23 @@ pub enum ObjErr {
   /// Requested byte range was empty or out of bounds.
   #[error("invalid byte range")]
   InvalidRange,
+  /// Request argument violated contract bounds.
+  #[error("invalid argument: {0}")]
+  InvalidArg(Box<str>),
+  /// Small-object unary payload exceeded [`crate::types::MAX_SMALL_OBJ_BYTE`].
+  #[error("payload too large: limit {limit} bytes, actual {actual} bytes")]
+  PayloadTooLarge {
+    /// Maximum allowed unary payload bytes.
+    limit: usize,
+    /// Actual payload size offered by caller.
+    actual: usize,
+  },
+  /// Wire protocol violation or malformed status encoding.
+  #[error("object protocol error: {0}")]
+  Protocol(Box<str>),
+  /// Streaming operation was cancelled before commit or completion.
+  #[error("object operation cancelled")]
+  Cancelled,
   /// Stored payload or block failed checksum verification.
   #[error("corrupt object data: expected crc {expected:#x}, actual {actual:#x}")]
   Corrupt {

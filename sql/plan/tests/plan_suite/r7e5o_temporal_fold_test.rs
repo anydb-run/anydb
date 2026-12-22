@@ -3,14 +3,17 @@
 use core::str::FromStr;
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, MICRO_PER_DAY, SqlDecimal, SqlType};
+use anydb_base::{ColId, MICRO_PER_DAY, OwnedDatum, SqlDecimal, SqlType};
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
 };
 use anydb_plan::{
-  BoundValue, Error as PlanError, ExprTy, OuterRef, PlanId, PlanIr, Slot, SubqueryKind,
+  BoundValue, Error as PlanError, ExprTy, OuterRef, ParamInfo, PlanId, PlanIr, Slot, SubqueryKind,
   SubqueryRef,
-  opt::{LocalExec, OptimizerPipeline, SplitterCtx, ScanPushdown, fold_constants, param_schema_hint},
+  opt::{
+    LocalExec, OptimizerPipeline, ScanPushdown, SplitterCtx, fold::specialize_params,
+    fold_constants, param_schema_hint,
+  },
 };
 
 use crate::support::{build_scan, expr, split_plan};
@@ -588,4 +591,64 @@ fn fold_pipeline_entry_point_matches_free_function() -> Result<(), Box<dyn StdEr
   assert!(OptimizerPipeline::fold_constants(&mut plan));
   assert_eq!(plan.expr_node_li[mul.index()], ExprNode::Int8(10));
   Ok(())
+}
+
+#[test]
+fn specialize_only_matching_predicate_parameters() -> Result<(), Box<dyn StdError>> {
+  let mut plan = PlanIr::new();
+  for (id, ty) in [
+    (0, SqlType::Text),
+    (1, SqlType::TimestampTz),
+    (2, SqlType::Text),
+  ] {
+    plan.param_li.push(ParamInfo {
+      id,
+      name_id: None,
+      sql_type: ty,
+      nullable: true,
+    });
+    let slot = plan.push_slot(Slot::Param(id))?;
+    let right = slot_param(&mut plan, slot, ty)?;
+    if id != 2 {
+      let left = expr(&mut plan, ExprNode::Column(id), ty)?;
+      expr(
+        &mut plan,
+        ExprNode::Binary {
+          op: BinaryOp::Eq,
+          left,
+          right,
+        },
+        BOOL_TY,
+      )?;
+    }
+  }
+  for text in ["v04%", "v05%"] {
+    let mut local = plan.clone();
+    specialize_params(
+      &mut local,
+      &[
+        OwnedDatum::Text(text.into()),
+        OwnedDatum::timestamp_micros(0).unwrap(),
+        OwnedDatum::Text("projection".into()),
+      ],
+    );
+    assert_eq!(
+      local.slot_li[0],
+      Slot::Literal(BoundValue::Text(text.into()))
+    );
+    assert_eq!(local.slot_li[1..], plan.slot_li[1..]);
+    assert_eq!(plan.slot_li[0], Slot::Param(0));
+  }
+  Ok(())
+}
+
+#[test]
+fn numeric_literals_keep_special_values() {
+  for text in ["NaN", "Infinity", "-Infinity", "123.450"] {
+    let Some(OwnedDatum::Numeric(value)) = BoundValue::Numeric(text.into()).to_datum() else {
+      panic!("lost numeric type for {text}");
+    };
+    assert_eq!(value, SqlDecimal::from_str(text).unwrap());
+  }
+  assert!(BoundValue::Numeric("x".into()).to_datum().is_none());
 }

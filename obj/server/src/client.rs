@@ -1,14 +1,21 @@
 //! Peer object-storage client with zero-serialization local short-circuit.
 
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, future::Future, time::Duration};
 
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
-use hio_rpc::{RpcClient, RpcErr};
+use anydb_obj_api::{
+  Epoch, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjListPaginated,
+  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
+};
+use crc32fast::Hasher as Crc32;
+use hio_quic_plain::PlainStream;
+use hio_rpc::{MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame, write_frame};
 use hio_trait::UdpDriver;
 
 use crate::proto::{
-  BytesResp, DeleteResp, FenceReq, FenceResp, KeyReq, ListReq, ListResp, M_DELETE, M_FENCE_EPOCH,
-  M_GET, M_HEAD, M_LIST_PREFIX, M_PUT, M_RANGE_READ, MetaMsg, PutReq, RangeReq, SVC_OBJ,
+  BytesResp, DeleteResp, FenceReq, FenceResp, GetChunkMsg, GetEndMsg, GetStreamInitMsg, KeyReq,
+  ListPageReqMsg, ListPageRespMsg, ListReq, ListResp, M_DELETE, M_FENCE_EPOCH, M_GET,
+  M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM, M_RANGE_READ, MetaMsg,
+  PutChunkMsg, PutCommitMsg, PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg,
   decode_obj_err,
 };
 
@@ -20,11 +27,12 @@ enum Target<D: UdpDriver, S> {
   },
 }
 
-/// [`ObjStore`] client routing local nodes directly without `icode` or network I/O.
+/// Object-storage client routing local nodes directly without `icode` or network I/O.
 pub struct PeerObjClient<D: UdpDriver, S> {
   target: Target<D, S>,
   short_circuit_cnt: Cell<u64>,
   remote_rpc_cnt: Cell<u64>,
+  peak_inflight: Cell<usize>,
 }
 
 impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
@@ -34,6 +42,7 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
       target: Target::Local(store),
       short_circuit_cnt: Cell::new(0),
       remote_rpc_cnt: Cell::new(0),
+      peak_inflight: Cell::new(0),
     }
   }
 
@@ -43,6 +52,7 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
       target: Target::Remote { client, timeout },
       short_circuit_cnt: Cell::new(0),
       remote_rpc_cnt: Cell::new(0),
+      peak_inflight: Cell::new(0),
     }
   }
 
@@ -55,10 +65,21 @@ impl<D: UdpDriver + 'static, S: ObjStore> PeerObjClient<D, S> {
   pub fn remote_rpc_cnt(&self) -> u64 {
     self.remote_rpc_cnt.get()
   }
+
+  /// Peak simultaneously in-flight chunks observed on streaming calls.
+  pub fn peak_inflight(&self) -> usize {
+    self.peak_inflight.get()
+  }
 }
 
 impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
   async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+    if data.len() > MAX_SMALL_OBJ_BYTE {
+      return Err(ObjErr::PayloadTooLarge {
+        limit: MAX_SMALL_OBJ_BYTE,
+        actual: data.len(),
+      });
+    }
     match &self.target {
       Target::Local(s) => {
         self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
@@ -203,6 +224,326 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
       }
     }
   }
+}
+
+impl<D: UdpDriver + 'static, S: ObjListPaginated> ObjListPaginated for PeerObjClient<D, S> {
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    match &self.target {
+      Target::Local(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.list_page(req).await
+      }
+      Target::Remote { client, timeout } => {
+        self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+        let msg = ListPageReqMsg {
+          prefix: req.prefix.as_ref().to_owned(),
+          start_after: req.start_after.as_ref().map(|c| c.as_str().to_owned()),
+          limit: req.limit as u32,
+        };
+        let resp: ListPageRespMsg = client
+          .unary(SVC_OBJ, M_LIST_PAGE, &msg, Some(*timeout))
+          .await
+          .map_err(map_err)?;
+        let mut item_li = Vec::with_capacity(resp.item_li.len());
+        for m in resp.item_li {
+          item_li.push(m.into_meta()?);
+        }
+        Ok(ListPage {
+          item_li,
+          next_cursor: resp.next_cursor.map(ListCursor::new),
+          truncated: resp.truncated,
+        })
+      }
+    }
+  }
+}
+
+impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient<D, S> {
+  async fn put_stream<F, Fut>(
+    &self,
+    init: StreamPutInit,
+    mut next_chunk: F,
+  ) -> ObjResult<ObjMeta>
+  where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ObjResult<Option<Vec<u8>>>>,
+  {
+    init.validate()?;
+    match &self.target {
+      Target::Local(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.put_stream(init, next_chunk).await
+      }
+      Target::Remote { client, .. } => {
+        self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+        let mut stream = client.open_stream().map_err(map_err)?;
+        let init_msg = PutStreamInitMsg::from_args(
+          &init.key,
+          &init.mode,
+          init.chunk_byte,
+          init.max_inflight,
+        );
+        write_item(&mut stream, M_PUT_STREAM, &init_msg, false).await?;
+
+        let first = read_frame(&mut stream)
+          .await
+          .map_err(map_err)?
+          .ok_or_else(|| ObjErr::Protocol("put_stream closed awaiting initial credit".into()))?;
+        let mut credit = match first.kind {
+          MsgKind::RespErr => {
+            return Err(decode_obj_err(
+              first.err_code,
+              &String::from_utf8_lossy(&first.payload),
+            ));
+          }
+          MsgKind::StreamItem => {
+            let msg: StreamCreditMsg = decode_msg(&first.payload).map_err(map_err)?;
+            let granted = (msg.grant as usize).min(init.max_inflight);
+            if granted == 0 {
+              return Err(ObjErr::Protocol("zero initial credit in put_stream".into()));
+            }
+            granted
+          }
+          _ => return Err(ObjErr::Protocol("unexpected put_stream init response".into())),
+        };
+
+        let mut inflight = 0_usize;
+        let mut seq = 0_u64;
+        let mut total_bytes = 0_u64;
+        let mut hasher = Crc32::new();
+
+        loop {
+          while credit == 0 {
+            let ctrl = read_frame(&mut stream)
+              .await
+              .map_err(map_err)?
+              .ok_or_else(|| ObjErr::Protocol("put_stream closed awaiting credit".into()))?;
+            match ctrl.kind {
+              MsgKind::RespErr => {
+                return Err(decode_obj_err(
+                  ctrl.err_code,
+                  &String::from_utf8_lossy(&ctrl.payload),
+                ));
+              }
+              MsgKind::StreamItem => {
+                let msg: StreamCreditMsg = decode_msg(&ctrl.payload).map_err(map_err)?;
+                if msg.grant == 0 {
+                  return Err(ObjErr::Protocol("zero credit grant in put_stream".into()));
+                }
+                let g = msg.grant as usize;
+                inflight = inflight.saturating_sub(g);
+                credit = (credit + g).min(init.max_inflight);
+              }
+              _ => return Err(ObjErr::Protocol("unexpected put_stream control frame".into())),
+            }
+          }
+
+          match next_chunk().await {
+            Ok(Some(data)) => {
+              if data.len() > init.chunk_byte {
+                let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+                return Err(ObjErr::InvalidArg(
+                  format!(
+                    "chunk len {} exceeds chunk_byte {}",
+                    data.len(),
+                    init.chunk_byte
+                  )
+                  .into(),
+                ));
+              }
+              total_bytes += data.len() as u64;
+              hasher.update(&data);
+              write_item(
+                &mut stream,
+                M_PUT_STREAM,
+                &PutChunkMsg { seq, data },
+                false,
+              )
+              .await?;
+              seq += 1;
+              credit -= 1;
+              inflight += 1;
+              if inflight > self.peak_inflight.get() {
+                self.peak_inflight.set(inflight);
+              }
+            }
+            Ok(None) => {
+              let commit = PutCommitMsg {
+                total_bytes,
+                chunk_cnt: seq,
+                crc32c: hasher.finalize(),
+              };
+              let payload = encode_msg(&commit).map_err(map_err)?;
+              write_frame(
+                &mut stream,
+                &RpcFrame {
+                  kind: MsgKind::StreamEnd,
+                  service_id: SVC_OBJ,
+                  method_id: M_PUT_STREAM,
+                  err_code: 0,
+                  deadline_ms: None,
+                  hlc_ms: None,
+                  payload,
+                },
+                true,
+              )
+              .await
+              .map_err(map_err)?;
+              break;
+            }
+            Err(err) => {
+              let _ = client.cancel(&mut stream, SVC_OBJ, M_PUT_STREAM).await;
+              return Err(err);
+            }
+          }
+        }
+
+        loop {
+          let resp = read_frame(&mut stream)
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| ObjErr::Protocol("put_stream closed awaiting commit ack".into()))?;
+          match resp.kind {
+            MsgKind::StreamItem => {
+              // Drain credit frames already in flight before the final commit response.
+              let msg: StreamCreditMsg = decode_msg(&resp.payload).map_err(map_err)?;
+              if msg.grant == 0 {
+                return Err(ObjErr::Protocol("zero credit grant in put_stream".into()));
+              }
+              inflight = inflight.saturating_sub(msg.grant as usize);
+            }
+            MsgKind::RespOk => {
+              let meta: MetaMsg = decode_msg(&resp.payload).map_err(map_err)?;
+              return meta.into_meta();
+            }
+            MsgKind::RespErr => {
+              return Err(decode_obj_err(
+                resp.err_code,
+                &String::from_utf8_lossy(&resp.payload),
+              ));
+            }
+            _ => {
+              return Err(ObjErr::Protocol(
+                "unexpected put_stream commit response".into(),
+              ));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  async fn get_stream<F, Fut>(&self, req: StreamGetReq, mut on_chunk: F) -> ObjResult<u64>
+  where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: Future<Output = ObjResult<()>>,
+  {
+    req.validate()?;
+    match &self.target {
+      Target::Local(s) => {
+        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
+        s.get_stream(req, on_chunk).await
+      }
+      Target::Remote { client, .. } => {
+        self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
+        let mut stream = client.open_stream().map_err(map_err)?;
+        let (has_range, off, len) = match req.range {
+          Some(r) => (true, r.off, r.len),
+          None => (false, 0, 0),
+        };
+        let init_msg = GetStreamInitMsg {
+          key: req.key.as_str().to_owned(),
+          has_range,
+          off,
+          len,
+          chunk_byte: req.chunk_byte as u32,
+          max_inflight: req.max_inflight as u8,
+        };
+        write_item(&mut stream, M_GET_STREAM, &init_msg, false).await?;
+
+        let credit_batch = (req.max_inflight / 2).max(1);
+        let mut expected_seq = 0_u64;
+        let mut total_bytes = 0_u64;
+        let mut unacked = 0_usize;
+
+        loop {
+          let frame = read_frame(&mut stream)
+            .await
+            .map_err(map_err)?
+            .ok_or_else(|| ObjErr::Protocol("get_stream closed before end".into()))?;
+          match frame.kind {
+            MsgKind::RespErr => {
+              return Err(decode_obj_err(
+                frame.err_code,
+                &String::from_utf8_lossy(&frame.payload),
+              ));
+            }
+            MsgKind::StreamItem => {
+              let msg: GetChunkMsg = decode_msg(&frame.payload).map_err(map_err)?;
+              if msg.seq != expected_seq {
+                let _ = client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
+                return Err(ObjErr::Protocol(
+                  format!("get_stream seq mismatch: expected {expected_seq}, got {}", msg.seq)
+                    .into(),
+                ));
+              }
+              expected_seq += 1;
+              total_bytes += msg.data.len() as u64;
+              if let Err(err) = on_chunk(msg.data).await {
+                let _ = client.cancel(&mut stream, SVC_OBJ, M_GET_STREAM).await;
+                return Err(err);
+              }
+              unacked += 1;
+              if unacked >= credit_batch {
+                write_item(
+                  &mut stream,
+                  M_GET_STREAM,
+                  &StreamCreditMsg {
+                    grant: unacked as u32,
+                  },
+                  false,
+                )
+                .await?;
+                unacked = 0;
+              }
+            }
+            MsgKind::StreamEnd => {
+              let end: GetEndMsg = decode_msg(&frame.payload).map_err(map_err)?;
+              if end.total_bytes != total_bytes || end.chunk_cnt != expected_seq {
+                return Err(ObjErr::Protocol("get_stream end integrity mismatch".into()));
+              }
+              return Ok(total_bytes);
+            }
+            _ => return Err(ObjErr::Protocol("unexpected get_stream frame kind".into())),
+          }
+        }
+      }
+    }
+  }
+}
+
+async fn write_item<D: UdpDriver + 'static, T: icode::Encode>(
+  stream: &mut PlainStream<D>,
+  method_id: u32,
+  msg: &T,
+  finish: bool,
+) -> ObjResult<()> {
+  let payload = encode_msg(msg).map_err(map_err)?;
+  write_frame(
+    stream,
+    &RpcFrame {
+      kind: MsgKind::StreamItem,
+      service_id: SVC_OBJ,
+      method_id,
+      err_code: 0,
+      deadline_ms: None,
+      hlc_ms: None,
+      payload,
+    },
+    finish,
+  )
+  .await
+  .map_err(map_err)
 }
 
 fn map_err(err: RpcErr) -> ObjErr {

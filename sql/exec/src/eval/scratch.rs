@@ -58,7 +58,7 @@ impl EvalScratch {
     self.literal_li.reserve(plan.slot_li.len());
     for entry in plan.slot_li {
       self.literal_li.push(match entry {
-        Slot::Literal(value) => Some(literal_datum(value)),
+        Slot::Literal(value) => value.to_datum(),
         _ => None,
       });
     }

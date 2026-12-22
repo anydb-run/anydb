@@ -6,9 +6,7 @@
 //! `batch_get` lookup) against `TableScan` and single-index paths, and attaches
 //! an [`IndexMergePlan`] side-table entry onto the carrier [`ScanNode`].
 
-use anydb_base::{
-  ColId, Datum, HandleKind, KeyBound, KeyRange, OwnedDatum, SqlType, TableId, strinc,
-};
+use anydb_base::{ColId, HandleKind, KeyBound, KeyRange, OwnedDatum, SqlType, TableId, strinc};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprNode, UnaryOp, cast_datum};
 use anydb_index::{IndexKeyBuf, encode_key_col_into, index_prefix};
@@ -17,9 +15,7 @@ use ihash::HashMap;
 
 use crate::{
   catalog::{CatalogView, SchemaSnapshot, StatsCatalogSpi, TableSnapshot},
-  ir::{
-    BoundValue, IndexMergeBranch, IndexMergePlan, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, Slot,
-  },
+  ir::{IndexMergeBranch, IndexMergePlan, PlanId, PlanIr, PlanNode, PlanRef, ScanNode},
   opt::{
     index::{
       AccessPath, AccessProbe, IndexMergeBranchChoice, IndexPredicate, IndexProbe, OrBranchProbe,

@@ -224,30 +224,7 @@ pub(super) fn eval_literal_datum(
         _ => None,
       }
     }
-    ExprNode::Param(slot) => {
-      let entry = plan.slot_li.get(*slot as usize)?;
-      let ctx = EvalCtx::new(&[], &[]);
-      match entry {
-        Slot::Literal(BoundValue::Text(s)) => {
-          Some((OwnedDatum::Text(s.clone().into()), SqlType::Text))
-        }
-        Slot::Literal(BoundValue::Bytea(b)) => {
-          Some((OwnedDatum::Bytea(b.clone().into()), SqlType::Bytea))
-        }
-        Slot::Literal(BoundValue::Numeric(s)) => {
-          let casted = cast_datum(Datum::Text(s.as_str()), SqlType::Numeric, &ctx).ok()?;
-          Some((OwnedDatum::from(casted), SqlType::Numeric))
-        }
-        Slot::Literal(BoundValue::Date(day)) => Some((OwnedDatum::Date(*day), SqlType::Date)),
-        Slot::Literal(BoundValue::Timestamp(micro)) => {
-          Some((OwnedDatum::timestamp_micros(*micro)?, SqlType::Timestamp))
-        }
-        Slot::Literal(BoundValue::Interval(interval)) => {
-          Some((OwnedDatum::Interval(*interval), SqlType::Interval))
-        }
-        _ => None,
-      }
-    }
+    ExprNode::Param(slot) => plan.slot_li.get(*slot as usize)?.typed_literal(),
     ExprNode::Cast { arg, to, type_mod } => {
       if *type_mod >= 0 {
         return None;

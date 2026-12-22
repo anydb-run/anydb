@@ -101,6 +101,8 @@ Overloading resolution order is exact match, binary compatibility, implicit-conv
 
 Numeric equality queries first look up high-frequency keys, and if there is a miss, then look up the frequency summary. The total weight of the summary must equal the number of non-null samples for that column. Text range and prefix queries read the ordered key histogram. Compressed representative keys may merge the weights of adjacent keys, so point lookups cannot treat them as exact frequencies.
 
+The planner and executor read the same kind of literal through `BoundValue::to_datum`. `NaN`, `Infinity`, and `-Infinity` preserve their numeric types. When using statistics, replace only the parameters that directly participate in comparisons in the plan copy for this execution. Parameters whose declared type differs from their actual stored type retain their original bindings to avoid losing information such as time zones.
+
 Join enumeration selects dynamic programming or a greedy algorithm based on the number of tables. Equi-joins choose merge join or hash join based on index ordering, and non-equi joins use nested loops.
 
 ## Plan Cache

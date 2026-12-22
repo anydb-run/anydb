@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use anydb_base::{SqlInterval, SqlType, TableId, write_date, write_timestamp};
+use anydb_base::{OwnedDatum, SqlInterval, SqlType, TableId, write_date, write_timestamp};
 use hipstr::LocalHipStr;
 
 /// Index of one plan node.
@@ -42,6 +42,18 @@ pub enum BoundValue {
 }
 
 impl BoundValue {
+  /// Decodes the same typed value for folding, cost estimation and execution.
+  pub fn to_datum(&self) -> Option<OwnedDatum> {
+    Some(match self {
+      Self::Text(text) => OwnedDatum::Text(text.as_str().into()),
+      Self::Bytea(raw) => OwnedDatum::Bytea(raw.as_slice().into()),
+      Self::Numeric(text) => OwnedDatum::Numeric(text.trim().parse().ok()?),
+      Self::Date(day) => OwnedDatum::Date(*day),
+      Self::Timestamp(micro) => OwnedDatum::timestamp_micros(*micro)?,
+      Self::Interval(interval) => OwnedDatum::Interval(*interval),
+    })
+  }
+
   /// Renders the literal as the text the TiKV codec compares.
   pub fn text(&self) -> String {
     match self {
@@ -136,6 +148,17 @@ pub enum Slot {
   Window(u32),
   /// Subquery result.
   Subquery(SubqueryRef),
+}
+
+impl Slot {
+  pub(crate) fn typed_literal(&self) -> Option<(OwnedDatum, SqlType)> {
+    let Self::Literal(value) = self else {
+      return None;
+    };
+    let datum = value.to_datum()?;
+    let ty = datum.sql_type()?;
+    Some((datum, ty))
+  }
 }
 
 /// Static type and nullability of one bound expression.
