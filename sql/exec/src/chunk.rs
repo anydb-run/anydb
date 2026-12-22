@@ -398,8 +398,15 @@ impl DataChunk {
   }
 
   /// Iterates over the selected rows in order, rendering one at a time.
+  ///
+  /// Every index below [`Self::row_len`] maps to a physical row, so no row can
+  /// be missing and no placeholder is needed.
   pub fn row_iter(&self) -> impl Iterator<Item = DataRow> + '_ {
-    (0..self.row_len()).map(|row| self.row(row).unwrap_or_default())
+    (0..self.row_len()).map(|row| {
+      let mut out = Vec::with_capacity(self.col_li.len());
+      self.fill_row(row, &mut out);
+      out
+    })
   }
 
   /// Gathers the selected rows at `row_li` into a new batch.

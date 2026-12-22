@@ -3,6 +3,7 @@
 use core::{
   cell::RefCell,
   future::Future,
+  mem,
   pin::Pin,
   task::{Context, Poll, Waker},
 };
@@ -79,7 +80,7 @@ pub(crate) struct SyncWaiter {
 /// Transitions a waiter slot to `Done(res)` and wakes its stored waker outside borrows.
 pub(crate) fn take_done_waker(slot: &Rc<RefCell<SyncSlotState>>, res: LsmResult<u64>) -> Option<Waker> {
   let mut st = slot.borrow_mut();
-  let prev = core::mem::replace(&mut *st, SyncSlotState::Done(res));
+  let prev = mem::replace(&mut *st, SyncSlotState::Done(res));
   match prev {
     SyncSlotState::Queued { waker } | SyncSlotState::InFlight { waker } => waker,
     SyncSlotState::Done(_) | SyncSlotState::Cancelled => None,

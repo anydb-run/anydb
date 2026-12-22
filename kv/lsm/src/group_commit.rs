@@ -16,7 +16,10 @@ use std::{
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord};
 use anydb_obj_api::{ObjStore, PutMode};
-use hio::time::{Sleep, sleep, try_now_ns};
+use hio::{
+  time::{Sleep, sleep, try_now_ns},
+  yield_now,
+};
 
 use crate::{
   config::LsmCfg,
@@ -475,14 +478,15 @@ pub(crate) async fn submit_sync_write<O: ObjStore>(
     };
     if become_leader {
       run_group_commit_leader(inner).await;
-    } else if let Some(res) = SyncSlotFut {
-      inner: Rc::clone(inner),
-      slot: Rc::clone(&slot),
-    }
-    .await
-    {
-      cancel_guard.finished = true;
-      return res;
+    } else {
+      let fut = SyncSlotFut {
+        inner: Rc::clone(inner),
+        slot: Rc::clone(&slot),
+      };
+      if let Some(res) = fut.await {
+        cancel_guard.finished = true;
+        return res;
+      }
     }
   }
 }
@@ -507,8 +511,12 @@ pub(crate) async fn run_group_commit_leader<O: ObjStore>(inner: &Rc<Inner<O>>) {
     };
 
     if should_coalesce {
-      // Allow same-turn concurrent writes to enqueue into one group commit.
-      YieldOnce(false).await;
+      // Allow same-turn concurrent writes to enqueue into one group commit (FIFO past LIFO slot).
+      if try_now_ns().is_ok() {
+        yield_now().await;
+      } else {
+        YieldOnce(false).await;
+      }
       let wait_ms = inner.cfg.wal_group_flush_interval_ms;
       let still_wait = wait_ms > 0 && try_now_ns().is_ok() && {
         let st = inner.state.borrow();

@@ -179,12 +179,18 @@ impl ObjListPaginated for FaultObjStore {
   }
 }
 
-fn poll_once_and_cancel<F: Future>(fut: F) {
+fn poll_until_suspended_and_cancel<F: Future>(fut: F, max_polls: usize) {
   let waker = Waker::noop();
   let mut cx = Context::from_waker(waker);
   let mut pinned = pin!(fut);
-  let poll = pinned.as_mut().poll(&mut cx);
-  assert!(poll.is_pending(), "expected future to suspend for cancel");
+  for _ in 0..max_polls {
+    let poll = pinned.as_mut().poll(&mut cx);
+    assert!(poll.is_pending(), "expected future to suspend for cancel");
+  }
+}
+
+fn poll_once_and_cancel<F: Future>(fut: F) {
+  poll_until_suspended_and_cancel(fut, 1);
 }
 
 async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache) {
@@ -275,12 +281,15 @@ async fn k02_wal_fault_and_cancel_atomicity() {
   assert_eq!(e1.get(b"bad1").await.unwrap(), None);
   assert_eq!(e1.next_seq(), 2);
 
-  // SyncWal cancel before commit stays invisible.
+  // SyncWal cancel before commit stays invisible (2 polls step past 1-tick coalesce yield).
   obj.inject(TargetKind::Wal, FaultMode::Pending);
-  poll_once_and_cancel(e1.write_batch(
-    vec![WalOp::put(b"bad2".to_vec(), b"y".to_vec())],
-    Some(DurabilityMode::SyncWal),
-  ));
+  poll_until_suspended_and_cancel(
+    e1.write_batch(
+      vec![WalOp::put(b"bad2".to_vec(), b"y".to_vec())],
+      Some(DurabilityMode::SyncWal),
+    ),
+    2,
+  );
   assert_eq!(e1.get(b"bad2").await.unwrap(), None);
   assert_eq!(e1.next_seq(), 2);
 
