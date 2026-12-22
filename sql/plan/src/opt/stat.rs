@@ -17,7 +17,7 @@ use ord_histogram::{Histogram as KeyHistogram, Ranked, retain_frequent};
 
 use crate::{
   opt::{keyrange::like_key_bounds, pipeline::DEFAULT_POINT_SELECTIVITY},
-  stats::frequency_key,
+  stats::{FREQ_DEPTH, FREQ_WIDTH, frequency_key},
 };
 
 /// Number of frequent keys retained in byte-sample statistics.
@@ -83,16 +83,16 @@ impl TopN {
 /// Canonical byte key of one float value.
 ///
 /// `-0.0` compares equal to `0.0`, so both must hash to the same counter row.
-fn cms_key(value: f64) -> [u8; 8] {
+pub fn numeric_key(value: f64) -> [u8; 8] {
   (value + 0.0).to_be_bytes()
 }
 
 /// Add each distinct finite number once using its full run length.
-pub fn numeric_frequencies(sorted: &[f64]) -> (u64, Sketch<2048, 4>) {
+pub fn numeric_frequencies(sorted: &[f64]) -> (u64, Sketch<FREQ_WIDTH, FREQ_DEPTH>) {
   let mut sketch = Sketch::default();
   let mut ndv = 0;
   for run in sorted.chunk_by(|a, b| a == b) {
-    sketch.add(&cms_key(run[0]), run.len() as u64);
+    sketch.add(&numeric_key(run[0]), run.len() as u64);
     ndv += 1;
   }
   (ndv, sketch)
@@ -127,7 +127,7 @@ pub struct ColumnStat {
   /// scattered and costs a full row fetch per hit.
   pub correlation: f64,
   /// Frequency sketch for equality estimates.
-  pub sketch: Option<Sketch<2048, 4>>,
+  pub sketch: Option<Sketch<FREQ_WIDTH, FREQ_DEPTH>>,
 }
 
 impl ColumnStat {
@@ -227,11 +227,32 @@ impl ColumnStat {
     }
   }
 
+  /// Include decoded payloads even when the stored representation is compact.
+  pub(crate) fn heap_bytes(&self) -> usize {
+    let numeric = self
+      .histogram
+      .as_ref()
+      .map_or(0, |h| size_of_val(h.bucket_li()));
+    let ordered = self.byte_histogram.as_ref().map_or(0, |h| {
+      size_of_val(h.buckets())
+        + h
+          .buckets()
+          .iter()
+          .map(|b| b.lower.capacity() + b.upper.capacity())
+          .sum::<usize>()
+    });
+    let top = self.top_n.as_ref().map_or(0, |t| {
+      size_of_val(t.item_li.as_slice()) + t.item_li.iter().map(|(k, _)| k.capacity()).sum::<usize>()
+    });
+    let counters = usize::from(self.sketch.is_some()) * FREQ_WIDTH * FREQ_DEPTH * size_of::<u32>();
+    numeric + ordered + top + counters
+  }
+
   /// Estimated fraction of rows equal to `value`.
   pub fn selectivity_eq(&self, value: f64) -> f64 {
     let non_null = 1.0 - self.null_frac;
     if let Some(sketch) = &self.sketch {
-      let hits = sketch.estimate(&cms_key(value));
+      let hits = sketch.estimate(&numeric_key(value));
       if hits != 0 {
         return non_null * f64::from(hits) / sketch.total() as f64;
       }
@@ -260,9 +281,8 @@ impl ColumnStat {
 
   /// Estimated fraction of rows equal to `key`.
   ///
-  /// `TopN` wins for a retained heavy hitter; otherwise the byte histogram
-  /// averages the value over its bucket, and a column without a byte
-  /// histogram falls back to the uniform `1 / ndv` estimate.
+  /// Prefer the original frequency. A compacted range representative can
+  /// absorb several keys and must never be used as a point frequency.
   pub fn selectivity_eq_bytes(&self, key: &[u8]) -> f64 {
     let non_null = 1.0 - self.null_frac;
     self

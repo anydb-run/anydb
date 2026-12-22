@@ -1,3 +1,7 @@
+use core::{convert::identity, iter::once, mem::take};
+
+use anydb_index::index_key_order_preserving;
+use anydb_plan::opt::stat::numeric_key;
 use anydb_tuple::histogram_value;
 
 /// Merge local responses. Keep all reported candidates until the final ranking.
@@ -20,10 +24,25 @@ pub fn merge_analyze_responses(
   if iter.len() == 0 {
     return Ok(acc);
   }
+  // Only reconstruct a small partition when a peer has a distribution to merge.
+  let mut shape = vec![None; acc.column_li.len()];
+  for resp in once(&acc).chain(iter.as_slice()) {
+    for (target, col) in shape.iter_mut().zip(&resp.column_li) {
+      match col.distribution {
+        Distribution::None => {}
+        Distribution::Numeric(_) => *target = Some(true),
+        Distribution::Ordered { .. } => *target = Some(false),
+      }
+    }
+  }
   let mut freq_li: Vec<HashMap<Vec<u8>, u64>> = acc
     .column_li
     .iter_mut()
-    .map(|col| col.mcv_li.drain(..).collect())
+    .zip(&shape)
+    .map(|(col, &numeric)| {
+      complete_partition(col, numeric);
+      col.mcv_li.drain(..).collect()
+    })
     .collect();
   for resp in iter {
     if acc.table_id != resp.table_id || acc.column_li.len() != resp.column_li.len() {
@@ -33,15 +52,17 @@ pub fn merge_analyze_responses(
       .row_cnt
       .checked_add(resp.row_cnt)
       .ok_or(Error::Analyze("row count overflow"))?;
-    for ((left, right), freq) in acc
+    for (((left, mut right), freq), &numeric) in acc
       .column_li
       .iter_mut()
       .zip(resp.column_li)
       .zip(&mut freq_li)
+      .zip(&shape)
     {
       if left.column_id != right.column_id {
         return Err(Error::Analyze("inconsistent partition column"));
       }
+      complete_partition(&mut right, numeric);
       let non_null = left.row_cnt - left.null_cnt;
       if non_null == 0 {
         left.distribution = right.distribution;
@@ -85,8 +106,12 @@ pub fn merge_analyze_responses(
     }
   }
   for (col, freq) in acc.column_li.iter_mut().zip(freq_li) {
-    col.mcv_li = freq.into_iter().collect();
-    retain_frequent(&mut col.mcv_li, MCV_CNT);
+    // A candidate absent from another partition's truncated list is only a
+    // lower bound. Prefer full merged weights over partial top counts.
+    if matches!(col.distribution, Distribution::None) {
+      col.mcv_li = freq.into_iter().collect();
+      retain_frequent(&mut col.mcv_li, MCV_CNT);
+    }
     if let Distribution::Ordered { counts, error } = &mut col.distribution {
       counts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
       counts.dedup_by(|next, prev| {
@@ -96,15 +121,46 @@ pub fn merge_analyze_responses(
         prev.1 += next.1;
         true
       });
-      col.distribution = ordered(
-        std::mem::take(counts),
-        plan.bucket_cnt,
-        *error,
-        std::convert::identity,
-      );
+      if *error == 0 {
+        col.mcv_li = top_keys(counts);
+      }
+      col.distribution = ordered(take(counts), plan.bucket_cnt, *error, identity);
     }
   }
   Ok(acc)
+}
+
+fn complete_partition(col: &mut AnalyzeColumnResp, numeric: Option<bool>) {
+  let Some(numeric) = numeric else { return };
+  if !matches!(col.distribution, Distribution::None)
+    || col.mcv_li.is_empty()
+    || col.mcv_li.iter().map(|(_, n)| n).sum::<u64>() != col.row_cnt - col.null_cnt
+  {
+    return;
+  }
+  if numeric {
+    // The complete small side is already weighted. Decode each key once.
+    let mut sketch = freq_sketch::Sketch::default();
+    for (key, n) in &col.mcv_li {
+      let mut raw = key.as_slice();
+      let Some(value) = decode_key(&mut raw).ok().and_then(key_datum_f64) else {
+        return;
+      };
+      sketch.add(&numeric_key(value), *n);
+    }
+    col.distribution = Distribution::Numeric(sketch);
+  } else {
+    col.distribution = Distribution::Ordered {
+      counts: col.mcv_li.clone(),
+      error: 0,
+    };
+  }
+}
+
+fn top_keys<K: AsRef<[u8]>>(counts: &[(K, u64)]) -> Vec<(Vec<u8>, u64)> {
+  let mut top: Vec<_> = counts.iter().map(|(k, n)| (k.as_ref(), *n)).collect();
+  retain_frequent(&mut top, MCV_CNT);
+  top.into_iter().map(|(k, n)| (k.to_vec(), n)).collect()
 }
 
 // Reserve a bounded amount of space per column even for very long keys.
@@ -171,6 +227,7 @@ impl<K: AsRef<[u8]> + Hash + Ord> ColStatAcc<K> {
   fn finish(
     mut self,
     column_id: i64,
+    kind: SqlType,
     row_cnt: u64,
     bucket_cnt: NonZeroUsize,
     into_key: impl Fn(K) -> Vec<u8>,
@@ -181,31 +238,40 @@ impl<K: AsRef<[u8]> + Hash + Ord> ColStatAcc<K> {
       self.num_li.sort_unstable_by(f64::total_cmp);
       Histogram::from_sorted(&self.num_li, bucket_cnt)
     });
-    let (distribution, mcv_li) = if freq_li.len() > MCV_CNT && self.num_li.is_empty() {
-      // Select the exact heavy hitters before compacting the ordered sample.
-      freq_li.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-      let mut top: Vec<_> = freq_li.iter().map(|(k, n)| (k.as_ref(), *n)).collect();
-      retain_frequent(&mut top, MCV_CNT);
-      let top = top.into_iter().map(|(k, n)| (k.to_vec(), n)).collect();
-      (ordered(freq_li, bucket_cnt, 0, into_key), top)
-    } else {
-      let distribution = if freq_li.len() > MCV_CNT
-        && self.num_li.len() as u64 == non_null
-        && freq_li.len() < self.num_li.len()
-      {
-        Distribution::Numeric(numeric_frequencies(&self.num_li).1)
+    // Wide integers, timestamps and decimals can alias after projection to f64.
+    let numeric = matches!(
+      kind,
+      SqlType::Int1
+        | SqlType::Int2
+        | SqlType::Int4
+        | SqlType::Uint1
+        | SqlType::Uint2
+        | SqlType::Uint4
+        | SqlType::Float4
+        | SqlType::Float8
+    ) && self.num_li.len() as u64 == non_null;
+    let (distribution, mcv_li) =
+      if freq_li.len() > MCV_CNT && !numeric && index_key_order_preserving(kind) {
+        // Select the exact heavy hitters before compacting the ordered sample.
+        freq_li.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let top = top_keys(&freq_li);
+        (ordered(freq_li, bucket_cnt, 0, into_key), top)
       } else {
-        Distribution::None
+        let distribution =
+          if freq_li.len() > MCV_CNT && numeric && freq_li.len() < self.num_li.len() {
+            Distribution::Numeric(numeric_frequencies(&self.num_li).1)
+          } else {
+            Distribution::None
+          };
+        retain_frequent(&mut freq_li, MCV_CNT);
+        (
+          distribution,
+          freq_li
+            .into_iter()
+            .map(|(key, n)| (into_key(key), n))
+            .collect(),
+        )
       };
-      retain_frequent(&mut freq_li, MCV_CNT);
-      (
-        distribution,
-        freq_li
-          .into_iter()
-          .map(|(key, n)| (into_key(key), n))
-          .collect(),
-      )
-    };
     let ndv = self.sketch.ndv();
     AnalyzeColumnResp {
       column_id,

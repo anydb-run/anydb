@@ -14,6 +14,8 @@ cancellation and statement/transaction deadlines.
 - [Usage](#usage)
 - [Operators](#operators)
 - [Boundaries](#boundaries)
+- [Collecting column statistics](#collecting-column-statistics)
+- [Import and export](#import-and-export)
 - [Usage](#usage)
 - [Operators](#operators)
 - [Boundaries](#boundaries)
@@ -78,9 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `TableSampleExec` intersects each `LocalRegionCache` boundary with the table
   range before stripping the keyspace prefix; `REGIONS()` reads one row per
   region, `BERNOULLI` and `SYSTEM` sample rows or whole regions.
-- `AnalyzeExec` builds the native `REQ_TYPE_ANALYZE` request with
-  `internal_stats` accounting and `not_fill_cache`, then publishes histogram
-  and FM-sketch statistics into `SYS_STATS`.
+- `AnalyzeExec` samples local table or index rows and publishes histograms, distinct estimates and frequent keys to `SYS_STATS`.
 - `CopyFromExec` parses text and CSV rows incrementally, including quoted
   multiline fields and doubled quotes, and uses pipelined flushes only for
   optimistic, lock-free and savepoint-free transactions.
@@ -96,12 +96,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   Mode A scope prefixes and pessimistic locks; every TiKV, KV and lock-wait
   await is raced against cancellation and the deadline.
 
+- Cross-core scheduling lives in the `parallel` module: topology creates one
+  bounded `hio::chan::mpmc` request queue and one `hio_mesh::inbox_channel`
+  cancel and reply channel per SQL worker core, coordinators hold a
+  `ParallelClient`, and every worker runs a resident `ParallelWorker`. `HashAgg`
+  goes parallel once an input batch reaches `PARALLEL_MIN_ROWS` and a peer core
+  exists, only for mergeable aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`,
+  boolean and bit aggregates, variance) with pure argument expressions: groups
+  are hash-partitioned by grouping key, column batches are encoded to the
+  peers, each peer rebuilds the expression plan and slots, folds local groups,
+  and the coordinator merges every partial state. Each peer budget is
+  `work_mem / worker_cnt`; an overflowing peer reports it so the coordinator
+  merges partials and continues locally, and cancellation fans out through the
+  cancel channel. Small batches, `DISTINCT`, `FILTER`, ordered aggregates and
+  non-pure expressions stay on the local core.
 
 # anydb_exec
 
-Vectorized pull executor for PostgreSQL 19 on TiKV 9.
+The vectorized fetch executor for PostgreSQL 19 on the unified KV storage interface.
 
-It turns a bound plan into a single-core pipeline: TiKV DAG and point lookups emit row batches, while local operators handle joins, aggregations, window functions, recursive CTEs, writes, `COPY`, and spill-to-disk, with cancellation and statement/transaction deadlines checked at every batch boundary.
+It turns a bound plan into a single-core pipeline: storage scans and point lookups emit row batches, while local operators handle joins, aggregations, window functions, recursive CTEs, writes, `COPY`, and disk spilling. Every batch boundary checks for cancellation and statement/transaction deadlines.
+
+## Collecting column statistics
+
+`ANALYZE` collects per-column statistics: null counts, distinct value counts, and the eight most frequent keys. Numeric ranges are represented with equal-depth histograms. For floating-point and integer columns no wider than four bytes, if all numeric samples are finite, duplicates exist, and the frequency table cannot be fully retained, the executor reuses the already-sorted numeric runs and updates [freq_sketch](https://crates.io/crates/freq_sketch) by occurrence count. The snapshot writes only non-zero counts and the bitmaps needed for positioning.
+
+For order-preserving keys such as text, wide integers, timestamps, and decimals, the original high-frequency keys are first selected, then [ord_histogram](https://crates.io/crates/ord_histogram) is used to merge the weights of adjacent keys into representative keys. Per column, the representative keys together with their lengths and counts are limited to a combined 32 KiB; if two endpoints cannot both be accommodated, this distribution is omitted. When merging partitions, weights are first summed per key, then the result is compressed and the error upper bound is accumulated. A partition lacking a complete distribution must not be treated as zero rows.
+
+## Import and export
+
+`CopyParser` uses [record_boundary](https://crates.io/crates/record_boundary) to identify records spanning blocks. Escaped newlines in text and newlines inside quoted strings belong to the field. After input is complete, `next_row_final` accepts a final line without a trailing newline; unclosed quotes still produce an error. A line containing only `\.` ends the input. The format enumeration is imported from `anydb_plan::ir`.
+
+The outer escaping of binary fields is decoded only once; content with a hexadecimal prefix is then passed to [pg_bytea](https://crates.io/crates/pg_bytea) for decoding. For text and delimiter-based export formats, each line is emitted as a complete frame, so the receiver need not split on newlines again.
 
 ## Usage
 
@@ -129,9 +155,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## Operators
 
 - The extended protocol's `max_row` is applied only when the root node calls `PhysExec::pull_portal`; `next_chunk` between parent and child operators always pulls full batches.
-- Hash joins use a static `xor_filter` runtime filter: negative hits skip the exact bucket lookup, while positive hits still perform equality checks. When the build side exceeds `work_mem`, it switches to Grace hash partitioning; once partitions stop shrinking, it falls back to a block nested loop to avoid infinite recursive spilling.
-- Sort and spill segments use `lz4_frame` frames with CRC32; filters that fail validation are discarded outright and replaced with unfiltered scans. Ordered segments preserve the caller's `SortKeySpec` order, and descending keys disable memcomparable summaries.
+- Hash joins use a static `xor_filter` runtime filter: a negative hit skips the exact bucket lookup, while a positive hit still performs an equality check. When the build side exceeds `work_mem`, all resident batches are first passed to the partitioner in sequence, and then the batch that triggers the overflow is written. The local and parallel paths use the same partitioning rules, with empty keys stored separately. When partitions can no longer be shrunk, a block nested-loop join is used instead.
+- Sorted and spilled segments use `lz4_frame` frames with CRC32; filters that fail the checksum are discarded outright, falling back to an unfiltered scan. Ordered segments preserve the caller's `SortKeySpec` order; descending keys disable memcomparable digests.
 - `SpillManager` writes using `hio_buf::AlignedBuf`, deletes the corresponding `spill-{id}.run` file when a segment is discarded, and releases all segments on `Drop`.
+- Internal plugin queries are invoked via `SysViewHostSpi::exec_spi`. Result types are imported from `anydb_engine_spi`. When no session is bound, `0A000` is returned.
 - `DmlHostSpi` is a protocol-agnostic write host contract. On the non-deferred path, `InsertExec` first allocates identifiers, runs `before_row` and generated columns, and verifies partitions before probing for arbitration; on the deferred path, it probes first and allocates and rechecks only on a miss. `UpdateExec`, `DeleteExec`, and `MergeExec` call `before_stmt`, `before_row`, generated columns, `CHECK`, partition redirection, and foreign keys in order, with custom indexes always maintained after the storage write succeeds, followed by `after_row` and `after_stmt`. Routing completes before locking and probing: the schema fence is set before writing to a subpartition, and `UPDATE` and `DELETE` remap handles using `target.projection`; when the primary key or partition key changes, the old row is deleted before the new row is inserted, and the unique key is re-probed in the target subpartition. The default implementation validates only nulls and encodes the primary key, and dialects with triggers override the corresponding hooks.
 - `defer_auto_id` and `defer_default` are evaluated uniformly on `DmlHostSpi` via `target_meta`, `has_before_insert_trigger`, and `has_partition_key`, and overrides of these methods by an outer host are not silently overwritten by an inner `DmlHost`. Deferral occurs only when there is an explicit non-null arbitration, the conflict expression does not read `EXCLUDED.<column>`, and the column is not part of a `BEFORE INSERT` trigger, `CHECK`, partition key, generated column, or any unique key. An omitted column's `DEFAULT nextval(...)` can likewise wait for arbitration probing, and the sequence value is not consumed on a conflict hit; when the same row has both deferrable and non-deferrable default columns, the non-deferrable columns are evaluated before the first probe, while the deferrable columns retain empty placeholders and are evaluated only if the probe misses, following the same order even when no autonomous columns are present.
 - `SysViewHostSpi` emits system views batch by batch through `open_scan`, `next_batch`, and `close_scan` handles; `SysScanExec` opens the handle on the first pull and closes it once batches are exhausted. When `LIMIT` truncates early, or a parent operator errors or is cancelled, `Drop` closes unread handles via a cold path. `PgSysViewProvider` uses a `VecDeque` to pop batches from the front, avoiding repeated slice copies.
@@ -143,18 +170,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - In `InsertExec`, `DO UPDATE` evaluates on `old_row || new_row`; the `EXCLUDED` column reads the row to be inserted; the new row also passes through `WITH CHECK`.
 - `IndexLookUpExec` streams ordered, deduplicated index pages into a bounded `batch_get`, dynamically increasing page size and applying residual selection.
 - `TableSampleExec` first intersects `LocalRegionCache` boundaries with table ranges, then strips the keyspace prefix: `REGIONS()` takes one row per Region, while `BERNOULLI` and `SYSTEM` sample by row or by entire Region, respectively.
-- `AnalyzeExec` constructs a native `REQ_TYPE_ANALYZE` request, uses `internal_stats` for measurement and `not_fill_cache`, and writes histograms, FM-Sketches, and MCV statistics into `SYS_STATS`. For index statistics on the local fallback path, it directly samples secondary-index prefixes and computes NDV, MCV, and histograms per index key column.
+- `AnalyzeExec` performs local sampling and writes to `SYS_STATS`. Composite indexes are processed column by column from the leading column, excluding row handles, with nulls counted separately. Plain byte keys borrow the input directly and are copied only after high-frequency values are identified. Distinct value counts are estimated by `sampled_ndv`; `equi_depth` linearly merges ordered buckets. Shares [ord_histogram](https://crates.io/crates/ord_histogram) with the planner to select high-frequency keys, breaking ties by ascending key order. Partitions only report local candidates; merged ranking may miss global high-frequency values not reported by any partition.
 - `CopyFromExec` incrementally parses text and CSV rows, supporting quoted multi-line fields and double-quote escaping; pipelined flushing is used only in optimistic, lock-free, savepoint-free transactions. The pessimistic path first locks the primary key and all unique probe keys; the `WITH CHECK` row strategy is enforced via asynchronous predicate evaluation. `CopyToExec` formats block by block per input batch; CSV follows RFC 4180 quoting, double-quote, and newline rules, distinguishing `NULL` markers from same-named literals; each block's formatted result is accounted in `work_mem`.
 
 ## Boundaries
 
 - `NULL` does not enter the equality-join filter; when the build side contains `NULL`, the `NOT IN` short-circuit is disabled. In merge joins, `(NULL, NULL)` is never equal; an empty build side still preserves `NULL` probe rows for `Left`, `Full`, and `Anti`.
 - Never use `xor_filter` for exact deduplication.
-- `PointGet` and `IndexLookUp` always retain residual selection, Mode A scope prefixes, and pessimistic locks; every wait on TiKV, KV, or lock acquisition races against cancellation and the deadline.
+- `PointGet` and `IndexLookUp` always preserve residual predicates, the Mode A scope prefix, and pessimistic locks; every KV wait and lock wait races against cancellation and the deadline.
 
 ## Compilation and Hot Paths
 
-`compile::compile` lowers `PlanIr` to `PhysExec`: filters, projections, limits, deduplication, sorting, aggregation (including grouping sets and `HAVING`), windowing (including `QUALIFY`), hash joins, set operations, CTE references, correlated `LATERAL`, and recursive CTEs are generated directly by the compiler; leaves that require storage handles—TiKV DAG, point queries, index table lookups, system catalogs, DML, and `ANALYZE`—are injected via the `LeafBuilder` static contract. `LeafBuilder` is shared by the compiler and the executor: correlated `LATERAL` rebuilds the right subtree per left row, and recursive CTEs rebuild the recursive step iteratively per working-table iteration.
+`compile::compile` lowers `PlanIr` to `PhysExec`: filters, projections, limits, deduplication, sorts, aggregations (including grouping sets and `HAVING`), windows (including `QUALIFY`), hash joins, set operations, CTE references, correlated `LATERAL`, and recursive CTEs are generated directly by the compiler; leaves that require storage handles—table scans, point lookups, index lookups, system catalogs, DML, and `ANALYZE`—are injected through the `LeafBuilder` static contract. `LeafBuilder` is shared by the compiler and the executor: correlated `LATERAL` rebuilds the right subtree per left row; recursive CTE rebuilds the recursive step iteratively over the work table.
 
 - Compound `ON` predicates are split into equality keys on columns from both sides and residual predicates: keys go into hash buckets, and residuals are validated on `left_row || right_row`, with consistent semantics across `INNER`/`OUTER`/`SEMI`/`ANTI`.
 - Scalar, `EXISTS`, and constant-left-value `IN` subqueries are executed once before the first fetch, with results written to slots shared across expressions; correlated subqueries that require outer rows are evaluated per row. On the query side, `CorrelatedSubqueryExec` replays the subplan; correlated subqueries within DML are refreshed by `DmlCorrelatedSubquery` after locking the current row, and `wrap_subquery` excludes these references from one-shot pre-evaluation.
@@ -164,6 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `SUM` accumulates in `i128` or `BigDecimal`, keeping sliding-window rollback and overflow switching symmetric; `sum(int2/int4)` is widened to `int8` per PG rules, `sum(int8)` and 128-bit inputs return `numeric`, with non-saturating truncation.
 - `HierarchyExec` decomposes `CONNECT BY` equality conjunctions into `PRIOR` columns and child-row pairs, building a parent-key adjacency index in a single scan; depth-first traversal uses an active-path set for cycle detection, and `SYS_CONNECT_BY_PATH` is incrementally concatenated from a path buffer with retractable length, yielding overall complexity of linear scan plus output size.
 - `AggregateExec` folds the hash table directly upon receiving input and meters `work_mem` in bytes, covering grouping-key heap memory, the `DISTINCT` set, and mutable state such as `string_agg`, `array_agg`, and `jsonb_agg`; on exceeding the limit, it flushes to spill partitions by group hash. When output has not spilled, it pages from the in-memory table; when spilled, it loads partitions one by one—if a single partition still exceeds `work_mem` after folding, it is rehashed into subpartitions with increasing depth and independent salts, then streamed out subpartition by subpartition so that skewed data does not remain entirely in memory; when neither recursive spill devices nor a spill directory are available, a single partition exceeding `work_mem` returns an out-of-memory error directly, with no unbounded retention. Multiple grouping sets are likewise constrained by `work_mem` or the spill directory.
+- Cross-core scheduling lives in the `parallel` module: the topology creates one bounded `hio::chan::mpmc` request queue and one `hio_mesh::inbox_channel` cancel-and-reply channel per SQL worker core; the coordinator core holds a `ParallelClient`, and worker cores run a resident `ParallelWorker` service. `HashAgg` enables parallelism only when the input batch reaches `PARALLEL_MIN_ROWS` and a peer core exists, and only for mergeable aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, boolean and bitwise aggregates, variance) with pure parameter expressions: after hash-partitioning by the grouping key, columnar batches are shipped to the peer, which rebuilds the expression plan and slots and folds local groups; the coordinator merges local states from all peers. Per-core memory budget is `work_mem / worker_cnt`; when a worker core exceeds the limit it replies with an overflow flag, and the coordinator merges local states then falls back to executing on the local core. Cancellation tokens cascade-clean up jobs on all peers through the cancel channel. Batches below the threshold, or containing `DISTINCT`, `FILTER`, ordered aggregates, or impure expressions, remain local single-core passthrough.
 - `SequenceExec` steps through `START`, `INCREMENT`, `MIN`, `MAX`, and `CYCLE` for each sequence via its independent `SequenceMeta`, using `checked_add` to handle the `i64::MAX` and `i64::MIN` boundaries. When a distributed `AutoIdCache` is configured, any valid metadata is deterministically mapped to its corresponding value from a cross-node persistent monotonic tick; past a boundary it wraps precisely per `CYCLE` or reports exhaustion. Without a cache, a local cursor is used.
 - `SortedExec::with_limit` uses a `BinaryHeap` to retain the smallest N rows, immediately evicting any row that exceeds the limit.
 - Unique-conflict detection compiles and evaluates the expression key and partial-index predicates, checking only the rows that actually enter the index.

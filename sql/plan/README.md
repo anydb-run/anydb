@@ -4,15 +4,14 @@
 
 # anydb_plan
 
-PostgreSQL 19 semantic binding and TiKV 9 cost-based optimizer.
+PostgreSQL 19 semantic binding and cost optimizer.
 
-It binds the AST emitted by the parser into a type-complete logical plan, then splits that plan into TiKV coprocessor DAGs and local operators, and ensures that Mode An org boundaries are not bypassed.
+It binds the AST output by the parser into a type-complete logical plan, then splits the logical plan into storage scans and local operators, and guarantees that Mode A organizational boundaries cannot be bypassed.
 
 - [Usage](#usage)
 - [Name resolution](#name-resolution)
 - [DML conflicts](#dml-conflicts)
 - [Types and overloading](#types-and-overloading)
-- [Mode A boundaries](#mode-a-boundaries)
 - [Pushdown rules](#pushdown-rules)
 - [Read Strategy](#read-strategy)
 - [Statistics and Join Reordering](#statistics-and-join-reordering)
@@ -56,7 +55,7 @@ fn main() -> Result<(), anydb_plan::Error> {
 - Every table automatically exposes `tableoid` and `xmin`, both referenceable from `SELECT` and `WHERE`.
 - All 100 virtual relations in `pg_catalog` and `information_schema` are registered in `virtual_relation`; column names, types, and nullability match the scanner column by column. `NOT NULL` columns also generate a `contype = 'n'` constraint. Billing views have fixed OIDs 9001–9005.
 - System catalogs and billing views are read-only: `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY FROM`, `ALTER`, `DROP`, `TRUNCATE`, `CREATE INDEX`, and `FOR UPDATE`/`FOR SHARE` all return `42501`, even for superusers; `COPY (SELECT ...) TO STDOUT` remains available.
-- `RoleScope` (defined in `anydb_base`) restricts visibility of metering views: reading `pg_stat_org_usage` under `DatabaseScoped` returns `42501`.
+- `RoleScope` (defined in `anydb_base`) restricts metric view visibility: `DatabaseScoped` reads `pg_stat_org_usage` and returns `42501`.
 
 ## DML conflicts
 
@@ -74,10 +73,6 @@ All built-in calls are recorded in the plan as `pg_catalog.<function>` to preven
 
 Overloading resolution order is exact match, binary compatibility, implicit-conversion preference, then `UNKNOWN` literal inference; failures return `42702`, `42703`, `42804`, or `42883`.
 
-## Mode A boundaries
-
-
-
 ## Pushdown rules
 
 - Scan layer: `TableScan` and `IndexScan`; when an index contains non-key `INCLUDE` columns, the scan falls back to a local `KvScan`.
@@ -94,17 +89,23 @@ Overloading resolution order is exact match, binary compatibility, implicit-conv
 
 `CopCache` and `StoreBatchTask` are mutually exclusive: enabling the cache forces a single-Region unary coprocessor. Read-only statements may carry `ReplicaRead`, `StaleRead`, `busy_threshold_ms`, and `RcCheckTs` routing hints.
 
-`PushdownPlan` also emits request metadata: `output_offset_li`, `out_field_li` (column types of the outer projection), `primary_col_id_li` (index handle columns), `req_type`, and `scan_route`.
+`PushdownPlan` records projected column types, index handle columns, scan nodes, and storage routing. When there is no projection, the scan node describes the read range.
 
-`ScanNode` / `IndexScanNode` carries the `tier_policy` from the catalog. `ScanRoute::{HotTiKv, ColdSegment, HybridUnion}` determines the scan source: `Cold` tables produce empty `range_li` and `exec_li` with no requests sent to TiKV; `Hybrid` includes `cold_watermark_ts`.
+`ScanNode` and `IndexScanNode` read `tier_policy` from the catalog, and the splitter selects hot storage, cold segments, or hybrid scans.
 
 ## Statistics and Join Reordering
 
-`ANALYZE` produces equi-depth histograms and Count-Min Sketches, stored in `SYS_STATS`; `AnalyzePlan` carries `REQ_TYPE_ANALYZE`, sampling parameters, and the `internal_stats` resource policy, and scans do not populate the block cache. Join enumeration uses bottom-up dynamic programming for up to 8 tables and degrades to greedy from 9 tables onward; equi-joins pick `MergeJoin` when index ordering applies, otherwise `HashJoin`, and non-equi-joins degrade to `NestedLoopJoin`.
+`AnalyzePlan` specifies the physical table, sampled columns, optional index prefix, and a non-zero row limit. The executor and planner share the binary encoding of `stats`. Equality probes and column sampling use the same keys, and fixed-length characters ignore trailing spaces. When reading the catalog, skip the cardinality sample area directly to avoid rebuilding the hash table for each column.
+
+`equi_depth` stores the true lower bound and per-bucket counts. Range estimation uses numeric projection, and high-frequency values are compared by binary key. The null ratio is taken from the column's own sample; resampling some columns does not change the denominator of other columns.
+
+Numeric equality queries first look up high-frequency keys, and if there is a miss, then look up the frequency summary. The total weight of the summary must equal the number of non-null samples for that column. Text range and prefix queries read the ordered key histogram. Compressed representative keys may merge the weights of adjacent keys, so point lookups cannot treat them as exact frequencies.
+
+Join enumeration selects dynamic programming or a greedy algorithm based on the number of tables. Equi-joins choose merge join or hash join based on index ordering, and non-equi joins use nested loops.
 
 ## Plan Cache
 
-`PlanCache` is shared per-core via `Rc<RefCell<...>>`, evicted by CLOCK, with capacity and hit rate directly readable. `PlanKey` pins the dialect engine, catalog epoch, org, database, role, row-level-security bypass, `search_path`, time zone, parameter types, and normalized SQL; a change in any one of these yields a separate entry. `PlanScope::new` explicitly takes the engine to prevent plans from being defaulted to PostgreSQL when multiple dialects share the cache. `retain_table_versions` discards stale plans scoped to a database after DDL or statistics updates.
+`PlanCache` is shared on each core via `Rc<RefCell<...>>`, evicted by CLOCK, with capacity and hit rate directly readable. `PlanKey` pins the dialect engine, catalog epoch, organization, database, role, row-level security bypass, `search_path`, timezone, parameter types, and normalized SQL; any change to a single field yields a separate entry. `PlanScope::new` explicitly accepts the engine so that a multi-dialect shared cache is not default-tagged as PostgreSQL. `retain_epoch` discards stale-epoch plans after DDL or statistics updates.
 
 ## Interface
 
@@ -114,9 +115,9 @@ Overloading resolution order is exact match, binary compatibility, implicit-conv
 - `analyze_aggregate`, `detect_partition_top_n`, and `detect_vector_top_n`: Pushdown validity checks.
 - `OptimizerPipeline`: The statistics-driven entry point that reads `SYS_STATS`, responsible for cardinality estimation, join reordering, and point selectivity.
 - `select_index`, `IndexProbe`, and `IndexPredicate`: Score and select secondary indexes based on equality prefixes, ranges, coverage, and sort order; completely unrelated indexes return `None`.
-- `Histogram`, `CountMinSketch`, `ColumnStat`, `TableStat`, and `reorder`: Cardinality estimation and join ordering.
-- `AnalyzePlan`: Metadata for column- or index-statistics requests of type `REQ_TYPE_ANALYZE`.
-- `PlanCache`, `PlanKey`, `PlanScope`, and `shared_plan_cache`: A per-core shared cache for parameterized plans; the key includes the dialect engine, catalog epoch, org, database, role, `search_path`, time zone, and parameter types.
+- `ColumnStat` and `TableStat` estimate row counts for join ordering and index selection. Numeric samples are sorted and grouped by equal value, then the entire group's frequencies are written to [freq_sketch](https://crates.io/crates/freq_sketch) at once. Byte keys are sorted once via [ord_histogram](https://crates.io/crates/ord_histogram) to compute frequencies, correlation coefficients, and bucket boundaries; range estimation distinguishes open and closed endpoints.
+- High-frequency keys recovered from system tables are used for range estimation only when the sum of frequencies covers all non-null samples. Partial lists can only be used for point lookups. Index merging and join ordering share comparison and prefix estimation, and nulls do not participate in ordinary comparisons.
+- `PlanCache`, `PlanKey`, `PlanScope`, and `shared_plan_cache`: a per-core shared parameterized plan cache whose key includes the dialect engine, catalog epoch, organization, database, role, `search_path`, timezone, and parameter types.
 - `evaluate_policy`, `select_policy`, `select_using_policy`, `select_check_policy`, and `PolicySelection`: Protocol-agnostic row-level-security policy selection.
 
 ## Grouping and Row Locks
@@ -131,5 +132,5 @@ The binder filters policies by `PolicyCommand` (`SELECT`/`INSERT`/`UPDATE`/`DELE
 
 `PolicySelection` splits matching policies into two groups: `permissive_li` and `restrictive_li`. Predicates in `permissive_using_li` and `permissive_check_li` are ORed together; predicates in `restrictive_using_li` and `restrictive_check_li` are ANDed together; the two groups are then ANDed as a whole. Policies without `USING` do not participate in read filtering; policies without a valid `WITH CHECK` do not participate in write validation. If any branch lacks a permissive policy, it is denied by default and will not be allowed through with an empty condition. Superusers and roles with `BYPASSRLS` skip all policies.
 
-Target rows of `MERGE` first pass through the `USING` of `UPDATE`/`DELETE`; the `UPDATE` and `INSERT` actions each carry a `WITH CHECK`. Policy predicates and the user's `WHERE` remain layered: user expressions pushed down to TiKV must match the leak-proof whitelist; the rest stay as local filtering above the policy. Key-range pruning and runtime filters also skip user predicates that are not part of the leak-proof mechanism.
+Target rows of `MERGE` first go through `USING` of `UPDATE`/`DELETE`, and the `UPDATE` and `INSERT` actions each carry `WITH CHECK`. Policy predicates and user `WHERE` remain layered: user expressions pushed down to the storage layer must hit the leak-proof whitelist, and the rest remain as local filters above the policy; key range pruning and runtime filters likewise skip user predicates without leak proof.
 

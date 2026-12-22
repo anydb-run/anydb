@@ -98,6 +98,22 @@ impl StatsCatalog {
     Self::default()
   }
 
+  /// Approximate decoded column storage for byte-budgeted catalog caches.
+  pub fn column_bytes(&self) -> usize {
+    self
+      .stat_li
+      .values()
+      .map(|table| {
+        table.col_li.capacity() * size_of::<ColumnStat>()
+          + table
+            .col_li
+            .iter()
+            .map(ColumnStat::heap_bytes)
+            .sum::<usize>()
+      })
+      .sum()
+  }
+
   /// Stores the statistics of one table, returning the previous row.
   pub fn insert(&mut self, table_id: TableId, stat: TableStat) -> Option<TableStat> {
     self.col_index_li.remove(&table_id);
@@ -282,7 +298,7 @@ fn build_column_stat(
       (None, KeyHistogram::from_counts(&counts, limit), error != 0)
     }
   };
-  let top_n = if col.mcv_li.is_empty() {
+  let top_n = if col.mcv_li.is_empty() && !range_only {
     None
   } else {
     let mut top = TopN::from_count_li(col.mcv_li, TOP_N_K, col.row_cnt - col.null_cnt);

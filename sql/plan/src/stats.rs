@@ -12,6 +12,11 @@ use crate::{
   payload::{PayloadError, PayloadReader},
 };
 
+pub(crate) const FREQ_WIDTH: usize = 2048;
+pub(crate) const FREQ_DEPTH: usize = 4;
+
+type KeyCount = (Vec<u8>, u64);
+
 const MAGIC: &[u8; 5] = b"PST0\x05";
 
 /// Produce the same binary equality key for sampling and optimizer probes.
@@ -32,12 +37,9 @@ pub enum Distribution {
   #[default]
   None,
   /// Frequency estimates for the complete finite numeric projection.
-  Numeric(Frequency<2048, 4>),
+  Numeric(Frequency<FREQ_WIDTH, FREQ_DEPTH>),
   /// Sorted weighted range representatives and cumulative rank error bound.
-  Ordered {
-    counts: Vec<(Vec<u8>, u64)>,
-    error: u64,
-  },
+  Ordered { counts: Vec<KeyCount>, error: u64 },
 }
 
 /// Statistics of one analyzed column.
@@ -58,7 +60,7 @@ pub struct AnalyzeColumnResp {
   /// Optional information about the distribution beyond the top keys.
   pub distribution: Distribution,
   /// Most common values with their sampled frequencies.
-  pub mcv_li: Vec<(Vec<u8>, u64)>,
+  pub mcv_li: Vec<KeyCount>,
 }
 
 /// Statistics of one analyzed table.
@@ -127,7 +129,7 @@ pub fn encode_sample(table_id: i64, row_cnt: u64, column_li: &[AnalyzeColumnResp
   out
 }
 
-fn write_counts(out: &mut Vec<u8>, counts: &[(Vec<u8>, u64)]) {
+fn write_counts(out: &mut Vec<u8>, counts: &[KeyCount]) {
   out.extend_from_slice(&(counts.len() as u32).to_le_bytes());
   for (key, count) in counts {
     out.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -139,12 +141,12 @@ fn write_counts(out: &mut Vec<u8>, counts: &[(Vec<u8>, u64)]) {
 fn read_counts<const ORDERED: bool>(
   reader: &mut PayloadReader<'_>,
   mut remaining: u64,
-) -> Result<Vec<(Vec<u8>, u64)>> {
+) -> Result<Vec<KeyCount>> {
   let count = reader.u32()? as usize;
   if count > reader.remaining() / 12 {
     return Err(Error::InvalidPlan("truncated frequency table"));
   }
-  let mut items: Vec<(Vec<u8>, u64)> = Vec::with_capacity(count);
+  let mut items: Vec<KeyCount> = Vec::with_capacity(count);
   for _ in 0..count {
     let len = reader.u32()? as usize;
     let key = reader.take(len)?;

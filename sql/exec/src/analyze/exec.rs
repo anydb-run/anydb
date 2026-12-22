@@ -143,7 +143,7 @@ impl<B: KvStore> AnalyzeExec<B> {
         }
       }
     }
-    Ok(self.finish(row_cnt, acc_li, SampleKey::into_vec))
+    Ok(self.finish(row_cnt, kind_li, acc_li, SampleKey::into_vec))
   }
 
   async fn sample_index<D: SqlDialect, P: SysViewHostSpi>(
@@ -199,12 +199,13 @@ impl<B: KvStore> AnalyzeExec<B> {
         acc.push(key, key_datum_f64(datum));
       }
     }
-    Ok(self.finish(row_cnt, acc_li, Cow::into_owned))
+    Ok(self.finish(row_cnt, kind_li, acc_li, Cow::into_owned))
   }
 
   fn finish<K: AsRef<[u8]> + Hash + Ord>(
     &self,
     row_cnt: u64,
+    kind_li: Vec<SqlType>,
     acc_li: Vec<ColStatAcc<K>>,
     into_key: impl Fn(K) -> Vec<u8>,
   ) -> AnalyzeResp {
@@ -212,10 +213,12 @@ impl<B: KvStore> AnalyzeExec<B> {
       .plan
       .column_id_li
       .iter()
+      .zip(kind_li)
       .zip(acc_li)
-      .map(|(col, acc)| {
+      .map(|((col, kind), acc)| {
         acc.finish(
           i64::from(col.get()),
+          kind,
           row_cnt,
           self.plan.bucket_cnt,
           &into_key,

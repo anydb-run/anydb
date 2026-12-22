@@ -1,6 +1,6 @@
 //! Analyze response merging, adaptive NDV estimation, and serialization.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroUsize};
 use std::error::Error;
 
 use anydb_base::ColId;
@@ -220,4 +220,67 @@ fn old_formats_are_rejected() {
     raw[4] = version;
     assert!(decode_analyze_resp(&raw).is_err());
   }
+}
+
+#[test]
+fn merged_distributions_use_all_weights_and_reject_wrong_totals() -> TestResult {
+  use anydb_base::{Datum, SqlType};
+  use anydb_plan::{
+    opt::stat::numeric_frequencies,
+    stats::{Distribution, frequency_key},
+  };
+  let plan = AnalyzePlan::column(1024, vec![ColId::new(2)], NonZeroU32::new(200).unwrap());
+  let mut a = index_resp(100, 0, &[1], &[], 1., 1.);
+  let key = frequency_key(Datum::Int4(1), SqlType::Int4)?.into_vec();
+  a.column_li[0].mcv_li.push((key, 100));
+  let mut b = index_resp(10, 0, &[2], &[], 1., 2.);
+  b.column_li[0].distribution =
+    Distribution::Numeric(numeric_frequencies(&[1., 1., 1., 1., 1., 1., 1., 1., 1., 2.]).1);
+  for order in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+    let mut merged = merge_analyze_responses(&plan, order)?;
+    let raw = encode_sample(1024, 110, &merged.column_li);
+    assert_eq!(decode_analyze_resp(&raw)?, merged);
+    let col = &mut merged.column_li[0];
+    assert!(col.mcv_li.is_empty());
+    let Distribution::Numeric(sketch) = &col.distribution else {
+      panic!("missing frequency")
+    };
+    assert_eq!(sketch.total(), 110);
+    assert_eq!(sketch.estimate(&1_f64.to_be_bytes()), 109);
+    col.null_cnt = 1;
+    assert!(decode_analyze_resp(&encode_sample(1024, 110, &merged.column_li)).is_err());
+  }
+  Ok(())
+}
+
+#[test]
+fn merge_ordered_samples_before_top_selection_and_compaction() -> TestResult {
+  use anydb_plan::stats::Distribution;
+  let mut plan = AnalyzePlan::column(1024, vec![ColId::new(2)], NonZeroU32::new(200).unwrap());
+  plan.bucket_cnt = NonZeroUsize::new(2).unwrap();
+  let mut a = index_resp(100, 0, &[1], &[("x", 100)], 1., 1.);
+  a.column_li[0].histogram = None;
+  let mut b = index_resp(30, 0, &[2], &[("a", 11)], 1., 2.);
+  b.column_li[0].histogram = None;
+  b.column_li[0].distribution = Distribution::Ordered {
+    counts: vec![(b"a".to_vec(), 11), (b"b".to_vec(), 10), (b"x".to_vec(), 9)],
+    error: 0,
+  };
+  let merged = merge_analyze_responses(&plan, vec![a, b])?;
+  let col = &merged.column_li[0];
+  assert_eq!(col.mcv_li[0], (b"x".to_vec(), 109));
+  let Distribution::Ordered { counts, error } = &col.distribution else {
+    panic!("missing ordered distribution")
+  };
+  assert_eq!(*error, 10);
+  assert_eq!(counts, &[(b"a".to_vec(), 11), (b"x".to_vec(), 119)]);
+  let raw = encode_sample(1024, 130, &merged.column_li);
+  assert_eq!(decode_analyze_resp(&raw)?, merged);
+  let mut bad = merged;
+  bad.column_li[0].distribution = Distribution::Ordered {
+    counts: vec![(b"z".to_vec(), 10), (b"a".to_vec(), 120)],
+    error: 0,
+  };
+  assert!(decode_analyze_resp(&encode_sample(1024, 130, &bad.column_li)).is_err());
+  Ok(())
 }

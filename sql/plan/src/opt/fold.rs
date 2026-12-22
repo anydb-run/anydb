@@ -41,6 +41,30 @@ enum Folded {
   Bound(BoundValue),
 }
 
+/// Materialize known query parameters on an execution-local plan only.
+/// Keep the shared plan parameterized so the next execution can bind new values.
+pub fn specialize_params(plan: &mut PlanIr, params: &[OwnedDatum]) {
+  if params.is_empty() {
+    return;
+  }
+  for node in &mut plan.expr_node_li {
+    let ExprNode::Param(slot) = *node else {
+      continue;
+    };
+    let Some(Slot::Param(index)) = plan.slot_li.get(slot as usize) else {
+      continue;
+    };
+    let Some(value) = params.get(*index as usize) else {
+      continue;
+    };
+    match folded_of(value.as_datum()) {
+      Some(Folded::Node(literal)) => *node = literal,
+      Some(Folded::Bound(value)) => plan.slot_li[slot as usize] = Slot::Literal(value),
+      None => {}
+    }
+  }
+}
+
 /// Evaluates every foldable node and applies the replacements in place.
 fn apply_folded(plan: &mut PlanIr, policy: EvalPolicy) -> bool {
   let node_cnt = plan.expr_node_li.len();
