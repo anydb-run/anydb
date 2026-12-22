@@ -161,3 +161,35 @@ impl anydb_worker_spi::WorkerEngine for MockWorkerEngine {
 pub fn new_mock_engine() -> MockWorkerEngine {
   MockWorkerEngine::new()
 }
+
+/// Per-core embedded workerd runtime owning its host adapter and engine.
+#[cfg(feature = "worker_workerd")]
+pub struct WorkerdCore<B: anydb_kv_spi::KvStore + Clone + 'static> {
+  engine: WorkerdEngine<crate::worker_host::ServerWorkerHost<B>>,
+  _host: Box<crate::worker_host::ServerWorkerHost<B>>,
+}
+
+#[cfg(feature = "worker_workerd")]
+impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
+  /// Builds one worker core bound to `engine` and its binding specifications.
+  pub fn new(
+    engine: std::rc::Rc<anydb_pg_engine::EngineCtx<B>>,
+    db_binding_li: &[anydb_worker_spi::DbBindingSpec],
+    bucket_binding_li: &[anydb_worker_spi::BucketBindingSpec],
+    memory_budget: u64,
+    max_workers: usize,
+  ) -> anydb_worker_spi::WorkerResult<Self> {
+    let host = Box::new(crate::worker_host::ServerWorkerHost::new(
+      engine,
+      db_binding_li,
+      bucket_binding_li,
+    )?);
+    let engine = WorkerdEngine::new(host.as_ref(), memory_budget, max_workers)?;
+    Ok(Self { engine, _host: host })
+  }
+
+  /// Mutable access to the underlying worker engine.
+  pub fn engine_mut(&mut self) -> &mut WorkerdEngine<crate::worker_host::ServerWorkerHost<B>> {
+    &mut self.engine
+  }
+}
