@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_obj_api::{ObjKey, ObjStore};
 use anydb_pg_engine::EngineCtx;
 use anydb_srv::{worker_obj::KvObjStore, worker_runtime::WorkerdRuntime};
@@ -88,5 +88,26 @@ fn runtime_runs_cron_and_trigger_against_deployed_bundle() {
       .await
       .expect("trigger object");
     assert_eq!(evt_data, b"hello");
+
+    let sql_payload = br#"{"event_id":43,"source_kind":0,"source_path":"pg/public/cert","event_kind":"insert","ts_ms":1000,"ts_logical":0,"attempt":1,"payload":[104,105],"tenant_id":7,"mod_name":"ops","sub_path":"/","version":null,"is_alert_rule":false,"next_attempt_ms":1000,"max_retry":3,"base_backoff_ms":100}"#;
+    let sql_key = b"trg/outbox/00000000000000001000/00000000000000000043".to_vec();
+    store
+      .write_batch(
+        &[WriteItem {
+          key: sql_key,
+          op: WriteOp::Put(sql_payload.to_vec()),
+          cond: WriteCond::None,
+        }],
+        None,
+      )
+      .await
+      .expect("sql outbox");
+    let (_, trigger_sql) = runtime.run_once(3600, 8, 8).await.expect("sql trigger");
+    assert_eq!(trigger_sql.delivered, 1);
+    let sql_data = adapter
+      .get(&ObjKey::parse("tenant/7/certs/evt-43.txt").expect("key"))
+      .await
+      .expect("sql trigger object");
+    assert_eq!(sql_data, b"hi");
   });
 }
