@@ -1,0 +1,318 @@
+//! Per-core server worker host bridging workerd capabilities to hio and PG.
+
+use core::time::Duration;
+use std::{rc::Rc, time::Instant};
+
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
+use anydb_engine_spi::SessionIdentity;
+use anydb_kv_spi::KvStore;
+use anydb_pg_engine::{EngineCtx, SessionHandle};
+use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
+use anydb_worker_spi::{
+  BucketBindingSpec, DbBindingSpec, FetchHost, ObjCall, ObjCallRes, ObjHost, SocketHost,
+  SocketStream, SqlCallKind, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerErr,
+  WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
+
+use crate::worker_obj::KvObjStore;
+
+/// Per-core `!Send` host used by one server worker runtime.
+pub struct ServerWorkerHost<B: KvStore + Clone + 'static> {
+  engine: Rc<EngineCtx<B>>,
+  fetch: HioFetchHost,
+  socket: HioSocketHost,
+  db_map: HashMap<Box<str>, DbBindingSpec>,
+  obj_map: HashMap<Box<str>, ObjHostAdapter<KvObjStore<B>>>,
+}
+
+fn interpolate(sql: &str, param_li: &[SqlVal]) -> String {
+  let mut out = String::with_capacity(sql.len() + param_li.len() * 8);
+  let bytes = sql.as_bytes();
+  let mut index = 0_usize;
+  while index < bytes.len() {
+    if bytes[index] == b'$' && index + 1 < bytes.len() && bytes[index + 1].is_ascii_digit() {
+      let mut end = index + 1;
+      while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+      }
+      let pos: usize = sql[index + 1..end].parse().unwrap_or(0);
+      if let Some(value) = pos.checked_sub(1).and_then(|idx| param_li.get(idx)) {
+        out.push_str(&sql_literal(value));
+        index = end;
+        continue;
+      }
+    }
+    let ch = sql[index..].chars().next().expect("char");
+    out.push(ch);
+    index += ch.len_utf8();
+  }
+  out
+}
+
+fn sql_literal(value: &SqlVal) -> String {
+  match value {
+    SqlVal::Null => String::from("NULL"),
+    SqlVal::Bool(val) => String::from(if *val { "TRUE" } else { "FALSE" }),
+    SqlVal::I64(val) => val.to_string(),
+    SqlVal::F64(val) => val.to_string(),
+    SqlVal::Text(val) => format!("'{}'", val.replace('\'', "''")),
+    SqlVal::Blob(bytes) => {
+      let mut hex = String::with_capacity(bytes.len() * 2 + 8);
+      hex.push_str("'\\x");
+      for byte in bytes {
+        use core::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+      }
+      hex.push_str("'::bytea");
+      hex
+    }
+  }
+}
+
+fn decode_row(row: &[Option<Vec<u8>>]) -> SqlRow {
+  row
+    .iter()
+    .map(|cell| match cell {
+      None => SqlVal::Null,
+      Some(bytes) => {
+        let text = String::from_utf8_lossy(bytes);
+        if let Ok(val) = text.parse::<i64>() {
+          SqlVal::I64(val)
+        } else if let Ok(val) = text.parse::<f64>() {
+          SqlVal::F64(val)
+        } else {
+          SqlVal::Text(text.into_owned().into_boxed_str())
+        }
+      }
+    })
+    .collect()
+}
+
+fn changes_from_tag(tag: &str) -> u64 {
+  tag.rsplit(' ').next().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
+  /// Builds a host for one worker core from its engine and binding specifications.
+  pub fn new(
+    engine: Rc<EngineCtx<B>>,
+    db_binding_li: &[DbBindingSpec],
+    bucket_binding_li: &[BucketBindingSpec],
+  ) -> WorkerResult<Self> {
+    let egress = EgressPolicy::strict();
+    let fetch = HioFetchHost::new(egress.clone(), 4)?;
+    let socket = HioSocketHost::new(egress);
+    let mut db_map: HashMap<Box<str>, DbBindingSpec> = HashMap::new();
+    for spec in db_binding_li {
+      db_map.insert(spec.binding.clone(), spec.clone());
+    }
+    let mut obj_map: HashMap<Box<str>, ObjHostAdapter<KvObjStore<B>>> = HashMap::new();
+    for spec in bucket_binding_li {
+      let store = KvObjStore::new(engine.backend.clone());
+      let prefix = format!("tenant/{}/{}", spec.tenant_id, spec.prefix.trim_matches('/'));
+      let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
+      obj_map.insert(spec.binding.clone(), adapter);
+    }
+    Ok(Self { engine, fetch, socket, db_map, obj_map })
+  }
+
+  fn resolve_identity(&self, spec: &DbBindingSpec) -> WorkerResult<SessionIdentity> {
+    let org_id = OrgId::new(spec.tenant_id);
+    let (org_name, db_id) = {
+      let probe = self.engine.probe();
+      let dir = probe.dir.borrow();
+      let org_name = dir.org_name(org_id).unwrap_or("default").to_owned();
+      let db_id = dir.database(org_id, &spec.db_name).unwrap_or_else(|| DatabaseId::new(1));
+      (org_name, db_id)
+    };
+    Ok(SessionIdentity {
+      engine: EngineKind::Pg,
+      org_id,
+      org_name: LocalHipStr::from(org_name),
+      db_id,
+      db_name: LocalHipStr::from(spec.db_name.clone()),
+      role_id: RoleId::new(1),
+      user_id: None,
+      role_name: LocalHipStr::from("anydb_worker"),
+      scope: RoleScope::DatabaseScoped,
+      is_superuser: true,
+      can_replicate: false,
+      require_tls: false,
+      org_ceiling: TimeoutCeiling::default(),
+      db_ceiling: TimeoutCeiling::default(),
+      role_ceiling: TimeoutCeiling::default(),
+    })
+  }
+
+  async fn exec_stmt(
+    engine: &Rc<EngineCtx<B>>,
+    identity: &SessionIdentity,
+    stmt: &SqlStmt,
+  ) -> WorkerResult<SqlRes> {
+    let sql = interpolate(&stmt.sql, &stmt.param_li);
+    let started = Instant::now();
+    let mut session = SessionHandle::new(Rc::clone(engine), identity.clone(), true);
+    let out = session
+      .execute(&sql)
+      .await
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let changes = changes_from_tag(&out.tag);
+    Ok(SqlRes {
+      col_li: out.col_li.into_iter().map(Into::into).collect(),
+      row_li: out.row_li.iter().map(|row| decode_row(row)).collect(),
+      meta: SqlMeta { changes, last_row_id: None, duration_us },
+    })
+  }
+}
+
+/// Transaction handle over one pinned embedded SQL session.
+pub struct ServerSqlTx<B: KvStore + Clone + 'static> {
+  session: SessionHandle<B>,
+}
+
+impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
+  async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+    let sql = interpolate(&stmt.sql, &stmt.param_li);
+    let out = self
+      .session
+      .execute(&sql)
+      .await
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    Ok(out.row_li.iter().map(|row| decode_row(row)).collect())
+  }
+
+  async fn query_all(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+    let sql = interpolate(&stmt.sql, &stmt.param_li);
+    let started = Instant::now();
+    let out = self
+      .session
+      .execute(&sql)
+      .await
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(SqlRes {
+      col_li: out.col_li.into_iter().map(Into::into).collect(),
+      row_li: out.row_li.iter().map(|row| decode_row(row)).collect(),
+      meta: SqlMeta {
+        changes: changes_from_tag(&out.tag),
+        last_row_id: None,
+        duration_us,
+      },
+    })
+  }
+
+  async fn exec(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+    let sql = interpolate(&stmt.sql, &stmt.param_li);
+    let started = Instant::now();
+    let out = self
+      .session
+      .execute(&sql)
+      .await
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(SqlMeta { changes: changes_from_tag(&out.tag), last_row_id: None, duration_us })
+  }
+
+  async fn commit(mut self) -> WorkerResult<()> {
+    self
+      .session
+      .execute("COMMIT")
+      .await
+      .map(|_| ())
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))
+  }
+
+  async fn rollback(mut self) -> WorkerResult<()> {
+    self
+      .session
+      .execute("ROLLBACK")
+      .await
+      .map(|_| ())
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))
+  }
+}
+
+impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
+  type Stream = anydb_worker_host::HioSocketStream;
+  type Tx = ServerSqlTx<B>;
+
+  async fn fetch(
+    &self,
+    req: WorkerReq,
+    timeout: Duration,
+    max_res_byte: usize,
+  ) -> WorkerResult<WorkerRes> {
+    self.fetch.fetch(req, timeout, max_res_byte).await
+  }
+
+  async fn connect_tcp(
+    &self,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+  ) -> WorkerResult<Self::Stream> {
+    self.socket.connect_tcp(host, port, timeout).await
+  }
+
+  async fn connect_tls(
+    &self,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+  ) -> WorkerResult<Self::Stream> {
+    self.socket.connect_tls(host, port, timeout).await
+  }
+
+  async fn sql(
+    &self,
+    binding: &str,
+    _kind: SqlCallKind,
+    stmt_li: &[SqlStmt],
+  ) -> WorkerResult<Vec<SqlRes>> {
+    let spec = self
+      .db_map
+      .get(binding)
+      .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))?;
+    let identity = self.resolve_identity(spec)?;
+    let mut out = Vec::with_capacity(stmt_li.len());
+    for stmt in stmt_li {
+      out.push(Self::exec_stmt(&self.engine, &identity, stmt).await?);
+    }
+    Ok(out)
+  }
+
+  async fn sql_begin(&self, binding: &str) -> WorkerResult<Self::Tx> {
+    let spec = self
+      .db_map
+      .get(binding)
+      .ok_or_else(|| WorkerErr::Db(format!("unknown db binding `{binding}`").into()))?;
+    let identity = self.resolve_identity(spec)?;
+    let mut session = SessionHandle::new(Rc::clone(&self.engine), identity, true);
+    session
+      .execute("BEGIN")
+      .await
+      .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
+    Ok(ServerSqlTx { session })
+  }
+
+  async fn obj(&self, binding: &str, call: ObjCall) -> WorkerResult<ObjCallRes> {
+    let adapter = self
+      .obj_map
+      .get(binding)
+      .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))?
+      .clone();
+    match call {
+      ObjCall::Head { key } => Ok(ObjCallRes::Head(adapter.head(&key).await?)),
+      ObjCall::Get { key, opt } => Ok(ObjCallRes::Get(adapter.get(&key, opt).await?)),
+      ObjCall::Put { key, data, opt } => Ok(ObjCallRes::Put(adapter.put(&key, &data, opt).await?)),
+      ObjCall::Delete { key_li } => {
+        let refs: Vec<&str> = key_li.iter().map(AsRef::as_ref).collect();
+        Ok(ObjCallRes::Deleted(adapter.delete_batch(&refs).await?))
+      }
+      ObjCall::List { opt } => Ok(ObjCallRes::List(adapter.list(opt).await?)),
+    }
+  }
+}
