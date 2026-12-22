@@ -114,5 +114,9 @@ name = "wire_test"
 path = "tests/wire_test.rs"
 
 [[test]]
+name = "worker_engine_test"
+path = "tests/worker_engine_test.rs"
+
+[[test]]
 name = "reload_test"
 path = "tests/reload_test.rs"
