@@ -8,7 +8,7 @@ use core::{
 
 use anydb_kv_mock::MemKvStore;
 use anydb_kv_spi::KvStore;
-use anydb_mail_core::{InboundMessageInput, MailPlane, raw_object_key};
+use anydb_mail_core::{InboundMessageInput, MailPlane, OUTBOX_PENDING, raw_object_key};
 use anydb_obj_api::MemObjStore;
 use anydb_sys_table::tenant_row_key;
 use anydb_tenant_spi::{SysTableId, TenantId, TriggerCtx};
@@ -102,6 +102,22 @@ fn email_binding_send_gate_allowlist_and_loop_depth() {
       .await
       .expect("second send");
     assert!(outbox.message_id != res.message_id);
+    let inspect = MailPlane::new(setup.store.clone(), setup.obj.clone()).expect("inspect");
+    let stored_outbox = inspect
+      .get_outbox(setup.tenant_id, res.outbox_id)
+      .await
+      .expect("outbox read")
+      .expect("outbox row");
+    assert_eq!(stored_outbox.state, OUTBOX_PENDING);
+    assert_eq!(stored_outbox.message_id, res.message_id);
+    assert_eq!(stored_outbox.envelope_from, "worker@example.com");
+    assert_eq!(stored_outbox.rcpt_to_li, vec!["rcpt@remote.test".to_owned()]);
+    let stored_msg = inspect
+      .get_message(setup.tenant_id, setup.account_id, res.message_id)
+      .await
+      .expect("message read")
+      .expect("message row");
+    assert_eq!(stored_msg.subject, "hello");
 
     let denied = adapter
       .send_email(
