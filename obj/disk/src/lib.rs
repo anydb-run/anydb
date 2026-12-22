@@ -8,5 +8,5 @@
 mod format;
 mod store;
 
-pub use format::{DEFAULT_BLOCK_BYTE, OBJ_HEADER_LEN, OBJ_MAGIC, OBJ_VERSION};
+pub use format::{DEFAULT_BLOCK_BYTE, OBJ_FOOTER_LEN, OBJ_MAGIC, OBJ_VERSION, SECTOR_ALIGN};
 pub use store::{DiskCfg, DiskObjStore, SyncPolicy};

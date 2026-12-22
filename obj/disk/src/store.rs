@@ -2,32 +2,52 @@
 
 use std::{
   cell::{Cell, RefCell},
+  fs::{File as StdFile, OpenOptions, TryLockError, hard_link},
   io::{Error as StdIoError, ErrorKind},
-  path::PathBuf,
+  path::{Path, PathBuf},
+  process, thread,
 };
 
 use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
-use hio::fs::{
-  File, create_dir_all, list_file_li, metadata, open_opt, read, remove_file, rename, sync_dir,
+use hio::{
+  fs::{File, create_dir_all, list_file_li, open_opt, read, remove_file, rename, sync_dir},
+  yield_now,
 };
-use ihash::{HashMap, HashMapExt, hash128};
+use ihash::{HashMap, HashMapExt, hash64, hash128};
 
 use crate::format::{
-  DEFAULT_BLOCK_BYTE, OBJ_HEADER_LEN, RawHeader, crc32, decode_fence, decode_header, encode_fence,
-  encode_object,
+  DEFAULT_BLOCK_BYTE, OBJ_FOOTER_LEN, RawFooter, crc32, decode_fence, decode_footer,
+  decode_version, encode_fence, encode_object, encode_version,
 };
 
 const DATA_DIR: &str = "data";
 const FENCE_DIR: &str = "fence";
 const TMP_DIR: &str = "tmp";
+const VERSION_FILE: &str = "_version.aver";
+const VERSION_LOCK: &str = "_version.lock";
 
-/// Durability level applied before an atomic object rename.
+thread_local! {
+  static NEXT_INSTANCE: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_instance_tag() -> u64 {
+  let seq = NEXT_INSTANCE.with(|c| {
+    let cur = c.get();
+    c.set(cur.wrapping_add(1));
+    cur
+  });
+  let tid = format!("{:?}", thread::current().id());
+  let th = hash64(tid.as_bytes());
+  th.rotate_left(17) ^ seq
+}
+
+/// Durability level applied before an atomic object rename or hard link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncPolicy {
-  /// Buffer writes in the OS page cache (matches Redis-style background durability).
+  /// Buffer writes in the OS page cache.
   #[default]
   Buffered,
-  /// Call `fdatasync` before renaming the object into place.
+  /// Call `fdatasync` before publishing the object into place.
   SyncData,
   /// Call full `fsync` and `sync_dir` before returning.
   SyncAll,
@@ -55,9 +75,35 @@ impl DiskCfg {
   }
 }
 
+/// Non-blocking exclusive advisory file lock guard releasing on drop.
+struct ScopeLockGuard(StdFile);
+
+impl Drop for ScopeLockGuard {
+  fn drop(&mut self) {
+    let _ = self.0.unlock();
+  }
+}
+
+async fn acquire_lock_file(path: &Path) -> ObjResult<ScopeLockGuard> {
+  loop {
+    let file = OpenOptions::new()
+      .create(true)
+      .write(true)
+      .truncate(false)
+      .open(path)
+      .map_err(map_io)?;
+    match file.try_lock() {
+      Ok(()) => return Ok(ScopeLockGuard(file)),
+      Err(TryLockError::WouldBlock) => yield_now().await,
+      Err(TryLockError::Error(err)) => return Err(map_io(err)),
+    }
+  }
+}
+
 /// Per-core local block object store driven by the current `hio` runtime.
 pub struct DiskObjStore {
   cfg: DiskCfg,
+  instance_id: u64,
   fence_cache: RefCell<HashMap<String, Epoch>>,
   tmp_seq: Cell<u64>,
 }
@@ -86,6 +132,7 @@ impl DiskObjStore {
     }
     Ok(Self {
       cfg,
+      instance_id: next_instance_tag(),
       fence_cache: RefCell::new(HashMap::new()),
       tmp_seq: Cell::new(1),
     })
@@ -103,30 +150,62 @@ impl DiskObjStore {
     self.cfg.root.join(FENCE_DIR).join(hex_name(scope, "afen"))
   }
 
+  fn fence_lock_path(&self, scope: &str) -> PathBuf {
+    self.cfg.root.join(FENCE_DIR).join(hex_name(scope, "lock"))
+  }
+
+  fn version_path(&self) -> PathBuf {
+    self.cfg.root.join(FENCE_DIR).join(VERSION_FILE)
+  }
+
+  fn version_lock_path(&self) -> PathBuf {
+    self.cfg.root.join(FENCE_DIR).join(VERSION_LOCK)
+  }
+
   fn next_tmp_path(&self) -> PathBuf {
     let seq = self.tmp_seq.get();
     self.tmp_seq.set(seq.wrapping_add(1));
-    self.cfg.root.join(TMP_DIR).join(format!("w-{seq}.tmp"))
+    self.cfg.root.join(TMP_DIR).join(format!(
+      "w-{}-{:016x}-{seq}.tmp",
+      process::id(),
+      self.instance_id
+    ))
   }
 
-  async fn write_atomic(&self, dst: &PathBuf, bytes: Vec<u8>) -> ObjResult<()> {
+  /// Writes `bytes` to an exclusively created temp file (`O_CREAT | O_EXCL`).
+  async fn write_temp_exclusive(&self, bytes: Vec<u8>) -> ObjResult<PathBuf> {
     let tmp = self.next_tmp_path();
     let file = open_opt()
       .write(true)
-      .create(true)
-      .truncate(true)
+      .create_new(true)
       .open(&tmp)
       .await
       .map_err(map_io)?;
-    let (res, _) = file.write_all_at(bytes, 0).await;
-    res.map_err(map_io)?;
-    match self.cfg.sync_policy {
-      SyncPolicy::Buffered => {}
-      SyncPolicy::SyncData => file.sync_data().await.map_err(map_io)?,
-      SyncPolicy::SyncAll => file.sync_all().await.map_err(map_io)?,
+    let write_res = async {
+      let (res, _) = file.write_all_at(bytes, 0).await;
+      res.map_err(map_io)?;
+      match self.cfg.sync_policy {
+        SyncPolicy::Buffered => {}
+        SyncPolicy::SyncData => file.sync_data().await.map_err(map_io)?,
+        SyncPolicy::SyncAll => file.sync_all().await.map_err(map_io)?,
+      }
+      file.close().await.map_err(map_io)?;
+      Ok(())
     }
-    file.close().await.map_err(map_io)?;
-    rename(&tmp, dst).await.map_err(map_io)?;
+    .await;
+    if let Err(err) = write_res {
+      let _ = remove_file(&tmp).await;
+      return Err(err);
+    }
+    Ok(tmp)
+  }
+
+  async fn write_atomic_replace(&self, dst: &Path, bytes: Vec<u8>) -> ObjResult<()> {
+    let tmp = self.write_temp_exclusive(bytes).await?;
+    if let Err(err) = rename(&tmp, dst).await {
+      let _ = remove_file(&tmp).await;
+      return Err(map_io(err));
+    }
     if self.cfg.sync_policy == SyncPolicy::SyncAll
       && let Some(parent) = dst.parent()
     {
@@ -135,10 +214,26 @@ impl DiskObjStore {
     Ok(())
   }
 
-  async fn load_fence(&self, scope: &str) -> ObjResult<Option<Epoch>> {
-    if let Some(&epoch) = self.fence_cache.borrow().get(scope) {
-      return Ok(Some(epoch));
+  /// Atomically publishes `bytes` to `dst` only if `dst` does not exist yet.
+  async fn write_if_absent(&self, dst: &Path, bytes: Vec<u8>) -> ObjResult<()> {
+    let tmp = self.write_temp_exclusive(bytes).await?;
+    let link_res = hard_link(&tmp, dst);
+    let _ = remove_file(&tmp).await;
+    if let Err(io) = link_res {
+      if io.kind() == ErrorKind::AlreadyExists {
+        return Err(ObjErr::AlreadyExists);
+      }
+      return Err(ObjErr::Io(Box::new(io)));
     }
+    if self.cfg.sync_policy == SyncPolicy::SyncAll
+      && let Some(parent) = dst.parent()
+    {
+      sync_dir(parent).await.map_err(map_io)?;
+    }
+    Ok(())
+  }
+
+  async fn load_fence_from_disk(&self, scope: &str) -> ObjResult<Option<Epoch>> {
     let path = self.fence_path(scope);
     match read(&path).await {
       Ok(raw) => {
@@ -157,25 +252,48 @@ impl DiskObjStore {
     }
   }
 
-  async fn read_header_and_key(&self, path: &PathBuf) -> ObjResult<(File, RawHeader, ObjKey)> {
+  /// Allocates and persists a strictly monotonic object version independent of epoch.
+  async fn next_version(&self) -> ObjResult<u64> {
+    let _guard = acquire_lock_file(&self.version_lock_path()).await?;
+    let path = self.version_path();
+    let cur = match read(&path).await {
+      Ok(raw) => decode_version(&raw)?,
+      Err(err) => {
+        let io: StdIoError = err.into();
+        if io.kind() == ErrorKind::NotFound {
+          0
+        } else {
+          return Err(ObjErr::Io(Box::new(io)));
+        }
+      }
+    };
+    let next = cur
+      .checked_add(1)
+      .ok_or_else(|| ObjErr::Backend("object version counter exhausted".into()))?;
+    let record = encode_version(next);
+    self.write_atomic_replace(&path, record.to_vec()).await?;
+    Ok(next)
+  }
+
+  async fn read_footer_and_key(&self, path: &Path) -> ObjResult<(File, RawFooter, ObjKey)> {
     let file = open_opt().read(true).open(path).await.map_err(map_io)?;
     let stat = file.stat().await.map_err(map_io)?;
-    if stat.size < OBJ_HEADER_LEN as u64 {
+    if stat.size < OBJ_FOOTER_LEN as u64 {
       return Err(ObjErr::Corrupt {
-        expected: OBJ_HEADER_LEN as u32,
+        expected: OBJ_FOOTER_LEN as u32,
         actual: stat.size as u32,
       });
     }
-    let (res, hdr_buf) = file.read_exact_at(vec![0_u8; OBJ_HEADER_LEN], 0).await;
+    let footer_off = stat.size - OBJ_FOOTER_LEN as u64;
+    let (res, ftr_buf) = file
+      .read_exact_at(vec![0_u8; OBJ_FOOTER_LEN], footer_off)
+      .await;
     res.map_err(map_io)?;
-    let hdr = decode_header(&hdr_buf)?;
-    let expected_total = hdr
-      .payload_off()
-      .checked_add(hdr.payload_len)
-      .ok_or(ObjErr::Corrupt {
-        expected: 0,
-        actual: 0,
-      })?;
+    let ftr = decode_footer(&ftr_buf)?;
+    let expected_total = ftr.expected_file_len().ok_or(ObjErr::Corrupt {
+      expected: 0,
+      actual: 0,
+    })?;
     if stat.size != expected_total {
       return Err(ObjErr::Corrupt {
         expected: expected_total as u32,
@@ -183,57 +301,63 @@ impl DiskObjStore {
       });
     }
     let (res, key_buf) = file
-      .read_exact_at(vec![0_u8; hdr.key_len as usize], OBJ_HEADER_LEN as u64)
+      .read_exact_at(vec![0_u8; ftr.key_len as usize], ftr.key_off())
       .await;
     res.map_err(map_io)?;
     let key_str = str::from_utf8(&key_buf).map_err(|_| ObjErr::InvalidKey)?;
     let key = ObjKey::parse(key_str)?;
-    Ok((file, hdr, key))
+    Ok((file, ftr, key))
   }
 }
 
 impl ObjStore for DiskObjStore {
   async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
     let dst = self.data_path(key);
-    let epoch = match &mode {
-      PutMode::Overwrite => Epoch(0),
+    match mode {
+      PutMode::Overwrite => {
+        let version = self.next_version().await?;
+        let (raw, meta) = encode_object(key, data, Epoch(0), version, self.cfg.block_byte);
+        self.write_atomic_replace(&dst, raw).await?;
+        Ok(meta)
+      }
       PutMode::IfAbsent => {
-        if metadata(&dst).await.is_ok() {
-          return Err(ObjErr::AlreadyExists);
-        }
-        Epoch(0)
+        let version = self.next_version().await?;
+        let (raw, meta) = encode_object(key, data, Epoch(0), version, self.cfg.block_byte);
+        self.write_if_absent(&dst, raw).await?;
+        Ok(meta)
       }
       PutMode::Fence { scope, epoch } => {
-        if let Some(fenced) = self.load_fence(scope).await?
-          && *epoch < fenced
+        let _guard = acquire_lock_file(&self.fence_lock_path(&scope)).await?;
+        if let Some(fenced) = self.load_fence_from_disk(&scope).await?
+          && epoch < fenced
         {
           return Err(ObjErr::StaleEpoch {
             expected: fenced,
-            actual: *epoch,
+            actual: epoch,
           });
         }
-        *epoch
+        let version = self.next_version().await?;
+        let (raw, meta) = encode_object(key, data, epoch, version, self.cfg.block_byte);
+        self.write_atomic_replace(&dst, raw).await?;
+        Ok(meta)
       }
-    };
-    let (raw, meta) = encode_object(key, data, epoch, self.cfg.block_byte);
-    self.write_atomic(&dst, raw).await?;
-    Ok(meta)
+    }
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
     let path = self.data_path(key);
-    let (file, hdr, stored_key) = self.read_header_and_key(&path).await?;
+    let (file, ftr, stored_key) = self.read_footer_and_key(&path).await?;
     if &stored_key != key {
       return Err(ObjErr::NotFound);
     }
     let (res, data) = file
-      .read_exact_at(vec![0_u8; hdr.payload_len as usize], hdr.payload_off())
+      .read_exact_at(vec![0_u8; ftr.payload_len as usize], ftr.payload_off())
       .await;
     res.map_err(map_io)?;
     let actual_crc = crc32(&data);
-    if actual_crc != hdr.payload_crc {
+    if actual_crc != ftr.payload_crc {
       return Err(ObjErr::Corrupt {
-        expected: hdr.payload_crc,
+        expected: ftr.payload_crc,
         actual: actual_crc,
       });
     }
@@ -242,26 +366,25 @@ impl ObjStore for DiskObjStore {
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
     let path = self.data_path(key);
-    let (file, hdr, stored_key) = self.read_header_and_key(&path).await?;
+    let (file, ftr, stored_key) = self.read_footer_and_key(&path).await?;
     if &stored_key != key {
       return Err(ObjErr::NotFound);
     }
-    let (start, end) = range.resolve(hdr.payload_len)?;
-    let blk = u64::from(hdr.block_byte);
+    let (start, end) = range.resolve(ftr.payload_len)?;
+    let blk = u64::from(ftr.block_byte);
     let first_blk = start / blk;
     let last_blk = (end - 1) / blk;
     let blk_cnt = (last_blk - first_blk + 1) as usize;
 
-    // Fetch only the checksum entries and data blocks touched by the range.
-    let crc_off = hdr.crc_table_off() + first_blk * 4;
+    let crc_off = ftr.crc_table_off() + first_blk * 4;
     let (res, crc_buf) = file.read_exact_at(vec![0_u8; blk_cnt * 4], crc_off).await;
     res.map_err(map_io)?;
 
     let mut out = Vec::with_capacity((end - start) as usize);
-    let payload_base = hdr.payload_off();
+    let payload_base = ftr.payload_off();
     for (idx, b_idx) in (first_blk..=last_blk).enumerate() {
       let b_start = b_idx * blk;
-      let b_end = (b_start + blk).min(hdr.payload_len);
+      let b_end = (b_start + blk).min(ftr.payload_len);
       let b_len = (b_end - b_start) as usize;
       let (res, blk_buf) = file
         .read_exact_at(vec![0_u8; b_len], payload_base + b_start)
@@ -286,11 +409,11 @@ impl ObjStore for DiskObjStore {
 
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
     let path = self.data_path(key);
-    let (_file, hdr, stored_key) = self.read_header_and_key(&path).await?;
+    let (_file, ftr, stored_key) = self.read_footer_and_key(&path).await?;
     if &stored_key != key {
       return Err(ObjErr::NotFound);
     }
-    Ok(hdr.into_meta(stored_key))
+    Ok(ftr.into_meta(stored_key))
   }
 
   async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
@@ -317,11 +440,11 @@ impl ObjStore for DiskObjStore {
     let mut out = Vec::new();
     for name in name_li {
       let path = data_dir.join(name);
-      let Ok((_file, hdr, key)) = self.read_header_and_key(&path).await else {
+      let Ok((_file, ftr, key)) = self.read_footer_and_key(&path).await else {
         continue;
       };
       if key.as_str().starts_with(prefix) {
-        out.push(hdr.into_meta(key));
+        out.push(ftr.into_meta(key));
       }
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -330,7 +453,8 @@ impl ObjStore for DiskObjStore {
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
-    if let Some(cur) = self.load_fence(scope).await?
+    let _guard = acquire_lock_file(&self.fence_lock_path(scope)).await?;
+    if let Some(cur) = self.load_fence_from_disk(scope).await?
       && epoch <= cur
     {
       return Err(ObjErr::StaleEpoch {
@@ -340,7 +464,7 @@ impl ObjStore for DiskObjStore {
     }
     let path = self.fence_path(scope);
     let record = encode_fence(epoch);
-    self.write_atomic(&path, record.to_vec()).await?;
+    self.write_atomic_replace(&path, record.to_vec()).await?;
     self.fence_cache.borrow_mut().insert(scope.to_owned(), epoch);
     Ok(epoch)
   }
