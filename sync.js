@@ -9,10 +9,21 @@
 //   unambiguous short name (hash, rel, s3).
 import { ERR_SYNC_FAIL, syncAll } from './tool/lib/sync.js'
 
+const arg_li = process.argv.slice(2),
+  conc_idx = arg_li.indexOf('--concurrency'),
+  conc_n = conc_idx >= 0 ? Number.parseInt(arg_li[conc_idx + 1], 10) || 0 : 0
+
 const main = async () => {
-  const repo_li = process.argv.slice(2).filter((arg) => !arg.startsWith('-'))
+  const repo_li = arg_li.filter(
+    (arg, idx) => !arg.startsWith('-') && arg_li[idx - 1] !== '--concurrency'
+  )
   try {
-    await syncAll(repo_li.length > 0 ? repo_li : null)
+    await syncAll(
+      repo_li.length > 0 ? repo_li : null,
+      undefined,
+      undefined,
+      conc_n > 0 ? { concurrency: conc_n } : undefined
+    )
   } catch (err) {
     if (Array.isArray(err) && err[0] === ERR_SYNC_FAIL) {
       for (const [repo, reason] of err[1]) {

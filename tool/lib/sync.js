@@ -21,7 +21,12 @@ import $ from './zx.js'
 const REMOTE_BASE = 'https://atomgit.com/anydb/',
   LOCK_POLL_MS = 200,
   LOCK_TIMEOUT_MS = 15_000,
-  DEFAULT_MODE = { push: false, autoCommit: false },
+  DEFAULT_MODE = {
+    push: false,
+    autoCommit: false,
+    concurrency: 4,
+    installDeps: true
+  },
   COMMIT_PROMPT =
     "查看当前 git status 与 git diff，如有改动执行 git add -A 并用英中双语两行标准格式执行 git commit -m '<英文行>' -m '<中文行>'（第1行英文 Conventional Commits：'<type>(<scope>): <英文摘要>' 或 '<type>: <英文摘要>'；第2行对应中文：'<中文类型>(<scope>): <中文摘要>' 或 '<中文类型>: <中文摘要>'；类型映射严格使用 feat/新增、fix/修复、docs/文档、refactor/重构、perf/性能、test/测试、chore/维护，不附加多余正文），不要修改代码也不要 git push",
   gitPathResolve = async (dir, name) => {
@@ -507,32 +512,61 @@ const REMOTE_BASE = 'https://atomgit.com/anydb/',
         if (merged && mode.push) await $`git -C ${dir} push`
       }
     }
+    // Install the dependencies a fresh checkout needs: codegraph and the
+    // commit tooling read package.json, and a missing node_modules makes the
+    // repository look unfinished on a new machine.
+    if (
+      mode.installDeps !== false &&
+      existsSync(join(dir, 'package.json')) &&
+      !existsSync(join(dir, 'node_modules'))
+    ) {
+      const [code, out] = await cmdRun(['bun', 'i'], dir)
+      if (code !== 0)
+        console.warn('bun i 失败（' + repo + '）：' + out.trim().slice(0, 200))
+    }
     // Run the version just synced, including on a fresh clone without node_modules.
     if (repo === 'ref') await $`bun ${join(dir, 'script/sync.js')}`
     if (!upstream_url) await codegraphSyncRepo(dir, true)
     return repo
   },
-  batchSync = async (entry_li, root_dir, remote_base, mode = DEFAULT_MODE) => {
-    const settled_li = await Promise.allSettled(
-        entry_li.map((pair) =>
-          syncRepo(
-            pair[REPO_LOCAL],
-            root_dir,
-            remote_base,
-            pair[REPO_REMOTE],
-            pair[REPO_UPSTREAM],
-            pair[REPO_UPSTREAM_BRANCH],
-            mode
-          )
-        )
-      ),
-      fail_li = []
-    settled_li.forEach((res, idx) => {
-      if (res.status === 'rejected') {
-        fail_li.push([entry_li[idx][REPO_LOCAL], res.reason])
+  // Bounded concurrency: a wave of sixty repositories must not open sixty
+  // git fetches and bun installs at once.
+  poolRun = async (item_li, worker, limit) => {
+    const fail_li = []
+    let next = 0
+    const run = async () => {
+      while (next < item_li.length) {
+        const item = item_li[next++]
+        try {
+          await worker(item)
+        } catch (err) {
+          fail_li.push([item[REPO_LOCAL], err])
+        }
       }
-    })
+    }
+    await Promise.all(
+      Array.from({ length: Math.max(1, Math.min(limit, item_li.length)) }, run)
+    )
     return fail_li
+  },
+  batchSync = async (entry_li, root_dir, remote_base, mode = DEFAULT_MODE) => {
+    const limit =
+      Number(mode.concurrency ?? DEFAULT_MODE.concurrency) ||
+      DEFAULT_MODE.concurrency
+    return poolRun(
+      entry_li,
+      (pair) =>
+        syncRepo(
+          pair[REPO_LOCAL],
+          root_dir,
+          remote_base,
+          pair[REPO_REMOTE],
+          pair[REPO_UPSTREAM],
+          pair[REPO_UPSTREAM_BRANCH],
+          mode
+        ),
+      limit
+    )
   },
   // One wave per directory depth: a repository is checked out only after every
   // repository that owns one of its parent directories, so an embedded
