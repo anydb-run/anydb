@@ -1,0 +1,76 @@
+[package]
+name = "anydb_mail_server"
+version = "0.1.0"
+description = "SMTP 25/465/587 mail service integrated with AnyDB mail tables and object storage"
+keywords = ["anydb", "mail", "smtp", "dkim", "imap"]
+categories = ["email", "database"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[features]
+default = ["send", "recv"]
+send = ["hio_smtp/send", "mail_auth_core/send", "dns"]
+recv = ["hio_smtp/recv", "mail_auth_core/verify"]
+dns = ["recv"]
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = "1.8.9"
+getrandom = "0.4.4"
+hio_cert_trait = { path = "../../../../io/hio/crypto/cert_trait" }
+hio_conn = { path = "../../../../io/hio/network/conn" }
+hio_smtp = { path = "../../../../io/hio/mail/smtp", default-features = false }
+s3fifo = "0.1.1"
+
+[dependencies.anydb_kv_spi]
+workspace = true
+
+[dependencies.anydb_mail_core]
+workspace = true
+
+[dependencies.anydb_mail_route]
+workspace = true
+
+[dependencies.anydb_obj_api]
+workspace = true
+
+[dependencies.anydb_tenant_spi]
+workspace = true
+
+[dependencies.drs_kdf]
+workspace = true
+
+[dependencies.icode]
+workspace = true
+
+[dependencies.ihash]
+workspace = true
+
+[dependencies.mail_auth_core]
+workspace = true
+default-features = false
+
+[dependencies.mime_stream]
+workspace = true
+
+[dependencies.v6pool]
+workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+anydb_tenant.workspace = true

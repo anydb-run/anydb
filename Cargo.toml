@@ -41,6 +41,7 @@ members = [
   "tenant/core",
   "mail/core",
   "mail/route",
+  "mail/server",
   "dns/core",
   "engine/admin",
   "engine/catalog",
@@ -161,6 +162,10 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_mail_route]
 path = "mail/route"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mail_server]
+path = "mail/server"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_dns_core]

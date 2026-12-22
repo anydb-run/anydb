@@ -1,0 +1,226 @@
+//! Route-rule evaluation for inbound RCPT TO policy.
+
+use anydb_kv_spi::KvStore;
+use anydb_mail_core::{
+  ACTION_FORWARD, ACTION_MAILBOX, ACTION_REJECT, ACTION_WORKER, MailPlane, ROUTE_CATCH_ALL,
+  ROUTE_EXACT, ROUTE_PLUS_PREFIX,
+};
+use anydb_obj_api::ObjStore;
+use anydb_tenant_spi::TenantId;
+
+use crate::{
+  error::Result,
+  util::{lookup_global_domain, split_mailbox},
+};
+
+/// Accepted recipient routing action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteAction {
+  /// Deliver into a local mailbox.
+  Mailbox {
+    /// Target account identifier.
+    account_id: u64,
+  },
+  /// Forward to an external recipient.
+  Forward {
+    /// Target recipient address.
+    target: String,
+  },
+  /// Hand to a path-trigger worker.
+  Worker {
+    /// Worker action target path.
+    target: String,
+  },
+}
+
+/// Per-recipient routing context threaded into delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailRouteCtx {
+  /// Owning tenant.
+  pub tenant_id: TenantId,
+  /// Owning domain identifier.
+  pub domain_id: u64,
+  /// Normalized domain name.
+  pub domain_norm: String,
+  /// Normalized local part.
+  pub local_norm: String,
+  /// Normalized full recipient address.
+  pub recipient: String,
+  /// Selected action.
+  pub action: RouteAction,
+}
+
+/// Recipient decision used by direct API callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteOutcome {
+  /// Recipient accepted with its routing context.
+  Accept(MailRouteCtx),
+  /// Temporary failure.
+  TempFail {
+    /// SMTP status code.
+    code: u16,
+    /// Human-readable reason.
+    msg: String,
+  },
+  /// Permanent rejection.
+  PermFail {
+    /// SMTP status code.
+    code: u16,
+    /// Human-readable reason.
+    msg: String,
+  },
+}
+
+fn rule_matches(kind: u8, pattern: &str, local_norm: &str) -> bool {
+  let pattern_norm = pattern.trim().to_ascii_lowercase();
+  match kind {
+    ROUTE_EXACT => pattern_norm == local_norm,
+    ROUTE_PLUS_PREFIX => {
+      local_norm == pattern_norm
+        || local_norm
+          .strip_prefix(&pattern_norm)
+          .is_some_and(|suffix| suffix.starts_with('+'))
+    }
+    ROUTE_CATCH_ALL => pattern_norm.is_empty() || pattern_norm == "*" || pattern_norm == "@",
+    _ => false,
+  }
+}
+
+/// Resolves and evaluates all route rules for one recipient address.
+pub async fn evaluate_route<S: KvStore + Clone, O: ObjStore>(
+  plane: &MailPlane<S, O>,
+  tenant_id: TenantId,
+  domain_id: u64,
+  recipient: &str,
+  _now_ms: u64,
+) -> Result<RouteOutcome> {
+  let Some((local_norm, domain_norm)) = split_mailbox(recipient)? else {
+    return Ok(RouteOutcome::PermFail {
+      code: 550,
+      msg: "5.1.1 malformed recipient".to_owned(),
+    });
+  };
+  let Some(domain) = plane.get_domain(tenant_id, domain_id).await? else {
+    return Ok(RouteOutcome::PermFail {
+      code: 550,
+      msg: "5.1.2 domain not found".to_owned(),
+    });
+  };
+  if !domain.user_recv_enabled {
+    return Ok(RouteOutcome::PermFail {
+      code: 550,
+      msg: "5.1.2 domain receiving disabled".to_owned(),
+    });
+  }
+  if domain.domain_norm != domain_norm {
+    return Ok(RouteOutcome::PermFail {
+      code: 550,
+      msg: "5.1.2 relay denied".to_owned(),
+    });
+  }
+  let normalized_recipient = format!("{local_norm}@{domain_norm}");
+  let rules = plane.route_rules_of(tenant_id, domain_id).await?;
+  for rule in rules {
+    if !rule.enabled || !rule_matches(rule.match_kind, &rule.match_pattern, &local_norm) {
+      continue;
+    }
+    let action = match rule.action {
+      ACTION_REJECT => {
+        let msg = if rule.action_target.is_empty() {
+          "5.7.1 rejected by policy".to_owned()
+        } else {
+          rule.action_target.clone()
+        };
+        return Ok(RouteOutcome::PermFail { code: 550, msg });
+      }
+      ACTION_MAILBOX => {
+        let Ok(account_id) = rule.action_target.trim().parse::<u64>() else {
+          return Ok(RouteOutcome::PermFail {
+            code: 550,
+            msg: "5.1.1 invalid mailbox target".to_owned(),
+          });
+        };
+        let Some(account) = plane.get_account(tenant_id, account_id).await? else {
+          return Ok(RouteOutcome::PermFail {
+            code: 550,
+            msg: "5.1.1 no such mailbox".to_owned(),
+          });
+        };
+        if !account.enabled || !account.recv_enabled {
+          return Ok(RouteOutcome::PermFail {
+            code: 550,
+            msg: "5.1.1 mailbox disabled".to_owned(),
+          });
+        }
+        RouteAction::Mailbox { account_id }
+      }
+      ACTION_FORWARD => {
+        if rule.action_target.trim().is_empty() {
+          return Ok(RouteOutcome::PermFail {
+            code: 550,
+            msg: "5.1.1 empty forward target".to_owned(),
+          });
+        }
+        RouteAction::Forward {
+          target: rule.action_target.trim().to_owned(),
+        }
+      }
+      ACTION_WORKER => RouteAction::Worker {
+        target: rule.action_target.trim().to_owned(),
+      },
+      _ => {
+        return Ok(RouteOutcome::PermFail {
+          code: 550,
+          msg: "5.1.1 unsupported route action".to_owned(),
+        });
+      }
+    };
+    return Ok(RouteOutcome::Accept(MailRouteCtx {
+      tenant_id,
+      domain_id,
+      domain_norm,
+      local_norm,
+      recipient: normalized_recipient,
+      action,
+    }));
+  }
+  if let Some(account) = plane
+    .account_by_local(tenant_id, domain_id, &local_norm)
+    .await?
+  {
+    if account.enabled && account.recv_enabled {
+      return Ok(RouteOutcome::Accept(MailRouteCtx {
+        tenant_id,
+        domain_id,
+        domain_norm,
+        local_norm,
+        recipient: normalized_recipient,
+        action: RouteAction::Mailbox {
+          account_id: account.account_id,
+        },
+      }));
+    }
+    return Ok(RouteOutcome::PermFail {
+      code: 550,
+      msg: "5.1.1 mailbox disabled".to_owned(),
+    });
+  }
+  Ok(RouteOutcome::PermFail {
+    code: 550,
+    msg: "5.1.1 no such mailbox".to_owned(),
+  })
+}
+
+/// Resolves the verified tenant/domain owner of an arbitrary recipient address.
+pub async fn resolve_recipient<S: KvStore + Clone, O: ObjStore>(
+  plane: &MailPlane<S, O>,
+  recipient: &str,
+) -> Result<Option<(TenantId, u64, String, String)>> {
+  let Some((local_norm, domain_norm)) = split_mailbox(recipient)? else {
+    return Ok(None);
+  };
+  let Some((tenant_id, domain_id)) = lookup_global_domain(plane, &domain_norm).await? else {
+    return Ok(None);
+  };
+  Ok(Some((tenant_id, domain_id, local_norm, domain_norm)))
+}

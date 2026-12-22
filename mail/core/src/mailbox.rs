@@ -12,10 +12,10 @@ use crate::{
   },
   model::{
     ACTION_MAILBOX, AccountRecord, AttachmentInput, AttachmentRecord, DIRECTION_INBOUND,
-    InboundMessageInput, MESSAGE_STORED, MessageRecord, OUTBOX_PENDING, ObjBlobRef, OutboxRecord,
-    RouteRuleRecord, placement_for_size,
+    DIRECTION_OUTBOUND, InboundMessageInput, MESSAGE_QUEUED, MESSAGE_STORED, MessageRecord,
+    OUTBOX_PENDING, ObjBlobRef, OutboxRecord, RouteRuleRecord, placement_for_size,
   },
-  platform::MailPlane,
+  platform::{MailPlane, now_ms as platform_now_ms},
 };
 
 /// Request arguments for creating one mail account.
@@ -82,6 +82,30 @@ pub struct OutboxReq<'a> {
   pub now_ms: u64,
 }
 
+/// Request arguments for storing one outbound submission message.
+pub struct OutboundMessageInput<'a> {
+  /// Envelope sender.
+  pub envelope_from: &'a str,
+  /// Destination recipient addresses.
+  pub envelope_to_li: &'a [String],
+  /// Destination recipient domain.
+  pub rcpt_domain: &'a str,
+  /// Raw RFC 5322 message bytes.
+  pub raw_eml: &'a [u8],
+  /// Optional pre-parsed RFC Message-ID.
+  pub rfc_message_id: Option<&'a str>,
+  /// Optional pre-parsed subject.
+  pub subject: Option<&'a str>,
+  /// Owning resource bucket id for the raw blob reference.
+  pub bucket_resource_id: u64,
+  /// Causal trace identifier.
+  pub trace_id: u64,
+  /// Causal hop depth.
+  pub hop_depth: u8,
+  /// Creation timestamp.
+  pub now_ms: u64,
+}
+
 /// Parses one raw RFC 5322 message through the streaming MIME parser.
 pub fn parse_mail_raw(raw: &[u8]) -> Result<mime_stream::ParsedMail> {
   let mut parser = mime_stream::MimeParser::new(mime_stream::ParserCfg::default());
@@ -135,6 +159,23 @@ impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     };
     self.put_account(tenant_id, &record).await?;
     Ok(record)
+  }
+
+  /// Replaces one account password with a fresh 49-byte DRS KDF hash.
+  pub async fn set_account_password(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    password: &[u8],
+    now_ms: u64,
+  ) -> Result<AccountRecord> {
+    let Some(mut account) = self.get_account(tenant_id, account_id).await? else {
+      return Err(Error::NotFound);
+    };
+    account.pw_hash = drs_kdf::hash(password)?;
+    account.updated_ms = now_ms;
+    self.put_account(tenant_id, &account).await?;
+    Ok(account)
   }
 
   /// Loads one account row.
@@ -410,6 +451,53 @@ impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
     ))
   }
 
+  /// Deletes one message row plus attachment rows and releases account quota.
+  pub async fn delete_message(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    message_id: u64,
+  ) -> Result<bool> {
+    let Some(record) = self.get_message(tenant_id, account_id, message_id).await? else {
+      return Ok(false);
+    };
+    let mut req = SysScanReq::new(SysTableId::MAIL_ATTACHMENT, tenant_id);
+    req.limit = 10_000;
+    let mut cursor = self.attachment.scan(self.store.clone(), req).await?;
+    let mut part_li = Vec::new();
+    while let Some(row) = cursor.next_row().await? {
+      let stored = anydb_sys_table::decode_stored(&row.value)
+        .map_err(|_| Error::InvalidRow("attachment value decode"))?;
+      let attachment: AttachmentRecord =
+        icode::decode(&stored.payload).map_err(|_| Error::InvalidRow("attachment decode"))?;
+      if attachment.account_id == account_id && attachment.message_id == message_id {
+        part_li.push(attachment.part_idx);
+      }
+    }
+    for part_idx in part_li {
+      self
+        .attachment
+        .delete(
+          &self.store,
+          tenant_id,
+          &attachment_pk(account_id, message_id, part_idx),
+        )
+        .await?;
+    }
+    let removed = self
+      .message
+      .delete(&self.store, tenant_id, &message_pk(account_id, message_id))
+      .await?;
+    if removed && let Some(mut account) = self.get_account(tenant_id, account_id).await? {
+      account.storage_used_byte = account
+        .storage_used_byte
+        .saturating_sub(record.total_size_byte);
+      account.updated_ms = platform_now_ms();
+      self.put_account(tenant_id, &account).await?;
+    }
+    Ok(removed)
+  }
+
   /// Loads one attachment row.
   pub async fn get_attachment(
     &self,
@@ -474,6 +562,116 @@ impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
       return Err(Error::InvalidRow("attachment content hash mismatch"));
     }
     Ok(data)
+  }
+
+  /// Stores one outbound message body and schedules its first outbox task.
+  pub async fn store_outbound_message(
+    &self,
+    tenant_id: TenantId,
+    account_id: u64,
+    req: &OutboundMessageInput<'_>,
+  ) -> Result<(MessageRecord, OutboxRecord)> {
+    let Some(mut account) = self.get_account(tenant_id, account_id).await? else {
+      return Err(Error::NotFound);
+    };
+    let parsed = parse_mail_raw(req.raw_eml)?;
+    let message_id = self.alloc_id(b"mail_message_id").await?;
+    let raw_key_text = raw_object_key(tenant_id.get(), account_id, message_id);
+    let raw_key = ObjKey::parse(&raw_key_text)?;
+    let _meta = self
+      .obj
+      .put(&raw_key, req.raw_eml, PutMode::Overwrite)
+      .await?;
+    let raw_blob_ref = blob_ref(
+      req.bucket_resource_id,
+      &raw_key_text,
+      req.raw_eml,
+      placement_for_size(req.raw_eml.len()),
+    );
+    let total_size = req.raw_eml.len() as u64;
+    let new_used = account.storage_used_byte.saturating_add(total_size);
+    if account.storage_quota_byte > 0 && new_used > account.storage_quota_byte {
+      return Err(Error::QuotaExceeded);
+    }
+    let subject = req
+      .subject
+      .map(str::to_owned)
+      .or_else(|| parsed.subject.clone())
+      .unwrap_or_default();
+    let rfc_message_id = req
+      .rfc_message_id
+      .map(str::to_owned)
+      .or_else(|| parsed.message_id.clone())
+      .unwrap_or_default();
+    let record = MessageRecord {
+      message_id,
+      account_id,
+      domain_id: account.domain_id,
+      direction: DIRECTION_OUTBOUND,
+      state: MESSAGE_QUEUED,
+      envelope_from: req.envelope_from.to_owned(),
+      envelope_to_li: req.envelope_to_li.to_vec(),
+      rfc_message_id: rfc_message_id.clone(),
+      subject,
+      snippet: parsed.snippet.clone(),
+      auth_result_mask: 0,
+      raw_blob_ref,
+      total_size_byte: total_size,
+      attachment_cnt: 0,
+      folder_id: 0,
+      uid_validity: account.uid_validity,
+      mailbox_uid: account.next_uid,
+      flag_mask: 0,
+      mod_seq: 1,
+      created_ms: req.now_ms,
+    };
+    let payload = icode::encode(&record);
+    self
+      .message
+      .put(
+        &self.store,
+        anydb_sys_table::PutReq {
+          tenant_id,
+          primary_key: message_pk(account_id, message_id),
+          payload,
+          index_li: vec![
+            anydb_sys_table::IndexEntry {
+              id: 1,
+              key: message_received_index(account_id, req.now_ms),
+            },
+            anydb_sys_table::IndexEntry {
+              id: 2,
+              key: message_folder_index(account_id, 0, account.next_uid),
+            },
+            anydb_sys_table::IndexEntry {
+              id: 3,
+              key: message_rfc_index(account.domain_id, ihash::hash64(rfc_message_id.as_bytes())),
+            },
+          ],
+          policy: anydb_sys_table::WritePolicy::CreateOnly,
+        },
+      )
+      .await?;
+    account.storage_used_byte = new_used;
+    account.next_uid = account.next_uid.saturating_add(1);
+    account.updated_ms = req.now_ms;
+    self.put_account(tenant_id, &account).await?;
+    let outbox = self
+      .create_outbox(&OutboxReq {
+        tenant_id,
+        domain_id: account.domain_id,
+        account_id: Some(account_id),
+        message_id,
+        envelope_from: req.envelope_from,
+        rcpt_domain: req.rcpt_domain,
+        rcpt_to_li: req.envelope_to_li,
+        raw_blob_ref,
+        trace_id: req.trace_id,
+        hop_depth: req.hop_depth,
+        now_ms: req.now_ms,
+      })
+      .await?;
+    Ok((record, outbox))
   }
 
   /// Creates one scheduled outbox delivery task.

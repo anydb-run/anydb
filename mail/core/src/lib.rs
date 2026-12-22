@@ -24,7 +24,9 @@ pub use key::{
   blob_ref, domain_global_key, domain_global_value, domain_name_index, domain_pk, host_ip_pk,
   host_name_index, ip_pool_pk, message_pk, outbox_pk, raw_object_key, route_rule_pk, v6_lease_pk,
 };
-pub use mailbox::{CreateAccountReq, OutboxReq, RouteRuleReq, parse_mail_raw};
+pub use mailbox::{
+  CreateAccountReq, OutboundMessageInput, OutboxReq, RouteRuleReq, parse_mail_raw,
+};
 pub use model::{
   ACTION_DISCARD, ACTION_FORWARD, ACTION_MAILBOX, ACTION_REJECT, ACTION_WORKER, AccountRecord,
   AttachmentInput, AttachmentRecord, DIRECTION_INBOUND, DIRECTION_OUTBOUND, DKIM_ACTIVE,
