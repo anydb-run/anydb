@@ -1,7 +1,7 @@
 //! One SQL worker core: PostgreSQL listeners, cancel plan and Unix socket.
 
 use core::{cell::RefCell, pin::pin, time::Duration};
-use std::{path::PathBuf, rc::Rc, time::Instant};
+use std::{env, path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
 use anydb_kv_spi::KvStore;
@@ -34,6 +34,7 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
+  service,
   server::{
     bootstrap::await_listener_li,
     generic::{ModuleCoreCtx, ModuleListener},
@@ -313,6 +314,18 @@ where
     handle_li.push(plain_handle);
   }
 
+  #[cfg(feature = "dns")]
+  {
+    let conf_dir = env::var_os("ANYDB_CONF_DIR")
+      .map_or_else(|| PathBuf::from("/etc/anydb"), PathBuf::from);
+    match service::spawn_core_services(&engine, &stop, &conf_dir) {
+      Ok(extra) => handle_li.extend(extra),
+      Err(err) => {
+        stop.trigger();
+        return Err(err);
+      }
+    }
+  }
   // Every other enabled engine shares this worker core's event loop and the
   // core's explicit worker index, so their lease slots stay disjoint from PG.
   match pinned(|| {

@@ -1,6 +1,10 @@
 //! Compile-time DNS and mail service wiring for the top-level daemon.
 
-use std::path::Path;
+use std::{
+  net::{SocketAddr, TcpListener, UdpSocket},
+  path::Path,
+  rc::Rc,
+};
 
 #[cfg(feature = "dns")]
 use anydb_dns_server::{DnsServerConfig, load_dns_config};
@@ -112,4 +116,172 @@ pub async fn init_root_mail_base<B: anydb_kv_spi::KvStore + Clone>(
     .await
     .map(|_| ())
     .map_err(|err| Error::Invalid(format!("root mail base init failed: {err}")))
+}
+
+/// Spawns per-core DNS and SMTP listeners when `/etc/anydb` configuration files exist.
+#[cfg(feature = "dns")]
+pub fn spawn_core_services<B: anydb_kv_spi::KvStore + Clone + 'static>(
+  engine: &Rc<anydb_pg_engine::EngineCtx<B>>,
+  stop: &anydb_net::Shutdown,
+  dir: &Path,
+) -> Result<Vec<hio::JoinHandle<Result<()>>>> {
+  let mut handle_li = Vec::new();
+  if !dir.join("dns.nt").exists() {
+    return Ok(handle_li);
+  }
+  let cfg = load_mail_dns_cfg(dir)?;
+  let core = hio::current_net_core();
+  let addr = cfg
+    .dns
+    .listen_addr
+    .parse::<SocketAddr>()
+    .or_else(|_| {
+      format!("{}:{}", cfg.dns.listen_addr, cfg.dns.listen_port).parse::<SocketAddr>()
+    })
+    .map_err(|_| Error::Invalid(format!("invalid dns listen address `{}`", cfg.dns.listen_addr)))?;
+  let udp = UdpSocket::bind(addr)
+    .map_err(|err| Error::Invalid(format!("dns udp bind failed: {err}")))?;
+  let _ = udp.set_nonblocking(true);
+  let udp_sock = anydb_dns_server::adopt_udp(core.clone(), udp)
+    .map_err(|err| Error::Invalid(format!("dns udp adopt failed: {err}")))?;
+  let tcp = TcpListener::bind(addr)
+    .map_err(|err| Error::Invalid(format!("dns tcp bind failed: {err}")))?;
+  let _ = tcp.set_nonblocking(true);
+  let tcp_listener = anydb_dns_server::adopt_tcp(core.clone(), tcp)
+    .map_err(|err| Error::Invalid(format!("dns tcp adopt failed: {err}")))?;
+  let dns_cfg = cfg.dns.clone();
+  let dns_backend = engine.backend.clone();
+  let dns_stop = stop.clone();
+  let join_udp = hio::spawn_local(async move {
+    let plane = anydb_dns_core::DnsPlane::new(dns_backend)
+      .map_err(|err| Error::Invalid(format!("dns plane init failed: {err}")))?;
+    let authority = anydb_dns_server::AuthorityService::new(
+      plane,
+      anydb_dns_server::NoDynamic,
+      dns_cfg.clone(),
+    );
+    let abort = hio_sync::AbortSource::new();
+    let token = abort.token();
+    let serve = anydb_dns_server::serve_udp(udp_sock, &authority, &dns_cfg, &token);
+    let mut serve = core::pin::pin!(serve);
+    let mut stop_wait = core::pin::pin!(dns_stop.wait());
+    if matches!(hio::select(&mut stop_wait, &mut serve).await, hio::Either::Left(())) {
+      abort.abort();
+      let _ = serve.await;
+      return Ok(());
+    }
+    serve
+      .await
+      .map_err(|err| Error::Invalid(format!("dns udp serve failed: {err}")))
+  });
+  handle_li.push(join_udp);
+  let dns_cfg = cfg.dns.clone();
+  let dns_backend = engine.backend.clone();
+  let dns_stop = stop.clone();
+  let join_tcp = hio::spawn_local(async move {
+    let plane = anydb_dns_core::DnsPlane::new(dns_backend)
+      .map_err(|err| Error::Invalid(format!("dns plane init failed: {err}")))?;
+    let authority = anydb_dns_server::AuthorityService::new(
+      plane,
+      anydb_dns_server::NoDynamic,
+      dns_cfg.clone(),
+    );
+    let abort = hio_sync::AbortSource::new();
+    let token = abort.token();
+    let serve = anydb_dns_server::serve_tcp(tcp_listener, &authority, &dns_cfg, &token);
+    let mut serve = core::pin::pin!(serve);
+    let mut stop_wait = core::pin::pin!(dns_stop.wait());
+    if matches!(hio::select(&mut stop_wait, &mut serve).await, hio::Either::Left(())) {
+      abort.abort();
+      let _ = serve.await;
+      return Ok(());
+    }
+    serve
+      .await
+      .map_err(|err| Error::Invalid(format!("dns tcp serve failed: {err}")))
+  });
+  handle_li.push(join_tcp);
+
+  #[cfg(feature = "mail_send")]
+  if dir.join("mail.nt").exists() {
+    let mail_cfg = cfg.mail.clone();
+    let mail_backend = engine.backend.clone();
+    let mail_stop = stop.clone();
+    let join_mail = hio::spawn_local(async move {
+      use anydb_mail_core::MailPlane;
+      use anydb_mail_server::MailServer;
+      use crate::{error::Error, worker_obj::KvObjStore};
+      use hio_smtp::{ServerRole, SmtpServer, SmtpServerCfg};
+      let obj = KvObjStore::new(mail_backend.clone());
+      let plane = MailPlane::new(mail_backend, obj)
+        .map_err(|err| Error::Invalid(format!("mail plane init failed: {err}")))?;
+      let server = Rc::new(MailServer::new(plane, mail_cfg.clone()));
+      let core = hio::current_net_core();
+      let pool = core.shared_pool();
+      let mut port_li = mail_cfg.port_li.clone();
+      port_li.sort_unstable();
+      port_li.dedup();
+      let mut tasks = Vec::new();
+      for port in port_li {
+        let role = match port {
+          25 => ServerRole::Inbound25,
+          465 => ServerRole::Submit465,
+          587 => ServerRole::Submit587,
+          _ => continue,
+        };
+        let std_listener = TcpListener::bind(("0.0.0.0", port))
+          .map_err(|err| Error::Invalid(format!("smtp bind port {port} failed: {err}")))?;
+        let _ = std_listener.set_nonblocking(true);
+        let listener = SmtpServer::from_std_listener(core.clone(), std_listener)
+          .map_err(|err| Error::Invalid(format!("smtp adopt port {port} failed: {err}")))?;
+        let base_cfg = SmtpServerCfg::new(role, mail_cfg.hostname.clone());
+        let smtp_cfg = SmtpServerCfg {
+          max_msg_byte: mail_cfg.max_msg_byte,
+          enable_starttls: !matches!(role, ServerRole::Submit465),
+          ..base_cfg
+        };
+        let smtp = SmtpServer::plaintext(smtp_cfg, pool.clone());
+        let mail_srv = Rc::clone(&server);
+        let stop_task = mail_stop.clone();
+        let task = hio::spawn_local(async move {
+          let abort = hio_sync::AbortSource::new();
+          let token = abort.token();
+          let server_ref: &MailServer<_, _, _, _> = &mail_srv;
+          let serve = async {
+            match role {
+              ServerRole::Inbound25 => {
+                smtp
+                  .serve_inbound_listener(listener, &*server_ref, &*server_ref, &token)
+                  .await
+              }
+              _ => {
+                smtp
+                  .serve_submit_listener(listener, &*server_ref, &*server_ref, &token)
+                  .await
+              }
+            }
+          };
+          let mut serve = core::pin::pin!(serve);
+          let mut stop_wait = core::pin::pin!(stop_task.wait());
+          if matches!(hio::select(&mut stop_wait, &mut serve).await, hio::Either::Left(())) {
+            abort.abort();
+            let _ = serve.await;
+            return Ok(());
+          }
+          serve
+            .await
+            .map_err(|err| Error::Invalid(format!("smtp port {port} serve failed: {err}")))
+        });
+        tasks.push(task);
+      }
+      let mut stop_wait = core::pin::pin!(mail_stop.wait());
+      stop_wait.as_mut().await;
+      for task in tasks {
+        let _ = task.await;
+      }
+      Ok(())
+    });
+    handle_li.push(join_mail);
+  }
+  Ok(handle_li)
 }

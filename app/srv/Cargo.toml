@@ -26,7 +26,9 @@ mail_send = [
   "dns",
   "dep:anydb_mail_core",
   "dep:anydb_mail_server",
-  "dep:anydb_sys_table"
+  "dep:anydb_sys_table",
+  "dep:anydb_obj_api",
+  "dep:hio_smtp"
 ]
 builtin_all = [
   "pg_trgm",
@@ -119,6 +121,7 @@ anydb_runtime.workspace = true
 anydb_kv_spi.workspace = true
 anydb_worker_spi = { workspace = true, optional = true }
 anydb_obj_api = { workspace = true, optional = true }
+hio_smtp = { version = "0.1.0", optional = true }
 anydb_worker_host = { workspace = true, optional = true }
 hipstr = { workspace = true, optional = true }
 anydb_worker_deploy = { workspace = true, optional = true }

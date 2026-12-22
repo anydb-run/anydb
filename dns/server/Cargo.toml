@@ -28,11 +28,11 @@ workspace = true
 workspace = true
 
 [dependencies]
-hio_dns = { path = "../../../../io/hio/network/dns" }
-hio_net = { path = "../../../../io/hio/network/net" }
-hio_sync = { path = "../../../../io/hio/kernel/sync" }
-hio_tcp = { path = "../../../../io/hio/network/tcp" }
-hio_trait = { path = "../../../../io/hio/kernel/trait" }
+hio_dns.workspace = true
+hio_net.workspace = true
+hio_sync.workspace = true
+hio_tcp = "0.2.1"
+hio_trait.workspace = true
 s3fifo = "0.1.1"
 
 [dependencies.anydb_dns_core]
@@ -72,7 +72,7 @@ workspace = true
 anydb_kv_mock.workspace = true
 anydb_mail_route.workspace = true
 hlc_clock.workspace = true
-hio_buf = { path = "../../../../io/hio/kernel/buf" }
-hio_exec = { path = "../../../../io/hio/kernel/exec" }
-hio_mock = { path = "../../../../io/hio/kernel/mock" }
-hio_net = { path = "../../../../io/hio/network/net" }
+hio_buf.workspace = true
+hio_exec = "0.2.4"
+hio_mock = "0.2.2"
+hio_net.workspace = true

@@ -32,9 +32,9 @@ workspace = true
 [dependencies]
 blake3 = "1.8.9"
 getrandom = "0.4.4"
-hio_cert_trait = { path = "../../../../io/hio/crypto/cert_trait" }
-hio_conn = { path = "../../../../io/hio/network/conn" }
-hio_smtp = { path = "../../../../io/hio/mail/smtp", default-features = false }
+hio_cert_trait = "0.1.1"
+hio_conn = "0.1.2"
+hio_smtp = { version = "0.1.0", default-features = false }
 s3fifo = "0.1.1"
 
 [dependencies.anydb_kv_spi]
