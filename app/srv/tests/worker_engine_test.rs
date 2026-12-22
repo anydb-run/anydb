@@ -1,3 +1,5 @@
+#![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
+
 use anydb_worker_spi::{FnPath, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota};
 
 fn test_bundle(module: &str, source: &[u8]) -> WorkerBundle {

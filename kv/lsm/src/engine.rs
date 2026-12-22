@@ -1,36 +1,56 @@
-//! Per-core `!Send` LSM engine combining `kv/format`, `cache/hybrid`, and `obj/api`.
+//! Per-core `!Send` LSM engine with durable-before-visible SyncWal, CAS Manifest, and cursor replay.
 
-use std::{cell::RefCell, collections::BTreeMap, mem, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, mem, rc::Rc};
 
 use anydb_cache_hybrid::{BlockKey, HybridCache};
 use anydb_kv_format::{
-  DataBlock, EntryKind, FOOTER_LEN, Manifest, SstBuilder, SstFilter, SstFooter, SstIndex, SstMeta,
-  WAL_OP_DELETE, WAL_OP_PUT, WalOp, WalRecord, decode_manifest, decode_wal_stream,
-  encode_manifest, encode_wal_frame,
+  CompressionKind, DataBlock, EntryKind, FOOTER_LEN, FormatErr, Manifest, SstBuilder, SstFilterRef,
+  SstFooter, SstIndexRef, SstMeta, WalOp, WalRecord, decode_manifest, encode_wal_batch,
+  encode_wal_frame, try_encode_manifest,
 };
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjStore, PutMode};
+use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjListPaginated, ObjStore, PutMode};
 use hio_cache::{BlockKind, CacheStats};
 
 use crate::{
   config::{DurabilityMode, LsmCfg},
   error::{LsmErr, LsmResult},
+  gate::AsyncGate,
+  keys::{manifest_cas_key, manifest_key, map_obj_err, parse_key, sst_key_str, wal_key},
+  replay::{MemTable, ReplayOut, apply_wal_to_mem, replay_wal_cursor, replay_wal_paginated},
 };
 
-type MemTable = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+struct ImmLayer {
+  max_seq: u64,
+  table: MemTable,
+}
+
+#[derive(Clone)]
+struct InFlightFlush {
+  gen_id: u64,
+  layer_cnt: usize,
+  flushed_seq: u64,
+  sst_meta: Option<SstMeta>,
+}
 
 struct LsmState {
   active: MemTable,
   active_byte: usize,
-  imm_li: Vec<MemTable>,
-  pending_wal: Vec<WalRecord>,
+  active_max_seq: u64,
+  imm_li: Vec<ImmLayer>,
+  pending_wal: VecDeque<WalRecord>,
   next_seq: u64,
+  durable_wal_seq: u64,
   manifest: Manifest,
+  manifest_obj_ver: Option<u64>,
+  in_flight_flush: Option<InFlightFlush>,
 }
 
 struct Inner<O> {
   cfg: LsmCfg,
   obj: O,
   cache: HybridCache<O>,
+  wal_gate: AsyncGate,
+  flush_gate: AsyncGate,
   state: RefCell<LsmState>,
 }
 
@@ -41,65 +61,61 @@ pub struct LsmEngine<O> {
 }
 
 impl<O: ObjStore> LsmEngine<O> {
-  /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays pending WAL frames.
+  /// Fences `cfg.scope` at `cfg.epoch`, loads the latest Manifest, and replays WAL via cursor.
   pub async fn open(cfg: LsmCfg, obj: O, cache: HybridCache<O>) -> LsmResult<Self> {
     cfg.validate()?;
     obj
       .fence_epoch(&cfg.scope, cfg.epoch)
       .await
       .map_err(map_obj_err)?;
+    let (manifest, manifest_obj_ver) = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
+    let replayed = replay_wal_cursor(&obj, cfg.shard_id, manifest.wal_flushed_seq).await?;
+    Ok(Self::from_parts(
+      cfg,
+      obj,
+      cache,
+      manifest,
+      manifest_obj_ver,
+      replayed,
+    ))
+  }
 
-    let manifest_key = parse_key(&format!("shard/{}/manifest", cfg.shard_id))?;
-    let mut manifest = match obj.get(&manifest_key).await {
-      Ok(raw) => decode_manifest(&raw)?,
-      Err(ObjErr::NotFound) => Manifest {
-        shard_id: cfg.shard_id,
-        epoch: cfg.epoch.0,
-        next_sst_id: 1,
-        wal_flushed_seq: 0,
-        low_watermark_seq: 0,
-        sst_li: Vec::new(),
-      },
-      Err(e) => return Err(map_obj_err(e)),
+  fn from_parts(
+    cfg: LsmCfg,
+    obj: O,
+    cache: HybridCache<O>,
+    manifest: Manifest,
+    manifest_obj_ver: Option<u64>,
+    replayed: ReplayOut,
+  ) -> Self {
+    let durable_wal_seq = replayed.last_seq.max(manifest.wal_flushed_seq);
+    let next_seq = durable_wal_seq.saturating_add(1);
+    let active_max_seq = if replayed.active.is_empty() {
+      0
+    } else {
+      replayed.last_seq
     };
-    manifest.epoch = cfg.epoch.0;
-
-    let mut active = MemTable::new();
-    let mut active_byte = 0_usize;
-    let mut next_seq = manifest.wal_flushed_seq.saturating_add(1);
-
-    let wal_prefix = format!("shard/{}/wal/", cfg.shard_id);
-    let wal_meta_li = obj
-      .list_prefix(&wal_prefix, usize::MAX)
-      .await
-      .map_err(map_obj_err)?;
-    for meta in wal_meta_li {
-      let raw = obj.get(&meta.key).await.map_err(map_obj_err)?;
-      let recovered = decode_wal_stream(&raw)?;
-      for rec in recovered.record_li {
-        if rec.seq <= manifest.wal_flushed_seq {
-          continue;
-        }
-        next_seq = next_seq.max(rec.seq.saturating_add(1));
-        apply_wal_to_mem(&mut active, &mut active_byte, rec.op_li());
-      }
-    }
-
-    Ok(Self {
+    Self {
       inner: Rc::new(Inner {
         cfg,
         obj,
         cache,
+        wal_gate: AsyncGate::new(),
+        flush_gate: AsyncGate::new(),
         state: RefCell::new(LsmState {
-          active,
-          active_byte,
+          active: replayed.active,
+          active_byte: replayed.active_byte,
+          active_max_seq,
           imm_li: Vec::new(),
-          pending_wal: Vec::new(),
+          pending_wal: VecDeque::new(),
           next_seq,
+          durable_wal_seq,
           manifest,
+          manifest_obj_ver,
+          in_flight_flush: None,
         }),
       }),
-    })
+    }
   }
 
   /// Returns the shard identifier owned by this engine.
@@ -114,13 +130,25 @@ impl<O: ObjStore> LsmEngine<O> {
     self.inner.cfg.epoch
   }
 
+  /// Returns the highest WAL sequence confirmed durable in object storage.
+  #[inline]
+  pub fn durable_wal_seq(&self) -> u64 {
+    self.inner.state.borrow().durable_wal_seq
+  }
+
+  /// Returns the next sequence number that will be assigned to a successful write.
+  #[inline]
+  pub fn next_seq(&self) -> u64 {
+    self.inner.state.borrow().next_seq
+  }
+
   /// Returns a snapshot of hybrid cache hit and object fetch counters.
   #[inline]
   pub fn cache_stats(&self) -> CacheStats {
     self.inner.cache.stats()
   }
 
-  /// Returns a cloned snapshot of the current Manifest.
+  /// Returns a cloned snapshot of the current committed Manifest.
   pub fn manifest_snapshot(&self) -> Manifest {
     self.inner.state.borrow().manifest.clone()
   }
@@ -135,132 +163,157 @@ impl<O: ObjStore> LsmEngine<O> {
     self.write_batch(vec![WalOp::delete(key)], None).await
   }
 
-  /// Applies an atomic mutation batch with optional per-call durability override.
+  /// Applies an atomic mutation batch, publishing `SyncWal` writes only after durable ack.
   pub async fn write_batch(
     &self,
     op_li: Vec<WalOp>,
     durability: Option<DurabilityMode>,
   ) -> LsmResult<u64> {
     let mode = durability.unwrap_or(self.inner.cfg.durability);
-    let rec = {
-      let mut st = self.inner.state.borrow_mut();
-      let seq = st.next_seq;
-      let rec = WalRecord::new(seq, op_li)?;
-      st.next_seq = st.next_seq.saturating_add(1);
-      let mut active_byte = st.active_byte;
-      apply_wal_to_mem(&mut st.active, &mut active_byte, rec.op_li());
-      st.active_byte = active_byte;
-      if st.active_byte >= self.inner.cfg.memtable_max_byte {
-        let frozen = mem::take(&mut st.active);
-        st.active_byte = 0;
-        st.imm_li.push(frozen);
-      }
-      if mode == DurabilityMode::AsyncBatch {
-        st.pending_wal.push(rec);
-        return Ok(seq);
-      }
-      rec
-    };
+    let _wal_guard = self.inner.wal_gate.acquire().await;
 
-    self.put_wal_frame(&rec).await?;
-    Ok(rec.seq)
+    let seq = self.inner.state.borrow().next_seq;
+    // Validate replay bounds and operation tags before mutating memory or allocating seq.
+    let rec = WalRecord::new(seq, op_li)?;
+
+    if mode == DurabilityMode::AsyncBatch {
+      let mut st = self.inner.state.borrow_mut();
+      self.apply_visible(&mut st, rec.op_li(), seq);
+      st.pending_wal.push_back(rec);
+      st.next_seq = seq.saturating_add(1);
+      return Ok(seq);
+    }
+
+    let segments = {
+      let st = self.inner.state.borrow();
+      let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
+      build_wal_segments(&st.pending_wal, Some(&rec), split_at)?
+    };
+    for (first_seq, last_seq, payload) in segments {
+      let key = wal_key(self.inner.cfg.shard_id, first_seq)?;
+      self
+        .inner
+        .obj
+        .put(&key, &payload, self.fence_mode())
+        .await
+        .map_err(map_obj_err)?;
+      let mut st = self.inner.state.borrow_mut();
+      trim_pending_up_to(&mut st.pending_wal, last_seq);
+      st.durable_wal_seq = st.durable_wal_seq.max(last_seq);
+    }
+
+    let mut st = self.inner.state.borrow_mut();
+    trim_pending_up_to(&mut st.pending_wal, seq);
+    self.apply_visible(&mut st, rec.op_li(), seq);
+    st.next_seq = seq.saturating_add(1);
+    st.durable_wal_seq = st.durable_wal_seq.max(seq);
+    Ok(seq)
   }
 
-  /// Persists all queued async WAL records as one fenced WAL object.
+  /// Persists queued async WAL records without draining them before durable confirmation.
   pub async fn flush_wal(&self) -> LsmResult<Option<u64>> {
-    let pending = {
-      let mut st = self.inner.state.borrow_mut();
+    let _wal_guard = self.inner.wal_gate.acquire().await;
+    let segments = {
+      let st = self.inner.state.borrow();
       if st.pending_wal.is_empty() {
         return Ok(None);
       }
-      mem::take(&mut st.pending_wal)
+      let split_at = st.in_flight_flush.as_ref().map(|f| f.flushed_seq);
+      build_wal_segments(&st.pending_wal, None, split_at)?
     };
-    let last_seq = pending.last().map_or(0, |r| r.seq);
-    let mut payload = Vec::new();
-    for rec in &pending {
-      payload.extend_from_slice(&encode_wal_frame(rec));
+    let mut final_seq = None;
+    for (first_seq, last_seq, payload) in segments {
+      let key = wal_key(self.inner.cfg.shard_id, first_seq)?;
+      self
+        .inner
+        .obj
+        .put(&key, &payload, self.fence_mode())
+        .await
+        .map_err(map_obj_err)?;
+      let mut st = self.inner.state.borrow_mut();
+      trim_pending_up_to(&mut st.pending_wal, last_seq);
+      st.durable_wal_seq = st.durable_wal_seq.max(last_seq);
+      final_seq = Some(last_seq);
     }
-    let key = parse_key(&format!(
-      "shard/{}/wal/{last_seq:020}",
-      self.inner.cfg.shard_id
-    ))?;
-    self
-      .inner
-      .obj
-      .put(&key, &payload, self.fence_mode())
-      .await
-      .map_err(map_obj_err)?;
-    Ok(Some(last_seq))
+    Ok(final_seq)
   }
 
-  /// Freezes active memory and flushes all in-memory layers into one fenced SST + Manifest.
+  /// Freezes active memory and atomically publishes SST + Manifest via CAS and EpochFence.
+  ///
+  /// Frozen layers and WAL records stay intact until Manifest publication succeeds.
   pub async fn flush(&self) -> LsmResult<Option<SstMeta>> {
-    let (merged, sst_id, flushed_seq) = {
+    let _flush_guard = self.inner.flush_gate.acquire().await;
+
+    let inflight = {
       let mut st = self.inner.state.borrow_mut();
-      if !st.active.is_empty() {
-        let frozen = mem::take(&mut st.active);
-        st.active_byte = 0;
-        st.imm_li.push(frozen);
-      }
-      if st.imm_li.is_empty() {
-        return Ok(None);
-      }
-      let imm_li = mem::take(&mut st.imm_li);
-      st.pending_wal.clear();
-      let mut merged = MemTable::new();
-      for table in imm_li {
-        for (k, v) in table {
-          merged.insert(k, v);
+      if st.in_flight_flush.is_none() {
+        if !st.active.is_empty() {
+          let max_seq = st.active_max_seq;
+          let table = mem::take(&mut st.active);
+          st.active_byte = 0;
+          st.active_max_seq = 0;
+          st.imm_li.push(ImmLayer { max_seq, table });
         }
+        if st.imm_li.is_empty() {
+          return Ok(None);
+        }
+        let layer_cnt = st.imm_li.len();
+        let flushed_seq = st
+          .imm_li
+          .iter()
+          .take(layer_cnt)
+          .map(|l| l.max_seq)
+          .max()
+          .unwrap_or(0);
+        let gen_id = st.manifest.next_sst_id;
+        st.in_flight_flush = Some(InFlightFlush {
+          gen_id,
+          layer_cnt,
+          flushed_seq,
+          sst_meta: None,
+        });
       }
-      let sst_id = st.manifest.next_sst_id;
-      st.manifest.next_sst_id = st.manifest.next_sst_id.saturating_add(1);
-      let flushed_seq = st.next_seq.saturating_sub(1);
-      (merged, sst_id, flushed_seq)
-    };
-
-    let mut builder = SstBuilder::new(self.inner.cfg.block_size_byte);
-    for (k, v) in &merged {
-      match v {
-        Some(bytes) => builder.push(k, EntryKind::Put, bytes)?,
-        None => builder.push(k, EntryKind::Delete, &[])?,
+      match st.in_flight_flush.clone() {
+        Some(f) => f,
+        None => return Ok(None),
       }
-    }
-    let built = builder.finish()?;
-    let obj_key_str = format!("shard/{}/sst/{sst_id:020}", self.inner.cfg.shard_id);
-    let obj_key = parse_key(&obj_key_str)?;
-    self
-      .inner
-      .obj
-      .put(&obj_key, &built.bytes, self.fence_mode())
-      .await
-      .map_err(map_obj_err)?;
-
-    let meta = SstMeta {
-      sst_id,
-      level: 0,
-      obj_key: obj_key_str,
-      min_key: built.min_key,
-      max_key: built.max_key,
-      size_byte: built.bytes.len() as u64,
-      entry_cnt: built.entry_cnt,
     };
 
-    let manifest_bytes = {
-      let mut st = self.inner.state.borrow_mut();
-      st.manifest.sst_li.push(meta.clone());
-      st.manifest.wal_flushed_seq = st.manifest.wal_flushed_seq.max(flushed_seq);
-      st.manifest.epoch = self.inner.cfg.epoch.0;
-      encode_manifest(&st.manifest)
+    let meta = match inflight.sst_meta {
+      Some(existing) => existing,
+      None => {
+        let built_meta = self.write_sst_once(inflight.gen_id, inflight.layer_cnt).await?;
+        let mut st = self.inner.state.borrow_mut();
+        if let Some(f) = st.in_flight_flush.as_mut() {
+          f.sst_meta = Some(built_meta.clone());
+        }
+        built_meta
+      }
     };
-    let manifest_key = parse_key(&format!("shard/{}/manifest", self.inner.cfg.shard_id))?;
-    self
-      .inner
-      .obj
-      .put(&manifest_key, &manifest_bytes, self.fence_mode())
-      .await
-      .map_err(map_obj_err)?;
 
+    let (candidate, manifest_bytes, expected_obj_ver) = {
+      let st = self.inner.state.borrow();
+      let mut candidate = st.manifest.clone();
+      candidate.sst_li.push(meta.clone());
+      candidate.next_sst_id = inflight.gen_id.saturating_add(1);
+      candidate.wal_flushed_seq = candidate.wal_flushed_seq.max(inflight.flushed_seq);
+      candidate.epoch = self.inner.cfg.epoch.0;
+      let bytes = try_encode_manifest(&candidate)?;
+      (candidate, bytes, st.manifest_obj_ver)
+    };
+
+    let published_ver = self
+      .publish_manifest_cas(inflight.gen_id, &manifest_bytes, expected_obj_ver)
+      .await?;
+
+    let mut st = self.inner.state.borrow_mut();
+    st.manifest = candidate;
+    st.manifest_obj_ver = Some(published_ver);
+    let drain_n = inflight.layer_cnt.min(st.imm_li.len());
+    st.imm_li.drain(..drain_n);
+    trim_pending_up_to(&mut st.pending_wal, inflight.flushed_seq);
+    st.durable_wal_seq = st.durable_wal_seq.max(inflight.flushed_seq);
+    st.in_flight_flush = None;
     Ok(Some(meta))
   }
 
@@ -272,7 +325,7 @@ impl<O: ObjStore> LsmEngine<O> {
         return Ok(entry.clone());
       }
       for imm in st.imm_li.iter().rev() {
-        if let Some(entry) = imm.get(key) {
+        if let Some(entry) = imm.table.get(key) {
           return Ok(entry.clone());
         }
       }
@@ -311,7 +364,7 @@ impl<O: ObjStore> LsmEngine<O> {
       let st = self.inner.state.borrow();
       merge_mem_range(&mut merged, &st.active, start, end);
       for imm in st.imm_li.iter().rev() {
-        merge_mem_range(&mut merged, imm, start, end);
+        merge_mem_range(&mut merged, &imm.table, start, end);
       }
       let mut overlap: Vec<SstMeta> = st
         .manifest
@@ -351,6 +404,144 @@ impl<O: ObjStore> LsmEngine<O> {
     Ok(out)
   }
 
+  fn apply_visible(&self, st: &mut LsmState, op_li: &[WalOp], seq: u64) {
+    let mut active_byte = st.active_byte;
+    apply_wal_to_mem(&mut st.active, &mut active_byte, op_li);
+    st.active_byte = active_byte;
+    st.active_max_seq = seq;
+    if st.active_byte >= self.inner.cfg.memtable_max_byte {
+      let table = mem::take(&mut st.active);
+      st.active_byte = 0;
+      st.active_max_seq = 0;
+      st.imm_li.push(ImmLayer { max_seq: seq, table });
+    }
+  }
+
+  async fn write_sst_once(&self, gen_id: u64, layer_cnt: usize) -> LsmResult<SstMeta> {
+    let merged = {
+      let st = self.inner.state.borrow();
+      let mut merged = MemTable::new();
+      let end = layer_cnt.min(st.imm_li.len());
+      for layer in &st.imm_li[..end] {
+        for (k, v) in &layer.table {
+          merged.insert(k.clone(), v.clone());
+        }
+      }
+      merged
+    };
+    let mut builder = SstBuilder::new(self.inner.cfg.block_size_byte).with_level(0)?;
+    for (k, v) in &merged {
+      match v {
+        Some(bytes) => builder.push(k, EntryKind::Put, bytes)?,
+        None => builder.push(k, EntryKind::Delete, &[])?,
+      }
+    }
+    let built = builder.finish()?;
+    let obj_key_str = sst_key_str(self.inner.cfg.shard_id, gen_id);
+    let obj_key = parse_key(&obj_key_str)?;
+
+    match self.inner.obj.head(&obj_key).await {
+      Ok(existing) => {
+        let same_owner = existing.epoch == self.inner.cfg.epoch;
+        let same_len = existing.size_byte == built.bytes.len() as u64;
+        if same_owner && same_len && existing.checksum.verify(&built.bytes).is_ok() {
+          return Ok(SstMeta {
+            sst_id: gen_id,
+            level: 0,
+            obj_key: obj_key_str,
+            min_key: built.min_key,
+            max_key: built.max_key,
+            size_byte: built.bytes.len() as u64,
+            entry_cnt: built.entry_cnt,
+          });
+        }
+        if existing.epoch > self.inner.cfg.epoch {
+          return Err(LsmErr::Fenced {
+            expected: existing.epoch,
+            actual: self.inner.cfg.epoch,
+          });
+        }
+        return Err(LsmErr::ManifestConflict { version: gen_id });
+      }
+      Err(ObjErr::NotFound) => {
+        self
+          .inner
+          .obj
+          .put(&obj_key, &built.bytes, self.fence_mode())
+          .await
+          .map_err(map_obj_err)?;
+      }
+      Err(e) => return Err(map_obj_err(e)),
+    }
+
+    Ok(SstMeta {
+      sst_id: gen_id,
+      level: 0,
+      obj_key: obj_key_str,
+      min_key: built.min_key,
+      max_key: built.max_key,
+      size_byte: built.bytes.len() as u64,
+      entry_cnt: built.entry_cnt,
+    })
+  }
+
+  async fn publish_manifest_cas(
+    &self,
+    cas_ver: u64,
+    manifest_bytes: &[u8],
+    expected_obj_ver: Option<u64>,
+  ) -> LsmResult<u64> {
+    let m_key = manifest_key(self.inner.cfg.shard_id)?;
+    match self.inner.obj.head(&m_key).await {
+      Ok(remote_meta) => {
+        if Some(remote_meta.version) != expected_obj_ver {
+          let remote_bytes = self.inner.obj.get(&m_key).await.map_err(map_obj_err)?;
+          if remote_bytes == manifest_bytes {
+            return Ok(remote_meta.version);
+          }
+          if remote_meta.epoch > self.inner.cfg.epoch {
+            return Err(LsmErr::Fenced {
+              expected: remote_meta.epoch,
+              actual: self.inner.cfg.epoch,
+            });
+          }
+          return Err(LsmErr::ManifestConflict { version: cas_ver });
+        }
+      }
+      Err(ObjErr::NotFound) => {
+        if expected_obj_ver.is_some() {
+          return Err(LsmErr::ManifestConflict { version: cas_ver });
+        }
+      }
+      Err(e) => return Err(map_obj_err(e)),
+    }
+
+    let cas_key = manifest_cas_key(self.inner.cfg.shard_id, self.inner.cfg.epoch, cas_ver)?;
+    match self
+      .inner
+      .obj
+      .put(&cas_key, manifest_bytes, PutMode::IfAbsent)
+      .await
+    {
+      Ok(_) => {}
+      Err(ObjErr::AlreadyExists) => {
+        let existing = self.inner.obj.get(&cas_key).await.map_err(map_obj_err)?;
+        if existing != manifest_bytes {
+          return Err(LsmErr::ManifestConflict { version: cas_ver });
+        }
+      }
+      Err(e) => return Err(map_obj_err(e)),
+    }
+
+    let published = self
+      .inner
+      .obj
+      .put(&m_key, manifest_bytes, self.fence_mode())
+      .await
+      .map_err(map_obj_err)?;
+    Ok(published.version)
+  }
+
   async fn get_in_sst(&self, meta: &SstMeta, key: &[u8]) -> LsmResult<Option<Option<Vec<u8>>>> {
     let obj_key = parse_key(&meta.obj_key)?;
     let footer = self.fetch_footer(&obj_key, meta).await?;
@@ -369,7 +560,7 @@ impl<O: ObjStore> LsmEngine<O> {
       )
       .await
       .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
-    let filter = SstFilter::decode(&filter_raw)?;
+    let filter = SstFilterRef::decode(&filter_raw)?;
     if !filter.may_contain(key) {
       return Ok(None);
     }
@@ -389,7 +580,7 @@ impl<O: ObjStore> LsmEngine<O> {
       )
       .await
       .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
-    let index = SstIndex::decode_checked(&index_raw)?;
+    let index = SstIndexRef::decode_checked(&index_raw)?;
     let Some(entry) = index.find_block(key) else {
       return Ok(None);
     };
@@ -441,12 +632,15 @@ impl<O: ObjStore> LsmEngine<O> {
       )
       .await
       .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
-    let index = SstIndex::decode_checked(&index_raw)?;
-    for entry in &index.entry_li {
-      if entry.last_key.as_slice() < start {
+    let index = SstIndexRef::decode_checked(&index_raw)?;
+    for i in 0..index.len() {
+      let Some(entry) = index.get(i) else {
+        continue;
+      };
+      if entry.last_key < start {
         continue;
       }
-      if !end.is_empty() && entry.first_key.as_slice() >= end {
+      if !end.is_empty() && entry.first_key >= end {
         break;
       }
       let block_raw = self
@@ -501,21 +695,6 @@ impl<O: ObjStore> LsmEngine<O> {
     Ok(SstFooter::decode(&footer_raw)?)
   }
 
-  async fn put_wal_frame(&self, rec: &WalRecord) -> LsmResult<()> {
-    let raw = encode_wal_frame(rec);
-    let key = parse_key(&format!(
-      "shard/{}/wal/{:020}",
-      self.inner.cfg.shard_id, rec.seq
-    ))?;
-    self
-      .inner
-      .obj
-      .put(&key, &raw, self.fence_mode())
-      .await
-      .map_err(map_obj_err)?;
-    Ok(())
-  }
-
   fn fence_mode(&self) -> PutMode {
     PutMode::Fence {
       scope: self.inner.cfg.scope.clone(),
@@ -524,15 +703,112 @@ impl<O: ObjStore> LsmEngine<O> {
   }
 }
 
-fn apply_wal_to_mem(mem: &mut MemTable, byte_acc: &mut usize, op_li: &[WalOp]) {
-  for op in op_li {
-    if op.kind == WAL_OP_PUT {
-      *byte_acc = byte_acc.saturating_add(op.key.len() + op.val.len());
-      mem.insert(op.key.clone(), Some(op.val.clone()));
-    } else if op.kind == WAL_OP_DELETE {
-      *byte_acc = byte_acc.saturating_add(op.key.len());
-      mem.insert(op.key.clone(), None);
+impl<O: ObjStore + ObjListPaginated> LsmEngine<O> {
+  /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
+  pub async fn open_paginated(cfg: LsmCfg, obj: O, cache: HybridCache<O>) -> LsmResult<Self> {
+    cfg.validate()?;
+    obj
+      .fence_epoch(&cfg.scope, cfg.epoch)
+      .await
+      .map_err(map_obj_err)?;
+    let (manifest, manifest_obj_ver) = load_manifest(&obj, cfg.shard_id, cfg.epoch).await?;
+    let replayed = replay_wal_paginated(&obj, cfg.shard_id, manifest.wal_flushed_seq).await?;
+    Ok(Self::from_parts(
+      cfg,
+      obj,
+      cache,
+      manifest,
+      manifest_obj_ver,
+      replayed,
+    ))
+  }
+}
+
+async fn load_manifest<O: ObjStore>(
+  obj: &O,
+  shard_id: u64,
+  epoch: Epoch,
+) -> LsmResult<(Manifest, Option<u64>)> {
+  let m_key = manifest_key(shard_id)?;
+  match obj.head(&m_key).await {
+    Ok(meta) => {
+      let raw = obj.get(&m_key).await.map_err(map_obj_err)?;
+      let mut manifest = decode_manifest(&raw)?;
+      manifest.epoch = epoch.0;
+      Ok((manifest, Some(meta.version)))
     }
+    Err(ObjErr::NotFound) => Ok((
+      Manifest {
+        shard_id,
+        epoch: epoch.0,
+        next_sst_id: 1,
+        wal_flushed_seq: 0,
+        low_watermark_seq: 0,
+        sst_li: Vec::new(),
+      },
+      None,
+    )),
+    Err(e) => Err(map_obj_err(e)),
+  }
+}
+
+fn trim_pending_up_to(pending: &mut VecDeque<WalRecord>, seq: u64) {
+  while pending.front().is_some_and(|r| r.seq <= seq) {
+    let _ = pending.pop_front();
+  }
+}
+
+fn build_wal_segments(
+  pending: &VecDeque<WalRecord>,
+  extra: Option<&WalRecord>,
+  split_at: Option<u64>,
+) -> LsmResult<Vec<(u64, u64, Vec<u8>)>> {
+  let mut before = Vec::new();
+  let mut after = Vec::new();
+  for rec in pending {
+    if let Some(boundary) = split_at
+      && rec.seq <= boundary
+    {
+      before.push(rec.clone());
+    } else {
+      after.push(rec.clone());
+    }
+  }
+  if let Some(rec) = extra {
+    if let Some(boundary) = split_at
+      && rec.seq <= boundary
+    {
+      before.push(rec.clone());
+    } else {
+      after.push(rec.clone());
+    }
+  }
+  let mut out = Vec::with_capacity(2);
+  if !before.is_empty() {
+    out.push(encode_segment(&before)?);
+  }
+  if !after.is_empty() {
+    out.push(encode_segment(&after)?);
+  }
+  Ok(out)
+}
+
+fn encode_segment(recs: &[WalRecord]) -> LsmResult<(u64, u64, Vec<u8>)> {
+  let first_seq = recs.first().map_or(0, |r| r.seq);
+  let last_seq = recs.last().map_or(0, |r| r.seq);
+  if recs.len() == 1 {
+    return Ok((first_seq, last_seq, encode_wal_frame(&recs[0])));
+  }
+  match encode_wal_batch(recs, CompressionKind::Lz4Frame) {
+    Ok(bytes) => Ok((first_seq, last_seq, bytes)),
+    Err(FormatErr::PayloadTooLarge { .. }) => {
+      let mut out = Vec::new();
+      for rec in recs {
+        out.extend_from_slice(&encode_wal_frame(rec));
+      }
+      Ok((first_seq, last_seq, out))
+    }
+    Err(e) => Err(LsmErr::Format(e)),
   }
 }
 
@@ -550,15 +826,4 @@ fn in_range(key: &[u8], start: &[u8], end: &[u8]) -> bool {
 
 fn sst_overlaps(meta: &SstMeta, start: &[u8], end: &[u8]) -> bool {
   meta.max_key.as_slice() >= start && (end.is_empty() || meta.min_key.as_slice() < end)
-}
-
-fn parse_key(raw: &str) -> LsmResult<ObjKey> {
-  ObjKey::parse(raw).map_err(|e| LsmErr::Obj(e.to_string().into()))
-}
-
-fn map_obj_err(err: ObjErr) -> LsmErr {
-  match err {
-    ObjErr::StaleEpoch { expected, actual } => LsmErr::Fenced { expected, actual },
-    other => LsmErr::Obj(other.to_string().into()),
-  }
 }

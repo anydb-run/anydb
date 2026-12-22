@@ -121,7 +121,7 @@ dependencies = [
  "ctor",
  "hio",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "itoa",
  "jiff 1.1.1",
  "log_init",
@@ -145,7 +145,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "thiserror",
 ]
@@ -164,7 +164,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "ipnet",
  "itoa",
  "jiff 1.1.1",
@@ -203,7 +203,7 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "ordkey",
  "strum",
  "thiserror",
@@ -225,7 +225,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -245,7 +245,7 @@ dependencies = [
  "hio_conn",
  "hio_exec",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "itoa",
  "pg_bytea",
  "serde",
@@ -263,7 +263,7 @@ dependencies = [
  "hio_rpc",
  "hio_trait",
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "memento_hash",
  "quepaxa_io",
  "thiserror",
@@ -286,7 +286,7 @@ dependencies = [
  "anydb_obj_api",
  "byte_ancestor",
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "memento_hash",
  "serde",
  "thiserror",
@@ -349,7 +349,7 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "loser_tree",
  "ordkey",
@@ -372,7 +372,7 @@ dependencies = [
  "hio",
  "hio_exec",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "serde",
  "sonic-rs",
  "thiserror",
@@ -450,7 +450,7 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "itoa",
  "jiff 1.1.1",
  "loser_tree",
@@ -525,7 +525,7 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "itoa",
  "lexf",
  "mcut",
@@ -542,7 +542,7 @@ dependencies = [
  "anydb_plan",
  "anydb_sql_dialect",
  "anydb_sql_ir",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "itoa",
  "pg_bytea",
  "sonic-rs",
@@ -564,7 +564,7 @@ dependencies = [
  "hio",
  "hipstr",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "ordkey",
  "pg_bytea",
  "smallvec",
@@ -607,7 +607,7 @@ dependencies = [
  "anydb_obj_api",
  "crc32fast",
  "hio",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -616,7 +616,7 @@ version = "0.1.0"
 dependencies = [
  "eliasfano",
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "lz4_frame",
  "mzstd",
  "prefix_block",
@@ -645,7 +645,7 @@ dependencies = [
  "hio",
  "hio_exec",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "smallvec",
 ]
 
@@ -662,7 +662,7 @@ dependencies = [
  "hio_rpc",
  "hio_trait",
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "memento_hash",
  "thiserror",
 ]
@@ -679,7 +679,7 @@ dependencies = [
  "heavy_keeper",
  "hio",
  "hio_cache",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "memento_hash",
  "thiserror",
 ]
@@ -704,7 +704,7 @@ dependencies = [
  "hio",
  "hio_cache",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "memento_hash",
  "ordkey",
 ]
@@ -726,7 +726,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "log_init",
  "rcgen",
@@ -740,7 +740,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "hio",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -753,7 +753,7 @@ dependencies = [
  "eliasfano",
  "hio",
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "prefix_block",
 ]
 
@@ -784,7 +784,7 @@ dependencies = [
  "anydb_obj_ec",
  "crc32fast",
  "hio",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -807,7 +807,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_obj_api",
  "hio",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -828,7 +828,7 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "mapped_cidr",
  "ordkey",
  "thiserror",
@@ -849,7 +849,7 @@ dependencies = [
  "ctor",
  "hio",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "log_init",
  "thiserror",
@@ -865,7 +865,7 @@ dependencies = [
  "cc",
  "hio_sync",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "libc",
  "thiserror",
  "uuid",
@@ -886,7 +886,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "phf",
 ]
 
@@ -942,7 +942,7 @@ dependencies = [
  "hio_trait",
  "hipstr",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "itoa",
  "log",
  "ordkey",
@@ -1002,7 +1002,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_vm",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "pg_bytea",
  "thiserror",
 ]
@@ -1019,7 +1019,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hio_sync",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "ipnet",
  "itoa",
  "jiff 1.1.1",
@@ -1054,7 +1054,7 @@ dependencies = [
  "hio_conn",
  "hio_sync",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "pg_bytea",
  "smallvec",
  "thiserror",
@@ -1085,7 +1085,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "ordkey",
  "thiserror",
@@ -1108,7 +1108,7 @@ dependencies = [
  "anydb_sql_ir",
  "bigdecimal",
  "hio_sync",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "jiff 1.1.1",
  "phf",
  "thiserror",
@@ -1129,7 +1129,7 @@ dependencies = [
  "equi_depth",
  "freq_sketch",
  "hipstr",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "ord_histogram",
  "ordkey",
  "sampled_ndv",
@@ -1149,7 +1149,7 @@ dependencies = [
  "anydb_tuple",
  "getrandom 0.4.4",
  "hmac 0.13.0",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "myers_dist",
  "pbkdf2",
  "pwhash",
@@ -1165,7 +1165,7 @@ dependencies = [
  "anydb_base",
  "anydb_engine_spi",
  "hio_sync",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -1190,7 +1190,7 @@ dependencies = [
  "hio_mesh",
  "hio_sync",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "thiserror",
 ]
@@ -1272,7 +1272,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "log_init",
  "sd_reload",
@@ -1295,7 +1295,7 @@ dependencies = [
  "hio",
  "hipstr",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "ipnet",
  "jiff 1.1.1",
  "ordkey",
@@ -1347,7 +1347,7 @@ dependencies = [
  "hio_exec",
  "hio_sync",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "ordkey",
  "thiserror",
 ]
@@ -1400,7 +1400,7 @@ dependencies = [
  "crc32fast",
  "cron_tick",
  "hio",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "lz4_frame",
  "serde",
  "sonic-rs",
@@ -1423,7 +1423,7 @@ dependencies = [
  "hio_tls",
  "hio_trait",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "rcgen",
  "rustls",
 ]
@@ -1447,7 +1447,7 @@ dependencies = [
  "anydb_worker_spi",
  "hio",
  "hlc_clock",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "serde",
  "sonic-rs",
  "thiserror",
@@ -1459,7 +1459,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_worker_spi",
  "hio",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "libc",
  "size_lru",
  "thiserror",
@@ -2136,7 +2136,7 @@ version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d172523e3ba316a04b9d47b6a1e4b94fd67d2b032f9887362630f5eaf84097e9"
 dependencies = [
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -2226,7 +2226,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "073fd67a4516e0efdd4748cc733d5600861b875a7a122e9a05d0ad6506b45c28"
 dependencies = [
  "fearless_simd",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -2311,7 +2311,7 @@ dependencies = [
  "hio_fs",
  "hio_sync",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "s3fifo",
  "thiserror",
  "tinylfu",
@@ -2330,7 +2330,7 @@ dependencies = [
  "hio_signal",
  "hio_sync",
  "hio_tls",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "rustls",
  "rustls-graviola-quic",
@@ -2392,7 +2392,7 @@ dependencies = [
  "hio_tls",
  "hio_trait",
  "hio_uds",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "log",
  "thiserror",
 ]
@@ -2406,7 +2406,7 @@ dependencies = [
  "fastrand",
  "hio_exec",
  "hio_sync",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -2425,7 +2425,7 @@ dependencies = [
  "hio_tcp",
  "hio_trait",
  "hio_udp",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "smallvec",
  "thiserror",
 ]
@@ -2494,7 +2494,7 @@ dependencies = [
  "hio_http_base",
  "hio_sync",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "smallvec",
 ]
 
@@ -2545,7 +2545,7 @@ dependencies = [
  "hio_posix",
  "hio_slab",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "libc",
  "parking_lot",
 ]
@@ -2563,7 +2563,7 @@ dependencies = [
  "hio_reactor",
  "hio_slab",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "libc",
  "parking_lot",
 ]
@@ -2597,7 +2597,7 @@ dependencies = [
  "hio_queue",
  "hio_slab",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -2620,7 +2620,7 @@ checksum = "dd9ed1631c0e023479f1d546ed99ed6a9d5f09fd9b2780c604861e4fc9db8367"
 dependencies = [
  "hio_slab",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "libc",
 ]
 
@@ -2631,7 +2631,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a561c3870ff40f0a4cfb45f55544214bc95f0fdbcdcf560fd0bd3bcaeeef16bf"
 dependencies = [
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "libc",
  "thiserror",
 ]
@@ -2644,7 +2644,7 @@ checksum = "d233c71579b0ed3371b423aa1a9063309e1ca3ee700dde535cb972bae0142831"
 dependencies = [
  "hio_quic_dcid",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -2669,7 +2669,7 @@ dependencies = [
  "hio_quic_dcid",
  "hio_trait",
  "hio_udp",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -2704,7 +2704,7 @@ dependencies = [
  "hio_tcp",
  "hio_tls",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "itoa",
  "rustls",
  "rustls-graviola-quic",
@@ -2724,7 +2724,7 @@ dependencies = [
  "hio_quic_plain",
  "hio_trait",
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -2860,7 +2860,7 @@ dependencies = [
  "hio_queue",
  "hio_slab",
  "hio_trait",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "parking_lot",
  "windows-sys 0.101.0",
 ]
@@ -2933,14 +2933,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "ihash"
-version = "0.3.1"
-dependencies = [
- "fearless_simd",
- "hashbrown",
 ]
 
 [[package]]
@@ -3283,7 +3275,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cf7277de6f7044343c9ff9e0104b6d7df1476660b52e1b5e0d446e102d9d5fc"
 dependencies = [
  "fearless_simd",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "mcut_ja",
  "mcut_th",
  "mcut_zh",
@@ -3332,7 +3324,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0eace559051f6cc230c8fce47b2a09fedbf885ee706e8a91179e78191b5f9ff"
 dependencies = [
  "icode",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -3400,7 +3392,7 @@ version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e2260d90fa3ed0fb8024c0cf713dacda4db68386c3629818306c86b3b332c9e"
 dependencies = [
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "memchr",
  "thiserror",
 ]
@@ -3700,7 +3692,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8250c4b81a5ecf5f96fa8a820846a65c46fb22c826f143ecd4187a900bcf029"
 dependencies = [
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "memento_hash",
  "thiserror",
 ]
@@ -4029,7 +4021,7 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bd24c03a8d95ecd878d451115efdfc26320c1b50f036c7e1dcbe7750719c728"
 dependencies = [
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -4038,7 +4030,7 @@ version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa61463b1474151acd8ec4b5ce7a7c2a403e27ff9cc1d8d42fb5ab6e607bef34"
 dependencies = [
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "thiserror",
 ]
 
@@ -4170,15 +4162,6 @@ name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
-
-[[package]]
-name = "size_lru"
-version = "0.4.1"
-dependencies = [
- "fastrand",
- "ihash 0.3.1",
- "libc",
-]
 
 [[package]]
 name = "size_lru"
@@ -4389,7 +4372,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1e8398c0c2ff5b472b1c0365b122d8db8f2a60535945f7f6132bc81591de0145"
 dependencies = [
  "fearless_simd",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -4713,7 +4696,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f08d2b0dc9a43f7bfbbfaf20cad46ba17818a13f321ff80d711039a9820ea9d2"
 dependencies = [
  "hashbrown",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
 ]
 
 [[package]]
@@ -4751,7 +4734,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d8a4bf0d846160e7b65fcdae7f651fc2a935eae1bb137f60d9ec533d1d4b7f4"
 dependencies = [
  "fearless_simd",
- "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "ihash",
  "libm",
  "thiserror",
 ]
