@@ -1,0 +1,121 @@
+//! Direct DNS lookup abstraction with the production `hio_dns::DnsClient` adapter.
+
+use core::{future::Future, net::Ipv6Addr};
+use std::{net::SocketAddr, rc::Rc, time::Duration};
+
+use hio_dns::{
+  ClientQuery, DnsClient, QueryMode,
+  dns_wire::{QType, RData},
+};
+use hio_trait::UdpDriver;
+
+/// Asynchronous DNS record lookup used by the verification pipeline.
+pub trait LookupSpi {
+  /// Returns all TXT record strings for `name`.
+  fn txt(&self, name: &str) -> impl Future<Output = Vec<String>>;
+  /// Returns the first CNAME target for `name`.
+  fn cname(&self, name: &str) -> impl Future<Output = Option<String>>;
+  /// Returns all MX exchange host names for `name`.
+  fn mx(&self, name: &str) -> impl Future<Output = Vec<String>>;
+  /// Returns all AAAA addresses for `name`.
+  fn aaaa(&self, name: &str) -> impl Future<Output = Vec<Ipv6Addr>>;
+  /// Returns all PTR target names for `name`.
+  fn ptr(&self, name: &str) -> impl Future<Output = Vec<String>>;
+}
+
+/// Production direct resolver backed by `hio_dns::DnsClient` in `DirectNoCache` mode.
+pub struct HioLookup<D: UdpDriver> {
+  client: Rc<DnsClient<D>>,
+  server: SocketAddr,
+}
+
+impl<D: UdpDriver + hio_trait::TcpDriver> HioLookup<D> {
+  /// Creates a direct lookup client pinned to one authoritative server address.
+  #[must_use]
+  pub fn new(core: hio_net::NetCore<D>, server: SocketAddr, timeout: Duration) -> Self {
+    Self {
+      client: Rc::new(DnsClient::new(core, timeout)),
+      server,
+    }
+  }
+
+  /// Returns the pinned server address.
+  #[must_use]
+  pub fn server(&self) -> SocketAddr {
+    self.server
+  }
+
+  async fn query_rdata(&self, name: &str, qtype: QType) -> Vec<RData> {
+    let req = ClientQuery::new(self.server, name, qtype, QueryMode::DirectNoCache);
+    let Ok(msg) = self.client.query(&req).await else {
+      return Vec::new();
+    };
+    msg
+      .answer_li
+      .into_iter()
+      .filter(|rr| rr.rtype() == qtype.code())
+      .map(|rr| rr.rdata)
+      .collect()
+  }
+}
+
+impl<D: UdpDriver + hio_trait::TcpDriver> LookupSpi for HioLookup<D> {
+  async fn txt(&self, name: &str) -> Vec<String> {
+    self
+      .query_rdata(name, QType::Txt)
+      .await
+      .into_iter()
+      .filter_map(|rdata| match rdata {
+        RData::Txt(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        _ => None,
+      })
+      .collect()
+  }
+
+  async fn cname(&self, name: &str) -> Option<String> {
+    self
+      .query_rdata(name, QType::Cname)
+      .await
+      .into_iter()
+      .find_map(|rdata| match rdata {
+        RData::Cname(target) => Some(target),
+        _ => None,
+      })
+  }
+
+  async fn mx(&self, name: &str) -> Vec<String> {
+    self
+      .query_rdata(name, QType::Mx)
+      .await
+      .into_iter()
+      .filter_map(|rdata| match rdata {
+        RData::Mx { exchange, .. } => Some(exchange),
+        _ => None,
+      })
+      .collect()
+  }
+
+  async fn aaaa(&self, name: &str) -> Vec<Ipv6Addr> {
+    self
+      .query_rdata(name, QType::Aaaa)
+      .await
+      .into_iter()
+      .filter_map(|rdata| match rdata {
+        RData::Aaaa(bytes) => Some(Ipv6Addr::from(bytes)),
+        _ => None,
+      })
+      .collect()
+  }
+
+  async fn ptr(&self, name: &str) -> Vec<String> {
+    self
+      .query_rdata(name, QType::Ptr)
+      .await
+      .into_iter()
+      .filter_map(|rdata| match rdata {
+        RData::Ptr(target) => Some(target),
+        _ => None,
+      })
+      .collect()
+  }
+}

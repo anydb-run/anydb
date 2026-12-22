@@ -1,0 +1,78 @@
+[package]
+name = "anydb_dns_server"
+version = "0.1.0"
+description = "Authoritative DNS service with per-core cache and precise CDC invalidation"
+keywords = ["anydb", "dns", "authoritative", "cache", "cdc"]
+categories = ["network-programming", "database"]
+
+[[bin]]
+name = "anydb-dns"
+path = "src/main.rs"
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio_dns = { path = "../../../../io/hio/network/dns" }
+hio_net = { path = "../../../../io/hio/network/net" }
+hio_sync = { path = "../../../../io/hio/kernel/sync" }
+hio_tcp = { path = "../../../../io/hio/network/tcp" }
+hio_trait = { path = "../../../../io/hio/kernel/trait" }
+s3fifo = "0.1.1"
+
+[dependencies.anydb_dns_core]
+workspace = true
+
+[dependencies.anydb_kv_spi]
+workspace = true
+
+[dependencies.anydb_mail_core]
+workspace = true
+
+[dependencies.mail_auth_core]
+workspace = true
+
+[dependencies.anydb_obj_api]
+workspace = true
+
+[dependencies.anydb_sys_table]
+workspace = true
+
+[dependencies.anydb_tenant_spi]
+workspace = true
+
+[dependencies.dns_wire]
+workspace = true
+
+[dependencies.icode]
+workspace = true
+
+[dependencies.ihash]
+workspace = true
+
+[dependencies.v6pool]
+workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+anydb_mail_route.workspace = true
+hlc_clock.workspace = true
+hio_buf = { path = "../../../../io/hio/kernel/buf" }
+hio_exec = { path = "../../../../io/hio/kernel/exec" }
+hio_mock = { path = "../../../../io/hio/kernel/mock" }
+hio_net = { path = "../../../../io/hio/network/net" }

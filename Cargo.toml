@@ -43,6 +43,8 @@ members = [
   "mail/route",
   "mail/server",
   "dns/core",
+  "dns/verify",
+  "dns/server",
   "engine/admin",
   "engine/catalog",
   "engine/autoid",
@@ -170,6 +172,14 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_dns_core]
 path = "dns/core"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_dns_verify]
+path = "dns/verify"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_dns_server]
+path = "dns/server"
 version = "0.1.0"
 
 [workspace.dependencies.dns_wire]
@@ -404,6 +414,12 @@ version = "0.2.3"
 version = "0.2.2"
 
 [workspace.dependencies.hio_tls]
+version = "0.2.0"
+
+[workspace.dependencies.hio_dns]
+version = "0.2.2"
+
+[workspace.dependencies.hio_net]
 version = "0.2.0"
 
 [workspace.dependencies.hio_trait]

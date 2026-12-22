@@ -428,6 +428,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_dns_server"
+version = "0.1.0"
+dependencies = [
+ "anydb_dns_core",
+ "anydb_kv_mock",
+ "anydb_kv_spi",
+ "anydb_mail_core",
+ "anydb_mail_route",
+ "anydb_obj_api",
+ "anydb_sys_table",
+ "anydb_tenant_spi",
+ "dns_wire",
+ "hio_buf 0.2.4",
+ "hio_dns 0.2.2",
+ "hio_exec 0.2.4",
+ "hio_mock 0.2.2",
+ "hio_net 0.2.0",
+ "hio_sync 0.2.2",
+ "hio_tcp 0.2.1",
+ "hio_trait 0.2.2",
+ "hlc_clock",
+ "icode",
+ "ihash",
+ "mail_auth_core",
+ "s3fifo",
+ "v6pool",
+]
+
+[[package]]
+name = "anydb_dns_verify"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_mock",
+ "anydb_kv_spi",
+ "anydb_mail_core",
+ "anydb_mail_route",
+ "anydb_obj_api",
+ "anydb_tenant_spi",
+ "hio_dns 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_net 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
+ "icode",
+ "ihash",
+ "mail_auth_core",
+ "v6pool",
+]
+
+[[package]]
 name = "anydb_engine_spi"
 version = "0.1.2"
 dependencies = [
@@ -2552,7 +2600,7 @@ dependencies = [
  "hio_mac",
  "hio_macro",
  "hio_mesh 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "hio_mock",
+ "hio_mock 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "hio_net 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "hio_req",
  "hio_signal 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -2972,6 +3020,17 @@ dependencies = [
  "hio_queue 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "hio_trait 0.2.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "thiserror",
+]
+
+[[package]]
+name = "hio_mock"
+version = "0.2.2"
+dependencies = [
+ "fastrand",
+ "hio_queue 0.2.2",
+ "hio_slab 0.2.2",
+ "hio_trait 0.2.2",
+ "ihash",
 ]
 
 [[package]]

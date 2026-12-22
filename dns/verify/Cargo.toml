@@ -1,0 +1,59 @@
+[package]
+name = "anydb_dns_verify"
+version = "0.1.0"
+description = "Built-in domain ownership verification and IPv6 FCrDNS patrol service"
+keywords = ["anydb", "dns", "dkim", "spf", "dmarc"]
+categories = ["network-programming", "email"]
+
+[[bin]]
+name = "anydb-dns-verify"
+path = "src/main.rs"
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio_dns.workspace = true
+hio_net.workspace = true
+hio_trait.workspace = true
+v6pool.workspace = true
+
+[dependencies.anydb_kv_spi]
+workspace = true
+
+[dependencies.anydb_mail_core]
+workspace = true
+
+[dependencies.anydb_obj_api]
+workspace = true
+
+[dependencies.anydb_tenant_spi]
+workspace = true
+
+[dependencies.icode]
+workspace = true
+
+[dependencies.ihash]
+workspace = true
+
+[dependencies.mail_auth_core]
+workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+anydb_mail_route.workspace = true
