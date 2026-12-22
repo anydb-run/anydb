@@ -484,7 +484,7 @@ impl<'a> CopyParser<'a> {
                 let Some(&raw) = cursor.data.get(cursor.pos) else {
                   break;
                 };
-                let Some(digit) = hex_digit(raw) else {
+                let Some(digit) = pg_bytea::hex_digit(raw) else {
                   break;
                 };
                 value = (value << 4) | digit;

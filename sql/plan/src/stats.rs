@@ -3,6 +3,7 @@
 use anydb_base::{ColId, Datum, SqlType};
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
 use equi_depth::Histogram;
+use freq_sketch::Sketch as Frequency;
 use ihash::{HashMap, HashMapExt};
 use sampled_ndv::Sketch;
 
@@ -11,7 +12,7 @@ use crate::{
   payload::{PayloadError, PayloadReader},
 };
 
-const MAGIC: &[u8; 5] = b"PST0\x04";
+const MAGIC: &[u8; 5] = b"PST0\x05";
 
 /// Produce the same binary equality key for sampling and optimizer probes.
 pub fn frequency_key(value: Datum<'_>, kind: SqlType) -> anydb_index::Result<IndexKeyBuf> {
@@ -22,6 +23,21 @@ pub fn frequency_key(value: Datum<'_>, kind: SqlType) -> anydb_index::Result<Ind
   let mut buf = IndexKeyBuf::new();
   encode_key_col_into(value, &mut buf)?;
   Ok(buf)
+}
+
+/// Extra distribution only for columns not fully described by their heavy hitters.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub enum Distribution {
+  /// No additional sample.
+  #[default]
+  None,
+  /// Frequency estimates for the complete finite numeric projection.
+  Numeric(Frequency<2048, 4>),
+  /// Sorted weighted range representatives and cumulative rank error bound.
+  Ordered {
+    counts: Vec<(Vec<u8>, u64)>,
+    error: u64,
+  },
 }
 
 /// Statistics of one analyzed column.
@@ -39,6 +55,8 @@ pub struct AnalyzeColumnResp {
   pub histogram: Option<Histogram>,
   /// Mergeable sample of stable hashes.
   pub sketch: Option<Sketch>,
+  /// Optional information about the distribution beyond the top keys.
+  pub distribution: Distribution,
   /// Most common values with their sampled frequencies.
   pub mcv_li: Vec<(Vec<u8>, u64)>,
 }
@@ -88,14 +106,62 @@ pub fn encode_sample(table_id: i64, row_cnt: u64, column_li: &[AnalyzeColumnResp
     } else {
       out.push(0);
     }
-    out.extend_from_slice(&(col.mcv_li.len() as u32).to_le_bytes());
-    for (key, count) in &col.mcv_li {
-      out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-      out.extend_from_slice(key);
-      out.extend_from_slice(&count.to_le_bytes());
+    write_counts(&mut out, &col.mcv_li);
+    match &col.distribution {
+      Distribution::None => out.push(0),
+      Distribution::Numeric(sketch) => {
+        out.push(1);
+        let pos = out.len();
+        out.extend_from_slice(&[0; 4]);
+        sketch.write(&mut out);
+        let len = (out.len() - pos - 4) as u32;
+        out[pos..pos + 4].copy_from_slice(&len.to_le_bytes());
+      }
+      Distribution::Ordered { counts, error } => {
+        out.push(2);
+        out.extend_from_slice(&error.to_le_bytes());
+        write_counts(&mut out, counts);
+      }
     }
   }
   out
+}
+
+fn write_counts(out: &mut Vec<u8>, counts: &[(Vec<u8>, u64)]) {
+  out.extend_from_slice(&(counts.len() as u32).to_le_bytes());
+  for (key, count) in counts {
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(key);
+    out.extend_from_slice(&count.to_le_bytes());
+  }
+}
+
+fn read_counts<const ORDERED: bool>(
+  reader: &mut PayloadReader<'_>,
+  mut remaining: u64,
+) -> Result<Vec<(Vec<u8>, u64)>> {
+  let count = reader.u32()? as usize;
+  if count > reader.remaining() / 12 {
+    return Err(Error::InvalidPlan("truncated frequency table"));
+  }
+  let mut items: Vec<(Vec<u8>, u64)> = Vec::with_capacity(count);
+  for _ in 0..count {
+    let len = reader.u32()? as usize;
+    let key = reader.take(len)?;
+    let n = reader.u64()?;
+    if n == 0
+      || n > remaining
+      || (ORDERED && items.last().is_some_and(|(last, _)| last.as_slice() >= key))
+    {
+      return Err(Error::InvalidPlan("invalid SYS_STATS frequencies"));
+    }
+    remaining -= n;
+    items.push((key.to_vec(), n));
+  }
+  if ORDERED && (remaining != 0 || items.is_empty()) {
+    return Err(Error::InvalidPlan("incomplete ordered sample"));
+  }
+  Ok(items)
 }
 
 /// Restore a sample for partition merging.
@@ -167,7 +233,7 @@ fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
   let table_id = reader.i64()?;
   let row_cnt = reader.u64()?;
   let n = reader.u32()? as usize;
-  if n > reader.remaining() / 41 {
+  if n > reader.remaining() / 42 {
     return Err(Error::InvalidPlan("SYS_STATS column count exceeds payload"));
   }
   let mut column_li = Vec::with_capacity(n);
@@ -222,21 +288,29 @@ fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
       }
       _ => return Err(Error::InvalidPlan("invalid sketch tag")),
     };
-    let count = reader.u32()? as usize;
-    if count > reader.remaining() / 12 {
-      return Err(Error::InvalidPlan("truncated frequency table"));
-    }
-    let mut mcv_li = Vec::with_capacity(count);
-    let mut remaining = rows - null_cnt;
-    for _ in 0..count {
-      let len = reader.u32()? as usize;
-      let key = reader.take(len)?;
-      let n = reader.u64()?;
-      remaining = remaining
-        .checked_sub(n)
-        .ok_or(Error::InvalidPlan("invalid SYS_STATS frequencies"))?;
-      mcv_li.push((key.to_vec(), n));
-    }
+    let non_null = rows - null_cnt;
+    let mcv_li = read_counts::<false>(&mut reader, non_null)?;
+    let distribution = match reader.u8()? {
+      0 => Distribution::None,
+      1 => {
+        let len = reader.u32()? as usize;
+        let sketch = Frequency::read(reader.take(len)?)
+          .filter(|s| s.total() == non_null && non_null != 0)
+          .ok_or(Error::InvalidPlan("invalid numeric frequency snapshot"))?;
+        Distribution::Numeric(sketch)
+      }
+      2 => {
+        let error = reader.u64()?;
+        if error > non_null {
+          return Err(Error::InvalidPlan("invalid rank error"));
+        }
+        Distribution::Ordered {
+          counts: read_counts::<true>(&mut reader, non_null)?,
+          error,
+        }
+      }
+      _ => return Err(Error::InvalidPlan("unknown SYS_STATS distribution")),
+    };
     column_li.push(AnalyzeColumnResp {
       column_id,
       row_cnt: rows,
@@ -244,6 +318,7 @@ fn decode<const RESTORE: bool>(data: &[u8]) -> Result<AnalyzeResp> {
       ndv,
       histogram,
       sketch,
+      distribution,
       mcv_li,
     });
   }

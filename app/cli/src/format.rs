@@ -223,12 +223,7 @@ fn write_cell<W: Write + ?Sized>(
   };
   match column {
     Some(column) if column.format.is_binary() => {
-      let mut pair = [0_u8; 2];
-      for byte in raw {
-        pair[0] = hex_digit(byte >> 4);
-        pair[1] = hex_digit(byte & 0x0f);
-        out.write_all(&pair)?;
-      }
+      pg_bytea::write_hex_to(raw, out)?;
     }
     _ => out.write_all(String::from_utf8_lossy(raw).as_bytes())?,
   }
@@ -282,12 +277,7 @@ fn write_csv<W: Write + ?Sized>(out: &mut W, set: &ResultSet) -> Result<()> {
 /// Writes one CSV cell, quoting it only when the text requires it.
 fn write_csv_cell<W: Write + ?Sized>(out: &mut W, column: &Column, raw: &[u8]) -> Result<()> {
   if column.format.is_binary() {
-    let mut pair = [0_u8; 2];
-    for byte in raw {
-      pair[0] = hex_digit(byte >> 4);
-      pair[1] = hex_digit(byte & 0x0f);
-      out.write_all(&pair)?;
-    }
+    pg_bytea::write_hex_to(raw, out)?;
     return Ok(());
   }
   write_csv_field(out, &String::from_utf8_lossy(raw))
@@ -446,13 +436,6 @@ fn json_number(text: &str) -> bool {
     }
   }
   index == raw.len()
-}
-
-fn hex_digit(value: u8) -> u8 {
-  match value & 0x0f {
-    digit @ 0..=9 => b'0' + digit,
-    digit => b'a' + digit - 10,
-  }
 }
 
 fn display_width(value: &str) -> usize {

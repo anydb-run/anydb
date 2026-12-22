@@ -31,6 +31,7 @@ fn col_resp(
     ndv,
     histogram,
     sketch: Some(sketch),
+    distribution: Default::default(),
     mcv_li: mcv
       .iter()
       .map(|(text, cnt)| (text.as_bytes().to_vec(), *cnt))
@@ -171,6 +172,7 @@ fn column_responses_merge_histograms_and_ndv_across_partitions() -> TestResult {
         ndv: 8,
         histogram: Some(Histogram::restore(1.0, vec![(7.0, 8)]).unwrap()),
         sketch: Some(Sketch::restore(0, 0..8).unwrap()),
+        distribution: Default::default(),
         mcv_li: Vec::new(),
       },
       col_resp(2, 8, 0, &[1, 2], &[("a", 8)], None),
@@ -187,6 +189,7 @@ fn column_responses_merge_histograms_and_ndv_across_partitions() -> TestResult {
         ndv: 5,
         histogram: Some(Histogram::restore(8.0, vec![(12.0, 5)]).unwrap()),
         sketch: Some(Sketch::restore(0, 8..13).unwrap()),
+        distribution: Default::default(),
         mcv_li: Vec::new(),
       },
       col_resp(2, 5, 0, &[2, 3], &[("b", 5)], None),
@@ -213,7 +216,7 @@ fn merge_rejects_empty_response_list() {
 #[test]
 fn old_formats_are_rejected() {
   let mut raw = encode_sample(1, 0, &[]);
-  for version in 1..=3 {
+  for version in 1..=4 {
     raw[4] = version;
     assert!(decode_analyze_resp(&raw).is_err());
   }

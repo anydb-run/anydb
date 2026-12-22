@@ -14,6 +14,7 @@ pub fn encode_table(phys_id: i64, row_cnt: u64, col_li: &[ColStatSeed<'_>]) -> V
         ndv,
         histogram: None,
         sketch: None,
+        distribution: Default::default(),
         mcv_li: mcv
           .iter()
           .map(|&(text, count)| {

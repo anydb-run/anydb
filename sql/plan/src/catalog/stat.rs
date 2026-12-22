@@ -5,9 +5,12 @@
 //! those rows into a [`StatsCatalog`] and hands it to the
 //! [`crate::opt::OptimizerPipeline`] through [`StatsCatalogSpi`].
 
+use core::num::NonZeroUsize;
+
 use anydb_base::{ColId, SqlType, TableId};
 use anydb_catalog::{ColumnMeta, ConstraintKind, IndexKind, TableMeta};
 use ihash::{HashMap, HashMapExt};
+use ord_histogram::Histogram as KeyHistogram;
 
 use crate::{
   Result,
@@ -15,7 +18,7 @@ use crate::{
     pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT},
     stat::{ColumnStat, TOP_N_K, TableStat, TopN},
   },
-  stats::{AnalyzeColumnResp, TableSample},
+  stats::{AnalyzeColumnResp, Distribution, TableSample},
 };
 
 /// Read-only statistics source used by the cost-based optimizer.
@@ -271,14 +274,20 @@ fn build_column_stat(
   } else {
     0.0
   };
+  let (sketch, byte_histogram, range_only) = match col.distribution {
+    Distribution::None => (None, None, false),
+    Distribution::Numeric(freq) => (Some(freq), None, false),
+    Distribution::Ordered { counts, error } => {
+      let limit = NonZeroUsize::MAX;
+      (None, KeyHistogram::from_counts(&counts, limit), error != 0)
+    }
+  };
   let top_n = if col.mcv_li.is_empty() {
     None
   } else {
-    Some(TopN::from_count_li(
-      col.mcv_li,
-      TOP_N_K,
-      col.row_cnt - col.null_cnt,
-    ))
+    let mut top = TopN::from_count_li(col.mcv_li, TOP_N_K, col.row_cnt - col.null_cnt);
+    top.range_only = range_only;
+    Some(top)
   };
   ColumnStat {
     kind,
@@ -287,9 +296,9 @@ fn build_column_stat(
     ndv: col.ndv,
     null_frac,
     histogram: col.histogram,
-    byte_histogram: None,
+    byte_histogram,
     top_n,
     correlation: if is_lead_pk { 1.0 } else { 0.0 },
-    sketch: None,
+    sketch,
   }
 }

@@ -139,13 +139,9 @@ pub fn write_datum_json(datum: Datum<'_>, out: &mut String) -> Result<(), Error>
     Datum::Float8(value) => write_float_json(value, out),
     Datum::Text(value) => write_escaped_json_str(value, out),
     Datum::Bytea(raw) => {
-      const HEX: &[u8; 16] = b"0123456789abcdef";
       // The JSON string escapes the leading backslash of `\x<hex>`.
       out.push_str("\"\\\\x");
-      for &byte in raw {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-      }
+      pg_bytea::append_hex(raw, out);
       out.push('"');
     }
     Datum::Uuid(_)

@@ -42,6 +42,26 @@ pub fn merge_analyze_responses(
       if left.column_id != right.column_id {
         return Err(Error::Analyze("inconsistent partition column"));
       }
+      let non_null = left.row_cnt - left.null_cnt;
+      if non_null == 0 {
+        left.distribution = right.distribution;
+      } else if right.row_cnt != right.null_cnt {
+        match (&mut left.distribution, right.distribution) {
+          (Distribution::Numeric(a), Distribution::Numeric(b)) => a.merge(&b),
+          (
+            Distribution::Ordered { counts, error },
+            Distribution::Ordered {
+              counts: more,
+              error: bound,
+            },
+          ) => {
+            counts.extend(more);
+            *error += bound;
+          }
+          // Never apply partial weights to the full table.
+          _ => left.distribution = Distribution::None,
+        }
+      }
       left.row_cnt += right.row_cnt;
       left.null_cnt += right.null_cnt;
       if let Some(hist) = right.histogram {
@@ -67,8 +87,52 @@ pub fn merge_analyze_responses(
   for (col, freq) in acc.column_li.iter_mut().zip(freq_li) {
     col.mcv_li = freq.into_iter().collect();
     retain_frequent(&mut col.mcv_li, MCV_CNT);
+    if let Distribution::Ordered { counts, error } = &mut col.distribution {
+      counts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+      counts.dedup_by(|next, prev| {
+        if next.0 != prev.0 {
+          return false;
+        }
+        prev.1 += next.1;
+        true
+      });
+      col.distribution = ordered(
+        std::mem::take(counts),
+        plan.bucket_cnt,
+        *error,
+        std::convert::identity,
+      );
+    }
   }
   Ok(acc)
+}
+
+// Reserve a bounded amount of space per column even for very long keys.
+const RANGE_BYTES: usize = 32 * 1024;
+
+fn ordered<K: AsRef<[u8]> + Ord>(
+  mut counts: Vec<(K, u64)>,
+  buckets: NonZeroUsize,
+  error: u64,
+  into_key: impl Fn(K) -> Vec<u8>,
+) -> Distribution {
+  let max_len = counts
+    .iter()
+    .map(|(key, _)| key.as_ref().len())
+    .max()
+    .unwrap_or(0);
+  let limit = buckets.get().min(RANGE_BYTES / (12 + max_len));
+  if limit < 2 {
+    return Distribution::None;
+  }
+  let Some(delta) = compact_counts(&mut counts, NonZeroUsize::new(limit).unwrap()) else {
+    return Distribution::None;
+  };
+  let total = counts.iter().map(|(_, n)| n).sum::<u64>();
+  Distribution::Ordered {
+    counts: counts.into_iter().map(|(k, n)| (into_key(k), n)).collect(),
+    error: error.saturating_add(delta).min(total),
+  }
 }
 
 /// Local per-column accumulator for `ANALYZE` sampling.
@@ -111,16 +175,37 @@ impl<K: AsRef<[u8]> + Hash + Ord> ColStatAcc<K> {
     bucket_cnt: NonZeroUsize,
     into_key: impl Fn(K) -> Vec<u8>,
   ) -> AnalyzeColumnResp {
-    let mut freq_li = self.freq_map.into_iter().collect();
-    retain_frequent(&mut freq_li, MCV_CNT);
-    let mcv_li = freq_li
-      .into_iter()
-      .map(|(key, n)| (into_key(key), n))
-      .collect();
+    let mut freq_li: Vec<_> = self.freq_map.into_iter().collect();
+    let non_null = row_cnt - self.null_cnt;
     let histogram = (!self.num_li.is_empty()).then(|| {
       self.num_li.sort_unstable_by(f64::total_cmp);
       Histogram::from_sorted(&self.num_li, bucket_cnt)
     });
+    let (distribution, mcv_li) = if freq_li.len() > MCV_CNT && self.num_li.is_empty() {
+      // Select the exact heavy hitters before compacting the ordered sample.
+      freq_li.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+      let mut top: Vec<_> = freq_li.iter().map(|(k, n)| (k.as_ref(), *n)).collect();
+      retain_frequent(&mut top, MCV_CNT);
+      let top = top.into_iter().map(|(k, n)| (k.to_vec(), n)).collect();
+      (ordered(freq_li, bucket_cnt, 0, into_key), top)
+    } else {
+      let distribution = if freq_li.len() > MCV_CNT
+        && self.num_li.len() as u64 == non_null
+        && freq_li.len() < self.num_li.len()
+      {
+        Distribution::Numeric(numeric_frequencies(&self.num_li).1)
+      } else {
+        Distribution::None
+      };
+      retain_frequent(&mut freq_li, MCV_CNT);
+      (
+        distribution,
+        freq_li
+          .into_iter()
+          .map(|(key, n)| (into_key(key), n))
+          .collect(),
+      )
+    };
     let ndv = self.sketch.ndv();
     AnalyzeColumnResp {
       column_id,
@@ -129,6 +214,7 @@ impl<K: AsRef<[u8]> + Hash + Ord> ColStatAcc<K> {
       ndv,
       histogram,
       sketch: Some(self.sketch),
+      distribution,
       mcv_li,
     }
   }

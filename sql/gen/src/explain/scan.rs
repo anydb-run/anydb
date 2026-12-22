@@ -325,19 +325,5 @@ fn range_detail_li(push: &PushdownPlan) -> Vec<KeyRangeDetail> {
 }
 
 fn bound_hex(bound: &KeyBound) -> String {
-  match bound.as_key() {
-    Some(raw) => hex_text(raw),
-    None => String::new(),
-  }
-}
-
-/// Hex rendering through a lookup table instead of per-byte formatting.
-fn hex_text(raw: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(raw.len().saturating_mul(2));
-  for byte in raw {
-    out.push(char::from(HEX[usize::from(byte >> 4)]));
-    out.push(char::from(HEX[usize::from(byte & 0x0F)]));
-  }
-  out
+  bound.as_key().map_or_else(String::new, pg_bytea::encode_hex)
 }

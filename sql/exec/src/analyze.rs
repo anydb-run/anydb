@@ -12,8 +12,8 @@ use anydb_catalog::SYS_STATS;
 use anydb_index::IndexSpec;
 use anydb_kv_spi::KvStore;
 use anydb_plan::{
-  opt::AnalyzePlan,
-  stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample, frequency_key},
+  opt::{AnalyzePlan, stat::numeric_frequencies},
+  stats::{AnalyzeColumnResp, AnalyzeResp, Distribution, encode_sample, frequency_key},
 };
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore, encode_v2_col};
@@ -21,7 +21,7 @@ use anydb_tuple::{BYTEA_TAG, KeyDatum, RowKeyAad, decode_key, encode_i64, key_da
 use equi_depth::Histogram;
 use hio_sync::Mutex;
 use ihash::{HashMap, HashMapExt, hash64};
-use ord_histogram::retain_frequent;
+use ord_histogram::{compact_counts, retain_frequent};
 use sampled_ndv::Sketch;
 
 use crate::{

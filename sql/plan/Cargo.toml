@@ -36,5 +36,5 @@ thiserror.workspace = true
 xor_filter.workspace = true
 sampled_ndv = "0.1.0"
 equi_depth = "0.1.0"
-ord_histogram = "0.1.0"
-freq_sketch = "0.1.0"
+ord_histogram = "0.1.1"
+freq_sketch = "0.1.1"

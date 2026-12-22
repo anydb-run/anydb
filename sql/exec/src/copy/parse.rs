@@ -312,15 +312,6 @@ fn parse_copy_bytea(field: Vec<u8>) -> Result<Vec<u8>> {
   })
 }
 
-const fn hex_digit(byte: u8) -> Option<u8> {
-  match byte {
-    b'0'..=b'9' => Some(byte - b'0'),
-    b'a'..=b'f' => Some(byte - b'a' + 10),
-    b'A'..=b'F' => Some(byte - b'A' + 10),
-    _ => None,
-  }
-}
-
 fn parse_copy_date(text: &str) -> Result<i32> {
   parse_copy_date_day(text).ok_or(Error::Invalid("COPY date value is invalid"))
 }

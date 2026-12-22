@@ -38,6 +38,7 @@ fn index_resp(hist: Option<Histogram>) -> AnalyzeResp {
       ndv: 0,
       histogram: hist,
       sketch: Some(Sketch::default()),
+      distribution: Default::default(),
       mcv_li: Vec::new(),
     }],
   }

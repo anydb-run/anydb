@@ -34,6 +34,7 @@ pub struct TopN {
   /// Total number of sampled rows the frequencies are relative to.
   total: u64,
   complete: bool,
+  pub(crate) range_only: bool,
 }
 
 impl TopN {
@@ -46,6 +47,7 @@ impl TopN {
     retain_frequent(&mut count_li, k);
     count_li.shrink_to_fit();
     Self {
+      range_only: false,
       complete: total > 0 && count_li.iter().map(|(_, count)| count).sum::<u64>() == total,
       item_li: count_li,
       total,
@@ -83,6 +85,17 @@ impl TopN {
 /// `-0.0` compares equal to `0.0`, so both must hash to the same counter row.
 fn cms_key(value: f64) -> [u8; 8] {
   (value + 0.0).to_be_bytes()
+}
+
+/// Add each distinct finite number once using its full run length.
+pub fn numeric_frequencies(sorted: &[f64]) -> (u64, Sketch<2048, 4>) {
+  let mut sketch = Sketch::default();
+  let mut ndv = 0;
+  for run in sorted.chunk_by(|a, b| a == b) {
+    sketch.add(&cms_key(run[0]), run.len() as u64);
+    ndv += 1;
+  }
+  (ndv, sketch)
 }
 
 /// Statistics of one column.
@@ -146,16 +159,12 @@ impl ColumnStat {
       .collect();
     sample.sort_unstable_by(f64::total_cmp);
     let histogram = NonZeroUsize::new(bucket_cnt).map(|n| Histogram::from_sorted(&sample, n));
-    let mut ndv = 0;
-    let sketch = (!sample.is_empty()).then(|| {
-      let mut sketch = Sketch::default();
-      // Equal signed zeros share a run and a canonical hash key.
-      for run in sample.chunk_by(|a, b| a == b) {
-        sketch.add(&cms_key(run[0]), run.len() as u64);
-        ndv += 1;
-      }
-      sketch
-    });
+    let (ndv, sketch) = if sample.is_empty() {
+      (0, None)
+    } else {
+      let (ndv, sketch) = numeric_frequencies(&sample);
+      (ndv, Some(sketch))
+    };
     Self {
       kind,
       numeric_prec: None,
@@ -261,6 +270,9 @@ impl ColumnStat {
       .as_ref()
       .and_then(|top_n| top_n.selectivity_eq(key))
       .or_else(|| {
+        if self.top_n.as_ref().is_some_and(|top| top.range_only) {
+          return None;
+        }
         self
           .byte_histogram
           .as_ref()
@@ -302,7 +314,12 @@ impl ColumnStat {
     if (self.top_n.is_some() || self.byte_histogram.is_some())
       && let Ok(key) = frequency_key(value, self.kind)
     {
-      return self.selectivity_eq_bytes(&key);
+      if self.sketch.is_none() {
+        return self.selectivity_eq_bytes(&key);
+      }
+      if let Some(hit) = self.top_n.as_ref().and_then(|top| top.selectivity_eq(&key)) {
+        return hit * (1.0 - self.null_frac);
+      }
     }
     if self.sketch.is_some()
       && let Some(number) = histogram_value(value)
