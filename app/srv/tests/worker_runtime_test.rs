@@ -429,10 +429,21 @@ fn tenant_plane_event_dispatch_and_hop_depth_breaker() {
       )
       .expect("stage");
     assert_eq!(staged, 1);
-    let tenant_key = decode_tenant_key(&sink.puts[0].0).expect("tenant key");
-    assert_eq!(tenant_key.table, anydb_tenant::OUTBOX_TABLE);
-    let stored: StoredValue = decode_stored(&sink.puts[0].1).expect("stored");
-    let entry: OutboxEntry = icode::decode(&stored.payload).expect("outbox entry");
+    let key = &sink.puts[0].0;
+    assert_eq!(key.len(), 36);
+    assert_eq!(key[0], b's');
+    assert_eq!(u16::from_be_bytes([key[1], key[2]]), 8);
+    assert_eq!(
+      u64::from_be_bytes(key[3..11].try_into().expect("tenant bytes")),
+      TenantId::ROOT.get()
+    );
+    assert_eq!(
+      u64::from_be_bytes(key[11..19].try_into().expect("table bytes")),
+      anydb_spi_tenant::sys_table_id::OUTBOX.get()
+    );
+    assert_eq!(key[19], b'r');
+    assert_eq!(sink.puts[0].1[0], 1);
+    let entry: OutboxEntry = icode::decode(&sink.puts[0].1[1..]).expect("outbox entry");
     assert_eq!(entry.hop_depth, 1);
     assert_eq!(entry.trace_id, 77);
     assert_eq!(entry.target_module, "ops");

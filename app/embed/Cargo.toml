@@ -41,9 +41,14 @@ pgext = ["anydb_pg_engine/pgext"]
 [dependencies]
 anydb_base.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_net.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_type.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_runtime.workspace = true
 anydb_pg_engine = { workspace = true, default-features = false }
+hio_sync.workspace = true
 
 [dev-dependencies]
 anydb_autoid.workspace = true
@@ -51,10 +56,10 @@ anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_ddl.workspace = true
 anydb_mock_kv.workspace = true
+anydb_mock_proto.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp"] }
 hio_conn = "0.1.2"
-hio_sync.workspace = true
 
 # The configuration surface is protocol-agnostic, so this suite builds under
 # every feature combination.
@@ -71,6 +76,10 @@ path = "tests/core_cluster_runtime_test.rs"
 [[test]]
 name = "engine_module_test"
 path = "tests/engine_module_test.rs"
+
+[[test]]
+name = "spi_conformance"
+path = "tests/spi_conformance.rs"
 
 [[test]]
 name = "static_generic_test"

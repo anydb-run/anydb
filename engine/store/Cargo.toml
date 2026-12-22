@@ -29,6 +29,7 @@ anydb_catalog.workspace = true
 anydb_index.workspace = true
 anydb_tuple.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_rel.workspace = true
 anydb_spi_type.workspace = true
 hlc_clock.workspace = true
 ordkey = "0.1.0"
@@ -37,3 +38,4 @@ ordkey = "0.1.0"
 crc32fast.workspace = true
 hio = { workspace = true, features = ["mock"] }
 anydb_mock_kv.workspace = true
+anydb_mock_rel.workspace = true

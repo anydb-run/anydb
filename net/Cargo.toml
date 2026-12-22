@@ -23,6 +23,7 @@ ktls = ["hio/ktls"]
 [dependencies]
 anydb_base.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_spi_net.workspace = true
 hio = { workspace = true, default-features = false, features = [
   "conn",
   "ext",
@@ -41,6 +42,7 @@ log.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+anydb_mock_net.workspace = true
 ctor.workspace = true
 hio = { workspace = true, features = ["idle"] }
 hio_exec = "0.2.4"

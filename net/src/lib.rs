@@ -13,6 +13,7 @@ mod listener;
 mod overlay;
 mod server;
 mod shutdown;
+mod spi;
 mod stream;
 mod tls;
 
@@ -33,5 +34,6 @@ pub use listener::NetListener;
 pub use overlay::{OverlayReader, OverlayWriter};
 pub use server::{CoreHook, CoreServer};
 pub use shutdown::Shutdown;
+pub use spi::{CoreHookAdapter, RawFrame, SpiFrameCodec, TlsReloadAdapter};
 pub use stream::{IdleTransport, NetConn};
 pub use tls::TlsAcceptorSlot;

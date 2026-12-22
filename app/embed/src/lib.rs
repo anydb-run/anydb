@@ -14,5 +14,7 @@
 //! ```
 
 pub mod module;
+pub mod proto_spi;
 
 pub use module::{EngineModuleDesc, module_addr, module_desc, module_li};
+pub use proto_spi::{PgServerModule, server_module_set};

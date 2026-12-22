@@ -281,10 +281,6 @@ version = "0.1.0"
 path = "cluster/route"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_cluster_consensus]
-path = "cluster/consensus"
-version = "0.1.0"
-
 [workspace.dependencies.quepaxa_io]
 version = "0.2.1"
 

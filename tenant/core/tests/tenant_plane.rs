@@ -7,7 +7,7 @@ use core::{
 };
 
 use anydb_mock_kv::MemKvStore;
-use anydb_spi_kv::CdcSource;
+use anydb_spi_kv::{CdcSource, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_tenant::{
   ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, Error, OutboxEntry, RESOURCE_RETIRED,
   ResourceArgs, RuleArgs, TenantPlane, TriggerErrorRecord, is_valid_route_slug, parse_tenant_route,
@@ -1227,5 +1227,150 @@ fn cdc_gate_invalidation_updates_remote_core_slots() {
     assert_eq!(applied, 1);
     assert!(plane_b.cached_gate(parent).suspended);
     assert!(plane_b.cached_gate(child).suspended);
+  });
+}
+
+#[test]
+fn retiring_tenant_removes_r03_outbox_rows() {
+  block_on(async {
+    let store = MemKvStore::new();
+    let plane = TenantPlane::new(store.clone()).expect("plane");
+    plane.bootstrap_root(EngineMask::ALL).await.expect("root");
+    let victim_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "victim", None)
+      .await
+      .expect("victim");
+    let victim = TenantId::new(victim_meta.tenant_id).expect("victim id");
+    let survivor_meta = plane
+      .create_tenant(TenantId::ROOT, TenantId::ROOT, "survivor", None)
+      .await
+      .expect("survivor");
+    let survivor = TenantId::new(survivor_meta.tenant_id).expect("survivor id");
+    let victim_session = session(victim, 1, EngineId::PG, CapMask::ALL);
+    plane
+      .register_rule(&RuleArgs {
+        caller: &victim_session,
+        scope: EventScope::SelfOnly,
+        engine_id: EngineId::PG,
+        source_pattern: "pg/db#write",
+        target_fn_path: "worker/handle",
+        max_retry: 3,
+        base_backoff_ms: 100,
+        max_depth: 0,
+        is_alert_rule: false,
+      })
+      .await
+      .expect("victim rule");
+    let event = EventInput {
+      engine_id: EngineId::PG,
+      source_path: "pg/db".to_owned(),
+      event_kind: "write".to_owned(),
+      payload: b"payload".to_vec(),
+    };
+    let mut sink_one = TestSink::default();
+    let staged_one = plane
+      .stage_in_txn(
+        &mut sink_one,
+        &TriggerCtx::new(42),
+        &EventStageReq {
+          origin_tenant_id: victim,
+          commit_ts: 1000,
+          input: &event,
+        },
+      )
+      .expect("stage first");
+    assert_eq!(staged_one, 1);
+    let mut sink_two = TestSink::default();
+    let staged_two = plane
+      .stage_in_txn(
+        &mut sink_two,
+        &TriggerCtx::new(43),
+        &EventStageReq {
+          origin_tenant_id: victim,
+          commit_ts: 2000,
+          input: &event,
+        },
+      )
+      .expect("stage second");
+    assert_eq!(staged_two, 1);
+    let (victim_key_one, victim_val_one) = sink_one.puts.pop().expect("first outbox put");
+    let (victim_key_two, victim_val_two) = sink_two.puts.pop().expect("second outbox put");
+    assert!(is_r03_outbox_key(&victim_key_one));
+    assert!(is_r03_outbox_key(&victim_key_two));
+    let survivor_key = anydb_tenant::outbox_key(survivor, 1000, 99);
+    let survivor_val = victim_val_one.clone();
+    store
+      .write_batch(
+        &[
+          WriteItem {
+            key: victim_key_one.clone(),
+            op: WriteOp::Put(victim_val_one),
+            cond: WriteCond::None,
+          },
+          WriteItem {
+            key: victim_key_two.clone(),
+            op: WriteOp::Put(victim_val_two),
+            cond: WriteCond::None,
+          },
+          WriteItem {
+            key: survivor_key.clone(),
+            op: WriteOp::Put(survivor_val),
+            cond: WriteCond::None,
+          },
+        ],
+        None,
+      )
+      .await
+      .expect("write outbox rows");
+    assert!(
+      store
+        .get(&victim_key_one, None, None)
+        .await
+        .expect("get first")
+        .is_some()
+    );
+    assert!(
+      store
+        .get(&victim_key_two, None, None)
+        .await
+        .expect("get second")
+        .is_some()
+    );
+    assert!(
+      store
+        .get(&survivor_key, None, None)
+        .await
+        .expect("get survivor")
+        .is_some()
+    );
+    let deleted = plane
+      .delete_tenant(TenantId::ROOT, victim, false)
+      .await
+      .expect("retire victim");
+    assert!(deleted);
+    assert!(
+      store
+        .get(&victim_key_one, None, None)
+        .await
+        .expect("get first after retire")
+        .is_none(),
+      "first retired tenant R03 outbox row must be deleted"
+    );
+    assert!(
+      store
+        .get(&victim_key_two, None, None)
+        .await
+        .expect("get second after retire")
+        .is_none(),
+      "second retired tenant R03 outbox row must be deleted"
+    );
+    assert!(
+      store
+        .get(&survivor_key, None, None)
+        .await
+        .expect("get survivor after retire")
+        .is_some(),
+      "unrelated tenant R03 outbox row must remain"
+    );
   });
 }

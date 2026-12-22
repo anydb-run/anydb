@@ -14,6 +14,7 @@
 mod datum;
 mod error;
 mod scope;
+mod spi_rel;
 mod store;
 mod txn;
 mod usage;
@@ -28,6 +29,9 @@ pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{
   SSI_PREFIX_SEP, SsiInterval, decode_epoch, index_range, row_prefix, row_range, ssi_range_bounds,
   ssi_range_interval_li, ssi_table_range, ssi_write_key,
+};
+pub use spi_rel::{
+  KvRelEngine, KvRelScan, KvRelTable, KvRelTxn, decode_spi_row, encode_spi_key_col, encode_spi_row,
 };
 pub use store::TableStore;
 pub use txn::{

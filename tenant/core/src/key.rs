@@ -2,7 +2,7 @@
 
 use anydb_sys_table::{global_entry_key, tenant_index_key, tenant_row_key};
 use anydb_spi_type::TenantId;
-use anydb_spi_tenant::SysTableId;
+use anydb_spi_tenant::{SysTableId, sys_table_id};
 use ordkey::{KeyCursor, KeyEncoder};
 
 const TAG_TENANT: u8 = 1;
@@ -192,16 +192,25 @@ pub fn outbox_pk(next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
     .finish()
 }
 
+/// R03 colocated binary outbox row prefix for one tenant shard.
+///
+/// Layout: `b's' || 8u16 BE || tenant_id(u64 BE) || 99u64 BE || b'r'`.
+pub(crate) fn outbox_prefix(origin: TenantId) -> [u8; R03_OUTBOX_PREFIX_LEN] {
+  let mut out = [0u8; R03_OUTBOX_PREFIX_LEN];
+  out[0] = R03_SYS_PREFIX;
+  out[1..3].copy_from_slice(&R03_TENANT_SHARD_LEN.to_be_bytes());
+  out[3..11].copy_from_slice(&origin.get().to_be_bytes());
+  out[11..19].copy_from_slice(&sys_table_id::OUTBOX.get().to_be_bytes());
+  out[19] = R03_ROW_TAG;
+  out
+}
+
 /// R03 colocated binary outbox row key matching `worker/trigger`.
 ///
 /// Layout: `b's' || 8u16 BE || tenant_id(u64 BE) || 99u64 BE || b'r' || next_attempt_ms(u64 BE) || event_id(u64 BE)`.
 pub fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(R03_OUTBOX_KEY_LEN);
-  out.push(R03_SYS_PREFIX);
-  out.extend_from_slice(&R03_TENANT_SHARD_LEN.to_be_bytes());
-  out.extend_from_slice(&origin.get().to_be_bytes());
-  out.extend_from_slice(&u64::from(OUTBOX_TABLE.get()).to_be_bytes());
-  out.push(R03_ROW_TAG);
+  out.extend_from_slice(&outbox_prefix(origin));
   out.extend_from_slice(&outbox_pk(next_attempt_ms, event_id));
   out
 }
