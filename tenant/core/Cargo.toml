@@ -1,0 +1,45 @@
+[package]
+name = "anydb_tenant"
+version = "0.1.0"
+description = "Recursive tenant tree, O(1) gate cache, multi-engine resource directory and trigger control plane"
+keywords = ["anydb", "tenant", "control-plane", "resource", "trigger"]
+categories = ["database"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ordkey = "0.1.0"
+
+[dependencies.anydb_kv_spi]
+workspace = true
+
+[dependencies.anydb_sys_table]
+workspace = true
+
+[dependencies.anydb_tenant_spi]
+workspace = true
+
+[dependencies.icode]
+workspace = true
+
+[dependencies.ihash]
+workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true

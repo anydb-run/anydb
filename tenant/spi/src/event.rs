@@ -1,0 +1,135 @@
+//! Event scope, causal trigger context and inline payload envelopes.
+
+use crate::{EngineId, TenantId};
+
+/// Maximum inline event payload size.
+pub const MAX_INLINE_PAYLOAD_BYTE: usize = 16 * 1024;
+/// Default trigger hop depth ceiling.
+pub const DEFAULT_MAX_DEPTH: u8 = 4;
+/// Hard trigger hop depth ceiling.
+pub const HARD_MAX_DEPTH: u8 = 8;
+
+/// Capability bit mask attached to one authenticated principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct CapMask(u64);
+
+impl CapMask {
+  /// No capability bits.
+  pub const EMPTY: Self = Self(0);
+  /// All capability bits.
+  pub const ALL: Self = Self(u64::MAX);
+
+  /// Wraps raw capability bits.
+  #[inline]
+  pub const fn from_raw(raw: u64) -> Self {
+    Self(raw)
+  }
+
+  /// Returns raw capability bits.
+  #[inline]
+  pub const fn raw(self) -> u64 {
+    self.0
+  }
+
+  /// Whether every bit of `required` is present.
+  #[inline]
+  pub const fn contains(self, required: Self) -> bool {
+    self.0 & required.0 == required.0
+  }
+
+  /// Union of two masks.
+  #[inline]
+  pub const fn union(self, other: Self) -> Self {
+    Self(self.0 | other.0)
+  }
+}
+
+/// Visibility scope of one trigger rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventScope {
+  /// Matches only events whose origin tenant equals the rule owner.
+  SelfOnly,
+  /// Control-plane only: matches events from the owner subtree.
+  Subtree,
+}
+
+/// Cross-engine causal context propagated with every trigger invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TriggerCtx {
+  /// Trace identifier shared across the whole causal chain.
+  pub trace_id: u64,
+  /// Number of trigger hops already executed.
+  pub hop_depth: u8,
+}
+
+impl TriggerCtx {
+  /// Creates a fresh root context.
+  #[inline]
+  pub const fn new(trace_id: u64) -> Self {
+    Self {
+      trace_id,
+      hop_depth: 0,
+    }
+  }
+
+  /// Returns the next hop context when it stays within `max_depth`.
+  #[inline]
+  pub const fn next(self, max_depth: u8) -> Option<Self> {
+    let ceiling = if max_depth == 0 {
+      DEFAULT_MAX_DEPTH
+    } else if max_depth > HARD_MAX_DEPTH {
+      HARD_MAX_DEPTH
+    } else {
+      max_depth
+    };
+    if self.hop_depth >= ceiling {
+      None
+    } else {
+      Some(Self {
+        trace_id: self.trace_id,
+        hop_depth: self.hop_depth + 1,
+      })
+    }
+  }
+}
+
+/// Event payload before rule matching and envelope construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventInput {
+  /// Originating engine.
+  pub engine_id: EngineId,
+  /// Canonical path such as `mail/example.com/info#receive`.
+  pub source_path: String,
+  /// Short event kind such as `receive`, `send`, `bounce`.
+  pub event_kind: String,
+  /// Raw payload bytes, truncated by the emitter when over the inline limit.
+  pub payload: Vec<u8>,
+}
+
+/// Committed event envelope delivered to the worker runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventEnvelope {
+  /// Tenant that produced the event.
+  pub origin_tenant_id: TenantId,
+  /// Tenant context under which the rule subscriber runs.
+  pub runner_tenant_id: TenantId,
+  /// Originating engine.
+  pub engine_id: EngineId,
+  /// Canonical path matched by trigger rules.
+  pub source_path: String,
+  /// Short event kind.
+  pub event_kind: String,
+  /// Commit timestamp of the producing transaction.
+  pub commit_ts: u64,
+  /// Causal trace id.
+  pub trace_id: u64,
+  /// Trigger hop count.
+  pub hop_depth: u8,
+  /// Whether `inline_payload` was truncated and must be re-read via `locator`.
+  pub truncated: bool,
+  /// Compact external locator for truncated payloads.
+  pub locator: Option<Vec<u8>>,
+  /// Inline payload bytes, at most [`MAX_INLINE_PAYLOAD_BYTE`].
+  pub inline_payload: Vec<u8>,
+}

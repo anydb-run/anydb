@@ -1,0 +1,54 @@
+use anydb_tenant_spi::{
+  CredentialMode, CredentialPayload, EngineAdapterSpi, EngineHub, EngineId, Error, ProvisionReq,
+  ProvisionRes, RetireReq,
+};
+
+#[derive(Debug, Clone, Copy)]
+struct CustomEngine;
+
+impl EngineAdapterSpi for CustomEngine {
+  const ENGINE_ID: EngineId = EngineId::new(64);
+  const ENGINE_NAME: &'static str = "custom";
+
+  fn credential_mode() -> CredentialMode {
+    CredentialMode::Required
+  }
+
+  fn validate_resource_name(name: &str) -> anydb_tenant_spi::Result<()> {
+    if name.bytes().all(|byte| byte.is_ascii_lowercase()) {
+      Ok(())
+    } else {
+      Err(Error::InvalidResourceName(name.to_owned()))
+    }
+  }
+
+  fn parse_config(bytes: &[u8]) -> anydb_tenant_spi::Result<Vec<u8>> {
+    Ok(bytes.to_vec())
+  }
+
+  fn encode_credential(kind: u8, bytes: &[u8]) -> anydb_tenant_spi::Result<CredentialPayload> {
+    Ok(CredentialPayload::new(kind, bytes.to_vec()))
+  }
+
+  async fn provision(&self, req: &ProvisionReq<'_>) -> anydb_tenant_spi::Result<ProvisionRes> {
+    Ok(ProvisionRes {
+      resource_id: anydb_tenant_spi::ResourceId::new(req.name.len() as u64).expect("non-zero"),
+      incarnation: 1,
+    })
+  }
+
+  async fn retire(&self, _req: &RetireReq) -> anydb_tenant_spi::Result<()> {
+    Ok(())
+  }
+}
+
+fn main() {
+  let hub = EngineHub::new(CustomEngine);
+  assert!(hub.is_registered(EngineId::new(64)));
+  assert!(hub.validate_resource_name(EngineId::new(64), "bucket").is_ok());
+  assert!(hub.validate_resource_name(EngineId::new(64), "Bad").is_err());
+  assert!(matches!(
+    hub.credential_mode(EngineId::new(65)),
+    Err(Error::EngineNotRegistered)
+  ));
+}
