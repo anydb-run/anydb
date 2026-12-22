@@ -27,6 +27,20 @@ pub enum LsmErr {
   /// Invalid engine configuration.
   #[error("invalid lsm config: {0}")]
   InvalidCfg(Box<str>),
+  /// Remote manifest version conflicted during CAS publication.
+  #[error("manifest conflict at version {version}")]
+  ManifestConflict {
+    /// Conflicting manifest generation / version identifier.
+    version: u64,
+  },
+  /// WAL replay encountered a gap or out-of-order sequence number.
+  #[error("wal sequence mismatch: expected {expected}, actual {actual}")]
+  WalSequence {
+    /// Next contiguous sequence number expected.
+    expected: u64,
+    /// Actual sequence number observed in the segment.
+    actual: u64,
+  },
 }
 
 /// Convenience result alias for LSM operations.

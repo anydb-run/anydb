@@ -15,5 +15,5 @@ workspace = true
 
 [dependencies]
 anydb_obj_api.workspace = true
-ec_simd = "0.2.1"
+ec_simd = "0.2.2"
 thiserror.workspace = true

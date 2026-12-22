@@ -31,7 +31,7 @@ anydb_net.workspace = true
 anydb_store.workspace = true
 anydb_org.workspace = true
 anydb_usage.workspace = true
-hio_conn = "0.1.1"
+hio_conn = "0.1.2"
 anydb_kv_spi.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
 hio = { workspace = true, features = ["mesh"] }

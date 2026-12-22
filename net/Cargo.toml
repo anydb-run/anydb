@@ -31,8 +31,8 @@ hio = { workspace = true, default-features = false, features = [
 hio_buf.workspace = true
 hio_cert.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_conn = "0.1.1"
-hio_slab = "0.2.1"
+hio_conn = "0.1.2"
+hio_slab = "0.2.2"
 hio_sync.workspace = true
 hio_trait.workspace = true
 hipstr.workspace = true

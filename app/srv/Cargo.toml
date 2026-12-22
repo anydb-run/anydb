@@ -74,7 +74,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true
 thiserror.workspace = true
 hio_ctrl = "0.1.1"
-hio_conn = "0.1.1"
+hio_conn = "0.1.2"
 anydb_pg_engine.workspace = true
 anydb_runtime.workspace = true
 anydb_kv_spi.workspace = true
