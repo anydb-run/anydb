@@ -18,6 +18,7 @@ anydb_kv_format.workspace = true
 anydb_kv_lsm.workspace = true
 anydb_kv_spi.workspace = true
 anydb_obj_api.workspace = true
+hio.workspace = true
 hlc_clock.workspace = true
 ihash.workspace = true
 memento_hash.workspace = true

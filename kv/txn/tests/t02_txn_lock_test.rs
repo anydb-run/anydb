@@ -1,0 +1,437 @@
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  pin::{Pin, pin},
+  task::{Context, Poll, Waker},
+};
+use std::{
+  env, fs,
+  path::PathBuf,
+  process,
+  rc::Rc,
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use anydb_kv_lsm::{LsmCfg, LsmEngine};
+use anydb_kv_spi::{
+  KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
+};
+use anydb_kv_txn::LsmKvStore;
+use anydb_obj_api::{
+  Epoch, MemObjStore, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
+};
+use hio::{spawn_local, time::sleep};
+use hio_cache::RegionCfg;
+use hlc_clock::{HlcClock, MockWallClock};
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    if this.0 {
+      Poll::Ready(())
+    } else {
+      this.0 = true;
+      cx.waker().wake_by_ref();
+      Poll::Pending
+    }
+  }
+}
+
+#[derive(Clone)]
+struct YieldObjStore {
+  inner: MemObjStore,
+}
+
+impl YieldObjStore {
+  fn new() -> Self {
+    Self {
+      inner: MemObjStore::new(),
+    }
+  }
+}
+
+impl ObjStore for YieldObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+    YieldOnce(false).await;
+    self.inner.put(key, data, mode).await
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+    YieldOnce(false).await;
+    self.inner.get(key).await
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.inner.range_read(key, range).await
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.inner.head(key).await
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.inner.delete(key).await
+  }
+
+  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
+    self.inner.list_prefix(prefix, limit).await
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self.inner.fence_epoch(scope, epoch).await
+  }
+}
+
+struct PollCounter<F> {
+  fut: F,
+  count: Rc<Cell<usize>>,
+}
+
+impl<F: Future> Future for PollCounter<F> {
+  type Output = F::Output;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: PollCounter does not move out of fut except pinning in place.
+    let this = unsafe { self.get_unchecked_mut() };
+    this.count.set(this.count.get() + 1);
+    // SAFETY: `fut` is structurally pinned inside `PollCounter` and never moved.
+    let inner = unsafe { Pin::new_unchecked(&mut this.fut) };
+    inner.poll(cx)
+  }
+}
+
+async fn make_yield_store(
+  tag: &str,
+  shard_cnt: u64,
+) -> (PathBuf, LsmKvStore<YieldObjStore, MockWallClock>) {
+  let nonce = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos());
+  let dir = env::temp_dir().join(format!("anydb-t02-{tag}-{}-{nonce}", process::id()));
+  let _ = fs::remove_dir_all(&dir);
+  let _ = fs::create_dir_all(&dir);
+
+  let obj = YieldObjStore::new();
+  let mut shard_li = Vec::with_capacity(shard_cnt as usize);
+  for sid in 0..shard_cnt {
+    let cache_dir = dir.join(format!("cache-{sid}"));
+    let disk = open_region_cache(RegionCfg::new(&cache_dir, 2, 16 * 1024))
+      .await
+      .unwrap();
+    let cache = HybridCache::new(512 * 1024, disk, obj.clone());
+    let lsm = LsmEngine::open(LsmCfg::new(sid, Epoch(1)), obj.clone(), cache)
+      .await
+      .unwrap();
+    shard_li.push(lsm);
+  }
+  let clock = HlcClock::new(MockWallClock::new(10_000), 500).unwrap();
+  (dir, LsmKvStore::new(clock, shard_li, 1).unwrap())
+}
+
+#[hio::test]
+async fn t02_100_concurrent_if_absent_exactly_one_succeeds() {
+  for (tag, shards) in [("single", 1_u64), ("multi", 4_u64)] {
+    let (dir, store) = make_yield_store(tag, shards).await;
+    let ok_cnt = Rc::new(Cell::new(0_usize));
+    let fail_cnt = Rc::new(Cell::new(0_usize));
+    let winner = Rc::new(RefCell::new(None::<Vec<u8>>));
+    let mut handles = Vec::with_capacity(100);
+
+    for i in 0..100_u32 {
+      let s = store.clone();
+      let ok = Rc::clone(&ok_cnt);
+      let fail = Rc::clone(&fail_cnt);
+      let win = Rc::clone(&winner);
+      handles.push(spawn_local(async move {
+        let val = format!("winner:{i:03}").into_bytes();
+        let item = WriteItem {
+          key: b"unique_key".to_vec(),
+          op: WriteOp::Put(val.clone()),
+          cond: WriteCond::IfAbsent,
+        };
+        match s.write_batch(&[item], None).await {
+          Ok(_) => {
+            ok.set(ok.get() + 1);
+            *win.borrow_mut() = Some(val);
+          }
+          Err(KvErr::KeyLocked | KvErr::AlreadyExists | KvErr::Conflict) => {
+            fail.set(fail.get() + 1);
+          }
+          Err(other) => panic!("unexpected error: {other:?}"),
+        }
+      }));
+    }
+    for h in handles {
+      h.await.unwrap();
+    }
+    assert_eq!(ok_cnt.get(), 1);
+    assert_eq!(fail_cnt.get(), 99);
+    assert_eq!(
+      store.get(b"unique_key", None, None).await.unwrap(),
+      *winner.borrow()
+    );
+    assert_eq!(store.active_lock_cnt(), 0);
+    assert_eq!(store.active_waiter_cnt(), 0);
+
+    // Also verify 100 concurrent pessimistic Block + IfAbsent transactions.
+    let ok2 = Rc::new(Cell::new(0_usize));
+    let fail2 = Rc::new(Cell::new(0_usize));
+    let mut handles2 = Vec::with_capacity(100);
+    for i in 0..100_u32 {
+      let s = store.clone();
+      let ok = Rc::clone(&ok2);
+      let fail = Rc::clone(&fail2);
+      handles2.push(spawn_local(async move {
+        let mut tx = s.begin(None).await.unwrap();
+        tx.lock_keys(&[b"pess_key"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+          .await
+          .unwrap();
+        tx.put_cond(
+          b"pess_key".to_vec(),
+          format!("p:{i:03}").into_bytes(),
+          WriteCond::IfAbsent,
+        )
+        .unwrap();
+        match tx.commit(None).await {
+          Ok(_) => ok.set(ok.get() + 1),
+          Err(KvErr::AlreadyExists | KvErr::Conflict) => fail.set(fail.get() + 1),
+          Err(other) => panic!("unexpected pessimistic error: {other:?}"),
+        }
+      }));
+    }
+    for h in handles2 {
+      h.await.unwrap();
+    }
+    assert_eq!(ok2.get(), 1);
+    assert_eq!(fail2.get(), 99);
+    assert_eq!(store.active_lock_cnt(), 0);
+    assert_eq!(store.active_waiter_cnt(), 0);
+    let _ = fs::remove_dir_all(dir);
+  }
+}
+
+#[hio::test]
+async fn t02_unlock_zero_unrelated_wakeups() {
+  let (dir, store) = make_yield_store("wakeup", 2).await;
+  let mut holder_u = store.begin(None).await.unwrap();
+  let mut holder_t = store.begin(None).await.unwrap();
+  holder_u
+    .lock_keys(&[b"unrelated"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  holder_t
+    .lock_keys(&[b"target"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+
+  let polls_unrelated = Rc::new(Cell::new(0_usize));
+  let polls_target = Rc::new(Cell::new(0_usize));
+
+  let s_u = store.clone();
+  let pu = Rc::clone(&polls_unrelated);
+  let wait_u = spawn_local(async move {
+    let mut tx = s_u.begin(None).await.unwrap();
+    let fut = PollCounter {
+      fut: tx.lock_keys(&[b"unrelated"], LockMode::Exclusive, LockWaitPolicy::Block, None),
+      count: pu,
+    };
+    fut.await.unwrap();
+  });
+
+  let s_t = store.clone();
+  let pt = Rc::clone(&polls_target);
+  let wait_t = spawn_local(async move {
+    let mut tx = s_t.begin(None).await.unwrap();
+    let fut = PollCounter {
+      fut: tx.lock_keys(&[b"target"], LockMode::Exclusive, LockWaitPolicy::Block, None),
+      count: pt,
+    };
+    fut.await.unwrap();
+  });
+
+  // Let both waiters register once.
+  sleep(Duration::from_millis(5)).await;
+  assert_eq!(polls_unrelated.get(), 1);
+  assert_eq!(polls_target.get(), 1);
+
+  // Unlock and relock target repeatedly; unrelated waiter must never be woken.
+  for _ in 0..3 {
+    holder_t.unlock_keys(&[b"target"]).await.unwrap();
+    sleep(Duration::from_millis(2)).await;
+    holder_t
+      .lock_keys(&[b"target"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+  }
+  wait_t.await.unwrap();
+  assert_eq!(polls_unrelated.get(), 1);
+
+  holder_u.rollback().await.unwrap();
+  holder_t.rollback().await.unwrap();
+  wait_u.await.unwrap();
+  assert_eq!(store.active_lock_cnt(), 0);
+  assert_eq!(store.active_waiter_cnt(), 0);
+  let _ = fs::remove_dir_all(dir);
+}
+
+#[hio::test]
+async fn t02_bidirectional_and_three_way_deadlock_aborts_only_one() {
+  let (dir, store) = make_yield_store("deadlock", 2).await;
+
+  // 2-way deadlock: tx1 holds A waits B; tx2 holds B requests A -> only tx2 aborts.
+  let mut tx1 = store.begin(None).await.unwrap();
+  let mut tx2 = store.begin(None).await.unwrap();
+  tx1
+    .lock_keys(&[b"A"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  tx2
+    .lock_keys(&[b"B"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+
+  let tx1_wait = spawn_local(async move {
+    tx1
+      .lock_keys(&[b"B"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+      .await
+      .unwrap();
+    tx1.put(b"A".to_vec(), b"1".to_vec()).unwrap();
+    tx1.put(b"B".to_vec(), b"1".to_vec()).unwrap();
+    tx1.commit(None).await.unwrap();
+  });
+  sleep(Duration::from_millis(5)).await;
+
+  let err = tx2
+    .lock_keys(&[b"A"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+    .await
+    .unwrap_err();
+  assert_eq!(err, KvErr::Conflict);
+  tx2.rollback().await.unwrap();
+  tx1_wait.await.unwrap();
+
+  // 3-way deadlock: t1 holds X waits Y, t2 holds Y waits Z, t3 holds Z requests X.
+  let mut t1 = store.begin(None).await.unwrap();
+  let mut t2 = store.begin(None).await.unwrap();
+  let mut t3 = store.begin(None).await.unwrap();
+  t1.lock_keys(&[b"X"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  t2.lock_keys(&[b"Y"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  t3.lock_keys(&[b"Z"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+
+  let h1 = spawn_local(async move {
+    t1.lock_keys(&[b"Y"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+      .await
+      .unwrap();
+    t1.commit(None).await.unwrap();
+  });
+  let h2 = spawn_local(async move {
+    t2.lock_keys(&[b"Z"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+      .await
+      .unwrap();
+    t2.commit(None).await.unwrap();
+  });
+  sleep(Duration::from_millis(5)).await;
+  assert_eq!(
+    t3.lock_keys(&[b"X"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+      .await,
+    Err(KvErr::Conflict)
+  );
+  t3.rollback().await.unwrap();
+  h2.await.unwrap();
+  h1.await.unwrap();
+
+  // Shared -> Exclusive upgrade deadlock: only second upgrader aborts.
+  let mut u1 = store.begin(None).await.unwrap();
+  let mut u2 = store.begin(None).await.unwrap();
+  u1.lock_keys(&[b"S"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  u2.lock_keys(&[b"S"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  let hu1 = spawn_local(async move {
+    u1.lock_keys(&[b"S"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+      .await
+      .unwrap();
+    u1.commit(None).await.unwrap();
+  });
+  sleep(Duration::from_millis(5)).await;
+  assert_eq!(
+    u2.lock_keys(&[b"S"], LockMode::Exclusive, LockWaitPolicy::Block, None)
+      .await,
+    Err(KvErr::Conflict)
+  );
+  u2.rollback().await.unwrap();
+  hu1.await.unwrap();
+
+  assert_eq!(store.active_lock_cnt(), 0);
+  assert_eq!(store.active_waiter_cnt(), 0);
+  let _ = fs::remove_dir_all(dir);
+}
+
+#[hio::test]
+async fn t02_timeout_and_cancel_leave_zero_residue() {
+  let (dir, store) = make_yield_store("timeout", 2).await;
+  let mut holder = store.begin(None).await.unwrap();
+  holder
+    .lock_keys(&[b"busy_k"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+
+  let deadline = Instant::now() + Duration::from_millis(20);
+  let mut handles = Vec::with_capacity(10);
+  for _ in 0..10 {
+    let s = store.clone();
+    handles.push(spawn_local(async move {
+      let mut tx = s.begin(None).await.unwrap();
+      let res = tx
+        .lock_keys(
+          &[b"busy_k"],
+          LockMode::Exclusive,
+          LockWaitPolicy::Block,
+          Some(deadline),
+        )
+        .await;
+      assert_eq!(res, Err(KvErr::LockTimeout));
+    }));
+  }
+  for h in handles {
+    h.await.unwrap();
+  }
+  assert_eq!(store.active_waiter_cnt(), 0);
+  assert_eq!(store.waiter_cnt_on(b"busy_k"), 0);
+
+  // Batch lock cancelled mid-wait rolls back earlier acquired key `a_free`.
+  let mut tx_cancel = store.begin(None).await.unwrap();
+  {
+    let fut = tx_cancel.lock_keys(
+      &[b"busy_k", b"a_free"],
+      LockMode::Exclusive,
+      LockWaitPolicy::Block,
+      None,
+    );
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut pinned = pin!(fut);
+    assert!(pinned.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(store.lock_primary(b"a_free"), Some(b"a_free".to_vec()));
+    assert_eq!(store.waiter_cnt_on(b"busy_k"), 1);
+  }
+  // Future dropped -> auto-dequeue + rollback of `a_free`.
+  assert_eq!(store.active_waiter_cnt(), 0);
+  assert_eq!(store.lock_primary(b"a_free"), None);
+
+  holder.rollback().await.unwrap();
+  assert_eq!(store.active_lock_cnt(), 0);
+  let _ = fs::remove_dir_all(dir);
+}

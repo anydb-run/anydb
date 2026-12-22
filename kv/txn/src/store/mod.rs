@@ -1,23 +1,18 @@
 //! `KvStore` implementation with single-shard fast path and cross-shard 2PC.
 
+mod lock_mgr;
 mod txn;
 
-use std::{
-  cell::{Cell, RefCell},
-  collections::BTreeMap,
-  ops::Bound,
-  rc::Rc,
-  task::Waker,
-  time::Instant,
-};
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Instant};
 
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{LsmEngine, LsmErr};
 use anydb_kv_spi::{
-  KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, WriteCond, WriteItem, WriteOp,
+  KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteCond, WriteItem, WriteOp,
 };
 use anydb_obj_api::ObjStore;
 use hlc_clock::{HlcClock, HlcTs, SysWallClock, WallClock};
+use lock_mgr::LockMgr;
 use memento_hash::bucket_in;
 pub use txn::LsmKvTxn;
 
@@ -26,20 +21,10 @@ use crate::mvcc::{
   encode_user_prefix,
 };
 
-#[derive(Debug, Clone)]
-struct TxnLock {
-  txn_id: u64,
-  mode: LockMode,
-  primary: Vec<u8>,
-}
-
-type LockTable = BTreeMap<Vec<u8>, Vec<TxnLock>>;
-
 struct Shared<O, C: WallClock> {
   clock: HlcClock<C>,
   shard_li: Vec<LsmEngine<O>>,
-  lock_map: RefCell<LockTable>,
-  lock_waiter_li: RefCell<Vec<Waker>>,
+  lock_mgr: LockMgr,
   next_txn_id: Cell<u64>,
   epoch: u64,
 }
@@ -67,8 +52,7 @@ impl<O: ObjStore, C: WallClock> LsmKvStore<O, C> {
       shared: Rc::new(Shared {
         clock,
         shard_li,
-        lock_map: RefCell::new(BTreeMap::new()),
-        lock_waiter_li: RefCell::new(Vec::new()),
+        lock_mgr: LockMgr::new(),
         next_txn_id: Cell::new(1),
         epoch,
       }),
@@ -90,18 +74,22 @@ impl<O: ObjStore, C: WallClock> LsmKvStore<O, C> {
 
   /// Returns how many keys currently hold active 2PC or pessimistic locks.
   pub fn active_lock_cnt(&self) -> usize {
-    self.shared.lock_map.borrow().len()
+    self.shared.lock_mgr.active_lock_cnt()
+  }
+
+  /// Returns the total number of queued lock waiters across all keys.
+  pub fn active_waiter_cnt(&self) -> usize {
+    self.shared.lock_mgr.active_waiter_cnt()
+  }
+
+  /// Returns the number of queued lock waiters blocked specifically on `key`.
+  pub fn waiter_cnt_on(&self, key: &[u8]) -> usize {
+    self.shared.lock_mgr.waiter_cnt_on(key)
   }
 
   /// Returns the primary key recorded on an active 2PC or pessimistic lock, if any.
   pub fn lock_primary(&self, key: &[u8]) -> Option<Vec<u8>> {
-    self
-      .shared
-      .lock_map
-      .borrow()
-      .get(key)
-      .and_then(|li| li.first())
-      .map(|lock| lock.primary.clone())
+    self.shared.lock_mgr.lock_primary(key)
   }
 
   async fn latest_version(&self, key: &[u8]) -> KvResult<Option<(HlcTs, Option<Vec<u8>>)>> {
@@ -325,22 +313,8 @@ impl<O: ObjStore, C: WallClock> KvStore for LsmKvStore<O, C> {
     if !end.is_empty() && start == end {
       return Ok(0);
     }
-    {
-      let upper = if end.is_empty() {
-        Bound::Unbounded
-      } else {
-        Bound::Excluded(end)
-      };
-      if self
-        .shared
-        .lock_map
-        .borrow()
-        .range::<[u8], _>((Bound::Included(start), upper))
-        .next()
-        .is_some()
-      {
-        return Err(KvErr::KeyLocked);
-      }
+    if self.shared.lock_mgr.has_lock_in_range(start, end) {
+      return Err(KvErr::KeyLocked);
     }
     let read_ts = self
       .shared
