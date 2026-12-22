@@ -43,21 +43,22 @@ pub struct SplitPlan {
   pub topo_op: TopoOp,
 }
 
-struct HeldShard<O> {
-  lease: ShardLease,
-  draining: bool,
+pub(crate) struct HeldShard<O> {
+  pub(crate) lease: ShardLease,
+  pub(crate) draining: bool,
   engine: LsmEngine<O>,
 }
 
 /// Per-node `!Send` shard lease manager coordinating open, fence, renew, drain, and hot split.
 pub struct ShardMgr<O> {
-  self_node: NodeId,
+  pub(crate) self_node: NodeId,
   lease_ttl_ms: u64,
   memtable_max_byte: usize,
   block_size_byte: usize,
   obj: O,
   cache: HybridCache<O>,
-  held_map: RefCell<HashMap<ShardId, HeldShard<O>>>,
+  pub(crate) held_map: RefCell<HashMap<ShardId, HeldShard<O>>>,
+  pub(crate) epoch_map: RefCell<HashMap<ShardId, u64>>,
   hot: RefCell<HotTracker>,
 }
 
@@ -81,6 +82,7 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
       obj,
       cache,
       held_map: RefCell::new(HashMap::new()),
+      epoch_map: RefCell::new(HashMap::new()),
       hot: RefCell::new(HotTracker::try_new(hot_cfg)?),
     })
   }
@@ -91,6 +93,18 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
     shard_id: ShardId,
     epoch: Epoch,
     now_ms: u64,
+  ) -> ShardResult<ShardLease> {
+    self
+      .acquire_or_takeover_with_ttl(shard_id, epoch, now_ms, self.lease_ttl_ms)
+      .await
+  }
+
+  pub(crate) async fn acquire_or_takeover_with_ttl(
+    &self,
+    shard_id: ShardId,
+    epoch: Epoch,
+    now_ms: u64,
+    ttl_ms: u64,
   ) -> ShardResult<ShardLease> {
     let mut cfg = LsmCfg::new(shard_id.0, epoch);
     cfg.memtable_max_byte = self.memtable_max_byte;
@@ -105,11 +119,17 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
         },
         other => ShardErr::Lsm(other),
       })?;
+    let mut epoch_map = self.epoch_map.borrow_mut();
+    let slot = epoch_map.entry(shard_id).or_insert(0);
+    if epoch.0 > *slot {
+      *slot = epoch.0;
+    }
+    drop(epoch_map);
     let lease = ShardLease {
       shard_id,
       owner: self.self_node,
       epoch,
-      expire_ms: now_ms.saturating_add(self.lease_ttl_ms),
+      expire_ms: now_ms.saturating_add(ttl_ms),
     };
     self.held_map.borrow_mut().insert(
       shard_id,

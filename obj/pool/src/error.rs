@@ -109,3 +109,12 @@ pub enum PoolErr {
 
 /// Convenience result alias for pool operations.
 pub type PoolResult<T> = Result<T, PoolErr>;
+
+impl From<PoolErr> for ObjErr {
+  fn from(err: PoolErr) -> Self {
+    match err {
+      PoolErr::Obj(inner) => inner,
+      other => Self::Backend(other.to_string().into()),
+    }
+  }
+}

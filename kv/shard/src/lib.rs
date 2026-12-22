@@ -3,6 +3,7 @@
 mod error;
 mod hot;
 mod mgr;
+mod spi;
 
 pub use error::{ShardErr, ShardResult};
 pub use hot::{HotCfg, HotPrefix, HotTracker};

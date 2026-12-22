@@ -16,6 +16,7 @@ const FENCE_MAGIC: [u8; 4] = *b"PFEN";
 const FENCE_VERSION: u16 = 1;
 
 const HEAD_KEY: &str = "sys/pool/topo/head";
+pub(crate) const OBJ_ENTRY_PREFIX: &str = "sys/pool/obj/";
 
 pub(crate) fn topo_head_key() -> PoolResult<ObjKey> {
   Ok(ObjKey::parse(HEAD_KEY)?)
@@ -26,7 +27,7 @@ pub(crate) fn topo_gen_key(cluster_gen: u64) -> PoolResult<ObjKey> {
 }
 
 pub(crate) fn obj_entry_key(key: &ObjKey) -> PoolResult<ObjKey> {
-  Ok(ObjKey::parse(&format!("sys/pool/obj/{}", key.as_str()))?)
+  Ok(ObjKey::parse(&format!("{OBJ_ENTRY_PREFIX}{}", key.as_str()))?)
 }
 
 pub(crate) fn obj_cas_key(key: &ObjKey, version: u64) -> PoolResult<ObjKey> {

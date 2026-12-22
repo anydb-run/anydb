@@ -7,6 +7,7 @@ mod error;
 mod net;
 mod proto;
 mod snap;
+mod spi;
 mod store;
 
 pub use codec::{WireProposal, WireValueKey, decode_checkpoint, decode_wal_stream, encode_frame};
@@ -24,4 +25,5 @@ pub use quepaxa_io::{
   Proposal, Register, Replica, Slot, Snapshot, Summary, ValueKey,
 };
 pub use snap::SnapBudget;
+pub use spi::{SpiConsensusDriver, SpiFsDurableLog, SpiMemDurableLog};
 pub use store::{CrashPoint, CrashableMemLog, DurableLog, FsDurableLog};

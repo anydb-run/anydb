@@ -183,9 +183,13 @@ dependencies = [
 name = "anydb_cache_hybrid"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_cache",
  "anydb_mock_obj",
+ "anydb_spi_cache",
  "anydb_spi_obj",
+ "anydb_spi_type",
  "hio",
+ "hio_buf",
  "hio_cache",
  "hio_exec",
  "tinylfu",
@@ -262,6 +266,9 @@ dependencies = [
 name = "anydb_cluster_consensus"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_cluster",
+ "anydb_spi_cluster",
+ "anydb_spi_type",
  "hio",
  "hio_quic_plain",
  "hio_rpc",
@@ -748,8 +755,11 @@ dependencies = [
  "anydb_cluster_topo",
  "anydb_kv_format",
  "anydb_kv_lsm",
+ "anydb_mock_cluster",
  "anydb_mock_obj",
+ "anydb_spi_cluster",
  "anydb_spi_obj",
+ "anydb_spi_type",
  "heavy_keeper",
  "hio",
  "hio_cache",
@@ -1020,6 +1030,7 @@ dependencies = [
 name = "anydb_obj_disk"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_obj",
  "anydb_spi_obj",
  "crc32fast",
  "eliasfano",

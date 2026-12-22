@@ -21,3 +21,6 @@ hio = { workspace = true, features = ["fs"] }
 icode.workspace = true
 ihash.workspace = true
 prefix_block = "0.1.1"
+
+[dev-dependencies]
+anydb_mock_obj.workspace = true

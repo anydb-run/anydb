@@ -3,15 +3,16 @@
 use std::time::Instant;
 
 use anydb_spi_obj::{
-  Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjStore, PutMode, RangeSpec,
+  Checksum, Epoch, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult,
+  ObjStore, PutMode, RangeSpec,
 };
 use anydb_obj_ec::map_range;
 use ihash::hash64;
 
 use crate::{
   catalog::{
-    EntryKind, PersistedObjEntry, decode_fence, encode_fence, fence_key, make_shard_key,
-    obj_cas_key, obj_entry_key,
+    EntryKind, OBJ_ENTRY_PREFIX, PersistedObjEntry, decode_fence, encode_fence, fence_key,
+    make_shard_key, obj_cas_key, obj_entry_key,
   },
   cluster::{DriveSnapshot, PoolCluster},
   error::{PoolErr, PoolResult},
@@ -564,5 +565,114 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
       .await?;
     self.state.borrow_mut().fence_map.insert(scope.into(), epoch);
     Ok(epoch)
+  }
+
+  /// Lists live objects matching `req.prefix` strictly after `req.start_after` in key order.
+  pub async fn list_page_ec(&self, req: &ListPageReq) -> PoolResult<ListPage> {
+    if req.limit == 0 {
+      return Ok(ListPage {
+        item_li: Vec::new(),
+        next_cursor: None,
+        truncated: false,
+      });
+    }
+    let meta = self.state.borrow().meta_store.clone();
+    let meta_prefix: Box<str> = format!("{OBJ_ENTRY_PREFIX}{}", req.prefix).into();
+    let mut cursor = req
+      .start_after
+      .as_ref()
+      .map(|c| ListCursor::new(format!("{OBJ_ENTRY_PREFIX}{}", c.as_str())));
+    let want = req.limit.saturating_add(1);
+    let fetch_limit = want.min(256);
+    let mut item_li = Vec::with_capacity(fetch_limit);
+
+    while item_li.len() < want {
+      let page = meta
+        .list_page(&ListPageReq {
+          prefix: meta_prefix.clone(),
+          start_after: cursor,
+          limit: fetch_limit,
+        })
+        .await?;
+      for meta_item in page.item_li {
+        let Some(logical) = meta_item.key.as_str().strip_prefix(OBJ_ENTRY_PREFIX) else {
+          continue;
+        };
+        let raw = match meta.get(&meta_item.key).await {
+          Ok(raw) => raw,
+          Err(ObjErr::NotFound) => continue,
+          Err(err) => return Err(err.into()),
+        };
+        let entry = PersistedObjEntry::decode(&raw)?;
+        if entry.kind != EntryKind::Live {
+          continue;
+        }
+        let key = ObjKey::parse(logical)?;
+        item_li.push(ObjMeta {
+          key,
+          size_byte: entry.loc.orig_len,
+          etag: entry.loc.etag,
+          checksum: entry.loc.checksum,
+          epoch: entry.loc.epoch,
+          version: entry.loc.version,
+        });
+        if item_li.len() == want {
+          break;
+        }
+      }
+      if !page.truncated {
+        break;
+      }
+      cursor = page.next_cursor;
+      if cursor.is_none() {
+        break;
+      }
+    }
+
+    let truncated = item_li.len() > req.limit;
+    if truncated {
+      item_li.pop();
+    }
+    let next_cursor = truncated
+      .then(|| item_li.last().map(|m| ListCursor::new(m.key.as_str())))
+      .flatten();
+    Ok(ListPage {
+      item_li,
+      next_cursor,
+      truncated,
+    })
+  }
+}
+
+impl<B: ObjStore + Clone, M: ObjStore + Clone> ObjStore for PoolCluster<B, M> {
+  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+    self.put_ec(key, data, mode).await.map_err(ObjErr::from)
+  }
+
+  async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
+    self.get_ec(key).await.map_err(ObjErr::from)
+  }
+
+  async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
+    self.range_read_ec(key, range).await.map_err(ObjErr::from)
+  }
+
+  async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
+    self.head_ec(key).await.map_err(ObjErr::from)
+  }
+
+  async fn delete(&self, key: &ObjKey) -> ObjResult<bool> {
+    self.delete_ec(key).await.map_err(ObjErr::from)
+  }
+
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.list_page_ec(req).await.map_err(ObjErr::from)
+  }
+
+  async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
+    self
+      .fence_epoch_async(scope, epoch)
+      .await
+      .map_err(ObjErr::from)
   }
 }

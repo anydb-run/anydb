@@ -223,7 +223,8 @@ fn runtime_runs_cron_and_trigger_against_deployed_bundle() {
         payload: b"hello".to_vec(),
       },
       tenant_id: TenantId::new(7).expect("tenant"),
-      target_path: FnPath::parse_single(7, "/ops", None).expect("path"),
+      target_path: FnPath::parse_single(TenantId::new(7).expect("tenant"), "/ops", None)
+        .expect("path"),
       is_alert_rule: false,
       next_attempt_ms: 1000,
       max_retry: 3,
