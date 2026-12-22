@@ -31,7 +31,7 @@ anydb_tuple.workspace = true
 log.workspace = true
 hlc_clock.workspace = true
 anydb_kv_spi.workspace = true
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 ordkey = "0.1.0"
 loser_tree = "0.1.0"
 

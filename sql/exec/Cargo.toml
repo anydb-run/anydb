@@ -49,14 +49,14 @@ record_boundary = "0.1.0"
 hlc_clock.workspace = true
 anydb_kv_spi.workspace = true
 crc32fast.workspace = true
-sampled_ndv = "0.1.0"
+sampled_ndv = "0.1.1"
 equi_depth = "0.1.0"
 hio_sync.workspace = true
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 hio_chan = { version = "0.2.2", features = ["rt"] }
 hio = { workspace = true, features = ["fs", "mesh"] }
 ord_histogram = "0.1.1"
-freq_sketch = "0.1.1"
+freq_sketch = "0.1.2"
 ordkey = "0.1.0"
 loser_tree = "0.1.0"
 

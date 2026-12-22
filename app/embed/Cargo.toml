@@ -53,7 +53,7 @@ anydb_ddl.workspace = true
 anydb_kv_mock.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp"] }
-hio_conn = "0.1.0"
+hio_conn = "0.1.1"
 hio_sync.workspace = true
 
 # The configuration surface is protocol-agnostic, so this suite builds under

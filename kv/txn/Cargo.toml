@@ -25,4 +25,4 @@ memento_hash.workspace = true
 [dev-dependencies]
 anydb_cache_hybrid.workspace = true
 hio = { workspace = true, features = ["macro"] }
-hio_cache = "0.1.0"
+hio_cache = "0.1.2"

@@ -16,8 +16,8 @@ workspace = true
 [dependencies]
 anydb_obj_api.workspace = true
 hio = { workspace = true, features = ["cache", "fs"] }
-hio_cache = "0.1.0"
-tinylfu = "0.1.0"
+hio_cache = "0.1.2"
+tinylfu = "0.1.1"
 
 [dev-dependencies]
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"

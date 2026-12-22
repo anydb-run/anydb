@@ -24,7 +24,7 @@ hio = { workspace = true, default-features = false, features = [
   "tls"
 ] }
 hio_buf.workspace = true
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 hio_req.workspace = true
 hio_tls.workspace = true
 hio_trait.workspace = true

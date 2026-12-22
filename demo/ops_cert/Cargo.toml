@@ -28,7 +28,7 @@ anydb_worker_spi.workspace = true
 anydb_worker_trigger.workspace = true
 anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
 hio = { workspace = true, features = ["macro"] }
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 hlc_clock.workspace = true
 ihash.workspace = true
 serde.workspace = true

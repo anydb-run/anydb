@@ -27,7 +27,7 @@ workspace = true
 [dependencies]
 hio.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 hlc_clock.workspace = true
 ihash.workspace = true
 ordkey = "0.1.0"

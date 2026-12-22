@@ -69,8 +69,8 @@ sd_reload.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_nt.workspace = true
 thiserror.workspace = true
-hio_ctrl = "0.1.0"
-hio_conn = "0.1.0"
+hio_ctrl = "0.1.1"
+hio_conn = "0.1.1"
 anydb_pg_engine.workspace = true
 anydb_runtime.workspace = true
 anydb_kv_spi.workspace = true
@@ -78,7 +78,7 @@ anydb_worker_spi = { workspace = true, optional = true }
 anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
 hio_sync.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 hio_trait.workspace = true
 hio = { workspace = true, features = ["net", "signal", "ext", "http1", "srv"] }
 

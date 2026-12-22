@@ -25,8 +25,8 @@ workspace = true
 
 [dependencies]
 byte_wild = "0.1.0"
-hio_ctrl = "0.1.0"
-hio_exec = "0.2.3"
+hio_ctrl = "0.1.1"
+hio_exec = "0.2.4"
 hlc_clock.workspace = true
 mapped_cidr = "0.1.0"
 ordkey = "0.1.0"

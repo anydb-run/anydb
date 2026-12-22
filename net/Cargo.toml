@@ -31,7 +31,7 @@ hio = { workspace = true, default-features = false, features = [
 hio_buf.workspace = true
 hio_cert.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_conn = "0.1.0"
+hio_conn = "0.1.1"
 hio_slab = "0.2.1"
 hio_sync.workspace = true
 hio_trait.workspace = true
@@ -43,7 +43,7 @@ thiserror.workspace = true
 [dev-dependencies]
 ctor.workspace = true
 hio = { workspace = true, features = ["idle"] }
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 log_init.workspace = true
 rcgen = { workspace = true, default-features = false, features = ["ring"] }
 rustls = { workspace = true, default-features = false, features = [

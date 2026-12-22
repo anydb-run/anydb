@@ -21,7 +21,7 @@ anydb_base.workspace = true
 anydb_kv_spi.workspace = true
 hio.workspace = true
 hlc_clock.workspace = true
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 
 [[test]]
 name = "kv_spi_test"

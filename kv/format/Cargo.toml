@@ -19,4 +19,4 @@ icode.workspace = true
 ihash.workspace = true
 prefix_block = "0.1.1"
 thiserror.workspace = true
-xor_filter = "0.2.3"
+xor_filter = "0.2.4"
