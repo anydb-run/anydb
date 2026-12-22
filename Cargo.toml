@@ -16,6 +16,7 @@ members = [
   "obj/wal_rep",
   "obj/server",
   "obj/heal",
+  "obj/s3",
   "cache/hybrid",
   "cluster/topo",
   "cluster/route",

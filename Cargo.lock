@@ -914,6 +914,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_obj_s3"
+version = "0.1.0"
+dependencies = [
+ "anydb_base",
+ "icode",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_obj_server"
 version = "0.1.0"
 dependencies = [

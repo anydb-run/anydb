@@ -1,0 +1,20 @@
+[package]
+name = "anydb_obj_s3"
+description = "Billion-bucket ordered object metadata layout, placement tiers and delimiter skip-scan"
+keywords = ["object-storage", "metadata", "s3", "listing", "kv"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+icode.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
