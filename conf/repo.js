@@ -1,0 +1,43 @@
+// Public repositories of the anydb project, keyed by local directory.
+// Generated from the split map; do not edit by hand.
+export default [
+  ['alg/cache', 'alg-cache'],
+  ['alg/codec', 'alg-codec'],
+  ['alg/dist', 'alg-dist'],
+  ['alg/hash', 'alg-hash'],
+  ['alg/net', 'alg-net'],
+  ['alg/sketch', 'alg-sketch'],
+  ['alg/struct', 'alg-struct'],
+  ['alg/text', 'alg-text'],
+  ['app', 'anydb-app'],
+  ['cache', 'anydb-cache'],
+  ['cluster', 'anydb-cluster'],
+  ['compact', 'anydb-compact'],
+  ['cron', 'anydb-cron'],
+  ['db/pg', 'anydb-pg'],
+  ['hio', 'hio'],
+  ['hio/core', 'hio-core'],
+  ['hio/driver', 'hio-driver'],
+  ['hio/http', 'hio-http'],
+  ['hio/net', 'hio-net'],
+  ['hio/rpc', 'hio-rpc'],
+  ['hio/tls', 'hio-tls'],
+  ['kv', 'anydb-kv'],
+  ['net', 'anydb-net'],
+  ['obj', 'anydb-obj'],
+  ['plugin', 'anydb-plugin'],
+  ['proto/dns', 'anydb-dns'],
+  ['proto/mail', 'anydb-mail'],
+  ['proto/s3', 'anydb-s3'],
+  ['rel', 'anydb-rel'],
+  ['sql', 'anydb-sql'],
+  ['tenant', 'anydb-tenant'],
+  ['type', 'anydb-type'],
+  ['worker', 'anydb-worker'],
+  [
+    'worker/workerd',
+    'anydb-workerd',
+    'https://github.com/cloudflare/workerd.git',
+    'main'
+  ]
+]
