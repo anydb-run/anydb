@@ -4,6 +4,8 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 
 use anydb_spi_obj::Epoch;
 
+use crate::error::{CompactErr, CompactResult};
+
 /// Monotonic identifier assigned to one compaction job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CompactionId(pub u64);
@@ -88,6 +90,17 @@ pub struct GcWatermark {
   pub min_manifest_ver: u64,
   /// Explicit SST IDs pinned by active readers or in-flight compactions.
   pub protected_sst_li: Vec<SstId>,
+}
+
+impl GcWatermark {
+  /// Verifies that `next` advances monotonically without regressing either floor.
+  #[inline]
+  pub const fn validate_advance(&self, next: &Self) -> CompactResult<()> {
+    if next.min_wal_seq < self.min_wal_seq || next.min_manifest_ver < self.min_manifest_ver {
+      return Err(CompactErr::WatermarkRegression);
+    }
+    Ok(())
+  }
 }
 
 /// Full versioned `.compactions` state persisted atomically in object storage.

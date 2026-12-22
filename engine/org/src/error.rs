@@ -4,9 +4,8 @@ use core::{convert::Infallible, result};
 use std::{io, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, GuardedError, OrgId, RoleId,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutBudget, TimeoutKind, UserId,
+  DatabaseId, EngineKind, Error as BaseError, GuardedError, OrgId, RoleId, TimeoutBudget,
+  TimeoutKind, UserId,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_spi_kv::KvErr;
@@ -307,7 +306,7 @@ impl Error {
       // A local cache miss and a lost lease are protocol-state failures, not
       // serialization failures: both map onto `BaseError::Protocol`.
       Self::OrgNotResident | Self::LeaseUnderflow | Self::LeaseLost => "08P01",
-      Self::Kv(err) => kv_err_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::Base(err) => err.sqlstate(),
       Self::Capacity { .. } => "54000",
       Self::CorruptValue | Self::CorruptKey => "22000",
@@ -325,7 +324,7 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Conflict { .. } | Self::ProvisionPending => true,
-      Self::Kv(err) => kv_err_is_retryable(err),
+      Self::Kv(err) => err.is_retryable(),
       Self::Timeout(_)
       | Self::Canceled
       | Self::Base(_)
@@ -502,32 +501,6 @@ pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
     return Error::Timeout(kind);
   }
   Error::Kv(err)
-}
-
-/// ISO SQLSTATE classification for an [`anydb_spi_kv::KvErr`].
-#[inline]
-pub(crate) const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
-  match err {
-    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
-    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
-    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
-    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
-    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
-    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) | _ => SQLSTATE_IO_ERROR,
-  }
-}
-
-/// Whether an [`anydb_spi_kv::KvErr`] may succeed on transaction retry.
-#[inline]
-pub(crate) const fn kv_err_is_retryable(err: &KvErr) -> bool {
-  matches!(
-    err,
-    KvErr::Conflict
-      | KvErr::KeyLocked
-      | KvErr::KeyNotFound
-      | KvErr::StaleEpoch { .. }
-      | KvErr::Unavailable(_)
-  )
 }
 
 /// Timeout kind carried by an [`anydb_spi_kv::KvErr`], if any.

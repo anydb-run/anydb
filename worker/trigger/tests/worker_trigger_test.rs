@@ -2,15 +2,31 @@ use std::{cell::RefCell, mem::size_of, rc::Rc};
 
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_sys_table::tenant_main_prefix;
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::SysTableId;
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{EngineId, TableId, TenantId};
 use anydb_spi_worker::{FnPath, TriggerEvent, TriggerOutcome};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, RuleRouter, SysErrorSink, TriggerDispatcher, TriggerErr,
   TriggerOutbox, TriggerRule, WorkerInvoker,
 };
 use hlc_clock::HlcTs;
+
+fn tenant_main_prefix(tenant_id: TenantId, table_id: TableId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(20);
+  out.push(b's');
+  out.extend_from_slice(&8_u16.to_be_bytes());
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&table_id.get().to_be_bytes());
+  out.push(b'r');
+  out
+}
+
+fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+  let pos = prefix.iter().rposition(|&byte| byte < u8::MAX)?;
+  let mut upper = prefix[..=pos].to_vec();
+  upper[pos] += 1;
+  Some(upper)
+}
 
 type SeenEventLi = Rc<RefCell<Vec<(String, Vec<u64>)>>>;
 
@@ -60,7 +76,7 @@ fn sample_item(event_id: u64, is_alert_rule: bool, max_retry: u32) -> OutboxItem
       attempt: 1,
       payload: b"{\"domain\":\"a.example\"}".to_vec(),
     },
-    tenant_id: 7,
+    tenant_id: TenantId::new(7).expect("tenant"),
     target_path: FnPath::parse_bundle(TenantId::new(7).unwrap(), "ops/cert", "/ops/cert/dispatch", None).unwrap(),
     is_alert_rule,
     next_attempt_ms: 1000,
@@ -166,8 +182,8 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   let r2 = disp_retry.dispatch_once(1100, 10).await.unwrap();
   assert_eq!(r2.terminal_failed, 1);
 
-  let err_prefix = tenant_main_prefix(TenantId::new(7).unwrap(), SysTableId::TRIGGER_ERROR);
-  let err_end = anydb_sys_table::prefix_upper(&err_prefix).unwrap();
+  let err_prefix = tenant_main_prefix(TenantId::new(7).unwrap(), sys_table_id::TRIGGER_ERROR);
+  let err_end = prefix_upper(&err_prefix).unwrap();
   let err_rows = kv
     .scan(
       &anydb_spi_kv::KeyRange::forward(err_prefix.clone(), err_end.clone(), 10),

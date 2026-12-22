@@ -9,9 +9,9 @@ use core::result;
 use anydb_base::{
   Error as BaseError, FlowError, SQLSTATE_CHECK_VIOLATION, SQLSTATE_DATA_EXCEPTION,
   SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
-  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE,
-  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
+  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT,
+  SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_spi_kv::KvErr;
@@ -170,22 +170,11 @@ pub enum Error {
   Host(&'static str),
 }
 
-const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
-  match err {
-    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
-    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
-    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
-    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
-    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
-    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) | _ => SQLSTATE_IO_ERROR,
-  }
-}
-
 impl Error {
   /// Wire SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(err) => kv_err_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,

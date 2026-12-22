@@ -278,7 +278,10 @@ name = "anydb_cluster_route"
 version = "0.1.0"
 dependencies = [
  "anydb_cluster_topo",
+ "anydb_mock_cluster",
+ "anydb_spi_cluster",
  "anydb_spi_obj",
+ "anydb_spi_type",
  "memento_hash",
  "thiserror",
 ]
@@ -287,7 +290,10 @@ dependencies = [
 name = "anydb_cluster_topo"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_cluster",
+ "anydb_spi_cluster",
  "anydb_spi_obj",
+ "anydb_spi_type",
  "byte_ancestor",
  "icode",
  "ihash",
@@ -310,6 +316,7 @@ dependencies = [
 name = "anydb_cron_sched"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_cron",
  "anydb_mock_kv",
  "anydb_spi_cron",
  "anydb_spi_kv",
@@ -318,10 +325,10 @@ dependencies = [
  "anydb_spi_worker",
  "anydb_worker_host",
  "cron_tick",
- "hio",
+ "hio_exec",
+ "hio_trait",
  "hlc_clock",
- "serde",
- "sonic-rs",
+ "icode",
 ]
 
 [[package]]
@@ -664,10 +671,14 @@ dependencies = [
 name = "anydb_kv_compact_spi"
 version = "0.1.0"
 dependencies = [
+ "anydb_mock_compact",
  "anydb_mock_obj",
+ "anydb_spi_compact",
  "anydb_spi_obj",
+ "anydb_spi_type",
  "crc32fast",
- "hio",
+ "hio_exec",
+ "hio_trait",
  "thiserror",
 ]
 
@@ -1919,7 +1930,6 @@ dependencies = [
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_spi_worker",
- "anydb_sys_table",
  "anydb_worker_host",
  "hio",
  "hlc_clock",

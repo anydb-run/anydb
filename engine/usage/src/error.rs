@@ -5,8 +5,8 @@ use std::io;
 
 use anydb_base::{
   Error as BaseError, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
-  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
+  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
+  TimeoutKind,
 };
 use anydb_spi_kv::KvErr;
 use thiserror::Error;
@@ -70,7 +70,7 @@ impl Error {
   pub const fn sqlstate(&self) -> &'static str {
     match self {
       Self::Base(inner) => inner.sqlstate(),
-      Self::Kv(inner) => kv_err_sqlstate(inner),
+      Self::Kv(inner) => inner.sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
@@ -85,7 +85,7 @@ impl Error {
   #[must_use]
   pub fn is_retryable(&self) -> bool {
     match self {
-      Self::Kv(inner) => kv_err_is_retryable(inner),
+      Self::Kv(inner) => inner.is_retryable(),
       Self::Conflict { .. } | Self::Full => true,
       Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
       Self::Base(_)
@@ -111,28 +111,6 @@ impl Error {
       _ => None,
     }
   }
-}
-
-const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
-  match err {
-    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
-    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
-    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
-    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
-    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
-    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) | _ => SQLSTATE_IO_ERROR,
-  }
-}
-
-const fn kv_err_is_retryable(err: &KvErr) -> bool {
-  matches!(
-    err,
-    KvErr::Conflict
-      | KvErr::KeyLocked
-      | KvErr::KeyNotFound
-      | KvErr::StaleEpoch { .. }
-      | KvErr::Unavailable(_)
-  )
 }
 
 const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {

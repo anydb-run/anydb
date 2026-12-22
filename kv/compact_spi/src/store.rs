@@ -42,6 +42,11 @@ impl<B: ObjStore> CompactionsStore<B> {
     &self.scope
   }
 
+  /// Active fencing epoch held by this store.
+  pub fn epoch(&self) -> Epoch {
+    self.epoch
+  }
+
   /// Advances the fencing epoch monotonically via the underlying `ObjStore`.
   pub async fn advance_epoch(&mut self, epoch: Epoch) -> CompactResult<Epoch> {
     let fenced = self.store.fence_epoch(&self.scope, epoch).await?;
@@ -159,12 +164,13 @@ impl<B: ObjStore> CompactionsStore<B> {
     &self,
     job_id: CompactionId,
     worker_id: &str,
+    expected_epoch: Epoch,
     output_sst_li: Vec<SstId>,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
     let mut state = self.load_latest().await?;
     let ver = state.version;
-    let job = find_owned_running(&mut state, job_id, worker_id)?;
+    let job = find_owned_running(&mut state, job_id, worker_id, expected_epoch)?;
     job.heartbeat_ms = now_ms;
     job.output_sst_li = output_sst_li;
     let updated = job.clone();
@@ -177,12 +183,13 @@ impl<B: ObjStore> CompactionsStore<B> {
     &self,
     job_id: CompactionId,
     worker_id: &str,
+    expected_epoch: Epoch,
     output_sst_li: Vec<SstId>,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
     let mut state = self.load_latest().await?;
     let ver = state.version;
-    let job = find_owned_running(&mut state, job_id, worker_id)?;
+    let job = find_owned_running(&mut state, job_id, worker_id, expected_epoch)?;
     job.status = CompactionStatus::Compacted;
     job.output_sst_li = output_sst_li;
     job.heartbeat_ms = now_ms;
@@ -196,12 +203,13 @@ impl<B: ObjStore> CompactionsStore<B> {
     &self,
     job_id: CompactionId,
     worker_id: &str,
+    expected_epoch: Epoch,
     reason: &str,
     now_ms: u64,
   ) -> CompactResult<CompactionJob> {
     let mut state = self.load_latest().await?;
     let ver = state.version;
-    let job = find_owned_running(&mut state, job_id, worker_id)?;
+    let job = find_owned_running(&mut state, job_id, worker_id, expected_epoch)?;
     job.status = CompactionStatus::Failed;
     job.err_msg = Some(reason.into());
     job.heartbeat_ms = now_ms;
@@ -272,10 +280,11 @@ impl<B: ObjStore> CompactionsStore<B> {
     Ok(committed)
   }
 
-  /// Updates the GC safety low-watermark atomically.
+  /// Advances the GC safety low-watermark monotonically and atomically.
   pub async fn update_gc_watermark(&self, watermark: GcWatermark) -> CompactResult<GcWatermark> {
     let mut state = self.load_latest().await?;
     let ver = state.version;
+    state.watermark.validate_advance(&watermark)?;
     state.watermark = watermark.clone();
     self.commit_state(ver, state).await?;
     Ok(watermark)
@@ -291,12 +300,20 @@ fn find_owned_running<'a>(
   state: &'a mut CompactionsState,
   job_id: CompactionId,
   worker_id: &str,
+  expected_epoch: Epoch,
 ) -> CompactResult<&'a mut CompactionJob> {
   let job = state
     .job_li
     .iter_mut()
     .find(|j| j.id == job_id)
     .ok_or(CompactErr::NotFound)?;
+  // Check fencing epoch before status so reclaimed zombie workers receive StaleEpoch.
+  if job.epoch != expected_epoch {
+    return Err(CompactErr::StaleEpoch {
+      expected: job.epoch,
+      actual: expected_epoch,
+    });
+  }
   if job.status != CompactionStatus::Running {
     return Err(CompactErr::InvalidState);
   }

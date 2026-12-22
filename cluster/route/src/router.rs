@@ -42,7 +42,7 @@ pub struct RouteTarget {
 pub struct ClusterRouter {
   self_node: NodeId,
   shard_count: u32,
-  topo: TopoView,
+  pub(crate) topo: TopoView,
 }
 
 impl ClusterRouter {

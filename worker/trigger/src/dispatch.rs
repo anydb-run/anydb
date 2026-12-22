@@ -227,7 +227,7 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
 
     let rec = ErrorRecord {
       event_id: item.event.event_id,
-      tenant_id: TenantId::new(item.tenant_id).unwrap_or(TenantId::ROOT),
+      tenant_id: item.tenant_id,
       target_path: format!("/{}", item.target_path.module).into(),
       err_code,
       err_msg,

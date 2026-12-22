@@ -14,10 +14,15 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_spi_cluster.workspace = true
 anydb_spi_obj.workspace = true
+anydb_spi_type.workspace = true
 byte_ancestor = "0.1.1"
 icode.workspace = true
 ihash.workspace = true
 memento_hash.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
+
+[dev-dependencies]
+anydb_mock_cluster.workspace = true

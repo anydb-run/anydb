@@ -1,5 +1,6 @@
 //! In-memory topology view with contiguous commit-order replay, incremental ring, and snapshots.
 
+mod spi;
 mod sync;
 
 use std::{
@@ -295,9 +296,6 @@ impl TopoView {
     expire_ms: Option<u64>,
     reason: OverrideReason,
   ) -> TopoResult<TopoDelta> {
-    if prefix.is_empty() {
-      return Err(TopoErr::EmptyPrefix);
-    }
     let epoch = self.next_epoch();
     let entry = OwnerOverride {
       owner,
@@ -305,8 +303,34 @@ impl TopoView {
       expire_ms,
       reason,
     };
+    self.set_prefix_override_at_epoch(prefix, entry)
+  }
+
+  /// Sets a hot key-prefix override enforcing that `entry.epoch` advances past current and GC watermark.
+  pub fn set_prefix_override_at_epoch(
+    &mut self,
+    prefix: Vec<u8>,
+    entry: OwnerOverride,
+  ) -> TopoResult<TopoDelta> {
+    if prefix.is_empty() {
+      return Err(TopoErr::EmptyPrefix);
+    }
+    if entry.epoch <= self.tombstone_gc_epoch {
+      return Err(TopoErr::StaleEpoch {
+        current: self.tombstone_gc_epoch,
+        incoming: entry.epoch,
+      });
+    }
+    if let Some(cur) = self.prefix_current_epoch(&prefix)
+      && entry.epoch <= cur
+    {
+      return Err(TopoErr::StaleEpoch {
+        current: cur,
+        incoming: entry.epoch,
+      });
+    }
     let delta = TopoDelta {
-      epoch,
+      epoch: self.epoch.max(entry.epoch),
       op_li: vec![TopoOp::SetPrefixOverride { prefix, entry }],
     };
     self.apply_delta_ops(&delta, 0)?;

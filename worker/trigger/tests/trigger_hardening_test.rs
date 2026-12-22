@@ -7,19 +7,53 @@ use std::{
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_worker::NoopWorkerHost;
 use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::SysTableId;
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{EngineId, TableId, TenantId};
 use anydb_spi_worker::{
   BundleLoader, EngineStats, ErrorRecord, ErrorSink, FnPath, ScheduledEvent,
   TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine,
   WorkerErr, WorkerHost, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
-use anydb_sys_table::{decode_tenant_key, tenant_main_prefix, tenant_row_key};
 use anydb_worker_trigger::{
   EngineInvoker, KvTriggerOutbox, OutboxItem, SysTriggerOutbox, TriggerClock, TriggerDispatcher,
   TriggerLoop, TriggerOutbox, TriggerWake, WorkerInvoker,
 };
 use hlc_clock::HlcTs;
+
+fn tenant_main_prefix(tenant_id: TenantId, table_id: TableId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(20);
+  out.push(b's');
+  out.extend_from_slice(&8_u16.to_be_bytes());
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&table_id.get().to_be_bytes());
+  out.push(b'r');
+  out
+}
+
+fn tenant_row_key(tenant_id: TenantId, table_id: TableId, pk: &[u8]) -> Vec<u8> {
+  let mut out = tenant_main_prefix(tenant_id, table_id);
+  out.extend_from_slice(pk);
+  out
+}
+
+fn decode_row_key(key: &[u8]) -> Option<(TenantId, TableId)> {
+  if key.len() < 20 || key[0] != b's' || key[19] != b'r' {
+    return None;
+  }
+  if u16::from_be_bytes(key[1..3].try_into().ok()?) != 8 {
+    return None;
+  }
+  let tenant_id = TenantId::new(u64::from_be_bytes(key[3..11].try_into().ok()?))?;
+  let table_id = TableId::new(u64::from_be_bytes(key[11..19].try_into().ok()?));
+  Some((tenant_id, table_id))
+}
+
+fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+  let pos = prefix.iter().rposition(|&byte| byte < u8::MAX)?;
+  let mut upper = prefix[..=pos].to_vec();
+  upper[pos] += 1;
+  Some(upper)
+}
 
 struct CountingInvoker {
   outcome_li: Rc<RefCell<Vec<TriggerOutcome>>>,
@@ -89,7 +123,7 @@ fn sample_item(event_id: u64, path: &str, max_retry: u32, base_backoff_ms: u64) 
       attempt: 1,
       payload: b"{}".to_vec(),
     },
-    tenant_id: 7,
+    tenant_id: TenantId::new(7).expect("tenant"),
     target_path: FnPath::parse_single(TenantId::new(7).unwrap(), path, None).unwrap(),
     is_alert_rule: false,
     next_attempt_ms: 1000,
@@ -471,8 +505,8 @@ impl KvStore for FailErrorStore {
   async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
     let touches_error = item_li.iter().any(|item| {
       matches!(item.op, WriteOp::Put(_))
-        && decode_tenant_key(&item.key)
-          .is_some_and(|key| !key.is_index && key.table == SysTableId::TRIGGER_ERROR)
+        && decode_row_key(&item.key)
+          .is_some_and(|(_, table_id)| table_id == sys_table_id::TRIGGER_ERROR)
     });
     if self.fail.get() && touches_error {
       return Err(KvErr::Unavailable(Box::from(
@@ -529,8 +563,8 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
   assert!(disp.dispatch_once(1000, 10).await.is_err());
   assert_eq!(outbox.next_due_ms().await.unwrap(), Some(1000));
   let tenant = TenantId::new(7).expect("tenant");
-  let err_prefix = tenant_main_prefix(tenant, SysTableId::TRIGGER_ERROR);
-  let err_end = anydb_sys_table::prefix_upper(&err_prefix).unwrap();
+  let err_prefix = tenant_main_prefix(tenant, sys_table_id::TRIGGER_ERROR);
+  let err_end = prefix_upper(&err_prefix).unwrap();
   let empty_rows = inner
     .scan(
       &KeyRange::forward(err_prefix.clone(), err_end.clone(), 10),
@@ -562,9 +596,9 @@ async fn atomic_terminal_error_failure_keeps_pending_and_restart_writes_once() {
     .unwrap();
   assert_eq!(rows.len(), 1);
   assert!(String::from_utf8_lossy(&rows[0].val).contains("BAD_EVENT"));
-  let decoded = decode_tenant_key(&rows[0].key).expect("tenant key");
-  assert_eq!(decoded.tenant_id, tenant);
-  assert_eq!(decoded.table, SysTableId::TRIGGER_ERROR);
+  let (decoded_tenant, decoded_table) = decode_row_key(&rows[0].key).expect("tenant key");
+  assert_eq!(decoded_tenant, tenant);
+  assert_eq!(decoded_table, sys_table_id::TRIGGER_ERROR);
   assert_eq!(
     SysTriggerOutbox::new(store).next_due_ms().await.unwrap(),
     None
@@ -582,8 +616,8 @@ async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encodi
   let mut txn = kv.begin(None).await.unwrap();
   outbox.enqueue_in_txn(&mut txn, &item).unwrap();
   txn.commit(None).await.unwrap();
-  let prefix = tenant_main_prefix(tenant, SysTableId::new(99));
-  let end = anydb_sys_table::prefix_upper(&prefix).unwrap();
+  let prefix = tenant_main_prefix(tenant, sys_table_id::OUTBOX);
+  let end = prefix_upper(&prefix).unwrap();
   let rows = kv
     .scan(&KeyRange::forward(prefix, end, 10), None, None)
     .await
@@ -591,7 +625,7 @@ async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encodi
   assert_eq!(rows.len(), 1);
   let expected = tenant_row_key(
     tenant,
-    SysTableId::new(99),
+    sys_table_id::OUTBOX,
     &[
       &item.next_attempt_ms.to_be_bytes()[..],
       &item.event.event_id.to_be_bytes()[..],
@@ -599,8 +633,8 @@ async fn outbox_key_is_colocated_in_origin_tenant_shard_with_system_table_encodi
     .concat(),
   );
   assert_eq!(rows[0].key, expected);
-  let stored = anydb_sys_table::decode_stored(&rows[0].val).unwrap();
-  let raw: OutboxEntryProbe = icode::decode(&stored.payload).unwrap();
+  assert_eq!(rows[0].val[0], 1);
+  let raw: OutboxEntryProbe = icode::decode(&rows[0].val[1..]).unwrap();
   assert_eq!(raw.origin_tenant_id, 7);
   assert_eq!(raw.runner_tenant_id, 7);
   assert_eq!(raw.target_module, "ops/cert/dispatch");

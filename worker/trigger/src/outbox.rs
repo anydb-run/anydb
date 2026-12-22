@@ -1,22 +1,23 @@
-//! Tenant-sharded transactional trigger outbox over `anydb_sys_table`.
+//! Tenant-sharded transactional trigger outbox over R03 colocated binary keys.
 
 use std::{cell::RefCell, future::Future, rc::Rc};
 
 use anydb_spi_kv::{KeyRange, KvPair, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
-use anydb_sys_table::{
-  StoredValue, ValueVer, decode_stored, decode_tenant_key, encode_stored, prefix_upper,
-  tenant_main_prefix, tenant_row_key,
-};
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_tenant::SysTableId;
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{EngineId, TableId, TenantId};
 use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerResult};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
 
 use crate::error::{TriggerErr, TriggerResult};
 
-const OUTBOX_TABLE: SysTableId = SysTableId::new(99);
-const TRIGGER_ERROR_TABLE: SysTableId = SysTableId::TRIGGER_ERROR;
+const OUTBOX_TABLE: TableId = sys_table_id::OUTBOX;
+const TRIGGER_ERROR_TABLE: TableId = sys_table_id::TRIGGER_ERROR;
+const SYS_PREFIX: u8 = b's';
+const ROW_TAG: u8 = b'r';
+const TENANT_SHARD_LEN: u16 = 8;
+const TENANT_ROW_PREFIX_LEN: usize = 1 + 2 + 8 + 8 + 1;
+const VALUE_VER_V1: u8 = 1;
 const PAGE_SIZE: usize = 4096;
 const ERR_LOOP_DEPTH_EXCEEDED: u16 = 1001;
 
@@ -26,7 +27,7 @@ pub struct OutboxItem {
   /// Committed trigger event envelope.
   pub event: TriggerEvent,
   /// Owning runner tenant identifier.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Target worker function path.
   pub target_path: FnPath,
   /// Suppresses `ErrorSink` recursion when `true`.
@@ -136,7 +137,7 @@ impl OutboxEntry {
         truncated: self.truncated,
         locator,
       },
-      tenant_id: runner_tenant_id.get(),
+      tenant_id: runner_tenant_id,
       target_path: FnPath {
         tenant_id: runner_tenant_id,
         module: module.into_boxed_str(),
@@ -151,10 +152,38 @@ impl OutboxEntry {
   }
 }
 
-fn outbox_pk(next_attempt_ms: u64, event_id: u64) -> Vec<u8> {
-  let mut out = Vec::with_capacity(16);
-  out.extend_from_slice(&next_attempt_ms.to_be_bytes());
-  out.extend_from_slice(&event_id.to_be_bytes());
+fn tenant_main_prefix(tenant_id: TenantId, table_id: TableId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(TENANT_ROW_PREFIX_LEN);
+  out.push(SYS_PREFIX);
+  out.extend_from_slice(&TENANT_SHARD_LEN.to_be_bytes());
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&table_id.get().to_be_bytes());
+  out.push(ROW_TAG);
+  out
+}
+
+fn tenant_row_key(tenant_id: TenantId, table_id: TableId, primary_key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(TENANT_ROW_PREFIX_LEN + primary_key.len());
+  out.push(SYS_PREFIX);
+  out.extend_from_slice(&TENANT_SHARD_LEN.to_be_bytes());
+  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&table_id.get().to_be_bytes());
+  out.push(ROW_TAG);
+  out.extend_from_slice(primary_key);
+  out
+}
+
+fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+  let pos = prefix.iter().rposition(|&byte| byte < u8::MAX)?;
+  let mut upper = prefix[..=pos].to_vec();
+  upper[pos] += 1;
+  Some(upper)
+}
+
+fn outbox_pk(next_attempt_ms: u64, event_id: u64) -> [u8; 16] {
+  let mut out = [0_u8; 16];
+  out[..8].copy_from_slice(&next_attempt_ms.to_be_bytes());
+  out[8..16].copy_from_slice(&event_id.to_be_bytes());
   out
 }
 
@@ -162,39 +191,52 @@ fn outbox_key(origin: TenantId, next_attempt_ms: u64, event_id: u64) -> Vec<u8> 
   tenant_row_key(origin, OUTBOX_TABLE, &outbox_pk(next_attempt_ms, event_id))
 }
 
-fn wrap_payload(payload: Vec<u8>) -> Vec<u8> {
-  encode_stored(&StoredValue {
-    ver: ValueVer::V1,
-    payload,
-    index_li: Vec::new(),
-  })
+fn wrap_payload(payload: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(1 + payload.len());
+  out.push(VALUE_VER_V1);
+  out.extend_from_slice(payload);
+  out
 }
 
-fn unwrap_payload(raw: &[u8]) -> TriggerResult<Vec<u8>> {
-  decode_stored(raw)
-    .map(|stored| stored.payload)
-    .map_err(|_| TriggerErr::Codec(Box::from("stored outbox envelope decode")))
+fn unwrap_payload(raw: &[u8]) -> TriggerResult<&[u8]> {
+  let Some((&ver, body)) = raw.split_first() else {
+    return Err(TriggerErr::Codec(Box::from("empty outbox value")));
+  };
+  if ver != VALUE_VER_V1 {
+    return Err(TriggerErr::Codec(Box::from(
+      "unsupported outbox value version",
+    )));
+  }
+  Ok(body)
 }
 
 fn encode_item(item: &OutboxItem) -> TriggerResult<Vec<u8>> {
-  Ok(wrap_payload(icode::encode(&OutboxEntry::from(item))))
+  Ok(wrap_payload(&icode::encode(&OutboxEntry::from(item))))
 }
 
 fn decode_item(raw: &[u8]) -> TriggerResult<OutboxItem> {
   let payload = unwrap_payload(raw)?;
   let entry: OutboxEntry =
-    icode::decode(&payload).map_err(|_| TriggerErr::Codec(Box::from("outbox decode")))?;
+    icode::decode(payload).map_err(|_| TriggerErr::Codec(Box::from("outbox decode")))?;
   Ok(entry.into_item())
 }
 
 fn decode_outbox_key(key: &[u8]) -> Option<(TenantId, u64, u64)> {
-  let tenant_key = decode_tenant_key(key)?;
-  if tenant_key.is_index || tenant_key.table != OUTBOX_TABLE || tenant_key.row_key.len() != 16 {
+  if key.len() != TENANT_ROW_PREFIX_LEN + 16 || key[0] != SYS_PREFIX {
     return None;
   }
-  let next_attempt_ms = u64::from_be_bytes(tenant_key.row_key[..8].try_into().ok()?);
-  let event_id = u64::from_be_bytes(tenant_key.row_key[8..16].try_into().ok()?);
-  Some((tenant_key.tenant_id, next_attempt_ms, event_id))
+  let shard_len = u16::from_be_bytes(key[1..3].try_into().ok()?);
+  if shard_len != TENANT_SHARD_LEN || key[19] != ROW_TAG {
+    return None;
+  }
+  let tenant_id = TenantId::new(u64::from_be_bytes(key[3..11].try_into().ok()?))?;
+  let table_id = TableId::new(u64::from_be_bytes(key[11..19].try_into().ok()?));
+  if table_id != OUTBOX_TABLE {
+    return None;
+  }
+  let next_attempt_ms = u64::from_be_bytes(key[20..28].try_into().ok()?);
+  let event_id = u64::from_be_bytes(key[28..36].try_into().ok()?);
+  Some((tenant_id, next_attempt_ms, event_id))
 }
 
 fn map_err_code(code: &str) -> u16 {
@@ -220,7 +262,7 @@ fn error_row_item(rec: &ErrorRecord) -> TriggerResult<WriteItem> {
   let key = tenant_row_key(tenant_id, TRIGGER_ERROR_TABLE, &rec.event_id.to_be_bytes());
   Ok(WriteItem {
     key,
-    op: WriteOp::Put(wrap_payload(icode::encode(&row))),
+    op: WriteOp::Put(wrap_payload(&icode::encode(&row))),
     cond: WriteCond::None,
   })
 }
@@ -275,7 +317,7 @@ pub trait TriggerOutbox {
 }
 
 struct ClaimSet {
-  inner: HashSet<(u64, u64)>,
+  inner: HashSet<(TenantId, u64)>,
 }
 
 impl ClaimSet {
@@ -285,16 +327,16 @@ impl ClaimSet {
     }
   }
 
-  fn insert(&mut self, tenant_id: u64, event_id: u64) -> bool {
+  fn insert(&mut self, tenant_id: TenantId, event_id: u64) -> bool {
     self.inner.insert((tenant_id, event_id))
   }
 
-  fn remove(&mut self, tenant_id: u64, event_id: u64) {
+  fn remove(&mut self, tenant_id: TenantId, event_id: u64) {
     self.inner.remove(&(tenant_id, event_id));
   }
 }
 
-/// Tenant-shard `anydb_sys_table` trigger outbox implementation.
+/// Tenant-shard R03 colocated trigger outbox implementation.
 #[derive(Clone)]
 pub struct SysTriggerOutbox<S> {
   store: S,
@@ -365,8 +407,8 @@ impl<S: KvStore> SysTriggerOutbox<S> {
   async fn scan_outbox_rows(&self) -> TriggerResult<Vec<(TenantId, OutboxItem)>> {
     let mut row_li = Vec::new();
     if self.configured_tenant_li.is_empty() {
-      let start = vec![anydb_sys_table::SYS_PREFIX];
-      let end = prefix_upper(&start).unwrap_or_else(|| vec![anydb_sys_table::SYS_PREFIX + 1]);
+      let start = vec![SYS_PREFIX];
+      let end = prefix_upper(&start).unwrap_or_else(|| vec![SYS_PREFIX + 1]);
       let pair_li = self.scan_range(start, end).await?;
       for pair in pair_li {
         let Some((tenant_id, ..)) = decode_outbox_key(&pair.key) else {
@@ -434,7 +476,7 @@ impl<S: KvStore> TriggerOutbox for SysTriggerOutbox<S> {
       self
         .claimed
         .borrow_mut()
-        .insert(item.event.origin_tenant_id.get(), item.event.event_id),
+        .insert(item.event.origin_tenant_id, item.event.event_id),
     )
   }
 
@@ -442,7 +484,7 @@ impl<S: KvStore> TriggerOutbox for SysTriggerOutbox<S> {
     self
       .claimed
       .borrow_mut()
-      .remove(item.event.origin_tenant_id.get(), item.event.event_id);
+      .remove(item.event.origin_tenant_id, item.event.event_id);
   }
 
   async fn next_due_ms(&self) -> TriggerResult<Option<u64>> {
@@ -533,7 +575,7 @@ impl<S: KvStore> TriggerOutbox for SysTriggerOutbox<S> {
   }
 }
 
-/// Unified `anydb.trigger_error` sink for terminal trigger failures.
+/// Unified `trigger_error` sink for terminal trigger failures.
 pub struct SysErrorSink<S> {
   store: S,
 }

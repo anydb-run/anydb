@@ -1,6 +1,6 @@
 //! Error types for remote compaction coordination.
 
-use anydb_spi_obj::ObjErr;
+use anydb_spi_obj::{Epoch, ObjErr};
 use thiserror::Error;
 
 /// Failures produced by `.compactions` codec or optimistic CAS store transitions.
@@ -21,6 +21,17 @@ pub enum CompactErr {
   /// Caller worker ID does not own the targeted running job.
   #[error("compaction job owned by another worker")]
   JobNotOwned,
+  /// Request carried a fencing epoch that does not match the job's active epoch.
+  #[error("stale compaction epoch: expected {expected}, actual {actual}")]
+  StaleEpoch {
+    /// Active fencing epoch recorded on the job.
+    expected: Epoch,
+    /// Stale or mismatched epoch presented by the caller.
+    actual: Epoch,
+  },
+  /// Proposed GC watermark regressed below the current safety floor.
+  #[error("gc watermark regression")]
+  WatermarkRegression,
   /// Underlying object storage error.
   #[error("object storage error: {0}")]
   Obj(#[from] ObjErr),

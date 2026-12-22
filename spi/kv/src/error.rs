@@ -46,6 +46,36 @@ pub enum KvErr {
   Internal(Box<str>),
 }
 
+impl KvErr {
+  /// ISO SQLSTATE classification shared across relational and engine layers.
+  #[inline]
+  #[must_use]
+  pub const fn sqlstate(&self) -> &'static str {
+    match self {
+      Self::Conflict | Self::KeyNotFound => "40001",
+      Self::KeyLocked | Self::LockTimeout => "55P03",
+      Self::AlreadyExists => "23505",
+      Self::KeyTooLarge | Self::InvalidRange => "22023",
+      Self::StaleEpoch { .. } | Self::Unavailable(_) => "58030",
+      Self::Internal(_) => "XX000",
+    }
+  }
+
+  /// Whether retrying the enclosing transaction may succeed.
+  #[inline]
+  #[must_use]
+  pub const fn is_retryable(&self) -> bool {
+    matches!(
+      self,
+      Self::Conflict
+        | Self::KeyLocked
+        | Self::KeyNotFound
+        | Self::StaleEpoch { .. }
+        | Self::Unavailable(_)
+    )
+  }
+}
+
 /// Convenience result alias for KV SPI calls.
 pub type KvResult<T> = Result<T, KvErr>;
 

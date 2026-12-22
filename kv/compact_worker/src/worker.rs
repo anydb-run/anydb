@@ -65,7 +65,13 @@ impl<B: ObjStore> CompactionWorker<B> {
         Err(err) => {
           let _ = self
             .store
-            .mark_failed(job.id, &self.cfg.worker_id, &err.to_string(), now_ms)
+            .mark_failed(
+              job.id,
+              &self.cfg.worker_id,
+              job.epoch,
+              &err.to_string(),
+              now_ms,
+            )
             .await;
           return Err(err.into());
         }
@@ -85,11 +91,11 @@ impl<B: ObjStore> CompactionWorker<B> {
 
     self
       .store
-      .heartbeat_job(job.id, &self.cfg.worker_id, vec![out_id], now_ms)
+      .heartbeat_job(job.id, &self.cfg.worker_id, job.epoch, vec![out_id], now_ms)
       .await?;
     self
       .store
-      .mark_compacted(job.id, &self.cfg.worker_id, vec![out_id], now_ms)
+      .mark_compacted(job.id, &self.cfg.worker_id, job.epoch, vec![out_id], now_ms)
       .await?;
 
     Ok(WorkerOutcome::Compacted {

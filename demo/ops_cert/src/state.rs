@@ -341,11 +341,8 @@ impl OpsDbState {
     let event_id = self.next_event_id.get();
     self.next_event_id.set(event_id + 1);
     let now_ms = self.now_ms.get();
-    let target = FnPath::parse_single(
-      TenantId::new(self.tenant_id).unwrap_or(TenantId::ROOT),
-      req.target_path,
-      None,
-    )?;
+    let tenant_id = TenantId::new(self.tenant_id).unwrap_or(TenantId::ROOT);
+    let target = FnPath::parse_single(tenant_id, req.target_path, None)?;
     let item = OutboxItem {
       event: TriggerEvent {
         event_id,
@@ -362,7 +359,7 @@ impl OpsDbState {
         attempt: 1,
         payload: req.payload_json.as_bytes().to_vec(),
       },
-      tenant_id: self.tenant_id,
+      tenant_id,
       target_path: target,
       is_alert_rule: req.is_alert_rule,
       next_attempt_ms: now_ms,

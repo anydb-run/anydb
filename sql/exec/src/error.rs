@@ -5,10 +5,8 @@ use std::io;
 
 use anydb_base::{
   Error as AnydbBaseError, MemReject, SQLSTATE_CARDINALITY_VIOLATION,
-  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN,
-  SQLSTATE_UNIQUE_VIOLATION, SqlDiag, TimeoutKind,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN, SQLSTATE_QUERY_CANCELED,
+  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNIQUE_VIOLATION, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
@@ -270,34 +268,11 @@ impl From<KvErr> for Error {
   }
 }
 
-const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
-  match err {
-    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
-    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
-    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
-    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
-    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
-    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) => SQLSTATE_IO_ERROR,
-    KvErr::Internal(_) | _ => SQLSTATE_INTERNAL_ERROR,
-  }
-}
-
 const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   match err {
     KvErr::LockTimeout => Some(TimeoutKind::Lock),
     _ => None,
   }
-}
-
-const fn kv_err_is_retryable(err: &KvErr) -> bool {
-  matches!(
-    err,
-    KvErr::Conflict
-      | KvErr::KeyLocked
-      | KvErr::KeyNotFound
-      | KvErr::StaleEpoch { .. }
-      | KvErr::Unavailable(_)
-  )
 }
 
 impl From<anydb_expr::Error> for Error {
@@ -337,7 +312,7 @@ impl Error {
       Self::Base(err) => err.sqlstate(),
       Self::Plan(err) => err.sqlstate(),
       Self::Store(err) => err.sqlstate(),
-      Self::Kv(err) => kv_err_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       Self::AutoId(err) => err.sqlstate(),
       Self::Expr(err) => err.sqlstate(),
       Self::SysView(err) => err.sqlstate,
@@ -434,11 +409,11 @@ impl Error {
         _ => false,
       },
       Self::Store(err) => err.is_retryable(),
-      Self::Kv(err) => kv_err_is_retryable(err),
+      Self::Kv(err) => err.is_retryable(),
       Self::AutoId(err) => err.is_retryable(),
       Self::Index(err) => match err.as_ref() {
         IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err)) => {
-          kv_err_is_retryable(err)
+          err.is_retryable()
         }
         _ => false,
       },

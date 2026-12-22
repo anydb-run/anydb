@@ -4,8 +4,7 @@ use std::{io, result};
 
 use anydb_base::{
   EngineKind, Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROTOCOL_VIOLATION,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
+  SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind,
 };
 use anydb_spi_kv::KvErr;
 use hio_mesh::MeshError;
@@ -133,28 +132,14 @@ pub enum Error {
 #[inline]
 #[must_use]
 pub const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
-  match err {
-    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
-    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
-    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
-    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
-    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
-    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) | _ => SQLSTATE_IO_ERROR,
-  }
+  err.sqlstate()
 }
 
 /// Whether an [`anydb_spi_kv::KvErr`] may succeed on transaction retry.
 #[inline]
 #[must_use]
 pub const fn kv_err_is_retryable(err: &KvErr) -> bool {
-  matches!(
-    err,
-    KvErr::Conflict
-      | KvErr::KeyLocked
-      | KvErr::KeyNotFound
-      | KvErr::StaleEpoch { .. }
-      | KvErr::Unavailable(_)
-  )
+  err.is_retryable()
 }
 
 /// Timeout kind carried by an [`anydb_spi_kv::KvErr`], if any.

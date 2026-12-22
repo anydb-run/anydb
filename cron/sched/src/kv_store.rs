@@ -1,42 +1,156 @@
-//! `KvStore`-backed shard-local cron metadata and ordered due-time index.
-
-use std::str;
+//! `KvStore`-backed shard-local cron metadata and ordered binary due-time index (R03 layout).
 
 use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus, CronStore,
 };
 use anydb_spi_kv::{KeyRange, KvErr, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{Epoch, JobId, TenantId};
-use serde::{Deserialize, Serialize};
 
-const JOB_PREFIX: &str = "cron/job/";
-const DUE_PREFIX: &str = "cron/due/";
-const RUN_PREFIX: &str = "cron/run/";
-const ID_PREFIX: &str = "cron/id/";
+const SYS_NS_TAG: u8 = b's';
+const TENANT_KEY_LEN: u16 = 8;
+const ROW_TAG: u8 = b'r';
+const INDEX_TAG: u8 = b'i';
+const DUE_INDEX_ID: u16 = 1;
+const GLOBAL_TENANT_ID: u64 = 0;
+const CRON_JOB_TABLE_ID: u64 = sys_table_id::CRON_JOB.get();
+const CRON_RUN_TABLE_ID: u64 = sys_table_id::CRON_RUN.get();
 
-#[derive(Debug, Serialize, Deserialize)]
-struct SerAction {
-  kind: u8,
-  db_name: String,
-  cmd: String,
-  target: String,
-  payload: Vec<u8>,
+const PREFIX_HDR_LEN: usize = 1 + 2 + 8 + 8;
+const JOB_KEY_LEN: usize = PREFIX_HDR_LEN + 1 + 8;
+const DUE_PREFIX_LEN: usize = PREFIX_HDR_LEN + 1 + 2;
+const DUE_KEY_LEN: usize = DUE_PREFIX_LEN + 8 + 8 + 8;
+const RUN_PREFIX_LEN: usize = PREFIX_HDR_LEN + 1 + 8;
+const RUN_KEY_LEN: usize = RUN_PREFIX_LEN + 8;
+
+const DUE_TENANT_OFF: usize = DUE_PREFIX_LEN + 8;
+const DUE_JOB_OFF: usize = DUE_TENANT_OFF + 8;
+
+const CODEC_VER: u8 = 1;
+const RUN_STATUS_SUCCEEDED: u8 = 0;
+const RUN_STATUS_FAILED: u8 = 1;
+const LIST_JOB_LIMIT: usize = 1024;
+
+const DUE_PREFIX: [u8; DUE_PREFIX_LEN] = build_due_prefix(DUE_INDEX_ID);
+const DUE_PREFIX_END: [u8; DUE_PREFIX_LEN] = build_due_prefix(DUE_INDEX_ID + 1);
+
+const fn build_header(tenant_id: u64, table_id: u64) -> [u8; PREFIX_HDR_LEN] {
+  let len_b = TENANT_KEY_LEN.to_be_bytes();
+  let t_b = tenant_id.to_be_bytes();
+  let tbl_b = table_id.to_be_bytes();
+  [
+    SYS_NS_TAG, len_b[0], len_b[1], t_b[0], t_b[1], t_b[2], t_b[3], t_b[4], t_b[5], t_b[6], t_b[7],
+    tbl_b[0], tbl_b[1], tbl_b[2], tbl_b[3], tbl_b[4], tbl_b[5], tbl_b[6], tbl_b[7],
+  ]
 }
 
-impl From<&CronAction> for SerAction {
-  fn from(a: &CronAction) -> Self {
-    match a {
-      CronAction::DbCmd { db_name, cmd } => Self {
-        kind: 0,
+const fn build_due_prefix(index_id: u16) -> [u8; DUE_PREFIX_LEN] {
+  let hdr = build_header(GLOBAL_TENANT_ID, CRON_JOB_TABLE_ID);
+  let idx = index_id.to_be_bytes();
+  [
+    hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10],
+    hdr[11], hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], INDEX_TAG, idx[0],
+    idx[1],
+  ]
+}
+
+#[inline]
+const fn ord_i64(v: i64) -> [u8; 8] {
+  ((v as u64) ^ (1_u64 << 63)).to_be_bytes()
+}
+
+#[inline]
+const fn ord_i64_desc(v: i64) -> [u8; 8] {
+  (!((v as u64) ^ (1_u64 << 63))).to_be_bytes()
+}
+
+fn job_key(tenant_id: u64, job_id: u64) -> Vec<u8> {
+  let mut key = Vec::with_capacity(JOB_KEY_LEN);
+  key.extend_from_slice(&build_header(tenant_id, CRON_JOB_TABLE_ID));
+  key.push(ROW_TAG);
+  key.extend_from_slice(&job_id.to_be_bytes());
+  key
+}
+
+fn job_tenant_bound(tenant_id: u64, tag: u8) -> Vec<u8> {
+  let mut key = Vec::with_capacity(PREFIX_HDR_LEN + 1);
+  key.extend_from_slice(&build_header(tenant_id, CRON_JOB_TABLE_ID));
+  key.push(tag);
+  key
+}
+
+fn due_key(fire_sec: i64, tenant_id: u64, job_id: u64) -> Vec<u8> {
+  let mut key = Vec::with_capacity(DUE_KEY_LEN);
+  key.extend_from_slice(&DUE_PREFIX);
+  key.extend_from_slice(&ord_i64(fire_sec));
+  key.extend_from_slice(&tenant_id.to_be_bytes());
+  key.extend_from_slice(&job_id.to_be_bytes());
+  key
+}
+
+fn due_end_key(now_sec: i64) -> Vec<u8> {
+  let ord = u64::from_be_bytes(ord_i64(now_sec));
+  let Some(next_ord) = ord.checked_add(1) else {
+    return DUE_PREFIX_END.to_vec();
+  };
+  let mut key = Vec::with_capacity(DUE_PREFIX_LEN + 8);
+  key.extend_from_slice(&DUE_PREFIX);
+  key.extend_from_slice(&next_ord.to_be_bytes());
+  key
+}
+
+fn parse_due_key(key: &[u8]) -> Option<(TenantId, JobId)> {
+  if key.len() != DUE_KEY_LEN || !key.starts_with(&DUE_PREFIX) {
+    return None;
+  }
+  let tenant_raw: [u8; 8] = key.get(DUE_TENANT_OFF..DUE_JOB_OFF)?.try_into().ok()?;
+  let job_raw: [u8; 8] = key.get(DUE_JOB_OFF..DUE_KEY_LEN)?.try_into().ok()?;
+  let tenant_id = TenantId::new(u64::from_be_bytes(tenant_raw))?;
+  let job_id = JobId::new(u64::from_be_bytes(job_raw))?;
+  Some((tenant_id, job_id))
+}
+
+fn run_key(job_id: u64, fire_sec: i64) -> Vec<u8> {
+  let mut key = Vec::with_capacity(RUN_KEY_LEN);
+  key.extend_from_slice(&build_header(GLOBAL_TENANT_ID, CRON_RUN_TABLE_ID));
+  key.push(ROW_TAG);
+  key.extend_from_slice(&job_id.to_be_bytes());
+  key.extend_from_slice(&ord_i64_desc(fire_sec));
+  key
+}
+
+fn run_prefix(job_id: u64) -> Vec<u8> {
+  let mut key = Vec::with_capacity(RUN_PREFIX_LEN);
+  key.extend_from_slice(&build_header(GLOBAL_TENANT_ID, CRON_RUN_TABLE_ID));
+  key.push(ROW_TAG);
+  key.extend_from_slice(&job_id.to_be_bytes());
+  key
+}
+
+fn run_end(job_id: u64) -> Vec<u8> {
+  if let Some(next_id) = job_id.checked_add(1) {
+    return run_prefix(next_id);
+  }
+  let mut key = Vec::with_capacity(PREFIX_HDR_LEN + 1);
+  key.extend_from_slice(&build_header(GLOBAL_TENANT_ID, CRON_RUN_TABLE_ID));
+  key.push(ROW_TAG + 1);
+  key
+}
+
+#[derive(Debug, icode::Encode, icode::Decode)]
+enum WireAction {
+  DbCmd { db_name: String, cmd: String },
+  WorkerFn { target: String, payload: Vec<u8> },
+}
+
+impl From<&CronAction> for WireAction {
+  fn from(action: &CronAction) -> Self {
+    match action {
+      CronAction::DbCmd { db_name, cmd } => Self::DbCmd {
         db_name: db_name.as_ref().to_owned(),
         cmd: cmd.as_ref().to_owned(),
-        target: String::new(),
-        payload: Vec::new(),
       },
-      CronAction::WorkerFn { target, payload } => Self {
-        kind: 1,
-        db_name: String::new(),
-        cmd: String::new(),
+      CronAction::WorkerFn { target, payload } => Self::WorkerFn {
         target: target.as_ref().to_owned(),
         payload: payload.clone(),
       },
@@ -44,50 +158,49 @@ impl From<&CronAction> for SerAction {
   }
 }
 
-impl SerAction {
-  fn into_action(self) -> CronAction {
-    if self.kind == 1 {
-      CronAction::WorkerFn {
-        target: self.target.into_boxed_str(),
-        payload: self.payload,
-      }
-    } else {
-      CronAction::DbCmd {
-        db_name: self.db_name.into_boxed_str(),
-        cmd: self.cmd.into_boxed_str(),
-      }
+impl From<WireAction> for CronAction {
+  fn from(wire: WireAction) -> Self {
+    match wire {
+      WireAction::DbCmd { db_name, cmd } => Self::DbCmd {
+        db_name: db_name.into_boxed_str(),
+        cmd: cmd.into_boxed_str(),
+      },
+      WireAction::WorkerFn { target, payload } => Self::WorkerFn {
+        target: target.into_boxed_str(),
+        payload,
+      },
     }
   }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct SerJob {
+#[derive(Debug, icode::Encode, icode::Decode)]
+struct WireJob {
   job_id: u64,
   tenant_id: u64,
   name: String,
   expr: String,
   tz_offset_sec: i32,
-  action: SerAction,
+  action: WireAction,
   enabled: bool,
   next_fire_sec: i64,
 }
 
-impl From<&CronJobMeta> for SerJob {
-  fn from(j: &CronJobMeta) -> Self {
+impl From<&CronJobMeta> for WireJob {
+  fn from(job: &CronJobMeta) -> Self {
     Self {
-      job_id: j.job_id.get(),
-      tenant_id: j.tenant_id.get(),
-      name: j.name.as_ref().to_owned(),
-      expr: j.expr.as_ref().to_owned(),
-      tz_offset_sec: j.tz_offset_sec,
-      action: SerAction::from(&j.action),
-      enabled: j.enabled,
-      next_fire_sec: j.next_fire_sec,
+      job_id: job.job_id.get(),
+      tenant_id: job.tenant_id.get(),
+      name: job.name.as_ref().to_owned(),
+      expr: job.expr.as_ref().to_owned(),
+      tz_offset_sec: job.tz_offset_sec,
+      action: WireAction::from(&job.action),
+      enabled: job.enabled,
+      next_fire_sec: job.next_fire_sec,
     }
   }
 }
 
-impl SerJob {
+impl WireJob {
   fn into_meta(self) -> CronResult<CronJobMeta> {
     let job_id =
       JobId::new(self.job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in store")))?;
@@ -99,73 +212,95 @@ impl SerJob {
       name: self.name.into_boxed_str(),
       expr: self.expr.into_boxed_str(),
       tz_offset_sec: self.tz_offset_sec,
-      action: self.action.into_action(),
+      action: CronAction::from(self.action),
       enabled: self.enabled,
       next_fire_sec: self.next_fire_sec,
     })
   }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct SerRun {
+#[derive(Debug, icode::Encode, icode::Decode)]
+struct WireRun {
   job_id: u64,
   tenant_id: u64,
   fire_sec: i64,
   finished_sec: i64,
-  ok: bool,
+  status: u8,
   err_msg: Option<String>,
 }
 
-/// Ordered unsigned representation of signed Unix seconds for lexicographic KV scan.
-#[inline]
-const fn order_sec(sec: i64) -> u64 {
-  (sec as u64) ^ (1_u64 << 63)
+impl From<CronRunRecord> for WireRun {
+  fn from(rec: CronRunRecord) -> Self {
+    Self {
+      job_id: rec.job_id.get(),
+      tenant_id: rec.tenant_id.get(),
+      fire_sec: rec.fire_sec,
+      finished_sec: rec.finished_sec,
+      status: match rec.status {
+        CronRunStatus::Succeeded => RUN_STATUS_SUCCEEDED,
+        CronRunStatus::Failed => RUN_STATUS_FAILED,
+      },
+      err_msg: rec.err_msg.map(String::from),
+    }
+  }
 }
 
-fn job_key(tenant_id: u64, job_id: u64) -> Vec<u8> {
-  format!("{JOB_PREFIX}{tenant_id:020}/{job_id:020}").into_bytes()
+impl WireRun {
+  fn into_record(self) -> CronResult<CronRunRecord> {
+    let job_id =
+      JobId::new(self.job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in run")))?;
+    let tenant_id = TenantId::new(self.tenant_id)
+      .ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in run")))?;
+    let status = match self.status {
+      RUN_STATUS_SUCCEEDED => CronRunStatus::Succeeded,
+      RUN_STATUS_FAILED => CronRunStatus::Failed,
+      _ => return Err(CronErr::Store(Box::from("invalid run status in store"))),
+    };
+    Ok(CronRunRecord {
+      job_id,
+      tenant_id,
+      fire_sec: self.fire_sec,
+      finished_sec: self.finished_sec,
+      status,
+      err_msg: self.err_msg.map(String::into_boxed_str),
+    })
+  }
 }
 
-fn job_tenant_prefix(tenant_id: u64) -> Vec<u8> {
-  format!("{JOB_PREFIX}{tenant_id:020}/").into_bytes()
+fn encode_versioned<T: icode::Encode>(val: &T) -> Vec<u8> {
+  let payload = icode::encode(val);
+  let mut out = Vec::with_capacity(1 + payload.len());
+  out.push(CODEC_VER);
+  out.extend_from_slice(&payload);
+  out
 }
 
-fn job_tenant_end(tenant_id: u64) -> Vec<u8> {
-  format!("{JOB_PREFIX}{tenant_id:020}0").into_bytes()
+fn decode_versioned<T: for<'a> icode::Decode<'a>>(raw: &[u8]) -> CronResult<T> {
+  let (&ver, body) = raw
+    .split_first()
+    .ok_or_else(|| CronErr::Store(Box::from("empty cron value")))?;
+  if ver != CODEC_VER {
+    return Err(CronErr::Store(Box::from("unsupported cron value version")));
+  }
+  icode::decode(body).map_err(|e| CronErr::Store(e.to_string().into()))
 }
 
-fn id_key(job_id: u64) -> Vec<u8> {
-  format!("{ID_PREFIX}{job_id:020}").into_bytes()
-}
-
-fn due_key(fire_sec: i64, job_id: u64) -> Vec<u8> {
-  format!("{DUE_PREFIX}{:020}/{job_id:020}", order_sec(fire_sec)).into_bytes()
-}
-
-fn due_end_key(now_sec: i64) -> Vec<u8> {
-  let bound = order_sec(now_sec).saturating_add(1);
-  format!("{DUE_PREFIX}{bound:020}/").into_bytes()
-}
-
-fn run_key(job_id: u64, fire_sec: i64) -> Vec<u8> {
-  format!("{RUN_PREFIX}{job_id:020}/{:020}", order_sec(fire_sec)).into_bytes()
-}
-
-fn run_prefix(job_id: u64) -> Vec<u8> {
-  format!("{RUN_PREFIX}{job_id:020}/").into_bytes()
-}
-
-fn run_end(job_id: u64) -> Vec<u8> {
-  format!("{RUN_PREFIX}{job_id:020}0").into_bytes()
-}
-
-fn encode_job(job: &CronJobMeta) -> CronResult<Vec<u8>> {
-  sonic_rs::to_vec(&SerJob::from(job)).map_err(|e| CronErr::Store(e.to_string().into()))
+fn encode_job(job: &CronJobMeta) -> Vec<u8> {
+  encode_versioned(&WireJob::from(job))
 }
 
 fn decode_job(raw: &[u8]) -> CronResult<CronJobMeta> {
-  let ser: SerJob = sonic_rs::from_slice(raw).map_err(|e| CronErr::Store(e.to_string().into()))?;
-  ser.into_meta()
+  let wire: WireJob = decode_versioned(raw)?;
+  wire.into_meta()
+}
+
+fn encode_run(rec: CronRunRecord) -> Vec<u8> {
+  encode_versioned(&WireRun::from(rec))
+}
+
+fn decode_run(raw: &[u8]) -> CronResult<CronRunRecord> {
+  let wire: WireRun = decode_versioned(raw)?;
+  wire.into_record()
 }
 
 fn map_kv_err(err: KvErr) -> CronErr {
@@ -196,29 +331,26 @@ impl<S: KvStore> KvCronStore<S> {
 impl<S: KvStore> CronStore for KvCronStore<S> {
   async fn upsert_job(&self, job: CronJobMeta) -> CronResult<()> {
     let existing = self.get_job(job.tenant_id, job.job_id).await?;
-    let mut item_li = Vec::with_capacity(4);
-    if let Some(old) = existing {
+    let mut item_li = Vec::with_capacity(3);
+    if let Some(old) = existing
+      && old.enabled
+      && (!job.enabled || old.next_fire_sec != job.next_fire_sec)
+    {
       item_li.push(WriteItem {
-        key: due_key(old.next_fire_sec, old.job_id.get()),
+        key: due_key(old.next_fire_sec, old.tenant_id.get(), old.job_id.get()),
         op: WriteOp::Delete,
         cond: WriteCond::None,
       });
     }
-    let val = encode_job(&job)?;
     item_li.push(WriteItem {
       key: job_key(job.tenant_id.get(), job.job_id.get()),
-      op: WriteOp::Put(val),
-      cond: WriteCond::None,
-    });
-    item_li.push(WriteItem {
-      key: id_key(job.job_id.get()),
-      op: WriteOp::Put(job.tenant_id.get().to_be_bytes().to_vec()),
+      op: WriteOp::Put(encode_job(&job)),
       cond: WriteCond::None,
     });
     if job.enabled {
       item_li.push(WriteItem {
-        key: due_key(job.next_fire_sec, job.job_id.get()),
-        op: WriteOp::Put(job.tenant_id.get().to_be_bytes().to_vec()),
+        key: due_key(job.next_fire_sec, job.tenant_id.get(), job.job_id.get()),
+        op: WriteOp::Put(Vec::new()),
         cond: WriteCond::None,
       });
     }
@@ -234,23 +366,19 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
     let Some(old) = self.get_job(tenant_id, job_id).await? else {
       return Ok(false);
     };
-    let item_li = [
-      WriteItem {
-        key: job_key(tenant_id.get(), job_id.get()),
+    let mut item_li = Vec::with_capacity(2);
+    item_li.push(WriteItem {
+      key: job_key(tenant_id.get(), job_id.get()),
+      op: WriteOp::Delete,
+      cond: WriteCond::None,
+    });
+    if old.enabled {
+      item_li.push(WriteItem {
+        key: due_key(old.next_fire_sec, tenant_id.get(), job_id.get()),
         op: WriteOp::Delete,
         cond: WriteCond::None,
-      },
-      WriteItem {
-        key: id_key(job_id.get()),
-        op: WriteOp::Delete,
-        cond: WriteCond::None,
-      },
-      WriteItem {
-        key: due_key(old.next_fire_sec, job_id.get()),
-        op: WriteOp::Delete,
-        cond: WriteCond::None,
-      },
-    ];
+      });
+    }
     self
       .store
       .write_batch(&item_li, None)
@@ -269,9 +397,9 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
 
   async fn list_jobs(&self, tenant_id: TenantId) -> CronResult<Vec<CronJobMeta>> {
     let range = KeyRange::forward(
-      job_tenant_prefix(tenant_id.get()),
-      job_tenant_end(tenant_id.get()),
-      1024,
+      job_tenant_bound(tenant_id.get(), ROW_TAG),
+      job_tenant_bound(tenant_id.get(), ROW_TAG + 1),
+      LIST_JOB_LIMIT,
     );
     let pair_li = self
       .store
@@ -289,7 +417,7 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
     if limit == 0 {
       return Ok(Vec::new());
     }
-    let range = KeyRange::forward(DUE_PREFIX.as_bytes(), due_end_key(now_sec), limit);
+    let range = KeyRange::forward(DUE_PREFIX.as_slice(), due_end_key(now_sec), limit);
     let pair_li = self
       .store
       .scan(&range, None, None)
@@ -297,15 +425,7 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
       .map_err(map_kv_err)?;
     let mut out = Vec::with_capacity(pair_li.len());
     for pair in pair_li {
-      let Some(job_id) = parse_due_job_id(&pair.key).and_then(JobId::new) else {
-        continue;
-      };
-      if pair.val.len() != 8 {
-        continue;
-      }
-      let mut bytes = [0_u8; 8];
-      bytes.copy_from_slice(&pair.val);
-      let Some(tenant_id) = TenantId::new(u64::from_be_bytes(bytes)) else {
+      let Some((tenant_id, job_id)) = parse_due_key(&pair.key) else {
         continue;
       };
       if let Some(job) = self.get_job(tenant_id, job_id).await?
@@ -336,24 +456,26 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
       return Err(CronErr::EpochFenced);
     }
     job.next_fire_sec = next_fire_sec;
-    let val = encode_job(&job)?;
-    let item_li = [
-      WriteItem {
-        key: due_key(old_fire_sec, job_id.get()),
+    let mut item_li = Vec::with_capacity(3);
+    if job.enabled && old_fire_sec != next_fire_sec {
+      item_li.push(WriteItem {
+        key: due_key(old_fire_sec, tenant_id.get(), job_id.get()),
         op: WriteOp::Delete,
         cond: WriteCond::EpochAtLeast(owner_epoch),
-      },
-      WriteItem {
-        key: job_key(tenant_id.get(), job_id.get()),
-        op: WriteOp::Put(val),
+      });
+    }
+    item_li.push(WriteItem {
+      key: job_key(tenant_id.get(), job_id.get()),
+      op: WriteOp::Put(encode_job(&job)),
+      cond: WriteCond::EpochAtLeast(owner_epoch),
+    });
+    if job.enabled {
+      item_li.push(WriteItem {
+        key: due_key(next_fire_sec, tenant_id.get(), job_id.get()),
+        op: WriteOp::Put(Vec::new()),
         cond: WriteCond::EpochAtLeast(owner_epoch),
-      },
-      WriteItem {
-        key: due_key(next_fire_sec, job_id.get()),
-        op: WriteOp::Put(tenant_id.get().to_be_bytes().to_vec()),
-        cond: WriteCond::EpochAtLeast(owner_epoch),
-      },
-    ];
+      });
+    }
     self
       .store
       .write_batch(&item_li, None)
@@ -363,18 +485,10 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
   }
 
   async fn record_run(&self, rec: CronRunRecord) -> CronResult<()> {
-    let ser = SerRun {
-      job_id: rec.job_id.get(),
-      tenant_id: rec.tenant_id.get(),
-      fire_sec: rec.fire_sec,
-      finished_sec: rec.finished_sec,
-      ok: rec.status == CronRunStatus::Succeeded,
-      err_msg: rec.err_msg.map(|s| s.into_string()),
-    };
-    let val = sonic_rs::to_vec(&ser).map_err(|e| CronErr::Store(e.to_string().into()))?;
+    let key = run_key(rec.job_id.get(), rec.fire_sec);
     let item = WriteItem {
-      key: run_key(rec.job_id.get(), rec.fire_sec),
-      op: WriteOp::Put(val),
+      key,
+      op: WriteOp::Put(encode_run(rec)),
       cond: WriteCond::None,
     };
     self
@@ -386,7 +500,11 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
   }
 
   async fn list_runs(&self, job_id: JobId, limit: usize) -> CronResult<Vec<CronRunRecord>> {
-    let range = KeyRange::reverse(run_prefix(job_id.get()), run_end(job_id.get()), limit);
+    if limit == 0 {
+      return Ok(Vec::new());
+    }
+    // Descending encoded fire_sec lets a forward scan return newest records first.
+    let range = KeyRange::forward(run_prefix(job_id.get()), run_end(job_id.get()), limit);
     let pair_li = self
       .store
       .scan(&range, None, None)
@@ -394,32 +512,8 @@ impl<S: KvStore> CronStore for KvCronStore<S> {
       .map_err(map_kv_err)?;
     let mut out = Vec::with_capacity(pair_li.len());
     for pair in pair_li {
-      let ser: SerRun =
-        sonic_rs::from_slice(&pair.val).map_err(|e| CronErr::Store(e.to_string().into()))?;
-      let job_id =
-        JobId::new(ser.job_id).ok_or_else(|| CronErr::Store(Box::from("zero job_id in run")))?;
-      let tenant_id = TenantId::new(ser.tenant_id)
-        .ok_or_else(|| CronErr::Store(Box::from("zero tenant_id in run")))?;
-      out.push(CronRunRecord {
-        job_id,
-        tenant_id,
-        fire_sec: ser.fire_sec,
-        finished_sec: ser.finished_sec,
-        status: if ser.ok {
-          CronRunStatus::Succeeded
-        } else {
-          CronRunStatus::Failed
-        },
-        err_msg: ser.err_msg.map(String::into_boxed_str),
-      });
+      out.push(decode_run(&pair.val)?);
     }
     Ok(out)
   }
-}
-
-fn parse_due_job_id(key: &[u8]) -> Option<u64> {
-  let s = str::from_utf8(key).ok()?;
-  let rest = s.strip_prefix(DUE_PREFIX)?;
-  let (_, id_str) = rest.split_once('/')?;
-  id_str.parse::<u64>().ok()
 }

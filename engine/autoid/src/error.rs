@@ -5,8 +5,7 @@ use std::{io, time::Instant};
 
 use anydb_base::{
   Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_NUMERIC_OUT_OF_RANGE,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutBudget, TimeoutKind,
+  SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutKind,
 };
 use anydb_spi_kv::KvErr;
 use thiserror::Error;
@@ -69,28 +68,6 @@ pub enum AutoIdErr {
   Kv(#[from] KvErr),
 }
 
-const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
-  match err {
-    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
-    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
-    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
-    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
-    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
-    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) | _ => SQLSTATE_IO_ERROR,
-  }
-}
-
-const fn kv_err_is_retryable(err: &KvErr) -> bool {
-  matches!(
-    err,
-    KvErr::Conflict
-      | KvErr::KeyLocked
-      | KvErr::KeyNotFound
-      | KvErr::StaleEpoch { .. }
-      | KvErr::Unavailable(_)
-  )
-}
-
 const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   match err {
     KvErr::LockTimeout => Some(TimeoutKind::Lock),
@@ -121,7 +98,7 @@ impl AutoIdErr {
       Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::BadCount { .. } | Self::EmptyBatch => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Timeout(kind) => kind.sqlstate(),
-      Self::Kv(err) => kv_err_sqlstate(err),
+      Self::Kv(err) => err.sqlstate(),
       _ => SQLSTATE_INTERNAL_ERROR,
     }
   }
@@ -130,7 +107,7 @@ impl AutoIdErr {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Conflict { .. } => true,
-      Self::Kv(err) => kv_err_is_retryable(err),
+      Self::Kv(err) => err.is_retryable(),
       _ => false,
     }
   }

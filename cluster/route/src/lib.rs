@@ -2,6 +2,7 @@
 
 mod error;
 mod router;
+mod spi;
 
 pub use error::{RouteErr, RouteResult};
 pub use router::{ClusterRouter, RouteSource, RouteTarget};

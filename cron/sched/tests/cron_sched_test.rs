@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, future::Future, rc::Rc, thread, time::Duration};
 
 use anydb_cron_sched::{KvCronStore, ShardCronSched};
 use anydb_mock_kv::spi::MemKvStore;
@@ -8,6 +8,49 @@ use anydb_spi_cron::{
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_spi_type::{JobId, TenantId};
 use anydb_worker_host::{ERROR_KEY_PREFIX, KvErrorSink};
+use hio_exec::Executor;
+use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
+
+#[derive(Clone)]
+struct SleepWake;
+
+impl RemoteWake for SleepWake {
+  fn wake(&self) -> IoResult<()> {
+    Ok(())
+  }
+
+  fn wake_from_core(&self, _core: CoreId) -> IoResult<()> {
+    Ok(())
+  }
+}
+
+struct SleepDriver;
+
+impl IoDriver for SleepDriver {
+  type Wake = SleepWake;
+
+  fn local_wake(&self) -> Self::Wake {
+    SleepWake
+  }
+
+  fn flush_submit(&self) -> IoResult<usize> {
+    Ok(0)
+  }
+
+  fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
+    if let Some(dur) = timeout {
+      thread::sleep(dur);
+    }
+    Ok(0)
+  }
+
+  fn reclaim_idle(&self) {}
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let exec = Executor::new(Rc::new(SleepDriver));
+  exec.block_on(fut)
+}
 
 type FiredLog = Rc<RefCell<Vec<(u64, i64, bool)>>>;
 
@@ -31,8 +74,9 @@ impl CronTarget for RecordingTarget {
   }
 }
 
-#[hio::test]
-async fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
+#[test]
+fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
+  block_on(async {
   let kv = MemKvStore::new();
   kv.set_epoch(1);
   let store = KvCronStore::new(kv.clone());
@@ -120,4 +164,5 @@ async fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
     .unwrap();
   assert_eq!(err_li.len(), 1);
   assert!(String::from_utf8_lossy(&err_li[0].val).contains("CRON_EXEC_FAILED"));
+  });
 }
