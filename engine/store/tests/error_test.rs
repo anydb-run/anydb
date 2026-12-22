@@ -3,7 +3,7 @@ use core::mem::size_of;
 use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind};
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_store::Error;
 
 #[test]

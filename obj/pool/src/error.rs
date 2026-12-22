@@ -1,6 +1,6 @@
 //! Errors returned by erasure-coded storage pool management and I/O.
 
-use anydb_obj_api::{ObjErr, PoolId};
+use anydb_spi_obj::{ObjErr, PoolId};
 use anydb_obj_ec::EcErr;
 use thiserror::Error;
 

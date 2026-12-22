@@ -23,7 +23,7 @@ use anydb_ddl::{
   GcTask, SafePointPlane, SafePointReq, table_range,
 };
 use anydb_index::Error as IndexError;
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg};
 use hio_sync::{AbortSource, AbortToken};
 

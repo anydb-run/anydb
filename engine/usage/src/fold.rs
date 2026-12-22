@@ -2,7 +2,7 @@
 
 use anydb_base::{KeyRange, MetaUsageDelta, RawUsageDelta, TimeoutBudget};
 use anydb_catalog::commit_txn_mutations;
-use anydb_kv_spi::{KeyRange as SpiKeyRange, KvPair as SpiKvPair, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvPair as SpiKvPair, KvStore, KvTxn};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use ihash::HashSet;

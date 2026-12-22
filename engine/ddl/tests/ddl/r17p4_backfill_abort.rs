@@ -6,7 +6,7 @@ use anydb_base::{ColId, OwnedDatum, SqlDiag, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, SchemaState};
 use anydb_ddl::{BackfillDiag, DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError};
 use anydb_index::Handle;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;

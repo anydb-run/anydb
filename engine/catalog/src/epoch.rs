@@ -10,7 +10,7 @@
 //! database, while unrelated databases advance independently.
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId};
-use anydb_kv_spi::WriteCond;
+use anydb_spi_kv::WriteCond;
 
 use crate::{
   error::Result,

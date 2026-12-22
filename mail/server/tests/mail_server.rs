@@ -11,15 +11,15 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_mock::MemKvStore;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::KvStore;
 use anydb_mail_core::{MailPlane, OUTBOX_PENDING, VERIFY_VERIFIED};
 use anydb_mail_server::{
   AUTH_MASK_DKIM_PASS, AUTH_MASK_DMARC_PASS, AuthState, InboundAuthSpi, InboundTxReq, MailServer,
   MailServerConfig, NoopEventEmitter, SubmitTxReq, parse_server_config, route_recipient_for_test,
 };
-use anydb_obj_api::MemObjStore;
-use anydb_tenant_spi::{
+use anydb_spi_obj::MemObjStore;
+use anydb_spi_tenant::{
   EngineId, EventEmitSpi, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq, SysTableId,
   SysTableSpi, TenantId, TriggerCtx,
 };
@@ -149,7 +149,7 @@ fn test_addr() -> SocketAddr {
   SocketAddr::from(([127, 0, 0, 1], 2525))
 }
 
-async fn count_table<S: anydb_kv_spi::KvStore + Clone, O: anydb_obj_api::ObjStore>(
+async fn count_table<S: anydb_spi_kv::KvStore + Clone, O: anydb_spi_obj::ObjStore>(
   plane: &MailPlane<S, O>,
   tenant_id: TenantId,
   table: SysTableId,

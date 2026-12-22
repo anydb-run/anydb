@@ -6,7 +6,7 @@ use std::{
   path::Path,
 };
 
-use anydb_obj_api::{ChecksumAlg, ChecksumHasher, ObjErr, ObjResult};
+use anydb_spi_obj::{ChecksumAlg, ChecksumHasher, ObjErr, ObjResult};
 use hio::fs::open_opt;
 
 use crate::{

@@ -12,7 +12,7 @@ use anydb_ddl::{
   JobCheckpoint, load_table,
 };
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv_spi::{
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   WriteCond, WriteItem,
 };

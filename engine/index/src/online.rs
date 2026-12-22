@@ -7,7 +7,7 @@
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{CatalogMutation, IndexState, commit_txn_mutations};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
 

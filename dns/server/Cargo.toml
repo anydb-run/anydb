@@ -38,7 +38,7 @@ s3fifo = "0.1.1"
 [dependencies.anydb_dns_core]
 workspace = true
 
-[dependencies.anydb_kv_spi]
+[dependencies.anydb_spi_kv]
 workspace = true
 
 [dependencies.anydb_mail_core]
@@ -47,13 +47,13 @@ workspace = true
 [dependencies.mail_auth_core]
 workspace = true
 
-[dependencies.anydb_obj_api]
+[dependencies.anydb_spi_obj]
 workspace = true
 
 [dependencies.anydb_sys_table]
 workspace = true
 
-[dependencies.anydb_tenant_spi]
+[dependencies.anydb_spi_tenant]
 workspace = true
 
 [dependencies.dns_wire]
@@ -69,7 +69,7 @@ workspace = true
 workspace = true
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 anydb_mail_route.workspace = true
 hlc_clock.workspace = true
 hio_buf.workspace = true

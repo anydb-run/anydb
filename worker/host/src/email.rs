@@ -3,14 +3,14 @@
 
 use std::{cell::RefCell, time::Duration};
 
-use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_mail_core::{
   MailPlane, OUTBOX_PENDING, OutboundMessageInput, current_ms, domain_global_key, raw_object_key,
 };
-use anydb_obj_api::{ObjKey, ObjStore, RangeSpec};
+use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
 use anydb_sys_table::{StoredValue, ValueVer, encode_stored, tenant_row_key};
-use anydb_tenant_spi::{DEFAULT_MAX_DEPTH, SysTableId, TenantId, TriggerCtx};
-use anydb_worker_spi::{
+use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, SysTableId, TenantId, TriggerCtx};
+use anydb_spi_worker::{
   EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent, NoopSocketStream,
   NoopSqlTx, ObjCall, ObjCallRes, OutboundEmailReq, OutboundEmailRes, SqlCallKind, SqlStmt,
   WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
@@ -426,7 +426,7 @@ impl<S: KvStore + Clone, O: ObjStore> WorkerHost for EmailHostAdapter<S, O> {
     _binding: &str,
     _kind: SqlCallKind,
     _stmt_li: &[SqlStmt],
-  ) -> WorkerResult<Vec<anydb_worker_spi::SqlRes>> {
+  ) -> WorkerResult<Vec<anydb_spi_worker::SqlRes>> {
     Err(WorkerErr::Db(Box::from("sql binding disabled")))
   }
 

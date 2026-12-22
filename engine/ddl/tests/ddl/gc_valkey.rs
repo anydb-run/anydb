@@ -5,7 +5,7 @@ use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_ddl::{
   Error as DdlError, GcQueue, GcTask, ValkeyGcTarget, valkey_gen_range, valkey_version_range,
 };
-use anydb_kv_spi::{KeyRange, KvPair, KvStore};
+use anydb_spi_kv::{KeyRange, KvPair, KvStore};
 use hio::MockRuntime;
 
 use super::common::{TestCluster, TestResult, abort_token, advance_gc, backend, drained};

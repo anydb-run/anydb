@@ -13,7 +13,7 @@ use anydb_catalog::IndexMeta;
 use anydb_index::{
   Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch_txn,
 };
-use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn};
 use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;

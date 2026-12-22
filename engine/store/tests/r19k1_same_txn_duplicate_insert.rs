@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, error};
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::{Handle, Row};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvErr;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvErr;
 use anydb_store::{Error, LocalKeyState, SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 

@@ -14,11 +14,11 @@ use std::{
 
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
-use anydb_kv_spi::{
+use anydb_spi_kv::{
   KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem, WriteOp,
 };
 use anydb_kv_txn::LsmKvStore;
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Epoch, MemObjStore, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use hio::{spawn_local, time::sleep};

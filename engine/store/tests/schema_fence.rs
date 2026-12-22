@@ -10,8 +10,8 @@ use anydb_catalog::{
   ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaFence,
   SchemaValidator, TableMeta, obj_key,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::{Error, SqlTxn, SqlTxnCfg, TxnDdlPolicy};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;

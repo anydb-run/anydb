@@ -8,7 +8,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, MemObjStore, ObjErr, ObjKey,
   ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
   StreamPutInit,

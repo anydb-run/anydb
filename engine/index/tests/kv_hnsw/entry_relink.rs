@@ -5,8 +5,8 @@ use anydb_index::{
   DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric,
   decode_adjacency, decode_vector, encode_adjacency,
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 
 use super::{CountingStore, TestResult, state_entry_at};

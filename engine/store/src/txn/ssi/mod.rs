@@ -27,7 +27,7 @@ use anydb_base::{LeaseOwnerId, cas_backoff_wait, tso_physical_ms};
 use anydb_catalog::{
   FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, is_cas_conflict, node_lease_key,
 };
-use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_tuple::KeyBuf;
 use ihash::HashSet;
 use ordkey::next_key;

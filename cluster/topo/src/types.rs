@@ -1,11 +1,11 @@
 //! Membership, override entry and delta broadcast types.
 
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::{NodeId, ShardId};
 use serde::{Deserialize, Serialize};
 
 mod epoch_serde {
-  use anydb_obj_api::Epoch;
+  use anydb_spi_obj::Epoch;
   use serde::{Deserialize, Deserializer, Serializer};
 
   pub fn serialize<S: Serializer>(epoch: &Epoch, serializer: S) -> Result<S::Ok, S::Error> {

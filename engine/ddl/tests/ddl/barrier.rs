@@ -18,7 +18,7 @@ use anydb_ddl::{
   HnswBuildTarget, SafePointReq,
 };
 use anydb_index::Handle;
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_exec::timeout;

@@ -8,8 +8,8 @@ use anydb_base::{
   TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::OrgDestroySpi;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_org::{
   EnabledEngineSet, EngineAllocation, Error, OrgDestroyPhase, OrgDestroyStep, OrgDestroyTask,
   OrgLoader, OrgMeta, OrgMetaRecorder, OrgRole, OrgStore, register_org_destroy_handler,

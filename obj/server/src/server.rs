@@ -9,7 +9,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   ChecksumHasher, Epoch, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
   ObjListPaginated, ObjResult, ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
 };

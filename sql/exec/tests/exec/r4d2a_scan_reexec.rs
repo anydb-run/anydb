@@ -21,7 +21,7 @@ use anydb_exec::{
   PkLookupJoinExec, ScanExec, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;

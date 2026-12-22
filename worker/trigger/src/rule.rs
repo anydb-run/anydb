@@ -1,6 +1,6 @@
 //! Declarative path-based trigger subscription rules and matcher.
 
-use anydb_worker_spi::FnPath;
+use anydb_spi_worker::FnPath;
 
 use crate::error::{TriggerErr, TriggerResult};
 

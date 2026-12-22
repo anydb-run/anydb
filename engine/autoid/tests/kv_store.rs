@@ -13,8 +13,8 @@ use anydb_autoid::{
 };
 use anydb_base::{TimeoutBudget, TimeoutKind, now_ms};
 use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_key};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   WriteCond, WriteItem,
 };

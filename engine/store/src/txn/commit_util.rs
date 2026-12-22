@@ -6,7 +6,7 @@ use anydb_base::TimeoutBudget;
 use anydb_catalog::{
   Error as CatalogError, Result as CatalogResult, SchemaFence, TableMeta, obj_key,
 };
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 
 use super::types::TxnLifecycle;
 use crate::error::Error;

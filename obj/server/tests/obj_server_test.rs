@@ -4,7 +4,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, MemObjStore,
   ObjErr, ObjKey, ObjListPaginated, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
   StreamPutInit,

@@ -2,7 +2,7 @@
 
 use anydb_base::{NodeId, TimeoutBudget};
 use anydb_catalog::{NodeLease, node_lease_key};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{OrgMetaRecorder, OrgStore};

@@ -6,13 +6,13 @@ use core::time::Duration;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{EngineKind, TimeoutBudget};
-use anydb_kv_spi::KvStore;
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
 use anydb_org::worker_node_id;
 use anydb_pg_engine::{AnyDbInstance, EngineCtx, KvOpener, cluster::EmbedClusterHook};
 use anydb_pg_server::SessionOpenSpi;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{CdcFeedSpi, CdcOpen, runtime::validate_resource_groups};
+use anydb_spi_kv::KvStore;
 use hio::{Either, select, spawn_local, try_spawn_local_in};
 use hio_chan::oneshot;
 use hio_exec::{sleep, timeout};

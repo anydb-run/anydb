@@ -5,8 +5,8 @@ use std::error;
 use anydb_base::{EngineKind, Tso};
 use anydb_catalog::table_prefix_with;
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, PipelineCfg, hlc_to_tso};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{CdcSource, KvStore, KvTxn};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{CdcSource, KvStore, KvTxn};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

@@ -1,7 +1,7 @@
 //! Error types for the object-store-backed LSM engine.
 
 use anydb_kv_format::FormatErr;
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use thiserror::Error;
 
 /// Compact LSM error (`<= 96` bytes).

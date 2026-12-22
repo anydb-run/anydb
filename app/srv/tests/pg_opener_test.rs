@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

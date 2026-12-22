@@ -13,7 +13,7 @@ use anydb_exec::{
   SubqueryCell, ValuesExec,
 };
 use anydb_expr::ExprNode;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   PlanIr, PlanNode, SequenceCall, SequenceCallKind, Slot, SubqueryKind, SubqueryRef,
 };

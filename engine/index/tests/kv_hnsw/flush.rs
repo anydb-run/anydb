@@ -2,8 +2,8 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, META_TAG, VectorMetric};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 
 use super::{CountingStore, TestResult, state_entry_at};

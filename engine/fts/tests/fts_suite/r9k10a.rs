@@ -12,8 +12,8 @@ use anydb_fts::{
   store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::WriteCond;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::WriteCond;
 use anydb_store::SqlTxn;
 
 use crate::support::{

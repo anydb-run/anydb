@@ -16,7 +16,7 @@ use anydb_base::{
   TimeoutKind, now_us,
 };
 use anydb_expr::{EvalEffect, EvalPolicy};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::opt::ScanRuntimeStat;
 use anydb_sql_dialect::{DivByZeroMode, NoSysView, OverflowMode, PgDialect, SqlDialect};
 use hio::Either;

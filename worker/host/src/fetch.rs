@@ -2,7 +2,7 @@
 
 use std::{net::IpAddr, rc::Rc, time::Duration};
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   FetchHost, HeaderItem, WorkerErr, WorkerMethod, WorkerReq, WorkerRes, WorkerResult,
 };
 use hio::{

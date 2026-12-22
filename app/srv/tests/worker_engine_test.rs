@@ -1,6 +1,6 @@
 #![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   FnPath, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
 };
 
@@ -26,8 +26,8 @@ fn test_bundle(module: &str, source: &[u8]) -> WorkerBundle {
 #[cfg(feature = "worker_workerd")]
 #[test]
 fn workerd_engine_constructs_and_preloads_on_hio_runtime() {
+  use anydb_spi_worker::NoopWorkerHost;
   use anydb_srv::worker::{new_workerd_engine, workerd_enabled};
-  use anydb_worker_spi::NoopWorkerHost;
 
   assert!(workerd_enabled());
   let runtime = hio::RuntimeBuilder::new()

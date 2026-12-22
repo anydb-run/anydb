@@ -6,7 +6,7 @@ use anydb_cache_hybrid::HybridCache;
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoOp};
 use anydb_kv_format::DEFAULT_BLOCK_SIZE;
 use anydb_kv_lsm::{LsmCfg, LsmEngine, LsmErr};
-use anydb_obj_api::{Epoch, ObjStore};
+use anydb_spi_obj::{Epoch, ObjStore};
 use ihash::{HashMap, HashMapExt};
 use memento_hash::{NodeId, ShardId};
 

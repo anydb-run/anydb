@@ -32,12 +32,12 @@ anydb_store.workspace = true
 anydb_org.workspace = true
 anydb_usage.workspace = true
 hio_conn = "0.1.2"
-anydb_kv_spi.workspace = true
+anydb_spi_kv.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
 hio = { workspace = true, features = ["mesh"] }
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 hio_exec = "0.2.4"
 hlc_clock.workspace = true
 

@@ -6,7 +6,7 @@ use anydb_cluster_topo::{
   ApplyOutcome, CatchUpOutcome, MemberState, OverrideReason, OwnerOverride, TopoDelta,
   TopoSnapshot, TopoView,
 };
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::{NodeId, NodeRing, ShardId, bucket_in};
 
 use crate::error::{RouteErr, RouteResult};

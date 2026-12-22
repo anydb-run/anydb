@@ -2,9 +2,9 @@
 
 use std::collections::VecDeque;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sys_table::{SysCursor, decode_stored, tenant_main_prefix};
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableId,
   SysTableSpi, TableError, TableResult, TenantId,
 };
@@ -67,7 +67,7 @@ impl<S: KvStore + Clone> SysTableSpi for TenantPlane<S> {
       vec![req.tenant_id]
     };
     let limit = if req.limit == 0 {
-      anydb_tenant_spi::DEFAULT_SCAN_LIMIT
+      anydb_spi_tenant::DEFAULT_SCAN_LIMIT
     } else {
       req.limit
     };
@@ -163,10 +163,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
 
 fn wrap_err(err: Error) -> TableError {
   match err {
-    Error::Conflict => TableError::Contract(anydb_tenant_spi::Error::Conflict),
-    Error::NotFound => TableError::Contract(anydb_tenant_spi::Error::NotFound),
-    Error::PermissionDenied => TableError::Contract(anydb_tenant_spi::Error::PermissionDenied),
-    Error::GateBlocked => TableError::Contract(anydb_tenant_spi::Error::GateBlocked),
+    Error::Conflict => TableError::Contract(anydb_spi_tenant::Error::Conflict),
+    Error::NotFound => TableError::Contract(anydb_spi_tenant::Error::NotFound),
+    Error::PermissionDenied => TableError::Contract(anydb_spi_tenant::Error::PermissionDenied),
+    Error::GateBlocked => TableError::Contract(anydb_spi_tenant::Error::GateBlocked),
     Error::Spi(err) => TableError::Contract(err),
     Error::Table(err) => sys_to_table(err),
     other => TableError::Backend(other.to_string()),
@@ -175,8 +175,8 @@ fn wrap_err(err: Error) -> TableError {
 
 fn sys_to_table(err: anydb_sys_table::Error) -> TableError {
   match err {
-    anydb_sys_table::Error::Conflict => TableError::Contract(anydb_tenant_spi::Error::Conflict),
-    anydb_sys_table::Error::NotFound => TableError::Contract(anydb_tenant_spi::Error::NotFound),
+    anydb_sys_table::Error::Conflict => TableError::Contract(anydb_spi_tenant::Error::Conflict),
+    anydb_sys_table::Error::NotFound => TableError::Contract(anydb_spi_tenant::Error::NotFound),
     anydb_sys_table::Error::Contract(err) => TableError::Contract(err),
     other => TableError::Backend(other.to_string()),
   }

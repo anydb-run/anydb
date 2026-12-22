@@ -2,7 +2,7 @@ use anydb_base::{
   Error as BaseError, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
 };
 use anydb_catalog::Error;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 
 #[test]
 fn sqlstate_matches_diagnostic_for_storage_failure() {

@@ -19,8 +19,8 @@ use anydb_exec::{
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode as PlanExprNode};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   ExprTy as PlanExprTy, JoinNode as PlanJoinNode, PlanIr as TestPlanIr, PlanNode as PlanNodeIr,
   ScanNode, ValuesNode,

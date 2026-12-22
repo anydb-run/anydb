@@ -1,7 +1,7 @@
 //! Order-preserving keys for authoritative DNS system tables.
 
 use anydb_sys_table::global_entry_key;
-use anydb_tenant_spi::SysTableId;
+use anydb_spi_tenant::SysTableId;
 use ordkey::KeyEncoder;
 
 /// Primary key of one DNS zone.

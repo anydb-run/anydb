@@ -6,7 +6,7 @@ use std::rc::Rc;
 #[cfg(feature = "worker_workerd")]
 use anydb_pg_engine::EngineCtx;
 #[cfg(feature = "worker_workerd")]
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle,
   WorkerEngine, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
@@ -86,16 +86,16 @@ impl MockWorkerEngine {
 }
 
 #[cfg(feature = "worker_mock")]
-impl anydb_worker_spi::WorkerEngine for MockWorkerEngine {
+impl anydb_spi_worker::WorkerEngine for MockWorkerEngine {
   fn preload(
     &mut self,
-    bundle: &anydb_worker_spi::WorkerBundle,
-  ) -> anydb_worker_spi::WorkerResult<()> {
+    bundle: &anydb_spi_worker::WorkerBundle,
+  ) -> anydb_spi_worker::WorkerResult<()> {
     let version = bundle
       .path
       .version
       .as_deref()
-      .ok_or_else(|| anydb_worker_spi::WorkerErr::Bundle(Box::from("missing bundle version")))?;
+      .ok_or_else(|| anydb_spi_worker::WorkerErr::Bundle(Box::from("missing bundle version")))?;
     let tenant_id = bundle.path.tenant_id;
     if self.cached_li.iter().any(|entry| {
       entry.tenant_id == tenant_id
@@ -127,8 +127,8 @@ impl anydb_worker_spi::WorkerEngine for MockWorkerEngine {
     self.budget_byte = budget_byte;
   }
 
-  fn stats(&self) -> anydb_worker_spi::EngineStats {
-    anydb_worker_spi::EngineStats {
+  fn stats(&self) -> anydb_spi_worker::EngineStats {
+    anydb_spi_worker::EngineStats {
       cached_bundle_cnt: self.cached_li.len(),
       cached_byte: self.cached_li.iter().map(|entry| entry.weight_byte).sum(),
       budget_byte: self.budget_byte,
@@ -137,36 +137,36 @@ impl anydb_worker_spi::WorkerEngine for MockWorkerEngine {
     }
   }
 
-  async fn call_fetch<H: anydb_worker_spi::WorkerHost>(
+  async fn call_fetch<H: anydb_spi_worker::WorkerHost>(
     &mut self,
-    _bundle: &anydb_worker_spi::WorkerBundle,
-    _req: anydb_worker_spi::WorkerReq,
+    _bundle: &anydb_spi_worker::WorkerBundle,
+    _req: anydb_spi_worker::WorkerReq,
     _host: &H,
-  ) -> anydb_worker_spi::WorkerResult<anydb_worker_spi::WorkerRes> {
+  ) -> anydb_spi_worker::WorkerResult<anydb_spi_worker::WorkerRes> {
     self.call_cnt += 1;
-    Err(anydb_worker_spi::WorkerErr::Engine(Box::from(
+    Err(anydb_spi_worker::WorkerErr::Engine(Box::from(
       "worker_mock does not execute bundles",
     )))
   }
 
-  async fn call_scheduled<H: anydb_worker_spi::WorkerHost>(
+  async fn call_scheduled<H: anydb_spi_worker::WorkerHost>(
     &mut self,
-    _bundle: &anydb_worker_spi::WorkerBundle,
-    _event: &anydb_worker_spi::ScheduledEvent,
+    _bundle: &anydb_spi_worker::WorkerBundle,
+    _event: &anydb_spi_worker::ScheduledEvent,
     _host: &H,
-  ) -> anydb_worker_spi::WorkerResult<()> {
+  ) -> anydb_spi_worker::WorkerResult<()> {
     self.call_cnt += 1;
     Ok(())
   }
 
-  async fn call_trigger_batch<H: anydb_worker_spi::WorkerHost>(
+  async fn call_trigger_batch<H: anydb_spi_worker::WorkerHost>(
     &mut self,
-    _bundle: &anydb_worker_spi::WorkerBundle,
-    event_li: &[anydb_worker_spi::TriggerEvent],
+    _bundle: &anydb_spi_worker::WorkerBundle,
+    event_li: &[anydb_spi_worker::TriggerEvent],
     _host: &H,
-  ) -> anydb_worker_spi::WorkerResult<Vec<anydb_worker_spi::TriggerOutcome>> {
+  ) -> anydb_spi_worker::WorkerResult<Vec<anydb_spi_worker::TriggerOutcome>> {
     self.call_cnt += 1;
-    Ok(vec![anydb_worker_spi::TriggerOutcome::Ack; event_li.len()])
+    Ok(vec![anydb_spi_worker::TriggerOutcome::Ack; event_li.len()])
   }
 }
 
@@ -178,13 +178,13 @@ pub fn new_mock_engine() -> MockWorkerEngine {
 
 /// Per-core embedded workerd runtime owning its host adapter and engine.
 #[cfg(feature = "worker_workerd")]
-pub struct WorkerdCore<B: anydb_kv_spi::KvStore + Clone + 'static> {
+pub struct WorkerdCore<B: anydb_spi_kv::KvStore + Clone + 'static> {
   engine: WorkerdEngine<ServerWorkerHost<B>>,
   _host: Box<ServerWorkerHost<B>>,
 }
 
 #[cfg(feature = "worker_workerd")]
-impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
+impl<B: anydb_spi_kv::KvStore + Clone + 'static> WorkerdCore<B> {
   /// Builds one worker core bound to `engine` and its binding specifications.
   pub fn new(
     engine: Rc<EngineCtx<B>>,
@@ -192,7 +192,7 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
     bucket_binding_li: &[BucketBindingSpec],
     memory_budget: u64,
     max_workers: usize,
-  ) -> anydb_worker_spi::WorkerResult<Self> {
+  ) -> anydb_spi_worker::WorkerResult<Self> {
     let host = Box::new(ServerWorkerHost::new(
       engine,
       db_binding_li,
@@ -223,7 +223,7 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
   ) -> WorkerResult<Vec<TriggerOutcome>> {
     if let Some(first) = event_li.first() {
       self._host.set_trigger_ctx(
-        anydb_worker_spi::TriggerCtx {
+        anydb_spi_worker::TriggerCtx {
           trace_id: first.trace_id,
           hop_depth: first.hop_depth,
         },
@@ -244,7 +244,7 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
   ) -> WorkerResult<WorkerRes> {
     self
       ._host
-      .set_trigger_ctx(anydb_worker_spi::TriggerCtx::new(0), 0);
+      .set_trigger_ctx(anydb_spi_worker::TriggerCtx::new(0), 0);
     self
       .engine
       .call_fetch(bundle, req, self._host.as_ref())
@@ -258,7 +258,7 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
     event: &ScheduledEvent,
   ) -> WorkerResult<()> {
     self._host.set_trigger_ctx(
-      anydb_worker_spi::TriggerCtx::new(0),
+      anydb_spi_worker::TriggerCtx::new(0),
       event.scheduled_time_ms,
     );
     self

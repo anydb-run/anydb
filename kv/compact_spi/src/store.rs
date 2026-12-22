@@ -1,6 +1,6 @@
-//! Optimistic CAS `.compactions` store built over `anydb_obj_api::ObjStore`.
+//! Optimistic CAS `.compactions` store built over `anydb_spi_obj::ObjStore`.
 
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjStore, PutMode};
+use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjStore, PutMode};
 
 use crate::{
   codec::{decode_state, encode_state},

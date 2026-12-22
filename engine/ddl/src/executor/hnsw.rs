@@ -5,7 +5,7 @@ use std::time::Instant;
 use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutKind, cas_backoff_wait};
 use anydb_catalog::{CatalogMutation, IndexMeta, TableMeta, is_cas_conflict};
 use anydb_index::{Error as IndexError, Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;

@@ -5,7 +5,7 @@
 //! invalidation message that the mesh broadcasts to SQL worker cores.
 
 use anydb_base::KeyRange;
-use anydb_kv_spi::CdcEvent;
+use anydb_spi_kv::CdcEvent;
 
 use crate::{
   cache::CatalogInvalidation,

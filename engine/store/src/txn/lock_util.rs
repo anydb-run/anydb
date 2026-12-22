@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{LockStrength, TimeoutBudget};
-use anydb_kv_spi::{KvErr, LockMode};
+use anydb_spi_kv::{KvErr, LockMode};
 
 use crate::error::{Error, Result, budget_deadline};
 

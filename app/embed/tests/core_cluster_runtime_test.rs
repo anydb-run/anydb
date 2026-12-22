@@ -16,8 +16,7 @@ use anydb_catalog::{
 use anydb_cdc::{CdcChange, InvalidationKey};
 use anydb_ddl::{Error as DdlError, GcAdvance, GcLeaseStamp, GcQueue, GcRun};
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
   Error as RuntimeError,
   config::AnyDbConfig,
@@ -26,6 +25,7 @@ use anydb_runtime::{
 use anydb_runtime_mock::{
   MockCdcFeed, mock_cluster_runtime, mock_cluster_runtime_with, mock_keyspace_set,
 };
+use anydb_spi_kv::{KvStore, KvTxn};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

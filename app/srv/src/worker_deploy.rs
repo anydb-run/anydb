@@ -1,9 +1,9 @@
 //! Worker bundle deployment service persisting immutable versions in KV.
 
 use anydb_cron_sched::KvCronStore;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
+use anydb_spi_worker::{BundleLoader, FnPath, WorkerBundle, WorkerResult};
 use anydb_worker_deploy::{BundleManifest, WorkerDeployer};
-use anydb_worker_spi::{BundleLoader, FnPath, WorkerBundle, WorkerResult};
 use serde::Deserialize;
 
 use crate::worker_obj::KvObjStore;

@@ -10,7 +10,7 @@
 use std::rc::Rc;
 
 use anydb_catalog::{FIRST_NORMAL_TXID, TxIdAllocator};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::SqlTxn;
 use crate::error::{Error, Result};

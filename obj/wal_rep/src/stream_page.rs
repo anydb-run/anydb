@@ -9,7 +9,7 @@ use std::{
   task::{Poll, Waker},
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated,
   ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, StreamGetReq, StreamPutInit,
 };

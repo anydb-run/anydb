@@ -8,7 +8,7 @@ use anydb_base::{
   SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_NUMERIC_OUT_OF_RANGE,
   SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutBudget, TimeoutKind,
 };
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use thiserror::Error;
 
 /// Result alias carrying [`AutoIdErr`].

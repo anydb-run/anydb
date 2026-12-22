@@ -6,8 +6,8 @@ use std::{
   rc::Rc,
 };
 
-use anydb_worker_spi::{
-  FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TriggerEvent, EngineId, TenantId, WorkerErr,
+use anydb_spi_worker::{
+  EngineId, FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TenantId, TriggerEvent, WorkerErr,
   WorkerResult,
 };
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
@@ -506,7 +506,14 @@ impl OpsDbState {
 
     if sql.starts_with("DELETE FROM CERT.JOB WHERE DOMAIN_ID") {
       let domain_id = req_i64(p, 0)?;
-      let removed = u64::from(self.tables.borrow_mut().job_map.remove(&domain_id).is_some());
+      let removed = u64::from(
+        self
+          .tables
+          .borrow_mut()
+          .job_map
+          .remove(&domain_id)
+          .is_some(),
+      );
       return Ok(res_changes(removed, None));
     }
 
@@ -612,11 +619,7 @@ impl OpsDbState {
         retry: req_i64(p, 6)?,
         err: opt_str(p, 7),
       };
-      self
-        .tables
-        .borrow_mut()
-        .push_job_map
-        .insert(target_id, row);
+      self.tables.borrow_mut().push_job_map.insert(target_id, row);
       return Ok(res_changes(1, Some(target_id)));
     }
 

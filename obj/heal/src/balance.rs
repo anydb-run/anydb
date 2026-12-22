@@ -1,6 +1,6 @@
 //! Rate-limited, digest-verified, version-conditional cold-object rebalancer.
 
-use anydb_obj_api::{Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
 
 use crate::{
   error::{HealErr, HealResult},

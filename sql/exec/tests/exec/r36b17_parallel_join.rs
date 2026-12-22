@@ -7,7 +7,7 @@ use anydb_exec::{
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio_exec::timeout_at;
 
 use super::{

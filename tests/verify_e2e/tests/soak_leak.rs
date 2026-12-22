@@ -21,7 +21,7 @@ use anydb_base::{
   SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
   TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, tier2::Tier2State};
 use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};

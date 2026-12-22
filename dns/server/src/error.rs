@@ -15,7 +15,7 @@ pub enum Error {
   /// Mail control-plane error.
   Mail(anydb_mail_core::Error),
   /// KV storage error.
-  Kv(anydb_kv_spi::KvErr),
+  Kv(anydb_spi_kv::KvErr),
   /// Wire codec error.
   Wire(dns_wire::Error),
   /// Configuration or argument error.
@@ -23,7 +23,7 @@ pub enum Error {
   /// Socket adoption error.
   Socket(String),
   /// System table error.
-  Table(anydb_tenant_spi::TableError),
+  Table(anydb_spi_tenant::TableError),
 }
 
 impl fmt::Display for Error {
@@ -61,8 +61,8 @@ impl From<anydb_mail_core::Error> for Error {
   }
 }
 
-impl From<anydb_kv_spi::KvErr> for Error {
-  fn from(value: anydb_kv_spi::KvErr) -> Self {
+impl From<anydb_spi_kv::KvErr> for Error {
+  fn from(value: anydb_spi_kv::KvErr) -> Self {
     Self::Kv(value)
   }
 }
@@ -73,8 +73,8 @@ impl From<dns_wire::Error> for Error {
   }
 }
 
-impl From<anydb_tenant_spi::TableError> for Error {
-  fn from(value: anydb_tenant_spi::TableError) -> Self {
+impl From<anydb_spi_tenant::TableError> for Error {
+  fn from(value: anydb_spi_tenant::TableError) -> Self {
     Self::Table(value)
   }
 }

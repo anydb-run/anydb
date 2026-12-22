@@ -1,6 +1,6 @@
 //! Rate-limited erasure-coded bitrot and missing-shard healer.
 
-use anydb_obj_api::{ObjErr, ObjKey, ObjStore, PutMode};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, PutMode};
 use anydb_obj_ec::EcCodec;
 
 use crate::error::{HealErr, HealResult};

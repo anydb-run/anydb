@@ -14,7 +14,7 @@ use anydb_catalog::{
 use anydb_exec::{DataRow, ExecContext, LeafBuilder, PhysExec, Predicate, ScanExec, TableScanExec};
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   opt::{PushdownSplitter, ScanPushdown, ScanRuntimeStat, SplitterCtx},

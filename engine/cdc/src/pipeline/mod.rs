@@ -1,4 +1,4 @@
-//! Keyspace-scoped ordered CDC pipeline over [`anydb_kv_spi::CdcSource`].
+//! Keyspace-scoped ordered CDC pipeline over [`anydb_spi_kv::CdcSource`].
 
 mod types;
 
@@ -6,7 +6,7 @@ use std::{collections::VecDeque, mem::size_of};
 
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSinkSpi};
-use anydb_kv_spi::{CdcOp, CdcSource, KvErr};
+use anydb_spi_kv::{CdcOp, CdcSource, KvErr};
 use hio_sync::{AbortSource, AbortToken};
 use hlc_clock::HlcTs;
 pub use types::{

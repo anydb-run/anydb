@@ -13,7 +13,7 @@ use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataChunk, ExecContext, HashJoinExec, JoinKind, RemoteJoinConfig, ScalarExpr,
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 
 type TestCtx = ExecContext<PgDialect, NoSysView, ScopedMemKvStore>;

@@ -9,7 +9,7 @@ use std::{error, result::Result as StdResult};
 use anydb_base::{
   DatabaseId, EngineKind, KeyRange, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
   DB_SUMMARY_KEY_LEN, DB_SUMMARY_VALUE_LEN, DbSummary, Error, HOUR_MS, KvUsageStore,

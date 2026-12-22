@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, time::Instant, vec::IntoIter};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{DatabaseId, Error as AnydbBaseError, IndexId, OrgId, TimeoutBudget, TimeoutKind};
-use anydb_kv_spi::{KvStore, WriteCond};
+use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_store::{SqlTxn, sidecar_object_byte};
 use ordkey::next_key;
 

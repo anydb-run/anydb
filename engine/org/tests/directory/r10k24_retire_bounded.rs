@@ -4,8 +4,8 @@ use std::{error, rc::Rc};
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, UserId};
 use anydb_catalog::table_prefix_with;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvErr, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_org::{
   DbCleanupBatch, DbEngine, DbInstall, DbRequest, DbRetirePhase, DbRetireSpi, DbRetireTarget,
   DbRetireTask, EnabledEngineSet, InstallFuture, OrgStore, Result as OrgResult, SYS_ORG,

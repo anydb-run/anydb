@@ -8,7 +8,7 @@ use anydb_fts::{
   store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 
 use crate::support::{
   TestError, allocator, begin, generation_start, handle, insert_text, run, scan::delta_row_li,

@@ -17,7 +17,7 @@
 use std::{cell::RefCell, time::Duration};
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use crc32fast::hash as crc32;
 use hio_exec::sleep;
 

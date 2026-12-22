@@ -15,7 +15,7 @@ use std::{
 
 use anydb_cache_hybrid::HybridCache;
 use anydb_kv_format::{Manifest, SstMeta, WalOp, WalRecord};
-use anydb_obj_api::{ObjStore, PutMode};
+use anydb_spi_obj::{ObjStore, PutMode};
 use hio::{
   time::{Sleep, sleep, try_now_ns},
   yield_now,

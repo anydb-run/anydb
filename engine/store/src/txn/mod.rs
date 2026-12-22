@@ -27,7 +27,7 @@ use anydb_base::{
   KeyspaceId, LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack,
 };
 use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
-use anydb_kv_spi::{KvErr, KvStore, KvTxn};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_tuple::KeyBuf;
 use commit_util::{CommitAttemptGuard, check_schema_fence_batch, commit_error};
 use hlc_clock::HlcTs;

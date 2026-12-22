@@ -97,11 +97,11 @@ dependencies = [
  "anydb_cdc",
  "anydb_ddl",
  "anydb_engine_spi",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_pg_engine",
  "anydb_runtime",
  "anydb_runtime_mock",
+ "anydb_spi_kv",
  "hio",
  "hio_conn",
  "hio_sync",
@@ -113,9 +113,9 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_org",
+ "anydb_spi_kv",
  "anydb_tuple",
  "anydb_usage",
  "ctor",
@@ -136,8 +136,8 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_store",
  "hio",
  "hio_ctrl",
@@ -181,7 +181,7 @@ dependencies = [
 name = "anydb_cache_hybrid"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
+ "anydb_spi_obj",
  "hio",
  "hio_cache",
  "hio_exec",
@@ -194,8 +194,8 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_cdc",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_tuple",
  "crc32fast",
  "hio",
@@ -217,8 +217,8 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_engine_spi",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "hio",
  "hio_chan",
  "hio_mesh",
@@ -274,7 +274,7 @@ name = "anydb_cluster_route"
 version = "0.1.0"
 dependencies = [
  "anydb_cluster_topo",
- "anydb_obj_api",
+ "anydb_spi_obj",
  "memento_hash",
  "thiserror",
 ]
@@ -283,7 +283,7 @@ dependencies = [
 name = "anydb_cluster_topo"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
+ "anydb_spi_obj",
  "byte_ancestor",
  "icode",
  "ihash",
@@ -306,25 +306,16 @@ dependencies = [
 name = "anydb_cron_sched"
 version = "0.1.0"
 dependencies = [
- "anydb_cron_spi",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_cron",
+ "anydb_spi_kv",
+ "anydb_spi_worker",
  "anydb_worker_host",
- "anydb_worker_spi",
  "cron_tick",
  "hio",
  "hlc_clock",
  "serde",
  "sonic-rs",
-]
-
-[[package]]
-name = "anydb_cron_spi"
-version = "0.1.0"
-dependencies = [
- "anydb_worker_spi",
- "cron_tick",
- "thiserror",
 ]
 
 [[package]]
@@ -339,8 +330,8 @@ dependencies = [
  "anydb_fts",
  "anydb_fts_core",
  "anydb_index",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_store",
  "anydb_tuple",
  "hio",
@@ -361,12 +352,12 @@ name = "anydb_demo_ops_cert"
 version = "0.1.0"
 dependencies = [
  "anydb_cron_sched",
- "anydb_cron_spi",
- "anydb_kv_spi",
- "anydb_obj_api",
+ "anydb_spi_cron",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_worker",
  "anydb_worker_deploy",
  "anydb_worker_host",
- "anydb_worker_spi",
  "anydb_worker_trigger",
  "anydb_worker_workerd",
  "hio",
@@ -388,8 +379,7 @@ dependencies = [
  "anydb_engine_spi",
  "anydb_exec",
  "anydb_index",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_net",
  "anydb_org",
  "anydb_pg_binder",
@@ -403,6 +393,7 @@ dependencies = [
  "anydb_plan",
  "anydb_runtime",
  "anydb_runtime_mock",
+ "anydb_spi_kv",
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_store",
@@ -416,10 +407,10 @@ dependencies = [
 name = "anydb_dns_core"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
  "anydb_sys_table",
- "anydb_tenant_spi",
  "dns_wire",
  "icode",
  "ihash",
@@ -432,13 +423,13 @@ name = "anydb_dns_server"
 version = "0.1.0"
 dependencies = [
  "anydb_dns_core",
- "anydb_kv_mock",
- "anydb_kv_spi",
  "anydb_mail_core",
  "anydb_mail_route",
- "anydb_obj_api",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
  "anydb_sys_table",
- "anydb_tenant_spi",
  "dns_wire",
  "hio_buf",
  "hio_dns",
@@ -460,12 +451,12 @@ dependencies = [
 name = "anydb_dns_verify"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
  "anydb_mail_core",
  "anydb_mail_route",
- "anydb_obj_api",
- "anydb_tenant_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
  "hio_dns",
  "hio_net",
  "hio_trait",
@@ -495,9 +486,9 @@ dependencies = [
  "anydb_engine_spi",
  "anydb_expr",
  "anydb_index",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_plan",
+ "anydb_spi_kv",
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_store",
@@ -572,8 +563,8 @@ dependencies = [
  "anydb_base",
  "anydb_fts_core",
  "anydb_index",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_store",
  "eliasfano",
  "hio",
@@ -622,8 +613,8 @@ dependencies = [
  "anydb_catalog",
  "anydb_expr",
  "anydb_int",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_tuple",
  "hio",
  "hipstr",
@@ -649,14 +640,14 @@ name = "anydb_kv_compact_sched"
 version = "0.1.0"
 dependencies = [
  "anydb_kv_compact_spi",
- "anydb_obj_api",
+ "anydb_spi_obj",
 ]
 
 [[package]]
 name = "anydb_kv_compact_spi"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
+ "anydb_spi_obj",
  "crc32fast",
  "hio",
  "thiserror",
@@ -668,7 +659,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_kv_compact_sched",
  "anydb_kv_compact_spi",
- "anydb_obj_api",
+ "anydb_spi_obj",
  "crc32fast",
  "hio",
  "ihash",
@@ -694,23 +685,10 @@ version = "0.1.0"
 dependencies = [
  "anydb_cache_hybrid",
  "anydb_kv_format",
- "anydb_obj_api",
+ "anydb_spi_obj",
  "hio",
  "hio_cache",
  "thiserror",
-]
-
-[[package]]
-name = "anydb_kv_mock"
-version = "0.1.0"
-dependencies = [
- "anydb_base",
- "anydb_kv_spi",
- "hio",
- "hio_exec",
- "hlc_clock",
- "ihash",
- "smallvec",
 ]
 
 [[package]]
@@ -720,7 +698,7 @@ dependencies = [
  "anydb_cluster_route",
  "anydb_cluster_topo",
  "anydb_kv_shard",
- "anydb_obj_api",
+ "anydb_spi_obj",
  "hio",
  "hio_quic_plain",
  "hio_rpc",
@@ -739,20 +717,12 @@ dependencies = [
  "anydb_cluster_topo",
  "anydb_kv_format",
  "anydb_kv_lsm",
- "anydb_obj_api",
+ "anydb_spi_obj",
  "heavy_keeper",
  "hio",
  "hio_cache",
  "ihash",
  "memento_hash",
- "thiserror",
-]
-
-[[package]]
-name = "anydb_kv_spi"
-version = "0.1.0"
-dependencies = [
- "hlc_clock",
  "thiserror",
 ]
 
@@ -763,8 +733,8 @@ dependencies = [
  "anydb_cache_hybrid",
  "anydb_kv_format",
  "anydb_kv_lsm",
- "anydb_kv_spi",
- "anydb_obj_api",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
  "hio",
  "hio_cache",
  "hlc_clock",
@@ -777,12 +747,12 @@ dependencies = [
 name = "anydb_mail_core"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
- "anydb_obj_api",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
  "anydb_sys_table",
  "anydb_tenant",
- "anydb_tenant_spi",
  "drs_kdf",
  "getrandom 0.4.4",
  "icode",
@@ -797,12 +767,12 @@ dependencies = [
 name = "anydb_mail_route"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
  "anydb_mail_core",
- "anydb_obj_api",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
  "anydb_sys_table",
- "anydb_tenant_spi",
  "icode",
  "ihash",
  "ordkey",
@@ -813,13 +783,13 @@ dependencies = [
 name = "anydb_mail_server"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
  "anydb_mail_core",
  "anydb_mail_route",
- "anydb_obj_api",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
  "anydb_tenant",
- "anydb_tenant_spi",
  "blake3",
  "drs_kdf",
  "getrandom 0.4.4",
@@ -832,6 +802,19 @@ dependencies = [
  "mime_stream",
  "s3fifo",
  "v6pool",
+]
+
+[[package]]
+name = "anydb_mock_kv"
+version = "0.1.0"
+dependencies = [
+ "anydb_base",
+ "anydb_spi_kv",
+ "hio",
+ "hio_exec",
+ "hlc_clock",
+ "ihash",
+ "smallvec",
 ]
 
 [[package]]
@@ -860,20 +843,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_obj_api"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "hio",
- "ihash",
- "thiserror",
-]
-
-[[package]]
 name = "anydb_obj_disk"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
+ "anydb_spi_obj",
  "crc32fast",
  "eliasfano",
  "hio",
@@ -886,7 +859,7 @@ dependencies = [
 name = "anydb_obj_ec"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
+ "anydb_spi_obj",
  "ec_simd",
  "thiserror",
 ]
@@ -895,8 +868,8 @@ dependencies = [
 name = "anydb_obj_heal"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
  "anydb_obj_ec",
+ "anydb_spi_obj",
  "hio",
  "thiserror",
 ]
@@ -905,8 +878,8 @@ dependencies = [
 name = "anydb_obj_pool"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
  "anydb_obj_ec",
+ "anydb_spi_obj",
  "crc32fast",
  "hio",
  "ihash",
@@ -918,10 +891,10 @@ name = "anydb_obj_s3"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
  "anydb_tenant",
- "anydb_tenant_spi",
  "hio",
  "icode",
  "ihash",
@@ -932,7 +905,7 @@ dependencies = [
 name = "anydb_obj_server"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
+ "anydb_spi_obj",
  "crc32fast",
  "hio",
  "hio_quic_plain",
@@ -945,7 +918,7 @@ dependencies = [
 name = "anydb_obj_wal_rep"
 version = "0.1.0"
 dependencies = [
- "anydb_obj_api",
+ "anydb_spi_obj",
  "hio",
  "ihash",
 ]
@@ -957,9 +930,9 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_engine_spi",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_org",
+ "anydb_spi_kv",
  "anydb_tuple",
  "byte_wild",
  "hio",
@@ -982,8 +955,8 @@ dependencies = [
  "anydb_catalog",
  "anydb_engine_spi",
  "anydb_index",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_store",
  "anydb_tuple",
  "ctor",
@@ -1039,7 +1012,6 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cdc",
- "anydb_cron_spi",
  "anydb_ddl",
  "anydb_engine_spi",
  "anydb_exec",
@@ -1048,7 +1020,6 @@ dependencies = [
  "anydb_fts_core",
  "anydb_gen",
  "anydb_index",
- "anydb_kv_spi",
  "anydb_net",
  "anydb_org",
  "anydb_partition",
@@ -1065,13 +1036,15 @@ dependencies = [
  "anydb_plugin",
  "anydb_plugin_spi",
  "anydb_runtime",
+ "anydb_spi_cron",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_sql_vm",
  "anydb_store",
  "anydb_sys_table",
  "anydb_tenant",
- "anydb_tenant_spi",
  "anydb_trigger",
  "anydb_tuple",
  "anydb_usage",
@@ -1215,12 +1188,12 @@ dependencies = [
  "anydb_catalog",
  "anydb_cdc",
  "anydb_engine_spi",
- "anydb_kv_spi",
  "anydb_net",
  "anydb_pg_err",
  "anydb_pg_net",
  "anydb_pg_parser",
  "anydb_pg_proto",
+ "anydb_spi_kv",
  "anydb_sql_dialect",
  "anydb_store",
  "anydb_tuple",
@@ -1324,10 +1297,10 @@ dependencies = [
  "anydb_catalog",
  "anydb_cdc",
  "anydb_ddl",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_net",
  "anydb_org",
+ "anydb_spi_kv",
  "anydb_store",
  "anydb_usage",
  "hio",
@@ -1348,10 +1321,51 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_cdc",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_runtime",
+ "anydb_spi_kv",
  "hio",
+]
+
+[[package]]
+name = "anydb_spi_cron"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_worker",
+ "cron_tick",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_kv"
+version = "0.1.0"
+dependencies = [
+ "hlc_clock",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_obj"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "hio",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_tenant"
+version = "0.1.0"
+
+[[package]]
+name = "anydb_spi_worker"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
+ "hlc_clock",
+ "thiserror",
 ]
 
 [[package]]
@@ -1392,17 +1406,14 @@ dependencies = [
  "anydb_catalog",
  "anydb_cli",
  "anydb_cron_sched",
- "anydb_cron_spi",
  "anydb_dns_core",
  "anydb_dns_server",
  "anydb_dns_verify",
  "anydb_engine_spi",
- "anydb_kv_mock",
- "anydb_kv_spi",
  "anydb_mail_core",
  "anydb_mail_server",
+ "anydb_mock_kv",
  "anydb_net",
- "anydb_obj_api",
  "anydb_obj_s3",
  "anydb_org",
  "anydb_pg_engine",
@@ -1414,13 +1425,16 @@ dependencies = [
  "anydb_plugin_spi",
  "anydb_runtime",
  "anydb_runtime_mock",
+ "anydb_spi_cron",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
+ "anydb_spi_worker",
  "anydb_sys_table",
  "anydb_tenant",
- "anydb_tenant_spi",
  "anydb_usage",
  "anydb_worker_deploy",
  "anydb_worker_host",
- "anydb_worker_spi",
  "anydb_worker_trigger",
  "anydb_worker_workerd",
  "clap_args",
@@ -1453,8 +1467,8 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_index",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_tuple",
  "crc32fast",
  "hio",
@@ -1473,9 +1487,9 @@ dependencies = [
 name = "anydb_sys_table"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
- "anydb_tenant_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
  "icode",
  "ihash",
  "ordkey",
@@ -1485,19 +1499,15 @@ dependencies = [
 name = "anydb_tenant"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
  "anydb_sys_table",
- "anydb_tenant_spi",
  "hlc_clock",
  "icode",
  "ihash",
  "ordkey",
 ]
-
-[[package]]
-name = "anydb_tenant_spi"
-version = "0.1.0"
 
 [[package]]
 name = "anydb_trigger"
@@ -1533,8 +1543,8 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_engine_spi",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
  "anydb_tuple",
  "anydb_usage",
  "hio",
@@ -1557,8 +1567,7 @@ dependencies = [
  "anydb_cdc",
  "anydb_ddl",
  "anydb_engine_spi",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_net",
  "anydb_pg_binder",
  "anydb_pg_engine",
@@ -1571,6 +1580,7 @@ dependencies = [
  "anydb_plan",
  "anydb_runtime",
  "anydb_runtime_mock",
+ "anydb_spi_kv",
  "anydb_sql_dialect",
  "anydb_srv",
  "anydb_store",
@@ -1588,10 +1598,10 @@ name = "anydb_worker_deploy"
 version = "0.1.0"
 dependencies = [
  "anydb_cron_sched",
- "anydb_cron_spi",
- "anydb_kv_mock",
- "anydb_obj_api",
- "anydb_worker_spi",
+ "anydb_mock_kv",
+ "anydb_spi_cron",
+ "anydb_spi_obj",
+ "anydb_spi_worker",
  "crc32fast",
  "cron_tick",
  "hio",
@@ -1606,13 +1616,13 @@ dependencies = [
 name = "anydb_worker_host"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
  "anydb_mail_core",
- "anydb_obj_api",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
+ "anydb_spi_worker",
  "anydb_sys_table",
- "anydb_tenant_spi",
- "anydb_worker_spi",
  "hio",
  "hio_buf",
  "hio_cert",
@@ -1628,25 +1638,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_worker_spi"
-version = "0.1.0"
-dependencies = [
- "anydb_kv_spi",
- "anydb_tenant_spi",
- "hlc_clock",
- "thiserror",
-]
-
-[[package]]
 name = "anydb_worker_trigger"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
+ "anydb_spi_worker",
  "anydb_sys_table",
- "anydb_tenant_spi",
  "anydb_worker_host",
- "anydb_worker_spi",
  "hio",
  "hlc_clock",
  "icode",
@@ -1658,7 +1658,7 @@ dependencies = [
 name = "anydb_worker_workerd"
 version = "0.1.0"
 dependencies = [
- "anydb_worker_spi",
+ "anydb_spi_worker",
  "hio",
  "ihash",
  "libc",

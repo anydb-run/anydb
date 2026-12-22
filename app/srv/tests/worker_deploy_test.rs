@@ -1,6 +1,6 @@
 #![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 
-use anydb_kv_mock::spi::MemKvStore;
+use anydb_mock_kv::spi::MemKvStore;
 use anydb_srv::worker_deploy::WorkerDeployService;
 
 #[test]

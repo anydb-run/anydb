@@ -15,6 +15,6 @@ workspace = true
 
 [dependencies]
 anydb_cluster_topo.workspace = true
-anydb_obj_api.workspace = true
+anydb_spi_obj.workspace = true
 memento_hash.workspace = true
 thiserror.workspace = true

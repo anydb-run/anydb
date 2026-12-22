@@ -1,0 +1,22 @@
+[package]
+name = "anydb_spi_obj"
+description = "Object storage contracts, exact range reads and EpochFence primitives for anydb"
+keywords = ["object-storage", "range-read", "epoch-fence", "spi"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+ihash.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hio.workspace = true

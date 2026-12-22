@@ -7,8 +7,8 @@ use anydb_catalog::IndexState;
 use anydb_index::{
   Error, Handle, IndexEntry, IndexSpec, Maintainer, Row, ScalarValue, write_reorg_batch,
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

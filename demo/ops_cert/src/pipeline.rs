@@ -3,17 +3,17 @@
 use std::{cell::RefCell, rc::Rc, slice::from_ref};
 
 use anydb_cron_sched::{KvCronStore, ShardCronSched, TickStats};
-use anydb_cron_spi::{CronAction, CronErr, CronJobMeta, CronResult, CronTarget};
-use anydb_obj_api::MemObjStore;
+use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronTarget};
+use anydb_spi_obj::MemObjStore;
+use anydb_spi_worker::{
+  BucketBindingSpec, DbBindingSpec, EnvVarPair, FnPath, ScheduledEvent, TriggerEvent,
+  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
+};
 use anydb_worker_deploy::{
   BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest,
   WorkerDeployer,
 };
 use anydb_worker_host::{KvErrorSink, ObjHostAdapter};
-use anydb_worker_spi::{
-  BucketBindingSpec, DbBindingSpec, EnvVarPair, FnPath, ScheduledEvent, TriggerEvent,
-  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
-};
 use anydb_worker_trigger::{DispatchStats, KvTriggerOutbox, TriggerDispatcher, WorkerInvoker};
 use hio::Runtime;
 use ihash::{HashMap, HashMapExt};
@@ -36,7 +36,10 @@ const ALERT_BUNDLE: &str = "ops/alert/notify";
 fn default_env_vars() -> Vec<EnvVarPair> {
   vec![
     (Box::from("ACME_URL"), Box::from("https://acme.mock")),
-    (Box::from("ALIYUN_API_URL"), Box::from("https://aliyun.mock")),
+    (
+      Box::from("ALIYUN_API_URL"),
+      Box::from("https://aliyun.mock"),
+    ),
     (Box::from("ALIYUN_ACCESS_KEY_ID"), Box::from("mock-ak-id")),
     (
       Box::from("ALIYUN_ACCESS_KEY_SECRET"),
@@ -130,7 +133,9 @@ impl CronTarget for EngineCronTarget {
       .borrow_mut()
       .take()
       .ok_or_else(|| CronErr::Store(Box::from("demo engine unavailable")))?;
-    let res = engine.call_scheduled(bundle, &event, self.host.as_ref()).await;
+    let res = engine
+      .call_scheduled(bundle, &event, self.host.as_ref())
+      .await;
     *self.engine.borrow_mut() = Some(engine);
     res.map_err(|e| CronErr::Store(e.to_string().into()))
   }
@@ -201,7 +206,8 @@ pub struct OpsCertDemo {
   bridge: Rc<MockExtBridge>,
   obj_store: MemObjStore,
   cron_sched: ShardCronSched<KvCronStore<MemKvStore>, EngineCronTarget, KvErrorSink<MemKvStore>>,
-  dispatcher: TriggerDispatcher<KvTriggerOutbox<MemKvStore>, EngineTriggerInvoker, KvErrorSink<MemKvStore>>,
+  dispatcher:
+    TriggerDispatcher<KvTriggerOutbox<MemKvStore>, EngineTriggerInvoker, KvErrorSink<MemKvStore>>,
 }
 
 impl OpsCertDemo {
@@ -266,12 +272,16 @@ impl OpsCertDemo {
     let bundle_map = Rc::new(bundle_map);
     let db = OpsDbState::new(DEMO_TENANT_ID, kv, outbox.clone());
     db.set_now_ms((start_sec.max(0) as u64) * 1000);
-    let scoped_obj = ObjHostAdapter::scoped(obj_store.clone(), &format!("tenant/{DEMO_TENANT_ID}"), false)
-      .map_err(|e| OpsCertErr::Obj(e.to_string().into()))?;
+    let scoped_obj = ObjHostAdapter::scoped(
+      obj_store.clone(),
+      &format!("tenant/{DEMO_TENANT_ID}"),
+      false,
+    )
+    .map_err(|e| OpsCertErr::Obj(e.to_string().into()))?;
     let bridge = Rc::new(MockExtBridge::new(bridge_io, db.clone(), scoped_obj));
     let host = Rc::new(DemoHost::new(Rc::clone(&bridge)));
-    let mut engine = PinnedEngine::new(host.as_ref())
-      .map_err(|e| OpsCertErr::Worker(e.to_string().into()))?;
+    let mut engine =
+      PinnedEngine::new(host.as_ref()).map_err(|e| OpsCertErr::Worker(e.to_string().into()))?;
     for bundle in bundle_map.values() {
       engine
         .preload(bundle)
@@ -352,10 +362,14 @@ impl OpsCertDemo {
 
   /// Reads stored object bytes from the underlying `MemObjStore` (e.g. `tenant/1/cert/example.com.pem`).
   pub fn read_obj(&self, key: &str) -> OpsCertResult<Option<Vec<u8>>> {
-    let parsed = anydb_obj_api::ObjKey::parse(key).map_err(|e| OpsCertErr::Obj(e.to_string().into()))?;
-    match self.io.block_on(anydb_obj_api::ObjStore::get(&self.obj_store, &parsed)) {
+    let parsed =
+      anydb_spi_obj::ObjKey::parse(key).map_err(|e| OpsCertErr::Obj(e.to_string().into()))?;
+    match self
+      .io
+      .block_on(anydb_spi_obj::ObjStore::get(&self.obj_store, &parsed))
+    {
       Ok(bytes) => Ok(Some(bytes)),
-      Err(anydb_obj_api::ObjErr::NotFound) => Ok(None),
+      Err(anydb_spi_obj::ObjErr::NotFound) => Ok(None),
       Err(e) => Err(OpsCertErr::Obj(e.to_string().into())),
     }
   }

@@ -4,7 +4,7 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{gin::ShardedGin, key::GinConfig, store::KvGinStore};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::*;

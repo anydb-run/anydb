@@ -9,7 +9,7 @@ use anydb_cli::{
   wire::{ClientCfg, PgClient},
 };
 use anydb_engine_spi::RawConn;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_net::{CancelRegistry, NetListener, Shutdown};
 use anydb_pg_engine::{PgOrgAuth, cluster::LocalAbortHook};
 use anydb_pg_net::{NetCfg, PgStream, StreamCfg, dial};

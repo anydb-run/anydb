@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   HeaderItem, ObjCall, ObjCallRes, ObjGetOpt, ObjGetRes, SocketStream, SqlVal, TriggerEvent,
   TriggerOutcome, WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
 };
@@ -87,9 +87,7 @@ async fn push_server_tcp<H: WorkerHost>(
   let mut stream = host
     .connect_tls(peer_host, port, Duration::from_secs(10))
     .await?;
-  stream
-    .write_all(&payload, Duration::from_secs(10))
-    .await?;
+  stream.write_all(&payload, Duration::from_secs(10)).await?;
   let reply = stream.read(4096, Duration::from_secs(10)).await?;
   if !reply.starts_with(b"ACK:") {
     return Err(WorkerErr::Engine(
@@ -99,11 +97,7 @@ async fn push_server_tcp<H: WorkerHost>(
   Ok(())
 }
 
-async fn aliyun_call<H: WorkerHost>(
-  host: &H,
-  path: &str,
-  body: Vec<u8>,
-) -> WorkerResult<()> {
+async fn aliyun_call<H: WorkerHost>(host: &H, path: &str, body: Vec<u8>) -> WorkerResult<()> {
   let res = host
     .fetch(
       WorkerReq {
@@ -189,9 +183,7 @@ pub async fn cert_dispatch<H: WorkerHost>(
     )
     .await?
   {
-    ObjCallRes::Get(ObjGetRes::Body(body)) => {
-      String::from_utf8_lossy(&body.data).into_owned()
-    }
+    ObjCallRes::Get(ObjGetRes::Body(body)) => String::from_utf8_lossy(&body.data).into_owned(),
     _ => crt_pem,
   };
   let target_li = sql_all(

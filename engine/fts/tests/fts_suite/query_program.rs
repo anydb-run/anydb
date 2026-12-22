@@ -2,7 +2,7 @@
 
 use anydb_base::{SQLSTATE_SYNTAX_ERROR, TimeoutBudget};
 use anydb_fts::{error::Error, gin::query::EvalOp, store::KvGinStore};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::{TestError, begin, gin};

@@ -26,16 +26,16 @@ workspace = true
 [dependencies]
 ordkey = "0.1.0"
 
-[dependencies.anydb_kv_spi]
+[dependencies.anydb_spi_kv]
 workspace = true
 
-[dependencies.anydb_obj_api]
+[dependencies.anydb_spi_obj]
 workspace = true
 
 [dependencies.anydb_sys_table]
 workspace = true
 
-[dependencies.anydb_tenant_spi]
+[dependencies.anydb_spi_tenant]
 workspace = true
 
 [dependencies.drs_kdf]
@@ -60,5 +60,5 @@ workspace = true
 workspace = true
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 anydb_tenant.workspace = true

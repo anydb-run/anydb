@@ -7,7 +7,7 @@
 //! actually locked enter the serializable read set.
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, LockWaitPolicy};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockWaitPolicy};
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt, HashSet};
 

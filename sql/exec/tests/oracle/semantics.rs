@@ -12,7 +12,7 @@ use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LeafBuilder, MergeActionSpec, MergeCfg, MergeExec,
   MergeWhen, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_ORG_ID, PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,

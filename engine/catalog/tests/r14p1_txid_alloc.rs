@@ -7,7 +7,7 @@ use anydb_catalog::{
   AUTOID_KIND_TXID, Catalog, Error, FIRST_NORMAL_TXID, TXID_BATCH_SIZE, TXID_WATERMARK_LEN,
   TxIdAllocator, TxIdWatermark, parse_autoid_key, txid_watermark_key,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::{MockRuntime, spawn_local};
 use ihash::HashSet;
 

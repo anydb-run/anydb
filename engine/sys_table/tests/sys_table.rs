@@ -4,14 +4,14 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_kv_mock::MemKvStore;
-use anydb_kv_spi::{CdcEvent, CdcOp};
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::{CdcEvent, CdcOp};
 use anydb_sys_table::{
   CdcInvalidation, IndexDef, IndexEntry, PutReq, SysRecordTable, WritePolicy, decode_tenant_key,
   global_entry_key, project_cdc_batch, tenant_index_key, tenant_main_prefix, tenant_row_key,
   tenant_shard_prefix,
 };
-use anydb_tenant_spi::{SysScanReq, SysTableId, TenantId};
+use anydb_spi_tenant::{SysScanReq, SysTableId, TenantId};
 use ordkey::KeyEncoder;
 
 fn block_on<F: Future>(fut: F) -> F::Output {

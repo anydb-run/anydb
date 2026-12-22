@@ -9,7 +9,7 @@ use anydb_catalog::{
   gc_task_quarantine_key,
 };
 use anydb_ddl::{Error as DdlError, GcBound, GcLeaseStamp, GcQueue, GcRoute, GcTask, table_range};
-use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;

@@ -1,7 +1,7 @@
 //! Connection lease trait implementation backed by storage fences.
 
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 
 use super::{
   node_lease::node_expire_of,

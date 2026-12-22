@@ -7,7 +7,7 @@ use anydb_catalog::{
   FIRST_USER_OID, SchemaDiffKind, TableExtList, TableMeta, autoid_key, db_key, gc_task_open_key,
   meta_name_key, obj_key, oid_key, schema_key,
 };
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_store::ssi_table_range;
 use hio::maybe_yield;
 use hio_sync::AbortToken;

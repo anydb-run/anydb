@@ -14,8 +14,8 @@ use std::{collections::BTreeMap, rc::Rc};
 use anydb_base::{EngineKind, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
 use anydb_engine_spi::ChangeOp;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{
   KeyRange, KvErr, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem,
   WriteOp,
 };

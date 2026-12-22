@@ -6,7 +6,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_api::{ChecksumAlg, Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{ChecksumAlg, Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
 use hio::{Runtime, spawn_local};
 

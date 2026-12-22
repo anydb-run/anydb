@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{SequenceCall, SequenceCallKind};
 use anydb_sql_dialect::SqlDialect;
 use ihash::HashMap;

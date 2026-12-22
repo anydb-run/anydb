@@ -10,7 +10,7 @@ use anydb_exec::{
   MAX_BLOOM_KEY_CNT, PhysExec, Predicate, RuntimeFilter, ScalarExpr, SpillBackend, SpillManager,
   ValuesExec, canonical_hash, probe_blob,
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use bigdecimal::BigDecimal;
 use hio::Runtime;

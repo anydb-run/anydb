@@ -7,7 +7,7 @@ use anydb_catalog::{
   Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, is_table_lock_key,
   parse_table_lock_holder_key, table_lock_holder_key, table_lock_holder_prefix,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

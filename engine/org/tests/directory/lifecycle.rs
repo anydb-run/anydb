@@ -10,7 +10,7 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget,
   TimeoutCeiling,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
   DbCleanupBatch, DbEngine, DbInstall, DbRename, DbRequest, DbResourceState, DbResourceVisibility,
   DbRetireSpi, DbRetireTarget, EnabledEngineSet, EngineBootstrapReq, Error, InstallFuture, OrgRole,

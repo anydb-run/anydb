@@ -17,7 +17,7 @@ use anydb_base::{
   OrgId, TimeoutBudget,
 };
 use anydb_catalog::NodeLeaseWatch;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_sync::{WatchTx, watch};
 
 use crate::{

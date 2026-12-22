@@ -14,7 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_obj_api.workspace = true
+anydb_spi_obj.workspace = true
 crc32fast.workspace = true
 eliasfano = "0.1.1"
 hio = { workspace = true, features = ["fs"] }

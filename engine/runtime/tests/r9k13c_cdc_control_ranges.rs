@@ -10,7 +10,7 @@ use anydb_catalog::{
   table_boundary,
 };
 use anydb_cdc::{CdcPipeline, InvalidationKey};
-use anydb_kv_spi::{CdcEvent, CdcOp, CdcSource, KvErr};
+use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvErr};
 use anydb_runtime::runtime::{coalesce_batch_invalidation_li, sys_meta_cfg};
 use hio::Runtime;
 use hlc_clock::HlcTs;

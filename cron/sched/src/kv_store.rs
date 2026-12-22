@@ -2,11 +2,11 @@
 
 use std::str;
 
-use anydb_cron_spi::{
+use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronRunStatus, CronStore,
 };
-use anydb_kv_spi::{KeyRange, KvErr, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_worker_spi::FnPath;
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_worker::FnPath;
 use serde::{Deserialize, Serialize};
 
 const JOB_PREFIX: &str = "cron/job/";

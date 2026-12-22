@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anydb_kv_compact_spi::{CompactErr, CompactResult, SstId};
-use anydb_obj_api::ObjKey;
+use anydb_spi_obj::ObjKey;
 use crc32fast::Hasher as Crc32;
 
 /// Four-byte format magic for SST objects.

@@ -12,7 +12,7 @@ use anydb_kv_rpc::{
   IDEM_DONE_OK, KvLocalStore, KvPutReq, KvRpcClient, KvRpcErr, KvRpcServer, KvScanItem, KvScanReq,
   M_PUT, SVC_KV,
 };
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::{ERR_DEADLINE_EXCEEDED, MsgKind, RpcClient, RpcFrame, encode_msg, read_frame, write_frame};

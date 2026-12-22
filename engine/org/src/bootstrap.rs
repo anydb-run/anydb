@@ -10,7 +10,7 @@ use anydb_base::{
   AuthCredential, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
   Tso,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_ctrl::ExpBackoff;
 use hio_exec::sleep;
 use hipstr::LocalHipStr;

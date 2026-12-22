@@ -14,8 +14,8 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::{Handle, ScalarValue};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 

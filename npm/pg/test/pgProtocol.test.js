@@ -29,6 +29,8 @@ import {
   paramEncode,
   OID_BYTEA,
   OID_INT4,
+  OID_INT8,
+  OID_FLOAT8,
   OID_TEXT,
   FMT_BINARY,
   FMT_TEXT
@@ -62,11 +64,128 @@ import {
   FS_AUTH_SCRAM,
   FS_AUTH_MD5,
   FS_AUTH_CLEARTEXT,
+  FS_AUTH_OK,
+  FS_AUTH_GSS,
   FS_SSL_REQUIRED,
   FS_SEND_SPLIT,
   FS_FAIL_SQL,
   fakePgServerStart
 } from './fakePgServer.js'
+
+const localConnOpen = (server, ssl_mode = 0) =>
+  pgConnOpen(sockNodeConnect, [
+    [PG_OPT_HOST, '127.0.0.1'],
+    [PG_OPT_PORT, server.port],
+    [PG_OPT_USER, 'postgres'],
+    [PG_OPT_PASSWORD, 'secret'],
+    [PG_OPT_DATABASE, 'app'],
+    [PG_OPT_SSL, ssl_mode]
+  ])
+
+// One-day self-signed certificate for CN=localhost: the key, the certificate
+// and a cleanup callback for the temporary directory.
+const selfSignedCertCreate = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'anydb-pg-tls-'))
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      join(dir, 'key.pem'),
+      '-out',
+      join(dir, 'cert.pem'),
+      '-days',
+      '1',
+      '-subj',
+      '/CN=localhost'
+    ],
+    { stdio: 'ignore' }
+  )
+  return [
+    readFileSync(join(dir, 'key.pem'), 'utf8'),
+    readFileSync(join(dir, 'cert.pem'), 'utf8'),
+    () => rmSync(dir, { recursive: true, force: true })
+  ]
+}
+
+const tlsConnOpen = (server, host, ca = undefined) =>
+  pgConnOpen(sockNodeConnect, [
+    [PG_OPT_HOST, host],
+    [PG_OPT_PORT, server.port],
+    [PG_OPT_USER, 'postgres'],
+    [PG_OPT_PASSWORD, 'secret'],
+    [PG_OPT_SSL, SSL_REQUIRE],
+    ...(ca === undefined ? [] : [[PG_OPT_CA, ca]])
+  ])
+
+test('number parameters bind as int4, then int8 up to the safe range, then float8', () => {
+  const bind = (val) => {
+      const [oid, fmt, bytes] = paramEncode(val)
+      return [oid, fmt, bytes === null ? null : utf8Dec.decode(bytes)]
+    },
+    edge_li = [
+      [0, OID_INT4, '0'],
+      [2147483647, OID_INT4, '2147483647'],
+      [-2147483648, OID_INT4, '-2147483648'],
+      [2147483648, OID_INT8, '2147483648'],
+      [-2147483649, OID_INT8, '-2147483649'],
+      [9007199254740991, OID_INT8, '9007199254740991'],
+      [-9007199254740991, OID_INT8, '-9007199254740991'],
+      [9007199254740992, OID_FLOAT8, '9007199254740992'],
+      [1.5, OID_FLOAT8, '1.5'],
+      [1e21, OID_FLOAT8, '1e+21']
+    ]
+  edge_li.forEach(([val, oid, text]) =>
+    expect(bind(val)).toEqual([oid, FMT_TEXT, text])
+  )
+})
+
+test('integers past int4 travel as int8 parameter OIDs on the wire', async () => {
+  const server = await fakePgServerStart([FS_AUTH_SCRAM])
+  try {
+    const conn = await localConnOpen(server)
+    await conn[CONN_EXTENDED]('SELECT $1, $2, $3', [1, 2147483648, 2.5])
+    const parse_entry = server.log_li
+        .filter((item) => item[0] === 'parse')
+        .pop(),
+      bind_entry = server.log_li.filter((item) => item[0] === 'bind').pop()
+    expect(parse_entry[2]).toEqual([OID_INT4, OID_INT8, OID_FLOAT8])
+    expect(bind_entry[2]).toEqual(
+      ['1', '2147483648', '2.5'].map((text) => hexEnc(utf8Enc.encode(text)))
+    )
+    await conn[CONN_CLOSE]()
+  } finally {
+    await server.close()
+  }
+})
+
+test('a rejected authentication method fails the handshake and closes the socket', async () => {
+  const server = await fakePgServerStart([FS_AUTH_GSS])
+  try {
+    await expect(localConnOpen(server)).rejects.toThrow(
+      'unsupported authentication method'
+    )
+    expect(await server.connClosedWait()).toBe(true)
+  } finally {
+    await server.close()
+  }
+})
+
+test('a refused TLS requirement fails the handshake and closes the socket', async () => {
+  const server = await fakePgServerStart([FS_AUTH_OK])
+  try {
+    await expect(localConnOpen(server, SSL_REQUIRE)).rejects.toThrow(
+      'postgres server refused TLS'
+    )
+    expect(await server.connClosedWait()).toBe(true)
+  } finally {
+    await server.close()
+  }
+})
 
 test('MD5, base64, SCRAM helpers and type codecs match PostgreSQL semantics', async () => {
   expect(
@@ -214,46 +333,38 @@ test('MD5 and cleartext auth paths are accepted', async () => {
 })
 
 test('STARTTLS upgrades the socket before StartupMessage', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'anydb-pg-tls-'))
+  const [key, cert, cleanup] = selfSignedCertCreate()
   try {
-    execFileSync(
-      'openssl',
-      [
-        'req',
-        '-x509',
-        '-newkey',
-        'rsa:2048',
-        '-nodes',
-        '-keyout',
-        join(dir, 'key.pem'),
-        '-out',
-        join(dir, 'cert.pem'),
-        '-days',
-        '1',
-        '-subj',
-        '/CN=localhost'
-      ],
-      { stdio: 'ignore' }
-    )
-    const key = readFileSync(join(dir, 'key.pem'), 'utf8'),
-      cert = readFileSync(join(dir, 'cert.pem'), 'utf8'),
-      server = await fakePgServerStart([
-        FS_SSL_REQUIRED,
-        ['key', key],
-        ['cert', cert]
-      ])
-    const conn = await pgConnOpen(sockNodeConnect, [
-      [PG_OPT_HOST, 'localhost'],
-      [PG_OPT_PORT, server.port],
-      [PG_OPT_USER, 'postgres'],
-      [PG_OPT_PASSWORD, 'secret'],
-      [PG_OPT_SSL, SSL_REQUIRE],
-      [PG_OPT_CA, cert]
+    const server = await fakePgServerStart([
+      FS_SSL_REQUIRED,
+      ['key', key],
+      ['cert', cert]
     ])
+    const conn = await tlsConnOpen(server, 'localhost', cert)
     expect(server.log_li[0][0]).toBe('startup')
     await conn[CONN_CLOSE]()
     await server.close()
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    cleanup()
+  }
+})
+
+test('a failed STARTTLS upgrade fails the handshake promptly', async () => {
+  const [key, cert, cleanup] = selfSignedCertCreate()
+  try {
+    const server = await fakePgServerStart([
+      FS_SSL_REQUIRED,
+      ['key', key],
+      ['cert', cert]
+    ])
+    // The certificate only covers localhost, so trusting it while dialling the
+    // loopback address fails name verification after the server said yes.
+    await expect(tlsConnOpen(server, '127.0.0.1', cert)).rejects.toThrow(
+      'socket connect failed'
+    )
+    expect(await server.connClosedWait()).toBe(true)
+    await server.close()
+  } finally {
+    cleanup()
   }
 })

@@ -178,86 +178,115 @@ export const pgConnOpen = async (connect_fn, opt_li) => {
     await sock[SOCK_WRITE](bytes)
   }
 
-  if (ssl_mode !== SSL_DISABLE) {
-    await writeBytes(sslRequestEncode())
-    const reply = await readByte()
-    if (reply === 0x53) {
-      await sock[SOCK_START_TLS](host)
-    } else if (reply === 0x4e) {
-      if (ssl_mode === SSL_REQUIRE)
-        throw pgErr(ERR_TLS, 'postgres server refused TLS')
-    } else {
-      throw pgErr(ERR_PROTOCOL, 'unexpected SSLRequest reply byte ' + reply)
+  // Half-close first so the peer sees EOF rather than a reset, then destroy.
+  const sockClose = async () => {
+    if (!sock_closed) {
+      try {
+        await sock[SOCK_END]()
+      } catch {}
+    }
+    try {
+      await sock[SOCK_CLOSE]()
+    } catch {}
+  }
+
+  const startupRun = async () => {
+    if (ssl_mode !== SSL_DISABLE) {
+      await writeBytes(sslRequestEncode())
+      const reply = await readByte()
+      if (reply === 0x53) {
+        await sock[SOCK_START_TLS](host)
+      } else if (reply === 0x4e) {
+        if (ssl_mode === SSL_REQUIRE)
+          throw pgErr(ERR_TLS, 'postgres server refused TLS')
+      } else {
+        throw pgErr(ERR_PROTOCOL, 'unexpected SSLRequest reply byte ' + reply)
+      }
+    }
+
+    const startup_param_li = [
+      ['user', user],
+      ['database', database],
+      ['client_encoding', 'UTF8']
+    ]
+    if (application) startup_param_li.push(['application_name', application])
+    await writeBytes(startupEncode(startup_param_li))
+
+    let auth_ok = false,
+      scram_bare = '',
+      scram_nonce = '',
+      scram_expected_sig = '',
+      scram_verified = false
+
+    while (true) {
+      const [type, body] = await readMsg()
+      if (type === MSG_AUTHENTICATION) {
+        const [auth_code, extra] = authDecode(body)
+        if (auth_code === AUTH_OK) {
+          if (scram_expected_sig && !scram_verified)
+            throw pgErr(
+              ERR_AUTH,
+              'server completed authentication without SCRAM proof'
+            )
+          auth_ok = true
+        } else if (auth_code === AUTH_CLEARTEXT) {
+          await writeBytes(passwordEncode(cleartextPasswordGet(password)))
+        } else if (auth_code === AUTH_MD5) {
+          await writeBytes(
+            passwordEncode(md5PasswordCreate(user, password, extra))
+          )
+        } else if (auth_code === AUTH_SASL) {
+          if (!extra.includes('SCRAM-SHA-256'))
+            throw pgErr(ERR_AUTH, 'server offered no supported SASL mechanism')
+          scram_nonce = scramNonceCreate()
+          const [bare, full] = scramFirstCreate(scram_nonce)
+          scram_bare = bare
+          await writeBytes(saslInitialEncode('SCRAM-SHA-256', full))
+        } else if (auth_code === AUTH_SASL_CONTINUE) {
+          const [client_final, server_sig] = await scramContinue(
+            password,
+            scram_bare,
+            utf8Dec.decode(extra),
+            'n,,',
+            scram_nonce
+          )
+          scram_expected_sig = server_sig
+          await writeBytes(saslResponseEncode(client_final))
+        } else if (auth_code === AUTH_SASL_FINAL) {
+          scramVerify(utf8Dec.decode(extra), scram_expected_sig)
+          scram_verified = true
+        } else {
+          throw pgErr(
+            ERR_AUTH,
+            'unsupported authentication method ' + auth_code
+          )
+        }
+      } else if (
+        type === MSG_PARAMETER_STATUS ||
+        type === MSG_BACKEND_KEY_DATA
+      ) {
+        continue
+      } else if (type === MSG_NOTICE_RESPONSE) {
+        continue
+      } else if (type === MSG_ERROR_RESPONSE) {
+        throw errorFromBody(body)
+      } else if (type === MSG_READY_FOR_QUERY) {
+        if (!auth_ok)
+          throw pgErr(ERR_AUTH, 'ready for query before authentication')
+        break
+      } else {
+        throw pgErr(ERR_PROTOCOL, 'unexpected startup message type ' + type)
+      }
     }
   }
 
-  const startup_param_li = [
-    ['user', user],
-    ['database', database],
-    ['client_encoding', 'UTF8']
-  ]
-  if (application) startup_param_li.push(['application_name', application])
-  await writeBytes(startupEncode(startup_param_li))
-
-  let auth_ok = false,
-    scram_bare = '',
-    scram_nonce = '',
-    scram_expected_sig = '',
-    scram_verified = false
-
-  while (true) {
-    const [type, body] = await readMsg()
-    if (type === MSG_AUTHENTICATION) {
-      const [auth_code, extra] = authDecode(body)
-      if (auth_code === AUTH_OK) {
-        if (scram_expected_sig && !scram_verified)
-          throw pgErr(
-            ERR_AUTH,
-            'server completed authentication without SCRAM proof'
-          )
-        auth_ok = true
-      } else if (auth_code === AUTH_CLEARTEXT) {
-        await writeBytes(passwordEncode(cleartextPasswordGet(password)))
-      } else if (auth_code === AUTH_MD5) {
-        await writeBytes(
-          passwordEncode(md5PasswordCreate(user, password, extra))
-        )
-      } else if (auth_code === AUTH_SASL) {
-        if (!extra.includes('SCRAM-SHA-256'))
-          throw pgErr(ERR_AUTH, 'server offered no supported SASL mechanism')
-        scram_nonce = scramNonceCreate()
-        const [bare, full] = scramFirstCreate(scram_nonce)
-        scram_bare = bare
-        await writeBytes(saslInitialEncode('SCRAM-SHA-256', full))
-      } else if (auth_code === AUTH_SASL_CONTINUE) {
-        const [client_final, server_sig] = await scramContinue(
-          password,
-          scram_bare,
-          utf8Dec.decode(extra),
-          'n,,',
-          scram_nonce
-        )
-        scram_expected_sig = server_sig
-        await writeBytes(saslResponseEncode(client_final))
-      } else if (auth_code === AUTH_SASL_FINAL) {
-        scramVerify(utf8Dec.decode(extra), scram_expected_sig)
-        scram_verified = true
-      } else {
-        throw pgErr(ERR_AUTH, 'unsupported authentication method ' + auth_code)
-      }
-    } else if (type === MSG_PARAMETER_STATUS || type === MSG_BACKEND_KEY_DATA) {
-      continue
-    } else if (type === MSG_NOTICE_RESPONSE) {
-      continue
-    } else if (type === MSG_ERROR_RESPONSE) {
-      throw errorFromBody(body)
-    } else if (type === MSG_READY_FOR_QUERY) {
-      if (!auth_ok)
-        throw pgErr(ERR_AUTH, 'ready for query before authentication')
-      break
-    } else {
-      throw pgErr(ERR_PROTOCOL, 'unexpected startup message type ' + type)
-    }
+  // A failed handshake leaves no session to terminate, and the transport
+  // still has to go away: the server keeps waiting on several of these paths.
+  try {
+    await startupRun()
+  } catch (err) {
+    await sockClose()
+    throw err
   }
 
   const simpleRun = async (sql) => {
@@ -389,13 +418,8 @@ export const pgConnOpen = async (connect_fn, opt_li) => {
       try {
         await sock[SOCK_WRITE](terminateEncode())
       } catch {}
-      try {
-        await sock[SOCK_END]()
-      } catch {}
     }
-    try {
-      await sock[SOCK_CLOSE]()
-    } catch {}
+    await sockClose()
   }
 
   return [extended, simple, batch, close]

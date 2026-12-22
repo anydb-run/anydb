@@ -9,7 +9,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::{Error as CdcError, kv_err_is_retryable, kv_err_timeout_kind};
 use anydb_index::Error as IndexError;
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_store::{Error as StoreError, index_range};
 use hio_sync::AbortToken;
 

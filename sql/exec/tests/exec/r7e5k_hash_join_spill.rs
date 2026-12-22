@@ -1,7 +1,7 @@
 //! r7e5k: spilled hash-join regressions for duplicate keys, NULLs and residuals.
 
 use std::{env, error, fs, process, rc::Rc};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{

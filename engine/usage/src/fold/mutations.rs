@@ -2,7 +2,7 @@
 
 use anydb_base::{MetaUsageDelta, RawUsageDelta, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, CatalogOp};
-use anydb_kv_spi::{KvTxn, WriteCond};
+use anydb_spi_kv::{KvTxn, WriteCond};
 use ihash::{HashMap, HashSet};
 
 use super::{KvPair, MetaRow, RawRow, SpaceDelta, TOMBSTONE_RETENTION_HOURS, Traffic};

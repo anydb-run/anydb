@@ -6,7 +6,7 @@
 //! - `AggregateExec` single-integer/date hash aggregate fast path (`q18`-style)
 
 use std::{cell::RefCell, env, error, fs, path::PathBuf, process, rc::Rc};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{

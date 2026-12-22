@@ -7,7 +7,7 @@ use anydb_kv_format::{
   DataBlock, EntryKind, FOOTER_LEN, Manifest, SstFilterRef, SstFooter, SstIndexRef, SstMeta, WalOp,
   WalRecord, try_encode_manifest,
 };
-use anydb_obj_api::{Epoch, ObjKey, ObjListPaginated, ObjStore};
+use anydb_spi_obj::{Epoch, ObjKey, ObjListPaginated, ObjStore};
 use hio_cache::{BlockKind, CacheStats};
 
 use crate::{

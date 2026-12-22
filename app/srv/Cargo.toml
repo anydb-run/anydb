@@ -17,7 +17,7 @@ workspace = true
 default = ["builtin_all", "pg_abi", "dns", "mail_send"]
 all = ["builtin_all", "pg_abi", "dns", "mail_send"]
 dns = [
-  "dep:anydb_tenant_spi",
+  "dep:anydb_spi_tenant",
   "dep:anydb_dns_core",
   "dep:anydb_dns_server",
   "dep:anydb_dns_verify"
@@ -27,7 +27,7 @@ mail_send = [
   "dep:anydb_mail_core",
   "dep:anydb_mail_server",
   "dep:anydb_sys_table",
-  "dep:anydb_obj_api",
+  "dep:anydb_spi_obj",
   "dep:hio_smtp"
 ]
 builtin_all = [
@@ -53,27 +53,27 @@ hstore = ["anydb/hstore", "anydb_plugin/hstore"]
 pgext = ["anydb/pgext", "anydb_plugin/pgext"]
 worker_workerd = [
   "dep:anydb_worker_workerd",
-  "dep:anydb_worker_spi",
-  "dep:anydb_obj_api",
+  "dep:anydb_spi_worker",
+  "dep:anydb_spi_obj",
   "dep:anydb_worker_host",
   "dep:hipstr",
   "dep:anydb_worker_deploy",
   "dep:anydb_worker_trigger",
-  "dep:anydb_cron_spi",
+  "dep:anydb_spi_cron",
   "dep:anydb_cron_sched",
   "dep:anydb_tenant",
-  "dep:anydb_tenant_spi",
+  "dep:anydb_spi_tenant",
   "dep:sonic-rs"
 ]
 worker_mock = [
-  "dep:anydb_worker_spi",
-  "dep:anydb_obj_api",
+  "dep:anydb_spi_worker",
+  "dep:anydb_spi_obj",
   "dep:anydb_worker_host",
   "dep:hipstr",
   "dep:anydb_worker_deploy",
   "dep:anydb_cron_sched",
   "dep:anydb_tenant",
-  "dep:anydb_tenant_spi",
+  "dep:anydb_spi_tenant",
   "dep:sonic-rs"
 ]
 
@@ -109,7 +109,7 @@ thiserror.workspace = true
 hio_ctrl = "0.1.1"
 hio_conn = "0.1.2"
 anydb_pg_engine.workspace = true
-anydb_tenant_spi = { workspace = true, optional = true }
+anydb_spi_tenant = { workspace = true, optional = true }
 anydb_tenant = { workspace = true, optional = true }
 anydb_dns_core = { workspace = true, optional = true }
 anydb_dns_server = { workspace = true, optional = true }
@@ -118,15 +118,15 @@ anydb_mail_core = { workspace = true, optional = true }
 anydb_mail_server = { workspace = true, optional = true }
 anydb_sys_table = { workspace = true, optional = true }
 anydb_runtime.workspace = true
-anydb_kv_spi.workspace = true
-anydb_worker_spi = { workspace = true, optional = true }
-anydb_obj_api = { workspace = true, optional = true }
+anydb_spi_kv.workspace = true
+anydb_spi_worker = { workspace = true, optional = true }
+anydb_spi_obj = { workspace = true, optional = true }
 hio_smtp = { version = "0.1.0", optional = true }
 anydb_worker_host = { workspace = true, optional = true }
 hipstr = { workspace = true, optional = true }
 anydb_worker_deploy = { workspace = true, optional = true }
 anydb_worker_trigger = { workspace = true, optional = true }
-anydb_cron_spi = { workspace = true, optional = true }
+anydb_spi_cron = { workspace = true, optional = true }
 anydb_cron_sched = { workspace = true, optional = true }
 sonic-rs = { workspace = true, optional = true }
 anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
@@ -139,12 +139,12 @@ hio = { workspace = true, features = ["net", "signal", "ext", "http1", "srv"] }
 [dev-dependencies]
 anydb_cli.workspace = true
 anydb_tenant.workspace = true
-anydb_tenant_spi.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_obj_s3 = { path = "../../obj/s3" }
 anydb_sys_table.workspace = true
 icode.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 anydb_pg_proto.workspace = true
 anydb_pg_repl.workspace = true
 anydb_runtime_mock.workspace = true

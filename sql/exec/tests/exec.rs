@@ -27,7 +27,7 @@ use anydb_exec::{
   cmp_row, datum_text, encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};

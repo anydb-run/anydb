@@ -3,11 +3,11 @@
 use std::{collections::BTreeMap, mem, time::Instant};
 
 use anydb_kv_format::WalOp;
-use anydb_kv_spi::{
+use anydb_spi_kv::{
   CommitMode, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvTxn, LockMode, LockWaitPolicy,
   WriteCond, WriteOp,
 };
-use anydb_obj_api::ObjStore;
+use anydb_spi_obj::ObjStore;
 use hlc_clock::{HlcTs, SysWallClock, WallClock};
 
 use super::{LsmKvStore, check_deadline, lock_mgr::LockReq, map_lsm_err};

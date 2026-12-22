@@ -18,7 +18,7 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
-use anydb_kv_spi::{CdcSource, KvStore};
+use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_org::{
   OrgInvalidation, OrgInvalidationTarget, OrgMetaRow, OrgStream, is_org_meta_row_key, parse_org_key,
 };

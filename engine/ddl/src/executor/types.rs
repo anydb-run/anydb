@@ -8,7 +8,7 @@ use anydb_catalog::{
   IndexMeta, IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key,
   oid_value,
 };
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_store::{TableStore, decode_row, index_range};
 use anydb_tuple::RowKeyAad;
 use hio_sync::{AbortSource, AbortToken};

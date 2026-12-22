@@ -2,7 +2,7 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 
 /// Monotonic identifier assigned to one compaction job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

@@ -16,8 +16,8 @@ use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, Error, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, MetaObject,
   ReplicaIdentity, TableExtList, TableMeta, db_key, schema_key,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   WriteCond, WriteItem,
 };

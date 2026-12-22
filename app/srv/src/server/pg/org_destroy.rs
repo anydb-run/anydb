@@ -11,12 +11,12 @@ use std::rc::Rc;
 
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_engine_spi::{OrgDestroyError, OrgDestroySpi};
-use anydb_kv_spi::KvStore;
 use anydb_org::{
   DbCleanupBatch, DbRetireError, DbRetireSpi, DbRetireTarget, register_db_retire_handler,
   register_org_destroy_handler,
 };
 use anydb_pg_engine::{EmbedOrgStore, EngineCtx};
+use anydb_spi_kv::KvStore;
 
 use crate::error::{Error, Result};
 

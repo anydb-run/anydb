@@ -13,10 +13,10 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_spi::KvStore;
 use anydb_net::Shutdown;
 use anydb_org::{OrgMetaRecorder, OrgStore};
 use anydb_pg_engine::EngineCtx;
+use anydb_spi_kv::KvStore;
 use hio::{Either, select, try_spawn_local_in};
 use hio_exec::sleep;
 

@@ -20,8 +20,8 @@ use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, GC_LIFE_TIME_MS, GcAdvance, GcBound, GcDrain,
   GcLeaseStamp, GcQueue, GcRoute, GcTask, SafePointPlane, SafePointSet, validate_range,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;

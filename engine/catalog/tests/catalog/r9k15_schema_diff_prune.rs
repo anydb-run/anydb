@@ -9,7 +9,7 @@ use anydb_catalog::{
   Catalog, NodeLease, SchemaDiff, SchemaDiffKind, SchemaVer, node_lease_key, schema_diff_key,
   schema_ver_key,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;

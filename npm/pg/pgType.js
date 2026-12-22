@@ -21,7 +21,18 @@ export const OID_UNKNOWN = 0,
   OID_UUID = 2950,
   OID_JSONB = 3802,
   FMT_TEXT = 0,
-  FMT_BINARY = 1
+  FMT_BINARY = 1,
+  INT4_MIN = -2147483648,
+  INT4_MAX = 2147483647
+
+// A JS number binds as int4 while it fits, so the server keeps resolving
+// int-typed functions and index comparisons the same way; larger integers stay
+// integers as int8 up to the safe range instead of degrading to float8.
+const numberOid = (val) => {
+  if (!Number.isInteger(val)) return OID_FLOAT8
+  if (val >= INT4_MIN && val <= INT4_MAX) return OID_INT4
+  return Number.isSafeInteger(val) ? OID_INT8 : OID_FLOAT8
+}
 
 export const paramEncode = (val, oid_hint = OID_UNKNOWN) => {
   if (val === null || val === undefined) return [oid_hint, FMT_TEXT, null]
@@ -45,11 +56,7 @@ export const paramEncode = (val, oid_hint = OID_UNKNOWN) => {
         FMT_TEXT,
         utf8Enc.encode(val > 0 ? 'Infinity' : '-Infinity')
       ]
-    const oid =
-      Number.isInteger(val) && val >= -2147483648 && val <= 2147483647
-        ? OID_INT4
-        : OID_FLOAT8
-    return [oid, FMT_TEXT, utf8Enc.encode(String(val))]
+    return [numberOid(val), FMT_TEXT, utf8Enc.encode(String(val))]
   }
   if (val instanceof Date)
     return [OID_TIMESTAMPTZ, FMT_TEXT, utf8Enc.encode(val.toISOString())]

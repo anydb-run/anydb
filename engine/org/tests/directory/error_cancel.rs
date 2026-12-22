@@ -16,8 +16,8 @@ use anydb_base::{
   EngineKind, Error as BaseError, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutKind,
 };
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvErr;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvErr;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, DEFAULT_NEG_CACHE_TTL_MS, Error as OrgError,
   LeaseReq, OrgCache, OrgLoader, OrgPlane, OrgSnapshot, OrgStore, worker_node_id,

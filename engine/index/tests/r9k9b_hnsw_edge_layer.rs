@@ -5,8 +5,8 @@ use std::{cell::RefCell, error, rc::Rc, time::Instant};
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 

@@ -8,7 +8,7 @@ use std::{
 
 use anydb_base::{KeyspaceId, RawUsageDelta, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::SchemaFence;
-use anydb_kv_spi::WriteCond;
+use anydb_spi_kv::WriteCond;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 

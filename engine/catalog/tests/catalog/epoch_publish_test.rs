@@ -9,7 +9,7 @@ use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaDiffKind, SchemaPublishReq, SchemaVer, SchemaVerState,
   commit_mutation_li, is_cas_conflict, schema_diff_key, schema_publish_li, schema_ver_key,
 };
-use anydb_kv_spi::{KvErr, KvStore, KvTxn};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use hio::MockRuntime;
 
 use super::support::{TestCluster, TestStore};

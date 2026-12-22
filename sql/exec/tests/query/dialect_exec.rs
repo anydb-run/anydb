@@ -9,7 +9,7 @@ use anydb_exec::{
   dialect_policy, eval_expr_env, txn_ddl_policy,
 };
 use anydb_expr::{ExprNode, FuncId};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{
   DefaultNullOrder, MariaDbDialect, NoSysView, OracleDialect, PgDialect, SqlDialect,

@@ -1,11 +1,11 @@
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_cron_sched::{KvCronStore, ShardCronSched};
-use anydb_cron_spi::{
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore, CronTarget, parse_action,
 };
-use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_worker_host::{ERROR_KEY_PREFIX, KvErrorSink};
 
 type FiredLog = Rc<RefCell<Vec<(u64, i64, bool)>>>;

@@ -23,7 +23,7 @@ use std::{
 };
 
 use anydb_base::{PgDiag, TimeoutBudget};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi};
 use hio_sync::AbortSource;

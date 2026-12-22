@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_obj_api::{ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
+use anydb_spi_obj::{ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId};
 use anydb_obj_ec::EcProfile;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -46,7 +46,7 @@ pub(crate) struct ClusterState<B, M> {
   pub(crate) endpoint_set: HashSet<Box<str>>,
   pub(crate) health_map: HashMap<Box<str>, DriveHealthTracker>,
   pub(crate) locator_map: HashMap<Box<str>, ObjLocator>,
-  pub(crate) fence_map: HashMap<Box<str>, anydb_obj_api::Epoch>,
+  pub(crate) fence_map: HashMap<Box<str>, anydb_spi_obj::Epoch>,
   pub(crate) write_cursor: u64,
   pub(crate) next_ver: u64,
 }

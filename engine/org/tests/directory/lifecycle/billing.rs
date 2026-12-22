@@ -3,8 +3,8 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, EngineKind, TimeoutBudget};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_org::{
   DbRequest, DbResourceState, DbResourceVisibility, Error, SYS_ORG, register_db_retire_handler,
 };

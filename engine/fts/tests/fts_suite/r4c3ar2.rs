@@ -8,7 +8,7 @@ use anydb_fts::{
   key::GinConfig,
   store::KvGinStore,
 };
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 
 use crate::support::{
   TestError, allocator, begin, generation_start, handle, run, scan::delta_row_li, write_at,

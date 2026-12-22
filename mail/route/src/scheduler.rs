@@ -3,8 +3,8 @@
 use anydb_mail_core::{
   MailPlane, OUTBOX_DELIVERED, OUTBOX_FAILED, OUTBOX_LEASED, OUTBOX_PENDING, OutboxRecord,
 };
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TenantId};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TenantId};
 
 use crate::error::{Error, Result};
 
@@ -65,7 +65,7 @@ fn map_scan_err(err: TableError) -> Error {
   Error::Table(err)
 }
 
-async fn scan_outbox<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+async fn scan_outbox<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   tenant: TenantId,
 ) -> Result<Vec<OutboxRecord>> {
@@ -108,7 +108,7 @@ impl MailOutboxScheduler {
   }
 
   /// Claims due tasks for this shard when the wake deadline has arrived.
-  pub async fn tick<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+  pub async fn tick<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
     &mut self,
     plane: &MailPlane<S, O>,
     tenant: TenantId,
@@ -168,7 +168,7 @@ impl MailOutboxScheduler {
   }
 
   /// Applies one delivery attempt outcome and schedules backoff when retryable.
-  pub async fn complete_attempt<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+  pub async fn complete_attempt<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
     &mut self,
     plane: &MailPlane<S, O>,
     tenant: TenantId,
@@ -211,7 +211,7 @@ impl MailOutboxScheduler {
   }
 
   /// Transfers one outbox task to another host for immediate retry.
-  pub async fn transfer_to_host<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+  pub async fn transfer_to_host<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
     &mut self,
     plane: &MailPlane<S, O>,
     tenant: TenantId,

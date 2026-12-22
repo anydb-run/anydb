@@ -1,7 +1,7 @@
 //! Stateless remote compaction worker executing jobs claimed from `.compactions`.
 
 use anydb_kv_compact_spi::{CompactResult, CompactionId, CompactionsStore, SstId};
-use anydb_obj_api::{ObjStore, PutMode};
+use anydb_spi_obj::{ObjStore, PutMode};
 
 use crate::sst::{decode_sst, encode_sst, merge_sst_li, sst_obj_key};
 

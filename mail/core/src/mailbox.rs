@@ -1,7 +1,7 @@
 //! Mail accounts, route rules, messages, attachments and outbox tasks.
 
-use anydb_obj_api::{ObjKey, ObjStore, PutMode};
-use anydb_tenant_spi::{SysScanReq, SysTableId, TenantId};
+use anydb_spi_obj::{ObjKey, ObjStore, PutMode};
+use anydb_spi_tenant::{SysScanReq, SysTableId, TenantId};
 
 use crate::{
   error::{Error, Result},
@@ -117,7 +117,7 @@ pub fn parse_mail_raw(raw: &[u8]) -> Result<mime_stream::ParsedMail> {
     .map_err(|_| Error::InvalidRow("mime finish failure"))
 }
 
-impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Creates one mail account with an insert-time 49-byte DRS KDF hash.
   pub async fn create_account(&self, req: &CreateAccountReq<'_>) -> Result<AccountRecord> {
     let tenant_id = req.tenant_id;

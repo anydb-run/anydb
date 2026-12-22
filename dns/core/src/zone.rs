@@ -1,7 +1,7 @@
 //! DNS zones, explicit records, inherited CNAME bases and cascade cleanup.
 
-use anydb_kv_spi::{WriteCond, WriteItem, WriteOp};
-use anydb_tenant_spi::{AncestorPath, SysScanReq, SysTableId, TenantId};
+use anydb_spi_kv::{WriteCond, WriteItem, WriteOp};
+use anydb_spi_tenant::{AncestorPath, SysScanReq, SysTableId, TenantId};
 
 use crate::{
   error::{Error, Result},
@@ -37,7 +37,7 @@ pub struct RecordReq<'a> {
   pub now_ms: u64,
 }
 
-impl<S: anydb_kv_spi::KvStore + Clone> DnsPlane<S> {
+impl<S: anydb_spi_kv::KvStore + Clone> DnsPlane<S> {
   /// Creates one authoritative zone with a global unique name claim.
   pub async fn create_zone(
     &self,
@@ -573,7 +573,7 @@ impl<S: anydb_kv_spi::KvStore + Clone> DnsPlane<S> {
   }
 }
 
-async fn release_global_owned<S: anydb_kv_spi::KvStore>(
+async fn release_global_owned<S: anydb_spi_kv::KvStore>(
   store: &S,
   key: &[u8],
   expected: &[u8],

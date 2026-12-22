@@ -8,7 +8,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, ChecksumHasher, Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec,
 };
 use anydb_obj_disk::{

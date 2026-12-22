@@ -12,7 +12,7 @@ use anydb_base::{
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_store::{Error as AnyDbStoreError, TxnStateTag};
 use lz4_frame::Error as FrameError;
 use thiserror::Error;

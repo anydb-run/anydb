@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_engine_spi::OrgDestroySpi;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{
   DbRequest, DbResourceState, DbResourceVisibility, DbRetirePhase, EnabledEngineSet, Error,
   register_db_retire_handler, register_org_destroy_handler, unregister_db_retire_hook,

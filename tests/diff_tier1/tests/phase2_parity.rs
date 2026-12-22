@@ -12,7 +12,7 @@ use anydb_base::{RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::auth::auth_lookup;
 use anydb_pg_proto::{AuthLookup, DecodeBuf, FormatCode, encode_datum_typed};
 use anydb_plan::rls::{RlsExpr, SecurityBarrier};

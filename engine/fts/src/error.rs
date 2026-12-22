@@ -9,7 +9,7 @@ use anydb_base::{
 };
 use anydb_fts_core::TsError;
 use anydb_index::Error as AnydbIndexError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].

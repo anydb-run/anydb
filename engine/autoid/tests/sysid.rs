@@ -9,8 +9,8 @@ use std::{
 use anydb_autoid::{AutoIdCfg, AutoIdKind, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, autoid_key, is_user_oid};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   WriteCond, WriteItem,
 };

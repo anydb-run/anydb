@@ -6,7 +6,7 @@ use std::{
   process,
   time::{SystemTime, UNIX_EPOCH},
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
 use anydb_exec::{

@@ -1,6 +1,6 @@
 //! Versioned slot metadata, tombstones, and disjoint replica key namespaces.
 
-use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
+use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
 
 /// Magic header identifying an encoded `wal_rep` slot record.
 const SLOT_MAGIC: [u8; 4] = *b"WREP";

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anydb_base::TimeoutKind;
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use hio::maybe_yield;
 use ordkey::next_key;
 

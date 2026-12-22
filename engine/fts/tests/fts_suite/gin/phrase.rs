@@ -3,7 +3,7 @@
 use anydb_base::IndexId;
 use anydb_fts::{gin::ShardedGin, key::GinConfig};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, WeightMask};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::*;

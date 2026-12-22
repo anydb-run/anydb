@@ -2,7 +2,7 @@
 
 use std::{future::Future, mem};
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   EngineId, ErrorRecord, ErrorSink, FnPath, TenantId, TriggerEvent, TriggerOutcome,
 };
 use ihash::{HashMap, HashMapExt};

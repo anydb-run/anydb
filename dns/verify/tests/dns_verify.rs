@@ -11,13 +11,13 @@ use anydb_dns_verify::{
   DIAG_DKIM, DIAG_SPF, LookupSpi, NoopVerifyEmitter, VerifyConfig, VerifyReq, parse_verify_config,
   patrol_nodes, verify_domain,
 };
-use anydb_kv_mock::MemKvStore;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::KvStore;
 use anydb_mail_core::{
   MailPlane, VERIFY_DEGRADED, VERIFY_SUSPENDED, VERIFY_VERIFIED, cname_slug, domain_global_key,
 };
-use anydb_obj_api::MemObjStore;
-use anydb_tenant_spi::{EngineId, EventEmitSpi, EventStageReq, EventTxnSink, TenantId, TriggerCtx};
+use anydb_spi_obj::MemObjStore;
+use anydb_spi_tenant::{EngineId, EventEmitSpi, EventStageReq, EventTxnSink, TenantId, TriggerCtx};
 use v6pool::Prefix64;
 
 fn block_on<F: Future>(fut: F) -> F::Output {

@@ -15,8 +15,8 @@ use anydb_ddl::{
   SafePointReq, SafePointSet,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   WriteCond, WriteItem,
 };

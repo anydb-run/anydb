@@ -7,7 +7,7 @@ use core::{
 };
 use std::path::Path;
 
-use anydb_kv_mock::MemKvStore;
+use anydb_mock_kv::MemKvStore;
 use anydb_mail_core::{
   HEALTH_DEGRADED, HEALTH_ONLINE, HostHealthRecord, MailPlane, OUTBOX_DELIVERED, OUTBOX_FAILED,
   OUTBOX_LEASED, OUTBOX_PENDING, ObjBlobRef, OutboxReq, V6_ACTIVE, V6_COOLDOWN, V6_RETIRED,
@@ -17,8 +17,8 @@ use anydb_mail_route::{
   SourceReq, apply_ip_config, complete_recovery, lease_recover, lease_retire, lease_soft_fail,
   load_ip_config, mark_host_offline, parse_ip_config, select_source,
 };
-use anydb_obj_api::MemObjStore;
-use anydb_tenant_spi::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TenantId};
+use anydb_spi_obj::MemObjStore;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TenantId};
 
 const IP_NT: &str = r#"
 host_name: c-us-01

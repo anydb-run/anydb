@@ -9,7 +9,7 @@ use std::error;
 use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::IndexState;
 use anydb_index::{Error, Handle, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 mod support;

@@ -4,8 +4,8 @@ use anydb_mail_core::{
   HEALTH_DEGRADED, HEALTH_OFFLINE, HEALTH_ONLINE, HostHealthRecord, HostIpRecord,
   IpPoolMemberRecord, MailPlane,
 };
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::TenantId;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::TenantId;
 
 use crate::{
   config::MailIpConfig,
@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// Applies one parsed `ip.nt` configuration idempotently and starts in `Degraded`.
-pub async fn apply_ip_config<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn apply_ip_config<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   root: TenantId,
   host_id: u64,
@@ -89,7 +89,7 @@ pub async fn apply_ip_config<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
 }
 
 /// Completes local self-check and PTR verification before flipping back to `Online`.
-pub async fn complete_recovery<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn complete_recovery<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   root: TenantId,
   host_id: u64,
@@ -119,7 +119,7 @@ pub async fn complete_recovery<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
 }
 
 /// Marks one node offline so v6 selection immediately skips it.
-pub async fn mark_host_offline<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn mark_host_offline<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   root: TenantId,
   host_id: u64,

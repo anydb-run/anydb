@@ -7,7 +7,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PoolId, PutMode,
   RangeSpec, SetId,
 };

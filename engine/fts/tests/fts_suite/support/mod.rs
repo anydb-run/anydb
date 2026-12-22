@@ -19,7 +19,7 @@ use anydb_fts::{
 };
 use anydb_fts_core::{TsQuery, TsVector};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 

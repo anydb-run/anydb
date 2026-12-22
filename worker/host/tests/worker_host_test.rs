@@ -5,14 +5,14 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_obj_api::MemObjStore;
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_obj::MemObjStore;
 use anydb_worker_host::{
   DbHostAdapter, ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost,
   KvErrorSink, ObjHostAdapter,
 };
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
   ObjPutMode, ObjPutOpt, ObjRange, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
 };

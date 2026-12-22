@@ -1,6 +1,6 @@
 //! O09 pool tests: CRC32/CRC32C vectors, tag-swap rejection before shard write, and degraded reads.
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, PoolId, PutMode, SetId,
 };
 use anydb_obj_ec::EcProfile;

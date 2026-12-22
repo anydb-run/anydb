@@ -3,8 +3,8 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, OrgId, RoleScope, TimeoutBudget, UserId};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvStore;
 use anydb_org::{
   DbCleanupBatch, DbEngine, DbInstall, DbRequest, DbResourceState, DbResourceVisibility,
   DbRetireSpi, DbRetireTarget, EnabledEngineSet, Error, InstallFuture, OrgStore,

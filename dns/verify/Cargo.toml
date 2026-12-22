@@ -33,16 +33,16 @@ hio_net.workspace = true
 hio_trait.workspace = true
 v6pool.workspace = true
 
-[dependencies.anydb_kv_spi]
+[dependencies.anydb_spi_kv]
 workspace = true
 
 [dependencies.anydb_mail_core]
 workspace = true
 
-[dependencies.anydb_obj_api]
+[dependencies.anydb_spi_obj]
 workspace = true
 
-[dependencies.anydb_tenant_spi]
+[dependencies.anydb_spi_tenant]
 workspace = true
 
 [dependencies.icode]
@@ -55,5 +55,5 @@ workspace = true
 workspace = true
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 anydb_mail_route.workspace = true

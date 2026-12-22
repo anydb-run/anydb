@@ -3,7 +3,7 @@
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{gc_task_key, gc_task_prefix};
 use anydb_ddl::{GcQueue, GcTask, GcTaskCtx, table_range};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_tuple::push_record_prefix;
 use hio::MockRuntime;
 use ordkey::prefix_end;

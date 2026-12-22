@@ -7,16 +7,16 @@ use core::{
 };
 use std::net::Ipv6Addr;
 
-use anydb_kv_mock::MemKvStore;
+use anydb_mock_kv::MemKvStore;
 use anydb_mail_core::{
   AttachmentInput, DKIM_ACTIVE, DKIM_EMPTY, DKIM_RETIRING, DKIM_REVOKED, DKIM_WARMUP, Error,
   InboundMessageInput, MailEngineAdapter, MailPlane, ObjBlobRef, Placement, RSA_PQ_SECRET_LEN,
   SECRET_OVERHEAD_LEN, V6LeaseRecord, VERIFY_PENDING, VERIFY_VERIFIED, decrypt_rsa_secret,
   decrypt_secret, dkim_aad, dkim_key_seed, encrypt_secret, placement_for_size, raw_object_key,
 };
-use anydb_obj_api::{MemObjStore, ObjKey, ObjStore};
+use anydb_spi_obj::{MemObjStore, ObjKey, ObjStore};
 use anydb_tenant::{ResourceArgs, TenantPlane};
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   AuthSession, CapMask, EngineAdapterSpi, EngineHub, EngineId, EngineMask, PrincipalId,
   SysRowCursor, SysTableId, SysTableSpi,
 };
@@ -32,8 +32,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant(raw: u64) -> anydb_tenant_spi::TenantId {
-  anydb_tenant_spi::TenantId::new(raw).expect("non-zero tenant")
+fn tenant(raw: u64) -> anydb_spi_tenant::TenantId {
+  anydb_spi_tenant::TenantId::new(raw).expect("non-zero tenant")
 }
 
 fn plane() -> MailPlane<MemKvStore, MemObjStore> {
@@ -580,20 +580,20 @@ fn routes_outbox_infra_and_system_table_projection() {
     for table_raw in 32u16..=44 {
       let table = SysTableId::new(table_raw);
       let mut cursor = plane
-        .scan_stream(anydb_tenant_spi::SysScanReq::new(table, tenant_id))
+        .scan_stream(anydb_spi_tenant::SysScanReq::new(table, tenant_id))
         .await
         .expect("mail table registered");
       let _ = cursor.next().await.expect("next");
     }
     let missing = plane
-      .scan_stream(anydb_tenant_spi::SysScanReq::new(
+      .scan_stream(anydb_spi_tenant::SysScanReq::new(
         SysTableId::PRINCIPAL,
         tenant_id,
       ))
       .await;
     assert!(matches!(
       missing,
-      Err(anydb_tenant_spi::TableError::TableNotFound)
+      Err(anydb_spi_tenant::TableError::TableNotFound)
     ));
   });
 }
@@ -621,7 +621,7 @@ fn mail_engine_adapter_and_existing_tenant_resources_integrate() {
       principal_id: PrincipalId::new(1).expect("principal"),
       engine_id: EngineId::MAIL,
       cap_mask: CapMask::ALL,
-      trigger_ctx: anydb_tenant_spi::TriggerCtx::new(0),
+      trigger_ctx: anydb_spi_tenant::TriggerCtx::new(0),
       is_system: false,
     };
     let resource = tenant_plane

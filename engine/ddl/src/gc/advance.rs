@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anydb_base::{KeyspaceCodec, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{Catalog, GcLease, NodeLease, node_lease_prefix};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_tuple::TABLE_PREFIX;
 use ordkey::{next_key, prefix_end};
 

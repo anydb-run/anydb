@@ -6,7 +6,7 @@ use anydb_base::{
   TimeoutBudget, TimeoutCeiling, TimeoutKind,
 };
 use anydb_catalog::{Catalog, DatabaseMeta, Error, OrgPolicy};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{EnabledEngineSet, Error as OrgError, OrgMeta, OrgRole, OrgStore, RoleMember};
 use hio::MockRuntime;
 

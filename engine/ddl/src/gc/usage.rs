@@ -6,7 +6,7 @@ use anydb_base::{KeyRange as BaseKeyRange, RawUsageDelta, TimeoutBudget};
 use anydb_catalog::{
   CatalogMutation, SYS_GC_TASK, gc_task_done_key, is_cas_conflict, table_prefix_with,
 };
-use anydb_kv_spi::{KeyRange, KvStore, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, WriteCond};
 use hio_sync::AbortToken;
 
 use super::{GcPrefix, GcTask};

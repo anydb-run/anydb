@@ -19,8 +19,8 @@ use anydb_exec::{
   SequenceState, SubqueryCell, SubqueryExec, SubqueryPlan, TableFuncExec, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_plan::{SequenceCall, SequenceCallKind, SubqueryKind, TableFunc};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};

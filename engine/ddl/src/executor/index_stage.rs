@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 
 use anydb_base::{ColId, IndexId, TimeoutBudget};
 use anydb_catalog::{IndexKind, IndexMeta, IndexState, TableMeta};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_store::TableStore;
 use hio_sync::AbortToken;
 

@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use anydb_worker_spi::{
-  HeaderItem, ObjCall, ObjPutOpt, ScheduledEvent, SqlCallKind, SqlRes, SqlRow, SqlStmt, SqlVal, WorkerErr,
-  WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
+use anydb_spi_worker::{
+  HeaderItem, ObjCall, ObjPutOpt, ScheduledEvent, SqlCallKind, SqlRes, SqlRow, SqlStmt, SqlVal,
+  WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
 };
 use serde::{Deserialize, de::IgnoredAny};
 
@@ -30,7 +30,11 @@ struct AcmeCertRes {
   expire_ts: i64,
 }
 
-pub(crate) async fn sql_run<H: WorkerHost>(host: &H, sql: &str, param_li: Vec<SqlVal>) -> WorkerResult<SqlRes> {
+pub(crate) async fn sql_run<H: WorkerHost>(
+  host: &H,
+  sql: &str,
+  param_li: Vec<SqlVal>,
+) -> WorkerResult<SqlRes> {
   let stmt = SqlStmt::new(sql).with_param_li(param_li);
   let mut res_li = host.sql("OPS", SqlCallKind::Run, &[stmt]).await?;
   res_li
@@ -38,7 +42,11 @@ pub(crate) async fn sql_run<H: WorkerHost>(host: &H, sql: &str, param_li: Vec<Sq
     .ok_or_else(|| WorkerErr::Db(Box::from("empty sql result")))
 }
 
-pub(crate) async fn sql_all<H: WorkerHost>(host: &H, sql: &str, param_li: Vec<SqlVal>) -> WorkerResult<SqlRes> {
+pub(crate) async fn sql_all<H: WorkerHost>(
+  host: &H,
+  sql: &str,
+  param_li: Vec<SqlVal>,
+) -> WorkerResult<SqlRes> {
   let stmt = SqlStmt::new(sql).with_param_li(param_li);
   let mut res_li = host.sql("OPS", SqlCallKind::All, &[stmt]).await?;
   res_li
@@ -136,7 +144,10 @@ pub(crate) struct ErrLogWrite<'a> {
   pub(crate) now_sec: i64,
 }
 
-pub(crate) async fn err_log_insert<H: WorkerHost>(host: &H, log: ErrLogWrite<'_>) -> WorkerResult<()> {
+pub(crate) async fn err_log_insert<H: WorkerHost>(
+  host: &H,
+  log: ErrLogWrite<'_>,
+) -> WorkerResult<()> {
   sql_run(
     host,
     "INSERT INTO ops.err_log (module, biz_key, err_code, err_msg, retry, occurred_ts) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -196,9 +207,7 @@ pub async fn cert_scan<H: WorkerHost>(host: &H, event: &ScheduledEvent) -> Worke
       continue;
     };
     let domain = row_text(&dom, 1).unwrap_or_default();
-    let existing = job_li
-      .iter()
-      .find(|row| row_i64(row, 0) == Some(dom_id));
+    let existing = job_li.iter().find(|row| row_i64(row, 0) == Some(dom_id));
     let exp = cert_li
       .iter()
       .find(|row| row_i64(row, 0) == Some(dom_id))
@@ -364,4 +373,3 @@ pub async fn cert_scan<H: WorkerHost>(host: &H, event: &ScheduledEvent) -> Worke
   }
   Ok(())
 }
-

@@ -10,7 +10,7 @@ use std::{
 use anydb_base::{EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error as OrgError, LEASE_TTL_MS, LeaseReq,
   OrgPlane, OrgSnapshot, OrgStore, conn_lease_key, worker_node_id,

@@ -6,7 +6,7 @@ use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, LeaseOwnerKind, NodeLease, SubLease,
 };
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use super::{TestResult, catalog};

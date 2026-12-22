@@ -8,7 +8,7 @@ use anydb_base::{
   TimeoutCeiling, UserId, ct_eq, sha256, tso_physical_ms,
 };
 use anydb_catalog::{CatalogMutation, FIRST_USER_OID};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_tuple::ID_LEN;
 use hipstr::LocalHipStr;
 use ihash::hash64;

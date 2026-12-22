@@ -24,7 +24,7 @@ use std::{
 };
 
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_net::Shutdown;
 use anydb_pg_engine::PgOrgAuth;
 use anydb_pg_net::NetCfg;

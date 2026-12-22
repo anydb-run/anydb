@@ -5,7 +5,7 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use ordkey::next_key;
 use smallvec::SmallVec;
 

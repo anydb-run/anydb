@@ -6,8 +6,8 @@ use std::error;
 use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, RawUsageDelta, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_store::{SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 

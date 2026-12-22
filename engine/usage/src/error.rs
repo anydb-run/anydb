@@ -8,7 +8,7 @@ use anydb_base::{
   SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED,
   SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].

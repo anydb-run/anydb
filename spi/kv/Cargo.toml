@@ -1,0 +1,18 @@
+[package]
+name = "anydb_spi_kv"
+description = "Storage-agnostic !Send KV, transaction, CDC, and usage contracts for anydb"
+keywords = ["kv", "spi", "mvcc", "hlc", "database"]
+categories = ["database-implementations", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hlc_clock.workspace = true
+thiserror.workspace = true

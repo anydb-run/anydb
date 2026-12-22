@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use anydb_tenant_spi::{AncestorPath, EngineMask, TenantGate, TenantId, TriggerCtx};
+use anydb_spi_tenant::{AncestorPath, EngineMask, TenantGate, TenantId, TriggerCtx};
 
 use crate::error::{Error, Result};
 
@@ -359,19 +359,19 @@ pub struct UsageRecord {
 pub fn envelope_for_rule(
   origin_tenant_id: TenantId,
   runner_tenant_id: TenantId,
-  engine_id: anydb_tenant_spi::EngineId,
-  input: &anydb_tenant_spi::EventInput,
+  engine_id: anydb_spi_tenant::EngineId,
+  input: &anydb_spi_tenant::EventInput,
   ctx: TriggerCtx,
   commit_ts: u64,
-) -> anydb_tenant_spi::EventEnvelope {
-  let limit = anydb_tenant_spi::MAX_INLINE_PAYLOAD_BYTE;
+) -> anydb_spi_tenant::EventEnvelope {
+  let limit = anydb_spi_tenant::MAX_INLINE_PAYLOAD_BYTE;
   let (truncated, locator, inline_payload) = if input.payload.len() > limit {
     let hash = ihash::hash64(&input.payload);
     (true, Some(hash.to_be_bytes().to_vec()), Vec::new())
   } else {
     (false, None, input.payload.clone())
   };
-  anydb_tenant_spi::EventEnvelope {
+  anydb_spi_tenant::EventEnvelope {
     origin_tenant_id,
     runner_tenant_id,
     engine_id,

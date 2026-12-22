@@ -8,7 +8,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{
   DecodedCell, RowDecodeCtx, SqlTxn, SqlTxnCfg, TableStore, decode_canonical_row, decode_row,
   decode_row_projected, decode_row_sparse, decode_v2_col_borrowed, encode_canonical_row,

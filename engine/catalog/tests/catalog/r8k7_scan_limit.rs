@@ -4,7 +4,7 @@ use std::error::Error;
 
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_catalog::{CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, RawPair};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use hio::MockRuntime;
 use ordkey::prefix_end;
 

@@ -18,8 +18,8 @@ use anydb_exec::{
   RowChunkSource, ScanExec, TableScanExec, ValuesExec, compile_rc_as, encode_pk_handle_ordered,
 };
 use anydb_expr::ExprNode;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   opt::order::pk_scan_order,

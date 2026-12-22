@@ -21,7 +21,7 @@ use anydb_base::{
   RoleId, TimeoutBudget, Tso, cas_backoff_wait,
 };
 use anydb_catalog::{CatalogMutation, commit_txn_mutations, is_cas_conflict};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 pub use directory::{DB_RESOURCE_PAGE_MAX, DbRename, DbRetirePage};
 use hlc_clock::HlcTs;
 use ordkey::next_key;

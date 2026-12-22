@@ -9,8 +9,8 @@ use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, LeaseOwnerKind,
   LockMode, LockReq, advisory_lock_prefix, advisory_owner_raw,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockWaitPolicy, WriteCond, WriteItem,
 };
 use hio::MockRuntime;
@@ -94,7 +94,7 @@ impl<T: KvTxn> KvTxn for ClockTxn<T> {
   async fn lock_keys(
     &mut self,
     key_li: &[&[u8]],
-    mode: anydb_kv_spi::LockMode,
+    mode: anydb_spi_kv::LockMode,
     wait: LockWaitPolicy,
     deadline: Option<Instant>,
   ) -> KvResult<()> {

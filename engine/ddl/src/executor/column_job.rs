@@ -6,7 +6,7 @@ use std::time::Instant;
 use anydb_autoid::AutoIdKey;
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use hio_sync::AbortToken;
 
 use super::{

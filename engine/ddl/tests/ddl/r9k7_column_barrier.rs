@@ -10,7 +10,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{ColId, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, SchemaState, TableMeta, node_lease_prefix};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
-use anydb_kv_spi::{
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
   WriteItem,
 };

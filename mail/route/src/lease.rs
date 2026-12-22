@@ -1,14 +1,14 @@
 //! IPv6 lease state transitions: `Active -> Cooldown -> Retired`.
 
 use anydb_mail_core::{MailPlane, V6_ACTIVE, V6_COOLDOWN, V6_RETIRED, V6LeaseRecord};
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::TenantId;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::TenantId;
 use v6pool::Prefix64;
 
 use crate::error::{Error, Result};
 
 /// Ensures one domain/host lease exists and recovers expired cooldowns to `Active`.
-pub async fn ensure_v6_lease<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn ensure_v6_lease<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   tenant_id: TenantId,
   domain_id: u64,
@@ -41,7 +41,7 @@ pub async fn ensure_v6_lease<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
 }
 
 /// Moves one lease into `Cooldown` after soft failures.
-pub async fn lease_soft_fail<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn lease_soft_fail<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   tenant_id: TenantId,
   domain_id: u64,
@@ -61,7 +61,7 @@ pub async fn lease_soft_fail<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
 }
 
 /// Converts one expired cooldown lease back to `Active`.
-pub async fn lease_recover<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn lease_recover<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   tenant_id: TenantId,
   domain_id: u64,
@@ -81,7 +81,7 @@ pub async fn lease_recover<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
 }
 
 /// Retires one lease after hard failures or permanent IPv6 rejection.
-pub async fn lease_retire<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn lease_retire<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   tenant_id: TenantId,
   domain_id: u64,

@@ -1,7 +1,7 @@
 //! Oracle built-in functions through the full binder, compiler and executor.
 
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,

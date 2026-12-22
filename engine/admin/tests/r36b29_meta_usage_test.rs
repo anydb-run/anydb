@@ -9,7 +9,7 @@ use anydb_admin_core::{
 use anydb_base::{
   AuthCredential, EngineKind, MetaUsageCtx, OrgId, RoleId, RoleScope, TimeoutBudget,
 };
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, OrgStore, Result as OrgResult};
 use hio::MockRuntime;
 

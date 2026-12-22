@@ -9,7 +9,7 @@ use anydb_catalog::{
   ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, encode_row_xmin};
 use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;

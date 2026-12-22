@@ -14,7 +14,7 @@ use std::{
 
 use anydb_base::{BoundedLru, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_txn_mutations};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use ordkey::{next_key, prefix_end};

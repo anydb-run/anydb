@@ -15,7 +15,7 @@ use anydb_base::{
   jsonb_build_array, jsonb_build_object,
 };
 use anydb_expr::ExprNode;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{AggFunc, PlanIr};
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};

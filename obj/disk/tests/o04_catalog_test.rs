@@ -10,7 +10,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListCursor, ListPageReq, ObjErr, ObjKey, ObjListPaginated,
   ObjStore, PutMode,
 };

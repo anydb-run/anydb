@@ -13,7 +13,7 @@ use anydb_base::{
   DatabaseId, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
   TimeoutCeiling, Tso, cold_stack,
 };
-use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
 use ordkey::{next_key, prefix_end};
 

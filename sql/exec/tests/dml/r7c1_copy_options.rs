@@ -4,7 +4,7 @@ use std::error;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{CopyParser, CopyToExec, ExecContext, PhysExec, ValuesExec};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::ir::{CopyConfig, CopyFormat};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;

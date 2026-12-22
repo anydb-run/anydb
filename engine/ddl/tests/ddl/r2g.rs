@@ -12,7 +12,7 @@ use anydb_ddl::{
   GcTask,
 };
 use anydb_index::Handle;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_store::{TableStore, row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use ordkey::encode_i64_arr;

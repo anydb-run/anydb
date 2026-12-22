@@ -1,10 +1,10 @@
 use std::{cell::RefCell, mem::size_of, rc::Rc};
 
-use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_sys_table::tenant_main_prefix;
-use anydb_tenant_spi::{SysTableId, TenantId};
-use anydb_worker_spi::{EngineId, FnPath, TriggerEvent, TriggerOutcome};
+use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_worker::{EngineId, FnPath, TriggerEvent, TriggerOutcome};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, RuleRouter, SysErrorSink, TriggerDispatcher, TriggerErr,
   TriggerOutbox, TriggerRule, WorkerInvoker,
@@ -169,7 +169,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   let err_end = anydb_sys_table::prefix_upper(&err_prefix).unwrap();
   let err_rows = kv
     .scan(
-      &anydb_kv_spi::KeyRange::forward(err_prefix.clone(), err_end.clone(), 10),
+      &anydb_spi_kv::KeyRange::forward(err_prefix.clone(), err_end.clone(), 10),
       None,
       None,
     )
@@ -210,7 +210,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
   assert_eq!(ra.alert_loop_suppressed, 1);
   let err_rows_after = kv
     .scan(
-      &anydb_kv_spi::KeyRange::forward(err_prefix, err_end, 10),
+      &anydb_spi_kv::KeyRange::forward(err_prefix, err_end, 10),
       None,
       None,
     )

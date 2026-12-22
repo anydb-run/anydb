@@ -10,8 +10,8 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, EngineKind, LeaseOwnerId, NodeId, OrgId, RoleId, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvErr;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvErr;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error as OrgError, LEASE_TTL_MS, LeaseReq,
   OrgLoader, OrgPlane, OrgSnapshot, OrgStore, conn_lease_key,

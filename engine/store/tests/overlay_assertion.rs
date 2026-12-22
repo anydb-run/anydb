@@ -8,8 +8,8 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvErr;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvErr;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 

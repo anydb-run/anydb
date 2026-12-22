@@ -14,8 +14,8 @@ use std::{
 };
 
 use anydb_base::{KeyspaceCodec, Tso};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvErr;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvErr;
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth,
   cluster::EmbedClusterHook,

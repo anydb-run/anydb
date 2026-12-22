@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, UserId};
 use anydb_catalog::{CatalogMutation, commit_txn_mutations};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 
 use super::{
   MonthSettleWindow, UsageCtx, decode_opt, read_many_txn, read_one_txn, settle_space_months,

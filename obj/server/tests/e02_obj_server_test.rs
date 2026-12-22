@@ -6,7 +6,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Epoch, ListPage, ListPageReq, MemObjStore, ObjKey, ObjListPaginated, ObjMeta, ObjResult,
   ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
 };

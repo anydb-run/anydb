@@ -2,7 +2,7 @@
 
 use core::future::Future;
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
 };
 

@@ -4,8 +4,8 @@ use std::error;
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{Catalog, NodeLease};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, KvTxn};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

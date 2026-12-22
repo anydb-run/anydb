@@ -13,7 +13,7 @@ use anydb_catalog::{
   MetaObject, MetaStream, ObjHeader, ReplicaIdentity, SchemaState, TableKey, TableMeta, db_key,
   is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key, table_prefix_with,
 };
-use anydb_kv_spi::{CdcEvent, CdcOp};
+use anydb_spi_kv::{CdcEvent, CdcOp};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 use ordkey::encode_i64_arr;

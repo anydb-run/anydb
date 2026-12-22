@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{CatalogMutation, is_cas_conflict};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 

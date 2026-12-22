@@ -23,7 +23,7 @@ use anydb_base::{KeyRange as BaseKeyRange, LeaseOwnerId, TimeoutBudget, tso_phys
 use anydb_catalog::{
   CatalogMutation, DdlLease, SYS_DDL_JOB, ddl_shard_lease_key, is_cas_conflict, table_prefix_with,
 };
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 pub use codec::{AddColumnJobSpec, AddColumnMode, DdlJob, DdlJobState, DdlKind, JobCheckpoint};
 use ihash::{HashSet, HashSetExt, hash64};
 pub use lock::TableLease;

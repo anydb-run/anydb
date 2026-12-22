@@ -6,13 +6,13 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_kv_mock::MemKvStore;
-use anydb_kv_spi::CdcSource;
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::CdcSource;
 use anydb_tenant::{
   ACCESS_KEY_LEN, AccessKeyId, CAP_TENANT_ADMIN, Error, OutboxEntry, RESOURCE_RETIRED,
   ResourceArgs, RuleArgs, TenantPlane, TriggerErrorRecord, is_valid_route_slug, parse_tenant_route,
 };
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   AuthReq, AuthSession, CapMask, CredentialMode, CredentialPayload, DEFAULT_MAX_DEPTH,
   EngineAdapterSpi, EngineEnd, EngineHub, EngineId, EngineLink, EngineMask, Error as SpiError,
   EventEmitSpi, EventInput, EventScope, EventStageReq, EventTxnSink, MAX_TENANT_DEPTH, PrincipalId,
@@ -467,7 +467,7 @@ fn authentication_authorization_and_gate_policy() {
       .await
       .expect("grant");
     let reader_session = session(child, reader.principal_id, EngineId::S3, CapMask::EMPTY);
-    let resource_id = anydb_tenant_spi::ResourceId::new(resource.resource_id).expect("rid");
+    let resource_id = anydb_spi_tenant::ResourceId::new(resource.resource_id).expect("rid");
     assert!(
       plane
         .authorize(&reader_session, resource_id, CapMask::from_raw(0b01))
@@ -1173,7 +1173,7 @@ fn control_table_stream_is_subtree_scoped_and_mutable() {
       .await;
     assert!(matches!(
       missing,
-      Err(anydb_tenant_spi::TableError::TableNotFound)
+      Err(anydb_spi_tenant::TableError::TableNotFound)
     ));
   });
 }

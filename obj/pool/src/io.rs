@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjStore, PutMode, RangeSpec,
 };
 use anydb_obj_ec::map_range;

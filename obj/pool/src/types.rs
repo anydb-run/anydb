@@ -2,7 +2,7 @@
 
 use core::fmt::{Display, Formatter, Result as FmtResult};
 
-use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, PoolId, SetId};
+use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, PoolId, SetId};
 use anydb_obj_ec::{EcCodec, EcProfile};
 
 use crate::{

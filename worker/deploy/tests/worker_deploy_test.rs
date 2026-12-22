@@ -1,16 +1,16 @@
 use std::{cell::Cell, mem::size_of, rc::Rc};
 
 use anydb_cron_sched::KvCronStore;
-use anydb_cron_spi::{
+use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore,
 };
-use anydb_kv_mock::spi::MemKvStore;
-use anydb_obj_api::{MemObjStore, ObjStore};
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_spi_obj::{MemObjStore, ObjStore};
 use anydb_worker_deploy::{
   BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
   ENCODING_IDENTITY, ENCODING_LZ4, WorkerDeployer,
 };
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   BundleLoader, FnPath, WorkerChunkKind, WorkerErr,
 };
 use crc32fast::Hasher;
@@ -235,7 +235,7 @@ async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary
     tiny
   );
   let stored_key = format!("worker/7/coder/@{}/mod.wasm", deployed.etag);
-  let stored = obj.get(&anydb_obj_api::ObjKey::parse(&stored_key).unwrap()).await.unwrap();
+  let stored = obj.get(&anydb_spi_obj::ObjKey::parse(&stored_key).unwrap()).await.unwrap();
   assert_eq!(stored, wasm_like);
 }
 

@@ -9,7 +9,7 @@ use anydb_base::{
   SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutBudget, TimeoutKind, UserId,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -504,7 +504,7 @@ pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
   Error::Kv(err)
 }
 
-/// ISO SQLSTATE classification for an [`anydb_kv_spi::KvErr`].
+/// ISO SQLSTATE classification for an [`anydb_spi_kv::KvErr`].
 #[inline]
 pub(crate) const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
   match err {
@@ -517,7 +517,7 @@ pub(crate) const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
   }
 }
 
-/// Whether an [`anydb_kv_spi::KvErr`] may succeed on transaction retry.
+/// Whether an [`anydb_spi_kv::KvErr`] may succeed on transaction retry.
 #[inline]
 pub(crate) const fn kv_err_is_retryable(err: &KvErr) -> bool {
   matches!(
@@ -530,7 +530,7 @@ pub(crate) const fn kv_err_is_retryable(err: &KvErr) -> bool {
   )
 }
 
-/// Timeout kind carried by an [`anydb_kv_spi::KvErr`], if any.
+/// Timeout kind carried by an [`anydb_spi_kv::KvErr`], if any.
 #[inline]
 pub(crate) const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   match err {
@@ -539,7 +539,7 @@ pub(crate) const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   }
 }
 
-/// Maps an [`anydb_kv_spi::KvErr`] onto `anydb_base::Error`.
+/// Maps an [`anydb_spi_kv::KvErr`] onto `anydb_base::Error`.
 pub(crate) fn kv_err_to_base(err: KvErr) -> BaseError {
   match err {
     KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {

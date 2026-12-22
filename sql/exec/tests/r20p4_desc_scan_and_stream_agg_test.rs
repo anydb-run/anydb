@@ -8,7 +8,7 @@ use std::{cell::RefCell, error, rc::Rc};
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{ExecContext, ExecutorMeta, LeafBuilder, PhysExec, compile};
 use anydb_expr::ExprNode;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   ir::SortKey,

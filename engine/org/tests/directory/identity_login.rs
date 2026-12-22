@@ -8,7 +8,7 @@ use anydb_base::{
   TimeoutKind, Tso,
 };
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{
   AclRecord, ConnLeaseStore, OrgInvalidation, OrgLoader, OrgPlane, OrgSnapshot, OrgStore,
 };

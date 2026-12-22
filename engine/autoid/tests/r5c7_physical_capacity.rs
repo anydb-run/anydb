@@ -9,8 +9,8 @@ use anydb_autoid::{
 };
 use anydb_base::{PHYS_EXTENT_BAND_END, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, autoid_key, table_boundary, table_range};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_store::row_prefix;
 use hio::MockRuntime;
 use ihash::{HashSet, HashSetExt};

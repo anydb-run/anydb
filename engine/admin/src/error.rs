@@ -3,7 +3,7 @@
 use core::result;
 
 use anydb_base::EngineKind;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_org::Error as OrgError;
 use anydb_usage::Error as UsageError;
 use thiserror::Error;

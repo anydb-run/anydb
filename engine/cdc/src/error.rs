@@ -7,7 +7,7 @@ use anydb_base::{
   SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROTOCOL_VIOLATION,
   SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use hio_mesh::MeshError;
 use thiserror::Error;
 
@@ -129,7 +129,7 @@ pub enum Error {
   },
 }
 
-/// ISO SQLSTATE classification for an [`anydb_kv_spi::KvErr`].
+/// ISO SQLSTATE classification for an [`anydb_spi_kv::KvErr`].
 #[inline]
 #[must_use]
 pub const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
@@ -143,7 +143,7 @@ pub const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
   }
 }
 
-/// Whether an [`anydb_kv_spi::KvErr`] may succeed on transaction retry.
+/// Whether an [`anydb_spi_kv::KvErr`] may succeed on transaction retry.
 #[inline]
 #[must_use]
 pub const fn kv_err_is_retryable(err: &KvErr) -> bool {
@@ -157,7 +157,7 @@ pub const fn kv_err_is_retryable(err: &KvErr) -> bool {
   )
 }
 
-/// Timeout kind carried by an [`anydb_kv_spi::KvErr`], if any.
+/// Timeout kind carried by an [`anydb_spi_kv::KvErr`], if any.
 #[inline]
 #[must_use]
 pub const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
@@ -167,7 +167,7 @@ pub const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
   }
 }
 
-/// Maps an [`anydb_kv_spi::KvErr`] onto `anydb_base::Error`.
+/// Maps an [`anydb_spi_kv::KvErr`] onto `anydb_base::Error`.
 #[must_use]
 pub fn kv_err_to_base(err: KvErr) -> BaseError {
   match err {

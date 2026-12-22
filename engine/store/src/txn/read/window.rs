@@ -2,7 +2,7 @@
 
 use core::{mem, ops::Bound};
 
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
 use ordkey::next_key;
 

@@ -1,17 +1,25 @@
-use core::mem::size_of;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
+use core::{
+  mem::size_of,
+  pin::pin,
+  task::{Context, Poll, Waker},
+};
 
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteSource};
 use anydb_cluster_topo::{MemberState, OverrideReason, TopoView};
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::NodeId;
 
 fn make_topo() -> TopoView {
   let mut topo = TopoView::default();
-  topo.upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Active, 1).unwrap();
-  topo.upsert_member(NodeId(2), "192.0.2.2:9000", MemberState::Active, 2).unwrap();
-  topo.upsert_member(NodeId(3), "192.0.2.3:9000", MemberState::Active, 3).unwrap();
+  topo
+    .upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Active, 1)
+    .unwrap();
+  topo
+    .upsert_member(NodeId(2), "192.0.2.2:9000", MemberState::Active, 2)
+    .unwrap();
+  topo
+    .upsert_member(NodeId(3), "192.0.2.3:9000", MemberState::Active, 3)
+    .unwrap();
   topo
 }
 
@@ -45,7 +53,12 @@ fn override_precedence_and_down_fallback() {
     .set_shard_override(shard, NodeId(2), Some(500), OverrideReason::Failover)
     .unwrap();
   let d_prefix = topo
-    .set_prefix_override(b"hot/".to_vec(), NodeId(3), Some(400), OverrideReason::HotSplit)
+    .set_prefix_override(
+      b"hot/".to_vec(),
+      NodeId(3),
+      Some(400),
+      OverrideReason::HotSplit,
+    )
     .unwrap();
 
   let mut router = ClusterRouter::new(NodeId(3), 64, make_topo()).unwrap();
@@ -69,7 +82,9 @@ fn override_precedence_and_down_fallback() {
   assert_eq!(t3.source, RouteSource::DefaultHash);
 
   // Marking override owner Down forces fallback immediately.
-  let d_down = topo.transition_member(NodeId(2), MemberState::Down, 250).unwrap();
+  let d_down = topo
+    .transition_member(NodeId(2), MemberState::Down, 250)
+    .unwrap();
   router.apply_delta(&d_down, 250).unwrap();
   let t4 = router.route(b"hot/acct/1", 450).unwrap();
   assert_eq!(t4.source, RouteSource::DefaultHash);

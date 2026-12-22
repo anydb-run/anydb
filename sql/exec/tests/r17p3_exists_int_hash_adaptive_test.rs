@@ -13,7 +13,7 @@ use std::{
 
 use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_exec::{DataRow, compile_rc};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::TableStore;
 use hio::MockRuntime;

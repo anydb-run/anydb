@@ -1,4 +1,4 @@
-use anydb_obj_api::{Epoch, MemObjStore, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{Epoch, MemObjStore, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 
 fn make_group() -> WalRepStore<MemObjStore> {

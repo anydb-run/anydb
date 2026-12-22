@@ -6,12 +6,12 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_kv_spi::{CdcEvent, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{CdcEvent, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_sys_table::{
   CdcInvalidation, IndexDef, PutReq, SysRecordTable, WritePolicy, project_cdc_batch,
   tenant_main_prefix,
 };
-use anydb_tenant_spi::{AuthSession, EngineMask, SysScanReq, SysTableId, TenantGate, TenantId};
+use anydb_spi_tenant::{AuthSession, EngineMask, SysScanReq, SysTableId, TenantGate, TenantId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -167,14 +167,14 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     if let Some(slug) = route_slug
       && !is_valid_route_slug(slug)
     {
-      return Err(Error::Spi(anydb_tenant_spi::Error::InvalidArgument(
+      return Err(Error::Spi(anydb_spi_tenant::Error::InvalidArgument(
         "route_slug must be a lowercase DNS label",
       )));
     }
     if parent.child_limit > 0
       && self.children_of(parent_id).await?.len() >= parent.child_limit as usize
     {
-      return Err(Error::Spi(anydb_tenant_spi::Error::QuotaExceeded));
+      return Err(Error::Spi(anydb_spi_tenant::Error::QuotaExceeded));
     }
     let new_id = TenantId::new(self.alloc_global(b"tenant_id").await?)
       .ok_or(Error::InvalidRow("allocated tenant id overflow"))?;
@@ -745,10 +745,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       let _ = self
         .store
         .write_batch(
-          &[anydb_kv_spi::WriteItem {
+          &[anydb_spi_kv::WriteItem {
             key,
-            op: anydb_kv_spi::WriteOp::Delete,
-            cond: anydb_kv_spi::WriteCond::None,
+            op: anydb_spi_kv::WriteOp::Delete,
+            cond: anydb_spi_kv::WriteCond::None,
           }],
           None,
         )
@@ -817,10 +817,10 @@ impl<S: KvStore + Clone> TenantPlane<S> {
     self
       .store
       .write_batch(
-        &[anydb_kv_spi::WriteItem {
+        &[anydb_spi_kv::WriteItem {
           key: key.to_vec(),
-          op: anydb_kv_spi::WriteOp::Put(value),
-          cond: anydb_kv_spi::WriteCond::IfAbsent,
+          op: anydb_spi_kv::WriteOp::Put(value),
+          cond: anydb_spi_kv::WriteCond::IfAbsent,
         }],
         None,
       )

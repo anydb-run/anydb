@@ -1,6 +1,6 @@
 //! Static `EngineAdapterSpi` implementation for the mail engine.
 
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineId, ProvisionReq, ProvisionRes,
   Result, RetireReq,
 };
@@ -22,12 +22,12 @@ impl EngineAdapterSpi for MailEngineAdapter {
   fn validate_resource_name(name: &str) -> Result<()> {
     normalize_domain(name)
       .map(|_| ())
-      .map_err(|_| anydb_tenant_spi::Error::InvalidResourceName(name.to_owned()))
+      .map_err(|_| anydb_spi_tenant::Error::InvalidResourceName(name.to_owned()))
   }
 
   fn parse_config(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.is_empty() {
-      return Err(anydb_tenant_spi::Error::InvalidConfig(
+      return Err(anydb_spi_tenant::Error::InvalidConfig(
         "empty mail domain config".to_owned(),
       ));
     }

@@ -6,14 +6,14 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_kv_mock::MemKvStore;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::KvStore;
 use anydb_mail_core::{InboundMessageInput, MailPlane, OUTBOX_PENDING, raw_object_key};
-use anydb_obj_api::MemObjStore;
+use anydb_spi_obj::MemObjStore;
 use anydb_sys_table::tenant_row_key;
-use anydb_tenant_spi::{SysTableId, TenantId, TriggerCtx};
+use anydb_spi_tenant::{SysTableId, TenantId, TriggerCtx};
 use anydb_worker_host::EmailHostAdapter;
-use anydb_worker_spi::{EmailBindingSpec, EmailBlobRef, OutboundEmailReq, WorkerErr};
+use anydb_spi_worker::{EmailBindingSpec, EmailBlobRef, OutboundEmailReq, WorkerErr};
 
 fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = core::pin::pin!(fut);

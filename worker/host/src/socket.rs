@@ -5,7 +5,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_worker_spi::{SocketHost, SocketStream, WorkerErr, WorkerResult};
+use anydb_spi_worker::{SocketHost, SocketStream, WorkerErr, WorkerResult};
 use hio::{
   dns::AddrQType,
   tcp::{self, TcpStream},

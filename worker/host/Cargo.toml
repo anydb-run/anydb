@@ -14,13 +14,13 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_kv_spi.workspace = true
+anydb_spi_kv.workspace = true
 anydb_mail_core.workspace = true
 anydb_sys_table.workspace = true
-anydb_tenant_spi.workspace = true
+anydb_spi_tenant.workspace = true
 icode.workspace = true
-anydb_obj_api.workspace = true
-anydb_worker_spi.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_worker.workspace = true
 hio = { workspace = true, default-features = false, features = [
   "epoll",
   "tcp",
@@ -36,7 +36,7 @@ hio_trait.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 hio = { workspace = true, features = ["tcp", "dns", "req", "tls", "macro"] }
 hio_cert.workspace = true
 hlc_clock.workspace = true

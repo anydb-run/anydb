@@ -2,9 +2,9 @@
 
 use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
 
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_sys_table::Error as TableError;
-use anydb_tenant_spi::Error as SpiError;
+use anydb_spi_tenant::Error as SpiError;
 
 /// Result alias for tenant core operations.
 pub type Result<T> = CoreResult<T, Error>;

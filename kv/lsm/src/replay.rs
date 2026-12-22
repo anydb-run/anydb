@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anydb_kv_format::{FormatErr, WAL_OP_DELETE, WAL_OP_PUT, WalOp, decode_wal_stream};
-use anydb_obj_api::{ListCursor, ListPageReq, ObjErr, ObjListPaginated, ObjStore};
+use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjListPaginated, ObjStore};
 
 use crate::{
   error::{LsmErr, LsmResult},

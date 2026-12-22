@@ -2,7 +2,7 @@
 use std::{cell::Cell, error};
 
 use anydb_base::{AuthCredential, EngineKind, OrgId, TimeoutBudget};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{
   DbEngine, DbInstall, DbRequest, EnabledEngineSet, Error, InstallFuture, OrgStore,
   Result as OrgResult,

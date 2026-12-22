@@ -1,8 +1,8 @@
 //! Trigger rules, loop-depth breaker and tenant-shard transactional outbox.
 
-use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_sys_table::{PutReq, StoredValue, ValueVer, WritePolicy, encode_stored, tenant_row_key};
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   AuthSession, DEFAULT_MAX_DEPTH, EngineId, EventEmitSpi, EventInput, EventScope, EventStageReq,
   EventTxnSink, HARD_MAX_DEPTH, SysScanReq, SysTableId, TenantId, TriggerCtx,
 };
@@ -75,7 +75,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
       EventScope::Subtree => RULE_SCOPE_SUBTREE,
     };
     if args.scope == EventScope::Subtree && args.engine_id.get() != EngineId::SYS.get() {
-      return Err(Error::Spi(anydb_tenant_spi::Error::PermissionDenied));
+      return Err(Error::Spi(anydb_spi_tenant::Error::PermissionDenied));
     }
     let owner = args.caller.tenant_id;
     let Some(meta) = self.load_tenant(owner).await? else {
@@ -167,7 +167,7 @@ impl<S: KvStore + Clone> TenantPlane<S> {
   /// Recomputes local rule mask and subtree sys-rule bit with one metadata Put.
   pub async fn refresh_rule_flags(&self, owner: TenantId) -> Result<()> {
     let rule_li = self.load_rules(owner).await?;
-    let mut mask = anydb_tenant_spi::EngineMask::EMPTY;
+    let mut mask = anydb_spi_tenant::EngineMask::EMPTY;
     let mut subtree_sys = false;
     for rule in rule_li.iter().filter(|rule| rule.enabled) {
       mask.insert(EngineId::new(rule.engine_id));

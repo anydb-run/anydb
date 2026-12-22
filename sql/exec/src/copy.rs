@@ -7,7 +7,7 @@ use anydb_base::{
   ColId, JsonbDoc, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayRef, SqlDecimal, SqlType,
   write_date, write_time,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
 use hio_sync::Mutex;

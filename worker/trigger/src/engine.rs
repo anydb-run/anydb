@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, slice::from_ref};
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   BundleLoader, FnPath, TriggerEvent, TriggerOutcome, WorkerEngine, WorkerHost,
 };
 

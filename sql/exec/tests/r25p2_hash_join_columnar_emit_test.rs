@@ -9,7 +9,7 @@ use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error, ExecContext, FilterExec, HashJoinExec, JoinKind, PhysExec,
   Predicate, ScalarExpr, ValuesExec,
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 

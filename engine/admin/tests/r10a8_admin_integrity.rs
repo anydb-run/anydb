@@ -10,8 +10,8 @@ use anydb_admin_core::{
 };
 use anydb_admin_core::spi::{DbCreateReq, UsageDetailScanReq};
 use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvResult, KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvResult, KvStore, KvTxn};
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult};
 use hio::MockRuntime;
 use jiff::{civil::date, tz::TimeZone};

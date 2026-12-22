@@ -18,7 +18,7 @@ use anydb_ddl::{
   Error as DdlError, extent_range, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::Handle;
-use anydb_kv_spi::{CdcSource, KvErr};
+use anydb_spi_kv::{CdcSource, KvErr};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;

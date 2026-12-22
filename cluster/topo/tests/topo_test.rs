@@ -1,9 +1,7 @@
 use core::mem::size_of;
 
-use anydb_cluster_topo::{
-  MemberState, OverrideReason, OwnerOverride, TopoErr, TopoView,
-};
-use anydb_obj_api::Epoch;
+use anydb_cluster_topo::{MemberState, OverrideReason, OwnerOverride, TopoErr, TopoView};
+use anydb_spi_obj::Epoch;
 use memento_hash::{NodeId, ShardId};
 
 #[test]
@@ -15,13 +13,19 @@ fn error_size_within_limit() {
 fn member_lifecycle_transitions() {
   let mut view = TopoView::default();
   assert_eq!(
-    view.upsert_member(NodeId(1), "", MemberState::Joining, 1).unwrap_err(),
+    view
+      .upsert_member(NodeId(1), "", MemberState::Joining, 1)
+      .unwrap_err(),
     TopoErr::EmptyAddr
   );
 
-  view.upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Joining, 10).unwrap();
+  view
+    .upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Joining, 10)
+    .unwrap();
   // Disallowed direct transition Joining -> Draining.
-  let err = view.transition_member(NodeId(1), MemberState::Draining, 20).unwrap_err();
+  let err = view
+    .transition_member(NodeId(1), MemberState::Draining, 20)
+    .unwrap_err();
   assert_eq!(
     err,
     TopoErr::InvalidTransition {
@@ -30,15 +34,25 @@ fn member_lifecycle_transitions() {
     }
   );
 
-  view.transition_member(NodeId(1), MemberState::Active, 30).unwrap();
+  view
+    .transition_member(NodeId(1), MemberState::Active, 30)
+    .unwrap();
   assert_eq!(view.active_member_li(), vec![NodeId(1)]);
 
-  view.transition_member(NodeId(1), MemberState::Draining, 40).unwrap();
+  view
+    .transition_member(NodeId(1), MemberState::Draining, 40)
+    .unwrap();
   assert!(view.active_member_li().is_empty());
 
-  view.transition_member(NodeId(1), MemberState::Down, 50).unwrap();
-  view.transition_member(NodeId(1), MemberState::Joining, 60).unwrap();
-  view.transition_member(NodeId(1), MemberState::Active, 70).unwrap();
+  view
+    .transition_member(NodeId(1), MemberState::Down, 50)
+    .unwrap();
+  view
+    .transition_member(NodeId(1), MemberState::Joining, 60)
+    .unwrap();
+  view
+    .transition_member(NodeId(1), MemberState::Active, 70)
+    .unwrap();
   assert_eq!(view.active_member_li(), vec![NodeId(1)]);
 }
 
@@ -131,7 +145,12 @@ fn longest_prefix_match_and_expiry_gc() {
     .set_prefix_override(b"t:".to_vec(), NodeId(1), None, OverrideReason::HotSplit)
     .unwrap();
   view
-    .set_prefix_override(b"t:vip:".to_vec(), NodeId(2), Some(500), OverrideReason::HotSplit)
+    .set_prefix_override(
+      b"t:vip:".to_vec(),
+      NodeId(2),
+      Some(500),
+      OverrideReason::HotSplit,
+    )
     .unwrap();
   view
     .set_shard_override(ShardId(3), NodeId(4), Some(400), OverrideReason::Failover)
@@ -154,9 +173,15 @@ fn longest_prefix_match_and_expiry_gc() {
 #[test]
 fn deltas_since_and_snapshot_fallback() {
   let mut view = TopoView::new(2);
-  let _d1 = view.upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Active, 1).unwrap();
-  let _d2 = view.upsert_member(NodeId(2), "192.0.2.2:9000", MemberState::Active, 2).unwrap();
-  let _d3 = view.upsert_member(NodeId(3), "192.0.2.3:9000", MemberState::Active, 3).unwrap();
+  let _d1 = view
+    .upsert_member(NodeId(1), "192.0.2.1:9000", MemberState::Active, 1)
+    .unwrap();
+  let _d2 = view
+    .upsert_member(NodeId(2), "192.0.2.2:9000", MemberState::Active, 2)
+    .unwrap();
+  let _d3 = view
+    .upsert_member(NodeId(3), "192.0.2.3:9000", MemberState::Active, 3)
+    .unwrap();
 
   // Oldest retained delta is epoch 2, so since=0 requires snapshot fallback.
   assert!(view.deltas_since(Epoch(0)).is_none());
@@ -166,7 +191,10 @@ fn deltas_since_and_snapshot_fallback() {
   let mut clone = TopoView::default();
   let snap = view.snapshot();
   assert!(clone.install_snapshot(&snap, 10).unwrap());
-  assert_eq!(clone.active_member_li(), vec![NodeId(1), NodeId(2), NodeId(3)]);
+  assert_eq!(
+    clone.active_member_li(),
+    vec![NodeId(1), NodeId(2), NodeId(3)]
+  );
   assert_eq!(clone.epoch(), Epoch(3));
 }
 

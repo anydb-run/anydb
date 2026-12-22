@@ -9,8 +9,8 @@ use std::{
 use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{CdcSource, KvErr};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{CdcSource, KvErr};
 use anydb_store::{
   Error, IsolationLevel, ScanScope, SqlTxn, SqlTxnCfg, TableStore, TxnDdlPolicy, TxnStateTag,
   row_prefix,

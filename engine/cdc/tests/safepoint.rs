@@ -7,8 +7,8 @@ use anydb_cdc::{
   Error, GcSafePoint, SAFE_POINT_TTL_S, SafePointLease, SafePointRegistration, hlc_to_tso,
   service_id_wide, tso_to_hlc,
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 

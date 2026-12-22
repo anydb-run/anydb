@@ -2,7 +2,7 @@
 
 use anydb_base::{MetaUsageDelta, OrgId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, CatalogOp, table_id_of};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{OrgMetaRecorder, OrgStore};
 use crate::{

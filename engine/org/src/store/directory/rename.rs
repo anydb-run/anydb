@@ -2,7 +2,7 @@
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 
 use super::{
   super::{

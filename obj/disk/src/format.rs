@@ -7,7 +7,7 @@
 //! - `[crc_table_off .. crc_table_off + block_cnt * 4)`: per-block checksum table (LE, tagged alg)
 //! - `[file_len - OBJ_FOOTER_LEN .. file_len)`: fixed 56-byte CRC32C-checksummed footer
 
-use anydb_obj_api::{Checksum, ChecksumAlg, ChecksumHasher, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
+use anydb_spi_obj::{Checksum, ChecksumAlg, ChecksumHasher, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
 use ihash::hash64;
 
 /// Magic prefix/suffix identifying an `anydb_obj_disk` object file.

@@ -5,7 +5,7 @@ use std::{cell::Cell, error, rc::Rc, time::Instant};
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
 use anydb_catalog::{table_boundary, table_prefix_with};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_kv_spi::{CdcEvent, CdcOp, CdcSource, KvErr};
+use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvErr};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 

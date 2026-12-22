@@ -8,7 +8,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceSlot, TSO_LOGICAL_BIT, Tso};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 

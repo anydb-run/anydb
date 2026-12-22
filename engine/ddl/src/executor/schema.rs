@@ -20,7 +20,7 @@ use anydb_catalog::{
   schema_publish_li, schema_ver_key,
 };
 use anydb_cdc::CdcChange;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use hio::{Either, maybe_yield, select};
 use hio_exec::TimerSlot;
 use hio_sync::AbortToken;

@@ -2,11 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 
-use anydb_obj_api::MemObjStore;
-use anydb_worker_host::ObjHostAdapter;
-use anydb_worker_spi::{
+use anydb_spi_obj::MemObjStore;
+use anydb_spi_worker::{
   ObjCall, ObjCallRes, ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
 };
+use anydb_worker_host::ObjHostAdapter;
 use hio::Runtime;
 
 use crate::state::OpsDbState;
@@ -161,11 +161,11 @@ impl MockExtBridge {
     let path = extract_path(&req.url);
     let key_id = find_header(&req.header_li, "x-acs-key-id").unwrap_or("");
     let sig = find_header(&req.header_li, "x-acs-signature").unwrap_or("");
-    self
-      .log
-      .borrow_mut()
-      .aliyun_call_li
-      .push((path.to_owned(), key_id.to_owned(), sig.len() == 64));
+    self.log.borrow_mut().aliyun_call_li.push((
+      path.to_owned(),
+      key_id.to_owned(),
+      sig.len() == 64,
+    ));
     if Self::take_fault(&self.fault.fail_aliyun_cnt) {
       return Ok(json_res(502, r#"{"error":"aliyun gateway error"}"#));
     }
@@ -182,7 +182,6 @@ impl MockExtBridge {
   }
 }
 
-
 fn extract_path(url: &str) -> &str {
   if let Some(pos) = url.find("://") {
     let rest = &url[pos + 3..];
@@ -193,7 +192,7 @@ fn extract_path(url: &str) -> &str {
   url
 }
 
-fn find_header<'a>(header_li: &'a [anydb_worker_spi::HeaderItem], name: &str) -> Option<&'a str> {
+fn find_header<'a>(header_li: &'a [anydb_spi_worker::HeaderItem], name: &str) -> Option<&'a str> {
   header_li
     .iter()
     .find(|h| h.name.eq_ignore_ascii_case(name))

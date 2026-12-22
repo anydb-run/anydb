@@ -16,7 +16,7 @@ use anydb_base::{
 };
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_engine_spi::EngineLoginReq;
-use anydb_kv_spi::{KvStore, WriteCond};
+use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet, EngineAllocation, Error,
   LeaseReq, OrgLoader, OrgMeta, OrgPlane, OrgRole, OrgSnapshot,

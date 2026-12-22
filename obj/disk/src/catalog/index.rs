@@ -6,7 +6,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjResult};
+use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjResult};
 use eliasfano::EliasFano;
 use hio::fs::{open_opt, remove_file, sync_dir};
 use icode::{Decode, Encode};

@@ -12,7 +12,7 @@ use anydb_catalog::{
   gc_task_open_keyspace_prefix, gc_task_quarantine_key, gc_task_quarantine_keyspace_prefix,
   is_cas_conflict,
 };
-use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvStore, KvTxn, WriteCond};
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;
 use log::warn;

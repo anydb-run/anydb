@@ -1,7 +1,7 @@
 //! Host IP reports, health, IPv4 pools and stateless IPv6 leases.
 
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::TenantId;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::TenantId;
 
 use crate::{
   error::{Error, Result},
@@ -15,7 +15,7 @@ use crate::{
   platform::MailPlane,
 };
 
-impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Inserts or replaces one host IP report and maintains its name index.
   pub async fn report_host_ip(&self, tenant_id: TenantId, record: &HostIpRecord) -> Result<()> {
     let payload = icode::encode(record);

@@ -1,6 +1,6 @@
 //! Static `EngineAdapterSpi` implementation for the authoritative DNS engine.
 
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   CredentialMode, CredentialPayload, EngineAdapterSpi, EngineId, ProvisionReq, ProvisionRes,
   Result, RetireReq,
 };
@@ -22,12 +22,12 @@ impl EngineAdapterSpi for DnsEngineAdapter {
       .ok()
       .filter(|norm| !norm.is_empty())
       .map(|_| ())
-      .ok_or_else(|| anydb_tenant_spi::Error::InvalidResourceName(name.to_owned()))
+      .ok_or_else(|| anydb_spi_tenant::Error::InvalidResourceName(name.to_owned()))
   }
 
   fn parse_config(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.is_empty() {
-      return Err(anydb_tenant_spi::Error::InvalidConfig(
+      return Err(anydb_spi_tenant::Error::InvalidConfig(
         "empty dns zone config".to_owned(),
       ));
     }

@@ -5,8 +5,8 @@
 
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceLayout};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvErr;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvErr;
 use anydb_runtime::{
   AnyDbConfig, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, Error, Result,
   RuntimeCdcFeed, runtime::slot_li,

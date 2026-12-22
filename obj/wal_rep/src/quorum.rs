@@ -10,7 +10,7 @@ use std::{
   task::{Poll, Waker},
 };
 
-use anydb_obj_api::ObjErr;
+use anydb_spi_obj::ObjErr;
 use ihash::HashMap;
 
 /// Boxed single-core future without a `Send` bound.

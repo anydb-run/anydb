@@ -11,8 +11,8 @@ use anydb_dns_core::{
   BASE_SCOPE_PRIVATE, BASE_SCOPE_SUBTREE, DnsEngineAdapter, DnsPlane, Error, RecordReq,
   SynthRecord, cname_slug, explicit_first, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf,
 };
-use anydb_kv_mock::MemKvStore;
-use anydb_tenant_spi::{
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_tenant::{
   EngineAdapterSpi, EngineHub, EngineId, SysRowCursor, SysScanReq, SysTableId, SysTableSpi,
   TableError, TenantId,
 };

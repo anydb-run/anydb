@@ -10,7 +10,7 @@
 use std::{collections::BTreeMap, mem::take};
 
 use anydb_index::{Handle, IndexEntry, IndexSpec};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 

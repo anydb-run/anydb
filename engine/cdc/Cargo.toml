@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_engine_spi = { workspace = true, default-features = false }
-anydb_kv_spi.workspace = true
+anydb_spi_kv.workspace = true
 hio.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
 hio_mesh.workspace = true
@@ -28,6 +28,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 anydb_catalog.workspace = true
-anydb_kv_mock.workspace = true
-anydb_kv_spi.workspace = true
+anydb_mock_kv.workspace = true
+anydb_spi_kv.workspace = true
 hio = { workspace = true, features = ["mock", "tcp"] }

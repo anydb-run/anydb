@@ -2,7 +2,7 @@
 
 use anydb_base::{EngineKind, OrgId};
 use anydb_catalog::{CatalogMutation, table_prefix_with};
-use anydb_kv_spi::WriteCond;
+use anydb_spi_kv::WriteCond;
 use anydb_tuple::ID_LEN;
 
 use super::super::crud::ORG_RBAC_INDEX_TABLE;

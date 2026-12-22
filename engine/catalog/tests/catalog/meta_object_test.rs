@@ -3,7 +3,7 @@ use std::error;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, DatabaseMeta, Error, FIRST_USER_OID, MetaKind, MetaObject};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

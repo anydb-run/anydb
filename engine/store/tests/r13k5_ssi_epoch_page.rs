@@ -4,8 +4,8 @@ use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, ssi_write_key};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;

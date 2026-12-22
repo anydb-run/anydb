@@ -7,7 +7,7 @@ use anydb_catalog::TableMeta;
 use anydb_exec::{Error as ExecError, ExecContext, compile_rc_as};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   OutputCol, PlanId, PlanIr, PlanNode, ScanNode, TableSnapshot, opt::OptimizerPipeline,
 };

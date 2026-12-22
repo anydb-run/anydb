@@ -2,7 +2,7 @@
 
 use anydb_base::ColId;
 use anydb_catalog::{IndexKind, IndexMeta, TableMeta, handle_col};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 
 use super::{
   CreateIndexReport, DdlCall, DdlExecutor, GinBackfillHost, HnswBuildCall, HnswBuildTarget,

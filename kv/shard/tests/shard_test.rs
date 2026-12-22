@@ -10,7 +10,7 @@ use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_topo::{OverrideReason, TopoOp};
 use anydb_kv_lsm::LsmErr;
 use anydb_kv_shard::{HotCfg, ShardErr, ShardMgr};
-use anydb_obj_api::{Epoch, MemObjStore};
+use anydb_spi_obj::{Epoch, MemObjStore};
 use hio_cache::RegionCfg;
 use memento_hash::{NodeId, ShardId};
 

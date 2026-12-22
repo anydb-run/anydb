@@ -1,7 +1,7 @@
 //! Error types for cluster routing and retry coordination.
 
 use anydb_cluster_topo::TopoErr;
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::{Error as HashErr, NodeId, ShardId};
 use thiserror::Error;
 

@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, future::Future, time::Duration};
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   ChecksumHasher, Epoch, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
   ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
   StreamPutInit,

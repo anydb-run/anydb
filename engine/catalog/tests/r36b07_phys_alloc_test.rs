@@ -5,7 +5,7 @@ use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, PhysExtent, RoleId, TimeoutBudget};
 use anydb_catalog::{Catalog, DatabaseMeta, FIRST_USER_PHYS_TABLE_ID};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 use ihash::HashSet;

@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta, table_boundary};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{
   IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds,
   ssi_table_range, ssi_write_key,

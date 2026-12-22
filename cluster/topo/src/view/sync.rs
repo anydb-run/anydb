@@ -1,6 +1,6 @@
 //! Snapshot export, atomic installation, and peer catch-up for [`TopoView`].
 
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::{NodeRing, ShardId};
 
@@ -17,11 +17,8 @@ impl TopoView {
     let mut member_li: Vec<MemberInfo> = self.member_map.values().cloned().collect();
     member_li.sort_unstable_by_key(|m| m.id);
 
-    let mut shard_override_li: Vec<(ShardId, OwnerOverride)> = self
-      .shard_override
-      .iter()
-      .map(|(&s, &o)| (s, o))
-      .collect();
+    let mut shard_override_li: Vec<(ShardId, OwnerOverride)> =
+      self.shard_override.iter().map(|(&s, &o)| (s, o)).collect();
     shard_override_li.sort_unstable_by_key(|(s, _)| *s);
 
     let mut shard_tombstone_li: Vec<(ShardId, Epoch)> = self

@@ -1,7 +1,7 @@
 //! r7d16: single-pass hash decorrelation for correlated and column-LHS `IN` / `ROW IN`.
 
 use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_exec::{ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, RowChunkSource, ScanExec, compile_rc};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef};

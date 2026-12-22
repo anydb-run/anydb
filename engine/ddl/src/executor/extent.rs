@@ -2,7 +2,7 @@
 
 use anydb_base::{OrgId, PhysExtent, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, gc_task_open_key};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use log::warn;
 
 use super::DdlExecutor;

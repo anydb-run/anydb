@@ -8,24 +8,17 @@ use std::{
 };
 
 use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
-use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
-use anydb_obj_s3::{
-  BucketNotificationConfig, BucketNotificationRule, EVENT_OBJECT_CREATED_PUT,
-};
-use anydb_sys_table::{
-  StoredValue, decode_stored, decode_tenant_key, prefix_upper, tenant_main_prefix,
-};
-use anydb_tenant::{
-  ERR_LOOP_DEPTH_EXCEEDED, OutboxEntry, RuleArgs, TenantPlane, TriggerErrorRecord,
-};
-use anydb_tenant_spi::{
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_net::Shutdown;
+use anydb_obj_s3::{BucketNotificationConfig, BucketNotificationRule, EVENT_OBJECT_CREATED_PUT};
+use anydb_pg_engine::{EngineCtx, SessionHandle};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_obj::{ObjKey, ObjStore};
+use anydb_spi_tenant::{
   AuthSession, CapMask, EngineId, EngineMask, EventEmitSpi, EventInput, EventScope, EventStageReq,
   EventTxnSink, PrincipalId, SysTableId, TenantId, TriggerCtx,
 };
-use anydb_net::Shutdown;
-use anydb_obj_api::{ObjKey, ObjStore};
-use anydb_pg_engine::{EngineCtx, SessionHandle};
+use anydb_spi_worker::{FnPath, TriggerEvent, WorkerMethod, WorkerReq};
 use anydb_srv::{
   admin::{
     MetricsSnapshot,
@@ -35,7 +28,12 @@ use anydb_srv::{
   worker_obj::KvObjStore,
   worker_runtime::WorkerdRuntime,
 };
-use anydb_worker_spi::{FnPath, TriggerEvent, WorkerMethod, WorkerReq};
+use anydb_sys_table::{
+  StoredValue, decode_stored, decode_tenant_key, prefix_upper, tenant_main_prefix,
+};
+use anydb_tenant::{
+  ERR_LOOP_DEPTH_EXCEEDED, OutboxEntry, RuleArgs, TenantPlane, TriggerErrorRecord,
+};
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
 use hio::{current_net_core, spawn_local, tcp::TcpStream};
 use hio_buf::WriteRentExt;
@@ -47,8 +45,7 @@ const SCRIPT_B64: &str = "ZXhwb3J0IGRlZmF1bHQgewogIGFzeW5jIGZldGNoKCkgeyByZXR1cm
 const WRANGLER_BUNDLE: &[u8] = include_bytes!("fixtures/wrangler_verify.js");
 
 fn b64_encode(raw: &[u8]) -> String {
-  const TABLE: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
   for chunk in raw.chunks(3) {
     let first = u32::from(chunk[0]);
@@ -100,7 +97,11 @@ async fn pg_identity(
 ) -> anydb_engine_spi::SessionIdentity {
   let org_id = OrgId::new(tenant_id);
   engine
-    .ensure_org_id(org_id, &format!("tenant-{tenant_id}"), TimeoutCeiling::default())
+    .ensure_org_id(
+      org_id,
+      &format!("tenant-{tenant_id}"),
+      TimeoutCeiling::default(),
+    )
     .await
     .expect("org");
   let db = engine
@@ -135,7 +136,6 @@ async fn pg_identity(
     role_ceiling: TimeoutCeiling::default(),
   }
 }
-
 
 fn deploy_body_for(tenant_id: u64) -> String {
   format!(
@@ -380,8 +380,7 @@ fn tenant_plane_event_dispatch_and_hop_depth_breaker() {
       EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
         .expect("engine"),
     );
-    let runtime =
-      WorkerdRuntime::new(engine, 64 * 1024 * 1024, 8).expect("worker runtime");
+    let runtime = WorkerdRuntime::new(engine, 64 * 1024 * 1024, 8).expect("worker runtime");
     let etag = runtime
       .deploy_json(deploy_body_for(1).as_bytes(), 0)
       .await
@@ -524,8 +523,7 @@ fn sys_tenant_create_subtree_trigger_delivers_worker() {
       EngineCtx::from_backend(store.clone(), &anydb_runtime::AnyDbConfig::default())
         .expect("engine"),
     );
-    let runtime =
-      WorkerdRuntime::new(engine, 64 * 1024 * 1024, 8).expect("worker runtime");
+    let runtime = WorkerdRuntime::new(engine, 64 * 1024 * 1024, 8).expect("worker runtime");
     runtime
       .deploy_json(deploy_body_no_cron(1).as_bytes(), 0)
       .await

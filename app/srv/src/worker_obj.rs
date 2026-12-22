@@ -2,8 +2,8 @@
 
 use core::{fmt::Display, str};
 
-use anydb_kv_spi::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_obj_api::{
+use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey,
   ObjListPaginated, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
@@ -152,7 +152,7 @@ impl<B: KvStore> ObjStore for KvObjStore<B> {
       cond,
     };
     self.kv.write_batch(&[item], None).await.map_err(|err| {
-      if matches!(err, anydb_kv_spi::KvErr::AlreadyExists) {
+      if matches!(err, anydb_spi_kv::KvErr::AlreadyExists) {
         ObjErr::AlreadyExists
       } else {
         kv_err(err)

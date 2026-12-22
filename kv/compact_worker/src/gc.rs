@@ -1,7 +1,7 @@
 //! Watermark-safe garbage collector protecting snapshots and in-flight compactions.
 
 use anydb_kv_compact_spi::{CompactResult, CompactionStatus, CompactionsStore, SstId};
-use anydb_obj_api::{ObjKey, ObjStore};
+use anydb_spi_obj::{ObjKey, ObjStore};
 use ihash::{HashSet, HashSetExt};
 
 use crate::sst::sst_obj_key;

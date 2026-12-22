@@ -2,7 +2,7 @@
 use std::error;
 
 use anydb_base::{AuthCredential, EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{DEFAULT_ROLE_OID, EngineBootstrapReq, OrgStore, bootstrap_default_engine};
 use hio::MockRuntime;
 

@@ -19,7 +19,7 @@ use std::{collections::VecDeque, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{Datum, OwnedDatum, SqlType};
 use crc32fast::hash as crc32;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::SqlDialect;
 use hio::fs::remove_file;
 use ihash::HashMap;

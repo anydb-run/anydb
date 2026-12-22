@@ -1,5 +1,5 @@
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_exec::{BoundScalar, ChunkRowsExec, CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan, CorrelatedSubquerySpec, DataRow, Error as ExecError, ExecContext, OuterRowCell, PhysExec, Predicate, Result as ExecResult, ScalarExpr, ScanExec, SlotValue, SubqueryCell, ValuesExec, compile_rc};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use anydb_plan::{OuterRef, OutputCol, PlanIr, PlanNode, Slot, SubqueryKind, SubqueryRef};

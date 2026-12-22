@@ -3,8 +3,8 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, encode_adjacency, encode_vector};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
 use ordkey::prefix_end;
 

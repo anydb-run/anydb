@@ -1,7 +1,7 @@
 //! Published monthly usage manifests, per-user details, and gap recovery in KV storage.
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_org::DbReceipt;
 use hlc_clock::HlcTs;
 use ihash::HashMap;

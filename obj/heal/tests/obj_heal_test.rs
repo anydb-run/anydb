@@ -1,6 +1,6 @@
 use std::{cell::Cell, mem::size_of};
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use anydb_obj_ec::{EcCodec, EcProfile};

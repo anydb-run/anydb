@@ -4,8 +4,8 @@ use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 use ordkey::prefix_end;
@@ -92,7 +92,7 @@ impl KvStore for LoggingStore {
   }
 }
 
-async fn prefix_byte(kv: &ScopedMemKvStore, prefix: &[u8]) -> Result<u64, anydb_kv_spi::KvErr> {
+async fn prefix_byte(kv: &ScopedMemKvStore, prefix: &[u8]) -> Result<u64, anydb_spi_kv::KvErr> {
   let Some(end) = prefix_end(prefix) else {
     return Ok(0);
   };

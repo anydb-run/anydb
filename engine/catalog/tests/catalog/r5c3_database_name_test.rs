@@ -7,7 +7,7 @@ use anydb_catalog::{
   Catalog, DatabaseMeta, Error, FIRST_USER_OID, RenameDatabaseReq, db_key, db_name_key,
   db_norm_key, db_org_prefix, parse_db_key, parse_db_name_key,
 };
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use hio::MockRuntime;
 
 use super::support::TestCluster;

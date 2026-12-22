@@ -4,7 +4,7 @@ use anydb_kv_compact_worker::{
   CompactionWorker, SafeGc, SstEntry, WorkerCfg, WorkerOutcome, decode_sst, encode_sst,
   sst_obj_key,
 };
-use anydb_obj_api::{MemObjStore, ObjStore, PutMode};
+use anydb_spi_obj::{MemObjStore, ObjStore, PutMode};
 
 #[test]
 fn end_to_end_remote_compaction_reclaim_and_safe_gc() {

@@ -21,13 +21,13 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 thiserror.workspace = true
 hio_ctrl = "0.1.1"
-anydb_kv_spi.workspace = true
+anydb_spi_kv.workspace = true
 hio_exec = "0.2.4"
 hio_trait.workspace = true
 
 [dev-dependencies]
 anydb_store.workspace = true
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 
 hio = { workspace = true, features = ["mock"] }
 hlc_clock.workspace = true

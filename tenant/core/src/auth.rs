@@ -1,7 +1,7 @@
 //! Per-core tenant authentication and resource authorization.
 
-use anydb_kv_spi::{KeyRange, KvStore};
-use anydb_tenant_spi::{
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_tenant::{
   AuthReq, AuthSession, CapMask, ConnLease, PrincipalId, ResourceId, TenantAuthSpi, TenantGate,
   TenantId, TriggerCtx,
 };

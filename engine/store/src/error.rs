@@ -11,7 +11,7 @@ use anydb_base::{
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_tuple::Error as TupleError;
 use hlc_clock::HlcTs;
 use thiserror::Error;

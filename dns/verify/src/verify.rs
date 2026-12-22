@@ -3,14 +3,14 @@
 use core::{convert::Infallible, result::Result as CoreResult};
 use std::net::Ipv6Addr;
 
-use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_mail_core::{
   DKIM_ACTIVE, DomainCheckRecord, MailDomainRecord, MailPlane, VERIFY_DEGRADED, VERIFY_PENDING,
   VERIFY_SUSPENDED, VERIFY_VERIFIED, cname_slug, dkim_aad, dkim_key_seed, domain_global_key,
   domain_global_value, encrypt_secret,
 };
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::{
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::{
   EngineId, EventEmitSpi, EventInput, EventStageReq, EventTxnSink, SysRowCursor, SysScanReq,
   SysTableId, SysTableSpi, TenantId, TriggerCtx,
 };

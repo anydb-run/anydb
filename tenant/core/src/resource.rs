@@ -1,7 +1,7 @@
 //! Multi-engine resource directory, principals, credentials and grants.
 
 use anydb_sys_table::{IndexEntry, PutReq, WritePolicy};
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   AuthSession, CapMask, CredentialMode, EngineChain, EngineHub, EngineId, ProvisionReq, ResourceId,
   RetireReq, TenantId,
 };
@@ -35,7 +35,7 @@ pub struct ResourceArgs<'a> {
   pub password: Option<&'a [u8]>,
 }
 
-impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
+impl<S: anydb_spi_kv::KvStore + Clone> TenantPlane<S> {
   /// Provisions one logical resource through the static engine hub.
   pub async fn provision_resource<H: EngineChain>(
     &self,
@@ -47,7 +47,7 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
       return Err(Error::GateBlocked);
     }
     if !hub.is_registered(args.engine_id) {
-      return Err(Error::Spi(anydb_tenant_spi::Error::EngineNotRegistered));
+      return Err(Error::Spi(anydb_spi_tenant::Error::EngineNotRegistered));
     }
     if let Some(meta) = self.load_tenant(tenant_id).await?
       && meta.resource_limit > 0
@@ -59,7 +59,7 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
         .filter(|record| record.state != RESOURCE_RETIRED)
         .count();
       if live >= meta.resource_limit as usize {
-        return Err(Error::Spi(anydb_tenant_spi::Error::QuotaExceeded));
+        return Err(Error::Spi(anydb_spi_tenant::Error::QuotaExceeded));
       }
     }
     hub.validate_resource_name(args.engine_id, args.name)?;
@@ -127,10 +127,10 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
     self
       .store
       .write_batch(
-        &[anydb_kv_spi::WriteItem {
+        &[anydb_spi_kv::WriteItem {
           key: global_key,
-          op: anydb_kv_spi::WriteOp::Put(tenant_id.get().to_be_bytes().to_vec()),
-          cond: anydb_kv_spi::WriteCond::IfAbsent,
+          op: anydb_spi_kv::WriteOp::Put(tenant_id.get().to_be_bytes().to_vec()),
+          cond: anydb_spi_kv::WriteCond::IfAbsent,
         }],
         None,
       )
@@ -340,7 +340,7 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
     engine_id: EngineId,
   ) -> Result<Vec<CredentialRecord>> {
     let mut req =
-      anydb_tenant_spi::SysScanReq::new(anydb_tenant_spi::SysTableId::CREDENTIAL, tenant_id);
+      anydb_spi_tenant::SysScanReq::new(anydb_spi_tenant::SysTableId::CREDENTIAL, tenant_id);
     req.limit = 1024;
     let mut cursor = self.credentials.scan(self.store.clone(), req).await?;
     let mut out = Vec::new();
@@ -367,7 +367,7 @@ impl<S: anydb_kv_spi::KvStore + Clone> TenantPlane<S> {
     match (mode, args.password) {
       (CredentialMode::None, _) | (CredentialMode::Optional, None) => Ok(None),
       (CredentialMode::Required, None) => {
-        Err(Error::Spi(anydb_tenant_spi::Error::InvalidCredential))
+        Err(Error::Spi(anydb_spi_tenant::Error::InvalidCredential))
       }
       (_, Some(password)) => {
         let payload = hub.encode_credential(args.engine_id, 1, password)?;

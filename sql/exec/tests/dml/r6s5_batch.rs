@@ -2,11 +2,11 @@ mod r6s5_batch_test {
   use core::future::Future;
   use std::time::Instant;
 
-  use anydb_kv_spi::{
+  use anydb_spi_kv::{
     CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
     WriteItem,
   };
-  use anydb_kv_mock::spi::{MemKvStore, ScopedMemKvTxn};
+  use anydb_mock_kv::spi::{MemKvStore, ScopedMemKvTxn};
   use hlc_clock::HlcTs;
 
   use super::*;

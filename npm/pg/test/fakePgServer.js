@@ -47,7 +47,12 @@ export const FS_BACKEND = 0,
   FS_AUTH_SCRAM = 4,
   FS_SSL_REQUIRED = 5,
   FS_SEND_SPLIT = 6,
-  FS_FAIL_SQL = 7
+  FS_FAIL_SQL = 7,
+  FS_AUTH_GSS = 8
+
+// AuthenticationGSS: offered alone so the client must reject it while the
+// server keeps its side of the connection open.
+const AUTH_GSS = 7
 
 const authMessageBuild = (code, extra) =>
   frameBuild(0x52, byteConcat([int32Enc(code), extra || new Uint8Array(0)]))
@@ -332,6 +337,10 @@ export const fakePgServerStart = async (opt_li = [], password = 'secret') => {
         if (type !== MSG_PASSWORD) throw new Error('expected clear password')
         log_li.push(['clear', cstringDec(msg_body, 0)[0]])
         send(authMessageBuild(AUTH_OK))
+      } else if (flag.has(FS_AUTH_GSS)) {
+        send(authMessageBuild(AUTH_GSS))
+        await new Promise((resolve) => socket.once('close', resolve))
+        return
       } else {
         send(authMessageBuild(AUTH_OK))
       }
@@ -440,6 +449,23 @@ export const fakePgServerStart = async (opt_li = [], password = 'secret') => {
     port,
     log_li,
     tx_log_li: () => (conn_li.length ? null : null),
+    // Resolves true once every accepted client connection has gone away, or
+    // false after `timeoutMs` when the client is still holding one open.
+    connClosedWait: (timeoutMs = 2000) =>
+      new Promise((resolve) => {
+        const open_li = conn_li.filter((sock) => !sock.destroyed)
+        if (open_li.length === 0) return resolve(true)
+        const on_close = () => {
+            if (!open_li.every((sock) => sock.destroyed)) return
+            clearTimeout(timer)
+            resolve(true)
+          },
+          timer = setTimeout(() => {
+            open_li.forEach((sock) => sock.off('close', on_close))
+            resolve(false)
+          }, timeoutMs)
+        open_li.forEach((sock) => sock.once('close', on_close))
+      }),
     close: () =>
       new Promise((resolve) => {
         for (const sock of conn_li) sock.destroy()

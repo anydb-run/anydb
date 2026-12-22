@@ -10,7 +10,7 @@
 
 use anydb_base::{EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use ordkey::next_key;
 
 use super::{OrgMetaRecorder, OrgStore, retry_cas};

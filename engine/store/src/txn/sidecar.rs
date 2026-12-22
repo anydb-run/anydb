@@ -5,7 +5,7 @@
 //! to the transaction, so commit performs no extra snapshot read RPC and writes
 //! no separate owner keys.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::SqlTxn;
 use crate::usage::sidecar_object_byte;

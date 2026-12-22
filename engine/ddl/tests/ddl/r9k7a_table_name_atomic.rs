@@ -3,7 +3,7 @@
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget};
 use anydb_catalog::{Catalog, CatalogNameKind, TableKey, meta_name_key, meta_name_schema_prefix};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
-use anydb_kv_spi::{KeyRange, KvPair, KvStore};
+use anydb_spi_kv::{KeyRange, KvPair, KvStore};
 use hio::MockRuntime;
 use ordkey::prefix_end;
 

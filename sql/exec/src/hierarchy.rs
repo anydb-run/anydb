@@ -21,7 +21,7 @@ use core::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::HierarchyPath;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};

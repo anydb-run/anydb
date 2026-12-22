@@ -8,7 +8,7 @@ use anydb_fts::{
   store::{GinStore, KvGinStore},
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::{seq::SeqAlloc, *};

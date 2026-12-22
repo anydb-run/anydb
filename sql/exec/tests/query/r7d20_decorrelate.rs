@@ -2,7 +2,7 @@
 //! correlated scalar aggregate subqueries with full SQL 3VL semantics.
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_exec::{ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, RowChunkSource, ScanExec, compile_rc};
 use anydb_expr::{BinaryOp, ExprNode, FuncId};
 use anydb_plan::{ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef};

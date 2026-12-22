@@ -6,8 +6,8 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{KeyspaceCodec, Tso};
 use anydb_cdc::{hlc_to_tso, tso_to_hlc};
 use anydb_ddl::{GcBound, SafePointPlane, SafePointSet};
-use anydb_kv_mock::spi::{MemKvStore, MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MemKvStore, MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{
   CdcEvent, CdcSource, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
   LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
 };

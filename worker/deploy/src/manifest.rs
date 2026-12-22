@@ -1,6 +1,6 @@
 //! Versioned worker bundle manifest types, validation, and deterministic ETag calculation.
 
-use anydb_worker_spi::WorkerChunkKind;
+use anydb_spi_worker::WorkerChunkKind;
 use crc32fast::Hasher;
 use cron_tick::CronExpr;
 use ihash::{HashSet, HashSetExt};
@@ -71,7 +71,7 @@ pub fn is_text_chunk(kind: WorkerChunkKind) -> bool {
 }
 
 mod chunk_kind_serde {
-  use anydb_worker_spi::WorkerChunkKind;
+  use anydb_spi_worker::WorkerChunkKind;
   use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
 
   use super::{chunk_kind_name, parse_chunk_kind};

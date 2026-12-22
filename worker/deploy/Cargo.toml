@@ -14,9 +14,9 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_cron_spi.workspace = true
-anydb_obj_api.workspace = true
-anydb_worker_spi.workspace = true
+anydb_spi_cron.workspace = true
+anydb_spi_obj.workspace = true
+anydb_spi_worker.workspace = true
 crc32fast.workspace = true
 cron_tick.workspace = true
 ihash.workspace = true
@@ -27,5 +27,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 anydb_cron_sched.workspace = true
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 hio = { workspace = true, features = ["macro"] }

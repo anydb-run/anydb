@@ -4,7 +4,7 @@ use core::cmp::Reverse;
 use std::{collections::BinaryHeap, rc::Rc};
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use ordkey::{next_key, prefix_end};

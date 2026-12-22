@@ -2,13 +2,13 @@
 
 use std::{cell::RefCell, future::Future, rc::Rc};
 
-use anydb_kv_spi::{KeyRange, KvPair, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
+use anydb_spi_kv::{KeyRange, KvPair, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_sys_table::{
   StoredValue, ValueVer, decode_stored, decode_tenant_key, encode_stored, prefix_upper,
   tenant_main_prefix, tenant_row_key,
 };
-use anydb_tenant_spi::{SysTableId, TenantId};
-use anydb_worker_spi::{EngineId, ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerResult};
+use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_worker::{EngineId, ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerResult};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
 
@@ -547,12 +547,12 @@ impl<S> SysErrorSink<S> {
 impl<S: KvStore> ErrorSink for SysErrorSink<S> {
   async fn record_error(&self, rec: ErrorRecord) -> WorkerResult<()> {
     let item = error_row_item(&rec)
-      .map_err(|err| anydb_worker_spi::WorkerErr::Db(err.to_string().into()))?;
+      .map_err(|err| anydb_spi_worker::WorkerErr::Db(err.to_string().into()))?;
     self
       .store
       .write_batch(&[item], None)
       .await
       .map(|_| ())
-      .map_err(|e| anydb_worker_spi::WorkerErr::Db(e.to_string().into()))
+      .map_err(|e| anydb_spi_worker::WorkerErr::Db(e.to_string().into()))
   }
 }

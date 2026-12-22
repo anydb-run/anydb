@@ -4,7 +4,7 @@ mod cursor;
 mod index;
 mod wal;
 
-use anydb_obj_api::{Checksum, Epoch, ObjKey, ObjMeta};
+use anydb_spi_obj::{Checksum, Epoch, ObjKey, ObjMeta};
 use icode::{Decode, Encode};
 
 pub use cursor::CatalogCursor;

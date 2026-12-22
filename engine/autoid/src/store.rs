@@ -13,7 +13,7 @@ use anydb_catalog::{
   autoid_org_end, autoid_org_prefix, autoid_table_end, autoid_table_prefix, commit_txn_mutations,
   hlc_to_tso_u64, is_cas_conflict,
 };
-use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
 
 use crate::{
   cache::AutoIdSlot,

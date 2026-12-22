@@ -1,12 +1,12 @@
 //! Route-rule evaluation for inbound RCPT TO policy.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_mail_core::{
   ACTION_FORWARD, ACTION_MAILBOX, ACTION_REJECT, ACTION_WORKER, MailPlane, ROUTE_CATCH_ALL,
   ROUTE_EXACT, ROUTE_PLUS_PREFIX,
 };
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::TenantId;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::TenantId;
 
 use crate::{
   error::Result,

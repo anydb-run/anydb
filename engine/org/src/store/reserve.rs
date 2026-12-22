@@ -4,7 +4,7 @@ use std::str::from_utf8;
 
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_tuple::ID_LEN;
 use hipstr::LocalHipStr;
 

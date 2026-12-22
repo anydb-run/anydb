@@ -9,7 +9,7 @@ use std::error;
 use anydb_base::{ColId, IndexId, OwnedDatum, TierPolicy};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
 use anydb_index::{Error as AnydbIndexError, Handle};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{Error, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 

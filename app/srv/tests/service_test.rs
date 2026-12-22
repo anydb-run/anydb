@@ -1,17 +1,14 @@
 //! Compile-time DNS and mail service wiring tests.
 
-use std::{fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process};
 
-use anydb_kv_mock::MemKvStore;
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_tenant::{EngineId, TenantId};
 use anydb_srv::service::{init_root_mail_base, load_mail_dns_cfg, service_engine_hub};
-use anydb_tenant_spi::{EngineId, TenantId};
 use hio::MockRuntime;
 
 fn temp_dir(tag: &str) -> PathBuf {
-  let dir = std::env::temp_dir().join(format!(
-    "anydb_srv_{tag}_{}",
-    std::process::id()
-  ));
+  let dir = env::temp_dir().join(format!("anydb_srv_{tag}_{}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   fs::create_dir_all(dir.join("mail")).expect("temp dir");
   dir
@@ -42,7 +39,11 @@ fn service_config_loads_dns_mail_and_local_send_gate() {
   assert_eq!(cfg.mail.port_li, vec![2525]);
   assert!(!cfg.local_send_enabled);
   fs::write(dir.join("mail").join("ip.nt"), "prefer_v6: true\n").expect("ip.nt");
-  assert!(load_mail_dns_cfg(&dir).expect("load config").local_send_enabled);
+  assert!(
+    load_mail_dns_cfg(&dir)
+      .expect("load config")
+      .local_send_enabled
+  );
   let _ = fs::remove_dir_all(&dir);
 }
 
@@ -51,8 +52,16 @@ fn service_engine_hub_registers_dns_and_mail() {
   let hub = service_engine_hub();
   assert!(hub.is_registered(EngineId::DNS));
   assert!(hub.is_registered(EngineId::MAIL));
-  assert!(hub.validate_resource_name(EngineId::DNS, "example.test").is_ok());
-  assert!(hub.validate_resource_name(EngineId::MAIL, "example.test").is_ok());
+  assert!(
+    hub
+      .validate_resource_name(EngineId::DNS, "example.test")
+      .is_ok()
+  );
+  assert!(
+    hub
+      .validate_resource_name(EngineId::MAIL, "example.test")
+      .is_ok()
+  );
 }
 
 #[test]

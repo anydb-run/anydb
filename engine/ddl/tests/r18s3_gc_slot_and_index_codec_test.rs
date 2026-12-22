@@ -8,7 +8,7 @@ use anydb_catalog::{
   wire::{Reader as CatalogReader, Writer as CatalogWriter},
 };
 use anydb_ddl::{GcTask, JobCheckpoint, table_range};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

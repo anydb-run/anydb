@@ -3,7 +3,7 @@
 use core::slice::from_ref;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, UserId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{
   DbEngine, DbReceipt, DbRequest, DbResourceVisibility, Error as OrgError, OrgMeta, OrgRole,
   UserRecord,

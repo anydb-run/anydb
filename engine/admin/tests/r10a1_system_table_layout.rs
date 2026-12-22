@@ -15,8 +15,8 @@ use anydb_catalog::{
   SYS_NOTIFY_LOG, SYS_REPL_SLOT, SYS_REPL_SNAPSHOT, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, SYS_STATS,
   SYS_SUB_LEASE, SystemZone, system_zone,
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_org::{
   ORG_TABLE_END, SYS_CONN_LEASE, SYS_ORG, SYS_ORG_ACL, SYS_ORG_ACL_DOC, SYS_ORG_ALLOC,
   SYS_ORG_BINDING, SYS_ORG_DB, SYS_ORG_DB_RETIRE, SYS_ORG_DESTROY, SYS_ORG_ROLE,

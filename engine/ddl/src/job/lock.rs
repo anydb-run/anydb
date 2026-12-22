@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use anydb_base::{EnvelopeReader, EnvelopeWriter, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{CatalogMutation, is_cas_conflict};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 
 use super::{DdlQueue, JobFence, table_lock_key};
 use crate::error::{

@@ -18,8 +18,8 @@ use anydb_exec::{
   encode_pk_handle_ordered,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode as PlanExprNode};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   ExprTy as PlanExprTy, JoinNode as PlanJoinNode, PlanId, PlanIr as TestPlanIr,
   PlanNode as PlanNodeIr, PlanRef, ScanNode, ValuesNode,

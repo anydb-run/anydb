@@ -1,4 +1,4 @@
-use anydb_obj_api::{MemObjStore, ObjKey, PoolId, PutMode, RangeSpec, SetId};
+use anydb_spi_obj::{MemObjStore, ObjKey, PoolId, PutMode, RangeSpec, SetId};
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{DriveSpec, ErasureSetCfg, PoolCfg, PoolCluster, PoolErr};
 

@@ -22,11 +22,11 @@ anydb_catalog.workspace = true
 anydb_engine_spi = { workspace = true, default-features = false }
 anydb_tuple.workspace = true
 thiserror.workspace = true
-anydb_kv_spi.workspace = true
+anydb_spi_kv.workspace = true
 
 [dev-dependencies]
 anydb_store.workspace = true
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 ctor.workspace = true
 hio = { workspace = true, features = ["mock"] }
 log_init.workspace = true

@@ -7,7 +7,7 @@ use anydb_base::{
   DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
 };
 use anydb_catalog::{Catalog, TableKey, db_key, schema_diff_key};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

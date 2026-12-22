@@ -15,13 +15,13 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
-anydb_kv_spi.workspace = true
+anydb_spi_kv.workspace = true
 anydb_tenant.workspace = true
-anydb_tenant_spi.workspace = true
+anydb_spi_tenant.workspace = true
 icode.workspace = true
 ihash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 hio = { workspace = true, features = ["macro"] }

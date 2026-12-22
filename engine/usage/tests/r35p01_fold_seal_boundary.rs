@@ -3,7 +3,7 @@
 use std::{error, result::Result as StdResult};
 
 use anydb_base::{EngineKind, OrgId, RawUsageDelta, TimeoutBudget, UserId};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_usage::{
   KvUsageStore, RawUsageKey, Result, UsageCtx, UsageRow, UsageStore, UsageTarget,
   encode_raw_delta, month_end_hour, month_of_hour, month_start_hour, raw_hour_range,

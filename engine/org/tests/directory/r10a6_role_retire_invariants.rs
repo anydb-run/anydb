@@ -5,8 +5,8 @@ use std::{error, rc::Rc};
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_org::{
   AclDoc, AclDocKind, AclRecord, DbCleanupBatch, DbEngine, DbInstall, DbRequest, DbRetireSpi,
   DbRetireTarget, EnabledEngineSet, EngineAllocation, Error, InstallFuture, OrgLoader, OrgRole,

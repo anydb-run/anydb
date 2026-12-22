@@ -1,6 +1,6 @@
 //! Exact byte-range to erasure stripe/shard sub-slice planner.
 
-use anydb_obj_api::RangeSpec;
+use anydb_spi_obj::RangeSpec;
 
 use crate::{
   codec::EcProfile,

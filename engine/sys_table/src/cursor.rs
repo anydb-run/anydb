@@ -1,7 +1,7 @@
 //! Bounded constant-memory streaming cursor over a tenant system table.
 
-use anydb_kv_spi::{KeyRange, KvPair, KvStore};
-use anydb_tenant_spi::{SysPredOp, SysPredicate, SysRow, SysRowCursor, SysScanReq, TableError};
+use anydb_spi_kv::{KeyRange, KvPair, KvStore};
+use anydb_spi_tenant::{SysPredOp, SysPredicate, SysRow, SysRowCursor, SysScanReq, TableError};
 use ordkey::next_key;
 
 use crate::{Error, decode_stored, key::tenant_main_prefix, prefix_upper};
@@ -53,7 +53,7 @@ impl<S: KvStore + Clone> SysCursor<S> {
       });
     }
     let remaining = if req.limit == 0 {
-      anydb_tenant_spi::DEFAULT_SCAN_LIMIT
+      anydb_spi_tenant::DEFAULT_SCAN_LIMIT
     } else {
       req.limit
     };
@@ -120,7 +120,7 @@ impl<S: KvStore + Clone> SysCursor<S> {
   }
 
   /// Returns the next matching row through the SPI trait result type.
-  pub async fn next_spi(&mut self) -> anydb_tenant_spi::TableResult<Option<SysRow>> {
+  pub async fn next_spi(&mut self) -> anydb_spi_tenant::TableResult<Option<SysRow>> {
     self.next_row().await.map_err(|err| match err {
       Error::Kv(kv) => TableError::Backend(kv.to_string()),
       Error::Contract(err) => TableError::Contract(err),
@@ -143,7 +143,7 @@ impl<S: KvStore + Clone> SysCursor<S> {
 }
 
 impl<S: KvStore + Clone> SysRowCursor for SysCursor<S> {
-  async fn next(&mut self) -> anydb_tenant_spi::TableResult<Option<SysRow>> {
+  async fn next(&mut self) -> anydb_spi_tenant::TableResult<Option<SysRow>> {
     self.next_spi().await
   }
 }

@@ -5,7 +5,7 @@ use std::{path::PathBuf, rc::Rc};
 
 use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect, SqlDialect};
 use hio_chan::{AsyncRx, RecvErr, TryRecvErr, spsc};
 

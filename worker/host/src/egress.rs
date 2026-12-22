@@ -5,7 +5,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_worker_spi::{WorkerErr, WorkerResult};
+use anydb_spi_worker::{WorkerErr, WorkerResult};
 
 /// Monotonic deadline shared by every step of one outbound operation.
 #[derive(Debug, Clone, Copy)]

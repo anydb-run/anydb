@@ -13,7 +13,7 @@ use anydb_base::{
 use anydb_catalog::{CatalogMutation, Error as CatalogError, commit_mutation_li, commit_txn_mutations};
 use anydb_cdc::{hlc_to_tso, kv_err_sqlstate, tso_to_hlc};
 use anydb_fts::error::Error as FtsError;
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_store::Error as StoreError;
 use hipstr::HipStr;
 use hlc_clock::HlcTs;

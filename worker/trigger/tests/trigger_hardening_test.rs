@@ -4,11 +4,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
+use anydb_mock_kv::spi::MemKvStore;
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
 use anydb_sys_table::{decode_tenant_key, tenant_main_prefix, tenant_row_key};
-use anydb_tenant_spi::{SysTableId, TenantId};
-use anydb_worker_spi::{
+use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_worker::{
   BundleLoader, EngineId, EngineStats, ErrorRecord, ErrorSink, FnPath, NoopWorkerHost,
   ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind,
   WorkerEngine, WorkerErr, WorkerHost, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,

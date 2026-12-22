@@ -1,7 +1,7 @@
 //! Global billing resource listing across org directories.
 
 use anydb_base::{DatabaseId, OrgId, PrefixRange, TimeoutBudget};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use ordkey::next_key;
 

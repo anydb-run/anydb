@@ -1,6 +1,6 @@
 //! Order-preserving MVCC key and value encoding over inverted [`HlcTs`].
 
-use anydb_kv_spi::WriteOp;
+use anydb_spi_kv::WriteOp;
 use hlc_clock::HlcTs;
 use ordkey::{decode_bytes, encode_bytes};
 

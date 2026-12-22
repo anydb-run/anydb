@@ -5,7 +5,7 @@ use std::{error, time::Instant};
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, TimeoutBudget, Tso};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
-use anydb_kv_spi::{CdcEvent, CdcOp, CdcSource, KvErr};
+use anydb_spi_kv::{CdcEvent, CdcOp, CdcSource, KvErr};
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 use hlc_clock::HlcTs;

@@ -1,8 +1,8 @@
 //! Per-core DNS control plane over tenant-sharded system tables.
 
-use anydb_kv_spi::{KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_sys_table::{IndexDef, SysRecordTable, global_entry_key};
-use anydb_tenant_spi::SysTableId;
+use anydb_spi_tenant::SysTableId;
 
 use crate::error::{Error, Result};
 

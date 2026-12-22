@@ -9,11 +9,11 @@ pub type Result<T> = CoreResult<T, Error>;
 #[derive(Debug)]
 pub enum Error {
   /// Tenant SPI contract error.
-  Spi(anydb_tenant_spi::Error),
+  Spi(anydb_spi_tenant::Error),
   /// System table error.
   Table(anydb_sys_table::Error),
   /// KV storage error.
-  Kv(anydb_kv_spi::KvErr),
+  Kv(anydb_spi_kv::KvErr),
   /// DNS wire library error.
   Wire(dns_wire::Error),
   /// IPv6 pool library error.
@@ -49,8 +49,8 @@ impl fmt::Display for Error {
 
 impl CoreError for Error {}
 
-impl From<anydb_tenant_spi::Error> for Error {
-  fn from(value: anydb_tenant_spi::Error) -> Self {
+impl From<anydb_spi_tenant::Error> for Error {
+  fn from(value: anydb_spi_tenant::Error) -> Self {
     Self::Spi(value)
   }
 }
@@ -69,11 +69,11 @@ impl From<anydb_sys_table::Error> for Error {
   }
 }
 
-impl From<anydb_kv_spi::KvErr> for Error {
-  fn from(value: anydb_kv_spi::KvErr) -> Self {
+impl From<anydb_spi_kv::KvErr> for Error {
+  fn from(value: anydb_spi_kv::KvErr) -> Self {
     match value {
-      anydb_kv_spi::KvErr::AlreadyExists | anydb_kv_spi::KvErr::Conflict => Self::Conflict,
-      anydb_kv_spi::KvErr::KeyNotFound => Self::NotFound,
+      anydb_spi_kv::KvErr::AlreadyExists | anydb_spi_kv::KvErr::Conflict => Self::Conflict,
+      anydb_spi_kv::KvErr::KeyNotFound => Self::NotFound,
       other => Self::Kv(other),
     }
   }

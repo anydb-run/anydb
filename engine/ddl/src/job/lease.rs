@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{CatalogMutation, DdlLease, ddl_shard_lease_key, is_cas_conflict};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 
 use super::{DdlQueue, ShardLease};
 use crate::error::{

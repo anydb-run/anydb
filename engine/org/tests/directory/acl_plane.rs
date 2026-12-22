@@ -8,7 +8,7 @@ use anydb_base::{
 };
 use anydb_catalog::Catalog;
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
   AclDoc, AclDocKind, AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet,
   EngineAllocation, LeaseReq, OrgInvalidationTarget, OrgLoader, OrgMeta, OrgPlane, OrgRole,

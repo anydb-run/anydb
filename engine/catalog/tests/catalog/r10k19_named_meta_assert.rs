@@ -8,7 +8,7 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject, MetaObjectKey,
   db_name_key, meta_name_key,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;

@@ -13,7 +13,7 @@ use anydb_catalog::{
   TableMeta,
 };
 use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 

@@ -1,6 +1,6 @@
 //! Explicit versioned binary codec for `.compactions` state objects (`ACMP` v1).
 
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use crc32fast::Hasher as Crc32;
 
 use crate::{

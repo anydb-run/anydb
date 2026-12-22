@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{SqlDiag, TimeoutCeiling};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth, SessionHandle,
   session_identity,

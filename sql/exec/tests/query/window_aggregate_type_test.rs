@@ -1,6 +1,6 @@
 //! Aggregate results honor the declared output type and PostgreSQL scales.
 use std::error;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{

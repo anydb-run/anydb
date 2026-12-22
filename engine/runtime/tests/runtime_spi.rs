@@ -9,8 +9,8 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_catalog::db_key;
 use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue, GcRun, SafePointPlane};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_runtime::{
   BackgroundCdcFeed, CoreClusterRuntime, CoreKeyspaceSet,
   runtime::{advance_gc, delete_gc_barrier, set_gc_barrier, slot_li},

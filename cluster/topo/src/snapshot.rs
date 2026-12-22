@@ -1,6 +1,6 @@
 //! Lossless topology snapshot carrying slot table, replacement chain, and tombstone watermark.
 
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use icode::{Decode, Encode};
 use memento_hash::{NodeId, NodeRingSnapshot, ShardId};
 
@@ -161,7 +161,8 @@ impl TopoSnapshot {
 
   /// Decodes a [`TopoSnapshot`] from an `icode` binary payload.
   pub fn decode(bytes: &[u8]) -> TopoResult<Self> {
-    let wire: WireTopoSnapshot = icode::decode(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
+    let wire: WireTopoSnapshot =
+      icode::decode(bytes).map_err(|_| TopoErr::Codec("decode failed"))?;
     if wire.version != SNAP_VERSION {
       return Err(TopoErr::Codec("unsupported snapshot version"));
     }

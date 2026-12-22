@@ -10,8 +10,8 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, ColumnMeta, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject,
   ReplicaIdentity, TableExtList, TableMeta, meta_name_key, meta_name_schema_prefix,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
 use ordkey::prefix_end;
 

@@ -4,7 +4,7 @@ use core::array::from_fn;
 use std::time::Instant;
 
 use anydb_base::{EngineKind, KeyRange, MetaUsageCtx, OrgId, TimeoutBudget};
-use anydb_kv_spi::{KeyRange as KvKeyRange, KvErr, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange as KvKeyRange, KvErr, KvStore, KvTxn};
 use anydb_org::{Error as AnydbOrgError, OrgStore};
 use anydb_usage::ENGINE_CNT;
 use hlc_clock::HlcTs;

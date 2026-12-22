@@ -7,8 +7,8 @@ use anydb_catalog::{CatalogMutation, autoid_key, commit_mutation_li};
 use anydb_index::{
   DELTA_TAG, Error, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, encode_adjacency,
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_tuple::Error as TupleError;
 use hio::MockRuntime;
 use ihash::hash64;

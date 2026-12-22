@@ -1,6 +1,6 @@
 use anydb_base::{EngineKind, OrgId, RoleId, TimeoutBudget, Tso, UserId};
 use anydb_catalog::{CatalogMutation, table_id_of, table_prefix_with};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
 
 use super::*;

@@ -1,7 +1,7 @@
 //! Configuration, durability semantics, and async loss window for [`crate::LsmEngine`].
 
 use anydb_kv_format::{DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE};
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 
 use crate::error::{LsmErr, LsmResult};
 

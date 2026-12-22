@@ -1,7 +1,7 @@
 //! Order-preserving keys for the 13 mail system tables and object bodies.
 
 use anydb_sys_table::global_entry_key;
-use anydb_tenant_spi::SysTableId;
+use anydb_spi_tenant::SysTableId;
 use ordkey::KeyEncoder;
 
 use crate::model::{ObjBlobRef, Placement};

@@ -2,8 +2,8 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;

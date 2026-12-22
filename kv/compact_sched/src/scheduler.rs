@@ -3,7 +3,7 @@
 use anydb_kv_compact_spi::{
   CompactResult, CompactionId, CompactionJob, CompactionStatus, CompactionsStore,
 };
-use anydb_obj_api::ObjStore;
+use anydb_spi_obj::ObjStore;
 
 use crate::planner::{CompactionPlanner, LevelSnapshot, SchedPolicy};
 

@@ -3,8 +3,8 @@
 use anydb_base::Tso;
 use anydb_catalog::table_prefix_with;
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, Error, hlc_to_tso};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{CdcSource, KvErr, KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{CdcSource, KvErr, KvStore, KvTxn};
 use hlc_clock::HlcTs;
 
 /// Builds a row key under a fixed physical table.

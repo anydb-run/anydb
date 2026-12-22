@@ -14,7 +14,7 @@ use anydb_catalog::{
 };
 use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
 use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ir::CoveringScanPlan,
   opt::index::{CoveringCheck, build_covering_scan_plan},

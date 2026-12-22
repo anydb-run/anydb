@@ -10,8 +10,8 @@ use anydb_cdc::{hlc_to_tso, tso_to_hlc};
 use anydb_ddl::{
   GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane, SafePointSet, table_range,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hlc_clock::HlcTs;
@@ -66,7 +66,7 @@ impl KvTxn for GcTestTxn {
     &mut self,
     key: Vec<u8>,
     val: Vec<u8>,
-    cond: anydb_kv_spi::WriteCond,
+    cond: anydb_spi_kv::WriteCond,
   ) -> KvResult<()> {
     self.inner.put_cond(key, val, cond)
   }
@@ -75,15 +75,15 @@ impl KvTxn for GcTestTxn {
     self.inner.delete(key)
   }
 
-  fn delete_cond(&mut self, key: Vec<u8>, cond: anydb_kv_spi::WriteCond) -> KvResult<()> {
+  fn delete_cond(&mut self, key: Vec<u8>, cond: anydb_spi_kv::WriteCond) -> KvResult<()> {
     self.inner.delete_cond(key, cond)
   }
 
   async fn lock_keys(
     &mut self,
     key_li: &[&[u8]],
-    mode: anydb_kv_spi::LockMode,
-    wait: anydb_kv_spi::LockWaitPolicy,
+    mode: anydb_spi_kv::LockMode,
+    wait: anydb_spi_kv::LockWaitPolicy,
     deadline: Option<Instant>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
@@ -93,7 +93,7 @@ impl KvTxn for GcTestTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<anydb_kv_spi::CommitRes> {
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<anydb_spi_kv::CommitRes> {
     let mut res = self.inner.commit(deadline).await?;
     res.commit_ts.physical_ms = res
       .commit_ts
@@ -194,7 +194,7 @@ async fn seed_table_rows(kv: &GcTestStore, phys: i64, cnt: u32) -> TestResult {
     items.push(WriteItem {
       key,
       op: WriteOp::Put(vec![1_u8]),
-      cond: anydb_kv_spi::WriteCond::None,
+      cond: anydb_spi_kv::WriteCond::None,
     });
   }
   kv.write_batch(&items, None).await?;

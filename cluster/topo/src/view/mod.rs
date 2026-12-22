@@ -7,7 +7,7 @@ use std::{
   collections::{BTreeMap, VecDeque},
 };
 
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use byte_ancestor::PrefixIndex;
 use ihash::{HashMap, HashMapExt};
 use memento_hash::{NodeId, NodeRing, ShardId};

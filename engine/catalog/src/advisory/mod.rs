@@ -17,7 +17,7 @@ use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, TimeoutKind};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_exec::timeout;
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};

@@ -1,10 +1,10 @@
 //! C03 verification: fixed counterexample `{2, 3} + 1`, contiguous replay, GC watermark, and snapshot integrity.
 
 use anydb_cluster_topo::{
-  ApplyOutcome, CatchUpOutcome, MemberState, OverrideReason, OwnerOverride, TopoErr,
-  TopoSnapshot, TopoView,
+  ApplyOutcome, CatchUpOutcome, MemberState, OverrideReason, OwnerOverride, TopoErr, TopoSnapshot,
+  TopoView,
 };
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::{NodeId, NodeRing, ShardId};
 
 #[test]
@@ -82,7 +82,12 @@ fn deletion_restart_tombstone_gc_watermark_and_no_resurrection() {
     .unwrap();
   all_deltas.push(old_shard_delta.clone());
   let old_prefix_delta = origin
-    .set_prefix_override(b"hot/".to_vec(), NodeId(3), Some(100), OverrideReason::HotSplit)
+    .set_prefix_override(
+      b"hot/".to_vec(),
+      NodeId(3),
+      Some(100),
+      OverrideReason::HotSplit,
+    )
     .unwrap();
   all_deltas.push(old_prefix_delta.clone());
   all_deltas.push(origin.clear_shard_override(ShardId(10)).unwrap());

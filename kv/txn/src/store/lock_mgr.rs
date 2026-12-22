@@ -13,7 +13,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_kv_spi::{KvErr, KvResult, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{KvErr, KvResult, LockMode, LockWaitPolicy};
 use hio::time::{timeout_at, try_now_ns};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 

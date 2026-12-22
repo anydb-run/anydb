@@ -14,7 +14,7 @@ use anydb_base::{
   SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_tuple::Error as TupleError;
 use hipstr::LocalHipStr;
 use thiserror::Error;

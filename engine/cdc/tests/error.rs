@@ -7,7 +7,7 @@ use anydb_base::{
   SQLSTATE_UNIQUE_VIOLATION, TimeoutKind, Tso,
 };
 use anydb_cdc::Error;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use hio_mesh::MeshError;
 
 #[test]

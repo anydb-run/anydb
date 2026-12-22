@@ -2,7 +2,7 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, Tso, UserId,
 };
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 
 use super::*;
 use crate::{

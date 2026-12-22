@@ -4,7 +4,7 @@
 
 use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{
   IsolationLevel, SqlTxnCfg, TableStore, ssi_range_bounds,
 };

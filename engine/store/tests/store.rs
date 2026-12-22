@@ -4,8 +4,8 @@ use std::{error, slice};
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvStore;
 use anydb_store::{
   Error, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_xmin, parse_prepared_row,
 };

@@ -13,7 +13,7 @@ use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
 use anydb_catalog::Catalog;
 use anydb_cdc::{Error as CdcError, PipelineCfg};
 use anydb_ddl::SafePointSet;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_NODE_MASK};
 use anydb_org::{OrgPlane, OrgStore};
 use anydb_usage::{KvUsageStore, UsageReceiver, UsageSender, channel_pair};

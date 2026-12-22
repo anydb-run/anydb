@@ -24,7 +24,7 @@ pub enum Error {
   Ddl(Box<anydb_ddl::Error>),
   /// Storage backend failure.
   #[error(transparent)]
-  Kv(Box<anydb_kv_spi::KvErr>),
+  Kv(Box<anydb_spi_kv::KvErr>),
   /// Ordered catalog CDC pipeline failure.
   #[error(transparent)]
   Cdc(Box<anydb_cdc::Error>),
@@ -70,7 +70,7 @@ macro_rules! boxed_from {
 
 boxed_from!(Catalog, anydb_catalog::Error);
 boxed_from!(Ddl, anydb_ddl::Error);
-boxed_from!(Kv, anydb_kv_spi::KvErr);
+boxed_from!(Kv, anydb_spi_kv::KvErr);
 boxed_from!(Cdc, anydb_cdc::Error);
 boxed_from!(Store, anydb_store::Error);
 boxed_from!(AutoId, anydb_autoid::AutoIdErr);

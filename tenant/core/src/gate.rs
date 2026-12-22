@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_tenant_spi::TenantGate;
+use anydb_spi_tenant::TenantGate;
 
 /// One cached tenant policy gate node linked to its parent slot.
 pub struct GateSlot {

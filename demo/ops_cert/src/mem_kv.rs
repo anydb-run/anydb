@@ -8,7 +8,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_kv_spi::{
+use anydb_spi_kv::{
   CommitMode, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
   LockWaitPolicy, WriteCond, WriteItem, WriteOp,
 };

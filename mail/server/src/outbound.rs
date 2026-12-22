@@ -7,11 +7,11 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_mail_core::{DKIM_ACTIVE, MailPlane, RSA_PQ_SECRET_LEN};
 use anydb_mail_route::{SourceChoice, SourceReq, select_source};
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::TenantId;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::TenantId;
 use hio_conn::{DialContext, DialOutcome, SourceIpPickerSpi};
 
 use crate::{

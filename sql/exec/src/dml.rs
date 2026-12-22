@@ -17,7 +17,7 @@ use anydb_base::{
 use anydb_index::{
   Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row as IndexRow, compile_expr,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{MergeMatch, ParamRef};
 use anydb_store::{SqlTxn, TableStore};

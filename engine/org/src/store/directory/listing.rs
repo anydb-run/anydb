@@ -3,7 +3,7 @@
 use core::slice::from_ref;
 
 use anydb_base::{DatabaseId, OrgId, PrefixRange, TimeoutBudget, UserId, tso_physical_ms};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use ordkey::next_key;
 
 use super::{

@@ -4,8 +4,8 @@ use core::{future::Future, iter};
 
 use anydb_dns_core::{SynthRecord, synth_dkim_txt, synth_fcrdns, synth_mx, synth_spf};
 use anydb_mail_core::{DKIM_ACTIVE, HostIpRecord, MailPlane};
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TenantId};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TenantId};
 use v6pool::Prefix64;
 
 /// Dynamic synthesis hook for one authoritative lookup miss.
@@ -35,12 +35,12 @@ impl DynamicZoneSpi for NoDynamic {
 }
 
 /// Dynamic provider reading live host IP rows, DKIM keys and `/64` leases.
-pub struct MailDynamic<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> {
+pub struct MailDynamic<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> {
   plane: MailPlane<S, O>,
   root_base: String,
 }
 
-impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailDynamic<S, O> {
+impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailDynamic<S, O> {
   /// Creates one dynamic provider bound to a mail control plane.
   pub fn new(plane: MailPlane<S, O>, root_base: impl Into<String>) -> Self {
     Self {
@@ -255,7 +255,7 @@ impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailDynamic<S, O> {
   }
 }
 
-impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> DynamicZoneSpi for MailDynamic<S, O> {
+impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> DynamicZoneSpi for MailDynamic<S, O> {
   async fn synthesize(
     &self,
     tenant_id: TenantId,

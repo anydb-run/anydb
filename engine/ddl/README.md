@@ -34,7 +34,7 @@ All catalog writes are committed in the same transaction as their `commit_ts`, s
 ```rust
 use anydb_catalog::TableMeta;
 use anydb_ddl::{DdlExecutor, DdlQueue, Error};
-use anydb_kv_mock::spi::MemKvStore;
+use anydb_mock_kv::spi::MemKvStore;
 
 async fn demo(
   store: MemKvStore,

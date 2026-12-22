@@ -11,7 +11,7 @@ use anydb_ddl::{
   SafePointReq,
 };
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, Row, VectorMetric};
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortToken;

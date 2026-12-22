@@ -5,7 +5,7 @@
 //! join instead of being rebuilt per outer row.
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{PlanRef, TableFunc, TableFuncNode};
 use anydb_sql_dialect::SqlDialect;
 

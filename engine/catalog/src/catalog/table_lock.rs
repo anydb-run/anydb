@@ -15,7 +15,7 @@
 //! owning statement can assert before it commits.
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
-use anydb_kv_spi::WriteCond;
+use anydb_spi_kv::WriteCond;
 
 pub(super) use super::table_lock_cache::TableLockEmptyCache;
 use super::{

@@ -14,6 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_obj_api.workspace = true
+anydb_spi_obj.workspace = true
 ec_simd = "0.2.2"
 thiserror.workspace = true

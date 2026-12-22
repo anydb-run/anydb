@@ -10,7 +10,7 @@
 
 use anydb_base::{EngineKind, OrgId, PrefixRange, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use ordkey::next_key;
 

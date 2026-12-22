@@ -6,7 +6,7 @@ use anydb_kv_format::{
   CompressionKind, EntryKind, FormatErr, Manifest, SstBuilder, SstMeta, WalRecord, decode_manifest,
   encode_wal_batch, encode_wal_frame,
 };
-use anydb_obj_api::{Epoch, ObjErr, ObjStore, PutMode};
+use anydb_spi_obj::{Epoch, ObjErr, ObjStore, PutMode};
 
 use crate::{
   config::LsmCfg,

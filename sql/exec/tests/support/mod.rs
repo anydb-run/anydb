@@ -12,7 +12,7 @@ use anydb_exec::{
   BeforeOutcome, DataRow, DmlEvent, DmlHostSpi, Error, IndexHandle, PartitionTarget, PhysExec,
   Result, SysViewHostSpi,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 /// Shared concrete host backing every executor test.
 pub struct BaseHost<B: KvStore> {

@@ -9,7 +9,7 @@ use std::{
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{MemberState, OverrideReason, TopoView};
 use anydb_kv_rpc::{KvLocalStore, KvRpcClient, KvRpcErr, KvRpcServer, KvScanItem, KvScanReq};
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;

@@ -2,7 +2,7 @@
 
 use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
 
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 
 /// Result alias for system table operations.
 pub type Result<T> = CoreResult<T, Error>;
@@ -13,7 +13,7 @@ pub enum Error {
   /// Underlying KV failure.
   Kv(KvErr),
   /// Tenant contract validation failure.
-  Contract(anydb_tenant_spi::Error),
+  Contract(anydb_spi_tenant::Error),
   /// Duplicate primary or unique index row.
   Conflict,
   /// Requested row does not exist.
@@ -48,8 +48,8 @@ impl From<KvErr> for Error {
   }
 }
 
-impl From<anydb_tenant_spi::Error> for Error {
-  fn from(value: anydb_tenant_spi::Error) -> Self {
+impl From<anydb_spi_tenant::Error> for Error {
+  fn from(value: anydb_spi_tenant::Error) -> Self {
     Self::Contract(value)
   }
 }

@@ -1,7 +1,7 @@
 //! Table descriptor CAS update implementation.
 
 use anydb_catalog::{CatalogMutation, SchemaDiffKind, obj_key};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 
 use super::{DdlExecutor, SchemaEpoch};
 use crate::{

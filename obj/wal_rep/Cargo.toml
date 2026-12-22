@@ -14,7 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_obj_api.workspace = true
+anydb_spi_obj.workspace = true
 ihash.workspace = true
 
 [dev-dependencies]

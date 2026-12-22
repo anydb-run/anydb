@@ -5,8 +5,8 @@ use std::{net::SocketAddr, rc::Rc};
 
 use anydb_dns_core::{DnsPlane, RecordReq};
 use anydb_dns_server::{AuthorityService, DnsServerConfig, NoDynamic, serve_tcp, serve_udp};
-use anydb_kv_mock::MemKvStore;
-use anydb_tenant_spi::TenantId;
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_tenant::TenantId;
 use dns_wire::{QType, RData};
 use hio_dns::{DnsClient, QueryMode, hio_udp::UdpSock};
 use hio_exec::{Executor, spawn_local};

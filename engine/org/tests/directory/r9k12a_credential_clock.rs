@@ -4,8 +4,8 @@ use std::error;
 
 use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, commit_mutation_li};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_org::{
   DbEngine, DbInstall, DbRequest, Error, InstallFuture, OrgRole, OrgStore, Result as OrgResult,
   org_role_key,

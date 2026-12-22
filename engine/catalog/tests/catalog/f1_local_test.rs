@@ -8,8 +8,8 @@ use anydb_catalog::{
   DatabaseMeta, Error, LeaseOwnerKind, LockMode, LockReq, LockWake, NodeLease, SchemaFence,
   SchemaValidator, advisory_owner_raw, node_lease_key, schema_ver_key, view_key,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvStore, KvTxn};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

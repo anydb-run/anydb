@@ -10,8 +10,8 @@ use anydb_catalog::{
   CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
   FIRST_USER_OID, MetaObject, MetaStream, ReplicaIdentity, TableExtList, TableKey, TableMeta,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{
   CdcEvent, CdcOp, CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
   WriteCond, WriteItem,
 };

@@ -4,7 +4,7 @@
 //! executor `work_mem` and the configured spill threshold all apply.
 
 use core::mem::size_of;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use std::{
   env, error, fs,
   path::PathBuf,

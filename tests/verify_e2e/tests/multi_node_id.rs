@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use anydb_autoid::{AutoIdKey, AutoIdKind, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_runtime::AnyDbConfig;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};
 use support::{NodeSet, exec, on_test_stack, scalar};

@@ -15,7 +15,7 @@ use anydb_exec::{
   ProjectExec, ScalarExpr, SlotValue, ValuesExec,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{BoundValue, ExprTy, PlanIr, Slot};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;

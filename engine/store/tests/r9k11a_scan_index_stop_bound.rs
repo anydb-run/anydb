@@ -4,7 +4,7 @@ use std::error::Error;
 use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_store::{SqlTxnCfg, TableStore};
 use anydb_tuple::{KeyDatum, encode_key};
 use hio::MockRuntime;

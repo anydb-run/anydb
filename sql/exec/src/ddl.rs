@@ -1,6 +1,6 @@
 //! Dialect transaction policy applied around DDL statements.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::{SqlDialect, TxnDdlMode};
 use anydb_store::{SqlTxn, TxnDdlPolicy};
 

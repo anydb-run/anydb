@@ -1,6 +1,6 @@
 //! Persistent CRC32C-framed topology, object locator, tombstone, and fence codecs.
 
-use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, PoolId, SetId};
+use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, PoolId, SetId};
 use anydb_obj_ec::EcProfile;
 
 use crate::{

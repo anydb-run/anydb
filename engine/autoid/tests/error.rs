@@ -4,7 +4,7 @@ use anydb_autoid::AutoIdErr;
 use anydb_base::{
   Error, SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
 };
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 
 #[test]
 fn conflict_is_retryable_and_other_failure_is_final() {

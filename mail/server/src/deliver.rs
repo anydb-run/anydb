@@ -6,8 +6,8 @@ use anydb_mail_core::{
   AttachmentInput, InboundMessageInput, MailDomainRecord, MessageRecord, ObjBlobRef,
   OutboundMessageInput, OutboxRecord, blob_ref, placement_for_size,
 };
-use anydb_obj_api::{ObjKey, ObjStore, PutMode};
-use anydb_tenant_spi::{TenantId, TriggerCtx};
+use anydb_spi_obj::{ObjKey, ObjStore, PutMode};
+use anydb_spi_tenant::{TenantId, TriggerCtx};
 
 use crate::{
   MailServer,
@@ -173,9 +173,9 @@ fn forward_blob_ref(
 
 impl<S, O, E, V> MailServer<S, O, E, V>
 where
-  S: anydb_kv_spi::KvStore + Clone,
+  S: anydb_spi_kv::KvStore + Clone,
   O: ObjStore,
-  E: anydb_tenant_spi::EventEmitSpi,
+  E: anydb_spi_tenant::EventEmitSpi,
   V: InboundAuthSpi,
 {
   /// Begins one inbound transaction from SMTP envelope metadata.

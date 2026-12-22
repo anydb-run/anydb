@@ -4,7 +4,7 @@ use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{
   ApplyOutcome, MemberState, OverrideReason, TopoDelta, TopoSnapshot, TopoView,
 };
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::{NodeId, ShardId};
 
 const TOTAL_KEYS: usize = 1_000_000;
@@ -55,7 +55,12 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
     .unwrap();
   log.push(d_prefix_live);
   let d_prefix_exp = origin
-    .set_prefix_override(b"tmp/".to_vec(), NodeId(1), Some(500), OverrideReason::HotSplit)
+    .set_prefix_override(
+      b"tmp/".to_vec(),
+      NodeId(1),
+      Some(500),
+      OverrideReason::HotSplit,
+    )
     .unwrap();
   log.push(d_prefix_exp.clone());
   log.push(origin.clear_shard_override(ShardId(17)).unwrap());
@@ -112,7 +117,9 @@ fn million_keys_zero_diff_across_scrambled_expiry_and_cross_window_reconnect() {
 
   // 2. Offline cross-window replica: fell behind > window, reconnects via encoded TopoSnapshot.
   let mut offline_router = ClusterRouter::new(NodeId(1), SHARD_COUNT, TopoView::new(8)).unwrap();
-  let _ = offline_router.apply_ordered(log[0].clone(), now_ms).unwrap();
+  let _ = offline_router
+    .apply_ordered(log[0].clone(), now_ms)
+    .unwrap();
   assert!(origin.deltas_since(offline_router.topo().epoch()).is_none());
   let full_snap = TopoSnapshot::decode(&origin.snapshot().encode()).unwrap();
   assert!(offline_router.install_snapshot(&full_snap, now_ms).unwrap());

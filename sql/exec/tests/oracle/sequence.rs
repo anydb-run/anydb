@@ -12,7 +12,7 @@ use anydb_exec::{
   SequenceMeta, SequenceState, ValuesExec,
 };
 use anydb_expr::ExprNode;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   BindContext, BoundValue, CatalogSnapshotView, ExprTy, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_ORG_ID, PlanId, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaMeta, SequenceCall,

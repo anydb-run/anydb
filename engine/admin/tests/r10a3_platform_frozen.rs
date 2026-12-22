@@ -7,7 +7,7 @@ use anydb_admin_core::{
   key::{frozen_key, frozen_org_prefix, parse_frozen_key},
 };
 use anydb_base::{OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 use support::TraceKvStore;
 

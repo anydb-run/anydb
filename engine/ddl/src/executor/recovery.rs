@@ -8,7 +8,7 @@
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{IndexKind, TableMeta, try_handle_col};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortToken;
 use ihash::{Entry, HashMap, HashMapExt};
 

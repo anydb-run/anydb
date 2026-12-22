@@ -17,7 +17,7 @@ cargo nextest run --all-features -p anydb_grpc --test transport 'batch_budget::'
 - PostgreSQL 分析查询用 `-p anydb_pg_engine --test analytics`，例如 `issue07g1a_regression::` 或 `issue07g2b_umami_query::`。
 - 表结构变更和回收用 `-p anydb_ddl --test ddl`，物化视图仍用 `--test matview`。
 - 存储引擎底层、分片事务与 RPC 用 `-p anydb_kv_lsm --test lsm_test`、`-p anydb_kv_txn --test txn_test`、`-p anydb_kv_shard --test shard_test` 与 `-p anydb_kv_rpc --test kv_rpc_test`。
-- 内存 KV SPI 与模拟集群用 `-p anydb_kv_mock --test kv_spi_test`。
+- 内存 KV SPI 与模拟集群用 `-p anydb_mock_kv --test kv_spi_test`。
 - Valkey 搜索用 `-p anydb_valkey_search --test search`，例如 `schema_gen::` 或 `json_semantics::`。
 - 基础类型用 `-p anydb_base --test base_suite`，表达式求值用 `-p anydb_expr --test expr_suite`；Oracle 与 MariaDB 特性仍保留各自独立目标。
 - 全文检索用 `-p anydb_fts --test fts_suite`，Valkey Lua 用 `-p anydb_valkey_lua --test lua_suite`。

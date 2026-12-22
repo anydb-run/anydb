@@ -6,7 +6,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_obj_api::{ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode};
+use anydb_spi_obj::{ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode};
 use ihash::{HashSet, HashSetExt};
 
 use crate::{

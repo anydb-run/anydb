@@ -1,11 +1,11 @@
 use std::{cell::Cell, rc::Rc};
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjKey, ObjListPaginated,
   ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use anydb_worker_host::ObjHostAdapter;
-use anydb_worker_spi::{ObjHost, ObjListOpt};
+use anydb_spi_worker::{ObjHost, ObjListOpt};
 
 /// Synthetic store representing one million keys with a single bounded page.
 struct MillionStore {

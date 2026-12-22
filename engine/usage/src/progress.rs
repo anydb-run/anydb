@@ -1,7 +1,7 @@
 //! Wall-clock settleable hour calculation with post-hour grace window.
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortToken;
 
 use crate::{

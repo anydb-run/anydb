@@ -2,7 +2,7 @@ use std::rc::Rc;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
 use anydb_exec::{Error as ExecError, ExecContext};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::TableStore;
 use hio::{MockRuntime, yield_now};

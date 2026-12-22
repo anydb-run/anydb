@@ -4,7 +4,6 @@ use core::{cell::RefCell, pin::pin, time::Duration};
 use std::{env, path::PathBuf, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
-use anydb_kv_spi::KvStore;
 use anydb_net::{CancelRegistry, PID_NODE_MASK, Shutdown, TlsAcceptorSlot};
 use anydb_org::{unregister_db_retire_hook, unregister_org_destroy_hook};
 use anydb_pg_engine::{
@@ -15,6 +14,7 @@ use anydb_pg_engine::{
 use anydb_pg_net::NetCfg;
 use anydb_pg_server::{CancelCfg, IdlePoolGroup, Listener, Server, ServerCfg, SessionOpenSpi};
 use anydb_runtime::{CdcFeedSpi, CdcOpen};
+use anydb_spi_kv::KvStore;
 use hio::{Either, current_net_core, select, try_spawn_local_in};
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_conn::{CoreStat as ServerStat, TlsMode, TlsSource};
@@ -34,7 +34,6 @@ use crate::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::tune_tcp,
-  service,
   server::{
     bootstrap::await_listener_li,
     generic::{ModuleCoreCtx, ModuleListener},
@@ -42,6 +41,7 @@ use crate::{
     pinned,
     scope::ModuleScope,
   },
+  service,
 };
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
@@ -316,8 +316,8 @@ where
 
   #[cfg(feature = "dns")]
   {
-    let conf_dir = env::var_os("ANYDB_CONF_DIR")
-      .map_or_else(|| PathBuf::from("/etc/anydb"), PathBuf::from);
+    let conf_dir =
+      env::var_os("ANYDB_CONF_DIR").map_or_else(|| PathBuf::from("/etc/anydb"), PathBuf::from);
     match service::spawn_core_services(&engine, &stop, &conf_dir) {
       Ok(extra) => handle_li.extend(extra),
       Err(err) => {

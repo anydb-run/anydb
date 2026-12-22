@@ -18,7 +18,7 @@ use anydb_ddl::{
   Error as DdlError, load_table, shard_of,
 };
 use anydb_index::Handle;
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::TableStore;
 use anydb_tuple::TABLE_PREFIX;
 use hio::MockRuntime;

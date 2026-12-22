@@ -1,10 +1,10 @@
 //! Adapters bridging `ObjStore`, `KvStore`, and summary error records to worker SPI.
 
-use anydb_kv_spi::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
-use anydb_obj_api::{
+use anydb_spi_kv::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_obj::{
   ListCursor, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjStore, PutMode, RangeSpec,
 };
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjInfo, ObjListOpt,
   ObjListRes, ObjPutMode, ObjPutOpt, ObjRange, WorkerErr, WorkerResult,
 };
@@ -317,7 +317,7 @@ impl<S: ObjStore + ObjListPaginated> ObjHost for ObjHostAdapter<S> {
   }
 }
 
-/// Adapter implementing [`DbHost`] directly over any `anydb_kv_spi::KvStore`.
+/// Adapter implementing [`DbHost`] directly over any `anydb_spi_kv::KvStore`.
 #[derive(Clone)]
 pub struct DbHostAdapter<S> {
   store: S,

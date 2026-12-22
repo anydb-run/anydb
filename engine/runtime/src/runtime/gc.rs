@@ -12,7 +12,7 @@ use core::{cell::RefCell, mem::take};
 
 use anydb_base::KeyspaceCodec;
 use anydb_ddl::{GcQueue, GcRun, GcTarget, SafePointPlane};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use crate::error::{Error, Result};
 

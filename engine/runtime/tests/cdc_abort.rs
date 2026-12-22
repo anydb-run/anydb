@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
 use anydb_cdc::{CdcPipeline, Error as CdcError, PipelineCfg};
-use anydb_kv_spi::{CdcEvent, CdcSource, KvErr, KvResult};
+use anydb_spi_kv::{CdcEvent, CdcSource, KvErr, KvResult};
 use anydb_runtime::runtime::{BackgroundCdcFeed, CdcFeedSpi};
 use hio::Runtime;
 use hio_exec::{sleep, timeout};

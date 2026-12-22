@@ -5,8 +5,8 @@ use std::{cell::Cell, error, future::pending, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_exec::{Error, ExecContext, PhysExec, ScanExec, TableScanExec};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
   WriteItem,
 };

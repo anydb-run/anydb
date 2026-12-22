@@ -1,9 +1,9 @@
 //! Streaming `SysTableSpi` projection over the 13 mail system tables.
 
-use anydb_kv_spi::KvStore;
-use anydb_obj_api::ObjStore;
+use anydb_spi_kv::KvStore;
+use anydb_spi_obj::ObjStore;
 use anydb_sys_table::{SysCursor, decode_stored, tenant_main_prefix};
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   SysMutateReq, SysMutateRes, SysMutation, SysRow, SysRowCursor, SysScanReq, SysTableId,
   SysTableSpi, TableError, TableResult, TenantId,
 };
@@ -54,12 +54,12 @@ impl<S: KvStore + Clone, O: ObjStore> SysTableSpi for MailPlane<S, O> {
   async fn scan_stream(&self, req: SysScanReq) -> TableResult<Self::Cursor> {
     if req.include_subtree {
       return Err(TableError::Contract(
-        anydb_tenant_spi::Error::InvalidArgument("mail plane scan is single-tenant"),
+        anydb_spi_tenant::Error::InvalidArgument("mail plane scan is single-tenant"),
       ));
     }
     let table = self.table_of(req.table).ok_or(TableError::TableNotFound)?;
     let limit = if req.limit == 0 {
-      anydb_tenant_spi::DEFAULT_SCAN_LIMIT
+      anydb_spi_tenant::DEFAULT_SCAN_LIMIT
     } else {
       req.limit
     };
@@ -119,8 +119,8 @@ impl<S: KvStore + Clone, O: ObjStore> SysTableSpi for MailPlane<S, O> {
 
 fn sys_to_table_error(err: anydb_sys_table::Error) -> TableError {
   match err {
-    anydb_sys_table::Error::Conflict => TableError::Contract(anydb_tenant_spi::Error::Conflict),
-    anydb_sys_table::Error::NotFound => TableError::Contract(anydb_tenant_spi::Error::NotFound),
+    anydb_sys_table::Error::Conflict => TableError::Contract(anydb_spi_tenant::Error::Conflict),
+    anydb_sys_table::Error::NotFound => TableError::Contract(anydb_spi_tenant::Error::NotFound),
     anydb_sys_table::Error::Contract(err) => TableError::Contract(err),
     other => TableError::Backend(other.to_string()),
   }

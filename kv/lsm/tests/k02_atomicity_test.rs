@@ -18,7 +18,7 @@ use anydb_kv_format::{FormatErr, MIN_BLOCK_SIZE, WalOp, WalRecord, encode_wal_fr
 use anydb_kv_lsm::{
   DurabilityMode, LsmCfg, LsmEngine, LsmErr, WAL_LIST_PAGE_SIZE, wal_key_str, wal_tail_key_str,
 };
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Epoch, ListPage, ListPageReq, MemObjStore, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult,
   ObjStore, PutMode, RangeSpec,
 };

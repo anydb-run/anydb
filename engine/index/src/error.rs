@@ -9,7 +9,7 @@ use anydb_base::{
   TimeoutBudget, Tso,
 };
 use anydb_catalog::IndexState;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use hlc_clock::HlcTs;
 use thiserror::Error;
 

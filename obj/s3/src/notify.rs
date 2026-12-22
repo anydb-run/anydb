@@ -1,8 +1,8 @@
 //! S3 `PutBucketNotificationConfiguration` projection into tenant trigger rules.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_tenant::{RuleArgs, TenantPlane, TriggerRuleRecord};
-use anydb_tenant_spi::{AuthSession, EngineId, EventScope, TenantId};
+use anydb_spi_tenant::{AuthSession, EngineId, EventScope, TenantId};
 
 use crate::error::{Error, Result};
 

@@ -11,18 +11,18 @@ use std::{
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SqlDiag, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_pg_engine::{EngineCtx, SessionHandle};
-use anydb_tenant::TenantPlane;
-use anydb_tenant_spi::{
+use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_tenant::{
   EngineId, EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TenantId, TriggerCtx,
 };
-use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, FetchHost, ObjCall, ObjCallRes, ObjHost, SocketHost,
   SqlCallKind, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr,
   WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
+use anydb_tenant::TenantPlane;
+use anydb_worker_host::{EgressPolicy, HioFetchHost, HioSocketHost, ObjHostAdapter};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 

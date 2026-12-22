@@ -29,8 +29,8 @@ use std::{
   io::Write,
 };
 
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_tuple::encode_memcmp;
 use anydb_verify_e2e::{loopback_pair, mock_runtime};

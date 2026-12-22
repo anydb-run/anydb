@@ -4,7 +4,7 @@ use std::error;
 
 use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot, Tso};
 use anydb_cdc::PipelineCfg;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
   AnyDbConfig, BackgroundCdcFeed, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet,
 };

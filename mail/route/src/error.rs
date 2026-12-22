@@ -11,7 +11,7 @@ pub enum Error {
   /// Mail core error.
   Mail(anydb_mail_core::Error),
   /// System table projection error.
-  Table(anydb_tenant_spi::TableError),
+  Table(anydb_spi_tenant::TableError),
   /// Invalid IP configuration or request argument.
   InvalidArgument(&'static str),
   /// Requested record was not found.
@@ -37,8 +37,8 @@ impl From<anydb_mail_core::Error> for Error {
   }
 }
 
-impl From<anydb_tenant_spi::TableError> for Error {
-  fn from(value: anydb_tenant_spi::TableError) -> Self {
+impl From<anydb_spi_tenant::TableError> for Error {
+  fn from(value: anydb_spi_tenant::TableError) -> Self {
     Self::Table(value)
   }
 }

@@ -1,8 +1,8 @@
 //! Mail domain ownership, verification CAS, DKIM rotation and tenant cascade cleanup.
 
-use anydb_kv_spi::{WriteCond, WriteItem, WriteOp};
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::{AncestorPath, SysScanReq, SysTableId, TenantId};
+use anydb_spi_kv::{WriteCond, WriteItem, WriteOp};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::{AncestorPath, SysScanReq, SysTableId, TenantId};
 
 use crate::{
   dkim::{RSA_PQ_SECRET_LEN, decrypt_rsa_secret, dkim_aad, dkim_key_seed, generate_rsa_secret},
@@ -47,7 +47,7 @@ pub fn normalize_domain(raw: &str) -> Result<String> {
   Ok(norm)
 }
 
-impl<S: anydb_kv_spi::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
+impl<S: anydb_spi_kv::KvStore + Clone, O: ObjStore> MailPlane<S, O> {
   /// Creates one pending domain and its initial check row.
   pub async fn create_domain(
     &self,

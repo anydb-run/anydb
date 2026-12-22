@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use anydb_worker_spi::{ErrorSink, TriggerOutcome};
+use anydb_spi_worker::{ErrorSink, TriggerOutcome};
 
 use crate::{
   dispatch::{DispatchStats, TriggerDispatcher, WorkerInvoker},

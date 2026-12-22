@@ -1,11 +1,11 @@
 //! Object storage key helpers and error mapping for shard-scoped LSM engines.
 
 use anydb_kv_format::FormatErr;
-use anydb_obj_api::{Epoch, ObjErr, ObjKey};
+use anydb_spi_obj::{Epoch, ObjErr, ObjKey};
 
 use crate::error::{LsmErr, LsmResult};
 
-/// Page size used when replaying sealed WAL segments via [`anydb_obj_api::ObjListPaginated`].
+/// Page size used when replaying sealed WAL segments via [`anydb_spi_obj::ObjListPaginated`].
 pub const WAL_LIST_PAGE_SIZE: usize = 64;
 
 /// Formats the canonical object key for a shard's authoritative Manifest.

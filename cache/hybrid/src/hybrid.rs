@@ -2,7 +2,7 @@
 
 use std::{rc::Rc, str::from_utf8};
 
-use anydb_obj_api::{ObjErr, ObjKey, ObjStore, RangeSpec};
+use anydb_spi_obj::{ObjErr, ObjKey, ObjStore, RangeSpec};
 use hio::cache::{PlatHybridCache, PlatRegionCache};
 use hio_cache::{
   AdmissionPicker, CacheHint, CacheStats, DiskCacheErr, DiskCacheResult, HybridCfg, HybridResult,
@@ -17,7 +17,7 @@ pub async fn open_region_cache(cfg: RegionCfg) -> DiskCacheResult<PlatRegionCach
   PlatRegionCache::open(driver, cfg).await
 }
 
-/// [`RangeLoader`] adapter bridging [`anydb_obj_api::ObjStore`] to `hio::cache`.
+/// [`RangeLoader`] adapter bridging [`anydb_spi_obj::ObjStore`] to `hio::cache`.
 #[derive(Clone)]
 pub struct ObjRangeLoader<O>(pub O);
 

@@ -2,8 +2,8 @@
 
 use std::cell::Cell;
 
-use anydb_cron_spi::{CronAction, CronResult, CronRunRecord, CronRunStatus, CronStore, CronTarget};
-use anydb_worker_spi::{ErrorRecord, ErrorSink};
+use anydb_spi_cron::{CronAction, CronResult, CronRunRecord, CronRunStatus, CronStore, CronTarget};
+use anydb_spi_worker::{ErrorRecord, ErrorSink};
 use cron_tick::CronExpr;
 use hlc_clock::HlcTs;
 

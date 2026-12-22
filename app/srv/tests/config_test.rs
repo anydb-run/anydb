@@ -1,5 +1,7 @@
 //! CLI and `.nt` precedence, legacy-key rejection and validation.
 
+use std::path::Path;
+
 use anydb_base::EngineKind;
 use anydb_net::PID_NODE_MASK;
 use anydb_srv::{
@@ -33,7 +35,8 @@ fn default_is_documented_value() {
   assert_eq!(cfg.engine.keyspace, "anydb");
   assert_eq!(cfg.engine.default_org_timeout.statement_ms, 0);
   assert_eq!(cfg.shutdown_grace_ms, 30_000);
-  assert_eq!(cfg.engine.usage_flush_interval_ms, 60_000);
+  // DEFAULT_USAGE_FLUSH_MS in engine/runtime is the single source.
+  assert_eq!(cfg.engine.usage_flush_interval_ms, 120_000);
   assert!(cfg.engine.data_dir.is_none());
   assert!(cfg.engine.peer_endpoint_li.is_empty());
 }
@@ -468,7 +471,7 @@ fn storage_section_resolves_data_dir_and_peer_endpoints() {
   let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("storage config");
   assert_eq!(
     cfg.engine.data_dir.as_deref(),
-    Some(std::path::Path::new("/var/lib/anydb"))
+    Some(Path::new("/var/lib/anydb"))
   );
   assert_eq!(
     cfg.engine.peer_endpoint_li,

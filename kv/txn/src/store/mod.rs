@@ -7,10 +7,10 @@ use std::{cell::Cell, collections::BTreeMap, rc::Rc, time::Instant};
 
 use anydb_kv_format::WalOp;
 use anydb_kv_lsm::{LsmEngine, LsmErr};
-use anydb_kv_spi::{
+use anydb_spi_kv::{
   KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteCond, WriteItem, WriteOp,
 };
-use anydb_obj_api::ObjStore;
+use anydb_spi_obj::ObjStore;
 use hlc_clock::{HlcClock, HlcTs, SysWallClock, WallClock};
 use lock_mgr::LockMgr;
 use memento_hash::bucket_in;

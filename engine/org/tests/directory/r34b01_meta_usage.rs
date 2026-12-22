@@ -5,7 +5,7 @@ use std::error;
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, MetaUsageCtx, MetaUsageDelta, TimeoutBudget,
 };
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{
   DbEngine, DbInstall, DbRequest, Error, InstallFuture, OrgStore, Result as OrgResult,
 };

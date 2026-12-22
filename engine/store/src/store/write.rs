@@ -10,7 +10,7 @@ use anydb_index::{
   Error as IndexError, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row,
   diff_entry_mutation_li,
 };
-use anydb_kv_spi::{KvErr, KvStore, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore, WriteCond};
 use anydb_tuple::RowKeyAad;
 use ihash::HashSet;
 use smallvec::SmallVec;

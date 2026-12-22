@@ -1,6 +1,6 @@
 //! Explicit chunk payload encoding with a 10 percent text compression threshold.
 
-use anydb_worker_spi::WorkerChunkKind;
+use anydb_spi_worker::WorkerChunkKind;
 use lz4_frame::Frame;
 
 use crate::manifest::{

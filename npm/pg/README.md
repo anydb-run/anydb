@@ -27,4 +27,6 @@ const rows = await db.prepare('SELECT id, name FROM cert.domain WHERE id = $1').
 
 ## 类型约定
 
+绑定参数时，数字在 `int4` 范围内按 `int4` 发送，超出 `int4` 但在安全整数范围内按 `int8` 发送，其余按 `float8`；`bigint` 按 `int8` 发送。
+
 `NULL` 返回 `null`；`bool` 返回布尔值；`int2`/`int4` 返回数字；`int8` 在安全整数范围内返回数字，否则返回十进制字符串；`numeric` 保留十进制字符串；`bytea` 返回 `Uint8Array`；`json`/`jsonb` 返回解析后的值；日期与 UUID 保留 PostgreSQL 文本表示。`Error` 对象包含数字 `code`、`sqlState`、`severity`、`detail`、`hint` 等服务端字段。

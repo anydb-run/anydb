@@ -11,7 +11,7 @@ use std::{
   thread,
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta,
   ObjResult, ObjStore, PutMode, RangeSpec,
 };

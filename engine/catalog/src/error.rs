@@ -9,7 +9,7 @@ use anydb_base::{
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT,
   SQLSTATE_UNDEFINED_TABLE, SqlDiag, TableId, TimeoutBudget, TimeoutKind,
 };
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use thiserror::Error;
 
 const SQLSTATE_DUPLICATE_DATABASE: &str = "42P04";

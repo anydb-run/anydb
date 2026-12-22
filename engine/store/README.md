@@ -9,7 +9,7 @@ Row storage and transaction routing for anydb.
 Row data is encoded in Row Format v2 with a CRC32 checksum; `values` carries tagless v2 payloads (integers in minimal-width little-endian, floats in an 8-byte comparable encoding, text and vectors as raw bytes) aligned with `anydb_tuple`. Checksum bytes are computed per the `i64_le`, `u64_le`, `u32_le(len) || raw` convention in `encode_for_checksum`. Checksums are recomputed directly on raw payload slices, so partial-column projections do not decode or copy unrequested columns. On reads, projection is applied via a column mask; missing columns automatically take `ColumnMeta::default_val`, so `ADD COLUMN DEFAULT <constant>` does not require rewriting existing rows.
 
 
-The transaction layer uniformly drives three modes: pessimistic, optimistic, and pipeline, over `anydb_kv_spi::KvStore`. `FOR SHARE` / `FOR KEY SHARE` map to `LockMode::Shared`, and `FOR UPDATE` / `FOR NO KEY UPDATE` map to `LockMode::Exclusive`; both support `LockWaitPolicy::NoWait` and `LockWaitPolicy::SkipLocked`.
+The transaction layer uniformly drives three modes: pessimistic, optimistic, and pipeline, over `anydb_spi_kv::KvStore`. `FOR SHARE` / `FOR KEY SHARE` map to `LockMode::Shared`, and `FOR UPDATE` / `FOR NO KEY UPDATE` map to `LockMode::Exclusive`; both support `LockWaitPolicy::NoWait` and `LockWaitPolicy::SkipLocked`.
 
 `READ COMMITTED` refreshes statement-level snapshots by default: conflicts are retried with a bounded budget within `TimeoutBudget`; paginated scans reopen the entire scan when refreshing timestamps, preventing a single statement from observing different snapshots across pages.
 
@@ -28,7 +28,7 @@ The transaction layer uniformly drives three modes: pessimistic, optimistic, and
 The following example drives an in-memory `MemKvStore` backend directly through `SqlTxn`:
 
 ```rust
-use anydb_kv_mock::spi::MemKvStore;
+use anydb_mock_kv::spi::MemKvStore;
 use anydb_store::{Error, SqlTxn, SqlTxnCfg};
 
 async fn demo(store: MemKvStore) -> Result<(), Error> {
@@ -56,7 +56,7 @@ async fn demo(store: MemKvStore) -> Result<(), Error> {
 
 ### Transactions
 
-- `SqlTxn::begin`, `begin_with_start_ts`: Creates a transaction over any `anydb_kv_spi::KvStore` (`MemKvStore`, `LsmKvStore`, `ScopedMemKvStore`). `SqlTxnCfg` specifies the isolation level, concurrency mode, `txn_source`, and timeout budget.
+- `SqlTxn::begin`, `begin_with_start_ts`: Creates a transaction over any `anydb_spi_kv::KvStore` (`MemKvStore`, `LsmKvStore`, `ScopedMemKvStore`). `SqlTxnCfg` specifies the isolation level, concurrency mode, `txn_source`, and timeout budget.
 - `SqlTxn::get`, `batch_get`, `scan`, `put`, `delete`: Point reads consult the overlay first, then read the KV store snapshot. `batch_get` sends only keys that missed the overlay into a single batch snapshot read. Scans read in pages and merge local writes; local deletions do not cause the result to fall below `limit`. Range scans after pipeline flushing return unsupported.
 - `SqlTxn::lock_key_li`, `get_for_update`: Acquire locks according to `LockStrength` and `LockWait`. `NoWait` returns `55P03`; `SkipLocked` skips conflicting keys.
 - `SqlTxn::savepoint`, `release_savepoint`, `rollback_to_savepoint`, `notify`: Subtransaction writes and notification buffering. The base depth does not record undo logs for the overlay layer above it. `RELEASE` and `ROLLBACK TO` directly move subtransaction logs into the parent layer without per-key cloning.

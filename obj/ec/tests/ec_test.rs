@@ -1,4 +1,4 @@
-use anydb_obj_api::RangeSpec;
+use anydb_spi_obj::RangeSpec;
 use anydb_obj_ec::{EcCodec, EcErr, EcProfile, map_range};
 
 fn make_data(len: usize) -> Vec<u8> {

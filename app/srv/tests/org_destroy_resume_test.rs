@@ -15,15 +15,15 @@ use anydb_base::{
   DatabaseId, EngineKind, LeaseOwnerId, OrgId, RoleId, RoleScope, TimeoutBudget, Tso,
 };
 use anydb_engine_spi::OrgDestroySpi;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{
-  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteItem,
-};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_net::Shutdown;
 use anydb_org::{
   DbResource, EnabledEngineSet, EngineAllocation, OrgDestroyPhase, OrgLoader, OrgMeta, OrgStore,
   db_resource_key, register_org_destroy_handler, unregister_org_destroy_hook,
+};
+use anydb_spi_kv::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
 use anydb_srv::{
   config,
@@ -216,9 +216,10 @@ impl OrgDestroySpi for StageHandler {
   }
 }
 
-fn open_store(
-  cluster: &MockKvCluster,
-) -> Result<(OrgStore<FailCommitStore>, Rc<Cell<bool>>), Box<dyn error::Error>> {
+/// Store handle and its failure switch, as returned by `open_store`.
+type OpenedStore = Result<(OrgStore<FailCommitStore>, Rc<Cell<bool>>), Box<dyn error::Error>>;
+
+fn open_store(cluster: &MockKvCluster) -> OpenedStore {
   let inner = cluster.scoped_by_name("anydb")?;
   let fail_commit = Rc::new(Cell::new(false));
   let store = FailCommitStore {

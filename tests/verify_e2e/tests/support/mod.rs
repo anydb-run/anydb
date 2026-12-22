@@ -4,7 +4,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{KeyspaceCodec, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, KvOpener, QueryOutcome, auth::auth_lookup, cluster::EmbedClusterHook,
   own_output,

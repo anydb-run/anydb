@@ -4,8 +4,8 @@ use std::error;
 
 use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, ssi_write_key};
 use hio::MockRuntime;
 

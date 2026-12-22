@@ -1,4 +1,4 @@
-//! Unified sharded system record tables over `anydb_kv_spi`.
+//! Unified sharded system record tables over `anydb_spi_kv`.
 //!
 //! Keys of one tenant share the `b's' || u64(TenantId)` prefix, so metadata,
 //! identity, resource, grant and control-plane rows of one tenant co-locate in

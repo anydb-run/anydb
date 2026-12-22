@@ -5,7 +5,7 @@
 //! NULL three-valued logic, and empty-group `COUNT(*) -> COALESCE(cnt, 0)`).
 
 use core::error::Error;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};

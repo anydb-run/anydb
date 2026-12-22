@@ -2,10 +2,10 @@
 
 use std::cell::RefCell;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_mail_core::{MailPlane, VERIFY_VERIFIED};
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::TenantId;
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::TenantId;
 use s3fifo::S3Fifo;
 
 use crate::{

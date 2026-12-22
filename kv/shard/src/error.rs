@@ -1,7 +1,7 @@
 //! Error types for shard ownership lease and takeover management.
 
 use anydb_kv_lsm::LsmErr;
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::ShardId;
 use thiserror::Error;
 

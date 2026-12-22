@@ -9,7 +9,7 @@
 use anydb_base::ColId;
 use anydb_catalog::{ColumnMeta, SchemaState, TableMeta};
 use anydb_index::compile_expr;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 
 use super::{
   AddColumnJobReq, AddColumnReport, BackfillJob, DdlCall, DdlExecutor,

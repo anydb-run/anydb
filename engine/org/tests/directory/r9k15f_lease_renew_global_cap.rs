@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{ConnLeaseScope, ConnLeaseStore, OrgStore};
 use hio::MockRuntime;
 

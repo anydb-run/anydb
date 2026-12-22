@@ -7,7 +7,7 @@
 
 use anydb_base::{KeyRange as BaseKeyRange, TimeoutBudget};
 use anydb_catalog::{CatalogMutation, is_cas_conflict};
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 
 use super::{
   ARCHIVE_TAG, DdlJob, DdlJobState, DdlKind, DdlQueue, JobFence, RECORD_TAG_POS, active_key,

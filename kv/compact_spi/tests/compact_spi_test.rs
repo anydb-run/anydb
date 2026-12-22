@@ -1,7 +1,7 @@
 use anydb_kv_compact_spi::{
   CompactErr, CompactionStatus, CompactionsStore, GcWatermark, SstId, decode_state, encode_state,
 };
-use anydb_obj_api::{Epoch, MemObjStore};
+use anydb_spi_obj::{Epoch, MemObjStore};
 
 #[test]
 fn job_lifecycle_heartbeat_reclaim_and_watermark() {

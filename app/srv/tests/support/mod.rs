@@ -1,14 +1,14 @@
 //! Simulator fixtures shared by the daemon suites.
 //!
 //! Every helper builds a real, statically dispatched engine over
-//! [`anydb_kv_mock::spi::ScopedMemKvStore`] and installs the simulator CDC body,
+//! [`anydb_mock_kv::spi::ScopedMemKvStore`] and installs the simulator CDC body,
 //! so the suites exercise the same generic listeners as production.
 
 use std::rc::Rc;
 
 use anydb_base::{KeyspaceCodec, NodeId, Tso};
 use anydb_catalog::MeshLockWake;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth,
   cluster::EmbedClusterHook,

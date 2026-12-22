@@ -7,8 +7,8 @@ use anydb_base::{
 };
 use anydb_catalog::{Catalog, CatalogMutation, NodeLease, commit_mutation_li, node_lease_key};
 use anydb_engine_spi::OrgDestroySpi;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::WriteCond;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::WriteCond;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error, OrgLoader, OrgStore, conn_lease_key,
   register_org_destroy_handler, unregister_org_destroy_hook, worker_node_id,

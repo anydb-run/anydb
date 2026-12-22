@@ -22,7 +22,7 @@ use anydb_base::{
 };
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   IndexMergePlan, SystemColumn,
   ir::ScanOrder,

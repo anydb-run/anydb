@@ -6,7 +6,7 @@
 //! from the caller's backend without a trait object or a cross-thread handle.
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use crate::{
   codec::decode_table_version,

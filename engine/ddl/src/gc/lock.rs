@@ -6,7 +6,7 @@ use std::time::Instant;
 use anydb_base::{TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{GcLease, gc_lease_key};
 use anydb_cdc::GcSafePoint;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use ihash::HashMap;
 
 use super::GcQueue;

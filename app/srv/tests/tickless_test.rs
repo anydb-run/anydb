@@ -8,9 +8,9 @@ mod support;
 
 use std::{error, rc::Rc, time::Duration};
 
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_net::Shutdown;
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
 use hio::{Runtime, spawn_local};

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, Tso};
 use anydb_cdc::{hlc_to_tso, tso_to_hlc};
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use hlc_clock::HlcTs;
 
 use crate::error::{Error, Result, budget_deadline, timeout_err};

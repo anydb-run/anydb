@@ -18,7 +18,7 @@ use anydb_catalog::{
   gc_task_open_key, gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict,
   table_boundary,
 };
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use log::warn;

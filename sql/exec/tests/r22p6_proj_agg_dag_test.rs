@@ -13,7 +13,7 @@ use anydb_exec::{
   compile_rc,
 };
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, BoundValue, ExprTy, PlanId, PlanIr, PlanNode, PlanRef,
   ProjectItem, ScanNode, Slot,

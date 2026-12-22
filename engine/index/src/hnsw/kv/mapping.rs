@@ -20,7 +20,7 @@
 
 use anydb_base::{Error as AnydbBaseError, TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{CatalogMutation, is_cas_conflict};
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, WriteCond};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 

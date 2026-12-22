@@ -1,6 +1,6 @@
 //! Error types for remote compaction coordination.
 
-use anydb_obj_api::ObjErr;
+use anydb_spi_obj::ObjErr;
 use thiserror::Error;
 
 /// Failures produced by `.compactions` codec or optimistic CAS store transitions.

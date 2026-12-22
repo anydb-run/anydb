@@ -3,7 +3,7 @@
 use core::cell::Cell;
 
 use anydb_base::{OrgId, TimeoutBudget};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 
 use super::KvAdminPlane;
 use crate::{

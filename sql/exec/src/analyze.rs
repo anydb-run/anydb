@@ -10,7 +10,7 @@ use std::{borrow::Cow, rc::Rc};
 use anydb_base::{DatabaseId, Datum, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{SYS_STATS, table_prefix_with};
 use anydb_index::IndexSpec;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   opt::{AnalyzePlan, stat::numeric_frequencies},
   stats::{AnalyzeColumnResp, AnalyzeResp, Distribution, encode_sample, frequency_key},

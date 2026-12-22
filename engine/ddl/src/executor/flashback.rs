@@ -9,7 +9,7 @@ use anydb_catalog::{
   TableMeta, autoid_table_end, autoid_table_prefix, obj_key,
 };
 use anydb_cdc::SafePointRegistration;
-use anydb_kv_spi::{KeyRange, KvPair, KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KeyRange, KvPair, KvStore, KvTxn, WriteCond};
 use anydb_store::{row_range, ssi_table_range};
 use hio::maybe_yield;
 use hio_sync::AbortToken;

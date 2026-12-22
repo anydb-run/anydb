@@ -19,7 +19,7 @@ use anydb_engine_spi::{
 use anydb_expr::{
   EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum_mod, eval_row,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{PlanIr, PlanRef, Slot};
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use ihash::HashMap;

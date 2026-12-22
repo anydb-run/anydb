@@ -2,7 +2,7 @@
 
 use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   EngineStats, ObjCall, ObjCallRes, ScheduledEvent, SocketStream, SqlCallKind, SqlMeta, SqlRes,
   SqlRow, SqlStmt, SqlTx, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr,
   WorkerHost, WorkerReq, WorkerRes, WorkerResult,
@@ -45,10 +45,7 @@ impl SocketStream for DemoSocketStream {
   }
 
   async fn upgrade_tls(self, _server_name: &str, _timeout: Duration) -> WorkerResult<Self> {
-    Ok(Self {
-      tls: true,
-      ..self
-    })
+    Ok(Self { tls: true, ..self })
   }
 }
 
@@ -195,9 +192,9 @@ impl WorkerEngine for DemoEngine {
 
   fn evict(&mut self, tenant_id: u64, module: &str) -> usize {
     let before = self.cached_li.len();
-    self.cached_li.retain(|(tid, name)| {
-      !(*tid == tenant_id && name.as_ref() == module)
-    });
+    self
+      .cached_li
+      .retain(|(tid, name)| !(*tid == tenant_id && name.as_ref() == module));
     let removed = before - self.cached_li.len();
     self.evict_cnt += removed as u64;
     removed
@@ -300,7 +297,11 @@ impl PinnedEngine {
   pub fn new(host: &DemoHost) -> WorkerResult<Self> {
     #[cfg(feature = "worker_workerd")]
     {
-      Ok(Self::Workerd(anydb_worker_workerd::WorkerdEngine::new(host, 64 * 1024 * 1024, 8)?))
+      Ok(Self::Workerd(anydb_worker_workerd::WorkerdEngine::new(
+        host,
+        64 * 1024 * 1024,
+        8,
+      )?))
     }
     #[cfg(not(feature = "worker_workerd"))]
     {

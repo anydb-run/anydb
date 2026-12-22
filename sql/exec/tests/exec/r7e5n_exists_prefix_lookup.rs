@@ -17,7 +17,7 @@ use anydb_exec::{
   TableScanExec, compile_rc_as,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, Slot, SubqueryKind,
   SubqueryRef,

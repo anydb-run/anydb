@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{Catalog, gc_task_open_key};
 use anydb_engine_spi::DestroyHost;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_partition::{
   BoundValue, Error as PartError, PartBound, PartValue, Partition, PartitionCatalogReq,
   PartitionDirectory, PartitionHost, PartitionMeta, PartitionScheme, PartitionState,

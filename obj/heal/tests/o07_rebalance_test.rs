@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use anydb_obj_heal::{

@@ -5,8 +5,8 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, Tso};
 use anydb_engine_spi::OrgDestroySpi;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvErr, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvErr, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_org::{
   DbResource, EnabledEngineSet, EngineAllocation, Error, OrgDestroyPhase, OrgDestroyStep,
   OrgLoader, OrgMeta, OrgStore, db_resource_key, register_org_destroy_handler,

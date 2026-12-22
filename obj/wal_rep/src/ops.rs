@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, ops::ControlFlow};
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, Epoch, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
   RangeSpec,
 };

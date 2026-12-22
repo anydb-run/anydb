@@ -10,7 +10,7 @@ use anydb_catalog::{
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
 use anydb_index::Handle;
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, row_prefix, ssi_write_key};
 use hio::{MockRuntime, join};
 use hio_chan::{

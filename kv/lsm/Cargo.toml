@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 anydb_cache_hybrid.workspace = true
 anydb_kv_format.workspace = true
-anydb_obj_api.workspace = true
+anydb_spi_obj.workspace = true
 hio.workspace = true
 hio_cache = "0.1.2"
 thiserror.workspace = true

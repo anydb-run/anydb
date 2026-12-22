@@ -16,7 +16,7 @@ use std::{
 use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Epoch, ListPage, ListPageReq, MemObjStore, ObjKey, ObjListPaginated, ObjMeta, ObjResult,
   ObjStore, PutMode, RangeSpec,
 };

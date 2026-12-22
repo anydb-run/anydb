@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutBudget, TimeoutKind};
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_store::{TableStore, encode_row_xmin};
 use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
@@ -371,7 +371,7 @@ impl<B: KvStore + Clone> DdlExecutor<B> {
         return Err(err);
       }
     };
-    let mutation = CatalogMutation::put(&key, &encoded).with_cond(anydb_kv_spi::WriteCond::IfPresent);
+    let mutation = CatalogMutation::put(&key, &encoded).with_cond(anydb_spi_kv::WriteCond::IfPresent);
     commit_ddl_txn_mutations(self.backend(), txn, vec![mutation], budget).await?;
     Ok(())
   }

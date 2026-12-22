@@ -1,6 +1,6 @@
 [package]
 name = "anydb_cron_sched"
-description = "Shard-local Epoch-fenced distributed cron scheduler over anydb_kv_spi"
+description = "Shard-local Epoch-fenced distributed cron scheduler over anydb_spi_kv"
 keywords = ["cron", "scheduler", "shard", "fencing", "pg_cron"]
 categories = ["database-implementations", "asynchronous"]
 version.workspace = true
@@ -14,15 +14,15 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_cron_spi.workspace = true
-anydb_kv_spi.workspace = true
-anydb_worker_spi.workspace = true
+anydb_spi_cron.workspace = true
+anydb_spi_kv.workspace = true
+anydb_spi_worker.workspace = true
 cron_tick.workspace = true
 hlc_clock.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sonic-rs.workspace = true
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 anydb_worker_host.workspace = true
 hio = { workspace = true, features = ["macro"] }

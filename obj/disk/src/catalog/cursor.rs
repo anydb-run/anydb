@@ -7,7 +7,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_obj_api::{ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjResult};
+use anydb_spi_obj::{ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjResult};
 
 use crate::catalog::{
   CatalogEntry, CatalogIndex, CatalogScanStats, DeltaOp, index::LoadedLeaf, prefix_upper_bound,

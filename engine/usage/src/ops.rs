@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, UserId};
 use anydb_catalog::CatalogMutation;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_tuple::KeyBuf;
 use hio_sync::AbortToken;
 use ihash::HashMap;

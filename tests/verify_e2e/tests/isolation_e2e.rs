@@ -18,8 +18,8 @@ use anydb_base::{
 use anydb_catalog::{Error as CatalogError, FIRST_USER_PHYS_TABLE_ID, OrgPolicy};
 use anydb_ddl::{Error as DdlError, SafePointPlane, SafePointSet, validate_range};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_engine::{PgOrgAuth, engine::seed_id};
 use anydb_pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD};
@@ -561,10 +561,9 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
     // range outside the caller's keyspace is rejected before any storage call.
     let foreign_start = beta.pack_key(&row_key(2048, b"x"));
     let beta_end = beta.pack_key(&row_key(2049, b""));
-    assert!(matches!(
-      alpha.validate_physical_range(&foreign_start, &beta_end),
-      Err(_)
-    ));
+    assert!(alpha
+      .validate_physical_range(&foreign_start, &beta_end)
+      .is_err());
     let destroy_start = row_key(1024, b"");
     let destroy_end =
       sql_range_end(&destroy_start).ok_or_else(|| message("malformed destroy start"))?;

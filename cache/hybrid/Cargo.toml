@@ -14,7 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_obj_api.workspace = true
+anydb_spi_obj.workspace = true
 hio = { workspace = true, features = ["cache", "fs"] }
 hio_cache = "0.1.2"
 tinylfu = "0.1.1"

@@ -5,7 +5,7 @@ use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_exec::{ExecContext, compile_rc_as};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{OutputCol, PlanIr, PlanNode, ScanNode, TableSnapshot, opt::OptimizerPipeline};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::TableStore;

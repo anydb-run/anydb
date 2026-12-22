@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_kv_shard::{ShardErr, ShardMgr};
-use anydb_obj_api::{Epoch, ObjStore};
+use anydb_spi_obj::{Epoch, ObjStore};
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
   CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,

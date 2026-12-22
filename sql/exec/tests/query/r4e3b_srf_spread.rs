@@ -8,7 +8,7 @@ use anydb_exec::{
   SysViewHostSpi, compile,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr, PlanNode, PlanRef, ProjectItem};
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use hio::MockRuntime;

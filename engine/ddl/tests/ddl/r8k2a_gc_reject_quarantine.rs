@@ -6,7 +6,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{Catalog, gc_task_key};
 use anydb_ddl::{GcQueue, GcRoute, table_range};
-use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
 use hio::MockRuntime;
 use hlc_clock::HlcTs;
 

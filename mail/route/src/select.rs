@@ -4,8 +4,8 @@ use anydb_mail_core::{
   HEALTH_ONLINE, HostHealthRecord, HostIpRecord, IpPoolMemberRecord, MailPlane, V6_ACTIVE,
   V6_COOLDOWN, V6LeaseRecord,
 };
-use anydb_obj_api::ObjStore;
-use anydb_tenant_spi::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TenantId};
+use anydb_spi_obj::ObjStore;
+use anydb_spi_tenant::{SysRowCursor, SysScanReq, SysTableId, SysTableSpi, TableError, TenantId};
 use v6pool::Prefix64;
 
 use crate::{
@@ -68,7 +68,7 @@ fn map_scan_err(err: TableError) -> Error {
   Error::Table(err)
 }
 
-async fn scan_health<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+async fn scan_health<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   root: TenantId,
 ) -> Result<Vec<HostHealthRecord>> {
@@ -83,7 +83,7 @@ async fn scan_health<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
   Ok(out)
 }
 
-async fn scan_host_ip<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+async fn scan_host_ip<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   root: TenantId,
 ) -> Result<Vec<HostIpRecord>> {
@@ -98,7 +98,7 @@ async fn scan_host_ip<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
   Ok(out)
 }
 
-async fn scan_pool_members<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+async fn scan_pool_members<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   root: TenantId,
 ) -> Result<Vec<IpPoolMemberRecord>> {
@@ -170,7 +170,7 @@ fn lease_usable(lease: &V6LeaseRecord) -> bool {
 }
 
 /// Selects one outbound source address for a domain and target capability.
-pub async fn select_source<S: anydb_kv_spi::KvStore + Clone, O: ObjStore>(
+pub async fn select_source<S: anydb_spi_kv::KvStore + Clone, O: ObjStore>(
   plane: &MailPlane<S, O>,
   req: &SourceReq,
 ) -> Result<SourceChoice> {

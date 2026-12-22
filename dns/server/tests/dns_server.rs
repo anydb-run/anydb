@@ -12,12 +12,12 @@ use anydb_dns_core::{DnsPlane, RecordReq, encode_name_wire};
 use anydb_dns_server::{
   AuthorityService, DnsServerConfig, MailDynamic, NoDynamic, parse_dns_config, soa_rdata,
 };
-use anydb_kv_mock::MemKvStore;
-use anydb_kv_spi::CdcEvent;
+use anydb_mock_kv::MemKvStore;
+use anydb_spi_kv::CdcEvent;
 use anydb_mail_core::{HostIpRecord, MailPlane};
-use anydb_obj_api::MemObjStore;
+use anydb_spi_obj::MemObjStore;
 use anydb_sys_table::tenant_row_key;
-use anydb_tenant_spi::{SysTableId, TenantId};
+use anydb_spi_tenant::{SysTableId, TenantId};
 use dns_wire::{QType, RCode, RData};
 use hio_dns::{DnsQuery, DnsZoneSpi};
 
@@ -327,7 +327,7 @@ fn cache_hits_and_cdc_precise_invalidation() {
     let key = tenant_row_key(tenant_id, SysTableId::DNS_RECORD, b"row");
     let event = CdcEvent {
       commit_ts: hlc_clock::HlcTs::new(5, 0),
-      op: anydb_kv_spi::CdcOp::Put,
+      op: anydb_spi_kv::CdcOp::Put,
       key,
       val: None,
     };

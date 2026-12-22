@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlType, write_date, write_time};
 use anydb_expr::{ExprId, ExprNode};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::PlanIr;
 use anydb_sql_dialect::{NoSysView, SqlDialect};
 use bigdecimal::BigDecimal;

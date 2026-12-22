@@ -24,7 +24,7 @@ use std::{
 use anydb_base::{ColId, Datum, OwnedDatum, PrefixRange, SqlArray, SqlType};
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, cast_datum, eval_row};
 use anydb_index::Handle;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{Slot, SubqueryKind};
 use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};

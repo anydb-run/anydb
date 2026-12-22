@@ -3,7 +3,7 @@
 use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum};
 use anydb_catalog::IndexMeta;
 use anydb_index::Handle;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_tuple::RowKeyAad;
 use ordkey::next_key;
 

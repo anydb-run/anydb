@@ -37,7 +37,7 @@ hio_conn = "0.1.2"
 hio_smtp = { version = "0.1.0", default-features = false }
 s3fifo = "0.1.1"
 
-[dependencies.anydb_kv_spi]
+[dependencies.anydb_spi_kv]
 workspace = true
 
 [dependencies.anydb_mail_core]
@@ -46,10 +46,10 @@ workspace = true
 [dependencies.anydb_mail_route]
 workspace = true
 
-[dependencies.anydb_obj_api]
+[dependencies.anydb_spi_obj]
 workspace = true
 
-[dependencies.anydb_tenant_spi]
+[dependencies.anydb_spi_tenant]
 workspace = true
 
 [dependencies.drs_kdf]
@@ -72,5 +72,5 @@ workspace = true
 workspace = true
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 anydb_tenant.workspace = true

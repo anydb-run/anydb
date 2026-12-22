@@ -1,10 +1,10 @@
-use anydb_kv_mock::spi::MemKvStore;
+use anydb_mock_kv::spi::MemKvStore;
 use anydb_obj_s3::{
   BucketNotificationConfig, BucketNotificationRule, EVENT_OBJECT_CREATED,
   EVENT_OBJECT_REMOVED_DELETE,
 };
 use anydb_tenant::TenantPlane;
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   AuthSession, CapMask, EngineId, EngineMask, EventEmitSpi, EventScope, PrincipalId, TenantId,
   TriggerCtx,
 };

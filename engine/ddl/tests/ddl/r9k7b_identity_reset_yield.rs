@@ -6,7 +6,7 @@ use anydb_catalog::{
   autoid_table_prefix, commit_mutation_li,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
 
 use super::common::{TestCluster, TestResult, backend, seed_parent, table_meta};

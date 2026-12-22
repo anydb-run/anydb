@@ -1,6 +1,6 @@
 //! Error types for cluster topology and override table mutations.
 
-use anydb_obj_api::Epoch;
+use anydb_spi_obj::Epoch;
 use memento_hash::NodeId;
 use thiserror::Error;
 

@@ -5,7 +5,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_obj_api::{
+use anydb_spi_obj::{
   Checksum, ChecksumAlg, MemObjStore, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutMode,
   StreamPutInit,
 };

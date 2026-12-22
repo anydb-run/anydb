@@ -15,7 +15,7 @@ use anydb_exec::{
   TableScanExec,
 };
 use anydb_index::{IndexKeyBuf, encode_key_col_into};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ExprTy, PlanId, PlanNode, PlanRef, StatsCatalog,
   opt::{ColumnStat, TableStat},

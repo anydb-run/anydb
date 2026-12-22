@@ -2,7 +2,7 @@
 
 use std::io::Error as StdIoError;
 
-use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, PutMode};
+use anydb_spi_obj::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, PutMode};
 
 /// Wire format version for object RPC messages (v2 adds explicit checksum algorithm tags).
 pub const OBJ_WIRE_VERSION: u16 = 2;

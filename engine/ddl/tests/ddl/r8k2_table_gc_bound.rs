@@ -8,7 +8,7 @@ use anydb_ddl::{
   validate_range,
 };
 use anydb_index::Handle;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use ordkey::prefix_end;

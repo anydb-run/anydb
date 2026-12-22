@@ -21,7 +21,7 @@ use anydb_fts::{
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;

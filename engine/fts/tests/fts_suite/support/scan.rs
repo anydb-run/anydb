@@ -9,7 +9,7 @@ use anydb_fts::{
   gin::ShardedGin,
   store::{GinStore, KvGinStore, SCAN_PAGE},
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_store::SqlTxn;
 use ordkey::next_key;
 

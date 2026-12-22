@@ -9,7 +9,7 @@ use core::slice::from_ref;
 use std::{mem::take, time::Instant};
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};

@@ -7,7 +7,7 @@ use anydb_base::{
   TimeoutBudget, UserId,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
   AuthLookup, DbEngine, DbInstall, DbRequest, EngineAllocation, Error, InstallFuture,
   OrgInvalidation, OrgPlane, OrgStore, Result as OrgResult,

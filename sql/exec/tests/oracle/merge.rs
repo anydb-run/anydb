@@ -15,7 +15,7 @@ use anydb_exec::{
   ReturningSpec, ScalarExpr, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID, SystemColumn};
 use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::MergeMatch;

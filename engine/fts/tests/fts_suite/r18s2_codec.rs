@@ -8,7 +8,7 @@ use anydb_fts::{
   store::{GinStore, KvGinStore},
 };
 use anydb_index::Handle;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use roaring::RoaringBitmap;
 
 use crate::support::{TestError, allocator, begin, gin, handle, run, write};

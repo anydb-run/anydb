@@ -9,8 +9,8 @@ use anydb_index::{
   Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, encode_adjacency,
   encode_vector, hnsw_node_id,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

@@ -2,7 +2,7 @@
 use std::error;
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_org::{EnabledEngineSet, Error, OrgLoader, OrgMeta, OrgStore};
 use hio::MockRuntime;
 

@@ -11,7 +11,7 @@ use anydb_catalog::{
   Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, Error, FIRST_USER_OID, HandleLayout,
   ReplicaIdentity, TableExtList, TableMeta, try_handle_col,
 };
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;

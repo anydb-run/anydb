@@ -13,7 +13,7 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataChunk, DistinctExec, ExecContext, ExecutorMeta, PhysExec,
   SortKeySpec, SortedExec, ValuesExec, cmp_datum,
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
