@@ -37,6 +37,8 @@ fuzzystrmatch = ["anydb/fuzzystrmatch", "anydb_plugin/fuzzystrmatch"]
 pgvector = ["anydb/pgvector", "anydb_plugin/pgvector"]
 hstore = ["anydb/hstore", "anydb_plugin/hstore"]
 pgext = ["anydb/pgext", "anydb_plugin/pgext"]
+worker_workerd = ["dep:anydb_worker_workerd", "dep:anydb_worker_spi"]
+worker_mock = []
 
 [[bin]]
 name = "anydbd"
@@ -72,6 +74,8 @@ hio_conn = "0.1.0"
 anydb_pg_engine.workspace = true
 anydb_runtime.workspace = true
 anydb_kv_spi.workspace = true
+anydb_worker_spi = { workspace = true, optional = true }
+anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
 hio_sync.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
 hio_exec = "0.2.3"

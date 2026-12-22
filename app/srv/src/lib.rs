@@ -12,5 +12,6 @@ pub mod error;
 pub mod net_tune;
 pub mod reload;
 pub mod server;
+pub mod worker;
 
 pub use config::DaemonCfg;
