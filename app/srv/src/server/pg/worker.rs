@@ -176,6 +176,27 @@ where
     hook,
     module,
   } = ctx;
+  // Construct the per-core embedded worker engine before any listener starts.
+  #[cfg(feature = "worker_workerd")]
+  let worker_core = crate::worker::WorkerdCore::new(
+    Rc::clone(&engine),
+    &[],
+    &[],
+    64 * 1024 * 1024,
+    8,
+  )
+  .map_err(|err| Error::Server(err.to_string()))?;
+  #[cfg(feature = "worker_workerd")]
+  {
+    let worker_stop = stop.clone();
+    if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, async move {
+      let _worker_core = worker_core;
+      worker_stop.wait().await;
+    }) {
+      stop.trigger();
+      return Err(Error::Server(format!("failed to spawn worker core: {err}")));
+    }
+  }
   // Register the PostgreSQL cleanup hook before any module listener starts so
   // DROP ORG and recovery see the same engine hook on every worker core.
   let _ = install_default_share();
