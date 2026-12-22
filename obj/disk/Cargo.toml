@@ -16,5 +16,8 @@ workspace = true
 [dependencies]
 anydb_obj_api.workspace = true
 crc32fast.workspace = true
+eliasfano = "0.1.1"
 hio = { workspace = true, features = ["fs"] }
+icode.workspace = true
 ihash.workspace = true
+prefix_block = "0.1.1"

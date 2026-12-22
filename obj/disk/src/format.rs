@@ -32,12 +32,6 @@ pub const FENCE_MAGIC: [u8; 4] = *b"AFEN";
 /// Fixed byte length of a persisted epoch-fence record.
 pub const FENCE_RECORD_LEN: usize = 20;
 
-/// Magic prefix identifying the persisted monotonic version counter record.
-pub const VERSION_MAGIC: [u8; 4] = *b"AVER";
-
-/// Fixed byte length of a persisted monotonic version counter record.
-pub const VERSION_RECORD_LEN: usize = 16;
-
 /// Parsed fixed-size footer of an on-disk object file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawFooter {
@@ -274,35 +268,4 @@ pub(crate) fn decode_fence(buf: &[u8]) -> ObjResult<Epoch> {
   Ok(Epoch(u64::from_le_bytes([
     buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
   ])))
-}
-
-/// Encodes one persisted monotonic version counter record.
-pub(crate) fn encode_version(version: u64) -> [u8; VERSION_RECORD_LEN] {
-  let mut buf = [0_u8; VERSION_RECORD_LEN];
-  buf[0..4].copy_from_slice(&VERSION_MAGIC);
-  buf[4..12].copy_from_slice(&version.to_le_bytes());
-  let crc = crc32(&buf[..12]);
-  buf[12..16].copy_from_slice(&crc.to_le_bytes());
-  buf
-}
-
-/// Decodes and checksum-verifies one monotonic version counter record.
-pub(crate) fn decode_version(buf: &[u8]) -> ObjResult<u64> {
-  if buf.len() != VERSION_RECORD_LEN || buf[0..4] != VERSION_MAGIC {
-    return Err(ObjErr::Corrupt {
-      expected: VERSION_RECORD_LEN as u32,
-      actual: buf.len() as u32,
-    });
-  }
-  let expected_crc = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
-  let actual_crc = crc32(&buf[..12]);
-  if actual_crc != expected_crc {
-    return Err(ObjErr::Corrupt {
-      expected: expected_crc,
-      actual: actual_crc,
-    });
-  }
-  Ok(u64::from_le_bytes([
-    buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
-  ]))
 }
