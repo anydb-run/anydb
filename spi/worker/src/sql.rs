@@ -1,12 +1,14 @@
 //! Cloudflare D1-style in-process SQL binding value and statement types.
 
+use anydb_spi_tenant::TenantId;
+
 /// Metadata describing one database binding injected into `env.<BINDING>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DbBindingSpec {
   /// Environment variable name (for example `OPS`).
   pub binding: Box<str>,
   /// Target tenant identifier.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Logical database name inside the tenant namespace.
   pub db_name: Box<str>,
   /// Restricts queries to read-only operations when `true`.

@@ -1,12 +1,14 @@
 //! Path-based worker addressing supporting single modules and bundle subpaths.
 
+use anydb_spi_tenant::TenantId;
+
 use crate::error::{WorkerErr, WorkerResult};
 
 /// Tenant-scoped canonical worker function address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FnPath {
   /// Owning tenant identifier.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Canonical module or bundle prefix (e.g. `ops/cert`).
   pub module: Box<str>,
   /// Optional route subpath inside a bundle (e.g. `/dispatch` or `/`).
@@ -17,7 +19,7 @@ pub struct FnPath {
 
 impl FnPath {
   /// Parses a single-module path such as `/ops/cert` or `ops/cert`.
-  pub fn parse_single(tenant_id: u64, raw: &str, version: Option<&str>) -> WorkerResult<Self> {
+  pub fn parse_single(tenant_id: TenantId, raw: &str, version: Option<&str>) -> WorkerResult<Self> {
     let module = normalize_rel(raw)?;
     Ok(Self {
       tenant_id,
@@ -29,7 +31,7 @@ impl FnPath {
 
   /// Parses a request path against a bundle prefix (e.g. prefix `ops/cert`, raw `/ops/cert/dispatch`).
   pub fn parse_bundle(
-    tenant_id: u64,
+    tenant_id: TenantId,
     bundle_prefix: &str,
     raw: &str,
     version: Option<&str>,

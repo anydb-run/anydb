@@ -8,9 +8,11 @@ use std::{
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_spi_obj::{PutMode, RangeSpec};
+use anydb_spi_tenant::TenantId;
 use anydb_spi_worker::{
   DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
-  ObjPutMode, ObjPutOpt, ObjRange, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
+  ObjPutOpt, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
 };
 use anydb_worker_host::{
   DbHostAdapter, ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost,
@@ -406,7 +408,7 @@ async fn obj_db_and_error_sink_adapters() {
     .await
     .unwrap()
     .unwrap();
-  assert_eq!(&*m1.key, "ops/cert/index.js");
+  assert_eq!(m1.key.as_str(), "ops/cert/index.js");
   // IfAbsent returns Ok(None) when object already exists.
   assert!(
     obj
@@ -414,7 +416,7 @@ async fn obj_db_and_error_sink_adapters() {
         "ops/cert/index.js",
         b"overwrite",
         ObjPutOpt {
-          mode: ObjPutMode::IfAbsent,
+          mode: PutMode::IfAbsent,
           ..ObjPutOpt::default()
         },
       )
@@ -444,9 +446,9 @@ async fn obj_db_and_error_sink_adapters() {
     .get(
       "ops/cert/index.js",
       ObjGetOpt {
-        range: Some(ObjRange {
-          offset: 7,
-          length: 7,
+        range: Some(RangeSpec {
+          off: 7,
+          len: 7,
         }),
         only_if: Some(ObjOnlyIf {
           etag_matches: Some(m1.etag),
@@ -537,7 +539,7 @@ async fn obj_db_and_error_sink_adapters() {
   sink
     .record_error(ErrorRecord {
       event_id: 99,
-      tenant_id: 7,
+      tenant_id: TenantId::new(7).unwrap(),
       target_path: Box::from("/ops/cert/dispatch"),
       err_code: Box::from("TIMEOUT"),
       err_msg: Box::from("upstream timed out"),

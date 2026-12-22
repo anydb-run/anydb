@@ -17,8 +17,8 @@ use anydb_spi_tenant::{
   EngineId, EventEmitSpi, EventInput, EventStageReq, EventTxnSink, TenantId, TriggerCtx,
 };
 use anydb_spi_worker::{
-  BucketBindingSpec, DbBindingSpec, FetchHost, ObjCall, ObjCallRes, ObjHost, SocketHost,
-  SqlCallKind, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr,
+  BucketBindingSpec, DbBindingSpec, FetchHost, ObjHost, SocketHost, SqlHost, SqlMeta, SqlRes,
+  SqlRow, SqlStmt, SqlTx, SqlVal, WorkerBundle, WorkerErr,
   WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_tenant::TenantPlane;
@@ -148,7 +148,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
     let socket = HioSocketHost::new(egress);
     let mut db_map: DbMap = HashMap::new();
     for spec in db_binding_li {
-      db_map.insert((spec.tenant_id, spec.binding.clone()), spec.clone());
+      db_map.insert((spec.tenant_id.get(), spec.binding.clone()), spec.clone());
     }
     let mut obj_map: ObjMap<B> = HashMap::new();
     for spec in bucket_binding_li {
@@ -159,7 +159,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
         spec.prefix.trim_matches('/')
       );
       let adapter = ObjHostAdapter::scoped(store, &prefix, spec.read_only)?;
-      obj_map.insert((spec.tenant_id, spec.binding.clone()), adapter);
+      obj_map.insert((spec.tenant_id.get(), spec.binding.clone()), adapter);
     }
     let plane = TenantPlane::new(engine.backend.clone())
       .map_err(|err| WorkerErr::Db(err.to_string().into()))?;
@@ -253,7 +253,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       self
         .db_map
         .borrow_mut()
-        .insert((tenant_id, spec.binding.clone()), spec.clone());
+        .insert((tenant_id.get(), spec.binding.clone()), spec.clone());
     }
     for spec in &bundle.bucket_binding_li {
       let store = KvObjStore::new(self.engine.backend.clone());
@@ -262,9 +262,9 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
       self
         .obj_map
         .borrow_mut()
-        .insert((tenant_id, spec.binding.clone()), adapter);
+        .insert((tenant_id.get(), spec.binding.clone()), adapter);
     }
-    self.active_tenant.set(tenant_id);
+    self.active_tenant.set(tenant_id.get());
     Ok(())
   }
 
@@ -279,7 +279,7 @@ impl<B: KvStore + Clone + 'static> ServerWorkerHost<B> {
   }
 
   fn resolve_identity(&self, spec: &DbBindingSpec) -> WorkerResult<SessionIdentity> {
-    let org_id = OrgId::new(spec.tenant_id);
+    let org_id = OrgId::new(spec.tenant_id.get());
     let (org_name, db_id) = {
       let probe = self.engine.probe();
       let dir = probe.dir.borrow();
@@ -390,10 +390,121 @@ impl<B: KvStore + Clone + 'static> SqlTx for ServerSqlTx<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
-  type Stream = anydb_worker_host::HioSocketStream;
+/// Per-binding object handle returned by [`ServerWorkerHost::obj_binding`].
+pub struct ServerObjBinding<'a, B: KvStore + Clone + 'static> {
+  host: &'a ServerWorkerHost<B>,
+  binding: Box<str>,
+  adapter: ObjHostAdapter<KvObjStore<B>>,
+}
+
+impl<B: KvStore + Clone + 'static> ObjHost for ServerObjBinding<'_, B> {
+  async fn head(&self, key: &str) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
+    self.adapter.head(key).await
+  }
+
+  async fn get(
+    &self,
+    key: &str,
+    opt: anydb_spi_worker::ObjGetOpt,
+  ) -> WorkerResult<anydb_spi_worker::ObjGetRes> {
+    self.adapter.get(key, opt).await
+  }
+
+  async fn put(
+    &self,
+    key: &str,
+    data: &[u8],
+    opt: anydb_spi_worker::ObjPutOpt,
+  ) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
+    let res = self.adapter.put(key, data, opt).await?;
+    if res.is_some() {
+      let payload = format!(
+        "{{\"bucket\":\"{}\",\"key\":\"{key}\",\"size\":{}}}",
+        self.binding,
+        data.len()
+      )
+      .into_bytes();
+      self
+        .host
+        .emit_s3_event(
+          self.host.active_tenant.get(),
+          &self.binding,
+          key,
+          "put",
+          payload,
+        )
+        .await;
+    }
+    Ok(res)
+  }
+
+  async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
+    let deleted = self.adapter.delete_batch(key_li).await?;
+    if deleted > 0 {
+      let tenant_id = self.host.active_tenant.get();
+      for key in key_li {
+        self
+          .host
+          .emit_s3_event(tenant_id, &self.binding, key, "delete", b"{}".to_vec())
+          .await;
+      }
+    }
+    Ok(deleted)
+  }
+
+  async fn list(
+    &self,
+    opt: anydb_spi_worker::ObjListOpt,
+  ) -> WorkerResult<anydb_spi_worker::ObjListRes> {
+    self.adapter.list(opt).await
+  }
+}
+
+/// Per-binding SQL handle returned by [`ServerWorkerHost::sql_binding`].
+pub struct ServerSqlBinding<B: KvStore + Clone + 'static> {
+  engine: Rc<EngineCtx<B>>,
+  identity: SessionIdentity,
+}
+
+impl<B: KvStore + Clone + 'static> SqlHost for ServerSqlBinding<B> {
   type Tx = ServerSqlTx<B>;
 
+  async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+    Ok(
+      ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt)
+        .await?
+        .row_li,
+    )
+  }
+
+  async fn query_all(&self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+    ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt).await
+  }
+
+  async fn exec(&self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+    Ok(
+      ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt)
+        .await?
+        .meta,
+    )
+  }
+
+  async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
+    let mut out = Vec::with_capacity(stmt_li.len());
+    for stmt in stmt_li {
+      out.push(ServerWorkerHost::exec_stmt(&self.engine, &self.identity, stmt).await?);
+    }
+    Ok(out)
+  }
+
+  async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
+    let mut session = SessionHandle::new(Rc::clone(&self.engine), self.identity.clone(), true);
+    session.execute("BEGIN").await.map_err(sql_diag_err)?;
+    Ok(ServerSqlTx { session })
+  }
+}
+
+impl<B: KvStore + Clone + 'static> FetchHost for ServerWorkerHost<B> {
   async fn fetch(
     &self,
     req: WorkerReq,
@@ -402,6 +513,10 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
   ) -> WorkerResult<WorkerRes> {
     self.fetch.fetch(req, timeout, max_res_byte).await
   }
+}
+
+impl<B: KvStore + Clone + 'static> SocketHost for ServerWorkerHost<B> {
+  type Stream = anydb_worker_host::HioSocketStream;
 
   async fn connect_tcp(
     &self,
@@ -420,31 +535,13 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
   ) -> WorkerResult<Self::Stream> {
     self.socket.connect_tls(host, port, timeout).await
   }
+}
 
-  async fn sql(
-    &self,
-    binding: &str,
-    _kind: SqlCallKind,
-    stmt_li: &[SqlStmt],
-  ) -> WorkerResult<Vec<SqlRes>> {
-    let spec = self.db_spec(binding)?;
-    let identity = self.resolve_identity(&spec)?;
-    let mut out = Vec::with_capacity(stmt_li.len());
-    for stmt in stmt_li {
-      out.push(Self::exec_stmt(&self.engine, &identity, stmt).await?);
-    }
-    Ok(out)
-  }
+impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
+  type Obj<'a> = ServerObjBinding<'a, B>;
+  type Sql<'a> = ServerSqlBinding<B>;
 
-  async fn sql_begin(&self, binding: &str) -> WorkerResult<Self::Tx> {
-    let spec = self.db_spec(binding)?;
-    let identity = self.resolve_identity(&spec)?;
-    let mut session = SessionHandle::new(Rc::clone(&self.engine), identity, true);
-    session.execute("BEGIN").await.map_err(sql_diag_err)?;
-    Ok(ServerSqlTx { session })
-  }
-
-  async fn obj(&self, binding: &str, call: ObjCall) -> WorkerResult<ObjCallRes> {
+  fn obj_binding(&self, binding: &str) -> WorkerResult<Self::Obj<'_>> {
     let key = (self.active_tenant.get(), Box::<str>::from(binding));
     let adapter = self
       .obj_map
@@ -452,37 +549,19 @@ impl<B: KvStore + Clone + 'static> WorkerHost for ServerWorkerHost<B> {
       .get(&key)
       .cloned()
       .ok_or_else(|| WorkerErr::Obj(format!("unknown obj binding `{binding}`").into()))?;
-    match call {
-      ObjCall::Head { key } => Ok(ObjCallRes::Head(adapter.head(&key).await?)),
-      ObjCall::Get { key, opt } => Ok(ObjCallRes::Get(adapter.get(&key, opt).await?)),
-      ObjCall::Put { key, data, opt } => {
-        let res = adapter.put(&key, &data, opt).await?;
-        if res.is_some() {
-          let payload = format!(
-            "{{\"bucket\":\"{binding}\",\"key\":\"{key}\",\"size\":{}}}",
-            data.len()
-          )
-          .into_bytes();
-          self
-            .emit_s3_event(self.active_tenant.get(), binding, &key, "put", payload)
-            .await;
-        }
-        Ok(ObjCallRes::Put(res))
-      }
-      ObjCall::Delete { key_li } => {
-        let refs: Vec<&str> = key_li.iter().map(AsRef::as_ref).collect();
-        let deleted = adapter.delete_batch(&refs).await?;
-        if deleted > 0 {
-          let tenant_id = self.active_tenant.get();
-          for key in &key_li {
-            self
-              .emit_s3_event(tenant_id, binding, key, "delete", b"{}".to_vec())
-              .await;
-          }
-        }
-        Ok(ObjCallRes::Deleted(deleted))
-      }
-      ObjCall::List { opt } => Ok(ObjCallRes::List(adapter.list(opt).await?)),
-    }
+    Ok(ServerObjBinding {
+      host: self,
+      binding: Box::from(binding),
+      adapter,
+    })
+  }
+
+  fn sql_binding(&self, binding: &str) -> WorkerResult<Self::Sql<'_>> {
+    let spec = self.db_spec(binding)?;
+    let identity = self.resolve_identity(&spec)?;
+    Ok(ServerSqlBinding {
+      engine: Rc::clone(&self.engine),
+      identity,
+    })
   }
 }

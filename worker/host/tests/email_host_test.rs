@@ -203,7 +203,7 @@ fn email_binding_blocks_disabled_domain_and_streams_raw_chunks() {
     }];
     let adapter = EmailHostAdapter::new(setup.plane, setup.obj.clone(), binding_li);
     let blob = EmailBlobRef {
-      tenant_id: setup.tenant_id.get(),
+      tenant_id: setup.tenant_id,
       account_id: setup.account_id,
       message_id: message.message_id,
       object_key: Box::from(raw_object_key(

@@ -14,7 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_mock_worker.workspace = true
 anydb_spi_kv.workspace = true
 anydb_mail_core.workspace = true
 anydb_sys_table.workspace = true

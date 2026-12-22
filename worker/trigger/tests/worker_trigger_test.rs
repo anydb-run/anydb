@@ -3,8 +3,8 @@ use std::{cell::RefCell, mem::size_of, rc::Rc};
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_sys_table::tenant_main_prefix;
-use anydb_spi_tenant::{SysTableId, TenantId};
-use anydb_spi_worker::{EngineId, FnPath, TriggerEvent, TriggerOutcome};
+use anydb_spi_tenant::{EngineId, SysTableId, TenantId};
+use anydb_spi_worker::{FnPath, TriggerEvent, TriggerOutcome};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, RuleRouter, SysErrorSink, TriggerDispatcher, TriggerErr,
   TriggerOutbox, TriggerRule, WorkerInvoker,
@@ -60,7 +60,7 @@ fn sample_item(event_id: u64, is_alert_rule: bool, max_retry: u32) -> OutboxItem
       payload: b"{\"domain\":\"a.example\"}".to_vec(),
     },
     tenant_id: 7,
-    target_path: FnPath::parse_bundle(7, "ops/cert", "/ops/cert/dispatch", None).unwrap(),
+    target_path: FnPath::parse_bundle(TenantId::new(7).unwrap(), "ops/cert", "/ops/cert/dispatch", None).unwrap(),
     is_alert_rule,
     next_attempt_ms: 1000,
     max_retry,
@@ -79,7 +79,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       rule_id: 1,
       tenant_id: 7,
       source_pattern: Box::from("pg/ops/cert/cert#insert"),
-      target_path: FnPath::parse_single(7, "/ops/cert/dispatch", None).unwrap(),
+      target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/dispatch", None).unwrap(),
       is_alert_rule: false,
       max_retry: 3,
       base_backoff_ms: 100,
@@ -90,7 +90,7 @@ async fn in_process_trigger_micro_batch_backoff_and_alert_loop_guard() {
       rule_id: 2,
       tenant_id: 7,
       source_pattern: Box::from("obj/certs/prod/*#put"),
-      target_path: FnPath::parse_single(7, "/ops/cert/sync", None).unwrap(),
+      target_path: FnPath::parse_single(TenantId::new(7).unwrap(), "/ops/cert/sync", None).unwrap(),
       is_alert_rule: false,
       max_retry: 2,
       base_backoff_ms: 50,

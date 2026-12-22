@@ -1,5 +1,7 @@
 //! Email Workers binding, inbound event and outbound send contracts.
 
+use anydb_spi_tenant::TenantId;
+
 use crate::http::HeaderItem;
 
 /// Per-worker email binding injected into `env.<BINDING>`.
@@ -17,7 +19,7 @@ pub struct EmailBindingSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmailBlobRef {
   /// Owning tenant.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Owning account.
   pub account_id: u64,
   /// Mail message identifier.
@@ -32,7 +34,7 @@ pub struct EmailBlobRef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundEmailEvent {
   /// Owning tenant identifier.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Ingested mail message identifier.
   pub message_id: u64,
   /// Envelope sender address.

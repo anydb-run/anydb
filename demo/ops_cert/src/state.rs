@@ -6,8 +6,9 @@ use std::{
   rc::Rc,
 };
 
+use anydb_spi_tenant::{EngineId, TenantId};
 use anydb_spi_worker::{
-  EngineId, FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TenantId, TriggerEvent, WorkerErr,
+  FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TriggerEvent, WorkerErr,
   WorkerResult,
 };
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
@@ -340,7 +341,11 @@ impl OpsDbState {
     let event_id = self.next_event_id.get();
     self.next_event_id.set(event_id + 1);
     let now_ms = self.now_ms.get();
-    let target = FnPath::parse_single(self.tenant_id, req.target_path, None)?;
+    let target = FnPath::parse_single(
+      TenantId::new(self.tenant_id).unwrap_or(TenantId::ROOT),
+      req.target_path,
+      None,
+    )?;
     let item = OutboxItem {
       event: TriggerEvent {
         event_id,

@@ -2,9 +2,8 @@
 
 use std::{future::Future, mem};
 
-use anydb_spi_worker::{
-  EngineId, ErrorRecord, ErrorSink, FnPath, TenantId, TriggerEvent, TriggerOutcome,
-};
+use anydb_spi_tenant::{EngineId, TenantId};
+use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -228,7 +227,7 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
 
     let rec = ErrorRecord {
       event_id: item.event.event_id,
-      tenant_id: item.tenant_id,
+      tenant_id: TenantId::new(item.tenant_id).unwrap_or(TenantId::ROOT),
       target_path: format!("/{}", item.target_path.module).into(),
       err_code,
       err_msg,

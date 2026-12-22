@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anydb_spi_worker::{
-  HeaderItem, ObjCall, ObjCallRes, ObjGetOpt, ObjGetRes, SocketStream, SqlVal, TriggerEvent,
+  HeaderItem, ObjGetOpt, ObjGetRes, ObjHost, SocketStream, SqlVal, TriggerEvent,
   TriggerOutcome, WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
 };
 use serde::{Deserialize, Serialize};
@@ -174,16 +174,11 @@ pub async fn cert_dispatch<H: WorkerHost>(
     .and_then(|row| row_text(row, 1))
     .unwrap_or_else(|| format!("dom-{dom_id}"));
   let final_pem = match host
-    .obj(
-      "CERTS",
-      ObjCall::Get {
-        key: format!("cert/{domain}.pem").into_boxed_str(),
-        opt: ObjGetOpt::default(),
-      },
-    )
+    .obj_binding("CERTS")?
+    .get(&format!("cert/{domain}.pem"), ObjGetOpt::default())
     .await?
   {
-    ObjCallRes::Get(ObjGetRes::Body(body)) => String::from_utf8_lossy(&body.data).into_owned(),
+    ObjGetRes::Body(body) => String::from_utf8_lossy(&body.data).into_owned(),
     _ => crt_pem,
   };
   let target_li = sql_all(

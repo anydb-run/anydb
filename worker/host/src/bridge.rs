@@ -2,11 +2,11 @@
 
 use anydb_spi_kv::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{
-  ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore, PutMode, RangeSpec,
+  ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore,
 };
 use anydb_spi_worker::{
-  DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjInfo, ObjListOpt,
-  ObjListRes, ObjPutMode, ObjPutOpt, ObjRange, WorkerErr, WorkerResult,
+  DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes,
+  ObjPutOpt, WorkerErr, WorkerResult,
 };
 use ihash::{HashSet, HashSetExt};
 
@@ -69,16 +69,10 @@ impl<S: ObjStore> ObjHostAdapter<S> {
     }
   }
 
-  fn to_info(&self, meta: ObjMeta, range: Option<ObjRange>) -> Option<ObjInfo> {
+  fn to_meta(&self, mut meta: ObjMeta) -> Option<ObjMeta> {
     let rel = self.strip_scope(meta.key.as_str())?;
-    Some(ObjInfo {
-      key: Box::from(rel),
-      size_byte: meta.size_byte,
-      etag: meta.etag,
-      crc32c: meta.checksum.value,
-      version: meta.version,
-      range,
-    })
+    meta.key = ObjKey::parse(rel).ok()?;
+    Some(meta)
   }
 
   fn ensure_writable(&self) -> WorkerResult<()> {
@@ -129,10 +123,10 @@ fn validate_prefix_segments(raw: &str) -> WorkerResult<()> {
 }
 
 impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
-  async fn head(&self, key: &str) -> WorkerResult<Option<ObjInfo>> {
+  async fn head(&self, key: &str) -> WorkerResult<Option<ObjMeta>> {
     let obj_key = self.resolve_key(key)?;
     match self.store.head(&obj_key).await {
-      Ok(meta) => Ok(self.to_info(meta, None)),
+      Ok(meta) => Ok(self.to_meta(meta)),
       Err(ObjErr::NotFound) => Ok(None),
       Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
     }
@@ -151,8 +145,8 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
         .etag_does_not_match
         .is_none_or(|etag| meta.etag != etag);
       if !match_ok || !not_match_ok {
-        return match self.to_info(meta, None) {
-          Some(info) => Ok(ObjGetRes::PreconditionFailed(info)),
+        return match self.to_meta(meta) {
+          Some(meta) => Ok(ObjGetRes::PreconditionFailed(meta)),
           None => Ok(ObjGetRes::NotFound),
         };
       }
@@ -160,13 +154,7 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
     let data = match opt.range {
       Some(r) => self
         .store
-        .range_read(
-          &obj_key,
-          RangeSpec {
-            off: r.offset,
-            len: r.length,
-          },
-        )
+        .range_read(&obj_key, r)
         .await
         .map_err(|e| WorkerErr::Obj(e.to_string().into()))?,
       None => self
@@ -175,21 +163,21 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
         .await
         .map_err(|e| WorkerErr::Obj(e.to_string().into()))?,
     };
-    match self.to_info(meta, opt.range) {
-      Some(info) => Ok(ObjGetRes::Body(ObjBody { info, data })),
+    match self.to_meta(meta) {
+      Some(meta) => Ok(ObjGetRes::Body(ObjBody {
+        meta,
+        range: opt.range,
+        data,
+      })),
       None => Ok(ObjGetRes::NotFound),
     }
   }
 
-  async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjInfo>> {
+  async fn put(&self, key: &str, data: &[u8], opt: ObjPutOpt) -> WorkerResult<Option<ObjMeta>> {
     self.ensure_writable()?;
     let obj_key = self.resolve_key(key)?;
-    let mode = match opt.mode {
-      ObjPutMode::Overwrite => PutMode::Overwrite,
-      ObjPutMode::IfAbsent => PutMode::IfAbsent,
-    };
-    match self.store.put(&obj_key, data, mode).await {
-      Ok(meta) => Ok(self.to_info(meta, None)),
+    match self.store.put(&obj_key, data, opt.mode).await {
+      Ok(meta) => Ok(self.to_meta(meta)),
       Err(ObjErr::AlreadyExists) => Ok(None),
       Err(e) => Err(WorkerErr::Obj(e.to_string().into())),
     }
@@ -256,14 +244,14 @@ impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
       let mut page_last_full: Option<String> = None;
       let mut page_last_rel: Option<Box<str>> = None;
       for meta in page.item_li {
-        let Some(info) = self.to_info(meta.clone(), None) else {
+        let Some(info) = self.to_meta(meta.clone()) else {
           continue;
         };
         page_last_full = Some(meta.key.as_str().to_owned());
-        page_last_rel = Some(info.key.clone());
+        page_last_rel = Some(Box::from(info.key.as_str()));
         if let Some(delim) = opt.delimiter.as_deref()
           && !delim.is_empty()
-          && let Some(rest) = info.key.strip_prefix(base_rel)
+          && let Some(rest) = info.key.as_str().strip_prefix(base_rel)
           && let Some(pos) = rest.find(delim)
         {
           let group = format!("{base_rel}{}", &rest[..pos + delim.len()]);
@@ -374,7 +362,7 @@ impl<S: KvStore> ErrorSink for KvErrorSink<S> {
   async fn record_error(&self, rec: ErrorRecord) -> WorkerResult<()> {
     let key = format!(
       "{ERROR_KEY_PREFIX}{}/{:020}/{:020}",
-      rec.tenant_id, rec.ts.physical_ms, rec.event_id
+      rec.tenant_id.get(), rec.ts.physical_ms, rec.event_id
     )
     .into_bytes();
     let payload = format!(

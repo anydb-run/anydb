@@ -4,6 +4,7 @@ use anydb_cron_sched::KvCronStore;
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_cron::{CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore};
+use anydb_spi_tenant::TenantId as WorkerTenantId;
 use anydb_spi_type::{Epoch, JobId, TenantId};
 use anydb_spi_obj::ObjStore;
 use anydb_spi_worker::{BundleLoader, FnPath, WorkerChunkKind, WorkerErr};
@@ -95,7 +96,8 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   assert_eq!(cron.list_jobs(TenantId::new(7).unwrap()).await.unwrap().len(), 1);
 
   // Explicit BundleLoader carries immutable version, compat metadata, and chunk kind.
-  let bundle_path = FnPath::parse_single(7, "ops", Some(&deployed.etag)).unwrap();
+  let bundle_path =
+    FnPath::parse_single(WorkerTenantId::new(7).unwrap(), "ops", Some(&deployed.etag)).unwrap();
   let bundle = deployer.load_bundle(&bundle_path).await.unwrap();
   assert_eq!(bundle.path.version.as_deref(), Some(deployed.etag.as_str()));
   assert_eq!(bundle.compat_date.as_ref(), "2026-01-01");
@@ -103,13 +105,13 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   assert_eq!(bundle.chunk_li[0].kind, WorkerChunkKind::Esm);
   assert!(matches!(
     deployer
-      .load_bundle(&FnPath::parse_single(7, "ops", None).unwrap())
+      .load_bundle(&FnPath::parse_single(WorkerTenantId::new(7).unwrap(), "ops", None).unwrap())
       .await,
     Err(WorkerErr::InvalidPath(_))
   ));
   assert!(matches!(
     deployer
-      .load_bundle(&FnPath::parse_single(7, "ops", Some("latest")).unwrap())
+      .load_bundle(&FnPath::parse_single(WorkerTenantId::new(7).unwrap(), "ops", Some("latest")).unwrap())
       .await,
     Err(WorkerErr::InvalidPath(_))
   ));

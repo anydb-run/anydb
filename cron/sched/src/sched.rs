@@ -3,6 +3,7 @@
 use std::cell::Cell;
 
 use anydb_spi_cron::{CronAction, CronResult, CronRunRecord, CronRunStatus, CronStore, CronTarget};
+use anydb_spi_tenant::TenantId as WorkerTenantId;
 use anydb_spi_type::Epoch;
 use anydb_spi_worker::{ErrorRecord, ErrorSink};
 use cron_tick::CronExpr;
@@ -91,7 +92,7 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
             .err_sink
             .record_error(ErrorRecord {
               event_id: job.job_id.get(),
-              tenant_id: job.tenant_id.get(),
+              tenant_id: WorkerTenantId::from_nonzero(job.tenant_id.nonzero()),
               target_path,
               err_code: Box::from("CRON_EXEC_FAILED"),
               err_msg: msg.clone(),

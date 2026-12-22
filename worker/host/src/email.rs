@@ -1,19 +1,17 @@
 //! In-process Email Workers host bridge over `mail_message`, `mail_outbox`
 //! and chunked raw `obj/` reads.
 
-use std::{cell::RefCell, time::Duration};
+use std::cell::RefCell;
 
 use anydb_mail_core::{
   MailPlane, OUTBOX_PENDING, OutboundMessageInput, current_ms, domain_global_key, raw_object_key,
 };
-use anydb_mock_worker::{NoopSocketStream, NoopSqlTx};
 use anydb_spi_kv::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{ObjKey, ObjStore, RangeSpec};
 use anydb_spi_tenant::{DEFAULT_MAX_DEPTH, SysTableId, TenantId, TriggerCtx};
 use anydb_spi_worker::{
-  EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent, ObjCall, ObjCallRes,
-  OutboundEmailReq, OutboundEmailRes, SqlCallKind, SqlStmt, WorkerErr, WorkerHost, WorkerReq,
-  WorkerRes, WorkerResult,
+  EmailBinding, EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent,
+  OutboundEmailReq, OutboundEmailRes, WorkerErr, WorkerResult,
 };
 use anydb_sys_table::{StoredValue, ValueVer, encode_stored, tenant_row_key};
 use ihash::{HashMap, HashMapExt};
@@ -304,9 +302,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
         limit: MAX_READ_CHUNK_BYTE,
       });
     }
-    let Some(tenant_id) = TenantId::new(blob.tenant_id) else {
-      return Err(WorkerErr::InvalidState(Box::from("zero email tenant")));
-    };
+    let tenant_id = blob.tenant_id;
     let canonical = raw_object_key(tenant_id.get(), blob.account_id, blob.message_id);
     if blob.object_key.as_ref() != canonical {
       return Err(WorkerErr::EmailDenied(Box::from(
@@ -391,54 +387,7 @@ impl<S: KvStore + Clone, O: ObjStore> EmailHostAdapter<S, O> {
   }
 }
 
-impl<S: KvStore + Clone, O: ObjStore> WorkerHost for EmailHostAdapter<S, O> {
-  type Stream = NoopSocketStream;
-  type Tx = NoopSqlTx;
-
-  async fn fetch(
-    &self,
-    _req: WorkerReq,
-    _timeout: Duration,
-    _max_res_byte: usize,
-  ) -> WorkerResult<WorkerRes> {
-    Err(WorkerErr::EgressDenied(Box::from("fetch disabled")))
-  }
-
-  async fn connect_tcp(
-    &self,
-    _host: &str,
-    _port: u16,
-    _timeout: Duration,
-  ) -> WorkerResult<Self::Stream> {
-    Err(WorkerErr::EgressDenied(Box::from("connect disabled")))
-  }
-
-  async fn connect_tls(
-    &self,
-    _host: &str,
-    _port: u16,
-    _timeout: Duration,
-  ) -> WorkerResult<Self::Stream> {
-    Err(WorkerErr::EgressDenied(Box::from("connect disabled")))
-  }
-
-  async fn sql(
-    &self,
-    _binding: &str,
-    _kind: SqlCallKind,
-    _stmt_li: &[SqlStmt],
-  ) -> WorkerResult<Vec<anydb_spi_worker::SqlRes>> {
-    Err(WorkerErr::Db(Box::from("sql binding disabled")))
-  }
-
-  async fn sql_begin(&self, _binding: &str) -> WorkerResult<Self::Tx> {
-    Err(WorkerErr::Db(Box::from("sql binding disabled")))
-  }
-
-  async fn obj(&self, _binding: &str, _call: ObjCall) -> WorkerResult<ObjCallRes> {
-    Err(WorkerErr::Obj(Box::from("obj binding disabled")))
-  }
-
+impl<S: KvStore + Clone, O: ObjStore> EmailBinding for EmailHostAdapter<S, O> {
   async fn send_email(
     &self,
     binding: &str,

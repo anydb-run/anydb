@@ -96,7 +96,7 @@ impl anydb_spi_worker::WorkerEngine for MockWorkerEngine {
       .version
       .as_deref()
       .ok_or_else(|| anydb_spi_worker::WorkerErr::Bundle(Box::from("missing bundle version")))?;
-    let tenant_id = bundle.path.tenant_id;
+    let tenant_id = bundle.path.tenant_id.get();
     if self.cached_li.iter().any(|entry| {
       entry.tenant_id == tenant_id
         && entry.module.as_ref() == bundle.path.module.as_ref()
@@ -113,11 +113,11 @@ impl anydb_spi_worker::WorkerEngine for MockWorkerEngine {
     Ok(())
   }
 
-  fn evict(&mut self, tenant_id: u64, module: &str) -> usize {
+  fn evict(&mut self, tenant_id: anydb_spi_tenant::TenantId, module: &str) -> usize {
     let before = self.cached_li.len();
     self
       .cached_li
-      .retain(|entry| !(entry.tenant_id == tenant_id && entry.module.as_ref() == module));
+      .retain(|entry| !(entry.tenant_id == tenant_id.get() && entry.module.as_ref() == module));
     let removed = before - self.cached_li.len();
     self.evict_cnt += removed as u64;
     removed
@@ -223,7 +223,7 @@ impl<B: anydb_spi_kv::KvStore + Clone + 'static> WorkerdCore<B> {
   ) -> WorkerResult<Vec<TriggerOutcome>> {
     if let Some(first) = event_li.first() {
       self._host.set_trigger_ctx(
-        anydb_spi_worker::TriggerCtx {
+        anydb_spi_tenant::TriggerCtx {
           trace_id: first.trace_id,
           hop_depth: first.hop_depth,
         },
@@ -244,7 +244,7 @@ impl<B: anydb_spi_kv::KvStore + Clone + 'static> WorkerdCore<B> {
   ) -> WorkerResult<WorkerRes> {
     self
       ._host
-      .set_trigger_ctx(anydb_spi_worker::TriggerCtx::new(0), 0);
+      .set_trigger_ctx(anydb_spi_tenant::TriggerCtx::new(0), 0);
     self
       .engine
       .call_fetch(bundle, req, self._host.as_ref())
@@ -258,7 +258,7 @@ impl<B: anydb_spi_kv::KvStore + Clone + 'static> WorkerdCore<B> {
     event: &ScheduledEvent,
   ) -> WorkerResult<()> {
     self._host.set_trigger_ctx(
-      anydb_spi_worker::TriggerCtx::new(0),
+      anydb_spi_tenant::TriggerCtx::new(0),
       event.scheduled_time_ms,
     );
     self

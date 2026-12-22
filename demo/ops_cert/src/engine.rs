@@ -2,10 +2,12 @@
 
 use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
 
+use anydb_spi_tenant::TenantId;
 use anydb_spi_worker::{
-  EngineStats, ObjCall, ObjCallRes, ScheduledEvent, SocketStream, SqlCallKind, SqlMeta, SqlRes,
-  SqlRow, SqlStmt, SqlTx, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr,
-  WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+  EngineStats, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjListRes, ObjPutOpt,
+  ScheduledEvent, SocketHost, SocketStream, SqlHost, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlTx,
+  TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerReq,
+  WorkerRes, WorkerResult,
 };
 
 use crate::{
@@ -88,10 +90,74 @@ impl DemoHost {
   }
 }
 
-impl WorkerHost for DemoHost {
-  type Stream = DemoSocketStream;
+/// Owned R2-style object binding handle for [`DemoHost`].
+pub struct DemoObjBinding {
+  bridge: Rc<MockExtBridge>,
+}
+
+impl ObjHost for DemoObjBinding {
+  async fn head(&self, key: &str) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
+    self.bridge.obj_head_sync(key)
+  }
+
+  async fn get(&self, key: &str, opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
+    self.bridge.obj_get_sync(key, opt)
+  }
+
+  async fn put(
+    &self,
+    key: &str,
+    data: &[u8],
+    opt: ObjPutOpt,
+  ) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
+    self.bridge.obj_put_sync(key, data, opt)
+  }
+
+  async fn delete_batch(&self, key_li: &[&str]) -> WorkerResult<usize> {
+    self.bridge.obj_delete_sync(key_li)
+  }
+
+  async fn list(&self, opt: ObjListOpt) -> WorkerResult<ObjListRes> {
+    self.bridge.obj_list_sync(opt)
+  }
+}
+
+/// Owned D1-style SQL binding handle for [`DemoHost`].
+pub struct DemoSqlBinding {
+  bridge: Rc<MockExtBridge>,
+}
+
+impl SqlHost for DemoSqlBinding {
   type Tx = DemoSqlTx;
 
+  async fn query_raw(&self, stmt: &SqlStmt) -> WorkerResult<Vec<anydb_spi_worker::SqlRow>> {
+    Ok(self.bridge.exec_sql(stmt)?.row_li)
+  }
+
+  async fn query_all(&self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+    self.bridge.exec_sql(stmt)
+  }
+
+  async fn exec(&self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+    Ok(self.bridge.exec_sql(stmt)?.meta)
+  }
+
+  async fn batch(&self, stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
+    let mut out = Vec::with_capacity(stmt_li.len());
+    for stmt in stmt_li {
+      out.push(self.bridge.exec_sql(stmt)?);
+    }
+    Ok(out)
+  }
+
+  async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
+    Ok(DemoSqlTx {
+      bridge: Rc::clone(&self.bridge),
+    })
+  }
+}
+
+impl FetchHost for DemoHost {
   async fn fetch(
     &self,
     req: WorkerReq,
@@ -100,6 +166,10 @@ impl WorkerHost for DemoHost {
   ) -> WorkerResult<WorkerRes> {
     self.bridge.fetch_sync(req)
   }
+}
+
+impl SocketHost for DemoHost {
+  type Stream = DemoSocketStream;
 
   async fn connect_tcp(
     &self,
@@ -130,28 +200,22 @@ impl WorkerHost for DemoHost {
       reply_li: Vec::new(),
     })
   }
+}
 
-  async fn sql(
-    &self,
-    _binding: &str,
-    _kind: SqlCallKind,
-    stmt_li: &[SqlStmt],
-  ) -> WorkerResult<Vec<SqlRes>> {
-    let mut out = Vec::with_capacity(stmt_li.len());
-    for stmt in stmt_li {
-      out.push(self.bridge.exec_sql(stmt)?);
-    }
-    Ok(out)
-  }
+impl WorkerHost for DemoHost {
+  type Obj<'a> = DemoObjBinding;
+  type Sql<'a> = DemoSqlBinding;
 
-  async fn sql_begin(&self, _binding: &str) -> WorkerResult<Self::Tx> {
-    Ok(DemoSqlTx {
+  fn obj_binding(&self, _binding: &str) -> WorkerResult<Self::Obj<'_>> {
+    Ok(DemoObjBinding {
       bridge: Rc::clone(&self.bridge),
     })
   }
 
-  async fn obj(&self, _binding: &str, call: ObjCall) -> WorkerResult<ObjCallRes> {
-    self.bridge.obj_sync(call)
+  fn sql_binding(&self, _binding: &str) -> WorkerResult<Self::Sql<'_>> {
+    Ok(DemoSqlBinding {
+      bridge: Rc::clone(&self.bridge),
+    })
   }
 }
 
@@ -183,18 +247,18 @@ impl DemoEngine {
 
 impl WorkerEngine for DemoEngine {
   fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
-    let key = (bundle.path.tenant_id, bundle.path.module.clone());
+    let key = (bundle.path.tenant_id.get(), bundle.path.module.clone());
     if !self.cached_li.contains(&key) {
       self.cached_li.push(key);
     }
     Ok(())
   }
 
-  fn evict(&mut self, tenant_id: u64, module: &str) -> usize {
+  fn evict(&mut self, tenant_id: TenantId, module: &str) -> usize {
     let before = self.cached_li.len();
     self
       .cached_li
-      .retain(|(tid, name)| !(*tid == tenant_id && name.as_ref() == module));
+      .retain(|(tid, name)| !(*tid == tenant_id.get() && name.as_ref() == module));
     let removed = before - self.cached_li.len();
     self.evict_cnt += removed as u64;
     removed
@@ -321,7 +385,7 @@ impl WorkerEngine for PinnedEngine {
     }
   }
 
-  fn evict(&mut self, tenant_id: u64, module: &str) -> usize {
+  fn evict(&mut self, tenant_id: TenantId, module: &str) -> usize {
     match self {
       #[cfg(not(feature = "worker_workerd"))]
       Self::Demo(engine) => engine.evict(tenant_id, module),

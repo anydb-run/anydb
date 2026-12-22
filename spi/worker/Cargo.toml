@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_spi_kv.workspace = true
+anydb_spi_obj.workspace = true
 anydb_spi_tenant.workspace = true
 hlc_clock.workspace = true
 thiserror.workspace = true

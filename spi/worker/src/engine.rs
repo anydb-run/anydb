@@ -1,19 +1,18 @@
-//! Per-core `!Send` pluggable worker engine, bundle, and unified host traits.
+//! Per-core `!Send` pluggable worker engine, bundle, and composed host traits.
 
-use std::{future::Future, time::Duration};
+use std::future::Future;
+
+use anydb_spi_tenant::TenantId;
 
 use crate::{
-  email::{
-    EmailBindingSpec, EmailBlobRef, InboundEmailAction, InboundEmailEvent, OutboundEmailReq,
-    OutboundEmailRes,
-  },
+  email::{EmailBindingSpec, InboundEmailAction, InboundEmailEvent},
   error::{WorkerErr, WorkerResult},
   event::{TriggerEvent, TriggerOutcome},
-  host::{SocketStream, SqlTx},
+  host::{EmailBinding, FetchHost, ObjHost, SocketHost, SqlHost},
   http::{WorkerQuota, WorkerReq, WorkerRes},
-  obj::{BucketBindingSpec, ObjGetOpt, ObjGetRes, ObjInfo, ObjListOpt, ObjListRes, ObjPutOpt},
+  obj::BucketBindingSpec,
   path::FnPath,
-  sql::{DbBindingSpec, SqlRes, SqlStmt},
+  sql::DbBindingSpec,
 };
 
 /// Plain string environment variable entry injected into `env.<KEY>`.
@@ -90,72 +89,6 @@ pub struct ScheduledEvent {
   pub payload: Vec<u8>,
 }
 
-/// SQL operation kind forwarded from D1-style `env.<BINDING>` calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SqlCallKind {
-  /// Positional rows without column metadata (`.raw()`).
-  Raw,
-  /// Full rows, column names, and metadata (`.all()`).
-  All,
-  /// Metadata-only execution (`.run()`).
-  Run,
-  /// Raw SQL execution (`.exec()`).
-  Exec,
-  /// Atomic batch of statements (`.batch()`).
-  Batch,
-}
-
-/// Object-storage operation forwarded from R2-style `env.<BUCKET>` calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ObjCall {
-  /// Metadata lookup without body (`head`).
-  Head {
-    /// Relative key inside the bucket scope.
-    key: Box<str>,
-  },
-  /// Object read with optional range and `onlyIf` (`get`).
-  Get {
-    /// Relative key inside the bucket scope.
-    key: Box<str>,
-    /// Range and ETag preconditions.
-    opt: ObjGetOpt,
-  },
-  /// Object write with `Overwrite` or `IfAbsent` (`put`).
-  Put {
-    /// Relative key inside the bucket scope.
-    key: Box<str>,
-    /// Raw payload bytes.
-    data: Vec<u8>,
-    /// Put options.
-    opt: ObjPutOpt,
-  },
-  /// Batch deletion returning removed count (`delete`).
-  Delete {
-    /// Relative keys to remove.
-    key_li: Vec<Box<str>>,
-  },
-  /// Paginated prefix listing with delimiter folding (`list`).
-  List {
-    /// List options.
-    opt: ObjListOpt,
-  },
-}
-
-/// Result envelope returned by [`WorkerHost::obj`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ObjCallRes {
-  /// Response to `head`.
-  Head(Option<ObjInfo>),
-  /// Response to `get`.
-  Get(ObjGetRes),
-  /// Response to `put`.
-  Put(Option<ObjInfo>),
-  /// Response to `delete`.
-  Deleted(usize),
-  /// Response to `list`.
-  List(ObjListRes),
-}
-
 /// Runtime cache and invocation statistics exposed by [`WorkerEngine::stats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EngineStats {
@@ -171,71 +104,23 @@ pub struct EngineStats {
   pub call_cnt: u64,
 }
 
-/// Unified per-core `!Send` host capability bridge injected into each engine call.
-pub trait WorkerHost {
-  /// Concrete TCP/TLS stream returned by socket dial operations.
-  type Stream: SocketStream;
+/// Unified per-core `!Send` host capability bridge composed from fine-grained traits.
+pub trait WorkerHost: FetchHost + SocketHost {
+  /// Concrete R2-style object binding handle resolved for one bucket binding name.
+  type Obj<'a>: ObjHost
+  where
+    Self: 'a;
 
-  /// Concrete interactive transaction handle returned by [`WorkerHost::sql_begin`].
-  type Tx: SqlTx;
+  /// Concrete D1-style SQL binding handle resolved for one database binding name.
+  type Sql<'a>: SqlHost
+  where
+    Self: 'a;
 
-  /// Executes an outbound HTTP `fetch()` request.
-  fn fetch(
-    &self,
-    req: WorkerReq,
-    timeout: Duration,
-    max_res_byte: usize,
-  ) -> impl Future<Output = WorkerResult<WorkerRes>>;
+  /// Resolves an object-storage binding handle for `binding`.
+  fn obj_binding(&self, binding: &str) -> WorkerResult<Self::Obj<'_>>;
 
-  /// Opens a plain TCP connection (`cloudflare:sockets::connect`).
-  fn connect_tcp(
-    &self,
-    host: &str,
-    port: u16,
-    timeout: Duration,
-  ) -> impl Future<Output = WorkerResult<Self::Stream>>;
-
-  /// Opens a direct TLS-over-TCP connection (`cloudflare:sockets::connect`).
-  fn connect_tls(
-    &self,
-    host: &str,
-    port: u16,
-    timeout: Duration,
-  ) -> impl Future<Output = WorkerResult<Self::Stream>>;
-
-  /// Executes one or more D1-style in-process SQL statements against `binding`.
-  fn sql(
-    &self,
-    binding: &str,
-    kind: SqlCallKind,
-    stmt_li: &[SqlStmt],
-  ) -> impl Future<Output = WorkerResult<Vec<SqlRes>>>;
-
-  /// Begins an interactive SQL transaction bound to `binding`.
-  fn sql_begin(&self, binding: &str) -> impl Future<Output = WorkerResult<Self::Tx>>;
-
-  /// Executes one R2-style in-process object storage operation against `binding`.
-  fn obj(&self, binding: &str, call: ObjCall) -> impl Future<Output = WorkerResult<ObjCallRes>>;
-
-  /// Sends one outbound email through an in-process email binding.
-  fn send_email(
-    &self,
-    _binding: &str,
-    _req: OutboundEmailReq,
-    _ctx: crate::TriggerCtx,
-  ) -> impl Future<Output = WorkerResult<OutboundEmailRes>> {
-    async move { Err(WorkerErr::EmailDenied(Box::from("send_email disabled"))) }
-  }
-
-  /// Reads one bounded raw email chunk from `obj/`.
-  fn read_email_raw(
-    &self,
-    _blob: &EmailBlobRef,
-    _offset: u64,
-    _len: usize,
-  ) -> impl Future<Output = WorkerResult<Vec<u8>>> {
-    async move { Err(WorkerErr::EmailDenied(Box::from("read_email_raw disabled"))) }
-  }
+  /// Resolves a SQL database binding handle for `binding`.
+  fn sql_binding(&self, binding: &str) -> WorkerResult<Self::Sql<'_>>;
 }
 
 /// Pluggable per-core `!Send` worker runtime engine contract.
@@ -244,7 +129,7 @@ pub trait WorkerEngine {
   fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()>;
 
   /// Evicts all cached versions matching `(tenant_id, module)`, returning removed count.
-  fn evict(&mut self, tenant_id: u64, module: &str) -> usize;
+  fn evict(&mut self, tenant_id: TenantId, module: &str) -> usize;
 
   /// Updates the adaptive memory budget ceiling in bytes.
   fn set_mem_budget(&mut self, budget_byte: usize);
@@ -277,7 +162,7 @@ pub trait WorkerEngine {
   ) -> impl Future<Output = WorkerResult<Vec<TriggerOutcome>>>;
 
   /// Invokes the worker's `email` handler for one inbound message.
-  fn call_email<H: WorkerHost>(
+  fn call_email<H: WorkerHost + EmailBinding>(
     &mut self,
     _bundle: &WorkerBundle,
     _event: &InboundEmailEvent,

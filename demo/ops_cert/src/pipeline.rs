@@ -74,7 +74,9 @@ fn load_bundle_from_obj(
       data,
     });
   }
-  let path = FnPath::parse_single(tenant_id, name, Some(&manifest.etag))
+  let tid = anydb_spi_tenant::TenantId::new(tenant_id)
+    .ok_or_else(|| OpsCertErr::Deploy(Box::from("zero tenant_id")))?;
+  let path = FnPath::parse_single(tid, name, Some(&manifest.etag))
     .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?;
   Ok(WorkerBundle {
     path,
@@ -87,7 +89,7 @@ fn load_bundle_from_obj(
       .iter()
       .map(|b| DbBindingSpec {
         binding: Box::from(b.binding.as_str()),
-        tenant_id,
+        tenant_id: tid,
         db_name: Box::from(b.db_name.as_str()),
         read_only: b.read_only,
       })
@@ -97,7 +99,7 @@ fn load_bundle_from_obj(
       .iter()
       .map(|bk| BucketBindingSpec {
         binding: Box::from(bk.binding.as_str()),
-        tenant_id,
+        tenant_id: tid,
         prefix: Box::from(bk.prefix.as_str()),
         read_only: bk.read_only,
       })

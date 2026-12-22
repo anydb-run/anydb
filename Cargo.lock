@@ -313,6 +313,7 @@ dependencies = [
  "anydb_mock_kv",
  "anydb_spi_cron",
  "anydb_spi_kv",
+ "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_spi_worker",
  "anydb_worker_host",
@@ -362,6 +363,7 @@ dependencies = [
  "anydb_spi_cron",
  "anydb_spi_kv",
  "anydb_spi_obj",
+ "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_spi_worker",
  "anydb_worker_deploy",
@@ -942,6 +944,8 @@ dependencies = [
 name = "anydb_mock_worker"
 version = "0.1.0"
 dependencies = [
+ "anydb_spi_obj",
+ "anydb_spi_tenant",
  "anydb_spi_worker",
 ]
 
@@ -1583,6 +1587,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_mock_worker",
  "anydb_spi_kv",
+ "anydb_spi_obj",
  "anydb_spi_tenant",
  "hlc_clock",
  "thiserror",
@@ -1827,6 +1832,7 @@ dependencies = [
  "anydb_mock_obj",
  "anydb_spi_cron",
  "anydb_spi_obj",
+ "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_spi_worker",
  "crc32fast",
@@ -1846,7 +1852,6 @@ dependencies = [
  "anydb_mail_core",
  "anydb_mock_kv",
  "anydb_mock_obj",
- "anydb_mock_worker",
  "anydb_spi_kv",
  "anydb_spi_obj",
  "anydb_spi_tenant",

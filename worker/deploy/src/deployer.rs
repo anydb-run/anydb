@@ -1,6 +1,7 @@
 //! Atomic object-store bundle uploader, recoverable pointer swap, cron reconciler, and bundle loader.
 
 use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
+use anydb_spi_tenant::TenantId as WorkerTenantId;
 use anydb_spi_type::{JobId, TenantId};
 use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ListPageReq, ObjStore, PutMode};
 use anydb_spi_worker::{
@@ -445,13 +446,13 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
     validate_version(version)
       .map_err(|_| WorkerErr::InvalidPath(format!("invalid immutable version `{version}`").into()))?;
     let manifest = self
-      .load_manifest_version(path.tenant_id, &path.module, version)
+      .load_manifest_version(path.tenant_id.get(), &path.module, version)
       .await
       .map_err(deploy_to_worker)?;
     let mut chunk_li = Vec::with_capacity(manifest.chunk_li.len());
     for chunk in &manifest.chunk_li {
       let data = self
-        .load_chunk(path.tenant_id, &path.module, version, &chunk.path)
+        .load_chunk(path.tenant_id.get(), &path.module, version, &chunk.path)
         .await
         .map_err(deploy_to_worker)?;
       chunk_li.push(WorkerChunk {
@@ -465,6 +466,8 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
         format!("entry `{}` missing from bundle chunks", manifest.entry).into(),
       ));
     }
+    let tenant_id = WorkerTenantId::new(manifest.tenant_id)
+      .ok_or_else(|| WorkerErr::InvalidPath(Box::from("zero tenant_id")))?;
     Ok(WorkerBundle {
       path: path.clone(),
       compat_date: Box::from(manifest.compat_date.as_str()),
@@ -480,7 +483,7 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
         .iter()
         .map(|bind| DbBindingSpec {
           binding: Box::from(bind.binding.as_str()),
-          tenant_id: manifest.tenant_id,
+          tenant_id,
           db_name: Box::from(bind.db_name.as_str()),
           read_only: bind.read_only,
         })
@@ -490,7 +493,7 @@ impl<O: ObjStore, C: CronStore> BundleLoader for WorkerDeployer<O, C> {
         .iter()
         .map(|bucket| BucketBindingSpec {
           binding: Box::from(bucket.binding.as_str()),
-          tenant_id: manifest.tenant_id,
+          tenant_id,
           prefix: Box::from(bucket.prefix.as_str()),
           read_only: bucket.read_only,
         })

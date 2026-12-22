@@ -7,8 +7,8 @@ use anydb_sys_table::{
   StoredValue, ValueVer, decode_stored, decode_tenant_key, encode_stored, prefix_upper,
   tenant_main_prefix, tenant_row_key,
 };
-use anydb_spi_tenant::{SysTableId, TenantId};
-use anydb_spi_worker::{EngineId, ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerResult};
+use anydb_spi_tenant::{EngineId, SysTableId, TenantId};
+use anydb_spi_worker::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, WorkerResult};
 use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
 
@@ -137,7 +137,7 @@ impl OutboxEntry {
       },
       tenant_id: runner_tenant_id.get(),
       target_path: FnPath {
-        tenant_id: runner_tenant_id.get(),
+        tenant_id: runner_tenant_id,
         module: module.into_boxed_str(),
         sub_path: sub_path.into_boxed_str(),
         version: self.target_version.map(String::into_boxed_str),
@@ -205,7 +205,7 @@ fn map_err_code(code: &str) -> u16 {
 }
 
 fn error_row_item(rec: &ErrorRecord) -> TriggerResult<WriteItem> {
-  let tenant_id = TenantId::new(rec.tenant_id).unwrap_or(TenantId::ROOT);
+  let tenant_id = rec.tenant_id;
   let row = TriggerErrorRecord {
     error_id: rec.event_id,
     tenant_id: tenant_id.get(),

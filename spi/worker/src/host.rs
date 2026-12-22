@@ -3,12 +3,15 @@
 use std::{future::Future, time::Duration};
 
 use anydb_spi_kv::{KeyRange, KvPair, WriteItem};
+use anydb_spi_obj::ObjMeta;
+use anydb_spi_tenant::{TenantId, TriggerCtx};
 
 use crate::{
-  error::WorkerResult,
+  email::{EmailBlobRef, OutboundEmailReq, OutboundEmailRes},
+  error::{WorkerErr, WorkerResult},
   event::ErrorRecord,
   http::{WorkerReq, WorkerRes},
-  obj::{ObjGetOpt, ObjGetRes, ObjInfo, ObjListOpt, ObjListRes, ObjPutOpt},
+  obj::{ObjGetOpt, ObjGetRes, ObjListOpt, ObjListRes, ObjPutOpt},
   sql::{SqlMeta, SqlRes, SqlRow, SqlStmt},
 };
 
@@ -73,12 +76,12 @@ pub trait SocketHost {
 /// Cloudflare R2-compatible in-process object storage capability (zero HTTP).
 pub trait ObjHost {
   /// Reads object metadata without fetching payload bytes (R2 `head`).
-  fn head(&self, key: &str) -> impl Future<Output = WorkerResult<Option<ObjInfo>>>;
+  fn head(&self, key: &str) -> impl Future<Output = WorkerResult<Option<ObjMeta>>>;
 
   /// Reads an object with optional exact byte-range and ETag preconditions (R2 `get`).
   fn get(&self, key: &str, opt: ObjGetOpt) -> impl Future<Output = WorkerResult<ObjGetRes>>;
 
-  /// Writes object bytes honoring `Overwrite` or `IfAbsent` mode (R2 `put`).
+  /// Writes object bytes honoring `PutMode` (R2 `put`).
   ///
   /// Returns `Ok(None)` when `IfAbsent` detects an existing object.
   fn put(
@@ -86,7 +89,7 @@ pub trait ObjHost {
     key: &str,
     data: &[u8],
     opt: ObjPutOpt,
-  ) -> impl Future<Output = WorkerResult<Option<ObjInfo>>>;
+  ) -> impl Future<Output = WorkerResult<Option<ObjMeta>>>;
 
   /// Deletes a batch of keys, returning the number of objects actually removed (R2 `delete`).
   fn delete_batch(&self, key_li: &[&str]) -> impl Future<Output = WorkerResult<usize>>;
@@ -144,6 +147,34 @@ pub trait SqlHost {
 
   /// Begins an interactive transaction (extension for `ops/cf` `pgTx`).
   fn begin_tx(&self) -> impl Future<Output = WorkerResult<Self::Tx>>;
+}
+
+/// Standalone in-process email capability injected only into email-enabled workers.
+pub trait EmailBinding {
+  /// Sends one outbound email through an in-process email binding.
+  fn send_email(
+    &self,
+    binding: &str,
+    req: OutboundEmailReq,
+    ctx: TriggerCtx,
+  ) -> impl Future<Output = WorkerResult<OutboundEmailRes>>;
+
+  /// Reads one bounded raw email chunk from `obj/`.
+  fn read_email_raw(
+    &self,
+    blob: &EmailBlobRef,
+    offset: u64,
+    len: usize,
+  ) -> impl Future<Output = WorkerResult<Vec<u8>>>;
+
+  /// Provisions a mailbox account owned by `tenant_id`.
+  fn create_account(
+    &self,
+    _tenant_id: TenantId,
+    _address: &str,
+  ) -> impl Future<Output = WorkerResult<u64>> {
+    async move { Err(WorkerErr::EmailDenied(Box::from("create_account disabled"))) }
+  }
 }
 
 /// Sink persisting terminal worker/trigger failures into the summary error table.

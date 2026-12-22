@@ -7,9 +7,9 @@ use std::{
 use anydb_mock_kv::spi::MemKvStore;
 use anydb_mock_worker::NoopWorkerHost;
 use anydb_spi_kv::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
-use anydb_spi_tenant::{SysTableId, TenantId};
+use anydb_spi_tenant::{EngineId, SysTableId, TenantId};
 use anydb_spi_worker::{
-  BundleLoader, EngineId, EngineStats, ErrorRecord, ErrorSink, FnPath, ScheduledEvent,
+  BundleLoader, EngineStats, ErrorRecord, ErrorSink, FnPath, ScheduledEvent,
   TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine,
   WorkerErr, WorkerHost, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
 };
@@ -89,7 +89,7 @@ fn sample_item(event_id: u64, path: &str, max_retry: u32, base_backoff_ms: u64) 
       payload: b"{}".to_vec(),
     },
     tenant_id: 7,
-    target_path: FnPath::parse_single(7, path, None).unwrap(),
+    target_path: FnPath::parse_single(TenantId::new(7).unwrap(), path, None).unwrap(),
     is_alert_rule: false,
     next_attempt_ms: 1000,
     max_retry,
@@ -315,7 +315,7 @@ impl WorkerEngine for MockEngine {
     Ok(())
   }
 
-  fn evict(&mut self, _tenant_id: u64, _module: &str) -> usize {
+  fn evict(&mut self, _tenant_id: TenantId, _module: &str) -> usize {
     0
   }
 
@@ -363,7 +363,7 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
   let seen_li = Rc::new(RefCell::new(Vec::new()));
   let load_cnt = Rc::new(Cell::new(0));
   let bundle = WorkerBundle {
-    path: FnPath::parse_single(7, "ops/cert", Some("etag-1")).unwrap(),
+    path: FnPath::parse_single(TenantId::new(7).unwrap(), "ops/cert", Some("etag-1")).unwrap(),
     compat_date: Box::from("2026-01-01"),
     compat_flag_li: Vec::new(),
     entry: Box::from("index.js"),
@@ -388,7 +388,7 @@ async fn engine_invoker_loads_bundle_once_and_batches_events() {
       load_cnt: Rc::clone(&load_cnt),
     },
   );
-  let path = FnPath::parse_single(7, "ops/cert", None).unwrap();
+  let path = FnPath::parse_single(TenantId::new(7).unwrap(), "ops/cert", None).unwrap();
   let event_li = vec![
     TriggerEvent {
       event_id: 1,

@@ -40,7 +40,7 @@ pub struct ErrorRecord {
   /// Originating event identifier.
   pub event_id: u64,
   /// Owning tenant identifier.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Target worker path that failed.
   pub target_path: Box<str>,
   /// Machine-readable error code.

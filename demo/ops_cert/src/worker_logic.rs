@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use anydb_spi_worker::{
-  HeaderItem, ObjCall, ObjPutOpt, ScheduledEvent, SqlCallKind, SqlRes, SqlRow, SqlStmt, SqlVal,
+  HeaderItem, ObjHost, ObjPutOpt, ScheduledEvent, SqlHost, SqlRes, SqlRow, SqlStmt, SqlVal,
   WorkerErr, WorkerHost, WorkerMethod, WorkerReq, WorkerResult,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -36,7 +36,7 @@ pub(crate) async fn sql_run<H: WorkerHost>(
   param_li: Vec<SqlVal>,
 ) -> WorkerResult<SqlRes> {
   let stmt = SqlStmt::new(sql).with_param_li(param_li);
-  let mut res_li = host.sql("OPS", SqlCallKind::Run, &[stmt]).await?;
+  let mut res_li = host.sql_binding("OPS")?.batch(&[stmt]).await?;
   res_li
     .pop()
     .ok_or_else(|| WorkerErr::Db(Box::from("empty sql result")))
@@ -48,7 +48,7 @@ pub(crate) async fn sql_all<H: WorkerHost>(
   param_li: Vec<SqlVal>,
 ) -> WorkerResult<SqlRes> {
   let stmt = SqlStmt::new(sql).with_param_li(param_li);
-  let mut res_li = host.sql("OPS", SqlCallKind::All, &[stmt]).await?;
+  let mut res_li = host.sql_binding("OPS")?.batch(&[stmt]).await?;
   res_li
     .pop()
     .ok_or_else(|| WorkerErr::Db(Box::from("empty sql result")))
@@ -305,13 +305,11 @@ pub async fn cert_scan<H: WorkerHost>(host: &H, event: &ScheduledEvent) -> Worke
         .into_bytes();
         let dl: AcmeCertRes = acme_post(host, "/acme/cert", body).await?;
         host
-          .obj(
-            "CERTS",
-            ObjCall::Put {
-              key: format!("cert/{domain}.pem").into_boxed_str(),
-              data: dl.crt_pem.as_bytes().to_vec(),
-              opt: ObjPutOpt::default(),
-            },
+          .obj_binding("CERTS")?
+          .put(
+            &format!("cert/{domain}.pem"),
+            dl.crt_pem.as_bytes(),
+            ObjPutOpt::default(),
           )
           .await?;
         sql_run(

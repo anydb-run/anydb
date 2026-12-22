@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_worker::{
-  ObjCall, ObjCallRes, ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
+  ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
 };
 use anydb_worker_host::ObjHostAdapter;
 use hio::Runtime;
@@ -108,23 +108,56 @@ impl MockExtBridge {
     Ok(format!("ACK:{}", send_data.len()).into_bytes())
   }
 
-  /// Routes an offline object-storage call to the scoped adapter.
-  pub fn obj_sync(&self, call: ObjCall) -> WorkerResult<ObjCallRes> {
+  /// Reads object metadata from the scoped adapter.
+  pub fn obj_head_sync(&self, key: &str) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
     let adapter = self.obj.clone();
+    let key = key.to_owned();
+    self.io.block_on(async move { adapter.head(&key).await })
+  }
+
+  /// Reads an object from the scoped adapter.
+  pub fn obj_get_sync(
+    &self,
+    key: &str,
+    opt: anydb_spi_worker::ObjGetOpt,
+  ) -> WorkerResult<anydb_spi_worker::ObjGetRes> {
+    let adapter = self.obj.clone();
+    let key = key.to_owned();
+    self.io.block_on(async move { adapter.get(&key, opt).await })
+  }
+
+  /// Writes an object to the scoped adapter.
+  pub fn obj_put_sync(
+    &self,
+    key: &str,
+    data: &[u8],
+    opt: anydb_spi_worker::ObjPutOpt,
+  ) -> WorkerResult<Option<anydb_spi_obj::ObjMeta>> {
+    let adapter = self.obj.clone();
+    let key = key.to_owned();
+    let data = data.to_vec();
+    self
+      .io
+      .block_on(async move { adapter.put(&key, &data, opt).await })
+  }
+
+  /// Deletes a batch of keys from the scoped adapter.
+  pub fn obj_delete_sync(&self, key_li: &[&str]) -> WorkerResult<usize> {
+    let adapter = self.obj.clone();
+    let owned: Vec<String> = key_li.iter().map(|s| (*s).to_owned()).collect();
     self.io.block_on(async move {
-      match call {
-        ObjCall::Head { key } => Ok(ObjCallRes::Head(adapter.head(&key).await?)),
-        ObjCall::Get { key, opt } => Ok(ObjCallRes::Get(adapter.get(&key, opt).await?)),
-        ObjCall::Put { key, data, opt } => {
-          Ok(ObjCallRes::Put(adapter.put(&key, &data, opt).await?))
-        }
-        ObjCall::Delete { key_li } => {
-          let refs: Vec<&str> = key_li.iter().map(AsRef::as_ref).collect();
-          Ok(ObjCallRes::Deleted(adapter.delete_batch(&refs).await?))
-        }
-        ObjCall::List { opt } => Ok(ObjCallRes::List(adapter.list(opt).await?)),
-      }
+      let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+      adapter.delete_batch(&refs).await
     })
+  }
+
+  /// Lists objects from the scoped adapter.
+  pub fn obj_list_sync(
+    &self,
+    opt: anydb_spi_worker::ObjListOpt,
+  ) -> WorkerResult<anydb_spi_worker::ObjListRes> {
+    let adapter = self.obj.clone();
+    self.io.block_on(async move { adapter.list(opt).await })
   }
 
   fn take_fault(cell: &Cell<u32>) -> bool {
