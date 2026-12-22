@@ -3,7 +3,13 @@
 #[cfg(feature = "worker_workerd")]
 pub use anydb_worker_workerd::WorkerdEngine;
 #[cfg(feature = "worker_workerd")]
-use anydb_worker_spi::{WorkerHost, WorkerResult};
+use std::rc::Rc;
+#[cfg(feature = "worker_workerd")]
+use anydb_pg_engine::EngineCtx;
+#[cfg(feature = "worker_workerd")]
+use anydb_worker_spi::{BucketBindingSpec, DbBindingSpec, WorkerHost, WorkerResult};
+#[cfg(feature = "worker_workerd")]
+use crate::worker_host::ServerWorkerHost;
 
 /// Returns whether the offline mock worker engine was compiled in.
 #[cfg(feature = "worker_mock")]
@@ -165,21 +171,21 @@ pub fn new_mock_engine() -> MockWorkerEngine {
 /// Per-core embedded workerd runtime owning its host adapter and engine.
 #[cfg(feature = "worker_workerd")]
 pub struct WorkerdCore<B: anydb_kv_spi::KvStore + Clone + 'static> {
-  engine: WorkerdEngine<crate::worker_host::ServerWorkerHost<B>>,
-  _host: Box<crate::worker_host::ServerWorkerHost<B>>,
+  engine: WorkerdEngine<ServerWorkerHost<B>>,
+  _host: Box<ServerWorkerHost<B>>,
 }
 
 #[cfg(feature = "worker_workerd")]
 impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
   /// Builds one worker core bound to `engine` and its binding specifications.
   pub fn new(
-    engine: std::rc::Rc<anydb_pg_engine::EngineCtx<B>>,
-    db_binding_li: &[anydb_worker_spi::DbBindingSpec],
-    bucket_binding_li: &[anydb_worker_spi::BucketBindingSpec],
+    engine: Rc<EngineCtx<B>>,
+    db_binding_li: &[DbBindingSpec],
+    bucket_binding_li: &[BucketBindingSpec],
     memory_budget: u64,
     max_workers: usize,
   ) -> anydb_worker_spi::WorkerResult<Self> {
-    let host = Box::new(crate::worker_host::ServerWorkerHost::new(
+    let host = Box::new(ServerWorkerHost::new(
       engine,
       db_binding_li,
       bucket_binding_li,
@@ -189,7 +195,7 @@ impl<B: anydb_kv_spi::KvStore + Clone + 'static> WorkerdCore<B> {
   }
 
   /// Mutable access to the underlying worker engine.
-  pub fn engine_mut(&mut self) -> &mut WorkerdEngine<crate::worker_host::ServerWorkerHost<B>> {
+  pub fn engine_mut(&mut self) -> &mut WorkerdEngine<ServerWorkerHost<B>> {
     &mut self.engine
   }
 }
