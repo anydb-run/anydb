@@ -11,7 +11,7 @@ fn kv_object_roundtrip_and_page() {
     .build()
     .expect("runtime");
   runtime.block_on(async {
-    let store = KvObjStore::new(MemKvStore::new(1));
+    let store = KvObjStore::new(MemKvStore::new());
     let key = ObjKey::parse("a/one").unwrap();
     store.put(&key, b"hello", PutMode::Overwrite).await.unwrap();
     assert_eq!(store.get(&key).await.unwrap(), b"hello");

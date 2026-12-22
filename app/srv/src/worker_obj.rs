@@ -1,5 +1,7 @@
 //! KV-backed object storage adapter for server-side worker bindings.
 
+use core::{fmt::Display, str};
+
 use anydb_kv_spi::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_obj_api::{
   Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey,
@@ -16,7 +18,7 @@ pub struct KvObjStore<B: KvStore> {
   kv: B,
 }
 
-fn kv_err(err: impl core::fmt::Display) -> ObjErr {
+fn kv_err(err: impl Display) -> ObjErr {
   ObjErr::Backend(err.to_string().into_boxed_str())
 }
 
@@ -27,7 +29,7 @@ fn key_encode(key: &str) -> Vec<u8> {
 }
 
 fn key_decode(raw: &[u8]) -> Option<ObjKey> {
-  let text = core::str::from_utf8(raw.strip_prefix(PREFIX)?).ok()?;
+  let text = str::from_utf8(raw.strip_prefix(PREFIX)?).ok()?;
   ObjKey::parse(text).ok()
 }
 
