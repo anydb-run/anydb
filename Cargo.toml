@@ -39,6 +39,9 @@ members = [
   "engine/sys_table",
   "tenant/spi",
   "tenant/core",
+  "mail/core",
+  "mail/route",
+  "dns/core",
   "engine/admin",
   "engine/catalog",
   "engine/autoid",
@@ -151,6 +154,34 @@ version = "0.1.1"
 [workspace.dependencies.anydb_obj_api]
 path = "obj/api"
 version = "0.1.0"
+
+[workspace.dependencies.anydb_mail_core]
+path = "mail/core"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_mail_route]
+path = "mail/route"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_dns_core]
+path = "dns/core"
+version = "0.1.0"
+
+[workspace.dependencies.dns_wire]
+version = "0.1.0"
+
+[workspace.dependencies.drs_kdf]
+version = "0.1.0"
+
+[workspace.dependencies.mail_auth_core]
+version = "0.1.0"
+
+[workspace.dependencies.mime_stream]
+version = "0.1.1"
+
+[workspace.dependencies.v6pool]
+version = "0.1.0"
+
 
 [workspace.dependencies.anydb_obj_ec]
 path = "obj/ec"

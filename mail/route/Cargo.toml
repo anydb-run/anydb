@@ -1,0 +1,54 @@
+[package]
+name = "anydb_mail_route"
+version = "0.1.0"
+description = "Mail node IP reporting, IPv6 lease fallback, source selection and sharded outbox scheduler"
+keywords = ["anydb", "mail", "smtp", "ipv6", "scheduler"]
+categories = ["database"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.homepage]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ordkey = "0.1.0"
+
+[dependencies.anydb_kv_spi]
+workspace = true
+
+[dependencies.anydb_mail_core]
+workspace = true
+
+[dependencies.anydb_obj_api]
+workspace = true
+
+[dependencies.anydb_sys_table]
+workspace = true
+
+[dependencies.anydb_tenant_spi]
+workspace = true
+
+[dependencies.icode]
+workspace = true
+
+[dependencies.ihash]
+workspace = true
+
+[dependencies.v6pool]
+workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
