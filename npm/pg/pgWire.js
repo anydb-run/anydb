@@ -252,13 +252,19 @@ export const dataRowDecode = (body) => {
 export const commandCompleteDecode = (body) => cstringDec(body, 0)[0]
 
 export const cmdTagParse = (tag) => {
-  const idx = tag.lastIndexOf(' ')
-  if (idx < 0) return [tag, 0, null]
-  const cmd = tag.slice(0, idx),
-    rest = tag.slice(idx + 1),
-    parts = rest.split(' '),
-    cnt = Number.parseInt(parts[parts.length - 1], 10) || 0,
-    oid = parts.length > 1 ? Number.parseInt(parts[0], 10) || null : null
+  const part_li = tag.trim().split(' ')
+  let idx = part_li.length - 1,
+    cnt = 0,
+    oid = null
+  if (idx >= 1 && /^\d+$/.test(part_li[idx])) {
+    cnt = Number.parseInt(part_li[idx], 10)
+    if (idx >= 2 && /^\d+$/.test(part_li[idx - 1])) {
+      oid = Number.parseInt(part_li[idx - 1], 10)
+      --idx
+    }
+    --idx
+  }
+  const cmd = part_li.slice(0, idx + 1).join(' ') || tag.trim()
   return [cmd, cnt, oid]
 }
 

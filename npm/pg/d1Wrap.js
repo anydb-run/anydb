@@ -9,7 +9,7 @@ export const STMT_SPEC = Symbol('anydbStmtSpec'),
   RAW_OPT_COLUMN_NAMES = 1,
   ASYNC_DISPOSE = Symbol.asyncDispose ?? Symbol.for('Symbol.asyncDispose')
 
-const isD1Binding = (target) =>
+export const isD1Binding = (target) =>
   Boolean(target) && typeof target.prepare === 'function'
 
 const metaNormalize = (meta, row_cnt, default_changes = 0) => {
@@ -80,9 +80,9 @@ const inprocAllNormalize = (raw) => {
       results: raw,
       meta: metaNormalize(null, raw.length)
     }
-  const results = raw?.results ?? raw?.rows ?? [],
-    meta = metaNormalize(raw?.meta, results.length)
-  return { success: raw?.success !== false, results, meta }
+  const result_li = raw?.results ?? raw?.rows ?? [],
+    meta = metaNormalize(raw?.meta, result_li.length)
+  return { success: raw?.success !== false, results: result_li, meta }
 }
 
 const inprocAll = async (binding, sql, param_li) => {
@@ -231,9 +231,9 @@ const wrapInProcessInternal = (binding, allow_tx, close_fn) => {
     assertOpen()
     return inprocRun(binding, sql, param_li)
   }
-  const ops = [all, first, raw, run]
+  const op_li = [all, first, raw, run]
   const db = {
-    prepare: (sql) => stmtMake(ops, sql, []),
+    prepare: (sql) => stmtMake(op_li, sql, []),
     batch: async (stmt_li) => {
       assertOpen()
       return inprocBatch(binding, stmt_li)
@@ -317,9 +317,9 @@ const wrapPgInternal = (conn, allow_tx) => {
       meta: pgMetaFrom(0, res[2], Date.now() - started)
     }
   }
-  const ops = [all, first, raw, run]
+  const op_li = [all, first, raw, run]
   const db = {
-    prepare: (sql) => stmtMake(ops, sql, []),
+    prepare: (sql) => stmtMake(op_li, sql, []),
     batch: async (stmt_li) => {
       assertOpen()
       if (stmt_li.length === 0) return []
@@ -372,5 +372,3 @@ export const d1WrapInProcess = (binding) => {
     throw pgErr(ERR_CONFIG, 'target is not a D1-style binding')
   return wrapInProcessInternal(binding, true, null)
 }
-
-export { isD1Binding }

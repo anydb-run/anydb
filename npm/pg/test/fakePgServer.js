@@ -68,10 +68,10 @@ const errorResponseBuild = (code, message) => {
 }
 
 const rowDescBuild = (col_li) => {
-  const parts = [int16Enc(col_li.length)]
+  const part_li = [int16Enc(col_li.length)]
   for (let i = 0; i < col_li.length; ++i) {
     const [name, oid] = col_li[i]
-    parts.push(
+    part_li.push(
       cstringEnc(name),
       int32Enc(0),
       int16Enc(0),
@@ -81,17 +81,17 @@ const rowDescBuild = (col_li) => {
       int16Enc(0)
     )
   }
-  return msgSimple(0x54, byteConcat(parts))
+  return msgSimple(0x54, byteConcat(part_li))
 }
 
 const dataRowBuild = (val_li) => {
-  const parts = [int16Enc(val_li.length)]
+  const part_li = [int16Enc(val_li.length)]
   for (let i = 0; i < val_li.length; ++i) {
     const val = val_li[i]
-    if (val === null) parts.push(int32Enc(-1))
-    else parts.push(int32Enc(val.length), val)
+    if (val === null) part_li.push(int32Enc(-1))
+    else part_li.push(int32Enc(val.length), val)
   }
-  return msgSimple(0x44, byteConcat(parts))
+  return msgSimple(0x44, byteConcat(part_li))
 }
 
 const commandBuild = (tag) => msgSimple(0x43, cstringEnc(tag))

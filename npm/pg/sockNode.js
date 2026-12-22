@@ -1,6 +1,6 @@
 // Node and Bun TCP/TLS socket adapter with STARTTLS upgrade.
 
-import { connect as netConnect } from 'node:net'
+import { connect as netConnect, isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 
 import { ERR_SOCKET, ERR_TLS, pgErr } from './pgErr.js'
@@ -95,9 +95,9 @@ export const sockNodeConnect = async (opt_li) => {
     const opt = {
       host,
       port,
-      servername: server_name,
       rejectUnauthorized: !insecure
     }
+    if (!isIP(server_name)) opt.servername = server_name
     if (ca !== undefined) opt.ca = ca
     const sock = tlsConnect(opt)
     await waitEvent(sock, 'secureConnect', 'error')
@@ -154,11 +154,13 @@ export const sockNodeConnect = async (opt_li) => {
       throw pgErr(ERR_TLS, 'STARTTLS not available on this socket')
     const plain = current
     unbind(plain)
-    const opt = {
-      socket: plain,
-      servername: tls_server_name || server_name,
-      rejectUnauthorized: !insecure
-    }
+    const name = tls_server_name || server_name,
+      opt = {
+        socket: plain,
+        rejectUnauthorized: !insecure
+      }
+    if (isIP(name)) opt.host = name
+    else opt.servername = name
     if (ca !== undefined) opt.ca = ca
     const sock = tlsConnect(opt)
     await waitEvent(sock, 'secureConnect', 'error')
