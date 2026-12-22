@@ -141,24 +141,23 @@ fn snapshot_reads_and_epoch_fences_stay_consistent() -> TestResult {
           &[WriteItem {
             key: b"chaos/epoch".to_vec(),
             op: WriteOp::Put(b"v1".to_vec()),
-            cond: WriteCond::EpochAtLeast(2)
+            cond: WriteCond::EpochAtLeast(anydb_spi_type::Epoch::new(2))
           }],
           None,
         )
         .await,
-      Err(KvErr::StaleEpoch {
-        expected: 2,
-        actual: 1,
-      })
+      Err(KvErr::StaleEpoch { expected, actual })
+        if expected == anydb_spi_type::Epoch::new(2)
+          && actual == anydb_spi_type::Epoch::new(1)
     ));
     cluster.set_epoch(2);
-    assert_eq!(store.epoch(), 2);
+    assert_eq!(store.epoch(), anydb_spi_type::Epoch::new(2));
     store
       .write_batch(
         &[WriteItem {
           key: b"chaos/epoch".to_vec(),
           op: WriteOp::Put(b"v2".to_vec()),
-          cond: WriteCond::EpochAtLeast(2),
+          cond: WriteCond::EpochAtLeast(anydb_spi_type::Epoch::new(2)),
         }],
         None,
       )

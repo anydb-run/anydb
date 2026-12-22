@@ -1,7 +1,7 @@
 #![cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 
 use anydb_mock_kv::spi::MemKvStore;
-use anydb_spi_obj::{ListPageReq, ObjKey, ObjListPaginated, ObjStore, PutMode};
+use anydb_spi_obj::{ListPageReq, ObjKey, ObjStore, PutMode};
 use anydb_srv::worker_obj::KvObjStore;
 
 #[test]

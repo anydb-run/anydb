@@ -1,6 +1,6 @@
 //! Cron job metadata, actions, and run history types.
 
-use anydb_spi_worker::FnPath;
+use anydb_spi_type::{JobId, TenantId};
 
 use crate::error::{CronErr, CronResult};
 
@@ -17,22 +17,39 @@ pub enum CronAction {
     /// Command text executed by the database engine.
     cmd: Box<str>,
   },
-  /// Direct asynchronous invocation of a worker function path in object storage.
+  /// Direct asynchronous invocation of a target path (parsed by the upper worker layer).
   WorkerFn {
-    /// Target worker function path.
-    path: FnPath,
+    /// Relative target path stripped of `worker:///`.
+    target: Box<str>,
     /// Optional opaque payload bytes forwarded to the worker.
     payload: Vec<u8>,
   },
 }
 
+/// Validates a relative worker target path without coupling to `anydb_spi_worker`.
+fn validate_target(raw: &str) -> CronResult<&str> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.ends_with('/') {
+    return Err(CronErr::InvalidExpr(Box::from("invalid worker target")));
+  }
+  if trimmed.as_bytes().iter().any(|b| *b == 0 || *b == b'\\') {
+    return Err(CronErr::InvalidExpr(Box::from("invalid worker target")));
+  }
+  if trimmed
+    .split('/')
+    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+  {
+    return Err(CronErr::InvalidExpr(Box::from("invalid worker target")));
+  }
+  Ok(trimmed)
+}
+
 /// Parses a `pg_cron`-style command string into either `WorkerFn` or `DbCmd`.
-pub fn parse_action(db_name: &str, cmd: &str, tenant_id: u64) -> CronResult<CronAction> {
+pub fn parse_action(db_name: &str, cmd: &str) -> CronResult<CronAction> {
   if let Some(rest) = cmd.trim().strip_prefix(WORKER_ACTION_PREFIX) {
-    let path = FnPath::parse_single(tenant_id, rest, None)
-      .map_err(|e| CronErr::InvalidExpr(e.to_string().into()))?;
+    let target = validate_target(rest)?;
     return Ok(CronAction::WorkerFn {
-      path,
+      target: Box::from(target),
       payload: Vec::new(),
     });
   }
@@ -46,9 +63,9 @@ pub fn parse_action(db_name: &str, cmd: &str, tenant_id: u64) -> CronResult<Cron
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronJobMeta {
   /// Unique job identifier.
-  pub job_id: u64,
+  pub job_id: JobId,
   /// Owning tenant identifier.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Human-readable job name.
   pub name: Box<str>,
   /// Raw 5-field or 6-field cron expression.
@@ -76,9 +93,9 @@ pub enum CronRunStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronRunRecord {
   /// Job identifier.
-  pub job_id: u64,
+  pub job_id: JobId,
   /// Owning tenant identifier.
-  pub tenant_id: u64,
+  pub tenant_id: TenantId,
   /// Scheduled Unix fire timestamp in seconds.
   pub fire_sec: i64,
   /// Completion Unix timestamp in seconds.

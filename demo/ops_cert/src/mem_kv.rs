@@ -92,10 +92,10 @@ impl MemKvStore {
             }
           }
           WriteCond::EpochAtLeast(expected) => {
-            if cur_epoch < expected {
+            if cur_epoch < expected.get() {
               return Err(KvErr::StaleEpoch {
                 expected,
-                actual: cur_epoch,
+                actual: anydb_spi_type::Epoch::new(cur_epoch),
               });
             }
           }
@@ -347,8 +347,8 @@ impl KvTxn for MemKvTxn {
 impl KvStore for MemKvStore {
   type Txn = MemKvTxn;
 
-  fn epoch(&self) -> u64 {
-    self.epoch.get()
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    anydb_spi_type::Epoch::new(self.epoch.get())
   }
 
   async fn get(

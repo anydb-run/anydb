@@ -10,7 +10,7 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated,
+  Checksum, ChecksumHasher, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey,
   ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, StreamGetReq, StreamPutInit,
 };
 use ihash::hash64;
@@ -151,8 +151,8 @@ fn replica_put_mode(mode: &PutMode) -> PutMode {
   }
 }
 
-impl<B: ObjStore + ObjListPaginated + Clone> ObjListPaginated for WalRepStore<B> {
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+impl<B: ObjStore + Clone> WalRepStore<B> {
+  pub(crate) async fn list_page_impl(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     let (quorum, online) = self.snapshot_online();
     if online.len() < quorum {
       return Err(ObjErr::Backend("wal quorum unreachable".into()));

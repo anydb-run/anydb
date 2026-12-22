@@ -33,7 +33,7 @@ impl ScanLogStore {
 impl KvStore for ScanLogStore {
   type Txn = ScopedMemKvTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

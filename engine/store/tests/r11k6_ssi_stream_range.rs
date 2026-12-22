@@ -419,7 +419,7 @@ impl KvTxn for ScanGateTxn {
 impl KvStore for ScanGateStore {
   type Txn = ScanGateTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 
@@ -460,10 +460,7 @@ impl KvStore for ScanGateStore {
       }
     }
     if self.fail_scan_ts.get().is_some() && self.fail_scan_ts.get() == raw_ts {
-      return Err(KvErr::StaleEpoch {
-        expected: 2,
-        actual: 1,
-      });
+      return Err(KvErr::StaleEpoch { expected: anydb_spi_type::Epoch::new(2), actual: anydb_spi_type::Epoch::new(1) });
     }
     self.inner.scan(range, read_ts, deadline).await
   }

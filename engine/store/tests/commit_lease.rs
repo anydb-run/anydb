@@ -27,7 +27,7 @@ struct StaleDowngradeStore {
 impl KvStore for StaleDowngradeStore {
   type Txn = <ScopedMemKvStore as KvStore>::Txn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

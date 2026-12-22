@@ -122,7 +122,7 @@ impl<T: KvTxn> KvTxn for ClockTxn<T> {
 impl KvStore for ClockStore {
   type Txn = ClockTxn<<ScopedMemKvStore as KvStore>::Txn>;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

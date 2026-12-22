@@ -11,7 +11,7 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_wal_rep::{ReplicaNode, WalRepStore};
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta,
+  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use hio::{spawn_local, time::sleep};
@@ -81,18 +81,12 @@ impl ObjStore for FaultStore {
     self.inner.delete(key).await
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    self.maybe_delay().await;
-    self.inner.list_prefix(prefix, limit).await
-  }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.maybe_delay().await;
     self.inner.fence_epoch(scope, epoch).await
   }
-}
 
-impl ObjListPaginated for FaultStore {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.maybe_delay().await;
     self.inner.list_page(req).await
@@ -152,7 +146,7 @@ async fn o02_delete_never_resurrects_after_reconnect_on_3_and_5_replicas() {
       wal.range_read(&key, RangeSpec { off: 0, len: 2 }).await,
       Err(ObjErr::NotFound)
     ));
-    assert!(wal.list_prefix("wal/repro/", 10).await.unwrap().is_empty());
+    assert!(wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/repro/", 10)).await.unwrap().item_li.is_empty());
     assert!(
       wal
         .list_page(&ListPageReq {
@@ -197,8 +191,8 @@ async fn o02_minority_reachable_always_errors_for_all_ops() {
         .is_err()
     );
     assert!(wal.delete(&key).await.is_err());
-    assert!(wal.list_prefix("wal/", 10).await.is_err());
-    assert!(wal.list_prefix("wal/", 0).await.is_err());
+    assert!(wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 10)).await.is_err());
+    assert!(wal.list_page(&anydb_spi_obj::ListPageReq::prefix("wal/", 0)).await.is_err());
     assert!(
       wal
         .list_page(&ListPageReq {

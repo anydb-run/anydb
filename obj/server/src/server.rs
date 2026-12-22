@@ -11,7 +11,7 @@ use std::{
 
 use anydb_spi_obj::{
   ChecksumHasher, Epoch, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
-  ObjListPaginated, ObjResult, ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
+  ObjResult, ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
@@ -42,7 +42,7 @@ pub struct ObjRpcHandler<S> {
   idem: IdemTable,
 }
 
-impl<S: ObjStore + ObjListPaginated + ObjStreamStore + Clone + 'static> ObjRpcHandler<S> {
+impl<S: ObjStore + ObjStreamStore + Clone + 'static> ObjRpcHandler<S> {
   /// Wraps a local object storage backend with a default [`IdemTable`].
   pub fn new(store: S) -> Self {
     Self::with_idem(store, IdemTable::new(DEFAULT_IDEM_CAP, DEFAULT_IDEM_TTL))
@@ -59,7 +59,7 @@ impl<S: ObjStore + ObjListPaginated + ObjStreamStore + Clone + 'static> ObjRpcHa
   }
 }
 
-impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + Clone + 'static>
+impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
   RpcHandler<D> for ObjRpcHandler<S>
 {
   async fn handle(&self, ctx: CallCtx, first: RpcFrame, mut stream: PlainStream<D>) -> RpcResult<()> {
@@ -235,7 +235,7 @@ impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + C
   }
 }
 
-async fn dispatch_unary<S: ObjStore + ObjListPaginated>(
+async fn dispatch_unary<S: ObjStore>(
   store: &S,
   method_id: u32,
   payload: &[u8],
@@ -289,8 +289,10 @@ async fn dispatch_unary<S: ObjStore + ObjListPaginated>(
     }
     M_LIST_PREFIX => {
       let req: ListReq = decode_msg(payload).map_err(map_rpc_err)?;
-      let meta_li = store.list_prefix(&req.prefix, req.limit as usize).await?;
-      let item_li = meta_li.iter().map(MetaMsg::from_meta).collect();
+      let page = store
+        .list_page(&ListPageReq::prefix(&req.prefix, req.limit as usize))
+        .await?;
+      let item_li = page.item_li.iter().map(MetaMsg::from_meta).collect();
       encode_msg(&ListResp { item_li }).map_err(map_rpc_err)
     }
     M_LIST_PAGE => {
@@ -637,7 +639,7 @@ pub struct ObjRpcServer<D: UdpDriver, S> {
   handler: ObjRpcHandler<S>,
 }
 
-impl<D: UdpDriver + 'static, S: ObjStore + ObjListPaginated + ObjStreamStore + Clone + 'static>
+impl<D: UdpDriver + 'static, S: ObjStore + ObjStreamStore + Clone + 'static>
   ObjRpcServer<D, S>
 {
   /// Constructs a peer object server backed by `store` with default limits and idempotency table.

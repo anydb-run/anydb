@@ -1,17 +1,34 @@
-use std::{cell::Cell, future::Future, rc::Rc};
+use std::{
+  cell::Cell,
+  future::Future,
+  pin::pin,
+  rc::Rc,
+  task::{Context, Poll, Waker},
+  thread,
+};
 
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
-  ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec,
+  ObjKey, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec,
   StreamGetReq, StreamPutInit,
 };
-use hio::Runtime;
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let _ = hio_exec::try_wall_clock_ms();
+  let mut fut = pin!(fut);
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  loop {
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(out) => return out,
+      Poll::Pending => thread::yield_now(),
+    }
+  }
+}
 
 #[test]
 fn paginated_listing_matches_reference_across_page_sizes() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemObjStore::new();
     let mut expected = Vec::new();
     for i in 0..23_u32 {
@@ -75,8 +92,7 @@ fn paginated_listing_matches_reference_across_page_sizes() {
 
 #[test]
 fn small_object_limit_and_stream_cancel_leave_zero_write() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemObjStore::new();
     let big_key = ObjKey::parse("big/unary").unwrap();
     let oversized = vec![0xAB_u8; MAX_SMALL_OBJ_BYTE + 1];
@@ -214,8 +230,7 @@ fn ten_gib_stream_contract_bounds_inflight() {
   const CHUNK_BYTE: usize = 4 * 1024 * 1024;
   const TOTAL_CHUNKS: u64 = TEN_GIB / CHUNK_BYTE as u64;
 
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let sink = SinkStreamStore {
       bytes: Cell::new(0),
       peak_inflight: Cell::new(0),

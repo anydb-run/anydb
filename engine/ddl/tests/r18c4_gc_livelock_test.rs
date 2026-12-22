@@ -118,7 +118,7 @@ fn map_ts(ts: HlcTs) -> Option<HlcTs> {
 impl KvStore for GcTestStore {
   type Txn = GcTestTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

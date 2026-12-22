@@ -139,7 +139,7 @@ mod r6s5_batch_test {
   impl KvStore for ProbeCountStore {
     type Txn = ProbeCountTxn;
 
-    fn epoch(&self) -> u64 {
+    fn epoch(&self) -> anydb_spi_type::Epoch {
       self.inner.epoch()
     }
 

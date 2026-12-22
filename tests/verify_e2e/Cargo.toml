@@ -23,6 +23,7 @@ anydb_net.workspace = true
 anydb_pg_engine = { workspace = true, features = ["builtin_all", "pg_abi"] }
 anydb_runtime.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
 hio_sync.workspace = true
 hio = { workspace = true, features = ["tcp", "tls", "idle", "proc", "mock"] }
 anydb_catalog.workspace = true

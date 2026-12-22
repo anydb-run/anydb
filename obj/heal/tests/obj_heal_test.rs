@@ -48,8 +48,8 @@ impl ObjStore for FaultDrive {
     self.inner.delete(key).await
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    self.inner.list_prefix(prefix, limit).await
+  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+    self.inner.list_page(req).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -116,16 +116,16 @@ async fn pool_rebalancer_migrates_in_bounded_passes() {
     .await
     .unwrap();
   assert_eq!(p1.migrated, 2);
-  assert_eq!(old_pool.list_prefix("cold/", 10).await.unwrap().len(), 2);
-  assert_eq!(new_pool.list_prefix("cold/", 10).await.unwrap().len(), 2);
+  assert_eq!(old_pool.list_page(&anydb_spi_obj::ListPageReq::prefix("cold/", 10)).await.unwrap().item_li.len(), 2);
+  assert_eq!(new_pool.list_page(&anydb_spi_obj::ListPageReq::prefix("cold/", 10)).await.unwrap().item_li.len(), 2);
 
   let p2 = reb
     .rebalance_prefix(&old_pool, &new_pool, "cold/")
     .await
     .unwrap();
   assert_eq!(p2.migrated, 2);
-  assert_eq!(old_pool.list_prefix("cold/", 10).await.unwrap().len(), 0);
-  assert_eq!(new_pool.list_prefix("cold/", 10).await.unwrap().len(), 4);
+  assert_eq!(old_pool.list_page(&anydb_spi_obj::ListPageReq::prefix("cold/", 10)).await.unwrap().item_li.len(), 0);
+  assert_eq!(new_pool.list_page(&anydb_spi_obj::ListPageReq::prefix("cold/", 10)).await.unwrap().item_li.len(), 4);
 
   for i in 0..4_u32 {
     let key = ObjKey::parse(&format!("cold/obj_{i}")).unwrap();

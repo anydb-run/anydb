@@ -1,7 +1,8 @@
 //! Atomic object-store bundle uploader, recoverable pointer swap, cron reconciler, and bundle loader.
 
 use anydb_spi_cron::{CronAction, CronJobMeta, CronStore};
-use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjStore, PutMode};
+use anydb_spi_type::{JobId, TenantId};
+use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ListPageReq, ObjStore, PutMode};
 use anydb_spi_worker::{
   BucketBindingSpec, BundleLoader, DbBindingSpec, FnPath, WorkerBundle, WorkerChunk, WorkerErr,
   WorkerQuota, WorkerResult,
@@ -164,9 +165,10 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
     let job_prefix = format!("worker/{tenant_id}/{name}/jobs/");
     let job_meta_li = self
       .obj
-      .list_prefix(&job_prefix, 1024)
+      .list_page(&ListPageReq::prefix(&job_prefix, 1024))
       .await
-      .map_err(|e| DeployErr::Obj(e.to_string().into()))?;
+      .map_err(|e| DeployErr::Obj(e.to_string().into()))?
+      .item_li;
     if job_meta_li.is_empty() {
       return self.load_current(tenant_id, name).await;
     }
@@ -388,16 +390,18 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
 
   async fn reconcile_crons(&self, manifest: &BundleManifest, now_sec: i64) -> DeployResult<()> {
     let prefix = format!("worker:{}:", manifest.name);
+    let tenant_id = TenantId::new(manifest.tenant_id)
+      .ok_or_else(|| DeployErr::InvalidManifest(Box::from("tenant_id must be non-zero")))?;
     let existing = self
       .cron
-      .list_jobs(manifest.tenant_id)
+      .list_jobs(tenant_id)
       .await
       .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
     for job in existing {
       if job.name.starts_with(&prefix) {
         let _ = self
           .cron
-          .remove_job(manifest.tenant_id, job.job_id)
+          .remove_job(tenant_id, job.job_id)
           .await
           .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
       }
@@ -407,24 +411,19 @@ impl<O: ObjStore, C: CronStore> WorkerDeployer<O, C> {
       let next_fire_sec = expr
         .next_fire_sec(now_sec, 0)
         .map_err(|e| DeployErr::Cron(e.to_string().into()))?;
-      let job_id = stable_job_id(manifest.tenant_id, &manifest.name, idx);
-      let path = FnPath::parse_bundle(
-        manifest.tenant_id,
-        &manifest.name,
-        &format!("{}/__scheduled", manifest.name),
-        Some(&manifest.etag),
-      )
-      .map_err(|e| DeployErr::InvalidManifest(e.to_string().into()))?;
+      let job_id = JobId::new(stable_job_id(manifest.tenant_id, &manifest.name, idx))
+        .ok_or_else(|| DeployErr::Cron(Box::from("invalid generated job_id")))?;
+      let target = format!("{}/__scheduled@{}", manifest.name, manifest.etag);
       self
         .cron
         .upsert_job(CronJobMeta {
           job_id,
-          tenant_id: manifest.tenant_id,
+          tenant_id,
           name: format!("{prefix}{idx}").into_boxed_str(),
           expr: expr_str.clone().into_boxed_str(),
           tz_offset_sec: 0,
           action: CronAction::WorkerFn {
-            path,
+            target: target.into_boxed_str(),
             payload: Vec::new(),
           },
           enabled: true,

@@ -23,6 +23,7 @@ anydb_cron_sched.workspace = true
 anydb_spi_cron.workspace = true
 anydb_spi_kv.workspace = true
 anydb_spi_obj.workspace = true
+anydb_spi_type.workspace = true
 anydb_worker_deploy.workspace = true
 anydb_worker_host.workspace = true
 anydb_spi_worker.workspace = true

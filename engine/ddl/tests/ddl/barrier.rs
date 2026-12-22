@@ -47,7 +47,7 @@ struct GatedBegin {
 impl KvStore for GatedBegin {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

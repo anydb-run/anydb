@@ -210,10 +210,10 @@ impl<O: ObjStore, C: WallClock> LsmKvStore<O, C> {
         }
       }
       WriteCond::EpochAtLeast(expected) => {
-        if self.shared.epoch < expected {
+        if self.shared.epoch < expected.get() {
           Err(KvErr::StaleEpoch {
             expected,
-            actual: self.shared.epoch,
+            actual: anydb_spi_type::Epoch::new(self.shared.epoch),
           })
         } else {
           Ok(())
@@ -226,8 +226,8 @@ impl<O: ObjStore, C: WallClock> LsmKvStore<O, C> {
 impl<O: ObjStore, C: WallClock> KvStore for LsmKvStore<O, C> {
   type Txn = LsmKvTxn<O, C>;
 
-  fn epoch(&self) -> u64 {
-    self.shared.epoch
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    anydb_spi_type::Epoch::new(self.shared.epoch)
   }
 
   async fn get(
@@ -378,8 +378,8 @@ fn check_deadline(deadline: Option<Instant>) -> KvResult<()> {
 fn map_lsm_err(err: LsmErr) -> KvErr {
   match err {
     LsmErr::Fenced { expected, actual } => KvErr::StaleEpoch {
-      expected: expected.0,
-      actual: actual.0,
+      expected: anydb_spi_type::Epoch::new(expected.0),
+      actual: anydb_spi_type::Epoch::new(actual.0),
     },
     other => KvErr::Internal(other.to_string().into()),
   }

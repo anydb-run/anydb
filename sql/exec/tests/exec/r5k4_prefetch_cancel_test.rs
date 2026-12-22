@@ -126,7 +126,7 @@ struct BlockingStore {
 impl KvStore for BlockingStore {
   type Txn = BlockingTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

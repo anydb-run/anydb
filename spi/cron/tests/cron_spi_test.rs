@@ -5,18 +5,21 @@ use cron_tick::CronExpr;
 
 #[test]
 fn cron_err_size_and_action_parsing() {
-  assert!(size_of::<CronErr>() <= 96);
+  assert!(size_of::<CronErr>() <= 24);
 
-  let worker = parse_action("ops", "worker:///ops/cert/scan", 9).unwrap();
+  let worker = parse_action("ops", "worker:///ops/cert/scan").unwrap();
   match worker {
-    CronAction::WorkerFn { path, .. } => {
-      assert_eq!(path.tenant_id, 9);
-      assert_eq!(&*path.module, "ops/cert/scan");
+    CronAction::WorkerFn { target, .. } => {
+      assert_eq!(&*target, "ops/cert/scan");
     }
     CronAction::DbCmd { .. } => panic!("expected WorkerFn"),
   }
 
-  let sql = parse_action("ops", "SELECT 1", 9).unwrap();
+  assert!(parse_action("ops", "worker:///").is_err());
+  assert!(parse_action("ops", "worker:///../escape").is_err());
+  assert!(parse_action("ops", "worker:///ops//scan").is_err());
+
+  let sql = parse_action("ops", "SELECT 1").unwrap();
   assert!(matches!(sql, CronAction::DbCmd { .. }));
 }
 

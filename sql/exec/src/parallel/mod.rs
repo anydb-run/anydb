@@ -97,8 +97,8 @@ impl KvTxn for ParallelNoTxn {
 impl KvStore for ParallelNoKv {
   type Txn = ParallelNoTxn;
 
-  fn epoch(&self) -> u64 {
-    0
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    anydb_spi_type::Epoch::new(0)
   }
 
   async fn get(

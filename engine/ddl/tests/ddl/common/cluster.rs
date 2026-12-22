@@ -358,7 +358,7 @@ impl KvTxn for TestTxn {
 impl KvStore for TestStore {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 
@@ -482,7 +482,7 @@ impl AbortAfterScan {
 impl KvStore for AbortAfterScan {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 
@@ -645,7 +645,7 @@ impl KvTxn for ConflictOnceTxn {
 impl KvStore for ConflictOnceStore {
   type Txn = ConflictOnceTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

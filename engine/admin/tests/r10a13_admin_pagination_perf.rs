@@ -138,7 +138,7 @@ impl KvTxn for LimitTraceTxn {
 impl KvStore for LimitTraceStore {
   type Txn = LimitTraceTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

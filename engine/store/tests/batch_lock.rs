@@ -84,7 +84,7 @@ impl KvTxn for CountingLockTxn {
 impl KvStore for CountingLockStore {
   type Txn = CountingLockTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
   async fn get(

@@ -256,7 +256,7 @@ impl KvTxn for ObserveTxn {
 impl KvStore for ObserveBackend {
   type Txn = ObserveTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

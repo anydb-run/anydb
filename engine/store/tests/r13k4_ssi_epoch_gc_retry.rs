@@ -178,7 +178,7 @@ impl KvTxn for InjectTxn {
 impl KvStore for InjectStore {
   type Txn = InjectTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

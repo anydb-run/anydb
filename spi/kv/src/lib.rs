@@ -11,6 +11,6 @@ mod types;
 pub use error::{KvErr, KvResult};
 pub use store::{CdcSource, KvStore, KvTxn, UsageSink};
 pub use types::{
-  CdcEvent, CdcOp, CommitMode, CommitRes, KeyRange, KvPair, LockMode, LockWaitPolicy, TenantUsage,
-  WriteCond, WriteItem, WriteOp,
+  CdcEvent, CdcOp, CommitMode, CommitRes, KeyRange, KvBatch, KvPair, LockMode, LockWaitPolicy,
+  TenantUsage, WriteCond, WriteItem, WriteOp,
 };

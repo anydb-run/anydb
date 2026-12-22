@@ -137,7 +137,7 @@ impl GatedClient {
 impl KvStore for GatedClient {
   type Txn = GatedTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

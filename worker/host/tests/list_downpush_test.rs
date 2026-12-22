@@ -1,7 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjKey, ObjListPaginated,
+  Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjKey,
   ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use anydb_worker_host::ObjHostAdapter;
@@ -34,16 +34,11 @@ impl ObjStore for MillionStore {
     panic!("delete must not be used by list")
   }
 
-  async fn list_prefix(&self, _prefix: &str, _limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    panic!("list must use list_page instead of full prefix scan")
-  }
 
   async fn fence_epoch(&self, _scope: &str, _epoch: Epoch) -> ObjResult<Epoch> {
     panic!("fence must not be used by list")
   }
-}
 
-impl ObjListPaginated for MillionStore {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.calls.set(self.calls.get() + 1);
     self.last_limit.set(req.limit);

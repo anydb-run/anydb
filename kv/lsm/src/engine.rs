@@ -7,7 +7,7 @@ use anydb_kv_format::{
   DataBlock, EntryKind, FOOTER_LEN, Manifest, SstFilterRef, SstFooter, SstIndexRef, SstMeta, WalOp,
   WalRecord, try_encode_manifest,
 };
-use anydb_spi_obj::{Epoch, ObjKey, ObjListPaginated, ObjStore};
+use anydb_spi_obj::{Epoch, ObjKey, ObjStore};
 use hio_cache::{BlockKind, CacheStats};
 
 use crate::{
@@ -676,7 +676,7 @@ impl<O: ObjStore> LsmEngine<O> {
   }
 }
 
-impl<O: ObjStore + ObjListPaginated> LsmEngine<O> {
+impl<O: ObjStore> LsmEngine<O> {
   /// Opens the engine using bounded cursor-paginated WAL listing to detect missing gaps.
   pub async fn open_paginated(cfg: LsmCfg, obj: O, cache: HybridCache<O>) -> LsmResult<Self> {
     cfg.validate()?;

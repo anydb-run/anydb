@@ -58,7 +58,7 @@ fn pool_verifies_both_algorithms_and_rejects_swapped_tags_before_writing() {
     ));
     assert!(cluster.locator(&bad_key).is_none());
     for drive in &drives {
-      assert!(drive.list_prefix("", 16).await.unwrap().is_empty());
+      assert!(drive.list_page(&anydb_spi_obj::ListPageReq::prefix("", 16)).await.unwrap().item_li.is_empty());
     }
 
     // Store with CRC32C and CRC32 and verify under degraded 4+2 reconstruction.

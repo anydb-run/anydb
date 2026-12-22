@@ -176,7 +176,7 @@ impl KvTxn for HookTxn {
 impl KvStore for HookClient {
   type Txn = HookTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

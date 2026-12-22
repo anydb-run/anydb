@@ -14,5 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
+anydb_spi_type.workspace = true
 hlc_clock.workspace = true
 thiserror.workspace = true

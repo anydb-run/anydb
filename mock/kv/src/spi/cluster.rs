@@ -4,8 +4,8 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::{KeyspaceCodec, KeyspaceId, KeyspaceLayout, KeyspaceSlot};
 use anydb_spi_kv::{
-  CdcEvent, CdcSource, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
+  CdcEvent, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn,
+  LockMode, LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
 };
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
@@ -221,6 +221,34 @@ impl KvTxn for ScopedMemKvTxn {
       .collect()
   }
 
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> KvResult<bool> {
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
+    let (start, end) = self.codec.pack_range(&range.start, &range.end);
+    let phys_range = KeyRange {
+      start,
+      end,
+      reverse: range.reverse,
+      limit: range.limit,
+    };
+    let mut phys = KvBatch::new();
+    let hit = self.txn.scan_into(&phys_range, &mut phys, deadline).await?;
+    for (k, v) in phys.iter() {
+      let key = self
+        .codec
+        .strip_key(k)
+        .map_err(|e| KvErr::Internal(e.to_string().into_boxed_str()))?;
+      out.push_pair(key, v);
+    }
+    Ok(hit)
+  }
+
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
     self.txn.put(self.codec.pack_key(&key), val)
   }
@@ -267,7 +295,7 @@ impl KvTxn for ScopedMemKvTxn {
 impl KvStore for ScopedMemKvStore {
   type Txn = ScopedMemKvTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.store.epoch()
   }
 
@@ -310,6 +338,38 @@ impl KvStore for ScopedMemKvStore {
     };
     let rows = self.store.scan(&phys_range, read_ts, deadline).await?;
     rows.into_iter().map(|p| self.strip_pair(p)).collect()
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> KvResult<bool> {
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
+    let (start, end) = self.codec.pack_range(&range.start, &range.end);
+    let phys_range = KeyRange {
+      start,
+      end,
+      reverse: range.reverse,
+      limit: range.limit,
+    };
+    let mut phys = KvBatch::new();
+    let hit = self
+      .store
+      .scan_into(&phys_range, read_ts, &mut phys, deadline)
+      .await?;
+    for (k, v) in phys.iter() {
+      let key = self
+        .codec
+        .strip_key(k)
+        .map_err(|e| KvErr::Internal(e.to_string().into_boxed_str()))?;
+      out.push_pair(key, v);
+    }
+    Ok(hit)
   }
 
   async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {

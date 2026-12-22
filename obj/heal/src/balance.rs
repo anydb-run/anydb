@@ -1,6 +1,6 @@
 //! Rate-limited, digest-verified, version-conditional cold-object rebalancer.
 
-use anydb_spi_obj::{Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use anydb_spi_obj::{Checksum, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, ListPage, ListPageReq, ObjStore, PutMode, RangeSpec};
 
 use crate::{
   error::{HealErr, HealResult},
@@ -65,8 +65,8 @@ impl<S: ObjStore> ObjStore for HeadCheckedSrc<'_, S> {
     self.0.delete(key).await
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    self.0.list_prefix(prefix, limit).await
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.0.list_page(req).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -156,9 +156,10 @@ impl PoolRebalancer {
     C: LocatorSwitch,
   {
     let meta_li = src
-      .list_prefix(prefix, self.cfg.max_obj_per_pass)
+      .list_page(&ListPageReq::prefix(prefix, self.cfg.max_obj_per_pass))
       .await
-      .map_err(|e| HealErr::Obj(e.to_string().into()))?;
+      .map_err(|e| HealErr::Obj(e.to_string().into()))?
+      .item_li;
     let mut stats = RebalanceStats::default();
 
     for listed in meta_li {

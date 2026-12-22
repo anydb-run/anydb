@@ -252,7 +252,7 @@ impl KvTxn for RecordingTxn {
 impl KvStore for RecordingStore {
   type Txn = RecordingTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
   async fn get(

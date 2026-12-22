@@ -1,6 +1,6 @@
 //! [`ObjStore`] implementation over [`WalRepStore`].
 
-use std::{collections::BTreeSet, ops::ControlFlow};
+use std::ops::ControlFlow;
 
 use anydb_spi_obj::{
   Checksum, Epoch, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
@@ -10,7 +10,7 @@ use ihash::{HashSet, hash64};
 
 use crate::{
   quorum::{FutList, LocalFut, pick_higher_stale, race_until},
-  record::{RecordKind, StateEntry, WriteVer, blob_key, meta_prefix, strip_meta_key},
+  record::{RecordKind, StateEntry, WriteVer, blob_key},
   replica::WalRepStore,
 };
 
@@ -184,66 +184,8 @@ impl<B: ObjStore + Clone> ObjStore for WalRepStore<B> {
     Ok(true)
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    let (quorum, online) = self.snapshot_online();
-    if online.len() < quorum {
-      return Err(ObjErr::Backend("wal quorum unreachable".into()));
-    }
-    let pfx = meta_prefix(prefix);
-    let futs: FutList<'_, ObjResult<Vec<ObjMeta>>> = online
-      .into_iter()
-      .map(|(_, store)| {
-        let pfx = pfx.clone();
-        Some(Box::pin(async move { store.list_prefix(&pfx, usize::MAX).await })
-          as LocalFut<'_, ObjResult<Vec<ObjMeta>>>)
-      })
-      .collect();
-
-    let total = futs.len();
-    let mut done = 0_usize;
-    let mut ok_lists = Vec::with_capacity(quorum);
-    let got_quorum = race_until(futs, |_, r| {
-      done += 1;
-      if let Ok(li) = r {
-        ok_lists.push(li);
-        if ok_lists.len() >= quorum {
-          return ControlFlow::Break(true);
-        }
-      }
-      if ok_lists.len() + (total - done) < quorum {
-        return ControlFlow::Break(false);
-      }
-      ControlFlow::Continue(())
-    })
-    .await;
-
-    if got_quorum != Some(true) {
-      return Err(ObjErr::Backend("wal quorum list failed".into()));
-    }
-    if limit == 0 {
-      return Ok(Vec::new());
-    }
-
-    let mut candidate_keys = BTreeSet::new();
-    for li in ok_lists {
-      for m in li {
-        if let Some(logical) = strip_meta_key(m.key.as_str()) {
-          candidate_keys.insert(logical.to_owned());
-        }
-      }
-    }
-
-    let mut out = Vec::with_capacity(limit.min(candidate_keys.len()));
-    for raw in candidate_keys {
-      if out.len() >= limit {
-        break;
-      }
-      let key = ObjKey::parse(&raw)?;
-      if let Some(meta) = self.resolve_live_meta(&key).await? {
-        out.push(meta);
-      }
-    }
-    Ok(out)
+  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+    self.list_page_impl(req).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {

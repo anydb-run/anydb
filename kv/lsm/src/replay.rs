@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anydb_kv_format::{FormatErr, WAL_OP_DELETE, WAL_OP_PUT, WalOp, decode_wal_stream};
-use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjListPaginated, ObjStore};
+use anydb_spi_obj::{ListCursor, ListPageReq, ObjErr, ObjStore};
 
 use crate::{
   error::{LsmErr, LsmResult},
@@ -101,7 +101,7 @@ pub(crate) async fn replay_wal_cursor<O: ObjStore>(
 }
 
 /// Replays sealed WAL segments via bounded paginated listing, rejecting any sequence gap.
-pub(crate) async fn replay_wal_paginated<O: ObjStore + ObjListPaginated>(
+pub(crate) async fn replay_wal_paginated<O: ObjStore>(
   obj: &O,
   shard_id: u64,
   wal_flushed_seq: u64,

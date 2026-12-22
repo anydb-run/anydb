@@ -11,7 +11,7 @@ use anydb_obj_server::{
 };
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, ObjErr,
-  ObjKey, ObjListPaginated, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
+  ObjKey, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
   StreamPutInit,
 };
 use hio::{PlatDriver, current_net_core, spawn_local};
@@ -68,7 +68,7 @@ async fn remote_rpc_and_local_short_circuit() {
     b"456789"
   );
   assert_eq!(remote.head(&key).await.unwrap().size_byte, 16);
-  assert_eq!(remote.list_prefix("sst/1/", 10).await.unwrap().len(), 1);
+  assert_eq!(remote.list_page(&anydb_spi_obj::ListPageReq::prefix("sst/1/", 10)).await.unwrap().item_li.len(), 1);
   assert_eq!(
     remote.fence_epoch("shard-1", Epoch(5)).await.unwrap(),
     Epoch(5)
@@ -159,7 +159,7 @@ async fn unknown_put_mode_tags_and_malformed_errors_rejected() {
       other => panic!("expected RpcErr::Status for tag {bad_tag}, got {other:?}"),
     }
   }
-  assert!(backing.list_prefix("", 100).await.unwrap().is_empty());
+  assert!(backing.list_page(&anydb_spi_obj::ListPageReq::prefix("", 100)).await.unwrap().item_li.is_empty());
 
   // Malformed status payloads must never decode silently to zero.
   for (code, msg) in [

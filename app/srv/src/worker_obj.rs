@@ -5,7 +5,7 @@ use core::{fmt::Display, str};
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjErr, ObjKey,
-  ObjListPaginated, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
+  ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
 
 const PREFIX: &[u8] = b"sys/worker/obj/obj/";
@@ -190,13 +190,6 @@ impl<B: KvStore> ObjStore for KvObjStore<B> {
     Ok(true)
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    let mut start = PREFIX.to_vec();
-    start.extend_from_slice(prefix.as_bytes());
-    let end = end_of_prefix(&start);
-    self.list_scan(start, end, limit).await
-  }
-
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     let raw = self
       .kv
@@ -222,9 +215,7 @@ impl<B: KvStore> ObjStore for KvObjStore<B> {
     self.kv.write_batch(&[item], None).await.map_err(kv_err)?;
     Ok(epoch)
   }
-}
 
-impl<B: KvStore> ObjListPaginated for KvObjStore<B> {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     let mut start = PREFIX.to_vec();
     start.extend_from_slice(req.prefix.as_bytes());

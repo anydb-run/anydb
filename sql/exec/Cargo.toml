@@ -48,6 +48,7 @@ pg_bytea = "0.1.1"
 record_boundary = "0.1.0"
 hlc_clock.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
 crc32fast.workspace = true
 sampled_ndv = "0.1.1"
 equi_depth = "0.1.0"

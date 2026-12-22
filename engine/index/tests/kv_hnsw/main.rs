@@ -133,7 +133,7 @@ impl KvTxn for CountingTxn {
 impl KvStore for CountingStore {
   type Txn = CountingTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

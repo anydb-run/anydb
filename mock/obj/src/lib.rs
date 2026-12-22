@@ -6,7 +6,7 @@ use ihash::{HashMap, HashMapExt, hash64};
 
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, ChecksumHasher, Epoch, ListCursor, ListPage, ListPageReq,
-  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
+  MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
   ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
 };
 
@@ -157,21 +157,6 @@ impl ObjStore for MemObjStore {
     Ok(self.state.borrow_mut().obj_map.remove(key.as_str()).is_some())
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    if limit == 0 {
-      return Ok(Vec::new());
-    }
-    let state = self.state.borrow();
-    let mut out = Vec::new();
-    for (k, v) in state.obj_map.range(prefix.to_owned()..) {
-      if !k.starts_with(prefix) || out.len() >= limit {
-        break;
-      }
-      out.push(v.meta.clone());
-    }
-    Ok(out)
-  }
-
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     let mut state = self.state.borrow_mut();
     if let Some(&cur) = state.fence_map.get(scope)
@@ -185,9 +170,7 @@ impl ObjStore for MemObjStore {
     state.fence_map.insert(scope.to_owned(), epoch);
     Ok(epoch)
   }
-}
 
-impl ObjListPaginated for MemObjStore {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     if req.limit == 0 {
       return Ok(ListPage {

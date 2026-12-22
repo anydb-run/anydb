@@ -132,7 +132,7 @@ impl<T: KvTxn> KvTxn for CountingTxn<T> {
 impl KvStore for CountingStore {
   type Txn = CountingTxn<<ScopedMemKvStore as KvStore>::Txn>;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

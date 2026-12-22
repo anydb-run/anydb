@@ -4,7 +4,7 @@ use std::{cell::Cell, future::Future, time::Duration};
 
 use anydb_spi_obj::{
   ChecksumHasher, Epoch, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
-  ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
+  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
   StreamPutInit,
 };
 use hio_quic_plain::PlainStream;
@@ -16,8 +16,8 @@ use hio_trait::UdpDriver;
 
 use crate::proto::{
   BytesResp, DeleteResp, FenceReq, FenceResp, GetChunkMsg, GetEndMsg, GetStreamInitMsg,
-  IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, ListReq, ListResp, M_DELETE,
-  M_FENCE_EPOCH, M_GET, M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM,
+  IDEM_UNKNOWN, KeyReq, ListPageReqMsg, ListPageRespMsg, M_DELETE,
+  M_FENCE_EPOCH, M_GET, M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_PUT, M_PUT_STREAM,
   M_QUERY_IDEM, M_RANGE_READ, MetaMsg, ObjIdemQueryReq, ObjIdemQueryResp, PutChunkMsg,
   PutCommitMsg, PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg, decode_obj_err,
   OBJ_WIRE_VERSION,
@@ -239,31 +239,6 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
     }
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    match &self.target {
-      Target::Local(s) => {
-        self.short_circuit_cnt.set(self.short_circuit_cnt.get() + 1);
-        s.list_prefix(prefix, limit).await
-      }
-      Target::Remote { client, timeout } => {
-        self.remote_rpc_cnt.set(self.remote_rpc_cnt.get() + 1);
-        let req = ListReq {
-          prefix: prefix.to_owned(),
-          limit: limit as u32,
-        };
-        let resp: ListResp = client
-          .unary(SVC_OBJ, M_LIST_PREFIX, &req, Some(*timeout))
-          .await
-          .map_err(map_err)?;
-        let mut out = Vec::with_capacity(resp.item_li.len());
-        for m in resp.item_li {
-          out.push(m.into_meta()?);
-        }
-        Ok(out)
-      }
-    }
-  }
-
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     match &self.target {
       Target::Local(s) => {
@@ -291,9 +266,7 @@ impl<D: UdpDriver + 'static, S: ObjStore> ObjStore for PeerObjClient<D, S> {
       }
     }
   }
-}
 
-impl<D: UdpDriver + 'static, S: ObjListPaginated> ObjListPaginated for PeerObjClient<D, S> {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     match &self.target {
       Target::Local(s) => {

@@ -2,6 +2,7 @@
 
 use core::mem::size_of;
 
+use anydb_spi_type::Epoch;
 use thiserror::Error;
 
 /// Structured KV error kept within `<= 24` bytes for low-overhead return paths.
@@ -18,9 +19,9 @@ pub enum KvErr {
   #[error("stale epoch: expected >= {expected}, actual {actual}")]
   StaleEpoch {
     /// Minimum epoch required by the caller condition.
-    expected: u64,
+    expected: Epoch,
     /// Current authoritative epoch observed by the store.
-    actual: u64,
+    actual: Epoch,
   },
   /// Conditional `IfAbsent` write matched an existing key.
   #[error("key already exists")]

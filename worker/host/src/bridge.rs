@@ -2,7 +2,7 @@
 
 use anydb_spi_kv::{KeyRange, KvPair, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_spi_obj::{
-  ListCursor, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjStore, PutMode, RangeSpec,
+  ListCursor, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjStore, PutMode, RangeSpec,
 };
 use anydb_spi_worker::{
   DbHost, ErrorRecord, ErrorSink, ObjBody, ObjGetOpt, ObjGetRes, ObjHost, ObjInfo, ObjListOpt,
@@ -21,7 +21,7 @@ pub struct ObjHostAdapter<S> {
   read_only: bool,
 }
 
-impl<S: ObjStore + ObjListPaginated> ObjHostAdapter<S> {
+impl<S: ObjStore> ObjHostAdapter<S> {
   /// Wraps an object store handle with unscoped read-write access (for system/bundle loading).
   pub fn new(store: S) -> Self {
     Self {
@@ -128,7 +128,7 @@ fn validate_prefix_segments(raw: &str) -> WorkerResult<()> {
   Ok(())
 }
 
-impl<S: ObjStore + ObjListPaginated> ObjHost for ObjHostAdapter<S> {
+impl<S: ObjStore> ObjHost for ObjHostAdapter<S> {
   async fn head(&self, key: &str) -> WorkerResult<Option<ObjInfo>> {
     let obj_key = self.resolve_key(key)?;
     match self.store.head(&obj_key).await {

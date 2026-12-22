@@ -2,10 +2,13 @@
 
 use core::future::Future;
 
+use hio_trait::{IoBuf, IoBufMut};
+
 use crate::{
   error::ObjResult,
   types::{
-    Epoch, ListPage, ListPageReq, ObjKey, ObjMeta, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
+    Epoch, ListPage, ListPageReq, ObjKey, ObjMeta, ObjPoolStat, PutMode, RangeSpec, StreamGetReq,
+    StreamPutInit,
   },
 };
 
@@ -34,12 +37,8 @@ pub trait ObjStore {
   /// Deletes `key`, returning `true` when an entry was removed.
   fn delete(&self, key: &ObjKey) -> impl Future<Output = ObjResult<bool>>;
 
-  /// Lists up to `limit` objects whose keys start with `prefix` in key order.
-  fn list_prefix(
-    &self,
-    prefix: &str,
-    limit: usize,
-  ) -> impl Future<Output = ObjResult<Vec<ObjMeta>>>;
+  /// Returns one lexicographically ordered page matching `req` strictly after `req.start_after`.
+  fn list_page(&self, req: &ListPageReq) -> impl Future<Output = ObjResult<ListPage>>;
 
   /// Advances the fencing epoch of `scope` strictly monotonically.
   ///
@@ -48,10 +47,29 @@ pub trait ObjStore {
   fn fence_epoch(&self, scope: &str, epoch: Epoch) -> impl Future<Output = ObjResult<Epoch>>;
 }
 
-/// Cursor-paginated lexicographical listing contract shared by local and remote stores.
-pub trait ObjListPaginated {
-  /// Returns one page matching `req` strictly after `req.start_after`.
-  fn list_page(&self, req: &ListPageReq) -> impl Future<Output = ObjResult<ListPage>>;
+/// Optional zero-copy buffer-lending extension for `O_DIRECT` object storage paths.
+pub trait ObjAlignedStore: ObjStore {
+  /// Reads an exact byte range into a caller-owned aligned buffer without extra copies.
+  fn range_read_into<B: IoBufMut>(
+    &self,
+    key: &ObjKey,
+    range: RangeSpec,
+    buf: B,
+  ) -> impl Future<Output = (ObjResult<usize>, B)>;
+
+  /// Stores payload bytes from a caller-owned buffer, returning ownership upon completion.
+  fn put_buf<B: IoBuf>(
+    &self,
+    key: &ObjKey,
+    buf: B,
+    mode: PutMode,
+  ) -> impl Future<Output = (ObjResult<ObjMeta>, B)>;
+}
+
+/// Optional pool geometry and capacity telemetry contract for online hot expansion.
+pub trait ObjPoolStatSpi {
+  /// Snapshots geometry, drive health, and capacity statistics for every storage pool.
+  fn pool_stat_li(&self) -> impl Future<Output = ObjResult<Vec<ObjPoolStat>>>;
 }
 
 /// Bounded-window chunked streaming contract supporting backpressure and cancellation.

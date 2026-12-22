@@ -21,6 +21,7 @@ anydb_catalog.workspace = true
 anydb_expr.workspace = true
 anydb_int.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
 anydb_tuple.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true

@@ -102,7 +102,7 @@ fn mem_store_epoch_fence_and_prefix() {
       let key = ObjKey::parse(name).unwrap();
       store.put(&key, name.as_bytes(), PutMode::Overwrite).await.unwrap();
     }
-    let li = store.list_prefix("p/", 2).await.unwrap();
+    let li = store.list_page(&anydb_spi_obj::ListPageReq::prefix("p/", 2)).await.unwrap().item_li;
     assert_eq!(li.len(), 2);
     assert_eq!(li[0].key.as_str(), "p/01");
     assert_eq!(li[1].key.as_str(), "p/02");

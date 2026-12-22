@@ -107,7 +107,7 @@ impl KvTxn for FailRollbackTxn {
 impl KvStore for FailRollbackStore {
   type Txn = FailRollbackTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

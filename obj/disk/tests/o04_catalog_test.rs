@@ -11,7 +11,7 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListCursor, ListPageReq, ObjErr, ObjKey, ObjListPaginated,
+  Checksum, ChecksumAlg, Epoch, ListCursor, ListPageReq, ObjErr, ObjKey,
   ObjStore, PutMode,
 };
 use anydb_obj_disk::{

@@ -5,7 +5,7 @@ use anydb_spi_obj::{Epoch, ObjErr, ObjKey};
 
 use crate::error::{LsmErr, LsmResult};
 
-/// Page size used when replaying sealed WAL segments via [`anydb_spi_obj::ObjListPaginated`].
+/// Page size used when replaying sealed WAL segments via [`anydb_spi_obj::ObjStore`].
 pub const WAL_LIST_PAGE_SIZE: usize = 64;
 
 /// Formats the canonical object key for a shard's authoritative Manifest.

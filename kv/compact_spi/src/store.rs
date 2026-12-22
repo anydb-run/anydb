@@ -1,6 +1,6 @@
 //! Optimistic CAS `.compactions` store built over `anydb_spi_obj::ObjStore`.
 
-use anydb_spi_obj::{Epoch, ObjErr, ObjKey, ObjStore, PutMode};
+use anydb_spi_obj::{Epoch, ListPageReq, ObjErr, ObjKey, ObjStore, PutMode};
 
 use crate::{
   codec::{decode_state, encode_state},
@@ -49,13 +49,31 @@ impl<B: ObjStore> CompactionsStore<B> {
     Ok(fenced)
   }
 
-  /// Loads the latest persisted `.compactions` version, or an empty v0 state if absent.
+  /// Loads the latest persisted `.compactions` version across all pages, or v0 if absent.
   pub async fn load_latest(&self) -> CompactResult<CompactionsState> {
-    let meta_li = self
-      .store
-      .list_prefix(&self.prefix, MAX_LIST_LIMIT)
-      .await?;
-    let Some(latest) = meta_li.last() else {
+    let mut cursor = None;
+    let mut latest = None;
+    loop {
+      let page = self
+        .store
+        .list_page(&ListPageReq {
+          prefix: self.prefix.clone(),
+          start_after: cursor,
+          limit: MAX_LIST_LIMIT,
+        })
+        .await?;
+      if let Some(last) = page.item_li.into_iter().last() {
+        latest = Some(last);
+      }
+      if !page.truncated {
+        break;
+      }
+      cursor = page.next_cursor;
+      if cursor.is_none() {
+        break;
+      }
+    }
+    let Some(latest) = latest else {
       return Ok(CompactionsState {
         version: 0,
         next_job_id: 1,

@@ -84,7 +84,7 @@ pub struct SyncClient;
 impl KvStore for SyncClient {
   type Txn = SyncTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     unimplemented!("compile-time threading check")
   }
 

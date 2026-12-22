@@ -12,7 +12,7 @@ use std::{
 };
 
 use anydb_spi_obj::{
-  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta,
+  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta,
   ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use hio::{
@@ -735,15 +735,8 @@ impl ObjStore for DiskObjStore {
     Ok(true)
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    let page = self
-      .list_page(&ListPageReq {
-        prefix: prefix.into(),
-        start_after: None,
-        limit,
-      })
-      .await?;
-    Ok(page.item_li)
+  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+    self.list_page_inner(req).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
@@ -776,8 +769,8 @@ impl ObjStore for DiskObjStore {
   }
 }
 
-impl ObjListPaginated for DiskObjStore {
-  async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
+impl DiskObjStore {
+  async fn list_page_inner(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     let (page, _) = self.list_page_with_stats(req).await?;
     Ok(page)
   }

@@ -103,7 +103,7 @@ impl KvTxn for TraceKvTxn {
 impl KvStore for TraceKvStore {
   type Txn = TraceKvTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

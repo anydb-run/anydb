@@ -6,6 +6,7 @@ use anydb_spi_cron::{
   CronAction, CronErr, CronJobMeta, CronResult, CronRunStatus, CronStore, CronTarget, parse_action,
 };
 use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_type::{JobId, TenantId};
 use anydb_worker_host::{ERROR_KEY_PREFIX, KvErrorSink};
 
 type FiredLog = Rc<RefCell<Vec<(u64, i64, bool)>>>;
@@ -18,11 +19,11 @@ struct RecordingTarget {
 
 impl CronTarget for RecordingTarget {
   async fn execute(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
-    let should_fail = self.fail_job_id == Some(job.job_id);
+    let should_fail = self.fail_job_id == Some(job.job_id.get());
     self
       .fired
       .borrow_mut()
-      .push((job.job_id, fire_sec, !should_fail));
+      .push((job.job_id.get(), fire_sec, !should_fail));
     if should_fail {
       return Err(CronErr::Target(Box::from("simulated target failure")));
     }
@@ -53,18 +54,18 @@ async fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
 
   // Register two jobs across different tenants due at 100 and 200.
   let j1 = CronJobMeta {
-    job_id: 1,
-    tenant_id: 10,
+    job_id: JobId::new(1).unwrap(),
+    tenant_id: TenantId::new(10).unwrap(),
     name: Box::from("cert-scan"),
     expr: Box::from("* * * * *"),
     tz_offset_sec: 0,
-    action: parse_action("ops", "worker:///ops/cert/scan", 10).unwrap(),
+    action: parse_action("ops", "worker:///ops/cert/scan").unwrap(),
     enabled: true,
     next_fire_sec: 100,
   };
   let j2 = CronJobMeta {
-    job_id: 2,
-    tenant_id: 20,
+    job_id: JobId::new(2).unwrap(),
+    tenant_id: TenantId::new(20).unwrap(),
     name: Box::from("failing-sql"),
     expr: Box::from("* * * * *"),
     tz_offset_sec: 0,
@@ -105,7 +106,7 @@ async fn idle_scan_ordered_fire_failover_fencing_and_error_sink() {
   assert_eq!(s2.succeeded, 1);
   assert_eq!(s2.failed, 1);
 
-  let runs = store.list_runs(2, 5).await.unwrap();
+  let runs = store.list_runs(JobId::new(2).unwrap(), 5).await.unwrap();
   assert_eq!(runs.len(), 1);
   assert_eq!(runs[0].status, CronRunStatus::Failed);
 

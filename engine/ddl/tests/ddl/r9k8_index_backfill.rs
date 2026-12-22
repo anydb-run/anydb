@@ -70,7 +70,7 @@ impl HookBackend {
 impl KvStore for HookBackend {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

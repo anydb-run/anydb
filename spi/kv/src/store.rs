@@ -2,13 +2,14 @@
 
 use std::{future::Future, time::Instant};
 
+use anydb_spi_type::Epoch;
 use hlc_clock::HlcTs;
 
 use crate::{
   error::KvResult,
   types::{
-    CdcEvent, CommitRes, KeyRange, KvPair, LockMode, LockWaitPolicy, TenantUsage, WriteCond,
-    WriteItem,
+    CdcEvent, CommitRes, KeyRange, KvBatch, KvPair, LockMode, LockWaitPolicy, TenantUsage,
+    WriteCond, WriteItem,
   },
 };
 
@@ -39,6 +40,23 @@ pub trait KvTxn {
     range: &KeyRange,
     deadline: Option<Instant>,
   ) -> impl Future<Output = KvResult<Vec<KvPair>>>;
+
+  /// Scans into a caller-owned contiguous [`KvBatch`] buffer, returning whether `limit` was hit.
+  fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<bool>> {
+    async move {
+      let pair_li = self.scan(range, deadline).await?;
+      let hit_limit = range.limit > 0 && pair_li.len() >= range.limit;
+      for pair in &pair_li {
+        out.push_pair(&pair.key, &pair.val);
+      }
+      Ok(hit_limit)
+    }
+  }
 
   /// Stages an unconditional put in the local write buffer.
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()>;
@@ -82,7 +100,7 @@ pub trait KvStore {
   type Txn: KvTxn;
 
   /// Current authoritative routing epoch of this store.
-  fn epoch(&self) -> u64;
+  fn epoch(&self) -> Epoch;
 
   /// Point read at the latest committed snapshot (or explicit `read_ts`).
   fn get(
@@ -107,6 +125,24 @@ pub trait KvStore {
     read_ts: Option<HlcTs>,
     deadline: Option<Instant>,
   ) -> impl Future<Output = KvResult<Vec<KvPair>>>;
+
+  /// Scans into a caller-owned contiguous [`KvBatch`] buffer, returning whether `limit` was hit.
+  fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<bool>> {
+    async move {
+      let pair_li = self.scan(range, read_ts, deadline).await?;
+      let hit_limit = range.limit > 0 && pair_li.len() >= range.limit;
+      for pair in &pair_li {
+        out.push_pair(&pair.key, &pair.val);
+      }
+      Ok(hit_limit)
+    }
+  }
 
   /// Applies an atomic batch of conditional writes.
   fn write_batch(
@@ -140,9 +176,9 @@ pub trait CdcSource {
   ) -> impl Future<Output = KvResult<Vec<CdcEvent>>>;
 }
 
-/// Lightweight sink for periodic tenant resource usage snapshots.
+/// Reporting sink for aggregated per-tenant KV usage metrics.
 pub trait UsageSink {
-  /// Records one aggregated usage interval.
+  /// Records one aggregated tenant usage snapshot.
   fn report_usage(
     &self,
     usage: TenantUsage,

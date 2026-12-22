@@ -116,13 +116,20 @@ impl<B: KvStore + Clone + 'static> WorkerdInvoker<B> {
   }
 
   async fn scheduled(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
-    let CronAction::WorkerFn { path, payload } = &job.action else {
+    let CronAction::WorkerFn { target, payload } = &job.action else {
       return Err(CronErr::InvalidExpr(Box::from(
         "db cron action unsupported in worker runtime",
       )));
     };
+    let (module_part, version) = match target.rsplit_once('@') {
+      Some((m, v)) if !v.is_empty() => (m, Some(v)),
+      _ => (target.as_ref(), None),
+    };
+    let module_name = module_part.strip_suffix("/__scheduled").unwrap_or(module_part);
+    let path = FnPath::parse_single(job.tenant_id.get(), module_name, version)
+      .map_err(|err| CronErr::InvalidExpr(err.to_string().into()))?;
     let bundle = self
-      .resolve_bundle(path)
+      .resolve_bundle(&path)
       .await
       .map_err(|msg| CronErr::Target(msg.into()))?;
     let Some(mut core) = self.core.borrow_mut().take() else {

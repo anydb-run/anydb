@@ -22,6 +22,7 @@ anydb_catalog.workspace = true
 thiserror.workspace = true
 hio_ctrl = "0.1.1"
 anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
 hio_exec = "0.2.4"
 hio_trait.workspace = true
 

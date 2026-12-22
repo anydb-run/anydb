@@ -141,7 +141,7 @@ impl KvTxn for PendCommitTxn {
 impl KvStore for PendCommitStore {
   type Txn = PendCommitTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

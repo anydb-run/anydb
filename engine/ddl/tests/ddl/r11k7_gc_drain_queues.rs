@@ -37,7 +37,7 @@ struct RejectDeleteStore {
 impl KvStore for RejectDeleteStore {
   type Txn = TestTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

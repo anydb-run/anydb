@@ -18,7 +18,7 @@ use anydb_kv_format::{MIN_BLOCK_SIZE, WalOp};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore, PutMode,
+  Epoch, ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode,
   RangeSpec,
 };
 use hio::{spawn_local, time::sleep};
@@ -123,16 +123,11 @@ impl ObjStore for CountingObjStore {
     self.inner.delete(key).await
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    self.inner.list_prefix(prefix, limit).await
-  }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
-}
 
-impl ObjListPaginated for CountingObjStore {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }

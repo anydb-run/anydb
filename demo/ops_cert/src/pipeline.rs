@@ -116,13 +116,20 @@ struct EngineCronTarget {
 
 impl CronTarget for EngineCronTarget {
   async fn execute(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
-    let CronAction::WorkerFn { path, payload } = &job.action else {
+    let CronAction::WorkerFn { target, payload } = &job.action else {
       return Err(CronErr::Store(Box::from("expected WorkerFn cron action")));
     };
+    let (module_part, _) = match target.rsplit_once('@') {
+      Some((m, v)) if !v.is_empty() => (m, Some(v)),
+      _ => (target.as_ref(), None),
+    };
+    let module_name = module_part
+      .strip_suffix("/__scheduled")
+      .unwrap_or(module_part);
     let bundle = self
       .bundle_map
-      .get(path.module.as_ref())
-      .ok_or_else(|| CronErr::Store(format!("unknown bundle `{}`", path.module).into()))?;
+      .get(module_name)
+      .ok_or_else(|| CronErr::Store(format!("unknown bundle `{target}`").into()))?;
     let event = ScheduledEvent {
       cron: job.expr.clone(),
       scheduled_time_ms: (fire_sec.max(0) as u64) * 1000,

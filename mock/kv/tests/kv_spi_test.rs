@@ -5,9 +5,10 @@ use std::{
 
 use anydb_mock_kv::spi::{MemKvStore, MockKvCluster};
 use anydb_spi_kv::{
-  CdcOp, CdcSource, CommitMode, KeyRange, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
+  CdcOp, CdcSource, CommitMode, KeyRange, KvBatch, KvErr, KvPair, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
 };
+use anydb_spi_type::{Epoch, TenantId};
 use hio::{Runtime, spawn_local};
 use hio_exec::sleep;
 use hlc_clock::{HlcClock, HlcErr, HlcTs, MockWallClock};
@@ -206,20 +207,20 @@ fn conditional_epoch_2pc_deadline_cdc_and_usage() {
           &[WriteItem {
             key: b"a1".to_vec(),
             op: WriteOp::Put(b"1".to_vec()),
-            cond: WriteCond::EpochAtLeast(5),
+            cond: WriteCond::EpochAtLeast(Epoch::new(5)),
           }],
           None
         )
         .await,
       Err(KvErr::StaleEpoch {
-        expected: 5,
-        actual: 3
+        expected: Epoch::new(5),
+        actual: Epoch::new(3),
       })
     );
 
     // Cross-shard 2PC detection when leading shard bytes differ.
     let mut tx = store.begin(None).await.unwrap();
-    tx.put_cond(b"a1".to_vec(), b"1".to_vec(), WriteCond::EpochAtLeast(3))
+    tx.put_cond(b"a1".to_vec(), b"1".to_vec(), WriteCond::EpochAtLeast(Epoch::new(3)))
       .unwrap();
     tx.put(b"b1".to_vec(), b"2".to_vec()).unwrap();
     let res = tx.commit(None).await.unwrap();
@@ -262,7 +263,7 @@ fn conditional_epoch_2pc_deadline_cdc_and_usage() {
 
     // Usage reporting.
     let sample = TenantUsage {
-      tenant_id: 42,
+      tenant_id: TenantId::new(42).unwrap(),
       read_byte: 1024,
       write_byte: 256,
       op_count: 7,
@@ -494,5 +495,41 @@ fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
     sleep(Duration::from_millis(5)).await;
     holder.rollback().await.unwrap();
     waiter_task.await.unwrap();
+  });
+}
+
+#[test]
+fn scan_into_reuses_kv_batch_without_growth_after_warmup() {
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let store = MemKvStore::new();
+    let item_li: Vec<WriteItem> = (0..16_u8)
+      .map(|i| WriteItem {
+        key: format!("k/{i:02}").into_bytes(),
+        op: WriteOp::Put(format!("v/{i:02}").into_bytes()),
+        cond: WriteCond::None,
+      })
+      .collect();
+    store.write_batch(&item_li, None).await.unwrap();
+
+    let mut batch = KvBatch::new();
+    let range = KeyRange::forward(b"k/".to_vec(), b"k0".to_vec(), 8);
+    let hit = store.scan_into(&range, None, &mut batch, None).await.unwrap();
+    assert!(hit);
+    assert_eq!(batch.len(), 8);
+    let cap_arena = batch.arena_capacity();
+    let cap_entry = batch.entry_capacity();
+
+    for _ in 0..8 {
+      batch.clear();
+      let hit_again = store.scan_into(&range, None, &mut batch, None).await.unwrap();
+      assert!(hit_again);
+      assert_eq!(batch.len(), 8);
+      assert_eq!(batch.arena_capacity(), cap_arena);
+      assert_eq!(batch.entry_capacity(), cap_entry);
+    }
+
+    let first = batch.iter().next().unwrap();
+    assert_eq!(first, (b"k/00".as_slice(), b"v/00".as_slice()));
   });
 }

@@ -233,7 +233,7 @@ impl KvTxn for FaultTxn {
 impl KvStore for FaultClient {
   type Txn = FaultTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

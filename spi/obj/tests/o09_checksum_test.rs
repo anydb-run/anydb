@@ -1,11 +1,30 @@
 //! O09 tests verifying explicit CRC32 vs CRC32C checksum tagging and mismatch rejection.
 
+use std::{
+  future::Future,
+  pin::pin,
+  task::{Context, Poll, Waker},
+  thread,
+};
+
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
   Checksum, ChecksumAlg, ChecksumHasher, ObjErr, ObjKey, ObjStore, ObjStreamStore, PutMode,
   StreamPutInit,
 };
-use hio::Runtime;
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+  let _ = hio_exec::try_wall_clock_ms();
+  let mut fut = pin!(fut);
+  let waker = Waker::noop();
+  let mut cx = Context::from_waker(waker);
+  loop {
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(out) => return out,
+      Poll::Pending => thread::yield_now(),
+    }
+  }
+}
 
 const STD_VEC: &[u8] = b"123456789";
 const EXPECTED_CRC32: u32 = 0xcbf4_3926;
@@ -93,8 +112,7 @@ fn incremental_hasher_matches_oneshot_across_splits_and_sizes() {
 
 #[test]
 fn mem_store_rejects_swapped_checksum_before_publish() {
-  let rt = Runtime::new().unwrap();
-  rt.block_on(async {
+  block_on(async {
     let store = MemObjStore::new();
     let bad_key = ObjKey::parse("vec/swapped").unwrap();
     let swapped = Checksum::new(ChecksumAlg::Crc32c, EXPECTED_CRC32);

@@ -12,8 +12,8 @@ use std::{
 };
 
 use anydb_spi_kv::{
-  CdcEvent, CdcOp, CdcSource, CommitMode, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore,
-  KvTxn, LockMode, LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
+  CdcEvent, CdcOp, CdcSource, CommitMode, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult,
+  KvStore, KvTxn, LockMode, LockWaitPolicy, TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
 };
 pub use cluster::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use hio_exec::sleep;
@@ -268,6 +268,91 @@ impl KvTxn for MemKvTxn {
     Ok(out)
   }
 
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> KvResult<bool> {
+    check_deadline(deadline)?;
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
+    if range.limit == 0 {
+      return Ok(false);
+    }
+    maybe_yield_before_scan(&self.state).await;
+    let hit_limit = {
+      let mut merged: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+      let state = self.state.borrow();
+      let bounds = if range.end.is_empty() {
+        state
+          .data
+          .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
+      } else {
+        state.data.range::<[u8], _>((
+          Bound::Included(range.start.as_slice()),
+          Bound::Excluded(range.end.as_slice()),
+        ))
+      };
+      for (k, ver_li) in bounds {
+        if let Some(val) = ver_li
+          .iter()
+          .rev()
+          .find(|(ts, _)| *ts <= self.start_ts)
+          .and_then(|(_, v)| v.as_deref())
+        {
+          merged.insert(k.as_slice(), val);
+        }
+      }
+      let write_bounds = if range.end.is_empty() {
+        self
+          .write_map
+          .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
+      } else {
+        self.write_map.range::<[u8], _>((
+          Bound::Included(range.start.as_slice()),
+          Bound::Excluded(range.end.as_slice()),
+        ))
+      };
+      for (k, item) in write_bounds {
+        match &item.op {
+          WriteOp::Put(v) => {
+            merged.insert(k.as_slice(), v.as_slice());
+          }
+          WriteOp::Delete => {
+            merged.remove(k.as_slice());
+          }
+        }
+      }
+      let mut count = 0_usize;
+      let mut capped = false;
+      if range.reverse {
+        for (key, val) in merged.into_iter().rev() {
+          out.push_pair(key, val);
+          count += 1;
+          if count >= range.limit {
+            capped = true;
+            break;
+          }
+        }
+      } else {
+        for (key, val) in merged {
+          out.push_pair(key, val);
+          count += 1;
+          if count >= range.limit {
+            capped = true;
+            break;
+          }
+        }
+      }
+      capped
+    };
+    self.state.borrow_mut().record_scan(range.limit);
+    maybe_yield_after_scan(&self.state).await;
+    Ok(hit_limit)
+  }
+
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
     self.stage(key, WriteOp::Put(val), WriteCond::None)
   }
@@ -406,8 +491,8 @@ impl KvTxn for MemKvTxn {
 impl KvStore for MemKvStore {
   type Txn = MemKvTxn;
 
-  fn epoch(&self) -> u64 {
-    self.state.borrow().epoch
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    anydb_spi_type::Epoch::new(self.state.borrow().epoch)
   }
 
   async fn get(
@@ -458,6 +543,76 @@ impl KvStore for MemKvStore {
     };
     maybe_yield_after_scan(&self.state).await;
     out
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<Instant>,
+  ) -> KvResult<bool> {
+    check_deadline(deadline)?;
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
+    if range.limit == 0 {
+      return Ok(false);
+    }
+    maybe_yield_before_scan(&self.state).await;
+    let hit_limit = {
+      let mut state = self.state.borrow_mut();
+      state.record_scan(range.limit);
+      let ts = read_ts.unwrap_or(state.clock);
+      let bounds = if range.end.is_empty() {
+        state
+          .data
+          .range::<[u8], _>((Bound::Included(range.start.as_slice()), Bound::Unbounded))
+      } else {
+        state.data.range::<[u8], _>((
+          Bound::Included(range.start.as_slice()),
+          Bound::Excluded(range.end.as_slice()),
+        ))
+      };
+      let mut count = 0_usize;
+      let mut capped = false;
+      if range.reverse {
+        for (k, ver_li) in bounds.rev() {
+          if let Some(val) = ver_li
+            .iter()
+            .rev()
+            .find(|(ver_ts, _)| *ver_ts <= ts)
+            .and_then(|(_, v)| v.as_deref())
+          {
+            out.push_pair(k.as_slice(), val);
+            count += 1;
+            if count >= range.limit {
+              capped = true;
+              break;
+            }
+          }
+        }
+      } else {
+        for (k, ver_li) in bounds {
+          if let Some(val) = ver_li
+            .iter()
+            .rev()
+            .find(|(ver_ts, _)| *ver_ts <= ts)
+            .and_then(|(_, v)| v.as_deref())
+          {
+            out.push_pair(k.as_slice(), val);
+            count += 1;
+            if count >= range.limit {
+              capped = true;
+              break;
+            }
+          }
+        }
+      }
+      capped
+    };
+    maybe_yield_after_scan(&self.state).await;
+    Ok(hit_limit)
   }
 
   async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {

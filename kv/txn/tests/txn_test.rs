@@ -124,13 +124,13 @@ async fn single_shard_snapshot_isolation_conflict_and_conditions() {
 
   let mut tx_stale = store.begin(None).await.unwrap();
   tx_stale
-    .put_cond(b"k2".to_vec(), b"x".to_vec(), WriteCond::EpochAtLeast(6))
+    .put_cond(b"k2".to_vec(), b"x".to_vec(), WriteCond::EpochAtLeast(anydb_spi_type::Epoch::new(6)))
     .unwrap();
   assert_eq!(
     tx_stale.commit(None).await.unwrap_err(),
     KvErr::StaleEpoch {
-      expected: 6,
-      actual: 5,
+      expected: anydb_spi_type::Epoch::new(6),
+      actual: anydb_spi_type::Epoch::new(5),
     }
   );
   assert_eq!(store.active_lock_cnt(), 0);

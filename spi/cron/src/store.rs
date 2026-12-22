@@ -1,6 +1,8 @@
 //! Per-core `!Send` static-dispatch traits for shard-local cron scheduling.
 
-use std::future::Future;
+use core::future::Future;
+
+use anydb_spi_type::{Epoch, JobId, TenantId};
 
 use crate::{
   error::CronResult,
@@ -13,17 +15,17 @@ pub trait CronStore {
   fn upsert_job(&self, job: CronJobMeta) -> impl Future<Output = CronResult<()>>;
 
   /// Deletes a job and removes its due-time index entry.
-  fn remove_job(&self, tenant_id: u64, job_id: u64) -> impl Future<Output = CronResult<bool>>;
+  fn remove_job(&self, tenant_id: TenantId, job_id: JobId) -> impl Future<Output = CronResult<bool>>;
 
   /// Reads one job by `(tenant_id, job_id)`.
   fn get_job(
     &self,
-    tenant_id: u64,
-    job_id: u64,
+    tenant_id: TenantId,
+    job_id: JobId,
   ) -> impl Future<Output = CronResult<Option<CronJobMeta>>>;
 
   /// Lists jobs owned by `tenant_id`.
-  fn list_jobs(&self, tenant_id: u64) -> impl Future<Output = CronResult<Vec<CronJobMeta>>>;
+  fn list_jobs(&self, tenant_id: TenantId) -> impl Future<Output = CronResult<Vec<CronJobMeta>>>;
 
   /// Polls enabled jobs whose `next_fire_sec <= now_sec`, ordered by fire time.
   fn poll_due(
@@ -37,11 +39,11 @@ pub trait CronStore {
   /// Must return [`crate::CronErr::EpochFenced`] when the store epoch exceeds `owner_epoch`.
   fn advance_schedule(
     &self,
-    tenant_id: u64,
-    job_id: u64,
+    tenant_id: TenantId,
+    job_id: JobId,
     old_fire_sec: i64,
     next_fire_sec: i64,
-    owner_epoch: u64,
+    owner_epoch: Epoch,
   ) -> impl Future<Output = CronResult<()>>;
 
   /// Appends an execution history record.
@@ -50,7 +52,7 @@ pub trait CronStore {
   /// Lists recent execution records for `job_id`.
   fn list_runs(
     &self,
-    job_id: u64,
+    job_id: JobId,
     limit: usize,
   ) -> impl Future<Output = CronResult<Vec<CronRunRecord>>>;
 }

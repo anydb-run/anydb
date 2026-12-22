@@ -119,6 +119,7 @@ anydb_mail_server = { workspace = true, optional = true }
 anydb_sys_table = { workspace = true, optional = true }
 anydb_runtime.workspace = true
 anydb_spi_kv.workspace = true
+anydb_spi_type.workspace = true
 anydb_spi_worker = { workspace = true, optional = true }
 anydb_spi_obj = { workspace = true, optional = true }
 hio_smtp = { version = "0.1.0", optional = true }

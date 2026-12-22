@@ -58,8 +58,8 @@ impl ObjStore for HookSrc {
     self.inner.delete(key).await
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    self.inner.list_prefix(prefix, limit).await
+  async fn list_page(&self, req: &anydb_spi_obj::ListPageReq) -> ObjResult<anydb_spi_obj::ListPage> {
+    self.inner.list_page(req).await
   }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {

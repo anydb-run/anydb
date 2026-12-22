@@ -9,7 +9,7 @@ use std::{
 use anydb_mock_obj::MemObjStore;
 use anydb_obj_server::{IDEM_DONE_OK, M_PUT, ObjRpcServer, PeerObjClient, PutReq, SVC_OBJ};
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
+  Epoch, ListPage, ListPageReq, ObjKey, ObjMeta, ObjResult, ObjStore,
   ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
 };
 use hio::{PlatDriver, current_net_core, spawn_local, time::sleep};
@@ -59,16 +59,11 @@ impl ObjStore for CountingObj {
     self.inner.delete(key).await
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    self.inner.list_prefix(prefix, limit).await
-  }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
-}
 
-impl ObjListPaginated for CountingObj {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }

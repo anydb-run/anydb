@@ -3,6 +3,7 @@
 use std::cell::Cell;
 
 use anydb_spi_cron::{CronAction, CronResult, CronRunRecord, CronRunStatus, CronStore, CronTarget};
+use anydb_spi_type::Epoch;
 use anydb_spi_worker::{ErrorRecord, ErrorSink};
 use cron_tick::CronExpr;
 use hlc_clock::HlcTs;
@@ -64,7 +65,13 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
       // Fence and advance the due-time index BEFORE executing the target to prevent double-fire.
       self
         .store
-        .advance_schedule(job.tenant_id, job.job_id, fire_sec, next_fire_sec, epoch)
+        .advance_schedule(
+          job.tenant_id,
+          job.job_id,
+          fire_sec,
+          next_fire_sec,
+          Epoch::new(epoch),
+        )
         .await?;
 
       let res = self.target.execute(&job, fire_sec).await;
@@ -77,14 +84,14 @@ impl<C: CronStore, T: CronTarget, E: ErrorSink> ShardCronSched<C, T, E> {
           stats.failed += 1;
           let msg: Box<str> = err.to_string().into();
           let target_path: Box<str> = match &job.action {
-            CronAction::WorkerFn { path, .. } => format!("/{}", path.module).into(),
+            CronAction::WorkerFn { target, .. } => format!("/{target}").into(),
             CronAction::DbCmd { db_name, .. } => format!("db://{db_name}").into(),
           };
           let _ = self
             .err_sink
             .record_error(ErrorRecord {
-              event_id: job.job_id,
-              tenant_id: job.tenant_id,
+              event_id: job.job_id.get(),
+              tenant_id: job.tenant_id.get(),
               target_path,
               err_code: Box::from("CRON_EXEC_FAILED"),
               err_msg: msg.clone(),

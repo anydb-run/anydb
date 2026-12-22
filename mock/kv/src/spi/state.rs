@@ -137,10 +137,10 @@ impl State {
         }
       }
       WriteCond::EpochAtLeast(expected) => {
-        if self.epoch < expected {
+        if self.epoch < expected.get() {
           Err(KvErr::StaleEpoch {
             expected,
-            actual: self.epoch,
+            actual: anydb_spi_type::Epoch::new(self.epoch),
           })
         } else {
           Ok(())

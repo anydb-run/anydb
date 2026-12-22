@@ -211,7 +211,7 @@ impl KvTxn for LocalTxn {
 impl KvStore for LocalStore {
   type Txn = LocalTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 
@@ -501,7 +501,7 @@ impl KvTxn for RecordTxn {
 impl KvStore for RecordBackend {
   type Txn = RecordTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

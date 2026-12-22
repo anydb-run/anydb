@@ -20,7 +20,7 @@ use anydb_kv_lsm::{
 };
 use anydb_mock_obj::MemObjStore;
 use anydb_spi_obj::{
-  Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
+  Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore,
   PutMode, RangeSpec,
 };
 use hio::cache::PlatRegionCache as RegionCache;
@@ -161,20 +161,11 @@ impl ObjStore for FaultObjStore {
     self.inner.delete(key).await
   }
 
-  async fn list_prefix(&self, prefix: &str, limit: usize) -> ObjResult<Vec<ObjMeta>> {
-    self.state.borrow_mut().list_prefix_calls += 1;
-    let _ = (prefix, limit);
-    Err(ObjErr::Backend(Box::from(
-      "list_prefix is forbidden in K02 cursor replay",
-    )))
-  }
 
   async fn fence_epoch(&self, scope: &str, epoch: Epoch) -> ObjResult<Epoch> {
     self.inner.fence_epoch(scope, epoch).await
   }
-}
 
-impl ObjListPaginated for FaultObjStore {
   async fn list_page(&self, req: &ListPageReq) -> ObjResult<ListPage> {
     self.inner.list_page(req).await
   }

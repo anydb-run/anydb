@@ -81,7 +81,7 @@ fn disk_store_crud_range_and_offset_zero_layout() {
       .put(&key2, b"second", PutMode::Overwrite)
       .await
       .unwrap();
-    let li = reopened.list_prefix("sst/shard-1/", 10).await.unwrap();
+    let li = reopened.list_page(&anydb_spi_obj::ListPageReq::prefix("sst/shard-1/", 10)).await.unwrap().item_li;
     assert_eq!(li.len(), 2);
     assert_eq!(li[0].key, key);
     assert_eq!(li[1].key, key2);
