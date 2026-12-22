@@ -1,0 +1,18 @@
+[package]
+name = "anydb_spi_type"
+description = "Zero-IO core identifiers, value views, and pure codec contracts for anydb"
+keywords = ["anydb", "spi", "type", "datum", "zero-copy"]
+categories = ["database-implementations", "data-structures"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hlc_clock.workspace = true
+thiserror.workspace = true

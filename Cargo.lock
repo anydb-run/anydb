@@ -1394,6 +1394,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_spi_type"
+version = "0.1.0"
+dependencies = [
+ "hlc_clock",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_spi_worker"
 version = "0.1.0"
 dependencies = [

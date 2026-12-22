@@ -1,0 +1,32 @@
+//! Zero-IO core identifiers, value views, and pure codec contracts for anydb.
+//!
+//! This crate sits at the bottom of the SPI dependency graph and forbids
+//! `unsafe`, facade IO crates, and serialization frameworks.
+
+#![forbid(unsafe_code)]
+
+mod codec;
+mod error;
+mod expr;
+mod id;
+mod row;
+mod sql_type;
+mod value;
+
+pub use codec::{KeyCodec, RowCodec, Token, Tokenizer};
+pub use error::{TypeErr, TypeResult};
+pub use expr::{
+  BinaryOp, ColumnView, ExprEval, ExprId, ExprIr, ExprNode, FuncId, TextLane, UnaryOp,
+  VIEW_WORD_BIT,
+};
+pub use id::{
+  ColId, CommitTs, CredentialId, DatabaseId, DeadlineMs, EngineId, EngineMask, Epoch, IndexId,
+  JobId, NodeId, OrgId, PartitionId, PoolId, PrincipalId, ResourceId, SchemaId, SchemaVer, SetId,
+  ShardId, TableId, TenantId, Tso, UserOrgId,
+};
+pub use row::{CellSlot, ColSchema, DecodedRow, KeyBuf, RowRef, RowScratch};
+pub use sql_type::SqlType;
+pub use value::{
+  ArrayRef, CompactI128, CompactU128, Datum, DecimalRef, InetAddr, JsonbRef, OwnedArray, OwnedDatum,
+  OwnedDecimal, OwnedJsonb, SqlInterval, UuidBytes, timetz_cmp,
+};

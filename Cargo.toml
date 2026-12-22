@@ -9,6 +9,7 @@ members = [
   "core/fts",
   "core/tuple",
   "core/expr",
+  "spi/type",
   "spi/obj",
   "obj/ec",
   "obj/disk",
@@ -156,6 +157,10 @@ version = "0.1.2"
 
 [workspace.dependencies.lz4_frame]
 version = "0.1.1"
+
+[workspace.dependencies.anydb_spi_type]
+path = "spi/type"
+version = "0.1.0"
 
 [workspace.dependencies.anydb_spi_obj]
 path = "spi/obj"
