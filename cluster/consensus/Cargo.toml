@@ -1,0 +1,21 @@
+[package]
+name = "anydb_cluster_consensus"
+description = "Durable witness driver and CRC32-framed WAL/checkpoint log wrapping quepaxa_io"
+keywords = ["consensus", "quepaxa", "witness", "wal", "durability"]
+categories = ["database-implementations", "concurrency"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+icode.workspace = true
+ihash.workspace = true
+memento_hash.workspace = true
+quepaxa_io.workspace = true
+thiserror.workspace = true
