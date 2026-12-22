@@ -32,7 +32,6 @@ members = [
   "worker/host",
   "worker/deploy",
   "worker/trigger",
-  "worker/v8",
   "cron/spi",
   "cron/sched",
   "engine/spi",
@@ -202,9 +201,6 @@ version = "0.1.0"
 path = "worker/trigger"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_worker_v8]
-path = "worker/v8"
-version = "0.1.0"
 
 [workspace.dependencies.anydb_cron_spi]
 path = "cron/spi"
@@ -387,8 +383,6 @@ version = "0.4.35"
 [workspace.dependencies.size_lru]
 version = "0.4.0"
 
-[workspace.dependencies.v8]
-version = "158.1.0"
 
 [workspace.dependencies.smallvec]
 version = "1.16.7"

@@ -1,10 +1,15 @@
-use std::{net::Ipv4Addr, time::Duration};
+use std::{
+  cell::Cell,
+  net::Ipv4Addr,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_kv_mock::spi::MemKvStore;
 use anydb_kv_spi::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_obj_api::MemObjStore;
 use anydb_worker_host::{
-  DbHostAdapter, ERROR_KEY_PREFIX, EgressPolicy, HioFetchHost, HioSocketHost, KvErrorSink,
+  DbHostAdapter, ERROR_KEY_PREFIX, EgressDeadline, EgressPolicy, HioFetchHost, HioSocketHost, KvErrorSink,
   ObjHostAdapter,
 };
 use anydb_worker_spi::{
@@ -14,7 +19,7 @@ use anydb_worker_spi::{
 use hio::{current_net_core, tcp};
 use hio_buf::WriteRentExt;
 use hio_cert::{bundle::server_config_builder, client::client_config_builder};
-use hio_exec::sleep;
+use hio_exec::{sleep, timeout};
 use hio_tls::{TlsAcceptor, TlsConnector};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 use hlc_clock::HlcTs;
@@ -40,6 +45,147 @@ fn egress_policy_blocks_ssrf_and_enforces_allowlist() {
   assert!(allow.check_host("cdn.aliyuncs.com").is_ok());
   assert!(allow.check_host("aliyuncs.com").is_ok());
   assert!(allow.check_host("evil.com").is_err());
+
+  // Re-resolution guard validates every returned address before any dial.
+  assert!(
+    strict
+      .check_resolved("example.com", &["93.184.216.34".parse().unwrap()])
+      .is_ok()
+  );
+  assert!(
+    strict
+      .check_resolved("example.com", &["127.0.0.1".parse().unwrap()])
+      .is_err()
+  );
+  assert!(
+    strict
+      .check_resolved("example.com", &["169.254.169.254".parse().unwrap()])
+      .is_err()
+  );
+  assert!(
+    strict
+      .check_resolved("example.com", &["100.64.0.1".parse().unwrap()])
+      .is_err()
+  );
+}
+
+#[hio::test]
+async fn denied_target_never_opens_a_tcp_connection() {
+  let listener = tcp::listen((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let dial_cnt = Rc::new(Cell::new(0_u32));
+  let dial_cnt_srv = Rc::clone(&dial_cnt);
+  let srv = hio::spawn_local(async move {
+    if timeout(Duration::from_millis(120), listener.accept())
+      .await
+      .is_ok()
+    {
+      dial_cnt_srv.set(dial_cnt_srv.get() + 1);
+    }
+  });
+  let fetch = HioFetchHost::new(EgressPolicy::strict(), 2).unwrap();
+  let res = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port}/denied")),
+        header_li: Vec::new(),
+        body: Vec::new(),
+      },
+      Duration::from_secs(1),
+      1024,
+    )
+    .await;
+  assert!(matches!(res, Err(WorkerErr::EgressDenied(_))));
+  let socket = HioSocketHost::new(EgressPolicy::strict());
+  let res = socket.connect_tcp("127.0.0.1", port, Duration::from_secs(1)).await;
+  assert!(matches!(res, Err(WorkerErr::EgressDenied(_))));
+  hio_exec::sleep(Duration::from_millis(80)).await;
+  assert_eq!(dial_cnt.get(), 0);
+  let _ = srv.await;
+}
+
+#[hio::test]
+async fn redirect_and_total_timeout_budget_are_monotonic() {
+  let listener = tcp::listen((Ipv4Addr::LOCALHOST, 0)).unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let srv = hio::spawn_local(async move {
+    for _ in 0..3 {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      hio::spawn_local(async move {
+        let (res, buf) = sock.read(vec![0_u8; 4096]).await;
+        if res.is_err() {
+          return;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if text.starts_with("GET /slow_redir ") {
+          sleep(Duration::from_millis(80)).await;
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 302 Found\r\nLocation: /slow\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            )
+            .await;
+        } else if text.starts_with("GET /deny_redir ") {
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            )
+            .await;
+        } else {
+          sleep(Duration::from_millis(150)).await;
+          let _ = sock
+            .write_all(
+              b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow"
+                .to_vec(),
+            )
+            .await;
+        }
+        let _ = sock.flush().await;
+      });
+    }
+  });
+  let fetch = HioFetchHost::new(EgressPolicy::loopback_only(), 3).unwrap();
+  let started = Instant::now();
+  let res = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port}/slow_redir")),
+        header_li: Vec::new(),
+        body: Vec::new(),
+      },
+      Duration::from_millis(120),
+      1024,
+    )
+    .await;
+  let elapsed = started.elapsed();
+  assert_eq!(res, Err(WorkerErr::Timeout));
+  // The shared budget must not reset for the redirected hop.
+  assert!(elapsed < Duration::from_millis(190));
+
+  let denied = fetch
+    .fetch(
+      WorkerReq {
+        method: WorkerMethod::Get,
+        url: Box::from(format!("http://127.0.0.1:{port}/deny_redir")),
+        header_li: Vec::new(),
+        body: Vec::new(),
+      },
+      Duration::from_secs(1),
+      1024,
+    )
+    .await;
+  assert!(matches!(denied, Err(WorkerErr::EgressDenied(_))));
+  let _ = srv.await;
+  let deadline = EgressDeadline::new(Duration::from_millis(60));
+  let remain = deadline.remaining().unwrap();
+  assert!(remain <= Duration::from_millis(60));
+  sleep(Duration::from_millis(70)).await;
+  assert_eq!(deadline.remaining(), Err(WorkerErr::Timeout));
 }
 
 #[hio::test]

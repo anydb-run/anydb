@@ -1,16 +1,12 @@
-//! Fault-injectable offline `V8HostBridge` simulating ACME, Aliyun OSS/CDN, TCP server, and webhook.
+//! Fault-injectable offline host bridge simulating ACME, Aliyun OSS/CDN, TCP server, and webhook.
 
-use std::{
-  cell::{Cell, RefCell},
-  rc::Rc,
-};
+use std::cell::{Cell, RefCell};
 
 use anydb_obj_api::MemObjStore;
 use anydb_worker_host::ObjHostAdapter;
 use anydb_worker_spi::{
-  ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
+  ObjCall, ObjCallRes, ObjHost, SqlRes, SqlStmt, WorkerErr, WorkerReq, WorkerRes, WorkerResult,
 };
-use anydb_worker_v8::{ObjCall, ObjCallRes, SqlCallKind, V8HostBridge};
 use hio::Runtime;
 
 use crate::state::OpsDbState;
@@ -72,6 +68,65 @@ impl MockExtBridge {
     self.log.borrow().clone()
   }
 
+  /// Executes one D1-style SQL statement against the in-memory state machine.
+  pub fn exec_sql(&self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+    self.db.exec_sql(stmt)
+  }
+
+  /// Routes an offline outbound fetch request to the matching mock endpoint.
+  pub fn fetch_sync(&self, req: WorkerReq) -> WorkerResult<WorkerRes> {
+    if req.url.contains("/acme/") {
+      return self.handle_acme(&req);
+    }
+    if req.url.contains("/aliyun/") {
+      return self.handle_aliyun(&req);
+    }
+    if req.url.contains("/webhook/") {
+      return self.handle_webhook(&req);
+    }
+    Err(WorkerErr::EgressDenied(
+      format!("unmocked egress url: {}", req.url).into(),
+    ))
+  }
+
+  /// Records one offline TCP/TLS push and returns the simulated ACK payload.
+  pub fn connect_sync(
+    &self,
+    host: &str,
+    port: u16,
+    tls: bool,
+    send_data: &[u8],
+  ) -> WorkerResult<Vec<u8>> {
+    self
+      .log
+      .borrow_mut()
+      .tcp_push_li
+      .push((host.to_owned(), port, tls, send_data.len()));
+    if Self::take_fault(&self.fault.fail_tcp_cnt) {
+      return Err(WorkerErr::EgressDenied(Box::from("tcp push refused")));
+    }
+    Ok(format!("ACK:{}", send_data.len()).into_bytes())
+  }
+
+  /// Routes an offline object-storage call to the scoped adapter.
+  pub fn obj_sync(&self, call: ObjCall) -> WorkerResult<ObjCallRes> {
+    let adapter = self.obj.clone();
+    self.io.block_on(async move {
+      match call {
+        ObjCall::Head { key } => Ok(ObjCallRes::Head(adapter.head(&key).await?)),
+        ObjCall::Get { key, opt } => Ok(ObjCallRes::Get(adapter.get(&key, opt).await?)),
+        ObjCall::Put { key, data, opt } => {
+          Ok(ObjCallRes::Put(adapter.put(&key, &data, opt).await?))
+        }
+        ObjCall::Delete { key_li } => {
+          let refs: Vec<&str> = key_li.iter().map(AsRef::as_ref).collect();
+          Ok(ObjCallRes::Deleted(adapter.delete_batch(&refs).await?))
+        }
+        ObjCall::List { opt } => Ok(ObjCallRes::List(adapter.list(opt).await?)),
+      }
+    })
+  }
+
   fn take_fault(cell: &Cell<u32>) -> bool {
     let cur = cell.get();
     if cur > 0 {
@@ -127,68 +182,6 @@ impl MockExtBridge {
   }
 }
 
-impl V8HostBridge for MockExtBridge {
-  fn fetch(&self, req: WorkerReq) -> WorkerResult<WorkerRes> {
-    if req.url.contains("/acme/") {
-      return self.handle_acme(&req);
-    }
-    if req.url.contains("/aliyun/") {
-      return self.handle_aliyun(&req);
-    }
-    if req.url.contains("/webhook/") {
-      return self.handle_webhook(&req);
-    }
-    Err(WorkerErr::EgressDenied(
-      format!("unmocked egress url: {}", req.url).into(),
-    ))
-  }
-
-  fn connect(&self, host: &str, port: u16, tls: bool, send_data: &[u8]) -> WorkerResult<Vec<u8>> {
-    self
-      .log
-      .borrow_mut()
-      .tcp_push_li
-      .push((host.to_owned(), port, tls, send_data.len()));
-    if Self::take_fault(&self.fault.fail_tcp_cnt) {
-      return Err(WorkerErr::EgressDenied(Box::from("tcp push refused")));
-    }
-    Ok(format!("ACK:{}", send_data.len()).into_bytes())
-  }
-
-  fn sql(
-    &self,
-    _binding: &str,
-    _kind: SqlCallKind,
-    stmt_li: &[SqlStmt],
-  ) -> WorkerResult<Vec<SqlRes>> {
-    let mut out = Vec::with_capacity(stmt_li.len());
-    for stmt in stmt_li {
-      out.push(self.db.exec_sql(stmt)?);
-    }
-    Ok(out)
-  }
-
-  fn obj(&self, _binding: &str, call: ObjCall) -> WorkerResult<ObjCallRes> {
-    let adapter = self.obj.clone();
-    self.io.block_on(async move {
-      match call {
-        ObjCall::Head { key } => Ok(ObjCallRes::Head(adapter.head(&key).await?)),
-        ObjCall::Get { key, opt } => Ok(ObjCallRes::Get(adapter.get(&key, opt).await?)),
-        ObjCall::Put { key, data, opt } => {
-          Ok(ObjCallRes::Put(adapter.put(&key, &data, opt).await?))
-        }
-        ObjCall::Delete { key_li } => {
-          let refs: Vec<&str> = key_li.iter().map(AsRef::as_ref).collect();
-          Ok(ObjCallRes::Deleted(adapter.delete_batch(&refs).await?))
-        }
-        ObjCall::List { opt } => Ok(ObjCallRes::List(adapter.list(opt).await?)),
-      }
-    })
-  }
-}
-
-/// Shared reference-counted wrapper keeping [`V8HostBridge`] ergonomic.
-pub type SharedMockBridge = Rc<MockExtBridge>;
 
 fn extract_path(url: &str) -> &str {
   if let Some(pos) = url.find("://") {

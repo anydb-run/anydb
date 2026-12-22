@@ -1,4 +1,4 @@
-//! ESM JavaScript worker sources deployed to `obj/api` and run in `anydb_worker_v8`.
+//! ESM JavaScript worker sources deployed to `obj/api` and run in a SPI worker engine.
 
 /// Worker bundle `/ops/cert/scan`:
 /// driven by `cron.schedule('* * * * *', 'worker:///ops/cert/scan')`.

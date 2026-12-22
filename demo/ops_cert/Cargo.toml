@@ -22,7 +22,6 @@ anydb_worker_deploy.workspace = true
 anydb_worker_host.workspace = true
 anydb_worker_spi.workspace = true
 anydb_worker_trigger.workspace = true
-anydb_worker_v8.workspace = true
 hio = { workspace = true, features = ["macro"] }
 hio_exec = "0.2.3"
 hlc_clock.workspace = true

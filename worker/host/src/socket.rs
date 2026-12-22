@@ -1,15 +1,19 @@
 //! Outbound TCP, direct TLS, and STARTTLS sockets built on `hio::tcp` + `hio_tls`.
 
-use std::time::Duration;
+use std::{
+  net::{IpAddr, SocketAddr},
+  time::Duration,
+};
 
 use anydb_worker_spi::{SocketHost, SocketStream, WorkerErr, WorkerResult};
+use hio::dns::AddrQType;
 use hio::tcp::{self, TcpStream};
 use hio_buf::WriteRentExt;
 use hio_exec::timeout;
 use hio_tls::{TlsConnector, TlsStream};
 use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
-use crate::egress::EgressPolicy;
+use crate::egress::{EgressDeadline, EgressPolicy};
 
 enum InnerStream {
   Plain(TcpStream),
@@ -123,25 +127,88 @@ impl HioSocketHost {
     self.tls = Some(tls);
     self
   }
+
+  async fn approve_host(&self, host: &str, deadline: EgressDeadline) -> WorkerResult<Vec<IpAddr>> {
+    self.egress.check_host(host)?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+      self.egress.check_ip(ip)?;
+      return Ok(vec![ip]);
+    }
+    let resolver = hio::current_resolver();
+    let mut addr_li = Vec::new();
+    let mut last_err = None;
+    for qtype in [AddrQType::A, AddrQType::Aaaa] {
+      let remain = deadline.remaining()?;
+      let out = timeout(remain, resolver.resolve(host, qtype))
+        .await
+        .map_err(|_| WorkerErr::Timeout)?;
+      match out {
+        Ok(found) => {
+          for ip in found {
+            if !addr_li.contains(&ip) {
+              addr_li.push(ip);
+            }
+          }
+          if !addr_li.is_empty() {
+            break;
+          }
+        }
+        Err(err) => last_err = Some(err),
+      }
+    }
+    if addr_li.is_empty() {
+      let msg = last_err
+        .map(|err| err.to_string())
+        .unwrap_or_else(|| String::from("no resolved address"));
+      return Err(WorkerErr::Io(format!("resolve `{host}` failed: {msg}").into()));
+    }
+    self.egress.check_resolved(host, &addr_li)?;
+    Ok(addr_li)
+  }
+
+  async fn connect_tcp_budget(
+    &self,
+    host: &str,
+    port: u16,
+    deadline: EgressDeadline,
+  ) -> WorkerResult<HioSocketStream> {
+    let addr_li = self.approve_host(host, deadline).await?;
+    let mut last_err = None;
+    for ip in addr_li {
+      let remain = deadline.remaining()?;
+      let out = timeout(remain, tcp::connect(SocketAddr::new(ip, port)))
+        .await
+        .map_err(|_| WorkerErr::Timeout)?;
+      match out {
+        Ok(tcp) => {
+          return Ok(HioSocketStream {
+            inner: InnerStream::Plain(tcp),
+            tls: self.tls.clone(),
+          });
+        }
+        Err(err) => last_err = Some(err),
+      }
+    }
+    let msg = last_err
+      .map(|err| err.to_string())
+      .unwrap_or_else(|| String::from("no approved address"));
+    Err(WorkerErr::Io(msg.into()))
+  }
 }
 
 impl SocketHost for HioSocketHost {
   type Stream = HioSocketStream;
 
   async fn connect_tcp(&self, host: &str, port: u16, dur: Duration) -> WorkerResult<Self::Stream> {
-    self.egress.check_host(host)?;
-    let tcp = timeout(dur, tcp::connect_host(host, port))
-      .await
-      .map_err(|_| WorkerErr::Timeout)?
-      .map_err(|e| WorkerErr::Io(e.to_string().into()))?;
-    Ok(HioSocketStream {
-      inner: InnerStream::Plain(tcp),
-      tls: self.tls.clone(),
-    })
+    let deadline = EgressDeadline::new(dur);
+    self.connect_tcp_budget(host, port, deadline).await
   }
 
   async fn connect_tls(&self, host: &str, port: u16, dur: Duration) -> WorkerResult<Self::Stream> {
-    let plain = self.connect_tcp(host, port, dur).await?;
-    plain.upgrade_tls(host, dur).await
+    let deadline = EgressDeadline::new(dur);
+    let plain = self.connect_tcp_budget(host, port, deadline).await?;
+    let remain = deadline.remaining()?;
+    plain.upgrade_tls(host, remain).await
   }
 }

@@ -1,17 +1,20 @@
 //! End-to-end AnyDB demo application for automated TLS certificate lifecycle.
 //!
 //! Wires relational state tables, distributed cron scanning, object-store
-//! hosted ESM JS workers executed by `anydb_worker_v8`, transactional path
+//! hosted ESM JS worker bundles executed through the SPI worker engine contract, transactional path
 //! triggers (`anydb.invoke`), in-process D1-style SQL (`env.OPS`), in-process
 //! R2-style object storage (`env.CERTS`), outbound `fetch`/`cloudflare:sockets`
 //! egress, and a summary error table driving alert notifications.
 
+pub mod engine;
 pub mod mem_kv;
 pub mod mock_ext;
 pub mod pipeline;
 pub mod schema;
 pub mod state;
 pub mod worker_src;
+mod worker_logic;
+mod worker_dispatch;
 
 use thiserror::Error;
 
@@ -27,9 +30,9 @@ pub enum OpsCertErr {
   /// Trigger outbox or dispatcher failed.
   #[error("trigger error: {0}")]
   Trigger(Box<str>),
-  /// V8 runtime compilation or execution failed.
-  #[error("v8 error: {0}")]
-  V8(Box<str>),
+  /// Worker engine compilation or execution failed.
+  #[error("worker error: {0}")]
+  Worker(Box<str>),
   /// In-process SQL state machine operation failed.
   #[error("db error: {0}")]
   Db(Box<str>),

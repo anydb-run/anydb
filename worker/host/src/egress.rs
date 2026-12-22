@@ -1,8 +1,34 @@
 //! Outbound network policy and SSRF guard for worker `fetch` and `connect`.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::{
+  net::{IpAddr, Ipv4Addr, Ipv6Addr},
+  time::{Duration, Instant},
+};
 
 use anydb_worker_spi::{WorkerErr, WorkerResult};
+
+/// Monotonic deadline shared by every step of one outbound operation.
+#[derive(Debug, Clone, Copy)]
+pub struct EgressDeadline {
+  deadline: Instant,
+}
+
+impl EgressDeadline {
+  /// Starts a new budget that expires after `total`.
+  pub fn new(total: Duration) -> Self {
+    Self {
+      deadline: Instant::now() + total,
+    }
+  }
+
+  /// Returns the remaining duration, or [`WorkerErr::Timeout`] once expired.
+  pub fn remaining(&self) -> WorkerResult<Duration> {
+    match self.deadline.checked_duration_since(Instant::now()) {
+      Some(remain) if !remain.is_zero() => Ok(remain),
+      _ => Err(WorkerErr::Timeout),
+    }
+  }
+}
 
 /// Default-deny-private egress policy with optional host allowlist.
 #[derive(Debug, Clone, Default)]
@@ -74,6 +100,20 @@ impl EgressPolicy {
     }
   }
 
+  /// Validates a host and every resolved address before any socket dial occurs.
+  pub fn check_resolved(&self, host: &str, addr_li: &[IpAddr]) -> WorkerResult<()> {
+    self.check_host(host)?;
+    if addr_li.is_empty() {
+      return Err(WorkerErr::EgressDenied(
+        format!("host `{host}` resolved to no address").into(),
+      ));
+    }
+    for addr in addr_li {
+      self.check_ip(*addr)?;
+    }
+    Ok(())
+  }
+
   fn check_v4(&self, ip: Ipv4Addr) -> WorkerResult<()> {
     if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
       return Err(WorkerErr::EgressDenied(format!("ip `{ip}` denied").into()));
@@ -92,6 +132,18 @@ impl EgressPolicy {
     if ip.is_private() && !self.allow_private {
       return Err(WorkerErr::EgressDenied(
         format!("private ip `{ip}` denied").into(),
+      ));
+    }
+    let octet = ip.octets();
+    // Block carrier-grade NAT, benchmark, reserved, and documentation ranges.
+    if (octet[0] == 100 && (octet[1] & 0xc0) == 64)
+      || (octet[0] == 198 && (octet[1] & 0xfe) == 18)
+      || (octet[0] == 192 && octet[1] == 0 && octet[2] == 0)
+      || (octet[0] == 192 && octet[1] == 0 && octet[2] == 2)
+      || octet[0] >= 240
+    {
+      return Err(WorkerErr::EgressDenied(
+        format!("reserved ip `{ip}` denied").into(),
       ));
     }
     Ok(())
@@ -117,6 +169,11 @@ impl EgressPolicy {
     if ip.is_unique_local() && !self.allow_private {
       return Err(WorkerErr::EgressDenied(
         format!("private ULA ip `{ip}` denied").into(),
+      ));
+    }
+    if ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8 {
+      return Err(WorkerErr::EgressDenied(
+        format!("documentation ip `{ip}` denied").into(),
       ));
     }
     Ok(())

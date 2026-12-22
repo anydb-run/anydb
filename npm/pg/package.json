@@ -1,0 +1,35 @@
+{
+  "name": "@anydb.run/pg",
+  "version": "0.1.0",
+  "description": "Zero-dependency D1-style PostgreSQL client for workerd, Bun, and Node",
+  "type": "module",
+  "license": "MulanPSL-2.0",
+  "keywords": [
+    "anydb",
+    "postgres",
+    "pg",
+    "d1",
+    "workerd",
+    "worker"
+  ],
+  "exports": {
+    ".": {
+      "workerd": "./envWorkerd.js",
+      "worker": "./envWorkerd.js",
+      "bun": "./envLocal.js",
+      "node": "./envLocal.js",
+      "default": "./envLocal.js"
+    },
+    "./tag": "./tag.js"
+  },
+  "types": "./index.d.ts",
+  "files": [
+    "*.js",
+    "*.d.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "bun test"
+  },
+  "dependencies": {}
+}

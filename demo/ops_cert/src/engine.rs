@@ -1,0 +1,289 @@
+//! Pure SPI `WorkerEngine` / `WorkerHost` implementation for the offline ops_cert demo.
+
+use std::{cell::RefCell, future::Future, rc::Rc, time::Duration};
+
+use anydb_worker_spi::{
+  EngineStats, ObjCall, ObjCallRes, ScheduledEvent, SocketStream, SqlCallKind, SqlMeta, SqlRes,
+  SqlRow, SqlStmt, SqlTx, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr,
+  WorkerHost, WorkerReq, WorkerRes, WorkerResult,
+};
+
+use crate::{
+  mock_ext::MockExtBridge,
+  worker_dispatch::{alert_notify, cert_dispatch},
+  worker_logic::cert_scan,
+};
+
+const ALERT_MODULE: &str = "ops/alert/notify";
+const DISPATCH_MODULE: &str = "ops/cert/dispatch";
+const SCAN_MODULE: &str = "ops/cert/scan";
+
+/// Offline socket stream recording mock TCP pushes through [`MockExtBridge`].
+pub struct DemoSocketStream {
+  bridge: Rc<MockExtBridge>,
+  host: String,
+  port: u16,
+  tls: bool,
+  reply_li: Vec<Vec<u8>>,
+}
+
+impl SocketStream for DemoSocketStream {
+  async fn read(&mut self, _max_len: usize, _timeout: Duration) -> WorkerResult<Vec<u8>> {
+    Ok(self.reply_li.pop().unwrap_or_default())
+  }
+
+  async fn write_all(&mut self, buf: &[u8], _timeout: Duration) -> WorkerResult<()> {
+    let reply = self
+      .bridge
+      .connect_sync(&self.host, self.port, self.tls, buf)?;
+    self.reply_li.push(reply);
+    Ok(())
+  }
+
+  async fn shutdown_write(&mut self) -> WorkerResult<()> {
+    Ok(())
+  }
+
+  async fn upgrade_tls(self, _server_name: &str, _timeout: Duration) -> WorkerResult<Self> {
+    Ok(Self {
+      tls: true,
+      ..self
+    })
+  }
+}
+
+/// Offline SQL transaction handle delegating directly to [`MockExtBridge`].
+pub struct DemoSqlTx {
+  bridge: Rc<MockExtBridge>,
+}
+
+impl SqlTx for DemoSqlTx {
+  async fn query_raw(&mut self, stmt: &SqlStmt) -> WorkerResult<Vec<SqlRow>> {
+    Ok(self.bridge.exec_sql(stmt)?.row_li)
+  }
+
+  async fn query_all(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+    self.bridge.exec_sql(stmt)
+  }
+
+  async fn exec(&mut self, stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+    Ok(self.bridge.exec_sql(stmt)?.meta)
+  }
+
+  async fn commit(self) -> WorkerResult<()> {
+    Ok(())
+  }
+
+  async fn rollback(self) -> WorkerResult<()> {
+    Ok(())
+  }
+}
+
+/// `!Send` host adapter bridging mock outbound calls to the SPI [`WorkerHost`] contract.
+pub struct DemoHost {
+  bridge: Rc<MockExtBridge>,
+}
+
+impl DemoHost {
+  /// Wraps an offline mock bridge.
+  pub fn new(bridge: Rc<MockExtBridge>) -> Self {
+    Self { bridge }
+  }
+}
+
+impl WorkerHost for DemoHost {
+  type Stream = DemoSocketStream;
+  type Tx = DemoSqlTx;
+
+  async fn fetch(
+    &self,
+    req: WorkerReq,
+    _timeout: Duration,
+    _max_res_byte: usize,
+  ) -> WorkerResult<WorkerRes> {
+    self.bridge.fetch_sync(req)
+  }
+
+  async fn connect_tcp(
+    &self,
+    host: &str,
+    port: u16,
+    _timeout: Duration,
+  ) -> WorkerResult<Self::Stream> {
+    Ok(DemoSocketStream {
+      bridge: Rc::clone(&self.bridge),
+      host: host.to_owned(),
+      port,
+      tls: false,
+      reply_li: Vec::new(),
+    })
+  }
+
+  async fn connect_tls(
+    &self,
+    host: &str,
+    port: u16,
+    _timeout: Duration,
+  ) -> WorkerResult<Self::Stream> {
+    Ok(DemoSocketStream {
+      bridge: Rc::clone(&self.bridge),
+      host: host.to_owned(),
+      port,
+      tls: true,
+      reply_li: Vec::new(),
+    })
+  }
+
+  async fn sql(
+    &self,
+    _binding: &str,
+    _kind: SqlCallKind,
+    stmt_li: &[SqlStmt],
+  ) -> WorkerResult<Vec<SqlRes>> {
+    let mut out = Vec::with_capacity(stmt_li.len());
+    for stmt in stmt_li {
+      out.push(self.bridge.exec_sql(stmt)?);
+    }
+    Ok(out)
+  }
+
+  async fn sql_begin(&self, _binding: &str) -> WorkerResult<Self::Tx> {
+    Ok(DemoSqlTx {
+      bridge: Rc::clone(&self.bridge),
+    })
+  }
+
+  async fn obj(&self, _binding: &str, call: ObjCall) -> WorkerResult<ObjCallRes> {
+    self.bridge.obj_sync(call)
+  }
+}
+
+/// Minimal cache-aware `!Send` engine for the offline demo bundles.
+pub struct DemoEngine {
+  cached_li: Vec<(u64, Box<str>)>,
+  budget_byte: usize,
+  evict_cnt: u64,
+  call_cnt: u64,
+}
+
+impl Default for DemoEngine {
+  fn default() -> Self {
+    Self {
+      cached_li: Vec::new(),
+      budget_byte: 64 * 1024 * 1024,
+      evict_cnt: 0,
+      call_cnt: 0,
+    }
+  }
+}
+
+impl DemoEngine {
+  /// Creates an empty demo engine.
+  pub fn new() -> Self {
+    Self::default()
+  }
+}
+
+impl WorkerEngine for DemoEngine {
+  fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
+    let key = (bundle.path.tenant_id, bundle.path.module.clone());
+    if !self.cached_li.contains(&key) {
+      self.cached_li.push(key);
+    }
+    Ok(())
+  }
+
+  fn evict(&mut self, tenant_id: u64, module: &str) -> usize {
+    let before = self.cached_li.len();
+    self.cached_li.retain(|(tid, name)| {
+      !(*tid == tenant_id && name.as_ref() == module)
+    });
+    let removed = before - self.cached_li.len();
+    self.evict_cnt += removed as u64;
+    removed
+  }
+
+  fn set_mem_budget(&mut self, budget_byte: usize) {
+    self.budget_byte = budget_byte;
+  }
+
+  fn stats(&self) -> EngineStats {
+    let cached_byte = self.cached_li.len().saturating_mul(1024);
+    EngineStats {
+      cached_bundle_cnt: self.cached_li.len(),
+      cached_byte,
+      budget_byte: self.budget_byte,
+      evict_cnt: self.evict_cnt,
+      call_cnt: self.call_cnt,
+    }
+  }
+
+  fn call_fetch<H: WorkerHost>(
+    &mut self,
+    _bundle: &WorkerBundle,
+    _req: WorkerReq,
+    _host: &H,
+  ) -> impl Future<Output = WorkerResult<WorkerRes>> {
+    self.call_cnt += 1;
+    async move {
+      Err(WorkerErr::Engine(Box::from(
+        "demo worker has no fetch handler",
+      )))
+    }
+  }
+
+  fn call_scheduled<H: WorkerHost>(
+    &mut self,
+    bundle: &WorkerBundle,
+    event: &ScheduledEvent,
+    host: &H,
+  ) -> impl Future<Output = WorkerResult<()>> {
+    self.call_cnt += 1;
+    let is_scan = bundle.path.module.as_ref() == SCAN_MODULE;
+    async move {
+      if !is_scan {
+        return Err(WorkerErr::Engine(Box::from(
+          "demo worker has no scheduled handler",
+        )));
+      }
+      cert_scan(host, event).await
+    }
+  }
+
+  fn call_trigger_batch<H: WorkerHost>(
+    &mut self,
+    bundle: &WorkerBundle,
+    event_li: &[TriggerEvent],
+    host: &H,
+  ) -> impl Future<Output = WorkerResult<Vec<TriggerOutcome>>> {
+    self.call_cnt += 1;
+    let module = bundle.path.module.clone();
+    let cnt = event_li.len();
+    let event_ref_li: Vec<&TriggerEvent> = event_li.iter().collect();
+    async move {
+      let mut out = Vec::with_capacity(cnt);
+      for event in event_ref_li {
+        let outcome = if module.as_ref() == DISPATCH_MODULE {
+          cert_dispatch(host, event).await
+        } else if module.as_ref() == ALERT_MODULE {
+          alert_notify(host, event).await
+        } else {
+          return Err(WorkerErr::Engine(Box::from(
+            "demo worker has no trigger handler",
+          )));
+        };
+        match outcome {
+          Ok(v) => out.push(v),
+          Err(err) => out.push(TriggerOutcome::Retry {
+            code: Box::from("WORKER_ERR"),
+            msg: err.to_string().into_boxed_str(),
+          }),
+        }
+      }
+      Ok(out)
+    }
+  }
+}
+
+/// Shared engine handle used by cron and trigger adapters on one core.
+pub type SharedDemoEngine = Rc<RefCell<Option<DemoEngine>>>;

@@ -1,6 +1,6 @@
-//! End-to-end demo orchestrator wiring `obj/api`, `worker/deploy`, `worker/v8`, `cron/sched`, and `worker/trigger`.
+//! End-to-end demo orchestrator wiring `obj/api`, `worker/deploy`, SPI engine, `cron/sched`, and `worker/trigger`.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, slice::from_ref};
 
 use anydb_cron_sched::{KvCronStore, ShardCronSched, TickStats};
 use anydb_cron_spi::{CronAction, CronErr, CronJobMeta, CronResult, CronTarget};
@@ -11,15 +11,16 @@ use anydb_worker_deploy::{
 };
 use anydb_worker_host::{KvErrorSink, ObjHostAdapter};
 use anydb_worker_spi::{
-  BucketBindingSpec, DbBindingSpec, FnPath, TriggerEvent, TriggerOutcome,
+  BucketBindingSpec, DbBindingSpec, EnvVarPair, FnPath, ScheduledEvent, TriggerEvent,
+  TriggerOutcome, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerQuota,
 };
 use anydb_worker_trigger::{DispatchStats, KvTriggerOutbox, TriggerDispatcher, WorkerInvoker};
-use anydb_worker_v8::{BundleSpec, EnvVarPair, V8Cfg, V8HostBridge, V8Runtime};
 use hio::Runtime;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
   OpsCertErr, OpsCertResult,
+  engine::{DemoEngine, DemoHost, SharedDemoEngine},
   mem_kv::MemKvStore,
   mock_ext::{MockExtBridge, MockExtLog, MockFaultCfg},
   state::{CertJobRow, CertRow, ErrLogRow, OpsDbState, PushJobRow, TargetKind},
@@ -54,21 +55,30 @@ fn load_bundle_from_obj(
   deployer: &WorkerDeployer<MemObjStore, KvCronStore<MemKvStore>>,
   tenant_id: u64,
   name: &str,
-) -> OpsCertResult<BundleSpec> {
+) -> OpsCertResult<WorkerBundle> {
   let manifest = io
     .block_on(deployer.load_current(tenant_id, name))
     .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?
     .ok_or_else(|| OpsCertErr::Deploy(format!("bundle `{name}` missing").into()))?;
-  let mut chunk_map = HashMap::new();
+  let mut chunk_li = Vec::with_capacity(manifest.chunk_li.len());
   for chunk in &manifest.chunk_li {
-    let bytes = io
+    let data = io
       .block_on(deployer.load_chunk(tenant_id, name, &manifest.etag, &chunk.path))
       .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?;
-    chunk_map.insert(Box::from(chunk.path.as_str()), bytes);
+    chunk_li.push(WorkerChunk {
+      path: Box::from(chunk.path.as_str()),
+      kind: WorkerChunkKind::Esm,
+      data,
+    });
   }
-  Ok(BundleSpec {
+  let path = FnPath::parse_single(tenant_id, name, Some(&manifest.etag))
+    .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?;
+  Ok(WorkerBundle {
+    path,
+    compat_date: Box::from("2026-01-01"),
+    compat_flag_li: Vec::new(),
     entry: Box::from(manifest.entry.as_str()),
-    chunk_map,
+    chunk_li,
     db_binding_li: manifest
       .binding_li
       .iter()
@@ -90,59 +100,96 @@ fn load_bundle_from_obj(
       })
       .collect(),
     env_var_li: default_env_vars(),
+    quota: WorkerQuota::default(),
   })
 }
 
-struct V8CronTarget {
-  v8: Rc<RefCell<V8Runtime>>,
-  bridge: Rc<MockExtBridge>,
-  bundle_map: Rc<HashMap<Box<str>, BundleSpec>>,
+struct EngineCronTarget {
+  engine: SharedDemoEngine,
+  host: Rc<DemoHost>,
+  bundle_map: Rc<HashMap<Box<str>, WorkerBundle>>,
 }
 
-impl CronTarget for V8CronTarget {
+impl CronTarget for EngineCronTarget {
   async fn execute(&self, job: &CronJobMeta, fire_sec: i64) -> CronResult<()> {
-    let CronAction::WorkerFn { path, .. } = &job.action else {
+    let CronAction::WorkerFn { path, payload } = &job.action else {
       return Err(CronErr::Store(Box::from("expected WorkerFn cron action")));
     };
     let bundle = self
       .bundle_map
       .get(path.module.as_ref())
       .ok_or_else(|| CronErr::Store(format!("unknown bundle `{}`", path.module).into()))?;
-    let host: Rc<dyn V8HostBridge> = self.bridge.clone();
-    self
-      .v8
+    let event = ScheduledEvent {
+      cron: job.expr.clone(),
+      scheduled_time_ms: (fire_sec.max(0) as u64) * 1000,
+      payload: payload.clone(),
+    };
+    let mut engine = self
+      .engine
       .borrow_mut()
-      .invoke_scheduled(path, &job.expr, (fire_sec.max(0) as u64) * 1000, bundle, host)
-      .map_err(|e| CronErr::Store(e.to_string().into()))
+      .take()
+      .ok_or_else(|| CronErr::Store(Box::from("demo engine unavailable")))?;
+    let res = engine.call_scheduled(bundle, &event, self.host.as_ref()).await;
+    *self.engine.borrow_mut() = Some(engine);
+    res.map_err(|e| CronErr::Store(e.to_string().into()))
   }
 }
 
-struct V8TriggerInvoker {
-  v8: Rc<RefCell<V8Runtime>>,
-  bridge: Rc<MockExtBridge>,
-  bundle_map: Rc<HashMap<Box<str>, BundleSpec>>,
+struct EngineTriggerInvoker {
+  engine: SharedDemoEngine,
+  host: Rc<DemoHost>,
+  bundle_map: Rc<HashMap<Box<str>, WorkerBundle>>,
 }
 
-impl WorkerInvoker for V8TriggerInvoker {
-  async fn invoke_trigger(&self, path: &FnPath, event: &TriggerEvent) -> TriggerOutcome {
+impl EngineTriggerInvoker {
+  async fn run_batch(&self, path: &FnPath, event_li: &[TriggerEvent]) -> Vec<TriggerOutcome> {
     let Some(bundle) = self.bundle_map.get(path.module.as_ref()) else {
-      return TriggerOutcome::Reject {
-        code: Box::from("MISSING_BUNDLE"),
-        msg: format!("bundle `{}` not deployed", path.module).into(),
-      };
+      return event_li
+        .iter()
+        .map(|_| TriggerOutcome::Reject {
+          code: Box::from("MISSING_BUNDLE"),
+          msg: format!("bundle `{}` not deployed", path.module).into(),
+        })
+        .collect();
     };
-    let host: Rc<dyn V8HostBridge> = self.bridge.clone();
-    match self
-      .v8
-      .borrow_mut()
-      .invoke_trigger(path, event, bundle, host)
-    {
-      Ok(outcome) => outcome,
-      Err(err) => TriggerOutcome::Retry {
-        code: Box::from("V8_EXEC_ERR"),
-        msg: err.to_string().into(),
-      },
+    let Some(mut engine) = self.engine.borrow_mut().take() else {
+      return vec![
+        TriggerOutcome::Retry {
+          code: Box::from("WORKER_ERR"),
+          msg: Box::from("demo engine unavailable"),
+        };
+        event_li.len()
+      ];
+    };
+    let res = engine
+      .call_trigger_batch(bundle, event_li, self.host.as_ref())
+      .await;
+    *self.engine.borrow_mut() = Some(engine);
+    match res {
+      Ok(outcome_li) => outcome_li,
+      Err(err) => vec![
+        TriggerOutcome::Retry {
+          code: Box::from("WORKER_ERR"),
+          msg: err.to_string().into(),
+        };
+        event_li.len()
+      ],
     }
+  }
+}
+
+impl WorkerInvoker for EngineTriggerInvoker {
+  async fn invoke_trigger(&self, path: &FnPath, event: &TriggerEvent) -> TriggerOutcome {
+    let mut outcome_li = self.run_batch(path, from_ref(event)).await;
+    outcome_li.remove(0)
+  }
+
+  async fn invoke_trigger_batch(
+    &self,
+    path: &FnPath,
+    event_li: &[TriggerEvent],
+  ) -> Vec<TriggerOutcome> {
+    self.run_batch(path, event_li).await
   }
 }
 
@@ -152,8 +199,8 @@ pub struct OpsCertDemo {
   db: OpsDbState,
   bridge: Rc<MockExtBridge>,
   obj_store: MemObjStore,
-  cron_sched: ShardCronSched<KvCronStore<MemKvStore>, V8CronTarget, KvErrorSink<MemKvStore>>,
-  dispatcher: TriggerDispatcher<KvTriggerOutbox<MemKvStore>, V8TriggerInvoker, KvErrorSink<MemKvStore>>,
+  cron_sched: ShardCronSched<KvCronStore<MemKvStore>, EngineCronTarget, KvErrorSink<MemKvStore>>,
+  dispatcher: TriggerDispatcher<KvTriggerOutbox<MemKvStore>, EngineTriggerInvoker, KvErrorSink<MemKvStore>>,
 }
 
 impl OpsCertDemo {
@@ -206,30 +253,37 @@ impl OpsCertDemo {
     deploy_one(DISPATCH_BUNDLE, WORKER_CERT_DISPATCH_JS, Vec::new())?;
     deploy_one(ALERT_BUNDLE, WORKER_ALERT_NOTIFY_JS, Vec::new())?;
 
-    let mut bundle_map = HashMap::new();
+    let mut bundle_map: HashMap<Box<str>, WorkerBundle> = HashMap::new();
     for name in [SCAN_BUNDLE, DISPATCH_BUNDLE, ALERT_BUNDLE] {
-      let spec = load_bundle_from_obj(&io, &deployer, DEMO_TENANT_ID, name)?;
-      bundle_map.insert(Box::from(name), spec);
+      let bundle = load_bundle_from_obj(&io, &deployer, DEMO_TENANT_ID, name)?;
+      bundle_map.insert(Box::from(name), bundle);
     }
     let bundle_map = Rc::new(bundle_map);
+    let mut engine = DemoEngine::new();
+    for bundle in bundle_map.values() {
+      engine
+        .preload(bundle)
+        .map_err(|e| OpsCertErr::Worker(e.to_string().into()))?;
+    }
+    let engine = Rc::new(RefCell::new(Some(engine)));
 
     let db = OpsDbState::new(DEMO_TENANT_ID, kv, outbox.clone());
     db.set_now_ms((start_sec.max(0) as u64) * 1000);
     let scoped_obj = ObjHostAdapter::scoped(obj_store.clone(), &format!("tenant/{DEMO_TENANT_ID}"), false)
       .map_err(|e| OpsCertErr::Obj(e.to_string().into()))?;
     let bridge = Rc::new(MockExtBridge::new(bridge_io, db.clone(), scoped_obj));
-    let v8 = Rc::new(RefCell::new(V8Runtime::system(V8Cfg::default())));
+    let host = Rc::new(DemoHost::new(Rc::clone(&bridge)));
 
-    let cron_target = V8CronTarget {
-      v8: Rc::clone(&v8),
-      bridge: Rc::clone(&bridge),
+    let cron_target = EngineCronTarget {
+      engine: Rc::clone(&engine),
+      host: Rc::clone(&host),
       bundle_map: Rc::clone(&bundle_map),
     };
     let cron_sched = ShardCronSched::new(DEMO_EPOCH, cron_store, cron_target, err_sink.clone());
 
-    let invoker = V8TriggerInvoker {
-      v8,
-      bridge: Rc::clone(&bridge),
+    let invoker = EngineTriggerInvoker {
+      engine,
+      host,
       bundle_map,
     };
     let dispatcher = TriggerDispatcher::new(outbox, invoker, err_sink);
