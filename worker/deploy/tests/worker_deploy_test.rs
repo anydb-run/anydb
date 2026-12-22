@@ -1,12 +1,17 @@
-use std::mem::size_of;
+use std::{cell::Cell, mem::size_of, rc::Rc};
 
 use anydb_cron_sched::KvCronStore;
-use anydb_cron_spi::CronStore;
+use anydb_cron_spi::{
+  CronAction, CronErr, CronJobMeta, CronResult, CronRunRecord, CronStore,
+};
 use anydb_kv_mock::spi::MemKvStore;
-use anydb_obj_api::MemObjStore;
+use anydb_obj_api::{MemObjStore, ObjStore};
 use anydb_worker_deploy::{
   BUNDLE_SCHEMA_VER, BucketBundleBinding, BundleBinding, BundleChunk, BundleManifest, DeployErr,
-  WorkerDeployer,
+  ENCODING_IDENTITY, ENCODING_LZ4, WorkerDeployer,
+};
+use anydb_worker_spi::{
+  BundleLoader, FnPath, WorkerChunkKind, WorkerErr,
 };
 use crc32fast::Hasher;
 
@@ -16,32 +21,26 @@ fn crc_hex(data: &[u8]) -> String {
   format!("{:08x}", h.finalize())
 }
 
-#[hio::test]
-async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
-  assert!(size_of::<DeployErr>() <= 96);
-
-  let obj = MemObjStore::new();
-  let cron = KvCronStore::new(MemKvStore::new());
-  let deployer = WorkerDeployer::new(obj, cron.clone());
-
-  let entry_js = b"import { run } from './chunks/cert.js'; export default { fetch: run };".to_vec();
-  let chunk_js = b"export const run = () => new Response('ok');".to_vec();
-
-  let manifest = BundleManifest {
+fn sample_manifest(name: &str, entry_js: &[u8], chunk_js: &[u8]) -> BundleManifest {
+  BundleManifest {
     schema_ver: BUNDLE_SCHEMA_VER,
     tenant_id: 7,
-    name: String::from("ops"),
+    name: String::from(name),
     entry: String::from("index.js"),
     chunk_li: vec![
       BundleChunk {
         path: String::from("index.js"),
+        kind: WorkerChunkKind::Esm,
         size: entry_js.len(),
-        crc32: crc_hex(&entry_js),
+        crc32: crc_hex(entry_js),
+        encoding: String::from(ENCODING_IDENTITY),
       },
       BundleChunk {
         path: String::from("chunks/cert.js"),
+        kind: WorkerChunkKind::Esm,
         size: chunk_js.len(),
-        crc32: crc_hex(&chunk_js),
+        crc32: crc_hex(chunk_js),
+        encoding: String::from(ENCODING_IDENTITY),
       },
     ],
     binding_li: vec![BundleBinding {
@@ -55,23 +54,37 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
       read_only: false,
     }],
     cron_li: vec![String::from("* * * * *")],
+    compat_date: String::from("2026-01-01"),
+    compat_flag_li: vec![String::from("nodejs_compat")],
     etag: String::new(),
-  };
+  }
+}
+
+fn deploy_payloads(entry_js: &[u8], chunk_js: &[u8]) -> [(String, Vec<u8>); 2] {
+  [
+    (String::from("index.js"), entry_js.to_vec()),
+    (String::from("chunks/cert.js"), chunk_js.to_vec()),
+  ]
+}
+
+#[hio::test]
+async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
+  assert!(size_of::<DeployErr>() <= 96);
+
+  let obj = MemObjStore::new();
+  let cron = KvCronStore::new(MemKvStore::new());
+  let deployer = WorkerDeployer::new(obj.clone(), cron.clone());
+
+  let entry_js = b"import { run } from './chunks/cert.js'; export default { fetch: run };".to_vec();
+  let chunk_js = b"export const run = () => new Response('ok');".to_vec();
+  let manifest = sample_manifest("ops", &entry_js, &chunk_js);
+  let payload_li = deploy_payloads(&entry_js, &chunk_js);
 
   let deployed = deployer
-    .deploy(
-      manifest.clone(),
-      &[
-        (String::from("index.js"), entry_js.clone()),
-        (String::from("chunks/cert.js"), chunk_js.clone()),
-      ],
-      1_700_000_000,
-    )
+    .deploy(manifest.clone(), &payload_li, 1_700_000_000)
     .await
     .unwrap();
   assert!(!deployed.etag.is_empty());
-  assert_eq!(deployed.etag, manifest.compute_etag());
-
   let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
   assert_eq!(current.etag, deployed.etag);
   assert_eq!(
@@ -82,6 +95,26 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
     chunk_js
   );
   assert_eq!(cron.list_jobs(7).await.unwrap().len(), 1);
+
+  // Explicit BundleLoader carries immutable version, compat metadata, and chunk kind.
+  let bundle_path = FnPath::parse_single(7, "ops", Some(&deployed.etag)).unwrap();
+  let bundle = deployer.load_bundle(&bundle_path).await.unwrap();
+  assert_eq!(bundle.path.version.as_deref(), Some(deployed.etag.as_str()));
+  assert_eq!(bundle.compat_date.as_ref(), "2026-01-01");
+  assert_eq!(bundle.compat_flag_li.len(), 1);
+  assert_eq!(bundle.chunk_li[0].kind, WorkerChunkKind::Esm);
+  assert!(matches!(
+    deployer
+      .load_bundle(&FnPath::parse_single(7, "ops", None).unwrap())
+      .await,
+    Err(WorkerErr::InvalidPath(_))
+  ));
+  assert!(matches!(
+    deployer
+      .load_bundle(&FnPath::parse_single(7, "ops", Some("latest")).unwrap())
+      .await,
+    Err(WorkerErr::InvalidPath(_))
+  ));
 
   // Reject manifest missing entry chunk and path traversal.
   let mut bad = manifest.clone();
@@ -96,20 +129,245 @@ async fn multi_chunk_deploy_etag_pointer_and_cron_reconcile() {
   bad_bucket.bucket_li[0].prefix = String::from("certs/../leak");
   assert!(bad_bucket.validate().is_err());
 
+  // Reject missing payload, mismatched digest, and traversal in load_chunk.
+  assert!(matches!(
+    deployer
+      .deploy(
+        manifest.clone(),
+        &payload_li[..1],
+        1_700_000_001
+      )
+      .await,
+    Err(DeployErr::ChunkMismatch(_))
+  ));
+  let mut bad_crc = manifest.clone();
+  bad_crc.chunk_li[0].crc32 = String::from("deadbeef");
+  assert!(matches!(
+    deployer
+      .deploy(bad_crc, &payload_li, 1_700_000_002)
+      .await,
+    Err(DeployErr::ChunkMismatch(_))
+  ));
+  assert!(deployer
+    .load_chunk(7, "ops", &deployed.etag, "../evil.js")
+    .await
+    .is_err());
+
   // Re-deploying with two crons reconciles cleanly (replaces old job).
   let mut v2 = manifest;
   v2.cron_li = vec![String::from("*/5 * * * *"), String::from("0 * * * *")];
   let deployed_v2 = deployer
-    .deploy(
-      v2,
-      &[
-        (String::from("index.js"), entry_js),
-        (String::from("chunks/cert.js"), chunk_js),
-      ],
-      1_700_000_060,
-    )
+    .deploy(v2, &payload_li, 1_700_000_060)
     .await
     .unwrap();
   assert_ne!(deployed_v2.etag, deployed.etag);
   assert_eq!(cron.list_jobs(7).await.unwrap().len(), 2);
+}
+
+#[hio::test]
+async fn text_compression_respects_ten_percent_threshold_and_never_sniffs_binary() {
+  let obj = MemObjStore::new();
+  let cron = KvCronStore::new(MemKvStore::new());
+  let deployer = WorkerDeployer::new(obj.clone(), cron);
+
+  let compressible = vec![b'a'; 4096];
+  let tiny = b"hi".to_vec();
+  let wasm_like = vec![0_u8; 4096];
+  let manifest = BundleManifest {
+    schema_ver: BUNDLE_SCHEMA_VER,
+    tenant_id: 7,
+    name: String::from("coder"),
+    entry: String::from("index.js"),
+    chunk_li: vec![
+      BundleChunk {
+        path: String::from("index.js"),
+        kind: WorkerChunkKind::Json,
+        size: compressible.len(),
+        crc32: crc_hex(&compressible),
+        encoding: String::from(ENCODING_IDENTITY),
+      },
+      BundleChunk {
+        path: String::from("tiny.txt"),
+        kind: WorkerChunkKind::Text,
+        size: tiny.len(),
+        crc32: crc_hex(&tiny),
+        encoding: String::from(ENCODING_IDENTITY),
+      },
+      BundleChunk {
+        path: String::from("mod.wasm"),
+        kind: WorkerChunkKind::Wasm,
+        size: wasm_like.len(),
+        crc32: crc_hex(&wasm_like),
+        encoding: String::from(ENCODING_IDENTITY),
+      },
+    ],
+    binding_li: Vec::new(),
+    bucket_li: Vec::new(),
+    cron_li: Vec::new(),
+    compat_date: String::from("2026-01-01"),
+    compat_flag_li: Vec::new(),
+    etag: String::new(),
+  };
+  let payload_li = vec![
+    (String::from("index.js"), compressible.clone()),
+    (String::from("tiny.txt"), tiny.clone()),
+    (String::from("mod.wasm"), wasm_like.clone()),
+  ];
+  let deployed = deployer
+    .deploy(manifest, &payload_li, 1_700_000_000)
+    .await
+    .unwrap();
+  assert_eq!(deployed.chunk_li[0].encoding, ENCODING_LZ4);
+  assert_eq!(deployed.chunk_li[1].encoding, ENCODING_IDENTITY);
+  assert_eq!(deployed.chunk_li[2].encoding, ENCODING_IDENTITY);
+  assert_eq!(
+    deployer
+      .load_chunk(7, "coder", &deployed.etag, "index.js")
+      .await
+      .unwrap(),
+    compressible
+  );
+  assert_eq!(
+    deployer
+      .load_chunk(7, "coder", &deployed.etag, "tiny.txt")
+      .await
+      .unwrap(),
+    tiny
+  );
+  let stored_key = format!("worker/7/coder/@{}/mod.wasm", deployed.etag);
+  let stored = obj.get(&anydb_obj_api::ObjKey::parse(&stored_key).unwrap()).await.unwrap();
+  assert_eq!(stored, wasm_like);
+}
+
+#[derive(Clone)]
+struct FailCronStore {
+  inner: KvCronStore<MemKvStore>,
+  fail_upsert: Rc<Cell<bool>>,
+}
+
+impl CronStore for FailCronStore {
+  async fn upsert_job(&self, job: CronJobMeta) -> CronResult<()> {
+    if self.fail_upsert.get() {
+      return Err(CronErr::Store(Box::from("injected cron failure")));
+    }
+    self.inner.upsert_job(job).await
+  }
+
+  async fn remove_job(&self, tenant_id: u64, job_id: u64) -> CronResult<bool> {
+    self.inner.remove_job(tenant_id, job_id).await
+  }
+
+  async fn get_job(&self, tenant_id: u64, job_id: u64) -> CronResult<Option<CronJobMeta>> {
+    self.inner.get_job(tenant_id, job_id).await
+  }
+
+  async fn list_jobs(&self, tenant_id: u64) -> CronResult<Vec<CronJobMeta>> {
+    self.inner.list_jobs(tenant_id).await
+  }
+
+  async fn poll_due(&self, now_sec: i64, limit: usize) -> CronResult<Vec<CronJobMeta>> {
+    self.inner.poll_due(now_sec, limit).await
+  }
+
+  async fn advance_schedule(
+    &self,
+    tenant_id: u64,
+    job_id: u64,
+    old_fire_sec: i64,
+    next_fire_sec: i64,
+    owner_epoch: u64,
+  ) -> CronResult<()> {
+    self
+      .inner
+      .advance_schedule(tenant_id, job_id, old_fire_sec, next_fire_sec, owner_epoch)
+      .await
+  }
+
+  async fn record_run(&self, rec: CronRunRecord) -> CronResult<()> {
+    self.inner.record_run(rec).await
+  }
+
+  async fn list_runs(&self, job_id: u64, limit: usize) -> CronResult<Vec<CronRunRecord>> {
+    self.inner.list_runs(job_id, limit).await
+  }
+}
+
+#[hio::test]
+async fn interrupted_deploy_recovers_pointer_and_cron_consistency() {
+  let obj = MemObjStore::new();
+  let fail_upsert = Rc::new(Cell::new(false));
+  let cron = FailCronStore {
+    inner: KvCronStore::new(MemKvStore::new()),
+    fail_upsert: Rc::clone(&fail_upsert),
+  };
+  let deployer = WorkerDeployer::new(obj.clone(), cron.clone());
+  let entry_v1 = b"export default { fetch() { return new Response('v1'); } }".to_vec();
+  let chunk_v1 = b"export const run = () => 1;".to_vec();
+  let manifest_v1 = sample_manifest("ops", &entry_v1, &chunk_v1);
+  let payload_v1 = deploy_payloads(&entry_v1, &chunk_v1);
+  let v1 = deployer
+    .deploy(manifest_v1, &payload_v1, 1_700_000_000)
+    .await
+    .unwrap();
+
+  let entry_v2 = b"export default { fetch() { return new Response('v2'); } }".to_vec();
+  let chunk_v2 = b"export const run = () => 2;".to_vec();
+  let mut manifest_v2 = sample_manifest("ops", &entry_v2, &chunk_v2);
+  manifest_v2.cron_li = vec![String::from("*/5 * * * *")];
+  let payload_v2 = deploy_payloads(&entry_v2, &chunk_v2);
+  fail_upsert.set(true);
+  let failed = deployer
+    .deploy(manifest_v2, &payload_v2, 1_700_000_030)
+    .await;
+  assert!(matches!(failed, Err(DeployErr::Cron(_))));
+  // Pointer already advanced even though cron reconciliation was interrupted.
+  let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
+  assert_ne!(current.etag, v1.etag);
+  let v2_etag = current.etag.clone();
+  fail_upsert.set(false);
+  let recovered = deployer
+    .recover(7, "ops", 1_700_000_060)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(recovered.etag, v2_etag);
+  let jobs = cron.list_jobs(7).await.unwrap();
+  assert_eq!(jobs.len(), 1);
+  match &jobs[0].action {
+    CronAction::WorkerFn { path, .. } => {
+      assert_eq!(path.version.as_deref(), Some(v2_etag.as_str()));
+    }
+    CronAction::DbCmd { .. } => panic!("expected worker cron action"),
+  }
+}
+
+#[hio::test]
+async fn concurrent_two_version_deploy_converges_pointer_and_crons() {
+  let obj = MemObjStore::new();
+  let cron = KvCronStore::new(MemKvStore::new());
+  let deployer = WorkerDeployer::new(obj, cron.clone());
+  let entry_a = b"export default { fetch() { return new Response('a'); } }".to_vec();
+  let chunk_a = b"export const run = () => 'a';".to_vec();
+  let entry_b = b"export default { fetch() { return new Response('b'); } }".to_vec();
+  let chunk_b = b"export const run = () => 'b';".to_vec();
+  let mut manifest_a = sample_manifest("ops", &entry_a, &chunk_a);
+  manifest_a.cron_li = vec![String::from("* * * * *")];
+  let mut manifest_b = sample_manifest("ops", &entry_b, &chunk_b);
+  manifest_b.cron_li = vec![String::from("*/5 * * * *"), String::from("0 * * * *")];
+  let payload_a = deploy_payloads(&entry_a, &chunk_a);
+  let payload_b = deploy_payloads(&entry_b, &chunk_b);
+  let (res_a, res_b) = hio::join(
+    deployer.deploy(manifest_a, &payload_a, 1_700_000_000),
+    deployer.deploy(manifest_b, &payload_b, 1_700_000_010),
+  )
+  .await;
+  assert!(res_a.is_ok());
+  assert!(res_b.is_ok());
+  let current = deployer.load_current(7, "ops").await.unwrap().unwrap();
+  assert!(current.etag == res_a.unwrap().etag || current.etag == res_b.unwrap().etag);
+  let jobs = cron.list_jobs(7).await.unwrap();
+  assert!(jobs.iter().all(|job| match &job.action {
+    CronAction::WorkerFn { path, .. } => path.version.as_deref() == Some(current.etag.as_str()),
+    CronAction::DbCmd { .. } => false,
+  }));
 }

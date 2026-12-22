@@ -20,6 +20,7 @@ anydb_worker_spi.workspace = true
 crc32fast.workspace = true
 cron_tick.workspace = true
 ihash.workspace = true
+lz4_frame.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sonic-rs.workspace = true
 thiserror.workspace = true

@@ -1,11 +1,14 @@
-//! Zero-HTTP in-process trigger dispatcher with micro-batching, backoff, and loop guard.
+//! Zero-HTTP in-process trigger dispatcher with O(B) grouping, strict batching, and error ordering.
 
-use std::future::Future;
+use std::{future::Future, mem};
 
-use anydb_worker_spi::{ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome};
+use anydb_worker_spi::{
+  ErrorRecord, ErrorSink, FnPath, TriggerEvent, TriggerOutcome, TriggerSource,
+};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  error::TriggerResult,
+  error::{TriggerErr, TriggerResult},
   outbox::{OutboxItem, TriggerOutbox},
 };
 
@@ -58,6 +61,19 @@ pub struct TriggerDispatcher<O, I, E> {
   err_sink: E,
 }
 
+fn event_take(item: &mut OutboxItem) -> TriggerEvent {
+  let placeholder = TriggerEvent {
+    event_id: 0,
+    source: TriggerSource::Manual,
+    source_path: Box::from(""),
+    event_kind: Box::from(""),
+    ts: item.event.ts,
+    attempt: 0,
+    payload: Vec::new(),
+  };
+  mem::replace(&mut item.event, placeholder)
+}
+
 impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E> {
   /// Creates a dispatcher wired to outbox, in-process invoker, and summary error sink.
   pub fn new(outbox: O, invoker: I, err_sink: E) -> Self {
@@ -68,10 +84,16 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
     }
   }
 
+  /// Returns the earliest scheduled outbox timestamp for event-driven timers.
+  pub async fn next_due_ms(&self) -> TriggerResult<Option<u64>> {
+    self.outbox.next_due_ms().await
+  }
+
   /// Dispatches up to `max_inflight` ready items due at or before `now_ms`.
   ///
-  /// Ready events targeting the same [`FnPath`] are coalesced into a single
-  /// [`WorkerInvoker::invoke_trigger_batch`] call to amortize host boundary overhead.
+  /// Ready events targeting the same [`FnPath`] are grouped through an `ihash`
+  /// map in O(B) and moved into one [`WorkerInvoker::invoke_trigger_batch`]
+  /// call without cloning payloads.
   pub async fn dispatch_once(
     &self,
     now_ms: u64,
@@ -83,12 +105,15 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       ..DispatchStats::default()
     };
 
+    let mut group_idx_map: HashMap<FnPath, usize> = HashMap::new();
     let mut group_li: Vec<(FnPath, Vec<OutboxItem>)> = Vec::new();
     for item in item_li {
-      if let Some(pos) = group_li.iter().position(|(p, _)| p == &item.target_path) {
-        group_li[pos].1.push(item);
+      if let Some(&idx) = group_idx_map.get(&item.target_path) {
+        group_li[idx].1.push(item);
       } else {
+        let idx = group_li.len();
         let path = item.target_path.clone();
+        group_idx_map.insert(path.clone(), idx);
         group_li.push((path, vec![item]));
       }
     }
@@ -100,18 +125,31 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
         };
         let outcome = self.invoker.invoke_trigger(&path, &item.event).await;
         self.apply_outcome(now_ms, item, outcome, &mut stats).await?;
-      } else {
-        let event_li: Vec<TriggerEvent> = group.iter().map(|item| item.event.clone()).collect();
-        let outcome_li = self.invoker.invoke_trigger_batch(&path, &event_li).await;
-        stats.batch_call_cnt += 1;
-        let mut outcome_iter = outcome_li.into_iter();
-        for item in group {
-          let outcome = outcome_iter.next().unwrap_or_else(|| TriggerOutcome::Retry {
+        continue;
+      }
+      let mut item_li = group;
+      let mut event_li = Vec::with_capacity(item_li.len());
+      for item in &mut item_li {
+        event_li.push(event_take(item));
+      }
+      let outcome_li = self.invoker.invoke_trigger_batch(&path, &event_li).await;
+      stats.batch_call_cnt += 1;
+      let outcome_cnt = outcome_li.len();
+      let mut outcome_iter = outcome_li.into_iter();
+      for (mut item, event) in item_li.into_iter().zip(event_li) {
+        item.event = event;
+        let outcome = outcome_iter.next().unwrap_or_else(|| {
+          TriggerOutcome::Retry {
             code: Box::from("BATCH_SHORT_REPLY"),
-            msg: Box::from("invoker returned fewer outcomes than events"),
-          });
-          self.apply_outcome(now_ms, item, outcome, &mut stats).await?;
-        }
+            msg: format!(
+              "invoker returned {} outcomes for {} events",
+              outcome_cnt,
+              stats.polled
+            )
+            .into(),
+          }
+        });
+        self.apply_outcome(now_ms, item, outcome, &mut stats).await?;
       }
     }
 
@@ -127,7 +165,10 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
   ) -> TriggerResult<()> {
     let (retryable, err_code, err_msg) = match outcome {
       TriggerOutcome::Ack => {
-        self.outbox.ack(&item).await?;
+        if let Err(err) = self.outbox.ack(&item).await {
+          self.outbox.release(&item);
+          return Err(err);
+        }
         stats.delivered += 1;
         return Ok(());
       }
@@ -139,31 +180,48 @@ impl<O: TriggerOutbox, I: WorkerInvoker, E: ErrorSink> TriggerDispatcher<O, I, E
       let shift = item.event.attempt.saturating_sub(1).min(10);
       let delay = item.base_backoff_ms.saturating_mul(1_u64 << shift);
       let next_ms = now_ms.saturating_add(delay);
-      self
+      if let Err(err) = self
         .outbox
         .reschedule(&item, next_ms, item.event.attempt + 1)
-        .await?;
-      stats.retried += 1;
-    } else {
-      self.outbox.ack(&item).await?;
-      stats.terminal_failed += 1;
-      if item.is_alert_rule {
-        stats.alert_loop_suppressed += 1;
-      } else {
-        let _ = self
-          .err_sink
-          .record_error(ErrorRecord {
-            event_id: item.event.event_id,
-            tenant_id: item.tenant_id,
-            target_path: format!("/{}", item.target_path.module).into(),
-            err_code,
-            err_msg,
-            ts: item.event.ts,
-            attempt: item.event.attempt,
-          })
-          .await;
+        .await
+      {
+        self.outbox.release(&item);
+        return Err(err);
       }
+      stats.retried += 1;
+      return Ok(());
     }
+
+    if item.is_alert_rule {
+      if let Err(err) = self.outbox.ack(&item).await {
+        self.outbox.release(&item);
+        return Err(err);
+      }
+      stats.terminal_failed += 1;
+      stats.alert_loop_suppressed += 1;
+      return Ok(());
+    }
+
+    let rec = ErrorRecord {
+      event_id: item.event.event_id,
+      tenant_id: item.tenant_id,
+      target_path: format!("/{}", item.target_path.module).into(),
+      err_code,
+      err_msg,
+      ts: item.event.ts,
+      attempt: item.event.attempt,
+    };
+    if let Err(err) = self.err_sink.record_error(rec).await {
+      self.outbox.release(&item);
+      return Err(TriggerErr::Store(
+        format!("error sink write failed: {err}").into(),
+      ));
+    }
+    if let Err(err) = self.outbox.ack(&item).await {
+      self.outbox.release(&item);
+      return Err(err);
+    }
+    stats.terminal_failed += 1;
     Ok(())
   }
 }

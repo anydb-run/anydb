@@ -96,10 +96,7 @@ const businessRun = async (db) => {
       await tx_db.prepare('UPDATE t SET v = 3').run()
       return 'tx-ok'
     }),
-    exec = await db.exec('UPDATE t SET v = 4'),
-    tag = (await tagCreate(db)`SELECT $1::text AS echo, $2::bytea AS bin`?.bind)
-      ? null
-      : null
+    exec = await db.exec('UPDATE t SET v = 4')
   return {
     all_echo: all.results[0].echo,
     all_bin: Array.from(all.results[0].bin),

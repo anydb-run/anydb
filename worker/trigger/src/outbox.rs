@@ -1,10 +1,15 @@
 //! Transactional outbox contract and `KvStore`-backed ordered implementation.
 
-use std::future::Future;
+use std::{
+  cell::RefCell,
+  future::Future,
+  rc::Rc,
+};
 
 use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_worker_spi::{FnPath, TriggerEvent, TriggerSource};
 use hlc_clock::HlcTs;
+use ihash::{HashSet, HashSetExt};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{TriggerErr, TriggerResult};
@@ -146,6 +151,19 @@ pub trait TriggerOutbox {
     limit: usize,
   ) -> impl Future<Output = TriggerResult<Vec<OutboxItem>>>;
 
+  /// Idempotently claims an event identifier before delivery; returns `true` when newly claimed.
+  fn claim(&self, _item: &OutboxItem) -> TriggerResult<bool> {
+    Ok(true)
+  }
+
+  /// Releases a claimed event identifier after a retryable or failed terminal attempt.
+  fn release(&self, _item: &OutboxItem) {}
+
+  /// Returns the earliest scheduled delivery timestamp still pending, if any.
+  fn next_due_ms(&self) -> impl Future<Output = TriggerResult<Option<u64>>> {
+    async move { Ok(None) }
+  }
+
   /// Deletes a completed or terminally failed outbox item.
   fn ack(&self, item: &OutboxItem) -> impl Future<Output = TriggerResult<()>>;
 
@@ -162,12 +180,16 @@ pub trait TriggerOutbox {
 #[derive(Clone)]
 pub struct KvTriggerOutbox<S> {
   store: S,
+  claimed: Rc<RefCell<HashSet<u64>>>,
 }
 
 impl<S: KvStore> KvTriggerOutbox<S> {
   /// Wraps a shard `KvStore` handle.
   pub fn new(store: S) -> Self {
-    Self { store }
+    Self {
+      store,
+      claimed: Rc::new(RefCell::new(HashSet::new())),
+    }
   }
 }
 
@@ -191,9 +213,33 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
       .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
     let mut out = Vec::with_capacity(pair_li.len());
     for pair in pair_li {
-      out.push(decode_item(&pair.val)?);
+      let item = decode_item(&pair.val)?;
+      if self.claim(&item)? {
+        out.push(item);
+      }
     }
     Ok(out)
+  }
+
+  fn claim(&self, item: &OutboxItem) -> TriggerResult<bool> {
+    Ok(self.claimed.borrow_mut().insert(item.event.event_id))
+  }
+
+  fn release(&self, item: &OutboxItem) {
+    self.claimed.borrow_mut().remove(&item.event.event_id);
+  }
+
+  async fn next_due_ms(&self) -> TriggerResult<Option<u64>> {
+    let range = KeyRange::forward(OUTBOX_PREFIX.as_bytes(), OUTBOX_END.as_bytes(), 1);
+    let pair_li = self
+      .store
+      .scan(&range, None, None)
+      .await
+      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+    match pair_li.first() {
+      Some(pair) => Ok(Some(decode_item(&pair.val)?.next_attempt_ms)),
+      None => Ok(None),
+    }
   }
 
   async fn ack(&self, item: &OutboxItem) -> TriggerResult<()> {
@@ -236,7 +282,8 @@ impl<S: KvStore> TriggerOutbox for KvTriggerOutbox<S> {
       .store
       .write_batch(&ops, None)
       .await
-      .map(|_| ())
-      .map_err(|e| TriggerErr::Store(e.to_string().into()))
+      .map_err(|e| TriggerErr::Store(e.to_string().into()))?;
+    self.release(item);
+    Ok(())
   }
 }

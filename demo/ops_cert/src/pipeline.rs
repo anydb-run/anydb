@@ -67,7 +67,7 @@ fn load_bundle_from_obj(
       .map_err(|e| OpsCertErr::Deploy(e.to_string().into()))?;
     chunk_li.push(WorkerChunk {
       path: Box::from(chunk.path.as_str()),
-      kind: WorkerChunkKind::Esm,
+      kind: chunk.kind,
       data,
     });
   }
@@ -224,8 +224,10 @@ impl OpsCertDemo {
         entry: String::from("index.js"),
         chunk_li: vec![BundleChunk {
           path: String::from("index.js"),
+          kind: WorkerChunkKind::Esm,
           size: bytes.len(),
           crc32: String::new(),
+          encoding: String::new(),
         }],
         binding_li: vec![BundleBinding {
           binding: String::from("OPS"),
@@ -238,6 +240,8 @@ impl OpsCertDemo {
           read_only: false,
         }],
         cron_li,
+        compat_date: String::from("2026-01-01"),
+        compat_flag_li: Vec::new(),
         etag: String::new(),
       };
       io.block_on(deployer.deploy(manifest, &[(String::from("index.js"), bytes)], start_sec))
