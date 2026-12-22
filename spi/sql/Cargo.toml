@@ -1,0 +1,19 @@
+[package]
+name = "anydb_spi_sql"
+description = "SQL dialect policy, parser, routine host, trigger, and logical replication SPI contracts for anydb"
+keywords = ["anydb", "sql", "dialect", "spi", "replication"]
+categories = ["database-implementations", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_rel.workspace = true
+anydb_spi_type.workspace = true
+thiserror.workspace = true

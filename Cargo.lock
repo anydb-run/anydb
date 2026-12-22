@@ -863,12 +863,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_mock_net"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_net",
+ "anydb_spi_type",
+ "hio_buf",
+ "hio_exec",
+ "hio_sync",
+]
+
+[[package]]
 name = "anydb_mock_obj"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_obj",
  "hio",
  "ihash",
+]
+
+[[package]]
+name = "anydb_mock_plugin"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_plugin",
+ "anydb_spi_type",
+ "hio_exec",
+ "hio_sync",
+ "ihash",
+]
+
+[[package]]
+name = "anydb_mock_proto"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_net",
+ "anydb_spi_proto",
+ "anydb_spi_rel",
+ "anydb_spi_type",
+ "hio_exec",
 ]
 
 [[package]]
@@ -881,6 +914,17 @@ dependencies = [
  "anydb_spi_type",
  "hio_exec",
  "hlc_clock",
+ "ihash",
+]
+
+[[package]]
+name = "anydb_mock_sql"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_rel",
+ "anydb_spi_sql",
+ "anydb_spi_type",
+ "hio_exec",
  "ihash",
 ]
 
@@ -1448,6 +1492,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_spi_net"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "hio_buf",
+ "hio_sync",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_spi_obj"
 version = "0.1.0"
 dependencies = [
@@ -1458,10 +1512,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_spi_plugin"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "hio_sync",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_proto"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_net",
+ "anydb_spi_rel",
+ "anydb_spi_type",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_spi_rel"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_kv",
+ "anydb_spi_type",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_sql"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_rel",
  "anydb_spi_type",
  "thiserror",
 ]

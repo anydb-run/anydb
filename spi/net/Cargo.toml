@@ -1,0 +1,20 @@
+[package]
+name = "anydb_spi_net"
+description = "Per-core transport stream, frame codec, idle session, and TLS reload SPI contracts for anydb"
+keywords = ["anydb", "net", "spi", "tls", "protocol"]
+categories = ["database-implementations", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_type.workspace = true
+hio_buf.workspace = true
+hio_sync.workspace = true
+thiserror.workspace = true

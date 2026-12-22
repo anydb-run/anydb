@@ -1,0 +1,19 @@
+[package]
+name = "anydb_spi_plugin"
+description = "Zero-cycle plugin manifest, host, catalog view, and factory SPI contracts for anydb"
+keywords = ["anydb", "plugin", "extension", "spi"]
+categories = ["database-implementations", "asynchronous"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_spi_type.workspace = true
+hio_sync.workspace = true
+thiserror.workspace = true
