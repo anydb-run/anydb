@@ -46,15 +46,15 @@ async function scanTick(env, nowSec) {
     'UPDATE cert.push_job SET state = 1, state_ts = $1, expire_ts = $2 WHERE state = 9 AND expire_ts <= $1'
   ).bind(nowSec, nowSec + JOB_TIMEOUT_SEC).run();
 
-  const domRows = (await env.OPS.prepare(
+  const domRows = await env.OPS.prepare(
     'SELECT id, domain, dns_provider, dns_cred_ref, active FROM cert.domain WHERE active = 1'
-  ).all()).results;
-  const certRows = (await env.OPS.prepare(
+  ).raw();
+  const certRows = await env.OPS.prepare(
     'SELECT domain_id, crt_pem, key_pem, expire_ts, update_ts FROM cert.cert'
-  ).all()).results;
-  const jobRows = (await env.OPS.prepare(
+  ).raw();
+  const jobRows = await env.OPS.prepare(
     'SELECT domain_id, state, state_ts, expire_ts, retry, order_url, finalize_url, cert_url, err FROM cert.job'
-  ).all()).results;
+  ).raw();
 
   const certExp = new Map();
   for (const r of certRows) certExp.set(Number(r[0]), Number(r[3]));
@@ -147,7 +147,7 @@ function hex(buf) {
 
 async function signHmac(secret, payload) {
   const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC' });
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
   return hex(sig);
 }
@@ -164,9 +164,14 @@ async function pushServerTcp(endpoint, domain, crtPem) {
   const port = Number(parts[1] || '443');
   const sock = connect({ hostname: host, port }, { secureTransport: 'on' });
   const payload = JSON.stringify({ domain, pem_len: crtPem.length, crt_pem: crtPem });
-  const replyBuf = await sock.sendAndRecv(payload);
+  const writer = sock.writable.getWriter();
+  await writer.write(new TextEncoder().encode(payload));
+  writer.releaseLock();
+  const reader = sock.readable.getReader();
+  const chunk = await reader.read();
+  reader.releaseLock();
   await sock.close();
-  const reply = new TextDecoder().decode(new Uint8Array(replyBuf));
+  const reply = new TextDecoder().decode(chunk.value || new Uint8Array());
   if (!reply.startsWith('ACK:')) {
     throw new Error('tcp bad ack: ' + reply);
   }
@@ -196,9 +201,9 @@ export default {
     const nowSec = Math.floor(Number(ev.tsMs || 0) / 1000);
     const maxRetry = Number(env.PUSH_MAX_RETRY || '3');
 
-    const certRows = (await env.OPS.prepare(
+    const certRows = await env.OPS.prepare(
       'SELECT domain_id, crt_pem, key_pem, expire_ts, update_ts FROM cert.cert WHERE domain_id = $1'
-    ).bind(domId).all()).results;
+    ).bind(domId).raw();
     if (certRows.length === 0) {
       return { status: 'reject', code: 'NO_CERT', msg: 'cert missing for domain_id=' + domId };
     }
@@ -206,9 +211,9 @@ export default {
     const keyPem = String(certRows[0][2]);
     const certTs = Number(certRows[0][4]);
 
-    const domRows = (await env.OPS.prepare(
+    const domRows = await env.OPS.prepare(
       'SELECT id, domain, dns_provider, dns_cred_ref, active FROM cert.domain WHERE active = 1'
-    ).all()).results;
+    ).raw();
     const domHit = domRows.find((r) => Number(r[0]) === domId);
     const domain = domHit ? String(domHit[1]) : ('dom-' + domId);
 
@@ -216,9 +221,9 @@ export default {
     const r2Obj = await env.CERTS.get('cert/' + domain + '.pem');
     const finalPem = r2Obj && typeof r2Obj.text === 'function' ? await r2Obj.text() : crtPem;
 
-    const targetRows = (await env.OPS.prepare(
+    const targetRows = await env.OPS.prepare(
       'SELECT id, domain_id, kind, endpoint, cred_ref, active FROM cert.target WHERE domain_id = $1 AND active = 1'
-    ).bind(domId).all()).results;
+    ).bind(domId).raw();
 
     let needRetry = false;
     let terminal = false;
@@ -229,9 +234,9 @@ export default {
       const kind = String(tgt[2]);
       const endpoint = String(tgt[3]);
 
-      const pRows = (await env.OPS.prepare(
+      const pRows = await env.OPS.prepare(
         'SELECT target_id, domain_id, cert_ts, state, state_ts, expire_ts, retry, err FROM cert.push_job WHERE target_id = $1'
-      ).bind(targetId).all()).results;
+      ).bind(targetId).raw();
 
       let state = PUSH_BIND;
       let retry = 0;
@@ -291,9 +296,9 @@ export default {
   async trigger(ev, env) {
     const data = ev.json();
     const errId = Number(data.err_id);
-    const rows = (await env.OPS.prepare(
+    const rows = await env.OPS.prepare(
       'SELECT id, module, biz_key, err_code, err_msg, retry, occurred_ts, alert_sent FROM ops.err_log WHERE id = $1'
-    ).bind(errId).all()).results;
+    ).bind(errId).raw();
     if (rows.length === 0) return { status: 'ack' };
     const r = rows[0];
     if (Number(r[7]) === 1) return { status: 'ack' };
