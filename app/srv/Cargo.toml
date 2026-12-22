@@ -38,7 +38,7 @@ pgvector = ["anydb/pgvector", "anydb_plugin/pgvector"]
 hstore = ["anydb/hstore", "anydb_plugin/hstore"]
 pgext = ["anydb/pgext", "anydb_plugin/pgext"]
 worker_workerd = ["dep:anydb_worker_workerd", "dep:anydb_worker_spi"]
-worker_mock = []
+worker_mock = ["dep:anydb_worker_spi"]
 
 [[bin]]
 name = "anydbd"

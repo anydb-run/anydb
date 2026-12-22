@@ -32,3 +32,132 @@ where
 {
   WorkerdEngine::new(host, memory_budget, max_workers)
 }
+
+/// Minimal `!Send` worker engine used when `worker_workerd` is disabled.
+#[cfg(feature = "worker_mock")]
+struct MockEntry {
+  tenant_id: u64,
+  module: Box<str>,
+  version: Box<str>,
+  weight_byte: usize,
+}
+
+#[cfg(feature = "worker_mock")]
+pub struct MockWorkerEngine {
+  cached_li: Vec<MockEntry>,
+  budget_byte: usize,
+  evict_cnt: u64,
+  call_cnt: u64,
+}
+
+#[cfg(feature = "worker_mock")]
+impl Default for MockWorkerEngine {
+  fn default() -> Self {
+    Self {
+      cached_li: Vec::new(),
+      budget_byte: 64 * 1024 * 1024,
+      evict_cnt: 0,
+      call_cnt: 0,
+    }
+  }
+}
+
+#[cfg(feature = "worker_mock")]
+impl MockWorkerEngine {
+  /// Creates an empty mock engine.
+  pub fn new() -> Self {
+    Self::default()
+  }
+}
+
+#[cfg(feature = "worker_mock")]
+impl anydb_worker_spi::WorkerEngine for MockWorkerEngine {
+  fn preload(&mut self, bundle: &anydb_worker_spi::WorkerBundle) -> anydb_worker_spi::WorkerResult<()> {
+    let version = bundle
+      .path
+      .version
+      .as_deref()
+      .ok_or_else(|| anydb_worker_spi::WorkerErr::Bundle(Box::from("missing bundle version")))?;
+    let tenant_id = bundle.path.tenant_id;
+    if self
+      .cached_li
+      .iter()
+      .any(|entry| {
+        entry.tenant_id == tenant_id
+          && entry.module.as_ref() == bundle.path.module.as_ref()
+          && entry.version.as_ref() == version
+      })
+    {
+      return Ok(());
+    }
+    self.cached_li.push(MockEntry {
+      tenant_id,
+      module: bundle.path.module.clone(),
+      version: Box::from(version),
+      weight_byte: usize::try_from(bundle.estimated_weight_byte()).unwrap_or(usize::MAX),
+    });
+    Ok(())
+  }
+
+  fn evict(&mut self, tenant_id: u64, module: &str) -> usize {
+    let before = self.cached_li.len();
+    self
+      .cached_li
+      .retain(|entry| !(entry.tenant_id == tenant_id && entry.module.as_ref() == module));
+    let removed = before - self.cached_li.len();
+    self.evict_cnt += removed as u64;
+    removed
+  }
+
+  fn set_mem_budget(&mut self, budget_byte: usize) {
+    self.budget_byte = budget_byte;
+  }
+
+  fn stats(&self) -> anydb_worker_spi::EngineStats {
+    anydb_worker_spi::EngineStats {
+      cached_bundle_cnt: self.cached_li.len(),
+      cached_byte: self.cached_li.iter().map(|entry| entry.weight_byte).sum(),
+      budget_byte: self.budget_byte,
+      evict_cnt: self.evict_cnt,
+      call_cnt: self.call_cnt,
+    }
+  }
+
+  async fn call_fetch<H: anydb_worker_spi::WorkerHost>(
+    &mut self,
+    _bundle: &anydb_worker_spi::WorkerBundle,
+    _req: anydb_worker_spi::WorkerReq,
+    _host: &H,
+  ) -> anydb_worker_spi::WorkerResult<anydb_worker_spi::WorkerRes> {
+    self.call_cnt += 1;
+    Err(anydb_worker_spi::WorkerErr::Engine(Box::from(
+      "worker_mock does not execute bundles",
+    )))
+  }
+
+  async fn call_scheduled<H: anydb_worker_spi::WorkerHost>(
+    &mut self,
+    _bundle: &anydb_worker_spi::WorkerBundle,
+    _event: &anydb_worker_spi::ScheduledEvent,
+    _host: &H,
+  ) -> anydb_worker_spi::WorkerResult<()> {
+    self.call_cnt += 1;
+    Ok(())
+  }
+
+  async fn call_trigger_batch<H: anydb_worker_spi::WorkerHost>(
+    &mut self,
+    _bundle: &anydb_worker_spi::WorkerBundle,
+    event_li: &[anydb_worker_spi::TriggerEvent],
+    _host: &H,
+  ) -> anydb_worker_spi::WorkerResult<Vec<anydb_worker_spi::TriggerOutcome>> {
+    self.call_cnt += 1;
+    Ok(vec![anydb_worker_spi::TriggerOutcome::Ack; event_li.len()])
+  }
+}
+
+/// Creates a mock engine when the `worker_mock` feature is enabled.
+#[cfg(feature = "worker_mock")]
+pub fn new_mock_engine() -> MockWorkerEngine {
+  MockWorkerEngine::new()
+}
