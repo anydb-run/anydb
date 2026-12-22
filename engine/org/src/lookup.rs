@@ -6,7 +6,7 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, OrgId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
-use byte_wild::sql_like_match_ascii_ci;
+use byte_wild::like_match_ci;
 use hipstr::LocalHipStr;
 use mapped_cidr::CidrNet;
 
@@ -100,7 +100,9 @@ impl AuthLookup {
         Some(net) => address
           .get_or_init(|| host.parse().ok())
           .is_some_and(|ip| net.contains(ip)),
-        None => sql_like_match_ascii_ci(pattern.as_bytes(), host.as_bytes()),
+        // Only a real match admits the host, so a malformed pattern (a
+        // dangling escape) restricts the role instead of widening it.
+        None => like_match_ci(pattern, host) == Ok(true),
       }
     })?;
     Some(match &acl.credential {

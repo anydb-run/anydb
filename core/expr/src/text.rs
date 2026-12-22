@@ -1,10 +1,10 @@
 //! Allocation-light text primitives shared by casts and built-ins.
 //!
-//! Substring search uses `memchr::memmem`; `LIKE`/`ILIKE` use a single-pass
-//! backtracking matcher with no intermediate pattern array. Number formatting
-//! goes through `itoa` and `zmij` instead of `format!`.
+//! Substring search uses `memchr::memmem`; `LIKE`/`ILIKE` use `byte_wild`.
+//! Number formatting goes through `itoa` and `zmij` instead of `format!`.
 
 use anydb_base::{Datum, write_date, write_time, write_time_tz};
+use byte_wild::Fold;
 use itoa::Buffer as ItoaBuffer;
 use memchr::memmem;
 use zmij::Buffer as ZmijBuffer;
@@ -13,48 +13,6 @@ use crate::error::{Error, Result};
 
 /// Upper bound on one text value produced by a built-in.
 pub(crate) const MAX_RESULT: usize = 1 << 24;
-
-/// A parsed `LIKE` pattern atom.
-enum Pat {
-  /// `%`, zero or more characters.
-  Any,
-  /// `_`, exactly one character.
-  One,
-  /// A literal character.
-  Lit(char),
-}
-
-/// Reads the character starting at byte `index`.
-#[inline]
-fn char_at(text: &str, index: usize) -> Option<(char, usize)> {
-  text[index..]
-    .chars()
-    .next()
-    .map(|ch| (ch, index + ch.len_utf8()))
-}
-
-/// Parses the next pattern atom, honouring the configured escape character.
-///
-/// The escape test runs before the wildcard tests, so `ESCAPE '%'` and
-/// `ESCAPE '_'` keep their literal meaning. A dangling escape is an error.
-fn pat_step(pattern: &str, index: usize, escape: Option<char>) -> Result<Option<(Pat, usize)>> {
-  let Some((ch, next)) = char_at(pattern, index) else {
-    return Ok(None);
-  };
-  if escape == Some(ch) {
-    return match char_at(pattern, next) {
-      Some((literal, after)) => Ok(Some((Pat::Lit(literal), after))),
-      None => Err(Error::InvalidArgument(
-        "LIKE pattern must not end with escape character",
-      )),
-    };
-  }
-  Ok(Some(match ch {
-    '%' => (Pat::Any, next),
-    '_' => (Pat::One, next),
-    _ => (Pat::Lit(ch), next),
-  }))
-}
 
 /// Matches `text` against a SQL `LIKE` pattern with `\` as the escape char.
 pub(crate) fn like_match(text: &str, pattern: &str) -> Result<bool> {
@@ -129,59 +87,8 @@ pub(crate) fn similar_to_regex(pattern: &str) -> String {
 
 /// Matches `text` against a SQL `LIKE` pattern with an explicit escape char.
 pub(crate) fn like_match_with(text: &str, pattern: &str, escape: Option<char>) -> Result<bool> {
-  // Fast path: a pattern without wildcards is plain equality.
-  if !pattern.contains(['%', '_']) && escape.is_none_or(|ch| !pattern.contains(ch)) {
-    return Ok(text == pattern);
-  }
-  let mut text_index = 0;
-  let mut pat_index = 0;
-  let mut star: Option<(usize, usize)> = None;
-  while text_index < text.len() {
-    let step = pat_step(pattern, pat_index, escape)?;
-    match step {
-      Some((Pat::Any, next)) => {
-        star = Some((next, text_index));
-        pat_index = next;
-        continue;
-      }
-      Some((Pat::One, next)) => {
-        if let Some((_, after)) = char_at(text, text_index) {
-          text_index = after;
-          pat_index = next;
-          continue;
-        }
-      }
-      Some((Pat::Lit(literal), next)) => {
-        if let Some((found, after)) = char_at(text, text_index)
-          && found == literal
-        {
-          text_index = after;
-          pat_index = next;
-          continue;
-        }
-      }
-      // The pattern ended but text remains: fall through to backtracking so a
-      // trailing `%` can still absorb the rest, and a pattern without one
-      // fails instead of matching a prefix.
-      None => {}
-    }
-    let Some((star_pat, star_text)) = star else {
-      return Ok(false);
-    };
-    let Some((_, after)) = char_at(text, star_text) else {
-      return Ok(false);
-    };
-    star = Some((star_pat, after));
-    text_index = after;
-    pat_index = star_pat;
-  }
-  loop {
-    match pat_step(pattern, pat_index, escape)? {
-      Some((Pat::Any, next)) => pat_index = next,
-      Some(_) => return Ok(false),
-      None => return Ok(true),
-    }
-  }
+  byte_wild::like_match_with(pattern, text, escape, Fold::None)
+    .map_err(|_| Error::InvalidArgument("LIKE pattern must not end with escape character"))
 }
 
 /// Case-insensitive `LIKE`; both sides are case folded first.

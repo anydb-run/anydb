@@ -85,6 +85,7 @@ fn host_rules_match_networks_and_escaped_patterns() -> TestResult {
     (r"a\_b", "axb", false),
     (r"a\%b", "a%b", true),
     (r"a\%b", "axb", false),
+    ("127.0.0.\\", "127.0.0.1", false),
   ] {
     lookup.acl_li = ["203.0.113.0/24", pattern]
       .map(|pat| AclRecord {
