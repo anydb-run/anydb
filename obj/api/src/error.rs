@@ -4,7 +4,7 @@ use std::io::Error as StdIoError;
 
 use thiserror::Error;
 
-use crate::types::Epoch;
+use crate::{checksum::ChecksumAlg, types::Epoch};
 
 /// Failures produced by object storage operations.
 #[derive(Debug, Error)]
@@ -53,6 +53,20 @@ pub enum ObjErr {
     expected: u32,
     /// Checksum computed from bytes read back.
     actual: u32,
+  },
+  /// Checksum algorithm tag did not match the expected algorithm.
+  #[error("checksum algorithm mismatch: expected {expected}, actual {actual}")]
+  ChecksumAlgMismatch {
+    /// Algorithm required by the reader or wire contract.
+    expected: ChecksumAlg,
+    /// Algorithm tag carried by the payload or metadata.
+    actual: ChecksumAlg,
+  },
+  /// Encoded checksum algorithm tag is unknown or reserved.
+  #[error("unknown checksum algorithm tag: {tag}")]
+  UnknownChecksumAlg {
+    /// Unrecognized algorithm tag byte.
+    tag: u8,
   },
   /// Underlying filesystem or network I/O error.
   #[error("object io error: {0}")]

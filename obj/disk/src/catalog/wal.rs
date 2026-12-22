@@ -1,4 +1,4 @@
-//! CRC32-framed unified commit WAL (`catalog.wal`) for object publishes, tombstones, and fences.
+//! CRC32C-framed unified commit WAL (`catalog.wal`) for object publishes, tombstones, and fences.
 
 use std::{
   fs::OpenOptions,
@@ -6,19 +6,18 @@ use std::{
   path::Path,
 };
 
-use anydb_obj_api::{ObjErr, ObjResult};
+use anydb_obj_api::{ChecksumAlg, ChecksumHasher, ObjErr, ObjResult};
 use hio::fs::open_opt;
 
 use crate::{
-  catalog::CommitRecord,
-  format::crc32,
+  catalog::{CommitOp, CommitRecord},
   store::SyncPolicy,
 };
 
 /// Magic prefix identifying a unified catalog WAL frame.
 const WAL_MAGIC: [u8; 4] = *b"CWAL";
-/// WAL frame format version byte.
-const WAL_VERSION: u8 = 1;
+/// WAL frame format version byte (v2 adds explicit checksum algorithm tags).
+const WAL_VERSION: u8 = 2;
 /// Reserved flags byte.
 const WAL_FLAGS: u8 = 0;
 /// Fixed header byte length (`magic + ver + flags + len + crc32`).
@@ -36,15 +35,14 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
 }
 
 fn frame_checksum(len: u32, payload: &[u8]) -> u32 {
-  let mut buf = Vec::with_capacity(2 + 4 + payload.len());
-  buf.push(WAL_VERSION);
-  buf.push(WAL_FLAGS);
-  buf.extend_from_slice(&len.to_le_bytes());
-  buf.extend_from_slice(payload);
-  crc32(&buf)
+  let mut h = ChecksumHasher::new(ChecksumAlg::Crc32c);
+  h.update(&[WAL_VERSION, WAL_FLAGS]);
+  h.update(&len.to_le_bytes());
+  h.update(payload);
+  h.finalize().value
 }
 
-/// Encodes one [`CommitRecord`] into a CRC32-protected WAL frame.
+/// Encodes one [`CommitRecord`] into a CRC32C-protected WAL frame.
 pub(crate) fn encode_wal_frame(rec: &CommitRecord) -> ObjResult<Vec<u8>> {
   let payload = icode::encode(rec);
   if payload.len() > MAX_WAL_FRAME {
@@ -122,6 +120,9 @@ fn decode_one_frame(bytes: &[u8]) -> ObjResult<FrameDecodeOut> {
     expected: want_crc,
     actual: 0,
   })?;
+  if let CommitOp::Publish { checksum_alg, .. } = &record.op {
+    let _ = ChecksumAlg::from_tag(*checksum_alg)?;
+  }
   Ok(FrameDecodeOut::Ok {
     record,
     consumed: end,

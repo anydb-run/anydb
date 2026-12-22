@@ -1,6 +1,6 @@
 //! Configuration, placement metadata, and preflight ticket types for EC pools.
 
-use anydb_obj_api::{Epoch, PoolId, SetId};
+use anydb_obj_api::{Checksum, Epoch, PoolId, SetId};
 use anydb_obj_ec::EcProfile;
 
 /// Single storage drive participating in an erasure set.
@@ -56,8 +56,8 @@ pub struct ObjLocator {
   pub set_id: SetId,
   /// Original unpadded payload length in bytes.
   pub orig_len: u64,
-  /// CRC32C checksum over the full original payload.
-  pub crc32c: u32,
+  /// Algorithm-tagged checksum over the full original payload.
+  pub checksum: Checksum,
   /// Fencing epoch recorded with the write.
   pub epoch: Epoch,
   /// Monotonic object version assigned by the pool cluster.

@@ -2,7 +2,10 @@
 
 use std::io::Error as StdIoError;
 
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, PutMode};
+use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult, PutMode};
+
+/// Wire format version for object RPC messages (v2 adds explicit checksum algorithm tags).
+pub const OBJ_WIRE_VERSION: u16 = 2;
 
 /// Service identifier for peer object-storage RPCs.
 pub const SVC_OBJ: u32 = 0x10;
@@ -50,6 +53,8 @@ pub const ERR_PAYLOAD_TOO_LARGE: u16 = 9;
 pub const ERR_PROTOCOL: u16 = 10;
 pub const ERR_CANCELLED: u16 = 11;
 pub const ERR_BACKEND: u16 = 12;
+pub const ERR_CHECKSUM_ALG_MISMATCH: u16 = 13;
+pub const ERR_UNKNOWN_CHECKSUM_ALG: u16 = 14;
 
 fn encode_mode_fields(mode: &PutMode) -> (u8, String, u64) {
   match mode {
@@ -73,24 +78,48 @@ fn decode_mode_fields(tag: u8, fence_scope: &str, fence_epoch: u64) -> ObjResult
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct PutReq {
+  pub wire_ver: u16,
   pub key: String,
   pub data: Vec<u8>,
   /// `0 = Overwrite`, `1 = IfAbsent`, `2 = Fence`.
   pub mode: u8,
   pub fence_scope: String,
   pub fence_epoch: u64,
+  pub checksum_alg: u8,
+  pub checksum_val: u32,
 }
 
 impl PutReq {
   pub fn from_args(key: &ObjKey, data: &[u8], mode: &PutMode) -> Self {
+    Self::from_args_with_checksum(key, data, mode, Checksum::crc32c(data))
+  }
+
+  pub fn from_args_with_checksum(
+    key: &ObjKey,
+    data: &[u8],
+    mode: &PutMode,
+    checksum: Checksum,
+  ) -> Self {
     let (m, fence_scope, fence_epoch) = encode_mode_fields(mode);
     Self {
+      wire_ver: OBJ_WIRE_VERSION,
       key: key.as_str().to_owned(),
       data: data.to_vec(),
       mode: m,
       fence_scope,
       fence_epoch,
+      checksum_alg: checksum.alg.tag(),
+      checksum_val: checksum.value,
     }
+  }
+
+  /// Validates wire version, checksum algorithm tag, and payload digest before publishing.
+  pub fn validate_wire_and_checksum(&self) -> ObjResult<Checksum> {
+    validate_wire_version(self.wire_ver)?;
+    let alg = ChecksumAlg::from_tag(self.checksum_alg)?;
+    let checksum = Checksum::new(alg, self.checksum_val);
+    checksum.verify(&self.data)?;
+    Ok(checksum)
   }
 
   /// Strictly decodes `mode`, rejecting unknown tags without defaulting.
@@ -99,12 +128,23 @@ impl PutReq {
   }
 }
 
+fn validate_wire_version(ver: u16) -> ObjResult<()> {
+  if ver != OBJ_WIRE_VERSION {
+    return Err(ObjErr::Protocol(
+      format!("unsupported obj wire version {ver}, expected {OBJ_WIRE_VERSION}").into(),
+    ));
+  }
+  Ok(())
+}
+
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct MetaMsg {
+  pub wire_ver: u16,
   pub key: String,
   pub size_byte: u64,
   pub etag: u64,
-  pub crc32c: u32,
+  pub checksum_alg: u8,
+  pub checksum_val: u32,
   pub epoch: u64,
   pub version: u64,
 }
@@ -112,21 +152,25 @@ pub struct MetaMsg {
 impl MetaMsg {
   pub fn from_meta(m: &ObjMeta) -> Self {
     Self {
+      wire_ver: OBJ_WIRE_VERSION,
       key: m.key.as_str().to_owned(),
       size_byte: m.size_byte,
       etag: m.etag,
-      crc32c: m.crc32c,
+      checksum_alg: m.checksum.alg.tag(),
+      checksum_val: m.checksum.value,
       epoch: m.epoch.0,
       version: m.version,
     }
   }
 
   pub fn into_meta(self) -> ObjResult<ObjMeta> {
+    validate_wire_version(self.wire_ver)?;
+    let alg = ChecksumAlg::from_tag(self.checksum_alg)?;
     Ok(ObjMeta {
       key: ObjKey::parse(&self.key)?,
       size_byte: self.size_byte,
       etag: self.etag,
-      crc32c: self.crc32c,
+      checksum: Checksum::new(alg, self.checksum_val),
       epoch: Epoch(self.epoch),
       version: self.version,
     })
@@ -193,25 +237,40 @@ pub struct FenceResp {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct PutStreamInitMsg {
+  pub wire_ver: u16,
   pub key: String,
   pub mode: u8,
   pub fence_scope: String,
   pub fence_epoch: u64,
   pub chunk_byte: u32,
   pub max_inflight: u8,
+  pub checksum_alg: u8,
 }
 
 impl PutStreamInitMsg {
-  pub fn from_args(key: &ObjKey, mode: &PutMode, chunk_byte: usize, max_inflight: usize) -> Self {
+  pub fn from_args(
+    key: &ObjKey,
+    mode: &PutMode,
+    chunk_byte: usize,
+    max_inflight: usize,
+    checksum_alg: ChecksumAlg,
+  ) -> Self {
     let (m, fence_scope, fence_epoch) = encode_mode_fields(mode);
     Self {
+      wire_ver: OBJ_WIRE_VERSION,
       key: key.as_str().to_owned(),
       mode: m,
       fence_scope,
       fence_epoch,
       chunk_byte: chunk_byte as u32,
       max_inflight: max_inflight as u8,
+      checksum_alg: checksum_alg.tag(),
     }
+  }
+
+  pub fn validate_wire(&self) -> ObjResult<ChecksumAlg> {
+    validate_wire_version(self.wire_ver)?;
+    ChecksumAlg::from_tag(self.checksum_alg)
   }
 
   pub fn to_mode(&self) -> ObjResult<PutMode> {
@@ -227,9 +286,19 @@ pub struct PutChunkMsg {
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 pub struct PutCommitMsg {
+  pub wire_ver: u16,
   pub total_bytes: u64,
   pub chunk_cnt: u64,
-  pub crc32c: u32,
+  pub checksum_alg: u8,
+  pub checksum_val: u32,
+}
+
+impl PutCommitMsg {
+  pub fn validate_wire(&self) -> ObjResult<Checksum> {
+    validate_wire_version(self.wire_ver)?;
+    let alg = ChecksumAlg::from_tag(self.checksum_alg)?;
+    Ok(Checksum::new(alg, self.checksum_val))
+  }
 }
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
@@ -268,6 +337,11 @@ pub fn encode_obj_err(err: &ObjErr) -> (u16, String) {
       (ERR_STALE_EPOCH, format!("{}:{}", expected.0, actual.0))
     }
     ObjErr::Corrupt { expected, actual } => (ERR_CORRUPT, format!("{expected}:{actual}")),
+    ObjErr::ChecksumAlgMismatch { expected, actual } => (
+      ERR_CHECKSUM_ALG_MISMATCH,
+      format!("{}:{}", expected.tag(), actual.tag()),
+    ),
+    ObjErr::UnknownChecksumAlg { tag } => (ERR_UNKNOWN_CHECKSUM_ALG, tag.to_string()),
     ObjErr::InvalidRange => (ERR_INVALID_RANGE, String::new()),
     ObjErr::InvalidKey => (ERR_INVALID_KEY, String::new()),
     ObjErr::InvalidArg(msg) => (ERR_INVALID_ARG, msg.as_ref().to_owned()),
@@ -326,6 +400,35 @@ pub fn decode_obj_err(code: u16, msg: &str) -> ObjErr {
         actual: act,
       },
       Err(err) => err,
+    },
+    ERR_CHECKSUM_ALG_MISMATCH => match parse_pair_u32(code, msg) {
+      Ok((exp, act)) => {
+        let Ok(exp_tag) = u8::try_from(exp) else {
+          return ObjErr::Protocol(
+            format!("out-of-range expected alg tag for code {code}: {msg}").into(),
+          );
+        };
+        let Ok(act_tag) = u8::try_from(act) else {
+          return ObjErr::Protocol(
+            format!("out-of-range actual alg tag for code {code}: {msg}").into(),
+          );
+        };
+        let (Ok(expected), Ok(actual)) =
+          (ChecksumAlg::from_tag(exp_tag), ChecksumAlg::from_tag(act_tag))
+        else {
+          return ObjErr::Protocol(
+            format!("invalid alg tag pair for code {code}: {msg}").into(),
+          );
+        };
+        ObjErr::ChecksumAlgMismatch { expected, actual }
+      }
+      Err(err) => err,
+    },
+    ERR_UNKNOWN_CHECKSUM_ALG => match msg.parse::<u8>() {
+      Ok(tag) => ObjErr::UnknownChecksumAlg { tag },
+      Err(_) => ObjErr::Protocol(
+        format!("malformed unknown alg tag for code {code}: {msg}").into(),
+      ),
     },
     ERR_INVALID_RANGE => ObjErr::InvalidRange,
     ERR_INVALID_KEY => ObjErr::InvalidKey,

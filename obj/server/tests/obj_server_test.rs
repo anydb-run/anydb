@@ -5,12 +5,13 @@ use std::{
 };
 
 use anydb_obj_api::{
-  Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, MemObjStore, ObjErr, ObjKey,
-  ObjListPaginated, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
+  Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, MemObjStore,
+  ObjErr, ObjKey, ObjListPaginated, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
+  StreamPutInit,
 };
 use anydb_obj_server::{
-  ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, M_PUT, ObjRpcServer, PeerObjClient, PutReq,
-  SVC_OBJ, decode_obj_err,
+  ERR_CORRUPT, ERR_PAYLOAD_TOO_LARGE, ERR_STALE_EPOCH, M_PUT, OBJ_WIRE_VERSION, ObjRpcServer,
+  PeerObjClient, PutReq, SVC_OBJ, decode_obj_err,
 };
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
@@ -129,12 +130,17 @@ async fn unknown_put_mode_tags_and_malformed_errors_rejected() {
   let rpc = RpcClient::new(conn);
 
   for bad_tag in [3_u8, 42, 255] {
+    let payload = b"must-not-write";
+    let digest = Checksum::crc32c(payload);
     let req = PutReq {
+      wire_ver: OBJ_WIRE_VERSION,
       key: format!("bad/tag-{bad_tag}"),
-      data: b"must-not-write".to_vec(),
+      data: payload.to_vec(),
       mode: bad_tag,
       fence_scope: String::new(),
       fence_epoch: 0,
+      checksum_alg: digest.alg.tag(),
+      checksum_val: digest.value,
     };
     let res: Result<anydb_obj_server::MetaMsg, RpcErr> =
       rpc.unary(SVC_OBJ, M_PUT, &req, Some(Duration::from_secs(2))).await;
@@ -241,6 +247,7 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
         mode: PutMode::IfAbsent,
         chunk_byte: CHUNK_LEN,
         max_inflight: MAX_INFLIGHT_CHUNKS,
+        checksum_alg: ChecksumAlg::Crc32c,
       },
       || {
         let idx = sent.get();
@@ -291,6 +298,7 @@ async fn remote_pagination_and_bounded_streaming_roundtrip() {
         mode: PutMode::IfAbsent,
         chunk_byte: 1024,
         max_inflight: 4,
+        checksum_alg: ChecksumAlg::Crc32c,
       },
       || {
         let s = cstep.get();

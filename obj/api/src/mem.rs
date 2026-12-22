@@ -2,10 +2,10 @@
 
 use std::{cell::RefCell, collections::BTreeMap, future::Future, rc::Rc};
 
-use crc32fast::Hasher as Crc32;
 use ihash::{HashMap, HashMapExt, hash64};
 
 use crate::{
+  checksum::{Checksum, ChecksumAlg, ChecksumHasher},
   error::{ObjErr, ObjResult},
   store::{ObjListPaginated, ObjStore, ObjStreamStore},
   types::{
@@ -23,6 +23,7 @@ struct MemState {
   obj_map: BTreeMap<String, StoredObj>,
   fence_map: HashMap<String, Epoch>,
   next_ver: u64,
+  checksum_alg: ChecksumAlg,
 }
 
 impl MemState {
@@ -49,14 +50,14 @@ impl MemState {
     }
   }
 
-  fn commit(&mut self, key: &ObjKey, data: Vec<u8>, crc32c: u32, epoch: Epoch) -> ObjMeta {
+  fn commit(&mut self, key: &ObjKey, data: Vec<u8>, checksum: Checksum, epoch: Epoch) -> ObjMeta {
     let version = self.next_ver;
     self.next_ver = self.next_ver.wrapping_add(1);
     let meta = ObjMeta {
       key: key.clone(),
       size_byte: data.len() as u64,
       etag: hash64(&data) ^ version,
-      crc32c,
+      checksum,
       epoch,
       version,
     };
@@ -84,22 +85,42 @@ impl Default for MemObjStore {
 }
 
 impl MemObjStore {
-  /// Creates an empty in-memory object store.
+  /// Creates an empty in-memory object store using CRC32C by default.
   pub fn new() -> Self {
+    Self::with_checksum_alg(ChecksumAlg::default())
+  }
+
+  /// Creates an empty in-memory object store configured with `checksum_alg`.
+  pub fn with_checksum_alg(checksum_alg: ChecksumAlg) -> Self {
     Self {
       state: Rc::new(RefCell::new(MemState {
         obj_map: BTreeMap::new(),
         fence_map: HashMap::new(),
         next_ver: 1,
+        checksum_alg,
       })),
     }
   }
-}
 
-fn compute_crc32(data: &[u8]) -> u32 {
-  let mut hasher = Crc32::new();
-  hasher.update(data);
-  hasher.finalize()
+  /// Verifies `expected` against `data` before checking preconditions and publishing.
+  pub async fn put_verified(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    mode: PutMode,
+    expected: Checksum,
+  ) -> ObjResult<ObjMeta> {
+    if data.len() > MAX_SMALL_OBJ_BYTE {
+      return Err(ObjErr::PayloadTooLarge {
+        limit: MAX_SMALL_OBJ_BYTE,
+        actual: data.len(),
+      });
+    }
+    expected.verify(data)?;
+    let mut state = self.state.borrow_mut();
+    let epoch = state.check_mode(key, &mode)?;
+    Ok(state.commit(key, data.to_vec(), expected, epoch))
+  }
 }
 
 impl ObjStore for MemObjStore {
@@ -112,20 +133,14 @@ impl ObjStore for MemObjStore {
     }
     let mut state = self.state.borrow_mut();
     let epoch = state.check_mode(key, &mode)?;
-    let crc = compute_crc32(data);
-    Ok(state.commit(key, data.to_vec(), crc, epoch))
+    let checksum = Checksum::compute(state.checksum_alg, data);
+    Ok(state.commit(key, data.to_vec(), checksum, epoch))
   }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
     let state = self.state.borrow();
     let entry = state.obj_map.get(key.as_str()).ok_or(ObjErr::NotFound)?;
-    let actual = compute_crc32(&entry.data);
-    if actual != entry.meta.crc32c {
-      return Err(ObjErr::Corrupt {
-        expected: entry.meta.crc32c,
-        actual,
-      });
-    }
+    entry.meta.checksum.verify(&entry.data)?;
     Ok(entry.data.clone())
   }
 
@@ -240,7 +255,7 @@ impl ObjStreamStore for MemObjStore {
     init.validate()?;
     let _ = self.state.borrow().check_mode(&init.key, &init.mode)?;
     let mut buf = Vec::new();
-    let mut hasher = Crc32::new();
+    let mut hasher = ChecksumHasher::new(init.checksum_alg);
     while let Some(chunk) = next_chunk().await? {
       if chunk.len() > init.chunk_byte {
         return Err(ObjErr::InvalidArg(
@@ -275,13 +290,7 @@ impl ObjStreamStore for MemObjStore {
           entry.data[start as usize..end as usize].to_vec()
         }
         None => {
-          let actual = compute_crc32(&entry.data);
-          if actual != entry.meta.crc32c {
-            return Err(ObjErr::Corrupt {
-              expected: entry.meta.crc32c,
-              actual,
-            });
-          }
+          entry.meta.checksum.verify(&entry.data)?;
           entry.data.clone()
         }
       }

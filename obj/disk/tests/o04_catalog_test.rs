@@ -11,7 +11,8 @@ use std::{
 };
 
 use anydb_obj_api::{
-  Epoch, ListCursor, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjStore, PutMode,
+  Checksum, ChecksumAlg, Epoch, ListCursor, ListPageReq, ObjErr, ObjKey, ObjListPaginated,
+  ObjStore, PutMode,
 };
 use anydb_obj_disk::{
   CATALOG_DIR, CATALOG_IDX_TMP_FILE, CATALOG_WAL_FILE, CatalogEntry, CatalogIndex, CheckpointMeta,
@@ -42,7 +43,7 @@ fn synth_entry(lsn: u64, size_byte: u64) -> CatalogEntry {
     size_byte,
     obj_gen: lsn,
     etag: lsn.wrapping_mul(0x9E37_79B9_7F4A_7C15),
-    crc32c: lsn as u32,
+    checksum: Checksum::new(ChecksumAlg::Crc32c, lsn as u32),
     epoch: Epoch(1),
     lsn,
   }
@@ -241,6 +242,7 @@ fn crash_recovery_reconciles_catalog_with_published_set() {
       root: dir.0.clone(),
       block_byte: 64,
       sync_policy: SyncPolicy::SyncAll,
+      checksum_alg: ChecksumAlg::Crc32c,
     };
     let store = DiskObjStore::open(cfg.clone()).await.unwrap();
     let mut published: BTreeMap<String, Vec<u8>> = BTreeMap::new();

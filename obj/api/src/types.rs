@@ -2,7 +2,10 @@
 
 use core::fmt::{Display, Formatter, Result as FmtResult};
 
-use crate::error::{ObjErr, ObjResult};
+use crate::{
+  checksum::{Checksum, ChecksumAlg},
+  error::{ObjErr, ObjResult},
+};
 
 /// Maximum payload size accepted by single-frame small-object `put` (4 MiB).
 pub const MAX_SMALL_OBJ_BYTE: usize = 4 * 1024 * 1024;
@@ -76,8 +79,8 @@ pub struct ObjMeta {
   pub size_byte: u64,
   /// Deterministic content hash / version tag for cache validation.
   pub etag: u64,
-  /// CRC32C checksum over the full payload.
-  pub crc32c: u32,
+  /// Algorithm-tagged checksum over the full payload.
+  pub checksum: Checksum,
   /// Fencing epoch that produced this version.
   pub epoch: Epoch,
   /// Monotonic object version counter assigned by the store.
@@ -184,6 +187,8 @@ pub struct StreamPutInit {
   pub chunk_byte: usize,
   /// Maximum in-flight unacknowledged chunks (`1..=MAX_INFLIGHT_CHUNKS`).
   pub max_inflight: usize,
+  /// Checksum algorithm used to protect streamed bytes.
+  pub checksum_alg: ChecksumAlg,
 }
 
 impl StreamPutInit {
@@ -194,7 +199,15 @@ impl StreamPutInit {
       mode,
       chunk_byte: DEFAULT_CHUNK_BYTE,
       max_inflight: MAX_INFLIGHT_CHUNKS,
+      checksum_alg: ChecksumAlg::default(),
     }
+  }
+
+  /// Overrides the checksum algorithm used for the streaming upload.
+  #[inline]
+  pub const fn with_checksum_alg(mut self, alg: ChecksumAlg) -> Self {
+    self.checksum_alg = alg;
+    self
   }
 
   /// Validates chunk size and in-flight window bounds.

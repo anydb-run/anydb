@@ -2,9 +2,11 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjMeta, ObjStore, PoolId, PutMode, RangeSpec, SetId};
+use anydb_obj_api::{
+  Checksum, ChecksumAlg, Epoch, ObjErr, ObjKey, ObjMeta, ObjStore, PoolId, PutMode, RangeSpec,
+  SetId,
+};
 use anydb_obj_ec::{EcCodec, EcProfile, map_range};
-use crc32fast::Hasher as Crc32;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
 
 use crate::{
@@ -44,6 +46,7 @@ struct ClusterState<B> {
   fence_map: HashMap<Box<str>, Epoch>,
   write_cursor: u64,
   next_ver: u64,
+  checksum_alg: ChecksumAlg,
 }
 
 /// Single-threaded erasure-coded storage pool cluster supporting zero-downtime expansion.
@@ -59,8 +62,13 @@ impl<B> Default for PoolCluster<B> {
 }
 
 impl<B> PoolCluster<B> {
-  /// Creates an empty pool cluster before registering the initial pool.
+  /// Creates an empty pool cluster using CRC32C by default.
   pub fn new() -> Self {
+    Self::with_checksum_alg(ChecksumAlg::default())
+  }
+
+  /// Creates an empty pool cluster configured with `checksum_alg`.
+  pub fn with_checksum_alg(checksum_alg: ChecksumAlg) -> Self {
     Self {
       state: Rc::new(RefCell::new(ClusterState {
         cluster_gen: 0,
@@ -72,6 +80,7 @@ impl<B> PoolCluster<B> {
         fence_map: HashMap::new(),
         write_cursor: 0,
         next_ver: 1,
+        checksum_alg,
       })),
     }
   }
@@ -238,6 +247,20 @@ impl<B> PoolCluster<B> {
 impl<B: ObjStore + Clone> PoolCluster<B> {
   /// Step 3 write path: erasure-codes `data` and writes shards across the selected pool/set.
   pub async fn put_ec(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> PoolResult<ObjMeta> {
+    let alg = self.state.borrow().checksum_alg;
+    let checksum = Checksum::compute(alg, data);
+    self.put_ec_verified(key, data, mode, checksum).await
+  }
+
+  /// Verifies `expected` against `data` before encoding shards, writing drives, or publishing.
+  pub async fn put_ec_verified(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    mode: PutMode,
+    expected: Checksum,
+  ) -> PoolResult<ObjMeta> {
+    expected.verify(data)?;
     let epoch = self.check_put_mode(key, &mode)?;
     let target = self.select_target()?;
     let shard_li = target.codec.encode(data)?;
@@ -270,7 +293,6 @@ impl<B: ObjStore + Clone> PoolCluster<B> {
     let mut state = self.state.borrow_mut();
     let version = state.next_ver;
     state.next_ver = state.next_ver.wrapping_add(1);
-    let crc32c = compute_crc32(data);
     let etag = hash64(data) ^ version;
     state.locator_map.insert(
       key.as_str().into(),
@@ -278,7 +300,7 @@ impl<B: ObjStore + Clone> PoolCluster<B> {
         pool_id: target.pool_id,
         set_id: target.set_id,
         orig_len: data.len() as u64,
-        crc32c,
+        checksum: expected,
         epoch,
         version,
       },
@@ -287,7 +309,7 @@ impl<B: ObjStore + Clone> PoolCluster<B> {
       key: key.clone(),
       size_byte: data.len() as u64,
       etag,
-      crc32c,
+      checksum: expected,
       epoch,
       version,
     })
@@ -311,7 +333,7 @@ impl<B: ObjStore + Clone> PoolCluster<B> {
     let out = target
       .codec
       .reconstruct(&mut shard_li, target.loc.orig_len as usize)?;
-    verify_crc32(&out, target.loc.crc32c)?;
+    target.loc.checksum.verify(&out)?;
     Ok(out)
   }
 
@@ -467,18 +489,4 @@ fn make_shard_key(pool_id: PoolId, set_id: SetId, key: &ObjKey, shard_idx: usize
     key.as_str()
   );
   Ok(ObjKey::parse(&raw)?)
-}
-
-fn compute_crc32(data: &[u8]) -> u32 {
-  let mut hasher = Crc32::new();
-  hasher.update(data);
-  hasher.finalize()
-}
-
-fn verify_crc32(data: &[u8], expected: u32) -> PoolResult<()> {
-  let actual = compute_crc32(data);
-  if actual != expected {
-    return Err(PoolErr::Obj(ObjErr::Corrupt { expected, actual }));
-  }
-  Ok(())
 }

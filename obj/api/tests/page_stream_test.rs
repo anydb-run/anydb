@@ -1,9 +1,9 @@
 use std::{cell::Cell, future::Future, rc::Rc};
 
 use anydb_obj_api::{
-  Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, MemObjStore, ObjErr, ObjKey,
-  ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
-  StreamPutInit,
+  Checksum, ChecksumAlg, Epoch, ListPageReq, MAX_INFLIGHT_CHUNKS, MAX_SMALL_OBJ_BYTE, MemObjStore,
+  ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode,
+  RangeSpec, StreamGetReq, StreamPutInit,
 };
 use hio::Runtime;
 
@@ -114,6 +114,7 @@ fn small_object_limit_and_stream_cancel_leave_zero_write() {
       mode: PutMode::Overwrite,
       chunk_byte: 1024,
       max_inflight: MAX_INFLIGHT_CHUNKS + 1,
+      checksum_alg: ChecksumAlg::Crc32c,
     };
     assert!(matches!(
       store.put_stream(bad_init, || async { Ok(None) }).await,
@@ -130,6 +131,7 @@ fn small_object_limit_and_stream_cancel_leave_zero_write() {
           mode: PutMode::IfAbsent,
           chunk_byte: 1024,
           max_inflight: 4,
+          checksum_alg: ChecksumAlg::Crc32c,
         },
         || {
           let next = parts.next();
@@ -189,7 +191,7 @@ impl ObjStreamStore for SinkStreamStore {
       key: init.key,
       size_byte: total,
       etag: 0,
-      crc32c: 0,
+      checksum: Checksum::new(init.checksum_alg, 0),
       epoch: Epoch(0),
       version: 1,
     })
@@ -223,6 +225,7 @@ fn ten_gib_stream_contract_bounds_inflight() {
       mode: PutMode::Overwrite,
       chunk_byte: CHUNK_BYTE,
       max_inflight: MAX_INFLIGHT_CHUNKS,
+      checksum_alg: ChecksumAlg::Crc32c,
     };
     let meta = sink
       .put_stream(init, || {

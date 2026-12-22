@@ -3,10 +3,10 @@
 use std::{cell::Cell, future::Future, time::Duration};
 
 use anydb_obj_api::{
-  Epoch, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjListPaginated,
-  ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq, StreamPutInit,
+  ChecksumHasher, Epoch, ListCursor, ListPage, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
+  ObjListPaginated, ObjMeta, ObjResult, ObjStore, ObjStreamStore, PutMode, RangeSpec, StreamGetReq,
+  StreamPutInit,
 };
-use crc32fast::Hasher as Crc32;
 use hio_quic_plain::PlainStream;
 use hio_rpc::{
   CallBudget, CallOpts, MsgKind, RpcClient, RpcErr, RpcFrame, decode_msg, encode_msg, read_frame,
@@ -20,6 +20,7 @@ use crate::proto::{
   M_FENCE_EPOCH, M_GET, M_GET_STREAM, M_HEAD, M_LIST_PAGE, M_LIST_PREFIX, M_PUT, M_PUT_STREAM,
   M_QUERY_IDEM, M_RANGE_READ, MetaMsg, ObjIdemQueryReq, ObjIdemQueryResp, PutChunkMsg,
   PutCommitMsg, PutReq, PutStreamInitMsg, RangeReq, SVC_OBJ, StreamCreditMsg, decode_obj_err,
+  OBJ_WIRE_VERSION,
 };
 
 enum Target<D: UdpDriver, S> {
@@ -352,6 +353,7 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
           &init.mode,
           init.chunk_byte,
           init.max_inflight,
+          init.checksum_alg,
         );
         write_item_with_timeout(&mut stream, M_PUT_STREAM, &init_msg, false, Some(rem_ms)).await?;
 
@@ -380,7 +382,7 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
         let mut inflight = 0_usize;
         let mut seq = 0_u64;
         let mut total_bytes = 0_u64;
-        let mut hasher = Crc32::new();
+        let mut hasher = ChecksumHasher::new(init.checksum_alg);
 
         loop {
           if budget.is_expired() {
@@ -446,10 +448,13 @@ impl<D: UdpDriver + 'static, S: ObjStreamStore> ObjStreamStore for PeerObjClient
               }
             }
             Ok(None) => {
+              let digest = hasher.finalize();
               let commit = PutCommitMsg {
+                wire_ver: OBJ_WIRE_VERSION,
                 total_bytes,
                 chunk_cnt: seq,
-                crc32c: hasher.finalize(),
+                checksum_alg: digest.alg.tag(),
+                checksum_val: digest.value,
               };
               let payload = encode_msg(&commit).map_err(map_err)?;
               write_frame(

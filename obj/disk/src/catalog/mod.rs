@@ -4,7 +4,7 @@ mod cursor;
 mod index;
 mod wal;
 
-use anydb_obj_api::{Epoch, ObjKey, ObjMeta};
+use anydb_obj_api::{Checksum, Epoch, ObjKey, ObjMeta};
 use icode::{Decode, Encode};
 
 pub use cursor::CatalogCursor;
@@ -33,8 +33,8 @@ pub struct CatalogEntry {
   pub obj_gen: u64,
   /// Deterministic content hash / version tag.
   pub etag: u64,
-  /// Checksum over the full payload.
-  pub crc32c: u32,
+  /// Algorithm-tagged checksum over the full payload.
+  pub checksum: Checksum,
   /// Fencing epoch that published this entry.
   pub epoch: Epoch,
   /// Unified commit WAL log sequence number.
@@ -49,7 +49,7 @@ impl CatalogEntry {
       key,
       size_byte: self.size_byte,
       etag: self.etag,
-      crc32c: self.crc32c,
+      checksum: self.checksum,
       epoch: self.epoch,
       version: self.obj_gen,
     }
@@ -98,7 +98,8 @@ pub(crate) enum CommitOp {
     size_byte: u64,
     obj_gen: u64,
     etag: u64,
-    crc32c: u32,
+    checksum_alg: u8,
+    checksum_val: u32,
     epoch: u64,
   },
   /// Marks an object key deleted.

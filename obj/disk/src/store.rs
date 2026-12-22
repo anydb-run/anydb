@@ -12,8 +12,8 @@ use std::{
 };
 
 use anydb_obj_api::{
-  Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
-  PutMode, RangeSpec,
+  Checksum, ChecksumAlg, Epoch, ListPage, ListPageReq, ObjErr, ObjKey, ObjListPaginated, ObjMeta,
+  ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use hio::{
   fs::{File, create_dir_all, open_opt, read, remove_file, rename, sync_dir},
@@ -29,8 +29,8 @@ use crate::{
     list_page_with_cursor, read_wal_tail, truncate_wal,
   },
   format::{
-    DEFAULT_BLOCK_BYTE, OBJ_FOOTER_LEN, RawFooter, crc32, decode_fence, decode_footer,
-    encode_fence, encode_object,
+    DEFAULT_BLOCK_BYTE, OBJ_FOOTER_LEN, RawFooter, decode_fence, decode_footer, encode_fence,
+    encode_object,
   },
 };
 
@@ -75,15 +75,18 @@ pub struct DiskCfg {
   pub block_byte: u32,
   /// Durability mode for object writes.
   pub sync_policy: SyncPolicy,
+  /// Checksum algorithm stored alongside newly written objects.
+  pub checksum_alg: ChecksumAlg,
 }
 
 impl DiskCfg {
-  /// Creates a configuration with default 64 KiB checksum blocks and buffered sync.
+  /// Creates a configuration with default 64 KiB CRC32C blocks and buffered sync.
   pub fn new(root: impl Into<PathBuf>) -> Self {
     Self {
       root: root.into(),
       block_byte: DEFAULT_BLOCK_BYTE,
       sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::default(),
     }
   }
 }
@@ -208,7 +211,7 @@ impl DiskObjStore {
     ))
   }
 
-  fn apply_record(&self, state: &mut CatalogState, rec: CommitRecord) {
+  fn apply_record(&self, state: &mut CatalogState, rec: CommitRecord) -> ObjResult<()> {
     if rec.lsn >= state.next_lsn {
       state.next_lsn = rec.lsn.saturating_add(1);
     }
@@ -220,9 +223,11 @@ impl DiskObjStore {
         size_byte,
         obj_gen,
         etag,
-        crc32c,
+        checksum_alg,
+        checksum_val,
         epoch,
       } => {
+        let alg = ChecksumAlg::from_tag(checksum_alg)?;
         if obj_gen > state.max_version {
           state.max_version = obj_gen;
         }
@@ -234,7 +239,7 @@ impl DiskObjStore {
             size_byte,
             obj_gen,
             etag,
-            crc32c,
+            checksum: Checksum::new(alg, checksum_val),
             epoch: Epoch(epoch),
             lsn: rec.lsn,
           }),
@@ -257,6 +262,7 @@ impl DiskObjStore {
         }
       }
     }
+    Ok(())
   }
 
   async fn reload_catalog_full(&self, repair_torn_tail: bool) -> ObjResult<()> {
@@ -286,7 +292,7 @@ impl DiskObjStore {
         }
         continue;
       }
-      self.apply_record(&mut state, rec);
+      self.apply_record(&mut state, rec)?;
     }
     *self.catalog.borrow_mut() = state;
     Ok(())
@@ -313,7 +319,7 @@ impl DiskObjStore {
       let mut st = self.catalog.borrow_mut();
       st.synced_wal_len = new_len;
       for rec in records {
-        self.apply_record(&mut st, rec);
+        self.apply_record(&mut st, rec)?;
       }
     }
     Ok(())
@@ -342,7 +348,7 @@ impl DiskObjStore {
       append_wal_record(&self.catalog_wal_path(), cur_len, &rec, self.cfg.sync_policy).await?;
     let mut st = self.catalog.borrow_mut();
     st.synced_wal_len = new_len;
-    self.apply_record(&mut st, rec);
+    self.apply_record(&mut st, rec)?;
     Ok(())
   }
 
@@ -523,10 +529,26 @@ impl DiskObjStore {
     let key = ObjKey::parse(key_str)?;
     Ok((file, ftr, key))
   }
-}
+  /// Verifies `expected` against `data` before writing or publishing to the catalog.
+  pub async fn put_verified(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    mode: PutMode,
+    expected: Checksum,
+  ) -> ObjResult<ObjMeta> {
+    expected.verify(data)?;
+    self.put_inner(key, data, mode, expected.alg, Some(expected)).await
+  }
 
-impl ObjStore for DiskObjStore {
-  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+  async fn put_inner(
+    &self,
+    key: &ObjKey,
+    data: &[u8],
+    mode: PutMode,
+    alg: ChecksumAlg,
+    expected: Option<Checksum>,
+  ) -> ObjResult<ObjMeta> {
     let dst = self.data_path(key);
     let _guard = acquire_lock_file(&self.catalog_lock_path()).await?;
     self.refresh_catalog().await?;
@@ -563,7 +585,10 @@ impl ObjStore for DiskObjStore {
         .ok_or_else(|| ObjErr::Backend("object version counter exhausted".into()))?;
       (next_ver, st.next_lsn)
     };
-    let (raw, meta) = encode_object(key, data, epoch, version, self.cfg.block_byte);
+    let (raw, meta) = encode_object(key, data, epoch, version, self.cfg.block_byte, alg);
+    if let Some(want) = expected {
+      want.verify_match(meta.checksum)?;
+    }
     if is_if_absent {
       self.write_if_absent(&dst, raw).await?;
     } else {
@@ -581,7 +606,8 @@ impl ObjStore for DiskObjStore {
         size_byte: meta.size_byte,
         obj_gen: meta.version,
         etag: meta.etag,
-        crc32c: meta.crc32c,
+        checksum_alg: meta.checksum.alg.tag(),
+        checksum_val: meta.checksum.value,
         epoch: meta.epoch.0,
       },
     };
@@ -592,41 +618,45 @@ impl ObjStore for DiskObjStore {
     }
     Ok(meta)
   }
+}
+
+impl ObjStore for DiskObjStore {
+  async fn put(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> ObjResult<ObjMeta> {
+    self.put_inner(key, data, mode, self.cfg.checksum_alg, None).await
+  }
 
   async fn get(&self, key: &ObjKey) -> ObjResult<Vec<u8>> {
     self.refresh_catalog().await?;
-    if self.catalog_get_raw(key.as_str()).await?.is_none() {
-      return Err(ObjErr::NotFound);
-    }
+    let entry = self
+      .catalog_get_raw(key.as_str())
+      .await?
+      .ok_or(ObjErr::NotFound)?;
     let path = self.data_path(key);
     let (file, ftr, stored_key) = self.read_footer_and_key(&path).await?;
     if &stored_key != key {
       return Err(ObjErr::NotFound);
     }
+    entry.checksum.verify_match(ftr.payload_checksum)?;
     let (res, data) = file
       .read_exact_at(vec![0_u8; ftr.payload_len as usize], ftr.payload_off())
       .await;
     res.map_err(map_io)?;
-    let actual_crc = crc32(&data);
-    if actual_crc != ftr.payload_crc {
-      return Err(ObjErr::Corrupt {
-        expected: ftr.payload_crc,
-        actual: actual_crc,
-      });
-    }
+    ftr.payload_checksum.verify(&data)?;
     Ok(data)
   }
 
   async fn range_read(&self, key: &ObjKey, range: RangeSpec) -> ObjResult<Vec<u8>> {
     self.refresh_catalog().await?;
-    if self.catalog_get_raw(key.as_str()).await?.is_none() {
-      return Err(ObjErr::NotFound);
-    }
+    let entry = self
+      .catalog_get_raw(key.as_str())
+      .await?
+      .ok_or(ObjErr::NotFound)?;
     let path = self.data_path(key);
     let (file, ftr, stored_key) = self.read_footer_and_key(&path).await?;
     if &stored_key != key {
       return Err(ObjErr::NotFound);
     }
+    entry.checksum.verify_match(ftr.payload_checksum)?;
     let (start, end) = range.resolve(ftr.payload_len)?;
     let blk = u64::from(ftr.block_byte);
     let first_blk = start / blk;
@@ -650,13 +680,7 @@ impl ObjStore for DiskObjStore {
       let off = idx * 4;
       let expected_crc =
         u32::from_le_bytes([crc_buf[off], crc_buf[off + 1], crc_buf[off + 2], crc_buf[off + 3]]);
-      let actual_crc = crc32(&blk_buf);
-      if actual_crc != expected_crc {
-        return Err(ObjErr::Corrupt {
-          expected: expected_crc,
-          actual: actual_crc,
-        });
-      }
+      Checksum::new(ftr.payload_checksum.alg, expected_crc).verify(&blk_buf)?;
       let slice_start = (start.max(b_start) - b_start) as usize;
       let slice_end = (end.min(b_end) - b_start) as usize;
       out.extend_from_slice(&blk_buf[slice_start..slice_end]);
@@ -666,14 +690,16 @@ impl ObjStore for DiskObjStore {
 
   async fn head(&self, key: &ObjKey) -> ObjResult<ObjMeta> {
     self.refresh_catalog().await?;
-    if self.catalog_get_raw(key.as_str()).await?.is_none() {
-      return Err(ObjErr::NotFound);
-    }
+    let entry = self
+      .catalog_get_raw(key.as_str())
+      .await?
+      .ok_or(ObjErr::NotFound)?;
     let path = self.data_path(key);
     let (_file, ftr, stored_key) = self.read_footer_and_key(&path).await?;
     if &stored_key != key {
       return Err(ObjErr::NotFound);
     }
+    entry.checksum.verify_match(ftr.payload_checksum)?;
     Ok(ftr.into_meta(stored_key))
   }
 

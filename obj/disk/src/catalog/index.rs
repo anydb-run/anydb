@@ -6,7 +6,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
-use anydb_obj_api::{Epoch, ObjErr, ObjResult};
+use anydb_obj_api::{Checksum, ChecksumAlg, Epoch, ObjErr, ObjResult};
 use eliasfano::EliasFano;
 use hio::fs::{open_opt, remove_file, sync_dir};
 use icode::{Decode, Encode};
@@ -14,7 +14,6 @@ use prefix_block::{Block, BlockBuilder};
 
 use crate::{
   catalog::{CatalogCheckpointStats, CatalogEntry, CatalogScanStats},
-  format::crc32,
   store::SyncPolicy,
 };
 
@@ -30,7 +29,7 @@ pub const CATALOG_WAL_FILE: &str = "catalog.wal";
 pub const CATALOG_LOCK_FILE: &str = "catalog.lock";
 
 const IDX_MAGIC: [u8; 4] = *b"CATX";
-const IDX_VERSION: u16 = 1;
+const IDX_VERSION: u16 = 2;
 const IDX_FOOTER_LEN: usize = 56;
 const LEAF_MAX_ENTRIES: usize = 128;
 const INTERNAL_MAX_ENTRIES: usize = 128;
@@ -68,7 +67,8 @@ pub(crate) struct LeafColValues {
   pub(crate) size_byte: Vec<u64>,
   pub(crate) obj_gen: Vec<u64>,
   pub(crate) etag: Vec<u64>,
-  pub(crate) crc32c: Vec<u32>,
+  pub(crate) checksum_alg: Vec<u8>,
+  pub(crate) checksum_val: Vec<u32>,
   pub(crate) epoch: Vec<u64>,
   pub(crate) lsn: Vec<u64>,
 }
@@ -81,7 +81,8 @@ impl LeafColValues {
       size_byte: Vec::with_capacity(cap),
       obj_gen: Vec::with_capacity(cap),
       etag: Vec::with_capacity(cap),
-      crc32c: Vec::with_capacity(cap),
+      checksum_alg: Vec::with_capacity(cap),
+      checksum_val: Vec::with_capacity(cap),
       epoch: Vec::with_capacity(cap),
       lsn: Vec::with_capacity(cap),
     }
@@ -93,21 +94,29 @@ impl LeafColValues {
     self.size_byte.push(entry.size_byte);
     self.obj_gen.push(entry.obj_gen);
     self.etag.push(entry.etag);
-    self.crc32c.push(entry.crc32c);
+    self.checksum_alg.push(entry.checksum.alg.tag());
+    self.checksum_val.push(entry.checksum.value);
     self.epoch.push(entry.epoch.0);
     self.lsn.push(entry.lsn);
   }
 
-  fn get_row(&self, idx: usize) -> Option<CatalogEntry> {
-    Some(CatalogEntry {
-      vol_id: *self.vol_id.get(idx)?,
-      offset: *self.offset.get(idx)?,
-      size_byte: *self.size_byte.get(idx)?,
-      obj_gen: *self.obj_gen.get(idx)?,
-      etag: *self.etag.get(idx)?,
-      crc32c: *self.crc32c.get(idx)?,
-      epoch: Epoch(*self.epoch.get(idx)?),
-      lsn: *self.lsn.get(idx)?,
+  fn get_row(&self, idx: usize) -> ObjResult<CatalogEntry> {
+    let missing = || ObjErr::Corrupt {
+      expected: self.vol_id.len() as u32,
+      actual: idx as u32,
+    };
+    let alg_tag = *self.checksum_alg.get(idx).ok_or_else(missing)?;
+    let alg = ChecksumAlg::from_tag(alg_tag)?;
+    let val = *self.checksum_val.get(idx).ok_or_else(missing)?;
+    Ok(CatalogEntry {
+      vol_id: *self.vol_id.get(idx).ok_or_else(missing)?,
+      offset: *self.offset.get(idx).ok_or_else(missing)?,
+      size_byte: *self.size_byte.get(idx).ok_or_else(missing)?,
+      obj_gen: *self.obj_gen.get(idx).ok_or_else(missing)?,
+      etag: *self.etag.get(idx).ok_or_else(missing)?,
+      checksum: Checksum::new(alg, val),
+      epoch: Epoch(*self.epoch.get(idx).ok_or_else(missing)?),
+      lsn: *self.lsn.get(idx).ok_or_else(missing)?,
     })
   }
 }
@@ -128,10 +137,7 @@ impl LoadedLeaf {
       });
     }
     let idx = u16::from_le_bytes([val_bytes[0], val_bytes[1]]) as usize;
-    self.cols.get_row(idx).ok_or(ObjErr::Corrupt {
-      expected: self.cols.vol_id.len() as u32,
-      actual: idx as u32,
-    })
+    self.cols.get_row(idx)
   }
 }
 
@@ -145,7 +151,7 @@ fn map_io(err: impl Into<StdIoError>) -> ObjErr {
 }
 
 fn footer_checksum(buf: &[u8; IDX_FOOTER_LEN]) -> u32 {
-  crc32(&buf[..52])
+  Checksum::crc32c(&buf[..52]).value
 }
 
 fn encode_footer(f: &IdxFooter) -> [u8; IDX_FOOTER_LEN] {
@@ -238,7 +244,7 @@ fn flush_leaf_block(
   payload.extend_from_slice(&key_len.to_le_bytes());
   payload.extend_from_slice(&key_bytes);
   payload.extend_from_slice(&val_bytes);
-  let csum = crc32(&payload);
+  let csum = Checksum::crc32c(&payload).value;
   writer.write_all(&csum.to_le_bytes()).map_err(map_io)?;
   writer.write_all(&payload).map_err(map_io)?;
   *cur_off = cur_off
@@ -255,7 +261,7 @@ fn flush_internal_block(
   builder: BlockBuilder,
 ) -> ObjResult<()> {
   let body = builder.finish();
-  let csum = crc32(&body);
+  let csum = Checksum::crc32c(&body).value;
   writer.write_all(&csum.to_le_bytes()).map_err(map_io)?;
   writer.write_all(&body).map_err(map_io)?;
   *cur_off = cur_off.saturating_add(4).saturating_add(body.len() as u64);
@@ -543,13 +549,7 @@ impl CatalogIndex {
     file.close().await.map_err(map_io)?;
 
     let want_crc = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    let got_crc = crc32(&buf[4..]);
-    if got_crc != want_crc {
-      return Err(ObjErr::Corrupt {
-        expected: want_crc,
-        actual: got_crc,
-      });
-    }
+    Checksum::new(ChecksumAlg::Crc32c, want_crc).verify(&buf[4..])?;
     Ok(buf[4..].to_vec())
   }
 

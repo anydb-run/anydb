@@ -1,21 +1,20 @@
 //! Explicit versioned tail-footer on-disk object, fence, and version record formats.
 //!
-//! Layout (`OBJ_VERSION = 2`):
+//! Layout (`OBJ_VERSION = 3`):
 //! - `[0 .. payload_len)`: payload bytes starting at offset 0 (exact unpadded length)
 //! - `[payload_len .. aligned_tail_off)`: zero-padding to `SECTOR_ALIGN` (4 KiB)
 //! - `[aligned_tail_off .. aligned_tail_off + key_len)`: UTF-8 key bytes
-//! - `[crc_table_off .. crc_table_off + block_cnt * 4)`: per-block CRC32 table (LE)
-//! - `[file_len - OBJ_FOOTER_LEN .. file_len)`: fixed 56-byte checksummed footer
+//! - `[crc_table_off .. crc_table_off + block_cnt * 4)`: per-block checksum table (LE, tagged alg)
+//! - `[file_len - OBJ_FOOTER_LEN .. file_len)`: fixed 56-byte CRC32C-checksummed footer
 
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
-use crc32fast::Hasher as Crc32;
+use anydb_obj_api::{Checksum, ChecksumAlg, ChecksumHasher, Epoch, ObjErr, ObjKey, ObjMeta, ObjResult};
 use ihash::hash64;
 
 /// Magic prefix/suffix identifying an `anydb_obj_disk` object file.
 pub const OBJ_MAGIC: [u8; 4] = *b"AOBJ";
 
-/// Current on-disk object format version (tail-footer layout, payload at offset 0).
-pub const OBJ_VERSION: u16 = 2;
+/// Current on-disk object format version (tail-footer layout with explicit checksum alg tag).
+pub const OBJ_VERSION: u16 = 3;
 
 /// Sector alignment boundary separating unpadded payload from tail metadata.
 pub const SECTOR_ALIGN: u64 = 4096;
@@ -40,7 +39,7 @@ pub(crate) struct RawFooter {
   pub(crate) version: u64,
   pub(crate) payload_len: u64,
   pub(crate) etag: u64,
-  pub(crate) payload_crc: u32,
+  pub(crate) payload_checksum: Checksum,
   pub(crate) key_len: u32,
   pub(crate) block_cnt: u32,
 }
@@ -86,26 +85,18 @@ impl RawFooter {
       key,
       size_byte: self.payload_len,
       etag: self.etag,
-      crc32c: self.payload_crc,
+      checksum: self.payload_checksum,
       epoch: self.epoch,
       version: self.version,
     }
   }
 }
 
-/// Computes CRC32 over a byte slice.
-#[inline]
-pub(crate) fn crc32(data: &[u8]) -> u32 {
-  let mut h = Crc32::new();
-  h.update(data);
-  h.finalize()
-}
-
 fn footer_checksum(buf: &[u8; OBJ_FOOTER_LEN]) -> u32 {
-  let mut h = Crc32::new();
+  let mut h = ChecksumHasher::new(ChecksumAlg::Crc32c);
   h.update(&buf[0..44]);
   h.update(&buf[48..52]);
-  h.finalize()
+  h.finalize().value
 }
 
 /// Encodes a complete object file with payload at offset 0 and checksummed tail footer.
@@ -115,6 +106,7 @@ pub(crate) fn encode_object(
   epoch: Epoch,
   version: u64,
   block_byte: u32,
+  alg: ChecksumAlg,
 ) -> (Vec<u8>, ObjMeta) {
   let key_bytes = key.as_str().as_bytes();
   let blk = block_byte as usize;
@@ -132,7 +124,7 @@ pub(crate) fn encode_object(
   let pad_len = (aligned_tail_off - payload_len) as usize;
   let total_len = aligned_tail_off as usize + key_bytes.len() + block_cnt * 4 + OBJ_FOOTER_LEN;
 
-  let payload_crc = crc32(data);
+  let payload_checksum = Checksum::compute(alg, data);
   let etag = hash64(data) ^ version;
 
   let mut out = Vec::with_capacity(total_len);
@@ -142,7 +134,7 @@ pub(crate) fn encode_object(
   }
   out.extend_from_slice(key_bytes);
   for chunk in data.chunks(blk) {
-    out.extend_from_slice(&crc32(chunk).to_le_bytes());
+    out.extend_from_slice(&Checksum::compute(alg, chunk).value.to_le_bytes());
   }
 
   let mut footer = [0_u8; OBJ_FOOTER_LEN];
@@ -151,10 +143,11 @@ pub(crate) fn encode_object(
   footer[12..20].copy_from_slice(&version.to_le_bytes());
   footer[20..28].copy_from_slice(&payload_len.to_le_bytes());
   footer[28..36].copy_from_slice(&etag.to_le_bytes());
-  footer[36..40].copy_from_slice(&payload_crc.to_le_bytes());
+  footer[36..40].copy_from_slice(&payload_checksum.value.to_le_bytes());
   footer[40..44].copy_from_slice(&(key_bytes.len() as u32).to_le_bytes());
   footer[48..50].copy_from_slice(&OBJ_VERSION.to_le_bytes());
-  footer[50..52].copy_from_slice(&0_u16.to_le_bytes());
+  footer[50] = alg.tag();
+  footer[51] = 0;
   footer[52..56].copy_from_slice(&OBJ_MAGIC);
   let f_crc = footer_checksum(&footer);
   footer[44..48].copy_from_slice(&f_crc.to_le_bytes());
@@ -164,14 +157,14 @@ pub(crate) fn encode_object(
     key: key.clone(),
     size_byte: payload_len,
     etag,
-    crc32c: payload_crc,
+    checksum: payload_checksum,
     epoch,
     version,
   };
   (out, meta)
 }
 
-/// Decodes and checksum-verifies the fixed 56-byte object tail footer.
+/// Decodes and CRC32C-verifies the fixed 56-byte object tail footer.
 pub(crate) fn decode_footer(buf: &[u8]) -> ObjResult<RawFooter> {
   if buf.len() != OBJ_FOOTER_LEN {
     return Err(ObjErr::Corrupt {
@@ -194,6 +187,12 @@ pub(crate) fn decode_footer(buf: &[u8]) -> ObjResult<RawFooter> {
       actual: u32::from(version_tag),
     });
   }
+  if raw[51] != 0 {
+    return Err(ObjErr::Corrupt {
+      expected: 0,
+      actual: u32::from(raw[51]),
+    });
+  }
   let expected_crc = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
   let actual_crc = footer_checksum(&raw);
   if actual_crc != expected_crc {
@@ -202,6 +201,7 @@ pub(crate) fn decode_footer(buf: &[u8]) -> ObjResult<RawFooter> {
       actual: actual_crc,
     });
   }
+  let alg = ChecksumAlg::from_tag(raw[50])?;
   let block_byte = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
   if block_byte == 0 {
     return Err(ObjErr::Corrupt {
@@ -220,6 +220,7 @@ pub(crate) fn decode_footer(buf: &[u8]) -> ObjResult<RawFooter> {
       actual: 0,
     })?
   };
+  let payload_val = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]);
   Ok(RawFooter {
     block_byte,
     epoch: Epoch(u64::from_le_bytes([
@@ -232,24 +233,24 @@ pub(crate) fn decode_footer(buf: &[u8]) -> ObjResult<RawFooter> {
     etag: u64::from_le_bytes([
       raw[28], raw[29], raw[30], raw[31], raw[32], raw[33], raw[34], raw[35],
     ]),
-    payload_crc: u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]),
+    payload_checksum: Checksum::new(alg, payload_val),
     key_len: u32::from_le_bytes([raw[40], raw[41], raw[42], raw[43]]),
     block_cnt,
   })
 }
 
-/// Encodes one epoch-fence record.
+/// Encodes one epoch-fence record protected by CRC32C.
 pub(crate) fn encode_fence(epoch: Epoch) -> [u8; FENCE_RECORD_LEN] {
   let mut buf = [0_u8; FENCE_RECORD_LEN];
   buf[0..4].copy_from_slice(&FENCE_MAGIC);
   buf[4..8].copy_from_slice(&u32::from(OBJ_VERSION).to_le_bytes());
   buf[8..16].copy_from_slice(&epoch.0.to_le_bytes());
-  let crc = crc32(&buf[..16]);
+  let crc = Checksum::crc32c(&buf[..16]).value;
   buf[16..20].copy_from_slice(&crc.to_le_bytes());
   buf
 }
 
-/// Decodes and checksum-verifies one epoch-fence record.
+/// Decodes and CRC32C-verifies one epoch-fence record, rejecting legacy versions.
 pub(crate) fn decode_fence(buf: &[u8]) -> ObjResult<Epoch> {
   if buf.len() != FENCE_RECORD_LEN || buf[0..4] != FENCE_MAGIC {
     return Err(ObjErr::Corrupt {
@@ -257,14 +258,15 @@ pub(crate) fn decode_fence(buf: &[u8]) -> ObjResult<Epoch> {
       actual: buf.len() as u32,
     });
   }
-  let expected_crc = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-  let actual_crc = crc32(&buf[..16]);
-  if actual_crc != expected_crc {
+  let ver = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+  if ver != u32::from(OBJ_VERSION) {
     return Err(ObjErr::Corrupt {
-      expected: expected_crc,
-      actual: actual_crc,
+      expected: u32::from(OBJ_VERSION),
+      actual: ver,
     });
   }
+  let expected_crc = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+  Checksum::new(ChecksumAlg::Crc32c, expected_crc).verify(&buf[..16])?;
   Ok(Epoch(u64::from_le_bytes([
     buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
   ])))

@@ -6,7 +6,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
+use anydb_obj_api::{ChecksumAlg, Epoch, ObjErr, ObjKey, ObjStore, PutMode, RangeSpec};
 use anydb_obj_disk::{DiskCfg, DiskObjStore, SyncPolicy};
 use hio::{Runtime, spawn_local};
 
@@ -35,6 +35,7 @@ fn disk_store_crud_range_and_offset_zero_layout() {
       root: dir.0.clone(),
       block_byte: 64,
       sync_policy: SyncPolicy::SyncAll,
+      checksum_alg: ChecksumAlg::Crc32c,
     };
     let store = DiskObjStore::open(cfg.clone()).await.unwrap();
 
@@ -100,6 +101,7 @@ fn disk_store_detects_bitrot_and_truncation() {
       root: dir.0.clone(),
       block_byte: 64,
       sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
     };
     let store = DiskObjStore::open(cfg).await.unwrap();
     let key = ObjKey::parse("sst/corrupt.sst").unwrap();
@@ -159,6 +161,7 @@ fn disk_store_two_instance_race_fence_and_monotonic_version() {
       root: dir.0.clone(),
       block_byte: 64,
       sync_policy: SyncPolicy::Buffered,
+      checksum_alg: ChecksumAlg::Crc32c,
     };
     let s1 = Rc::new(DiskObjStore::open(cfg.clone()).await.unwrap());
     let s2 = Rc::new(DiskObjStore::open(cfg.clone()).await.unwrap());

@@ -10,10 +10,9 @@ use std::{
 };
 
 use anydb_obj_api::{
-  Epoch, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey, ObjListPaginated, ObjResult,
-  ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
+  ChecksumHasher, Epoch, ListCursor, ListPageReq, MAX_SMALL_OBJ_BYTE, ObjErr, ObjKey,
+  ObjListPaginated, ObjResult, ObjStore, ObjStreamStore, RangeSpec, StreamGetReq, StreamPutInit,
 };
-use crc32fast::Hasher as Crc32;
 use hio_quic_plain::{PlainEndpoint, PlainStream};
 use hio_rpc::{
   CallCtx, ERR_CANCELED, ERR_DEADLINE_EXCEEDED, IdemBegin, IdemOutcome, IdemState, IdemTable,
@@ -252,6 +251,7 @@ async fn dispatch_unary<S: ObjStore + ObjListPaginated>(
       }
       let key = ObjKey::parse(&req.key)?;
       let mode = req.to_mode()?;
+      let _ = req.validate_wire_and_checksum()?;
       let meta = store.put(&key, &req.data, mode).await?;
       encode_msg(&MetaMsg::from_meta(&meta)).map_err(map_rpc_err)
     }
@@ -335,6 +335,7 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
     ));
   }
   let init_msg: PutStreamInitMsg = decode_msg(&first.payload).map_err(map_rpc_err)?;
+  let init_alg = init_msg.validate_wire()?;
   let key = ObjKey::parse(&init_msg.key)?;
   let mode = init_msg.to_mode()?;
   let init = StreamPutInit {
@@ -342,6 +343,7 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
     mode,
     chunk_byte: init_msg.chunk_byte as usize,
     max_inflight: init_msg.max_inflight as usize,
+    checksum_alg: init_alg,
   };
   init.validate()?;
 
@@ -362,7 +364,7 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
   let expected_seq = Rc::new(Cell::new(0_u64));
   let total_bytes = Rc::new(Cell::new(0_u64));
   let unacked = Rc::new(Cell::new(0_u32));
-  let hasher = Rc::new(RefCell::new(Crc32::new()));
+  let hasher = Rc::new(RefCell::new(ChecksumHasher::new(init_alg)));
   let chunk_byte = init.chunk_byte;
 
   let meta = store
@@ -444,17 +446,16 @@ async fn handle_put_stream<D: UdpDriver + 'static, S: ObjStreamStore>(
             };
             let got_bytes = total_bytes.get();
             let got_cnt = expected_seq.get();
-            let got_crc = hasher.borrow().clone().finalize();
-            if commit.total_bytes != got_bytes
-              || commit.chunk_cnt != got_cnt
-              || commit.crc32c != got_crc
-            {
-              Err(ObjErr::Protocol(
-                "put_stream commit integrity mismatch".into(),
-              ))
-            } else {
-              Ok(None)
-            }
+            let got_checksum = hasher.borrow().finalize_clone();
+            let res = commit.validate_wire().and_then(|want_checksum| {
+              if commit.total_bytes != got_bytes || commit.chunk_cnt != got_cnt {
+                return Err(ObjErr::Protocol(
+                  "put_stream commit integrity mismatch".into(),
+                ));
+              }
+              got_checksum.verify_match(want_checksum)
+            });
+            res.map(|()| None)
           }
           _ => Err(ObjErr::Protocol("unexpected put_stream frame kind".into())),
         };
