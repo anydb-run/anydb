@@ -62,7 +62,7 @@ fn finish_frame(mut body: Vec<u8>) -> Vec<u8> {
   body
 }
 
-fn verify_frame<'a>(raw: &'a [u8], magic: [u8; 4], version: u16) -> PoolResult<&'a [u8]> {
+fn verify_frame(raw: &[u8], magic: [u8; 4], version: u16) -> PoolResult<&[u8]> {
   if raw.len() < 10 {
     return Err(PoolErr::Obj(ObjErr::Corrupt {
       expected: 10,

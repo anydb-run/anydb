@@ -8,13 +8,13 @@ use std::{
 };
 
 use anydb_obj_api::{
-  Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PoolId, PutMode, RangeSpec,
-  SetId,
+  Checksum, Epoch, MemObjStore, ObjErr, ObjKey, ObjMeta, ObjResult, ObjStore, PoolId, PutMode,
+  RangeSpec, SetId,
 };
 use anydb_obj_ec::EcProfile;
 use anydb_obj_pool::{
   ClusterCfg, DriveHealth, DriveSpec, ErasureSetCfg, HealthCfg, PoolCfg, PoolCluster, PoolErr,
-  PoolState, single_drive_profile,
+  PoolState, PutEcOpts, single_drive_profile,
 };
 use hio::time::sleep;
 
@@ -171,10 +171,12 @@ async fn o05_crash_points_never_expose_mixed_versions() {
       .put_ec_cas(
         &key,
         &v2,
-        PutMode::Overwrite,
-        anydb_obj_api::Checksum::crc32c(&v2),
-        Some(m1.version + 99),
-        None,
+        PutEcOpts {
+          mode: PutMode::Overwrite,
+          checksum: Checksum::crc32c(&v2),
+          expected_version: Some(m1.version + 99),
+          tier: None,
+        },
       )
       .await,
     Err(PoolErr::VersionConflict { .. })

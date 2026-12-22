@@ -13,15 +13,28 @@ use crate::{
     EntryKind, PersistedObjEntry, decode_fence, encode_fence, fence_key, make_shard_key,
     obj_cas_key, obj_entry_key,
   },
-  cluster::PoolCluster,
+  cluster::{DriveSnapshot, PoolCluster},
   error::{PoolErr, PoolResult},
   types::{ObjLocator, PoolCodec, PoolState},
 };
 
+/// Options controlling conditional CAS placement for [`PoolCluster::put_ec_cas`].
+#[derive(Debug, Clone)]
+pub struct PutEcOpts<'a> {
+  /// Write precondition (`Overwrite`, `IfAbsent`, or `Fence`).
+  pub mode: PutMode,
+  /// Precomputed checksum verified before encoding or publishing.
+  pub checksum: Checksum,
+  /// Optional exact version required before committing this write.
+  pub expected_version: Option<u64>,
+  /// Optional target storage tier label.
+  pub tier: Option<&'a str>,
+}
+
 struct ReadTarget<B> {
   loc: ObjLocator,
   codec: PoolCodec,
-  drive_li: Vec<(Box<str>, Option<B>)>,
+  drive_li: DriveSnapshot<B>,
 }
 
 impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
@@ -100,7 +113,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
   pub async fn put_ec(&self, key: &ObjKey, data: &[u8], mode: PutMode) -> PoolResult<ObjMeta> {
     let alg = self.state.borrow().cfg.checksum_alg;
     let checksum = Checksum::compute(alg, data);
-    self.put_ec_cas(key, data, mode, checksum, None, None).await
+    self
+      .put_ec_cas(
+        key,
+        data,
+        PutEcOpts {
+          mode,
+          checksum,
+          expected_version: None,
+          tier: None,
+        },
+      )
+      .await
   }
 
   /// Writes `data` into an active pool matching `tier`.
@@ -114,7 +138,16 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     let alg = self.state.borrow().cfg.checksum_alg;
     let checksum = Checksum::compute(alg, data);
     self
-      .put_ec_cas(key, data, mode, checksum, None, Some(tier))
+      .put_ec_cas(
+        key,
+        data,
+        PutEcOpts {
+          mode,
+          checksum,
+          expected_version: None,
+          tier: Some(tier),
+        },
+      )
       .await
   }
 
@@ -126,7 +159,18 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     mode: PutMode,
     expected: Checksum,
   ) -> PoolResult<ObjMeta> {
-    self.put_ec_cas(key, data, mode, expected, None, None).await
+    self
+      .put_ec_cas(
+        key,
+        data,
+        PutEcOpts {
+          mode,
+          checksum: expected,
+          expected_version: None,
+          tier: None,
+        },
+      )
+      .await
   }
 
   /// Writes immutable versioned shards and commits the catalog entry via exact version CAS.
@@ -134,11 +178,14 @@ impl<B: ObjStore + Clone, M: ObjStore + Clone> PoolCluster<B, M> {
     &self,
     key: &ObjKey,
     data: &[u8],
-    mode: PutMode,
-    expected: Checksum,
-    expected_version: Option<u64>,
-    tier: Option<&str>,
+    opts: PutEcOpts<'_>,
   ) -> PoolResult<ObjMeta> {
+    let PutEcOpts {
+      mode,
+      checksum: expected,
+      expected_version,
+      tier,
+    } = opts;
     expected.verify(data)?;
     let existing = self.load_latest_entry(key).await?;
     let prev_ver = existing.map_or(0, |e| e.loc.version);

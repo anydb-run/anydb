@@ -16,6 +16,9 @@ use crate::{
   },
 };
 
+pub(crate) type DriveSnapshot<B> = Vec<(Box<str>, Option<B>)>;
+type RawDriveRow<B> = (Box<str>, bool, B);
+
 pub(crate) struct ActivePool<B> {
   pub(crate) pool_id: PoolId,
   pub(crate) weight: u32,
@@ -317,13 +320,13 @@ impl<B, M> PoolCluster<B, M> {
     pool_idx: usize,
     set_idx: usize,
     now: Instant,
-  ) -> Vec<(Box<str>, Option<B>)>
+  ) -> DriveSnapshot<B>
   where
     B: Clone,
   {
     let mut st = self.state.borrow_mut();
     let hcfg = st.cfg.health;
-    let drives: Vec<(Box<str>, bool, B)> = st.pool_li[pool_idx].set_li[set_idx]
+    let drives: Vec<RawDriveRow<B>> = st.pool_li[pool_idx].set_li[set_idx]
       .drive_li
       .iter()
       .map(|d| (d.endpoint.clone(), d.online, d.store.clone()))

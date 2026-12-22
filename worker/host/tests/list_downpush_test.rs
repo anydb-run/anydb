@@ -4,8 +4,8 @@ use std::{
 };
 
 use anydb_obj_api::{
-  Epoch, ListCursor, ListPage, ListPageReq, ObjKey, ObjListPaginated, ObjMeta, ObjResult, ObjStore,
-  PutMode, RangeSpec,
+  Checksum, ChecksumAlg, Epoch, ListCursor, ListPage, ListPageReq, ObjKey, ObjListPaginated,
+  ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec,
 };
 use anydb_worker_host::ObjHostAdapter;
 use anydb_worker_spi::{ObjHost, ObjListOpt};
@@ -58,7 +58,7 @@ impl ObjListPaginated for MillionStore {
         key,
         size_byte: 1,
         etag: index as u64,
-        crc32c: 0,
+        checksum: Checksum::new(ChecksumAlg::Crc32c, 0),
         epoch: Epoch(0),
         version: index as u64,
       });
@@ -95,4 +95,3 @@ async fn list_reads_only_requested_page_from_million_objects() {
   assert_eq!(calls.get(), 1);
   assert_eq!(last_limit.get(), 10);
 }
-
