@@ -14,8 +14,20 @@ homepage.workspace = true
 workspace = true
 
 [features]
-default = ["builtin_all", "pg_abi"]
-all = ["builtin_all", "pg_abi"]
+default = ["builtin_all", "pg_abi", "dns", "mail_send"]
+all = ["builtin_all", "pg_abi", "dns", "mail_send"]
+dns = [
+  "dep:anydb_tenant_spi",
+  "dep:anydb_dns_core",
+  "dep:anydb_dns_server",
+  "dep:anydb_dns_verify"
+]
+mail_send = [
+  "dns",
+  "dep:anydb_mail_core",
+  "dep:anydb_mail_server",
+  "dep:anydb_sys_table"
+]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -91,6 +103,13 @@ thiserror.workspace = true
 hio_ctrl = "0.1.1"
 hio_conn = "0.1.2"
 anydb_pg_engine.workspace = true
+anydb_tenant_spi = { workspace = true, optional = true }
+anydb_dns_core = { workspace = true, optional = true }
+anydb_dns_server = { workspace = true, optional = true }
+anydb_dns_verify = { workspace = true, optional = true }
+anydb_mail_core = { workspace = true, optional = true }
+anydb_mail_server = { workspace = true, optional = true }
+anydb_sys_table = { workspace = true, optional = true }
 anydb_runtime.workspace = true
 anydb_kv_spi.workspace = true
 anydb_worker_spi = { workspace = true, optional = true }

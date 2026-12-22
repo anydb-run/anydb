@@ -11,6 +11,8 @@ pub mod config;
 pub mod error;
 pub mod net_tune;
 pub mod reload;
+#[cfg(feature = "dns")]
+pub mod service;
 pub mod server;
 pub mod worker;
 #[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
