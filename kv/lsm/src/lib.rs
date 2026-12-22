@@ -5,6 +5,7 @@ mod engine;
 mod error;
 mod gate;
 mod keys;
+mod persist;
 mod replay;
 
 pub use config::{DurabilityMode, LsmCfg};

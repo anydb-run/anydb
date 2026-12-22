@@ -4,18 +4,20 @@ use std::{cell::RefCell, collections::VecDeque, mem, rc::Rc};
 
 use anydb_cache_hybrid::{BlockKey, HybridCache};
 use anydb_kv_format::{
-  CompressionKind, DataBlock, EntryKind, FOOTER_LEN, FormatErr, Manifest, SstBuilder, SstFilterRef,
-  SstFooter, SstIndexRef, SstMeta, WalOp, WalRecord, decode_manifest, encode_wal_batch,
-  encode_wal_frame, try_encode_manifest,
+  DataBlock, EntryKind, FOOTER_LEN, Manifest, SstFilterRef, SstFooter, SstIndexRef, SstMeta, WalOp,
+  WalRecord, try_encode_manifest,
 };
-use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjListPaginated, ObjStore, PutMode};
+use anydb_obj_api::{Epoch, ObjKey, ObjListPaginated, ObjStore, PutMode};
 use hio_cache::{BlockKind, CacheStats};
 
 use crate::{
   config::{DurabilityMode, LsmCfg},
   error::{LsmErr, LsmResult},
   gate::AsyncGate,
-  keys::{manifest_cas_key, manifest_key, map_obj_err, parse_key, sst_key_str, wal_key},
+  keys::{map_obj_err, parse_key, wal_key},
+  persist::{
+    build_wal_segments, load_manifest, publish_manifest_cas, trim_pending_up_to, write_sst_once,
+  },
   replay::{MemTable, ReplayOut, apply_wal_to_mem, replay_wal_cursor, replay_wal_paginated},
 };
 
@@ -282,7 +284,14 @@ impl<O: ObjStore> LsmEngine<O> {
     let meta = match inflight.sst_meta {
       Some(existing) => existing,
       None => {
-        let built_meta = self.write_sst_once(inflight.gen_id, inflight.layer_cnt).await?;
+        let merged = self.merge_frozen_layers(inflight.layer_cnt);
+        let built_meta = write_sst_once(
+          &self.inner.obj,
+          &self.inner.cfg,
+          inflight.gen_id,
+          merged,
+        )
+        .await?;
         let mut st = self.inner.state.borrow_mut();
         if let Some(f) = st.in_flight_flush.as_mut() {
           f.sst_meta = Some(built_meta.clone());
@@ -302,9 +311,14 @@ impl<O: ObjStore> LsmEngine<O> {
       (candidate, bytes, st.manifest_obj_ver)
     };
 
-    let published_ver = self
-      .publish_manifest_cas(inflight.gen_id, &manifest_bytes, expected_obj_ver)
-      .await?;
+    let published_ver = publish_manifest_cas(
+      &self.inner.obj,
+      &self.inner.cfg,
+      inflight.gen_id,
+      &manifest_bytes,
+      expected_obj_ver,
+    )
+    .await?;
 
     let mut st = self.inner.state.borrow_mut();
     st.manifest = candidate;
@@ -417,129 +431,16 @@ impl<O: ObjStore> LsmEngine<O> {
     }
   }
 
-  async fn write_sst_once(&self, gen_id: u64, layer_cnt: usize) -> LsmResult<SstMeta> {
-    let merged = {
-      let st = self.inner.state.borrow();
-      let mut merged = MemTable::new();
-      let end = layer_cnt.min(st.imm_li.len());
-      for layer in &st.imm_li[..end] {
-        for (k, v) in &layer.table {
-          merged.insert(k.clone(), v.clone());
-        }
-      }
-      merged
-    };
-    let mut builder = SstBuilder::new(self.inner.cfg.block_size_byte).with_level(0)?;
-    for (k, v) in &merged {
-      match v {
-        Some(bytes) => builder.push(k, EntryKind::Put, bytes)?,
-        None => builder.push(k, EntryKind::Delete, &[])?,
+  fn merge_frozen_layers(&self, layer_cnt: usize) -> MemTable {
+    let st = self.inner.state.borrow();
+    let mut merged = MemTable::new();
+    let end = layer_cnt.min(st.imm_li.len());
+    for layer in &st.imm_li[..end] {
+      for (k, v) in &layer.table {
+        merged.insert(k.clone(), v.clone());
       }
     }
-    let built = builder.finish()?;
-    let obj_key_str = sst_key_str(self.inner.cfg.shard_id, gen_id);
-    let obj_key = parse_key(&obj_key_str)?;
-
-    match self.inner.obj.head(&obj_key).await {
-      Ok(existing) => {
-        let same_owner = existing.epoch == self.inner.cfg.epoch;
-        let same_len = existing.size_byte == built.bytes.len() as u64;
-        if same_owner && same_len && existing.checksum.verify(&built.bytes).is_ok() {
-          return Ok(SstMeta {
-            sst_id: gen_id,
-            level: 0,
-            obj_key: obj_key_str,
-            min_key: built.min_key,
-            max_key: built.max_key,
-            size_byte: built.bytes.len() as u64,
-            entry_cnt: built.entry_cnt,
-          });
-        }
-        if existing.epoch > self.inner.cfg.epoch {
-          return Err(LsmErr::Fenced {
-            expected: existing.epoch,
-            actual: self.inner.cfg.epoch,
-          });
-        }
-        return Err(LsmErr::ManifestConflict { version: gen_id });
-      }
-      Err(ObjErr::NotFound) => {
-        self
-          .inner
-          .obj
-          .put(&obj_key, &built.bytes, self.fence_mode())
-          .await
-          .map_err(map_obj_err)?;
-      }
-      Err(e) => return Err(map_obj_err(e)),
-    }
-
-    Ok(SstMeta {
-      sst_id: gen_id,
-      level: 0,
-      obj_key: obj_key_str,
-      min_key: built.min_key,
-      max_key: built.max_key,
-      size_byte: built.bytes.len() as u64,
-      entry_cnt: built.entry_cnt,
-    })
-  }
-
-  async fn publish_manifest_cas(
-    &self,
-    cas_ver: u64,
-    manifest_bytes: &[u8],
-    expected_obj_ver: Option<u64>,
-  ) -> LsmResult<u64> {
-    let m_key = manifest_key(self.inner.cfg.shard_id)?;
-    match self.inner.obj.head(&m_key).await {
-      Ok(remote_meta) => {
-        if Some(remote_meta.version) != expected_obj_ver {
-          let remote_bytes = self.inner.obj.get(&m_key).await.map_err(map_obj_err)?;
-          if remote_bytes == manifest_bytes {
-            return Ok(remote_meta.version);
-          }
-          if remote_meta.epoch > self.inner.cfg.epoch {
-            return Err(LsmErr::Fenced {
-              expected: remote_meta.epoch,
-              actual: self.inner.cfg.epoch,
-            });
-          }
-          return Err(LsmErr::ManifestConflict { version: cas_ver });
-        }
-      }
-      Err(ObjErr::NotFound) => {
-        if expected_obj_ver.is_some() {
-          return Err(LsmErr::ManifestConflict { version: cas_ver });
-        }
-      }
-      Err(e) => return Err(map_obj_err(e)),
-    }
-
-    let cas_key = manifest_cas_key(self.inner.cfg.shard_id, self.inner.cfg.epoch, cas_ver)?;
-    match self
-      .inner
-      .obj
-      .put(&cas_key, manifest_bytes, PutMode::IfAbsent)
-      .await
-    {
-      Ok(_) => {}
-      Err(ObjErr::AlreadyExists) => {
-        let existing = self.inner.obj.get(&cas_key).await.map_err(map_obj_err)?;
-        if existing != manifest_bytes {
-          return Err(LsmErr::ManifestConflict { version: cas_ver });
-        }
-      }
-      Err(e) => return Err(map_obj_err(e)),
-    }
-
-    let published = self
-      .inner
-      .obj
-      .put(&m_key, manifest_bytes, self.fence_mode())
-      .await
-      .map_err(map_obj_err)?;
-    Ok(published.version)
+    merged
   }
 
   async fn get_in_sst(&self, meta: &SstMeta, key: &[u8]) -> LsmResult<Option<Option<Vec<u8>>>> {
@@ -721,94 +622,6 @@ impl<O: ObjStore + ObjListPaginated> LsmEngine<O> {
       manifest_obj_ver,
       replayed,
     ))
-  }
-}
-
-async fn load_manifest<O: ObjStore>(
-  obj: &O,
-  shard_id: u64,
-  epoch: Epoch,
-) -> LsmResult<(Manifest, Option<u64>)> {
-  let m_key = manifest_key(shard_id)?;
-  match obj.head(&m_key).await {
-    Ok(meta) => {
-      let raw = obj.get(&m_key).await.map_err(map_obj_err)?;
-      let mut manifest = decode_manifest(&raw)?;
-      manifest.epoch = epoch.0;
-      Ok((manifest, Some(meta.version)))
-    }
-    Err(ObjErr::NotFound) => Ok((
-      Manifest {
-        shard_id,
-        epoch: epoch.0,
-        next_sst_id: 1,
-        wal_flushed_seq: 0,
-        low_watermark_seq: 0,
-        sst_li: Vec::new(),
-      },
-      None,
-    )),
-    Err(e) => Err(map_obj_err(e)),
-  }
-}
-
-fn trim_pending_up_to(pending: &mut VecDeque<WalRecord>, seq: u64) {
-  while pending.front().is_some_and(|r| r.seq <= seq) {
-    let _ = pending.pop_front();
-  }
-}
-
-fn build_wal_segments(
-  pending: &VecDeque<WalRecord>,
-  extra: Option<&WalRecord>,
-  split_at: Option<u64>,
-) -> LsmResult<Vec<(u64, u64, Vec<u8>)>> {
-  let mut before = Vec::new();
-  let mut after = Vec::new();
-  for rec in pending {
-    if let Some(boundary) = split_at
-      && rec.seq <= boundary
-    {
-      before.push(rec.clone());
-    } else {
-      after.push(rec.clone());
-    }
-  }
-  if let Some(rec) = extra {
-    if let Some(boundary) = split_at
-      && rec.seq <= boundary
-    {
-      before.push(rec.clone());
-    } else {
-      after.push(rec.clone());
-    }
-  }
-  let mut out = Vec::with_capacity(2);
-  if !before.is_empty() {
-    out.push(encode_segment(&before)?);
-  }
-  if !after.is_empty() {
-    out.push(encode_segment(&after)?);
-  }
-  Ok(out)
-}
-
-fn encode_segment(recs: &[WalRecord]) -> LsmResult<(u64, u64, Vec<u8>)> {
-  let first_seq = recs.first().map_or(0, |r| r.seq);
-  let last_seq = recs.last().map_or(0, |r| r.seq);
-  if recs.len() == 1 {
-    return Ok((first_seq, last_seq, encode_wal_frame(&recs[0])));
-  }
-  match encode_wal_batch(recs, CompressionKind::Lz4Frame) {
-    Ok(bytes) => Ok((first_seq, last_seq, bytes)),
-    Err(FormatErr::PayloadTooLarge { .. }) => {
-      let mut out = Vec::new();
-      for rec in recs {
-        out.extend_from_slice(&encode_wal_frame(rec));
-      }
-      Ok((first_seq, last_seq, out))
-    }
-    Err(e) => Err(LsmErr::Format(e)),
   }
 }
 

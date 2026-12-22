@@ -1,7 +1,7 @@
 use core::{
   cell::RefCell,
   future::Future,
-  pin::Pin,
+  pin::{Pin, pin},
   task::{Context, Poll, Waker},
 };
 use std::{
@@ -35,9 +35,9 @@ enum TargetKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FaultMode {
-  FailOnce,
-  PendingOnce,
-  CommitThenPendingOnce,
+  Fail,
+  Pending,
+  CommitThenPending,
 }
 
 #[derive(Default)]
@@ -80,6 +80,18 @@ impl FaultObjStore {
     let idx = st.faults.iter().position(|(t, _)| *t == target)?;
     st.faults.remove(idx).map(|(_, m)| m)
   }
+
+  fn record_put(&self, target: TargetKind, key: &ObjKey) {
+    let mut st = self.state.borrow_mut();
+    match target {
+      TargetKind::Sst => {
+        *st.sst_puts.entry(key.as_str().to_owned()).or_insert(0) += 1;
+      }
+      TargetKind::Wal => st.wal_puts += 1,
+      TargetKind::Manifest => st.manifest_puts += 1,
+      TargetKind::ManifestCas => {}
+    }
+  }
 }
 
 fn classify_key(key: &ObjKey) -> Option<TargetKind> {
@@ -112,39 +124,22 @@ impl ObjStore for FaultObjStore {
     if let Some(target) = classify_key(key) {
       if let Some(fault) = self.take_fault(target) {
         match fault {
-          FaultMode::FailOnce => {
+          FaultMode::Fail => {
             return Err(ObjErr::Backend(Box::from("injected put failure")));
           }
-          FaultMode::PendingOnce => {
+          FaultMode::Pending => {
             PendingOnce.await;
             return Err(ObjErr::Cancelled);
           }
-          FaultMode::CommitThenPendingOnce => {
-            let mut st = self.state.borrow_mut();
-            match target {
-              TargetKind::Sst => {
-                *st.sst_puts.entry(key.as_str().to_owned()).or_insert(0) += 1;
-              }
-              TargetKind::Wal => st.wal_puts += 1,
-              TargetKind::Manifest => st.manifest_puts += 1,
-              TargetKind::ManifestCas => {}
-            }
-            drop(st);
+          FaultMode::CommitThenPending => {
+            self.record_put(target, key);
             let _ = self.inner.put(key, data, mode).await?;
             PendingOnce.await;
             return Err(ObjErr::Cancelled);
           }
         }
       }
-      let mut st = self.state.borrow_mut();
-      match target {
-        TargetKind::Sst => {
-          *st.sst_puts.entry(key.as_str().to_owned()).or_insert(0) += 1;
-        }
-        TargetKind::Wal => st.wal_puts += 1,
-        TargetKind::Manifest => st.manifest_puts += 1,
-        TargetKind::ManifestCas => {}
-      }
+      self.record_put(target, key);
     }
     self.inner.put(key, data, mode).await
   }
@@ -187,7 +182,7 @@ impl ObjListPaginated for FaultObjStore {
 fn poll_once_and_cancel<F: Future>(fut: F) {
   let waker = Waker::noop();
   let mut cx = Context::from_waker(waker);
-  let mut pinned = Box::pin(fut);
+  let mut pinned = pin!(fut);
   let poll = pinned.as_mut().poll(&mut cx);
   assert!(poll.is_pending(), "expected future to suspend for cancel");
 }
@@ -258,17 +253,17 @@ async fn k02_wal_fault_and_cancel_atomicity() {
   assert_eq!(e1.put(b"a".to_vec(), b"1".to_vec()).await.unwrap(), 1);
 
   // flush_wal failure keeps queued records for ordered retry.
-  obj.inject(TargetKind::Wal, FaultMode::FailOnce);
+  obj.inject(TargetKind::Wal, FaultMode::Fail);
   assert!(e1.flush_wal().await.is_err());
   assert_eq!(e1.durable_wal_seq(), 0);
 
   // flush_wal cancellation before commit keeps queued records intact.
-  obj.inject(TargetKind::Wal, FaultMode::PendingOnce);
+  obj.inject(TargetKind::Wal, FaultMode::Pending);
   poll_once_and_cancel(e1.flush_wal());
   assert_eq!(e1.durable_wal_seq(), 0);
 
   // SyncWal failure stays invisible and does not advance seq.
-  obj.inject(TargetKind::Wal, FaultMode::FailOnce);
+  obj.inject(TargetKind::Wal, FaultMode::Fail);
   assert!(
     e1.write_batch(
       vec![WalOp::put(b"bad1".to_vec(), b"x".to_vec())],
@@ -281,7 +276,7 @@ async fn k02_wal_fault_and_cancel_atomicity() {
   assert_eq!(e1.next_seq(), 2);
 
   // SyncWal cancel before commit stays invisible.
-  obj.inject(TargetKind::Wal, FaultMode::PendingOnce);
+  obj.inject(TargetKind::Wal, FaultMode::Pending);
   poll_once_and_cancel(e1.write_batch(
     vec![WalOp::put(b"bad2".to_vec(), b"y".to_vec())],
     Some(DurabilityMode::SyncWal),
@@ -303,7 +298,7 @@ async fn k02_wal_fault_and_cancel_atomicity() {
 
   // Cancel after commit: next flush_wal/reopen sees seq 3 without losing it.
   assert_eq!(e1.put(b"c".to_vec(), b"3".to_vec()).await.unwrap(), 3);
-  obj.inject(TargetKind::Wal, FaultMode::CommitThenPendingOnce);
+  obj.inject(TargetKind::Wal, FaultMode::CommitThenPending);
   poll_once_and_cancel(e1.flush_wal());
 
   let (dir2, e2) = open_engine("wal2", 2, 2, DurabilityMode::SyncWal, obj).await;
@@ -325,17 +320,17 @@ async fn k02_sst_fault_and_cancel_keeps_frozen_readable_and_writes_once() {
   assert_eq!(e1.put(b"k1".to_vec(), b"v1".to_vec()).await.unwrap(), 1);
   assert_eq!(e1.put(b"k2".to_vec(), b"v2".to_vec()).await.unwrap(), 2);
 
-  obj.inject(TargetKind::Sst, FaultMode::FailOnce);
+  obj.inject(TargetKind::Sst, FaultMode::Fail);
   assert!(e1.flush().await.is_err());
   assert_eq!(e1.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
   assert_eq!(e1.manifest_snapshot().sst_li.len(), 0);
 
-  obj.inject(TargetKind::Sst, FaultMode::PendingOnce);
+  obj.inject(TargetKind::Sst, FaultMode::Pending);
   poll_once_and_cancel(e1.flush());
   assert_eq!(e1.get(b"k2").await.unwrap(), Some(b"v2".to_vec()));
 
   // CommitThenPendingOnce writes SST once, then cancels before returning.
-  obj.inject(TargetKind::Sst, FaultMode::CommitThenPendingOnce);
+  obj.inject(TargetKind::Sst, FaultMode::CommitThenPending);
   poll_once_and_cancel(e1.flush());
   assert_eq!(e1.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
 
@@ -362,22 +357,22 @@ async fn k02_manifest_fault_and_cancel_writes_sst_once_and_preserves_atomicity()
   let sst_key = "shard/4/sst/00000000000000000001";
 
   // Fail and cancel at CAS key and Manifest publish.
-  obj.inject(TargetKind::ManifestCas, FaultMode::FailOnce);
+  obj.inject(TargetKind::ManifestCas, FaultMode::Fail);
   assert!(e1.flush().await.is_err());
   assert_eq!(e1.get(b"m1").await.unwrap(), Some(b"v1".to_vec()));
 
-  obj.inject(TargetKind::ManifestCas, FaultMode::PendingOnce);
+  obj.inject(TargetKind::ManifestCas, FaultMode::Pending);
   poll_once_and_cancel(e1.flush());
 
-  obj.inject(TargetKind::Manifest, FaultMode::FailOnce);
+  obj.inject(TargetKind::Manifest, FaultMode::Fail);
   assert!(e1.flush().await.is_err());
 
-  obj.inject(TargetKind::Manifest, FaultMode::PendingOnce);
+  obj.inject(TargetKind::Manifest, FaultMode::Pending);
   poll_once_and_cancel(e1.flush());
   assert_eq!(e1.manifest_snapshot().sst_li.len(), 0);
 
   // Cancel after Manifest actually commits: retry adopts committed version cleanly.
-  obj.inject(TargetKind::Manifest, FaultMode::CommitThenPendingOnce);
+  obj.inject(TargetKind::Manifest, FaultMode::CommitThenPending);
   poll_once_and_cancel(e1.flush());
   let meta = e1.flush().await.unwrap().unwrap();
   assert_eq!(meta.sst_id, 1);
@@ -485,7 +480,7 @@ async fn k02_concurrent_flush_and_wal_split_never_straddles_flushed_seq() {
   assert_eq!(e1.put(b"a".to_vec(), b"1".to_vec()).await.unwrap(), 1);
 
   // Start flush and pause at SST write so in_flight_flush.flushed_seq == 1.
-  obj.inject(TargetKind::Sst, FaultMode::PendingOnce);
+  obj.inject(TargetKind::Sst, FaultMode::Pending);
   poll_once_and_cancel(e1.flush());
 
   // New async write seq 2 flushed while flush(flushed_seq=1) is still pending.
