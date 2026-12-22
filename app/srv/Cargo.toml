@@ -42,13 +42,19 @@ worker_workerd = [
   "dep:anydb_worker_spi",
   "dep:anydb_obj_api",
   "dep:anydb_worker_host",
-  "dep:hipstr"
+  "dep:hipstr",
+  "dep:anydb_worker_deploy",
+  "dep:anydb_cron_sched",
+  "dep:sonic-rs"
 ]
 worker_mock = [
   "dep:anydb_worker_spi",
   "dep:anydb_obj_api",
   "dep:anydb_worker_host",
-  "dep:hipstr"
+  "dep:hipstr",
+  "dep:anydb_worker_deploy",
+  "dep:anydb_cron_sched",
+  "dep:sonic-rs"
 ]
 
 [[bin]]
@@ -89,6 +95,9 @@ anydb_worker_spi = { workspace = true, optional = true }
 anydb_obj_api = { workspace = true, optional = true }
 anydb_worker_host = { workspace = true, optional = true }
 hipstr = { workspace = true, optional = true }
+anydb_worker_deploy = { workspace = true, optional = true }
+anydb_cron_sched = { workspace = true, optional = true }
+sonic-rs = { workspace = true, optional = true }
 anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
 hio_sync.workspace = true
 hio_chan = { version = "0.2.2", features = ["rt"] }
@@ -134,6 +143,10 @@ path = "tests/worker_engine_test.rs"
 [[test]]
 name = "worker_obj_test"
 path = "tests/worker_obj_test.rs"
+
+[[test]]
+name = "worker_deploy_test"
+path = "tests/worker_deploy_test.rs"
 
 [[test]]
 name = "reload_test"

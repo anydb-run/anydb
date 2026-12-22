@@ -1244,6 +1244,7 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cli",
+ "anydb_cron_sched",
  "anydb_engine_spi",
  "anydb_kv_mock",
  "anydb_kv_spi",
@@ -1260,6 +1261,7 @@ dependencies = [
  "anydb_runtime",
  "anydb_runtime_mock",
  "anydb_usage",
+ "anydb_worker_deploy",
  "anydb_worker_host",
  "anydb_worker_spi",
  "anydb_worker_workerd",
@@ -1280,6 +1282,7 @@ dependencies = [
  "sd_reload",
  "serde",
  "serde_nt",
+ "sonic-rs",
  "thiserror",
 ]
 

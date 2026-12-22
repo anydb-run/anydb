@@ -17,5 +17,7 @@ pub mod worker;
 pub mod worker_obj;
 #[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
 pub mod worker_host;
+#[cfg(any(feature = "worker_workerd", feature = "worker_mock"))]
+pub mod worker_deploy;
 
 pub use config::DaemonCfg;
