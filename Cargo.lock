@@ -263,6 +263,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_cluster_consensus"
+version = "0.1.0"
+dependencies = [
+ "icode 0.4.0",
+ "ihash 0.3.1",
+ "memento_hash",
+ "quepaxa_io",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_cluster_route"
 version = "0.1.0"
 dependencies = [
@@ -877,7 +888,7 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "hipstr",
- "ihash 0.2.5",
+ "ihash 0.3.1",
  "phf",
 ]
 
@@ -933,7 +944,7 @@ dependencies = [
  "hio_trait",
  "hipstr",
  "hlc_clock",
- "ihash 0.2.5",
+ "ihash 0.3.1",
  "itoa",
  "log",
  "ordkey",
@@ -994,7 +1005,7 @@ dependencies = [
  "anydb_sql_vm",
  "hio_slab",
  "hipstr",
- "ihash 0.2.5",
+ "ihash 0.3.1",
  "thiserror",
 ]
 
@@ -1010,7 +1021,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hio_sync",
  "hipstr",
- "ihash 0.2.5",
+ "ihash 0.3.1",
  "ipnet",
  "itoa",
  "jiff 1.1.1",
@@ -1045,7 +1056,7 @@ dependencies = [
  "hio_conn",
  "hio_sync",
  "hipstr",
- "ihash 0.2.5",
+ "ihash 0.3.1",
  "pg_bytea",
  "smallvec",
  "thiserror",
@@ -1076,7 +1087,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hipstr",
- "ihash 0.2.5",
+ "ihash 0.3.1",
  "log",
  "ordkey",
  "thiserror",
@@ -1099,7 +1110,7 @@ dependencies = [
  "anydb_sql_ir",
  "bigdecimal",
  "hio_sync",
- "ihash 0.2.5",
+ "ihash 0.3.1",
  "jiff 1.1.1",
  "phf",
  "thiserror",
@@ -3674,6 +3685,17 @@ dependencies = [
  "rand 0.8.8",
  "sha-1",
  "sha2 0.9.9",
+]
+
+[[package]]
+name = "quepaxa_io"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6be8f74c74eb1d4af75bdee953be34d901ac603b6c2dddbbf880cc0adae85f89"
+dependencies = [
+ "ihash 0.3.1",
+ "memento_hash",
+ "thiserror",
 ]
 
 [[package]]
