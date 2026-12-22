@@ -9,7 +9,8 @@
 
 use std::borrow::Cow;
 
-use anydb_plugin_spi::{FuncSig, PluginFuncDef, PluginGucDef, PluginIndexAmDef, PluginOpDef};
+use anydb_engine_spi::{PluginFuncDef, PluginOpDef};
+use anydb_plugin_spi::{FuncSig, PluginGucDef, PluginIndexAmDef};
 
 /// Returns whether two definitions name the same function overload.
 fn same_signature(left: &PluginFuncDef, right: &PluginFuncDef) -> bool {

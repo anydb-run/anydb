@@ -302,7 +302,7 @@ impl DpCtx<'_> {
   }
 
   fn emit_cmp(&mut self, s1: usize) {
-    let min_bit = s1 & s1.wrapping_neg();
+    let min_bit = s1.isolate_lowest_one();
     let exclude = s1 | min_bit | (min_bit - 1);
     let nbr = self.neighborhood(s1, exclude);
     let mut rem = nbr;
@@ -413,7 +413,7 @@ impl DpCtx<'_> {
       }
       let (mut comp, mut frontier) = (0usize, bit);
       while frontier != 0 {
-        let next = frontier & frontier.wrapping_neg();
+        let next = frontier.isolate_lowest_one();
         frontier ^= next;
         if comp & next == 0 {
           comp |= next;

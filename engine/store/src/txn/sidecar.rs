@@ -5,12 +5,12 @@
 //! to the transaction, so commit performs no extra snapshot read RPC and writes
 //! no separate owner keys.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::SqlTxn;
 use crate::usage::sidecar_object_byte;
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Legacy sidecar prefix hook retained for callers that still pass a prefix.
   ///
   /// Accounting uses the explicit `record_sidecar_object` byte deltas, so no

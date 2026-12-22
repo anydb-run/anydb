@@ -12,12 +12,11 @@ use graph_pred::{build_leaf_combined_map, expr_has_subquery, expr_leaf_set, expr
 use super::{
   ReorderContext, SubtreeOut,
   cost::{ColSource, EdgeEstimate, col_source_li, estimate_subtree_row_cnt},
+  eq_closure::derive_transitive_eq_li,
   node_width, optimize_expr_subquery_li, optimize_subtree,
   remap::{ExprRemapper, and_conjunct_li},
-  selectivity::{
-    SlotEdgeInput, combine_join_selectivity, derive_transitive_eq_li,
-    estimate_join_edge_from_slots, unwrap_col_slot,
-  },
+  sel_const::unwrap_col_slot,
+  selectivity::{SlotEdgeInput, combine_join_selectivity, estimate_join_edge_from_slots},
 };
 use crate::{
   catalog::StatsCatalogSpi,
@@ -536,7 +535,6 @@ fn direct_column_slot(plan: &PlanRef<'_>, expr: ExprId) -> Option<usize> {
   }
 }
 
-
 fn attach_leaf_filter(plan: &mut PlanIr, root: PlanId, pred: ExprId) -> Option<PlanId> {
   let existing = {
     let plan_ref = plan.as_ref();
@@ -568,7 +566,6 @@ fn attach_leaf_filter(plan: &mut PlanIr, root: PlanId, pred: ExprId) -> Option<P
   }
   plan.push_node(PlanNode::Filter { input: root, pred }).ok()
 }
-
 
 fn evaluate_edge_with_map(
   plan: &PlanRef<'_>,

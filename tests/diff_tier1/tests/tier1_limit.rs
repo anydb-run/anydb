@@ -14,13 +14,15 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, auth::auth_lookup};
 use anydb_base::{EffectiveTimeout, RoleScope, TimeoutBudget, TimeoutCeiling, TimeoutCfg};
 use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
 use anydb_org::{OrgMeta, OrgRole};
+use anydb_pg_engine::auth::auth_lookup;
 use anydb_pg_proto::SqlSessionSpi;
-use hio::{MockRuntime, sync::AbortSource};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
 use test_support::TestError;
 
 type TestResult = Result<(), TestError>;

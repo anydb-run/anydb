@@ -28,7 +28,7 @@ pub struct ExistsPartialAgg {
 }
 
 /// Single-pass hash set state for a decorrelated `EXISTS` subquery.
-pub struct DecorrelatedExists<B: KvClient = TiKvClient> {
+pub struct DecorrelatedExists<B: KvStore> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
   pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions.
@@ -73,7 +73,7 @@ pub type ResultAggMap = HashMap<ScalarAggKey, Option<Vec<OwnedDatum>>>;
 pub(super) type GroupAggStateMap = HashMap<ScalarAggKey, (Vec<OwnedDatum>, GroupState)>;
 
 /// Single-pass hash-grouped aggregate state for a decorrelated scalar subquery.
-pub struct DecorrelatedScalarAgg<B: KvClient = TiKvClient> {
+pub struct DecorrelatedScalarAgg<B: KvStore> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
   pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions.
@@ -145,7 +145,7 @@ pub struct DecorrelatedQuantifiedState {
 }
 
 /// Single-pass hash-grouped state for a decorrelated `ANY` / `ALL` subquery.
-pub struct DecorrelatedQuantified<B: KvClient = TiKvClient> {
+pub struct DecorrelatedQuantified<B: KvStore> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
   pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions (empty for uncorrelated `ANY`/`ALL`).
@@ -248,7 +248,7 @@ pub(super) enum DecorrelatedInStateInner {
 }
 
 /// Single-pass hash probe state for a decorrelated `IN` or `ROW IN` subquery.
-pub struct DecorrelatedIn<B: KvClient = TiKvClient> {
+pub struct DecorrelatedIn<B: KvStore> {
   /// Uncorrelated inner pipeline (or local-filtered correlated base) scanned once.
   pub inner: Option<Box<PhysExec<B>>>,
   /// Inner correlation key expressions (empty for uncorrelated `IN` / `ROW IN`).
@@ -268,7 +268,7 @@ pub struct DecorrelatedIn<B: KvClient = TiKvClient> {
 }
 
 /// Execution strategy for one correlated subquery.
-pub enum CorrelatedExecMode<B: KvClient = TiKvClient> {
+pub enum CorrelatedExecMode<B: KvStore> {
   /// Re-runs one precompiled subquery pipeline for every outer row.
   PerRow(Box<PhysExec<B>>),
   /// Evaluates a correlated `EXISTS` subquery in a single pass over the inner table.
@@ -282,7 +282,7 @@ pub enum CorrelatedExecMode<B: KvClient = TiKvClient> {
 }
 
 /// One correlated subquery attached to an outer operator.
-pub struct CorrelatedSubqueryPlan<B: KvClient = TiKvClient> {
+pub struct CorrelatedSubqueryPlan<B: KvStore> {
   /// Evaluation kind.
   pub kind: SubqueryKind,
   /// Left operands of an `IN` / row-`IN` test.
@@ -308,7 +308,7 @@ pub enum CorrelatedMode {
 }
 
 /// Configuration for building [`CorrelatedSubqueryExec`].
-pub struct CorrelatedSubquerySpec<B: KvClient = TiKvClient> {
+pub struct CorrelatedSubquerySpec<B: KvStore> {
   /// Output column types.
   pub out_ty: Vec<SqlType>,
   /// Upstream input operator.

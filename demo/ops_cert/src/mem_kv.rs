@@ -5,22 +5,30 @@ use std::{
   collections::BTreeMap,
   ops::Bound,
   rc::Rc,
-  time::Instant,
+  time::{Duration, Instant},
 };
 
 use anydb_kv_spi::{
-  CommitMode, CommitRes, HlcTs, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteCond,
-  WriteItem, WriteOp,
+  CommitMode, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, WriteCond, WriteItem, WriteOp,
 };
+use hio_exec::sleep;
+use hlc_clock::HlcTs;
+use ihash::{HashSet, HashSetExt};
 
 type KvMap = Rc<RefCell<BTreeMap<Vec<u8>, Vec<u8>>>>;
+type LockMap = Rc<RefCell<BTreeMap<Vec<u8>, Vec<(u64, LockMode)>>>>;
 
-/// Ordered in-memory `!Send` KV store with epoch fencing.
+const LOCK_POLL_STEP: Duration = Duration::from_millis(1);
+
+/// Ordered in-memory `!Send` KV store with epoch fencing and row locks.
 #[derive(Clone, Default)]
 pub struct MemKvStore {
   data: KvMap,
+  locks: LockMap,
   epoch: Rc<Cell<u64>>,
   clock_ms: Rc<Cell<u64>>,
+  next_txn_id: Rc<Cell<u64>>,
 }
 
 impl MemKvStore {
@@ -28,8 +36,10 @@ impl MemKvStore {
   pub fn new(epoch: u64) -> Self {
     Self {
       data: Rc::new(RefCell::new(BTreeMap::new())),
+      locks: Rc::new(RefCell::new(BTreeMap::new())),
       epoch: Rc::new(Cell::new(epoch)),
       clock_ms: Rc::new(Cell::new(1)),
+      next_txn_id: Rc::new(Cell::new(1)),
     }
   }
 
@@ -41,10 +51,14 @@ impl MemKvStore {
   /// Opens a synchronous transaction handle matching `KvStore::begin`.
   pub fn begin_sync(&self) -> MemKvTxn {
     let ts = self.next_ts();
+    let txn_id = self.next_txn_id.get();
+    self.next_txn_id.set(txn_id.saturating_add(1));
     MemKvTxn {
       store: self.clone(),
+      txn_id,
       start_ts: ts,
       pending: Vec::new(),
+      held_lock_set: HashSet::new(),
     }
   }
 
@@ -54,28 +68,40 @@ impl MemKvStore {
     HlcTs::new(ms, 0)
   }
 
-  fn apply_item_li(&self, item_li: &[WriteItem]) -> KvResult<HlcTs> {
+  fn apply_item_li(&self, item_li: &[WriteItem], writer_txn_id: Option<u64>) -> KvResult<HlcTs> {
     let cur_epoch = self.epoch.get();
-    let map = self.data.borrow();
-    for item in item_li {
-      match item.cond {
-        WriteCond::None => {}
-        WriteCond::IfAbsent => {
-          if map.contains_key(&item.key) {
-            return Err(KvErr::AlreadyExists);
-          }
+    {
+      let locks = self.locks.borrow();
+      let map = self.data.borrow();
+      for item in item_li {
+        if let Some(holder_li) = locks.get(&item.key)
+          && holder_li.iter().any(|(id, _)| Some(*id) != writer_txn_id)
+        {
+          return Err(KvErr::KeyLocked);
         }
-        WriteCond::EpochAtLeast(expected) => {
-          if cur_epoch < expected {
-            return Err(KvErr::StaleEpoch {
-              expected,
-              actual: cur_epoch,
-            });
+        match item.cond {
+          WriteCond::None => {}
+          WriteCond::IfAbsent => {
+            if map.contains_key(&item.key) {
+              return Err(KvErr::AlreadyExists);
+            }
+          }
+          WriteCond::IfPresent => {
+            if !map.contains_key(&item.key) {
+              return Err(KvErr::KeyNotFound);
+            }
+          }
+          WriteCond::EpochAtLeast(expected) => {
+            if cur_epoch < expected {
+              return Err(KvErr::StaleEpoch {
+                expected,
+                actual: cur_epoch,
+              });
+            }
           }
         }
       }
     }
-    drop(map);
 
     let mut map = self.data.borrow_mut();
     for item in item_li {
@@ -91,9 +117,12 @@ impl MemKvStore {
     Ok(self.next_ts())
   }
 
-  fn scan_sync(&self, range: &KeyRange) -> Vec<KvPair> {
+  fn scan_sync(&self, range: &KeyRange) -> KvResult<Vec<KvPair>> {
+    if !range.end.is_empty() && range.start > range.end {
+      return Err(KvErr::InvalidRange);
+    }
     if range.limit == 0 {
-      return Vec::new();
+      return Ok(Vec::new());
     }
     let map = self.data.borrow();
     let lower = Bound::Included(range.start.as_slice());
@@ -104,22 +133,26 @@ impl MemKvStore {
     };
     let iter = map.range::<[u8], _>((lower, upper));
     if range.reverse {
-      iter
-        .rev()
-        .take(range.limit)
-        .map(|(k, v)| KvPair {
-          key: k.clone(),
-          val: v.clone(),
-        })
-        .collect()
+      Ok(
+        iter
+          .rev()
+          .take(range.limit)
+          .map(|(k, v)| KvPair {
+            key: k.clone(),
+            val: v.clone(),
+          })
+          .collect(),
+      )
     } else {
-      iter
-        .take(range.limit)
-        .map(|(k, v)| KvPair {
-          key: k.clone(),
-          val: v.clone(),
-        })
-        .collect()
+      Ok(
+        iter
+          .take(range.limit)
+          .map(|(k, v)| KvPair {
+            key: k.clone(),
+            val: v.clone(),
+          })
+          .collect(),
+      )
     }
   }
 }
@@ -127,18 +160,71 @@ impl MemKvStore {
 /// Write-buffered transaction handle for [`MemKvStore`].
 pub struct MemKvTxn {
   store: MemKvStore,
+  txn_id: u64,
   start_ts: HlcTs,
   pending: Vec<WriteItem>,
+  held_lock_set: HashSet<Vec<u8>>,
+}
+
+impl Drop for MemKvTxn {
+  fn drop(&mut self) {
+    self.release_all();
+  }
 }
 
 impl MemKvTxn {
   /// Synchronously commits buffered writes into the backing map.
-  pub fn commit_sync(self) -> KvResult<CommitRes> {
-    let commit_ts = self.store.apply_item_li(&self.pending)?;
-    Ok(CommitRes {
-      commit_ts,
-      mode: CommitMode::SingleShard,
-    })
+  pub fn commit_sync(mut self) -> KvResult<CommitRes> {
+    let res = self
+      .store
+      .apply_item_li(&self.pending, Some(self.txn_id))
+      .map(|commit_ts| CommitRes {
+        commit_ts,
+        mode: CommitMode::SingleShard,
+      });
+    self.release_all();
+    res
+  }
+
+  fn try_lock_batch(&mut self, key_li: &[&[u8]], mode: LockMode) -> KvResult<()> {
+    let mut locks = self.store.locks.borrow_mut();
+    for key in key_li {
+      if let Some(holder_li) = locks.get(*key)
+        && holder_li.iter().any(|(id, holder_mode)| {
+          *id != self.txn_id && !(mode == LockMode::Shared && *holder_mode == LockMode::Shared)
+        })
+      {
+        return Err(KvErr::KeyLocked);
+      }
+    }
+    for key in key_li {
+      let holder_li = locks.entry((*key).to_vec()).or_default();
+      if let Some((_, existing_mode)) = holder_li.iter_mut().find(|(id, _)| *id == self.txn_id) {
+        if mode == LockMode::Exclusive {
+          *existing_mode = LockMode::Exclusive;
+        }
+      } else {
+        holder_li.push((self.txn_id, mode));
+        self.held_lock_set.insert((*key).to_vec());
+      }
+    }
+    Ok(())
+  }
+
+  fn release_all(&mut self) {
+    if self.held_lock_set.is_empty() {
+      return;
+    }
+    let mut locks = self.store.locks.borrow_mut();
+    for key in &self.held_lock_set {
+      if let Some(holder_li) = locks.get_mut(key.as_slice()) {
+        holder_li.retain(|(id, _)| *id != self.txn_id);
+        if holder_li.is_empty() {
+          locks.remove(key.as_slice());
+        }
+      }
+    }
+    self.held_lock_set.clear();
   }
 }
 
@@ -147,21 +233,24 @@ impl KvTxn for MemKvTxn {
     self.start_ts
   }
 
-  async fn get(&self, key: &[u8], _deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    check_deadline(deadline)?;
     Ok(self.store.data.borrow().get(key).cloned())
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    _deadline: Option<Instant>,
+    deadline: Option<Instant>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    check_deadline(deadline)?;
     let map = self.store.data.borrow();
     Ok(key_li.iter().map(|k| map.get(*k).cloned()).collect())
   }
 
-  async fn scan(&self, range: &KeyRange, _deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
-    Ok(self.store.scan_sync(range))
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    check_deadline(deadline)?;
+    self.store.scan_sync(range)
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -200,11 +289,57 @@ impl KvTxn for MemKvTxn {
     Ok(())
   }
 
-  async fn commit(self, _deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    loop {
+      check_deadline(deadline)?;
+      match self.try_lock_batch(key_li, mode) {
+        Ok(()) => return Ok(()),
+        Err(KvErr::KeyLocked) if wait == LockWaitPolicy::NoWait => return Err(KvErr::KeyLocked),
+        Err(KvErr::KeyLocked) => {
+          let step = match deadline {
+            Some(limit) => {
+              let now = Instant::now();
+              if now >= limit {
+                return Err(KvErr::LockTimeout);
+              }
+              limit.saturating_duration_since(now).min(LOCK_POLL_STEP)
+            }
+            None => LOCK_POLL_STEP,
+          };
+          sleep(step).await;
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    let mut locks = self.store.locks.borrow_mut();
+    for key in key_li {
+      if let Some(holder_li) = locks.get_mut(*key) {
+        holder_li.retain(|(id, _)| *id != self.txn_id);
+        if holder_li.is_empty() {
+          locks.remove(*key);
+        }
+      }
+      self.held_lock_set.remove(*key);
+    }
+    Ok(())
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    check_deadline(deadline)?;
     self.commit_sync()
   }
 
-  async fn rollback(self) -> KvResult<()> {
+  async fn rollback(mut self) -> KvResult<()> {
+    self.release_all();
     Ok(())
   }
 }
@@ -220,8 +355,9 @@ impl KvStore for MemKvStore {
     &self,
     key: &[u8],
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    deadline: Option<Instant>,
   ) -> KvResult<Option<Vec<u8>>> {
+    check_deadline(deadline)?;
     Ok(self.data.borrow().get(key).cloned())
   }
 
@@ -229,8 +365,9 @@ impl KvStore for MemKvStore {
     &self,
     key_li: &[&[u8]],
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    deadline: Option<Instant>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    check_deadline(deadline)?;
     let map = self.data.borrow();
     Ok(key_li.iter().map(|k| map.get(*k).cloned()).collect())
   }
@@ -239,20 +376,67 @@ impl KvStore for MemKvStore {
     &self,
     range: &KeyRange,
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    deadline: Option<Instant>,
   ) -> KvResult<Vec<KvPair>> {
-    Ok(self.scan_sync(range))
+    check_deadline(deadline)?;
+    self.scan_sync(range)
   }
 
-  async fn write_batch(
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    check_deadline(deadline)?;
+    self.apply_item_li(item_li, None)
+  }
+
+  async fn delete_range(
     &self,
-    item_li: &[WriteItem],
-    _deadline: Option<Instant>,
-  ) -> KvResult<HlcTs> {
-    self.apply_item_li(item_li)
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    check_deadline(deadline)?;
+    if !end.is_empty() && start > end {
+      return Err(KvErr::InvalidRange);
+    }
+    if !end.is_empty() && start == end {
+      return Ok(0);
+    }
+    let upper = if end.is_empty() {
+      Bound::Unbounded
+    } else {
+      Bound::Excluded(end)
+    };
+    if self
+      .locks
+      .borrow()
+      .range::<[u8], _>((Bound::Included(start), upper))
+      .next()
+      .is_some()
+    {
+      return Err(KvErr::KeyLocked);
+    }
+    let mut map = self.data.borrow_mut();
+    let key_li: Vec<Vec<u8>> = map
+      .range::<[u8], _>((Bound::Included(start), upper))
+      .map(|(k, _)| k.clone())
+      .collect();
+    let count = u64::try_from(key_li.len()).unwrap_or(u64::MAX);
+    for k in key_li {
+      map.remove(&k);
+    }
+    Ok(count)
   }
 
-  async fn begin(&self, _deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    check_deadline(deadline)?;
     Ok(self.begin_sync())
   }
+}
+
+fn check_deadline(deadline: Option<Instant>) -> KvResult<()> {
+  if let Some(limit) = deadline
+    && Instant::now() >= limit
+  {
+    return Err(KvErr::LockTimeout);
+  }
+  Ok(())
 }

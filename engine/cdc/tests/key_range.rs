@@ -2,10 +2,10 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, TimeoutBudget, Tso};
+use anydb_base::{EngineKind, Tso};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_kv::TxnCfg;
-use anydb_kv_mock::{MockCluster, begin_mock};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 
@@ -29,25 +29,19 @@ fn table_boundary(table: i64) -> Vec<u8> {
 fn key_range_delivers_system_row_and_drops_user_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
     let sys_key = row_key(1, b"meta");
     let user_key = row_key(1024, b"row");
 
-    let mut txn = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    txn.put(&sys_key, b"sys")?;
-    txn.put(&user_key, b"user")?;
-    txn.commit().await?;
+    let mut txn = store.begin(None).await?;
+    txn.put(sys_key.clone(), b"sys".to_vec())?;
+    txn.put(user_key.clone(), b"user".to_vec())?;
+    txn.commit(None).await?;
 
     let cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO)
       .with_key_range(table_boundary(1), table_boundary(2));
-    let mut pipeline = CdcPipeline::new(cluster, codec, cfg);
+    let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);
     let batch = pipeline.poll().await?;
     assert!(batch.change_li.iter().any(|change| change.key == sys_key));
     assert!(!batch.change_li.iter().any(|change| change.key == user_key));
@@ -60,30 +54,22 @@ fn key_range_delivers_system_row_and_drops_user_row() -> TestResult {
 fn disjoint_range_drops_the_gap_inside_one_source_span() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
     let low = row_key(1, b"low");
     let gap = row_key(2, b"gap");
     let high = row_key(3, b"high");
 
-    let mut txn = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    txn.put(&low, b"1")?;
-    txn.put(&gap, b"2")?;
-    txn.put(&high, b"3")?;
-    txn.commit().await?;
+    let mut txn = store.begin(None).await?;
+    txn.put(low.clone(), b"1".to_vec())?;
+    txn.put(gap.clone(), b"2".to_vec())?;
+    txn.put(high.clone(), b"3".to_vec())?;
+    txn.commit(None).await?;
 
-    // The source subscribes to the outer span `[1, 4)` and the pipeline filters
-    // the gap `[2, 3)` that holds the high-frequency coordination tables.
     let cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO)
       .with_key_range(table_boundary(1), table_boundary(2))
       .with_key_range(table_boundary(3), table_boundary(4));
-    let mut pipeline = CdcPipeline::new(cluster, codec, cfg);
+    let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);
     let mut key_li = Vec::new();
     loop {
       let batch = pipeline.poll().await?;

@@ -1,32 +1,31 @@
 //! Idle-cluster wake pacing of the daemon assembly.
 //!
-//! The daemon removed its `register_wake_hook` + `infra_tick` self-excitation:
-//! the infrastructure core now sleeps on exactly one lease heartbeat and every
-//! other loop parks on a real event. These tests observe that contract through
-//! the simulator cluster's TSO counter, which only advances when some task
-//! actually talks to the cluster: a 100 Hz self-feeding tick loop would consume
-//! well over a hundred TSO batches per second, while the tickless assembly
-//! stays at zero for as long as no client arrives.
+//! The infrastructure core sleeps on one lease heartbeat and every other loop
+//! parks on a real event. These tests verify through `MemKvStore`'s transaction
+//! clock that an idle cluster executes zero storage transactions while quiet.
 
 mod support;
 
 use std::{error, rc::Rc, time::Duration};
 
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_net::Shutdown;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
-use hio::{Runtime, spawn_local, time::sleep};
+use hio::{Runtime, spawn_local};
+use hio_exec::sleep;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Settling pause before the idle measurement window opens.
 const SETTLE_DELAY: Duration = Duration::from_millis(300);
-/// Idle measurement window; the removed storm ticked ~100 times inside it.
+/// Idle measurement window.
 const IDLE_WINDOW: Duration = Duration::from_millis(1_200);
 
 /// Boots the daemon over the simulator and returns its cluster and stop latch.
-async fn boot_idle_daemon() -> Result<(MockClusterGuard, Shutdown), Box<dyn error::Error>> {
+async fn boot_idle_daemon() -> Result<(MockKvGuard, Shutdown), Box<dyn error::Error>> {
   let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
     "anydbd",
     "--pg-plain-listen",
@@ -50,34 +49,31 @@ async fn boot_idle_daemon() -> Result<(MockClusterGuard, Shutdown), Box<dyn erro
     )
     .await;
   });
-  Ok((MockClusterGuard(cluster), stop))
+  Ok((MockKvGuard(cluster), stop))
 }
 
 /// Keeps the simulator cluster alive for the whole measurement.
-struct MockClusterGuard(MockCluster);
+struct MockKvGuard(MockKvCluster);
 
-/// The idle cluster consumes no TSO batches while no client arrives.
-///
-/// Every wake of the removed self-feeding infra loop ran one `infra_tick`,
-/// which renews the node lease through at least one transaction; this
-/// assertion therefore fails (well over one hundred batches per window) as
-/// long as the storm exists and holds (zero batches) once the app layer only
-/// wakes for its heartbeat deadline. The engine-side 10 ms CDC poll window is
-/// owned by the queued engine card and sits inside `infra_tick`, so it never
-/// runs between two ticks.
 #[test]
 fn idle_cluster_consumes_no_tso_batches() -> TestResult {
   let runtime = Runtime::new()?;
   runtime.block_on(async {
     let (cluster, stop) = boot_idle_daemon().await?;
     sleep(SETTLE_DELAY).await;
-    let before = cluster.0.tso_batch_cnt();
+    let store = cluster.0.store();
+    let before_txn = store.begin(None).await?;
+    let before = before_txn.start_ts();
+    before_txn.rollback().await?;
     sleep(IDLE_WINDOW).await;
-    let after = cluster.0.tso_batch_cnt();
+    let after_txn = store.begin(None).await?;
+    let after = after_txn.start_ts();
+    after_txn.rollback().await?;
     stop.trigger();
     assert_eq!(
-      after, before,
-      "an idle cluster must not consume TSO batches: {before} -> {after}"
+      after,
+      HlcTs::new(before.physical_ms, before.logical.saturating_add(1)),
+      "an idle cluster must not advance the storage transaction clock: {before:?} -> {after:?}"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

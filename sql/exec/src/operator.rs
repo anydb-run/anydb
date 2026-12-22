@@ -23,16 +23,16 @@ use std::{
 
 use anydb_base::{ColId, Datum, OwnedDatum, PrefixRange, SqlArray, SqlType};
 use anydb_expr::{BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, cast_datum, eval_row};
-use anydb_frame::Frame;
 use anydb_index::Handle;
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{Slot, SubqueryKind};
 use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
 use enum_dispatch::enum_dispatch;
-use hio::sync::Mutex;
+use hio_sync::Mutex;
 use ihash::{HashMap, HashMapExt, HashSet, IHasher};
+use lz4_frame::Frame;
 use smallvec::SmallVec;
 
 use crate::{
@@ -85,7 +85,7 @@ include!("operator/hash_join_decl.rs");
 
 include!("operator/sort/grace.rs");
 
-include!("operator/hash_join.rs");
+include!("operator/hash_join/mod.rs");
 
 include!("operator/hash_join_grace.rs");
 

@@ -4,7 +4,8 @@ use core::error;
 
 use anydb_base::{EngineKind, OrgId, Tso};
 use anydb_cdc::{ChangeWatcher, InvalidationKey};
-use hio::{IoResult, r#trait::RemoteWake};
+use hio::IoResult;
+use hio_trait::RemoteWake;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

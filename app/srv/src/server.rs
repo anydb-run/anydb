@@ -4,7 +4,7 @@ pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_net::Shutdown;
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::PluginSet;
-use hio::chan::{MAsyncRx, mpmc};
+use hio_chan::{MAsyncRx, mpmc};
 
 use crate::{config::DaemonCfg, error::Result};
 
@@ -20,7 +20,7 @@ pub use generic::{
   ModuleCoreCtx, ModuleListener, RealModuleListener, cluster_node_id, lease_core_id,
 };
 pub use lease::{LeaseAuth, spawn_lease_renew_task};
-pub use pg::{TikvOpener, serve_instance};
+pub use pg::serve_instance;
 pub use scope::ModuleScope;
 
 /// Runs the daemon until a shutdown signal or manual trigger with default built-in plugins.

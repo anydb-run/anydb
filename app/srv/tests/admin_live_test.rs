@@ -18,13 +18,10 @@ use std::{
 use anydb_net::Shutdown;
 use anydb_srv::{config, server};
 use clap_args::clap::Command;
-use hio::{
-  Runtime,
-  buf::{AsyncReadRent, WriteRentExt},
-  current_net_core, spawn_local,
-  tcp::TcpStream,
-  time::{sleep, timeout},
-};
+use hio::{Runtime, current_net_core, spawn_local, tcp::TcpStream};
+use hio_buf::WriteRentExt;
+use hio_exec::{sleep, timeout};
+use hio_trait::AsyncReadRent;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

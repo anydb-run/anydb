@@ -12,7 +12,7 @@ After a `BEFORE` row trigger rewrites `NEW`, the engine sequentially recomputes 
 
 The executor's `DmlHostSpi` maps one-to-one to this chain: `before_row` performs the rewrite and returns `Keep` or `Skip`, followed by generated columns, `CHECK`, partition re-routing, foreign keys, and custom indexes, with `after_row` closing the chain.
 
-Transition tables reside in `work_mem`; once exceeded, `anydb_frame`'s `Frame` seals segments and hands them to the host's `TransitionSpill`: small segments are stored as-is, larger segments get a CRC32 and are LZ4-compressed on demand. Replay decodes segment by segment; peak memory is roughly two sealed segments (one encoded, one decoded) plus the resident tail, independent of total transition-table row count.
+Transition tables reside in `work_mem`; once exceeded, `lz4_frame`'s `Frame` seals segments and hands them to the host's `TransitionSpill`: small segments are stored as-is, larger segments get a CRC32 and are LZ4-compressed on demand. Replay decodes segment by segment; peak memory is roughly two sealed segments (one encoded, one decoded) plus the resident tail, independent of total transition-table row count.
 
 All host interfaces are `!Send`; the trigger chain always stays on the `hio` core that owns the session.
 

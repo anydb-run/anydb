@@ -14,14 +14,15 @@ use std::{
 use anydb_base::{
   DatabaseId, OrgId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArray, SqlType,
 };
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginScope, PluginSqlResult, PluginSqlRow, PluginVolatility,
+  Result as SpiResult,
+};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost,
   error::AbiError,
 };
-use anydb_plugin_spi::{
-  ExtName, LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry, PluginScope,
-  PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
-};
+use anydb_plugin_spi::{ExtName, LocalPluginCallCtx, PluginRegistry};
 use ihash::HashMap;
 
 /// Scope installed around every C ABI call from this test binary.

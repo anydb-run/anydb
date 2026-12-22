@@ -3,8 +3,8 @@
 use std::fs::write;
 
 use anydb_base::OwnedDatum;
+use anydb_engine_spi::PluginHost;
 use anydb_pg_abi::{PgAbiHost, error::AbiError};
-use anydb_plugin_spi::PluginHost;
 
 use crate::common::{ContribHost, TestResult, install, need_dir, scalar, text};
 

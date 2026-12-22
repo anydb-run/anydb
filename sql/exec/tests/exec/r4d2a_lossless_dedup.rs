@@ -13,17 +13,18 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataChunk, DistinctExec, ExecContext, ExecutorMeta, PhysExec,
   SortKeySpec, SortedExec, ValuesExec, cmp_datum,
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, anydb_kv_mock::MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, anydb_kv_mock::MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn int_exec(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<anydb_kv_mock::MockTiKvClient>> {
+fn int_exec(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8],
     row_li,
@@ -31,7 +32,7 @@ fn int_exec(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<anydb_kv_mock::MockTiK
 }
 
 async fn collect(
-  exec: &mut PhysExec<anydb_kv_mock::MockTiKvClient>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
 ) -> Result<Vec<DataChunk>, Box<dyn Error>> {
   let mut ctx = ctx();
   let mut out = Vec::new();
@@ -151,7 +152,7 @@ fn sort_secondary_desc_key_orders_ties() -> TestResult {
   })
 }
 
-fn int_exec_two_col(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<anydb_kv_mock::MockTiKvClient>> {
+fn int_exec_two_col(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8, SqlType::Int8],
     row_li,

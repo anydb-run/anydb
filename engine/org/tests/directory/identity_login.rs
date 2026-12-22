@@ -8,15 +8,17 @@ use anydb_base::{
   TimeoutKind, Tso,
 };
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_org::{
-  AclRecord, ConnLeaseStore, OrgInvalidation, OrgLoader, OrgPlane, OrgSnapshot, TiKvOrgStore,
+  AclRecord, ConnLeaseStore, OrgInvalidation, OrgLoader, OrgPlane, OrgSnapshot, OrgStore,
 };
-use hio::{MockRuntime, time::try_set_wall_clock_us};
+use hio::{MockRuntime, join};
+use hio_exec::try_set_wall_clock_us;
 use hio_sync::AbortSource;
 
 use crate::support::{
   clock_client::{ClockClient, clock_hour},
+  fault_client::{FaultState, FaultStore},
   gate_client::{GatedClient, ReadGate},
   login::login_snapshot,
   *,
@@ -60,18 +62,18 @@ fn scale_snapshot(unrelated: usize) -> OrgSnapshot {
 
 /// Reads one login identity and reports the cost of that cold load.
 async fn login_load_cost(unrelated: usize) -> Result<(u64, usize, usize), Box<dyn error::Error>> {
-  let cluster = MockCluster::new();
-  let codec = cluster.codec("anydb")?;
-  let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = TiKvOrgStore::new(client.clone());
+  let cluster = MockKvCluster::new();
+  let state = FaultState::new();
+  let client = FaultStore::new(&cluster, "anydb", state.clone())?;
+  let store = OrgStore::new(client.clone());
   let snapshot = scale_snapshot(unrelated);
   write_snapshot(&client, None, &snapshot, TimeoutBudget::empty()).await?;
-  let before = cluster.scan_call_cnt();
+  let before = state.scan_cnt();
   let loaded = store
     .load_identity("acme", EngineKind::Pg, "app", TimeoutBudget::empty())
     .await?
     .expect("org must exist");
-  let scans = cluster.scan_call_cnt() - before;
+  let scans = state.scan_cnt() - before;
   let bytes = loaded
     .role_li
     .iter()
@@ -87,18 +89,18 @@ async fn login_load_cost(unrelated: usize) -> Result<(u64, usize, usize), Box<dy
 
 /// Reads the whole management view and reports the cost of that cold load.
 async fn management_load_cost(unrelated: usize) -> Result<u64, Box<dyn error::Error>> {
-  let cluster = MockCluster::new();
-  let codec = cluster.codec("anydb")?;
-  let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = TiKvOrgStore::new(client.clone());
+  let cluster = MockKvCluster::new();
+  let state = FaultState::new();
+  let client = FaultStore::new(&cluster, "anydb", state.clone())?;
+  let store = OrgStore::new(client.clone());
   let snapshot = scale_snapshot(unrelated);
   write_snapshot(&client, None, &snapshot, TimeoutBudget::empty()).await?;
-  let before = cluster.scan_call_cnt();
+  let before = state.scan_cnt();
   let _ = store
     .load_by_name("acme", TimeoutBudget::empty())
     .await?
     .expect("org must exist");
-  Ok(cluster.scan_call_cnt() - before)
+  Ok(state.scan_cnt() - before)
 }
 
 #[test]
@@ -131,9 +133,10 @@ fn cold_login_read_cost_is_independent_of_unrelated_rows() -> TestResult {
 fn scoped_login_reads_only_the_identity_closure() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let client = FaultStore::new(&cluster, "anydb", state.clone())?;
+    let store = OrgStore::new(client.clone());
     write_snapshot(
       &client,
       None,
@@ -152,25 +155,25 @@ fn scoped_login_reads_only_the_identity_closure() -> TestResult {
     let abort = AbortSource::new();
     let token = abort.token();
     let request = req(EngineKind::Pg, "app@acme", "1", false);
-    let before = cluster.scan_call_cnt();
+    let before = state.scan_cnt();
     let lookup = plane
       .resolve_auth(&request, TimeoutBudget::empty(), &token)
       .await?;
-    let login_scans = cluster.scan_call_cnt() - before;
+    let login_scans = state.scan_cnt() - before;
     assert!(
       login_scans <= 2,
       "a scoped login must not scan unrelated pages, saw {login_scans}"
     );
     assert_eq!(lookup.identity.role_id, RoleId::new(3));
-    assert_eq!(lookup.acl_li().len(), 3);
+    assert_eq!(lookup.acl_li.len(), 3);
     assert_eq!(plane.cached_identity_cnt(), 1);
     // A warm login reuses the closure without any further read.
-    let before = cluster.scan_call_cnt();
+    let before = state.scan_cnt();
     let warm = plane
       .resolve_auth(&request, TimeoutBudget::empty(), &token)
       .await?;
-    assert_eq!(cluster.scan_call_cnt(), before);
-    assert_eq!(warm.acl_li(), lookup.acl_li());
+    assert_eq!(state.scan_cnt(), before);
+    assert_eq!(warm.acl_li.as_slice(), lookup.acl_li.as_slice());
     // The scoped ACL closure equals the full management view of that role,
     // while the full view still carries every unrelated role.
     let full = store
@@ -184,7 +187,7 @@ fn scoped_login_reads_only_the_identity_closure() -> TestResult {
       .filter(|acl| acl.role_id == RoleId::new(3))
       .cloned()
       .collect();
-    assert_eq!(full_acl.as_slice(), lookup.acl_li());
+    assert_eq!(full_acl.as_slice(), lookup.acl_li.as_slice());
     // The lease plan resolves from the same scoped closure.
     let lease = plane
       .acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token)
@@ -199,9 +202,9 @@ fn scoped_login_reads_only_the_identity_closure() -> TestResult {
 fn scoped_login_sees_rejection_and_revocation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let original = scale_snapshot(16);
     write_snapshot(&client, None, &original, TimeoutBudget::empty()).await?;
     let plane = OrgPlane::with_node(8, store.clone(), store, 1, 1, LeaseOwnerId::default())?;
@@ -255,9 +258,9 @@ fn scoped_login_sees_rejection_and_revocation() -> TestResult {
 fn a_cancelled_or_expired_cold_login_publishes_no_closure() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     write_snapshot(&client, None, &scale_snapshot(64), TimeoutBudget::empty()).await?;
     let plane = OrgPlane::with_node(8, store.clone(), store, 1, 1, LeaseOwnerId::default())?;
     let request = req(EngineKind::Pg, "app@acme", "1", false);
@@ -286,9 +289,9 @@ fn a_cancelled_or_expired_cold_login_publishes_no_closure() -> TestResult {
 fn an_over_budget_identity_is_served_but_not_resident() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let mut snapshot = scale_snapshot(0);
     for idx in 0..2_000 {
       snapshot.acl_li.push(AclRecord {
@@ -309,7 +312,7 @@ fn an_over_budget_identity_is_served_but_not_resident() -> TestResult {
     let lookup = plane
       .resolve_auth(&request, TimeoutBudget::empty(), &token)
       .await?;
-    assert_eq!(lookup.acl_li().len(), 2_003);
+    assert_eq!(lookup.acl_li.len(), 2_003);
     assert!(plane.identity_budget() > 0);
     assert_eq!(plane.cached_identity_cnt(), 0);
     assert_eq!(plane.cached_identity_bytes(), 0);
@@ -322,9 +325,9 @@ fn an_over_budget_identity_is_served_but_not_resident() -> TestResult {
 fn identity_cache_evicts_within_capacity_and_budget() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let mut snapshot = scale_snapshot(16);
     let mut guest = snapshot.role_li[0].clone();
     guest.role_id = RoleId::new(99);
@@ -355,9 +358,9 @@ fn identity_cache_evicts_within_capacity_and_budget() -> TestResult {
 fn identity_bucket_tracks_name_invalidation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     write_snapshot(&client, None, &scale_snapshot(16), TimeoutBudget::empty()).await?;
     let plane = OrgPlane::with_node(8, store.clone(), store, 1, 1, LeaseOwnerId::default())?;
     let abort = AbortSource::new();
@@ -415,8 +418,7 @@ async fn cold_login_role<L: OrgLoader, S: ConnLeaseStore>(
 fn concurrent_cold_logins_of_distinct_roles_do_not_block_each_other() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
     let mut snapshot = login_snapshot();
     snapshot.role_li[0].role_id = RoleId::new(100);
     snapshot.role_li[0].name = "role0".into();
@@ -427,32 +429,32 @@ fn concurrent_cold_logins_of_distinct_roles_do_not_block_each_other() -> TestRes
       snapshot.role_li.push(role);
     }
     let gate = ReadGate::new();
-    let client = GatedClient::new(cluster, codec, Rc::clone(&gate));
+    let client = GatedClient::new(&cluster, "anydb", Rc::clone(&gate))?;
     write_snapshot(&client, None, &snapshot, TimeoutBudget::empty()).await?;
-    let store = TiKvOrgStore::new(client);
+    let store = OrgStore::new(client);
     let plane = OrgPlane::with_node(8, store.clone(), store, 1, 1, LeaseOwnerId::default())?;
     gate.arm();
     let abort = AbortSource::new();
     let token = abort.token();
     let done = Cell::new(false);
     let work = async {
-      let results = hio::join(
-        hio::join(
-          hio::join(
+      let results = join(
+        join(
+          join(
             Box::pin(cold_login_role(&plane, "role0", &token)),
             Box::pin(cold_login_role(&plane, "role1", &token)),
           ),
-          hio::join(
+          join(
             Box::pin(cold_login_role(&plane, "role2", &token)),
             Box::pin(cold_login_role(&plane, "role3", &token)),
           ),
         ),
-        hio::join(
-          hio::join(
+        join(
+          join(
             Box::pin(cold_login_role(&plane, "role4", &token)),
             Box::pin(cold_login_role(&plane, "role5", &token)),
           ),
-          hio::join(
+          join(
             Box::pin(cold_login_role(&plane, "role6", &token)),
             Box::pin(cold_login_role(&plane, "role7", &token)),
           ),
@@ -473,7 +475,7 @@ fn concurrent_cold_logins_of_distinct_roles_do_not_block_each_other() -> TestRes
       }
       gate.open_all();
     };
-    let (results, ()) = hio::join(work, opener).await;
+    let (results, ()) = join(work, opener).await;
     let (((r0, r1), (r2, r3)), ((r4, r5), (r6, r7))) = results;
     for (idx, result) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().enumerate() {
       assert!(result.is_ok(), "role{idx} cold login failed: {result:?}");
@@ -488,10 +490,9 @@ fn concurrent_cold_logins_of_distinct_roles_do_not_block_each_other() -> TestRes
 fn expired_roles_follow_pd_tso_clock_not_local_wall_clock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = ClockClient::new(cluster, codec);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = ClockClient::new(&cluster, "anydb")?;
+    let store = OrgStore::new(client.clone());
     clock_hour(4);
     try_set_wall_clock_us(4 * HOUR_MS * 1_000).expect("wall clock");
     let mut snapshot = login_snapshot();
@@ -549,9 +550,9 @@ fn load_identity_batches_point_reads_independent_of_grants() -> TestResult {
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = RecordingClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = RecordingClient::new(&cluster, "anydb")?;
+    let store = OrgStore::new(client.clone());
     let mut snapshot = login_snapshot();
     let org_id = snapshot.meta.org_id;
     let user_id = UserId::new(42);
@@ -573,13 +574,13 @@ fn load_identity_batches_point_reads_independent_of_grants() -> TestResult {
     write_snapshot(&client, None, &snapshot, TimeoutBudget::empty()).await?;
 
     let get_before = client.get_call_cnt();
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = client.scan_call_cnt();
     let loaded = store
       .load_identity("acme", EngineKind::Pg, "app", TimeoutBudget::empty())
       .await?
       .expect("org must exist");
     let get_calls = client.get_call_cnt() - get_before;
-    let scan_calls = cluster.scan_call_cnt() - scan_before;
+    let scan_calls = client.scan_call_cnt() - scan_before;
     assert_eq!(loaded.user_li.len(), 1);
     assert_eq!(loaded.grant_li.len(), 16);
     assert!(

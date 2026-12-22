@@ -8,7 +8,7 @@ use anydb_sql_vm::{
   RaiseStmt, ReturnQueryStmt, ReturnRecordStmt, RoutineBlock, RoutineExpr, RoutineOutput,
   RoutinePlace, RoutineStmt, RoutineVm, SqlSource, SqlState, VarKind, VarValue,
 };
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 
 use crate::support::{
   TestHost, bind, block, block_on, equal, exec, handler, int, raise, text, text_value, var,

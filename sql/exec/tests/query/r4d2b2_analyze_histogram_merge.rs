@@ -1,91 +1,54 @@
-//! Multi-region histogram merge and extreme-bound regressions.
+//! Multi-partition histogram merge and extreme-bound regressions.
 //!
 //! Covers the three r4d2b2 classes: interleaved unequal-width buckets across
-//! regions, empty regions, and missing extremes that must not collapse onto 0.
+//! partitions, empty partitions, and missing extremes that must not collapse onto 0.
 
-use core::slice::from_ref;
+use core::{num::NonZeroU32, slice::from_ref};
 use std::error::Error;
 
-use anydb_base::{ColId, SqlType};
-use anydb_exec::decode_native_analyze_response;
-use anydb_kv_proto::tipb;
-use anydb_plan::opt::{AnalyzePlan, Histogram};
-use anydb_tuple::{KeyDatum, encode_key};
-use prost::Message;
+use anydb_base::ColId;
+use anydb_exec::merge_analyze_responses;
+use anydb_plan::{
+  opt::AnalyzePlan,
+  stats::{AnalyzeColumnResp, AnalyzeResp},
+};
+use equi_depth::Histogram;
+use sampled_ndv::Sketch;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+type BucketSlice = (Option<f64>, Option<f64>, u64);
 
-fn encode_varint(mut value: u64) -> Vec<u8> {
-  let mut out = Vec::new();
-  loop {
-    let byte = (value & 0x7f) as u8;
-    value >>= 7;
-    if value == 0 {
-      out.push(byte);
-      return out;
-    }
-    out.push(byte | 0x80);
+fn histogram_from_slices(slice_li: Vec<BucketSlice>) -> Option<Histogram> {
+  let mut valid = slice_li
+    .into_iter()
+    .filter_map(|(low, high, n)| Some((low, high?, n)))
+    .peekable();
+  let &(low, high, _) = valid.peek()?;
+  Some(Histogram::restore(low.unwrap_or(high), valid.map(|(_, v, n)| (v, n)).collect()).unwrap())
+}
+
+fn index_resp(hist: Option<Histogram>) -> AnalyzeResp {
+  AnalyzeResp {
+    table_id: 1024,
+    row_cnt: hist.as_ref().map_or(0, |h| h.total()),
+    column_li: vec![AnalyzeColumnResp {
+      column_id: 2,
+      row_cnt: hist.as_ref().map_or(0, |h| h.total()),
+      null_cnt: 0,
+      ndv: 0,
+      histogram: hist,
+      sketch: Some(Sketch::default()),
+      mcv_li: Vec::new(),
+    }],
   }
-}
-
-/// Encodes one `tipb::Datum` byte cell.
-fn datum_bytes(value: &[u8]) -> Vec<u8> {
-  let mut out = vec![(4 << 3) | 2];
-  out.extend_from_slice(&encode_varint(value.len() as u64));
-  out.extend_from_slice(value);
-  out
-}
-
-/// Encodes one memcomparable key datum as a `tipb::Datum` byte cell.
-fn datum_key(value: i64) -> Vec<u8> {
-  let mut raw = Vec::new();
-  encode_key(&KeyDatum::Int(value), &mut raw).expect("key datum is encodable");
-  datum_bytes(&raw)
-}
-
-fn bucket(count: i64, lower: Option<i64>, upper: Option<i64>) -> tipb::Bucket {
-  tipb::Bucket {
-    count,
-    lower_bound: lower.map(datum_key).unwrap_or_default(),
-    upper_bound: upper.map(datum_key).unwrap_or_default(),
-    repeat: 0,
-    ndv: None,
-  }
-}
-
-fn histogram(bucket_li: Vec<tipb::Bucket>) -> Option<Box<tipb::Histogram>> {
-  Some(Box::new(tipb::Histogram { ndv: 0, bucket_li }))
-}
-
-fn collector(count: i64) -> tipb::SampleCollector {
-  tipb::SampleCollector {
-    sample_li: Vec::new(),
-    null_count: 0,
-    count,
-    fm_sketch: Some(Box::new(tipb::FmSketch {
-      mask: 0,
-      hashset_li: Vec::new(),
-    })),
-    cm_sketch: None,
-    total_size: None,
-  }
-}
-
-fn index_resp(hist: Option<Box<tipb::Histogram>>) -> Vec<u8> {
-  tipb::AnalyzeIndexResp {
-    hist,
-    cms: None,
-    collector: Some(Box::new(collector(0))),
-  }
-  .encode_to_vec()
 }
 
 fn plan() -> AnalyzePlan {
-  AnalyzePlan::index(1024, 1, vec![ColId::new(2)], 100, vec![SqlType::Text])
+  AnalyzePlan::index(1024, 1, vec![ColId::new(2)], NonZeroU32::new(100).unwrap())
 }
 
-fn merged_histogram(raw_li: &[Vec<u8>]) -> TestResult<Histogram> {
-  let resp = decode_native_analyze_response(&plan(), raw_li)?;
+fn merged_histogram(resp_li: Vec<AnalyzeResp>) -> TestResult<Histogram> {
+  let resp = merge_analyze_responses(&plan(), resp_li)?;
   let histogram = resp.column_li[0]
     .histogram
     .clone()
@@ -94,108 +57,143 @@ fn merged_histogram(raw_li: &[Vec<u8>]) -> TestResult<Histogram> {
 }
 
 #[test]
-fn interleaved_region_buckets_merge_into_monotonic_conserved_histogram() -> TestResult {
-  // Region A holds one wide bucket (0,40] with 40 rows; region B splits the
-  // same range into an unequal narrow head (0,10] and wide tail (10,40].
-  // The merged counts follow the shared interval grid instead of interleaving
-  // the region buckets.
-  let region_a = index_resp(histogram(vec![bucket(40, Some(0), Some(40))]));
-  let region_b = index_resp(histogram(vec![
-    bucket(10, Some(0), Some(10)),
-    bucket(30, Some(10), Some(40)),
+fn interleaved_partition_buckets_merge_into_monotonic_conserved_histogram() -> TestResult {
+  let part_a = index_resp(histogram_from_slices(vec![(Some(0.0), Some(40.0), 40)]));
+  let part_b = index_resp(histogram_from_slices(vec![
+    (Some(0.0), Some(10.0), 10),
+    (Some(10.0), Some(40.0), 30),
   ]));
-  let hist = merged_histogram(&[region_a, region_b])?;
-  assert_eq!(hist.bound_li, vec![10.0, 40.0]);
-  assert_eq!(hist.count_li, vec![20, 60]);
-  assert_eq!(hist.lower, Some(0.0));
-  assert_eq!(hist.total, 80);
-  assert_eq!(hist.count_li.iter().sum::<u64>(), hist.total);
-  assert!(hist.bound_li.windows(2).all(|pair| pair[0] < pair[1]));
+  let hist = merged_histogram(vec![part_a, part_b])?;
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.0).collect::<Vec<_>>(),
+    vec![10.0, 40.0]
+  );
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.1).collect::<Vec<_>>(),
+    vec![20, 60]
+  );
+  assert_eq!(hist.lower(), Some(0.0));
+  assert_eq!(hist.total(), 80);
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.1).sum::<u64>(),
+    hist.total()
+  );
+  assert!(
+    hist
+      .bucket_li()
+      .windows(2)
+      .all(|pair| pair[0].0 < pair[1].0)
+  );
   Ok(())
 }
 
 #[test]
-fn disjoint_region_buckets_keep_ascending_bounds_and_counts() -> TestResult {
-  // Regions covering disjoint ranges merge into one histogram whose bounds
-  // stay strictly ascending and whose counts conserve both region totals.
-  let region_a = index_resp(histogram(vec![
-    bucket(10, Some(0), Some(10)),
-    bucket(10, Some(10), Some(20)),
+fn disjoint_partition_buckets_keep_ascending_bounds_and_counts() -> TestResult {
+  let part_a = index_resp(histogram_from_slices(vec![
+    (Some(0.0), Some(10.0), 10),
+    (Some(10.0), Some(20.0), 10),
   ]));
-  let region_b = index_resp(histogram(vec![
-    bucket(5, Some(25), Some(30)),
-    bucket(15, Some(30), Some(40)),
+  let part_b = index_resp(histogram_from_slices(vec![
+    (Some(25.0), Some(30.0), 5),
+    (Some(30.0), Some(40.0), 15),
   ]));
-  let hist = merged_histogram(&[region_a, region_b])?;
-  assert_eq!(hist.bound_li, vec![10.0, 20.0, 30.0, 40.0]);
-  assert_eq!(hist.count_li, vec![10, 10, 5, 15]);
-  assert_eq!(hist.lower, Some(0.0));
-  assert_eq!(hist.total, 40);
-  assert_eq!(hist.count_li.iter().sum::<u64>(), hist.total);
+  let hist = merged_histogram(vec![part_a, part_b])?;
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.0).collect::<Vec<_>>(),
+    vec![10.0, 20.0, 30.0, 40.0]
+  );
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.1).collect::<Vec<_>>(),
+    vec![10, 10, 5, 15]
+  );
+  assert_eq!(hist.lower(), Some(0.0));
+  assert_eq!(hist.total(), 40);
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.1).sum::<u64>(),
+    hist.total()
+  );
   Ok(())
 }
 
 #[test]
-fn empty_region_leaves_the_present_histogram_untouched() -> TestResult {
+fn empty_partition_leaves_the_present_histogram_untouched() -> TestResult {
   let plan = plan();
-  let with_hist = index_resp(histogram(vec![bucket(10, Some(3), Some(7))]));
-  let single = decode_native_analyze_response(&plan, from_ref(&with_hist))?;
-  // A region without a histogram must not disturb the present one.
-  let merged = decode_native_analyze_response(&plan, &[with_hist.clone(), index_resp(None)])?;
+  let with_hist = index_resp(histogram_from_slices(vec![(Some(3.0), Some(7.0), 10)]));
+  let single = merge_analyze_responses(&plan, from_ref(&with_hist).to_vec())?;
+  // A partition without a histogram must not disturb the present one.
+  let merged = merge_analyze_responses(&plan, vec![with_hist.clone(), index_resp(None)])?;
   assert_eq!(merged.column_li[0].histogram, single.column_li[0].histogram);
   assert_eq!(
-    merged.column_li[0].histogram.as_ref().map(|h| h.total),
+    merged.column_li[0].histogram.as_ref().map(|h| h.total()),
     Some(10)
   );
-  // A histogram with no decodable bucket is equally inert.
-  let merged_empty =
-    decode_native_analyze_response(&plan, &[with_hist, index_resp(histogram(Vec::new()))])?;
+  // A histogram with no valid buckets is equally inert.
+  let merged_empty = merge_analyze_responses(
+    &plan,
+    vec![with_hist, index_resp(histogram_from_slices(Vec::new()))],
+  )?;
   assert_eq!(
     merged_empty.column_li[0].histogram,
     single.column_li[0].histogram
   );
-  // Two histogram-free regions produce no histogram at all.
-  let none = decode_native_analyze_response(&plan, &[index_resp(None), index_resp(None)])?;
+  // Two histogram-free partitions produce no histogram at all.
+  let none = merge_analyze_responses(&plan, vec![index_resp(None), index_resp(None)])?;
   assert!(none.column_li[0].histogram.is_none());
   Ok(())
 }
 
 #[test]
-fn undecodable_bucket_bounds_do_not_collapse_onto_zero() -> TestResult {
-  // The middle bucket carries no decodable bound: it must be dropped from the
-  // axis instead of planting a 0.0 bound that corrupts the extremes.
-  let raw = index_resp(histogram(vec![
-    bucket(7, Some(3), Some(3)),
-    bucket(9, None, None),
-    bucket(4, None, Some(9)),
+fn missing_middle_bounds_preserve_true_extremes() -> TestResult {
+  let resp = index_resp(histogram_from_slices(vec![
+    (Some(3.0), Some(3.0), 7),
+    (None, None, 9),
+    (None, Some(9.0), 4),
   ]));
-  let hist = merged_histogram(&[raw])?;
-  assert_eq!(hist.bound_li, vec![3.0, 9.0]);
-  assert_eq!(hist.count_li, vec![7, 4]);
-  assert_eq!(hist.total, 11);
-  assert_eq!(hist.lower, Some(3.0));
-  assert!(!hist.bound_li.contains(&0.0));
+  let hist = merged_histogram(vec![resp])?;
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.0).collect::<Vec<_>>(),
+    vec![3.0, 9.0]
+  );
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.1).collect::<Vec<_>>(),
+    vec![7, 4]
+  );
+  assert_eq!(hist.total(), 11);
+  assert_eq!(hist.lower(), Some(3.0));
+  assert!(!hist.bucket_li().iter().any(|b| b.0 == 0.0));
   Ok(())
 }
 
 #[test]
 fn merged_lower_takes_the_smaller_effective_minimum() -> TestResult {
   // Two real minima: the smaller one wins.
-  let region_a = index_resp(histogram(vec![bucket(10, Some(1), Some(5))]));
-  let region_b = index_resp(histogram(vec![bucket(20, Some(9), Some(12))]));
-  let hist = merged_histogram(&[region_a, region_b])?;
-  assert_eq!(hist.lower, Some(1.0));
-  assert_eq!(hist.bound_li, vec![5.0, 12.0]);
-  assert_eq!(hist.count_li, vec![10, 20]);
+  let part_a = index_resp(histogram_from_slices(vec![(Some(1.0), Some(5.0), 10)]));
+  let part_b = index_resp(histogram_from_slices(vec![(Some(9.0), Some(12.0), 20)]));
+  let hist = merged_histogram(vec![part_a, part_b])?;
+  assert_eq!(hist.lower(), Some(1.0));
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.0).collect::<Vec<_>>(),
+    vec![5.0, 12.0]
+  );
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.1).collect::<Vec<_>>(),
+    vec![10, 20]
+  );
   // A missing minimum falls back to that side's first bound, so the merged
   // lower never exceeds bucket zero's bound instead of collapsing onto 0.
-  let region_low_missing = index_resp(histogram(vec![bucket(3, None, Some(2))]));
-  let region_real = index_resp(histogram(vec![bucket(20, Some(9), Some(12))]));
-  let hist = merged_histogram(&[region_low_missing, region_real])?;
-  assert_eq!(hist.lower, Some(2.0));
-  assert!(hist.lower <= hist.bound_li.first().copied());
-  assert_eq!(hist.bound_li, vec![2.0, 12.0]);
-  assert_eq!(hist.count_li, vec![3, 20]);
-  assert!(!hist.bound_li.contains(&0.0));
+  let part_low_missing = index_resp(histogram_from_slices(vec![(None, Some(2.0), 3)]));
+  let part_real = index_resp(histogram_from_slices(vec![(Some(9.0), Some(12.0), 20)]));
+  let hist = merged_histogram(vec![part_low_missing, part_real])?;
+  assert_eq!(hist.lower(), Some(2.0));
+  assert!(hist.lower() <= hist.bucket_li().first().map(|b| b.0));
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.0).collect::<Vec<_>>(),
+    vec![2.0, 12.0]
+  );
+  assert_eq!(
+    hist.bucket_li().iter().map(|b| b.1).collect::<Vec<_>>(),
+    vec![3, 20]
+  );
+  assert!(!hist.bucket_li().iter().any(|b| b.0 == 0.0));
   Ok(())
 }

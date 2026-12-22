@@ -5,11 +5,12 @@ mod support;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_runtime::AnyDbConfig;
 use anydb_verify_e2e::{TestResult, VerifyError, mock_runtime, pg_error};
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 
 async fn exec(
   session: &mut support::MockSession,

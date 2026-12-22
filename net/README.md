@@ -8,7 +8,7 @@ anydb_net is a single-core shared network transport and million-connection dehyd
 
 Core capabilities:
 
-- Zero-copy pooled buffer RecvBuf, reusing per-core BufPool with large-frame heap fallback
+- Zero-copy pooled buffer `hio_conn::RecvBuf`, reusing per-core BufPool with large-frame heap fallback
 - Protocol-agnostic listener NetListener and connection wrapper NetConn, supporting TCP/UDS, ALPN negotiation, SNI extraction, and kTLS offload
 - Three-tier idle connection pool IdleConnPool, dehydrating active connections into IdleTcpSet and the cold page arena PageArena via IdleSessionSpi, with a 1 Hz periodic sweep of timed-out or cancelled connections
 - Short requests on parked connections are handled in place via `IdleTcpSet::try_recv`, `try_send`, and `rearm` without unparking; once processed, a one-shot listener is re-armed and unconsumed protocol bytes are passed as a prefix to the resumption path
@@ -22,31 +22,26 @@ Core capabilities:
 use core::time::Duration;
 use std::net::Ipv4Addr;
 
-use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
-use anydb_net::{
-  IdleConnPool, IdleParkReq, IdleTls, ListenerCfg, NetListener, TlsAcceptorSlot, TlsSource,
-};
-use hio::{net::current_net_core, sync::AbortSource};
+use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi};
+use anydb_net::{IdleConnPool, NetListener, TlsAcceptorSlot};
+use hio::{current_net_core, sync::AbortSource};
+use hio_conn::{ListenerCfg, TlsSource};
 
 // Define the protocol session state and implement the dehydration lifecycle
 struct DemoSession {
-  deadline_ms: u64,
+  timeout_ms: u64,
 }
 
 impl IdleSessionSpi for DemoSession {
-  fn can_dehydrate(&self) -> bool {
-    true
-  }
-
-  fn idle_deadline_ms(&self) -> u64 {
-    self.deadline_ms
+  fn idle_timeout_ms(&self) -> u64 {
+    self.timeout_ms
   }
 
   fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _overlay: DehydratedOverlay) -> anydb_base::Result<()> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> anydb_base::Result<()> {
     Ok(())
   }
 }
@@ -69,16 +64,15 @@ async fn demo(cert_der: Vec<u8>, key_der: Vec<u8>) -> anydb_net::Result<()> {
   let _alpn = conn.alpn();
 
   // Dehydrate and hand off to the three-tier idle connection pool
-  let (transport, mode) = conn.into_idle_transport()?;
+  let transport = conn.into_idle_transport()?;
   let mut pool = IdleConnPool::new(Duration::from_secs(1), 64)?;
   let abort = AbortSource::new();
-  pool.park(IdleParkReq {
-    id: 1,
+  pool.park(1, IdleParkReq {
     io: transport.io,
-    tls: IdleTls::from_parts(mode, transport.tls),
+    tls: transport.tls,
     abort: abort.token(),
-    session: DemoSession { deadline_ms: 0 },
-    deep_at_ms: 0,
+    session: DemoSession { timeout_ms: 0 },
+    deep_delay_ms: 0,
   })?;
   Ok(())
 }

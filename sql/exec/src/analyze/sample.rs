@@ -1,0 +1,150 @@
+use anydb_tuple::histogram_value;
+
+/// Merge local responses. Keep all reported candidates until the final ranking.
+pub fn merge_analyze_responses(
+  plan: &AnalyzePlan,
+  resp_li: Vec<AnalyzeResp>,
+) -> Result<AnalyzeResp> {
+  let mut iter = resp_li.into_iter();
+  let mut acc = iter.next().ok_or(Error::Analyze("empty partition list"))?;
+  if acc.table_id != plan.table_id
+    || acc.column_li.len() != plan.column_id_li.len()
+    || acc
+      .column_li
+      .iter()
+      .zip(&plan.column_id_li)
+      .any(|(a, b)| a.column_id != i64::from(b.get()))
+  {
+    return Err(Error::Analyze("statistics do not match plan"));
+  }
+  if iter.len() == 0 {
+    return Ok(acc);
+  }
+  let mut freq_li: Vec<HashMap<Vec<u8>, u64>> = acc
+    .column_li
+    .iter_mut()
+    .map(|col| col.mcv_li.drain(..).collect())
+    .collect();
+  for resp in iter {
+    if acc.table_id != resp.table_id || acc.column_li.len() != resp.column_li.len() {
+      return Err(Error::Analyze("inconsistent partition schema"));
+    }
+    acc.row_cnt = acc
+      .row_cnt
+      .checked_add(resp.row_cnt)
+      .ok_or(Error::Analyze("row count overflow"))?;
+    for ((left, right), freq) in acc
+      .column_li
+      .iter_mut()
+      .zip(resp.column_li)
+      .zip(&mut freq_li)
+    {
+      if left.column_id != right.column_id {
+        return Err(Error::Analyze("inconsistent partition column"));
+      }
+      left.row_cnt += right.row_cnt;
+      left.null_cnt += right.null_cnt;
+      if let Some(hist) = right.histogram {
+        left.histogram = Some(match &left.histogram {
+          Some(prev) => prev
+            .merge(&hist, plan.bucket_cnt)
+            .map_err(|_| Error::Analyze("histogram count overflow"))?,
+          None => hist,
+        });
+      }
+      match (&mut left.sketch, right.sketch) {
+        (Some(a), Some(b)) => {
+          a.merge(&b);
+          left.ndv = a.ndv();
+        }
+        _ => return Err(Error::Analyze("inconsistent partition sketch")),
+      }
+      for (key, n) in right.mcv_li {
+        *freq.entry(key).or_default() += n;
+      }
+    }
+  }
+  for (col, freq) in acc.column_li.iter_mut().zip(freq_li) {
+    col.mcv_li = freq.into_iter().collect();
+    retain_frequent(&mut col.mcv_li, MCV_CNT);
+  }
+  Ok(acc)
+}
+
+/// Local per-column accumulator for `ANALYZE` sampling.
+struct ColStatAcc<K> {
+  null_cnt: u64,
+  sketch: Sketch,
+  freq_map: HashMap<K, u64>,
+  num_li: Vec<f64>,
+}
+
+impl<K: AsRef<[u8]> + Hash + Ord> ColStatAcc<K> {
+  fn new() -> Self {
+    Self {
+      null_cnt: 0,
+      sketch: Sketch::default(),
+      freq_map: HashMap::new(),
+      num_li: Vec::new(),
+    }
+  }
+
+  fn push(&mut self, key: Option<K>, number: Option<f64>) {
+    let Some(key) = key else {
+      self.null_cnt += 1;
+      return;
+    };
+    let count = self.freq_map.entry(key).or_insert_with_key(|key| {
+      self.sketch.insert(hash64(key.as_ref()));
+      0
+    });
+    *count += 1;
+    if let Some(val) = number.filter(|n| n.is_finite()) {
+      self.num_li.push(val);
+    }
+  }
+
+  fn finish(
+    mut self,
+    column_id: i64,
+    row_cnt: u64,
+    bucket_cnt: NonZeroUsize,
+    into_key: impl Fn(K) -> Vec<u8>,
+  ) -> AnalyzeColumnResp {
+    let mut freq_li = self.freq_map.into_iter().collect();
+    retain_frequent(&mut freq_li, MCV_CNT);
+    let mcv_li = freq_li
+      .into_iter()
+      .map(|(key, n)| (into_key(key), n))
+      .collect();
+    let histogram = (!self.num_li.is_empty()).then(|| {
+      self.num_li.sort_unstable_by(f64::total_cmp);
+      Histogram::from_sorted(&self.num_li, bucket_cnt)
+    });
+    let ndv = self.sketch.ndv();
+    AnalyzeColumnResp {
+      column_id,
+      row_cnt,
+      null_cnt: self.null_cnt,
+      ndv,
+      histogram,
+      sketch: Some(self.sketch),
+      mcv_li,
+    }
+  }
+}
+
+/// Numeric projection of one decoded comparable key datum.
+fn key_datum_f64(value: KeyDatum<'_>) -> Option<f64> {
+  Some(match value {
+    KeyDatum::Null => return None,
+    KeyDatum::Int(value) => value as f64,
+    KeyDatum::Uint(value) => value as f64,
+    KeyDatum::Float(value) => value,
+    KeyDatum::Duration(value) => value as f64,
+    // Binary keys also carry wide integers, decimals and network addresses.
+    KeyDatum::Bytea(_) | KeyDatum::Decimal(_) | KeyDatum::Json(_) | KeyDatum::Vector(_) => {
+      return None;
+    }
+  })
+}

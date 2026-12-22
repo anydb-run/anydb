@@ -2,7 +2,7 @@
 //!
 //! Only declarative descriptors, the host seam and narrow registry lookups live
 //! here. Installation, undo logs and runtime scope maps remain in `plugin/spi`,
-//! which implements these traits and re-exports them.
+//! which implements these traits for the plugin registry.
 
 mod def;
 mod func;

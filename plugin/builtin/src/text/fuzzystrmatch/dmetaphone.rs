@@ -6,7 +6,8 @@
 mod meta;
 
 use anydb_base::OwnedDatum;
-use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str};
+use anydb_engine_spi::{PluginHost, Result};
+use anydb_plugin_spi::{arity_err, datum_str};
 
 use self::meta::{CODE_LEN, CodeBuf, CodePair, MetaString};
 

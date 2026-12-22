@@ -3,24 +3,24 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb::cluster::{EmbedClusterHook, PeerDbReq};
 use anydb_base::{EngineKind, LeaseOwnerId};
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_CORE_CNT, Shutdown};
 use anydb_org::worker_node_id;
+use anydb_pg_engine::{
+  KvOpener,
+  cluster::{EmbedClusterHook, PeerDbReq},
+};
 use anydb_pg_server::CancelCfg;
 use anydb_plugin_spi::PluginSet;
-use hio::{
-  chan::{MAsyncRx, mpmc},
-  time::timeout,
-};
+use hio_chan::{MAsyncRx, mpmc};
+use hio_exec::timeout;
 
 use super::{
   node_lease::{
     NODE_LEASE_STOP_TIMEOUT, NodeLeaseHub, install_node_lease_relay, node_lease_bus,
     notify_worker_stopped, spawn_node_lease_hub,
   },
-  opener::TikvOpener,
   sched::install_default_share,
   worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
@@ -147,7 +147,7 @@ impl CancelPlan {
 /// Boots the `N + 1` topology applying `plugin_set` and shuts down when `stop_rx` closes or a signal hits.
 ///
 /// Core zero owns the Infra/CDC/GC loop through
-/// [`anydb::run_topology`]; every SQL worker binds its own `SO_REUSEPORT`
+/// [`anydb_pg_engine::run_topology`]; every SQL worker binds its own `SO_REUSEPORT`
 /// listener plus the placeholder listeners of the other enabled engines.
 ///
 /// # Errors
@@ -226,7 +226,7 @@ pub(crate) fn topology_until_with_plugin_set(
   let node_owner = LeaseOwnerId::generate().map_err(|err| Error::Server(err.to_string()))?;
   let engine_cfg = cfg.engine.clone();
   let infra_stop_rx = stop_rx.clone();
-  let boot_li = anydb::run_topology_with_plugin_set(
+  let boot_li = anydb_pg_engine::run_topology_with_plugin_set(
     engine_cfg,
     plugin_set,
     &infra_stop_rx,
@@ -342,7 +342,7 @@ pub(crate) fn topology_until_with_plugin_set(
                   peer_db: peer_db_slot_li.get(local).and_then(|rx| rx.try_recv().ok()),
                   is_first: local == 0,
                   stop_auth_on_exit: true,
-                  opener: |engine| TikvOpener::new(engine).map_err(Error::Engine),
+                  opener: |engine| KvOpener::<_>::new(engine).map_err(Error::Engine),
                   hook: |engine| EmbedClusterHook::new(engine),
                   module: RealModuleListener,
                 })

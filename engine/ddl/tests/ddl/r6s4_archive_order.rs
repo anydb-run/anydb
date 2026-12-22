@@ -2,13 +2,12 @@
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_ddl::{DdlJob, DdlKind, DdlQueue, Error as DdlError, ShardLease};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
-use super::common::{TestResult, backend};
+use super::common::{TestCluster, TestResult, TestStore, backend};
 
-fn archive_queue(shard_cnt: u16) -> TestResult<DdlQueue<MockTiKvClient>> {
-  let cluster = MockCluster::new();
+fn archive_queue(shard_cnt: u16) -> TestResult<DdlQueue<TestStore>> {
+  let cluster = TestCluster::new();
   let owner = LeaseOwnerId::generate().map_err(|err| err.to_string())?;
   Ok(DdlQueue::new(backend(&cluster)?, shard_cnt, owner, 5_000)?)
 }
@@ -21,8 +20,8 @@ fn job(job_id: u64, org_id: u64) -> DdlJob {
 }
 
 async fn archive_one(
-  queue: &DdlQueue<MockTiKvClient>,
-  lease: &ShardLease<'_, MockTiKvClient>,
+  queue: &DdlQueue<TestStore>,
+  lease: &ShardLease<'_, TestStore>,
   job: DdlJob,
 ) -> TestResult {
   let budget = TimeoutBudget::empty();

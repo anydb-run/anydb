@@ -8,12 +8,11 @@ use anydb_base::{
 };
 use anydb_catalog::Catalog;
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
   AclDoc, AclDocKind, AclRecord, ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet,
   EngineAllocation, LeaseReq, OrgInvalidationTarget, OrgLoader, OrgMeta, OrgPlane, OrgRole,
-  OrgSnapshot, OrgStream, TiKvOrgStore, acl_doc_key, acl_doc_prefix, acl_key, conn_lease_key,
-  host_match,
+  OrgSnapshot, OrgStore, OrgStream, acl_doc_key, acl_doc_prefix, acl_key, conn_lease_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -63,13 +62,47 @@ fn snapshot(acl_li: Vec<AclRecord>) -> OrgSnapshot {
 }
 
 #[test]
-fn host_match_handles_globs_and_cidr() {
-  assert!(host_match("%", "127.0.0.1"));
-  assert!(host_match("127.0.0.%", "127.0.0.42"));
-  assert!(host_match("127.0.0._", "127.0.0.1"));
-  assert!(!host_match("127.0.0._", "127.0.0.10"));
-  assert!(host_match("10.0.0.0/8", "10.4.5.6"));
-  assert!(!host_match("10.0.0.0/8", "11.4.5.6"));
+fn host_rules_match_networks_and_escaped_patterns() -> TestResult {
+  let plane = local_plane(4)?;
+  plane.install_snapshot(snapshot(Vec::new()));
+  let mut lookup = plane.resolve_login(&login_req(EngineKind::Pg, "app@acme", "1"))?;
+  for (pattern, host, expected) in [
+    ("%", "127.0.0.1", true),
+    ("127.0.0.%", "127.0.0.42", true),
+    ("127.0.0._", "127.0.0.1", true),
+    ("127.0.0._", "127.0.0.10", false),
+    ("10.0.0.0/8", "10.4.5.6", true),
+    ("10.0.0.0/8", "11.4.5.6", false),
+    ("10.0.0.0/8", "::ffff:10.1.2.3", true),
+    ("10.0.0.0/8", "::ffff:192.168.0.1", false),
+    ("::ffff:192.0.2.123/120", "192.0.2.1", true),
+    ("192.0.2.1/32", "::ffff:192.0.2.1", true),
+    ("::/0", "::ffff:192.0.2.1", false),
+    ("LOCAL%", "localhost", true),
+    ("LOCAL%", "remotehost", false),
+    ("a/b", "A/B", true),
+    ("10.0.0.0/8", "not-an-ip", false),
+    (r"a\_b", "axb", false),
+    (r"a\%b", "a%b", true),
+    (r"a\%b", "axb", false),
+  ] {
+    lookup.acl_li = ["203.0.113.0/24", pattern]
+      .map(|pat| AclRecord {
+        org_id: OrgId::new(7),
+        engine: EngineKind::Pg,
+        role_id: RoleId::new(3),
+        pattern: pat.to_owned().into(),
+        flag: 1,
+        credential: AuthCredential::None,
+      })
+      .into();
+    assert_eq!(
+      lookup.credential_for_host(Some(host)).is_some(),
+      expected,
+      "{pattern} {host}"
+    );
+  }
+  Ok(())
 }
 
 #[test]
@@ -91,8 +124,7 @@ fn plane_exposes_cached_acl_li_and_host_credentials() -> TestResult {
   assert_eq!(cached[0].pattern.as_str(), "127.0.0.%");
 
   let lookup = plane.resolve_login(&login_req(EngineKind::Pg, "app@acme", "1"))?;
-  assert_eq!(lookup.acl_li().len(), 1);
-  assert!(lookup.host_match("127.0.0.5", "127.0.0.5"));
+  assert_eq!(lookup.acl_li.len(), 1);
   assert_eq!(
     lookup.credential_for_host(Some("127.0.0.5")),
     Some(&AuthCredential::ScramSha256(b"acl".to_vec()))
@@ -102,20 +134,17 @@ fn plane_exposes_cached_acl_li_and_host_credentials() -> TestResult {
   Ok(())
 }
 
-fn store(cluster: &MockCluster) -> Result<TiKvOrgStore<MockTiKvClient>, Box<dyn error::Error>> {
-  Ok(TiKvOrgStore::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  )))
+fn store(cluster: &MockKvCluster) -> Result<OrgStore<ScopedMemKvStore>, Box<dyn error::Error>> {
+  Ok(OrgStore::new(cluster.scoped_by_name("anydb")?))
 }
 
 #[test]
 fn acl_and_document_rows_round_trip_and_project_invalidations() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let org_id = OrgId::new(7);
     write_snapshot(&client, None, &snapshot(Vec::new()), TimeoutBudget::empty()).await?;
 
@@ -211,11 +240,8 @@ fn acl_and_document_rows_round_trip_and_project_invalidations() -> TestResult {
 fn expired_node_lease_slice_is_reclaimed() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
-    let catalog = Catalog::new(MockTiKvClient::new(
-      cluster.clone(),
-      cluster.codec("anydb")?,
-    ))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
     let store = store(&cluster)?;
     let org_id = OrgId::new(7);
     let scope = ConnLeaseScope::Engine {

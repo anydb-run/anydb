@@ -3,15 +3,16 @@
 use core::{fmt, str::from_utf8};
 use std::rc::Rc;
 
-use anydb_net::IoStream;
-use anydb_pg_net::{Endpoint, Error as NetError, PgStream, StreamCfg, dial};
+use anydb_pg_net::{Error as NetError, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   BeMessage, ClientExchange, ErrorResponse, FeMessage, FeStartupPacket, FieldDescription,
   PasswordMessage, ProtoError, ProtocolVersion, SCRAM_SHA_256, SaslInitialResponse, SaslResponse,
   StartupParamBuilder, md5_password,
 };
-use hio::{buf::WriteRentExt, current_net_core};
+use hio::{PlatDriver, current_net_core};
+use hio_buf::WriteRentExt;
 use hio_cert::client::tls_connector;
+use hio_conn::{Endpoint, IoStream};
 
 use crate::{
   cfg::{GlobalCfg, SslMode, Target},
@@ -80,7 +81,7 @@ pub struct HashPage {
 /// One authenticated PostgreSQL connection.
 pub struct PgClient {
   /// Framed transport after authentication.
-  stream: PgStream<IoStream>,
+  stream: PgStream<IoStream<PlatDriver>>,
   /// Backend process id, when announced.
   process_id: i32,
   /// Cancellation secret, when announced.
@@ -487,7 +488,10 @@ fn retry_allow(error: &Error) -> bool {
 }
 
 /// Dials the server and negotiates TLS when the attempt allows it.
-async fn dial_stream(cfg: &ClientCfg, tls_attempt: TlsAttempt) -> Result<PgStream<IoStream>> {
+async fn dial_stream(
+  cfg: &ClientCfg,
+  tls_attempt: TlsAttempt,
+) -> Result<PgStream<IoStream<PlatDriver>>> {
   let mut stream = dial(
     Endpoint::Tcp {
       host: &cfg.host,

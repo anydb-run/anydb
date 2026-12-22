@@ -7,7 +7,7 @@ use anydb_base::{
   DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId, TimeoutBudget,
 };
 use anydb_catalog::{Catalog, TableKey, db_key, schema_diff_key};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -16,10 +16,10 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 fn catalog_metadata_create_and_drop_conserve_bytes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let ctx = MetaUsageCtx::new();
     let catalog = Catalog::with_meta_usage(
-      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+      cluster.scoped_by_name("anydb")?,
       ctx.clone(),
     )?;
     let org_id = OrgId::new(7);
@@ -70,11 +70,8 @@ fn catalog_metadata_create_and_drop_conserve_bytes() -> TestResult {
 fn catalog_without_metering_keeps_no_metadata_context() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let catalog = Catalog::without_metering(MockTiKvClient::new(
-      cluster.clone(),
-      cluster.codec("anydb")?,
-    ))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::without_metering(cluster.scoped_by_name("anydb")?)?;
     assert!(catalog.meta_usage().is_none());
     let org_id = OrgId::new(7);
     let db_id = DatabaseId::new(9);

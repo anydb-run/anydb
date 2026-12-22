@@ -4,8 +4,8 @@
 //! 64x redundant rows and cross-core `fence_key` CAS contention), worker 0
 //! hosts a single [`NodeLeaseHub`] keyed by the compute node's raw `NodeId`
 //! and one process-wide `LeaseOwnerId`. Sibling cores attach a relay via
-//! [`OrgPlane::set_lease_relay`] over `hio::chan`, drawing local credits from
-//! the node pool in memory and hitting TiKV only for scale-up, cross-node
+//! [`OrgPlane::set_lease_relay`] over `hio_chan`, drawing local credits from
+//! the node pool in memory and hitting storage only for scale-up, cross-node
 //! contention or final node-idle release.
 
 use core::{
@@ -17,26 +17,23 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{FlightLead, LeaseOwnerId, NodeId, SingleFlight, TimeoutBudget};
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_net::Shutdown;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error as OrgError, LeaseReq, OrgLoader, OrgPlane,
   Result as OrgResult,
 };
-use hio::{
-  Either, JoinHandle,
-  chan::{MAsyncRx, MAsyncTx, mpmc},
-  select,
-  time::{sleep, timeout},
-  try_spawn_local_in,
-};
+use hio::{Either, JoinHandle, select, try_spawn_local_in};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
+use hio_ctrl::{FlightLead, SingleFlight};
+use hio_exec::{sleep, timeout};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::sched::BACKGROUND_GROUP;
 
 /// Capacity of the cross-core node-lease request ring.
 const NODE_LEASE_CHANNEL_CAP: usize = 1024;
-/// Maximum concurrent TiKV slice releases during node shutdown.
+/// Maximum concurrent storage slice releases during node shutdown.
 const NODE_LEASE_RELEASE_CONCURRENCY: usize = 32;
 /// Bounded wait granted to shutdown drains and per-item releases.
 pub(crate) const NODE_LEASE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -147,7 +144,7 @@ pub(crate) async fn notify_worker_stopped(core_id: u32, tx: &NodeLeaseTx) {
 /// Per-scope durable slice and per-core credit ledger held by the hub.
 #[derive(Default)]
 struct NodeScopeState {
-  /// Single durable TiKV slice owned by this compute node.
+  /// Single durable slice owned by this compute node.
   slice: Option<ConnLeaseSlice>,
   /// Cumulative credits currently assigned to each worker core.
   allocated: HashMap<u32, u32>,
@@ -189,7 +186,7 @@ impl NodeScopeState {
   }
 }
 
-/// Fair local credit chunk sized so sibling cores share one TiKV batch.
+/// Fair local credit chunk sized so sibling cores share one storage batch.
 #[inline]
 fn credit_chunk(unused: u32, worker_cnt: usize, min_granted: u32, max_granted: u32) -> u32 {
   let share = unused / u32::try_from(worker_cnt.max(1)).unwrap_or(1);
@@ -290,7 +287,7 @@ impl<S: ConnLeaseStore> NodeLeaseHub<S> {
     }
   }
 
-  /// Serves one core's credit reservation from the node pool or TiKV.
+  /// Serves one core's credit reservation from the node pool or storage.
   async fn reserve(
     &self,
     core_id: u32,
@@ -345,7 +342,7 @@ impl<S: ConnLeaseStore> NodeLeaseHub<S> {
     Ok(Some(state.grant_to_core(core_id, add, node_slice)))
   }
 
-  /// Returns one core's credits and releases the TiKV slice once the node is idle.
+  /// Returns one core's credits and releases the durable slice once the node is idle.
   async fn release(
     &self,
     core_id: u32,
@@ -384,7 +381,7 @@ impl<S: ConnLeaseStore> NodeLeaseHub<S> {
     }
   }
 
-  /// Releases every remaining node-level TiKV slice with bounded concurrency.
+  /// Releases every remaining node-level durable slice with bounded concurrency.
   pub(crate) async fn stop(&self) -> OrgResult<usize> {
     let scope_li: Vec<ConnLeaseScope> = self
       .scope_map

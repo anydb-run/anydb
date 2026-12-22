@@ -10,7 +10,8 @@ mod table;
 use core::str::from_utf8;
 
 use anydb_base::{OwnedDatum, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlArray};
-use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str, plugin_err};
+use anydb_engine_spi::{PluginHost, Result, plugin_err};
+use anydb_plugin_spi::{arity_err, datum_str};
 
 use self::table::{DmCodeSet, END_CODE_SET, ISO_8859_1_TO_UPPER, RULE_LI};
 

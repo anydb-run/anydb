@@ -2,7 +2,7 @@
 fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "secret", 0).await?;
@@ -34,7 +34,7 @@ fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
     ));
     let err = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("per-branch USING failure must return PolicyViolation");
@@ -45,39 +45,21 @@ fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
 }
 
 #[test]
-fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
+fn analyze_publishes_column_and_table_stats() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let backend = AnalyzeBackend {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
-      raw_li: vec![analyze_columns_raw(3, 0, &[("alpha", 2), ("beta", 1)])],
-    };
-    let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
-    txn.set_write_xid(FIRST_NORMAL_TXID)?;
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     for (id, name) in [(1, "alpha"), (2, "beta"), (3, "alpha")] {
       seed_row(&store, &mut txn, id, name, 0).await?;
     }
     let txn = Rc::new(Mutex::new(txn));
-    let plan = AnalyzePlan::column(
-      1024,
-      vec![ColId::new(2)],
-      ColId::new(1),
-      100,
-      vec![SqlType::Text],
-    );
-    let copr = CoprClient::new(backend);
-    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
-      store,
-      Rc::clone(&txn),
-      copr,
-      plan,
-    )));
+    let plan = AnalyzePlan::column(1024, vec![ColId::new(2)], NonZeroU32::new(100).unwrap());
+    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(store, Rc::clone(&txn), plan)));
     let chunk = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     assert!(chunk.is_none());
@@ -85,17 +67,6 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     let PhysExec::Analyze(analyze) = &exec else {
       return Err("wrong operator".into());
     };
-    assert_eq!(analyze.request_source(), "internal_stats");
-    assert_eq!(analyze.req_type(), 104);
-    assert!(analyze.not_fill_cache());
-    let request = analyze.last_request().ok_or("missing request")?;
-    assert!(request.start_ts_fallback > 0);
-    assert_eq!(request.tp, 1);
-    let col_req = request.col_req.as_ref().ok_or("missing column request")?;
-    assert_eq!(col_req.column_info_li.len(), 1);
-    assert_eq!(col_req.column_info_li[0].column_id, 2);
-    assert_eq!(col_req.primary_column_id_li, vec![1]);
-    assert_eq!(col_req.sample_size, 100);
     let resp = analyze.last_resp().ok_or("missing response")?;
     assert_eq!(resp.row_cnt, 3);
     assert_eq!(resp.column_li[0].ndv, 2);
@@ -135,6 +106,9 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     assert_eq!(decoded.column_li[0].column_id, 2);
     assert_eq!(decoded.column_li[0].row_cnt, 3);
     assert_eq!(decoded.column_li[0].null_cnt, 0);
+    let mut alpha = anydb_index::IndexKeyBuf::new();
+    anydb_index::encode_key_col_into(text("alpha").as_datum(), &mut alpha)?;
+    assert_eq!(decoded.column_li[0].mcv_li[0], (alpha.into_vec(), 2));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -144,7 +118,7 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
 fn insert_fills_omitted_columns_from_the_catalog_default() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let mut meta = table_meta();
     meta.column_li[2] = ColumnMeta {
@@ -181,7 +155,7 @@ fn insert_fills_omitted_columns_from_the_catalog_default() -> TestResult {
 fn insert_detects_secondary_unique_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut index = IndexMeta::new(
       IndexId::new(1),
@@ -217,7 +191,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
     assert!(
       pull(
         &mut exec,
-        &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+        &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
       )
       .await?
       .is_none()
@@ -235,7 +209,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
     )?));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("unique conflict");
@@ -249,7 +223,7 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
 fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = SqlTxnCfg::new()
       .pessimistic()
       .with_isolation(IsolationLevel::ReadCommitted);
@@ -292,7 +266,7 @@ fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
     ));
     let chunk = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     assert!(chunk.is_none(), "the late commit must be absorbed");
@@ -325,7 +299,7 @@ fn meta_with_unique() -> TableMeta {
 fn on_conflict_do_select_supports_share_lock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&seed_store, &mut txn, 1, "a", 0).await?;
@@ -401,7 +375,7 @@ fn copy_rejects_invalid_utf8_instead_of_truncating() {
 fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cache = auto_id_cache(&cluster)?;
@@ -431,7 +405,7 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let mut txn_guard = txn.lock().await;
@@ -456,7 +430,7 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
 fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cache = auto_id_cache(&cluster)?;
@@ -476,7 +450,7 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     Ok::<(), Box<dyn error::Error>>(())
@@ -488,7 +462,7 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
 fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
     let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
@@ -534,7 +508,7 @@ fn on_conflict_do_update_reads_the_excluded_row() -> TestResult {
 fn update_detects_secondary_unique_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(meta_with_unique(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "x", 0).await?;
@@ -561,7 +535,7 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("secondary unique conflict");
@@ -575,7 +549,7 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
 fn on_conflict_do_update_enforces_with_check() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
     let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
@@ -599,7 +573,7 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("WITH CHECK rejects the new row");
@@ -613,19 +587,13 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
 fn analyze_index_samples_the_index_prefix() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let backend = AnalyzeBackend {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
-      raw_li: vec![analyze_index_raw(3, 0, &[("x", 2), ("y", 1)])],
-    };
-    let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
-    txn.set_write_xid(FIRST_NORMAL_TXID)?;
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut index = IndexMeta::new(
       IndexId::new(1),
       "idx_name",
       FIRST_USER_OID + 1,
-      vec![ColId::new(2)],
+      vec![ColId::new(2), ColId::new(3)],
     );
     index.unique = false;
     let mut meta = table_meta();
@@ -634,31 +602,46 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
     seed_row(&store, &mut txn, 1, "x", 0).await?;
     seed_row(&store, &mut txn, 2, "y", 0).await?;
     seed_row(&store, &mut txn, 3, "x", 0).await?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(4),
+      &[
+        (ColId::new(1), int(4)),
+        (ColId::new(2), OwnedDatum::Null),
+        (ColId::new(3), int(0)),
+      ],
+    )?;
     let txn = Rc::new(Mutex::new(txn));
-    let plan = AnalyzePlan::index(1024, 1, vec![ColId::new(2)], 100, vec![SqlType::Text]);
-    let copr = CoprClient::new(backend);
+    let plan = AnalyzePlan::index(
+      1024,
+      1,
+      vec![ColId::new(2), ColId::new(3)],
+      NonZeroU32::new(100).unwrap(),
+    );
     let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
       TableStore::new(meta, ColId::new(1))?,
       Rc::clone(&txn),
-      copr,
       plan,
     )));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let PhysExec::Analyze(analyze) = &exec else {
       return Err("wrong operator".into());
     };
     let resp = analyze.last_resp().ok_or("missing response")?;
-    assert_eq!(resp.row_cnt, 3);
-    assert_eq!(resp.column_li[0].ndv, 2);
-    assert_eq!(
-      resp.column_li[0].mcv_li.first().map(|item| item.0.as_str()),
-      Some("x")
-    );
-    assert_eq!(resp.column_li[0].mcv_li.first().map(|item| item.1), Some(2));
+    assert_eq!(resp.row_cnt, 4);
+    let [name, seq] = resp.column_li.as_slice() else {
+      return Err("expected two index columns".into());
+    };
+    assert_eq!((name.ndv, name.null_cnt), (2, 1));
+    assert_eq!(name.mcv_li[0].1, 2);
+    assert_eq!(name.mcv_li.len(), 2);
+    assert_eq!((seq.ndv, seq.null_cnt), (1, 0));
+    assert_eq!(seq.mcv_li[0].1, 4);
+    assert_eq!(seq.histogram.as_ref().map(|h| h.total()), Some(4));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -667,7 +650,7 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
 #[test]
 fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
   let store = TableStore::new(table_meta(), ColId::new(1))?;
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let auto = deferred_auto_id(
     auto_id_cache(&cluster)?,
     AutoIdKey::column(1, 2, 0, 3),

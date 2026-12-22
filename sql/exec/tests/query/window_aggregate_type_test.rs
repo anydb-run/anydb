@@ -1,5 +1,6 @@
 //! Aggregate results honor the declared output type and PostgreSQL scales.
 use std::error;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -17,8 +18,8 @@ fn int(value: i64) -> OwnedDatum {
 }
 
 async fn collect(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -48,7 +49,7 @@ fn window_sum_over_integer_returns_int8() -> TestResult {
       2,
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     )));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li[0][2], OwnedDatum::Int8(10));
     assert_eq!(row_li[1][2], OwnedDatum::Int8(30));
@@ -73,7 +74,7 @@ fn integer_avg_uses_postgresql_scale() -> TestResult {
       vec![SqlType::Numeric],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     match &row_li[0][0] {
       OwnedDatum::Numeric(value) => {
@@ -115,7 +116,7 @@ fn lag_negative_offset_out_of_range_returns_default() -> TestResult {
       3,
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     )));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     // `lag(value, -1)` reads the following row; the last row falls back to the
     // explicit default instead of NULL.

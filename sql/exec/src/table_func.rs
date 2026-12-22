@@ -5,7 +5,7 @@
 //! join instead of being rebuilt per outer row.
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::{PlanRef, TableFunc, TableFuncNode};
 use anydb_sql_dialect::SqlDialect;
 
@@ -92,7 +92,7 @@ impl TableFuncExec {
     self.emitted = false;
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -150,7 +150,7 @@ impl TableFuncExec {
   ///
   /// A pre-evaluated `LANGUAGE sql` SRF replays its stored rows; a plugin SRF
   /// is invoked once and declares its output types on `out_ty`.
-  async fn ext_srf_raw_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn ext_srf_raw_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Vec<DataRow>> {
@@ -305,7 +305,7 @@ impl FuncRowSrc {
 ///
 /// `generate_series` stays on demand; every other function materializes its
 /// lanes, which the argument datum bounds, and the source streams rows out.
-fn builtin_row_src<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn builtin_row_src<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   func: TableFunc,
   arg_li: &[OwnedDatum],
   col_def_li: &[(String, SqlType)],
@@ -423,7 +423,7 @@ fn charge_shaped_row(
 
 /// Shapes the whole builtin result row by row from its incremental source,
 /// charging every retained row against `work_mem`.
-fn shape_charged_src_row_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn shape_charged_src_row_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   out_ty: &mut Vec<SqlType>,
   col_cnt: usize,
   ordinality: bool,
@@ -476,7 +476,7 @@ fn shape_src_row(
 
 /// Shapes the raw extension SRF rows to the declared width, charging every
 /// retained row against `work_mem`.
-fn shape_charged_srf_row_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn shape_charged_srf_row_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   out_ty: &mut Vec<SqlType>,
   col_span: (usize, usize),
   ordinality: bool,

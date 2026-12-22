@@ -7,9 +7,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use anydb_base::EngineKind;
-pub use anydb_engine_spi::{
-  EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet,
-};
+use anydb_engine_spi::{EmptyModule, ModuleChain, ServerModule, ServerModuleDesc, ServerModuleSet};
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PgPlugin, PluginSet};
 

@@ -5,7 +5,7 @@ use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, Error, ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode,
   Slot, SubqueryKind, SubqueryRef,
-  opt::{PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
 };
 use anydb_sql_dialect::PgDialect;
 
@@ -93,14 +93,14 @@ fn split(plan: &PlanIr, col_hint_li: Vec<ColumnHint>) -> Result<PushdownPlan, Er
     col_hint_li,
     ..SplitterCtx::default()
   };
-  TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)
+  PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)
 }
 
 type PartialAggView<'a> = (&'a [ExprId], &'a [u32], bool);
 
 fn find_partial_agg(pushdown: &PushdownPlan) -> Option<PartialAggView<'_>> {
   pushdown.exec_li.iter().find_map(|exec| match exec {
-    TiKvExec::PartialAgg {
+    ScanPushdown::PartialAgg {
       group_by_li,
       agg_li,
       streamed,

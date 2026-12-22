@@ -2,7 +2,7 @@
 fn index_lookup_streams_index_pages_and_applies_residual() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let index = IndexMeta::new(
       IndexId::new(1),

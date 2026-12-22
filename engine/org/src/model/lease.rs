@@ -6,7 +6,7 @@ use crate::{codec, error::Result, key::ConnLeaseScope};
 
 /// One durable per-node connection quota slice.
 ///
-/// The infra core reserves a slice with a TiKV TTL lease and pushes the granted
+/// The infra core reserves a slice with a durable KV lease and pushes the granted
 /// count to its own [`crate::OrgPlane`]; a node therefore never exceeds its
 /// share even though compute nodes exchange no messages. Expiry is a PD TSO
 /// physical millisecond, never a node-local wall clock.

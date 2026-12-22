@@ -7,18 +7,19 @@
 //! delete. Both keep a prewrite honest when the latest buffered value alone
 //! would lose the original prerequisite.
 
-use std::mem::take;
+use std::{collections::BTreeMap, mem::take};
 
 use anydb_index::{Handle, IndexEntry, IndexSpec};
-use anydb_kv::{KvClient, MutationEntry, TxnMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   SqlTxn,
   ssi::RangeEpochSet,
-  types::{HeldLockMode, LocalKeyState, MutationOverlay, OverlayEntry, Savepoint, TxnLifecycle},
+  types::{
+    HeldLockMode, LocalKeyState, MutationOverlay, OverlayEntry, Savepoint, TxnLifecycle, TxnMode,
+  },
 };
 use crate::error::{Error, Result};
 
@@ -26,23 +27,32 @@ use crate::error::{Error, Result};
 /// [`SqlTxn::local_index_delta_li`], ordered by index key.
 pub type LocalIndexDeltaLi = Vec<(Vec<u8>, Option<Handle>)>;
 
+/// Flushed value paired with its write precondition.
+pub(super) type FlushedEntry = (Option<Vec<u8>>, WriteCond);
+
 /// Lazily allocated write overlay, lock bookkeeping and serializable read set.
 pub(super) struct TxnWriteState {
   pub(super) overlay: MutationOverlay,
-  /// Assertion the first mutation of a key depended on, tagged with the depth
+  /// Precondition the first mutation of a key depended on, tagged with the depth
   /// that produced it.
   ///
-  /// A later write of the same key must not drop the assertion: an insert that
-  /// asserted `NotExist` and is then updated or deleted still requires the key
-  /// to be absent from committed storage, or the prewrite would silently
+  /// A later write of the same key must not drop the precondition: an insert
+  /// that required `IfAbsent` and is then updated or deleted still requires the
+  /// key to be absent from committed storage, or commit would silently
   /// overwrite a row another transaction committed concurrently.
-  pub(super) base_assertion: HashMap<KeyBuf, (u16, Option<Assertion>)>,
+  pub(super) base_cond: HashMap<KeyBuf, (u16, WriteCond)>,
   /// Keys whose last flushed mutation was a delete.
   ///
-  /// A pipelined flush hands the mutations to TiKV, so the local overlay no
-  /// longer knows the key was deleted. A re-insert of such a key must not carry
-  /// `NotExist`: the pending delete is not committed state yet.
+  /// A pipelined flush hands the mutations to the KV buffer, so the local
+  /// overlay no longer knows the key was deleted. A re-insert of such a key
+  /// must not carry `IfAbsent`: the pending delete is not committed state yet.
   pub(super) flushed_delete_li: HashSet<KeyBuf>,
+  /// Buffered mutations already flushed into the underlying [`KvTxn`].
+  pub(super) flushed: BTreeMap<KeyBuf, FlushedEntry>,
+  /// Keys staged into the underlying [`KvTxn`] at commit time.
+  pub(super) staged_key_li: Vec<KeyBuf>,
+  /// Whether any mutation was written into the underlying [`KvTxn`].
+  pub(super) has_kv_write: bool,
   pub(super) lock_mode: HashMap<KeyBuf, HeldLockMode>,
   pub(super) first_locked_depth: HashMap<KeyBuf, u16>,
   pub(super) read_key_li: HashSet<KeyBuf>,
@@ -55,8 +65,11 @@ impl TxnWriteState {
   pub(super) fn new() -> Self {
     Self {
       overlay: MutationOverlay::new(),
-      base_assertion: HashMap::new(),
+      base_cond: HashMap::new(),
       flushed_delete_li: HashSet::new(),
+      flushed: BTreeMap::new(),
+      staged_key_li: Vec::new(),
+      has_kv_write: false,
       lock_mode: HashMap::new(),
       first_locked_depth: HashMap::new(),
       read_key_li: HashSet::new(),
@@ -65,16 +78,15 @@ impl TxnWriteState {
     }
   }
 
-  /// Assertion a key's next prewrite must carry.
+  /// Precondition a key's next mutation must carry.
   ///
-  /// The first mutation wins while it asserted something; otherwise the latest
-  /// mutation's own assertion applies.
-  fn assertion_of(&self, key: &KeyBuf, last: &OverlayEntry) -> Option<Assertion> {
-    self
-      .base_assertion
-      .get(key)
-      .and_then(|(_, assertion)| *assertion)
-      .or(last.assertion)
+  /// The first mutation wins while it carried a precondition; otherwise the
+  /// latest mutation's own precondition applies.
+  fn cond_of(&self, key: &KeyBuf, last: &OverlayEntry) -> WriteCond {
+    match self.base_cond.get(key).map(|(_, cond)| *cond) {
+      Some(cond) if cond != WriteCond::None => cond,
+      _ => last.cond,
+    }
   }
 }
 
@@ -95,7 +107,7 @@ impl SavepointLog {
   }
 }
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Lazily allocates the write state of the first write or SSI read.
   pub(super) fn write(&mut self) -> &mut TxnWriteState {
     self
@@ -179,83 +191,59 @@ impl<B: KvClient> SqlTxn<B> {
         return LocalKeyState::Deleted;
       }
     }
-    if self.txn.state().is_flushed_key(key) {
+    if self
+      .write_ref()
+      .is_some_and(|state| state.flushed.contains_key(key))
+    {
       LocalKeyState::Occupied
     } else {
       LocalKeyState::Unwritten
     }
   }
 
-  /// Depth that owns the first-change assertion of `key`, if any.
+  /// Depth that owns the first-change precondition of `key`, if any.
   ///
-  /// A rolled-back depth drops its assertions, so the absence of a depth is
+  /// A rolled-back depth drops its preconditions, so the absence of a depth is
   /// what proves a `ROLLBACK TO` trimmed the prerequisite of a subtransaction.
   #[inline]
   pub fn base_assertion_depth(&self, key: &[u8]) -> Option<u16> {
     self
       .write_ref()
-      .and_then(|state| state.base_assertion.get(key))
+      .and_then(|state| state.base_cond.get(key))
       .map(|(depth, _)| *depth)
   }
 
   /// Buffers one put at the current savepoint depth.
   pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
     self.guard()?;
-    self.push_overlay(key, Some(value.to_vec()), None);
+    self.push_overlay(key, Some(value.to_vec()), WriteCond::None);
     Ok(())
   }
 
-  /// Buffers one put with a prewrite assertion.
-  pub fn put_with_assertion(
-    &mut self,
-    key: &[u8],
-    value: &[u8],
-    assertion: Assertion,
-  ) -> Result<()> {
+  /// Buffers one put with a commit precondition.
+  pub fn put_with_cond(&mut self, key: &[u8], value: &[u8], cond: WriteCond) -> Result<()> {
     self.guard()?;
-    self.push_overlay(key, Some(value.to_vec()), Some(assertion));
+    self.push_overlay(key, Some(value.to_vec()), cond);
     Ok(())
-  }
-
-  /// Buffers one lock-only mutation with a prewrite assertion.
-  ///
-  /// The mutation never writes a value and is recorded directly in the KV
-  /// buffer, so callers stage it only at a commit or autocommit boundary where
-  /// a later savepoint rollback cannot discard it independently.
-  pub fn lock_with_assertion(&mut self, key: &[u8], assertion: Assertion) -> Result<()> {
-    self.guard()?;
-    let primary = self
-      .txn
-      .state()
-      .primary
-      .clone()
-      .unwrap_or_else(|| key.to_vec());
-    self
-      .txn
-      .record_mutation_li(
-        vec![MutationEntry::lock(key).with_assertion(assertion)],
-        &primary,
-      )
-      .map_err(Error::from)
   }
 
   /// Buffers one delete at the current savepoint depth.
   pub fn delete(&mut self, key: &[u8]) -> Result<()> {
     self.guard()?;
-    self.push_overlay(key, None, None);
+    self.push_overlay(key, None, WriteCond::None);
     Ok(())
   }
 
-  /// Buffers one delete with a prewrite assertion.
-  pub fn delete_with_assertion(&mut self, key: &[u8], assertion: Assertion) -> Result<()> {
+  /// Buffers one delete with a commit precondition.
+  pub fn delete_with_cond(&mut self, key: &[u8], cond: WriteCond) -> Result<()> {
     self.guard()?;
-    self.push_overlay(key, None, Some(assertion));
+    self.push_overlay(key, None, cond);
     Ok(())
   }
 
   /// Whether the transaction commits optimistically.
   pub(crate) fn is_optimistic(&self) -> bool {
-    self.txn.state().mode == TxnMode::Optimistic
+    self.mode == TxnMode::Optimistic
   }
 
   /// Whether the transaction is optimistic and holds no pessimistic locks.
@@ -263,7 +251,10 @@ impl<B: KvClient> SqlTxn<B> {
   /// A savepoint keeps the transaction lock-free for pipeline purposes even
   /// though `can_pipeline` also forbids flushing under a savepoint.
   pub(crate) fn is_optimistic_lock_free(&self) -> bool {
-    self.is_optimistic() && self.txn.state().lock_key_li().is_empty()
+    self.is_optimistic()
+      && self
+        .write_ref()
+        .is_none_or(|state| state.lock_mode.is_empty())
   }
 
   /// Whether a pipelined flush is legal in the current state.
@@ -271,7 +262,7 @@ impl<B: KvClient> SqlTxn<B> {
     self.lifecycle == TxnLifecycle::Active && self.depth == 0 && self.is_optimistic_lock_free()
   }
 
-  /// Persists one optimistic chunk and keeps read-your-own-writes.
+  /// Persists one optimistic chunk into the underlying KV write buffer and keeps read-your-own-writes.
   pub async fn flush_chunk(&mut self) -> Result<usize> {
     self.guard()?;
     if !self.can_pipeline() {
@@ -281,66 +272,82 @@ impl<B: KvClient> SqlTxn<B> {
     }
     let overlay = self.take_overlay();
     self.clear_log();
+    let mut cnt = 0;
     for (key, stack) in &overlay {
       let Some(last) = stack.last() else {
         continue;
       };
-      let assertion = self
-        .write_ref()
-        .map_or(last.assertion, |state| state.assertion_of(key, last));
+      let cond = self.write_ref().map_or(last.cond, |state| {
+        let overlay_cond = state.cond_of(key, last);
+        match state.flushed.get(key.as_slice()) {
+          Some((_, prev_cond)) if *prev_cond != WriteCond::None => *prev_cond,
+          _ => overlay_cond,
+        }
+      });
       let deleted = last.value.is_none();
-      let result = match &last.value {
-        Some(value) => self
-          .txn
-          .put_with_assertion(key.as_slice(), value, assertion),
-        None => self.txn.delete_with_assertion(key.as_slice(), assertion),
+      let result = {
+        let txn = self.active_txn_mut()?;
+        match &last.value {
+          Some(value) => txn.put_cond(key.to_vec(), value.clone(), cond),
+          None => txn.delete_cond(key.to_vec(), cond),
+        }
       };
       if let Err(err) = result {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(err.into());
       }
       // Remember the flushed delete: re-inserting the key in a later chunk
-      // must not assert `NotExist` against a row whose delete is still
+      // must not assert `IfAbsent` against a row whose delete is still
       // uncommitted.
       let state = self.write();
+      state.flushed.insert(key.clone(), (last.value.clone(), cond));
       if deleted {
         state.flushed_delete_li.insert(key.clone());
       } else {
         state.flushed_delete_li.remove(key.as_slice());
       }
+      state.has_kv_write = true;
+      cnt += 1;
     }
-    // The chunk already carries every first-change assertion.
+    // The flushed buffer already carries every first-change precondition.
     if let Some(state) = self.write.as_deref_mut() {
-      state.base_assertion.clear();
+      state.base_cond.clear();
     }
-    match self.txn.flush_chunk().await {
-      Ok(cnt) => Ok(cnt),
-      Err(err) => {
-        self.lifecycle = TxnLifecycle::Failed;
-        Err(err.into())
-      }
-    }
+    Ok(cnt)
   }
 
-  /// Moves the overlay into the TiKV write buffer.
+  /// Moves the overlay into the KV write buffer.
   pub(super) fn stage_overlay(&mut self) -> Result<usize> {
-    self.txn.state().ensure_active()?;
+    if self.lifecycle != TxnLifecycle::Active {
+      return Err(Error::NotActive);
+    }
     let overlay = self.take_overlay();
     self.clear_log();
+    let track_staged = self.isolation.is_serializable();
     let mut cnt = 0;
     for (key, stack) in &overlay {
       let Some(last) = stack.last() else {
         continue;
       };
-      let assertion = self
-        .write_ref()
-        .map_or(last.assertion, |state| state.assertion_of(key, last));
-      match &last.value {
-        Some(value) => self
-          .txn
-          .put_with_assertion(key.as_slice(), value, assertion)?,
-        None => self.txn.delete_with_assertion(key.as_slice(), assertion)?,
+      let cond = self.write_ref().map_or(last.cond, |state| {
+        let overlay_cond = state.cond_of(key, last);
+        match state.flushed.get(key.as_slice()) {
+          Some((_, prev_cond)) if *prev_cond != WriteCond::None => *prev_cond,
+          _ => overlay_cond,
+        }
+      });
+      {
+        let txn = self.active_txn_mut()?;
+        match &last.value {
+          Some(value) => txn.put_cond(key.to_vec(), value.clone(), cond)?,
+          None => txn.delete_cond(key.to_vec(), cond)?,
+        }
       }
+      let state = self.write();
+      if track_staged {
+        state.staged_key_li.push(key.clone());
+      }
+      state.has_kv_write = true;
       cnt += 1;
     }
     Ok(cnt)
@@ -356,29 +363,29 @@ impl<B: KvClient> SqlTxn<B> {
   }
 
   /// Pushes one write onto the current depth.
-  fn push_overlay(&mut self, key: &[u8], value: Option<Vec<u8>>, assertion: Option<Assertion>) {
+  fn push_overlay(&mut self, key: &[u8], value: Option<Vec<u8>>, cond: WriteCond) {
     let buf = KeyBuf::from_slice(key);
     self.log_overlay(&buf);
     let depth = self.depth;
     let state = self.write();
     // Keep the prerequisite of the first mutation: a later put or delete of
-    // the same key rewrites the value but must not weaken the assertion.
+    // the same key rewrites the value but must not weaken the precondition.
     state
-      .base_assertion
+      .base_cond
       .entry(buf.clone())
-      .or_insert((depth, assertion));
+      .or_insert((depth, cond));
     match state.overlay.get_mut(&buf) {
       Some(stack) => {
         if let Some(last) = stack.last_mut()
           && last.depth == depth
         {
           last.value = value;
-          last.assertion = assertion;
+          last.cond = cond;
         } else {
           stack.push(OverlayEntry {
             depth,
             value,
-            assertion,
+            cond,
           });
         }
       }
@@ -388,7 +395,7 @@ impl<B: KvClient> SqlTxn<B> {
           vec![OverlayEntry {
             depth,
             value,
-            assertion,
+            cond,
           }],
         );
       }

@@ -1,4 +1,4 @@
-fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   scan: &mut FrameScan<'_, '_>,
   args: ScanArgs<'_>,
   func: AggFunc,
@@ -48,7 +48,7 @@ fn scan_aggregate_pair_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Returns the value at one non-excluded frame offset from the frame head.
-fn frame_value_from_head<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn frame_value_from_head<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   scan: &mut FrameScan<'_, '_>,
   pos: FramePos,
   skip: usize,
@@ -77,7 +77,7 @@ fn frame_value_from_head<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Returns the last non-excluded frame value.
-fn frame_value_from_tail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn frame_value_from_tail<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   scan: &mut FrameScan<'_, '_>,
   pos: FramePos,
   arg: &ScalarExpr,
@@ -100,7 +100,7 @@ fn frame_value_from_tail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(OwnedDatum::Null)
 }
 
-fn peer_layout<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn peer_layout<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   row_li: &[DataRow],
   index_li: &[usize],
   key_li: &[SortKeySpec],
@@ -152,7 +152,7 @@ fn peer_layout<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Materializes the single validated ordering column of a `RANGE` offset frame.
-fn range_value_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn range_value_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   row_li: &[DataRow],
   index_li: &[usize],
   col: usize,
@@ -173,7 +173,7 @@ fn range_value_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(out)
 }
 
-fn frame_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn frame_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   frame: &FrameSpec,
   part: &PartitionView<'_>,
   ctx: &ExecContext<D, P, B>,

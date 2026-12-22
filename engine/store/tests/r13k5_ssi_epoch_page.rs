@@ -2,20 +2,13 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, ColId, OwnedDatum, TimeoutBudget};
+use anydb_base::{ColId, OwnedDatum};
 use anydb_index::Handle;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  ReadMode, Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, ssi_write_key};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 mod support;
 
@@ -39,7 +32,7 @@ fn serializable_cfg() -> SqlTxnCfg {
 }
 
 async fn seed_rows(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   store: &TableStore,
   cfg: &SqlTxnCfg,
   row_cnt: i64,
@@ -64,183 +57,90 @@ fn epoch_key_li(store: &TableStore, row_cnt: i64) -> Vec<Vec<u8>> {
 }
 
 async fn raw_get(
-  client: &MockTiKvClient,
+  client: &ScopedMemKvStore,
   key: &[u8],
 ) -> Result<Option<Vec<u8>>, Box<dyn error::Error>> {
-  let ts = client.tso().await?;
-  let value_li = client
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await?;
-  Ok(value_li.into_iter().next().flatten())
+  Ok(client.get(key, None, None).await?)
 }
 
-/// Client wrapper that fails epoch watermark reads on demand.
+async fn next_ts(cluster: &MockKvCluster) -> Result<u64, Box<dyn error::Error>> {
+  let probe = begin(cluster, SqlTxnCfg::new()).await?;
+  let ts = probe.start_ts();
+  drop(probe);
+  Ok(ts)
+}
+
+/// Store wrapper that fails epoch watermark reads on demand.
 #[derive(Clone)]
-struct FailReadClient {
-  inner: MockTiKvClient,
+struct FailReadStore {
+  inner: ScopedMemKvStore,
   fail_get: Rc<Cell<bool>>,
 }
 
-impl FailReadClient {
-  fn new(cluster: &MockCluster) -> Result<Self, Box<dyn error::Error>> {
-    let codec = cluster.codec("anydb")?;
+impl FailReadStore {
+  fn new(cluster: &MockKvCluster) -> Result<Self, Box<dyn error::Error>> {
     Ok(Self {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
+      inner: cluster.scoped_by_name("anydb")?,
       fail_get: Rc::new(Cell::new(false)),
     })
   }
 }
 
-impl KvIdentity for FailReadClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvStore for FailReadStore {
+  type Txn = <ScopedMemKvStore as KvStore>::Txn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for FailReadClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for FailReadClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
     if self.fail_get.get() {
-      return Err(KvError::RegionError("injected epoch read failure"));
+      return Err(KvErr::Unavailable("injected epoch read failure".into()));
     }
-    self.inner.get(req).await
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn batch_get(
     &self,
-    store_id: u64,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if self.fail_get.get() {
+      return Err(KvErr::Unavailable("injected epoch read failure".into()));
+    }
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
   }
 }
 
@@ -248,8 +148,8 @@ impl KvClient for FailReadClient {
 fn r13k5_page_entry_reports_empty_ranges() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let safe_ts = cluster.tso_one();
+    let cluster = MockKvCluster::new();
+    let safe_ts = next_ts(&cluster).await?;
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_eq!(
       gc.gc_ssi_epoch_page(PHYS_TABLE, Some(safe_ts), &[])
@@ -268,13 +168,13 @@ fn r13k5_page_entry_reports_empty_ranges() -> TestResult {
 fn r13k5_exact_page_sweep_reports_cursor_and_finishes_empty() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     seed_rows(&cluster, &store, &cfg, PAGE_KEYS).await?;
     let key_li = epoch_key_li(&store, PAGE_KEYS);
-    let safe_ts = cluster.tso_one();
-    let raw = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let safe_ts = next_ts(&cluster).await?;
+    let raw = cluster.scoped_by_name("anydb")?;
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
 
     let (deleted, next) = gc
@@ -303,14 +203,14 @@ fn r13k5_exact_page_sweep_reports_cursor_and_finishes_empty() -> TestResult {
 fn r13k5_cross_page_sweep_deletes_exact_boundary() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     let row_cnt = PAGE_KEYS + 4;
     seed_rows(&cluster, &store, &cfg, row_cnt).await?;
     let key_li = epoch_key_li(&store, row_cnt);
-    let safe_ts = cluster.tso_one();
-    let raw = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let safe_ts = next_ts(&cluster).await?;
+    let raw = cluster.scoped_by_name("anydb")?;
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
 
     let (first_deleted, next) = gc
@@ -346,15 +246,15 @@ fn r13k5_cross_page_sweep_deletes_exact_boundary() -> TestResult {
 fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     let row_cnt = PAGE_KEYS + 4;
     seed_rows(&cluster, &store, &cfg, row_cnt).await?;
     let key_li = epoch_key_li(&store, row_cnt);
-    let safe_ts = cluster.tso_one();
-    let raw = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let client = FailReadClient::new(&cluster)?;
+    let safe_ts = next_ts(&cluster).await?;
+    let raw = cluster.scoped_by_name("anydb")?;
+    let client = FailReadStore::new(&cluster)?;
     let fail_get = Rc::clone(&client.fail_get);
     let gc = SqlTxn::begin(client, SqlTxnCfg::new()).await?;
 
@@ -370,10 +270,7 @@ fn r13k5_second_page_read_failure_resumes_from_cursor() -> TestResult {
       .await
       .err()
       .ok_or("expected injected read failure on the second page")?;
-    assert!(matches!(
-      err,
-      Error::Kv(KvError::RegionError("injected epoch read failure"))
-    ));
+    assert!(matches!(err, Error::Kv(KvErr::Unavailable(_))));
     for key in &key_li[PAGE_KEYS as usize..] {
       assert!(
         raw_get(&raw, key).await?.is_some(),

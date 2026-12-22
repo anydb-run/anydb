@@ -479,7 +479,7 @@ impl CacheState {
       return Ok(BatchTake::Overflow);
     }
     // The short window is discarded inside the TTL, so grow the step now to
-    // avoid one TiKV CAS round trip per batch forever.
+    // avoid one KV CAS round trip per batch forever.
     let grown = window.step.saturating_mul(2).min(self.eff_step(kind));
     self.entry.with_mut(&key, |slot| {
       slot.step = grown;

@@ -8,12 +8,13 @@ use core::result;
 
 use anydb_base::{
   Error as BaseError, FlowError, SQLSTATE_CHECK_VIOLATION, SQLSTATE_DATA_EXCEPTION,
-  SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_OBJECT_DEFINITION,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE,
   SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 use anydb_tuple::Error as TupleError;
 use hipstr::LocalHipStr;
 use thiserror::Error;
@@ -26,7 +27,7 @@ pub type Result<T> = result::Result<T, Error>;
 pub enum Error {
   /// The storage transaction layer failed.
   #[error(transparent)]
-  Kv(#[from] KvError),
+  Kv(#[from] KvErr),
 
   /// Catalog metadata is malformed or missing.
   #[error(transparent)]
@@ -169,11 +170,22 @@ pub enum Error {
   Host(&'static str),
 }
 
+const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
+  match err {
+    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
+    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
+    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
+    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
+    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
+    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) => SQLSTATE_IO_ERROR,
+  }
+}
+
 impl Error {
   /// Wire SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(err) => err.sqlstate(),
+      Self::Kv(err) => kv_err_sqlstate(err),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
       Self::Tuple(_) => SQLSTATE_DATA_EXCEPTION,
@@ -200,7 +212,7 @@ impl Error {
       Self::SourceRowMissing | Self::SourceRowChanged | Self::CatalogEpochChanged { .. } => {
         SQLSTATE_SERIALIZATION_FAILURE
       }
-      Self::Host(_) => anydb_base::SQLSTATE_INTERNAL_ERROR,
+      Self::Host(_) => SQLSTATE_INTERNAL_ERROR,
     }
   }
 }

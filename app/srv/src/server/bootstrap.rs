@@ -8,14 +8,12 @@
 use core::{cell::RefCell, net::SocketAddr, pin::pin, time::Duration};
 use std::rc::Rc;
 
-use anydb::RuntimeMetric;
-use anydb_net::{CoreStat as ServerStat, Shutdown};
-use hio::{
-  Either, JoinHandle,
-  chan::{MAsyncRx, MAsyncTx, mpmc},
-  select, spawn_local,
-  time::timeout,
-};
+use anydb_net::Shutdown;
+use anydb_runtime::RuntimeMetric;
+use hio::{Either, JoinHandle, select, spawn_local};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
+use hio_conn::CoreStat as ServerStat;
+use hio_exec::timeout;
 
 use crate::{
   admin::{

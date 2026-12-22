@@ -1,15 +1,15 @@
 //! Table rows and the SQL transaction router.
 //!
-//! The crate is the last mile between SQL DML and TiKV: it encodes persistent
-//! rows in the authenticated Row Format v2 layout (fixed nine-byte trailer with
-//! whole-frame CRC32 and `xmin`), keeps every read and write inside one
-//! physical table namespace, and drives pessimistic, optimistic and pipelined
-//! transactions through [`SqlTxn`].
+//! The crate is the last mile between SQL DML and the KV storage layer: it
+//! encodes persistent rows in the authenticated Row Format v2 layout (fixed
+//! nine-byte trailer with whole-frame CRC32 and `xmin`), keeps every read and
+//! write inside one physical table namespace, and drives pessimistic,
+//! optimistic and pipelined transactions through [`SqlTxn`].
 //!
-//! `SAVEPOINT` state never touches TiKV until a subtransaction rolls back; a
-//! local [`MutationOverlay`] stacks writes by depth together with a per-depth
-//! undo log, so only the locks acquired inside the rolled-back depth are
-//! released and the cost is proportional to the subtransaction's own writes.
+//! `SAVEPOINT` state never touches the KV store until a subtransaction rolls
+//! back; a local [`MutationOverlay`] stacks writes by depth together with a
+//! per-depth undo log, so only the locks acquired inside the rolled-back depth
+//! are released and the cost is proportional to the subtransaction's own writes.
 
 mod datum;
 mod error;
@@ -18,13 +18,11 @@ mod store;
 mod txn;
 mod usage;
 
-pub use anydb_base::RawUsageDelta;
-pub use anydb_kv_proto::kvrpcpb::Assertion;
-pub use anydb_tuple::RowKeyAad;
 pub use datum::{
   DecodedCell, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row, decode_row_projected,
   decode_row_sparse, decode_row_with_lookup, decode_v2_col_borrowed, default_value,
-  encode_canonical_row, encode_row, encode_row_xmin, encode_row_xmin_with_cap, parse_prepared_row,
+  encode_canonical_row, encode_row, encode_row_xmin, encode_row_xmin_with_cap, encode_v2_col,
+  parse_prepared_row,
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{
@@ -36,7 +34,7 @@ pub use txn::{
   SqlTxn,
   types::{
     DEFAULT_TXN_TIMEOUT, IsolationLevel, LocalKeyState, MutationOverlay, Notice, OverlayEntry,
-    ReadShape, RollbackReport, Savepoint, ScanScope, SqlTxnCfg, TxnDdlPolicy, TxnOutcome,
+    ReadShape, RollbackReport, Savepoint, ScanScope, SqlTxnCfg, TxnDdlPolicy, TxnMode, TxnOutcome,
     TxnStateTag,
   },
 };

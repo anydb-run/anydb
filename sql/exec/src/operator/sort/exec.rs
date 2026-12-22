@@ -8,7 +8,7 @@ pub const MAX_MERGE_FANIN: usize = 64;
 /// consumed directly through one streaming reader per run. The final K-way
 /// merge is a bounded min-heap, so neither the merge input nor the output is
 /// materialized.
-pub struct SortedExec<B: KvClient = TiKvClient> {
+pub struct SortedExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   key_li: Vec<SortKeySpec>,
@@ -24,7 +24,7 @@ pub struct SortedExec<B: KvClient = TiKvClient> {
   limit: Option<usize>,
 }
 
-impl<B: KvClient> SortedExec<B> {
+impl<B: KvStore> SortedExec<B> {
   /// Creates the operator.
   pub fn new(input: Box<PhysExec<B>>, out_ty: Vec<SqlType>, key_li: Vec<SortKeySpec>) -> Self {
     Self {
@@ -436,7 +436,7 @@ impl<B: KvClient> SortedExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for SortedExec<B> {
+impl<B: KvStore> ExecutorMeta for SortedExec<B> {
   fn name(&self) -> &'static str {
     "Sort"
   }
@@ -445,7 +445,7 @@ impl<B: KvClient> ExecutorMeta for SortedExec<B> {
   }
 }
 
-fn sort_entry_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn sort_entry_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   entry_li: &mut [SortEntry],
   key_li: &[SortKeySpec],
   ctx: &ExecContext<D, P, B>,
@@ -469,7 +469,7 @@ fn sort_entry_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Gathers the retained rows at `entry_li` into output lanes.
-fn gather_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn gather_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   out_ty: &[SqlType],
   chunk_li: &[DataChunk],
   entry_li: &[SortEntry],
@@ -505,7 +505,7 @@ fn chunk_li_byte(chunk_li: &[DataChunk]) -> usize {
 /// gathered into a dense batch, and the handles are rewritten before the heap
 /// is rebuilt, so a batch that outlived most of its rows no longer pins the
 /// dead payloads against `work_mem`.
-fn compact_top_heap<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn compact_top_heap<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   top: &mut BinaryHeap<TopItem>,
   chunk_li: &mut Vec<DataChunk>,
   ctx: &ExecContext<D, P, B>,

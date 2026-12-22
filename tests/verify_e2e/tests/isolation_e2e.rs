@@ -10,27 +10,29 @@ mod support;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb::{AnyDbConfig, PgOrgAuth, engine::seed_id};
 use anydb_base::{
   DatabaseId, EffectiveTimeout, EngineKind, Error as BaseError, OrgId, RoleId, RoleScope,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
   TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
-use anydb_catalog::{Error as CatalogError, OrgPolicy};
+use anydb_catalog::{Error as CatalogError, FIRST_USER_PHYS_TABLE_ID, OrgPolicy};
+use anydb_ddl::{Error as DdlError, SafePointPlane, SafePointSet, validate_range};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv::{GcPd, KvError, MIN_PHYSICAL_TABLE_ID, TiKvTxn, TxnCfg, unsafe_destroy_range};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
+use anydb_pg_engine::{PgOrgAuth, engine::seed_id};
 use anydb_pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD};
 use anydb_pg_sysview::{BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, is_billing_view};
 use anydb_plan::{
   BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
   SysViewScanNode,
 };
+use anydb_runtime::AnyDbConfig;
 use anydb_sql_dialect::PgDialect;
 use anydb_tuple::sql_range_end;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime, row_key};
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 
 const ORG_CEILING: TimeoutCeiling = TimeoutCeiling {
   statement_ms: 5_000,
@@ -510,77 +512,83 @@ fn sys_view_scan(plan: &PlanIr, id: PlanId) -> Option<&SysViewScanNode> {
 fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("ks_alpha");
-    cluster.add_keyspace("ks_beta");
-    let alpha = cluster.codec("ks_alpha")?;
-    let beta = cluster.codec("ks_beta")?;
+    let cluster = MockKvCluster::new();
+    let alpha_store = cluster.scoped_by_name("ks_alpha")?;
+    let beta_store = cluster.scoped_by_name("ks_beta")?;
+    let alpha = alpha_store.codec().clone();
+    let beta = beta_store.codec().clone();
     assert_ne!(alpha.prefix(), beta.prefix());
     let key = row_key(1024, b"same");
 
-    for (codec, value) in [(&alpha, b"alpha".as_slice()), (&beta, b"beta".as_slice())] {
-      let mut txn = TiKvTxn::begin(
-        MockTiKvClient::new(cluster.clone(), codec.clone()),
-        TxnCfg::new(),
-        TimeoutBudget::empty(),
-      )
-      .await?;
-      txn.put(&key, value)?;
-      txn.commit().await?;
+    for (store, value) in [
+      (&alpha_store, b"alpha".as_slice()),
+      (&beta_store, b"beta".as_slice()),
+    ] {
+      let mut txn = store.begin(None).await?;
+      txn.put(key.clone(), value.to_vec())?;
+      txn.commit(None).await?;
     }
-    let alpha_reader = TiKvTxn::begin(
-      MockTiKvClient::new(cluster.clone(), alpha.clone()),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    let beta_reader = TiKvTxn::begin(
-      MockTiKvClient::new(cluster.clone(), beta.clone()),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    assert_eq!(alpha_reader.get(&key).await?, Some(b"alpha".to_vec()));
-    assert_eq!(beta_reader.get(&key).await?, Some(b"beta".to_vec()));
+    assert_eq!(
+      alpha_store.get(&key, None, None).await?,
+      Some(b"alpha".to_vec())
+    );
+    assert_eq!(
+      beta_store.get(&key, None, None).await?,
+      Some(b"beta".to_vec())
+    );
 
     // GC safe points are per keyspace: advancing alpha must not move beta,
-    // and txn_safe_point advancement alone leaves physical gc_safe_point at 0.
+    // and txn_safe_point advancement alone leaves gc_safe_point at 0.
     let alpha_id = alpha.id().get();
     let beta_id = beta.id().get();
-    cluster.advance_txn_safe_point(alpha_id, 500).await?;
-    assert_eq!(cluster.get_gc_state(alpha_id).await?.txn_safe_point, 500);
-    assert_eq!(cluster.get_gc_state(alpha_id).await?.gc_safe_point, 0);
-    GcPd::advance_gc_safe_point(&cluster, alpha_id, 500).await?;
-    assert_eq!(cluster.get_gc_state(alpha_id).await?.gc_safe_point, 500);
-    assert_eq!(cluster.get_gc_state(beta_id).await?.txn_safe_point, 0);
-    assert_eq!(cluster.get_gc_state(beta_id).await?.gc_safe_point, 0);
+    let safe_point = SafePointSet::new();
+    safe_point.register(alpha_id);
+    safe_point.register(beta_id);
+    let now = Instant::now();
+    safe_point.advance_txn_safe_point(alpha_id, 500, now)?;
+    let alpha_bound = safe_point.gc_bound(alpha_id)?;
+    assert_eq!(alpha_bound.txn_safe_point, 500);
+    assert_eq!(alpha_bound.gc_safe_point, 0);
+    safe_point.advance_gc_safe_point(alpha_id, 500, now)?;
+    let alpha_bound = safe_point.gc_bound(alpha_id)?;
+    let beta_bound = safe_point.gc_bound(beta_id)?;
+    assert_eq!(alpha_bound.gc_safe_point, 500);
+    assert_eq!(beta_bound.txn_safe_point, 0);
+    assert_eq!(beta_bound.gc_safe_point, 0);
     assert_ne!(alpha_id, beta_id);
 
     // Destroying alpha's range leaves every beta key in place, and a physical
-    // range outside the caller's keyspace is rejected before any RPC.
-    let alpha_client = MockTiKvClient::new(cluster.clone(), alpha.clone());
+    // range outside the caller's keyspace is rejected before any storage call.
     let foreign_start = beta.pack_key(&row_key(2048, b"x"));
+    let beta_end = beta.pack_key(&row_key(2049, b""));
     assert!(matches!(
-      alpha.validate_unsafe_destroy_range(&foreign_start, beta.end_key(), MIN_PHYSICAL_TABLE_ID),
-      Err(KvError::UnsafeDestroyRejected(_))
+      alpha.validate_physical_range(&foreign_start, &beta_end),
+      Err(_)
     ));
     let destroy_start = row_key(1024, b"");
     let destroy_end =
       sql_range_end(&destroy_start).ok_or_else(|| message("malformed destroy start"))?;
-    unsafe_destroy_range(
-      &alpha_client,
-      &destroy_start,
-      &destroy_end,
-      MIN_PHYSICAL_TABLE_ID,
-      TimeoutBudget::empty(),
-      Instant::now(),
-    )
-    .await?;
-    let remaining = cluster.key_li();
-    assert!(!remaining.is_empty());
-    for physical in remaining {
-      assert!(beta.strip_key(&physical).is_ok(), "beta data disappeared");
-    }
+    assert!(matches!(
+      validate_range(b"s000", b"s001", FIRST_USER_PHYS_TABLE_ID),
+      Err(DdlError::UnsafeRange(_))
+    ));
+    validate_range(&destroy_start, &destroy_end, FIRST_USER_PHYS_TABLE_ID)?;
+    let removed = alpha_store
+      .delete_range(&destroy_start, &destroy_end, None)
+      .await?;
+    assert_eq!(removed, 1);
+    assert!(
+      alpha_store
+        .scan(&KeyRange::forward(Vec::new(), Vec::new(), 100), None, None)
+        .await?
+        .is_empty()
+    );
+    let beta_rows = beta_store
+      .scan(&KeyRange::forward(Vec::new(), Vec::new(), 100), None, None)
+      .await?;
+    assert_eq!(beta_rows.len(), 1);
+    assert_eq!(beta_rows[0].key, key);
+    assert_eq!(beta_rows[0].val, b"beta");
     Ok::<(), VerifyError>(())
   })?;
   Ok(())

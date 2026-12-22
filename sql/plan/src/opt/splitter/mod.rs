@@ -1,4 +1,4 @@
-//! Cost-aware legality splitter between TiKV coprocessor and the local executor
+//! Cost-aware legality splitter between storage scan pushdown and the local executor
 //! using a single-pass post-order `CopTask`/`RootTask` `attach2Task` model.
 
 use core::{marker::PhantomData, ops::Range};
@@ -11,7 +11,6 @@ use anydb_expr::{
 use anydb_index::supports_tikv_index_pushdown_type_li;
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PushdownFeature, SessionMode, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
-use anydb_tuple::is_tikv_table_scan_wire;
 use xor_filter::FastLocalBloom;
 
 use crate::{
@@ -22,7 +21,6 @@ use crate::{
     ScanRoute, Slot, SortKey, StmtKind, SubqueryKind, WindowItem, WindowNode,
   },
   opt::{
-    analyze::{REQ_TYPE_DAG, output_offset_li},
     keyrange::{intersect_list, literal_key_bytes, prune_scan_with_params},
     param_schema_hint_with_value,
     read::ReadStrategy,
@@ -44,14 +42,14 @@ type SchemaHintLi<'a> = (
   Vec<Option<ParamValue<'a>>>,
 );
 
-/// Walks a logical plan and splits it into a TiKV DAG and local operators.
-pub struct TiKvPushdownSplitter<'a, D: SqlDialect> {
+/// Walks a logical plan and splits it into scan pushdown and local operators.
+pub struct PushdownSplitter<'a, D: SqlDialect> {
   plan: PlanRef<'a>,
   ctx: SplitterCtx,
   dialect: PhantomData<D>,
 }
 
-impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
+impl<'a, D: SqlDialect> PushdownSplitter<'a, D> {
   /// Builds a splitter over one plan.
   pub const fn new(plan: PlanRef<'a>, ctx: SplitterCtx) -> Self {
     Self {
@@ -74,7 +72,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     match task {
       Task::Cop(cop) => self.finish_root(RootTask {
         scan_id: Some(cop.scan_id),
-        scan_col_cnt: cop.scan_col_cnt,
         tier_policy: cop.tier_policy,
         out_ty_li: cop.out_ty_li.clone(),
         cop: Some(*cop),
@@ -97,7 +94,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     } else {
       root.out_ty_li.clone()
     };
-    let offset_li = output_offset_li(out_col_cnt_of(&out_field_li, cop.scan_col_cnt));
 
     if matches!(tier_policy.tier, StorageTier::Cold) {
       let mut local_li = Vec::new();
@@ -108,12 +104,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         read: self.read_strategy(),
         range_li: Vec::new(),
         paging_size: 0,
-          has_join: root.has_join,
+        has_join: root.has_join,
         runtime_filter: None,
-        output_offset_li: offset_li,
         out_field_li,
         primary_col_id_li: Vec::new(),
-        req_type: REQ_TYPE_DAG,
         scan_route: ScanRoute::ColdSegment,
         scan_plan_id,
         scan_table_id,
@@ -124,14 +118,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       StorageTier::Hybrid => ScanRoute::HybridUnion {
         cold_watermark_ts: tier_policy.cold_watermark_ts,
       },
-      StorageTier::Hot | StorageTier::Cold => ScanRoute::HotTiKv,
+      StorageTier::Hot | StorageTier::Cold => ScanRoute::HotKv,
     };
-    let range_li = self.range_li_of(
-      cop.key_slot,
-      &cop.filter_li,
-      &cop.rls_filter_li,
-      cop.rls,
-    )?;
+    let range_li = self.range_li_of(cop.key_slot, &cop.filter_li, &cop.rls_filter_li, cop.rls)?;
     let has_above_filter = !root.above_pred_li.is_empty();
     let runtime_filter = if root.is_barrier {
       None
@@ -164,14 +153,14 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           && self.sort_pushdown_safe(sort_key_li, slots_are_scan, cop.rls);
         let primary_col_id_len = handle_cnt;
         exec_li.push(if index.index_only {
-          TiKvExec::IndexScan {
+          ScanPushdown::IndexScan {
             desc,
             index_id: index.index_id,
             primary_col_id_len,
             primary_col_id_li: primary_col_id_li.clone(),
           }
         } else {
-          TiKvExec::IndexLookUp {
+          ScanPushdown::IndexLookUp {
             index_id: index.index_id,
             primary_col_id_len,
             primary_col_id_li: primary_col_id_li.clone(),
@@ -181,15 +170,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         local_li.push(LocalExec::KvScan);
       }
     } else if let Some(scan) = cop.scan.base() {
-      let col_ok = self.ctx.table_scan_pushdown_ok
-        && self.ctx.col_hint_li.iter().all(|hint| {
-          is_tikv_table_scan_wire(
-            hint.kind,
-            hint.numeric_prec,
-            hint.numeric_scale,
-            hint.numeric_finite,
-          )
-        });
+      let col_ok = self.ctx.table_scan_pushdown_ok;
       if col_ok {
         let (desc, sort_ok) = table_sort_ok::<D>(&self.plan, scan, sort_key_li);
         table_scan_desc = desc;
@@ -197,7 +178,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           && order_preserved
           && sort_slots_ok
           && self.sort_pushdown_safe(sort_key_li, slots_are_scan, cop.rls);
-        exec_li.push(TiKvExec::TableScan {
+        exec_li.push(ScanPushdown::TableScan {
           desc,
           primary_col_id_li: primary_col_id_li.clone(),
         });
@@ -214,12 +195,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         read: self.read_strategy(),
         range_li,
         paging_size,
-          has_join: root.has_join,
+        has_join: root.has_join,
         runtime_filter,
-        output_offset_li: offset_li,
         out_field_li,
         primary_col_id_li,
-        req_type: REQ_TYPE_DAG,
         scan_route,
         scan_plan_id,
         scan_table_id,
@@ -260,7 +239,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       && !root.has_join
       && self.projection_safe(&proj.item_li, cop.rls)
     {
-      exec_li.push(TiKvExec::Projection {
+      exec_li.push(ScanPushdown::Projection {
         expr_li: proj.item_li.clone(),
       });
     }
@@ -300,7 +279,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         && self.partition_top_n_safe(&cop, pending_window, &topn)
       {
         paging_size = 0;
-        exec_li.push(TiKvExec::TopN {
+        exec_li.push(ScanPushdown::TopN {
           k: topn.k,
           order_by_li: topn.order_li.clone(),
           partition_by_li: topn.partition_by.clone(),
@@ -320,7 +299,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     if let Some(limit) = cop_row_limit
       && can_push_limit
     {
-      exec_li.push(TiKvExec::Limit {
+      exec_li.push(ScanPushdown::Limit {
         limit,
         partition_by_li: Vec::new(),
       });
@@ -343,7 +322,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         && let Some(vector) = detect_vector_top_n(&self.plan, &pending_sort.key_li, Some(limit))
       {
         paging_size = 0;
-        exec_li.push(TiKvExec::TopN {
+        exec_li.push(ScanPushdown::TopN {
           k: vector.k,
           order_by_li: pending_sort.key_li.clone(),
           partition_by_li: Vec::new(),
@@ -352,7 +331,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         });
       } else {
         paging_size = 0;
-        exec_li.push(TiKvExec::TopN {
+        exec_li.push(ScanPushdown::TopN {
           k: limit,
           order_by_li: pending_sort.key_li.clone(),
           partition_by_li: Vec::new(),
@@ -385,10 +364,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       paging_size,
       has_join: root.has_join,
       runtime_filter,
-      output_offset_li: offset_li,
       out_field_li,
       primary_col_id_li,
-      req_type: REQ_TYPE_DAG,
       scan_route,
       scan_plan_id,
       scan_table_id,
@@ -399,7 +376,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   fn finish_barrier_root(&self, root: RootTask) -> Result<PushdownPlan> {
     let tier_policy = root.tier_policy.unwrap_or(self.ctx.tier_policy);
     let scan_table_id = root.scan.table_id();
-    let offset_li = output_offset_li(out_col_cnt_of(&root.out_ty_li, root.scan_col_cnt));
     let mut local_li = Vec::new();
     if root.has_join {
       local_li.push(LocalExec::Join);
@@ -440,12 +416,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         read: self.read_strategy(),
         range_li: Vec::new(),
         paging_size: 0,
-          has_join: root.has_join,
+        has_join: root.has_join,
         runtime_filter: None,
-        output_offset_li: offset_li,
         out_field_li: root.out_ty_li,
         primary_col_id_li: Vec::new(),
-        req_type: REQ_TYPE_DAG,
         scan_route: ScanRoute::ColdSegment,
         scan_plan_id: root.scan_id,
         scan_table_id,
@@ -455,7 +429,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       StorageTier::Hybrid => ScanRoute::HybridUnion {
         cold_watermark_ts: tier_policy.cold_watermark_ts,
       },
-      StorageTier::Hot | StorageTier::Cold => ScanRoute::HotTiKv,
+      StorageTier::Hot | StorageTier::Cold => ScanRoute::HotKv,
     };
     let key_slot = root
       .scan
@@ -476,10 +450,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       paging_size: self.ctx.paging_size,
       has_join: root.has_join,
       runtime_filter: None,
-      output_offset_li: offset_li,
       out_field_li: root.out_ty_li,
       primary_col_id_li: Vec::new(),
-      req_type: REQ_TYPE_DAG,
       scan_route,
       scan_plan_id: root.scan_id,
       scan_table_id,
@@ -491,7 +463,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     cop: &CopTask,
     pending_agg: &PendingAgg,
     table_scan_desc: bool,
-    exec_li: &mut Vec<TiKvExec>,
+    exec_li: &mut Vec<ScanPushdown>,
   ) {
     let agg = &pending_agg.node;
     let proj_li = pending_agg.input_project_li.as_deref();
@@ -554,7 +526,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         &cop.filter_li,
         &col_hint_li,
       );
-      exec_li.push(TiKvExec::PartialAgg {
+      exec_li.push(ScanPushdown::PartialAgg {
         group_by_li,
         agg_li,
         streamed,

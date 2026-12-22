@@ -9,7 +9,7 @@ use anydb_expr::{ExprId, ExprNode};
 use anydb_plan::{
   Error, ExprTy, OFFLINE_DB_ID, OFFLINE_ORG_ID, PlanId, PlanIr, PlanKey, PlanNode, PlanScope,
   ScanNode, SchemaMeta, TableSnapshot,
-  opt::{PushdownPlan, SplitterCtx, TiKvPushdownSplitter},
+  opt::{PushdownPlan, SplitterCtx, PushdownSplitter},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{Ident, IrExpr, SelectItem};
@@ -92,7 +92,7 @@ pub fn build_scan(
 
 /// Splits a plan with the pushdown splitter.
 pub fn split_plan(plan: &PlanIr, ctx: SplitterCtx) -> Result<PushdownPlan, Error> {
-  TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())
+  PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())
 }
 
 /// Oracle schema fixture used by the Oracle lowering tests.

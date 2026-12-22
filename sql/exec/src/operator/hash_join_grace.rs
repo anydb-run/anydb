@@ -1,4 +1,4 @@
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
   /// Starts the next Grace partition.
   ///
   /// A build side that fits in `work_mem` becomes a resident hash table. A
@@ -104,7 +104,7 @@ impl<B: KvClient> HashJoinExec<B> {
         };
         hash_li.push(hash);
       }
-      self.grace_state.grace_bucket.push_many(&hash_li);
+      self.grace_state.grace_bucket.push_many(&hash_li)?;
       if self.kind.tracks_build_matches() {
         self.grace_state.grace_matched = vec![false; self.grace_state.grace_build_row_li.len()];
       } else {

@@ -1,90 +1,19 @@
-use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
-use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
-use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv::CoprValue;
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
-use anydb_sql_dialect::{NoSysView, PgDialect};
-use anydb_store::TableStore;
-use hio::{MockRuntime, sync::Mutex};
 use std::{error, rc::Rc};
 
-use super::{TestResult, SnapshotRowLi, table_meta, begin, lookup_local, lookup};
+use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
+use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
+use anydb_index::Handle;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_sql_dialect::{NoSysView, PgDialect};
+use anydb_store::TableStore;
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
-fn snapshot_row_li(row_li: &[(i64, &str)]) -> Result<SnapshotRowLi, Box<dyn error::Error>> {
-  let table = table_meta(vec![ColId::new(1)]);
-  let spec = IndexSpec::from_meta(
-    table.org_id,
-    table.phys_table_id,
-    &table.index_li[0],
-    None,
-    None,
-  )?;
-  let mut copr_li = Vec::with_capacity(row_li.len());
-  let mut key_li = Vec::with_capacity(row_li.len());
-  for &(id, name) in row_li {
-    let index_row = Row::new()
-      .with_field(ColId::new(1), OwnedDatum::Int8(id))
-      .with_field(ColId::new(2), OwnedDatum::Text(name.into()));
-    let entry = spec
-      .entry(&index_row, &Handle::Int(id))?
-      .ok_or("missing index entry")?;
-    key_li.push(entry.key.clone());
-    copr_li.push(CoprRow::new(
-      entry.key,
-      vec![CoprValue::Text(name.into()), CoprValue::Int(id)],
-    ));
-  }
-  Ok((copr_li, key_li))
-}
+use super::{TestResult, begin, lookup_local, table_meta};
 
-/// Seeds the mock coprocessor with committed `(id, name)` index rows.
-fn seed_snapshot(
-  cluster: &MockCluster,
-  row_li: &[(i64, &str)],
-) -> Result<(), Box<dyn error::Error>> {
-  let (copr_li, _) = snapshot_row_li(row_li)?;
-  cluster.seed_table(1024, copr_li);
-  Ok(())
-}
-
-/// Commits `(id, name)` rows and splits the pushed index snapshot every
-/// `split_every` entries.
-async fn commit_snapshot_split(
-  cluster: &MockCluster,
-  row_li: &[(i64, &str)],
-  split_every: usize,
-) -> Result<(), Box<dyn error::Error>> {
-  let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
-  let mut txn = begin(cluster).await?;
-  for &(id, name) in row_li {
-    store.insert(
-      &mut txn,
-      &Handle::Int(id),
-      &[
-        (ColId::new(1), OwnedDatum::Int8(id)),
-        (ColId::new(2), OwnedDatum::Text(name.into())),
-      ],
-    )?;
-  }
-  txn.commit().await?;
-  let (copr_li, key_li) = snapshot_row_li(row_li)?;
-  let codec = cluster.codec("anydb")?;
-  if split_every > 0 {
-    for (pos, key) in key_li.iter().enumerate() {
-      if pos > 0 && pos % split_every == 0 {
-        let mut split_key = key.clone();
-        split_key.push(0);
-        cluster.split_region(&codec.pack_key(&split_key));
-      }
-    }
-  }
-  cluster.seed_table(1024, copr_li);
-  Ok(())
-}
-
-/// Commits `(id, name)` rows and seeds the matching pushed index snapshot.
+/// Commits `(id, name)` rows into the shared KV snapshot.
 pub(super) async fn commit_snapshot(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   row_li: &[(i64, &str)],
 ) -> Result<(), Box<dyn error::Error>> {
   let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
@@ -100,12 +29,13 @@ pub(super) async fn commit_snapshot(
     )?;
   }
   txn.commit().await?;
-  seed_snapshot(cluster, row_li)
+  Ok(())
 }
 
-pub(super) async fn run_names(exec: IndexLookUpExec<MockTiKvClient>) -> ExecResult<Vec<String>> {
+pub(super) async fn run_names(exec: IndexLookUpExec<ScopedMemKvStore>) -> ExecResult<Vec<String>> {
   let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     for row in chunk.row_iter() {
@@ -118,10 +48,10 @@ pub(super) async fn run_names(exec: IndexLookUpExec<MockTiKvClient>) -> ExecResu
 }
 
 #[test]
-fn pushed_index_scan_merges_an_updated_key_across_pages() -> TestResult {
+fn index_scan_merges_an_updated_key_across_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let names: Vec<String> = (0..300).map(|idx| format!("n{idx:03}")).collect();
     let row_li: Vec<(i64, &str)> = names
       .iter()
@@ -142,7 +72,7 @@ fn pushed_index_scan_merges_an_updated_key_across_pages() -> TestResult {
         ],
       )
       .await?;
-    let exec = lookup(store, Rc::new(Mutex::new(txn)), &cluster)?;
+    let exec = lookup_local(store, Rc::new(Mutex::new(txn)))?;
     let got = run_names(exec).await?;
     assert_eq!(got.len(), 300);
     assert!(!got.iter().any(|name| name == "n150"));
@@ -156,10 +86,10 @@ fn pushed_index_scan_merges_an_updated_key_across_pages() -> TestResult {
 }
 
 #[test]
-fn pushed_index_scan_merges_deletes_with_reverse_and_limit() -> TestResult {
+fn index_scan_merges_deletes_with_reverse_and_limit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let names: Vec<String> = (0..300).map(|idx| format!("n{idx:03}")).collect();
     let row_li: Vec<(i64, &str)> = names
       .iter()
@@ -174,16 +104,11 @@ fn pushed_index_scan_merges_deletes_with_reverse_and_limit() -> TestResult {
     assert!(store.delete(&mut txn, &Handle::Int(299)).await?);
     let txn = Rc::new(Mutex::new(txn));
 
-    let forward = run_names(lookup(store, Rc::clone(&txn), &cluster)?.with_limit(5)).await?;
+    let forward = run_names(lookup_local(store, Rc::clone(&txn))?.with_limit(5)).await?;
     assert_eq!(forward, vec!["n001", "n002", "n003", "n004", "n005"]);
 
     let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
-    let reverse = run_names(
-      lookup(store, txn, &cluster)?
-        .with_reverse(true)
-        .with_limit(5),
-    )
-    .await?;
+    let reverse = run_names(lookup_local(store, txn)?.with_reverse(true).with_limit(5)).await?;
     assert_eq!(reverse, vec!["n298", "n297", "n296", "n295", "n294"]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -191,10 +116,10 @@ fn pushed_index_scan_merges_deletes_with_reverse_and_limit() -> TestResult {
 }
 
 #[test]
-fn pushed_index_scan_merges_savepoint_rollback() -> TestResult {
+fn index_scan_merges_savepoint_rollback() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(
@@ -215,7 +140,7 @@ fn pushed_index_scan_merges_savepoint_rollback() -> TestResult {
       ],
     )?;
     txn.rollback_to_savepoint("sp").await?;
-    let exec = lookup(store, Rc::new(Mutex::new(txn)), &cluster)?;
+    let exec = lookup_local(store, Rc::new(Mutex::new(txn)))?;
     assert_eq!(run_names(exec).await?, vec!["a"]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -223,10 +148,10 @@ fn pushed_index_scan_merges_savepoint_rollback() -> TestResult {
 }
 
 #[test]
-fn pushed_index_scan_keeps_uncommitted_local_writes_private() -> TestResult {
+fn index_scan_keeps_uncommitted_local_writes_private() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     commit_snapshot(&cluster, &[(1, "a")]).await?;
 
     let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
@@ -250,19 +175,17 @@ fn pushed_index_scan_keeps_uncommitted_local_writes_private() -> TestResult {
       )
       .await?;
 
-    let own = run_names(lookup(
+    let own = run_names(lookup_local(
       TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?,
       Rc::new(Mutex::new(txn)),
-      &cluster,
     )?)
     .await?;
     assert_eq!(own, vec!["b", "c"]);
 
     let peer_txn = begin(&cluster).await?;
-    let peer = run_names(lookup(
+    let peer = run_names(lookup_local(
       TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?,
       Rc::new(Mutex::new(peer_txn)),
-      &cluster,
     )?)
     .await?;
     assert_eq!(peer, vec!["a"]);
@@ -272,17 +195,17 @@ fn pushed_index_scan_keeps_uncommitted_local_writes_private() -> TestResult {
 }
 
 #[test]
-fn pushed_prefetch_index_scan_matches_local_merge_across_regions() -> TestResult {
+fn index_scan_overlay_merges_updates_deletes_and_limits() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let names: Vec<String> = (0..40).map(|idx| format!("n{idx:03}")).collect();
     let row_li: Vec<(i64, &str)> = names
       .iter()
       .enumerate()
       .map(|(idx, name)| (i64::try_from(idx).unwrap_or(i64::MAX), name.as_str()))
       .collect();
-    commit_snapshot_split(&cluster, &row_li, 5).await?;
+    commit_snapshot(&cluster, &row_li).await?;
 
     let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
@@ -325,16 +248,6 @@ fn pushed_prefetch_index_scan_matches_local_merge_across_regions() -> TestResult
       (true, Some(7)),
     ] {
       let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
-      let mut pushed = lookup(store, Rc::clone(&txn), &cluster)?;
-      if reverse {
-        pushed = pushed.with_reverse(true);
-      }
-      if let Some(limit) = limit {
-        pushed = pushed.with_limit(limit);
-      }
-      let pushed_row_li = run_names(pushed).await?;
-
-      let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
       let mut local = lookup_local(store, Rc::clone(&txn))?;
       if reverse {
         local = local.with_reverse(true);
@@ -343,17 +256,13 @@ fn pushed_prefetch_index_scan_matches_local_merge_across_regions() -> TestResult
         local = local.with_limit(limit);
       }
       let local_row_li = run_names(local).await?;
-      assert_eq!(
-        pushed_row_li, local_row_li,
-        "reverse={reverse} limit={limit:?}"
-      );
       if let Some(limit) = limit {
-        assert_eq!(pushed_row_li.len(), limit as usize);
+        assert_eq!(local_row_li.len(), limit as usize);
       }
     }
 
     let store = TableStore::new(table_meta(vec![ColId::new(1)]), ColId::new(1))?;
-    let full = run_names(lookup(store, txn, &cluster)?).await?;
+    let full = run_names(lookup_local(store, txn)?).await?;
     assert_eq!(full.len(), 39);
     assert!(full.contains(&String::from("a005")));
     assert!(full.contains(&String::from("n015a")));

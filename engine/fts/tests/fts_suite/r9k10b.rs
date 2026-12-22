@@ -5,11 +5,11 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError,
   codec::{DELTA_DELETE, DELTA_INSERT, decode_delta},
-  gin::{GinConfig, GinStore, ShardedGin, TiKvGinStore},
+  gin::{GinConfig, GinStore, ShardedGin, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 
 use crate::support::{
   TestError, allocator, begin, compact, generation_start, run, scan::page_li, search,
@@ -25,13 +25,13 @@ fn test_gin(phys: i64, index: u64) -> Result<ShardedGin, TestError> {
 #[test]
 fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = test_gin(6201, 121)?;
     let alloc = allocator(&cluster)?;
     let key_handle = Handle::Int(42);
     let mut txn = begin(&cluster).await?;
     let doc_id = {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -45,7 +45,7 @@ fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
     let alpha_live_key = gin.key().delta_key(3, "alpha", 0, u32::try_from(doc_id)?)?;
     let beta_live_key = gin.key().delta_key(3, "beta", 0, u32::try_from(doc_id)?)?;
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       assert_eq!(
         store
           .get(&alpha_live_key, TimeoutBudget::empty())
@@ -62,7 +62,7 @@ fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
       );
     }
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let removed = gin
         .delete_at(
           &mut store,
@@ -75,7 +75,7 @@ fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
     }
     let alpha_dead_key = gin.key().delta_key(4, "alpha", 0, u32::try_from(doc_id)?)?;
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       assert_eq!(
         store
           .get(&alpha_dead_key, TimeoutBudget::empty())
@@ -98,13 +98,13 @@ fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
 #[test]
 fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = test_gin(6202, 122)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     let first = [1, 2, 3, 65_536, 65_538];
     for &doc_id in &first {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -126,7 +126,7 @@ fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError
     // Delete one offset and re-insert another at a newer generation: the
     // tombstone and the resurrection must resolve by generation order.
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .delete_at(
           &mut store,
@@ -137,7 +137,7 @@ fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError
         .await?;
     }
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -191,12 +191,12 @@ fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError
 #[test]
 fn r9k10b_same_generation_same_shard_multi_offset_merge() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = test_gin(6203, 123)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     for doc_id in [10_i64, 11, 12] {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -220,7 +220,7 @@ fn r9k10b_same_generation_same_shard_multi_offset_merge() -> Result<(), TestErro
 
     // Same generation overwrites the same key with a tombstone.
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .delete_at(
           &mut store,
@@ -261,12 +261,12 @@ fn r9k10b_invalid_delta_value_is_rejected() -> Result<(), TestError> {
   ));
 
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = test_gin(6204, 124)?;
     let mut txn = begin(&cluster).await?;
     let key = gin.key().delta_key(0, "alpha", 0, 1)?;
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       store.put(&key, &[0x02], TimeoutBudget::empty()).await?;
     }
     assert!(matches!(

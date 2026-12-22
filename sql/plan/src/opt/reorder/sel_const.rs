@@ -6,12 +6,13 @@ use anydb_base::{ColId, Datum, OwnedDatum, SqlDecimal, SqlType, TableId};
 use anydb_expr::{
   BinaryOp, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, cast_datum, eval_row,
 };
-use anydb_index::{IndexKeyBuf, encode_key_col_into};
-use anydb_tuple::encode_date_wire;
+use anydb_index::IndexKeyBuf;
+use anydb_tuple::histogram_value;
 
 use crate::{
   catalog::StatsCatalogSpi,
   ir::{BoundValue, PlanRef, Slot},
+  stats::frequency_key,
 };
 
 pub(super) fn effective_ndv(
@@ -80,28 +81,13 @@ fn is_bpchar_expr(plan: &PlanRef<'_>, mut expr: ExprId) -> bool {
   false
 }
 
-pub(super) fn const_text(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<String> {
-  loop {
-    match plan.expr.node(expr)? {
-      ExprNode::Cast { arg, .. } => expr = *arg,
-      ExprNode::FuncCall {
-        id: FuncId::Rtrim,
-        arg_li,
-      } => match plan.expr.arg_slice(arg_li.clone())? {
-        [only] => expr = *only,
-        _ => return None,
-      },
-      _ => break,
-    }
-  }
-  match plan.expr.node(expr)? {
-    ExprNode::Text(text) => Some((*text).to_string()),
-    ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
-      Slot::Literal(BoundValue::Text(text)) => Some(text.clone()),
-      _ => None,
-    },
-    _ => None,
-  }
+pub(super) fn column_constant(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  col_ty: SqlType,
+) -> Option<OwnedDatum> {
+  let (datum, src_ty) = const_owned_datum(plan, expr)?;
+  cast_to_ty(datum, src_ty, col_ty)
 }
 
 pub(super) fn cast_to_ty(
@@ -126,36 +112,15 @@ pub(super) fn cast_to_ty(
   ))
 }
 
-fn datum_to_f64(datum: OwnedDatum) -> Option<f64> {
-  match datum {
-    OwnedDatum::Int1(v) => Some(f64::from(v)),
-    OwnedDatum::Uint1(v) => Some(f64::from(v)),
-    OwnedDatum::Int2(v) => Some(f64::from(v)),
-    OwnedDatum::Uint2(v) => Some(f64::from(v)),
-    OwnedDatum::Int4(v) => Some(f64::from(v)),
-    OwnedDatum::Uint4(v) => Some(f64::from(v)),
-    OwnedDatum::Int8(v) => Some(v as f64),
-    OwnedDatum::Uint8(v) => Some(v as f64),
-    OwnedDatum::Float4(v) => Some(f64::from(v)),
-    OwnedDatum::Float8(v) => Some(v),
-    OwnedDatum::Numeric(v) => v.to_string().trim().parse::<f64>().ok(),
-    // Match `encode_date_wire` so `Date` projections align with TiKV histograms.
-    OwnedDatum::Date(day) => Some(encode_date_wire(day) as f64),
-    OwnedDatum::Timestamp(ts) => Some(ts.as_microsecond() as f64),
-    _ => None,
-  }
-}
-
 pub(super) fn const_f64(plan: &PlanRef<'_>, expr: ExprId) -> Option<f64> {
-  datum_to_f64(const_owned_datum(plan, expr)?.0)
+  histogram_value(const_owned_datum(plan, expr)?.0.as_datum())
 }
 
 /// Evaluates `expr` as a float aligned with `col_ty` so `Date`/`Timestamp`
 /// comparisons share the same unit as the column histogram.
 pub(super) fn const_col_f64(plan: &PlanRef<'_>, expr: ExprId, col_ty: SqlType) -> Option<f64> {
-  let (datum, src_ty) = const_owned_datum(plan, expr)?;
-  let target = cast_to_ty(datum, src_ty, col_ty)?;
-  datum_to_f64(target)
+  let target = column_constant(plan, expr, col_ty)?;
+  histogram_value(target.as_datum())
 }
 
 pub(super) fn const_owned_datum(plan: &PlanRef<'_>, expr: ExprId) -> Option<(OwnedDatum, SqlType)> {
@@ -295,17 +260,14 @@ fn eval_const_temporal_binary(
 }
 
 /// Encodes a constant expression into the memcomparable byte format produced by
-/// `encode_key_col_into` so `TopN` and `ByteHistogram` lookups match `ANALYZE`.
+/// `encode_key_col_into` so `TopN` and `ord_histogram::Histogram` lookups match `ANALYZE`.
 pub(super) fn const_mcv_key(
   plan: &PlanRef<'_>,
   expr: ExprId,
   col_ty: SqlType,
 ) -> Option<IndexKeyBuf> {
-  let (datum, src_ty) = const_owned_datum(plan, expr)?;
-  let target = cast_to_ty(datum, src_ty, col_ty)?;
-  let mut buf = IndexKeyBuf::new();
-  encode_key_col_into(target.as_datum(), &mut buf).ok()?;
-  Some(buf)
+  let target = column_constant(plan, expr, col_ty)?;
+  frequency_key(target.as_datum(), col_ty).ok()
 }
 
 /// Compares two constant expressions using memcomparable byte encoding when

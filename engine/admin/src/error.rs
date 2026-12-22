@@ -3,7 +3,7 @@
 use core::result;
 
 use anydb_base::EngineKind;
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 use anydb_org::Error as OrgError;
 use anydb_usage::Error as UsageError;
 use thiserror::Error;
@@ -63,9 +63,9 @@ pub enum Error {
   #[error(transparent)]
   Usage(#[from] UsageError),
 
-  /// Underlying TiKV client failure.
+  /// Underlying KV storage failure.
   #[error(transparent)]
-  Kv(#[from] KvError),
+  Kv(#[from] KvErr),
 
   /// JSON encoding or decoding failure (used by SQL/API front-ends).
   #[error(transparent)]

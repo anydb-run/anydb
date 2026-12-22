@@ -40,7 +40,7 @@ const ROUTED_HOST_ORDER: &[&str] = &[
 fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
@@ -58,7 +58,7 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
       Rc::new(Cell::new(0)),
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), INSERT_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -67,8 +67,8 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
 }
 
 async fn seed(
-  cluster: &MockCluster,
-  txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  cluster: &MockKvCluster,
+  txn: &Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   store: &TableStore,
 ) -> TestResult {
   let input = Box::new(PhysExec::Values(ValuesExec::new(
@@ -82,7 +82,7 @@ async fn seed(
     insert_cfg(Vec::new()),
   )?;
   let mut exec = PhysExec::Insert(Box::new(exec));
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   pull(&mut exec, &mut ctx).await?;
   let _ = (cluster, store);
   Ok(())
@@ -92,7 +92,7 @@ async fn seed(
 fn update_runs_the_host_lifecycle_in_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &seed_store).await?;
@@ -119,7 +119,7 @@ fn update_runs_the_host_lifecycle_in_order() -> TestResult {
       Rc::new(Cell::new(0)),
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -131,7 +131,7 @@ fn update_runs_the_host_lifecycle_in_order() -> TestResult {
 fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &seed_store).await?;
@@ -157,7 +157,7 @@ fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
       Rc::new(Cell::new(0)),
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -169,7 +169,7 @@ fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
 fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &seed_store).await?;
@@ -212,7 +212,7 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
       Rc::new(Cell::new(0)),
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     // `MERGE` resolves the physical source leaf before locking, then routes
     // the rewritten target row again, matching `UPDATE` / `DELETE`.
@@ -224,7 +224,7 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
 
 #[test]
 fn wrapper_host_overrides_block_deferred_autoid() -> TestResult {
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let store = TableStore::new(table_meta(), ColId::new(1))?;
   let auto = deferred_auto_id(
     auto_id_cache(&cluster)?,
@@ -317,7 +317,7 @@ fn read_only_route_host(
 fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut target = table_meta();
@@ -331,7 +331,7 @@ fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = read_only_route_host(host_store.meta().clone(), Rc::clone(&log), target);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     assert!(
       exec
         .next_chunk_with_host(&mut ctx, &mut host)
@@ -351,7 +351,7 @@ fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
 fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
@@ -383,7 +383,7 @@ fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestR
       target_meta,
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(
@@ -407,7 +407,7 @@ fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestR
 fn failed_delete_does_not_maintain_custom_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
@@ -434,7 +434,7 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = read_only_route_host(host_store.meta().clone(), Rc::clone(&log), target);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     assert!(
       exec
         .next_chunk_with_host(&mut ctx, &mut host)
@@ -454,7 +454,7 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
 fn cross_partition_update_checks_the_target_secondary_unique_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
@@ -498,7 +498,7 @@ fn cross_partition_update_checks_the_target_secondary_unique_index() -> TestResu
       target_meta,
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let error = exec
       .next_chunk_with_host(&mut ctx, &mut host)
       .await

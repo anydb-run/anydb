@@ -15,15 +15,14 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, cluster::LocalAbortHook};
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_net::{CancelRegistry, Shutdown};
+use anydb_pg_engine::cluster::LocalAbortHook;
 use anydb_pg_server::{CancelSecret, IdlePoolGroup};
+use anydb_runtime::AnyDbConfig;
 use anydb_srv::server::pg::wait_local_db_sessions_zero;
-use hio::{
-  Runtime, spawn_local,
-  time::{sleep, timeout},
-};
+use hio::{Runtime, spawn_local};
+use hio_exec::{sleep, timeout};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestError = Box<dyn error::Error>;

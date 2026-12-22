@@ -20,11 +20,9 @@ use core::{
 };
 use std::{collections::BinaryHeap, rc::Rc};
 
-use hio::{
-  select,
-  sync::{Notify, Watch},
-  time::{TimerSlot, now_ns},
-};
+use hio::select;
+use hio_exec::{TimerSlot, now_ns};
+use hio_sync::{Notify, Watch};
 
 /// One queued deadline.
 struct SchedEntry<K> {

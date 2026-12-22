@@ -3,7 +3,8 @@
 use core::str::from_utf8;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE};
-use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str, plugin_err};
+use anydb_engine_spi::{PluginHost, Result, plugin_err};
+use anydb_plugin_spi::{arity_err, datum_str};
 
 /// Soundex digit table indexed by `A`-`Z`.
 const SOUNDEX_TABLE: &[u8; 26] = b"01230120022455012623010202";

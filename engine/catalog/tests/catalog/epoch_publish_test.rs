@@ -4,14 +4,15 @@
 use core::fmt;
 use std::io::Error as IoError;
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaDiffKind, SchemaPublishReq, SchemaVer, SchemaVerState,
-  commit_mutation_li_at, is_cas_conflict, schema_diff_key, schema_publish_li, schema_ver_key,
+  commit_mutation_li, is_cas_conflict, schema_diff_key, schema_publish_li, schema_ver_key,
 };
-use anydb_kv::{KvClient, KvError};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_spi::{KvErr, KvStore, KvTxn};
 use hio::MockRuntime;
+
+use super::support::{TestCluster, TestStore};
 
 /// Org of the first fixture writer.
 const ORG_A: u64 = 1;
@@ -47,8 +48,14 @@ impl From<CatalogError> for TestError {
   }
 }
 
-impl From<KvError> for TestError {
-  fn from(value: KvError) -> Self {
+impl From<KvErr> for TestError {
+  fn from(value: KvErr) -> Self {
+    Self(value.to_string())
+  }
+}
+
+impl From<anydb_base::Error> for TestError {
+  fn from(value: anydb_base::Error) -> Self {
     Self(value.to_string())
   }
 }
@@ -61,11 +68,13 @@ impl From<IoError> for TestError {
 
 type TestResult = Result<(), TestError>;
 
-fn backend(cluster: &MockCluster) -> Result<MockTiKvClient, TestError> {
-  Ok(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))
+fn backend(cluster: &TestCluster) -> Result<TestStore, TestError> {
+  Ok(cluster.store()?)
+}
+
+async fn next_ts(backend: &TestStore) -> Result<u64, TestError> {
+  let ts = backend.begin(None).await?.start_ts();
+  Ok(Tso::compose(ts.physical_ms, u64::from(ts.logical))?.get())
 }
 
 /// Builds one publish request for `(org, db)` at the given snapshot.
@@ -83,27 +92,24 @@ fn publish_req(org: u64, db: u64, start_ts: u64, state: SchemaVerState) -> Schem
 
 /// Commits one planned publish as its own transaction.
 async fn commit_publish(
-  backend: &MockTiKvClient,
-  start_ts: u64,
+  backend: &TestStore,
+  _start_ts: u64,
   publish: &anydb_catalog::SchemaPublish,
-  primary: &[u8],
+  _primary: &[u8],
   budget: TimeoutBudget,
-) -> Result<(), KvError> {
-  commit_mutation_li_at(
-    backend,
-    start_ts,
-    publish.mutation_li.clone(),
-    primary,
-    budget,
-    "epoch_publish_test",
-  )
-  .await?;
-  Ok(())
+) -> Result<(), KvErr> {
+  commit_mutation_li(backend, publish.mutation_li.clone(), budget)
+    .await
+    .map(|_| ())
+    .map_err(|err| match err {
+      CatalogError::Kv(kv) => kv,
+      other => KvErr::Internal(other.to_string().into_boxed_str()),
+    })
 }
 
 /// Reads and decodes one schema version row.
 async fn ver_row(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<TestStore>,
   key: &[u8],
   budget: TimeoutBudget,
 ) -> Result<SchemaVer, TestError> {
@@ -116,7 +122,7 @@ async fn ver_row(
 
 /// Reads the per-database snapshot state of `(org, db)`.
 async fn read_ver_state(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<TestStore>,
   org: u64,
   db: u64,
   budget: TimeoutBudget,
@@ -129,12 +135,12 @@ async fn read_ver_state(
 fn schema_publish_li_rejects_same_version_write() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let backend = backend(&cluster)?;
     let catalog = Catalog::new(backend.clone())?;
     let budget = TimeoutBudget::empty();
 
-    let ts = backend.tso().await?;
+    let ts = next_ts(&backend).await?;
     let stale = SchemaVerState::decode(None)?;
     let first = schema_publish_li(publish_req(ORG_A, DB_A, ts, stale))?;
     assert_eq!(first.version, 1);
@@ -158,7 +164,7 @@ fn schema_publish_li_rejects_same_version_write() -> TestResult {
     }
 
     // Observing the committed rows continues monotonically without any scan.
-    let ts = backend.tso().await?;
+    let ts = next_ts(&backend).await?;
     let state = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
     let second = schema_publish_li(publish_req(ORG_A, DB_A, ts, state))?;
     assert_eq!(second.version, 2);
@@ -184,14 +190,14 @@ fn schema_publish_li_rejects_same_version_write() -> TestResult {
 fn first_publish_across_orgs_is_independent_with_zero_scans() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let backend_a = backend(&cluster)?;
     let backend_b = backend(&cluster)?;
     let catalog = Catalog::new(backend_a.clone())?;
     let budget = TimeoutBudget::empty();
 
-    let ts_a = backend_a.tso().await?;
-    let ts_b = backend_b.tso().await?;
+    let ts_a = next_ts(&backend_a).await?;
+    let ts_b = next_ts(&backend_b).await?;
     let empty = SchemaVerState::decode(None)?;
     let pub_a = schema_publish_li(publish_req(ORG_A, DB_A, ts_a, empty))?;
     let pub_b = schema_publish_li(publish_req(ORG_B, DB_B, ts_b, empty))?;
@@ -240,14 +246,14 @@ fn first_publish_across_orgs_is_independent_with_zero_scans() -> TestResult {
 fn first_publish_race_on_one_database_allows_one_winner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let backend_a = backend(&cluster)?;
     let backend_b = backend(&cluster)?;
     let catalog = Catalog::new(backend_a.clone())?;
     let budget = TimeoutBudget::empty();
 
-    let ts_a = backend_a.tso().await?;
-    let ts_b = backend_b.tso().await?;
+    let ts_a = next_ts(&backend_a).await?;
+    let ts_b = next_ts(&backend_b).await?;
     let empty = SchemaVerState::decode(None)?;
     let pub_a = schema_publish_li(publish_req(ORG_A, DB_A, ts_a, empty))?;
     let pub_b = schema_publish_li(publish_req(ORG_A, DB_A, ts_b, empty))?;
@@ -296,16 +302,16 @@ fn first_publish_race_on_one_database_allows_one_winner() -> TestResult {
 fn failed_first_publish_leaves_rows_absent_and_retries_cleanly() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let backend = backend(&cluster)?;
     let catalog = Catalog::new(backend.clone())?;
     let budget = TimeoutBudget::empty();
 
-    let ts = backend.tso().await?;
+    let ts = next_ts(&backend).await?;
     let empty = SchemaVerState::decode(None)?;
     let first = schema_publish_li(publish_req(ORG_A, DB_A, ts, empty))?;
     assert_eq!(first.version, 1);
-    cluster.inject_prewrite_error(KvError::RegionError("injected prewrite failure"));
+    cluster.inject_commit_error(KvErr::Unavailable("injected commit failure".into()));
     let failed = commit_publish(&backend, ts, &first, &schema_ver_key(ORG_A, DB_A), budget).await;
     assert!(
       failed.is_err(),
@@ -327,7 +333,7 @@ fn failed_first_publish_leaves_rows_absent_and_retries_cleanly() -> TestResult {
     );
 
     // A fresh attempt after commit failure still initializes version 1 with zero scans.
-    let retry_ts = backend.tso().await?;
+    let retry_ts = next_ts(&backend).await?;
     let retry_state = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
     let retry = schema_publish_li(publish_req(ORG_A, DB_A, retry_ts, retry_state))?;
     assert_eq!(retry.version, 1);
@@ -354,7 +360,7 @@ fn failed_first_publish_leaves_rows_absent_and_retries_cleanly() -> TestResult {
 fn seeded_database_version_advances_without_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let backend = backend(&cluster)?;
     let catalog = Catalog::new(backend.clone())?;
     let budget = TimeoutBudget::empty();
@@ -371,7 +377,7 @@ fn seeded_database_version_advances_without_scan() -> TestResult {
       )
       .await?;
 
-    let ts = backend.tso().await?;
+    let ts = next_ts(&backend).await?;
     let state = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
     assert_eq!(state.db_ver.map(|ver| ver.version), Some(5));
     let publish = schema_publish_li(publish_req(ORG_A, DB_A, ts, state))?;
@@ -380,7 +386,7 @@ fn seeded_database_version_advances_without_scan() -> TestResult {
 
     // Another database starts its own sequence at 1 instead of inheriting
     // the seeded database's version.
-    let other_ts = backend.tso().await?;
+    let other_ts = next_ts(&backend).await?;
     let other_state = read_ver_state(&catalog, ORG_B, DB_B, budget).await?;
     assert!(other_state.db_ver.is_none());
     let other = schema_publish_li(publish_req(ORG_B, DB_B, other_ts, other_state))?;
@@ -394,24 +400,24 @@ fn seeded_database_version_advances_without_scan() -> TestResult {
 fn each_database_advances_its_own_sequence_without_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let backend = backend(&cluster)?;
     let _catalog = Catalog::new(backend.clone())?;
     let budget = TimeoutBudget::empty();
 
-    let ts1 = backend.tso().await?;
+    let ts1 = next_ts(&backend).await?;
     let first = schema_publish_li(publish_req(ORG_A, DB_A, ts1, SchemaVerState::decode(None)?))?;
     assert_eq!(first.version, 1);
     commit_publish(&backend, ts1, &first, &schema_ver_key(ORG_A, DB_A), budget).await?;
 
     // Org B starts at 1 on its own row instead of advancing org A's sequence.
-    let ts2 = backend.tso().await?;
+    let ts2 = next_ts(&backend).await?;
     let second = schema_publish_li(publish_req(ORG_B, DB_B, ts2, SchemaVerState::decode(None)?))?;
     assert_eq!(second.version, 1);
     commit_publish(&backend, ts2, &second, &schema_ver_key(ORG_B, DB_B), budget).await?;
 
     // A follow-up publish on org A advances its own sequence to 2.
-    let ts3 = backend.tso().await?;
+    let ts3 = next_ts(&backend).await?;
     let state_a2 = read_ver_state(&_catalog, ORG_A, DB_A, budget).await?;
     let third = schema_publish_li(publish_req(ORG_A, DB_A, ts3, state_a2))?;
     assert_eq!(third.version, 2);

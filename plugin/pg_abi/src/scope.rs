@@ -8,7 +8,7 @@
 use core::{cell::Cell, ffi::c_int};
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_plugin_spi::PluginScope;
+use anydb_engine_spi::PluginScope;
 
 use crate::{
   error_shim::reset_pending_error_for_scope,

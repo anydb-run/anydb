@@ -63,10 +63,10 @@ fn generated_meta() -> TableMeta {
 }
 
 async fn pull_generated(
-  exec: &mut PhysExec<MockTiKvClient>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
   host: &mut TestDmlHost,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk_with_host(&mut ctx, host).await? {
     out.extend(chunk.row_iter());
@@ -77,7 +77,7 @@ async fn pull_generated(
 /// Reads the stored row back through a fresh store handle.
 async fn generated_row(
   meta: &TableMeta,
-  txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: &Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
 ) -> Result<DataRow, Box<dyn error::Error>> {
   let read = TableStore::new(meta.clone(), ColId::new(1))?;
   let mut guard = txn.lock().await;
@@ -96,7 +96,7 @@ async fn generated_row(
 fn insert_keeps_the_generated_column_off_the_default_channel() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let meta = generated_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -135,7 +135,7 @@ fn insert_keeps_the_generated_column_off_the_default_channel() -> TestResult {
 fn merge_insert_keeps_the_generated_column_off_the_default_channel() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let meta = generated_meta();
     let target = Box::new(PhysExec::Values(ValuesExec::new(
@@ -196,7 +196,7 @@ fn merge_insert_keeps_the_generated_column_off_the_default_channel() -> TestResu
 fn on_conflict_keeps_the_generated_column_off_the_default_channel() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let meta = generated_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;

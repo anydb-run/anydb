@@ -38,7 +38,7 @@ fn copy_group_col_li(
 
 /// Whether the scalar aggregate inner scan can evaluate keys and grouping
 /// columns synchronously without losing cooperative wait replay semantics.
-fn scalar_agg_inner_sync_safe<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
+fn scalar_agg_inner_sync_safe<B: KvStore>(agg: &DecorrelatedScalarAgg<B>) -> bool {
   agg
     .inner_key_li
     .iter()
@@ -50,7 +50,7 @@ fn scalar_agg_inner_sync_safe<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bo
 }
 
 /// Whether all key and grouping expressions read direct column slots.
-fn scalar_agg_inner_lane_safe<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
+fn scalar_agg_inner_lane_safe<B: KvStore>(agg: &DecorrelatedScalarAgg<B>) -> bool {
   agg
     .inner_key_li
     .iter()
@@ -61,7 +61,7 @@ fn scalar_agg_inner_lane_safe<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bo
       .all(|expr| matches!(expr, ScalarExpr::Col(_)))
 }
 
-pub(super) fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg_row: &[OwnedDatum],
   top_project: Option<&ScalarExpr>,
   ctx: &ExecContext<D, P, B>,
@@ -72,7 +72,7 @@ pub(super) fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   }
 }
 
-pub(super) fn finalize_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn finalize_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &DecorrelatedScalarAgg<B>,
   state_map: GroupAggStateMap,
   budget: usize,
@@ -145,7 +145,7 @@ pub(super) enum ScalarAggFinalized {
 }
 
 
-pub(super) fn init_scalar_agg_empty<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn init_scalar_agg_empty<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
@@ -195,7 +195,7 @@ pub(super) fn init_scalar_agg_empty<D: SqlDialect, P: SysViewHostSpi, B: KvClien
 /// Returns `Ok(None)` when a newly created group state would exceed `budget`,
 /// so the caller can switch to bounded outer-key batch aggregation or split
 /// the key batch instead of failing on unrelated inner groups.
-pub(super) async fn scan_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn scan_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   filter: Option<&HashSet<&[u8]>>,
   budget: usize,

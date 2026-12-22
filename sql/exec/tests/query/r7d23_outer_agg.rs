@@ -2,6 +2,7 @@
 //! simplification and eager partial aggregation pushdown.
 
 use std::{cell::RefCell, error, rc::Rc};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
@@ -106,8 +107,8 @@ struct MultiLeaf {
   plan: Rc<PlanIr>,
 }
 
-impl LeafBuilder for MultiLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for MultiLeaf {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -183,8 +184,8 @@ async fn run_plan(
     tables,
     plan: Rc::clone(&plan_rc),
   }));
-  let mut exec = compile_rc::<PgDialect, NoSysView, _>(plan_rc, leaf)?;
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+  let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(plan_rc, leaf)?;
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());

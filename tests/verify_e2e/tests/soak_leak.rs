@@ -15,20 +15,21 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, tier2::Tier2State};
-use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{
   DatabaseId, LockStrength, LockWait, OrgId, SQLSTATE_IDLE_IN_TXN_TIMEOUT,
   SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
   TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, tier2::Tier2State};
+use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, loopback_pair, message, mock_runtime,
 };
-use hio::{idle::idle_set_with, slab::SLOT_PER_PAGE};
+use hio::idle::idle_set_with;
+use hio_slab::SLOT_PER_PAGE;
 
 /// Builds one logical soak key without a per-iteration heap string.
 fn soak_key(slot: u16, out: &mut Vec<u8>) {
@@ -39,14 +40,13 @@ fn soak_key(slot: u16, out: &mut Vec<u8>) {
 
 /// Runs one savepoint round trip and verifies the outer write survived.
 async fn savepoint_round_trip(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+  store: &ScopedMemKvStore,
   key: &[u8],
   seq: u64,
 ) -> Result<(), VerifyError> {
   let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec.clone()),
-    SqlTxnCfg::new(),
+    store.clone(),
+    SqlTxnCfg::new().with_keyspace_id(store.codec().id()),
   )
   .await?;
   txn.put(key, b"outer")?;
@@ -72,8 +72,11 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
     let mut ddl_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(&mut listener_session, "LISTEN soak_chan").await?;
 
-    let cluster = engine.backend.cluster().clone();
-    let codec = engine.probe().keyspace.clone();
+    let store = engine.backend.clone();
+    let raw_store = store.inner_store().clone();
+    let cfg = SqlTxnCfg::new()
+      .optimistic()
+      .with_keyspace_id(store.codec().id());
     let mut rng = DeterministicRng::new(0xC0FF_EE35);
     let mut key = Vec::with_capacity(24);
     let mut table_name = String::new();
@@ -84,56 +87,36 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
       soak_key((rng.below(128)) as u16, &mut key);
       match rng.below(6) {
         0 => {
-          let mut txn = SqlTxn::begin(
-            MockTiKvClient::new(cluster.clone(), codec.clone()),
-            SqlTxnCfg::new().optimistic(),
-          )
-          .await?;
+          let mut txn = SqlTxn::begin(store.clone(), cfg.clone()).await?;
           txn.put(&key, &step.to_le_bytes())?;
           txn.commit().await?;
         }
         1 => {
-          let mut txn = SqlTxn::begin(
-            MockTiKvClient::new(cluster.clone(), codec.clone()),
-            SqlTxnCfg::new().optimistic(),
-          )
-          .await?;
+          let mut txn = SqlTxn::begin(store.clone(), cfg.clone()).await?;
           let _ = txn.get(&key).await?;
           txn.put(&key, &step.to_le_bytes())?;
           txn.commit().await?;
         }
         2 => {
-          let mut txn = SqlTxn::begin(
-            MockTiKvClient::new(cluster.clone(), codec.clone()),
-            SqlTxnCfg::new().optimistic(),
-          )
-          .await?;
+          let mut txn = SqlTxn::begin(store.clone(), cfg.clone()).await?;
           txn.delete(&key)?;
           txn.commit().await?;
         }
         3 => {
-          let mut txn = SqlTxn::begin(
-            MockTiKvClient::new(cluster.clone(), codec.clone()),
-            SqlTxnCfg::new().optimistic(),
-          )
-          .await?;
+          let mut txn = SqlTxn::begin(store.clone(), cfg.clone()).await?;
           let _ = txn.get(&key).await?;
           txn.rollback().await?;
         }
-        4 => savepoint_round_trip(&cluster, &codec, &key, step).await?,
+        4 => savepoint_round_trip(&store, &key, step).await?,
         _ => {
-          let mut txn = SqlTxn::begin(
-            MockTiKvClient::new(cluster.clone(), codec.clone()),
-            SqlTxnCfg::new().optimistic(),
-          )
-          .await?;
+          let mut txn = SqlTxn::begin(store.clone(), cfg.clone()).await?;
           txn.notify(b"soak-tick".to_vec())?;
           let outcome = txn.commit().await?;
           assert_eq!(outcome.notice_li.len(), 1);
         }
       }
       // A committed or rolled-back transaction never leaves a lock behind.
-      assert_eq!(cluster.lock_cnt(), 0, "lock leaked at step {step}");
+      assert_eq!(raw_store.active_lock_cnt(), 0, "lock leaked at step {step}");
 
       if step % 300 == 0 {
         exec_sql(&mut ddl_session, "NOTIFY soak_chan, 'tick'").await?;
@@ -159,7 +142,7 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
     }
     assert!(notify_cnt >= 10);
     assert!(ddl_cnt >= 4);
-    assert_eq!(cluster.lock_cnt(), 0, "final lock leak");
+    assert_eq!(raw_store.active_lock_cnt(), 0, "final lock leak");
     // Two live sessions own exactly two Tier-2 entries.
     assert_eq!(engine.tier2.session_cnt(), 2);
     drop(listener_session);
@@ -174,8 +157,9 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
 fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
+    let raw_store = store.inner_store().clone();
     let past = Instant::now() - Duration::from_millis(5);
     let case_li = [
       (
@@ -193,8 +177,10 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     ];
     for (budget, code) in case_li {
       let mut txn = SqlTxn::begin(
-        MockTiKvClient::new(cluster.clone(), codec.clone()),
-        SqlTxnCfg::new().with_budget(budget),
+        store.clone(),
+        SqlTxnCfg::new()
+          .with_keyspace_id(store.codec().id())
+          .with_budget(budget),
       )
       .await?;
       let err = txn
@@ -204,11 +190,13 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
         .ok_or_else(|| message("missing timeout"))?;
       assert_eq!(err.sqlstate(), code);
       txn.rollback().await?;
-      assert_eq!(cluster.lock_cnt(), 0);
+      assert_eq!(raw_store.active_lock_cnt(), 0);
     }
     let mut txn = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      SqlTxnCfg::new().with_idle_deadline(Some(past)),
+      store.clone(),
+      SqlTxnCfg::new()
+        .with_keyspace_id(store.codec().id())
+        .with_idle_deadline(Some(past)),
     )
     .await?;
     let err = txn
@@ -224,8 +212,10 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
     let owner_key = b"soak/lock/owner".to_vec();
     let waiter_key = b"soak/lock/waiter".to_vec();
     let mut owner = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      SqlTxnCfg::new().pessimistic(),
+      store.clone(),
+      SqlTxnCfg::new()
+        .with_keyspace_id(store.codec().id())
+        .pessimistic(),
     )
     .await?;
     owner
@@ -235,14 +225,15 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
         LockWait::Block,
       )
       .await?;
-    assert_eq!(cluster.lock_cnt(), 1);
+    assert_eq!(raw_store.active_lock_cnt(), 1);
 
     // The window only has to outlive the uncontended first lock; the contended
     // call still backs off for the whole budget before reporting `55P03`.
     let deadline = Instant::now() + Duration::from_millis(200);
     let mut waiter = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      store.clone(),
       SqlTxnCfg::new()
+        .with_keyspace_id(store.codec().id())
         .pessimistic()
         .with_budget(TimeoutBudget::new(None, None, Some(deadline))),
     )
@@ -256,9 +247,12 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
         LockWait::Block,
       )
       .await?;
-    assert_eq!(cluster.lock_cnt(), 2, "waiter lock was not acquired");
-    // A multi-key wait keeps `force_single` off, so the mock reports the
-    // conflict and the request backs off until the lock budget expires.
+    assert_eq!(
+      raw_store.active_lock_cnt(),
+      2,
+      "waiter lock was not acquired"
+    );
+    // A multi-key wait keeps blocking until the lock budget expires.
     let err = waiter
       .lock_key_li(
         &[b"soak/lock/other".to_vec(), owner_key],
@@ -270,24 +264,16 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
       .ok_or_else(|| message("missing lock timeout"))?;
     assert_eq!(err.sqlstate(), SQLSTATE_LOCK_NOT_AVAILABLE);
     // A failed lock attempt keeps the pessimistic locks acquired by earlier
-    // statements; they are released only when the transaction rolls back. The
-    // probe key of the failed call must not be left behind.
-    let waiter_lock_li = cluster.txn_lock_li(waiter.start_ts());
+    // statements; they are released only when the transaction rolls back.
     assert_eq!(
-      waiter_lock_li.len(),
-      1,
-      "a timed-out wait must keep earlier statement locks"
-    );
-    assert_eq!(waiter_lock_li[0].key, codec.pack_key(&waiter_key));
-    assert_eq!(
-      cluster.lock_cnt(),
+      raw_store.active_lock_cnt(),
       2,
       "the timed-out waiter must keep its own earlier lock and the owner's lock"
     );
     waiter.rollback().await?;
-    assert_eq!(cluster.lock_cnt(), 1);
+    assert_eq!(raw_store.active_lock_cnt(), 1);
     owner.rollback().await?;
-    assert_eq!(cluster.lock_cnt(), 0, "dangling pessimistic lock");
+    assert_eq!(raw_store.active_lock_cnt(), 0, "dangling pessimistic lock");
     Ok::<(), VerifyError>(())
   })?;
   Ok(())
@@ -297,7 +283,7 @@ fn timeout_and_lock_rollback_release_every_lock() -> TestResult {
 fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let tier2 = Tier2State::<MockTiKvClient>::new();
+    let tier2 = Tier2State::<ScopedMemKvStore>::new();
     let org = OrgId::new(1);
     let db = DatabaseId::new(1);
     for step in 0..5_000_u64 {
@@ -321,10 +307,9 @@ fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
       max_entry: 8,
       ..AutoIdCfg::default()
     };
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("soak");
-    let codec = cluster.codec("soak")?;
-    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let backend = cluster.scoped_by_name("soak")?;
+    let store = KvAutoIdStore::new(backend);
     let cache = BoundedAutoIdCache::new(store, cfg)?;
     for seq in 0..64_u64 {
       let key = AutoIdKey::column(

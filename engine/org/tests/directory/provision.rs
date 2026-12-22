@@ -2,12 +2,14 @@
 use std::{cell::Cell, error};
 
 use anydb_base::{AuthCredential, EngineKind, OrgId, TimeoutBudget};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_org::{
-  DbEngine, DbInstall, DbRequest, EnabledEngineSet, Error, InstallFuture, Result as OrgResult,
-  TiKvOrgStore,
+  DbEngine, DbInstall, DbRequest, EnabledEngineSet, Error, InstallFuture, OrgStore,
+  Result as OrgResult,
 };
 use hio::MockRuntime;
+
+use crate::support::fault_client::{FaultState, FaultStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -61,10 +63,10 @@ impl DbEngine for FlakyEngine {
 fn reservation_is_idempotent_and_scoped_to_source_and_engine() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let client = FaultStore::new(&cluster, "anydb", state.clone())?;
+    let store = OrgStore::new(client.clone());
     let budget = TimeoutBudget::empty();
     let req = DbRequest {
       source: 2,
@@ -90,7 +92,7 @@ fn reservation_is_idempotent_and_scoped_to_source_and_engine() -> TestResult {
     let row = first?;
     assert_eq!(row, second?);
     assert_eq!(row.resource.reservation.org_id, id);
-    let store = TiKvOrgStore::new(client);
+    let store = OrgStore::new(client);
     assert_eq!(
       store
         .create_db(req, &Engine(pg), "shop", b"fixture", budget)
@@ -163,15 +165,15 @@ fn reservation_is_idempotent_and_scoped_to_source_and_engine() -> TestResult {
     let (bind_user, _) = store
       .create_user(id, "suspended_user", None, budget)
       .await?;
-    let before_stop = cluster.prewrite_call_cnt();
+    let before_stop = state.commit_cnt();
     let (stopped_org, stop_ts) = store.set_org_suspended(2, 42, true, budget).await?;
     assert_eq!(stopped_org, id);
     assert!(stop_ts.get() > 0);
-    let stopped = cluster.prewrite_call_cnt();
+    let stopped = state.commit_cnt();
     assert!(stopped > before_stop);
     for _ in 0..2 {
       assert_eq!(store.set_org_suspended(2, 42, true, budget).await?.0, id);
-      assert_eq!(cluster.prewrite_call_cnt(), stopped);
+      assert_eq!(state.commit_cnt(), stopped);
       assert_eq!(store.ensure_bound_org(2, 42, budget).await?, id);
       assert!(store.upsert_org(&original, budget).await.is_err());
       for role in &roles {
@@ -199,13 +201,13 @@ fn reservation_is_idempotent_and_scoped_to_source_and_engine() -> TestResult {
         Some(foreign.clone())
       );
     }
-    let before_resume = cluster.prewrite_call_cnt();
+    let before_resume = state.commit_cnt();
     store.set_org_suspended(2, 42, false, budget).await?;
-    let resumed = cluster.prewrite_call_cnt();
+    let resumed = state.commit_cnt();
     assert!(resumed > before_resume);
     for _ in 0..2 {
       store.set_org_suspended(2, 42, false, budget).await?;
-      assert_eq!(cluster.prewrite_call_cnt(), resumed);
+      assert_eq!(state.commit_cnt(), resumed);
     }
     assert_eq!(store.list_role_li(id, budget).await?, roles);
     assert_eq!(store.get_org(id, budget).await?, Some(original));
@@ -280,10 +282,10 @@ fn reservation_is_idempotent_and_scoped_to_source_and_engine() -> TestResult {
 fn lookup_db_is_read_only_during_recovery_and_revocation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TiKvOrgStore::new(client);
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let client = FaultStore::new(&cluster, "anydb", state.clone())?;
+    let store = OrgStore::new(client);
     let budget = TimeoutBudget::empty();
     let org = store.ensure_bound_org(5, 9, budget).await?;
     let req = DbRequest {
@@ -293,9 +295,9 @@ fn lookup_db_is_read_only_during_recovery_and_revocation() -> TestResult {
       ticket: 3,
     };
     assert!(store.lookup_db(req, budget).await?.is_none());
-    let before_miss = cluster.prewrite_call_cnt();
+    let before_miss = state.commit_cnt();
     assert!(store.lookup_db(req, budget).await?.is_none());
-    assert_eq!(cluster.prewrite_call_cnt(), before_miss);
+    assert_eq!(state.commit_cnt(), before_miss);
 
     let flaky = FlakyEngine {
       kind: EngineKind::Pg,
@@ -307,12 +309,12 @@ fn lookup_db_is_read_only_during_recovery_and_revocation() -> TestResult {
         .await,
       Err(Error::InvalidReservation)
     ));
-    let before_pending = cluster.prewrite_call_cnt();
+    let before_pending = state.commit_cnt();
     assert!(matches!(
       store.lookup_db(req, budget).await,
       Err(Error::ProvisionPending)
     ));
-    assert_eq!(cluster.prewrite_call_cnt(), before_pending);
+    assert_eq!(state.commit_cnt(), before_pending);
     let row = store
       .create_db(req, &flaky, "shop", b"fixture", budget)
       .await?;
@@ -328,10 +330,10 @@ fn lookup_db_is_read_only_during_recovery_and_revocation() -> TestResult {
     let mut disabled = revoked.clone();
     disabled.can_login = false;
     store.alter_role(&disabled, budget).await?;
-    let before_revoked = cluster.prewrite_call_cnt();
+    let before_revoked = state.commit_cnt();
     let before_roles = store.list_role_li(org, budget).await?;
     assert_eq!(store.lookup_db(req, budget).await?, Some(row));
-    assert_eq!(cluster.prewrite_call_cnt(), before_revoked);
+    assert_eq!(state.commit_cnt(), before_revoked);
     assert_eq!(store.list_role_li(org, budget).await?, before_roles);
     assert!(
       before_roles

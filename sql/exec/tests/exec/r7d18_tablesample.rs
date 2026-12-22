@@ -7,8 +7,8 @@ use anydb_plan::{
 
 async fn r7d18_seed_rows(
   row_cnt: i64,
-) -> Result<(MockCluster, Rc<Mutex<SqlTxn<MockTiKvClient>>>), Box<dyn error::Error>> {
-  let cluster = MockCluster::new();
+) -> Result<(MockKvCluster, Rc<Mutex<SqlTxn<ScopedMemKvStore>>>), Box<dyn error::Error>> {
+  let cluster = MockKvCluster::new();
   let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
   let store = TableStore::new(table_meta(), ColId::new(1))?;
   for id in 1..=row_cnt {
@@ -25,7 +25,7 @@ async fn r7d18_seed_rows(
 }
 
 async fn r7d18_run_sample(
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   method: SampleMethod,
   seed: Option<u64>,
   projection: Vec<ColId>,
@@ -156,7 +156,7 @@ fn table_sample_empty_table_yields_no_rows() -> TestResult {
 fn table_sample_regions_returns_one_row_per_store_region() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let meta1 = table_meta();
     let mut meta2 = table_meta();
@@ -253,15 +253,15 @@ fn table_sample_observes_cancellation() -> TestResult {
 }
 
 struct R7d18SampleLeaf {
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
 }
 
-impl anydb_exec::LeafBuilder<MockTiKvClient> for R7d18SampleLeaf {
+impl anydb_exec::LeafBuilder<ScopedMemKvStore> for R7d18SampleLeaf {
   fn build_leaf(
     &mut self,
     plan: &anydb_plan::PlanRef<'_>,
     id: anydb_plan::PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec<MockTiKvClient>>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -337,7 +337,7 @@ fn compiled_tablesample_plan_wraps_table_scan_leaf() -> TestResult {
     let leaf = Rc::new(RefCell::new(R7d18SampleLeaf {
       txn: Rc::clone(&txn),
     }));
-    let mut exec = anydb_exec::compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
+    let mut exec = anydb_exec::compile_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
     let compiled = collect(&mut exec).await?;
     let direct = r7d18_run_sample(
       txn,

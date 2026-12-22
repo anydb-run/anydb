@@ -4,7 +4,7 @@ use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, BoundValue, Error, PlanIr, PlanNode, Slot, SortKey,
-  opt::{LocalExec, PartialAggKind, PushdownPlan, SplitterCtx, TiKvExec, analyze_aggregate},
+  opt::{LocalExec, PartialAggKind, PushdownPlan, SplitterCtx, ScanPushdown, analyze_aggregate},
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 
@@ -67,7 +67,7 @@ fn several_plain_aggregates_share_one_partial_pass() -> Result<(), Error> {
   let split = split_plan(&plan, ctx)?;
   assert!(split.has_exec(|exec| matches!(
     exec,
-    TiKvExec::PartialAgg { agg_li, .. } if agg_li.len() == 2
+    ScanPushdown::PartialAgg { agg_li, .. } if agg_li.len() == 2
   )));
   assert!(split.has_local(|local| matches!(local, LocalExec::FinalAgg)));
   Ok(())
@@ -138,7 +138,7 @@ fn decimal_literal_sum_plan(text: &str) -> Result<PlanIr, Error> {
 }
 
 fn has_partial_agg(split: &PushdownPlan) -> bool {
-  split.has_exec(|exec| matches!(exec, TiKvExec::PartialAgg { .. }))
+  split.has_exec(|exec| matches!(exec, ScanPushdown::PartialAgg { .. }))
 }
 
 #[test]
@@ -316,19 +316,19 @@ fn sort_filter_limit_plan(with_filter: bool) -> Result<PlanIr, Error> {
 fn filter_above_sort_keeps_the_top_n_local() -> Result<(), Error> {
   // Without the outer filter the scan truncation is a legal top-N.
   let plain = split_plan(&sort_filter_limit_plan(false)?, SplitterCtx::default())?;
-  assert!(plain.has_exec(|exec| matches!(exec, TiKvExec::TopN { k: 3, .. })));
+  assert!(plain.has_exec(|exec| matches!(exec, ScanPushdown::TopN { k: 3, .. })));
 
   // Filtering after the sort must run before the truncation. A pushed top-N
   // would keep rows the filter rejects and drop rows that pass it.
   let filtered = split_plan(&sort_filter_limit_plan(true)?, SplitterCtx::default())?;
   assert!(
-    !filtered.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })),
+    !filtered.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })),
     "{:?}",
     filtered.exec_li
   );
   assert!(filtered.has_local(|local| matches!(local, LocalExec::Sort)));
   assert!(filtered.has_local(|local| matches!(local, LocalExec::Limit)));
-  assert!(filtered.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(filtered.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   Ok(())
 }
 
@@ -419,7 +419,7 @@ fn only_the_global_group_streams_a_partial_aggregate() -> Result<(), Error> {
       .exec_li
       .iter()
       .find_map(|exec| match exec {
-        TiKvExec::PartialAgg { streamed, .. } => Some(*streamed),
+        ScanPushdown::PartialAgg { streamed, .. } => Some(*streamed),
         _ => None,
       })
       .ok_or(Error::InvalidPlan("missing partial aggregate"))
@@ -572,11 +572,11 @@ fn filter_below_aggregate_still_pushes_partial_after_selection() -> Result<(), E
   let exec_li = &split.exec_li;
   let selection_pos = exec_li
     .iter()
-    .position(|exec| matches!(exec, TiKvExec::Selection { .. }))
+    .position(|exec| matches!(exec, ScanPushdown::Selection { .. }))
     .ok_or(Error::InvalidPlan("missing pushed selection"))?;
   let partial_pos = exec_li
     .iter()
-    .position(|exec| matches!(exec, TiKvExec::PartialAgg { .. }))
+    .position(|exec| matches!(exec, ScanPushdown::PartialAgg { .. }))
     .ok_or(Error::InvalidPlan("missing partial aggregate"))?;
   assert!(selection_pos < partial_pos, "{exec_li:?}");
   assert!(split.has_local(|local| matches!(local, LocalExec::FinalAgg)));
@@ -723,9 +723,9 @@ fn nested_limit_keeps_partial_aggregate_pushdown() -> Result<(), Error> {
   })?;
   let plan = plan.with_root(outer);
   let split = split_plan(&plan, SplitterCtx::default())?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::TableScan { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::TableScan { .. })));
   assert!(has_partial_agg(&split), "{:?}", split.exec_li);
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Limit { .. })));
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Limit { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
   Ok(())
 }

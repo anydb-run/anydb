@@ -3,10 +3,8 @@
 use core::{marker::PhantomData, mem};
 
 use anydb_base::{OrgId, Tso};
-use hio::{
-  chan::{TrySendErr, mpmc},
-  rt::tuning::CoreState,
-};
+use hio::rt::tuning::CoreState;
+use hio_chan::{TrySendErr, mpmc};
 use hio_mesh::{InboxTx, MeshError, WakeMatrix};
 use hio_trait::RemoteWake;
 

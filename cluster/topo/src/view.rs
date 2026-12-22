@@ -1,13 +1,19 @@
 //! In-memory topology view with monotonic epochs and idempotent delta merge.
 
-use std::collections::BTreeMap;
+use std::{
+  collections::{BTreeMap, VecDeque},
+  sync::OnceLock,
+};
 
-use anydb_cluster_hash::{NodeId, ShardId};
 use anydb_obj_api::Epoch;
+use byte_ancestor::PrefixIndex;
 use ihash::{HashMap, HashMapExt};
+use memento_hash::{NodeId, ShardId};
 
-use crate::error::{TopoErr, TopoResult};
-use crate::types::{MemberInfo, MemberState, OverrideReason, OwnerOverride, TopoDelta, TopoOp};
+use crate::{
+  error::{TopoErr, TopoResult},
+  types::{MemberInfo, MemberState, OverrideReason, OwnerOverride, TopoDelta, TopoOp},
+};
 
 /// Default number of recent [`TopoDelta`] records retained for incremental catch-up.
 pub const DEFAULT_MAX_DELTA_LOG: usize = 1024;
@@ -20,8 +26,9 @@ pub struct TopoView {
   shard_override: HashMap<ShardId, OwnerOverride>,
   shard_tombstone: HashMap<ShardId, Epoch>,
   prefix_override: BTreeMap<Vec<u8>, OwnerOverride>,
+  prefix_index: OnceLock<PrefixIndex<OwnerOverride>>,
   prefix_tombstone: BTreeMap<Vec<u8>, Epoch>,
-  delta_log: Vec<TopoDelta>,
+  delta_log: VecDeque<TopoDelta>,
   max_delta_log: usize,
 }
 
@@ -40,8 +47,9 @@ impl TopoView {
       shard_override: HashMap::new(),
       shard_tombstone: HashMap::new(),
       prefix_override: BTreeMap::new(),
+      prefix_index: OnceLock::new(),
       prefix_tombstone: BTreeMap::new(),
-      delta_log: Vec::new(),
+      delta_log: VecDeque::new(),
       max_delta_log: max_delta_log.max(1),
     }
   }
@@ -76,11 +84,10 @@ impl TopoView {
 
   fn record_delta(&mut self, delta: TopoDelta) {
     self.epoch = self.epoch.max(delta.epoch);
-    self.delta_log.push(delta);
-    if self.delta_log.len() > self.max_delta_log {
-      let drop_n = self.delta_log.len() - self.max_delta_log;
-      self.delta_log.drain(0..drop_n);
+    if self.delta_log.len() == self.max_delta_log {
+      self.delta_log.pop_front();
     }
+    self.delta_log.push_back(delta);
   }
 
   /// Inserts or updates a member record locally, validating address and transition rules.
@@ -271,6 +278,8 @@ impl TopoView {
 
   /// Idempotently merges a possibly out-of-order or duplicated [`TopoDelta`].
   ///
+  /// Expiry retains the original epoch, so a clear wins ties against a live
+  /// entry. Replaying the same clear against a tombstone remains a no-op.
   /// Returns `true` when at least one local entry changed.
   pub fn merge_delta(&mut self, delta: &TopoDelta, now_ms: u64) -> bool {
     let mut changed = false;
@@ -311,9 +320,15 @@ impl TopoView {
           }
         }
         TopoOp::ClearShardOverride { shard, epoch } => {
-          let accept = self
-            .shard_current_epoch(*shard)
-            .is_none_or(|cur| *epoch > cur);
+          let accept = self.shard_override.get(shard).map_or_else(
+            || {
+              self
+                .shard_tombstone
+                .get(shard)
+                .is_none_or(|cur| epoch > cur)
+            },
+            |entry| *epoch >= entry.epoch,
+          );
           if accept {
             self.shard_override.remove(shard);
             self.shard_tombstone.insert(*shard, *epoch);
@@ -326,16 +341,25 @@ impl TopoView {
             .is_none_or(|cur| entry.epoch > cur);
           if accept {
             self.prefix_tombstone.remove(prefix);
+            self.prefix_index.take();
             self.prefix_override.insert(prefix.clone(), *entry);
             changed = true;
           }
         }
         TopoOp::ClearPrefixOverride { prefix, epoch } => {
-          let accept = self
-            .prefix_current_epoch(prefix)
-            .is_none_or(|cur| *epoch > cur);
+          let accept = self.prefix_override.get(prefix).map_or_else(
+            || {
+              self
+                .prefix_tombstone
+                .get(prefix)
+                .is_none_or(|cur| epoch > cur)
+            },
+            |entry| *epoch >= entry.epoch,
+          );
           if accept {
-            self.prefix_override.remove(prefix);
+            if self.prefix_override.remove(prefix).is_some() {
+              self.prefix_index.take();
+            }
             self.prefix_tombstone.insert(prefix.clone(), *epoch);
             changed = true;
           }
@@ -350,16 +374,22 @@ impl TopoView {
 
   /// Returns the longest non-expired prefix override matching `key`.
   pub fn match_prefix_override(&self, key: &[u8], now_ms: u64) -> Option<(NodeId, Epoch)> {
-    let mut best: Option<(usize, NodeId, Epoch)> = None;
-    for (prefix, entry) in self.prefix_override.range(..=key.to_vec()) {
-      if entry.is_expired(now_ms) {
-        continue;
-      }
-      if key.starts_with(prefix) && best.is_none_or(|(len, _, _)| prefix.len() > len) {
-        best = Some((prefix.len(), entry.owner, entry.epoch));
-      }
+    if self.prefix_override.is_empty() {
+      return None;
     }
-    best.map(|(_, owner, epoch)| (owner, epoch))
+    // Coalesce updates into a single rebuild, even when replaying a full snapshot.
+    let index = self.prefix_index.get_or_init(|| {
+      self
+        .prefix_override
+        .iter()
+        .map(|(key, entry)| (key, *entry))
+        .collect()
+    });
+    index
+      .matching(key)
+      .filter(|(_, entry)| !entry.is_expired(now_ms))
+      .last()
+      .map(|(_, entry)| (entry.owner, entry.epoch))
   }
 
   /// Returns the active non-expired override for `shard`, if present.
@@ -374,12 +404,25 @@ impl TopoView {
   /// Evicts all expired shard and prefix overrides, returning how many were removed.
   pub fn gc_expired(&mut self, now_ms: u64) -> usize {
     let before_shard = self.shard_override.len();
-    self.shard_override.retain(|_, entry| !entry.is_expired(now_ms));
+    // Expiry must not let a delayed update restore an older owner.
+    self.shard_tombstone.extend(
+      self
+        .shard_override
+        .extract_if(|_, entry| entry.is_expired(now_ms))
+        .map(|(shard, entry)| (shard, entry.epoch)),
+    );
     let before_prefix = self.prefix_override.len();
-    self
-      .prefix_override
-      .retain(|_, entry| !entry.is_expired(now_ms));
-    (before_shard - self.shard_override.len()) + (before_prefix - self.prefix_override.len())
+    self.prefix_tombstone.extend(
+      self
+        .prefix_override
+        .extract_if(.., |_, entry| entry.is_expired(now_ms))
+        .map(|(prefix, entry)| (prefix, entry.epoch)),
+    );
+    let removed = before_prefix - self.prefix_override.len();
+    if removed != 0 {
+      self.prefix_index.take();
+    }
+    (before_shard - self.shard_override.len()) + removed
   }
 
   /// Returns retained incremental deltas newer than `since`, or `None` if a snapshot is needed.
@@ -390,18 +433,13 @@ impl TopoView {
     if since > self.epoch {
       return None;
     }
-    let first = self.delta_log.first()?;
+    let first = self.delta_log.front()?;
     if first.epoch.0 > since.0.saturating_add(1) {
       return None;
     }
-    Some(
-      self
-        .delta_log
-        .iter()
-        .filter(|d| d.epoch > since)
-        .cloned()
-        .collect(),
-    )
+    // Local records have nondecreasing epochs, including across deque wraparound.
+    let start = self.delta_log.partition_point(|delta| delta.epoch <= since);
+    Some(self.delta_log.range(start..).cloned().collect())
   }
 
   /// Materializes the full current topology state as one self-contained [`TopoDelta`].
@@ -409,10 +447,12 @@ impl TopoView {
     let mut op_li = Vec::with_capacity(
       self.member_map.len()
         + self.shard_override.len()
-        + self.prefix_override.len(),
+        + self.prefix_override.len()
+        + self.shard_tombstone.len()
+        + self.prefix_tombstone.len(),
     );
     let mut member_li: Vec<&MemberInfo> = self.member_map.values().collect();
-    member_li.sort_by_key(|m| m.id);
+    member_li.sort_unstable_by_key(|m| m.id);
     for m in member_li {
       op_li.push(TopoOp::UpsertMember {
         id: m.id,
@@ -422,7 +462,7 @@ impl TopoView {
       });
     }
     let mut shard_li: Vec<(&ShardId, &OwnerOverride)> = self.shard_override.iter().collect();
-    shard_li.sort_by_key(|(s, _)| **s);
+    shard_li.sort_unstable_by_key(|(s, _)| **s);
     for (shard, entry) in shard_li {
       op_li.push(TopoOp::SetShardOverride {
         shard: *shard,
@@ -435,6 +475,19 @@ impl TopoView {
         entry: *entry,
       });
     }
+    let mut cleared: Vec<_> = self.shard_tombstone.iter().collect();
+    cleared.sort_unstable_by_key(|(shard, _)| **shard);
+    op_li.extend(
+      cleared
+        .into_iter()
+        .map(|(&shard, &epoch)| TopoOp::ClearShardOverride { shard, epoch }),
+    );
+    op_li.extend(self.prefix_tombstone.iter().map(|(prefix, &epoch)| {
+      TopoOp::ClearPrefixOverride {
+        prefix: prefix.clone(),
+        epoch,
+      }
+    }));
     TopoDelta {
       epoch: self.epoch,
       op_li,

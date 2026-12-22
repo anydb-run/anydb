@@ -25,6 +25,12 @@ pub enum FormatErr {
   /// Structural validation failed while parsing a block, filter, or SST.
   #[error("invalid block: {0}")]
   InvalidBlock(Box<str>),
+  /// Unknown WAL operation or a tombstone carrying a value.
+  #[error("invalid WAL operation")]
+  InvalidWalOp,
+  /// A WAL column exceeds the decoder's flattened length limit.
+  #[error("WAL batch exceeds the replay limit")]
+  WalTooLarge,
   /// Underlying `icode` encoding or decoding error.
   #[error("codec error: {0}")]
   Codec(Box<str>),

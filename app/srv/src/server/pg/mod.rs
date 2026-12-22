@@ -6,7 +6,6 @@
 //! stays on the core that accepted it.
 
 mod node_lease;
-mod opener;
 mod org_destroy;
 mod org_destroy_resume;
 pub(crate) mod sched;
@@ -14,7 +13,6 @@ mod serve;
 mod topology;
 mod worker;
 
-pub use opener::TikvOpener;
 #[doc(hidden)]
 pub use org_destroy_resume::{
   GC_RECOVERY_IDLE_MAX, GC_RECOVERY_IDLE_MIN, ORG_DESTROY_RESUME_BACKOFF_MAX,

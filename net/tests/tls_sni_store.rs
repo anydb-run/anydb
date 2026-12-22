@@ -7,16 +7,18 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{Error, ListenerCfg, NetListener, TlsAcceptorSlot, TlsSource, TlsSourceTable};
+use anydb_net::{Error, NetListener, TlsAcceptorSlot};
 use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   cert::{CertLoader, CertScope, CertStoreCfg, EvictPolicy},
   current_net_core,
   tcp::TcpStream,
-  time::{sleep, timeout},
   tls::TlsConnector,
 };
+use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
+use hio_conn::{ListenerCfg, TlsSource, TlsSourceTable};
+use hio_exec::{sleep, timeout};
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
@@ -201,7 +203,7 @@ async fn wildcard_bundle_answers_every_child_once() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn mixed_case_exact_precedes_a_single_label_wildcard() -> io::Result<()> {
+async fn mixed_case_exact_precedes_a_single_label_wildcard() -> Result<(), Error> {
   let table = TlsSourceTable::new();
   table.insert(
     "Api.Org.Local",
@@ -215,20 +217,12 @@ async fn mixed_case_exact_precedes_a_single_label_wildcard() -> io::Result<()> {
   ] {
     let bundle = table
       .load(Some(host))
-      .await
-      .map_err(io::Error::other)?
+      .await?
       .ok_or_else(|| io::Error::other("missing certificate"))?;
     assert_eq!(bundle.scope, scope, "{host}");
   }
   for host in ["org.local", "a.b.org.local"] {
-    assert!(
-      table
-        .load(Some(host))
-        .await
-        .map_err(io::Error::other)?
-        .is_none(),
-      "{host}"
-    );
+    assert!(table.load(Some(host)).await?.is_none(), "{host}");
   }
   Ok(())
 }
@@ -355,22 +349,18 @@ async fn single_slot_reports_no_store_state() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn default_source_answers_a_hostless_or_unknown_request() -> io::Result<()> {
+async fn default_source_answers_a_hostless_or_unknown_request() -> Result<(), Error> {
   let mat = CertMaterial::new("default.org.local")?;
   let table = TlsSourceTable::new();
   table.set_default(mat.source());
   // A client that sends no SNI extension must reach the default certificate
   // instead of being rejected before the fallback runs.
   assert!(
-    table.load(None).await.map_err(io::Error::other)?.is_some(),
+    table.load(None).await?.is_some(),
     "a host-less request must fall back to the default certificate"
   );
   assert!(
-    table
-      .load(Some("unknown.org.local"))
-      .await
-      .map_err(io::Error::other)?
-      .is_some(),
+    table.load(Some("unknown.org.local")).await?.is_some(),
     "an unknown host must fall back to the default certificate"
   );
   Ok(())

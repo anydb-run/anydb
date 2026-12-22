@@ -7,10 +7,10 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   remap::range_usize,
-  selectivity::{
-    const_f64, const_owned_datum, effective_ndv, estimate_join_on_selectivity,
-    estimate_pred_selectivity, plan_child_li, unwrap_col_slot, unwrap_filter_col_slot,
+  sel_const::{
+    const_f64, const_owned_datum, effective_ndv, unwrap_col_slot, unwrap_filter_col_slot,
   },
+  selectivity::{estimate_join_on_selectivity, estimate_pred_selectivity, plan_child_li},
 };
 use crate::{
   catalog::StatsCatalogSpi,

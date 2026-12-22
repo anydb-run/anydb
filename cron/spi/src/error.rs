@@ -1,5 +1,6 @@
 //! Structured error types for cron parsing, storage, and scheduling.
 
+use cron_tick::Error as CronTickErr;
 use thiserror::Error;
 
 /// Compact structured cron error (`<= 96` bytes).
@@ -23,6 +24,15 @@ pub enum CronErr {
   /// Target execution failure.
   #[error("cron target error: {0}")]
   Target(Box<str>),
+}
+
+impl From<CronTickErr> for CronErr {
+  fn from(err: CronTickErr) -> Self {
+    match err {
+      CronTickErr::InvalidExpr(msg) => Self::InvalidExpr(msg),
+      CronTickErr::InvalidTz => Self::InvalidTz,
+    }
+  }
 }
 
 /// Convenience result alias for cron SPI operations.

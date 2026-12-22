@@ -3,6 +3,7 @@
 use std::io::Write;
 
 use anydb_base::SqlType;
+use anydb_pg_proto::quote_ident;
 use clap_args::clap::ArgMatches;
 
 use super::{connect, number, query_and_write, subcommand, text, text_li, write_set};
@@ -10,7 +11,7 @@ use crate::{
   cfg::{DEFAULT_CHUNK, GlobalCfg, Target, split_user_org},
   error::{Error, Result},
   format::ResultSet,
-  sql::{quote_ident, quote_literal, quote_qualified},
+  sql::{quote_literal, quote_qualified},
   wire::{ClientCfg, PgClient},
 };
 
@@ -166,7 +167,7 @@ async fn compare_pair<W: Write>(
 }
 
 /// Opens one read-only repeatable-read snapshot on both sides, compares the
-/// table and always rolls back so all pages share one TiKV MVCC snapshot.
+/// table and always rolls back so all pages share one MVCC snapshot.
 async fn compare_table(
   source: &mut PgClient,
   target: &mut PgClient,

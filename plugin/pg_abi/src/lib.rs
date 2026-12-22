@@ -34,10 +34,12 @@ use std::{
 };
 
 use anydb_base::{DatabaseId, OrgId, SqlType};
+use anydb_engine_spi::{
+  PluginErr, PluginFuncDef, PluginFuncHandler, PluginHost, PluginScope, PluginTypeDef,
+  PluginVolatility, Result as SpiResult,
+};
 use anydb_plugin_spi::{
-  InstallExtOpt, InstalledExtension, PluginErr, PluginFuncDef, PluginFuncHandler, PluginHost,
-  PluginRegistry, PluginScope, PluginTypeDef, PluginVolatility, Result as SpiResult, ascii_lower,
-  normalize_ext_name,
+  InstallExtOpt, InstalledExtension, PluginRegistry, ascii_lower, normalize_ext_name,
 };
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 

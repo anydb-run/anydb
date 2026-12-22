@@ -21,7 +21,7 @@ use crate::{
   key::ConnLeaseScope,
   lookup::OrgLoader,
   model::ConnLeaseSlice,
-  tikv::ConnLeaseStore,
+  store::ConnLeaseStore,
 };
 
 /// Deadline granted to one release that carries no caller budget.

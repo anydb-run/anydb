@@ -39,7 +39,8 @@ pub(crate) fn decode<'a>(
   let body = as_text(value)?;
   let format = as_text(format)?;
   let raw = if format.eq_ignore_ascii_case("hex") {
-    text::hex_decode(body).ok_or_else(|| Error::InvalidArgument("invalid hexadecimal data"))?
+    pg_bytea::decode_hex(body.as_bytes())
+      .map_err(|_| Error::InvalidArgument("invalid hexadecimal data"))?
   } else if format.eq_ignore_ascii_case("base64") {
     base64_decode(body).ok_or_else(|| Error::InvalidArgument("invalid base64 data"))?
   } else if format.eq_ignore_ascii_case("escape") {
@@ -479,7 +480,7 @@ pub(crate) fn encode<'a>(
   let raw = as_bytea(value)?;
   let format = as_text(format)?;
   let text = if format.eq_ignore_ascii_case("hex") {
-    text::hex_encode(raw)
+    pg_bytea::encode_hex(raw)
   } else if format.eq_ignore_ascii_case("base64") {
     base64_encode(raw)
   } else if format.eq_ignore_ascii_case("escape") {
@@ -656,7 +657,9 @@ fn as_bytea<'a>(value: Datum<'a>) -> Result<&'a [u8]> {
 /// `md5(text)` renders the RFC 1321 digest as lowercase hexadecimal.
 pub(crate) fn md5<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let digest = anydb_base::md5(as_text(value)?.as_bytes());
-  Ok(Datum::Text(ctx.alloc_text_owned(text::hex_encode(&digest))))
+  Ok(Datum::Text(
+    ctx.alloc_text_owned(pg_bytea::encode_hex(&digest)),
+  ))
 }
 
 /// `sha224(bytea)`.

@@ -14,7 +14,8 @@
 use core::{array::from_fn, fmt};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::{BoundedLru, EngineKind, OrgId, RoleId, SingleFlight, Tso, UserId};
+use anydb_base::{BoundedLru, EngineKind, OrgId, RoleId, Tso, UserId};
+use hio_ctrl::SingleFlight;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 

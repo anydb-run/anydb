@@ -18,7 +18,7 @@ fn grouping_sets_produce_rollup_rows() -> TestResult {
       vec![SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 3);
     let total = row_li
@@ -62,7 +62,7 @@ fn window_groups_frame_excludes_current_row() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 3);
     // Sorted order: (1,10), (1,20), (2,30); peers of the first group are
@@ -115,7 +115,7 @@ fn recursive_cte_dedups_union_and_guards_depth() -> TestResult {
     let seed = value_exec(vec![SqlType::Int8], vec![vec![int(1)]]);
     let exec = RecursiveCteExec::new(seed, step, true, vec![SqlType::Int8], delta);
     let mut exec = PhysExec::RecursiveCte(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 4);
 
@@ -131,7 +131,7 @@ fn recursive_cte_dedups_union_and_guards_depth() -> TestResult {
     assert_eq!(row_li.len(), 1);
 
     let past = Instant::now() - Duration::from_millis(1);
-    let mut timed = ExecContext::new(TimeoutBudget::new(Some(past), None, None));
+    let mut timed = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::new(Some(past), None, None));
     let delta = Rc::new(RefCell::new(Vec::new()));
     let step = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8],
@@ -173,7 +173,7 @@ fn window_keeps_every_partition_in_the_output_order() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 3);
     assert_eq!(row_li[0], vec![int(1), int(10), int(1)]);
@@ -206,7 +206,7 @@ fn window_empty_frame_and_exclusion() -> TestResult {
     };
     let exec = WindowExec::new(input, vec![empty], 1, vec![SqlType::Int8, SqlType::Float8]);
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert!(row_li.iter().all(|row| row[1] == OwnedDatum::Null));
 
@@ -267,7 +267,7 @@ fn aggregate_count_string_and_array_semantics() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Text, SqlType::Int8Array],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 1);
     assert_eq!(row_li[0][0], OwnedDatum::Int8(2));
@@ -340,7 +340,7 @@ fn two_stage_partial_avg_and_variance_merge_locally() -> TestResult {
       vec![SqlType::Float8, SqlType::Float8],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li[0][0], OwnedDatum::Float8(3.5));
     assert_eq!(row_li[0][1], OwnedDatum::Float8(0.5));
@@ -371,7 +371,7 @@ fn window_sliding_frame_starting_ahead_is_accumulated_correctly() -> TestResult 
     };
     let exec = WindowExec::new(input, vec![spec], 1, vec![SqlType::Int8, SqlType::Float8]);
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li[0][1], OwnedDatum::Float8(5.0));
     assert_eq!(row_li[1][1], OwnedDatum::Float8(7.0));
@@ -402,7 +402,7 @@ fn string_agg_keeps_separator_after_an_empty_first_item() -> TestResult {
       vec![SqlType::Text],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li[0][0], OwnedDatum::Text(",a".into()));
     Ok::<(), Box<dyn error::Error>>(())
@@ -449,7 +449,7 @@ fn window_sliding_min_max_skips_null() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(
       row_li,
@@ -494,7 +494,7 @@ fn window_charges_real_row_heap_against_work_mem() -> TestResult {
     );
     let mut exec = PhysExec::Window(Box::new(exec));
     let old_estimate = row_cnt * 3 * size_of::<OwnedDatum>();
-    let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(old_estimate + 1);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(old_estimate + 1);
     let err = exec
       .next_chunk(&mut ctx)
       .await

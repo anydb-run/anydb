@@ -1,13 +1,91 @@
 //! Bounded HNSW pending scans, batched flush and lazy deletion (`r10k11`).
 
-use std::error;
+use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Clone)]
+struct ScanLogStore {
+  inner: ScopedMemKvStore,
+  scan_limits: Rc<RefCell<Vec<usize>>>,
+}
+
+impl ScanLogStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      scan_limits: Rc::new(RefCell::new(Vec::new())),
+    }
+  }
+
+  fn scan_limit_li(&self) -> Vec<usize> {
+    self.scan_limits.borrow().clone()
+  }
+}
+
+impl KvStore for ScanLogStore {
+  type Txn = ScopedMemKvTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.scan_limits.borrow_mut().push(range.limit);
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
 
 fn spec(index_id: u64) -> KvHnsw {
   KvHnsw {
@@ -20,11 +98,11 @@ fn spec(index_id: u64) -> KvHnsw {
 fn r10k11_pending_scan_and_flush_are_bounded_and_hide_deleted_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let raw_kv = cluster.scoped_by_name("anydb")?;
+    let kv = ScanLogStore::new(raw_kv.clone());
     let spec = spec(1101);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 64)?;
     let budget = TimeoutBudget::empty();
     let row_cnt = 1_100_usize;
     let deleted = 1_u64;
@@ -43,15 +121,15 @@ fn r10k11_pending_scan_and_flush_are_bounded_and_hide_deleted_rows() -> TestResu
 
     // More pending rows than one scan page: the paged top-k search must still
     // return the nearest live pending vectors without an unbounded scan.
-    let scan_before = cluster.scan_limit_li().len();
+    let scan_before = kv.scan_limit_li().len();
     let found = index.search(&[500.0, 0.0], 3, 8, budget).await?;
-    let scan_li = cluster.scan_limit_li()[scan_before..].to_vec();
+    let scan_li = kv.scan_limit_li()[scan_before..].to_vec();
     assert!(
       scan_li.len() >= 2,
       "a pending queue wider than one page must be paged: {scan_li:?}"
     );
     assert!(
-      scan_li.iter().all(|&limit| limit != u32::MAX),
+      scan_li.iter().all(|&limit| limit <= 1_024),
       "pending search used an unbounded scan: {scan_li:?}"
     );
     assert_eq!(
@@ -59,7 +137,7 @@ fn r10k11_pending_scan_and_flush_are_bounded_and_hide_deleted_rows() -> TestResu
       vec![500, 499, 501]
     );
 
-    let flush_before = cluster.scan_limit_li().len();
+    let flush_before = kv.scan_limit_li().len();
     let mut processed = 0_usize;
     loop {
       let step = index.flush_delta(256, budget).await?;
@@ -68,18 +146,18 @@ fn r10k11_pending_scan_and_flush_are_bounded_and_hide_deleted_rows() -> TestResu
       }
       processed += step;
     }
-    let flush_scans = cluster.scan_limit_li()[flush_before..].to_vec();
+    let flush_scans = kv.scan_limit_li()[flush_before..].to_vec();
     assert!(
-      flush_scans.iter().all(|&limit| limit != u32::MAX),
+      flush_scans.iter().all(|&limit| limit <= 256),
       "flush used an unbounded scan: {flush_scans:?}"
     );
     assert_eq!(processed, row_cnt);
     assert_eq!(index.delta_len(), 0);
 
-    let ts = cluster.tso_one();
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(deleted)?), ts)
+      raw_kv
+        .get(&spec.vector_key(deleted)?, None, None)
+        .await?
         .is_none(),
       "the deleted vector row survived the flush"
     );

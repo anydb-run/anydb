@@ -32,7 +32,7 @@ fn recursive_union_dedup_does_not_charge_duplicate_rows() {
 fn released_table_peak_after_push_matches_fresh_table() {
   let hashes: Vec<Option<u64>> = (0..200_u64).map(Some).collect();
   let mut table = FlatHashTable::new(0);
-  table.push_many(&hashes);
+  table.push_many(&hashes).unwrap();
   table.release();
   let fresh = FlatHashTable::new(0);
   assert_eq!(
@@ -53,7 +53,7 @@ fn flat_hash_table_head_insert_duplicates_and_grow() {
     }
   }
   let mut table = FlatHashTable::new(0);
-  table.push_many(&hashes);
+  table.push_many(&hashes).unwrap();
   assert!(table.byte() > 0);
   assert!(table.peak_after_push_byte(64) >= table.byte());
   // Releasing keeps peak estimate aligned with a fresh empty table.

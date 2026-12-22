@@ -1,12 +1,15 @@
 //! Structured errors for the org control plane.
 
 use core::{convert::Infallible, result};
-use std::time::Instant;
+use std::{io, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, GuardedError, OrgId, RoleId, TimeoutBudget,
-  TimeoutKind, UserId,
+  DatabaseId, EngineKind, Error as BaseError, GuardedError, OrgId, RoleId,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutBudget, TimeoutKind, UserId,
 };
+use anydb_catalog::Error as CatalogError;
+use anydb_kv_spi::KvErr;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -244,9 +247,9 @@ pub enum Error {
     attempt: u32,
   },
 
-  /// The shared TiKV transaction kernel failed.
+  /// The shared KV transaction kernel failed.
   #[error(transparent)]
-  Kv(#[from] anydb_kv::KvError),
+  Kv(#[from] KvErr),
 
   /// Engine cleanup of a dropped organization failed.
   #[error("org destroy cleanup failed: {0}")]
@@ -304,7 +307,7 @@ impl Error {
       // A local cache miss and a lost lease are protocol-state failures, not
       // serialization failures: both map onto `BaseError::Protocol`.
       Self::OrgNotResident | Self::LeaseUnderflow | Self::LeaseLost => "08P01",
-      Self::Kv(err) => err.sqlstate(),
+      Self::Kv(err) => kv_err_sqlstate(err),
       Self::Base(err) => err.sqlstate(),
       Self::Capacity { .. } => "54000",
       Self::CorruptValue | Self::CorruptKey => "22000",
@@ -322,7 +325,7 @@ impl Error {
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Conflict { .. } | Self::ProvisionPending => true,
-      Self::Kv(err) => err.is_retryable(),
+      Self::Kv(err) => kv_err_is_retryable(err),
       Self::Timeout(_)
       | Self::Canceled
       | Self::Base(_)
@@ -369,7 +372,8 @@ impl Error {
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
       Self::Timeout(kind) => Some(*kind),
-      Self::Kv(err) => err.timeout_kind(),
+      Self::Kv(err) => kv_err_timeout_kind(err),
+      Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       _ => None,
     }
   }
@@ -422,7 +426,7 @@ impl Error {
       Self::DbRetirePending { .. } | Self::OrgDestroyPending { .. } => BaseError::Conflict,
       Self::OrgSuspended => BaseError::Catalog("organization is suspended"),
       Self::LastAdmin => BaseError::Conflict,
-      Self::Kv(err) => BaseError::from(err),
+      Self::Kv(err) => kv_err_to_base(err),
       Self::Base(err) => err,
     }
   }
@@ -457,13 +461,95 @@ impl From<Error> for BaseError {
   }
 }
 
+impl From<CatalogError> for Error {
+  #[inline]
+  fn from(error: CatalogError) -> Self {
+    match error {
+      CatalogError::Kv(err) => Self::Kv(err),
+      CatalogError::Wire(BaseError::Timeout(kind)) => Self::Timeout(kind),
+      CatalogError::Wire(BaseError::Canceled) => Self::Canceled,
+      CatalogError::Wire(err) => Self::Base(err),
+      CatalogError::CorruptKey => Self::CorruptKey,
+      CatalogError::CorruptValue => Self::CorruptValue,
+      other => Self::Base(other.into()),
+    }
+  }
+}
+
 /// Fails fast when the caller statement budget already expired.
 ///
-/// The TiKV store, login plane and lease renewer share this mapping so every
+/// The KV store, login plane and lease renewer share this mapping so every
 /// path reports the same [`Error::Timeout`] kind instead of a generic base error.
 pub(crate) fn check_budget(budget: &TimeoutBudget) -> Result<()> {
   budget.check(Instant::now()).map_err(|error| match error {
     BaseError::Timeout(kind) => Error::Timeout(kind),
     other => Error::Base(other),
   })
+}
+
+/// Checks `budget` and returns its effective instant deadline.
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
+  check_budget(&budget)?;
+  Ok(budget.effective_deadline())
+}
+
+/// Maps `KvErr::LockTimeout` onto the exact expired `TimeoutKind` in `budget` when available.
+#[inline]
+pub(crate) fn map_kv_err(err: KvErr, budget: TimeoutBudget) -> Error {
+  if matches!(err, KvErr::LockTimeout)
+    && let Some(kind) = budget.expired_kind(Instant::now())
+  {
+    return Error::Timeout(kind);
+  }
+  Error::Kv(err)
+}
+
+/// ISO SQLSTATE classification for an [`anydb_kv_spi::KvErr`].
+#[inline]
+pub(crate) const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
+  match err {
+    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
+    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
+    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
+    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
+    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
+    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) => SQLSTATE_IO_ERROR,
+  }
+}
+
+/// Whether an [`anydb_kv_spi::KvErr`] may succeed on transaction retry.
+#[inline]
+pub(crate) const fn kv_err_is_retryable(err: &KvErr) -> bool {
+  matches!(
+    err,
+    KvErr::Conflict
+      | KvErr::KeyLocked
+      | KvErr::KeyNotFound
+      | KvErr::StaleEpoch { .. }
+      | KvErr::Unavailable(_)
+  )
+}
+
+/// Timeout kind carried by an [`anydb_kv_spi::KvErr`], if any.
+#[inline]
+pub(crate) const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
+  match err {
+    KvErr::LockTimeout => Some(TimeoutKind::Lock),
+    _ => None,
+  }
+}
+
+/// Maps an [`anydb_kv_spi::KvErr`] onto `anydb_base::Error`.
+pub(crate) fn kv_err_to_base(err: KvErr) -> BaseError {
+  match err {
+    KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {
+      BaseError::Conflict
+    }
+    KvErr::LockTimeout => BaseError::Timeout(TimeoutKind::Lock),
+    KvErr::KeyTooLarge | KvErr::InvalidRange => BaseError::KeyRange("invalid kv key or range"),
+    KvErr::StaleEpoch { .. } => BaseError::Io(io::Error::other("stale storage epoch")),
+    KvErr::Unavailable(msg) | KvErr::Internal(msg) => {
+      BaseError::Io(io::Error::other(msg.into_string()))
+    }
+  }
 }

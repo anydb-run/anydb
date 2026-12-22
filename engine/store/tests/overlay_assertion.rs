@@ -8,8 +8,8 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::KvError;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvErr;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
@@ -53,9 +53,9 @@ fn row_a() -> Vec<(ColId, OwnedDatum)> {
   ]
 }
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Error> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?;
+async fn begin(cluster: &MockKvCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<ScopedMemKvStore>, Error> {
+  let store = cluster.scoped_by_name("anydb").map_err(Error::Kv)?;
+  let mut txn = SqlTxn::begin(store, cfg).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -64,7 +64,7 @@ async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvC
 fn insert_then_update_keeps_the_not_exist_assertion() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     // Read committed keeps the force lock from aborting the statement, so only
     // the prewrite assertion can reject the duplicate row at commit.
@@ -96,7 +96,7 @@ fn insert_then_update_keeps_the_not_exist_assertion() -> TestResult {
     // The preserved `NotExist` prewrite assertion is exactly what rejects the
     // duplicate; any other variant would mean the assertion was lost.
     assert!(
-      matches!(err, Error::Kv(KvError::AlreadyExist)),
+      matches!(err, Error::Kv(KvErr::AlreadyExists)),
       "unexpected failure: {err}"
     );
     Ok(())
@@ -107,7 +107,7 @@ fn insert_then_update_keeps_the_not_exist_assertion() -> TestResult {
 fn flushed_delete_then_insert_drops_the_stale_not_exist() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
     store.insert(&mut seed, &Handle::Int(1), &row_a())?;

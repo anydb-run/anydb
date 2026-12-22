@@ -106,7 +106,7 @@ struct PendingProbe {
 /// on the canonical join hash, each partition is probed independently, and a
 /// partition whose build side still exceeds `work_mem` falls back to a block
 /// nested loop instead of recursively spilling without bound.
-pub struct HashJoinExec<B: KvClient = TiKvClient> {
+pub struct HashJoinExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   build: Option<Box<PhysExec<B>>>,
   probe: Option<Box<PhysExec<B>>>,

@@ -172,7 +172,7 @@ fn parse_field(field: CopyField, ty: SqlType) -> Result<OwnedDatum> {
   };
   if ty == SqlType::Bytea {
     // Binary payloads skip the strict text validation entirely.
-    return Ok(OwnedDatum::Bytea(parse_copy_bytea(&raw)?.into()));
+    return Ok(OwnedDatum::Bytea(parse_copy_bytea(raw)?.into()));
   }
   // Every remaining type interprets the field as text.
   let field = String::from_utf8(raw).map_err(|_| Error::Invalid("COPY payload is not UTF-8"))?;
@@ -302,20 +302,14 @@ fn parse_copy_vector(field: &str) -> Result<OwnedDatum> {
 ///
 /// Non-hex payloads keep their raw bytes, so octal escapes already decoded by
 /// the text parser reach the column without a UTF-8 round trip.
-fn parse_copy_bytea(field: &[u8]) -> Result<Vec<u8>> {
-  if let Some(hex) = field.strip_prefix(b"\\x") {
-    if hex.len() % 2 != 0 {
-      return Err(Error::Invalid("COPY bytea hex length is odd"));
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_chunks::<2>().0 {
-      let high = hex_digit(pair[0]).ok_or(Error::Invalid("COPY bytea hex digit is invalid"))?;
-      let low = hex_digit(pair[1]).ok_or(Error::Invalid("COPY bytea hex digit is invalid"))?;
-      out.push(high << 4 | low);
-    }
-    return Ok(out);
-  }
-  Ok(field.to_vec())
+fn parse_copy_bytea(field: Vec<u8>) -> Result<Vec<u8>> {
+  let Some(hex) = field.strip_prefix(br"\x") else {
+    return Ok(field);
+  };
+  pg_bytea::decode_hex(hex).map_err(|err| match err {
+    ByteaError::OddLength => Error::Invalid("COPY bytea hex length is odd"),
+    _ => Error::Invalid("COPY bytea hex digit is invalid"),
+  })
 }
 
 const fn hex_digit(byte: u8) -> Option<u8> {

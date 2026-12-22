@@ -1,7 +1,7 @@
 //! Versioned worker bundle manifest types, validation, and deterministic ETag calculation.
 
-use anydb_cron_spi::CronExpr;
 use crc32fast::Hasher;
+use cron_tick::CronExpr;
 use ihash::{HashSet, HashSetExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

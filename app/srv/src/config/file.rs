@@ -38,35 +38,25 @@ pub struct ValkeyFileCfg {
   pub notify_keyspace_events: Option<String>,
 }
 
-/// Nested `.nt` keys of the TiKV client.
+/// Nested `.nt` keys of the storage runtime and QoS retry policy.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct TikvFileCfg {
-  /// Comma separated PD endpoints.
-  pub pd_endpoint_li: Option<String>,
-  /// `none` or `gzip`.
-  pub grpc_compression: Option<String>,
-  /// Gzip level.
-  pub grpc_gzip_level: Option<u8>,
-  /// Minimum body size that is compressed.
-  pub grpc_compress_min_byte: Option<usize>,
-  /// Largest decoded response body.
-  pub grpc_max_decode_byte: Option<usize>,
-  /// Whether region buckets may split a scan.
-  pub enable_region_bucket: Option<bool>,
-  /// Busy threshold for replica reads.
-  pub replica_read_busy_threshold_ms: Option<u64>,
-  /// Whether a read check timestamp is sent.
+pub struct StorageFileCfg {
+  /// Local storage directory path.
+  pub data_dir: Option<String>,
+  /// Comma separated peer node endpoints for cluster assembly.
+  pub peer_endpoint_li: Option<String>,
+  /// Whether read-committed retries perform a fresh latest timestamp check.
   pub enable_rc_check_ts: Option<bool>,
-  /// External resource group.
+  /// External QoS resource group.
   pub resource_group_external: Option<String>,
-  /// Internal resource group.
+  /// Internal QoS resource group.
   pub resource_group_internal: Option<String>,
-  /// First retry backoff.
+  /// First retry backoff in milliseconds.
   pub backoff_base_ms: Option<u64>,
-  /// Maximum retry backoff.
+  /// Maximum retry backoff in milliseconds.
   pub backoff_max_ms: Option<u64>,
-  /// Retry attempts.
+  /// Maximum retry attempts.
   pub backoff_max_attempt: Option<u32>,
 }
 
@@ -104,9 +94,13 @@ pub struct UsageFileCfg {
 pub struct FileCfg {
   /// API v2 keyspace prefix shared by every engine.
   pub keyspace_prefix: Option<String>,
+  /// Local storage directory path.
+  pub data_dir: Option<String>,
+  /// Comma separated cluster peer endpoints.
+  pub peer_endpoint_li: Option<String>,
   /// Globally unique compute-node identifier.
   pub node_id: Option<u32>,
-  /// Create the keyspace through PD when it is missing.
+  /// Register missing keyspaces on startup.
   pub auto_create_keyspace: Option<bool>,
   /// SQL worker cores.
   pub worker_core_cnt: Option<usize>,
@@ -134,8 +128,8 @@ pub struct FileCfg {
   pub uds_dir: Option<String>,
   /// Drain grace period in milliseconds.
   pub shutdown_grace_ms: Option<u64>,
-  /// TiKV client section.
-  pub tikv: Option<TikvFileCfg>,
+  /// Storage runtime section.
+  pub storage: Option<StorageFileCfg>,
   /// Auto-increment section.
   pub autoid: Option<AutoIdFileCfg>,
   /// Usage flushing section.

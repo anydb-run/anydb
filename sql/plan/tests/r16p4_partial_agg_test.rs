@@ -5,7 +5,7 @@ use anydb_base::{ColId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, Error, ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
 };
 use anydb_sql_dialect::PgDialect;
 
@@ -76,7 +76,7 @@ fn split(plan: &PlanIr, col_hint_li: Vec<ColumnHint>) -> Result<PushdownPlan, Er
     col_hint_li,
     ..SplitterCtx::default()
   };
-  TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)
+  PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)
 }
 
 #[test]
@@ -145,12 +145,12 @@ fn agg_over_project_filter_scan_inlines_date_trunc_even_with_outer_project() -> 
     &plan,
     vec![ColumnHint::new(SqlType::Int4), ColumnHint::new(SqlType::Timestamp)],
   )?;
-  assert!(pushdown.has_exec(|e| matches!(e, TiKvExec::Selection { .. })));
+  assert!(pushdown.has_exec(|e| matches!(e, ScanPushdown::Selection { .. })));
   let partial = pushdown
     .exec_li
     .iter()
     .find_map(|e| match e {
-      TiKvExec::PartialAgg {
+      ScanPushdown::PartialAgg {
         group_by_li,
         agg_li,
         streamed,
@@ -191,7 +191,7 @@ fn agg_over_project_rejects_unsupported_unit_and_remapped_agg_arg() -> Result<()
   })))?;
   let bad_unit = bad_unit.with_root(agg);
   let res = split(&bad_unit, vec![ColumnHint::new(SqlType::Timestamp)])?;
-  assert!(!res.has_exec(|e| matches!(e, TiKvExec::PartialAgg { .. })));
+  assert!(!res.has_exec(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
 
   // Remapped SUM(col(0)) where Project slot 0 points to scan col 1 is now
   // inlined onto raw scan slot 1 and pushed as PartialAgg.
@@ -220,7 +220,7 @@ fn agg_over_project_rejects_unsupported_unit_and_remapped_agg_arg() -> Result<()
     &remapped,
     vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)],
   )?;
-  assert!(res.has_exec(|e| matches!(e, TiKvExec::PartialAgg { .. })));
+  assert!(res.has_exec(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
   Ok(())
 }
 
@@ -247,7 +247,7 @@ fn extract_minute_group_by_pushes_to_partial_agg() -> Result<(), Error> {
   )?;
   assert!(pushdown.has_exec(|e| matches!(
     e,
-    TiKvExec::PartialAgg { group_by_li, agg_li, streamed: false }
+    ScanPushdown::PartialAgg { group_by_li, agg_li, streamed: false }
       if group_by_li.len() == 2 && group_by_li[1] == minute && agg_li.len() == 1
   )));
   Ok(())
@@ -286,7 +286,7 @@ fn two_stage_count_distinct_pushdown_shapes() -> Result<(), Error> {
   )?;
   assert!(pushdown.has_exec(|e| matches!(
     e,
-    TiKvExec::PartialAgg { group_by_li, agg_li, streamed: false }
+    ScanPushdown::PartialAgg { group_by_li, agg_li, streamed: false }
       if group_by_li.as_slice() == [region, user] && agg_li.as_slice() == [a0, a1, a2]
   )));
 
@@ -306,7 +306,7 @@ fn two_stage_count_distinct_pushdown_shapes() -> Result<(), Error> {
   let pushdown = split(&pure_global, vec![ColumnHint::new(SqlType::Int8)])?;
   assert!(pushdown.has_exec(|e| matches!(
     e,
-    TiKvExec::PartialAgg { group_by_li, agg_li, streamed: false }
+    ScanPushdown::PartialAgg { group_by_li, agg_li, streamed: false }
       if group_by_li.as_slice() == [u] && agg_li.is_empty()
   )));
 
@@ -328,7 +328,7 @@ fn two_stage_count_distinct_pushdown_shapes() -> Result<(), Error> {
   let pushdown = split(&in_group, vec![ColumnHint::new(SqlType::Int8)])?;
   assert!(pushdown.has_exec(|e| matches!(
     e,
-    TiKvExec::PartialAgg { group_by_li, agg_li, streamed: false }
+    ScanPushdown::PartialAgg { group_by_li, agg_li, streamed: false }
       if group_by_li.len() == 1 && agg_li.is_empty()
   )));
 
@@ -351,7 +351,7 @@ fn two_stage_count_distinct_pushdown_shapes() -> Result<(), Error> {
     &multi,
     vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)],
   )?;
-  assert!(!pushdown.has_exec(|e| matches!(e, TiKvExec::PartialAgg { .. })));
+  assert!(!pushdown.has_exec(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
   Ok(())
 }
 
@@ -382,6 +382,6 @@ fn int4_subtraction_in_group_by_stays_local_on_i32_min_overflow() -> Result<(), 
   })))?;
   let plan = plan.with_root(agg);
   let pushdown = split(&plan, vec![ColumnHint::new(SqlType::Int4)])?;
-  assert!(!pushdown.has_exec(|e| matches!(e, TiKvExec::PartialAgg { .. })));
+  assert!(!pushdown.has_exec(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
   Ok(())
 }

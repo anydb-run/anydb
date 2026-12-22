@@ -17,7 +17,8 @@ use core::{
 use std::{cell::RefCell, rc::Rc};
 
 use hashbrown::HashTable;
-use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
+use hio::{ReclaimId, try_register_reclaim, unregister_reclaim};
+use hio_trait::ReclaimHook;
 use ihash::IHasher;
 
 use crate::error::{Error, Result};

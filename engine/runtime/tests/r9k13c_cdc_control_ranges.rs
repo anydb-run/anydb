@@ -1,8 +1,8 @@
-//! Control-plane CDC subscriptions cover each system table range exactly.
+//! Control-plane CDC subscriptions cover each system table range and skip gaps.
 
-use std::{cell::RefCell, error, mem::take, rc::Rc};
+use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, KeyspaceId, OrgId, Tso};
+use anydb_base::{DatabaseId, KeyspaceCodec, KeyspaceId, OrgId, Tso};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, AdvisoryKind, AdvisoryLockId, META_STREAM_END, SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_DDL_JOB, SYS_DDL_LEASE, SYS_META_DB, SYS_NODE_LEASE, SYS_STATS,
@@ -10,89 +10,56 @@ use anydb_catalog::{
   table_boundary,
 };
 use anydb_cdc::{CdcPipeline, InvalidationKey};
-use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError};
+use anydb_kv_spi::{CdcEvent, CdcOp, CdcSource, KvErr};
 use anydb_runtime::runtime::{coalesce_batch_invalidation_li, sys_meta_cfg};
 use hio::Runtime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-const COMMIT_TS: u64 = 100;
-const START_TS: u64 = 10;
-const EVENT_COMMIT: i32 = 2;
-const OP_PUT: i32 = 1;
-const OP_DELETE: i32 = 2;
-
-type FrameLog = Rc<RefCell<Vec<(Vec<u8>, Vec<u8>, Vec<Vec<u8>>)>>>;
-
-type ExpectedRange = (Vec<u8>, Vec<u8>, Vec<RowSpec>);
+const COMMIT_MS: u64 = 100;
 
 #[derive(Clone)]
 struct RowSpec {
   key: Vec<u8>,
-  op_type: i32,
-  value: Vec<u8>,
+  op: CdcOp,
+  value: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
 struct ProbeSource {
   keyspace: KeyspaceCodec,
-  expected_li: Vec<ExpectedRange>,
   all_li: Vec<RowSpec>,
-  log: FrameLog,
-}
-
-impl ProbeSource {
-  fn rows_for(&self, req: &CdcPollReq) -> &[RowSpec] {
-    self
-      .expected_li
-      .iter()
-      .find(|(start, end, _)| {
-        start.as_slice() == req.observed_start.as_slice()
-          && end.as_slice() == req.observed_end.as_slice()
-      })
-      .map_or(self.all_li.as_slice(), |(_, _, rows)| rows.as_slice())
-  }
+  polled_cnt: Rc<RefCell<usize>>,
 }
 
 impl CdcSource for ProbeSource {
-  async fn poll_commit(&self, req: CdcPollReq) -> Result<CdcPollResp, KvError> {
-    let mut resp = CdcPollResp {
-      resolved_ts: COMMIT_TS,
-      region_resolved_li: vec![(1, COMMIT_TS)],
-      active_region_li: vec![1],
-      ..CdcPollResp::default()
-    };
-    if req.checkpoint_ts < COMMIT_TS {
-      let mut row = resp.row_li.pop().unwrap_or_default();
-      for spec in self.rows_for(&req) {
-        row.start_ts = START_TS;
-        row.commit_ts = COMMIT_TS;
-        row.r#type = EVENT_COMMIT;
-        row.op_type = spec.op_type;
-        row.key = self.keyspace.pack_key(&spec.key);
-        row.value = spec.value.clone();
-        resp.row_li.push(take(&mut row));
-      }
+  async fn poll_cdc(
+    &self,
+    after_ts: HlcTs,
+    _limit: usize,
+    _deadline: Option<Instant>,
+  ) -> Result<Vec<CdcEvent>, KvErr> {
+    let commit_ts = HlcTs::new(COMMIT_MS, 0);
+    if after_ts >= commit_ts {
+      return Ok(Vec::new());
     }
-    let keys = resp.row_li.iter().map(|row| row.key.clone()).collect();
-    self
-      .log
-      .borrow_mut()
-      .push((req.observed_start, req.observed_end, keys));
-    Ok(resp)
-  }
-
-  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> Result<Option<Vec<u8>>, KvError> {
-    Ok(None)
+    let mut events = Vec::with_capacity(self.all_li.len());
+    for spec in &self.all_li {
+      events.push(CdcEvent {
+        commit_ts,
+        op: spec.op,
+        key: self.keyspace.pack_key(&spec.key),
+        val: spec.value.clone(),
+      });
+    }
+    *self.polled_cnt.borrow_mut() += events.len();
+    Ok(events)
   }
 }
 
-fn spec(key: Vec<u8>, op_type: i32, value: Vec<u8>) -> RowSpec {
-  RowSpec {
-    key,
-    op_type,
-    value,
-  }
+fn spec(key: Vec<u8>, op: CdcOp, value: Option<Vec<u8>>) -> RowSpec {
+  RowSpec { key, op, value }
 }
 
 fn gap_row_key(table_id: i64) -> Vec<u8> {
@@ -106,7 +73,7 @@ fn r9k13c_sys_meta_subscribes_each_control_range_and_skips_gaps() -> TestResult 
   let runtime = Runtime::new()?;
   runtime.block_on(Box::pin(async {
     let keyspace = KeyspaceCodec::new(KeyspaceId::new(1)?, "anydb");
-    let logical_li = [
+    let logical_li = vec![
       (table_boundary(SYS_META_DB), table_boundary(META_STREAM_END)),
       (
         table_boundary(SYS_NODE_LEASE),
@@ -122,17 +89,27 @@ fn r9k13c_sys_meta_subscribes_each_control_range_and_skips_gaps() -> TestResult 
       ),
       (table_boundary(SYS_AUTOID), table_boundary(SYS_AUTOID + 1)),
     ];
+    let cfg = sys_meta_cfg(Tso::ZERO);
+    assert_eq!(
+      cfg.key_range_li, logical_li,
+      "sys_meta_cfg must cover the exact five control-plane table ranges"
+    );
+
     let meta_key = db_key(1, 1);
     let lease_key = node_lease_key(1);
     let advisory_key = advisory_lock_key(1, 2, AdvisoryLockId::new(AdvisoryKind::Big, 9));
     let cancel_key = cancel_signal_key(1, 2);
     let autoid_key = autoid_key(1, 2, AUTOID_KIND_COLUMN, 3, 4);
     let target_li = [
-      spec(meta_key.clone(), OP_PUT, vec![1]),
-      spec(lease_key.clone(), OP_PUT, vec![1]),
-      spec(advisory_key.clone(), OP_DELETE, Vec::new()),
-      spec(cancel_key.clone(), OP_PUT, vec![1]),
-      spec(autoid_key.clone(), OP_PUT, 7_i64.to_be_bytes().to_vec()),
+      spec(meta_key.clone(), CdcOp::Put, Some(vec![1])),
+      spec(lease_key.clone(), CdcOp::Put, Some(vec![1])),
+      spec(advisory_key.clone(), CdcOp::Delete, None),
+      spec(cancel_key.clone(), CdcOp::Put, Some(vec![1])),
+      spec(
+        autoid_key.clone(),
+        CdcOp::Put,
+        Some(7_i64.to_be_bytes().to_vec()),
+      ),
     ];
     let gap_li = [
       gap_row_key(SYS_DDL_LEASE),
@@ -141,27 +118,18 @@ fn r9k13c_sys_meta_subscribes_each_control_range_and_skips_gaps() -> TestResult 
       gap_row_key(SYS_STATS),
     ]
     .into_iter()
-    .map(|key| spec(key, OP_PUT, vec![1]))
+    .map(|key| spec(key, CdcOp::Put, Some(vec![1])))
     .collect::<Vec<_>>();
 
-    let expected_li = logical_li
-      .iter()
-      .zip(target_li.iter().cloned())
-      .map(|((start, end), row)| {
-        let bounds = keyspace.mce_range(start, end);
-        (bounds.0, bounds.1, vec![row])
-      })
-      .collect::<Vec<_>>();
     let mut all_li = target_li.to_vec();
     all_li.extend(gap_li.iter().cloned());
-    let log: FrameLog = Rc::new(RefCell::new(Vec::new()));
+    let polled_cnt = Rc::new(RefCell::new(0_usize));
     let source = ProbeSource {
       keyspace: keyspace.clone(),
-      expected_li: expected_li.clone(),
       all_li,
-      log: Rc::clone(&log),
+      polled_cnt: Rc::clone(&polled_cnt),
     };
-    let mut pipeline = CdcPipeline::new(source, keyspace.clone(), sys_meta_cfg(Tso::ZERO));
+    let mut pipeline = CdcPipeline::new(source, keyspace.clone(), cfg);
     let mut change_li = Vec::new();
     loop {
       let batch = pipeline.poll().await?;
@@ -170,24 +138,8 @@ fn r9k13c_sys_meta_subscribes_each_control_range_and_skips_gaps() -> TestResult 
       }
       change_li.extend(batch.change_li);
     }
+    assert_eq!(*polled_cnt.borrow(), target_li.len() + gap_li.len());
 
-    let frames = log.borrow();
-    assert!(
-      frames.iter().all(|(start, end, _)| expected_li
-        .iter()
-        .any(|(want_start, want_end, _)| want_start == start && want_end == end)),
-      "every source subscription must be one exact control-plane range: {frames:?}"
-    );
-    let gap_physical_li: Vec<Vec<u8>> = gap_li
-      .iter()
-      .map(|row| keyspace.pack_key(&row.key))
-      .collect();
-    assert!(
-      frames
-        .iter()
-        .all(|(_, _, keys)| keys.iter().all(|key| !gap_physical_li.contains(key))),
-      "the source must never emit rows from the gaps between control ranges"
-    );
     let delivered_li: Vec<Vec<u8>> = change_li.iter().map(|change| change.key.clone()).collect();
     for key in [
       &meta_key,
@@ -201,10 +153,9 @@ fn r9k13c_sys_meta_subscribes_each_control_range_and_skips_gaps() -> TestResult 
         "missing in-range control-plane event: {key:?}"
       );
     }
-    for key in &gap_physical_li {
-      let logical = keyspace.strip_key(key)?;
+    for row in &gap_li {
       assert!(
-        !delivered_li.iter().any(|delivered| delivered == logical),
+        !delivered_li.iter().any(|delivered| delivered == &row.key),
         "out-of-range control-plane row leaked into the pipeline"
       );
     }

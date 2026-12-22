@@ -6,12 +6,21 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{RawUsageDelta, TimeoutBudget, tso_physical_ms};
+use anydb_base::{KeyspaceId, RawUsageDelta, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::SchemaFence;
-use anydb_kv::{TxnCfg, TxnMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::WriteCond;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
+
+/// Concurrency control mode used by a SQL transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TxnMode {
+  /// Buffer mutations locally and verify preconditions at commit time.
+  #[default]
+  Optimistic,
+  /// Acquire pessimistic row locks as locking reads and DML execute.
+  Pessimistic,
+}
 
 /// Upper bound of one storage page fetched by a snapshot scan.
 ///
@@ -158,9 +167,6 @@ impl IsolationLevel {
 /// Error text when a transaction's writes were already handed off to KV.
 pub(super) const STAGED_WRITE_FORBIDDEN: &str = "transaction writes are already staged for commit";
 
-/// Error text when a transaction's commit outcome is undetermined.
-pub(super) const UNDETERMINED_COMMIT_MSG: &str = "transaction commit is undetermined";
-
 /// PostgreSQL transaction status marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TxnStateTag {
@@ -251,8 +257,8 @@ pub struct OverlayEntry {
   pub depth: u16,
   /// New value, or `None` for a delete.
   pub value: Option<Vec<u8>>,
-  /// Prewrite assertion attached to this key.
-  pub assertion: Option<Assertion>,
+  /// Prewrite precondition attached to this key.
+  pub cond: WriteCond,
 }
 
 /// Local write stack keyed by logical key in memcomparable order.
@@ -313,8 +319,16 @@ pub struct TxnOutcome {
 /// Transaction settings resolved from the session and org policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlTxnCfg {
-  /// Storage transaction configuration.
-  pub kv: TxnCfg,
+  /// Logical tenant keyspace id bound to this transaction.
+  pub keyspace_id: KeyspaceId,
+  /// Concurrency control mode (`Optimistic` or `Pessimistic`).
+  pub mode: TxnMode,
+  /// Whether one-phase commit optimizations are disabled.
+  pub forbid_one_pc: bool,
+  /// Whether async-commit optimizations are disabled.
+  pub forbid_async_commit: bool,
+  /// Replication source tag (`0` for local SQL writes).
+  pub txn_source: u64,
   /// SQL isolation level.
   pub isolation: IsolationLevel,
   /// Statement, transaction and lock deadlines.
@@ -328,7 +342,7 @@ pub struct SqlTxnCfg {
   pub snapshot_ts: Option<u64>,
   /// Session/policy `lock_timeout` in milliseconds (`0` disables the lock-wait bound).
   pub lock_wait_ms: u64,
-  /// Whether `READ COMMITTED` snapshot reads validate latest commit timestamps via `ReadMode::RcCheckTs`.
+  /// Whether `READ COMMITTED` snapshot reads validate latest commit timestamps.
   pub enable_rc_check_ts: bool,
   /// Metrics label forwarded to every KV request of this transaction.
   pub request_source: Option<LocalHipStr<'static>>,
@@ -349,7 +363,11 @@ impl SqlTxnCfg {
   #[inline]
   pub fn new() -> Self {
     Self {
-      kv: TxnCfg::new(),
+      keyspace_id: KeyspaceId::DEFAULT,
+      mode: TxnMode::Optimistic,
+      forbid_one_pc: false,
+      forbid_async_commit: false,
+      txn_source: 0,
       isolation: IsolationLevel::RepeatableRead,
       budget: TimeoutBudget::new(None, Instant::now().checked_add(DEFAULT_TXN_TIMEOUT), None),
       idle_deadline: None,
@@ -360,6 +378,13 @@ impl SqlTxnCfg {
       schema_fence: None,
       owner: None,
     }
+  }
+
+  /// Sets the logical keyspace id bound to this transaction.
+  #[inline]
+  pub const fn with_keyspace_id(mut self, keyspace_id: KeyspaceId) -> Self {
+    self.keyspace_id = keyspace_id;
+    self
   }
 
   /// Sets the durable owner identifier charged for newly created objects.
@@ -386,14 +411,14 @@ impl SqlTxnCfg {
   /// Forbids the one-phase commit fast path for write-heavy or fenced work.
   #[inline]
   pub const fn with_forbid_one_pc(mut self, forbid: bool) -> Self {
-    self.kv.forbid_one_pc = forbid;
+    self.forbid_one_pc = forbid;
     self
   }
 
   /// Forbids the async-commit fast path so multi-region writes use classic 2PC.
   #[inline]
   pub const fn with_forbid_async_commit(mut self, forbid: bool) -> Self {
-    self.kv.forbid_async_commit = forbid;
+    self.forbid_async_commit = forbid;
     self
   }
 
@@ -417,7 +442,7 @@ impl SqlTxnCfg {
   /// `txn_source & 0xFF != 0` loop filtering.
   #[inline]
   pub const fn with_txn_source(mut self, txn_source: u64) -> Self {
-    self.kv.txn_source = txn_source & 0xFF;
+    self.txn_source = txn_source & 0xFF;
     self
   }
 
@@ -445,18 +470,18 @@ impl SqlTxnCfg {
   /// Selects the pessimistic concurrency mode.
   #[inline]
   pub const fn pessimistic(mut self) -> Self {
-    self.kv.mode = TxnMode::Pessimistic;
+    self.mode = TxnMode::Pessimistic;
     self
   }
 
   /// Selects the optimistic concurrency mode.
   #[inline]
   pub const fn optimistic(mut self) -> Self {
-    self.kv.mode = TxnMode::Optimistic;
+    self.mode = TxnMode::Optimistic;
     self
   }
 
-  /// Enables `ReadMode::RcCheckTs` for `READ COMMITTED` reads.
+  /// Enables `RC` check-timestamp behavior for `READ COMMITTED` reads.
   #[inline]
   pub const fn with_rc_check_ts(mut self, enabled: bool) -> Self {
     self.enable_rc_check_ts = enabled;

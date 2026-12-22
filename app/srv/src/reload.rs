@@ -137,7 +137,7 @@ pub fn spawn_reload_watcher(stop: Shutdown, stop_tx_li: Vec<StopTx>, drain_timeo
   {
     hio::spawn_local(async move {
       loop {
-        match hio::select(hio::time::sleep(SIGNAL_POLL_INTERVAL), stop.wait()).await {
+        match hio::select(hio_exec::sleep(SIGNAL_POLL_INTERVAL), stop.wait()).await {
           hio::Either::Left(()) => match controller.poll_once(|| Ok(())) {
             ReloadOutcome::Idle => {}
             ReloadOutcome::Reloaded => break,

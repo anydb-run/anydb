@@ -12,21 +12,20 @@ use anydb_ddl::{
   GcTask,
 };
 use anydb_index::Handle;
-use anydb_kv::{GcCoordinator, KvError};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_spi::KvErr;
 use anydb_store::{TableStore, row_prefix, ssi_write_key};
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, TestResult, abort_token, advance_gc, backend, begin, drained, row_a, row_n, seed_parent,
-  table_gc_task, table_meta,
+  DB_ID, TestCluster, TestResult, abort_token, advance_gc, backend, begin, drained, row_a, row_n,
+  seed_parent, table_gc_task, table_meta,
 };
 
 #[test]
 fn table_locks_isolate_tables_instead_of_whole_shards() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let queue = DdlQueue::new(
       backend(&cluster)?,
       DEFAULT_DDL_SHARD_CNT,
@@ -74,7 +73,7 @@ fn gc_task_v7_is_big_endian_and_rejects_old_envelope() -> TestResult {
   let mut task = GcTask::new(7, 3, 90, 1024, vec![(vec![b'a'], vec![b'z'])]);
   task.drop_ts = 100;
   let raw = task.encode()?;
-  assert_eq!(raw[0], 7, "version 7 envelope");
+  assert_eq!(raw[0], 8, "version 8 envelope");
   assert_eq!(raw[4..12], 7_u64.to_be_bytes(), "big-endian task id");
   assert_eq!(GcTask::decode(&raw)?, task);
 
@@ -114,7 +113,7 @@ fn valkey_bounds_match_the_shared_biject_definition() {
 fn catalog_epoch_cache_evicts_instead_of_growing_without_bound() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     for db_id in 0..70_000_u64 {
       executor.observe_catalog_epoch(OrgId::new(1), DatabaseId::new(db_id), 7);
@@ -137,7 +136,7 @@ fn catalog_epoch_cache_evicts_instead_of_growing_without_bound() -> TestResult {
 fn dropping_a_table_removes_every_ssi_range_epoch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let catalog = Catalog::new(backend(&cluster)?)?;
@@ -170,7 +169,7 @@ fn dropping_a_table_removes_every_ssi_range_epoch() -> TestResult {
 fn dropping_a_table_purges_multiple_ssi_epoch_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let catalog = Catalog::new(backend(&cluster)?)?;
@@ -200,7 +199,7 @@ fn dropping_a_table_purges_multiple_ssi_epoch_pages() -> TestResult {
 fn large_sql_range_still_uses_range_destruction() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
     let meta = table_meta(1, 1, 1024);
     let store = TableStore::new(meta, ColId::new(1))?;
@@ -215,18 +214,17 @@ fn large_sql_range_still_uses_range_destruction() -> TestResult {
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
     let task = table_gc_task(1, 1024, 1_000);
-    queue.persist(&kv, &task, budget).await?;
-    let coordinator = GcCoordinator::new(&codec, 0);
+    queue.persist(&codec, &kv, &task, budget).await?;
     let abort = abort_token();
-    let safe = advance_gc(&cluster, &coordinator, 1_000, &abort).await?;
+    let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
     assert_eq!(
-      drained(&mut queue, &coordinator, &cluster, &kv, safe, &abort).await?,
+      drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await?,
       1
     );
     assert_eq!(
       cluster.destroy_li().len(),
       1,
-      "a range above the small-table bound uses unsafe_destroy_range"
+      "a range above the small-table bound uses delete_range"
     );
     assert!(queue.pending_li(&kv, budget).await?.is_empty());
     Ok(())
@@ -237,20 +235,19 @@ fn large_sql_range_still_uses_range_destruction() -> TestResult {
 fn gc_drain_stops_at_the_first_task_above_the_safe_point() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
     let old = table_gc_task(1, 1024, 1_000);
     let new = table_gc_task(2, 1028, 2_000);
-    queue.persist(&kv, &old, budget).await?;
-    queue.persist(&kv, &new, budget).await?;
-    let coordinator = GcCoordinator::new(&codec, 0);
+    queue.persist(&codec, &kv, &old, budget).await?;
+    queue.persist(&codec, &kv, &new, budget).await?;
     let abort = abort_token();
-    let safe = advance_gc(&cluster, &coordinator, 1_500, &abort).await?;
+    let safe = advance_gc(&cluster, &codec, 1_500, &abort).await?;
     assert_eq!(
-      drained(&mut queue, &coordinator, &cluster, &kv, safe, &abort).await?,
+      drained(&mut queue, &codec, &cluster, &kv, safe, &abort).await?,
       1
     );
     let left = queue.pending_li(&kv, budget).await?;
@@ -273,7 +270,7 @@ fn malformed_job_bytes_are_rejected() {
 fn an_expired_lease_read_propagates_instead_of_reporting_contention() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let queue = DdlQueue::new(
       backend(&cluster)?,
       DEFAULT_DDL_SHARD_CNT,
@@ -286,13 +283,19 @@ fn an_expired_lease_read_propagates_instead_of_reporting_contention() -> TestRes
       .await
       .err()
       .ok_or("a failed table lock read was swallowed as contention")?;
-    assert!(matches!(table_err, Error::Kv(KvError::Timeout(_))));
+    assert!(matches!(
+      table_err,
+      Error::Timeout(_) | Error::Kv(KvErr::LockTimeout)
+    ));
     let shard_err = queue
       .try_lease(queue.shard_of(1), expired)
       .await
       .err()
       .ok_or("a failed shard lease read was swallowed as contention")?;
-    assert!(matches!(shard_err, Error::Kv(KvError::Timeout(_))));
+    assert!(matches!(
+      shard_err,
+      Error::Timeout(_) | Error::Kv(KvErr::LockTimeout)
+    ));
     assert!(!queue.is_busy(queue.shard_of(1)));
     Ok(())
   })

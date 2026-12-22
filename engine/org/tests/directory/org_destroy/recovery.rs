@@ -4,26 +4,28 @@ use core::cell::{Cell, RefCell};
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, Tso};
-use anydb_kv::KvError;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_engine_spi::OrgDestroySpi;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvErr, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_org::{
-  DbResource, EnabledEngineSet, EngineAllocation, Error, OrgDestroyPhase, OrgDestroySpi,
-  OrgDestroyStep, OrgLoader, OrgMeta, TiKvOrgStore, db_resource_key, register_org_destroy_handler,
+  DbResource, EnabledEngineSet, EngineAllocation, Error, OrgDestroyPhase, OrgDestroyStep,
+  OrgLoader, OrgMeta, OrgStore, db_resource_key, register_org_destroy_handler,
   unregister_org_destroy_hook,
 };
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
 use super::{TestHandler, TestResult, assert_org_frozen, open_store, seed_org};
+use crate::support::fault_client::{FaultState, FaultStore};
 
 struct PgDropHandler {
-  store: TiKvOrgStore<MockTiKvClient>,
+  store: OrgStore<FaultStore>,
   fail_prepare: Cell<bool>,
   seen_cleared: RefCell<Vec<bool>>,
 }
 
 impl PgDropHandler {
-  fn new(store: TiKvOrgStore<MockTiKvClient>) -> Self {
+  fn new(store: OrgStore<FaultStore>) -> Self {
     Self {
       store,
       fail_prepare: Cell::new(false),
@@ -69,24 +71,31 @@ impl OrgDestroySpi for PgDropHandler {
   }
 }
 
-fn raw_put(cluster: &MockCluster, logical_key: &[u8], value: Vec<u8>) {
-  let codec = cluster.codec("anydb").expect("keyspace codec");
-  let physical = codec.pack_key(logical_key);
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(vec![(physical, Some(value))], start_ts, commit_ts, 0);
+async fn raw_put(cluster: &MockKvCluster, logical_key: &[u8], value: Vec<u8>) -> TestResult {
+  let kv = cluster.scoped_by_name("anydb")?;
+  kv.write_batch(
+    &[WriteItem {
+      key: logical_key.to_vec(),
+      op: WriteOp::Put(value),
+      cond: WriteCond::None,
+    }],
+    None,
+  )
+  .await?;
+  Ok(())
 }
 
 #[test]
 fn crash_after_prepare_commit_resumes_same_token_once() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let store = open_store(&cluster, &state)?;
     let org = OrgId::new(21);
     seed_org(&store, org, "retry_tx").await?;
     let handler = Rc::new(TestHandler::new(67));
-    handler.inject_after_prepare_failure_once(cluster.clone());
+    handler.inject_after_prepare_failure_once(state.clone());
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
     let err = store.delete_org(org, TimeoutBudget::empty()).await;
     assert!(
@@ -108,7 +117,7 @@ fn crash_after_prepare_commit_resumes_same_token_once() -> TestResult {
     assert!(task.step_li.is_empty(), "tokens commit with the directory");
 
     // A restarted runtime discovers and takes over the same intent.
-    let reopened = open_store(&cluster)?;
+    let reopened = open_store(&cluster, &state)?;
     assert_eq!(
       reopened.resume_org_destroy(TimeoutBudget::empty()).await?,
       1
@@ -139,8 +148,9 @@ fn crash_after_prepare_commit_resumes_same_token_once() -> TestResult {
 fn directory_transaction_failure_finishes_on_resume_without_delete_command() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let store = open_store(&cluster, &state)?;
     let org = OrgId::new(22);
     seed_org(&store, org, "dir_fail").await?;
     let handler = Rc::new(TestHandler::new(71));
@@ -149,7 +159,7 @@ fn directory_transaction_failure_finishes_on_resume_without_delete_command() -> 
     store
       .mark_org_destroy_dbs_cleared(org, TimeoutBudget::empty())
       .await?;
-    cluster.inject_prewrite_error(KvError::DataNotReady);
+    state.inject_next_commit_err(KvErr::Unavailable("simulated data not ready".into()));
     assert!(store.delete_org(org, TimeoutBudget::empty()).await.is_err());
     let task = store
       .get_org_destroy_task(org, TimeoutBudget::empty())
@@ -163,7 +173,7 @@ fn directory_transaction_failure_finishes_on_resume_without_delete_command() -> 
     assert!(store.get_org(org, TimeoutBudget::empty()).await?.is_some());
     assert_eq!(handler.prepare_cnt.get(), 1);
 
-    let reopened = open_store(&cluster)?;
+    let reopened = open_store(&cluster, &state)?;
     assert_eq!(
       reopened.resume_org_destroy(TimeoutBudget::empty()).await?,
       1
@@ -186,8 +196,9 @@ fn directory_transaction_failure_finishes_on_resume_without_delete_command() -> 
 fn crash_after_directory_delete_finishes_on_restart() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let store = open_store(&cluster, &state)?;
     let org = OrgId::new(23);
     seed_org(&store, org, "retry_finish").await?;
     let handler = Rc::new(TestHandler::new(12));
@@ -206,7 +217,7 @@ fn crash_after_directory_delete_finishes_on_restart() -> TestResult {
       .expect("directory-deleted task awaits cleanup");
     assert_eq!(task.phase, OrgDestroyPhase::DirectoryDeleted);
     handler.fail_finish.set(false);
-    let reopened = open_store(&cluster)?;
+    let reopened = open_store(&cluster, &state)?;
     assert_eq!(
       reopened.resume_org_destroy(TimeoutBudget::empty()).await?,
       1
@@ -228,13 +239,14 @@ fn crash_after_directory_delete_finishes_on_restart() -> TestResult {
 fn crash_after_reclaim_before_task_delete_resumes_idempotently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let store = open_store(&cluster, &state)?;
     let org = OrgId::new(24);
     seed_org(&store, org, "progress_rest").await?;
     let handler = Rc::new(TestHandler::new(81));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
-    handler.inject_delete_failure_once(cluster.clone());
+    handler.inject_delete_failure_once(state.clone());
     assert!(store.delete_org(org, TimeoutBudget::empty()).await.is_err());
     assert_eq!(handler.finish_li.borrow().as_slice(), &[(org, 81)]);
     let task = store
@@ -242,7 +254,7 @@ fn crash_after_reclaim_before_task_delete_resumes_idempotently() -> TestResult {
       .await?
       .expect("completed cleanup keeps its task until the delete commits");
     assert_eq!(task.phase, OrgDestroyPhase::DirectoryDeleted);
-    let reopened = open_store(&cluster)?;
+    let reopened = open_store(&cluster, &state)?;
     assert_eq!(
       reopened.resume_org_destroy(TimeoutBudget::empty()).await?,
       1
@@ -267,8 +279,9 @@ fn crash_after_reclaim_before_task_delete_resumes_idempotently() -> TestResult {
 fn multi_engine_task_delete_failure_keeps_progress_and_retries_idempotently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let store = open_store(&cluster, &state)?;
     let org = OrgId::new(25);
     seed_org(&store, org, "multi_engine").await?;
     store
@@ -279,7 +292,7 @@ fn multi_engine_task_delete_failure_keeps_progress_and_retries_idempotently() ->
       .await?;
     let pg = Rc::new(TestHandler::new(71));
     let valkey = Rc::new(TestHandler::new(72));
-    pg.inject_delete_failure_once(cluster.clone());
+    pg.inject_delete_failure_once(state);
     register_org_destroy_handler(EngineKind::Pg, Rc::clone(&pg));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&valkey));
     let err = store.delete_org(org, TimeoutBudget::empty()).await;
@@ -329,8 +342,8 @@ fn multi_engine_task_delete_failure_keeps_progress_and_retries_idempotently() ->
 fn incomplete_manifest_keeps_org_frozen_and_pending() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let store = open_store(&cluster, &FaultState::new())?;
     let org = OrgId::new(31);
     seed_org(&store, org, "incomplete").await?;
     let resource = DbResource {
@@ -346,7 +359,8 @@ fn incomplete_manifest_keeps_org_frozen_and_pending() -> TestResult {
       &cluster,
       &db_resource_key(org, DatabaseId::new(9)),
       resource.encode()?,
-    );
+    )
+    .await?;
     let handler = Rc::new(TestHandler::new(91));
     register_org_destroy_handler(EngineKind::Pg, Rc::clone(&handler));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
@@ -391,8 +405,8 @@ fn incomplete_manifest_keeps_org_frozen_and_pending() -> TestResult {
 fn direct_delete_org_runs_pg_database_cleanup_before_success() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let store = open_store(&cluster, &FaultState::new())?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(27);
     seed_org(&store, org, "pg_direct").await?;
@@ -424,8 +438,8 @@ fn direct_delete_org_runs_pg_database_cleanup_before_success() -> TestResult {
 fn direct_delete_org_pg_failure_blocks_same_name_reuse_until_resume() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let store = open_store(&cluster, &FaultState::new())?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(28);
     seed_org(&store, org, "reused").await?;

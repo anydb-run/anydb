@@ -19,10 +19,9 @@ use anydb_cdc::{
 use hio::{
   IoResult,
   rt::tuning::{CORE_NOTIFIED, CORE_RUNNING, CORE_SLEEPING, CoreState},
-  r#trait::RemoteWake,
 };
 use hio_mesh::MeshError;
-use hio_trait::CoreId;
+use hio_trait::{CoreId, RemoteWake};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -686,4 +685,3 @@ fn intake_channel_keeps_every_multi_producer_event() -> TestResult {
   assert!(!router.has_pending());
   Ok(())
 }
-

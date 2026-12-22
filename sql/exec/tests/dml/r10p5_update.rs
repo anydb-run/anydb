@@ -55,7 +55,7 @@ fn seq_plus(delta: i64) -> ScalarExpr {
 fn r10p5_cross_partition_update_keeps_parent_column_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let p1_meta = child_meta(
       2048,
@@ -129,7 +129,7 @@ fn r10p5_cross_partition_update_keeps_parent_column_order() -> TestResult {
         fence: SchemaFence::from_meta(meta),
       }))
     });
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(exec.affected_cnt(), 1);
     let mut guard = txn.lock().await;
@@ -163,7 +163,7 @@ fn r10p5_repeated_update_from_hit_skips_before_reevaluation() -> TestResult {
   use anydb_exec::BeforeOutcome;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let start = i64::MAX - 10_000;
@@ -203,7 +203,7 @@ fn r10p5_repeated_update_from_hit_skips_before_reevaluation() -> TestResult {
       hook_cnt.set(hook_cnt.get().saturating_add(1));
       Ok(BeforeOutcome::Keep)
     });
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(exec.affected_cnt(), 1);
     assert_eq!(before_cnt.get(), 1, "the repeated hit must skip row hooks");

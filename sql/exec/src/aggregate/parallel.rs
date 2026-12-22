@@ -1,5 +1,5 @@
 /// Folds a whole batch on the calling core, checking cancellation per row.
-pub(crate) fn fold_chunk_for_parallel<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn fold_chunk_for_parallel<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg_li: &[AggSpec],
   set: &[usize],
   table: &mut GroupTable,

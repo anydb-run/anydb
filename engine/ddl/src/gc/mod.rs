@@ -1,4 +1,4 @@
-//! Range GC gated behind the PD 9 transaction safe point.
+//! Range GC gated behind keyspace transaction safe points.
 //!
 //! A `TRUNCATE` or `DROP` only records the ranges that became unreachable and
 //! returns; no SST is touched. [`GcQueue`] is stateless: it pages directly
@@ -11,29 +11,28 @@
 use std::time::Instant;
 
 use anydb_base::{
-  KeyspaceSlot, TSO_LOGICAL_BIT, TimeoutBudget, is_valid_phys_extent_range, next_key, strinc,
+  KeyspaceCodec, KeyspaceSlot, TSO_LOGICAL_BIT, TimeoutBudget, is_valid_phys_extent_range,
+  next_key, strinc,
 };
 use anydb_catalog::{
-  FIRST_USER_PHYS_TABLE_ID, SYS_GC_LEASE_TABLE, commit_mutation_li, commit_mutation_li_at,
-  gc_task_done_key, gc_task_final_prefix, gc_task_key, gc_task_open_key, gc_task_open_prefix,
-  gc_task_quarantine_prefix, is_cas_conflict,
+  CatalogMutation, FIRST_USER_PHYS_TABLE_ID, gc_task_done_key, gc_task_final_prefix, gc_task_key,
+  gc_task_open_key, gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict,
 };
-use anydb_kv::{
-  GcBarrier, GcCoordinator, GcLeaseStamp, GcLockProof, GcPd, GcSafePointAdvance, GcState, GetReq,
-  KvClient, KvError, MutationEntry, ReadMode, ScanReq, TxnSafePointAdvance,
-};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use log::warn;
 
-use crate::error::{Error, Result};
+use crate::error::{
+  Error, Result, budget_deadline, commit_ddl_mutations, commit_ddl_txn_mutations, hlc_to_tso_u64,
+};
 
 mod advance;
 mod drain;
 mod lock;
 mod task;
 mod usage;
+pub use lock::{GcBound, GcLeaseStamp, SafePointPlane, SafePointSet};
 pub use task::{GcPrefix, GcTask, GcTaskCtx, ValkeyGcTarget};
 
 /// One half-open logical range.
@@ -43,96 +42,79 @@ pub type GcRange = (Vec<u8>, Vec<u8>);
 ///
 /// A runtime owns one target per enabled slot, so a task's persisted keyspace
 /// selects its backend instead of the loop variable that happened to scan the
-/// row. The coordinator is bound to the same backend keyspace, which keeps the
-/// destroy choke point consistent with the routing identity.
-pub struct GcTarget<'a, B: KvClient> {
+/// row.
+pub struct GcTarget<'a, B: KvStore> {
   /// Slot of the target keyspace.
   pub slot: KeyspaceSlot,
+  /// Keyspace codec bound to that slot.
+  pub keyspace: KeyspaceCodec,
   /// Backend bound to that slot.
   pub backend: &'a B,
-  /// Coordinator bound to the backend keyspace.
-  pub coordinator: GcCoordinator,
 }
 
-impl<'a, B: KvClient> GcTarget<'a, B> {
-  /// Builds the target of one slot from its backend.
-  pub fn new(slot: KeyspaceSlot, backend: &'a B) -> Self {
+impl<'a, B: KvStore> GcTarget<'a, B> {
+  /// Builds the target of one slot from its keyspace codec and backend.
+  pub fn new(slot: KeyspaceSlot, keyspace: KeyspaceCodec, backend: &'a B) -> Self {
     Self {
       slot,
+      keyspace,
       backend,
-      coordinator: GcCoordinator::new(backend.keyspace(), SYS_GC_LEASE_TABLE),
     }
   }
 
   /// Whether a task stamped with a routing identity belongs to this target.
   fn matches(&self, task: &GcTask) -> bool {
-    self.backend.keyspace().id().get() == task.keyspace_id && self.slot == task.slot
+    self.keyspace.id().get() == task.keyspace_id && self.slot == task.slot
   }
 }
 
-/// Single-keyspace drain handle that never consults a PD control plane.
-///
-/// [`GcQueue::drain`] keeps the pre-routing entry point for callers that own
-/// exactly one keyspace; it only retires tasks that belong to the scanning
-/// keyspace, so every one of its tasks is gated by the caller supplied bound
-/// and this handle is never reached.
-struct NoGcPd;
+/// Single-keyspace drain handle that rejects cross-keyspace safe-point lookups.
+pub(crate) struct NoSafePoint;
 
-impl GcPd for NoGcPd {
-  async fn get_gc_state(&self, _keyspace_id: u32) -> anydb_kv::KvResult<GcState> {
-    Err(no_routed_pd())
+impl SafePointPlane for NoSafePoint {
+  fn gc_bound(&self, _keyspace_id: u32) -> Result<GcBound> {
+    Err(anydb_cdc::Error::SafePointMismatch.into())
   }
 
-  async fn advance_txn_safe_point(
-    &self,
-    _keyspace_id: u32,
-    _target: u64,
-  ) -> anydb_kv::KvResult<TxnSafePointAdvance> {
-    Err(no_routed_pd())
+  fn advance_txn_safe_point(&self, _keyspace_id: u32, _target: u64, _now: Instant) -> Result<u64> {
+    Err(anydb_cdc::Error::SafePointMismatch.into())
   }
 
-  async fn advance_gc_safe_point(
-    &self,
-    _keyspace_id: u32,
-    _target: u64,
-  ) -> anydb_kv::KvResult<GcSafePointAdvance> {
-    Err(no_routed_pd())
+  fn advance_gc_safe_point(&self, _keyspace_id: u32, _target: u64, _now: Instant) -> Result<u64> {
+    Err(anydb_cdc::Error::SafePointMismatch.into())
   }
 
-  async fn set_gc_barrier(
+  fn set_barrier(
     &self,
     _keyspace_id: u32,
     _barrier_id: &str,
     _barrier_ts: u64,
-    _ttl_second: i64,
-  ) -> anydb_kv::KvResult<GcBarrier> {
-    Err(no_routed_pd())
+    _ttl_s: i64,
+    _now: Instant,
+  ) -> Result<u64> {
+    Err(anydb_cdc::Error::SafePointMismatch.into())
   }
 
-  async fn delete_gc_barrier(
+  fn delete_barrier(
     &self,
     _keyspace_id: u32,
     _barrier_id: &str,
-  ) -> anydb_kv::KvResult<()> {
-    Err(no_routed_pd())
+    _now: Instant,
+  ) -> Result<Option<u64>> {
+    Err(anydb_cdc::Error::SafePointMismatch.into())
   }
 }
 
-/// Error returned when a single-keyspace drain reaches a routed lookup.
-fn no_routed_pd() -> KvError {
-  KvError::RegionError("single-keyspace drain has no routed PD")
-}
-
-/// Targets and PD handle of one routed drain pass.
+/// Targets and safe-point plane of one routed drain pass.
 ///
-/// Keeping the owned keyspace list beside the PD handle that answers its safe
-/// points makes every drain pass explicit about both halves of the routing
+/// Keeping the owned keyspace list beside the safe-point plane that answers its
+/// safe points makes every drain pass explicit about both halves of the routing
 /// identity.
-pub struct GcRoute<'a, B: KvClient, P: GcPd> {
+pub struct GcRoute<'a, B: KvStore, P: SafePointPlane> {
   /// Keyspaces this runtime owns.
   pub target_li: &'a [GcTarget<'a, B>],
   /// GC control plane that owns every keyspace safe point.
-  pub pd: &'a P,
+  pub safe_point: &'a P,
 }
 
 /// Range `[b't' || encode_i64(table_id), table_end(table_id))` of one table.
@@ -162,7 +144,7 @@ pub fn physical_range_li(phys_table_id: i64) -> Vec<GcRange> {
   vec![table_range(phys_table_id)]
 }
 
-/// Validates a logical range before it can reach `unsafe_destroy_range`.
+/// Validates a logical range before it can reach `delete_range`.
 pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Result<()> {
   if start.is_empty() || end.is_empty() || start >= end {
     return Err(Error::UnsafeRange("range must be a non-empty interval"));
@@ -198,11 +180,11 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
 pub(super) const GC_TASK_PAGE: u32 = 256;
 /// Payload of one GC task completion marker row.
 const GC_TASK_DONE_VALUE: u8 = 1;
+
 /// Rejects a task whose ranges escape its verified safe prefix.
 ///
 /// A SQL task may destroy sub-ranges of its own physical table. A Valkey task
-/// must cover exactly one container version interval, because that is the only
-/// shape the storage layer accepts for `unsafe_destroy_range`.
+/// must cover exactly one container version interval.
 fn validate_task(task: &GcTask) -> Result<()> {
   if task.keyspace_id == 0 {
     return Err(Error::InvalidJob("GC task has no keyspace identity"));
@@ -269,7 +251,6 @@ fn validate_task(task: &GcTask) -> Result<()> {
 pub struct GcQueue {
   last_safe_point: u64,
   last_txn_safe_point: u64,
-  last_lock_proof: Option<GcLockProof>,
 }
 
 impl GcQueue {
@@ -284,35 +265,36 @@ impl GcQueue {
     self.last_safe_point
   }
 
-  /// Latest approved transaction safe point observed during `advance_and_drain`
-  /// or `advance_and_resolve_with_lease`.
+  /// Latest approved transaction safe point observed during `advance_and_drain`.
   #[inline]
   pub const fn last_txn_safe_point(&self) -> u64 {
     self.last_txn_safe_point
   }
 
-  /// Latest verified lock-resolution completion proof produced by this queue.
-  #[inline]
-  pub fn last_lock_proof(&self) -> Option<&GcLockProof> {
-    self.last_lock_proof.as_ref()
-  }
-
   /// Reads every durable task, repairing open tasks left by a crashed writer.
-  pub async fn load<B: KvClient>(&mut self, backend: &B, budget: TimeoutBudget) -> Result<usize> {
+  pub async fn load<B: KvStore>(&mut self, backend: &B, budget: TimeoutBudget) -> Result<usize> {
     let task_li = self.pending_li(backend, budget).await?;
     Ok(task_li.len())
   }
 
   /// Pages through every durable task.
-  pub async fn pending_li<B: KvClient>(
+  pub async fn pending_li<B: KvStore>(
     &self,
     backend: &B,
     budget: TimeoutBudget,
   ) -> Result<Vec<GcTask>> {
-    let mut out = Vec::new();
-    // One TSO pins every page of the listing to the same snapshot, so a task
-    // committed between two pages cannot be skipped by the cursor.
-    let ts = backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    // One transaction pins every page of the listing to the same snapshot, so
+    // a task committed between two pages cannot be skipped by the cursor.
+    let txn = backend.begin(deadline).await?;
+    let ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let mut raw_li = Vec::new();
     for (begin, open) in [
       (gc_task_final_prefix(), false),
       (gc_task_open_prefix(), true),
@@ -321,42 +303,25 @@ impl GcQueue {
       let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
       let mut cursor = begin;
       loop {
-        let pair_li = backend
-          .scan(ScanReq {
-            begin: cursor.clone(),
-            end: end.clone(),
-            limit: GC_TASK_PAGE,
-            ts,
-            mode: ReadMode::Leader,
-            busy_threshold_ms: 0,
-            not_fill_cache: true,
-            request_source: crate::INTERNAL_DDL_SOURCE,
-            budget,
-            now: Instant::now(),
-          })
-          .await?;
-        let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+        let pair_li = match txn
+          .scan(
+            &KeyRange::forward(cursor.clone(), end.clone(), GC_TASK_PAGE as usize),
+            deadline,
+          )
+          .await
+        {
+          Ok(pair_li) => pair_li,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err.into());
+          }
+        };
+        let Some(last) = pair_li.last().map(|pair| pair.key.clone()) else {
           break;
         };
         let full_page = pair_li.len() == GC_TASK_PAGE as usize;
-        for (_, raw) in pair_li {
-          match GcTask::decode(&raw) {
-            Ok(task) => {
-              let task = if open && !task.is_finalised() {
-                match Self::repair_at(backend, task, ts, budget).await {
-                  Ok(task) => task,
-                  // Another node finalised or drained the row between the scan
-                  // and the repair; never resurrect it from this stale view.
-                  Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
-                  Err(err) => return Err(err),
-                }
-              } else {
-                task
-              };
-              out.push(task);
-            }
-            Err(err) => warn!("skipping malformed SYS_GC_TASK row: {err}"),
-          }
+        for pair in pair_li {
+          raw_li.push((open, pair.val));
         }
         if !full_page {
           break;
@@ -367,18 +332,41 @@ impl GcQueue {
         }
       }
     }
+    let _ = txn.rollback().await;
+
+    let mut out = Vec::with_capacity(raw_li.len());
+    for (open, raw) in raw_li {
+      match GcTask::decode(&raw) {
+        Ok(task) => {
+          let task = if open && !task.is_finalised() {
+            match Self::repair_at(backend, task, ts, budget).await {
+              Ok(task) => task,
+              // Another node finalised or drained the row between the scan
+              // and the repair; never resurrect it from this stale view.
+              Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
+              Err(err) => return Err(err),
+            }
+          } else {
+            task
+          };
+          out.push(task);
+        }
+        Err(err) => warn!("skipping malformed SYS_GC_TASK row: {err}"),
+      }
+    }
     Ok(out)
   }
 
   /// Persists one task row with a fresh transaction.
-  pub async fn persist<B: KvClient>(
+  pub async fn persist<B: KvStore>(
     &self,
+    keyspace: &KeyspaceCodec,
     backend: &B,
     task: &GcTask,
     budget: TimeoutBudget,
   ) -> Result<()> {
     let mut stamped = task.clone();
-    stamped.stamp_keyspace(backend.keyspace(), stamped.slot);
+    stamped.stamp_keyspace(keyspace, stamped.slot);
     validate_task(&stamped)?;
     let key = if stamped.is_finalised() {
       gc_task_key(
@@ -390,12 +378,10 @@ impl GcQueue {
     } else {
       gc_task_open_key(stamped.keyspace_id, stamped.org_id, stamped.task_id)
     };
-    commit_mutation_li(
+    commit_ddl_mutations(
       backend,
-      vec![MutationEntry::put(&key, &stamped.encode()?)],
-      &key,
+      vec![CatalogMutation::put(&key, &stamped.encode()?)],
       budget,
-      "internal_ddl",
     )
     .await?;
     Ok(())
@@ -403,11 +389,11 @@ impl GcQueue {
 
   /// Finalises one open task without resurrecting a destroyed row.
   ///
-  /// The existence check and the atomic key switch share one `start_ts`, so a
+  /// The existence check and the atomic key switch share one transaction, so a
   /// slow DDL writer whose task was already repaired and drained by another
   /// node cannot put the row back. The completion marker keeps a repeated
   /// finalisation idempotent after the open row is gone.
-  pub async fn finalise<B: KvClient>(
+  pub async fn finalise<B: KvStore>(
     &self,
     backend: &B,
     task: &GcTask,
@@ -423,34 +409,53 @@ impl GcQueue {
     let open_key = gc_task_open_key(keyspace_id, task.org_id, task.task_id);
     let done_key = gc_task_done_key(keyspace_id, task.org_id, task.task_id);
     let lookup_final_key = gc_task_key(keyspace_id, task.drop_ts, task.org_id, task.task_id);
-    let start_ts = backend.tso().await?;
-    let mut raw_li = backend
-      .get(GetReq {
-        key_li: vec![open_key.clone(), done_key.clone(), lookup_final_key],
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter();
+    let deadline = budget_deadline(budget)?;
+    let txn = backend.begin(deadline).await?;
+    let mut raw_li = match txn
+      .batch_get(
+        &[
+          open_key.as_slice(),
+          done_key.as_slice(),
+          lookup_final_key.as_slice(),
+        ],
+        deadline,
+      )
+      .await
+    {
+      Ok(raw_li) => raw_li.into_iter(),
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err.into());
+      }
+    };
     let open_raw = raw_li.next().flatten();
     let done_raw = raw_li.next().flatten();
     let final_raw = raw_li.next().flatten();
     if done_raw.is_some() || final_raw.is_some() {
+      let _ = txn.rollback().await;
       return Ok(());
     }
     let Some(raw) = open_raw else {
+      let _ = txn.rollback().await;
       return Err(Error::InvalidJob("GC task disappeared before finalisation"));
     };
-    let current = GcTask::decode(&raw)?;
+    let current = match GcTask::decode(&raw) {
+      Ok(current) => current,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     if current.is_finalised() {
+      let _ = txn.rollback().await;
       return Ok(());
     }
     let mut finalised = current;
     finalised.drop_ts = task.drop_ts.max(finalised.drop_start_ts);
-    validate_task(&finalised)?;
+    if let Err(err) = validate_task(&finalised) {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
     let final_key = gc_task_key(
       finalised.keyspace_id,
       finalised.drop_ts,
@@ -458,49 +463,75 @@ impl GcQueue {
       finalised.task_id,
     );
     let done_key = gc_task_done_key(finalised.keyspace_id, finalised.org_id, finalised.task_id);
-    commit_mutation_li_at(
+    let encoded = match finalised.encode() {
+      Ok(encoded) => encoded,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    commit_ddl_txn_mutations(
       backend,
-      start_ts,
+      txn,
       vec![
-        MutationEntry::delete(&open_key).with_assertion(Assertion::Exist),
-        MutationEntry::put(&final_key, &finalised.encode()?).with_assertion(Assertion::NotExist),
-        MutationEntry::put(&done_key, &[GC_TASK_DONE_VALUE]).with_assertion(Assertion::NotExist),
+        CatalogMutation::delete(&open_key).with_cond(WriteCond::IfPresent),
+        CatalogMutation::put(&final_key, &encoded).with_cond(WriteCond::IfAbsent),
+        CatalogMutation::put(&done_key, &[GC_TASK_DONE_VALUE]).with_cond(WriteCond::IfAbsent),
       ],
-      &open_key,
       budget,
-      "internal_ddl",
     )
     .await?;
     Ok(())
   }
 
-  /// Finalises an open task that the caller observed at `start_ts`.
+  /// Finalises an open task observed by an earlier scan at `observed_ts`.
   ///
-  /// The scan that produced `task` ran at `start_ts`, so committing at the same
-  /// timestamp validates existence and atomically moves the open row into the
-  /// finalised queue with a completion marker.
-  async fn repair_at<B: KvClient>(
+  /// Preconditions (`IfPresent` on `open_key`, `IfAbsent` on `final_key` and
+  /// `done_key`) guarantee that a row repaired or drained concurrently cannot be
+  /// resurrected.
+  async fn repair_at<B: KvStore>(
     backend: &B,
     mut task: GcTask,
-    start_ts: u64,
+    observed_ts: u64,
     budget: TimeoutBudget,
   ) -> Result<GcTask> {
-    task.drop_ts = task.drop_ts.max(task.drop_start_ts).max(start_ts);
-    validate_task(&task)?;
+    let deadline = budget_deadline(budget)?;
+    let txn = backend.begin(deadline).await?;
+    let start_ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    task.drop_ts = task
+      .drop_ts
+      .max(task.drop_start_ts)
+      .max(observed_ts)
+      .max(start_ts);
+    if let Err(err) = validate_task(&task) {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
     let open_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let final_key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
     let done_key = gc_task_done_key(task.keyspace_id, task.org_id, task.task_id);
-    commit_mutation_li_at(
+    let encoded = match task.encode() {
+      Ok(encoded) => encoded,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    commit_ddl_txn_mutations(
       backend,
-      start_ts,
+      txn,
       vec![
-        MutationEntry::delete(&open_key).with_assertion(Assertion::Exist),
-        MutationEntry::put(&final_key, &task.encode()?).with_assertion(Assertion::NotExist),
-        MutationEntry::put(&done_key, &[GC_TASK_DONE_VALUE]).with_assertion(Assertion::NotExist),
+        CatalogMutation::delete(&open_key).with_cond(WriteCond::IfPresent),
+        CatalogMutation::put(&final_key, &encoded).with_cond(WriteCond::IfAbsent),
+        CatalogMutation::put(&done_key, &[GC_TASK_DONE_VALUE]).with_cond(WriteCond::IfAbsent),
       ],
-      &open_key,
       budget,
-      "internal_ddl",
     )
     .await?;
     Ok(task)
@@ -546,7 +577,7 @@ pub struct GcAdvance {
 impl GcAdvance {
   /// Safe point this tick may advance to.
   ///
-  /// Both boundaries are TiKV TSO values. The result never exceeds
+  /// Both boundaries are TSO values. The result never exceeds
   /// `now - gc_life_time_ms` and never exceeds the oldest live transaction
   /// start timestamp. Idle nodes report zero and are filtered by
   /// [`GcQueue::oldest_active_start_ts`], so a cluster without in-flight

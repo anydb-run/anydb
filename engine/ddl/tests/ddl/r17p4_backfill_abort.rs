@@ -2,18 +2,19 @@
 //! preserves diagnostics, keeps original row `xmin`, and distinguishes real NULLs
 //! from missing columns.
 
-use std::time::Instant;
-
 use anydb_base::{ColId, OwnedDatum, SqlDiag, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, SchemaState};
 use anydb_ddl::{BackfillDiag, DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error as DdlError};
 use anydb_index::Handle;
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::MockCluster;
-use anydb_store::{RowKeyAad, TableStore};
+use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_store::TableStore;
+use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
 
-use crate::common::{TestResult, abort_token, backend, begin, call, row_n, seed_parent, table_meta};
+use crate::common::{
+  ConflictOnceStore, TestCluster, TestResult, abort_token, backend, begin, call, row_n,
+  seed_parent, table_meta,
+};
 
 const SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
 
@@ -29,32 +30,20 @@ fn overflow_err() -> DdlError {
 }
 
 async fn raw_has_col_li(
-  cluster: &MockCluster,
+  cluster: &TestCluster,
   store: &TableStore,
   col_id: ColId,
 ) -> TestResult<Vec<(bool, u32)>> {
   let kv = backend(cluster)?;
-  let keyspace_id = kv.keyspace().id();
-  let ts = kv.tso().await?;
+  let keyspace_id = kv.codec().id();
   let span = store.row_range().to_kv_bounds();
   let pair_li = kv
-    .scan(ScanReq {
-      begin: span.0,
-      end: span.1,
-      limit: 64,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: "test_raw".into(),
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-    })
+    .scan(&KeyRange::forward(span.0, span.1, 64), None, None)
     .await?;
   let mut out = Vec::with_capacity(pair_li.len());
-  for (key, raw) in pair_li {
-    let aad = RowKeyAad::new(keyspace_id, &key);
-    let prepared = store.prepare_row(&raw, aad)?;
+  for pair in pair_li {
+    let aad = RowKeyAad::new(keyspace_id, &pair.key);
+    let prepared = store.prepare_row(&pair.val, aad)?;
     out.push((prepared.has_col(col_id)?, prepared.xmin()));
   }
   Ok(out)
@@ -71,7 +60,7 @@ fn backfill_aborts_failing_page_without_writing_column() -> TestResult {
       (103_u64, 12_288_i64, 2_usize, vec![false, false, false, false]),
       (104_u64, 13_312_i64, 3_usize, vec![true, true, true, false]),
     ] {
-      let cluster = MockCluster::new();
+      let cluster = TestCluster::new();
       seed_parent(&cluster, 1).await?;
       let meta = table_meta(1, table_id, phys);
       let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -123,7 +112,7 @@ fn backfill_aborts_failing_page_without_writing_column() -> TestResult {
 fn backfill_async_passes_row_and_keeps_real_null_distinct() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 105, 14_336);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -134,7 +123,8 @@ fn backfill_async_passes_row_and_keeps_real_null_distinct() -> TestResult {
     txn.commit().await?;
 
     let abort = abort_token();
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let conflict_store = ConflictOnceStore::new_disarmed(backend(&cluster)?);
+    let executor = DdlExecutor::new(conflict_store.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let col = ColumnMeta::new(ColId::new(3), "v", SqlType::Int4);
     let report = executor
@@ -159,7 +149,7 @@ fn backfill_async_passes_row_and_keeps_real_null_distinct() -> TestResult {
     txn.commit().await?;
 
     let mut seen_ids = Vec::new();
-    cluster.inject_prewrite_conflict();
+    conflict_store.arm();
     let scanned = executor
       .run_backfill_async(&job, 2, call(&abort), |_idx, row| {
         let id = match row.iter().find(|(cid, _)| *cid == ColId::new(1)) {

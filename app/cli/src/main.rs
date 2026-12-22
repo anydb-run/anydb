@@ -17,7 +17,7 @@ async fn main() -> ExitCode {
   let mut out = BufWriter::new(stdout.lock());
   let result = anydb_cli::run(&matches, &mut out).await;
   let _ = out.flush();
-  let code = match result {
+  match result {
     Ok(()) => ExitCode::SUCCESS,
     Err(error) => {
       let mut err = io::stderr();
@@ -30,8 +30,5 @@ async fn main() -> ExitCode {
       }
       ExitCode::FAILURE
     }
-  };
-  // Release pooled HTTP connections while thread-local state is still alive.
-  hio_req::clear_default_client();
-  code
+  }
 }

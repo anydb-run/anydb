@@ -19,7 +19,7 @@ fn is_nextval_default(expr: &str) -> bool {
 ///
 /// A host without sequence services is an error: the stored `nextval(...)`
 /// expression text must never become a column value.
-async fn eval_default_nextval_li<B: KvClient, H: DmlHostSpi<B>>(
+async fn eval_default_nextval_li<B: KvStore, H: DmlHostSpi<B>>(
   entry_li: &[DefaultNextvalSlot],
   full_row: &mut DataRow,
   host: &mut H,
@@ -57,7 +57,7 @@ pub const fn defer_auto_id_default() -> bool {
 /// consistent with the rest of the statement. Every other stored default is
 /// used verbatim, and the result follows the same column coercion as an
 /// explicit write.
-pub(crate) async fn eval_default_cell<B: KvClient, H: DmlHostSpi<B>>(
+pub(crate) async fn eval_default_cell<B: KvStore, H: DmlHostSpi<B>>(
   host: &mut H,
   store: &TableStore,
   col_id: ColId,
@@ -163,7 +163,7 @@ fn append_sys_col(
 /// System columns are appended after the user columns on each side, and the
 /// `FROM`/`USING` columns follow them on the implicit side, matching the slot
 /// layout the binder assigned to the projection items.
-async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   out: &mut Vec<DataRow>,
   returning: Option<&ReturningSpec>,
   old_row: &[OwnedDatum],
@@ -222,7 +222,7 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Evaluates one scalar expression with sequence and advisory replays.
-pub(crate) async fn eval_expr_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) async fn eval_expr_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   ctx: &mut ExecContext<D, P, B>,
   expr: &ScalarExpr,
   row: &[OwnedDatum],
@@ -231,7 +231,7 @@ pub(crate) async fn eval_expr_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>
 }
 
 /// Evaluates one predicate with sequence and advisory replays.
-pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   ctx: &mut ExecContext<D, P, B>,
   pred: &Predicate,
   row: &[OwnedDatum],
@@ -240,7 +240,7 @@ pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>
 }
 
 /// Allocates and caches the transaction's durable 32-bit write xid.
-pub(crate) async fn ensure_txn_xid<B: KvClient>(txn: &mut SqlTxn<B>) -> Result<u32> {
+pub(crate) async fn ensure_txn_xid<B: KvStore>(txn: &mut SqlTxn<B>) -> Result<u32> {
   txn.ensure_write_xid().await.map_err(Error::from)
 }
 
@@ -383,7 +383,7 @@ impl DmlSourceState {
   ///
   /// Returns `None` once the input ends or `limit` rows were consumed, where
   /// a row counts as scanned before any target lookup or write.
-  pub(crate) async fn next_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn next_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     input: &mut PhysExec<B>,
     limit: Option<u64>,
@@ -446,7 +446,7 @@ struct DmlLockCandidate {
 }
 
 /// Locates the physical store and handle of one scanned source row.
-fn prepare_dml_candidate<B: KvClient, H: DmlHostSpi<B>>(
+fn prepare_dml_candidate<B: KvStore, H: DmlHostSpi<B>>(
   host: &H,
   event: DmlEvent,
   store: &TableStore,
@@ -491,7 +491,7 @@ async fn lock_dml_key_li<D, P, B>(
 where
   D: SqlDialect,
   P: SysViewHostSpi,
-  B: KvClient,
+  B: KvStore,
 {
   if key_li.is_empty() {
     return Ok(Vec::new());
@@ -545,7 +545,7 @@ pub(crate) async fn lock_dml_batch<D, P, B, H>(
 where
   D: SqlDialect,
   P: SysViewHostSpi,
-  B: KvClient,
+  B: KvStore,
   H: DmlHostSpi<B>,
 {
   let DmlLockBatchReq {
@@ -582,7 +582,7 @@ where
   for ((candidate, key), raw) in candidate_li.into_iter().zip(&key_li).zip(raw_li) {
     let fresh = raw
       .map(|raw| {
-        let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
+        let aad = anydb_tuple::RowKeyAad::new(keyspace_id, key);
         match &candidate.target {
           Some(target) => fresh_from_raw(&target.store, raw, &target.store.full_projection(), aad),
           None => fresh_from_raw(store, raw, &default_full, aad),
@@ -623,7 +623,7 @@ where
             store,
             raw,
             &default_full,
-            anydb_store::RowKeyAad::new(keyspace_id, key),
+            anydb_tuple::RowKeyAad::new(keyspace_id, key),
           )
         })
         .transpose()?;
@@ -662,7 +662,7 @@ struct ReplaceSpec<'a> {
 /// columns over that payload, so a projection narrower than the table never
 /// falls back to the catalog default for an untouched column. Returns the
 /// stored handle, or `None` when the row no longer exists.
-async fn replace_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn replace_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   spec: &ReplaceSpec<'_>,
   txn: &mut SqlTxn<B>,
   old_handle: &Handle,

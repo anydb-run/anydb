@@ -1,7 +1,7 @@
 //! Membership, override entry and delta broadcast types.
 
-use anydb_cluster_hash::{NodeId, ShardId};
 use anydb_obj_api::Epoch;
+use memento_hash::{NodeId, ShardId};
 use serde::{Deserialize, Serialize};
 
 mod epoch_serde {
@@ -14,6 +14,32 @@ mod epoch_serde {
 
   pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Epoch, D::Error> {
     u64::deserialize(deserializer).map(Epoch)
+  }
+}
+
+mod node_id_serde {
+  use memento_hash::NodeId;
+  use serde::{Deserialize, Deserializer, Serializer};
+
+  pub fn serialize<S: Serializer>(id: &NodeId, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(id.0)
+  }
+
+  pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NodeId, D::Error> {
+    u64::deserialize(deserializer).map(NodeId)
+  }
+}
+
+mod shard_id_serde {
+  use memento_hash::ShardId;
+  use serde::{Deserialize, Deserializer, Serializer};
+
+  pub fn serialize<S: Serializer>(id: &ShardId, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u64(id.0)
+  }
+
+  pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ShardId, D::Error> {
+    u64::deserialize(deserializer).map(ShardId)
   }
 }
 
@@ -48,6 +74,7 @@ impl MemberState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberInfo {
   /// Unique member identifier.
+  #[serde(with = "node_id_serde")]
   pub id: NodeId,
   /// Public or direct peer address (e.g. `host:port`).
   pub addr: Box<str>,
@@ -75,6 +102,7 @@ pub enum OverrideReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerOverride {
   /// Target owning node.
+  #[serde(with = "node_id_serde")]
   pub owner: NodeId,
   /// Fencing epoch that established this override.
   #[serde(with = "epoch_serde")]
@@ -99,6 +127,7 @@ pub enum TopoOp {
   /// Creates or updates a member record when `epoch` advances.
   UpsertMember {
     /// Target node id.
+    #[serde(with = "node_id_serde")]
     id: NodeId,
     /// Reachable peer address.
     addr: Box<str>,
@@ -111,6 +140,7 @@ pub enum TopoOp {
   /// Installs or replaces a shard-level owner override.
   SetShardOverride {
     /// Target shard id.
+    #[serde(with = "shard_id_serde")]
     shard: ShardId,
     /// Override metadata.
     entry: OwnerOverride,
@@ -118,6 +148,7 @@ pub enum TopoOp {
   /// Removes a shard-level owner override with a tombstone epoch.
   ClearShardOverride {
     /// Target shard id.
+    #[serde(with = "shard_id_serde")]
     shard: ShardId,
     /// Tombstone epoch.
     #[serde(with = "epoch_serde")]

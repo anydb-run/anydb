@@ -13,24 +13,25 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
-  AutoIdCache, CopyCfg, CopyFormat, CopyFromExec, CopyToExec, DataRow, ExecContext, HierarchyCfg,
+  AutoIdCache, CopyCfg, CopyFromExec, CopyToExec, DataRow, ExecContext, HierarchyCfg,
   HierarchyExec, InsertCfg, InsertExec, PhysExec, Predicate, ScalarExpr, SequenceExec,
   SequenceMeta, SequenceState, ValuesExec, copy_to_text, parse_copy,
 };
 use anydb_index::Handle;
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_plan::{SequenceCall, SequenceCallKind};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
+use anydb_plan::{SequenceCall, SequenceCallKind, ir::CopyFormat};
 use anydb_sql_dialect::{NoSysView, OracleDialect, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 use crate::{
   dml_host::TestDmlHost,
@@ -51,7 +52,7 @@ fn row(value_li: &[i64]) -> DataRow {
   value_li.iter().map(|value| int(*value)).collect()
 }
 
-fn values<B: KvClient>(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<B>> {
+fn values<B: KvStore>(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<B>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -103,13 +104,8 @@ fn default_meta() -> TableMeta {
   meta_with(vec![col])
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -142,7 +138,7 @@ fn copy_from_binary_bytea_octal_escape_round_trip() -> TestResult {
     assert!(rejected.is_err(), "text fields still reject invalid UTF-8");
 
     // The executor path stores the binary payload end to end.
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = bytea_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -156,7 +152,7 @@ fn copy_from_binary_bytea_octal_escape_round_trip() -> TestResult {
     let exec_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut exec = CopyFromExec::new(exec_store, Rc::clone(&txn), cfg, CopyFormat::Text);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut host = BaseHost::new(meta.clone());
     let report = exec.run(b"1\t\\377\\x41\n", &mut ctx, &mut host).await?;
     assert_eq!(report.row_cnt, 1);
@@ -175,7 +171,7 @@ fn copy_from_binary_bytea_octal_escape_round_trip() -> TestResult {
 fn copy_from_textual_default_evaluates_through_host() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = default_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -189,7 +185,7 @@ fn copy_from_textual_default_evaluates_through_host() -> TestResult {
     let exec_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut exec = CopyFromExec::new(exec_store, Rc::clone(&txn), cfg, CopyFormat::Text);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let next_seq = Rc::new(Cell::new(0));
     let mut host = default_host(meta.clone(), Rc::clone(&next_seq));
     let report = exec.run(b"1\n2\n", &mut ctx, &mut host).await?;
@@ -218,7 +214,7 @@ fn copy_from_textual_default_evaluates_through_host() -> TestResult {
 fn insert_textual_default_evaluates_through_host() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = default_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -236,7 +232,7 @@ fn insert_textual_default_evaluates_through_host() -> TestResult {
     let exec_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut exec = InsertExec::new(exec_store, Rc::clone(&txn), input, cfg)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let next_seq = Rc::new(Cell::new(0));
     let mut host = default_host(meta.clone(), Rc::clone(&next_seq));
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
@@ -263,16 +259,15 @@ fn insert_textual_default_evaluates_through_host() -> TestResult {
 fn distributed_sequence_prefetches_one_batch_per_chunk() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let store = TiKvAutoIdStore::new(client);
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = KvAutoIdStore::new(client);
     let cache = Rc::new(AutoIdCache::new(BoundedAutoIdCache::new(
       store,
       AutoIdCfg::default(),
     )?));
     let state = Rc::new(RefCell::new(
-      SequenceState::<MockTiKvClient>::new().with_auto_id(Rc::clone(&cache)),
+      SequenceState::<ScopedMemKvStore>::new().with_auto_id(Rc::clone(&cache)),
     ));
     let meta = SequenceMeta {
       start: 10,
@@ -287,7 +282,7 @@ fn distributed_sequence_prefetches_one_batch_per_chunk() -> TestResult {
     }];
 
     let first_input = values(vec![SqlType::Int8], vec![vec![int(0)]; 5]);
-    let mut first = PhysExec::<MockTiKvClient>::Sequence(Box::new(
+    let mut first = PhysExec::<ScopedMemKvStore>::Sequence(Box::new(
       SequenceExec::new(
         first_input,
         vec![SqlType::Int8, SqlType::Int8],
@@ -297,7 +292,7 @@ fn distributed_sequence_prefetches_one_batch_per_chunk() -> TestResult {
       .with_meta(meta),
     ));
     let mut ctx =
-      ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut value_li = Vec::new();
     while let Some(chunk) = first.next_chunk(&mut ctx).await? {
       for row in chunk.row_iter() {
@@ -311,7 +306,7 @@ fn distributed_sequence_prefetches_one_batch_per_chunk() -> TestResult {
 
     // A second statement continues from the durable watermark without gaps.
     let second_input = values(vec![SqlType::Int8], vec![vec![int(0)]; 2]);
-    let mut second = PhysExec::<MockTiKvClient>::Sequence(Box::new(
+    let mut second = PhysExec::<ScopedMemKvStore>::Sequence(Box::new(
       SequenceExec::new(second_input, vec![SqlType::Int8, SqlType::Int8], call_li)?
         .with_state(Rc::clone(&state))
         .with_meta(meta),
@@ -358,7 +353,8 @@ fn hierarchy_bigint_key_build_the_exact_tree() -> TestResult {
       uses_prior: true,
     };
     let mut exec = PhysExec::Hierarchy(Box::new(HierarchyExec::new(input, cfg)));
-    let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut level_of = BTreeMap::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       for out_row in chunk.row_iter() {
@@ -390,7 +386,8 @@ fn copy_to_emits_one_frame_per_row() -> TestResult {
     let row_li = vec![row(&[1]), row(&[2]), row(&[3])];
     let input = values(vec![SqlType::Int8], row_li.clone());
     let mut exec = PhysExec::CopyTo(Box::new(CopyToExec::new(input, CopyFormat::Text)));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut frame_li = Vec::new();
     while let Some(chunk) = pull(&mut exec, &mut ctx).await? {
       for out_row in chunk.row_iter() {
@@ -413,7 +410,7 @@ fn copy_to_emits_one_frame_per_row() -> TestResult {
 fn copy_from_single_row_reports_no_pipelined_flush() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = default_meta();
     let cfg = CopyCfg {
@@ -426,7 +423,7 @@ fn copy_from_single_row_reports_no_pipelined_flush() -> TestResult {
     let exec_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut exec = CopyFromExec::new(exec_store, Rc::clone(&txn), cfg, CopyFormat::Text);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut host = default_host(meta.clone(), Rc::new(Cell::new(0)));
     let report = exec.run(b"7\n", &mut ctx, &mut host).await?;
     assert_eq!(report.row_cnt, 1);
@@ -441,7 +438,7 @@ fn copy_from_single_row_reports_no_pipelined_flush() -> TestResult {
 fn copy_from_flushed_row_reject_single_row_insert_and_copy() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = meta_with(Vec::new());
     let cfg = CopyCfg {
@@ -454,7 +451,7 @@ fn copy_from_flushed_row_reject_single_row_insert_and_copy() -> TestResult {
     let exec_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut copy = CopyFromExec::new(exec_store, Rc::clone(&txn), cfg.clone(), CopyFormat::Text);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut host = BaseHost::new(meta.clone());
     let report = copy.run(b"1\ta\t0\n2\tb\t0\n", &mut ctx, &mut host).await?;
     assert_eq!(report.row_cnt, 2);
@@ -494,7 +491,7 @@ fn copy_from_flushed_row_reject_single_row_insert_and_copy() -> TestResult {
 fn copy_from_primary_key_table_use_batched_probe_path() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = meta_with(Vec::new());
     let cfg = CopyCfg {
@@ -507,7 +504,7 @@ fn copy_from_primary_key_table_use_batched_probe_path() -> TestResult {
     let exec_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut exec = CopyFromExec::new(exec_store, Rc::clone(&txn), cfg, CopyFormat::Text);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut host = default_host(meta, Rc::new(Cell::new(0)));
     let payload: String = (0..200).map(|id| format!("{id}\tname-{id}\t0\n")).collect();
     let started = Instant::now();

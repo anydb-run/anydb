@@ -73,7 +73,7 @@ fn partial_div_zero_index(id: u64) -> IndexMeta {
 fn partial_unique_predicate_error_propagates_during_probe() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let mut meta = table_meta();
     meta.index_li = vec![partial_div_zero_index(1)];
@@ -91,7 +91,7 @@ fn partial_unique_predicate_error_propagates_during_probe() -> TestResult {
     )?));
     let err = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("a failing partial predicate must propagate its evaluation error");
@@ -105,7 +105,7 @@ fn partial_unique_predicate_error_propagates_during_probe() -> TestResult {
 fn nulls_distinct_rows_never_conflict_or_use_handle_zero() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut meta = table_meta();
     meta.index_li = vec![unique_index(1, vec![ColId::new(2)])];
@@ -177,7 +177,7 @@ fn sql_text_index_raw_is_rejected_at_table_open() -> TestResult {
 fn compiled_expr_magic_partial_unique_rejects_duplicate() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut meta = table_meta();
     meta.index_li = vec![partial_seq_index(3)];
@@ -202,7 +202,7 @@ fn compiled_expr_magic_partial_unique_rejects_duplicate() -> TestResult {
     )?));
     let err = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("the compiled predicate index must reject the duplicate");
@@ -216,7 +216,7 @@ fn compiled_expr_magic_partial_unique_rejects_duplicate() -> TestResult {
 fn expression_arbiter_absorbs_only_its_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut meta = table_meta();
     meta.index_li = vec![name_expr_index(7)];
@@ -271,7 +271,7 @@ fn expression_arbiter_absorbs_only_its_index() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("a primary-key collision is not the expression arbiter");
@@ -285,7 +285,7 @@ fn expression_arbiter_absorbs_only_its_index() -> TestResult {
 fn multi_unique_arbiter_is_probed_before_other_constraints() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut meta = table_meta();
     // The non-arbiter `name` index comes first, reproducing catalog order.
@@ -335,7 +335,7 @@ fn multi_unique_arbiter_is_probed_before_other_constraints() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("the non-arbiter unique constraint still violates");
@@ -349,7 +349,7 @@ fn multi_unique_arbiter_is_probed_before_other_constraints() -> TestResult {
 fn on_conflict_do_update_affecting_an_inserted_row_is_21000() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
@@ -375,7 +375,7 @@ fn on_conflict_do_update_affecting_an_inserted_row_is_21000() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("a later input may not update an inserted row");
@@ -389,7 +389,7 @@ fn on_conflict_do_update_affecting_an_inserted_row_is_21000() -> TestResult {
 fn on_conflict_do_update_changing_primary_key_is_21000() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
     seed_row(&store, &mut seed, 1, "alpha", 0).await?;
@@ -420,7 +420,7 @@ fn on_conflict_do_update_changing_primary_key_is_21000() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("a later input may not update the moved primary key");
@@ -449,7 +449,7 @@ fn on_conflict_do_update_changing_primary_key_is_21000() -> TestResult {
 fn update_from_skips_a_match_filtered_by_where() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alice", 0).await?;
@@ -479,7 +479,7 @@ fn update_from_skips_a_match_filtered_by_where() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;

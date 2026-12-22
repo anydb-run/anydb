@@ -10,7 +10,7 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataRow, DistinctExec, Error, ExecContext, HioSpillDevice, PhysExec,
   SortKeySpec, SortedExec, SpillBackend, SpillManager, ValuesExec, canonical_encode, cmp_datum,
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::{MockRuntime, Runtime};
@@ -25,15 +25,15 @@ fn test_spill(tag: &str, work_mem: usize) -> (SpillManager<SpillBackend>, PathBu
   (manager, root)
 }
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Error> {
+async fn collect(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Error> {
   let mut exec_ctx = ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {
@@ -108,7 +108,7 @@ fn count_agg_exec(
   group_col_li: Vec<usize>,
   work_mem: Option<usize>,
   spill: Option<SpillManager<SpillBackend>>,
-) -> PhysExec<MockTiKvClient> {
+) -> PhysExec<ScopedMemKvStore> {
   let mut out_ty: Vec<SqlType> = group_col_li
     .iter()
     .map(|&idx| ty.get(idx).copied().unwrap_or(SqlType::Unknown))

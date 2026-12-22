@@ -17,7 +17,7 @@ use crate::{
   lookup::OrgLoader,
   model::ConnLeaseSlice,
   quota::{conn_limit_to_cap, lease_step},
-  tikv::{ConnLeaseStore, LeaseReq},
+  store::{ConnLeaseStore, LeaseReq},
 };
 
 impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
@@ -57,7 +57,7 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
   /// Reconciles active scopes that do not yet carry a heartbeat-bound slice.
   ///
   /// Heartbeat-bound slices (`expires_at_ms == u64::MAX`) are skipped without
-  /// issuing any TSO or TiKV RPC. Finite slices close to expiry are extended
+  /// issuing any TSO or KV RPC. Finite slices close to expiry are extended
   /// or re-reserved, and any per-scope failure is recorded without aborting
   /// the remaining scopes.
   pub async fn renew_active_lease_li(

@@ -2,8 +2,9 @@
 
 use std::future::Future;
 
-use anydb_kv_spi::{HlcTs, KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_worker_spi::{FnPath, TriggerEvent, TriggerSource};
+use hlc_clock::HlcTs;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{TriggerErr, TriggerResult};

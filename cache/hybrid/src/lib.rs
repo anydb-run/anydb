@@ -1,7 +1,9 @@
-//! Per-core fine-grained SST block hybrid cache combining `S3Fifo` and `RegionCache`.
+//! Per-core fine-grained SST block hybrid cache backed by `hio::cache`.
 
+mod admit;
 mod hybrid;
 mod key;
 
-pub use hybrid::{CacheStats, HybridCache, HybridErr, HybridResult};
-pub use key::{BLOCK_KEY_LEN, BlockKey, BlockKind};
+pub use admit::{DEFAULT_MIN_ADMIT_FREQ, TinyLfuAdmission};
+pub use hybrid::{HybridCache, ObjRangeLoader, open_region_cache};
+pub use key::BlockKey;

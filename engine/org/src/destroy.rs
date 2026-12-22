@@ -9,8 +9,7 @@ use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
-use anydb_engine_spi::OrgDestroyHook;
-pub use anydb_engine_spi::{OrgDestroyError, OrgDestroySpi};
+use anydb_engine_spi::{OrgDestroyHook, OrgDestroySpi};
 
 use crate::error::{Error, Result};
 

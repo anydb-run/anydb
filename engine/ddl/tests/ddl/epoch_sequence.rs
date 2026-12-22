@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, NodeLease, SchemaVer, node_lease_key, schema_ver_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SchemaEpoch};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use hio::{MockRuntime, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
 
-use super::common::{DB_ID, TestResult, abort_token, backend, seed_parent, table_meta};
+use super::common::{
+  DB_ID, TestCluster, TestResult, TestStore, abort_token, backend, seed_parent, table_meta,
+};
 
 /// Reads and decodes one schema version row through the catalog.
 async fn ver_row(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<TestStore>,
   key: &[u8],
   budget: TimeoutBudget,
 ) -> TestResult<SchemaVer> {
@@ -29,7 +31,7 @@ async fn ver_row(
 fn ddl_shards_schema_versions_by_org_and_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     seed_parent(&cluster, 2).await?;
     let catalog = Catalog::new(backend(&cluster)?)?;
@@ -66,7 +68,7 @@ fn ddl_shards_schema_versions_by_org_and_database() -> TestResult {
 fn barrier_compares_only_the_published_version() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let node_id = NodeId::new(1).ok_or("invalid node id")?;
     let lagging = NodeLease {
@@ -114,7 +116,7 @@ fn barrier_compares_only_the_published_version() -> TestResult {
 fn barrier_waits_for_database_b_commit_ts_despite_high_version_database_a() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let budget = TimeoutBudget::empty();
     // Database A already reached version 10 from an old snapshot, while

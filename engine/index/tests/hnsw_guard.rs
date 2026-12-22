@@ -4,13 +4,13 @@
 use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_catalog::commit_mutation_li;
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, encode_adjacency,
   encode_vector, hnsw_node_id,
 };
-use anydb_kv::{KeyspaceCodec, MutationEntry};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -24,7 +24,7 @@ fn spec(index_id: u64) -> KvHnsw {
 
 /// Persists one mapping pair as an earlier writer would have left it.
 async fn seed_mapping(
-  index: &KvHnswIndex<MockTiKvClient>,
+  index: &KvHnswIndex<ScopedMemKvStore>,
   node: u64,
   handle: &Handle,
   budget: TimeoutBudget,
@@ -44,17 +44,14 @@ async fn seed_mapping(
   reverse_key.extend_from_slice(&raw);
   let mut value = vec![space];
   value.extend_from_slice(&raw);
-  let primary = handle_key.clone();
   let kv = index.backend().clone();
   commit_mutation_li(
     &kv,
     vec![
-      MutationEntry::put(&handle_key, &value),
-      MutationEntry::put(&reverse_key, &node.to_be_bytes()),
+      CatalogMutation::put(&handle_key, &value),
+      CatalogMutation::put(&reverse_key, &node.to_be_bytes()),
     ],
-    &primary,
     budget,
-    "test",
   )
   .await?;
   Ok(())
@@ -76,14 +73,8 @@ fn retired_probe_node_id(handle: &Handle, salt: u64) -> u64 {
 }
 
 /// Reads the persisted entry point of one graph.
-fn state_entry(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  spec: &KvHnsw,
-  ts: u64,
-) -> Result<Option<u64>, Error> {
-  let key = codec.pack_key(&spec.state_key()?);
-  let Some(raw) = cluster.get_value(&key, ts) else {
+async fn state_entry(kv: &ScopedMemKvStore, spec: &KvHnsw) -> Result<Option<u64>, Error> {
+  let Some(raw) = kv.get(&spec.state_key()?, None, None).await? else {
     return Ok(None);
   };
   if raw.get(13) != Some(&1) {
@@ -121,9 +112,8 @@ fn reverse_key(spec: &KvHnsw, handle: &Handle) -> Result<Vec<u8>, Error> {
 fn common_handle_binding_never_steals_another_row_node() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(51), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle_a = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 1]);
@@ -162,9 +152,8 @@ fn common_handle_binding_never_steals_another_row_node() -> TestResult {
 fn integer_and_common_handle_space_never_alias_one_node() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(54), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let int_handle = Handle::Int(7);
@@ -204,9 +193,8 @@ fn integer_and_common_handle_space_never_alias_one_node() -> TestResult {
 fn common_binding_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(55), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 9]);
@@ -227,9 +215,8 @@ fn common_binding_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
 fn occupied_retired_probe_candidates_do_not_exhaust_monotonic_binding() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(56), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 11]);
@@ -253,9 +240,8 @@ fn occupied_retired_probe_candidates_do_not_exhaust_monotonic_binding() -> TestR
 fn bind_repairs_a_half_written_pair_and_rejects_a_foreign_forward_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(57);
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
@@ -269,10 +255,8 @@ fn bind_repairs_a_half_written_pair_and_rejects_a_foreign_forward_row() -> TestR
     let key_b = reverse_key(&spec, &handle_b)?;
     commit_mutation_li(
       &kv,
-      vec![MutationEntry::put(&key_b, &7_u64.to_be_bytes())],
-      &key_b,
+      vec![CatalogMutation::put(&key_b, &7_u64.to_be_bytes())],
       budget,
-      "test",
     )
     .await?;
     let err = index
@@ -287,10 +271,8 @@ fn bind_repairs_a_half_written_pair_and_rejects_a_foreign_forward_row() -> TestR
     let key_c = reverse_key(&spec, &handle_c)?;
     commit_mutation_li(
       &kv,
-      vec![MutationEntry::put(&key_c, &8_u64.to_be_bytes())],
-      &key_c,
+      vec![CatalogMutation::put(&key_c, &8_u64.to_be_bytes())],
       budget,
-      "test",
     )
     .await?;
     assert_eq!(index.bind_node(&handle_c, budget).await?, 8);
@@ -310,23 +292,20 @@ fn tiny_nonzero_vector_stays_searchable() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let tiny = [1.0e-44_f32, -2.0e-44, 0.0];
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(52);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
 
-    // A non-finite element is rejected before anything reaches TiKV.
+    // A non-finite element is rejected before anything reaches storage.
     let err = index
       .put_node(9, &[f32::NAN, 1.0], &[], budget)
       .await
       .expect_err("a non-finite vector must be rejected");
     assert!(matches!(err, Error::InvalidVector));
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(9)?), cluster.tso_one())
-        .is_none(),
+      kv.get(&spec.vector_key(9)?, None, None).await?.is_none(),
       "rejected vector was persisted"
     );
 
@@ -345,9 +324,8 @@ fn tiny_nonzero_vector_stays_searchable() -> TestResult {
 fn flush_delta_promotes_a_live_pending_node_without_an_entry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(59);
     // The persisted entry is the only node and already tombstoned, so migrating
     // it resolves to nothing. The single live pending node must become the new
@@ -355,28 +333,23 @@ fn flush_delta_promotes_a_live_pending_node_without_an_entry() -> TestResult {
     // search would return no row.
     let state_key = spec.state_key()?;
     let mutation_li = vec![
-      MutationEntry::put(&spec.vector_key(5)?, &encode_vector(&[0.0, 0.0])?),
-      MutationEntry::put(&spec.tombstone_key(0)?, &1_u64.to_be_bytes()),
-      MutationEntry::put(&spec.delta_key(0)?, &[1_u8]),
-      MutationEntry::put(&spec.delta_key(5)?, &[1_u8]),
-      MutationEntry::put(&state_key, &state_row(0)),
+      CatalogMutation::put(&spec.vector_key(5)?, &encode_vector(&[0.0, 0.0])?),
+      CatalogMutation::put(&spec.tombstone_key(0)?, &1_u64.to_be_bytes()),
+      CatalogMutation::put(&spec.delta_key(0)?, &[1_u8]),
+      CatalogMutation::put(&spec.delta_key(5)?, &[1_u8]),
+      CatalogMutation::put(&state_key, &state_row(0)),
     ];
-    commit_mutation_li(&kv, mutation_li, &state_key, TimeoutBudget::empty(), "test").await?;
+    commit_mutation_li(&kv, mutation_li, TimeoutBudget::empty()).await?;
 
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 64)?;
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 2);
-    let ts = cluster.tso_one();
-    assert_eq!(state_entry(&cluster, &codec, &spec, ts)?, Some(5));
+    assert_eq!(state_entry(&kv, &spec).await?, Some(5));
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.delta_key(0)?), ts)
-        .is_none(),
+      kv.get(&spec.delta_key(0)?, None, None).await?.is_none(),
       "the cleaned tombstone kept its queue row"
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.delta_key(5)?), ts)
-        .is_none(),
+      kv.get(&spec.delta_key(5)?, None, None).await?.is_none(),
       "the live node kept its queue row"
     );
     let found = index
@@ -392,9 +365,8 @@ fn flush_delta_promotes_a_live_pending_node_without_an_entry() -> TestResult {
 fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(53);
 
     // Two chains `0 - 1 - 3` and `0 - 2 - 4`. The entry is 0 and both direct
@@ -403,7 +375,7 @@ fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
     let mut mutation_li = Vec::new();
     for node in 0..6_u64 {
       let vector = [node as f32, 0.0];
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(
         &spec.vector_key(node)?,
         &encode_vector(&vector)?,
       ));
@@ -415,38 +387,36 @@ fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
       (3, vec![1]),
       (4, vec![2]),
     ] {
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(
         &spec.adjacency_key(0, node)?,
         &encode_adjacency(&neighbor_li),
       ));
     }
     for node in 0..3_u64 {
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(
         &spec.tombstone_key(node)?,
         &1_u64.to_be_bytes(),
       ));
-      mutation_li.push(MutationEntry::put(&spec.delta_key(node)?, &[1_u8]));
+      mutation_li.push(CatalogMutation::put(&spec.delta_key(node)?, &[1_u8]));
     }
-    mutation_li.push(MutationEntry::put(&spec.delta_key(5)?, &[1_u8]));
+    mutation_li.push(CatalogMutation::put(&spec.delta_key(5)?, &[1_u8]));
     let state_key = spec.state_key()?;
-    mutation_li.push(MutationEntry::put(&state_key, &state_row(0)));
-    commit_mutation_li(&kv, mutation_li, &state_key, TimeoutBudget::empty(), "test").await?;
+    mutation_li.push(CatalogMutation::put(&state_key, &state_row(0)));
+    commit_mutation_li(&kv, mutation_li, TimeoutBudget::empty()).await?;
 
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 64)?;
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 4);
-    let ts = cluster.tso_one();
-    let entry = state_entry(&cluster, &codec, &spec, ts)?
+    let entry = state_entry(&kv, &spec)
+      .await?
       .ok_or(Error::CorruptEntry("a live graph lost its entry"))?;
     assert_ne!(entry, 0, "entry still names a deleted node");
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(entry)?), ts)
-        .is_some(),
+      kv.get(&spec.vector_key(entry)?, None, None).await?.is_some(),
       "entry {entry} has no live vector row"
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.tombstone_key(entry)?), ts)
+      kv.get(&spec.tombstone_key(entry)?, None, None)
+        .await?
         .is_none(),
       "entry {entry} is tombstoned"
     );
@@ -465,9 +435,8 @@ fn flush_delta_migrates_a_tombstoned_entry_two_hops_away() -> TestResult {
 fn flush_delta_drops_a_pending_node_of_the_wrong_width() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(60);
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
@@ -477,27 +446,21 @@ fn flush_delta_drops_a_pending_node_of_the_wrong_width() -> TestResult {
     index.enqueue(0, budget).await?;
     while index.flush_delta(8, budget).await? > 0 {}
     let mutation_li = vec![
-      MutationEntry::put(&spec.vector_key(4)?, &encode_vector(&[1.0, 2.0, 3.0])?),
-      MutationEntry::put(&spec.delta_key(4)?, &[1_u8]),
+      CatalogMutation::put(&spec.vector_key(4)?, &encode_vector(&[1.0, 2.0, 3.0])?),
+      CatalogMutation::put(&spec.delta_key(4)?, &[1_u8]),
     ];
-    let primary = mutation_li[0].key.clone();
-    commit_mutation_li(&kv, mutation_li, &primary, budget, "test").await?;
+    commit_mutation_li(&kv, mutation_li, budget).await?;
 
     assert_eq!(index.flush_delta(8, budget).await?, 1);
-    let ts = cluster.tso_one();
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.delta_key(4)?), ts)
-        .is_none(),
+      kv.get(&spec.delta_key(4)?, None, None).await?.is_none(),
       "the unusable node kept its queue row"
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(4)?), ts)
-        .is_none(),
+      kv.get(&spec.vector_key(4)?, None, None).await?.is_none(),
       "the unusable node kept its vector row"
     );
-    let entry = state_entry(&cluster, &codec, &spec, ts)?;
+    let entry = state_entry(&kv, &spec).await?;
     assert_eq!(entry, Some(0));
     Ok::<(), Error>(())
   })?;

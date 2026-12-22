@@ -2,11 +2,9 @@
 
 use std::{io, time::Duration};
 
-use anydb_net::CoreInbox;
-use hio::{
-  spawn_local,
-  time::{sleep, timeout},
-};
+use hio::spawn_local;
+use hio_conn::CoreInbox;
+use hio_exec::{sleep, timeout};
 
 #[hio::test]
 async fn sender_wakes_the_owner() -> io::Result<()> {

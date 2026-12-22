@@ -3,7 +3,8 @@
 use std::{
   env, error, fs,
   path::PathBuf,
-  process, rc::Rc,
+  process,
+  rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -12,13 +13,14 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataRow, Error, ExecContext, PhysExec, ValuesExec, datum_text,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::{MockRuntime, Runtime, sync::AbortSource};
+use hio::{MockRuntime, Runtime};
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type TestCtx = ExecContext<PgDialect, NoSysView, MockTiKvClient>;
+type TestCtx = ExecContext<PgDialect, NoSysView, ScopedMemKvStore>;
 
 struct TempDir(PathBuf);
 
@@ -40,7 +42,7 @@ impl Drop for TempDir {
   }
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -57,7 +59,11 @@ fn test_rows(group_cnt: i64, row_cnt: usize) -> Vec<DataRow> {
     .collect()
 }
 
-fn build_agg(group_cnt: i64, row_cnt: usize, work_mem: Option<usize>) -> PhysExec<MockTiKvClient> {
+fn build_agg(
+  group_cnt: i64,
+  row_cnt: usize,
+  work_mem: Option<usize>,
+) -> PhysExec<ScopedMemKvStore> {
   let row_li = test_rows(group_cnt, row_cnt);
   let mut agg = AggregateExec::new(
     value_exec(vec![SqlType::Int8, SqlType::Text, SqlType::Int8], row_li),
@@ -300,7 +306,9 @@ fn coordinator_merge_enforces_work_mem_without_spill_dir() -> TestResult {
     .await;
     let err = result.err().ok_or("expected work_mem error")?;
     assert!(
-      err.downcast_ref::<Error>().is_some_and(|err| matches!(err, Error::WorkMemExceeded)),
+      err
+        .downcast_ref::<Error>()
+        .is_some_and(|err| matches!(err, Error::WorkMemExceeded)),
       "{err}"
     );
     Ok::<(), Box<dyn error::Error>>(())

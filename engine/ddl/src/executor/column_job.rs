@@ -5,21 +5,21 @@ use std::time::Instant;
 
 use anydb_autoid::AutoIdKey;
 use anydb_base::{ColId, TimeoutBudget};
-use anydb_catalog::{SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key};
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_catalog::{CatalogMutation, SchemaDiffKind, SchemaState, TableExtList, TableMeta, obj_key};
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 use hio_sync::AbortToken;
 
 use super::{
-  DdlCall, DdlExecutor, DropColumnReport, column::expr_references_column, validate_column_li,
-  validate_same_identity, validate_table,
+  DdlCall, DdlExecutor, DropColumnReport,
+  column::{expr_references_column, set_column_state},
+  validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
   job::{DdlJob, DdlJobState, DdlKind, TableLease, active_key, add_col_ptr_key},
 };
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Returns the active durable `ADD COLUMN` job for `meta`, if any, via a
   /// single O(1) point lookup (zero scans).
   pub async fn active_add_column_job(
@@ -27,23 +27,21 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlJob>> {
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let res = self.active_add_column_job_in_txn(&txn, meta, deadline).await;
+    let _ = txn.rollback().await;
+    res
+  }
+
+  async fn active_add_column_job_in_txn(
+    &self,
+    txn: &B::Txn,
+    meta: &TableMeta,
+    deadline: Option<Instant>,
+  ) -> Result<Option<DdlJob>> {
     let ptr_key = add_col_ptr_key(meta.org_id.get(), meta.db_id.get(), meta.table_id.get());
-    let ptr_raw = self
-      .backend
-      .get(GetReq {
-        key_li: vec![ptr_key],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    let Some(bytes) = ptr_raw else {
+    let Some(bytes) = txn.get(&ptr_key, deadline).await? else {
       return Ok(None);
     };
     let job_bytes: [u8; 8] = bytes
@@ -52,21 +50,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let job_id = u64::from_be_bytes(job_bytes);
     let shard = self.queue.shard_of(meta.org_id.get());
     let key = active_key(shard, job_id, meta.org_id.get());
-    let job_raw = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    match job_raw {
+    match txn.get(&key, deadline).await? {
       Some(raw) => {
         let job = DdlJob::decode(&raw)?;
         Ok(is_table_add_job(&job, meta).then_some(job))
@@ -95,8 +79,7 @@ impl<B: KvClient> DdlExecutor<B> {
       .await?
       .ok_or(Error::LeaseLost)?;
     let outcome = async {
-      let start_ts = self.backend.tso().await?;
-      let (mut current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+      let (mut current, _ext_li) = self.read_current_latest(meta, budget).await?;
       validate_same_identity(&current, meta)?;
       let shard = self.queue.shard_of(meta.org_id.get());
       let Some(mut job) = self.find_active_add_job(shard, meta, job_id, budget).await? else {
@@ -147,60 +130,82 @@ impl<B: KvClient> DdlExecutor<B> {
       .await?
       .ok_or(Error::LeaseLost)?;
     let outcome = async {
-      let start_ts = self.backend.tso().await?;
-      let (current, _stored_ext) = self.read_current(meta, start_ts, budget).await?;
-      validate_same_identity(&current, meta)?;
-      if current.table_version != meta.table_version {
-        return Err(Error::InvalidTable(
-          "concurrent ddl changed the table descriptor",
-        ));
-      }
-      let shard = self.queue.shard_of(meta.org_id.get());
-      let mut jobs = Vec::with_capacity(staged_job_id_li.len());
-      for &job_id in staged_job_id_li {
-        let Some(job) = self.find_active_add_job(shard, meta, job_id, budget).await? else {
-          return Err(Error::InvalidJob(
-            "staged add column job disappeared before publish",
-          ));
-        };
-        let spec = job.add_column_spec()?;
-        let Some(col) = meta.column(spec.column.col_id) else {
-          return Err(Error::InvalidJob(
-            "staged add column missing from final descriptor",
-          ));
-        };
-        if col.name != spec.column.name
-          || col.pg_type != spec.column.pg_type
-          || col.elem_type != spec.column.elem_type
-          || col.typmod != spec.column.typmod
-        {
-          return Err(Error::InvalidJob(
-            "staged add column definition changed before publish",
+      let deadline = budget_deadline(budget)?;
+      let txn = self.backend.begin(deadline).await?;
+      let start_ts = match hlc_to_tso_u64(txn.start_ts()) {
+        Ok(ts) => ts,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      let prep: Result<_> = async {
+        let (current, _stored_ext) = self.read_current_in_txn(&txn, meta, budget).await?;
+        validate_same_identity(&current, meta)?;
+        if current.table_version != meta.table_version {
+          return Err(Error::InvalidTable(
+            "concurrent ddl changed the table descriptor",
           ));
         }
-        jobs.push(job);
+        let shard = self.queue.shard_of(meta.org_id.get());
+        let mut jobs = Vec::with_capacity(staged_job_id_li.len());
+        for &job_id in staged_job_id_li {
+          let Some(job) = self
+            .find_active_add_job_in_txn(&txn, shard, meta, job_id, deadline)
+            .await?
+          else {
+            return Err(Error::InvalidJob(
+              "staged add column job disappeared before publish",
+            ));
+          };
+          let spec = job.add_column_spec()?;
+          let Some(col) = meta.column(spec.column.col_id) else {
+            return Err(Error::InvalidJob(
+              "staged add column missing from final descriptor",
+            ));
+          };
+          if col.name != spec.column.name
+            || col.pg_type != spec.column.pg_type
+            || col.elem_type != spec.column.elem_type
+            || col.typmod != spec.column.typmod
+          {
+            return Err(Error::InvalidJob(
+              "staged add column definition changed before publish",
+            ));
+          }
+          jobs.push(job);
+        }
+        let mut next = meta.clone();
+        next.table_version = current.table_version.saturating_add(1);
+        validate_column_li(&next)?;
+        let (fence, mut mutation_li) = self
+          .schema_mutation_in_txn(&txn, &next, start_ts, SchemaDiffKind::Alter, budget)
+          .await?;
+        let obj = obj_key(
+          next.org_id.get(),
+          next.db_id.get(),
+          next.schema_id.get(),
+          next.table_id.get(),
+        );
+        mutation_li.push(
+          CatalogMutation::put(
+            &obj,
+            &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), ext_li)?,
+          )
+          .with_cond(WriteCond::IfPresent),
+        );
+        mutation_li.extend(lease.fence_mutation_li(&txn, start_ts, true, budget).await?);
+        Ok((mutation_li, next, jobs, fence))
       }
-      let mut next = meta.clone();
-      next.table_version = current.table_version.saturating_add(1);
-      validate_column_li(&next)?;
-      let (mut fence, mut mutation_li) = self
-        .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
-        .await?;
-      let obj = obj_key(
-        next.org_id.get(),
-        next.db_id.get(),
-        next.schema_id.get(),
-        next.table_id.get(),
-      );
-      mutation_li.push(
-        MutationEntry::put(
-          &obj,
-          &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), ext_li)?,
-        )
-        .with_assertion(Assertion::Exist),
-      );
-      mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
-      let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+      .await;
+      let (mutation_li, next, jobs, mut fence) = match prep {
+        Ok(ok) => ok,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      let commit_ts = self.commit_schema_txn(txn, mutation_li, budget).await?;
       fence.epoch = commit_ts;
       self.wait_schema_convergence(fence, budget, abort).await?;
       for mut job in jobs {
@@ -245,23 +250,27 @@ impl<B: KvClient> DdlExecutor<B> {
     job_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlJob>> {
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
     let key = active_key(shard, job_id, meta.org_id.get());
-    let raw = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    match raw {
+    match self.backend.get(&key, None, deadline).await? {
+      Some(bytes) => {
+        let job = DdlJob::decode(&bytes)?;
+        Ok((job.job_id == job_id && is_table_add_job(&job, meta)).then_some(job))
+      }
+      None => Ok(None),
+    }
+  }
+
+  async fn find_active_add_job_in_txn(
+    &self,
+    txn: &B::Txn,
+    shard: u16,
+    meta: &TableMeta,
+    job_id: u64,
+    deadline: Option<Instant>,
+  ) -> Result<Option<DdlJob>> {
+    let key = active_key(shard, job_id, meta.org_id.get());
+    match txn.get(&key, deadline).await? {
       Some(bytes) => {
         let job = DdlJob::decode(&bytes)?;
         Ok((job.job_id == job_id && is_table_add_job(&job, meta)).then_some(job))
@@ -312,8 +321,13 @@ impl<B: KvClient> DdlExecutor<B> {
     abort: &AbortToken,
     lease: &TableLease<'_, B>,
   ) -> Result<DropColumnReport> {
-    let start_ts = self.backend.tso().await?;
-    let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let start_ts = hlc_to_tso_u64(txn.start_ts());
+    let current = self.read_current_in_txn(&txn, meta, budget).await;
+    let _ = txn.rollback().await;
+    let start_ts = start_ts?;
+    let (current, _ext_li) = current?;
     validate_same_identity(&current, meta)?;
     let Some(column) = current.column(col_id).cloned() else {
       return Err(Error::InvalidTable("column is not part of the descriptor"));
@@ -356,7 +370,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut state = column.state;
     let mut commit_ts = start_ts;
     if state == SchemaState::Absent {
-      super::column::set_column_state(&mut next, col_id, SchemaState::DeleteOnly)?;
+      set_column_state(&mut next, col_id, SchemaState::DeleteOnly)?;
       commit_ts = self
         .write_table_cas_fenced(&mut next, lease, budget, abort)
         .await?;

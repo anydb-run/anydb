@@ -3,28 +3,27 @@
 use core::{cell::Cell, error, fmt::Debug, net::SocketAddr, str::from_utf8};
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, PgOrgAuth, cluster::LocalAbortHook};
 use anydb_base::{DatabaseId, NodeId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
 use anydb_engine_spi::RawConn;
-use anydb_kv_mock::MockCluster;
-use anydb_net::{CancelRegistry, ListenerCfg, NetListener, Shutdown, TlsMode};
-use anydb_pg_net::{Endpoint, NetCfg, PgStream, StreamCfg, dial};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_net::{CancelRegistry, NetListener, Shutdown};
+use anydb_pg_engine::{PgOrgAuth, cluster::LocalAbortHook};
+use anydb_pg_net::{NetCfg, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   BeMessage, ClientExchange, FeMessage, FeStartupPacket, ProtocolVersion, SCRAM_SHA_256,
   SaslInitialResponse, SaslResponse, ServerSecret, StartupParamBuilder,
 };
 use anydb_pg_server::{IdlePoolGroup, Listener, ServerCfg};
+use anydb_runtime::AnyDbConfig;
 use anydb_srv::admin::{AdminResponse, MetricsSnapshot, route_with_health};
-use hio::{
-  Either,
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core, select, spawn_local,
-  tcp::TcpStream,
-};
+use hio::{Either, PlatDriver, current_net_core, select, spawn_local, tcp::TcpStream};
+use hio_buf::WriteRentExt;
+use hio_conn::{Endpoint, IoStream, ListenerCfg, TlsMode};
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 use crate::support::{MockEngine, MockServer, clone_node, engine_parts, hook, opener};
 
@@ -147,7 +146,7 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
 /// Starts one compute node on top of an initialized engine.
 async fn start_peer(
   engine: Rc<MockEngine>,
-  cluster: MockCluster,
+  cluster: MockKvCluster,
   node_id: u32,
   mut server_cfg: ServerCfg,
 ) -> Result<Peer, String> {
@@ -307,7 +306,7 @@ pub(crate) async fn scalar(client: &mut PgClient, sql: &str) -> Result<String, S
 /// Raw protocol connection used to observe frames the high-level client hides.
 pub(crate) struct Wire {
   /// Framed transport.
-  pub(crate) stream: PgStream<anydb_net::IoStream>,
+  pub(crate) stream: PgStream<IoStream<PlatDriver>>,
   /// Backend process id from `BackendKeyData`.
   pub(crate) pid: i32,
   /// Cancel secret from `BackendKeyData`.

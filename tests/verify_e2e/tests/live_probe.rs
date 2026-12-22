@@ -1,8 +1,7 @@
 //! Live environment probe and real host psql loopback smoke test.
 //!
-//! The Docker Compose stack (`anydb-pgadmin`, `anydb-pd1`, `anydb-tikv1`,
-//! `anydb-pg`) is optional and is reported accurately when absent. The psql
-//! test never needs
+//! The Docker Compose stack (`anydb-pgadmin`, `anydb-pg`) is optional and is
+//! reported accurately when absent. The psql test never needs
 //! it: an ephemeral in-process mock `anydbd` listener is bound on
 //! `127.0.0.1:0`, a real PostgreSQL 19 client connects over TCP and runs the
 //! wire-level smoke queries. No external container or network is involved.
@@ -24,33 +23,35 @@ use std::{
   time::Duration,
 };
 
-use anydb::{AnyDbConfig, PgOrgAuth};
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockCluster;
-use anydb_net::{Shutdown, TlsMode};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_net::Shutdown;
+use anydb_pg_engine::PgOrgAuth;
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, Server, ServerCfg};
+use anydb_runtime::AnyDbConfig;
 use anydb_srv::config::{EngineCfg, ValkeyCfg};
 use anydb_verify_e2e::{VerifyError, message};
 use hio::{
   Runtime, current_driver, current_net_core, join,
   proc::{ProcSignal, ProcSpawnDriver, SpawnOpt, SpawnedProc, StdioMode},
   spawn_blocking,
-  time::timeout,
 };
+use hio_conn::TlsMode;
+use hio_exec::timeout;
 
 /// Password seeded into the ephemeral mock role.
 const PASSWORD: &str = "verify-secret";
 /// Salt of the deterministic SCRAM verifier.
 const SALT: &[u8] = b"verify-salt-0123";
 /// Containers of the optional live stack.
-const COMPOSE_NAME_LI: [&str; 4] = ["anydb-pgadmin", "anydb-pd1", "anydb-tikv1", "anydb-pg"];
+const COMPOSE_NAME_LI: [&str; 2] = ["anydb-pgadmin", "anydb-pg"];
 /// Deadline for one host client to close its output streams.
 const HOST_PROC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Builds a deterministic mock engine with a password-authenticated role.
-async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockCluster), VerifyError> {
+async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockKvCluster), VerifyError> {
   let (engine, cluster) = support::engine_parts(&AnyDbConfig::default())?;
   let engine = Rc::new(engine);
   let (org, _database, role) = engine
@@ -369,7 +370,7 @@ fn daemon_config_is_constructible_for_a_loopback_stack() {
     .engine_cfg(EngineKind::Pg)
     .expect("the PostgreSQL engine listener must be registered");
   assert!(pg_cfg.plain_listen.ip().is_loopback());
-  assert!(!cfg.engine.pd_endpoint_li.is_empty());
+  assert!(!cfg.engine.keyspace.is_empty());
 }
 
 #[test]
@@ -396,7 +397,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
   let psql = psql_bin()?;
   let runtime = Runtime::new().map_err(|err| message(err.to_string()))?;
   runtime.block_on(async {
-    let (engine, cluster) = probe_engine().await?;
+    let (engine, _cluster) = probe_engine().await?;
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))
       .map_err(|err| message(err.to_string()))?;
     let cfg = ServerCfg {
@@ -419,7 +420,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
     let server_stop = stop.clone();
     let client_stop = stop.clone();
     let server_task = async move {
-      let opener = support::opener(engine, cluster);
+      let opener = support::opener(engine).map_err(|err| err.to_string())?;
       server
         .run(listener, server_stop, opener)
         .await

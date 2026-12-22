@@ -6,7 +6,8 @@ use anydb_base::{
   OwnedDatum, SQLSTATE_DATA_EXCEPTION, SQLSTATE_DATATYPE_MISMATCH, SqlArray, SqlArrayBuilder,
   SqlType,
 };
-use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str, plugin_err};
+use anydb_engine_spi::{PluginHost, Result, plugin_err};
+use anydb_plugin_spi::{arity_err, datum_str};
 
 use crate::hstore::{
   SQLSTATE_ARRAY_SUBSCRIPT_ERROR, SQLSTATE_NULL_VALUE_NOT_ALLOWED,

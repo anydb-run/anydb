@@ -8,12 +8,12 @@ use core::slice::from_ref;
 use std::borrow::Cow;
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginOpDef, Result as SpiResult};
 use anydb_pg_abi::{
   new_function_contribution, new_guc_contribution, new_index_am_contribution, new_op_contribution,
 };
 use anydb_plugin_spi::{
-  FuncSig, InstalledExtension, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
-  PluginOpDef, PluginRegistry, Result as SpiResult,
+  FuncSig, InstalledExtension, PluginGucDef, PluginIndexAmDef, PluginRegistry,
 };
 
 fn echo(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> SpiResult<OwnedDatum> {

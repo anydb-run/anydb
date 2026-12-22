@@ -1,6 +1,7 @@
 //! Order-preserving MVCC key and value encoding over inverted [`HlcTs`].
 
-use anydb_kv_spi::{HlcTs, WriteOp};
+use anydb_kv_spi::WriteOp;
+use hlc_clock::HlcTs;
 
 const TS_TRAILER_LEN: usize = 12;
 

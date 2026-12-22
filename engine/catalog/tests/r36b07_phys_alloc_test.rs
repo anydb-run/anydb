@@ -5,7 +5,7 @@ use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, PhysExtent, RoleId, TimeoutBudget};
 use anydb_catalog::{Catalog, DatabaseMeta, FIRST_USER_PHYS_TABLE_ID};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
@@ -19,9 +19,8 @@ const DB_ID: DatabaseId = DatabaseId::new(2);
 fn alloc_database_phys_table_id_is_unique_under_64_way_concurrency() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
     let catalog = Catalog::new(client.clone())?;
     let budget = TimeoutBudget::empty();
 

@@ -8,7 +8,7 @@ mod support;
 
 use anydb_base::{ColId, OwnedDatum};
 use anydb_trigger::{Action, Event, EventSet, Level, ReplRole, RowImage, Timing, TriggerSet};
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 use rewrite::*;
 use support::*;
 

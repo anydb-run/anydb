@@ -2,25 +2,20 @@
 
 use std::{cell::Cell, error};
 
-use anydb_base::{
-  DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId, TimeoutBudget, tso_physical_ms,
-};
+use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, CatalogInvalidation,
   DatabaseMeta, Error, LeaseOwnerKind, LockMode, LockReq, LockWake, NodeLease, SchemaFence,
   SchemaValidator, advisory_owner_raw, node_lease_key, schema_ver_key, view_key,
 };
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KvStore, KvTxn};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> Result<Catalog<MockTiKvClient>, Box<dyn error::Error>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &MockKvCluster) -> Result<Catalog<ScopedMemKvStore>, Box<dyn error::Error>> {
+  Ok(Catalog::new(cluster.scoped_by_name("anydb")?)?)
 }
 
 fn owner(byte: u8) -> LeaseOwnerId {
@@ -249,7 +244,7 @@ fn table_proof_never_extends_the_lease() -> TestResult {
 
 /// Wake implementation that frees the conflicting lock on the first wait.
 struct ReleaseWake {
-  catalog: Catalog<MockTiKvClient>,
+  catalog: Catalog<ScopedMemKvStore>,
   org_id: u64,
   db_id: u64,
   id: AdvisoryLockId,
@@ -271,7 +266,7 @@ impl LockWake for ReleaseWake {
 fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let holder = catalog(&cluster)?;
     let org_id = 1_u64;
     let db_id = 2_u64;
@@ -347,7 +342,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
 fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let holder = catalog(&cluster)?;
     let org_id = 1_u64;
     let db_id = 2_u64;
@@ -408,14 +403,14 @@ fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
 fn advisory_manager_covers_named_and_user_modes() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let manager = AdvisoryLockManager::new(
       catalog(&cluster)?,
       NodeId::new(8).ok_or("non-zero")?,
       owner(8),
       60_000,
     );
-    let named = AdvisoryLockManager::<MockTiKvClient>::named_id("queue:report");
+    let named = AdvisoryLockManager::<ScopedMemKvStore>::named_id("queue:report");
     assert!(
       manager
         .try_acquire(
@@ -457,7 +452,7 @@ fn advisory_manager_covers_named_and_user_modes() -> TestResult {
 fn delete_database_chunks_a_large_namespace() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let db = DatabaseId::new(2);
     let pair_li: Vec<_> = (0..700_u64)
@@ -496,7 +491,7 @@ fn delete_database_chunks_a_large_namespace() -> TestResult {
 fn per_database_schema_versions_are_isolated() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let org = OrgId::new(1);
     let ver_a = anydb_catalog::SchemaVer {
@@ -543,7 +538,7 @@ fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_
 -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let shared_catalog = catalog(&cluster)?;
     let node_id = NodeId::new(7).ok_or("non-zero")?;
     let mut node_owner_raw = [0_u8; 16];
@@ -555,7 +550,7 @@ fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_
     let mut core2_raw = node_owner_raw;
     core2_raw[4..8].copy_from_slice(&2_u32.to_be_bytes());
 
-    let now_ms = tso_physical_ms(shared_catalog.backend().tso().await?);
+    let now_ms = shared_catalog.backend().begin(None).await?.start_ts().physical_ms;
     let lease = NodeLease {
       node_id,
       owner_id: node_owner,
@@ -627,7 +622,7 @@ fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_
 fn advisory_conflict_reclaims_live_lock_whose_node_heartbeat_is_dead() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let holder = catalog(&cluster)?;
     let org_id = 1_u64;
     let db_id = 2_u64;

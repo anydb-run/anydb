@@ -11,9 +11,11 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArrayBuilder, SqlType};
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginOpDef, PluginVolatility, Result, plugin_err,
+};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginSpec, PluginVolatility, Result, arity_err, datum_str, plugin_err,
+  PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginSpec, arity_err, datum_str,
 };
 use ihash::{HashMap, HashMapExt};
 use zmij::Buffer as ZmijBuffer;

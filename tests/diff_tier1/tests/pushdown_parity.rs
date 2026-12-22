@@ -1,10 +1,10 @@
-//! Coprocessor pushdown ON versus local-fallback OFF self-diff.
+//! Scan pushdown ON versus local-fallback OFF self-diff.
 //!
 //! Both execution paths consume the same four-row dataset:
 //!
-//! 1. the **pushdown path** plans through [`TiKvPushdownSplitter::split`], runs
-//!    the pushed operators inside the TiKV coprocessor through [`TiKvDagExec`]
-//!    over a deterministic [`MockCluster`], then applies the remaining
+//! 1. the **pushdown path** plans through [`PushdownSplitter::split`], runs
+//!    storage-side scan pushdown (`TableScanExec` with projection, reverse
+//!    scan, and limit over [`MockKvCluster`]), then applies the remaining
 //!    coordinator [`PhysExec`] operators;
 //! 2. the **local-fallback path** runs the same operators as local [`PhysExec`]
 //!    nodes over the raw rows and is cross-checked against the embedded
@@ -15,37 +15,43 @@
 
 mod test_support;
 
+use core::num::NonZeroU32;
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, QueryOutcome, auth::auth_lookup};
 use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_copr::{column_ref, order_by};
+use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID};
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_exec::{
-  AggSpec, AggregateExec, DataRow, ExecContext, FilterExec, LimitExec, PhysExec, Predicate,
-  ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TiKvDagExec, ValuesExec,
+  AggSpec, AggregateExec, BoundScalar, DataRow, ExecContext, FilterExec, LimitExec, PhysExec,
+  Predicate, ProjectExec, ScalarExpr, ScanExec, SlotValue, SortKeySpec, SortedExec, TableScanExec,
+  ValuesExec,
 };
-use anydb_kv::{CoprValue, DagPlan, KvClient};
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
+use anydb_index::Handle;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
+use anydb_pg_engine::{QueryOutcome, auth::auth_lookup};
 use anydb_plan::{
-  AggFunc, BindContext, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
-  opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  AggFunc, BindContext, PlanIr, PlanNode, ProjectItem, RoleContext, SchemaSnapshot, TableSnapshot,
+  opt::{LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx},
 };
+use anydb_runtime::AnyDbConfig;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
+use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
+use hio_sync::Mutex;
 use test_support::{SharedTableSpec, TestError, shared_table};
 
 type TestResult = Result<(), TestError>;
 
-/// Physical table identifier seeded into the mock TiKV cluster.
+/// Physical table identifier seeded into the mock KV cluster.
 const PHYS_TABLE_ID: i64 = 1_024;
 
-/// Full scan schema shared by the coprocessor and local rows.
+/// Full scan schema shared by the storage scan and local rows.
 fn dataset_ty() -> Vec<SqlType> {
   vec![
     SqlType::Int8,
@@ -55,8 +61,8 @@ fn dataset_ty() -> Vec<SqlType> {
   ]
 }
 
-/// Catalog facts shared by the hot and cold bindings.
-fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
+/// Catalog table descriptor with `id` as the integer primary key.
+fn table_snapshot(cold: bool) -> TableSnapshot {
   let mut table = shared_table(SharedTableSpec {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
@@ -71,14 +77,29 @@ fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
       ("name", SqlType::Text),
     ],
   });
+  table.meta.constraint_li = vec![ConstraintMeta {
+    name: "m_pkey".into(),
+    pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
+    kind: ConstraintKind::PrimaryKey,
+    conenforced: true,
+    convalidated: true,
+    conperiod: false,
+    col_li: vec![ColId::new(1)],
+    expr_raw: None,
+  }];
   if cold {
     table.meta.tier_policy = TierPolicy {
       tier: StorageTier::Cold,
       ..TierPolicy::HOT_ONLY
     };
   }
+  table
+}
+
+/// Catalog facts shared by the hot and cold bindings.
+fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
   let mut snapshot = SchemaSnapshot::from_ddl("")?;
-  snapshot.with_table(table);
+  snapshot.with_table(table_snapshot(cold));
   Ok(snapshot)
 }
 
@@ -91,48 +112,6 @@ fn bind(snapshot: &SchemaSnapshot, sql: &str) -> Result<PlanIr, TestError> {
     RoleContext::role(RoleId::new(1)),
     sql,
   )?)
-}
-
-/// Same four rows in coprocessor layout.
-fn copr_row_li() -> Vec<CoprRow> {
-  vec![
-    CoprRow::new(
-      b"1".to_vec(),
-      vec![
-        CoprValue::Int(1),
-        CoprValue::Float(5.0),
-        CoprValue::Float(1.5),
-        CoprValue::Text("a".into()),
-      ],
-    ),
-    CoprRow::new(
-      b"2".to_vec(),
-      vec![
-        CoprValue::Int(2),
-        CoprValue::Float(15.0),
-        CoprValue::Float(2.5),
-        CoprValue::Text("b".into()),
-      ],
-    ),
-    CoprRow::new(
-      b"3".to_vec(),
-      vec![
-        CoprValue::Int(3),
-        CoprValue::Null,
-        CoprValue::Null,
-        CoprValue::Null,
-      ],
-    ),
-    CoprRow::new(
-      b"4".to_vec(),
-      vec![
-        CoprValue::Int(4),
-        CoprValue::Float(20.0),
-        CoprValue::Float(4.5),
-        CoprValue::Text("b".into()),
-      ],
-    ),
-  ]
 }
 
 /// Same four rows in executor layout.
@@ -165,25 +144,56 @@ fn local_dataset() -> Vec<DataRow> {
   ]
 }
 
-/// Builds a DAG pull rooted at one plan over the seeded mock cluster.
-fn dag_exec(plan: DagPlan, out_ty: Vec<SqlType>) -> Result<PhysExec<MockTiKvClient>, TestError> {
-  let cluster = MockCluster::new();
-  let codec = cluster.codec("anydb")?;
-  cluster.seed_table(PHYS_TABLE_ID, copr_row_li());
-  let client = MockTiKvClient::new(cluster.clone(), codec);
-  let exec = TiKvDagExec::new(
-    client,
-    plan,
-    Vec::new(),
-    Vec::new(),
-    cluster.tso_one(),
-    out_ty,
-  );
-  Ok(PhysExec::Scan(Box::new(ScanExec::Dag(exec))))
+/// Maps an `anydb_store` error into `TestError`.
+fn store_err(err: StoreError) -> TestError {
+  TestError::Message(err.to_string())
+}
+
+/// Builds a transactional `TableScanExec` over the seeded four-row mock cluster.
+async fn seeded_table_scan(
+  projection: Vec<ColId>,
+  out_ty: Vec<SqlType>,
+  reverse: bool,
+  limit: Option<u32>,
+) -> Result<PhysExec<ScopedMemKvStore>, TestError> {
+  let cluster = MockKvCluster::new();
+  let backend = cluster.scoped_by_name("anydb")?;
+  let meta = table_snapshot(false).meta;
+  let store = TableStore::new(meta, ColId::new(1)).map_err(store_err)?;
+  let cfg = SqlTxnCfg::new().with_keyspace_id(backend.codec().id());
+  let mut write_txn = SqlTxn::begin(backend.clone(), cfg.clone())
+    .await
+    .map_err(store_err)?;
+  write_txn
+    .set_write_xid(FIRST_NORMAL_TXID)
+    .map_err(store_err)?;
+  for row in local_dataset() {
+    let OwnedDatum::Int8(id) = row[0] else {
+      return Err(TestError::Message("expected int8 primary key".to_owned()));
+    };
+    let val_li = vec![
+      (ColId::new(1), row[0].clone()),
+      (ColId::new(2), row[1].clone()),
+      (ColId::new(3), row[2].clone()),
+      (ColId::new(4), row[3].clone()),
+    ];
+    store
+      .insert(&mut write_txn, &Handle::Int(id), &val_li)
+      .map_err(store_err)?;
+  }
+  write_txn.commit().await.map_err(store_err)?;
+
+  let read_txn = SqlTxn::begin(backend, cfg).await.map_err(store_err)?;
+  let mut scan = TableScanExec::new(store, Rc::new(Mutex::new(read_txn)), projection, out_ty)
+    .with_reverse(reverse);
+  if let Some(cap) = limit {
+    scan = scan.with_limit(cap);
+  }
+  Ok(PhysExec::Scan(Box::new(ScanExec::Table(scan))))
 }
 
 /// Pulls every row of one operator tree.
-async fn collect<B: KvClient>(exec: &mut PhysExec<B>) -> Result<Vec<DataRow>, TestError> {
+async fn collect<B: KvStore>(exec: &mut PhysExec<B>) -> Result<Vec<DataRow>, TestError> {
   let mut exec_ctx: ExecContext<PgDialect, NoSysView, B> =
     ExecContext::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
@@ -224,7 +234,7 @@ async fn seeded_session() -> Result<test_support::MockSession, TestError> {
 }
 
 /// Extracts the expression of one bound `SELECT` item.
-fn item_expr(plan: &PlanIr) -> Option<anydb_plan::ProjectItem> {
+fn item_expr(plan: &PlanIr) -> Option<ProjectItem> {
   let plan_ref = PlanIr::as_ref(plan);
   let PlanNode::Project { item_li, .. } = plan_ref.node(plan.root())? else {
     return None;
@@ -258,29 +268,27 @@ fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
     let cold = snapshot(true)?;
     let hot_plan = bind(&hot, sql)?;
     let cold_plan = bind(&cold, sql)?;
-    let on = TiKvPushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
+    let on = PushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
       .split(hot_plan.root())?;
-    let off = TiKvPushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
+    let off = PushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
       .split(cold_plan.root())?;
 
-    assert!(on.has_tikv(), "pushdown ON must reach TiKV: {sql}");
-    assert!(!off.has_tikv(), "local fallback must stay local: {sql}");
+    assert!(on.has_pushdown(), "pushdown ON must push scan stage: {sql}");
+    assert!(!off.has_pushdown(), "local fallback must stay local: {sql}");
     assert_eq!(on.out_field_li, off.out_field_li, "{sql}");
-    assert_eq!(on.output_offset_li, off.output_offset_li, "{sql}");
-    assert_eq!(on.output_offset_li.len(), on.out_field_li.len(), "{sql}");
   }
 
   let hot = snapshot(false)?;
   let plan = bind(&hot, "SELECT id, id + 1 FROM m WHERE id > 1 ORDER BY id")?;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
 
   let plan = bind(&hot, "SELECT sum(id) FROM m")?;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   assert!(
-    split.has_exec(|exec| matches!(exec, TiKvExec::PartialAgg { .. })),
+    split.has_exec(|exec| matches!(exec, ScanPushdown::PartialAgg { .. })),
     "an integer SUM pushes with an exact decimal partial state"
   );
   assert!(
@@ -288,12 +296,12 @@ fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
     "the final aggregate stays on the coordinator"
   );
 
-  // A plain scalar `ORDER BY` stays on the coordinator; the coprocessor
-  // `TopN` operator itself is exercised against the local sort/limit below.
+  // A plain scalar `ORDER BY` stays on the coordinator; the storage
+  // scan reverse/limit path is exercised against the local sort/limit below.
   let plan = bind(&hot, "SELECT id FROM m ORDER BY id DESC LIMIT 2")?;
-  let on = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
-  assert!(on.has_tikv(), "the scan still reaches TiKV");
+  let on =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert!(on.has_pushdown(), "the scan still enters pushdown");
 
   // A join is a coordinator barrier: the splitter must keep the join local in
   // both shapes while preserving the same output contract.
@@ -302,14 +310,13 @@ fn pushdown_and_local_fallback_agree_on_shape() -> TestResult {
   let cold = snapshot(true)?;
   let hot_plan = bind(&hot, join_sql)?;
   let cold_plan = bind(&cold, join_sql)?;
-  let on = TiKvPushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
+  let on = PushdownSplitter::<PgDialect>::new(hot_plan.as_ref(), SplitterCtx::default())
     .split(hot_plan.root())?;
-  let off = TiKvPushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
+  let off = PushdownSplitter::<PgDialect>::new(cold_plan.as_ref(), SplitterCtx::default())
     .split(cold_plan.root())?;
   assert!(on.has_join);
-  assert!(!off.has_tikv(), "the local fallback must not reach TiKV");
+  assert!(!off.has_pushdown(), "the local fallback must stay local");
   assert_eq!(on.out_field_li, off.out_field_li);
-  assert_eq!(on.output_offset_li, off.output_offset_li);
   Ok(())
 }
 
@@ -322,15 +329,21 @@ fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
     // `id + 1` bound once and shared by both projections.
     let bound = Rc::new(bind(&snapshot(false)?, "SELECT id + 1 FROM m")?);
     let item = item_expr(&bound).ok_or("bound arithmetic expression is missing")?;
-    let plus = ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
+    let plus = ScalarExpr::Bound(Box::new(BoundScalar {
       plan: Rc::clone(&bound),
       expr: item.expr,
       slot: Rc::new(SlotValue::default()),
     }));
 
-    // The scan reaches TiKV; the coordinator runs the filter, projection and
-    // sort. NULL `v` rows are rejected by SQL three-valued logic on both paths.
-    let push_exec = dag_exec(DagPlan::table_scan(PHYS_TABLE_ID, Vec::new()), dataset_ty())?;
+    // The storage scan feeds the local filter, projection and sort. NULL `v`
+    // rows are rejected by SQL three-valued logic on both paths.
+    let push_exec = seeded_table_scan(
+      vec![ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)],
+      dataset_ty(),
+      false,
+      None,
+    )
+    .await?;
     let mut coord = PhysExec::Sort(Box::new(SortedExec::new(
       Box::new(PhysExec::Project(ProjectExec::new(
         Box::new(PhysExec::Filter(FilterExec::new(
@@ -349,7 +362,7 @@ fn pushdown_and_local_filter_agree_on_rows() -> TestResult {
     )));
     let pushed_row_li = collect(&mut coord).await?;
 
-    let mut local: PhysExec<MockTiKvClient> = PhysExec::Sort(Box::new(SortedExec::new(
+    let mut local: PhysExec<ScopedMemKvStore> = PhysExec::Sort(Box::new(SortedExec::new(
       Box::new(PhysExec::Project(ProjectExec::new(
         Box::new(PhysExec::Filter(FilterExec::new(
           Box::new(PhysExec::Values(ValuesExec::new(
@@ -400,7 +413,13 @@ fn pushdown_and_local_aggregate_agree_on_rows() -> TestResult {
       SqlType::Float8,
       SqlType::Float8,
     ];
-    let push_exec = dag_exec(DagPlan::table_scan(PHYS_TABLE_ID, Vec::new()), dataset_ty())?;
+    let push_exec = seeded_table_scan(
+      vec![ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)],
+      dataset_ty(),
+      false,
+      None,
+    )
+    .await?;
     let mut push_agg = PhysExec::Aggregate(Box::new(AggregateExec::new(
       Box::new(push_exec),
       Vec::new(),
@@ -410,7 +429,7 @@ fn pushdown_and_local_aggregate_agree_on_rows() -> TestResult {
     )));
     let pushed_row_li = collect(&mut push_agg).await?;
 
-    let mut local_agg: PhysExec<MockTiKvClient> =
+    let mut local_agg: PhysExec<ScopedMemKvStore> =
       PhysExec::Aggregate(Box::new(AggregateExec::new(
         Box::new(PhysExec::Values(ValuesExec::new(
           dataset_ty(),
@@ -449,17 +468,11 @@ fn pushdown_top_n_and_local_sort_limit_agree_on_rows() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(Box::pin(async {
     let mut session = seeded_session().await?;
-    let pushed = DagPlan::table_scan(PHYS_TABLE_ID, Vec::new())
-      .with_projection(vec![column_ref(0, SqlType::Int8)])
-      .with_top_n(
-        vec![order_by(column_ref(0, SqlType::Int8), true)],
-        2,
-        Vec::new(),
-      );
-    let mut push_exec = dag_exec(pushed, vec![SqlType::Int8])?;
+    let mut push_exec =
+      seeded_table_scan(vec![ColId::new(1)], vec![SqlType::Int8], true, Some(2)).await?;
     let pushed_row_li = collect(&mut push_exec).await?;
 
-    let mut local: PhysExec<MockTiKvClient> = PhysExec::Limit(LimitExec::new(
+    let mut local: PhysExec<ScopedMemKvStore> = PhysExec::Limit(LimitExec::new(
       Box::new(PhysExec::Sort(Box::new(SortedExec::new(
         Box::new(PhysExec::Project(ProjectExec::new(
           Box::new(PhysExec::Values(ValuesExec::new(

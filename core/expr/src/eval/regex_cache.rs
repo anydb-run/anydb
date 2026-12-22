@@ -9,7 +9,8 @@ use std::{
 
 use anydb_base::BoundedLru;
 use fancy_regex::{Regex as FancyRegexRegex, RegexBuilder as FancyRegexBuilder};
-use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim};
+use hio::{ReclaimId, try_register_reclaim};
+use hio_trait::ReclaimHook;
 use regex::{Error as RegexError, Regex as RegexRegex};
 use smallvec::SmallVec;
 

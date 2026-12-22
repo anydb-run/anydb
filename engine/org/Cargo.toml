@@ -23,6 +23,13 @@ workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+byte_wild = "0.1.0"
+hio_ctrl = "0.1.0"
+hio_exec = "0.2.3"
+hlc_clock.workspace = true
+mapped_cidr = "0.1.0"
+
 [dependencies.hipstr]
 workspace = true
 
@@ -42,10 +49,7 @@ workspace = true
 workspace = true
 default-features = false
 
-[dependencies.anydb_kv]
-workspace = true
-
-[dependencies.anydb_kv_proto]
+[dependencies.anydb_kv_spi]
 workspace = true
 
 [dependencies.anydb_tuple]
@@ -53,12 +57,8 @@ workspace = true
 
 [dependencies.hio]
 workspace = true
-features = ["sync"]
 
 [dependencies.hio_sync]
-workspace = true
-
-[dev-dependencies.anydb_kv]
 workspace = true
 
 [dev-dependencies.anydb_kv_mock]

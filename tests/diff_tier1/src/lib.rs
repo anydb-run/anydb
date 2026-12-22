@@ -1,6 +1,6 @@
 //! Tier-1 PostgreSQL 19 differential oracle and self-diff helper library.
 //!
-//! The integration tests in `tests/` drive [`anydb::EmbedSqlSession`] through
+//! The integration tests in `tests/` drive [`anydb_pg_engine::EmbedSqlSession`] through
 //! the canonical Tier-1 SQL families and compare the observed rows, completion
 //! tags and five-character SQLSTATE diagnostics with the PostgreSQL 19 fixture
 //! oracle. [`pg_regress_case`] is the runtime case table emitted by
@@ -22,12 +22,11 @@ use std::{
   fmt::{self, Display, Formatter},
 };
 
-use anydb::{EmbedSqlSession, QueryOutcome, own_output};
-use anydb_base::TimeoutBudget;
-use anydb_kv::KvClient;
-use anydb_pg_err::PgDiag;
+use anydb_base::{PgDiag, TimeoutBudget};
+use anydb_kv_spi::KvStore;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi};
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 
 /// Version string the embedded engine reports through `SHOW server_version`.
 pub const PG19_SERVER_VERSION: &str = "19.0";
@@ -129,7 +128,7 @@ pub fn text_row_li_of(row_li: &[Row]) -> Vec<TextRow> {
 /// # Errors
 ///
 /// Returns the PostgreSQL diagnostic of the failed statement.
-pub async fn execute<B: KvClient>(
+pub async fn execute<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> PgResult<QueryOutcome> {

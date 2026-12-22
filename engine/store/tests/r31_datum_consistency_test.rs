@@ -6,7 +6,8 @@ use anydb_base::{
   ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_store::{RowKeyAad, decode_row, encode_row};
+use anydb_store::{decode_row, encode_row};
+use anydb_tuple::RowKeyAad;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

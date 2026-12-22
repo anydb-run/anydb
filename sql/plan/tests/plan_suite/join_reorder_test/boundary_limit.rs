@@ -29,25 +29,25 @@ fn outer_join_and_lateral_boundaries_block_cross_boundary_reordering() -> TestRe
   plan.root = proj;
 
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(1, 10, &[(1, 10, 0, 10, &[])])],
+    TableSample::decode(&encode_table(1, 10, &[(1, 10, 0, 10, &[])]))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(2),
     None,
-    &[&encode_pst0_table(2, 1_000, &[(1, 1_000, 0, 1_000, &[])])],
+    TableSample::decode(&encode_table(2, 1_000, &[(1, 1_000, 0, 1_000, &[])]))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(3),
     None,
-    &[&encode_pst0_table(3, 5, &[(1, 5, 0, 5, &[])])],
+    TableSample::decode(&encode_table(3, 5, &[(1, 5, 0, 5, &[])]))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(4),
     None,
-    &[&encode_pst0_table(4, 2_000, &[(1, 2_000, 0, 2_000, &[])])],
+    TableSample::decode(&encode_table(4, 2_000, &[(1, 2_000, 0, 2_000, &[])]))?,
   )?;
 
   let _ = OptimizerPipeline::reorder_join(&mut plan, &stats);
@@ -226,19 +226,19 @@ fn wildcard_like_filter_drives_join_order() -> TestResult {
   plan.root = proj;
 
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       101,
       200_000,
       &[(1, 200_000, 0, 200_000, &[]), (2, 200_000, 0, 1_500, &[])],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(2),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       102,
       800_000,
       &[
@@ -246,12 +246,12 @@ fn wildcard_like_filter_drives_join_order() -> TestResult {
         (2, 800_000, 0, 10_000, &[]),
         (3, 800_000, 0, 800_000, &[]),
       ],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(3),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       103,
       6_000_000,
       &[
@@ -259,7 +259,7 @@ fn wildcard_like_filter_drives_join_order() -> TestResult {
         (2, 6_000_000, 0, 10_000, &[]),
         (3, 6_000_000, 0, 50, &[]),
       ],
-    )],
+    ))?,
   )?;
 
   let report = OptimizerPipeline::reorder_join(&mut plan, &stats);
@@ -353,19 +353,15 @@ fn r9p11b_limit_join_plan(plan: &mut PlanIr, limit: R9p11bLimit) -> LimitJoinRes
 
 fn r9p11b_limit_stats() -> Result<StatsCatalog, Box<dyn error::Error>> {
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(1, 5_000, &[(1, 5_000, 0, 5_000, &[])])],
+    TableSample::decode(&encode_table(1, 5_000, &[(1, 5_000, 0, 5_000, &[])]))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(2),
     None,
-    &[&encode_pst0_table(
-      2,
-      100_000,
-      &[(1, 100_000, 0, 100_000, &[])],
-    )],
+    TableSample::decode(&encode_table(2, 100_000, &[(1, 100_000, 0, 100_000, &[])]))?,
   )?;
   Ok(stats)
 }
@@ -430,10 +426,10 @@ fn r9p11b_non_const_limit_stays_conservative() -> TestResult {
 #[test]
 fn r9p11b_distinct_aggregate_and_opaque_fallback_estimates() -> TestResult {
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(1, 100_000, &[(1, 100_000, 0, 10, &[])])],
+    TableSample::decode(&encode_table(1, 100_000, &[(1, 100_000, 0, 10, &[])]))?,
   )?;
 
   // Plain DISTINCT uses column NDV instead of a fixed 0.5 multiplier.
@@ -646,10 +642,7 @@ fn r10p1_left_join_lateral_is_not_wrapped_by_inner_filter() -> TestResult {
   plan.stmt_kind = StmtKind::Select;
   let a = push_scan(&mut plan, 10, 1)?;
   let b = push_scan(&mut plan, 20, 1)?;
-  let lateral = plan.push_node(PlanNode::Lateral {
-    input: b,
-    depth: 1,
-  })?;
+  let lateral = plan.push_node(PlanNode::Lateral { input: b, depth: 1 })?;
   // References the lateral output (slot 1) only.
   let on = eq_int_const(&mut plan, 1, 10)?;
   let root = join_node(&mut plan, JoinKind::Left, a, lateral, Some(on))?;

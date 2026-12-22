@@ -7,7 +7,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, BoundValue, Error, ExprTy, ParamInfo, PlanId, PlanIr, PlanNode,
   ProjectItem, ScanNode, Slot, SortKey,
   opt::{
-    LocalExec, PartialAggKind, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter,
+    LocalExec, PartialAggKind, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter,
     analyze_aggregate,
   },
 };
@@ -86,11 +86,11 @@ fn split(plan: &PlanIr, col_hint_li: Vec<ColumnHint>) -> Result<PushdownPlan, Er
     col_hint_li,
     ..SplitterCtx::default()
   };
-  TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)
+  PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)
 }
 
 fn has_partial_agg(split: &PushdownPlan) -> bool {
-  split.has_exec(|exec| matches!(exec, TiKvExec::PartialAgg { .. }))
+  split.has_exec(|exec| matches!(exec, ScanPushdown::PartialAgg { .. }))
 }
 
 fn q1_scan_hints() -> Vec<ColumnHint> {
@@ -176,7 +176,7 @@ fn q1_shape_over_remapped_project_pushes_partial_agg() -> Result<(), Error> {
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::PartialAgg {
+      ScanPushdown::PartialAgg {
         group_by_li,
         agg_li,
         streamed,
@@ -187,7 +187,7 @@ fn q1_shape_over_remapped_project_pushes_partial_agg() -> Result<(), Error> {
   assert_eq!(partial.0.as_slice(), &[s_flag, s_status]);
   assert_eq!(partial.1.len(), 8);
   assert!(!partial.2);
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::FinalAgg)));
   assert!(split.has_local(|local| matches!(local, LocalExec::Sort)));
   Ok(())
@@ -240,7 +240,7 @@ fn q1_shape_with_computed_project_items_pushes_partial_agg() -> Result<(), Error
   let split = split(&plan, q1_scan_hints())?;
   assert!(split.has_exec(|exec| matches!(
     exec,
-    TiKvExec::PartialAgg { group_by_li, agg_li, streamed: false }
+    ScanPushdown::PartialAgg { group_by_li, agg_li, streamed: false }
       if group_by_li.as_slice() == [s_flag, s_status] && agg_li.len() == 6
   )));
   Ok(())

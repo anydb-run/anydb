@@ -2,7 +2,8 @@
 
 use core::time::Duration;
 
-use hio::{Runtime, time::sleep};
+use hio::Runtime;
+use hio_exec::sleep;
 
 use super::harness::{
   TestResult, Wire, connect, exec, http_get, on_test_stack, scalar, start_cluster,

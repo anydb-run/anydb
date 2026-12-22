@@ -1,6 +1,6 @@
 // LATERAL right-side width derivation.
 
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder<B>, B: KvClient>
+impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder<B>, B: KvStore>
   Compiler<D, P, L, B>
 {
   fn plan_width(&self, id: PlanId) -> Option<usize> {

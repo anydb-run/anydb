@@ -122,7 +122,7 @@ impl SetOpPartWriter {
     }
   }
 
-  async fn push_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn push_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     row: DataRow,
@@ -162,7 +162,7 @@ impl SetOpPartWriter {
     Ok(())
   }
 
-  async fn flush_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn flush_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     part: u16,
@@ -188,7 +188,7 @@ impl SetOpPartWriter {
     Ok(())
   }
 
-  async fn finish<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn finish<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,
@@ -197,7 +197,7 @@ impl SetOpPartWriter {
     Ok(())
   }
 
-  async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,
@@ -246,7 +246,7 @@ type SpillPair = (
   Option<SpillManager<SpillBackend>>,
 );
 
-impl<B: KvClient> SetOpExec<B> {
+impl<B: KvStore> SetOpExec<B> {
   fn acquire_spill_pair<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     need_right: bool,

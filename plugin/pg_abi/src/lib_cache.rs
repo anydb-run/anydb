@@ -3,7 +3,7 @@
 use std::{path::PathBuf, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_plugin_spi::PluginScope;
+use anydb_engine_spi::PluginScope;
 use ihash::HashSet;
 
 use crate::{

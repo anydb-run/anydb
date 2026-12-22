@@ -3,8 +3,9 @@
 use core::{cmp::Ordering, mem};
 use std::{borrow::Cow, str};
 
-use anydb_base::{KeyBound, KeyRange, SqlType, strinc};
+use anydb_base::{Datum, KeyBound, KeyRange, SqlType, strinc};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue};
+use anydb_index::{IndexKeyBuf, encode_key_col_into};
 use anydb_tuple::{INT_TAG, UINT_TAG, decode_i64, encode_i64, encode_key};
 
 mod extract;
@@ -135,7 +136,11 @@ pub struct PruneResult {
 ///
 /// `key_slot` is the slot of the primary-key column inside the scan row. The
 /// returned ranges are sorted and non-overlapping.
-pub fn prune_scan(plan: &PlanRef<'_>, filter: Option<ExprId>, key_slot: u32) -> Result<PruneResult> {
+pub fn prune_scan(
+  plan: &PlanRef<'_>,
+  filter: Option<ExprId>,
+  key_slot: u32,
+) -> Result<PruneResult> {
   prune_scan_with_params(plan, filter, key_slot, &[])
 }
 
@@ -400,6 +405,18 @@ pub fn like_column_range(pattern: &str, encode: impl Fn(&[u8]) -> Option<Vec<u8>
     LikeRange::Exact { begin, end }
   } else {
     LikeRange::Necessary { begin, end }
+  }
+}
+
+/// Encode a pattern prefix for both index bounds and statistics lookups.
+pub(super) fn like_key_bounds(pattern: &str) -> Option<(KeyBound, KeyBound)> {
+  match like_column_range(pattern, |raw| {
+    let mut buf = IndexKeyBuf::new();
+    encode_key_col_into(Datum::Bytea(raw), &mut buf).ok()?;
+    Some(buf.into_vec())
+  }) {
+    LikeRange::Exact { begin, end } | LikeRange::Necessary { begin, end } => Some((begin, end)),
+    LikeRange::Unprunable => None,
   }
 }
 

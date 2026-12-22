@@ -6,23 +6,21 @@ use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, LeaseOwnerKind, NodeLease, SubLease,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
+
+use super::support::{TestCluster, TestStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> Result<Catalog<MockTiKvClient>, Box<dyn error::Error>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &TestCluster) -> Result<Catalog<TestStore>, Box<dyn error::Error>> {
+  Ok(Catalog::new(cluster.store()?)?)
 }
 
 #[test]
 fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let owner = LeaseOwnerId::new([1; 16]);
@@ -157,7 +155,7 @@ fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
 fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let owner = LeaseOwnerId::new([2; 16]);

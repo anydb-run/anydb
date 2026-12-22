@@ -3,11 +3,9 @@
 use core::mem::size_of;
 
 use anydb_base::{Datum, SqlType};
-use xor_filter::Desc;
+use xor_filter::{DEFAULT_BITS_PER_KEY, Desc, FastLocalBloomBuilder};
 
-use super::{
-  MAX_BLOOM_KEY_CNT, NumericHash, RuntimeFilter, bloom::bloom_byte_for_keys, hash_datum_mode,
-};
+use super::{MAX_BLOOM_KEY_CNT, NumericHash, RuntimeFilter, hash_datum_mode};
 use crate::error::Result;
 
 /// Capacity of a freshly grown non-empty `Vec` holding `len` elements.
@@ -53,7 +51,10 @@ fn bf8_build_peak_byte(key_cnt: usize, hash_cap: usize) -> Option<usize> {
 pub fn filter_build_peak_byte(key_cnt: usize, hash_cap: usize) -> Option<usize> {
   let hash_byte = hash_cap.checked_mul(size_of::<u64>())?;
   if key_cnt <= MAX_BLOOM_KEY_CNT {
-    Some(hash_byte.saturating_add(bloom_byte_for_keys(key_cnt)?))
+    Some(hash_byte.saturating_add(FastLocalBloomBuilder::byte_len_for_keys(
+      key_cnt,
+      DEFAULT_BITS_PER_KEY,
+    )?))
   } else {
     bf8_build_peak_byte(key_cnt, hash_cap)
   }

@@ -9,8 +9,8 @@ use anydb_base::{
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
   SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_UNDEFINED_OBJECT, SqlType, lookup_condition,
 };
+use anydb_engine_spi::PluginErr;
 use anydb_pg_abi::AbiError;
-use anydb_plugin_spi::PluginErr;
 
 #[test]
 fn oid_contract_resolves_from_base_without_dialect_crate() {

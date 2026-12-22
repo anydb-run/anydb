@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginAbort, PluginHost};
+use anydb_engine_spi::{PluginAbort, PluginHost};
+use anydb_plugin_spi::LocalPluginCallCtx;
 use hio_sync::AbortSource;
 
 #[test]

@@ -1,12 +1,30 @@
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
-use anydb_exec::{BoundScalar, ChunkRowsExec, CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan, CorrelatedSubquerySpec, DataRow, DecorrelatedIn, Error as ExecError, ExecContext, HioSpillDevice, OuterKeyExpr, OuterRowCell, PhysExec, Predicate, ScalarExpr, ScanExec, SequenceExec, SequenceMeta, SequenceState, SlotValue, SpillBackend, SpillManager, SubqueryCell, ValuesExec};
-use anydb_expr::ExprNode;
-use anydb_plan::{PlanIr, PlanNode, SequenceCall, SequenceCallKind, Slot, SubqueryKind, SubqueryRef};
-use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::{MockRuntime, Runtime, sync::AbortSource};
-use std::{cell::Cell, cell::RefCell, env, error, fs, process, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  env, error, fs, process,
+  rc::Rc,
+};
 
-use super::{TestResult, int, int4, decimal, ty, CountingRowSource, InFilterSpec, compile_in_filter_plan, drain_exec};
+use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+use anydb_exec::{
+  BoundScalar, ChunkRowsExec, CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec,
+  CorrelatedSubqueryPlan, CorrelatedSubquerySpec, DataRow, DecorrelatedIn, Error as ExecError,
+  ExecContext, HioSpillDevice, OuterKeyExpr, OuterRowCell, PhysExec, Predicate, ScalarExpr,
+  ScanExec, SequenceExec, SequenceMeta, SequenceState, SlotValue, SpillBackend, SpillManager,
+  SubqueryCell, ValuesExec,
+};
+use anydb_expr::ExprNode;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_plan::{
+  PlanIr, PlanNode, SequenceCall, SequenceCallKind, Slot, SubqueryKind, SubqueryRef,
+};
+use anydb_sql_dialect::{NoSysView, PgDialect};
+use hio::{MockRuntime, Runtime};
+use hio_sync::AbortSource;
+
+use super::{
+  CountingRowSource, InFilterSpec, TestResult, compile_in_filter_plan, decimal, drain_exec, int,
+  int4, ty,
+};
 
 #[test]
 fn decorrelated_in_scans_inner_once_and_preserves_3vl() -> TestResult {
@@ -56,7 +74,8 @@ fn decorrelated_in_scans_inner_once_and_preserves_3vl() -> TestResult {
       distinct_inner: true,
       batch_size: 3,
     })?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let in_rows = drain_exec(&mut exec_in, &mut ctx).await?;
     let in_ids: Vec<i64> = in_rows
       .into_iter()
@@ -150,7 +169,8 @@ fn decorrelated_row_in_preserves_multi_col_nullability_and_3vl() -> TestResult {
       distinct_inner: false,
       batch_size: 4,
     })?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let in_ids: Vec<i64> = drain_exec(&mut exec_in, &mut ctx)
       .await?
       .into_iter()
@@ -209,7 +229,8 @@ fn decorrelated_uncorrelated_in_and_empty_sets_scan_once() -> TestResult {
       distinct_inner: false,
       batch_size: 5,
     })?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = drain_exec(&mut exec, &mut ctx).await?;
     assert_eq!(rows.len(), 20);
     assert_eq!(outer_cnt.get(), 1);
@@ -257,7 +278,7 @@ fn decorrelated_in_evaluates_lhs_once_per_outer_row() -> TestResult {
     // Wrap 3 outer rows with `nextval('lhs_seq')`, appending col 1 (`seq_val`).
     // Inner has 100 rows across batches for k=1 and empty for k=2.
     // Even with spilled / multi-batch inner rows, each outer row must advance `lhs_seq` once.
-    let state = Rc::new(RefCell::new(SequenceState::new()));
+    let state = Rc::new(RefCell::new(SequenceState::<ScopedMemKvStore>::new()));
     let seq_meta = SequenceMeta {
       start: 1,
       increment: 1,
@@ -343,7 +364,8 @@ fn decorrelated_in_evaluates_lhs_once_per_outer_row() -> TestResult {
         subquery: shared,
       },
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = drain_exec(&mut exec, &mut ctx).await?;
     assert_eq!(rows, vec![vec![int(1), int(2)]]);
     assert_eq!(inner_scan_cnt.get(), 1);
@@ -430,7 +452,8 @@ fn decorrelated_in_enforces_work_mem_and_spills_preserving_3vl() -> TestResult {
       },
     )));
     let mut no_spill_ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(64);
     let err = drain_exec(&mut unspilled, &mut no_spill_ctx)
       .await
       .expect_err("resident index over tight work_mem without spill must fail");
@@ -471,9 +494,10 @@ fn decorrelated_in_enforces_work_mem_and_spills_preserving_3vl() -> TestResult {
       distinct_inner: false,
       batch_size: 13,
     })?;
-    let mut spill_ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty())
-      .with_work_mem(64)
-      .with_spill_dir(spill_root.clone());
+    let mut spill_ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(64)
+        .with_spill_dir(spill_root.clone());
     let rows1 = drain_exec(&mut exec_spilled_in, &mut spill_ctx).await?;
     assert_eq!(rows1.len(), 1);
     assert_eq!(rows1[0][3], int(1));
@@ -576,7 +600,8 @@ fn decorrelated_in_handles_mixed_numeric_types_exact_ints_and_cancellation() -> 
       distinct_inner: false,
       batch_size: 2,
     })?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = drain_exec(&mut exec, &mut ctx).await?;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][2], int(base));
@@ -598,7 +623,8 @@ fn decorrelated_in_handles_mixed_numeric_types_exact_ints_and_cancellation() -> 
     let abort = AbortSource::new();
     abort.abort();
     let mut cancel_ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_abort(abort.token());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_abort(abort.token());
     let err = drain_exec(&mut abort_exec, &mut cancel_ctx)
       .await
       .expect_err("pre-cancelled context must abort correlated IN");
@@ -613,4 +639,3 @@ fn decorrelated_in_handles_mixed_numeric_types_exact_ints_and_cancellation() -> 
   })?;
   Ok(())
 }
-

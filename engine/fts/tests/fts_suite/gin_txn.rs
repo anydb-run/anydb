@@ -4,10 +4,10 @@ use std::time::{Duration, Instant};
 use anydb_base::{IndexId, TimeoutBudget, TimeoutKind};
 use anydb_fts::{
   Error as GinError,
-  gin::{GinConfig, GinKeySpace, GinStore, ShardedGin, TiKvGinStore},
+  gin::{GinConfig, GinKeySpace, GinStore, ShardedGin, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::*;
@@ -16,7 +16,7 @@ use crate::support::*;
 fn multi_transaction_write_conflict_rejects_the_loser() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(21)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(1);
@@ -55,7 +55,7 @@ fn multi_transaction_write_conflict_rejects_the_loser() -> Result<(), TestError>
 fn savepoint_rollback_drops_the_inner_document() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(22)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -86,7 +86,7 @@ fn savepoint_rollback_drops_the_inner_document() -> Result<(), TestError> {
 fn cross_session_search_reads_the_committed_index() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(23)))?;
     let alloc = allocator(&cluster)?;
     // The reader pins its snapshot before the writer commits.
@@ -118,7 +118,7 @@ fn cross_session_search_reads_the_committed_index() -> Result<(), TestError> {
 fn tombstone_without_vector_clears_the_handle_row() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(24)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(1);
@@ -131,7 +131,7 @@ fn tombstone_without_vector_clears_the_handle_row() -> Result<(), TestError> {
     // Simulate a lost vector row while the document handle row is still live.
     {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       store
         .delete(&gin.key().doc_vector_key(first), TimeoutBudget::empty())
         .await?;
@@ -144,7 +144,7 @@ fn tombstone_without_vector_clears_the_handle_row() -> Result<(), TestError> {
       doc_id
     };
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let all = gin.all_doc_set(&mut store, TimeoutBudget::empty()).await?;
     assert_eq!(all.len(), 1, "the vector-less ghost handle row is removed");
     assert!(all.contains(second));
@@ -158,7 +158,7 @@ fn tombstone_without_vector_clears_the_handle_row() -> Result<(), TestError> {
 fn search_rejects_an_expired_budget_before_a_batch_read() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(25)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -168,7 +168,7 @@ fn search_rejects_an_expired_budget_before_a_batch_read() -> Result<(), TestErro
       .checked_sub(Duration::from_secs(1))
       .expect("a past instant");
     let budget = TimeoutBudget::new(Some(deadline), None, None);
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .search(&mut store, &phrase, budget)
       .await
@@ -193,7 +193,7 @@ fn chunk_key_rejects_an_out_of_range_shard() -> Result<(), TestError> {
 fn resolve_handle_rejects_a_short_integer_suffix() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(27)))?;
     let alloc = allocator(&cluster)?;
     let doc = {
@@ -204,7 +204,7 @@ fn resolve_handle_rejects_a_short_integer_suffix() -> Result<(), TestError> {
     };
     {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       store
         .put(
           &gin.key().doc_key(doc),
@@ -215,7 +215,7 @@ fn resolve_handle_rejects_a_short_integer_suffix() -> Result<(), TestError> {
       txn.commit().await?;
     }
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .resolve_handle_li(&mut store, &[doc], TimeoutBudget::empty())
       .await

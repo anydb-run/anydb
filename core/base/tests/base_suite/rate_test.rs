@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use anydb_base::WindowRateLimiter;
+use hio_ctrl::WindowRateLimiter;
 
 #[test]
 fn limit_is_enforced_per_key_and_window() {

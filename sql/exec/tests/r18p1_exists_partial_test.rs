@@ -4,6 +4,7 @@
 //! consumption, SQL 3VL / NULL semantics, multi-region merging, and safe fallback.
 
 use std::{cell::RefCell, error, rc::Rc};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
@@ -29,9 +30,9 @@ fn ty(sql_type: SqlType) -> ExprTy {
   }
 }
 
-fn run_phys(mut exec: PhysExec) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
+fn run_phys(mut exec: PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let rt = MockRuntime::new()?;
-  let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(1024 * 1024);
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(1024 * 1024);
   rt.block_on(async move {
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -54,12 +55,12 @@ struct ExistsPartialLeaf {
   raw_inner_called: bool,
 }
 
-impl LeafBuilder for ExistsPartialLeaf {
+impl LeafBuilder<ScopedMemKvStore> for ExistsPartialLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     if id == self.outer_id {
       return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
         self.outer_ty.clone(),
@@ -81,7 +82,7 @@ impl LeafBuilder for ExistsPartialLeaf {
     _plan: &PlanRef<'_>,
     scan_id: PlanId,
     spec: &ExistsPartialAggSpec,
-  ) -> anydb_exec::Result<Option<ExistsPartialAggLeaf>> {
+  ) -> anydb_exec::Result<Option<ExistsPartialAggLeaf<ScopedMemKvStore>>> {
     if scan_id != self.inner_id {
       return Ok(None);
     }
@@ -257,7 +258,7 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   assert!(leaf.borrow().partial_called);
   let out = run_phys(exec)?;
   assert_eq!(out, vec![vec![OwnedDatum::Int8(1)], vec![OwnedDatum::Int8(3)]]);
@@ -276,7 +277,7 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   let out = run_phys(exec)?;
   assert_eq!(out, vec![vec![OwnedDatum::Int8(2)], vec![OwnedDatum::Null]]);
 
@@ -305,7 +306,7 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   assert!(leaf.borrow().partial_called);
   assert!(leaf.borrow().raw_inner_called);
   let out = run_phys(exec)?;
@@ -316,7 +317,7 @@ fn exists_partial_dedupe_q4_int_fast_path_and_fallback() -> TestResult {
 #[test]
 fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestResult {
   // Int8 key + Int4 val exercises the compact r17p3 i64 path with MinMax PartialAgg.
-  // Wire layout matches compile_dag_plan: [MIN(val), MAX(val), key].
+  // Partial layout: [MIN(val), MAX(val), key].
   let layout = PartialAggLayout {
     out_ty: vec![SqlType::Int4, SqlType::Int4, SqlType::Int8],
     agg_state_li: vec![
@@ -379,7 +380,7 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   assert!(leaf.borrow().partial_called);
   let out = run_phys(exec)?;
   assert_eq!(
@@ -408,7 +409,7 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   let out = run_phys(exec)?;
   assert_eq!(
     out,
@@ -492,7 +493,7 @@ fn exists_partial_minmax_q21_preserves_sql_3vl_and_multi_region_merge() -> TestR
     partial_called: false,
     raw_inner_called: false,
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), Rc::clone(&leaf))?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), Rc::clone(&leaf))?;
   let out = run_phys(exec)?;
   assert_eq!(
     out,

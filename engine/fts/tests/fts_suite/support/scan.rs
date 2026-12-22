@@ -5,19 +5,19 @@ use std::error::Error as StdError;
 use anydb_base::{TimeoutBudget, next_key};
 use anydb_fts::{
   KvPair, Result as GinResult,
-  gin::{GinStore, SCAN_PAGE, ShardedGin, TiKvGinStore},
+  gin::{GinStore, KvGinStore, SCAN_PAGE, ShardedGin},
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_store::SqlTxn;
 
 /// Scans at most `max` key/value pairs of `[begin, end)` page by page.
 pub async fn page_li(
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   begin: &[u8],
   end: Option<&[u8]>,
   max: u32,
 ) -> GinResult<Vec<KvPair>> {
-  let mut store = TiKvGinStore::new(txn);
+  let mut store = KvGinStore::new(txn);
   let mut out = Vec::new();
   let mut cursor = begin.to_vec();
   while out.len() < max as usize {
@@ -41,7 +41,7 @@ pub async fn page_li(
 /// Pending delta rows of one lexeme, capped at `max`.
 pub async fn delta_row_li(
   gin: &ShardedGin,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   lexeme: &str,
   max: u32,
 ) -> Result<Vec<Vec<u8>>, Box<dyn StdError>> {

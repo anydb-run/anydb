@@ -1,6 +1,7 @@
 //! Shared org fixtures and the gated quota store of the deterministic race tests.
 
 pub mod clock_client;
+pub mod fault_client;
 pub mod gate_client;
 pub mod login;
 pub mod recording_client;
@@ -13,15 +14,14 @@ use anydb_base::{
   AuthCredential, EngineKind, LeaseOwnerId, NodeId, OrgId, RoleId, RoleScope, TimeoutBudget,
   TimeoutCeiling, Tso,
 };
-use anydb_catalog::commit_mutation_li;
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_engine_spi::EngineLoginReq;
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvStore, WriteCond};
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, EnabledEngineSet, EngineAllocation, Error,
-  LeaseReq, OrgLoader, OrgMeta, OrgPlane, OrgRole, OrgSnapshot, REQUEST_SOURCE,
+  LeaseReq, OrgLoader, OrgMeta, OrgPlane, OrgRole, OrgSnapshot,
 };
-use hio::sync::Notify;
+use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt, HashSet};
 
 /// Call phase that one gated store can park for a deterministic race.
@@ -523,17 +523,17 @@ pub fn lease_slice(scope: ConnLeaseScope, granted: u32, expires_at_ms: u64) -> C
 /// Production front ends write the rows of [`OrgSnapshot::encode_row_li`]
 /// directly, so this helper reproduces that contract for the replacement tests:
 /// rows owned by `previous` but absent from `snapshot` are deleted in the same
-/// commit, and rows absent from `previous` carry `Assertion::NotExist`.
-pub async fn write_snapshot<B: KvClient + Clone + 'static>(
+/// commit, and rows absent from `previous` carry `WriteCond::IfAbsent`.
+pub async fn write_snapshot<B: KvStore>(
   backend: &B,
   previous: Option<&OrgSnapshot>,
   snapshot: &OrgSnapshot,
   budget: TimeoutBudget,
 ) -> Result<Tso, Error> {
   let row_li = snapshot.encode_row_li()?;
-  let Some(primary) = row_li.first().map(|(key, _)| key.clone()) else {
+  if row_li.is_empty() {
     return Err(Error::CorruptKey);
-  };
+  }
   let old_row_li = match previous {
     Some(previous) => previous.encode_row_li()?,
     None => Vec::new(),
@@ -543,17 +543,18 @@ pub async fn write_snapshot<B: KvClient + Clone + 'static>(
   let mut mutation_li = Vec::with_capacity(row_li.len() + old_row_li.len());
   for (key, _) in &old_row_li {
     if !new_key_set.contains(key.as_slice()) {
-      mutation_li.push(MutationEntry::delete(key));
+      mutation_li.push(CatalogMutation::delete(key));
     }
   }
   for (key, value) in &row_li {
-    let mut entry = MutationEntry::put(key, value);
+    let mut entry = CatalogMutation::put(key, value);
     if !old_key_set.contains(key.as_slice()) {
-      entry = entry.with_assertion(Assertion::NotExist);
+      entry = entry.with_cond(WriteCond::IfAbsent);
     }
     mutation_li.push(entry);
   }
-  let commit_ts =
-    commit_mutation_li(backend, mutation_li, &primary, budget, REQUEST_SOURCE).await?;
+  let commit_ts = commit_mutation_li(backend, mutation_li, budget)
+    .await
+    .map_err(Error::from)?;
   Ok(Tso::new(commit_ts))
 }

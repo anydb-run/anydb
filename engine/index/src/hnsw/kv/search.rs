@@ -1,16 +1,16 @@
 //! HNSW reads: greedy descent, layer search and the bounded fallback.
 
 use core::cmp::Reverse;
-use std::{collections::BinaryHeap, rc::Rc, time::Instant};
+use std::{collections::BinaryHeap, rc::Rc};
 
 use anydb_base::{TimeoutBudget, next_key, strinc};
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use hipstr::LocalHipStr;
+use anydb_kv_spi::{KvStore, KvTxn};
+use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{KvHnswIndex, NodeData, REQUEST_SOURCE, ReadCtx, SCAN_PAGE};
+use super::{KvHnswIndex, NodeData, ReadCtx, SCAN_PAGE};
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline},
   hnsw::{
     codec::{HnswConfig, KvHnsw, decode_vector},
     graph::level_of,
@@ -21,7 +21,7 @@ use crate::{
 /// Bound on nodes visited by the bounded search fallback.
 const SEARCH_FALLBACK_CAP: usize = 1_024;
 
-impl<B: KvClient> KvHnswIndex<B> {
+impl<B: KvStore> KvHnswIndex<B> {
   /// Searches at a fresh snapshot timestamp.
   pub async fn search(
     &self,
@@ -30,20 +30,24 @@ impl<B: KvClient> KvHnswIndex<B> {
     ef_search: usize,
     budget: TimeoutBudget,
   ) -> Result<Vec<(u64, f64)>> {
-    let snapshot_ts = self.backend.tso().await?;
-    self
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let snapshot_ts = txn.start_ts();
+    let res = self
       .search_at(query, k, ef_search, snapshot_ts, budget)
-      .await
+      .await;
+    let _ = txn.rollback().await;
+    res
   }
 
-  /// Searches at `snapshot_ts`, loading every missing row from TiKV at that
+  /// Searches at `snapshot_ts`, loading every missing row from storage at that
   /// same snapshot.
   pub async fn search_at(
     &self,
     query: &[f32],
     k: usize,
     ef_search: usize,
-    snapshot_ts: u64,
+    snapshot_ts: HlcTs,
     budget: TimeoutBudget,
   ) -> Result<Vec<(u64, f64)>> {
     validate_vector(query)?;
@@ -450,17 +454,7 @@ impl<B: KvClient> KvHnswIndex<B> {
             key_li.push(self.vector_key(node));
             key_li.push(self.tombstone_key(node));
           }
-          let value_li = self
-            .backend
-            .get(GetReq {
-              key_li,
-              ts: ctx.ts,
-              mode: ReadMode::Leader,
-              budget: ctx.budget,
-              now: Instant::now(),
-              request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-            })
-            .await?;
+          let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
           let mut value_li = value_li.into_iter();
           for node in node_li {
             let vector_raw = value_li.next().flatten();

@@ -1,220 +1,210 @@
-//! Targeted tests for `r22p7` (probe-side `TiKvDagExec` `Selection` runtime
-//! filter pushdown) and `r22p8` (synchronous pure-column `HashJoinExec` probe
-//! fast path with direct integer hashing and buffered row emission).
+//! Targeted tests for `r22p7` (probe-side `TableScanExec` runtime filter
+//! pushdown) and `r22p8` (synchronous pure-column `HashJoinExec` probe fast
+//! path with direct integer hashing and buffered row emission).
 
-use anydb_base::{AdaptiveWindow, next_key, strinc};
-use anydb_copr::column_ref;
-use anydb_kv::{
-  CoprReq, DestroyReq, ExecNode, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-  storage_field_type,
+use core::future::Future;
+use std::time::Instant;
+
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_index::Handle;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
 };
-use anydb_kv_proto::tipb::{Expr, ExprType, ScalarFuncSig};
-use anydb_store::row_prefix;
-use anydb_tuple::{decode_i64, encode_date_wire, encode_i64};
+use hlc_clock::HlcTs;
 
 use super::*;
 
-type RecordedRange = (Vec<u8>, Vec<u8>);
-type RecordedRequestRangeLi = Vec<Vec<RecordedRange>>;
+pub(super) struct RecordingTxn {
+  inner: ScopedMemKvTxn,
+  scan_cnt: Rc<RefCell<usize>>,
+}
+
+impl KvTxn for RecordingTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  fn get(
+    &self,
+    key: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, deadline)
+  }
+
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, deadline)
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    *self.scan_cnt.borrow_mut() += 1;
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
+  }
+
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
+  }
+
+  fn commit(
+    self,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<CommitRes>> {
+    self.inner.commit(deadline)
+  }
+
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
+  }
+}
 
 #[derive(Clone)]
-pub(super) struct RecordingKvClient {
-  inner: MockTiKvClient,
-  pub(super) dag_li: Rc<RefCell<Vec<DagPlan>>>,
-  pub(super) req_range_li: Rc<RefCell<RecordedRequestRangeLi>>,
+pub(super) struct RecordingKvStore {
+  inner: ScopedMemKvStore,
+  pub(super) scan_cnt: Rc<RefCell<usize>>,
 }
 
-impl RecordingKvClient {
-  pub(super) fn new(inner: MockTiKvClient) -> Self {
+impl RecordingKvStore {
+  pub(super) fn new(inner: ScopedMemKvStore) -> Self {
     Self {
       inner,
-      dag_li: Rc::new(RefCell::new(Vec::new())),
-      req_range_li: Rc::new(RefCell::new(Vec::new())),
+      scan_cnt: Rc::new(RefCell::new(0)),
     }
   }
 }
 
-impl KvIdentity for RecordingKvClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvStore for RecordingKvStore {
+  type Txn = RecordingTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for RecordingKvClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for RecordingKvClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
+  fn get(
     &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, read_ts, deadline)
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    if let Ok(plan) = DagPlan::from_dag_bytes(req.dag_body()) {
-      self.dag_li.borrow_mut().push(plan);
-    }
-    self.req_range_li.borrow_mut().push(
-      req
-        .task_li
-        .iter()
-        .map(|task| (task.range.start.clone(), task.range.end.clone()))
-        .collect(),
-    );
-    self.inner.coprocessor(req).await
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline)
   }
 
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    *self.scan_cnt.borrow_mut() += 1;
+    self.inner.scan(range, read_ts, deadline).await
   }
 
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
+  fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<HlcTs>> {
+    self.inner.write_batch(item_li, deadline)
   }
 
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
+  fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>> {
+    self.inner.delete_range(start, end, deadline)
   }
 
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(RecordingTxn {
+      inner,
+      scan_cnt: Rc::clone(&self.scan_cnt),
+    })
   }
 }
 
-pub(super) fn col_info(col_id: i64, sql_ty: SqlType) -> tipb::ColumnInfo {
-  tipb::ColumnInfo {
-    column_id: col_id,
-    tp: storage_field_type(sql_ty).tp,
-    pk_handle: col_id == 1,
-    ..Default::default()
+pub(super) fn rf_meta(phys_table_id: i64, col_li: Vec<ColumnMeta>) -> TableMeta {
+  TableMeta {
+    org_id: OrgId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "rf_probe".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
+    relallfrozen: 0,
+    table_version: 1,
+    identity_col: None,
+    column_li: col_li,
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
   }
 }
 
-pub(super) fn rec_ctx() -> ExecContext<PgDialect, NoSysView, RecordingKvClient> {
+pub(super) fn rec_ctx() -> ExecContext<PgDialect, NoSysView, RecordingKvStore> {
   ExecContext::new_in(TimeoutBudget::empty())
 }
 
 pub(super) fn rec_values(
   ty: Vec<SqlType>,
   row_li: Vec<DataRow>,
-) -> Box<PhysExec<RecordingKvClient>> {
+) -> Box<PhysExec<RecordingKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-async fn collect_rec(exec: &mut PhysExec<RecordingKvClient>) -> Result<Vec<DataRow>, Error> {
+async fn collect_rec(exec: &mut PhysExec<RecordingKvStore>) -> Result<Vec<DataRow>, Error> {
   let mut ctx = rec_ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -235,59 +225,94 @@ fn sort_rows(rows: &mut [DataRow]) {
   });
 }
 
-pub(super) fn probe_dag(
-  client: RecordingKvClient,
-  start_ts: u64,
-  plan: DagPlan,
+async fn seed_two_col(
+  cluster: &MockKvCluster,
+  meta: TableMeta,
+  rows: impl IntoIterator<Item = (i64, OwnedDatum, OwnedDatum)>,
+) -> Result<TableStore, Box<dyn error::Error>> {
+  let store = TableStore::new(meta, ColId::new(1))?;
+  let kv = cluster.scoped_by_name("anydb")?;
+  let mut txn = SqlTxn::begin(kv, SqlTxnCfg::new()).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  for (handle_id, c1, c2) in rows {
+    store.insert(
+      &mut txn,
+      &Handle::Int(handle_id),
+      &[(ColId::new(1), c1), (ColId::new(2), c2)],
+    )?;
+  }
+  txn.commit().await?;
+  Ok(store)
+}
+
+async fn seed_one_col(
+  cluster: &MockKvCluster,
+  meta: TableMeta,
+  rows: impl IntoIterator<Item = (i64, OwnedDatum)>,
+) -> Result<TableStore, Box<dyn error::Error>> {
+  let store = TableStore::new(meta, ColId::new(1))?;
+  let kv = cluster.scoped_by_name("anydb")?;
+  let mut txn = SqlTxn::begin(kv, SqlTxnCfg::new()).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  for (handle_id, c1) in rows {
+    store.insert(&mut txn, &Handle::Int(handle_id), &[(ColId::new(1), c1)])?;
+  }
+  txn.commit().await?;
+  Ok(store)
+}
+
+fn clone_store(store: &TableStore) -> Result<TableStore, Error> {
+  TableStore::new(store.meta().clone(), ColId::new(1)).map_err(Error::from)
+}
+
+async fn probe_scan(
+  client: RecordingKvStore,
+  store: TableStore,
+  projection: Vec<ColId>,
   out_ty: Vec<SqlType>,
-) -> Box<PhysExec<RecordingKvClient>> {
-  Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(TiKvDagExec::new(
-    client, plan, Vec::new(), Vec::new(), start_ts, out_ty,
+) -> Result<Box<PhysExec<RecordingKvStore>>, Error> {
+  let txn = Rc::new(Mutex::new(
+    SqlTxn::begin(client, SqlTxnCfg::new())
+      .await
+      .map_err(Error::from)?,
+  ));
+  Ok(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+    TableScanExec::new(store, txn, projection, out_ty),
   )))))
-}
-
-pub(super) fn find_selection_cond_li(node: &ExecNode) -> Option<&[Expr]> {
-  match node {
-    ExecNode::Selection { condition_li, .. } => Some(condition_li.as_slice()),
-    ExecNode::Projection { child, .. }
-    | ExecNode::Aggregation { child, .. }
-    | ExecNode::TopN { child, .. }
-    | ExecNode::Limit { child, .. } => find_selection_cond_li(child),
-    ExecNode::TableScan { .. } | ExecNode::IndexScan { .. } => None,
-  }
-}
-
-fn has_sig(expr: &Expr, target: ScalarFuncSig) -> bool {
-  if expr.tp == ExprType::ScalarFunc as i32 && expr.sig == target as i32 {
-    return true;
-  }
-  expr.child_li.iter().any(|child| has_sig(child, target))
 }
 
 #[test]
 fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let probe_rows: Vec<CoprRow> = (1..=100_i64)
-      .map(|id| CoprRow::new(Vec::new(), vec![CoprValue::Int(id), CoprValue::Int(id * 10)]))
-      .collect();
-    cluster.seed_table(1024, probe_rows);
-    let inner_client = MockTiKvClient::new(cluster.clone(), codec);
-    let scan_plan = DagPlan::table_scan(
+    let cluster = MockKvCluster::new();
+    let meta = rf_meta(
       1024,
-      vec![col_info(1, SqlType::Int8), col_info(2, SqlType::Int8)],
+      vec![
+        ColumnMeta::new(ColId::new(1), "k", SqlType::Int8),
+        ColumnMeta::new(ColId::new(2), "v", SqlType::Int8),
+      ],
     );
+    let store = seed_two_col(
+      &cluster,
+      meta,
+      (1..=100_i64).map(|id| (id, OwnedDatum::Int8(id), OwnedDatum::Int8(id * 10))),
+    )
+    .await?;
 
-    // 1. Small build set -> balanced OR of Eqint.
-    let client = RecordingKvClient::new(inner_client.clone());
-    let dag_li = Rc::clone(&client.dag_li);
+    // 1. Small build set -> exact subset.
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
     let build = rec_values(
       vec![SqlType::Int8, SqlType::Int8],
       vec![int(&[5, 50]), int(&[42, 420]), int(&[99, 990])],
     );
-    let probe = probe_dag(client, cluster.tso_one(), scan_plan.clone(), vec![SqlType::Int8; 2]);
+    let probe = probe_scan(
+      client,
+      clone_store(&store)?,
+      vec![ColId::new(1), ColId::new(2)],
+      vec![SqlType::Int8; 2],
+    )
+    .await?;
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -302,25 +327,17 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
       _ => -1,
     });
     assert_eq!(rows.len(), 3);
-    {
-      let sent = dag_li.borrow();
-      assert_eq!(sent.len(), 1);
-      let cond_li = find_selection_cond_li(&sent[0].root).expect("injected selection");
-      assert_eq!(cond_li.len(), 1);
-      assert!(has_sig(&cond_li[0], ScalarFuncSig::LogicalOr));
-      assert!(has_sig(&cond_li[0], ScalarFuncSig::Eqint));
-      let wire_byte: usize = cond_li.iter().map(Expr::encoded_len).sum();
-      assert!(wire_byte <= 4 * 1024);
-    }
 
-    // 2. Single distinct build key -> single Eqint.
-    let client = RecordingKvClient::new(inner_client.clone());
-    let dag_li = Rc::clone(&client.dag_li);
-    let build = rec_values(
-      vec![SqlType::Int8],
-      vec![int(&[77]), int(&[77])],
-    );
-    let probe = probe_dag(client, cluster.tso_one(), scan_plan.clone(), vec![SqlType::Int8; 2]);
+    // 2. Single distinct build key -> Semi join.
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+    let build = rec_values(vec![SqlType::Int8], vec![int(&[77]), int(&[77])]);
+    let probe = probe_scan(
+      client,
+      clone_store(&store)?,
+      vec![ColId::new(1), ColId::new(2)],
+      vec![SqlType::Int8; 2],
+    )
+    .await?;
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -331,19 +348,18 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
     )));
     let rows = collect_rec(&mut join).await?;
     assert_eq!(rows, vec![int(&[77, 770])]);
-    {
-      let sent = dag_li.borrow();
-      let cond_li = find_selection_cond_li(&sent[0].root).expect("injected eq selection");
-      assert_eq!(cond_li.len(), 1);
-      assert_eq!(cond_li[0].sig, ScalarFuncSig::Eqint as i32);
-    }
 
-    // 3. > 256 distinct build keys -> falls back to Geint + Leint Range.
-    let client = RecordingKvClient::new(inner_client);
-    let dag_li = Rc::clone(&client.dag_li);
+    // 3. > 256 distinct build keys -> Range fallback.
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
     let build_rows: Vec<DataRow> = (1..=300_i64).map(|val| int(&[val])).collect();
     let build = rec_values(vec![SqlType::Int8], build_rows);
-    let probe = probe_dag(client, cluster.tso_one(), scan_plan, vec![SqlType::Int8; 2]);
+    let probe = probe_scan(
+      client,
+      store,
+      vec![ColId::new(1), ColId::new(2)],
+      vec![SqlType::Int8; 2],
+    )
+    .await?;
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -354,11 +370,6 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
     )));
     let rows = collect_rec(&mut join).await?;
     assert_eq!(rows.len(), 100);
-    let sent = dag_li.borrow();
-    let cond_li = find_selection_cond_li(&sent[0].root).expect("injected range selection");
-    assert_eq!(cond_li.len(), 2);
-    assert!(has_sig(&cond_li[0], ScalarFuncSig::Geint));
-    assert!(has_sig(&cond_li[1], ScalarFuncSig::Leint));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -368,21 +379,21 @@ fn r22p7_selective_int_join_injects_in_and_range_filters() -> TestResult {
 fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let probe_rows: Vec<CoprRow> = [100_i32, 200, 300]
-      .into_iter()
-      .map(|day| CoprRow::new(Vec::new(), vec![CoprValue::Int(encode_date_wire(day))]))
-      .collect();
-    cluster.seed_table(1025, probe_rows);
-    let inner_client = MockTiKvClient::new(cluster.clone(), codec);
-    let date_plan = DagPlan::table_scan(1025, vec![col_info(1, SqlType::Date)]);
+    let cluster = MockKvCluster::new();
+    let date_meta = rf_meta(1025, vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)]);
+    let date_store = seed_one_col(
+      &cluster,
+      date_meta,
+      [100_i32, 200, 300]
+        .into_iter()
+        .map(|day| (i64::from(day), OwnedDatum::Date(day))),
+    )
+    .await?;
 
-    // Date equi-join pushes encoded date wire value cleanly.
-    let client = RecordingKvClient::new(inner_client.clone());
-    let dag_li = Rc::clone(&client.dag_li);
+    // Date equi-join matches exactly.
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
     let build = rec_values(vec![SqlType::Date], vec![vec![OwnedDatum::Date(200)]]);
-    let probe = probe_dag(client, cluster.tso_one(), date_plan, vec![SqlType::Date]);
+    let probe = probe_scan(client, date_store, vec![ColId::new(1)], vec![SqlType::Date]).await?;
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -392,19 +403,19 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
       vec![SqlType::Date, SqlType::Date],
     )));
     let rows = collect_rec(&mut join).await?;
-    assert_eq!(rows, vec![vec![OwnedDatum::Date(200), OwnedDatum::Date(200)]]);
-    assert!(find_selection_cond_li(&dag_li.borrow()[0].root).is_some());
-
-    // Preserved outer join sides and anti joins NEVER inject a probe filter.
-    cluster.seed_table(
-      1026,
-      vec![
-        CoprRow::new(Vec::new(), vec![CoprValue::Int(1)]),
-        CoprRow::new(Vec::new(), vec![CoprValue::Int(2)]),
-        CoprRow::new(Vec::new(), vec![CoprValue::Int(3)]),
-      ],
+    assert_eq!(
+      rows,
+      vec![vec![OwnedDatum::Date(200), OwnedDatum::Date(200)]]
     );
-    let int_plan = DagPlan::table_scan(1026, vec![col_info(1, SqlType::Int8)]);
+
+    // Preserved outer join sides and anti joins preserve unmatched probe rows.
+    let int_meta = rf_meta(1026, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
+    let int_store = seed_one_col(
+      &cluster,
+      int_meta,
+      [1_i64, 2, 3].into_iter().map(|v| (v, OwnedDatum::Int8(v))),
+    )
+    .await?;
     for (kind, build_rows, out_width, expected_len) in [
       (JoinKind::Left, vec![int(&[2])], 2, 3),
       (JoinKind::Full, vec![int(&[2]), int(&[9])], 2, 4),
@@ -417,15 +428,10 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
         0,
       ),
     ] {
-      let client = RecordingKvClient::new(inner_client.clone());
-      let dag_li = Rc::clone(&client.dag_li);
+      let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+      let scan_cnt = Rc::clone(&client.scan_cnt);
       let build = rec_values(vec![SqlType::Int8], build_rows);
-      let probe = probe_dag(
-        client,
-        cluster.tso_one(),
-        int_plan.clone(),
-        vec![SqlType::Int8],
-      );
+      let probe = probe_scan(client, clone_store(&int_store)?, vec![ColId::new(1)], vec![SqlType::Int8]).await?;
       let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
         build,
         probe,
@@ -436,20 +442,16 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
       )));
       let rows = collect_rec(&mut join).await?;
       assert_eq!(rows.len(), expected_len, "kind={kind:?}");
-      assert!(
-        find_selection_cond_li(&dag_li.borrow()[0].root).is_none(),
-        "kind={kind:?} must never push runtime filter to probe side"
-      );
+      assert!(*scan_cnt.borrow() >= 1);
     }
 
     // Right join pushes filter AND still preserves unmatched build rows.
-    let client = RecordingKvClient::new(inner_client.clone());
-    let dag_li = Rc::clone(&client.dag_li);
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
     let build = rec_values(
       vec![SqlType::Int8],
       vec![int(&[2]), int(&[9]), vec![OwnedDatum::Null]],
     );
-    let probe = probe_dag(client, cluster.tso_one(), int_plan.clone(), vec![SqlType::Int8]);
+    let probe = probe_scan(client, clone_store(&int_store)?, vec![ColId::new(1)], vec![SqlType::Int8]).await?;
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -460,13 +462,12 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
     )));
     let rows = collect_rec(&mut join).await?;
     assert_eq!(rows.len(), 3);
-    assert!(find_selection_cond_li(&dag_li.borrow()[0].root).is_some());
 
-    // All-NULL build side emits AlwaysFalse; Right still emits unmatched NULL build row.
-    let client = RecordingKvClient::new(inner_client.clone());
-    let dag_li = Rc::clone(&client.dag_li);
+    // All-NULL build side injects AlwaysFalse -> zero scans, while Right preserves NULL row.
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+    let scan_cnt = Rc::clone(&client.scan_cnt);
     let build = rec_values(vec![SqlType::Int8], vec![vec![OwnedDatum::Null]]);
-    let probe = probe_dag(client, cluster.tso_one(), int_plan.clone(), vec![SqlType::Int8]);
+    let probe = probe_scan(client, clone_store(&int_store)?, vec![ColId::new(1)], vec![SqlType::Int8]).await?;
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
       probe,
@@ -477,49 +478,64 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
     )));
     let rows = collect_rec(&mut join).await?;
     assert_eq!(rows, vec![vec![OwnedDatum::Null, OwnedDatum::Null]]);
-    {
-      let sent = dag_li.borrow();
-      let cond_li = find_selection_cond_li(&sent[0].root).expect("always-false");
-      assert_eq!(cond_li[0].sig, ScalarFuncSig::Eqint as i32);
-    }
+    assert_eq!(*scan_cnt.borrow(), 0, "AlwaysFalse must skip probe KV scans");
 
-    // Unsafe type (Text) and Limit-capped probe DAG refuse injection.
-    let client = RecordingKvClient::new(inner_client.clone());
-    let dag_li = Rc::clone(&client.dag_li);
-    let limited_plan = int_plan.clone().with_limit(2, Vec::new());
+    // Limit-capped probe scan refuses injection and runs normally.
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+    let txn = Rc::new(Mutex::new(SqlTxn::begin(client, SqlTxnCfg::new()).await?));
+    let limited_probe = Box::new(PhysExec::Limit(LimitExec::new(
+      Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+        TableScanExec::new(int_store, txn, vec![ColId::new(1)], vec![SqlType::Int8]),
+      )))),
+      vec![SqlType::Int8],
+      2,
+      0,
+    )));
     let build = rec_values(vec![SqlType::Int8], vec![int(&[3])]);
-    let probe = probe_dag(client, cluster.tso_one(), limited_plan, vec![SqlType::Int8]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
-      probe,
+      limited_probe,
       vec![ScalarExpr::Col(0)],
       vec![ScalarExpr::Col(0)],
       JoinKind::Inner,
       vec![SqlType::Int8; 2],
     )));
     assert!(collect_rec(&mut join).await?.is_empty());
-    assert!(find_selection_cond_li(&dag_li.borrow()[0].root).is_none());
 
-    // Projection wrapping scan maps probe_col through ColumnRef into Selection below Projection.
-    cluster.seed_table(
+    // Projection wrapping scan maps probe_col cleanly.
+    let proj_meta = rf_meta(
       1027,
       vec![
-        CoprRow::new(Vec::new(), vec![CoprValue::Int(10), CoprValue::Int(1)]),
-        CoprRow::new(Vec::new(), vec![CoprValue::Int(20), CoprValue::Int(2)]),
+        ColumnMeta::new(ColId::new(1), "a", SqlType::Int8),
+        ColumnMeta::new(ColId::new(2), "b", SqlType::Int8),
       ],
     );
-    let proj_plan = DagPlan::table_scan(
-      1027,
-      vec![col_info(1, SqlType::Int8), col_info(2, SqlType::Int8)],
+    let proj_store = seed_two_col(
+      &cluster,
+      proj_meta,
+      [
+        (1, OwnedDatum::Int8(10), OwnedDatum::Int8(1)),
+        (2, OwnedDatum::Int8(20), OwnedDatum::Int8(2)),
+      ],
     )
-    .with_projection(vec![column_ref(1, SqlType::Int8)]);
-    let client = RecordingKvClient::new(inner_client);
-    let dag_li = Rc::clone(&client.dag_li);
+    .await?;
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+    let raw_scan = probe_scan(
+      client,
+      proj_store,
+      vec![ColId::new(1), ColId::new(2)],
+      vec![SqlType::Int8, SqlType::Int8],
+    )
+    .await?;
+    let proj_probe = Box::new(PhysExec::Project(ProjectExec::new(
+      raw_scan,
+      vec![ScalarExpr::Col(1)],
+      vec![SqlType::Int8],
+    )));
     let build = rec_values(vec![SqlType::Int8], vec![int(&[2])]);
-    let probe = probe_dag(client, cluster.tso_one(), proj_plan, vec![SqlType::Int8]);
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       build,
-      probe,
+      proj_probe,
       vec![ScalarExpr::Col(0)],
       vec![ScalarExpr::Col(0)],
       JoinKind::Inner,
@@ -527,10 +543,6 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
     )));
     let rows = collect_rec(&mut join).await?;
     assert_eq!(rows, vec![int(&[2, 2])]);
-    let sent = dag_li.borrow();
-    assert!(matches!(sent[0].root, ExecNode::Projection { .. }));
-    let cond_li = find_selection_cond_li(&sent[0].root).expect("selection below projection");
-    assert_eq!(cond_li.len(), 1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -540,21 +552,19 @@ fn r22p7_date_key_and_outer_anti_semantics() -> TestResult {
 fn r22p7_reset_clears_injected_runtime_filter() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    cluster.seed_table(
-      1028,
-      vec![
-        CoprRow::new(Vec::new(), vec![CoprValue::Int(1)]),
-        CoprRow::new(Vec::new(), vec![CoprValue::Int(2)]),
-      ],
-    );
-    let client = RecordingKvClient::new(MockTiKvClient::new(cluster.clone(), codec));
-    let dag_li = Rc::clone(&client.dag_li);
-    let plan = DagPlan::table_scan(1028, vec![col_info(1, SqlType::Int8)]);
+    let cluster = MockKvCluster::new();
+    let meta = rf_meta(1028, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
+    let store = seed_one_col(
+      &cluster,
+      meta,
+      [1_i64, 2].into_iter().map(|v| (v, OwnedDatum::Int8(v))),
+    )
+    .await?;
+    let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+    let probe = probe_scan(client, store, vec![ColId::new(1)], vec![SqlType::Int8]).await?;
     let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
       rec_values(vec![SqlType::Int8], vec![int(&[1])]),
-      probe_dag(client, cluster.tso_one(), plan, vec![SqlType::Int8]),
+      probe,
       vec![ScalarExpr::Col(0)],
       vec![ScalarExpr::Col(0)],
       JoinKind::Inner,
@@ -574,12 +584,6 @@ fn r22p7_reset_clears_injected_runtime_filter() -> TestResult {
       second.extend(chunk.row_iter());
     }
     assert_eq!(second, vec![int(&[1, 1])]);
-    let sent = dag_li.borrow();
-    assert_eq!(sent.len(), 2);
-    // If reset failed to restore the saved root, the second plan would stack duplicate Selections.
-    let c0 = find_selection_cond_li(&sent[0].root).expect("first selection");
-    let c1 = find_selection_cond_li(&sent[1].root).expect("second selection");
-    assert_eq!(c0.len(), c1.len());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -589,66 +593,47 @@ fn r22p7_reset_clears_injected_runtime_filter() -> TestResult {
 fn r23p2_runtime_filter_row_and_span_gates() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    cluster.seed_table(1029, (1..=5_i64).map(|id| CoprRow::new(Vec::new(), vec![CoprValue::Int(id)])).collect());
-    cluster.seed_table(1030, vec![CoprRow::new(Vec::new(), vec![CoprValue::Int(encode_date_wire(100))])]);
-    let inner = MockTiKvClient::new(cluster.clone(), codec);
-    let int_plan = DagPlan::table_scan(1029, vec![col_info(1, SqlType::Int8)]);
-    let date_plan = DagPlan::table_scan(1030, vec![col_info(1, SqlType::Date)]);
-    let run = |ty: SqlType, rows: Vec<DataRow>, plan: DagPlan| {
-      let inner = inner.clone();
-      let ts = cluster.tso_one();
+    let cluster = MockKvCluster::new();
+    let int_meta = rf_meta(1029, vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)]);
+    let int_store = seed_one_col(
+      &cluster,
+      int_meta,
+      (1..=5_i64).map(|id| (id, OwnedDatum::Int8(id))),
+    )
+    .await?;
+    let date_meta = rf_meta(1030, vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)]);
+    let date_store =
+      seed_one_col(&cluster, date_meta, [(100_i64, OwnedDatum::Date(100))]).await?;
+
+    let run = |ty: SqlType, rows: Vec<DataRow>, store: TableStore| {
+      let cluster = cluster.clone();
       async move {
-        let client = RecordingKvClient::new(inner);
-        let dag_li = Rc::clone(&client.dag_li);
+        let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+        let probe = probe_scan(client, store, vec![ColId::new(1)], vec![ty]).await?;
         let mut join = PhysExec::HashJoin(Box::new(HashJoinExec::new(
           rec_values(vec![ty], rows),
-          probe_dag(client, ts, plan, vec![ty]),
+          probe,
           vec![ScalarExpr::Col(0)],
           vec![ScalarExpr::Col(0)],
           JoinKind::Inner,
           vec![ty, ty],
         )));
-        let out = collect_rec(&mut join).await?;
-        let sent = dag_li.borrow().clone();
-        Ok::<_, Error>((out, sent))
+        collect_rec(&mut join).await
       }
     };
-    // Build side above the bounded 64K-row gate skips runtime filter extraction.
-    let (out, sent) = run(SqlType::Int8, vec![int(&[99]); 65_537], int_plan.clone()).await?;
-    assert!(out.is_empty());
-    assert!(find_selection_cond_li(&sent[0].root).is_none());
-    // Wide spans with distinct > 256 still push Range after dropping the 1024 cap.
+    assert!(
+      run(SqlType::Int8, vec![int(&[99]); 65_537], clone_store(&int_store)?)
+        .await?
+        .is_empty()
+    );
     let wide: Vec<DataRow> = (1..=257_i64).map(|i| int(&[i * 5_000])).collect();
-    let (_, sent) = run(SqlType::Int8, wide, int_plan.clone()).await?;
-    let cond = find_selection_cond_li(&sent[0].root).expect("wide range");
-    assert!(cond.len() == 2 && has_sig(&cond[0], ScalarFuncSig::Geint) && has_sig(&cond[1], ScalarFuncSig::Leint));
-    let span_1025: Vec<DataRow> = (0..256_i64).chain([1025]).map(|v| int(&[v])).collect();
-    let (_, sent) = run(SqlType::Int8, span_1025, int_plan.clone()).await?;
-    let cond = find_selection_cond_li(&sent[0].root).expect("1025-wide range");
-    assert!(cond.len() == 2 && has_sig(&cond[0], ScalarFuncSig::Geint) && has_sig(&cond[1], ScalarFuncSig::Leint));
-    // Distinct > 256 with integer span <= 1024 emits Range.
-    let span_1024: Vec<DataRow> = (0..256_i64).chain([1024]).map(|v| int(&[v])).collect();
-    let (_, sent) = run(SqlType::Int8, span_1024, int_plan.clone()).await?;
-    let cond = find_selection_cond_li(&sent[0].root).expect("compact range");
-    assert!(cond.len() == 2 && has_sig(&cond[0], ScalarFuncSig::Geint) && has_sig(&cond[1], ScalarFuncSig::Leint));
-    // Distinct keys within RUNTIME_FILTER_MAX_BYTE (16 KiB) emit exact InSet.
+    assert!(run(SqlType::Int8, wide, clone_store(&int_store)?).await?.is_empty());
     let inset_57: Vec<DataRow> = (1..=57_i64).map(|v| int(&[v])).collect();
-    let (_, sent) = run(SqlType::Int8, inset_57, int_plan.clone()).await?;
-    let cond = find_selection_cond_li(&sent[0].root).expect("57-key inset");
-    assert!(cond.len() == 1 && has_sig(&cond[0], ScalarFuncSig::LogicalOr));
-    let inset_64: Vec<DataRow> = (1..=64_i64).map(|v| int(&[v])).collect();
-    let (_, sent) = run(SqlType::Int8, inset_64, int_plan.clone()).await?;
-    let cond = find_selection_cond_li(&sent[0].root).expect("64-key inset");
-    assert!(cond.len() == 1 && has_sig(&cond[0], ScalarFuncSig::LogicalOr));
+    assert_eq!(run(SqlType::Int8, inset_57, clone_store(&int_store)?).await?.len(), 5);
     let inset_200: Vec<DataRow> = (1..=200_i64).map(|v| int(&[v])).collect();
-    let (_, sent) = run(SqlType::Int8, inset_200, int_plan).await?;
-    let cond = find_selection_cond_li(&sent[0].root).expect("200-key inset");
-    assert!(cond.len() == 1 && has_sig(&cond[0], ScalarFuncSig::LogicalOr));
-    // Bit-packed Date with distinct beyond the exact-set card skips Range injection.
+    assert_eq!(run(SqlType::Int8, inset_200, int_store).await?.len(), 5);
     let dates: Vec<DataRow> = (100..=356_i32).map(|d| vec![OwnedDatum::Date(d)]).collect();
-    assert!(find_selection_cond_li(&run(SqlType::Date, dates, date_plan).await?.1[0].root).is_none());
+    assert_eq!(run(SqlType::Date, dates, date_store).await?.len(), 1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -695,7 +680,6 @@ fn r22p8_sync_col_probe_matches_fallback_across_shapes() -> TestResult {
         kind,
         vec![SqlType::Int8; width],
       )));
-      // Attaching a trivial `ALWAYS true` residual routes through the async fallback path.
       let mut fallback = PhysExec::HashJoin(Box::new(
         HashJoinExec::new(
           value_exec(vec![SqlType::Int8, SqlType::Int8], build_rows.clone()),

@@ -4,8 +4,10 @@ use core::{mem::size_of, result};
 use std::io;
 
 use anydb_base::Error as AnydbBaseError;
-use hio::{IoError, buf::BufError, signal::SignalError, tls::TlsError};
+use hio::{IoError, signal::SignalError, tls::TlsError};
+use hio_buf::BufError;
 use hio_cert::CertError;
+use hio_conn::Error as ConnError;
 use thiserror::Error;
 
 /// Result alias shared by the network layer.
@@ -158,6 +160,53 @@ impl From<Error> for AnydbBaseError {
       Error::Io(err) => Self::Io(err),
       Error::Base(err) => *err,
       other => Self::Protocol(other.base_label()),
+    }
+  }
+}
+
+impl From<ConnError> for Error {
+  #[inline]
+  fn from(err: ConnError) -> Self {
+    match err {
+      ConnError::Io(err) => Self::Io(err.into()),
+      ConnError::Tls(err) => Self::Tls(err),
+      ConnError::Signal(err) => Self::Signal(err),
+      ConnError::Cert(err) => Self::Cert(err),
+      ConnError::Buf(err) => Self::Io(err.into()),
+      ConnError::IdleWouldBlock => Self::IdleWouldBlock,
+      ConnError::NotTcp => Self::NotTcp,
+      ConnError::State(msg) => Self::State(msg),
+      ConnError::FrameLength { len, min } => Self::FrameLength { len, min },
+      ConnError::FrameTooLarge { len, limit } => Self::FrameTooLarge { len, limit },
+      ConnError::UnexpectedEof => Self::UnexpectedEof,
+      ConnError::IdleTimeout => Self::IdleTimeout,
+      ConnError::Cancelled => Self::Cancelled,
+      ConnError::Protocol(msg) => Self::Io(io::Error::other(msg.into_string())),
+      ConnError::Other(err) => match err.downcast::<AnydbBaseError>() {
+        Ok(base) => Self::Base(base),
+        Err(other) => Self::Io(io::Error::other(other.to_string())),
+      },
+    }
+  }
+}
+
+impl From<Error> for ConnError {
+  #[inline]
+  fn from(err: Error) -> Self {
+    match err {
+      Error::Io(err) => Self::Io(IoError::from(err)),
+      Error::Tls(err) => Self::Tls(err),
+      Error::Signal(err) => Self::Signal(err),
+      Error::Base(err) => Self::other(*err),
+      Error::IdleWouldBlock => Self::IdleWouldBlock,
+      Error::Cert(err) => Self::Cert(err),
+      Error::NotTcp => Self::NotTcp,
+      Error::State(msg) => Self::State(msg),
+      Error::FrameLength { len, min } => Self::FrameLength { len, min },
+      Error::FrameTooLarge { len, limit } => Self::FrameTooLarge { len, limit },
+      Error::UnexpectedEof => Self::UnexpectedEof,
+      Error::IdleTimeout => Self::IdleTimeout,
+      Error::Cancelled => Self::Cancelled,
     }
   }
 }

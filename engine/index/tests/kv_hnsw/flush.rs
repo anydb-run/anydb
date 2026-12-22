@@ -2,18 +2,18 @@
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, META_TAG, VectorMetric};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use hio::MockRuntime;
 
-use super::{TestResult, state_entry_at};
+use super::{CountingStore, TestResult, state_entry_at};
 
 #[test]
 fn hnsw_flush_merges_in_batches_and_keeps_graph_searchable() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(21),
@@ -44,40 +44,27 @@ fn hnsw_flush_merges_in_batches_and_keeps_graph_searchable() -> TestResult {
 fn hnsw_independent_writers_share_state_without_losing_the_entry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(23),
     };
-    let mut left = KvHnswIndex::new(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      spec.clone(),
-      VectorMetric::L2,
-      32,
-    )?;
-    let mut right = KvHnswIndex::new(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      spec.clone(),
-      VectorMetric::L2,
-      32,
-    )?;
+    let mut left = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 32)?;
+    let mut right = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 32)?;
     left
       .put_node(1, &[0.0, 0.0], &[], TimeoutBudget::empty())
       .await?;
     left.enqueue(1, TimeoutBudget::empty()).await?;
     assert_eq!(left.flush_delta(8, TimeoutBudget::empty()).await?, 1);
-    let entry = state_entry_at(&cluster, &codec, &spec, cluster.tso_one())?;
+    let entry = state_entry_at(&kv, &spec).await?;
     assert_eq!(entry, Some(1));
 
     // A second writer persists a vector without touching the mutable state row.
     right
       .put_node(2, &[1.0, 1.0], &[], TimeoutBudget::empty())
       .await?;
-    assert_eq!(
-      state_entry_at(&cluster, &codec, &spec, cluster.tso_one())?,
-      entry
-    );
+    assert_eq!(state_entry_at(&kv, &spec).await?, entry);
     right.enqueue(2, TimeoutBudget::empty()).await?;
     assert_eq!(right.flush_delta(8, TimeoutBudget::empty()).await?, 1);
 
@@ -95,14 +82,13 @@ fn hnsw_independent_writers_share_state_without_losing_the_entry() -> TestResult
 fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let kv = CountingStore::new(cluster.scoped_by_name("anydb")?);
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(24),
     };
-    let mut index = KvHnswIndex::new(kv, spec, VectorMetric::L2, 32)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec, VectorMetric::L2, 32)?;
     for node in 0..2_u64 {
       let offset = node as f32 * 0.01;
       index
@@ -110,7 +96,7 @@ fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
         .await?;
       index.enqueue(node, TimeoutBudget::empty()).await?;
     }
-    cluster.inject_prewrite_conflict();
+    kv.inject_commit_conflict();
     // A single optimistic conflict is retried internally, so the queue drains
     // without surfacing the transient failure.
     assert_eq!(index.flush_delta(8, TimeoutBudget::empty()).await?, 2);
@@ -127,27 +113,17 @@ fn hnsw_flush_conflict_keeps_the_queue_for_retry() -> TestResult {
 fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = KvHnsw {
       phys_table_id: 1024,
       index_id: IndexId::new(51),
     };
-    let mut left = KvHnswIndex::new(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      spec.clone(),
-      VectorMetric::L2,
-      16,
-    )?
-    .with_logical_prefix(b"v11V1".as_slice())?
-    .with_hnsw_params(4, 8);
-    let right = KvHnswIndex::new(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      spec.clone(),
-      VectorMetric::L2,
-      16,
-    )?
-    .with_logical_prefix(b"v22V1".as_slice())?;
+    let mut left = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?
+      .with_logical_prefix(b"v11V1".as_slice())?
+      .with_hnsw_params(4, 8);
+    let right = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?
+      .with_logical_prefix(b"v22V1".as_slice())?;
     assert_eq!(left.logical_prefix(), b"v11V1");
     left
       .put_node(1, &[0.0, 0.0], &[], TimeoutBudget::empty())
@@ -163,8 +139,9 @@ fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
 
     // The custom `M` / `EF_CONSTRUCTION` reach the immutable configuration.
     let meta_key = [b"v11V1".as_slice(), &[META_TAG]].concat();
-    let raw = cluster
-      .get_value(&codec.pack_key(&meta_key), cluster.tso_one())
+    let raw = kv
+      .get(&meta_key, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing hnsw config row"))?;
     let m_raw: [u8; 4] = raw
       .get(2..6)

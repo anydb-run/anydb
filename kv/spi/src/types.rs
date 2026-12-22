@@ -1,6 +1,6 @@
 //! Value types shared across KV, transaction, CDC, and usage traits.
 
-use crate::ts::HlcTs;
+use hlc_clock::HlcTs;
 
 /// Bounded half-open key range `[start, end)` for forward or reverse scans.
 ///
@@ -65,8 +65,28 @@ pub enum WriteCond {
   None,
   /// Fail with `KvErr::AlreadyExists` if the key already has a live value.
   IfAbsent,
+  /// Fail with `KvErr::KeyNotFound` if the key does not have a live value.
+  IfPresent,
   /// Fail with `KvErr::StaleEpoch` if the shard epoch is strictly below `0`.
   EpochAtLeast(u64),
+}
+
+/// Lock strength requested by [`crate::KvTxn::lock_keys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockMode {
+  /// Exclusive lock blocking concurrent shared and exclusive locks and writes.
+  Exclusive,
+  /// Shared lock allowing concurrent shared locks while blocking exclusive locks and writes.
+  Shared,
+}
+
+/// Contention policy for [`crate::KvTxn::lock_keys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockWaitPolicy {
+  /// Wait until conflicting locks clear or `deadline` expires.
+  Block,
+  /// Fail immediately with `KvErr::KeyLocked` if any key has a conflicting lock.
+  NoWait,
 }
 
 /// One conditional write entry in a batch.

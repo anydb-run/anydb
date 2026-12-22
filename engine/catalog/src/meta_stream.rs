@@ -5,7 +5,7 @@
 //! invalidation message that the mesh broadcasts to SQL worker cores.
 
 use anydb_base::KeyRange;
-use anydb_kv::CdcEvent;
+use anydb_kv_spi::CdcEvent;
 
 use crate::{
   cache::CatalogInvalidation,
@@ -34,7 +34,7 @@ impl MetaStream {
 
   /// Projects one committed CDC event into an invalidation message.
   pub fn invalidation(event: &CdcEvent) -> Option<CatalogInvalidation> {
-    Self::invalidation_of(&event.key, &event.value)
+    Self::invalidation_of(&event.key, event.val.as_deref().unwrap_or(&[]))
   }
 
   /// Projects one committed key/value pair into a targeted invalidation.

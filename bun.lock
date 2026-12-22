@@ -5,11 +5,13 @@
     "": {
       "dependencies": {
         "@1-/read": "^0.1.1",
+        "@1-/walk": "^0.1.3",
         "zx": "^8.8.5",
       },
       "devDependencies": {
         "@1-/mdt": "^0.1.14",
         "@3-/cargo_upgrade": "^0.1.4",
+        "@3-/write": "^0.1.2",
         "husky": "^9.1.7",
         "pgsql-parser": "^18.4.11",
         "yaml": "^2.9.1",
@@ -31,6 +33,8 @@
     "@3-/log": ["@3-/log@0.1.9", "", {}, "sha512-1TBShxjf2FjkzOByfC3TEmBLhypP9uMZMb2fQ2+BcC1gJ6s5SI9MP7soajHhFjd9yqj1u337euQB06ITY31FFA=="],
 
     "@3-/plimit": ["@3-/plimit@0.1.3", "", {}, "sha512-kzoZ7NdplML8Tyrd7Fr9knHs8t/t3ULuw7KbFq46apGevN7q1Pn6v/jQjdjpalwpN51HcvgSB4LgXeZLOXAvxA=="],
+
+    "@3-/write": ["@3-/write@0.1.2", "", {}, "sha512-JpyUJqefKlpP5jwNKI6CWimBQYOzhCCn0c3fLPQ3hR5hBZ7n83qF81LVrbZliBhK0raPrasL2n+pvlnElBMLXA=="],
 
     "@iarna/toml": ["@iarna/toml@2.2.5", "", {}, "sha512-trnsAYxU3xnS1gPHPyU961coFyLkh4gAD/0zQ5mymY4yOZ+CYvsPqUbOFSw0aDM4y0tV7tiFxL/1XfXPNC6IPg=="],
 

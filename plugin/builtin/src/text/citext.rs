@@ -4,9 +4,9 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginTypeDef, Result, ScalarPluginFnPtr};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginSpec, PluginTypeDef,
-  Result, ScalarPluginFnPtr, arity_err, ascii_lower, datum_str,
+  PgPlugin, PluginIndexAmDef, PluginManifest, PluginSpec, arity_err, ascii_lower, datum_str,
 };
 
 /// PostgreSQL `citext` built-in extension provider.

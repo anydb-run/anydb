@@ -4,7 +4,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, IndexId, OrgId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind,
   tso_physical_ms,
@@ -14,18 +14,18 @@ use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJobState, Error as DdlError, GinBackfillHost,
   GinPage, IndexBuildReq, Result as DdlResult, table_lock_key,
 };
-use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
+use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore, ShardedGin};
 use anydb_fts_core::TsQuery;
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{RowKeyAad, SqlTxn, TableStore};
+use anydb_kv_spi::KvStore;
+use anydb_store::{SqlTxn, TableStore};
+use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 
 use super::common::{
-  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, backend, begin, call, pd_req, row_a,
-  row_n, seed_parent, table_meta,
+  DB_ID, RecordingSafePoint, SCHEMA_ID, TestCluster, TestResult, abort_token, backend, begin, call,
+  row_a, row_n, safe_point_req, seed_parent, table_meta,
 };
 
 /// Test-only GIN host that accumulates one build in the caller's transaction.
@@ -33,16 +33,16 @@ use super::common::{
 /// The production executor no longer exports a buffered host: a real build uses
 /// the PG engine host, which commits every page. This fixture keeps the
 /// single-transaction shape only to assert the built postings in one snapshot.
-struct TxnGinHost<'a, A: GinDocAlloc, B: KvClient> {
+struct TxnGinHost<'a, A: GinDocAlloc, B: KvStore> {
   gin: ShardedGin,
-  store: TiKvGinStore<'a, B>,
+  store: KvGinStore<'a, B>,
   alloc: &'a A,
   org_id: u64,
   db_id: u64,
   col_id: ColId,
 }
 
-impl<'a, A: GinDocAlloc, B: KvClient> TxnGinHost<'a, A, B> {
+impl<'a, A: GinDocAlloc, B: KvStore> TxnGinHost<'a, A, B> {
   fn new(
     gin: ShardedGin,
     txn: &'a mut SqlTxn<B>,
@@ -53,7 +53,7 @@ impl<'a, A: GinDocAlloc, B: KvClient> TxnGinHost<'a, A, B> {
   ) -> Self {
     Self {
       gin,
-      store: TiKvGinStore::new(txn),
+      store: KvGinStore::new(txn),
       alloc,
       org_id,
       db_id,
@@ -62,7 +62,7 @@ impl<'a, A: GinDocAlloc, B: KvClient> TxnGinHost<'a, A, B> {
   }
 }
 
-impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for TxnGinHost<'_, A, B> {
+impl<A: GinDocAlloc, B: KvStore> GinBackfillHost for TxnGinHost<'_, A, B> {
   async fn apply_page(
     &mut self,
     page: GinPage<'_>,
@@ -101,8 +101,8 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for TxnGinHost<'_, A, B> {
 fn index_definition_mismatch_rejects_a_different_family() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let index_id = IndexId::new(31);
     let mut existing = IndexMeta::new(
@@ -130,10 +130,11 @@ fn index_definition_mismatch_rejects_a_different_family() -> TestResult {
         requested,
         ColId::new(1),
         8,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await
-      .expect_err("a family change must not resume the B-tree build");
+      .err()
+      .ok_or("a family change must not resume the B-tree build")?;
     assert!(matches!(err, DdlError::InvalidTable(_)));
     Ok(())
   })
@@ -143,8 +144,8 @@ fn index_definition_mismatch_rejects_a_different_family() -> TestResult {
 fn hnsw_build_writes_vector_rows_and_no_btree_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 32, 32768);
     meta
@@ -176,7 +177,13 @@ fn hnsw_build_writes_vector_rows_and_no_btree_keys() -> TestResult {
     )
     .with_kind(IndexKind::Hnsw { raw: Vec::new() });
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 2);
     assert_eq!(
@@ -240,8 +247,8 @@ fn hnsw_build_writes_vector_rows_and_no_btree_keys() -> TestResult {
 fn hnsw_build_skips_null_vectors() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 34, 34816);
     meta
@@ -280,7 +287,13 @@ fn hnsw_build_skips_null_vectors() -> TestResult {
     )
     .with_kind(IndexKind::Hnsw { raw: Vec::new() });
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     assert_eq!(
       report.backfilled_n, 3,
@@ -315,8 +328,8 @@ fn hnsw_build_skips_null_vectors() -> TestResult {
 fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 33, 33792);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -341,10 +354,11 @@ fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
         index.clone(),
         ColId::new(1),
         8,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await
-      .expect_err("GIN needs a text-search host");
+      .err()
+      .ok_or("GIN needs a text-search host")?;
     assert!(matches!(err, DdlError::Unsupported(_)));
 
     let read_store = TableStore::new(meta, ColId::new(1))?;
@@ -365,8 +379,8 @@ fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
 fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 35, 35840);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -386,10 +400,7 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
     )
     .with_kind(IndexKind::Gin { raw: Vec::new() });
     let alloc = BoundedAutoIdCache::new(
-      TiKvAutoIdStore::new(MockTiKvClient::new(
-        cluster.clone(),
-        cluster.codec("anydb")?,
-      )),
+      KvAutoIdStore::new(backend(&cluster)?),
       AutoIdCfg::default(),
     )
     .map_err(|err| err.to_string())?;
@@ -410,8 +421,8 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
         index,
         ColId::new(1),
         8,
-        pd_req(
-          &pd,
+        safe_point_req(
+          &safe_point,
           IndexBuildReq {
             call: call(&abort),
             gin: &mut host,
@@ -425,7 +436,7 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
     let query_gin = ShardedGin::new(GinConfig::new(meta.phys_table_id, index_id))
       .map_err(|err| err.to_string())?;
     let mut reader = begin(&cluster).await?;
-    let mut gin_store = TiKvGinStore::new(&mut reader);
+    let mut gin_store = KvGinStore::new(&mut reader);
     let found = query_gin
       .search_handle_li(
         &mut gin_store,
@@ -459,8 +470,8 @@ impl GinBackfillHost for SlowFailGin {
 fn a_timed_out_build_still_rolls_back_on_a_fresh_cleanup_budget() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 36, 36_864);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -485,8 +496,8 @@ fn a_timed_out_build_still_rolls_back_on_a_fresh_cleanup_budget() -> TestResult 
         index,
         ColId::new(1),
         8,
-        pd_req(
-          &pd,
+        safe_point_req(
+          &safe_point,
           IndexBuildReq {
             call: DdlCall {
               budget,
@@ -524,20 +535,7 @@ fn a_timed_out_build_still_rolls_back_on_a_fresh_cleanup_budget() -> TestResult 
     // The release ran on a fresh cleanup budget after the statement expired, so
     // the lock row is gone instead of waiting for its TTL.
     let kv = backend(&cluster)?;
-    let ts = kv.tso().await?;
-    let lock = kv
-      .get(GetReq {
-        key_li: vec![table_lock_key(1, DB_ID, 36)],
-        ts,
-        mode: ReadMode::Leader,
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-        request_source: None,
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
+    let lock = kv.get(&table_lock_key(1, DB_ID, 36), None, None).await?;
     assert!(
       lock.is_none(),
       "the timed-out build must delete its table lock"

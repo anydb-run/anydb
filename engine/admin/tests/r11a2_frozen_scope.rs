@@ -1,16 +1,28 @@
 //! Organization-scoped frozen lookups use constant-time point reads.
 
+mod support;
+
 use std::error::Error as StdError;
 
 use anydb_admin_core::{
-  AdminIdentity, Error, FrozenAdminSpi, TiKvAdminPlane, key::frozen_key,
+  AdminIdentity, Error, FrozenAdminSpi, KvAdminPlane, key::frozen_key,
 };
 use anydb_base::{OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KvResult, KvStore, KvTxn};
 use hio::MockRuntime;
+use support::TraceKvStore;
 
-type KeyValuePair = (Vec<u8>, Vec<u8>);
+type SeedPair = (Vec<u8>, Vec<u8>);
+
+async fn seed_row_li(store: &ScopedMemKvStore, pair_li: Vec<SeedPair>) -> KvResult<()> {
+  let mut txn = store.begin(None).await?;
+  for (key, value) in pair_li {
+    txn.put(key, value)?;
+  }
+  txn.commit(None).await?;
+  Ok(())
+}
 
 fn budget() -> TimeoutBudget {
   TimeoutBudget::empty()
@@ -40,26 +52,13 @@ fn tenant_identity(org_id: u64) -> AdminIdentity {
   }
 }
 
-fn seed_row_li(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  pair_li: Vec<KeyValuePair>,
-) {
-  let write_li = pair_li
-    .into_iter()
-    .map(|(key, value)| (codec.pack_key(&key), Some(value)))
-    .collect();
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(write_li, start_ts, commit_ts, 0);
-}
-
 #[test]
 fn frozen_lookup_and_unfreeze_address_one_key_only() -> Result<(), Box<dyn StdError>> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
+    let trace = TraceKvStore::new(store.clone());
     let mut pair_li = Vec::with_capacity(4096);
     for org_id in 1..=64_u64 {
       for idx in 0..64_u64 {
@@ -71,10 +70,9 @@ fn frozen_lookup_and_unfreeze_address_one_key_only() -> Result<(), Box<dyn StdEr
         pair_li.push((frozen_key(org_id, &login), vec![1]));
       }
     }
-    seed_row_li(&cluster, &codec, pair_li);
+    seed_row_li(&store, pair_li).await?;
 
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1000), "sys");
+    let plane = KvAdminPlane::new(trace.clone(), OrgId::new(1000), "sys");
     let plat = platform_identity(1000);
     let tenant = tenant_identity(7);
     let org_a = OrgId::new(7);
@@ -87,7 +85,7 @@ fn frozen_lookup_and_unfreeze_address_one_key_only() -> Result<(), Box<dyn StdEr
       Err(Error::Forbidden("cross-organization access denied"))
     ));
 
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     assert_eq!(
       plane
         .get_frozen_org(&plat, "shared", org_a, budget())
@@ -118,7 +116,7 @@ fn frozen_lookup_and_unfreeze_address_one_key_only() -> Result<(), Box<dyn StdEr
       Some(org_b.get())
     );
     assert_eq!(
-      cluster.scan_call_cnt() - scan_before,
+      trace.scan_call_cnt() - scan_before,
       0,
       "org-scoped freeze lookup must not scan the frozen table"
     );

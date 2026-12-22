@@ -32,7 +32,7 @@ fn window_range_desc_and_nulls_first_use_the_order_domain() -> TestResult {
       vec![SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let value_of = |key: i64| {
       row_li
@@ -127,7 +127,7 @@ fn window_range_offset_never_joins_nulls_first_rows() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let sum_of = |key: &OwnedDatum| {
       row_li
@@ -182,7 +182,7 @@ fn window_range_desc_overflow_stays_inside_the_non_null_segment() -> TestResult 
       vec![SqlType::Int1, SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let sum_of = |key: OwnedDatum| {
       row_li
@@ -279,7 +279,7 @@ fn window_range_float_overflow_yields_an_empty_frame() -> TestResult {
       vec![SqlType::Float4, SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let sum_of = |key: f32| {
       row_li
@@ -314,7 +314,7 @@ fn window_huge_following_offset_does_not_panic() -> TestResult {
     };
     let exec = WindowExec::new(input, vec![spec], 1, vec![SqlType::Int8, SqlType::Float8]);
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(row_li[0][1], OwnedDatum::Null);
     Ok::<(), Box<dyn error::Error>>(())
@@ -349,7 +349,7 @@ fn window_range_offset_requires_single_order_key() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let err = collect(&mut exec, &mut ctx)
       .await
       .expect_err("multiple ORDER BY keys must be rejected");
@@ -389,7 +389,7 @@ fn window_range_offset_rejects_text_ordering() -> TestResult {
     };
     let exec = WindowExec::new(input, vec![spec], 1, vec![SqlType::Text, SqlType::Int8]);
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let err = collect(&mut exec, &mut ctx)
       .await
       .expect_err("text ordering cannot be offset");
@@ -417,9 +417,9 @@ fn compiler_rejects_invalid_range_offset_order_key() -> TestResult {
   };
   let plan = range_window_plan(SqlType::Int8, 2, offset_frame)?;
   let leaf = Rc::new(RefCell::new(|_: &PlanRef<'_>, _: PlanId| {
-    Ok::<Option<Box<PhysExec>>, Error>(None)
+    Ok::<Option<Box<PhysExec<ScopedMemKvStore>>>, Error>(None)
   }));
-  let err = match compile::<PgDialect, NoSysView, _>(&plan, leaf) {
+  let err = match compile::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf) {
     Err(err) => err,
     Ok(_) => return Err("multiple ORDER BY keys must fail at compile".into()),
   };
@@ -428,9 +428,9 @@ fn compiler_rejects_invalid_range_offset_order_key() -> TestResult {
 
   let plan = range_window_plan(SqlType::Text, 1, offset_frame)?;
   let leaf = Rc::new(RefCell::new(|_: &PlanRef<'_>, _: PlanId| {
-    Ok::<Option<Box<PhysExec>>, Error>(None)
+    Ok::<Option<Box<PhysExec<ScopedMemKvStore>>>, Error>(None)
   }));
-  let err = match compile::<PgDialect, NoSysView, _>(&plan, leaf) {
+  let err = match compile::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf) {
     Err(err) => err,
     Ok(_) => return Err("text ordering type must fail at compile".into()),
   };
@@ -471,7 +471,7 @@ fn window_range_without_offset_allows_multiple_order_keys() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let sum_of = |a: i64, b: i64| {
       row_li
@@ -518,7 +518,7 @@ fn window_range_single_date_order_key_offsets_in_days() -> TestResult {
       vec![SqlType::Date, SqlType::Int8, SqlType::Float8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let sum_of = |day: i32| {
       row_li

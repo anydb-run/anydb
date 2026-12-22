@@ -18,9 +18,8 @@ mod op;
 use std::borrow::Cow;
 
 use anydb_base::SqlType;
-use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginIndexAmDef, PluginManifest, PluginOpDef, PluginSpec, PluginTypeDef,
-};
+use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
+use anydb_plugin_spi::{PgPlugin, PluginIndexAmDef, PluginManifest, PluginSpec};
 
 use crate::hstore::{
   func::{

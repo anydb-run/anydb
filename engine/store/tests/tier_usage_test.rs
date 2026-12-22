@@ -2,17 +2,16 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
-  StorageTier, TableId, TierPolicy, TierWritePolicy,
+  ColId, DatabaseId, IndexId, KeyspaceId, OrgId, OwnedDatum, RawUsageDelta, RoleId, SchemaId,
+  SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{
-  Error, RawUsageDelta, RowKeyAad, SqlTxn, SqlTxnCfg, TableStore, encode_row_xmin,
-};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_store::{Error, SqlTxn, SqlTxnCfg, TableStore, encode_row_xmin};
+use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -66,13 +65,9 @@ fn row_b() -> Vec<(ColId, OwnedDatum)> {
   ]
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new().with_owner(OWNER),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  let mut txn = SqlTxn::begin(store, SqlTxnCfg::new().with_owner(OWNER)).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -119,7 +114,7 @@ fn index_entry_key_byte(meta: &TableMeta, name: &str) -> Result<u64, Box<dyn err
 fn cold_and_read_only_tiers_reject_writes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     for policy in [
       TierPolicy {
         tier: StorageTier::Cold,
@@ -153,7 +148,7 @@ fn cold_and_read_only_tiers_reject_writes() -> TestResult {
 fn usage_tracks_row_and_savepoint_lifecycle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
@@ -185,7 +180,7 @@ fn usage_tracks_row_and_savepoint_lifecycle() -> TestResult {
 fn savepoint_release_merges_object_transitions_in_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);
@@ -208,7 +203,7 @@ fn savepoint_release_merges_object_transitions_in_order() -> TestResult {
 fn update_index_bytes_keep_exact_holder_and_object_boundaries() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta(TierPolicy::HOT_ONLY);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
@@ -246,7 +241,7 @@ fn update_index_bytes_keep_exact_holder_and_object_boundaries() -> TestResult {
 fn update_include_value_keeps_exact_holder_bytes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta(TierPolicy::HOT_ONLY);
     let mut index = IndexMeta::new(
       IndexId::new(8),
@@ -286,7 +281,7 @@ fn update_include_value_keeps_exact_holder_bytes() -> TestResult {
 fn delete_emits_exact_before_holder_including_index_bytes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta(TierPolicy::HOT_ONLY);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(9),
@@ -315,7 +310,7 @@ fn delete_emits_exact_before_holder_including_index_bytes() -> TestResult {
 fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let base = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
     let mut meta = table_meta(TierPolicy::HOT_ONLY);
     meta.index_li.push(IndexMeta::new(
@@ -364,7 +359,7 @@ fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
 fn rollback_discards_all_usage() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
@@ -379,7 +374,7 @@ fn rollback_discards_all_usage() -> TestResult {
 fn scalar_usage_folds_same_depth_and_discards_rolled_back_depth() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(TierPolicy::HOT_ONLY), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     let handle = Handle::Int(1);

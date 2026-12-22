@@ -80,8 +80,8 @@ pub struct ExplainOption {
   pub serialize: Option<SerializeMode>,
   /// `GENERIC_PLAN`.
   pub generic_plan: bool,
-  /// `TIKV`.
-  pub tikv: bool,
+  /// `SCAN`.
+  pub scan: bool,
   /// Requested `FORMAT`.
   pub format: ExplainFormat,
 }
@@ -100,7 +100,7 @@ impl Default for ExplainOption {
       memory: false,
       serialize: None,
       generic_plan: false,
-      tikv: false,
+      scan: false,
       format: ExplainFormat::Text,
     }
   }
@@ -146,8 +146,8 @@ impl ExplainOption {
         option.memory = parse_bool(name, value)?;
       } else if name.eq_ignore_ascii_case("generic_plan") {
         option.generic_plan = parse_bool(name, value)?;
-      } else if name.eq_ignore_ascii_case("tikv") {
-        option.tikv = parse_bool(name, value)?;
+      } else if name.eq_ignore_ascii_case("scan") {
+        option.scan = parse_bool(name, value)?;
       } else if name.eq_ignore_ascii_case("format") {
         option.format = ExplainFormat::parse(value)?;
       } else if name.eq_ignore_ascii_case("serialize") {
@@ -192,9 +192,9 @@ impl ExplainOption {
         return Err(Error::UnsupportedOption(String::from(option)));
       }
     }
-    if self.tikv && matches!(self.format, ExplainFormat::Xml | ExplainFormat::Yaml) {
+    if self.scan && matches!(self.format, ExplainFormat::Xml | ExplainFormat::Yaml) {
       return Err(Error::ExplainOption {
-        option: String::from("TIKV"),
+        option: String::from("SCAN"),
         reason: "supports only TEXT and JSON output",
       });
     }

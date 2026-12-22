@@ -17,7 +17,7 @@ fn composite_meta() -> TableMeta {
 fn composite_primary_key_addresses_every_key_part() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
@@ -99,7 +99,7 @@ fn point_lookup_coerces_a_constant_to_the_column_type() -> TestResult {
 fn not_null_validation_aligns_after_a_dropped_column() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let mut meta = table_meta();
     meta.column_li[1] = ColumnMeta {
@@ -125,7 +125,7 @@ fn not_null_validation_aligns_after_a_dropped_column() -> TestResult {
     )?));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("not-null column after a dropped slot");
@@ -139,7 +139,7 @@ fn not_null_validation_aligns_after_a_dropped_column() -> TestResult {
 fn update_rechecks_where_on_the_locked_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alice", 0).await?;
@@ -165,7 +165,7 @@ fn update_rechecks_where_on_the_locked_row() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
@@ -184,7 +184,7 @@ fn update_rechecks_where_on_the_locked_row() -> TestResult {
 fn delete_rechecks_where_on_the_locked_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alice", 0).await?;
@@ -207,7 +207,7 @@ fn delete_rechecks_where_on_the_locked_row() -> TestResult {
     )));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
@@ -227,7 +227,7 @@ fn delete_rechecks_where_on_the_locked_row() -> TestResult {
 fn merge_rechecks_the_clause_condition_on_the_locked_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     // The stored row already changed after the target scan: the stale target
@@ -289,7 +289,7 @@ fn copy_keeps_json_text_and_decodes_jsonb() -> TestResult {
 fn update_recomputes_assignments_from_the_locked_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alice", 0).await?;
@@ -317,7 +317,7 @@ fn update_recomputes_assignments_from_the_locked_row() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
@@ -338,7 +338,7 @@ use anydb_exec::{ScanExec, TableScanExec};
 /// keeping `seq` out of the handle space for tests that move primary keys.
 fn seed_large_table(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   row_cnt: i64,
   seq_offset: i64,
 ) -> TestResult {
@@ -360,9 +360,9 @@ fn seed_large_table(
 /// Builds a streaming table scan over `store` as a DML source input.
 fn table_scan_input(
   store: TableStore,
-  txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: &Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   out_ty: Vec<SqlType>,
-) -> Box<PhysExec<MockTiKvClient>> {
+) -> Box<PhysExec<ScopedMemKvStore>> {
   let projection = store.full_projection();
   let scan = TableScanExec::new(store, Rc::clone(txn), projection, out_ty);
   Box::new(PhysExec::Scan(Box::new(ScanExec::Table(scan))))
@@ -373,7 +373,7 @@ fn update_streams_source_batch_under_small_work_mem() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     const ROW_CNT: i64 = 10_000;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_large_table(&store, &mut txn, ROW_CNT, 0)?;
@@ -400,7 +400,7 @@ fn update_streams_source_batch_under_small_work_mem() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = BaseHost::new(host_store.meta().clone());
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
         .with_work_mem(1_024);
     let before = cluster.lock_call_cnt();
     while exec
@@ -434,7 +434,7 @@ fn delete_streams_source_batch_under_small_work_mem() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     const ROW_CNT: i64 = 10_000;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_large_table(&store, &mut txn, ROW_CNT, 0)?;
@@ -460,7 +460,7 @@ fn delete_streams_source_batch_under_small_work_mem() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = BaseHost::new(host_store.meta().clone());
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
         .with_work_mem(1_024);
     let before = cluster.lock_call_cnt();
     while exec
@@ -488,7 +488,7 @@ fn update_primary_key_move_does_not_revisit_inserted_key() -> TestResult {
   rt.block_on(async {
     const ROW_CNT: i64 = 1_100;
     const SEQ_OFFSET: i64 = 10_000;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_large_table(&store, &mut txn, ROW_CNT, SEQ_OFFSET)?;
@@ -517,7 +517,7 @@ fn update_primary_key_move_does_not_revisit_inserted_key() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = BaseHost::new(host_store.meta().clone());
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
         .with_work_mem(1_024);
     while exec
       .next_chunk_with_host(&mut ctx, &mut host)
@@ -558,7 +558,7 @@ fn update_returning_resumes_mid_batch_in_source_order() -> TestResult {
   rt.block_on(async {
     const ROW_CNT: i64 = 1_500;
     const SKIP_CNT: i64 = 425;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut input_row_li = Vec::with_capacity(usize::try_from(ROW_CNT)?);
@@ -615,7 +615,7 @@ fn update_returning_resumes_mid_batch_in_source_order() -> TestResult {
 fn delete_skips_a_repeated_join_match() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alice", 0).await?;
@@ -641,7 +641,7 @@ fn delete_skips_a_repeated_join_match() -> TestResult {
     )));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let PhysExec::Delete(inner) = &exec else {

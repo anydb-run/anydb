@@ -7,8 +7,8 @@ use anydb_plan::{PlanId, PlanNode};
 use super::{
   MAX_RENDER_DEPTH, View, conflict_resolution,
   cost::{ChildIter, child_iter, node_type, relation_of},
-  dag::TiKvDag,
   name::ExplainName,
+  scan::ScanExplain,
   serialize_label,
   stat::ExplainStat,
 };
@@ -30,10 +30,10 @@ pub(super) fn render<N: ExplainName, S: ExplainStat>(
   let mut out = String::with_capacity(256);
   let mut active = vec![false; view.plan.node_li.len()];
   write_node(view, root, &mut active, &mut out)?;
-  if view.option.tikv
-    && let Some(dag) = view.dag
+  if view.option.scan
+    && let Some(scan) = view.scan
   {
-    write_dag(dag, &mut out);
+    write_scan(scan, &mut out);
   }
   if view.option.memory {
     let (used, allocated) = view.stat_src.planning_memory_kb();
@@ -222,15 +222,15 @@ fn write_indent(out: &mut String, depth: usize, arrow: bool) {
   }
 }
 
-fn write_dag(dag: &TiKvDag, out: &mut String) {
+fn write_scan(scan: &ScanExplain, out: &mut String) {
   let _ = writeln!(
     out,
-    "TiKvCoprocessorDAG (regions={} buckets={} buckets_ver={})",
-    IntText(dag.region_cnt),
-    IntText(dag.bucket_cnt),
-    IntText(dag.bucket_ver)
+    "ScanPushdown (regions={} buckets={} buckets_ver={})",
+    IntText(scan.region_cnt),
+    IntText(scan.bucket_cnt),
+    IntText(scan.bucket_ver)
   );
-  for op in &dag.operator_li {
+  for op in &scan.operator_li {
     out.push_str("  -> ");
     out.push_str(&op.op);
     for (key, value) in &op.detail_li {
@@ -238,7 +238,7 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
     }
     out.push('\n');
   }
-  for range in &dag.range_li {
+  for range in &scan.range_li {
     let _ = writeln!(
       out,
       "  KeyRange table_id={} [{}, {})",
@@ -249,45 +249,45 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
   }
   let _ = writeln!(
     out,
-    "  CopCache hit={} miss={} read_bytes={} write_bytes={}",
-    IntText(dag.cop_cache.hit),
-    IntText(dag.cop_cache.miss),
-    IntText(dag.cop_cache.read_byte),
-    IntText(dag.cop_cache.write_byte)
+    "  ScanCache hit={} miss={} read_bytes={} write_bytes={}",
+    IntText(scan.scan_cache.hit),
+    IntText(scan.scan_cache.miss),
+    IntText(scan.scan_cache.read_byte),
+    IntText(scan.scan_cache.write_byte)
   );
   let _ = writeln!(
     out,
     "  ReplicaRead mode={} busy_threshold_ms={} follower_read={}",
-    dag.replica_read.mode.keyword(),
-    IntText(dag.replica_read.busy_threshold_ms),
-    IntText(dag.replica_read.follower_read)
+    scan.replica_read.mode.keyword(),
+    IntText(scan.replica_read.busy_threshold_ms),
+    IntText(scan.replica_read.follower_read)
   );
-  let _ = writeln!(out, "  RcCheckTs read_ts={}", IntText(dag.rc_check_ts));
+  let _ = writeln!(out, "  RcCheckTs read_ts={}", IntText(scan.rc_check_ts));
   let _ = writeln!(
     out,
     "  Paging round={} first_batch_rows={} max_batch_rows={}",
-    IntText(dag.paging.round),
-    IntText(dag.paging.first_batch_row),
-    IntText(dag.paging.max_batch_row)
+    IntText(scan.paging.round),
+    IntText(scan.paging.first_batch_row),
+    IntText(scan.paging.max_batch_row)
   );
   let _ = writeln!(
     out,
-    "  ScanDetailV2 rocksdb_block_cache_hit_count={} processed_versions={}",
-    IntText(dag.scan_detail.rocksdb_block_cache_hit_count),
-    IntText(dag.scan_detail.processed_version_cnt)
+    "  ScanDetail block_cache_hit_cnt={} processed_versions={}",
+    IntText(scan.scan_detail.block_cache_hit_cnt),
+    IntText(scan.scan_detail.processed_version_cnt)
   );
   let _ = writeln!(
     out,
     "  LockResolver resolve_lock_ms={} resolved_lock_cnt={}",
-    IntText(dag.lock_resolver.resolve_lock_ms),
-    IntText(dag.lock_resolver.resolved_lock_cnt)
+    IntText(scan.lock_resolver.resolve_lock_ms),
+    IntText(scan.lock_resolver.resolved_lock_cnt)
   );
   let _ = writeln!(
     out,
-    "  ExecDetailsV2 request_cnt={} total_ms={} process_ms={} cpu_us={}",
-    IntText(dag.rpc.request_cnt),
-    IntText(dag.rpc.total_ms),
-    IntText(dag.rpc.process_ms),
-    IntText(dag.rpc.cpu_us)
+    "  ExecStats request_cnt={} total_ms={} process_ms={} cpu_us={}",
+    IntText(scan.exec.request_cnt),
+    IntText(scan.exec.total_ms),
+    IntText(scan.exec.process_ms),
+    IntText(scan.exec.cpu_us)
   );
 }

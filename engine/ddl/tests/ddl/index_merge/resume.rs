@@ -5,31 +5,31 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{ColId, IndexId, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, IndexId, TimeoutBudget, TimeoutKind, next_key};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJobState, DdlKind, Error as DdlError, load_table,
 };
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-use super::{
-  DB_ID, ObserveBackend, RecordingPd, SCHEMA_ID, index_bounds, insert_row_li, named_row, pd_req,
-  submit_index_job, unique_row,
-};
 use super::super::common::{
-  TestResult, abort_token, backend, begin, call, seed_parent, table_meta,
+  TestCluster, TestResult, abort_token, backend, begin, call, safe_point_req, seed_parent,
+  table_meta,
+};
+use super::{
+  DB_ID, ObserveBackend, RecordingSafePoint, SCHEMA_ID, index_bounds, insert_row_li, named_row,
+  submit_index_job, unique_row,
 };
 
 #[test]
 fn backfill_rejects_a_conflicting_existing_unique_entry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 95, 97_280);
     let index_id = IndexId::new(96);
@@ -61,7 +61,13 @@ fn backfill_rejects_a_conflicting_existing_unique_entry() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let err = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await
       .err()
       .ok_or("conflicting existing unique entry accepted")?;
@@ -83,11 +89,11 @@ fn backfill_rejects_a_conflicting_existing_unique_entry() -> TestResult {
 }
 
 #[test]
-fn backfill_resumes_from_its_durable_group_checkpoint() -> TestResult {
+fn backfill_resumes_from_its_durable_checkpoint() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 96, 98_304);
     let index_id = IndexId::new(97);
@@ -106,25 +112,34 @@ fn backfill_resumes_from_its_durable_group_checkpoint() -> TestResult {
       .collect();
     insert_row_li(&cluster, &seed_meta, &row_li).await?;
     let store = TableStore::new(seed_meta, ColId::new(1))?;
-    let codec = cluster.codec("anydb")?;
-    for handle in [3_i64, 5] {
-      let split_key = codec.pack_key(&store.row_key(&Handle::Int(handle)));
-      assert!(cluster.split_region(&split_key).is_some());
+    // Seed entries 1..=4 as committed prior to a crash checkpoint.
+    let spec = store.prepare_backfill(&index)?;
+    let mut seed_txn = begin(&cluster).await?;
+    for handle in 1..=4_i64 {
+      let row = Row::from_field_li(unique_row(handle));
+      if let Some(write) =
+        Maintainer::with_state(&spec, IndexState::WriteReorg).backfill(&row, &Handle::Int(handle))?
+      {
+        let value = write.value.ok_or("missing backfill value")?;
+        seed_txn.put(&write.key, &value)?;
+      }
     }
-    assert_eq!(cluster.region_li().len(), 3);
+    seed_txn.commit().await?;
+
     let bounds = index_bounds(&meta, &index)?;
     let observe = ObserveBackend::new(backend(&cluster)?, store.row_prefix(), bounds, false);
     let executor = DdlExecutor::new(observe.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
       .with_backfill_concurrency(1)
       .with_backfill_sort_byte(1024);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    submit_index_job(&executor, 96, &index).await?;
+    let cursor = next_key(&store.row_key(&Handle::Int(4)));
+    submit_index_job(&executor, 96, &index, cursor.clone(), 4).await?;
 
     let source = Rc::new(AbortSource::new());
     let token = source.token();
-    observe.abort_after_scan(3, Rc::clone(&source));
+    observe.abort_after_scan(1, Rc::clone(&source));
     let started = executor
-      .recover_index_jobs(&pd, TimeoutBudget::empty(), &token, 1)
+      .recover_index_jobs(&safe_point, TimeoutBudget::empty(), &token, 1)
       .await?;
     assert_eq!(started, 0, "the cancelled recovery must not be counted");
     let shard = executor.queue().shard_of(1);
@@ -135,7 +150,7 @@ fn backfill_resumes_from_its_durable_group_checkpoint() -> TestResult {
     let active = page.job_li.first().ok_or("active job disappeared")?;
     let checkpoint = active.checkpoint()?;
     assert_eq!(checkpoint.applied_n, 4);
-    assert!(!checkpoint.cursor.is_empty());
+    assert_eq!(checkpoint.cursor, cursor);
     let loaded = load_table(
       &backend(&cluster)?,
       1,
@@ -155,7 +170,7 @@ fn backfill_resumes_from_its_durable_group_checkpoint() -> TestResult {
     observe.reset_counters();
     let resume_abort = abort_token();
     let started = executor
-      .recover_index_jobs(&pd, TimeoutBudget::empty(), &resume_abort, 1)
+      .recover_index_jobs(&safe_point, TimeoutBudget::empty(), &resume_abort, 1)
       .await?;
     assert_eq!(started, 1);
     assert_eq!(observe.scanned_row_cnt(), 2);
@@ -192,8 +207,8 @@ fn backfill_resumes_from_its_durable_group_checkpoint() -> TestResult {
 fn cancelled_create_index_rolls_back_and_queues_gc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 97, 99_328);
     let row_li: Vec<_> = (1..=6_i64)
@@ -201,9 +216,6 @@ fn cancelled_create_index_rolls_back_and_queues_gc() -> TestResult {
       .collect();
     insert_row_li(&cluster, &meta, &row_li).await?;
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let codec = cluster.codec("anydb")?;
-    let split_key = codec.pack_key(&store.row_key(&Handle::Int(4)));
-    assert!(cluster.split_region(&split_key).is_some());
     let index_id = IndexId::new(98);
     let mut index = IndexMeta::new(
       index_id,
@@ -222,7 +234,13 @@ fn cancelled_create_index_rolls_back_and_queues_gc() -> TestResult {
     let token = source.token();
     observe.abort_after_scan(3, Rc::clone(&source));
     let err = executor
-      .create_index(&meta, index, ColId::new(1), 2, pd_req(&pd, call(&token)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        2,
+        safe_point_req(&safe_point, call(&token)),
+      )
       .await
       .err()
       .ok_or("cancelled index build completed")?;
@@ -260,8 +278,8 @@ fn cancelled_create_index_rolls_back_and_queues_gc() -> TestResult {
 fn backfill_retries_a_write_conflict_on_the_same_scan_batch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 100, 101_376);
     let index_id = IndexId::new(100);
@@ -286,14 +304,20 @@ fn backfill_retries_a_write_conflict_on_the_same_scan_batch() -> TestResult {
       .with_backfill_concurrency(1)
       .with_backfill_sort_byte(1024);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    observe.inject_conflict_on_index_prewrite();
+    observe.inject_conflict_on_index_commit();
     let abort = abort_token();
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 4, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        4,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 6);
     assert_eq!(observe.get_index_cnt(), 0);
-    assert!(observe.prewrite_index_cnt() >= 2);
+    assert!(observe.commit_index_cnt() >= 2);
     let limit_li = observe.row_scan_limit_li();
     assert!(limit_li.contains(&4));
     assert!(
@@ -323,12 +347,13 @@ fn backfill_retries_a_write_conflict_on_the_same_scan_batch() -> TestResult {
 fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
-    let phys_table_id = 100_352;
-    let left_meta = table_meta(1, 98, phys_table_id);
-    let mut right_meta = table_meta(1, 99, phys_table_id);
+    let left_phys_id = 100_352;
+    let right_phys_id = 101_376;
+    let left_meta = table_meta(1, 98, left_phys_id);
+    let mut right_meta = table_meta(1, 99, right_phys_id);
     right_meta.name = "t_right".into();
     let left_row_li = vec![
       (1_i64, named_row(1, "a")),
@@ -344,10 +369,6 @@ fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
     ];
     insert_row_li(&cluster, &left_meta, &left_row_li).await?;
     insert_row_li(&cluster, &right_meta, &right_row_li).await?;
-    let right_store = TableStore::new(right_meta.clone(), ColId::new(1))?;
-    let codec = cluster.codec("anydb")?;
-    let split_key = codec.pack_key(&right_store.row_key(&Handle::Int(3)));
-    assert!(cluster.split_region(&split_key).is_some());
     let index_id = IndexId::new(99);
     let mut left_index = IndexMeta::new(
       index_id,
@@ -378,7 +399,7 @@ fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
         left_index,
         ColId::new(1),
         2,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await?;
     let right_report = executor
@@ -387,7 +408,7 @@ fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
         right_index,
         ColId::new(1),
         2,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await?;
     assert_eq!(left_report.backfilled_n, 3);
@@ -428,8 +449,8 @@ fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
 fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 110, 103_424);
     let index_id = IndexId::new(110);
@@ -454,11 +475,11 @@ fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
       .with_backfill_concurrency(1)
       .with_backfill_sort_byte(1024);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    submit_index_job(&executor, 110, &index).await?;
+    submit_index_job(&executor, 110, &index, Vec::new(), 0).await?;
     observe.inject_scan_timeout_once();
     let token = abort_token();
     let started = executor
-      .recover_index_jobs(&pd, TimeoutBudget::empty(), &token, 1)
+      .recover_index_jobs(&safe_point, TimeoutBudget::empty(), &token, 1)
       .await?;
     assert_eq!(
       started, 0,
@@ -498,15 +519,15 @@ fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
           .is_ok_and(|c| c.object_id == index_id.get())),
       "a transient recovery timeout must leave the active job row"
     );
-    assert!(pd.armed(), "recovery must arm a PD GC barrier");
+    assert!(safe_point.armed(), "recovery must arm a GC barrier");
     assert!(
-      pd.released(),
-      "a failed recovery attempt must release its PD barrier"
+      safe_point.released(),
+      "a failed recovery attempt must release its barrier"
     );
 
     let resume_token = abort_token();
     let started = executor
-      .recover_index_jobs(&pd, TimeoutBudget::empty(), &resume_token, 1)
+      .recover_index_jobs(&safe_point, TimeoutBudget::empty(), &resume_token, 1)
       .await?;
     assert_eq!(started, 1);
     let loaded = load_table(
@@ -531,8 +552,8 @@ fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
 fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 111, 104_448);
     let index_id = IndexId::new(111);
@@ -556,11 +577,11 @@ fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
     observe.reject_row_scan_with_deadline();
     let executor = DdlExecutor::new(observe.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    submit_index_job(&executor, 111, &index).await?;
+    submit_index_job(&executor, 111, &index, Vec::new(), 0).await?;
     let token = abort_token();
     let scan_budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
     let started = executor
-      .recover_index_jobs(&pd, scan_budget, &token, 1)
+      .recover_index_jobs(&safe_point, scan_budget, &token, 1)
       .await?;
     assert_eq!(started, 1);
     let loaded = load_table(
@@ -578,8 +599,8 @@ fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
       Some(IndexState::Public),
       "the scan budget must not cap the recovered job execution"
     );
-    assert!(pd.armed(), "recovery must arm a PD GC barrier");
-    assert!(pd.released(), "recovery must release its PD GC barrier");
+    assert!(safe_point.armed(), "recovery must arm a GC barrier");
+    assert!(safe_point.released(), "recovery must release its GC barrier");
     Ok(())
   })
 }
@@ -588,8 +609,8 @@ fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
 fn backfill_retries_only_the_conflicting_chunk_without_shrinking_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 112, 105_472);
     let row_li: Vec<_> = (1..=4_100_i64)
@@ -609,7 +630,7 @@ fn backfill_retries_only_the_conflicting_chunk_without_shrinking_pages() -> Test
     let executor =
       DdlExecutor::new(observe.clone(), DEFAULT_DDL_SHARD_CNT, 1)?.with_backfill_concurrency(1);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    observe.inject_conflict_at_prewrite(2);
+    observe.inject_conflict_at_commit(2);
     let abort = abort_token();
     let report = executor
       .create_index(
@@ -617,7 +638,7 @@ fn backfill_retries_only_the_conflicting_chunk_without_shrinking_pages() -> Test
         index,
         ColId::new(1),
         1_024,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await?;
     assert_eq!(report.backfilled_n, 4_100);
@@ -626,13 +647,13 @@ fn backfill_retries_only_the_conflicting_chunk_without_shrinking_pages() -> Test
       Some(IndexState::Public)
     );
     let limit_li = observe.row_scan_limit_li();
-    assert!(limit_li.len() >= 5, "expected one scan per region page");
+    assert!(limit_li.len() >= 5, "expected multiple pages");
     assert!(
       limit_li.iter().all(|limit| *limit == 1_024),
       "a write conflict must not shrink the scan page width: {limit_li:?}"
     );
     assert!(
-      observe.prewrite_index_cnt() >= 3,
+      observe.commit_index_cnt() >= 3,
       "the conflicting second chunk must commit once more after reconciling"
     );
     Ok(())

@@ -129,7 +129,7 @@ impl PartialVar {
   }
 }
 
-pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg_li: &[AggSpec],
   row: &[OwnedDatum],
   state: &mut GroupState,
@@ -141,7 +141,7 @@ pub(crate) fn feed_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Folds one row read as borrowed column lanes into the group state.
-pub(crate) fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg_li: &[AggSpec],
   col_li: &[Datum<'_>],
   state: &mut GroupState,
@@ -283,7 +283,7 @@ pub(crate) fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 /// Evaluates one aggregate expression from lanes, or from a row when the bound
 /// expression has no reusable scratch.
-fn eval_spec<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn eval_spec<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   expr: &ScalarExpr,
   row: &[OwnedDatum],
   col_li: &[Datum<'_>],
@@ -406,7 +406,7 @@ fn as_u64(value: &OwnedDatum) -> Option<u64> {
 /// A correlated fraction is rewritten to a column reference and cannot be
 /// evaluated against an empty row; the per-row path already records it, so
 /// `None` means "not evaluable here" rather than an error.
-fn absent_fraction<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn absent_fraction<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   expr: &ScalarExpr,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<Option<Option<f64>>> {
@@ -428,7 +428,7 @@ fn absent_fraction<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 /// zero rows still reports an out-of-range or `NaN` fraction. A fraction that
 /// references a group column is skipped because only the per-row path can
 /// evaluate it.
-pub(crate) fn init_empty_percentile<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn init_empty_percentile<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg_li: &[AggSpec],
   state: &mut GroupState,
   ctx: &ExecContext<D, P, B>,
@@ -456,7 +456,7 @@ pub(crate) fn init_empty_percentile<D: SqlDialect, P: SysViewHostSpi, B: KvClien
 /// PostgreSQL checks the direct argument range even when no row reaches the
 /// aggregate. A fraction that references a group column is skipped because
 /// only the per-row path can evaluate it; the empty result stays `NULL`.
-pub(crate) fn check_filtered_percentile<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn check_filtered_percentile<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &AggSpec,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {

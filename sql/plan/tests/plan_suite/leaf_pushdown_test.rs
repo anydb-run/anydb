@@ -4,7 +4,7 @@ use anydb_base::{ColId, IndexId, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, IndexScanNode, JoinNode, PlanId, PlanIr, PlanNode, ScanNode,
-  opt::{SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{SplitterCtx, ScanPushdown, PushdownSplitter},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{JoinKind, SetOpKind};
@@ -57,14 +57,14 @@ fn each_join_leaf_keeps_its_own_index() -> Result<(), Error> {
   }))?;
   plan.root = root;
 
-  let splitter = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default());
+  let splitter = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default());
   let leaf_li = splitter.split_per_leaf(root)?;
   assert_eq!(leaf_li.len(), 2);
 
   assert_eq!(leaf_li[0].scan_plan_id, Some(left));
   assert_eq!(leaf_li[0].table_id, Some(TableId::new(1)));
   match leaf_li[0].plan.exec_li.first() {
-    Some(TiKvExec::IndexScan { index_id, .. }) => {
+    Some(ScanPushdown::IndexScan { index_id, .. }) => {
       assert_eq!(*index_id, IndexId::new(11));
     }
     other => panic!("left leaf must scan its own index, got {other:?}"),
@@ -74,7 +74,7 @@ fn each_join_leaf_keeps_its_own_index() -> Result<(), Error> {
   assert_eq!(leaf_li[1].scan_plan_id, Some(right));
   assert_eq!(leaf_li[1].table_id, Some(TableId::new(2)));
   match leaf_li[1].plan.exec_li.first() {
-    Some(TiKvExec::IndexScan { index_id, .. }) => assert_eq!(*index_id, IndexId::new(22)),
+    Some(ScanPushdown::IndexScan { index_id, .. }) => assert_eq!(*index_id, IndexId::new(22)),
     other => panic!("right leaf must scan its own index, got {other:?}"),
   }
   Ok(())
@@ -100,7 +100,7 @@ fn operators_above_the_join_do_not_hide_its_leaves() -> Result<(), Error> {
   })?;
   plan.root = root;
 
-  let leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let leaf_li = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split_per_leaf(root)?;
   assert_eq!(leaf_li.len(), 2, "the join must be reached through Limit");
   assert_eq!(leaf_li[0].scan_plan_id, Some(left));
@@ -122,7 +122,7 @@ fn each_leaf_resolves_its_own_context() -> Result<(), Error> {
   plan.root = root;
 
   let base = SplitterCtx::default();
-  let leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), base.clone())
+  let leaf_li = PushdownSplitter::<PgDialect>::new(plan.as_ref(), base.clone())
     .split_per_leaf_with(root, |leaf| SplitterCtx {
       cop_cache: leaf == right,
       ..base.clone()
@@ -153,7 +153,7 @@ fn a_partitioned_union_splits_into_one_leaf_per_branch() -> Result<(), Error> {
   })?;
   plan.root = root;
 
-  let leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let leaf_li = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split_per_leaf(root)?;
   assert_eq!(leaf_li.len(), 2, "each UNION branch is its own DAG leaf");
   assert_eq!(leaf_li[0].scan_plan_id, Some(left));
@@ -179,8 +179,8 @@ fn a_plan_without_a_join_is_one_leaf() -> Result<(), Error> {
   plan.root = scan;
 
   let single =
-    TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan)?;
-  let leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan)?;
+  let leaf_li = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split_per_leaf(scan)?;
   assert_eq!(leaf_li.len(), 1);
   assert_eq!(leaf_li[0].scan_plan_id, single.scan_plan_id);

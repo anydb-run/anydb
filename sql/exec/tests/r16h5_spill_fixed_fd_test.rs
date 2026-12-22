@@ -11,12 +11,14 @@ use std::{
   task::{Context, Poll, Waker},
   time::{SystemTime, UNIX_EPOCH},
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataChunk, ExecContext, HioSpillDevice, RunFilterKind, SpillBackend, SpillDevice, SpillManager,
   SpillRunReader,
 };
+use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::{Runtime, fs as hio_fs};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
@@ -91,7 +93,7 @@ fn spill_reuses_persistent_handle_across_many_block_reads() -> TestResult {
     assert_eq!(inner.io_class(), hio_fs::IoClass::BACKGROUND);
 
     let mut manager = SpillManager::new(fresh, 1);
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let col_ty = vec![SqlType::Int8, SqlType::Text];
     let run_cnt = 3_usize;
     let mut id_li = Vec::with_capacity(run_cnt);
@@ -218,7 +220,7 @@ fn spill_bounds_open_fd_cache_across_many_runs() -> TestResult {
     let device = HioSpillDevice::new(root.clone());
     assert_eq!(device.max_open_fd(), 32);
     let mut manager = SpillManager::new(SpillBackend::Hio(device), 1);
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let col_ty = vec![SqlType::Int8, SqlType::Text];
     let run_cnt = 80_usize;
     let mut id_li = Vec::with_capacity(run_cnt);

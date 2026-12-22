@@ -1,7 +1,7 @@
 //! r26p3: Bpchar/Cast/Rtrim equality selectivity, Date +/- Interval folding,
 //! closed-range histogram estimation, and GROUP BY NDV cardinality tests.
 
-use core::error::Error;
+use core::{error::Error, num::NonZeroUsize};
 
 use anydb_base::{ColId, Datum, MICRO_PER_DAY, SqlInterval, SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
@@ -9,9 +9,11 @@ use anydb_index::{IndexKeyBuf, encode_key_col_into};
 use anydb_plan::{
   AggregateNode, BoundValue, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ScanNode, Slot, StmtKind,
   catalog::StatsCatalog,
-  opt::{ColumnStat, DEFAULT_POINT_SELECTIVITY, Histogram, OptimizerPipeline, TableStat, TopN},
+  opt::{ColumnStat, DEFAULT_POINT_SELECTIVITY, OptimizerPipeline, TableStat, TopN},
+  stats::frequency_key,
 };
 use anydb_sql_ir::JoinKind;
+use equi_depth::Histogram;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -135,10 +137,13 @@ fn bpchar_rtrim_cast_eq_uses_ndv_mcv_and_default_point_sel() -> TestResult {
   let rows_ndv = filter_rows(&mut plan, scan, pred, &stats);
   assert!((rows_ndv - 1.0).abs() < 1e-6, "rows_ndv={rows_ndv}");
 
-  // With legacy plain-text blank-padded MCV, trimmed lookup hits exact frequency.
+  // Sample and probe use identical padding normalization.
   let mut padded_stat = plain_col_stat(SqlType::Bpchar, 25);
   padded_stat.top_n = Some(TopN::from_count_li(
-    vec![(b"ALPHA     ".to_vec(), 5)],
+    vec![(
+      frequency_key(Datum::Text("ALPHA     "), SqlType::Bpchar)?.into_vec(),
+      5,
+    )],
     10,
     25,
   ));
@@ -410,7 +415,10 @@ fn date_interval_fold_and_closed_range_histogram() -> TestResult {
 
   // Histogram with Date endpoints via `Histogram` directly stays finite and non-zero.
   let mut col_with_hist = plain_col_stat(SqlType::Date, 2_400);
-  col_with_hist.histogram = Some(Histogram::equi_height(f64_samples, 10));
+  col_with_hist.histogram = Some(Histogram::build(
+    f64_samples,
+    NonZeroUsize::new(10).unwrap(),
+  ));
   let mut stats_direct = StatsCatalog::new();
   stats_direct.insert_with_col_li(
     TableId::new(10),
@@ -421,38 +429,42 @@ fn date_interval_fold_and_closed_range_histogram() -> TestResult {
     ),
   );
   let rows_direct = filter_rows(&mut plan, scan, pred, &stats_direct);
-  assert!(rows_direct > 30_000.0 && rows_direct < 100_000.0, "rows_direct={rows_direct}");
+  assert!(
+    rows_direct > 30_000.0 && rows_direct < 100_000.0,
+    "rows_direct={rows_direct}"
+  );
   Ok(())
 }
 
 #[test]
 fn group_by_ndv_cardinality_estimation() -> TestResult {
-  let build_agg_rows = |group_exprs: &[(u32, SqlType, bool)], stats: &StatsCatalog| -> TestResult<f64> {
-    let mut plan = PlanIr::new();
-    plan.stmt_kind = StmtKind::Select;
-    let scan = push_scan(&mut plan, 20, &[1, 2, 3, 4])?;
-    let start = plan.mark_expr_ref();
-    for &(slot, sql_type, rtrim) in group_exprs {
-      let col = plan.push_expr(ExprNode::Column(slot), ty(sql_type, false))?;
-      let expr = if rtrim {
-        wrap_rtrim(&mut plan, col)?
-      } else {
-        col
-      };
-      plan.push_expr_ref(expr)?;
-    }
-    let group_li = plan.range_tail(start)?;
-    let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
-      input: scan,
-      group_li,
-      agg_li: 0..0,
-      having: None,
-      grouping_set_li: Vec::new(),
-    })))?;
-    plan.root = agg;
-    let costs = OptimizerPipeline::estimate_cost(&plan.as_ref(), agg, stats, None);
-    Ok(costs.get(&agg).map_or(-1.0, |c| c.row_cnt))
-  };
+  let build_agg_rows =
+    |group_exprs: &[(u32, SqlType, bool)], stats: &StatsCatalog| -> TestResult<f64> {
+      let mut plan = PlanIr::new();
+      plan.stmt_kind = StmtKind::Select;
+      let scan = push_scan(&mut plan, 20, &[1, 2, 3, 4])?;
+      let start = plan.mark_expr_ref();
+      for &(slot, sql_type, rtrim) in group_exprs {
+        let col = plan.push_expr(ExprNode::Column(slot), ty(sql_type, false))?;
+        let expr = if rtrim {
+          wrap_rtrim(&mut plan, col)?
+        } else {
+          col
+        };
+        plan.push_expr_ref(expr)?;
+      }
+      let group_li = plan.range_tail(start)?;
+      let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+        input: scan,
+        group_li,
+        agg_li: 0..0,
+        having: None,
+        grouping_set_li: Vec::new(),
+      })))?;
+      plan.root = agg;
+      let costs = OptimizerPipeline::estimate_cost(&plan.as_ref(), agg, stats, None);
+      Ok(costs.get(&agg).map_or(-1.0, |c| c.row_cnt))
+    };
 
   let mut stats = StatsCatalog::new();
   stats.insert_with_col_li(
@@ -473,18 +485,27 @@ fn group_by_ndv_cardinality_estimation() -> TestResult {
   assert!((build_agg_rows(&[(0, SqlType::Int8, false)], &stats)? - 200_000.0).abs() < 1e-6);
   // Duplicate group key must not square NDV.
   assert!(
-    (build_agg_rows(&[(1, SqlType::Int8, false), (1, SqlType::Int8, false)], &stats)? - 100.0)
+    (build_agg_rows(
+      &[(1, SqlType::Int8, false), (1, SqlType::Int8, false)],
+      &stats
+    )? - 100.0)
       .abs()
       < 1e-6
   );
   // Multi-column product capped at child_rows.
   assert!(
-    (build_agg_rows(&[(1, SqlType::Int8, false), (2, SqlType::Bpchar, true)], &stats)? - 5_000.0)
+    (build_agg_rows(
+      &[(1, SqlType::Int8, false), (2, SqlType::Bpchar, true)],
+      &stats
+    )? - 5_000.0)
       .abs()
       < 1e-6
   );
   assert!(
-    (build_agg_rows(&[(0, SqlType::Int8, false), (1, SqlType::Int8, false)], &stats)? - 6_000_000.0)
+    (build_agg_rows(
+      &[(0, SqlType::Int8, false), (1, SqlType::Int8, false)],
+      &stats
+    )? - 6_000_000.0)
       .abs()
       < 1e-6
   );

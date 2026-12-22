@@ -7,7 +7,7 @@ use anydb_base::{
   OwnedDatum, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
   SQLSTATE_SYNTAX_ERROR, SqlArrayRef, SqlType,
 };
-use anydb_plugin_spi::{PluginErr, Result, plugin_err};
+use anydb_engine_spi::{PluginErr, Result, plugin_err};
 
 /// One borrowed `(key, value)` hstore pair; `None` value means SQL `NULL`.
 pub(crate) type Pair<'a> = (Cow<'a, str>, Option<Cow<'a, str>>);

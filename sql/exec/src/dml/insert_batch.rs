@@ -145,7 +145,7 @@ impl BatchPrepState {
   }
 }
 
-impl<B: KvClient> InsertExec<B> {
+impl<B: KvStore> InsertExec<B> {
   /// Whether any omitted column carries a textual default that may be volatile.
   fn has_text_default(&self) -> bool {
     self.col_source.iter().any(|source| {
@@ -481,7 +481,7 @@ struct ApplyInsertReq<'a> {
   allocated: Option<i64>,
 }
 
-impl<B: KvClient> InsertExec<B> {
+impl<B: KvStore> InsertExec<B> {
   /// Validates, writes, maintains secondary indexes, fires row hooks, and
   /// evaluates `RETURNING` for one conflict-free row.
   async fn apply_insert_row<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(

@@ -2,6 +2,7 @@
 //! in-place fallback.
 
 use core::mem::size_of;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use std::error;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
@@ -20,12 +21,12 @@ fn int(value: i64) -> OwnedDatum {
   OwnedDatum::Int8(value)
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-fn context() -> ExecContext<PgDialect, NoSysView> {
-  ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty())
+fn context() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
 fn int_row(value: i64) -> DataRow {
@@ -33,8 +34,8 @@ fn int_row(value: i64) -> DataRow {
 }
 
 async fn drain(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, anydb_exec::Error> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {

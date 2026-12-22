@@ -6,17 +6,18 @@
 use anydb_base::{DatabaseId, OrgId};
 use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
 #[cfg(feature = "pgcrypto")]
+use anydb_engine_spi::PluginFuncHandler;
+#[cfg(feature = "uuid_ossp")]
+use anydb_engine_spi::PluginScope;
+use anydb_engine_spi::Result;
+#[cfg(feature = "pgcrypto")]
 use anydb_plugin::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]
 use anydb_plugin::{
   UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope, set_uuid_v1_max_scope_cnt,
   uuid_v1_scope_cnt,
 };
-#[cfg(feature = "pgcrypto")]
-use anydb_plugin_spi::PluginFuncHandler;
-#[cfg(feature = "uuid_ossp")]
-use anydb_plugin_spi::PluginScope;
-use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginRegistry, Result};
+use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginRegistry};
 #[cfg(feature = "uuid_ossp")]
 use uuid::Uuid;
 

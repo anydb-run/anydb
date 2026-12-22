@@ -2,493 +2,21 @@
 //! timestamp, revalidate its main rows at that snapshot, and never replay a
 //! rolled-back transaction identity.
 
+#[path = "r11k4_index_backfill_txn_identity/harness.rs"]
+mod harness;
 #[path = "r11k4_index_backfill_txn_identity/revalidate.rs"]
 mod revalidate;
 
-use std::{cell::RefCell, error::Error as StdError, rc::Rc, time::Instant};
-
-use anydb_base::{
-  AdaptiveWindow, ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, TierPolicy,
-  TimeoutBudget,
-};
-use anydb_catalog::{
-  Catalog, ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, IndexState, ReplicaIdentity,
-  TableMeta, db_key, schema_key,
-};
-use anydb_ddl::{
-  DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJob, DdlJobState, DdlKind, JobCheckpoint,
-  SafePointReq,
-};
+use anydb_base::{ColId, IndexId, OwnedDatum, TimeoutBudget};
+use anydb_catalog::{FIRST_USER_OID, IndexMeta, IndexState};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
 use anydb_index::{Handle, Row};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GcBarrier, GcPd, GcState, GetReq, KeyspaceCodec, KvClient,
-  KvError, KvIdentity, KvResult, Route, ScanReq, TxnSafePointAdvance,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_store::TableStore;
+use harness::{
+  RecordBackend, SafePointCluster, TestResult, abort_token, assert_distinct_ts, backend, begin,
+  call, index_bounds, insert_row_li, safe_point_req, seed_parent, table_meta,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, index_range};
 use hio::MockRuntime;
-use hio_sync::AbortSource;
-
-type KeyPair = (Vec<u8>, Vec<u8>);
-type KeyBounds = KeyPair;
-type RowFieldLi = Vec<(ColId, OwnedDatum)>;
-type RowSpec = (i64, RowFieldLi);
-type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
-
-const DB_ID: u64 = 2;
-const SCHEMA_ID: u64 = 3;
-
-fn abort_token() -> hio_sync::AbortToken {
-  AbortSource::new().token()
-}
-
-fn call(abort: &hio_sync::AbortToken) -> DdlCall<'_> {
-  DdlCall {
-    budget: TimeoutBudget::empty(),
-    abort,
-  }
-}
-
-fn pd_req<'a, 'c, R>(pd: &'a RecordingPd<'c>, req: R) -> SafePointReq<'a, R, RecordingPd<'c>> {
-  SafePointReq { pd, req }
-}
-
-fn backend(cluster: &MockCluster) -> TestResult<MockTiKvClient> {
-  Ok(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))
-}
-
-async fn begin(cluster: &MockCluster) -> TestResult<SqlTxn<MockTiKvClient>> {
-  let mut txn = SqlTxn::begin(backend(cluster)?, SqlTxnCfg::new()).await?;
-  txn.set_write_xid(FIRST_NORMAL_TXID)?;
-  Ok(txn)
-}
-
-async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {
-  let catalog = Catalog::new(backend(cluster)?)?;
-  let budget = TimeoutBudget::empty();
-  catalog.put_raw(&db_key(org, DB_ID), b"db", budget).await?;
-  catalog
-    .put_raw(&schema_key(org, DB_ID, SCHEMA_ID), b"schema", budget)
-    .await?;
-  Ok(())
-}
-
-fn table_meta(org: u64, table_id: u64, phys_table_id: i64) -> TableMeta {
-  TableMeta {
-    org_id: OrgId::new(org),
-    db_id: DatabaseId::new(DB_ID),
-    schema_id: SchemaId::new(SCHEMA_ID),
-    table_id: anydb_base::TableId::new(table_id),
-    name: "t".into(),
-    pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(u32::MAX),
-    phys_table_id,
-    temporary: false,
-    unlogged: false,
-    replica_identity: ReplicaIdentity::Default,
-    replica_identity_index_id: None,
-    relallfrozen: 0,
-    table_version: 1,
-    identity_col: None,
-    column_li: vec![
-      ColumnMeta::new(ColId::new(1), "id", anydb_base::SqlType::Int8),
-      ColumnMeta::new(ColId::new(2), "name", anydb_base::SqlType::Text),
-    ],
-    constraint_li: Vec::new(),
-    foreign_key_li: Vec::new(),
-    index_li: Vec::new(),
-    tier_policy: TierPolicy::HOT_ONLY,
-    rls: false,
-    force_rls: false,
-    owner: RoleId::new(1),
-  }
-}
-
-fn row_n(handle: i64, name: &'static str) -> Vec<(ColId, OwnedDatum)> {
-  vec![
-    (ColId::new(1), OwnedDatum::Int8(handle)),
-    (ColId::new(2), OwnedDatum::Text(name.into())),
-  ]
-}
-
-struct RecordingPd<'a> {
-  inner: &'a MockCluster,
-}
-
-impl<'a> RecordingPd<'a> {
-  fn new(inner: &'a MockCluster) -> Self {
-    Self { inner }
-  }
-}
-
-impl GcPd for RecordingPd<'_> {
-  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    self.inner.get_gc_state(keyspace_id).await
-  }
-
-  async fn advance_txn_safe_point(
-    &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<TxnSafePointAdvance> {
-    self.inner.advance_txn_safe_point(keyspace_id, target).await
-  }
-
-  async fn set_gc_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_second: i64,
-  ) -> KvResult<GcBarrier> {
-    self
-      .inner
-      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
-      .await
-  }
-
-  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    self.inner.delete_gc_barrier(keyspace_id, barrier_id).await
-  }
-}
-
-struct RecordState {
-  row_prefix: Vec<u8>,
-  index_begin: Vec<u8>,
-  index_end: Vec<u8>,
-  scan_ts_li: Vec<u64>,
-  prewrite_ts_li: Vec<u64>,
-  commit_li: Vec<(u64, u64)>,
-  prewrite_index_cnt: usize,
-  inject_undetermined: bool,
-  hook_meta: Option<TableMeta>,
-  hook_done: bool,
-  hook_err: Option<String>,
-  abort_after_scan: Option<(usize, Rc<AbortSource>)>,
-  scan_cnt: usize,
-}
-
-/// Backend wrapper that records backfill transaction timestamps and can inject
-/// one concurrent DML change, one undetermined commit, or an abort after a
-/// fixed number of row scans.
-#[derive(Clone)]
-struct RecordBackend {
-  inner: MockTiKvClient,
-  cluster: MockCluster,
-  state: Rc<RefCell<RecordState>>,
-}
-
-impl RecordBackend {
-  fn new(
-    inner: MockTiKvClient,
-    cluster: MockCluster,
-    row_prefix: Vec<u8>,
-    bounds: KeyBounds,
-  ) -> Self {
-    Self {
-      inner,
-      cluster,
-      state: Rc::new(RefCell::new(RecordState {
-        row_prefix,
-        index_begin: bounds.0,
-        index_end: bounds.1,
-        scan_ts_li: Vec::new(),
-        prewrite_ts_li: Vec::new(),
-        commit_li: Vec::new(),
-        prewrite_index_cnt: 0,
-        inject_undetermined: false,
-        hook_meta: None,
-        hook_done: false,
-        hook_err: None,
-        abort_after_scan: None,
-        scan_cnt: 0,
-      })),
-    }
-  }
-
-  fn inject_undetermined_once(&self) {
-    self.state.borrow_mut().inject_undetermined = true;
-  }
-
-  fn hook_once(&self, meta: TableMeta) {
-    self.state.borrow_mut().hook_meta = Some(meta);
-  }
-
-  fn abort_after_scan(&self, scan_cnt: usize, source: Rc<AbortSource>) {
-    self.state.borrow_mut().abort_after_scan = Some((scan_cnt, source));
-  }
-
-  fn clear_abort(&self) {
-    self.state.borrow_mut().abort_after_scan = None;
-  }
-
-  fn index_contains(&self, key: &[u8]) -> bool {
-    let state = self.state.borrow();
-    !state.index_begin.is_empty()
-      && key >= state.index_begin.as_slice()
-      && (state.index_end.is_empty() || key < state.index_end.as_slice())
-  }
-}
-
-fn index_bounds(meta: &TableMeta, index: &IndexMeta) -> TestResult<KeyBounds> {
-  let index_id = i64::try_from(index.index_id.get()).map_err(|_| "index id overflows")?;
-  Ok(index_range(meta.phys_table_id, index_id).to_kv_bounds())
-}
-
-impl KvIdentity for RecordBackend {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for RecordBackend {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    let hit = req
-      .mutation_li
-      .iter()
-      .any(|entry| self.index_contains(&entry.key));
-    if hit {
-      let inject = {
-        let mut state = self.state.borrow_mut();
-        state.prewrite_index_cnt = state.prewrite_index_cnt.saturating_add(1);
-        state.prewrite_ts_li.push(req.start_ts);
-        let inject = state.inject_undetermined;
-        state.inject_undetermined = false;
-        inject
-      };
-      if inject {
-        self.cluster.inject_commit_reply_loss(KvError::Undetermined);
-        self
-          .cluster
-          .inject_check_txn_status_error(KvError::Undetermined);
-      }
-    }
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    if req.key_li.iter().any(|key| self.index_contains(key)) {
-      self
-        .state
-        .borrow_mut()
-        .commit_li
-        .push((req.start_ts, req.commit_ts));
-    }
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for RecordBackend {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let scan_ts = req.ts;
-    let watch = !self.state.borrow().row_prefix.is_empty()
-      && req.begin.starts_with(&self.state.borrow().row_prefix);
-    let result = self.inner.scan(req).await;
-    if watch && result.is_ok() {
-      let (abort_source, hook_meta) = {
-        let mut state = self.state.borrow_mut();
-        state.scan_cnt = state.scan_cnt.saturating_add(1);
-        state.scan_ts_li.push(scan_ts);
-        let abort_source = state
-          .abort_after_scan
-          .as_ref()
-          .filter(|(target, _)| *target == state.scan_cnt)
-          .map(|(_, source)| Rc::clone(source));
-        let hook_meta = if state.hook_done {
-          None
-        } else {
-          state.hook_done = true;
-          state.hook_meta.take()
-        };
-        (abort_source, hook_meta)
-      };
-      if let Some(source) = abort_source {
-        source.abort();
-      }
-      if let Some(meta) = hook_meta
-        && let Err(err) = run_hook(&self.cluster, meta).await
-      {
-        self.state.borrow_mut().hook_err = Some(err.to_string());
-      }
-    }
-    result
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
-async fn run_hook(cluster: &MockCluster, meta: TableMeta) -> TestResult {
-  let store = TableStore::new(meta, ColId::new(1))?;
-  let mut txn = begin(cluster).await?;
-  store
-    .update(&mut txn, &Handle::Int(1), &row_n(1, "a2"))
-    .await?;
-  let _ = store.delete(&mut txn, &Handle::Int(2)).await?;
-  txn.commit().await?;
-  Ok(())
-}
-
-async fn insert_row_li(cluster: &MockCluster, meta: &TableMeta, row_li: &[RowSpec]) -> TestResult {
-  let store = TableStore::new(meta.clone(), ColId::new(1))?;
-  let mut txn = begin(cluster).await?;
-  for (handle, row) in row_li {
-    store.insert(&mut txn, &Handle::Int(*handle), row)?;
-  }
-  txn.commit().await?;
-  Ok(())
-}
-
-async fn submit_index_job<B: KvClient>(
-  executor: &DdlExecutor<B>,
-  table_id: u64,
-  index: &IndexMeta,
-) -> TestResult {
-  let budget = TimeoutBudget::empty();
-  let shard = executor.queue().shard_of(1);
-  let lease = executor
-    .queue()
-    .try_lease(shard, budget)
-    .await?
-    .ok_or("shard busy")?;
-  let mut job = DdlJob::new(1, 1, DB_ID, SCHEMA_ID, table_id, DdlKind::CreateIndex);
-  job.set_checkpoint(&JobCheckpoint {
-    object_id: index.index_id.get(),
-    cursor: Vec::new(),
-    applied_n: 0,
-    index: Some(index.clone()),
-  })?;
-  job.state = DdlJobState::Running;
-  executor.queue().submit(&job, &lease, budget).await?;
-  executor.queue().release(&lease, budget).await?;
-  drop(lease);
-  Ok(())
-}
 
 fn row_named(handle: i64, name: String) -> Vec<(ColId, OwnedDatum)> {
   vec![
@@ -497,24 +25,11 @@ fn row_named(handle: i64, name: String) -> Vec<(ColId, OwnedDatum)> {
   ]
 }
 
-fn assert_distinct_ts(ts_li: &[u64]) {
-  for (idx, ts) in ts_li.iter().enumerate() {
-    for earlier in &ts_li[..idx] {
-      assert_ne!(
-        *ts, *earlier,
-        "transaction start timestamps must be unique: {ts_li:?}"
-      );
-    }
-  }
-}
-
 #[test]
 fn r11k4_each_backfill_chunk_commits_with_its_own_start_ts() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(false);
-    let pd = RecordingPd::new(&cluster);
+    let cluster = SafePointCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 300, 200_000);
     let row_li: Vec<_> = (1..=4_100_i64)
@@ -546,7 +61,7 @@ fn r11k4_each_backfill_chunk_commits_with_its_own_start_ts() -> TestResult {
         index.clone(),
         ColId::new(1),
         1_024,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&cluster, call(&abort)),
       )
       .await?;
     assert_eq!(report.backfilled_n, 4_100);
@@ -559,25 +74,26 @@ fn r11k4_each_backfill_chunk_commits_with_its_own_start_ts() -> TestResult {
       assert!(state.hook_err.is_none(), "{:?}", state.hook_err);
       assert!(state.scan_ts_li.len() > 1, "expected multiple scan pages");
       let scan_ts = state.scan_ts_li[0];
+      assert!(scan_ts > 0);
       assert!(
         state.scan_ts_li.iter().all(|ts| *ts == scan_ts),
         "every scan page must share the snapshot timestamp: {:?}",
         state.scan_ts_li
       );
       assert!(
-        state.prewrite_ts_li.len() >= 2,
+        state.write_ts_li.len() >= 2,
         "expected at least two backfill chunks: {:?}",
-        state.prewrite_ts_li
+        state.write_ts_li
       );
-      assert_distinct_ts(&state.prewrite_ts_li);
+      assert_distinct_ts(&state.write_ts_li);
       assert!(
-        state.prewrite_ts_li.iter().all(|ts| *ts > scan_ts),
+        state.write_ts_li.iter().all(|ts| *ts > scan_ts),
         "a chunk must not commit under the shared scan snapshot: {:?} vs {scan_ts}",
-        state.prewrite_ts_li
+        state.write_ts_li
       );
-      assert_eq!(state.commit_li.len(), state.prewrite_ts_li.len());
+      assert_eq!(state.commit_li.len(), state.write_ts_li.len());
       for (idx, (start_ts, commit_ts)) in state.commit_li.iter().enumerate() {
-        assert_eq!(*start_ts, state.prewrite_ts_li[idx]);
+        assert_eq!(*start_ts, state.write_ts_li[idx]);
         assert!(*commit_ts > *start_ts);
       }
     }
@@ -608,9 +124,7 @@ fn r11k4_each_backfill_chunk_commits_with_its_own_start_ts() -> TestResult {
 fn r11k4_backfill_verifies_an_undetermined_commit_before_replaying() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(false);
-    let pd = RecordingPd::new(&cluster);
+    let cluster = SafePointCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 301, 201_024);
     let row_li: Vec<_> = (1..=2_i64)
@@ -638,13 +152,19 @@ fn r11k4_backfill_verifies_an_undetermined_commit_before_replaying() -> TestResu
     record.inject_undetermined_once();
     let abort = abort_token();
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&cluster, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 2);
     {
       let state = record.state.borrow();
       assert_eq!(
-        state.prewrite_index_cnt, 1,
+        state.commit_index_cnt, 1,
         "a landed undetermined commit must be verified instead of replayed"
       );
       assert_eq!(state.commit_li.len(), 1);
@@ -667,4 +187,3 @@ fn r11k4_backfill_verifies_an_undetermined_commit_before_replaying() -> TestResu
     Ok(())
   })
 }
-

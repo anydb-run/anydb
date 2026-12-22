@@ -8,6 +8,7 @@ use anydb_exec::{
   SysViewHostSpi, compile,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr, PlanNode, PlanRef, ProjectItem};
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use hio::MockRuntime;
@@ -118,17 +119,6 @@ impl SysViewHostSpi for SpreadHost {
     Ok(Vec::new().into_iter())
   }
 
-  fn exec_spi(
-    &self,
-    _sql: &str,
-    _read_only: bool,
-    _max_row: u64,
-  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
-    Err(anydb_exec::plugin_feature_not_supported(
-      "mock provider has no SPI sink",
-    ))
-  }
-
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
@@ -189,17 +179,21 @@ fn srf_plan() -> (PlanIr, ExprId) {
   (plan, call)
 }
 
-fn no_leaf(_plan: &PlanRef<'_>, _id: anydb_plan::PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+fn no_leaf(
+  _plan: &PlanRef<'_>,
+  _id: anydb_plan::PlanId,
+) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
   Ok(None)
 }
 
 async fn run(shape: Shape) -> ExecResult<Vec<DataRow>> {
   let (plan, _) = srf_plan();
   let leaf = Rc::new(RefCell::new(no_leaf as fn(&PlanRef<'_>, _) -> _));
-  let mut exec = compile::<PgDialect, SpreadHost, _>(&plan, leaf)?;
+  let mut exec = compile::<PgDialect, SpreadHost, ScopedMemKvStore, _>(&plan, leaf)?;
   let host = Rc::new(SysEvalHost::new(SpreadHost { shape }));
   let mut ctx =
-    ExecContext::<PgDialect, SpreadHost>::new_in(TimeoutBudget::empty()).with_sys_host(host);
+    ExecContext::<PgDialect, SpreadHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      .with_sys_host(host);
   let mut row_li = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     row_li.extend(chunk.row_iter());
@@ -261,12 +255,13 @@ fn scalar_projection_keeps_one_row() -> Result<(), ExecError> {
       .expect("project node");
     plan.root = project;
     let leaf = Rc::new(RefCell::new(no_leaf as fn(&PlanRef<'_>, _) -> _));
-    let mut exec = compile::<PgDialect, SpreadHost, _>(&plan, leaf)?;
+    let mut exec = compile::<PgDialect, SpreadHost, ScopedMemKvStore, _>(&plan, leaf)?;
     let host = Rc::new(SysEvalHost::new(SpreadHost {
       shape: Shape::Empty,
     }));
     let mut ctx =
-      ExecContext::<PgDialect, SpreadHost>::new_in(TimeoutBudget::empty()).with_sys_host(host);
+      ExecContext::<PgDialect, SpreadHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(host);
     let mut row_cnt = 0;
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_cnt += chunk.row_len();

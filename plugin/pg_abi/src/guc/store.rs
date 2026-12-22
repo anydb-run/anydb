@@ -8,7 +8,8 @@ use core::{
 use std::path::{Path, PathBuf};
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_plugin_spi::{PluginGucDef, PluginScope};
+use anydb_engine_spi::PluginScope;
+use anydb_plugin_spi::PluginGucDef;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{

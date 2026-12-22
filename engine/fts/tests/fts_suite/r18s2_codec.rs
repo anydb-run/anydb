@@ -4,10 +4,10 @@ use anydb_base::TimeoutBudget;
 use anydb_fts::{
   CHUNK_DOC_CNT, Error as GinError,
   codec::{ROW_VERSION, decode_chunk, decode_doc, encode_chunk, encode_doc},
-  gin::{GinStore, TiKvGinStore},
+  gin::{GinStore, KvGinStore},
 };
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use roaring::RoaringBitmap;
 
 use crate::support::{TestError, allocator, begin, gin, handle, run, write};
@@ -67,7 +67,7 @@ fn doc_codec_requires_handle_and_round_trips() -> Result<(), TestError> {
 #[test]
 fn handle_row_rejects_non_8_byte_doc_id() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = gin(1821)?;
     let alloc = allocator(&cluster)?;
     let row = handle(1);
@@ -75,7 +75,7 @@ fn handle_row_rejects_non_8_byte_doc_id() -> Result<(), TestError> {
     wide.push(0xFF);
     let mut txn = begin(&cluster).await?;
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       store
         .put(&gin.key().handle_key(&row), &wide, TimeoutBudget::empty())
         .await?;
@@ -83,7 +83,7 @@ fn handle_row_rejects_non_8_byte_doc_id() -> Result<(), TestError> {
     txn.commit().await?;
 
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .insert_text(&mut store, &alloc, write(), &row, "alpha")
       .await
@@ -91,4 +91,24 @@ fn handle_row_rejects_non_8_byte_doc_id() -> Result<(), TestError> {
     assert!(matches!(err, GinError::CorruptRow(_)));
     Ok(())
   })
+}
+
+#[test]
+fn sparse_chunk_round_trips_and_rejects_corrupt_eliasfano() -> Result<(), TestError> {
+  use anydb_fts::codec::CODEC_ELIAS_FANO;
+
+  // Sparse sorted document offsets spaced across the 64K chunk should compress
+  // cleanly with `CODEC_ELIAS_FANO` when strictly smaller than roaring.
+  let mut sparse = RoaringBitmap::new();
+  for i in 0..200_u32 {
+    sparse.insert(i * 300 + 7);
+  }
+  let encoded = encode_chunk(&sparse)?;
+  let decoded = decode_chunk(&encoded)?;
+  assert_eq!(decoded, sparse);
+
+  // Explicit `CODEC_ELIAS_FANO` corruption must return `CorruptRow`, never panic.
+  let bad_ef = [ROW_VERSION, CODEC_ELIAS_FANO, b'E', b'L', b'F', b'N', 99];
+  assert!(matches!(decode_chunk(&bad_ef), Err(GinError::CorruptRow(_))));
+  Ok(())
 }

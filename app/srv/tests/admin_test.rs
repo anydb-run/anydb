@@ -4,7 +4,7 @@ mod support;
 
 use std::error;
 
-use anydb::AnyDbConfig;
+use anydb_runtime::AnyDbConfig;
 use anydb_srv::admin::{CoreStatReport, MetricsSnapshot, route, route_with_health};
 use hio::MockRuntime;
 

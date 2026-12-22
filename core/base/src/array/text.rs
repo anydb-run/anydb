@@ -3,6 +3,7 @@
 use core::fmt::{self, Write};
 
 use itoa::Buffer as ItoaBuffer;
+use pg_bytea::error::Error as ByteaError;
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
@@ -10,7 +11,7 @@ use super::{
   elem::{is_text_like_elem, write_fixed_elem_text},
 };
 use crate::{
-  datum::{OwnedDatum, write_date, write_hex_bytea, write_time, write_time_tz, write_timestamp},
+  datum::{OwnedDatum, write_date, write_time, write_time_tz, write_timestamp},
   error::Error,
 };
 
@@ -124,7 +125,7 @@ fn write_owned_elem_text(datum: &OwnedDatum, out: &mut Vec<u8>) {
     OwnedDatum::Float4(v) => write_f32_text(*v, out),
     OwnedDatum::Float8(v) => write_float_text(*v, out),
     OwnedDatum::Text(v) => out.extend_from_slice(v.as_bytes()),
-    OwnedDatum::Bytea(raw) => write_hex_bytea(raw.as_slice(), out),
+    OwnedDatum::Bytea(raw) => pg_bytea::write(raw.as_slice(), out),
     OwnedDatum::Uuid(v) => {
       let _ = write!(VecWriter(out), "{v}");
     }
@@ -235,24 +236,8 @@ pub(super) fn parse_hex_bytea(raw: &str) -> Result<Vec<u8>, Error> {
   let Some(hex) = raw.strip_prefix("\\x").or_else(|| raw.strip_prefix("\\X")) else {
     return Ok(raw.as_bytes().to_vec());
   };
-  if !hex.len().is_multiple_of(2) {
-    return Err(Error::InvalidText("invalid hex bytea array element"));
-  }
-  let mut out = Vec::with_capacity(hex.len() / 2);
-  for chunk in hex.as_bytes().as_chunks::<2>().0 {
-    let hi = hex_nibble(chunk[0]).ok_or(Error::InvalidText("invalid hex byte"))?;
-    let lo = hex_nibble(chunk[1]).ok_or(Error::InvalidText("invalid hex byte"))?;
-    out.push((hi << 4) | lo);
-  }
-  Ok(out)
-}
-
-#[inline]
-const fn hex_nibble(ch: u8) -> Option<u8> {
-  match ch {
-    b'0'..=b'9' => Some(ch - b'0'),
-    b'a'..=b'f' => Some(ch - b'a' + 10),
-    b'A'..=b'F' => Some(ch - b'A' + 10),
-    _ => None,
-  }
+  pg_bytea::decode_hex(hex.as_bytes()).map_err(|err| match err {
+    ByteaError::OddLength => Error::InvalidText("invalid hex bytea array element"),
+    _ => Error::InvalidText("invalid hex byte"),
+  })
 }

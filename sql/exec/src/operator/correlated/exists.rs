@@ -526,7 +526,7 @@ fn exists_summary_kind(residual: &Predicate, payload_width: usize) -> Option<Exi
 }
 
 /// Probes one encoded outer key against a residual `EXISTS` payload table.
-pub(super) fn exists_residual_match<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn exists_residual_match<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   table: &ExistsTable,
   key: &[u8],
   outer_row: &[OwnedDatum],
@@ -574,7 +574,7 @@ pub(super) fn exists_residual_match<D: SqlDialect, P: SysViewHostSpi, B: KvClien
   }
 }
 
-pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &mut DecorrelatedExists<B>,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {

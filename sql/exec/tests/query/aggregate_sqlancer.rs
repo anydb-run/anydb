@@ -1,5 +1,6 @@
 //! SQLancer aggregate and comparison regressions.
 use std::{cmp::Ordering, error::Error};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -15,13 +16,13 @@ fn int4(value: i32) -> OwnedDatum {
   OwnedDatum::Int4(value)
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
 async fn collect(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> TestResult<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -41,7 +42,7 @@ async fn bit_aggregate(func: AggFunc, out_ty: SqlType) -> TestResult<OwnedDatum>
     vec![AggSpec::new(func, Some(ScalarExpr::col(0)))],
     vec![out_ty],
   )));
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
   let row_li = collect(&mut exec, &mut ctx).await?;
   Ok(
     row_li
@@ -74,7 +75,7 @@ fn bit_and_bit_or_and_bit_xor_fold_integer_inputs() -> TestResult<()> {
       vec![AggSpec::new(AggFunc::BitXor, Some(ScalarExpr::col(0)))],
       vec![SqlType::Int4],
     )));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     assert_eq!(
       collect(&mut exec, &mut ctx).await?,
       vec![vec![int4(1 ^ 3 ^ 5)]]
@@ -87,7 +88,7 @@ fn bit_and_bit_or_and_bit_xor_fold_integer_inputs() -> TestResult<()> {
 fn bit_aggregates_ignore_nulls_and_return_null_when_empty() -> TestResult<()> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(
         vec![SqlType::Int4],

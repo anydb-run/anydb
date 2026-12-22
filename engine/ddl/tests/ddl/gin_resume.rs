@@ -9,14 +9,13 @@ use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, Error, GinBackfillHost, GinPage, IndexBuildReq,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 
 use super::common::{
-  RecordingPd, TestResult, abort_token, backend, begin, call, pd_req, row_n, seed_parent,
-  table_meta,
+  RecordingSafePoint, TestCluster, TestResult, abort_token, backend, begin, call, row_n,
+  safe_point_req, seed_parent, table_meta,
 };
 
 /// Host that records every page it accepts without writing index rows.
@@ -63,7 +62,7 @@ impl GinBackfillHost for AbortSecondPageHost {
   }
 }
 
-async fn seed_gin_table(cluster: &MockCluster) -> TestResult<(TableMeta, Vec<Vec<u8>>)> {
+async fn seed_gin_table(cluster: &TestCluster) -> TestResult<(TableMeta, Vec<Vec<u8>>)> {
   seed_parent(cluster, 1).await?;
   let meta = table_meta(1, 60, 61_440);
   let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -102,8 +101,8 @@ fn gin_build<'a, G: GinBackfillHost + 'a>(
 fn a_short_tail_page_still_persists_its_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     let (meta, key_li) = seed_gin_table(&cluster).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -119,7 +118,7 @@ fn a_short_tail_page_still_persists_its_cursor() -> TestResult {
         ColId::new(1),
         // Two rows fill the first page; the third row is a short tail page.
         2,
-        pd_req(&pd, gin_build(&mut host, &abort)),
+        safe_point_req(&safe_point, gin_build(&mut host, &abort)),
       )
       .await?;
     let history = executor
@@ -146,8 +145,8 @@ fn a_short_tail_page_still_persists_its_cursor() -> TestResult {
 fn a_crash_after_committed_pages_resumes_from_the_durable_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     let (meta, key_li) = seed_gin_table(&cluster).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -163,7 +162,7 @@ fn a_crash_after_committed_pages_resumes_from_the_durable_cursor() -> TestResult
         gin_index(),
         ColId::new(1),
         2,
-        pd_req(&pd, gin_build(&mut host, &abort)),
+        safe_point_req(&safe_point, gin_build(&mut host, &abort)),
       )
       .await
       .err()

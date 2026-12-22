@@ -1,27 +1,26 @@
-//! TiKV wire codecs: row format v2, comparable datum, `VectorFloat32` and
+//! AnyDB tuple codecs: row format v2, comparable datum, `VectorFloat32` and
 //! relative logical keys.
 //!
-//! Keys produced here are relative to one API v2 keyspace: `kv/tikv` is the
-//! only layer that injects or strips the `x{keyspace}` prefix.
+//! Keys produced here are relative to one logical keyspace: the storage layer
+//! injects or strips the `x{keyspace}` prefix.
 
 mod datum_codec;
 mod decimal;
 mod error;
 mod key_codec;
 mod row_v2;
-mod tikv_wire;
 mod time;
 mod varint;
 mod vector;
 
 pub use datum_codec::{
-  BYTEA_TAG, INT_TAG, KeyDatum, MAX_TAG, UINT_TAG, decode, decode_bool_i64, decode_comparable_f64,
-  decode_key, decode_value, encode_key, encode_key_li, encode_value, encode_value_f64,
+  BYTEA_TAG, INT_TAG, KeyDatum, UINT_TAG, decode_bool_i64, decode_comparable_f64, decode_key,
+  decode_value, encode_key, encode_key_li, encode_value, encode_value_f64, histogram_value,
   key_datum_len, value_datum_len,
 };
 pub use decimal::{
-  DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal, decode_decimal,
-  decode_chunk_decimal_parts, decode_numeric, encode_decimal, encode_decimal_value,
+  DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal,
+  decode_chunk_decimal_parts, decode_decimal, decode_numeric, encode_decimal, encode_decimal_value,
   encode_numeric_key_into,
 };
 pub use error::Error;
@@ -30,16 +29,12 @@ pub use key_codec::{
   INDEX_PREFIX_SEP, INT_HANDLE_LEN, KeyBuf, MIN_COMMON_HANDLE_LEN, NON_UNIQUE_INDEX_VALUE,
   PREFIX_LEN, RECORD_PREFIX_SEP, SIGN_MARK, TABLE_PREFIX, TupleBuf,
   decode_common_handle_index_value, decode_i64, decode_memcmp, encode_common_handle_index_value,
-  encode_i64, encode_index_key, encode_memcmp, push_index_prefix, push_record_prefix, sql_range_end,
-  table_end,
+  encode_i64, encode_index_key, encode_memcmp, push_index_prefix, push_record_prefix,
+  sql_range_end, table_end,
 };
 pub use row_v2::{
   RowCell, RowFieldLen, RowKeyAad, RowV2, encode_row_layout, encode_row_layout_reserved,
   encode_row_layout_xmin, encode_row_layout_xmin_reserved, row_header_len,
-};
-pub use tikv_wire::{
-  MAX_TIKV_NUMERIC_PREC, MAX_TIKV_NUMERIC_SCALE, encode_tikv_column_default,
-  is_tikv_table_scan_wire,
 };
 pub use time::{
   MyTime, NANO_PER_MICRO, decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire,

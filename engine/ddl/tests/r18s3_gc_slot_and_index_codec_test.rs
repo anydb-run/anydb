@@ -8,17 +8,15 @@ use anydb_catalog::{
   wire::{Reader as CatalogReader, Writer as CatalogWriter},
 };
 use anydb_ddl::{GcTask, JobCheckpoint, table_range};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 #[test]
 fn stamp_keyspace_uses_explicit_slot_ignoring_name_suffix() -> TestResult {
-  let cluster = MockCluster::new();
-  cluster.add_keyspace("custom_pg");
-  cluster.add_keyspace("plain");
-  let suffixed = cluster.codec("custom_pg")?;
-  let plain = cluster.codec("plain")?;
+  let cluster = MockKvCluster::new();
+  let suffixed = cluster.register_keyspace("custom_pg")?;
+  let plain = cluster.register_keyspace("plain")?;
 
   let mut sys_task = GcTask::new(1, 1, 1_000, 1024, vec![table_range(1024)]);
   sys_task.stamp_keyspace(&suffixed, KeyspaceSlot::Sys);

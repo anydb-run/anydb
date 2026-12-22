@@ -10,12 +10,12 @@
 use std::rc::Rc;
 
 use anydb_catalog::{FIRST_NORMAL_TXID, TxIdAllocator};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::SqlTxn;
 use crate::error::{Error, Result};
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Binds this transaction to one database domain's durable write-xid allocator.
   #[inline]
   pub fn attach_txid_allocator(&mut self, alloc: Rc<TxIdAllocator<B>>) {

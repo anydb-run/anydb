@@ -1,30 +1,28 @@
 //! Deterministic simulator assembly for the protocol-neutral cluster runtime.
 //!
-//! The crate binds the in-memory TiKV, PD and CDC simulator to the static
-//! generics of [`anydb_runtime`]. Production crates never depend on it, so the
-//! runtime keeps only its real TiKV, PD and gRPC defaults while a test or an
-//! embedded development binary injects this assembly instead.
+//! The crate binds [`MockKvCluster`] and [`ScopedMemKvStore`] to the static
+//! generics of [`anydb_runtime`] for deterministic testing and embedded runs.
 
-use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot};
+use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceLayout};
 use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
-use anydb_kv::{KeyspaceCodec, resolve_keyspace_layout};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvErr;
 use anydb_runtime::{
   AnyDbConfig, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, Error, Result,
-  RuntimeCdcFeed,
+  RuntimeCdcFeed, runtime::slot_li,
 };
 
 /// Mock CDC feed body polled synchronously for deterministic tests.
 pub struct MockCdcFeed {
-  pipeline: Box<CdcPipeline<MockCluster>>,
+  pipeline: Box<CdcPipeline<ScopedMemKvStore>>,
 }
 
 impl MockCdcFeed {
-  /// Subscribes one mock cluster to one keyspace view.
+  /// Subscribes one scoped in-memory store to a keyspace view.
   #[must_use]
-  pub fn new(cluster: MockCluster, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
+  pub fn new(store: ScopedMemKvStore, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
     Self {
-      pipeline: Box::new(CdcPipeline::new(cluster, keyspace, cfg)),
+      pipeline: Box::new(CdcPipeline::new(store, keyspace, cfg)),
     }
   }
 }
@@ -45,15 +43,15 @@ impl Drop for MockCdcFeed {
   }
 }
 
-impl CdcOpen<MockTiKvClient> for MockCdcFeed {
+impl CdcOpen<ScopedMemKvStore> for MockCdcFeed {
   fn open(
-    client: &MockTiKvClient,
+    store: &ScopedMemKvStore,
     keyspace: &KeyspaceCodec,
     cfg: PipelineCfg,
   ) -> Result<RuntimeCdcFeed<Self>> {
     // The in-memory pipeline has no construction failure.
     Ok(RuntimeCdcFeed::new(MockCdcFeed::new(
-      client.cluster().clone(),
+      store.clone(),
       keyspace.clone(),
       cfg,
     )))
@@ -64,27 +62,26 @@ impl CdcOpen<MockTiKvClient> for MockCdcFeed {
 ///
 /// # Errors
 ///
-/// Returns an invalid prefix, a disabled or missing keyspace, or a
-/// configuration failure.
-pub async fn mock_keyspace_set(
+/// Returns an invalid prefix, missing keyspace, or configuration failure.
+pub fn mock_keyspace_set(
   cfg: &AnyDbConfig,
   enabled_li: &[EngineKind],
-  cluster: &MockCluster,
-) -> Result<CoreKeyspaceSet<MockTiKvClient>> {
+  cluster: &MockKvCluster,
+) -> Result<CoreKeyspaceSet<ScopedMemKvStore>> {
   let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
     .map_err(|err| Error::Config(Box::new(format!("invalid keyspace prefix: {err}"))))?;
   let mut view_li = Vec::with_capacity(enabled_li.len().saturating_add(1));
-  let resolved = resolve_keyspace_layout(
-    cluster,
-    &layout,
-    &slot_li(enabled_li),
-    cfg.auto_create_keyspace,
-  )
-  .await
-  .map_err(|err| Error::Kv(Box::new(err)))?;
-  for (slot, codec) in resolved {
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    view_li.push((slot, codec, client));
+  for slot in slot_li(enabled_li) {
+    let name = layout.name_for(slot);
+    let codec = if cfg.auto_create_keyspace {
+      cluster
+        .register_keyspace(name.as_str())
+        .map_err(map_kv_err)?
+    } else {
+      cluster.codec(name.as_str()).map_err(map_kv_err)?
+    };
+    let store = cluster.scoped(codec.clone());
+    view_li.push((slot, codec, store));
   }
   CoreKeyspaceSet::from_view_li(layout, view_li)
 }
@@ -94,39 +91,27 @@ pub async fn mock_keyspace_set(
 /// # Errors
 ///
 /// Returns a keyspace or catalog construction failure.
-pub async fn mock_cluster_runtime(
+pub fn mock_cluster_runtime(
   cfg: &AnyDbConfig,
   enabled_li: &[EngineKind],
-) -> Result<CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>> {
-  mock_cluster_runtime_with(cfg, enabled_li, MockCluster::new()).await
+) -> Result<CoreClusterRuntime<ScopedMemKvStore, MockCdcFeed>> {
+  mock_cluster_runtime_with(cfg, enabled_li, MockKvCluster::new())
 }
 
 /// Builds a simulator runtime over an existing mock cluster.
 ///
-/// A caller that owns the cluster can seed keyspace lifecycle states before
-/// the runtime resolves them, so a disabled or archived keyspace surfaces as
-/// an error instead of being re-created.
-///
 /// # Errors
 ///
 /// Returns a keyspace or catalog construction failure.
-pub async fn mock_cluster_runtime_with(
+pub fn mock_cluster_runtime_with(
   cfg: &AnyDbConfig,
   enabled_li: &[EngineKind],
-  cluster: MockCluster,
-) -> Result<CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>> {
-  let keyspace = mock_keyspace_set(cfg, enabled_li, &cluster).await?;
-  CoreClusterRuntime::from_part(cfg.node_id.unwrap_or(1), keyspace, cluster)
+  cluster: MockKvCluster,
+) -> Result<CoreClusterRuntime<ScopedMemKvStore, MockCdcFeed>> {
+  let keyspace = mock_keyspace_set(cfg, enabled_li, &cluster)?;
+  CoreClusterRuntime::new(cfg.node_id.unwrap_or(1), keyspace)
 }
 
-/// Slots resolved for one enabled engine list: the control plane first.
-fn slot_li(enabled_li: &[EngineKind]) -> Vec<KeyspaceSlot> {
-  let mut out = Vec::with_capacity(enabled_li.len().saturating_add(1));
-  out.push(KeyspaceSlot::Sys);
-  for &engine in enabled_li {
-    if !out.contains(&KeyspaceSlot::Engine(engine)) {
-      out.push(KeyspaceSlot::Engine(engine));
-    }
-  }
-  out
+fn map_kv_err(err: KvErr) -> Error {
+  Error::Kv(Box::new(err))
 }

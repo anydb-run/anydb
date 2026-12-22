@@ -10,8 +10,7 @@ use core::{cell::Cell, ops::RangeInclusive};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anydb_base::{
-  DatabaseId, EngineKind, OrgId, PhysExtent, RoleId, SchemaId, TableId, TimeoutBudget,
-  biject64,
+  DatabaseId, EngineKind, OrgId, PhysExtent, RoleId, SchemaId, TableId, TimeoutBudget, biject64,
 };
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID};
 
@@ -70,7 +69,7 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
   /// Allocates one dedicated physical table id across 64 sharded rows.
   ///
   /// The id lands in the high physical band above
-  /// [`crate::PHYS_EXTENT_BAND_END`], so a contiguous
+  /// [`anydb_base::PHYS_EXTENT_BAND_END`], so a contiguous
   /// [`Self::next_phys_extent`] segment can never cover it.
   pub async fn next_phys_table_id(&self, now_ms: u64, budget: TimeoutBudget) -> Result<i64> {
     let raw = self

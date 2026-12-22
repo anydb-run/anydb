@@ -38,6 +38,12 @@ pub enum WorkerErr {
   /// Execution quota exhausted.
   #[error("quota exceeded: {0}")]
   QuotaExceeded(Box<str>),
+  /// Worker runtime engine execution failure.
+  #[error("worker engine error: {0}")]
+  Engine(Box<str>),
+  /// Invalid or corrupted worker bundle artifact.
+  #[error("worker bundle error: {0}")]
+  Bundle(Box<str>),
 }
 
 /// Convenience result alias for worker SPI calls.

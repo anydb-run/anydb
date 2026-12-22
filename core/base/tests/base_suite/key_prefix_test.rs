@@ -1,13 +1,13 @@
 //! Safe prefix ranges, immediate successors and keyspace-edge handling.
 
-use anydb_base::{KeyBound, KeyRange, PrefixRange, next_key, prefix_end_or_empty, strinc};
+use anydb_base::{KeyBound, KeyRange, PrefixRange, next_key, strinc};
 
 #[test]
 fn prefix_bounds_stop_before_the_next_prefix() {
-  assert_eq!(prefix_end_or_empty(b"ab"), b"ac".to_vec());
-  assert_eq!(prefix_end_or_empty(b"a\xff"), b"b".to_vec());
-  assert_eq!(prefix_end_or_empty(b"\xff\xff"), Vec::<u8>::new());
-  assert_eq!(prefix_end_or_empty(b""), Vec::<u8>::new());
+  assert_eq!(strinc(b"ab"), Some(b"ac".to_vec()));
+  assert_eq!(strinc(b"a\xff"), Some(b"b".to_vec()));
+  assert_eq!(strinc(b"\xff\xff"), None);
+  assert_eq!(strinc(b""), None);
   assert_eq!(strinc(b"\xff"), None);
 }
 

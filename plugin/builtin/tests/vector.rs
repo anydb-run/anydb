@@ -3,8 +3,9 @@
 use std::slice::from_ref;
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_engine_spi::Result;
 use anydb_plugin::PgVectorPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry, Result};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 use anydb_tuple::VectorFloat32Ref;
 
 fn registry() -> PluginRegistry {

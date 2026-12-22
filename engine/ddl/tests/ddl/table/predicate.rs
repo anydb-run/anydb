@@ -4,10 +4,11 @@ use anydb_base::{ColId, IndexId, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
 use anydb_index::{EXPR_MAGIC, EXPR_VERSION};
-use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use super::super::common::{TestResult, abort_token, backend, call, seed_parent, table_meta};
+use super::super::common::{
+  TestCluster, TestResult, abort_token, backend, call, seed_parent, table_meta,
+};
 
 #[test]
 fn drop_column_keeps_index_predicate_column_ids_after_prefix_drop() -> TestResult {
@@ -30,7 +31,7 @@ fn drop_column_keeps_index_predicate_column_ids_after_prefix_drop() -> TestResul
   }
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 22, 9220);
     meta.column_li = vec![
@@ -69,7 +70,7 @@ fn drop_column_keeps_index_predicate_column_ids_after_prefix_drop() -> TestResul
 }
 
 #[test]
-fn r10p23_handle_col_is_shared_across_crates() {
+fn r10p23_catalog_resolves_handle_column() {
   use anydb_base::{ColId, IndexId};
   use anydb_catalog::{ColumnMeta, IndexMeta, TableMeta};
 
@@ -83,5 +84,4 @@ fn r10p23_handle_col_is_shared_across_crates() {
   index.unique = true;
   meta.index_li.push(index);
   assert_eq!(anydb_catalog::handle_col(&meta), ColId::new(2));
-  assert_eq!(anydb_ddl::handle_col(&meta), ColId::new(2));
 }

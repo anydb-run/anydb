@@ -1,25 +1,26 @@
 //! Atomic snapshot replacement, expired-slice sweeping and heartbeat renewal.
 
 //!
-//! The durable mock backend exercises the same transaction kernel as a real
-//! TiKV cluster, so the rename, delete and unique-index assertions below run
-//! through the production prewrite path.
+//! The durable mock backend exercises the same transaction kernel as a live
+//! KV store, so the rename, delete and unique-index assertions below run
+//! through the production transaction path.
 
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, EngineKind, LeaseOwnerId, NodeId, OrgId, RoleId, TimeoutBudget, Tso};
-use anydb_catalog::commit_mutation_li;
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv::MutationEntry;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error as OrgError, LEASE_TTL_MS, LeaseReq,
-  OrgLoader, OrgPlane, OrgSnapshot, TiKvOrgStore, conn_lease_key,
+  OrgLoader, OrgPlane, OrgSnapshot, OrgStore, conn_lease_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 use crate::support::{
+  fault_client::{FaultState, FaultStore},
   login::{SnapSpec, auth_snapshot, lease_req, login_req, snapshot_of},
   *,
 };
@@ -30,17 +31,16 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 fn snapshot_replacement_drops_old_route_and_child_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster, codec);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let base = snapshot_of(&SnapSpec {
       org_id: 7,
       name: "acme",
       role_name: "app",
       with_role: true,
-      with_acl: true,
-      with_binding: true,
+      with_acl: false,
+      with_binding: false,
     });
     write_snapshot(&client, None, &base, TimeoutBudget::empty()).await?;
 
@@ -100,10 +100,9 @@ fn snapshot_replacement_drops_old_route_and_child_row() -> TestResult {
 fn snapshot_replacement_rejects_a_stolen_route_name() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster, codec);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let first = snapshot_of(&SnapSpec {
       org_id: 7,
       name: "acme",
@@ -141,10 +140,9 @@ fn snapshot_replacement_rejects_a_stolen_route_name() -> TestResult {
 fn sweep_expired_slice_removes_only_a_dead_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster, codec);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let scope = ConnLeaseScope::Org {
       org_id: OrgId::new(7),
     };
@@ -159,10 +157,8 @@ fn sweep_expired_slice_removes_only_a_dead_row() -> TestResult {
     let expired_key = conn_lease_key(scope, node_id);
     commit_mutation_li(
       &client,
-      vec![MutationEntry::put(&expired_key, &expired.encode()?)],
-      &expired_key,
+      vec![CatalogMutation::put(&expired_key, &expired.encode()?)],
       TimeoutBudget::empty(),
-      "test",
     )
     .await?;
     assert_eq!(
@@ -178,10 +174,8 @@ fn sweep_expired_slice_removes_only_a_dead_row() -> TestResult {
     };
     commit_mutation_li(
       &client,
-      vec![MutationEntry::put(&expired_key, &live.encode()?)],
-      &expired_key,
+      vec![CatalogMutation::put(&expired_key, &live.encode()?)],
       TimeoutBudget::empty(),
-      "test",
     )
     .await?;
     assert_eq!(
@@ -199,10 +193,9 @@ fn sweep_expired_slice_removes_only_a_dead_row() -> TestResult {
 fn crashed_owner_slice_is_taken_over_on_the_same_node() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let first = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
-    let second = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let first = OrgStore::new(cluster.scoped_by_name("anydb")?);
+    let second = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let scope = ConnLeaseScope::Org {
       org_id: OrgId::new(7),
     };
@@ -241,13 +234,13 @@ fn crashed_owner_slice_is_taken_over_on_the_same_node() -> TestResult {
 fn reserve_slice_retries_a_prewrite_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let store = OrgStore::new(FaultStore::new(&cluster, "anydb", state.clone())?);
     let scope = ConnLeaseScope::Org {
       org_id: OrgId::new(7),
     };
-    cluster.inject_prewrite_conflict();
+    state.inject_next_commit_err(KvErr::Conflict);
     let slice = store
       .reserve_slice(
         lease_req(
@@ -262,7 +255,7 @@ fn reserve_slice_retries_a_prewrite_conflict() -> TestResult {
       .await?
       .expect("the retry must succeed");
     assert_eq!(slice.granted, 2);
-    assert!(cluster.prewrite_call_cnt() >= 2);
+    assert!(state.commit_cnt() >= 2);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

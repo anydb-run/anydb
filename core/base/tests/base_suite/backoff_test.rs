@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use anydb_base::{CAS_BACKOFF_CAP_US, cas_backoff_dur};
+use hio_ctrl::{CAS_BACKOFF_CAP_US, cas_backoff_dur};
 
 #[test]
 fn delay_stays_inside_the_exponential_ceiling() {

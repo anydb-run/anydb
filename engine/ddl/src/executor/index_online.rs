@@ -1,17 +1,19 @@
 //! Online CREATE INDEX entry points.
 
-use anydb_base::{ColId, tso_physical_ms};
-use anydb_catalog::{IndexKind, IndexMeta, TableMeta};
-use anydb_kv::{GcPd, KvClient};
+use anydb_base::ColId;
+use anydb_catalog::{IndexKind, IndexMeta, TableMeta, handle_col};
+use anydb_kv_spi::{KvStore, KvTxn};
 
 use super::{
   CreateIndexReport, DdlCall, DdlExecutor, GinBackfillHost, HnswBuildCall, HnswBuildTarget,
-  IndexBuildReq, NoGinHost, SafePointReq,
-  index::cleanup_budget,
+  IndexBuildReq, NoGinHost, SafePointReq, detached_abort,
+  index::{ResumeIndexCall, cleanup_budget},
   index_build::{HnswUsageLog, IndexBuild, validate_build},
+  validate_column_li, validate_table,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  gc::SafePointPlane,
   job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint},
 };
 
@@ -24,20 +26,17 @@ struct CreateIndexCall<'a> {
   usage_log: Option<&'a HnswUsageLog>,
 }
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Resumes one claimed `CREATE INDEX` job from its durable cursor.
-  pub async fn resume_index<P: GcPd>(
+  pub async fn resume_index<P: SafePointPlane>(
     &self,
     meta: &TableMeta,
     job: &mut DdlJob,
     handle_col: ColId,
     batch: u32,
     req: SafePointReq<'_, DdlCall<'_>, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    let SafePointReq { pd, req: call } = req;
+  ) -> Result<CreateIndexReport> {
+    let SafePointReq { safe_point, req: call } = req;
     self
       .resume_index_with_gin(
         meta,
@@ -45,7 +44,7 @@ impl<B: KvClient> DdlExecutor<B> {
         handle_col,
         batch,
         SafePointReq {
-          pd,
+          safe_point,
           req: IndexBuildReq {
             call,
             gin: &mut NoGinHost,
@@ -56,46 +55,40 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Resumes one claimed `CREATE INDEX` job with a host-owned GIN builder.
-  pub async fn resume_index_with_gin<G: GinBackfillHost, P: GcPd>(
+  pub async fn resume_index_with_gin<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     meta: &TableMeta,
     job: &mut DdlJob,
     handle_col: ColId,
     batch: u32,
     req: SafePointReq<'_, IndexBuildReq<'_, G>, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    let SafePointReq { pd, req } = req;
+  ) -> Result<CreateIndexReport> {
+    let SafePointReq { safe_point, req } = req;
     self
       .resume_index_inner(
-        super::index::ResumeIndexCall {
+        ResumeIndexCall {
           meta,
           job,
           handle_col,
           batch,
           preserve_on_abort: false,
         },
-        pd,
+        safe_point,
         req,
       )
       .await
   }
 
   /// Builds one secondary index online through the forward-only phases.
-  pub async fn create_index<P: GcPd>(
+  pub async fn create_index<P: SafePointPlane>(
     &self,
     meta: &TableMeta,
     index: IndexMeta,
     handle_col: ColId,
     batch: u32,
     req: SafePointReq<'_, DdlCall<'_>, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    let SafePointReq { pd, req: call } = req;
+  ) -> Result<CreateIndexReport> {
+    let SafePointReq { safe_point, req: call } = req;
     self
       .create_index_inner(
         CreateIndexCall {
@@ -108,24 +101,21 @@ impl<B: KvClient> DdlExecutor<B> {
         call,
         &mut NoGinHost,
         None,
-        pd,
+        safe_point,
       )
       .await
   }
 
   /// Builds one secondary index with a host-owned GIN builder.
-  pub async fn create_index_with_gin<G: GinBackfillHost, P: GcPd>(
+  pub async fn create_index_with_gin<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     meta: &TableMeta,
     index: IndexMeta,
     handle_col: ColId,
     batch: u32,
     req: SafePointReq<'_, IndexBuildReq<'_, G>, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    let SafePointReq { pd, req } = req;
+  ) -> Result<CreateIndexReport> {
+    let SafePointReq { safe_point, req } = req;
     let IndexBuildReq { call, gin } = req;
     self
       .create_index_inner(
@@ -139,7 +129,7 @@ impl<B: KvClient> DdlExecutor<B> {
         call,
         gin,
         None,
-        pd,
+        safe_point,
       )
       .await
   }
@@ -149,18 +139,15 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Every leaf partition stores its historical rows in the parent physical
   /// graph, so the caller passes the parent identity here instead of letting
   /// the executor derive it from the leaf descriptor.
-  pub async fn create_index_hnsw<P: GcPd>(
+  pub async fn create_index_hnsw<P: SafePointPlane>(
     &self,
     meta: &TableMeta,
     index: IndexMeta,
     handle_col: ColId,
     batch: u32,
     req: SafePointReq<'_, HnswBuildCall<'_>, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    let SafePointReq { pd, req } = req;
+  ) -> Result<CreateIndexReport> {
+    let SafePointReq { safe_point, req } = req;
     self
       .create_index_inner(
         CreateIndexCall {
@@ -173,54 +160,48 @@ impl<B: KvClient> DdlExecutor<B> {
         req.call,
         &mut NoGinHost,
         Some(req.target),
-        pd,
+        safe_point,
       )
       .await
   }
 
   /// Builds one HNSW index while collecting signed graph byte deltas for both
   /// successful and failed builds.
-  pub async fn create_index_hnsw_observed<P: GcPd>(
+  pub async fn create_index_hnsw_observed<P: SafePointPlane>(
     &self,
     meta: &TableMeta,
     index: IndexMeta,
     req: SafePointReq<'_, HnswBuildCall<'_>, P>,
     usage_log: &HnswUsageLog,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    let SafePointReq { pd, req } = req;
+  ) -> Result<CreateIndexReport> {
+    let SafePointReq { safe_point, req } = req;
     self
       .create_index_inner(
         CreateIndexCall {
           meta,
           index,
-          handle_col: super::handle_col(meta),
+          handle_col: handle_col(meta),
           batch: 1_024,
           usage_log: Some(usage_log),
         },
         req.call,
         &mut NoGinHost,
         Some(req.target),
-        pd,
+        safe_point,
       )
       .await
   }
 
-  /// Runs one online index build with an explicit PD GC barrier and
+  /// Runs one online index build with an explicit GC safe-point barrier and
   /// optional HNSW physical target.
-  async fn create_index_inner<G: GinBackfillHost, P: GcPd>(
+  async fn create_index_inner<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     spec: CreateIndexCall<'_>,
     call: DdlCall<'_>,
     gin: &mut G,
     hnsw_target: Option<HnswBuildTarget>,
-    pd: &P,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
+    safe_point: &P,
+  ) -> Result<CreateIndexReport> {
     let CreateIndexCall {
       meta,
       index,
@@ -229,8 +210,8 @@ impl<B: KvClient> DdlExecutor<B> {
       usage_log,
     } = spec;
     let DdlCall { budget, .. } = call;
-    super::validate_table(meta)?;
-    super::validate_column_li(meta)?;
+    validate_table(meta)?;
+    validate_column_li(meta)?;
     validate_build(meta, &index, handle_col, batch)?;
     if matches!(index.kind, IndexKind::Gin { .. }) {
       gin.validate()?;
@@ -247,10 +228,14 @@ impl<B: KvClient> DdlExecutor<B> {
       .ok_or(Error::LeaseLost)?;
     let shard = lease.shard();
     let outcome = async {
-      let start_ts = self.backend().tso().await?;
+      let deadline = budget_deadline(budget)?;
+      let probe = self.backend().begin(deadline).await?;
+      let start_ts = hlc_to_tso_u64(probe.start_ts());
+      let _ = probe.rollback().await;
+      let start_ts = start_ts?;
       let raw_id = self
         .alloc
-        .next_ddl_job_id(meta.org_id, tso_physical_ms(start_ts), budget)
+        .next_ddl_job_id(meta.org_id, anydb_base::tso_physical_ms(start_ts), budget)
         .await?;
       let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
       let mut job = DdlJob::new(
@@ -277,7 +262,7 @@ impl<B: KvClient> DdlExecutor<B> {
             handle_col,
             batch,
             hnsw_target,
-            pd: Some(pd),
+            safe_point: Some(safe_point),
             usage_log,
           },
           &mut job,
@@ -302,7 +287,7 @@ impl<B: KvClient> DdlExecutor<B> {
           // The statement budget that failed the build is usually expired by
           // now; the rollback and the archive must run on a fresh budget or a
           // half-built index stays pinned in its last phase.
-          let cleanup_abort = super::detached_abort();
+          let cleanup_abort = detached_abort();
           let cleanup = DdlCall {
             budget: cleanup_budget(),
             abort: &cleanup_abort,

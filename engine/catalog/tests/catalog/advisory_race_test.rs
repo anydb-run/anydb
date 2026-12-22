@@ -7,21 +7,19 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{AdaptiveWindow, LeaseOwnerId, NodeId, TimeoutBudget};
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, LockMode, LockReq, advisory_lock_key,
 };
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode as SpiLockMode,
+  LockWaitPolicy, WriteCond, WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use hio::{MockRuntime, sync::Notify, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
+use hio_sync::Notify;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -29,9 +27,9 @@ fn owner(byte: u8) -> LeaseOwnerId {
   LeaseOwnerId::new([byte; 16])
 }
 
-/// Mock client that suspends or fails selected probe reads.
+/// Mock store that suspends or fails selected probe reads.
 struct GateClient {
-  inner: MockTiKvClient,
+  inner: ScopedMemKvStore,
   armed: Rc<Cell<bool>>,
   entered: Rc<Notify>,
   resume: Rc<Notify>,
@@ -52,174 +50,158 @@ impl Clone for GateClient {
   }
 }
 
-impl KvIdentity for GateClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
+struct GateTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  client: GateClient,
 }
 
-impl KvClient for GateClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+impl GateClient {
+  async fn maybe_gate(&self, keys: &[&[u8]]) -> KvResult<()> {
     let left = self.fail_cnt.get();
     if left > 0 {
       self.fail_cnt.set(left.saturating_sub(1));
-      return Err(KvError::RegionError("injected read failure"));
+      return Err(KvErr::Unavailable("injected read failure".into()));
     }
-    let hit = self.armed.get()
-      && req
-        .key_li
-        .iter()
-        .any(|key| key.as_slice() == self.probe.as_slice());
+    let hit = self.armed.get() && keys.contains(&self.probe.as_slice());
     if hit {
       self.armed.set(false);
       self.entered.notify_one();
       self.resume.notified().await;
     }
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+    Ok(())
   }
 }
 
-impl KvTxnRpc for GateClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
+impl KvTxn for GateTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.client.maybe_gate(&[key]).await?;
+    self.inner.get(key, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.client.maybe_gate(key_li).await?;
+    self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
   }
 
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
   }
 
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
   }
 
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
   }
 
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
   }
 
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: SpiLockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
 
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
   }
 
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for GateClient {
+  type Txn = GateTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.maybe_gate(&[key]).await?;
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.maybe_gate(key_li).await?;
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(GateTxn {
+      inner,
+      client: self.clone(),
+    })
   }
 }
 
 /// Builds one manager whose catalog reads pass through the probe gate.
 fn manager(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   armed: &Rc<Cell<bool>>,
   entered: &Rc<Notify>,
   resume: &Rc<Notify>,
   probe: Vec<u8>,
 ) -> Result<AdvisoryLockManager<GateClient>, Box<dyn error::Error>> {
   let client = GateClient {
-    inner: MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+    inner: cluster.scoped_by_name("anydb")?,
     armed: Rc::clone(armed),
     entered: Rc::clone(entered),
     resume: Rc::clone(resume),
@@ -236,11 +218,11 @@ fn manager(
 
 /// Builds one manager whose next `fail_cnt` reads fail.
 fn fault_manager(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   fail_cnt: &Rc<Cell<u32>>,
 ) -> Result<AdvisoryLockManager<GateClient>, Box<dyn error::Error>> {
   let client = GateClient {
-    inner: MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+    inner: cluster.scoped_by_name("anydb")?,
     armed: Rc::new(Cell::new(false)),
     entered: Rc::new(Notify::new()),
     resume: Rc::new(Notify::new()),
@@ -259,7 +241,7 @@ fn fault_manager(
 fn release_serializes_against_a_concurrent_exclusive_acquire() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
@@ -316,7 +298,7 @@ fn release_serializes_against_a_concurrent_exclusive_acquire() -> TestResult {
 fn release_keeps_a_concurrent_acquisition_lease() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
@@ -375,7 +357,7 @@ fn release_keeps_a_concurrent_acquisition_lease() -> TestResult {
 fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
@@ -390,10 +372,7 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
       advisory_lock_key(org_id, db_id, id),
     )?);
     let peer = AdvisoryLockManager::new(
-      Catalog::new(MockTiKvClient::new(
-        cluster.clone(),
-        cluster.codec("anydb")?,
-      ))?,
+      Catalog::new(cluster.scoped_by_name("anydb")?)?,
       NodeId::new(5).ok_or("non-zero peer node")?,
       owner(5),
       60_000,
@@ -451,7 +430,7 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
 fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
@@ -518,7 +497,7 @@ fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult
 fn failed_release_keeps_the_local_renewal_handle() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let fail_cnt = Rc::new(Cell::new(0_u32));
     let manager = fault_manager(&cluster, &fail_cnt)?;
     let budget = TimeoutBudget::empty();
@@ -563,7 +542,7 @@ fn failed_release_keeps_the_local_renewal_handle() -> TestResult {
 fn release_all_attempts_every_key_before_reporting_an_error() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let fail_cnt = Rc::new(Cell::new(0_u32));
     let manager = fault_manager(&cluster, &fail_cnt)?;
     let budget = TimeoutBudget::empty();

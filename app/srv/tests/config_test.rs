@@ -1,13 +1,14 @@
 //! CLI and `.nt` precedence, legacy-key rejection and validation.
 
 use anydb_base::EngineKind;
-use anydb_net::{PID_NODE_MASK, TlsMode};
+use anydb_net::PID_NODE_MASK;
 use anydb_srv::{
   DaemonCfg,
   config::{self, FileCfg, configure_cmd},
   server::cluster_node_id,
 };
 use clap_args::clap::{ArgMatches, Command};
+use hio_conn::TlsMode;
 
 fn matches(arg_li: &[&str]) -> ArgMatches {
   configure_cmd(Command::new("anydbd"))
@@ -33,7 +34,8 @@ fn default_is_documented_value() {
   assert_eq!(cfg.engine.default_org_timeout.statement_ms, 0);
   assert_eq!(cfg.shutdown_grace_ms, 30_000);
   assert_eq!(cfg.engine.usage_flush_interval_ms, 60_000);
-  assert_eq!(cfg.engine.pd_endpoint_li, ["127.0.0.1:2379"]);
+  assert!(cfg.engine.data_dir.is_none());
+  assert!(cfg.engine.peer_endpoint_li.is_empty());
 }
 
 #[test]
@@ -432,16 +434,16 @@ fn csv_list_is_trimmed() {
       "anydb",
       "--pin-cpu-li",
       "0, 2, 4",
-      "--pd-endpoint-li",
-      " 10.0.0.1:2379 , 10.0.0.2:2379 ",
+      "--peer-endpoint-li",
+      " 10.0.0.1:5432 , 10.0.0.2:5432 ",
     ]),
     FileCfg::default(),
   )
   .expect("list configuration");
   assert_eq!(cfg.engine.pin_cpu_li, vec![0, 2, 4]);
   assert_eq!(
-    cfg.engine.pd_endpoint_li,
-    vec!["10.0.0.1:2379", "10.0.0.2:2379"]
+    cfg.engine.peer_endpoint_li,
+    vec!["10.0.0.1:5432", "10.0.0.2:5432"]
   );
 }
 
@@ -458,15 +460,19 @@ fn legacy_cli_aliases_are_rejected() {
 }
 
 #[test]
-fn region_bucket_file_key_is_singular() {
-  let file: FileCfg = serde_nt::from_str("tikv:\n  enable_region_bucket: false\n")
-    .expect("singular region bucket key");
-  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("singular key");
-  assert!(!cfg.engine.enable_region_bucket);
-
-  assert!(
-    serde_nt::from_str::<FileCfg>("tikv:\n  enable_region_buckets: false\n").is_err(),
-    "the plural region bucket key must be rejected"
+fn storage_section_resolves_data_dir_and_peer_endpoints() {
+  let file: FileCfg = serde_nt::from_str(
+    "storage:\n  data_dir: /var/lib/anydb\n  peer_endpoint_li: 10.0.0.1:5432,10.0.0.2:5432\n",
+  )
+  .expect("storage section");
+  let cfg = config::build_cfg(&matches(&["anydbd"]), file).expect("storage config");
+  assert_eq!(
+    cfg.engine.data_dir.as_deref(),
+    Some(std::path::Path::new("/var/lib/anydb"))
+  );
+  assert_eq!(
+    cfg.engine.peer_endpoint_li,
+    vec!["10.0.0.1:5432", "10.0.0.2:5432"]
   );
 }
 
@@ -518,16 +524,10 @@ fn postgresql_engine_is_not_required() {
 }
 
 #[test]
-fn release_daemon_rejects_an_empty_pd_endpoint() {
-  let reject = |args: &[&str]| {
-    let err = config::build_cfg(&matches(args), FileCfg::default())
-      .expect_err("an empty pd_endpoint_li must never resolve a daemon configuration");
-    assert!(
-      err.to_string().contains("pd_endpoint_li must not be empty"),
-      "{err}"
-    );
-  };
-  reject(&["anydbd", "--pd-endpoint-li", ""]);
+fn single_node_defaults_to_empty_peer_endpoints() {
+  let cfg = config::build_cfg(&matches(&["anydbd", "--peer-endpoint-li", ""]), FileCfg::default())
+    .expect("empty peer endpoints must be allowed for single-node runs");
+  assert!(cfg.engine.peer_endpoint_li.is_empty());
 }
 
 #[test]
@@ -538,7 +538,8 @@ fn unknown_keys_are_rejected_in_every_section() {
     "mariadb:\n  unknown_engine: 1\n",
     "oracle:\n  unknown_engine: 1\n",
     "valkey:\n  unknown_store: 1\n",
-    "tikv:\n  unknown_client: 1\n",
+    "storage:\n  unknown_client: 1\n",
+    "tikv:\n  enable_region_bucket: false\n",
     "autoid:\n  unknown_cache: 1\n",
     "usage:\n  unknown_flush: 1\n",
     "cold_store:\n  unknown_store: 1\n",
@@ -569,9 +570,9 @@ fn resource_groups_resolve_from_cli_file_and_defaults() {
   assert_eq!(cfg.engine.resource_group_internal, "anydb_internal");
 
   let file: FileCfg = serde_nt::from_str(
-    "tikv:\n  resource_group_external: file_ext\n  resource_group_internal: file_int\n",
+    "storage:\n  resource_group_external: file_ext\n  resource_group_internal: file_int\n",
   )
-  .expect("tikv section");
+  .expect("storage section");
   let cfg = config::build_cfg(
     &matches(&[
       "anydbd",

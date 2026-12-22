@@ -4,11 +4,12 @@ use core::{ffi::c_int, ptr::read_volatile};
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  DatabaseId, OrgId, OwnedDatum, SQLSTATE_QUERY_CANCELED, SQLSTATE_STATEMENT_TOO_COMPLEX,
-  SqlType, TimeoutBudget, TimeoutKind,
+  DatabaseId, OrgId, OwnedDatum, SQLSTATE_QUERY_CANCELED, SQLSTATE_STATEMENT_TOO_COMPLEX, SqlType,
+  TimeoutBudget, TimeoutKind,
 };
+use anydb_engine_spi::{PluginFuncDef, PluginVolatility};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncDef, PluginRegistry, PluginVolatility};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 use hio_sync::AbortSource;
 
 unsafe extern "C" {

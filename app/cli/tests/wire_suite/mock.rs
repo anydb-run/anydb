@@ -4,7 +4,7 @@ use std::{borrow::Cow, io, net::Ipv4Addr, str::from_utf8};
 
 use anydb_base::SqlType;
 use anydb_cli::{cli::configure_cmd, error::Error as CliError};
-use anydb_net::{TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_net::TlsAcceptorSlot;
 use anydb_pg_net::{Conn, NetCfg};
 use anydb_pg_proto::{
   BeMessage, ErrorResponse, FieldDescription, FormatCode, SCRAM_SHA_256, ServerExchange,
@@ -13,6 +13,7 @@ use anydb_pg_proto::{
 use anydb_pg_server::{Incoming, Listener};
 use clap_args::clap::{ArgMatches, Command};
 use hio::current_net_core;
+use hio_conn::{TlsMode, TlsSource};
 
 /// Authentication policy of the mock responder.
 #[derive(Clone, Copy)]

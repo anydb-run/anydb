@@ -11,12 +11,13 @@ use core::{hash::Hasher, iter::repeat_n};
 use anydb_base::{Datum, OwnedDatum, SqlArrayRef, SqlDecimal, SqlType};
 use ihash::IHasher;
 use smallvec::SmallVec;
-use xor_filter::{Bf8, Bf8Ref, FastLocalBloomRef, RangeDigestRef, Scratch};
+use xor_filter::{
+  Bf8, Bf8Ref, FastLocalBloom, FastLocalBloomRef, RangeDigestRef, Scratch,
+};
 
 use crate::error::Result;
 
 mod batch_hash;
-mod bloom;
 mod build_budget;
 #[doc(hidden)]
 pub use build_budget::filter_build_peak_byte;
@@ -25,7 +26,6 @@ pub(crate) use batch_hash::{
   IntSlice, hash_exact_int_col_batch, hash_exact_int_multi_batch,
   hash_exact_int_multi_batch_filtered, hash_unified_col_batch,
 };
-use bloom::BloomFilter;
 use direct_hash::{DirectHash, direct_hash_exact, direct_hash_unified};
 pub(crate) use direct_hash::{combine_int_hash, direct_int_hash_datum};
 
@@ -138,7 +138,7 @@ impl ByteSink for HashSink {
 
 /// Owned filter body.
 enum FilterBody {
-  Bloom(BloomFilter),
+  Bloom(FastLocalBloom),
   Bf8(Bf8),
 }
 
@@ -572,7 +572,8 @@ impl RuntimeFilter {
     out.clear();
     match &self.body {
       Some(FilterBody::Bloom(filter)) => {
-        out.extend(hash_li.iter().map(|hash| filter.contains(*hash)));
+        out.resize(hash_li.len(), false);
+        filter.contains_batch(hash_li, out);
       }
       Some(FilterBody::Bf8(filter)) => {
         out.resize(hash_li.len(), false);

@@ -1,12 +1,13 @@
 //! Wall-clock settleable hour calculation with post-hour grace window.
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
-use anydb_kv::KvClient;
+use anydb_base::TimeoutBudget;
+use anydb_kv_spi::KvStore;
 use hio_sync::AbortToken;
 
 use crate::{
-  Error, HOUR_MS, Result, TiKvUsageStore, UsageTarget,
+  HOUR_MS, KvUsageStore, Result, UsageTarget,
   cancel::{cold_fut, race},
+  kv::snapshot_ts,
 };
 
 /// Default post-hour grace window (10 minutes) before an hour settles.
@@ -19,8 +20,8 @@ pub const fn settleable_hour_from_ms(physical_now_ms: u64, grace_ms: u64) -> u64
   physical_now_ms.saturating_sub(grace_ms) / HOUR_MS
 }
 
-impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
-  /// Exclusive hour safe for automatic publication based on PD TSO wall clock.
+impl<B: KvStore + 'static> KvUsageStore<B> {
+  /// Exclusive hour safe for automatic publication based on the HLC wall clock.
   ///
   /// # Errors
   /// Returns timeout, cancellation or backend failures.
@@ -33,7 +34,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     Ok(Some(settleable_hour_from_ms(now_ms, SETTLE_GRACE_MS)))
   }
 
-  /// Current PD TSO physical millisecond for billing hour boundaries.
+  /// Current HLC physical millisecond for billing hour boundaries.
   ///
   /// # Errors
   /// Returns missing backend, timeout, cancellation or backend failures.
@@ -45,11 +46,10 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     let backend = self.client(UsageTarget::Sys)?;
     let ts = cold_fut(|| {
       race(budget, abort, async {
-        let ts = backend.tso().await?;
-        Ok::<u64, Error>(ts)
+        snapshot_ts(backend, budget).await
       })
     })
     .await??;
-    Ok(tso_physical_ms(ts))
+    Ok(ts.physical_ms)
   }
 }

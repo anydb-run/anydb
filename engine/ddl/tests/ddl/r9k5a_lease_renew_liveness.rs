@@ -4,16 +4,15 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlJob, DdlKind, DdlQueue, Error as DdlError,
 };
-use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use super::common::{DB_ID, SCHEMA_ID, TestResult, backend};
+use super::common::{DB_ID, SCHEMA_ID, TestCluster, TestResult, backend};
 
 #[test]
 fn r9k5a_expired_table_lock_cannot_validate_renew_or_fence() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let budget = TimeoutBudget::empty();
     let queue = DdlQueue::new(
       backend(&cluster)?,
@@ -50,7 +49,7 @@ fn r9k5a_expired_table_lock_cannot_validate_renew_or_fence() -> TestResult {
 fn r9k5a_live_table_lock_validates_renews_and_releases() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let budget = TimeoutBudget::empty();
     let owner = LeaseOwnerId::new([7; 16]);
     let queue = DdlQueue::new(

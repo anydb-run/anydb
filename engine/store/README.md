@@ -6,16 +6,16 @@
 
 Row storage and transaction routing for anydb.
 
-Row data is encoded in TiKV Row Format v2 with a CRC32 checksum; `values` carries tagless v2 payloads (integers in minimal-width little-endian, floats in an 8-byte comparable encoding, text and vectors as raw bytes), aligned with TiKV's `write_v2_as_datum`. Checksum bytes are computed per the `i64_le`, `u64_le`, `u32_le(len) || raw` convention in `encode_for_checksum`. Checksums are recomputed directly on raw payload slices, so partial-column projections do not decode or copy unrequested columns. On reads, projection is applied via a column mask; missing columns automatically take `ColumnMeta::default_val`, so `ADD COLUMN DEFAULT <constant>` does not require rewriting existing rows.
+Row data is encoded in Row Format v2 with a CRC32 checksum; `values` carries tagless v2 payloads (integers in minimal-width little-endian, floats in an 8-byte comparable encoding, text and vectors as raw bytes) aligned with `anydb_tuple`. Checksum bytes are computed per the `i64_le`, `u64_le`, `u32_le(len) || raw` convention in `encode_for_checksum`. Checksums are recomputed directly on raw payload slices, so partial-column projections do not decode or copy unrequested columns. On reads, projection is applied via a column mask; missing columns automatically take `ColumnMeta::default_val`, so `ADD COLUMN DEFAULT <constant>` does not require rewriting existing rows.
 
 
-The transaction layer uniformly drives three modes: pessimistic, optimistic, and pipeline. Single-key point locks use `WakeUpModeForceLock`; multi-key batch locks use `WakeUpModeNormal`. `FOR SHARE` / `FOR KEY SHARE` map to TiKV 9 shared locks, and `FOR UPDATE` / `FOR NO KEY UPDATE` map to exclusive locks. Both support `NOWAIT` and `SKIP LOCKED`.
+The transaction layer uniformly drives three modes: pessimistic, optimistic, and pipeline, over `anydb_kv_spi::KvStore`. `FOR SHARE` / `FOR KEY SHARE` map to `LockMode::Shared`, and `FOR UPDATE` / `FOR NO KEY UPDATE` map to `LockMode::Exclusive`; both support `LockWaitPolicy::NoWait` and `LockWaitPolicy::SkipLocked`.
 
-`READ COMMITTED` enables `RcCheckTs` by default: conflicts are retried with a bounded budget within `TimeoutBudget`; paginated scans reopen the entire scan when refreshing timestamps, preventing a single statement from observing different snapshots across pages.
+`READ COMMITTED` refreshes statement-level snapshots by default: conflicts are retried with a bounded budget within `TimeoutBudget`; paginated scans reopen the entire scan when refreshing timestamps, preventing a single statement from observing different snapshots across pages.
 
 `SAVEPOINT` saves writes, `NOTIFY` calls, and per-key lock strengths in the local overlay layer by depth. Rolling back a subtransaction releases only the row locks newly added in this layer; when this layer upgrades an outer-layer shared lock to an exclusive lock, rollback downgrades it back to a shared lock while the outer-layer lock remains untouched. Locks to be released are deduplicated via a hash set, and rollback cost is proportional to the number of locks in this layer.
 
-`SERIALIZABLE` uses `Mutation::Lock` on point-read keys and fine-grained per-table `_s` range-epoch checks (`t{table}_s{scope_tag}{domain}{tail}`) to reject concurrent write skew at commit time with `40001`. Both read-set locks and epoch-row prewrites carry `DoConstraintCheck`, and read-write transactions holding predicate ranges validate live locks and committed range epochs after prewrite and before phase-two `Commit`, while single-row writes without predicate ranges keep single-region 1PC. When calling `SqlTxn::scan*` directly, the range epoch tracks the exact `[begin, end)` interval (narrowed to the covered window under `limit`); unsigned or common-handle primary keys and Mode A scopes are indistinguishable at the byte level, so both an unscoped and a candidate-scoped range interval are tracked simultaneously unless the table scope was already resolved.
+`SERIALIZABLE` uses point-read locks and fine-grained per-table `_s` range-epoch checks (`t{table}_s{scope_tag}{domain}{tail}`) to reject concurrent write skew at commit time with `40001`. Both read-set locks and epoch-row prewrites validate live locks and committed range epochs before final `Commit`, while single-row writes without predicate ranges keep single-shard commit fast paths. When calling `SqlTxn::scan*` directly, the range epoch tracks the exact `[begin, end)` interval (narrowed to the covered window under `limit`); unsigned or common-handle primary keys and Mode A scopes are indistinguishable at the byte level, so both an unscoped and a candidate-scoped range interval are tracked simultaneously unless the table scope was already resolved.
 
 - [Usage](#usage)
 - [Interfaces](#interfaces)
@@ -25,17 +25,16 @@ The transaction layer uniformly drives three modes: pessimistic, optimistic, and
 
 ## Usage
 
-The following example enables the `mock` feature and drives an in-process simulated cluster directly:
+The following example drives an in-memory `MemKvStore` backend directly through `SqlTxn`:
 
 ```rust
-use anydb_kv::MockCluster;
+use anydb_kv_mock::spi::MemKvStore;
 use anydb_store::{Error, SqlTxn, SqlTxnCfg};
 
-async fn demo(cluster: MockCluster) -> Result<(), Error> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin_mock(cluster, codec, SqlTxnCfg::new().pessimistic()).await?;
+async fn demo(store: MemKvStore) -> Result<(), Error> {
+  let mut txn = SqlTxn::begin(store, SqlTxnCfg::new().pessimistic()).await?;
   txn.savepoint("sp")?;
-  // Writes remain in the local overlay layer and enter TiKV only at commit time.
+  // Writes remain in the local overlay layer and enter the KV store only at commit time.
   txn.put(b"logical-key", b"value")?;
   txn.rollback_to_savepoint("sp").await?;
   txn.commit().await?;
@@ -53,16 +52,16 @@ async fn demo(cluster: MockCluster) -> Result<(), Error> {
 - `TableStore::scan_index`: Scans a secondary index. Under `SERIALIZABLE`, it also registers the table-level predicate version. Key ranges convert `Included` / `Excluded` endpoints into half-open scan boundaries.
 - `TableStore::insert`, `update`, `delete`: Writes and secondary index maintenance. When `tier_policy` rejects a write, `Error::ReadOnlyTier` (`25006`) is returned. `insert` attaches `Assertion::NotExist` to the primary row key and non-downgraded `NULL` unique-index keys; duplicate inserts are rejected by prewrite. Deletions and updates reuse the length of the already-read original row; deletion decodes only the key and predicate-required columns. Covering-index deletion uses only `IndexSpec::key_of` to construct the key, so `INCLUDE` columns need not enter the deletion projection.
 - `TableStore::prepare_backfill`: Generates a reusable index specification for online index creation, to be reused row-by-row by DDL backfill.
-- `encode_row`, `decode_row`: Row v2 encoding and decoding. Payloads are untagged; `decode_row` recomputes CRC32 on the raw payload per the TiKV specification.
+- `encode_row`, `decode_row`: Row v2 encoding and decoding. Payloads are untagged; `decode_row` recomputes CRC32 on the raw payload.
 
 ### Transactions
 
-- `SqlTxn::begin_mock`, `begin_tikv`: Creates a transaction. `SqlTxnCfg` specifies the isolation level, concurrency mode, `txn_source`, and timeout budget. `begin_mock` is compiled only when the `mock` feature is enabled; production builds do not include the in-process simulated cluster by default.
-- `SqlTxn::get`, `batch_get`, `scan`, `put`, `delete`: Point reads consult the overlay first, then read the TiKV snapshot. `batch_get` sends only keys that missed the overlay into a single batch snapshot read. Scans read in pages and merge local writes; local deletions do not cause the result to fall below `limit`. Range scans after pipeline flushing return unsupported.
+- `SqlTxn::begin`, `begin_with_start_ts`: Creates a transaction over any `anydb_kv_spi::KvStore` (`MemKvStore`, `LsmKvStore`, `ScopedMemKvStore`). `SqlTxnCfg` specifies the isolation level, concurrency mode, `txn_source`, and timeout budget.
+- `SqlTxn::get`, `batch_get`, `scan`, `put`, `delete`: Point reads consult the overlay first, then read the KV store snapshot. `batch_get` sends only keys that missed the overlay into a single batch snapshot read. Scans read in pages and merge local writes; local deletions do not cause the result to fall below `limit`. Range scans after pipeline flushing return unsupported.
 - `SqlTxn::lock_key_li`, `get_for_update`: Acquire locks according to `LockStrength` and `LockWait`. `NoWait` returns `55P03`; `SkipLocked` skips conflicting keys.
 - `SqlTxn::savepoint`, `release_savepoint`, `rollback_to_savepoint`, `notify`: Subtransaction writes and notification buffering. The base depth does not record undo logs for the overlay layer above it. `RELEASE` and `ROLLBACK TO` directly move subtransaction logs into the parent layer without per-key cloning.
 - `SqlTxn::flush_chunk`: Enables pipelined flushing only when no pessimistic locks or savepoints are held; after flushing, `ROLLBACK TO SAVEPOINT` is rejected.
-- `SqlTxn::commit`, `rollback`: Performs SSI validation before commit; rollback immediately releases all locks. Real TiKV uses the `RcCheckTs` point-read set at `start_ts` to detect concurrent commits in a single pass, without requesting additional PD timestamps; the simulator queries the local version table.
+- `SqlTxn::commit`, `rollback`: Performs SSI validation before commit; rollback immediately releases all locks. Reads and commits advance monotonically through `HlcTs` timestamps supplied by the backing `KvStore`.
 - `SqlTxn::attach_schema_validator`: Attaches a node-local lease proof; if the lease is valid and the version matches, the commit skips directory reads, otherwise (expired lease or version mismatch) it falls back to the authoritative directory fence check.
 - `SqlTxn::record_usage`, `usage_pending`, `TxnUsageBuf`: Records `UsageDelta` (row bytes, index bytes, rows written) per savepoint depth; `RELEASE` merges, `ROLLBACK TO` discards, and values are folded only into `TxnOutcome.usage` on `COMMIT`.
 

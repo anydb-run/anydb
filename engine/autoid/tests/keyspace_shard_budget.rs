@@ -6,10 +6,10 @@ pub mod support;
 use std::error;
 
 use anydb_autoid::{
-  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, GLOBAL_SHARD_CNT, PHYS_EXTENT_BAND_END,
-  PHYS_TABLE_BAND_BASE, SysIdAllocator, bounded_sharded_id, global_split,
+  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, GLOBAL_SHARD_CNT, PHYS_TABLE_BAND_BASE,
+  SysIdAllocator, bounded_sharded_id, global_split,
 };
-use anydb_base::{EngineKind, OrgId, TimeoutBudget};
+use anydb_base::{EngineKind, OrgId, PHYS_EXTENT_BAND_END, TimeoutBudget};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use hio::MockRuntime;
 use ihash::{HashSet, HashSetExt};

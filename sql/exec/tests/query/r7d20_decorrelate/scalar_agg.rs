@@ -1,4 +1,5 @@
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_exec::{DataRow, Error as ExecError, ExecContext, compile_rc};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{AggFunc, AggItem, AggregateNode, OuterRef, OutputCol, PlanIr, PlanNode, ProjectItem, Slot, SubqueryKind, SubqueryRef};
@@ -200,7 +201,7 @@ fn correlated_scalar_agg_handles_count_sum_having_group_by_and_outer_proj() -> T
         scan_cnt: Rc::clone(&inner_scan_cnt),
       },
     }));
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let rows = drain_exec(&mut exec).await?;
     assert_eq!(
       inner_scan_cnt.get(),
@@ -405,7 +406,7 @@ fn correlated_scalar_agg_q17_q20_key_shapes_scan_inner_once() -> TestResult {
         scan_cnt: Rc::clone(&inner_scan_cnt),
       },
     }));
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let rows = drain_exec(&mut exec).await?;
     let sum = |value: i64| OwnedDatum::Numeric(SqlDecimal::from(value));
     assert_eq!(
@@ -629,9 +630,9 @@ fn correlated_scalar_agg_enforces_work_mem_for_group_state() -> TestResult {
         scan_cnt: inner_cnt,
       },
     }));
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()).with_work_mem(64);
     let err = loop {
       match exec.next_chunk(&mut ctx).await {
         Ok(Some(_)) => continue,

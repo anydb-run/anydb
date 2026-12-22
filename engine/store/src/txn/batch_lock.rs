@@ -7,13 +7,13 @@
 //! actually locked enter the serializable read set.
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv::{KvClient, KvError};
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, LockWaitPolicy};
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt, HashSet};
 
 use super::{
   SqlTxn,
-  lock_util::{LockBudgetGuard, PrimaryGuard, is_shared, lock_error},
+  lock_util::{is_shared, lock_deadline, lock_error, lock_mode},
   types::TxnLifecycle,
 };
 use crate::error::Result;
@@ -21,7 +21,7 @@ use crate::error::Result;
 /// One overlay hit: its unique key slot and the value the overlay exposes.
 type OverlayHit = (usize, Option<Vec<u8>>);
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Locks row keys in one batched request.
   ///
   /// Forwards directly to [`Self::batch_get_for_update`]; storage accounting
@@ -69,6 +69,7 @@ impl<B: KvClient> SqlTxn<B> {
       return Ok(Vec::new());
     }
     let shared = is_shared(strength);
+    let mode = lock_mode(strength);
     let (unique_key_li, input_slot_li) = dedup_key_li(key_li);
     let mut unique_out: Vec<Option<Vec<u8>>> = vec![None; unique_key_li.len()];
     let mut overlay_value_li: Vec<OverlayHit> = Vec::new();
@@ -115,37 +116,25 @@ impl<B: KvClient> SqlTxn<B> {
       .iter()
       .filter_map(|&slot| unique_key_li.get(slot).cloned())
       .collect();
-    let Some(first) = fetch_key_li.first() else {
+    if fetch_key_li.is_empty() {
       return Ok(expand_out(&unique_out, &input_slot_li));
-    };
-    let before = self.txn.state().for_update_ts;
+    }
     match policy {
       LockWait::Block => {
-        let mut primary = PrimaryGuard::arm(&mut self.txn, first);
-        let lock_guard = LockBudgetGuard::arm(primary.txn, self.budget, self.lock_wait_ms);
-        let result = lock_guard
-          .txn
-          .lock_and_fetch_li(&fetch_key_li, false, shared)
+        let deadline = lock_deadline(self.budget, self.lock_wait_ms)?;
+        let ref_li: Vec<&[u8]> = fetch_key_li.iter().map(Vec::as_slice).collect();
+        let result = self
+          .active_txn_mut()?
+          .lock_keys(&ref_li, mode, LockWaitPolicy::Block, deadline)
           .await
           .map_err(lock_error);
-        drop(lock_guard);
-        let value_li = match result {
-          Ok(value_li) => {
-            primary.disarm();
-            drop(primary);
-            value_li
-          }
-          Err(err) => {
-            drop(primary);
-            self.txn.refresh_primary();
-            self.note_lock_failure(&fetch_key_li, true);
-            self.lifecycle = TxnLifecycle::Failed;
-            return Err(err);
-          }
-        };
+        if let Err(err) = result {
+          self.note_lock_failure(&fetch_key_li, true);
+          self.lifecycle = TxnLifecycle::Failed;
+          return Err(err);
+        }
         self.mark_locked(&fetch_key_li, shared);
-        self.txn.refresh_primary();
-        self.reject_force_conflict(before)?;
+        let value_li = self.fetch_for_lock_li(&fetch_key_li, deadline).await?;
         self.record_fetch(
           &fetch_idx_li,
           &fetch_key_li,
@@ -155,29 +144,20 @@ impl<B: KvClient> SqlTxn<B> {
         );
       }
       LockWait::NoWait => {
-        let mut primary = PrimaryGuard::arm(&mut self.txn, first);
-        let result = primary
-          .txn
-          .lock_and_fetch_li(&fetch_key_li, true, shared)
+        let deadline = lock_deadline(self.budget, 0)?;
+        let ref_li: Vec<&[u8]> = fetch_key_li.iter().map(Vec::as_slice).collect();
+        let result = self
+          .active_txn_mut()?
+          .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
           .await
           .map_err(lock_error);
-        let value_li = match result {
-          Ok(value_li) => {
-            primary.disarm();
-            drop(primary);
-            value_li
-          }
-          Err(err) => {
-            drop(primary);
-            self.txn.refresh_primary();
-            self.note_lock_failure(&fetch_key_li, false);
-            self.lifecycle = TxnLifecycle::Failed;
-            return Err(err);
-          }
-        };
+        if let Err(err) = result {
+          self.note_lock_failure(&fetch_key_li, false);
+          self.lifecycle = TxnLifecycle::Failed;
+          return Err(err);
+        }
         self.mark_locked(&fetch_key_li, shared);
-        self.txn.refresh_primary();
-        self.reject_force_conflict(before)?;
+        let value_li = self.fetch_for_lock_li(&fetch_key_li, deadline).await?;
         self.record_fetch(
           &fetch_idx_li,
           &fetch_key_li,
@@ -187,56 +167,57 @@ impl<B: KvClient> SqlTxn<B> {
         );
       }
       LockWait::SkipLocked => {
-        let mut value_li: Vec<Option<Vec<u8>>> = vec![None; fetch_key_li.len()];
+        let deadline = lock_deadline(self.budget, 0)?;
         let mut keep_li = vec![false; fetch_key_li.len()];
         let mut work_li: Vec<(usize, usize)> = vec![(0, fetch_key_li.len())];
         while let Some((begin, end)) = work_li.pop() {
           let Some(slice) = fetch_key_li.get(begin..end) else {
             continue;
           };
-          let Some(first) = slice.first() else {
+          if slice.is_empty() {
             continue;
-          };
-          let mut primary = PrimaryGuard::arm(&mut self.txn, first);
-          let result = primary.txn.lock_and_fetch_li(slice, true, shared).await;
+          }
+          let ref_li: Vec<&[u8]> = slice.iter().map(Vec::as_slice).collect();
+          let result = self
+            .active_txn_mut()?
+            .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+            .await;
           match result {
-            Ok(fetched_li) => {
-              primary.disarm();
-              drop(primary);
+            Ok(()) => {
               self.mark_locked(slice, shared);
-              self.txn.refresh_primary();
-              for (offset, value) in fetched_li.into_iter().enumerate() {
-                let pos = begin + offset;
-                if let Some(slot) = value_li.get_mut(pos) {
-                  *slot = value;
-                }
-                if let Some(keep) = keep_li.get_mut(pos) {
-                  *keep = true;
-                }
+              for slot in keep_li.get_mut(begin..end).unwrap_or_default() {
+                *slot = true;
               }
             }
-            Err(KvError::KeyLocked(_)) if slice.len() > 1 => {
-              drop(primary);
-              self.txn.refresh_primary();
+            Err(KvErr::KeyLocked) if slice.len() > 1 => {
               let mid = begin + slice.len() / 2;
               work_li.push((begin, mid));
               work_li.push((mid, end));
             }
-            Err(KvError::KeyLocked(_)) => {
+            Err(KvErr::KeyLocked) => {
               // A skipped key has no value and must stay out of the read set.
-              drop(primary);
-              self.txn.refresh_primary();
             }
             Err(err) => {
-              drop(primary);
-              self.txn.refresh_primary();
               self.note_lock_failure(slice, false);
               self.lifecycle = TxnLifecycle::Failed;
               return Err(lock_error(err));
             }
           }
         }
-        self.reject_force_conflict(before)?;
+        let acquired_li: Vec<Vec<u8>> = fetch_key_li
+          .iter()
+          .zip(&keep_li)
+          .filter(|(_, keep)| **keep)
+          .map(|(key, _)| key.clone())
+          .collect();
+        let acquired_vals = self.fetch_for_lock_li(&acquired_li, deadline).await?;
+        let mut value_li: Vec<Option<Vec<u8>>> = vec![None; fetch_key_li.len()];
+        let mut val_iter = acquired_vals.into_iter();
+        for (slot, keep) in value_li.iter_mut().zip(&keep_li) {
+          if *keep {
+            *slot = val_iter.next().flatten();
+          }
+        }
         self.record_fetch(
           &fetch_idx_li,
           &fetch_key_li,

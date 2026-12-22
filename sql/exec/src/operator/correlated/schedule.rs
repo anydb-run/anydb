@@ -17,7 +17,7 @@ pub(super) struct CollectedScalarAggKeys {
 
 /// Collects deduplicated scalar aggregate keys for the given outer row ranges
 /// until the inline key budget is reached.
-pub(super) async fn collect_scalar_agg_keys<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn collect_scalar_agg_keys<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   plan_li: &[CorrelatedSubqueryPlan<B>],
   outer: &OuterRowCell,
   parent_outer: Option<&OuterRowCell>,
@@ -129,7 +129,7 @@ pub(super) fn publish_subquery(subquery: &SubqueryCell, index: usize, value: Own
 }
 
 /// Evaluates one IN left operand, reading a bare column straight from the row.
-fn eval_sync_left_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn eval_sync_left_value<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   left: &ScalarExpr,
   row: &DataRow,
   ctx: &ExecContext<D, P, B>,
@@ -148,14 +148,14 @@ fn eval_sync_left_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   }
 }
 
-pub(super) struct SyncInBatch<'a, B: KvClient> {
+pub(super) struct SyncInBatch<'a, B: KvStore> {
   pub(super) plan_li: &'a mut [CorrelatedSubqueryPlan<B>],
   pub(super) subquery: &'a SubqueryCell,
   pub(super) mode: &'a CorrelatedMode,
   pub(super) direct_in: bool,
 }
 
-impl<B: KvClient> SyncInBatch<'_, B> {
+impl<B: KvStore> SyncInBatch<'_, B> {
   /// Evaluates every plan and the filter or projection for one row without
   /// awaiting, inside the batch ambient scope.
   pub(super) fn eval_row<D: SqlDialect, P: SysViewHostSpi>(
@@ -216,7 +216,7 @@ enum CorrelatedProjectColumn {
 }
 
 /// Evaluates one correlated projection row, expanding set-returning items.
-pub(super) fn eval_correlated_project<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn eval_correlated_project<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   expr_li: &[ScalarExpr],
   row: &DataRow,
   ctx: &ExecContext<D, P, B>,

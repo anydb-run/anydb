@@ -291,16 +291,6 @@ pub fn strinc_in_place(prefix: &mut Vec<u8>) -> bool {
   true
 }
 
-/// Exclusive upper bound of one prefix, or an empty key at the keyspace edge.
-///
-/// Callers that only need a slice bound use this form: an empty vector means
-/// "unbounded", matching the TiKV and Valkey convention that an empty `end_key`
-/// at the edge is not representable. It never panics or truncates a prefix that
-/// ends in `0xFF`.
-pub fn prefix_end_or_empty(prefix: &[u8]) -> Vec<u8> {
-  strinc(prefix).unwrap_or_default()
-}
-
 /// Immediate successor of one key: the key followed by a zero byte.
 ///
 /// Unlike [`strinc`], this always produces a key strictly greater than `key`,

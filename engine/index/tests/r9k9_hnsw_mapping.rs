@@ -1,16 +1,165 @@
 //! HNSW mapping atomicity, monotonic node allocation and ghost-node regression tests.
 
-use std::error;
+use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_catalog::commit_mutation_li;
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite, REVERSE_TAG, VectorMetric,
   hnsw_node_id,
 };
-use anydb_kv::MutationEntry;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
+};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
+
+#[derive(Clone)]
+struct CommitCountStore {
+  inner: ScopedMemKvStore,
+  commit_cnt: Rc<Cell<usize>>,
+}
+
+impl CommitCountStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      commit_cnt: Rc::new(Cell::new(0)),
+    }
+  }
+
+  fn commit_cnt(&self) -> usize {
+    self.commit_cnt.get()
+  }
+}
+
+struct CommitCountTxn {
+  inner: ScopedMemKvTxn,
+  commit_cnt: Rc<Cell<usize>>,
+}
+
+impl KvTxn for CommitCountTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    let res = self.inner.commit(deadline).await?;
+    self.commit_cnt.set(self.commit_cnt.get() + 1);
+    Ok(res)
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for CommitCountStore {
+  type Txn = CommitCountTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(CommitCountTxn {
+      inner: self.inner.begin(deadline).await?,
+      commit_cnt: Rc::clone(&self.commit_cnt),
+    })
+  }
+}
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -53,7 +202,7 @@ fn reverse_key(spec: &KvHnsw, handle: &Handle) -> Result<Vec<u8>, Error> {
 
 /// Persists one mapping pair as an earlier writer would have left it.
 async fn seed_mapping(
-  index: &KvHnswIndex<MockTiKvClient>,
+  index: &KvHnswIndex<ScopedMemKvStore>,
   node: u64,
   handle: &Handle,
   budget: TimeoutBudget,
@@ -71,17 +220,14 @@ async fn seed_mapping(
   reverse_key.extend_from_slice(&raw);
   let mut value = vec![space];
   value.extend_from_slice(&raw);
-  let primary = forward_key.clone();
   let kv = index.backend().clone();
   commit_mutation_li(
     &kv,
     vec![
-      MutationEntry::put(&forward_key, &value),
-      MutationEntry::put(&reverse_key, &node.to_be_bytes()),
+      CatalogMutation::put(&forward_key, &value),
+      CatalogMutation::put(&reverse_key, &node.to_be_bytes()),
     ],
-    &primary,
     budget,
-    "test",
   )
   .await?;
   Ok(())
@@ -91,11 +237,10 @@ async fn seed_mapping(
 fn r9k9_bind_stages_mapping_until_atomic_write() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(9101);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x41]);
     let handle_raw = handle.encode_handle();
@@ -103,16 +248,15 @@ fn r9k9_bind_stages_mapping_until_atomic_write() -> TestResult {
     let node = index.bind_node(&handle, budget).await?;
     assert_eq!(index.node_of_handle(&handle, budget).await?, None);
     assert_eq!(index.handle_of_node(node, budget).await?, None);
-    let ts = cluster.tso_one();
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&handle_key(&spec, node)?), ts)
+      kv.get(&handle_key(&spec, node)?, None, None)
+        .await?
         .is_none(),
       "bind alone must not persist its forward mapping row"
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&reverse_key(&spec, &handle)?), ts)
+      kv.get(&reverse_key(&spec, &handle)?, None, None)
+        .await?
         .is_none(),
       "bind alone must not persist its reverse mapping row"
     );
@@ -124,22 +268,13 @@ fn r9k9_bind_stages_mapping_until_atomic_write() -> TestResult {
       neighbor_li: &[],
     }];
     index.put_and_enqueue_batch(&write, budget).await?;
-    let ts = cluster.tso_one();
     assert_eq!(
       index.handle_of_node(node, budget).await?.as_deref(),
       Some(handle_raw.as_slice())
     );
     assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));
-    assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(node)?), ts)
-        .is_some()
-    );
-    assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.delta_key(node)?), ts)
-        .is_some()
-    );
+    assert!(kv.get(&spec.vector_key(node)?, None, None).await?.is_some());
+    assert!(kv.get(&spec.delta_key(node)?, None, None).await?.is_some());
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -149,11 +284,11 @@ fn r9k9_bind_stages_mapping_until_atomic_write() -> TestResult {
 fn r9k9_concurrent_cleanup_and_rebind_has_no_ghost_node() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let raw_kv = cluster.scoped_by_name("anydb")?;
+    let kv = CommitCountStore::new(raw_kv.clone());
     let spec = spec(9102);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x42]);
     let old_vector = [0.0_f32, 0.0];
@@ -181,33 +316,36 @@ fn r9k9_concurrent_cleanup_and_rebind_has_no_ghost_node() -> TestResult {
       vector: &new_vector,
       neighbor_li: &[],
     }];
-    let txn_before = cluster.prewrite_call_cnt();
+    let txn_before = kv.commit_cnt();
     index.put_and_enqueue_batch(&write, budget).await?;
     assert_eq!(
-      cluster.prewrite_call_cnt() - txn_before,
+      kv.commit_cnt() - txn_before,
       1,
       "mapping, vector and delta must commit in one transaction"
     );
-    let ts = cluster.tso_one();
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&handle_key(&spec, node)?), ts)
+      raw_kv
+        .get(&handle_key(&spec, node)?, None, None)
+        .await?
         .is_some(),
       "the reinsert did not restore its forward mapping"
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&reverse_key(&spec, &handle)?), ts)
+      raw_kv
+        .get(&reverse_key(&spec, &handle)?, None, None)
+        .await?
         .is_some()
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(node)?), ts)
+      raw_kv
+        .get(&spec.vector_key(node)?, None, None)
+        .await?
         .is_some()
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.delta_key(node)?), ts)
+      raw_kv
+        .get(&spec.delta_key(node)?, None, None)
+        .await?
         .is_some()
     );
 
@@ -228,9 +366,8 @@ fn r9k9_concurrent_cleanup_and_rebind_has_no_ghost_node() -> TestResult {
 fn r9k9_monotonic_autoid_replaces_bounded_probe() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(9103), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x43]);

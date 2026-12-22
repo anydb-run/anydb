@@ -1,6 +1,7 @@
 //! Oracle `ROWNUM` bounds over the generic binder and executor.
 
 use std::{cell::RefCell, collections::VecDeque, error, rc::Rc};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
@@ -29,12 +30,12 @@ struct FixtureLeaf {
   source_li: VecDeque<FixtureSource>,
 }
 
-impl LeafBuilder for FixtureLeaf {
+impl LeafBuilder<ScopedMemKvStore> for FixtureLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     _id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let (ty, row_li) = self
       .source_li
       .pop_front()
@@ -148,8 +149,8 @@ async fn run(plan: &PlanIr, row_li: Vec<DataRow>) -> anydb_exec::Result<Vec<Data
   let leaf = Rc::new(RefCell::new(FixtureLeaf {
     source_li: vec![(vec![SqlType::Int8], row_li)].into(),
   }));
-  let mut exec = compile::<OracleDialect, NoSysView, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
+  let mut exec = compile::<OracleDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
+  let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());

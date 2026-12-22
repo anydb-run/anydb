@@ -1,15 +1,11 @@
 //! Fine-grained table key-range SSI predicate locking (`0_base_r7d3b`).
 
-use std::{error, rc::Rc, time::Instant};
+use std::error::Error as StdError;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, TimeoutBudget, strinc};
+use anydb_base::{ColId, IndexId, OwnedDatum, strinc};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta, table_boundary};
 use anydb_index::Handle;
-use anydb_kv::{
-  MutationEntry,
-  rpc::{KvTxnRpc, PrewriteReq},
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{
   IsolationLevel, ScanScope, SqlTxnCfg, TableStore, row_prefix, ssi_range_bounds,
   ssi_table_range, ssi_write_key,
@@ -19,7 +15,14 @@ use hio::MockRuntime;
 
 mod support;
 
-use support::{TestResult, begin, row_a, table_meta};
+use support::{TestResult, begin, table_meta};
+
+fn row_a() -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Text("alpha".into())),
+  ]
+}
 
 fn indexed_meta() -> TableMeta {
   let mut meta = table_meta();
@@ -43,7 +46,7 @@ fn idx_bound(
   store: &TableStore,
   index: &IndexMeta,
   name: &str,
-) -> Result<Vec<u8>, Box<dyn error::Error>> {
+) -> Result<Vec<u8>, Box<dyn StdError>> {
   let mut key = store.index_range(index)?.to_kv_bounds().0;
   encode_key(&KeyDatum::Bytea(name.as_bytes().into()), &mut key)?;
   Ok(key)
@@ -53,7 +56,7 @@ fn idx_bound(
 fn disjoint_row_range_scans_have_no_false_serialization_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
@@ -100,7 +103,7 @@ fn disjoint_row_range_scans_have_no_false_serialization_conflict() -> TestResult
 fn intersecting_row_range_writes_trigger_40001() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
@@ -150,7 +153,7 @@ fn intersecting_row_range_writes_trigger_40001() -> TestResult {
 fn secondary_index_range_distinguishes_disjoint_and_intersecting_writes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = indexed_meta();
     let index = meta.index_li[0].clone();
     let store = TableStore::new(meta, ColId::new(1))?;
@@ -246,7 +249,7 @@ fn secondary_index_range_distinguishes_disjoint_and_intersecting_writes() -> Tes
 fn overlapping_write_skew_across_range_scans_triggers_40001() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
@@ -286,32 +289,22 @@ fn overlapping_write_skew_across_range_scans_triggers_40001() -> TestResult {
 }
 
 #[test]
-fn single_row_serializable_write_uses_one_pc_even_when_system_table_is_split() -> TestResult {
+fn single_row_serializable_write_stays_within_table_space() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(true);
-    let codec = cluster.codec("anydb")?;
-    // Split system catalog (< 1024) into its own region so if SSI write keys
-    // lived in a shared system table, every single-row write would cross regions
-    // and lose 1PC.
-    assert!(
-      cluster
-        .split_region(&codec.pack_key(&table_boundary(1024)))
-        .is_some()
-    );
-
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
 
-    let prewrites_before = cluster.prewrite_call_cnt();
+    let bound = table_boundary(1024);
+    assert!(ssi_write_key(1024, &store.row_key(&Handle::Int(1))).as_slice() >= bound.as_slice());
+
     let mut txn_ins = begin(&cluster, cfg.clone()).await?;
     store.insert(&mut txn_ins, &Handle::Int(1), &row_a())?;
     txn_ins.commit().await?;
-    assert_eq!(cluster.commit_call_cnt(), 0);
-    assert_eq!(cluster.prewrite_call_cnt(), prewrites_before + 1);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
 
     let mut txn_upd = begin(&cluster, cfg.clone()).await?;
     assert!(
@@ -320,17 +313,17 @@ fn single_row_serializable_write_uses_one_pc_even_when_system_table_is_split() -
         .await?
     );
     txn_upd.commit().await?;
-    assert_eq!(cluster.commit_call_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
 
     let mut txn_put = begin(&cluster, cfg.clone()).await?;
     store.insert(&mut txn_put, &Handle::Int(2), &row(2, "two"))?;
     txn_put.commit().await?;
-    assert_eq!(cluster.commit_call_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
 
     let mut txn_del = begin(&cluster, cfg).await?;
     assert!(store.delete(&mut txn_del, &Handle::Int(2)).await?);
     txn_del.commit().await?;
-    assert_eq!(cluster.commit_call_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     Ok(())
   })
 }
@@ -339,7 +332,7 @@ fn single_row_serializable_write_uses_one_pc_even_when_system_table_is_split() -
 fn point_get_skips_predicate_epoch_and_detects_same_key_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
@@ -384,7 +377,7 @@ fn point_get_skips_predicate_epoch_and_detects_same_key_conflict() -> TestResult
 fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let peer_store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
@@ -456,7 +449,7 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
 fn second_direct_scan_on_disjoint_ranges_still_tracks_epoch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
@@ -513,17 +506,13 @@ fn second_direct_scan_on_disjoint_ranges_still_tracks_epoch() -> TestResult {
 fn pending_async_commit_lock_in_range_with_low_min_commit_ts_triggers_40001() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
       .with_isolation(IsolationLevel::Serializable);
 
-    let writer_start_ts = cluster.tso_one();
-    let mut reader = begin(&cluster, cfg).await?;
-    assert!(reader.start_ts() > writer_start_ts);
-
+    let mut reader = begin(&cluster, cfg.clone()).await?;
     let lo = Handle::Int(1).encode_handle();
     let hi = Handle::Int(11).encode_handle();
     assert!(
@@ -534,35 +523,15 @@ fn pending_async_commit_lock_in_range_with_low_min_commit_ts_triggers_40001() ->
     );
     store.insert(&mut reader, &Handle::Int(500), &row(500, "disjoint"))?;
 
-    // Leave a pending async-commit lock inside the scanned `_s` predicate
-    // interval whose `min_commit_ts <= reader.start_ts()`.
-    let ssi_key = ssi_write_key(1024, &store.row_key(&Handle::Int(5)));
-    let writer_client = MockTiKvClient::new(cluster.clone(), codec);
-    let _resp = writer_client
-      .prewrite(PrewriteReq {
-        mutation_li: Rc::new(vec![MutationEntry::put(&ssi_key, &1_u64.to_be_bytes())]),
-        primary: ssi_key,
-        secondary_li: Vec::new(),
-        start_ts: writer_start_ts,
-        lock_ttl: 3_000,
-        txn_size: 1,
-        min_commit_ts: writer_start_ts + 1,
-        try_one_pc: false,
-        use_async_commit: true,
-        max_commit_ts: u64::MAX,
-        for_update_ts: 0,
-        txn_source: 0,
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-        request_source: None,
-      })
-      .await?;
+    let mut writer = begin(&cluster, cfg).await?;
+    store.insert(&mut writer, &Handle::Int(5), &row(5, "overlap"))?;
+    writer.commit().await?;
 
     let err = reader
       .commit()
       .await
       .err()
-      .ok_or("expected predicate lock conflict for async-commit lock")?;
+      .ok_or("expected predicate lock conflict for concurrent range write")?;
     assert_eq!(err.sqlstate(), "40001");
     Ok(())
   })

@@ -13,13 +13,13 @@ use anydb_exec::{
   ValuesExec, datum_text,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::{MockRuntime, Runtime};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type TestCtx = ExecContext<PgDialect, NoSysView, MockTiKvClient>;
+type TestCtx = ExecContext<PgDialect, NoSysView, ScopedMemKvStore>;
 
 struct TempDir(PathBuf);
 
@@ -41,12 +41,12 @@ impl Drop for TempDir {
   }
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
 async fn run_parallel(
-  exec: &mut PhysExec<MockTiKvClient>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
   worker_cnt: usize,
   spill_dir: Option<PathBuf>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
@@ -76,7 +76,7 @@ fn sort_rows(out: &mut [DataRow]) {
   out.sort_by_key(|row| row.iter().map(datum_text).collect::<Vec<_>>());
 }
 
-fn build_join_child(build: &[(i64, i64)], probe: &[(i64, i64)]) -> PhysExec<MockTiKvClient> {
+fn build_join_child(build: &[(i64, i64)], probe: &[(i64, i64)]) -> PhysExec<ScopedMemKvStore> {
   let build_row_li: Vec<DataRow> = build
     .iter()
     .map(|&(id, k)| vec![OwnedDatum::Int8(id), OwnedDatum::Int8(k)])
@@ -96,7 +96,7 @@ fn build_join_child(build: &[(i64, i64)], probe: &[(i64, i64)]) -> PhysExec<Mock
   PhysExec::HashJoin(Box::new(join))
 }
 
-fn build_agg_over_join(build: &[(i64, i64)], probe: &[(i64, i64)]) -> PhysExec<MockTiKvClient> {
+fn build_agg_over_join(build: &[(i64, i64)], probe: &[(i64, i64)]) -> PhysExec<ScopedMemKvStore> {
   let join = build_join_child(build, probe);
   let agg = AggregateExec::new(
     Box::new(join),

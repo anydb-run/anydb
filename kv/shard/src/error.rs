@@ -1,8 +1,8 @@
 //! Error types for shard ownership lease and takeover management.
 
-use anydb_cluster_hash::ShardId;
 use anydb_kv_lsm::LsmErr;
 use anydb_obj_api::Epoch;
+use memento_hash::ShardId;
 use thiserror::Error;
 
 /// Compact shard manager error (`<= 96` bytes).

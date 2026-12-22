@@ -1,18 +1,16 @@
 //! Paged storage-accounting work carried by `SYS_GC_TASK`.
 
 use core::mem::size_of;
-use std::time::Instant;
 
-use anydb_base::{KeyRange, RawUsageDelta, TimeoutBudget};
+use anydb_base::{KeyRange as BaseKeyRange, RawUsageDelta, TimeoutBudget};
 use anydb_catalog::{
-  SYS_GC_TASK, commit_mutation_li, gc_task_done_key, is_cas_conflict, table_prefix_with,
+  CatalogMutation, SYS_GC_TASK, gc_task_done_key, is_cas_conflict, table_prefix_with,
 };
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KeyRange, KvStore, WriteCond};
 use hio_sync::AbortToken;
 
 use super::{GcPrefix, GcTask};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_mutations, tso_to_hlc_u64};
 
 #[path = "../../../usage/src/key.rs"]
 mod usage_key;
@@ -27,6 +25,7 @@ type PendingRaw = (RawPair, Vec<u8>, u64);
 pub(super) const USAGE_SCAN_PAGE: u32 = 1_024;
 /// Tag of the per-task monotonic page sequence progress row under `SYS_GC_TASK`.
 const GC_USAGE_SEQ_TAG: u8 = b's';
+
 /// Compile-time references keeping the shared usage key codec API reachable.
 fn anchor_usage_key_api() {
   let _ = usage_key::raw_hourly_key;
@@ -68,25 +67,13 @@ fn usage_seq_key(task: &GcTask) -> Vec<u8> {
 }
 
 /// Reads the last committed page sequence of one usage task.
-async fn read_page_seq<B: KvClient>(
+async fn read_page_seq<B: KvStore>(
   backend: &B,
   seq_key: &[u8],
   budget: TimeoutBudget,
 ) -> Result<u64> {
-  let ts = backend.tso().await?;
-  let raw = backend
-    .get(GetReq {
-      key_li: vec![seq_key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(crate::INTERNAL_DDL_SOURCE),
-    })
-    .await?
-    .into_iter()
-    .next()
-    .flatten();
+  let deadline = budget_deadline(budget)?;
+  let raw = backend.get(seq_key, None, deadline).await?;
   let Some(raw) = raw else {
     return Ok(0);
   };
@@ -103,7 +90,7 @@ async fn read_page_seq<B: KvClient>(
 /// while atomically emitting its negative or positive raw storage delta. A
 /// CAS conflict leaves the task for the next drain pass without writing a
 /// duplicate delta.
-pub(super) async fn step_usage_task<B: KvClient>(
+pub(super) async fn step_usage_task<B: KvStore>(
   backend: &B,
   task_key: &[u8],
   task: &GcTask,
@@ -125,38 +112,33 @@ pub(super) async fn step_usage_task<B: KvClient>(
   let Some((start, end)) = task.range_li.first().cloned() else {
     return finish_task(backend, task_key, task, None, budget).await;
   };
-  let ts = if task.drop_start_ts > 0 {
-    task.drop_start_ts.saturating_sub(1)
+  let read_ts = if task.drop_start_ts > 0 {
+    Some(tso_to_hlc_u64(task.drop_start_ts.saturating_sub(1)))
   } else {
-    backend.tso().await?
+    None
   };
+  let deadline = budget_deadline(budget)?;
   let page = backend
-    .scan(ScanReq {
-      begin: start.clone(),
-      end: end.clone(),
-      limit: USAGE_SCAN_PAGE,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: crate::INTERNAL_DDL_SOURCE,
-      budget,
-      now: Instant::now(),
-    })
+    .scan(
+      &KeyRange::forward(start.clone(), end.clone(), USAGE_SCAN_PAGE as usize),
+      read_ts,
+      deadline,
+    )
     .await?;
   let mut page_byte = 0_u64;
   let next_key = if page.is_empty() {
     None
   } else {
-    for (key, value) in &page {
-      page_byte = page_byte
-        .saturating_add(u64::try_from(key.len().saturating_add(value.len())).unwrap_or(u64::MAX));
+    for pair in &page {
+      page_byte = page_byte.saturating_add(
+        u64::try_from(pair.key.len().saturating_add(pair.val.len())).unwrap_or(u64::MAX),
+      );
     }
     let last_key = page
       .last()
-      .map(|(key, _)| key.as_slice())
+      .map(|pair| pair.key.as_slice())
       .ok_or(Error::InvalidJob("usage GC scan lost its last key"))?;
-    KeyRange::new(&start, &end).next_page_cursor(&start, last_key)
+    BaseKeyRange::new(&start, &end).next_page_cursor(&start, last_key)
   };
   let mut remaining = task.range_li.clone();
   if let Some(next_key) = next_key {
@@ -183,21 +165,21 @@ pub(super) async fn step_usage_task<B: KvClient>(
     let mut updated = task.clone();
     updated.range_li = remaining;
     let mut mutation_li =
-      vec![MutationEntry::put(task_key, &updated.encode()?).with_assertion(Assertion::Exist)];
+      vec![CatalogMutation::put(task_key, &updated.encode()?).with_cond(WriteCond::IfPresent)];
     if let Some(((key, value), seq_key, page_seq)) = raw {
-      mutation_li.push(MutationEntry::put(&key, &value));
-      mutation_li.push(MutationEntry::put(&seq_key, &page_seq.to_be_bytes()));
+      mutation_li.push(CatalogMutation::put(&key, &value));
+      mutation_li.push(CatalogMutation::put(&seq_key, &page_seq.to_be_bytes()));
     }
-    match commit_mutation_li(backend, mutation_li, task_key, budget, "internal_ddl").await {
+    match commit_ddl_mutations(backend, mutation_li, budget).await {
       Ok(_) => Ok(0),
-      Err(err) if is_cas_conflict(&err) => Ok(0),
-      Err(err) => Err(Error::from(err)),
+      Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(0),
+      Err(err) => Err(err),
     }
   }
 }
 
 /// Retires one completed usage task and emits its last page delta atomically.
-async fn finish_task<B: KvClient>(
+async fn finish_task<B: KvStore>(
   backend: &B,
   task_key: &[u8],
   task: &GcTask,
@@ -207,17 +189,17 @@ async fn finish_task<B: KvClient>(
   let done_key = gc_task_done_key(task.keyspace_id, task.org_id, task.task_id);
   let seq_key = usage_seq_key(task);
   let mut mutation_li = vec![
-    MutationEntry::delete(task_key).with_assertion(Assertion::Exist),
-    MutationEntry::delete(&done_key),
-    MutationEntry::delete(&seq_key),
+    CatalogMutation::delete(task_key).with_cond(WriteCond::IfPresent),
+    CatalogMutation::delete(&done_key),
+    CatalogMutation::delete(&seq_key),
   ];
   if let Some(((key, value), ..)) = raw {
-    mutation_li.push(MutationEntry::put(&key, &value));
+    mutation_li.push(CatalogMutation::put(&key, &value));
   }
-  match commit_mutation_li(backend, mutation_li, task_key, budget, "internal_ddl").await {
+  match commit_ddl_mutations(backend, mutation_li, budget).await {
     Ok(_) => Ok(task.range_li.len().max(1)),
-    Err(err) if is_cas_conflict(&err) => Ok(0),
-    Err(err) => Err(Error::from(err)),
+    Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(0),
+    Err(err) => Err(err),
   }
 }
 

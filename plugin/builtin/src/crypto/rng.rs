@@ -1,7 +1,7 @@
 //! CSPRNG helpers shared by `pgcrypto` generation and encryption.
 
 use anydb_base::SQLSTATE_INVALID_PARAMETER_VALUE;
-use anydb_plugin_spi::{Result, plugin_err};
+use anydb_engine_spi::{Result, plugin_err};
 
 pub(crate) fn fill_random<const N: usize>() -> Result<[u8; N]> {
   let mut buf = [0_u8; N];

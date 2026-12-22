@@ -12,7 +12,7 @@ use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LeafBuilder, MergeActionSpec, MergeCfg, MergeExec,
   MergeWhen, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
   OFFLINE_ORG_ID, PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
@@ -24,7 +24,8 @@ use anydb_sql_ir::{
   SortDir,
 };
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 use hipstr::LocalHipStr;
 
 use crate::support::pull;
@@ -41,12 +42,12 @@ struct FixtureLeaf {
   source_li: VecDeque<FixtureSource>,
 }
 
-impl LeafBuilder for FixtureLeaf {
+impl LeafBuilder<ScopedMemKvStore> for FixtureLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     _id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let (ty, row_li) = self
       .source_li
       .pop_front()
@@ -217,8 +218,9 @@ async fn run_plan_multi(
   let leaf = Rc::new(RefCell::new(FixtureLeaf {
     source_li: source_li.into(),
   }));
-  let mut exec = compile::<OracleDialect, NoSysView, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
+  let mut exec = compile::<OracleDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
+  let mut ctx =
+    ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = pull(&mut exec, &mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -492,13 +494,8 @@ fn merge_table_meta() -> TableMeta {
 fn merge_duplicate_source_rows_report_instability() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let mut txn = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new(),
-    )
-    .await?;
+    let cluster = MockKvCluster::new();
+    let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
     txn.set_write_xid(FIRST_NORMAL_TXID)?;
     let store = TableStore::new(merge_table_meta(), ColId::new(1))?;
     let txn = Rc::new(Mutex::new(txn));
@@ -540,7 +537,7 @@ fn merge_duplicate_source_rows_report_instability() -> TestResult {
     .with_when_li(when);
     let mut exec = PhysExec::Merge(Box::new(exec));
     let mut ctx =
-      ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let err = pull(&mut exec, &mut ctx)
       .await
       .expect_err("duplicate source rows are unstable");

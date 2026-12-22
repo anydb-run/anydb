@@ -9,7 +9,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode,
   ir::{ScanOrder, ScanOrderKey},
   opt::{
-    ExistsPartialAggKind, LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter,
+    ExistsPartialAggKind, LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter,
     analyze_exists_partial_agg,
     order::{order_satisfies_group, resolve_group_order},
   },
@@ -90,14 +90,14 @@ fn split_with(plan: &PlanIr, col_hint_li: Vec<ColumnHint>) -> Result<PushdownPla
     col_hint_li,
     ..SplitterCtx::default()
   };
-  Ok(TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?)
+  Ok(PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?)
 }
 
 type PartialAggView<'a> = (&'a [ExprId], &'a [u32], bool);
 
 fn partial_agg_of(split: &PushdownPlan) -> Option<PartialAggView<'_>> {
   split.exec_li.iter().find_map(|exec| match exec {
-    TiKvExec::PartialAgg {
+    ScanPushdown::PartialAgg {
       group_by_li,
       agg_li,
       streamed,
@@ -189,7 +189,7 @@ fn q18_having_filter_allows_partial_agg_and_keeps_having_local() -> TestResult {
     .exec_li
     .iter()
     .filter_map(|op| match op {
-      TiKvExec::Selection { pred_li } => Some(pred_li.clone()),
+      ScanPushdown::Selection { pred_li } => Some(pred_li.clone()),
       _ => None,
     })
     .flatten()
@@ -206,7 +206,7 @@ fn q18_having_filter_allows_partial_agg_and_keeps_having_local() -> TestResult {
     .collect();
   assert_eq!(local_preds, vec![having_pred]);
   assert!(split.has_local(|op| matches!(op, LocalExec::FinalAgg)));
-  assert!(!split.has_exec(|op| matches!(op, TiKvExec::Limit { .. } | TiKvExec::TopN { .. })));
+  assert!(!split.has_exec(|op| matches!(op, ScanPushdown::Limit { .. } | ScanPushdown::TopN { .. })));
   Ok(())
 }
 

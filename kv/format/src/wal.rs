@@ -1,6 +1,7 @@
 //! Framed CRC32-protected WAL codec with crash-tail truncation recovery.
 
 use crc32fast::hash as crc32;
+use icode::DEFAULT_LIMIT;
 
 use crate::{
   error::{FormatErr, FormatResult},
@@ -29,6 +30,14 @@ pub struct WalOp {
 }
 
 impl WalOp {
+  fn validate(&self) -> FormatResult<()> {
+    match self.kind {
+      WAL_OP_PUT => Ok(()),
+      WAL_OP_DELETE if self.val.is_empty() => Ok(()),
+      _ => Err(FormatErr::InvalidWalOp),
+    }
+  }
+
   /// Constructs a `Put` WAL mutation.
   pub fn put(key: Vec<u8>, val: Vec<u8>) -> Self {
     Self {
@@ -54,7 +63,36 @@ pub struct WalRecord {
   /// Monotonic shard sequence number.
   pub seq: u64,
   /// Ordered mutations applied atomically in this batch.
-  pub op_li: Vec<WalOp>,
+  op_li: Vec<WalOp>,
+}
+
+impl WalRecord {
+  /// Maximum operation count, aggregate key bytes or aggregate value bytes per batch.
+  pub const COLUMN_LIMIT: usize = DEFAULT_LIMIT;
+
+  /// Validate each flattened column before any mutation can become visible.
+  pub fn new(seq: u64, op_li: Vec<WalOp>) -> FormatResult<Self> {
+    if op_li.len() > DEFAULT_LIMIT {
+      return Err(FormatErr::WalTooLarge);
+    }
+    let mut key_left = DEFAULT_LIMIT;
+    let mut val_left = DEFAULT_LIMIT;
+    for op in &op_li {
+      op.validate()?;
+      key_left = key_left
+        .checked_sub(op.key.len())
+        .ok_or(FormatErr::WalTooLarge)?;
+      val_left = val_left
+        .checked_sub(op.val.len())
+        .ok_or(FormatErr::WalTooLarge)?;
+    }
+    Ok(Self { seq, op_li })
+  }
+
+  /// Operations in their original order, with replay bounds preserved.
+  pub fn op_li(&self) -> &[WalOp] {
+    &self.op_li
+  }
 }
 
 /// Result of replaying a WAL byte stream after restart or failover.
@@ -101,12 +139,7 @@ pub fn decode_wal_stream(raw: &[u8]) -> FormatResult<WalRecovery> {
       return Err(FormatErr::UnsupportedVer(ver));
     }
     let len = u32::from_le_bytes([raw[pos + 6], raw[pos + 7], raw[pos + 8], raw[pos + 9]]) as usize;
-    let expected = u32::from_le_bytes([
-      raw[pos + 10],
-      raw[pos + 11],
-      raw[pos + 12],
-      raw[pos + 13],
-    ]);
+    let expected = u32::from_le_bytes([raw[pos + 10], raw[pos + 11], raw[pos + 12], raw[pos + 13]]);
     let Some(payload_end) = pos
       .checked_add(WAL_HEADER_LEN)
       .and_then(|start| start.checked_add(len))
@@ -125,6 +158,7 @@ pub fn decode_wal_stream(raw: &[u8]) -> FormatResult<WalRecovery> {
     }
     let rec: WalRecord =
       icode::decode(payload).map_err(|e| FormatErr::Codec(format!("{e:?}").into()))?;
+    rec.op_li.iter().try_for_each(WalOp::validate)?;
     record_li.push(rec);
     pos = payload_end;
   }

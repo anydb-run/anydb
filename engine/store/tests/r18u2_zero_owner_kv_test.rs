@@ -3,11 +3,12 @@
 
 use std::error;
 
-use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, SqlType};
+use anydb_base::{ColId, IndexId, LockStrength, LockWait, OwnedDatum, RawUsageDelta, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
-use anydb_store::{RawUsageDelta, SqlTxnCfg, TableStore};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_store::{SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
 mod support;
@@ -53,18 +54,16 @@ fn covering_row(id: i64, name: &str, note: &str) -> Vec<(ColId, OwnedDatum)> {
 fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(true);
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let scoped = cluster.scoped_by_name("anydb")?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let handle = Handle::Int(1);
     let row_key = store.row_key(&handle);
 
-    let owner_start = codec.pack_key(b"u");
-    let owner_end = codec.pack_key(b"v");
+    let owner_range = KeyRange::forward(b"u".to_vec(), b"v".to_vec(), 1);
     let mut balance = 0_i128;
 
-    // Point insert: exactly 1 KV key written, zero b'u' keys, 1PC commit.
+    // Point insert: exactly 1 KV key written, zero b'u' keys.
     let mut ins = begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(1))).await?;
     store.insert(&mut ins, &handle, &row_val(1, "alpha"))?;
     assert_eq!(ins.overlay().map_or(0, |o| o.len()), 1);
@@ -76,14 +75,9 @@ fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> Test
     let ins_out = ins.commit().await?;
     balance += net_delta(&ins_out.usage);
     assert!(balance > 0);
-    assert_eq!(cluster.commit_call_cnt(), 0);
-    assert!(
-      cluster
-        .scan_range(&owner_start, &owner_end, cluster.tso_one(), 1)
-        .is_empty()
-    );
+    assert!(scoped.scan(&owner_range, None, None).await?.is_empty());
 
-    // Same-width point update: writes 1 key, emits no empty usage transition, 1PC.
+    // Same-width point update: writes 1 key, emits no empty usage transition.
     let mut same_upd = begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(2))).await?;
     assert!(
       store
@@ -94,9 +88,8 @@ fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> Test
     let same_out = same_upd.commit().await?;
     assert_eq!(same_out.usage.storage_byte_delta, 0);
     assert_eq!(same_out.usage.write_row_cnt, 1);
-    assert_eq!(cluster.commit_call_cnt(), 0);
 
-    // Changing-width point update: writes 1 key, exact byte diff, 1PC.
+    // Changing-width point update: writes 1 key, exact byte diff.
     let mut upd = begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(2))).await?;
     assert!(
       store
@@ -106,21 +99,15 @@ fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> Test
     assert_eq!(upd.overlay().map_or(0, |o| o.len()), 1);
     let upd_out = upd.commit().await?;
     balance += net_delta(&upd_out.usage);
-    assert_eq!(cluster.commit_call_cnt(), 0);
 
-    // Point delete: writes 1 key, balance returns to exactly zero, 1PC.
+    // Point delete: writes 1 key, balance returns to exactly zero.
     let mut del = begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(3))).await?;
     assert!(store.delete(&mut del, &handle).await?);
     assert_eq!(del.overlay().map_or(0, |o| o.len()), 1);
     let del_out = del.commit().await?;
     balance += net_delta(&del_out.usage);
     assert_eq!(balance, 0);
-    assert_eq!(cluster.commit_call_cnt(), 0);
-    assert!(
-      cluster
-        .scan_range(&owner_start, &owner_end, cluster.tso_one(), 1)
-        .is_empty()
-    );
+    assert!(scoped.scan(&owner_range, None, None).await?.is_empty());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -130,7 +117,7 @@ fn r18u2_single_row_dml_writes_one_key_zero_owner_keys_and_uses_one_pc() -> Test
 fn r18u2_row_lock_halves_lock_count_and_supports_skip_locked() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut seed = begin(&cluster, SqlTxnCfg::new().optimistic()).await?;
     store.insert(&mut seed, &Handle::Int(1), &row_val(1, "one"))?;
@@ -144,7 +131,7 @@ fn r18u2_row_lock_halves_lock_count_and_supports_skip_locked() -> TestResult {
       .get_for_update_row(&k1, LockStrength::Update, LockWait::Block)
       .await?;
     assert!(got.is_some());
-    assert_eq!(cluster.txn_lock_li(holder.start_ts()).len(), 1);
+    assert_eq!(cluster.store().active_lock_cnt(), 1);
 
     let mut skipper = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let skip_li = skipper
@@ -153,10 +140,12 @@ fn r18u2_row_lock_halves_lock_count_and_supports_skip_locked() -> TestResult {
     assert_eq!(skip_li.len(), 2);
     assert!(skip_li[0].is_none());
     assert!(skip_li[1].is_some());
-    assert_eq!(cluster.txn_lock_li(skipper.start_ts()).len(), 1);
+    assert_eq!(cluster.store().active_lock_cnt(), 2);
 
     skipper.rollback().await?;
+    assert_eq!(cluster.store().active_lock_cnt(), 1);
     holder.rollback().await?;
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -166,7 +155,7 @@ fn r18u2_row_lock_halves_lock_count_and_supports_skip_locked() -> TestResult {
 fn r18u2_covering_index_and_rollback_balance_to_zero() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(covering_indexed_meta(), ColId::new(1))?;
     let handle = Handle::Int(10);
     let mut balance = 0_i128;

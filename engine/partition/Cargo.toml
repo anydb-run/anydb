@@ -1,7 +1,7 @@
 [package]
 name = "anydb_partition"
-description = "Declarative partition routing, streaming scans and pruning on TiKV 9"
-keywords = ["database", "postgresql", "partition", "tikv", "streaming"]
+description = "Declarative partition routing, streaming scans and pruning over storage SPI"
+keywords = ["database", "postgresql", "partition", "kv", "streaming"]
 categories = ["database"]
 version = "0.1.2"
 edition.workspace = true
@@ -20,9 +20,9 @@ log.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_engine_spi = { workspace = true, default-features = false }
-anydb_kv.workspace = true
 anydb_tuple.workspace = true
 thiserror.workspace = true
+anydb_kv_spi.workspace = true
 
 [dev-dependencies]
 anydb_store.workspace = true

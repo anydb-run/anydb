@@ -1,26 +1,23 @@
 #![recursion_limit = "256"]
 
-//! r22p6: `compile_dag_plan` recursive `Project` arithmetic inlining and
-//! end-to-end mixed `AVG`/`SUM`/`COUNT`/`MIN`/`MAX` parity with unpushed execution.
+//! r22p6: partial-aggregate splitter and end-to-end mixed
+//! `AVG`/`SUM`/`COUNT`/`MIN`/`MAX` parity with unpushed execution.
 
 use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
-  TierPolicy, TimeoutBudget,
+  ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
-  DagCompileCtx, DataRow, ExecContext, LeafBuilder, PartialAggLayout, PhysExec, ValuesExec,
-  compile_dag_plan, compile_rc,
+  DataRow, ExecContext, LeafBuilder, PartialAggLayout, PartialStateCol, PhysExec, ValuesExec,
+  compile_rc,
 };
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId};
-use anydb_kv::{ExecNode, REQ_TYPE_DAG};
-use anydb_kv_proto::tipb;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, BoundValue, ExprTy, PlanId, PlanIr, PlanNode, PlanRef,
-  ProjectItem, ScanNode, ScanRoute, Slot,
-  opt::{PushdownPlan, ReadStrategy, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  ProjectItem, ScanNode, Slot,
+  opt::{PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
@@ -34,12 +31,12 @@ struct Leaf {
   layout: Option<PartialAggLayout>,
 }
 
-impl LeafBuilder for Leaf {
+impl LeafBuilder<ScopedMemKvStore> for Leaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     if id != self.scan_id {
       return Ok(None);
     }
@@ -58,47 +55,6 @@ fn ty(sql_type: SqlType) -> ExprTy {
   ExprTy {
     sql_type,
     nullable: true,
-  }
-}
-
-fn dec_col(id: u32, name: &str) -> ColumnMeta {
-  let mut col = ColumnMeta::new(ColId::new(id), name, SqlType::Numeric);
-  col.typmod = ((15_i32 << 16) | 2) + 4;
-  col
-}
-
-fn lineitem_table() -> TableMeta {
-  TableMeta {
-    org_id: OrgId::new(1),
-    db_id: DatabaseId::new(2),
-    schema_id: SchemaId::new(3),
-    table_id: TableId::new(1),
-    name: "lineitem".into(),
-    pg_oid: FIRST_USER_OID,
-    phys_table_id: 4096,
-    temporary: false,
-    unlogged: false,
-    replica_identity: ReplicaIdentity::Default,
-    replica_identity_index_id: None,
-    relallfrozen: 0,
-    table_version: 1,
-    identity_col: None,
-    column_li: vec![
-      ColumnMeta::new(ColId::new(1), "l_shipdate", SqlType::Date),
-      ColumnMeta::new(ColId::new(2), "l_returnflag", SqlType::Text),
-      ColumnMeta::new(ColId::new(3), "l_linestatus", SqlType::Text),
-      dec_col(4, "l_quantity"),
-      dec_col(5, "l_extendedprice"),
-      dec_col(6, "l_discount"),
-      dec_col(7, "l_tax"),
-    ],
-    constraint_li: Vec::new(),
-    foreign_key_li: Vec::new(),
-    index_li: Vec::new(),
-    tier_policy: TierPolicy::HOT_ONLY,
-    rls: false,
-    force_rls: false,
-    owner: RoleId::new(1),
   }
 }
 
@@ -129,30 +85,14 @@ fn push_agg_item(
   Ok(plan.push_agg_ref(item)?)
 }
 
-fn collect_col_refs(expr: &tipb::Expr, out: &mut Vec<i64>) {
-  if expr.tp == tipb::ExprType::ColumnRef as i32
-    && expr.val.len() == 8
-    && let Ok(bytes) = expr.val.as_slice().try_into()
-  {
-    let bits = u64::from_be_bytes(bytes) ^ (1_u64 << 63);
-    out.push(bits as i64);
-  }
-  for child in &expr.child_li {
-    collect_col_refs(child, out);
-  }
-}
-
-fn has_sig(expr: &tipb::Expr, sig: tipb::ScalarFuncSig) -> bool {
-  expr.sig == sig as i32 || expr.child_li.iter().any(|child| has_sig(child, sig))
-}
-
 fn run_plan(plan: PlanIr, leaf: Leaf) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
-  let mut exec = compile_rc::<PgDialect, NoSysView, _>(
+  let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(
     Rc::new(plan),
     Rc::new(RefCell::new(leaf)),
   )?;
   let rt = MockRuntime::new()?;
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   rt.block_on(async move {
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -233,7 +173,7 @@ fn build_q1_plan() -> BuiltPlan {
 }
 
 #[test]
-fn q1_dag_compiles_inlined_decimal_ops_against_raw_scan_slots() -> TestResult {
+fn q1_partial_agg_parity_between_unpushed_and_merged_layouts() -> TestResult {
   let (plan, scan_id) = build_q1_plan()?;
   let hints = vec![
     ColumnHint::new(SqlType::Date),
@@ -244,7 +184,7 @@ fn q1_dag_compiles_inlined_decimal_ops_against_raw_scan_slots() -> TestResult {
     ColumnHint::numeric(15, 2),
     ColumnHint::numeric(15, 2),
   ];
-  let mut split = TiKvPushdownSplitter::<PgDialect>::new(
+  let split = PushdownSplitter::<PgDialect>::new(
     plan.as_ref(),
     SplitterCtx {
       col_hint_li: hints,
@@ -256,7 +196,7 @@ fn q1_dag_compiles_inlined_decimal_ops_against_raw_scan_slots() -> TestResult {
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::PartialAgg {
+      ScanPushdown::PartialAgg {
         group_by_li,
         agg_li,
         ..
@@ -266,52 +206,68 @@ fn q1_dag_compiles_inlined_decimal_ops_against_raw_scan_slots() -> TestResult {
     .ok_or("expected PartialAgg")?;
   assert_eq!(partial.0.len(), 2);
   assert_eq!(partial.1.len(), 8);
-  split.output_offset_li = (0..u32::try_from(partial.0.len() + partial.1.len())?).collect();
-  split.read = ReadStrategy::store_batch();
-  let table = lineitem_table();
-  let compiled = compile_dag_plan::<PgDialect>(&plan, &split, DagCompileCtx::new(&table))?;
-  let ExecNode::Aggregation {
-    group_by_li,
-    agg_func_li,
-    child,
-    ..
-  } = &compiled.plan.root
-  else {
-    return Err("expected Aggregation root".into());
+  let layout = PartialAggLayout {
+    out_ty: vec![
+      SqlType::Numeric,
+      SqlType::Numeric,
+      SqlType::Numeric,
+      SqlType::Numeric,
+      SqlType::Uint8,
+      SqlType::Numeric,
+      SqlType::Uint8,
+      SqlType::Numeric,
+      SqlType::Uint8,
+      SqlType::Numeric,
+      SqlType::Uint8,
+      SqlType::Text,
+      SqlType::Text,
+    ],
+    agg_state_li: vec![
+      PartialStateCol {
+        count: 0,
+        sum: 0,
+        variance: None,
+      },
+      PartialStateCol {
+        count: 0,
+        sum: 1,
+        variance: None,
+      },
+      PartialStateCol {
+        count: 0,
+        sum: 2,
+        variance: None,
+      },
+      PartialStateCol {
+        count: 0,
+        sum: 3,
+        variance: None,
+      },
+      PartialStateCol {
+        count: 4,
+        sum: 5,
+        variance: None,
+      },
+      PartialStateCol {
+        count: 6,
+        sum: 7,
+        variance: None,
+      },
+      PartialStateCol {
+        count: 8,
+        sum: 9,
+        variance: None,
+      },
+      PartialStateCol {
+        count: 10,
+        sum: 0,
+        variance: None,
+      },
+    ],
+    group_col_li: vec![11, 12],
+    group_expr_li: Vec::new(),
+    streamed: false,
   };
-  assert!(matches!(child.as_ref(), ExecNode::Selection { .. }));
-  assert_eq!(group_by_li.len(), 2);
-  assert_eq!(agg_func_li.len(), 8);
-
-  // SUM(l_extendedprice * (1 - l_discount)) must reference raw scan slots 4 and 5 (NOT 3 and 4).
-  let mut disc_cols = Vec::new();
-  collect_col_refs(&agg_func_li[2].child_li[0], &mut disc_cols);
-  assert_eq!(disc_cols, vec![4, 5]);
-  assert!(has_sig(
-    &agg_func_li[2].child_li[0],
-    tipb::ScalarFuncSig::MultiplyDecimal
-  ));
-  assert!(has_sig(
-    &agg_func_li[2].child_li[0],
-    tipb::ScalarFuncSig::MinusDecimal
-  ));
-
-  // SUM(l_extendedprice * (1 - l_discount) * (1 + l_tax)) must reference raw scan slots 4, 5, 6.
-  let mut charge_cols = Vec::new();
-  collect_col_refs(&agg_func_li[3].child_li[0], &mut charge_cols);
-  assert_eq!(charge_cols, vec![4, 5, 6]);
-  assert!(has_sig(
-    &agg_func_li[3].child_li[0],
-    tipb::ScalarFuncSig::PlusDecimal
-  ));
-
-  // Wire layout: [sum0, sum1, sum2, sum3, (cnt4,sum4), (cnt5,sum5), (cnt6,sum6), cnt7, flag, status]
-  let layout = compiled.partial_agg.ok_or("expected PartialAggLayout")?;
-  assert_eq!(layout.out_ty.len(), 13);
-  assert_eq!(layout.group_col_li, vec![11, 12]);
-  assert_eq!(layout.agg_state_li[4].count, 4);
-  assert_eq!(layout.agg_state_li[4].sum, 5);
-  assert_eq!(layout.agg_state_li[7].count, 10);
 
   // Verify exact parity between unpushed execution and merged multi-region PartialAgg execution.
   let d = |v: i128, scale: i16| OwnedDatum::Numeric(SqlDecimal::small(v, scale));
@@ -433,7 +389,7 @@ fn q1_dag_compiles_inlined_decimal_ops_against_raw_scan_slots() -> TestResult {
 }
 
 #[test]
-fn dag_compile_rejects_uninlineable_project_agg_operand() -> TestResult {
+fn splitter_keeps_non_pushable_random_agg_local() -> TestResult {
   let mut plan = PlanIr::new();
   plan.col_ref_li.push(ColId::new(1));
   plan.col_ref_li.push(ColId::new(2));
@@ -474,34 +430,13 @@ fn dag_compile_rejects_uninlineable_project_agg_operand() -> TestResult {
     grouping_set_li: Vec::new(),
   })))?;
   let plan = plan.with_root(agg);
-  let table = lineitem_table();
-  let pushdown = PushdownPlan {
-    exec_li: vec![
-      TiKvExec::TableScan {
-        desc: false,
-        primary_col_id_li: Vec::new(),
-      },
-      TiKvExec::PartialAgg {
-        group_by_li: Vec::new(),
-        agg_li: vec![a0],
-        streamed: true,
-      },
-    ],
-    local_li: Vec::new(),
-    read: ReadStrategy::store_batch(),
-    range_li: Vec::new(),
-    paging_size: 0,
-    has_join: false,
-    runtime_filter: None,
-    output_offset_li: vec![0],
-    out_field_li: Vec::new(),
-    primary_col_id_li: Vec::new(),
-    req_type: REQ_TYPE_DAG,
-    scan_route: ScanRoute::HotTiKv,
-    scan_plan_id: Some(scan),
-    scan_table_id: Some(table.table_id),
-  };
-  let err = compile_dag_plan::<PgDialect>(&plan, &pushdown, DagCompileCtx::new(&table));
-  assert!(err.is_err());
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+    .split(plan.root)?;
+  assert!(
+    !split
+      .exec_li
+      .iter()
+      .any(|op| matches!(op, ScanPushdown::PartialAgg { .. }))
+  );
   Ok(())
 }

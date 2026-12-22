@@ -12,12 +12,12 @@ use anydb_exec::{
   DataRow, ExecContext, HashJoinExec, JoinKind, PhysExec, ScalarExpr, ValuesExec, datum_text,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::Runtime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type TestCtx = ExecContext<PgDialect, NoSysView, MockTiKvClient>;
+type TestCtx = ExecContext<PgDialect, NoSysView, ScopedMemKvStore>;
 
 struct TempDir(PathBuf);
 
@@ -39,11 +39,11 @@ impl Drop for TempDir {
   }
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-fn rows(pairs: &[(i64, i64)]) -> Box<PhysExec<MockTiKvClient>> {
+fn rows(pairs: &[(i64, i64)]) -> Box<PhysExec<ScopedMemKvStore>> {
   let row_li: Vec<DataRow> = pairs
     .iter()
     .map(|&(k, v)| vec![OwnedDatum::Int8(k), OwnedDatum::Int8(v)])
@@ -56,7 +56,7 @@ fn build_join(
   build: &[(i64, i64)],
   probe: &[(i64, i64)],
   work_mem: usize,
-) -> PhysExec<MockTiKvClient> {
+) -> PhysExec<ScopedMemKvStore> {
   let join = HashJoinExec::new(
     rows(build),
     rows(probe),

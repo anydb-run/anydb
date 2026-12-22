@@ -9,10 +9,10 @@ mod wal;
 
 pub use block::{
   BlockBuilder, BlockEntry, DEFAULT_BLOCK_SIZE, DataBlock, EntryKind, MAX_BLOCK_SIZE,
-  MIN_BLOCK_SIZE, RESTART_INTERVAL,
+  MIN_BLOCK_SIZE,
 };
 pub use error::{FormatErr, FormatResult};
-pub use filter::{BloomFilter, DEFAULT_BITS_PER_KEY};
+pub use filter::{FilterKind, SMALL_FILTER_KEY_LIMIT, SstFilter};
 pub use manifest::{MANIFEST_MAGIC, Manifest, SstMeta, decode_manifest, encode_manifest};
 pub use sst::{
   BlockHandle, BuiltSst, FOOTER_LEN, FORMAT_VER, IndexEntry, SST_MAGIC, SstBuilder, SstFooter,

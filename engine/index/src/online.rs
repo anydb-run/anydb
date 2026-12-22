@@ -3,17 +3,16 @@
 //! DML maintenance follows the lifecycle exactly: `DeleteOnly` removes entries
 //! without creating them, `WriteOnly` and `WriteReorg` maintain new writes, and
 //! only `Public` is visible to the optimizer. A snapshot backfill writer adds
-//! historical entries in bounded TiKV transactions.
+//! historical entries in bounded KV transactions.
 
 use anydb_base::TimeoutBudget;
-use anydb_catalog::{IndexState, commit_mutation_li_at};
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_catalog::{CatalogMutation, IndexState, commit_txn_mutations};
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
 
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, map_catalog_err},
   key::Handle,
   row::RowView,
   spec::IndexSpec,
@@ -174,20 +173,14 @@ pub fn diff_entry_mutation_li(
   out
 }
 
-/// Writes one bounded backfill batch in a single TiKV transaction.
+/// Writes one bounded backfill batch in a fresh KV transaction.
 ///
-/// `start_ts` must be a fresh transaction start timestamp, never the shared
-/// scan snapshot of several batches: TiKV uses it as the transaction identity
-/// for prewrite, commit and lock resolution. The caller validates the main
-/// rows at that same timestamp, so a concurrent DML committed after it is
-/// detected as a write-write conflict rather than silently overwritten. A
-/// failed transaction must be retried with a new start timestamp. A unique
-/// index adds `Assertion::NotExist` to every put. Two conflicting values for
-/// one key inside a single batch are a unique violation for a unique index and
-/// a caller bug otherwise.
-pub async fn write_reorg_batch<B: KvClient>(
+/// Each batch obtains a fresh transaction via [`KvStore::begin`]. A unique index
+/// attaches `WriteCond::IfAbsent` to every strict-unique put. Two conflicting
+/// values for one key inside a single batch are a unique violation for a unique
+/// index and a caller bug otherwise.
+pub async fn write_reorg_batch<B: KvStore>(
   backend: &B,
-  start_ts: u64,
   mutation_li: &[KvMutation],
   spec: &IndexSpec,
   budget: TimeoutBudget,
@@ -195,37 +188,57 @@ pub async fn write_reorg_batch<B: KvClient>(
   if mutation_li.is_empty() {
     return Ok(0);
   }
-  let dedup_li = dedup_mutation(mutation_li, spec)?;
-  let primary = dedup_li
-    .first()
-    .map(|mutation| mutation.key.clone())
-    .ok_or(Error::InvalidSpec("backfill batch has no key"))?;
-  let write_li: Vec<MutationEntry> = dedup_li
-    .iter()
-    .map(|mutation| -> Result<MutationEntry> {
-      Ok(match &mutation.value {
-        Some(value) => {
-          let entry = MutationEntry::put(&mutation.key, value);
-          if spec.value_is_strict_unique(value)? {
-            entry.with_assertion(Assertion::NotExist)
-          } else {
-            entry
+  let deadline = budget_deadline(budget)?;
+  let txn = backend.begin(deadline).await?;
+  write_reorg_batch_txn(backend, txn, mutation_li, spec, budget).await
+}
+
+/// Writes one bounded backfill batch inside caller-supplied transaction `txn`.
+///
+/// The caller validates the main rows at `txn.start_ts()` before calling this
+/// helper, so a concurrent DML committed after that snapshot is detected as a
+/// write-write conflict rather than silently overwritten. A failed transaction
+/// must be retried with a fresh [`KvStore::begin`].
+pub async fn write_reorg_batch_txn<B: KvStore>(
+  backend: &B,
+  txn: B::Txn,
+  mutation_li: &[KvMutation],
+  spec: &IndexSpec,
+  budget: TimeoutBudget,
+) -> Result<usize> {
+  if mutation_li.is_empty() {
+    let _ = txn.rollback().await;
+    return Ok(0);
+  }
+  let dedup_li = match dedup_mutation(mutation_li, spec) {
+    Ok(li) => li,
+    Err(err) => {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
+  };
+  let mut write_li = Vec::with_capacity(dedup_li.len());
+  for mutation in &dedup_li {
+    let item = match &mutation.value {
+      Some(value) => {
+        let entry = CatalogMutation::put(&mutation.key, value);
+        match spec.value_is_strict_unique(value) {
+          Ok(true) => entry.with_cond(WriteCond::IfAbsent),
+          Ok(false) => entry,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
           }
         }
-        None => MutationEntry::delete(&mutation.key),
-      })
-    })
-    .collect::<Result<_>>()?;
+      }
+      None => CatalogMutation::delete(&mutation.key),
+    };
+    write_li.push(item);
+  }
   let written = write_li.len();
-  commit_mutation_li_at(
-    backend,
-    start_ts,
-    write_li,
-    &primary,
-    budget,
-    crate::INDEX_SOURCE,
-  )
-  .await?;
+  commit_txn_mutations(backend, txn, write_li, budget)
+    .await
+    .map_err(map_catalog_err)?;
   Ok(written)
 }
 

@@ -3,26 +3,59 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_kv_mock::spi::MemKvStore;
+use anydb_kv_mock::spi::{MemKvStore, MockKvCluster};
 use anydb_kv_spi::{
-  CdcOp, CdcSource, CommitMode, HlcTs, KeyRange, KvErr, KvPair, KvStore, KvTxn, TenantUsage,
-  UsageSink, WriteCond, WriteItem, WriteOp,
+  CdcOp, CdcSource, CommitMode, KeyRange, KvErr, KvPair, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  TenantUsage, UsageSink, WriteCond, WriteItem, WriteOp,
 };
-use hio::Runtime;
+use hio::{Runtime, spawn_local};
+use hio_exec::sleep;
+use hlc_clock::{HlcClock, HlcErr, HlcTs, MockWallClock};
 
 #[test]
 fn kv_err_size_and_hlc_ordering() {
   assert!(size_of::<KvErr>() <= 96);
 
   let mut ts = HlcTs::new(100, 0);
-  let t1 = ts.tick(100);
-  let t2 = ts.tick(90);
-  let t3 = ts.merge(HlcTs::new(120, 5), 110);
+  let t1 = ts.tick(100).unwrap();
+  let t2 = ts.tick(90).unwrap();
+  let t3 = ts.merge(HlcTs::new(120, 5), 110).unwrap();
   assert!(t1 < t2);
   assert_eq!(t1, HlcTs::new(100, 1));
   assert_eq!(t2, HlcTs::new(100, 2));
   assert_eq!(t3, HlcTs::new(120, 6));
   assert!(t2 < t3);
+  assert_eq!(
+    ts.merge(HlcTs::new(130, u32::MAX), 110),
+    Err(HlcErr::LogicalOverflow { physical_ms: 130 })
+  );
+  assert_eq!(ts, t3);
+
+  let mut overflow = HlcTs::new(100, u32::MAX);
+  assert_eq!(
+    overflow.tick(100),
+    Err(HlcErr::LogicalOverflow { physical_ms: 100 })
+  );
+  assert_eq!(overflow, HlcTs::new(100, u32::MAX));
+  assert_eq!(overflow.tick(101), Ok(HlcTs::new(101, 0)));
+}
+
+#[test]
+fn hlc_recovery_respects_drift_bound() {
+  let clock = HlcClock::new(MockWallClock::new(100), 10).unwrap();
+  let restored = HlcTs::new(110, 7);
+  let next = clock.observe(restored).unwrap();
+  assert_eq!(next, HlcTs::new(110, 8));
+  assert_eq!(
+    clock.observe(HlcTs::new(111, 0)),
+    Err(HlcErr::ClockDriftExceeded {
+      remote_ms: 111,
+      local_ms: 100,
+      max_drift_ms: 10,
+    })
+  );
+  assert_eq!(clock.last(), next);
+  assert!(clock.now().unwrap() > next);
 }
 
 #[test]
@@ -236,5 +269,230 @@ fn conditional_epoch_2pc_deadline_cdc_and_usage() {
     };
     store.report_usage(sample, None).await.unwrap();
     assert_eq!(store.usage_log(), vec![sample]);
+  });
+}
+
+#[test]
+fn if_present_delete_range_and_lock_lifecycle() {
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let store = MemKvStore::new();
+
+    // IfPresent fails on missing key, succeeds once present.
+    assert_eq!(
+      store
+        .write_batch(
+          &[WriteItem {
+            key: b"missing".to_vec(),
+            op: WriteOp::Put(b"v".to_vec()),
+            cond: WriteCond::IfPresent,
+          }],
+          None,
+        )
+        .await,
+      Err(KvErr::KeyNotFound)
+    );
+    store
+      .write_batch(
+        &[
+          WriteItem {
+            key: b"r:1".to_vec(),
+            op: WriteOp::Put(b"v1".to_vec()),
+            cond: WriteCond::IfAbsent,
+          },
+          WriteItem {
+            key: b"r:2".to_vec(),
+            op: WriteOp::Put(b"v2".to_vec()),
+            cond: WriteCond::IfAbsent,
+          },
+          WriteItem {
+            key: b"r:3".to_vec(),
+            op: WriteOp::Put(b"v3".to_vec()),
+            cond: WriteCond::IfAbsent,
+          },
+          WriteItem {
+            key: b"z:1".to_vec(),
+            op: WriteOp::Put(b"vz".to_vec()),
+            cond: WriteCond::IfAbsent,
+          },
+        ],
+        None,
+      )
+      .await
+      .unwrap();
+
+    let mut tx_up = store.begin(None).await.unwrap();
+    tx_up
+      .put_cond(b"r:1".to_vec(), b"v1-up".to_vec(), WriteCond::IfPresent)
+      .unwrap();
+    tx_up
+      .delete_cond(b"r:3".to_vec(), WriteCond::IfPresent)
+      .unwrap();
+    tx_up.commit(None).await.unwrap();
+    assert_eq!(
+      store.get(b"r:1", None, None).await.unwrap(),
+      Some(b"v1-up".to_vec())
+    );
+    assert_eq!(store.get(b"r:3", None, None).await.unwrap(), None);
+
+    // Shared locks coexist; exclusive lock and writes conflict.
+    let mut tx_s1 = store.begin(None).await.unwrap();
+    let mut tx_s2 = store.begin(None).await.unwrap();
+    tx_s1
+      .lock_keys(&[b"r:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+    tx_s2
+      .lock_keys(&[b"r:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+    assert_eq!(
+      tx_s1
+        .lock_keys(&[b"r:1"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+        .await,
+      Err(KvErr::KeyLocked)
+    );
+    assert_eq!(
+      store
+        .write_batch(
+          &[WriteItem {
+            key: b"r:1".to_vec(),
+            op: WriteOp::Put(b"x".to_vec()),
+            cond: WriteCond::None,
+          }],
+          None,
+        )
+        .await,
+      Err(KvErr::KeyLocked)
+    );
+    tx_s2.unlock_keys(&[b"r:1"]).await.unwrap();
+
+    // Savepoint downgrade simulation: upgrade to exclusive, then unlock + re-acquire shared.
+    tx_s1
+      .lock_keys(&[b"r:1"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+    assert_eq!(
+      tx_s2
+        .lock_keys(&[b"r:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+        .await,
+      Err(KvErr::KeyLocked)
+    );
+    tx_s1.unlock_keys(&[b"r:1"]).await.unwrap();
+    tx_s1
+      .lock_keys(&[b"r:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+    tx_s2
+      .lock_keys(&[b"r:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+
+    // Block policy times out when lock stays held.
+    assert_eq!(
+      tx_s2
+        .lock_keys(
+          &[b"r:1"],
+          LockMode::Exclusive,
+          LockWaitPolicy::Block,
+          Some(Instant::now() + Duration::from_millis(5)),
+        )
+        .await,
+      Err(KvErr::LockTimeout)
+    );
+
+    // Range delete rejects locked range, succeeds once released.
+    assert_eq!(
+      store.delete_range(b"r:", b"s", None).await,
+      Err(KvErr::KeyLocked)
+    );
+    tx_s1.rollback().await.unwrap();
+    tx_s2.rollback().await.unwrap();
+    assert_eq!(store.active_lock_cnt(), 0);
+
+    let removed = store.delete_range(b"r:", b"s", None).await.unwrap();
+    assert_eq!(removed, 2);
+    assert_eq!(store.delete_range(b"r:", b"s", None).await.unwrap(), 0);
+    assert_eq!(
+      store.get(b"z:1", None, None).await.unwrap(),
+      Some(b"vz".to_vec())
+    );
+  });
+}
+
+#[test]
+fn block_wait_unblocks_and_mock_kv_cluster_isolates_keyspaces() {
+  let rt = Runtime::new().unwrap();
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let sys = cluster.scoped_by_name("demo_sys").unwrap();
+    let pg = cluster.scoped_by_name("demo_pg").unwrap();
+
+    // Same logical key across two keyspaces stays isolated.
+    sys
+      .write_batch(
+        &[WriteItem {
+          key: b"k1".to_vec(),
+          op: WriteOp::Put(b"sys-val".to_vec()),
+          cond: WriteCond::IfAbsent,
+        }],
+        None,
+      )
+      .await
+      .unwrap();
+    pg.write_batch(
+      &[WriteItem {
+        key: b"k1".to_vec(),
+        op: WriteOp::Put(b"pg-val".to_vec()),
+        cond: WriteCond::IfAbsent,
+      }],
+      None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+      sys.get(b"k1", None, None).await.unwrap(),
+      Some(b"sys-val".to_vec())
+    );
+    assert_eq!(
+      pg.get(b"k1", None, None).await.unwrap(),
+      Some(b"pg-val".to_vec())
+    );
+    assert_eq!(pg.delete_range(b"", b"", None).await.unwrap(), 1);
+    assert_eq!(pg.get(b"k1", None, None).await.unwrap(), None);
+    assert_eq!(
+      sys.get(b"k1", None, None).await.unwrap(),
+      Some(b"sys-val".to_vec())
+    );
+
+    let pg_cdc = pg.poll_cdc(HlcTs::ZERO, 10, None).await.unwrap();
+    assert_eq!(pg_cdc.len(), 2);
+    assert_eq!(pg_cdc[0].key, b"k1");
+    assert_eq!(pg_cdc[1].op, CdcOp::Delete);
+
+    // Concurrent Block waiter succeeds once holder unlocks.
+    let mut holder = sys.begin(None).await.unwrap();
+    holder
+      .lock_keys(&[b"k1"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await
+      .unwrap();
+    let sys_waiter = sys.clone();
+    let waiter_task = spawn_local(async move {
+      let mut waiter = sys_waiter.begin(None).await.unwrap();
+      waiter
+        .lock_keys(
+          &[b"k1"],
+          LockMode::Exclusive,
+          LockWaitPolicy::Block,
+          Some(Instant::now() + Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+      waiter.commit(None).await.unwrap();
+    });
+    sleep(Duration::from_millis(5)).await;
+    holder.rollback().await.unwrap();
+    waiter_task.await.unwrap();
   });
 }

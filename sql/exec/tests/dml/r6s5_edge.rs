@@ -1,8 +1,8 @@
 mod r6s5_edge_test {
-  use std::time::Duration;
+  use std::time::{Duration, Instant};
 
   use anydb_base::LockWait;
-  use hio::sync::AbortSource;
+  use hio_sync::AbortSource;
 
   use super::*;
 
@@ -42,8 +42,7 @@ mod r6s5_edge_test {
   }
 
   fn reject_check_on_id_host(meta: TableMeta, bad_id: i64) -> TestDmlHost {
-    TestDmlHost::new(meta)
-      .on_validate_check(move |_, row, _| Ok(row.first() != Some(&int(bad_id))))
+    TestDmlHost::new(meta).on_validate_check(move |_, row, _| Ok(row.first() != Some(&int(bad_id))))
   }
 
   fn dual_partition_host(
@@ -71,7 +70,7 @@ mod r6s5_edge_test {
     let rt = MockRuntime::new()?;
     rt.block_on(async {
       // Case 1: row 1 fails CHECK while row 3 has 23505; CHECK must win.
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let meta = two_unique_meta();
       let store = TableStore::new(meta.clone(), ColId::new(1))?;
       let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -103,7 +102,7 @@ mod r6s5_edge_test {
       )?;
       let mut host = reject_check_on_id_host(meta.clone(), 2);
       let mut ctx =
-        ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
       let err = exec
         .next_chunk_with_host(&mut ctx, &mut host)
         .await
@@ -159,7 +158,7 @@ mod r6s5_edge_test {
     let rt = MockRuntime::new()?;
     rt.block_on(async {
       for nulls_not_distinct in [false, true] {
-        let cluster = MockCluster::new();
+        let cluster = MockKvCluster::new();
         let mut meta = two_unique_meta();
         meta.index_li[0].nulls_not_distinct = nulls_not_distinct;
         let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -174,7 +173,7 @@ mod r6s5_edge_test {
         let mut exec = InsertExec::new(store, Rc::clone(&txn), input, three_col_cfg())?;
         let mut host = BaseHost::new(meta);
         let mut ctx =
-          ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+          ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
         let res = exec.next_chunk_with_host(&mut ctx, &mut host).await;
         if nulls_not_distinct {
           let err = res.expect_err("NULLS NOT DISTINCT must reject second NULL");
@@ -196,7 +195,7 @@ mod r6s5_edge_test {
     let rt = MockRuntime::new()?;
     rt.block_on(async {
       // Read Committed pessimistic batch sees a concurrent late commit.
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let meta = two_unique_meta();
       let store = TableStore::new(meta.clone(), ColId::new(1))?;
       let mut reader = begin(
@@ -236,7 +235,7 @@ mod r6s5_edge_test {
       )?;
       let mut host = BaseHost::new(meta.clone());
       let mut ctx =
-        ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
       let err = exec
         .next_chunk_with_host(&mut ctx, &mut host)
         .await
@@ -262,7 +261,7 @@ mod r6s5_edge_test {
         three_col_cfg(),
       )?;
       let mut ctx_cancel =
-        ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
           .with_abort(abort.token());
       let cancel_err = exec_cancel
         .next_chunk_with_host(&mut ctx_cancel, &mut host)
@@ -296,7 +295,7 @@ mod r6s5_edge_test {
         input_lock,
         three_col_cfg(),
       )?;
-      let mut ctx_lock = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(
+      let mut ctx_lock = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
         TimeoutBudget::new(None, None, Some(Instant::now() + Duration::from_millis(5))),
       );
       let lock_err = exec_lock
@@ -358,7 +357,7 @@ mod r6s5_edge_test {
   fn r6s5_partitioned_cross_partition_and_fallback_semantics() -> TestResult {
     let rt = MockRuntime::new()?;
     rt.block_on(async {
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let mut even_meta = two_unique_meta();
       even_meta.phys_table_id = 2001;
       let mut odd_meta = two_unique_meta();
@@ -383,7 +382,7 @@ mod r6s5_edge_test {
       )?;
       let mut host = dual_partition_host(parent_meta.clone(), even_meta, odd_meta);
       let mut ctx =
-        ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
       while exec
         .next_chunk_with_host(&mut ctx, &mut host)
         .await?

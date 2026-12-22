@@ -384,8 +384,7 @@ fn visit_plan_node(
 /// an enclosing row.
 ///
 /// An `INSERT`, `UPDATE`, `DELETE` or `MERGE` clause binds its target columns
-/// as depth-1 `OuterRef`s, so such a subquery must run per locked row instead
-/// of being pre-evaluated once by [`crate::CompiledDag`]'s subquery wrapper.
+/// as depth-1 `OuterRef`s, so such a subquery must run per locked row.
 pub fn dml_correlated_subquery_li(plan: &PlanRef<'_>, root: PlanId) -> Vec<SubqueryRef> {
   let mut out = Vec::new();
   let mut visited = HashSet::default();

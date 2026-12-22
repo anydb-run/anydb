@@ -1,17 +1,19 @@
 //! Structured table-store errors with their PostgreSQL SQLSTATE mapping.
 
 use core::result;
-use std::io;
+use std::{io, time::Instant};
 
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TimeoutKind,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TSO_LOGICAL_BIT, TimeoutBudget,
+  TimeoutKind, Tso, tso_physical_ms,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 use anydb_tuple::Error as TupleError;
+use hlc_clock::HlcTs;
 use thiserror::Error;
 
 /// `savepoint_does_not_exist`.
@@ -38,7 +40,7 @@ pub type Result<T> = result::Result<T, Error>;
 pub enum Error {
   /// The storage layer failed.
   #[error(transparent)]
-  Kv(#[from] KvError),
+  Kv(#[from] KvErr),
 
   /// A shared base-layer failure.
   #[error(transparent)]
@@ -116,7 +118,7 @@ impl Error {
   /// PostgreSQL SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(error) => error.sqlstate(),
+      Self::Kv(error) => CatalogError::Kv(error.clone()).sqlstate(),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Base(err) => err.sqlstate(),
       Self::Catalog(err) => err.sqlstate(),
@@ -151,9 +153,9 @@ impl Error {
     match self {
       Self::Timeout(kind) => Some(*kind),
       Self::Base(BaseError::Timeout(kind)) => Some(*kind),
-      Self::Kv(err) => err.timeout_kind(),
+      Self::Kv(err) => CatalogError::Kv(err.clone()).timeout_kind(),
       Self::Catalog(err) => err.timeout_kind(),
-      Self::Index(IndexError::Kv(err)) => err.timeout_kind(),
+      Self::Index(IndexError::Kv(err)) => CatalogError::Kv(err.clone()).timeout_kind(),
       Self::Index(IndexError::Catalog(err)) => err.timeout_kind(),
       _ => None,
     }
@@ -174,11 +176,43 @@ impl Error {
       {
         true
       }
-      Self::Kv(err) => err.is_retryable(),
+      Self::Kv(err) => CatalogError::Kv(err.clone()).is_retryable(),
       Self::Catalog(err) => err.is_retryable(),
-      Self::Index(IndexError::Kv(err)) => err.is_retryable(),
+      Self::Index(IndexError::Kv(err)) => CatalogError::Kv(err.clone()).is_retryable(),
       Self::Index(IndexError::Catalog(err)) => err.is_retryable(),
       _ => false,
     }
   }
+}
+
+/// Bitmask extracting the 18-bit logical counter from a [`Tso`].
+const TSO_LOGICAL_MASK: u64 = (1_u64 << TSO_LOGICAL_BIT) - 1;
+
+/// Checks `budget` against the current instant and returns its effective deadline.
+#[inline]
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
+  budget.check(Instant::now())?;
+  Ok(budget.effective_deadline())
+}
+
+/// Projects an [`HlcTs`] into a raw 64-bit TSO watermark.
+#[inline]
+pub(crate) fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
+  Tso::compose(ts.physical_ms, u64::from(ts.logical))
+    .map(Tso::get)
+    .map_err(Error::from)
+}
+
+/// Converts a raw 64-bit TSO watermark into an [`HlcTs`].
+#[inline]
+pub(crate) const fn tso_to_hlc_u64(raw: u64) -> HlcTs {
+  HlcTs::new(tso_physical_ms(raw), (raw & TSO_LOGICAL_MASK) as u32)
+}
+
+/// Error returned when a transaction outcome is uncertain after a commit interruption.
+#[inline]
+pub(crate) fn undetermined_err() -> Error {
+  Error::Kv(KvErr::Unavailable(
+    "transaction outcome undetermined after commit disconnect".into(),
+  ))
 }

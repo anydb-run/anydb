@@ -20,13 +20,16 @@ use std::{
   time::Duration,
 };
 
-use anydb::{AnyDbConfig, PgOrgAuth};
 use anydb_base::TimeoutBudget;
-use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_net::{Shutdown, TlsAcceptorSlot};
+use anydb_pg_engine::PgOrgAuth;
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, ServerCfg};
-use hio::{Runtime, current_net_core, spawn_local, time::sleep};
+use anydb_runtime::AnyDbConfig;
+use hio::{Runtime, current_net_core, spawn_local};
+use hio_conn::{TlsMode, TlsSource};
+use hio_exec::sleep;
 use test_support::TestError;
 
 type TestResult = Result<(), TestError>;
@@ -300,7 +303,7 @@ async fn psql_script(
 async fn start_server(
   tls: TlsMode,
 ) -> Result<(u16, Shutdown, test_support::MockInstance), TestError> {
-  let (instance, cluster) = test_support::new_instance(AnyDbConfig::default()).await?;
+  let (instance, _cluster) = test_support::new_instance(AnyDbConfig::default()).await?;
   let engine = instance.engine_handle();
   let org_id = engine
     .probe()
@@ -342,7 +345,7 @@ async fn start_server(
     test_support::hook(Rc::clone(&engine)),
   )
   .map_err(|err| err.to_string())?;
-  let opener = test_support::opener(engine, cluster);
+  let opener = test_support::opener(engine)?;
   spawn_local(async move {
     server.run(listener, server_stop, opener).await.ok();
   });

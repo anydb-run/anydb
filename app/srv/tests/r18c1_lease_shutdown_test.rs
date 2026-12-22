@@ -18,7 +18,9 @@ use anydb_srv::{
   server::{LeaseAuth, serve_instance, spawn_lease_renew_task},
 };
 use clap_args::clap::Command;
-use hio::{Runtime, spawn_local, sync::AbortToken, time::sleep};
+use hio::{Runtime, spawn_local};
+use hio_exec::sleep;
+use hio_sync::AbortToken;
 
 use crate::support::{MockEngine, NoModuleListener, hook, new_instance, opener};
 
@@ -95,11 +97,7 @@ fn serve_instance_shutdown_releases_conn_lease_slices() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
     let pg_addr = free_addr()?;
-    let port: u16 = pg_addr
-      .rsplit(':')
-      .next()
-      .ok_or("missing port")?
-      .parse()?;
+    let port: u16 = pg_addr.rsplit(':').next().ok_or("missing port")?.parse()?;
     let matches = config::configure_cmd(Command::new("anydbd")).try_get_matches_from([
       "anydbd",
       "--pg-plain-listen",
@@ -157,7 +155,10 @@ fn serve_instance_shutdown_releases_conn_lease_slices() -> TestResult {
       .kv
       .get_raw(&key, TimeoutBudget::empty())
       .await?;
-    assert!(raw_before.is_some(), "node-level slice must exist while held");
+    assert!(
+      raw_before.is_some(),
+      "node-level slice must exist while held"
+    );
     let slice_before = ConnLeaseSlice::decode(&raw_before.expect("present"))?;
     assert_eq!(slice_before.node_id, node_id);
     assert_eq!(slice_before.expires_at_ms, u64::MAX);

@@ -13,12 +13,13 @@ use anydb_base::{
   TimeoutBudget, parse_array_text,
 };
 use anydb_engine_spi::{
-  PluginAbort, PluginErr, PluginFuncDef, PluginHost, PluginRegistryView, PluginScope, plugin_err,
+  PluginAbort, PluginErr, PluginFuncDef, PluginHost, PluginRegistryView, PluginScope,
+  PluginSqlResult, Result as PluginResult, plugin_err,
 };
 use anydb_expr::{
   EvalCtx, EvalEffect, EvalPolicy, ExprId, ExprIr, ExprNode, RegexStore, cast_datum_mod, eval_row,
 };
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::{BoundValue, PlanIr, PlanRef, Slot};
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use bigdecimal::BigDecimal;
@@ -32,17 +33,6 @@ use crate::{
   error::{Error, Result, SysViewError},
   scan::SysScanRegistry,
 };
-
-/// Result payload of one plugin `SPI_execute` call.
-pub type PluginSqlResult = anydb_engine_spi::PluginSqlResult;
-
-/// Fallible plugin result.
-pub type PluginResult<T> = anydb_engine_spi::Result<T>;
-
-/// Builds the plugin diagnostic reported by a host without an SPI sink.
-pub fn plugin_feature_not_supported(message: &str) -> PluginErr {
-  plugin_err(SQLSTATE_FEATURE_NOT_SUPPORTED, message)
-}
 
 include!("eval/host.rs");
 

@@ -279,17 +279,6 @@ pub fn write_time_tz(out: &mut impl fmt::Write, micro: i64, offset_sec: i32) -> 
   Ok(())
 }
 
-/// Writes `raw` as lowercase PostgreSQL hex `bytea` text (`\x<hex>`).
-pub fn write_hex_bytea(raw: &[u8], out: &mut Vec<u8>) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  out.reserve(2 + raw.len().saturating_mul(2));
-  out.extend_from_slice(b"\\x");
-  for &byte in raw {
-    out.push(HEX[usize::from(byte >> 4)]);
-    out.push(HEX[usize::from(byte & 0x0f)]);
-  }
-}
-
 /// A borrowed scalar value.
 ///
 /// Text and byte strings borrow from the record buffer, so decoding a row

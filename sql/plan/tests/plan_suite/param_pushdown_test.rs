@@ -4,7 +4,6 @@ use core::str::FromStr;
 use std::error::Error;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
-use anydb_copr::compile_expr_ir;
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprNode, ParamValue, SchemaHint, is_tikv_pushable,
 };
@@ -48,7 +47,6 @@ fn bound_literal_slot_is_inlined_for_pushdown() -> Result<(), Box<dyn Error>> {
   let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &value_li);
   let ir = plan.expr_ir();
   assert!(!is_tikv_pushable(&ir, eq, &hint, EvalPolicy::PG).is_local());
-  compile_expr_ir(&ir, eq, &hint, EvalPolicy::PG)?;
   Ok(())
 }
 

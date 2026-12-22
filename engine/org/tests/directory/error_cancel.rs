@@ -16,11 +16,11 @@ use anydb_base::{
   EngineKind, Error as BaseError, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutKind,
 };
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv::KvError;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, DEFAULT_NEG_CACHE_TTL_MS, Error as OrgError,
-  LeaseReq, OrgCache, OrgLoader, OrgPlane, OrgSnapshot, TiKvOrgStore, worker_node_id,
+  LeaseReq, OrgCache, OrgLoader, OrgPlane, OrgSnapshot, OrgStore, worker_node_id,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -244,9 +244,15 @@ fn org_error_classification_matrix() {
     ),
     (OrgError::Canceled, "57014", false, None),
     (OrgError::Conflict { attempt: 3 }, "40001", true, None),
-    (OrgError::Kv(KvError::Conflict), "40001", true, None),
+    (OrgError::Kv(KvErr::Conflict), "40001", true, None),
     (
-      OrgError::Kv(KvError::Timeout(TimeoutKind::Statement)),
+      OrgError::Kv(KvErr::LockTimeout),
+      TimeoutKind::Lock.sqlstate(),
+      false,
+      Some(TimeoutKind::Lock),
+    ),
+    (
+      OrgError::Base(BaseError::Timeout(TimeoutKind::Statement)),
       TimeoutKind::Statement.sqlstate(),
       false,
       Some(TimeoutKind::Statement),
@@ -318,7 +324,7 @@ fn org_error_maps_onto_the_protocol_neutral_error() {
     BaseError::Conflict
   ));
   assert!(matches!(
-    OrgError::Kv(KvError::Conflict).to_base(),
+    OrgError::Kv(KvErr::Conflict).to_base(),
     BaseError::Conflict
   ));
 }
@@ -364,11 +370,8 @@ fn worker_node_id_keeps_each_worker_core_distinct() -> TestResult {
   }
   assert!(worker_node_id(u32::MAX, u32::MAX).is_none());
   assert_eq!(worker_node_id(1, 0), worker_node_id(1, 0));
-  let cluster = MockCluster::new();
-  let store = TiKvOrgStore::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ));
+  let cluster = MockKvCluster::new();
+  let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
   assert!(matches!(
     OrgPlane::with_node(
       4,

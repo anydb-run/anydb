@@ -3,14 +3,14 @@
 use anydb_base::{ColId, IndexId, LockStrength, PrivFlag, SqlType, TableId, TierPolicy};
 use anydb_expr::ExprId;
 use anydb_gen::{
-  CopCache, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
-  ReplicaReadMode, RpcStat, RuntimeExplain, ScanDetail, TiKvDag, TiKvOperator, explain,
+  ExecStat, ExplainOption, LockResolver, NamedExplain, NodeStat, Paging, RelationName, ReplicaRead,
+  ReplicaReadMode, RuntimeExplain, ScanCache, ScanDetail, ScanExplain, ScanOperator, explain,
 };
 use anydb_plan::{
   ConflictAction, JoinNode, PlanId, PlanIr, PlanNode, ScanNode,
   opt::{
-    DagRuntimeStat, JoinKindPlan, PlanCost, ReplicaRead as PlanReplicaRead, SplitterCtx,
-    TiKvPushdownSplitter,
+    JoinKindPlan, PlanCost, PushdownSplitter, ReplicaRead as PlanReplicaRead, ScanRuntimeStat,
+    SplitterCtx,
   },
 };
 use anydb_sql_dialect::PgDialect;
@@ -195,48 +195,48 @@ fn explain_without_analyze_has_no_actual_field() {
 }
 
 #[test]
-fn tikv_dag_is_attached_and_rendered() {
+fn scan_pushdown_is_attached_and_rendered() {
   let plan = sample_plan();
   let plan_ref = plan.as_ref();
-  let mut dag = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+  let mut scan = PushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
     .split(plan_ref.root)
     .map_or_else(
-      |_| TiKvDag::default(),
-      |push| TiKvDag::from_pushdown(&push, None),
+      |_| ScanExplain::default(),
+      |push| ScanExplain::from_pushdown(&push, None),
     );
-  dag
+  scan
     .operator_li
-    .push(TiKvOperator::new("TypeTopN").with_detail("partition_by", "org_id"));
-  dag.region_cnt = 3;
-  dag.bucket_cnt = 12;
-  dag.bucket_ver = 9;
-  dag.cop_cache = CopCache {
+    .push(ScanOperator::new("TypeTopN").with_detail("partition_by", "org_id"));
+  scan.region_cnt = 3;
+  scan.bucket_cnt = 12;
+  scan.bucket_ver = 9;
+  scan.scan_cache = ScanCache {
     hit: 5,
     miss: 1,
-    ..CopCache::default()
+    ..ScanCache::default()
   };
-  dag.replica_read = ReplicaRead {
+  scan.replica_read = ReplicaRead {
     mode: ReplicaReadMode::Mixed,
     busy_threshold_ms: 2,
     follower_read: 4,
     leader_read: 4,
   };
-  dag.rc_check_ts = 4_200;
-  dag.paging = Paging {
+  scan.rc_check_ts = 4_200;
+  scan.paging = Paging {
     round: 2,
     first_batch_row: 1024,
     max_batch_row: 4096,
   };
-  dag.scan_detail = ScanDetail {
-    rocksdb_block_cache_hit_count: 8,
+  scan.scan_detail = ScanDetail {
+    block_cache_hit_cnt: 8,
     processed_version_cnt: 64,
     ..ScanDetail::default()
   };
-  dag.lock_resolver = LockResolver {
+  scan.lock_resolver = LockResolver {
     resolve_lock_ms: 3,
     resolved_lock_cnt: 1,
   };
-  dag.rpc = RpcStat {
+  scan.exec = ExecStat {
     request_cnt: 2,
     total_ms: 5,
     process_ms: 4,
@@ -244,27 +244,27 @@ fn tikv_dag_is_attached_and_rendered() {
   };
   let text = explain(
     &plan_ref,
-    &explain_option(&[("analyze", "true"), ("tikv", "true"), ("format", "json")]),
+    &explain_option(&[("analyze", "true"), ("scan", "true"), ("format", "json")]),
     &(),
     &(),
-    Some(&dag),
+    Some(&scan),
   )
-  .expect("tikv explain");
+  .expect("scan explain");
   let value: sonic_rs::Value = sonic_rs::from_str(&text).expect("valid json");
   let plan_json = value
     .as_array()
     .and_then(|entry_li| entry_li.first())
     .and_then(|entry| entry.get("Plan"))
     .expect("plan");
-  let dag_json = plan_json.get("TiKvCoprocessorDAG").expect("dag");
-  assert!(dag_json.get("Operators").is_some());
-  assert!(text.contains("TiKvCoprocessorDAG"));
+  let scan_json = plan_json.get("ScanPushdown").expect("scan pushdown");
+  assert!(scan_json.get("Operators").is_some());
+  assert!(text.contains("ScanPushdown"));
   assert!(text.contains("TableScan"));
   assert!(text.contains("partition_by"));
-  assert!(text.contains("rocksdb_block_cache_hit_count"));
+  assert!(text.contains("block_cache_hit_cnt"));
   assert!(text.contains("processed_versions"));
   assert!(text.contains("LockResolver"));
-  assert!(text.contains("ExecDetailsV2"));
+  assert!(text.contains("ExecStats"));
 }
 
 #[test]
@@ -373,7 +373,7 @@ fn summary_off_suppresses_planning_and_execution_time() {
 }
 
 #[test]
-fn tikv_dag_is_bottom_up_and_range_is_real() {
+fn scan_pushdown_is_bottom_up_and_range_is_real() {
   use anydb_expr::{BinaryOp, ExprNode};
   use anydb_plan::ExprTy;
   let mut plan = PlanIr::new();
@@ -422,13 +422,13 @@ fn tikv_dag_is_bottom_up_and_range_is_real() {
     .expect("scan");
   let plan = plan.with_root(scan);
   let plan_ref = plan.as_ref();
-  let push = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+  let push = PushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
     .split(plan.root())
     .expect("split");
-  let dag = TiKvDag::from_pushdown(&push, None);
-  let op_li: Vec<&str> = dag.operator_li.iter().map(|op| op.op.as_str()).collect();
+  let scan = ScanExplain::from_pushdown(&push, None);
+  let op_li: Vec<&str> = scan.operator_li.iter().map(|op| op.op.as_str()).collect();
   assert_eq!(op_li, ["TableScan", "Selection"]);
-  let range = dag.range_li.first().expect("range");
+  let range = scan.range_li.first().expect("range");
   assert_ne!(range.start_key, "00");
   assert_ne!(range.end_key, "ff");
   assert_ne!(range.start_key, range.end_key);
@@ -663,7 +663,7 @@ fn iterative_explain_renders_max_allowed_depth_and_sibling_reuse() {
 }
 
 #[test]
-fn dag_maps_read_strategy_and_tikv_exec_detail() {
+fn scan_explain_maps_read_strategy_and_exec_detail() {
   let mut plan = PlanIr::new();
   let node = plan
     .push_node(PlanNode::Scan(Box::new(ScanNode {
@@ -686,22 +686,22 @@ fn dag_maps_read_strategy_and_tikv_exec_detail() {
     paging_size: 128,
     ..SplitterCtx::default()
   };
-  let push = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, ctx)
+  let push = PushdownSplitter::<PgDialect>::new(plan_ref, ctx)
     .split(plan.root())
     .expect("split");
-  let stat = DagRuntimeStat {
+  let stat = ScanRuntimeStat {
     region_cnt: 3,
-    tikv_cpu_us: 77,
+    cpu_us: 77,
     rc_check_ts: 4_200,
-    ..DagRuntimeStat::default()
+    ..ScanRuntimeStat::default()
   };
-  let dag = TiKvDag::from_pushdown(&push, Some(&stat));
-  assert_eq!(dag.replica_read.mode, ReplicaReadMode::Follower);
-  assert_eq!(dag.replica_read.busy_threshold_ms, 5);
-  assert_eq!(dag.rc_check_ts, 4_200);
-  assert_eq!(dag.rpc.cpu_us, 77);
-  assert_eq!(dag.paging.first_batch_row, 128);
-  assert_eq!(dag.paging.max_batch_row, 128);
+  let scan = ScanExplain::from_pushdown(&push, Some(&stat));
+  assert_eq!(scan.replica_read.mode, ReplicaReadMode::Follower);
+  assert_eq!(scan.replica_read.busy_threshold_ms, 5);
+  assert_eq!(scan.rc_check_ts, 4_200);
+  assert_eq!(scan.exec.cpu_us, 77);
+  assert_eq!(scan.paging.first_batch_row, 128);
+  assert_eq!(scan.paging.max_batch_row, 128);
 }
 
 #[test]

@@ -16,14 +16,12 @@ use anydb_base::{
   TimeoutKind, now_us,
 };
 use anydb_expr::{EvalEffect, EvalPolicy};
-use anydb_kv::{KvClient, RpcUsage, TiKvClient};
-use anydb_plan::opt::DagRuntimeStat;
+use anydb_kv_spi::KvStore;
+use anydb_plan::opt::ScanRuntimeStat;
 use anydb_sql_dialect::{DivByZeroMode, NoSysView, OverflowMode, PgDialect, SqlDialect};
-use hio::{
-  Either,
-  sync::{AbortFut, AbortToken},
-  time::{Sleep, sleep_until, timeout_at},
-};
+use hio::Either;
+use hio_exec::{Sleep, sleep_until, timeout_at};
+use hio_sync::{AbortFut, AbortToken};
 
 use crate::{
   checkpoint::{AmbientState, SyncCheckpoint, tick_due},
@@ -38,16 +36,22 @@ use crate::{
 /// Shared session sequence state of one KV backend.
 pub type SequenceStateCell<B> = Rc<RefCell<SequenceState<B>>>;
 
+/// Whether a KV request carries an internal maintenance tag.
+#[inline]
+pub fn is_internal_request_source(request_source: Option<&str>) -> bool {
+  request_source.is_some_and(|source| source.starts_with("internal_"))
+}
+
 /// One org-database usage bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageDelta {
-  /// Committed rows read from TiKV.
+  /// Committed rows read from storage.
   pub read_row_cnt: u64,
-  /// Keys scanned or written by TiKV.
+  /// Keys scanned or written in storage.
   pub processed_key_cnt: u64,
-  /// Bytes read from TiKV.
+  /// Bytes read from storage.
   pub processed_byte_cnt: u64,
-  /// Bytes written to TiKV.
+  /// Bytes written to storage.
   pub write_byte_cnt: u64,
 }
 
@@ -90,27 +94,12 @@ impl UsageAccumulator {
     Self::default()
   }
 
-  /// Folds one TiKV response, skipping internal statistics traffic.
-  pub fn record_rpc(&mut self, usage: RpcUsage, request_source: Option<&str>) {
-    if anydb_kv::is_internal(request_source) {
+  /// Folds one storage usage sample, skipping internal maintenance traffic.
+  pub fn record_usage(&mut self, usage: UsageDelta, request_source: Option<&str>) {
+    if is_internal_request_source(request_source) {
       return;
     }
-    self.pending.read_row_cnt = self
-      .pending
-      .read_row_cnt
-      .saturating_add(usage.read_row_cnt);
-    self.pending.processed_key_cnt = self
-      .pending
-      .processed_key_cnt
-      .saturating_add(usage.processed_key_cnt);
-    self.pending.processed_byte_cnt = self
-      .pending
-      .processed_byte_cnt
-      .saturating_add(usage.processed_byte_cnt);
-    self.pending.write_byte_cnt = self
-      .pending
-      .write_byte_cnt
-      .saturating_add(usage.write_byte_cnt);
+    self.pending.add(usage);
   }
 
   /// Commits the pending slice into the inline org-database slot.
@@ -165,10 +154,9 @@ pub const fn dialect_policy<D: SqlDialect>() -> EvalPolicy {
 
 /// Pull-time state shared by every executor of one statement.
 ///
-/// The backend defaults to [`TiKvClient`] so the protocol engines keep their
-/// existing spelling, while a test or an embedded deployment can bind the
-/// whole pipeline to another [`KvClient`] without a virtual call.
-pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClient> {
+/// The backend parameter `B` binds the whole pipeline statically to one [`KvStore`]
+/// without virtual calls.
+pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvStore> {
   /// Deadlines of the running statement, transaction and lock wait.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation source of the session.
@@ -201,8 +189,8 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   pub query_tracker: MemTracker,
   /// Optional cross-core scheduler client shared by analytic operators.
   pub parallel: Option<Rc<ParallelClient>>,
-  /// Shared sink for the TiKV DAG runtime counters of the last execution.
-  pub dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  /// Shared sink for the scan runtime counters of the last execution.
+  pub scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
   /// Dialect expression policy resolved from the compile-time constants.
   policy: EvalPolicy,
   /// Optional system-view host for system functions and `::regclass`.
@@ -219,14 +207,14 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   ambient: Rc<AmbientState>,
 }
 
-impl ExecContext<PgDialect, NoSysView> {
+impl<B: KvStore> ExecContext<PgDialect, NoSysView, B> {
   /// Builds a PostgreSQL context with no deadline and OLTP scheduling.
   pub fn new(budget: TimeoutBudget) -> Self {
     Self::new_in(budget)
   }
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
+impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ExecContext<D, P, B> {
   /// Builds a context for an explicit dialect and provider.
   pub fn new_in(budget: TimeoutBudget) -> Self {
     let ambient = AmbientState::new(budget, None);
@@ -247,7 +235,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       spill_work_mem: 0,
       query_tracker: MemTracker::new(MemLevel::Query, usize::MAX),
       parallel: None,
-      dag_stat: None,
+      scan_stat: None,
       policy: dialect_policy::<D>(),
       sys_host: None,
       effect: None,
@@ -385,9 +373,9 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
     MemTracker::new(MemLevel::Query, limit)
   }
 
-  /// Attaches the shared DAG runtime counter sink.
-  pub fn with_dag_stat(mut self, dag_stat: Rc<RefCell<DagRuntimeStat>>) -> Self {
-    self.dag_stat = Some(dag_stat);
+  /// Attaches the shared scan runtime counter sink.
+  pub fn with_scan_stat(mut self, scan_stat: Rc<RefCell<ScanRuntimeStat>>) -> Self {
+    self.scan_stat = Some(scan_stat);
     self
   }
 

@@ -24,20 +24,18 @@ ktls = ["hio/ktls"]
 anydb_base.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 hio = { workspace = true, default-features = false, features = [
-  "tcp",
-  "uds",
-  "dns",
-  "signal",
-  "chan",
-  "sync",
-  "mesh",
-  "tls",
-  "cert",
+  "conn",
   "ext",
   "idle"
 ] }
+hio_buf.workspace = true
 hio_cert.workspace = true
+hio_chan = { version = "0.2.2", features = ["rt"] }
+hio_conn = "0.1.0"
+hio_slab = "0.2.1"
+hio_sync.workspace = true
 hio_tls.workspace = true
+hio_trait.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
 log.workspace = true
@@ -46,6 +44,7 @@ thiserror.workspace = true
 [dev-dependencies]
 ctor.workspace = true
 hio = { workspace = true, features = ["idle"] }
+hio_exec = "0.2.3"
 log_init.workspace = true
 rcgen = { workspace = true, default-features = false, features = ["ring"] }
 rustls = { workspace = true, default-features = false, features = [

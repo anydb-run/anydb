@@ -84,10 +84,6 @@ pub enum Error {
   #[error("invalid memcomparable padding marker {0:#04x}")]
   KeyPadding(u8),
 
-  /// A datum carries [`crate::KeyDatum::Min`] before the last position.
-  #[error("KeyDatum::Min must be the last datum of a composite key")]
-  MinNotLast,
-
   /// A logical key is too short for the requested field.
   #[error("logical key is too short while decoding {0}")]
   ShortKey(&'static str),
@@ -159,8 +155,7 @@ impl Error {
       | Self::VarInt
       | Self::Decimal
       | Self::Json
-      | Self::KeyPadding(_)
-      | Self::MinNotLast => SQLSTATE_DATA_EXCEPTION,
+      | Self::KeyPadding(_) => SQLSTATE_DATA_EXCEPTION,
     }
   }
 }
@@ -189,7 +184,7 @@ impl From<Error> for anydb_base::Error {
       Error::ChecksumLength(_) | Error::ChecksumHeader(_) | Error::ChecksumMismatch { .. } => {
         Base::Codec("row v2 checksum")
       }
-      Error::VarInt | Error::Decimal | Error::Json | Error::KeyPadding(_) | Error::MinNotLast => {
+      Error::VarInt | Error::Decimal | Error::Json | Error::KeyPadding(_) => {
         Base::Codec("datum codec")
       }
       Error::Temporal(_) => Base::InvalidParameter("temporal value"),

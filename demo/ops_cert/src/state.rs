@@ -6,12 +6,12 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_spi::HlcTs;
 use anydb_worker_spi::{
   FnPath, SqlMeta, SqlRes, SqlRow, SqlStmt, SqlVal, TriggerEvent, TriggerSource, WorkerErr,
   WorkerResult,
 };
 use anydb_worker_trigger::{KvTriggerOutbox, OutboxItem, TriggerOutbox};
+use hlc_clock::HlcTs;
 
 use crate::mem_kv::MemKvStore;
 

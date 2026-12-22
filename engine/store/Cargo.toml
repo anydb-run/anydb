@@ -1,7 +1,7 @@
 [package]
 name = "anydb_store"
 description = "Row v2 table store, Mode A scoping, pessimistic/optimistic transaction router and SAVEPOINT overlays"
-keywords = ["database", "tikv", "transactions", "savepoint", "serializable"]
+keywords = ["database", "kv", "transactions", "savepoint", "serializable"]
 categories = ["database", "data-structures"]
 version = "0.1.2"
 edition.workspace = true
@@ -27,9 +27,9 @@ uuid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_index.workspace = true
-anydb_kv.workspace = true
-anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
+anydb_kv_spi.workspace = true
+hlc_clock.workspace = true
 
 [dev-dependencies]
 crc32fast.workspace = true

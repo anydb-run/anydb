@@ -87,7 +87,7 @@ fn parse_advisory_holder_key(key: &[u8]) -> Option<AdvisoryHolderRow> {
   ))
 }
 
-impl<B: KvClient> Catalog<B> {
+impl<B: KvStore> Catalog<B> {
   /// Loads one advisory lock lease.
   pub async fn get_advisory_lock(
     &self,
@@ -179,16 +179,17 @@ impl<B: KvClient> Catalog<B> {
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let holder_key = advisory_holder_key(org_id, db_id, id, template.owner_id, shared);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let start_ts = self.backend.tso().await?;
-      let now_ms = tso_physical_ms(start_ts);
-      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let now_ms = txn.start_ts().physical_ms;
+      let guard_raw = txn.get(&guard_key, deadline).await?;
       let guard_next = guard_raw
         .as_deref()
         .map(GcLease::decode_counter)
         .transpose()?
         .unwrap_or(0)
         .saturating_add(1);
-      let pair_li = self.scan_at(&begin, &end, start_ts, budget).await?;
+      let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
       let mut conflict = false;
       let mut expired_key_li = Vec::new();
       let mut self_existing = false;
@@ -234,28 +235,25 @@ impl<B: KvClient> Catalog<B> {
         lock_id: id.value,
       };
       let mut mutation_li = vec![
-        MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
+        CatalogMutation::put(&guard_key, &guard_next.to_be_bytes()).with_cond(
           if guard_raw.is_some() {
-            Assertion::Exist
+            WriteCond::IfPresent
           } else {
-            Assertion::NotExist
+            WriteCond::IfAbsent
           },
         ),
       ];
       for key in expired_key_li {
-        mutation_li.push(MutationEntry::delete(&key));
+        mutation_li.push(CatalogMutation::delete(&key));
       }
       mutation_li.push(
-        MutationEntry::put(&holder_key, &next.encode()).with_assertion(if self_existing {
-          Assertion::Exist
+        CatalogMutation::put(&holder_key, &next.encode()).with_cond(if self_existing {
+          WriteCond::IfPresent
         } else {
-          Assertion::NotExist
+          WriteCond::IfAbsent
         }),
       );
-      match self
-        .mutate_at(start_ts, mutation_li, &guard_key, budget)
-        .await
-      {
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => return Ok(Some(next)),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -279,9 +277,10 @@ impl<B: KvClient> Catalog<B> {
     let guard_key = advisory_guard_key(org_id, db_id, id);
     let holder_key = advisory_holder_key(org_id, db_id, id, template.owner_id, shared);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let start_ts = self.backend.tso().await?;
-      let now_ms = tso_physical_ms(start_ts);
-      let raw = self.get_at(&holder_key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let now_ms = txn.start_ts().physical_ms;
+      let raw = txn.get(&holder_key, deadline).await?;
       let Some(raw) = raw else {
         return Ok(None);
       };
@@ -293,7 +292,7 @@ impl<B: KvClient> Catalog<B> {
         expire_ts_ms: now_ms.saturating_add(ttl_ms),
         ..current
       };
-      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+      let guard_raw = txn.get(&guard_key, deadline).await?;
       let guard_next = guard_raw
         .as_deref()
         .map(GcLease::decode_counter)
@@ -301,19 +300,16 @@ impl<B: KvClient> Catalog<B> {
         .unwrap_or(0)
         .saturating_add(1);
       let mutation_li = vec![
-        MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
+        CatalogMutation::put(&guard_key, &guard_next.to_be_bytes()).with_cond(
           if guard_raw.is_some() {
-            Assertion::Exist
+            WriteCond::IfPresent
           } else {
-            Assertion::NotExist
+            WriteCond::IfAbsent
           },
         ),
-        MutationEntry::put(&holder_key, &next.encode()).with_assertion(Assertion::Exist),
+        CatalogMutation::put(&holder_key, &next.encode()).with_cond(WriteCond::IfPresent),
       ];
-      match self
-        .mutate_at(start_ts, mutation_li, &guard_key, budget)
-        .await
-      {
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => return Ok(Some(next)),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -336,8 +332,9 @@ impl<B: KvClient> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let start_ts = self.backend.tso().await?;
-      let pair_li = self.scan_at(&begin, &end, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
       let mut found = false;
       let mut other_exists = false;
       for (row_key, raw) in pair_li {
@@ -362,7 +359,7 @@ impl<B: KvClient> Catalog<B> {
       if !found {
         return Ok(false);
       }
-      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+      let guard_raw = txn.get(&guard_key, deadline).await?;
       let mut mutation_li = Vec::with_capacity(2);
       if other_exists {
         let guard_next = guard_raw
@@ -372,24 +369,19 @@ impl<B: KvClient> Catalog<B> {
           .unwrap_or(0)
           .saturating_add(1);
         mutation_li.push(
-          MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
+          CatalogMutation::put(&guard_key, &guard_next.to_be_bytes()).with_cond(
             if guard_raw.is_some() {
-              Assertion::Exist
+              WriteCond::IfPresent
             } else {
-              Assertion::NotExist
+              WriteCond::IfAbsent
             },
           ),
         );
       } else if guard_raw.is_some() {
-        mutation_li.push(MutationEntry::delete(&guard_key).with_assertion(Assertion::Exist));
+        mutation_li.push(CatalogMutation::delete(&guard_key).with_cond(WriteCond::IfPresent));
       }
-      mutation_li.push(MutationEntry::delete(&holder_key).with_assertion(Assertion::Exist));
-      let primary = if other_exists || guard_raw.is_some() {
-        &guard_key
-      } else {
-        &holder_key
-      };
-      match self.mutate_at(start_ts, mutation_li, primary, budget).await {
+      mutation_li.push(CatalogMutation::delete(&holder_key).with_cond(WriteCond::IfPresent));
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => return Ok(true),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -453,7 +445,7 @@ impl<B: KvClient> Catalog<B> {
     let limit = limit.max(1);
     let begin = cursor.map_or_else(advisory_lock_table_prefix, <[u8]>::to_vec);
     let end = strinc(&advisory_lock_table_prefix()).ok_or(Error::CorruptKey)?;
-    let ts = self.backend.tso().await?;
+    let ts = self.store_ts_u64(budget).await?;
     let (pair_li, next) = self.scan_page_at(begin, end, ts, limit, budget).await?;
     let mut lock_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in &pair_li {
@@ -478,8 +470,9 @@ impl<B: KvClient> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let start_ts = self.backend.tso().await?;
-      let pair_li = self.scan_at(&begin, &end, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
       let mut key_li = Vec::new();
       let mut other_exists = false;
       for (key, raw) in pair_li {
@@ -502,7 +495,7 @@ impl<B: KvClient> Catalog<B> {
       if key_li.is_empty() {
         return Ok(false);
       }
-      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+      let guard_raw = txn.get(&guard_key, deadline).await?;
       let mut mutation_li = Vec::with_capacity(key_li.len() + 1);
       if other_exists {
         let guard_next = guard_raw
@@ -512,26 +505,21 @@ impl<B: KvClient> Catalog<B> {
           .unwrap_or(0)
           .saturating_add(1);
         mutation_li.push(
-          MutationEntry::put(&guard_key, &guard_next.to_be_bytes()).with_assertion(
+          CatalogMutation::put(&guard_key, &guard_next.to_be_bytes()).with_cond(
             if guard_raw.is_some() {
-              Assertion::Exist
+              WriteCond::IfPresent
             } else {
-              Assertion::NotExist
+              WriteCond::IfAbsent
             },
           ),
         );
       } else if guard_raw.is_some() {
-        mutation_li.push(MutationEntry::delete(&guard_key).with_assertion(Assertion::Exist));
+        mutation_li.push(CatalogMutation::delete(&guard_key).with_cond(WriteCond::IfPresent));
       }
       for key in &key_li {
-        mutation_li.push(MutationEntry::delete(key));
+        mutation_li.push(CatalogMutation::delete(key));
       }
-      let primary = if other_exists || guard_raw.is_some() {
-        &guard_key
-      } else {
-        &key_li[0]
-      };
-      match self.mutate_at(start_ts, mutation_li, primary, budget).await {
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => return Ok(true),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
         Err(err) => return Err(err),
@@ -552,37 +540,28 @@ impl<B: KvClient> Catalog<B> {
     let begin = advisory_holder_prefix(org_id, db_id, id);
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let start_ts = self.backend.tso().await?;
-      let pair_li = self.scan_at(&begin, &end, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let pair_li = scan_txn_pairs(&txn, &begin, &end, budget).await?;
       let mut mutation_li = Vec::with_capacity(pair_li.len() + 1);
-      let mut primary = None;
       for (key, _) in pair_li {
         if parse_advisory_holder_key(&key).is_some() {
-          if primary.is_none() {
-            primary = Some(key.clone());
-          }
-          mutation_li.push(MutationEntry::delete(&key));
+          mutation_li.push(CatalogMutation::delete(&key));
         }
       }
-      if self.get_at(&guard_key, start_ts, budget).await?.is_some() {
-        if primary.is_none() {
-          primary = Some(guard_key.clone());
-        }
-        mutation_li.push(MutationEntry::delete(&guard_key));
+      if txn.get(&guard_key, deadline).await?.is_some() {
+        mutation_li.push(CatalogMutation::delete(&guard_key));
       }
-      let Some(primary) = primary else {
+      if mutation_li.is_empty() {
         return Ok(());
-      };
-      match self
-        .mutate_at(start_ts, mutation_li, &primary, budget)
-        .await
-      {
+      }
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => return Ok(()),
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {}
         Err(err) => return Err(err),
       }
     }
-    Err(KvError::Conflict.into())
+    Err(KvErr::Conflict.into())
   }
 
   /// Loads one inbound subscription lease.

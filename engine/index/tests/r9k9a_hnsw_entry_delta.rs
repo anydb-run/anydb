@@ -4,7 +4,8 @@ use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -52,7 +53,7 @@ fn state_entry(raw: &[u8]) -> Result<Option<u64>, Error> {
   }
 }
 
-async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error> {
+async fn flush_all(index: &mut KvHnswIndex<ScopedMemKvStore>) -> Result<(), Error> {
   while index.flush_delta(256, TimeoutBudget::empty()).await? != 0 {}
   Ok(())
 }
@@ -61,11 +62,10 @@ async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error>
 fn r9k9a_entry_recovers_after_tombstoning_entry_and_300_neighbors() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(9111);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 64)?;
     let budget = TimeoutBudget::empty();
     let mut seed = 19_u64;
     let dim = 4;
@@ -79,9 +79,9 @@ fn r9k9a_entry_recovers_after_tombstoning_entry_and_300_neighbors() -> TestResul
     }
     flush_all(&mut index).await?;
 
-    let ts = cluster.tso_one();
-    let raw = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), ts)
+    let raw = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing hnsw state row"))?;
     let entry = state_entry(&raw)?.ok_or(Error::CorruptEntry("graph has no entry"))?;
     let entry_vector = &vector_li[entry as usize];
@@ -100,9 +100,9 @@ fn r9k9a_entry_recovers_after_tombstoning_entry_and_300_neighbors() -> TestResul
     }
     flush_all(&mut index).await?;
 
-    let ts = cluster.tso_one();
-    let raw = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), ts)
+    let raw = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing hnsw state row"))?;
     let new_entry = state_entry(&raw)?.ok_or(Error::CorruptEntry("entry was cleared"))?;
     assert!(!deleted.contains(&new_entry));
@@ -124,11 +124,10 @@ fn r9k9a_entry_recovers_after_tombstoning_entry_and_300_neighbors() -> TestResul
 fn r9k9a_unflushed_insert_visible_and_empty_state_clears_entry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(9112);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 32)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 32)?;
     let budget = TimeoutBudget::empty();
     let base = [0.0_f32, 0.0, 0.0, 0.0];
     let fresh = [0.2_f32, 0.2, 0.2, 0.2];
@@ -145,9 +144,9 @@ fn r9k9a_unflushed_insert_visible_and_empty_state_clears_entry() -> TestResult {
     index.mark_tombstone(1, budget).await?;
     index.mark_tombstone(2, budget).await?;
     flush_all(&mut index).await?;
-    let ts = cluster.tso_one();
-    let raw = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), ts)
+    let raw = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing hnsw state row"))?;
     assert_eq!(state_entry(&raw)?, None);
     let found = index.search(&fresh, 1, 8, budget).await?;

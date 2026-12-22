@@ -568,22 +568,6 @@ impl DataChunk {
       .push_datum(value)
   }
 
-  /// Bulk-appends a coprocessor decimal slice straight into the target lane.
-  pub(crate) fn push_decimal_slice(
-    &mut self,
-    col: usize,
-    window: &[SqlDecimal],
-    start: usize,
-    bitmap: Option<&[u8]>,
-    numeric_scale: Option<u16>,
-  ) -> Result<()> {
-    self
-      .col_li
-      .get_mut(col)
-      .ok_or(Error::RowWidth)?
-      .push_decimal_slice(window, start, bitmap, numeric_scale)
-  }
-
   /// Publishes the physical row count of a batch filled through [`Self::push_cell`].
   pub(crate) fn finish_row_cnt(&mut self, row_cnt: usize) {
     self.row_cnt = row_cnt;

@@ -1,29 +1,26 @@
 //! Table lifecycle and descriptor CAS writes.
 
-use std::time::Instant;
-
 use anydb_autoid::AutoIdKey;
 use anydb_base::{OwnedDatum, TimeoutBudget, next_key, tso_physical_ms};
 use anydb_catalog::{
-  AUTOID_KIND_COLUMN, Catalog, CatalogNameKind, ColumnMeta, Error as CatalogError, FIRST_USER_OID,
-  SchemaDiffKind, TableExtList, TableMeta, autoid_key, db_key, gc_task_open_key, meta_name_key,
-  obj_key, oid_key, schema_key,
+  AUTOID_KIND_COLUMN, Catalog, CatalogMutation, CatalogNameKind, ColumnMeta, Error as CatalogError,
+  FIRST_USER_OID, SchemaDiffKind, TableExtList, TableMeta, autoid_key, db_key, gc_task_open_key,
+  meta_name_key, obj_key, oid_key, schema_key,
 };
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_store::ssi_table_range;
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 use log::warn;
 
 use super::{
-  DdlExecutor, ResetTableByte, SchemaEpoch, detached_abort, is_retryable_write, table_pair_li,
+  DdlExecutor, DdlOutcome, ResetTableByte, detached_abort, is_retryable_write, table_pair_li,
   validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64},
   gc::{GcTask, physical_range_li},
-  job::{TableLease, commit_mutation_li_at},
+  job::TableLease,
 };
 
 /// Retries a batch watermark reset before surfacing the conflict.
@@ -65,13 +62,9 @@ fn is_nextval_default(expr: &str) -> bool {
   false
 }
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Publishes one table descriptor and its reverse OID row atomically.
-  pub async fn create_table(
-    &self,
-    meta: &TableMeta,
-    budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  pub async fn create_table(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<DdlOutcome> {
     self
       .create_table_with_ext(meta, &TableExtList::default(), budget)
       .await
@@ -83,32 +76,43 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     ext_li: &TableExtList,
     budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  ) -> Result<DdlOutcome> {
     validate_table(meta)?;
     validate_column_li(meta)?;
     let (commit_ts, _fence) = self
-      .retry_schema_cas(budget, |start_ts| async move {
-        let mut parent_li = self.lock_parent_key_li(meta, start_ts, budget).await?;
-        let mut mutation_li =
-          table_pair_li(meta, self.catalog_epoch(meta.org_id, meta.db_id), ext_li)?;
-        // A concurrent CREATE of the same object or OID must conflict instead
-        // of being silently overwritten.
-        for entry in &mut mutation_li {
-          entry.assertion = Some(Assertion::NotExist);
+      .retry_schema_cas(budget, |txn, start_ts| async move {
+        let prep: Result<_> = async {
+          let mut parent_li = self.lock_parent_key_in_txn(&txn, meta, budget).await?;
+          let mut mutation_li =
+            table_pair_li(meta, self.catalog_epoch(meta.org_id, meta.db_id), ext_li)?;
+          // A concurrent CREATE of the same object or OID must conflict instead
+          // of being silently overwritten.
+          for entry in &mut mutation_li {
+            entry.cond = WriteCond::IfAbsent;
+          }
+          mutation_li.append(&mut parent_li);
+          let (fence, schema_li) = self
+            .schema_mutation_in_txn(&txn, meta, start_ts, SchemaDiffKind::Create, budget)
+            .await?;
+          mutation_li.extend(schema_li);
+          Ok((mutation_li, fence))
         }
-        mutation_li.append(&mut parent_li);
-        let (fence, schema_li) = self
-          .schema_mutation_li(meta, start_ts, SchemaDiffKind::Create, budget)
-          .await?;
-        mutation_li.extend(schema_li);
-        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        .await;
+        let (mutation_li, fence) = match prep {
+          Ok(ok) => ok,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
+        };
+        let commit_ts = self.commit_schema_txn(txn, mutation_li, budget).await?;
         Ok((commit_ts, fence))
       })
       .await?;
-    // A pure `CREATE TABLE` publishes a new key with a `NotExist` assertion and
+    // A pure `CREATE TABLE` publishes a new key with `WriteCond::IfAbsent` and
     // is observed by every node through CDC, so it needs no MDL acknowledgement
     // round: there is no prior descriptor whose readers could be stale.
-    Ok(super::DdlOutcome {
+    Ok(DdlOutcome {
       commit_ts,
       table_version: meta.table_version,
       old_phys_table_id: meta.phys_table_id,
@@ -118,30 +122,18 @@ impl<B: KvClient> DdlExecutor<B> {
     })
   }
 
-  /// Reads the parent rows and locks the schema row of one descriptor.
-  ///
-  /// The schema row already encodes the owning database, so it alone fences a
-  /// concurrent `DROP DATABASE`/`DROP SCHEMA`. Locking the database row as well
-  /// would serialize every concurrent `CREATE TABLE` of one database on a
-  /// single key for no additional safety.
-  async fn lock_parent_key_li(
+  /// Reads the parent rows and locks the schema row of one descriptor inside `txn`.
+  async fn lock_parent_key_in_txn(
     &self,
+    txn: &B::Txn,
     meta: &TableMeta,
-    start_ts: u64,
     budget: TimeoutBudget,
-  ) -> Result<Vec<MutationEntry>> {
+  ) -> Result<Vec<CatalogMutation>> {
+    let deadline = budget_deadline(budget)?;
     let db = db_key(meta.org_id.get(), meta.db_id.get());
     let schema = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
-    let raw_li = self
-      .backend
-      .get(GetReq {
-        key_li: vec![db.clone(), schema.clone()],
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
+    let raw_li = txn
+      .batch_get(&[db.as_slice(), schema.as_slice()], deadline)
       .await?;
     let mut raw_iter = raw_li.into_iter();
     if raw_iter.next().flatten().is_none() {
@@ -154,7 +146,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // orphaning the new table; the database read above is only an existence
     // check.
     Ok(vec![
-      MutationEntry::lock(&schema).with_assertion(Assertion::Exist),
+      CatalogMutation::lock(&schema).with_cond(WriteCond::IfPresent),
     ])
   }
 
@@ -163,13 +155,30 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     meta: &TableMeta,
     budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  ) -> Result<DdlOutcome> {
     validate_table(meta)?;
     validate_column_li(meta)?;
     // Allocate the replacement identity exactly once. Allocating inside the CAS
     // retry would leak one physical table id per conflict.
-    let probe_ts = self.backend.tso().await?;
-    let (probe, _) = self.read_current(meta, probe_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let probe_txn = self.backend.begin(deadline).await?;
+    let probe_ts = match hlc_to_tso_u64(probe_txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = probe_txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let probe = match self.read_current_in_txn(&probe_txn, meta, budget).await {
+      Ok((probe, _)) => {
+        let _ = probe_txn.rollback().await;
+        probe
+      }
+      Err(err) => {
+        let _ = probe_txn.rollback().await;
+        return Err(err);
+      }
+    };
     validate_same_identity(&probe, meta)?;
     if probe.table_version != meta.table_version {
       return Err(Error::InvalidTable(
@@ -196,50 +205,55 @@ impl<B: KvClient> DdlExecutor<B> {
     let candidate_phys = Some(alloc.phys_table_id);
     let task_id = self.next_task_id(probe_ts, budget).await?;
     let (outcome, fence) = self
-      .retry_schema_cas(budget, |start_ts| async move {
-        let (current, ext_li) = self.read_current(meta, start_ts, budget).await?;
-        validate_same_identity(&current, meta)?;
-        if current.table_version != meta.table_version {
-          return Err(Error::InvalidTable(
-            "concurrent ddl changed the table descriptor",
-          ));
+      .retry_schema_cas(budget, |txn, start_ts| async move {
+        let prep: Result<_> = async {
+          let (current, ext_li) = self.read_current_in_txn(&txn, meta, budget).await?;
+          validate_same_identity(&current, meta)?;
+          if current.table_version != meta.table_version {
+            return Err(Error::InvalidTable(
+              "concurrent ddl changed the table descriptor",
+            ));
+          }
+          let mut next = current.clone();
+          next.table_version = next.table_version.saturating_add(1);
+          let new_phys = candidate_phys.ok_or(Error::InvalidTable(
+            "truncate identity changed concurrently",
+          ))?;
+          next.phys_table_id = new_phys;
+          let old_phys = current.phys_table_id;
+          let range_li = physical_range_li(old_phys);
+          let mut task = GcTask::new(task_id, current.org_id.get(), start_ts, old_phys, range_li);
+          task.stamp_keyspace(self.keyspace(), self.keyspace_slot);
+          let (fence, mut mutation_li) = self
+            .schema_mutation_in_txn(&txn, &next, start_ts, SchemaDiffKind::Alter, budget)
+            .await?;
+          let obj = obj_key(
+            next.org_id.get(),
+            next.db_id.get(),
+            next.schema_id.get(),
+            next.table_id.get(),
+          );
+          mutation_li.push(
+            CatalogMutation::put(
+              &obj,
+              &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), &ext_li)?,
+            )
+            .with_cond(WriteCond::IfPresent),
+          );
+          let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
+          mutation_li
+            .push(CatalogMutation::put(&gc_key, &task.encode()?).with_cond(WriteCond::IfAbsent));
+          Ok((mutation_li, next, current, old_phys, new_phys, task, fence))
         }
-        let mut next = current.clone();
-        next.table_version = next.table_version.saturating_add(1);
-        let new_phys = candidate_phys.ok_or(Error::InvalidTable(
-          "truncate identity changed concurrently",
-        ))?;
-        next.phys_table_id = new_phys;
-        let old_phys = current.phys_table_id;
-        let range_li = physical_range_li(old_phys);
-        let mut task = GcTask::new(
-          task_id,
-          current.org_id.get(),
-          start_ts,
-          old_phys,
-          range_li,
-        );
-        task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
-        let (mut fence, mut mutation_li) = self
-          .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
-          .await?;
-        let obj = obj_key(
-          next.org_id.get(),
-          next.db_id.get(),
-          next.schema_id.get(),
-          next.table_id.get(),
-        );
-        mutation_li.push(
-          MutationEntry::put(
-            &obj,
-            &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), &ext_li)?,
-          )
-          .with_assertion(Assertion::Exist),
-        );
-        let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
-        mutation_li
-          .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
-        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        .await;
+        let (mutation_li, next, current, old_phys, new_phys, task, mut fence) = match prep {
+          Ok(ok) => ok,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
+        };
+        let commit_ts = self.commit_schema_txn(txn, mutation_li, budget).await?;
         fence.epoch = commit_ts;
         if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
           warn!(
@@ -247,7 +261,7 @@ impl<B: KvClient> DdlExecutor<B> {
             task.task_id
           );
         }
-        let outcome = super::DdlOutcome {
+        let outcome = DdlOutcome {
           commit_ts,
           table_version: next.table_version,
           old_phys_table_id: old_phys,
@@ -278,11 +292,7 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Detaches one table descriptor and durably queues every one of its ranges.
-  pub async fn drop_table(
-    &self,
-    meta: &TableMeta,
-    budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  pub async fn drop_table(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<DdlOutcome> {
     self.drop_table_inner(meta, true, budget).await
   }
 
@@ -294,7 +304,7 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     meta: &TableMeta,
     budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  ) -> Result<DdlOutcome> {
     self.drop_table_inner(meta, false, budget).await
   }
 
@@ -303,62 +313,73 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     queue_gc: bool,
     budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  ) -> Result<DdlOutcome> {
     validate_table(meta)?;
     let (outcome, fence) = self
-      .retry_schema_cas(budget, |start_ts| async move {
-        let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
-        validate_same_identity(&current, meta)?;
-        if current.table_version != meta.table_version {
-          return Err(Error::InvalidTable(
-            "concurrent ddl changed the table descriptor",
-          ));
-        }
-        let range_li = physical_range_li(current.phys_table_id);
-        let task_id = if queue_gc {
-          Some(self.next_task_id(start_ts, budget).await?)
-        } else {
-          None
-        };
-        let task = task_id.map(|task_id| {
-          let mut task = GcTask::new(
-            task_id,
+      .retry_schema_cas(budget, |txn, start_ts| async move {
+        let prep: Result<_> = async {
+          let (current, _ext_li) = self.read_current_in_txn(&txn, meta, budget).await?;
+          validate_same_identity(&current, meta)?;
+          if current.table_version != meta.table_version {
+            return Err(Error::InvalidTable(
+              "concurrent ddl changed the table descriptor",
+            ));
+          }
+          let range_li = physical_range_li(current.phys_table_id);
+          let task_id = if queue_gc {
+            Some(self.next_task_id(start_ts, budget).await?)
+          } else {
+            None
+          };
+          let task = task_id.map(|task_id| {
+            let mut task = GcTask::new(
+              task_id,
+              current.org_id.get(),
+              start_ts,
+              current.phys_table_id,
+              range_li,
+            );
+            task.stamp_keyspace(self.keyspace(), self.keyspace_slot);
+            task
+          });
+          let (fence, mut mutation_li) = self
+            .schema_mutation_in_txn(&txn, &current, start_ts, SchemaDiffKind::Drop, budget)
+            .await?;
+          let obj = obj_key(
             current.org_id.get(),
-            start_ts,
-            current.phys_table_id,
-            range_li,
+            current.db_id.get(),
+            current.schema_id.get(),
+            current.table_id.get(),
           );
-          task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
-          task
-        });
-        let (mut fence, mut mutation_li) = self
-          .schema_mutation_li(&current, start_ts, SchemaDiffKind::Drop, budget)
-          .await?;
-        let obj = obj_key(
-          current.org_id.get(),
-          current.db_id.get(),
-          current.schema_id.get(),
-          current.table_id.get(),
-        );
-        mutation_li.push(MutationEntry::delete(&obj).with_assertion(Assertion::Exist));
-        let name = meta_name_key(
-          current.org_id.get(),
-          current.db_id.get(),
-          current.schema_id.get(),
-          CatalogNameKind::Table,
-          current.name.as_str(),
-        );
-        mutation_li.push(MutationEntry::delete(&name).with_assertion(Assertion::Exist));
-        if current.pg_oid >= FIRST_USER_OID {
-          let oid = oid_key(current.org_id.get(), current.db_id.get(), current.pg_oid);
-          mutation_li.push(MutationEntry::delete(&oid).with_assertion(Assertion::Exist));
+          mutation_li.push(CatalogMutation::delete(&obj).with_cond(WriteCond::IfPresent));
+          let name = meta_name_key(
+            current.org_id.get(),
+            current.db_id.get(),
+            current.schema_id.get(),
+            CatalogNameKind::Table,
+            current.name.as_str(),
+          );
+          mutation_li.push(CatalogMutation::delete(&name).with_cond(WriteCond::IfPresent));
+          if current.pg_oid >= FIRST_USER_OID {
+            let oid = oid_key(current.org_id.get(), current.db_id.get(), current.pg_oid);
+            mutation_li.push(CatalogMutation::delete(&oid).with_cond(WriteCond::IfPresent));
+          }
+          if let Some(task) = task.as_ref() {
+            let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
+            mutation_li
+              .push(CatalogMutation::put(&gc_key, &task.encode()?).with_cond(WriteCond::IfAbsent));
+          }
+          Ok((mutation_li, current, task_id, task, fence))
         }
-        if let Some(task) = task.as_ref() {
-          let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
-          mutation_li
-            .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
-        }
-        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        .await;
+        let (mutation_li, current, task_id, task, mut fence) = match prep {
+          Ok(ok) => ok,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
+        };
+        let commit_ts = self.commit_schema_txn(txn, mutation_li, budget).await?;
         fence.epoch = commit_ts;
         if let Some(task) = task.as_ref()
           && let Err(err) = self.finalise_task(task, commit_ts, budget).await
@@ -368,7 +389,7 @@ impl<B: KvClient> DdlExecutor<B> {
             task.task_id
           );
         }
-        let outcome = super::DdlOutcome {
+        let outcome = DdlOutcome {
           commit_ts,
           table_version: current.table_version,
           old_phys_table_id: current.phys_table_id,
@@ -384,8 +405,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // SSI epochs are purged in bounded batches after the descriptor drop has
     // committed. The GC task covers the same physical range, so a partial
     // purge only leaves reclaimable metadata instead of failing the drop.
-    if let Err(err) = self.purge_ssi_range(meta.phys_table_id, budget).await
-    {
+    if let Err(err) = self.purge_ssi_range(meta.phys_table_id, budget).await {
       warn!(
         "SSI epochs of dropped table {} stayed for GC: {err}",
         meta.table_id.get()
@@ -398,11 +418,7 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Publishes a changed descriptor without changing the physical identity.
-  pub async fn alter_table(
-    &self,
-    meta: &TableMeta,
-    budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  pub async fn alter_table(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<DdlOutcome> {
     self.alter_table_with_abort(meta, budget, None).await
   }
 
@@ -412,9 +428,8 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     budget: TimeoutBudget,
     abort: Option<&AbortToken>,
-  ) -> Result<super::DdlOutcome> {
-    let start_ts = self.backend.tso().await?;
-    let (_current, ext_li) = self.read_current(meta, start_ts, budget).await?;
+  ) -> Result<DdlOutcome> {
+    let (_current, ext_li) = self.read_current_latest(meta, budget).await?;
     self
       .alter_table_with_ext_abort(meta, &ext_li, budget, abort)
       .await
@@ -426,7 +441,7 @@ impl<B: KvClient> DdlExecutor<B> {
     meta: &TableMeta,
     ext_li: &TableExtList,
     budget: TimeoutBudget,
-  ) -> Result<super::DdlOutcome> {
+  ) -> Result<DdlOutcome> {
     self
       .alter_table_with_ext_abort(meta, ext_li, budget, None)
       .await
@@ -438,42 +453,53 @@ impl<B: KvClient> DdlExecutor<B> {
     ext_li: &TableExtList,
     budget: TimeoutBudget,
     abort: Option<&AbortToken>,
-  ) -> Result<super::DdlOutcome> {
+  ) -> Result<DdlOutcome> {
     validate_table(meta)?;
     validate_column_li(meta)?;
     let (outcome, fence) = self
-      .retry_schema_cas(budget, |start_ts| async move {
-        let (current, _) = self.read_current(meta, start_ts, budget).await?;
-        validate_same_identity(&current, meta)?;
-        if current.table_version != meta.table_version {
-          return Err(Error::InvalidTable(
-            "concurrent ddl changed the table descriptor",
-          ));
+      .retry_schema_cas(budget, |txn, start_ts| async move {
+        let prep: Result<_> = async {
+          let (current, _) = self.read_current_in_txn(&txn, meta, budget).await?;
+          validate_same_identity(&current, meta)?;
+          if current.table_version != meta.table_version {
+            return Err(Error::InvalidTable(
+              "concurrent ddl changed the table descriptor",
+            ));
+          }
+          if current.pg_oid != meta.pg_oid {
+            return Err(Error::InvalidTable("alter cannot change the pg_oid"));
+          }
+          let mut next = meta.clone();
+          next.table_version = current.table_version.saturating_add(1);
+          let (fence, mut mutation_li) = self
+            .schema_mutation_in_txn(&txn, &next, start_ts, SchemaDiffKind::Alter, budget)
+            .await?;
+          let obj = obj_key(
+            next.org_id.get(),
+            next.db_id.get(),
+            next.schema_id.get(),
+            next.table_id.get(),
+          );
+          mutation_li.push(
+            CatalogMutation::put(
+              &obj,
+              &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), ext_li)?,
+            )
+            .with_cond(WriteCond::IfPresent),
+          );
+          Ok((mutation_li, next, fence))
         }
-        if current.pg_oid != meta.pg_oid {
-          return Err(Error::InvalidTable("alter cannot change the pg_oid"));
-        }
-        let mut next = meta.clone();
-        next.table_version = current.table_version.saturating_add(1);
-        let (mut fence, mut mutation_li) = self
-          .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
-          .await?;
-        let obj = obj_key(
-          next.org_id.get(),
-          next.db_id.get(),
-          next.schema_id.get(),
-          next.table_id.get(),
-        );
-        mutation_li.push(
-          MutationEntry::put(
-            &obj,
-            &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), ext_li)?,
-          )
-          .with_assertion(Assertion::Exist),
-        );
-        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        .await;
+        let (mutation_li, next, mut fence) = match prep {
+          Ok(ok) => ok,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
+        };
+        let commit_ts = self.commit_schema_txn(txn, mutation_li, budget).await?;
         fence.epoch = commit_ts;
-        let outcome = super::DdlOutcome {
+        let outcome = DdlOutcome {
           commit_ts,
           table_version: next.table_version,
           old_phys_table_id: next.phys_table_id,
@@ -493,36 +519,36 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Removes every SSI range-epoch key of one table in bounded batches so one
   /// transaction never exceeds the batch byte budget.
   async fn purge_ssi_range(&self, phys_table_id: i64, budget: TimeoutBudget) -> Result<()> {
-    const SSI_DELETE_PAGE: u32 = 1_024;
+    const SSI_DELETE_PAGE: usize = 1_024;
     let (begin, end) = ssi_table_range(phys_table_id).to_kv_bounds();
     let mut cursor = begin;
     loop {
-      let start_ts = self.backend.tso().await?;
-      let page = self
-        .backend
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: SSI_DELETE_PAGE,
-          ts: start_ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: crate::INTERNAL_DDL_SOURCE,
-          budget,
-          now: Instant::now(),
-        })
-        .await?;
-      let full_page = page.len() == SSI_DELETE_PAGE as usize;
-      let last = page.last().map(|(k, _)| k.clone());
+      let deadline = budget_deadline(budget)?;
+      let txn = self.backend.begin(deadline).await?;
+      let page = match txn
+        .scan(
+          &KeyRange::forward(cursor.clone(), end.clone(), SSI_DELETE_PAGE),
+          deadline,
+        )
+        .await
+      {
+        Ok(page) => page,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
+      };
+      let full_page = page.len() == SSI_DELETE_PAGE;
+      let last = page.last().map(|pair| pair.key.clone());
       if page.is_empty() {
+        let _ = txn.rollback().await;
         break;
       }
-      let mutation_li: Vec<MutationEntry> = page
+      let mutation_li: Vec<CatalogMutation> = page
         .into_iter()
-        .map(|(key, _)| MutationEntry::delete(&key))
+        .map(|pair| CatalogMutation::delete(&pair.key))
         .collect();
-      commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await?;
+      commit_ddl_txn_mutations(&self.backend, txn, mutation_li, budget).await?;
       if !full_page {
         break;
       }
@@ -595,35 +621,30 @@ impl<B: KvClient> DdlExecutor<B> {
     let zero = 0_i64.to_be_bytes();
     let mut retry = 0_u32;
     loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Timeout(kind));
-      }
+      let deadline = budget_deadline(budget)?;
       let sys_backend = self.sys_backend();
-      let start_ts = sys_backend.tso().await?;
-      let seen_li = self
-        .sys_backend
-        .get(GetReq {
-          key_li: key_li.clone(),
-          ts: start_ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: Some(crate::INTERNAL_DDL_SOURCE),
-        })
-        .await?;
-      let mutation_li: Vec<MutationEntry> = key_li
+      let txn = sys_backend.begin(deadline).await?;
+      let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+      let seen_li = match txn.batch_get(&key_ref_li, deadline).await {
+        Ok(li) => li,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
+      };
+      let mutation_li: Vec<CatalogMutation> = key_li
         .iter()
         .zip(seen_li.iter())
         .map(|(key, seen)| {
-          let assertion = if seen.is_some() {
-            Assertion::Exist
+          let cond = if seen.is_some() {
+            WriteCond::IfPresent
           } else {
-            Assertion::NotExist
+            WriteCond::IfAbsent
           };
-          MutationEntry::put(key, &zero).with_assertion(assertion)
+          CatalogMutation::put(key, &zero).with_cond(cond)
         })
         .collect();
-      match commit_mutation_li_at(sys_backend, mutation_li, start_ts, budget).await {
+      match commit_ddl_txn_mutations(sys_backend, txn, mutation_li, budget).await {
         Ok(_) => break,
         Err(err) if is_retryable_write(&err) && retry < IDENTITY_RESET_RETRY_CNT => {
           retry = retry.saturating_add(1);
@@ -659,10 +680,9 @@ impl<B: KvClient> DdlExecutor<B> {
 
   /// Publishes one descriptor phase update fenced by a held shard lease.
   ///
-  /// The lease check and its optional renewal share the timestamp and the
-  /// transaction with the descriptor write, so a takeover committed between
-  /// the two rejects the whole update instead of letting a fenced builder
-  /// advance the state machine.
+  /// The lease check and its optional renewal share the transaction with the
+  /// descriptor write, so a takeover committed between the two rejects the
+  /// whole update instead of letting a fenced builder advance the state machine.
   pub(super) async fn write_table_cas_fenced(
     &self,
     meta: &mut TableMeta,
@@ -675,79 +695,5 @@ impl<B: KvClient> DdlExecutor<B> {
       .await?;
     self.wait_schema_convergence(fence, budget, abort).await?;
     Ok(commit_ts)
-  }
-
-  /// Shared implementation of the fenced and unfenced descriptor CAS write.
-  async fn write_table_cas_inner(
-    &self,
-    meta: &mut TableMeta,
-    lease: Option<&TableLease<'_, B>>,
-    budget: TimeoutBudget,
-  ) -> Result<(u64, SchemaEpoch)> {
-    let (next, fence, commit_ts) = self
-      .retry_schema_cas(budget, |start_ts| {
-        let snapshot = meta.clone();
-        async move {
-          let (current, ext_li) = self
-            .read_table(
-              (
-                snapshot.org_id.get(),
-                snapshot.db_id.get(),
-                snapshot.schema_id.get(),
-                snapshot.table_id.get(),
-              ),
-              start_ts,
-              budget,
-            )
-            .await?
-            .ok_or(Error::TableNotFound(snapshot.table_id.get()))?;
-          if current.phys_table_id != snapshot.phys_table_id {
-            return Err(Error::InvalidTable(
-              "concurrent ddl changed the physical table identity",
-            ));
-          }
-          if current.table_version != snapshot.table_version {
-            return Err(Error::InvalidTable(
-              "concurrent ddl changed the table descriptor",
-            ));
-          }
-          for index in &snapshot.index_li {
-            for column in index.key_col_li.iter().chain(index.include_col_li.iter()) {
-              if current.column(*column).is_none() {
-                return Err(Error::InvalidTable(
-                  "an index column was dropped by a concurrent DDL",
-                ));
-              }
-            }
-          }
-          let mut next = snapshot;
-          next.table_version = current.table_version.saturating_add(1);
-          let (mut fence, mut mutation_li) = self
-            .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
-            .await?;
-          let obj = obj_key(
-            next.org_id.get(),
-            next.db_id.get(),
-            next.schema_id.get(),
-            next.table_id.get(),
-          );
-          mutation_li.push(
-            MutationEntry::put(
-              &obj,
-              &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), &ext_li)?,
-            )
-            .with_assertion(Assertion::Exist),
-          );
-          if let Some(lease) = lease {
-            mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
-          }
-          let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
-          fence.epoch = commit_ts;
-          Ok((next, fence, commit_ts))
-        }
-      })
-      .await?;
-    *meta = next;
-    Ok((commit_ts, fence))
   }
 }

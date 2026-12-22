@@ -19,7 +19,7 @@ use super::schedule::{
 };
 
 /// Evaluates correlated scalar, `EXISTS`, and `IN` subqueries per outer row or in one pass.
-pub struct CorrelatedSubqueryExec<B: KvClient = TiKvClient> {
+pub struct CorrelatedSubqueryExec<B: KvStore> {
   pub(super) out_ty: Vec<SqlType>,
   pub(super) input: Box<PhysExec<B>>,
   pub(super) mode: CorrelatedMode,
@@ -34,7 +34,7 @@ pub struct CorrelatedSubqueryExec<B: KvClient = TiKvClient> {
   pub(super) prefetch_byte: usize,
 }
 
-impl<B: KvClient> CorrelatedSubqueryExec<B> {
+impl<B: KvStore> CorrelatedSubqueryExec<B> {
   /// Creates the operator.
   pub fn new(spec: CorrelatedSubquerySpec<B>) -> Self {
     Self {

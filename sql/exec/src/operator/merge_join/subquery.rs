@@ -1,6 +1,6 @@
 // Pre-executed scalar and membership subqueries.
 /// One pre-bound subquery executed before the enclosing plan emits rows.
-pub struct SubqueryPlan<B: KvClient = TiKvClient> {
+pub struct SubqueryPlan<B: KvStore> {
   /// Evaluation kind.
   pub kind: SubqueryKind,
   /// Left operands of an `IN` / row-`IN` test.
@@ -15,7 +15,7 @@ pub struct SubqueryPlan<B: KvClient = TiKvClient> {
 
 /// Publishes scalar subquery results into the cell shared by every bound
 /// expression, then streams the wrapped plan unchanged.
-pub struct SubqueryExec<B: KvClient = TiKvClient> {
+pub struct SubqueryExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   plan_li: Vec<SubqueryPlan<B>>,
@@ -23,7 +23,7 @@ pub struct SubqueryExec<B: KvClient = TiKvClient> {
   initialized: bool,
 }
 
-impl<B: KvClient> SubqueryExec<B> {
+impl<B: KvStore> SubqueryExec<B> {
   /// Creates the operator.
   pub fn new(
     input: Box<PhysExec<B>>,
@@ -138,7 +138,7 @@ impl<B: KvClient> SubqueryExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for SubqueryExec<B> {
+impl<B: KvStore> ExecutorMeta for SubqueryExec<B> {
   fn name(&self) -> &'static str {
     "Subquery"
   }

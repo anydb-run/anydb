@@ -107,17 +107,6 @@ impl SysViewHostSpi for RegProvider {
     Err(ExecError::UnknownRelation(oid.to_string().into_boxed_str()))
   }
 
-  fn exec_spi(
-    &self,
-    _sql: &str,
-    _read_only: bool,
-    _max_row: u64,
-  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
-    Err(anydb_exec::plugin_feature_not_supported(
-      "reg cast test host has no SPI sink",
-    ))
-  }
-
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {

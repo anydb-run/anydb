@@ -2,17 +2,25 @@
 
 use std::{error, slice};
 
-use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
+use anydb_base::{ColId, IndexId, KeyspaceId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
-use anydb_store::{Error, RowKeyAad, SqlTxnCfg, TableStore, encode_row_xmin};
-use anydb_tuple::{Error as TupleError, RowV2};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
+use anydb_store::{Error, SqlTxnCfg, TableStore, encode_row_xmin};
+use anydb_tuple::{Error as TupleError, RowKeyAad, RowV2};
 use hio::MockRuntime;
 
 mod support;
 
-use support::{TestResult, begin, row_a, table_meta};
+use support::{TestResult, begin, table_meta};
+
+fn row_a() -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Text("alpha".into())),
+  ]
+}
 
 fn table_with_phys_id(phys_table_id: i64) -> TableMeta {
   let mut meta = table_meta();
@@ -59,7 +67,7 @@ fn assert_tuple_err<T>(res: Result<T, Error>, ctx: &str) {
 fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store_a = TableStore::new(table_with_phys_id(1024), ColId::new(1))?;
     let store_b = TableStore::new(table_with_phys_id(1025), ColId::new(1))?;
     let h1 = Handle::Int(1);
@@ -72,19 +80,13 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     store_b.insert(&mut w, &h1, &text_row(1, "b1"))?;
     w.commit().await?;
 
-    let codec = cluster.codec("anydb")?;
+    let scoped = cluster.scoped_by_name("anydb")?;
     let ka1 = store_a.row_key(&h1);
     let ka2 = store_a.row_key(&h2);
     let kb1 = store_b.row_key(&h1);
-    let raw_a1 = cluster
-      .get_value(&codec.pack_key(&ka1), u64::MAX)
-      .ok_or("missing a1")?;
-    let raw_a2 = cluster
-      .get_value(&codec.pack_key(&ka2), u64::MAX)
-      .ok_or("missing a2")?;
-    let raw_b1 = cluster
-      .get_value(&codec.pack_key(&kb1), u64::MAX)
-      .ok_or("missing b1")?;
+    let raw_a1 = scoped.get(&ka1, None, None).await?.ok_or("missing a1")?;
+    let raw_a2 = scoped.get(&ka2, None, None).await?.ok_or("missing a2")?;
+    let raw_b1 = scoped.get(&kb1, None, None).await?.ok_or("missing b1")?;
 
     // Swap frames across two tables sharing the same primary key (h1).
     let mut swap_txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -173,10 +175,10 @@ fn r17k5_swapping_frames_across_tables_pks_scopes_and_keyspaces_fails() -> TestR
     // Same table_id and handle across different API v2 keyspaces.
     let s1 = TableStore::new(table_with_phys_id(2048), ColId::new(1))?;
     let k_s1 = s1.row_key(&h1);
-    let ks0 = codec.id();
+    let ks0 = scoped.codec().id();
     let v_s1 = encode_row_xmin(&text_row(1, "s1"), 11, RowKeyAad::new(ks0, &k_s1))?;
     assert!(RowV2::parse(&v_s1, RowKeyAad::new(ks0, &k_s1)).is_ok());
-    let ks1 = anydb_base::KeyspaceId::new(ks0.get() + 1)?;
+    let ks1 = KeyspaceId::new(ks0.get() + 1)?;
     assert_checksum_err(
       s1.decode(&v_s1, &proj, RowKeyAad::new(ks1, &k_s1)),
       "cross-keyspace decode",
@@ -215,7 +217,7 @@ fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> Te
   rt.block_on(async {
     let cases = [("unindexed", table_meta()), ("indexed", indexed_meta())];
     for (label, meta) in cases {
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let store = TableStore::new(meta, ColId::new(1))?;
       let handle = Handle::Int(1);
       let key = store.row_key(&handle);
@@ -225,9 +227,10 @@ fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> Te
       store.insert(&mut w, &handle, &row_a())?;
       w.commit().await?;
 
-      let codec = cluster.codec("anydb")?;
-      let good_raw = cluster
-        .get_value(&codec.pack_key(&key), u64::MAX)
+      let scoped = cluster.scoped_by_name("anydb")?;
+      let good_raw = scoped
+        .get(&key, None, None)
+        .await?
         .ok_or("missing row")?;
       let truncated = good_raw[..good_raw.len() - 1].to_vec();
       let mut flipped = good_raw.clone();
@@ -277,8 +280,9 @@ fn r19k4_unindexed_and_indexed_dml_reject_truncated_and_flipped_old_rows() -> Te
         d.rollback().await?;
 
         // Verify stored raw bytes are unchanged after failed DML.
-        let still = cluster
-          .get_value(&codec.pack_key(&key), u64::MAX)
+        let still = scoped
+          .get(&key, None, None)
+          .await?
           .ok_or("row disappeared")?;
         assert_eq!(&still, bad_raw);
       }

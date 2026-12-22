@@ -32,7 +32,7 @@ struct SpillOut {
   depth: u8,
 }
 
-impl<B: KvClient> AggregateExec<B> {
+impl<B: KvStore> AggregateExec<B> {
   async fn load_spill_partition<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     out: &mut SpillOut,
@@ -269,7 +269,7 @@ impl<B: KvClient> AggregateExec<B> {
 }
 
 /// Seals one buffered sub-partition into the recursive spill manager.
-async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn flush_sub_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   manager: &mut SpillManager<SpillBackend>,
   part: usize,
   buffer: &mut Vec<DataRow>,
@@ -322,7 +322,7 @@ impl GroupSpillOut {
   }
 
   /// Partitions and writes one batch of coordinator partial groups.
-  pub(crate) async fn append<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn append<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     groups: GroupValueLi,
     ctx: &mut ExecContext<D, P, B>,
@@ -340,7 +340,7 @@ impl GroupSpillOut {
 }
 
 /// Encodes one group batch as a single-row bytea chunk and writes its run.
-async fn write_group_spill_run<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn write_group_spill_run<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   manager: &mut SpillManager<SpillBackend>,
   part: usize,
   batch: &mut GroupValueLi,
@@ -363,7 +363,7 @@ async fn write_group_spill_run<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Partitions partial groups by salted key hash into bounded encoded batches.
-async fn spill_group_li_salted<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn spill_group_li_salted<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   manager: &mut SpillManager<SpillBackend>,
   set: &[usize],
   groups: GroupValueLi,
@@ -401,7 +401,7 @@ async fn spill_group_li_salted<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(())
 }
 
-impl<B: KvClient> AggregateExec<B> {
+impl<B: KvStore> AggregateExec<B> {
   /// Loads one spilled coordinator group partition, recursing if it overflows.
   async fn load_group_spill_partition<D: SqlDialect, P: SysViewHostSpi>(
     &self,

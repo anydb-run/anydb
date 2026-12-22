@@ -1,16 +1,45 @@
 //! Structured errors for index encoding, maintenance and vector search.
 
 use core::result;
+use std::time::Instant;
 
 use anydb_base::{
   ColId, IndexId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNIQUE_VIOLATION, SqlDiag,
+  TimeoutBudget, Tso,
 };
 use anydb_catalog::IndexState;
+use anydb_kv_spi::KvErr;
+use hlc_clock::HlcTs;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
+
+/// Validates `budget` against the wall clock and returns its effective deadline.
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
+  budget
+    .check(Instant::now())
+    .map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))?;
+  Ok(budget.effective_deadline())
+}
+
+/// Projects an [`HlcTs`] into its monotonic 64-bit `Tso` representation.
+#[inline]
+pub(crate) fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
+  Tso::compose(ts.physical_ms, u64::from(ts.logical))
+    .map(Tso::get)
+    .map_err(|err| Error::Catalog(anydb_catalog::Error::Wire(err)))
+}
+
+/// Maps catalog KV errors directly onto [`Error::Kv`].
+#[inline]
+pub(crate) fn map_catalog_err(err: anydb_catalog::Error) -> Error {
+  match err {
+    anydb_catalog::Error::Kv(kv) => Error::Kv(kv),
+    other => Error::Catalog(other),
+  }
+}
 
 /// Failure raised by the index layer.
 #[derive(Debug, Error)]
@@ -62,7 +91,7 @@ pub enum Error {
   #[error(transparent)]
   Catalog(#[from] anydb_catalog::Error),
 
-  /// The TiKV tuple codec failed.
+  /// The tuple codec failed.
   #[error(transparent)]
   Tuple(#[from] anydb_tuple::Error),
 
@@ -72,7 +101,7 @@ pub enum Error {
 
   /// The storage layer failed.
   #[error(transparent)]
-  Kv(#[from] anydb_kv::KvError),
+  Kv(#[from] KvErr),
 }
 
 impl Error {
@@ -83,7 +112,7 @@ impl Error {
       Self::PredicateType => anydb_base::SQLSTATE_DATATYPE_MISMATCH,
       Self::Catalog(error) => error.sqlstate(),
       Self::Expr(error) => error.sqlstate(),
-      Self::Kv(error) => error.sqlstate(),
+      Self::Kv(error) => anydb_catalog::Error::Kv(error.clone()).sqlstate(),
       Self::UniqueViolation(_) => SQLSTATE_UNIQUE_VIOLATION,
       Self::InvalidVector => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::Tuple(_) | Self::CorruptEntry(_) => SQLSTATE_DATA_EXCEPTION,

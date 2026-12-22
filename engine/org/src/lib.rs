@@ -40,8 +40,8 @@ mod model;
 mod quota;
 mod retire;
 mod role_index;
+mod row;
 mod store;
-mod tikv;
 
 use anydb_base::NodeId;
 pub use auth::{DEFAULT_DISCONNECT_GRACE_MS, LEASE_RENEW_MARGIN_MS, LEASE_TTL_MS, OrgPlane};
@@ -53,8 +53,8 @@ pub use cache::{
   OrgInvalidationTarget,
 };
 pub use destroy::{
-  OrgDestroyError, OrgDestroySpi, has_org_destroy_handler, register_org_destroy_handler,
-  register_org_destroy_hook, unregister_org_destroy_hook,
+  has_org_destroy_handler, register_org_destroy_handler, register_org_destroy_hook,
+  unregister_org_destroy_hook,
 };
 pub use error::{Error, Result};
 pub use key::{
@@ -74,7 +74,7 @@ pub use key::{
   platform_binding_key, platform_binding_prefix, user_key, user_name_key, user_name_org_prefix,
   user_org_prefix,
 };
-pub use lookup::{AuthLookup, DatabasePolicy, HostMatcher, OrgLoader, host_match};
+pub use lookup::{AuthLookup, DatabasePolicy, OrgLoader};
 pub use model::{
   AclDoc, AclDocKind, AclRecord, BillingCursor, BillingResource, BillingResourcePage,
   ConnLeaseSlice, DbGrant, DbResource, DbResourceEntry, DbResourcePage, DbResourceState,
@@ -87,10 +87,10 @@ pub use retire::{
   register_db_retire_handler, register_db_retire_hook, unregister_db_retire_hook,
 };
 pub use role_index::RoleMemberIndex;
-pub use store::OrgRow;
-pub use tikv::{
-  ConnLeaseStore, DB_RESOURCE_PAGE_MAX, DbRename, LeaseReq, MAX_CAS_ROUND, REQUEST_SOURCE,
-  DbRetirePage, OrgDestroyPage, OrgMetaRecorder, ResourceGroupClient, TiKvOrgStore,
+pub use row::OrgRow;
+pub use store::{
+  ConnLeaseStore, DB_RESOURCE_PAGE_MAX, DbRename, DbRetirePage, LeaseReq, MAX_CAS_ROUND,
+  OrgDestroyPage, OrgMetaRecorder, OrgStore,
   provision::{DbEngine, DbInstall, DbReceipt, InstallFuture},
   reserve::{DbRequest, DbReservation},
 };

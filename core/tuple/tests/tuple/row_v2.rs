@@ -2,7 +2,8 @@
 
 use core::mem::size_of;
 
-use anydb_base::{Crc32, KeyspaceId};
+use anydb_base::KeyspaceId;
+use crc32fast::Hasher as Crc32;
 use anydb_tuple::{Error, RowFieldLen, RowKeyAad, RowV2, encode_row_layout_xmin};
 
 use super::{TestCol, TestResult, encode_checked, encode_plain, test_aad};

@@ -3,8 +3,8 @@
 use core::str::FromStr;
 use std::net::SocketAddr;
 
-use anydb_net::TlsMode;
 use clap_args::clap::{Arg, ArgMatches, Command};
+use hio_conn::TlsMode;
 
 use super::{PROJECT, VERSION};
 use crate::error::{Error, Result};
@@ -36,7 +36,12 @@ fn daemon_arg_li() -> Vec<Arg> {
       .help("API v2 keyspace prefix shared by every engine"),
     text_arg(
       "auto-create-keyspace",
-      "create the keyspace through PD when absent (true or false)",
+      "register missing keyspaces on startup (true or false)",
+    ),
+    text_arg("data-dir", "local storage directory path"),
+    text_arg(
+      "peer-endpoint-li",
+      "comma separated cluster peer node endpoints",
     ),
     text_arg("node-id", "globally unique compute-node identifier"),
     text_arg("worker-core-cnt", "number of SQL worker cores"),
@@ -51,23 +56,18 @@ fn daemon_arg_li() -> Vec<Arg> {
     text_arg("admin-listen", "admin HTTP listener address"),
     text_arg("uds-dir", "directory of the local PostgreSQL socket"),
     text_arg("shutdown-grace-ms", "drain grace period in milliseconds"),
-    text_arg("grpc-compression", "none or gzip"),
-    text_arg("grpc-gzip-level", "gzip level"),
-    text_arg("grpc-compress-min-byte", "minimum compressed body size"),
-    text_arg("grpc-max-decode-byte", "largest decoded response body"),
     text_arg("autoid-max-entry", "resident auto-increment windows"),
     text_arg("autoid-min-step", "first auto-increment step"),
     text_arg("autoid-max-step", "largest 64-bit auto-increment step"),
     text_arg("autoid-max-step-i32", "largest 32-bit auto-increment step"),
     text_arg("autoid-ttl-ms", "auto-increment window lifetime"),
-    text_arg("pd-endpoint-li", "comma separated PD endpoints"),
     text_arg(
       "resource-group-external",
-      "TiKV resource group of user traffic",
+      "QoS resource group of user traffic",
     ),
     text_arg(
       "resource-group-internal",
-      "TiKV resource group of internal maintenance traffic",
+      "QoS resource group of internal maintenance traffic",
     ),
   ]
 }

@@ -15,13 +15,13 @@ mod cancel;
 mod error;
 mod fold;
 mod key;
+mod kv;
 mod meta;
 mod ops;
 mod progress;
 mod sink;
 mod store;
 mod summary;
-mod tikv;
 
 pub use bucket::{
   DAY_MS, HOUR_MS, META_VALUE_LEN, RAW_VALUE_LEN, UsageRow, UsageTarget, decode_meta_delta,
@@ -56,6 +56,6 @@ pub use summary::{
   ORG_SPACE_VALUE_LEN, OrgMonthSummary, OrgSpaceSummary, USER_MONTH_VALUE_LEN,
   USER_SPACE_VALUE_LEN, UserMonthSummary, UserSpaceSummary, apply_signed_count,
 };
-pub use tikv::{
-  ENGINE_CNT, MAX_CAS_ROUND, REQUEST_SOURCE, TiKvUsageStore, WRITE_BATCH_CNT, WRITE_CONCURRENCY,
+pub use kv::{
+  ENGINE_CNT, KvUsageStore, MAX_CAS_ROUND, REQUEST_SOURCE, WRITE_BATCH_CNT, WRITE_CONCURRENCY,
 };

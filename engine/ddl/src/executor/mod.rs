@@ -11,13 +11,14 @@
 use core::cell::RefCell;
 use std::collections::BTreeMap;
 
-use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{
-  BoundedLru, DatabaseId, KeyspaceSlot, LeaseOwnerId, MetaUsageCtx, OrgId, TimeoutBudget,
+  BoundedLru, DatabaseId, KeyspaceCodec, KeyspaceId, KeyspaceSlot, LeaseOwnerId, MetaUsageCtx,
+  OrgId, TimeoutBudget,
 };
 use anydb_catalog::NodeLeaseWatch;
-use anydb_kv::KvClient;
-use hio::sync::{WatchTx, watch};
+use anydb_kv_spi::KvStore;
+use hio_sync::{WatchTx, watch};
 
 use crate::{
   error::Result,
@@ -43,6 +44,7 @@ mod recovery;
 mod safepoint;
 mod schema;
 mod table;
+mod table_cas;
 mod types;
 
 pub use family::{GinBackfillHost, GinPage, GinRow, NoGinHost};
@@ -74,15 +76,19 @@ struct LocalNode {
   applied: LocalWatermark,
 }
 
-/// DDL executor bound to one TiKV backend and one shard configuration.
-pub struct DdlExecutor<B: KvClient> {
+/// DDL executor bound to one storage backend and one shard configuration.
+pub struct DdlExecutor<B: KvStore> {
   /// Control-plane backend owning `SYS_AUTOID` and identifier allocation.
   sys_backend: B,
   /// Data-plane backend owning user tables and indexes.
   backend: B,
+  /// Keyspace codec of the data-plane backend.
+  keyspace: KeyspaceCodec,
+  /// Keyspace codec of the control-plane backend.
+  sys_keyspace: KeyspaceCodec,
   /// Explicit keyspace slot stamped onto GC tasks emitted by this executor.
   keyspace_slot: KeyspaceSlot,
-  alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
+  alloc: SysIdAllocator<KvAutoIdStore<B>>,
   /// Catalog epoch stamped on every descriptor this executor publishes, keyed
   /// by owning database.
   ///
@@ -105,7 +111,7 @@ pub struct DdlExecutor<B: KvClient> {
   node_wake: WatchTx<u64>,
   /// Event-driven followers of the `SYS_NODE_LEASE` rows seen by the barrier.
   node_watch_li: RefCell<BTreeMap<u64, NodeLeaseWatch>>,
-  /// Maximum number of region scan tasks one index backfill keeps active.
+  /// Maximum number of range scan tasks one index backfill keeps active.
   backfill_concurrency: usize,
   /// In-memory byte budget of one local index backfill sort run.
   backfill_sort_byte: usize,
@@ -115,23 +121,29 @@ pub struct DdlExecutor<B: KvClient> {
   meta_usage: MetaUsageCtx,
 }
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore> DdlExecutor<B> {
   /// Creates an executor with its own process-unique DDL lease owner.
   ///
   /// `catalog_epoch` is the epoch floor used until a database is observed
   /// through a load, an invalidation or a descriptor read.
-  pub fn new(backend: B, shard_cnt: u16, catalog_epoch: u64) -> Result<Self> {
+  pub fn new(backend: B, shard_cnt: u16, catalog_epoch: u64) -> Result<Self>
+  where
+    B: Clone,
+  {
     let queue = DdlQueue::new(
       backend.clone(),
       shard_cnt,
       LeaseOwnerId::generate()?,
       DEFAULT_DDL_LEASE_MS,
     )?;
+    let default_ks = KeyspaceCodec::from_id(KeyspaceId::DEFAULT);
     let (node_wake, _initial_rx) = watch::channel(0_u64);
     Ok(Self {
-      alloc: SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
+      alloc: SysIdAllocator::new(KvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
       sys_backend: backend.clone(),
       backend,
+      keyspace: default_ks.clone(),
+      sys_keyspace: default_ks,
       keyspace_slot: KeyspaceSlot::Sys,
       catalog_epoch_li: CatalogEpochLi::new(CATALOG_EPOCH_CAP)?,
       epoch_floor: catalog_epoch,
@@ -154,6 +166,32 @@ impl<B: KvClient> DdlExecutor<B> {
     self
   }
 
+  /// Sets the data-plane keyspace codec used to stamp GC tasks and barriers.
+  #[must_use]
+  pub fn with_keyspace(mut self, keyspace: KeyspaceCodec) -> Self {
+    self.keyspace = keyspace;
+    self
+  }
+
+  /// Sets the control-plane keyspace codec used for `SYS_AUTOID` barriers.
+  #[must_use]
+  pub fn with_sys_keyspace(mut self, sys_keyspace: KeyspaceCodec) -> Self {
+    self.sys_keyspace = sys_keyspace;
+    self
+  }
+
+  /// Borrows the data-plane keyspace codec.
+  #[inline]
+  pub fn keyspace(&self) -> &KeyspaceCodec {
+    &self.keyspace
+  }
+
+  /// Borrows the control-plane keyspace codec.
+  #[inline]
+  pub fn sys_keyspace(&self) -> &KeyspaceCodec {
+    &self.sys_keyspace
+  }
+
   /// Overrides the explicit keyspace slot stamped onto emitted GC tasks.
   #[inline]
   pub const fn with_keyspace_slot(mut self, slot: KeyspaceSlot) -> Self {
@@ -167,7 +205,7 @@ impl<B: KvClient> DdlExecutor<B> {
     self.keyspace_slot
   }
 
-  /// Overrides the concurrent region scan cap of one index backfill.
+  /// Overrides the concurrent range scan cap of one index backfill.
   pub fn with_backfill_concurrency(mut self, concurrency: usize) -> Self {
     self.backfill_concurrency = concurrency.max(1);
     self
@@ -230,9 +268,14 @@ impl<B: KvClient> DdlExecutor<B> {
   /// # Errors
   ///
   /// Returns the identifier allocator construction failure.
-  pub fn with_sys_backend(mut self, sys_backend: B) -> Result<Self> {
-    self.alloc =
-      SysIdAllocator::new(TiKvAutoIdStore::new(sys_backend.clone()), AutoIdCfg::default())?;
+  pub fn with_sys_backend(mut self, sys_backend: B) -> Result<Self>
+  where
+    B: Clone,
+  {
+    self.alloc = SysIdAllocator::new(
+      KvAutoIdStore::new(sys_backend.clone()),
+      AutoIdCfg::default(),
+    )?;
     self.sys_backend = sys_backend;
     Ok(self)
   }

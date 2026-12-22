@@ -1,16 +1,17 @@
-//! Credential validity checks follow the PD TSO physical clock.
+//! Credential validity checks follow the HLC physical clock.
 
-use std::{error, time::Instant};
+use std::error;
 
-use anydb_base::{AuthCredential, EngineKind, TimeoutBudget, tso_physical_ms};
-use anydb_catalog::commit_mutation_li_at;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
-use anydb_kv_mock::MockCluster;
+use anydb_base::{AuthCredential, EngineKind, TimeoutBudget};
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_org::{
-  DbEngine, DbInstall, DbRequest, Error, InstallFuture, OrgRole, Result as OrgResult, TiKvOrgStore,
+  DbEngine, DbInstall, DbRequest, Error, InstallFuture, OrgRole, OrgStore, Result as OrgResult,
   org_role_key,
 };
-use hio::{MockRuntime, time::try_set_wall_clock_us};
+use hio::MockRuntime;
+use hio_exec::try_set_wall_clock_us;
 
 use crate::support::clock_client::{ClockClient, clock_hour};
 
@@ -35,26 +36,10 @@ impl DbEngine for Engine {
   }
 }
 
-async fn read_role(
-  client: &ClockClient,
-  key: &[u8],
-  budget: TimeoutBudget,
-) -> Result<OrgRole, Box<dyn error::Error>> {
-  let ts = client.tso().await?;
-  let value_li = client
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(anydb_org::REQUEST_SOURCE.into()),
-    })
-    .await?;
-  let raw = value_li
-    .into_iter()
-    .next()
-    .flatten()
+async fn read_role(client: &ClockClient, key: &[u8]) -> Result<OrgRole, Box<dyn error::Error>> {
+  let raw = client
+    .get(key, None, None)
+    .await?
     .ok_or("missing role row")?;
   Ok(OrgRole::decode(&raw)?)
 }
@@ -65,14 +50,10 @@ async fn write_role(
   role: &OrgRole,
   budget: TimeoutBudget,
 ) -> TestResult {
-  let ts = client.tso().await?;
-  commit_mutation_li_at(
+  commit_mutation_li(
     client,
-    ts,
-    vec![MutationEntry::put(key, &role.encode()?)],
-    key,
+    vec![CatalogMutation::put(key, &role.encode()?)],
     budget,
-    "test",
   )
   .await?;
   Ok(())
@@ -82,10 +63,9 @@ async fn write_role(
 fn r9k12a_credential_validity_is_checked_against_pd_tso_clock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = ClockClient::new(cluster, codec);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = ClockClient::new(&cluster, "anydb")?;
+    let store = OrgStore::new(client.clone());
     let budget = TimeoutBudget::empty();
     let req = DbRequest {
       source: 2,
@@ -96,7 +76,7 @@ fn r9k12a_credential_validity_is_checked_against_pd_tso_clock() -> TestResult {
     let engine = Engine(EngineKind::Pg);
     let org = store.ensure_bound_org(2, 42, budget).await?;
 
-    // TSO and the node clock start together at hour four.
+    // HLC and the node clock start together at hour four.
     clock_hour(4);
     try_set_wall_clock_us(4 * HOUR_MS * 1000).expect("wall clock");
     let receipt = store
@@ -106,8 +86,10 @@ fn r9k12a_credential_validity_is_checked_against_pd_tso_clock() -> TestResult {
 
     // An expired credential stays rejected even when the local wall clock is
     // rolled back one hour.
-    let mut role = read_role(&client, &role_key, budget).await?;
-    let ts_ms = tso_physical_ms(client.tso().await?);
+    let mut role = read_role(&client, &role_key).await?;
+    let txn = client.begin(None).await?;
+    let ts_ms = txn.start_ts().physical_ms;
+    txn.rollback().await?;
     role.valid_until_us = Some(ts_ms.saturating_mul(1_000));
     write_role(&client, &role_key, &role, budget).await?;
     try_set_wall_clock_us(3 * HOUR_MS * 1000).expect("wall clock");

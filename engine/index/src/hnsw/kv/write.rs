@@ -1,22 +1,20 @@
 //! HNSW writes: node persistence, tombstones and the incremental merge.
 
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
-use anydb_catalog::is_cas_conflict;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
-use hipstr::LocalHipStr;
+use anydb_catalog::{CatalogMutation, is_cas_conflict};
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 mod merge;
 
 use super::{
-  AdjKey, AdjMap, DEFAULT_HNSW_MAX_LEVEL, KvHnswIndex, NodeAdj, NodeData, REQUEST_SOURCE, ReadCtx,
-  mapping::wait_retry,
+  AdjKey, AdjMap, DEFAULT_HNSW_MAX_LEVEL, KvHnswIndex, NodeAdj, NodeData, mapping::wait_retry,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
   hnsw::{
     codec::{
       HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row, encode_adjacency, encode_vector,
@@ -36,6 +34,9 @@ fn is_conflict(err: &Error) -> bool {
 
 /// Staged result of one write attempt: config, level-0 lists and new epoch.
 type WriteStaged = Result<(HnswConfig, Vec<Vec<u64>>, u64)>;
+
+/// Staged write payload plus its mutation list prior to commit.
+type StagedBatch = Result<(HnswConfig, Vec<Vec<u64>>, u64, Vec<CatalogMutation>)>;
 
 /// One adjacency row staged for a two-pass prune.
 type PendingRow = (u64, Vec<u64>, Option<Vec<f32>>);
@@ -60,22 +61,23 @@ pub struct NodeWrite<'a> {
   pub neighbor_li: &'a [u64],
 }
 
-impl<B: KvClient> KvHnswIndex<B> {
+impl<B: KvStore> KvHnswIndex<B> {
   /// Queues one node for the persisted background merge.
   ///
   /// The delta row is committed through the shared catalog commit kernel, so
   /// the queue survives node restarts and is visible to every node.
   pub async fn enqueue(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
     self.clear_observed();
-    let start_ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let start_ts = txn.start_ts();
     let key = self.delta_key(node);
-    let _ = self.get_row_at(&key, start_ts, budget).await?;
+    if let Err(err) = self.get_row_at(&key, Some(start_ts), budget).await {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
     self
-      .commit_at(
-        vec![MutationEntry::put(&key, &MARKER_VALUE)],
-        &key,
-        ReadCtx::read(start_ts, budget),
-      )
+      .commit_txn_at(txn, vec![CatalogMutation::put(&key, &MARKER_VALUE)], budget)
       .await?;
     self.pending.insert(node);
     Ok(())
@@ -100,9 +102,11 @@ impl<B: KvClient> KvHnswIndex<B> {
     }];
     let mut attempt = 0_u32;
     let (config, level0_li, graph_epoch) = loop {
-      let result: WriteStaged = async {
+      let deadline = budget_deadline(budget)?;
+      let txn = self.backend.begin(deadline).await?;
+      let start_ts = txn.start_ts();
+      let staged: StagedBatch = async {
         self.clear_observed();
-        let start_ts = self.backend.tso().await?;
         let (config_missing, config, state, state_exists) = self
           .config_for_write(start_ts, vector.len(), budget)
           .await?;
@@ -123,27 +127,32 @@ impl<B: KvClient> KvHnswIndex<B> {
           ..state
         };
         mutation_li.push(
-          MutationEntry::put(&self.state_key(), &next_state.encode()?).with_assertion(
+          CatalogMutation::put(&self.state_key(), &next_state.encode()?).with_cond(
             if state_exists {
-              Assertion::Exist
+              WriteCond::IfPresent
             } else {
-              Assertion::NotExist
+              WriteCond::IfAbsent
             },
           ),
         );
         if config_missing {
           mutation_li.push(
-            MutationEntry::put(&self.meta_key(), &config.encode()?)
-              .with_assertion(Assertion::NotExist),
+            CatalogMutation::put(&self.meta_key(), &config.encode()?).with_cond(WriteCond::IfAbsent),
           );
         }
-        let primary = self.vector_key(node);
-        self
-          .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
-          .await?;
-        Ok((config, level0_li, next_state.graph_epoch))
+        Ok((config, level0_li, next_state.graph_epoch, mutation_li))
       }
       .await;
+      let result: WriteStaged = match staged {
+        Ok((config, level0_li, graph_epoch, mutation_li)) => self
+          .commit_txn_at(txn, mutation_li, budget)
+          .await
+          .map(|()| (config, level0_li, graph_epoch)),
+        Err(err) => {
+          let _ = txn.rollback().await;
+          Err(err)
+        }
+      };
       match result {
         Ok(out) => break out,
         Err(err) if is_conflict(&err) && attempt + 1 < WRITE_RETRY_MAX => {
@@ -187,9 +196,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
     let mut attempt = 0_u32;
     let (config, level0_li, graph_epoch) = loop {
-      let start_ts = self.backend.tso().await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.backend.begin(deadline).await?;
       let result: WriteStaged = self
-        .stage_and_commit_batch(node_li, Vec::new(), start_ts, dim, budget)
+        .stage_and_commit_batch(node_li, Vec::new(), txn, dim, budget)
         .await;
       match result {
         Ok(out) => break out,
@@ -209,31 +219,39 @@ impl<B: KvClient> KvHnswIndex<B> {
     Ok(())
   }
 
-  /// Persists and queues a batch of nodes together with caller mutations at
-  /// one explicit snapshot timestamp.
+  /// Persists and queues a batch of nodes together with caller mutations
+  /// inside caller-supplied transaction `txn`.
   ///
   /// The caller owns the retry loop because it must re-read the pending sync
-  /// marker and the current main row after a conflict before trying again.
+  /// marker and the current main row on a fresh transaction after a conflict.
   pub async fn put_and_enqueue_batch_at(
     &mut self,
     node_li: &[NodeWrite<'_>],
-    extra_li: Vec<MutationEntry>,
-    start_ts: u64,
+    extra_li: Vec<CatalogMutation>,
+    txn: B::Txn,
     budget: TimeoutBudget,
   ) -> Result<()> {
     let Some(first) = node_li.first() else {
+      let _ = txn.rollback().await;
       return Ok(());
     };
     let dim = first.vector.len();
-    validate_vector(first.vector)?;
+    if let Err(err) = validate_vector(first.vector) {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
     for write in node_li {
-      validate_vector(write.vector)?;
+      if let Err(err) = validate_vector(write.vector) {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
       if write.vector.len() != dim {
+        let _ = txn.rollback().await;
         return Err(Error::InvalidVector);
       }
     }
     match self
-      .stage_and_commit_batch(node_li, extra_li, start_ts, dim, budget)
+      .stage_and_commit_batch(node_li, extra_li, txn, dim, budget)
       .await
     {
       Ok((config, level0_li, graph_epoch)) => {
@@ -249,61 +267,71 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
   }
 
-  /// Stages and commits one node batch at `start_ts` without updating caches.
+  /// Stages and commits one node batch on `txn` without updating caches.
   async fn stage_and_commit_batch(
     &mut self,
     node_li: &[NodeWrite<'_>],
-    extra_li: Vec<MutationEntry>,
-    start_ts: u64,
+    extra_li: Vec<CatalogMutation>,
+    txn: B::Txn,
     dim: usize,
     budget: TimeoutBudget,
   ) -> Result<(HnswConfig, Vec<Vec<u64>>, u64)> {
-    self.clear_observed();
-    let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
-    let (config_missing, config, state, state_exists) =
-      self.config_for_write(start_ts, dim, budget).await?;
-    let existing = self
-      .load_existing_adjacency(start_ts, &node_id_li, config, budget)
-      .await?;
-    let tombstone_set = self
-      .load_tombstone_set(start_ts, &node_id_li, true, budget)
-      .await?;
-    let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1 + extra_li.len());
-    let level0_li = self.stage_node_batch(node_li, &existing, &tombstone_set, &mut mutation_li)?;
-    for write in node_li {
-      let key = self.delta_key(write.node);
-      mutation_li.push(MutationEntry::put(&key, &MARKER_VALUE));
-    }
-    self
-      .stage_pending_mapping_li(&node_id_li, start_ts, budget, &mut mutation_li)
-      .await?;
-    let next_state = HnswState {
-      graph_epoch: state.graph_epoch.saturating_add(1),
-      ..state
-    };
-    mutation_li.push(
-      MutationEntry::put(&self.state_key(), &next_state.encode()?).with_assertion(
-        if state_exists {
-          Assertion::Exist
-        } else {
-          Assertion::NotExist
-        },
-      ),
-    );
-    if config_missing {
+    let start_ts = txn.start_ts();
+    let staged: StagedBatch = async {
+      self.clear_observed();
+      let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
+      let (config_missing, config, state, state_exists) =
+        self.config_for_write(start_ts, dim, budget).await?;
+      let existing = self
+        .load_existing_adjacency(start_ts, &node_id_li, config, budget)
+        .await?;
+      let tombstone_set = self
+        .load_tombstone_set(start_ts, &node_id_li, true, budget)
+        .await?;
+      let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1 + extra_li.len());
+      let level0_li =
+        self.stage_node_batch(node_li, &existing, &tombstone_set, &mut mutation_li)?;
+      for write in node_li {
+        let key = self.delta_key(write.node);
+        mutation_li.push(CatalogMutation::put(&key, &MARKER_VALUE));
+      }
+      self
+        .stage_pending_mapping_li(&node_id_li, start_ts, budget, &mut mutation_li)
+        .await?;
+      let next_state = HnswState {
+        graph_epoch: state.graph_epoch.saturating_add(1),
+        ..state
+      };
       mutation_li.push(
-        MutationEntry::put(&self.meta_key(), &config.encode()?).with_assertion(Assertion::NotExist),
+        CatalogMutation::put(&self.state_key(), &next_state.encode()?).with_cond(
+          if state_exists {
+            WriteCond::IfPresent
+          } else {
+            WriteCond::IfAbsent
+          },
+        ),
       );
+      if config_missing {
+        mutation_li.push(
+          CatalogMutation::put(&self.meta_key(), &config.encode()?).with_cond(WriteCond::IfAbsent),
+        );
+      }
+      mutation_li.extend(extra_li);
+      if mutation_li.is_empty() {
+        return Err(Error::InvalidSpec("batch has no mutation"));
+      }
+      Ok((config, level0_li, next_state.graph_epoch, mutation_li))
     }
-    mutation_li.extend(extra_li);
-    let primary = mutation_li
-      .first()
-      .map(|mutation| mutation.key.clone())
-      .ok_or(Error::InvalidSpec("batch has no mutation"))?;
-    self
-      .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
-      .await?;
-    Ok((config, level0_li, next_state.graph_epoch))
+    .await;
+    let (config, level0_li, graph_epoch, mutation_li) = match staged {
+      Ok(ok) => ok,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    self.commit_txn_at(txn, mutation_li, budget).await?;
+    Ok((config, level0_li, graph_epoch))
   }
 
   /// Publishes a committed batch into the warm caches and pending queue.
@@ -323,20 +351,18 @@ impl<B: KvClient> KvHnswIndex<B> {
     self.clear_pending_node_li(&node_id_li);
   }
 
-  /// Deletes one pending sync marker inside its own validated transaction.
+  /// Deletes one pending sync marker inside caller-supplied transaction `txn`.
   ///
   /// Used when a tombstone has no mapped graph node: the marker still has to
   /// be retired atomically against the snapshot it was read at.
   pub async fn commit_marker_delete_at(
     &self,
     marker_key: &[u8],
-    start_ts: u64,
+    txn: B::Txn,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let mutation = MutationEntry::delete(marker_key).with_assertion(Assertion::Exist);
-    self
-      .commit_at(vec![mutation], marker_key, ReadCtx::read(start_ts, budget))
-      .await?;
+    let mutation = CatalogMutation::delete(marker_key).with_cond(WriteCond::IfPresent);
+    self.commit_txn_at(txn, vec![mutation], budget).await?;
     Ok(())
   }
 
@@ -347,7 +373,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// vectors instead of leaving the previous payload behind.
   async fn load_existing_adjacency(
     &self,
-    start_ts: u64,
+    start_ts: HlcTs,
     node_li: &[u64],
     config: HnswConfig,
     budget: TimeoutBudget,
@@ -367,19 +393,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         key_kind_li.push((node, Some(layer_u8)));
       }
     }
-    let observe_key_li = key_li.clone();
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li,
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&observe_key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(start_ts), budget).await?;
     let mut out = AdjRowMap::with_capacity(key_kind_li.len());
     for ((node, level), raw) in key_kind_li.into_iter().zip(value_li) {
       if let (Some(level), Some(raw)) = (level, raw) {
@@ -398,13 +412,13 @@ impl<B: KvClient> KvHnswIndex<B> {
     node_li: &[NodeWrite<'_>],
     existing: &AdjRowMap,
     tombstone_set: &HashSet<u64>,
-    mutation_li: &mut Vec<MutationEntry>,
+    mutation_li: &mut Vec<CatalogMutation>,
   ) -> Result<Vec<Vec<u64>>> {
     let mut level0_li = Vec::with_capacity(node_li.len());
     for write in node_li {
       let vector_key = self.vector_key(write.node);
       let vector_value = encode_vector(write.vector)?;
-      mutation_li.push(MutationEntry::put(&vector_key, &vector_value));
+      mutation_li.push(CatalogMutation::put(&vector_key, &vector_value));
       let mut neighbor_li = if write.neighbor_li.is_empty() {
         existing.get(&(write.node, 0)).cloned().unwrap_or_default()
       } else {
@@ -413,14 +427,14 @@ impl<B: KvClient> KvHnswIndex<B> {
       neighbor_li.sort_unstable();
       neighbor_li.dedup();
       let adjacency_key = self.adjacency_key(0, write.node);
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(
         &adjacency_key,
         &encode_adjacency(&neighbor_li),
       ));
       // Only a node that was previously tombstoned needs its tombstone
       // removed; an unconditional delete could resurrect a concurrent delete.
       if tombstone_set.contains(&write.node) {
-        mutation_li.push(MutationEntry::delete(&self.tombstone_key(write.node)));
+        mutation_li.push(CatalogMutation::delete(&self.tombstone_key(write.node)));
       }
       level0_li.push(neighbor_li);
     }
@@ -434,7 +448,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// never guesses their previous size from instance-local state.
   async fn load_tombstone_set(
     &self,
-    start_ts: u64,
+    start_ts: HlcTs,
     node_li: &[u64],
     include_delta: bool,
     budget: TimeoutBudget,
@@ -457,19 +471,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         key_kind_li.push((node, false));
       }
     }
-    let observe_key_li = key_li.clone();
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li,
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&observe_key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(start_ts), budget).await?;
     let mut out = HashSet::with_capacity(node_li.len());
     for ((node, is_tombstone), raw) in key_kind_li.into_iter().zip(value_li) {
       if is_tombstone && raw.is_some() {
@@ -482,23 +484,12 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Reads or creates the immutable configuration for a write of `dim` widths.
   async fn config_for_write(
     &self,
-    start_ts: u64,
+    start_ts: HlcTs,
     dim: usize,
     budget: TimeoutBudget,
   ) -> Result<(bool, HnswConfig, HnswState, bool)> {
     let key_li = vec![self.meta_key(), self.state_key()];
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li: key_li.clone(),
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(start_ts), budget).await?;
     let mut value_li = value_li.into_iter();
     let config_row = match value_li.next().flatten() {
       Some(raw) => Some(HnswConfig::decode(&raw)?),
@@ -529,37 +520,46 @@ impl<B: KvClient> KvHnswIndex<B> {
 
   /// Persists a tombstone and its merge row under `budget`.
   ///
-  /// The tombstone value is the deletion epoch, which is exactly the commit
-  /// timestamp of this write: it is strictly monotonic, so the merge can
-  /// advance the state row's deletion frontier without reading every row.
+  /// The tombstone value is the deletion epoch, which is strictly monotonic,
+  /// so the merge can advance the state row's deletion frontier without reading
+  /// every row.
   pub async fn mark_tombstone(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
-    let epoch = self.backend.tso().await?;
-    self
-      .mark_tombstone_at(node, Vec::new(), epoch, budget)
-      .await
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    self.mark_tombstone_at(node, Vec::new(), txn, budget).await
   }
 
-  /// Persists a tombstone and its merge row at an explicit snapshot timestamp.
+  /// Persists a tombstone and its merge row inside caller-supplied transaction `txn`.
   pub async fn mark_tombstone_at(
     &mut self,
     node: u64,
-    extra_li: Vec<MutationEntry>,
-    start_ts: u64,
+    extra_li: Vec<CatalogMutation>,
+    txn: B::Txn,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.clear_observed();
+    let start_ts = txn.start_ts();
+    let epoch = match hlc_to_tso_u64(start_ts) {
+      Ok(epoch) => epoch,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     let tombstone_key = self.tombstone_key(node);
     let delta_key = self.delta_key(node);
-    let _ = self
+    if let Err(err) = self
       .load_tombstone_set(start_ts, &[node], true, budget)
-      .await?;
+      .await
+    {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
     let mut mutation_li = Vec::with_capacity(2 + extra_li.len());
-    mutation_li.push(MutationEntry::put(&tombstone_key, &start_ts.to_be_bytes()));
-    mutation_li.push(MutationEntry::put(&delta_key, &MARKER_VALUE));
+    mutation_li.push(CatalogMutation::put(&tombstone_key, &epoch.to_be_bytes()));
+    mutation_li.push(CatalogMutation::put(&delta_key, &MARKER_VALUE));
     mutation_li.extend(extra_li);
-    self
-      .commit_at(mutation_li, &tombstone_key, ReadCtx::read(start_ts, budget))
-      .await?;
+    self.commit_txn_at(txn, mutation_li, budget).await?;
     self.pending.insert(node);
     self.vector_cache.remove(&node);
     let max_level = self

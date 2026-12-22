@@ -692,12 +692,12 @@ fn complement_from<B: TupleBuf>(out: &mut B, start: usize) {
     *byte = !*byte;
   }
 }
-/// Returns the encoded payload length of one `MyDecimal` header.
-///
-/// The caller may use this to slice the first datum out of a larger frame.
-pub(crate) fn encoded_len(raw: &[u8]) -> Result<usize> {
-  header(raw).map(|(_, _, len)| len)
+/// Borrows the first complete decimal from a sequence of encoded datums.
+pub(crate) fn encoded(raw: &[u8]) -> Result<&[u8]> {
+  let (_, _, len) = header(raw)?;
+  raw.get(..len).ok_or(Error::UnexpectedEof("decimal datum"))
 }
+
 /// Parses and validates the header of one `MyDecimal` payload.
 fn header(raw: &[u8]) -> Result<(u8, u8, usize)> {
   let (&precision, tail) = raw.split_first().ok_or(Error::Decimal)?;

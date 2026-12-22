@@ -2,22 +2,23 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  ColId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind, cas_backoff_wait,
-};
-use anydb_catalog::{IndexMeta, TableMeta, is_cas_conflict};
+use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutKind, cas_backoff_wait, next_key};
+use anydb_catalog::{CatalogMutation, IndexMeta, TableMeta, is_cas_conflict};
 use anydb_index::{Error as IndexError, Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv::{GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_store::{RowKeyAad, TableStore};
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_store::TableStore;
+use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
 
 use super::{
-  DdlExecutor, HnswBuildTarget, family::FamilyBuild,
+  CheckpointCadence, DdlExecutor, HnswBuildTarget,
+  family::FamilyBuild,
   index_build::{BackfillRun, HnswUsageLog},
   safepoint::BackfillBarrier,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  gc::SafePointPlane,
   job::{DdlJob, JobCheckpoint, TableLease},
 };
 
@@ -29,18 +30,18 @@ const HNSW_FLUSH_BATCH: usize = 256;
 const HNSW_PAGE_RETRY_MAX: u32 = 16;
 
 /// Backfill batch inputs plus the collector for committed graph byte deltas.
-pub(super) struct HnswBackfillRun<'a, P: GcPd> {
+pub(super) struct HnswBackfillRun<'a, P: SafePointPlane> {
   pub(super) run: BackfillRun<'a, P>,
   pub(super) usage_log: Option<&'a HnswUsageLog>,
 }
 
-impl<B: KvClient + Clone> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Backfills one HNSW index from the table snapshot.
   ///
   /// The build writes vector, adjacency and queue rows under the index prefix
   /// and finally merges every queued node into the persisted graph, so the
   /// index is searchable as soon as a builder becomes `Public`.
-  pub(super) async fn backfill_hnsw<P: GcPd>(
+  pub(super) async fn backfill_hnsw<P: SafePointPlane>(
     &self,
     build: FamilyBuild<'_>,
     target: Option<HnswBuildTarget>,
@@ -54,11 +55,16 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       batch,
       budget,
       abort,
-      pd,
+      safe_point,
     } = run;
     // Every page reads the same snapshot timestamp; the optional barrier pins
     // history there until the build finishes.
-    let read_ts = self.backend().tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let probe = self.backend().begin(deadline).await?;
+    let read_hlc = probe.start_ts();
+    let read_ts = hlc_to_tso_u64(read_hlc);
+    let _ = probe.rollback().await;
+    let read_ts = read_ts?;
     let col_id = hnsw_key_column(meta, index)?;
     let phys_table_id = target.map_or(meta.phys_table_id, |target| target.phys_table_id);
     let spec = KvHnsw {
@@ -71,10 +77,15 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       hnsw_metric(index),
       HNSW_BUILD_CACHE_CAP,
     )?;
-    let mut barrier = match pd {
-      Some(pd) => {
+    let mut barrier = match safe_point {
+      Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(pd, self.backend().keyspace(), read_ts, nonce).await?)
+        Some(BackfillBarrier::arm(
+          safe_point,
+          self.keyspace(),
+          read_ts,
+          nonce,
+        )?)
       }
       None => None,
     };
@@ -84,7 +95,7 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       let mut applied_n = checkpoint.applied_n;
       let span = store.row_range().to_kv_bounds();
       let mut scanned = 0_usize;
-      let mut cadence = super::CheckpointCadence::new();
+      let mut cadence = CheckpointCadence::new();
       let mut dirty = false;
       for (task_begin, task_end) in self.backfill_task_li(&span) {
         let mut cursor = if start_cursor.is_empty() {
@@ -103,21 +114,15 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
           if let Some(kind) = budget.expired_kind(Instant::now()) {
             return Err(Error::Timeout(kind));
           }
+          let deadline = budget_deadline(budget)?;
           let used = effective;
           let pair_li = self
             .backend()
-            .scan(ScanReq {
-              begin: cursor.clone(),
-              end: task_end.clone(),
-              limit: used,
-              ts: read_ts,
-              mode: ReadMode::Leader,
-              busy_threshold_ms: super::BACKFILL_BUSY_THRESHOLD_MS,
-              not_fill_cache: true,
-              request_source: crate::INTERNAL_DDL_SOURCE,
-              budget,
-              now: Instant::now(),
-            })
+            .scan(
+              &KeyRange::forward(cursor.clone(), task_end.clone(), used as usize),
+              Some(read_hlc),
+              deadline,
+            )
             .await?;
           if pair_li.is_empty() {
             break;
@@ -126,16 +131,16 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
           // the lease before every page and again before merging the delta.
           lease.renew(budget).await?;
           if let Some(barrier) = barrier.as_mut() {
-            barrier.renew_if_due().await?;
+            barrier.renew_if_due()?;
           }
-          let keyspace_id = self.backend().keyspace().id();
+          let keyspace_id = self.keyspace().id();
           let mut row_li = Vec::with_capacity(pair_li.len());
-          for (key, raw) in &pair_li {
+          for pair in &pair_li {
             // A NULL vector has no graph node, but it still advances the scan
             // cursor exactly like any other row.
-            let aad = RowKeyAad::new(keyspace_id, key);
+            let aad = RowKeyAad::new(keyspace_id, &pair.key);
             let vector = match store
-              .decode_projected(raw, &[col_id], aad)?
+              .decode_projected(&pair.val, &[col_id], aad)?
               .into_iter()
               .next()
             {
@@ -143,42 +148,46 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
               Some(OwnedDatum::Null) => continue,
               _ => return Err(Error::InvalidTable("hnsw key column is not a vector")),
             };
-            let handle = store.decode_row_handle(key)?;
+            let handle = store.decode_row_handle(&pair.key)?;
             row_li.push((handle, vector));
           }
           let mut attempt = 0_u32;
           loop {
-            let start_ts = self.backend().tso().await?;
-            // Re-read the main rows at the graph write snapshot and fence the
-            // same transaction with same-value main-row writes. A concurrent
-            // DML commit then conflicts with the graph write instead of being
+            let deadline = budget_deadline(budget)?;
+            let txn = self.backend().begin(deadline).await?;
+            let start_hlc = txn.start_ts();
+            // Re-read the main rows inside `txn` and fence the same
+            // transaction with same-value main-row writes. A concurrent DML
+            // commit then conflicts with the graph write instead of being
             // overwritten by a stale backfill vector or resurrecting a delete.
-            let current_li = self
-              .current_hnsw_row_li(store, col_id, &row_li, start_ts, budget)
-              .await?;
-            let mut node_li = Vec::with_capacity(current_li.len());
-            for (handle, vector, _) in &current_li {
-              // The bind writes the persisted mapping pair, so the graph node
-              // is reachable through the same authoritative handle the DML
-              // write path binds.
-              let node = vector_index.bind_node_at(handle, start_ts, budget).await?;
-              node_li.push((node, vector.as_slice()));
+            let prep: Result<_> = async {
+              let current_li = self
+                .current_hnsw_row_li(&txn, store, col_id, &row_li, deadline)
+                .await?;
+              let mut write_li = Vec::with_capacity(current_li.len());
+              let mut extra_li = Vec::with_capacity(current_li.len());
+              for (handle, vector, mutation) in current_li {
+                // Bind the same handle mapping used by the DML write path.
+                let node = vector_index.bind_node_at(handle, start_hlc, budget).await?;
+                write_li.push(NodeWrite {
+                  node,
+                  vector,
+                  neighbor_li: &[],
+                });
+                extra_li.push(mutation);
+              }
+              Ok((write_li, extra_li))
             }
-            let write_li: Vec<NodeWrite<'_>> = node_li
-              .iter()
-              .map(|(node, vector)| NodeWrite {
-                node: *node,
-                vector,
-                neighbor_li: &[],
-              })
-              .collect();
-            let mut extra_li = Vec::with_capacity(current_li.len());
-            for (handle, _, raw) in &current_li {
-              let row_key = store.row_key(handle);
-              extra_li.push(MutationEntry::put(&row_key, raw));
-            }
+            .await;
+            let (write_li, extra_li) = match prep {
+              Ok(ok) => ok,
+              Err(err) => {
+                let _ = txn.rollback().await;
+                return Err(err);
+              }
+            };
             match vector_index
-              .put_and_enqueue_batch_at(&write_li, extra_li, start_ts, budget)
+              .put_and_enqueue_batch_at(&write_li, extra_li, txn, budget)
               .await
             {
               Ok(()) => break,
@@ -192,10 +201,10 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
           scanned = scanned.saturating_add(pair_li.len());
           applied_n = applied_n.saturating_add(pair_li.len() as u64);
           effective = used.saturating_mul(2).min(batch);
-          let Some((last, _)) = pair_li.last() else {
+          let Some(last) = pair_li.last() else {
             break;
           };
-          let next_cursor = anydb_base::next_key(last);
+          let next_cursor = next_key(&last.key);
           job.set_checkpoint(&JobCheckpoint {
             object_id: index.index_id.get(),
             cursor: next_cursor.clone(),
@@ -231,7 +240,7 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
         }
         lease.renew(budget).await?;
         if let Some(barrier) = barrier.as_mut() {
-          barrier.renew_if_due().await?;
+          barrier.renew_if_due()?;
         }
         if vector_index.flush_delta(HNSW_FLUSH_BATCH, budget).await? == 0 {
           break;
@@ -242,7 +251,7 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
     }
     .await;
     let released = match barrier {
-      Some(barrier) => barrier.release().await,
+      Some(barrier) => barrier.release(),
       None => Ok(()),
     };
     let (usage_delta, usage_commit_ts) = vector_index.take_usage_delta();
@@ -264,46 +273,38 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
   }
 
   /// Keeps snapshot rows whose current main-table row still carries the vector.
-  ///
-  /// The current rows are read at a fresh snapshot before the graph write, so
-  /// a concurrent update or delete observed there is removed from the batch.
-  async fn current_hnsw_row_li(
+  async fn current_hnsw_row_li<'a>(
     &self,
+    txn: &B::Txn,
     store: &TableStore,
     col_id: ColId,
-    row_li: &[(Handle, Vec<f32>)],
-    ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<(Handle, Vec<f32>, Vec<u8>)>> {
+    row_li: &'a [(Handle, Vec<f32>)],
+    deadline: Option<Instant>,
+  ) -> Result<Vec<(&'a Handle, &'a [f32], CatalogMutation)>> {
     if row_li.is_empty() {
       return Ok(Vec::new());
     }
-    let keyspace_id = self.backend().keyspace().id();
+    let keyspace_id = self.keyspace().id();
     let key_li: Vec<Vec<u8>> = row_li
       .iter()
       .map(|(handle, _)| store.row_key(handle))
       .collect();
-    let raw_li = self
-      .backend()
-      .get(GetReq {
-        key_li: key_li.clone(),
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?;
+    let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    let raw_li = txn.batch_get(&key_ref_li, deadline).await?;
     let mut keep_li = Vec::with_capacity(row_li.len());
-    for (((handle, vector), key), raw) in row_li.iter().zip(&key_li).zip(raw_li) {
+    for (((handle, vector), key), raw) in row_li.iter().zip(key_li).zip(raw_li) {
       let Some(raw) = raw else {
         continue;
       };
-      let value_li = store.decode_projected(&raw, &[col_id], RowKeyAad::new(keyspace_id, key))?;
+      let value_li = store.decode_projected(&raw, &[col_id], RowKeyAad::new(keyspace_id, &key))?;
       if let Some(OwnedDatum::Vector(current)) = value_li.into_iter().next()
         && current.as_slice() == vector.as_slice()
       {
-        keep_li.push((handle.clone(), vector.clone(), raw));
+        keep_li.push((
+          handle,
+          vector.as_slice(),
+          CatalogMutation::put_owned(key, raw),
+        ));
       }
     }
     Ok(keep_li)

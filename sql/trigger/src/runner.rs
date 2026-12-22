@@ -15,7 +15,7 @@ use core::marker::PhantomData;
 use anydb_base::ColId;
 use anydb_catalog::TableMeta;
 use anydb_sql_dialect::SqlDialect;
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 use log::debug;
 
 use crate::{

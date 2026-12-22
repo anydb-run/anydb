@@ -4,7 +4,7 @@ use anydb_base::{SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, PlanId, PlanIr, PlanNode, ScanNode,
-  opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{LocalExec, SplitterCtx, ScanPushdown, PushdownSplitter},
 };
 use anydb_sql_dialect::{MariaDbDialect, PgDialect, SqlDialect};
 
@@ -56,11 +56,11 @@ fn deep_filter_chain() -> Result<PlanIr, Error> {
 fn split_deep<D: SqlDialect>() -> Result<(), Error> {
   let plan = deep_filter_chain()?;
   let split =
-    TiKvPushdownSplitter::<D>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+    PushdownSplitter::<D>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   // The scan lowers into TiKV and every constant filter rides along in the
   // pushed selection; nothing may fall back to a local pipeline.
   assert!(
-    split.has_exec(|exec| matches!(exec, TiKvExec::TableScan { .. })),
+    split.has_exec(|exec| matches!(exec, ScanPushdown::TableScan { .. })),
     "deep chain must still choose the TiKV scan"
   );
   assert!(
@@ -96,15 +96,15 @@ fn a_deep_limit_chain_merges_into_one_local_limit() {
       .expect("limit");
   }
   let plan = plan.with_root(root);
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())
     .expect("split");
   assert!(
-    split.has_exec(|exec| matches!(exec, TiKvExec::TableScan { .. })),
+    split.has_exec(|exec| matches!(exec, ScanPushdown::TableScan { .. })),
     "the scan below nested limits still pushes"
   );
   assert!(
-    !split.has_exec(|exec| matches!(exec, TiKvExec::Limit { .. })),
+    !split.has_exec(|exec| matches!(exec, ScanPushdown::Limit { .. })),
     "nested limits cannot merge into one scan limit"
   );
   assert!(

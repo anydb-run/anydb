@@ -4,9 +4,7 @@
 use core::future::Future;
 
 /// One static scan source.
-pub enum ScanExec<B: KvClient = TiKvClient> {
-  /// TiKV coprocessor DAG pull.
-  Dag(TiKvDagExec<B>),
+pub enum ScanExec<B: KvStore> {
   /// Transactional table scan backed by `TableStore` (observes local overlay).
   Table(TableScanExec<B>),
   /// Direct point or batch point lookup.
@@ -25,7 +23,7 @@ pub enum ScanExec<B: KvClient = TiKvClient> {
   Nested(NestedExec<B>),
 }
 
-impl<B: KvClient> ScanExec<B> {
+impl<B: KvStore> ScanExec<B> {
   /// Pulls one batch.
   pub async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
@@ -34,7 +32,6 @@ impl<B: KvClient> ScanExec<B> {
     #[cfg(debug_assertions)]
     {
       match self {
-        Self::Dag(exec) => box_dag(exec, ctx).await,
         Self::Table(exec) => box_table(exec, ctx).await,
         Self::Point(exec) => box_point(exec, ctx).await,
         Self::IndexLookUp(exec) => box_index_lookup(exec, ctx).await,
@@ -47,7 +44,6 @@ impl<B: KvClient> ScanExec<B> {
     }
     #[cfg(not(debug_assertions))]
     match self {
-      Self::Dag(exec) => exec.next_chunk(ctx).await,
       Self::Table(exec) => exec.next_chunk(ctx).await,
       Self::Point(exec) => exec.next_chunk(ctx).await,
       Self::IndexLookUp(exec) => exec.next_chunk(ctx).await,
@@ -66,7 +62,6 @@ impl<B: KvClient> ScanExec<B> {
   /// Restarts the scan from its first range.
   pub fn reset(&mut self) -> Result<()> {
     match self {
-      Self::Dag(exec) => exec.reset(),
       Self::Table(exec) => exec.reset(),
       Self::Point(exec) => exec.reset(),
       Self::IndexLookUp(exec) => exec.reset(),
@@ -82,22 +77,13 @@ impl<B: KvClient> ScanExec<B> {
 
 /// Boxes one scan pull so the enum dispatch keeps a small debug stack frame.
 ///
-/// The debug-profile future of a table or DAG scan spans several hundred
-/// kilobytes; constructing it directly inside `ScanExec::next_chunk` reserves
-/// that much stack per poll. The helper builds and boxes the future on its own
-/// transient frame, so the dispatch state machine only stores a pointer.
+/// The debug-profile future of a table scan spans several hundred kilobytes;
+/// constructing it directly inside `ScanExec::next_chunk` reserves that much
+/// stack per poll. The helper builds and boxes the future on its own transient
+/// frame, so the dispatch state machine only stores a pointer.
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_dag<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-  exec: &'a mut TiKvDagExec<B>,
-  ctx: &'a mut ExecContext<D, P, B>,
-) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
-  cold_stack(exec.next_chunk(ctx))
-}
-
-#[inline(never)]
-#[cfg(debug_assertions)]
-fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut TableScanExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
@@ -106,7 +92,7 @@ fn box_table<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut PointGetExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
@@ -115,7 +101,7 @@ fn box_point<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut IndexLookUpExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
@@ -124,7 +110,7 @@ fn box_index_lookup<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_index_merge<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_index_merge<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut IndexMergeExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
@@ -133,7 +119,7 @@ fn box_index_merge<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut TableSampleExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
@@ -142,7 +128,7 @@ fn box_sample<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_virtual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_virtual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut SysScanExec,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {

@@ -7,13 +7,13 @@ use std::{
   time::Duration,
 };
 
-use anydb::{
-  AnyDbConfig, BackoffCfg, GrpcCompression, GrpcCompressionCfg,
-  config::{DEFAULT_PD_ENDPOINT, DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL},
-};
 use anydb_base::{EngineKind, TimeoutCeiling};
-use anydb_net::TlsMode;
+use anydb_runtime::{
+  AnyDbConfig, BackoffCfg,
+  config::{DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL},
+};
 use clap_args::clap::ArgMatches;
+use hio_conn::TlsMode;
 
 use crate::error::{Error, Result};
 
@@ -37,7 +37,9 @@ pub use cli::{configure_cmd, parse_arg};
 use cli::{
   parse_addr, parse_bool, parse_cpu_li, parse_or, parse_tls_mode, parse_u64, split_csv, text,
 };
-pub use file::{AutoIdFileCfg, EngineFileCfg, FileCfg, TikvFileCfg, UsageFileCfg, ValkeyFileCfg};
+pub use file::{
+  AutoIdFileCfg, EngineFileCfg, FileCfg, StorageFileCfg, UsageFileCfg, ValkeyFileCfg,
+};
 pub use listener::engine_cfg_of;
 use listener::{build_engine_li, validate_listener_li};
 use notify::normalize_notify_flags;
@@ -203,35 +205,15 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     .map(PathBuf::from);
   let tls_key = text(matches, "tls-key").or(file.tls_key).map(PathBuf::from);
 
-  let tikv = file.tikv.unwrap_or_default();
-  let pd_raw = text(matches, "pd-endpoint-li")
-    .or(tikv.pd_endpoint_li.clone())
-    .unwrap_or_else(|| String::from(DEFAULT_PD_ENDPOINT));
-  let grpc_mode = match text(matches, "grpc-compression")
-    .or(tikv.grpc_compression.clone())
-    .as_deref()
-  {
-    Some("gzip") => GrpcCompression::Gzip,
-    Some("none") | None => GrpcCompression::None,
-    Some(other) => {
-      return Err(Error::Invalid(format!(
-        "unknown grpc compression `{other}`"
-      )));
-    }
-  };
-  let grpc_compression = GrpcCompressionCfg {
-    mode: grpc_mode,
-    gzip_level: parse_or(matches, "grpc-gzip-level", tikv.grpc_gzip_level)?.unwrap_or(2),
-    compress_min_byte: parse_or(
-      matches,
-      "grpc-compress-min-byte",
-      tikv.grpc_compress_min_byte,
-    )?
-    .unwrap_or(1024),
-    max_decode_byte: parse_or(matches, "grpc-max-decode-byte", tikv.grpc_max_decode_byte)?
-      .unwrap_or(64 * 1024 * 1024),
-    accept_encoding: true,
-  };
+  let storage = file.storage.unwrap_or_default();
+  let data_dir = text(matches, "data-dir")
+    .or(file.data_dir)
+    .or(storage.data_dir)
+    .map(PathBuf::from);
+  let peer_endpoint_li = text(matches, "peer-endpoint-li")
+    .or(file.peer_endpoint_li)
+    .or(storage.peer_endpoint_li)
+    .map_or_else(Vec::new, |raw| split_csv(&raw).map(str::to_owned).collect());
 
   let base = AnyDbConfig::default();
   let autoid_file = file.autoid.unwrap_or_default();
@@ -248,9 +230,9 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     parse_or(matches, "autoid-ttl-ms", autoid_file.ttl_ms)?.unwrap_or(base.autoid.ttl_ms);
 
   let usage = file.usage.unwrap_or_default();
-  let pd_endpoint_li = split_csv(&pd_raw).map(str::to_owned).collect();
   let engine = AnyDbConfig {
-    pd_endpoint_li,
+    data_dir,
+    peer_endpoint_li,
     keyspace,
     node_id,
     auto_create_keyspace: match text(matches, "auto-create-keyspace") {
@@ -263,21 +245,18 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     tls_mode,
     tls_cert,
     tls_key,
-    grpc_compression,
     autoid,
-    enable_region_bucket: tikv.enable_region_bucket.unwrap_or(true),
-    replica_read_busy_threshold_ms: tikv.replica_read_busy_threshold_ms.unwrap_or(100),
-    enable_rc_check_ts: tikv.enable_rc_check_ts.unwrap_or(true),
+    enable_rc_check_ts: storage.enable_rc_check_ts.unwrap_or(true),
     resource_group_external: text(matches, "resource-group-external")
-      .or(tikv.resource_group_external)
+      .or(storage.resource_group_external)
       .unwrap_or_else(|| String::from(DEFAULT_RESOURCE_GROUP_EXTERNAL)),
     resource_group_internal: text(matches, "resource-group-internal")
-      .or(tikv.resource_group_internal)
+      .or(storage.resource_group_internal)
       .unwrap_or_else(|| String::from(DEFAULT_RESOURCE_GROUP_INTERNAL)),
     backoff_cfg: BackoffCfg {
-      base_delay: Duration::from_millis(tikv.backoff_base_ms.unwrap_or(2)),
-      max_delay: Duration::from_millis(tikv.backoff_max_ms.unwrap_or(2_000)),
-      max_attempt: tikv.backoff_max_attempt.unwrap_or(12),
+      base_delay: Duration::from_millis(storage.backoff_base_ms.unwrap_or(2)),
+      max_delay: Duration::from_millis(storage.backoff_max_ms.unwrap_or(2_000)),
+      max_attempt: storage.backoff_max_attempt.unwrap_or(12),
       jitter_pct: 20,
     },
     usage_flush_interval_ms: usage

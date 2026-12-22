@@ -19,7 +19,7 @@ use anydb_trigger::{
   TransitionCapture, TriggerSet,
 };
 use catalog::*;
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 use hipstr::{LocalHipByt, LocalHipStr};
 use support::*;
 

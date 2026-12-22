@@ -375,8 +375,27 @@ impl FlatBuildKeys {
     *self = Self::None;
   }
 
-  fn build(build_chunk_li: &[DataChunk], build_key_li: &[ScalarExpr], row_cnt: usize) -> Self {
-    if build_chunk_li.is_empty() || row_cnt == 0 {
+  fn build(
+    build_chunk_li: &[DataChunk],
+    build_key_li: &[ScalarExpr],
+    row_cnt: usize,
+    available: usize,
+  ) -> Self {
+    let Some(first) = build_chunk_li.first() else {
+      return Self::None;
+    };
+    let width = match build_key_li.len() {
+      1 => size_of::<i64>(),
+      2 => size_of::<(i64, i64)>(),
+      _ => return Self::None,
+    };
+    if row_cnt == 0 || row_cnt > available / width {
+      return Self::None;
+    }
+    if !build_key_li.iter().all(|key| {
+      matches!(key, ScalarExpr::Col(col)
+        if first.lane(*col).and_then(IntSlice::from_lane).is_some_and(int_slice_fits_i64))
+    }) {
       return Self::None;
     }
     match build_key_li {
@@ -552,9 +571,7 @@ impl<'a> ColKeyMatcher<'a> {
   fn try_eq_flat(&self, probe_phys: usize, build_idx: usize) -> Result<Option<bool>> {
     match &self.kind {
       ColKeyMatchKind::FlatSingleInt { probe, build_k } => {
-        let Some(&bk) = build_k.get(build_idx) else {
-          return Ok(Some(false));
-        };
+        let bk = build_k[build_idx];
         let Some(pk) = int_slice_i64(*probe, probe_phys)? else {
           return Ok(Some(false));
         };
@@ -565,9 +582,7 @@ impl<'a> ColKeyMatcher<'a> {
         probe1,
         build_k2,
       } => {
-        let Some(&(b0, b1)) = build_k2.get(build_idx) else {
-          return Ok(Some(false));
-        };
+        let (b0, b1) = build_k2[build_idx];
         let (Some(p0), Some(p1)) = (
           int_slice_i64(*probe0, probe_phys)?,
           int_slice_i64(*probe1, probe_phys)?,
@@ -577,6 +592,37 @@ impl<'a> ColKeyMatcher<'a> {
         Ok(Some(p0 == b0 && p1 == b1))
       }
       _ => Ok(None),
+    }
+  }
+
+  /// Resolve one linked candidate using the same key path for both probe loops.
+  #[inline]
+  fn matching_handle(
+    &self,
+    probe_row: usize,
+    probe_phys: usize,
+    index: usize,
+    handles: &[RowHandle],
+    chunks: &[DataChunk],
+  ) -> Result<Option<RowHandle>> {
+    match self.try_eq_flat(probe_phys, index)? {
+      Some(false) => Ok(None),
+      Some(true) => Ok(Some(handles[index])),
+      None => {
+        let handle = handles[index];
+        let chunk = handle.chunk as usize;
+        Ok(
+          self
+            .eq_row(
+              probe_row,
+              probe_phys,
+              chunk,
+              &chunks[chunk],
+              handle.row as usize,
+            )?
+            .then_some(handle),
+        )
+      }
     }
   }
 
@@ -645,7 +691,7 @@ fn probe_rf_slice<'a>(
   if !filter.is_enabled() {
     return None;
   }
-  let rf_hashes = hash_li.get(base..row_cnt.min(hash_li.len()))?;
+  let rf_hashes = &hash_li[base..row_cnt];
   if rf_hashes.len() <= buf.len() {
     filter.may_contain_opt_slice(rf_hashes, &mut buf[..rf_hashes.len()]);
     Some(&buf[..rf_hashes.len()])
@@ -656,7 +702,17 @@ fn probe_rf_slice<'a>(
   }
 }
 
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
+  /// Share the work-memory limit between the hash table and optional flat keys.
+  fn prepare_flat_keys(&mut self) {
+    self.flat_build_keys = FlatBuildKeys::build(
+      &self.build_chunk_li,
+      &self.build_key_li,
+      self.build_handle_li.len(),
+      self.work_mem.saturating_sub(self.resident_build_byte()),
+    );
+  }
+
   /// Retained build-side bytes from resident chunks, handles, hash chains and
   /// match metadata, maintained in `O(1)` from vector capacities.
   fn resident_build_byte(&self) -> usize {

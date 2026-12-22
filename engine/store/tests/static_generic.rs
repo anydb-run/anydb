@@ -4,23 +4,23 @@
 use std::error;
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TxnStateTag};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   cfg: SqlTxnCfg,
-) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  Ok(SqlTxn::begin(store, cfg).await?)
 }
 
-/// Resolves the transaction client statically for any backend.
-fn assert_client<B: KvClient>(_txn: &SqlTxn<B>) {}
+/// Resolves the transaction store statically for any backend.
+fn assert_client<B: KvStore>(_txn: &SqlTxn<B>) {}
 
 fn serial_cfg() -> SqlTxnCfg {
   SqlTxnCfg::new()
@@ -32,7 +32,7 @@ fn serial_cfg() -> SqlTxnCfg {
 fn simulator_transaction_detects_ssi_read_set_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut left = begin(&cluster, serial_cfg()).await?;
     let mut right = begin(&cluster, serial_cfg()).await?;
     assert_client(&left);
@@ -57,30 +57,27 @@ fn simulator_transaction_detects_ssi_read_set_conflict() -> TestResult {
 fn simulator_transaction_detects_server_side_lock_loss() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
     let cfg = SqlTxnCfg::new().pessimistic();
     let mut owner = begin(&cluster, cfg.clone()).await?;
     let mut other = begin(&cluster, cfg).await?;
     owner
       .lock_key_li(
         &[b"outer-key".to_vec()],
-        LockStrength::Update,
+        LockStrength::Share,
+        LockWait::Block,
+      )
+      .await?;
+    other
+      .lock_key_li(
+        &[b"outer-key".to_vec()],
+        LockStrength::Share,
         LockWait::Block,
       )
       .await?;
     owner.savepoint("s")?;
-    // Drop the outer lock in the authoritative server table only; the local
-    // `lock_set` still believes the lock is held.
-    cluster.release_lock(&codec.pack_key(b"outer-key"), owner.start_ts(), u64::MAX);
-    other
-      .lock_key_li(
-        &[b"outer-key".to_vec()],
-        LockStrength::Update,
-        LockWait::Block,
-      )
-      .await?;
-    // Re-locking the outer key is the real path that may release it again.
+    // Upgrading an outer shared lock while another transaction holds a shared
+    // lock fails on the outer key, marking the outer lock lost for `ROLLBACK TO`.
     let err = match owner
       .lock_key_li(
         &[b"outer-key".to_vec()],
@@ -106,7 +103,7 @@ fn simulator_transaction_detects_server_side_lock_loss() -> TestResult {
 fn non_overlapping_nowait_failure_keeps_the_savepoint_rollback_active() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = SqlTxnCfg::new().pessimistic();
     let mut owner = begin(&cluster, cfg.clone()).await?;
     let mut other = begin(&cluster, cfg).await?;
@@ -158,7 +155,7 @@ fn non_overlapping_nowait_failure_keeps_the_savepoint_rollback_active() -> TestR
 fn read_committed_ignores_own_pessimistic_lock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut writer = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     writer.put(b"row-1", b"base")?;
     writer.commit().await?;

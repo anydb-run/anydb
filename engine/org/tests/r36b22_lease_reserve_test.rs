@@ -1,4 +1,4 @@
-//! Regression test for `r36b22`: `TiKvOrgStore::reserve_slice` must treat
+//! Regression test for `r36b22`: `OrgStore::reserve_slice` must treat
 //! `min_granted` as the target absolute floor and `max_granted` as the
 //! per-round increment, never doubling the slice when `NodeLeaseHub` passes
 //! `total_allocated + need`.
@@ -6,8 +6,8 @@
 use std::error;
 
 use anydb_base::{LeaseOwnerId, NodeId, OrgId, TimeoutBudget};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_org::{ConnLeaseScope, ConnLeaseStore, LeaseReq, TiKvOrgStore};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_org::{ConnLeaseScope, ConnLeaseStore, LeaseReq, OrgStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -16,12 +16,9 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 fn r36b22_reserve_slice_adds_max_granted_increment_not_min_floor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client_a = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let client_b = MockTiKvClient::new(cluster.clone(), codec);
-    let store_a = TiKvOrgStore::new(client_a);
-    let store_b = TiKvOrgStore::new(client_b);
+    let cluster = MockKvCluster::new();
+    let store_a = OrgStore::new(cluster.scoped_by_name("anydb")?);
+    let store_b = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let scope = ConnLeaseScope::Org {
       org_id: OrgId::new(11),
     };

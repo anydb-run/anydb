@@ -2,17 +2,14 @@
 
 use std::{error, num::NonZeroU32};
 
-use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, SchemaId, SqlType, TableId,
-};
-use anydb_catalog::{
-  ConstraintKind, ConstraintMeta, IndexMeta,
-};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, SqlType, TableId};
+use anydb_catalog::{ConstraintKind, ConstraintMeta, IndexMeta};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   StatsCatalog, StatsCatalogSpi, TableSnapshot,
   ir::{ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ScanNode, StmtKind},
   opt::{OptimizerPipeline, PlanCost},
+  stats::TableSample,
 };
 use anydb_sql_ir::JoinKind;
 
@@ -70,24 +67,7 @@ fn table_meta(
   Ok(snap)
 }
 
-fn encode_table(phys_id: i64, row_cnt: u64, col_ndv_li: &[(i64, u64)]) -> Vec<u8> {
-  let mut out = Vec::new();
-  out.extend_from_slice(b"PST0");
-  out.push(3);
-  out.extend_from_slice(&phys_id.to_le_bytes());
-  out.extend_from_slice(&row_cnt.to_le_bytes());
-  out.extend_from_slice(&(col_ndv_li.len() as u32).to_le_bytes());
-  for &(col_id, ndv) in col_ndv_li {
-    out.extend_from_slice(&col_id.to_le_bytes());
-    out.extend_from_slice(&row_cnt.to_le_bytes());
-    out.extend_from_slice(&0_u64.to_le_bytes());
-    out.extend_from_slice(&ndv.to_le_bytes());
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&0_u32.to_le_bytes());
-  }
-  out
-}
+use crate::stats;
 
 fn add_stats(
   stats: &mut StatsCatalog,
@@ -95,13 +75,16 @@ fn add_stats(
   row_cnt: u64,
   col_ndv_li: &[(i64, u64)],
 ) -> TestResult {
-  let raw = encode_table(snap.meta.phys_table_id, row_cnt, col_ndv_li);
-  let decoded = stats.decode_sys_stats(
+  let cols: Vec<_> = col_ndv_li
+    .iter()
+    .map(|&(id, ndv)| (id, row_cnt, 0, ndv, &[][..]))
+    .collect();
+  let raw = stats::encode_table(snap.meta.phys_table_id, row_cnt, &cols);
+  stats.insert_sample(
     snap.meta.table_id,
     Some(&snap.meta),
-    &[raw.as_slice()],
+    TableSample::decode(&raw)?,
   )?;
-  assert!(decoded);
   Ok(())
 }
 
@@ -171,11 +154,7 @@ fn lt_slots(
   )?)
 }
 
-fn eq_const(
-  plan: &mut PlanIr,
-  slot: u32,
-  value: i64,
-) -> Result<ExprId, Box<dyn error::Error>> {
+fn eq_const(plan: &mut PlanIr, slot: u32, value: i64) -> Result<ExprId, Box<dyn error::Error>> {
   let left = plan.push_expr(ExprNode::Column(slot), INT_TY)?;
   let right = plan.push_expr(ExprNode::Int8(value), INT_TY)?;
   Ok(plan.push_expr(
@@ -210,18 +189,9 @@ fn estimate_root_rows(
   stats: &StatsCatalog,
 ) -> Result<f64, Box<dyn error::Error>> {
   let report = OptimizerPipeline::reorder_join(plan, stats);
-  let cost_map = OptimizerPipeline::estimate_cost(
-    &plan.as_ref(),
-    plan.root,
-    stats,
-    Some(&report.join_kind_li),
-  );
-  Ok(
-    cost_map
-      .get(&plan.root)
-      .ok_or("missing root cost")?
-      .row_cnt,
-  )
+  let cost_map =
+    OptimizerPipeline::estimate_cost(&plan.as_ref(), plan.root, stats, Some(&report.join_kind_li));
+  Ok(cost_map.get(&plan.root).ok_or("missing root cost")?.row_cnt)
 }
 
 fn assert_rel(actual: f64, expected: f64) -> TestResult {
@@ -260,8 +230,18 @@ fn composite_pair_plan(
     (!unique_idx).then_some(&[1, 2][..]),
     unique_idx.then_some(&[1, 2][..]),
   )?;
-  add_stats(&mut line_stats, &line_meta, 6_001_215, &[(1, 200_000), (2, 10_000), (3, 50)])?;
-  add_stats(&mut line_stats, &part_meta, 800_000, &[(1, 200_000), (2, 10_000), (3, 50)])?;
+  add_stats(
+    &mut line_stats,
+    &line_meta,
+    6_001_215,
+    &[(1, 200_000), (2, 10_000), (3, 50)],
+  )?;
+  add_stats(
+    &mut line_stats,
+    &part_meta,
+    800_000,
+    &[(1, 200_000), (2, 10_000), (3, 50)],
+  )?;
 
   let mut plan = PlanIr::new();
   plan.stmt_kind = StmtKind::Select;
@@ -312,17 +292,24 @@ fn partial_and_missing_unique_keys_keep_independent_estimates() -> TestResult {
     None,
     None,
   )?;
-  add_stats(&mut no_unique, &line_meta, 6_001_215, &[(1, 200_000), (2, 10_000)])?;
-  add_stats(&mut no_unique, &part_meta, 800_000, &[(1, 200_000), (2, 10_000)])?;
+  add_stats(
+    &mut no_unique,
+    &line_meta,
+    6_001_215,
+    &[(1, 200_000), (2, 10_000)],
+  )?;
+  add_stats(
+    &mut no_unique,
+    &part_meta,
+    800_000,
+    &[(1, 200_000), (2, 10_000)],
+  )?;
   let mut plan = PlanIr::new();
   plan.stmt_kind = StmtKind::Select;
   let line = push_scan(&mut plan, 1, 2)?;
   let part = push_scan(&mut plan, 2, 2)?;
   let join = cross(&mut plan, line, part)?;
-  let pred_li = [
-    eq_slots(&mut plan, 0, 2)?,
-    eq_slots(&mut plan, 1, 3)?,
-  ];
+  let pred_li = [eq_slots(&mut plan, 0, 2)?, eq_slots(&mut plan, 1, 3)?];
   plan.root = root_filter(&mut plan, join, &pred_li)?;
   // The combined 5e-10 selectivity clamps to the 1e-9 floor.
   assert_rel(estimate_root_rows(&mut plan, &no_unique)?, 4_800.972)?;
@@ -340,7 +327,10 @@ fn empty_stats_single_column_and_non_equi_paths_stay_unchanged() -> TestResult {
   let join = cross(&mut plan, a, b)?;
   let pred = eq_slots(&mut plan, 0, 1)?;
   plan.root = root_filter(&mut plan, join, &[pred])?;
-  assert_rel(estimate_root_rows(&mut plan, &StatsCatalog::new())?, 100_000.0)?;
+  assert_rel(
+    estimate_root_rows(&mut plan, &StatsCatalog::new())?,
+    100_000.0,
+  )?;
 
   // A single-column unique key keeps the original max-NDV estimate.
   let mut single_stats = StatsCatalog::new();
@@ -355,7 +345,10 @@ fn empty_stats_single_column_and_non_equi_paths_stay_unchanged() -> TestResult {
   let join = cross(&mut single_plan, a, b)?;
   let pred = eq_slots(&mut single_plan, 0, 1)?;
   single_plan.root = root_filter(&mut single_plan, join, &[pred])?;
-  assert_rel(estimate_root_rows(&mut single_plan, &single_stats)?, 10_000.0)?;
+  assert_rel(
+    estimate_root_rows(&mut single_plan, &single_stats)?,
+    10_000.0,
+  )?;
 
   // Non-equi predicates keep the default 0.33 selectivity.
   let mut non_equi_stats = StatsCatalog::new();
@@ -496,12 +489,25 @@ fn q9_composite_join_order_filters_dimension_before_large_build() -> TestResult 
   )?;
   let nation_meta = table_meta(
     5,
-    &[("n_nationkey", SqlType::Int8), ("n_regionkey", SqlType::Int8)],
+    &[
+      ("n_nationkey", SqlType::Int8),
+      ("n_regionkey", SqlType::Int8),
+    ],
     Some(&[1]),
     None,
   )?;
-  add_stats(&mut stats, &line_meta, 6_001_215, &[(1, 200_000), (2, 10_000), (3, 1_000)])?;
-  add_stats(&mut stats, &partsupp_meta, 800_000, &[(1, 200_000), (2, 10_000)])?;
+  add_stats(
+    &mut stats,
+    &line_meta,
+    6_001_215,
+    &[(1, 200_000), (2, 10_000), (3, 1_000)],
+  )?;
+  add_stats(
+    &mut stats,
+    &partsupp_meta,
+    800_000,
+    &[(1, 200_000), (2, 10_000)],
+  )?;
   add_stats(&mut stats, &part_meta, 200_000, &[(1, 200_000), (2, 50)])?;
   add_stats(&mut stats, &supplier_meta, 10_000, &[(1, 10_000), (2, 25)])?;
   add_stats(&mut stats, &nation_meta, 25, &[(1, 25), (2, 5)])?;
@@ -587,7 +593,10 @@ fn q10_q5_q18_q21_plans_bound_build_rows() -> TestResult {
   )?;
   let nation = table_meta(
     5,
-    &[("n_nationkey", SqlType::Int8), ("n_regionkey", SqlType::Int8)],
+    &[
+      ("n_nationkey", SqlType::Int8),
+      ("n_regionkey", SqlType::Int8),
+    ],
     Some(&[1]),
     None,
   )?;
@@ -598,8 +607,18 @@ fn q10_q5_q18_q21_plans_bound_build_rows() -> TestResult {
     None,
   )?;
   add_stats(&mut stats, &customer, 150_000, &[(1, 150_000), (2, 25)])?;
-  add_stats(&mut stats, &orders, 1_500_000, &[(1, 1_500_000), (2, 150_000), (3, 2_406)])?;
-  add_stats(&mut stats, &lineitem, 6_001_215, &[(1, 1_500_000), (2, 7), (3, 10_000), (4, 200_000)])?;
+  add_stats(
+    &mut stats,
+    &orders,
+    1_500_000,
+    &[(1, 1_500_000), (2, 150_000), (3, 2_406)],
+  )?;
+  add_stats(
+    &mut stats,
+    &lineitem,
+    6_001_215,
+    &[(1, 1_500_000), (2, 7), (3, 10_000), (4, 200_000)],
+  )?;
   add_stats(&mut stats, &supplier, 10_000, &[(1, 10_000), (2, 25)])?;
   add_stats(&mut stats, &nation, 25, &[(1, 25), (2, 5)])?;
   add_stats(&mut stats, &region, 5, &[(1, 5), (2, 5)])?;
@@ -619,12 +638,8 @@ fn q10_q5_q18_q21_plans_bound_build_rows() -> TestResult {
   ];
   q10.root = root_filter(&mut q10, tree, &pred_li)?;
   let report = OptimizerPipeline::reorder_join(&mut q10, &stats);
-  let cost = OptimizerPipeline::estimate_cost(
-    &q10.as_ref(),
-    q10.root,
-    &stats,
-    Some(&report.join_kind_li),
-  );
+  let cost =
+    OptimizerPipeline::estimate_cost(&q10.as_ref(), q10.root, &stats, Some(&report.join_kind_li));
   assert!(max_build_rows(&q10, q10.root, &cost) < 600_000.0);
 
   // Q5-like: region/nation filter drives customer/supplier/orders/lineitem.
@@ -652,12 +667,8 @@ fn q10_q5_q18_q21_plans_bound_build_rows() -> TestResult {
   ];
   q5.root = root_filter(&mut q5, tree, &pred_li)?;
   let report = OptimizerPipeline::reorder_join(&mut q5, &stats);
-  let cost = OptimizerPipeline::estimate_cost(
-    &q5.as_ref(),
-    q5.root,
-    &stats,
-    Some(&report.join_kind_li),
-  );
+  let cost =
+    OptimizerPipeline::estimate_cost(&q5.as_ref(), q5.root, &stats, Some(&report.join_kind_li));
   assert!(max_build_rows(&q5, q5.root, &cost) < 600_000.0);
 
   // Q18-like: customer/orders join with the composite-key lineitem side.
@@ -675,12 +686,8 @@ fn q10_q5_q18_q21_plans_bound_build_rows() -> TestResult {
   ];
   q18.root = root_filter(&mut q18, tree, &pred_li)?;
   let report = OptimizerPipeline::reorder_join(&mut q18, &stats);
-  let cost = OptimizerPipeline::estimate_cost(
-    &q18.as_ref(),
-    q18.root,
-    &stats,
-    Some(&report.join_kind_li),
-  );
+  let cost =
+    OptimizerPipeline::estimate_cost(&q18.as_ref(), q18.root, &stats, Some(&report.join_kind_li));
   assert!(max_build_rows(&q18, q18.root, &cost) < 600_000.0);
 
   // Q21-like: nation-filtered supplier joins lineitem/orders.
@@ -701,12 +708,8 @@ fn q10_q5_q18_q21_plans_bound_build_rows() -> TestResult {
   ];
   q21.root = root_filter(&mut q21, tree, &pred_li)?;
   let report = OptimizerPipeline::reorder_join(&mut q21, &stats);
-  let cost = OptimizerPipeline::estimate_cost(
-    &q21.as_ref(),
-    q21.root,
-    &stats,
-    Some(&report.join_kind_li),
-  );
+  let cost =
+    OptimizerPipeline::estimate_cost(&q21.as_ref(), q21.root, &stats, Some(&report.join_kind_li));
   assert!(max_build_rows(&q21, q21.root, &cost) < 600_000.0);
   Ok(())
 }

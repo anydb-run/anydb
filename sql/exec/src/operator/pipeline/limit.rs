@@ -1,7 +1,7 @@
 use super::*;
 
 /// Row limit with an optional offset.
-pub struct LimitExec<B: KvClient = TiKvClient> {
+pub struct LimitExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   limit: usize,
@@ -17,7 +17,7 @@ pub struct LimitExec<B: KvClient = TiKvClient> {
   done: bool,
 }
 
-impl<B: KvClient> LimitExec<B> {
+impl<B: KvStore> LimitExec<B> {
   /// Creates the operator.
   pub const fn new(
     input: Box<PhysExec<B>>,
@@ -168,7 +168,7 @@ fn tie_key_of(chunk: &DataChunk, row: usize, key_li: &[SortKeySpec]) -> Result<D
   Ok(out)
 }
 
-impl<B: KvClient> ExecutorMeta for LimitExec<B> {
+impl<B: KvStore> ExecutorMeta for LimitExec<B> {
   fn name(&self) -> &'static str {
     "Limit"
   }

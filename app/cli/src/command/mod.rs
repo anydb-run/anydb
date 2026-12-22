@@ -14,7 +14,6 @@ use crate::{
 pub mod admin;
 pub mod billing;
 pub mod doctor;
-pub mod keyspace;
 pub mod repl;
 pub mod shell;
 pub mod usage;
@@ -27,7 +26,6 @@ pub async fn dispatch<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut
   let target = Target::from_cfg(cfg);
   match name {
     "shell" => shell::run(sub, cfg, &target, out).await,
-    "keyspace" => keyspace::run(sub, cfg, out).await,
     "org" => admin::run_org(sub, cfg, &target, out).await,
     "database" => admin::run_database(sub, cfg, &target, out).await,
     "role" => admin::run_role(sub, cfg, &target, out).await,

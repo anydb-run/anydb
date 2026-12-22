@@ -205,20 +205,23 @@ fn keyspace_prefix_selection_and_defaults() {
 }
 
 #[test]
-fn removed_keyspace_alias_is_rejected() {
-  let result = configure_cmd(Command::new("anydb")).try_get_matches_from([
-    "anydb",
-    "--keyspace",
-    "prod",
-    "shell",
-  ]);
-  assert!(result.is_err());
+fn removed_pd_and_keyspace_options_are_rejected() {
+  for arg_li in [
+    vec!["anydb", "--keyspace", "prod", "shell"],
+    vec!["anydb", "--pd", "127.0.0.1:2379", "shell"],
+    vec!["anydb", "keyspace", "list"],
+  ] {
+    let result = configure_cmd(Command::new("anydb")).try_get_matches_from(arg_li);
+    assert!(result.is_err());
+  }
 
-  let path = temp_path("keyspace_alias");
-  fs::write(&path, "keyspace: prod\n").expect("write config");
-  let result = load_file_cfg(Some(&path));
-  fs::remove_file(&path).expect("remove config");
-  assert!(result.is_err(), "unknown .nt keys must be rejected");
+  for text in ["keyspace: prod\n", "pd: 127.0.0.1:2379\n"] {
+    let path = temp_path("removed_cfg");
+    fs::write(&path, text).expect("write config");
+    let result = load_file_cfg(Some(&path));
+    fs::remove_file(&path).expect("remove config");
+    assert!(result.is_err(), "unknown .nt key `{text}` must be rejected");
+  }
 }
 
 #[test]

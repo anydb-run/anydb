@@ -1,6 +1,7 @@
 use std::mem::size_of;
 
-use anydb_cron_spi::{CronAction, CronErr, CronExpr, parse_action};
+use anydb_cron_spi::{CronAction, CronErr, parse_action};
+use cron_tick::CronExpr;
 
 #[test]
 fn cron_err_size_and_action_parsing() {

@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
 use anydb_engine_spi::SessionIdentity;
-use hio::{ReclaimId, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
+use hio::{ReclaimId, try_register_reclaim, unregister_reclaim};
+use hio_trait::ReclaimHook;
 use ihash::{HashMap, IHasher};
 
 /// Entries and digest buckets shared by the table and its reclaim hook.

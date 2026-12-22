@@ -1,16 +1,16 @@
 //! Table, CSV and JSON formatting tests.
 
-use anydb_base::SqlType;
+use anydb_base::{OidMap, SqlType};
 use anydb_cli::{
   cfg::OutputFormat,
   format::{Column, ResultSet, write_result},
 };
-use anydb_pg_proto::{FormatCode, type_oid};
+use anydb_pg_proto::FormatCode;
 
 fn column(name: &str, sql_type: SqlType) -> Column {
   Column {
     name: String::from(name),
-    type_oid: type_oid(sql_type).get(),
+    type_oid: OidMap::oid(sql_type).get(),
     format: FormatCode::Text,
   }
 }
@@ -68,7 +68,7 @@ fn json_binary_cells_are_hex_strings() {
   let set = ResultSet {
     column_li: vec![Column {
       name: String::from("raw"),
-      type_oid: type_oid(SqlType::Bytea).get(),
+      type_oid: OidMap::oid(SqlType::Bytea).get(),
       format: FormatCode::Binary,
     }],
     row_li: vec![vec![Some(vec![0xab, 0x01])]],

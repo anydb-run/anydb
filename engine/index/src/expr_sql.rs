@@ -5,6 +5,7 @@ use core::fmt::Write as _;
 
 use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
+use uuid::Uuid;
 
 use crate::{
   error::{Error, Result},
@@ -410,20 +411,17 @@ fn write_sql_str(text: &str, out: &mut String) {
 
 fn write_bytea(raw: &[u8], out: &mut String) {
   out.push_str("'\\x");
-  for b in raw {
-    let _ = write!(out, "{b:02x}");
-  }
+  pg_bytea::append_hex(raw, out);
   out.push_str("'::bytea");
 }
 
 fn write_uuid(bytes: &[u8; 16], out: &mut String) {
   out.push('\'');
-  for (i, b) in bytes.iter().enumerate() {
-    if matches!(i, 4 | 6 | 8 | 10) {
-      out.push('-');
-    }
-    let _ = write!(out, "{b:02x}");
-  }
+  out.push_str(
+    Uuid::from_bytes(*bytes)
+      .as_hyphenated()
+      .encode_lower(&mut Uuid::encode_buffer()),
+  );
   out.push_str("'::uuid");
 }
 

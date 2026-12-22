@@ -1,8 +1,9 @@
 //! Atomic object-store bundle uploader and cron schedule reconciler.
 
-use anydb_cron_spi::{CronAction, CronExpr, CronJobMeta, CronStore};
+use anydb_cron_spi::{CronAction, CronJobMeta, CronStore};
 use anydb_obj_api::{ObjErr, ObjKey, ObjStore, PutMode};
 use anydb_worker_spi::FnPath;
+use cron_tick::CronExpr;
 use ihash::{HashMap, HashMapExt};
 use serde::{Deserialize, Serialize};
 

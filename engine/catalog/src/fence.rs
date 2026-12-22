@@ -5,17 +5,14 @@
 //! [`SchemaFence`] identity and one free function read the latest descriptor
 //! from the caller's backend without a trait object or a cross-thread handle.
 
-use std::time::Instant;
-
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
-use anydb_kv::{GetReq, KvClient, ReadMode};
+use anydb_kv_spi::KvStore;
 
 use crate::{
   codec::decode_table_version,
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline},
   key::obj_key,
   model::TableMeta,
-  txn::REQUEST_SOURCE,
 };
 
 /// Identity and planned version of one fenced descriptor.
@@ -56,12 +53,12 @@ impl SchemaFence {
 ///
 /// Returns the timestamp, read or decode failure, or [`Error::SchemaFence`]
 /// when the descriptor moved past the planned version.
-pub async fn check_schema_fence<B: KvClient>(
+pub async fn check_schema_fence<B: KvStore>(
   backend: &B,
   fence: &SchemaFence,
   budget: TimeoutBudget,
 ) -> Result<()> {
-  let ts = backend.tso().await?;
+  let deadline = budget_deadline(budget)?;
   let key = obj_key(
     fence.org_id.get(),
     fence.db_id.get(),
@@ -69,18 +66,8 @@ pub async fn check_schema_fence<B: KvClient>(
     fence.table_id.get(),
   );
   let raw = backend
-    .get(GetReq {
-      key_li: vec![key],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(REQUEST_SOURCE.into()),
-    })
+    .get(&key, None, deadline)
     .await?
-    .into_iter()
-    .next()
-    .flatten()
     .ok_or(Error::FenceTableMissing(fence.table_id))?;
   let actual = decode_table_version(&raw)?;
   if actual == fence.version {

@@ -4,11 +4,12 @@ use core::cell::Cell;
 use std::{error, rc::Rc};
 
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
-use anydb_kv_mock::MockCluster;
+use anydb_engine_spi::OrgDestroySpi;
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_org::{
   DbRequest, DbResourceState, DbResourceVisibility, DbRetirePhase, EnabledEngineSet, Error,
-  OrgDestroySpi, register_db_retire_handler, register_org_destroy_handler,
-  unregister_db_retire_hook, unregister_org_destroy_hook,
+  register_db_retire_handler, register_org_destroy_handler, unregister_db_retire_hook,
+  unregister_org_destroy_hook,
 };
 use hio::MockRuntime;
 
@@ -65,7 +66,7 @@ impl Drop for DestroyGuard {
 fn delete_db_resumes_persisted_progress_after_failure_and_restart() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -191,7 +192,7 @@ fn delete_db_resumes_persisted_progress_after_failure_and_restart() -> TestResul
 fn delete_db_handles_interrupted_install_and_revoked_login() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -278,7 +279,7 @@ fn delete_db_handles_interrupted_install_and_revoked_login() -> TestResult {
 fn suspend_last_drop_and_engine_disable_do_not_drop_the_org() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -375,7 +376,7 @@ fn suspend_last_drop_and_engine_disable_do_not_drop_the_org() -> TestResult {
 fn retire_pages_are_cursor_bounded_and_missing_hook_stays_pending() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;

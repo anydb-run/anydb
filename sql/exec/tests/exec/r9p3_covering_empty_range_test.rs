@@ -14,15 +14,15 @@ use anydb_catalog::{
 };
 use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
 use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv::{CoprClient, CoprValue};
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ir::CoveringScanPlan,
   opt::index::{CoveringCheck, build_covering_scan_plan},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -72,19 +72,15 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
 
-async fn collect_rows(exec: &mut PhysExec<MockTiKvClient>) -> ExecResult<Vec<Vec<OwnedDatum>>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+async fn collect_rows(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<Vec<OwnedDatum>>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -121,89 +117,28 @@ fn covering_plan(
 }
 
 #[test]
-fn r9p3_dag_covering_contradictory_range_returns_empty() -> TestResult {
+fn r9p3_covering_contradictory_range_returns_empty() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let idx = meta.index_li[0].clone();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      &idx,
-      None,
-      None,
-    )?;
+    let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, &idx, None, None)?;
     let lo = index_key(&spec, 10)?;
     let hi = index_key(&spec, 5)?;
 
-    let mut txn = begin(&cluster).await?;
+    let mut committed = begin(&cluster).await?;
     store.insert(
-      &mut txn,
-      &Handle::Int(3),
+      &mut committed,
+      &Handle::Int(1),
       &[
-        (ColId::new(1), OwnedDatum::Int8(3)),
-        (ColId::new(2), OwnedDatum::Int8(3)),
+        (ColId::new(1), OwnedDatum::Int8(1)),
+        (ColId::new(2), OwnedDatum::Int8(1)),
         (ColId::new(3), OwnedDatum::Int4(1)),
       ],
     )?;
-    cluster.seed_table(
-      1024,
-      vec![CoprRow::new(
-        spec
-          .entry(
-            &Row::new()
-              .with_field(ColId::new(1), OwnedDatum::Int8(1))
-              .with_field(ColId::new(2), OwnedDatum::Int8(1)),
-            &Handle::Int(1),
-          )?
-          .ok_or("entry")?
-          .key,
-        vec![CoprValue::Int(1), CoprValue::Int(1)],
-      )],
-    );
-
-    let codec = cluster.codec("anydb")?;
-    let copr = Rc::new(CoprClient::new(MockTiKvClient::new(cluster.clone(), codec)));
-    let proj = vec![ColId::new(2)];
-    let plan = covering_plan(&meta, &proj)?;
-    let exec = IndexLookUpExec::from_index(
-      TableStore::new(meta, ColId::new(1))?,
-      Rc::new(Mutex::new(txn)),
-      idx,
-      proj,
-      vec![SqlType::Int8],
-    )?
-    .with_range(lo, hi)
-    .with_copr(copr)
-    .with_covering(plan);
-    let mut phys = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
-    assert!(collect_rows(&mut phys).await?.is_empty());
-    phys.reset()?;
-    assert!(collect_rows(&mut phys).await?.is_empty());
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn r9p3_local_covering_contradictory_range_returns_empty() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let meta = table_meta();
-    let idx = meta.index_li[0].clone();
-    let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      &idx,
-      None,
-      None,
-    )?;
-    let lo = index_key(&spec, 10)?;
-    let hi = index_key(&spec, 5)?;
+    committed.commit().await?;
 
     let mut txn = begin(&cluster).await?;
     store.insert(

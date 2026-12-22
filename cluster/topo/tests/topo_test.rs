@@ -1,10 +1,10 @@
 use core::mem::size_of;
 
-use anydb_cluster_hash::{NodeId, ShardId};
 use anydb_cluster_topo::{
   MemberState, OverrideReason, OwnerOverride, TopoErr, TopoView,
 };
 use anydb_obj_api::Epoch;
+use memento_hash::{NodeId, ShardId};
 
 #[test]
 fn error_size_within_limit() {
@@ -163,4 +163,98 @@ fn deltas_since_and_snapshot_fallback() {
   clone.merge_delta(&view.snapshot_delta(), 10);
   assert_eq!(clone.active_member_li(), vec![NodeId(1), NodeId(2), NodeId(3)]);
   assert_eq!(clone.epoch(), Epoch(3));
+}
+
+#[test]
+fn prefix_index_tracks_delta_clone_clear_and_gc() {
+  let mut view = TopoView::default();
+  let key = b"\xff\0x";
+  let prefix = key[..2].to_vec();
+  let reason = OverrideReason::HotSplit;
+  let first = view
+    .set_prefix_override(vec![255], NodeId(1), None, reason)
+    .unwrap();
+  let owner = |view: &TopoView| view.match_prefix_override(key, 0).map(|v| v.0);
+  assert_eq!(owner(&view), Some(NodeId(1)));
+  let mut replica = view.clone();
+  let set = view
+    .set_prefix_override(prefix.clone(), NodeId(2), Some(5), reason)
+    .unwrap();
+  assert_eq!(owner(&view), Some(NodeId(2)));
+  assert_eq!(owner(&replica), Some(NodeId(1)));
+  assert!(replica.merge_delta(&set, 0));
+  assert_eq!(owner(&replica), Some(NodeId(2)));
+  assert_eq!(replica.gc_expired(5), 1);
+  assert_eq!(owner(&replica), Some(NodeId(1)));
+  view
+    .set_prefix_override(prefix.clone(), NodeId(3), None, reason)
+    .unwrap();
+  assert_eq!(owner(&view), Some(NodeId(3)));
+  view.clear_prefix_override(prefix).unwrap();
+  assert!(!view.merge_delta(&set, 0));
+  assert_eq!(owner(&view), Some(NodeId(1)));
+  view.clear_prefix_override(vec![255]).unwrap();
+  assert!(!view.merge_delta(&first, 0));
+  assert_eq!(owner(&view), None);
+}
+
+#[test]
+fn expiry_and_snapshot_reject_delayed_owner() {
+  let mut view = TopoView::new(2);
+  let reason = OverrideReason::HotSplit;
+  let key = b"org/";
+  let shard = ShardId(1);
+  let old_prefix = view
+    .set_prefix_override(key.to_vec(), NodeId(1), None, reason)
+    .unwrap();
+  let old_shard = view
+    .set_shard_override(shard, NodeId(1), None, reason)
+    .unwrap();
+  let set_prefix = view
+    .set_prefix_override(key.to_vec(), NodeId(2), Some(20), reason)
+    .unwrap();
+  let set_shard = view
+    .set_shard_override(shard, NodeId(2), Some(20), reason)
+    .unwrap();
+  assert_eq!(view.match_prefix_override(key, 10).unwrap().0, NodeId(2));
+  let mut replica = view.clone();
+  assert_eq!(view.gc_expired(20), 2);
+  let snapshot = view.snapshot_delta();
+  // An expiry tombstone shares the epoch of the entry it supersedes.
+  assert!(replica.merge_delta(&snapshot, 20));
+  let mut restored = TopoView::default();
+  restored.merge_delta(&snapshot, 30);
+  for state in [&mut view, &mut restored, &mut replica] {
+    assert_eq!(state.snapshot_delta(), snapshot);
+    assert!(!state.merge_delta(&snapshot, 30));
+    assert!(!state.merge_delta(&set_prefix, 30));
+    assert!(!state.merge_delta(&set_shard, 30));
+    assert!(!state.merge_delta(&old_prefix, 30));
+    assert!(!state.merge_delta(&old_shard, 30));
+    assert_eq!(state.match_prefix_override(key, 30), None);
+    assert_eq!(state.match_shard_override(shard, 30), None);
+    state
+      .set_prefix_override(key.to_vec(), NodeId(3), None, reason)
+      .unwrap();
+    assert!(!state.merge_delta(&snapshot, 31));
+    assert_eq!(state.match_prefix_override(key, 31).unwrap().0, NodeId(3));
+  }
+}
+
+#[test]
+fn delta_suffix_preserves_order_across_wraparound() {
+  let mut view = TopoView::new(4);
+  for id in 1..=11 {
+    view.clear_shard_override(ShardId(id)).unwrap();
+  }
+  assert!(view.deltas_since(Epoch(6)).is_none());
+  for since in 7..=11 {
+    let retained = view.deltas_since(Epoch(since)).unwrap();
+    assert!(
+      retained
+        .iter()
+        .map(|delta| delta.epoch)
+        .eq((since + 1..=11).map(Epoch))
+    );
+  }
 }

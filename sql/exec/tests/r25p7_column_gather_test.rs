@@ -11,22 +11,22 @@ use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error, ExecContext, FilterExec, HashJoinExec, JoinKind, PhysExec,
   Predicate, ScalarExpr, ValuesExec,
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 use jiff::Timestamp;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-async fn drain(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Error> {
+async fn drain(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Error> {
   let mut ctx = ctx();
   let mut row_li = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

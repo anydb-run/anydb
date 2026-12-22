@@ -3,8 +3,8 @@
 //! classification and an adaptive in-flight window.
 //!
 //! Every primitive is single-core: concurrency accounting uses
-//! [`hio::sync::Semaphore`], cancellation uses [`hio::sync::AbortToken`] and
-//! deadlines use [`hio::time::timeout_at`]. No second synchronization
+//! [`hio_sync::Semaphore`], cancellation uses [`hio_sync::AbortToken`] and
+//! deadlines use [`hio_exec::timeout_at`]. No second synchronization
 //! primitive or hand-rolled waiter list exists here.
 
 use core::{
@@ -14,10 +14,8 @@ use core::{
 };
 use std::{cell::Cell, time::Instant};
 
-use hio::{
-  sync::{AbortFut, AbortToken, MAX_PERMIT, Semaphore, SemaphorePermit},
-  time::{Sleep, sleep_until},
-};
+use hio_exec::{Sleep, sleep_until};
+use hio_sync::{AbortFut, AbortToken, MAX_PERMIT, Semaphore, SemaphorePermit};
 use thiserror::Error;
 
 use crate::{
@@ -35,7 +33,7 @@ pub enum FlowError {
   /// A statement, transaction or lock deadline expired.
   #[error("{0}")]
   Timeout(TimeoutKind),
-  /// Cooperative cancellation fired through [`hio::sync::AbortToken`].
+  /// Cooperative cancellation fired through [`hio_sync::AbortToken`].
   #[error("flow operation canceled")]
   Canceled,
   /// The peer closed the stream or one-shot channel.
@@ -355,8 +353,8 @@ impl AdaptiveWindow {
       }
       None => slow_score,
     };
-    let load_score = transport_layer_load
-      .map(|load| transport_load_score(load, self.cfg.transport_load_ceiling));
+    let load_score =
+      transport_layer_load.map(|load| transport_load_score(load, self.cfg.transport_load_ceiling));
     let Some(score) = (match (health_score, load_score) {
       (Some(health), Some(load)) => Some(health.max(load)),
       (Some(health), None) => Some(health),

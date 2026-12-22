@@ -3,36 +3,27 @@
 
 mod resume;
 
-use std::{
-  cell::RefCell,
-  rc::Rc,
-  time::Instant,
-};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, ColId, IndexId, OwnedDatum, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, IndexId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, IndexState, TableMeta};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlJobState, DdlKind, Error as DdlError,
   JobCheckpoint, load_table,
 };
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{TableStore, index_range};
 use hio::{MockRuntime, yield_now};
 use hio_sync::AbortSource;
+use hlc_clock::HlcTs;
 
 use super::common::{
-  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, backend, begin, call, pd_req,
-  seed_parent, table_meta,
+  DB_ID, RecordingSafePoint, SCHEMA_ID, TestCluster, TestResult, TestStore, TestTxn, abort_token,
+  backend, begin, call, safe_point_req, seed_parent, table_meta,
 };
 
 type RowFieldLi = Vec<(ColId, OwnedDatum)>;
@@ -46,29 +37,36 @@ struct ObserveState {
   index_end: Vec<u8>,
   yield_scan: bool,
   abort_after_scan: Option<(usize, Rc<AbortSource>)>,
-  conflict_at_prewrite: Option<usize>,
+  conflict_at_commit: Option<usize>,
   inject_scan_timeout_once: bool,
   reject_deadline_scan: bool,
   get_index_cnt: usize,
-  prewrite_index_cnt: usize,
+  commit_index_cnt: usize,
   backfill_scan_cnt: usize,
   scanned_row_cnt: usize,
   active_scan_cnt: usize,
   peak_scan_cnt: usize,
-  row_scan_limit_li: Vec<u32>,
+  row_scan_limit_li: Vec<usize>,
 }
 
 /// Backend wrapper that counts index probes, observes concurrent scans and can
 /// abort the caller after a fixed number of backfill scan requests.
 #[derive(Clone)]
 struct ObserveBackend {
-  inner: MockTiKvClient,
+  inner: TestStore,
   state: Rc<RefCell<ObserveState>>,
+}
+
+/// Transaction wrapper counting index probes/writes and injecting conflicts.
+struct ObserveTxn {
+  inner: TestTxn,
+  state: Rc<RefCell<ObserveState>>,
+  wrote_index: bool,
 }
 
 impl ObserveBackend {
   fn new(
-    inner: MockTiKvClient,
+    inner: TestStore,
     row_prefix: Vec<u8>,
     index_range: (Vec<u8>, Vec<u8>),
     yield_scan: bool,
@@ -81,11 +79,11 @@ impl ObserveBackend {
         index_end: index_range.1,
         yield_scan,
         abort_after_scan: None,
-        conflict_at_prewrite: None,
+        conflict_at_commit: None,
         inject_scan_timeout_once: false,
         reject_deadline_scan: false,
         get_index_cnt: 0,
-        prewrite_index_cnt: 0,
+        commit_index_cnt: 0,
         backfill_scan_cnt: 0,
         scanned_row_cnt: 0,
         active_scan_cnt: 0,
@@ -103,12 +101,12 @@ impl ObserveBackend {
     self.state.borrow_mut().abort_after_scan = None;
   }
 
-  fn inject_conflict_on_index_prewrite(&self) {
-    self.inject_conflict_at_prewrite(1);
+  fn inject_conflict_on_index_commit(&self) {
+    self.inject_conflict_at_commit(1);
   }
 
-  fn inject_conflict_at_prewrite(&self, ordinal: usize) {
-    self.state.borrow_mut().conflict_at_prewrite = Some(ordinal);
+  fn inject_conflict_at_commit(&self, ordinal: usize) {
+    self.state.borrow_mut().conflict_at_commit = Some(ordinal);
   }
 
   fn inject_scan_timeout_once(&self) {
@@ -122,7 +120,7 @@ impl ObserveBackend {
   fn reset_counters(&self) {
     let mut state = self.state.borrow_mut();
     state.get_index_cnt = 0;
-    state.prewrite_index_cnt = 0;
+    state.commit_index_cnt = 0;
     state.backfill_scan_cnt = 0;
     state.scanned_row_cnt = 0;
     state.active_scan_cnt = 0;
@@ -134,8 +132,8 @@ impl ObserveBackend {
     self.state.borrow().get_index_cnt
   }
 
-  fn prewrite_index_cnt(&self) -> usize {
-    self.state.borrow().prewrite_index_cnt
+  fn commit_index_cnt(&self) -> usize {
+    self.state.borrow().commit_index_cnt
   }
 
   fn backfill_scan_cnt(&self) -> usize {
@@ -150,112 +148,159 @@ impl ObserveBackend {
     self.state.borrow().peak_scan_cnt
   }
 
-  fn row_scan_limit_li(&self) -> Vec<u32> {
+  fn row_scan_limit_li(&self) -> Vec<usize> {
     self.state.borrow().row_scan_limit_li.clone()
   }
-
-  fn index_contains(&self, key: &[u8]) -> bool {
-    let state = self.state.borrow();
-    !state.index_begin.is_empty()
-      && key >= state.index_begin.as_slice()
-      && (state.index_end.is_empty() || key < state.index_end.as_slice())
-  }
 }
 
-impl KvIdentity for ObserveBackend {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
+fn index_contains(state: &ObserveState, key: &[u8]) -> bool {
+  !state.index_begin.is_empty()
+    && key >= state.index_begin.as_slice()
+    && (state.index_end.is_empty() || key < state.index_end.as_slice())
 }
 
-impl KvTxnRpc for ObserveBackend {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    let hit = req
-      .mutation_li
-      .iter()
-      .any(|entry| self.index_contains(&entry.key));
-    if hit {
+impl KvTxn for ObserveTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    {
+      let mut state = self.state.borrow_mut();
+      if index_contains(&state, key) {
+        state.get_index_cnt = state.get_index_cnt.saturating_add(1);
+      }
+    }
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    {
+      let mut state = self.state.borrow_mut();
+      if key_li.iter().any(|key| index_contains(&state, key)) {
+        state.get_index_cnt = state.get_index_cnt.saturating_add(1);
+      }
+    }
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    if index_contains(&self.state.borrow(), &key) {
+      self.wrote_index = true;
+    }
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    if index_contains(&self.state.borrow(), &key) {
+      self.wrote_index = true;
+    }
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    if self.wrote_index {
       let inject = {
         let mut state = self.state.borrow_mut();
-        state.prewrite_index_cnt = state.prewrite_index_cnt.saturating_add(1);
-        if state.conflict_at_prewrite == Some(state.prewrite_index_cnt) {
-          state.conflict_at_prewrite = None;
+        state.commit_index_cnt = state.commit_index_cnt.saturating_add(1);
+        if state.conflict_at_commit == Some(state.commit_index_cnt) {
+          state.conflict_at_commit = None;
           true
         } else {
           false
         }
       };
       if inject {
-        self.inner.cluster().inject_prewrite_conflict();
+        let _ = self.inner.rollback().await;
+        return Err(KvErr::Conflict);
       }
     }
-    self.inner.prewrite(req).await
+    self.inner.commit(deadline).await
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
   }
 }
 
-impl KvClient for ObserveBackend {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
+impl KvStore for ObserveBackend {
+  type Txn = ObserveTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    if req.key_li.iter().any(|key| self.index_contains(key)) {
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    {
       let mut state = self.state.borrow_mut();
-      state.get_index_cnt = state.get_index_cnt.saturating_add(1);
+      if index_contains(&state, key) {
+        state.get_index_cnt = state.get_index_cnt.saturating_add(1);
+      }
     }
-    self.inner.get(req).await
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    {
+      let mut state = self.state.borrow_mut();
+      if key_li.iter().any(|key| index_contains(&state, key)) {
+        state.get_index_cnt = state.get_index_cnt.saturating_add(1);
+      }
+    }
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
     let (watch, yield_scan, abort_source, timeout) = {
       let mut state = self.state.borrow_mut();
-      if state.row_prefix.is_empty() || !req.begin.starts_with(&state.row_prefix) {
+      if state.row_prefix.is_empty() || !range.start.starts_with(&state.row_prefix) {
         (false, false, None, false)
-      } else if state.reject_deadline_scan && req.budget.effective_deadline().is_some() {
+      } else if state.reject_deadline_scan && deadline.is_some() {
         (false, false, None, true)
       } else if state.inject_scan_timeout_once {
         state.inject_scan_timeout_once = false;
@@ -263,7 +308,7 @@ impl KvClient for ObserveBackend {
       } else {
         state.backfill_scan_cnt = state.backfill_scan_cnt.saturating_add(1);
         state.active_scan_cnt = state.active_scan_cnt.saturating_add(1);
-        state.row_scan_limit_li.push(req.limit);
+        state.row_scan_limit_li.push(range.limit);
         if state.active_scan_cnt > state.peak_scan_cnt {
           state.peak_scan_cnt = state.active_scan_cnt;
         }
@@ -277,7 +322,7 @@ impl KvClient for ObserveBackend {
       }
     };
     if timeout {
-      return Err(KvError::Timeout(TimeoutKind::Statement));
+      return Err(KvErr::LockTimeout);
     }
     if let Some(source) = abort_source {
       source.abort();
@@ -285,7 +330,7 @@ impl KvClient for ObserveBackend {
     if watch && yield_scan {
       yield_now().await;
     }
-    let result = self.inner.scan(req).await;
+    let result = self.inner.scan(range, read_ts, deadline).await;
     if watch {
       let pair_len = result.as_ref().map_or(0, Vec::len);
       let mut state = self.state.borrow_mut();
@@ -295,77 +340,26 @@ impl KvClient for ObserveBackend {
     result
   }
 
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
   }
 
-  async fn get_store_safe_ts(
+  async fn delete_range(
     &self,
-    store_id: u64,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(ObserveTxn {
+      inner,
+      state: Rc::clone(&self.state),
+      wrote_index: false,
+    })
   }
 }
 
@@ -398,7 +392,7 @@ fn text_row(handle: i64, name: String) -> RowFieldLi {
   ]
 }
 
-async fn insert_row_li(cluster: &MockCluster, meta: &TableMeta, row_li: &[RowSpec]) -> TestResult {
+async fn insert_row_li(cluster: &TestCluster, meta: &TableMeta, row_li: &[RowSpec]) -> TestResult {
   let store = TableStore::new(meta.clone(), ColId::new(1))?;
   let mut txn = begin(cluster).await?;
   for (handle, row) in row_li {
@@ -408,10 +402,12 @@ async fn insert_row_li(cluster: &MockCluster, meta: &TableMeta, row_li: &[RowSpe
   Ok(())
 }
 
-async fn submit_index_job<B: KvClient>(
+async fn submit_index_job<B: KvStore>(
   executor: &DdlExecutor<B>,
   table_id: u64,
   index: &IndexMeta,
+  cursor: Vec<u8>,
+  applied_n: u64,
 ) -> TestResult {
   let budget = TimeoutBudget::empty();
   let shard = executor.queue().shard_of(1);
@@ -423,8 +419,8 @@ async fn submit_index_job<B: KvClient>(
   let mut job = DdlJob::new(1, 1, DB_ID, SCHEMA_ID, table_id, DdlKind::CreateIndex);
   job.set_checkpoint(&JobCheckpoint {
     object_id: index.index_id.get(),
-    cursor: Vec::new(),
-    applied_n: 0,
+    cursor,
+    applied_n,
     index: Some(index.clone()),
   })?;
   job.state = DdlJobState::Running;
@@ -438,8 +434,8 @@ async fn submit_index_job<B: KvClient>(
 fn unique_backfill_sorts_locally_without_get_probe() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 90, 92_160);
     let row_li: Vec<_> = (1..=40_i64)
@@ -456,9 +452,6 @@ fn unique_backfill_sorts_locally_without_get_probe() -> TestResult {
     index.unique = true;
     let bounds = index_bounds(&meta, &index)?;
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let codec = cluster.codec("anydb")?;
-    let split_key = codec.pack_key(&store.row_key(&Handle::Int(10)));
-    assert!(cluster.split_region(&split_key).is_some());
     let observe = ObserveBackend::new(backend(&cluster)?, store.row_prefix(), bounds, true);
     let executor = DdlExecutor::new(observe.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
       .with_backfill_concurrency(4)
@@ -466,7 +459,13 @@ fn unique_backfill_sorts_locally_without_get_probe() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 4, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        4,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 40);
     assert_eq!(
@@ -476,11 +475,10 @@ fn unique_backfill_sorts_locally_without_get_probe() -> TestResult {
     assert_eq!(
       observe.get_index_cnt(),
       0,
-      "unique backfill must not probe every batch with GetReq"
+      "unique backfill must not probe every batch with Get"
     );
     assert!(
-      observe.prewrite_index_cnt() >= 1
-        && observe.prewrite_index_cnt() < observe.backfill_scan_cnt(),
+      observe.commit_index_cnt() >= 1 && observe.commit_index_cnt() < observe.backfill_scan_cnt(),
       "bulk import must commit fewer transactions than scan pages"
     );
     let read_store = TableStore::new(report.meta.clone(), ColId::new(1))?;
@@ -500,11 +498,11 @@ fn unique_backfill_sorts_locally_without_get_probe() -> TestResult {
 }
 
 #[test]
-fn backfill_scans_regions_concurrently_with_configured_cap() -> TestResult {
+fn backfill_scans_respect_configured_concurrency_cap() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 91, 93_184);
     let row_li: Vec<_> = (1..=12_i64)
@@ -512,12 +510,6 @@ fn backfill_scans_regions_concurrently_with_configured_cap() -> TestResult {
       .collect();
     insert_row_li(&cluster, &meta, &row_li).await?;
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let codec = cluster.codec("anydb")?;
-    for handle in [3_i64, 6, 9] {
-      let split_key = codec.pack_key(&store.row_key(&Handle::Int(handle)));
-      assert!(cluster.split_region(&split_key).is_some());
-    }
-    assert_eq!(cluster.region_li().len(), 4);
     let index_id = IndexId::new(91);
     let index = IndexMeta::new(
       index_id,
@@ -533,13 +525,18 @@ fn backfill_scans_regions_concurrently_with_configured_cap() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 4, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        4,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 12);
-    assert_eq!(
-      observe.peak_scan_cnt(),
-      2,
-      "the configured concurrency cap must bound simultaneous scans"
+    assert!(
+      observe.peak_scan_cnt() >= 1 && observe.peak_scan_cnt() <= 2,
+      "simultaneous scans must stay within configured concurrency cap"
     );
 
     let second_id = IndexId::new(92);
@@ -560,7 +557,7 @@ fn backfill_scans_regions_concurrently_with_configured_cap() -> TestResult {
         second,
         ColId::new(1),
         4,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await?;
     assert_eq!(report.backfilled_n, 12);
@@ -573,8 +570,8 @@ fn backfill_scans_regions_concurrently_with_configured_cap() -> TestResult {
 fn unique_backfill_reports_a_local_duplicate_without_probe() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 92, 94_208);
     let mut row_li = Vec::new();
@@ -604,13 +601,19 @@ fn unique_backfill_reports_a_local_duplicate_without_probe() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let err = executor
-      .create_index(&meta, index, ColId::new(1), 2, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        2,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await
       .err()
       .ok_or("duplicate unique build accepted")?;
     assert!(matches!(err, DdlError::UniqueViolation(_)));
     assert_eq!(observe.get_index_cnt(), 0);
-    assert_eq!(observe.prewrite_index_cnt(), 0);
+    assert_eq!(observe.commit_index_cnt(), 0);
     let loaded = load_table(
       &backend(&cluster)?,
       1,
@@ -631,11 +634,11 @@ fn unique_backfill_reports_a_local_duplicate_without_probe() -> TestResult {
 }
 
 #[test]
-fn unique_backfill_reports_duplicates_across_scan_groups() -> TestResult {
+fn unique_backfill_reports_duplicates_across_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 93, 95_232);
     let mut row_li = Vec::new();
@@ -649,9 +652,6 @@ fn unique_backfill_reports_duplicates_across_scan_groups() -> TestResult {
     }
     insert_row_li(&cluster, &meta, &row_li).await?;
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let codec = cluster.codec("anydb")?;
-    let split_key = codec.pack_key(&store.row_key(&Handle::Int(4)));
-    assert!(cluster.split_region(&split_key).is_some());
     let index_id = IndexId::new(94);
     let mut index = IndexMeta::new(
       index_id,
@@ -668,16 +668,17 @@ fn unique_backfill_reports_duplicates_across_scan_groups() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let err = executor
-      .create_index(&meta, index, ColId::new(1), 2, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        2,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await
       .err()
-      .ok_or("cross-group duplicate unique build accepted")?;
+      .ok_or("cross-page duplicate unique build accepted")?;
     assert!(matches!(err, DdlError::UniqueViolation(_)));
-    assert_eq!(
-      observe.get_index_cnt(),
-      1,
-      "the assertion fallback checks the existing conflicting value once"
-    );
     let loaded = load_table(
       &backend(&cluster)?,
       1,
@@ -697,8 +698,8 @@ fn unique_backfill_reports_duplicates_across_scan_groups() -> TestResult {
 fn backfill_tolerates_an_entry_written_by_concurrent_dml() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 94, 96_256);
     let index_id = IndexId::new(95);
@@ -735,7 +736,7 @@ fn backfill_tolerates_an_entry_written_by_concurrent_dml() -> TestResult {
         index.clone(),
         ColId::new(1),
         8,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await?;
     assert_eq!(report.backfilled_n, 2);
@@ -753,4 +754,3 @@ fn backfill_tolerates_an_entry_written_by_concurrent_dml() -> TestResult {
     Ok(())
   })
 }
-

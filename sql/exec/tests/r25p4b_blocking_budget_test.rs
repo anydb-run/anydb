@@ -4,6 +4,7 @@
 //! executor `work_mem` and the configured spill threshold all apply.
 
 use core::mem::size_of;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use std::{
   env, error, fs,
   path::PathBuf,
@@ -47,13 +48,13 @@ impl Drop for TempDir {
   }
 }
 
-fn value_exec(schema: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(schema: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(schema, row_li)))
 }
 
 async fn drain(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Error> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -87,7 +88,7 @@ fn window_uses_smaller_spill_budget_and_accounts_value_buffer() -> TestResult {
     let rows: Vec<DataRow> = (0..10_i64)
       .map(|value| vec![OwnedDatum::Int8(value)])
       .collect();
-    let mut mem_ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut mem_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut mem_exec = PhysExec::Window(Box::new(WindowExec::new(
       value_exec(vec![SqlType::Int8], rows.clone()),
       vec![row_number_spec()],
@@ -98,7 +99,7 @@ fn window_uses_smaller_spill_budget_and_accounts_value_buffer() -> TestResult {
 
     // The spill threshold alone rejects the extra value buffer even though a
     // large operator and executor `work_mem` would otherwise succeed.
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(1024 * 1024)
       .with_spill_work_mem(800);
     let mut exec = PhysExec::Window(Box::new(
@@ -125,7 +126,7 @@ fn setop_accounts_output_copy_and_smaller_spill_budget() -> TestResult {
   rt.block_on(async {
     let row_byte = size_of::<OwnedDatum>() + 24;
     let left = vec![vec![OwnedDatum::Int8(1)]];
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(row_byte + 100)
       .with_spill_work_mem(1024 * 1024);
     let mut exec = PhysExec::SetOp(Box::new(SetOpExec::new(
@@ -140,7 +141,7 @@ fn setop_accounts_output_copy_and_smaller_spill_budget() -> TestResult {
       .expect_err("output clone exceeds budget");
     assert!(matches!(err, Error::WorkMemExceeded), "{err:?}");
 
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(1024 * 1024)
       .with_spill_work_mem(1);
     let mut exec = PhysExec::SetOp(Box::new(
@@ -172,7 +173,7 @@ fn distinct_spill_path_uses_smaller_effective_budget() -> TestResult {
       vec![OwnedDatum::Int8(2)],
       vec![OwnedDatum::Int8(1)],
     ];
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(1024 * 1024)
       .with_spill_work_mem(1);
     let mut exec = PhysExec::Distinct(Box::new(
@@ -212,14 +213,14 @@ fn lateral_charges_combined_rows_and_applies_smaller_spill_budget() -> TestResul
         },
       )))
     };
-    let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(500);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(500);
     let mut exec = build();
     let err = drain(&mut exec, &mut ctx)
       .await
       .expect_err("combined rows exceed budget");
     assert!(matches!(err, Error::WorkMemExceeded), "{err:?}");
 
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(1024 * 1024)
       .with_spill_work_mem(500);
     let mut exec = build();
@@ -228,7 +229,7 @@ fn lateral_charges_combined_rows_and_applies_smaller_spill_budget() -> TestResul
       .expect_err("smaller spill budget bounds combined rows");
     assert!(matches!(err, Error::WorkMemExceeded), "{err:?}");
 
-    let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(800);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(800);
     let mut exec = build();
     assert_eq!(drain(&mut exec, &mut ctx).await?.len(), 2);
     Ok::<(), Box<dyn error::Error>>(())
@@ -255,7 +256,7 @@ fn window_bucket_peak_reserves_eval_working_memory() -> TestResult {
       frame: None,
       filter: None,
     };
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(2_000)
       .with_spill_dir(dir.0.clone());
     let mut exec = PhysExec::Window(Box::new(

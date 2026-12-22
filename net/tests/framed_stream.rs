@@ -7,18 +7,15 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{
-  Error, FRAME_HEAD_MAX, FrameCfg, FrameCodec, FrameHead, FramedStream, IoStream, ListenerCfg,
-  NetListener, RecvBuf, Result as NetResult,
+use anydb_net::{Error, FrameCodec, FramedStream, NetListener, Result as NetResult};
+use hio::{ErrorKind, current_net_core, net::Shutdown, tcp::TcpStream};
+use hio_buf::{BufPool, WriteRentExt};
+use hio_conn::{
+  Error as ConnError, FRAME_HEAD_MAX, FrameCfg, FrameHead, IoStream, ListenerCfg, RecvBuf,
+  decode_be_u32,
 };
-use hio::{
-  ErrorKind,
-  buf::{AsyncReadRent, AsyncWriteRent, BufPool, BufResult, IoBufMut, WriteRentExt},
-  current_net_core,
-  net::Shutdown,
-  tcp::TcpStream,
-  time::{sleep, timeout},
-};
+use hio_exec::{sleep, timeout};
+use hio_trait::{AsyncReadRent, AsyncWriteRent, BufResult, IoBufMut};
 
 /// PostgreSQL-shaped typed frame: one tag byte and a four-byte length that
 /// includes the length field itself.
@@ -303,12 +300,12 @@ async fn runtime_max_frame_switch_accepts_a_formerly_rejected_frame() -> io::Res
 fn length_field_decoding_reports_a_missing_buffer() {
   // The defensive branch must fail loudly: a silent zero would desynchronize
   // every later length-prefixed field of the same channel.
-  let err = anydb_net::decode_be_u32(None, 0).expect_err("no receive block");
-  assert!(matches!(err, Error::State(_)));
-  let err = anydb_net::decode_be_u32(Some(&[0, 1]), 0).expect_err("short field");
-  assert!(matches!(err, Error::State(_)));
+  let err = decode_be_u32(None, 0).expect_err("no receive block");
+  assert!(matches!(err, ConnError::State(_)));
+  let err = decode_be_u32(Some(&[0, 1]), 0).expect_err("short field");
+  assert!(matches!(err, ConnError::State(_)));
   assert_eq!(
-    anydb_net::decode_be_u32(Some(&[0, 0, 1, 2]), 0).expect("four bytes"),
+    decode_be_u32(Some(&[0, 0, 1, 2]), 0).expect("four bytes"),
     0x0102
   );
 }
@@ -602,20 +599,42 @@ async fn try_read_buffered_frame_handles_coalesced_partial_and_invalid() -> io::
     let conn = listener.accept_plain().await.map_err(io::Error::other)?;
     let mut stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, conn.pool);
     assert!(stream.peek_buffered_tag().is_none());
-    assert!(!stream.has_complete_buffered_frame().map_err(io::Error::other)?);
-    assert!(stream.try_read_buffered_frame().map_err(io::Error::other)?.is_none());
+    assert!(
+      !stream
+        .has_complete_buffered_frame()
+        .map_err(io::Error::other)?
+    );
+    assert!(
+      stream
+        .try_read_buffered_frame()
+        .map_err(io::Error::other)?
+        .is_none()
+    );
 
     // First call waits for the coalesced pair; second is borrowed synchronously.
-    assert!(stream.wait_buffered_frame().await.map_err(io::Error::other)?);
+    assert!(
+      stream
+        .wait_buffered_frame()
+        .await
+        .map_err(io::Error::other)?
+    );
     assert_eq!(stream.peek_buffered_tag(), Some(b'B'));
-    assert!(stream.has_complete_buffered_frame().map_err(io::Error::other)?);
+    assert!(
+      stream
+        .has_complete_buffered_frame()
+        .map_err(io::Error::other)?
+    );
     let f1 = stream
       .try_read_buffered_frame()
       .map_err(io::Error::other)?
       .ok_or_else(|| io::Error::other("missing B"))?;
     assert_eq!((f1.tag, f1.body), (b'B', b"bind".as_slice()));
     assert_eq!(stream.peek_buffered_tag(), Some(b'E'));
-    assert!(stream.has_complete_buffered_frame().map_err(io::Error::other)?);
+    assert!(
+      stream
+        .has_complete_buffered_frame()
+        .map_err(io::Error::other)?
+    );
     let f2 = stream
       .try_read_buffered_frame()
       .map_err(io::Error::other)?
@@ -623,7 +642,12 @@ async fn try_read_buffered_frame_handles_coalesced_partial_and_invalid() -> io::
     assert_eq!((f2.tag, f2.body), (b'E', b"exec".as_slice()));
 
     // Wait for the split frame (`S` + "sync").
-    assert!(stream.wait_buffered_frame().await.map_err(io::Error::other)?);
+    assert!(
+      stream
+        .wait_buffered_frame()
+        .await
+        .map_err(io::Error::other)?
+    );
     assert_eq!(stream.peek_buffered_tag(), Some(b'S'));
     let f3 = stream
       .try_read_buffered_frame()

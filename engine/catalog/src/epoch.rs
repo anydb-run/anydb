@@ -10,13 +10,13 @@
 //! database, while unrelated databases advance independently.
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId};
-use anydb_kv::MutationEntry;
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::WriteCond;
 
 use crate::{
   error::Result,
   key::{schema_diff_key, schema_ver_key},
   model::{SchemaDiff, SchemaDiffKind, SchemaVer},
+  txn::CatalogMutation,
 };
 
 /// Rows observed for one schema change at a single snapshot.
@@ -45,7 +45,7 @@ pub struct SchemaPublish {
   /// Version the change installs.
   pub version: u64,
   /// Mutations that publish the per-database version and the diff.
-  pub mutation_li: Vec<MutationEntry>,
+  pub mutation_li: Vec<CatalogMutation>,
 }
 
 /// Inputs of one schema-version publish.
@@ -70,7 +70,7 @@ pub struct SchemaPublishReq {
 /// Plans the single atomic publish of one schema change.
 ///
 /// When the per-database row is absent, this initializes its sequence at `1`
-/// with `Assertion::NotExist`, so concurrent initializers of the same database
+/// with `WriteCond::IfAbsent`, so concurrent initializers of the same database
 /// are arbitrated by its own version key without any prefix scan. An existing
 /// row advances the version by exactly one.
 ///
@@ -109,13 +109,13 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
     payload: Vec::new(),
   };
   let mutation_li = vec![
-    MutationEntry::put(&schema_ver_key(org_id.get(), db_id.get()), &value.encode())
-      .with_assertion(presence(state.db_ver.is_some())),
-    MutationEntry::put(
+    CatalogMutation::put(&schema_ver_key(org_id.get(), db_id.get()), &value.encode())
+      .with_cond(presence(state.db_ver.is_some())),
+    CatalogMutation::put(
       &schema_diff_key(org_id.get(), db_id.get(), version),
       &diff.encode()?,
     )
-    .with_assertion(Assertion::NotExist),
+    .with_cond(WriteCond::IfAbsent),
   ];
   Ok(SchemaPublish {
     version,
@@ -123,12 +123,12 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
   })
 }
 
-/// Assertion requiring a version row to exist or to be absent.
+/// Precondition requiring a version row to exist or to be absent.
 #[inline]
-const fn presence(exists: bool) -> Assertion {
+const fn presence(exists: bool) -> WriteCond {
   if exists {
-    Assertion::Exist
+    WriteCond::IfPresent
   } else {
-    Assertion::NotExist
+    WriteCond::IfAbsent
   }
 }

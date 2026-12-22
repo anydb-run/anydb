@@ -5,7 +5,8 @@
 //! writers can append core fields or optional TLVs without breaking older
 //! readers.
 
-use anydb_catalog::wire::{EnvelopeReader, EnvelopeWriter, Reader, Writer};
+use anydb_base::{EnvelopeReader, EnvelopeWriter};
+use anydb_catalog::wire::{Reader, Writer};
 
 use crate::{
   error::{Error, Result},

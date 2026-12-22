@@ -1,6 +1,6 @@
 //! Inline response write classification used by the parked fast path.
 
-use anydb_net::{InlineFlush, classify_flush};
+use hio_conn::{InlineFlush, classify_flush};
 
 #[test]
 fn blocked_first_write_stays_replayable() {

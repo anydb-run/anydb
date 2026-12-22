@@ -1,6 +1,6 @@
 //! Trigger event envelope and unified summary error record.
 
-use anydb_kv_spi::HlcTs;
+use hlc_clock::HlcTs;
 
 /// Origin subsystem that emitted a trigger event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

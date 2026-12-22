@@ -7,7 +7,7 @@ use anydb_catalog::{
   AUTOID_KIND_TXID, Catalog, Error, FIRST_NORMAL_TXID, TXID_BATCH_SIZE, TXID_WATERMARK_LEN,
   TxIdAllocator, TxIdWatermark, parse_autoid_key, txid_watermark_key,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::{MockRuntime, spawn_local};
 use ihash::HashSet;
 
@@ -16,9 +16,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 const MAX_TXID_EPOCH: u64 =
   ((u32::MAX as u64) + 1 - FIRST_NORMAL_TXID as u64) / TXID_BATCH_SIZE;
 
-fn client(cluster: &MockCluster) -> Result<MockTiKvClient, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(MockTiKvClient::new(cluster.clone(), codec))
+fn client(cluster: &MockKvCluster) -> Result<ScopedMemKvStore, Box<dyn error::Error>> {
+  Ok(cluster.scoped_by_name("anydb")?)
 }
 
 #[test]
@@ -101,7 +100,7 @@ fn watermark_codec_round_trip_and_strict_validation() -> TestResult {
 fn single_bit_flip_rejects_every_position_without_mutating_state() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let alloc = TxIdAllocator::new(client(&cluster)?, 7, 11);
     let first = alloc.alloc().await?;
     assert_eq!(first, FIRST_NORMAL_TXID);
@@ -166,7 +165,7 @@ fn single_bit_flip_rejects_every_position_without_mutating_state() -> TestResult
 fn allocator_skips_reserved_ids_and_advances_monotonically_across_restart() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let alloc_a = TxIdAllocator::new(client(&cluster)?, 1, 2);
     let first = alloc_a.alloc().await?;
     let second = alloc_a.alloc().await?;
@@ -189,7 +188,7 @@ fn allocator_skips_reserved_ids_and_advances_monotonically_across_restart() -> T
 fn concurrent_dual_allocators_reserve_disjoint_batches() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let a = TxIdAllocator::new(client(&cluster)?, 5, 9);
     let b = TxIdAllocator::new(client(&cluster)?, 5, 9);
 
@@ -226,7 +225,7 @@ fn same_core_concurrent_refill_preserves_every_tail_id() -> TestResult {
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let alloc = Rc::new(TxIdAllocator::new(client(&cluster)?, 3, 4));
     let mut task_li = Vec::with_capacity(4);
     for _ in 0..4 {
@@ -256,7 +255,7 @@ fn same_core_concurrent_refill_preserves_every_tail_id() -> TestResult {
 fn allocator_hands_out_last_full_batch_and_refuses_exhaustion() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let c = client(&cluster)?;
     let catalog = Catalog::new(c.clone())?;
     let key = txid_watermark_key(1, 2);

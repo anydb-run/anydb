@@ -8,22 +8,23 @@ mod window;
 use std::time::Instant;
 
 use anydb_base::next_key;
-use anydb_kv::{GetReq, KvClient, KvError, ReadMode, ScanRange};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
 
 use super::{
   SqlTxn,
-  merge::{self, MergeOut, PairLi, fill_value_li, key_sub_li, pick_key_li, scan_limit},
-  types::{RC_RETRY_MAX, ScanScope, TxnLifecycle},
+  merge::{self, MergeOut, PairLi, fill_value_li, scan_limit},
+  types::{RC_RETRY_MAX, ScanScope, SsiRange, TxnLifecycle},
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, budget_deadline, tso_to_hlc_u64};
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Whether a pipelined flush already persisted `key` in the KV write buffer.
   #[inline]
   pub fn is_flushed_key(&self, key: &[u8]) -> bool {
-    self.txn.state().is_flushed_key(key)
+    self
+      .write_ref()
+      .is_some_and(|state| state.flushed.contains_key(key))
   }
 
   /// Begins the snapshot of one statement.
@@ -32,7 +33,7 @@ impl<B: KvClient> SqlTxn<B> {
       return Ok(());
     }
     self.guard()?;
-    let ts = self.backend.tso().await?.max(self.start_ts());
+    let ts = self.fresh_ts().await?.max(self.start_ts());
     self.observe_clock_ts(ts);
     self.stmt_ts = Some(ts);
     Ok(())
@@ -63,7 +64,7 @@ impl<B: KvClient> SqlTxn<B> {
       && self
         .write_ref()
         .is_none_or(|state| state.overlay.is_empty() && state.lock_mode.is_empty())
-      && !self.txn.state().is_flushed()
+      && !self.is_flushed()
       && self.notice_li.is_empty()
   }
   async fn read_ts(&self) -> Result<u64> {
@@ -72,66 +73,16 @@ impl<B: KvClient> SqlTxn<B> {
     }
     match self.stmt_ts {
       Some(ts) => Ok(ts),
-      None => Ok(self.backend.tso().await?.max(self.start_ts())),
+      None => Ok(self.fresh_ts().await?.max(self.start_ts())),
     }
   }
   async fn refresh_read_ts(&mut self) -> Result<u64> {
-    let ts = self.backend.tso().await?.max(self.start_ts());
+    let ts = self.fresh_ts().await?.max(self.start_ts());
     self.observe_clock_ts(ts);
     if self.stmt_ts.is_some() {
       self.stmt_ts = Some(ts);
     }
     Ok(ts)
-  }
-  #[inline]
-  const fn stmt_read_mode(&self) -> ReadMode {
-    if self.enable_rc_check_ts {
-      ReadMode::RcCheckTs
-    } else {
-      ReadMode::Leader
-    }
-  }
-  #[inline]
-  fn key_read_mode(&self, key: &[u8]) -> ReadMode {
-    if self
-      .write_ref()
-      .is_some_and(|state| state.lock_mode.contains_key(key))
-    {
-      ReadMode::Leader
-    } else {
-      self.stmt_read_mode()
-    }
-  }
-  fn scan_read_mode(&self, begin: &[u8], end: &[u8]) -> ReadMode {
-    if self.stmt_read_mode() != ReadMode::RcCheckTs {
-      return self.stmt_read_mode();
-    }
-    let locked = self.write_ref().is_some_and(|state| {
-      state.lock_mode.keys().any(|key| {
-        let key = key.as_slice();
-        key >= begin && (end.is_empty() || key < end)
-      })
-    });
-    if locked {
-      ReadMode::Leader
-    } else {
-      ReadMode::RcCheckTs
-    }
-  }
-  fn split_locked_pos(&self, key_li: &[Vec<u8>]) -> (Vec<usize>, Vec<usize>) {
-    let mut locked_pos_li = Vec::new();
-    let mut free_pos_li = Vec::new();
-    for (position, key) in key_li.iter().enumerate() {
-      if self
-        .write_ref()
-        .is_some_and(|state| state.lock_mode.contains_key(key.as_slice()))
-      {
-        locked_pos_li.push(position);
-      } else {
-        free_pos_li.push(position);
-      }
-    }
-    (locked_pos_li, free_pos_li)
   }
   fn check_retry_budget(&self) -> Result<()> {
     self
@@ -143,38 +94,27 @@ impl<B: KvClient> SqlTxn<B> {
   fn can_rc_retry(&self, attempt: u32) -> bool {
     self.enable_rc_check_ts && attempt < RC_RETRY_MAX
   }
-  async fn snapshot_get(&self, key: &[u8], ts: u64, mode: ReadMode) -> Result<Option<Vec<u8>>> {
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key.to_vec()],
-        ts,
-        mode,
-        budget: self.budget,
-        now: Instant::now(),
-        request_source: self.request_source.clone(),
-      })
-      .await?;
-    Ok(value_li.into_iter().next().flatten())
+  async fn snapshot_get(&self, key: &[u8], ts: u64) -> Result<Option<Vec<u8>>> {
+    let deadline = budget_deadline(self.budget)?;
+    Ok(
+      self
+        .backend
+        .get(key, Some(tso_to_hlc_u64(ts)), deadline)
+        .await?,
+    )
   }
   /// Reads a key batch directly from storage at a statement snapshot.
   pub(super) async fn snapshot_batch_get(
     &self,
     key_li: &[Vec<u8>],
     ts: u64,
-    mode: ReadMode,
   ) -> Result<Vec<Option<Vec<u8>>>> {
+    let deadline = budget_deadline(self.budget)?;
+    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
     Ok(
       self
         .backend
-        .get(GetReq {
-          key_li: key_li.to_vec(),
-          ts,
-          mode,
-          budget: self.budget,
-          now: Instant::now(),
-          request_source: self.request_source.clone(),
-        })
+        .batch_get(&ref_li, Some(tso_to_hlc_u64(ts)), deadline)
         .await?,
     )
   }
@@ -186,12 +126,31 @@ impl<B: KvClient> SqlTxn<B> {
     {
       return Ok(last.value.clone());
     }
-    let flushed_key = self.txn.state().is_flushed_key(key);
-    let value = if self.isolation.is_read_committed() && !flushed_key {
+    if let Some((value, _)) = self.write_ref().and_then(|state| state.flushed.get(key)) {
+      let value = value.clone();
+      if self.isolation.is_serializable() {
+        self.write().read_key_li.insert(KeyBuf::from_slice(key));
+      }
+      return Ok(value);
+    }
+    let value = if self.isolation.is_read_committed() {
       let result = self.rc_get(key).await;
       self.settle(result)?
+    } else if let Some(hlc) = self.read_hlc {
+      let deadline = budget_deadline(self.budget)?;
+      let result = self
+        .backend
+        .get(key, Some(hlc), deadline)
+        .await
+        .map_err(Error::from);
+      self.settle(result)?
     } else {
-      let result = self.txn.get(key).await.map_err(Error::from);
+      let deadline = budget_deadline(self.budget)?;
+      let result = self
+        .active_txn()?
+        .get(key, deadline)
+        .await
+        .map_err(Error::from);
       self.settle(result)?
     };
     if self.isolation.is_serializable() {
@@ -199,7 +158,7 @@ impl<B: KvClient> SqlTxn<B> {
     }
     Ok(value)
   }
-  /// Verifies every pending `NotExist`/`Exist` assertion against committed
+  /// Verifies every pending `IfAbsent`/`IfPresent` precondition against committed
   /// storage at the current statement snapshot.
   pub async fn verify_pending_assertion(&mut self) -> Result<()> {
     self.guard()?;
@@ -210,31 +169,32 @@ impl<B: KvClient> SqlTxn<B> {
         let Some(last) = stack.last() else {
           continue;
         };
-        let assertion = state
-          .base_assertion
-          .get(key)
-          .and_then(|(_, assertion)| *assertion)
-          .or(last.assertion);
-        let Some(assertion @ (Assertion::NotExist | Assertion::Exist)) = assertion else {
-          continue;
+        let cond = match state.base_cond.get(key).map(|(_, cond)| *cond) {
+          Some(cond) if cond != WriteCond::None => cond,
+          _ => last.cond,
+        };
+        let not_exist = match cond {
+          WriteCond::IfAbsent => true,
+          WriteCond::IfPresent => false,
+          WriteCond::None | WriteCond::EpochAtLeast(_) => continue,
         };
         key_li.push(key.as_slice().to_vec());
-        not_exist_flag_li.push(assertion == Assertion::NotExist);
+        not_exist_flag_li.push(not_exist);
       }
     }
     if key_li.is_empty() {
       return Ok(());
     }
     let rc = self.isolation.is_read_committed();
-    let (mut ts, mode) = if rc {
-      (self.read_ts().await?, self.stmt_read_mode())
+    let mut ts = if rc {
+      self.read_ts().await?
     } else {
-      (self.start_ts(), self.kv_cfg.read_mode)
+      self.start_ts()
     };
     let mut attempt = 0;
     let value_li = loop {
-      match self.snapshot_batch_get(&key_li, ts, mode).await {
-        Err(Error::Kv(KvError::Conflict)) if rc && self.can_rc_retry(attempt) => {
+      match self.snapshot_batch_get(&key_li, ts).await {
+        Err(Error::Kv(KvErr::Conflict)) if rc && self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;
           ts = self.refresh_read_ts().await?;
@@ -245,9 +205,9 @@ impl<B: KvClient> SqlTxn<B> {
     for (flag, value) in not_exist_flag_li.into_iter().zip(value_li) {
       if flag == value.is_some() {
         let err = if flag {
-          KvError::AlreadyExist
+          KvErr::AlreadyExists
         } else {
-          KvError::Conflict
+          KvErr::KeyNotFound
         };
         return Err(Error::Kv(err));
       }
@@ -255,12 +215,11 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(())
   }
   async fn rc_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-    let mode = self.key_read_mode(key);
     let mut ts = self.read_ts().await?;
     let mut attempt = 0;
     loop {
-      match self.snapshot_get(key, ts, mode).await {
-        Err(Error::Kv(KvError::Conflict)) if self.can_rc_retry(attempt) => {
+      match self.snapshot_get(key, ts).await {
+        Err(Error::Kv(KvErr::Conflict)) if self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;
           ts = self.refresh_read_ts().await?;
@@ -275,51 +234,48 @@ impl<B: KvClient> SqlTxn<B> {
     let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
     let mut missing_pos_li = Vec::with_capacity(key_li.len());
     for (position, key) in key_li.iter().enumerate() {
-      match self
+      if let Some(stack) = self
         .write_ref()
         .and_then(|state| state.overlay.get(key.as_slice()))
       {
-        Some(stack) => out.push(stack.last().and_then(|entry| entry.value.clone())),
-        None => {
-          out.push(None);
-          missing_pos_li.push(position);
-        }
+        out.push(stack.last().and_then(|entry| entry.value.clone()));
+      } else if let Some((value, _)) = self
+        .write_ref()
+        .and_then(|state| state.flushed.get(key.as_slice()))
+      {
+        out.push(value.clone());
+      } else {
+        out.push(None);
+        missing_pos_li.push(position);
       }
     }
     if missing_pos_li.is_empty() {
       return Ok(out);
     }
+    let sub_li: Vec<Vec<u8>> = missing_pos_li
+      .iter()
+      .map(|&position| key_li[position].clone())
+      .collect();
     let value_li = if self.isolation.is_read_committed() {
-      // Flushed keys stay on the transaction snapshot while the rest of a
-      // `READ COMMITTED` statement reads at its own timestamp.
-      let mut rc_idx_li = Vec::new();
-      let mut txn_idx_li = Vec::new();
-      for (index, &position) in missing_pos_li.iter().enumerate() {
-        if self.txn.state().is_flushed_key(&key_li[position]) {
-          txn_idx_li.push(index);
-        } else {
-          rc_idx_li.push(index);
-        }
-      }
-      let mut value_li = vec![None; missing_pos_li.len()];
-      if !txn_idx_li.is_empty() {
-        let sub_li = key_sub_li(key_li, &missing_pos_li, &txn_idx_li);
-        let result = self.txn.batch_get(&sub_li).await.map_err(Error::from);
-        let fetched = self.settle(result)?;
-        fill_value_li(&mut value_li, &txn_idx_li, fetched);
-      }
-      if !rc_idx_li.is_empty() {
-        let sub_li = key_sub_li(key_li, &missing_pos_li, &rc_idx_li);
-        let result = self.rc_batch_get(sub_li).await;
-        fill_value_li(&mut value_li, &rc_idx_li, self.settle(result)?);
-      }
-      value_li
+      let result = self.rc_batch_get(sub_li).await;
+      self.settle(result)?
+    } else if let Some(hlc) = self.read_hlc {
+      let deadline = budget_deadline(self.budget)?;
+      let ref_li: Vec<&[u8]> = sub_li.iter().map(Vec::as_slice).collect();
+      let result = self
+        .backend
+        .batch_get(&ref_li, Some(hlc), deadline)
+        .await
+        .map_err(Error::from);
+      self.settle(result)?
     } else {
-      let sub_li: Vec<Vec<u8>> = missing_pos_li
-        .iter()
-        .map(|&position| key_li[position].clone())
-        .collect();
-      let result = self.txn.batch_get(&sub_li).await.map_err(Error::from);
+      let deadline = budget_deadline(self.budget)?;
+      let ref_li: Vec<&[u8]> = sub_li.iter().map(Vec::as_slice).collect();
+      let result = self
+        .active_txn()?
+        .batch_get(&ref_li, deadline)
+        .await
+        .map_err(Error::from);
       self.settle(result)?
     };
     fill_value_li(&mut out, &missing_pos_li, value_li);
@@ -334,33 +290,16 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(out)
   }
   async fn rc_batch_get(&mut self, key_li: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>> {
-    let (locked_pos_li, free_pos_li) = self.split_locked_pos(&key_li);
     let mut ts = self.read_ts().await?;
     let mut attempt = 0;
     loop {
-      let mut value_li = vec![None; key_li.len()];
-      if !locked_pos_li.is_empty() {
-        let sub_li = pick_key_li(&key_li, &locked_pos_li);
-        let result = self.snapshot_batch_get(&sub_li, ts, ReadMode::Leader).await;
-        fill_value_li(&mut value_li, &locked_pos_li, self.settle(result)?);
-      }
-      if free_pos_li.is_empty() {
-        return Ok(value_li);
-      }
-      let sub_li = pick_key_li(&key_li, &free_pos_li);
-      let result = self
-        .snapshot_batch_get(&sub_li, ts, self.stmt_read_mode())
-        .await;
-      match result {
-        Err(Error::Kv(KvError::Conflict)) if self.can_rc_retry(attempt) => {
+      match self.snapshot_batch_get(&key_li, ts).await {
+        Err(Error::Kv(KvErr::Conflict)) if self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;
           ts = self.refresh_read_ts().await?;
         }
-        other => {
-          fill_value_li(&mut value_li, &free_pos_li, self.settle(other)?);
-          return Ok(value_li);
-        }
+        other => return other,
       }
     }
   }
@@ -429,29 +368,15 @@ impl<B: KvClient> SqlTxn<B> {
   /// `READ COMMITTED` snapshots keep the sequential merge path.
   pub(super) async fn scan_untracked_multi_page(
     &mut self,
-    range_li: &[ScanRange],
+    range_li: &[SsiRange],
     limit: u32,
     byte_max: usize,
   ) -> Result<Vec<(PairLi, bool)>> {
     self.guard()?;
-    let pair_li_li = if self.isolation.is_read_committed()
-      || self.overlay().is_some_and(|overlay| !overlay.is_empty())
-    {
-      let mut out_li = Vec::with_capacity(range_li.len());
-      for (begin, end) in range_li {
-        out_li.push(self.scan_untracked(begin, end, limit, false).await?);
-      }
-      out_li
-    } else {
-      let (cap, _) = scan_limit(limit);
-      let txn_limit = u32::try_from(cap).unwrap_or(u32::MAX);
-      let result = self
-        .txn
-        .scan_multi(range_li, txn_limit)
-        .await
-        .map_err(Error::from);
-      self.settle(result)?
-    };
+    let mut pair_li_li = Vec::with_capacity(range_li.len());
+    for (begin, end) in range_li {
+      pair_li_li.push(self.scan_untracked(begin, end, limit, false).await?);
+    }
     let range_cnt = range_li.len();
     let mut remaining = byte_max;
     let mut out_li = Vec::with_capacity(range_cnt);
@@ -503,7 +428,7 @@ impl<B: KvClient> SqlTxn<B> {
         }
       };
       match result {
-        Err(Error::Kv(KvError::Conflict)) if ts.is_some() && self.can_rc_retry(attempt) => {
+        Err(Error::Kv(KvErr::Conflict)) if ts.is_some() && self.can_rc_retry(attempt) => {
           self.check_retry_budget()?;
           attempt += 1;
           ts = Some(self.refresh_read_ts().await?);

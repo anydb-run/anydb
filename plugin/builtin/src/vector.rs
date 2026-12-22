@@ -15,9 +15,9 @@ use anydb_base::{
   SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType, VectorBracket,
   parse_vector_text,
 };
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginOpDef, PluginTypeDef, Result, plugin_err};
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest, PluginOpDef,
-  PluginSpec, PluginTypeDef, Result, arity_err, plugin_err,
+  PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginSpec, arity_err,
 };
 use anydb_tuple::{Error, VectorFloat32Ref};
 
@@ -230,28 +230,28 @@ const fn vec_op(symbol: &'static str, func_name: &'static str) -> PluginOpDef {
   )
 }
 
-fn invalid_text(raw: &str) -> anydb_plugin_spi::PluginErr {
+fn invalid_text(raw: &str) -> anydb_engine_spi::PluginErr {
   plugin_err(
     SQLSTATE_INVALID_TEXT_REPRESENTATION,
     format!("invalid input syntax for type vector: \"{raw}\""),
   )
 }
 
-fn min_dim_err() -> anydb_plugin_spi::PluginErr {
+fn min_dim_err() -> anydb_engine_spi::PluginErr {
   plugin_err(
     SQLSTATE_DATA_EXCEPTION,
     "vector must have at least 1 dimension",
   )
 }
 
-fn max_dim_err() -> anydb_plugin_spi::PluginErr {
+fn max_dim_err() -> anydb_engine_spi::PluginErr {
   plugin_err(
     SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
     format!("vector cannot have more than {MAX_DIM} dimensions"),
   )
 }
 
-fn not_finite_err(value: f32) -> anydb_plugin_spi::PluginErr {
+fn not_finite_err(value: f32) -> anydb_engine_spi::PluginErr {
   if value.is_nan() {
     plugin_err(SQLSTATE_DATA_EXCEPTION, "NaN not allowed in vector")
   } else {
@@ -262,7 +262,7 @@ fn not_finite_err(value: f32) -> anydb_plugin_spi::PluginErr {
   }
 }
 
-fn tuple_err(error: anydb_tuple::Error) -> anydb_plugin_spi::PluginErr {
+fn tuple_err(error: anydb_tuple::Error) -> anydb_engine_spi::PluginErr {
   let sqlstate = match error {
     Error::LittleEndianOnly => SQLSTATE_FEATURE_NOT_SUPPORTED,
     _ => SQLSTATE_DATA_EXCEPTION,

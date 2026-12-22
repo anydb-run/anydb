@@ -8,8 +8,9 @@ use anydb_base::{
 /// PostgreSQL `null_value_not_allowed`.
 const SQLSTATE_NULL_VALUE_NOT_ALLOWED: &str = "22004";
 
+use anydb_engine_spi::PluginFuncHandler;
 use anydb_plugin::HstorePlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncHandler, PluginRegistry};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();

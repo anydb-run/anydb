@@ -1,7 +1,13 @@
 //! Byte-bound histograms, TopN heavy hitters and column correlation.
 
+use core::{
+  num::NonZeroUsize,
+  ops::Bound::{Included, Unbounded},
+};
+
 use anydb_base::SqlType;
-use anydb_plan::opt::{ByteHistogram, ColumnStat, TOP_N_K, TopN};
+use anydb_plan::opt::{ColumnStat, TOP_N_K, TopN};
+use ord_histogram::Ranked;
 
 #[test]
 fn top_n_reports_exact_frequencies_for_skewed_keys() {
@@ -16,7 +22,7 @@ fn top_n_reports_exact_frequencies_for_skewed_keys() {
     TOP_N_K,
     total,
   );
-  assert_eq!(top_n.item_li.len(), 3);
+  assert_eq!(top_n.count(b"cold"), Some(10));
   assert_eq!(top_n.count(b"hot"), Some(60));
   assert_eq!(top_n.count(b"zero"), None);
   assert!((top_n.selectivity_eq(b"hot").unwrap_or_default() - 0.6).abs() < 1e-9);
@@ -25,19 +31,19 @@ fn top_n_reports_exact_frequencies_for_skewed_keys() {
 #[test]
 fn byte_histogram_uses_explicit_bounds_and_bucket_ndv() {
   let keys: Vec<Vec<u8>> = (0..10u8).map(|value| vec![value]).collect();
-  let histogram = ByteHistogram::equi_height(keys, 2);
-  assert_eq!(histogram.total, 10);
-  assert_eq!(histogram.bucket_li.len(), 2);
-  assert_eq!(histogram.bucket_li[0].lower, vec![0]);
-  assert_eq!(histogram.bucket_li[0].upper, vec![4]);
-  assert_eq!(histogram.bucket_li[0].count, 5);
-  assert_eq!(histogram.bucket_li[0].ndv, 5);
+  let histogram = Ranked::new(keys).histogram(NonZeroUsize::new(2).unwrap());
+  assert_eq!(histogram.total(), 10);
+  assert_eq!(histogram.buckets().len(), 2);
+  assert_eq!(histogram.buckets()[0].lower, vec![0]);
+  assert_eq!(histogram.buckets()[0].upper, vec![4]);
+  assert_eq!(histogram.buckets()[0].count, 5);
+  assert_eq!(histogram.buckets()[0].ndv, 5);
   // A key past the last upper bound has no rows.
-  assert_eq!(histogram.selectivity_eq(&[u8::MAX]), 0.0);
+  assert_eq!(histogram.selectivity_eq(&[u8::MAX][..]), 0.0);
   // Every row lies inside the full range.
-  assert!((histogram.selectivity_range(None, None) - 1.0).abs() < 1e-9);
+  assert!((histogram.selectivity_range::<[u8]>(Unbounded, Unbounded) - 1.0).abs() < 1e-9);
   // One bucket of two covers half the rows.
-  let half = histogram.selectivity_range(Some(&[0]), Some(&[4]));
+  let half = histogram.selectivity_range::<[u8]>(Included(&[0]), Included(&[4]));
   assert!((half - 0.5).abs() < 1e-9);
 }
 
@@ -69,4 +75,32 @@ fn a_heavy_hitter_beats_the_uniform_estimate() {
   let rare = stat.selectivity_eq_bytes(b"rare");
   assert!(hot > rare, "TopN must keep the skew visible");
   assert!(hot >= 0.1);
+}
+
+#[test]
+fn signed_zeros_share_one_weighted_frequency() {
+  let stat =
+    ColumnStat::from_sample_with_null(SqlType::Float8, &[-0., 1., 0., 0., f64::INFINITY], 1, 5, 0);
+  assert_eq!(stat.ndv, 2);
+  assert_eq!(stat.sketch.as_ref().unwrap().total(), 4);
+  assert_eq!(stat.selectivity_eq(-0.), stat.selectivity_eq(0.));
+  assert!((stat.selectivity_eq(0.) - 0.6).abs() < 1e-9);
+  let empty = ColumnStat::from_sample(SqlType::Float8, &[f64::NAN], 1, 0);
+  assert!(empty.sketch.is_none());
+}
+
+#[test]
+fn no_buckets_keeps_the_sample_denominator() {
+  let stat = ColumnStat::from_sample(SqlType::Float8, &[1., 1., 1., 2.], 4, 0);
+  assert!(stat.histogram.is_none());
+  assert_eq!(stat.selectivity_eq(1.), 0.75);
+}
+
+#[test]
+fn missing_histograms_only_estimate_non_null_rows() {
+  let stat = ColumnStat::from_sample_with_null(SqlType::Float8, &[], 7, 7, 0);
+  assert_eq!(stat.selectivity_range(Unbounded, Unbounded), 0.0);
+  assert_eq!(stat.selectivity_eq(0.0), 0.0);
+  let bytes = ColumnStat::from_byte_sample_with_null(SqlType::Text, vec![], 7, 7, 0);
+  assert_eq!(bytes.selectivity_range_bytes(Unbounded, Unbounded), 0.0);
 }

@@ -1,25 +1,22 @@
 //! r9k7b: identity reset only touches auto-increment columns in one batch.
 
-use std::time::Instant;
-
 use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{
-  AUTOID_KIND_COLUMN, Catalog, ColumnMeta, autoid_key, autoid_table_end, autoid_table_prefix,
-  commit_mutation_li,
+  AUTOID_KIND_COLUMN, Catalog, CatalogMutation, ColumnMeta, autoid_key, autoid_table_end,
+  autoid_table_prefix, commit_mutation_li,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
-use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
 use hio::MockRuntime;
 
-use super::common::{TestResult, backend, seed_parent, table_meta};
+use super::common::{TestCluster, TestResult, backend, seed_parent, table_meta};
 
 fn watermark_key(org: u64, db: u64, table: u64, col: u32) -> Vec<u8> {
   autoid_key(org, db, AUTOID_KIND_COLUMN, table, u64::from(col))
 }
 
 async fn read_watermark(
-  cluster: &MockCluster,
+  cluster: &TestCluster,
   key: &[u8],
   budget: TimeoutBudget,
 ) -> TestResult<Option<Vec<u8>>> {
@@ -31,27 +28,12 @@ async fn read_watermark(
 }
 
 async fn autoid_row_cnt(
-  cluster: &MockCluster,
+  cluster: &TestCluster,
   begin: Vec<u8>,
   end: Vec<u8>,
-  budget: TimeoutBudget,
 ) -> TestResult<usize> {
   let kv = backend(cluster)?;
-  let ts = kv.tso().await?;
-  let rows = kv
-    .scan(ScanReq {
-      begin,
-      end,
-      limit: 64,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: "test".into(),
-      budget,
-      now: Instant::now(),
-    })
-    .await?;
+  let rows = kv.scan(&KeyRange::forward(begin, end, 64), None, None).await?;
   Ok(rows.len())
 }
 
@@ -59,25 +41,24 @@ async fn autoid_row_cnt(
 fn r9k7b_restart_identity_without_auto_columns_writes_no_watermark() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 80, 81_920);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let budget = TimeoutBudget::empty();
     executor.create_table(&meta, budget).await?;
 
-    let prewrites = cluster.prewrite_call_cnt();
+    let commits = cluster.commit_call_cnt();
     executor.restart_identity(&meta, budget).await?;
     assert_eq!(
-      cluster.prewrite_call_cnt(),
-      prewrites,
+      cluster.commit_call_cnt(),
+      commits,
       "a table without auto-increment columns needs no transaction"
     );
     let rows = autoid_row_cnt(
       &cluster,
       autoid_table_prefix(1, 2, 80),
       autoid_table_end(1, 2, 80),
-      budget,
     )
     .await?;
     assert_eq!(rows, 0, "ordinary columns must not own watermarks");
@@ -89,8 +70,7 @@ fn r9k7b_restart_identity_without_auto_columns_writes_no_watermark() -> TestResu
 fn r9k7b_restart_identity_batches_multiple_auto_columns_in_one_transaction() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(false);
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 81, 82_944);
     meta.identity_col = Some(ColId::new(1));
@@ -109,19 +89,17 @@ fn r9k7b_restart_identity_batches_multiple_auto_columns_in_one_transaction() -> 
     commit_mutation_li(
       &kv,
       vec![
-        MutationEntry::put(&key_a, &55_i64.to_be_bytes()),
-        MutationEntry::put(&key_b, &77_i64.to_be_bytes()),
+        CatalogMutation::put(&key_a, &55_i64.to_be_bytes()),
+        CatalogMutation::put(&key_b, &77_i64.to_be_bytes()),
       ],
-      &key_a,
       budget,
-      "test",
     )
     .await?;
 
-    let prewrites = cluster.prewrite_call_cnt();
+    let commits = cluster.commit_call_cnt();
     executor.restart_identity(&meta, budget).await?;
     assert_eq!(
-      cluster.prewrite_call_cnt() - prewrites,
+      cluster.commit_call_cnt() - commits,
       1,
       "every auto-increment watermark must share one commit"
     );
@@ -142,7 +120,6 @@ fn r9k7b_restart_identity_batches_multiple_auto_columns_in_one_transaction() -> 
       &cluster,
       autoid_table_prefix(1, 2, 81),
       autoid_table_end(1, 2, 81),
-      budget,
     )
     .await?;
     assert_eq!(rows, 2);

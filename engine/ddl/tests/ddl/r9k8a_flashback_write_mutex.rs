@@ -1,6 +1,7 @@
 //! Shared flashback write mutex, SSI epoch and auto-increment watermark restore.
 
 use core::cell::RefCell;
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{ColId, LeaseOwnerId, NodeId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{
@@ -9,29 +10,30 @@ use anydb_catalog::{
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
 use anydb_index::Handle;
-use anydb_kv::{GcBarrier, GcPd, GcState, KvResult, TxnSafePointAdvance};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, ssi_write_key};
-use hio::{
-  MockRuntime,
-  chan::{OneshotRx, OneshotTx, oneshot},
-  join,
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, row_prefix, ssi_write_key};
+use hio::{MockRuntime, join};
+use hio_chan::{
+  oneshot,
+  oneshot::{OneshotRx, OneshotTx},
 };
+use hlc_clock::HlcTs;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestError, TestResult, abort_token, backend, begin, call, node_lock_owner,
-  row_a, row_n, seed_parent, table_meta,
+  DB_ID, SCHEMA_ID, TestCluster, TestError, TestResult, TestStore, TestTxn, abort_token, backend,
+  begin, call, node_lock_owner, row_a, row_n, seed_node_lease, seed_parent, table_meta,
 };
 
-/// PD double that parks the flashback on its first GC-state read.
-struct PausingPd<'a> {
-  inner: &'a MockCluster,
-  entered: RefCell<Option<OneshotTx<()>>>,
-  release: RefCell<Option<OneshotRx<()>>>,
+/// Store double that parks the flashback on its first user-table scan after lock acquisition.
+#[derive(Clone)]
+struct PausingScanStore {
+  inner: TestStore,
+  table_prefix: Vec<u8>,
+  entered: Rc<RefCell<Option<OneshotTx<()>>>>,
+  release: Rc<RefCell<Option<OneshotRx<()>>>>,
 }
 
-impl PausingPd<'_> {
-  /// Signals entry and waits for the test to resume the flashback.
+impl PausingScanStore {
   async fn gate(&self) {
     if let Some(tx) = self.entered.borrow_mut().take() {
       let _ = tx.send(());
@@ -43,35 +45,58 @@ impl PausingPd<'_> {
   }
 }
 
-impl GcPd for PausingPd<'_> {
-  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    self.gate().await;
-    self.inner.get_gc_state(keyspace_id).await
+impl KvStore for PausingScanStore {
+  type Txn = TestTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn advance_txn_safe_point(
+  async fn get(
     &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<TxnSafePointAdvance> {
-    self.inner.advance_txn_safe_point(keyspace_id, target).await
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn set_gc_barrier(
+  async fn batch_get(
     &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_second: i64,
-  ) -> KvResult<GcBarrier> {
-    self
-      .inner
-      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
-      .await
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    self.inner.delete_gc_barrier(keyspace_id, barrier_id).await
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    if range.start.starts_with(&self.table_prefix) {
+      self.gate().await;
+    }
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
   }
 }
 
@@ -79,32 +104,34 @@ impl GcPd for PausingPd<'_> {
 fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
+    seed_node_lease(&backend(&cluster)?, 1).await?;
     let meta = table_meta(1, 40, 40_960);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let abort = abort_token();
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let pausing = PausingScanStore {
+      inner: backend(&cluster)?,
+      table_prefix: row_prefix(meta.phys_table_id),
+      entered: Rc::new(RefCell::new(Some(entered_tx))),
+      release: Rc::new(RefCell::new(Some(release_rx))),
+    };
+    let executor = DdlExecutor::new(pausing, DEFAULT_DDL_SHARD_CNT, 1)?;
     let budget = TimeoutBudget::empty();
     executor.create_table(&meta, budget).await?;
 
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
     let mut txn = begin(&cluster).await?;
     store
       .update(&mut txn, &Handle::Int(1), &row_n(1, "beta"))
       .await?;
     txn.commit().await?;
 
-    let (entered_tx, entered_rx) = oneshot::channel::<()>();
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    let pd = PausingPd {
-      inner: &cluster,
-      entered: RefCell::new(Some(entered_tx)),
-      release: RefCell::new(Some(release_rx)),
-    };
     let probe_catalog = Catalog::new(backend(&cluster)?)?;
     let scope = TableLockScope {
       org_id: 1,
@@ -116,8 +143,13 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
       owner_id: LeaseOwnerId::new([7; 16]),
     };
 
-    let flashback =
-      executor.flashback_shared(&pd, &meta, target_ts, node_lock_owner(1)?, call(&abort));
+    let flashback = executor.flashback_shared(
+      &cluster,
+      &meta,
+      target_ts,
+      node_lock_owner(1)?,
+      call(&abort),
+    );
     let probe = async {
       let _ = entered_rx.await;
       // A concurrent DML statement requesting ROW EXCLUSIVE (rank 2) must
@@ -191,13 +223,15 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
 fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("anydb_pg");
+    let cluster = TestCluster::new();
+    let sys_codec = cluster.codec("anydb")?;
+    let data_codec = cluster.add_keyspace("anydb_pg")?;
     let sys = backend(&cluster)?;
-    let data = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb_pg")?);
+    let data = cluster.scoped(data_codec.clone());
     let budget = TimeoutBudget::empty();
     let data_catalog = Catalog::new(data.clone())?;
     let sys_catalog = Catalog::new(sys.clone())?;
+    seed_node_lease(&data, 1).await?;
     data_catalog
       .put_raw(&db_key(1, DB_ID), b"db", budget)
       .await?;
@@ -206,8 +240,10 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
       .await?;
     let meta = table_meta(1, 41, 41_984);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let executor =
-      DdlExecutor::new(data.clone(), DEFAULT_DDL_SHARD_CNT, 1)?.with_sys_backend(sys.clone())?;
+    let executor = DdlExecutor::new(data.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_keyspace(data_codec)
+      .with_sys_backend(sys.clone())?
+      .with_sys_keyspace(sys_codec);
     executor.create_table(&meta, budget).await?;
 
     let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
@@ -218,7 +254,7 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
     sys_catalog
       .put_raw(&auto, &5_i64.to_be_bytes(), budget)
       .await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
 
     let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
     txn.set_write_xid(FIRST_NORMAL_TXID)?;
@@ -272,8 +308,9 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
 fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
+    seed_node_lease(&backend(&cluster)?, 1).await?;
     let meta = table_meta(1, 41, 41_984);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let catalog = Catalog::new(backend(&cluster)?)?;
@@ -285,8 +322,7 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
-    let ssi_key = ssi_write_key(meta.phys_table_id, &store.row_key(&Handle::Int(1)),
-    );
+    let ssi_key = ssi_write_key(meta.phys_table_id, &store.row_key(&Handle::Int(1)));
     let raw_ssi_key = ssi_write_key(meta.phys_table_id, b"raw-epoch");
     let auto_a = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 1);
     let auto_b = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 2);
@@ -304,7 +340,7 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
         budget,
       )
       .await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
 
     let extra_ssi_key = ssi_write_key(meta.phys_table_id, b"after-target");
     catalog
@@ -370,19 +406,27 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
 fn r10k18_dead_node_flashback_lock_is_reclaimed() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 42, 43_008);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let abort = abort_token();
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let pausing = PausingScanStore {
+      inner: backend(&cluster)?,
+      table_prefix: row_prefix(meta.phys_table_id),
+      entered: Rc::new(RefCell::new(Some(entered_tx))),
+      release: Rc::new(RefCell::new(Some(release_rx))),
+    };
+    let executor = DdlExecutor::new(pausing, DEFAULT_DDL_SHARD_CNT, 1)?;
     let budget = TimeoutBudget::empty();
     executor.create_table(&meta, budget).await?;
 
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
     let mut txn = begin(&cluster).await?;
     store
       .update(&mut txn, &Handle::Int(1), &row_n(1, "beta"))
@@ -406,14 +450,7 @@ fn r10k18_dead_node_flashback_lock_is_reclaimed() -> TestResult {
       .put_raw(&lease_key, &live_lease.encode(), budget)
       .await?;
 
-    let (entered_tx, entered_rx) = oneshot::channel::<()>();
-    let (release_tx, release_rx) = oneshot::channel::<()>();
-    let pd = PausingPd {
-      inner: &cluster,
-      entered: RefCell::new(Some(entered_tx)),
-      release: RefCell::new(Some(release_rx)),
-    };
-    let flashback = executor.flashback_shared(&pd, &meta, target_ts, owner1, call(&abort));
+    let flashback = executor.flashback_shared(&cluster, &meta, target_ts, owner1, call(&abort));
     let probe = async {
       let _ = entered_rx.await;
       let scope = TableLockScope {

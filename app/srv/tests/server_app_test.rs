@@ -1,8 +1,9 @@
 //! Static composition tests for `ServerApp::with_module(impl ServerModule)`.
 
 use anydb_base::EngineKind;
+use anydb_engine_spi::ServerModule;
 use anydb_srv::{
-  app::{PgServerModule, ServerApp, ServerModule},
+  app::{PgServerModule, ServerApp},
   config::{self, FileCfg, configure_cmd},
 };
 use clap_args::clap::Command;

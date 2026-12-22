@@ -17,7 +17,7 @@ enum ProjectColumn {
 
 /// Evaluates one projection `Unnest` target, dispatching registered plugin SRFs
 /// through `eval_plugin_srf` while leaving builtin/array targets on scalar eval.
-fn eval_unnest_target<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn eval_unnest_target<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   target: &ScalarExpr,
   needs_row: bool,
   value_li: &[OwnedDatum],
@@ -38,7 +38,7 @@ fn eval_unnest_target<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 /// Evaluates a top-level projection `BoundScalar` when it invokes a registered
 /// set-returning plugin function, returning `Ok(None)` for every other node.
-fn eval_bound_plugin_srf<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn eval_bound_plugin_srf<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   bound: &'a BoundScalar,
   row_input: (&'a [OwnedDatum], &'a [Datum<'a>], bool),
   ctx: &'a ExecContext<D, P, B>,
@@ -290,7 +290,7 @@ fn lane_error(_: Error) -> ExprError {
 }
 
 /// Projection.
-pub struct ProjectExec<B: KvClient = TiKvClient> {
+pub struct ProjectExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   item_li: Vec<ScalarExpr>,
@@ -298,7 +298,7 @@ pub struct ProjectExec<B: KvClient = TiKvClient> {
   scratch: BatchScratch,
 }
 
-impl<B: KvClient> ProjectExec<B> {
+impl<B: KvStore> ProjectExec<B> {
   /// Creates the operator.
   pub fn new(input: Box<PhysExec<B>>, item_li: Vec<ScalarExpr>, out_ty: Vec<SqlType>) -> Self {
     let has_unnest = item_li.iter().any(|item| item.unnest_arg().is_some());
@@ -671,7 +671,7 @@ impl<B: KvClient> ProjectExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for ProjectExec<B> {
+impl<B: KvStore> ExecutorMeta for ProjectExec<B> {
   fn name(&self) -> &'static str {
     "Project"
   }

@@ -320,95 +320,12 @@ pub(crate) fn split_part<'a>(text: &'a str, delim: &str, field: i64) -> Option<&
   }
 }
 
-/// Appends lowercase hexadecimal digits for `raw`.
-fn push_hex(raw: &[u8], out: &mut String) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  for &byte in raw {
-    out.push(char::from(HEX[usize::from(byte >> 4)]));
-    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-  }
-}
-
-/// Encodes bytes as lowercase hexadecimal digits.
-pub(crate) fn hex_encode(raw: &[u8]) -> String {
-  let mut out = String::with_capacity(raw.len().saturating_mul(2));
-  push_hex(raw, &mut out);
-  out
-}
-
-/// Encodes bytes as the `bytea` text form with the `\x` prefix.
-pub(crate) fn bytea_text(raw: &[u8]) -> String {
-  let mut out = String::with_capacity(raw.len().saturating_mul(2).saturating_add(2));
-  out.push_str("\\x");
-  push_hex(raw, &mut out);
-  out
-}
-
-/// Decodes PostgreSQL `bytea` hex or escape input.
+/// SQL casts accept only the lowercase hex marker.
 pub(crate) fn bytea_decode(text: &str) -> Option<Vec<u8>> {
-  if let Some(body) = text.strip_prefix("\\x") {
-    return hex_decode(body);
-  }
-  let raw = text.as_bytes();
-  let mut out = Vec::with_capacity(raw.len());
-  let mut index = 0;
-  while index < raw.len() {
-    match raw[index] {
-      b'\\' => {
-        index += 1;
-        if index >= raw.len() {
-          return None;
-        }
-        if raw[index] == b'\\' {
-          out.push(b'\\');
-          index += 1;
-          continue;
-        }
-        if matches!(raw[index], b'0'..=b'7') && index + 2 < raw.len() {
-          let octal = &raw[index..index + 3];
-          if octal.iter().all(|digit| matches!(digit, b'0'..=b'7')) {
-            let value = u16::from(octal[0] - b'0') * 64
-              + u16::from(octal[1] - b'0') * 8
-              + u16::from(octal[2] - b'0');
-            out.push(u8::try_from(value).ok()?);
-            index += 3;
-            continue;
-          }
-        }
-        return None;
-      }
-      byte => {
-        out.push(byte);
-        index += 1;
-      }
-    }
-  }
-  Some(out)
-}
-
-/// Decodes a hexadecimal `bytea` body.
-pub(crate) fn hex_decode(body: &str) -> Option<Vec<u8>> {
-  if body.len() % 2 != 0 {
+  if text.starts_with(r"\X") {
     return None;
   }
-  let mut out = Vec::with_capacity(body.len() / 2);
-  let raw = body.as_bytes();
-  for pair in raw.as_chunks::<2>().0 {
-    let high = hex_digit(pair[0])?;
-    let low = hex_digit(pair[1])?;
-    out.push((high << 4) | low);
-  }
-  Some(out)
-}
-
-/// One hexadecimal digit.
-fn hex_digit(byte: u8) -> Option<u8> {
-  match byte {
-    b'0'..=b'9' => Some(byte - b'0'),
-    b'a'..=b'f' => Some(byte - b'a' + 10),
-    b'A'..=b'F' => Some(byte - b'A' + 10),
-    _ => None,
-  }
+  pg_bytea::decode_owned(text.as_bytes()).ok()
 }
 
 /// PostgreSQL's spelling for a non-finite float, or `None` for a finite one.
@@ -470,7 +387,7 @@ pub fn datum_to_text(datum: Datum<'_>) -> Option<String> {
     Datum::Float4(value) => format_f32(value),
     Datum::Float8(value) => format_f64(value),
     Datum::Text(value) => value.to_owned(),
-    Datum::Bytea(value) => bytea_text(value),
+    Datum::Bytea(value) => pg_bytea::encode(value),
     Datum::Uuid(value) => value.to_string(),
     Datum::Timestamp(value) => value.to_string(),
     Datum::Date(epoch_day) => format_date(epoch_day),

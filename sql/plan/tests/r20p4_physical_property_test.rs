@@ -12,7 +12,7 @@ use anydb_plan::{
   ProjectItem, ScanNode,
   ir::{ScanOrder, ScanOrderKey, SortKey},
   opt::{
-    JoinKindPlan, LocalExec, ReorderReport, SplitterCtx, TiKvExec, TiKvPushdownSplitter,
+    JoinKindPlan, LocalExec, ReorderReport, SplitterCtx, ScanPushdown, PushdownSplitter,
     order::{
       PhysicalProperty, SortItem, order_satisfies_group, resolve_group_order_with_report,
       resolve_sort_with_report,
@@ -272,8 +272,8 @@ fn splitter_eliminates_sort_for_composite_pk_and_index_scans() -> TestResult {
   let sort = plan.push_node(PlanNode::Sort { input: scan, key_li: keys })?;
   let plan = plan.with_root(sort);
   let ctx = SplitterCtx { col_hint_li: hints.clone(), ..SplitterCtx::default() };
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
-  assert!(matches!(split.exec_li.first(), Some(TiKvExec::TableScan { desc: true, .. })));
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
+  assert!(matches!(split.exec_li.first(), Some(ScanPushdown::TableScan { desc: true, .. })));
   assert!(!split.local_li.iter().any(|op| matches!(op, LocalExec::Sort)));
 
   // Mixed-direction ORDER BY (c0 ASC, c1 DESC) keeps local Sort.
@@ -297,7 +297,7 @@ fn splitter_eliminates_sort_for_composite_pk_and_index_scans() -> TestResult {
   let sort = mixed_plan.push_node(PlanNode::Sort { input: scan, key_li: keys })?;
   let mixed_plan = mixed_plan.with_root(sort);
   let ctx = SplitterCtx { col_hint_li: hints.clone(), ..SplitterCtx::default() };
-  let split = TiKvPushdownSplitter::<PgDialect>::new(mixed_plan.as_ref(), ctx).split(mixed_plan.root)?;
+  let split = PushdownSplitter::<PgDialect>::new(mixed_plan.as_ref(), ctx).split(mixed_plan.root)?;
   assert!(split.local_li.iter().any(|op| matches!(op, LocalExec::Sort)));
 
   // Composite IndexScan (no order_li, relying on IndexMeta) eliminates Sort on DESC composite prefix.
@@ -322,8 +322,8 @@ fn splitter_eliminates_sort_for_composite_pk_and_index_scans() -> TestResult {
     index_meta: Some(index_meta),
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::<PgDialect>::new(idx_plan.as_ref(), ctx).split(idx_plan.root)?;
-  assert!(matches!(split.exec_li.first(), Some(TiKvExec::IndexScan { desc: true, .. })));
+  let split = PushdownSplitter::<PgDialect>::new(idx_plan.as_ref(), ctx).split(idx_plan.root)?;
+  assert!(matches!(split.exec_li.first(), Some(ScanPushdown::IndexScan { desc: true, .. })));
   assert!(!split.local_li.iter().any(|op| matches!(op, LocalExec::Sort)));
   Ok(())
 }
@@ -354,7 +354,7 @@ fn splitter_partial_agg_streamed_accepts_mixed_direction_prefix() -> TestResult 
     ],
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
-  assert!(split.exec_li.iter().any(|op| matches!(op, TiKvExec::PartialAgg { streamed: true, .. })));
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
+  assert!(split.exec_li.iter().any(|op| matches!(op, ScanPushdown::PartialAgg { streamed: true, .. })));
   Ok(())
 }

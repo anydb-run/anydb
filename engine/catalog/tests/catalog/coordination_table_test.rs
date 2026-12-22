@@ -9,17 +9,14 @@ use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject, ReplicaIdentity,
   TableExtList, TableKey, TableMeta,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> TestResult2<Catalog<MockTiKvClient>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &MockKvCluster) -> TestResult2<Catalog<ScopedMemKvStore>> {
+  Ok(Catalog::new(cluster.scoped_by_name("anydb")?)?)
 }
 
 fn database_meta() -> DatabaseMeta {
@@ -73,7 +70,7 @@ fn table_meta(pg_oid: u32) -> TableMeta {
 fn table_bundle_move_and_delete_carry_dependent_meta_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org_id = OrgId::new(1);

@@ -11,7 +11,7 @@ use anydb_index::{
   Error, Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, Row,
   ScalarValue,
 };
-use anydb_tuple::{BYTEA_TAG, INT_TAG, KeyDatum, MAX_TAG, encode_value};
+use anydb_tuple::{BYTEA_TAG, INT_TAG, KeyDatum, encode_value};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -21,13 +21,11 @@ fn make_spec(
   handle_kind: HandleKind,
   include: Vec<ColId>,
 ) -> IndexSpec {
-  IndexSpec::new(OrgId::new(1), 1024, IndexId::new(14),
-    vec![ColId::new(1)],
-  )
-  .with_unique(unique)
-  .with_nulls_not_distinct(nulls_not_distinct)
-  .with_handle_kind(handle_kind)
-  .with_include(include)
+  IndexSpec::new(OrgId::new(1), 1024, IndexId::new(14), vec![ColId::new(1)])
+    .with_unique(unique)
+    .with_nulls_not_distinct(nulls_not_distinct)
+    .with_handle_kind(handle_kind)
+    .with_include(include)
 }
 
 fn enc_val(datum: KeyDatum<'_>) -> Result<Vec<u8>, anydb_tuple::Error> {
@@ -176,13 +174,7 @@ fn r14k4_int_extremes_and_common_8b_agree_across_all_three_paths() -> TestResult
       vec![ScalarValue::Raw(b"ok".to_vec()), ScalarValue::Int(99)]
     );
     assert!(spec.value_is_strict_unique(&entry.value)?);
-    spec.decode_covering_bytes_into(
-      &entry.key,
-      &entry.value,
-      (&[0], &[0, 1]),
-      &mut k,
-      &mut v,
-    )?;
+    spec.decode_covering_bytes_into(&entry.key, &entry.value, (&[0], &[0, 1]), &mut k, &mut v)?;
     assert_eq!(k, decoded.key_li);
     assert_eq!(v, decoded.include_li);
   }
@@ -337,7 +329,7 @@ fn r14k12_key_only_covering_scan_validates_all_include_cols_and_sentinels() -> T
     ]
     .concat(),
     [vec![LOCAL_INCLUDE_TAG], inc0.clone(), inc1.clone(), extra].concat(),
-    [vec![LOCAL_INCLUDE_TAG], inc0.clone(), vec![MAX_TAG]].concat(),
+    [vec![LOCAL_INCLUDE_TAG], inc0.clone(), vec![0xFA]].concat(),
     [vec![LOCAL_INCLUDE_TAG], inc0, vec![BYTEA_TAG]].concat(),
   ];
 
@@ -358,7 +350,7 @@ fn r14k12_key_only_covering_scan_validates_all_include_cols_and_sentinels() -> T
     vec![ColId::new(2), ColId::new(3)],
   );
   let inc_a = enc_val(KeyDatum::Bytea(Cow::Borrowed(b"alpha")))?;
-  for sentinel in [MAX_TAG, BYTEA_TAG] {
+  for sentinel in [0xFA, BYTEA_TAG] {
     let mut bad = vec![LOCAL_UNIQUE_INCLUDE_TAG];
     bad.extend_from_slice(&5_i64.to_be_bytes());
     bad.extend_from_slice(&inc_a);

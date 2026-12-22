@@ -1,11 +1,10 @@
 use core::cell::Cell;
-use std::thread_local;
-use std::vec::IntoIter;
-
-use crate::scan::RowChunkSource;
+use std::{thread_local, vec::IntoIter};
 
 use anydb_sql_dialect::NoSysView;
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
+
+use crate::scan::RowChunkSource;
 
 /// Instance services a linked system-view provider lends to expression
 /// evaluation and virtual scans.
@@ -93,7 +92,12 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
   }
 
   /// Executes one plugin `SPI_execute` call.
-  fn exec_spi(&self, sql: &str, read_only: bool, max_row: u64) -> PluginResult<PluginSqlResult>;
+  fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
+    Err(plugin_err(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "SPI SQL execution requires an active SQL session host",
+    ))
+  }
 
   /// Propagates one plugin GUC assignment to the session sinks.
   fn sync_plugin_guc(&self, name: &str, value: &str);
@@ -149,13 +153,6 @@ impl SysViewHostSpi for NoSysView {
 
   fn open_scan(&self, view_id: u32, _key_opt: Option<u32>) -> Result<Self::ScanCursor> {
     Err(Error::UnknownRelation(view_id.to_string().into_boxed_str()))
-  }
-
-  fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
-    Err(plugin_err(
-      SQLSTATE_FEATURE_NOT_SUPPORTED,
-      "SPI SQL execution requires an active SQL session host",
-    ))
   }
 
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
@@ -450,7 +447,10 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
         *slot = None;
       }
     }
-    let id = cursor_li.iter().position(Option::is_none).unwrap_or(cursor_li.len());
+    let id = cursor_li
+      .iter()
+      .position(Option::is_none)
+      .unwrap_or(cursor_li.len());
     if id == cursor_li.len() {
       cursor_li.push(Some(cursor));
     } else {

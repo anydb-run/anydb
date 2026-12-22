@@ -1,6 +1,6 @@
 //! Single-flight leader and follower handoff.
 
-use anydb_base::SingleFlight;
+use hio_ctrl::SingleFlight;
 
 #[test]
 fn one_leader_per_key_and_drop_releases_followers() {

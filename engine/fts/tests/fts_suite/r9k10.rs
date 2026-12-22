@@ -2,9 +2,9 @@
 //! only folds closed generations.
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_fts::gin::{DELTA_COMPACT_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore};
+use anydb_fts::gin::{DELTA_COMPACT_CNT, GinConfig, GinStore, ShardedGin, KvGinStore};
 use anydb_fts_core::TsQuery;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 
 use crate::support::{
   TestError, allocator, begin, generation_start, handle, insert_text, run, scan::delta_row_li,
@@ -19,7 +19,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
     const PER_TXN: usize = DELTA_COMPACT_CNT as usize + 44;
     const RIGHT_BASE: usize = 10_000;
     const LEXEME_PER_DOC: usize = 2;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin =
       ShardedGin::new(GinConfig::new(6001, IndexId::new(101)))?;
     let alloc = allocator(&cluster)?;
@@ -49,7 +49,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
     );
     let hot_chunk_key = gin.key().chunk_key("hot", 0)?;
     assert!(
-      TiKvGinStore::new(&mut txn)
+      KvGinStore::new(&mut txn)
         .get(&hot_chunk_key, TimeoutBudget::empty())
         .await?
         .is_none(),
@@ -67,7 +67,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
     let total_delta_cnt = 2 * PER_TXN * LEXEME_PER_DOC;
     let active = gin
       .compact_at(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         0,
         u32::MAX,
         None,
@@ -80,7 +80,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
 
     let closed = gin
       .compact_at(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         1,
         u32::MAX,
         None,
@@ -102,13 +102,13 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
 #[test]
 fn compaction_skips_the_active_generation() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(6002, IndexId::new(102)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     gin
       .insert_text(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         &alloc,
         write_at(generation_start(7), TimeoutBudget::empty()),
         &handle(1),
@@ -118,7 +118,7 @@ fn compaction_skips_the_active_generation() -> Result<(), TestError> {
 
     let active = gin
       .compact_at(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         7,
         u32::MAX,
         None,
@@ -131,7 +131,7 @@ fn compaction_skips_the_active_generation() -> Result<(), TestError> {
 
     let closed = gin
       .compact_at(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         8,
         u32::MAX,
         None,

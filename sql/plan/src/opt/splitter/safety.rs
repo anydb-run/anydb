@@ -3,7 +3,7 @@
 use super::*;
 use crate::opt::order::collect_eq_fixed;
 
-impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
+impl<'a, D: SqlDialect> PushdownSplitter<'a, D> {
   /// Whether TiKV can execute the chosen index scan.
   pub(super) fn index_pushdown_safe(&self, index: &IndexScanNode) -> bool {
     self
@@ -290,13 +290,13 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     Ok(acc.unwrap_or_else(|| vec![KeyRange::all()]))
   }
 
-  /// Splits `cop.filter_li` into pushed `TiKvExec::Selection` and retained
+  /// Splits `cop.filter_li` into pushed `ScanPushdown::Selection` and retained
   /// coordinator predicates (keeping RLS predicates first). Returns the count
   /// of unpushable predicates strictly below the shape-changing boundary.
   pub(super) fn push_cop_selection(
     &self,
     cop: &CopTask,
-    exec_li: &mut Vec<TiKvExec>,
+    exec_li: &mut Vec<ScanPushdown>,
     local_pred_li: &mut Vec<ExprId>,
   ) -> u32 {
     let mut below_local_cnt = 0u32;
@@ -323,7 +323,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         }
       }
       if !push_li.is_empty() {
-        exec_li.push(TiKvExec::Selection { pred_li: push_li });
+        exec_li.push(ScanPushdown::Selection { pred_li: push_li });
       }
     }
     below_local_cnt

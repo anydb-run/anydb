@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 
 use anydb_base::EngineKind;
 use anydb_engine_spi::EngineModuleSpi;
-pub use anydb_pg_engine::PgModule;
+use anydb_pg_engine::PgModule;
 
 /// Runtime-readable view of one statically registered engine module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub struct EngineModuleDesc {
   pub kind: EngineKind,
   /// Default listener port derived from [`EngineModuleSpi::DEFAULT_PORT`].
   pub default_port: u16,
-  /// TiKV API v2 keyspace suffix.
+  /// API v2 keyspace suffix.
   pub keyspace_suffix: &'static str,
 }
 

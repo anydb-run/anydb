@@ -11,10 +11,11 @@ use anydb_exec::{
   PhysExec, Result as ExecResult, ScalarExpr, UpdateCfg, UpdateExec, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 use super::{TestResult, begin, insert_cfg, int, table_meta, text};
 use crate::support::BaseHost;
@@ -22,8 +23,8 @@ use crate::support::BaseHost;
 type CascadeCallLog = Rc<RefCell<Vec<(DmlEvent, i64)>>>;
 
 struct FkHookHost {
-  inner: BaseHost<MockTiKvClient>,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  inner: BaseHost<ScopedMemKvStore>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   store: TableStore,
   prefetch_calls: Rc<RefCell<Vec<usize>>>,
   cascade_calls: CascadeCallLog,
@@ -32,7 +33,7 @@ struct FkHookHost {
 }
 
 impl FkHookHost {
-  fn new(meta: TableMeta, txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>, store: TableStore) -> Self {
+  fn new(meta: TableMeta, txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>, store: TableStore) -> Self {
     Self {
       inner: BaseHost::new(meta),
       txn,
@@ -45,7 +46,7 @@ impl FkHookHost {
   }
 }
 
-impl DmlHostSpi<MockTiKvClient> for FkHookHost {
+impl DmlHostSpi<ScopedMemKvStore> for FkHookHost {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }
@@ -127,7 +128,7 @@ impl DmlHostSpi<MockTiKvClient> for FkHookHost {
 fn fk_host_hooks_prefetch_batch_and_skip_cascade_deleted_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let meta = table_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -153,7 +154,7 @@ fn fk_host_hooks_prefetch_batch_and_skip_cascade_deleted_rows() -> TestResult {
       TableStore::new(meta.clone(), ColId::new(1))?,
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     while insert_exec
       .next_chunk_with_host(&mut ctx, &mut host)
       .await?

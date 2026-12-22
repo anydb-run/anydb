@@ -4,14 +4,11 @@ use std::{io, net::Ipv4Addr, time::Duration};
 
 use anydb_base::Error as BaseError;
 use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi};
-use anydb_net::{IdleConnPool, IdleTake, ListenerCfg, NetListener};
-use hio::{
-  current_net_core,
-  idle::IdleEvent,
-  sync::AbortSource,
-  tcp::TcpStream,
-  time::{sleep, timeout},
-};
+use anydb_net::{IdleConnPool, IdleTake, NetListener};
+use hio::{current_net_core, idle::IdleEvent, tcp::TcpStream};
+use hio_conn::ListenerCfg;
+use hio_exec::{sleep, timeout};
+use hio_sync::AbortSource;
 
 #[ctor::ctor(unsafe)]
 fn init() {

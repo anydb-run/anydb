@@ -89,7 +89,7 @@ pub type RowView<'a> = (&'a TableStore, &'a [ColId]);
 /// constraint, trigger, partition, foreign-key and default hook is required so
 /// a host cannot silently inherit a no-op for a feature its table uses; only
 /// the catalog-derived deferral rules keep a default body.
-pub trait DmlHostSpi<B: KvClient = TiKvClient> {
+pub trait DmlHostSpi<B: KvStore> {
   /// Validates `NOT NULL` and row-level policy over one projected row.
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()>;
 
@@ -385,14 +385,14 @@ pub trait DmlHostSpi<B: KvClient = TiKvClient> {
 ///
 /// This is the split that lets a host implement only the core row contract and
 /// pick extension behaviour (triggers, partitions, foreign keys) separately.
-pub trait DmlCoreHost<B: KvClient = TiKvClient>: DmlHostSpi<B> {}
+pub trait DmlCoreHost<B: KvStore>: DmlHostSpi<B> {}
 
-impl<T: DmlHostSpi<B> + ?Sized, B: KvClient> DmlCoreHost<B> for T {}
+impl<T: DmlHostSpi<B> + ?Sized, B: KvStore> DmlCoreHost<B> for T {}
 
 /// Trigger, partition, foreign-key and index-maintenance extension surface.
-pub trait DmlExtensionHost<B: KvClient = TiKvClient>: DmlHostSpi<B> {}
+pub trait DmlExtensionHost<B: KvStore>: DmlHostSpi<B> {}
 
-impl<T: DmlHostSpi<B> + ?Sized, B: KvClient> DmlExtensionHost<B> for T {}
+impl<T: DmlHostSpi<B> + ?Sized, B: KvStore> DmlExtensionHost<B> for T {}
 
 /// Zero-sized marker for a host that installs no trigger hooks.
 pub struct NoTriggerHost;
@@ -404,7 +404,7 @@ pub struct NoPartitionHost;
 ///
 /// A dialect host that gates deferral on extra session state calls this after
 /// its own checks instead of duplicating the catalog conditions.
-pub fn defer_default_for<B: KvClient, H: DmlHostSpi<B> + ?Sized>(
+pub fn defer_default_for<B: KvStore, H: DmlHostSpi<B> + ?Sized>(
   host: &H,
   conflict: Option<&ConflictSpec>,
   target: Option<&[ColId]>,
@@ -502,7 +502,7 @@ pub(crate) fn defer_default_col(rule: &DeferRule<'_>, col_id: ColId) -> bool {
 }
 
 /// Catalog half of [`DmlHostSpi::defer_auto_id`].
-fn eval_defer_auto_id<B: KvClient>(rule: &DeferRule<'_>, auto: &DeferredAutoId<B>) -> bool {
+fn eval_defer_auto_id<B: KvStore>(rule: &DeferRule<'_>, auto: &DeferredAutoId<B>) -> bool {
   if !auto.defer {
     return false;
   }

@@ -10,7 +10,14 @@ fn check_profile(data_cnt: u8, parity_cnt: u8, stripe_byte: u32) {
   let codec = EcCodec::new(profile).unwrap();
   let total = profile.total_cnt();
 
-  for len in [0_usize, 1, 7, stripe_byte as usize - 1, stripe_byte as usize, stripe_byte as usize * 3 + 19] {
+  for len in [
+    0_usize,
+    1,
+    7,
+    stripe_byte as usize - 1,
+    stripe_byte as usize,
+    stripe_byte as usize * 3 + 19,
+  ] {
     let orig = make_data(len);
     let shards = codec.encode(&orig).unwrap();
     assert_eq!(shards.len(), total);
@@ -84,4 +91,31 @@ fn range_plan_reconstructs_exact_bytes() {
     }
     assert_eq!(out, orig[off as usize..(off + len as u64) as usize]);
   }
+}
+
+#[test]
+fn impossible_length_is_rejected_before_repair() {
+  let codec = EcCodec::new(EcProfile::new(4, 2, 256).unwrap()).unwrap();
+  let mut shard_li: Vec<_> = codec
+    .encode(&[7; 256])
+    .unwrap()
+    .into_iter()
+    .map(Some)
+    .collect();
+  shard_li[0] = None;
+  for len in [257, usize::MAX] {
+    assert_eq!(
+      codec.reconstruct(&mut shard_li, len),
+      Err(EcErr::InvalidRange)
+    );
+    assert!(shard_li[0].is_none());
+  }
+  shard_li.fill(None);
+  assert_eq!(
+    codec.reconstruct(&mut shard_li, 256),
+    Err(EcErr::TooManyMissing {
+      missing: 6,
+      max_parity: 2
+    })
+  );
 }

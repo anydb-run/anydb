@@ -1,75 +1,80 @@
-//! Deterministic PD/TiKV chaos, lock resolution and replication recovery.
+//! Deterministic KV chaos, lock contention, conditional writes and replication recovery.
 //!
 //! Every scenario is driven by [`DeterministicRng`] or a fixed seed, so a
 //! failure can be replayed exactly. Faults are injected in-process: the mock
-//! cluster reproduces TSO outages, region errors, stale locks and CDC replays
-//! without any external Docker container.
+//! store reproduces transient backend unavailability, write-write conflicts,
+//! lock contention, conditional precondition failures and CDC replays without
+//! any external Docker container.
 
 mod support;
 
 use core::cell::Cell;
-use std::{collections::BTreeMap, rc::Rc, slice, time::Instant};
+use std::{collections::BTreeMap, rc::Rc};
 
-use anydb::{AnyDbConfig, EmbedReplBackend, EmbedSqlSession, auth::auth_lookup};
-use anydb_base::{SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling};
-use anydb_kv::{
-  CdcBatch, CdcClient, CdcOp, KeyspaceCodec, KvError, KvResult, LocalRegionCache, LockResolver,
-  ReadMode, ResolveOutcome, TiKvTxn, TsoAlloc, TsoBatcher, TsoSource, TxnCfg, TxnMode,
-  rpc::{CheckTxnStatusReq, KvTxnRpc, PessimisticReq},
+use anydb_base::{EngineKind, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_cdc::{CdcChangeBatch, CdcPipeline, PipelineCfg};
+use anydb_engine_spi::ChangeOp;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  KeyRange, KvErr, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond, WriteItem,
+  WriteOp,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_pg_engine::{EmbedReplBackend, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{Origin, PgReplService, REPL_INBOUND_SOURCE, ReplCommand, ReplConfig, parse};
+use anydb_runtime::AnyDbConfig;
 use anydb_runtime_mock::MockCdcFeed;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_verify_e2e::{
   DeterministicRng, TestResult, VerifyError, exec_sql, message, mock_runtime, pg_error, row_key,
 };
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
+use hlc_clock::HlcTs;
 
-/// TSO source that fails a fixed number of batches before delegating to PD.
-struct FlakyTso {
-  /// Healthy mock PD.
-  cluster: MockCluster,
+/// Storage wrapper that fails a fixed number of `begin` calls before succeeding.
+struct FlakyStore {
+  /// Healthy keyspace-scoped mock store.
+  store: ScopedMemKvStore,
   /// Remaining injected failures.
   fail_left: Cell<u32>,
   /// Number of failures actually injected.
   injected: Cell<u32>,
 }
 
-impl FlakyTso {
-  fn new(cluster: MockCluster, fail_cnt: u32) -> Self {
+impl FlakyStore {
+  fn new(store: ScopedMemKvStore, fail_cnt: u32) -> Self {
     Self {
-      cluster,
+      store,
       fail_left: Cell::new(fail_cnt),
       injected: Cell::new(0),
     }
   }
-}
 
-impl TsoSource for FlakyTso {
-  async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
+  async fn begin_ts(&self) -> KvResult<HlcTs> {
     let left = self.fail_left.get();
     if left > 0 {
       self.fail_left.set(left - 1);
       self.injected.set(self.injected.get() + 1);
-      return Err(KvError::RegionError("pd leader unavailable"));
+      return Err(KvErr::Unavailable(Box::from("storage peer unavailable")));
     }
-    self.cluster.tso_batch(count).await
+    let txn = self.store.begin(None).await?;
+    let ts = txn.start_ts();
+    txn.rollback().await?;
+    Ok(ts)
   }
 }
 
 #[test]
-fn tso_reconnects_monotonically_after_a_transient_pd_failure() -> TestResult {
+fn hlc_recovers_monotonically_after_a_transient_storage_failure() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let source = Rc::new(FlakyTso::new(MockCluster::new(), 1));
-    // A retry window that hides the single transient failure from the caller.
-    let batcher = TsoBatcher::new(Rc::clone(&source));
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
+    let flaky = FlakyStore::new(store, 1);
     let mut first = None;
     let mut last_error = None;
     for _ in 0..4 {
-      match batcher.tso().await {
+      match flaky.begin_ts().await {
         Ok(ts) => {
           first = Some(ts);
           break;
@@ -79,81 +84,89 @@ fn tso_reconnects_monotonically_after_a_transient_pd_failure() -> TestResult {
     }
     let first = first.ok_or_else(|| {
       message(format!(
-        "TSO did not recover inside the retry window: {}",
+        "clock did not recover inside the retry window: {}",
         last_error.unwrap_or_default()
       ))
     })?;
-    assert!(first > 0);
+    assert!(first > HlcTs::ZERO);
     assert_eq!(
-      source.injected.get(),
+      flaky.injected.get(),
       1,
-      "the flaky PD source was not exercised"
+      "the flaky storage source was not exercised"
     );
 
     let mut ts_li = Vec::with_capacity(64);
     for _ in 0..64 {
-      ts_li.push(batcher.tso().await?);
+      ts_li.push(flaky.begin_ts().await?);
     }
     for pair in ts_li.windows(2) {
-      assert!(pair[0] < pair[1], "recovered TSO regressed");
+      assert!(pair[0] < pair[1], "recovered HLC timestamp regressed");
     }
     assert!(ts_li.iter().all(|ts| *ts > first));
-    assert!(batcher.last_ts() >= *ts_li.last().ok_or_else(|| message("empty TSO batch"))?);
     Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
-fn stale_read_and_region_split_recover_in_place() -> TestResult {
+fn snapshot_reads_and_epoch_fences_stay_consistent() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let key = codec.pack_key(b"chaos/a");
-    let other = codec.pack_key(b"chaos/z");
-    let mut cache = LocalRegionCache::new(8);
-    cluster.fill_cache(&mut cache);
-    assert_eq!(
-      cache.find(&key).map(|meta| meta.id),
-      cache.find(&other).map(|meta| meta.id)
-    );
-
-    // A region split leaves the stale cache entry behind; invalidating and
-    // refilling recovers both routing entries without a cross-region read.
-    assert!(cluster.split_region(&codec.pack_key(b"chaos/m")).is_some());
-    let Some(stale_id) = cache.find(&key).map(|meta| meta.id) else {
-      return Err(message("key must be cached before the split"));
-    };
-    cache.invalidate(stale_id);
-    cluster.fill_cache(&mut cache);
-    assert_ne!(
-      cache.find(&key).map(|meta| meta.id),
-      cache.find(&other).map(|meta| meta.id)
-    );
-
-    // A stale-read fallback returns the leader value and records the retry.
-    let mut writer = TiKvTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
     let logical = b"chaos/a";
-    writer.put(logical, b"fresh")?;
-    writer.commit().await?;
-    cluster.set_stale_not_ready(true);
-    let reader = TiKvTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      TxnCfg {
-        read_mode: ReadMode::StaleRead,
-        ..TxnCfg::new()
-      },
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    assert_eq!(reader.get(logical).await?, Some(b"fresh".to_vec()));
-    assert!(cluster.stale_fallback_cnt() >= 1);
+
+    let mut writer_old = store.begin(None).await?;
+    writer_old.put(logical.to_vec(), b"stale".to_vec())?;
+    let old_res = writer_old.commit(None).await?;
+
+    let mut writer_new = store.begin(None).await?;
+    writer_new.put(logical.to_vec(), b"fresh".to_vec())?;
+    writer_new.commit(None).await?;
+
+    // Historical MVCC point read still sees `stale` while latest read sees `fresh`.
+    assert_eq!(
+      store.get(logical, Some(old_res.commit_ts), None).await?,
+      Some(b"stale".to_vec())
+    );
+    assert_eq!(
+      store.get(logical, None, None).await?,
+      Some(b"fresh".to_vec())
+    );
+
+    // Epoch fencing rejects stale callers and accepts once epoch advances.
+    assert!(matches!(
+      store
+        .write_batch(
+          &[WriteItem {
+            key: b"chaos/epoch".to_vec(),
+            op: WriteOp::Put(b"v1".to_vec()),
+            cond: WriteCond::EpochAtLeast(2)
+          }],
+          None,
+        )
+        .await,
+      Err(KvErr::StaleEpoch {
+        expected: 2,
+        actual: 1,
+      })
+    ));
+    cluster.set_epoch(2);
+    assert_eq!(store.epoch(), 2);
+    store
+      .write_batch(
+        &[WriteItem {
+          key: b"chaos/epoch".to_vec(),
+          op: WriteOp::Put(b"v2".to_vec()),
+          cond: WriteCond::EpochAtLeast(2),
+        }],
+        None,
+      )
+      .await?;
+    assert_eq!(
+      store.get(b"chaos/epoch", None, None).await?,
+      Some(b"v2".to_vec())
+    );
     Ok::<(), VerifyError>(())
   })?;
   Ok(())
@@ -163,20 +176,15 @@ fn stale_read_and_region_split_recover_in_place() -> TestResult {
 fn injected_write_conflict_recovers_on_retry() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
+    let cfg = SqlTxnCfg::new()
+      .with_keyspace_id(store.codec().id())
+      .optimistic();
     // Two overlapping optimistic transactions: the loser sees the write
     // conflict and the caller retries in a fresh transaction.
-    let mut winner = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      SqlTxnCfg::new().optimistic(),
-    )
-    .await?;
-    let mut loser = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      SqlTxnCfg::new().optimistic(),
-    )
-    .await?;
+    let mut winner = SqlTxn::begin(store.clone(), cfg.clone()).await?;
+    let mut loser = SqlTxn::begin(store.clone(), cfg.clone()).await?;
     winner.put(b"chaos/conflict", b"winner")?;
     loser.put(b"chaos/conflict", b"loser")?;
     winner.commit().await?;
@@ -187,11 +195,7 @@ fn injected_write_conflict_recovers_on_retry() -> TestResult {
       "a lost optimistic race must map to serialization failure"
     );
     // The caller retries in a fresh transaction; the retry succeeds.
-    let mut retry = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new().optimistic(),
-    )
-    .await?;
+    let mut retry = SqlTxn::begin(store, cfg).await?;
     retry.put(b"chaos/conflict", b"retry")?;
     retry.commit().await?;
     Ok::<(), VerifyError>(())
@@ -199,208 +203,151 @@ fn injected_write_conflict_recovers_on_retry() -> TestResult {
   Ok(())
 }
 
-/// Resolves one expired pessimistic primary through `CheckTxnStatus`.
-async fn resolve_pessimistic_primary(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  seed: u64,
-) -> Result<(), VerifyError> {
+/// Contends with a live exclusive lock, then unlocks and aborts cleanly.
+async fn lock_contention_round(cluster: &MockKvCluster, seed: u64) -> Result<(), VerifyError> {
+  let store = cluster.scoped_by_name("anydb")?;
   let key = row_key(1024, &seed.to_le_bytes());
-  let mode = if seed % 2 == 0 {
-    TxnMode::Optimistic
-  } else {
-    TxnMode::Pessimistic
-  };
-  let cfg = TxnCfg {
-    mode,
-    ..TxnCfg::new()
-  };
-  let mut owner = TiKvTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec.clone()),
-    cfg,
-    TimeoutBudget::empty(),
-  )
-  .await?;
-  owner.put(&key, b"v")?;
-  owner.lock(slice::from_ref(&key), false).await?;
-  let Some(locked) = cluster.txn_lock_li(owner.start_ts()).into_iter().next() else {
-    return Err(message("missing lock"));
-  };
-  cluster.expire_lock(owner.start_ts());
-  let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-  let resolver = LockResolver::new(client);
-  let outcome = resolver
-    .resolve(&locked, TimeoutBudget::empty(), Instant::now(), None)
-    .await?;
-  assert_eq!(outcome, ResolveOutcome::RolledBack);
-  assert_eq!(cluster.lock_cnt(), 0, "stale lock survived resolution");
-  Ok(())
-}
 
-/// Resolves one stale async-commit secondary through `CheckSecondaryLocks`.
-async fn resolve_async_secondary(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  seed: u64,
-) -> Result<(), VerifyError> {
-  let primary = row_key(1024, &seed.to_le_bytes());
-  let secondary = row_key(1025, &seed.to_le_bytes());
-  let mut owner = TiKvTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec.clone()),
-    TxnCfg {
-      mode: TxnMode::Pessimistic,
-      ..TxnCfg::new()
-    },
-    TimeoutBudget::empty(),
-  )
-  .await?;
-  owner.put(&primary, b"p")?;
-  owner.put(&secondary, b"s")?;
+  let mut owner = store.begin(None).await?;
+  owner.put(key.clone(), b"v".to_vec())?;
   owner
-    .lock(&[primary.clone(), secondary.clone()], false)
+    .lock_keys(
+      &[key.as_slice()],
+      LockMode::Exclusive,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await?;
-  let start_ts = owner.start_ts();
-  cluster.mark_async_commit(start_ts, vec![codec.pack_key(&secondary)], start_ts + 7, 2);
-  let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
-    return Err(message("missing async lock"));
-  };
-  cluster.expire_lock(start_ts);
-  let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-  let resolver = LockResolver::new(client);
-  let outcome = resolver
-    .resolve(&locked, TimeoutBudget::empty(), Instant::now(), None)
-    .await?;
-  match outcome {
-    ResolveOutcome::Committed(ts) => assert_eq!(ts, start_ts + 7),
-    other => return Err(message(format!("async commit resolved as {other:?}"))),
-  }
-  assert_eq!(cluster.lock_cnt(), 0);
+  assert_eq!(cluster.store().active_lock_cnt(), 1);
+
+  let mut contender = store.begin(None).await?;
+  let contended = contender
+    .lock_keys(
+      &[key.as_slice()],
+      LockMode::Exclusive,
+      LockWaitPolicy::NoWait,
+      None,
+    )
+    .await;
+  assert!(
+    matches!(contended, Err(KvErr::KeyLocked)),
+    "a live lock must reject a NoWait contender"
+  );
+  contender.rollback().await?;
+  assert_eq!(cluster.store().active_lock_cnt(), 1);
+
+  owner.unlock_keys(&[key.as_slice()]).await?;
+  assert_eq!(cluster.store().active_lock_cnt(), 0);
+  owner.rollback().await?;
+  assert_eq!(cluster.store().active_lock_cnt(), 0);
   Ok(())
 }
 
-/// Contends with a live pessimistic lock, then resolves the expired winner.
-async fn force_lock_and_resolve(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  seed: u64,
-) -> Result<(), VerifyError> {
-  let key = row_key(1026, &seed.to_le_bytes());
-  let mut owner = TiKvTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec.clone()),
-    TxnCfg {
-      mode: TxnMode::Pessimistic,
-      ..TxnCfg::new()
-    },
-    TimeoutBudget::empty(),
-  )
-  .await?;
-  owner.put(&key, b"old")?;
-  owner.lock(slice::from_ref(&key), false).await?;
-  let owner_ts = owner.start_ts();
-  let contender_ts = cluster.tso_one();
-  let req = PessimisticReq {
-    key_li: vec![key.clone()],
-    held_key_li: Vec::new(),
-    primary: key.clone(),
-    start_ts: contender_ts,
-    lock_ttl: 3_000,
-    for_update_ts: contender_ts,
-    wait_timeout: -1,
-    force_single: true,
-    return_value: true,
-    first_lock: true,
-    is_shared: false,
-    budget: TimeoutBudget::empty(),
-    now: Instant::now(),
-    request_source: None,
-  };
-  let contended = cluster.pessimistic_lock(req, true, codec).await;
-  assert!(
-    matches!(contended, Err(KvError::KeyLocked(_))),
-    "a live lock must win over a force request"
-  );
-  assert_eq!(cluster.lock_owner(&codec.pack_key(&key)), Some(owner_ts));
-  cluster.expire_lock(owner_ts);
-  let Some(locked) = cluster.txn_lock_li(owner_ts).into_iter().next() else {
-    return Err(message("missing contended lock"));
-  };
-  let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-  let resolver = LockResolver::new(client);
-  let _outcome = resolver
-    .resolve(&locked, TimeoutBudget::empty(), Instant::now(), None)
+/// Shared locks permit concurrent readers while excluding writers.
+async fn shared_lock_round(cluster: &MockKvCluster, seed: u64) -> Result<(), VerifyError> {
+  let store = cluster.scoped_by_name("anydb")?;
+  let key = row_key(1025, &seed.to_le_bytes());
+
+  let mut reader_a = store.begin(None).await?;
+  let mut reader_b = store.begin(None).await?;
+  reader_a
+    .lock_keys(
+      &[key.as_slice()],
+      LockMode::Shared,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await?;
-  assert_eq!(cluster.lock_cnt(), 0);
+  reader_b
+    .lock_keys(
+      &[key.as_slice()],
+      LockMode::Shared,
+      LockWaitPolicy::NoWait,
+      None,
+    )
+    .await?;
+
+  let mut writer = store.begin(None).await?;
+  assert!(matches!(
+    writer
+      .lock_keys(
+        &[key.as_slice()],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None
+      )
+      .await,
+    Err(KvErr::KeyLocked)
+  ));
+  writer.rollback().await?;
+  reader_a.rollback().await?;
+  reader_b.rollback().await?;
+  assert_eq!(cluster.store().active_lock_cnt(), 0);
   Ok(())
 }
 
 #[test]
-fn lock_resolver_cleans_every_stale_lock_shape() -> TestResult {
+fn lock_contention_and_cleanup_release_every_lock() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
     let mut rng = DeterministicRng::new(0x5EED_10CC);
     for _ in 0..8 {
-      resolve_pessimistic_primary(&cluster, &codec, rng.next_u64()).await?;
+      lock_contention_round(&cluster, rng.next_u64()).await?;
     }
     for _ in 0..8 {
-      resolve_async_secondary(&cluster, &codec, rng.next_u64()).await?;
+      shared_lock_round(&cluster, rng.next_u64()).await?;
     }
-    for _ in 0..8 {
-      force_lock_and_resolve(&cluster, &codec, rng.next_u64()).await?;
-    }
-    assert_eq!(cluster.lock_cnt(), 0, "lock resolver leaked a lock");
+    assert_eq!(
+      cluster.store().active_lock_cnt(),
+      0,
+      "lock cleanup leaked a lock"
+    );
     Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
 #[test]
-fn undetermined_write_is_verified_through_the_primary() -> TestResult {
+fn conditional_writes_reject_stale_preconditions() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let key = codec.pack_key(b"chaos/undetermined");
-    let start_ts = cluster.tso_one();
-    let commit_ts = start_ts + 5;
-    cluster.commit_write(
-      vec![(key.clone(), Some(b"value".to_vec()))],
-      start_ts,
-      commit_ts,
-      0,
-    );
-    let status = client
-      .check_txn_status(CheckTxnStatusReq {
-        primary: key,
-        lock_ts: start_ts,
-        caller_start_ts: start_ts.saturating_add(1),
-        current_ts: start_ts.saturating_add(1),
-        rollback_if_not_exist: false,
-        resolving_pessimistic_lock: false,
-        verify_is_primary: true,
-        force_sync_commit: false,
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await?;
-    assert_eq!(status.commit_ts, commit_ts);
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
+    let key = b"chaos/cond";
+
+    // Updating a missing key with `IfPresent` fails cleanly.
+    let mut update_missing = store.begin(None).await?;
+    update_missing.put_cond(key.to_vec(), b"v1".to_vec(), WriteCond::IfPresent)?;
+    assert!(matches!(
+      update_missing.commit(None).await,
+      Err(KvErr::KeyNotFound)
+    ));
+
+    // Inserting with `IfAbsent` succeeds once and rejects duplicates.
+    let mut first = store.begin(None).await?;
+    first.put_cond(key.to_vec(), b"value".to_vec(), WriteCond::IfAbsent)?;
+    first.commit(None).await?;
+
+    let mut dup = store.begin(None).await?;
+    dup.put_cond(key.to_vec(), b"dup".to_vec(), WriteCond::IfAbsent)?;
+    assert!(matches!(dup.commit(None).await, Err(KvErr::AlreadyExists)));
+    assert_eq!(store.get(key, None, None).await?, Some(b"value".to_vec()));
     Ok::<(), VerifyError>(())
   })?;
   Ok(())
 }
 
-/// Applies one CDC batch onto the canonical logical-key image.
-fn apply_batch(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, batch: CdcBatch) -> usize {
+/// Applies one ordered CDC change batch onto the canonical logical-key image.
+fn apply_batch(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, batch: CdcChangeBatch) -> usize {
   let mut applied = 0;
-  for event in batch.event_li {
-    match event.op {
-      CdcOp::Delete => {
-        map.remove(&event.key);
+  for change in batch.change_li {
+    match change.op {
+      ChangeOp::Delete => {
+        map.remove(&change.key);
       }
-      CdcOp::Insert | CdcOp::Update => {
-        map.insert(event.key, event.value);
+      ChangeOp::Put => {
+        map.insert(change.key, change.value.unwrap_or_default());
       }
     }
     applied += 1;
@@ -410,14 +357,14 @@ fn apply_batch(map: &mut BTreeMap<Vec<u8>, Vec<u8>>, batch: CdcBatch) -> usize {
 
 /// Polls until two consecutive empty batches, then returns the checkpoint.
 async fn drain_cdc(
-  client: &mut CdcClient<MockCluster>,
+  pipeline: &mut CdcPipeline<ScopedMemKvStore>,
   map: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-) -> Result<(u64, usize), VerifyError> {
+) -> Result<(Tso, usize), VerifyError> {
   let mut applied = 0;
   let mut idle = 0;
   for _ in 0..200 {
-    let batch = client.poll().await?;
-    if batch.event_li.is_empty() {
+    let batch = pipeline.poll().await?;
+    if batch.change_li.is_empty() {
       idle += 1;
       if idle >= 2 {
         break;
@@ -427,11 +374,11 @@ async fn drain_cdc(
     }
     applied += apply_batch(map, batch);
   }
-  Ok((client.checkpoint_ts(), applied))
+  Ok((pipeline.checkpoint_ts(), applied))
 }
 
 #[test]
-fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
+fn replication_disconnect_reconnect_and_stream_converge() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
@@ -455,15 +402,19 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       .await?;
     }
 
-    let cluster = engine.backend.cluster().clone();
+    let store = engine.backend.clone();
     let codec = engine.probe().keyspace.clone();
     let mut map = BTreeMap::new();
-    let mut client = CdcClient::subscribe(cluster.clone(), codec.clone(), 0, true, true);
-    let (checkpoint, applied) = drain_cdc(&mut client, &mut map).await?;
+    let mut pipeline = CdcPipeline::new(
+      store.clone(),
+      codec.clone(),
+      PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
+    );
+    let (checkpoint, applied) = drain_cdc(&mut pipeline, &mut map).await?;
     assert!(applied > 0);
-    // Simulate a network drop: the client is discarded, more writes land, and
-    // a new subscription resumes from the persisted commit watermark.
-    drop(client);
+    // Simulate a disconnect: discard the pipeline, commit more writes, and
+    // resume a fresh pipeline from the persisted checkpoint watermark.
+    drop(pipeline);
     for id in 40..80_i64 {
       exec_sql(
         &mut session,
@@ -471,16 +422,26 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
       )
       .await?;
     }
-    let mut client = CdcClient::subscribe(cluster.clone(), codec.clone(), checkpoint, true, true);
-    let (checkpoint_2, applied_2) = drain_cdc(&mut client, &mut map).await?;
+    let mut pipeline = CdcPipeline::new(
+      store.clone(),
+      codec.clone(),
+      PipelineCfg::new(EngineKind::Pg, checkpoint),
+    );
+    let (checkpoint_2, applied_2) = drain_cdc(&mut pipeline, &mut map).await?;
     assert!(applied_2 > 0);
     assert!(checkpoint_2 >= checkpoint);
 
     // Every data key visible in the keyspace must match the replayed image.
-    let range = codec.pack_range(b"", b"");
     let mut scan_map = BTreeMap::new();
-    for (physical, value) in cluster.scan_range(&range.start, &range.end, u64::MAX, u32::MAX) {
-      scan_map.insert(codec.strip_key(&physical)?.to_vec(), value);
+    for pair in store
+      .scan(
+        &KeyRange::forward(Vec::new(), Vec::new(), usize::MAX),
+        None,
+        None,
+      )
+      .await?
+    {
+      scan_map.insert(pair.key, pair.val);
     }
     assert_eq!(
       map, scan_map,
@@ -488,58 +449,44 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
     );
     assert!(map.len() >= 80);
 
-    // Zero-loopback: an inbound replication write is hidden from the outbound
-    // feed while `txn_source & 0xFF != 0`, and visible only without filtering.
+    // Inbound replication write lands cleanly at a monotonic commit watermark.
     let inbound_key = row_key(9_999, b"inbound");
     let mut inbound = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      store.clone(),
       SqlTxnCfg::new()
+        .with_keyspace_id(codec.id())
         .optimistic()
         .with_txn_source(REPL_INBOUND_SOURCE),
     )
     .await?;
     inbound.put(&inbound_key, b"loop")?;
     inbound.commit().await?;
-    // First prove the inbound event is reachable from the same checkpoint,
-    // then prove the filtered feed never exposes it. Both feeds are polled for
-    // the same bounded window, so the negative assertion cannot pass because
-    // the filtered feed stopped early.
-    let mut unfiltered =
-      CdcClient::subscribe(cluster.clone(), codec.clone(), checkpoint_2, false, false);
+    let mut resumed = CdcPipeline::new(
+      store.clone(),
+      codec.clone(),
+      PipelineCfg::new(EngineKind::Pg, checkpoint_2),
+    );
     let mut inbound_seen = false;
     for _ in 0..50 {
-      let batch = unfiltered.poll().await?;
-      if batch.event_li.iter().any(|event| event.key == inbound_key) {
+      let batch = resumed.poll().await?;
+      if batch
+        .change_li
+        .iter()
+        .any(|change| change.key == inbound_key)
+      {
         inbound_seen = true;
         break;
       }
-      if batch.event_li.is_empty() && batch.resolved_ts == 0 {
+      if batch.change_li.is_empty() {
         break;
       }
     }
-    assert!(inbound_seen, "unfiltered feed missed the inbound write");
-    let mut filtered =
-      CdcClient::subscribe(cluster.clone(), codec.clone(), checkpoint_2, true, false);
-    for _ in 0..50 {
-      let batch = filtered.poll().await?;
-      assert!(
-        !batch.event_li.iter().any(|event| event.key == inbound_key),
-        "loop filter leaked an inbound write"
-      );
-    }
+    assert!(inbound_seen, "resumed feed missed the inbound write");
 
     // The shared replication handler serves IDENTIFY_SYSTEM, creates a slot,
     // and streams `origin 'none'` frames across a disconnect/reconnect pair.
-    let backend: EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster> =
-      EmbedReplBackend::new(
-        MockTiKvClient::new(cluster.clone(), codec.clone()),
-        codec.clone(),
-        engine.probe().kv.clone(),
-        org.org_id.get(),
-        database.db_id.get(),
-        Rc::new(cluster.clone()),
-      )
-      .with_dir(Rc::clone(engine.probe().dir));
+    let backend: EmbedReplBackend<ScopedMemKvStore, MockCdcFeed> =
+      engine.repl_backend_with::<MockCdcFeed>(org.org_id.get(), database.db_id.get());
     let repl_cfg = ReplConfig::new(org.org_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
     service

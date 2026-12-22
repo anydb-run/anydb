@@ -8,12 +8,15 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SchemaId, SqlType, TimeoutBudget};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope, plugin_err};
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginScope, Result as PluginResult, plugin_err,
+};
 use anydb_exec::{
-  DataRow, Error as ExecError, ExecContext, LimitExec, PhysExec, PluginResult, ProjectExec,
-  Result as ExecResult, ScalarExpr, ScanExec, SysEvalHost, SysScanExec, SysViewHostSpi, compile,
+  DataRow, Error as ExecError, ExecContext, LimitExec, PhysExec, ProjectExec, Result as ExecResult,
+  ScalarExpr, ScanExec, SysEvalHost, SysScanExec, SysViewHostSpi, compile,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr, PlanNode, PlanRef, ProjectItem};
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use hio::MockRuntime;
@@ -135,24 +138,15 @@ impl SysViewHostSpi for MockPluginHost {
   fn open_scan(&self, view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
     self.drop_count.set(self.drop_count.get().saturating_add(1));
     match view_id {
-      1 => Ok(vec![
-        vec![OwnedDatum::Text("row1".into())],
-        vec![OwnedDatum::Text("row2".into())],
-      ]
-      .into_iter()),
+      1 => Ok(
+        vec![
+          vec![OwnedDatum::Text("row1".into())],
+          vec![OwnedDatum::Text("row2".into())],
+        ]
+        .into_iter(),
+      ),
       _ => Ok(Vec::new().into_iter()),
     }
-  }
-
-  fn exec_spi(
-    &self,
-    _sql: &str,
-    _read_only: bool,
-    _max_row: u64,
-  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
-    Err(anydb_exec::plugin_feature_not_supported(
-      "mock provider has no SPI sink",
-    ))
   }
 
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
@@ -318,16 +312,20 @@ fn project_plan(item_expr_li: &[ExprId], mut plan: PlanIr) -> PlanIr {
   plan
 }
 
-fn no_leaf(_plan: &PlanRef<'_>, _id: anydb_plan::PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+fn no_leaf(
+  _plan: &PlanRef<'_>,
+  _id: anydb_plan::PlanId,
+) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
   Ok(None)
 }
 
 async fn run_plan(plan: &PlanIr, host: MockPluginHost) -> ExecResult<Vec<DataRow>> {
   let leaf = Rc::new(RefCell::new(no_leaf as fn(&PlanRef<'_>, _) -> _));
-  let mut exec = compile::<PgDialect, MockPluginHost, _>(plan, leaf)?;
+  let mut exec = compile::<PgDialect, MockPluginHost, ScopedMemKvStore, _>(plan, leaf)?;
   let host = Rc::new(SysEvalHost::new(host).with_plugin_reg(build_registry()));
   let mut ctx =
-    ExecContext::<PgDialect, MockPluginHost>::new_in(TimeoutBudget::empty()).with_sys_host(host);
+    ExecContext::<PgDialect, MockPluginHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      .with_sys_host(host);
   let mut row_li = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     row_li.extend(chunk.row_iter());
@@ -536,8 +534,9 @@ fn plugin_srf_limit_early_close_and_error_propagation() -> ExecResult<()> {
       SysEvalHost::new(MockPluginHost::new(Rc::new(Cell::new(0))))
         .with_plugin_reg(build_registry()),
     );
-    let mut ctx = ExecContext::<PgDialect, MockPluginHost>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host));
+    let mut ctx =
+      ExecContext::<PgDialect, MockPluginHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host));
     let chunk = lim_exec.next_chunk(&mut ctx).await?.expect("one chunk");
     assert_eq!(chunk.row_len(), 1);
     assert_eq!(host.open_scan_cnt(), 1);

@@ -8,21 +8,22 @@
 
 use anydb_base::ColId;
 use anydb_catalog::{ColumnMeta, SchemaState, TableMeta};
-use anydb_kv::KvClient;
+use anydb_index::compile_expr;
+use anydb_kv_spi::{KvStore, KvTxn};
 
 use super::{
   AddColumnJobReq, AddColumnReport, BackfillJob, DdlCall, DdlExecutor,
   index::cleanup_budget, validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
   job::{AddColumnJobSpec, AddColumnMode, DdlJob, DdlJobState, DdlKind, TableLease},
 };
 
 /// Forward phases of one added column after its initial `DeleteOnly` slot.
 const ADD_COLUMN_STAGE_LI: [SchemaState; 2] = [SchemaState::WriteOnly, SchemaState::WriteReorg];
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Adds one column through a fresh durable job (rejects any unfinished
   /// add-column job or non-public column on the table instead of guessing).
   pub async fn add_column(
@@ -155,8 +156,7 @@ impl<B: KvClient> DdlExecutor<B> {
       .await?
       .ok_or(Error::LeaseLost)?;
     let outcome = async {
-      let start_ts = self.backend.tso().await?;
-      let (mut next, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+      let (mut next, _ext_li) = self.read_current_latest(meta, budget).await?;
       validate_same_identity(&next, meta)?;
       let shard = self.queue.shard_of(meta.org_id.get());
       let job_opt = match expected_job_id {
@@ -215,8 +215,13 @@ impl<B: KvClient> DdlExecutor<B> {
       let archived = self.find_archived_add_job(shard, meta, req_id, call.budget).await?;
       return match archived.map(|item| item.state) {
         Some(DdlJobState::Done) => {
-          let start_ts = self.backend.tso().await?;
-          let (current, _ext_li) = self.read_current(meta, start_ts, call.budget).await?;
+          let deadline = budget_deadline(call.budget)?;
+          let txn = self.backend.begin(deadline).await?;
+          let start_ts = hlc_to_tso_u64(txn.start_ts());
+          let current = self.read_current_in_txn(&txn, meta, call.budget).await;
+          let _ = txn.rollback().await;
+          let start_ts = start_ts?;
+          let (current, _ext_li) = current?;
           Ok(AddColumnReport {
             meta: current,
             commit_ts: start_ts,
@@ -233,8 +238,13 @@ impl<B: KvClient> DdlExecutor<B> {
     }
 
     let DdlCall { budget, .. } = call;
-    let start_ts = self.backend.tso().await?;
-    let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let start_ts = hlc_to_tso_u64(txn.start_ts());
+    let current = self.read_current_in_txn(&txn, meta, budget).await;
+    let _ = txn.rollback().await;
+    let start_ts = start_ts?;
+    let (current, _ext_li) = current?;
     validate_same_identity(&current, meta)?;
     if self.active_add_column_job(&current, budget).await?.is_some() {
       return Err(Error::InvalidJob(
@@ -314,8 +324,13 @@ impl<B: KvClient> DdlExecutor<B> {
     let archived = self.find_archived_add_job(shard, meta, job_id, call.budget).await?;
     match archived.map(|item| item.state) {
       Some(DdlJobState::Done) => {
-        let start_ts = self.backend.tso().await?;
-        let (current, _ext_li) = self.read_current(meta, start_ts, call.budget).await?;
+        let deadline = budget_deadline(call.budget)?;
+        let txn = self.backend.begin(deadline).await?;
+        let start_ts = hlc_to_tso_u64(txn.start_ts());
+        let current = self.read_current_in_txn(&txn, meta, call.budget).await;
+        let _ = txn.rollback().await;
+        let start_ts = start_ts?;
+        let (current, _ext_li) = current?;
         Ok(AddColumnReport {
           meta: current,
           commit_ts: start_ts,
@@ -340,8 +355,13 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<AddColumnReport> {
     let DdlCall { budget, abort } = call;
     let spec = job.add_column_spec()?;
-    let start_ts = self.backend.tso().await?;
-    let (mut next, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let start_ts = hlc_to_tso_u64(txn.start_ts());
+    let current = self.read_current_in_txn(&txn, meta, budget).await;
+    let _ = txn.rollback().await;
+    let start_ts = start_ts?;
+    let (mut next, _ext_li) = current?;
     validate_same_identity(&next, meta)?;
     let mut state_li = Vec::new();
     let mut commit_ts = start_ts;
@@ -477,7 +497,7 @@ pub(super) fn expr_references_column(meta: &TableMeta, raw: &[u8], col_id: ColId
     .filter(|column| !column.dropped)
     .map(|column| column.col_id)
     .collect();
-  let plan = anydb_index::compile_expr(raw, live_col_id_li)
+  let plan = compile_expr(raw, live_col_id_li)
     .map_err(|_| Error::InvalidTable("cannot verify a column reference in an index expression"))?;
   Ok(plan.referenced_col_li().contains(&col_id))
 }

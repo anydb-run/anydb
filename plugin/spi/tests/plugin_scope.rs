@@ -4,11 +4,13 @@
 use std::borrow::Cow;
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginOpDef, PluginScope, PluginTypeDef, Result as PluginResult,
+};
 use anydb_plugin_spi::{
   DbPluginState, FuncSig, InstallExtOpt, InstalledExtension, LocalPluginCallCtx, PgPlugin,
-  PluginDelta, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef, PluginManifest,
-  PluginOpDef, PluginRegistry, PluginScope, PluginSpec, PluginTypeDef, PluginUndoOp,
-  Result as PluginResult,
+  PluginDelta, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginRegistry, PluginSpec,
+  PluginUndoOp,
 };
 
 fn identity(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
@@ -43,7 +45,7 @@ impl ScopePlugin {
 }
 
 fn install_failed(_host: &mut dyn PluginHost) -> PluginResult<()> {
-  Err(anydb_plugin_spi::plugin_err("22000", "install hook failed"))
+  Err(anydb_engine_spi::plugin_err("22000", "install hook failed"))
 }
 
 impl PgPlugin for ScopePlugin {

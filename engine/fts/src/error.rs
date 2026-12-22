@@ -9,6 +9,7 @@ use anydb_base::{
 };
 use anydb_fts_core::TsError;
 use anydb_index::Error as AnydbIndexError;
+use anydb_kv_spi::KvErr;
 use thiserror::Error;
 
 /// Result alias carrying [`enum@Error`].
@@ -74,6 +75,24 @@ pub enum Error {
   InvalidQuery,
 }
 
+const fn kv_err_is_retryable(err: &KvErr) -> bool {
+  matches!(
+    err,
+    KvErr::Conflict
+      | KvErr::KeyLocked
+      | KvErr::KeyNotFound
+      | KvErr::StaleEpoch { .. }
+      | KvErr::Unavailable(_)
+  )
+}
+
+const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
+  match err {
+    KvErr::LockTimeout => Some(TimeoutKind::Lock),
+    _ => None,
+  }
+}
+
 impl Error {
   /// PostgreSQL SQLSTATE exposed by the server layer.
   pub fn sqlstate(&self) -> &'static str {
@@ -99,7 +118,11 @@ impl Error {
     match self {
       Self::Store(err) => err.is_retryable(),
       Self::AutoId(err) => err.is_retryable(),
-      Self::Index(err) => matches!(err, AnydbIndexError::Kv(kv) if kv.is_retryable()),
+      Self::Index(err) => match err {
+        AnydbIndexError::Kv(kv) => kv_err_is_retryable(kv),
+        AnydbIndexError::Catalog(cat) => cat.is_retryable(),
+        _ => false,
+      },
       _ => false,
     }
   }
@@ -111,7 +134,7 @@ impl Error {
       Self::AutoId(err) => err.timeout_kind(),
       Self::Timeout(kind) => Some(*kind),
       Self::Index(err) => match err {
-        AnydbIndexError::Kv(kv) => kv.timeout_kind(),
+        AnydbIndexError::Kv(kv) => kv_err_timeout_kind(kv),
         AnydbIndexError::Catalog(err) => err.timeout_kind(),
         _ => None,
       },

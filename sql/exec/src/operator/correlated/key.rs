@@ -22,7 +22,7 @@ pub(crate) fn direct_col_slot(expr: &ScalarExpr) -> Option<usize> {
   }
 }
 
-pub(super) async fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   key_li: &[ScalarExpr],
   row: &[OwnedDatum],
   out: &mut Vec<u8>,
@@ -39,7 +39,7 @@ pub(super) async fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi, B: K
   Ok(true)
 }
 
-pub(super) async fn encode_outer_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn encode_outer_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   key_li: &[OuterKeyExpr],
   row: &[OwnedDatum],
   out: &mut Vec<u8>,
@@ -410,7 +410,7 @@ pub(super) fn is_inner_payload_col(plan: &PlanRef<'_>, id: ExprId, col_map: &[u3
 /// Evaluates one correlation key expression synchronously, reading direct
 /// column projections without building a full expression evaluation context.
 #[inline]
-pub(super) fn eval_key_expr_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn eval_key_expr_sync<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   expr: &ScalarExpr,
   row: &[OwnedDatum],
   ctx: &ExecContext<D, P, B>,
@@ -436,7 +436,7 @@ pub(super) fn eval_key_expr_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 /// Encodes one inner correlation key synchronously. Only called when none of
 /// the key expressions can return a cooperative wait signal.
-pub(super) fn encode_inner_key_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn encode_inner_key_sync<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   key_li: &[ScalarExpr],
   row: &[OwnedDatum],
   out: &mut ScalarAggKey,
@@ -454,7 +454,7 @@ pub(super) fn encode_inner_key_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClien
 }
 
 /// Encodes one inner correlation key through the replay-capable async path.
-pub(super) async fn encode_inner_key_into_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn encode_inner_key_into_agg<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   key_li: &[ScalarExpr],
   row: &[OwnedDatum],
   out: &mut ScalarAggKey,

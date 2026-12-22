@@ -6,11 +6,12 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_cache_disk::{RegionCache, RegionCfg};
-use anydb_cache_hybrid::HybridCache;
-use anydb_kv_format::MIN_BLOCK_SIZE;
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
+use anydb_kv_format::{FormatErr, MIN_BLOCK_SIZE, WalOp, WalRecord};
 use anydb_kv_lsm::{DurabilityMode, LsmCfg, LsmEngine, LsmErr};
 use anydb_obj_api::{Epoch, MemObjStore};
+use hio::cache::PlatRegionCache as RegionCache;
+use hio_cache::RegionCfg;
 
 async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache) {
   let nonce = SystemTime::now()
@@ -19,7 +20,7 @@ async fn temp_disk_cache(tag: &str) -> (PathBuf, RegionCache) {
   let path = env::temp_dir().join(format!("anydb-lsm-{tag}-{}-{nonce}", process::id()));
   let _ = fs::remove_dir_all(&path);
   let _ = fs::create_dir_all(&path);
-  let disk = RegionCache::open(RegionCfg::new(&path, 2, 16 * 1024))
+  let disk = open_region_cache(RegionCfg::new(&path, 2, 16 * 1024))
     .await
     .unwrap();
   (path, disk)
@@ -64,7 +65,10 @@ async fn put_get_delete_flush_and_hybrid_cache_hits() {
   assert_eq!(lsm.get(b"row:00010").await.unwrap(), None);
 
   // Scan respects bounds, reverse flag, and limit.
-  let fwd = lsm.scan(b"row:00008", b"row:00013", false, 10).await.unwrap();
+  let fwd = lsm
+    .scan(b"row:00008", b"row:00013", false, 10)
+    .await
+    .unwrap();
   let fwd_keys: Vec<Vec<u8>> = fwd.into_iter().map(|(k, _)| k).collect();
   assert_eq!(
     fwd_keys,
@@ -134,4 +138,34 @@ async fn async_wal_sync_wal_recovery_and_epoch_fence() {
 
   let _ = fs::remove_dir_all(&dir1);
   let _ = fs::remove_dir_all(&dir2);
+}
+
+#[hio::test]
+async fn unreplayable_batch_is_rejected_before_visibility_or_sequence_allocation() {
+  let (dir, disk) = temp_disk_cache("column-limit").await;
+  let obj = MemObjStore::new();
+  let cache = HybridCache::new(1024, disk, obj.clone());
+  let lsm = LsmEngine::open(LsmCfg::new(1, Epoch(1)), obj, cache)
+    .await
+    .unwrap();
+  for mode in [DurabilityMode::AsyncBatch, DurabilityMode::SyncWal] {
+    let op_li = vec![
+      WalOp::put(vec![1], vec![2]),
+      WalOp::put(vec![3], vec![0; WalRecord::COLUMN_LIMIT]),
+    ];
+    assert_eq!(
+      lsm.write_batch(op_li, Some(mode)).await,
+      Err(LsmErr::Format(FormatErr::WalTooLarge))
+    );
+    let mut invalid = WalOp::delete(vec![1]);
+    invalid.val.push(2);
+    assert_eq!(
+      lsm.write_batch(vec![invalid], Some(mode)).await,
+      Err(LsmErr::Format(FormatErr::InvalidWalOp))
+    );
+    assert_eq!(lsm.get(&[1]).await.unwrap(), None);
+    assert_eq!(lsm.flush_wal().await.unwrap(), None);
+  }
+  assert_eq!(lsm.put(vec![1], vec![4]).await.unwrap(), 1);
+  let _ = fs::remove_dir_all(dir);
 }

@@ -1,31 +1,24 @@
 //! Role retirement, admin invariants, role inheritance and suspended-org guards.
 
-use core::cell::Cell;
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{
-  AdaptiveWindow, AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget,
-  TimeoutCeiling,
+  AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_org::{
   AclDoc, AclDocKind, AclRecord, DbCleanupBatch, DbEngine, DbInstall, DbRequest, DbRetireSpi,
   DbRetireTarget, EnabledEngineSet, EngineAllocation, Error, InstallFuture, OrgLoader, OrgRole,
-  PlatformRoleBinding, Result as OrgResult, RoleMember, TiKvOrgStore, org_role_member_rev_key,
+  OrgStore, PlatformRoleBinding, Result as OrgResult, RoleMember, org_role_member_rev_key,
   platform_binding_key, register_db_retire_handler, unregister_db_retire_hook,
 };
-use hio::{MockRuntime, sync::Notify};
+use hio::{MockRuntime, join};
 
-use crate::support::login::login_snapshot;
+use crate::support::{
+  fault_client::{FaultState, FaultStore},
+  login::login_snapshot,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
@@ -83,184 +76,21 @@ impl Drop for RetireGuard {
   }
 }
 
-#[derive(Default)]
-struct PrewriteGate {
-  armed: Cell<bool>,
-  entered: Notify,
-  opened: Notify,
+async fn raw_put(kv: &ScopedMemKvStore, key: &[u8], value: Vec<u8>) -> TestResult {
+  kv.write_batch(
+    &[WriteItem {
+      key: key.to_vec(),
+      op: WriteOp::Put(value),
+      cond: WriteCond::None,
+    }],
+    None,
+  )
+  .await?;
+  Ok(())
 }
 
-#[derive(Clone)]
-struct GateClient {
-  inner: MockTiKvClient,
-  gate: Rc<PrewriteGate>,
-}
-
-impl GateClient {
-  fn new(cluster: MockCluster, codec: KeyspaceCodec, gate: Rc<PrewriteGate>) -> Self {
-    Self {
-      inner: MockTiKvClient::new(cluster, codec),
-      gate,
-    }
-  }
-}
-
-impl KvIdentity for GateClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvClient for GateClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
-impl KvTxnRpc for GateClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    if self.gate.armed.replace(false) {
-      self.gate.entered.notify_one();
-      self.gate.opened.notified().await;
-    }
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-fn raw_put(cluster: &MockCluster, codec: &KeyspaceCodec, key: &[u8], value: Vec<u8>) {
-  let physical = codec.pack_key(key);
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(vec![(physical, Some(value))], start_ts, commit_ts, 0);
-}
-
-async fn bind_only_pg<B: KvClient + Clone + 'static>(
-  store: &TiKvOrgStore<B>,
+async fn bind_only_pg<B: KvStore + Clone + 'static>(
+  store: &OrgStore<B>,
   source: u64,
   binding: u64,
   budget: TimeoutBudget,
@@ -300,8 +130,8 @@ fn member(org: OrgId, granted: u64, receiver: u64) -> RoleMember {
   }
 }
 
-async fn pg_org<B: KvClient + Clone + 'static>(
-  store: &TiKvOrgStore<B>,
+async fn pg_org<B: KvStore + Clone + 'static>(
+  store: &OrgStore<B>,
   budget: TimeoutBudget,
 ) -> TestResult<OrgId> {
   let org = store.ensure_bound_org(2, 42, budget).await?;
@@ -315,9 +145,8 @@ async fn pg_org<B: KvClient + Clone + 'static>(
 fn renamed_dedicated_role_retires_without_orphan_name_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec));
+    let cluster = MockKvCluster::new();
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
     let req = DbRequest {
@@ -365,9 +194,9 @@ fn renamed_dedicated_role_retires_without_orphan_name_index() -> TestResult {
 fn drop_role_clears_acl_binding_and_guards_last_admin() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(kv.clone());
     let budget = TimeoutBudget::empty();
     let org = pg_org(&store, budget).await?;
 
@@ -398,11 +227,11 @@ fn drop_role_clears_acl_binding_and_guards_last_admin() -> TestResult {
       enabled: true,
     };
     raw_put(
-      &cluster,
-      &codec,
+      &kv,
       &platform_binding_key(org, EngineKind::Pg, victim.role_id),
       binding.encode()?,
-    );
+    )
+    .await?;
 
     let mut downgraded = admin.clone();
     downgraded.scope = RoleScope::DatabaseScoped;
@@ -433,9 +262,9 @@ fn drop_role_clears_acl_binding_and_guards_last_admin() -> TestResult {
 fn disabled_binding_does_not_count_as_surviving_admin() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(kv.clone());
     let budget = TimeoutBudget::empty();
     let org = pg_org(&store, budget).await?;
 
@@ -460,11 +289,11 @@ fn disabled_binding_does_not_count_as_surviving_admin() -> TestResult {
       enabled: false,
     };
     raw_put(
-      &cluster,
-      &codec,
+      &kv,
       &platform_binding_key(org, EngineKind::Pg, backup.role_id),
       disabled_binding.encode()?,
-    );
+    )
+    .await?;
     assert!(matches!(
       store
         .set_user_disabled(org, alice.user_id, true, budget)
@@ -477,11 +306,11 @@ fn disabled_binding_does_not_count_as_surviving_admin() -> TestResult {
       ..disabled_binding
     };
     raw_put(
-      &cluster,
-      &codec,
+      &kv,
       &platform_binding_key(org, EngineKind::Pg, backup.role_id),
       enabled_binding.encode()?,
-    );
+    )
+    .await?;
     assert!(
       store
         .set_user_disabled(org, alice.user_id, true, budget)
@@ -497,10 +326,9 @@ fn disabled_binding_does_not_count_as_surviving_admin() -> TestResult {
 fn concurrent_role_inheritance_edges_serialize_and_reject_cycle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let gate = Rc::new(PrewriteGate::default());
-    let store = TiKvOrgStore::new(GateClient::new(cluster.clone(), codec, Rc::clone(&gate)));
+    let cluster = MockKvCluster::new();
+    let gate = FaultState::new();
+    let store = OrgStore::new(FaultStore::new(&cluster, "anydb", gate.clone())?);
     let budget = TimeoutBudget::empty();
     let org = pg_org(&store, budget).await?;
     for id in 31..=34 {
@@ -518,13 +346,13 @@ fn concurrent_role_inheritance_edges_serialize_and_reject_cycle() -> TestResult 
       .grant_role_member(&member(org, 33, 34), budget)
       .await?;
 
-    gate.armed.set(true);
-    let (first, second) = hio::join(
+    gate.arm_commit_gate();
+    let (first, second) = join(
       store.grant_role_member(&member(org, 32, 33), budget),
       async {
-        gate.entered.notified().await;
+        gate.wait_commit_gate().await;
         let result = store.grant_role_member(&member(org, 34, 31), budget).await;
-        gate.opened.notify_one();
+        gate.open_commit_gate();
         result
       },
     )
@@ -550,9 +378,8 @@ fn concurrent_role_inheritance_edges_serialize_and_reject_cycle() -> TestResult 
 fn suspended_and_destroying_org_reject_rbac_writes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let budget = TimeoutBudget::empty();
     let org = pg_org(&store, budget).await?;
 
@@ -668,9 +495,9 @@ fn suspended_and_destroying_org_reject_rbac_writes() -> TestResult {
 fn grant_role_member_stores_encoded_flag_on_reverse_edge() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(kv.clone());
     let budget = TimeoutBudget::empty();
     let org = pg_org(&store, budget).await?;
     store
@@ -688,8 +515,9 @@ fn grant_role_member_stores_encoded_flag_on_reverse_edge() -> TestResult {
     edge.set_option = true;
     store.grant_role_member(&edge, budget).await?;
     let reverse = org_role_member_rev_key(org, EngineKind::Pg, edge.member_id, edge.role_id);
-    let raw = cluster
-      .get_value(&codec.pack_key(&reverse), u64::MAX)
+    let raw = kv
+      .get(&reverse, None, None)
+      .await?
       .expect("reverse membership row");
     assert_eq!(raw, edge.encode_flag());
     assert_eq!(raw.len(), 3);

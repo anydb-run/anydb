@@ -17,9 +17,9 @@ use hio::{
   Runtime,
   rt::tuning::{DEFAULT_SHARE, SchedGroup, group_share, sched_group},
   spawn_local,
-  sync::AbortToken,
-  time::sleep,
 };
+use hio_exec::sleep;
+use hio_sync::AbortToken;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

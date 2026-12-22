@@ -1,21 +1,27 @@
 //! r3f2 regression tests: event-driven convergence and boxed DDL errors.
 
-use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+use std::{
+  cell::Cell,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_cdc::CdcChange;
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SchemaEpoch};
-use anydb_kv_mock::MockCluster;
-use hio::{MockRuntime, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
 
-use super::common::{TestError, TestResult, abort_token, backend, seed_parent, table_meta};
+use super::common::{
+  TestCluster, TestError, TestResult, abort_token, backend, seed_parent, table_meta,
+};
 
 #[test]
 fn node_lease_event_wakes_the_schema_barrier() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let lagging = lease_of(1, 1, u64::MAX)?;
     catalog
@@ -68,7 +74,7 @@ fn barrier_fence(epoch: u64) -> SchemaEpoch {
 fn unwatched_lease_change_still_wakes_the_barrier() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let lagging = lease_of(1, 1, u64::MAX)?;
     catalog
@@ -118,7 +124,7 @@ fn unwatched_lease_change_still_wakes_the_barrier() -> TestResult {
 fn lagging_node_li_wake_aggregately_and_offline_node_is_pruned() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let lagging_a = lease_of(1, 1, u64::MAX)?;
     let lagging_b = lease_of(2, 1, u64::MAX)?;
@@ -150,7 +156,7 @@ fn lagging_node_li_wake_aggregately_and_offline_node_is_pruned() -> TestResult {
         .await?;
       assert!(executor.apply_node_lease_row(1, &converged_a, Tso::new(u64::MAX / 2))?);
       sleep(Duration::from_millis(1)).await;
-      // The second node stops heartbeating; the routed CDC delete must wake the
+      // The second node stops heartbeating; the routed CDC change must wake the
       // barrier so it prunes the stale watcher instead of polling forever.
       let expired_b = NodeLease {
         expire_ts_ms: 0,
@@ -191,7 +197,7 @@ fn lagging_node_li_wake_aggregately_and_offline_node_is_pruned() -> TestResult {
 fn local_commit_proves_only_its_own_fence() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let lagging = lease_of(1, 80, u64::MAX)?;
@@ -212,7 +218,10 @@ fn local_commit_proves_only_its_own_fence() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let outcome = executor.alter_table(&meta, TimeoutBudget::empty()).await?;
     let commit_ts = outcome.commit_ts;
-    assert!(commit_ts > 80, "the local commit must advance past the old slot");
+    assert!(
+      commit_ts > 80,
+      "the local commit must advance past the old slot"
+    );
     let mid = 80 + (commit_ts - 80) / 2;
     let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
     assert!(
@@ -246,7 +255,7 @@ fn local_commit_proves_only_its_own_fence() -> TestResult {
 fn local_live_watermark_settles_a_stale_local_lease() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let lagging = lease_of(1, 1, u64::MAX)?;
     catalog
@@ -270,7 +279,7 @@ fn local_live_watermark_settles_a_stale_local_lease() -> TestResult {
 fn local_live_watermark_below_fence_keeps_the_barrier_closed() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let converged = lease_of(1, 5, u64::MAX)?;
     catalog

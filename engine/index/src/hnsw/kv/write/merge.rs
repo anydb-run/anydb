@@ -1,7 +1,21 @@
 use super::*;
+use crate::hnsw::kv::ReadCtx;
 
-impl<B: KvClient> KvHnswIndex<B> {
-  /// Drains up to `limit` queued nodes and merges them into the TiKV graph.
+/// Staged merge result prepared inside one open transaction.
+struct MergeStaged {
+  mutation_li: Vec<CatalogMutation>,
+  overlay: AdjMap,
+  cleanup_li: Vec<u64>,
+  pending_li: Vec<u64>,
+  retain_set: HashSet<u64>,
+  drained: bool,
+  config: HnswConfig,
+  next_epoch: u64,
+  processed_n: usize,
+}
+
+impl<B: KvStore> KvHnswIndex<B> {
+  /// Drains up to `limit` queued nodes and merges them into the graph.
   ///
   /// The merge reads only the rows it touches at one snapshot timestamp and
   /// commits adjacency, state and queue deletions in one transaction, so a
@@ -24,7 +38,48 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Runs one merge attempt that re-reads the whole batch after a conflict.
   async fn flush_delta_once(&mut self, limit: usize, budget: TimeoutBudget) -> Result<usize> {
     self.clear_observed();
-    let start_ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let start_ts = txn.start_ts();
+    let staged = match self.stage_flush_delta(limit, start_ts, budget).await {
+      Ok(Some(staged)) => staged,
+      Ok(None) => {
+        let _ = txn.rollback().await;
+        return Ok(0);
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    if staged.mutation_li.is_empty() {
+      let _ = txn.rollback().await;
+      self.reconcile_pending(&staged.pending_li, &staged.retain_set, staged.drained);
+      return Ok(staged.processed_n);
+    }
+    self.commit_txn_at(txn, staged.mutation_li, budget).await?;
+    self.epoch.set(staged.next_epoch);
+
+    // Only the rows this merge rewrote are stale; every unrelated warm entry
+    // stays cached for the next search.
+    for &(level, node) in staged.overlay.keys() {
+      self.upper.remove(level, node);
+    }
+    for node in &staged.cleanup_li {
+      self.vector_cache.remove(node);
+      self.upper.remove_node(*node, staged.config.max_level);
+    }
+    self.reconcile_pending(&staged.pending_li, &staged.retain_set, staged.drained);
+    Ok(staged.processed_n)
+  }
+
+  /// Reads the delta queue and prepares all graph mutations at `start_ts`.
+  async fn stage_flush_delta(
+    &mut self,
+    limit: usize,
+    start_ts: HlcTs,
+    budget: TimeoutBudget,
+  ) -> Result<Option<MergeStaged>> {
     // A merge must observe the snapshot exactly, so it bypasses the warm
     // read-through caches instead of clearing them for every unrelated node.
     let ctx = ReadCtx {
@@ -55,7 +110,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       if drained {
         self.pending.clear();
       }
-      return Ok(0);
+      return Ok(None);
     }
 
     let (config_row, state) = self.load_meta(ctx).await?;
@@ -86,19 +141,9 @@ impl<B: KvClient> KvHnswIndex<B> {
       }
     }
     if !upper_key_li.is_empty() {
-      let observe_key_li = upper_key_li.clone();
-      let value_li = self
-        .backend
-        .get(GetReq {
-          key_li: upper_key_li,
-          ts: ctx.ts,
-          mode: ReadMode::Leader,
-          budget: ctx.budget,
-          now: Instant::now(),
-          request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-        })
+      let _ = self
+        .batch_get_at(&upper_key_li, Some(ctx.ts), ctx.budget)
         .await?;
-      self.observe_get(&observe_key_li, &value_li);
     }
 
     // Adjacency rows this merge has already staged. The entry migration reads
@@ -203,7 +248,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     let mut mutation_li =
       Vec::with_capacity(overlay.len() + cleanup_li.len() * 4 + delta_raw_li.len() + 2);
     for ((level, node), row) in &overlay {
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(
         &self.adjacency_key(*level, *node),
         &encode_adjacency(&row.neighbor_li),
       ));
@@ -215,22 +260,22 @@ impl<B: KvClient> KvHnswIndex<B> {
     mutation_li.extend(unbind_li);
     for node in &cleanup_li {
       let level = level_of(*node, config.m, config.max_level);
-      mutation_li.push(MutationEntry::delete(&self.vector_key(*node)));
-      mutation_li.push(MutationEntry::delete(&self.tombstone_key(*node)));
+      mutation_li.push(CatalogMutation::delete(&self.vector_key(*node)));
+      mutation_li.push(CatalogMutation::delete(&self.tombstone_key(*node)));
       for layer in 0..=level {
         let layer = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-        mutation_li.push(MutationEntry::delete(&self.adjacency_key(layer, *node)));
+        mutation_li.push(CatalogMutation::delete(&self.adjacency_key(layer, *node)));
       }
     }
     for (key, _) in &delta_raw_li {
       let node = KvHnsw::node_of(&delta_prefix, key)?;
       if !retain_set.contains(&node) {
-        mutation_li.push(MutationEntry::delete(key));
+        mutation_li.push(CatalogMutation::delete(key));
       }
     }
     if config_missing && config.dim != 0 {
       mutation_li.push(
-        MutationEntry::put(&self.meta_key(), &config.encode()?).with_assertion(Assertion::NotExist),
+        CatalogMutation::put(&self.meta_key(), &config.encode()?).with_cond(WriteCond::IfAbsent),
       );
     }
     // `current` being `None` only means this batch added no live entry. The
@@ -242,46 +287,39 @@ impl<B: KvClient> KvHnswIndex<B> {
       None => self.entry_fallback(config, &pending_set, ctx).await?,
     };
     let graph_changed = !overlay.is_empty() || !cleanup_li.is_empty();
+    let delete_ts = if cleanup_li.is_empty() {
+      state.delete_epoch
+    } else {
+      state.delete_epoch.max(hlc_to_tso_u64(ctx.ts)?)
+    };
     let next_state = HnswState {
       entry: next_entry.map(|(entry, _)| entry),
       top_level: next_entry.map_or(0, |(_, top)| top),
       // The snapshot is newer than every tombstone this batch cleans, so it
       // is a sound frontier for the newest published deletion.
-      delete_epoch: if cleanup_li.is_empty() {
-        state.delete_epoch
-      } else {
-        state.delete_epoch.max(ctx.ts)
-      },
+      delete_epoch: delete_ts,
       graph_epoch: state.graph_epoch.saturating_add(u64::from(graph_changed)),
     };
     // Only a real state change needs the state row, so two merges over
     // disjoint nodes do not serialize on an unchanged CAS key.
     if next_state != state {
-      mutation_li.push(MutationEntry::put(&self.state_key(), &next_state.encode()?));
+      mutation_li.push(CatalogMutation::put(
+        &self.state_key(),
+        &next_state.encode()?,
+      ));
     }
     let processed_n = pending_li.len().saturating_sub(retain_set.len());
-    if mutation_li.is_empty() {
-      self.reconcile_pending(&pending_li, &retain_set, drained);
-      return Ok(processed_n);
-    }
-    let primary = mutation_li
-      .first()
-      .map(|mutation| mutation.key.clone())
-      .ok_or(Error::InvalidSpec("merge batch has no mutation"))?;
-    self.commit_at(mutation_li, &primary, ctx).await?;
-    self.epoch.set(next_state.graph_epoch);
-
-    // Only the rows this merge rewrote are stale; every unrelated warm entry
-    // stays cached for the next search.
-    for &(level, node) in overlay.keys() {
-      self.upper.remove(level, node);
-    }
-    for node in &cleanup_li {
-      self.vector_cache.remove(node);
-      self.upper.remove_node(*node, config.max_level);
-    }
-    self.reconcile_pending(&pending_li, &retain_set, drained);
-    Ok(processed_n)
+    Ok(Some(MergeStaged {
+      mutation_li,
+      overlay,
+      cleanup_li,
+      pending_li,
+      retain_set,
+      drained,
+      config,
+      next_epoch: next_state.graph_epoch,
+      processed_n,
+    }))
   }
 
   /// Aligns the local queue view with the persisted prefix just observed.

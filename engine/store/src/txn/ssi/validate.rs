@@ -1,19 +1,16 @@
 //! SSI predicate range validation, interval coalescing and scan bound clamping.
 
 use std::{
-  borrow::Cow, cell::OnceCell, cmp::Ordering, collections::BTreeMap, ops::Bound, time::Instant,
-  vec::IntoIter,
+  borrow::Cow, cell::OnceCell, cmp::Ordering, collections::BTreeMap, ops::Bound, vec::IntoIter,
 };
 
 use anydb_base::{TimeoutBudget, next_key};
-use anydb_kv::{KvClient, ReadMode, ScanLockReq, ScanReq};
-use anydb_kv_proto::kvrpcpb::Op;
-use hipstr::LocalHipStr;
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use smallvec::SmallVec;
 
 use super::super::types::{SCAN_PAGE_MAX, SsiRange};
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64},
   scope::decode_epoch,
 };
 
@@ -123,30 +120,26 @@ impl RangeEpochSet {
   }
 }
 
-/// Checks every tracked SSI interval for live locks and compares the original
-/// snapshot with the validation snapshot in key order.
-pub(in crate::txn) async fn validate_range_epochs<B: KvClient>(
+/// Compares the original snapshot with the validation snapshot in key order
+/// for every tracked SSI interval.
+pub(in crate::txn) async fn validate_range_epochs<B: KvStore>(
   backend: &B,
   range_epoch_li: &RangeEpochSet,
   start_ts: u64,
   budget: TimeoutBudget,
-  request_source: &Option<LocalHipStr<'static>>,
 ) -> Result<()> {
   if range_epoch_li.is_empty() {
     return Ok(());
   }
-  for (begin, end) in range_epoch_li.iter() {
-    check_range_locks(backend, begin, end, start_ts, budget, request_source).await?;
-  }
-  let latest_ts = backend.tso().await?;
+  let deadline = budget_deadline(budget)?;
+  let probe = backend.begin(deadline).await?;
+  let latest_ts = hlc_to_tso_u64(probe.start_ts())?;
+  let _ = probe.rollback().await;
   let compare = SnapshotCompare {
     backend,
     start_ts,
     latest_ts,
     budget,
-    source: request_source
-      .clone()
-      .unwrap_or_else(|| LocalHipStr::from("internal_sql")),
   };
   for (begin, end) in range_epoch_li.iter() {
     compare.validate(begin, end).await?;
@@ -155,37 +148,22 @@ pub(in crate::txn) async fn validate_range_epochs<B: KvClient>(
 }
 
 /// Validation view of one stored range interval across two snapshots.
-struct SnapshotCompare<'a, B: KvClient> {
+struct SnapshotCompare<'a, B: KvStore> {
   backend: &'a B,
   start_ts: u64,
   latest_ts: u64,
   budget: TimeoutBudget,
-  source: LocalHipStr<'static>,
 }
 
-impl<B: KvClient> SnapshotCompare<'_, B> {
+impl<B: KvStore> SnapshotCompare<'_, B> {
   /// Streams the original and validation snapshots of one interval in key order.
   ///
   /// Keys visible only in the original snapshot were reclaimed historical
   /// epochs and are ignored. Keys visible only in the validation snapshot or
   /// carrying a different epoch token changed the predicate range.
   async fn validate(&self, begin: &[u8], end: &[u8]) -> Result<()> {
-    let mut old_scan = PageScan::new(
-      self.backend,
-      begin,
-      end,
-      self.start_ts,
-      self.budget,
-      self.source.clone(),
-    );
-    let mut new_scan = PageScan::new(
-      self.backend,
-      begin,
-      end,
-      self.latest_ts,
-      self.budget,
-      self.source.clone(),
-    );
+    let mut old_scan = PageScan::new(self.backend, begin, end, self.start_ts, self.budget);
+    let mut new_scan = PageScan::new(self.backend, begin, end, self.latest_ts, self.budget);
     let mut old_row = next_epoch_row(&mut old_scan).await?;
     let mut new_row = next_epoch_row(&mut new_scan).await?;
     loop {
@@ -210,7 +188,7 @@ impl<B: KvClient> SnapshotCompare<'_, B> {
 }
 
 /// Reads and decodes one epoch row from a paged snapshot cursor.
-async fn next_epoch_row<B: KvClient>(scan: &mut PageScan<'_, B>) -> Result<Option<(Vec<u8>, u64)>> {
+async fn next_epoch_row<B: KvStore>(scan: &mut PageScan<'_, B>) -> Result<Option<(Vec<u8>, u64)>> {
   let Some((key, raw)) = scan.next().await? else {
     return Ok(None);
   };
@@ -221,32 +199,23 @@ async fn next_epoch_row<B: KvClient>(scan: &mut PageScan<'_, B>) -> Result<Optio
 ///
 /// Only one storage page is resident at a time, so validation memory stays
 /// bounded by the page limit instead of the number of epoch keys.
-struct PageScan<'a, B: KvClient> {
+struct PageScan<'a, B: KvStore> {
   backend: &'a B,
   end: Vec<u8>,
   ts: u64,
   budget: TimeoutBudget,
-  source: LocalHipStr<'static>,
   cursor: Vec<u8>,
   page: IntoIter<EpochRow>,
   done: bool,
 }
 
-impl<'a, B: KvClient> PageScan<'a, B> {
-  fn new(
-    backend: &'a B,
-    begin: &[u8],
-    end: &[u8],
-    ts: u64,
-    budget: TimeoutBudget,
-    source: LocalHipStr<'static>,
-  ) -> Self {
+impl<'a, B: KvStore> PageScan<'a, B> {
+  fn new(backend: &'a B, begin: &[u8], end: &[u8], ts: u64, budget: TimeoutBudget) -> Self {
     Self {
       backend,
       end: end.to_vec(),
       ts,
       budget,
-      source,
       cursor: begin.to_vec(),
       page: Vec::new().into_iter(),
       done: false,
@@ -263,25 +232,24 @@ impl<'a, B: KvClient> PageScan<'a, B> {
       }
       // Drop the exhausted page buffer before requesting the next page.
       self.page = Vec::new().into_iter();
-      let page = self
+      let deadline = budget_deadline(self.budget)?;
+      let range = KeyRange::forward(
+        self.cursor.as_slice(),
+        self.end.as_slice(),
+        SCAN_PAGE_MAX as usize,
+      );
+      let pair_li = self
         .backend
-        .scan(ScanReq {
-          begin: self.cursor.clone(),
-          end: self.end.clone(),
-          limit: SCAN_PAGE_MAX,
-          ts: self.ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: false,
-          request_source: self.source.clone(),
-          budget: self.budget,
-          now: Instant::now(),
-        })
+        .scan(&range, Some(tso_to_hlc_u64(self.ts)), deadline)
         .await?;
-      if page.is_empty() {
+      if pair_li.is_empty() {
         self.done = true;
         return Ok(None);
       }
+      let page: Vec<EpochRow> = pair_li
+        .into_iter()
+        .map(|pair| (pair.key, pair.val))
+        .collect();
       let full_page = page.len() == SCAN_PAGE_MAX as usize;
       if full_page
         && let Some((last, _)) = page.last()
@@ -296,57 +264,6 @@ impl<'a, B: KvClient> PageScan<'a, B> {
       self.page = page.into_iter();
     }
   }
-}
-
-/// Scans live locks inside `[begin, end)` to detect concurrent prewrite intents.
-async fn check_range_locks<B: KvClient>(
-  backend: &B,
-  begin: &[u8],
-  end: &[u8],
-  start_ts: u64,
-  budget: TimeoutBudget,
-  request_source: &Option<LocalHipStr<'static>>,
-) -> Result<()> {
-  let mut cursor = begin.to_vec();
-  loop {
-    let resp = match backend
-      .scan_lock(ScanLockReq {
-        start: cursor,
-        end: end.to_vec(),
-        max_version: u64::MAX,
-        limit: SCAN_PAGE_MAX,
-        max_byte: 0,
-        budget,
-        now: Instant::now(),
-        request_source: request_source.clone(),
-      })
-      .await
-    {
-      Ok(resp) => resp,
-      Err(err) => return Err(Error::from(err)),
-    };
-    for lock in &resp.lock_li {
-      if lock.lock_ts == start_ts {
-        continue;
-      }
-      if lock.lock_type == Op::SharedLock as i32 && lock.shared_lock_li.is_empty() {
-        continue;
-      }
-      // `min_commit_ts` on an async-commit lock is only a lower bound; the
-      // writer could resolve a `commit_ts > latest_ts` before cleanup, so any
-      // pending async-commit lock inside the scanned predicate interval conflicts.
-      let _logical = backend.keyspace().strip_key(&lock.key)?;
-      return Err(Error::Serialization("predicate range locked"));
-    }
-    let Some(next_start) = resp.next_start else {
-      break;
-    };
-    if !end.is_empty() && next_start.as_slice() >= end {
-      break;
-    }
-    cursor = next_start;
-  }
-  Ok(())
 }
 
 /// Tightens `[begin, end)` to the exact key span covered by a limit-bounded scan.

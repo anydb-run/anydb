@@ -22,9 +22,9 @@ pub enum Error {
   /// DDL / GC queue failure.
   #[error(transparent)]
   Ddl(Box<anydb_ddl::Error>),
-  /// TiKV client failure.
+  /// Storage backend failure.
   #[error(transparent)]
-  Kv(Box<anydb_kv::KvError>),
+  Kv(Box<anydb_kv_spi::KvErr>),
   /// Ordered catalog CDC pipeline failure.
   #[error(transparent)]
   Cdc(Box<anydb_cdc::Error>),
@@ -46,9 +46,6 @@ pub enum Error {
   /// A second instance tried to spawn the single Infra core.
   #[error("another AnyDbInstance already owns the process Infra core")]
   DuplicateInstance,
-  /// The real TiKV connection path is unavailable.
-  #[error("real TiKV cluster is not available: {0}")]
-  RealCluster(Box<String>),
   /// Session-level engine failure.
   #[error("session: {0}")]
   Session(Box<String>),
@@ -73,7 +70,7 @@ macro_rules! boxed_from {
 
 boxed_from!(Catalog, anydb_catalog::Error);
 boxed_from!(Ddl, anydb_ddl::Error);
-boxed_from!(Kv, anydb_kv::KvError);
+boxed_from!(Kv, anydb_kv_spi::KvErr);
 boxed_from!(Cdc, anydb_cdc::Error);
 boxed_from!(Store, anydb_store::Error);
 boxed_from!(AutoId, anydb_autoid::AutoIdErr);
@@ -86,12 +83,6 @@ impl Error {
   #[must_use]
   pub fn config(message: impl Into<String>) -> Self {
     Self::Config(Box::new(message.into()))
-  }
-
-  /// Builds a real-cluster availability failure.
-  #[must_use]
-  pub fn real_cluster(message: impl Into<String>) -> Self {
-    Self::RealCluster(Box::new(message.into()))
   }
 
   /// Builds a session-level failure.

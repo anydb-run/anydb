@@ -88,7 +88,7 @@ struct MergeRow<'a> {
 }
 
 /// PG 19 `MERGE` executor.
-pub struct MergeExec<B: KvClient = TiKvClient> {
+pub struct MergeExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
@@ -123,7 +123,7 @@ pub struct MergeExec<B: KvClient = TiKvClient> {
   done: bool,
 }
 
-impl<B: KvClient> MergeExec<B> {
+impl<B: KvStore> MergeExec<B> {
   /// Creates the merge operator.
   pub fn new(
     store: TableStore,
@@ -524,7 +524,7 @@ impl<B: KvClient> MergeExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for MergeExec<B> {
+impl<B: KvStore> ExecutorMeta for MergeExec<B> {
   fn name(&self) -> &'static str {
     "Merge"
   }

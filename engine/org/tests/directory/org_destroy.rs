@@ -7,15 +7,18 @@ use anydb_base::{
   AuthCredential, EngineKind, MetaUsageCtx, MetaUsageDelta, OrgId, RoleId, RoleScope,
   TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv::KvError;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_engine_spi::OrgDestroySpi;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvErr, KvStore};
 use anydb_org::{
-  EnabledEngineSet, EngineAllocation, Error, OrgDestroyPhase, OrgDestroySpi, OrgDestroyStep,
-  OrgDestroyTask, OrgLoader, OrgMeta, OrgMetaRecorder, OrgRole, TiKvOrgStore,
-  register_org_destroy_handler, unregister_org_destroy_hook,
+  EnabledEngineSet, EngineAllocation, Error, OrgDestroyPhase, OrgDestroyStep, OrgDestroyTask,
+  OrgLoader, OrgMeta, OrgMetaRecorder, OrgRole, OrgStore, register_org_destroy_handler,
+  unregister_org_destroy_hook,
 };
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
+
+use crate::support::fault_client::{FaultState, FaultStore};
 
 mod recovery;
 
@@ -30,8 +33,8 @@ struct TestHandler {
   staged_token: Cell<Option<u64>>,
   prepare_token_li: RefCell<Vec<u64>>,
   finish_li: RefCell<Vec<(OrgId, u64)>>,
-  inject_delete_cluster: RefCell<Option<MockCluster>>,
-  inject_after_prepare_cluster: RefCell<Option<MockCluster>>,
+  inject_delete_state: RefCell<Option<FaultState>>,
+  inject_after_prepare_state: RefCell<Option<FaultState>>,
 }
 
 impl TestHandler {
@@ -45,17 +48,17 @@ impl TestHandler {
       staged_token: Cell::new(None),
       prepare_token_li: RefCell::new(Vec::new()),
       finish_li: RefCell::new(Vec::new()),
-      inject_delete_cluster: RefCell::new(None),
-      inject_after_prepare_cluster: RefCell::new(None),
+      inject_delete_state: RefCell::new(None),
+      inject_after_prepare_state: RefCell::new(None),
     }
   }
 
-  fn inject_delete_failure_once(&self, cluster: MockCluster) {
-    *self.inject_delete_cluster.borrow_mut() = Some(cluster);
+  fn inject_delete_failure_once(&self, state: FaultState) {
+    *self.inject_delete_state.borrow_mut() = Some(state);
   }
 
-  fn inject_after_prepare_failure_once(&self, cluster: MockCluster) {
-    *self.inject_after_prepare_cluster.borrow_mut() = Some(cluster);
+  fn inject_after_prepare_failure_once(&self, state: FaultState) {
+    *self.inject_after_prepare_state.borrow_mut() = Some(state);
   }
 }
 
@@ -83,8 +86,8 @@ impl OrgDestroySpi for TestHandler {
       }
     };
     self.prepare_token_li.borrow_mut().push(token);
-    if let Some(cluster) = self.inject_after_prepare_cluster.borrow_mut().take() {
-      cluster.inject_prewrite_error(KvError::DataNotReady);
+    if let Some(state) = self.inject_after_prepare_state.borrow_mut().take() {
+      state.inject_next_commit_err(KvErr::Unavailable("simulated data not ready".into()));
     }
     Ok(token)
   }
@@ -98,33 +101,34 @@ impl OrgDestroySpi for TestHandler {
     if self.fail_finish.get() {
       return Err(String::from("simulated cleanup failure"));
     }
-    if let Some(cluster) = self.inject_delete_cluster.borrow_mut().take() {
-      cluster.inject_prewrite_error(KvError::DataNotReady);
+    if let Some(state) = self.inject_delete_state.borrow_mut().take() {
+      state.inject_next_commit_err(KvErr::Unavailable("simulated data not ready".into()));
     }
     self.finish_li.borrow_mut().push((org_id, reclaim_token));
     Ok(())
   }
 }
 
-fn store() -> Result<TiKvOrgStore<MockTiKvClient>, Box<dyn error::Error>> {
-  let cluster = MockCluster::new();
-  let codec = cluster.codec("anydb")?;
-  Ok(TiKvOrgStore::new(MockTiKvClient::new(cluster, codec)))
+fn store() -> Result<OrgStore<FaultStore>, Box<dyn error::Error>> {
+  let cluster = MockKvCluster::new();
+  let state = FaultState::new();
+  Ok(OrgStore::new(FaultStore::new(&cluster, "anydb", state)?))
 }
 
 fn open_store(
-  cluster: &MockCluster,
-) -> Result<TiKvOrgStore<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(TiKvOrgStore::new(MockTiKvClient::new(
-    cluster.clone(),
-    codec,
-  )))
+  cluster: &MockKvCluster,
+  state: &FaultState,
+) -> Result<OrgStore<FaultStore>, Box<dyn error::Error>> {
+  Ok(OrgStore::new(FaultStore::new(
+    cluster,
+    "anydb",
+    state.clone(),
+  )?))
 }
 
-async fn seed_org<B, R>(store: &TiKvOrgStore<B, R>, org_id: OrgId, name: &str) -> TestResult
+async fn seed_org<B, R>(store: &OrgStore<B, R>, org_id: OrgId, name: &str) -> TestResult
 where
-  B: anydb_kv::KvClient + Clone + 'static,
+  B: KvStore + Clone + 'static,
   R: OrgMetaRecorder,
 {
   let meta = OrgMeta {
@@ -185,8 +189,9 @@ fn drop_org_freezes_intent_and_finishes_cleanly() -> TestResult {
 fn begin_intent_freezes_and_resume_takes_over_before_first_engine_step() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let state = FaultState::new();
+    let store = open_store(&cluster, &state)?;
     let org = OrgId::new(17);
     seed_org(&store, org, "frozen").await?;
     let before = store
@@ -222,7 +227,7 @@ fn begin_intent_freezes_and_resume_takes_over_before_first_engine_step() -> Test
     ));
 
     // Simulated restart: a fresh store instance discovers the intent task.
-    let reopened = open_store(&cluster)?;
+    let reopened = open_store(&cluster, &state)?;
     let handler = Rc::new(TestHandler::new(52));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
     assert_eq!(
@@ -440,12 +445,9 @@ fn offline_engine_record_blocks_recreation_until_resume_completes() -> TestResul
 fn org_delete_after_role_and_user_conserve_metadata_usage() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let ctx = MetaUsageCtx::new();
-    let store = TiKvOrgStore::with_meta_usage(
-      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
-      ctx.clone(),
-    );
+    let store = OrgStore::with_meta_usage(cluster.scoped_by_name("anydb")?, ctx.clone());
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(19);
     seed_org(&store, org, "acct").await?;

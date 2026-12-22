@@ -10,7 +10,8 @@
 
 use std::rc::Rc;
 
-use hio::{WakeHookId, register_wake_hook, sync::Notify, unregister_wake_hook};
+use hio::{WakeHookId, register_wake_hook, unregister_wake_hook};
+use hio_sync::Notify;
 
 /// Removes the registered hook when its owner task goes away.
 pub(crate) struct WakeHookGuard(WakeHookId);

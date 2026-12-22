@@ -22,12 +22,12 @@ pub(crate) struct SpillCfg {
   pub dir: Option<PathBuf>,
   /// Spill threshold; zero falls back to the executor `work_mem`.
   pub work_mem: usize,
-  /// Shared DAG runtime counter sink.
-  pub dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  /// Shared scan runtime counter sink.
+  pub scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
 }
 
 /// Session state shared by a compiler and every subplan it rebuilds.
-pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = TiKvClient> {
+pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvStore> {
   /// Bound query parameters forwarded to runtime expression slots.
   pub param_li: Vec<OwnedDatum>,
   /// System-view host for system functions and `::regclass`.
@@ -49,7 +49,7 @@ pub(crate) struct SharedCfg<P: SysViewHostSpi, B: KvClient = TiKvClient> {
 /// A data-modifying node binds its target row as depth-1 `OuterRef`s and may
 /// carry subqueries that must run per locked row, so the leaf builder needs
 /// both the enclosing-row stack and the shared subquery cell.
-pub struct LeafBuildCtx<'a, B: KvClient = TiKvClient> {
+pub struct LeafBuildCtx<'a, B: KvStore> {
   /// Enclosing-row stack of a correlated subplan.
   pub outer: Option<&'a OuterRowCell>,
   /// Shared results read by subquery slots of the leaf expressions.
@@ -59,10 +59,10 @@ pub struct LeafBuildCtx<'a, B: KvClient = TiKvClient> {
 }
 
 /// Pre-aggregated inner scan and its wire partial-aggregate layout.
-pub type ExistsPartialAggLeaf<B = TiKvClient> = (Box<PhysExec<B>>, PartialAggLayout);
+pub type ExistsPartialAggLeaf<B> = (Box<PhysExec<B>>, PartialAggLayout);
 
 /// Raw parts of one base-table scan eligible for batched primary-key probing.
-pub struct PkScanPart<B: KvClient = TiKvClient> {
+pub struct PkScanPart<B: KvStore> {
   /// Table store scanned by the probe.
   pub store: TableStore,
   /// Transaction shared with the statement.
@@ -78,7 +78,7 @@ pub struct PkScanPart<B: KvClient = TiKvClient> {
 /// Returning `None` asks the compiler to report the node as unsupported.
 /// Implementations are static: the compiler is generic over the builder type
 /// instead of carrying a boxed closure.
-pub trait LeafBuilder<B: KvClient = TiKvClient> {
+pub trait LeafBuilder<B: KvStore> {
   /// Builds the leaf for `id`, or `None` when `id` is not a storage leaf.
   fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> Result<Option<Box<PhysExec<B>>>>;
 
@@ -155,7 +155,7 @@ pub trait LeafBuilder<B: KvClient = TiKvClient> {
   }
 }
 
-impl<F, B: KvClient> LeafBuilder<B> for F
+impl<F, B: KvStore> LeafBuilder<B> for F
 where
   F: FnMut(&PlanRef<'_>, PlanId) -> Result<Option<Box<PhysExec<B>>>>,
 {
@@ -169,31 +169,31 @@ where
 ///
 /// The leaf is shared so a correlated `LATERAL` or a recursive CTE can rebuild
 /// its subplan once per iteration.
-pub fn compile<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder>(
-  plan: &PlanIr,
-  leaf: Rc<RefCell<L>>,
-) -> Result<PhysExec> {
-  compile_rc::<D, P, L>(Rc::new(plan.clone()), leaf)
-}
-
-/// Compiles one plan for an explicit KV client type.
-pub fn compile_as<D: SqlDialect, P: SysViewHostSpi, B: KvClient, L: LeafBuilder<B>>(
+pub fn compile<D: SqlDialect, P: SysViewHostSpi, B: KvStore, L: LeafBuilder<B>>(
   plan: &PlanIr,
   leaf: Rc<RefCell<L>>,
 ) -> Result<PhysExec<B>> {
-  compile_rc_as::<D, P, B, L>(Rc::new(plan.clone()), leaf)
+  compile_rc::<D, P, B, L>(Rc::new(plan.clone()), leaf)
+}
+
+/// Compiles one plan for an explicit KV store type.
+pub fn compile_as<D: SqlDialect, P: SysViewHostSpi, B: KvStore, L: LeafBuilder<B>>(
+  plan: &PlanIr,
+  leaf: Rc<RefCell<L>>,
+) -> Result<PhysExec<B>> {
+  compile_rc::<D, P, B, L>(Rc::new(plan.clone()), leaf)
 }
 
 /// Compiles one shared [`PlanIr`] without cloning the plan tree.
-pub fn compile_rc<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder>(
+pub fn compile_rc<D: SqlDialect, P: SysViewHostSpi, B: KvStore, L: LeafBuilder<B>>(
   plan: Rc<PlanIr>,
   leaf: Rc<RefCell<L>>,
-) -> Result<PhysExec> {
-  compile_rc_as::<D, P, TiKvClient, L>(plan, leaf)
+) -> Result<PhysExec<B>> {
+  Compiler::<D, P, L, B>::new_rc(plan, leaf).build_root()
 }
 
-/// Compiles one shared plan for an explicit KV client type.
-pub fn compile_rc_as<D: SqlDialect, P: SysViewHostSpi, B: KvClient, L: LeafBuilder<B>>(
+/// Compiles one shared plan for an explicit KV store type.
+pub fn compile_rc_as<D: SqlDialect, P: SysViewHostSpi, B: KvStore, L: LeafBuilder<B>>(
   plan: Rc<PlanIr>,
   leaf: Rc<RefCell<L>>,
 ) -> Result<PhysExec<B>> {
@@ -209,7 +209,7 @@ pub type CteRowState = Rc<RefCell<Option<Vec<DataRow>>>>;
 pub type CteStateMap = HashMap<PlanId, CteRowState>;
 
 /// Plan-to-physical lowering state.
-pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient = TiKvClient>
+pub struct Compiler<D: SqlDialect, P: SysViewHostSpi, L, B: KvStore>
 where
   L: LeafBuilder<B>,
 {
@@ -244,8 +244,8 @@ where
   spill_dir: Option<PathBuf>,
   /// Spill threshold; zero falls back to the executor `work_mem`.
   spill_work_mem: usize,
-  /// Shared DAG runtime counter sink.
-  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  /// Shared scan runtime counter sink.
+  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
   /// Session sequence state shared across statements and subplans.
   sequence_state: Option<Rc<RefCell<SequenceState<B>>>>,
   /// Leaf executors pre-built during compile-time property checks (such as
@@ -264,7 +264,7 @@ fn scratch_of(plan: &PlanIr) -> (Rc<RefCell<EvalScratch>>, u64) {
   (Rc::new(RefCell::new(scratch)), plan_seq)
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvStore> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
 {

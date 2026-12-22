@@ -12,7 +12,7 @@ fn no_pk_merge_cfg() -> MergeCfg {
 fn merge_insert_pk_less_uses_resolve_handle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let target = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
@@ -45,7 +45,7 @@ fn merge_insert_pk_less_uses_resolve_handle() -> TestResult {
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = synthetic_host(host_store.meta().clone(), 100, Rc::clone(&log));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -68,7 +68,7 @@ fn merge_insert_pk_less_uses_resolve_handle() -> TestResult {
 fn merge_update_pk_less_reads_the_scanned_handle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_no_pk(&store, &mut txn, Handle::Int(55)).await?;
@@ -103,7 +103,7 @@ fn merge_update_pk_less_reads_the_scanned_handle() -> TestResult {
       )
       .with_when_li(when),
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -125,7 +125,7 @@ fn merge_update_pk_less_reads_the_scanned_handle() -> TestResult {
 fn merge_delete_skips_returning_when_the_row_is_gone() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     // The target scan saw a row that a concurrent transaction then deleted.
     let target = Box::new(PhysExec::Values(ValuesExec::new(
@@ -168,7 +168,7 @@ fn merge_delete_skips_returning_when_the_row_is_gone() -> TestResult {
       false,
       Rc::new(Cell::new(0)),
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let out = exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert!(out.is_none(), "a vanished row must not be returned");
     assert!(
@@ -184,7 +184,7 @@ fn merge_delete_skips_returning_when_the_row_is_gone() -> TestResult {
 fn merge_insert_evaluates_a_volatile_default_through_the_host() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let mut meta = table_meta();
     meta.column_li[2] = ColumnMeta {
@@ -234,7 +234,7 @@ fn merge_insert_evaluates_a_volatile_default_through_the_host() -> TestResult {
       false,
       Rc::clone(&seq),
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(seq.get(), 1, "the omitted nextval default must be evaluated");
     let read = TableStore::new(meta, ColId::new(1))?;
@@ -257,7 +257,7 @@ fn merge_insert_evaluates_a_volatile_default_through_the_host() -> TestResult {
 fn merge_update_moves_a_partitioned_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &txn, &source_store).await?;
@@ -298,7 +298,7 @@ fn merge_update_moves_a_partitioned_row() -> TestResult {
       Rc::new(RefCell::new(Vec::new())),
       target_meta,
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(
@@ -342,7 +342,7 @@ fn partitioned_merge_host(parent_store: &TableStore, child_meta: TableMeta) -> T
 fn merge_update_routes_a_partitioned_target_to_its_child() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let child_meta = child_table_meta();
     let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
@@ -377,7 +377,7 @@ fn merge_update_routes_a_partitioned_target_to_its_child() -> TestResult {
     .with_when_li(when);
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = partitioned_merge_host(&parent_store, child_meta);
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -435,7 +435,7 @@ fn reordered_merge_host(
 fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     // Physical child order `seq, id, name` differs from the parent
     // projection `id, name, seq`.
@@ -500,7 +500,7 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
       Rc::clone(&after_li),
       Rc::clone(&index_li),
     );
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let parent_order_li = vec![vec![int(7), text("a"), int(42)]];
     let child_order_li = vec![vec![int(42), int(7), text("a")]];
@@ -543,7 +543,7 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
 fn merge_delete_routes_a_partitioned_target_to_its_child() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let child_meta = child_table_meta();
     let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
@@ -576,7 +576,7 @@ fn merge_delete_routes_a_partitioned_target_to_its_child() -> TestResult {
     .with_when_li(when);
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = partitioned_merge_host(&parent_store, child_meta);
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(

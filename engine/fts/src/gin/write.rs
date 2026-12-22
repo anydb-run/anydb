@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use anydb_base::{TimeoutBudget, next_key};
 use anydb_fts_core::TsVector;
 use anydb_index::Handle;
-use anydb_store::Assertion;
+use anydb_kv_spi::WriteCond;
 use roaring::RoaringBitmap;
 
 use super::{
@@ -161,30 +161,30 @@ impl ShardedGin {
       )?;
     }
     put_page(store, &write_li, budget).await?;
-    // The handle row is the mutable root of the mapping. Assert the existence
+    // The handle row is the mutable root of the mapping. Enforce the existence
     // observed before the read-modify-write so a concurrent create or delete
     // cannot be overwritten into an unreferenced document.
-    let assertion = if old_doc.is_some() {
-      Assertion::Exist
+    let cond = if old_doc.is_some() {
+      WriteCond::IfPresent
     } else {
-      Assertion::NotExist
+      WriteCond::IfAbsent
     };
     store
-      .put_with_assertion(
+      .put_with_cond(
         &self.key.handle_key(handle),
         &doc_id.to_be_bytes(),
-        assertion,
+        cond,
         budget,
       )
       .await?;
     Ok(doc_id)
   }
 
-  /// Removes the document indexed for `handle` at the caller's PD TSO.
+  /// Removes the document indexed for `handle` at the caller's statement timestamp.
   ///
-  /// `now_ms` is the statement's physical TSO millisecond, so insert and
-  /// delete share one timestamp source and a tombstone never sorts before the
-  /// insert it retires. The engine never samples a local clock.
+  /// `now_ms` is the statement's physical millisecond, so insert and delete
+  /// share one timestamp source and a tombstone never sorts before the insert
+  /// it retires. The engine never samples a local clock.
   pub async fn delete_at(
     &self,
     store: &mut impl GinStore,
@@ -196,7 +196,7 @@ impl ShardedGin {
       return Ok(None);
     };
     store
-      .delete_with_assertion(&self.key.handle_key(handle), Assertion::Exist, budget)
+      .delete_with_cond(&self.key.handle_key(handle), WriteCond::IfPresent, budget)
       .await?;
     let mut write_li = Vec::new();
     let generation = generation_of(now_ms);

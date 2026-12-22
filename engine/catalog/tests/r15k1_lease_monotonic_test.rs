@@ -2,10 +2,10 @@
 
 use std::error;
 
-use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{Catalog, NodeLease};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, KvTxn};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -16,9 +16,8 @@ const LEASE_TTL_MS: u64 = 30_000;
 fn node_lease_renew_keeps_applied_control_ts_monotonic() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
     let catalog = Catalog::new(client.clone())?;
     let node_id = NodeId::new(42).ok_or("invalid node id")?;
     let owner_id = LeaseOwnerId::generate()?;
@@ -69,7 +68,7 @@ fn node_lease_renew_keeps_applied_control_ts_monotonic() -> TestResult {
     assert_eq!(renewed_next.applied_control_ts, 700);
     assert_eq!(renewed_next.oldest_active_start_ts, 0);
 
-    let now_ms = tso_physical_ms(client.tso().await?);
+    let now_ms = client.begin(None).await?.start_ts().physical_ms;
     let stored = catalog
       .get_node_lease(node_id.get(), budget)
       .await?

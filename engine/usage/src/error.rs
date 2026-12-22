@@ -1,13 +1,14 @@
 //! Structured errors raised by raw usage accumulation and persistence.
 
 use core::result;
+use std::io;
 
 use anydb_base::{
   Error as BaseError, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR,
-  SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
-  TimeoutKind,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_QUERY_CANCELED,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
@@ -19,9 +20,9 @@ pub enum Error {
   /// A base-layer failure forwarded unchanged.
   #[error(transparent)]
   Base(#[from] BaseError),
-  /// A TiKV client failure forwarded without losing its kind.
+  /// A KV storage failure forwarded without losing its kind.
   #[error(transparent)]
-  Kv(#[from] KvError),
+  Kv(#[from] KvErr),
   /// The worker-to-Infra usage ring is closed.
   #[error("usage channel is closed")]
   ChannelClosed,
@@ -69,7 +70,7 @@ impl Error {
   pub const fn sqlstate(&self) -> &'static str {
     match self {
       Self::Base(inner) => inner.sqlstate(),
-      Self::Kv(inner) => inner.sqlstate(),
+      Self::Kv(inner) => kv_err_sqlstate(inner),
       Self::Timeout(kind) => kind.sqlstate(),
       Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::Conflict { .. } => SQLSTATE_SERIALIZATION_FAILURE,
@@ -84,7 +85,7 @@ impl Error {
   #[must_use]
   pub fn is_retryable(&self) -> bool {
     match self {
-      Self::Kv(inner) => inner.is_retryable(),
+      Self::Kv(inner) => kv_err_is_retryable(inner),
       Self::Conflict { .. } | Self::Full => true,
       Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
       Self::Base(_)
@@ -105,9 +106,52 @@ impl Error {
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
       Self::Timeout(kind) => Some(*kind),
-      Self::Kv(inner) => inner.timeout_kind(),
+      Self::Kv(inner) => kv_err_timeout_kind(inner),
       Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       _ => None,
+    }
+  }
+}
+
+const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
+  match err {
+    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
+    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
+    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
+    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
+    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
+    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) => SQLSTATE_IO_ERROR,
+  }
+}
+
+const fn kv_err_is_retryable(err: &KvErr) -> bool {
+  matches!(
+    err,
+    KvErr::Conflict
+      | KvErr::KeyLocked
+      | KvErr::KeyNotFound
+      | KvErr::StaleEpoch { .. }
+      | KvErr::Unavailable(_)
+  )
+}
+
+const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
+  match err {
+    KvErr::LockTimeout => Some(TimeoutKind::Lock),
+    _ => None,
+  }
+}
+
+fn kv_err_to_base(err: KvErr) -> BaseError {
+  match err {
+    KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {
+      BaseError::Conflict
+    }
+    KvErr::LockTimeout => BaseError::Timeout(TimeoutKind::Lock),
+    KvErr::KeyTooLarge | KvErr::InvalidRange => BaseError::KeyRange("invalid kv key or range"),
+    KvErr::StaleEpoch { .. } => BaseError::Io(io::Error::other("stale storage epoch")),
+    KvErr::Unavailable(msg) | KvErr::Internal(msg) => {
+      BaseError::Io(io::Error::other(msg.into_string()))
     }
   }
 }
@@ -116,7 +160,7 @@ impl From<Error> for BaseError {
   fn from(error: Error) -> Self {
     match error {
       Error::Base(error) => error,
-      Error::Kv(error) => error.into(),
+      Error::Kv(error) => kv_err_to_base(error),
       Error::Timeout(kind) => Self::Timeout(kind),
       Error::Canceled => Self::Canceled,
       Error::Conflict { .. } => Self::Conflict,

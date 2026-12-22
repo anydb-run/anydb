@@ -4,13 +4,14 @@ mod support;
 
 use std::time::Duration;
 
-use anydb::cluster::{EmbedCancelListener, EmbedNotifyListener};
 use anydb_base::TimeoutBudget;
+use anydb_pg_engine::cluster::{EmbedCancelListener, EmbedNotifyListener};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
 use anydb_runtime_mock::MockCdcFeed;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};
-use hio::{join, time::sleep};
+use hio::join;
+use hio_exec::sleep;
 use support::{NodeSet, exec, on_test_stack, scalar};
 
 /// Opens one superuser session for administrative statements.

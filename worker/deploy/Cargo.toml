@@ -18,6 +18,7 @@ anydb_cron_spi.workspace = true
 anydb_obj_api.workspace = true
 anydb_worker_spi.workspace = true
 crc32fast.workspace = true
+cron_tick.workspace = true
 ihash.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sonic-rs.workspace = true

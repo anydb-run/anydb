@@ -1,6 +1,3 @@
-/// Empty sentinel of a flat hash table slot and of an intrusive row chain.
-const FLAT_EMPTY: u32 = u32::MAX;
-
 /// Compact 8-byte open-addressing slot embedding the 32-bit hash tag inline.
 #[derive(Clone, Copy)]
 struct FlatSlot {
@@ -10,7 +7,7 @@ struct FlatSlot {
 
 const EMPTY_SLOT: FlatSlot = FlatSlot {
   tag: 0,
-  head: FLAT_EMPTY,
+  head: EMPTY_CHAIN,
 };
 
 /// Open-addressing build table with inline hash tags and intrusive row chains.
@@ -68,34 +65,37 @@ impl FlatHashTable {
 
   /// Appends one batch of build rows, linking every non-null hash via head insertion.
   #[doc(hidden)]
-  pub fn push_many(&mut self, hash_li: &[Option<u64>]) {
+  pub fn push_many(&mut self, hash_li: &[Option<u64>]) -> Result<()> {
+    // Reserve the sentinel for empty links. Reject the entire batch before mutation.
+    if hash_li.len() > EMPTY_CHAIN as usize - self.next_li.len() {
+      return Err(Error::WorkMemExceeded);
+    }
     if self.slot_li.is_empty() {
       *self = Self::new(hash_li.len());
     }
     self.next_li.reserve(hash_li.len());
     for hash in hash_li {
       let Some(hash) = *hash else {
-        self.next_li.push(FLAT_EMPTY);
+        self.next_li.push(EMPTY_CHAIN);
         continue;
       };
+      let row = self.next_li.len() as u32;
       let tag = hash as u32;
       let mut slot = (tag as usize) & self.mask;
       loop {
         let entry = self.slot_li[slot];
-        if entry.head == FLAT_EMPTY {
-          if self.slot_cnt.saturating_add(1).saturating_mul(2) > self.slot_li.len() {
+        if entry.head == EMPTY_CHAIN {
+          if self.slot_cnt == self.slot_li.len() / 2 {
             self.grow();
             slot = (tag as usize) & self.mask;
             continue;
           }
-          let row = u32::try_from(self.next_li.len()).unwrap_or(FLAT_EMPTY - 1);
-          self.next_li.push(FLAT_EMPTY);
+          self.next_li.push(EMPTY_CHAIN);
           self.slot_li[slot] = FlatSlot { tag, head: row };
-          self.slot_cnt = self.slot_cnt.saturating_add(1);
+          self.slot_cnt += 1;
           break;
         }
         if entry.tag == tag {
-          let row = u32::try_from(self.next_li.len()).unwrap_or(FLAT_EMPTY - 1);
           self.next_li.push(entry.head);
           self.slot_li[slot].head = row;
           break;
@@ -103,6 +103,7 @@ impl FlatHashTable {
         slot = (slot + 1) & self.mask;
       }
     }
+    Ok(())
   }
 
   /// Returns the first build row of one hash chain in a single slot read.
@@ -115,7 +116,7 @@ impl FlatHashTable {
     let mut slot = (tag as usize) & self.mask;
     loop {
       let entry = self.slot_li[slot];
-      if entry.head == FLAT_EMPTY {
+      if entry.head == EMPTY_CHAIN {
         return None;
       }
       if entry.tag == tag {
@@ -127,11 +128,7 @@ impl FlatHashTable {
 
   #[inline]
   fn next(&self, row: u32) -> u32 {
-    self
-      .next_li
-      .get(row as usize)
-      .copied()
-      .unwrap_or(FLAT_EMPTY)
+    self.next_li[row as usize]
   }
 
   /// Retained bytes of the inline slot array and chain links.
@@ -203,15 +200,15 @@ impl FlatHashTable {
     self.mask = cap - 1;
     self.slot_cnt = 0;
     for entry in old_slot_li {
-      if entry.head == FLAT_EMPTY {
+      if entry.head == EMPTY_CHAIN {
         continue;
       }
       let mut slot = (entry.tag as usize) & self.mask;
-      while self.slot_li[slot].head != FLAT_EMPTY {
+      while self.slot_li[slot].head != EMPTY_CHAIN {
         slot = (slot + 1) & self.mask;
       }
       self.slot_li[slot] = entry;
-      self.slot_cnt = self.slot_cnt.saturating_add(1);
+      self.slot_cnt += 1;
     }
   }
 }

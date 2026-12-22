@@ -2,9 +2,9 @@
 
 use core::future::Future;
 
-use anydb_cluster_hash::{NodeId, NodeRing, ShardId, bucket_in};
 use anydb_cluster_topo::{MemberState, OverrideReason, OwnerOverride, TopoDelta, TopoOp, TopoView};
 use anydb_obj_api::Epoch;
+use memento_hash::{NodeId, NodeRing, ShardId, bucket_in};
 
 use crate::error::{RouteErr, RouteResult};
 

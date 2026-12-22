@@ -5,10 +5,8 @@ use std::time::Duration;
 use anydb_worker_spi::{
   FetchHost, HeaderItem, WorkerErr, WorkerMethod, WorkerReq, WorkerRes, WorkerResult,
 };
-use hio::{
-  buf::LocalBuf,
-  req::{Client, ClientBuilder},
-};
+use hio::req::{Client, ClientBuilder};
+use hio_buf::LocalBuf;
 use hio_req::{ReqError, parse_url};
 
 use crate::egress::EgressPolicy;

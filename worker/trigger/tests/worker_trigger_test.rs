@@ -1,13 +1,14 @@
 use std::{cell::RefCell, mem::size_of, rc::Rc};
 
 use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{HlcTs, KeyRange, KvStore, KvTxn};
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use anydb_worker_host::{ERROR_KEY_PREFIX, KvErrorSink};
 use anydb_worker_spi::{FnPath, TriggerEvent, TriggerOutcome, TriggerSource};
 use anydb_worker_trigger::{
   KvTriggerOutbox, OutboxItem, RuleRouter, TriggerDispatcher, TriggerErr, TriggerOutbox,
   TriggerRule, WorkerInvoker,
 };
+use hlc_clock::HlcTs;
 
 type SeenEventLi = Rc<RefCell<Vec<(String, Vec<u64>)>>>;
 

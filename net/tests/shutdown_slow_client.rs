@@ -13,14 +13,13 @@ use anydb_engine_spi::{
   DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome,
   ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_net::{CoreCfg, CoreHook, CoreServer, ListenerCfg, NetListener, Shutdown};
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core, spawn_local,
-  sync::AbortToken,
-  tcp::TcpStream,
-  time::{sleep, timeout},
-};
+use anydb_net::{CoreHook, CoreServer, NetListener, Shutdown};
+use hio::{current_net_core, spawn_local, tcp::TcpStream};
+use hio_buf::WriteRentExt;
+use hio_conn::{CoreCfg, ListenerCfg};
+use hio_exec::{sleep, timeout};
+use hio_sync::AbortToken;
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 /// Parked connections the drain must dispatch concurrently.
 const CNT: usize = 8;

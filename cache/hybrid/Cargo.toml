@@ -14,11 +14,11 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-anydb_cache_disk.workspace = true
-anydb_cache_mem.workspace = true
 anydb_obj_api.workspace = true
+hio = { workspace = true, features = ["cache", "fs"] }
+hio_cache = "0.1.0"
 ihash.workspace = true
-thiserror.workspace = true
+tinylfu = "0.1.0"
 
 [dev-dependencies]
-hio.workspace = true
+hio_exec = "0.2.3"

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> Catalog<B> {
+impl<B: KvStore> Catalog<B> {
   /// Writes one cross-node cancel signal into the owning node's prefix.
   pub async fn put_cancel_signal(
     &self,

@@ -1,20 +1,19 @@
 //! Durable auto-increment watermark stores.
 //!
-//! [`TiKvAutoIdStore`] runs an optimistic read/prewrite/commit loop directly on
+//! [`KvAutoIdStore`] runs an optimistic read/mutate/commit loop directly on
 //! `SYS_AUTOID`, so a batch reservation never leaves the storage layer. The
-//! commit itself is delegated to the single catalog transaction kernel, which
-//! owns 1PC selection, `already_committed` detection and phase-two safety.
+//! commit itself is delegated to the shared catalog transaction kernel.
 
 use core::future::Future;
 use std::time::Instant;
 
-use anydb_base::{TimeoutBudget, cas_backoff_wait, phys_extent_step_for};
+use anydb_base::{Error as BaseError, TimeoutBudget, cas_backoff_wait, phys_extent_step_for};
 use anydb_catalog::{
-  autoid_db_end, autoid_db_prefix, autoid_key, autoid_org_end, autoid_org_prefix, autoid_table_end,
-  autoid_table_prefix, commit_mutation_li_at, is_cas_conflict,
+  CatalogMutation, Error as CatalogError, autoid_db_end, autoid_db_prefix, autoid_key,
+  autoid_org_end, autoid_org_prefix, autoid_table_end, autoid_table_prefix, commit_txn_mutations,
+  hlc_to_tso_u64, is_cas_conflict,
 };
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn, WriteCond};
 
 use crate::{
   cache::AutoIdSlot,
@@ -25,9 +24,7 @@ use crate::{
 /// Conditional-update attempts before a watermark conflict is reported.
 const MAX_CAS_ROUND: u32 = 16;
 /// Rows deleted by one org or database purge transaction.
-const PURGE_SCAN_LIMIT: u32 = 256;
-/// Metrics label of an internal auto-increment request.
-const REQUEST_SOURCE: &str = "internal_autoid";
+const PURGE_SCAN_LIMIT: usize = 256;
 
 /// One reservation request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,9 +67,9 @@ pub trait AutoIdStore {
   /// Reserves identifiers under the caller statement budget and returns
   /// `(start, end, commit_ts)`.
   ///
-  /// MVCC-backed stores return the committed TSO so delayed CDC invalidations
-  /// from older commits cannot evict a newer reserved window. Non-MVCC stores
-  /// return `0`.
+  /// MVCC-backed stores return the committed timestamp so delayed CDC
+  /// invalidations from older commits cannot evict a newer reserved window.
+  /// Non-MVCC stores return `0`.
   fn fetch_add(
     &self,
     req: FetchReq,
@@ -157,23 +154,23 @@ pub trait AutoIdStore {
   ) -> impl Future<Output = Result<()>> + '_;
 }
 
-/// TiKV-backed watermark store running directly on `SYS_AUTOID`.
+/// Storage-backed watermark store running directly on `SYS_AUTOID`.
 ///
-/// The store owns one cloneable client handle instead of borrowing a shared
-/// reference, matching `TiKvUsageStore`.
-pub struct TiKvAutoIdStore<B: KvClient> {
+/// The store owns one cloneable [`KvStore`] handle instead of borrowing a shared
+/// reference, matching `KvUsageStore`.
+pub struct KvAutoIdStore<B: KvStore> {
   client: B,
 }
 
-impl<B: KvClient> TiKvAutoIdStore<B> {
-  /// Binds the store to one owned transaction client.
+impl<B: KvStore> KvAutoIdStore<B> {
+  /// Binds the store to one owned storage backend.
   #[inline]
   pub fn new(client: B) -> Self {
     Self { client }
   }
 }
 
-impl<B: KvClient> TiKvAutoIdStore<B> {
+impl<B: KvStore> KvAutoIdStore<B> {
   /// Key of the reset marker row sharing one sequence's object prefix.
   fn reset_marker_key(key: AutoIdKey) -> Vec<u8> {
     autoid_key(
@@ -185,75 +182,54 @@ impl<B: KvClient> TiKvAutoIdStore<B> {
     )
   }
 
-  /// Reads one watermark at `start_ts`.
-  async fn read(&self, key: &[u8], start_ts: u64, budget: TimeoutBudget) -> Result<Option<i64>> {
-    let value_li = self
-      .client
-      .get(GetReq {
-        key_li: vec![key.to_vec()],
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(REQUEST_SOURCE.into()),
-      })
-      .await?;
-    match value_li.first().and_then(|value| value.as_deref()) {
-      Some(raw) => Ok(Some(decode_watermark(raw)?)),
+  /// Reads one watermark inside an open transaction.
+  async fn read_txn(txn: &B::Txn, key: &[u8], budget: TimeoutBudget) -> Result<Option<i64>> {
+    let deadline = budget_deadline(budget)?;
+    let raw = txn
+      .get(key, deadline)
+      .await
+      .map_err(|err| map_kv_timeout(err, budget))?;
+    match raw.as_deref() {
+      Some(bytes) => Ok(Some(decode_watermark(bytes)?)),
       None => Ok(None),
     }
-  }
-
-  /// Prewrites and commits one mutation at an existing snapshot through the
-  /// shared transaction kernel and returns its commit timestamp.
-  async fn mutate(
-    &self,
-    start_ts: u64,
-    mutation_li: Vec<MutationEntry>,
-    primary: &[u8],
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
-    let commit_ts = commit_mutation_li_at(
-      &self.client,
-      start_ts,
-      mutation_li,
-      primary,
-      budget,
-      REQUEST_SOURCE,
-    )
-    .await?;
-    Ok(commit_ts)
   }
 
   /// Deletes every watermark of one half-open key range.
   async fn purge_range(&self, begin: Vec<u8>, end: Vec<u8>, budget: TimeoutBudget) -> Result<()> {
     let mut attempt = 0_u32;
     loop {
-      check_budget(&budget)?;
-      let ts = self.client.tso().await?;
-      let pair_li = self
+      let deadline = budget_deadline(budget)?;
+      let txn = self
         .client
-        .scan(ScanReq {
-          begin: begin.clone(),
-          end: end.clone(),
-          limit: PURGE_SCAN_LIMIT,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: REQUEST_SOURCE.into(),
-          budget,
-          now: Instant::now(),
-        })
-        .await?;
-      let Some(primary) = pair_li.first().map(|(key, _)| key.clone()) else {
-        return Ok(());
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_timeout(err, budget))?;
+      let pair_li = match txn
+        .scan(
+          &KeyRange::forward(begin.clone(), end.clone(), PURGE_SCAN_LIMIT),
+          deadline,
+        )
+        .await
+      {
+        Ok(pair_li) => pair_li,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(map_kv_timeout(err, budget));
+        }
       };
-      let mutation_li: Vec<MutationEntry> = pair_li
+      if pair_li.is_empty() {
+        let _ = txn.rollback().await;
+        return Ok(());
+      }
+      let mutation_li: Vec<CatalogMutation> = pair_li
         .iter()
-        .map(|(key, _)| MutationEntry::delete(key))
+        .map(|pair| CatalogMutation::delete(&pair.key))
         .collect();
-      match self.mutate(ts, mutation_li, &primary, budget).await {
+      match commit_txn_mutations(&self.client, txn, mutation_li, budget)
+        .await
+        .map_err(|err| map_catalog_err(err, budget))
+      {
         Ok(_commit_ts) => attempt = 0,
         Err(err) if is_auto_conflict(&err) => {
           attempt = attempt.saturating_add(1);
@@ -270,7 +246,7 @@ impl<B: KvClient> TiKvAutoIdStore<B> {
   }
 }
 
-impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
+impl<B: KvStore> AutoIdStore for KvAutoIdStore<B> {
   async fn fetch_add(&self, req: FetchReq, budget: TimeoutBudget) -> Result<(i64, i64, u64)> {
     if req.step == 0 {
       return Err(AutoIdErr::BadCount { count: 0 });
@@ -291,29 +267,41 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     );
     let floor = req.first.saturating_sub(1);
     for attempt in 0..MAX_CAS_ROUND {
-      check_budget(&budget)?;
-      let start_ts = self.client.tso().await?;
-      let seen = self.read(&raw_key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self
+        .client
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_timeout(err, budget))?;
+      let seen = match Self::read_txn(&txn, &raw_key, budget).await {
+        Ok(seen) => seen,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
       let current = seen.unwrap_or(floor).max(floor);
       // All-or-nothing: never advance the durable watermark to `type_max` when
       // fewer than `min_count` identifiers remain, or the final values would be
       // burned for every other core and node.
       if req.type_max.saturating_sub(current) < min_count {
+        let _ = txn.rollback().await;
         return Err(AutoIdErr::Overflow { max: req.type_max });
       }
       let end = current.saturating_add(step).min(req.type_max);
       if end <= current {
+        let _ = txn.rollback().await;
         return Err(AutoIdErr::Overflow { max: req.type_max });
       }
-      let assertion = if seen.is_some() {
-        Assertion::Exist
+      let cond = if seen.is_some() {
+        WriteCond::IfPresent
       } else {
-        Assertion::NotExist
+        WriteCond::IfAbsent
       };
-      let mutation = MutationEntry::put(&raw_key, &end.to_be_bytes()).with_assertion(assertion);
-      match self
-        .mutate(start_ts, vec![mutation], &raw_key, budget)
+      let mutation = CatalogMutation::put(&raw_key, &end.to_be_bytes()).with_cond(cond);
+      match commit_txn_mutations(&self.client, txn, vec![mutation], budget)
         .await
+        .map_err(|err| map_catalog_err(err, budget))
       {
         Ok(commit_ts) => return Ok((current + 1, end, commit_ts)),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
@@ -338,26 +326,37 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     let floor = first.saturating_sub(1);
     for attempt in 0..MAX_CAS_ROUND {
-      check_budget(&budget)?;
-      let start_ts = self.client.tso().await?;
-      let seen = self.read(&raw_key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self
+        .client
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_timeout(err, budget))?;
+      let seen = match Self::read_txn(&txn, &raw_key, budget).await {
+        Ok(seen) => seen,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
       let current = seen.unwrap_or(floor).max(floor);
       let used = u64::try_from(current.saturating_sub(floor).max(0)).unwrap_or(u64::MAX);
       let step = phys_extent_step_for(used);
       if type_max.saturating_sub(current) < step {
         // Never emit a partial extent: every persisted extent must keep a valid length.
+        let _ = txn.rollback().await;
         return Err(AutoIdErr::Overflow { max: type_max });
       }
       let end = current.saturating_add(step);
-      let assertion = if seen.is_some() {
-        Assertion::Exist
+      let cond = if seen.is_some() {
+        WriteCond::IfPresent
       } else {
-        Assertion::NotExist
+        WriteCond::IfAbsent
       };
-      let mutation = MutationEntry::put(&raw_key, &end.to_be_bytes()).with_assertion(assertion);
-      match self
-        .mutate(start_ts, vec![mutation], &raw_key, budget)
+      let mutation = CatalogMutation::put(&raw_key, &end.to_be_bytes()).with_cond(cond);
+      match commit_txn_mutations(&self.client, txn, vec![mutation], budget)
         .await
+        .map_err(|err| map_catalog_err(err, budget))
       {
         Ok(commit_ts) => return Ok((current + 1, end, commit_ts)),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
@@ -384,23 +383,33 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     }
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     for attempt in 0..MAX_CAS_ROUND {
-      check_budget(&budget)?;
-      let start_ts = self.client.tso().await?;
-      let seen = self.read(&raw_key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self
+        .client
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_timeout(err, budget))?;
+      let seen = match Self::read_txn(&txn, &raw_key, budget).await {
+        Ok(seen) => seen,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
       let current = seen.unwrap_or(0);
       if current >= min_next_val {
+        let _ = txn.rollback().await;
         return Ok(current);
       }
-      let assertion = if seen.is_some() {
-        Assertion::Exist
+      let cond = if seen.is_some() {
+        WriteCond::IfPresent
       } else {
-        Assertion::NotExist
+        WriteCond::IfAbsent
       };
-      let mutation =
-        MutationEntry::put(&raw_key, &min_next_val.to_be_bytes()).with_assertion(assertion);
-      match self
-        .mutate(start_ts, vec![mutation], &raw_key, budget)
+      let mutation = CatalogMutation::put(&raw_key, &min_next_val.to_be_bytes()).with_cond(cond);
+      match commit_txn_mutations(&self.client, txn, vec![mutation], budget)
         .await
+        .map_err(|err| map_catalog_err(err, budget))
       {
         Ok(_commit_ts) => return Ok(min_next_val),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
@@ -440,19 +449,32 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     let marker_key = Self::reset_marker_key(key);
     for attempt in 0..MAX_CAS_ROUND {
-      check_budget(&budget)?;
-      let start_ts = self.client.tso().await?;
-      let seen = self.read(&raw_key, start_ts, budget).await?;
-      let assertion = if seen.is_some() {
-        Assertion::Exist
+      let deadline = budget_deadline(budget)?;
+      let txn = self
+        .client
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_timeout(err, budget))?;
+      let seen = match Self::read_txn(&txn, &raw_key, budget).await {
+        Ok(seen) => seen,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      let cond = if seen.is_some() {
+        WriteCond::IfPresent
       } else {
-        Assertion::NotExist
+        WriteCond::IfAbsent
       };
       let mutation_li = vec![
-        MutationEntry::put(&raw_key, &next_val.to_be_bytes()).with_assertion(assertion),
-        MutationEntry::put(&marker_key, &next_val.to_be_bytes()),
+        CatalogMutation::put(&raw_key, &next_val.to_be_bytes()).with_cond(cond),
+        CatalogMutation::put(&marker_key, &next_val.to_be_bytes()),
       ];
-      match self.mutate(start_ts, mutation_li, &raw_key, budget).await {
+      match commit_txn_mutations(&self.client, txn, mutation_li, budget)
+        .await
+        .map_err(|err| map_catalog_err(err, budget))
+      {
         Ok(_commit_ts) => return Ok(next_val),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
@@ -470,13 +492,20 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     let marker_key = Self::reset_marker_key(key);
     for attempt in 0..MAX_CAS_ROUND {
-      check_budget(&budget)?;
-      let start_ts = self.client.tso().await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self
+        .client
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_timeout(err, budget))?;
       let mutation_li = vec![
-        MutationEntry::delete(&raw_key),
-        MutationEntry::delete(&marker_key),
+        CatalogMutation::delete(&raw_key),
+        CatalogMutation::delete(&marker_key),
       ];
-      match self.mutate(start_ts, mutation_li, &raw_key, budget).await {
+      match commit_txn_mutations(&self.client, txn, mutation_li, budget)
+        .await
+        .map_err(|err| map_catalog_err(err, budget))
+      {
         Ok(_commit_ts) => return Ok(()),
         Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           backoff(attempt, budget).await?;
@@ -491,18 +520,29 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 
   async fn touch_reset_marker(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
-    check_budget(&budget)?;
+    let deadline = budget_deadline(budget)?;
     let marker_key = Self::reset_marker_key(key);
-    let start_ts = self.client.tso().await?;
-    let value = start_ts.to_be_bytes();
-    self
-      .mutate(
-        start_ts,
-        vec![MutationEntry::put(&marker_key, &value)],
-        &marker_key,
-        budget,
-      )
-      .await?;
+    let txn = self
+      .client
+      .begin(deadline)
+      .await
+      .map_err(|err| map_kv_timeout(err, budget))?;
+    let ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(map_catalog_err(err, budget));
+      }
+    };
+    let value = ts.to_be_bytes();
+    commit_txn_mutations(
+      &self.client,
+      txn,
+      vec![CatalogMutation::put(&marker_key, &value)],
+      budget,
+    )
+    .await
+    .map_err(|err| map_catalog_err(err, budget))?;
     Ok(())
   }
 
@@ -539,6 +579,33 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 }
 
+/// Rejects an already expired budget and projects its effective deadline.
+#[inline]
+fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
+  check_budget(&budget)?;
+  Ok(budget.effective_deadline())
+}
+
+/// Maps `KvErr::LockTimeout` onto the exact expired `TimeoutKind` when available.
+fn map_kv_timeout(err: KvErr, budget: TimeoutBudget) -> AutoIdErr {
+  if matches!(err, KvErr::LockTimeout)
+    && let Some(kind) = budget.expired_kind(Instant::now())
+  {
+    return AutoIdErr::Timeout(kind);
+  }
+  AutoIdErr::Kv(err)
+}
+
+/// Translates catalog transaction errors back onto [`AutoIdErr`].
+fn map_catalog_err(err: CatalogError, budget: TimeoutBudget) -> AutoIdErr {
+  match err {
+    CatalogError::Kv(kv) => map_kv_timeout(kv, budget),
+    CatalogError::Wire(BaseError::Timeout(kind)) => AutoIdErr::Timeout(kind),
+    CatalogError::CorruptValue => AutoIdErr::CorruptWatermark,
+    other => AutoIdErr::Kv(KvErr::Internal(other.to_string().into_boxed_str())),
+  }
+}
+
 /// Whether one failure means another writer won the watermark CAS.
 fn is_auto_conflict(err: &AutoIdErr) -> bool {
   match err {
@@ -549,9 +616,10 @@ fn is_auto_conflict(err: &AutoIdErr) -> bool {
 
 /// Sleeps one shared fully-jittered retry delay under the statement budget.
 async fn backoff(attempt: u32, budget: TimeoutBudget) -> Result<()> {
-  cas_backoff_wait(attempt, budget)
-    .await
-    .map_err(|err| AutoIdErr::Kv(err.into()))
+  cas_backoff_wait(attempt, budget).await.map_err(|err| match err {
+    BaseError::Timeout(kind) => AutoIdErr::Timeout(kind),
+    other => AutoIdErr::Kv(KvErr::Internal(other.to_string().into_boxed_str())),
+  })
 }
 
 /// Decodes one fixed-width big-endian watermark, rejecting trailing bytes.

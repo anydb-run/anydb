@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{SequenceCall, SequenceCallKind};
 use anydb_sql_dialect::SqlDialect;
 use ihash::HashMap;
@@ -66,13 +66,13 @@ struct Cursor {
 }
 
 /// Session sequence allocation and last-value state.
-pub struct SequenceState<B: KvClient = TiKvClient> {
+pub struct SequenceState<B: KvStore> {
   curr: HashMap<u64, i64>,
   cursor: HashMap<u64, Cursor>,
   auto_id: Option<Rc<AutoIdCache<B>>>,
 }
 
-impl<B: KvClient> Default for SequenceState<B> {
+impl<B: KvStore> Default for SequenceState<B> {
   fn default() -> Self {
     Self {
       curr: HashMap::default(),
@@ -82,7 +82,7 @@ impl<B: KvClient> Default for SequenceState<B> {
   }
 }
 
-impl<B: KvClient> fmt::Debug for SequenceState<B> {
+impl<B: KvStore> fmt::Debug for SequenceState<B> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SequenceState")
       .field("curr", &self.curr)
@@ -92,7 +92,7 @@ impl<B: KvClient> fmt::Debug for SequenceState<B> {
   }
 }
 
-impl<B: KvClient> SequenceState<B> {
+impl<B: KvStore> SequenceState<B> {
   /// Creates an empty session state.
   pub fn new() -> Self {
     Self::default()
@@ -220,7 +220,7 @@ fn map_distributed_tick(tick: i64, name: &str, meta: SequenceMeta) -> Result<i64
 }
 
 /// Sequence projection operator.
-pub struct SequenceExec<B: KvClient = TiKvClient> {
+pub struct SequenceExec<B: KvStore> {
   input: Box<PhysExec<B>>,
   out_ty: Vec<SqlType>,
   call_li: Vec<SequenceCall>,
@@ -265,7 +265,7 @@ impl TickCache {
   }
 }
 
-impl<B: KvClient> SequenceExec<B> {
+impl<B: KvStore> SequenceExec<B> {
   /// Creates the projection.
   pub fn new(
     input: Box<PhysExec<B>>,
@@ -473,7 +473,7 @@ fn sequence_key(org_id: OrgId, db_id: DatabaseId, name: &str) -> AutoIdKey {
   )
 }
 
-impl<B: KvClient> ExecutorMeta for SequenceExec<B> {
+impl<B: KvStore> ExecutorMeta for SequenceExec<B> {
   fn name(&self) -> &'static str {
     "Sequence"
   }

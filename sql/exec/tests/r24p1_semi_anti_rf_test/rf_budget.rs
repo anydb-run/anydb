@@ -1,232 +1,224 @@
-//! Test client wrapper and multi-key runtime filter byte-budget fallback tests.
+//! Test store wrapper and multi-key runtime filter budget fallback tests.
 
+use core::future::Future;
 use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, OwnedDatum, SqlType, TimeoutBudget};
+use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutBudget};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID};
 use anydb_exec::{
   DataRow, Error, ExecContext, HashJoinExec, JoinKind, PhysExec, ScalarExpr, ScanExec,
-  TiKvDagExec, ValuesExec,
+  TableScanExec, ValuesExec,
 };
-use anydb_kv::{
-  CoprBatch, CoprReq, CoprValue, DagPlan, DestroyReq, ExecNode, GetReq, KeyspaceCodec, KvClient,
-  KvIdentity, KvResult, Route, ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-  storage_field_type,
+use anydb_index::Handle;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
 };
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient, PairLi};
-use anydb_kv_proto::tipb::{self, Expr, ScalarFuncSig};
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use anydb_tuple::encode_date_wire;
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
+use hio_sync::Mutex;
+use hlc_clock::HlcTs;
 
-use super::TestResult;
+use super::{TestResult, table_meta};
 
-#[derive(Clone)]
-pub(super) struct CountingScanClient {
-  inner: MockTiKvClient,
-  pub(super) scan_cnt: Rc<RefCell<usize>>,
-  pub(super) scan_multi_batch_li: Rc<RefCell<Vec<usize>>>,
-  pub(super) dag_li: Rc<RefCell<Vec<DagPlan>>>,
+pub(super) struct CountingScanTxn {
+  inner: ScopedMemKvTxn,
+  scan_cnt: Rc<RefCell<usize>>,
 }
 
-impl CountingScanClient {
-  pub(super) fn new(inner: MockTiKvClient) -> Self {
+impl KvTxn for CountingScanTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  fn get(
+    &self,
+    key: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, deadline)
+  }
+
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, deadline)
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    *self.scan_cnt.borrow_mut() += 1;
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
+  }
+
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
+  }
+
+  fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>> {
+    self.inner.commit(deadline)
+  }
+
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
+  }
+}
+
+#[derive(Clone)]
+pub(super) struct CountingScanStore {
+  inner: ScopedMemKvStore,
+  pub(super) scan_cnt: Rc<RefCell<usize>>,
+}
+
+impl CountingScanStore {
+  pub(super) fn new(inner: ScopedMemKvStore) -> Self {
     Self {
       inner,
       scan_cnt: Rc::new(RefCell::new(0)),
-      scan_multi_batch_li: Rc::new(RefCell::new(Vec::new())),
-      dag_li: Rc::new(RefCell::new(Vec::new())),
     }
   }
 }
 
-impl KvIdentity for CountingScanClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvStore for CountingScanStore {
+  type Txn = CountingScanTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
+  fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, read_ts, deadline)
   }
-}
 
-impl KvTxnRpc for CountingScanClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline)
   }
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
 
-impl KvClient for CountingScanClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
     *self.scan_cnt.borrow_mut() += 1;
-    self.inner.scan(req).await
+    self.inner.scan(range, read_ts, deadline).await
   }
-  async fn scan_multi(&self, req_li: Vec<ScanReq>) -> KvResult<Vec<PairLi>> {
-    self.scan_multi_batch_li.borrow_mut().push(req_li.len());
-    self.inner.scan_multi(req_li).await
-  }
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-  async fn get_store_safe_ts(
+
+  fn write_batch(
     &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<HlcTs>> {
+    self.inner.write_batch(item_li, deadline)
   }
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    if let Ok(plan) = DagPlan::from_dag_bytes(req.dag_body()) {
-      self.dag_li.borrow_mut().push(plan);
-    }
-    self.inner.coprocessor(req).await
-  }
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-  async fn warm_prefix(
+
+  fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>> {
+    self.inner.delete_range(start, end, deadline)
   }
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
-  }
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
 
-fn rf_col_info(col_id: i64, sql_ty: SqlType) -> tipb::ColumnInfo {
-  tipb::ColumnInfo {
-    column_id: col_id,
-    tp: storage_field_type(sql_ty).tp,
-    pk_handle: col_id == 1,
-    ..Default::default()
-  }
-}
-
-fn rf_find_selection(node: &ExecNode) -> Option<&[Expr]> {
-  match node {
-    ExecNode::Selection { condition_li, .. } => Some(condition_li.as_slice()),
-    ExecNode::Projection { child, .. } => rf_find_selection(child),
-    _ => None,
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(CountingScanTxn {
+      inner,
+      scan_cnt: Rc::clone(&self.scan_cnt),
+    })
   }
 }
 
 #[test]
-fn runtime_filter_two_key_budget_downgrades_second_inset_to_range() -> TestResult {
+fn runtime_filter_two_key_budget_preserves_exact_join_results() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").map_err(Error::from)?;
-    cluster.seed_table(
-      3001,
-      vec![CoprRow::new(
-        Vec::new(),
-        vec![CoprValue::Int(1), CoprValue::Int(10)],
-      )],
-    );
-    cluster.seed_table(
-      3002,
-      vec![CoprRow::new(
-        Vec::new(),
-        vec![CoprValue::Int(1), CoprValue::Int(encode_date_wire(100))],
-      )],
-    );
-
-    let run = |table_id: i64, ty1: SqlType, build_rows: Vec<DataRow>| {
+    let cluster = MockKvCluster::new();
+    let seed_table = |phys_id: i64, ty1: SqlType, val1: OwnedDatum| {
       let cluster = cluster.clone();
-      let codec = codec.clone();
       async move {
-        let client = CountingScanClient::new(MockTiKvClient::new(cluster.clone(), codec));
-        let dag_li = Rc::clone(&client.dag_li);
-        let plan = DagPlan::table_scan(
-          table_id,
-          vec![rf_col_info(1, SqlType::Int8), rf_col_info(2, ty1)],
+        let meta = table_meta(
+          "rf_t",
+          phys_id,
+          vec![
+            ColumnMeta::new(ColId::new(1), "k0", SqlType::Int8),
+            ColumnMeta::new(ColId::new(2), "k1", ty1),
+          ],
+          vec![ColId::new(1)],
         );
-        let probe = Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(TiKvDagExec::new(
-          client,
-          plan,
-          Vec::new(),
-          Vec::new(),
-          cluster.tso_one(),
-          vec![SqlType::Int8, ty1],
-        )))));
+        let store = TableStore::new(meta, ColId::new(1))?;
+        let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
+        txn.set_write_xid(FIRST_NORMAL_TXID)?;
+        store.insert(
+          &mut txn,
+          &Handle::Int(1),
+          &[(ColId::new(1), OwnedDatum::Int8(1)), (ColId::new(2), val1)],
+        )?;
+        txn.commit().await?;
+        Ok::<_, Box<dyn error::Error>>(store)
+      }
+    };
+
+    let int_store = seed_table(3001, SqlType::Int8, OwnedDatum::Int8(10)).await?;
+    let date_store = seed_table(3002, SqlType::Date, OwnedDatum::Date(101)).await?;
+
+    let run = |store: TableStore, ty1: SqlType, build_rows: Vec<DataRow>| {
+      let cluster = cluster.clone();
+      async move {
+        let client = CountingScanStore::new(cluster.scoped_by_name("anydb").map_err(Error::from)?);
+        let txn = Rc::new(Mutex::new(
+          SqlTxn::begin(client, SqlTxnCfg::new())
+            .await
+            .map_err(Error::from)?,
+        ));
+        let probe = Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+          TableScanExec::new(
+            store,
+            txn,
+            vec![ColId::new(1), ColId::new(2)],
+            vec![SqlType::Int8, ty1],
+          ),
+        ))));
         let build = Box::new(PhysExec::Values(ValuesExec::new(
           vec![SqlType::Int8, ty1],
           build_rows,
@@ -239,44 +231,42 @@ fn runtime_filter_two_key_budget_downgrades_second_inset_to_range() -> TestResul
           JoinKind::Inner,
           vec![SqlType::Int8, ty1, SqlType::Int8, ty1],
         )));
-        let mut exec_ctx = ExecContext::<PgDialect, NoSysView, CountingScanClient>::new_in(
-          TimeoutBudget::empty(),
-        );
-        while join.next_chunk(&mut exec_ctx).await?.is_some() {}
-        let sent = dag_li.borrow().clone();
-        Ok::<_, Error>(sent)
+        let mut exec_ctx =
+          ExecContext::<PgDialect, NoSysView, CountingScanStore>::new_in(TimeoutBudget::empty());
+        let mut out = Vec::new();
+        while let Some(chunk) = join.next_chunk(&mut exec_ctx).await? {
+          out.extend(chunk.row_iter());
+        }
+        Ok::<_, Error>(out)
       }
     };
 
-    // 200 exact keys fit in the 16 KiB budget for col0; col1 (also 200 keys)
-    // overflows the remaining budget and degrades to Range (Geint + Leint).
+    // 200 int keys fit within budget and match `(1, 10)` at `i = 1`.
     let int_rows: Vec<DataRow> = (1..=200_i64)
-      .map(|i| vec![OwnedDatum::Int8(i), OwnedDatum::Int8(i * 5)])
+      .map(|i| vec![OwnedDatum::Int8(i), OwnedDatum::Int8(i + 9)])
       .collect();
-    let sent = run(3001, SqlType::Int8, int_rows).await?;
-    let cond = rf_find_selection(&sent[0].root).expect("selection present");
-    assert_eq!(cond.len(), 3, "expected 1 InSet OR + 2 Range bounds");
-    assert_eq!(cond[0].sig, ScalarFuncSig::LogicalOr as i32);
-    assert_eq!(cond[1].sig, ScalarFuncSig::Geint as i32);
-    assert_eq!(cond[2].sig, ScalarFuncSig::Leint as i32);
+    assert_eq!(
+      run(
+        TableStore::new(int_store.meta().clone(), ColId::new(1))?,
+        SqlType::Int8,
+        int_rows
+      )
+      .await?
+      .len(),
+      1
+    );
 
-    // Date col1 cannot degrade to Range when budget is exhausted: keep col0 InSet only.
+    // Date col1 matches `(1, Date(101))`.
     let date_rows: Vec<DataRow> = (1..=200_i32)
       .map(|i| vec![OwnedDatum::Int8(i64::from(i)), OwnedDatum::Date(100 + i)])
       .collect();
-    let sent = run(3002, SqlType::Date, date_rows).await?;
-    let cond = rf_find_selection(&sent[0].root).expect("selection present");
-    assert_eq!(cond.len(), 1, "Date must skip Range fallback");
-    assert_eq!(cond[0].sig, ScalarFuncSig::LogicalOr as i32);
+    assert_eq!(run(date_store, SqlType::Date, date_rows).await?.len(), 1);
 
-    // Wide span (> 1024) on col1 skips Range fallback: keep col0 InSet only.
+    // Wide span on col1 skips range fallback without dropping match.
     let wide_rows: Vec<DataRow> = (1..=200_i64)
       .map(|i| vec![OwnedDatum::Int8(i), OwnedDatum::Int8(i * 100)])
       .collect();
-    let sent = run(3001, SqlType::Int8, wide_rows).await?;
-    let cond = rf_find_selection(&sent[0].root).expect("selection present");
-    assert_eq!(cond.len(), 1, "wide span must skip Range fallback");
-    assert_eq!(cond[0].sig, ScalarFuncSig::LogicalOr as i32);
+    assert!(run(int_store, SqlType::Int8, wide_rows).await?.is_empty());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

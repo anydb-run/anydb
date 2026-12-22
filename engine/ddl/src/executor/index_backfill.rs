@@ -1,4 +1,4 @@
-//! Concurrent region scan, local external merge sort and bulk import of one
+//! Concurrent table scan, local external merge sort and bulk import of one
 //! B-tree index backfill.
 
 use core::{
@@ -8,26 +8,30 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{ColId, Error as BaseError, TimeoutBudget, TimeoutKind, next_key};
+use anydb_base::{ColId, Error as BaseError, KeyspaceId, TimeoutBudget, TimeoutKind, next_key};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
-  Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch,
+  Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch_txn,
 };
-use anydb_kv::{GcPd, GetReq, KvClient, KvError, ReadMode, ScanReq};
+use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn};
 use anydb_store::TableStore;
+use anydb_tuple::RowKeyAad;
 use hio::maybe_yield;
 use hio_sync::AbortToken;
+use hlc_clock::HlcTs;
 
 use super::{
-  BACKFILL_BUSY_THRESHOLD_MS, BackfillRange, CheckpointCadence, DdlCall, DdlExecutor,
+  BackfillRange, CheckpointCadence, DdlCall, DdlExecutor,
   backfill_sort::{BackfillSorter, SortEntry, SortError, SortedEntryStream},
   decode_projected,
+  index::cleanup_budget,
   index_build::{BackfillCtx, BackfillRun},
   is_retryable_write,
   safepoint::BackfillBarrier,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  gc::SafePointPlane,
   job::{DdlJob, JobCheckpoint, TableLease},
 };
 
@@ -41,8 +45,9 @@ const CHUNK_RETRY_MAX: u8 = 8;
 const ABORT_CHECK_STRIDE: usize = 64;
 
 /// Borrowed inputs of one main-table page scan.
-struct ScanCtx<'a, B: KvClient> {
+struct ScanCtx<'a, B: KvStore> {
   backend: &'a B,
+  keyspace_id: KeyspaceId,
   store: &'a TableStore,
   index: &'a IndexMeta,
   spec: &'a IndexSpec,
@@ -51,24 +56,24 @@ struct ScanCtx<'a, B: KvClient> {
   abort: &'a AbortToken,
 }
 
-impl<B: KvClient> Clone for ScanCtx<'_, B> {
+impl<B: KvStore> Clone for ScanCtx<'_, B> {
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl<B: KvClient> Copy for ScanCtx<'_, B> {}
+impl<B: KvStore> Copy for ScanCtx<'_, B> {}
 
 /// One range page request.
 struct PageReq {
-  ts: u64,
+  ts: HlcTs,
   begin: Vec<u8>,
   end: Vec<u8>,
   limit: u32,
 }
 
-/// Mutable progress of one import pass: the PD barrier.
-struct ImportState<'a, 'b, P: GcPd> {
+/// Mutable progress of one import pass: the safe-point barrier.
+struct ImportState<'a, 'b, P: SafePointPlane> {
   barrier: Option<&'a mut BackfillBarrier<'b, P>>,
 }
 
@@ -81,7 +86,7 @@ struct PageResult {
   last_key: Option<Vec<u8>>,
 }
 
-/// Cursor state of one region-aligned scan range.
+/// Cursor state of one scan range.
 struct RangeState {
   cursor: Vec<u8>,
   end: Vec<u8>,
@@ -89,10 +94,10 @@ struct RangeState {
 }
 
 /// Inputs of one concurrent scan group.
-struct GroupReq<'a, 'b, 'c, 'd, B: KvClient, P: GcPd> {
+struct GroupReq<'a, 'b, 'c, 'd, B: KvStore, P: SafePointPlane> {
   ctx: &'a BackfillCtx<'b>,
   range_li: &'a [BackfillRange],
-  ts: u64,
+  ts: HlcTs,
   batch: u32,
   budget: TimeoutBudget,
   abort: &'a AbortToken,
@@ -108,15 +113,15 @@ struct GroupScan {
   max_key: Option<Vec<u8>>,
 }
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Backfills every row of one table into one index.
   ///
-  /// The main table is scanned concurrently along region ranges, the produced
+  /// The main table is scanned concurrently along span chunks, the produced
   /// index entries are sorted locally (spilling to temporary runs when needed)
   /// and the sorted result is imported in bulk. Duplicate keys are detected in
-  /// the sort, while strict unique keys still carry `Assertion::NotExist` so a
+  /// the sort, while strict unique keys carry `WriteCond::IfAbsent` so a
   /// concurrent or resumed writer can never silently overwrite another value.
-  pub(super) async fn backfill_index<P: GcPd>(
+  pub(super) async fn backfill_index<P: SafePointPlane>(
     &self,
     ctx: BackfillCtx<'_>,
     job: &mut DdlJob,
@@ -127,15 +132,20 @@ impl<B: KvClient> DdlExecutor<B> {
       batch,
       budget,
       abort,
-      pd,
+      safe_point,
     } = run;
-    // One snapshot timestamp protects every paginated read; the optional PD
-    // barrier pins history at that timestamp until the build finishes.
-    let read_ts = self.backend().tso().await?;
-    let mut barrier = match pd {
-      Some(pd) => {
+    // One snapshot timestamp protects every paginated read; the optional barrier
+    // pins history at that timestamp until the build finishes.
+    let deadline = budget_deadline(budget)?;
+    let probe = self.backend().begin(deadline).await?;
+    let read_hlc = probe.start_ts();
+    let read_ts = hlc_to_tso_u64(read_hlc);
+    let _ = probe.rollback().await;
+    let read_ts = read_ts?;
+    let mut barrier = match safe_point {
+      Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(pd, self.backend().keyspace(), read_ts, nonce).await?)
+        Some(BackfillBarrier::arm(safe_point, self.keyspace(), read_ts, nonce)?)
       }
       None => None,
     };
@@ -162,14 +172,14 @@ impl<B: KvClient> DdlExecutor<B> {
           return Err(Error::Timeout(kind));
         }
         if let Some(barrier) = barrier.as_mut() {
-          barrier.renew_if_due().await?;
+          barrier.renew_if_due()?;
         }
         let mut sorter = BackfillSorter::new(sort_byte);
         let group_scan = self
           .scan_group(GroupReq {
             ctx: &ctx,
             range_li: group,
-            ts: read_ts,
+            ts: read_hlc,
             batch,
             budget,
             abort,
@@ -218,15 +228,12 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     .await;
     let released = match barrier {
-      Some(barrier) => barrier.release().await,
+      Some(barrier) => barrier.release(),
       None => Ok(()),
     };
     if result.is_err()
       && dirty
-      && let Err(err) = self
-        .queue
-        .checkpoint(job, lease, super::index::cleanup_budget())
-        .await
+      && let Err(err) = self.queue.checkpoint(job, lease, cleanup_budget()).await
     {
       log::warn!("index backfill checkpoint of committed groups failed: {err}");
     }
@@ -237,8 +244,8 @@ impl<B: KvClient> DdlExecutor<B> {
     }
   }
 
-  /// Scans one group of region ranges concurrently into `sorter`.
-  async fn scan_group<P: GcPd>(
+  /// Scans one group of ranges concurrently into `sorter`.
+  async fn scan_group<P: SafePointPlane>(
     &self,
     req: GroupReq<'_, '_, '_, '_, B, P>,
   ) -> Result<GroupScan> {
@@ -272,7 +279,7 @@ impl<B: KvClient> DdlExecutor<B> {
         return Err(Error::Timeout(kind));
       }
       if let Some(barrier) = barrier.as_mut() {
-        barrier.renew_if_due().await?;
+        barrier.renew_if_due()?;
       }
       if lease_cadence.due() {
         lease.renew(budget).await?;
@@ -288,6 +295,7 @@ impl<B: KvClient> DdlExecutor<B> {
       }
       let scan_ctx = ScanCtx {
         backend: self.backend(),
+        keyspace_id: self.keyspace().id(),
         store: ctx.store,
         index: ctx.index,
         spec: ctx.spec,
@@ -355,7 +363,7 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Streams sorted entries into bounded bulk transactions.
-  async fn import_entries<P: GcPd>(
+  async fn import_entries<P: SafePointPlane>(
     &self,
     ctx: &BackfillCtx<'_>,
     mut stream: SortedEntryStream,
@@ -375,7 +383,7 @@ impl<B: KvClient> DdlExecutor<B> {
         return Err(Error::Timeout(kind));
       }
       if let Some(barrier) = state.barrier.as_deref_mut() {
-        barrier.renew_if_due().await?;
+        barrier.renew_if_due()?;
       }
       let Some((key, value)) = stream
         .next_entry()
@@ -416,7 +424,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Every attempt opens a new transaction with its own start timestamp and
   /// re-validates the main rows at that snapshot. A failed attempt never reuses
   /// the rolled-back transaction timestamp.
-  async fn write_chunk_with_retry<P: GcPd>(
+  async fn write_chunk_with_retry<P: SafePointPlane>(
     &self,
     ctx: &BackfillCtx<'_>,
     chunk: &[KvMutation],
@@ -431,43 +439,41 @@ impl<B: KvClient> DdlExecutor<B> {
       if abort.is_aborted() {
         return Err(Error::Timeout(TimeoutKind::Statement));
       }
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Timeout(kind));
-      }
+      let deadline = budget_deadline(budget)?;
       if let Some(barrier) = state.barrier.as_deref_mut() {
-        barrier.renew_if_due().await?;
+        barrier.renew_if_due()?;
       }
       lease.renew(budget).await?;
-      let ts = self.backend().tso().await?;
-      let kept = self.reconcile_chunk(ctx, ts, chunk, budget).await?;
-      if kept.is_empty() {
-        return Ok(0);
-      }
-      let kept = if check_unique {
-        self.filter_existing_unique(ctx, ts, &kept, budget).await?
-      } else {
-        kept
-      };
-      if kept.is_empty() {
-        return Ok(0);
-      }
-      match self.write_chunk(ctx, ts, &kept, budget).await {
-        Ok(()) => return Ok(chunk_entry_byte(&kept)),
-        Err(err) if is_retryable_write(&err) => {
-          lease.validate(budget).await?;
-          if retry >= CHUNK_RETRY_MAX {
-            return Err(err);
-          }
-          retry = retry.saturating_add(1);
-          // A strict unique assertion loss is resolved at the next fresh
-          // snapshot before another write; a plain conflict revalidates the
-          // main rows and relies on the assertion again.
-          check_unique = matches!(&err, Error::Kv(KvError::AlreadyExist));
-          maybe_yield().await;
+      let txn = self.backend().begin(deadline).await?;
+      let prep: Result<Vec<KvMutation>> = async {
+        let kept = self.reconcile_chunk_in_txn(ctx, &txn, chunk, deadline).await?;
+        if kept.is_empty() || !check_unique {
+          return Ok(kept);
         }
+        self
+          .filter_existing_unique_in_txn(ctx, &txn, &kept, deadline)
+          .await
+      }
+      .await;
+      let kept = match prep {
+        Ok(kept) if kept.is_empty() => {
+          let _ = txn.rollback().await;
+          return Ok(0);
+        }
+        Ok(kept) => kept,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      match write_reorg_batch_txn(self.backend(), txn, &kept, ctx.spec, budget)
+        .await
+        .map(|_| ())
+        .map_err(|err| map_index_error(err, ctx.index.index_id.get()))
+      {
+        Ok(()) => return Ok(chunk_entry_byte(&kept)),
         Err(err) if is_undetermined_commit(&err) => {
-          let verify_ts = self.backend().tso().await?;
-          if self.chunk_present(verify_ts, &kept, budget).await? {
+          if self.chunk_present(&kept, budget).await? {
             return Ok(chunk_entry_byte(&kept));
           }
           if retry >= CHUNK_RETRY_MAX {
@@ -477,47 +483,25 @@ impl<B: KvClient> DdlExecutor<B> {
           check_unique = false;
           maybe_yield().await;
         }
+        Err(err) if is_retryable_write(&err) => {
+          lease.validate(budget).await?;
+          if retry >= CHUNK_RETRY_MAX {
+            return Err(err);
+          }
+          retry = retry.saturating_add(1);
+          check_unique = matches!(&err, Error::Kv(KvErr::AlreadyExists));
+          maybe_yield().await;
+        }
         Err(err) => return Err(err),
       }
     }
   }
 
-  /// Writes one chunk at the transaction snapshot timestamp of its attempt.
-  async fn write_chunk(
-    &self,
-    ctx: &BackfillCtx<'_>,
-    ts: u64,
-    chunk: &[KvMutation],
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    if chunk.is_empty() {
-      return Ok(());
-    }
-    write_reorg_batch(self.backend(), ts, chunk, ctx.spec, budget)
-      .await
-      .map(|_| ())
-      .map_err(|err| map_index_error(err, ctx.index.index_id.get()))
-  }
-
   /// Whether every prepared mutation is already visible with the same value.
-  async fn chunk_present(
-    &self,
-    ts: u64,
-    chunk: &[KvMutation],
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    let key_li: Vec<Vec<u8>> = chunk.iter().map(|mutation| mutation.key.clone()).collect();
-    let value_li = self
-      .backend()
-      .get(GetReq {
-        key_li,
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?;
+  async fn chunk_present(&self, chunk: &[KvMutation], budget: TimeoutBudget) -> Result<bool> {
+    let deadline = budget_deadline(budget)?;
+    let key_li: Vec<&[u8]> = chunk.iter().map(|mutation| mutation.key.as_slice()).collect();
+    let value_li = self.backend().batch_get(&key_li, None, deadline).await?;
     Ok(
       chunk
         .iter()
@@ -528,15 +512,15 @@ impl<B: KvClient> DdlExecutor<B> {
 
   /// Keeps only backfill entries that still match the current main-table row.
   ///
-  /// Both the main row and the index write are read and committed at `ts`, so
-  /// a later concurrent change forces another conflict retry instead of being
+  /// Both the main row read and the index write share the same `txn`, so a
+  /// later concurrent change forces a conflict retry instead of being
   /// overwritten by the snapshot writer.
-  async fn reconcile_chunk(
+  async fn reconcile_chunk_in_txn(
     &self,
     ctx: &BackfillCtx<'_>,
-    ts: u64,
+    txn: &B::Txn,
     chunk: &[KvMutation],
-    budget: TimeoutBudget,
+    deadline: Option<Instant>,
   ) -> Result<Vec<KvMutation>> {
     if chunk.is_empty() {
       return Ok(Vec::new());
@@ -558,24 +542,15 @@ impl<B: KvClient> DdlExecutor<B> {
       .iter()
       .map(|handle| ctx.store.row_key(handle))
       .collect();
-    let keyspace_id = self.backend().keyspace().id();
-    let raw_li = self
-      .backend()
-      .get(GetReq {
-        key_li: key_li.clone(),
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?;
+    let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    let keyspace_id = self.keyspace().id();
+    let raw_li = txn.batch_get(&key_ref_li, deadline).await?;
     let mut keep_li = Vec::with_capacity(chunk.len());
     for (((mutation, handle), key), raw) in chunk.iter().zip(handle_li).zip(&key_li).zip(raw_li) {
       let Some(raw) = raw else {
         continue;
       };
-      let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
+      let aad = RowKeyAad::new(keyspace_id, key);
       let value_li = decode_projected(ctx.store, &raw, ctx.projection, aad)?;
       let row = Row::from_field_li(value_li);
       let Some(current) = ctx.spec.entry(&row, &handle)? else {
@@ -590,12 +565,12 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Removes strict unique puts whose committed value is already identical.
-  async fn filter_existing_unique(
+  async fn filter_existing_unique_in_txn(
     &self,
     ctx: &BackfillCtx<'_>,
-    ts: u64,
+    txn: &B::Txn,
     chunk: &[KvMutation],
-    budget: TimeoutBudget,
+    deadline: Option<Instant>,
   ) -> Result<Vec<KvMutation>> {
     let mut key_li = Vec::new();
     let mut strict_li = Vec::with_capacity(chunk.len());
@@ -606,23 +581,13 @@ impl<B: KvClient> DdlExecutor<B> {
       };
       strict_li.push(strict);
       if strict {
-        key_li.push(mutation.key.clone());
+        key_li.push(mutation.key.as_slice());
       }
     }
     if key_li.is_empty() {
       return Ok(chunk.to_vec());
     }
-    let existing_li = self
-      .backend()
-      .get(GetReq {
-        key_li,
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?;
+    let existing_li = txn.batch_get(&key_li, deadline).await?;
     let mut existing_iter = existing_li.into_iter();
     let mut keep_li = Vec::with_capacity(chunk.len());
     for (mutation, strict) in chunk.iter().zip(strict_li) {
@@ -653,28 +618,19 @@ fn chunk_entry_byte(chunk: &[KvMutation]) -> u64 {
 }
 
 /// Scans and decodes one main-table page into index entries.
-async fn scan_page<B: KvClient>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<PageResult> {
+async fn scan_page<B: KvStore>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<PageResult> {
   if ctx.abort.is_aborted() {
     return Err(Error::Timeout(TimeoutKind::Statement));
   }
-  if let Some(kind) = ctx.budget.expired_kind(Instant::now()) {
-    return Err(Error::Timeout(kind));
-  }
+  let deadline = budget_deadline(ctx.budget)?;
   let limit = req.limit;
   let pair_li = ctx
     .backend
-    .scan(ScanReq {
-      begin: req.begin,
-      end: req.end,
-      limit,
-      ts: req.ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: BACKFILL_BUSY_THRESHOLD_MS,
-      not_fill_cache: true,
-      request_source: crate::INTERNAL_DDL_SOURCE,
-      budget: ctx.budget,
-      now: Instant::now(),
-    })
+    .scan(
+      &KeyRange::forward(req.begin, req.end, limit as usize),
+      Some(req.ts),
+      deadline,
+    )
     .await?;
   if ctx.abort.is_aborted() {
     return Err(Error::Timeout(TimeoutKind::Statement));
@@ -682,16 +638,15 @@ async fn scan_page<B: KvClient>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<Pag
   if pair_li.is_empty() {
     return Ok(PageResult::default());
   }
-  let keyspace_id = ctx.backend.keyspace().id();
   let maintainer = Maintainer::with_state(ctx.spec, ctx.index.state);
   let mut entry_li = Vec::with_capacity(pair_li.len());
-  for (pos, (key, raw)) in pair_li.iter().enumerate() {
+  for (pos, pair) in pair_li.iter().enumerate() {
     if pos % ABORT_CHECK_STRIDE == 0 && ctx.abort.is_aborted() {
       return Err(Error::Timeout(TimeoutKind::Statement));
     }
-    let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
-    let value_li = decode_projected(ctx.store, raw, ctx.projection, aad)?;
-    let handle = ctx.store.decode_row_handle(key)?;
+    let aad = RowKeyAad::new(ctx.keyspace_id, &pair.key);
+    let value_li = decode_projected(ctx.store, &pair.val, ctx.projection, aad)?;
+    let handle = ctx.store.decode_row_handle(&pair.key)?;
     let row = Row::from_field_li(value_li);
     let Some(write) = maintainer.backfill(&row, &handle)? else {
       continue;
@@ -704,7 +659,7 @@ async fn scan_page<B: KvClient>(ctx: ScanCtx<'_, B>, req: PageReq) -> Result<Pag
     entry_li.push((write.key, value));
   }
   let scanned = pair_li.len();
-  let last_key = pair_li.last().map(|(key, _)| key.clone());
+  let last_key = pair_li.last().map(|pair| pair.key.clone());
   Ok(PageResult {
     entry_li,
     scanned,
@@ -737,7 +692,7 @@ async fn poll_all<F: Future>(mut fut_li: Vec<Pin<Box<F>>>) -> Vec<F::Output> {
   out_li.into_iter().flatten().collect()
 }
 
-/// Clips the region task ranges to the persisted resume cursor.
+/// Clips the task ranges to the persisted resume cursor.
 fn clip_task_li(raw_task_li: Vec<BackfillRange>, start_cursor: &[u8]) -> Vec<BackfillRange> {
   let mut out = Vec::with_capacity(raw_task_li.len());
   for (begin, end) in raw_task_li {
@@ -758,14 +713,7 @@ fn clip_task_li(raw_task_li: Vec<BackfillRange>, start_cursor: &[u8]) -> Vec<Bac
 fn is_undetermined_commit(err: &Error) -> bool {
   matches!(
     err,
-    Error::Kv(
-      KvError::Timeout(_)
-        | KvError::RegionError(_)
-        | KvError::Undetermined
-        | KvError::Grpc(_)
-        | KvError::Flow(_)
-        | KvError::Base(_)
-    )
+    Error::Kv(KvErr::LockTimeout | KvErr::Unavailable(_) | KvErr::Internal(_))
   )
 }
 

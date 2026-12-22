@@ -4,7 +4,8 @@ use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, encode_adjacency};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -43,28 +44,28 @@ fn r9k9c_adjacency_codec_has_no_vector_or_delete_flag() -> TestResult {
 fn r9k9c_persisted_adjacency_row_drops_vector_and_delete_flag() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(9301);
     let budget = TimeoutBudget::empty();
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let neighbor_li = vec![3_u64, 1, 2];
     index
       .put_node(7, &[0.25_f32, -0.5, 1.5], &neighbor_li, budget)
       .await?;
 
-    let ts = cluster.tso_one();
-    let raw = cluster
-      .get_value(&codec.pack_key(&spec.adjacency_key(0, 7)?), ts)
+    let raw = kv
+      .get(&spec.adjacency_key(0, 7)?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing level-0 adjacency row"))?;
     let expected = encode_adjacency(&neighbor_li);
     assert_eq!(raw, expected, "write path must persist adjacency only");
     assert_eq!(decode_adjacency(&raw)?, vec![1, 2, 3]);
 
     // The separate vector row remains authoritative for the full payload.
-    let vector_raw = cluster
-      .get_value(&codec.pack_key(&spec.vector_key(7)?), ts)
+    let vector_raw = kv
+      .get(&spec.vector_key(7)?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing vector row"))?;
     assert_eq!(
       anydb_index::decode_vector(&vector_raw)?,

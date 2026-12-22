@@ -1,9 +1,12 @@
 //! Statistics bounds and join enumeration regressions.
 
+use core::num::NonZeroUsize;
+
 use anydb_base::SqlType;
 use anydb_plan::opt::{
-  ColumnStat, Histogram, JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder,
+  ColumnStat, JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder,
 };
+use equi_depth::Histogram;
 
 fn has_nested_loop(plan: &JoinPlan) -> bool {
   plan.kind == JoinKindPlan::NestedLoopJoin
@@ -14,7 +17,7 @@ fn has_nested_loop(plan: &JoinPlan) -> bool {
 #[test]
 fn unbounded_histogram_ranges_stay_finite() {
   let sample_li = vec![1.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 9.0];
-  let histogram = Histogram::equi_height(sample_li, 4);
+  let histogram = Histogram::build(sample_li, NonZeroUsize::new(4).unwrap());
   let below = histogram.selectivity_range(None, Some(5.0));
   assert!(below.is_finite(), "unbounded lower edge must not yield NaN");
   assert!(below > 0.5 && below <= 1.0, "selectivity={below}");

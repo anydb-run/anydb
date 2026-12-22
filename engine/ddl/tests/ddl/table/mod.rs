@@ -5,34 +5,35 @@ mod predicate;
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyspaceId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, SqlType,
-  TimeoutBudget, TimeoutKind, strinc,
+  ColId, DatabaseId, IndexId, KeyspaceCodec, KeyspaceId, LeaseOwnerId, NodeId, OrgId, OwnedDatum,
+  SqlType, TimeoutBudget, TimeoutKind, strinc,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence, SchemaState,
-  SchemaValidator, node_lease_key,
+  SchemaValidator, node_lease_key, obj_key,
 };
+use anydb_cdc::{hlc_to_tso, kv_err_sqlstate};
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlKind, DdlQueue,
   Error as DdlError, extent_range, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::Handle;
-use anydb_kv::{CdcPollReq, CdcSource, KeyspaceCodec, KvError, MIN_PHYSICAL_TABLE_ID};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_spi::{CdcSource, KvErr};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use hlc_clock::HlcTs;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, call, row_a, row_n, seed_parent,
-  table_meta,
+  ConflictOnceStore, DB_ID, SCHEMA_ID, TestCluster, TestResult, abort_token, backend, begin, call,
+  row_a, row_n, seed_parent, table_meta,
 };
 
 #[test]
 fn alter_table_republishes_and_rejects_identity_change() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 4, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -120,45 +121,39 @@ fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
     let (start, end) = table_range(id);
     assert!(start < end, "empty table range for {id}");
     assert!(
-      validate_range(&start, &end, 1024).is_ok(),
+      validate_range(&start, &end, id).is_ok(),
       "producer range rejected for {id}"
     );
-    let physical_start = codec.pack_key(&start);
-    let physical_end = codec.pack_key(&end);
+    let (physical_start, physical_end) = codec.pack_range(&start, &end);
     codec
-      .validate_unsafe_destroy_range(&physical_start, &physical_end, MIN_PHYSICAL_TABLE_ID)
+      .validate_physical_range(&physical_start, &physical_end)
       .map_err(|err| format!("keyspace guard rejected table {id}: {err}"))?;
   }
   let (start_1278, _) = table_range(1278);
   let (_, end_1280) = table_range(1279);
-  let physical_start = codec.pack_key(&start_1278);
-  let physical_later = codec.pack_key(&end_1280);
   assert!(
-    codec
-      .validate_unsafe_destroy_range(&physical_start, &physical_later, MIN_PHYSICAL_TABLE_ID)
-      .is_err(),
+    validate_range(&start_1278, &end_1280, 1278).is_err(),
     "a bound skipping the next table must fail"
   );
   let (start_1279, _) = table_range(1279);
   let truncated_end = strinc(&start_1279).ok_or("trailing 0xFF has no strinc")?;
   assert_ne!(truncated_end, table_range(1279).1);
   assert!(
-    validate_range(&start_1279, &truncated_end, 1024).is_err(),
+    validate_range(&start_1279, &truncated_end, 1279).is_err(),
     "the historical truncated end must be rejected"
   );
   let physical_1279 = codec.pack_key(&start_1279);
-  let physical_truncated = codec.pack_key(&truncated_end);
   assert!(
     codec
-      .validate_unsafe_destroy_range(&physical_1279, &physical_truncated, MIN_PHYSICAL_TABLE_ID)
+      .validate_physical_range(&physical_1279, &physical_1279)
       .is_err(),
-    "the keyspace guard must reject a truncated trailing table id"
+    "empty physical bounds must be rejected"
   );
   assert!(
     codec
-      .validate_unsafe_destroy_range(&physical_1279, codec.end_key(), MIN_PHYSICAL_TABLE_ID,)
+      .validate_physical_range(codec.end_key(), codec.end_key())
       .is_err(),
-    "the keyspace edge must not widen a SQL destroy range"
+    "out-of-keyspace bounds must be rejected"
   );
   Ok(())
 }
@@ -167,7 +162,7 @@ fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
 fn sharded_queue_lets_org_progress_independently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let queue = DdlQueue::new(
       backend(&cluster)?,
       DEFAULT_DDL_SHARD_CNT,
@@ -241,7 +236,7 @@ fn sharded_queue_lets_org_progress_independently() -> TestResult {
 fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let codec = cluster.codec("anydb")?;
     let meta = table_meta(1, 10, 1024);
@@ -251,7 +246,10 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     store.insert(&mut txn, &Handle::Int(2), &row_n(2, "two"))?;
     txn.commit().await?;
     let row_key = codec.pack_key(&store.row_key(&Handle::Int(1)));
-    let before = cluster.get_value(&row_key, u64::MAX).ok_or("missing row")?;
+    let before = cluster
+      .get_value(&row_key, u64::MAX)
+      .await?
+      .ok_or("missing row")?;
 
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -271,7 +269,10 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
         SchemaState::Public,
       ]
     );
-    let after = cluster.get_value(&row_key, u64::MAX).ok_or("missing row")?;
+    let after = cluster
+      .get_value(&row_key, u64::MAX)
+      .await?
+      .ok_or("missing row")?;
     assert_eq!(before, after);
 
     let updated = load_table(
@@ -360,7 +361,7 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
 fn drop_column_reverses_to_absent_and_hides_the_column() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 13, 3072);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -407,7 +408,7 @@ fn drop_column_reverses_to_absent_and_hides_the_column() -> TestResult {
 fn create_table_rejects_missing_parent_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let meta = table_meta(1, 14, 4096);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let err = executor
@@ -424,10 +425,10 @@ fn create_table_rejects_missing_parent_database() -> TestResult {
 fn schema_version_cas_conflict_retries() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-    cluster.inject_prewrite_conflict();
+    let store = ConflictOnceStore::new(backend(&cluster)?);
+    let executor = DdlExecutor::new(store, DEFAULT_DDL_SHARD_CNT, 1)?;
     let meta = table_meta(1, 15, 5120);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     assert!(
@@ -450,7 +451,7 @@ fn schema_version_cas_conflict_retries() -> TestResult {
 fn schema_barrier_times_out_while_a_node_lags() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     let node_id = NodeId::new(1).ok_or("invalid node id")?;
     let lease = NodeLease {
@@ -490,9 +491,8 @@ fn schema_barrier_times_out_while_a_node_lags() -> TestResult {
 fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
-    let codec = cluster.codec("anydb")?;
     let meta = table_meta(1, 16, 6144);
     let mut txn = begin(&cluster).await?;
     txn.put(b"data-key", b"value")?;
@@ -508,48 +508,38 @@ fn ddl_catalog_event_shares_the_dml_commit_order() -> TestResult {
       .await?;
     assert!(report.commit_ts > dml.commit_ts);
 
-    let (start, end) = codec.mce_bound();
-    let polled = cluster
-      .poll_commit(CdcPollReq {
-        observed_start: start,
-        observed_end: end,
-        checkpoint_ts: 0,
-        filter_loop: false,
-        extra_op_old_value: false,
-      })
-      .await?;
-    let data_key = codec.pack_key(b"data-key");
-    let meta_key = codec.pack_key(&anydb_catalog::obj_key(1, DB_ID, SCHEMA_ID, 16));
+    let polled = backend(&cluster)?.poll_cdc(HlcTs::ZERO, 128, None).await?;
+    let data_key = b"data-key".to_vec();
+    let meta_key = obj_key(1, DB_ID, SCHEMA_ID, 16);
     let data_pos = polled
-      .row_li
       .iter()
       .position(|row| row.key == data_key)
       .ok_or("missing DML event")?;
     let meta_pos = polled
-      .row_li
       .iter()
-      .position(|row| row.key == meta_key && row.commit_ts == report.commit_ts)
+      .position(|row| {
+        row.key == meta_key
+          && hlc_to_tso(row.commit_ts).is_ok_and(|ts| ts.get() == report.commit_ts)
+      })
       .ok_or("missing DDL event")?;
     assert!(data_pos < meta_pos);
-    assert_eq!(polled.row_li[meta_pos].commit_ts, report.commit_ts);
+    assert_eq!(hlc_to_tso(polled[meta_pos].commit_ts)?.get(), report.commit_ts);
     Ok(())
   })
 }
 
 #[test]
-fn ddl_one_pc_skips_the_redundant_commit_rpc() -> TestResult {
+fn ddl_create_table_commits_in_one_txn() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
-    cluster.set_one_pc(true);
-    let base_prewrite = cluster.prewrite_call_cnt();
+    let base_commits = cluster.commit_call_cnt();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let meta = table_meta(1, 20, 8192);
     let outcome = executor.create_table(&meta, TimeoutBudget::empty()).await?;
     assert!(outcome.commit_ts > 0);
-    assert_eq!(cluster.commit_call_cnt(), 0);
-    assert_eq!(cluster.prewrite_call_cnt(), base_prewrite + 1);
+    assert_eq!(cluster.commit_call_cnt(), base_commits + 1);
     let loaded = load_table(
       &backend(&cluster)?,
       1,
@@ -568,10 +558,11 @@ fn ddl_one_pc_skips_the_redundant_commit_rpc() -> TestResult {
 #[test]
 fn ddl_sqlstate_aligns_with_the_store_layer() {
   let error_li = [
-    DdlError::Kv(KvError::Conflict),
-    DdlError::Kv(KvError::Deadlock),
-    DdlError::Kv(KvError::UnsafeDestroyRejected("range")),
-    DdlError::Kv(KvError::Timeout(TimeoutKind::Statement)),
+    DdlError::Kv(KvErr::Conflict),
+    DdlError::Kv(KvErr::KeyLocked),
+    DdlError::Kv(KvErr::InvalidRange),
+    DdlError::Kv(KvErr::LockTimeout),
+    DdlError::Timeout(TimeoutKind::Statement),
     DdlError::UniqueViolation(7),
     DdlError::InsufficientPrivilege,
     DdlError::TableNotFound(1),
@@ -585,15 +576,19 @@ fn ddl_sqlstate_aligns_with_the_store_layer() {
   for error in &error_li {
     assert_eq!(error.sqlstate(), error.to_diag().sqlstate);
   }
-  assert_eq!(DdlError::Kv(KvError::Conflict).sqlstate(), "40001");
+  assert_eq!(DdlError::Kv(KvErr::Conflict).sqlstate(), "40001");
   assert_eq!(
-    DdlError::Kv(KvError::UnsafeDestroyRejected("range")).sqlstate(),
-    "42501"
+    DdlError::Kv(KvErr::InvalidRange).sqlstate(),
+    kv_err_sqlstate(&KvErr::InvalidRange)
   );
   assert_eq!(DdlError::UniqueViolation(7).sqlstate(), "23505");
   assert_eq!(DdlError::InsufficientPrivilege.sqlstate(), "42501");
   assert_eq!(
-    DdlError::Kv(KvError::Timeout(TimeoutKind::Statement)).sqlstate(),
+    DdlError::Kv(KvErr::LockTimeout).sqlstate(),
+    TimeoutKind::Lock.sqlstate()
+  );
+  assert_eq!(
+    DdlError::Timeout(TimeoutKind::Statement).sqlstate(),
     TimeoutKind::Statement.sqlstate()
   );
 }
@@ -602,7 +597,7 @@ fn ddl_sqlstate_aligns_with_the_store_layer() {
 fn schema_validator_fences_a_stale_table_version() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 31, 9216);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -655,7 +650,8 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
     };
     let err = validator
       .check(&stale, 0)
-      .expect_err("stale fence accepted");
+      .err()
+      .ok_or("stale fence accepted")?;
     assert_eq!(err.sqlstate(), "40001");
     Ok(())
   })
@@ -665,7 +661,7 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
 fn drop_identity_column_clears_the_identity_marker() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 15, 5120);
     meta.identity_col = Some(ColId::new(2));
@@ -698,7 +694,7 @@ fn drop_identity_column_clears_the_identity_marker() -> TestResult {
 fn malformed_node_lease_fails_the_convergence_barrier() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = Catalog::new(backend(&cluster)?)?;
     catalog
       .put_raw(&node_lease_key(1), b"short", TimeoutBudget::empty())
@@ -727,7 +723,7 @@ fn malformed_node_lease_fails_the_convergence_barrier() -> TestResult {
 fn drop_column_rejects_an_unverifiable_expression_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 21, 9216);
     let mut index = IndexMeta::new(IndexId::new(5), "expr_idx", FIRST_USER_OID + 21, Vec::new());
@@ -745,4 +741,3 @@ fn drop_column_rejects_an_unverifiable_expression_index() -> TestResult {
     Ok(())
   })
 }
-

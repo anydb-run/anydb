@@ -10,7 +10,7 @@
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   PolicyMeta, PolicyRequest, PolicySet, PolicyState, SecurityMode, TableSnapshot, evaluate_policy,
-  rls::{Cmd, PolicyCmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
+  rls::{Cmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
   select_using_policy,
 };
 use anydb_sql_ir::PolicyCommand;
@@ -72,7 +72,7 @@ fn meta_policy(
 /// Builds the matching typed policy row.
 fn rls_policy(
   id: u64,
-  command: PolicyCmd,
+  command: PolicyCommand,
   permissive: bool,
   role_li: &[RoleId],
   using: Option<RlsExpr>,
@@ -135,7 +135,7 @@ fn facts() -> (Vec<PolicyMeta>, Vec<RlsPolicy>) {
   let rls_li = vec![
     rls_policy(
       ALL_READ,
-      PolicyCmd::All,
+      PolicyCommand::All,
       true,
       &[],
       Some(pred("p_all")),
@@ -143,7 +143,7 @@ fn facts() -> (Vec<PolicyMeta>, Vec<RlsPolicy>) {
     ),
     rls_policy(
       ANALYST_SELECT,
-      PolicyCmd::Select,
+      PolicyCommand::Select,
       false,
       &[ANALYST],
       Some(pred("p_analyst")),
@@ -151,7 +151,7 @@ fn facts() -> (Vec<PolicyMeta>, Vec<RlsPolicy>) {
     ),
     rls_policy(
       INSERT_CHECK,
-      PolicyCmd::Insert,
+      PolicyCommand::Insert,
       true,
       &[],
       Some(pred("p_insert")),
@@ -159,7 +159,7 @@ fn facts() -> (Vec<PolicyMeta>, Vec<RlsPolicy>) {
     ),
     rls_policy(
       CHECK_ONLY_ALL,
-      PolicyCmd::All,
+      PolicyCommand::All,
       true,
       &[],
       None,

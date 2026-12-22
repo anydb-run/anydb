@@ -2,17 +2,17 @@
 //! intersection and generational delta cleanup.
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_fts::gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore};
+use anydb_fts::gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, KvGinStore};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::{seq::SeqAlloc, *};
 
 /// Reads one raw value through a fresh transaction.
-async fn raw_get(cluster: &MockCluster, key: Vec<u8>) -> Result<Option<Vec<u8>>, TestError> {
+async fn raw_get(cluster: &MockKvCluster, key: Vec<u8>) -> Result<Option<Vec<u8>>, TestError> {
   let mut txn = begin(cluster).await?;
-  let mut store = TiKvGinStore::new(&mut txn);
+  let mut store = KvGinStore::new(&mut txn);
   Ok(store.get(&key, TimeoutBudget::empty()).await?)
 }
 
@@ -20,7 +20,7 @@ async fn raw_get(cluster: &MockCluster, key: Vec<u8>) -> Result<Option<Vec<u8>>,
 fn dense_document_numbers_are_allocated_per_index() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let alloc = allocator(&cluster)?;
     let left = ShardedGin::new(GinConfig::new(1024, IndexId::new(101)))?;
     let right = ShardedGin::new(GinConfig::new(1024, IndexId::new(102)))?;
@@ -46,7 +46,7 @@ fn dense_document_numbers_are_allocated_per_index() -> Result<(), TestError> {
 fn rows_carry_a_version_and_inline_doc_len() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(111)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -78,7 +78,7 @@ fn rows_carry_a_version_and_inline_doc_len() -> Result<(), TestError> {
     let mut end_key = gin.key().prefix().to_vec();
     end_key.push(0x08);
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let stale = store
       .scan(
         &begin_key,
@@ -100,13 +100,13 @@ fn rows_carry_a_version_and_inline_doc_len() -> Result<(), TestError> {
 fn chunk_skip_intersection_skips_disjoint_shards() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(131)))?;
     let mut txn = begin(&cluster).await?;
     // Document 1 lives in shard 0; document CHUNK_DOC_CNT + 1 lives in shard 1.
     let first = gin
       .insert_text(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         &SeqAlloc::new(1),
         write(),
         &handle(1),
@@ -115,7 +115,7 @@ fn chunk_skip_intersection_skips_disjoint_shards() -> Result<(), TestError> {
       .await?;
     let second = gin
       .insert_text(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         &SeqAlloc::new(CHUNK_DOC_CNT + 1),
         write(),
         &handle(2),
@@ -148,13 +148,13 @@ fn chunk_skip_intersection_skips_disjoint_shards() -> Result<(), TestError> {
 fn generational_compaction_removes_the_old_delta_prefix() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(141)))?;
     let alloc = SeqAlloc::new(1);
     let mut txn = begin(&cluster).await?;
     gin
       .insert_text(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         &alloc,
         write(),
         &handle(1),
@@ -163,7 +163,7 @@ fn generational_compaction_removes_the_old_delta_prefix() -> Result<(), TestErro
       .await?;
     gin
       .insert_text(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         &alloc,
         write(),
         &handle(2),
@@ -174,7 +174,7 @@ fn generational_compaction_removes_the_old_delta_prefix() -> Result<(), TestErro
 
     let span = gin.key().delta_range();
     let before = {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       store
         .scan(
           &span.begin,
@@ -189,7 +189,7 @@ fn generational_compaction_removes_the_old_delta_prefix() -> Result<(), TestErro
     let report = compact_page_li(&gin, &mut txn, u32::MAX).await?;
     assert!(report.delta_cnt > 0);
     let after = {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       store
         .scan(
           &span.begin,

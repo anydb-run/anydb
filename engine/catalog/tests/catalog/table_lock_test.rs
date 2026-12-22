@@ -7,16 +7,14 @@ use anydb_catalog::{
   Catalog, Error, LeaseOwnerKind, TableLockAcquire, TableLockHolder, TableLockHolderId,
   TableLockScope, table_lock_guard_key, table_lock_holder_key, table_lock_mode_conflict,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
+
+use super::support::{TestCluster, TestStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> Result<Catalog<MockTiKvClient>, Box<dyn error::Error>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &TestCluster) -> Result<Catalog<TestStore>, Box<dyn error::Error>> {
+  Ok(Catalog::new(cluster.store()?)?)
 }
 
 fn owner(byte: u8) -> LeaseOwnerId {
@@ -49,7 +47,7 @@ fn guard_row(version: u64, mask: u16) -> Vec<u8> {
 fn old_guard_format_is_rejected_as_corrupt() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -75,7 +73,7 @@ fn old_guard_format_is_rejected_as_corrupt() -> TestResult {
 fn missing_guard_with_live_holder_conflicts_on_both_paths() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -105,7 +103,7 @@ fn missing_guard_with_live_holder_conflicts_on_both_paths() -> TestResult {
 fn guard_summary_fast_path_avoids_holder_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -138,7 +136,7 @@ fn guard_summary_fast_path_avoids_holder_scan() -> TestResult {
 fn missing_guard_empty_scope_scans_once_then_stays_on_fast_path() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -161,7 +159,7 @@ fn missing_guard_empty_scope_scans_once_then_stays_on_fast_path() -> TestResult 
 fn moved_catalog_keeps_verified_empty_fast_path() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -182,11 +180,11 @@ fn moved_catalog_keeps_verified_empty_fast_path() -> TestResult {
   Ok(())
 }
 
-type ProbeResult = Result<(Catalog<MockTiKvClient>, TableLockAcquire), Box<dyn error::Error>>;
+type ProbeResult = Result<(Catalog<TestStore>, TableLockAcquire), Box<dyn error::Error>>;
 
 fn probe_empty_then_release(
   rt: &MockRuntime,
-  cluster: &MockCluster,
+  cluster: &TestCluster,
   seed_holder: bool,
 ) -> ProbeResult {
   let cluster = cluster.clone();
@@ -214,12 +212,12 @@ fn probe_empty_then_release(
 #[test]
 fn reused_address_catalog_rescans_actual_holders() -> TestResult {
   let rt = MockRuntime::new()?;
-  let empty_cluster = MockCluster::new();
+  let empty_cluster = TestCluster::new();
   let (first, verdict) = probe_empty_then_release(&rt, &empty_cluster, false)?;
   assert_eq!(verdict, TableLockAcquire::Acquired);
   // The first catalog moved out of the probe frame; a fresh catalog allocated
   // in that frame must not inherit the stale empty entry.
-  let holder_cluster = MockCluster::new();
+  let holder_cluster = TestCluster::new();
   let (second, verdict) = probe_empty_then_release(&rt, &holder_cluster, true)?;
   assert_eq!(verdict, TableLockAcquire::Conflict);
   drop(second);
@@ -236,7 +234,7 @@ fn guard_mask(raw: &[u8]) -> u16 {
 fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let first = holder(7, 1);
@@ -371,7 +369,7 @@ fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
 fn acquire_invalidates_empty_cache_and_cross_instance_sees_exclusive() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();

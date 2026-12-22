@@ -1,148 +1,92 @@
 //! Protocol-neutral cluster runtime: keyspaces, catalog, orgs and usage.
 //!
-//! One compute node owns exactly one runtime per core. It resolves the API v2
-//! keyspace views once, then hands out the catalog, org store, usage ring and
-//! CDC feed handles a protocol server needs. Nothing in this module depends on a
-//! wire protocol, so the PostgreSQL, MariaDB, Oracle and Valkey front ends all
-//! build on the same assembly.
+//! One compute node owns exactly one runtime per core. It holds the resolved
+//! API v2 keyspace views once, then hands out the catalog, org store, usage ring,
+//! GC safe-point plane, and CDC feed handles a protocol server needs. Nothing in
+//! this module depends on a wire protocol, so every front end builds on the
+//! same assembly.
 
 use core::marker::PhantomData;
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, Tso};
 use anydb_catalog::Catalog;
-use anydb_cdc::PipelineCfg;
-use anydb_kv::{
-  ClusterBackend, GcCoordinator, GcPd, KvClient, PdClient, TiKvClient, TiKvTransport,
-};
+use anydb_cdc::{Error as CdcError, PipelineCfg};
+use anydb_ddl::SafePointSet;
+use anydb_kv_spi::KvStore;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_NODE_MASK};
-use anydb_org::{OrgPlane, TiKvOrgStore};
-use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageSender, channel_pair};
+use anydb_org::{OrgPlane, OrgStore};
+use anydb_usage::{KvUsageStore, UsageReceiver, UsageSender, channel_pair};
 use ihash::{HashSet, HashSetExt};
 
 use super::{
-  cdc::{CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed},
+  cdc::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
   keyspace::CoreKeyspaceSet,
 };
-use crate::{
-  config::AnyDbConfig,
-  error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 /// Org plane bound to one core's `<prefix>_sys` control plane.
-pub type CoreOrgPlane<B = TiKvClient> = OrgPlane<TiKvOrgStore<B>, TiKvOrgStore<B>>;
+pub type CoreOrgPlane<B> = OrgPlane<OrgStore<B>, OrgStore<B>>;
 
 /// Node-local cluster runtime shared by every engine front end.
 ///
-/// The backend, GC source and CDC feed body are static generics with
-/// production defaults, so a caller keeps `CoreClusterRuntime` until it
-/// injects another cluster or feed source.
-pub struct CoreClusterRuntime<
-  B: KvClient = TiKvClient,
-  G: GcPd = PdClient,
-  S: CdcFeedSpi = GrpcFeed,
-> {
+/// The backend and CDC feed body are static generics, so every storage and
+/// stream call stays monomorphised without dynamic dispatch.
+pub struct CoreClusterRuntime<B: KvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
   /// Compute-node identifier stamped into usage and lease rows.
   pub(crate) node_id: u32,
-  /// Resolved API v2 keyspace views for user traffic.
+  /// Resolved API v2 keyspace views.
   pub(crate) keyspace: CoreKeyspaceSet<B>,
-  /// Keyspace views carrying the internal resource group for maintenance.
-  pub(crate) internal_keyspace: CoreKeyspaceSet<B>,
-  /// PD client of a real cluster; `None` for an injected set.
-  pub(crate) real_pd: Option<Rc<PdClient>>,
-  /// Shared per-core TiKV transport of a real cluster.
-  pub(crate) transport: Option<TiKvTransport>,
   /// Catalog bound to the control-plane keyspace.
   pub(crate) catalog: Rc<Catalog<B>>,
-  /// GC safe-point and barrier control plane.
-  pub(crate) gc: Rc<G>,
+  /// Per-keyspace GC safe-point and barrier coordinator.
+  pub(crate) safe_point: Rc<SafePointSet>,
   /// Static CDC feed body selected by this runtime.
   pub(crate) cdc: PhantomData<S>,
 }
 
-/// Cluster runtime of one [`ClusterBackend`] over one static CDC feed body.
-///
-/// Every associated type of the backend is threaded into the generic runtime,
-/// so a deployment names one backend and keeps monomorphised calls.
-pub type ClusterRuntimeOf<C, S = GrpcFeed> =
-  CoreClusterRuntime<<C as ClusterBackend>::Kv, <C as ClusterBackend>::Gc, S>;
-
-/// Keyspace set of one [`ClusterBackend`] over its transaction client.
-pub type KeyspaceSetOf<C> = CoreKeyspaceSet<<C as ClusterBackend>::Kv>;
-
-impl CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed> {
-  /// Connects to a real PD/TiKV cluster and resolves every enabled keyspace.
-  ///
-  /// # Errors
-  ///
-  /// Returns a PD connection, keyspace resolution, transport or catalog
-  /// failure.
-  pub async fn connect_real(cfg: &AnyDbConfig, enabled_li: &[EngineKind]) -> Result<Self> {
-    if cfg.pd_endpoint_li.is_empty() {
-      return Err(Error::config("pd_endpoint_li must not be empty"));
-    }
-    let pd = Rc::new(
-      PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
-        .await
-        .map_err(Error::from)?,
-    );
-    let keyspace = CoreKeyspaceSet::connect_real(cfg, enabled_li, &pd).await?;
-    let policy = cfg.resource_group_policy()?;
-    let internal_keyspace = keyspace.with_resource_groups(policy.internal(), policy.internal());
-    let transport = keyspace.transport().cloned();
-    let catalog = Rc::new(Catalog::without_metering(internal_keyspace.sys().clone())?);
-    let node_id = match cfg.node_id {
-      Some(node_id) => node_id,
-      None => unique_node_id()?,
-    };
-    log::debug!(
-      "anydb: cluster runtime node {node_id} resolved {} engine keyspaces",
-      keyspace.enabled_engine_li().count()
-    );
-    let gc = Rc::clone(&pd);
-    Ok(Self {
-      node_id,
-      keyspace,
-      internal_keyspace,
-      real_pd: Some(pd),
-      transport,
-      catalog,
-      gc,
-      cdc: PhantomData,
-    })
-  }
-}
-
-impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
-  /// Assembles one runtime from already resolved views and a GC source.
-  ///
-  /// The caller owns keyspace resolution and the GC control plane, so the
-  /// runtime never has to discover a storage variant at runtime.
+impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
+  /// Assembles one runtime from already resolved keyspace views and a fresh
+  /// safe-point registry.
   ///
   /// # Errors
   ///
   /// Returns a catalog construction failure.
-  pub fn from_part(node_id: u32, keyspace: CoreKeyspaceSet<B>, gc: G) -> Result<Self> {
+  pub fn new(node_id: u32, keyspace: CoreKeyspaceSet<B>) -> Result<Self>
+  where
+    B: Clone,
+  {
+    Self::from_part(node_id, keyspace, Rc::new(SafePointSet::new()))
+  }
+
+  /// Assembles one runtime from resolved views and a caller-supplied
+  /// [`SafePointSet`].
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog construction failure.
+  pub fn from_part(
+    node_id: u32,
+    keyspace: CoreKeyspaceSet<B>,
+    safe_point: Rc<SafePointSet>,
+  ) -> Result<Self>
+  where
+    B: Clone,
+  {
+    safe_point.register(keyspace.sys_codec().id().get());
+    for engine in keyspace.enabled_engine_li() {
+      if let Some(codec) = keyspace.engine_codec(engine) {
+        safe_point.register(codec.id().get());
+      }
+    }
     let catalog = Rc::new(Catalog::without_metering(keyspace.sys().clone())?);
-    let transport = keyspace.transport().cloned();
-    let internal_keyspace = keyspace.clone();
     Ok(Self {
       node_id,
       keyspace,
-      internal_keyspace,
-      real_pd: None,
-      transport,
       catalog,
-      gc: Rc::new(gc),
+      safe_point,
       cdc: PhantomData,
     })
-  }
-
-  /// Attaches the PD client of a real cluster to a purely injected runtime.
-  #[must_use]
-  pub fn with_real_pd(mut self, pd: Rc<PdClient>) -> Self {
-    self.real_pd = Some(pd);
-    self
   }
 
   /// Compute-node identifier of this runtime.
@@ -151,19 +95,10 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
     self.node_id
   }
 
-  /// Resolved API v2 keyspace views for user traffic.
+  /// Resolved API v2 keyspace views.
   #[inline]
   pub fn keyspace(&self) -> &CoreKeyspaceSet<B> {
     &self.keyspace
-  }
-
-  /// Resolved keyspace views carrying the internal resource group.
-  ///
-  /// Background maintenance and control-plane writes use this set so their
-  /// storage calls stay inside the internal group while sharing connections.
-  #[inline]
-  pub fn internal_keyspace(&self) -> &CoreKeyspaceSet<B> {
-    &self.internal_keyspace
   }
 
   /// Catalog bound to the control-plane keyspace.
@@ -172,27 +107,22 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
     &self.catalog
   }
 
-  /// Real PD client, when this runtime targets a cluster.
+  /// Shared per-keyspace GC safe-point and barrier registry.
   #[inline]
-  pub fn real_pd(&self) -> Option<Rc<PdClient>> {
-    self.real_pd.clone()
+  pub fn safe_point(&self) -> &Rc<SafePointSet> {
+    &self.safe_point
   }
 
-  /// Shared real TiKV transport, when this runtime targets a cluster.
-  #[inline]
-  pub fn transport(&self) -> Option<&TiKvTransport> {
-    self.transport.as_ref()
-  }
-
-  /// TiKV-backed org control-plane store of `<prefix>_sys`.
+  /// Control-plane org store of `<prefix>_sys`.
   ///
   /// # Errors
   ///
   /// Returns a configuration failure when no control-plane backend exists.
-  pub fn sys_org_store(&self) -> Result<TiKvOrgStore<B>> {
-    Ok(TiKvOrgStore::without_metering(
-      self.internal_keyspace.sys().clone(),
-    ))
+  pub fn sys_org_store(&self) -> Result<OrgStore<B>>
+  where
+    B: Clone,
+  {
+    Ok(OrgStore::without_metering(self.keyspace.sys().clone()))
   }
 
   /// Opens one worker core's org plane over `<prefix>_sys`.
@@ -200,7 +130,10 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   /// # Errors
   ///
   /// Returns a worker identity or org cache construction failure.
-  pub fn open_org_plane(&self, cap: usize, core_id: u32) -> Result<CoreOrgPlane<B>> {
+  pub fn open_org_plane(&self, cap: usize, core_id: u32) -> Result<CoreOrgPlane<B>>
+  where
+    B: Clone,
+  {
     let store = self.sys_org_store()?;
     OrgPlane::with_node(
       cap,
@@ -218,11 +151,14 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   /// # Errors
   ///
   /// Returns a configuration failure when an engine slot lacks a backend.
-  pub fn usage_store(&self) -> Result<TiKvUsageStore<B>> {
-    let mut store = TiKvUsageStore::new(self.internal_keyspace.sys().clone());
-    for engine in self.internal_keyspace.enabled_engine_li() {
+  pub fn usage_store(&self) -> Result<KvUsageStore<B>>
+  where
+    B: Clone + 'static,
+  {
+    let mut store = KvUsageStore::new(self.keyspace.sys().clone());
+    for engine in self.keyspace.enabled_engine_li() {
       let backend = self
-        .internal_keyspace
+        .keyspace
         .engine(engine)
         .ok_or_else(|| Error::config(format!("engine {engine} keyspace is not resolved")))?;
       store = store.with_engine(engine, backend.clone());
@@ -236,13 +172,39 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
     channel_pair(cap)
   }
 
-  /// Builds the GC coordinator of the control-plane keyspace.
-  #[inline]
-  pub fn gc_coordinator(&self) -> GcCoordinator {
-    GcCoordinator::new(
-      self.internal_keyspace.sys_codec(),
-      anydb_catalog::SYS_GC_LEASE_TABLE,
-    )
+  /// Validates that `[start, end)` remains inside `slot`'s keyspace and calls
+  /// `KvStore::delete_range`.
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration failure when `slot` is unresolved, or a range /
+  /// backend error from `delete_range`.
+  pub async fn delete_keyspace_range(
+    &self,
+    slot: KeyspaceSlot,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> Result<u64> {
+    let (backend, codec) = match slot {
+      KeyspaceSlot::Sys => (self.keyspace.sys(), self.keyspace.sys_codec()),
+      KeyspaceSlot::Engine(engine) => {
+        let backend = self
+          .keyspace
+          .engine(engine)
+          .ok_or_else(|| Error::config("delete_range slot names no resolved engine"))?;
+        let codec = self
+          .keyspace
+          .engine_codec(engine)
+          .ok_or_else(|| Error::config("delete_range slot names no resolved codec"))?;
+        (backend, codec)
+      }
+    };
+    let (phys_start, phys_end) = codec.pack_range(start, end);
+    codec
+      .validate_physical_range(&phys_start, &phys_end)
+      .map_err(CdcError::from)?;
+    Ok(backend.delete_range(start, end, deadline).await?)
   }
 
   /// Builds one cross-core cancellation hub and its per-core ports.
@@ -282,14 +244,13 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   }
 
   /// Local name of the control-plane keyspace.
-  /// The resolved codec owns the authoritative name.
   #[must_use]
   pub fn sys_keyspace_name(&self) -> &str {
     self.keyspace.sys_codec().name()
   }
 }
 
-impl<B: KvClient, G: GcPd, S: CdcOpen<B>> CoreClusterRuntime<B, G, S> {
+impl<B: KvStore, S: CdcOpen<B>> CoreClusterRuntime<B, S> {
   /// Opens the control-plane metadata CDC feed over the resolved `_sys` view.
   ///
   /// The feed body is the static `S` selected by [`CdcOpen`], so the caller

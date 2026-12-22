@@ -29,7 +29,7 @@ struct ProjectedValSpec {
   ty_li: Vec<SqlType>,
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvStore> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
 {

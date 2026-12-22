@@ -7,9 +7,9 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{
-  RowKeyAad, decode_canonical_row, decode_row, encode_canonical_row, encode_row, encode_row_xmin,
+  decode_canonical_row, decode_row, encode_canonical_row, encode_row, encode_row_xmin,
 };
-use anydb_tuple::RowV2;
+use anydb_tuple::{RowKeyAad, RowV2};
 use crc32fast::Hasher;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

@@ -21,7 +21,7 @@ use core::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_plan::HierarchyPath;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{NullOrder, SortDir};
@@ -112,7 +112,7 @@ pub struct HierarchyCfg {
 }
 
 /// Hierarchical traversal operator.
-pub struct HierarchyExec<B: KvClient = TiKvClient> {
+pub struct HierarchyExec<B: KvStore> {
   input: Box<PhysExec<B>>,
   cfg: Box<HierarchyCfg>,
   row_li: Vec<DataRow>,
@@ -134,7 +134,7 @@ pub struct HierarchyExec<B: KvClient = TiKvClient> {
   finished: bool,
 }
 
-impl<B: KvClient> HierarchyExec<B> {
+impl<B: KvStore> HierarchyExec<B> {
   /// Creates the traversal operator.
   pub fn new(input: Box<PhysExec<B>>, cfg: HierarchyCfg) -> Self {
     let path_cnt = cfg.path_li.len();
@@ -659,7 +659,7 @@ impl<B: KvClient> HierarchyExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for HierarchyExec<B> {
+impl<B: KvStore> ExecutorMeta for HierarchyExec<B> {
   fn name(&self) -> &'static str {
     "Hierarchy"
   }

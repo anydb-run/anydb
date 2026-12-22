@@ -1,14 +1,16 @@
-//! Typestate configuration, TLS and retry policy.
+//! Typestate configuration, TLS, resource group, and retry policy.
 
-use anydb_kv::RetryCfg;
-use anydb_net::TlsMode;
+use core::time::Duration;
+
 use anydb_runtime::{
-  AnyDbConfig, TlsPolicy, TrafficClass,
+  AnyDbConfig, BackoffCfg, RetryCfg, TlsPolicy, TrafficClass,
   config::{
     DEFAULT_RESOURCE_GROUP_INTERNAL_BG, DEFAULT_RESOURCE_GROUP_OLAP_BATCH,
     DEFAULT_RESOURCE_GROUP_OLTP_HIGH, DEFAULT_RESOURCE_GROUP_THROTTLED,
   },
+  runtime::validate_resource_groups,
 };
+use hio_conn::TlsMode;
 
 #[test]
 fn validated_config_proves_its_invariants_and_derives_tls_policy() {
@@ -20,6 +22,8 @@ fn validated_config_proves_its_invariants_and_derives_tls_policy() {
   assert_eq!(cfg.keyspace_prefix(), "anydb");
   assert_eq!(cfg.core_cnt(), 2);
   assert_eq!(cfg.as_inner().worker_core_cnt, 1);
+  assert!(cfg.peer_endpoint_li.is_empty());
+  assert!(cfg.data_dir.is_none());
   assert_eq!(cfg.into_inner().keyspace, "anydb");
 }
 
@@ -67,12 +71,22 @@ fn certificate_pair_without_tls_mode_stays_plaintext() {
 }
 
 #[test]
-fn backoff_is_the_shared_tikv_retry_policy() {
+fn backoff_is_the_shared_retry_policy() {
   let cfg = AnyDbConfig::default();
-  // The runtime no longer owns a parallel backoff type: the field is the TiKV
-  // retry policy, so a reconnect and a request retry share one schedule.
-  let retry: anydb_kv::RetryCfg = cfg.backoff_cfg;
+  let retry: RetryCfg = cfg.backoff_cfg;
   assert_eq!(retry, RetryCfg::default());
+
+  let err = AnyDbConfig {
+    backoff_cfg: BackoffCfg {
+      base_delay: Duration::from_millis(200),
+      max_delay: Duration::from_millis(10),
+      ..BackoffCfg::default()
+    },
+    ..AnyDbConfig::default()
+  }
+  .validate()
+  .expect_err("inverted backoff window must be rejected");
+  assert!(err.to_string().contains("backoff_cfg"));
 }
 
 #[test]
@@ -84,13 +98,15 @@ fn resource_groups_must_be_dedicated_and_distinct() {
     ("anydb_external", "default"),
     ("anydb_shared", "anydb_shared"),
   ] {
-    let err = AnyDbConfig {
+    let raw = AnyDbConfig {
       resource_group_external: external.to_owned(),
       resource_group_internal: internal.to_owned(),
       ..AnyDbConfig::default()
-    }
-    .validate()
-    .expect_err("an unusable resource group configuration must be rejected");
+    };
+    assert!(validate_resource_groups(&raw).is_err());
+    let err = raw
+      .validate()
+      .expect_err("an unusable resource group configuration must be rejected");
     assert!(
       err.to_string().contains("resource_group"),
       "the rejection must name the offending fields, got {err}"

@@ -3,7 +3,7 @@ use crate::parallel::PARALLEL_MIN_ROWS;
 /// Maximum in-flight probe batches queued per peer before draining replies.
 const PROBE_PIPELINE_DEPTH: usize = 3;
 
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
   async fn parallel_dispatch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,

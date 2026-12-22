@@ -3,7 +3,7 @@
 //! In a multi-core compute node, every worker core keeps its own local
 //! [`OrgPlane`] for lock-free authentication and counter accounting. Attaching
 //! a relay routes only durable slice scale-up and release to the node-level
-//! coordinator over `hio::chan`, so all cores share one `SYS_CONN_LEASE` row
+//! coordinator over `hio_chan`, so all cores share one `SYS_CONN_LEASE` row
 //! per scope instead of creating one slice per worker core.
 
 use core::{cell::RefCell, future::Future, pin::Pin};
@@ -16,7 +16,7 @@ use crate::{
   error::Result,
   lookup::OrgLoader,
   model::ConnLeaseSlice,
-  tikv::{ConnLeaseStore, LeaseReq},
+  store::{ConnLeaseStore, LeaseReq},
 };
 
 /// Boxed future returned by one node-level reservation request.

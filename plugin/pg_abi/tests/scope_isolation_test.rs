@@ -7,15 +7,15 @@ use core::{
 use std::borrow::Cow;
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginScope, PluginSqlResult, PluginVolatility, Result as SpiResult,
+};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, PgAbiHost, clear_scope_runtime, deregister_scope_fn_li, fn_oid_cnt,
   free_oid_cnt, get_abi_guc_in, guc_scope_cnt, has_pending_error, mem_stat, next_fn_oid,
   reset_pending_error,
 };
-use anydb_plugin_spi::{
-  ExtName, LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry, PluginScope,
-  PluginSqlResult, PluginVolatility, Result as SpiResult,
-};
+use anydb_plugin_spi::{ExtName, LocalPluginCallCtx, PluginRegistry};
 use hio_sync::{AbortSource, AbortToken};
 use ihash::{HashMap, HashMapExt};
 

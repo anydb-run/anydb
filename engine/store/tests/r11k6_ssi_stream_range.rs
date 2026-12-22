@@ -8,33 +8,52 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, ColId, OwnedDatum, TimeoutBudget};
+use anydb_base::{ColId, OwnedDatum, Tso};
 use anydb_index::Handle;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  MutationEntry, Route, ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{
-  Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag, ssi_write_key,
-};
+use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use hio::{Either, MockRuntime};
+use hlc_clock::HlcTs;
 
 mod support;
 
-use support::{TestResult, begin, gc_ssi_epoch_all, table_meta};
+use support::{TestResult, begin, table_meta};
 
 const PHYS_TABLE: i64 = 1024;
 const EPOCH_BATCH: i64 = 128;
 const PAGES: [i64; 2] = [2_048, 6_144];
 
-type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 type PendScan = Option<(u64, usize)>;
+
+fn hlc_to_raw(ts: HlcTs) -> u64 {
+  Tso::compose(ts.physical_ms, u64::from(ts.logical))
+    .map(Tso::get)
+    .unwrap_or(0)
+}
+
+async fn gc_ssi_epoch_all<B: KvStore>(
+  txn: &SqlTxn<B>,
+  phys_table_id: i64,
+  safe_watermark_ts: Option<u64>,
+) -> Result<usize, Box<dyn error::Error>> {
+  let mut deleted = 0_usize;
+  let mut cursor = Vec::new();
+  loop {
+    let (page_deleted, next) = txn
+      .gc_ssi_epoch_page(phys_table_id, safe_watermark_ts, &cursor)
+      .await?;
+    deleted += page_deleted;
+    let Some(next) = next else {
+      break;
+    };
+    cursor = next;
+  }
+  Ok(deleted)
+}
 
 fn row(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
   vec![
@@ -136,7 +155,7 @@ fn scan_bounds() -> (Vec<u8>, Vec<u8>) {
   )
 }
 
-async fn seed_rows(cluster: &MockCluster, store: &TableStore, cfg: &SqlTxnCfg) -> TestResult {
+async fn seed_rows(cluster: &MockKvCluster, store: &TableStore, cfg: &SqlTxnCfg) -> TestResult {
   let mut setup = begin(cluster, cfg.clone()).await?;
   store.insert(&mut setup, &Handle::Int(5), &row(5, "five"))?;
   store.insert(&mut setup, &Handle::Int(7), &row(7, "seven"))?;
@@ -146,7 +165,7 @@ async fn seed_rows(cluster: &MockCluster, store: &TableStore, cfg: &SqlTxnCfg) -
 
 /// Inserts two rows and `epoch_n` additional serializable write epochs.
 async fn seed_epochs(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   store: &TableStore,
   cfg: &SqlTxnCfg,
   epoch_n: i64,
@@ -173,7 +192,7 @@ fn r11k6_streaming_validation_peak_is_bounded_by_page_buffer() -> TestResult {
   rt.block_on(async {
     let mut peak_li = Vec::new();
     for epoch_n in PAGES {
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let store = TableStore::new(table_meta(), ColId::new(1))?;
       let cfg = serializable_cfg();
       seed_epochs(&cluster, &store, &cfg, epoch_n).await?;
@@ -204,7 +223,7 @@ fn r11k6_new_and_rewritten_epoch_keys_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     for (op, row_id) in [("new-epoch", 6_i64), ("rewrite-epoch", 5_i64)] {
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let store = TableStore::new(table_meta(), ColId::new(1))?;
       let cfg = serializable_cfg();
       seed_rows(&cluster, &store, &cfg).await?;
@@ -240,7 +259,7 @@ fn r11k6_new_and_rewritten_epoch_keys_conflict() -> TestResult {
 fn r11k6_old_snapshot_only_reclaimed_epoch_commits() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     seed_rows(&cluster, &store, &cfg).await?;
@@ -262,35 +281,15 @@ fn r11k6_old_snapshot_only_reclaimed_epoch_commits() -> TestResult {
   })
 }
 
-async fn prewrite_lock_keys(
-  client: &MockTiKvClient,
-  key_li: &[Vec<u8>],
-  start_ts: u64,
+async fn seed_conflict_page(
+  cluster: &MockKvCluster,
+  store: &TableStore,
+  cfg: &SqlTxnCfg,
 ) -> TestResult {
-  let primary = key_li.first().ok_or("missing prewrite key")?.clone();
-  let mutation_li: Vec<MutationEntry> = key_li
-    .iter()
-    .map(|key| MutationEntry::put(key, &start_ts.to_be_bytes()))
-    .collect();
-  let _resp = client
-    .prewrite(PrewriteReq {
-      mutation_li: Rc::new(mutation_li),
-      primary,
-      secondary_li: Vec::new(),
-      start_ts,
-      lock_ttl: 3_000,
-      txn_size: u64::try_from(key_li.len()).map_err(|_| "txn size overflow")?,
-      min_commit_ts: start_ts.saturating_add(1),
-      try_one_pc: false,
-      use_async_commit: false,
-      max_commit_ts: u64::MAX,
-      for_update_ts: 0,
-      txn_source: 0,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await?;
+  let mut writer = begin(cluster, cfg.clone()).await?;
+  writer.note_table_write(PHYS_TABLE, &store.row_key(&Handle::Int(3 + 1_024)));
+  writer.put(b"conflict-marker", b"x")?;
+  writer.commit().await?;
   Ok(())
 }
 
@@ -298,132 +297,160 @@ async fn prewrite_lock_keys(
 fn r11k6_cross_page_lock_conflict_reports_40001() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
-    seed_rows(&cluster, &store, &cfg).await?;
+    seed_epochs(&cluster, &store, &cfg, 1_024).await?;
 
     let lo = Handle::Int(1).encode_handle();
     let hi = Handle::Int(1_100).encode_handle();
-    let mut reader = begin(&cluster, cfg).await?;
+    let gate = ScanGateStore::new(&cluster)?;
+    let scan_cnt = Rc::clone(&gate.scan_cnt);
+    let mut reader = SqlTxn::begin(gate, cfg.clone()).await?;
     let _ = store
       .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
       .await?;
 
-    let own_key_li: Vec<Vec<u8>> = (3..3 + 1_024)
-      .map(|id| ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(id))))
-      .collect();
-    prewrite_lock_keys(&client, &own_key_li, reader.start_ts()).await?;
-    let conflict_key = ssi_write_key(PHYS_TABLE, &store.row_key(&Handle::Int(3 + 1_024)));
-    prewrite_lock_keys(&client, &[conflict_key], cluster.tso_one()).await?;
+    seed_conflict_page(&cluster, &store, &cfg).await?;
 
-    cluster.clear_scan_lock_log();
+    scan_cnt.set(0);
     let err = reader
       .commit()
       .await
       .err()
-      .ok_or("expected cross-page lock conflict")?;
+      .ok_or("expected cross-page conflict")?;
     assert_eq!(err.sqlstate(), "40001");
     assert!(matches!(err, Error::Serialization(_)));
     assert!(
-      cluster.scan_lock_call_cnt() >= 2,
-      "conflicting lock must be found on the second scan_lock page"
+      scan_cnt.get() >= 2,
+      "conflicting epoch must be reached across paged validation scans"
     );
     Ok(())
   })
 }
 
-/// Mock client that can park or fail a scan at one snapshot timestamp.
+/// Mock store wrapper that can park, count, or fail a scan at one snapshot timestamp.
 #[derive(Clone)]
-struct ScanGateClient {
-  inner: MockTiKvClient,
+struct ScanGateStore {
+  inner: ScopedMemKvStore,
   pend_scan: Rc<Cell<PendScan>>,
   entered: Rc<Cell<bool>>,
   fail_scan_ts: Rc<Cell<Option<u64>>>,
+  scan_cnt: Rc<Cell<usize>>,
 }
 
-impl ScanGateClient {
-  fn new(cluster: &MockCluster) -> Result<Self, Box<dyn error::Error>> {
+struct ScanGateTxn {
+  inner: ScopedMemKvTxn,
+}
+
+impl ScanGateStore {
+  fn new(cluster: &MockKvCluster) -> Result<Self, Box<dyn error::Error>> {
     let codec = cluster.codec("anydb")?;
     Ok(Self {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
+      inner: cluster.scoped(codec),
       pend_scan: Rc::new(Cell::new(None)),
       entered: Rc::new(Cell::new(false)),
       fail_scan_ts: Rc::new(Cell::new(None)),
+      scan_cnt: Rc::new(Cell::new(0)),
     })
   }
 }
 
-impl KvIdentity for ScanGateClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvTxn for ScanGateTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
   }
 }
 
-impl KvTxnRpc for ScanGateClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
+impl KvStore for ScanGateStore {
+  type Txn = ScanGateTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for ScanGateClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.scan_cnt.set(self.scan_cnt.get().saturating_add(1));
+    let raw_ts = read_ts.map(hlc_to_raw);
     if let Some((ts, skip)) = self.pend_scan.get()
-      && req.ts == ts
+      && raw_ts == Some(ts)
     {
       if skip == 0 {
         self.entered.set(true);
@@ -432,87 +459,32 @@ impl KvClient for ScanGateClient {
         self.pend_scan.set(Some((ts, skip - 1)));
       }
     }
-    if self.fail_scan_ts.get() == Some(req.ts) {
-      return Err(KvError::RegionError("snapshot expired"));
+    if self.fail_scan_ts.get().is_some() && self.fail_scan_ts.get() == raw_ts {
+      return Err(KvErr::StaleEpoch {
+        expected: 2,
+        actual: 1,
+      });
     }
-    self.inner.scan(req).await
+    self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
+  async fn write_batch(&self, batch: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(batch, deadline).await
   }
 
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn delete_range(
     &self,
-    store_id: u64,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(ScanGateTxn {
+      inner: self.inner.begin(deadline).await?,
+    })
   }
 }
 
@@ -526,14 +498,14 @@ async fn wait_flag(flag: Rc<Cell<bool>>) {
 fn r11k6_expired_snapshot_failure_terminates_transaction() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
     seed_rows(&cluster, &store, &cfg).await?;
 
-    let client = ScanGateClient::new(&cluster)?;
-    let fail = Rc::clone(&client.fail_scan_ts);
-    let mut reader = SqlTxn::begin(client, cfg).await?;
+    let gate = ScanGateStore::new(&cluster)?;
+    let fail = Rc::clone(&gate.fail_scan_ts);
+    let mut reader = SqlTxn::begin(gate, cfg).await?;
     let (lo, hi) = scan_bounds();
     let _ = store
       .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
@@ -546,7 +518,7 @@ fn r11k6_expired_snapshot_failure_terminates_transaction() -> TestResult {
       .err()
       .ok_or("expected expired snapshot failure")?;
     assert!(
-      matches!(err, Error::Kv(KvError::RegionError("snapshot expired"))),
+      matches!(err, Error::Kv(KvErr::StaleEpoch { .. })),
       "unexpected err: {err:?}"
     );
     assert_eq!(reader.state_tag(), TxnStateTag::Failed);
@@ -564,17 +536,18 @@ fn r11k6_expired_snapshot_failure_terminates_transaction() -> TestResult {
 fn r11k6_cancel_during_validation_rolls_back_locks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut cfg = serializable_cfg();
-    cfg.kv.forbid_one_pc = true;
-    cfg.kv.forbid_async_commit = true;
+    cfg.forbid_one_pc = true;
+    cfg.forbid_async_commit = true;
 
-    let client = ScanGateClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_scan);
-    let entered = Rc::clone(&client.entered);
-    let mut txn = SqlTxn::begin(client, cfg).await?;
+    let gate = ScanGateStore::new(&cluster)?;
+    let pend = Rc::clone(&gate.pend_scan);
+    let entered = Rc::clone(&gate.entered);
+    let mut txn = SqlTxn::begin(gate, cfg).await?;
     let start_ts = txn.start_ts();
+    let _ = txn.get(b"cancel-read").await?;
     let (lo, hi) = scan_bounds();
     let _ = store
       .scan_raw_dir(&mut txn, (Some(&lo), Some(&hi)), 16, false)
@@ -590,13 +563,13 @@ fn r11k6_cancel_during_validation_rolls_back_locks() -> TestResult {
       Either::Right(()) => {}
     }
     assert!(
-      cluster.lock_cnt() > 0,
-      "prewrite locks must exist before the cancelled validation"
+      cluster.store().active_lock_cnt() > 0,
+      "read-set locks must exist before the cancelled validation"
     );
 
     txn.rollback().await?;
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
-    assert_eq!(cluster.lock_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     assert!(matches!(txn.commit().await, Err(Error::NotActive)));
     Ok(())
   })

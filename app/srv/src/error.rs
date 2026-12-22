@@ -30,7 +30,7 @@ pub enum Error {
   Config(#[from] NtError),
   /// Embedded engine failure.
   #[error(transparent)]
-  Engine(#[from] anydb::Error),
+  Engine(#[from] anydb_runtime::Error),
   /// Protocol-independent network failure.
   #[error(transparent)]
   Net(#[from] anydb_net::Error),

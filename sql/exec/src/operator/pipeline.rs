@@ -36,7 +36,7 @@ impl<T: ExecutorMeta + ?Sized> ExecutorMeta for Box<T> {
 
 /// One physical operator.
 #[enum_dispatch(ExecutorMeta)]
-pub enum PhysExec<B: KvClient = TiKvClient> {
+pub enum PhysExec<B: KvStore> {
   /// One row with no columns.
   SingleRow(SingleRowExec),
   /// Literal rows.
@@ -102,14 +102,14 @@ pub enum PhysExec<B: KvClient = TiKvClient> {
 /// still dispatches through `match self`. `ANALYZE` and the scan variants use
 /// the same hand-off because their debug-profile futures are several hundred
 /// kilobytes, which would otherwise exceed the default 2 MiB test stack.
-pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn next_boxed<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   input: &'a mut PhysExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> Pin<Box<impl Future<Output = Result<Option<DataChunk>>> + 'a>> {
   Box::pin(input.next_chunk(ctx))
 }
 
-impl<B: KvClient> PhysExec<B> {
+impl<B: KvStore> PhysExec<B> {
   /// Root-only pull applying extended-protocol `max_row` truncation.
   ///
   /// Internal operators pull through [`PhysExec::next_chunk`], which never
@@ -298,7 +298,7 @@ impl SingleRowExec {
     }
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -328,14 +328,14 @@ impl ExecutorMeta for SingleRowExec {
 }
 
 /// One CTE materialized on first pull and replayed afterwards.
-pub struct CteExec<B: KvClient = TiKvClient> {
+pub struct CteExec<B: KvStore> {
   inner: Option<Box<PhysExec<B>>>,
   state: Rc<RefCell<Option<Vec<DataRow>>>>,
   out_ty: Vec<SqlType>,
   cursor: usize,
 }
 
-impl<B: KvClient> CteExec<B> {
+impl<B: KvStore> CteExec<B> {
   /// Creates the operator over the DML plan and its shared row buffer.
   pub fn new(
     inner: Option<Box<PhysExec<B>>>,
@@ -420,7 +420,7 @@ impl<B: KvClient> CteExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for CteExec<B> {
+impl<B: KvStore> ExecutorMeta for CteExec<B> {
   fn name(&self) -> &'static str {
     "CteScan"
   }
@@ -458,7 +458,7 @@ impl ValuesExec {
     }
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -507,14 +507,14 @@ impl ExecutorMeta for ValuesExec {
 }
 
 /// Row filter with SQL three-valued logic.
-pub struct FilterExec<B: KvClient = TiKvClient> {
+pub struct FilterExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   pred: Box<Predicate>,
   scratch: anydb_expr::BatchScratch,
 }
 
-impl<B: KvClient> FilterExec<B> {
+impl<B: KvStore> FilterExec<B> {
   /// Creates the operator.
   pub fn new(input: Box<PhysExec<B>>, pred: Predicate, out_ty: Vec<SqlType>) -> Self {
     Self {
@@ -752,7 +752,7 @@ impl<B: KvClient> FilterExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for FilterExec<B> {
+impl<B: KvStore> ExecutorMeta for FilterExec<B> {
   fn name(&self) -> &'static str {
     "Filter"
   }

@@ -4,7 +4,7 @@
 /// end can stream a large relation without the executor ever materializing
 /// the whole table or its formatted text at once. Every frame is charged
 /// against `work_mem` as it is formatted instead of after the fact.
-pub struct CopyToExec<B: KvClient = TiKvClient> {
+pub struct CopyToExec<B: KvStore> {
   input: Box<PhysExec<B>>,
   config: CopyConfig,
   header_name_li: Vec<String>,
@@ -16,7 +16,7 @@ pub struct CopyToExec<B: KvClient = TiKvClient> {
   done: bool,
 }
 
-impl<B: KvClient> CopyToExec<B> {
+impl<B: KvStore> CopyToExec<B> {
   /// Creates a `COPY TO` operator over one child pipeline.
   pub fn new(input: Box<PhysExec<B>>, format: CopyFormat) -> Self {
     Self {
@@ -46,7 +46,7 @@ impl<B: KvClient> CopyToExec<B> {
   }
 }
 
-impl<B: KvClient> CopyToExec<B> {
+impl<B: KvStore> CopyToExec<B> {
   /// Restarts the input payload.
   pub fn reset(&mut self) -> Result<()> {
     self.input.reset()?;
@@ -121,7 +121,7 @@ impl<B: KvClient> CopyToExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for CopyToExec<B> {
+impl<B: KvStore> ExecutorMeta for CopyToExec<B> {
   fn name(&self) -> &'static str {
     "CopyTo"
   }

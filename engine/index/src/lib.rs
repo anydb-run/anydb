@@ -1,16 +1,10 @@
-//! TiKV-aligned secondary indexes, clustered values, vector search and online
-//! backfill.
+//! Secondary indexes, clustered values, vector search and online backfill.
 //!
-//! Keys are emitted in the exact shape TiKV 9 `IndexScanExecutor` expects:
-//! `t{phys_id}_i{index_id}{key columns}{handle?}`. Unique integer
-//! handles store raw big-endian bytes, non-unique integer handles append
-//! `[INT_TAG, encode_i64(v)]`, unique common handles use
+//! Keys are emitted in the layout `t{phys_id}_i{index_id}{key columns}{handle?}`.
+//! Unique integer handles store raw big-endian bytes, non-unique integer
+//! handles append `[INT_TAG, encode_i64(v)]`, unique common handles use
 //! `IndexValueForClusteredIndexVersion1`, `NULLS DISTINCT` demotes
-//! `NULL`-bearing keys to non-unique, and `INCLUDE` payloads stay local
-//! because TiKV cannot decode value-resident columns.
-
-/// Metrics label of one internal index request.
-pub(crate) const INDEX_SOURCE: &str = "internal_index";
+//! `NULL`-bearing keys to non-unique, and `INCLUDE` payloads stay local.
 
 mod error;
 mod expr;
@@ -34,13 +28,15 @@ pub use hnsw::{
   encode_vector,
 };
 pub use key::{
-  CLUSTERED_VALUE_HEAD_LEN, DecodedKeyTail, Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf,
-  LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail,
-  decode_unique_value, encode_key_col_into, encode_unique_value, encode_value_datum, hnsw_node_id,
-  include_datum, index_key_order_preserving, index_prefix, index_prefix_into, index_range,
-  key_datum, scalar, validate_layout,
+  Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,
+  LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail, decode_unique_value,
+  encode_key_col_into, encode_unique_value, encode_value_datum, hnsw_node_id, include_datum,
+  index_key_order_preserving, index_prefix, index_prefix_into, index_range, key_datum,
+  validate_layout,
 };
-pub use online::{KvMutation, Maintainer, diff_entry_mutation_li, write_reorg_batch};
+pub use online::{
+  KvMutation, Maintainer, diff_entry_mutation_li, write_reorg_batch, write_reorg_batch_txn,
+};
 pub use row::{Row, RowView};
 pub use spec::{
   DecodedIndexEntry, IndexSpec, is_tikv_index_wire, supports_tikv_index_pushdown_type_li,

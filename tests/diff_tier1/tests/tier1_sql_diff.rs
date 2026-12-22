@@ -11,16 +11,18 @@ mod test_support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, auth::auth_lookup};
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::{column_li, execute, fail, text_row_li, value};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ValuesExec, cube_set_li, rollup_set_li,
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_pg_engine::auth::auth_lookup;
 use anydb_pg_err::{PgErr, lookup_errmsg_sqlstate};
 use anydb_pg_parser::parse;
 use anydb_pg_proto::{SqlSessionSpi, TransactionStatus};
+use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use test_support::TestError;
 
@@ -51,7 +53,7 @@ async fn grouping_row_li(set_li: Vec<Vec<usize>>) -> Result<Vec<DataRow>, TestEr
     vec![OwnedDatum::Text("b".into()), OwnedDatum::Int8(2)],
     vec![OwnedDatum::Null, OwnedDatum::Int8(3)],
   ];
-  let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+  let mut exec = PhysExec::<ScopedMemKvStore>::Aggregate(Box::new(AggregateExec::new(
     Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Text, SqlType::Int8],
       input,

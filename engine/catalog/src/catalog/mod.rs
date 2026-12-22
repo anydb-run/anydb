@@ -3,24 +3,22 @@
 //! The catalog is a thin transactional wrapper: it never enumerates the whole
 //! namespace, so a deployment with billions of objects still performs O(1)
 //! point reads for a cold table and serves hot tables from [`CatalogCache`].
-//! Every compound write validates and mutates at one `start_ts`, so TiKV
+//! Every compound write validates and mutates inside one [`KvTxn`], so MVCC
 //! optimistic conflict detection covers the keys it read.
 
 use core::result::Result as CoreResult;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId,
-  TableId, TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, strinc, tso_physical_ms,
+  DatabaseId, LeaseOwnerId, MetaUsageCtx, MetaUsageDelta, OrgId, SchemaId, TableId,
+  TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, strinc,
 };
-use anydb_kv::{GetReq, KvClient, KvError, MutOp, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond};
 use anydb_tuple::{ID_LEN, PREFIX_LEN};
-use hipstr::LocalHipStr;
 
 use crate::{
   cache::{CachedTable, CatalogCache, CatalogInvalidation},
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, timeout_err},
   key::{
     CatalogNameKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_DB,
     SYS_META_EXT, SYS_META_NAME, SYS_META_OBJ, SYS_META_OID, SYS_META_SCHEMA, SYS_META_VIEW,
@@ -42,7 +40,10 @@ use crate::{
     DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, OrgPolicy, SchemaDiff, SchemaVer,
     TableExtList, TableKey, TableMeta,
   },
-  txn::{REQUEST_SOURCE, commit_mutation_li_at, is_cas_conflict},
+  txn::{
+    CatalogMutation, CatalogOp, commit_txn_mutations, hlc_to_tso_u64, is_cas_conflict,
+    tso_to_hlc_u64,
+  },
 };
 
 /// Default number of tables kept resident by one core.
@@ -63,7 +64,7 @@ pub type RawPair = (Vec<u8>, Vec<u8>);
 /// logical result size. Because the byte budget may stop a page before its row
 /// cap, a non-empty page always carries the successor of its last key; only an
 /// empty follow-up page ends the stream.
-pub async fn scan_range_page<B: KvClient>(
+pub async fn scan_range_page<B: KvStore>(
   backend: &B,
   begin: Vec<u8>,
   end: Vec<u8>,
@@ -71,40 +72,50 @@ pub async fn scan_range_page<B: KvClient>(
   limit: u32,
   budget: TimeoutBudget,
 ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
-  scan_range_page_req(
-    backend,
-    ScanReq {
-      begin,
-      end,
-      limit,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: REQUEST_SOURCE.into(),
-      budget,
-      now: Instant::now(),
-    },
-  )
-  .await
-}
-
-/// Scans one bounded page from a prepared request.
-///
-/// The row and byte bounds override the caller's logical limit while keeping
-/// the request's snapshot and routing fixed.
-pub async fn scan_range_page_req<B: KvClient>(
-  backend: &B,
-  mut req: ScanReq,
-) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
-  req.limit = req.limit.clamp(1, CATALOG_SCAN_PAGE_ROW_MAX);
-  let pair_li = backend.scan_byte(req, CATALOG_SCAN_PAGE_BYTE_MAX).await?;
+  let deadline = budget_deadline(budget)?;
+  let row_limit = limit.clamp(1, CATALOG_SCAN_PAGE_ROW_MAX) as usize;
+  let range = KeyRange::forward(begin, end, row_limit);
+  let kv_li = backend
+    .scan(&range, Some(tso_to_hlc_u64(ts)), deadline)
+    .await?;
+  let mut pair_li = Vec::with_capacity(kv_li.len());
+  let mut bytes = 0_usize;
+  for pair in kv_li {
+    let entry_bytes = pair.key.len().saturating_add(pair.val.len());
+    if !pair_li.is_empty() && bytes.saturating_add(entry_bytes) > CATALOG_SCAN_PAGE_BYTE_MAX {
+      break;
+    }
+    bytes = bytes.saturating_add(entry_bytes);
+    pair_li.push((pair.key, pair.val));
+  }
   let next = pair_li.last().map(|(key, _)| next_key(key));
   Ok((pair_li, next))
 }
 
-/// Transactional catalog handle bound to one TiKV backend.
-pub struct Catalog<B: KvClient> {
+/// Scans one full range within an active transaction.
+pub(crate) async fn scan_txn_pairs<T: KvTxn>(
+  txn: &T,
+  begin: &[u8],
+  end: &[u8],
+  budget: TimeoutBudget,
+) -> Result<Vec<RawPair>> {
+  let deadline = budget_deadline(budget)?;
+  let kv_li = txn
+    .scan(
+      &KeyRange::forward(begin.to_vec(), end.to_vec(), usize::MAX),
+      deadline,
+    )
+    .await?;
+  Ok(
+    kv_li
+      .into_iter()
+      .map(|pair| (pair.key, pair.val))
+      .collect(),
+  )
+}
+
+/// Transactional catalog handle bound to one [`KvStore`] backend.
+pub struct Catalog<B: KvStore> {
   backend: B,
   cache: CatalogCache,
   /// Per-instance scopes verified to have neither guard nor holder rows.
@@ -173,7 +184,7 @@ fn clamp_meta_byte(byte: usize) -> i64 {
 
 /// Builds grouped metadata deltas from tracked mutations and their old values.
 fn catalog_meta_delta_li(
-  mutation_li: &[MutationEntry],
+  mutation_li: &[CatalogMutation],
   tracked_li: &[(usize, &[u8])],
   old_li: &[Option<Vec<u8>>],
 ) -> Vec<(OrgId, DatabaseId, MetaUsageDelta)> {
@@ -191,15 +202,15 @@ fn catalog_meta_delta_li(
     } else {
       0
     };
-    let (byte_delta, exist_delta) = match entry.op {
-      MutOp::Put => {
-        let new_len = entry.key.len().saturating_add(entry.value.len());
+    let (byte_delta, exist_delta) = match &entry.op {
+      CatalogOp::Put(val) => {
+        let new_len = entry.key.len().saturating_add(val.len());
         (
           clamp_meta_byte(new_len).saturating_sub(clamp_meta_byte(old_byte)),
           i64::from(old.is_none()),
         )
       }
-      MutOp::Delete if old.is_some() => (clamp_meta_byte(old_byte).saturating_neg(), -1),
+      CatalogOp::Delete if old.is_some() => (clamp_meta_byte(old_byte).saturating_neg(), -1),
       _ => continue,
     };
     if byte_delta == 0 && exist_delta == 0 {
@@ -236,7 +247,7 @@ mod table_lock;
 mod table_lock_cache;
 pub use table_lock_cache::decode_table_lock_guard_mask;
 
-impl<B: KvClient> Catalog<B> {
+impl<B: KvStore> Catalog<B> {
   /// Creates an unmetered catalog over `backend` with the default cache capacity.
   ///
   /// Prefer [`Self::with_meta_usage`] for production writers or the explicit
@@ -308,75 +319,74 @@ impl<B: KvClient> Catalog<B> {
     &self.cache
   }
 
-  /// Reads one logical key at a fresh snapshot.
+  /// Opens a new storage transaction under `budget`.
+  pub(crate) async fn begin_txn(&self, budget: TimeoutBudget) -> Result<B::Txn> {
+    let deadline = budget_deadline(budget)?;
+    Ok(self.backend.begin(deadline).await?)
+  }
+
+  /// Allocates a fresh store timestamp encoded as a 64-bit `Tso`.
+  pub(crate) async fn store_ts_u64(&self, budget: TimeoutBudget) -> Result<u64> {
+    let txn = self.begin_txn(budget).await?;
+    hlc_to_tso_u64(txn.start_ts())
+  }
+
+  /// Samples the current store physical millisecond clock.
+  pub(crate) async fn store_now_ms(&self, budget: TimeoutBudget) -> Result<u64> {
+    Ok(self.begin_txn(budget).await?.start_ts().physical_ms)
+  }
+
+  /// Reads one logical key at the latest committed state.
   pub async fn get_raw(&self, key: &[u8], budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let ts = self.backend.tso().await?;
-    self.get_at(key, ts, budget).await
+    let deadline = budget_deadline(budget)?;
+    Ok(self.backend.get(key, None, deadline).await?)
   }
 
   /// Reads one logical key at an existing snapshot.
   async fn get_at(&self, key: &[u8], ts: u64, budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let got = self.get_li_at(&[key], ts, budget).await?;
-    Ok(got.into_iter().next().flatten())
-  }
-
-  /// Batch-reads a slice of logical keys at one existing snapshot.
-  async fn get_li_at(
-    &self,
-    key_li: &[&[u8]],
-    ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<Option<Vec<u8>>>> {
-    let raw_key_li = key_li.iter().map(|key| (*key).to_vec()).collect();
+    let deadline = budget_deadline(budget)?;
     Ok(
       self
         .backend
-        .get(GetReq {
-          key_li: raw_key_li,
-          ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: Some(REQUEST_SOURCE.into()),
-        })
+        .get(key, Some(tso_to_hlc_u64(ts)), deadline)
         .await?,
     )
   }
 
-  /// Writes one logical key through a one-key TiKV transaction.
+  /// Writes one logical key through a single-key transaction.
   pub async fn put_raw(&self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> Result<()> {
     self
       .put_raw_li(&[(key.to_vec(), value.to_vec())], budget)
       .await
   }
 
-  /// Writes a batch of logical keys in one TiKV transaction.
+  /// Writes a batch of logical keys in one transaction.
   pub async fn put_raw_li(&self, pair_li: &[RawPair], budget: TimeoutBudget) -> Result<()> {
-    let Some((primary, _)) = pair_li.first() else {
+    if pair_li.is_empty() {
       return Ok(());
-    };
+    }
     let mutation_li = pair_li
       .iter()
-      .map(|(key, value)| MutationEntry::put(key, value))
+      .map(|(key, value)| CatalogMutation::put(key, value))
       .collect();
-    self.mutate(mutation_li, primary, budget).await.map(|_| ())
+    self.mutate(mutation_li, budget).await.map(|_| ())
   }
 
-  /// Deletes a batch of logical keys in one TiKV transaction.
+  /// Deletes a batch of logical keys in one transaction.
   pub async fn delete_raw_li(&self, key_li: &[Vec<u8>], budget: TimeoutBudget) -> Result<()> {
-    let Some(primary) = key_li.first() else {
+    if key_li.is_empty() {
       return Ok(());
-    };
+    }
     let mutation_li = key_li
       .iter()
-      .map(|key| MutationEntry::delete(key))
+      .map(|key| CatalogMutation::delete(key))
       .collect();
-    self.mutate(mutation_li, primary, budget).await.map(|_| ())
+    self.mutate(mutation_li, budget).await.map(|_| ())
   }
 
   /// Atomically applies one read-modify-write to a single logical key.
   ///
-  /// The read and the conditional write share one `start_ts`, so TiKV
+  /// The read and the conditional write share one transaction, so MVCC
   /// optimistic conflict detection fences a concurrent writer instead of
   /// letting this caller overwrite a newer value. `update` maps the observed
   /// value to the next one (`None` deletes the key); a bounded retry loop
@@ -395,32 +405,24 @@ impl<B: KvClient> Catalog<B> {
     loop {
       // A conflict retry must consume the caller's deadline instead of
       // issuing another round trip after the statement already expired.
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(E::from(Error::Kv(KvError::Base(AnydbBaseError::Timeout(
-          kind,
-        )))));
-      }
-      let start_ts = self
-        .backend
-        .tso()
-        .await
-        .map_err(Error::from)
-        .map_err(E::from)?;
-      let current = self.get_at(key, start_ts, budget).await.map_err(E::from)?;
+      let deadline = budget_deadline(budget).map_err(E::from)?;
+      let txn = self.begin_txn(budget).await.map_err(E::from)?;
+      let current = txn.get(key, deadline).await.map_err(Error::from).map_err(E::from)?;
       let next = update(current.as_deref())?;
       if next.as_deref() == current.as_deref() {
+        let _ = txn.rollback().await;
         return Ok(());
       }
       let entry = match &next {
-        Some(value) => MutationEntry::put(key, value),
-        None => MutationEntry::delete(key),
+        Some(value) => CatalogMutation::put(key, value),
+        None => CatalogMutation::delete(key),
       };
-      let entry = if current.is_some() {
-        entry.with_assertion(Assertion::Exist)
+      let cond = if current.is_some() {
+        WriteCond::IfPresent
       } else {
-        entry.with_assertion(Assertion::NotExist)
+        WriteCond::IfAbsent
       };
-      match self.mutate_at(start_ts, vec![entry], key, budget).await {
+      match self.commit_txn(txn, vec![entry.with_cond(cond)], budget).await {
         Ok(_) => return Ok(()),
         Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < UPDATE_CONFLICT_RETRY_MAX => {
           attempt = attempt.saturating_add(1);
@@ -431,31 +433,31 @@ impl<B: KvClient> Catalog<B> {
     }
   }
 
-  /// Commits one buffered mutation batch through the shared commit kernel.
+  /// Commits one buffered mutation batch in a fresh transaction.
   async fn mutate(
     &self,
-    mutation_li: Vec<MutationEntry>,
-    primary: &[u8],
+    mutation_li: Vec<CatalogMutation>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    let start_ts = self.backend.tso().await?;
-    self.mutate_at(start_ts, mutation_li, primary, budget).await
+    let txn = self.begin_txn(budget).await?;
+    self.commit_txn(txn, mutation_li, budget).await
   }
 
-  /// Commits mutations read at `start_ts`.
-  async fn mutate_at(
+  /// Commits mutations read at `txn`'s snapshot.
+  async fn commit_txn(
     &self,
-    start_ts: u64,
-    mutation_li: Vec<MutationEntry>,
-    primary: &[u8],
+    txn: B::Txn,
+    mutation_li: Vec<CatalogMutation>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
+    let deadline = budget_deadline(budget)?;
     let delta_li = if self.meta_usage.is_some() {
       let tracked_li: Vec<(usize, &[u8])> = mutation_li
         .iter()
         .enumerate()
         .filter(|(_, entry)| {
-          matches!(entry.op, MutOp::Put | MutOp::Delete) && catalog_meta_table(entry.key.as_slice())
+          matches!(entry.op, CatalogOp::Put(_) | CatalogOp::Delete)
+            && catalog_meta_table(entry.key.as_slice())
         })
         .map(|(index, entry)| (index, entry.key.as_slice()))
         .collect();
@@ -464,7 +466,7 @@ impl<B: KvClient> Catalog<B> {
       for (slot, (index, key)) in tracked_li.iter().enumerate() {
         let entry = mutation_li.get(*index);
         if entry.is_some_and(|entry| {
-          entry.op == MutOp::Put && entry.assertion == Some(Assertion::NotExist)
+          matches!(entry.op, CatalogOp::Put(_)) && entry.cond == WriteCond::IfAbsent
         }) {
           continue;
         }
@@ -474,7 +476,7 @@ impl<B: KvClient> Catalog<B> {
       let read_li = if read_key_li.is_empty() {
         Vec::new()
       } else {
-        self.get_li_at(&read_key_li, start_ts, budget).await?
+        txn.batch_get(&read_key_li, deadline).await?
       };
       let mut old_li = vec![None; tracked_li.len()];
       for (slot, value) in read_slot_li.into_iter().zip(read_li) {
@@ -486,14 +488,7 @@ impl<B: KvClient> Catalog<B> {
     } else {
       Vec::new()
     };
-    let fut = commit_mutation_li_at(
-      &self.backend,
-      start_ts,
-      mutation_li,
-      primary,
-      budget,
-      REQUEST_SOURCE,
-    );
+    let fut = commit_txn_mutations(&self.backend, txn, mutation_li, budget);
     let commit_ts = cold_stack(fut).await?;
     if let Some(meta_usage) = &self.meta_usage {
       for (org_id, db_id, delta) in delta_li {
@@ -510,7 +505,7 @@ impl<B: KvClient> Catalog<B> {
     end: Vec<u8>,
     budget: TimeoutBudget,
   ) -> Result<Vec<RawPair>> {
-    let ts = self.backend.tso().await?;
+    let ts = self.store_ts_u64(budget).await?;
     self.scan_at(&begin, &end, ts, budget).await
   }
 
@@ -524,29 +519,24 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<RawPair>> {
     let mut out = Vec::new();
-    let mut stream = self.backend.scan_byte_stream(
-      ScanReq {
-        begin: begin.to_vec(),
-        end: end.to_vec(),
-        limit: CATALOG_SCAN_PAGE_ROW_MAX,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: REQUEST_SOURCE.into(),
-        budget,
-        now: Instant::now(),
-      },
-      CATALOG_SCAN_PAGE_BYTE_MAX,
-    );
+    let mut cursor = begin.to_vec();
     loop {
-      let pair_li = self.backend.scan_byte_stream_next(&mut stream).await?;
+      let (pair_li, next) = self
+        .scan_page_at(cursor, end.to_vec(), ts, CATALOG_SCAN_PAGE_ROW_MAX, budget)
+        .await?;
       if pair_li.is_empty() {
         break;
       }
       out.extend(pair_li);
+      let Some(next_cursor) = next else {
+        break;
+      };
+      if next_cursor.as_slice() >= end {
+        break;
+      }
+      cursor = next_cursor;
       if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
+        return Err(timeout_err(kind));
       }
       hio::maybe_yield().await;
     }
@@ -574,26 +564,32 @@ impl<B: KvClient> Catalog<B> {
     self.cache.apply_invalidation(msg)
   }
 
-  /// Requires the parent schema of one object at `start_ts`.
+  /// Shared-locks and requires the parent schema of one object within `txn`.
   ///
-  /// The success path reads only the schema row, so object creation never
-  /// serializes on the database row. Only a missing schema pays the extra
-  /// database read needed to distinguish a missing database from a missing
-  /// schema.
+  /// The success path reads only the schema row after acquiring a shared lock,
+  /// so object creation never serializes on the database row or another
+  /// concurrent object write while still conflicting with `delete_schema`.
+  /// Only a missing schema pays the extra database read needed to distinguish
+  /// a missing database from a missing schema.
   async fn require_parent_schema(
     &self,
+    txn: &mut B::Txn,
     org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
-    start_ts: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let deadline = budget_deadline(budget)?;
     let schema_row = schema_key(org_id.get(), db_id.get(), schema_id.get());
-    if self.get_at(&schema_row, start_ts, budget).await?.is_some() {
+    txn
+      .lock_keys(&[&schema_row], LockMode::Shared, LockWaitPolicy::NoWait, deadline)
+      .await?;
+    if self.backend.get(&schema_row, None, deadline).await?.is_some() {
       return Ok(());
     }
     if self
-      .get_at(&db_key(org_id.get(), db_id.get()), start_ts, budget)
+      .backend
+      .get(&db_key(org_id.get(), db_id.get()), None, deadline)
       .await?
       .is_none()
     {

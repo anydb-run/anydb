@@ -3,31 +3,25 @@
 use core::{cell::RefCell, pin::pin, time::Duration};
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use anydb::{
-  CdcFeedSpi, CdcOpen, EngineCtx, PgOrgAuth,
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
+use anydb_kv_spi::KvStore;
+use anydb_net::{CancelRegistry, PID_NODE_MASK, Shutdown, TlsAcceptorSlot};
+use anydb_org::{unregister_db_retire_hook, unregister_org_destroy_hook};
+use anydb_pg_engine::{
+  EngineCtx, PgOrgAuth,
   cluster::{EmbedClusterHook, IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReq},
   instance::{DEFAULT_ORG, InvalidationRx},
 };
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
-use anydb_kv::{GcPd, KvClient};
-use anydb_net::{
-  CancelRegistry, CoreStat as ServerStat, PID_NODE_MASK, Shutdown, TlsAcceptorSlot, TlsMode,
-  TlsSource,
-};
-use anydb_org::{unregister_db_retire_hook, unregister_org_destroy_hook};
 use anydb_pg_net::NetCfg;
-use anydb_pg_server::{CancelCfg, IdlePoolGroup, Listener, Server, ServerCfg};
-use hio::{
-  Either,
-  chan::{MAsyncRx, MAsyncTx, mpmc},
-  current_net_core, select,
-  sync::AbortSource,
-  time::sleep,
-  try_spawn_local_in,
-};
+use anydb_pg_server::{CancelCfg, IdlePoolGroup, Listener, Server, ServerCfg, SessionOpenSpi};
+use anydb_runtime::{CdcFeedSpi, CdcOpen};
+use hio::{Either, current_net_core, select, try_spawn_local_in};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
+use hio_conn::{CoreStat as ServerStat, TlsMode, TlsSource};
+use hio_exec::sleep;
+use hio_sync::AbortSource;
 
 use super::{
-  opener::TikvOpener,
   org_destroy::install_pg_org_destroy,
   org_destroy_resume::spawn_gc_recovery_task,
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
@@ -75,7 +69,7 @@ pub(super) struct PeerDbBus {
 /// Everything one SQL worker core needs to bind and serve.
 pub(super) struct WorkerCtx<B, M, O, H>
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   M: ModuleListener,
 {
   /// Daemon configuration.
@@ -130,7 +124,7 @@ where
 /// a session that never observes its abort token; the terminate itself already
 /// signaled every session, so a laggard unwinds after the reply.
 #[doc(hidden)]
-pub async fn wait_local_db_sessions_zero<B: KvClient>(
+pub async fn wait_local_db_sessions_zero<B: KvStore + Clone + 'static>(
   engine: &Rc<EngineCtx<B>>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -152,13 +146,13 @@ pub async fn wait_local_db_sessions_zero<B: KvClient>(
 }
 
 /// Serves one SQL worker core's listeners.
-pub(super) async fn serve_worker<B, S, G, M, O, H>(ctx: WorkerCtx<B, M, O, H>) -> Result<()>
+pub(super) async fn serve_worker<B, S, Op, M, O, H>(ctx: WorkerCtx<B, M, O, H>) -> Result<()>
 where
-  B: KvClient + 'static,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B> + 'static,
-  G: GcPd + 'static,
+  Op: SessionOpenSpi + 'static,
   M: ModuleListener,
-  O: Fn(Rc<EngineCtx<B>>) -> Result<TikvOpener<B, S, G>>,
+  O: Fn(Rc<EngineCtx<B>>) -> Result<Op>,
   H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S>,
 {
   let WorkerCtx {
@@ -412,11 +406,11 @@ where
 }
 
 /// Inputs of the optional PostgreSQL Unix-socket server.
-struct UdsCtx<B, S, G>
+struct UdsCtx<B, S, Op>
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B>,
-  G: GcPd,
+  Op: SessionOpenSpi,
 {
   /// Daemon configuration.
   cfg: DaemonCfg,
@@ -437,17 +431,17 @@ where
   /// Parked-slot group shared with the TCP listeners of the same worker core.
   idle_group: IdlePoolGroup,
   /// Session opener of the local socket.
-  opener: TikvOpener<B, S, G>,
+  opener: Op,
   /// Cluster hook of the local socket.
   hook: EmbedClusterHook<B, S>,
 }
 
 /// Serves the optional PostgreSQL Unix socket on its own server instance.
-async fn serve_uds<B, S, G>(ctx: UdsCtx<B, S, G>) -> Result<()>
+async fn serve_uds<B, S, Op>(ctx: UdsCtx<B, S, Op>) -> Result<()>
 where
-  B: KvClient + 'static,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B> + 'static,
-  G: GcPd + 'static,
+  Op: SessionOpenSpi + 'static,
 {
   let UdsCtx {
     cfg,
@@ -489,7 +483,7 @@ where
 }
 
 /// Builds one worker core's org login resolver.
-pub(super) fn auth_of<B: KvClient>(
+pub(super) fn auth_of<B: KvStore + Clone + 'static>(
   engine: &Rc<EngineCtx<B>>,
   core_id: u32,
 ) -> Result<PgOrgAuth<B>> {

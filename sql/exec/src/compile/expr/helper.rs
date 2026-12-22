@@ -36,7 +36,7 @@ fn subtree_contains(plan: &PlanIr, root: PlanId, target: PlanId) -> bool {
   false
 }
 
-fn as_pk_lookup_target<B: KvClient>(exec: &PhysExec<B>) -> Option<&TableScanExec<B>> {
+fn as_pk_lookup_target<B: KvStore>(exec: &PhysExec<B>) -> Option<&TableScanExec<B>> {
   match exec {
     PhysExec::<B>::Scan(scan) => match scan.as_ref() {
       ScanExec::Table(ts) if ts.is_pk_lookup_target() => Some(ts),
@@ -46,13 +46,13 @@ fn as_pk_lookup_target<B: KvClient>(exec: &PhysExec<B>) -> Option<&TableScanExec
   }
 }
 
-fn combined_out_ty<B: KvClient>(left: &PhysExec<B>, right: &PhysExec<B>) -> Vec<SqlType> {
+fn combined_out_ty<B: KvStore>(left: &PhysExec<B>, right: &PhysExec<B>) -> Vec<SqlType> {
   let mut out_ty = left.schema().to_vec();
   out_ty.extend_from_slice(right.schema());
   out_ty
 }
 
-fn finish_pk_lookup_join<B: KvClient>(
+fn finish_pk_lookup_join<B: KvStore>(
   outer: PhysExec<B>,
   inner: PhysExec<B>,
   mut cfg: PkLookupJoinCfg,
@@ -75,7 +75,7 @@ fn finish_pk_lookup_join<B: KvClient>(
   )))
 }
 
-struct PkLookupBuildReq<'a, B: KvClient = TiKvClient> {
+struct PkLookupBuildReq<'a, B: KvStore> {
   inner: &'a PhysExec<B>,
   inner_offset: usize,
   outer_offset: usize,

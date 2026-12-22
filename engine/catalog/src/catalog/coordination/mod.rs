@@ -1,7 +1,5 @@
 mod advisory;
 
-use anydb_base::tso_physical_ms;
-
 use super::*;
 use crate::{ADVISORY_LOCK_LEN, GC_LEASE_LEN, NODE_LEASE_LEN, SUB_LEASE_LEN};
 
@@ -206,51 +204,45 @@ impl LeaseState for SubLease {
   }
 }
 
-impl<B: KvClient> Catalog<B> {
-  /// Writes one raw value with the assertion implied by `observed`.
-  ///
-  /// The caller already read `observed` at `start_ts`, so the commit performs
-  /// exactly one write and never repeats the snapshot read.
+impl<B: KvStore> Catalog<B> {
+  /// Writes one raw value within `txn` using the precondition implied by `observed`.
   async fn cas_put_observed(
     &self,
-    start_ts: u64,
+    txn: B::Txn,
     key: &[u8],
     observed: Option<&[u8]>,
     next: &[u8],
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let assertion = if observed.is_some() {
-      Assertion::Exist
+    let cond = if observed.is_some() {
+      WriteCond::IfPresent
     } else {
-      Assertion::NotExist
+      WriteCond::IfAbsent
     };
-    let mutation_li = vec![MutationEntry::put(key, next).with_assertion(assertion)];
-    match self.mutate_at(start_ts, mutation_li, key, budget).await {
+    let mutation_li = vec![CatalogMutation::put(key, next).with_cond(cond)];
+    match self.commit_txn(txn, mutation_li, budget).await {
       Ok(_) => Ok(true),
       Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(false),
       Err(err) => Err(err),
     }
   }
 
-  /// Deletes one raw value at `start_ts` only when it still exists.
-  ///
-  /// Every caller already matched the decoded value against its own identity,
-  /// so the `Exist` assertion alone fences a concurrent update or takeover.
+  /// Deletes one raw value within `txn` only when it still exists.
   async fn cas_delete_observed(
     &self,
-    start_ts: u64,
+    txn: B::Txn,
     key: &[u8],
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let mutation_li = vec![MutationEntry::delete(key).with_assertion(Assertion::Exist)];
-    match self.mutate_at(start_ts, mutation_li, key, budget).await {
+    let mutation_li = vec![CatalogMutation::delete(key).with_cond(WriteCond::IfPresent)];
+    match self.commit_txn(txn, mutation_li, budget).await {
       Ok(_) => Ok(true),
       Err(Error::Kv(err)) if is_cas_conflict(&err) => Ok(false),
       Err(err) => Err(err),
     }
   }
 
-  /// Loads one fixed-width coordination lease at a fresh snapshot.
+  /// Loads one fixed-width coordination lease at the latest committed state.
   async fn lease_get<T: LeaseState>(&self, key: &[u8], budget: TimeoutBudget) -> Result<Option<T>> {
     let raw = self.get_raw(key, budget).await?;
     raw.as_deref().map(T::decode).transpose()
@@ -265,9 +257,10 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<T>> {
     check_ttl(ttl_ms)?;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let current_raw = self.get_at(key, start_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let now_ms = txn.start_ts().physical_ms;
+    let current_raw = txn.get(key, deadline).await?;
     let current = current_raw.as_deref().map(T::decode).transpose()?;
     let Some(next) = T::acquire_next(current, template, now_ms, ttl_ms) else {
       return Ok(None);
@@ -275,7 +268,7 @@ impl<B: KvClient> Catalog<B> {
     let next_raw = next.encode();
     if !self
       .cas_put_observed(
-        start_ts,
+        txn,
         key,
         current_raw.as_deref(),
         next_raw.as_ref(),
@@ -297,9 +290,10 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<T>> {
     check_ttl(ttl_ms)?;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let current_raw = self.get_at(key, start_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let now_ms = txn.start_ts().physical_ms;
+    let current_raw = txn.get(key, deadline).await?;
     let Some(current) = current_raw.as_deref().map(T::decode).transpose()? else {
       return Ok(None);
     };
@@ -309,7 +303,7 @@ impl<B: KvClient> Catalog<B> {
     let next_raw = next.encode();
     if !self
       .cas_put_observed(
-        start_ts,
+        txn,
         key,
         current_raw.as_deref(),
         next_raw.as_ref(),
@@ -330,8 +324,9 @@ impl<B: KvClient> Catalog<B> {
     lease_epoch: Option<u64>,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_ts = self.backend.tso().await?;
-    let current_raw = self.get_at(key, start_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let current_raw = txn.get(key, deadline).await?;
     let Some(current) = current_raw.as_deref().map(T::decode).transpose()? else {
       return Ok(false);
     };
@@ -340,7 +335,7 @@ impl<B: KvClient> Catalog<B> {
     {
       return Ok(false);
     }
-    self.cas_delete_observed(start_ts, key, budget).await
+    self.cas_delete_observed(txn, key, budget).await
   }
 
   /// Loads one per-keyspace GC coordinator lease.
@@ -447,10 +442,20 @@ impl<B: KvClient> Catalog<B> {
     if safe_ts == 0 {
       return Ok(None);
     }
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
+    let deadline = budget_deadline(budget)?;
+    let mut txn = self.begin_txn(budget).await?;
+    let now_ms = txn.start_ts().physical_ms;
     let lease_key = gc_lease_key(keyspace_id);
-    let lease_raw = self.get_at(&lease_key, start_ts, budget).await?;
+    if let Err(err) = txn
+      .lock_keys(&[&lease_key], LockMode::Shared, LockWaitPolicy::NoWait, deadline)
+      .await
+    {
+      if is_cas_conflict(&err) {
+        return Ok(None);
+      }
+      return Err(err.into());
+    }
+    let lease_raw = self.backend.get(&lease_key, None, deadline).await?;
     let Some(lease) = lease_raw.as_deref().map(GcLease::decode).transpose()? else {
       return Ok(None);
     };
@@ -458,7 +463,7 @@ impl<B: KvClient> Catalog<B> {
       return Ok(None);
     }
     let key = GcLease::ssi_safe_point_key(keyspace_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
+    let current_raw = txn.get(&key, deadline).await?;
     let current = current_raw
       .as_deref()
       .map(GcLease::decode_counter)
@@ -468,19 +473,13 @@ impl<B: KvClient> Catalog<B> {
       return Ok(Some(current));
     }
     let encoded = GcLease::encode_counter(safe_ts);
-    let assertion = if current_raw.is_some() {
-      Assertion::Exist
+    let cond = if current_raw.is_some() {
+      WriteCond::IfPresent
     } else {
-      Assertion::NotExist
+      WriteCond::IfAbsent
     };
-    // The lease read above is only a precheck; the same transaction locks the
-    // lease row so a concurrent takeover conflicts and can never let a stale
-    // coordinator advance the safe point.
-    let mutation_li = vec![
-      MutationEntry::lock(&lease_key).with_assertion(Assertion::Exist),
-      MutationEntry::put(&key, &encoded).with_assertion(assertion),
-    ];
-    match self.mutate_at(start_ts, mutation_li, &key, budget).await {
+    let mutation_li = vec![CatalogMutation::put(&key, &encoded).with_cond(cond)];
+    match self.commit_txn(txn, mutation_li, budget).await {
       Ok(_) => {}
       Err(Error::Kv(err)) if is_cas_conflict(&err) => return Ok(None),
       Err(err) => return Err(err),
@@ -492,8 +491,9 @@ impl<B: KvClient> Catalog<B> {
   pub async fn bump_node_generation(&self, node_id: u64, budget: TimeoutBudget) -> Result<u64> {
     let key = GcLease::node_generation_key(node_id);
     for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
-      let start_ts = self.backend.tso().await?;
-      let raw = self.get_at(&key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let raw = txn.get(&key, deadline).await?;
       let current = raw
         .as_deref()
         .map(GcLease::decode_counter)
@@ -502,13 +502,13 @@ impl<B: KvClient> Catalog<B> {
       let next = current.saturating_add(1);
       let encoded = GcLease::encode_counter(next);
       if self
-        .cas_put_observed(start_ts, &key, raw.as_deref(), &encoded, budget)
+        .cas_put_observed(txn, &key, raw.as_deref(), &encoded, budget)
         .await?
       {
         return Ok(next);
       }
     }
-    Err(KvError::Conflict.into())
+    Err(KvErr::Conflict.into())
   }
 
   /// Reads the incarnation generation of one compute node at `ts`.
@@ -539,7 +539,7 @@ impl<B: KvClient> Catalog<B> {
 
   /// Lists every live-or-stale compute node lease.
   pub async fn list_node_lease_li(&self, budget: TimeoutBudget) -> Result<Vec<NodeLease>> {
-    let ts = self.backend.tso().await?;
+    let ts = self.store_ts_u64(budget).await?;
     self.list_node_lease_li_at(ts, budget).await
   }
 
@@ -565,7 +565,7 @@ impl<B: KvClient> Catalog<B> {
       };
       cursor = next;
       if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
+        return Err(timeout_err(kind));
       }
       hio::maybe_yield().await;
     }
@@ -619,10 +619,11 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<NodeLease>> {
     check_ttl(ttl_ms)?;
+    let deadline = budget_deadline(budget)?;
     let key = node_lease_key(template.node_id.get());
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
+    let txn = self.begin_txn(budget).await?;
+    let now_ms = txn.start_ts().physical_ms;
+    let current_raw = txn.get(&key, deadline).await?;
     let current = current_raw.as_deref().map(NodeLease::decode).transpose()?;
     let next = match current {
       Some(lease) if lease.is_live(now_ms) && lease.owner_id != template.owner_id => {
@@ -645,7 +646,7 @@ impl<B: KvClient> Catalog<B> {
     };
     let next_raw = next.encode();
     if !self
-      .cas_put_observed(start_ts, &key, current_raw.as_deref(), &next_raw, budget)
+      .cas_put_observed(txn, &key, current_raw.as_deref(), &next_raw, budget)
       .await?
     {
       return Ok(None);

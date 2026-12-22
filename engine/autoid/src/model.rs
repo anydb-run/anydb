@@ -1,6 +1,6 @@
 //! Configuration, cache key and identifier domains of the auto-increment layer.
 
-use anydb_base::EngineKind;
+use anydb_base::{EngineKind, PHYS_EXTENT_BAND_END};
 use anydb_catalog::AUTOID_KIND_COLUMN;
 
 use crate::error::{AutoIdErr, Result};
@@ -331,13 +331,6 @@ pub const GLOBAL_SHARD_BITS: u8 = 6;
 pub const GLOBAL_SHARD_CNT: u64 = 1_u64 << GLOBAL_SHARD_BITS;
 /// Largest shard-local sequence the global encoding can scatter.
 pub const GLOBAL_SEQ_MAX: u64 = (i64::MAX as u64) >> GLOBAL_SHARD_BITS;
-/// Exclusive end of the contiguous physical extent band.
-///
-/// Extents live below `2^30` while [`bounded_sharded_id`] places sharded
-/// physical table ids starting at `PHYS_TABLE_BAND_BASE` (`2^30`) up to
-/// `AutoIdKind::PhysTable.max_val()` (`i64::MAX`), so the two physical-id
-/// domains never overlap while keeping full 63-bit positive `i64` capacity.
-pub use anydb_base::PHYS_EXTENT_BAND_END;
 /// First identifier of the sharded single physical table band.
 pub const PHYS_TABLE_BAND_BASE: i64 = 1_i64 << 30;
 

@@ -1,7 +1,7 @@
 use std::{net::Ipv4Addr, time::Duration};
 
 use anydb_kv_mock::spi::MemKvStore;
-use anydb_kv_spi::{HlcTs, KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
+use anydb_kv_spi::{KeyRange, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_obj_api::MemObjStore;
 use anydb_worker_host::{
   DbHostAdapter, ERROR_KEY_PREFIX, EgressPolicy, HioFetchHost, HioSocketHost, KvErrorSink,
@@ -11,13 +11,13 @@ use anydb_worker_spi::{
   DbHost, ErrorRecord, ErrorSink, FetchHost, ObjGetOpt, ObjGetRes, ObjHost, ObjListOpt, ObjOnlyIf,
   ObjPutMode, ObjPutOpt, ObjRange, SocketHost, SocketStream, WorkerErr, WorkerMethod, WorkerReq,
 };
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core, tcp,
-  time::sleep,
-};
+use hio::{current_net_core, tcp};
+use hio_buf::WriteRentExt;
 use hio_cert::{bundle::server_config_builder, client::client_config_builder};
+use hio_exec::sleep;
 use hio_tls::{TlsAcceptor, TlsConnector};
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
+use hlc_clock::HlcTs;
 use rcgen::generate_simple_self_signed;
 use rustls::{
   RootCertStore,
@@ -251,7 +251,11 @@ async fn obj_db_and_error_sink_adapters() {
     Err(WorkerErr::EgressDenied(_))
   ));
   let m1 = obj
-    .put("ops/cert/index.js", b"export default {}", ObjPutOpt::default())
+    .put(
+      "ops/cert/index.js",
+      b"export default {}",
+      ObjPutOpt::default(),
+    )
     .await
     .unwrap()
     .unwrap();
@@ -310,9 +314,18 @@ async fn obj_db_and_error_sink_adapters() {
     other => panic!("unexpected get outcome: {other:?}"),
   }
   // R2-style list with delimiter folding & cursor pagination.
-  obj.put("assets/a.txt", b"a", ObjPutOpt::default()).await.unwrap();
-  obj.put("assets/b.txt", b"b", ObjPutOpt::default()).await.unwrap();
-  obj.put("assets/sub/c.txt", b"c", ObjPutOpt::default()).await.unwrap();
+  obj
+    .put("assets/a.txt", b"a", ObjPutOpt::default())
+    .await
+    .unwrap();
+  obj
+    .put("assets/b.txt", b"b", ObjPutOpt::default())
+    .await
+    .unwrap();
+  obj
+    .put("assets/sub/c.txt", b"c", ObjPutOpt::default())
+    .await
+    .unwrap();
   let page1 = obj
     .list(ObjListOpt {
       prefix: Some(Box::from("assets/")),
@@ -348,7 +361,10 @@ async fn obj_db_and_error_sink_adapters() {
     Err(WorkerErr::EgressDenied(_))
   ));
   assert_eq!(
-    obj.delete_batch(&["ops/cert/index.js", "missing.js"]).await.unwrap(),
+    obj
+      .delete_batch(&["ops/cert/index.js", "missing.js"])
+      .await
+      .unwrap(),
     1
   );
 

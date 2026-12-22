@@ -576,8 +576,8 @@ impl IndexSpec {
 
   /// Decodes one entry into key columns, `INCLUDE` columns and its handle.
   pub fn decode(&self, entry: &IndexEntry) -> Result<DecodedIndexEntry> {
-    let body = self.entry_body(&entry.key)?;
-    let (key_li, tail) = decode_key_datum_li(body, self.key_column_cnt())?;
+    let mut tail = self.entry_body(&entry.key)?;
+    let key_li = decode_key_datum_li(&mut tail, self.key_column_cnt())?;
     let any_null = key_li
       .iter()
       .any(|value| matches!(value, ScalarValue::Null));
@@ -591,7 +591,7 @@ impl IndexSpec {
       }));
     }
     let tail_handle = has_tail
-      .then(|| decode_index_tail(&tail, self.handle_kind))
+      .then(|| decode_index_tail(tail, self.handle_kind))
       .transpose()?;
     let (value_handle, include_raw) = parse_entry_value(
       self.unique,

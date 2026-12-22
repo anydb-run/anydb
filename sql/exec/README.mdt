@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   sides beyond `work_mem` switch to Grace hash partitioning, and a partition
   that does not shrink falls back to a block nested loop instead of recursive
   spilling.
-- `Sort` and spill runs use `anydb_frame` frames with CRC32; a filter whose
+- `Sort` and spill runs use `lz4_frame` frames with CRC32; a filter whose
   checksum fails is dropped and the run is scanned without filtering. Sorted
   runs keep the caller's `SortKeySpec` order, and descending keys disable the
   memcomparable digest.
@@ -70,9 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `TableSampleExec` intersects each `LocalRegionCache` boundary with the table
   range before stripping the keyspace prefix; `REGIONS()` reads one row per
   region, `BERNOULLI` and `SYSTEM` sample rows or whole regions.
-- `AnalyzeExec` builds the native `REQ_TYPE_ANALYZE` request with
-  `internal_stats` accounting and `not_fill_cache`, then publishes histogram
-  and FM-sketch statistics into `SYS_STATS`.
+- `AnalyzeExec` samples local table or index rows and publishes histograms, distinct estimates and frequent keys to `SYS_STATS`.
 - `CopyFromExec` parses text and CSV rows incrementally, including quoted
   multiline fields and doubled quotes, and uses pipelined flushes only for
   optimistic, lock-free and savepoint-free transactions.

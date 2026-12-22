@@ -229,7 +229,7 @@ impl IntGroupTable {
 
   /// Folds one chunk directly from native column slices without `datum_li_into`
   /// or `SmallVec` key encoding.
-  pub(crate) fn fold_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) fn fold_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     plan: &IntFastPlan,
     chunk: &DataChunk,
@@ -399,7 +399,7 @@ impl IntGroupTable {
 
   /// Finalizes groups `cursor..end` directly into a [`DataChunk`] without
   /// materializing per-group `Vec<OwnedDatum>` entries.
-  pub(crate) fn emit_page<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) fn emit_page<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     range: Range<usize>,
     group_col_li: &[usize],

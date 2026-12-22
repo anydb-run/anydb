@@ -6,6 +6,7 @@ use std::{
   process,
   time::{SystemTime, UNIX_EPOCH},
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -45,7 +46,7 @@ impl Drop for TempDir {
   }
 }
 
-fn value_exec(schema: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(schema: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(schema, row_li)))
 }
 
@@ -69,8 +70,8 @@ impl RowChunkSource for OneRowChunkSource {
 }
 
 async fn collect(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Error> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -93,7 +94,7 @@ fn spill_run_reader_decodes_columnar_chunks_across_blocks() -> TestResult {
   let dir = TempDir::new("reader")?;
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let mut manager = dir.spill(1024);
     let schema = vec![SqlType::Int8, SqlType::Text];
     let row_cnt = 2_300usize;
@@ -130,11 +131,64 @@ fn spill_run_reader_decodes_columnar_chunks_across_blocks() -> TestResult {
 }
 
 #[test]
+fn grace_spill_keeps_all_previously_resident_chunks() -> TestResult {
+  let dir = TempDir::new("hj-transition")?;
+  Runtime::new()?.block_on(async {
+    const BUDGET: usize = 32 * 1024;
+    for spill in [false, true] {
+      let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(BUDGET);
+      // The first two chunks fit together. Only the third forces a Grace transition.
+      let mut row_li = vec![
+        vec![OwnedDatum::Int8(1), OwnedDatum::Text("a".into())],
+        vec![OwnedDatum::Int8(2), OwnedDatum::Text("b".into())],
+      ];
+      if spill {
+        row_li.push(vec![
+          OwnedDatum::Int8(3),
+          OwnedDatum::Text("x".repeat(BUDGET + 1).into()),
+        ]);
+      }
+      let source = OneRowChunkSource { row_li, idx: 0 };
+      let build = Box::new(PhysExec::Scan(Box::new(ScanExec::Chunk(
+        ChunkRowsExec::new(vec![SqlType::Int8, SqlType::Text], Box::new(source)),
+      ))));
+      let probe = (1..=3).map(|key| vec![OwnedDatum::Int8(key)]).collect();
+      let join = HashJoinExec::new(
+        build,
+        value_exec(vec![SqlType::Int8], probe),
+        vec![ScalarExpr::Col(0)],
+        vec![ScalarExpr::Col(0)],
+        JoinKind::Inner,
+        vec![SqlType::Int8, SqlType::Int8, SqlType::Text],
+      )
+      .with_work_mem(BUDGET)
+      .with_spill(dir.spill(BUDGET))
+      .with_probe_spill(dir.spill(BUDGET));
+      let mut exec = PhysExec::HashJoin(Box::new(join));
+      let out = collect(&mut exec, &mut ctx).await?;
+      assert!(matches!(&exec, PhysExec::HashJoin(join) if join.grace_active_for_test() == spill));
+      let mut key_li = Vec::new();
+      for row in out {
+        let [OwnedDatum::Int8(probe), OwnedDatum::Int8(build), _] = row.as_slice() else {
+          return Err("unexpected join output".into());
+        };
+        assert_eq!(probe, build);
+        key_li.push(*build);
+      }
+      key_li.sort_unstable();
+      let expected: &[i64] = if spill { &[1, 2, 3] } else { &[1, 2] };
+      assert_eq!(key_li, expected);
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
 fn hash_join_high_compression_partition_falls_back_cleanly() -> TestResult {
   let dir = TempDir::new("hj-compress")?;
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(4 * 1024);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(4 * 1024);
     let payload = "A".repeat(256);
     let build_row_li: Vec<DataRow> = (0..120)
       .map(|i| {
@@ -170,7 +224,7 @@ fn sort_multi_level_merge_exceeding_max_fanin() -> TestResult {
   let dir = TempDir::new("sort-fanin")?;
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(1)
       .with_spill_dir(dir.0.clone());
     // Emit `MAX_MERGE_FANIN + 36` single-row chunks with `work_mem = 1` so every
@@ -212,7 +266,7 @@ fn distinct_corrected_accounting_spills_under_tight_budget() -> TestResult {
   let dir = TempDir::new("distinct-spill")?;
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(4_096);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(4_096);
     let mut row_li = Vec::new();
     for i in 0..200 {
       row_li.push(vec![OwnedDatum::Int8(i)]);
@@ -238,8 +292,8 @@ fn distinct_corrected_accounting_spills_under_tight_budget() -> TestResult {
 fn window_and_setop_reject_with_53200_and_release_query_tracker() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let tracker = ExecContext::<PgDialect, NoSysView>::fresh_query_tracker(256);
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let tracker = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::fresh_query_tracker(256);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(1_024)
       .with_query_tracker(tracker.clone());
     let rows: Vec<DataRow> = (0..100)
@@ -291,7 +345,7 @@ fn aggregate_rejects_oversized_single_group_at_max_depth() -> TestResult {
   let dir = TempDir::new("agg-oom")?;
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(512);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(512);
     let rows: Vec<DataRow> = (0..100)
       .map(|i| {
         vec![
@@ -340,7 +394,7 @@ fn aggregate_spill_repartitions_oversized_multigroup_seed() -> TestResult {
     let schema = vec![SqlType::Int8, SqlType::Text];
     let out_ty = vec![SqlType::Int8, SqlType::Text];
 
-    let mut mem_ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(16 * 1024 * 1024);
+    let mut mem_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(16 * 1024 * 1024);
     let mut mem_exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
       value_exec(schema.clone(), row_li.clone()),
       vec![0],
@@ -350,7 +404,7 @@ fn aggregate_spill_repartitions_oversized_multigroup_seed() -> TestResult {
     )));
     let mut expected = collect(&mut mem_exec, &mut mem_ctx).await?;
 
-    let mut spill_ctx = ExecContext::new(TimeoutBudget::empty())
+    let mut spill_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(4_096)
       .with_spill_dir(dir.0.clone());
     let mut spill_exec = PhysExec::Aggregate(Box::new(

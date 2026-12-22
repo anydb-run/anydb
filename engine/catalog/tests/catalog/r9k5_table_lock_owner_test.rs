@@ -7,16 +7,13 @@ use anydb_catalog::{
   Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, is_table_lock_key,
   parse_table_lock_holder_key, table_lock_holder_key, table_lock_holder_prefix,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> Result<Catalog<MockTiKvClient>, Box<dyn error::Error>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &MockKvCluster) -> Result<Catalog<ScopedMemKvStore>, Box<dyn error::Error>> {
+  Ok(Catalog::new(cluster.scoped_by_name("anydb")?)?)
 }
 
 fn owner(byte: u8) -> LeaseOwnerId {
@@ -71,7 +68,7 @@ fn holder_key_round_trips_owner_and_rejects_old_layout() -> TestResult {
 fn cross_node_same_session_cannot_bypass_exclusive_lock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -100,7 +97,7 @@ fn cross_node_same_session_cannot_bypass_exclusive_lock() -> TestResult {
 fn cross_node_same_session_compatible_shared_locks_coexist() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -142,7 +139,7 @@ fn cross_node_same_session_compatible_shared_locks_coexist() -> TestResult {
 fn same_node_same_session_accumulates_modes_and_releases_each() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
@@ -184,7 +181,7 @@ fn same_node_same_session_accumulates_modes_and_releases_each() -> TestResult {
 fn release_targets_owner_qualified_holder_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();

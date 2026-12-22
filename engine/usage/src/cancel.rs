@@ -4,7 +4,9 @@ use core::future::Future;
 use std::time::Instant;
 
 use anydb_base::{ColdStack, TimeoutBudget, cold_stack};
-use hio::{Either, select, sync::AbortToken, time::sleep_until};
+use hio::{Either, select};
+use hio_exec::sleep_until;
+use hio_sync::AbortToken;
 
 use crate::error::{Error, Result};
 

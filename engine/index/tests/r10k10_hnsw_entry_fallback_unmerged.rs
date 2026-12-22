@@ -4,13 +4,13 @@
 use std::{error, iter};
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_catalog::commit_mutation_li;
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, Error, KvHnsw, KvHnswIndex, VectorMetric,
   decode_adjacency, encode_adjacency,
 };
-use anydb_kv::MutationEntry;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -42,7 +42,7 @@ fn state_entry(raw: &[u8]) -> Result<Option<u64>, Error> {
   }
 }
 
-async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error> {
+async fn flush_all(index: &mut KvHnswIndex<ScopedMemKvStore>) -> Result<(), Error> {
   while index.flush_delta(256, TimeoutBudget::empty()).await? != 0 {}
   Ok(())
 }
@@ -51,9 +51,8 @@ async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error>
 fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(10101);
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 4)?;
     let budget = TimeoutBudget::empty();
@@ -66,9 +65,9 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     }
     flush_all(&mut index).await?;
 
-    let ts = cluster.tso_one();
-    let entry = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), ts)
+    let entry = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing hnsw state row"))
       .and_then(|raw| state_entry(&raw))?
       .ok_or(Error::CorruptEntry("graph has no entry"))?;
@@ -91,13 +90,11 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     let primary = spec.adjacency_key(0, entry)?;
     commit_mutation_li(
       &kv,
-      vec![MutationEntry::put(
+      vec![CatalogMutation::put(
         &primary,
         &encode_adjacency(&extra_li),
       )],
-      &primary,
       budget,
-      "test",
     )
     .await?;
     // Drop the handle so no warm adjacency row hides the rewritten entry.
@@ -131,9 +128,9 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
     assert_eq!(probe(&before), expected_sorted);
 
     assert_eq!(index.flush_delta(128, budget).await?, 6);
-    let ts = cluster.tso_one();
-    let raw = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), ts)
+    let raw = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing hnsw state row"))?;
     let new_entry = state_entry(&raw)?.ok_or(Error::CorruptEntry("entry was cleared"))?;
     assert!(
@@ -141,8 +138,9 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
       "entry {new_entry} is not a live merged node"
     );
 
-    let adjacency = cluster
-      .get_value(&codec.pack_key(&spec.adjacency_key(0, pending)?), ts)
+    let adjacency = kv
+      .get(&spec.adjacency_key(0, pending)?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("merged pending node has no adjacency row"))?;
     assert!(
       !decode_adjacency(&adjacency)?.is_empty(),
@@ -162,11 +160,10 @@ fn r10k10_fallback_skips_unmerged_high_level_delta() -> TestResult {
 fn r10k10_pending_only_graph_still_recovers_an_entry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(10102);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 4)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 4)?;
     let budget = TimeoutBudget::empty();
     let old_entry = level_nodes(0, 0, 1)[0];
     index
@@ -188,9 +185,9 @@ fn r10k10_pending_only_graph_still_recovers_an_entry() -> TestResult {
     let found = index.search(&vector, 1, 8, budget).await?;
     assert_eq!(found.first().map(|(node, _)| *node), Some(pending));
     assert_eq!(index.flush_delta(16, budget).await?, 2);
-    let ts = cluster.tso_one();
-    let raw = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), ts)
+    let raw = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing hnsw state row"))?;
     assert_eq!(state_entry(&raw)?, Some(pending));
     Ok::<(), Error>(())

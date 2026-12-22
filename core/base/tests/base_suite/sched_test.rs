@@ -4,7 +4,8 @@ use core::time::Duration;
 use std::time::Instant;
 
 use anydb_base::{DirtyDebouncer, TicklessScheduler, TimeoutBudget};
-use hio::{Either, MockRuntime, join, select, time::sleep};
+use hio::{Either, MockRuntime, join, select};
+use hio_exec::sleep;
 
 #[test]
 fn idle_scheduler_arms_no_timer() {

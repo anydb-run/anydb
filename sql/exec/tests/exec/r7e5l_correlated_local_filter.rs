@@ -5,6 +5,7 @@ use std::{
   error,
   rc::Rc,
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
@@ -98,8 +99,8 @@ struct LocalFilterLeaf {
   seen_plan: Rc<RefCell<Option<Rc<PlanIr>>>>,
 }
 
-impl LeafBuilder for LocalFilterLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for LocalFilterLeaf {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -186,8 +187,8 @@ fn and(plan: &mut PlanIr, left: ExprId, right: ExprId) -> ExecResult<ExprId> {
   Ok(plan.push_expr(ExprNode::And(left, right), ty(SqlType::Bool))?)
 }
 
-async fn drain_exec(exec: &mut PhysExec) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<DataRow>> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -204,7 +205,7 @@ struct LocalFilterSpec {
 }
 
 struct CompiledLocalPlan {
-  exec: PhysExec,
+  exec: PhysExec<ScopedMemKvStore>,
   inner_scan_cnt: Rc<Cell<usize>>,
   seen_filter: Rc<RefCell<Option<ExprId>>>,
   seen_plan: Rc<RefCell<Option<Rc<PlanIr>>>>,
@@ -341,7 +342,7 @@ fn compile_local_plan(spec: LocalFilterSpec) -> Result<CompiledLocalPlan, Box<dy
     seen_filter: Rc::clone(&seen_filter),
     seen_plan: Rc::clone(&seen_plan),
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::clone(&plan_rc), leaf)?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::clone(&plan_rc), leaf)?;
   Ok(CompiledLocalPlan {
     exec,
     inner_scan_cnt,

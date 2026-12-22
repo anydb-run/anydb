@@ -6,54 +6,49 @@ use anydb_base::TimeoutBudget;
 use anydb_catalog::{
   Error as CatalogError, Result as CatalogResult, SchemaFence, TableMeta, obj_key,
 };
-use anydb_kv::{GetReq, KvClient, KvError, ReadMode, TiKvTxn};
-use hipstr::LocalHipStr;
+use anydb_kv_spi::{KvErr, KvStore};
 
 use super::types::TxnLifecycle;
 use crate::error::Error;
 
-/// Marks an in-flight commit as undetermined if dropped after `TiKvTxn` left
-/// `Active` without reaching a commit timestamp.
-pub(super) struct CommitAttemptGuard<'a, B: KvClient> {
-  pub(super) txn: &'a mut TiKvTxn<B>,
+/// Marks an in-flight commit as undetermined if dropped before `commit` returns.
+pub(super) struct CommitAttemptGuard<'a> {
   lifecycle: &'a mut TxnLifecycle,
   armed: bool,
 }
 
-impl<'a, B: KvClient> CommitAttemptGuard<'a, B> {
-  /// Arms cancellation detection around `commit_in_place`.
-  pub(super) fn arm(txn: &'a mut TiKvTxn<B>, lifecycle: &'a mut TxnLifecycle) -> Self {
+impl<'a> CommitAttemptGuard<'a> {
+  /// Arms cancellation detection around an in-flight storage commit.
+  pub(super) fn arm(lifecycle: &'a mut TxnLifecycle) -> Self {
     Self {
-      txn,
       lifecycle,
       armed: true,
     }
   }
 
-  /// Disarms the guard once `commit_in_place` returned a result.
+  /// Disarms the guard once storage commit returned a result.
   pub(super) fn disarm(&mut self) {
     self.armed = false;
   }
 }
 
-impl<B: KvClient> Drop for CommitAttemptGuard<'_, B> {
+impl Drop for CommitAttemptGuard<'_> {
   fn drop(&mut self) {
     if !self.armed {
       return;
     }
-    if !self.txn.state().is_active() && self.txn.state().commit_ts().is_none() {
-      *self.lifecycle = TxnLifecycle::Undetermined;
-    }
+    *self.lifecycle = TxnLifecycle::Undetermined;
   }
 }
 
-/// Reloads every uncached schema fence in one `tso() + batch_get` round trip.
-pub(super) async fn check_schema_fence_batch<B: KvClient>(
+/// Reloads every uncached schema fence in one `batch_get` round trip.
+pub(super) async fn check_schema_fence_batch<B: KvStore>(
   backend: &B,
   fence_li: &[SchemaFence],
   budget: TimeoutBudget,
 ) -> CatalogResult<()> {
-  let ts = backend.tso().await?;
+  budget.check(Instant::now())?;
+  let deadline = budget.effective_deadline();
   let key_li: Vec<Vec<u8>> = fence_li
     .iter()
     .map(|fence| {
@@ -65,16 +60,8 @@ pub(super) async fn check_schema_fence_batch<B: KvClient>(
       )
     })
     .collect();
-  let raw_li = backend
-    .get(GetReq {
-      key_li,
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(LocalHipStr::from("internal_catalog")),
-    })
-    .await?;
+  let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+  let raw_li = backend.batch_get(&ref_li, None, deadline).await?;
   for (idx, fence) in fence_li.iter().enumerate() {
     let raw = raw_li
       .get(idx)
@@ -93,11 +80,9 @@ pub(super) async fn check_schema_fence_batch<B: KvClient>(
 }
 
 /// Maps a failed commit onto `40001` unless a deadline fired first.
-pub(super) fn commit_error(err: KvError) -> Error {
+pub(super) fn commit_error(err: KvErr) -> Error {
   match err {
-    KvError::Conflict | KvError::KeyLocked(_) => {
-      Error::Serialization("transaction commit conflict")
-    }
+    KvErr::Conflict | KvErr::KeyLocked => Error::Serialization("transaction commit conflict"),
     other => Error::from(other),
   }
 }

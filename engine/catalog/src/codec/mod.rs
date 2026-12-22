@@ -7,8 +7,9 @@
 //! large allocation.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, PhysExtent, RoleId, SchemaId, SqlType,
-  StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
+  ColId, DatabaseId, EnvelopeReader, EnvelopeWriter, IndexId, OrgId, OwnedDatum, PhysExtent,
+  RoleId, SchemaId, SqlType, StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
+  tlv_critical,
 };
 
 use crate::{
@@ -75,14 +76,14 @@ pub(crate) use table::{
 
 /// Wraps one encoded core body in a forward-compatible envelope.
 pub(crate) fn seal_value(body: Vec<u8>) -> Result<Vec<u8>> {
-  let mut envelope = wire::EnvelopeWriter::new(FORMAT, 0);
-  envelope.tlv(wire::tlv_critical(TAG_VALUE_BODY), &body)?;
+  let mut envelope = EnvelopeWriter::new(FORMAT, 0);
+  envelope.tlv(tlv_critical(TAG_VALUE_BODY), &body)?;
   Ok(envelope.finish()?)
 }
 
 /// Unwraps one plain value body, rejecting an unknown critical trailer item.
 pub(crate) fn open_value(raw: &[u8]) -> Result<&[u8]> {
-  let mut envelope = wire::EnvelopeReader::parse(raw)?;
+  let mut envelope = EnvelopeReader::parse(raw)?;
   envelope.expect_ver(FORMAT)?;
   let mut body = None;
   while let Some(item) = envelope.next_tlv(&VALUE_TLV_LI)? {

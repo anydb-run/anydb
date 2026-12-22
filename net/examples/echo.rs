@@ -8,12 +8,11 @@ use std::{
   process::{ExitCode, Termination},
 };
 
-use anydb_net::{ListenerCfg, NetListener};
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core,
-  tcp::connect,
-};
+use anydb_net::NetListener;
+use hio::{current_net_core, tcp::connect};
+use hio_buf::WriteRentExt;
+use hio_conn::ListenerCfg;
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 /// Success value of one echo run.
 struct Pass;

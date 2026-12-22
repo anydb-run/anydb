@@ -4,14 +4,13 @@ use core::str::FromStr;
 use std::error::Error as StdError;
 
 use anydb_base::{ColId, MICRO_PER_DAY, SqlDecimal, SqlType};
-use anydb_copr::compile_expr_ir;
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
 };
 use anydb_plan::{
   BoundValue, Error as PlanError, ExprTy, OuterRef, PlanId, PlanIr, Slot, SubqueryKind,
   SubqueryRef,
-  opt::{LocalExec, OptimizerPipeline, SplitterCtx, TiKvExec, fold_constants, param_schema_hint},
+  opt::{LocalExec, OptimizerPipeline, SplitterCtx, ScanPushdown, fold_constants, param_schema_hint},
 };
 
 use crate::support::{build_scan, expr, split_plan};
@@ -160,7 +159,7 @@ fn date_interval_range_folds_and_pushes_to_tikv() -> Result<(), Box<dyn StdError
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::Selection { pred_li } => Some(pred_li),
+      ScanPushdown::Selection { pred_li } => Some(pred_li),
       _ => None,
     })
     .expect("date range must produce a pushed selection");
@@ -180,7 +179,6 @@ fn date_interval_range_folds_and_pushes_to_tikv() -> Result<(), Box<dyn StdError
   let ir = plan.expr_ir();
   for pred in pred_li {
     assert!(!is_tikv_pushable(&ir, *pred, &hint, EvalPolicy::PG).is_local());
-    compile_expr_ir(&ir, *pred, &hint, EvalPolicy::PG)?;
   }
   Ok(())
 }

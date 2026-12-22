@@ -3,12 +3,12 @@
 use std::error::Error as StdError;
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_catalog::{autoid_key, commit_mutation_li};
+use anydb_catalog::{CatalogMutation, autoid_key, commit_mutation_li};
 use anydb_index::{
   DELTA_TAG, Error, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, encode_adjacency,
 };
-use anydb_kv::MutationEntry;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_tuple::Error as TupleError;
 use hio::MockRuntime;
 use ihash::hash64;
@@ -44,9 +44,8 @@ fn decode_adjacency_rejects_non_canonical_varint_and_duplicate_delta() -> TestRe
 fn node_of_rejects_trailing_bytes_on_delta_key() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(18201);
     let budget = TimeoutBudget::empty();
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 8)?;
@@ -55,14 +54,7 @@ fn node_of_rejects_trailing_bytes_on_delta_key() -> TestResult {
     bad_key.push(DELTA_TAG);
     bad_key.extend_from_slice(&KvHnsw::scatter(1).to_be_bytes());
     bad_key.push(0xAA);
-    commit_mutation_li(
-      &kv,
-      vec![MutationEntry::put(&bad_key, &[1])],
-      &bad_key,
-      budget,
-      "test",
-    )
-    .await?;
+    commit_mutation_li(&kv, vec![CatalogMutation::put(&bad_key, &[1])], budget).await?;
 
     let err = index
       .flush_delta(8, budget)
@@ -78,9 +70,8 @@ fn node_of_rejects_trailing_bytes_on_delta_key() -> TestResult {
 fn config_rejects_legacy_version_3() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(18202);
     let budget = TimeoutBudget::empty();
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 8)?;
@@ -94,14 +85,7 @@ fn config_rejects_legacy_version_3() -> TestResult {
       legacy.extend_from_slice(&value.to_le_bytes());
     }
     let meta_key = spec.meta_key()?;
-    commit_mutation_li(
-      &kv,
-      vec![MutationEntry::put(&meta_key, &legacy)],
-      &meta_key,
-      budget,
-      "test",
-    )
-    .await?;
+    commit_mutation_li(&kv, vec![CatalogMutation::put(&meta_key, &legacy)], budget).await?;
 
     let err = index
       .put_node(1, &[1.0, 2.0], &[], budget)
@@ -117,22 +101,20 @@ fn config_rejects_legacy_version_3() -> TestResult {
 fn node_seq_key_lives_under_index_prefix_not_global_autoid() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(18203);
     let budget = TimeoutBudget::empty();
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 8)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 8)?;
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x55]);
 
     let node = index.bind_node(&handle, budget).await?;
     assert_eq!(node, 1);
 
-    let ts = cluster.tso_one();
     let seq_key = spec.seq_key()?;
     assert!(seq_key.starts_with(&spec.base_prefix()?));
     assert!(
-      cluster.get_value(&codec.pack_key(&seq_key), ts).is_some(),
+      kv.get(&seq_key, None, None).await?.is_some(),
       "sequence watermark must live under the index prefix"
     );
 
@@ -144,25 +126,24 @@ fn node_seq_key_lives_under_index_prefix_not_global_autoid() -> TestResult {
       hash64(&spec.base_prefix()?),
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&legacy_key), ts)
-        .is_none(),
+      kv.get(&legacy_key, None, None).await?.is_none(),
       "legacy (0, 0, 0xF0) global autoid key must not be written"
     );
 
     // Deleting the index prefix removes every key including the sequence row.
-    let prefix = codec.pack_key(&spec.base_prefix()?);
+    let prefix = spec.base_prefix()?;
     let mut end = prefix.clone();
     if let Some(last) = end.last_mut() {
       *last = last.wrapping_add(1);
     }
-    let remaining: Vec<_> = cluster
-      .scan_range(&prefix, &end, ts, 64)
+    let remaining: Vec<_> = kv
+      .scan(&KeyRange::forward(prefix.clone(), end, 64), None, None)
+      .await?
       .into_iter()
-      .map(|(key, _)| key)
+      .map(|pair| pair.key)
       .filter(|key| key.starts_with(&prefix))
       .collect();
-    assert_eq!(remaining, vec![codec.pack_key(&seq_key)]);
+    assert_eq!(remaining, vec![seq_key]);
     Ok::<(), Error>(())
   })?;
   Ok(())

@@ -12,7 +12,7 @@ const GRACE_SPILL_BATCH_ROW_CNT: usize = 256;
 
 /// Stages a partition slice and seals it once it reaches either
 /// [`GRACE_SPILL_BATCH_ROW_CNT`] or its share of the effective budget.
-async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   manager: &mut SpillManager<SpillBackend>,
   part_buf_li: &mut [Option<DataChunk>],
   part: u16,
@@ -44,7 +44,7 @@ async fn stage_grace_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Flushes every buffered Grace partition chunk into its spill manager.
-async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   manager: &mut SpillManager<SpillBackend>,
   part_buf_li: &mut [Option<DataChunk>],
   ctx: &mut ExecContext<D, P, B>,
@@ -56,9 +56,7 @@ async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     if chunk.is_empty() {
       continue;
     }
-    let Ok(part) = u16::try_from(part) else {
-      continue;
-    };
+    let part = part as u16;
     manager
       .write_run(part, &chunk, RunFilterKind::None, ctx)
       .await?;
@@ -66,7 +64,7 @@ async fn flush_grace_part_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(())
 }
 
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
   /// Uses a caller-provided device for Grace build partitions.
   pub fn with_spill(mut self, spill: SpillManager<SpillBackend>) -> Self {
     self.spill = Some(spill);
@@ -127,9 +125,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let build_width = self.build_width;
     let mut mark = vec![false; build_width];
     for &col in out_col_li {
-      if let Some(slot) = mark.get_mut(col) {
-        *slot = true;
-      }
+      *mark.get_mut(col).ok_or(Error::RowWidth)? = true;
     }
     // Expressions that need the original row layout keep every build column.
     if !self
@@ -158,7 +154,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let mut proj_ty_li = Vec::with_capacity(keep_col_li.len());
     for (stored, &orig) in keep_col_li.iter().enumerate() {
       col_map[orig] = Some(stored);
-      proj_ty_li.push(build_ty_li.get(orig).copied().unwrap_or(SqlType::Unknown));
+      proj_ty_li.push(*build_ty_li.get(orig).ok_or(Error::RowWidth)?);
     }
     for key in &mut self.build_key_li {
       if let ScalarExpr::Col(col) = key {
@@ -191,12 +187,6 @@ impl<B: KvClient> HashJoinExec<B> {
       out_lane_li.push(lane);
     }
     DataChunk::from_lane_li(self.build_proj_ty.clone(), out_lane_li, row_cnt, sel_row_li)
-  }
-
-  /// Copies one original build column value from a stored build chunk.
-  fn build_owned(&self, chunk: &DataChunk, row: usize, col: usize) -> Option<OwnedDatum> {
-    let stored = (*self.build_col_map.get(col)?)?;
-    chunk.owned(row, stored)
   }
 
   /// Appends one full-width build row into join output layout.
@@ -241,7 +231,7 @@ impl<B: KvClient> HashJoinExec<B> {
           None => context_spill(ctx)?,
         };
         manager = manager.with_collation_is_binary(self.collation_is_binary);
-        let mut accumulated_li = take(&mut self.build_chunk_li);
+        let accumulated_li = take(&mut self.build_chunk_li);
         // Release the resident bucket, handles and match metadata before
         // partitioning so Grace buffers do not overlap the old build state.
         self.bucket.release();
@@ -250,16 +240,12 @@ impl<B: KvClient> HashJoinExec<B> {
         self.null_build_idx_li = Vec::new();
         self.build_handle_li = Vec::new();
         self.matched = Vec::new();
-        let mut index = 0usize;
-        while index < accumulated_li.len() {
+        for (index, accumulated) in accumulated_li.into_iter().enumerate() {
           ctx.tick(index)?;
-          let accumulated = accumulated_li.remove(0);
           self
             .partition_build(&mut manager, &mut build_part_buf_li, &accumulated, ctx)
             .await?;
-          index = index.saturating_add(1);
         }
-        drop(accumulated_li);
         self
           .partition_build(&mut manager, &mut build_part_buf_li, &chunk, ctx)
           .await?;
@@ -279,11 +265,7 @@ impl<B: KvClient> HashJoinExec<B> {
       self.initialized = true;
       return Ok(());
     }
-    self.flat_build_keys = FlatBuildKeys::build(
-      &self.build_chunk_li,
-      &self.build_key_li,
-      self.build_handle_li.len(),
-    );
+    self.prepare_flat_keys();
     self.filter = self.build_runtime_filter(work_mem, ctx).await?;
     self.push_probe_runtime_filter();
     self.initialized = true;
@@ -299,7 +281,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.absorb_build_with_hash(chunk, None, ctx).await
   }
 
-  /// Absorbs one build batch, reusing precomputed key hashes when their length matches.
+  /// Absorbs one build batch, reusing precomputed key hashes after batch validation.
   async fn absorb_build_with_hash<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: DataChunk,
@@ -311,8 +293,8 @@ impl<B: KvClient> HashJoinExec<B> {
     let handle_base =
       u32::try_from(self.build_handle_li.len()).map_err(|_| Error::WorkMemExceeded)?;
     let hash_li = match pre_hash_li {
-      Some(hash_li) if hash_li.len() == row_len => hash_li,
-      _ => self.hash_batch(&chunk, &self.build_key_li, ctx).await?,
+      Some(hash_li) => hash_li,
+      None => self.hash_batch(&chunk, &self.build_key_li, ctx).await?,
     };
     for (row, hash) in hash_li.iter().enumerate() {
       ctx.tick(row)?;
@@ -324,7 +306,7 @@ impl<B: KvClient> HashJoinExec<B> {
         self.null_build_idx_li.push(idx);
       }
     }
-    self.bucket.push_many(&hash_li);
+    self.bucket.push_many(&hash_li)?;
     self.build_handle_li.reserve(row_len);
     for row in 0..row_len {
       self.build_handle_li.push(RowHandle {
@@ -348,29 +330,15 @@ impl<B: KvClient> HashJoinExec<B> {
     chunk: &DataChunk,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
     let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
     let hash_li = self.hash_batch(chunk, &self.build_key_li, ctx).await?;
-    for (index, hash) in hash_li.iter().enumerate() {
-      ctx.tick(index)?;
-      let part = match hash {
-        Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-        None => {
-          self.build_has_null = true;
-          GRACE_NULL_PART
-        }
-      };
-      if let Some(slot) = part_li.get_mut(usize::from(part)) {
-        slot.push(index);
-      }
-    }
+    let part_li = grace_rows(&hash_li, ctx)?;
+    self.build_has_null |= !part_li[usize::from(GRACE_NULL_PART)].is_empty();
     for (part, row_li) in part_li.iter().enumerate() {
       if row_li.is_empty() {
         continue;
       }
-      let Ok(part) = u16::try_from(part) else {
-        continue;
-      };
+      let part = part as u16;
       let part_chunk = chunk.select(row_li)?;
       stage_grace_part(manager, part_buf_li, part, part_chunk, flush_byte, ctx).await?;
     }
@@ -391,25 +359,13 @@ impl<B: KvClient> HashJoinExec<B> {
     let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
     while let Some(chunk) = next_boxed(self.probe.as_mut().ok_or(Error::RowWidth)?, ctx).await? {
       ctx.checkpoint().await?;
-      let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
       let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
-      for (index, hash) in hash_li.iter().enumerate() {
-        ctx.tick(index)?;
-        let part = match hash {
-          Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-          None => GRACE_NULL_PART,
-        };
-        if let Some(slot) = part_li.get_mut(usize::from(part)) {
-          slot.push(index);
-        }
-      }
+      let part_li = grace_rows(&hash_li, ctx)?;
       for (part, row_li) in part_li.iter().enumerate() {
         if row_li.is_empty() {
           continue;
         }
-        let Ok(part) = u16::try_from(part) else {
-          continue;
-        };
+        let part = part as u16;
         let part_chunk = chunk.select(row_li)?;
         stage_grace_part(
           &mut probe_spill,
@@ -571,9 +527,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let mut hash_li = Vec::with_capacity(row_len);
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
     for row in 0..row_len {
-      if !rf_pass.get(row).copied().unwrap_or(true)
-        || key0_hashes.get(row).copied().flatten().is_none()
-      {
+      if !rf_pass[row] || key0_hashes[row].is_none() {
         hash_li.push(None);
         continue;
       }
@@ -737,4 +691,18 @@ impl<B: KvClient> HashJoinExec<B> {
     }
     Ok(Some(hash_key_bytes(&out)))
   }
+}
+
+/// Group rows in input order, with a separate partition for null keys.
+fn grace_rows<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
+  hashes: &[Option<u64>],
+  ctx: &ExecContext<D, P, B>,
+) -> Result<Vec<Vec<usize>>> {
+  let mut rows = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
+  for (index, hash) in hashes.iter().enumerate() {
+    ctx.tick(index)?;
+    let part = hash.map_or(GRACE_NULL_PART, |h| (h % u64::from(GRACE_PART_CNT)) as u16);
+    rows[usize::from(part)].push(index);
+  }
+  Ok(rows)
 }

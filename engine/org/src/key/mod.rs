@@ -3,7 +3,7 @@
 //! Every org row follows `b't' || encode_i64(sys_table_id) || b"_r"` and
 //! leads with a one-byte row tag. Org and role names have globally unique
 //! index rows so two stateless compute nodes can never commit the same name:
-//! TiKV rejects the conflicting index write. The control-plane tables stay
+//! the KV store rejects the conflicting index write. The control-plane tables stay
 //! inside the `[1, 64)` metadata window. Durable connection-quota leases use a
 //! separate table above [`META_STREAM_END`] because a hot lease rewrite must
 //! never invalidate the cached org snapshot.

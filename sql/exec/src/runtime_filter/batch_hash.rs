@@ -7,9 +7,10 @@
 use anydb_base::SqlType;
 use smallvec::SmallVec;
 
+use xor_filter::{DEFAULT_BITS_PER_KEY, FastLocalBloom, FastLocalBloomBuilder};
+
 use super::{
   FilterBody, FilterBuildCfg, MAX_BLOOM_KEY_CNT, NumericHash, RuntimeFilter, bf8_from_hash_li,
-  bloom::{BloomBuilder, BloomFilter, bloom_byte_for_keys},
   build_budget::{filter_build_peak_byte, vec_growth_capacity},
   canonical_hash_datum, canonical_hash_datum_exact,
   direct_hash::{
@@ -596,11 +597,13 @@ impl RuntimeFilter {
       return Ok(disabled());
     }
     if total_rows <= MAX_BLOOM_KEY_CNT {
-      let bloom_byte = bloom_byte_for_keys(total_rows).unwrap_or(usize::MAX);
+      let bloom_byte =
+        FastLocalBloomBuilder::byte_len_for_keys(total_rows, DEFAULT_BITS_PER_KEY)
+          .unwrap_or(usize::MAX);
       if bloom_byte > cfg.budget_byte {
         return Ok(disabled());
       }
-      let Some(mut builder) = BloomBuilder::with_key_count(total_rows) else {
+      let Ok(mut builder) = FastLocalBloomBuilder::with_key_count(total_rows) else {
         return Ok(disabled());
       };
       let mut push = |hash: u64| builder.push_hash(hash);
@@ -656,11 +659,41 @@ impl RuntimeFilter {
     let dst = &mut out[..len];
     match body {
       FilterBody::Bloom(filter) => {
-        for (slot, opt) in dst.iter_mut().zip(src) {
-          *slot = match opt {
-            Some(hash) => filter.contains(*hash),
-            None => true,
-          };
+        const CHUNK: usize = 64;
+        let mut raw_hash_li = [0_u64; CHUNK];
+        let mut pos_li = [0_usize; CHUNK];
+        let mut res_li = [false; CHUNK];
+        let mut packed = 0_usize;
+        for (pos, opt) in src.iter().enumerate() {
+          match opt {
+            Some(hash) => {
+              raw_hash_li[packed] = *hash;
+              pos_li[packed] = pos;
+              packed += 1;
+              if packed == CHUNK {
+                filter.contains_batch(&raw_hash_li, &mut res_li);
+                for i in 0..CHUNK {
+                  if let Some(slot) = dst.get_mut(pos_li[i]) {
+                    *slot = res_li[i];
+                  }
+                }
+                packed = 0;
+              }
+            }
+            None => {
+              if let Some(slot) = dst.get_mut(pos) {
+                *slot = true;
+              }
+            }
+          }
+        }
+        if packed > 0 {
+          filter.contains_batch(&raw_hash_li[..packed], &mut res_li[..packed]);
+          for i in 0..packed {
+            if let Some(slot) = dst.get_mut(pos_li[i]) {
+              *slot = res_li[i];
+            }
+          }
         }
       }
       FilterBody::Bf8(filter) => {
@@ -720,8 +753,8 @@ impl RuntimeFilter {
     }
     let body = if hash_li.len() <= MAX_BLOOM_KEY_CNT {
       FilterBody::Bloom(
-        BloomFilter::from_hashes(&hash_li)
-          .ok_or(Error::Invalid("runtime filter construction failed"))?,
+        FastLocalBloom::from_hashes(&hash_li)
+          .map_err(|_| Error::Invalid("runtime filter construction failed"))?,
       )
     } else {
       FilterBody::Bf8(

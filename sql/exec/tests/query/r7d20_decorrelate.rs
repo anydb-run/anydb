@@ -2,6 +2,7 @@
 //! correlated scalar aggregate subqueries with full SQL 3VL semantics.
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_exec::{ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, RowChunkSource, ScanExec, compile_rc};
 use anydb_expr::{BinaryOp, ExprNode, FuncId};
 use anydb_plan::{ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef};
@@ -82,8 +83,8 @@ struct TestLeaf {
   inner: TableSpec,
 }
 
-impl LeafBuilder for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -128,8 +129,8 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: usize) -> ExecResult<Pla
   })))?)
 }
 
-async fn drain_exec(exec: &mut PhysExec) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<DataRow>> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -148,7 +149,7 @@ struct QuantifiedPlanSpec {
   project_verdict: bool,
 }
 
-type CompiledPlanResult = Result<(PhysExec, Rc<Cell<usize>>), Box<dyn error::Error>>;
+type CompiledPlanResult = Result<(PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>), Box<dyn error::Error>>;
 
 /// Compiles `SELECT outer.id [, verdict] FROM outer [WHERE outer.x <op> ANY/ALL (SELECT inner.y FROM inner [WHERE inner.k = outer.k])]`.
 /// Outer columns: `(id, k, x)`. Inner columns: `(k, y)` when correlated, `(y)` when uncorrelated.
@@ -299,7 +300,7 @@ fn compile_quantified_plan(spec: QuantifiedPlanSpec) -> CompiledPlanResult {
       scan_cnt: Rc::clone(&inner_scan_cnt),
     },
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
   Ok((exec, inner_scan_cnt))
 }
 

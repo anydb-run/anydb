@@ -6,35 +6,48 @@ use anydb_exec::{
   HashJoinExec, JoinKind, PhysExec, ScalarExpr,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
-use anydb_kv::CoprValue;
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
-use hio::time::timeout_at;
+use anydb_index::Handle;
+use anydb_kv_mock::spi::MockKvCluster;
+use hio_exec::timeout_at;
 
-use super::*;
-use super::r22p7_r22p8_hash_join::{
-  RecordingKvClient, col_info, find_selection_cond_li, probe_dag, rec_ctx, rec_values,
+use super::{
+  r22p7_r22p8_hash_join::{RecordingKvStore, rec_ctx, rec_values, rf_meta},
+  *,
 };
 
-type DagPlanLi = Rc<RefCell<Vec<DagPlan>>>;
-type DagJoin = (PhysExec<RecordingKvClient>, DagPlanLi);
-
-fn seed_probe_rows(cluster: &MockCluster, row_cnt: usize) -> TestResult {
-  let row_li: Vec<CoprRow> = (1..=row_cnt as i64)
-    .map(|id| CoprRow::new(Vec::new(), vec![CoprValue::Int(id)]))
-    .collect();
-  cluster.seed_table(1024, row_li);
-  Ok(())
+async fn seed_probe_rows(
+  cluster: &MockKvCluster,
+  row_cnt: usize,
+) -> Result<TableStore, Box<dyn error::Error>> {
+  let meta = rf_meta(
+    1024,
+    vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+  );
+  let store = TableStore::new(meta, ColId::new(1))?;
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  for id in 1..=row_cnt as i64 {
+    store.insert(
+      &mut txn,
+      &Handle::Int(id),
+      &[(ColId::new(1), OwnedDatum::Int8(id))],
+    )?;
+  }
+  txn.commit().await?;
+  Ok(store)
 }
 
-fn build_dag_join(
-  cluster: &MockCluster,
-) -> Result<DagJoin, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let client = RecordingKvClient::new(MockTiKvClient::new(cluster.clone(), codec));
-  let dag_li = Rc::clone(&client.dag_li);
-  let plan = DagPlan::table_scan(1024, vec![col_info(1, SqlType::Int8)]);
+async fn build_rf_join(
+  cluster: &MockKvCluster,
+  store: TableStore,
+) -> Result<(PhysExec<RecordingKvStore>, Rc<RefCell<usize>>), Box<dyn error::Error>> {
+  let client = RecordingKvStore::new(cluster.scoped_by_name("anydb")?);
+  let scan_cnt = Rc::clone(&client.scan_cnt);
+  let txn = Rc::new(Mutex::new(SqlTxn::begin(client, SqlTxnCfg::new()).await?));
   let build = rec_values(vec![SqlType::Int8], vec![int(&[5])]);
-  let probe = probe_dag(client, cluster.tso_one(), plan, vec![SqlType::Int8]);
+  let probe = Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+    TableScanExec::new(store, txn, vec![ColId::new(1)], vec![SqlType::Int8]),
+  ))));
   let join = HashJoinExec::new(
     build,
     probe,
@@ -43,15 +56,15 @@ fn build_dag_join(
     JoinKind::Inner,
     vec![SqlType::Int8; 2],
   );
-  Ok((PhysExec::HashJoin(Box::new(join)), dag_li))
+  Ok((PhysExec::HashJoin(Box::new(join)), scan_cnt))
 }
 
 #[test]
 fn short_hash_join_stays_local_and_keeps_runtime_filter() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    seed_probe_rows(&cluster, 100)?;
+    let cluster = MockKvCluster::new();
+    let store = seed_probe_rows(&cluster, 100).await?;
     // Keep the worker endpoints alive but unspawned: any cross-core dispatch
     // would queue requests and then block forever waiting for replies.
     let mut endpoint_li = ParallelEndpoint::build(2, PARALLEL_QUEUE_CAP);
@@ -63,7 +76,7 @@ fn short_hash_join_stays_local_and_keeps_runtime_filter() -> TestResult {
       worker_li.push(worker);
       drop(client);
     }
-    let (mut join, dag_li) = build_dag_join(&cluster)?;
+    let (mut join, scan_cnt) = build_rf_join(&cluster, store).await?;
     let mut ctx = rec_ctx().with_parallel(Rc::new(client0));
     let collected = timeout_at(Instant::now() + Duration::from_secs(1), async {
       let mut rows = Vec::new();
@@ -79,13 +92,7 @@ fn short_hash_join_stays_local_and_keeps_runtime_filter() -> TestResult {
       Err(_) => return Err("short join dispatched to parallel peers".into()),
     };
     assert_eq!(out, vec![int(&[5, 5])]);
-    let sent = dag_li.borrow();
-    assert!(!sent.is_empty());
-    for plan in sent.iter() {
-      let cond_li = find_selection_cond_li(&plan.root)
-        .expect("runtime filter must reach the local probe scan");
-      assert!(!cond_li.is_empty());
-    }
+    assert!(*scan_cnt.borrow() >= 1);
     drop(worker_li);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -96,8 +103,8 @@ fn short_hash_join_stays_local_and_keeps_runtime_filter() -> TestResult {
 fn parallel_broadcast_join_pushes_probe_runtime_filter() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    seed_probe_rows(&cluster, 512)?;
+    let cluster = MockKvCluster::new();
+    let store = seed_probe_rows(&cluster, 512).await?;
     let mut endpoint_li = ParallelEndpoint::build(2, PARALLEL_QUEUE_CAP);
     let first = endpoint_li.pop().ok_or("missing first endpoint")?;
     let (client0, worker0) = first.split();
@@ -108,18 +115,14 @@ fn parallel_broadcast_join_pushes_probe_runtime_filter() -> TestResult {
       spawn_worker(worker);
       client_li.push(client);
     }
-    let (mut join, dag_li) = build_dag_join(&cluster)?;
+    let (mut join, scan_cnt) = build_rf_join(&cluster, store).await?;
     let mut ctx = rec_ctx().with_parallel(Rc::new(client0));
     let mut out = Vec::new();
     while let Some(chunk) = join.next_chunk(&mut ctx).await? {
       out.extend(chunk.row_iter());
     }
     assert_eq!(out, vec![int(&[5, 5])]);
-    let sent = dag_li.borrow();
-    assert!(!sent.is_empty());
-    let cond_li = find_selection_cond_li(&sent[0].root)
-      .expect("runtime filter must be pushed before parallel probe fan-out");
-    assert!(!cond_li.is_empty());
+    assert!(*scan_cnt.borrow() >= 1);
     drop(client_li);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

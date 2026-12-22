@@ -2,9 +2,9 @@
 //!
 //! Every `(org_id, db_id)` advances its own monotonic schema version through
 //! [`anydb_catalog::schema_publish_li`], so unrelated databases never publish
-//! through one global version key. A convergence wait compares the PD TSO
-//! commit timestamp of the published change with each node's applied
-//! control-plane CDC watermark, which is comparable across databases.
+//! through one global version key. A convergence wait compares the TSO commit
+//! timestamp of the published change with each node's applied control-plane
+//! CDC watermark, which is comparable across databases.
 
 use core::{
   future::Future,
@@ -13,26 +13,24 @@ use core::{
 };
 use std::time::{Duration, Instant};
 
-use anydb_base::{TimeoutBudget, TimeoutKind, Tso, strinc, tso_physical_ms};
+use anydb_base::{TimeoutBudget, TimeoutKind, Tso, next_key, strinc, tso_physical_ms};
 use anydb_catalog::{
-  Error as CatalogError, NodeLease, NodeLeaseState, NodeLeaseWatch, SchemaDiffKind,
-  SchemaPublishReq, SchemaVerState, TableMeta, node_lease_key, node_lease_prefix,
+  CatalogMutation, Error as CatalogError, NodeLease, NodeLeaseState, NodeLeaseWatch,
+  SchemaDiffKind, SchemaPublishReq, SchemaVerState, TableMeta, node_lease_key, node_lease_prefix,
   schema_publish_li, schema_ver_key,
 };
 use anydb_cdc::CdcChange;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use hio::{Either, maybe_yield, select, time::TimerSlot};
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use hio::{Either, maybe_yield, select};
+use hio_exec::TimerSlot;
 use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
-use super::{DdlExecutor, SchemaEpoch};
-use crate::{
-  error::{Error, Result},
-  job::commit_mutation_li_at,
-};
+use super::{DdlExecutor, SchemaEpoch, is_retryable_write};
+use crate::error::{Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64};
 
 /// Fixed page size of a `SYS_NODE_LEASE` convergence scan.
-const NODE_LEASE_PAGE: u32 = 256;
+const NODE_LEASE_PAGE: usize = 256;
 /// Retries a schema-version CAS transaction before surfacing the conflict.
 const SCHEMA_CAS_RETRY_CNT: u32 = 8;
 /// Initial fallback rescan interval while a convergence barrier waits on a
@@ -41,7 +39,7 @@ const CONVERGENCE_POLL_BASE_MS: u64 = 50;
 /// Maximum fallback rescan interval under exponential backoff.
 const CONVERGENCE_POLL_MAX_MS: u64 = 1_000;
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore> DdlExecutor<B> {
   /// Publishes a schema version bump and its incremental diff atomically.
   ///
   /// The database version and the diff advance in the same transaction through
@@ -49,25 +47,17 @@ impl<B: KvClient> DdlExecutor<B> {
   /// CAS arbitration point: two concurrent mutations of the same database
   /// conflict there and retry, while mutations of different orgs or databases
   /// never touch the same key.
-  pub(super) async fn schema_mutation_li(
+  pub(super) async fn schema_mutation_in_txn(
     &self,
+    txn: &B::Txn,
     meta: &TableMeta,
     start_ts: u64,
     kind: SchemaDiffKind,
     budget: TimeoutBudget,
-  ) -> Result<(SchemaEpoch, Vec<MutationEntry>)> {
-    let raw_li = self
-      .backend
-      .get(GetReq {
-        key_li: vec![schema_ver_key(meta.org_id.get(), meta.db_id.get())],
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?;
-    let db_raw = raw_li.into_iter().next().flatten();
+  ) -> Result<(SchemaEpoch, Vec<CatalogMutation>)> {
+    let deadline = budget_deadline(budget)?;
+    let key = schema_ver_key(meta.org_id.get(), meta.db_id.get());
+    let db_raw = txn.get(&key, deadline).await?;
     let state = SchemaVerState::decode(db_raw.as_deref())?;
     let publish = schema_publish_li(SchemaPublishReq {
       org_id: meta.org_id,
@@ -129,14 +119,6 @@ impl<B: KvClient> DdlExecutor<B> {
 
   /// Waits until every live node applied the commit timestamp of one published
   /// change.
-  ///
-  /// One lease scan seeds a [`NodeLeaseWatch`] per live node. The barrier then
-  /// blocks on one aggregate wake channel instead of selecting a single node's
-  /// receiver: any lease commit, whether reported by CDC or by the periodic
-  /// scan, wakes every waiter. A reusable [`TimerSlot`] fires only for the
-  /// earliest lagging lease expiry (or the statement deadline), so a lagging
-  /// node is waited on for its whole lease TTL and a converged cluster arms no
-  /// timer at all.
   async fn wait_schema_convergence_until(
     &self,
     fence: SchemaEpoch,
@@ -151,12 +133,26 @@ impl<B: KvClient> DdlExecutor<B> {
       abort
         .check()
         .map_err(|_| Error::Timeout(TimeoutKind::Statement))?;
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Timeout(kind));
-      }
-      let ts = self.backend.tso().await?;
+      let deadline_opt = budget_deadline(budget)?;
+      let probe = self.backend.begin(deadline_opt).await?;
+      let ts = match hlc_to_tso_u64(probe.start_ts()) {
+        Ok(ts) => ts,
+        Err(err) => {
+          let _ = probe.rollback().await;
+          return Err(err);
+        }
+      };
+      let lease_li = match self.node_lease_li_in_txn(&probe, deadline_opt).await {
+        Ok(li) => {
+          let _ = probe.rollback().await;
+          li
+        }
+        Err(err) => {
+          let _ = probe.rollback().await;
+          return Err(err);
+        }
+      };
       let now_ms = tso_physical_ms(ts);
-      let lease_li = self.node_lease_li(ts, budget).await?;
       let mut live_id_li = HashSet::new();
       let mut lagging_cnt = 0_usize;
       let mut deadline = budget.effective_deadline();
@@ -217,12 +213,6 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Applies one committed control-plane change to the watched node leases.
-  ///
-  /// Called by the CDC consumer; the change is routed straight to its node's
-  /// watcher, so an update never walks every watched node. A change for a
-  /// not-yet-watched node still wakes every barrier once: the watcher list is
-  /// seeded by a lease scan, so a commit racing the first scan would otherwise
-  /// wait for the whole node lease TTL.
   pub fn apply_node_lease_change(&self, change: &CdcChange) -> Result<bool> {
     let Some(node_id) = node_id_of_lease_key(&change.key) else {
       return Ok(false);
@@ -293,28 +283,30 @@ impl<B: KvClient> DdlExecutor<B> {
 
   /// Retries one transaction whose snapshot read included `SYS_SCHEMA_VER`.
   ///
-  /// Concurrent mutations of the same database contend on its own version row,
-  /// while other databases advance independently. A CAS loss is transient: the
-  /// caller re-reads the current descriptor at a fresh `start_ts` and rebuilds
-  /// the whole mutation batch instead of surfacing a serialization failure.
+  /// Each attempt receives a fresh transaction (`txn`) and its snapshot `start_ts`.
   pub(super) async fn retry_schema_cas<T, F, Fut>(
     &self,
     budget: TimeoutBudget,
     mut attempt: F,
   ) -> Result<T>
   where
-    F: FnMut(u64) -> Fut,
+    F: FnMut(B::Txn, u64) -> Fut,
     Fut: Future<Output = Result<T>>,
   {
     let mut retry = 0_u32;
     loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Timeout(kind));
-      }
-      let start_ts = self.backend.tso().await?;
-      match attempt(start_ts).await {
+      let deadline = budget_deadline(budget)?;
+      let txn = self.backend.begin(deadline).await?;
+      let start_ts = match hlc_to_tso_u64(txn.start_ts()) {
+        Ok(ts) => ts,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      match attempt(txn, start_ts).await {
         Ok(value) => return Ok(value),
-        Err(err) if super::types::is_retryable_write(&err) && retry < SCHEMA_CAS_RETRY_CNT => {
+        Err(err) if is_retryable_write(&err) && retry < SCHEMA_CAS_RETRY_CNT => {
           retry = retry.saturating_add(1);
           maybe_yield().await;
         }
@@ -323,47 +315,34 @@ impl<B: KvClient> DdlExecutor<B> {
     }
   }
 
-  /// Pages through the durable node leases.
-  ///
-  /// A malformed `SYS_NODE_LEASE` row is surfaced instead of skipped: silently
-  /// dropping it would let the convergence barrier and the GC watermark
-  /// ignore a live node and declare a cluster state that does not exist.
-  pub(super) async fn node_lease_li(
+  /// Pages through the durable node leases inside `txn`.
+  async fn node_lease_li_in_txn(
     &self,
-    ts: u64,
-    budget: TimeoutBudget,
+    txn: &B::Txn,
+    deadline: Option<Instant>,
   ) -> Result<Vec<NodeLease>> {
     let begin = node_lease_prefix();
     let end = strinc(&begin).ok_or_else(|| Error::Catalog(Box::new(CatalogError::CorruptKey)))?;
     let mut cursor = begin;
     let mut out = Vec::new();
     loop {
-      let pair_li = self
-        .backend
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: NODE_LEASE_PAGE,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: crate::INTERNAL_SCHEMA_SOURCE,
-          budget,
-          now: Instant::now(),
-        })
+      let pair_li = txn
+        .scan(
+          &KeyRange::forward(cursor.clone(), end.clone(), NODE_LEASE_PAGE),
+          deadline,
+        )
         .await?;
-      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+      let Some(last) = pair_li.last().map(|pair| pair.key.clone()) else {
         break;
       };
-      let full_page = pair_li.len() == NODE_LEASE_PAGE as usize;
-      for (_, raw) in pair_li {
-        out.push(NodeLease::decode(&raw)?);
+      let full_page = pair_li.len() == NODE_LEASE_PAGE;
+      for pair in pair_li {
+        out.push(NodeLease::decode(&pair.val)?);
       }
       if !full_page {
         break;
       }
-      cursor = anydb_base::next_key(&last);
+      cursor = next_key(&last);
       if cursor >= end {
         break;
       }
@@ -371,14 +350,14 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(out)
   }
 
-  /// Commits one schema-fenced batch at `start_ts`.
-  pub(super) async fn commit_schema_li(
+  /// Commits one schema-fenced batch inside `txn`.
+  pub(super) async fn commit_schema_txn(
     &self,
-    start_ts: u64,
-    mutation_li: Vec<MutationEntry>,
+    txn: B::Txn,
+    mutation_li: Vec<CatalogMutation>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await
+    commit_ddl_txn_mutations(&self.backend, txn, mutation_li, budget).await
   }
 }
 

@@ -4,23 +4,30 @@ use std::{error, slice};
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_store::{
-  Error, RowKeyAad, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_xmin,
-  parse_prepared_row,
+  Error, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_xmin, parse_prepared_row,
 };
-use anydb_tuple::RowV2;
+use anydb_tuple::{RowKeyAad, RowV2};
 use hio::MockRuntime;
 
 mod support;
 
-use support::{TestResult, begin, row_a, table_meta};
+use support::{TestResult, begin, table_meta};
+
+fn row_a() -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(1)),
+    (ColId::new(2), OwnedDatum::Text("alpha".into())),
+  ]
+}
 
 #[test]
 fn batch_get_layers_overlay_and_catalog_defaults() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     let mut extra = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     extra.missing_val = Some(OwnedDatum::Int4(7));
@@ -79,7 +86,7 @@ fn batch_get_layers_overlay_and_catalog_defaults() -> TestResult {
 fn single_handle_batch_get_matches_point_get_and_overlay() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
     store.insert(&mut writer, &Handle::Int(1), &row_a())?;
@@ -131,7 +138,7 @@ fn single_handle_batch_get_matches_point_get_and_overlay() -> TestResult {
 fn row_default_is_not_written_at_insert_time() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     let mut column = ColumnMeta::new(ColId::new(3), "qty", SqlType::Int4);
     column.missing_val = Some(OwnedDatum::Int4(42));
@@ -144,9 +151,10 @@ fn row_default_is_not_written_at_insert_time() -> TestResult {
     let historical = encode_row_xmin(&row_a(), 0, aad)?;
     txn.put(&key, &historical)?;
     txn.commit().await?;
-    let codec = cluster.codec("anydb")?;
-    let raw = cluster
-      .get_value(&codec.pack_key(&key), u64::MAX)
+    let scoped = cluster.scoped_by_name("anydb")?;
+    let raw = scoped
+      .get(&key, None, None)
+      .await?
       .ok_or("missing row")?;
     let parsed = RowV2::parse(&raw, aad)?;
     assert!(parsed.get(3)?.is_none());
@@ -173,7 +181,7 @@ fn row_default_is_not_written_at_insert_time() -> TestResult {
 fn scan_reaches_limit_past_overlay_delete() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
     for index in 1..=5_u8 {
       writer.put(&[b'r', b'0' + index], &[index])?;
@@ -199,7 +207,7 @@ fn scan_reaches_limit_past_overlay_delete() -> TestResult {
 fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let default_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let codec = cluster.codec("anydb")?;
@@ -233,9 +241,9 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
     assert!(decode_row_projected(&corrupt, &proj, ctx, aad).is_err());
     assert!(default_store.decode_projected(&corrupt, &proj, aad).is_err());
 
-    // Roundtrip scan_projected_row_li against MockCluster overlay + snapshot.
+    // Roundtrip scan_projected_row_li against MockKvCluster overlay + snapshot.
     let mut txn = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+      cluster.scoped_by_name("anydb")?,
       SqlTxnCfg::new(),
     )
     .await?;
@@ -263,7 +271,7 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
 fn failed_index_evaluation_leaves_no_partial_row_or_usage() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
@@ -294,7 +302,7 @@ fn failed_index_evaluation_leaves_no_partial_row_or_usage() -> TestResult {
 fn covering_index_delete_uses_the_key_only_projection() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     let mut index = IndexMeta::new(
       IndexId::new(8),

@@ -3,12 +3,14 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb::PgOrgAuth;
 use anydb_base::{DatabaseId, EngineKind, NodeId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, node_lease_key};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_org::{ConnLeaseScope, ConnLeaseSlice, conn_lease_key, worker_node_id};
-use hio::{Runtime, sync::AbortSource, time::sleep};
+use anydb_pg_engine::PgOrgAuth;
+use hio::Runtime;
+use hio_exec::sleep;
+use hio_sync::AbortSource;
 
 use super::harness::{
   DATABASE, NODE_A, ORG, ROLE, TestResult, connect, err_str, exec, on_test_stack, scalar,

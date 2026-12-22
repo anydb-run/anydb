@@ -1,8 +1,15 @@
 //! r4d1c regressions: null fraction from real null counts, byte histogram
 //! fractional overlap shares and histogram equality at the edge buckets.
 
+use core::{
+  num::NonZeroUsize,
+  ops::Bound::{Excluded, Included, Unbounded},
+};
+
 use anydb_base::SqlType;
-use anydb_plan::opt::{ByteHistogram, ColumnStat, Histogram};
+use anydb_plan::opt::ColumnStat;
+use equi_depth::Histogram;
+use ord_histogram::Ranked;
 
 #[test]
 fn non_null_sample_keeps_null_frac_zero() {
@@ -31,27 +38,32 @@ fn explicit_null_count_sets_the_true_null_fraction() {
 }
 
 #[test]
-fn overlap_bucket_share_stays_fractional() {
-  // One bucket holding `a a b`: the partial overlap must contribute
-  // `count / ndv = 1.5` rows instead of the truncated `1`.
-  let histogram = ByteHistogram::from_sorted(&[b"a".to_vec(), b"a".to_vec(), b"b".to_vec()], 1);
-  assert_eq!(histogram.bucket_li[0].count, 3);
-  assert_eq!(histogram.bucket_li[0].ndv, 2);
-  let share = histogram.selectivity_range(Some(b"b"), None);
-  assert!((share - 0.5).abs() < 1e-9, "share={share}");
+fn repeated_lower_bound_and_upper_endpoint_keep_exact_mass() {
+  let histogram =
+    Ranked::new(vec![b"a".to_vec(), b"a".to_vec(), b"b".to_vec()]).histogram(NonZeroUsize::MIN);
+  let key = b"b".as_slice();
+  assert_eq!(
+    histogram.selectivity_range(Included(key), Unbounded),
+    1.0 / 3.0
+  );
+  assert_eq!(
+    histogram.selectivity_range(Unbounded, Excluded(key)),
+    2.0 / 3.0
+  );
+  assert_eq!(histogram.selectivity_range(Excluded(key), Unbounded), 0.0);
 }
 
 #[test]
 fn equality_below_the_sampled_minimum_no_longer_hijacks_bucket_zero() {
   // Bucket zero holds the repeated minimum `1.0`: values strictly below the
   // sampled minimum must not inherit the bucket as a point mass.
-  let degenerate = Histogram::from_sorted(&[1.0, 1.0, 2.0, 3.0], 2);
-  assert_eq!(degenerate.lower, Some(1.0));
+  let degenerate = Histogram::from_sorted(&[1.0, 1.0, 2.0, 3.0], NonZeroUsize::new(2).unwrap());
+  assert_eq!(degenerate.lower(), Some(1.0));
   assert_eq!(degenerate.selectivity_eq(0.5), 0.0);
   assert!((degenerate.selectivity_eq(1.0) - 0.5).abs() < 1e-9);
 
   // A wide bucket zero spreads its rows over its true span instead.
-  let wide = Histogram::from_sorted(&[1.0, 5.0, 5.0, 6.0], 2);
+  let wide = Histogram::from_sorted(&[1.0, 5.0, 5.0, 6.0], NonZeroUsize::new(2).unwrap());
   let density = (2.0 / (5.0 - 1.0)) / 4.0;
   assert!(
     (wide.selectivity_eq(0.5) - density).abs() < 1e-9,
@@ -63,7 +75,10 @@ fn equality_below_the_sampled_minimum_no_longer_hijacks_bucket_zero() {
 
 #[test]
 fn equality_above_the_last_bound_reuses_the_last_bucket_density() {
-  let histogram = Histogram::from_sorted(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], 3);
+  let histogram = Histogram::from_sorted(
+    &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    NonZeroUsize::new(3).unwrap(),
+  );
   let inside = histogram.selectivity_eq(6.5);
   let past = histogram.selectivity_eq(10.0);
   assert!(
@@ -74,7 +89,7 @@ fn equality_above_the_last_bound_reuses_the_last_bucket_density() {
 
   // A last bucket that is one repeated value has no density to reuse: the
   // exact value stays exact and anything above it stays empty.
-  let degenerate = Histogram::from_sorted(&[5.0, 5.0, 5.0], 1);
+  let degenerate = Histogram::from_sorted(&[5.0, 5.0, 5.0], NonZeroUsize::new(1).unwrap());
   assert!((degenerate.selectivity_eq(5.0) - 1.0).abs() < 1e-9);
   assert_eq!(degenerate.selectivity_eq(6.0), 0.0);
 }
@@ -92,6 +107,6 @@ fn extreme_key_samples_keep_their_estimates() {
   assert!((stat.selectivity_eq_bytes(&max) - 0.5).abs() < 1e-9);
   assert!((stat.selectivity_eq_bytes(&low) - 0.25).abs() < 1e-9);
   // Every non-null row lies inside `[0x00, +inf)`, nulls stay out.
-  let all = stat.selectivity_range_bytes(Some(&low), None);
+  let all = stat.selectivity_range_bytes(Included(&low), Unbounded);
   assert!((all - 0.75).abs() < 1e-9, "range={all}");
 }

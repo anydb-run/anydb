@@ -4,17 +4,20 @@ mod support;
 
 use std::{error, rc::Rc, time::Duration};
 
-use anydb::{AnyDbConfig, PgOrgAuth};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
 };
-use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
+use anydb_net::{Shutdown, TlsAcceptorSlot};
+use anydb_pg_engine::PgOrgAuth;
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::{Listener, ServerCfg};
-use hio::{Runtime, current_net_core, spawn_local, time::sleep};
+use anydb_runtime::AnyDbConfig;
+use hio::{Runtime, current_net_core, spawn_local};
+use hio_conn::{TlsMode, TlsSource};
+use hio_exec::sleep;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

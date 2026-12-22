@@ -13,10 +13,8 @@ mod op;
 use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginManifest, PluginOpDef, PluginSpec, PluginTypeDef, ScalarPluginFn,
-  arity_err, datum_str,
-};
+use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef, ScalarPluginFn};
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_str};
 
 use self::{
   kind::{EXT_KIND_LI, INT_KIND_LI, IntKind, common_int},

@@ -5,6 +5,7 @@
 //! NULL three-valued logic, and empty-group `COUNT(*) -> COALESCE(cnt, 0)`).
 
 use core::error::Error;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
@@ -28,8 +29,8 @@ struct MemLeaf {
   tables: HashMap<PlanId, TableData>,
 }
 
-impl LeafBuilder for MemLeaf {
-  fn build_leaf(&mut self, _plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for MemLeaf {
+  fn build_leaf(&mut self, _plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some((schema, rows)) = self.tables.get(&id).cloned() else {
       return Ok(None);
     };
@@ -89,8 +90,8 @@ fn push_scalar(plan: &mut PlanIr, sub: PlanId, sql_type: SqlType) -> TestResult<
   Ok(plan.push_expr(ExprNode::Param(s), ty(sql_type))?)
 }
 
-async fn drain(exec: &mut PhysExec) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new(TimeoutBudget::empty())
+async fn drain(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<DataRow>> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
     .with_work_mem(8 * 1024 * 1024);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

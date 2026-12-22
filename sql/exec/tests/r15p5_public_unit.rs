@@ -3,6 +3,7 @@
 //! Public-API regressions moved out of inline `#[cfg(test)]` modules.
 
 use std::error;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -17,17 +18,17 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn context() -> ExecContext<PgDialect, NoSysView> {
-  ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty())
+fn context() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
 async fn drain(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Error> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {

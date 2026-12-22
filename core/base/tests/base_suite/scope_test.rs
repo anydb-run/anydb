@@ -1,4 +1,4 @@
-use anydb_base::{EngineKind, KeyspaceId, RootScope};
+use anydb_base::{EngineKind, KeyRange, KeyspaceCodec, KeyspaceId, RootScope};
 
 const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
 
@@ -71,4 +71,54 @@ fn named_root_scope_rejects_non_pd_character_and_long_name() {
   assert!(RootScope::named("with/slash").is_err());
   assert!(RootScope::named(&"a".repeat(20)).is_ok());
   assert!(RootScope::named(&"a".repeat(21)).is_err());
+}
+
+#[test]
+fn keyspace_codec_pack_strip_and_clamp() {
+  let id = KeyspaceId::new(42).unwrap();
+  let codec = KeyspaceCodec::new(id, "tenant_a");
+  assert_eq!(codec.id(), id);
+  assert_eq!(codec.name(), "tenant_a");
+  assert!(codec.assert_keyspace_id(id).is_ok());
+  assert!(
+    codec
+      .assert_keyspace_id(KeyspaceId::new(43).unwrap())
+      .is_err()
+  );
+
+  let packed = codec.pack_key(b"tbl_1");
+  assert_eq!(packed, [b'x', 0, 0, 42, b't', b'b', b'l', b'_', b'1']);
+  assert_eq!(codec.strip_key(&packed).unwrap(), b"tbl_1");
+  assert_eq!(codec.try_strip_key(&packed), Some(b"tbl_1".as_slice()));
+  assert!(codec.contains_physical_key(&packed));
+
+  let other = KeyspaceCodec::from_id(KeyspaceId::new(43).unwrap()).pack_key(b"tbl_1");
+  assert!(codec.strip_key(&other).is_err());
+  assert_eq!(codec.try_strip_key(&other), None);
+  assert!(!codec.contains_physical_key(&other));
+  assert!(!codec.contains_physical_key(codec.end_key()));
+
+  // pack_range with empty end maps to keyspace upper bound.
+  let (s1, e1) = codec.pack_range(b"a", b"");
+  assert_eq!(s1, codec.pack_key(b"a"));
+  assert_eq!(e1, codec.end_key());
+  assert!(codec.validate_physical_range(&s1, &e1).is_ok());
+
+  let (s2, e2) = codec.pack_key_range(&KeyRange::new(b"a", b"z"));
+  assert_eq!(s2, codec.pack_key(b"a"));
+  assert_eq!(e2, codec.pack_key(b"z"));
+
+  // clamp_physical_bounds enforces [prefix, end_key) and out_start <= out_end.
+  let (cs, ce) = codec.clamp_physical_bounds(b"a", b"");
+  assert_eq!(cs, codec.prefix());
+  assert_eq!(ce, codec.end_key());
+
+  let (cs2, ce2) = codec.clamp_physical_bounds(b"z", b"zz");
+  assert_eq!(cs2, codec.end_key());
+  assert_eq!(ce2, codec.end_key());
+  assert!(codec.validate_physical_range(&cs2, &ce2).is_err());
+
+  let (cs3, ce3) = codec.clamp_physical_bounds(&codec.pack_key(b"m"), &codec.pack_key(b"a"));
+  assert_eq!(cs3, codec.pack_key(b"m"));
+  assert_eq!(ce3, codec.pack_key(b"m"));
 }

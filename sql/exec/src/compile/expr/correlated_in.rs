@@ -1,4 +1,4 @@
-impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvStore> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
 {
@@ -31,7 +31,7 @@ where
           spill: SpillCfg {
             dir: self.spill_dir.clone(),
             work_mem: self.spill_work_mem,
-            dag_stat: self.dag_stat.clone(),
+            scan_stat: self.scan_stat.clone(),
           },
           sequence_state: self.sequence_state.clone(),
           reorder_report: self.reorder_report.clone(),
@@ -189,7 +189,7 @@ where
           spill: SpillCfg {
             dir: self.spill_dir.clone(),
             work_mem: self.spill_work_mem,
-            dag_stat: self.dag_stat.clone(),
+            scan_stat: self.scan_stat.clone(),
           },
           sequence_state: self.sequence_state.clone(),
           reorder_report: self.reorder_report.clone(),

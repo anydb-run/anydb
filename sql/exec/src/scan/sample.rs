@@ -1,6 +1,6 @@
 use crate::eval::SysScanLease;
 
-impl<B: KvClient> TableSampleExec<B> {
+impl<B: KvStore> TableSampleExec<B> {
   /// Creates the sampling executor over one table store.
   pub fn new(
     store: TableStore,
@@ -197,7 +197,7 @@ impl<B: KvClient> TableSampleExec<B> {
               .decode_projected_with_xmin(
                 &raw,
                 eff_proj.as_ref(),
-                anydb_store::RowKeyAad::new(keyspace_id, &key),
+                anydb_tuple::RowKeyAad::new(keyspace_id, &key),
               )
               .map_err(Error::from)?;
             row_seq = row_seq.saturating_add(1);
@@ -266,7 +266,7 @@ impl<B: KvClient> TableSampleExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for TableSampleExec<B> {
+impl<B: KvStore> ExecutorMeta for TableSampleExec<B> {
   fn name(&self) -> &'static str {
     "TableSample"
   }
@@ -276,7 +276,7 @@ impl<B: KvClient> ExecutorMeta for TableSampleExec<B> {
 }
 
 /// Alias matching the operator name used by the planner.
-pub type TableSampleExecutor<B = TiKvClient> = TableSampleExec<B>;
+pub type TableSampleExecutor<B> = TableSampleExec<B>;
 
 /// Converts one key range into its inclusive start and exclusive end.
 fn key_range_pair(range: &KeyRange) -> (Vec<u8>, Vec<u8>) {
@@ -363,7 +363,7 @@ impl SysScanExec {
     Self::new(view_id, out_ty)
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -407,7 +407,7 @@ const UNBOUNDED_SCAN_LIMIT: u32 = u32::MAX;
 pub type TableRangeLi = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
 
 /// Extracted components of an unbounded plain [`TableScanExec`].
-pub type PlainScanPart<B = TiKvClient> = (
+pub type PlainScanPart<B> = (
   TableStore,
   Rc<Mutex<SqlTxn<B>>>,
   Vec<ColId>,
@@ -417,10 +417,9 @@ pub type PlainScanPart<B = TiKvClient> = (
 
 /// Transactional table scan backed by `TableStore` and [`SqlTxn`].
 ///
-/// Works identically against both mock clusters and real TiKV, always merges
-/// uncommitted [`SqlTxn`] overlay writes, and supports scanning across a list
-/// of child partition stores or multiple key ranges in order.
-pub struct TableScanExec<B: KvClient = TiKvClient> {
+/// Merges uncommitted [`SqlTxn`] overlay writes and supports scanning across a
+/// list of child partition stores or multiple key ranges in order.
+pub struct TableScanExec<B: KvStore> {
   store_li: Vec<TableStore>,
   store_idx: usize,
   parent_meta: Option<TableMeta>,
@@ -431,6 +430,7 @@ pub struct TableScanExec<B: KvClient = TiKvClient> {
   out_ty: Vec<SqlType>,
   sys_col_li: Vec<SystemColumn>,
   residual: Option<Predicate>,
+  runtime_filter_li: Vec<ProbeFilterPred>,
   lock: Option<(LockStrength, LockWait)>,
   start: Option<Vec<u8>>,
   stop: Option<Vec<u8>>,
@@ -448,7 +448,7 @@ pub struct TableScanExec<B: KvClient = TiKvClient> {
   done: bool,
 }
 
-impl<B: KvClient> TableScanExec<B> {
+impl<B: KvStore> TableScanExec<B> {
   /// Releases the scan pieces a `TABLESAMPLE` executor wraps.
   pub(crate) fn into_sample_part(self) -> TableSamplePart<B> {
     TableSamplePart {

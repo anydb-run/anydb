@@ -1,45 +1,44 @@
 //! Simulator fixtures shared by the daemon suites.
 //!
 //! Every helper builds a real, statically dispatched engine over
-//! [`anydb_kv_mock::MockTiKvClient`] and installs the simulator CDC body, so the
-//! suites exercise the same generic listeners as production without a PD
-//! connection.
+//! [`anydb_kv_mock::spi::ScopedMemKvStore`] and installs the simulator CDC body,
+//! so the suites exercise the same generic listeners as production.
 
 use std::rc::Rc;
 
-use anydb::{
-  AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, Error, PgOrgAuth,
-  TikvOpener, cluster::EmbedClusterHook,
-};
-use anydb_base::{KeyspaceId, NodeId, Tso};
+use anydb_base::{KeyspaceCodec, NodeId, Tso};
 use anydb_catalog::MeshLockWake;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{
+  AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth,
+  cluster::EmbedClusterHook,
+};
 use anydb_pg_repl::PgReplService;
 use anydb_pg_server::Server;
+use anydb_runtime::Error;
 use anydb_runtime_mock::MockCdcFeed;
 use anydb_srv::{
   error::Result as SvcResult,
   server::{ListenerHandle, ModuleCoreCtx, ModuleListener},
 };
 
-/// Engine context over the simulator client.
-pub type MockEngine = EngineCtx<MockTiKvClient>;
+/// Engine context over the simulator store.
+pub type MockEngine = EngineCtx<ScopedMemKvStore>;
 
-/// Embedded instance over the simulator client and its CDC body.
-pub type MockInstance = AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster>;
+/// Embedded instance over the simulator store and its CDC body.
+pub type MockInstance = AnyDbInstance<ScopedMemKvStore, MockCdcFeed>;
 
-/// Session opener over the simulator client.
-pub type MockOpener = TikvOpener<MockTiKvClient, MockCdcFeed, MockCluster>;
+/// Session opener over the simulator store.
+pub type MockOpener = KvOpener<ScopedMemKvStore, MockCdcFeed>;
 
-/// Cluster hook over the simulator client.
-pub type MockHook = EmbedClusterHook<MockTiKvClient, MockCdcFeed>;
+/// Cluster hook over the simulator store.
+pub type MockHook = EmbedClusterHook<ScopedMemKvStore, MockCdcFeed>;
 
-/// PostgreSQL session server over the simulator client.
+/// PostgreSQL session server over the simulator store.
 pub type MockServer = Server<
-  EmbedSqlSession<MockTiKvClient>,
-  PgReplService<EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster>>,
-  PgOrgAuth<MockTiKvClient>,
+  EmbedSqlSession<ScopedMemKvStore>,
+  PgReplService<EmbedReplBackend<ScopedMemKvStore, MockCdcFeed>>,
+  PgOrgAuth<ScopedMemKvStore>,
   MockHook,
 >;
 
@@ -55,34 +54,31 @@ impl ModuleListener for NoModuleListener {
 
 /// Resolves the configured keyspace, auto-creating it when requested.
 fn resolve_keyspace(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   name: &str,
   auto_create: bool,
-) -> anydb::Result<KeyspaceCodec> {
-  match cluster.codec(name) {
-    Ok(codec) => Ok(codec),
-    Err(err) if auto_create => {
-      let meta = cluster.add_keyspace(name);
-      let raw = meta.id.unwrap_or(1).max(1);
-      let id = KeyspaceId::new(raw.min(0x00FF_FFFF))
-        .map_err(|err| Error::config(format!("invalid simulator keyspace id: {err}")))?;
-      let _ = err;
-      Ok(KeyspaceCodec::new(id, &meta.name))
-    }
-    Err(err) => Err(Error::from(err)),
+) -> anydb_runtime::Result<KeyspaceCodec> {
+  if auto_create {
+    cluster
+      .register_keyspace(name)
+      .map_err(|err| Error::Kv(Box::new(err)))
+  } else {
+    cluster
+      .codec(name)
+      .map_err(|err| Error::Kv(Box::new(err)))
   }
 }
 
 /// Builds one engine and its backing cluster.
-pub fn engine_parts(cfg: &anydb::AnyDbConfig) -> anydb::Result<(MockEngine, MockCluster)> {
-  let cluster = MockCluster::new();
+pub fn engine_parts(cfg: &anydb_runtime::AnyDbConfig) -> anydb_runtime::Result<(MockEngine, MockKvCluster)> {
+  let cluster = MockKvCluster::new();
   let codec = resolve_keyspace(&cluster, &cfg.keyspace, cfg.auto_create_keyspace)?;
-  let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), codec), cfg)?;
+  let engine = EngineCtx::from_backend(cluster.scoped(codec), cfg)?;
   Ok((engine, cluster))
 }
 
 /// Builds one engine over a fresh simulator cluster.
-pub fn mock_engine(cfg: &anydb::AnyDbConfig) -> anydb::Result<MockEngine> {
+pub fn mock_engine(cfg: &anydb_runtime::AnyDbConfig) -> anydb_runtime::Result<MockEngine> {
   engine_parts(cfg).map(|(engine, _)| engine)
 }
 
@@ -91,18 +87,18 @@ pub fn mock_engine(cfg: &anydb::AnyDbConfig) -> anydb::Result<MockEngine> {
 /// # Errors
 ///
 /// Returns a configuration, topology, catalog, plugin or watcher failure.
-pub async fn new_instance(cfg: anydb::AnyDbConfig) -> anydb::Result<(MockInstance, MockCluster)> {
+pub async fn new_instance(cfg: anydb_runtime::AnyDbConfig) -> anydb_runtime::Result<(MockInstance, MockKvCluster)> {
   let (engine, cluster) = engine_parts(&cfg)?;
   let instance = AnyDbBuilder::new(cfg)
-    .build_with_engine(engine, Tso::ZERO, Rc::new(cluster.clone()))
+    .build_with_engine(engine, Tso::ZERO)
     .await?;
   Ok((instance, cluster))
 }
 
-/// Builds the production-shaped opener over one simulator cluster.
+/// Builds the production-shaped opener over one simulator engine.
 #[must_use]
-pub fn opener(engine: Rc<MockEngine>, cluster: MockCluster) -> MockOpener {
-  TikvOpener::with_gc(engine, Rc::new(cluster))
+pub fn opener(engine: Rc<MockEngine>, _cluster: MockKvCluster) -> MockOpener {
+  KvOpener::new(engine).expect("simulator opener")
 }
 
 /// Builds the production-shaped cluster hook over one simulator engine.
@@ -114,9 +110,9 @@ pub fn hook(engine: Rc<MockEngine>) -> MockHook {
 /// Builds an independent node sharing `engine`'s cluster with its own wake handle.
 pub fn clone_node(
   engine: &MockEngine,
-  cfg: &anydb::AnyDbConfig,
+  cfg: &anydb_runtime::AnyDbConfig,
   node_id: u32,
-) -> anydb::Result<MockEngine> {
+) -> anydb_runtime::Result<MockEngine> {
   let wake = Rc::new(MeshLockWake::new()?);
   let mut node = EngineCtx::from_backend_with_wake(engine.backend.clone(), cfg, node_id, wake)?;
   node.node_id =

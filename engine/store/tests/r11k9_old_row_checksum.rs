@@ -4,9 +4,9 @@ use std::error;
 use anydb_base::{ColId, IndexId, KeyspaceId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_index::{Handle, Row};
-use anydb_kv_mock::MockCluster;
-use anydb_store::{Error, RowKeyAad, SqlTxnCfg, TableStore, decode_row, encode_row_xmin};
-use anydb_tuple::{Error as TupleError, RowV2};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_store::{Error, SqlTxnCfg, TableStore, decode_row, encode_row_xmin};
+use anydb_tuple::{Error as TupleError, RowKeyAad, RowV2};
 use hio::MockRuntime;
 
 mod support;
@@ -64,7 +64,7 @@ fn flipped(
 fn r11k9_corrupt_old_row_aborts_indexed_update_and_replays_cleanly() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = indexed_meta();
     let index = meta.index_li[0].clone();
     let store = TableStore::new(meta, ColId::new(1))?;

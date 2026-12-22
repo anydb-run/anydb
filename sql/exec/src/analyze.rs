@@ -1,27 +1,28 @@
-//! TiKV-native `ANALYZE` sampling and `SYS_STATS` publication.
+//! Local `ANALYZE` sampling and `SYS_STATS` publication.
 //!
-//! TiKV serves statistics through `REQ_TYPE_ANALYZE` (104) rather than a DAG.
-//! The executor constructs the native `tipb::AnalyzeReq` / `AnalyzeColumnsReq`
-//! envelope, samples table ranges, decodes the histogram and FM-sketch payload
-//! and writes the result into the reserved `SYS_STATS` table. Statistics jobs
-//! always request `internal_stats` accounting and set `not_fill_cache`, so a
-//! bulk sample never evicts user data from the TiKV block cache.
+//! Computes column histograms, adaptive NDV estimates and top-N heavy hitters
+//! by scanning the table or index directly through [`TableStore`] / [`SqlTxn`]
+//! and persists the result into the reserved `SYS_STATS` table.
 
-use core::{hash::Hasher, str::from_utf8};
-use std::{rc::Rc, time::Instant};
+use core::{hash::Hash, num::NonZeroUsize, slice};
+use std::{borrow::Cow, rc::Rc};
 
-use anydb_base::{ColId, DatabaseId, OrgId, SqlType, strinc};
+use anydb_base::{DatabaseId, Datum, OrgId, OwnedDatum, SqlType, strinc};
 use anydb_catalog::SYS_STATS;
 use anydb_index::IndexSpec;
-use anydb_kv::{AnalyzeRun, CoprClient, KvClient, TiKvClient};
-use anydb_kv_proto::tipb;
-use anydb_plan::opt::{AnalyzeKind, AnalyzePlan, Histogram};
+use anydb_kv_spi::KvStore;
+use anydb_plan::{
+  opt::AnalyzePlan,
+  stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample, frequency_key},
+};
 use anydb_sql_dialect::SqlDialect;
-use anydb_store::{SqlTxn, TableStore};
-use anydb_tuple::{KeyDatum, decode as decode_key_datum, encode_i64};
-use hio::sync::Mutex;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, IHasher};
-use prost::Message as _;
+use anydb_store::{SqlTxn, TableStore, encode_v2_col};
+use anydb_tuple::{BYTEA_TAG, KeyDatum, RowKeyAad, decode_key, encode_i64, key_datum_len};
+use equi_depth::Histogram;
+use hio_sync::Mutex;
+use ihash::{HashMap, HashMapExt, hash64};
+use ord_histogram::retain_frequent;
+use sampled_ndv::Sketch;
 
 use crate::{
   chunk::DataChunk,
@@ -31,6 +32,6 @@ use crate::{
   operator::ExecutorMeta,
 };
 
-include!("analyze/sketch.rs");
+include!("analyze/exec.rs");
 
-include!("analyze/decode.rs");
+include!("analyze/sample.rs");

@@ -1,4 +1,4 @@
-//! Commit-staging cancellation and lifecycle invariants across 2PC boundaries.
+//! Commit-staging cancellation and lifecycle invariants across staging and commit boundaries.
 
 use core::{
   cell::Cell,
@@ -7,201 +7,207 @@ use core::{
 };
 use std::{error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, LockStrength, LockWait, TimeoutBudget};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, ReadMode,
-  Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_base::{LockStrength, LockWait};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TxnDdlPolicy, TxnStateTag};
 use hio::{Either, MockRuntime};
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type ValueLi = Vec<Option<Vec<u8>>>;
-type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// Mock client that parks specific read, prewrite or commit RPCs on demand.
+/// Mock store wrapper that parks specific staging or commit calls on demand.
 #[derive(Clone)]
-struct PendCommitClient {
-  inner: MockTiKvClient,
+struct PendCommitStore {
+  inner: ScopedMemKvStore,
   pend_check_ts: Rc<Cell<bool>>,
   entered_check_ts: Rc<Cell<bool>>,
-  pend_prewrite: Rc<Cell<bool>>,
-  entered_prewrite: Rc<Cell<bool>>,
-  prewrite_before_pend: Rc<Cell<bool>>,
+  pend_stage_lock: Rc<Cell<bool>>,
+  entered_stage_lock: Rc<Cell<bool>>,
+  lock_before_pend: Rc<Cell<bool>>,
   pend_commit: Rc<Cell<bool>>,
   entered_commit: Rc<Cell<bool>>,
+  commit_cnt: Rc<Cell<usize>>,
+  lock_call_cnt: Rc<Cell<usize>>,
 }
 
-impl PendCommitClient {
-  fn new(cluster: &MockCluster) -> Result<Self, Box<dyn error::Error>> {
+struct PendCommitTxn {
+  inner: ScopedMemKvTxn,
+  pend_stage_lock: Rc<Cell<bool>>,
+  entered_stage_lock: Rc<Cell<bool>>,
+  lock_before_pend: Rc<Cell<bool>>,
+  pend_commit: Rc<Cell<bool>>,
+  entered_commit: Rc<Cell<bool>>,
+  commit_cnt: Rc<Cell<usize>>,
+  lock_call_cnt: Rc<Cell<usize>>,
+}
+
+impl PendCommitStore {
+  fn new(cluster: &MockKvCluster) -> Result<Self, Box<dyn error::Error>> {
     let codec = cluster.codec("anydb")?;
     Ok(Self {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
+      inner: cluster.scoped(codec),
       pend_check_ts: Rc::new(Cell::new(false)),
       entered_check_ts: Rc::new(Cell::new(false)),
-      pend_prewrite: Rc::new(Cell::new(false)),
-      entered_prewrite: Rc::new(Cell::new(false)),
-      prewrite_before_pend: Rc::new(Cell::new(false)),
+      pend_stage_lock: Rc::new(Cell::new(false)),
+      entered_stage_lock: Rc::new(Cell::new(false)),
+      lock_before_pend: Rc::new(Cell::new(false)),
       pend_commit: Rc::new(Cell::new(false)),
       entered_commit: Rc::new(Cell::new(false)),
+      commit_cnt: Rc::new(Cell::new(0)),
+      lock_call_cnt: Rc::new(Cell::new(0)),
     })
   }
 }
 
-impl KvIdentity for PendCommitClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvTxn for PendCommitTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
   }
-}
 
-impl KvTxnRpc for PendCommitClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    if self.pend_prewrite.get() {
-      if self.prewrite_before_pend.get() {
-        let _ = self.inner.prewrite(req).await?;
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self
+      .lock_call_cnt
+      .set(self.lock_call_cnt.get().saturating_add(1));
+    if self.pend_stage_lock.get() {
+      if self.lock_before_pend.get() {
+        self.inner.lock_keys(key_li, mode, wait, deadline).await?;
       }
-      self.entered_prewrite.set(true);
+      self.entered_stage_lock.set(true);
       pending::<()>().await;
-      unreachable!()
     }
-    self.inner.prewrite(req).await
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
     if self.pend_commit.get() {
       self.entered_commit.set(true);
       pending::<()>().await;
     }
-    self.inner.commit(req).await
+    self.commit_cnt.set(self.commit_cnt.get().saturating_add(1));
+    self.inner.commit(deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.inner.buffer_get(req).await
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
   }
 }
 
-impl KvClient for PendCommitClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
+impl KvStore for PendCommitStore {
+  type Txn = PendCommitTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    if req.mode == ReadMode::RcCheckTs && self.pend_check_ts.get() {
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if read_ts.is_some() && self.pend_check_ts.get() {
       self.entered_check_ts.set(true);
       pending::<()>().await;
     }
-    self.inner.get(req).await
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn scan(
     &self,
-    store_id: u64,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, batch: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(batch, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(PendCommitTxn {
+      inner,
+      pend_stage_lock: Rc::clone(&self.pend_stage_lock),
+      entered_stage_lock: Rc::clone(&self.entered_stage_lock),
+      lock_before_pend: Rc::clone(&self.lock_before_pend),
+      pend_commit: Rc::clone(&self.pend_commit),
+      entered_commit: Rc::clone(&self.entered_commit),
+      commit_cnt: Rc::clone(&self.commit_cnt),
+      lock_call_cnt: Rc::clone(&self.lock_call_cnt),
+    })
   }
 }
 
 fn two_pc_cfg() -> SqlTxnCfg {
   let mut cfg = SqlTxnCfg::new();
-  cfg.kv.forbid_one_pc = true;
-  cfg.kv.forbid_async_commit = true;
+  cfg.forbid_one_pc = true;
+  cfg.forbid_async_commit = true;
   cfg
 }
 
@@ -218,11 +224,11 @@ async fn wait_flag(flag: Rc<Cell<bool>>) {
 }
 
 async fn read_key(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   key: &[u8],
 ) -> Result<Option<Vec<u8>>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  let mut reader = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), two_pc_cfg()).await?;
+  let mut reader = SqlTxn::begin(cluster.scoped(codec), two_pc_cfg()).await?;
   let val = reader.get(key).await?;
   reader.rollback().await?;
   Ok(val)
@@ -232,11 +238,11 @@ async fn read_key(
 fn cancel_before_stage_overlay_keeps_writable_active_state() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_check_ts);
-    let entered = Rc::clone(&client.entered_check_ts);
-    let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_check_ts);
+    let entered = Rc::clone(&store.entered_check_ts);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let _ = txn.get(b"read-k").await?;
     txn.put(b"k1", b"v1")?;
     txn.notify(b"n1".to_vec())?;
@@ -264,12 +270,14 @@ fn cancel_before_stage_overlay_keeps_writable_active_state() -> TestResult {
 fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
-    let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
+    let commit_cnt = Rc::clone(&store.commit_cnt);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
+    let _ = txn.get(b"k-ssi-guard").await?;
     txn.put(b"k-ssi", b"v-ssi")?;
     txn.note_table_write(1024, b"k-ssi");
     txn.notify(b"n-ssi".to_vec())?;
@@ -289,13 +297,13 @@ fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestR
       committed.commit_ts > start_ts,
       "retry commit must not fall back to finish_read_only"
     );
-    assert_eq!(cluster.commit_call_cnt(), 1);
+    assert_eq!(commit_cnt.get(), 1);
     assert_eq!(committed.notice_li.len(), 1);
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
     assert!(txn.notice_li().is_empty());
     assert_eq!(read_key(&cluster, b"k-ssi").await?, Some(b"v-ssi".to_vec()));
     assert_eq!(read_key(&cluster, b"k-late").await?, None);
-    assert_eq!(cluster.lock_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     Ok(())
   })
 }
@@ -304,12 +312,14 @@ fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestR
 fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
-    let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
+    let commit_cnt = Rc::clone(&store.commit_cnt);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
+    let _ = txn.get(b"ddl-guard").await?;
     txn.put(b"ddl-k", b"ddl-v")?;
     txn.note_table_write(1024, b"ddl-k");
     txn.notify(b"n-ddl".to_vec())?;
@@ -332,7 +342,7 @@ fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
       .ok_or("expected committed ddl outcome")?;
     assert!(committed.commit_ts > start_ts);
     assert_eq!(committed.notice_li.len(), 1);
-    assert_eq!(cluster.commit_call_cnt(), 1);
+    assert_eq!(commit_cnt.get(), 1);
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
     assert_eq!(read_key(&cluster, b"ddl-k").await?, Some(b"ddl-v".to_vec()));
     assert!(
@@ -349,16 +359,17 @@ fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
 fn cancel_during_stage_ssi_write_rollback_clears_lock_and_notice() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
     let cfg = two_pc_serial_cfg().pessimistic();
-    let mut txn = SqlTxn::begin(client, cfg).await?;
+    let mut txn = SqlTxn::begin(store, cfg).await?;
     txn
       .lock_key_li(&[b"lock-k".to_vec()], LockStrength::Update, LockWait::Block)
       .await?;
-    assert_eq!(cluster.lock_cnt(), 1);
+    assert_eq!(cluster.store().active_lock_cnt(), 1);
+    let _ = txn.get(b"rb-guard").await?;
     txn.put(b"k-rb", b"v-rb")?;
     txn.note_table_write(1024, b"k-rb");
     txn.notify(b"n-rb".to_vec())?;
@@ -368,7 +379,7 @@ fn cancel_during_stage_ssi_write_rollback_clears_lock_and_notice() -> TestResult
     assert!(matches!(outcome, Either::Right(())));
 
     txn.rollback().await?;
-    assert_eq!(cluster.lock_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
     assert!(txn.notice_li().is_empty());
     assert!(txn.overlay().is_none_or(|overlay| overlay.is_empty()));
@@ -378,15 +389,17 @@ fn cancel_during_stage_ssi_write_rollback_clears_lock_and_notice() -> TestResult
 }
 
 #[test]
-fn cancel_during_prewrite_wait_retries_and_rolls_back_cleanly() -> TestResult {
+fn cancel_during_stage_lock_wait_retries_and_rolls_back_cleanly() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
-    let mut txn = SqlTxn::begin(client, two_pc_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
+    let commit_cnt = Rc::clone(&store.commit_cnt);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
+    let _ = txn.get(b"pw-guard").await?;
     txn.put(b"pw-k", b"pw-v")?;
     txn.notify(b"pw-n".to_vec())?;
 
@@ -402,25 +415,26 @@ fn cancel_during_prewrite_wait_retries_and_rolls_back_cleanly() -> TestResult {
     let committed = txn.commit().await?;
     assert!(committed.commit_ts > start_ts);
     assert_eq!(committed.notice_li.len(), 1);
-    assert_eq!(cluster.commit_call_cnt(), 1);
+    assert_eq!(commit_cnt.get(), 1);
     assert_eq!(read_key(&cluster, b"pw-k").await?, Some(b"pw-v".to_vec()));
-    assert_eq!(cluster.lock_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
 
-    // Cancel during prewrite after locks were written, then rollback.
-    let client2 = PendCommitClient::new(&cluster)?;
-    client2.prewrite_before_pend.set(true);
-    let pend2 = Rc::clone(&client2.pend_prewrite);
-    let entered2 = Rc::clone(&client2.entered_prewrite);
-    let mut txn2 = SqlTxn::begin(client2, two_pc_cfg()).await?;
+    // Cancel during staging after read-set locks were written, then rollback.
+    let store2 = PendCommitStore::new(&cluster)?;
+    store2.lock_before_pend.set(true);
+    let pend2 = Rc::clone(&store2.pend_stage_lock);
+    let entered2 = Rc::clone(&store2.entered_stage_lock);
+    let mut txn2 = SqlTxn::begin(store2, two_pc_serial_cfg()).await?;
+    let _ = txn2.get(b"pw-rb-guard").await?;
     txn2.put(b"pw-rb", b"rb")?;
     txn2.notify(b"pw-rb-n".to_vec())?;
     pend2.set(true);
     let outcome2 = hio::select(txn2.commit(), wait_flag(entered2)).await;
     assert!(matches!(outcome2, Either::Right(())));
-    assert_eq!(cluster.lock_cnt(), 1);
+    assert_eq!(cluster.store().active_lock_cnt(), 1);
 
     txn2.rollback().await?;
-    assert_eq!(cluster.lock_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     assert_eq!(txn2.state_tag(), TxnStateTag::Idle);
     assert!(txn2.notice_li().is_empty());
     assert_eq!(read_key(&cluster, b"pw-rb").await?, None);
@@ -429,15 +443,16 @@ fn cancel_during_prewrite_wait_retries_and_rolls_back_cleanly() -> TestResult {
 }
 
 #[test]
-fn cancel_during_prewrite_wait_resumes_ddl_post_commit() -> TestResult {
+fn cancel_during_stage_lock_wait_resumes_ddl_post_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
-    let mut txn = SqlTxn::begin(client, two_pc_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
+    let _ = txn.get(b"pw-ddl-guard").await?;
     txn.put(b"pw-ddl", b"v")?;
     txn.notify(b"pw-ddl-n".to_vec())?;
 
@@ -465,11 +480,11 @@ fn cancel_during_prewrite_wait_resumes_ddl_post_commit() -> TestResult {
 fn cancel_after_commit_sent_marks_undetermined_and_forbids_retry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_commit);
-    let entered = Rc::clone(&client.entered_commit);
-    let mut txn = SqlTxn::begin(client, two_pc_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_commit);
+    let entered = Rc::clone(&store.entered_commit);
+    let mut txn = SqlTxn::begin(store, two_pc_cfg()).await?;
     txn.put(b"uc-k", b"uc-v")?;
     txn.notify(b"uc-n".to_vec())?;
 
@@ -509,20 +524,21 @@ fn cancel_after_commit_sent_marks_undetermined_and_forbids_retry() -> TestResult
 }
 
 #[test]
-fn cancel_during_prewrite_wait_preserves_delete_on_retry() -> TestResult {
+fn cancel_during_stage_lock_wait_preserves_delete_on_retry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let seed_client = PendCommitClient::new(&cluster)?;
-    let mut seed = SqlTxn::begin(seed_client, two_pc_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let seed_store = PendCommitStore::new(&cluster)?;
+    let mut seed = SqlTxn::begin(seed_store, two_pc_cfg()).await?;
     seed.put(b"del-k", b"old")?;
     seed.commit().await?;
 
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
-    let mut txn = SqlTxn::begin(client, two_pc_cfg()).await?;
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
+    let _ = txn.get(b"del-guard").await?;
     txn.delete(b"del-k")?;
     txn.notify(b"del-n".to_vec())?;
 
@@ -544,11 +560,11 @@ fn cancel_during_prewrite_wait_preserves_delete_on_retry() -> TestResult {
 fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
-    let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let _ = txn.get(b"rk").await?;
     txn.put(b"wk", b"wv")?;
     txn.note_table_write(1024, b"wk");
@@ -559,7 +575,7 @@ fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResul
     assert!(matches!(outcome, Either::Right(())));
 
     // Another transaction commits the read key before retry.
-    let mut writer = SqlTxn::begin(PendCommitClient::new(&cluster)?, two_pc_cfg()).await?;
+    let mut writer = SqlTxn::begin(PendCommitStore::new(&cluster)?, two_pc_cfg()).await?;
     writer.put(b"rk", b"changed")?;
     writer.commit().await?;
 
@@ -585,7 +601,7 @@ fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResul
     assert_eq!(read_key(&cluster, b"wk").await?, None);
 
     txn.rollback().await?;
-    assert_eq!(cluster.lock_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
     assert!(txn.notice_li().is_empty());
     Ok(())
@@ -593,15 +609,16 @@ fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResul
 }
 
 #[test]
-fn cancel_during_flushed_prewrite_retries_and_rolls_back() -> TestResult {
+fn cancel_during_flushed_staging_retries_and_rolls_back() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_prewrite);
-    let entered = Rc::clone(&client.entered_prewrite);
-    let mut txn = SqlTxn::begin(client, two_pc_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let pend = Rc::clone(&store.pend_stage_lock);
+    let entered = Rc::clone(&store.entered_stage_lock);
+    let mut txn = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
+    let _ = txn.get(b"fl-guard").await?;
     txn.put(b"fl-k", b"fl-v")?;
     assert_eq!(txn.flush_chunk().await?, 1);
     txn.put(b"fl-buf", b"buf-v")?;
@@ -624,11 +641,12 @@ fn cancel_during_flushed_prewrite_retries_and_rolls_back() -> TestResult {
 
     // Flushed-only serializable transaction cancelled during `stage_ssi_write`
     // must still commit its flushed chunk instead of falling back to read-only.
-    let client_ssi = PendCommitClient::new(&cluster)?;
-    let pend_ssi = Rc::clone(&client_ssi.pend_prewrite);
-    let entered_ssi = Rc::clone(&client_ssi.entered_prewrite);
-    let mut txn_ssi = SqlTxn::begin(client_ssi, two_pc_serial_cfg()).await?;
+    let store_ssi = PendCommitStore::new(&cluster)?;
+    let pend_ssi = Rc::clone(&store_ssi.pend_stage_lock);
+    let entered_ssi = Rc::clone(&store_ssi.entered_stage_lock);
+    let mut txn_ssi = SqlTxn::begin(store_ssi, two_pc_serial_cfg()).await?;
     let ssi_start_ts = txn_ssi.start_ts();
+    let _ = txn_ssi.get(b"fl-ssi-guard").await?;
     txn_ssi.put(b"fl-ssi", b"ssi-v")?;
     txn_ssi.note_table_write(1024, b"fl-ssi");
     assert_eq!(txn_ssi.flush_chunk().await?, 1);
@@ -644,10 +662,11 @@ fn cancel_during_flushed_prewrite_retries_and_rolls_back() -> TestResult {
       Some(b"ssi-v".to_vec())
     );
 
-    let client2 = PendCommitClient::new(&cluster)?;
-    let pend2 = Rc::clone(&client2.pend_prewrite);
-    let entered2 = Rc::clone(&client2.entered_prewrite);
-    let mut txn2 = SqlTxn::begin(client2, two_pc_cfg()).await?;
+    let store2 = PendCommitStore::new(&cluster)?;
+    let pend2 = Rc::clone(&store2.pend_stage_lock);
+    let entered2 = Rc::clone(&store2.entered_stage_lock);
+    let mut txn2 = SqlTxn::begin(store2, two_pc_serial_cfg()).await?;
+    let _ = txn2.get(b"fl-rb-guard").await?;
     txn2.put(b"fl-rb", b"rb")?;
     assert_eq!(txn2.flush_chunk().await?, 1);
     txn2.put(b"fl-rb-buf", b"rb2")?;
@@ -658,7 +677,7 @@ fn cancel_during_flushed_prewrite_retries_and_rolls_back() -> TestResult {
     assert!(matches!(outcome2, Either::Right(())));
 
     txn2.rollback().await?;
-    assert_eq!(cluster.lock_cnt(), 0);
+    assert_eq!(cluster.store().active_lock_cnt(), 0);
     assert_eq!(txn2.state_tag(), TxnStateTag::Idle);
     assert!(txn2.notice_li().is_empty());
     assert_eq!(read_key(&cluster, b"fl-rb").await?, None);
@@ -671,21 +690,23 @@ fn cancel_during_flushed_prewrite_retries_and_rolls_back() -> TestResult {
 fn read_only_txn_still_uses_read_only_finish_path() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = PendCommitClient::new(&cluster)?;
-    let mut txn = SqlTxn::begin(client.clone(), two_pc_cfg()).await?;
+    let cluster = MockKvCluster::new();
+    let store = PendCommitStore::new(&cluster)?;
+    let commit_cnt = Rc::clone(&store.commit_cnt);
+    let lock_call_cnt = Rc::clone(&store.lock_call_cnt);
+    let mut txn = SqlTxn::begin(store.clone(), two_pc_cfg()).await?;
     let start_ts = txn.start_ts();
     let _ = txn.get(b"missing").await?;
     txn.notify(b"ro-n".to_vec())?;
     let outcome = txn.commit().await?;
     assert_eq!(outcome.commit_ts, start_ts);
     assert_eq!(outcome.notice_li.len(), 1);
-    assert_eq!(cluster.prewrite_call_cnt(), 0);
-    assert_eq!(cluster.commit_call_cnt(), 0);
+    assert_eq!(lock_call_cnt.get(), 0);
+    assert_eq!(commit_cnt.get(), 0);
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
 
-    // Poll once to verify a read-only DDL post-commit finishes without prewrite.
-    let mut ssi_ro = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
+    // Poll once to verify a read-only DDL post-commit finishes without locking or committing.
+    let mut ssi_ro = SqlTxn::begin(store, two_pc_serial_cfg()).await?;
     let ssi_start_ts = ssi_ro.start_ts();
     let _ = ssi_ro.get(b"missing").await?;
     let mut fut = Box::pin(ssi_ro.ddl_post_commit(TxnDdlPolicy::ImplicitCommitBeforeAfter));
@@ -697,8 +718,8 @@ fn read_only_txn_still_uses_read_only_finish_path() -> TestResult {
     drop(fut);
     assert_eq!(ssi_ro.state_tag(), TxnStateTag::Idle);
     assert_eq!(ssi_start_ts, ssi_ro.start_ts());
-    assert_eq!(cluster.prewrite_call_cnt(), 0);
-    assert_eq!(cluster.commit_call_cnt(), 0);
+    assert_eq!(lock_call_cnt.get(), 0);
+    assert_eq!(commit_cnt.get(), 0);
     Ok(())
   })
 }

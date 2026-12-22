@@ -1,15 +1,45 @@
 //! r10k9: persisted index expression columns keep permanent column ids after
 //! an unrelated prefix column is dropped.
 
-use anydb_base::{ColId, IndexId, SqlType};
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
+use std::error::Error as StdError;
+
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::{EXPR_MAGIC, EXPR_VERSION, Error as IndexError};
 use anydb_store::{Error as StoreError, TableStore};
 use hio::MockRuntime;
 
-mod support;
+type TestResult = Result<(), Box<dyn StdError>>;
 
-use support::{TestResult, table_meta};
+fn table_meta() -> TableMeta {
+  TableMeta {
+    org_id: OrgId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "t".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id: 1024,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
+    relallfrozen: 0,
+    table_version: 1,
+    identity_col: None,
+    column_li: vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
+    ],
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
 
 /// Builds `Column(col) > 0` in the persisted expression wire format.
 fn pred_bytes(col: u32) -> Vec<u8> {

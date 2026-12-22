@@ -13,20 +13,21 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope, Result as PluginResult};
 use anydb_exec::{
   BoundScalar, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, Error as ExecError, ExecContext,
-  PhysExec, PluginResult, ProjectExec, ScalarExpr, SlotValue, SortKeySpec, SortedExec,
-  SyncCheckpoint, SysEvalHost, ValuesExec,
+  PhysExec, ProjectExec, ScalarExpr, SlotValue, SortKeySpec, SortedExec, SyncCheckpoint,
+  SysEvalHost, ValuesExec,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::{
   MockRuntime,
   rt::tuning::{preempt_slice_ns, set_preempt_slice_ns},
-  sync::{AbortSource, AbortToken},
 };
+use hio_sync::{AbortSource, AbortToken};
 
 use crate::plugin_reg::TestPluginRegistry;
 
@@ -191,11 +192,9 @@ fn resumed_portal_republishes_current_budget_and_abort_to_ambient() -> TestResul
     let host = Rc::new(SysEvalHost::new(NoSysView).with_plugin_reg(probe_registry()));
     let initial_source = AbortSource::new();
     let initial_deadline = Instant::now() + Duration::from_secs(30);
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::new(
-      Some(initial_deadline),
-      None,
-      None,
-    ))
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
+      TimeoutBudget::new(Some(initial_deadline), None, None),
+    )
     .with_abort(initial_source.token())
     .with_sys_host(Rc::clone(&host))
     .with_max_row(Some(DEFAULT_CHUNK_ROW_CNT));
@@ -254,7 +253,7 @@ fn resumed_portal_republishes_current_budget_and_abort_to_ambient() -> TestResul
   Ok(())
 }
 
-fn log_probe_exec() -> Result<PhysExec, Box<dyn error::Error>> {
+fn log_probe_exec() -> Result<PhysExec<ScopedMemKvStore>, Box<dyn error::Error>> {
   let values = ValuesExec::new(vec![SqlType::Int8], vec![vec![OwnedDatum::Int8(1)]]);
   let project = ProjectExec::new(
     Box::new(PhysExec::Values(values)),
@@ -277,14 +276,16 @@ fn active_contexts_alternating_polls_keep_own_ambient_across_yield() -> TestResu
     let source_b = AbortSource::new();
     let deadline_a = Instant::now() + Duration::from_secs(30);
     let deadline_b = Instant::now() + Duration::from_secs(60);
-    let mut ctx_a =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::new(Some(deadline_a), None, None))
-        .with_abort(source_a.token())
-        .with_sys_host(Rc::clone(&host_a));
-    let mut ctx_b =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::new(Some(deadline_b), None, None))
-        .with_abort(source_b.token())
-        .with_sys_host(Rc::clone(&host_b));
+    let mut ctx_a = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
+      TimeoutBudget::new(Some(deadline_a), None, None),
+    )
+    .with_abort(source_a.token())
+    .with_sys_host(Rc::clone(&host_a));
+    let mut ctx_b = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(
+      TimeoutBudget::new(Some(deadline_b), None, None),
+    )
+    .with_abort(source_b.token())
+    .with_sys_host(Rc::clone(&host_b));
 
     let future_a: Pin<Box<dyn Future<Output = ChunkResult> + '_>> =
       Box::pin(exec_a.pull_portal(&mut ctx_a));

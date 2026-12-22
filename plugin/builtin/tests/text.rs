@@ -3,13 +3,14 @@
 #![cfg(any(feature = "citext", feature = "unaccent", feature = "fuzzystrmatch"))]
 
 use anydb_base::OwnedDatum;
+use anydb_engine_spi::{PluginFuncHandler, Result};
 #[cfg(feature = "citext")]
 use anydb_plugin::CitextPlugin;
 #[cfg(feature = "fuzzystrmatch")]
 use anydb_plugin::FuzzyStrMatchPlugin;
 #[cfg(feature = "unaccent")]
 use anydb_plugin::UnaccentPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginFuncHandler, PluginRegistry, Result};
+use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginRegistry};
 
 fn all_registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();

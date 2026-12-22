@@ -3,16 +3,16 @@
 use std::error::Error as StdError;
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn StdError>>;
-type TxnResult = Result<SqlTxn<MockTiKvClient>, Box<dyn StdError>>;
+type TxnResult = Result<SqlTxn<ScopedMemKvStore>, Box<dyn StdError>>;
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> TxnResult {
-  let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
+async fn begin(cluster: &MockKvCluster, cfg: SqlTxnCfg) -> TxnResult {
+  let store = cluster.scoped_by_name("anydb")?;
+  Ok(SqlTxn::begin(store, cfg).await?)
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn replication_entrances_build_an_unbounded_transaction() -> TestResult {
   }
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     for cfg in cfg_li {
       let mut txn = begin(&cluster, cfg).await?;
       assert!(

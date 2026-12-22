@@ -4,7 +4,7 @@ use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ColumnHint, ExprNode, FuncId};
 use anydb_plan::{
   Error, PlanIr, PlanNode, SortKey, WindowFunc, WindowItem, WindowNode,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec},
+  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown},
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 
@@ -104,7 +104,7 @@ fn vector_top_n_plan(null_order: NullOrder, rls: bool) -> Result<PlanIr, Error> 
 }
 
 fn has_topn(split: &PushdownPlan) -> bool {
-  split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. }))
+  split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. }))
 }
 
 #[test]

@@ -4,12 +4,13 @@ use core::ptr::eq;
 use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, tso_physical_ms};
-use anydb_catalog::{DdlLease, is_cas_conflict};
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_catalog::{CatalogMutation, DdlLease, ddl_shard_lease_key, is_cas_conflict};
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 
-use super::{DdlQueue, ShardLease, commit_mutation_li_at};
-use crate::error::{Error, Result};
+use super::{DdlQueue, ShardLease};
+use crate::error::{
+  Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64,
+};
 
 /// Locally marks one shard busy for the lifetime of an acquisition attempt.
 ///
@@ -17,13 +18,13 @@ use crate::error::{Error, Result};
 /// cancelled inside that await must still clear it. Disarming the guard on a
 /// successful acquisition hands the marker over to [`ShardLease`], whose own
 /// `Drop` clears it when the job leaves the shard.
-struct BusyGuard<'a, B: KvClient> {
+struct BusyGuard<'a, B: KvStore> {
   queue: &'a DdlQueue<B>,
   shard: u16,
   armed: bool,
 }
 
-impl<'a, B: KvClient> BusyGuard<'a, B> {
+impl<'a, B: KvStore> BusyGuard<'a, B> {
   /// Marks `shard` busy, or returns `None` when another local job owns it.
   fn acquire(queue: &'a DdlQueue<B>, shard: u16) -> Option<Self> {
     queue.busy.borrow_mut().insert(shard).then(|| Self {
@@ -39,7 +40,7 @@ impl<'a, B: KvClient> BusyGuard<'a, B> {
   }
 }
 
-impl<B: KvClient> Drop for BusyGuard<'_, B> {
+impl<B: KvStore> Drop for BusyGuard<'_, B> {
   fn drop(&mut self) {
     if self.armed {
       self.queue.busy.borrow_mut().remove(&self.shard);
@@ -47,36 +48,23 @@ impl<B: KvClient> Drop for BusyGuard<'_, B> {
   }
 }
 
-impl<B: KvClient> DdlQueue<B> {
-  /// Reads the durable lease row of one shard at `ts`.
-  pub(super) async fn read_lease(
+impl<B: KvStore> DdlQueue<B> {
+  /// Reads the durable lease row of one shard inside `txn`.
+  pub(super) async fn read_lease_in_txn(
     &self,
+    txn: &B::Txn,
     shard: u16,
-    ts: u64,
-    budget: TimeoutBudget,
+    deadline: Option<Instant>,
   ) -> Result<Option<DdlLease>> {
-    let key = anydb_catalog::ddl_shard_lease_key(shard);
-    let raw = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
+    let key = ddl_shard_lease_key(shard);
+    let raw = txn.get(&key, deadline).await?;
     Ok(raw.as_deref().map(DdlLease::decode).transpose()?)
   }
 
-  /// Builds the same-transaction fence of one held shard lease at `ts`.
+  /// Builds the same-transaction fence of one held shard lease inside `txn`.
   ///
-  /// The caller must read every other key of the transaction at the same
-  /// `ts`, then append these mutations to the same batch. A takeover that
+  /// The caller must read every other key of the transaction through `txn`,
+  /// then append these mutations to the same commit batch. A takeover that
   /// committed before `ts` is rejected here by the owner/epoch check, and one
   /// that commits between the read and the commit conflicts on the lease row,
   /// so a stolen shard can never publish a stale write. `renew` also extends
@@ -84,39 +72,41 @@ impl<B: KvClient> DdlQueue<B> {
   pub(super) async fn lease_fence_mutation_li(
     &self,
     lease: &ShardLease<'_, B>,
+    txn: &B::Txn,
     ts: u64,
     renew: bool,
     budget: TimeoutBudget,
-  ) -> Result<Vec<MutationEntry>> {
+  ) -> Result<Vec<CatalogMutation>> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
     }
+    let deadline = budget_deadline(budget)?;
     let now_ms = tso_physical_ms(ts);
-    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
+    let Some(current) = self.read_lease_in_txn(txn, lease.shard, deadline).await? else {
       return Err(Error::LeaseLost);
     };
     if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
       return Err(Error::LeaseLost);
     }
-    let key = anydb_catalog::ddl_shard_lease_key(lease.shard);
+    let key = ddl_shard_lease_key(lease.shard);
     if renew && current.expire_ts_ms.saturating_sub(now_ms) <= self.lease_ttl_ms / 2 {
       let next = DdlLease {
         expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
         ..current
       };
       return Ok(vec![
-        MutationEntry::put(&key, &next.encode()).with_assertion(Assertion::Exist),
+        CatalogMutation::put(&key, &next.encode()).with_cond(WriteCond::IfPresent),
       ]);
     }
     Ok(vec![
-      MutationEntry::lock(&key).with_assertion(Assertion::Exist),
+      CatalogMutation::lock(&key).with_cond(WriteCond::IfPresent),
     ])
   }
 
   /// Leases one shard through its durable `SYS_DDL_LEASE` row.
   ///
   /// A live lease owned by another process-unique owner is never stolen; an
-  /// expired lease is fenced with the current PD TSO physical millisecond. A
+  /// expired lease is fenced with the current TSO physical millisecond. A
   /// transport failure is surfaced instead of being mistaken for contention,
   /// so a caller cannot silently skip a shard whose state is unknown.
   pub async fn try_lease(
@@ -158,18 +148,28 @@ impl<B: KvClient> DdlQueue<B> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
     }
-    let key = anydb_catalog::ddl_shard_lease_key(lease.shard);
-    let ts = self.backend.tso().await?;
-    let Some(current) = self.read_lease(lease.shard, ts, budget).await? else {
+    let key = ddl_shard_lease_key(lease.shard);
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let current = match self.read_lease_in_txn(&txn, lease.shard, deadline).await {
+      Ok(val) => val,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let Some(current) = current else {
+      let _ = txn.rollback().await;
       return Ok(());
     };
     if current.owner_id != self.owner_id || current.lease_epoch != lease.lease_epoch {
+      let _ = txn.rollback().await;
       return Ok(());
     }
-    match commit_mutation_li_at(
+    match commit_ddl_txn_mutations(
       &self.backend,
-      vec![MutationEntry::delete(&key).with_assertion(Assertion::Exist)],
-      ts,
+      txn,
+      vec![CatalogMutation::delete(&key).with_cond(WriteCond::IfPresent)],
       budget,
     )
     .await
@@ -182,28 +182,29 @@ impl<B: KvClient> DdlQueue<B> {
 
   /// Installs or renews the durable shard lease and returns its epoch.
   async fn acquire_shard_lease(&self, shard: u16, budget: TimeoutBudget) -> Result<Option<u64>> {
-    let key = anydb_catalog::ddl_shard_lease_key(shard);
-    let ts = self.backend.tso().await?;
+    let key = ddl_shard_lease_key(shard);
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     let now_ms = tso_physical_ms(ts);
-    let current = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key.clone()],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    let observed = current.as_deref().map(DdlLease::decode).transpose()?;
+    let observed = match self.read_lease_in_txn(&txn, shard, deadline).await {
+      Ok(val) => val,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     if let Some(lease) = observed
       && lease.is_live(now_ms)
       && lease.owner_id != self.owner_id
     {
+      let _ = txn.rollback().await;
       return Ok(None);
     }
     let next = DdlLease {
@@ -212,15 +213,15 @@ impl<B: KvClient> DdlQueue<B> {
       expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
       job_id: 0,
     };
-    let assertion = if current.is_some() {
-      Assertion::Exist
+    let cond = if observed.is_some() {
+      WriteCond::IfPresent
     } else {
-      Assertion::NotExist
+      WriteCond::IfAbsent
     };
-    match commit_mutation_li_at(
+    match commit_ddl_txn_mutations(
       &self.backend,
-      vec![MutationEntry::put(&key, &next.encode()).with_assertion(assertion)],
-      ts,
+      txn,
+      vec![CatalogMutation::put(&key, &next.encode()).with_cond(cond)],
       budget,
     )
     .await

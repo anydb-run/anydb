@@ -8,6 +8,7 @@ use std::{
   error,
   rc::Rc,
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
@@ -23,7 +24,7 @@ use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type CompiledExecResult = Result<(PhysExec, Rc<Cell<usize>>), Box<dyn error::Error>>;
+type CompiledExecResult = Result<(PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>), Box<dyn error::Error>>;
 
 const OUTER_TABLE_ID: u64 = 701;
 const INNER_TABLE_ID: u64 = 702;
@@ -96,8 +97,8 @@ struct TestLeaf {
   inner: TableSpec,
 }
 
-impl LeafBuilder for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -142,8 +143,8 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: usize) -> ExecResult<Pla
   })))?)
 }
 
-async fn drain_exec(exec: &mut PhysExec, work_mem: usize) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty())
+async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>, work_mem: usize) -> ExecResult<Vec<DataRow>> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
     .with_work_mem(work_mem);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -322,7 +323,7 @@ fn finish_plan(
       hidden: false,
     })
     .collect();
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
   Ok((exec, inner_cnt))
 }
 
@@ -583,7 +584,7 @@ fn scalar_agg_reset_after_work_mem_error_clears_partial_batches() -> TestResult 
       vec![SqlType::Int8, SqlType::Numeric],
     )?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(32);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()).with_work_mem(32);
     let err = loop {
       match exec.next_chunk(&mut ctx).await {
         Ok(Some(_)) => continue,

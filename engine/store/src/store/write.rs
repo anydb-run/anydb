@@ -10,8 +10,7 @@ use anydb_index::{
   Error as IndexError, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row,
   diff_entry_mutation_li,
 };
-use anydb_kv::{KvClient, KvError};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvErr, KvStore, WriteCond};
 use anydb_tuple::RowKeyAad;
 use ihash::HashSet;
 use smallvec::SmallVec;
@@ -30,13 +29,13 @@ impl TableStore {
   /// Inserts one row and maintains every writable secondary index.
   ///
   /// Both the primary row key and every strict unique index key carry
-  /// `Assertion::NotExist`, so a duplicate insert is rejected by the prewrite
-  /// instead of silently overwriting the row that already owns the key. A
-  /// `NULL`-bearing unique key is demoted to a non-unique entry by SQL
-  /// semantics and therefore gets no assertion, and a key this transaction
-  /// already deleted locally or through a pipelined flush is no longer
-  /// committed state, so it skips the assertion as well.
-  pub fn insert<B: KvClient>(
+  /// `WriteCond::IfAbsent`, so a duplicate insert is rejected at commit instead
+  /// of silently overwriting the row that already owns the key. A `NULL`-bearing
+  /// unique key is demoted to a non-unique entry by SQL semantics and therefore
+  /// gets `WriteCond::None`, and a key this transaction already deleted locally
+  /// or through a pipelined flush is no longer committed state, so it skips the
+  /// precondition as well.
+  pub fn insert<B: KvStore>(
     &self,
     txn: &mut SqlTxn<B>,
     handle: &Handle,
@@ -54,9 +53,9 @@ impl TableStore {
         let raw = encode_row_xmin(row.field_li(), xmin, aad)?;
         (raw, Some(row))
       };
-    let row_assertion = strict_insert_assertion(txn, &row_key)?;
+    let row_cond = strict_insert_cond(txn, &row_key)?;
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
-    let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
+    let mut cond_li: SmallVec<[WriteCond; MUTATION_INLINE]> = SmallVec::new();
     let mut index_byte_total = 0_u64;
     if let Some(row) = row_opt.as_ref() {
       for &pos in &self.maintain_pos_li {
@@ -67,11 +66,12 @@ impl TableStore {
           continue;
         };
         index_byte_total = checked_byte_add(index_byte_total, mutation_byte_size(&mutation)?)?;
-        let assertion = match strict_unique_assertion(spec, mutation.value.as_deref())? {
-          Some(_) => strict_insert_assertion(txn, &mutation.key)?,
-          None => None,
+        let cond = if strict_unique_cond(spec, mutation.value.as_deref())? != WriteCond::None {
+          strict_insert_cond(txn, &mutation.key)?
+        } else {
+          WriteCond::None
         };
-        assertion_li.push(assertion);
+        cond_li.push(cond);
         mutation_li.push(mutation);
       }
     }
@@ -81,12 +81,9 @@ impl TableStore {
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }
-    match row_assertion {
-      Some(assertion) => txn.put_with_assertion(&row_key, &raw, assertion)?,
-      None => txn.put(&row_key, &raw)?,
-    }
-    for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
-      apply_mutation_checked(txn, mutation, *assertion)?;
+    txn.put_with_cond(&row_key, &raw, row_cond)?;
+    for (mutation, cond) in mutation_li.iter().zip(&cond_li) {
+      apply_mutation_checked(txn, mutation, *cond)?;
     }
     txn.record_usage(RawUsageDelta {
       storage_byte_delta: byte_add_delta(byte),
@@ -98,7 +95,7 @@ impl TableStore {
   }
 
   /// Deletes one row and its index entries, reporting whether it existed.
-  pub async fn delete<B: KvClient>(&self, txn: &mut SqlTxn<B>, handle: &Handle) -> Result<bool> {
+  pub async fn delete<B: KvStore>(&self, txn: &mut SqlTxn<B>, handle: &Handle) -> Result<bool> {
     self.delete_with_old(txn, handle, None).await
   }
 
@@ -107,7 +104,7 @@ impl TableStore {
   /// The persistent old frame is validated once at the boundary against its
   /// canonical row identity before any mutation or usage accounting runs.
   /// Unindexed deletes validate the frame without materializing columns.
-  pub async fn delete_with_old<B: KvClient>(
+  pub async fn delete_with_old<B: KvStore>(
     &self,
     txn: &mut SqlTxn<B>,
     handle: &Handle,
@@ -176,7 +173,7 @@ impl TableStore {
   }
 
   /// Replaces one row and applies the index diff, reporting whether it existed.
-  pub async fn update<B: KvClient>(
+  pub async fn update<B: KvStore>(
     &self,
     txn: &mut SqlTxn<B>,
     handle: &Handle,
@@ -196,7 +193,7 @@ impl TableStore {
   /// Skips the duplicate `prepare_row` parse and AAD CRC32 verification when
   /// the caller already decoded and authenticated the existing row against the
   /// canonical [`RowKeyAad`] of `(txn.keyspace_id(), row_key(handle))`.
-  pub async fn update_with_verified_old<B: KvClient>(
+  pub async fn update_with_verified_old<B: KvStore>(
     &self,
     txn: &mut SqlTxn<B>,
     handle: &Handle,
@@ -237,7 +234,7 @@ impl TableStore {
   }
 
   /// Writes one unindexed row update and records any byte-size delta.
-  fn write_unindexed_update<B: KvClient>(
+  fn write_unindexed_update<B: KvStore>(
     &self,
     txn: &mut SqlTxn<B>,
     key: Vec<u8>,
@@ -272,7 +269,7 @@ impl TableStore {
   /// canonical row identity before allocating a write xid, computing usage
   /// deltas, or writing to the transaction. Unindexed updates validate the
   /// frame without materializing columns.
-  pub async fn update_with_old<B: KvClient>(
+  pub async fn update_with_old<B: KvStore>(
     &self,
     txn: &mut SqlTxn<B>,
     handle: &Handle,
@@ -304,7 +301,7 @@ impl TableStore {
     let old_row = Row::from_field_li(prepared_old.decode_row_li(&self.maintain_projection)?);
     let new_row = self.build_row(value_li);
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
-    let mut assertion_li: SmallVec<[Option<Assertion>; MUTATION_INLINE]> = SmallVec::new();
+    let mut cond_li: SmallVec<[WriteCond; MUTATION_INLINE]> = SmallVec::new();
     let mut old_index_byte = 0_u64;
     let mut new_index_byte = 0_u64;
     for &pos in &self.maintain_pos_li {
@@ -336,14 +333,15 @@ impl TableStore {
       for mutation in diff_entry_mutation_li(old_entry, new_entry) {
         let new_key =
           mutation.value.is_some() && old_key.as_deref() != Some(mutation.key.as_slice());
-        let assertion =
-          if new_key && strict_unique_assertion(spec, mutation.value.as_deref())?.is_some() {
-            strict_insert_assertion(txn, &mutation.key)?
-          } else {
-            None
-          };
+        let cond = if new_key
+          && strict_unique_cond(spec, mutation.value.as_deref())? != WriteCond::None
+        {
+          strict_insert_cond(txn, &mutation.key)?
+        } else {
+          WriteCond::None
+        };
         mutation_li.push(mutation);
-        assertion_li.push(assertion);
+        cond_li.push(cond);
       }
     }
     let new_raw = encode_row_xmin(new_row.field_li(), xmin, aad)?;
@@ -362,8 +360,8 @@ impl TableStore {
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, &mutation.key);
     }
-    for (mutation, assertion) in mutation_li.iter().zip(&assertion_li) {
-      apply_mutation_checked(txn, mutation, *assertion)?;
+    for (mutation, cond) in mutation_li.iter().zip(&cond_li) {
+      apply_mutation_checked(txn, mutation, *cond)?;
     }
     txn.put(&key, &new_raw)?;
     txn.record_usage(RawUsageDelta {
@@ -410,7 +408,7 @@ impl TableStore {
   /// entries are checked against the transaction write set so duplicates
   /// spanning earlier pages are rejected, and database-level byte deltas are
   /// emitted directly in memory without reading or writing owner keys.
-  pub async fn backfill_index_page<B: KvClient>(
+  pub async fn backfill_index_page<B: KvStore>(
     &self,
     txn: &mut SqlTxn<B>,
     spec: &IndexSpec,
@@ -490,54 +488,54 @@ impl TableStore {
   }
 }
 
-/// Checks local occupancy and derives the prewrite assertion for one strict
+/// Checks local occupancy and derives the write precondition for one strict
 /// unique key (primary row key or strict unique index key).
 ///
 /// A key that is still live in the local overlay or a pipelined flush is
 /// rejected immediately before any side effect reaches the transaction. A key
-/// deleted by this transaction skips `NotExist` because the pending delete is
+/// deleted by this transaction skips `IfAbsent` because the pending delete is
 /// not committed state yet.
-fn strict_insert_assertion<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> Result<Option<Assertion>> {
+fn strict_insert_cond<B: KvStore>(txn: &SqlTxn<B>, key: &[u8]) -> Result<WriteCond> {
   match txn.local_key_state(key) {
-    LocalKeyState::Occupied => Err(Error::Kv(KvError::AlreadyExist)),
-    LocalKeyState::Deleted => Ok(None),
-    LocalKeyState::Unwritten => Ok(Some(Assertion::NotExist)),
+    LocalKeyState::Occupied => Err(Error::Kv(KvErr::AlreadyExists)),
+    LocalKeyState::Deleted => Ok(WriteCond::None),
+    LocalKeyState::Unwritten => Ok(WriteCond::IfAbsent),
   }
 }
 
-/// Assertion for one freshly built unique index entry.
+/// Write precondition for one freshly built unique index entry.
 ///
 /// The specification owns the declared value layout: a demoted `NULLS DISTINCT`
 /// entry does not enforce uniqueness, so it must not reject a second `NULL`
 /// row. Framing and layout validation are delegated to the same decision that
 /// online backfill and DDL use, so no decode failure or first-byte guess can
 /// turn a strict entry into a demoted one.
-fn strict_unique_assertion(spec: &IndexSpec, value: Option<&[u8]>) -> Result<Option<Assertion>> {
+fn strict_unique_cond(spec: &IndexSpec, value: Option<&[u8]>) -> Result<WriteCond> {
   let Some(value) = value else {
-    return Ok(None);
+    return Ok(WriteCond::None);
   };
-  Ok(
-    spec
-      .value_is_strict_unique(value)?
-      .then_some(Assertion::NotExist),
-  )
+  Ok(if spec.value_is_strict_unique(value)? {
+    WriteCond::IfAbsent
+  } else {
+    WriteCond::None
+  })
 }
 
-/// Applies one index mutation with an optional prewrite assertion.
-fn apply_mutation_checked<B: KvClient>(
+/// Applies one index mutation with an optional write precondition.
+fn apply_mutation_checked<B: KvStore>(
   txn: &mut SqlTxn<B>,
   mutation: &KvMutation,
-  assertion: Option<Assertion>,
+  cond: WriteCond,
 ) -> Result<()> {
-  match (&mutation.value, assertion) {
-    (Some(value), Some(assertion)) => txn.put_with_assertion(&mutation.key, value, assertion),
-    (Some(value), None) => txn.put(&mutation.key, value),
-    (None, _) => txn.delete(&mutation.key),
+  match &mutation.value {
+    Some(value) if cond != WriteCond::None => txn.put_with_cond(&mutation.key, value, cond),
+    Some(value) => txn.put(&mutation.key, value),
+    None => txn.delete(&mutation.key),
   }
 }
 
 /// Applies one index mutation to the transaction overlay.
-fn apply_mutation<B: KvClient>(txn: &mut SqlTxn<B>, mutation: &KvMutation) -> Result<()> {
+fn apply_mutation<B: KvStore>(txn: &mut SqlTxn<B>, mutation: &KvMutation) -> Result<()> {
   match &mutation.value {
     Some(value) => txn.put(&mutation.key, value),
     None => txn.delete(&mutation.key),

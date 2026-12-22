@@ -1,15 +1,92 @@
 //! HNSW incoming-edge cleanup and in-transaction multi-level updates.
 
-use std::error;
+use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_catalog::commit_mutation_li;
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency};
-use anydb_kv::MutationEntry;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Clone)]
+struct ScanLogStore {
+  inner: ScopedMemKvStore,
+  scan_limits: Rc<RefCell<Vec<usize>>>,
+}
+
+impl ScanLogStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      scan_limits: Rc::new(RefCell::new(Vec::new())),
+    }
+  }
+
+  fn scan_limit_li(&self) -> Vec<usize> {
+    self.scan_limits.borrow().clone()
+  }
+}
+
+impl KvStore for ScanLogStore {
+  type Txn = ScopedMemKvTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.scan_limits.borrow_mut().push(range.limit);
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
 
 fn spec(index_id: u64) -> KvHnsw {
   KvHnsw {
@@ -18,7 +95,7 @@ fn spec(index_id: u64) -> KvHnsw {
   }
 }
 
-async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error> {
+async fn flush_all(index: &mut KvHnswIndex<ScanLogStore>) -> Result<(), Error> {
   while index.flush_delta(256, TimeoutBudget::empty()).await? != 0 {}
   Ok(())
 }
@@ -27,9 +104,9 @@ async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error>
 fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let raw_kv = cluster.scoped_by_name("anydb")?;
+    let kv = ScanLogStore::new(raw_kv.clone());
     let spec = spec(9201);
     let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 32)?;
     for node in 0..4_u64 {
@@ -46,41 +123,40 @@ fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
     let removed = 1_u64;
     let primary = spec.adjacency_key(0, 2)?;
     commit_mutation_li(
-      &kv,
+      &raw_kv,
       vec![
-        MutationEntry::put(
+        CatalogMutation::put(
           &spec.adjacency_key(0, removed)?,
           &anydb_index::encode_adjacency(&[]),
         ),
-        MutationEntry::put(&primary, &anydb_index::encode_adjacency(&[0, removed])),
+        CatalogMutation::put(&primary, &anydb_index::encode_adjacency(&[0, removed])),
       ],
-      &primary,
       TimeoutBudget::empty(),
-      "test",
     )
     .await?;
 
     index
       .mark_tombstone(removed, TimeoutBudget::empty())
       .await?;
-    let scans_before = cluster.scan_limit_li().len();
+    let scans_before = kv.scan_limit_li().len();
     flush_all(&mut index).await?;
-    let scans = cluster.scan_limit_li()[scans_before..].to_vec();
+    let scans = kv.scan_limit_li()[scans_before..].to_vec();
     assert!(
-      scans.iter().all(|&limit| limit != u32::MAX),
+      scans.iter().all(|&limit| limit <= 256),
       "cleanup must not scan a whole adjacency level: {scans:?}"
     );
 
-    let ts = cluster.tso_one();
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(removed)?), ts)
+      raw_kv
+        .get(&spec.vector_key(removed)?, None, None)
+        .await?
         .is_none(),
       "the deleted node kept its vector row"
     );
     assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.adjacency_key(0, removed)?), ts)
+      raw_kv
+        .get(&spec.adjacency_key(0, removed)?, None, None)
+        .await?
         .is_none(),
       "the deleted node kept its adjacency row"
     );
@@ -93,8 +169,9 @@ fn r9k9b_cleanup_hides_deleted_node_without_full_scan() -> TestResult {
     );
     // A dangling incoming edge is tolerated lazily: the survivor row remains
     // readable and search skips the missing neighbor.
-    let survivor = cluster
-      .get_value(&codec.pack_key(&spec.adjacency_key(0, 2)?), ts)
+    let survivor = raw_kv
+      .get(&spec.adjacency_key(0, 2)?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("survivor adjacency row vanished"))?;
     let neighbor_li = decode_adjacency(&survivor)?;
     assert!(neighbor_li.contains(&0));

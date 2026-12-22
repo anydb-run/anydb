@@ -4,7 +4,7 @@ use anydb_autoid::AutoIdErr;
 use anydb_base::{
   Error, SQLSTATE_NUMERIC_OUT_OF_RANGE, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind,
 };
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 
 #[test]
 fn conflict_is_retryable_and_other_failure_is_final() {
@@ -21,13 +21,13 @@ fn conflict_is_retryable_and_other_failure_is_final() {
 
 #[test]
 fn kv_failure_delegates_retry_and_timeout_classification() {
-  let timeout = AutoIdErr::Kv(KvError::Timeout(TimeoutKind::Statement));
+  let timeout = AutoIdErr::Timeout(TimeoutKind::Statement);
   assert_eq!(timeout.timeout_kind(), Some(TimeoutKind::Statement));
   assert!(!timeout.is_retryable());
   let base: Error = timeout.into();
   assert_eq!(base.sqlstate(), TimeoutKind::Statement.sqlstate());
 
-  let conflict = AutoIdErr::Kv(KvError::Conflict);
+  let conflict = AutoIdErr::Kv(KvErr::Conflict);
   assert!(conflict.is_retryable());
   let base: Error = conflict.into();
   assert_eq!(base.sqlstate(), SQLSTATE_SERIALIZATION_FAILURE);

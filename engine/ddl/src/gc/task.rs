@@ -6,10 +6,9 @@
 //! backend from the keyspace it happened to scan.
 
 use anydb_base::{
-  EngineKind, EnvelopeReader, EnvelopeWriter, KeyspaceSlot, OrgId, VALKEY_SPACE_ROTATION,
-  WireReader, WireWriter, valkey_gen_range, valkey_version_bounds,
+  EngineKind, EnvelopeReader, EnvelopeWriter, KeyspaceCodec, KeyspaceSlot, OrgId,
+  VALKEY_SPACE_ROTATION, WireReader, WireWriter, valkey_gen_range, valkey_version_bounds,
 };
-use anydb_kv::KeyspaceCodec;
 
 use super::GcRange;
 use crate::error::{Error, Result};
@@ -34,7 +33,7 @@ const PREFIX_SQL_EXTENT: u8 = 4;
 /// `v{org}{org_gen}` of Valkey, or one container version interval
 /// `v{org}{org_gen}{space}{database}V{version}`. Encoding the prefix
 /// beside the ranges lets the worker reject a task that crosses engines before
-/// any range reaches `unsafe_destroy_range`.
+/// any range reaches `delete_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcPrefix {
   /// SQL physical table `t{phys_table_id}`.

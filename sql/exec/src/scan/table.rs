@@ -1,4 +1,4 @@
-impl<B: KvClient> TableScanExec<B> {
+impl<B: KvStore> TableScanExec<B> {
   /// Creates a table scan over one [`TableStore`].
   pub fn new(
     store: TableStore,
@@ -18,6 +18,7 @@ impl<B: KvClient> TableScanExec<B> {
       out_ty,
       sys_col_li: Vec::new(),
       residual: None,
+      runtime_filter_li: Vec::new(),
       lock: None,
       start: None,
       stop: None,
@@ -77,6 +78,22 @@ impl<B: KvClient> TableScanExec<B> {
   pub fn with_residual(mut self, residual: Predicate) -> Self {
     self.residual = Some(residual);
     self
+  }
+
+  /// Injects bounded join runtime filter predicates into this local table scan.
+  pub(crate) fn inject_runtime_filter(&mut self, pred_li: &[ProbeFilterPred]) -> bool {
+    if pred_li.is_empty() || self.emitted > 0 || self.pending.row_len() > 0 || self.page_cursor.is_some() || !self.runtime_filter_li.is_empty() {
+      return false;
+    }
+    let prepared = prepare_scan_runtime_filters(pred_li, &mut self.decode_slot_li, &mut self.filter_slot_li);
+    if prepared.is_empty() {
+      return false;
+    }
+    if prepared.iter().any(|p| matches!(p, ProbeFilterPred::AlwaysFalse)) {
+      self.done = true;
+    }
+    self.runtime_filter_li = prepared;
+    true
   }
 
   /// Clamps the scanned key range to `[start, stop)`.
@@ -262,6 +279,7 @@ impl<B: KvClient> TableScanExec<B> {
     self.page_cursor = None;
     self.row_seq = 0;
     self.done = false;
+    self.runtime_filter_li.clear();
     self.proj_cache.clear();
   }
 
@@ -326,7 +344,7 @@ impl<B: KvClient> TableScanExec<B> {
       // every scanned row, so bounding the page by the remaining output rows
       // would shrink it to one row per RPC. Keep a full page and let the
       // executor stop once enough rows survived instead.
-      let scan_lim = if self.residual.is_some() || !self.filter_slot_li.is_empty() {
+      let scan_lim = if self.residual.is_some() || !self.filter_slot_li.is_empty() || !self.runtime_filter_li.is_empty() {
         u32::try_from(DEFAULT_CHUNK_ROW_CNT).unwrap_or(u32::MAX)
       } else {
         u32::try_from(DEFAULT_CHUNK_ROW_CNT.min(remaining_lim)).unwrap_or(u32::MAX)
@@ -373,8 +391,8 @@ impl<B: KvClient> TableScanExec<B> {
         for (raw_key, raw_val) in pair_li {
           self.row_seq = self.row_seq.saturating_add(1);
           let row_no = self.row_seq;
-          let aad = anydb_store::RowKeyAad::new(keyspace_id, &raw_key);
-          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, aad, row_no, ctx)?
+          let aad = anydb_tuple::RowKeyAad::new(keyspace_id, &raw_key);
+          let Some(mut row) = decode_and_filter_row(&decode_spec, &raw_val, aad, row_no, &self.runtime_filter_li, ctx)?
           else {
             continue;
           };
@@ -390,7 +408,7 @@ impl<B: KvClient> TableScanExec<B> {
           };
           if is_rc {
             let Some(fresh_row) =
-              decode_and_filter_row(&decode_spec, &fresh_raw, aad, row_no, ctx)?
+              decode_and_filter_row(&decode_spec, &fresh_raw, aad, row_no, &self.runtime_filter_li, ctx)?
             else {
               continue;
             };
@@ -412,7 +430,7 @@ impl<B: KvClient> TableScanExec<B> {
       if same_schema
         && self.sys_col_li.is_empty()
         && !self.filter_slot_li.is_empty()
-        && let Some(residual) = &self.residual
+        && self.residual.is_some()
       {
         let rest_slot_li: Vec<usize> = match &self.decode_slot_li {
           Some(active) => active
@@ -444,18 +462,28 @@ impl<B: KvClient> TableScanExec<B> {
           let mut hit_li = Vec::with_capacity(pair_li.len().min(remaining_lim));
           for (key, raw) in pair_li {
             let prepared = store
-              .prepare_row(&raw, anydb_store::RowKeyAad::new(keyspace_id, &key))
+              .prepare_row(&raw, anydb_tuple::RowKeyAad::new(keyspace_id, &key))
               .map_err(Error::from)?;
             let mut row = vec![OwnedDatum::Null; user_len];
             prepared
               .decode_slot_li(&self.projection, &self.filter_slot_li, &mut row)
               .map_err(Error::from)?;
-            if !residual.matches_in(&row, ctx)? {
+            if let Some(residual) = &self.residual
+              && !residual.matches_in(&row, ctx)?
+            {
+              continue;
+            }
+            if !self.runtime_filter_li.is_empty() && !probe_filter_matches_row(&self.runtime_filter_li, &row) {
               continue;
             }
             prepared
               .decode_slot_li(&self.projection, &rest_slot_li, &mut row)
               .map_err(Error::from)?;
+            if !self.runtime_filter_li.is_empty()
+              && !probe_filter_matches_row(&self.runtime_filter_li, &row)
+            {
+              continue;
+            }
             hit_li.push(row);
             if hit_li.len() >= remaining_lim {
               break;
@@ -535,6 +563,11 @@ impl<B: KvClient> TableScanExec<B> {
           {
             continue;
           }
+          if !self.runtime_filter_li.is_empty()
+            && !probe_filter_matches_row(&self.runtime_filter_li, &row)
+          {
+            continue;
+          }
           self.emitted = self.emitted.saturating_add(1);
           self.pending.push_owned_li(&row)?;
           if self.emitted >= self.limit as usize {
@@ -571,7 +604,7 @@ impl<B: KvClient> TableScanExec<B> {
             .decode_projected_with_xmin(
               &raw,
               &self.projection,
-              anydb_store::RowKeyAad::new(keyspace_id, &key),
+              anydb_tuple::RowKeyAad::new(keyspace_id, &key),
             )
             .map_err(Error::from)?;
           if !self.sys_col_li.is_empty() {
@@ -579,6 +612,11 @@ impl<B: KvClient> TableScanExec<B> {
           }
           if let Some(residual) = &self.residual
             && !residual.matches_in(&row, ctx)?
+          {
+            continue;
+          }
+          if !self.runtime_filter_li.is_empty()
+            && !probe_filter_matches_row(&self.runtime_filter_li, &row)
           {
             continue;
           }
@@ -626,7 +664,7 @@ impl<B: KvClient> TableScanExec<B> {
           .decode_with_xmin(
             &raw,
             scan_proj,
-            anydb_store::RowKeyAad::new(keyspace_id, &key),
+            anydb_tuple::RowKeyAad::new(keyspace_id, &key),
           )
           .map_err(Error::from)?;
         self.row_seq = self.row_seq.saturating_add(1);
@@ -671,6 +709,11 @@ impl<B: KvClient> TableScanExec<B> {
         {
           continue;
         }
+        if !self.runtime_filter_li.is_empty()
+          && !probe_filter_matches_row(&self.runtime_filter_li, &row)
+        {
+          continue;
+        }
         self.emitted = self.emitted.saturating_add(1);
         self.pending.push_owned_li(&row)?;
         if self.emitted >= self.limit as usize {
@@ -681,89 +724,4 @@ impl<B: KvClient> TableScanExec<B> {
       self.finish_page(page_cnt, last_key, scan_lim, hit_limit)?;
     }
   }
-}
-
-/// Shared decode and residual filter configuration for locked point/table scans.
-struct LockedDecodeSpec<'a> {
-  store: &'a TableStore,
-  projection: &'a [ColId],
-  sys_col_li: &'a [SystemColumn],
-  residual: Option<&'a Predicate>,
-}
-
-/// Effective projection of one partition child, memoized per logical table.
-///
-/// A partition parent and its children may number columns differently, so the
-/// mapping is rebuilt by name once per child instead of once per scanned page.
-fn effective_projection<D: SqlDialect>(
-  projection: &[ColId],
-  parent_meta: Option<&TableMeta>,
-  store: &TableStore,
-  cache: &mut HashMap<TableId, Rc<[ColId]>>,
-) -> Result<Rc<[ColId]>> {
-  let table_id = store.meta().table_id;
-  if let Some(cached) = cache.get(&table_id) {
-    return Ok(Rc::clone(cached));
-  }
-  let same_schema = parent_meta.is_none_or(|parent| parent.table_id == table_id);
-  let proj: Vec<ColId> = if same_schema {
-    projection.to_vec()
-  } else {
-    let parent = parent_meta.ok_or(Error::Invalid("missing parent metadata for partition"))?;
-    projection
-      .iter()
-      .map(|pid| {
-        parent
-          .column(*pid)
-          .and_then(|pcol| {
-            store
-              .meta()
-              .column_li
-              .iter()
-              .find(|ccol| {
-                !ccol.dropped
-                  && if D::COLUMN_CASE_SENSITIVE {
-                    ccol.name.as_str() == pcol.name.as_str()
-                  } else {
-                    ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str())
-                  }
-              })
-              .map(|ccol| ccol.col_id)
-          })
-          .unwrap_or(*pid)
-      })
-      .collect()
-  };
-  let proj: Rc<[ColId]> = proj.into();
-  cache.insert(table_id, Rc::clone(&proj));
-  Ok(proj)
-}
-
-/// Decodes one serialized row, appends requested system columns, and checks residual predicate.
-fn decode_and_filter_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-  spec: &LockedDecodeSpec<'_>,
-  raw_val: &[u8],
-  aad: anydb_store::RowKeyAad<'_>,
-  row_no: u64,
-  ctx: &ExecContext<D, P, B>,
-) -> Result<Option<DataRow>> {
-  let (mut row, xmin) = spec
-    .store
-    .decode_projected_with_xmin(raw_val, spec.projection, aad)
-    .map_err(Error::from)?;
-  if !spec.sys_col_li.is_empty() {
-    append_sys_col(
-      &mut row,
-      spec.sys_col_li,
-      spec.store.meta().pg_oid,
-      row_no,
-      xmin,
-    );
-  }
-  if let Some(residual) = spec.residual
-    && !residual.matches_in(&row, ctx)?
-  {
-    return Ok(None);
-  }
-  Ok(Some(row))
 }

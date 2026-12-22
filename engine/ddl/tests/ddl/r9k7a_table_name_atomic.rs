@@ -1,46 +1,27 @@
 //! r9k7a: table create/drop and the name index commit atomically.
 
-use std::time::Instant;
-
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget};
 use anydb_catalog::{Catalog, CatalogNameKind, TableKey, meta_name_key, meta_name_schema_prefix};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_spi::{KeyRange, KvPair, KvStore};
 use hio::MockRuntime;
 
-use super::common::{DB_ID, SCHEMA_ID, TestResult, backend, seed_parent, table_meta};
+use super::common::{
+  DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta,
+};
 
-async fn name_rows(
-  cluster: &MockCluster,
-  budget: TimeoutBudget,
-) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
+async fn name_rows(cluster: &TestCluster) -> TestResult<Vec<KvPair>> {
   let begin = meta_name_schema_prefix(1, DB_ID, SCHEMA_ID);
   let end = anydb_base::strinc(&begin).ok_or("name prefix overflow")?;
   let kv = backend(cluster)?;
-  let ts = kv.tso().await?;
-  Ok(
-    kv.scan(ScanReq {
-      begin,
-      end,
-      limit: 64,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: "test".into(),
-      budget,
-      now: Instant::now(),
-    })
-    .await?,
-  )
+  Ok(kv.scan(&KeyRange::forward(begin, end, 64), None, None).await?)
 }
 
 #[test]
 fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -109,7 +90,7 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
         .is_none(),
       "drop must remove the name key in the same transaction"
     );
-    assert!(name_rows(&cluster, budget).await?.is_empty());
+    assert!(name_rows(&cluster).await?.is_empty());
 
     // The freed name can be reused by a fresh descriptor.
     let mut next = table_meta(1, 42, 8194);
@@ -156,7 +137,7 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
 fn r9k7a_concurrent_same_name_create_has_one_winner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let exec_a = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -202,7 +183,7 @@ fn r9k7a_concurrent_same_name_create_has_one_winner() -> TestResult {
         .await?
         .is_none()
     );
-    let rows = name_rows(&cluster, budget).await?;
+    let rows = name_rows(&cluster).await?;
     assert_eq!(rows.len(), 1, "only the winner may publish a name key");
     assert!(
       catalog

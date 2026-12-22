@@ -1,26 +1,25 @@
 //! Time-first sealed-hour folder for business and metadata ledgers.
 
-use std::time::Instant;
-
 use anydb_base::{KeyRange, MetaUsageDelta, RawUsageDelta, TimeoutBudget, next_key};
-use anydb_catalog::commit_mutation_li_at;
-use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_catalog::commit_txn_mutations;
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvPair as SpiKvPair, KvStore, KvTxn};
 use hio_sync::AbortToken;
+use hlc_clock::HlcTs;
 use ihash::HashSet;
 
 use crate::{
-  Error, Result, TiKvUsageStore, UsageTarget,
+  Error, KvUsageStore, Result, UsageTarget,
   bucket::{decode_meta_delta, decode_raw_delta},
   cancel::ensure_live,
   key::{
     decode_meta_hour, decode_meta_ledger_key, decode_raw_hour, decode_raw_hourly_key,
     meta_hour_range, raw_hour_range,
   },
+  kv::{CasAttempt, budget_deadline, cas_commit_result, map_kv_err, retry_cas, snapshot_ts},
   summary::MonthSummary,
-  tikv::{CasAttempt, REQUEST_SOURCE, cas_commit_result, retry_cas},
 };
 
-const FOLD_SCAN_LIMIT: u32 = 1_024;
+const FOLD_SCAN_LIMIT: usize = 1_024;
 /// Maximum mutation keys committed by one fold transaction.
 const BATCH_KEY_MAX: usize = 1_024;
 /// Maximum encoded mutation bytes committed by one fold transaction.
@@ -89,7 +88,7 @@ impl SpaceDelta {
   }
 }
 
-impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
+impl<B: KvStore + 'static> KvUsageStore<B> {
   /// Folds every sealed hour in `[0, sealed_hour)` into materialized summaries.
   ///
   /// Raw hourly rows and metadata ledger rows are removed only after the
@@ -116,7 +115,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         continue;
       }
       let backend = self.client(target)?;
-      let discover_ts = backend.tso().await?;
+      let discover_ts = snapshot_ts(backend, budget).await?;
       let mut hour_set = HashSet::default();
       for hour in collect_hours(
         backend,
@@ -150,10 +149,10 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   }
 }
 
-async fn collect_hours<B: KvClient + Clone + 'static>(
+async fn collect_hours<B: KvStore + 'static>(
   backend: &B,
   range: &KeyRange,
-  ts: u64,
+  ts: HlcTs,
   budget: TimeoutBudget,
 ) -> Result<Vec<u64>> {
   let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
@@ -164,34 +163,29 @@ async fn collect_hours<B: KvClient + Clone + 'static>(
     if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
       break;
     }
+    let deadline = budget_deadline(budget)?;
     let pair_li = backend
-      .scan(ScanReq {
-        begin: cursor.clone(),
-        end: end.clone(),
-        limit: FOLD_SCAN_LIMIT,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: REQUEST_SOURCE.into(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?;
+      .scan(
+        &SpiKeyRange::forward(cursor.clone(), end.clone(), FOLD_SCAN_LIMIT),
+        Some(ts),
+        deadline,
+      )
+      .await
+      .map_err(|err| map_kv_err(err, budget))?;
     if pair_li.is_empty() {
       break;
     }
-    let full = pair_li.len() == FOLD_SCAN_LIMIT as usize;
-    let Some((last_key, _)) = pair_li.last() else {
+    let full = pair_li.len() == FOLD_SCAN_LIMIT;
+    let Some(last_pair) = pair_li.last() else {
       break;
     };
-    for (key, _) in &pair_li {
-      let hour = decode_raw_hour(key)
-        .or_else(|| decode_meta_hour(key))
+    for pair in &pair_li {
+      let hour = decode_raw_hour(&pair.key)
+        .or_else(|| decode_meta_hour(&pair.key))
         .ok_or(Error::CorruptValue)?;
       out.push(hour);
     }
-    cursor = next_key(last_key);
+    cursor = next_key(&last_pair.key);
     if !full {
       break;
     }
@@ -249,7 +243,7 @@ fn decode_meta_row(key: Vec<u8>, value: &[u8]) -> Result<MetaRow> {
   })
 }
 
-async fn fold_hour<B: KvClient + Clone + 'static>(
+async fn fold_hour<B: KvStore + 'static>(
   backend: &B,
   hour: u64,
   budget: TimeoutBudget,
@@ -263,9 +257,14 @@ async fn fold_hour<B: KvClient + Clone + 'static>(
   loop {
     let step = retry_cas(budget, |_round| async move {
       ensure_live(budget, abort)?;
-      let start_ts = backend.tso().await?;
-      let mut groups = scan_fold_groups(backend, hour, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = backend
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_err(err, budget))?;
+      let mut groups = scan_fold_groups(&txn, hour, budget).await?;
       if groups.is_empty() {
+        let _ = txn.rollback().await;
         return Ok(CasAttempt::Done(FoldStep::Done));
       }
       let (removed_cnt, mutation_li) = loop {
@@ -277,7 +276,7 @@ async fn fold_hour<B: KvClient + Clone + 'static>(
           .iter()
           .flat_map(|group| group.meta_li.iter().cloned())
           .collect();
-        let mutation_li = fold_batch_mutations(backend, hour, &raw_li, &meta_li, start_ts, budget)
+        let mutation_li = fold_batch_mutations(&txn, hour, &raw_li, &meta_li, budget)
           .await?
           .unwrap_or_default();
         let (key_cnt, byte_cnt) = mutation_usage(&mutation_li);
@@ -299,20 +298,10 @@ async fn fold_hour<B: KvClient + Clone + 'static>(
         break (removed_cnt, mutation_li);
       };
       if mutation_li.is_empty() {
+        let _ = txn.rollback().await;
         return Ok(CasAttempt::Done(FoldStep::Done));
       }
-      let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
-        return Ok(CasAttempt::Done(FoldStep::Done));
-      };
-      let result = commit_mutation_li_at(
-        backend,
-        start_ts,
-        mutation_li,
-        primary.as_slice(),
-        budget,
-        REQUEST_SOURCE,
-      )
-      .await;
+      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, FoldStep::Added(removed_cnt))
     })
     .await?;
@@ -328,49 +317,46 @@ struct FoldOrgGroup {
   meta_li: Vec<MetaRow>,
 }
 
-struct PairScanner<'a, B: KvClient + Clone + 'static> {
-  backend: &'a B,
+struct PairScanner<'a, T: KvTxn> {
+  txn: &'a T,
   cursor: Vec<u8>,
   end: Vec<u8>,
-  buffer: Vec<KvPair>,
+  buffer: Vec<SpiKvPair>,
   pos: usize,
   exhausted: bool,
-  ts: u64,
   budget: TimeoutBudget,
 }
 
-impl<'a, B: KvClient + Clone + 'static> PairScanner<'a, B> {
-  fn new(backend: &'a B, range: &KeyRange, ts: u64, budget: TimeoutBudget) -> Self {
+impl<'a, T: KvTxn> PairScanner<'a, T> {
+  fn new(txn: &'a T, range: &KeyRange, budget: TimeoutBudget) -> Self {
     let Some((cursor, end)) = range.try_to_kv_bounds() else {
       return Self {
-        backend,
+        txn,
         cursor: Vec::new(),
         end: Vec::new(),
         buffer: Vec::new(),
         pos: 0,
         exhausted: true,
-        ts,
         budget,
       };
     };
     let exhausted = !end.is_empty() && cursor.as_slice() >= end.as_slice();
     Self {
-      backend,
+      txn,
       cursor,
       end,
       buffer: Vec::new(),
       pos: 0,
       exhausted,
-      ts,
       budget,
     }
   }
 
   async fn next(&mut self) -> Result<Option<KvPair>> {
     if self.pos < self.buffer.len() {
-      let pair = self.buffer[self.pos].clone();
+      let pair = &self.buffer[self.pos];
       self.pos += 1;
-      return Ok(Some(pair));
+      return Ok(Some((pair.key.clone(), pair.val.clone())));
     }
     if self.exhausted {
       return Ok(None);
@@ -379,42 +365,37 @@ impl<'a, B: KvClient + Clone + 'static> PairScanner<'a, B> {
       self.exhausted = true;
       return Ok(None);
     }
+    let deadline = budget_deadline(self.budget)?;
     let pair_li = self
-      .backend
-      .scan(ScanReq {
-        begin: self.cursor.clone(),
-        end: self.end.clone(),
-        limit: FOLD_SCAN_LIMIT,
-        ts: self.ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: REQUEST_SOURCE.into(),
-        budget: self.budget,
-        now: Instant::now(),
-      })
-      .await?;
+      .txn
+      .scan(
+        &SpiKeyRange::forward(self.cursor.clone(), self.end.clone(), FOLD_SCAN_LIMIT),
+        deadline,
+      )
+      .await
+      .map_err(|err| map_kv_err(err, self.budget))?;
     if pair_li.is_empty() {
       self.exhausted = true;
       return Ok(None);
     }
-    let full = pair_li.len() == FOLD_SCAN_LIMIT as usize;
+    let full = pair_li.len() == FOLD_SCAN_LIMIT;
     let Some(last) = pair_li.last() else {
       self.exhausted = true;
       return Ok(None);
     };
-    self.cursor = next_key(&last.0);
+    self.cursor = next_key(&last.key);
     if !full {
       self.exhausted = true;
     }
     self.buffer = pair_li;
     self.pos = 1;
-    Ok(Some(self.buffer[0].clone()))
+    let first = &self.buffer[0];
+    Ok(Some((first.key.clone(), first.val.clone())))
   }
 }
 
-async fn next_raw_row<B: KvClient + Clone + 'static>(
-  scanner: &mut PairScanner<'_, B>,
+async fn next_raw_row<T: KvTxn>(
+  scanner: &mut PairScanner<'_, T>,
   hour: u64,
 ) -> Result<Option<RawRow>> {
   let Some((key, value)) = scanner.next().await? else {
@@ -427,8 +408,8 @@ async fn next_raw_row<B: KvClient + Clone + 'static>(
   Ok(Some(row))
 }
 
-async fn next_meta_row<B: KvClient + Clone + 'static>(
-  scanner: &mut PairScanner<'_, B>,
+async fn next_meta_row<T: KvTxn>(
+  scanner: &mut PairScanner<'_, T>,
   hour: u64,
 ) -> Result<Option<MetaRow>> {
   let Some((key, value)) = scanner.next().await? else {
@@ -441,22 +422,19 @@ async fn next_meta_row<B: KvClient + Clone + 'static>(
   Ok(Some(row))
 }
 
-async fn scan_fold_groups<B: KvClient + Clone + 'static>(
-  backend: &B,
+async fn scan_fold_groups<T: KvTxn>(
+  txn: &T,
   hour: u64,
-  ts: u64,
   budget: TimeoutBudget,
 ) -> Result<Vec<FoldOrgGroup>> {
   let mut raw_scanner = PairScanner::new(
-    backend,
+    txn,
     &raw_hour_range(hour, hour.saturating_add(1)),
-    ts,
     budget,
   );
   let mut meta_scanner = PairScanner::new(
-    backend,
+    txn,
     &meta_hour_range(hour, hour.saturating_add(1)),
-    ts,
     budget,
   );
   let mut pending_raw = next_raw_row(&mut raw_scanner, hour).await?;

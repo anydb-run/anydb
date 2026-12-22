@@ -3,9 +3,9 @@
 use anydb_base::{SQLSTATE_SYNTAX_ERROR, TimeoutBudget};
 use anydb_fts::{
   Error,
-  gin::{EvalOp, TiKvGinStore},
+  gin::{EvalOp, KvGinStore},
 };
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::{TestError, begin, gin};
@@ -16,9 +16,9 @@ type TestResult = Result<(), TestError>;
 fn underflow_program_is_a_syntax_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let error = gin(1)?
       .eval_program(&mut store, &[EvalOp::Not], TimeoutBudget::empty())
       .await
@@ -33,9 +33,9 @@ fn underflow_program_is_a_syntax_error() -> TestResult {
 fn unbalanced_suffix_is_a_syntax_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let error = gin(1)?
       .eval_program(
         &mut store,
@@ -54,10 +54,10 @@ fn unbalanced_suffix_is_a_syntax_error() -> TestResult {
 fn zero_arity_set_operators_are_syntax_errors() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     for op in [EvalOp::Intersect(0), EvalOp::Union(0)] {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let error = gin(1)?
         .eval_program(&mut store, &[op], TimeoutBudget::empty())
         .await

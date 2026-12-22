@@ -7,7 +7,8 @@ use anydb_catalog::IndexState;
 use anydb_index::{
   Error, Handle, IndexEntry, IndexSpec, Maintainer, Row, ScalarValue, write_reorg_batch,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -83,9 +84,8 @@ fn equality_probe_rejects_empty_width_and_returns_none_for_null() -> TestResult 
 fn equality_range_scans_only_matching_entries_in_kv() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = composite_spec().with_state(IndexState::WriteReorg);
     let maintainer = Maintainer::new(&spec);
     let mut mutation_li = Vec::new();
@@ -100,8 +100,7 @@ fn equality_range_scans_only_matching_entries_in_kv() -> TestResult {
         .ok_or(Error::CorruptEntry("missing mutation"))?;
       mutation_li.push(mutation);
     }
-    let start_ts = cluster.tso_one();
-    write_reorg_batch(&kv, start_ts, &mutation_li, &spec, TimeoutBudget::empty()).await?;
+    write_reorg_batch(&kv, &mutation_li, &spec, TimeoutBudget::empty()).await?;
 
     let range = spec
       .equality_range(&[Datum::Int8(7)])?
@@ -112,13 +111,14 @@ fn equality_range_scans_only_matching_entries_in_kv() -> TestResult {
         return Err(Error::CorruptEntry("unexpected equality range"));
       }
     };
-    let packed = codec.pack_range(&begin, &end);
-    let pair_li = cluster.scan_range(&packed.start, &packed.end, cluster.tso_one(), 100);
+    let pair_li = kv
+      .scan(&KeyRange::forward(begin, end, 100), None, None)
+      .await?;
     let mut handle_li = Vec::new();
-    for (physical, value) in pair_li {
+    for pair in pair_li {
       let entry = IndexEntry {
-        key: codec.strip_key(&physical)?.to_vec(),
-        value,
+        key: pair.key,
+        value: pair.val,
       };
       let decoded = spec.decode(&entry)?;
       assert_eq!(decoded.key_li.first(), Some(&ScalarValue::Int(7)));

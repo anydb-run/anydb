@@ -7,8 +7,8 @@ use anydb_plan::{PlanId, PlanNode};
 use super::{
   MAX_RENDER_DEPTH, View, conflict_lock_strength, conflict_resolution,
   cost::{ChildIter, child_iter, node_type, relation_of},
-  dag::TiKvDag,
   name::ExplainName,
+  scan::ScanExplain,
   serialize_label,
   stat::ExplainStat,
 };
@@ -212,14 +212,14 @@ fn enter_json_node<'a, N: ExplainName, S: ExplainStat>(
       );
     }
   }
-  // Attach the whole-plan DAG once, at the root, instead of duplicating it on
-  // every node.
+  // Attach the whole-plan scan summary once, at the root, instead of
+  // duplicating it on every node.
   if depth == 0
-    && view.option.tikv
-    && let Some(dag) = view.dag
+    && view.option.scan
+    && let Some(scan) = view.scan
   {
-    out.push_str(", \"TiKvCoprocessorDAG\": ");
-    write_dag(dag, out);
+    out.push_str(", \"ScanPushdown\": ");
+    write_scan(scan, out);
   }
   let mut child_li = child_iter(view.plan, id).peekable();
   if child_li.peek().is_some() {
@@ -239,9 +239,9 @@ fn enter_json_node<'a, N: ExplainName, S: ExplainStat>(
   Ok(())
 }
 
-fn write_dag(dag: &TiKvDag, out: &mut String) {
+fn write_scan(scan: &ScanExplain, out: &mut String) {
   out.push_str("{ \"Operators\": [");
-  for (index, op) in dag.operator_li.iter().enumerate() {
+  for (index, op) in scan.operator_li.iter().enumerate() {
     if index != 0 {
       out.push_str(", ");
     }
@@ -259,12 +259,12 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
   let _ = write!(
     out,
     "\"Region Count\": {}, \"Bucket Count\": {}, \"Buckets Version\": {}, ",
-    IntText(dag.region_cnt),
-    IntText(dag.bucket_cnt),
-    IntText(dag.bucket_ver)
+    IntText(scan.region_cnt),
+    IntText(scan.bucket_cnt),
+    IntText(scan.bucket_ver)
   );
   out.push_str("\"KeyRanges\": [");
-  for (index, range) in dag.range_li.iter().enumerate() {
+  for (index, range) in scan.range_li.iter().enumerate() {
     if index != 0 {
       out.push_str(", ");
     }
@@ -281,55 +281,55 @@ fn write_dag(dag: &TiKvDag, out: &mut String) {
   out.push_str("], ");
   let _ = write!(
     out,
-    "\"CopCache\": {{ \"Hit\": {}, \"Miss\": {}, \"Evict\": {}, \"ReadBytes\": {}, \"WriteBytes\": {} }}, ",
-    IntText(dag.cop_cache.hit),
-    IntText(dag.cop_cache.miss),
-    IntText(dag.cop_cache.evict),
-    IntText(dag.cop_cache.read_byte),
-    IntText(dag.cop_cache.write_byte)
+    "\"ScanCache\": {{ \"Hit\": {}, \"Miss\": {}, \"Evict\": {}, \"ReadBytes\": {}, \"WriteBytes\": {} }}, ",
+    IntText(scan.scan_cache.hit),
+    IntText(scan.scan_cache.miss),
+    IntText(scan.scan_cache.evict),
+    IntText(scan.scan_cache.read_byte),
+    IntText(scan.scan_cache.write_byte)
   );
   let _ = write!(
     out,
     "\"ReplicaRead\": {{ \"Mode\": \"{}\", \"BusyThresholdMs\": {}, \"Follower read\": {}, \"Leader read\": {} }}, ",
-    dag.replica_read.mode.keyword(),
-    IntText(dag.replica_read.busy_threshold_ms),
-    IntText(dag.replica_read.follower_read),
-    IntText(dag.replica_read.leader_read)
+    scan.replica_read.mode.keyword(),
+    IntText(scan.replica_read.busy_threshold_ms),
+    IntText(scan.replica_read.follower_read),
+    IntText(scan.replica_read.leader_read)
   );
   let _ = write!(
     out,
     "\"RcCheckTs\": {{ \"ReadTs\": {} }}, ",
-    IntText(dag.rc_check_ts)
+    IntText(scan.rc_check_ts)
   );
   let _ = write!(
     out,
     "\"Paging\": {{ \"Round\": {}, \"FirstBatchRows\": {}, \"MaxBatchRows\": {} }}, ",
-    IntText(dag.paging.round),
-    IntText(dag.paging.first_batch_row),
-    IntText(dag.paging.max_batch_row)
+    IntText(scan.paging.round),
+    IntText(scan.paging.first_batch_row),
+    IntText(scan.paging.max_batch_row)
   );
   let _ = write!(
     out,
-    "\"ScanDetailV2\": {{ \"rocksdb_block_cache_hit_count\": {}, \"processed_versions\": {}, \"processed_delete_versions\": {}, \"bytes_read\": {}, \"key_scanned\": {} }}, ",
-    IntText(dag.scan_detail.rocksdb_block_cache_hit_count),
-    IntText(dag.scan_detail.processed_version_cnt),
-    IntText(dag.scan_detail.processed_delete_version_cnt),
-    IntText(dag.scan_detail.byte_read),
-    IntText(dag.scan_detail.key_scanned)
+    "\"ScanDetail\": {{ \"block_cache_hit_cnt\": {}, \"processed_versions\": {}, \"processed_delete_versions\": {}, \"bytes_read\": {}, \"key_scanned\": {} }}, ",
+    IntText(scan.scan_detail.block_cache_hit_cnt),
+    IntText(scan.scan_detail.processed_version_cnt),
+    IntText(scan.scan_detail.processed_delete_version_cnt),
+    IntText(scan.scan_detail.byte_read),
+    IntText(scan.scan_detail.key_scanned)
   );
   let _ = write!(
     out,
     "\"LockResolver\": {{ \"ResolveLockMs\": {}, \"ResolvedLockCount\": {} }}, ",
-    IntText(dag.lock_resolver.resolve_lock_ms),
-    IntText(dag.lock_resolver.resolved_lock_cnt)
+    IntText(scan.lock_resolver.resolve_lock_ms),
+    IntText(scan.lock_resolver.resolved_lock_cnt)
   );
   let _ = write!(
     out,
-    "\"ExecDetailsV2\": {{ \"RequestCount\": {}, \"TotalMs\": {}, \"ProcessMs\": {}, \"CpuUs\": {} }} }}",
-    IntText(dag.rpc.request_cnt),
-    IntText(dag.rpc.total_ms),
-    IntText(dag.rpc.process_ms),
-    IntText(dag.rpc.cpu_us)
+    "\"ExecStats\": {{ \"RequestCount\": {}, \"TotalMs\": {}, \"ProcessMs\": {}, \"CpuUs\": {} }} }}",
+    IntText(scan.exec.request_cnt),
+    IntText(scan.exec.total_ms),
+    IntText(scan.exec.process_ms),
+    IntText(scan.exec.cpu_us)
   );
 }
 

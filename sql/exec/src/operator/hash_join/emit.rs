@@ -91,7 +91,7 @@ fn chunk_phys_row_u32(chunk: &DataChunk, logical_row: u32) -> Result<u32> {
   }
 }
 
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
   /// Materializes the buffered match indices into one columnar output batch.
   fn emit_match_buf(&self, probe_chunk: &DataChunk, match_buf: &MatchBuf) -> Result<DataChunk> {
     match match_buf {

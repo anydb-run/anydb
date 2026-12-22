@@ -34,7 +34,8 @@ fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
       vec![SqlType::Text, SqlType::Int8, SqlType::Jsonb],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let json_at = |row_idx: usize| -> String {
       let OwnedDatum::Jsonb(raw) = &row_li[row_idx][2] else {
@@ -71,7 +72,8 @@ fn window_jsonb_object_agg_rejects_null_keys_and_slides() -> TestResult {
       vec![SqlType::Text, SqlType::Int8, SqlType::Jsonb],
     );
     let mut null_exec = PhysExec::Window(Box::new(null_exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let err = collect(&mut null_exec, &mut ctx)
       .await
       .expect_err("jsonb_object_agg must reject a NULL key");
@@ -99,11 +101,9 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
   use anydb_expr::{ExprNode, FuncId};
   use anydb_plan::{ExprTy, PlanIr};
   use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
-  use hio::{
-    Either, select,
-    sync::{AbortSource, Notify},
-    time::sleep,
-  };
+  use hio::{Either, select};
+  use hio_exec::sleep;
+  use hio_sync::{AbortSource, Notify};
 
   #[derive(Clone)]
   struct MockAdvisoryHost {
@@ -173,17 +173,6 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
 
     fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
       Ok(Vec::new().into_iter())
-    }
-
-    fn exec_spi(
-      &self,
-      _sql: &str,
-      _read_only: bool,
-      _max_row: u64,
-    ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
-      Err(anydb_exec::plugin_feature_not_supported(
-        "advisory test host has no SPI sink",
-      ))
     }
 
     fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
@@ -274,8 +263,9 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       vec![expr.clone()],
       vec![SqlType::Void],
     ));
-    let mut ctx = ExecContext::<PgDialect, MockAdvisoryHost>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host));
+    let mut ctx =
+      ExecContext::<PgDialect, MockAdvisoryHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host));
     let chunk = match select(proj.next_chunk(&mut ctx), async {
       sleep(Duration::from_millis(10)).await;
       locked.set(false);
@@ -316,11 +306,9 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       vec![SqlType::Int8],
     ));
     let deadline = Instant::now() + Duration::from_millis(15);
-    let mut timeout_ctx = ExecContext::<PgDialect, MockAdvisoryHost>::new_in(TimeoutBudget::new(
-      Some(deadline),
-      None,
-      None,
-    ))
+    let mut timeout_ctx = ExecContext::<PgDialect, MockAdvisoryHost, ScopedMemKvStore>::new_in(
+      TimeoutBudget::new(Some(deadline), None, None),
+    )
     .with_sys_host(Rc::clone(&host));
     let err = filter
       .next_chunk(&mut timeout_ctx)
@@ -335,9 +323,10 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       Predicate::IsNull(expr),
       vec![SqlType::Int8],
     ));
-    let mut abort_ctx = ExecContext::<PgDialect, MockAdvisoryHost>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host))
-      .with_abort(abort_src.token());
+    let mut abort_ctx =
+      ExecContext::<PgDialect, MockAdvisoryHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host))
+        .with_abort(abort_src.token());
     let err = match select(abort_filter.next_chunk(&mut abort_ctx), async {
       sleep(Duration::from_millis(5)).await;
       abort_src.abort();
@@ -389,7 +378,8 @@ fn aggregate_local_order_by_sorts_collected_items() -> TestResult {
       vec![array, text],
       vec![SqlType::TextArray, SqlType::Text],
     )));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     assert_eq!(
       collect(&mut exec, &mut ctx).await?,
       vec![vec![

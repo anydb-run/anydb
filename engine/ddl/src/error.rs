@@ -1,22 +1,77 @@
 //! Structured errors for the DDL executor.
 
 use core::result;
+use std::time::Instant;
 
 use anydb_autoid::AutoIdErr;
 use anydb_base::{
   SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_OBJECT_NOT_IN_PREREQ, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_TABLE,
-  SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, TimeoutKind,
+  SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, TimeoutBudget, TimeoutKind, Tso,
 };
-use anydb_catalog::Error as CatalogError;
-use anydb_kv::KvError;
+use anydb_catalog::{CatalogMutation, Error as CatalogError, commit_mutation_li, commit_txn_mutations};
+use anydb_cdc::{hlc_to_tso, kv_err_sqlstate, tso_to_hlc};
+use anydb_kv_spi::{KvErr, KvStore};
 use anydb_store::Error as StoreError;
 use hipstr::HipStr;
+use hlc_clock::HlcTs;
 use thiserror::Error;
 
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
+
+/// Checks `budget` and returns its effective instant deadline.
+pub(crate) fn budget_deadline(budget: TimeoutBudget) -> Result<Option<Instant>> {
+  if let Some(kind) = budget.expired_kind(Instant::now()) {
+    return Err(Error::Timeout(kind));
+  }
+  Ok(budget.effective_deadline())
+}
+
+/// Converts an [`HlcTs`] into a 64-bit `Tso` timestamp.
+#[inline]
+pub(crate) fn hlc_to_tso_u64(ts: HlcTs) -> Result<u64> {
+  Ok(hlc_to_tso(ts).map(Tso::get)?)
+}
+
+/// Converts a 64-bit `Tso` timestamp into an [`HlcTs`].
+#[inline]
+pub(crate) const fn tso_to_hlc_u64(ts: u64) -> HlcTs {
+  tso_to_hlc(Tso::new(ts))
+}
+
+/// Converts a catalog failure while keeping inline `Kv` and `Timeout` variants.
+pub(crate) fn from_catalog_err(err: CatalogError) -> Error {
+  match err {
+    CatalogError::Kv(kv) => Error::Kv(kv),
+    CatalogError::Wire(anydb_base::Error::Timeout(kind)) => Error::Timeout(kind),
+    other => Error::from(other),
+  }
+}
+
+/// Commits `mutation_li` with a fresh transaction and unwraps inline errors.
+pub(crate) async fn commit_ddl_mutations<B: KvStore>(
+  backend: &B,
+  mutation_li: Vec<CatalogMutation>,
+  budget: TimeoutBudget,
+) -> Result<u64> {
+  commit_mutation_li(backend, mutation_li, budget)
+    .await
+    .map_err(from_catalog_err)
+}
+
+/// Commits `mutation_li` inside `txn` and unwraps inline errors.
+pub(crate) async fn commit_ddl_txn_mutations<B: KvStore>(
+  backend: &B,
+  txn: B::Txn,
+  mutation_li: Vec<CatalogMutation>,
+  budget: TimeoutBudget,
+) -> Result<u64> {
+  commit_txn_mutations(backend, txn, mutation_li, budget)
+    .await
+    .map_err(from_catalog_err)
+}
 
 /// Thread-safe diagnostic raised by a row backfill evaluator or coercion.
 ///
@@ -107,12 +162,12 @@ pub enum Error {
   #[error(transparent)]
   Store(Box<StoreError>),
 
-  /// A raw TiKV operation failed.
+  /// A raw storage operation failed.
   ///
   /// Kept inline: downstream layers match this variant to map a storage
   /// failure without an extra dereference.
   #[error(transparent)]
-  Kv(#[from] KvError),
+  Kv(#[from] KvErr),
 
   /// Shared CDC safe-point registration failed.
   #[error(transparent)]
@@ -276,7 +331,7 @@ impl Error {
   pub fn sqlstate(&self) -> &'static str {
     match self {
       Self::Store(err) => err.sqlstate(),
-      Self::Kv(err) => err.sqlstate(),
+      Self::Kv(err) => kv_err_sqlstate(err),
       Self::Cdc(err) => err.sqlstate(),
       Self::Fts(_) => SQLSTATE_INTERNAL_ERROR,
       Self::Catalog(err) => err.sqlstate(),

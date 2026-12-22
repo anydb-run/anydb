@@ -24,7 +24,7 @@ oracle = []
 fancy-regex.workspace = true
 fastrand.workspace = true
 fearless_simd.workspace = true
-hio = { workspace = true, features = ["sync"] }
+hio.workspace = true
 ipnet.workspace = true
 itoa.workspace = true
 jiff.workspace = true
@@ -42,6 +42,9 @@ strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
 zmij.workspace = true
+pg_bytea = "0.1.0"
+crc32fast.workspace = true
+hio_trait.workspace = true
 
 [dev-dependencies]
 ctor.workspace = true

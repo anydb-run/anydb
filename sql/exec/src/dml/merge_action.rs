@@ -1,4 +1,4 @@
-impl<B: KvClient> MergeExec<B> {
+impl<B: KvStore> MergeExec<B> {
   async fn apply_action<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &mut self,
     action: MergeActionSpec,

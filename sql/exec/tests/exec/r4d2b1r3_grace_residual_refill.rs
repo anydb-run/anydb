@@ -13,12 +13,12 @@ use std::{collections::VecDeque, env, error, fs, process, rc::Rc, vec::IntoIter}
 use anydb_base::{OwnedDatum, SchemaId, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{
   BoundScalar, DEFAULT_CHUNK_ROW_CNT, DataRow, DeltaExec, Error as ExecError, ExecContext,
-  ExecutorMeta, HashJoinExec, HioSpillDevice, JoinKind, PhysExec, PluginResult, PluginSqlResult,
-  Predicate, Result as ExecResult, ScalarExpr, SpillBackend, SpillManager, SubqueryCell,
-  SubqueryExec, SubqueryPlan, SysEvalHost, SysViewHostSpi, TableFuncExec, TableFuncSpec,
-  ValuesExec, plugin_feature_not_supported,
+  ExecutorMeta, HashJoinExec, HioSpillDevice, JoinKind, PhysExec, Predicate, Result as ExecResult,
+  ScalarExpr, SpillBackend, SpillManager, SubqueryCell, SubqueryExec, SubqueryPlan, SysEvalHost,
+  SysViewHostSpi, TableFuncExec, TableFuncSpec, ValuesExec,
 };
 use anydb_expr::{ExprNode, FuncId};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr, SubqueryKind, TableFunc};
 use anydb_sql_dialect::{NoSysView, PgDialect, SysViewProviderSpi};
 use hio::Runtime;
@@ -29,7 +29,7 @@ fn int(value: i64) -> OwnedDatum {
   OwnedDatum::Int8(value)
 }
 
-fn values(row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn values(row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8],
     row_li,
@@ -172,12 +172,6 @@ impl SysViewHostSpi for MockSeqHost {
     Ok(Vec::new().into_iter())
   }
 
-  fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
-    Err(plugin_feature_not_supported(
-      "sequence test host has no SPI sink",
-    ))
-  }
-
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, _value: &OwnedDatum, _fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
@@ -237,7 +231,11 @@ fn sys_call_expr(name: &str) -> ScalarExpr {
 }
 
 /// One row-`IN` plan whose candidates drain through several batches.
-fn row_in_plan(left: ScalarExpr, candidate_li: Vec<DataRow>, index: usize) -> SubqueryPlan {
+fn row_in_plan(
+  left: ScalarExpr,
+  candidate_li: Vec<DataRow>,
+  index: usize,
+) -> SubqueryPlan<ScopedMemKvStore> {
   SubqueryPlan {
     kind: SubqueryKind::RowIn,
     left_li: vec![left],
@@ -252,8 +250,8 @@ fn row_in_plan(left: ScalarExpr, candidate_li: Vec<DataRow>, index: usize) -> Su
 
 /// Drains one subquery pre-pass over a single outer row and reads the slots.
 async fn subquery_slot_li<P: SysViewHostSpi>(
-  plan_li: Vec<SubqueryPlan>,
-  ctx: &mut ExecContext<PgDialect, P>,
+  plan_li: Vec<SubqueryPlan<ScopedMemKvStore>>,
+  ctx: &mut ExecContext<PgDialect, P, ScopedMemKvStore>,
 ) -> ExecResult<Vec<OwnedDatum>> {
   let shared = SubqueryCell::default();
   let mut exec = PhysExec::Subquery(Box::new(SubqueryExec::new(
@@ -278,8 +276,9 @@ fn row_in_probe_evaluates_a_volatile_left_tuple_once() -> TestResult {
     let mut candidate_li = vec![vec![int(0)]; DEFAULT_CHUNK_ROW_CNT];
     candidate_li.push(vec![int(1)]);
     let plan = row_in_plan(sys_call_expr("row_seq"), candidate_li, 0);
-    let mut ctx = ExecContext::<PgDialect, MockSeqHost>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host));
+    let mut ctx =
+      ExecContext::<PgDialect, MockSeqHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host));
     let slot_li = subquery_slot_li(vec![plan], &mut ctx).await?;
     assert_eq!(
       slot_li[0],
@@ -298,8 +297,8 @@ fn row_in_probe_evaluates_a_volatile_left_tuple_once() -> TestResult {
 
 /// Drains one operator, returning every row and the per-pull batch sizes.
 async fn drain_with_batch_li(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> ExecResult<(Vec<DataRow>, Vec<usize>)> {
   let mut row_li = Vec::new();
   let mut batch_size_li = Vec::new();
@@ -326,7 +325,8 @@ fn table_func_series_streams_ordinality_and_inferred_types() -> TestResult {
       sql_srf_row_li: None,
     };
     let mut exec = PhysExec::TableFunc(Box::new(TableFuncExec::new(spec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let (row_li, batch_size_li) = drain_with_batch_li(&mut exec, &mut ctx).await?;
     assert_eq!(row_li.len(), 1_500, "the whole series drains");
     assert_eq!(row_li.first(), Some(&vec![int(1), int(1)]));
@@ -362,7 +362,8 @@ fn table_func_unnest_drains_ragged_lanes_with_padding() -> TestResult {
       sql_srf_row_li: None,
     };
     let mut exec = PhysExec::TableFunc(Box::new(TableFuncExec::new(spec)));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let (row_li, _) = drain_with_batch_li(&mut exec, &mut ctx).await?;
     // The longer lane decides the row count and the shorter lane pads.
     assert_eq!(
@@ -398,7 +399,8 @@ fn table_func_sql_srf_fails_fast_while_shaping_over_work_mem() -> TestResult {
       sql_srf_row_li: Some(raw_row_li),
     };
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(64);
     let mut exec = PhysExec::TableFunc(Box::new(TableFuncExec::new(spec)));
     let err = exec.next_chunk(&mut ctx).await.expect_err("over budget");
     assert!(
@@ -450,8 +452,9 @@ fn grace_residual_refills_sequence_and_replays_the_failed_handout() -> TestResul
       .with_probe_spill(hio_spill(1))
       .with_residual(residual),
     ));
-    let mut ctx = ExecContext::<PgDialect, MockSeqHost>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host));
+    let mut ctx =
+      ExecContext::<PgDialect, MockSeqHost, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host));
     let mut row_li = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       row_li.extend(chunk.row_iter());

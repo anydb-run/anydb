@@ -49,15 +49,6 @@ pub enum Error {
   /// Malformed PostgreSQL wire-protocol data.
   #[error("wire protocol: {0}")]
   Wire(String),
-  /// Malformed PD HTTP response.
-  #[error("HTTP protocol: {0}")]
-  HttpProtocol(String),
-  /// A keyspace is missing or in an unexpected lifecycle state.
-  #[error("keyspace state: {0}")]
-  KeyspaceState(String),
-  /// The cluster contains an unhealthy store or keyspace.
-  #[error("unhealthy cluster: {0}")]
-  UnhealthyCluster(String),
   /// Source and target replicas diverged.
   #[error("replication mismatch: {0}")]
   SyncMismatch(String),
@@ -70,19 +61,6 @@ pub enum Error {
   /// The server declined a TLS upgrade that the selected mode requires.
   #[error("server declined the TLS upgrade")]
   TlsDeclined,
-  /// A PD HTTP request exceeded its deadline.
-  #[error("PD HTTP request timed out")]
-  HttpTimeout,
-  /// A PD HTTP request returned a non-success status.
-  #[error("HTTP {status} from {url}: {body}")]
-  Http {
-    /// Requested URL.
-    url: String,
-    /// Numeric response status.
-    status: u16,
-    /// Response body, truncated by the caller when necessary.
-    body: String,
-  },
   /// The server rejected a statement.
   #[error("{0}")]
   Server(Box<ServerError>),

@@ -15,14 +15,15 @@ use anydb_exec::{
   ProjectExec, ScalarExpr, SlotValue, ValuesExec,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{BoundValue, ExprTy, PlanIr, Slot};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, anydb_kv_mock::MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, anydb_kv_mock::MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
 fn int_ty() -> ExprTy {
@@ -75,7 +76,7 @@ fn bound_pred(plan: PlanIr, root: ExprId, param_li: Vec<OwnedDatum>) -> Predicat
   })))
 }
 
-fn int_exec(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<anydb_kv_mock::MockTiKvClient>> {
+fn int_exec(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8],
     row_li,
@@ -83,7 +84,7 @@ fn int_exec(row_li: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<anydb_kv_mock::MockTiK
 }
 
 async fn collect_int_li(
-  exec: &mut PhysExec<anydb_kv_mock::MockTiKvClient>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
 ) -> Result<Vec<i64>, Box<dyn Error>> {
   let mut ctx = ctx();
   let mut out = Vec::new();

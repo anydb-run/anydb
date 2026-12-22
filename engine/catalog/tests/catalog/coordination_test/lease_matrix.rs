@@ -6,7 +6,7 @@ use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, LeaseOwnerKind, NodeLease, SubLease,
 };
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use super::{TestResult, catalog};
@@ -15,7 +15,7 @@ use super::{TestResult, catalog};
 fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let owner_a = LeaseOwnerId::new([1; 16]);
@@ -199,7 +199,7 @@ fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
 fn shared_advisory_holders_coexist_and_block_exclusive() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let owner_a = LeaseOwnerId::new([1; 16]);
@@ -265,7 +265,7 @@ fn shared_advisory_holders_coexist_and_block_exclusive() -> TestResult {
 fn ssi_safe_point_requires_current_gc_lease_owner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let owner_a = LeaseOwnerId::new([1; 16]);

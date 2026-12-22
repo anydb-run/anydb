@@ -1,17 +1,17 @@
 //! Cross-core query message transport built on lock-free per-pair SPSC rings.
 
 use core::cell::Cell;
-use ihash::HashMap;
 use std::{path::PathBuf, rc::Rc};
 
-use hio::{
-  Either, JoinHandle,
-  chan::{AsyncTx, Mux, spsc},
-  spawn_local, sync::Mutex,
-};
+use hio::{Either, JoinHandle, spawn_local};
+use hio_chan::{AsyncTx, Mux, spsc};
+use hio_sync::Mutex;
+use ihash::HashMap;
 
 use crate::parallel::{
-  agg::run_agg_job, hash_join::{ParallelJoinDesc, run_join_job}, plan::ParallelAggDesc,
+  agg::run_agg_job,
+  hash_join::{ParallelJoinDesc, run_join_job},
+  plan::ParallelAggDesc,
   wire::SendChunk,
 };
 
@@ -249,12 +249,10 @@ impl ParallelEndpoint {
       return Vec::new();
     }
     let cap = queue_cap.max(2);
-    let mut rx_mux_li: Vec<Mux<spsc::Ring<ParallelJob>>> = (0..worker_cnt)
-      .map(|_| Mux::new())
-      .collect();
-    let mut cancel_rx_mux_li: Vec<Mux<spsc::Ring<u64>>> = (0..worker_cnt)
-      .map(|_| Mux::new())
-      .collect();
+    let mut rx_mux_li: Vec<Mux<spsc::Ring<ParallelJob>>> =
+      (0..worker_cnt).map(|_| Mux::new()).collect();
+    let mut cancel_rx_mux_li: Vec<Mux<spsc::Ring<u64>>> =
+      (0..worker_cnt).map(|_| Mux::new()).collect();
     let mut tx_matrix: Vec<Vec<Option<RequestTx>>> = (0..worker_cnt)
       .map(|_| (0..worker_cnt).map(|_| None).collect())
       .collect();
@@ -276,10 +274,7 @@ impl ParallelEndpoint {
         let Some(target_cancel_rx) = cancel_rx_mux_li.get_mut(to) else {
           continue;
         };
-        let Some(cancel_cell) = cancel_matrix
-          .get_mut(from)
-          .and_then(|row| row.get_mut(to))
-        else {
+        let Some(cancel_cell) = cancel_matrix.get_mut(from).and_then(|row| row.get_mut(to)) else {
           continue;
         };
         *cancel_cell = Some(target_cancel_rx.bounded_async_tx(PARALLEL_CANCEL_CAP));
@@ -288,10 +283,7 @@ impl ParallelEndpoint {
     let mut rx_iter = rx_mux_li.into_iter();
     let mut cancel_rx_iter = cancel_rx_mux_li.into_iter();
     let mut endpoint_li = Vec::with_capacity(worker_cnt);
-    for (worker_idx, (tx_li, cancel_tx_li)) in tx_matrix
-      .into_iter()
-      .zip(cancel_matrix)
-      .enumerate()
+    for (worker_idx, (tx_li, cancel_tx_li)) in tx_matrix.into_iter().zip(cancel_matrix).enumerate()
     {
       let Some(rx) = rx_iter.next() else {
         break;
@@ -436,11 +428,7 @@ pub(crate) async fn run_worker(mut worker: ParallelWorker) {
 }
 
 /// Routes one worker message to a fresh or already spawned job task.
-fn dispatch_worker_job(
-  routes: &mut HashMap<u64, JobRoute>,
-  worker_idx: usize,
-  job: ParallelJob,
-) {
+fn dispatch_worker_job(routes: &mut HashMap<u64, JobRoute>, worker_idx: usize, job: ParallelJob) {
   match job {
     job @ ParallelJob::Init { job_id, .. } => {
       let (tx, rx) = spsc::unbounded_async::<ParallelJob>();

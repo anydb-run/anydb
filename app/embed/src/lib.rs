@@ -1,4 +1,4 @@
-//! Embedded anydb engine: in-process SQL over TiKV.
+//! Embedded anydb engine: in-process SQL over storage SPI.
 //!
 //! The crate is the thin assembly point shared by the daemon and an embedded
 //! caller. The protocol-neutral core lives in [`anydb_runtime`], the PostgreSQL
@@ -15,10 +15,4 @@
 
 pub mod module;
 
-pub use anydb_pg_engine::*;
-pub use anydb_runtime::{
-  AnyDbConfig, BackoffCfg, CdcFeedSpi, CdcOpen, ClusterRuntimeOf, CoreClusterRuntime,
-  CoreKeyspaceSet, Error, GrpcCompression, GrpcCompressionCfg, KeyspaceSetOf, Result,
-  RuntimeCdcFeed, RuntimeMetric, SafePointRegistration, config, error, metric, runtime,
-};
 pub use module::{EngineModuleDesc, module_addr, module_desc, module_li};

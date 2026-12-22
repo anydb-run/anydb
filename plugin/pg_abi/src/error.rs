@@ -7,7 +7,7 @@ use anydb_base::{
   PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_UNDEFINED_OBJECT,
 };
-use anydb_plugin_spi::PluginErr;
+use anydb_engine_spi::PluginErr;
 use thiserror::Error;
 
 /// Compact result type used inside `anydb_pg_abi`.

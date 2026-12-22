@@ -6,7 +6,7 @@ use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, Error, OuterRef, PlanId, PlanIr, PlanNode, Slot,
   SubqueryKind, SubqueryRef,
-  opt::{LocalExec, SplitterCtx, TiKvExec},
+  opt::{LocalExec, SplitterCtx, ScanPushdown},
 };
 
 use crate::support::{build_scan, expr, split_plan};
@@ -111,12 +111,12 @@ fn correlated_scalar_agg_pushes_partial_agg_grouped_by_correlation_keys() -> Res
       ..SplitterCtx::default()
     },
   )?;
-  let Some(TiKvExec::PartialAgg {
+  let Some(ScanPushdown::PartialAgg {
     group_by_li, agg_li, streamed,
   }) = split
     .exec_li
     .iter()
-    .find(|exec| matches!(exec, TiKvExec::PartialAgg { .. }))
+    .find(|exec| matches!(exec, ScanPushdown::PartialAgg { .. }))
   else {
     panic!("correlated scalar aggregate must push PartialAgg, got {:?}", split.exec_li);
   };
@@ -133,7 +133,7 @@ fn correlated_scalar_agg_pushes_partial_agg_grouped_by_correlation_keys() -> Res
   assert_eq!(group_slot_li, vec![0, 1]);
   // Correlated equality conjuncts must not remain as local filters.
   assert!(!split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. })));
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   Ok(())
 }
 
@@ -148,7 +148,7 @@ fn unsafe_correlated_scalar_agg_stays_local() -> Result<(), Error> {
     let (plan, _) = scalar_agg_plan(func, distinct, false)?;
     let split = split_plan(&plan, SplitterCtx::default())?;
     assert!(
-      !split.has_exec(|exec| matches!(exec, TiKvExec::PartialAgg { .. })),
+      !split.has_exec(|exec| matches!(exec, ScanPushdown::PartialAgg { .. })),
       "unsafe aggregate {func:?} distinct={distinct} must stay local: {:?}",
       split.exec_li
     );

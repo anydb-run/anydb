@@ -4,16 +4,17 @@
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{Catalog, schema_diff_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
-use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use super::common::{DB_ID, SCHEMA_ID, TestResult, backend, seed_parent, table_meta};
+use super::common::{
+  DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta,
+};
 
 #[test]
 fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     seed_parent(&cluster, 2).await?;
     let executor_a = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -44,7 +45,7 @@ fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
           .is_some()
       );
       assert!(
-        load_table(&backend(&cluster)?, org, DB_ID, SCHEMA_ID, table_id, budget,)
+        load_table(&backend(&cluster)?, org, DB_ID, SCHEMA_ID, table_id, budget)
           .await?
           .is_some()
       );

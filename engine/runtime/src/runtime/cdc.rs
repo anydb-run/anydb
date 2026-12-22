@@ -1,13 +1,15 @@
 //! Ordered catalog CDC feeds and their projection onto worker invalidations.
 //!
-//! One feed observes exactly one API v2 keyspace. The gRPC source runs behind a
-//! background poller and only hands ready batches to the Infra loop, while an
-//! injected simulator may poll synchronously. Both variants expose the same
-//! [`RuntimeCdcFeed::next`] seam, so callers never branch on the storage mode.
+//! One feed observes exactly one API v2 keyspace. A background poller drives any
+//! [`CdcSource`] and hands ready batches through a bounded ring to the Infra
+//! loop, while an injected test feed may poll synchronously. Both variants
+//! expose [`RuntimeCdcFeed::next`], so callers never branch on the source.
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, KeyspaceSlot, OrgId, SchemaId, TableId, Tso};
+use anydb_base::{
+  DatabaseId, EngineKind, KeyspaceCodec, KeyspaceSlot, OrgId, SchemaId, TableId, Tso,
+};
 use anydb_catalog::{
   CatalogInvalidation, META_STREAM_END, MetaStream, SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_META_DB, SYS_NODE_LEASE, is_advisory_key, is_system_key, parse_autoid_key,
@@ -16,17 +18,13 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
-use anydb_kv::{CdcSource, GcPd, KeyspaceCodec, KvClient, TiKvClient};
+use anydb_kv_spi::{CdcSource, KvStore};
 use anydb_org::{
   OrgInvalidation, OrgInvalidationTarget, OrgMetaRow, OrgStream, is_org_meta_row_key, parse_org_key,
 };
-use hio::{
-  Either, JoinHandle,
-  chan::{MAsyncRx, mpmc},
-  select, spawn_local,
-  sync::Notify,
-};
-use hio_sync::AbortSource;
+use hio::{Either, JoinHandle, select, spawn_local};
+use hio_chan::{MAsyncRx, mpmc};
+use hio_sync::{AbortSource, Notify};
 use ihash::HashMap;
 
 use super::cluster::CoreClusterRuntime;
@@ -44,7 +42,7 @@ type CdcReady = anydb_cdc::Result<CdcChangeBatch>;
 /// stays monomorphised and the Infra loop never sees a `dyn` dispatch.
 pub trait CdcFeedSpi {
   /// Waits for the next ordered batch, or yields `None` when a feed body has
-  /// no pending batch. A real cluster feed parks until a change arrives or the
+  /// no pending batch. A background feed parks until a change arrives or the
   /// feed aborts, so an idle core never spins on an empty ready ring.
   fn next(&mut self) -> impl Future<Output = anydb_cdc::Result<Option<CdcChangeBatch>>>;
 
@@ -52,21 +50,21 @@ pub trait CdcFeedSpi {
   fn abort(&mut self);
 }
 
-/// Static constructor of one CDC feed body over a concrete storage client.
+/// Static constructor of one CDC feed body over a concrete storage backend.
 ///
 /// The feed type owns its own construction instead of a runtime function
 /// pointer, so a deployment selects the feed once in its static generics.
-pub trait CdcOpen<B: KvClient>: CdcFeedSpi + Sized {
+pub trait CdcOpen<B: KvStore>: CdcFeedSpi + Sized {
   /// Opens the feed over one resolved keyspace view.
   ///
   /// # Errors
   ///
   /// Returns a runtime error when the feed cannot be constructed.
-  fn open(client: &B, keyspace: &KeyspaceCodec, cfg: PipelineCfg) -> Result<RuntimeCdcFeed<Self>>;
+  fn open(store: &B, keyspace: &KeyspaceCodec, cfg: PipelineCfg) -> Result<RuntimeCdcFeed<Self>>;
 
   /// Opens the feed with a caller-owned readiness notification.
   ///
-  /// Real cluster feeds notify `wake` whenever a batch or terminal result
+  /// Background feeds notify `wake` whenever a batch or terminal result
   /// reaches the ready ring. Injected feeds that do not implement this path
   /// keep the default construction and rely on their caller's schedule.
   ///
@@ -74,13 +72,13 @@ pub trait CdcOpen<B: KvClient>: CdcFeedSpi + Sized {
   ///
   /// Returns a runtime error when the feed cannot be constructed.
   fn open_with_wake(
-    client: &B,
+    store: &B,
     keyspace: &KeyspaceCodec,
     cfg: PipelineCfg,
     wake: Rc<Notify>,
   ) -> Result<RuntimeCdcFeed<Self>> {
     let _ = wake;
-    Self::open(client, keyspace, cfg)
+    Self::open(store, keyspace, cfg)
   }
 }
 
@@ -94,9 +92,9 @@ pub trait CdcOpen<B: KvClient>: CdcFeedSpi + Sized {
 /// # Errors
 ///
 /// Returns the feed construction failure of the selected static body.
-pub fn reopen_feed<B: KvClient, S: CdcOpen<B>>(
+pub fn reopen_feed<B: KvStore, S: CdcOpen<B>>(
   label: &str,
-  client: &B,
+  store: &B,
   keyspace: &KeyspaceCodec,
   cfg: PipelineCfg,
 ) -> Result<RuntimeCdcFeed<S>> {
@@ -104,11 +102,11 @@ pub fn reopen_feed<B: KvClient, S: CdcOpen<B>>(
     "anydb: {label} CDC feed rebuilding from checkpoint {}",
     cfg.start_ts.get()
   );
-  S::open(client, keyspace, cfg)
+  S::open(store, keyspace, cfg)
 }
 
 /// Persistent ordered CDC feed consumed by one engine front end.
-pub struct RuntimeCdcFeed<S: CdcFeedSpi = GrpcFeed> {
+pub struct RuntimeCdcFeed<S: CdcFeedSpi = BackgroundCdcFeed> {
   inner: S,
 }
 
@@ -121,7 +119,7 @@ impl<S: CdcFeedSpi> RuntimeCdcFeed<S> {
 
   /// Waits for the next ordered batch.
   ///
-  /// A real cluster feed parks until a change arrives; only an injected feed
+  /// A background feed parks until a change arrives; only an injected feed
   /// body may report `None` when it has nothing ready.
   ///
   /// # Errors
@@ -137,8 +135,8 @@ impl<S: CdcFeedSpi> RuntimeCdcFeed<S> {
   }
 }
 
-/// Background real-cluster poller and its ready-result ring.
-pub struct GrpcFeed {
+/// Background CDC poller and its ready-result ring over any [`CdcSource`].
+pub struct BackgroundCdcFeed {
   /// Cancellation source raced by the background poll loop.
   abort: Rc<AbortSource>,
   /// Ready batches and terminal failures produced by the poller.
@@ -149,64 +147,46 @@ pub struct GrpcFeed {
   task: Option<JoinHandle<()>>,
 }
 
-impl RuntimeCdcFeed<GrpcFeed> {
-  /// Wraps one real TiKV client subscription.
-  #[must_use]
-  pub fn from_client(client: &TiKvClient, cfg: PipelineCfg) -> Self {
-    Self::new(GrpcFeed::from_client(client, cfg))
-  }
-}
-
-impl CdcOpen<TiKvClient> for GrpcFeed {
-  fn open(
-    client: &TiKvClient,
-    _keyspace: &KeyspaceCodec,
-    cfg: PipelineCfg,
-  ) -> Result<RuntimeCdcFeed<Self>> {
-    // The real gRPC source has no construction failure.
-    Ok(RuntimeCdcFeed::from_client(client, cfg))
+impl<B: KvStore + CdcSource + Clone + 'static> CdcOpen<B> for BackgroundCdcFeed {
+  fn open(store: &B, keyspace: &KeyspaceCodec, cfg: PipelineCfg) -> Result<RuntimeCdcFeed<Self>> {
+    Ok(RuntimeCdcFeed::new(Self::from_source(
+      store.clone(),
+      keyspace.clone(),
+      cfg,
+    )))
   }
 
   fn open_with_wake(
-    client: &TiKvClient,
-    _keyspace: &KeyspaceCodec,
+    store: &B,
+    keyspace: &KeyspaceCodec,
     cfg: PipelineCfg,
     wake: Rc<Notify>,
   ) -> Result<RuntimeCdcFeed<Self>> {
-    Ok(RuntimeCdcFeed::new(GrpcFeed::spawn_client(
-      client, cfg, wake, true,
+    let pipeline = CdcPipeline::new(store.clone(), keyspace.clone(), cfg);
+    Ok(RuntimeCdcFeed::new(Self::from_pipeline_ready_only(
+      pipeline, wake,
     )))
   }
 }
 
-impl GrpcFeed {
-  /// Spawns one real TiKV client subscription behind a background poller.
+impl BackgroundCdcFeed {
+  /// Spawns a background poller from one [`CdcSource`] and keyspace codec.
   #[must_use]
-  pub fn from_client(client: &TiKvClient, cfg: PipelineCfg) -> Self {
-    Self::spawn_client(client, cfg, Rc::new(Notify::new()), false)
-  }
-
-  fn spawn_client(
-    client: &TiKvClient,
+  pub fn from_source<S: CdcSource + 'static>(
+    source: S,
+    keyspace: KeyspaceCodec,
     cfg: PipelineCfg,
-    wake: Rc<Notify>,
-    ready_only: bool,
   ) -> Self {
-    spawn_feed(CdcPipeline::from_client(client, cfg), wake, ready_only)
+    Self::from_pipeline(CdcPipeline::new(source, keyspace, cfg))
   }
 
-  /// Wraps one already built pipeline behind the same background poller.
-  ///
-  /// A static feed body other than the TiKV gRPC source reuses the readiness
-  /// ring, cancellation contract and backpressure of the real poller.
-  #[doc(hidden)]
+  /// Wraps one already built pipeline behind the background poller.
   #[must_use]
   pub fn from_pipeline<S: CdcSource + 'static>(pipeline: CdcPipeline<S>) -> Self {
     spawn_feed(pipeline, Rc::new(Notify::new()), false)
   }
 
   /// Wraps one pipeline that only wakes its caller for row-bearing batches.
-  #[doc(hidden)]
   #[must_use]
   pub fn from_pipeline_ready_only<S: CdcSource + 'static>(
     pipeline: CdcPipeline<S>,
@@ -222,7 +202,7 @@ impl GrpcFeed {
   }
 }
 
-impl Drop for GrpcFeed {
+impl Drop for BackgroundCdcFeed {
   fn drop(&mut self) {
     self.abort.abort();
     if let Some(task) = self.task.take() {
@@ -231,7 +211,7 @@ impl Drop for GrpcFeed {
   }
 }
 
-impl CdcFeedSpi for GrpcFeed {
+impl CdcFeedSpi for BackgroundCdcFeed {
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
     // An aborted feed must report the abort even while its ready ring is still
     // draining, so every feed body keeps the same cancellation contract.
@@ -258,15 +238,14 @@ impl CdcFeedSpi for GrpcFeed {
 
 /// Spawns the persistent poller of one ordered CDC feed.
 ///
-/// Only the poller awaits the source; the Infra loop drains its ready ring, so
-/// a long PD region registration never cancels the stream. A full ring parks
-/// the poller in `send`, which is raced against the abort token so cancellation
-/// is observed even under backpressure.
+/// Only the poller awaits the source; the Infra loop drains its ready ring. A
+/// full ring parks the poller in `send`, which is raced against the abort token
+/// so cancellation is observed even under backpressure.
 fn spawn_feed<S: CdcSource + 'static>(
   pipeline: CdcPipeline<S>,
   wake: Rc<Notify>,
   ready_only: bool,
-) -> GrpcFeed {
+) -> BackgroundCdcFeed {
   let abort = Rc::new(AbortSource::new());
   let token = abort.token();
   let (tx, rx) = mpmc::bounded_async(CDC_READY_CAP);
@@ -307,7 +286,7 @@ fn spawn_feed<S: CdcSource + 'static>(
       }
     }
   });
-  GrpcFeed {
+  BackgroundCdcFeed {
     abort,
     rx,
     wake,
@@ -325,7 +304,7 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
   let key = change.key.as_slice();
   // User rows never invalidate a catalog or org cache. Rejecting them by
   // their reserved-table id keeps the three metadata decoders off the data
-  // path, so a YCSB row write cannot reach `reload_catalog`.
+  // path, so a high-throughput row write cannot reach `reload_catalog`.
   if !is_system_key(key) {
     return;
   }
@@ -470,7 +449,7 @@ fn org_key(msg: OrgInvalidation) -> InvalidationKey {
 }
 
 /// Maps one catalog invalidation onto its compact wire form.
-fn catalog_key(msg: anydb_catalog::CatalogInvalidation) -> InvalidationKey {
+fn catalog_key(msg: CatalogInvalidation) -> InvalidationKey {
   match msg {
     CatalogInvalidation::All { .. } => InvalidationKey::All,
     CatalogInvalidation::Table {
@@ -511,7 +490,7 @@ type KeyRange = (Vec<u8>, Vec<u8>);
 /// Logical key ranges scanned by the control-plane feed.
 ///
 /// The source subscribes to the outer span, so the pipeline filters these
-/// disjoint ranges itself. Only the catalog metadata prefix and the three
+/// disjoint ranges itself. Only the catalog metadata prefix and the four
 /// control-plane tables that carry cross-node wakeups are observed; the
 /// high-frequency lease, job, statistics and replication tables that share the
 /// outer span never reach invalidation or the spill buffer.
@@ -549,7 +528,7 @@ pub fn sys_meta_cfg(start_ts: Tso) -> PipelineCfg {
   cfg
 }
 
-impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
+impl<B: KvStore, S: CdcFeedSpi> CoreClusterRuntime<B, S> {
   /// Projects one committed catalog batch onto deduplicated invalidations.
   ///
   /// Bulk DDL bursts collapse per table, so the worker mesh rings stay well
@@ -562,7 +541,7 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
   }
 }
 
-impl<B: KvClient, G: GcPd, S: CdcOpen<B>> CoreClusterRuntime<B, G, S> {
+impl<B: KvStore, S: CdcOpen<B>> CoreClusterRuntime<B, S> {
   /// Opens one CDC feed over `slot` on the active storage.
   ///
   /// The feed body is built by its static constructor, so a generic backend

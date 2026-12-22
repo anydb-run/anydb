@@ -1,171 +1,237 @@
-//! Batched GC lock checkpointing and cross-tick `txn_safe_point` retention
-//! tests (r18c4).
+//! Monotonic cross-tick GC advancement, transient failure recovery, and
+//! oldest-active-snapshot retention tests (r18c4).
 
-use std::{
-  cell::{Cell, RefCell},
-  error,
+use core::cell::Cell;
+use std::{error, rc::Rc, time::Instant};
+
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
+use anydb_catalog::{Catalog, NodeLease, advisory_owner_raw, node_lease_key};
+use anydb_cdc::{hlc_to_tso, tso_to_hlc};
+use anydb_ddl::{
+  GcAdvance, GcLeaseStamp, GcQueue, GcRun, GcTask, SafePointPlane, SafePointSet, table_range,
 };
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, WriteItem, WriteOp};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+use hlc_clock::HlcTs;
 
-use anydb_base::{KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
-use anydb_catalog::Catalog;
-use anydb_ddl::{GcAdvance, GcQueue, GcRun, GcTarget, table_range};
-use anydb_kv::{
-  GcCoordinator, GcLeaseGuard, GcLeaseStamp, GcLockCfg, GcLockProgress, GcLockProof, GcLockStore,
-  GcResolveReq, KvError, KvResult,
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use hio::{MockRuntime, sync::AbortSource};
+type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+const BASE_CLOCK_MS: u64 = 1_000_000;
 
-struct CountingGuard {
-  verify_cnt: Cell<usize>,
+/// Scoped store wrapper with simulated clock offset and one-shot `delete_range` fault.
+#[derive(Clone)]
+struct GcTestStore {
+  inner: ScopedMemKvStore,
+  clock_offset_ms: Rc<Cell<u64>>,
+  fail_delete_once: Rc<Cell<bool>>,
 }
 
-impl CountingGuard {
-  fn new() -> Self {
-    Self {
-      verify_cnt: Cell::new(0),
+struct GcTestTxn {
+  inner: ScopedMemKvTxn,
+  clock_offset_ms: u64,
+}
+
+impl KvTxn for GcTestTxn {
+  fn start_ts(&self) -> HlcTs {
+    let base = self.inner.start_ts();
+    HlcTs::new(
+      base.physical_ms.saturating_add(self.clock_offset_ms),
+      base.logical,
+    )
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(
+    &mut self,
+    key: Vec<u8>,
+    val: Vec<u8>,
+    cond: anydb_kv_spi::WriteCond,
+  ) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: anydb_kv_spi::WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: anydb_kv_spi::LockMode,
+    wait: anydb_kv_spi::LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<anydb_kv_spi::CommitRes> {
+    let mut res = self.inner.commit(deadline).await?;
+    res.commit_ts.physical_ms = res
+      .commit_ts
+      .physical_ms
+      .saturating_add(self.clock_offset_ms);
+    Ok(res)
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+fn map_ts(ts: HlcTs) -> Option<HlcTs> {
+  if ts.physical_ms < BASE_CLOCK_MS {
+    None
+  } else {
+    Some(HlcTs::new(1, ts.logical))
+  }
+}
+
+impl KvStore for GcTestStore {
+  type Txn = GcTestTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self
+      .inner
+      .get(key, read_ts.and_then(map_ts), deadline)
+      .await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self
+      .inner
+      .batch_get(key_li, read_ts.and_then(map_ts), deadline)
+      .await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self
+      .inner
+      .scan(range, read_ts.and_then(map_ts), deadline)
+      .await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    let mut ts = self.inner.write_batch(item_li, deadline).await?;
+    ts.physical_ms = ts.physical_ms.saturating_add(self.clock_offset_ms.get());
+    Ok(ts)
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    if self.fail_delete_once.replace(false) {
+      return Err(KvErr::Unavailable("transient delete_range fault".into()));
     }
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(GcTestTxn {
+      inner,
+      clock_offset_ms: self.clock_offset_ms.get(),
+    })
   }
 }
 
-impl GcLeaseGuard for CountingGuard {
-  async fn verify_lease(&self, _stamp: GcLeaseStamp, _budget: TimeoutBudget) -> KvResult<bool> {
-    self.verify_cnt.set(self.verify_cnt.get() + 1);
-    Ok(true)
+async fn seed_table_rows(kv: &GcTestStore, phys: i64, cnt: u32) -> TestResult {
+  let (start, _) = table_range(phys);
+  let mut items = Vec::with_capacity(cnt as usize);
+  for i in 0..cnt {
+    let mut key = start.clone();
+    key.extend_from_slice(&i.to_be_bytes());
+    items.push(WriteItem {
+      key,
+      op: WriteOp::Put(vec![1_u8]),
+      cond: anydb_kv_spi::WriteCond::None,
+    });
   }
+  kv.write_batch(&items, None).await?;
+  Ok(())
 }
 
-struct CountingStore {
-  progress: RefCell<Option<GcLockProgress>>,
-  proof: RefCell<Option<GcLockProof>>,
-  save_progress_cnt: Cell<usize>,
-  save_proof_cnt: Cell<usize>,
-}
-
-impl CountingStore {
-  fn new() -> Self {
-    Self {
-      progress: RefCell::new(None),
-      proof: RefCell::new(None),
-      save_progress_cnt: Cell::new(0),
-      save_proof_cnt: Cell::new(0),
-    }
-  }
-}
-
-impl GcLockStore for CountingStore {
-  async fn load_progress(&self, _keyspace_id: u32) -> KvResult<Option<GcLockProgress>> {
-    Ok(self.progress.borrow().clone())
-  }
-
-  async fn save_progress(&self, progress: &GcLockProgress) -> KvResult<()> {
-    self.save_progress_cnt.set(self.save_progress_cnt.get() + 1);
-    *self.progress.borrow_mut() = Some(progress.clone());
-    Ok(())
-  }
-
-  async fn save_proof(&self, proof: &GcLockProof) -> KvResult<()> {
-    self.save_proof_cnt.set(self.save_proof_cnt.get() + 1);
-    *self.proof.borrow_mut() = Some(proof.clone());
-    Ok(())
-  }
-
-  async fn load_proof(&self, _keyspace_id: u32) -> KvResult<Option<GcLockProof>> {
-    Ok(self.proof.borrow().clone())
-  }
+async fn tso_one(kv: &GcTestStore) -> TestResult<u64> {
+  let txn = kv.begin(None).await?;
+  let ts = hlc_to_tso(txn.start_ts())?.get();
+  let _ = txn.rollback().await;
+  Ok(ts)
 }
 
 #[test]
-fn resolve_locks_batches_checkpoints_over_1024_regions() -> TestResult {
+fn gc_advance_and_drain_recovers_after_transient_delete_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let codec = cluster.codec("anydb")?;
     let ks = codec.id().get();
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
-
-    let (table_start, _) = table_range(1024);
-    for idx in 1..1_024_u32 {
-      let mut split = table_start.clone();
-      split.extend_from_slice(&idx.to_be_bytes());
-      let _ = cluster.split_region(&codec.pack_key(&split));
-    }
-
-    let coord = GcCoordinator::new(&codec, 1);
-    let guard = CountingGuard::new();
-    let store = CountingStore::new();
-    let abort = AbortSource::new();
-    let proof = coord
-      .resolve_locks_with(
-        &kv,
-        GcResolveReq {
-          actual_txn_safe_point: 500,
-          stamp: GcLeaseStamp {
-            keyspace_id: ks,
-            owner_id: [0x55_u8; 16],
-            lease_epoch: 1,
-          },
-          guard: &guard,
-          store: &store,
-          range_start: Vec::new(),
-          range_end: Vec::new(),
-          cfg: GcLockCfg {
-            region_concurrency: 1,
-            ..GcLockCfg::default()
-          },
-          budget: TimeoutBudget::empty(),
-          abort: Some(&abort.token()),
-        },
-      )
-      .await?
-      .ok_or("expected completion proof")?;
-
-    assert!(proof.is_complete());
-    assert!(
-      proof.metric.scanned_region_cnt >= 1_024,
-      "expected >= 1024 regions scanned, got {}",
-      proof.metric.scanned_region_cnt
-    );
-    let progress_writes = store.save_progress_cnt.get();
-    let verify_calls = guard.verify_cnt.get();
-    assert!(
-      progress_writes <= 20,
-      "expected batched progress writes (<= 20, >= 50x reduction), got {progress_writes}"
-    );
-    assert!(
-      verify_calls <= 22,
-      "expected batched lease verifications (<= 22), got {verify_calls}"
-    );
-    assert_eq!(store.save_proof_cnt.get(), 1);
-    Ok(())
-  })
-}
-
-#[test]
-fn resolve_and_advance_retains_inflight_txn_safe_point_across_ticks() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let ks = codec.id().get();
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let clock_offset_ms = Rc::new(Cell::new(BASE_CLOCK_MS));
+    let fail_delete_once = Rc::new(Cell::new(false));
+    let kv = GcTestStore {
+      inner: cluster.scoped(codec.clone()),
+      clock_offset_ms: Rc::clone(&clock_offset_ms),
+      fail_delete_once: Rc::clone(&fail_delete_once),
+    };
+    let safe_points = SafePointSet::new();
+    safe_points.register(ks);
     let catalog = Catalog::new(kv.clone())?;
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new();
     let abort_tok = abort.token();
 
-    let (table_start, _) = table_range(2048);
-    let mut split_key = table_start.clone();
-    split_key.extend_from_slice(b"mmmm");
-    let r2 = cluster
-      .split_region(&codec.pack_key(&split_key))
-      .ok_or("split region failed")?;
+    // Seed > 1024 keys so GC drains via `delete_range`.
+    seed_table_rows(&kv, 2048, 1_025).await?;
 
-    // Advance TSO well past GC_LIFE_TIME_MS before acquiring the lease so
-    // `GcAdvance::safe_point` is non-zero while the lease stays live across ticks.
-    cluster.advance_physical_ms(900_000);
     let owner = LeaseOwnerId::new([0xAA_u8; 16]);
     let lease = catalog
       .acquire_gc_lease(ks, owner, 0, 600_000, budget)
@@ -177,34 +243,45 @@ fn resolve_and_advance_retains_inflight_txn_safe_point_across_ticks() -> TestRes
       lease_epoch: lease.lease_epoch,
     };
 
-    let coord = GcCoordinator::new(&codec, 1);
-    let target = GcTarget {
-      slot: KeyspaceSlot::Sys,
-      backend: &kv,
-      coordinator: GcCoordinator::new(&codec, 1),
-    };
     let mut queue = GcQueue::new();
+    let seed_tso = tso_one(&kv).await?;
+    let seed_sp = GcAdvance {
+      stamp,
+      candidate: seed_tso,
+      ttl: 60,
+    }
+    .safe_point(seed_tso, None);
+    assert!(seed_sp > 0);
+    let mut task = GcTask::new(
+      1,
+      1,
+      seed_sp.saturating_sub(1),
+      2048,
+      vec![table_range(2048)],
+    );
+    task.drop_ts = seed_sp;
+    queue.persist(&codec, &kv, &task, budget).await?;
 
-    let first_tso = cluster.tso_one();
-    let expected_first_sp = GcAdvance {
+    let first_tso = tso_one(&kv).await?;
+    let first_sp = GcAdvance {
       stamp,
       candidate: first_tso,
       ttl: 60,
     }
     .safe_point(first_tso, None);
-    assert!(expected_first_sp > 0);
+    assert!(first_sp >= seed_sp);
 
-    // Fail on region 2 so tick 1 checkpoints region 1 with `txn_safe_point = expected_first_sp`.
-    cluster.inject_scan_lock_region_error(r2, KvError::RegionError("transient split"));
+    // Tick 1 publishes `first_sp` and then encounters a transient `delete_range` failure.
+    fail_delete_once.set(true);
     let first_err = queue
       .advance_and_drain(
-        &coord,
-        &cluster,
+        &codec,
+        &safe_points,
         &kv,
         GcRun {
           policy: GcAdvance {
             stamp,
-            candidate: first_tso,
+            candidate: first_sp,
             ttl: 60,
           },
           budget,
@@ -213,24 +290,16 @@ fn resolve_and_advance_retains_inflight_txn_safe_point_across_ticks() -> TestRes
       )
       .await;
     assert!(first_err.is_err());
-    let saved = GcQueue::load_lock_progress(&kv, ks, budget)
-      .await?
-      .ok_or("expected durable progress after partial failure")?;
-    let inflight_sp = saved.txn_safe_point;
-    assert!(inflight_sp > 0);
-    assert_eq!(cluster.gc_safe_point(ks), 0);
+    assert_eq!(safe_points.gc_bound(ks)?.gc_safe_point, first_sp);
+    assert_eq!(queue.pending_li(&kv, budget).await?.len(), 1);
 
-    // Move wall clock forward so the next tick gets a strictly higher `txn_safe_point`.
-    // The injected scan-lock error on `r2` is one-shot and already consumed.
-    cluster.advance_physical_ms(120_000);
-    let second_tso = cluster.tso_one();
-
-    // Tick 2 must retain `inflight_sp`, complete the proof for it, and advance
-    // `gc_safe_point` to `inflight_sp` (instead of dropping progress and restarting).
-    let _ = queue
+    // Tick 2 moves wall clock forward, advances past `first_sp`, and retires the task.
+    clock_offset_ms.set(clock_offset_ms.get().saturating_add(120_000));
+    let second_tso = tso_one(&kv).await?;
+    let retired = queue
       .advance_and_drain(
-        &coord,
-        &cluster,
+        &codec,
+        &safe_points,
         &kv,
         GcRun {
           policy: GcAdvance {
@@ -243,25 +312,84 @@ fn resolve_and_advance_retains_inflight_txn_safe_point_across_ticks() -> TestRes
         },
       )
       .await?;
-    assert_eq!(cluster.gc_safe_point(ks), inflight_sp);
-    let proof = GcQueue::load_lock_proof(&kv, ks, budget)
-      .await?
-      .ok_or("expected completion proof for retained txn_safe_point")?;
-    assert_eq!(proof.txn_safe_point, inflight_sp);
+    assert_eq!(retired, 1);
+    assert!(
+      safe_points.gc_bound(ks)?.gc_safe_point > first_sp,
+      "expected gc_safe_point to advance strictly past {first_sp}"
+    );
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
+    Ok(())
+  })
+}
 
-    // Tick 3 starts a fresh round and advances `gc_safe_point` past `inflight_sp`.
-    cluster.advance_physical_ms(60_000);
-    let third_tso = cluster.tso_one();
-    let _ = target;
-    let _ = queue
+#[test]
+fn gc_advance_respects_active_node_oldest_snapshot_across_ticks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let ks = codec.id().get();
+    let clock_offset_ms = Rc::new(Cell::new(BASE_CLOCK_MS));
+    let kv = GcTestStore {
+      inner: cluster.scoped(codec.clone()),
+      clock_offset_ms: Rc::clone(&clock_offset_ms),
+      fail_delete_once: Rc::new(Cell::new(false)),
+    };
+    let safe_points = SafePointSet::new();
+    safe_points.register(ks);
+    let catalog = Catalog::new(kv.clone())?;
+    let budget = TimeoutBudget::empty();
+    let abort = AbortSource::new();
+    let abort_tok = abort.token();
+
+    let owner = LeaseOwnerId::new([0xBB_u8; 16]);
+    let lease = catalog
+      .acquire_gc_lease(ks, owner, 0, 600_000, budget)
+      .await?
+      .ok_or("initial GC lease must succeed")?;
+    let stamp = GcLeaseStamp {
+      keyspace_id: ks,
+      owner_id: owner.get(),
+      lease_epoch: lease.lease_epoch,
+    };
+
+    let pin_hlc = HlcTs::new(BASE_CLOCK_MS - 700_000, 0);
+    let pin_ts = hlc_to_tso(pin_hlc)?.get();
+    let node_id = NodeId::new(1).ok_or("invalid node id")?;
+    let node_lease = NodeLease {
+      node_id,
+      owner_id: advisory_owner_raw(node_id, 0),
+      expire_ts_ms: u64::MAX,
+      applied_control_ts: 0,
+      oldest_active_start_ts: pin_ts,
+    };
+    catalog
+      .put_raw(&node_lease_key(1), &node_lease.encode(), budget)
+      .await?;
+
+    let future_hlc = HlcTs::new(BASE_CLOCK_MS - 650_000, 0);
+    let task_ts = hlc_to_tso(future_hlc)?.get();
+    let mut queue = GcQueue::new();
+    let mut task = GcTask::new(
+      7,
+      1,
+      task_ts.saturating_sub(1),
+      4096,
+      vec![table_range(4096)],
+    );
+    task.drop_ts = task_ts;
+    queue.persist(&codec, &kv, &task, budget).await?;
+
+    // Active snapshot pins `safe_point` below `task_ts`, so tick 1 cannot retire it.
+    let retired = queue
       .advance_and_drain(
-        &coord,
-        &cluster,
+        &codec,
+        &safe_points,
         &kv,
         GcRun {
           policy: GcAdvance {
             stamp,
-            candidate: third_tso,
+            candidate: 0,
             ttl: 60,
           },
           budget,
@@ -269,11 +397,42 @@ fn resolve_and_advance_retains_inflight_txn_safe_point_across_ticks() -> TestRes
         },
       )
       .await?;
+    assert_eq!(retired, 0);
+    assert!(safe_points.gc_bound(ks)?.gc_safe_point <= pin_ts);
+    assert_eq!(queue.pending_li(&kv, budget).await?.len(), 1);
+
+    // Once the reader finishes (idle node reports `oldest_active_start_ts = 0`),
+    // the next tick advances strictly past `task_ts` and retires the task.
+    let idle = NodeLease {
+      oldest_active_start_ts: 0,
+      ..node_lease
+    };
+    catalog
+      .put_raw(&node_lease_key(1), &idle.encode(), budget)
+      .await?;
+    let retired = queue
+      .advance_and_drain(
+        &codec,
+        &safe_points,
+        &kv,
+        GcRun {
+          policy: GcAdvance {
+            stamp,
+            candidate: 0,
+            ttl: 60,
+          },
+          budget,
+          abort: &abort_tok,
+        },
+      )
+      .await?;
+    assert_eq!(retired, 1);
     assert!(
-      cluster.gc_safe_point(ks) > inflight_sp,
-      "expected gc_safe_point to move forward past {inflight_sp}, got {}",
-      cluster.gc_safe_point(ks)
+      tso_to_hlc(anydb_base::Tso::new(
+        safe_points.gc_bound(ks)?.gc_safe_point
+      )) >= future_hlc
     );
+    assert!(queue.pending_li(&kv, budget).await?.is_empty());
     Ok(())
   })
 }

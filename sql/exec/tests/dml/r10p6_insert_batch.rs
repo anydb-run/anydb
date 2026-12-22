@@ -15,7 +15,7 @@ fn batch_cfg() -> InsertCfg {
 
 async fn insert_batch_rows(
   meta: &TableMeta,
-  txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: &Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   row_li: Vec<Vec<OwnedDatum>>,
 ) -> TestResult {
   let input = Box::new(PhysExec::Values(ValuesExec::new(
@@ -29,7 +29,7 @@ async fn insert_batch_rows(
     batch_cfg(),
   )?;
   let mut host = TestDmlHost::new(meta.clone()).with_predicate_epoch_tracking();
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   exec.next_chunk_with_host(&mut ctx, &mut host).await?;
   Ok(())
 }
@@ -38,7 +38,7 @@ async fn insert_batch_rows(
 fn r10p6_batched_insert_tracks_partial_unique_predicate_epoch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = partial_unique_table();
     let serial = || {
       SqlTxnCfg::new()
@@ -84,7 +84,7 @@ fn r10p6_batched_insert_tracks_routed_child_predicate_epoch() -> TestResult {
   use anydb_store::ssi_range_bounds;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let parent = partial_unique_table();
     let mut child = partial_unique_table();
     child.phys_table_id = 2048;
@@ -113,7 +113,7 @@ fn r10p6_batched_insert_tracks_routed_child_predicate_epoch() -> TestResult {
     let mut host = TestDmlHost::new(parent)
       .with_fixed_partition(child, ColId::new(1), None)
       .with_predicate_epoch_tracking();
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(
       txn.lock().await.range_epoch_li(),

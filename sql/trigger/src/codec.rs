@@ -2,11 +2,11 @@
 //!
 //! A segment is a `u32` row count followed by `(u32 width, value*)` rows. Every
 //! value uses the shared tagged datum codec, so a segment decodes without
-//! catalog access. [`anydb_frame::Frame`] adds the CRC32 trailer and adaptive
+//! catalog access. [`lz4_frame::Frame`] adds the CRC32 trailer and adaptive
 //! LZ4 for larger segments; short segments stay verbatim.
 
 use anydb_base::{Error as BaseError, decode_datum, encode_datum};
-use anydb_frame::Frame;
+use lz4_frame::Frame;
 
 use crate::{after::AfterEvent, error::EngineError, meta::Event, row::RowImage};
 

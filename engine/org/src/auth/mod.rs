@@ -21,10 +21,11 @@ use core::{
 use std::time::Instant;
 
 use anydb_base::{
-  DatabaseId, EngineKind, FlightLead, LeaseOwnerId, NodeId, OrgId, RoleId, SingleFlight,
-  TimeoutBudget, guarded, guarded_wait, now_ms as base_now_ms,
+  DatabaseId, EngineKind, LeaseOwnerId, NodeId, OrgId, RoleId, TimeoutBudget, guarded,
+  guarded_wait, now_ms as base_now_ms,
 };
 use anydb_engine_spi::{ConnLease, EngineLoginReq};
+use hio_ctrl::{FlightLead, SingleFlight};
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
@@ -44,7 +45,7 @@ use crate::{
   lookup::{AuthLookup, DatabasePolicy, OrgLoader, build_lookup},
   model::{AclRecord, ConnLeaseSlice, OrgSnapshot},
   quota::{ConnPlan, check_cap, conn_plan, effective_cap, lease_scope_slot, lease_step},
-  tikv::{ConnLeaseStore, LeaseReq},
+  store::{ConnLeaseStore, LeaseReq},
   worker_node_id,
 };
 

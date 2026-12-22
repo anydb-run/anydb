@@ -7,8 +7,9 @@ use crc32fast::hash as crc32;
 use crate::{
   block::{BlockBuilder, DEFAULT_BLOCK_SIZE, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE},
   error::{FormatErr, FormatResult},
-  filter::{BloomFilter, DEFAULT_BITS_PER_KEY},
+  filter::SstFilter,
 };
+use xor_filter::DEFAULT_BITS_PER_KEY;
 
 /// Explicit SST file magic bytes (`ASST`).
 pub const SST_MAGIC: [u8; 4] = *b"ASST";
@@ -206,7 +207,7 @@ impl SstBuilder {
   pub fn new(block_size_byte: usize) -> Self {
     Self {
       target_block_byte: block_size_byte.clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE),
-      bits_per_key: DEFAULT_BITS_PER_KEY,
+      bits_per_key: DEFAULT_BITS_PER_KEY as usize,
       buf: Vec::new(),
       cur_block: BlockBuilder::new(),
       cur_first: Vec::new(),
@@ -220,7 +221,7 @@ impl SstBuilder {
   }
 
   /// Appends one strictly sorted `(key, kind, val)` entry.
-  pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) {
+  pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) -> FormatResult<()> {
     if self.entry_cnt == 0 {
       self.min_key = key.to_vec();
     }
@@ -234,12 +235,13 @@ impl SstBuilder {
     }
     self.cur_last.clear();
     self.cur_last.extend_from_slice(key);
-    self.cur_block.push(key, kind, val);
+    self.cur_block.push(key, kind, val)?;
     self.entry_cnt += 1;
 
     if self.cur_block.estimated_size() >= self.target_block_byte {
       self.flush_block();
     }
+    Ok(())
   }
 
   fn flush_block(&mut self) {
@@ -267,7 +269,7 @@ impl SstBuilder {
     self.flush_block();
 
     let key_ref_li: Vec<&[u8]> = self.all_key_li.iter().map(Vec::as_slice).collect();
-    let filter_raw = BloomFilter::build(&key_ref_li, self.bits_per_key).encode();
+    let filter_raw = SstFilter::build(&key_ref_li, self.bits_per_key)?.encode();
     let filter_off = self.buf.len() as u64;
     let filter_len = u32::try_from(filter_raw.len())
       .map_err(|_| FormatErr::InvalidBlock(Box::from("filter block exceeds u32")))?;

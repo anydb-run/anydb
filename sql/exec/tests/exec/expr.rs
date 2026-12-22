@@ -114,51 +114,39 @@ fn jsonb_order_by_sorts_scalars_and_large_integers() -> TestResult {
 }
 
 #[test]
-fn dag_default_backfill_and_decimal_conversion() -> TestResult {
+fn table_scan_default_backfill_and_decimal_roundtrip() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let field_li = vec![anydb_kv::field_type(SqlType::Int8)];
-    let out_ty = vec![SqlType::Int8, SqlType::Text];
-    let mut raw = Vec::new();
-    datum_encode(7, &mut raw)?;
-    let response = tipb::SelectResponse {
-      encode_type: tipb::EncodeType::TypeDefault as i32,
-      chunk_li: vec![tipb::Chunk {
-        row_data: raw,
-        row_meta_li: Vec::new(),
-      }],
-      ..Default::default()
-    };
-    let row_li = decode_rows(
-      &response.encode_to_vec(),
-      &field_li,
-      &out_ty,
-      &[None, Some(OwnedDatum::Text("default".into()))],
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut meta = table_meta();
+    meta.column_li = vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "label", SqlType::Text),
+      ColumnMeta::new(ColId::new(3), "amount", SqlType::Numeric),
+    ];
+    meta.column_li[1].default_val = Some(OwnedDatum::Text("default".into()));
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(7),
+      &[
+        (ColId::new(1), OwnedDatum::Int8(7)),
+        (ColId::new(3), OwnedDatum::Numeric("-1.5".parse()?)),
+      ],
     )?;
-    assert_eq!(
-      row_li,
-      vec![vec![
-        OwnedDatum::Int8(7),
-        OwnedDatum::Text("default".into())
-      ]]
+    let txn = Rc::new(Mutex::new(txn));
+    let exec = TableScanExec::new(
+      store,
+      txn,
+      vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+      vec![SqlType::Int8, SqlType::Text, SqlType::Numeric],
     );
-
-    let field_li = vec![anydb_kv::field_type(SqlType::Numeric)];
-    let mut raw = Vec::new();
-    anydb_tuple::encode_key(&KeyDatum::Decimal(&[2, 1, 0x81, 0x05]), &mut raw)?;
-    let response = tipb::SelectResponse {
-      encode_type: tipb::EncodeType::TypeDefault as i32,
-      chunk_li: vec![tipb::Chunk {
-        row_data: raw,
-        row_meta_li: Vec::new(),
-      }],
-      ..Default::default()
-    };
-    let row_li = decode_rows(&response.encode_to_vec(), &field_li, &[SqlType::Numeric], &[])?;
-    let OwnedDatum::Numeric(value) = &row_li[0][0] else {
-      return Err("expected numeric".into());
-    };
-    assert_eq!(value.to_string(), "1.5");
+    let mut phys = PhysExec::Scan(Box::new(ScanExec::Table(exec)));
+    let row_li = collect(&mut phys).await?;
+    assert_eq!(row_li.len(), 1);
+    assert_eq!(row_li[0][0], OwnedDatum::Int8(7));
+    assert_eq!(row_li[0][2], OwnedDatum::Numeric("-1.5".parse()?));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -204,29 +192,13 @@ fn hash_join_matches_cross_width_integer_keys() -> TestResult {
   Ok(())
 }
 
-fn decode_decimal_text(raw: &[u8]) -> Result<String, Box<dyn error::Error>> {
-  let field_li = vec![anydb_kv::field_type(SqlType::Numeric)];
-  let mut data = Vec::new();
-  anydb_tuple::encode_key(&KeyDatum::Decimal(raw), &mut data)?;
-  let response = tipb::SelectResponse {
-    encode_type: tipb::EncodeType::TypeDefault as i32,
-    chunk_li: vec![tipb::Chunk {
-      row_data: data,
-      row_meta_li: Vec::new(),
-    }],
-    ..Default::default()
-  };
-  let row_li = decode_rows(&response.encode_to_vec(), &field_li, &[SqlType::Numeric], &[])?;
-  let OwnedDatum::Numeric(value) = &row_li[0][0] else {
-    return Err("expected numeric".into());
-  };
-  Ok(value.to_string())
-}
-
 #[test]
-fn negative_my_decimal_decodes_exactly() -> TestResult {
-  assert_eq!(decode_decimal_text(&[1, 0, 0x7E])?, "-1");
-  assert_eq!(decode_decimal_text(&[2, 1, 0x7E, 0xFA])?, "-1.5");
+fn negative_decimal_orders_exact_values() -> TestResult {
+  let neg_one: SqlDecimal = "-1".parse()?;
+  let neg_one_half: SqlDecimal = "-1.5".parse()?;
+  assert_eq!(neg_one.to_string(), "-1");
+  assert_eq!(neg_one_half.to_string(), "-1.5");
+  assert!(neg_one_half < neg_one);
   Ok(())
 }
 

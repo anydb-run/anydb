@@ -6,24 +6,22 @@ use anydb_base::{
   ColId, DatabaseId, Datum, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal,
   SqlInterval, SqlType, TableId, TierPolicy,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{
-  DecodedCell, RowDecodeCtx, RowKeyAad, SqlTxnCfg, TableStore, decode_canonical_row, decode_row,
+  DecodedCell, RowDecodeCtx, SqlTxn, SqlTxnCfg, TableStore, decode_canonical_row, decode_row,
   decode_row_projected, decode_row_sparse, decode_v2_col_borrowed, encode_canonical_row,
   encode_row, encode_row_xmin, encode_row_xmin_with_cap, parse_prepared_row,
 };
 use anydb_tuple::{
-  Error as TupleError, RowFieldLen, RowV2, decode_v2_i64, encode_row_layout_reserved,
+  Error as TupleError, RowFieldLen, RowKeyAad, RowV2, decode_v2_i64, encode_row_layout_reserved,
   encode_row_layout_xmin_reserved, encode_value_f64, row_header_len,
 };
 use crc32fast::Hasher;
 use hio::MockRuntime;
 use hipstr::LocalHipByt;
 use jiff::Timestamp;
-
-mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -479,11 +477,21 @@ fn encode_row_xmin_with_cap_matches_encode_row_xmin_and_borrowed_decode_matches(
   Ok(())
 }
 
+async fn begin(
+  cluster: &MockKvCluster,
+  cfg: SqlTxnCfg,
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  let mut txn = SqlTxn::begin(store, cfg).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
+}
+
 #[test]
 fn update_with_verified_old_handles_full_and_partial_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     let mut added = ColumnMeta::new(ColId::new(4), "extra", SqlType::Int4);
     added.missing_val = Some(OwnedDatum::Int4(9));
@@ -492,7 +500,7 @@ fn update_with_verified_old_handles_full_and_partial_rows() -> TestResult {
     let handle = Handle::Int(1);
     let key = store.row_key(&handle);
 
-    let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let init = vec![
       (ColId::new(1), OwnedDatum::Int8(1)),
       (ColId::new(2), OwnedDatum::Text("a".repeat(80).into())),
@@ -503,7 +511,7 @@ fn update_with_verified_old_handles_full_and_partial_rows() -> TestResult {
     txn.commit().await?;
 
     // Full ordered live-column update skips build_row.
-    let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let old_raw = txn.get(&key).await?.ok_or("missing row")?;
     let full_update = vec![
       (ColId::new(1), OwnedDatum::Int8(1)),
@@ -519,7 +527,7 @@ fn update_with_verified_old_handles_full_and_partial_rows() -> TestResult {
     txn.commit().await?;
 
     // Partial update falls back to build_row and fills missing_val.
-    let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let old_raw = txn.get(&key).await?.ok_or("missing row")?;
     let partial = vec![
       (ColId::new(1), OwnedDatum::Int8(1)),
@@ -533,7 +541,7 @@ fn update_with_verified_old_handles_full_and_partial_rows() -> TestResult {
     );
     txn.commit().await?;
 
-    let mut reader = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
     let proj = [ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)];
     let row = store
       .get(&mut reader, &handle, &proj)

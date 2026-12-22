@@ -24,7 +24,7 @@ fn expected_xid() -> u32 {
 fn update_returning_reports_system_columns() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -74,7 +74,7 @@ fn update_returning_reports_system_columns() -> TestResult {
 fn delete_returning_reports_system_columns() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -121,7 +121,7 @@ fn delete_returning_reports_system_columns() -> TestResult {
 fn merge_returning_reports_system_columns() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;

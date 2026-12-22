@@ -9,6 +9,7 @@ use anydb_exec::{
   dialect_policy, eval_expr_env, txn_ddl_policy,
 };
 use anydb_expr::{ExprNode, FuncId};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{
   DefaultNullOrder, MariaDbDialect, NoSysView, OracleDialect, PgDialect, SqlDialect,
@@ -95,17 +96,6 @@ impl SysViewHostSpi for MockProvider {
     }
   }
 
-  fn exec_spi(
-    &self,
-    _sql: &str,
-    _read_only: bool,
-    _max_row: u64,
-  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
-    Err(anydb_exec::plugin_feature_not_supported(
-      "mock provider has no SPI sink",
-    ))
-  }
-
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
@@ -141,7 +131,7 @@ impl SysViewHostSpi for MockProvider {
 }
 
 fn policy<D: SqlDialect>() -> anydb_expr::EvalPolicy {
-  let ctx = ExecContext::<D, NoSysView>::new_in(TimeoutBudget::empty());
+  let ctx = ExecContext::<D, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   ctx.policy()
 }
 
@@ -193,6 +183,14 @@ fn mock_provider_serves_host_services() {
   assert_eq!(host.resolve_relation_id("mock_rel").expect("regclass"), 7);
   assert_eq!(host.setting("search_path"), Some(String::from("mock")));
   assert!(!NoSysView::is_billing_view(42));
+}
+
+#[test]
+fn spi_requires_an_active_session() {
+  let err = MockProvider
+    .exec_spi("SELECT 1", true, 1)
+    .expect_err("no SPI session");
+  assert_eq!(err.sqlstate, "0A000");
 }
 
 fn eval_typeof_of(host: &SysEvalHost<MockProvider>, node: ExprNode, ty: SqlType) -> OwnedDatum {
@@ -347,18 +345,12 @@ impl SysViewHostSpi for TrackingProvider {
   }
 
   fn open_scan(&self, _view_id: u32, _key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
-    Ok((0..4).map(|value| vec![OwnedDatum::Int8(value)]).collect::<Vec<_>>().into_iter())
-  }
-
-  fn exec_spi(
-    &self,
-    _sql: &str,
-    _read_only: bool,
-    _max_row: u64,
-  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
-    Err(anydb_exec::plugin_feature_not_supported(
-      "tracking provider has no SPI sink",
-    ))
+    Ok(
+      (0..4)
+        .map(|value| vec![OwnedDatum::Int8(value)])
+        .collect::<Vec<_>>()
+        .into_iter(),
+    )
   }
 
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
@@ -406,8 +398,9 @@ fn limit_drop_closes_the_unfinished_virtual_scan() -> Result<(), Box<dyn StdErro
       1,
       0,
     ));
-    let mut ctx = ExecContext::<PgDialect, TrackingProvider>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host));
+    let mut ctx =
+      ExecContext::<PgDialect, TrackingProvider, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host));
     let chunk = exec.next_chunk(&mut ctx).await?.expect("one row");
     assert_eq!(chunk.row_len(), 1);
     assert_eq!(host.open_scan_cnt(), 1);

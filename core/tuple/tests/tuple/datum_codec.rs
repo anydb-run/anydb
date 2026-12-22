@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use anydb_base::Error as AnydbBaseError;
 use anydb_tuple::{
-  Error, KeyDatum, VectorFloat32Ref, decode, decode_bool_i64, decode_comparable_f64, encode_key,
-  encode_key_li, encode_value,
+  Error, KeyDatum, VectorFloat32Ref, decode_bool_i64, decode_comparable_f64, decode_key,
+  decode_value, encode_key, encode_key_li, encode_value,
 };
 
 use super::TestResult;
@@ -23,7 +23,6 @@ const VAR_UINT_TAG: u8 = 0x09;
 const JSON_TAG: u8 = 0x0A;
 const VECTOR_FLOAT32_TAG: u8 = 0x14;
 const VECTOR_KEY_TAG: u8 = 0x15;
-const MAX_TAG: u8 = 0xFA;
 
 #[test]
 fn wire_tag_golden() -> TestResult {
@@ -40,14 +39,13 @@ fn wire_tag_golden() -> TestResult {
     (KeyDatum::Duration(1), DURATION_TAG),
     (KeyDatum::Json(&json), JSON_TAG),
     (KeyDatum::Vector(vector), VECTOR_KEY_TAG),
-    (KeyDatum::Max, MAX_TAG),
   ];
   for (value, tag) in value_li {
     let mut out = Vec::new();
     encode_key(&value, &mut out)?;
     assert_eq!(out[0], tag, "{value:?}");
     let mut cursor = out.as_slice();
-    assert_eq!(decode(&mut cursor)?, value);
+    assert_eq!(decode_key(&mut cursor)?, value);
     assert!(cursor.is_empty(), "{value:?}");
   }
 
@@ -65,7 +63,7 @@ fn wire_tag_golden() -> TestResult {
   encode_value(&value_vector, &mut value_out)?;
   assert_eq!(value_out[0], VECTOR_FLOAT32_TAG);
   let mut value_cursor = value_out.as_slice();
-  assert_eq!(decode(&mut value_cursor)?, value_vector);
+  assert_eq!(decode_value(&mut value_cursor)?, value_vector);
   assert!(value_cursor.is_empty());
   Ok(())
 }
@@ -121,7 +119,7 @@ fn integer_and_float_round_trip() -> TestResult {
     let mut encoded = Vec::new();
     encode_key(&value, &mut encoded)?;
     let mut cursor = encoded.as_slice();
-    let decoded = decode(&mut cursor)?;
+    let decoded = decode_key(&mut cursor)?;
     assert_eq!(value, decoded);
     assert!(cursor.is_empty());
   }
@@ -130,7 +128,7 @@ fn integer_and_float_round_trip() -> TestResult {
   encode_key(&KeyDatum::Float(f64::NAN), &mut encoded)?;
   let mut cursor = encoded.as_slice();
   assert!(matches!(
-    decode(&mut cursor)?,
+    decode_key(&mut cursor)?,
     KeyDatum::Float(value) if value.is_nan() && value.is_sign_positive()
   ));
   assert!(cursor.is_empty());
@@ -151,7 +149,7 @@ fn compact_byte_length_uses_signed_varint() -> TestResult {
 
   let mut cursor = encoded.as_slice();
   assert_eq!(
-    decode(&mut cursor)?,
+    decode_value(&mut cursor)?,
     KeyDatum::Bytea(Cow::Owned(b"hello".to_vec()))
   );
   assert!(cursor.is_empty());
@@ -174,7 +172,7 @@ fn value_float_preserves_negative_zero() -> TestResult {
 
   let mut cursor = negative.as_slice();
   assert!(matches!(
-    decode(&mut cursor)?,
+    decode_value(&mut cursor)?,
     KeyDatum::Float(value) if value == 0.0 && value.is_sign_negative()
   ));
   assert!(cursor.is_empty());
@@ -194,7 +192,7 @@ fn compact_value_round_trip() -> TestResult {
   }
   let mut cursor = encoded.as_slice();
   for value in &value_li {
-    assert_eq!(&decode(&mut cursor)?, value);
+    assert_eq!(&decode_value(&mut cursor)?, value);
   }
   assert!(cursor.is_empty());
   Ok(())
@@ -223,7 +221,7 @@ fn memcomparable_byte_golden() -> TestResult {
 
   let decoded = {
     let mut cursor = encoded.as_slice();
-    decode(&mut cursor)?
+    decode_key(&mut cursor)?
   };
   assert_eq!(decoded, KeyDatum::Bytea(Cow::Owned(b"abc".to_vec())));
   Ok(())
@@ -236,14 +234,13 @@ fn decode_multiple_datum() -> TestResult {
     KeyDatum::Int(7),
     KeyDatum::Bytea(Cow::Borrowed(b"ab".as_slice())),
     KeyDatum::Null,
-    KeyDatum::Max,
     KeyDatum::Vector(vector),
   ];
   let mut encoded = Vec::new();
   encode_key_li(&value_li, &mut encoded)?;
   let mut remaining = encoded.as_slice();
   for value in &value_li {
-    assert_eq!(&decode(&mut remaining)?, value);
+    assert_eq!(&decode_key(&mut remaining)?, value);
   }
   assert!(remaining.is_empty());
   Ok(())
@@ -262,7 +259,7 @@ fn varint_golden() -> TestResult {
     encode_value(&KeyDatum::Int(value), &mut encoded)?;
     assert_eq!(encoded, expected, "{value}");
     let mut cursor = encoded.as_slice();
-    assert_eq!(decode(&mut cursor)?, KeyDatum::Int(value));
+    assert_eq!(decode_value(&mut cursor)?, KeyDatum::Int(value));
     assert!(cursor.is_empty(), "{value}");
   }
   Ok(())
@@ -286,7 +283,7 @@ fn decimal_and_json_reject_trailing_or_short_payload() {
 #[test]
 fn invalid_tag_is_rejected() {
   let mut cursor = [0x7F_u8].as_slice();
-  assert!(decode(&mut cursor).is_err());
+  assert!(decode_key(&mut cursor).is_err());
 }
 
 #[test]
@@ -298,7 +295,7 @@ fn decode_rejects_truncated_and_malformed_frame() {
   ];
   for bad in bad_li {
     let mut cursor = bad;
-    assert!(decode(&mut cursor).is_err(), "{bad:?}");
+    assert!(decode_key(&mut cursor).is_err(), "{bad:?}");
   }
 }
 
@@ -308,7 +305,7 @@ fn truncated_fixed_width_datum_reports_eof() {
     let mut raw = vec![tag];
     raw.extend_from_slice(&[0; 7]);
     let mut cursor = raw.as_slice();
-    let error = decode(&mut cursor).unwrap_err();
+    let error = decode_key(&mut cursor).unwrap_err();
     assert!(matches!(error, Error::UnexpectedEof(_)), "{tag:#04x}");
     assert!(matches!(
       AnydbBaseError::from(error),
@@ -325,34 +322,14 @@ fn varint_rejects_overflow_beyond_u64() -> TestResult {
   encoded.push(VAR_INT_TAG);
   encoded.extend_from_slice(&raw);
   let mut cursor = encoded.as_slice();
-  assert!(decode(&mut cursor).is_err());
+  assert!(decode_value(&mut cursor).is_err());
 
   raw[9] = 0x01;
   encoded.truncate(1);
   encoded.extend_from_slice(&raw);
   let mut cursor = encoded.as_slice();
-  assert_eq!(decode(&mut cursor)?, KeyDatum::Int(1_i64 << 62));
+  assert_eq!(decode_value(&mut cursor)?, KeyDatum::Int(1_i64 << 62));
   assert!(cursor.is_empty());
-  Ok(())
-}
-
-#[test]
-fn lone_bytea_tag_decodes_as_min() -> TestResult {
-  let mut cursor = [BYTEA_TAG].as_slice();
-  assert_eq!(decode(&mut cursor)?, KeyDatum::Min);
-  assert!(cursor.is_empty());
-  Ok(())
-}
-
-#[test]
-fn min_must_be_the_last_datum() -> TestResult {
-  let bad = [KeyDatum::Min, KeyDatum::Int(7)];
-  let mut out = Vec::new();
-  assert!(matches!(
-    encode_key_li(&bad, &mut out),
-    Err(Error::MinNotLast)
-  ));
-  assert!(encode_key_li(&[KeyDatum::Min], &mut out).is_ok());
   Ok(())
 }
 

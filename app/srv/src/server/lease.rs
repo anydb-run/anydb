@@ -9,19 +9,16 @@
 use core::{future::Future, time::Duration};
 use std::{rc::Rc, time::Instant};
 
-use anydb::{EmbedOrgStore, PgOrgAuth};
 use anydb_base::TimeoutBudget;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_net::Shutdown;
 use anydb_org::{
   ConnLeaseStore, DEFAULT_DISCONNECT_GRACE_MS, OrgLoader, OrgPlane, Result as OrgResult,
 };
-use hio::{
-  Either, select,
-  sync::{AbortSource, AbortToken},
-  time::sleep,
-  try_spawn_local_in,
-};
+use anydb_pg_engine::{EmbedOrgStore, PgOrgAuth};
+use hio::{Either, select, try_spawn_local_in};
+use hio_exec::sleep;
+use hio_sync::{AbortSource, AbortToken};
 
 use super::{hook::WakeTap, pg::sched::BACKGROUND_GROUP};
 
@@ -138,7 +135,7 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
   }
 }
 
-impl<B: KvClient> LeasePlane for PgOrgAuth<B> {
+impl<B: KvStore + Clone + 'static> LeasePlane for PgOrgAuth<B> {
   type Loader = EmbedOrgStore<B>;
   type Store = EmbedOrgStore<B>;
 

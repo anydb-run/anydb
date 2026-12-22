@@ -5,7 +5,7 @@ use anydb_expr::ExprNode;
 use anydb_plan::{
   ExprTy, PlanIr, PlanNode, ScanNode,
   ir::{TableSampleMethod, TableSamplePlan},
-  opt::{SplitterCtx, TiKvPushdownSplitter},
+  opt::{SplitterCtx, PushdownSplitter},
 };
 use anydb_sql_dialect::PgDialect;
 
@@ -36,8 +36,8 @@ fn tablesample_scan_is_a_pushdown_barrier() -> Result<(), anydb_plan::Error> {
   );
   plan.root = scan_id;
   let pushdown =
-    TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan_id)?;
-  assert!(!pushdown.has_tikv());
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan_id)?;
+  assert!(!pushdown.has_pushdown());
   assert_eq!(pushdown.scan_plan_id, Some(scan_id));
   assert!(plan.sample_of(scan_id).is_some());
   Ok(())
@@ -67,7 +67,7 @@ fn tablesample_scan_node_shape_unchanged() -> Result<(), anydb_plan::Error> {
   );
   plan.root = scan_id;
   let split =
-    TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan_id)?;
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(scan_id)?;
   assert!(split.exec_li.is_empty());
   assert!(plan.sample_of(scan_id).is_some());
   Ok(())

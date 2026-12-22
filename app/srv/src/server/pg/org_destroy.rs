@@ -9,25 +9,26 @@
 use core::result::Result as CoreResult;
 use std::rc::Rc;
 
-use anydb::{EmbedOrgStore, EngineCtx};
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
-use anydb_kv::KvClient;
+use anydb_engine_spi::{OrgDestroyError, OrgDestroySpi};
+use anydb_kv_spi::KvStore;
 use anydb_org::{
-  DbCleanupBatch, DbRetireError, DbRetireSpi, DbRetireTarget, OrgDestroyError, OrgDestroySpi,
-  register_db_retire_handler, register_org_destroy_handler,
+  DbCleanupBatch, DbRetireError, DbRetireSpi, DbRetireTarget, register_db_retire_handler,
+  register_org_destroy_handler,
 };
+use anydb_pg_engine::{EmbedOrgStore, EngineCtx};
 
 use crate::error::{Error, Result};
 
 /// PostgreSQL org teardown handler bound to one worker core.
-struct PgOrgDestroy<B: KvClient> {
+struct PgOrgDestroy<B: KvStore + Clone + 'static> {
   /// Worker engine used to finish database drops of one interrupted org.
   engine: Rc<EngineCtx<B>>,
   /// Control-plane store holding the durable org-destroy task progress.
   store: EmbedOrgStore<B>,
 }
 
-impl<B: KvClient> PgOrgDestroy<B> {
+impl<B: KvStore + Clone + 'static> PgOrgDestroy<B> {
   /// Finishes the PostgreSQL database teardown of one interrupted org drop.
   async fn finish_db_teardown(
     &self,
@@ -62,7 +63,7 @@ impl<B: KvClient> PgOrgDestroy<B> {
   }
 }
 
-impl<B: KvClient> OrgDestroySpi for PgOrgDestroy<B> {
+impl<B: KvStore + Clone + 'static> OrgDestroySpi for PgOrgDestroy<B> {
   type Error = OrgDestroyError;
 
   async fn prepare_org_destroy(
@@ -85,12 +86,12 @@ impl<B: KvClient> OrgDestroySpi for PgOrgDestroy<B> {
 }
 
 /// PostgreSQL retirement hook bound to one worker core.
-struct PgDbRetire<B: KvClient> {
+struct PgDbRetire<B: KvStore + Clone + 'static> {
   /// Worker engine used to drain sessions and drop one retired database.
   engine: Rc<EngineCtx<B>>,
 }
 
-impl<B: KvClient> DbRetireSpi for PgDbRetire<B> {
+impl<B: KvStore + Clone + 'static> DbRetireSpi for PgDbRetire<B> {
   type Error = DbRetireError;
 
   async fn prepare_db_retire(
@@ -127,7 +128,7 @@ impl<B: KvClient> DbRetireSpi for PgDbRetire<B> {
 /// complete handler set.
 pub(crate) fn install_pg_org_destroy<B>(engine: &Rc<EngineCtx<B>>) -> Result<EmbedOrgStore<B>>
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
 {
   let store = engine.org_store().map_err(Error::Engine)?;
   register_org_destroy_handler(

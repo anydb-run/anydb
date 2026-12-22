@@ -3,13 +3,13 @@
 use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget, biject64, unbiject64};
-use anydb_catalog::commit_mutation_li;
+use anydb_catalog::{CatalogMutation, commit_mutation_li};
 use anydb_index::{
   Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, decode_adjacency,
   encode_adjacency,
 };
-use anydb_kv::MutationEntry;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use hio::MockRuntime;
 use ihash::HashSet;
 
@@ -24,7 +24,7 @@ fn spec(index_id: u64) -> KvHnsw {
 
 /// Persists one mapping pair as an earlier writer would have left it.
 async fn seed_mapping(
-  index: &KvHnswIndex<MockTiKvClient>,
+  index: &KvHnswIndex<ScopedMemKvStore>,
   node: u64,
   handle: &Handle,
   budget: TimeoutBudget,
@@ -44,17 +44,14 @@ async fn seed_mapping(
   reverse_key.extend_from_slice(&raw);
   let mut value = vec![space];
   value.extend_from_slice(&raw);
-  let primary = handle_key.clone();
   let kv = index.backend().clone();
   commit_mutation_li(
     &kv,
     vec![
-      MutationEntry::put(&handle_key, &value),
-      MutationEntry::put(&reverse_key, &node.to_be_bytes()),
+      CatalogMutation::put(&handle_key, &value),
+      CatalogMutation::put(&reverse_key, &node.to_be_bytes()),
     ],
-    &primary,
     budget,
-    "test",
   )
   .await?;
   Ok(())
@@ -101,26 +98,26 @@ fn delta_varint_adjacency_stays_inline() -> TestResult {
 fn config_v4_and_state_v3_are_persisted() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(101);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 8)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 8)?;
     index
       .put_node(1, &[0.0, 1.0], &[], TimeoutBudget::empty())
       .await?;
     index.enqueue(1, TimeoutBudget::empty()).await?;
     assert_eq!(index.flush_delta(8, TimeoutBudget::empty()).await?, 1);
-    let ts = cluster.tso_one();
 
-    let meta = cluster
-      .get_value(&codec.pack_key(&spec.meta_key()?), ts)
+    let meta = kv
+      .get(&spec.meta_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing config row"))?;
     assert_eq!(meta.first(), Some(&4), "config row must be version 4");
     assert_eq!(meta.len(), 18, "config row without quant tag is 18 bytes");
 
-    let state = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), ts)
+    let state = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing state row"))?;
     assert_eq!(state.first(), Some(&3), "state row must be version 3");
     Ok::<(), Error>(())
@@ -152,9 +149,8 @@ fn level_assignment_is_frozen_splitmix64() {
 fn handle_mapping_round_trips_both_ways() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(102), VectorMetric::L2, 8)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80_u8, 0x00, 0x01, 0x2A]);
@@ -181,11 +177,10 @@ fn handle_mapping_round_trips_both_ways() -> TestResult {
 fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(103);
-    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     for node in 0..4_u64 {
       index
         .put_node(node, &[node as f32, 0.0], &[], TimeoutBudget::empty())
@@ -193,8 +188,9 @@ fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
       index.enqueue(node, TimeoutBudget::empty()).await?;
     }
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 4);
-    let before = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), cluster.tso_one())
+    let before = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing state row"))?;
     let before_epoch = u64::from_be_bytes(
       before
@@ -206,8 +202,9 @@ fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
 
     index.mark_tombstone(1, TimeoutBudget::empty()).await?;
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 1);
-    let after = cluster
-      .get_value(&codec.pack_key(&spec.state_key()?), cluster.tso_one())
+    let after = kv
+      .get(&spec.state_key()?, None, None)
+      .await?
       .ok_or(Error::CorruptEntry("missing state row"))?;
     let after_epoch = u64::from_be_bytes(
       after
@@ -233,12 +230,11 @@ fn delete_epoch_advances_and_hides_the_tombstoned_node() -> TestResult {
 fn merge_prunes_back_edges_in_batched_passes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(104);
     let mut index =
-      KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 64)?.with_hnsw_params(2, 4);
+      KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 64)?.with_hnsw_params(2, 4);
     for node in 0..8_u64 {
       index
         .put_node(node, &[node as f32, 0.0], &[], TimeoutBudget::empty())
@@ -247,10 +243,11 @@ fn merge_prunes_back_edges_in_batched_passes() -> TestResult {
     }
     assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 8);
 
-    let ts = cluster.tso_one();
     for node in 0..8_u64 {
       for level in 0..=4_u8 {
-        let Some(raw) = cluster.get_value(&codec.pack_key(&spec.adjacency_key(level, node)?), ts)
+        let Some(raw) = kv
+          .get(&spec.adjacency_key(level, node)?, None, None)
+          .await?
         else {
           continue;
         };

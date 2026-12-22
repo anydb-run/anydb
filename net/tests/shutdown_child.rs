@@ -3,7 +3,7 @@
 use std::{io, time::Duration};
 
 use anydb_net::Shutdown;
-use hio::time::timeout;
+use hio_exec::timeout;
 
 #[hio::test]
 async fn parent_trigger_fires_the_child() -> io::Result<()> {

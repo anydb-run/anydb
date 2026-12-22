@@ -1,6 +1,7 @@
 //! End-to-end sparse-selection pipeline over the columnar operators.
 
 use std::{cell::RefCell, env, error, fs, process, rc::Rc};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -29,12 +30,12 @@ fn row(value_li: &[i64]) -> DataRow {
   value_li.iter().map(|value| int(*value)).collect()
 }
 
-fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-async fn collect(exec: &mut PhysExec) -> Result<Vec<DataRow>, anydb_exec::Error> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+async fn collect(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, anydb_exec::Error> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -290,7 +291,7 @@ fn project_unnest_null_and_empty_array_emit_empty() -> TestResult {
       ],
       vec![SqlType::Int8, SqlType::Int4, SqlType::Int4],
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let chunk = exec
       .next_chunk(&mut ctx)
       .await?

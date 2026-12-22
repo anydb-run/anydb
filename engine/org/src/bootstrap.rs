@@ -7,17 +7,18 @@
 //! immediately.
 
 use anydb_base::{
-  AuthCredential, EngineKind, ExpBackoff, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget,
-  TimeoutCeiling, Tso,
+  AuthCredential, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
+  Tso,
 };
-use anydb_kv::KvClient;
-use hio::time::sleep;
+use anydb_kv_spi::KvStore;
+use hio_ctrl::ExpBackoff;
+use hio_exec::sleep;
 use hipstr::LocalHipStr;
 use ihash::hash64;
 
 use crate::{
-  EnabledEngineSet, EngineAllocation, Error, OrgMeta, OrgRole, OrgMetaRecorder, OrgSnapshot,
-  Result, TiKvOrgStore,
+  EnabledEngineSet, EngineAllocation, Error, OrgMeta, OrgMetaRecorder, OrgRole, OrgSnapshot,
+  OrgStore, Result,
 };
 
 /// Default deployment org name shared across protocol engines.
@@ -49,7 +50,7 @@ pub struct EngineBootstrapReq<'a> {
   pub engine: EngineKind,
   /// Default org routing name when the client omits an org prefix.
   pub org_name: &'a str,
-  /// TiKV API v2 keyspace identifier backing the engine's data keys.
+  /// Keyspace identifier backing the engine's data keys.
   pub keyspace_id: KeyspaceId,
   /// Initial login role name.
   pub role_name: &'a str,
@@ -135,8 +136,8 @@ pub fn seed_org_id(name: &str) -> OrgId {
 ///
 /// `RoleId(1)` is only a preference: an operator may already have used it for
 /// another role, so the probe walks a deterministic window from it upward.
-async fn default_role_id<B: KvClient + 'static, R: OrgMetaRecorder>(
-  store: &TiKvOrgStore<B, R>,
+async fn default_role_id<B: KvStore, R: OrgMetaRecorder>(
+  store: &OrgStore<B, R>,
   org_id: OrgId,
   engine: EngineKind,
   budget: TimeoutBudget,
@@ -170,8 +171,8 @@ async fn default_role_id<B: KvClient + 'static, R: OrgMetaRecorder>(
 }
 
 /// Performs one idempotent bootstrap pass without overwriting existing rows.
-async fn bootstrap_once<B: KvClient + 'static, R: OrgMetaRecorder>(
-  store: &TiKvOrgStore<B, R>,
+async fn bootstrap_once<B: KvStore, R: OrgMetaRecorder>(
+  store: &OrgStore<B, R>,
   req: &EngineBootstrapReq<'_>,
 ) -> Result<OrgId> {
   let budget = TimeoutBudget::empty();
@@ -241,8 +242,8 @@ async fn backoff(attempt: u32) {
 /// Returns the first fatal control-plane error, [`Error::Canceled`] once
 /// `is_stopped` returns `true`, or the last retryable error when the attempt
 /// budget ends.
-pub async fn bootstrap_default_engine<B: KvClient + 'static, R: OrgMetaRecorder>(
-  store: &TiKvOrgStore<B, R>,
+pub async fn bootstrap_default_engine<B: KvStore, R: OrgMetaRecorder>(
+  store: &OrgStore<B, R>,
   req: &EngineBootstrapReq<'_>,
   is_stopped: impl Fn() -> bool,
 ) -> Result<OrgId> {

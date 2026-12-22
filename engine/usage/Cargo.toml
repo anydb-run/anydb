@@ -25,6 +25,10 @@ workspace = true
 workspace = true
 
 [dependencies]
+hio.workspace = true
+hio_chan = { version = "0.2.2", features = ["rt"] }
+hio_exec = "0.2.3"
+hlc_clock.workspace = true
 ihash.workspace = true
 itoa.workspace = true
 thiserror.workspace = true
@@ -39,26 +43,16 @@ workspace = true
 workspace = true
 default-features = false
 
-[dependencies.anydb_kv]
-workspace = true
-
-[dependencies.anydb_kv_proto]
+[dependencies.anydb_kv_spi]
 workspace = true
 
 [dependencies.anydb_tuple]
 workspace = true
 
-[dependencies.hio]
-workspace = true
-features = ["chan", "sync"]
-
 [dependencies.hio_sync]
 workspace = true
 
 [dependencies.zerocopy]
-workspace = true
-
-[dev-dependencies.anydb_kv]
 workspace = true
 
 [dev-dependencies.anydb_kv_mock]

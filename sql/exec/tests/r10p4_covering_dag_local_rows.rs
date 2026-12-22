@@ -1,5 +1,5 @@
-//! Covering DAG scans must keep draining uncommitted local index writes after
-//! the remote index stream reaches EOF.
+//! Covering scans must drain both committed snapshot rows and uncommitted
+//! local index writes in key order.
 
 use core::num::NonZeroU32;
 use std::{error, rc::Rc};
@@ -13,16 +13,16 @@ use anydb_catalog::{
   ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
-use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv::{CoprClient, CoprValue};
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
+use anydb_index::Handle;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ir::CoveringScanPlan,
   opt::index::{CoveringCheck, build_covering_scan_plan},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -72,20 +72,15 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
 
 fn insert_row(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   id: i64,
   k: i64,
 ) -> Result<(), Box<dyn error::Error>> {
@@ -115,25 +110,9 @@ fn covering_plan(
   .ok_or_else(|| "expected covering plan".into())
 }
 
-fn copr_row(
-  spec: &IndexSpec,
-  id: i64,
-  k: i64,
-) -> Result<CoprRow, Box<dyn error::Error>> {
-  let idx_row = Row::new()
-    .with_field(ColId::new(1), OwnedDatum::Int8(id))
-    .with_field(ColId::new(2), OwnedDatum::Int8(k));
-  let entry = spec
-    .entry(&idx_row, &Handle::Int(id))?
-    .ok_or("missing entry")?;
-  Ok(CoprRow::new(
-    entry.key,
-    vec![CoprValue::Int(k), CoprValue::Int(id)],
-  ))
-}
-
-async fn collect_keys(exec: &mut PhysExec<MockTiKvClient>) -> ExecResult<Vec<i64>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+async fn collect_keys(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<i64>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     for row in chunk.row_iter() {
@@ -146,13 +125,10 @@ async fn collect_keys(exec: &mut PhysExec<MockTiKvClient>) -> ExecResult<Vec<i64
 }
 
 async fn run_scan(
-  cluster: &MockCluster,
   meta: &TableMeta,
-  txn: SqlTxn<MockTiKvClient>,
+  txn: SqlTxn<ScopedMemKvStore>,
 ) -> Result<Vec<i64>, Box<dyn error::Error>> {
   let idx = meta.index_li[0].clone();
-  let codec = cluster.codec("anydb")?;
-  let copr = Rc::new(CoprClient::new(MockTiKvClient::new(cluster.clone(), codec)));
   let proj = vec![ColId::new(2)];
   let plan = covering_plan(meta, &proj)?;
   let exec = IndexLookUpExec::from_index(
@@ -162,25 +138,23 @@ async fn run_scan(
     proj,
     vec![SqlType::Int8],
   )?
-  .with_copr(copr)
   .with_covering(plan);
   let mut phys = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
   Ok(collect_keys(&mut phys).await?)
 }
 
 #[test]
-fn r10p4_covering_dag_drains_local_rows_after_empty_remote_stream() -> TestResult {
+fn r10p4_covering_drains_local_rows_over_empty_snapshot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
-    cluster.seed_table(1024, Vec::new());
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for id in 1..=1500 {
       insert_row(&store, &mut txn, id, id)?;
     }
-    let got = run_scan(&cluster, &meta, txn).await?;
+    let got = run_scan(&meta, txn).await?;
     let expected: Vec<i64> = (1..=1500).collect();
     assert_eq!(got, expected);
     Ok::<(), Box<dyn error::Error>>(())
@@ -189,29 +163,23 @@ fn r10p4_covering_dag_drains_local_rows_after_empty_remote_stream() -> TestResul
 }
 
 #[test]
-fn r10p4_covering_dag_merges_remote_and_local_rows_after_stream_eof() -> TestResult {
+fn r10p4_covering_merges_committed_and_local_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
-    let idx = meta.index_li[0].clone();
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      &idx,
-      None,
-      None,
-    )?;
-    let copr_row_li = (1..=500)
-      .map(|k| copr_row(&spec, 10000 + k, k))
-      .collect::<Result<Vec<_>, _>>()?;
-    cluster.seed_table(1024, copr_row_li);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let mut writer = begin(&cluster).await?;
+    for k in 1..=500 {
+      insert_row(&store, &mut writer, 10000 + k, k)?;
+    }
+    writer.commit().await?;
+
     let mut txn = begin(&cluster).await?;
     for id in 501..=2000 {
       insert_row(&store, &mut txn, id, id)?;
     }
-    let got = run_scan(&cluster, &meta, txn).await?;
+    let got = run_scan(&meta, txn).await?;
     let expected: Vec<i64> = (1..=2000).collect();
     assert_eq!(got, expected);
     Ok::<(), Box<dyn error::Error>>(())

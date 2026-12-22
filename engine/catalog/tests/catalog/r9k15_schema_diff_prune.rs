@@ -9,17 +9,14 @@ use anydb_catalog::{
   Catalog, NodeLease, SchemaDiff, SchemaDiffKind, SchemaVer, node_lease_key, schema_diff_key,
   schema_ver_key,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type RawPair = (Vec<u8>, Vec<u8>);
 
-fn catalog(cluster: &MockCluster) -> TestResult<Catalog<MockTiKvClient>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &MockKvCluster) -> TestResult<Catalog<ScopedMemKvStore>> {
+  Ok(Catalog::new(cluster.scoped_by_name("anydb")?)?)
 }
 
 fn lease(node: u64, applied_control_ts: u64, expire_ts_ms: u64) -> TestResult<NodeLease> {
@@ -53,7 +50,7 @@ fn ver_li(catalog_diffs: &[SchemaDiff]) -> Vec<u64> {
 
 /// Seeds the latest per-database schema version and its publish snapshot TSO.
 async fn seed_ver(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<ScopedMemKvStore>,
   org: u64,
   db: u64,
   version: u64,
@@ -76,7 +73,7 @@ async fn seed_ver(
 #[test]
 fn truncates_history_below_database_publish_bound() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut pair_li = Vec::new();
@@ -108,7 +105,7 @@ fn truncates_history_below_database_publish_bound() -> TestResult {
 #[test]
 fn no_live_node_or_zero_watermark_keeps_history() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let pair_li = vec![diff(1, 2, 1)?, diff(1, 2, 2)?];
@@ -144,7 +141,7 @@ fn no_live_node_or_zero_watermark_keeps_history() -> TestResult {
 #[test]
 fn truncates_diff_history_across_bounded_pages() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let total = 520_u64;
@@ -171,7 +168,7 @@ fn truncates_diff_history_across_bounded_pages() -> TestResult {
 #[test]
 fn high_version_database_prune_preserves_peer_database_history() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut pair_li = Vec::new();

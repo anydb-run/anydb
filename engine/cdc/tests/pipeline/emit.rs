@@ -5,29 +5,26 @@ use std::error;
 use anydb_base::{EngineKind, Error as AnydbBaseError, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_cdc::{CdcPipeline, Error, PipelineCfg};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
-use anydb_kv::TxnCfg;
-use anydb_kv_mock::{MockCluster, begin_mock};
+use anydb_kv_spi::{KvStore, KvTxn};
 use hio::MockRuntime;
 use hio_sync::AbortToken;
 
 use super::{
   CollectSink, EmptySource, TestResult,
-  support::{commit_put, row_key},
+  support::{commit_put, commit_tso, default_store, row_key},
 };
 
 #[test]
 fn emit_forwards_ordered_logical_batch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let (_cluster, store) = default_store();
     let local = row_key(b"emit-local");
-    commit_put(&cluster, &local, b"v", 0).await?;
-    commit_put(&cluster, &row_key(b"emit-replica"), b"ignored", 3).await?;
+    commit_put(&store, &local, b"v").await?;
 
     let mut pipeline = CdcPipeline::new(
-      cluster.clone(),
-      codec,
+      store.clone(),
+      store.codec().clone(),
       PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
     );
     let mut sink = CollectSink {
@@ -141,22 +138,15 @@ impl ReplSinkSpi for AckSink {
 fn a_single_frame_above_the_spill_cap_is_streamed() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let mut txn = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
+    let (_cluster, store) = default_store();
+    let mut txn = store.begin(None).await?;
     for idx in 0..5_u8 {
-      txn.put(&row_key(&[idx]), b"v")?;
+      txn.put(row_key(&[idx]), b"v".to_vec())?;
     }
-    let commit_ts = txn.commit().await?.commit_ts;
+    let commit_ts = commit_tso(txn.commit(None).await?.commit_ts);
     let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
     cfg.batch_max = 2;
-    let mut pipeline = CdcPipeline::new(cluster.clone(), codec, cfg);
+    let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);
 
     let first = pipeline.poll().await?;
     assert_eq!(first.len(), 2);
@@ -166,7 +156,7 @@ fn a_single_frame_above_the_spill_cap_is_streamed() -> TestResult {
     assert_eq!(second.resolved_ts, Tso::ZERO);
     let third = pipeline.poll().await?;
     assert_eq!(third.len(), 1);
-    assert_eq!(third.resolved_ts, Tso::new(commit_ts));
+    assert_eq!(third.resolved_ts, commit_ts);
     assert!(pipeline.poll().await?.is_empty());
     assert_eq!(pipeline.spill_cnt(), 0);
     Ok::<(), Box<dyn error::Error>>(())
@@ -178,14 +168,13 @@ fn a_single_frame_above_the_spill_cap_is_streamed() -> TestResult {
 fn a_frame_above_the_spill_cap_makes_progress_every_poll() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let (_cluster, store) = default_store();
     for idx in 0..3_u8 {
-      commit_put(&cluster, &row_key(&[idx]), b"v", 0).await?;
+      commit_put(&store, &row_key(&[idx]), b"v").await?;
     }
     let mut cfg = PipelineCfg::new(EngineKind::Pg, Tso::ZERO);
     cfg.batch_max = 1;
-    let mut pipeline = CdcPipeline::new(cluster.clone(), codec, cfg);
+    let mut pipeline = CdcPipeline::new(store.clone(), store.codec().clone(), cfg);
     let mut emitted = 0_usize;
     let mut prev_ts = Tso::ZERO;
     loop {
@@ -208,10 +197,9 @@ fn a_frame_above_the_spill_cap_makes_progress_every_poll() -> TestResult {
 fn emit_rejects_a_control_plane_slot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let (_cluster, store) = default_store();
     let cfg = PipelineCfg::for_slot(KeyspaceSlot::Sys, Tso::ZERO);
-    let mut pipeline = CdcPipeline::new(EmptySource, codec, cfg);
+    let mut pipeline = CdcPipeline::new(EmptySource, store.codec().clone(), cfg);
     assert_eq!(pipeline.engine(), None);
     let mut sink = CollectSink {
       key_li: Vec::new(),
@@ -230,11 +218,10 @@ fn emit_rejects_a_control_plane_slot() -> TestResult {
 fn emit_rejects_a_sink_of_another_engine() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let (_cluster, store) = default_store();
     let mut pipeline = CdcPipeline::new(
       EmptySource,
-      codec,
+      store.codec().clone(),
       PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
     );
     let abort = pipeline.abort_token();
@@ -256,12 +243,11 @@ fn emit_rejects_a_sink_of_another_engine() -> TestResult {
 fn emitted_frame_borrows_only_the_sink() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    commit_put(&cluster, &row_key(b"first"), b"1", 0).await?;
+    let (_cluster, store) = default_store();
+    commit_put(&store, &row_key(b"first"), b"1").await?;
     let mut pipeline = CdcPipeline::new(
-      cluster.clone(),
-      codec,
+      store.clone(),
+      store.codec().clone(),
       PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
     );
     let mut sink_a = BorrowSink {
@@ -274,9 +260,8 @@ fn emitted_frame_borrows_only_the_sink() -> TestResult {
       .emit(&mut sink_a, TimeoutBudget::empty())
       .await?
       .ok_or("first frame")?;
-    // The pipeline is free again even though `frame_a` still borrows `sink_a`.
     let _ = pipeline.resolved_ts();
-    commit_put(&cluster, &row_key(b"second"), b"2", 0).await?;
+    commit_put(&store, &row_key(b"second"), b"2").await?;
     let (_, frame_b) = pipeline
       .emit(&mut sink_b, TimeoutBudget::empty())
       .await?
@@ -292,12 +277,11 @@ fn emitted_frame_borrows_only_the_sink() -> TestResult {
 fn emitted_watermark_is_acknowledged_to_the_sink() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    commit_put(&cluster, &row_key(b"ack"), b"v", 0).await?;
+    let (_cluster, store) = default_store();
+    commit_put(&store, &row_key(b"ack"), b"v").await?;
     let mut pipeline = CdcPipeline::new(
-      cluster.clone(),
-      codec,
+      store.clone(),
+      store.codec().clone(),
       PipelineCfg::new(EngineKind::Pg, Tso::ZERO),
     );
     let mut sink = AckSink { confirmed: None };

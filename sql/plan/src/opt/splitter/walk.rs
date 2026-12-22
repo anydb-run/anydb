@@ -92,13 +92,11 @@ fn apply_limit(
 /// coordinator boundary.
 fn promote_to_root(cop: CopTask) -> Box<RootTask> {
   let scan_id = Some(cop.scan_id);
-  let scan_col_cnt = cop.scan_col_cnt;
   let tier_policy = cop.tier_policy;
   let out_ty_li = cop.out_ty_li.clone();
   Box::new(RootTask {
     cop: Some(cop),
     scan_id,
-    scan_col_cnt,
     tier_policy,
     out_ty_li,
     ..RootTask::default()
@@ -111,7 +109,6 @@ fn barrier_from_cop(cop: CopTask) -> Box<RootTask> {
   Box::new(RootTask {
     scan: cop.scan,
     scan_id: Some(cop.scan_id),
-    scan_col_cnt: cop.scan_col_cnt,
     tier_policy: cop.tier_policy,
     scan_filter_li: cop.filter_li,
     rls_filter_li: cop.rls_filter_li,
@@ -203,7 +200,7 @@ fn has_set_returning(plan: &PlanRef<'_>, root: ExprId) -> bool {
   false
 }
 
-impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
+impl<'a, D: SqlDialect> PushdownSplitter<'a, D> {
   /// Single-pass post-order walk producing the final [`Task`] rooted at `id`.
   pub(crate) fn walk_task(
     &self,
@@ -334,12 +331,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         rls_filter_li.push(filter);
       }
     }
-    let scan_col_cnt = scan.col_li.end.saturating_sub(scan.col_li.start);
     if is_barrier {
       return Task::Root(Box::new(RootTask {
         scan: ScanPick::Base(Box::new(scan.clone())),
         scan_id: Some(id),
-        scan_col_cnt,
         tier_policy: Some(scan.tier_policy),
         scan_filter_li: filter_li,
         rls_filter_li,
@@ -351,7 +346,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       scan: ScanPick::Base(Box::new(scan.clone())),
       scan_id: id,
       key_slot: scan.key_slot,
-      scan_col_cnt,
       tier_policy: Some(scan.tier_policy),
       filter_li,
       rls_filter_li,
@@ -377,7 +371,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       scan: ScanPick::Index(Box::new(scan.clone())),
       scan_id: id,
       key_slot: scan.key_slot,
-      scan_col_cnt: scan.col_li.end.saturating_sub(scan.col_li.start),
       tier_policy: Some(scan.tier_policy),
       filter_li,
       rls_filter_li,

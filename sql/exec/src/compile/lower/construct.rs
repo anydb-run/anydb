@@ -2,7 +2,7 @@
 
 use anydb_plan::opt::limit_pushdown::{has_pushdown_candidate, push_limit_down};
 
-impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvStore> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
 {
@@ -37,7 +37,7 @@ where
       effect: None,
       spill_dir: None,
       spill_work_mem: 0,
-      dag_stat: None,
+      scan_stat: None,
       sequence_state: None,
       prebuilt_leaf: HashMap::default(),
       reorder_report: None,
@@ -98,9 +98,9 @@ where
     self
   }
 
-  /// Attaches the shared DAG runtime counter sink.
-  pub fn with_dag_stat(mut self, dag_stat: Rc<RefCell<DagRuntimeStat>>) -> Self {
-    self.dag_stat = Some(dag_stat);
+  /// Attaches the shared scan runtime counter sink.
+  pub fn with_scan_stat(mut self, scan_stat: Rc<RefCell<ScanRuntimeStat>>) -> Self {
+    self.scan_stat = Some(scan_stat);
     self
   }
 
@@ -128,10 +128,10 @@ where
     self.spill_work_mem
   }
 
-  /// Shared DAG runtime counter sink.
+  /// Shared scan runtime counter sink.
   #[inline]
-  pub fn dag_stat(&self) -> Option<&Rc<RefCell<DagRuntimeStat>>> {
-    self.dag_stat.as_ref()
+  pub fn scan_stat(&self) -> Option<&Rc<RefCell<ScanRuntimeStat>>> {
+    self.scan_stat.as_ref()
   }
 
   /// Effective spill threshold, falling back to one operator default.
@@ -192,7 +192,7 @@ where
       effect: shared.effect,
       spill_dir: shared.spill.dir,
       spill_work_mem: shared.spill.work_mem,
-      dag_stat: shared.spill.dag_stat,
+      scan_stat: shared.spill.scan_stat,
       sequence_state: shared.sequence_state,
       prebuilt_leaf: HashMap::default(),
       reorder_report: shared.reorder_report,
@@ -227,7 +227,7 @@ where
       effect: shared.effect,
       spill_dir: shared.spill.dir,
       spill_work_mem: shared.spill.work_mem,
-      dag_stat: shared.spill.dag_stat,
+      scan_stat: shared.spill.scan_stat,
       sequence_state: shared.sequence_state,
       prebuilt_leaf: HashMap::default(),
       reorder_report: shared.reorder_report,

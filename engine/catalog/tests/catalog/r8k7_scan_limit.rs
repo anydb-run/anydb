@@ -2,19 +2,22 @@
 
 use std::error::Error;
 
-use anydb_base::{TimeoutBudget, strinc};
+use anydb_base::{TimeoutBudget, Tso, strinc};
 use anydb_catalog::{CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, RawPair};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_spi::{KvStore, KvTxn};
 use hio::MockRuntime;
+
+use super::support::{TestCluster, TestStore};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-fn catalog(cluster: &MockCluster) -> TestResult<Catalog<MockTiKvClient>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &TestCluster) -> TestResult<Catalog<TestStore>> {
+  Ok(Catalog::new(cluster.store()?)?)
+}
+
+async fn next_ts(catalog: &Catalog<TestStore>) -> TestResult<u64> {
+  let ts = catalog.backend().begin(None).await?.start_ts();
+  Ok(Tso::compose(ts.physical_ms, u64::from(ts.logical))?.get())
 }
 
 fn row(idx: usize, val_byte: usize) -> RawPair {
@@ -22,7 +25,7 @@ fn row(idx: usize, val_byte: usize) -> RawPair {
 }
 
 async fn seed_rows(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<TestStore>,
   cnt: usize,
   val_byte: usize,
 ) -> TestResult<()> {
@@ -36,7 +39,7 @@ async fn seed_rows(
   Ok(())
 }
 
-async fn collect_all(catalog: &Catalog<MockTiKvClient>, ts: u64) -> TestResult<Vec<RawPair>> {
+async fn collect_all(catalog: &Catalog<TestStore>, ts: u64) -> TestResult<Vec<RawPair>> {
   let begin = b"r8k7/".to_vec();
   let end = strinc(&begin).ok_or("prefix end")?;
   let mut cursor = begin;
@@ -63,17 +66,17 @@ async fn collect_all(catalog: &Catalog<MockTiKvClient>, ts: u64) -> TestResult<V
 #[test]
 fn r8k7_catalog_pages_bound_rows_bytes_and_keep_fixed_snapshot() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
     seed_rows(&catalog, 600, 1_024).await?;
-    let ts = catalog.backend().tso().await?;
+    let ts = next_ts(&catalog).await?;
     let full = collect_all(&catalog, ts).await?;
     assert_eq!(full.len(), 600);
     let limit_li = cluster.scan_limit_li();
     assert!(
       limit_li
         .iter()
-        .all(|limit| *limit > 0 && *limit <= CATALOG_SCAN_PAGE_ROW_MAX),
+        .all(|limit| *limit > 0 && *limit <= CATALOG_SCAN_PAGE_ROW_MAX as usize),
       "every page request must stay within the row cap: {limit_li:?}"
     );
     assert!(
@@ -83,7 +86,7 @@ fn r8k7_catalog_pages_bound_rows_bytes_and_keep_fixed_snapshot() -> TestResult {
 
     let begin = b"r8k7/".to_vec();
     let end = strinc(&begin).ok_or("prefix end")?;
-    let snapshot_ts = catalog.backend().tso().await?;
+    let snapshot_ts = next_ts(&catalog).await?;
     let (first_page, next) = catalog
       .scan_page_at(
         begin,
@@ -126,7 +129,7 @@ fn r8k7_catalog_pages_bound_rows_bytes_and_keep_fixed_snapshot() -> TestResult {
 }
 
 async fn collect_from(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<TestStore>,
   mut cursor: Vec<u8>,
   end: Vec<u8>,
   ts: u64,
@@ -154,9 +157,9 @@ async fn collect_from(
 #[test]
 fn r8k7_catalog_empty_range_issues_one_bounded_page() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let catalog = catalog(&cluster)?;
-    let ts = catalog.backend().tso().await?;
+    let ts = next_ts(&catalog).await?;
     let begin = b"r8k7/empty".to_vec();
     let end = strinc(&begin).ok_or("prefix end")?;
     let (pair_li, next) = catalog
@@ -166,7 +169,7 @@ fn r8k7_catalog_empty_range_issues_one_bounded_page() -> TestResult {
     assert!(next.is_none());
     let limit_li = cluster.scan_limit_li();
     assert_eq!(limit_li.len(), 1);
-    assert!(limit_li[0] <= CATALOG_SCAN_PAGE_ROW_MAX);
+    assert!(limit_li[0] <= CATALOG_SCAN_PAGE_ROW_MAX as usize);
     Ok(())
   })
 }

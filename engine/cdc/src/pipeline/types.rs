@@ -26,7 +26,7 @@ pub struct PipelineCfg {
   pub start_ts: Tso,
   /// Whether writes tagged by an inbound replica are suppressed.
   pub filter_loop: bool,
-  /// Whether previous values are requested from TiKV.
+  /// Whether previous values are requested when supported by the backend.
   pub old_value: bool,
   /// Maximum changes per emitted batch.
   pub batch_max: usize,
@@ -92,7 +92,7 @@ pub struct CdcChange {
   pub key: Vec<u8>,
   /// After-image for a put, absent for a delete.
   pub value: Option<Vec<u8>>,
-  /// Before-image when TiKV or the fallback lookup supplied one.
+  /// Before-image when supplied by the source.
   pub old_value: Option<Vec<u8>>,
   /// Transaction start timestamp.
   pub start_ts: Tso,

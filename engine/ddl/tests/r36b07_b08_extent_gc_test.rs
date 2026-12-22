@@ -3,32 +3,37 @@
 //! non-grid extents and `GcPrefix::Sql` secondary index sub-ranges).
 
 use core::error;
+use std::time::Instant;
 
-use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyspaceSlot, NodeId, OrgId, PhysExtent, RoleId,
+  ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, NodeId, OrgId, PhysExtent, RoleId,
   SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, DatabaseMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, GcLease, IndexMeta,
-  ReplicaIdentity, TableMeta, advisory_owner_raw, db_key, gc_lease_key, schema_key,
+  Catalog, CatalogMutation, ColumnMeta, DatabaseMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID,
+  GcLease, IndexMeta, ReplicaIdentity, TableMeta, advisory_owner_raw, commit_mutation_li, db_key,
+  gc_lease_key, schema_key,
 };
+use anydb_cdc::hlc_to_tso;
 use anydb_ddl::{
-  DEFAULT_DDL_SHARD_CNT, DdlExecutor, GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcQueue, GcRoute,
-  GcTask, validate_range,
+  DEFAULT_DDL_SHARD_CNT, DdlExecutor, GC_LIFE_TIME_MS, GcAdvance, GcBound, GcDrain,
+  GcLeaseStamp, GcQueue, GcRoute, GcTask, SafePointPlane, SafePointSet, validate_range,
 };
-use anydb_kv::{GcCoordinator, GcLeaseStamp, MutationEntry};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
+use hlc_clock::HlcTs;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
 const ORG_ID: OrgId = OrgId::new(1);
 const DB_ID: DatabaseId = DatabaseId::new(2);
 const SCHEMA_ID: SchemaId = SchemaId::new(3);
+const BASE_CLOCK_MS: u64 = 1_000_000;
 
 fn user_table(table_id: u64, phys_table_id: i64) -> TableMeta {
   TableMeta {
@@ -62,30 +67,35 @@ fn user_table(table_id: u64, phys_table_id: i64) -> TableMeta {
   }
 }
 
+async fn tso_at(store: &ScopedMemKvStore, offset_ms: u64) -> TestResult<u64> {
+  let txn = store.begin(None).await?;
+  let ts = txn.start_ts();
+  let _ = txn.rollback().await;
+  let shifted = HlcTs::new(ts.physical_ms.saturating_add(offset_ms), ts.logical);
+  Ok(hlc_to_tso(shifted)?.get())
+}
+
 async fn install_lease(
-  client: &MockTiKvClient,
-  cluster: &MockCluster,
+  client: &ScopedMemKvStore,
   budget: TimeoutBudget,
 ) -> Result<GcLeaseStamp, Box<dyn error::Error>> {
   let node_id = NodeId::new(1).ok_or("invalid node id")?;
   let owner = advisory_owner_raw(node_id, 0);
-  let _ts = cluster.tso_one();
-  let key = gc_lease_key(client.keyspace().id().get());
+  let keyspace_id = client.codec().id().get();
+  let key = gc_lease_key(keyspace_id);
   let lease = GcLease {
     owner_id: owner,
     lease_epoch: 1,
     expire_ts_ms: u64::MAX,
   };
-  anydb_catalog::commit_mutation_li(
+  commit_mutation_li(
     client,
-    vec![MutationEntry::put(&key, &lease.encode())],
-    &key,
+    vec![CatalogMutation::put(&key, &lease.encode())],
     budget,
-    "test",
   )
   .await?;
   Ok(GcLeaseStamp {
-    keyspace_id: client.keyspace().id().get(),
+    keyspace_id,
     owner_id: owner.get(),
     lease_epoch: lease.lease_epoch,
   })
@@ -95,10 +105,11 @@ async fn install_lease(
 fn r36b07_truncate_uses_engine_backend_not_sys_backend_on_split_keyspaces() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("anydb_pg");
-    let sys_client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let data_client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb_pg")?);
+    let cluster = MockKvCluster::new();
+    let sys_codec = cluster.codec("anydb")?;
+    let data_codec = cluster.register_keyspace("anydb_pg")?;
+    let sys_client = cluster.scoped(sys_codec.clone());
+    let data_client = cluster.scoped(data_codec.clone());
     let budget = TimeoutBudget::empty();
 
     let data_catalog = Catalog::new(data_client.clone())?;
@@ -124,7 +135,11 @@ fn r36b07_truncate_uses_engine_backend_not_sys_backend_on_split_keyspaces() -> T
       .register_database(ORG_ID, &db_meta, None, budget)
       .await?;
     data_catalog
-      .put_raw(&schema_key(ORG_ID.get(), DB_ID.get(), SCHEMA_ID.get()), b"s", budget)
+      .put_raw(
+        &schema_key(ORG_ID.get(), DB_ID.get(), SCHEMA_ID.get()),
+        b"s",
+        budget,
+      )
       .await?;
     let sys_catalog = Catalog::new(sys_client.clone())?;
     assert!(
@@ -136,8 +151,10 @@ fn r36b07_truncate_uses_engine_backend_not_sys_backend_on_split_keyspaces() -> T
 
     let meta = user_table(10, first_phys);
     let executor = DdlExecutor::new(data_client.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_keyspace(data_codec)
       .with_sys_backend(sys_client.clone())?
-      .with_keyspace_slot(KeyspaceSlot::Engine(anydb_base::EngineKind::Pg));
+      .with_sys_keyspace(sys_codec)
+      .with_keyspace_slot(KeyspaceSlot::Engine(EngineKind::Pg));
     executor.create_table(&meta, budget).await?;
     let outcome = executor.truncate_table(&meta, budget).await?;
     assert_ne!(outcome.new_phys_table_id, Some(meta.phys_table_id));
@@ -150,9 +167,11 @@ fn r36b07_truncate_uses_engine_backend_not_sys_backend_on_split_keyspaces() -> T
 fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let client = cluster.scoped(codec.clone());
+    let safe_points = SafePointSet::new();
+    safe_points.register(codec.id().get());
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new();
 
@@ -161,17 +180,17 @@ fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestRes
     let phys_id = FIRST_USER_PHYS_TABLE_ID + 5;
     let idx_range = index_range(phys_id, 7).to_kv_bounds();
     let mut idx_task = GcTask::new(100, ORG_ID.get(), 1, phys_id, vec![idx_range]);
-    idx_task.drop_ts = cluster.tso_one();
+    idx_task.drop_ts = tso_at(&client, BASE_CLOCK_MS).await?;
     idx_task.stamp_keyspace(&codec, KeyspaceSlot::Sys);
     let queue = GcQueue::new();
-    queue.persist(&client, &idx_task, budget).await?;
+    queue.persist(&codec, &client, &idx_task, budget).await?;
 
     // Verify concurrent / alternating `next_phys_extent` calls produce legal
     // extents even when offset from any fixed modulo grid, and `enqueue_phys_extent_li`
     // queues `GcPrefix::SqlExtent` tasks that pass `validate_range`,
-    // `KeyspaceCodec::validate_unsafe_destroy_range`, and `drain`.
-    let alloc_a = SysIdAllocator::new(TiKvAutoIdStore::new(client.clone()), AutoIdCfg::default())?;
-    let alloc_b = SysIdAllocator::new(TiKvAutoIdStore::new(client.clone()), AutoIdCfg::default())?;
+    // `KeyspaceCodec::validate_physical_range`, and `drain`.
+    let alloc_a = SysIdAllocator::new(KvAutoIdStore::new(client.clone()), AutoIdCfg::default())?;
+    let alloc_b = SysIdAllocator::new(KvAutoIdStore::new(client.clone()), AutoIdCfg::default())?;
     let ext1 = alloc_a.next_phys_extent(0, budget).await?;
     let ext2 = alloc_b.next_phys_extent(0, budget).await?;
     let ext3 = alloc_a.next_phys_extent(0, budget).await?;
@@ -180,29 +199,25 @@ fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestRes
     assert_eq!(ext3.len(), 1_024);
 
     // Explicitly verify a non-grid-aligned extent of valid size 256 passes both
-    // `validate_range` and `validate_unsafe_destroy_range`.
-    let shifted = PhysExtent::new(FIRST_USER_PHYS_TABLE_ID + 13, FIRST_USER_PHYS_TABLE_ID + 13 + 256)?;
+    // `validate_range` and `validate_physical_range`.
+    let shifted =
+      PhysExtent::new(FIRST_USER_PHYS_TABLE_ID + 13, FIRST_USER_PHYS_TABLE_ID + 13 + 256)?;
     let (s, e) = anydb_ddl::extent_range(shifted.start_phys_id, shifted.end_phys_id);
     validate_range(&s, &e, FIRST_USER_PHYS_TABLE_ID)?;
-    codec.validate_unsafe_destroy_range(
-      &codec.pack_key(&s),
-      &codec.pack_key(&e),
-      FIRST_USER_PHYS_TABLE_ID,
-    )?;
+    let (ps, pe) = codec.pack_range(&s, &e);
+    codec.validate_physical_range(&ps, &pe)?;
 
-    // Invalid extent lengths must still be rejected by both guards.
+    // Invalid extent lengths and out-of-keyspace bounds must still be rejected.
     let (bad_s, bad_e) =
       anydb_ddl::extent_range(FIRST_USER_PHYS_TABLE_ID, FIRST_USER_PHYS_TABLE_ID + 100);
     assert!(validate_range(&bad_s, &bad_e, FIRST_USER_PHYS_TABLE_ID).is_err());
+    let (bad_ps, bad_pe) = codec.pack_range(&bad_s, &bad_e);
     assert!(
       codec
-        .validate_unsafe_destroy_range(
-          &codec.pack_key(&bad_s),
-          &codec.pack_key(&bad_e),
-          FIRST_USER_PHYS_TABLE_ID,
-        )
+        .validate_physical_range(codec.end_key(), &bad_pe)
         .is_err()
     );
+    assert!(codec.validate_physical_range(&bad_ps, &bad_ps).is_err());
 
     let mut executor = DdlExecutor::new(client.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     let queued = executor
@@ -210,22 +225,30 @@ fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestRes
       .await?;
     assert_eq!(queued.len(), 4);
 
-    let stamp = install_lease(&client, &cluster, budget).await?;
-    cluster.advance_physical_ms(GC_LIFE_TIME_MS + 5_000);
-    let now_ts = cluster.tso_one();
-    let coordinator = GcCoordinator::new(&codec, 0);
-    let mut bound = coordinator
-      .advance(&cluster, now_ts, 600, budget, Some(&abort.token()))
-      .await?;
-    bound.gc_safe_point = cluster.advance_gc_safe_point(codec.id().get(), bound.txn_safe_point)?;
+    let stamp = install_lease(&client, budget).await?;
+    let now_ts = tso_at(&client, BASE_CLOCK_MS + GC_LIFE_TIME_MS + 5_000).await?;
+    let adv = GcAdvance {
+      stamp,
+      candidate: now_ts,
+      ttl: 600,
+    };
+    let target = adv.safe_point(now_ts, None);
+    let now = Instant::now();
+    let txn_safe_point = safe_points.advance_txn_safe_point(codec.id().get(), target, now)?;
+    let gc_safe_point =
+      safe_points.advance_gc_safe_point(codec.id().get(), txn_safe_point, now)?;
+    let bound = GcBound {
+      txn_safe_point,
+      gc_safe_point,
+    };
     let gc = executor.gc_mut();
     let drained = gc
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &safe_points,
         },
-        &coordinator,
+        &codec,
         &client,
         bound,
         GcDrain {
@@ -240,11 +263,6 @@ fn r36b08_drop_index_subrange_and_offset_phys_extents_drain_cleanly() -> TestRes
       gc.pending_li(&client, budget).await?.is_empty(),
       "neither DROP INDEX nor non-grid extent tasks may enter quarantine"
     );
-    let _ = GcAdvance {
-      stamp,
-      candidate: now_ts,
-      ttl: 600,
-    };
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

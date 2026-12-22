@@ -1,10 +1,11 @@
 use core::mem::size_of;
 
 use anydb_kv_format::{
-  BlockBuilder, BloomFilter, DataBlock, EntryKind, FOOTER_LEN, FormatErr, MIN_BLOCK_SIZE, Manifest,
-  SstBuilder, SstFooter, SstIndex, SstMeta, WalOp, WalRecord, decode_manifest, decode_wal_stream,
-  encode_manifest, encode_wal_frame,
+  BlockBuilder, DataBlock, EntryKind, FOOTER_LEN, FORMAT_VER, FormatErr, MIN_BLOCK_SIZE, Manifest,
+  SstBuilder, SstFilter, SstFooter, SstIndex, SstMeta, WAL_MAGIC, WalOp, WalRecord,
+  decode_manifest, decode_wal_stream, encode_manifest, encode_wal_frame,
 };
+use crc32fast::hash as crc32;
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 struct ManifestV2 {
@@ -29,10 +30,12 @@ fn block_prefix_compression_binary_search_and_crc() {
   for i in 0..80_u32 {
     let key = format!("tenant:0001:row:{i:05}");
     if i % 10 == 0 {
-      builder.push(key.as_bytes(), EntryKind::Delete, b"");
+      builder.push(key.as_bytes(), EntryKind::Delete, b"").unwrap();
     } else {
       let val = format!("val-{i:05}");
-      builder.push(key.as_bytes(), EntryKind::Put, val.as_bytes());
+      builder
+        .push(key.as_bytes(), EntryKind::Put, val.as_bytes())
+        .unwrap();
     }
   }
   let raw = builder.finish();
@@ -55,12 +58,14 @@ fn block_prefix_compression_binary_search_and_crc() {
 }
 
 #[test]
-fn bloom_filter_zero_false_negatives_and_low_fp() {
-  let key_li: Vec<Vec<u8>> = (0..500_u32).map(|i| format!("k:{i:06}").into_bytes()).collect();
+fn sst_filter_zero_false_negatives_and_low_fp() {
+  let key_li: Vec<Vec<u8>> = (0..500_u32)
+    .map(|i| format!("k:{i:06}").into_bytes())
+    .collect();
   let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-  let filter = BloomFilter::build(&ref_li, 10);
+  let filter = SstFilter::build(&ref_li, 10).unwrap();
   let encoded = filter.encode();
-  let decoded = BloomFilter::decode(&encoded).unwrap();
+  let decoded = SstFilter::decode(&encoded).unwrap();
 
   for k in &ref_li {
     assert!(decoded.may_contain(k));
@@ -77,7 +82,7 @@ fn bloom_filter_zero_false_negatives_and_low_fp() {
   let mut bad = encoded;
   bad[0] ^= 1;
   assert!(matches!(
-    BloomFilter::decode(&bad),
+    SstFilter::decode(&bad),
     Err(FormatErr::CorruptCrc { .. })
   ));
 }
@@ -88,7 +93,9 @@ fn sst_round_trip_and_exact_range_slices() {
   for i in 0..400_u32 {
     let k = format!("key:{i:06}");
     let v = format!("value-payload-{i:06}-xxxxxxxxxxxxxxxx");
-    builder.push(k.as_bytes(), EntryKind::Put, v.as_bytes());
+    builder
+      .push(k.as_bytes(), EntryKind::Put, v.as_bytes())
+      .unwrap();
   }
   let built = builder.finish().unwrap();
   assert!(built.block_cnt >= 2);
@@ -101,7 +108,7 @@ fn sst_round_trip_and_exact_range_slices() {
 
   // Read bloom filter slice directly.
   let f_end = footer.filter_off as usize + footer.filter_len as usize;
-  let filter = BloomFilter::decode(&built.bytes[footer.filter_off as usize..f_end]).unwrap();
+  let filter = SstFilter::decode(&built.bytes[footer.filter_off as usize..f_end]).unwrap();
   assert!(filter.may_contain(b"key:000250"));
 
   // Read index slice directly and resolve exact data block.
@@ -118,17 +125,15 @@ fn sst_round_trip_and_exact_range_slices() {
 
 #[test]
 fn wal_stream_recovery_and_corruption_detection() {
-  let r1 = WalRecord {
-    seq: 1,
-    op_li: vec![WalOp::put(b"a".to_vec(), b"1".to_vec())],
-  };
-  let r2 = WalRecord {
-    seq: 2,
-    op_li: vec![
+  let r1 = WalRecord::new(1, vec![WalOp::put(b"a".to_vec(), b"1".to_vec())]).unwrap();
+  let r2 = WalRecord::new(
+    2,
+    vec![
       WalOp::put(b"b".to_vec(), b"2".to_vec()),
       WalOp::delete(b"a".to_vec()),
     ],
-  };
+  )
+  .unwrap();
   let mut stream = encode_wal_frame(&r1);
   let valid_len = stream.len();
   stream.extend_from_slice(&encode_wal_frame(&r2));
@@ -190,4 +195,67 @@ fn manifest_icode_round_trip_and_v2_evolution() {
   assert_eq!(compat.epoch, 8);
   assert_eq!(compat.wal_flushed_seq, 100);
   assert_eq!(compat.sst_li, m.sst_li);
+}
+
+#[test]
+fn wal_column_limit_is_inclusive_and_per_column() {
+  let limit = WalRecord::COLUMN_LIMIT;
+  let record = WalRecord::new(1, vec![WalOp::put(vec![1], vec![7; limit])]).unwrap();
+  let frame = encode_wal_frame(&record);
+  assert_eq!(decode_wal_stream(&frame).unwrap().record_li, [record]);
+  assert_eq!(
+    WalRecord::new(
+      2,
+      vec![WalOp::delete(vec![0; limit]), WalOp::delete(vec![1])]
+    ),
+    Err(FormatErr::WalTooLarge)
+  );
+}
+
+#[test]
+fn valid_checksum_does_not_authorize_unknown_mutation() {
+  #[derive(icode::Encode)]
+  struct Wire {
+    seq: u64,
+    op_li: Vec<WalOp>,
+  }
+  let mut op = WalOp::delete(vec![1]);
+  op.kind = u8::MAX;
+  let payload = icode::encode(&Wire {
+    seq: 1,
+    op_li: vec![op],
+  });
+  let mut raw = WAL_MAGIC.to_vec();
+  raw.extend_from_slice(&FORMAT_VER.to_le_bytes());
+  raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+  raw.extend_from_slice(&crc32(&payload).to_le_bytes());
+  raw.extend_from_slice(&payload);
+  assert_eq!(decode_wal_stream(&raw), Err(FormatErr::InvalidWalOp));
+}
+
+#[test]
+fn invalid_filter_budgets_and_out_of_order_block_push_are_rejected() {
+  assert!(matches!(
+    SstFilter::build(&[b"a"], 0),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert!(matches!(
+    SstFilter::build(&[b"a"], 65),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert!(matches!(
+    SstFilter::build_ribbon(&[b"a"], 0),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+  assert!(matches!(
+    SstFilter::build_ribbon(&[b"a"], 9),
+    Err(FormatErr::InvalidBlock(_))
+  ));
+
+  let mut builder = BlockBuilder::new();
+  builder.push(b"k2", EntryKind::Put, b"v2").unwrap();
+  assert!(matches!(
+    builder.push(b"k1", EntryKind::Put, b"v1"),
+    Err(FormatErr::InvalidBlock(_))
+  ));
 }

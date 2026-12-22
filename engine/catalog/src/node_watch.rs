@@ -10,7 +10,7 @@ use core::cell::Cell;
 
 use anydb_base::Tso;
 use anydb_cdc::CdcChange;
-use hio::sync::{WatchRx, WatchTx, watch};
+use hio_sync::{WatchRx, WatchTx, watch};
 
 use crate::{
   Error, Result,

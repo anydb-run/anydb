@@ -3,7 +3,7 @@
 use core::mem;
 
 use anydb_base::Tso;
-use hio::chan::TrySendErr;
+use hio_chan::TrySendErr;
 use hio_mesh::{MeshError, WakeMatrix};
 use hio_trait::{CoreId, RemoteWake};
 use ihash::HashMap;

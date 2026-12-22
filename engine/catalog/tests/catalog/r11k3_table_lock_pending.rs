@@ -3,22 +3,18 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, LeaseOwnerId, TimeoutBudget, strinc};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, Tso, strinc};
 use anydb_catalog::{
   Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, parse_table_lock_holder_key,
   table_lock_guard_key, table_lock_holder_prefix,
 };
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -58,26 +54,24 @@ fn guard_key(scope: TableLockScope) -> Vec<u8> {
   table_lock_guard_key(scope.org_id, scope.db_id, scope.table_id)
 }
 
-/// Mock client with deterministic commit, recheck and cleanup faults.
+/// Mock store with deterministic commit, recheck and cleanup faults.
 #[derive(Clone)]
 struct HookClient {
-  inner: MockTiKvClient,
+  inner: ScopedMemKvStore,
   fault: Rc<Cell<Fault>>,
-  fail_probe: Rc<Cell<bool>>,
   fail_release_get: Rc<Cell<bool>>,
   release_key: Rc<Vec<u8>>,
-  fail_next_tso: Rc<Cell<bool>>,
+  fail_next_begin: Rc<Cell<bool>>,
 }
 
 impl HookClient {
-  fn new(cluster: &MockCluster, release_key: Vec<u8>) -> Result<Self, Box<dyn error::Error>> {
+  fn new(cluster: &MockKvCluster, release_key: Vec<u8>) -> Result<Self, Box<dyn error::Error>> {
     Ok(Self {
-      inner: MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+      inner: cluster.scoped_by_name("anydb")?,
       fault: Rc::new(Cell::new(Fault::None)),
-      fail_probe: Rc::new(Cell::new(false)),
       fail_release_get: Rc::new(Cell::new(false)),
       release_key: Rc::new(release_key),
-      fail_next_tso: Rc::new(Cell::new(false)),
+      fail_next_begin: Rc::new(Cell::new(false)),
     })
   }
 
@@ -92,188 +86,150 @@ impl HookClient {
   fn on_committed(&self) -> KvResult<()> {
     match self.fault.replace(Fault::None) {
       Fault::None => Ok(()),
-      Fault::CommitLost => {
-        self.fail_probe.set(true);
-        Err(KvError::RegionError("injected commit response loss"))
-      }
+      Fault::CommitLost => Err(KvErr::Unavailable("injected commit response loss".into())),
       Fault::CommitLostCleanupFail => {
-        self.fail_probe.set(true);
         self.fail_release_get.set(true);
-        Err(KvError::RegionError("injected commit response loss"))
+        Err(KvErr::Unavailable("injected commit response loss".into()))
       }
       Fault::RecheckTso => {
-        self.fail_next_tso.set(true);
+        self.fail_next_begin.set(true);
         Ok(())
       }
     }
   }
 }
 
-impl KvIdentity for HookClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+struct HookTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  client: HookClient,
+}
+
+impl KvTxn for HookTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    if self.client.fail_release_get.get() && key == self.client.release_key.as_slice() {
+      self.client.fail_release_get.set(false);
+      return Err(KvErr::Unavailable("injected table-lock cleanup failure".into()));
+    }
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    let res = self.inner.commit(deadline).await?;
+    self.client.on_committed()?;
+    Ok(res)
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
   }
 }
 
-impl KvClient for HookClient {
-  async fn tso(&self) -> KvResult<u64> {
-    if self.fail_next_tso.replace(false) {
-      return Err(KvError::RegionError("injected recheck tso failure"));
-    }
-    self.inner.tso().await
+impl KvStore for HookClient {
+  type Txn = HookTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    if self.fail_release_get.get()
-      && req
-        .key_li
-        .iter()
-        .any(|key| key.as_slice() == self.release_key.as_slice())
-    {
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    if self.fail_release_get.get() && key == self.release_key.as_slice() {
       self.fail_release_get.set(false);
-      return Err(KvError::RegionError("injected table-lock cleanup failure"));
+      return Err(KvErr::Unavailable("injected table-lock cleanup failure".into()));
     }
-    self.inner.get(req).await
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn batch_get(
     &self,
-    store_id: u64,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
-impl KvTxnRpc for HookClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    let resp = self.inner.prewrite(req).await?;
-    if resp.one_pc_commit_ts != 0 {
-      self.on_committed()?;
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    if self.fail_next_begin.replace(false) {
+      return Err(KvErr::Unavailable("injected recheck begin failure".into()));
     }
-    Ok(resp)
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    let resp = self.inner.commit(req).await?;
-    self.on_committed()?;
-    Ok(resp)
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    if self.fail_probe.replace(false) {
-      return Err(KvError::RegionError("injected commit probe failure"));
-    }
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
+    let inner = self.inner.begin(deadline).await?;
+    Ok(HookTxn {
+      inner,
+      client: self.clone(),
+    })
   }
 }
 
@@ -293,7 +249,8 @@ async fn holder_keys_for(
 ) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
   let begin = table_lock_holder_prefix(scope.org_id, scope.db_id, scope.table_id);
   let end = strinc(&begin).ok_or("missing holder prefix end")?;
-  let ts = catalog.backend().tso().await?;
+  let t = catalog.backend().begin(None).await?.start_ts();
+  let ts = Tso::compose(t.physical_ms, u64::from(t.logical))?.get();
   let (rows, _) = catalog.scan_page_at(begin, end, ts, 64, budget).await?;
   Ok(
     rows
@@ -359,7 +316,7 @@ async fn assert_exclusive_reacquirable(
 fn r11k3_commit_response_lost_releases_holder() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let scope = scope();
     let failed = holder(11, 3);
     let client = HookClient::new(&cluster, guard_key(scope))?;
@@ -379,7 +336,7 @@ fn r11k3_commit_response_lost_releases_holder() -> TestResult {
 fn r11k3_recheck_tso_failure_releases_holder() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let scope = scope();
     let failed = holder(21, 4);
     let client = HookClient::new(&cluster, guard_key(scope))?;
@@ -399,7 +356,7 @@ fn r11k3_recheck_tso_failure_releases_holder() -> TestResult {
 fn r11k3_cancel_cleanup_failure_stays_queued_until_retried() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let scope = scope();
     let failed = holder(41, 6);
     let client = HookClient::new(&cluster, guard_key(scope))?;
@@ -430,7 +387,7 @@ fn r11k3_cancel_cleanup_failure_stays_queued_until_retried() -> TestResult {
 fn r11k3_failed_mode_keeps_pre_existing_modes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let scope = scope();
     let held = holder(51, 7);
     let client = HookClient::new(&cluster, guard_key(scope))?;

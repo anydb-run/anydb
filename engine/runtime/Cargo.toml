@@ -1,7 +1,7 @@
 [package]
 name = "anydb_runtime"
 description = "Protocol-neutral per-core cluster runtime: keyspaces, catalog, orgs, usage, CDC, GC and safe points"
-keywords = ["anydb", "runtime", "tikv", "keyspace", "thread-per-core"]
+keywords = ["anydb", "runtime", "kv", "keyspace", "thread-per-core"]
 categories = ["database", "asynchronous"]
 version = "0.1.1"
 edition.workspace = true
@@ -17,7 +17,6 @@ workspace = true
 default = []
 
 [dependencies]
-hio = { workspace = true, features = ["chan", "sync", "mesh"] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
 ihash.workspace = true
@@ -28,10 +27,17 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_ddl.workspace = true
-anydb_grpc.workspace = true
-anydb_kv.workspace = true
 anydb_net.workspace = true
 anydb_store.workspace = true
 anydb_org.workspace = true
 anydb_usage.workspace = true
+hio_conn = "0.1.0"
+anydb_kv_spi.workspace = true
+hio_chan = { version = "0.2.2", features = ["rt"] }
+hio = { workspace = true, features = ["mesh"] }
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+hio_exec = "0.2.3"
+hlc_clock.workspace = true
 

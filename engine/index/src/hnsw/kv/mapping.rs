@@ -18,18 +18,15 @@
 //! common handle uses the same comparable `i64` form as an integer handle, so
 //! the space byte is what keeps their identities apart.
 
-use std::time::Instant;
-
 use anydb_base::{Error as AnydbBaseError, TimeoutBudget, cas_backoff_wait};
-use anydb_catalog::is_cas_conflict;
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
-use hipstr::LocalHipStr;
+use anydb_catalog::{CatalogMutation, is_cas_conflict};
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
+use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 
-use super::{KvHnswIndex, REQUEST_SOURCE};
+use super::KvHnswIndex;
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline},
   hnsw::codec::SEQ_TAG,
   key::Handle,
 };
@@ -156,7 +153,7 @@ impl PendingBind {
   }
 }
 
-impl<B: KvClient> KvHnswIndex<B> {
+impl<B: KvStore> KvHnswIndex<B> {
   /// Resolves the graph node of one handle without reusing another handle's
   /// rows.
   ///
@@ -166,7 +163,10 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// receive a monotonic auto-id node so a reused handle never revives a node a
   /// merge is cleaning.
   pub async fn bind_node(&mut self, handle: &Handle, budget: TimeoutBudget) -> Result<u64> {
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let ts = txn.start_ts();
+    let _ = txn.rollback().await;
     self.bind_node_at(handle, ts, budget).await
   }
 
@@ -174,7 +174,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   pub async fn bind_node_at(
     &mut self,
     handle: &Handle,
-    ts: u64,
+    ts: HlcTs,
     budget: TimeoutBudget,
   ) -> Result<u64> {
     self.clear_observed();
@@ -211,11 +211,11 @@ impl<B: KvClient> KvHnswIndex<B> {
     node: u64,
     handle: &Handle,
     raw: &[u8],
-    ts: u64,
+    ts: HlcTs,
     budget: TimeoutBudget,
   ) -> Result<u64> {
     let space = space_of(handle);
-    match self.handle_row_of_node_at(node, ts, budget).await? {
+    match self.handle_row_of_node_at(node, Some(ts), budget).await? {
       Some((existing_space, existing)) if existing_space == space && existing == raw => Ok(node),
       Some(_) => Err(Error::NodeCollision),
       None => Ok(node),
@@ -231,7 +231,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     &self,
     space: HandleSpace,
     raw: &[u8],
-    ts: u64,
+    ts: HlcTs,
     budget: TimeoutBudget,
   ) -> Result<u64> {
     loop {
@@ -240,7 +240,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         continue;
       }
       let handle_key = self.handle_key(candidate);
-      match self.get_row_at(&handle_key, ts, budget).await? {
+      match self.get_row_at(&handle_key, Some(ts), budget).await? {
         Some(stored) => {
           let (existing_space, existing) = decode_forward(&stored)?;
           if existing_space == space && existing == raw {
@@ -257,27 +257,39 @@ impl<B: KvClient> KvHnswIndex<B> {
     let key = self.node_seq_key();
     for attempt in 0..ALLOC_RETRY_MAX {
       self.clear_observed();
-      let start_ts = self.backend.tso().await?;
-      let seen = self.get_row_at(&key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.backend.begin(deadline).await?;
+      let start_ts = txn.start_ts();
+      let seen = match self.get_row_at(&key, Some(start_ts), budget).await {
+        Ok(seen) => seen,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
       let current = match seen.as_deref() {
-        Some(raw) => decode_seq(raw)?,
+        Some(raw) => match decode_seq(raw) {
+          Ok(v) => v,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
+        },
         None => 0,
       };
       if current >= NODE_ID_MAX {
+        let _ = txn.rollback().await;
         return Err(Error::IdOverflow);
       }
       let candidate = current + 1;
-      let assertion = if seen.is_some() {
-        Assertion::Exist
+      let cond = if seen.is_some() {
+        WriteCond::IfPresent
       } else {
-        Assertion::NotExist
+        WriteCond::IfAbsent
       };
       let mutation =
-        MutationEntry::put(&key, &(candidate as i64).to_be_bytes()).with_assertion(assertion);
-      match self
-        .commit_at(vec![mutation], &key, super::ReadCtx::read(start_ts, budget))
-        .await
-      {
+        CatalogMutation::put(&key, &(candidate as i64).to_be_bytes()).with_cond(cond);
+      match self.commit_txn_at(txn, vec![mutation], budget).await {
         Ok(()) => return Ok(candidate),
         Err(err)
           if matches!(&err, Error::Kv(kv) if is_cas_conflict(kv))
@@ -288,7 +300,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         Err(err) => return Err(err),
       }
     }
-    Err(Error::Kv(KvError::Conflict))
+    Err(Error::Kv(KvErr::Conflict))
   }
 
   /// Stages both mapping rows of every pending node into a vector write.
@@ -299,9 +311,9 @@ impl<B: KvClient> KvHnswIndex<B> {
   pub(super) async fn stage_pending_mapping_li(
     &self,
     node_li: &[u64],
-    ts: u64,
+    ts: HlcTs,
     budget: TimeoutBudget,
-    mutation_li: &mut Vec<MutationEntry>,
+    mutation_li: &mut Vec<CatalogMutation>,
   ) -> Result<()> {
     let pair_li = self.pending_bind.handle_li(node_li);
     self
@@ -313,9 +325,9 @@ impl<B: KvClient> KvHnswIndex<B> {
   async fn stage_mapping_li(
     &self,
     pair_li: &[MappingPair],
-    ts: u64,
+    ts: HlcTs,
     budget: TimeoutBudget,
-    mutation_li: &mut Vec<MutationEntry>,
+    mutation_li: &mut Vec<CatalogMutation>,
   ) -> Result<()> {
     if pair_li.is_empty() {
       return Ok(());
@@ -328,19 +340,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       key_li.push(self.handle_key(*node));
       key_li.push(self.reverse_key_raw(*space, raw));
     }
-    let observe_key_li = key_li.clone();
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li,
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&observe_key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(ts), budget).await?;
     let mut value_li = value_li.into_iter();
     let mut seen_node: SeenNodeMap<'_> = HashMap::with_capacity(pair_li.len());
     let mut seen_handle: SeenHandleMap<'_> = HashMap::with_capacity(pair_li.len());
@@ -370,8 +370,8 @@ impl<B: KvClient> KvHnswIndex<B> {
       let mut forward_value = Vec::with_capacity(1 + raw.len());
       forward_value.push(space.code());
       forward_value.extend_from_slice(raw);
-      mutation_li.push(MutationEntry::put(&self.handle_key(*node), &forward_value));
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(&self.handle_key(*node), &forward_value));
+      mutation_li.push(CatalogMutation::put(
         &self.reverse_key_raw(*space, raw),
         &node.to_be_bytes(),
       ));
@@ -389,26 +389,14 @@ impl<B: KvClient> KvHnswIndex<B> {
   pub(super) async fn unbind_mapping_li(
     &self,
     node_li: &[u64],
-    ts: u64,
+    ts: HlcTs,
     budget: TimeoutBudget,
-  ) -> Result<Vec<MutationEntry>> {
+  ) -> Result<Vec<CatalogMutation>> {
     if node_li.is_empty() {
       return Ok(Vec::new());
     }
     let key_li: Vec<Vec<u8>> = node_li.iter().map(|&node| self.handle_key(node)).collect();
-    let observe_key_li = key_li.clone();
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li,
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&observe_key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(ts), budget).await?;
     let mut out = Vec::new();
     for (&node, raw) in node_li.iter().zip(value_li) {
       let Some(raw) = raw else {
@@ -416,9 +404,9 @@ impl<B: KvClient> KvHnswIndex<B> {
       };
       let (space, handle_raw) = decode_forward(&raw)?;
       let reverse_key = self.reverse_key_raw(space, &handle_raw);
-      out.push(MutationEntry::delete(&self.handle_key(node)));
+      out.push(CatalogMutation::delete(&self.handle_key(node)));
       self.observe_existing_width(&reverse_key, 8);
-      out.push(MutationEntry::delete(&reverse_key));
+      out.push(CatalogMutation::delete(&reverse_key));
     }
     Ok(out)
   }
@@ -428,27 +416,17 @@ impl<B: KvClient> KvHnswIndex<B> {
     self.tag_key(SEQ_TAG)
   }
 
-  /// Reads one row at an explicit snapshot timestamp.
+  /// Reads one row at an optional snapshot timestamp.
   pub(super) async fn get_row_at(
     &self,
     key: &[u8],
-    ts: u64,
+    ts: Option<HlcTs>,
     budget: TimeoutBudget,
   ) -> Result<Option<Vec<u8>>> {
-    let key_li = vec![key.to_vec()];
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li: key_li.clone(),
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&key_li, &value_li);
-    Ok(value_li.into_iter().next().flatten())
+    let deadline = budget_deadline(budget)?;
+    let val = self.backend.get(key, ts, deadline).await?;
+    self.observe_one(key, val.as_deref());
+    Ok(val)
   }
 
   /// Clears pending bindings whose nodes were committed by this writer.
@@ -462,8 +440,8 @@ pub(super) async fn wait_retry(attempt: u32, budget: TimeoutBudget) -> Result<()
   cas_backoff_wait(attempt, budget)
     .await
     .map_err(|err| match err {
-      AnydbBaseError::Timeout(kind) => Error::Kv(KvError::Timeout(kind)),
-      _ => Error::Kv(KvError::Conflict),
+      AnydbBaseError::Timeout(_) => Error::Kv(KvErr::LockTimeout),
+      _ => Error::Kv(KvErr::Conflict),
     })
 }
 

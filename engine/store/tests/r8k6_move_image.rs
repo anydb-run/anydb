@@ -3,7 +3,7 @@
 use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
@@ -33,7 +33,7 @@ fn row(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
 }
 
 async fn insert_committed(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   store: &TableStore,
   id: i64,
   name: &str,
@@ -48,7 +48,7 @@ async fn insert_committed(
 fn r8k6_cross_partition_move_removes_source_row_and_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let source = TableStore::new(unique_meta(1024), ColId::new(1))?;
     let target = TableStore::new(unique_meta(2048), ColId::new(1))?;
     insert_committed(&cluster, &source, 1, "a").await?;
@@ -115,7 +115,7 @@ fn r8k6_cross_partition_move_removes_source_row_and_index() -> TestResult {
 fn r8k6_cross_partition_move_rolls_back_on_destination_unique_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let source = TableStore::new(unique_meta(1024), ColId::new(1))?;
     let target = TableStore::new(unique_meta(2048), ColId::new(1))?;
     insert_committed(&cluster, &source, 1, "a").await?;

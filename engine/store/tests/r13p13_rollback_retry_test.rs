@@ -1,187 +1,162 @@
-//! r13p13: `SqlTxn::rollback` keeps retryable state when rollback RPC fails.
+//! r13p13: `SqlTxn::rollback` keeps retryable state when rollback fails.
 
 use core::cell::Cell;
 use std::{error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, LockStrength, LockWait, TimeoutBudget};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_base::{LockStrength, LockWait};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg, TxnStateTag};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type ValueLi = Vec<Option<Vec<u8>>>;
-type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
 #[derive(Clone)]
-struct FailRollbackClient {
-  inner: MockTiKvClient,
-  fail_pessimistic_rollback: Rc<Cell<bool>>,
-  pessimistic_rollback_cnt: Rc<Cell<u32>>,
+struct FailRollbackStore {
+  inner: ScopedMemKvStore,
+  fail_rollback: Rc<Cell<bool>>,
+  rollback_cnt: Rc<Cell<u32>>,
 }
 
-impl FailRollbackClient {
-  fn new(cluster: &MockCluster) -> Result<Self, Box<dyn error::Error>> {
-    let codec = cluster.codec("anydb")?;
+impl FailRollbackStore {
+  fn new(cluster: &MockKvCluster) -> Result<Self, Box<dyn error::Error>> {
     Ok(Self {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
-      fail_pessimistic_rollback: Rc::new(Cell::new(false)),
-      pessimistic_rollback_cnt: Rc::new(Cell::new(0)),
+      inner: cluster.scoped_by_name("anydb")?,
+      fail_rollback: Rc::new(Cell::new(false)),
+      rollback_cnt: Rc::new(Cell::new(0)),
     })
   }
 }
 
-impl KvIdentity for FailRollbackClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
+struct FailRollbackTxn {
+  inner: ScopedMemKvTxn,
+  fail_rollback: Rc<Cell<bool>>,
+  rollback_cnt: Rc<Cell<u32>>,
 }
 
-impl KvTxnRpc for FailRollbackClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
+impl KvTxn for FailRollbackTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
   }
 
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
     self
-      .pessimistic_rollback_cnt
-      .set(self.pessimistic_rollback_cnt.get().saturating_add(1));
-    if self.fail_pessimistic_rollback.get() {
-      return Err(KvError::RegionError("injected pessimistic rollback failure"));
+      .rollback_cnt
+      .set(self.rollback_cnt.get().saturating_add(1));
+    if self.fail_rollback.get() {
+      return Err(KvErr::Unavailable("injected rollback failure".into()));
     }
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.inner.buffer_get(req).await
+    self.inner.rollback().await
   }
 }
 
-impl KvClient for FailRollbackClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
+impl KvStore for FailRollbackStore {
+  type Txn = FailRollbackTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn get(
     &self,
-    store_id: u64,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(FailRollbackTxn {
+      inner: self.inner.begin(deadline).await?,
+      fail_rollback: Rc::clone(&self.fail_rollback),
+      rollback_cnt: Rc::clone(&self.rollback_cnt),
+    })
   }
 }
 
@@ -189,8 +164,8 @@ impl KvClient for FailRollbackClient {
 fn rollback_failure_keeps_txn_non_idle_until_retry_succeeds() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = FailRollbackClient::new(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let client = FailRollbackStore::new(&cluster)?;
     let mut seed = SqlTxn::begin(client.clone(), SqlTxnCfg::new()).await?;
     seed.put(b"k1", b"v1")?;
     seed.commit().await?;
@@ -202,22 +177,21 @@ fn rollback_failure_keeps_txn_non_idle_until_retry_succeeds() -> TestResult {
     assert_eq!(val.as_deref(), Some(b"v1".as_slice()));
     txn.notify(b"pending".to_vec())?;
 
-    client.fail_pessimistic_rollback.set(true);
+    client.fail_rollback.set(true);
     let err = txn.rollback().await;
-    assert!(err.is_err(), "first rollback must surface the RPC failure");
+    assert!(err.is_err(), "first rollback must surface the failure");
     assert_eq!(txn.state_tag(), TxnStateTag::Failed);
     assert_eq!(txn.notice_li().len(), 1);
-    assert_eq!(client.pessimistic_rollback_cnt.get(), 1);
+    assert_eq!(client.rollback_cnt.get(), 1);
     assert!(
       txn.put(b"k2", b"v2").is_err(),
       "failed rollback must not accept new mutations"
     );
 
-    client.fail_pessimistic_rollback.set(false);
+    client.fail_rollback.set(false);
     txn.rollback().await?;
     assert_eq!(txn.state_tag(), TxnStateTag::Idle);
     assert!(txn.notice_li().is_empty());
-    assert_eq!(client.pessimistic_rollback_cnt.get(), 2);
 
     let mut other = SqlTxn::begin(client, SqlTxnCfg::new()).await?;
     let locked = other

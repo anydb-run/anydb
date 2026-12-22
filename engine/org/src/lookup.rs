@@ -1,12 +1,14 @@
 //! Login lookup payload, database policy and the `<prefix>_sys` load seam.
 
-use core::future::Future;
+use core::{cell::OnceCell, future::Future};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, OrgId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
+use byte_wild::sql_like_match_ascii_ci;
 use hipstr::LocalHipStr;
+use mapped_cidr::CidrNet;
 
 use crate::{
   cache::OrgEntry,
@@ -80,41 +82,33 @@ pub struct AuthLookup {
 }
 
 impl AuthLookup {
-  /// Cached ACL records of the authenticated role.
-  #[inline]
-  pub fn acl_li(&self) -> &[AclRecord] {
-    &self.acl_li
-  }
-
-  /// Whether `host` matches the supplied ACL host pattern.
-  #[inline]
-  pub fn host_match(&self, pattern: &str, host: &str) -> bool {
-    host_match(pattern, host)
-  }
-
   /// Selects the verifier allowed for `peer_host`.
   ///
   /// A role with no host-scoped ACL keeps its base credential. Once any ACL
   /// restricts the role, only a matching pattern may supply a credential, so a
   /// revoked host can never fall back to the unrestricted verifier.
   pub fn credential_for_host(&self, peer_host: Option<&str>) -> Option<&AuthCredential> {
-    let host = peer_host.unwrap_or("");
-    let mut restricted = false;
-    for acl in &self.acl_li {
-      restricted = true;
-      if host_match(acl.pattern.as_str(), host) {
-        return Some(match &acl.credential {
-          AuthCredential::None => &self.credential,
-          credential => credential,
-        });
+    if self.acl_li.is_empty() {
+      return Some(&self.credential);
+    }
+    let host = peer_host.unwrap_or_default();
+    // Parse the peer only once, and only if a network rule needs it.
+    let address = OnceCell::new();
+    let acl = self.acl_li.iter().find(|acl| {
+      let pattern = acl.pattern.as_str();
+      match CidrNet::parse(pattern) {
+        Some(net) => address
+          .get_or_init(|| host.parse().ok())
+          .is_some_and(|ip| net.contains(ip)),
+        None => sql_like_match_ascii_ci(pattern.as_bytes(), host.as_bytes()),
       }
-    }
-    if restricted {
-      None
-    } else {
-      Some(&self.credential)
-    }
+    })?;
+    Some(match &acl.credential {
+      AuthCredential::None => &self.credential,
+      credential => credential,
+    })
   }
+
   /// SCRAM-SHA-256 verifier bytes, or `None` when password login is disabled.
   #[inline]
   pub fn scram_verifier(&self) -> Option<&[u8]> {
@@ -293,8 +287,6 @@ pub(crate) fn build_lookup(
     grant_db_li,
   })
 }
-
-pub use anydb_base::{HostMatcher, host_match};
 
 /// Parses the numeric database index of one login request.
 ///

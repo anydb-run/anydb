@@ -11,12 +11,14 @@ use anydb_catalog::{
   Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, Error,
   FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, GcLease, GeneratedKind, IndexMeta, IndexState,
   MetaObject, MetaStream, ObjHeader, ReplicaIdentity, SchemaState, TableKey, TableMeta, db_key,
-  is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key,
+  is_meta_key, is_user_oid, obj_key, oid_key, parse_obj_key, table_prefix_with,
 };
-use anydb_kv::{CdcEvent, CdcOp};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_spi::{CdcEvent, CdcOp};
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
+
+use super::support::TestCluster;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -73,12 +75,16 @@ fn oid_and_object_key_keep_the_bootstrap_reservation() -> TestResult {
   let obj = obj_key(5, 6, 7, 8);
   assert_eq!(parse_obj_key(&obj), Some((5, 6, 7, 8)));
   assert!(obj_key(5, 6, 7, 9) != obj);
-  assert!(is_meta_key(&anydb_org::org_role_key(
-    OrgId::new(1),
-    EngineKind::Pg,
-    RoleId::new(1),
-  )));
-  assert!(is_meta_key(&anydb_org::org_key(OrgId::new(1))));
+  let mut org_role_key = table_prefix_with(18, 18);
+  org_role_key.extend_from_slice(&1_u64.to_be_bytes());
+  org_role_key.push(b'r');
+  org_role_key.push(EngineKind::Pg as u8);
+  org_role_key.extend_from_slice(&1_u64.to_be_bytes());
+  assert!(is_meta_key(&org_role_key));
+  let mut org_key = table_prefix_with(16, 9);
+  org_key.push(b'r');
+  org_key.extend_from_slice(&1_u64.to_be_bytes());
+  assert!(is_meta_key(&org_key));
   assert!(!is_meta_key(&row_key(FIRST_USER_PHYS_TABLE_ID, b"x")));
   Ok(())
 }
@@ -120,18 +126,17 @@ fn gc_lease_round_trip_and_expire() -> TestResult {
 }
 
 #[test]
-fn one_pc_prewrite_skips_the_redundant_commit_rpc() -> TestResult {
+fn single_key_put_uses_one_transaction() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(true);
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster.clone(), codec))?;
+    let cluster = TestCluster::new();
+    let catalog = Catalog::new(cluster.store()?)?;
+    cluster.reset_counts();
     catalog
       .put_raw(b"catalog-key", b"catalog-value", TimeoutBudget::empty())
       .await?;
-    assert_eq!(cluster.commit_call_cnt(), 0);
-    assert_eq!(cluster.prewrite_call_cnt(), 1);
+    assert_eq!(cluster.begin_cnt(), 1);
+    assert_eq!(cluster.commit_cnt(), 1);
     assert_eq!(
       catalog
         .get_raw(b"catalog-key", TimeoutBudget::empty())
@@ -146,9 +151,8 @@ fn one_pc_prewrite_skips_the_redundant_commit_rpc() -> TestResult {
 fn gc_lease_acquire_and_renew_reject_a_stale_owner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let cluster = TestCluster::new();
+    let catalog = Catalog::new(cluster.store()?)?;
     let owner_a = LeaseOwnerId::new([1; 16]);
     let owner_b = LeaseOwnerId::new([2; 16]);
     let first = catalog
@@ -212,9 +216,8 @@ fn gc_lease_acquire_and_renew_reject_a_stale_owner() -> TestResult {
 fn gc_lease_cas_loses_after_a_competing_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let cluster = TestCluster::new();
+    let catalog = Catalog::new(cluster.store()?)?;
     // Both cores observe an empty lease, then the first one wins.
     assert!(
       catalog
@@ -324,13 +327,10 @@ fn cdc_meta_stream_project_table_event_into_invalidation() -> TestResult {
     catalog_epoch: 12,
   };
   let event = CdcEvent {
-    start_ts: 100,
-    commit_ts: 101,
-    op: CdcOp::Insert,
+    commit_ts: HlcTs::new(101, 0),
+    op: CdcOp::Put,
     key: key.clone(),
-    value: header.encode().to_vec(),
-    old_value: None,
-    txn_source: 0,
+    val: Some(header.encode().to_vec()),
   };
   let msg = MetaStream::invalidation(&event).ok_or("event was not projected")?;
   assert_eq!(
@@ -364,9 +364,8 @@ fn cdc_meta_stream_project_table_event_into_invalidation() -> TestResult {
 fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = TestCluster::new();
+    let kv = cluster.store()?;
     let catalog = Catalog::new(kv)?;
 
     let org = OrgId::new(7);
@@ -519,9 +518,8 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
 fn catalog_reject_invalid_table_bound() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = TestCluster::new();
+    let kv = cluster.store()?;
     let catalog = Catalog::new(kv)?;
 
     let mut meta = table_meta(1, 1, 1, 1, 1024);

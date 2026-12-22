@@ -14,10 +14,10 @@ use anydb_base::{
   crypto::{Md5, Sha1},
   now_us,
 };
-use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginScope, PluginSpec, PluginVolatility,
-  Result, arity_err, datum_str, plugin_err,
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginScope, PluginVolatility, Result, plugin_err,
 };
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_str};
 use uuid::Uuid;
 
 /// 100 ns intervals between the Gregorian epoch (1582-10-15) and the Unix epoch.

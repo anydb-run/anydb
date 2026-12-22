@@ -1,29 +1,94 @@
 //! Sidecar scalar accounting and commit-path bounds without `b'u'` keys.
 
-use std::error;
+use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 const LEGACY_ROW_N: u64 = 1_000_000;
 const SEED_CHUNK_N: usize = 8_192;
 
+#[derive(Clone)]
+struct CountingStore {
+  inner: ScopedMemKvStore,
+  scan_cnt: Rc<Cell<usize>>,
+}
+
+impl CountingStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      scan_cnt: Rc::new(Cell::new(0)),
+    }
+  }
+}
+
+impl KvStore for CountingStore {
+  type Txn = <ScopedMemKvStore as KvStore>::Txn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.scan_cnt.set(self.scan_cnt.get() + 1);
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
+
 async fn begin(
-  cluster: &MockCluster,
+  store: CountingStore,
   owner: u64,
-) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new().with_owner(Some(owner)),
-    )
-    .await?,
-  )
+) -> Result<SqlTxn<CountingStore>, Box<dyn error::Error>> {
+  let cfg = SqlTxnCfg::new()
+    .with_keyspace_id(store.inner.codec().id())
+    .with_owner(Some(owner));
+  Ok(SqlTxn::begin(store, cfg).await?)
 }
 
 fn sidecar_key(prefix: &[u8], index: u64) -> Vec<u8> {
@@ -32,48 +97,50 @@ fn sidecar_key(prefix: &[u8], index: u64) -> Vec<u8> {
   key
 }
 
-fn seed_legacy_sidecar(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8], count: u64) {
+async fn seed_legacy_sidecar(
+  store: &ScopedMemKvStore,
+  prefix: &[u8],
+  count: u64,
+) -> Result<(), Box<dyn error::Error>> {
   let mut index = 0_u64;
   while index < count {
     let end = (index + SEED_CHUNK_N as u64).min(count);
-    let mut write_li = Vec::with_capacity((end - index) as usize);
+    let mut item_li = Vec::with_capacity((end - index) as usize);
     while index < end {
-      write_li.push((codec.pack_key(&sidecar_key(prefix, index)), Some(vec![1])));
+      item_li.push(WriteItem {
+        key: sidecar_key(prefix, index),
+        op: WriteOp::Put(vec![1]),
+        cond: WriteCond::None,
+      });
       index += 1;
     }
-    let start_ts = cluster.tso_one();
-    let commit_ts = cluster.tso_one();
-    cluster.commit_write(write_li, start_ts, commit_ts, 0);
+    store.write_batch(&item_li, None).await?;
   }
+  Ok(())
 }
 
 #[test]
 fn commit_path_never_scans_million_legacy_sidecar_rows() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let raw = cluster.scoped_by_name("anydb")?;
+    let store = CountingStore::new(raw.clone());
     let prefix = b"S".to_vec();
-    seed_legacy_sidecar(&cluster, &codec, &prefix, LEGACY_ROW_N);
-    let scans_before = cluster.scan_call_cnt();
-    let limits_before = cluster.scan_limit_li().len();
+    seed_legacy_sidecar(&raw, &prefix, LEGACY_ROW_N).await?;
+    let scans_before = store.scan_cnt.get();
 
-    let mut txn = begin(&cluster, 77).await?;
+    let mut txn = begin(store.clone(), 77).await?;
     let touched = prefix.clone();
     txn.put(&touched, b"new")?;
     txn.record_sidecar_object(&touched, None, Some(b"new"));
     let outcome = txn.commit().await?;
 
-    assert_eq!(cluster.scan_call_cnt(), scans_before);
-    assert_eq!(cluster.scan_limit_li().len(), limits_before);
+    assert_eq!(store.scan_cnt.get(), scans_before);
     let expected = i64::try_from(sidecar_object_byte(&touched, b"new"))?;
     assert_eq!(outcome.usage.storage_byte_delta, expected);
     assert_eq!(outcome.usage.write_row_cnt, 0);
-    let owner_start = codec.pack_key(b"u");
-    let owner_end = codec.pack_key(b"v");
     assert!(
-      cluster
-        .scan_range(&owner_start, &owner_end, cluster.tso_one(), 1)
-        .is_empty(),
+      raw.scan(&KeyRange::forward(b"u", b"v", 1), None, None).await?.is_empty(),
       "sidecar commit must write zero b'u' owner keys"
     );
     Ok(())
@@ -83,11 +150,12 @@ fn commit_path_never_scans_million_legacy_sidecar_rows() -> TestResult {
 #[test]
 fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let raw = cluster.scoped_by_name("anydb")?;
+    let store = CountingStore::new(raw.clone());
     let prefix = b"C".to_vec();
-    seed_legacy_sidecar(&cluster, &codec, &prefix, 2_048);
-    let scans_before = cluster.scan_call_cnt();
+    seed_legacy_sidecar(&raw, &prefix, 2_048).await?;
+    let scans_before = store.scan_cnt.get();
 
     let key_a = prefix.clone();
     let key_b = {
@@ -95,8 +163,8 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
       key.push(0xff);
       key
     };
-    let mut txn_a = begin(&cluster, 101).await?;
-    let mut txn_b = begin(&cluster, 102).await?;
+    let mut txn_a = begin(store.clone(), 101).await?;
+    let mut txn_b = begin(store.clone(), 102).await?;
     txn_a.put(&key_a, b"a")?;
     txn_a.record_sidecar_object(&key_a, None, Some(b"a"));
     let commit_a = txn_a.commit().await?;
@@ -104,7 +172,7 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
     txn_b.record_sidecar_object(&key_b, None, Some(b"bb"));
     let commit_b = txn_b.commit().await?;
 
-    assert_eq!(cluster.scan_call_cnt(), scans_before);
+    assert_eq!(store.scan_cnt.get(), scans_before);
     assert_eq!(
       commit_a.usage.storage_byte_delta,
       i64::try_from(sidecar_object_byte(&key_a, b"a"))?
@@ -115,7 +183,7 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
     );
 
     // Updating key_a charges only the physical before/after difference.
-    let mut txn_u = begin(&cluster, 103).await?;
+    let mut txn_u = begin(store.clone(), 103).await?;
     txn_u.put(&key_a, b"aaaa")?;
     txn_u.record_sidecar_object(&key_a, Some(b"a"), Some(b"aaaa"));
     let commit_u = txn_u.commit().await?;
@@ -124,7 +192,7 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
     assert_eq!(commit_u.usage.storage_byte_delta, after - before);
 
     // Deleting key_a charges the exact negative previous width.
-    let mut txn_d = begin(&cluster, 104).await?;
+    let mut txn_d = begin(store, 104).await?;
     txn_d.delete(&key_a)?;
     txn_d.record_sidecar_object(&key_a, Some(b"aaaa"), None);
     let commit_d = txn_d.commit().await?;
@@ -136,11 +204,12 @@ fn concurrent_transactions_charge_exact_delta_for_touched_keys() -> TestResult {
 #[test]
 fn flushed_sidecar_writes_report_delta_at_commit() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
+    let store = CountingStore::new(cluster.scoped_by_name("anydb")?);
     let prefix = b"G".to_vec();
     let key = sidecar_key(&prefix, 1);
 
-    let mut txn = begin(&cluster, 9).await?;
+    let mut txn = begin(store, 9).await?;
     txn.put(&key, b"row")?;
     txn.flush_chunk().await?;
     txn.record_sidecar_object(&key, None, Some(b"row"));

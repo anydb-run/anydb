@@ -14,17 +14,18 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error as ExecError, ExecContext, HashJoinExec, InsertCfg,
-  InsertExec, JoinKind, LateralJoinCfg, LateralJoinExec, OuterRowCell, PhysExec,
-  PointGetExec, Result as ExecResult, ReturningSpec, ScalarExpr, ScanExec, SequenceExec,
-  SequenceMeta, SequenceState, SubqueryCell, SubqueryExec, SubqueryPlan, TableFuncExec, ValuesExec,
+  InsertExec, JoinKind, LateralJoinCfg, LateralJoinExec, OuterRowCell, PhysExec, PointGetExec,
+  Result as ExecResult, ReturningSpec, ScalarExpr, ScanExec, SequenceExec, SequenceMeta,
+  SequenceState, SubqueryCell, SubqueryExec, SubqueryPlan, TableFuncExec, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv::{KvClient, TiKvClient};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{SequenceCall, SequenceCallKind, SubqueryKind, TableFunc};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 use crate::support::{BaseHost, pull};
 
@@ -38,7 +39,7 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(value.into())
 }
 
-fn values<B: KvClient>(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<B>> {
+fn values<B: KvStore>(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<B>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -75,19 +76,14 @@ fn meta_with(mut extra_li: Vec<ColumnMeta>) -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
 
 /// Drains one operator, returning the rows and the per-pull batch sizes.
-async fn drain<B: KvClient>(
+async fn drain<B: KvStore>(
   exec: &mut PhysExec<B>,
   ctx: &mut ExecContext<PgDialect, NoSysView, B>,
 ) -> ExecResult<(Vec<DataRow>, Vec<usize>)> {
@@ -116,7 +112,7 @@ fn assert_bounded(batch_size_li: &[usize], total: usize) {
 fn insert_returning_drains_in_batches() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = meta_with(Vec::new());
     let cfg = InsertCfg {
@@ -145,7 +141,7 @@ fn insert_returning_drains_in_batches() -> TestResult {
     )?
     .with_returning(returning);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut host = BaseHost::new(meta);
     let mut batch_size_li = Vec::new();
     let mut total = 0usize;
@@ -167,7 +163,8 @@ fn generate_series_drains_in_bounded_batches() -> TestResult {
   rt.block_on(async {
     let spec = table_func_spec();
     let mut exec = PhysExec::TableFunc(Box::new(spec));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let (row_li, batch_size_li) = drain(&mut exec, &mut ctx).await?;
     let total = 2_500usize;
     assert_bounded(&batch_size_li, total);
@@ -214,7 +211,8 @@ fn hash_join_unmatched_build_tail_streams_in_batches() -> TestResult {
       JoinKind::Right,
       vec![SqlType::Int8, SqlType::Int8],
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let (row_li, batch_size_li) = drain(&mut exec, &mut ctx).await?;
     // The probed pair joins once; every other build row reaches the
     // unmatched tail.
@@ -237,7 +235,7 @@ fn hash_join_unmatched_build_tail_streams_in_batches() -> TestResult {
 fn point_get_drains_in_batches() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = meta_with(Vec::new());
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -251,15 +249,16 @@ fn point_get_drains_in_batches() -> TestResult {
     let projection = vec![ColId::new(1)];
     let handle_li = (0..row_cnt).map(Handle::Int).collect();
     let exec_store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let mut exec = PhysExec::<MockTiKvClient>::Scan(Box::new(ScanExec::Point(PointGetExec::new(
-      exec_store,
-      Rc::clone(&txn),
-      handle_li,
-      projection.clone(),
-      vec![SqlType::Int8],
-    ))));
+    let mut exec =
+      PhysExec::<ScopedMemKvStore>::Scan(Box::new(ScanExec::Point(PointGetExec::new(
+        exec_store,
+        Rc::clone(&txn),
+        handle_li,
+        projection.clone(),
+        vec![SqlType::Int8],
+      ))));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let (row_li, batch_size_li) = drain(&mut exec, &mut ctx).await?;
     assert_bounded(&batch_size_li, usize::try_from(row_cnt).unwrap_or(0));
     assert_eq!(row_li.first(), Some(&vec![int(0)]));
@@ -290,7 +289,8 @@ fn lateral_join_streams_left_rows_in_batches() -> TestResult {
         right_width: 1,
       },
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let (row_li, batch_size_li) = drain(&mut exec, &mut ctx).await?;
     assert_bounded(&batch_size_li, usize::try_from(left_cnt).unwrap_or(0));
     assert_eq!(row_li.first(), Some(&vec![int(0), int(7)]));
@@ -300,7 +300,7 @@ fn lateral_join_streams_left_rows_in_batches() -> TestResult {
 }
 
 /// One pre-bound `IN` subquery whose candidate rows come from `candidate_li`.
-fn in_plan(left: i64, candidate_li: Vec<DataRow>, index: usize) -> SubqueryPlan<TiKvClient> {
+fn in_plan(left: i64, candidate_li: Vec<DataRow>, index: usize) -> SubqueryPlan<ScopedMemKvStore> {
   SubqueryPlan {
     kind: SubqueryKind::In,
     left_li: vec![ScalarExpr::Const(int(left))],
@@ -311,7 +311,7 @@ fn in_plan(left: i64, candidate_li: Vec<DataRow>, index: usize) -> SubqueryPlan<
 }
 
 /// Pulls the subquery pre-pass once and reads every published slot.
-async fn subquery_slot_li<B: KvClient>(
+async fn subquery_slot_li<B: KvStore>(
   plan_li: Vec<SubqueryPlan<B>>,
   ctx: &mut ExecContext<PgDialect, NoSysView, B>,
 ) -> ExecResult<Vec<OwnedDatum>> {
@@ -330,7 +330,8 @@ async fn subquery_slot_li<B: KvClient>(
 fn subquery_in_probe_stays_three_valued_over_streamed_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     // `10 IN (1, NULL, 10)` short-circuits on the first equal row.
     let hit = in_plan(10, vec![vec![int(1)], vec![int(10)], vec![int(11)]], 0);
     // `10 IN (1, NULL)` keeps UNKNOWN because a NULL candidate exists.
@@ -355,7 +356,8 @@ fn subquery_in_miss_scans_a_large_set_without_materializing_it() -> TestResult {
     let candidate_li = (0..2_500i64).map(|value| vec![int(value)]).collect();
     let plan = in_plan(9_999, candidate_li, 0);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(64);
     let slot_li = subquery_slot_li(vec![plan], &mut ctx).await?;
     assert_eq!(slot_li[0], OwnedDatum::Bool(false));
     Ok::<(), Box<dyn error::Error>>(())
@@ -374,7 +376,7 @@ fn subquery_in_stops_at_the_first_true_row() -> TestResult {
     // scan stopped early.
     let row_cnt = 2_500i64;
     let full_drain = 10 + 5 * row_cnt;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster).await?));
     let meta = meta_with(Vec::new());
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -392,7 +394,7 @@ fn subquery_in_stops_at_the_first_true_row() -> TestResult {
       vec![ColId::new(1)],
       vec![SqlType::Int8],
     ));
-    let state = Rc::new(RefCell::new(SequenceState::<MockTiKvClient>::new()));
+    let state = Rc::new(RefCell::new(SequenceState::<ScopedMemKvStore>::new()));
     let seq_meta = SequenceMeta {
       start: 10,
       increment: 5,
@@ -405,7 +407,7 @@ fn subquery_in_stops_at_the_first_true_row() -> TestResult {
       name: String::from("s.x"),
     }];
     let child = SequenceExec::new(
-      Box::new(PhysExec::<MockTiKvClient>::Scan(Box::new(scan))),
+      Box::new(PhysExec::<ScopedMemKvStore>::Scan(Box::new(scan))),
       vec![SqlType::Int8, SqlType::Int8],
       call_li.clone(),
     )?
@@ -419,7 +421,7 @@ fn subquery_in_stops_at_the_first_true_row() -> TestResult {
       index: 0,
     };
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let slot_li = subquery_slot_li(vec![plan], &mut ctx).await?;
     assert_eq!(slot_li[0], OwnedDatum::Bool(true));
 
@@ -430,7 +432,7 @@ fn subquery_in_stops_at_the_first_true_row() -> TestResult {
     )?
     .with_state(Rc::clone(&state))
     .with_meta(seq_meta);
-    let mut follow_up = PhysExec::<MockTiKvClient>::Sequence(Box::new(follow_up));
+    let mut follow_up = PhysExec::<ScopedMemKvStore>::Sequence(Box::new(follow_up));
     let chunk = follow_up
       .next_chunk(&mut ctx)
       .await?
@@ -455,7 +457,8 @@ fn subquery_in_stops_at_the_first_true_row() -> TestResult {
 fn subquery_row_in_and_array_stream_their_verdicts() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     // `(1, 2) = ANY`: a NULL in the only possibly-equal row keeps UNKNOWN.
     let row_in_unknown = SubqueryPlan {
       kind: SubqueryKind::RowIn,
@@ -516,7 +519,8 @@ fn subquery_array_fails_fast_over_work_mem() -> TestResult {
       index: 0,
     };
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(64);
     let mut exec = PhysExec::Subquery(Box::new(SubqueryExec::new(
       values(vec![SqlType::Int8], vec![vec![int(0)]]),
       vec![plan],
@@ -541,7 +545,8 @@ fn table_func_series_fails_fast_over_work_mem() -> TestResult {
     // every row and fail fast instead of retaining the whole series.
     let mut exec = PhysExec::TableFunc(Box::new(table_func_spec()));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(1_024);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(1_024);
     let err = exec.next_chunk(&mut ctx).await.expect_err("over budget");
     assert!(
       matches!(err, ExecError::WorkMemExceeded),

@@ -198,31 +198,3 @@ fn materialize_covering_row(
   }
   Ok(())
 }
-
-/// Materializes one covering projection row directly from a DAG `CoprRowRef`.
-fn materialize_copr_covering_row(
-  col_li: &[CoveringColSpec],
-  row: &CoprRowRef,
-  out_row: &mut Vec<OwnedDatum>,
-) -> Result<()> {
-  out_row.clear();
-  for col in col_li {
-    let val = match col.source {
-      None => OwnedDatum::Null,
-      Some(CoveringSource::Key { key_pos, .. }) => {
-        let cell = row
-          .col_li
-          .get(key_pos)
-          .ok_or(Error::Invalid("DAG covering row is missing a key column"))?;
-        copr_value(cell, col.sql_type)?
-      }
-      Some(CoveringSource::Include { .. }) => {
-        return Err(Error::Invalid(
-          "DAG index scan cannot carry local INCLUDE columns",
-        ));
-      }
-    };
-    out_row.push(val);
-  }
-  Ok(())
-}

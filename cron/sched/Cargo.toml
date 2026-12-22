@@ -17,6 +17,8 @@ workspace = true
 anydb_cron_spi.workspace = true
 anydb_kv_spi.workspace = true
 anydb_worker_spi.workspace = true
+cron_tick.workspace = true
+hlc_clock.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sonic-rs.workspace = true
 

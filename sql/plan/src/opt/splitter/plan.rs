@@ -1,4 +1,4 @@
-//! Splitter data model: TiKV operators, local operators and analysis results.
+//! Splitter data model: scan pushdown operators, local operators and analysis results.
 
 use anydb_base::{ColId, IndexId, KeyRange, OwnedDatum, SqlType, TableId, TierPolicy};
 use anydb_catalog::IndexMeta;
@@ -11,9 +11,9 @@ use crate::{
   opt::read::{ReadStrategy, ReplicaRead, StaleRead},
 };
 
-/// One operator executed inside the TiKV coprocessor.
+/// One operator executed in the scan pushdown stage.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TiKvExec {
+pub enum ScanPushdown {
   /// `TableScan` over the primary key.
   TableScan {
     /// Reverse scan.
@@ -57,7 +57,7 @@ pub enum TiKvExec {
     group_by_li: Vec<ExprId>,
     /// Aggregate references into [`PlanRef::agg_ref_li`].
     agg_li: Vec<u32>,
-    /// Whether TiKV streams partial states instead of materializing the hash table.
+    /// Whether partial states stream instead of materializing a hash table.
     streamed: bool,
   },
   /// `TopN` or partition-pruning `TopN`.
@@ -119,7 +119,7 @@ pub enum PartialColumn {
 pub enum LocalExec {
   /// Local key-value scan because the index cannot be pushed.
   KvScan,
-  /// Predicates TiKV cannot evaluate exactly.
+  /// Predicates that must evaluate in the local executor.
   LocalFilter {
     /// Retained predicates.
     pred_li: Vec<ExprId>,
@@ -169,7 +169,7 @@ pub struct RuntimeFilterHint {
 }
 
 impl RuntimeFilterHint {
-  /// Whether the hint may cross into TiKV.
+  /// Whether the hint may cross into the scan stage.
   pub fn is_enabled(&self) -> bool {
     !self.has_null && self.collation_is_binary && self.filter.is_some()
   }
@@ -178,11 +178,11 @@ impl RuntimeFilterHint {
 /// One analyzed query pipeline.
 #[derive(Debug, Clone)]
 pub struct PushdownPlan {
-  /// Operators executed by TiKV.
-  pub exec_li: Vec<TiKvExec>,
+  /// Operators executed in the scan pushdown stage.
+  pub exec_li: Vec<ScanPushdown>,
   /// Operators kept locally.
   pub local_li: Vec<LocalExec>,
-  /// TiKV read strategy.
+  /// Storage read strategy.
   pub read: ReadStrategy,
   /// Pruned key ranges.
   pub range_li: Vec<KeyRange>,
@@ -192,14 +192,10 @@ pub struct PushdownPlan {
   pub has_join: bool,
   /// Runtime filter hint derived from large static `IN` lists.
   pub runtime_filter: Option<RuntimeFilterHint>,
-  /// Identity output offsets forwarded to `DagRequest.output_offset_li`.
-  pub output_offset_li: Vec<u32>,
   /// Output column types used to build the response `FieldType` list.
   pub out_field_li: Vec<SqlType>,
   /// Handle columns forwarded as `IndexScan.primary_column_ids`.
   pub primary_col_id_li: Vec<ColId>,
-  /// Coprocessor request type: DAG or `REQ_TYPE_ANALYZE`.
-  pub req_type: i64,
   /// Storage source the scan reads.
   pub scan_route: ScanRoute,
   /// Plan node id of the pushed scan, or `None` for a scan-free pipeline.
@@ -225,13 +221,13 @@ pub struct LeafPushdown {
 }
 
 impl PushdownPlan {
-  /// Whether any operator reaches TiKV.
-  pub fn has_tikv(&self) -> bool {
+  /// Whether any operator enters the scan pushdown chain.
+  pub fn has_pushdown(&self) -> bool {
     !self.exec_li.is_empty()
   }
 
-  /// Whether a TiKV operator kind is present.
-  pub fn has_exec(&self, pred: impl Fn(&TiKvExec) -> bool) -> bool {
+  /// Whether a scan pushdown operator kind is present.
+  pub fn has_exec(&self, pred: impl Fn(&ScanPushdown) -> bool) -> bool {
     self.exec_li.iter().any(pred)
   }
 
@@ -271,7 +267,7 @@ pub struct SplitterCtx {
   /// Runtime values of statement parameters, indexed by parameter slot.
   pub param_value_li: Vec<OwnedDatum>,
   /// Whether the base table scan's projected columns and missing defaults fit
-  /// the real TiKV Row v2 and datum wire contract.
+  /// storage scan pushdown.
   pub table_scan_pushdown_ok: bool,
   /// Estimated scan row cardinality used to weigh static `IN` range pruning
   /// against a runtime Bloom filter hint.
@@ -323,7 +319,7 @@ pub struct VectorTopN {
 /// Result of aggregating one logical `Aggregate` node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AggAnalysis {
-  /// Whether the aggregate may run in TiKV at all.
+  /// Whether the aggregate may run inside scan pushdown at all.
   pub pushable: bool,
   /// Partial family when pushable.
   pub partial: Option<PartialAggKind>,
@@ -333,13 +329,13 @@ pub struct AggAnalysis {
   pub reason: Option<&'static str>,
 }
 
-/// Runtime counters collected from one TiKV coprocessor execution.
+/// Runtime counters collected from one scan pushdown execution.
 ///
-/// The executor fills this from `ExecDetailsV2`, paging rounds and lock
-/// resolution so `EXPLAIN (ANALYZE, TIKV)` renders measured facts instead of
+/// The executor fills this from storage execution, paging rounds and lock
+/// resolution so `EXPLAIN (ANALYZE, SCAN)` renders measured facts instead of
 /// estimates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DagRuntimeStat {
+pub struct ScanRuntimeStat {
   /// Regions touched.
   pub region_cnt: u32,
   /// Buckets touched.
@@ -388,8 +384,8 @@ pub struct DagRuntimeStat {
   pub leader_read: u64,
   /// Resolved timestamp used by `RcCheckTs`.
   pub rc_check_ts: u64,
-  /// TiKV CPU time attributed to this DAG, in microseconds.
-  pub tikv_cpu_us: u64,
+  /// Storage CPU time attributed to this scan, in microseconds.
+  pub cpu_us: u64,
 }
 
 /// Estimated cost of one physical plan node.

@@ -14,8 +14,6 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 5432;
 /// Default login role.
 pub const DEFAULT_USER: &str = "postgres";
-/// Default PD HTTP address.
-pub const DEFAULT_PD: &str = "127.0.0.1:2379";
 /// Default keyspace prefix shown by the operational commands.
 pub const DEFAULT_KEYSPACE_PREFIX: &str = "anydb";
 /// Default number of rows in one `repl verify-sync` chunk.
@@ -157,10 +155,8 @@ pub struct CliFileCfg {
   pub database: Option<String>,
   /// Org selected for the session.
   pub org: Option<String>,
-  /// API v2 keyspace prefix shared by every engine.
+  /// Keyspace prefix shared by every engine.
   pub keyspace_prefix: Option<String>,
-  /// PD HTTP address.
-  pub pd: Option<String>,
   /// Transport security mode.
   pub sslmode: Option<SslMode>,
   /// Disable TLS even when `sslmode` requests it.
@@ -187,12 +183,10 @@ pub struct GlobalCfg {
   pub database: Option<String>,
   /// Explicit org selected for the session.
   pub org: Option<String>,
-  /// API v2 keyspace prefix shared by every engine.
+  /// Keyspace prefix shared by every engine.
   pub keyspace_prefix: String,
   /// Whether the keyspace prefix was selected explicitly by the user or `.nt`.
   pub keyspace_prefix_explicit: bool,
-  /// PD HTTP address.
-  pub pd: String,
   /// Transport security mode after applying `--no-tls`.
   pub sslmode: SslMode,
   /// Default result layout.

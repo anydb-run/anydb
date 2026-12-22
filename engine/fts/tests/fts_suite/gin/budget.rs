@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 use anydb_base::{IndexId, PrefixRange, TimeoutBudget, TimeoutKind};
 use anydb_fts::{
   Error as GinError,
-  gin::{GinConfig, SCAN_PAGE, ShardedGin, TiKvGinStore},
+  gin::{GinConfig, SCAN_PAGE, ShardedGin, KvGinStore},
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::*;
@@ -17,7 +17,7 @@ use crate::support::*;
 fn not_query_streams_the_complement_without_the_universe() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1032, IndexId::new(32)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -64,7 +64,7 @@ fn not_query_streams_the_complement_without_the_universe() -> Result<(), TestErr
 fn empty_intersection_consumes_every_stacked_operand() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(
       GinConfig::new(1033, IndexId::new(33)).with_tokenizer(TsConfig::Simple),
     )?;
@@ -136,14 +136,14 @@ fn all_doc_set_pages_across_prefix_range_pages() -> Result<(), TestError> {
   let doc_cnt = SCAN_PAGE as usize + 3;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1041, IndexId::new(41)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     for index in 0..doc_cnt {
       insert_text(&gin, &mut txn, &alloc, &handle(index), "page range").await?;
     }
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let all = gin.all_doc_set(&mut store, TimeoutBudget::empty()).await?;
     assert_eq!(
       all.len(),
@@ -159,7 +159,7 @@ fn all_doc_set_pages_across_prefix_range_pages() -> Result<(), TestError> {
 fn expired_budget_is_rejected_before_a_prefix_scan() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1042, IndexId::new(42)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -168,7 +168,7 @@ fn expired_budget_is_rejected_before_a_prefix_scan() -> Result<(), TestError> {
       .checked_sub(Duration::from_secs(1))
       .expect("a past instant");
     let budget = TimeoutBudget::new(Some(deadline), None, None);
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .all_doc_set(&mut store, budget)
       .await
@@ -183,7 +183,7 @@ fn expired_budget_is_rejected_before_a_prefix_scan() -> Result<(), TestError> {
 fn expired_budget_is_rejected_before_a_lexeme_scan() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1043, IndexId::new(43)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -192,7 +192,7 @@ fn expired_budget_is_rejected_before_a_lexeme_scan() -> Result<(), TestError> {
       .checked_sub(Duration::from_secs(1))
       .expect("a past instant");
     let budget = TimeoutBudget::new(None, Some(deadline), None);
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .search(&mut store, &TsQuery::lexeme("alpha"), budget)
       .await

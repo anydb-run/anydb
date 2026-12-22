@@ -3,14 +3,14 @@
 use std::error;
 
 use anydb_admin_core::{
-  AdminIdentity, OrgAdminSpi, TiKvAdminPlane, UserAdminSpi,
+  AdminIdentity, KvAdminPlane, OrgAdminSpi, UserAdminSpi,
   spi::{DbCreateReq, UserBindReq, UserRotateReq},
 };
 use anydb_base::{
   AuthCredential, EngineKind, MetaUsageCtx, OrgId, RoleId, RoleScope, TimeoutBudget,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult, TiKvOrgStore};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, OrgStore, Result as OrgResult};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -78,12 +78,11 @@ fn assert_metered(ctx: &MetaUsageCtx, org_id: OrgId, label: &str) {
 fn every_admin_mutation_reports_metadata_usage() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let seed_store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let seed_store = OrgStore::new(client.clone());
     let ctx = MetaUsageCtx::new();
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys").with_meta_usage(ctx.clone());
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys").with_meta_usage(ctx.clone());
     let plat = platform_identity(1);
 
     let org = plane.org_ensure(&plat, 10, 100, budget()).await?;

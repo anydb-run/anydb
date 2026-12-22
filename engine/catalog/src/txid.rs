@@ -14,19 +14,16 @@
 //! overflow), allocation fails loudly with [`Error::TxIdExhausted`] instead of
 //! wrapping back into reserved or potentially live transaction identifiers.
 
-use std::{
-  cell::RefCell,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, time::Duration};
 
-use anydb_base::{TimeoutBudget, crc32};
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
-use hio::time::sleep;
-use hipstr::LocalHipStr;
+use anydb_base::TimeoutBudget;
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
+use crc32fast::hash as crc32;
+use hio_exec::sleep;
 
 use crate::{
-  Error, Result, commit_mutation_li_at, is_cas_conflict, txid_watermark_key,
+  CatalogMutation, Error, Result, commit_txn_mutations, error::budget_deadline, is_cas_conflict,
+  txid_watermark_key,
 };
 
 /// Smallest normal PostgreSQL-compatible write transaction identifier.
@@ -55,9 +52,6 @@ const CAS_BACKOFF_BASE_MS: u64 = 1;
 
 /// Maximum backoff between CAS conflict retries.
 const CAS_BACKOFF_MAX_MS: u64 = 32;
-
-/// Metrics label attached to durable write transaction-id reservations.
-const REQUEST_SOURCE: &str = "internal_txid";
 
 /// Durable per-database write transaction-id watermark.
 ///
@@ -116,7 +110,9 @@ impl TxIdWatermark {
     }
     let (org_raw, rest) = rest.split_first_chunk::<8>().ok_or(Error::CorruptValue)?;
     let (db_raw, epoch_raw) = rest.split_first_chunk::<8>().ok_or(Error::CorruptValue)?;
-    let (epoch_raw, _) = epoch_raw.split_first_chunk::<8>().ok_or(Error::CorruptValue)?;
+    let (epoch_raw, _) = epoch_raw
+      .split_first_chunk::<8>()
+      .ok_or(Error::CorruptValue)?;
     let org_id = u64::from_be_bytes(*org_raw);
     let db_id = u64::from_be_bytes(*db_raw);
     let epoch = u64::from_be_bytes(*epoch_raw);
@@ -170,7 +166,9 @@ impl LocalPool {
       return;
     }
     let insert_idx = self.range_li.partition_point(|range| range.cur > start);
-    self.range_li.insert(insert_idx, LocalRange { cur: start, end });
+    self
+      .range_li
+      .insert(insert_idx, LocalRange { cur: start, end });
   }
 }
 
@@ -179,7 +177,7 @@ impl LocalPool {
 /// The allocator uses `RefCell` instead of atomics or mutexes because each core
 /// runs on its own single-threaded runtime and owns one `Rc<TxIdAllocator>` per
 /// `(org_id, db_id)` domain.
-pub struct TxIdAllocator<B: KvClient + Clone + 'static> {
+pub struct TxIdAllocator<B: KvStore> {
   backend: B,
   org_id: u64,
   db_id: u64,
@@ -188,7 +186,7 @@ pub struct TxIdAllocator<B: KvClient + Clone + 'static> {
   local: RefCell<LocalPool>,
 }
 
-impl<B: KvClient + Clone + 'static> TxIdAllocator<B> {
+impl<B: KvStore> TxIdAllocator<B> {
   /// Builds an allocator with the fixed [`TXID_BATCH_SIZE`].
   pub fn new(backend: B, org_id: u64, db_id: u64) -> Self {
     Self {
@@ -261,27 +259,12 @@ impl<B: KvClient + Clone + 'static> TxIdAllocator<B> {
     Ok(assigned)
   }
 
-  /// Reserves one disjoint `[start, end)` batch through TiKV optimistic CAS.
+  /// Reserves one disjoint `[start, end)` batch through optimistic MVCC CAS.
   async fn reserve_batch(&self, budget: TimeoutBudget) -> Result<(u64, u64)> {
     for attempt in 0..MAX_CAS_ROUND {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Timeout(kind)));
-      }
-      let start_ts = self.backend.tso().await?;
-      let raw_opt = self
-        .backend
-        .get(GetReq {
-          key_li: vec![self.key.clone()],
-          ts: start_ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-        })
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
+      let deadline = budget_deadline(budget)?;
+      let txn = self.backend.begin(deadline).await?;
+      let raw_opt = txn.get(&self.key, deadline).await?;
       let (seen, prev) = match raw_opt {
         Some(raw) => (true, TxIdWatermark::decode(&raw, self.org_id, self.db_id)?),
         None => (
@@ -325,31 +308,24 @@ impl<B: KvClient + Clone + 'static> TxIdAllocator<B> {
         epoch: prev.epoch,
         next_xid: prev_next_xid,
       })?;
-      let assertion = if seen {
-        Assertion::Exist
+      let cond = if seen {
+        WriteCond::IfPresent
       } else {
-        Assertion::NotExist
+        WriteCond::IfAbsent
       };
-      let mutation = MutationEntry::put(&self.key, &next.encode()).with_assertion(assertion);
-      match commit_mutation_li_at(
-        &self.backend,
-        start_ts,
-        vec![mutation],
-        &self.key,
-        budget,
-        REQUEST_SOURCE,
-      )
-      .await
-      {
+      let mutation = CatalogMutation::put(&self.key, &next.encode()).with_cond(cond);
+      match commit_txn_mutations(&self.backend, txn, vec![mutation], budget).await {
         Ok(_) => return Ok((prev_next_xid, end)),
-        Err(err) if is_cas_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
+        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
           let shift = (attempt as u32).min(5);
-          let delay_ms = CAS_BACKOFF_BASE_MS.saturating_mul(1_u64 << shift).min(CAS_BACKOFF_MAX_MS);
+          let delay_ms = CAS_BACKOFF_BASE_MS
+            .saturating_mul(1_u64 << shift)
+            .min(CAS_BACKOFF_MAX_MS);
           sleep(Duration::from_millis(delay_ms)).await;
         }
-        Err(err) => return Err(Error::Kv(err)),
+        Err(err) => return Err(err),
       }
     }
-    Err(Error::Kv(KvError::Conflict))
+    Err(Error::Kv(KvErr::Conflict))
   }
 }

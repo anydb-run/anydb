@@ -1,8 +1,8 @@
 //! One-hour summary mutation builder for sealed usage rows.
 
 use anydb_base::{MetaUsageDelta, RawUsageDelta, TimeoutBudget};
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_catalog::{CatalogMutation, CatalogOp};
+use anydb_kv_spi::{KvTxn, WriteCond};
 use ihash::{HashMap, HashSet};
 
 use super::{KvPair, MetaRow, RawRow, SpaceDelta, TOMBSTONE_RETENTION_HOURS, Traffic};
@@ -12,33 +12,36 @@ use crate::{
     db_summary_key, decode_db_summary_key, month_end_hour, month_of_hour, org_summary_key,
     user_summary_key,
   },
-  ops::{decode_opt, read_many},
+  ops::{decode_opt, read_many_txn},
   summary::{
     DbSummary, MonthSummary, OrgSpaceSummary, UserSpaceSummary, apply_signed_count, month_chain,
     settle_idle_month,
   },
 };
 
-pub(super) fn mutation_usage(mutation_li: &[MutationEntry]) -> (usize, usize) {
+pub(super) fn mutation_usage(mutation_li: &[CatalogMutation]) -> (usize, usize) {
   let mut keys = 0_usize;
   let mut bytes = 0_usize;
   for entry in mutation_li {
     keys = keys.saturating_add(1);
+    let val_len = match &entry.op {
+      CatalogOp::Put(val) => val.len(),
+      CatalogOp::Delete | CatalogOp::Lock | CatalogOp::SharedLock => 0,
+    };
     bytes = bytes
       .saturating_add(entry.key.len())
-      .saturating_add(entry.value.len());
+      .saturating_add(val_len);
   }
   (keys, bytes)
 }
 
-pub(super) async fn fold_batch_mutations<B: KvClient + Clone + 'static>(
-  backend: &B,
+pub(super) async fn fold_batch_mutations<T: KvTxn>(
+  txn: &T,
   hour: u64,
   raw_li: &[RawRow],
   meta_li: &[MetaRow],
-  ts: u64,
   budget: TimeoutBudget,
-) -> Result<Option<Vec<MutationEntry>>> {
+) -> Result<Option<Vec<CatalogMutation>>> {
   let mut raw_by_db_user: HashMap<(u64, u64, u64), RawUsageDelta> = HashMap::default();
   let mut raw_by_db: HashMap<(u64, u64), i64> = HashMap::default();
   let mut traffic_by_user: HashMap<(u64, u64), Traffic> = HashMap::default();
@@ -65,7 +68,7 @@ pub(super) async fn fold_batch_mutations<B: KvClient + Clone + 'static>(
     entry.add(row.delta);
   }
   fold_hour_once(FoldHourCtx {
-    backend,
+    txn,
     hour,
     raw_li,
     meta_li,
@@ -74,14 +77,13 @@ pub(super) async fn fold_batch_mutations<B: KvClient + Clone + 'static>(
     meta_by_db: &meta_by_db,
     traffic_by_user: &traffic_by_user,
     traffic_by_org: &traffic_by_org,
-    ts,
     budget,
   })
   .await
 }
 
-struct FoldHourCtx<'a, B: KvClient + Clone + 'static> {
-  backend: &'a B,
+struct FoldHourCtx<'a, T: KvTxn> {
+  txn: &'a T,
   hour: u64,
   raw_li: &'a [RawRow],
   meta_li: &'a [MetaRow],
@@ -90,15 +92,14 @@ struct FoldHourCtx<'a, B: KvClient + Clone + 'static> {
   meta_by_db: &'a HashMap<(u64, u64), MetaUsageDelta>,
   traffic_by_user: &'a HashMap<(u64, u64), Traffic>,
   traffic_by_org: &'a HashMap<u64, Traffic>,
-  ts: u64,
   budget: TimeoutBudget,
 }
 
-async fn fold_hour_once<B: KvClient + Clone + 'static>(
-  ctx: FoldHourCtx<'_, B>,
-) -> Result<Option<Vec<MutationEntry>>> {
+async fn fold_hour_once<T: KvTxn>(
+  ctx: FoldHourCtx<'_, T>,
+) -> Result<Option<Vec<CatalogMutation>>> {
   let FoldHourCtx {
-    backend,
+    txn,
     hour,
     raw_li,
     meta_li,
@@ -107,7 +108,6 @@ async fn fold_hour_once<B: KvClient + Clone + 'static>(
     meta_by_db,
     traffic_by_user,
     traffic_by_org,
-    ts,
     budget,
   } = ctx;
   let mut db_keys = Vec::new();
@@ -122,7 +122,7 @@ async fn fold_hour_once<B: KvClient + Clone + 'static>(
       db_keys.push(db_summary_key(org_id, db_id).to_vec());
     }
   }
-  let db_fetched = read_many(backend, &db_keys, ts, budget).await?;
+  let db_fetched = read_many_txn(txn, &db_keys, budget).await?;
   let mut db_old_map: HashMap<(u64, u64), DbSummary> = HashMap::default();
   for key in &db_keys {
     let Some(value) = db_fetched.get(key.as_slice()).and_then(Option::as_deref) else {
@@ -242,7 +242,7 @@ async fn fold_hour_once<B: KvClient + Clone + 'static>(
   for &org_id in &affected_orgs {
     space_key_li.push(org_summary_key(org_id, 0).to_vec());
   }
-  let mut fetched = read_many(backend, &space_key_li, ts, budget).await?;
+  let mut fetched = read_many_txn(txn, &space_key_li, budget).await?;
 
   let mut month_key_set: HashSet<Vec<u8>> = HashSet::default();
   for &(org_id, user_id) in &affected_users {
@@ -267,7 +267,7 @@ async fn fold_hour_once<B: KvClient + Clone + 'static>(
   }
   let mut month_key_li: Vec<Vec<u8>> = month_key_set.into_iter().collect();
   month_key_li.sort_unstable();
-  let month_fetched = read_many(backend, &month_key_li, ts, budget).await?;
+  let month_fetched = read_many_txn(txn, &month_key_li, budget).await?;
   fetched.extend(month_fetched);
 
   let mut new_user_space: HashMap<(u64, u64), UserSpaceSummary> = HashMap::default();
@@ -402,16 +402,16 @@ async fn fold_hour_once<B: KvClient + Clone + 'static>(
   let mut put_li: Vec<KvPair> = puts.into_iter().collect();
   put_li.sort_unstable_by(|left, right| left.0.cmp(&right.0));
   for (key, value) in put_li {
-    mutation_li.push(MutationEntry::put(&key, &value));
+    mutation_li.push(CatalogMutation::put(&key, &value));
   }
   for key in delete_db_key_li {
-    mutation_li.push(MutationEntry::delete(&key));
+    mutation_li.push(CatalogMutation::delete(&key));
   }
   for row in raw_li {
-    mutation_li.push(MutationEntry::delete(&row.key).with_assertion(Assertion::Exist));
+    mutation_li.push(CatalogMutation::delete(&row.key).with_cond(WriteCond::IfPresent));
   }
   for row in meta_li {
-    mutation_li.push(MutationEntry::delete(&row.key).with_assertion(Assertion::Exist));
+    mutation_li.push(CatalogMutation::delete(&row.key).with_cond(WriteCond::IfPresent));
   }
   if mutation_li.is_empty() {
     return Ok(None);

@@ -29,7 +29,7 @@
 use core::{cell::Cell, marker::PhantomData, result::Result as CoreResult};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso};
-use hio::chan::{MAsyncRx, MAsyncTx, RecvErr, mpmc};
+use hio_chan::{MAsyncRx, MAsyncTx, RecvErr, mpmc};
 
 mod deliver;
 mod router;

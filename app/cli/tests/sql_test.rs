@@ -1,9 +1,10 @@
 //! SQL generation and the PostgreSQL lexical statement splitter.
 
 use anydb_cli::sql::{
-  LOCK, MAX_CONN, TimeoutSet, alter_database, alter_role, create_org, quote_ident, quote_literal,
+  LOCK, MAX_CONN, TimeoutSet, alter_database, alter_role, create_org, quote_literal,
   reset_option_li, split_statement, split_statement_state,
 };
+use anydb_pg_proto::quote_ident;
 
 #[test]
 fn quotes_identifier_and_literal() {

@@ -64,7 +64,7 @@ fn limit_ties_rows(
   )
   .with_ties(vec![SortKeySpec::asc(0)]);
   let rt = Runtime::new()?;
-  Ok(rt.block_on(collect(&mut PhysExec::Limit(limit_exec)))?)
+  Ok(rt.block_on(collect(&mut PhysExec::<ScopedMemKvStore>::Limit(limit_exec)))?)
 }
 
 #[test]
@@ -94,7 +94,12 @@ fn abort_token_and_failed_txn_state_map_to_sqlstate() -> TestResult {
     assert_eq!(error.sqlstate(), "57014");
 
     let past = Instant::now() - Duration::from_millis(1);
-    let mut context = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::new(Some(past), None, None));
+    let mut context =
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::new(
+        Some(past),
+        None,
+        None,
+      ));
     let mut exec = PhysExec::Values(ValuesExec::new(vec![SqlType::Int8], vec![int(&[1])]));
     let error = exec.next_chunk(&mut context).await.expect_err("timeout");
     assert_eq!(error.sqlstate(), "57014");
@@ -113,7 +118,7 @@ fn abort_token_and_failed_txn_state_map_to_sqlstate() -> TestResult {
 fn point_get_reads_rows_and_applies_residual_selection() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     store.insert(
@@ -152,35 +157,36 @@ fn point_get_reads_rows_and_applies_residual_selection() -> TestResult {
 }
 
 #[test]
-fn tikv_dag_pull_returns_seeded_rows() -> TestResult {
+fn table_scan_pull_returns_seeded_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    cluster.seed_table(
-      1024,
-      vec![
-        CoprRow::new(
-          Vec::new(),
-          vec![CoprValue::Int(1), CoprValue::Text("a".into())],
-        ),
-        CoprRow::new(
-          Vec::new(),
-          vec![CoprValue::Int(2), CoprValue::Text("b".into())],
-        ),
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(1),
+      &[
+        (ColId::new(1), OwnedDatum::Int8(1)),
+        (ColId::new(2), OwnedDatum::Text("a".into())),
       ],
-    );
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let plan = DagPlan::table_scan(1024, Vec::new());
-    let exec = TiKvDagExec::new(
-      client,
-      plan,
-      Vec::new(),
-      Vec::new(),
-      cluster.tso_one(),
+    )?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(2),
+      &[
+        (ColId::new(1), OwnedDatum::Int8(2)),
+        (ColId::new(2), OwnedDatum::Text("b".into())),
+      ],
+    )?;
+    let txn = Rc::new(Mutex::new(txn));
+    let exec = TableScanExec::new(
+      store,
+      txn,
+      vec![ColId::new(1), ColId::new(2)],
       vec![SqlType::Int8, SqlType::Text],
     );
-    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Table(exec)));
     let row_li = collect(&mut exec).await?;
     assert_eq!(row_li.len(), 2);
     assert_eq!(row_li[1][1], OwnedDatum::Text("b".into()));
@@ -189,36 +195,43 @@ fn tikv_dag_pull_returns_seeded_rows() -> TestResult {
   Ok(())
 }
 
-fn datum_encode(value: i64, out: &mut Vec<u8>) -> Result<(), Box<dyn error::Error>> {
-  anydb_tuple::encode_key(&KeyDatum::Int(value), out)?;
-  Ok(())
-}
-
 #[test]
-fn tikv_scan_decodes_stage_one_extended_types() -> TestResult {
+fn table_scan_decodes_stage_one_extended_types() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    cluster.seed_table(
-      1024,
-      vec![CoprRow::new(
-        Vec::new(),
-        vec![
-          CoprValue::Int(2024),
-          CoprValue::Uint(7),
-          CoprValue::Int(7),
-          CoprValue::Uint(7),
-          CoprValue::Int(7),
-          CoprValue::Float(1.5),
-          CoprValue::Float(2.5),
-          CoprValue::Bytea(vec![1, 2].into()),
-          CoprValue::Text("x".into()),
-          CoprValue::Int(7),
-        ],
-      )],
-    );
-    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut meta = table_meta();
+    meta.column_li = vec![
+      ColumnMeta::new(ColId::new(1), "y", SqlType::Year),
+      ColumnMeta::new(ColId::new(2), "o", SqlType::Oid),
+      ColumnMeta::new(ColId::new(3), "s", SqlType::Set64),
+      ColumnMeta::new(ColId::new(4), "x", SqlType::Xid),
+      ColumnMeta::new(ColId::new(5), "c", SqlType::Cid),
+      ColumnMeta::new(ColId::new(6), "f4", SqlType::BinaryFloat),
+      ColumnMeta::new(ColId::new(7), "f8", SqlType::BinaryDouble),
+      ColumnMeta::new(ColId::new(8), "r", SqlType::Raw),
+      ColumnMeta::new(ColId::new(9), "b", SqlType::Blob),
+      ColumnMeta::new(ColId::new(10), "cl", SqlType::Clob),
+    ];
+    let store = TableStore::new(meta, ColId::new(1))?;
+    store.insert(
+      &mut txn,
+      &Handle::Int(2024),
+      &[
+        (ColId::new(1), OwnedDatum::Int2(2024)),
+        (ColId::new(2), OwnedDatum::Oid(7)),
+        (ColId::new(3), OwnedDatum::Uint8(7)),
+        (ColId::new(4), OwnedDatum::Uint4(7)),
+        (ColId::new(5), OwnedDatum::Uint4(7)),
+        (ColId::new(6), OwnedDatum::Float4(1.5)),
+        (ColId::new(7), OwnedDatum::Float8(2.5)),
+        (ColId::new(8), OwnedDatum::Bytea(vec![1, 2].into())),
+        (ColId::new(9), OwnedDatum::Bytea(b"x".to_vec().into())),
+        (ColId::new(10), OwnedDatum::Text("7".into())),
+      ],
+    )?;
+    let txn = Rc::new(Mutex::new(txn));
     let out_ty = vec![
       SqlType::Year,
       SqlType::Oid,
@@ -231,15 +244,13 @@ fn tikv_scan_decodes_stage_one_extended_types() -> TestResult {
       SqlType::Blob,
       SqlType::Clob,
     ];
-    let exec = TiKvDagExec::new(
-      client,
-      DagPlan::table_scan(1024, Vec::new()),
-      Vec::new(),
-      Vec::new(),
-      cluster.tso_one(),
+    let exec = TableScanExec::new(
+      store,
+      txn,
+      (1..=10).map(ColId::new).collect(),
       out_ty,
     );
-    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Table(exec)));
     let row_li = collect(&mut exec).await?;
     assert_eq!(
       row_li,
@@ -261,47 +272,6 @@ fn tikv_scan_decodes_stage_one_extended_types() -> TestResult {
   Ok(())
 }
 
-#[test]
-fn select_response_decodes_default_and_chunk_rows() -> TestResult {
-  let field_li = vec![
-    anydb_kv::field_type(SqlType::Int8),
-    anydb_kv::field_type(SqlType::Int8),
-  ];
-  let out_ty = vec![SqlType::Int8, SqlType::Int8];
-
-  let mut default_row = Vec::new();
-  datum_encode(7, &mut default_row)?;
-  datum_encode(8, &mut default_row)?;
-  let response = tipb::SelectResponse {
-    encode_type: tipb::EncodeType::TypeDefault as i32,
-    chunk_li: vec![tipb::Chunk {
-      row_data: default_row,
-      row_meta_li: Vec::new(),
-    }],
-    ..Default::default()
-  };
-  let row_li = decode_rows(&response.encode_to_vec(), &field_li, &out_ty, &[])?;
-  assert_eq!(row_li, vec![int(&[7, 8])]);
-
-  let mut chunk_row = Vec::new();
-  for value in [11_i64, 12] {
-    chunk_row.extend_from_slice(&1_u32.to_le_bytes());
-    chunk_row.extend_from_slice(&0_u32.to_le_bytes());
-    chunk_row.extend_from_slice(&value.to_le_bytes());
-  }
-  let response = tipb::SelectResponse {
-    encode_type: tipb::EncodeType::TypeChunk as i32,
-    chunk_li: vec![tipb::Chunk {
-      row_data: chunk_row,
-      row_meta_li: Vec::new(),
-    }],
-    ..Default::default()
-  };
-  let row_li = decode_rows(&response.encode_to_vec(), &field_li, &out_ty, &[])?;
-  assert_eq!(row_li, vec![int(&[11, 12])]);
-  Ok(())
-}
-
 // Keep per-row values compact. Result must reuse the error's storage.
 const _: () = {
   use core::mem::size_of;
@@ -309,7 +279,7 @@ const _: () = {
   assert!(size_of::<ScalarExpr>() <= 40);
   assert!(size_of::<Error>() == 24);
   assert!(size_of::<anydb_exec::Result<()>>() == size_of::<Error>());
-  assert!(size_of::<PhysExec<MockTiKvClient>>() <= 256);
+  assert!(size_of::<PhysExec<ScopedMemKvStore>>() <= 256);
 };
 
 #[test]

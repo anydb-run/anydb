@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use anydb_tuple::{
-  BYTEA_TAG, INT_TAG, KeyDatum, MAX_TAG, UINT_TAG, VectorFloat32Ref, decode_key, decode_value,
+  BYTEA_TAG, INT_TAG, KeyDatum, UINT_TAG, VectorFloat32Ref, decode_key, decode_value,
   encode_decimal, encode_key, encode_value, key_datum_len, value_datum_len,
 };
 
@@ -81,18 +81,26 @@ fn strong_domain_rejects_cross_domain_tags_and_sentinels() -> TestResult {
     value_only_li.push(encoded);
   }
   assert_eq!(
-    value_only_li
-      .iter()
-      .map(|raw| raw[0])
-      .collect::<Vec<_>>(),
-    vec![VAR_INT_TAG, VAR_UINT_TAG, COMPACT_BYTEA_TAG, VECTOR_FLOAT32_TAG]
+    value_only_li.iter().map(|raw| raw[0]).collect::<Vec<_>>(),
+    vec![
+      VAR_INT_TAG,
+      VAR_UINT_TAG,
+      COMPACT_BYTEA_TAG,
+      VECTOR_FLOAT32_TAG
+    ]
   );
   for raw in value_only_li {
-    assert!(key_datum_len(&raw).is_err(), "key_datum_len accepted {raw:?}");
+    assert!(
+      key_datum_len(&raw).is_err(),
+      "key_datum_len accepted {raw:?}"
+    );
     let mut cursor = raw.as_slice();
-    assert!(decode_key(&mut cursor).is_err(), "decode_key accepted {raw:?}");
+    assert!(
+      decode_key(&mut cursor).is_err(),
+      "decode_key accepted {raw:?}"
+    );
   }
-  for sentinel in [vec![BYTEA_TAG], vec![MAX_TAG]] {
+  for sentinel in [vec![BYTEA_TAG], vec![0xFA]] {
     assert!(
       key_datum_len(&sentinel).is_err(),
       "key_datum_len accepted sentinel {sentinel:?}"
@@ -130,7 +138,7 @@ fn strong_domain_rejects_cross_domain_tags_and_sentinels() -> TestResult {
       "decode_value accepted {raw:?}"
     );
   }
-  for sentinel in [vec![BYTEA_TAG], vec![MAX_TAG]] {
+  for sentinel in [vec![BYTEA_TAG], vec![0xFA]] {
     assert!(
       value_datum_len(&sentinel).is_err(),
       "value_datum_len accepted sentinel {sentinel:?}"
@@ -142,9 +150,6 @@ fn strong_domain_rejects_cross_domain_tags_and_sentinels() -> TestResult {
     );
   }
 
-  let mut out = Vec::new();
-  assert!(encode_value(&KeyDatum::Min, &mut out).is_err());
-  assert!(encode_value(&KeyDatum::Max, &mut out).is_err());
   Ok(())
 }
 
@@ -171,4 +176,17 @@ fn truncated_datums_are_rejected() -> TestResult {
   // Negative zigzag varint length (0x01 => -1) under COMPACT_BYTEA_TAG must be rejected.
   assert!(value_datum_len(&[0x02, 0x01, 0x00]).is_err());
   Ok(())
+}
+
+#[test]
+fn decimal_width_and_decoding_reject_the_same_short_payload() {
+  let raw = [0x06, 1, 0];
+  let mut key = raw.as_slice();
+  let mut value = raw.as_slice();
+  assert!(key_datum_len(&raw).is_err());
+  assert!(value_datum_len(&raw).is_err());
+  assert!(decode_key(&mut key).is_err());
+  assert!(decode_value(&mut value).is_err());
+  assert_eq!(key, raw);
+  assert_eq!(value, raw);
 }

@@ -9,24 +9,20 @@ use std::{
 };
 
 use anydb_base::{
-  AdaptiveWindow, ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  TimeoutCeiling, Tso,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, Error, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, MetaObject,
   ReplicaIdentity, TableExtList, TableMeta, db_key, schema_key,
 };
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  MutOp, Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
@@ -34,31 +30,25 @@ type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 /// One same-name generation registered while the tail of the previous deletion
 /// is still sweeping.
 struct RecreatePlan {
-  catalog: Catalog<MockTiKvClient>,
+  catalog: Catalog<ScopedMemKvStore>,
   org_id: OrgId,
   meta: DatabaseMeta,
   schema: MetaObject,
   table: TableMeta,
 }
 
-/// Mock client that injects the storage-visible effects of the races the
+/// Mock store that injects the storage-visible effects of the races the
 /// deletion path must survive.
-///
-/// A pre-clean round commits a `WriteType::Lock` record on the descriptor row,
-/// so a delete transaction that snapshots before that commit fails with
-/// `WriteConflict` exactly like real TiKV. The optional recreation models a
-/// same-name database committed inside the first tail-sweep scan.
 struct FaultClient {
-  inner: MockTiKvClient,
+  inner: ScopedMemKvStore,
   probe: Vec<u8>,
   stale_armed: Rc<Cell<bool>>,
   lock_commit_ts: Rc<Cell<u64>>,
-  lock_start_ts: Rc<Cell<u64>>,
   delete_start_ts: Rc<Cell<u64>>,
   tail_armed: Rc<Cell<bool>>,
   recreate: Rc<RefCell<Option<RecreatePlan>>>,
   tail_pair_li: Rc<RefCell<Option<PairLi>>>,
-  /// Rejects every prewrite once armed, modelling a peer that always wins.
+  /// Rejects every commit once armed, modelling a peer that always wins.
   conflict_armed: Rc<Cell<bool>>,
   conflict_cnt: Rc<Cell<u32>>,
 }
@@ -70,7 +60,6 @@ impl Clone for FaultClient {
       probe: self.probe.clone(),
       stale_armed: Rc::clone(&self.stale_armed),
       lock_commit_ts: Rc::clone(&self.lock_commit_ts),
-      lock_start_ts: Rc::clone(&self.lock_start_ts),
       delete_start_ts: Rc::clone(&self.delete_start_ts),
       tail_armed: Rc::clone(&self.tail_armed),
       recreate: Rc::clone(&self.recreate),
@@ -82,13 +71,12 @@ impl Clone for FaultClient {
 }
 
 impl FaultClient {
-  fn new(inner: MockTiKvClient, probe: Vec<u8>) -> Self {
+  fn new(inner: ScopedMemKvStore, probe: Vec<u8>) -> Self {
     Self {
       inner,
       probe,
       stale_armed: Rc::new(Cell::new(false)),
       lock_commit_ts: Rc::new(Cell::new(0)),
-      lock_start_ts: Rc::new(Cell::new(0)),
       delete_start_ts: Rc::new(Cell::new(0)),
       tail_armed: Rc::new(Cell::new(false)),
       recreate: Rc::new(RefCell::new(None)),
@@ -97,229 +85,212 @@ impl FaultClient {
       conflict_cnt: Rc::new(Cell::new(0)),
     }
   }
-}
 
-impl KvIdentity for FaultClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
+  fn to_tso_u64(ts: HlcTs) -> u64 {
+    Tso::compose(ts.physical_ms, u64::from(ts.logical))
+      .map(Tso::get)
+      .unwrap_or(0)
   }
 }
 
-impl KvClient for FaultClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
+struct FaultTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  client: FaultClient,
+  has_lock: bool,
+  has_delete: bool,
+}
+
+impl KvTxn for FaultTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let hit = self.stale_armed.replace(false)
-      && req
-        .key_li
-        .iter()
-        .any(|key| key.as_slice() == self.probe.as_slice());
-    if hit {
-      return Ok(req.key_li.iter().map(|_| None).collect());
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    if key == self.client.probe.as_slice() && self.client.stale_armed.replace(false) {
+      return Ok(None);
     }
-    self.inner.get(req).await
+    self.inner.get(key, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if self.tail_armed.replace(false) {
-      let plan = self.recreate.borrow_mut().take();
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if key_li.contains(&self.client.probe.as_slice()) && self.client.stale_armed.replace(false) {
+      return Ok(key_li.iter().map(|_| None).collect());
+    }
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    if self.client.tail_armed.replace(false) {
+      let plan = self.client.recreate.borrow_mut().take();
       if let Some(plan) = plan {
         let budget = TimeoutBudget::empty();
         plan
           .catalog
           .register_database(plan.org_id, &plan.meta, None, budget)
           .await
-          .map_err(|_| KvError::RegionError("tail recreation failed"))?;
+          .map_err(|_| KvErr::Unavailable("tail recreation failed".into()))?;
         plan
           .catalog
           .put_schema(&plan.schema, budget)
           .await
-          .map_err(|_| KvError::RegionError("tail recreation failed"))?;
+          .map_err(|_| KvErr::Unavailable("tail recreation failed".into()))?;
         plan
           .catalog
           .register_table_with_ext(&plan.table, 1, &TableExtList::default(), budget)
           .await
-          .map_err(|_| KvError::RegionError("tail recreation failed"))?;
+          .map_err(|_| KvErr::Unavailable("tail recreation failed".into()))?;
       }
-      let pair_li = self.tail_pair_li.borrow_mut().take();
+      let pair_li = self.client.tail_pair_li.borrow_mut().take();
       if let Some(pair_li) = pair_li {
-        return Ok(pair_li);
+        return Ok(
+          pair_li
+            .into_iter()
+            .map(|(key, val)| KvPair { key, val })
+            .collect(),
+        );
       }
     }
-    self.inner.scan(req).await
+    self.inner.scan(range, deadline).await
   }
 
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
   }
 
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    if key.as_slice() == self.client.probe.as_slice() {
+      self.has_delete = true;
+    }
+    self.inner.delete(key)
   }
 
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    if key.as_slice() == self.client.probe.as_slice() {
+      self.has_delete = true;
+    }
+    self.inner.delete_cond(key, cond)
   }
 
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
   ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
+    if key_li.contains(&self.client.probe.as_slice()) {
+      self.has_lock = true;
+    }
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
 
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
   }
 
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    if self.client.conflict_armed.get() {
+      self
+        .client
+        .conflict_cnt
+        .set(self.client.conflict_cnt.get().saturating_add(1));
+      let _ = self.inner.rollback().await;
+      return Err(KvErr::Conflict);
+    }
+    let start_ts = FaultClient::to_tso_u64(self.inner.start_ts());
+    if self.has_delete {
+      let lock_commit_ts = self.client.lock_commit_ts.get();
+      if lock_commit_ts != 0 && start_ts < lock_commit_ts {
+        let _ = self.inner.rollback().await;
+        return Err(KvErr::Conflict);
+      }
+      self.client.delete_start_ts.set(start_ts);
+    }
+    let res = self.inner.commit(deadline).await?;
+    let commit_ts = FaultClient::to_tso_u64(res.commit_ts);
+    if self.has_lock && !self.has_delete {
+      self.client.lock_commit_ts.set(commit_ts);
+    }
+    if self.has_delete {
+      self.client.tail_armed.set(true);
+    }
+    Ok(res)
   }
 
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
   }
 }
 
-impl KvTxnRpc for FaultClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    if self.conflict_armed.get() {
-      self
-        .conflict_cnt
-        .set(self.conflict_cnt.get().saturating_add(1));
-      return Err(KvError::Conflict);
+impl KvStore for FaultClient {
+  type Txn = FaultTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    if key == self.probe.as_slice() && self.stale_armed.replace(false) {
+      return Ok(None);
     }
-    let mut has_lock = false;
-    let mut has_delete = false;
-    for entry in req.mutation_li.iter() {
-      if entry.key.as_slice() != self.probe.as_slice() {
-        continue;
-      }
-      match entry.op {
-        MutOp::Lock => has_lock = true,
-        MutOp::Delete => has_delete = true,
-        MutOp::Put | MutOp::SharedLock => {}
-      }
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if key_li.contains(&self.probe.as_slice()) && self.stale_armed.replace(false) {
+      return Ok(key_li.iter().map(|_| None).collect());
     }
-    if has_delete {
-      // The pre-clean round committed a lock record on the descriptor row at a
-      // newer timestamp than this transaction's snapshot, so TiKV rejects the
-      // delete with a write conflict.
-      let lock_commit_ts = self.lock_commit_ts.get();
-      if lock_commit_ts != 0 && req.start_ts < lock_commit_ts {
-        return Err(KvError::Conflict);
-      }
-      self.delete_start_ts.set(req.start_ts);
-    }
-    if has_lock {
-      self.lock_start_ts.set(req.start_ts);
-    }
-    let resp = self.inner.prewrite(req).await?;
-    // A one-phase prewrite commits without a separate `Commit` RPC, so the
-    // committed timestamp is reported on the prewrite response.
-    if resp.one_pc_commit_ts != 0 {
-      if has_lock {
-        self.lock_commit_ts.set(resp.one_pc_commit_ts);
-      }
-      if has_delete {
-        self.tail_armed.set(true);
-      }
-    }
-    Ok(resp)
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    if req.start_ts == self.lock_start_ts.get() {
-      self.lock_commit_ts.set(req.commit_ts);
-    }
-    if self.delete_start_ts.get() != 0 && req.start_ts == self.delete_start_ts.get() {
-      self.tail_armed.set(true);
-    }
-    self.inner.commit(req).await
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(FaultTxn {
+      inner,
+      client: self.clone(),
+      has_lock: false,
+      has_delete: false,
+    })
   }
 }
 
@@ -387,10 +358,10 @@ fn table_meta(org_id: OrgId, db_id: DatabaseId, table_id: u64, name: &str) -> Ta
 fn non_empty_drop_snapshots_after_its_own_preclean_locks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
-    let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let inner = cluster.scoped_by_name("anydb")?;
     let client = FaultClient::new(inner, db_key(org_id.get(), db_id.get()));
     let lock_commit_ts = Rc::clone(&client.lock_commit_ts);
     let delete_start_ts = Rc::clone(&client.delete_start_ts);
@@ -441,10 +412,10 @@ fn non_empty_drop_snapshots_after_its_own_preclean_locks() -> TestResult {
 fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
-    let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let inner = cluster.scoped_by_name("anydb")?;
     let client = FaultClient::new(inner, db_key(org_id.get(), db_id.get()));
     let armed = Rc::clone(&client.stale_armed);
     let catalog = Catalog::new(client)?;
@@ -500,10 +471,10 @@ fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
 fn tail_sweep_conflicts_with_a_concurrent_registration() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
-    let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let inner = cluster.scoped_by_name("anydb")?;
     let client = FaultClient::new(inner.clone(), db_key(org_id.get(), db_id.get()));
     let recreate = Rc::clone(&client.recreate);
     let tail_pair_li = Rc::clone(&client.tail_pair_li);
@@ -571,10 +542,10 @@ fn tail_sweep_conflicts_with_a_concurrent_registration() -> TestResult {
 fn chunked_delete_cas_retries_are_bounded() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
-    let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let inner = cluster.scoped_by_name("anydb")?;
     let client = FaultClient::new(inner, db_key(org_id.get(), db_id.get()));
     let armed = Rc::clone(&client.conflict_armed);
     let conflict_cnt = Rc::clone(&client.conflict_cnt);
@@ -594,7 +565,7 @@ fn chunked_delete_cas_retries_are_bounded() -> TestResult {
       .delete_database_ts(org_id, db_id, budget)
       .await
       .expect_err("a permanently losing CAS must surface an error");
-    assert!(matches!(err, Error::Kv(KvError::Conflict)));
+    assert!(matches!(err, Error::Kv(KvErr::Conflict)));
     let attempts = conflict_cnt.get();
     assert!(
       attempts > 1,

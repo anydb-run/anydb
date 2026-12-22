@@ -67,7 +67,7 @@ struct CorrelatedEvalScope<'a> {
 ///
 /// The enclosing-row stack is rebuilt only when a plan actually reads an
 /// outer cell, so hash-decorrelated plans never clone the row.
-pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   plan_li: &mut [CorrelatedSubqueryPlan<B>],
   outer: &OuterRowCell,
   parent_outer: Option<&OuterRowCell>,
@@ -92,7 +92,7 @@ pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi, B:
 
 /// Evaluates every plan against one row, optionally skipping the enclosing
 /// row stack when no plan can read it.
-async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   plan_li: &mut [CorrelatedSubqueryPlan<B>],
   scope: CorrelatedEvalScope<'_>,
   row: &[OwnedDatum],
@@ -340,7 +340,7 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
 }
 
 /// Probes one outer row against an already-initialized `HashExists` table.
-async fn probe_exists_hash_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn probe_exists_hash_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &DecorrelatedExists<B>,
   row: &[OwnedDatum],
   scalar_key_buf: &mut ScalarAggKey,
@@ -374,7 +374,7 @@ async fn probe_exists_hash_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Probes one outer `DataChunk` against an already-initialized `HashExists` table.
-pub(super) async fn probe_exists_hash_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn probe_exists_hash_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &DecorrelatedExists<B>,
   chunk: &DataChunk,
   outer: Option<&OuterRowCell>,
@@ -410,7 +410,7 @@ pub(super) async fn probe_exists_hash_chunk<D: SqlDialect, P: SysViewHostSpi, B:
   Ok(hits)
 }
 
-impl<B: KvClient> ExecutorMeta for CorrelatedSubqueryExec<B> {
+impl<B: KvStore> ExecutorMeta for CorrelatedSubqueryExec<B> {
   fn name(&self) -> &'static str {
     "CorrelatedSubquery"
   }

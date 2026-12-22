@@ -56,7 +56,7 @@ async fn window_range_assert_offset_sum(
     vec![order_ty, SqlType::Int8, SqlType::Float8],
   );
   let mut exec = PhysExec::Window(Box::new(exec));
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
   let row_li = collect(&mut exec, &mut ctx).await?;
   let out_li: Vec<OwnedDatum> = row_li
     .iter()
@@ -81,7 +81,7 @@ async fn window_range_single_key_error(
   };
   let exec = WindowExec::new(input, vec![spec], 1, vec![order_ty, SqlType::Int8]);
   let mut exec = PhysExec::Window(Box::new(exec));
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
   let err = match collect(&mut exec, &mut ctx).await {
     Err(err) => err,
     Ok(_) => return Err("expected executor error".into()),
@@ -114,7 +114,7 @@ fn window_range_end_only_offset_reject_multi_key_and_text() -> TestResult {
       vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
     );
     let mut exec = PhysExec::Window(Box::new(exec));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let err = collect(&mut exec, &mut ctx)
       .await
       .expect_err("multiple ORDER BY keys must be rejected");

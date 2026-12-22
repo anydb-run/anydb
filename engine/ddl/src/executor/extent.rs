@@ -1,15 +1,17 @@
 //! Physical extent GC task queuing.
 
 use anydb_base::{OrgId, PhysExtent, TimeoutBudget};
-use anydb_catalog::gc_task_open_key;
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_catalog::{CatalogMutation, gc_task_open_key};
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 use log::warn;
 
 use super::DdlExecutor;
-use crate::{error::Result, gc::GcTask};
+use crate::{
+  error::{Result, budget_deadline, hlc_to_tso_u64},
+  gc::GcTask,
+};
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Durably queues one `SYS_GC_TASK` for every non-empty physical extent.
   pub async fn enqueue_phys_extent_li(
     &self,
@@ -17,13 +19,27 @@ impl<B: KvClient> DdlExecutor<B> {
     extent_li: &[PhysExtent],
     budget: TimeoutBudget,
   ) -> Result<Vec<u64>> {
+    let deadline = budget_deadline(budget)?;
     let mut task_id_li = Vec::with_capacity(extent_li.len());
     for extent in extent_li {
       if extent.is_empty() {
         continue;
       }
-      let start_ts = self.backend.tso().await?;
-      let task_id = self.next_task_id(start_ts, budget).await?;
+      let txn = self.backend.begin(deadline).await?;
+      let start_ts = match hlc_to_tso_u64(txn.start_ts()) {
+        Ok(ts) => ts,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+      let task_id = match self.next_task_id(start_ts, budget).await {
+        Ok(id) => id,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
       let mut task = GcTask::extent(
         task_id,
         org_id.get(),
@@ -31,11 +47,18 @@ impl<B: KvClient> DdlExecutor<B> {
         extent.start_phys_id,
         extent.end_phys_id,
       );
-      task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
+      task.stamp_keyspace(self.keyspace(), self.keyspace_slot);
       let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
+      let encoded = match task.encode() {
+        Ok(raw) => raw,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
       let mutation_li =
-        vec![MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist)];
-      let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        vec![CatalogMutation::put(&gc_key, &encoded).with_cond(WriteCond::IfAbsent)];
+      let commit_ts = self.commit_schema_txn(txn, mutation_li, budget).await?;
       if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
         warn!(
           "GC task {} stayed open after extent enqueue committed: {err}",

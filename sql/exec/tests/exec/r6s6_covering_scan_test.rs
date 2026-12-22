@@ -1,12 +1,12 @@
 //! Covering index scan execution tests: zero base-table reads, `r5s2` overlay merge,
 //! duplicate keys across pages, reverse, residual, limit/reset and SSI epoch tracking.
 
-use core::num::NonZeroU32;
+use core::{future::Future, num::NonZeroU32};
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  AdaptiveWindow, ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
-  TableId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta,
@@ -16,22 +16,16 @@ use anydb_exec::{
   ExecContext, ExecutorMeta, IndexLookUpExec, PhysExec, Predicate, Result as ExecResult,
   ScalarExpr, ScanExec,
 };
-use anydb_index::{Handle, IndexSpec, LOCAL_INCLUDE_TAG, Row, index_prefix};
-use anydb_kv::{
-  CoprBatch, CoprClient, CoprReq, CoprValue, DestroyReq, ExecNode, GetReq, KeyspaceCodec, KvClient,
-  KvIdentity, KvResult, Route, ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
+use anydb_index::{Handle, LOCAL_INCLUDE_TAG, index_prefix};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{CommitRes, KvResult};
 use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use anydb_tuple::{KeyDatum, encode_key, encode_value};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -40,7 +34,6 @@ struct ReadCounter {
   base_get_key_cnt: Cell<usize>,
   base_scan_cnt: Cell<usize>,
   index_scan_cnt: Cell<usize>,
-  copr_cnt: Cell<usize>,
 }
 
 impl ReadCounter {
@@ -48,186 +41,206 @@ impl ReadCounter {
     self.base_get_key_cnt.set(0);
     self.base_scan_cnt.set(0);
     self.index_scan_cnt.set(0);
-    self.copr_cnt.set(0);
   }
 }
 
-#[derive(Clone)]
-struct CountingClient {
-  inner: MockTiKvClient,
+fn is_index_key(key: &[u8]) -> bool {
+  key.windows(2).any(|win| win == b"_i")
+}
+
+fn is_base_key(key: &[u8]) -> bool {
+  key.windows(2).any(|win| win == b"_r") && !is_index_key(key)
+}
+
+struct CountingTxn {
+  inner: ScopedMemKvTxn,
   counter: Rc<ReadCounter>,
 }
 
-impl CountingClient {
-  fn is_index_key(key: &[u8]) -> bool {
-    key.windows(2).any(|win| win == b"_i")
-  }
-}
-
-impl KvIdentity for CountingClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl anydb_kv_spi::KvTxn for CountingTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for CountingClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn get(
+    &self,
+    key: &[u8],
+    deadline: Option<Instant>,
+  ) -> anydb_kv_spi::KvResult<Option<Vec<u8>>> {
+    if is_base_key(key) {
+      self
+        .counter
+        .base_get_key_cnt
+        .set(self.counter.base_get_key_cnt.get().saturating_add(1));
+    }
+    self.inner.get(key, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for CountingClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let base_cnt = req
-      .key_li
-      .iter()
-      .filter(|key| key.starts_with(b"t") && !Self::is_index_key(key))
-      .count();
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> anydb_kv_spi::KvResult<Vec<Option<Vec<u8>>>> {
+    let base_cnt = key_li.iter().filter(|key| is_base_key(key)).count();
     self
       .counter
       .base_get_key_cnt
       .set(self.counter.base_get_key_cnt.get().saturating_add(base_cnt));
-    self.inner.get(req).await
+    self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if Self::is_index_key(&req.begin) {
-      self
-        .counter
-        .index_scan_cnt
-        .set(self.counter.index_scan_cnt.get().saturating_add(1));
-    } else if req.begin.starts_with(b"t") {
-      self
-        .counter
-        .base_scan_cnt
-        .set(self.counter.base_scan_cnt.get().saturating_add(1));
-    }
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if Self::is_index_key(&req.begin) {
-      self
-        .counter
-        .index_scan_cnt
-        .set(self.counter.index_scan_cnt.get().saturating_add(1));
-    } else if req.begin.starts_with(b"t") {
-      self
-        .counter
-        .base_scan_cnt
-        .set(self.counter.base_scan_cnt.get().saturating_add(1));
-    }
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn scan(
     &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    range: &anydb_kv_spi::KeyRange,
+    deadline: Option<Instant>,
+  ) -> anydb_kv_spi::KvResult<Vec<anydb_kv_spi::KvPair>> {
+    if is_index_key(&range.start) {
+      self
+        .counter
+        .index_scan_cnt
+        .set(self.counter.index_scan_cnt.get().saturating_add(1));
+    } else if is_base_key(&range.start) {
+      self
+        .counter
+        .base_scan_cnt
+        .set(self.counter.base_scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan(range, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> anydb_kv_spi::KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(
+    &mut self,
+    key: Vec<u8>,
+    val: Vec<u8>,
+    cond: anydb_kv_spi::WriteCond,
+  ) -> anydb_kv_spi::KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> anydb_kv_spi::KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(
+    &mut self,
+    key: Vec<u8>,
+    cond: anydb_kv_spi::WriteCond,
+  ) -> anydb_kv_spi::KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: anydb_kv_spi::LockMode,
+    wait: anydb_kv_spi::LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
+  }
+
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
+  }
+
+  fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>> {
+    self.inner.commit(deadline)
+  }
+
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
+  }
+}
+
+#[derive(Clone)]
+struct CountingStore {
+  inner: ScopedMemKvStore,
+  counter: Rc<ReadCounter>,
+}
+
+impl anydb_kv_spi::KvStore for CountingStore {
+  type Txn = CountingTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> anydb_kv_spi::KvResult<Option<Vec<u8>>> {
+    if is_base_key(key) {
+      self
+        .counter
+        .base_get_key_cnt
+        .set(self.counter.base_get_key_cnt.get().saturating_add(1));
+    }
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> anydb_kv_spi::KvResult<Vec<Option<Vec<u8>>>> {
+    let base_cnt = key_li.iter().filter(|key| is_base_key(key)).count();
     self
       .counter
-      .copr_cnt
-      .set(self.counter.copr_cnt.get().saturating_add(1));
-    self.inner.coprocessor(req).await
+      .base_get_key_cnt
+      .set(self.counter.base_get_key_cnt.get().saturating_add(base_cnt));
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
+  async fn scan(
+    &self,
+    range: &anydb_kv_spi::KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> anydb_kv_spi::KvResult<Vec<anydb_kv_spi::KvPair>> {
+    if is_index_key(&range.start) {
+      self
+        .counter
+        .index_scan_cnt
+        .set(self.counter.index_scan_cnt.get().saturating_add(1));
+    } else if is_base_key(&range.start) {
+      self
+        .counter
+        .base_scan_cnt
+        .set(self.counter.base_scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan(range, read_ts, deadline).await
   }
 
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
+  fn write_batch(
+    &self,
+    item_li: &[anydb_kv_spi::WriteItem],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<HlcTs>> {
+    self.inner.write_batch(item_li, deadline)
   }
 
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
+  fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>> {
+    self.inner.delete_range(start, end, deadline)
   }
 
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> anydb_kv_spi::KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(CountingTxn {
+      inner,
+      counter: Rc::clone(&self.counter),
+    })
   }
 }
 
@@ -280,21 +293,20 @@ fn table_meta(include_col_li: Vec<ColId>) -> TableMeta {
 }
 
 async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   counter: &Rc<ReadCounter>,
-) -> Result<SqlTxn<CountingClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let client = CountingClient {
-    inner: MockTiKvClient::new(cluster.clone(), codec),
+) -> Result<SqlTxn<CountingStore>, Box<dyn error::Error>> {
+  let store = CountingStore {
+    inner: cluster.scoped_by_name("anydb")?,
     counter: Rc::clone(counter),
   };
-  let mut txn = SqlTxn::begin(client, SqlTxnCfg::new()).await?;
+  let mut txn = SqlTxn::begin(store, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
 
-async fn collect_rows(exec: &mut PhysExec<CountingClient>) -> ExecResult<Vec<Vec<OwnedDatum>>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, CountingClient>::new_in(TimeoutBudget::empty());
+async fn collect_rows(exec: &mut PhysExec<CountingStore>) -> ExecResult<Vec<Vec<OwnedDatum>>> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, CountingStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -306,7 +318,7 @@ async fn collect_rows(exec: &mut PhysExec<CountingClient>) -> ExecResult<Vec<Vec
 fn local_covering_scan_reads_zero_base_rows_across_sizes_and_duplicates() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let counter = Rc::new(ReadCounter::default());
     let meta = table_meta(vec![ColId::new(3)]);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -434,25 +446,16 @@ fn local_covering_scan_reads_zero_base_rows_across_sizes_and_duplicates() -> Tes
 }
 
 #[test]
-fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
+fn covering_scan_merges_overlay_without_base_lookup() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let counter = Rc::new(ReadCounter::default());
     let meta = table_meta(Vec::new());
     let idx = meta.index_li[0].clone();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
 
-    // Commit committed rows and seed mock coprocessor index snapshot.
     let mut writer = begin(&cluster, &counter).await?;
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      &idx,
-      None,
-      None,
-    )?;
-    let mut copr_row_li = Vec::new();
     for id in 1..=10_i64 {
       let k = id * 10;
       store.insert(
@@ -465,25 +468,9 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
           (ColId::new(4), OwnedDatum::Text("b".into())),
         ],
       )?;
-      let idx_row = Row::new()
-        .with_field(ColId::new(1), OwnedDatum::Int8(id))
-        .with_field(ColId::new(2), OwnedDatum::Int8(k));
-      let entry = spec.entry(&idx_row, &Handle::Int(id))?.ok_or("entry")?;
-      copr_row_li.push(CoprRow::new(
-        entry.key,
-        vec![CoprValue::Int(k), CoprValue::Int(id)],
-      ));
     }
     writer.commit().await?;
-    cluster.seed_table(1024, copr_row_li);
 
-    let codec = cluster.codec("anydb")?;
-    let copr_client = Rc::new(CoprClient::new(CountingClient {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
-      counter: Rc::clone(&counter),
-    }));
-
-    // Clean snapshot DAG covering plan omits handle column (-1).
     let reader = Rc::new(Mutex::new(begin(&cluster, &counter).await?));
     let proj = vec![ColId::new(2)];
     let cov_plan = build_covering_scan_plan(&CoveringCheck {
@@ -495,30 +482,22 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
       has_lock: false,
     })
     .ok_or("covering plan")?;
-    let mut clean_exec = IndexLookUpExec::from_index(
+    let clean_exec = IndexLookUpExec::from_index(
       TableStore::new(meta.clone(), ColId::new(1))?,
       reader,
       idx.clone(),
       proj.clone(),
       vec![SqlType::Int8],
     )?
-    .with_copr(Rc::clone(&copr_client))
     .with_covering(cov_plan.clone());
-    let dag = clean_exec.dag_plan()?.ok_or("dag plan")?;
-    if let ExecNode::IndexScan { column_li, .. } = &dag.root {
-      assert_eq!(column_li.len(), 1);
-      assert!(!column_li[0].pk_handle);
-    } else {
-      return Err("expected IndexScan".into());
-    }
     counter.reset();
     let mut phys_clean = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(clean_exec)));
     let clean_rows = collect_rows(&mut phys_clean).await?;
     assert_eq!(clean_rows.len(), 10);
     assert_eq!(counter.base_get_key_cnt.get(), 0);
-    assert!(counter.copr_cnt.get() > 0);
+    assert!(counter.index_scan_cnt.get() > 0);
 
-    // Transaction with local_add_li + local_del_li merges in order with zero base reads.
+    // Transaction with local writes/deletes merges in order with zero base reads.
     let mut txn = begin(&cluster, &counter).await?;
     store
       .update(
@@ -553,7 +532,6 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
         proj,
         vec![SqlType::Int8],
       )?
-      .with_copr(copr_client)
       .with_covering(cov_plan),
     )));
     let got: Vec<i64> = collect_rows(&mut merge_exec)
@@ -576,21 +554,20 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
 fn empty_serializable_covering_scan_tracks_epoch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let counter = Rc::new(ReadCounter::default());
     let meta = table_meta(Vec::new());
     let idx = meta.index_li[0].clone();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
 
-    let codec = cluster.codec("anydb")?;
     let serial = || {
       SqlTxnCfg::new()
         .optimistic()
         .with_isolation(IsolationLevel::Serializable)
     };
     let reader = SqlTxn::begin(
-      CountingClient {
-        inner: MockTiKvClient::new(cluster.clone(), codec.clone()),
+      CountingStore {
+        inner: cluster.scoped_by_name("anydb")?,
         counter: Rc::clone(&counter),
       },
       serial(),
@@ -620,8 +597,8 @@ fn empty_serializable_covering_scan_tracks_epoch() -> TestResult {
     assert!(collect_rows(&mut exec).await?.is_empty());
 
     let mut writer = SqlTxn::begin(
-      CountingClient {
-        inner: MockTiKvClient::new(cluster, codec),
+      CountingStore {
+        inner: cluster.scoped_by_name("anydb")?,
         counter,
       },
       serial(),
@@ -657,7 +634,7 @@ fn empty_serializable_covering_scan_tracks_epoch() -> TestResult {
 fn covering_scan_rejects_out_of_range_date_and_bool() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let counter = Rc::new(ReadCounter::default());
     let mut meta = table_meta(vec![ColId::new(3)]);
     meta.column_li[1] = ColumnMeta::new(ColId::new(2), "k", SqlType::Bool);
@@ -675,24 +652,21 @@ fn covering_scan_rejects_out_of_range_date_and_bool() -> TestResult {
     })
     .ok_or("covering plan")?;
 
-    let put_raw = |txn: &mut SqlTxn<CountingClient>,
-                   id: i64,
-                   bool_wire: i64,
-                   date_wire: i64|
-     -> TestResult {
-      let mut col_raw = Vec::new();
-      encode_key(&KeyDatum::Int(bool_wire), &mut col_raw)?;
-      let mut tail = Vec::new();
-      Handle::Int(id).write_index_tail(&mut tail);
-      let mut key = index_prefix(meta.phys_table_id, idx.index_id)?;
-      key.extend_from_slice(&col_raw);
-      key.extend_from_slice(&tail);
-      let mut val = vec![LOCAL_INCLUDE_TAG];
-      encode_value(&KeyDatum::Int(date_wire), &mut val)?;
-      txn.put(&key, &val)?;
-      Ok(())
-    };
-    let scan_once = |txn: SqlTxn<CountingClient>| {
+    let put_raw =
+      |txn: &mut SqlTxn<CountingStore>, id: i64, bool_wire: i64, date_wire: i64| -> TestResult {
+        let mut col_raw = Vec::new();
+        encode_key(&KeyDatum::Int(bool_wire), &mut col_raw)?;
+        let mut tail = Vec::new();
+        Handle::Int(id).write_index_tail(&mut tail);
+        let mut key = index_prefix(meta.phys_table_id, idx.index_id)?;
+        key.extend_from_slice(&col_raw);
+        key.extend_from_slice(&tail);
+        let mut val = vec![LOCAL_INCLUDE_TAG];
+        encode_value(&KeyDatum::Int(date_wire), &mut val)?;
+        txn.put(&key, &val)?;
+        Ok(())
+      };
+    let scan_once = |txn: SqlTxn<CountingStore>| {
       let meta = meta.clone();
       let idx = idx.clone();
       let proj = proj.clone();
@@ -743,7 +717,7 @@ fn covering_scan_rejects_out_of_range_date_and_bool() -> TestResult {
       i64::MAX - 1,
     ];
     for (i, &bad) in bad_date_li.iter().enumerate() {
-      let c = MockCluster::new();
+      let c = MockKvCluster::new();
       let mut txn = begin(&c, &counter).await?;
       put_raw(&mut txn, i64::try_from(i)? + 100, 0, bad)?;
       assert!(scan_once(txn).await.is_err(), "date wire {bad}");
@@ -751,7 +725,7 @@ fn covering_scan_rejects_out_of_range_date_and_bool() -> TestResult {
 
     // Invalid bool wires on a covering key column must be rejected.
     for (i, &bad) in [-1_i64, 2, i64::MIN, i64::MAX].iter().enumerate() {
-      let c = MockCluster::new();
+      let c = MockKvCluster::new();
       let mut txn = begin(&c, &counter).await?;
       put_raw(&mut txn, i64::try_from(i)? + 200, bad, 0)?;
       assert!(scan_once(txn).await.is_err(), "bool wire {bad}");

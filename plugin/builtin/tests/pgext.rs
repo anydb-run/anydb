@@ -1,8 +1,9 @@
 //! Integration tests for the built-in `anydb_pgext` extension.
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_engine_spi::{PluginFuncHandler, Result};
 use anydb_plugin::PgextPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncHandler, PluginRegistry, Result};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 fn registry() -> PluginRegistry {
   let mut registry = PluginRegistry::new();

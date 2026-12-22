@@ -2,6 +2,7 @@
 //! `Aggregate`, `Window` and `UNION ALL`.
 
 use std::{cell::RefCell, error, rc::Rc};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{DataRow, ExecContext, PhysExec, Result as ExecResult, compile};
@@ -92,14 +93,14 @@ fn filter(plan: &mut PlanIr, input: PlanId, pred: ExprId) -> Result<PlanId, Box<
   Ok(plan.push_node(PlanNode::Filter { input, pred })?)
 }
 
-fn no_leaf(_plan: &PlanRef<'_>, _id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+fn no_leaf(_plan: &PlanRef<'_>, _id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
   Ok(None)
 }
 
 async fn run(plan: &PlanIr) -> ExecResult<Vec<DataRow>> {
   let leaf = Rc::new(RefCell::new(no_leaf as fn(&PlanRef<'_>, _) -> _));
-  let mut exec = compile::<PgDialect, NoSysView, _>(plan, leaf)?;
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+  let mut exec = compile::<PgDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut rows = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     rows.extend(chunk.row_iter());

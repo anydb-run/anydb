@@ -15,6 +15,7 @@
 //! owning statement can assert before it commits.
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
+use anydb_kv_spi::WriteCond;
 
 pub(super) use super::table_lock_cache::TableLockEmptyCache;
 use super::{
@@ -30,20 +31,20 @@ use crate::table_lock::{
 
 /// Marks an in-progress table-lock application abandoned when its future is
 /// dropped before confirmation or explicit cleanup handoff.
-struct TableLockPendingGuard<'a, B: KvClient> {
+struct TableLockPendingGuard<'a, B: KvStore> {
   /// Catalog owning the pending queue.
   catalog: &'a Catalog<B>,
   /// Request identity to hand to the cleanup queue on drop.
   req_id: u64,
 }
 
-impl<'a, B: KvClient> TableLockPendingGuard<'a, B> {
+impl<'a, B: KvStore> TableLockPendingGuard<'a, B> {
   fn new(catalog: &'a Catalog<B>, req_id: u64) -> Self {
     Self { catalog, req_id }
   }
 }
 
-impl<B: KvClient> Drop for TableLockPendingGuard<'_, B> {
+impl<B: KvStore> Drop for TableLockPendingGuard<'_, B> {
   fn drop(&mut self) {
     self.catalog.table_lock_empty.abandon_pending(self.req_id);
   }
@@ -58,17 +59,17 @@ fn encode_guard(current: Option<GuardState>, mask: u16) -> [u8; TABLE_LOCK_GUARD
   out
 }
 
-/// Encodes one mutation that writes the guard row with the proper assertion.
-fn guard_put(key: &[u8], current: Option<GuardState>, mask: u16) -> MutationEntry {
-  let assertion = if current.is_some() {
-    Assertion::Exist
+/// Encodes one mutation that writes the guard row with the proper precondition.
+fn guard_put(key: &[u8], current: Option<GuardState>, mask: u16) -> CatalogMutation {
+  let cond = if current.is_some() {
+    WriteCond::IfPresent
   } else {
-    Assertion::NotExist
+    WriteCond::IfAbsent
   };
-  MutationEntry::put(key, &encode_guard(current, mask)).with_assertion(assertion)
+  CatalogMutation::put(key, &encode_guard(current, mask)).with_cond(cond)
 }
 
-impl<B: KvClient> Catalog<B> {
+impl<B: KvStore> Catalog<B> {
   /// Drops the cached table-lock state for one relation scope.
   pub fn invalidate_table_lock_empty(&self, scope: TableLockScope) {
     self.table_lock_empty.remove(table_lock_scope_key(scope));
@@ -211,14 +212,13 @@ impl<B: KvClient> Catalog<B> {
     self.drain_table_lock_pending_scope(scope, budget).await?;
     let mut cas_attempt = 0_u32;
     loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
-      }
-      let start_ts = self.backend.tso().await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let start_ts = hlc_to_tso_u64(txn.start_ts())?;
       let now_ms = tso_physical_ms(start_ts);
-      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+      let guard_raw = txn.get(&guard_key, deadline).await?;
       let guard = decode_guard(guard_raw.as_deref())?;
-      let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
+      let pair_li = scan_txn_pairs(&txn, &prefix, &end, budget).await?;
       let mut own_mask = 0_u8;
       let mut own_epoch = None;
       let mut conflict = false;
@@ -276,7 +276,7 @@ impl<B: KvClient> Catalog<B> {
       };
       let mut mutation_li = Vec::with_capacity(2_usize.saturating_add(stale_key_li.len()));
       for key in &stale_key_li {
-        mutation_li.push(MutationEntry::delete(key).with_assertion(Assertion::Exist));
+        mutation_li.push(CatalogMutation::delete(key).with_cond(WriteCond::IfPresent));
       }
       let mut mode_mask = 0_u16;
       for (key, _) in &pair_li {
@@ -290,7 +290,7 @@ impl<B: KvClient> Catalog<B> {
       mode_mask |= 1_u16 << mode;
       if !already_owned {
         mutation_li
-          .push(MutationEntry::put(&next_key, &next.encode()).with_assertion(Assertion::NotExist));
+          .push(CatalogMutation::put(&next_key, &next.encode()).with_cond(WriteCond::IfAbsent));
       }
       mutation_li.push(guard_put(&guard_key, guard, mode_mask));
       // Evict any cached empty-scope entry before writing so local read-only
@@ -309,10 +309,7 @@ impl<B: KvClient> Catalog<B> {
       let pending_guard = TableLockPendingGuard::new(self, pending.req_id);
       // Evict cached scope state before releasing so local checks re-verify.
       self.table_lock_empty.remove(table_lock_scope_key(scope));
-      match self
-        .mutate_at(start_ts, mutation_li, &guard_key, budget)
-        .await
-      {
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => {
           return match self.confirm_table_lock_pending(pending, budget).await? {
             TableLockAcquire::Acquired => Ok((TableLockAcquire::Acquired, next_epoch)),
@@ -344,18 +341,18 @@ impl<B: KvClient> Catalog<B> {
     pending: TableLockPending,
     budget: TimeoutBudget,
   ) -> Result<TableLockAcquire> {
-    let check_ts = match self.backend.tso().await {
-      Ok(ts) => ts,
+    let check_ms = match self.store_now_ms(budget).await {
+      Ok(ms) => ms,
       Err(err) => {
         self.reconcile_table_lock_pending(pending, budget).await?;
-        return Err(Error::Kv(err));
+        return Err(err);
       }
     };
     let gone = match self
       .table_lock_owner_gone(
         pending.holder.owner_id,
         pending.owner_kind,
-        tso_physical_ms(check_ts),
+        check_ms,
         budget,
       )
       .await
@@ -384,10 +381,12 @@ impl<B: KvClient> Catalog<B> {
     epoch: u64,
     budget: TimeoutBudget,
   ) -> Result<bool> {
+    let deadline = budget_deadline(budget)?;
     let owner_id = holder.owner_id;
     let key = table_lock_holder_key(scope, holder, mode, epoch);
-    let start_ts = self.backend.tso().await?;
-    let Some(raw) = self.get_at(&key, start_ts, budget).await? else {
+    let txn = self.begin_txn(budget).await?;
+    let now_ms = txn.start_ts().physical_ms;
+    let Some(raw) = txn.get(&key, deadline).await? else {
       return Ok(false);
     };
     let Ok(row) = TableLockHolder::decode(&raw) else {
@@ -398,7 +397,7 @@ impl<B: KvClient> Catalog<B> {
     }
     Ok(
       !self
-        .table_lock_owner_gone(owner_id, row.owner_kind, tso_physical_ms(start_ts), budget)
+        .table_lock_owner_gone(owner_id, row.owner_kind, now_ms, budget)
         .await?,
     )
   }
@@ -497,9 +496,10 @@ impl<B: KvClient> Catalog<B> {
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     self.drain_table_lock_pending_scope(scope, budget).await?;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let now_ms = txn.start_ts().physical_ms;
+    let guard_raw = txn.get(&guard_key, deadline).await?;
     let guard = decode_guard(guard_raw.as_deref())?;
     if let Some((_, mask)) = guard {
       self.table_lock_empty.insert_mask(cache_key, mask);
@@ -509,7 +509,7 @@ impl<B: KvClient> Catalog<B> {
     } else if self.table_lock_empty.contains_empty(cache_key) {
       return Ok(TableLockAcquire::Acquired);
     }
-    let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
+    let pair_li = scan_txn_pairs(&txn, &prefix, &end, budget).await?;
     for (key, raw) in &pair_li {
       let Some((_, _, _, row_owner, row_holder, ..)) = parse_table_lock_holder_key(key) else {
         continue;
@@ -572,13 +572,11 @@ impl<B: KvClient> Catalog<B> {
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
     let mut cas_attempt = 0_u32;
     loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
-      }
-      let start_ts = self.backend.tso().await?;
-      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let guard_raw = txn.get(&guard_key, deadline).await?;
       let guard = decode_guard(guard_raw.as_deref())?;
-      let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
+      let pair_li = scan_txn_pairs(&txn, &prefix, &end, budget).await?;
       let mut target_key = None;
       let mut other_exists = false;
       let mut mode_mask = 0_u16;
@@ -598,18 +596,15 @@ impl<B: KvClient> Catalog<B> {
         return Ok(false);
       };
       let mut mutation_li = Vec::with_capacity(2);
-      mutation_li.push(MutationEntry::delete(&holder_key).with_assertion(Assertion::Exist));
+      mutation_li.push(CatalogMutation::delete(&holder_key).with_cond(WriteCond::IfPresent));
       if other_exists {
         mutation_li.push(guard_put(&guard_key, guard, mode_mask));
       } else if guard.is_some() {
-        mutation_li.push(MutationEntry::delete(&guard_key).with_assertion(Assertion::Exist));
+        mutation_li.push(CatalogMutation::delete(&guard_key).with_cond(WriteCond::IfPresent));
       }
       // Evict cached scope state before releasing so local checks re-verify.
       self.table_lock_empty.remove(table_lock_scope_key(scope));
-      match self
-        .mutate_at(start_ts, mutation_li, &guard_key, budget)
-        .await
-      {
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => return Ok(true),
         Err(Error::Kv(err)) if is_cas_conflict(&err) && cas_attempt < UPDATE_CONFLICT_RETRY_MAX => {
           cas_attempt = cas_attempt.saturating_add(1);

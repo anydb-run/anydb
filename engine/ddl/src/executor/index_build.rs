@@ -6,26 +6,28 @@ use std::rc::Rc;
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::IndexSpec;
-use anydb_kv::GcPd;
 use anydb_store::TableStore;
 use hio_sync::AbortToken;
 
 use super::{HnswBuildTarget, same_index_definition};
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  gc::{NoSafePoint, SafePointPlane},
+};
 
 /// Signed HNSW graph byte deltas with their commit timestamps.
 pub(super) type HnswUsageLog = Rc<RefCell<Vec<(i64, u64)>>>;
 
 /// Inputs of one online index build.
-pub(super) struct IndexBuild<'a, P: GcPd = super::safepoint::NoPd> {
+pub(super) struct IndexBuild<'a, P: SafePointPlane = NoSafePoint> {
   pub(super) meta: &'a TableMeta,
   pub(super) index: &'a IndexMeta,
   pub(super) handle_col: ColId,
   pub(super) batch: u32,
   /// Explicit HNSW physical target, overriding the descriptor's own identity.
   pub(super) hnsw_target: Option<HnswBuildTarget>,
-  /// Optional PD handle that pins history for the backfill.
-  pub(super) pd: Option<&'a P>,
+  /// Optional safe-point handle that pins history for the backfill.
+  pub(super) safe_point: Option<&'a P>,
   /// Optional collector receiving committed HNSW graph byte deltas.
   pub(super) usage_log: Option<&'a HnswUsageLog>,
 }
@@ -39,12 +41,12 @@ pub(super) struct BackfillCtx<'a> {
 }
 
 /// One bounded index backfill run: page size, deadline, cancellation and the
-/// optional PD handle that pins history.
-pub(super) struct BackfillRun<'a, P: GcPd = super::safepoint::NoPd> {
+/// optional safe-point plane that pins history.
+pub(super) struct BackfillRun<'a, P: SafePointPlane = NoSafePoint> {
   pub(super) batch: u32,
   pub(super) budget: TimeoutBudget,
   pub(super) abort: &'a AbortToken,
-  pub(super) pd: Option<&'a P>,
+  pub(super) safe_point: Option<&'a P>,
 }
 
 /// Validates one requested index build against its descriptor.

@@ -4,27 +4,19 @@
 //! is assembled, so a caller can keep or mutate its configuration afterwards.
 
 use core::ops::Deref;
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anydb_autoid::AutoIdCfg;
 use anydb_base::TimeoutCeiling;
-/// Retry policy shared with the TiKV client and every CDC reconnect loop.
-///
-/// The runtime does not redefine the backoff fields: `anydb_kv::RetryCfg` is
-/// the single source, so a reconnect schedule and a request retry can never
-/// drift apart.
-pub use anydb_kv::{CoprCacheCfg, KeyspaceCodec, RetryCfg, RetryCfg as BackoffCfg};
-use anydb_net::TlsMode;
+use hio_conn::TlsMode;
 
 use crate::error::{Error, Result};
 
-/// Keyspace created by default, matching `core/base/src/scope.rs`.
+/// Keyspace created by default, matching `core/base/src/scope/mod.rs`.
 pub const DEFAULT_KEYSPACE: &str = "anydb";
-/// PD endpoint a configuration targets until an operator overrides it.
-pub const DEFAULT_PD_ENDPOINT: &str = "127.0.0.1:2379";
 /// One worker's operator memory budget: 64 MiB.
 pub const DEFAULT_WORK_MEM: usize = 64 * 1024 * 1024;
-/// Rows requested by the first coprocessor paging response.
+/// Rows requested by the first scan paging batch.
 pub const DEFAULT_PAGING_MIN: usize = 64;
 /// Rows requested once the paging ramp reaches its ceiling.
 pub const DEFAULT_PAGING_MAX: usize = 1024;
@@ -32,22 +24,50 @@ pub const DEFAULT_PAGING_MAX: usize = 1024;
 pub const DEFAULT_USAGE_FLUSH_MS: u64 = 120_000;
 /// Hourly usage buckets kept online.
 pub const DEFAULT_USAGE_HOURLY_RETENTION_DAY: u32 = 90;
-/// Default TiKV resource group of user traffic.
+/// Default resource group of user traffic.
 pub const DEFAULT_RESOURCE_GROUP_EXTERNAL: &str = "anydb_external";
-/// Default TiKV resource group of internal maintenance traffic.
+/// Default resource group of internal maintenance traffic.
 pub const DEFAULT_RESOURCE_GROUP_INTERNAL: &str = "anydb_internal";
-/// Default TiKV resource group of priority OLTP traffic.
+/// Default resource group of priority OLTP traffic.
 pub const DEFAULT_RESOURCE_GROUP_OLTP_HIGH: &str = "anydb_oltp_high";
-/// Default TiKV resource group of large scans, aggregation and bulk loads.
+/// Default resource group of large scans, aggregation and bulk loads.
 pub const DEFAULT_RESOURCE_GROUP_OLAP_BATCH: &str = "anydb_olap_batch";
-/// Default TiKV resource group of throttled noisy-tenant traffic.
+/// Default resource group of throttled noisy-tenant traffic.
 pub const DEFAULT_RESOURCE_GROUP_THROTTLED: &str = "anydb_throttled";
-/// Default TiKV resource group of background DDL, GC and backfill work.
+/// Default resource group of background DDL, GC and backfill work.
 pub const DEFAULT_RESOURCE_GROUP_INTERNAL_BG: &str = "anydb_internal_bg";
-/// Resource group reserved by TiKV; configuration must never fall back to it.
+/// Reserved resource group name; configuration must never fall back to it.
 const RESERVED_RESOURCE_GROUP: &str = "default";
 
-/// Traffic class used to select one TiKV resource group.
+/// Retry and reconnect backoff policy shared by runtime loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryCfg {
+  /// Initial delay before the first retry.
+  pub base_delay: Duration,
+  /// Maximum delay ceiling between attempts.
+  pub max_delay: Duration,
+  /// Maximum retry count before surfacing the error.
+  pub max_attempt: u32,
+  /// Uniform jitter percentage applied to each delay (`0..=100`).
+  pub jitter_pct: u8,
+}
+
+impl Default for RetryCfg {
+  #[inline]
+  fn default() -> Self {
+    Self {
+      base_delay: Duration::from_millis(2),
+      max_delay: Duration::from_millis(100),
+      max_attempt: 8,
+      jitter_pct: 25,
+    }
+  }
+}
+
+/// Alias preserving the runtime backoff configuration name.
+pub type BackoffCfg = RetryCfg;
+
+/// Traffic class used to select one configured QoS resource group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrafficClass {
   /// User-facing protocol traffic of authenticated orgs.
@@ -68,7 +88,7 @@ pub enum TrafficClass {
   InternalBg,
 }
 
-/// Validated fixed bounded pool of dedicated TiKV resource groups.
+/// Validated fixed bounded pool of dedicated QoS resource groups.
 ///
 /// The policy is built only from server configuration and exposes no setter,
 /// so a client protocol parameter cannot override the group of a request.
@@ -132,16 +152,14 @@ impl ResourceGroupPolicy {
       }
       name_li[idx] = name;
     }
-    let policy = Self {
+    Ok(Self {
       external: name_li[0].to_owned(),
       oltp_high: name_li[1].to_owned(),
       olap_batch: name_li[2].to_owned(),
       throttled: name_li[3].to_owned(),
       internal: name_li[4].to_owned(),
       internal_bg: name_li[5].to_owned(),
-    };
-    KeyspaceCodec::register_layered_resource_groups(policy.layered_groups());
-    Ok(policy)
+    })
   }
 
   /// Resource group of user traffic.
@@ -233,52 +251,16 @@ fn check_resource_group<'a>(field: &str, name: &'a str) -> Result<&'a str> {
   Ok(name)
 }
 
-/// Selectable gRPC compression of TiKV requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GrpcCompression {
-  /// Send uncompressed request bodies.
-  #[default]
-  None,
-  /// Compress request bodies above the configured minimum size.
-  Gzip,
-}
-
-/// Request compression policy of the TiKV gRPC channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GrpcCompressionCfg {
-  /// Selected algorithm.
-  pub mode: GrpcCompression,
-  /// Deflate level used by [`GrpcCompression::Gzip`].
-  pub gzip_level: u8,
-  /// Bodies smaller than this stay uncompressed.
-  pub compress_min_byte: usize,
-  /// Largest response body accepted after decompression.
-  pub max_decode_byte: usize,
-  /// Whether the client advertises the encodings it accepts.
-  pub accept_encoding: bool,
-}
-
-impl Default for GrpcCompressionCfg {
-  #[inline]
-  fn default() -> Self {
-    Self {
-      mode: GrpcCompression::None,
-      gzip_level: 2,
-      compress_min_byte: 1024,
-      max_decode_byte: 64 * 1024 * 1024,
-      accept_encoding: true,
-    }
-  }
-}
-
 /// Complete embedded engine configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnyDbConfig {
-  /// PD API endpoints; at least one is required.
-  pub pd_endpoint_li: Vec<String>,
-  /// Keyspace name.
+  /// Local data directory for embedded storage state, if persistent.
+  pub data_dir: Option<PathBuf>,
+  /// Cluster peer node endpoints for hyperconverged multi-node assembly.
+  pub peer_endpoint_li: Vec<String>,
+  /// Keyspace name prefix (`<prefix>_sys` and `<prefix>_<engine>`).
   pub keyspace: String,
-  /// Create the keyspace through the PD HTTP API when it is missing.
+  /// Auto-register missing keyspace slots during node startup.
   pub auto_create_keyspace: bool,
   /// Globally unique compute-node identifier, or `None` to derive one at boot.
   pub node_id: Option<u32>,
@@ -290,29 +272,23 @@ pub struct AnyDbConfig {
   pub work_mem: usize,
   /// Prefer the IME collation for text comparisons.
   pub ime_preferred: bool,
-  /// First coprocessor paging size.
+  /// First scan paging batch size.
   pub paging_min: usize,
-  /// Maximum coprocessor paging size.
+  /// Maximum scan paging batch size.
   pub paging_max: usize,
-  /// Explicit client-side coprocessor cache capacity and admission policy.
-  pub copr_cache: CoprCacheCfg,
-  /// Whether region buckets may split a scan.
-  pub enable_region_bucket: bool,
-  /// Busy threshold above which a replica read falls back to the leader.
-  pub replica_read_busy_threshold_ms: u64,
-  /// Whether the client sends a fresh read check timestamp.
+  /// Whether read-committed retries perform a fresh latest timestamp check.
   pub enable_rc_check_ts: bool,
-  /// TiKV resource group of user traffic.
+  /// Resource group of user traffic.
   pub resource_group_external: String,
-  /// TiKV resource group of priority OLTP traffic.
+  /// Resource group of priority OLTP traffic.
   pub resource_group_oltp_high: String,
-  /// TiKV resource group of large scans, aggregation and bulk loads.
+  /// Resource group of large scans, aggregation and bulk loads.
   pub resource_group_olap_batch: String,
-  /// TiKV resource group of throttled noisy-tenant traffic.
+  /// Resource group of throttled noisy-tenant traffic.
   pub resource_group_throttled: String,
-  /// TiKV resource group of internal maintenance traffic.
+  /// Resource group of internal maintenance traffic.
   pub resource_group_internal: String,
-  /// TiKV resource group of background DDL, GC and backfill work.
+  /// Resource group of background DDL, GC and backfill work.
   pub resource_group_internal_bg: String,
   /// Retry and reconnect backoff policy.
   pub backoff_cfg: BackoffCfg,
@@ -335,8 +311,6 @@ pub struct AnyDbConfig {
   pub plain_listen: Option<SocketAddr>,
   /// Dedicated TLS PostgreSQL listener address.
   pub tls_listen: Option<SocketAddr>,
-  /// TiKV gRPC compression.
-  pub grpc_compression: GrpcCompressionCfg,
   /// Milliseconds between usage flushes.
   pub usage_flush_interval_ms: u64,
   /// Hourly usage retention in days.
@@ -347,7 +321,8 @@ impl Default for AnyDbConfig {
   #[inline]
   fn default() -> Self {
     Self {
-      pd_endpoint_li: vec![String::from(DEFAULT_PD_ENDPOINT)],
+      data_dir: None,
+      peer_endpoint_li: Vec::new(),
       keyspace: DEFAULT_KEYSPACE.to_owned(),
       auto_create_keyspace: true,
       node_id: None,
@@ -357,9 +332,6 @@ impl Default for AnyDbConfig {
       ime_preferred: false,
       paging_min: DEFAULT_PAGING_MIN,
       paging_max: DEFAULT_PAGING_MAX,
-      copr_cache: CoprCacheCfg::DEFAULT,
-      enable_region_bucket: true,
-      replica_read_busy_threshold_ms: 100,
       enable_rc_check_ts: true,
       resource_group_external: String::from(DEFAULT_RESOURCE_GROUP_EXTERNAL),
       resource_group_oltp_high: String::from(DEFAULT_RESOURCE_GROUP_OLTP_HIGH),
@@ -376,7 +348,6 @@ impl Default for AnyDbConfig {
       tls_key: None,
       plain_listen: None,
       tls_listen: None,
-      grpc_compression: GrpcCompressionCfg::default(),
       usage_flush_interval_ms: DEFAULT_USAGE_FLUSH_MS,
       usage_hourly_retention_day: DEFAULT_USAGE_HOURLY_RETENTION_DAY,
     }
@@ -392,12 +363,9 @@ impl AnyDbConfig {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::Config`] for an empty PD endpoint list, an empty core
-  /// count, an inverted paging window or an invalid auto-increment cache.
+  /// Returns [`Error::Config`] for an empty keyspace name, an empty core
+  /// count, an inverted paging or backoff window, or an invalid auto-increment cache.
   pub fn validate(mut self) -> Result<ValidatedConfig> {
-    if self.pd_endpoint_li.is_empty() {
-      return Err(Error::config("pd_endpoint_li must not be empty"));
-    }
     if self.worker_core_cnt == 0 {
       return Err(Error::config("worker_core_cnt must be at least one"));
     }
@@ -409,6 +377,11 @@ impl AnyDbConfig {
     }
     if self.keyspace.is_empty() {
       return Err(Error::config("keyspace must not be empty"));
+    }
+    if self.backoff_cfg.base_delay > self.backoff_cfg.max_delay {
+      return Err(Error::config(
+        "backoff_cfg.base_delay must not exceed backoff_cfg.max_delay",
+      ));
     }
     let resource_group = ResourceGroupPolicy::from_fields(
       &self.resource_group_external,
@@ -425,11 +398,6 @@ impl AnyDbConfig {
     self.resource_group_internal = resource_group.internal().to_owned();
     self.resource_group_internal_bg = resource_group.internal_bg().to_owned();
     self.autoid.validate()?;
-    if !self.copr_cache.is_valid() {
-      return Err(Error::config(
-        "copr_cache.max_result_byte must be positive and not exceed copr_cache.capacity_byte",
-      ));
-    }
     let tls = match (self.tls_mode, self.tls_cert.clone(), self.tls_key.clone()) {
       (TlsMode::Disabled, ..) => TlsPolicy::Disabled,
       (mode, Some(cert), Some(key)) => TlsPolicy::Enabled { mode, cert, key },
@@ -446,7 +414,7 @@ impl AnyDbConfig {
     })
   }
 
-  /// Validates the resource group pair without consuming the configuration.
+  /// Validates the resource group policy without consuming the configuration.
   ///
   /// # Errors
   ///
@@ -460,13 +428,6 @@ impl AnyDbConfig {
       &self.resource_group_internal,
       &self.resource_group_internal_bg,
     )
-  }
-
-  /// Validated client-side coprocessor cache configuration.
-  #[inline]
-  #[must_use]
-  pub const fn copr_cache_cfg(&self) -> CoprCacheCfg {
-    self.copr_cache
   }
 
   /// Keyspace prefix shared by every engine (`<prefix>_sys` and `<prefix>_<engine>`).
@@ -565,7 +526,7 @@ impl ValidatedConfig {
     &self.tls
   }
 
-  /// Validated TiKV resource group policy.
+  /// Validated QoS resource group policy.
   #[inline]
   #[must_use]
   pub const fn resource_groups(&self) -> &ResourceGroupPolicy {

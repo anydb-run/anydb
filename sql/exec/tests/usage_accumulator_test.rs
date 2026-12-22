@@ -3,8 +3,7 @@
 use core::mem::size_of;
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_exec::UsageAccumulator;
-use anydb_kv::RpcUsage;
+use anydb_exec::{UsageAccumulator, UsageDelta};
 
 #[test]
 fn usage_accumulator_keeps_inline_scalar_slot_without_hashmap() {
@@ -23,8 +22,8 @@ fn usage_accumulator_keeps_inline_scalar_slot_without_hashmap() {
   let org2 = OrgId::new(2);
   let db2 = DatabaseId::new(20);
 
-  acc.record_rpc(
-    RpcUsage {
+  acc.record_usage(
+    UsageDelta {
       read_row_cnt: 7,
       processed_key_cnt: 3,
       processed_byte_cnt: 128,
@@ -41,8 +40,8 @@ fn usage_accumulator_keeps_inline_scalar_slot_without_hashmap() {
   assert_eq!(acc.bucket(org1, db1).processed_key_cnt, 3);
 
   // Internal traffic never enters the billable accumulator.
-  acc.record_rpc(
-    RpcUsage {
+  acc.record_usage(
+    UsageDelta {
       read_row_cnt: 50,
       processed_key_cnt: 100,
       processed_byte_cnt: 100,
@@ -56,8 +55,8 @@ fn usage_accumulator_keeps_inline_scalar_slot_without_hashmap() {
   assert_eq!(acc.bucket(org1, db1).processed_key_cnt, 3);
 
   // Switching identity reuses the single inline slot instead of growing a map.
-  acc.record_rpc(
-    RpcUsage {
+  acc.record_usage(
+    UsageDelta {
       read_row_cnt: 4,
       processed_key_cnt: 9,
       processed_byte_cnt: 0,

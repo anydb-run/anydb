@@ -21,7 +21,7 @@ use super::plan::{DecorrelatedExists, ExistsPartialAgg, ScalarAggKey};
 pub(super) async fn init_decorrelated_exists_partial<
   D: SqlDialect,
   P: SysViewHostSpi,
-  B: KvClient,
+  B: KvStore,
 >(
   exists: &mut DecorrelatedExists<B>,
   ctx: &mut ExecContext<D, P, B>,
@@ -77,7 +77,7 @@ struct IntTwoDistinctPartialSpec {
   budget: usize,
 }
 
-async fn init_partial_int_set<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn init_partial_int_set<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &mut DecorrelatedExists<B>,
   key_kind: ExistsIntKey,
   key_col: usize,
@@ -108,7 +108,7 @@ async fn init_partial_int_set<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(ExistsIntTable::Set(table))
 }
 
-async fn init_partial_int_two_distinct<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn init_partial_int_two_distinct<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &mut DecorrelatedExists<B>,
   spec: IntTwoDistinctPartialSpec,
   ctx: &mut ExecContext<D, P, B>,
@@ -157,7 +157,7 @@ async fn init_partial_int_two_distinct<D: SqlDialect, P: SysViewHostSpi, B: KvCl
   Ok(ExistsIntTable::TwoDistinct(table))
 }
 
-async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn init_partial_generic<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &mut DecorrelatedExists<B>,
   partial: &ExistsPartialAgg,
   budget: usize,

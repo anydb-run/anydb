@@ -12,7 +12,7 @@ use anydb_exec::{
   BeforeOutcome, DataRow, DmlEvent, DmlHostSpi, IndexHandle, PartitionTarget, Result,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_store::{SqlTxn, TableStore};
 
 use crate::support::BaseHost;
@@ -58,7 +58,7 @@ type AfterStmtFn = Box<dyn FnMut(DmlEvent) -> Result<()>>;
 
 /// Single configurable `DmlHostSpi` test host shared by every DML test.
 pub struct TestDmlHost {
-  inner: BaseHost<MockTiKvClient>,
+  inner: BaseHost<ScopedMemKvStore>,
   before_insert_trigger: bool,
   partition_key: bool,
   on_validate_row: Option<ValidateRowFn>,
@@ -348,7 +348,7 @@ impl TestDmlHost {
   }
 }
 
-impl DmlHostSpi<MockTiKvClient> for TestDmlHost {
+impl DmlHostSpi<ScopedMemKvStore> for TestDmlHost {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> Result<()> {
     if let Some(f) = &self.on_validate_row {
       f(projection, row)?;
@@ -386,7 +386,7 @@ impl DmlHostSpi<MockTiKvClient> for TestDmlHost {
 
   fn track_predicate_epoch(
     &self,
-    txn: &mut SqlTxn<MockTiKvClient>,
+    txn: &mut SqlTxn<ScopedMemKvStore>,
     store: &TableStore,
   ) -> impl Future<Output = Result<()>> {
     let target = self

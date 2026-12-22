@@ -6,13 +6,13 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_cache_disk::{RegionCache, RegionCfg};
-use anydb_cache_hybrid::HybridCache;
-use anydb_cluster_hash::{NodeId, ShardId};
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_cluster_topo::{OverrideReason, TopoOp};
 use anydb_kv_lsm::LsmErr;
 use anydb_kv_shard::{HotCfg, ShardErr, ShardMgr};
 use anydb_obj_api::{Epoch, MemObjStore};
+use hio_cache::RegionCfg;
+use memento_hash::{NodeId, ShardId};
 
 async fn make_mgr(
   tag: &str,
@@ -26,7 +26,7 @@ async fn make_mgr(
   let dir = env::temp_dir().join(format!("anydb-shard-{tag}-{}-{nonce}", process::id()));
   let _ = fs::remove_dir_all(&dir);
   let _ = fs::create_dir_all(&dir);
-  let disk = RegionCache::open(RegionCfg::new(&dir, 2, 16 * 1024))
+  let disk = open_region_cache(RegionCfg::new(&dir, 2, 16 * 1024))
     .await
     .unwrap();
   let cache = HybridCache::new(512 * 1024, disk, obj.clone());

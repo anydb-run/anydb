@@ -12,7 +12,7 @@ use anydb_base::{
   PG_ERR_TABLE, PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
-use anydb_plugin_spi::PluginScope;
+use anydb_engine_spi::PluginScope;
 
 use crate::{error::AbiError, ffi::ffi_guard, scope::AbiScope};
 

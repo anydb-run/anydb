@@ -6,13 +6,11 @@
 
 mod error;
 mod store;
-mod ts;
 mod types;
 
 pub use error::{KvErr, KvResult};
 pub use store::{CdcSource, KvStore, KvTxn, UsageSink};
-pub use ts::HlcTs;
 pub use types::{
-  CdcEvent, CdcOp, CommitMode, CommitRes, KeyRange, KvPair, TenantUsage, WriteCond, WriteItem,
-  WriteOp,
+  CdcEvent, CdcOp, CommitMode, CommitRes, KeyRange, KvPair, LockMode, LockWaitPolicy, TenantUsage,
+  WriteCond, WriteItem, WriteOp,
 };

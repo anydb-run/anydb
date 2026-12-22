@@ -70,7 +70,7 @@ struct PeerLayout {
 }
 
 /// Window evaluation over materialized or hash-partitioned spilled partitions.
-pub struct WindowExec<B: KvClient = TiKvClient> {
+pub struct WindowExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   spec_li: Vec<WindowSpec>,
@@ -84,7 +84,7 @@ pub struct WindowExec<B: KvClient = TiKvClient> {
   cursor: usize,
 }
 
-impl<B: KvClient> WindowExec<B> {
+impl<B: KvStore> WindowExec<B> {
   /// Resolves server-default null placement from the dialect policy.
   #[must_use]
   pub fn with_dialect<D: SqlDialect>(mut self) -> Self {
@@ -374,7 +374,7 @@ impl<B: KvClient> WindowExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for WindowExec<B> {
+impl<B: KvStore> ExecutorMeta for WindowExec<B> {
   fn name(&self) -> &'static str {
     "Window"
   }
@@ -392,7 +392,7 @@ fn shifted_position(position: usize, offset: i64) -> Option<usize> {
   }
 }
 
-fn partition_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn partition_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   row_li: &[DataRow],
   partition_col_li: &[usize],
   mem: &mut EvalMem,
@@ -440,7 +440,7 @@ struct PartitionOut<'a> {
   value_li: &'a mut [OwnedDatum],
 }
 
-fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn evaluate_partition<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   row_li: &[DataRow],
   index_li: &[usize],
   spec: &WindowSpec,

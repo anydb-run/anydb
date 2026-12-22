@@ -5,16 +5,16 @@ use core::{cell::Cell, ops::RangeInclusive};
 /// Every allocation is backed by the durable `SYS_AUTOID` watermark, so a
 /// retried statement, a restarted node and a mock test all observe the same
 /// uniqueness guarantees.
-pub struct AutoIdCache<B: KvClient = TiKvClient>(pub BoundedAutoIdCache<TiKvAutoIdStore<B>>);
+pub struct AutoIdCache<B: KvStore>(pub BoundedAutoIdCache<KvAutoIdStore<B>>);
 
-impl<B: KvClient> AutoIdCache<B> {
+impl<B: KvStore> AutoIdCache<B> {
   /// Wraps one durable allocator.
-  pub const fn new(cache: BoundedAutoIdCache<TiKvAutoIdStore<B>>) -> Self {
+  pub const fn new(cache: BoundedAutoIdCache<KvAutoIdStore<B>>) -> Self {
     Self(cache)
   }
 
   /// Borrows the durable allocator.
-  pub const fn inner(&self) -> &BoundedAutoIdCache<TiKvAutoIdStore<B>> {
+  pub const fn inner(&self) -> &BoundedAutoIdCache<KvAutoIdStore<B>> {
     &self.0
   }
 
@@ -90,7 +90,7 @@ impl<B: KvClient> AutoIdCache<B> {
 }
 
 /// Deferred identity column and its sequence.
-pub struct DeferredAutoId<B: KvClient = TiKvClient> {
+pub struct DeferredAutoId<B: KvStore> {
   /// Cache serving the sequence.
   pub cache: Rc<AutoIdCache<B>>,
   /// Sequence identity.
@@ -109,7 +109,7 @@ pub struct DeferredAutoId<B: KvClient = TiKvClient> {
   fetch_cnt: Cell<u64>,
 }
 
-impl<B: KvClient> DeferredAutoId<B> {
+impl<B: KvStore> DeferredAutoId<B> {
   /// Number of identifiers allocated through this deferred slot.
   pub fn fetch_cnt(&self) -> u64 {
     self.fetch_cnt.get()
@@ -241,7 +241,7 @@ pub(crate) struct PrefetchedKeyLi<'a> {
   pub probe_raw_li: &'a [Option<Vec<u8>>],
 }
 
-pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) async fn unique_conflict<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   store: &TableStore,
   txn: &mut SqlTxn<B>,
   probe: ConflictProbe<'_>,
@@ -332,7 +332,7 @@ fn demoted_entry(probe: &UniqueProbe, entry: &IndexEntry) -> bool {
 /// `for_update_ts`. A plain snapshot read would miss a row committed after
 /// `read_ts` under `READ COMMITTED`, letting a concurrent unique insert slip
 /// through the probe.
-async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   store: &TableStore,
   txn: &mut SqlTxn<B>,
   probe: ConflictProbe<'_>,
@@ -394,7 +394,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 /// Reads one probe key, taking a pessimistic lock unless the transaction is
 /// fully optimistic, lock-free or the caller already locked every probe key.
-async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn probe_key_get<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   txn: &mut SqlTxn<B>,
   key: &[u8],
   locked: bool,
@@ -427,7 +427,7 @@ pub(crate) fn fresh_from_raw(
   store: &TableStore,
   raw: Vec<u8>,
   projection: &[ColId],
-  aad: anydb_store::RowKeyAad<'_>,
+  aad: anydb_tuple::RowKeyAad<'_>,
 ) -> Result<FreshRow> {
   let (value_li, xmin) = store
     .decode_with_xmin(&raw, projection, aad)
@@ -447,7 +447,7 @@ pub(crate) fn fresh_from_raw(
 /// other transaction uses `get_for_update`, whose `for_update_ts` reveals a
 /// concurrent commit that a statement-snapshot read would hide. That is the
 /// value `Read Committed` re-evaluates `WHERE`, `SET` and `WITH CHECK` against.
-pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   store: &TableStore,
   txn: &mut SqlTxn<B>,
   handle: &Handle,
@@ -466,12 +466,12 @@ pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   let Some(raw) = raw.map_err(Error::from)? else {
     return Ok(None);
   };
-  let aad = anydb_store::RowKeyAad::new(keyspace_id, &key);
+  let aad = anydb_tuple::RowKeyAad::new(keyspace_id, &key);
   fresh_from_raw(store, raw, projection, aad).map(Some)
 }
 
 /// Builds one deferred identity descriptor.
-pub fn deferred_auto_id<B: KvClient>(
+pub fn deferred_auto_id<B: KvStore>(
   cache: impl Into<Rc<AutoIdCache<B>>>,
   key: AutoIdKey,
   kind: AutoIdKind,

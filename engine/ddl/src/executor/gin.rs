@@ -4,25 +4,26 @@ use std::time::Instant;
 
 use anydb_base::TimeoutKind;
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_kv::{GcPd, KvClient, ReadMode, ScanReq};
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use hio::maybe_yield;
 
 use super::{
-  DdlExecutor, GinBackfillHost, GinPage, family::FamilyBuild, index_build::BackfillRun,
-  safepoint::BackfillBarrier,
+  DdlExecutor, GinBackfillHost, GinPage, GinRow, family::FamilyBuild, index::cleanup_budget,
+  index_build::BackfillRun, safepoint::BackfillBarrier,
 };
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  gc::SafePointPlane,
   job::{DdlJob, JobCheckpoint, TableLease},
 };
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Backfills one GIN index through `gin`.
   ///
   /// Every page is handed to the host in table order; the executor only owns
   /// paging, deadlines and the durable cursor, so it never writes a guessed
   /// key layout of its own.
-  pub(super) async fn backfill_gin<G: GinBackfillHost, P: GcPd>(
+  pub(super) async fn backfill_gin<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     build: FamilyBuild<'_>,
     job: &mut DdlJob,
@@ -37,15 +38,20 @@ impl<B: KvClient> DdlExecutor<B> {
       batch,
       budget,
       abort,
-      pd,
+      safe_point,
     } = run;
     // Every page reads the same snapshot timestamp; the optional barrier pins
     // history there until the build finishes.
-    let read_ts = self.backend().tso().await?;
-    let mut barrier = match pd {
-      Some(pd) => {
+    let deadline = budget_deadline(budget)?;
+    let probe = self.backend().begin(deadline).await?;
+    let read_hlc = probe.start_ts();
+    let read_ts = hlc_to_tso_u64(read_hlc);
+    let _ = probe.rollback().await;
+    let read_ts = read_ts?;
+    let mut barrier = match safe_point {
+      Some(safe_point) => {
         let nonce = self.next_task_id(read_ts, budget).await?;
-        Some(BackfillBarrier::arm(pd, self.backend().keyspace(), read_ts, nonce).await?)
+        Some(BackfillBarrier::arm(safe_point, self.keyspace(), read_ts, nonce)?)
       }
       None => None,
     };
@@ -73,20 +79,14 @@ impl<B: KvClient> DdlExecutor<B> {
           if let Some(kind) = budget.expired_kind(Instant::now()) {
             return Err(Error::Timeout(kind));
           }
+          let deadline = budget_deadline(budget)?;
           let pair_li = self
             .backend()
-            .scan(ScanReq {
-              begin: cursor.clone(),
-              end: task_end.clone(),
-              limit: batch,
-              ts: read_ts,
-              mode: ReadMode::Leader,
-              busy_threshold_ms: super::BACKFILL_BUSY_THRESHOLD_MS,
-              not_fill_cache: true,
-              request_source: crate::INTERNAL_DDL_SOURCE,
-              budget,
-              now: Instant::now(),
-            })
+            .scan(
+              &KeyRange::forward(cursor.clone(), task_end.clone(), batch as usize),
+              Some(read_hlc),
+              deadline,
+            )
             .await?;
           if pair_li.is_empty() {
             break;
@@ -96,15 +96,25 @@ impl<B: KvClient> DdlExecutor<B> {
           // that ends the build.
           lease.renew(budget).await?;
           if let Some(barrier) = barrier.as_mut() {
-            barrier.renew_if_due().await?;
+            barrier.renew_if_due()?;
           }
           let page_len = pair_li.len();
-          let Some(last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
+          let Some(last_key) = pair_li.last().map(|pair| pair.key.clone()) else {
             break;
           };
-          // The host validates each row against its own write transaction so
-          // the main-row check and posting write share one conflict boundary.
-          let row_li = pair_li;
+          let key_ref_li: Vec<&[u8]> = pair_li.iter().map(|pair| pair.key.as_slice()).collect();
+          let live_li = self.backend().batch_get(&key_ref_li, None, deadline).await?;
+          let row_li: Vec<GinRow> = pair_li
+            .into_iter()
+            .zip(live_li)
+            .filter_map(|(pair, live)| {
+              if live.as_deref() == Some(pair.val.as_slice()) {
+                Some((pair.key, pair.val))
+              } else {
+                None
+              }
+            })
+            .collect();
           let applied = gin
             .apply_page(
               GinPage {
@@ -160,15 +170,12 @@ impl<B: KvClient> DdlExecutor<B> {
     // repeat them from an older cursor.
     if result.is_err()
       && dirty
-      && let Err(err) = self
-        .queue
-        .checkpoint(job, lease, super::index::cleanup_budget())
-        .await
+      && let Err(err) = self.queue.checkpoint(job, lease, cleanup_budget()).await
     {
       log::warn!("GIN backfill checkpoint of committed pages failed: {err}");
     }
     let released = match barrier {
-      Some(barrier) => barrier.release().await,
+      Some(barrier) => barrier.release(),
       None => Ok(()),
     };
     match (result, released) {
@@ -177,7 +184,6 @@ impl<B: KvClient> DdlExecutor<B> {
       (Err(err), _) => Err(err),
     }
   }
-
 }
 
 /// Ensures one GIN request carries a usable key definition.

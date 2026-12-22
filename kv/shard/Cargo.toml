@@ -15,14 +15,15 @@ workspace = true
 
 [dependencies]
 anydb_cache_hybrid.workspace = true
-anydb_cluster_hash.workspace = true
 anydb_cluster_topo.workspace = true
 anydb_kv_format.workspace = true
 anydb_kv_lsm.workspace = true
 anydb_obj_api.workspace = true
+heavy_keeper = "0.1.0"
 ihash.workspace = true
+memento_hash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-anydb_cache_disk.workspace = true
 hio = { workspace = true, features = ["macro"] }
+hio_cache = "0.1.0"

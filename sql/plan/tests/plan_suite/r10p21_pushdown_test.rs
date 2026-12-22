@@ -1,13 +1,13 @@
 //! End-to-end SQL pushdown for parameter-slot literals and bpchar `rtrim`.
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
-use anydb_copr::compile_expr_ir;
-use anydb_expr::{ColumnHint, EvalPolicy, SchemaHint};
-use anydb_kv_proto::tipb::{Expr, ScalarFuncSig};
+use anydb_expr::{
+  ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
+};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, RoleContext,
   SchemaMeta, TableSnapshot,
-  opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter, param_schema_hint},
+  opt::{LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx, param_schema_hint},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{
@@ -49,7 +49,8 @@ impl Fixture {
 }
 
 fn bind(fixture: &Fixture, stmt: &IrStmt) -> Result<PlanIr, Error> {
-  let ctx = BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
+  let ctx =
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
   IrBinder::<_, PgDialect>::new(&fixture.view(), ctx, RoleContext::role(RoleId::new(1))).bind(stmt)
 }
 
@@ -96,12 +97,30 @@ fn regexp_key() -> IrExpr {
   )
 }
 
-fn contains_sig(expr: &Expr, sig: ScalarFuncSig) -> bool {
-  expr.sig == sig as i32 || expr.child_li.iter().any(|child| contains_sig(child, sig))
+fn contains_func(ir: &ExprIr<'_>, id: ExprId, target: FuncId) -> bool {
+  let Some(node) = ir.node(id) else {
+    return false;
+  };
+  match node {
+    ExprNode::FuncCall { id, arg_li } => {
+      *id == target
+        || ir
+          .arg_slice(arg_li.clone())
+          .is_some_and(|args| args.iter().any(|&arg| contains_func(ir, arg, target)))
+    }
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. } => {
+      contains_func(ir, *left, target) || contains_func(ir, *right, target)
+    }
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } => contains_func(ir, *arg, target),
+    _ => false,
+  }
 }
 
 #[test]
-fn q29_regexp_replace_param_literals_reach_tikv_partial_aggregate() -> Result<(), Error> {
+fn q29_regexp_replace_param_literals_reach_partial_aggregate() -> Result<(), Error> {
   let fixture = Fixture::new();
   let group = regexp_key();
   let stmt = query(
@@ -121,7 +140,7 @@ fn q29_regexp_replace_param_literals_reach_tikv_partial_aggregate() -> Result<()
     vec![group],
   );
   let plan = bind(&fixture, &stmt)?;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(
+  let split = PushdownSplitter::<PgDialect>::new(
     plan.as_ref(),
     SplitterCtx {
       col_hint_li: vec![ColumnHint::new(SqlType::Text)],
@@ -130,30 +149,35 @@ fn q29_regexp_replace_param_literals_reach_tikv_partial_aggregate() -> Result<()
   )
   .split(plan.root())?;
 
-  let Some(TiKvExec::PartialAgg { group_by_li, .. }) = split
+  let Some(ScanPushdown::PartialAgg { group_by_li, .. }) = split
     .exec_li
     .iter()
-    .find(|exec| matches!(exec, TiKvExec::PartialAgg { .. }))
+    .find(|exec| matches!(exec, ScanPushdown::PartialAgg { .. }))
   else {
-    panic!("Q29 grouping expression must enter a TiKV partial aggregate, got {:?}", split.exec_li);
+    panic!(
+      "Q29 grouping expression must enter a partial aggregate, got {:?}",
+      split.exec_li
+    );
   };
-  assert!(!group_by_li.is_empty(), "partial aggregate must carry the group key");
+  assert!(
+    !group_by_li.is_empty(),
+    "partial aggregate must carry the group key"
+  );
 
   let (param_hint_li, value_li) = param_schema_hint(&plan.slot_li, &plan.param_li);
   let col_hint_li = [ColumnHint::new(SqlType::Text)];
   let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &value_li);
   let ir = plan.expr_ir();
-  let compiled = compile_expr_ir(&ir, group_by_li[0], &hint, EvalPolicy::PG)
-    .expect("Q29 group key must lower to TiPB");
+  assert!(!is_tikv_pushable(&ir, group_by_li[0], &hint, EvalPolicy::PG).is_local());
   assert!(
-    contains_sig(&compiled, ScalarFuncSig::RegexpReplaceSig),
-    "TiKV DAG must contain RegExpReplace, got {compiled:?}"
+    contains_func(&ir, group_by_li[0], FuncId::RegexpReplace),
+    "group key must contain RegexpReplace"
   );
   Ok(())
 }
 
 #[test]
-fn bpchar_equality_pushes_rtrim_selection_into_tikv() -> Result<(), Error> {
+fn bpchar_equality_pushes_rtrim_selection() -> Result<(), Error> {
   let fixture = Fixture::new();
   let stmt = query(
     vec![item(col("c"))],
@@ -166,7 +190,7 @@ fn bpchar_equality_pushes_rtrim_selection_into_tikv() -> Result<(), Error> {
     Vec::new(),
   );
   let plan = bind(&fixture, &stmt)?;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(
+  let split = PushdownSplitter::<PgDialect>::new(
     plan.as_ref(),
     SplitterCtx {
       col_hint_li: vec![ColumnHint::new(SqlType::Bpchar)],
@@ -175,12 +199,15 @@ fn bpchar_equality_pushes_rtrim_selection_into_tikv() -> Result<(), Error> {
   )
   .split(plan.root())?;
 
-  let Some(TiKvExec::Selection { pred_li }) = split
+  let Some(ScanPushdown::Selection { pred_li }) = split
     .exec_li
     .iter()
-    .find(|exec| matches!(exec, TiKvExec::Selection { .. }))
+    .find(|exec| matches!(exec, ScanPushdown::Selection { .. }))
   else {
-    panic!("bpchar equality must reach TiKV Selection, got {:?}", split.exec_li);
+    panic!(
+      "bpchar equality must reach Selection, got {:?}",
+      split.exec_li
+    );
   };
   assert!(!pred_li.is_empty());
   assert!(
@@ -195,11 +222,7 @@ fn bpchar_equality_pushes_rtrim_selection_into_tikv() -> Result<(), Error> {
   let (param_hint_li, value_li) = param_schema_hint(&plan.slot_li, &plan.param_li);
   let col_hint_li = [ColumnHint::new(SqlType::Bpchar)];
   let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &value_li);
-  let compiled = compile_expr_ir(&plan.expr_ir(), pred_li[0], &hint, EvalPolicy::PG)
-    .expect("bpchar predicate must lower to TiPB");
-  assert!(
-    contains_sig(&compiled, ScalarFuncSig::Rtrim),
-    "bpchar predicate must use TiPB Rtrim, got {compiled:?}"
-  );
+  let ir = plan.expr_ir();
+  assert!(!is_tikv_pushable(&ir, pred_li[0], &hint, EvalPolicy::PG).is_local());
   Ok(())
 }

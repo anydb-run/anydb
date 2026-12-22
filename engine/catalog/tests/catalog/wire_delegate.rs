@@ -1,6 +1,6 @@
 //! The catalog wire layer delegates to the shared base codec.
 
-use anydb_base::TimeoutCeiling;
+use anydb_base::{EnvelopeReader, EnvelopeWriter, TimeoutCeiling, tlv_critical};
 use anydb_catalog::wire;
 
 #[test]
@@ -40,12 +40,12 @@ fn text_and_optional_bytes_keep_the_catalog_spelling() {
 
 #[test]
 fn envelope_types_are_the_shared_implementation() {
-  let mut writer = wire::EnvelopeWriter::new(7, 0);
+  let mut writer = EnvelopeWriter::new(7, 0);
   writer.core().expect("core").u32(0x1234_5678);
-  writer.tlv(wire::tlv_critical(9), b"crit").expect("tlv");
+  writer.tlv(tlv_critical(9), b"crit").expect("tlv");
   let raw = writer.finish().expect("finish");
 
-  let mut reader = wire::EnvelopeReader::parse(&raw).expect("parse");
+  let mut reader = EnvelopeReader::parse(&raw).expect("parse");
   reader.expect_ver(7).expect("version");
   assert_eq!(reader.core().u32().expect("core"), 0x1234_5678);
   let tlv = reader.next_tlv(&[9]).expect("tlv").expect("known");

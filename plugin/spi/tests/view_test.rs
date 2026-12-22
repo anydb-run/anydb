@@ -1,10 +1,11 @@
 //! Verifies `PluginRegistry` implements the narrow SQL-facing view traits.
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
-use anydb_plugin_spi::{
-  PluginCatalogView, PluginFuncDef, PluginGucDef, PluginHost, PluginRegistry, PluginRegistryView,
-  PluginScope, PluginTypeDef, Result as PluginResult,
+use anydb_engine_spi::{
+  PluginCatalogView, PluginFuncDef, PluginHost, PluginRegistryView, PluginScope, PluginTypeDef,
+  Result as PluginResult,
 };
+use anydb_plugin_spi::{PluginGucDef, PluginRegistry};
 
 fn identity(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {
   match arg_li.first() {

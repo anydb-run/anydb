@@ -3,7 +3,8 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, EngineKind, TimeoutBudget};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, WriteCond, WriteItem, WriteOp};
 use anydb_org::{
   DbRequest, DbResourceState, DbResourceVisibility, Error, SYS_ORG, register_db_retire_handler,
 };
@@ -15,7 +16,7 @@ use super::{Engine, RetireGuard, RetireHandler, TestResult, bind_only_pg, open_s
 fn billing_resource_pages_join_reservations_and_include_retiring_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -177,22 +178,26 @@ fn raw_binding_key(source: u64, binding: u64) -> Vec<u8> {
   key
 }
 
-fn rewrite_binding_row(
-  cluster: &MockCluster,
+async fn rewrite_binding_row(
+  cluster: &MockKvCluster,
   source: u64,
   binding: u64,
   value: Option<u64>,
 ) -> Result<(), Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let key = codec.pack_key(&raw_binding_key(source, binding));
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(
-    vec![(key, value.map(|org| org.to_be_bytes().to_vec()))],
-    start_ts,
-    commit_ts,
-    0,
-  );
+  let kv = cluster.scoped_by_name("anydb")?;
+  let op = match value {
+    Some(org) => WriteOp::Put(org.to_be_bytes().to_vec()),
+    None => WriteOp::Delete,
+  };
+  kv.write_batch(
+    &[WriteItem {
+      key: raw_binding_key(source, binding),
+      op,
+      cond: WriteCond::None,
+    }],
+    None,
+  )
+  .await?;
   Ok(())
 }
 
@@ -200,7 +205,7 @@ fn rewrite_binding_row(
 fn billing_directory_requires_matching_org_binding() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -231,7 +236,7 @@ fn billing_directory_requires_matching_org_binding() -> TestResult {
     );
 
     // A binding row pointing at another org rejects the directory page.
-    rewrite_binding_row(&cluster, 2, 42, Some(org.get() + 1))?;
+    rewrite_binding_row(&cluster, 2, 42, Some(org.get() + 1)).await?;
     assert!(matches!(
       store.list_billing_resource_li(None, 10, budget).await,
       Err(Error::CorruptValue)
@@ -242,7 +247,7 @@ fn billing_directory_requires_matching_org_binding() -> TestResult {
     ));
 
     // A missing binding row also rejects the directory page.
-    rewrite_binding_row(&cluster, 2, 42, None)?;
+    rewrite_binding_row(&cluster, 2, 42, None).await?;
     assert!(matches!(
       store.list_billing_resource_li(None, 10, budget).await,
       Err(Error::CorruptKey)
@@ -260,7 +265,7 @@ fn billing_directory_requires_matching_org_binding() -> TestResult {
 fn directory_pagination_ends_on_filtered_tail_and_reports_disabled_user() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;

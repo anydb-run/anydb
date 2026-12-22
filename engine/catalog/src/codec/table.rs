@@ -91,8 +91,8 @@ fn encode_table_body(
   w.u8(u8::from(meta.rls));
   w.u8(u8::from(meta.force_rls));
   w.u64(meta.owner.get());
-  let mut envelope = wire::EnvelopeWriter::new(FORMAT, 0);
-  envelope.tlv(wire::tlv_critical(TAG_VALUE_BODY), &w.buf)?;
+  let mut envelope = EnvelopeWriter::new(FORMAT, 0);
+  envelope.tlv(tlv_critical(TAG_VALUE_BODY), &w.buf)?;
   encode_table_ext_li(&mut envelope, ext_li, meta)?;
   let sealed = envelope.finish()?;
   let mut out = Vec::with_capacity(OBJ_HEADER_LEN + sealed.len());
@@ -104,7 +104,7 @@ fn encode_table_body(
 /// Appends every optional dialect extension as one TLV item, letting the
 /// shared envelope carry its own length.
 fn encode_table_ext_li(
-  envelope: &mut wire::EnvelopeWriter,
+  envelope: &mut EnvelopeWriter,
   ext_li: &TableExtList,
   meta: &TableMeta,
 ) -> Result<()> {
@@ -130,7 +130,7 @@ fn encode_table_ext_li(
 
 /// Appends the `has_non_finite_numeric` column list when any column is marked.
 fn encode_non_finite_numeric_li(
-  envelope: &mut wire::EnvelopeWriter,
+  envelope: &mut EnvelopeWriter,
   meta: &TableMeta,
 ) -> Result<()> {
   let mut payload = wire::Writer::with_capacity(8);
@@ -153,7 +153,7 @@ fn encode_non_finite_numeric_li(
 ///
 /// Writing the list inline avoids building a temporary [`EnumOidExt`] (and its
 /// heap buffer) on every table encode.
-fn encode_enum_oid_li(envelope: &mut wire::EnvelopeWriter, meta: &TableMeta) -> Result<()> {
+fn encode_enum_oid_li(envelope: &mut EnvelopeWriter, meta: &TableMeta) -> Result<()> {
   let mut payload = wire::Writer::with_capacity(8);
   let cnt = meta
     .column_li
@@ -172,7 +172,7 @@ fn encode_enum_oid_li(envelope: &mut wire::EnvelopeWriter, meta: &TableMeta) -> 
 }
 
 /// Appends one dialect extension record through the envelope.
-fn encode_one_ext(envelope: &mut wire::EnvelopeWriter, ext: &TableExt) -> Result<()> {
+fn encode_one_ext(envelope: &mut EnvelopeWriter, ext: &TableExt) -> Result<()> {
   let tag = match ext {
     TableExt::Pg(_) => TAG_PG_TABLE_EXT,
     TableExt::MariaDb(_) => TAG_MARIADB_TABLE_EXT,
@@ -344,7 +344,7 @@ pub(crate) fn decode_table_meta_ext_epoch(raw: &[u8]) -> Result<(TableMeta, Tabl
 fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExtList)> {
   let header = ObjHeader::decode(raw)?;
   let mut envelope =
-    wire::EnvelopeReader::parse(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?)?;
+    EnvelopeReader::parse(raw.get(OBJ_HEADER_LEN..).ok_or(Error::CorruptValue)?)?;
   envelope.expect_ver(FORMAT)?;
   let mut body = None;
   let mut ext_li = Vec::new();

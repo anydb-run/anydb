@@ -6,44 +6,45 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   KvPair,
-  gin::{GinConfig, GinStore, ShardedGin, TiKvGinStore},
+  gin::{GinConfig, GinStore, KvGinStore, ShardedGin},
 };
 use anydb_fts_core::TsQuery;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{Assertion, SqlTxn};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::WriteCond;
+use anydb_store::SqlTxn;
 
 use crate::support::{
   TestError, allocator, begin, compact, handle, insert_text, run, search, write,
 };
 
-/// Shared assertion probe list.
-type AssertProbe = Rc<RefCell<Vec<(Vec<u8>, Assertion)>>>;
+/// Shared condition probe list.
+type CondProbe = Rc<RefCell<Vec<(Vec<u8>, WriteCond)>>>;
 
-/// One [`GinStore`] that records assertion-carrying writes before delegating.
-struct AssertProbeStore<'a> {
+/// One [`GinStore`] that records conditional writes before delegating.
+struct CondProbeStore<'a> {
   /// Wrapped transaction store.
-  inner: TiKvGinStore<'a, MockTiKvClient>,
-  /// Assertions observed on puts.
-  put_li: AssertProbe,
-  /// Assertions observed on deletes.
-  delete_li: AssertProbe,
+  inner: KvGinStore<'a, ScopedMemKvStore>,
+  /// Conditions observed on puts.
+  put_li: CondProbe,
+  /// Conditions observed on deletes.
+  delete_li: CondProbe,
 }
 
-impl<'a> AssertProbeStore<'a> {
+impl<'a> CondProbeStore<'a> {
   fn new(
-    txn: &'a mut SqlTxn<MockTiKvClient>,
-    put_li: AssertProbe,
-    delete_li: AssertProbe,
+    txn: &'a mut SqlTxn<ScopedMemKvStore>,
+    put_li: CondProbe,
+    delete_li: CondProbe,
   ) -> Self {
     Self {
-      inner: TiKvGinStore::new(txn),
+      inner: KvGinStore::new(txn),
       put_li,
       delete_li,
     }
   }
 }
 
-impl GinStore for AssertProbeStore<'_> {
+impl GinStore for CondProbeStore<'_> {
   async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<Option<Vec<u8>>> {
     self.inner.get(key, budget).await
   }
@@ -65,35 +66,29 @@ impl GinStore for AssertProbeStore<'_> {
     self.inner.put(key, value, budget).await
   }
 
-  async fn put_with_assertion(
+  async fn put_with_cond(
     &mut self,
     key: &[u8],
     value: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> anydb_fts::Result<()> {
-    self.put_li.borrow_mut().push((key.to_vec(), assertion));
-    self
-      .inner
-      .put_with_assertion(key, value, assertion, budget)
-      .await
+    self.put_li.borrow_mut().push((key.to_vec(), cond));
+    self.inner.put_with_cond(key, value, cond, budget).await
   }
 
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<()> {
     self.inner.delete(key, budget).await
   }
 
-  async fn delete_with_assertion(
+  async fn delete_with_cond(
     &mut self,
     key: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> anydb_fts::Result<()> {
-    self.delete_li.borrow_mut().push((key.to_vec(), assertion));
-    self
-      .inner
-      .delete_with_assertion(key, assertion, budget)
-      .await
+    self.delete_li.borrow_mut().push((key.to_vec(), cond));
+    self.inner.delete_with_cond(key, cond, budget).await
   }
 
   async fn scan(
@@ -110,7 +105,7 @@ impl GinStore for AssertProbeStore<'_> {
 #[test]
 fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(6101, IndexId::new(111)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(7);
@@ -136,7 +131,7 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
     let mut txn = begin(&cluster).await?;
     let handle_key = gin.key().handle_key(&shared);
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       assert_eq!(
         store.get(&handle_key, TimeoutBudget::empty()).await?,
         Some(first_doc.to_be_bytes().to_vec()),
@@ -187,7 +182,7 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
     assert_eq!(
       gin
         .search_handle_li(
-          &mut TiKvGinStore::new(&mut txn),
+          &mut KvGinStore::new(&mut txn),
           &TsQuery::lexeme("beta"),
           TimeoutBudget::empty()
         )
@@ -195,7 +190,7 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
       [shared]
     );
     let all = gin
-      .all_doc_set(&mut TiKvGinStore::new(&mut txn), TimeoutBudget::empty())
+      .all_doc_set(&mut KvGinStore::new(&mut txn), TimeoutBudget::empty())
       .await?;
     assert_eq!(all.len(), 1);
     assert!(all.contains(first_doc));
@@ -220,7 +215,7 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
 #[test]
 fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(6102, IndexId::new(112)))?;
     let alloc = allocator(&cluster)?;
     let shared = handle(9);
@@ -230,7 +225,7 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
 
     let mut txn = begin(&cluster).await?;
     {
-      let mut store = AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
+      let mut store = CondProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
       gin
         .insert_text(&mut store, &alloc, write(), &shared, "alpha")
         .await?;
@@ -238,13 +233,13 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
     txn.commit().await?;
     assert_eq!(
       put_li.borrow().as_slice(),
-      [(handle_key.clone(), Assertion::NotExist)],
+      [(handle_key.clone(), WriteCond::IfAbsent)],
       "creating a handle row must assert the row was absent"
     );
 
     let mut txn = begin(&cluster).await?;
     {
-      let mut store = AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
+      let mut store = CondProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
       gin
         .insert_text(&mut store, &alloc, write(), &shared, "beta")
         .await?;
@@ -252,13 +247,13 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
     txn.commit().await?;
     assert_eq!(
       put_li.borrow().last(),
-      Some(&(handle_key.clone(), Assertion::Exist)),
+      Some(&(handle_key.clone(), WriteCond::IfPresent)),
       "replacing a handle row must assert the row existed"
     );
 
     let mut txn = begin(&cluster).await?;
     {
-      let mut store = AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
+      let mut store = CondProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
       let removed = gin
         .delete_at(&mut store, &shared, 0, TimeoutBudget::empty())
         .await?;
@@ -267,7 +262,7 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
     txn.commit().await?;
     assert_eq!(
       delete_li.borrow().as_slice(),
-      [(handle_key, Assertion::Exist)],
+      [(handle_key, WriteCond::IfPresent)],
       "deleting a handle row must assert the row existed"
     );
     Ok(())
@@ -277,7 +272,7 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
 #[test]
 fn sequential_update_stays_unchanged() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let alloc = allocator(&cluster)?;
     let gin = ShardedGin::new(GinConfig::new(6103, IndexId::new(113)))?;
     let shared = handle(11);

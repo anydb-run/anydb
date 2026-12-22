@@ -7,7 +7,7 @@
 
 use std::error;
 
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 
@@ -16,11 +16,11 @@ type Pair = (Vec<u8>, Vec<u8>);
 
 /// Starts a mock transaction against `cluster`.
 async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   cfg: SqlTxnCfg,
-) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  Ok(SqlTxn::begin(store, cfg).await?)
 }
 
 /// Committed base rows of one scan.
@@ -34,7 +34,7 @@ fn base_key(index: usize) -> Vec<u8> {
 fn overlay_survives_page_boundaries_in_both_directions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
     for index in 0..ROW_N {
       writer.put(&base_key(index), b"v")?;

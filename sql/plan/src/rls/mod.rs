@@ -74,7 +74,7 @@ impl RlsError {
 ///
 /// The command vocabulary lives once in the shared IR; the planner, the
 /// catalog snapshot and the codec all address the same enum.
-pub use anydb_sql_ir::PolicyCommand as PolicyCmd;
+use anydb_sql_ir::PolicyCommand as PolicyCmd;
 
 /// Whether the policy command `cmd` participates in statement shape `op`.
 #[inline]

@@ -4,7 +4,8 @@ use anydb_base::{
   OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE,
   crypto::{Md5, hmac_sha1, md5, sha1},
 };
-use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str, plugin_err};
+use anydb_engine_spi::{PluginHost, Result, plugin_err};
+use anydb_plugin_spi::{arity_err, datum_str};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest as _, Sha224, Sha256, Sha384, Sha512};
 

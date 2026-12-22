@@ -2,16 +2,15 @@
 use std::error;
 
 use anydb_base::{AuthCredential, EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_org::{DEFAULT_ROLE_OID, EngineBootstrapReq, TiKvOrgStore, bootstrap_default_engine};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_org::{DEFAULT_ROLE_OID, EngineBootstrapReq, OrgStore, bootstrap_default_engine};
 use hio::MockRuntime;
 
 fn main() -> Result<(), Box<dyn error::Error>> {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let keyspace_id = codec.id();
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let keyspace_id = cluster.codec("anydb")?.id();
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let budget = TimeoutBudget::empty();
     let mut req = EngineBootstrapReq {
       engine: EngineKind::Pg,

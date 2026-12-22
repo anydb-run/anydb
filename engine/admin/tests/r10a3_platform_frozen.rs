@@ -1,12 +1,15 @@
 //! Platform identity role checks and organization-scoped frozen pagination.
 
+mod support;
+
 use anydb_admin_core::{
-  AdminIdentity, Error, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UserAdminSpi,
+  AdminIdentity, Error, FrozenAdminSpi, KvAdminPlane, OrgAdminSpi, UserAdminSpi,
   key::{frozen_key, frozen_org_prefix, parse_frozen_key},
 };
 use anydb_base::{OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
+use support::TraceKvStore;
 
 fn budget() -> TimeoutBudget {
   TimeoutBudget::empty()
@@ -40,10 +43,9 @@ fn tenant_identity(org_id: u64) -> AdminIdentity {
 fn platform_member_flag_cannot_bypass_scope() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("codec");
-    let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
     let org_a = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org a");
     let org_b = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org b");
@@ -92,10 +94,9 @@ fn platform_member_flag_cannot_bypass_scope() {
 fn tenant_frozen_page_scans_only_own_org_prefix_once() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("codec");
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let trace = TraceKvStore::new(cluster.scoped_by_name("anydb").expect("scoped store"));
+    let plane = KvAdminPlane::new(trace.clone(), OrgId::new(1), "sys");
     let plat = platform_identity(1);
     let org_a = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org a");
     let org_b = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org b");
@@ -115,7 +116,7 @@ fn tenant_frozen_page_scans_only_own_org_prefix_once() {
 
     // Interleaved global key order would force the old full-table scan to
     // issue a second scan (and a second TSO) for this page.
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     let page = plane
       .list_frozen_page(&tenant_a, None, 2, budget())
       .await
@@ -123,7 +124,7 @@ fn tenant_frozen_page_scans_only_own_org_prefix_once() {
     assert_eq!(page.item_li.len(), 2);
     assert!(page.item_li.iter().all(|row| row.org_id == org_a.get()));
     assert_eq!(
-      cluster.scan_call_cnt() - scan_before,
+      trace.scan_call_cnt() - scan_before,
       1,
       "tenant page must scan only its own org prefix in one snapshot"
     );
@@ -156,10 +157,9 @@ fn frozen_key_layout_is_organization_scoped() {
 fn platform_frozen_page_paginates_across_orgs_and_logins() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("codec");
-    let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
     let org_a = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org a");
     let org_b = plane.org_ensure(&plat, 20, 2, budget()).await.expect("org b");

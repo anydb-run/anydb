@@ -11,7 +11,7 @@
 //! lookups never guess a database by consulting a sentinel scope.
 //!
 //! Runtime session GUC overrides do not live here; callers pass them through
-//! [`crate::PluginHost`] so concurrent sessions never share mutable GUC state.
+//! [`anydb_engine_spi::PluginHost`] so concurrent sessions never share mutable GUC state.
 
 mod install;
 mod resolve;

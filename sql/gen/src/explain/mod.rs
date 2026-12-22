@@ -1,21 +1,21 @@
 //! PostgreSQL 19 `EXPLAIN` rendering, including `FORMAT JSON` for pgAdmin 4.
 
 mod cost;
-mod dag;
 mod json;
 mod name;
 mod option;
+mod scan;
 mod stat;
 mod text;
 
 use anydb_base::LockStrength;
 use anydb_plan::{ConflictAction, PlanId, PlanNode, PlanRef};
-pub use dag::{
-  CopCache, KeyRangeDetail, LockResolver, Paging, ReplicaRead, ReplicaReadMode, RpcStat,
-  ScanDetail, TiKvDag, TiKvOperator,
-};
 pub use name::{ExplainName, NamedExplain, RelationName};
 pub use option::{ExplainFormat, ExplainOption, SerializeMode};
+pub use scan::{
+  ExecStat, KeyRangeDetail, LockResolver, Paging, ReplicaRead, ReplicaReadMode, ScanCache,
+  ScanDetail, ScanExplain, ScanOperator,
+};
 pub use stat::{ExplainStat, NodeStat, RuntimeExplain};
 
 use crate::error::{Error, Result};
@@ -29,7 +29,7 @@ pub(crate) struct View<'a, 'p, N: ExplainName, S: ExplainStat> {
   pub option: &'a ExplainOption,
   pub name_src: &'a N,
   pub stat_src: &'a S,
-  pub dag: Option<&'a TiKvDag>,
+  pub scan: Option<&'a ScanExplain>,
 }
 
 /// Renders an `EXPLAIN` result.
@@ -38,7 +38,7 @@ pub fn explain(
   option: &ExplainOption,
   name_src: &impl ExplainName,
   stat_src: &impl ExplainStat,
-  dag: Option<&TiKvDag>,
+  scan: Option<&ScanExplain>,
 ) -> Result<String> {
   option.validate()?;
   let root = resolve_root(plan);
@@ -47,7 +47,7 @@ pub fn explain(
     option,
     name_src,
     stat_src,
-    dag,
+    scan,
   };
   match option.format {
     ExplainFormat::Text => text::render(&view, root),

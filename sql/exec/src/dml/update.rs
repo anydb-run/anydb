@@ -35,7 +35,7 @@ impl UpdateCfg {
 }
 
 /// `UPDATE` executor.
-pub struct UpdateExec<B: KvClient = TiKvClient> {
+pub struct UpdateExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
@@ -71,7 +71,7 @@ pub struct UpdateExec<B: KvClient = TiKvClient> {
   done: bool,
 }
 
-impl<B: KvClient> UpdateExec<B> {
+impl<B: KvStore> UpdateExec<B> {
   /// Creates the update operator.
   ///
   /// Unique index expressions are compiled once here, so a per-row
@@ -695,7 +695,7 @@ impl<B: KvClient> UpdateExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for UpdateExec<B> {
+impl<B: KvStore> ExecutorMeta for UpdateExec<B> {
   fn name(&self) -> &'static str {
     "Update"
   }

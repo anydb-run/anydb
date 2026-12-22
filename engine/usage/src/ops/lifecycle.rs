@@ -1,19 +1,21 @@
 //! Database ownership lifecycle mutations over materialized usage summaries.
 
 use anydb_base::{DatabaseId, UserId};
-use anydb_catalog::commit_mutation_li_at;
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_catalog::{CatalogMutation, commit_txn_mutations};
+use anydb_kv_spi::{KvStore, KvTxn};
 
-use super::{MonthSettleWindow, UsageCtx, decode_opt, read_many, read_one, settle_space_months};
+use super::{
+  MonthSettleWindow, UsageCtx, decode_opt, read_many_txn, read_one_txn, settle_space_months,
+};
 use crate::{
-  Error, Result, TiKvUsageStore,
+  Error, KvUsageStore, Result,
   cancel::ensure_live,
   key::{db_summary_key, org_summary_key, user_summary_key},
+  kv::{CasAttempt, budget_deadline, cas_commit_result, map_kv_err, retry_cas},
   summary::{DbSummary, OrgSpaceSummary, UserSpaceSummary, apply_signed_count},
-  tikv::{CasAttempt, REQUEST_SOURCE, cas_commit_result, retry_cas},
 };
 
-impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
+impl<B: KvStore + 'static> KvUsageStore<B> {
   /// Registers `owner` as the storage owner of one database in O(1).
   ///
   /// Registration is the single authority that adds one database to the
@@ -40,22 +42,21 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       return Ok(());
     }
     let backend = self.client(target)?;
-    let initial_ts = backend.tso().await?;
-    retry_cas(budget, |round| {
+    retry_cas(budget, |_round| {
       let this = self;
       async move {
-        let start_ts = if round == 0 {
-          initial_ts
-        } else {
-          backend.tso().await?
-        };
+        ensure_live(budget, abort)?;
+        let deadline = budget_deadline(budget)?;
+        let txn = backend
+          .begin(deadline)
+          .await
+          .map_err(|err| map_kv_err(err, budget))?;
         let db_key = db_summary_key(org_id.get(), db_id.get());
         let user_key = user_summary_key(org_id.get(), owner.get(), 0);
         let org_key = org_summary_key(org_id.get(), 0);
-        let fetched = read_many(
-          backend,
+        let fetched = read_many_txn(
+          &txn,
           &[db_key.to_vec(), user_key.to_vec(), org_key.to_vec()],
-          start_ts,
           budget,
         )
         .await?;
@@ -64,15 +65,19 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           Some(raw) => {
             let mut summary = DbSummary::decode(raw)?;
             if summary.retired_at_hour.is_some() {
+              let _ = txn.rollback().await;
               return Err(Error::InvalidUsage);
             }
             if summary.owner_user_id == owner.get() {
+              let _ = txn.rollback().await;
               return Ok(CasAttempt::Done(()));
             }
             if summary.owner_user_id != 0 {
+              let _ = txn.rollback().await;
               return Err(Error::InvalidUsage);
             }
             if summary.has_usage() {
+              let _ = txn.rollback().await;
               return this
                 .transfer_db_owner(ctx, db_id, UserId::new(0), owner, at_hour)
                 .await
@@ -93,9 +98,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
               ..old_org
             };
             vec![
-              MutationEntry::put(db_key.as_slice(), &summary.encode()),
-              MutationEntry::put(user_key.as_slice(), &next_user.encode()),
-              MutationEntry::put(org_key.as_slice(), &next_org.encode()),
+              CatalogMutation::put(db_key.as_slice(), &summary.encode()),
+              CatalogMutation::put(user_key.as_slice(), &next_user.encode()),
+              CatalogMutation::put(org_key.as_slice(), &next_org.encode()),
             ]
           }
           None => {
@@ -117,26 +122,19 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
               ..old_org
             };
             vec![
-              MutationEntry::put(db_key.as_slice(), &summary.encode()),
-              MutationEntry::put(user_key.as_slice(), &next_user.encode()),
-              MutationEntry::put(org_key.as_slice(), &next_org.encode()),
+              CatalogMutation::put(db_key.as_slice(), &summary.encode()),
+              CatalogMutation::put(user_key.as_slice(), &next_user.encode()),
+              CatalogMutation::put(org_key.as_slice(), &next_org.encode()),
             ]
           }
         };
-        let result = commit_mutation_li_at(
-          backend,
-          start_ts,
-          mutation_li,
-          db_key.as_slice(),
-          budget,
-          REQUEST_SOURCE,
-        )
-        .await;
+        let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
         cas_commit_result(result, ())
       }
     })
     .await
   }
+
   /// Atomically retires one database summary and writes off its owner and org space.
   ///
   /// The summary key is retained as an explicit tombstone so later residual
@@ -159,32 +157,28 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     } = ctx;
     ensure_live(budget, abort)?;
     let backend = self.client(target)?;
-    let initial_ts = backend.tso().await?;
-    retry_cas(budget, |round| async move {
-      let start_ts = if round == 0 {
-        initial_ts
-      } else {
-        backend.tso().await?
-      };
+    retry_cas(budget, |_round| async move {
+      ensure_live(budget, abort)?;
+      let deadline = budget_deadline(budget)?;
+      let txn = backend
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_err(err, budget))?;
       let db_key = db_summary_key(org_id.get(), db_id.get());
-      let Some(db_raw) = read_one(backend, db_key.as_slice(), start_ts, budget).await? else {
+      let Some(db_raw) = read_one_txn(&txn, db_key.as_slice(), budget).await? else {
+        let _ = txn.rollback().await;
         return Ok(CasAttempt::Done(None));
       };
       let summary = DbSummary::decode(&db_raw)?;
       if summary.retired_at_hour.is_some() {
+        let _ = txn.rollback().await;
         return Ok(CasAttempt::Done(Some(summary)));
       }
       let owner_id = summary.owner_user_id;
       let counted = owner_id != 0;
       let user_key = user_summary_key(org_id.get(), owner_id, 0);
       let org_key = org_summary_key(org_id.get(), 0);
-      let fetched = read_many(
-        backend,
-        &[user_key.to_vec(), org_key.to_vec()],
-        start_ts,
-        budget,
-      )
-      .await?;
+      let fetched = read_many_txn(&txn, &[user_key.to_vec(), org_key.to_vec()], budget).await?;
       let old_user = decode_opt(fetched.get(user_key.as_slice()), UserSpaceSummary::decode)?;
       let old_org = decode_opt(fetched.get(org_key.as_slice()), OrgSpaceSummary::decode)?;
       let next_user = UserSpaceSummary {
@@ -236,15 +230,14 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       next_db.obj_cnt = 0;
       next_db.retired_at_hour = Some(at_hour);
       let mut mutation_li = vec![
-        MutationEntry::put(db_key.as_slice(), &next_db.encode()),
-        MutationEntry::put(user_key.as_slice(), &next_user.encode()),
-        MutationEntry::put(org_key.as_slice(), &next_org.encode()),
+        CatalogMutation::put(db_key.as_slice(), &next_db.encode()),
+        CatalogMutation::put(user_key.as_slice(), &next_user.encode()),
+        CatalogMutation::put(org_key.as_slice(), &next_org.encode()),
       ];
       if summary.has_usage() || old_user.total_byte() != next_user.total_byte() {
         settle_space_months(
-          backend,
+          &txn,
           MonthSettleWindow {
-            ts: start_ts,
             budget,
             space_as_of: old_user.as_of_hour,
             at_hour,
@@ -257,9 +250,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       }
       if summary.has_usage() {
         settle_space_months(
-          backend,
+          &txn,
           MonthSettleWindow {
-            ts: start_ts,
             budget,
             space_as_of: old_org.as_of_hour,
             at_hour,
@@ -270,15 +262,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         )
         .await?;
       }
-      let result = commit_mutation_li_at(
-        backend,
-        start_ts,
-        mutation_li,
-        db_key.as_slice(),
-        budget,
-        REQUEST_SOURCE,
-      )
-      .await;
+      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, Some(next_db))
     })
     .await
@@ -308,35 +292,38 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       return Ok(());
     }
     let backend = self.client(target)?;
-    let initial_ts = backend.tso().await?;
-    retry_cas(budget, |round| async move {
-      let start_ts = if round == 0 {
-        initial_ts
-      } else {
-        backend.tso().await?
-      };
+    retry_cas(budget, |_round| async move {
+      ensure_live(budget, abort)?;
+      let deadline = budget_deadline(budget)?;
+      let txn = backend
+        .begin(deadline)
+        .await
+        .map_err(|err| map_kv_err(err, budget))?;
       let db_key = db_summary_key(org_id.get(), db_id.get());
-      let Some(db_raw) = read_one(backend, db_key.as_slice(), start_ts, budget).await? else {
+      let Some(db_raw) = read_one_txn(&txn, db_key.as_slice(), budget).await? else {
+        let _ = txn.rollback().await;
         return Err(Error::InvalidUsage);
       };
       let mut summary = DbSummary::decode(&db_raw)?;
       if summary.retired_at_hour.is_some() {
+        let _ = txn.rollback().await;
         return Err(Error::InvalidUsage);
       }
       if summary.owner_user_id == new_user.get() {
+        let _ = txn.rollback().await;
         return Ok(CasAttempt::Done(()));
       }
       if summary.owner_user_id != old_user.get() {
+        let _ = txn.rollback().await;
         return Err(Error::InvalidUsage);
       }
       let placeholder = old_user.get() == 0;
       let old_key = user_summary_key(org_id.get(), old_user.get(), 0);
       let new_key = user_summary_key(org_id.get(), new_user.get(), 0);
       let org_key = org_summary_key(org_id.get(), 0);
-      let fetched = read_many(
-        backend,
+      let fetched = read_many_txn(
+        &txn,
         &[old_key.to_vec(), new_key.to_vec(), org_key.to_vec()],
-        start_ts,
         budget,
       )
       .await?;
@@ -365,15 +352,14 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       summary.owner_user_id = new_user.get();
       summary.as_of_hour = summary.as_of_hour.max(at_hour);
       let mut mutation_li = vec![
-        MutationEntry::put(db_key.as_slice(), &summary.encode()),
-        MutationEntry::put(old_key.as_slice(), &next_old.encode()),
-        MutationEntry::put(new_key.as_slice(), &next_new.encode()),
+        CatalogMutation::put(db_key.as_slice(), &summary.encode()),
+        CatalogMutation::put(old_key.as_slice(), &next_old.encode()),
+        CatalogMutation::put(new_key.as_slice(), &next_new.encode()),
       ];
       if summary.has_usage() {
         settle_space_months(
-          backend,
+          &txn,
           MonthSettleWindow {
-            ts: start_ts,
             budget,
             space_as_of: old_space.as_of_hour,
             at_hour,
@@ -384,9 +370,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         )
         .await?;
         settle_space_months(
-          backend,
+          &txn,
           MonthSettleWindow {
-            ts: start_ts,
             budget,
             space_as_of: new_space.as_of_hour,
             at_hour,
@@ -404,17 +389,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           db_cnt: apply_signed_count(old_org.db_cnt, 1)?,
           ..old_org
         };
-        mutation_li.push(MutationEntry::put(org_key.as_slice(), &next_org.encode()));
+        mutation_li.push(CatalogMutation::put(org_key.as_slice(), &next_org.encode()));
       }
-      let result = commit_mutation_li_at(
-        backend,
-        start_ts,
-        mutation_li,
-        db_key.as_slice(),
-        budget,
-        REQUEST_SOURCE,
-      )
-      .await;
+      let result = commit_txn_mutations(backend, txn, mutation_li, budget).await;
       cas_commit_result(result, ())
     })
     .await

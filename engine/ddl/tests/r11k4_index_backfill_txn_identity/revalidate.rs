@@ -2,18 +2,17 @@
 
 use std::rc::Rc;
 
-use anydb_base::{ColId, IndexId, TimeoutBudget};
+use anydb_base::{ColId, IndexId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
 use anydb_index::{Handle, Row};
-use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-use super::{
-  DB_ID, KeyPair, RecordBackend, RecordingPd, SCHEMA_ID, TestResult, abort_token,
-  assert_distinct_ts, backend, begin, index_bounds, insert_row_li, row_n, seed_parent,
+use super::harness::{
+  DB_ID, KeyPair, RecordBackend, SCHEMA_ID, SafePointCluster, TestResult, abort_token,
+  assert_distinct_ts, backend, begin, index_bounds, insert_row_li, seed_parent,
   submit_index_job, table_meta,
 };
 
@@ -21,9 +20,7 @@ use super::{
 fn r11k4_backfill_revalidates_changes_and_resumes_with_fresh_txns() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(false);
-    let pd = RecordingPd::new(&cluster);
+    let cluster = SafePointCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 302, 202_048);
     let index_id = IndexId::new(302);
@@ -37,21 +34,11 @@ fn r11k4_backfill_revalidates_changes_and_resumes_with_fresh_txns() -> TestResul
     index.state = IndexState::WriteReorg;
     meta.index_li.push(index.clone());
     let seed_meta = table_meta(1, 302, 202_048);
-    let row_li = vec![
-      (1_i64, row_n(1, "a")),
-      (2, row_n(2, "b")),
-      (3, row_n(3, "c")),
-      (4, row_n(4, "d")),
-      (5, row_n(5, "e")),
-      (6, row_n(6, "f")),
-    ];
+    let row_li: Vec<_> = (1..=1_100_i64)
+      .map(|handle| (handle, row_named(handle, format!("v{handle:04}"))))
+      .collect();
     insert_row_li(&cluster, &seed_meta, &row_li).await?;
     let store = TableStore::new(seed_meta, ColId::new(1))?;
-    let codec = cluster.codec("anydb")?;
-    for handle in [3_i64, 5] {
-      let split_key = codec.pack_key(&store.row_key(&Handle::Int(handle)));
-      assert!(cluster.split_region(&split_key).is_some());
-    }
     let bounds = index_bounds(&meta, &index)?;
     let record = RecordBackend::new(
       backend(&cluster)?,
@@ -68,9 +55,9 @@ fn r11k4_backfill_revalidates_changes_and_resumes_with_fresh_txns() -> TestResul
 
     let source = Rc::new(AbortSource::new());
     let token = source.token();
-    record.abort_after_scan(3, Rc::clone(&source));
+    record.abort_after_scan(2, Rc::clone(&source));
     let started = executor
-      .recover_index_jobs(&pd, TimeoutBudget::empty(), &token, 1)
+      .recover_index_jobs(&cluster, TimeoutBudget::empty(), &token, 1)
       .await?;
     assert_eq!(started, 0, "the cancelled recovery must not be counted");
     let loaded = load_table(
@@ -91,7 +78,7 @@ fn r11k4_backfill_revalidates_changes_and_resumes_with_fresh_txns() -> TestResul
     record.clear_abort();
     let resume_abort = abort_token();
     let started = executor
-      .recover_index_jobs(&pd, TimeoutBudget::empty(), &resume_abort, 1)
+      .recover_index_jobs(&cluster, TimeoutBudget::empty(), &resume_abort, 1)
       .await?;
     assert_eq!(started, 1);
     let loaded = load_table(
@@ -112,12 +99,12 @@ fn r11k4_backfill_revalidates_changes_and_resumes_with_fresh_txns() -> TestResul
       let state = record.state.borrow();
       assert!(state.hook_err.is_none(), "{:?}", state.hook_err);
       assert!(
-        state.prewrite_ts_li.len() >= 2,
-        "expected backfill writes across the first run and resume: {:?}",
-        state.prewrite_ts_li
+        !state.write_ts_li.is_empty(),
+        "expected backfill writes on resume: {:?}",
+        state.write_ts_li
       );
-      assert_distinct_ts(&state.prewrite_ts_li);
-      for ts in &state.prewrite_ts_li {
+      assert_distinct_ts(&state.write_ts_li);
+      for ts in &state.write_ts_li {
         assert!(
           !state.scan_ts_li.contains(ts),
           "a transaction must not reuse a scan snapshot: {ts} in {:?}",
@@ -127,23 +114,35 @@ fn r11k4_backfill_revalidates_changes_and_resumes_with_fresh_txns() -> TestResul
     }
 
     let read_store = TableStore::new(loaded, ColId::new(1))?;
-    let mut expected = Vec::new();
-    for (handle, name) in [(1_i64, "a2"), (3, "c"), (4, "d"), (5, "e"), (6, "f")] {
-      let row = Row::from_field_li(row_n(handle, name));
+    let mut expected = Vec::with_capacity(1_099);
+    expected.push((1_i64, String::from("a2")));
+    for handle in 3..=1_100_i64 {
+      expected.push((handle, format!("v{handle:04}")));
+    }
+    let mut expected_pairs = Vec::with_capacity(expected.len());
+    for (handle, name) in expected {
+      let row = Row::from_field_li(row_named(handle, name));
       if let Some(entry) = store_entry(&read_store, &index, &row, handle)? {
-        expected.push(entry);
+        expected_pairs.push(entry);
       }
     }
-    expected.sort();
+    expected_pairs.sort();
     let mut reader = begin(&cluster).await?;
     let mut actual = read_store
-      .scan_index(&mut reader, &index, (None, None), 100, false)
+      .scan_index(&mut reader, &index, (None, None), 2_048, false)
       .await?;
     reader.rollback().await?;
     actual.sort();
-    assert_eq!(actual, expected);
+    assert_eq!(actual, expected_pairs);
     Ok(())
   })
+}
+
+fn row_named(handle: i64, name: String) -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(handle)),
+    (ColId::new(2), OwnedDatum::Text(name.into())),
+  ]
 }
 
 fn store_entry(

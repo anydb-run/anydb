@@ -6,7 +6,7 @@ use anydb_sql_vm::{
   RoutineBlock, RoutineExpr, RoutineHostSpi, RoutinePlace, RoutineStmt, RoutineVm, SqlSource,
   SqlState, VarKind, VarValue,
 };
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 
 use crate::support::{
   TestHost, bind, block, block_on, class, exec, fetch_into, handler, int, open_cursor, raise, text,

@@ -14,6 +14,7 @@ use anydb_plan::{
   ExprTy, NoStatsCatalog, PlanId, PlanIr, PlanNode, Slot, StatsCatalog, StmtKind,
   ir::{BoundValue, JoinNode, ProjectItem, ScanNode},
   opt::{JoinEdge, OptimizerPipeline, RelStat, factor_or_predicates, reorder},
+  stats::TableSample,
 };
 use anydb_sql_ir::JoinKind;
 
@@ -32,31 +33,9 @@ const TEXT_TY: ExprTy = ExprTy {
   nullable: true,
 };
 
-type ColStatSeed<'a> = (i64, u64, u64, u64, &'a [(&'a str, u64)]);
-
-fn encode_pst0_table(phys_id: i64, row_cnt: u64, col_li: &[ColStatSeed<'_>]) -> Vec<u8> {
-  let mut out = Vec::new();
-  out.extend_from_slice(b"PST0");
-  out.push(3);
-  out.extend_from_slice(&phys_id.to_le_bytes());
-  out.extend_from_slice(&row_cnt.to_le_bytes());
-  out.extend_from_slice(&(col_li.len() as u32).to_le_bytes());
-  for &(col_id, col_rows, null_cnt, ndv, mcv_li) in col_li {
-    out.extend_from_slice(&col_id.to_le_bytes());
-    out.extend_from_slice(&col_rows.to_le_bytes());
-    out.extend_from_slice(&null_cnt.to_le_bytes());
-    out.extend_from_slice(&ndv.to_le_bytes());
-    out.push(0);
-    out.push(0);
-    out.extend_from_slice(&(mcv_li.len() as u32).to_le_bytes());
-    for &(val, cnt) in mcv_li {
-      out.extend_from_slice(&(val.len() as u32).to_le_bytes());
-      out.extend_from_slice(val.as_bytes());
-      out.extend_from_slice(&cnt.to_le_bytes());
-    }
-  }
-  out
-}
+#[path = "support/stats.rs"]
+mod stats;
+use stats::encode_table;
 
 fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: u32) -> TestResult<PlanId> {
   push_scan_pk(plan, table_id, col_cnt, Some(0))
@@ -333,7 +312,11 @@ fn q7_cross_table_or_extracts_single_rel_filters_and_is_idempotent() -> TestResu
   let _ = OptimizerPipeline::reorder_join(&mut plan, &NoStatsCatalog);
   for table_id in [5_u64, 6_u64] {
     let f_li = leaf_filter_li(&plan, table_id);
-    assert_eq!(f_li.len(), 1, "nation table {table_id} must get one leaf filter");
+    assert_eq!(
+      f_li.len(),
+      1,
+      "nation table {table_id} must get one leaf filter"
+    );
     let lit_li = collect_text_literal_li(&plan, f_li[0]);
     assert!(lit_li.iter().any(|s| s == "JAPAN"));
     assert!(lit_li.iter().any(|s| s == "INDIA"));
@@ -409,14 +392,14 @@ fn like_leading_wildcard_uses_default_match_selectivity() -> TestResult {
   plan.root = root;
 
   let mut stats_with_col = StatsCatalog::new();
-  stats_with_col.decode_sys_stats(
+  stats_with_col.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       1,
       200_000,
       &[(1, 200_000, 0, 200_000, &[]), (2, 200_000, 0, 200_000, &[])],
-    )],
+    ))?,
   )?;
   let cost_with = OptimizerPipeline::estimate_cost(&plan.as_ref(), root, &stats_with_col, None);
   let rows_with = cost_with.get(&root).map_or(0.0, |c| c.row_cnt);
@@ -426,7 +409,11 @@ fn like_leading_wildcard_uses_default_match_selectivity() -> TestResult {
   );
 
   let mut stats_no_col = StatsCatalog::new();
-  stats_no_col.decode_sys_stats(TableId::new(1), None, &[&encode_pst0_table(1, 200_000, &[])])?;
+  stats_no_col.insert_sample(
+    TableId::new(1),
+    None,
+    TableSample::decode(&encode_table(1, 200_000, &[]))?,
+  )?;
   let cost_without = OptimizerPipeline::estimate_cost(&plan.as_ref(), root, &stats_no_col, None);
   let rows_without = cost_without.get(&root).map_or(0.0, |c| c.row_cnt);
   assert!(
@@ -458,14 +445,14 @@ fn like_param_and_exact_fallback_selectivity() -> TestResult {
   })?;
 
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       1,
       200_000,
       &[(1, 200_000, 0, 200_000, &[]), (2, 200_000, 0, 200_000, &[])],
-    )],
+    ))?,
   )?;
   let cost_param = OptimizerPipeline::estimate_cost(&plan.as_ref(), root_param, &stats, None);
   let rows_param = cost_param.get(&root_param).map_or(0.0, |c| c.row_cnt);
@@ -480,7 +467,11 @@ fn like_param_and_exact_fallback_selectivity() -> TestResult {
     pred: exact_like,
   })?;
   let mut stats_no_col = StatsCatalog::new();
-  stats_no_col.decode_sys_stats(TableId::new(1), None, &[&encode_pst0_table(1, 200_000, &[])])?;
+  stats_no_col.insert_sample(
+    TableId::new(1),
+    None,
+    TableSample::decode(&encode_table(1, 200_000, &[]))?,
+  )?;
   let cost_exact =
     OptimizerPipeline::estimate_cost(&plan.as_ref(), root_exact, &stats_no_col, None);
   let rows_exact = cost_exact.get(&root_exact).map_or(0.0, |c| c.row_cnt);
@@ -518,19 +509,22 @@ fn q9_star_schema_joins_dimensions_before_lineitem_with_smaller_build_side() -> 
   let eq_p_l = eq_col(&mut plan, 0, 10)?;
   let eq_o_l = eq_col(&mut plan, 8, 12)?;
   let eq_s_n = eq_col(&mut plan, 5, 6)?;
-  let pred = and_all(&mut plan, &[like, eq_s_l, eq_pss_l, eq_psp_l, eq_p_l, eq_o_l, eq_s_n])?;
+  let pred = and_all(
+    &mut plan,
+    &[like, eq_s_l, eq_pss_l, eq_psp_l, eq_p_l, eq_o_l, eq_s_n],
+  )?;
   let filter = plan.push_node(PlanNode::Filter { input: j5, pred })?;
   plan.root = push_proj(&mut plan, filter, 10, "l_partkey")?;
 
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       1,
       200_000,
       &[(1, 200_000, 0, 200_000, &[]), (2, 200_000, 0, 200_000, &[])],
-    )],
+    ))?,
   )?;
   let partsupp_meta = TableMeta {
     org_id: OrgId::new(1),
@@ -568,38 +562,42 @@ fn q9_star_schema_joins_dimensions_before_lineitem_with_smaller_build_side() -> 
     force_rls: false,
     owner: RoleId::new(1),
   };
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(2),
     Some(&partsupp_meta),
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       2,
       800_000,
       &[(1, 800_000, 0, 200_000, &[]), (2, 800_000, 0, 10_000, &[])],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(3),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       3,
       10_000,
       &[(1, 10_000, 0, 10_000, &[]), (2, 10_000, 0, 25, &[])],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(4),
     None,
-    &[&encode_pst0_table(4, 25, &[(1, 25, 0, 25, &[])])],
+    TableSample::decode(&encode_table(4, 25, &[(1, 25, 0, 25, &[])]))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(5),
     None,
-    &[&encode_pst0_table(5, 1_500_000, &[(1, 1_500_000, 0, 1_500_000, &[])])],
+    TableSample::decode(&encode_table(
+      5,
+      1_500_000,
+      &[(1, 1_500_000, 0, 1_500_000, &[])],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(6),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       6,
       6_001_215,
       &[
@@ -607,12 +605,15 @@ fn q9_star_schema_joins_dimensions_before_lineitem_with_smaller_build_side() -> 
         (2, 6_001_215, 0, 10_000, &[]),
         (3, 6_001_215, 0, 1_500_000, &[]),
       ],
-    )],
+    ))?,
   )?;
 
   let report = OptimizerPipeline::reorder_join(&mut plan, &stats);
   assert!(report.changed);
-  assert!(!has_cross_join(&plan, plan.root), "transitive closure must eliminate cross joins");
+  assert!(
+    !has_cross_join(&plan, plan.root),
+    "transitive closure must eliminate cross joins"
+  );
   let mut tree_order = Vec::new();
   collect_table_set(&plan, plan.root, &mut tree_order);
   assert!(
@@ -624,8 +625,12 @@ fn q9_star_schema_joins_dimensions_before_lineitem_with_smaller_build_side() -> 
     "dimension chain (part, partsupp, supplier, nation) must join before lineitem(6), got order {tree_order:?}"
   );
 
-  let cost_li =
-    OptimizerPipeline::estimate_cost(&plan.as_ref(), plan.root, &stats, Some(&report.join_kind_li));
+  let cost_li = OptimizerPipeline::estimate_cost(
+    &plan.as_ref(),
+    plan.root,
+    &stats,
+    Some(&report.join_kind_li),
+  );
   let mut stack = vec![plan.root];
   while let Some(id) = stack.pop() {
     match plan.node(id) {

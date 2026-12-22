@@ -1,10 +1,10 @@
-//! `IrBinder<D>` and `TiKvPushdownSplitter<D>` across the three SQL dialects.
+//! `IrBinder<D>` and `PushdownSplitter<D>` across the three SQL dialects.
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, PlanNode,
   RoleContext, SchemaMeta, TableSnapshot,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
 use anydb_sql_ir::{
@@ -176,7 +176,7 @@ fn splitter_uses_dialect_pushdown_safety() {
       split_filter::<OracleDialect>(&fixture, "anydb", "alice"),
     ),
   ] {
-    let has_selection = split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. }));
+    let has_selection = split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. }));
     let has_local = split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. }));
     assert_eq!(has_selection, pushed);
     assert_eq!(has_local, !pushed);
@@ -221,7 +221,7 @@ fn split_filter<D: SqlDialect>(fixture: &Fixture, db_name: &str, user: &str) -> 
   }));
   let plan = bind::<D>(fixture, ctx(db_name, user), &stmt).expect("bind");
   let reference = plan.as_ref();
-  TiKvPushdownSplitter::<D>::new(reference, SplitterCtx::default())
+  PushdownSplitter::<D>::new(reference, SplitterCtx::default())
     .split(plan.root())
     .expect("split")
 }

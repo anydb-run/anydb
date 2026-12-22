@@ -7,7 +7,7 @@ use anydb_base::{
   EngineKind, Error as BaseError, Result as BaseResult, TimeoutBudget, now_ms, random_fill,
 };
 use anydb_engine_spi::UsageSinkSpi;
-use hio::chan::{AsyncRx, MAsyncTx, OneshotTx, TryRecvErr, TrySendErr, mpsc, oneshot};
+use hio_chan::{AsyncRx, MAsyncTx, TryRecvErr, TrySendErr, mpsc, oneshot, oneshot::OneshotTx};
 use hio_sync::AbortToken;
 
 use crate::{

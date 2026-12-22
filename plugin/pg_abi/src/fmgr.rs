@@ -12,7 +12,7 @@ use std::{
 };
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SQLSTATE_UNDEFINED_FUNCTION, SqlType};
-use anydb_plugin_spi::PluginScope;
+use anydb_engine_spi::PluginScope;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{

@@ -6,7 +6,7 @@ use anydb_plan::{
   AggFunc, BindContext, BoundValue, CatalogSnapshotView, Error as PlanError, IrBinder,
   MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr, PlanNode, RoleContext,
   Slot, StmtKind, TableSnapshot,
-  opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{LocalExec, SplitterCtx, ScanPushdown, PushdownSplitter},
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
@@ -370,11 +370,11 @@ fn hierarchy_and_sequence_carriers_block_tikv_pushdown() {
   )));
   for stmt in [hierarchy, sequence] {
     let plan = bind_stmt(&table_li, &stmt);
-    let split = TiKvPushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
+    let split = PushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
       .split(plan.root())
       .expect("split");
     assert!(
-      !split.has_tikv(),
+      !split.has_pushdown(),
       "a hierarchy or sequence carrier must keep the plan on the host"
     );
   }
@@ -636,10 +636,10 @@ fn oracle_only_functions_stay_out_of_tikv_selection() {
     Some(call("CONTAINS", vec![col("X"), text("foo")])),
   )));
   let plan = bind_stmt(&table_li, &stmt);
-  let split = TiKvPushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let split = PushdownSplitter::<OracleDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())
     .expect("split");
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   assert!(
     split
       .has_local(|exec| matches!(exec, LocalExec::LocalFilter { pred_li } if !pred_li.is_empty()))

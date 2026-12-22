@@ -12,7 +12,7 @@ use anydb_plan::{
   TableSnapshot,
   opt::{
     AccessPath, ColumnStat, IndexMergeBranchChoice, IndexPredicate, OptimizerPipeline,
-    OrBranchProbe, SplitterCtx, TableStat, TiKvPushdownSplitter, select_index_merge_path,
+    OrBranchProbe, SplitterCtx, TableStat, PushdownSplitter, select_index_merge_path,
   },
 };
 use anydb_sql_dialect::PgDialect;
@@ -251,7 +251,7 @@ fn plan_index_merge_attaches_plan_when_cheaper_than_seq_scan() -> Result<(), Err
   // Cost estimator and pushdown splitter observe the attached IndexMerge plan.
   let cost_map = OptimizerPipeline::estimate_cost(&plan.as_ref(), plan.root, &stats, None);
   assert!(cost_map[&scan_id].row_cnt < 1_000.0);
-  let push = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let push = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root)?;
   assert!(push.exec_li.is_empty());
 

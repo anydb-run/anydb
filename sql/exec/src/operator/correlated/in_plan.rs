@@ -120,7 +120,7 @@ impl InProbeIndex {
     Ok(())
   }
 
-  pub(super) fn probe<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(super) fn probe<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     corr_key: &[OwnedDatum],
     left_val_li: &[OwnedDatum],
@@ -232,7 +232,7 @@ impl InProbeIndex {
   }
 }
 
-async fn flush_in_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn flush_in_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   manager: &mut SpillManager<SpillBackend>,
   schema: &[SqlType],
   part: u16,
@@ -259,7 +259,7 @@ pub(super) struct InSpillWriter<'a> {
 }
 
 impl InSpillWriter<'_> {
-  pub(super) async fn stage_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(super) async fn stage_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     corr_key: &[OwnedDatum],
     val_tuple: &[OwnedDatum],
@@ -297,7 +297,7 @@ impl InSpillWriter<'_> {
     Ok(())
   }
 
-  pub(super) async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(super) async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {

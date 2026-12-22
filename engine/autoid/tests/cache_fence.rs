@@ -12,8 +12,8 @@ use anydb_autoid::{
   Result as AutoResult,
 };
 use anydb_base::TimeoutBudget;
-use anydb_kv::KvError;
-use hio::{MockRuntime, sync::Notify};
+use hio::MockRuntime;
+use hio_sync::Notify;
 use support::MemAutoIdStore;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -190,7 +190,7 @@ fn single_flight_follower_observes_the_statement_budget() -> TestResult {
     )
     .await;
     assert!(
-      matches!(follower_res, Err(AutoIdErr::Kv(KvError::Timeout(_)))),
+      matches!(follower_res, Err(AutoIdErr::Timeout(_))),
       "follower must not wait past its budget: {follower_res:?}"
     );
     assert_eq!(lead_res?, 1);

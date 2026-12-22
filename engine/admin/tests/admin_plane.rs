@@ -1,14 +1,14 @@
-//! Integration tests for `anydb_admin_core::TiKvAdminPlane`.
+//! Integration tests for `anydb_admin_core::KvAdminPlane`.
 
 use anydb_admin_core::{
-  AdminIdentity, Error, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi,
+  AdminIdentity, Error, FrozenAdminSpi, KvAdminPlane, OrgAdminSpi, UsageAdminSpi,
   UsageManifestDetail, UsageReading, UserAdminSpi,
 };
 use anydb_admin_core::spi::{
   DbCreateReq, UsageDetailReq, UsageKeyReq, UsagePendingReq,
 };
 use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult};
 use hio::MockRuntime;
 use jiff::{civil::date, tz::TimeZone};
@@ -113,10 +113,9 @@ fn identity_permission_matrix() {
 fn org_db_user_and_grant_flow() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("codec");
-    let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
     let org_a = plane
@@ -250,10 +249,9 @@ fn org_db_user_and_grant_flow() {
 fn frozen_lifecycle() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("codec");
-    let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
     let org_id = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org");
@@ -316,10 +314,9 @@ fn frozen_lifecycle() {
 fn usage_manifest_lifecycle() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("codec");
-    let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
     let org_id = plane.org_ensure(&plat, 30, 1, budget()).await.expect("org");

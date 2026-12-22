@@ -5,9 +5,9 @@ use std::error;
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, MetaUsageCtx, MetaUsageDelta, TimeoutBudget,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_org::{
-  DbEngine, DbInstall, DbRequest, Error, InstallFuture, Result as OrgResult, TiKvOrgStore,
+  DbEngine, DbInstall, DbRequest, Error, InstallFuture, OrgStore, Result as OrgResult,
 };
 use hio::MockRuntime;
 
@@ -37,12 +37,9 @@ impl DbEngine for FailingInstall {
 fn org_directory_mutations_emit_metadata_deltas() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let ctx = MetaUsageCtx::new();
-    let store = TiKvOrgStore::with_meta_usage(
-      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
-      ctx.clone(),
-    );
+    let store = OrgStore::with_meta_usage(cluster.scoped_by_name("anydb")?, ctx.clone());
     let budget = TimeoutBudget::empty();
 
     let org_id = store.ensure_bound_org(11, 22, budget).await?;
@@ -79,12 +76,9 @@ fn org_directory_mutations_emit_metadata_deltas() -> TestResult {
 fn reservation_and_install_handoff_emit_metadata_deltas() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let ctx = MetaUsageCtx::new();
-    let store = TiKvOrgStore::with_meta_usage(
-      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
-      ctx.clone(),
-    );
+    let store = OrgStore::with_meta_usage(cluster.scoped_by_name("anydb")?, ctx.clone());
     let budget = TimeoutBudget::empty();
     let org_id = store.ensure_bound_org(11, 22, budget).await?;
     let _ = ctx.take();

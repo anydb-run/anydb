@@ -1,21 +1,184 @@
 //! Stateless global identifier allocation across independent compute nodes.
-use std::error;
+use std::{
+  cell::{Cell, RefCell},
+  error,
+  rc::Rc,
+  time::Instant,
+};
 
-use anydb_autoid::{AutoIdCfg, AutoIdKind, SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, AutoIdKind, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, autoid_key, is_user_oid};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
+};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestError = Box<dyn error::Error>;
 type TestResult = Result<(), TestError>;
-type TestAllocator = SysIdAllocator<TiKvAutoIdStore<MockTiKvClient>>;
+type TestAllocator = SysIdAllocator<KvAutoIdStore<FaultKvStore>>;
 
-fn allocator(cluster: &MockCluster) -> Result<TestAllocator, TestError> {
-  let codec = cluster.codec("anydb")?;
-  let client = MockTiKvClient::new(cluster.clone(), codec);
+#[derive(Default)]
+struct FaultCtrl {
+  commit_cnt: Cell<usize>,
+  injected_commit_err: RefCell<Option<KvErr>>,
+}
+
+#[derive(Clone)]
+struct FaultKvStore {
+  inner: ScopedMemKvStore,
+  ctrl: Rc<FaultCtrl>,
+}
+
+impl FaultKvStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      ctrl: Rc::new(FaultCtrl::default()),
+    }
+  }
+
+  fn commit_cnt(&self) -> usize {
+    self.ctrl.commit_cnt.get()
+  }
+
+  fn inject_commit_conflict(&self) {
+    *self.ctrl.injected_commit_err.borrow_mut() = Some(KvErr::Conflict);
+  }
+}
+
+struct FaultKvTxn {
+  inner: ScopedMemKvTxn,
+  ctrl: Rc<FaultCtrl>,
+}
+
+impl KvTxn for FaultKvTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.ctrl.commit_cnt.set(self.ctrl.commit_cnt.get() + 1);
+    let injected = self.ctrl.injected_commit_err.borrow_mut().take();
+    if let Some(err) = injected {
+      let _ = self.inner.rollback().await;
+      return Err(err);
+    }
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for FaultKvStore {
+  type Txn = FaultKvTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(FaultKvTxn {
+      inner: self.inner.begin(deadline).await?,
+      ctrl: Rc::clone(&self.ctrl),
+    })
+  }
+}
+
+fn allocator(store: FaultKvStore) -> Result<TestAllocator, TestError> {
   Ok(SysIdAllocator::new(
-    TiKvAutoIdStore::new(client),
+    KvAutoIdStore::new(store),
     AutoIdCfg::default(),
   )?)
 }
@@ -24,9 +187,10 @@ fn allocator(cluster: &MockCluster) -> Result<TestAllocator, TestError> {
 fn two_node_share_one_disjoint_physical_table_watermark() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let node_a = allocator(&cluster)?;
-    let node_b = allocator(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let backend = cluster.scoped_by_name("anydb")?;
+    let node_a = allocator(FaultKvStore::new(backend.clone()))?;
+    let node_b = allocator(FaultKvStore::new(backend))?;
     let budget = TimeoutBudget::empty();
     let mut seen = Vec::new();
     for _ in 0..32 {
@@ -50,9 +214,10 @@ fn two_node_share_one_disjoint_physical_table_watermark() -> TestResult {
 fn oid_domain_start_above_the_bootstrap_reservation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let node_a = allocator(&cluster)?;
-    let node_b = allocator(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let backend = cluster.scoped_by_name("anydb")?;
+    let node_a = allocator(FaultKvStore::new(backend.clone()))?;
+    let node_b = allocator(FaultKvStore::new(backend))?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(7);
     let db = DatabaseId::new(9);
@@ -78,12 +243,12 @@ fn oid_domain_start_above_the_bootstrap_reservation() -> TestResult {
 }
 
 #[test]
-fn one_pc_reservation_skips_the_second_commit_rpc() -> TestResult {
+fn window_reservation_reuses_cache_without_second_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(true);
-    let node = allocator(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let fault = FaultKvStore::new(cluster.scoped_by_name("anydb")?);
+    let node = allocator(fault.clone())?;
     let budget = TimeoutBudget::empty();
     let first = node
       .next_oid(OrgId::new(1), DatabaseId::new(2), 0, budget)
@@ -92,8 +257,7 @@ fn one_pc_reservation_skips_the_second_commit_rpc() -> TestResult {
       .next_oid(OrgId::new(1), DatabaseId::new(2), 0, budget)
       .await?;
     assert!(second > first);
-    assert_eq!(cluster.commit_call_cnt(), 0);
-    assert_eq!(cluster.prewrite_call_cnt(), 1);
+    assert_eq!(fault.commit_cnt(), 1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -103,14 +267,15 @@ fn one_pc_reservation_skips_the_second_commit_rpc() -> TestResult {
 fn reservation_retries_a_bounded_cas_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let node = allocator(&cluster)?;
-    cluster.inject_prewrite_conflict();
+    let cluster = MockKvCluster::new();
+    let fault = FaultKvStore::new(cluster.scoped_by_name("anydb")?);
+    let node = allocator(fault.clone())?;
+    fault.inject_commit_conflict();
     let oid = node
       .next_oid(OrgId::new(1), DatabaseId::new(2), 0, TimeoutBudget::empty())
       .await?;
     assert!(is_user_oid(oid));
-    assert_eq!(cluster.prewrite_call_cnt(), 2);
+    assert_eq!(fault.commit_cnt(), 2);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -120,27 +285,17 @@ fn reservation_retries_a_bounded_cas_conflict() -> TestResult {
 fn oid_headroom_fails_without_burning_the_last_value() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let node = allocator(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let backend = cluster.scoped_by_name("anydb")?;
+    let node = allocator(FaultKvStore::new(backend.clone()))?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(1);
     let db = DatabaseId::new(2);
     let max = i64::from(u32::MAX);
-    let physical = codec.pack_key(&autoid_key(
-      org.get(),
-      db.get(),
-      AutoIdKind::Oid.tag(),
-      0,
-      0,
-    ));
-    let start_ts = cluster.tso_one();
-    cluster.commit_write(
-      vec![(physical, Some((max - 1).to_be_bytes().to_vec()))],
-      start_ts,
-      start_ts + 1,
-      0,
-    );
+    let key = autoid_key(org.get(), db.get(), AutoIdKind::Oid.tag(), 0, 0);
+    let mut txn = backend.begin(None).await?;
+    txn.put(key, (max - 1).to_be_bytes().to_vec())?;
+    txn.commit(None).await?;
     assert_eq!(node.next_oid(org, db, 0, budget).await?, u32::MAX);
     assert!(node.next_oid(org, db, 0, budget).await.is_err());
     Ok::<(), Box<dyn error::Error>>(())

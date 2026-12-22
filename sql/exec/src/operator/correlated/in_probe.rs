@@ -1,7 +1,7 @@
 use super::{in_plan::InSpillWriter, util::*, *};
 use super::plan::*;
 
-pub(super) async fn init_decorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn init_decorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   in_state: &mut DecorrelatedIn<B>,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
@@ -151,7 +151,7 @@ pub(super) async fn init_decorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: Kv
 /// Returns `false` when the subquery is not an uncorrelated integer `IN`, so
 /// the general probe index handles every other shape. When the set exceeds
 /// `work_mem`, the collected values stream into the general spill partitions.
-async fn init_int_uncorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn init_int_uncorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   in_state: &mut DecorrelatedIn<B>,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<bool> {
@@ -270,7 +270,7 @@ async fn init_int_uncorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvClient>
 }
 
 /// Loads spill partition `part` into a resident [`InProbeIndex`] if it fits within `budget`.
-async fn try_load_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn try_load_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   spilled: &mut DecorrelatedInSpill,
   part: u16,
   budget: usize,
@@ -307,7 +307,7 @@ async fn try_load_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Streams spill partition `part` row by row in `O(1)` memory when it exceeds `work_mem`.
-async fn stream_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn stream_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   spilled: &mut DecorrelatedInSpill,
   part: u16,
   corr_key: &[OwnedDatum],
@@ -349,7 +349,7 @@ async fn stream_spill_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   })
 }
 
-async fn probe_spilled_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn probe_spilled_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   spilled: &mut DecorrelatedInSpill,
   part: u16,
   corr_key: &[OwnedDatum],
@@ -379,7 +379,7 @@ async fn probe_spilled_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   )
 }
 
-pub(super) async fn probe_decorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn probe_decorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   in_state: &mut DecorrelatedIn<B>,
   corr_key: &[OwnedDatum],
   left_val_li: &[OwnedDatum],
@@ -446,7 +446,7 @@ pub(super) async fn probe_decorrelated_in<D: SqlDialect, P: SysViewHostSpi, B: K
 /// Returns `None` only for a spilled set, whose partition cache may need an
 /// asynchronous disk load. Resident indexes and integer sets are cheap enough
 /// to run inside a batch evaluation scope for every outer row.
-pub(super) fn probe_decorrelated_in_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn probe_decorrelated_in_sync<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   in_state: &mut DecorrelatedIn<B>,
   corr_key: &[OwnedDatum],
   left_val_li: &[OwnedDatum],
@@ -492,7 +492,7 @@ pub(super) fn probe_decorrelated_in_sync<D: SqlDialect, P: SysViewHostSpi, B: Kv
 /// Every candidate row is decided by [`in_value`] on a one-row slice and
 /// dropped immediately, so memory stays `O(1)` instead of the whole candidate
 /// set, and the scan stops at the first `TRUE`.
-pub(super) async fn in_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn in_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   left: &OwnedDatum,
   child: &mut PhysExec<B>,
   ctx: &mut ExecContext<D, P, B>,
@@ -528,7 +528,7 @@ pub(super) async fn in_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient
 /// decided by value against [`row_in_value`] and dropped, and the scan stops
 /// at the first `TRUE`, so memory stays at one batch instead of the whole
 /// candidate set.
-pub(super) async fn row_in_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn row_in_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   left_li: &[ScalarExpr],
   row: &[OwnedDatum],
   child: &mut PhysExec<B>,

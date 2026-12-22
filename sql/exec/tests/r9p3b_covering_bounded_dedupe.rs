@@ -14,15 +14,15 @@ use anydb_catalog::{
 };
 use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
 use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv::{CoprClient, CoprValue};
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ir::CoveringScanPlan,
   opt::index::{CoveringCheck, build_covering_scan_plan},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -84,20 +84,15 @@ fn table_meta_with_include(include_x: bool) -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
 
 fn insert_row(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   id: i64,
   k: i64,
   x: i32,
@@ -129,8 +124,9 @@ fn covering_plan(
   .ok_or_else(|| "expected covering plan".into())
 }
 
-async fn collect_rows(exec: &mut PhysExec<MockTiKvClient>) -> ExecResult<Vec<Vec<OwnedDatum>>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+async fn collect_rows(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<Vec<OwnedDatum>>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -172,7 +168,7 @@ fn collect_second_int4(rows: Vec<Vec<OwnedDatum>>) -> Vec<i32> {
 fn r9p3b_covering_scan_past_window_is_complete_and_unique() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta_with_include(true);
     let idx = meta.index_li[0].clone();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -213,7 +209,7 @@ fn r9p3b_covering_scan_past_window_is_complete_and_unique() -> TestResult {
 fn r9p3b_lookup_scan_past_window_is_complete_and_unique() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let idx = meta.index_li[0].clone();
     let store = TableStore::new(meta, ColId::new(1))?;
@@ -250,17 +246,11 @@ fn r9p3b_lookup_scan_past_window_is_complete_and_unique() -> TestResult {
 fn r9p3b_lookup_exact_dedupe_after_window_eviction_point() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let idx = meta.index_li[0].clone();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      &idx,
-      None,
-      None,
-    )?;
+    let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, &idx, None, None)?;
 
     let mut writer = begin(&cluster).await?;
     for id in 0..ROW_CNT {
@@ -301,31 +291,18 @@ fn r9p3b_lookup_exact_dedupe_after_window_eviction_point() -> TestResult {
 }
 
 #[test]
-fn r9p3b_covering_dag_exact_dedupe_after_window_eviction_point() -> TestResult {
+fn r9p3b_covering_exact_dedupe_after_window_eviction_point() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let idx = meta.index_li[0].clone();
-    let spec = IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      &idx,
-      None,
-      None,
-    )?;
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let spec = IndexSpec::from_meta(meta.org_id, meta.phys_table_id, &idx, None, None)?;
 
-    let mut copr_row_li = Vec::new();
+    let mut writer = begin(&cluster).await?;
     for id in 0..ROW_CNT {
-      let idx_row = Row::new()
-        .with_field(ColId::new(1), OwnedDatum::Int8(id))
-        .with_field(ColId::new(2), OwnedDatum::Int8(id))
-        .with_field(ColId::new(3), OwnedDatum::Int4(0));
-      let entry = spec.entry(&idx_row, &Handle::Int(id))?.ok_or("entry")?;
-      copr_row_li.push(CoprRow::new(
-        entry.key,
-        vec![CoprValue::Int(id), CoprValue::Int(id)],
-      ));
+      insert_row(&store, &mut writer, id, id, 0)?;
     }
     // Same handle 0 under a later key, beyond the old window capacity.
     let stale_row = Row::new()
@@ -335,19 +312,12 @@ fn r9p3b_covering_dag_exact_dedupe_after_window_eviction_point() -> TestResult {
     let stale = spec
       .entry(&stale_row, &Handle::Int(0))?
       .ok_or("missing stale index entry")?;
-    copr_row_li.push(CoprRow::new(
-      stale.key,
-      vec![CoprValue::Int(ROW_CNT), CoprValue::Int(0)],
-    ));
-    cluster.seed_table(1024, copr_row_li);
+    writer.put(&stale.key, &stale.value)?;
+    writer.commit().await?;
 
     let mut txn = begin(&cluster).await?;
-    let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    // Local write forces the covering DAG merge path with handle decoding.
     insert_row(&store, &mut txn, ROW_CNT, ROW_CNT + 2, 0)?;
 
-    let codec = cluster.codec("anydb")?;
-    let copr = Rc::new(CoprClient::new(MockTiKvClient::new(cluster.clone(), codec)));
     let proj = vec![ColId::new(2)];
     let plan = covering_plan(&meta, &proj)?;
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(
@@ -358,7 +328,6 @@ fn r9p3b_covering_dag_exact_dedupe_after_window_eviction_point() -> TestResult {
         proj,
         vec![SqlType::Int8],
       )?
-      .with_copr(copr)
       .with_covering(plan),
     )));
     let rows = collect_rows(&mut exec).await?;

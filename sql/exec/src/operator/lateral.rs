@@ -1,5 +1,5 @@
 /// Evaluates `left [NOT] IN (subquery rows)` under three-valued logic.
-fn in_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn in_value<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   left: &OwnedDatum,
   row_li: &[DataRow],
   ctx: &ExecContext<D, P, B>,
@@ -37,7 +37,7 @@ fn in_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 ///
 /// Taking values instead of expressions lets a caller evaluate a volatile
 /// left tuple exactly once and still decide every candidate batch against it.
-fn row_in_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn row_in_value<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   left_val_li: &[OwnedDatum],
   row_li: &[DataRow],
   ctx: &ExecContext<D, P, B>,
@@ -78,7 +78,7 @@ fn row_in_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Collects the first column of every subquery row into one array.
-fn array_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn array_value<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   elem_ty: SqlType,
   row_li: &[DataRow],
   ctx: &ExecContext<D, P, B>,
@@ -140,7 +140,7 @@ pub struct LateralJoinCfg {
 /// The right pipeline is compiled once. Its table-function arguments and join
 /// predicates hold the shared outer-row cell, so a per-row [`PhysExec::reset`]
 /// re-evaluates them against the new left row without rebuilding any operator.
-pub struct LateralJoinExec<B: KvClient = TiKvClient> {
+pub struct LateralJoinExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   left: Box<PhysExec<B>>,
   right: Box<PhysExec<B>>,
@@ -159,7 +159,7 @@ pub struct LateralJoinExec<B: KvClient = TiKvClient> {
   left_done: bool,
 }
 
-impl<B: KvClient> LateralJoinExec<B> {
+impl<B: KvStore> LateralJoinExec<B> {
   /// Creates the operator.
   pub fn new(
     left: Box<PhysExec<B>>,
@@ -329,7 +329,7 @@ impl<B: KvClient> LateralJoinExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for LateralJoinExec<B> {
+impl<B: KvStore> ExecutorMeta for LateralJoinExec<B> {
   fn name(&self) -> &'static str {
     "LateralJoin"
   }
@@ -339,7 +339,7 @@ impl<B: KvClient> ExecutorMeta for LateralJoinExec<B> {
 }
 
 /// Recursive CTE iteration over one precompiled step plan.
-pub struct RecursiveCteExec<B: KvClient = TiKvClient> {
+pub struct RecursiveCteExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   seed: Box<PhysExec<B>>,
   step: Box<PhysExec<B>>,
@@ -350,7 +350,7 @@ pub struct RecursiveCteExec<B: KvClient = TiKvClient> {
   initialized: bool,
 }
 
-impl<B: KvClient> RecursiveCteExec<B> {
+impl<B: KvStore> RecursiveCteExec<B> {
   /// Creates the operator.
   pub fn new(
     seed: Box<PhysExec<B>>,
@@ -424,7 +424,7 @@ impl<B: KvClient> RecursiveCteExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for RecursiveCteExec<B> {
+impl<B: KvStore> ExecutorMeta for RecursiveCteExec<B> {
   fn name(&self) -> &'static str {
     "RecursiveCte"
   }
@@ -459,7 +459,7 @@ impl DeltaExec {
     self.emitted = false;
   }
 
-  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {

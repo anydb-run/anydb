@@ -1,20 +1,12 @@
-//! `core/expr` pushdown policy and `kv/tikv` compiler parity.
-//!
-//! Every expression the optimizer may mark `ExactPushable` or `GuardPushable`
-//! must lower to a well-formed TiPB expression; otherwise a plan accepted by
-//! the splitter would fail inside `CoprClient::open_stream`.
-
-use std::error::Error;
+//! `core/expr` pushdown policy checks.
 
 use anydb_base::SqlType;
-use anydb_copr::compile_expr_ir;
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, ParamValue, SchemaHint,
   TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
-use anydb_kv_proto::tipb::{ExprType, ScalarFuncSig};
 
-/// Asserts the classifier accepts the expression and the compiler lowers it.
+/// Asserts the classifier accepts the expression.
 fn assert_pushable(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId, col_li: &[ColumnHint]) {
   let ir = ExprIr::new(node_li, arg_li);
   let hint = SchemaHint::new(col_li, &[]);
@@ -22,31 +14,6 @@ fn assert_pushable(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId, col_li
   assert!(
     !matches!(policy, TiKvPushdownPolicy::LocalOnly),
     "classifier rejected a pushable expression: {node_li:?}"
-  );
-  assert!(
-    compile_expr_ir(&ir, root, &hint, EvalPolicy::PG).is_ok(),
-    "compiler rejected {policy:?} expression: {node_li:?}"
-  );
-}
-
-/// Asserts the compiler lowers a pushable expression to `sig`.
-fn assert_signature(
-  node_li: &[ExprNode],
-  arg_li: &[ExprId],
-  root: ExprId,
-  col_li: &[ColumnHint],
-  sig: ScalarFuncSig,
-) {
-  let ir = ExprIr::new(node_li, arg_li);
-  let hint = SchemaHint::new(col_li, &[]);
-  assert!(
-    !is_tikv_pushable(&ir, root, &hint, EvalPolicy::PG).is_local(),
-    "classifier rejected a pushable expression: {node_li:?}"
-  );
-  let compiled = compile_expr_ir(&ir, root, &hint, EvalPolicy::PG);
-  assert!(
-    compiled.as_ref().is_ok_and(|expr| expr.sig == sig as i32),
-    "compiler did not lower to {sig:?}: {compiled:?}"
   );
 }
 
@@ -477,7 +444,7 @@ fn cast_and_vector_func_lower_to_tipb() {
 }
 
 #[test]
-fn is_distinct_negation_matches_sql() -> Result<(), Box<dyn Error>> {
+fn is_distinct_from_is_pushable() {
   let int_hint = [
     ColumnHint::new(SqlType::Int4),
     ColumnHint::new(SqlType::Int4),
@@ -495,24 +462,11 @@ fn is_distinct_negation_matches_sql() -> Result<(), Box<dyn Error>> {
     ];
     let ir = ExprIr::from_node_li(&node_li);
     assert!(!is_tikv_pushable(&ir, ExprId(2), &hint, EvalPolicy::PG).is_local());
-    let expr = compile_expr_ir(&ir, ExprId(2), &hint, EvalPolicy::PG)?;
-    if negated {
-      // IS NOT DISTINCT FROM keeps the raw NULL-safe equality result.
-      assert_eq!(expr.sig, ScalarFuncSig::NullEqint as i32);
-    } else {
-      // IS DISTINCT FROM negates the equality result.
-      assert_eq!(expr.sig, ScalarFuncSig::UnaryNotInt as i32);
-      assert_eq!(
-        expr.child_li.first().map(|child| child.sig),
-        Some(ScalarFuncSig::NullEqint as i32)
-      );
-    }
   }
-  Ok(())
 }
 
 #[test]
-fn mixed_numeric_operand_lowers_to_wider_signature() {
+fn mixed_numeric_operand_is_pushable() {
   let real_hint = [ColumnHint::new(SqlType::Float8)];
   let equal = [
     ExprNode::Int4(1),
@@ -523,7 +477,7 @@ fn mixed_numeric_operand_lowers_to_wider_signature() {
       right: ExprId(1),
     },
   ];
-  assert_signature(&equal, &[], ExprId(2), &real_hint, ScalarFuncSig::Eqreal);
+  assert_pushable(&equal, &[], ExprId(2), &real_hint);
 
   let add = [
     ExprNode::Int4(1),
@@ -534,7 +488,7 @@ fn mixed_numeric_operand_lowers_to_wider_signature() {
       right: ExprId(1),
     },
   ];
-  assert_signature(&add, &[], ExprId(2), &real_hint, ScalarFuncSig::PlusReal);
+  assert_pushable(&add, &[], ExprId(2), &real_hint);
 
   let bool_hint = [ColumnHint::new(SqlType::Bool)];
   let case = [
@@ -547,13 +501,7 @@ fn mixed_numeric_operand_lowers_to_wider_signature() {
     },
   ];
   let arg_li = [ExprId(0), ExprId(1)];
-  assert_signature(
-    &case,
-    &arg_li,
-    ExprId(3),
-    &bool_hint,
-    ScalarFuncSig::CaseWhenReal,
-  );
+  assert_pushable(&case, &arg_li, ExprId(3), &bool_hint);
 }
 
 #[test]
@@ -624,43 +572,33 @@ fn released_builtins_lower_to_tipb() {
 }
 
 #[test]
-fn bound_parameter_lowers_to_a_typed_literal() {
+fn bound_parameter_is_pushable() {
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let text_value = [Some(ParamValue::Text("abc"))];
   let ir = ExprIr::from_node_li(&[ExprNode::Param(0)]);
   let hint = SchemaHint::with_param_value(&[], &text_hint, &text_value);
   assert!(!is_tikv_pushable(&ir, ExprId(0), &hint, EvalPolicy::PG).is_local());
-  let expr = compile_expr_ir(&ir, ExprId(0), &hint, EvalPolicy::PG).expect("text parameter");
-  assert_eq!(expr.tp, ExprType::String as i32);
-  assert_eq!(expr.val, b"abc");
 
   let numeric_hint = [ColumnHint::numeric(20, 4)];
   let numeric_value = [Some(ParamValue::Numeric("123.4500"))];
   let ir = ExprIr::from_node_li(&[ExprNode::Param(0)]);
   let hint = SchemaHint::with_param_value(&[], &numeric_hint, &numeric_value);
-  let expr = compile_expr_ir(&ir, ExprId(0), &hint, EvalPolicy::PG).expect("decimal parameter");
-  assert_eq!(expr.tp, ExprType::MysqlDecimal as i32);
-  assert!(!expr.val.is_empty());
+  assert!(!is_tikv_pushable(&ir, ExprId(0), &hint, EvalPolicy::PG).is_local());
 
   let bytea_hint = [ColumnHint::new(SqlType::Bytea)];
   let bytea_value = [Some(ParamValue::Bytea(&[7, 8]))];
   let ir = ExprIr::from_node_li(&[ExprNode::Param(0)]);
   let hint = SchemaHint::with_param_value(&[], &bytea_hint, &bytea_value);
-  let expr = compile_expr_ir(&ir, ExprId(0), &hint, EvalPolicy::PG).expect("bytea parameter");
-  assert_eq!(expr.tp, ExprType::Bytes as i32);
-  assert_eq!(expr.val, [7, 8]);
+  assert!(!is_tikv_pushable(&ir, ExprId(0), &hint, EvalPolicy::PG).is_local());
 }
 
 #[test]
-fn text_builtin_lowers_to_utf8_signature() {
+fn text_builtin_is_pushable() {
   let text_hint = [ColumnHint::new(SqlType::Text)];
   let one_arg = [ExprId(0)];
-  for (id, sig) in [
-    (FuncId::Length, ScalarFuncSig::CharLengthUtf8),
-    (FuncId::OctetLength, ScalarFuncSig::Length),
-  ] {
+  for id in [FuncId::Length, FuncId::OctetLength] {
     let node_li = [ExprNode::Column(0), ExprNode::FuncCall { id, arg_li: 0..1 }];
-    assert_signature(&node_li, &one_arg, ExprId(1), &text_hint, sig);
+    assert_pushable(&node_li, &one_arg, ExprId(1), &text_hint);
   }
 
   let two_hint = [
@@ -674,13 +612,7 @@ fn text_builtin_lowers_to_utf8_signature() {
       ExprNode::Column(1),
       ExprNode::FuncCall { id, arg_li: 0..2 },
     ];
-    assert_signature(
-      &node_li,
-      &two_arg,
-      ExprId(2),
-      &two_hint,
-      ScalarFuncSig::Locate2ArgsUtf8,
-    );
+    assert_pushable(&node_li, &two_arg, ExprId(2), &two_hint);
   }
 
   let substring = [
@@ -692,12 +624,11 @@ fn text_builtin_lowers_to_utf8_signature() {
       arg_li: 0..3,
     },
   ];
-  assert_signature(
+  assert_pushable(
     &substring,
     &[ExprId(0), ExprId(1), ExprId(2)],
     ExprId(3),
     &text_hint,
-    ScalarFuncSig::Substring3ArgsUtf8,
   );
 }
 

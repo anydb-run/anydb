@@ -78,7 +78,7 @@ impl RecursiveRun {
     Ok(true)
   }
 
-  fn seed<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  fn seed<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     row_li: Vec<DataRow>,
     ctx: &ExecContext<D, P, B>,
@@ -95,7 +95,7 @@ impl RecursiveRun {
   }
 
   /// Accepts one step result, records fresh rows and returns the new delta.
-  fn accept<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  fn accept<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     row_li: Vec<DataRow>,
     ctx: &ExecContext<D, P, B>,
@@ -134,7 +134,7 @@ pub enum PkKeySource {
 ///
 /// A full primary-key key uses point probes, while a leading key prefix scans
 /// every inner row sharing that prefix. Both batch the outer input.
-pub struct PkLookupJoinExec<B: KvClient = TiKvClient> {
+pub struct PkLookupJoinExec<B: KvStore> {
   outer: Box<PhysExec<B>>,
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
@@ -178,7 +178,7 @@ pub struct PkLookupJoinCfg {
   pub out_ty: Vec<SqlType>,
 }
 
-impl<B: KvClient> PkLookupJoinExec<B> {
+impl<B: KvStore> PkLookupJoinExec<B> {
   /// Creates a batched PK lookup join operator with the default 256-row batch size.
   pub fn new(
     outer: Box<PhysExec<B>>,
@@ -634,7 +634,7 @@ impl<B: KvClient> PkLookupJoinExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for PkLookupJoinExec<B> {
+impl<B: KvStore> ExecutorMeta for PkLookupJoinExec<B> {
   fn name(&self) -> &'static str {
     "PkLookupJoin"
   }

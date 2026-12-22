@@ -3,12 +3,13 @@
 use std::{cell::RefCell, rc::Rc, vec::IntoIter};
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SchemaId, SqlType, TimeoutBudget};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginScope, Result as PluginResult};
 use anydb_exec::{
-  DataRow, Error as ExecError, ExecContext, PhysExec, PluginResult, Result as ExecResult,
-  SysEvalHost, SysViewHostSpi, compile, eval_plugin_srf,
+  DataRow, Error as ExecError, ExecContext, PhysExec, Result as ExecResult, SysEvalHost,
+  SysViewHostSpi, compile, eval_plugin_srf,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{ExprTy, PlanIr, PlanNode, PlanRef, ProjectItem};
 use anydb_sql_dialect::{PgDialect, SysViewProviderSpi};
 use hio::MockRuntime;
@@ -94,15 +95,6 @@ impl SysViewHostSpi for ScopeTestProvider {
     Ok(Vec::new().into_iter())
   }
 
-  fn exec_spi(
-    &self,
-    _sql: &str,
-    _read_only: bool,
-    _max_row: u64,
-  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
-    Err(anydb_exec::plugin_feature_not_supported("no SPI"))
-  }
-
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
@@ -164,7 +156,10 @@ fn scoped_reg(scope: PluginScope) -> Rc<RefCell<TestPluginRegistry>> {
   )))
 }
 
-fn no_leaf(_plan: &PlanRef<'_>, _id: anydb_plan::PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+fn no_leaf(
+  _plan: &PlanRef<'_>,
+  _id: anydb_plan::PlanId,
+) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
   Ok(None)
 }
 
@@ -216,9 +211,11 @@ fn exec_plugin_call_ctx_reads_active_scope_with_gen() -> ExecResult<()> {
     let plan = build_scalar_plan("echo_scope");
     let leaf = Rc::new(RefCell::new(no_leaf as fn(&PlanRef<'_>, _) -> _));
 
-    let mut exec_a = compile::<PgDialect, ScopeTestProvider, _>(&plan, Rc::clone(&leaf))?;
-    let mut ctx_a = ExecContext::<PgDialect, ScopeTestProvider>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host_a));
+    let mut exec_a =
+      compile::<PgDialect, ScopeTestProvider, ScopedMemKvStore, _>(&plan, Rc::clone(&leaf))?;
+    let mut ctx_a =
+      ExecContext::<PgDialect, ScopeTestProvider, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host_a));
     let chunk_a = exec_a
       .next_chunk(&mut ctx_a)
       .await?
@@ -226,9 +223,10 @@ fn exec_plugin_call_ctx_reads_active_scope_with_gen() -> ExecResult<()> {
     let row_a: Vec<DataRow> = chunk_a.row_iter().collect();
     assert_eq!(row_a, vec![vec![OwnedDatum::Text("11/22/7".into())]]);
 
-    let mut exec_b = compile::<PgDialect, ScopeTestProvider, _>(&plan, leaf)?;
-    let mut ctx_b = ExecContext::<PgDialect, ScopeTestProvider>::new_in(TimeoutBudget::empty())
-      .with_sys_host(Rc::clone(&host_b));
+    let mut exec_b = compile::<PgDialect, ScopeTestProvider, ScopedMemKvStore, _>(&plan, leaf)?;
+    let mut ctx_b =
+      ExecContext::<PgDialect, ScopeTestProvider, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_sys_host(Rc::clone(&host_b));
     let chunk_b = exec_b
       .next_chunk(&mut ctx_b)
       .await?

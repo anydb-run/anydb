@@ -1,7 +1,7 @@
 //! `icode` wire messages and structured `StaleEpoch` hint encoding for shard KV RPC.
 
-use anydb_cluster_hash::{NodeId, ShardId};
 use anydb_obj_api::Epoch;
+use memento_hash::{NodeId, ShardId};
 use thiserror::Error;
 
 /// Service identifier for shard KV internal RPCs.

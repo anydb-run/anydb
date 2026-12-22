@@ -3,12 +3,11 @@
 use std::time::Duration;
 
 use anydb_worker_spi::{SocketHost, SocketStream, WorkerErr, WorkerResult};
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  tcp::{self, TcpStream},
-  time::timeout,
-};
+use hio::tcp::{self, TcpStream};
+use hio_buf::WriteRentExt;
+use hio_exec::timeout;
 use hio_tls::{TlsConnector, TlsStream};
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 use crate::egress::EgressPolicy;
 

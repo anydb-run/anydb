@@ -6,7 +6,7 @@ use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
 use anydb_plan::{
   PlanIr, PlanNode, ProjectItem, ScanNode,
   opt::{
-    SplitterCtx, TiKvPushdownSplitter,
+    SplitterCtx, PushdownSplitter,
     splitter::supports_probe_runtime_filter,
   },
 };
@@ -129,7 +129,7 @@ fn splitter_keeps_runtime_filter_when_filter_sits_above_project() -> Result<(), 
     col_hint_li: vec![ColumnHint::new(SqlType::Int8), ColumnHint::new(SqlType::Int8)],
     ..SplitterCtx::default()
   };
-  let pushdown = TiKvPushdownSplitter::<PgDialect>::new(PlanIr::as_ref(&plan), ctx).split(top_id)?;
+  let pushdown = PushdownSplitter::<PgDialect>::new(PlanIr::as_ref(&plan), ctx).split(top_id)?;
   assert!(
     pushdown.runtime_filter.is_some(),
     "static IN filter below Project must survive an above filter"

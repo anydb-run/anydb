@@ -1,6 +1,6 @@
 //! Whole-frame CRC32 trailer for persistent row v2 frames.
 
-use anydb_base::Crc32;
+use crc32fast::Hasher as Crc32;
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{CHECKSUM_HEADER, CHECKSUM_TRAILER_LEN, RowKeyAad, RowV2ChecksumTrailer};

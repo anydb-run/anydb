@@ -7,7 +7,9 @@ use std::{
 };
 
 use anydb_base::{AdaptiveWindow, FlowError, TimeoutBudget, TimeoutKind, WindowCfg};
-use hio::{MockRuntime, sync::AbortSource, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

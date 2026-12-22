@@ -5,7 +5,7 @@ use anydb_plan::ir::{TableSampleMethod, TableSamplePlan};
 
 use crate::scan::{SampleMethod, TableSampleExec};
 
-impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvStore> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
 {

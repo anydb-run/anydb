@@ -1,5 +1,5 @@
 /// Reads one byte range of `id` while restoring the device on cancellation.
-async fn fetch_range<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn fetch_range<D: SpillDevice, E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   core: &RefCell<SpillCore<D>>,
   id: u64,
   offset: usize,
@@ -31,7 +31,7 @@ pub struct SpillRunReader<D: SpillDevice + 'static> {
 
 impl<D: SpillDevice + 'static> SpillRunReader<D> {
   /// Opens one run, applying its static filter before any block is read.
-  pub async fn open<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn open<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     manager: &SpillManager<D>,
     id: u64,
     col_ty: &[SqlType],
@@ -87,7 +87,7 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
   }
 
   /// Reads the next row, decompressing one columnar block at a time.
-  pub async fn next_row<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn next_row<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<DataRow>> {
@@ -120,7 +120,7 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
   ///
   /// A merge or pass-through consumer can gather a whole block without
   /// transposing rows into per-row vectors.
-  pub async fn next_chunk<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn next_chunk<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -150,7 +150,7 @@ impl<D: SpillDevice + 'static> SpillRunReader<D> {
     Ok(chunk.filter(|c| !c.is_empty()))
   }
 
-  async fn load_block<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn load_block<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<E, P, B>,
   ) -> Result<()> {

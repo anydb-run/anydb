@@ -13,6 +13,8 @@
 use core::{fmt, result::Result, time::Duration};
 use std::time::Instant;
 
+use hio_ctrl::{DeadlineCheck, min_nonzero_3, min_nonzero_4};
+
 use crate::{
   error::Error,
   sqlstate::{
@@ -253,21 +255,6 @@ pub struct EffectiveTimeout {
   pub lock_ttl_cap_ms: u64,
 }
 
-/// Smallest non-zero value among three layers.
-///
-/// Ignoring zeros implements "zero means this layer imposes no bound" so a
-/// session cannot bypass a configured ceiling with `0` or `u64::MAX`.
-#[inline]
-const fn min_nonzero_3(first: u64, second: u64, third: u64) -> u64 {
-  smaller_nonzero(smaller_nonzero(first, second), third)
-}
-
-/// Smallest non-zero value among four layers.
-#[inline]
-const fn min_nonzero_4(first: u64, second: u64, third: u64, fourth: u64) -> u64 {
-  smaller_nonzero(min_nonzero_3(first, second, third), fourth)
-}
-
 /// Resolves the effective connection cap across the three policy layers.
 ///
 /// A zero org or database cap means "unlimited", and a negative role cap
@@ -286,18 +273,6 @@ pub const fn resolve_conn_limit(org: u32, database: u32, role: i32) -> Option<u3
   match min_nonzero_3(org as u64, database as u64, role_cap as u64) as u32 {
     0 => None,
     cap => Some(cap),
-  }
-}
-
-/// Smaller of two values, treating zero as "no request".
-#[inline]
-const fn smaller_nonzero(left: u64, right: u64) -> u64 {
-  if left == 0 {
-    right
-  } else if right == 0 || left < right {
-    left
-  } else {
-    right
   }
 }
 
@@ -441,9 +416,7 @@ impl TimeoutBudget {
   /// Returns `None` when no deadline is configured.
   #[inline]
   pub fn remaining_ms(self, now: Instant) -> Option<u64> {
-    self.effective_deadline().map(|deadline| {
-      u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
-    })
+    DeadlineCheck::new(self.effective_deadline()).remaining_ms(now)
   }
 
   /// Time until the earliest deadline, or zero once it has passed.
@@ -451,9 +424,7 @@ impl TimeoutBudget {
   /// Returns `None` when no deadline is configured.
   #[inline]
   pub fn remaining_dur(self, now: Instant) -> Option<Duration> {
-    self
-      .effective_deadline()
-      .map(|deadline| deadline.saturating_duration_since(now))
+    DeadlineCheck::new(self.effective_deadline()).remaining(now)
   }
 
   /// Reports which timeout fired, falling back to `default` when none is set.

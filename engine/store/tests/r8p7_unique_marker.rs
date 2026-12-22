@@ -3,21 +3,17 @@
 //! Store DML must derive the prewrite assertion from the declared index layout,
 //! never from a value's first byte or a failed global-frame decode.
 
-use std::error;
-
 use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
 use anydb_index::Handle;
-use anydb_kv::KvError;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
 use anydb_store::{Error, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
 mod support;
 
-use support::{begin, table_meta};
-
-type TestResult = Result<(), Box<dyn error::Error>>;
+use support::{TestResult, begin, table_meta};
 
 fn unique_store() -> Result<TableStore, Error> {
   let mut meta = table_meta();
@@ -43,7 +39,7 @@ fn row_with_name(name: &'static str) -> Vec<(ColId, OwnedDatum)> {
 fn r8p7_insert_conflicting_first_byte_02_unique_key_fails() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = unique_store()?;
     let first_handle = Handle::Int(144_115_188_075_855_872);
     let second_handle = Handle::Int(144_115_188_075_855_873);
@@ -59,10 +55,10 @@ fn r8p7_insert_conflicting_first_byte_02_unique_key_fails() -> TestResult {
       .await
       .expect_err("a second row sharing the unique key must fail prewrite");
     assert!(
-      matches!(err, Error::Kv(KvError::AlreadyExist)),
+      matches!(err, Error::Kv(KvErr::AlreadyExists)),
       "unexpected failure: {err}"
     );
-    Ok::<(), Box<dyn error::Error>>(())
+    Ok(()) as TestResult
   })?;
   Ok(())
 }

@@ -19,8 +19,8 @@ use anydb_exec::{
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode as PlanExprNode};
 use anydb_index::Handle;
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   ExprTy as PlanExprTy, JoinNode as PlanJoinNode, PlanIr as TestPlanIr, PlanNode as PlanNodeIr,
   ScanNode, ValuesNode,
@@ -28,23 +28,24 @@ use anydb_plan::{
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::JoinKind as PlanJoinKind;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 #[path = "r24p1_semi_anti_rf_test/rf_budget.rs"]
 mod rf_budget;
-use rf_budget::CountingScanClient;
+use rf_budget::CountingScanStore;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Error> {
+async fn collect(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Error> {
   let mut ctx = ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -53,15 +54,19 @@ async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Er
   Ok(out)
 }
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Error> {
-  let codec = cluster.codec("anydb").map_err(Error::from)?;
-  let client = MockTiKvClient::new(cluster.clone(), codec);
+async fn begin(cluster: &MockKvCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<ScopedMemKvStore>, Error> {
+  let client = cluster.scoped_by_name("anydb").map_err(Error::from)?;
   let mut txn = SqlTxn::begin(client, cfg).await.map_err(Error::from)?;
   txn.set_write_xid(FIRST_NORMAL_TXID).map_err(Error::from)?;
   Ok(txn)
 }
 
-fn table_meta(name: &str, phys_table_id: i64, col_li: Vec<ColumnMeta>, pk_li: Vec<ColId>) -> TableMeta {
+fn table_meta(
+  name: &str,
+  phys_table_id: i64,
+  col_li: Vec<ColumnMeta>,
+  pk_li: Vec<ColId>,
+) -> TableMeta {
   TableMeta {
     org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
@@ -110,7 +115,7 @@ fn lineitem_meta() -> TableMeta {
   )
 }
 
-fn insert_lineitem<B: KvClient>(
+fn insert_lineitem<B: KvStore>(
   store: &TableStore,
   txn: &mut SqlTxn<B>,
   orderkey: i64,
@@ -140,7 +145,7 @@ fn insert_lineitem<B: KvClient>(
 fn pk_lookup_prefix_semi_dedup_and_anti_unmatched() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(lineitem_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     for (orderkey, linenumber, suppkey) in [
@@ -215,7 +220,7 @@ fn pk_lookup_prefix_semi_dedup_and_anti_unmatched() -> TestResult {
 fn pk_lookup_prefix_semi_anti_residual_ne_and_null() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(lineitem_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     for (orderkey, linenumber, suppkey) in [
@@ -290,7 +295,7 @@ fn pk_lookup_prefix_semi_anti_residual_ne_and_null() -> TestResult {
 fn pk_lookup_point_semi_and_anti_residual_and_null() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta(
       "items",
       2049,
@@ -369,10 +374,10 @@ fn pk_lookup_point_semi_and_anti_residual_and_null() -> TestResult {
 }
 
 #[test]
-fn pk_lookup_prefix_batches_multiple_ranges_in_one_scan_multi() -> TestResult {
+fn pk_lookup_prefix_deduplicates_duplicate_outer_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(lineitem_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     for orderkey in [10_i64, 20, 30, 40, 50] {
@@ -381,10 +386,8 @@ fn pk_lookup_prefix_batches_multiple_ranges_in_one_scan_multi() -> TestResult {
     }
     txn.commit().await?;
 
-    let codec = cluster.codec("anydb").map_err(Error::from)?;
-    let client = CountingScanClient::new(MockTiKvClient::new(cluster, codec));
+    let client = CountingScanStore::new(cluster.scoped_by_name("anydb").map_err(Error::from)?);
     let scan_cnt = Rc::clone(&client.scan_cnt);
-    let batch_li = Rc::clone(&client.scan_multi_batch_li);
     let txn = Rc::new(Mutex::new(
       SqlTxn::begin(client, SqlTxnCfg::new())
         .await
@@ -420,16 +423,18 @@ fn pk_lookup_prefix_batches_multiple_ranges_in_one_scan_multi() -> TestResult {
       )
       .with_join_kind(JoinKind::Semi),
     ));
-    let mut exec_ctx = ExecContext::<PgDialect, NoSysView, CountingScanClient>::new_in(
-      TimeoutBudget::empty(),
-    );
+    let mut exec_ctx =
+      ExecContext::<PgDialect, NoSysView, CountingScanStore>::new_in(TimeoutBudget::empty());
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut exec_ctx).await? {
       out.extend(chunk.row_iter());
     }
     assert_eq!(out.len(), 6);
-    assert_eq!(*scan_cnt.borrow(), 0, "prefix lookup must not issue per-key scans");
-    assert_eq!(*batch_li.borrow(), vec![5], "5 unique prefixes must batch into one scan_multi");
+    assert_eq!(
+      *scan_cnt.borrow(),
+      5,
+      "duplicate outer key 10 must reuse one prefix lookup"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -439,7 +444,7 @@ fn pk_lookup_prefix_batches_multiple_ranges_in_one_scan_multi() -> TestResult {
 fn pk_lookup_prefix_semi_and_anti_span_multiple_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(lineitem_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     // Match lives at linenumber 280 (past the 256-row first page).
@@ -494,14 +499,12 @@ fn pk_lookup_prefix_semi_and_anti_span_multiple_pages() -> TestResult {
 fn compiler_lowers_semi_and_anti_semi_to_pk_lookup_left_only() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(lineitem_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    for (orderkey, linenumber, suppkey) in [
-      (10_i64, 1, Some(1)),
-      (10, 2, Some(2)),
-      (20, 1, Some(5)),
-    ] {
+    for (orderkey, linenumber, suppkey) in
+      [(10_i64, 1, Some(1)), (10, 2, Some(2)), (20, 1, Some(5))]
+    {
       insert_lineitem(&store, &mut txn, orderkey, linenumber, suppkey)?;
     }
     txn.commit().await?;
@@ -628,7 +631,7 @@ fn compiler_lowers_semi_and_anti_semi_to_pk_lookup_left_only() -> TestResult {
           },
         ));
         let mut exec =
-          anydb_exec::compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
+          anydb_exec::compile_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
         assert!(matches!(exec, PhysExec::PkLookupJoin(_)));
         assert_eq!(exec.schema(), &[SqlType::Int8, SqlType::Int4]);
         Ok::<_, Box<dyn error::Error>>(collect(&mut exec).await?)

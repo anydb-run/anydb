@@ -4,7 +4,8 @@ use core::{convert::Infallible, future::pending};
 use std::time::{Duration, Instant};
 
 use anydb_base::{GuardedError, TimeoutBudget, TimeoutKind, guarded, guarded_wait};
-use hio::{MockRuntime, join, sync::AbortSource};
+use hio::{MockRuntime, join};
+use hio_sync::AbortSource;
 
 async fn pending_result() -> Result<(), Infallible> {
   pending::<()>().await;

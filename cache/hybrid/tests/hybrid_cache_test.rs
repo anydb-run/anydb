@@ -8,11 +8,13 @@ use std::{
   process,
   rc::Rc,
   task::{Context, Poll, Waker},
+  time::Duration,
 };
 
-use anydb_cache_disk::{RegionCache, RegionCfg};
-use anydb_cache_hybrid::{BlockKey, BlockKind, HybridCache};
+use anydb_cache_hybrid::{BlockKey, HybridCache, open_region_cache};
 use anydb_obj_api::{Epoch, MemObjStore, ObjKey, ObjMeta, ObjResult, ObjStore, PutMode, RangeSpec};
+use hio_cache::{AlwaysAdmit, BlockKind, CacheHint, HybridCfg, RegionCfg, WritePolicy};
+use hio_exec::{sleep, timeout};
 
 fn temp_dir(tag: &str) -> PathBuf {
   let dir = env::temp_dir().join(format!("anydb-hybrid-cache-{tag}-{}", process::id()));
@@ -123,10 +125,15 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
 
     // Keep gate closed initially so 4 concurrent fetches overlap deterministically.
     let counting = CountingObjStore::new(mem_obj, false);
-    let disk = RegionCache::open(RegionCfg::new(&dir, 2, 16_384))
-      .await
-      .unwrap();
-    let cache = HybridCache::new(8192, disk, counting.clone());
+    let disk = open_region_cache(
+      RegionCfg::new(&dir, 2, 16_384)
+        .with_write_buf_byte(0)
+        .with_direct(false),
+    )
+    .await
+    .unwrap();
+    let cfg = HybridCfg::new(8192).with_write_policy(WritePolicy::WriteThrough);
+    let cache = HybridCache::with_cfg(cfg, disk, counting.clone(), Rc::new(AlwaysAdmit));
 
     let blk = BlockKey {
       shard_id: 1,
@@ -172,10 +179,24 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
       }
     );
 
-    // Memory hit serves without hitting disk or object store.
-    assert_eq!(cache.fetch_block(&obj_key, blk).await.unwrap(), expected);
+    // Zero-copy Rc memory hit serves without hitting disk or object store.
+    assert_eq!(
+      cache.fetch_block_rc(&obj_key, blk).await.unwrap().as_ref(),
+      expected
+    );
     assert_eq!(cache.stats().mem_hit, 1);
     assert_eq!(cache.stats().obj_fetch, 1);
+
+    // Ensure async NVMe write queue flushed before evicting memory tier.
+    cache.drain_writes().await;
+    // The background writer may already own the batch when the foreground queue is empty.
+    timeout(Duration::from_secs(2), async {
+      while cache.stats().write_flushed == 0 {
+        sleep(Duration::from_millis(1)).await;
+      }
+    })
+    .await
+    .unwrap();
 
     // Evict memory tier -> must hit local RegionCache and promote back to memory.
     cache.set_mem_max_byte(1);
@@ -183,6 +204,23 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     assert_eq!(cache.fetch_block(&obj_key, blk).await.unwrap(), expected);
     assert_eq!(cache.stats().disk_hit, 1);
     assert_eq!(cache.stats().obj_fetch, 1);
+
+    // LowBypass skips cache insertion cleanly.
+    let blk2 = BlockKey {
+      shard_id: 1,
+      sst_id: 1,
+      block_off: 8192,
+      block_len: 4096,
+      block_kind: BlockKind::Data,
+    };
+    assert_eq!(
+      cache
+        .fetch_block_with(&obj_key, blk2, CacheHint::LowBypass)
+        .await
+        .unwrap(),
+      &payload[8192..12_288]
+    );
+    assert_eq!(cache.stats().bypass_cnt, 1);
 
     // Corrupt local region file and evict memory -> must transparently fall back to ObjStore.
     cache.set_mem_max_byte(1);
@@ -194,7 +232,35 @@ fn singleflight_exact_range_read_disk_tier_and_bitrot_fallback() {
     fs::write(&r0, raw).unwrap();
 
     assert_eq!(cache.fetch_block(&obj_key, blk).await.unwrap(), expected);
-    assert_eq!(cache.stats().obj_fetch, 2);
+    assert_eq!(cache.stats().obj_fetch, 3);
   });
   let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tinylfu_admission_blocks_one_hit_scan_and_admits_hot_blocks() {
+  use anydb_cache_hybrid::TinyLfuAdmission;
+  use hio_cache::AdmissionPicker;
+
+  let picker = TinyLfuAdmission::new(256);
+  let base_key = |obj_id: u64| hio_cache::BlockKey {
+    shard_id: 1,
+    obj_id,
+    block_off: 0,
+    block_len: 4096,
+    block_kind: BlockKind::Data,
+  };
+  // LowBypass is rejected immediately without entering sketch.
+  assert!(!picker.admit(base_key(99), 4096, CacheHint::LowBypass));
+  // MetaHigh is always admitted immediately.
+  assert!(picker.admit(base_key(100), 4096, CacheHint::MetaHigh));
+  // One-hit normal scan is rejected on first sight.
+  for id in 1..=64_u64 {
+    assert!(!picker.admit(base_key(id), 4096, CacheHint::Normal));
+  }
+  // Repeated hot block crosses min_freq and gets admitted.
+  let hot = base_key(777);
+  assert!(!picker.admit(hot, 4096, CacheHint::Normal));
+  assert!(picker.admit(hot, 4096, CacheHint::Normal));
+  assert!(picker.memory_bytes() > 0);
 }

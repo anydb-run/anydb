@@ -14,7 +14,7 @@ pub(crate) fn new_group_state(agg_li: &[AggSpec]) -> GroupState {
   }
 }
 
-pub(crate) fn finalize_group_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn finalize_group_agg<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg_li: &[AggSpec],
   agg_ty_li: &[SqlType],
   state: &GroupState,
@@ -32,7 +32,7 @@ pub(crate) fn finalize_group_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Finalizes one aggregate slot of a group without materializing its row.
-fn finalize_group_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn finalize_group_value<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &AggSpec,
   agg_index: usize,
   state: &GroupState,
@@ -78,7 +78,7 @@ pub(crate) struct ChunkRow<'a> {
 ///
 /// `col_buf` is owned by the caller and reused across every row of a batch, so
 /// folding a chunk allocates no per-row column buffer.
-pub(crate) fn fold_group_state<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn fold_group_state<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   cfg: &mut GroupFoldCfg<'_>,
   table: &mut GroupTable,
   chunk_row: ChunkRow<'a>,
@@ -90,7 +90,7 @@ pub(crate) fn fold_group_state<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient
 }
 
 /// Folds one owning row, used by the row-based spill reader.
-fn fold_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn fold_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   cfg: &mut GroupFoldCfg<'_>,
   table: &mut GroupTable,
   row: &DataRow,
@@ -101,7 +101,7 @@ fn fold_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Folds one row read as borrowed column lanes.
-pub(crate) fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   cfg: &mut GroupFoldCfg<'_>,
   table: &mut GroupTable,
   col_li: &[Datum<'_>],
@@ -180,7 +180,7 @@ enum AggOut {
 }
 
 /// Hash aggregation with grouping sets, exact `DISTINCT` and Grace spilling.
-pub struct AggregateExec<B: KvClient = TiKvClient> {
+pub struct AggregateExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   group_col_li: Vec<usize>,
@@ -196,7 +196,7 @@ pub struct AggregateExec<B: KvClient = TiKvClient> {
   multi_set_index: usize,
 }
 
-impl<B: KvClient> AggregateExec<B> {
+impl<B: KvStore> AggregateExec<B> {
   /// Creates the operator.
   pub fn new(
     input: Box<PhysExec<B>>,
@@ -742,7 +742,7 @@ impl<B: KvClient> AggregateExec<B> {
 }
 
 /// Writes one already-columnar batch into partition zero of a spill manager.
-async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   manager: &mut SpillManager<SpillBackend>,
   chunk: &DataChunk,
   ctx: &mut ExecContext<D, P, B>,
@@ -756,7 +756,7 @@ async fn write_raw_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(())
 }
 
-impl<B: KvClient> ExecutorMeta for AggregateExec<B> {
+impl<B: KvStore> ExecutorMeta for AggregateExec<B> {
   fn name(&self) -> &'static str {
     if self.streamed {
       "StreamAgg"

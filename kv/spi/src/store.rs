@@ -2,10 +2,14 @@
 
 use std::{future::Future, time::Instant};
 
+use hlc_clock::HlcTs;
+
 use crate::{
   error::KvResult,
-  ts::HlcTs,
-  types::{CdcEvent, CommitRes, KeyRange, KvPair, TenantUsage, WriteCond, WriteItem},
+  types::{
+    CdcEvent, CommitRes, KeyRange, KvPair, LockMode, LockWaitPolicy, TenantUsage, WriteCond,
+    WriteItem,
+  },
 };
 
 /// Active MVCC transaction bound to one snapshot timestamp.
@@ -47,6 +51,21 @@ pub trait KvTxn {
 
   /// Stages a conditional delete in the local write buffer.
   fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()>;
+
+  /// Acquires pessimistic locks on `key_li` with the requested `mode` and `wait` policy.
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>>;
+
+  /// Releases pessimistic locks held by this transaction on `key_li`.
+  ///
+  /// Supports sub-transaction `SAVEPOINT` / `ROLLBACK TO` lock release and
+  /// exclusive-to-shared downgrade (unlock then re-acquire shared).
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>>;
 
   /// Commits all buffered mutations atomically (single-shard fast path or 2PC).
   fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>>;
@@ -95,6 +114,16 @@ pub trait KvStore {
     item_li: &[WriteItem],
     deadline: Option<Instant>,
   ) -> impl Future<Output = KvResult<HlcTs>>;
+
+  /// Deletes all keys in `[start, end)`, returning the number of removed keys.
+  ///
+  /// An empty `end` slice denotes an unbounded upper limit.
+  fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>>;
 
   /// Begins a new MVCC transaction with snapshot isolation.
   fn begin(&self, deadline: Option<Instant>) -> impl Future<Output = KvResult<Self::Txn>>;

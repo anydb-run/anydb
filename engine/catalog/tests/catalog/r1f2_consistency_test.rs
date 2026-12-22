@@ -10,7 +10,7 @@ use anydb_catalog::{
   Catalog, ColumnMeta, DatabaseMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, MetaObject,
   ReplicaIdentity, TableExtList, TableKey, TableMeta,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -47,7 +47,7 @@ fn table_meta(name: &str) -> TableMeta {
   }
 }
 
-async fn seed_schema(catalog: &Catalog<MockTiKvClient>, budget: TimeoutBudget) -> TestResult {
+async fn seed_schema(catalog: &Catalog<ScopedMemKvStore>, budget: TimeoutBudget) -> TestResult {
   catalog
     .register_database(
       ORG,
@@ -94,11 +94,8 @@ async fn seed_schema(catalog: &Catalog<MockTiKvClient>, budget: TimeoutBudget) -
 fn delete_schema_evicts_resident_tables_and_name_hints() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let catalog = Catalog::new(MockTiKvClient::new(
-      cluster.clone(),
-      cluster.codec("anydb")?,
-    ))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
     let budget = TimeoutBudget::empty();
     seed_schema(&catalog, budget).await?;
     catalog
@@ -145,11 +142,8 @@ fn delete_schema_evicts_resident_tables_and_name_hints() -> TestResult {
 fn table_write_forgets_a_negative_name_hint() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let catalog = Catalog::new(MockTiKvClient::new(
-      cluster.clone(),
-      cluster.codec("anydb")?,
-    ))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
     let budget = TimeoutBudget::empty();
     seed_schema(&catalog, budget).await?;
 

@@ -1,4 +1,4 @@
-//! Stateless sharded GIN posting lists over TiKV-compatible index keys.
+//! Stateless sharded GIN posting lists over KV index keys.
 //!
 //! The engine is stateless: no document-id watermark, no resident posting
 //! list, and no reload pass. Document numbers come from the cluster-wide
@@ -22,7 +22,7 @@ use crate::error::Result;
 pub use crate::{
   doc_set::DocSet,
   key::{CHUNK_BITS, CHUNK_DOC_CNT, CHUNK_MASK, GinConfig, GinKeySpace, ScanSpan},
-  store::{GinDocAlloc, GinDocKey, GinStore, GinWriteKey, SCAN_PAGE, TiKvGinStore},
+  store::{GinDocAlloc, GinDocKey, GinStore, GinWriteKey, KvGinStore, SCAN_PAGE},
 };
 
 /// Stateless sharded posting-list operator.

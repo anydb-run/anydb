@@ -9,14 +9,15 @@ use std::error;
 use anydb_base::{ColId, IndexId, OwnedDatum, TierPolicy};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
 use anydb_index::{Error as AnydbIndexError, Handle};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{Error, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
 #[path = "support/mod.rs"]
 mod support;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
+use support::TestResult;
+
 type IndexedStoreResult = Result<(TableStore, IndexMeta), Box<dyn error::Error>>;
 
 fn indexed_store() -> IndexedStoreResult {
@@ -37,7 +38,7 @@ fn indexed_store() -> IndexedStoreResult {
 fn r8p8_page_rejects_duplicate_from_previous_page_through_write_set() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let base = TableStore::new(support::table_meta(), ColId::new(1))?;
     let (indexed, index) = indexed_store()?;
     let spec = indexed.prepare_backfill(&index)?;
@@ -95,7 +96,7 @@ fn r8p8_page_rejects_duplicate_from_previous_page_through_write_set() -> TestRes
 fn r8p8_flushed_uncommitted_rows_feed_page_backfill() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let base = TableStore::new(support::table_meta(), ColId::new(1))?;
     let (indexed, index) = indexed_store()?;
     let spec = indexed.prepare_backfill(&index)?;
@@ -126,7 +127,7 @@ fn r8p8_flushed_uncommitted_rows_feed_page_backfill() -> TestResult {
       let val_li = base.decode_projected(
         &raw,
         &projection,
-        anydb_store::RowKeyAad::new(txn.keyspace_id(), &raw_key),
+        anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &raw_key),
       )?;
       page_li.push((handle, val_li));
     }

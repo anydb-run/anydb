@@ -1,16 +1,16 @@
 //! Asynchronous single-core access to the posting-list keyspace.
 //!
 //! [`GinStore`] borrows the owning transaction mutably and returns `!Send`
-//! futures, so a TiKV transaction binds without blocking an `hio` reactor.
-//! [`TiKvGinStore`] is the production adapter over one [`SqlTxn`].
+//! futures, so a KV transaction binds without blocking an `hio` reactor.
+//! [`KvGinStore`] is the production adapter over one [`SqlTxn`].
 
 use core::future::Future;
 use std::{collections::BTreeMap, time::Instant};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{DatabaseId, Error as AnydbBaseError, IndexId, OrgId, TimeoutBudget, TimeoutKind};
-use anydb_kv::{KvClient, TiKvClient};
-use anydb_store::{Assertion, SqlTxn, sidecar_object_byte};
+use anydb_kv_spi::{KvStore, WriteCond};
+use anydb_store::{SqlTxn, sidecar_object_byte};
 
 use crate::{
   KvPair,
@@ -159,7 +159,7 @@ impl<S: AutoIdStore> GinDocAlloc for BoundedAutoIdCache<S> {
 /// Asynchronous single-core access to the posting-list keyspace.
 ///
 /// Every method borrows the owning transaction mutably and the returned future
-/// is `!Send`, so a TiKV transaction binds without blocking an `hio` reactor.
+/// is `!Send`, so a KV transaction binds without blocking an `hio` reactor.
 pub trait GinStore {
   /// Reads one key.
   fn get(
@@ -183,29 +183,29 @@ pub trait GinStore {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
-  /// Stores one key while asserting whether the key existed at prewrite.
+  /// Stores one key while enforcing a write precondition at commit.
   ///
   /// A mutable mapping row such as the non-direct handle row is read before
-  /// it is replaced. Carrying the observed existence into the prewrite makes
+  /// it is replaced. Carrying the observed existence into commit makes
   /// the replace fail instead of resurrecting a row a concurrent deletion
   /// removed; the per-key write conflict still rejects a concurrent value
   /// change at the same commit point.
-  fn put_with_assertion(
+  fn put_with_cond(
     &mut self,
     key: &[u8],
     value: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
   /// Removes one key.
   fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> impl Future<Output = Result<()>>;
 
-  /// Removes one key while asserting that the row exists at prewrite.
-  fn delete_with_assertion(
+  /// Removes one key while enforcing a write precondition at commit.
+  fn delete_with_cond(
     &mut self,
     key: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
@@ -224,13 +224,13 @@ pub trait GinStore {
   ) -> impl Future<Output = Result<Vec<KvPair>>>;
 }
 
-/// One TiKV SQL transaction presented as a [`GinStore`].
-pub struct TiKvGinStore<'a, B: KvClient = TiKvClient> {
+/// One SQL transaction presented as a [`GinStore`].
+pub struct KvGinStore<'a, B: KvStore> {
   txn: &'a mut SqlTxn<B>,
   seen: BTreeMap<Vec<u8>, Option<u64>>,
 }
 
-impl<'a, B: KvClient> TiKvGinStore<'a, B> {
+impl<'a, B: KvStore> KvGinStore<'a, B> {
   /// Wraps one open transaction.
   #[inline]
   pub fn new(txn: &'a mut SqlTxn<B>) -> Self {
@@ -247,7 +247,7 @@ impl<'a, B: KvClient> TiKvGinStore<'a, B> {
   }
 }
 
-impl<B: KvClient> TiKvGinStore<'_, B> {
+impl<B: KvStore> KvGinStore<'_, B> {
   /// Rejects an expired budget, then applies it to the wrapped transaction.
   #[inline]
   fn arm(&mut self, budget: TimeoutBudget) -> Result<()> {
@@ -286,7 +286,7 @@ impl<B: KvClient> TiKvGinStore<'_, B> {
   }
 }
 
-impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
+impl<B: KvStore> GinStore for KvGinStore<'_, B> {
   async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
     self.arm(budget)?;
     let value = self.txn.get(key).await.map_err(Error::from)?;
@@ -319,18 +319,18 @@ impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
     Ok(())
   }
 
-  async fn put_with_assertion(
+  async fn put_with_cond(
     &mut self,
     key: &[u8],
     value: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.arm(budget)?;
     let before = self.before_width(key);
     self
       .txn
-      .put_with_assertion(key, value, assertion)
+      .put_with_cond(key, value, cond)
       .map_err(Error::from)?;
     self.record_put(key, before, value);
     Ok(())
@@ -344,17 +344,17 @@ impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
     Ok(())
   }
 
-  async fn delete_with_assertion(
+  async fn delete_with_cond(
     &mut self,
     key: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self.arm(budget)?;
     let before = self.before_width(key);
     self
       .txn
-      .delete_with_assertion(key, assertion)
+      .delete_with_cond(key, cond)
       .map_err(Error::from)?;
     self.record_delete(key, before);
     Ok(())
@@ -412,7 +412,7 @@ pub(crate) async fn batch_get_page(
 ///
 /// The writer aggregates every row of one document before this pass, so the
 /// budget is checked once per batch here instead of once per lexeme. A store
-/// adapter may check it again per operation: [`TiKvGinStore`] arms the wrapped
+/// adapter may check it again per operation: [`KvGinStore`] arms the wrapped
 /// transaction before every read or write.
 pub(crate) async fn put_page(
   store: &mut impl GinStore,

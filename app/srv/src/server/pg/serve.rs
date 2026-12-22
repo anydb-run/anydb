@@ -5,27 +5,21 @@
 use core::time::Duration;
 use std::{rc::Rc, time::Instant};
 
-use anydb::{
-  AnyDbInstance, CdcFeedSpi, CdcOpen, EngineCtx, cluster::EmbedClusterHook,
-  runtime::verify_configured_resource_groups,
-};
 use anydb_base::{EngineKind, TimeoutBudget};
-use anydb_kv::{GcPd, KvClient};
+use anydb_kv_spi::KvStore;
 use anydb_net::{CancelHub, CancelRegistry, Shutdown};
 use anydb_org::worker_node_id;
+use anydb_pg_engine::{AnyDbInstance, EngineCtx, KvOpener, cluster::EmbedClusterHook};
+use anydb_pg_server::SessionOpenSpi;
 use anydb_plugin_spi::PluginSet;
-use hio::{
-  Either,
-  chan::oneshot,
-  select, spawn_local,
-  sync::{AbortSource, Mutex as AsyncMutex},
-  time::{sleep, timeout},
-  try_spawn_local_in,
-};
+use anydb_runtime::{CdcFeedSpi, CdcOpen, runtime::validate_resource_groups};
+use hio::{Either, select, spawn_local, try_spawn_local_in};
+use hio_chan::oneshot;
+use hio_exec::{sleep, timeout};
+use hio_sync::{AbortSource, Mutex as AsyncMutex};
 
 use super::{
   node_lease::NODE_LEASE_STOP_TIMEOUT,
-  opener::TikvOpener,
   sched::{BACKGROUND_GROUP, OLTP_GROUP, install_default_share},
   topology::{CancelPlan, check_cancel_core_cnt, worker_server_cnt},
   worker::{WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
@@ -77,9 +71,7 @@ pub(crate) async fn serve_with_plugin_set(
 
 /// Heap-boxed production body of [`serve_with_plugin_set`].
 async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown) -> Result<()> {
-  // The PostgreSQL engine builds its own storage clients, so the daemon
-  // verifies the configured resource groups against PD before serving traffic.
-  verify_configured_resource_groups(&cfg.engine).await?;
+  let _ = validate_resource_groups(&cfg.engine)?;
   let instance = pinned(|| {
     AnyDbInstance::builder(cfg.engine.clone())
       .with_plugin_set(plugin_set)
@@ -91,7 +83,7 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
       cfg,
       instance,
       stop,
-      |engine| TikvOpener::new(engine).map_err(Error::Engine),
+      |engine| KvOpener::<_>::new(engine).map_err(Error::Engine),
       EmbedClusterHook::new,
       RealModuleListener,
     )
@@ -108,19 +100,19 @@ async fn serve_production(cfg: DaemonCfg, plugin_set: PluginSet, stop: Shutdown)
 /// # Errors
 ///
 /// Returns the first listener, server, bind or shutdown failure.
-pub async fn serve_instance<B, S, G, O, H, M>(
+pub async fn serve_instance<B, S, Op, O, H, M>(
   cfg: DaemonCfg,
-  instance: AnyDbInstance<B, S, G>,
+  instance: AnyDbInstance<B, S>,
   stop: Shutdown,
   opener: O,
   hook: H,
   module: M,
 ) -> Result<()>
 where
-  B: KvClient + 'static,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B> + 'static,
-  G: GcPd + 'static,
-  O: Fn(Rc<EngineCtx<B>>) -> Result<TikvOpener<B, S, G>> + Clone + 'static,
+  Op: SessionOpenSpi + 'static,
+  O: Fn(Rc<EngineCtx<B>>) -> Result<Op> + Clone + 'static,
   H: Fn(Rc<EngineCtx<B>>) -> EmbedClusterHook<B, S> + Clone + 'static,
   M: ModuleListener + Clone + 'static,
 {

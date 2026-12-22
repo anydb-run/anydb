@@ -2,7 +2,7 @@
 //!
 //! A DDL job only excludes another job that touches the same
 //! `(org, database, table)`. The lock row lives beside the job queue in the
-//! `SYS_DDL_JOB` table and carries the holder nonce, a monotonic epoch and a PD
+//! `SYS_DDL_JOB` table and carries the holder nonce, a monotonic epoch and a
 //! TSO expiry, so a crashed holder is taken over after the TTL without blocking
 //! any unrelated table.
 
@@ -10,25 +10,26 @@ use core::ptr::eq;
 use std::time::Instant;
 
 use anydb_base::{EnvelopeReader, EnvelopeWriter, LeaseOwnerId, TimeoutBudget, tso_physical_ms};
-use anydb_catalog::is_cas_conflict;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_catalog::{CatalogMutation, is_cas_conflict};
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 
-use super::{DdlQueue, JobFence, commit_mutation_li_at, table_lock_key};
-use crate::error::{Error, Result};
+use super::{DdlQueue, JobFence, table_lock_key};
+use crate::error::{
+  Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64,
+};
 
 /// Locally marks one table busy for the lifetime of an acquisition attempt.
 ///
 /// The marker is inserted before the durable lock round trip, so a future
 /// cancelled inside that await must still clear it. Disarming the guard on a
 /// successful acquisition hands the marker over to [`TableLease`].
-struct TableBusyGuard<'a, B: KvClient> {
+struct TableBusyGuard<'a, B: KvStore> {
   queue: &'a DdlQueue<B>,
   slot: (u64, u64, u64),
   armed: bool,
 }
 
-impl<'a, B: KvClient> TableBusyGuard<'a, B> {
+impl<'a, B: KvStore> TableBusyGuard<'a, B> {
   /// Marks `slot` busy, or returns `None` when another local job owns it.
   fn acquire(queue: &'a DdlQueue<B>, slot: (u64, u64, u64)) -> Option<Self> {
     queue.table_busy.borrow_mut().insert(slot).then(|| Self {
@@ -44,7 +45,7 @@ impl<'a, B: KvClient> TableBusyGuard<'a, B> {
   }
 }
 
-impl<B: KvClient> Drop for TableBusyGuard<'_, B> {
+impl<B: KvStore> Drop for TableBusyGuard<'_, B> {
   fn drop(&mut self) {
     if self.armed {
       self.queue.table_busy.borrow_mut().remove(&self.slot);
@@ -62,7 +63,7 @@ struct TableLock {
   owner_id: LeaseOwnerId,
   /// Monotonic epoch bumped by every takeover.
   epoch: u64,
-  /// PD TSO physical millisecond after which the lock is reclaimable.
+  /// TSO physical millisecond after which the lock is reclaimable.
   expire_ts_ms: u64,
 }
 
@@ -106,7 +107,7 @@ impl TableLock {
 }
 
 /// One table-scoped scheduler lease.
-pub struct TableLease<'a, B: KvClient> {
+pub struct TableLease<'a, B: KvStore> {
   queue: &'a DdlQueue<B>,
   org_id: u64,
   db_id: u64,
@@ -115,7 +116,7 @@ pub struct TableLease<'a, B: KvClient> {
   lease_epoch: u64,
 }
 
-impl<B: KvClient> TableLease<'_, B> {
+impl<B: KvStore> TableLease<'_, B> {
   /// Locked org.
   #[inline]
   pub const fn org_id(&self) -> u64 {
@@ -156,37 +157,39 @@ impl<B: KvClient> TableLease<'_, B> {
     self.queue.renew_table_lock(self, budget).await
   }
 
-  /// Builds the same-transaction fence of this lock at `ts`.
+  /// Builds the same-transaction fence of this lock inside `txn` at `ts`.
   pub(crate) async fn fence_mutation_li(
     &self,
+    txn: &B::Txn,
     ts: u64,
     renew: bool,
     budget: TimeoutBudget,
-  ) -> Result<Vec<MutationEntry>> {
+  ) -> Result<Vec<CatalogMutation>> {
     self
       .queue
-      .table_lock_fence_mutation_li(self, ts, renew, budget)
+      .table_lock_fence_mutation_li(self, txn, ts, renew, budget)
       .await
   }
 }
 
-impl<B: KvClient> JobFence<B> for TableLease<'_, B> {
+impl<B: KvStore> JobFence<B> for TableLease<'_, B> {
   #[inline]
   fn shard(&self) -> u16 {
     self.shard
   }
 
-  async fn fence_mutation_li(
-    &self,
+  async fn fence_mutation_li<'a>(
+    &'a self,
+    txn: &'a B::Txn,
     ts: u64,
     renew: bool,
     budget: TimeoutBudget,
-  ) -> Result<Vec<MutationEntry>> {
-    TableLease::fence_mutation_li(self, ts, renew, budget).await
+  ) -> Result<Vec<CatalogMutation>> {
+    TableLease::fence_mutation_li(self, txn, ts, renew, budget).await
   }
 }
 
-impl<B: KvClient> Drop for TableLease<'_, B> {
+impl<B: KvStore> Drop for TableLease<'_, B> {
   fn drop(&mut self) {
     self
       .queue
@@ -196,11 +199,11 @@ impl<B: KvClient> Drop for TableLease<'_, B> {
   }
 }
 
-impl<B: KvClient> DdlQueue<B> {
+impl<B: KvStore> DdlQueue<B> {
   /// Leases one table through its durable scheduler lock.
   ///
   /// A live lock owned by another process is never stolen; an expired lock is
-  /// fenced with the current PD TSO physical millisecond. Different tables and
+  /// fenced with the current TSO physical millisecond. Different tables and
   /// different orgs always acquire independently. A transport failure is
   /// surfaced instead of being reported as contention.
   pub async fn try_table_lease(
@@ -240,17 +243,27 @@ impl<B: KvClient> DdlQueue<B> {
       return Err(Error::LeaseLost);
     }
     let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
-    let ts = self.backend.tso().await?;
-    let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let current = match self.read_table_lock_in_txn(&txn, &key, deadline).await {
+      Ok(val) => val,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let Some(current) = current else {
+      let _ = txn.rollback().await;
       return Ok(());
     };
     if current.owner_id != self.owner_id || current.epoch != lease.lease_epoch {
+      let _ = txn.rollback().await;
       return Ok(());
     }
-    match commit_mutation_li_at(
+    match commit_ddl_txn_mutations(
       &self.backend,
-      vec![MutationEntry::delete(&key).with_assertion(Assertion::Exist)],
-      ts,
+      txn,
+      vec![CatalogMutation::delete(&key).with_cond(WriteCond::IfPresent)],
       budget,
     )
     .await
@@ -268,13 +281,28 @@ impl<B: KvClient> DdlQueue<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
     let key = table_lock_key(slot.0, slot.1, slot.2);
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     let now_ms = tso_physical_ms(ts);
-    let current = self.read_table_lock(&key, ts, budget).await?;
+    let current = match self.read_table_lock_in_txn(&txn, &key, deadline).await {
+      Ok(val) => val,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     if let Some(lock) = current
       && lock.is_live(now_ms)
       && lock.owner_id != self.owner_id
     {
+      let _ = txn.rollback().await;
       return Ok(None);
     }
     let next = TableLock {
@@ -282,15 +310,22 @@ impl<B: KvClient> DdlQueue<B> {
       epoch: current.map_or(1, |lock| lock.epoch.saturating_add(1)),
       expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
     };
-    let assertion = if current.is_some() {
-      Assertion::Exist
+    let cond = if current.is_some() {
+      WriteCond::IfPresent
     } else {
-      Assertion::NotExist
+      WriteCond::IfAbsent
     };
-    match commit_mutation_li_at(
+    let encoded = match next.encode() {
+      Ok(raw) => raw,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    match commit_ddl_txn_mutations(
       &self.backend,
-      vec![MutationEntry::put(&key, &next.encode()?).with_assertion(assertion)],
-      ts,
+      txn,
+      vec![CatalogMutation::put(&key, &encoded).with_cond(cond)],
       budget,
     )
     .await
@@ -301,44 +336,33 @@ impl<B: KvClient> DdlQueue<B> {
     }
   }
 
-  /// Reads one durable table lock at `ts`.
-  async fn read_table_lock(
+  /// Reads one durable table lock inside `txn`.
+  async fn read_table_lock_in_txn(
     &self,
+    txn: &B::Txn,
     key: &[u8],
-    ts: u64,
-    budget: TimeoutBudget,
+    deadline: Option<Instant>,
   ) -> Result<Option<TableLock>> {
-    let raw = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key.to_vec()],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
+    let raw = txn.get(key, deadline).await?;
     raw.as_deref().map(TableLock::decode).transpose()
   }
 
-  /// Builds the same-transaction fence of one held table lock at `ts`.
+  /// Builds the same-transaction fence of one held table lock inside `txn`.
   async fn table_lock_fence_mutation_li(
     &self,
     lease: &TableLease<'_, B>,
+    txn: &B::Txn,
     ts: u64,
     renew: bool,
     budget: TimeoutBudget,
-  ) -> Result<Vec<MutationEntry>> {
+  ) -> Result<Vec<CatalogMutation>> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
     }
     let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
+    let deadline = budget_deadline(budget)?;
     let now_ms = tso_physical_ms(ts);
-    let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
+    let Some(current) = self.read_table_lock_in_txn(txn, &key, deadline).await? else {
       return Err(Error::LeaseLost);
     };
     if !current.is_live(now_ms)
@@ -353,11 +377,11 @@ impl<B: KvClient> DdlQueue<B> {
         ..current
       };
       return Ok(vec![
-        MutationEntry::put(&key, &next.encode()?).with_assertion(Assertion::Exist),
+        CatalogMutation::put(&key, &next.encode()?).with_cond(WriteCond::IfPresent),
       ]);
     }
     Ok(vec![
-      MutationEntry::lock(&key).with_assertion(Assertion::Exist),
+      CatalogMutation::lock(&key).with_cond(WriteCond::IfPresent),
     ])
   }
 
@@ -371,9 +395,27 @@ impl<B: KvClient> DdlQueue<B> {
       return Err(Error::LeaseLost);
     }
     let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     let now_ms = tso_physical_ms(ts);
-    let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
+    let current = match self.read_table_lock_in_txn(&txn, &key, deadline).await {
+      Ok(val) => {
+        let _ = txn.rollback().await;
+        val
+      }
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let Some(current) = current else {
       return Err(Error::LeaseLost);
     };
     if !current.is_live(now_ms)
@@ -391,28 +433,53 @@ impl<B: KvClient> DdlQueue<B> {
       return Err(Error::LeaseLost);
     }
     let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let ts = match hlc_to_tso_u64(txn.start_ts()) {
+      Ok(ts) => ts,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
     let now_ms = tso_physical_ms(ts);
-    let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
+    let current = match self.read_table_lock_in_txn(&txn, &key, deadline).await {
+      Ok(val) => val,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    let Some(current) = current else {
+      let _ = txn.rollback().await;
       return Err(Error::LeaseLost);
     };
     if !current.is_live(now_ms)
       || current.owner_id != self.owner_id
       || current.epoch != lease.lease_epoch
     {
+      let _ = txn.rollback().await;
       return Err(Error::LeaseLost);
     }
     if current.expire_ts_ms.saturating_sub(now_ms) > self.lease_ttl_ms / 2 {
+      let _ = txn.rollback().await;
       return Ok(());
     }
     let next = TableLock {
       expire_ts_ms: now_ms.saturating_add(self.lease_ttl_ms),
       ..current
     };
-    match commit_mutation_li_at(
+    let encoded = match next.encode() {
+      Ok(raw) => raw,
+      Err(err) => {
+        let _ = txn.rollback().await;
+        return Err(err);
+      }
+    };
+    match commit_ddl_txn_mutations(
       &self.backend,
-      vec![MutationEntry::put(&key, &next.encode()?).with_assertion(Assertion::Exist)],
-      ts,
+      txn,
+      vec![CatalogMutation::put(&key, &encoded).with_cond(WriteCond::IfPresent)],
       budget,
     )
     .await

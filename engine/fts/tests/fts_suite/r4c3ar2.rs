@@ -4,9 +4,9 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError,
-  gin::{CompactReport, GinConfig, ShardedGin, TiKvGinStore},
+  gin::{CompactReport, GinConfig, ShardedGin, KvGinStore},
 };
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 
 use crate::support::{
   TestError, allocator, begin, generation_start, handle, run, scan::delta_row_li, write_at,
@@ -16,7 +16,7 @@ use crate::support::{
 #[test]
 fn unknown_delta_key_version_is_rejected() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5004, IndexId::new(74)))?;
     let mut key = gin.key().delta_key(7, "hot", 0, 1)?;
     // Layout after the version byte: escaped lexeme (3) + separator (1) + the
@@ -38,11 +38,11 @@ fn unknown_delta_key_version_is_rejected() -> Result<(), TestError> {
 #[test]
 fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5005, IndexId::new(75)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     gin
       .insert_text(
         &mut store,
@@ -54,7 +54,7 @@ fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
       .await?;
     let older = gin
       .compact_at(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         10,
         4,
         None,
@@ -76,7 +76,7 @@ fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
     );
     let newer = gin
       .compact_at(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         11,
         4,
         None,
@@ -100,12 +100,12 @@ fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
 #[test]
 fn full_pass_reports_done_after_draining() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5006, IndexId::new(76)))?;
     let mut txn = begin(&cluster).await?;
     let report: CompactReport = gin
       .compact_at(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         1,
         4,
         None,

@@ -25,7 +25,7 @@ fn quantified_code_to_binary(code: i32) -> Result<(BinaryOp, bool)> {
   })
 }
 
-fn cast_datum_to_elem<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn cast_datum_to_elem<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   val: &OwnedDatum,
   elem_ty: SqlType,
   ctx: &ExecContext<D, P, B>,
@@ -38,7 +38,7 @@ fn cast_datum_to_elem<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(OwnedDatum::from(casted))
 }
 
-fn eval_quantified_pair<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn eval_quantified_pair<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   left: &OwnedDatum,
   right: &OwnedDatum,
   op: BinaryOp,
@@ -75,7 +75,7 @@ fn eval_quantified_pair<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   }
 }
 
-pub(super) async fn init_decorrelated_quantified<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn init_decorrelated_quantified<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   q: &mut DecorrelatedQuantified<B>,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
@@ -204,7 +204,7 @@ pub(super) async fn init_decorrelated_quantified<D: SqlDialect, P: SysViewHostSp
   Ok(())
 }
 
-pub(super) fn probe_decorrelated_quantified<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) fn probe_decorrelated_quantified<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   q: &DecorrelatedQuantified<B>,
   key: &[u8],
   left: &OwnedDatum,
@@ -320,7 +320,7 @@ pub(super) fn probe_decorrelated_quantified<D: SqlDialect, P: SysViewHostSpi, B:
 }
 
 /// Evaluates `left <op> ANY/ALL (subquery)` row by row in bounded memory.
-pub(crate) async fn quantified_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) async fn quantified_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   left: &OwnedDatum,
   op_code: i32,
   all: bool,

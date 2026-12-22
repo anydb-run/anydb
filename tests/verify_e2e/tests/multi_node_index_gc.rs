@@ -1,10 +1,13 @@
-//! Distributed GIN/HNSW consistency and PD 9 GC barrier lease takeover.
+//! Distributed GIN/HNSW consistency and GC barrier lease takeover.
 
 mod support;
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget};
+use std::time::Instant;
+
+use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{GcLease, gc_lease_key};
-use anydb_kv::{GcCoordinator, GcPd};
+use anydb_cdc::SafePointRegistration;
+use anydb_ddl::{SafePointPlane, SafePointSet};
 use anydb_verify_e2e::{TestResult, message, mock_runtime};
 use support::{NodeSet, exec, on_test_stack, scalar};
 
@@ -30,18 +33,14 @@ fn gin_queries_agree_after_writes_from_both_nodes() -> TestResult {
 
       exec(
         &mut left,
-        "INSERT INTO docs VALUES (1, 'distributed tikv storage')",
+        "INSERT INTO docs VALUES (1, 'distributed kv storage')",
       )
       .await?;
       exec(&mut right, "INSERT INTO docs VALUES (2, 'cooking recipes')").await?;
-      exec(
-        &mut left,
-        "INSERT INTO docs VALUES (3, 'tikv coprocessor pushdown')",
-      )
-      .await?;
+      exec(&mut left, "INSERT INTO docs VALUES (3, 'kv scan pushdown')").await?;
 
       let query = "SELECT id FROM docs \
-                   WHERE to_tsvector('english', body) @@ to_tsquery('tikv') \
+                   WHERE to_tsvector('english', body) @@ to_tsquery('kv') \
                    ORDER BY id";
       let from_left = exec(&mut left, query).await?;
       let from_right = exec(&mut right, query).await?;
@@ -180,24 +179,27 @@ fn nine_round_gc_barrier_lease_takeover_fences_the_previous_owner() -> TestResul
         );
       }
 
-      // The final lease holder installs its namespaced PD GC barrier.
-      let coordinator = GcCoordinator::new(set.node(0).probe().keyspace, 0);
-      let bound = coordinator
-        .advance(
-          &set.node(0).backend.cluster().clone(),
-          1_000,
-          600,
-          budget,
-          None,
-        )
-        .await?;
-      assert_eq!(bound.txn_safe_point, 1_000);
-      let state = set.node(0).backend.cluster().get_gc_state(keyspace).await?;
-      assert!(
-        state.barrier_li.iter().any(
-          |barrier| barrier.barrier_id == coordinator.service_id() && barrier.barrier_ts == 1_000
-        ),
-        "the leased barrier is missing from the PD GC state"
+      // The final lease holder installs its namespaced keyspace GC barrier.
+      let node = set.node(0);
+      let ks_codec = node.probe().keyspace;
+      let reg = SafePointRegistration::new(ks_codec, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+      let safe_point = SafePointSet::new();
+      safe_point.register(keyspace);
+      let now = Instant::now();
+      safe_point.set_barrier(keyspace, reg.service_id(), 1_000, 600, now)?;
+      let bound = safe_point.gc_bound(keyspace)?;
+      assert_eq!(bound.txn_safe_point, 0);
+      let mut sp = safe_point
+        .get(keyspace)
+        .ok_or_else(|| message("missing keyspace safe-point state"))?;
+      assert_eq!(sp.active_barrier_cnt(now), 1);
+      assert_eq!(
+        safe_point.advance_txn_safe_point(keyspace, 2_000, now)?,
+        1_000
+      );
+      assert_eq!(
+        safe_point.advance_gc_safe_point(keyspace, 1_500, now)?,
+        1_000
       );
       Ok(())
     }))

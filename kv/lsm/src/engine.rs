@@ -2,13 +2,14 @@
 
 use std::{cell::RefCell, collections::BTreeMap, mem, rc::Rc};
 
-use anydb_cache_hybrid::{BlockKey, BlockKind, CacheStats, HybridCache};
+use anydb_cache_hybrid::{BlockKey, HybridCache};
 use anydb_kv_format::{
-  BloomFilter, DataBlock, EntryKind, FOOTER_LEN, Manifest, SstBuilder, SstFooter, SstIndex,
-  SstMeta, WAL_OP_DELETE, WAL_OP_PUT, WalOp, WalRecord, decode_manifest, decode_wal_stream,
+  DataBlock, EntryKind, FOOTER_LEN, Manifest, SstBuilder, SstFilter, SstFooter, SstIndex, SstMeta,
+  WAL_OP_DELETE, WAL_OP_PUT, WalOp, WalRecord, decode_manifest, decode_wal_stream,
   encode_manifest, encode_wal_frame,
 };
 use anydb_obj_api::{Epoch, ObjErr, ObjKey, ObjStore, PutMode};
+use hio_cache::{BlockKind, CacheStats};
 
 use crate::{
   config::{DurabilityMode, LsmCfg},
@@ -80,7 +81,7 @@ impl<O: ObjStore> LsmEngine<O> {
           continue;
         }
         next_seq = next_seq.max(rec.seq.saturating_add(1));
-        apply_wal_to_mem(&mut active, &mut active_byte, &rec.op_li);
+        apply_wal_to_mem(&mut active, &mut active_byte, rec.op_li());
       }
     }
 
@@ -144,10 +145,10 @@ impl<O: ObjStore> LsmEngine<O> {
     let rec = {
       let mut st = self.inner.state.borrow_mut();
       let seq = st.next_seq;
+      let rec = WalRecord::new(seq, op_li)?;
       st.next_seq = st.next_seq.saturating_add(1);
-      let rec = WalRecord { seq, op_li };
       let mut active_byte = st.active_byte;
-      apply_wal_to_mem(&mut st.active, &mut active_byte, &rec.op_li);
+      apply_wal_to_mem(&mut st.active, &mut active_byte, rec.op_li());
       st.active_byte = active_byte;
       if st.active_byte >= self.inner.cfg.memtable_max_byte {
         let frozen = mem::take(&mut st.active);
@@ -155,14 +156,13 @@ impl<O: ObjStore> LsmEngine<O> {
         st.imm_li.push(frozen);
       }
       if mode == DurabilityMode::AsyncBatch {
-        st.pending_wal.push(rec.clone());
+        st.pending_wal.push(rec);
+        return Ok(seq);
       }
       rec
     };
 
-    if mode == DurabilityMode::SyncWal {
-      self.put_wal_frame(&rec).await?;
-    }
+    self.put_wal_frame(&rec).await?;
     Ok(rec.seq)
   }
 
@@ -180,7 +180,10 @@ impl<O: ObjStore> LsmEngine<O> {
     for rec in &pending {
       payload.extend_from_slice(&encode_wal_frame(rec));
     }
-    let key = parse_key(&format!("shard/{}/wal/{last_seq:020}", self.inner.cfg.shard_id))?;
+    let key = parse_key(&format!(
+      "shard/{}/wal/{last_seq:020}",
+      self.inner.cfg.shard_id
+    ))?;
     self
       .inner
       .obj
@@ -219,8 +222,8 @@ impl<O: ObjStore> LsmEngine<O> {
     let mut builder = SstBuilder::new(self.inner.cfg.block_size_byte);
     for (k, v) in &merged {
       match v {
-        Some(bytes) => builder.push(k, EntryKind::Put, bytes),
-        None => builder.push(k, EntryKind::Delete, &[]),
+        Some(bytes) => builder.push(k, EntryKind::Put, bytes)?,
+        None => builder.push(k, EntryKind::Delete, &[])?,
       }
     }
     let built = builder.finish()?;
@@ -366,7 +369,7 @@ impl<O: ObjStore> LsmEngine<O> {
       )
       .await
       .map_err(|e| LsmErr::Cache(e.to_string().into()))?;
-    let filter = BloomFilter::decode(&filter_raw)?;
+    let filter = SstFilter::decode(&filter_raw)?;
     if !filter.may_contain(key) {
       return Ok(None);
     }

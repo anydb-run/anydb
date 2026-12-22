@@ -6,7 +6,7 @@
 
 `anydb` is the unified command-line entry point for anydb: it is both a pure-Rust interactive client for PostgreSQL v3 and a one-stop operations tool for orgs, databases, roles, replication, and billing. The binary is named `anydb`, the crate is named `anydb_cli`, and it deliberately avoids depending on `app/embed` so it can be built in parallel with the embedded engine.
 
-The protocol layer directly reuses the framing and TLS transport from [`pg/net`](https://atomgit.com/anydb/anydb/tree/main/pg/net), and the startup packets, SCRAM-SHA-256, `RowDescription`, and `DataRow` encoding/decoding from [`pg/proto`](https://atomgit.com/anydb/anydb/tree/main/pg/proto). Keyspace and health-check commands are accessed via the PD HTTP API v2 and do not require starting the TiKV client runtime.
+The protocol layer directly reuses the framing and TLS transport from [`pg/net`](https://atomgit.com/anydb/anydb/tree/main/pg/net), and the startup packets, SCRAM-SHA-256, `RowDescription`, and `DataRow` encoding/decoding from [`pg/proto`](https://atomgit.com/anydb/anydb/tree/main/pg/proto).
 
 - [Features](#features)
 - [Build and Run](#build-and-run)
@@ -14,7 +14,6 @@ The protocol layer directly reuses the framing and TLS transport from [`pg/net`]
 - [Configuration Files](#configuration-files)
 - [Subcommands](#subcommands)
   - [`shell`](#shell)
-  - [`keyspace`](#keyspace)
   - [`org`](#org)
   - [`database`](#database)
   - [`role`](#role)
@@ -27,7 +26,7 @@ The protocol layer directly reuses the framing and TLS transport from [`pg/net`]
 
 ## Features
 
-- On a single-core `hio` runtime, connections, TLS, and PD HTTP requests are all handled on the current core, with no shared state across threads.
+- On a single-core `hio` runtime, connections and TLS handshakes are handled on the current core, with no shared state across threads.
 - `clap_args` handles command-line parsing and supports automatic `--version` / `--help`; every subcommand has its own dedicated help page.
 - `serde_nt` reads NestedText configuration; priority is fixed as command line > environment variables > `.nt` > defaults.
 - Authentication supports cleartext, MD5, and SCRAM-SHA-256 (RFC 5802 / 7677).
@@ -50,22 +49,19 @@ cargo run -p anydb_cli -- shell -c "SELECT 1"
 
 ## Global Options
 
-| Option | Description |
-| --- | --- |
-| `--host <HOST>` | PostgreSQL / anydbd address, default `127.0.0.1` |
-| `--port <PORT>` | Port, default `5432` |
-| `--user <USER>` | Login role, which can be written as `role@org` |
-| `--password <PASSWORD>` | Password; if not provided, reads `PGPASSWORD` |
-| `--database <DATABASE>` | Target database |
-| `--org <ORG>` | Session org; takes precedence over the org in `role@org` |
-| `--keyspace-prefix <PREFIX>` | API v2 keyspace prefix, default `anydb` |
-| `--pd <PD>` | PD HTTP address, default `127.0.0.1:2379` |
-| `--sslmode <MODE>` | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full` |
-| `--no-tls` | Force cleartext, ignoring `sslmode` |
-| `--format <FORMAT>` | `table`, `json`, `csv`; default `table` |
-| `--config <PATH>` | Reads a `.nt` configuration file |
+- `--host <HOST>`: PostgreSQL / anydbd address, default `127.0.0.1`
+- `--port <PORT>`: Port, default `5432`
+- `--user <USER>`: Login role, which can be written as `role@org`
+- `--password <PASSWORD>`: Password; if not provided, reads `PGPASSWORD`
+- `--database <DATABASE>`: Target database
+- `--org <ORG>`: Session org; takes precedence over the org in `role@org`
+- `--keyspace-prefix <PREFIX>`: Keyspace prefix shared by every engine, default `anydb`
+- `--sslmode <MODE>`: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`
+- `--no-tls`: Force cleartext, ignoring `sslmode`
+- `--format <FORMAT>`: `table`, `json`, `csv`; default `table`
+- `--config <PATH>`: Reads a `.nt` configuration file
 
-A explicitly provided `--keyspace-prefix` is sent to anydbd as the `keyspace` startup parameter and is simultaneously used by the `keyspace` / `doctor` subcommands to access the PD API v2.
+An explicitly provided `--keyspace-prefix` is sent to anydbd as the `keyspace` startup parameter.
 
 Login routing is aligned with `pg/server`:
 
@@ -85,7 +81,6 @@ password: secret
 database: postgres
 org: acme
 keyspace_prefix: anydb
-pd: 127.0.0.1:2379
 sslmode: prefer
 format: json
 default_org_timeout: 5s
@@ -104,17 +99,6 @@ anydb --user alice@acme --format json shell -c "SELECT 1"
 ```
 
 `-c` is repeatable. In interactive mode, statements terminate on `;`, and `\q`, `quit`, or `exit` end the session. `RowDescription` and `DataRow` are parsed directly by the protocol layer; table mode collects rows to compute column widths; CSV / JSON are also supported.
-
-### `keyspace`
-
-```bash
-anydb keyspace list
-anydb keyspace load anydb --auto-create
-anydb keyspace create anydb
-anydb keyspace state anydb
-```
-
-`load` performs a load-only by default; if the keyspace is missing, add `--auto-create` to issue a `POST /pd/api/v2/keyspaces` request. `state` returns a non-zero exit code when the state is not `ENABLED`.
 
 ### `org`
 
@@ -185,7 +169,7 @@ anydb doctor
 anydb --keyspace-prefix anydb doctor --format json
 ```
 
-Sequentially checks PD version, API v2 keyspace status, Region count, Store list (including `slow_score` if provided by PD), and plaintext connectivity plus `SSLRequest` response on the PostgreSQL port. A non-zero exit code is returned when PD, TiKV (Region count or Store status), or PostgreSQL probes fail, or when a keyspace is missing or disabled, a Store is offline or tombstoned, or `slow_score` exceeds 1; the full diagnostic output is still produced.
+Reports the configured keyspace prefix and selected engines (`--engine`), then checks plaintext connectivity plus `SSLRequest` response on the PostgreSQL port when `pg` is enabled. A non-zero exit code is returned when `--engine` is invalid, the PostgreSQL probe fails or times out, or required TLS is declined; the full diagnostic output is still produced.
 
 ## TLS notes
 
@@ -197,8 +181,8 @@ Sequentially checks PD version, API v2 keyspace status, Region count, Store list
 
 ## Known limitations
 
-- `repl slot-status` outputs the raw LSN from `pg_replication_slots`; end-to-end latency for `pgoutput` and TiKV `ResolvedTs` require a direct connection to the TiKV/CDC runtime, which this CLI does not establish.
-- `doctor` reports PD, keyspace, total Region count, Store health (including the `slow_score` exposed by PD), and PG port reachability; per-table Region distribution and hotspot detection require additional PD statistics interfaces.
+- `repl slot-status` outputs the raw LSN from `pg_replication_slots`; end-to-end latency for `pgoutput` and CDC watermarks require querying the server's replication runtime directly.
+- `doctor` checks node reachability, TLS negotiation, and configured engine selection rather than per-table shard distribution.
 
 ## Tests
 
@@ -212,5 +196,5 @@ Test coverage:
 - SQL generation, duration parsing, JSON/CSV formatting, and hash chunking logic.
 - A lightweight mock PG Wire responder built on a `pg/net` listener: cleartext and SCRAM-SHA-256 authentication, `shell -c`, `billing current`, `org create` DDL pass-through validation, and `42501` passthrough.
 - `sslmode=allow` reconnects and upgrades to TLS after plaintext is rejected with `28000`; the connection remains reusable after a `hash_page` error.
-- Simulates PD and PG endpoints to verify that `doctor` returns a non-zero exit code when a Store is offline or overloaded, Region count is missing, or required TLS is rejected.
+- Simulates PostgreSQL TCP and `SSLRequest` endpoints to verify that `doctor` returns a non-zero exit code when the port is unreachable or required TLS is declined.
 

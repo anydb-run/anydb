@@ -7,10 +7,9 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{
-  RowDecodeCtx, RowKeyAad, decode_row, decode_row_projected, encode_row, encode_row_xmin,
-  parse_prepared_row,
+  RowDecodeCtx, decode_row, decode_row_projected, encode_row, encode_row_xmin, parse_prepared_row,
 };
-use anydb_tuple::RowV2;
+use anydb_tuple::{RowKeyAad, RowV2};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

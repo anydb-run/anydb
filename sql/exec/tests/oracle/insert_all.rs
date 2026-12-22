@@ -5,6 +5,7 @@
 //! `condition IS DISTINCT FROM TRUE`, which this test exercises end to end.
 
 use std::{cell::RefCell, error, rc::Rc};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
@@ -31,12 +32,12 @@ struct FixtureLeaf {
   row_li: Vec<DataRow>,
 }
 
-impl LeafBuilder for FixtureLeaf {
+impl LeafBuilder<ScopedMemKvStore> for FixtureLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     _id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
       self.ty.clone(),
       self.row_li.clone(),
@@ -153,8 +154,8 @@ fn else_guard_keeps_rows_whose_when_condition_is_null() -> TestResult {
         vec![OwnedDatum::Null],
       ],
     }));
-    let mut exec = compile::<OracleDialect, NoSysView, _>(&plan, leaf)?;
-    let mut ctx = ExecContext::<OracleDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut exec = compile::<OracleDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
+    let mut ctx = ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
       out.extend(chunk.row_iter());

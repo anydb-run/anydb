@@ -9,6 +9,7 @@ use std::{
   mem::{align_of, size_of},
   process,
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -93,7 +94,7 @@ fn int(value: i64) -> OwnedDatum {
   OwnedDatum::Int8(value)
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -114,7 +115,7 @@ fn run_spilled_sort(row_li: Vec<DataRow>) -> SpillSortOutcome {
     state.target_byte = WATCH_INDEX_BYTE;
     state.hit_cnt = 0;
   });
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let result = rt.block_on(Box::pin(async {
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

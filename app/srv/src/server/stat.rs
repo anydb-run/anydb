@@ -9,15 +9,12 @@
 use core::{cell::RefCell, time::Duration};
 use std::rc::Rc;
 
-use anydb::RuntimeMetric;
-use anydb_net::{CoreStat as ServerStat, Shutdown};
-use hio::{
-  Either,
-  chan::{MAsyncTx, mpmc},
-  select,
-  time::{sleep, wall_clock_us},
-  try_spawn_local_in,
-};
+use anydb_net::Shutdown;
+use anydb_runtime::RuntimeMetric;
+use hio::{Either, select, try_spawn_local_in};
+use hio_chan::{MAsyncTx, mpmc};
+use hio_conn::CoreStat as ServerStat;
+use hio_exec::{sleep, wall_clock_us};
 
 use super::{hook::WakeTap, pg::sched::BACKGROUND_GROUP};
 use crate::admin::CoreStatReport;

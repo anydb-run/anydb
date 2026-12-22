@@ -11,7 +11,7 @@ use core::{
 };
 
 use anydb_base::{OidMap, OwnedDatum, SQLSTATE_INTERNAL_ERROR, SqlType};
-use anydb_plugin_spi::{PluginAbort, PluginErr, PluginHost, PluginSqlResult};
+use anydb_engine_spi::{PluginAbort, PluginErr, PluginHost, PluginSqlResult};
 
 use crate::{
   abi_type::{PgDatum, PgOid},

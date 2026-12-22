@@ -2,12 +2,11 @@
 
 use core::time::Duration;
 
-use anydb_net::{PID_NODE_SHIFT, TlsMode, pid_node_id};
+use anydb_net::{PID_NODE_SHIFT, pid_node_id};
 use anydb_pg_server::ServerCfg;
-use hio::{
-  Runtime,
-  time::{sleep, timeout},
-};
+use hio::Runtime;
+use hio_conn::TlsMode;
+use hio_exec::{sleep, timeout};
 
 use super::harness::{
   TestResult, Wire, connect, exec, on_test_stack, send_cancel, start_cluster, start_cluster_with,

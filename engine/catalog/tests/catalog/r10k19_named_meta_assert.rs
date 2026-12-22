@@ -8,16 +8,13 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject, MetaObjectKey,
   db_name_key, meta_name_key,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> TestResult<Catalog<MockTiKvClient>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &MockKvCluster) -> TestResult<Catalog<ScopedMemKvStore>> {
+  Ok(Catalog::new(cluster.scoped_by_name("anydb")?)?)
 }
 
 fn database_meta(db_id: DatabaseId, name: &str) -> DatabaseMeta {
@@ -73,7 +70,7 @@ fn object_meta(
 }
 
 async fn prepare_schema(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
@@ -92,7 +89,7 @@ async fn prepare_schema(
 #[test]
 fn r10k19_concurrent_database_create_same_name_has_one_winner() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
@@ -125,7 +122,7 @@ fn r10k19_concurrent_database_create_same_name_has_one_winner() -> TestResult {
 #[test]
 fn r10k19_seeded_database_public_name_key_resists_duplicate_schema() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
@@ -193,7 +190,7 @@ fn r10k19_seeded_database_public_name_key_resists_duplicate_schema() -> TestResu
 #[test]
 fn r10k19_concurrent_schema_create_same_name_has_one_winner() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
@@ -251,7 +248,7 @@ fn r10k19_concurrent_schema_create_same_name_has_one_winner() -> TestResult {
 #[test]
 fn r10k19_concurrent_schema_rename_same_target_has_one_winner() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
@@ -350,7 +347,7 @@ fn r10k19_concurrent_schema_rename_same_target_has_one_winner() -> TestResult {
 #[test]
 fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org_id = OrgId::new(1);
@@ -482,7 +479,7 @@ fn r10k19_named_meta_writes_reject_collision_and_keep_old_name_on_failed_rename(
 #[test]
 fn r10k19_concurrent_schema_drop_and_view_move_keep_name_and_rows_consistent() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
@@ -571,7 +568,7 @@ fn r10k19_concurrent_schema_drop_and_view_move_keep_name_and_rows_consistent() -
 #[test]
 fn r10k19_db_named_move_requires_existing_name_and_survives_concurrent_delete() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();

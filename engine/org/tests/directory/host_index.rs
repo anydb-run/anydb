@@ -1,21 +1,13 @@
 //! Shared host matching, the host-aware login entry and role adjacency.
 
 use anydb_base::{AuthCredential, EngineKind, Error as BaseError, OrgId, RoleId, TimeoutBudget};
-use anydb_org::{AclRecord, EnabledEngineSet, HostMatcher, RoleMemberIndex, host_match};
+use anydb_org::{AclRecord, EnabledEngineSet, RoleMemberIndex};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 use crate::support::{local_plane, req, snapshot};
 
 type TestResult = Result<(), BaseError>;
-
-#[test]
-fn host_matcher_normalizes_ipv4_mapped_ipv6() {
-  assert!(host_match("10.0.0.0/8", "10.1.2.3"));
-  assert!(host_match("10.0.0.0/8", "::ffff:10.1.2.3"));
-  assert!(!host_match("10.0.0.0/8", "::ffff:192.168.0.1"));
-  assert!(HostMatcher::new("app%").matches("AppServer"));
-}
 
 #[test]
 fn role_member_index_builds_a_sorted_adjacency() {

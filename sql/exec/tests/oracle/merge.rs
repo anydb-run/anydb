@@ -7,18 +7,21 @@ use std::{error, rc::Rc};
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
-use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta, TxIdAllocator};
+use anydb_catalog::{
+  ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta, TxIdAllocator,
+};
 use anydb_exec::{
   DataRow, ExecContext, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PhysExec, Predicate,
   ReturningSpec, ScalarExpr, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID, SystemColumn};
 use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 use hipstr::LocalHipStr;
 
 use crate::support::pull;
@@ -65,13 +68,8 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(LocalHipStr::from(String::from(value)))
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -94,7 +92,7 @@ fn when_li(delete_where: Predicate) -> Vec<MergeWhen> {
 /// Runs one matched merge that sets `NAME` to `"z"` and then applies
 /// `delete_where` to the updated row.
 async fn run_merge(delete_where: Predicate) -> Result<Option<DataRow>, Box<dyn error::Error>> {
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let mut txn = begin(&cluster).await?;
   let store = TableStore::new(table_meta(), ColId::new(1))?;
   store.insert(
@@ -128,7 +126,7 @@ async fn run_merge(delete_where: Predicate) -> Result<Option<DataRow>, Box<dyn e
   .with_when_li(when_li(delete_where));
   let mut exec = PhysExec::Merge(Box::new(exec));
   let mut ctx =
-    ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let _ = pull(&mut exec, &mut ctx).await?;
   let read_store = TableStore::new(table_meta(), ColId::new(1))?;
   let mut txn = txn.lock().await;
@@ -175,10 +173,10 @@ fn a_null_post_update_predicate_keeps_the_update() -> TestResult {
 fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut seed_txn = begin(&cluster).await?;
     let alloc = Rc::new(TxIdAllocator::new(
-      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+      cluster.scoped_by_name("anydb")?,
       OFFLINE_ORG_ID.get(),
       OFFLINE_DB_ID.get(),
     ));
@@ -230,7 +228,7 @@ fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult 
     });
     let mut exec = PhysExec::Merge(Box::new(bare));
     let mut ctx =
-      ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut bare_row_li = Vec::new();
     while let Some(chunk) = pull(&mut exec, &mut ctx).await? {
       bare_row_li.extend(chunk.row_iter());
@@ -288,7 +286,7 @@ fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult 
     });
     let mut exec2 = PhysExec::Merge(Box::new(old_new));
     let mut ctx2 =
-      ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<OracleDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let mut on_row_li = Vec::new();
     while let Some(chunk) = pull(&mut exec2, &mut ctx2).await? {
       on_row_li.extend(chunk.row_iter());

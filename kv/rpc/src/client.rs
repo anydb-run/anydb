@@ -6,12 +6,12 @@ use std::{
   time::Duration,
 };
 
-use anydb_cluster_hash::NodeId;
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteResult};
 use anydb_cluster_topo::TopoDelta;
 use hio_rpc::{RpcClient, RpcErr};
 use hio_trait::UdpDriver;
 use ihash::{HashMap, HashMapExt};
+use memento_hash::NodeId;
 
 use crate::{
   proto::{

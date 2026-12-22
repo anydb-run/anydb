@@ -3,9 +3,8 @@
 use std::error;
 
 use anydb_base::{EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_org::{ConnLeaseScope, ConnLeaseStore, TiKvOrgStore};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_org::{ConnLeaseScope, ConnLeaseStore, OrgStore};
 use hio::MockRuntime;
 
 use crate::support::{
@@ -16,8 +15,8 @@ use crate::support::{
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Builds one store over a shared mock cluster.
-fn store_of(cluster: &MockCluster, codec: &KeyspaceCodec) -> TiKvOrgStore<MockTiKvClient> {
-  TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()))
+fn store_of(cluster: &MockKvCluster) -> Result<OrgStore<ScopedMemKvStore>, Box<dyn error::Error>> {
+  Ok(OrgStore::new(cluster.scoped_by_name("anydb")?))
 }
 
 fn node(id: u64) -> NodeId {
@@ -32,11 +31,10 @@ fn owner(tag: u8) -> LeaseOwnerId {
 fn r9k15f_renew_shrinks_slice_to_lowered_org_cap() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let first = store_of(&cluster, &codec);
-    let second = store_of(&cluster, &codec);
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let first = store_of(&cluster)?;
+    let second = store_of(&cluster)?;
     let scope = ConnLeaseScope::Org {
       org_id: OrgId::new(7),
     };
@@ -85,11 +83,10 @@ fn r9k15f_renew_shrinks_slice_to_lowered_org_cap() -> TestResult {
 fn r9k15f_renew_keeps_grant_when_cap_is_unchanged() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let first = store_of(&cluster, &codec);
-    let second = store_of(&cluster, &codec);
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let first = store_of(&cluster)?;
+    let second = store_of(&cluster)?;
     let scope = ConnLeaseScope::Engine {
       org_id: OrgId::new(7),
       engine: EngineKind::Pg,

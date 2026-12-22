@@ -6,7 +6,7 @@ use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode};
 use anydb_sql_ir::JoinKind;
 
-use super::visit_children;
+use super::normalize::visit_children;
 use crate::{
   ir::{ExprTy, PlanId, PlanIr, PlanNode, Slot},
   opt::{keyrange::is_lossless_widening_cast, splitter::visit_expr},

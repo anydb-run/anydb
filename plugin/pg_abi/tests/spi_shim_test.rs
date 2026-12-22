@@ -3,10 +3,11 @@
 use std::borrow::Cow;
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
-use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
-use anydb_plugin_spi::{
-  PluginHost, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
+use anydb_engine_spi::{
+  PluginHost, PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
 };
+use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
+use anydb_plugin_spi::PluginRegistry;
 
 /// `SPI_execute` SELECT success status (`SPI_OK_SELECT`).
 const SPI_OK_SELECT: i32 = 5;
@@ -47,7 +48,7 @@ impl PluginHost for SpiHost {
   }
 }
 
-fn fixture_status() -> anydb_plugin_spi::PluginFuncDef {
+fn fixture_status() -> anydb_engine_spi::PluginFuncDef {
   let so_path = PgAbiHost::fixture_so_path().expect("compiled C fixture must be available");
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(so_path.parent().expect("fixture parent directory"));

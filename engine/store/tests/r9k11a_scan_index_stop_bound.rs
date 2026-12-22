@@ -4,7 +4,7 @@ use std::error::Error;
 use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{SqlTxnCfg, TableStore};
 use anydb_tuple::{KeyDatum, encode_key};
 use hio::MockRuntime;
@@ -30,7 +30,7 @@ fn idx_bound(store: &TableStore, index: &IndexMeta, name: &str) -> Result<Vec<u8
 fn r9k11a_scan_index_honors_bounds_forward_reverse_and_empty() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),

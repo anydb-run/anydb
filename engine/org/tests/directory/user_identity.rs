@@ -4,13 +4,13 @@ use std::error;
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
-  TimeoutBudget, Tso, UserId,
+  TimeoutBudget, UserId,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
-  DbEngine, DbInstall, DbRequest, EngineAllocation, Error, InstallFuture, OrgInvalidation,
-  OrgPlane, Result as OrgResult, TiKvOrgStore,
+  AuthLookup, DbEngine, DbInstall, DbRequest, EngineAllocation, Error, InstallFuture,
+  OrgInvalidation, OrgPlane, OrgStore, Result as OrgResult,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -43,11 +43,11 @@ impl DbEngine for Engine {
 }
 
 async fn resolve_login(
-  plane: &OrgPlane<TiKvOrgStore<MockTiKvClient>, TiKvOrgStore<MockTiKvClient>>,
+  plane: &OrgPlane<OrgStore<ScopedMemKvStore>, OrgStore<ScopedMemKvStore>>,
   engine: EngineKind,
   role_name: &str,
   database_name: &str,
-) -> Result<anydb_org::AuthLookup, BaseError> {
+) -> Result<AuthLookup, BaseError> {
   let abort = AbortSource::new();
   let token = abort.token();
   plane
@@ -63,9 +63,9 @@ async fn resolve_login(
 fn explicit_binding_is_scoped_and_shared_by_sessions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let budget = TimeoutBudget::empty();
     let snapshot = login_snapshot();
     let org = snapshot.meta.org_id;
@@ -85,12 +85,10 @@ fn explicit_binding_is_scoped_and_shared_by_sessions() -> TestResult {
     assert_eq!(unbound.identity.user_id, None);
 
     let (alice, _) = store.create_user(org, "alice", None, budget).await?;
-    assert!(
-      store
-        .bind_login(org, alice.user_id, EngineKind::Pg, RoleId::new(3), budget)
-        .await?
-        .is_some()
-    );
+    let bind_ts = store
+      .bind_login(org, alice.user_id, EngineKind::Pg, RoleId::new(3), budget)
+      .await?
+      .expect("bind commit");
     // Replaying the same binding is a no-op.
     assert_eq!(
       store
@@ -105,7 +103,7 @@ fn explicit_binding_is_scoped_and_shared_by_sessions() -> TestResult {
     assert_eq!(lookup.role_li[0].user_id, Some(alice.user_id));
     assert_eq!(lookup.user_li.len(), 1);
     assert_eq!(lookup.user_li[0].user_id, alice.user_id);
-    plane.apply_invalidation(OrgInvalidation::org(org, Tso::new(1_000_000)));
+    plane.apply_invalidation(OrgInvalidation::org(org, bind_ts));
 
     // Two independent authenticated sessions of the same login role observe
     // the same stable user id.
@@ -147,9 +145,9 @@ fn explicit_binding_is_scoped_and_shared_by_sessions() -> TestResult {
 fn disabling_one_user_is_isolated_and_org_suspension_is_not_copied() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let budget = TimeoutBudget::empty();
     let org = store.ensure_bound_org(2, 42, budget).await?;
     store
@@ -300,9 +298,9 @@ fn disabling_one_user_is_isolated_and_org_suspension_is_not_copied() -> TestResu
 fn grants_and_dedicated_defaults_gate_named_databases() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let budget = TimeoutBudget::empty();
     let org = store.ensure_bound_org(2, 42, budget).await?;
     let vk = Engine(EngineKind::Valkey);
@@ -480,9 +478,9 @@ fn grants_and_dedicated_defaults_gate_named_databases() -> TestResult {
 fn delete_requires_transfer_and_never_reuses_user_ids() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let budget = TimeoutBudget::empty();
     let org = store.ensure_bound_org(2, 42, budget).await?;
     let vk = Engine(EngineKind::Valkey);

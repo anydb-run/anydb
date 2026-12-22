@@ -5,7 +5,7 @@ impl AggState {
   ///
   /// `SUM` keeps an exact integer or decimal total and only narrows to the
   /// declared column type, so `int8` sums never lose precision through `f64`.
-  pub(crate) fn finalize_typed<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) fn finalize_typed<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     func: AggFunc,
     ty: SqlType,
@@ -179,7 +179,7 @@ impl AggState {
     self.finalize(func, order_li, ctx)
   }
 
-  pub(crate) fn finalize<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) fn finalize<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     func: AggFunc,
     order_li: &[AggOrderKey],
@@ -354,7 +354,7 @@ impl AggState {
 /// A `NULL` fraction yields `NULL` without a type error. A non-null fraction
 /// must lie in `[0, 1]`; that check already ran when the fraction was fed to
 /// every input row and when an empty group was initialized.
-fn percentile_value<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn percentile_value<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   func: AggFunc,
   fraction: Option<f64>,
   item_li: &[OwnedDatum],
@@ -514,7 +514,7 @@ impl<T> OrderedItem for (T, Vec<OwnedDatum>, Option<String>) {
 }
 
 /// Returns accumulated items in aggregate-local `ORDER BY` order.
-fn ordered_ref_li<'a, T: OrderedItem, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn ordered_ref_li<'a, T: OrderedItem, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   item_li: &'a VecDeque<T>,
   order_li: &[AggOrderKey],
   ctx: &ExecContext<D, P, B>,

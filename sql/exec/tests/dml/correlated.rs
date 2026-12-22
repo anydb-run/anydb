@@ -24,7 +24,7 @@ fn subquery_expr(shared: &SubqueryCell) -> ScalarExpr {
 fn outer_name_correlated(
   outer: &OuterRowCell,
   shared: &SubqueryCell,
-) -> DmlCorrelatedSubquery<MockTiKvClient> {
+) -> DmlCorrelatedSubquery<ScopedMemKvStore> {
   let mut plan = PlanIr::default();
   let outer_slot = plan
     .push_slot(Slot::OuterRef(OuterRef {
@@ -72,7 +72,7 @@ fn outer_name_correlated(
 fn update_correlated_subquery_reads_the_locked_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alice", 0).await?;
@@ -102,7 +102,7 @@ fn update_correlated_subquery_reads_the_locked_row() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
@@ -121,7 +121,7 @@ fn update_correlated_subquery_reads_the_locked_row() -> TestResult {
 fn delete_correlated_subquery_filters_the_locked_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alice", 0).await?;
@@ -153,7 +153,7 @@ fn delete_correlated_subquery_filters_the_locked_row() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
@@ -174,7 +174,7 @@ fn delete_correlated_subquery_filters_the_locked_row() -> TestResult {
 fn insert_correlated_subquery_runs_before_with_check() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let outer = OuterRowCell::default();
     let shared = SubqueryCell::default();
@@ -215,7 +215,7 @@ fn insert_correlated_subquery_runs_before_with_check() -> TestResult {
 struct CorrelatedDmlLeaf {
   plan: PlanIr,
   meta: TableMeta,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   input_ty: Vec<SqlType>,
   input_row_li: Vec<DataRow>,
 }
@@ -233,12 +233,12 @@ impl CorrelatedDmlLeaf {
   }
 }
 
-impl LeafBuilder<MockTiKvClient> for CorrelatedDmlLeaf {
+impl LeafBuilder<ScopedMemKvStore> for CorrelatedDmlLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     _id: PlanId,
-  ) -> ExecResult<Option<Box<PhysExec<MockTiKvClient>>>> {
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     Ok(None)
   }
 
@@ -246,8 +246,8 @@ impl LeafBuilder<MockTiKvClient> for CorrelatedDmlLeaf {
     &mut self,
     plan: &PlanRef<'_>,
     id: PlanId,
-    ctx: LeafBuildCtx<'_, MockTiKvClient>,
-  ) -> ExecResult<Option<Box<PhysExec<MockTiKvClient>>>> {
+    ctx: LeafBuildCtx<'_, ScopedMemKvStore>,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Update(node)) = plan.node(id) else {
       return Ok(None);
     };
@@ -344,7 +344,7 @@ fn update_plan(
 fn compiled_update_evaluates_an_in_subquery_per_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "a", 10).await?;
@@ -391,9 +391,9 @@ fn compiled_update_evaluates_an_in_subquery_per_row() -> TestResult {
       input_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       input_row_li: vec![vec![int(1), text("a"), int(10)]],
     }));
-    let mut exec = compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
+    let mut exec = compile_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -411,7 +411,7 @@ fn compiled_update_evaluates_an_in_subquery_per_row() -> TestResult {
 fn compiled_update_evaluates_an_outer_ref_subquery_per_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "a", 10).await?;
@@ -461,9 +461,9 @@ fn compiled_update_evaluates_an_outer_ref_subquery_per_row() -> TestResult {
       input_ty: vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       input_row_li: vec![vec![int(1), text("a"), int(10)]],
     }));
-    let mut exec = compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, leaf)?;
+    let mut exec = compile_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;
     let mut guard = txn.lock().await;
@@ -481,7 +481,7 @@ fn compiled_update_evaluates_an_outer_ref_subquery_per_row() -> TestResult {
 fn merge_correlated_subquery_reads_the_locked_target() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -530,7 +530,7 @@ fn merge_correlated_subquery_reads_the_locked_target() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read = TableStore::new(table_meta(), ColId::new(1))?;

@@ -10,14 +10,14 @@ use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget,
   TimeoutCeiling,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
   DbCleanupBatch, DbEngine, DbInstall, DbRename, DbRequest, DbResourceState, DbResourceVisibility,
   DbRetireSpi, DbRetireTarget, EnabledEngineSet, EngineBootstrapReq, Error, InstallFuture, OrgRole,
-  Result as OrgResult, TiKvOrgStore, bootstrap_default_engine, seed_org_id,
+  OrgStore, Result as OrgResult, bootstrap_default_engine, seed_org_id,
   unregister_db_retire_hook,
 };
-use hio::MockRuntime;
+use hio::{MockRuntime, join};
 
 mod billing;
 mod retire;
@@ -140,17 +140,13 @@ impl Drop for RetireGuard {
 }
 
 fn open_store(
-  cluster: &MockCluster,
-) -> Result<TiKvOrgStore<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(TiKvOrgStore::new(MockTiKvClient::new(
-    cluster.clone(),
-    codec,
-  )))
+  cluster: &MockKvCluster,
+) -> Result<OrgStore<ScopedMemKvStore>, Box<dyn error::Error>> {
+  Ok(OrgStore::new(cluster.scoped_by_name("anydb")?))
 }
 
 async fn bind_only_pg(
-  store: &TiKvOrgStore<MockTiKvClient>,
+  store: &OrgStore<ScopedMemKvStore>,
   source: u64,
   binding: u64,
   budget: TimeoutBudget,
@@ -167,7 +163,7 @@ async fn bind_only_pg(
 fn org_binding_is_unique_and_removed_with_the_org() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let old = store.ensure_bound_org(1, 7, budget).await?;
@@ -203,7 +199,7 @@ fn org_binding_is_unique_and_removed_with_the_org() -> TestResult {
 fn bootstrap_creates_only_the_system_org_and_ordinary_identity_is_stable() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let req = EngineBootstrapReq {
@@ -272,7 +268,7 @@ fn bootstrap_creates_only_the_system_org_and_ordinary_identity_is_stable() -> Te
 fn listing_distinguishes_unpublished_from_unavailable() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -428,7 +424,7 @@ fn listing_distinguishes_unpublished_from_unavailable() -> TestResult {
 fn rename_swaps_unique_index_and_keeps_old_ticket_on_the_same_resource() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -591,7 +587,7 @@ fn rename_swaps_unique_index_and_keeps_old_ticket_on_the_same_resource() -> Test
 fn concurrent_rename_and_create_have_only_one_winner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
@@ -608,7 +604,7 @@ fn concurrent_rename_and_create_have_only_one_winner() -> TestResult {
     let db_id = original.resource.db_id;
     let generation = original.resource.reservation.token;
     let req2 = DbRequest { ticket: 2, ..req1 };
-    let (rename_res, create_res) = hio::join(
+    let (rename_res, create_res) = join(
       store.rename_db(
         DbRename {
           org_id: org,

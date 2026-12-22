@@ -7,7 +7,8 @@ use anydb_net::{
   CANCEL_INBOX_CAP, CANCEL_KEY_LEN, CancelHub, CancelPort, CancelRegistry, CancelReq, Shutdown,
   derive_cancel_secret, serve_cancel,
 };
-use hio::{signal::SignalError, spawn_local, time::timeout, yield_now};
+use hio::{signal::SignalError, spawn_local, yield_now};
+use hio_exec::timeout;
 
 #[ctor::ctor(unsafe)]
 fn init() {

@@ -8,7 +8,7 @@ use core::{
 use std::collections::VecDeque;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{FrameExclusion, FrameUnit, NullOrder, SortDir};
@@ -39,7 +39,7 @@ struct FrameScan<'a, 'b> {
 }
 
 impl FrameScan<'_, '_> {
-  fn tick<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  fn tick<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &ExecContext<D, P, B>,
   ) -> Result<()> {

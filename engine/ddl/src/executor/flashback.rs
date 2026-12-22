@@ -3,26 +3,28 @@
 use core::{cmp::Ordering, mem::take};
 use std::time::Instant;
 
-use anydb_base::{KeyRange, KeyspaceSlot, LeaseOwnerId, TimeoutBudget, TimeoutKind, Tso};
+use anydb_base::{KeyRange as BaseKeyRange, KeyspaceSlot, LeaseOwnerId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{
-  Catalog, LeaseOwnerKind, TableLockAcquire, TableLockHolderId, TableLockScope, TableMeta,
-  autoid_table_end, autoid_table_prefix, obj_key,
+  Catalog, CatalogMutation, LeaseOwnerKind, TableLockAcquire, TableLockHolderId, TableLockScope,
+  TableMeta, autoid_table_end, autoid_table_prefix, obj_key,
 };
-use anydb_cdc::{SafePointLease, SafePointRegistration};
-use anydb_kv::{GcBound, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_cdc::SafePointRegistration;
+use anydb_kv_spi::{KeyRange, KvPair, KvStore, KvTxn, WriteCond};
 use anydb_store::{row_range, ssi_table_range};
 use hio::maybe_yield;
 use hio_sync::AbortToken;
+use hlc_clock::HlcTs;
 use log::warn;
 
 use super::{
-  DdlCall, DdlExecutor, FLASHBACK_COMMIT_BATCH, FLASHBACK_SCAN_PAGE, FlashbackOutcome,
-  index_range_li, validate_table,
+  BackfillRange, DdlCall, DdlExecutor, FLASHBACK_COMMIT_BATCH, FLASHBACK_SCAN_PAGE,
+  FlashbackOutcome, index_range_li, read_table_at, validate_column_li, validate_table,
 };
 use crate::{
-  error::{Error, Result},
-  job::commit_mutation_li_at,
+  error::{
+    Error, Result, budget_deadline, commit_ddl_txn_mutations, hlc_to_tso_u64, tso_to_hlc_u64,
+  },
+  gc::SafePointPlane,
 };
 
 /// Seconds a flashback barrier pins the GC safe point below its target.
@@ -35,31 +37,91 @@ const FLASHBACK_TABLE_LOCK_MODE: u8 = 7;
 const FLASHBACK_TABLE_LOCK_HOLDER: u64 = 0;
 
 /// GC barriers pinning both the data keyspace and the control-plane keyspace.
-///
-/// A shared table's rows and `SYS_AUTOID` counter live in different keyspaces,
-/// so the flashback must pin both safe points for the whole diff and release
-/// both on every exit path.
-struct SharedFlashbackBarrier<'a, P: GcPd> {
-  data: SafePointLease<'a, P>,
-  sys: Option<SafePointLease<'a, P>>,
+struct SharedFlashbackBarrier<'a, P: SafePointPlane> {
+  safe_point: &'a P,
+  keyspace_id: u32,
+  data_reg: SafePointRegistration,
+  sys: Option<(u32, SafePointRegistration)>,
+  target_ts: u64,
+  last_renew: Instant,
+  data_armed: bool,
+  sys_armed: bool,
 }
 
-impl<P: GcPd> SharedFlashbackBarrier<'_, P> {
+impl<P: SafePointPlane> SharedFlashbackBarrier<'_, P> {
   /// Renews every held barrier once its renewal interval elapses.
-  async fn renew_if_due(&mut self) -> Result<()> {
-    self.data.renew_if_due().await?;
-    if let Some(sys) = &mut self.sys {
-      sys.renew_if_due().await?;
+  fn renew_if_due(&mut self) -> Result<()> {
+    if self.last_renew.elapsed().as_secs() < FLASHBACK_BARRIER_RENEW_SEC {
+      return Ok(());
     }
+    let now = Instant::now();
+    self.safe_point.set_barrier(
+      self.keyspace_id,
+      self.data_reg.service_id(),
+      self.target_ts,
+      FLASHBACK_BARRIER_TTL_SEC,
+      now,
+    )?;
+    if let Some((sys_ks, sys_reg)) = &self.sys {
+      self.safe_point.set_barrier(
+        *sys_ks,
+        sys_reg.service_id(),
+        self.target_ts,
+        FLASHBACK_BARRIER_TTL_SEC,
+        now,
+      )?;
+    }
+    self.last_renew = now;
     Ok(())
+  }
+
+  /// Releases all armed barriers and returns the first error if any fails.
+  fn release(mut self) -> Result<()> {
+    let now = Instant::now();
+    let data_res =
+      self
+        .safe_point
+        .delete_barrier(self.keyspace_id, self.data_reg.service_id(), now);
+    self.data_armed = data_res.is_err();
+    let sys_res = match &self.sys {
+      Some((sys_ks, sys_reg)) => {
+        let res = self
+          .safe_point
+          .delete_barrier(*sys_ks, sys_reg.service_id(), now);
+        self.sys_armed = res.is_err();
+        res.map(|_| ())
+      }
+      None => Ok(()),
+    };
+    data_res?;
+    sys_res
   }
 }
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<P: SafePointPlane> Drop for SharedFlashbackBarrier<'_, P> {
+  fn drop(&mut self) {
+    if self.data_armed {
+      warn!(
+        "flashback data barrier {} was dropped before release",
+        self.data_reg.service_id()
+      );
+    }
+    if self.sys_armed
+      && let Some((_, sys_reg)) = &self.sys
+    {
+      warn!(
+        "flashback sys barrier {} was dropped before release",
+        sys_reg.service_id()
+      );
+    }
+  }
+}
+
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Restores one table with a bounded transactional diff.
   ///
   /// An exclusive durable table lock fences concurrent DML while the diff
-  /// runs, and a unique per-call PD GC barrier pins the transaction safe point
+  /// runs, and a unique per-call GC barrier pins the transaction safe point
   /// at `target_ts`; the state is re-read to prove the barrier took effect
   /// before any history is touched. The descriptor row is locked in every
   /// batch, so a concurrent DDL conflicts instead of tearing the restored
@@ -67,9 +129,9 @@ impl<B: KvClient> DdlExecutor<B> {
   /// transaction. `lock_owner` must be a node-owned identity encoded with
   /// `advisory_owner_raw` so a dead node's lock can be reclaimed once its node
   /// lease expires.
-  pub async fn flashback_shared<P: GcPd>(
+  pub async fn flashback_shared<P: SafePointPlane>(
     &self,
-    pd: &P,
+    safe_point: &P,
     meta: &TableMeta,
     target_ts: u64,
     lock_owner: LeaseOwnerId,
@@ -77,7 +139,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<FlashbackOutcome> {
     let DdlCall { budget, abort } = call;
     validate_table(meta)?;
-    super::validate_column_li(meta)?;
+    validate_column_li(meta)?;
     if target_ts == 0 {
       return Err(Error::FlashbackRejected(
         "target timestamp must be non-zero",
@@ -89,7 +151,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let lock =
       SharedTableLock::acquire(self.backend().clone(), meta, lock_owner, budget, abort).await?;
     let result = self
-      .run_shared_flashback(pd, meta, target_ts, budget, abort)
+      .run_shared_flashback(safe_point, meta, target_ts, budget, abort)
       .await;
     // Release with an unbounded budget so a cancelled statement cannot leave
     // the durable lock behind.
@@ -107,25 +169,29 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Runs the barrier and diff while the shared table lock is held.
-  async fn run_shared_flashback<P: GcPd>(
+  async fn run_shared_flashback<P: SafePointPlane>(
     &self,
-    pd: &P,
+    safe_point: &P,
     meta: &TableMeta,
     target_ts: u64,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<FlashbackOutcome> {
-    let current_ts = self.backend().tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let probe = self.backend().begin(deadline).await?;
+    let current_ts = hlc_to_tso_u64(probe.start_ts());
+    let _ = probe.rollback().await;
+    let current_ts = current_ts?;
     if target_ts >= current_ts {
       return Err(Error::FlashbackRejected(
         "target timestamp is not in the past",
       ));
     }
-    let keyspace_id = self.backend().keyspace().id().get();
-    let sys_keyspace_id = self.sys_backend().keyspace().id().get();
-    for keyspace in [keyspace_id, sys_keyspace_id] {
-      let state = pd.get_gc_state(keyspace).await?;
-      if target_ts < GcBound::from_state(&state).min() {
+    let keyspace_id = self.keyspace().id().get();
+    let sys_keyspace_id = self.sys_keyspace().id().get();
+    for ks in [keyspace_id, sys_keyspace_id] {
+      let bound = safe_point.gc_bound(ks)?;
+      if target_ts < bound.min() {
         return Err(Error::FlashbackRejected(
           "target timestamp is below the GC safe point",
         ));
@@ -134,65 +200,63 @@ impl<B: KvClient> DdlExecutor<B> {
     // A task identifier makes the barrier unique per call, so two concurrent
     // flashbacks never overwrite each other's protected timestamp.
     let nonce = self.next_task_id(current_ts, budget).await?;
-    let registration =
-      SafePointRegistration::new(self.backend().keyspace(), KeyspaceSlot::Sys, 0, nonce);
-    registration
-      .arm(pd, Tso::new(target_ts), FLASHBACK_BARRIER_TTL_SEC)
-      .await?;
-    let sys_registration = (sys_keyspace_id != keyspace_id).then(|| {
-      SafePointRegistration::new(self.sys_backend().keyspace(), KeyspaceSlot::Sys, 0, nonce)
+    let now = Instant::now();
+    let data_reg = SafePointRegistration::new(self.keyspace(), KeyspaceSlot::Sys, 0, nonce);
+    safe_point.set_barrier(
+      keyspace_id,
+      data_reg.service_id(),
+      target_ts,
+      FLASHBACK_BARRIER_TTL_SEC,
+      now,
+    )?;
+    let sys = (sys_keyspace_id != keyspace_id).then(|| {
+      (
+        sys_keyspace_id,
+        SafePointRegistration::new(self.sys_keyspace(), KeyspaceSlot::Sys, 0, nonce),
+      )
     });
-    if let Some(sys) = &sys_registration
-      && let Err(err) = sys
-        .arm(pd, Tso::new(target_ts), FLASHBACK_BARRIER_TTL_SEC)
-        .await
+    if let Some((sys_ks, sys_reg)) = &sys
+      && let Err(err) = safe_point.set_barrier(
+        *sys_ks,
+        sys_reg.service_id(),
+        target_ts,
+        FLASHBACK_BARRIER_TTL_SEC,
+        now,
+      )
     {
-      if let Err(release_err) = registration.release(pd).await {
+      if let Err(release_err) =
+        safe_point.delete_barrier(keyspace_id, data_reg.service_id(), now)
+      {
         warn!("flashback data barrier released after sys arm failure: {release_err}");
       }
-      return Err(Error::Cdc(Box::new(err)));
+      return Err(err);
     }
+    let mut barrier = SharedFlashbackBarrier {
+      safe_point,
+      keyspace_id,
+      data_reg,
+      sys,
+      target_ts,
+      last_renew: now,
+      data_armed: true,
+      sys_armed: sys_keyspace_id != keyspace_id,
+    };
     let mut pin_ok = true;
-    for keyspace in [keyspace_id, sys_keyspace_id] {
-      let protected = pd.get_gc_state(keyspace).await?;
-      if protected.txn_safe_point > target_ts || GcBound::from_state(&protected).min() > target_ts {
+    for ks in [keyspace_id, sys_keyspace_id] {
+      let protected = safe_point.gc_bound(ks)?;
+      if protected.txn_safe_point > target_ts || protected.min() > target_ts {
         pin_ok = false;
         break;
       }
     }
     if !pin_ok {
-      if let Err(err) = registration.release(pd).await {
+      if let Err(err) = barrier.release() {
         warn!("flashback barrier released without pinning the safe point: {err}");
-      }
-      if let Some(sys) = &sys_registration
-        && let Err(err) = sys.release(pd).await
-      {
-        warn!("flashback sys barrier released without pinning the safe point: {err}");
       }
       return Err(Error::FlashbackRejected(
         "gc barrier did not pin the transaction safe point",
       ));
     }
-    let release = registration.clone();
-    let sys_release = sys_registration.clone();
-    let mut barrier = SharedFlashbackBarrier {
-      data: SafePointLease::new(
-        registration,
-        pd,
-        Tso::new(target_ts),
-        FLASHBACK_BARRIER_TTL_SEC,
-        FLASHBACK_BARRIER_RENEW_SEC,
-      ),
-      sys: sys_registration.map(|sys| {
-        SafePointLease::new(
-          sys,
-          pd,
-          Tso::new(target_ts),
-          FLASHBACK_BARRIER_TTL_SEC,
-          FLASHBACK_BARRIER_RENEW_SEC,
-        )
-      }),
-    };
     let result = self
       .apply_shared_diff(
         &mut barrier,
@@ -207,23 +271,16 @@ impl<B: KvClient> DdlExecutor<B> {
       .await;
     // A barrier that cannot be released keeps the safe point pinned, so the
     // failure is reported instead of being swallowed by the diff result.
-    let release_result = release.release(pd).await;
-    let sys_release_result = match sys_release {
-      Some(sys) => Some(sys.release(pd).await),
-      None => None,
-    };
-    let release_err = release_result
-      .err()
-      .or_else(|| sys_release_result.and_then(|res| res.err()));
-    match (result, release_err) {
-      (Ok(outcome), None) => Ok(outcome),
-      (Ok(_), Some(err)) => Err(Error::Cdc(Box::new(err))),
+    let release_result = barrier.release();
+    match (result, release_result) {
+      (Ok(outcome), Ok(())) => Ok(outcome),
+      (Ok(_), Err(err)) => Err(err),
       (Err(err), _) => Err(err),
     }
   }
 
   /// Streams the row and index diffs and commits them in bounded batches.
-  async fn apply_shared_diff<P: GcPd>(
+  async fn apply_shared_diff<P: SafePointPlane>(
     &self,
     barrier: &mut SharedFlashbackBarrier<'_, P>,
     ctx: SharedDiff<'_>,
@@ -235,15 +292,17 @@ impl<B: KvClient> DdlExecutor<B> {
       budget,
       abort,
     } = ctx;
+    let current_hlc = tso_to_hlc_u64(current_ts);
+    let target_hlc = tso_to_hlc_u64(target_ts);
     let (current, _) = self
-      .read_table(
+      .read_table_at(
         (
           meta.org_id.get(),
           meta.db_id.get(),
           meta.schema_id.get(),
           meta.table_id.get(),
         ),
-        current_ts,
+        Some(current_hlc),
         budget,
       )
       .await?
@@ -259,7 +318,7 @@ impl<B: KvClient> DdlExecutor<B> {
     // The diff rewrites rows under the current index layout, so the descriptor
     // at the target must match it. A table that did not exist yet at the target
     // has no layout to compare and restores into the current one.
-    if let Some((target_meta, ..)) = super::read_table_at(
+    if let Some((target_meta, ..)) = read_table_at(
       self.backend(),
       (
         meta.org_id.get(),
@@ -267,7 +326,7 @@ impl<B: KvClient> DdlExecutor<B> {
         meta.schema_id.get(),
         meta.table_id.get(),
       ),
-      target_ts,
+      Some(target_hlc),
       budget,
     )
     .await?
@@ -289,7 +348,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut range_li = vec![row_range(meta.phys_table_id)];
     range_li.extend(index_range_li(meta)?);
     range_li.push(ssi_table_range(meta.phys_table_id));
-    let autoid_range = KeyRange::new(
+    let autoid_range = BaseKeyRange::new(
       autoid_table_prefix(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
       autoid_table_end(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
     );
@@ -297,28 +356,12 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut deleted_n = 0;
     for range in &range_li {
       let span = range.to_kv_bounds();
-      for span in self.backfill_task_li_on(self.backend(), &span) {
-        barrier.renew_if_due().await?;
-        let (applied, deleted) = self
-          .diff_snapshot_chunked(&span, (target_ts, current_ts), &mut writer, abort, barrier)
-          .await?;
-        applied_n += applied;
-        deleted_n += deleted;
-      }
-    }
-    let data_commit_ts = writer.finish().await?;
-    // `SYS_AUTOID` lives in the control plane, so its restore uses the system
-    // backend while the table rows and indexes above use the data backend.
-    let autoid_span = autoid_range.to_kv_bounds();
-    let mut autoid_writer = DiffWriter::new_without_guard(self.sys_backend(), current_ts, budget);
-    let autoid_before = applied_n + deleted_n;
-    for span in self.backfill_task_li_on(self.sys_backend(), &autoid_span) {
-      barrier.renew_if_due().await?;
+      barrier.renew_if_due()?;
       let (applied, deleted) = self
         .diff_snapshot_chunked(
           &span,
-          (target_ts, current_ts),
-          &mut autoid_writer,
+          (target_hlc, current_hlc),
+          &mut writer,
           abort,
           barrier,
         )
@@ -326,6 +369,24 @@ impl<B: KvClient> DdlExecutor<B> {
       applied_n += applied;
       deleted_n += deleted;
     }
+    let data_commit_ts = writer.finish().await?;
+    // `SYS_AUTOID` lives in the control plane, so its restore uses the system
+    // backend while the table rows and indexes above use the data backend.
+    let autoid_span = autoid_range.to_kv_bounds();
+    let mut autoid_writer = DiffWriter::new_without_guard(self.sys_backend(), current_ts, budget);
+    let autoid_before = applied_n + deleted_n;
+    barrier.renew_if_due()?;
+    let (applied, deleted) = self
+      .diff_snapshot_chunked(
+        &autoid_span,
+        (target_hlc, current_hlc),
+        &mut autoid_writer,
+        abort,
+        barrier,
+      )
+      .await?;
+    applied_n += applied;
+    deleted_n += deleted;
     let autoid_commit_ts = autoid_writer.finish().await?;
     let commit_ts = if applied_n + deleted_n > autoid_before {
       data_commit_ts.max(autoid_commit_ts)
@@ -340,16 +401,16 @@ impl<B: KvClient> DdlExecutor<B> {
     })
   }
 
-  /// Streams one key range page-by-page at `target_ts` versus `current_ts`.
-  async fn diff_snapshot_chunked<P: GcPd>(
+  /// Streams one key range page-by-page at `target_hlc` versus `current_hlc`.
+  async fn diff_snapshot_chunked<P: SafePointPlane>(
     &self,
-    span: &super::BackfillRange,
-    ts_pair: (u64, u64),
+    span: &BackfillRange,
+    hlc_pair: (HlcTs, HlcTs),
     writer: &mut DiffWriter<'_, B>,
     abort: &AbortToken,
     barrier: &mut SharedFlashbackBarrier<'_, P>,
   ) -> Result<(usize, usize)> {
-    let (target_ts, current_ts) = ts_pair;
+    let (target_hlc, current_hlc) = hlc_pair;
     let (begin, end) = (span.0.as_slice(), span.1.as_slice());
     let mut cursor = begin.to_vec();
     let mut applied_n = 0;
@@ -361,13 +422,12 @@ impl<B: KvClient> DdlExecutor<B> {
       if let Some(kind) = writer.budget.expired_kind(Instant::now()) {
         return Err(Error::Timeout(kind));
       }
-      barrier.renew_if_due().await?;
+      barrier.renew_if_due()?;
       let stale_li = scan_at_limit(
         writer.backend,
         &cursor,
         end,
-        target_ts,
-        ReadMode::StaleRead,
+        target_hlc,
         writer.budget,
       )
       .await?;
@@ -375,8 +435,7 @@ impl<B: KvClient> DdlExecutor<B> {
         writer.backend,
         &cursor,
         end,
-        current_ts,
-        ReadMode::Leader,
+        current_hlc,
         writer.budget,
       )
       .await?;
@@ -386,47 +445,47 @@ impl<B: KvClient> DdlExecutor<B> {
       ) {
         (true, true) => stale_li
           .last()
-          .map(|(k, _)| k.clone())
-          .zip(current_li.last().map(|(k, _)| k.clone()))
+          .map(|p| p.key.clone())
+          .zip(current_li.last().map(|p| p.key.clone()))
           .map(|(a, b)| a.min(b)),
-        (true, false) => stale_li.last().map(|(k, _)| k.clone()),
-        (false, true) => current_li.last().map(|(k, _)| k.clone()),
+        (true, false) => stale_li.last().map(|p| p.key.clone()),
+        (false, true) => current_li.last().map(|p| p.key.clone()),
         (false, false) => None,
       };
       let mut s_idx = 0;
       let mut c_idx = 0;
       let in_page = |key: &[u8]| page_cap.as_ref().is_none_or(|cap| key <= cap.as_slice());
       while s_idx < stale_li.len() || c_idx < current_li.len() {
-        let s_entry = stale_li.get(s_idx).filter(|(k, _)| in_page(k));
-        let c_entry = current_li.get(c_idx).filter(|(k, _)| in_page(k));
+        let s_entry = stale_li.get(s_idx).filter(|p| in_page(&p.key));
+        let c_entry = current_li.get(c_idx).filter(|p| in_page(&p.key));
         match (s_entry, c_entry) {
-          (Some((sk, sv)), Some((ck, cv))) => match sk.cmp(ck) {
+          (Some(sp), Some(cp)) => match sp.key.cmp(&cp.key) {
             Ordering::Equal => {
-              if sv != cv {
-                writer.put(sk, sv);
+              if sp.val != cp.val {
+                writer.put(&sp.key, &sp.val);
                 applied_n += 1;
               }
               s_idx += 1;
               c_idx += 1;
             }
             Ordering::Less => {
-              writer.put(sk, sv);
+              writer.put(&sp.key, &sp.val);
               applied_n += 1;
               s_idx += 1;
             }
             Ordering::Greater => {
-              writer.delete(ck);
+              writer.delete(&cp.key);
               deleted_n += 1;
               c_idx += 1;
             }
           },
-          (Some((sk, sv)), None) => {
-            writer.put(sk, sv);
+          (Some(sp), None) => {
+            writer.put(&sp.key, &sp.val);
             applied_n += 1;
             s_idx += 1;
           }
-          (None, Some((ck, _))) => {
-            writer.delete(ck);
+          (None, Some(cp)) => {
+            writer.delete(&cp.key);
             deleted_n += 1;
             c_idx += 1;
           }
@@ -448,41 +507,34 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 }
 
-/// Scans at most [`FLASHBACK_SCAN_PAGE`] pairs in `[begin, end)` at `ts`.
-async fn scan_at_limit<B: KvClient>(
+/// Scans at most [`FLASHBACK_SCAN_PAGE`] pairs in `[begin, end)` at `read_ts`.
+async fn scan_at_limit<B: KvStore>(
   backend: &B,
   begin: &[u8],
   end: &[u8],
-  ts: u64,
-  mode: ReadMode,
+  read_ts: HlcTs,
   budget: TimeoutBudget,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+) -> Result<Vec<KvPair>> {
+  let deadline = budget_deadline(budget)?;
   Ok(
     backend
-      .scan(ScanReq {
-        begin: begin.to_vec(),
-        end: end.to_vec(),
-        limit: FLASHBACK_SCAN_PAGE,
-        ts,
-        mode,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: crate::INTERNAL_DDL_SOURCE,
-        budget,
-        now: Instant::now(),
-      })
+      .scan(
+        &KeyRange::forward(begin.to_vec(), end.to_vec(), FLASHBACK_SCAN_PAGE as usize),
+        Some(read_ts),
+        deadline,
+      )
       .await?,
   )
 }
 
 /// Exclusive durable table lock held for one shared flashback.
-struct SharedTableLock<B: KvClient> {
+struct SharedTableLock<B: KvStore> {
   catalog: Catalog<B>,
   scope: TableLockScope,
   holder: TableLockHolderId,
 }
 
-impl<B: KvClient> SharedTableLock<B> {
+impl<B: KvStore + Clone> SharedTableLock<B> {
   /// Acquires the access-exclusive table lock, waiting out conflicting DML.
   async fn acquire(
     backend: B,
@@ -550,16 +602,16 @@ struct SharedDiff<'a> {
 }
 
 /// Bounded writer that commits one flashback diff batch at a time.
-struct DiffWriter<'a, B: KvClient> {
+struct DiffWriter<'a, B: KvStore> {
   backend: &'a B,
   budget: TimeoutBudget,
   lock_key: Vec<u8>,
   expected_version: u64,
-  mutation_li: Vec<MutationEntry>,
+  mutation_li: Vec<CatalogMutation>,
   commit_ts: u64,
 }
 
-impl<'a, B: KvClient> DiffWriter<'a, B> {
+impl<'a, B: KvStore> DiffWriter<'a, B> {
   fn new(
     backend: &'a B,
     snapshot_ts: u64,
@@ -591,12 +643,12 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
 
   fn put(&mut self, key: &[u8], value: &[u8]) {
     self.prepare_batch();
-    self.mutation_li.push(MutationEntry::put(key, value));
+    self.mutation_li.push(CatalogMutation::put(key, value));
   }
 
   fn delete(&mut self, key: &[u8]) {
     self.prepare_batch();
-    self.mutation_li.push(MutationEntry::delete(key));
+    self.mutation_li.push(CatalogMutation::delete(key));
   }
 
   /// Locks the descriptor row once per batch.
@@ -607,7 +659,7 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
     if self.mutation_li.is_empty() {
       self
         .mutation_li
-        .push(MutationEntry::lock(&self.lock_key).with_assertion(Assertion::Exist));
+        .push(CatalogMutation::lock(&self.lock_key).with_cond(WriteCond::IfPresent));
     }
   }
 
@@ -622,35 +674,38 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
     if self.mutation_li.is_empty() {
       return Ok(());
     }
-    // Every batch is its own transaction. Reusing one start timestamp would
-    // make the second prewrite conflict with the descriptor lock committed by
-    // the first batch, so take a fresh snapshot and revalidate the descriptor
-    // under it before publishing rows.
-    let start_ts = self.backend.tso().await?;
+    // Every batch is its own transaction, revalidating the descriptor row
+    // inside `txn` before committing row updates.
+    let deadline = budget_deadline(self.budget)?;
+    let txn = self.backend.begin(deadline).await?;
     if !self.lock_key.is_empty() {
-      let raw = self
-        .backend
-        .get(GetReq {
-          key_li: vec![self.lock_key.clone()],
-          ts: start_ts,
-          mode: ReadMode::Leader,
-          budget: self.budget,
-          now: Instant::now(),
-          request_source: Some(crate::INTERNAL_DDL_SOURCE),
-        })
-        .await?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or(Error::InvalidTable("flashback table disappeared"))?;
-      if TableMeta::decode_version(&raw)? != self.expected_version {
-        return Err(Error::InvalidTable(
-          "concurrent ddl changed the table descriptor during flashback",
-        ));
+      let raw = match txn.get(&self.lock_key, deadline).await {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+          let _ = txn.rollback().await;
+          return Err(Error::InvalidTable("flashback table disappeared"));
+        }
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
+      };
+      match TableMeta::decode_version(&raw) {
+        Ok(ver) if ver == self.expected_version => {}
+        Ok(_) => {
+          let _ = txn.rollback().await;
+          return Err(Error::InvalidTable(
+            "concurrent ddl changed the table descriptor during flashback",
+          ));
+        }
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err.into());
+        }
       }
     }
     let batch = take(&mut self.mutation_li);
-    self.commit_ts = commit_mutation_li_at(self.backend, batch, start_ts, self.budget).await?;
+    self.commit_ts = commit_ddl_txn_mutations(self.backend, txn, batch, self.budget).await?;
     Ok(())
   }
 

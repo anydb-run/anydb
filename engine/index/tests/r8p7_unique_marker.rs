@@ -9,7 +9,7 @@ use std::error;
 use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::IndexState;
 use anydb_index::{Error, Handle, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 mod support;
@@ -157,9 +157,8 @@ fn r8p7_persisted_value_layout_is_validated_not_guessed() -> TestResult {
 fn r8p7_online_backfill_asserts_first_byte_02_unique_key() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = unique_spec(false).with_state(IndexState::WriteReorg);
     let first_row = row(b"pk", 9, "first");
     let second_row = row(b"pk", 9, "second");
@@ -171,12 +170,9 @@ fn r8p7_online_backfill_asserts_first_byte_02_unique_key() -> TestResult {
       .ok_or(Error::CorruptEntry("missing second mutation"))?;
     assert_eq!(first.value.as_deref().and_then(|v| v.first()), Some(&0x02));
     assert_eq!(second.value.as_deref().and_then(|v| v.first()), Some(&0x02));
-    let start_ts = cluster.tso_one();
-    write_reorg_batch(&kv, start_ts, &[first], &spec, TimeoutBudget::empty()).await?;
-    let later_ts = cluster.tso_one();
+    write_reorg_batch(&kv, &[first], &spec, TimeoutBudget::empty()).await?;
     let err = write_reorg_batch(
       &kv,
-      later_ts,
       &[KvMutation::put(
         second.key,
         second.value.ok_or(Error::CorruptEntry("missing value"))?,
@@ -185,7 +181,7 @@ fn r8p7_online_backfill_asserts_first_byte_02_unique_key() -> TestResult {
       TimeoutBudget::empty(),
     )
     .await
-    .expect_err("a second strict unique key must assert NotExist");
+    .expect_err("a second strict unique key must assert IfAbsent");
     assert!(matches!(err, Error::Kv(_)), "unexpected failure: {err}");
     Ok::<(), Error>(())
   })?;

@@ -6,6 +6,7 @@
 //! - `AggregateExec` single-integer/date hash aggregate fast path (`q18`-style)
 
 use std::{cell::RefCell, env, error, fs, path::PathBuf, process, rc::Rc};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlDecimal, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -31,12 +32,12 @@ fn dec(coef: i128, scale: i16) -> OwnedDatum {
   OwnedDatum::Numeric(SqlDecimal::small(coef, scale))
 }
 
-fn values(ty_li: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn values(ty_li: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty_li, row_li)))
 }
 
-async fn collect_rows(exec: &mut PhysExec) -> Result<Vec<DataRow>, anydb_exec::Error> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+async fn collect_rows(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, anydb_exec::Error> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -191,7 +192,7 @@ fn project_q9_nested_decimal_and_extract_year_dense_and_sparse() -> TestResult {
       ],
       vec![SqlType::Numeric, SqlType::Numeric, SqlType::Text],
     ));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let chunk = proj.next_chunk(&mut ctx).await?.ok_or("missing chunk")?;
     assert!(
       chunk.decimal128_lane(0).is_some(),

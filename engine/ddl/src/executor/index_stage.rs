@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 
 use anydb_base::{ColId, IndexId, TimeoutBudget};
 use anydb_catalog::{IndexKind, IndexMeta, IndexState, TableMeta};
-use anydb_kv::{GcPd, KvClient};
+use anydb_kv_spi::KvStore;
 use anydb_store::TableStore;
 use hio_sync::AbortToken;
 
@@ -24,6 +24,7 @@ use super::{
 };
 use crate::{
   error::{Error, Result},
+  gc::SafePointPlane,
   job::{DdlJob, TableLease},
 };
 
@@ -125,29 +126,26 @@ pub(super) struct AbsentStage {
 }
 
 /// Inputs shared by every stage of one build.
-pub(super) struct StageRun<'a, 'b, B: KvClient, G, P: GcPd> {
+pub(super) struct StageRun<'a, 'b, B: KvStore, G, P: SafePointPlane> {
   pub(super) job: &'a mut DdlJob,
   pub(super) lease: &'a TableLease<'b, B>,
   pub(super) budget: TimeoutBudget,
   pub(super) abort: &'a AbortToken,
   pub(super) batch: u32,
   pub(super) hnsw_target: Option<HnswBuildTarget>,
-  pub(super) pd: Option<&'a P>,
+  pub(super) safe_point: Option<&'a P>,
   pub(super) gin: &'a mut G,
   pub(super) handle_col: ColId,
   pub(super) usage_log: Option<&'a HnswUsageLog>,
 }
 
-impl<B: KvClient> DdlExecutor<B> {
+impl<B: KvStore + Clone> DdlExecutor<B> {
   /// Runs an absent index through every forward stage.
-  pub(super) async fn run_from_absent<G: GinBackfillHost, P: GcPd>(
+  pub(super) async fn run_from_absent<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: AbsentStage,
     run: &mut StageRun<'_, '_, B, G, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
+  ) -> Result<CreateIndexReport> {
     let stage = self
       .advance_absent(stage, run.lease, run.budget, run.abort)
       .await?;
@@ -155,14 +153,11 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Runs a delete-only index through the remaining forward stages.
-  pub(super) async fn run_from_delete_only<G: GinBackfillHost, P: GcPd>(
+  pub(super) async fn run_from_delete_only<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: IndexBuildStage<DeleteOnly>,
     run: &mut StageRun<'_, '_, B, G, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
+  ) -> Result<CreateIndexReport> {
     let stage = self
       .advance_delete_only(stage, run.lease, run.budget, run.abort)
       .await?;
@@ -170,14 +165,11 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Runs a write-only index through the remaining forward stages.
-  pub(super) async fn run_from_write_only<G: GinBackfillHost, P: GcPd>(
+  pub(super) async fn run_from_write_only<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: IndexBuildStage<WriteOnly>,
     run: &mut StageRun<'_, '_, B, G, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
+  ) -> Result<CreateIndexReport> {
     let stage = self
       .advance_write_only(stage, run.lease, run.budget, run.abort)
       .await?;
@@ -185,14 +177,11 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Backfills a reorg index and publishes it only after the rows are copied.
-  pub(super) async fn run_from_write_reorg<G: GinBackfillHost, P: GcPd>(
+  pub(super) async fn run_from_write_reorg<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     stage: IndexBuildStage<WriteReorg>,
     run: &mut StageRun<'_, '_, B, G, P>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
+  ) -> Result<CreateIndexReport> {
     let mut stage = self.backfill_write_reorg(stage, run).await?;
     let commit_ts = self
       .publish_backfilled(&mut stage, run.lease, run.budget, run.abort)
@@ -251,7 +240,7 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Backfills every historical row before publication.
-  async fn backfill_write_reorg<G: GinBackfillHost, P: GcPd>(
+  async fn backfill_write_reorg<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     mut stage: IndexBuildStage<WriteReorg>,
     run: &mut StageRun<'_, '_, B, G, P>,
@@ -267,7 +256,7 @@ impl<B: KvClient> DdlExecutor<B> {
       batch: run.batch,
       budget: run.budget,
       abort: run.abort,
-      pd: run.pd,
+      safe_point: run.safe_point,
     };
     let (backfilled_n, backfilled_byte) = match &reorg_index.kind {
       IndexKind::BTree => {
@@ -324,7 +313,7 @@ impl<B: KvClient> DdlExecutor<B> {
 }
 
 /// Persists one forward transition after verifying the persisted state.
-async fn finish_advance<B: KvClient, S, N>(
+async fn finish_advance<B: KvStore + Clone, S, N>(
   executor: &DdlExecutor<B>,
   stage: IndexBuildStage<S>,
   lease: &TableLease<'_, B>,

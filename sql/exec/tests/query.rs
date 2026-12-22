@@ -19,6 +19,7 @@ use anydb_exec::{
   WindowExec, WindowFuncSpec, WindowSpec, compile, rollup_set_li,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, BoundValue, ExprTy, FrameBoundKind, PlanId, PlanIr, PlanNode,
   PlanRef, ScanNode, Slot, SortKey, ValuesNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
@@ -30,7 +31,7 @@ use jiff::Timestamp;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -46,8 +47,8 @@ fn string_agg(col: usize) -> AggSpec {
 }
 
 async fn collect(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -71,16 +72,14 @@ include!("query/advisory.rs");
 
 #[path = "query/aggregate_sqlancer.rs"]
 mod aggregate_sqlancer;
-#[path = "query/analyze_stats.rs"]
-mod analyze_stats;
 #[path = "query/dialect_exec.rs"]
 mod dialect_exec;
+#[path = "support/index_merge.rs"]
+mod index_merge;
 #[path = "query/issue07f2_json_agg.rs"]
 mod issue07f2_json_agg;
 #[path = "query/r4d2a_table_func.rs"]
 mod r4d2a_table_func;
-#[path = "query/r4d2b2_analyze_histogram_merge.rs"]
-mod r4d2b2_analyze_histogram_merge;
 #[path = "query/r4e3a_record_field_test.rs"]
 mod r4e3a_record_field_test;
 #[path = "query/r4e3b_srf_spread.rs"]
@@ -115,7 +114,8 @@ fn recursive_growth_over_work_mem_is_rejected() -> TestResult {
     let exec = RecursiveCteExec::new(seed, step, true, vec![SqlType::Int8], Rc::clone(&delta));
     let mut exec = PhysExec::RecursiveCte(Box::new(exec));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(2_048);
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+        .with_work_mem(2_048);
     let err = loop {
       match exec.next_chunk(&mut ctx).await {
         Ok(Some(_)) => continue,

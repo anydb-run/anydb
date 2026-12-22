@@ -16,11 +16,10 @@ mod state;
 use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{
-  Error as AnydbBaseError, LeaseOwnerId, NodeId, TimeoutBudget, TimeoutKind, tso_physical_ms,
-};
-use anydb_kv::{KvClient, KvError};
-use hio::{sync::Notify, time::timeout};
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, TimeoutKind};
+use anydb_kv_spi::KvStore;
+use hio_exec::timeout;
+use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 use state::{ClearClass, HeldKey, HeldLock};
 
@@ -30,7 +29,7 @@ pub use state::{LockMode, LockReq, LockWake, MeshLockWake};
 
 use crate::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, Error, LeaseOwnerKind, Result,
-  lease::advisory_owner_raw,
+  error::timeout_err, lease::advisory_owner_raw,
 };
 
 /// Rows the cleanup sweep reads in one bounded page.
@@ -51,13 +50,13 @@ fn advisory_owner_normalize(node_id: Option<NodeId>, owner_id: LeaseOwnerId) -> 
 ///
 /// One async operation owns this guard across all its awaits, so a peer never
 /// observes or mutates a half-updated entry of the same key.
-struct KeyGuard<'a, B: KvClient> {
+struct KeyGuard<'a, B: KvStore> {
   mgr: &'a AdvisoryLockManager<B>,
   key: HeldKey,
   notify: Rc<Notify>,
 }
 
-impl<B: KvClient> Drop for KeyGuard<'_, B> {
+impl<B: KvStore> Drop for KeyGuard<'_, B> {
   fn drop(&mut self) {
     self.mgr.in_flight.borrow_mut().remove(&self.key);
     self.notify.notify_waiter_li();
@@ -65,7 +64,7 @@ impl<B: KvClient> Drop for KeyGuard<'_, B> {
 }
 
 /// Per-core cluster advisory lock manager.
-pub struct AdvisoryLockManager<B: KvClient> {
+pub struct AdvisoryLockManager<B: KvStore> {
   catalog: Rc<Catalog<B>>,
   node_id: Option<NodeId>,
   owner_id: LeaseOwnerId,
@@ -78,7 +77,7 @@ pub struct AdvisoryLockManager<B: KvClient> {
   pending: RefCell<HashMap<HeldKey, PendingRelease>>,
 }
 
-impl<B: KvClient> AdvisoryLockManager<B> {
+impl<B: KvStore> AdvisoryLockManager<B> {
   /// Builds one manager over the catalog and node identity.
   pub fn new(catalog: Catalog<B>, node_id: NodeId, owner_id: LeaseOwnerId, ttl_ms: u64) -> Self {
     Self::from_shared(Rc::new(catalog), node_id, owner_id, ttl_ms)
@@ -148,9 +147,9 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     AdvisoryLockId::new(AdvisoryKind::Big, ihash::hash64(name.as_bytes()))
   }
 
-  /// Current PD TSO physical millisecond.
+  /// Current store physical millisecond.
   async fn now_ms(&self) -> Result<u64> {
-    Ok(tso_physical_ms(self.catalog.backend().tso().await?))
+    self.catalog.store_now_ms(TimeoutBudget::empty()).await
   }
 
   /// Stages every acquisition of one dropping session for the next flush.
@@ -364,7 +363,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   ) -> Result<bool> {
     loop {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
+        return Err(timeout_err(kind));
       }
       // Sample the wake epoch before probing the lock: a release that lands
       // while the durable CAS suspends bumps the epoch, so the wait below
@@ -383,7 +382,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
             let kind = budget
               .expired_kind(Instant::now())
               .unwrap_or(TimeoutKind::Lock);
-            return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
+            return Err(timeout_err(kind));
           }
         },
         None => {

@@ -1,17 +1,17 @@
 use super::*;
 
-impl<B: KvClient> Catalog<B> {
+impl<B: KvStore> Catalog<B> {
   /// Registers one schema row that must not exist yet.
   pub async fn register_schema(&self, meta: &MetaObject, budget: TimeoutBudget) -> Result<()> {
     self
-      .write_schema(meta, Some(Assertion::NotExist), budget)
+      .write_schema(meta, Some(WriteCond::IfAbsent), budget)
       .await
   }
 
   /// Replaces one existing schema row.
   pub async fn update_schema(&self, meta: &MetaObject, budget: TimeoutBudget) -> Result<()> {
     self
-      .write_schema(meta, Some(Assertion::Exist), budget)
+      .write_schema(meta, Some(WriteCond::IfPresent), budget)
       .await
   }
 
@@ -22,18 +22,22 @@ impl<B: KvClient> Catalog<B> {
 
   /// Writes one schema row with an optional existence fence.
   ///
-  /// The parent database row is read and locked in the same transaction, so a
-  /// schema write racing a `delete_database` either conflicts or is removed
-  /// instead of leaving an orphan row behind.
+  /// The parent database row is shared-locked and validated in the same
+  /// transaction, so a schema write racing a `delete_database` either
+  /// conflicts or is swept instead of leaving an orphan row behind.
   async fn write_schema(
     &self,
     meta: &MetaObject,
-    assertion: Option<Assertion>,
+    cond: Option<WriteCond>,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let start_ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let mut txn = self.begin_txn(budget).await?;
     let db_row_key = db_key(meta.org_id.get(), meta.db_id.get());
-    if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
+    txn
+      .lock_keys(&[&db_row_key], LockMode::Shared, LockWaitPolicy::NoWait, deadline)
+      .await?;
+    if self.backend.get(&db_row_key, None, deadline).await?.is_none() {
       return Err(Error::DatabaseNotFound {
         org_id: meta.org_id,
         db_id: meta.db_id,
@@ -42,8 +46,8 @@ impl<B: KvClient> Catalog<B> {
     let key = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let mut old_name_to_delete = None;
     let mut write_name = true;
-    if assertion != Some(Assertion::NotExist)
-      && let Some(old_raw) = self.get_at(&key, start_ts, budget).await?
+    if cond != Some(WriteCond::IfAbsent)
+      && let Some(old_raw) = txn.get(&key, deadline).await?
     {
       let old_meta = MetaObject::decode(&old_raw)?;
       if old_meta.name != meta.name {
@@ -55,17 +59,17 @@ impl<B: KvClient> Catalog<B> {
           old_meta.name.as_str(),
         ));
       } else {
-        // The name key already points at this schema; keep its `NotExist`
+        // The name key already points at this schema; keep its `IfAbsent`
         // contract instead of rewriting an existing entry.
         write_name = false;
       }
     }
-    let put = MutationEntry::put(&key, &meta.encode()?);
-    let entry = match assertion {
-      Some(assertion) => put.with_assertion(assertion),
+    let put = CatalogMutation::put(&key, &meta.encode()?);
+    let entry = match cond {
+      Some(cond) => put.with_cond(cond),
       None => put,
     };
-    let mut mutation_li = vec![MutationEntry::lock(&db_row_key), entry];
+    let mut mutation_li = vec![entry];
     if write_name {
       let name_key = meta_name_key(
         meta.org_id.get(),
@@ -81,10 +85,7 @@ impl<B: KvClient> Catalog<B> {
         Some((&name_key, &value)),
       );
     }
-    self
-      .mutate_at(start_ts, mutation_li, &key, budget)
-      .await
-      .map(|_| ())
+    self.commit_txn(txn, mutation_li, budget).await.map(|_| ())
   }
 
   /// Checks via O(1) point lookups whether a schema named `name` currently exists.
@@ -111,14 +112,15 @@ impl<B: KvClient> Catalog<B> {
     name: &str,
     budget: TimeoutBudget,
   ) -> Result<Option<MetaObject>> {
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
     let name_key = meta_name_key(org_id.get(), db_id.get(), 0, CatalogNameKind::Schema, name);
-    let Some(id_raw) = self.get_at(&name_key, ts, budget).await? else {
+    let Some(id_raw) = txn.get(&name_key, deadline).await? else {
       return Ok(None);
     };
     let schema_id = decode_u64_be_val(&id_raw)?;
     let key = schema_key(org_id.get(), db_id.get(), schema_id);
-    let Some(raw) = self.get_at(&key, ts, budget).await? else {
+    let Some(raw) = txn.get(&key, deadline).await? else {
       return Ok(None);
     };
     Ok(Some(MetaObject::decode(&raw)?))
@@ -150,7 +152,7 @@ impl<B: KvClient> Catalog<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
-    let ts = self.backend.tso().await?;
+    let ts = self.store_ts_u64(budget).await?;
     self
       .list_schema_li_at(org_id, db_id, Tso::new(ts), budget)
       .await
@@ -180,9 +182,9 @@ impl<B: KvClient> Catalog<B> {
 
   /// Deletes one schema row plus every object-level catalog row it owns.
   ///
-  /// Every object table is scanned at one `start_ts` and the schema row is
-  /// deleted in the same transaction, so a concurrent object write that locked
-  /// the schema row conflicts instead of leaving an orphan.
+  /// The schema row is exclusively locked before scanning committed child rows
+  /// at the latest head, so any concurrent child writer either fails its lock
+  /// or commits before the scan and is swept in the same transaction.
   pub async fn delete_schema(
     &self,
     org_id: OrgId,
@@ -190,12 +192,16 @@ impl<B: KvClient> Catalog<B> {
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let start_ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let mut txn = self.begin_txn(budget).await?;
     let key = schema_key(org_id.get(), db_id.get(), schema_id.get());
-    let mut mutation_li = vec![MutationEntry::delete(&key)];
-    if let Some(schema_raw) = self.get_at(&key, start_ts, budget).await? {
+    txn
+      .lock_keys(&[&key], LockMode::Exclusive, LockWaitPolicy::NoWait, deadline)
+      .await?;
+    let mut mutation_li = vec![CatalogMutation::delete(&key)];
+    if let Some(schema_raw) = self.backend.get(&key, None, deadline).await? {
       let schema_meta = MetaObject::decode(&schema_raw)?;
-      mutation_li.push(MutationEntry::delete(&meta_name_key(
+      mutation_li.push(CatalogMutation::delete(&meta_name_key(
         org_id.get(),
         db_id.get(),
         0,
@@ -205,18 +211,23 @@ impl<B: KvClient> Catalog<B> {
     }
     let name_begin = meta_name_schema_prefix(org_id.get(), db_id.get(), schema_id.get());
     let name_end = strinc(&name_begin).ok_or(Error::CorruptKey)?;
-    for (name_row_key, _) in self
-      .scan_at(&name_begin, &name_end, start_ts, budget)
+    for pair in self
+      .backend
+      .scan(&KeyRange::forward(name_begin, name_end, usize::MAX), None, deadline)
       .await?
     {
-      mutation_li.push(MutationEntry::delete(&name_row_key));
+      mutation_li.push(CatalogMutation::delete(&pair.key));
     }
     for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
       let begin = meta_object_schema_prefix(table_id, org_id.get(), db_id.get(), schema_id.get());
       let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-      for (row_key, raw) in self.scan_at(&begin, &end, start_ts, budget).await? {
+      for pair in self
+        .backend
+        .scan(&KeyRange::forward(begin, end, usize::MAX), None, deadline)
+        .await?
+      {
         if table_id == SYS_META_EXT {
-          let meta = MetaObject::decode(&raw)?;
+          let meta = MetaObject::decode(&pair.val)?;
           let ext_nk = meta_name_key(
             org_id.get(),
             db_id.get(),
@@ -224,18 +235,18 @@ impl<B: KvClient> Catalog<B> {
             CatalogNameKind::Extension,
             meta.name.as_str(),
           );
-          if let Some(val_raw) = self.get_at(&ext_nk, start_ts, budget).await?
+          if let Some(val_raw) = self.backend.get(&ext_nk, None, deadline).await?
             && let Some((sid, oid)) = decode_db_named_val(&val_raw)
             && sid == schema_id.get()
             && oid == meta.object_id
           {
-            mutation_li.push(MutationEntry::delete(&ext_nk));
+            mutation_li.push(CatalogMutation::delete(&ext_nk));
           }
         }
-        mutation_li.push(MutationEntry::delete(&row_key));
+        mutation_li.push(CatalogMutation::delete(&pair.key));
       }
     }
-    self.mutate_at(start_ts, mutation_li, &key, budget).await?;
+    self.commit_txn(txn, mutation_li, budget).await?;
     // The commit removed every descriptor below the schema, so resident
     // entries and name hints of this schema must not survive the call.
     self

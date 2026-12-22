@@ -1,7 +1,9 @@
 //! System table id partitioning and admin scan endpoint fidelity.
 
+mod support;
+
 use anydb_admin_core::{
-  TiKvAdminPlane,
+  KvAdminPlane,
   key::{SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB},
 };
 use anydb_base::{KeyBound, KeyRange, OrgId, TimeoutBudget};
@@ -11,10 +13,10 @@ use anydb_catalog::{
   SYS_META_EXT, SYS_META_NAME, SYS_META_OBJ, SYS_META_OID, SYS_META_POLICY, SYS_META_PUB,
   SYS_META_SCHEMA, SYS_META_SEQ, SYS_META_SUB, SYS_META_TRIGGER, SYS_META_VIEW, SYS_NODE_LEASE,
   SYS_NOTIFY_LOG, SYS_REPL_SLOT, SYS_REPL_SNAPSHOT, SYS_SCHEMA_DIFF, SYS_SCHEMA_VER, SYS_STATS,
-  SYS_SUB_LEASE, SystemZone, commit_mutation_li_at, system_zone,
+  SYS_SUB_LEASE, SystemZone, system_zone,
 };
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_org::{
   ORG_TABLE_END, SYS_CONN_LEASE, SYS_ORG, SYS_ORG_ACL, SYS_ORG_ACL_DOC, SYS_ORG_ALLOC,
   SYS_ORG_BINDING, SYS_ORG_DB, SYS_ORG_DB_RETIRE, SYS_ORG_DESTROY, SYS_ORG_ROLE,
@@ -24,6 +26,8 @@ use anydb_usage::{
   SYS_USAGE_TABLE_END, SYS_USAGE_USER_SUMMARY,
 };
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
+use support::TraceKvStore;
 
 const ALL_TABLE_ID_LI: &[i64] = &[
   SYS_META_DB,
@@ -154,26 +158,17 @@ fn system_table_ids_are_unique_and_zoned() {
 fn admin_scan_range_preserves_endpoints_and_skips_empty_ranges() {
   let runtime = MockRuntime::new().expect("mock runtime");
   runtime.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("keyspace codec");
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let plane = TiKvAdminPlane::new(client.clone(), OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = TraceKvStore::new(cluster.scoped_by_name("anydb").expect("scoped store"));
+    let plane = KvAdminPlane::new(client.clone(), OrgId::new(1), "sys");
     let budget = TimeoutBudget::empty();
     let key_li: [&[u8]; 3] = [b"a", b"b", b"c"];
+    let mut ts = HlcTs::ZERO;
     for key in key_li {
-      let ts = client.tso().await.expect("tso");
-      commit_mutation_li_at(
-        &client,
-        ts,
-        vec![MutationEntry::put(key, key)],
-        key,
-        budget,
-        "test",
-      )
-      .await
-      .expect("seed row");
+      let mut txn = client.begin(None).await.expect("begin seed");
+      txn.put(key.to_vec(), key.to_vec()).expect("put seed");
+      ts = txn.commit(None).await.expect("seed row").commit_ts;
     }
-    let ts = client.tso().await.expect("tso");
 
     let closed = plane
       .scan_range_at(
@@ -210,14 +205,14 @@ fn admin_scan_range_preserves_endpoints_and_skips_empty_ranges() {
       KeyBound::Included(b"a".to_vec()),
       KeyBound::Excluded(Vec::new()),
     );
-    let before = cluster.scan_call_cnt();
+    let before = client.scan_call_cnt();
     let rows = plane
       .scan_range_at(empty, 10, ts, budget)
       .await
       .expect("empty scan");
     assert!(rows.is_empty());
     assert_eq!(
-      cluster.scan_call_cnt(),
+      client.scan_call_cnt(),
       before,
       "empty range must not issue a backing scan"
     );

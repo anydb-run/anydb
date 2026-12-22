@@ -2,8 +2,7 @@
 //!
 //! These types describe extension metadata (manifest, GUCs and index access
 //! methods) without owning any mutable execution state, so they can be cloned
-//! cheaply into catalog snapshots. The SQL-facing subset lives in `engine/spi`
-//! and is re-exported from the plugin SPI crate root.
+//! cheaply into catalog snapshots. Import SQL descriptors from `anydb_engine_spi`.
 
 use std::borrow::Cow;
 

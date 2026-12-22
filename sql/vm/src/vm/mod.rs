@@ -2,7 +2,7 @@ use core::{marker::PhantomData, mem::take};
 
 use anydb_base::OwnedDatum;
 use anydb_sql_dialect::{PgDialect, SqlDialect};
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 
 use crate::{
   Error, Result,

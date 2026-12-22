@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 anydb_base.workspace = true
+crc32fast.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 zerocopy.workspace = true

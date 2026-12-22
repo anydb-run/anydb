@@ -1,34 +1,46 @@
 //! Bounded window overlay merging for `READ COMMITTED` scans.
 
 use core::{mem, ops::Bound};
-use std::time::Instant;
 
 use anydb_base::next_key;
-use anydb_kv::{KvClient, ScanReq};
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn, WriteCond};
 use anydb_tuple::KeyBuf;
-use hipstr::LocalHipStr;
 
 use super::super::{
   SqlTxn,
   merge::{self, FLUSHED_WINDOW_BYTE, MergeOut, PairLi, WindowPlan},
   types::{MutationOverlay, OverlayEntry},
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, budget_deadline, tso_to_hlc_u64};
 
-impl<B: KvClient> SqlTxn<B> {
+type FlushedPair = (KeyBuf, Option<Vec<u8>>);
+
+impl<B: KvStore> SqlTxn<B> {
   fn flushed_bound(&self, low: &[u8], high: &[u8], cap: usize, reverse: bool) -> Option<Vec<u8>> {
-    let state = self.txn.state();
-    let (start, stop) = state.flushed_sorted_range(low, high);
-    if stop.saturating_sub(start) <= cap {
-      return None;
-    }
-    if reverse {
-      let pos = stop.saturating_sub(cap);
-      state.flushed_sorted_key(pos).map(<[u8]>::to_vec)
+    let flushed = &self.write_ref()?.flushed;
+    let stop = if high.is_empty() {
+      Bound::Unbounded
     } else {
-      let pos = start.saturating_add(cap).saturating_sub(1);
-      state.flushed_sorted_key(pos).map(next_key)
+      Bound::Excluded(high)
+    };
+    let mut kth = None;
+    let range = flushed.range::<[u8], _>((Bound::Included(low), stop));
+    if reverse {
+      for (index, (key, _)) in range.rev().enumerate() {
+        if index == cap {
+          return kth.map(<[u8]>::to_vec);
+        }
+        kth = Some(key.as_slice());
+      }
+    } else {
+      for (index, (key, _)) in range.enumerate() {
+        if index == cap {
+          return kth.map(next_key);
+        }
+        kth = Some(key.as_slice());
+      }
     }
+    None
   }
   fn local_bound(&self, low: &[u8], high: &[u8], cap: usize, reverse: bool) -> Option<Vec<u8>> {
     let overlay = self.overlay()?;
@@ -69,7 +81,7 @@ impl<B: KvClient> SqlTxn<B> {
           vec![OverlayEntry {
             depth: last.depth,
             value: last.value.clone(),
-            assertion: last.assertion,
+            cond: last.cond,
           }],
         );
       }
@@ -86,51 +98,37 @@ impl<B: KvClient> SqlTxn<B> {
     plan: &mut WindowPlan,
   ) -> Result<(MutationOverlay, Option<Vec<u8>>)> {
     let local_window = self.local_overlay_window(low, high);
-    let flushed_key_li: Vec<KeyBuf> = {
-      let state = self.txn.state();
-      let (start, stop) = state.flushed_sorted_range(low, high.unwrap_or(&[]));
-      let mut pos_li: Vec<usize> = (start..stop).collect();
-      if reverse {
-        pos_li.reverse();
+    let mut flushed_li: Vec<FlushedPair> = match self.write_ref() {
+      Some(state) => {
+        let stop = high.map_or(Bound::Unbounded, Bound::Excluded);
+        state
+          .flushed
+          .range::<[u8], _>((Bound::Included(low), stop))
+          .filter(|(key, _)| !local_window.contains_key(key.as_slice()))
+          .map(|(key, (value, _))| (key.clone(), value.clone()))
+          .collect()
       }
-      pos_li
-        .into_iter()
-        .filter_map(|pos| state.flushed_sorted_key(pos))
-        .filter(|key| !local_window.contains_key(*key))
-        .map(KeyBuf::from_slice)
-        .collect()
+      None => Vec::new(),
     };
+    if reverse {
+      flushed_li.reverse();
+    }
     let mut local_li: Vec<(KeyBuf, Vec<OverlayEntry>)> = local_window.into_iter().collect();
     if reverse {
       local_li.reverse();
     }
-    let fetch_li: Vec<Vec<u8>> = flushed_key_li
-      .iter()
-      .map(|key| key.as_slice().to_vec())
-      .collect();
-    let value_li = if fetch_li.is_empty() {
-      Vec::new()
-    } else {
-      let result = self
-        .txn
-        .buffer_batch_get(&fetch_li)
-        .await
-        .map_err(Error::from);
-      self.settle(result)?
-    };
-    let mut value_iter = value_li.into_iter();
     let mut overlay = MutationOverlay::new();
     let mut row_cnt = 0_usize;
     let mut byte_cnt = 0_usize;
     let mut local_pos = 0_usize;
     let mut flushed_pos = 0_usize;
     let mut cut = None;
-    while local_pos < local_li.len() || flushed_pos < flushed_key_li.len() {
-      let take_local = match (local_li.get(local_pos), flushed_key_li.get(flushed_pos)) {
+    while local_pos < local_li.len() || flushed_pos < flushed_li.len() {
+      let take_local = match (local_li.get(local_pos), flushed_li.get(flushed_pos)) {
         (None, None) => break,
         (Some(_), None) => true,
         (None, Some(_)) => false,
-        (Some((local_key, _)), Some(flushed_key)) => {
+        (Some((local_key, _)), Some((flushed_key, _))) => {
           if reverse {
             local_key.as_slice() > flushed_key.as_slice()
           } else {
@@ -157,8 +155,8 @@ impl<B: KvClient> SqlTxn<B> {
         overlay.insert(key.clone(), mem::take(stack));
         local_pos += 1;
       } else {
-        let key = flushed_key_li[flushed_pos].clone();
-        let value = value_iter.next().flatten();
+        let (key, value) = &mut flushed_li[flushed_pos];
+        let value = mem::take(value);
         let row_byte = key.len().saturating_add(value.as_ref().map_or(0, Vec::len));
         plan.observe(row_byte);
         if row_cnt > 0 && byte_cnt.saturating_add(row_byte) > FLUSHED_WINDOW_BYTE {
@@ -168,11 +166,11 @@ impl<B: KvClient> SqlTxn<B> {
         byte_cnt = byte_cnt.saturating_add(row_byte);
         row_cnt += 1;
         overlay.insert(
-          key,
+          key.clone(),
           vec![OverlayEntry {
             depth: 0,
             value,
-            assertion: None,
+            cond: WriteCond::None,
           }],
         );
         flushed_pos += 1;
@@ -335,34 +333,36 @@ impl<B: KvClient> SqlTxn<B> {
     base_ts: Option<u64>,
     reverse: bool,
   ) -> Result<PairLi> {
-    if let Some(ts) = base_ts {
-      let req = ScanReq {
-        begin: begin.to_vec(),
-        end: end.to_vec(),
-        limit: page,
-        ts,
-        mode: self.scan_read_mode(begin, end),
-        busy_threshold_ms: 0,
-        not_fill_cache: false,
-        request_source: self
-          .request_source
-          .clone()
-          .unwrap_or_else(|| LocalHipStr::from("internal_sql")),
-        budget: self.budget,
-        now: Instant::now(),
-      };
-      Ok(if reverse {
-        self.backend.scan_reverse(req).await?
-      } else {
-        self.backend.scan(req).await?
-      })
+    let deadline = budget_deadline(self.budget)?;
+    let range = if reverse {
+      KeyRange::reverse(begin, end, page as usize)
     } else {
-      let result = if reverse {
-        self.txn.scan_reverse(begin, end, page).await
-      } else {
-        self.txn.scan(begin, end, page).await
-      }
-      .map_err(Error::from);
+      KeyRange::forward(begin, end, page as usize)
+    };
+    if let Some(ts) = base_ts {
+      let pair_li = self
+        .backend
+        .scan(&range, Some(tso_to_hlc_u64(ts)), deadline)
+        .await?;
+      Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
+    } else if let Some(hlc) = self.read_hlc {
+      let pair_li = self
+        .backend
+        .scan(&range, Some(hlc), deadline)
+        .await?;
+      Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
+    } else {
+      let result = self
+        .active_txn()?
+        .scan(&range, deadline)
+        .await
+        .map(|pair_li| {
+          pair_li
+            .into_iter()
+            .map(|pair| (pair.key, pair.val))
+            .collect()
+        })
+        .map_err(Error::from);
       self.settle(result)
     }
   }

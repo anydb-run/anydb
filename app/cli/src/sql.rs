@@ -1,5 +1,6 @@
 //! SQL generation helpers shared by the administrative commands.
 
+use anydb_pg_proto::quote_ident;
 use itoa::Buffer;
 
 use crate::error::{Error, Result};
@@ -294,8 +295,6 @@ fn dollar_delim_at(bytes: &[u8], index: usize) -> Option<&[u8]> {
     None
   }
 }
-
-pub use anydb_pg_proto::quote_ident;
 
 /// Quotes one SQL string literal.
 pub fn quote_literal(value: &str) -> String {

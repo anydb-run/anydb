@@ -1,6 +1,6 @@
 // Compiler constant evaluation helpers.
 
-impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder<B>, B: KvClient> Compiler<D, P, L, B> {
+impl<D: SqlDialect, P: SysViewHostSpi, L: LeafBuilder<B>, B: KvStore> Compiler<D, P, L, B> {
   fn int_const(&self, expr: anydb_expr::ExprId) -> Result<i64> {
     self
       .int_const_opt(expr)?

@@ -103,7 +103,7 @@ impl WindowPartWriter {
     }
   }
 
-  async fn push_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn push_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     row: DataRow,
@@ -143,7 +143,7 @@ impl WindowPartWriter {
     Ok(())
   }
 
-  async fn flush_part<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn flush_part<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     part: u16,
@@ -169,7 +169,7 @@ impl WindowPartWriter {
     Ok(())
   }
 
-  async fn finish<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn finish<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,
@@ -178,7 +178,7 @@ impl WindowPartWriter {
     Ok(())
   }
 
-  async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn flush_all<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     manager: &mut SpillManager<SpillBackend>,
     ctx: &mut ExecContext<D, P, B>,
@@ -218,7 +218,7 @@ fn window_eval_reserve_byte(row_cnt: usize, spec_cnt: usize) -> usize {
 
 /// Checks whether a spilled partition holds at least two distinct partition keys
 /// without retaining more than one encoded key in memory.
-async fn has_multiple_part_keys<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn has_multiple_part_keys<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   first_key: &mut Option<Vec<u8>>,
   part_col_li: &[usize],
   reader_li: &mut [SpillRunReader<SpillBackend>],
@@ -239,7 +239,7 @@ async fn has_multiple_part_keys<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(false)
 }
 
-impl<B: KvClient> WindowExec<B> {
+impl<B: KvStore> WindowExec<B> {
   fn can_spill<D: SqlDialect, P: SysViewHostSpi>(&self, ctx: &ExecContext<D, P, B>) -> bool {
     self.spill.is_some() || ctx.spill_dir.is_some()
   }

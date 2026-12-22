@@ -1,6 +1,6 @@
 //! r8k5 regressions: shared strict prefix successor, in-place carry and paging.
 
-use anydb_base::{KeyBound, KeyRange, next_key, prefix_end_or_empty, strinc, strinc_in_place};
+use anydb_base::{KeyBound, KeyRange, next_key, strinc, strinc_in_place};
 
 fn small_keys() -> Vec<Vec<u8>> {
   let mut key_li = vec![Vec::new()];
@@ -29,14 +29,7 @@ fn r8k5_exhaustive_prefix_coverage_matches_starts_with() {
     let expected_end = strinc(prefix);
     assert_eq!(
       range.end,
-      expected_end
-        .clone()
-        .map_or(KeyBound::Unbounded, KeyBound::Excluded),
-      "prefix={prefix:?}"
-    );
-    assert_eq!(
-      prefix_end_or_empty(prefix),
-      expected_end.clone().unwrap_or_default(),
+      expected_end.map_or(KeyBound::Unbounded, KeyBound::Excluded),
       "prefix={prefix:?}"
     );
     for key in &key_li {

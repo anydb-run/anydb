@@ -6,7 +6,6 @@ use std::{
   time::Duration,
 };
 
-use anydb_cluster_hash::{NodeId, ShardId};
 use anydb_cluster_route::ClusterRouter;
 use anydb_cluster_topo::{MemberState, OverrideReason, TopoView};
 use anydb_kv_rpc::{KvLocalStore, KvRpcClient, KvRpcErr, KvRpcServer, KvScanItem, KvScanReq};
@@ -14,6 +13,7 @@ use anydb_obj_api::Epoch;
 use hio::{PlatDriver, current_net_core, spawn_local};
 use hio_quic_plain::{DcidRoute, PlainCfg, PlainEndpoint, PlainMode};
 use hio_rpc::RpcClient;
+use memento_hash::{NodeId, ShardId};
 
 fn loopback() -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)

@@ -2,42 +2,27 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, KeyspaceSlot, Tso};
+use anydb_base::{EngineKind, KeyspaceLayout, KeyspaceSlot, Tso};
 use anydb_cdc::PipelineCfg;
-use anydb_kv::{ClusterBackend, PdClient, TiKvClient, TikvCluster};
-use anydb_kv_mock::{MockCluster, MockClusterBackend, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_runtime::{
-  AnyDbConfig, CdcOpen, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
-  runtime::GrpcFeed,
+  AnyDbConfig, BackgroundCdcFeed, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet,
 };
 use anydb_runtime_mock::{MockCdcFeed, mock_cluster_runtime, mock_keyspace_set};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Asserts two types are the same at compile time.
-fn same_type<T>(_left: Option<T>, _right: Option<T>) {}
+/// Asserts two types match at compile time.
+fn assert_feed<S: CdcFeedSpi>() {}
 
 #[test]
 fn mock_backend_binds_static_cluster_types() {
-  same_type::<<MockClusterBackend as ClusterBackend>::Kv>(None, None::<MockTiKvClient>);
-  same_type::<<MockClusterBackend as ClusterBackend>::Keyspace>(None, None::<MockCluster>);
-  same_type::<<MockClusterBackend as ClusterBackend>::Gc>(None, None::<MockCluster>);
-  same_type::<<MockClusterBackend as ClusterBackend>::Cdc>(None, None::<MockCluster>);
-  same_type::<ClusterRuntimeOf<MockClusterBackend, MockCdcFeed>>(
-    None,
-    None::<CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>>,
-  );
-  same_type::<KeyspaceSetOf<MockClusterBackend>>(None, None::<CoreKeyspaceSet<MockTiKvClient>>);
-}
-
-#[test]
-fn production_alias_resolves_associated_types() {
-  same_type::<ClusterRuntimeOf<TikvCluster, GrpcFeed>>(
-    None,
-    None::<CoreClusterRuntime<TiKvClient, PdClient, GrpcFeed>>,
-  );
-  same_type::<KeyspaceSetOf<TikvCluster>>(None, None::<CoreKeyspaceSet<TiKvClient>>);
+  assert_feed::<MockCdcFeed>();
+  assert_feed::<BackgroundCdcFeed>();
+  let _: Option<CoreKeyspaceSet<ScopedMemKvStore>> = None;
+  let _: Option<CoreClusterRuntime<ScopedMemKvStore, MockCdcFeed>> = None;
+  let _: Option<CoreClusterRuntime<ScopedMemKvStore, BackgroundCdcFeed>> = None;
 }
 
 #[test]
@@ -45,10 +30,17 @@ fn mock_keyspace_set_resolves_enabled_slots() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
-    let set = mock_keyspace_set(&cfg, &[EngineKind::Pg], &cluster).await?;
+    let cluster = MockKvCluster::new();
+    let set = mock_keyspace_set(&cfg, &[EngineKind::Pg], &cluster)?;
     assert!(set.engine(EngineKind::Pg).is_some());
     assert!(set.engine(EngineKind::Valkey).is_none());
+
+    let missing_cfg = AnyDbConfig {
+      auto_create_keyspace: false,
+      ..AnyDbConfig::default()
+    };
+    let empty_cluster = MockKvCluster::new();
+    assert!(mock_keyspace_set(&missing_cfg, &[EngineKind::Pg], &empty_cluster).is_err());
     Ok(())
   })
 }
@@ -57,12 +49,12 @@ fn mock_keyspace_set_resolves_enabled_slots() -> TestResult {
 fn mock_cdc_feed_opens_and_aborts() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("anydb_pg");
-    let codec = cluster.codec("anydb_pg")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let layout = KeyspaceLayout::default();
+    let store = cluster.scoped_slot(&layout, KeyspaceSlot::Sys)?;
+    let codec = store.codec().clone();
     let mut feed = MockCdcFeed::open(
-      &client,
+      &store,
       &codec,
       PipelineCfg::for_slot(KeyspaceSlot::Sys, Tso::new(1)),
     )?;
@@ -79,7 +71,7 @@ fn mock_runtime_opens_sys_feed() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let runtime = mock_cluster_runtime(&cfg, &[EngineKind::Pg]).await?;
+    let runtime = mock_cluster_runtime(&cfg, &[EngineKind::Pg])?;
     assert!(runtime.engine_enabled(EngineKind::Pg));
     let mut feed = runtime.open_sys_meta_cdc(Tso::new(1))?;
     assert!(feed.next().await.is_ok());

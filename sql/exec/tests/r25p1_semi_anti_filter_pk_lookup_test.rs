@@ -18,8 +18,8 @@ use anydb_exec::{
   encode_pk_handle_ordered,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprNode as PlanExprNode};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   ExprTy as PlanExprTy, JoinNode as PlanJoinNode, PlanId, PlanIr as TestPlanIr,
   PlanNode as PlanNodeIr, PlanRef, ScanNode, ValuesNode,
@@ -28,7 +28,8 @@ use anydb_plan::{
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::JoinKind as PlanJoinKind;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
@@ -47,11 +48,11 @@ const I4_TY: PlanExprTy = PlanExprTy {
   nullable: true,
 };
 
-fn exec_ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn exec_ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Error> {
+async fn collect(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Error> {
   let mut ctx = exec_ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -60,10 +61,11 @@ async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Er
   Ok(out)
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Error> {
-  let codec = cluster.codec("anydb").map_err(Error::from)?;
-  let client = MockTiKvClient::new(cluster.clone(), codec);
-  let mut txn = SqlTxn::begin(client, SqlTxnCfg::new()).await.map_err(Error::from)?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Error> {
+  let client = cluster.scoped_by_name("anydb").map_err(Error::from)?;
+  let mut txn = SqlTxn::begin(client, SqlTxnCfg::new())
+    .await
+    .map_err(Error::from)?;
   txn.set_write_xid(FIRST_NORMAL_TXID).map_err(Error::from)?;
   Ok(txn)
 }
@@ -109,7 +111,7 @@ fn detail_meta() -> TableMeta {
   }
 }
 
-fn insert_detail<B: KvClient>(
+fn insert_detail<B: KvStore>(
   store: &TableStore,
   txn: &mut SqlTxn<B>,
   k: i64,
@@ -134,7 +136,7 @@ fn insert_detail<B: KvClient>(
   Ok(())
 }
 
-async fn seed_detail(cluster: &MockCluster) -> TestResult {
+async fn seed_detail(cluster: &MockKvCluster) -> TestResult {
   let store = TableStore::new(detail_meta(), ColId::new(1))?;
   let mut txn = begin(cluster).await?;
   for (k, seq, d1, d2) in [
@@ -250,7 +252,7 @@ fn build_filter_scan_join_plan(cfg: &BuildPlanCfg) -> TestResult<(TestPlanIr, Pl
 }
 
 async fn compile_and_run(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   plan: TestPlanIr,
   join_id: PlanId,
   allow_index_join: bool,
@@ -259,29 +261,29 @@ async fn compile_and_run(
   let store = TableStore::new(detail_meta(), ColId::new(1))?;
   let txn = Rc::new(Mutex::new(begin(cluster).await?));
   let mut store_opt = Some(store);
-  let leaf = Rc::new(RefCell::new(
-    move |_: &PlanRef<'_>, _: PlanId| {
-      let Some(store) = store_opt.take() else {
-        return Ok(None);
-      };
-      let mut ts = TableScanExec::new(
-        store,
-        Rc::clone(&txn),
-        vec![ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)],
-        vec![SqlType::Int8, SqlType::Int4, SqlType::Int4, SqlType::Int4],
-      );
-      if let Some(res) = scan_residual.clone() {
-        ts = ts.with_residual(res);
-      }
-      Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(ts))))))
-    },
-  ));
+  let leaf = Rc::new(RefCell::new(move |_: &PlanRef<'_>, _: PlanId| {
+    let Some(store) = store_opt.take() else {
+      return Ok(None);
+    };
+    let mut ts = TableScanExec::new(
+      store,
+      Rc::clone(&txn),
+      vec![ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)],
+      vec![SqlType::Int8, SqlType::Int4, SqlType::Int4, SqlType::Int4],
+    );
+    if let Some(res) = scan_residual.clone() {
+      ts = ts.with_residual(res);
+    }
+    Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+      ts,
+    ))))))
+  }));
   let mut report = ReorderReport::default();
   report.join_kind_li.insert(join_id, JoinKindPlan::HashJoin);
   if allow_index_join {
     report.index_join_li.insert(join_id);
   }
-  let mut exec = Compiler::<PgDialect, NoSysView, _, MockTiKvClient>::new(&plan, leaf)
+  let mut exec = Compiler::<PgDialect, NoSysView, _, ScopedMemKvStore>::new(&plan, leaf)
     .with_reorder_report(Rc::new(report))
     .build_root()?;
   let is_pk = matches!(exec, PhysExec::PkLookupJoin(_));
@@ -294,9 +296,17 @@ async fn compile_and_run(
 fn semi_and_anti_with_filter_scan_preserve_filter_and_null_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     seed_detail(&cluster).await?;
-    let outer_k_li = vec![Some(10), Some(20), Some(30), Some(40), Some(50), Some(99), None];
+    let outer_k_li = vec![
+      Some(10),
+      Some(20),
+      Some(30),
+      Some(40),
+      Some(50),
+      Some(99),
+      None,
+    ];
     let scan_res = Predicate::Gt(ScalarExpr::Col(3), ScalarExpr::Const(OwnedDatum::Int4(2)));
 
     // Semi with Filter(Scan) + scan residual (d2 > 2) and inner filter (d1 < d2).
@@ -306,9 +316,18 @@ fn semi_and_anti_with_filter_scan_preserve_filter_and_null_semantics() -> TestRe
       stacked_second_filter: false,
       join_on_non_pk: false,
     })?;
-    let (is_pk, schema, rows) =
-      compile_and_run(&cluster, plan.clone(), join_id, true, Some(scan_res.clone())).await?;
-    assert!(is_pk, "expected Semi over Filter(Scan) to use PkLookupJoinExec");
+    let (is_pk, schema, rows) = compile_and_run(
+      &cluster,
+      plan.clone(),
+      join_id,
+      true,
+      Some(scan_res.clone()),
+    )
+    .await?;
+    assert!(
+      is_pk,
+      "expected Semi over Filter(Scan) to use PkLookupJoinExec"
+    );
     assert_eq!(schema, vec![SqlType::Int8]);
     assert_eq!(
       rows,
@@ -326,9 +345,18 @@ fn semi_and_anti_with_filter_scan_preserve_filter_and_null_semantics() -> TestRe
       stacked_second_filter: false,
       join_on_non_pk: false,
     })?;
-    let (is_pk, schema, rows) =
-      compile_and_run(&cluster, plan.clone(), join_id, true, Some(scan_res.clone())).await?;
-    assert!(is_pk, "expected AntiSemi over Filter(Scan) to use PkLookupJoinExec");
+    let (is_pk, schema, rows) = compile_and_run(
+      &cluster,
+      plan.clone(),
+      join_id,
+      true,
+      Some(scan_res.clone()),
+    )
+    .await?;
+    assert!(
+      is_pk,
+      "expected AntiSemi over Filter(Scan) to use PkLookupJoinExec"
+    );
     assert_eq!(schema, vec![SqlType::Int8]);
     assert_eq!(
       rows,
@@ -384,7 +412,7 @@ fn semi_and_anti_with_filter_scan_preserve_filter_and_null_semantics() -> TestRe
 fn left_join_with_filter_scan_and_non_pk_fallback() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     seed_detail(&cluster).await?;
 
     // Left join over Filter(Scan): k=10 matches seq=2; k=20/30/NULL emit NULL-extended.
@@ -395,7 +423,10 @@ fn left_join_with_filter_scan_and_non_pk_fallback() -> TestResult {
       join_on_non_pk: false,
     })?;
     let (is_pk, schema, rows) = compile_and_run(&cluster, plan, join_id, true, None).await?;
-    assert!(is_pk, "expected Left join over Filter(Scan) to use PkLookupJoinExec");
+    assert!(
+      is_pk,
+      "expected Left join over Filter(Scan) to use PkLookupJoinExec"
+    );
     assert_eq!(
       schema,
       vec![

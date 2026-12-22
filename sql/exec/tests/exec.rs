@@ -23,23 +23,17 @@ use anydb_exec::{
   ExecContext, ExecutorMeta, FilterExec, HashJoinExec, HierarchyCfg, HierarchyExec, HioSpillDevice,
   IndexLookUpExec, JoinKind, LimitExec, PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec,
   PointGetExec, Predicate, ProjectExec, SampleMethod, ScalarExpr, ScanExec, SortKeySpec,
-  SortedExec, SpillBackend, SpillManager, TableSampleExec, TableScanExec, TiKvDagExec, ValuesExec,
-  cmp_datum, cmp_row, copr_chunk_slice, datum_text, encode_pk_col_bytes,
+  SortedExec, SpillBackend, SpillManager, TableSampleExec, TableScanExec, ValuesExec, cmp_datum,
+  cmp_row, datum_text, encode_pk_col_bytes,
 };
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
-use anydb_kv::{CoprBatch, CoprValue, DagPlan, decode_select};
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
-use anydb_kv_proto::tipb;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
-use anydb_tuple::KeyDatum;
-use hio::{
-  MockRuntime, Runtime,
-  sync::{AbortSource, Mutex},
-};
-use prost::Message;
+use hio::{MockRuntime, Runtime};
+use hio_sync::{AbortSource, Mutex};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -49,23 +43,11 @@ fn hio_spill(work_mem: usize) -> SpillManager<SpillBackend> {
   SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(root)), work_mem)
 }
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn decode_rows(
-  data: &[u8],
-  field_li: &[tipb::FieldType],
-  out_ty: &[SqlType],
-  default_li: &[Option<OwnedDatum>],
-) -> Result<Vec<DataRow>, Error> {
-  let mut batch = CoprBatch::with_col_cnt(field_li.len());
-  decode_select(&mut batch, data, field_li).map_err(Error::from)?;
-  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), out_ty, default_li, &[])?;
-  Ok(chunk.row_iter().collect())
-}
-
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -73,7 +55,7 @@ fn int(row: &[i64]) -> Vec<OwnedDatum> {
   row.iter().map(|value| OwnedDatum::Int8(*value)).collect()
 }
 
-async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Error> {
+async fn collect(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Error> {
   let mut ctx = ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -113,11 +95,10 @@ fn table_meta() -> TableMeta {
 }
 
 async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   cfg: SqlTxnCfg,
-) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?;
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, cfg).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }

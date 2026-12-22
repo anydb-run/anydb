@@ -23,15 +23,12 @@ use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::crypto::{SHA256_LEN, ct_eq, hmac_sha256, random_fill};
-use hio::{
-  Either,
-  chan::{
-    AsyncRx, MAsyncTx,
-    mpsc::{self, Ring},
-  },
-  select,
-  sync::{AbortSource, AbortToken},
+use hio::{Either, select};
+use hio_chan::{
+  AsyncRx, MAsyncTx,
+  mpsc::{self, Ring},
 };
+use hio_sync::{AbortSource, AbortToken};
 use ihash::HashMap;
 
 use crate::{

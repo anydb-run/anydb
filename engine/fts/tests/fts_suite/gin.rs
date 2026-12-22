@@ -4,11 +4,11 @@ use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   codec::encode_delta,
   gin::{
-    CHUNK_DOC_CNT, DELTA_COMPACT_CNT, GinConfig, GinStore, SCAN_PAGE, ShardedGin, TiKvGinStore,
+    CHUNK_DOC_CNT, DELTA_COMPACT_CNT, GinConfig, GinStore, SCAN_PAGE, ShardedGin, KvGinStore,
   },
 };
 use anydb_fts_core::{TsQuery, TsVector};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::{
@@ -25,7 +25,7 @@ mod tombstone;
 fn every_utf8_lexeme_is_indexable() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(1024, IndexId::new(11));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
@@ -54,7 +54,7 @@ fn compaction_preserves_postings_across_the_shard_boundary() -> Result<(), TestE
   const MAX_PAGE: u32 = 32;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(1024, IndexId::new(7));
     let gin = ShardedGin::new(cfg)?;
     let alloc = SeqAlloc::new(FIRST);
@@ -160,13 +160,13 @@ fn compaction_cursor_reaches_a_closed_lexeme_behind_the_active_hotspot() -> Resu
   const CLOSED_CNT: u32 = 500;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(14)))?;
     seed_hot_and_closed_delta(&cluster, &gin, ACTIVE_GEN, ACTIVE_CNT, CLOSED_CNT).await?;
 
     let cursor = {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let first = gin
         .compact_page_li(
           &mut store,
@@ -186,7 +186,7 @@ fn compaction_cursor_reaches_a_closed_lexeme_behind_the_active_hotspot() -> Resu
 
     {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let second = gin
         .compact_page_li(
           &mut store,
@@ -235,14 +235,14 @@ fn compaction_schedule_advances_one_bounded_tick_at_a_time() -> Result<(), TestE
   const CLOSED_CNT: u32 = 500;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(15)))?;
     seed_hot_and_closed_delta(&cluster, &gin, ACTIVE_GEN, ACTIVE_CNT, CLOSED_CNT).await?;
     let mut cursor = None;
 
     {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let first = gin
         .compact_scheduled(
           &mut store,
@@ -263,7 +263,7 @@ fn compaction_schedule_advances_one_bounded_tick_at_a_time() -> Result<(), TestE
 
     {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let second = gin
         .compact_scheduled(
           &mut store,
@@ -288,7 +288,7 @@ fn compaction_schedule_advances_one_bounded_tick_at_a_time() -> Result<(), TestE
 
 /// Seeds one active-generation hotspot and one closed lexeme behind it.
 async fn seed_hot_and_closed_delta(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   gin: &ShardedGin,
   active_gen: u32,
   active_cnt: u32,
@@ -297,7 +297,7 @@ async fn seed_hot_and_closed_delta(
   let live = encode_delta(1);
   let mut txn = begin(cluster).await?;
   {
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     for offset in 0..active_cnt {
       let key = gin.key().delta_key(active_gen, "a", 0, offset)?;
       store.put(&key, &live, TimeoutBudget::empty()).await?;

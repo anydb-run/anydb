@@ -6,12 +6,12 @@ use anydb_expr::{BinaryOp, CollationHint, ColumnHint, ExprId, ExprNode};
 use anydb_sql_dialect::SqlDialect;
 
 use super::{
-  LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter, conjunct_li,
+  LocalExec, PushdownPlan, PushdownSplitter, ScanPushdown, SplitterCtx, conjunct_li,
   partial_agg_streamed,
 };
 use crate::{
   ir::{AggFunc, AggItem, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, ScanRoute, Slot},
-  opt::{analyze::REQ_TYPE_DAG, read::ReadStrategy},
+  opt::read::ReadStrategy,
 };
 
 /// Single-column extremum aggregation required to preserve a monotonic bound.
@@ -340,9 +340,10 @@ impl ExistsPartialAggSpec {
         table_scan_pushdown_ok: true,
         ..SplitterCtx::default()
       };
-      if pred_li.iter().any(|&pred| {
-        !TiKvPushdownSplitter::<D>::pred_pushdown_safe(mini.as_ref(), pred, &splitter_ctx)
-      }) {
+      if pred_li
+        .iter()
+        .any(|&pred| !PushdownSplitter::<D>::pred_pushdown_safe(mini.as_ref(), pred, &splitter_ctx))
+      {
         return None;
       }
     }
@@ -404,15 +405,14 @@ impl ExistsPartialAggSpec {
     };
 
     let mut exec_li = Vec::with_capacity(3);
-    exec_li.push(TiKvExec::TableScan {
+    exec_li.push(ScanPushdown::TableScan {
       desc: false,
       primary_col_id_li: primary_col_id_li.clone(),
     });
     if !pred_li.is_empty() {
-      exec_li.push(TiKvExec::Selection { pred_li });
+      exec_li.push(ScanPushdown::Selection { pred_li });
     }
-    let out_len = u32::try_from(group_by_li.len().saturating_add(agg_li.len())).ok()?;
-    exec_li.push(TiKvExec::PartialAgg {
+    exec_li.push(ScanPushdown::PartialAgg {
       group_by_li,
       agg_li,
       streamed,
@@ -425,11 +425,9 @@ impl ExistsPartialAggSpec {
       paging_size: 0,
       has_join: false,
       runtime_filter: None,
-      output_offset_li: (0..out_len).collect(),
       out_field_li: Vec::new(),
       primary_col_id_li,
-      req_type: REQ_TYPE_DAG,
-      scan_route: ScanRoute::HotTiKv,
+      scan_route: ScanRoute::HotKv,
       scan_plan_id: Some(PlanId(0)),
       scan_table_id: Some(scan.table_id),
     };

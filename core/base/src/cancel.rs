@@ -13,10 +13,8 @@ use core::{
 };
 use std::time::Instant;
 
-use hio::{
-  sync::{AbortFut, AbortToken},
-  time::{Sleep, sleep_until},
-};
+use hio_exec::{Sleep, sleep_until};
+use hio_sync::{AbortFut, AbortToken};
 
 use crate::timeout::{TimeoutBudget, TimeoutKind};
 

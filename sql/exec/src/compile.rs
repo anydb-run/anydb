@@ -1,6 +1,6 @@
 //! Lowering of a bound [`PlanIr`] into a [`PhysExec`] pipeline.
 //!
-//! Storage-backed leaves (TiKV DAG, point get, index lookup, system scan,
+//! Storage-backed leaves (table scan, point get, index lookup, system scan,
 //! DML and `ANALYZE`) need a live keyspace handle, so the caller supplies a
 //! [`LeafBuilder`]. Every pure operator — scan wrappers, filters, projections,
 //! aggregation with grouping sets, windows, sorts (including top-N), joins,
@@ -13,16 +13,16 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{OwnedDatum, SqlType};
+use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_expr::{BinaryOp, ColumnHint, EvalEffect, ExprId, ExprNode, FuncId};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   AggFunc, AggregateNode, ConflictAction, FrameBoundKind, HierarchyPlan, JoinNode, MergeActionPlan,
   PlanId, PlanIr, PlanNode, PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef,
   WindowFrame, WindowFunc, WindowItem, WindowNode,
   ir::ScanOrder,
   opt::{
-    DagRuntimeStat, ReorderReport, decorrelate_subqueries,
+    ReorderReport, ScanRuntimeStat, decorrelate_subqueries,
     order::{GroupOrderContract, SortContract, resolve_group_order, resolve_sort},
     splitter::{
       ExistsBoundOp, ExistsPartialAggKind, ExistsPartialAggSpec, analyze_exists_partial_agg,
@@ -33,7 +33,7 @@ use anydb_plan::{
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{JoinKind as AstJoinKind, NullOrder, SetOpKind};
 use anydb_store::{SqlTxn, TableStore};
-use hio::sync::Mutex;
+use hio_sync::Mutex;
 use ihash::{HashMap, HashSet};
 
 use crate::{
@@ -56,10 +56,7 @@ use crate::{
     SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec,
     default_null_order, direct_col_slot, exists_ne_outer_col_ty,
   },
-  scan::{
-    IndexMergeExec, ScanExec, TableScanExec, column_info_of, column_ty, datum_to_i64,
-    index_scan_col_li, pk_col_li,
-  },
+  scan::{IndexMergeExec, ScanExec, TableScanExec, datum_to_i64, pk_col_li},
   sequence::{SequenceExec, SequenceMeta, SequenceState},
   spill::{HioSpillDevice, SpillBackend, SpillManager},
   window::{FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, validate_frame},
@@ -81,7 +78,7 @@ include!("compile/aggregate_util.rs");
 
 include!("compile/oracle.rs");
 
-include!("compile/join.rs");
+include!("compile/join/mod.rs");
 
 include!("compile/window.rs");
 
@@ -104,5 +101,3 @@ include!("compile/util/expr.rs");
 include!("compile/util/plan.rs");
 
 include!("compile/util/const.rs");
-
-include!("compile/dag.rs");

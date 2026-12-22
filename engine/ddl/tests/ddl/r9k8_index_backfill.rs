@@ -1,32 +1,25 @@
-//! r9k8: online index backfill pins one snapshot under a PD GC barrier and
-//! drops entries whose main row changed or disappeared concurrently.
+//! r9k8: online index backfill pins one snapshot under a safe-point GC barrier
+//! and drops entries whose main row changed or disappeared concurrently.
 
 use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
+use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState, TableMeta};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, GinBackfillHost, GinPage, HnswBuildCall, HnswBuildTarget,
   SafePointReq,
 };
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, Row, VectorMetric};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::TableStore;
 use hio::MockRuntime;
 use hio_sync::AbortToken;
+use hlc_clock::HlcTs;
 
 use super::common::{
-  RecordingPd, TestResult, abort_token, backend, begin, call, seed_parent, table_meta,
+  RecordingSafePoint, TestCluster, TestResult, TestStore, TestTxn, abort_token, backend, begin,
+  call, seed_parent, table_meta,
 };
 
 /// DML committed after the backfill scanned its first page.
@@ -40,7 +33,7 @@ struct HookState {
   row_prefix: Vec<u8>,
   action: Option<HookAction>,
   injected: bool,
-  scan_ts_li: Vec<u64>,
+  scan_ts_li: Vec<Option<HlcTs>>,
   hook_err: Option<String>,
 }
 
@@ -48,15 +41,15 @@ struct HookState {
 /// page is scanned and observes every backfill scan timestamp.
 #[derive(Clone)]
 struct HookBackend {
-  inner: MockTiKvClient,
-  cluster: MockCluster,
+  inner: TestStore,
+  cluster: TestCluster,
   state: Rc<RefCell<HookState>>,
 }
 
 impl HookBackend {
   fn new(
-    inner: MockTiKvClient,
-    cluster: MockCluster,
+    inner: TestStore,
+    cluster: TestCluster,
     row_prefix: Vec<u8>,
     action: HookAction,
   ) -> Self {
@@ -74,82 +67,46 @@ impl HookBackend {
   }
 }
 
-impl KvIdentity for HookBackend {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvStore for HookBackend {
+  type Txn = TestTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for HookBackend {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for HookBackend {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let ts = req.ts;
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
     let hit = {
       let state = self.state.borrow();
-      !state.row_prefix.is_empty() && req.begin.starts_with(&state.row_prefix)
+      !state.row_prefix.is_empty() && range.start.starts_with(&state.row_prefix)
     };
-    let result = self.inner.scan(req).await;
+    let result = self.inner.scan(range, read_ts, deadline).await;
     if hit && result.is_ok() {
       let action = {
         let mut state = self.state.borrow_mut();
-        state.scan_ts_li.push(ts);
+        state.scan_ts_li.push(read_ts);
         if state.injected {
           None
         } else {
@@ -166,77 +123,21 @@ impl KvClient for HookBackend {
     result
   }
 
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
   }
 
-  async fn get_store_safe_ts(
+  async fn delete_range(
     &self,
-    store_id: u64,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
   }
 }
 
@@ -255,7 +156,7 @@ fn row_vector(handle: i64, vector: [f32; 3]) -> Vec<(ColId, OwnedDatum)> {
   ]
 }
 
-async fn run_hook(cluster: &MockCluster, action: HookAction) -> TestResult {
+async fn run_hook(cluster: &TestCluster, action: HookAction) -> TestResult {
   match action {
     HookAction::Btree(meta) => {
       let store = TableStore::new(meta, ColId::new(1))?;
@@ -292,7 +193,7 @@ async fn run_hook(cluster: &MockCluster, action: HookAction) -> TestResult {
 fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let seed_meta = table_meta(1, 200, 204_800);
     let store = TableStore::new(seed_meta.clone(), ColId::new(1))?;
@@ -319,11 +220,6 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
     index.state = IndexState::WriteReorg;
     let mut meta = seed_meta.clone();
     meta.index_li.push(index.clone());
-    let codec = cluster.codec("anydb")?;
-    for handle in [3_i64, 5] {
-      let split_key = codec.pack_key(&store.row_key(&Handle::Int(handle)));
-      assert!(cluster.split_region(&split_key).is_some());
-    }
 
     let hook = HookBackend::new(
       backend(&cluster)?,
@@ -335,7 +231,7 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
       .with_backfill_concurrency(1)
       .with_backfill_sort_byte(1024);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    let pd = RecordingPd::new(&cluster);
+    let safe_point = RecordingSafePoint::new(&cluster);
     let abort = abort_token();
     let report = executor
       .create_index(
@@ -344,15 +240,18 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
         ColId::new(1),
         1,
         SafePointReq {
-          pd: &pd,
+          safe_point: &safe_point,
           req: call(&abort),
         },
       )
       .await?;
     assert_eq!(report.backfilled_n, 6);
-    assert!(pd.armed(), "B-tree backfill never armed a GC barrier");
     assert!(
-      pd.released(),
+      safe_point.armed(),
+      "B-tree backfill never armed a GC barrier"
+    );
+    assert!(
+      safe_point.released(),
       "B-tree backfill never released its GC barrier"
     );
     {
@@ -362,6 +261,7 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
         state.scan_ts_li.len() > 1,
         "the test must observe more than one snapshot page"
       );
+      assert!(state.scan_ts_li[0].is_some());
       assert!(
         state.scan_ts_li.iter().all(|ts| *ts == state.scan_ts_li[0]),
         "every backfill page must read one snapshot timestamp: {:?}",
@@ -419,7 +319,7 @@ impl GinBackfillHost for RecordingGin {
 fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 201, 205_824);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -446,7 +346,7 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
     );
     let executor = DdlExecutor::new(hook.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    let pd = RecordingPd::new(&cluster);
+    let safe_point = RecordingSafePoint::new(&cluster);
     let abort = abort_token();
     let handle_li = Rc::new(RefCell::new(Vec::new()));
     let mut gin = RecordingGin {
@@ -459,7 +359,7 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
         ColId::new(1),
         1,
         SafePointReq {
-          pd: &pd,
+          safe_point: &safe_point,
           req: anydb_ddl::IndexBuildReq {
             call: call(&abort),
             gin: &mut gin,
@@ -469,11 +369,18 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
       .await?;
     assert_eq!(report.backfilled_n, 3);
     assert_eq!(*handle_li.borrow(), vec![3]);
-    assert!(pd.armed(), "GIN backfill never armed a GC barrier");
-    assert!(pd.released(), "GIN backfill never released its GC barrier");
+    assert!(
+      safe_point.armed(),
+      "GIN backfill never armed a GC barrier"
+    );
+    assert!(
+      safe_point.released(),
+      "GIN backfill never released its GC barrier"
+    );
     let state = hook.state.borrow();
     assert!(state.hook_err.is_none(), "{:?}", state.hook_err);
     assert!(state.scan_ts_li.len() >= 3);
+    assert!(state.scan_ts_li[0].is_some());
     assert!(state.scan_ts_li.iter().all(|ts| *ts == state.scan_ts_li[0]));
     Ok(())
   })
@@ -483,7 +390,7 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
 fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 202, 206_848);
     meta
@@ -521,7 +428,7 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
     );
     let executor = DdlExecutor::new(hook.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    let pd = RecordingPd::new(&cluster);
+    let safe_point = RecordingSafePoint::new(&cluster);
     let abort = abort_token();
     let report = executor
       .create_index_hnsw(
@@ -530,7 +437,7 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
         ColId::new(1),
         1,
         SafePointReq {
-          pd: &pd,
+          safe_point: &safe_point,
           req: HnswBuildCall {
             call: call(&abort),
             target: HnswBuildTarget {
@@ -541,12 +448,19 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
       )
       .await?;
     assert_eq!(report.backfilled_n, 3);
-    assert!(pd.armed(), "HNSW backfill never armed a GC barrier");
-    assert!(pd.released(), "HNSW backfill never released its GC barrier");
+    assert!(
+      safe_point.armed(),
+      "HNSW backfill never armed a GC barrier"
+    );
+    assert!(
+      safe_point.released(),
+      "HNSW backfill never released its GC barrier"
+    );
     {
       let state = hook.state.borrow();
       assert!(state.hook_err.is_none(), "{:?}", state.hook_err);
       assert!(state.scan_ts_li.len() >= 3);
+      assert!(state.scan_ts_li[0].is_some());
       assert!(state.scan_ts_li.iter().all(|ts| *ts == state.scan_ts_li[0]));
     }
     let spec = KvHnsw {

@@ -5,9 +5,10 @@ mod test_support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, auth::auth_lookup};
 use anydb_base::TimeoutCeiling;
 use anydb_diff_tier1::{execute, text_row_li, value};
+use anydb_pg_engine::auth::auth_lookup;
+use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use test_support::TestError;
 

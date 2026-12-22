@@ -1,17 +1,31 @@
 //! Cross-check guards for usage publication, scanning and org cleanup.
 
+mod support;
+
 use anydb_admin_core::{
-  AdminIdentity, Error, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageDetail,
+  AdminIdentity, Error, FrozenAdminSpi, KvAdminPlane, OrgAdminSpi, UsageAdminSpi, UsageDetail,
   UsageManifest, UsageReading, UserAdminSpi,
   codec::{encode_usage_detail, encode_usage_manifest},
   key::{usage_detail_key, usage_manifest_key},
 };
 use anydb_admin_core::spi::{DbCreateReq, UsageDetailScanReq};
 use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KvResult, KvStore, KvTxn};
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult};
 use hio::MockRuntime;
 use jiff::{civil::date, tz::TimeZone};
+use support::TraceKvStore;
+
+async fn raw_write(store: &ScopedMemKvStore, key: &[u8], value: Option<Vec<u8>>) -> KvResult<()> {
+  let mut txn = store.begin(None).await?;
+  match value {
+    Some(val) => txn.put(key.to_vec(), val)?,
+    None => txn.delete(key.to_vec())?,
+  }
+  txn.commit(None).await?;
+  Ok(())
+}
 
 struct MockPgEngine;
 
@@ -69,14 +83,6 @@ fn utc_ms(year: i16, month: i8, day: i8) -> u64 {
   u64::try_from(zoned.timestamp().as_millisecond()).expect("non-negative epoch ms")
 }
 
-fn raw_write(cluster: &MockCluster, key: &[u8], value: Option<Vec<u8>>) {
-  let codec = cluster.codec("anydb").expect("codec");
-  let physical = codec.pack_key(key);
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(vec![(physical, value)], start_ts, commit_ts, 0);
-}
-
 fn reading(as_of_ms: u64, rows: u128) -> UsageReading {
   let rows = u64::try_from(rows).unwrap_or(u64::MAX).saturating_mul(100);
   UsageReading::from_cumulative(as_of_ms, rows, rows / 2, 1024)
@@ -86,9 +92,9 @@ fn reading(as_of_ms: u64, rows: u128) -> UsageReading {
 fn same_timestamp_rename_rejects_tampered_shares() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("codec"));
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
     let org_id = plane.org_ensure(&plat, 30, 1, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get());
@@ -148,9 +154,10 @@ fn same_timestamp_rename_rejects_tampered_shares() {
 fn scan_detail_uses_month_prefix_and_filters_orphans() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("codec"));
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb").expect("scoped store");
+    let trace = TraceKvStore::new(store.clone());
+    let plane = KvAdminPlane::new(trace.clone(), OrgId::new(1), "sys");
     let plat = platform_identity(1);
     let org_id = plane.org_ensure(&plat, 30, 2, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get());
@@ -198,10 +205,12 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
       usage: reading(utc_ms(2025, 2, 20), 999),
     };
     raw_write(
-      &cluster,
+      &store,
       &usage_detail_key(org_id.get(), 202502, 999, EngineKind::Pg, db_id.get()),
       Some(encode_usage_detail(&orphan).expect("encode orphan")),
-    );
+    )
+    .await
+    .expect("raw write");
     // A pending manifest must hide its details until usage is confirmed.
     let pending_db_id = db_id.get() + 1_000;
     let pending = UsageManifest {
@@ -212,15 +221,17 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
       revision: 0,
     };
     raw_write(
-      &cluster,
+      &store,
       &usage_manifest_key(org_id.get(), 202502, EngineKind::Pg, pending_db_id),
       Some(encode_usage_manifest(&pending).expect("encode pending")),
-    );
+    )
+    .await
+    .expect("raw write");
     let pending_detail = UsageDetail {
       usage: reading(utc_ms(2025, 2, 20), 1),
     };
     raw_write(
-      &cluster,
+      &store,
       &usage_detail_key(
         org_id.get(),
         202502,
@@ -229,7 +240,9 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
         pending_db_id,
       ),
       Some(encode_usage_detail(&pending_detail).expect("encode pending detail")),
-    );
+    )
+    .await
+    .expect("raw write");
 
     let feb_page = plane
       .scan_usage_detail(UsageDetailScanReq {
@@ -246,7 +259,7 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     assert_eq!(feb_page.item_li.len(), 2, "orphan detail must be filtered");
     assert!(feb_page.item_li.iter().all(|row| row.month == 202502));
 
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     let mar_page = plane
       .scan_usage_detail(UsageDetailScanReq {
         identity: &tenant,
@@ -262,7 +275,7 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     assert_eq!(mar_page.item_li.len(), 2);
     assert!(mar_page.item_li.iter().all(|row| row.month == 202503));
     assert_eq!(
-      cluster.scan_call_cnt() - scan_before,
+      trace.scan_call_cnt() - scan_before,
       1,
       "single-month detail scan must stay within the month prefix"
     );
@@ -272,10 +285,12 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
       usage: reading(utc_ms(2025, 2, 25), 999),
     };
     raw_write(
-      &cluster,
+      &store,
       &usage_detail_key(org_id.get(), 202502, default_uid, EngineKind::Pg, db_id.get()),
       Some(encode_usage_detail(&ahead).expect("encode ahead detail")),
-    );
+    )
+    .await
+    .expect("raw write");
     assert!(matches!(
       plane
         .scan_usage_detail(UsageDetailScanReq {
@@ -297,9 +312,9 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
 fn purge_org_admin_rows_is_scoped_and_idempotent() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("codec"));
-    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb").expect("scoped store");
+    let plane = KvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
     let org_a = plane.org_ensure(&plat, 30, 10, budget()).await.expect("org a");
     let org_b = plane.org_ensure(&plat, 30, 11, budget()).await.expect("org b");

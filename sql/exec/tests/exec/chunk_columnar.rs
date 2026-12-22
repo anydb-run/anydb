@@ -3,8 +3,7 @@
 use std::{error, mem::size_of};
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_exec::{DataChunk, copr_chunk_slice};
-use anydb_kv::{CoprBatch, CoprValue};
+use anydb_exec::DataChunk;
 use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -408,61 +407,6 @@ fn compact_lane_round_trip_and_size() -> TestResult {
 }
 
 #[test]
-fn copr_projection_writes_compact_lane() -> TestResult {
-  let mut batch = CoprBatch::with_col_cnt(2);
-  batch.value_li = vec![
-    CoprValue::Int(7),
-    CoprValue::Text("hi".into()),
-    CoprValue::Null,
-    CoprValue::Text("yo".into()),
-  ];
-  batch.handle_off = vec![0, 0, 0];
-  let chunk = copr_chunk_slice(
-    &batch,
-    0,
-    batch.row_cnt(),
-    &[SqlType::Int8, SqlType::Text],
-    &[],
-    &[],
-  )?;
-  assert_eq!(chunk.row_len(), 2);
-  assert_eq!(chunk.owned(0, 0), Some(OwnedDatum::Int8(7)));
-  assert_eq!(chunk.owned(0, 1), Some(OwnedDatum::Text("hi".into())));
-  assert_eq!(chunk.owned(1, 0), Some(OwnedDatum::Null));
-  assert_eq!(chunk.owned(1, 1), Some(OwnedDatum::Text("yo".into())));
-  assert_eq!(chunk.i64_lane(0), Some([7i64, 0].as_slice()));
-  assert_eq!(chunk.byte_buf(1), Some(b"hiyo".as_slice()));
-  assert_eq!(chunk.byte_off_li(1), Some([0u32, 2, 4].as_slice()));
-  Ok(())
-}
-
-#[test]
-fn copr_numeric_scale_hint_restores_declared_scale() -> TestResult {
-  let mut batch = CoprBatch::with_col_cnt(1);
-  batch.value_li = vec![
-    CoprValue::Decimal("17".parse()?),
-    CoprValue::Decimal("0".parse()?),
-  ];
-  batch.handle_off = vec![0, 0, 0];
-  let chunk = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[SqlType::Numeric], &[], &[Some(2)])?;
-  match chunk.owned(0, 0) {
-    Some(OwnedDatum::Numeric(value)) => assert_eq!(value.to_string(), "17.00"),
-    _ => return Err("expected a scaled numeric value".into()),
-  }
-  match chunk.owned(1, 0) {
-    Some(OwnedDatum::Numeric(value)) => assert_eq!(value.to_string(), "0.00"),
-    _ => return Err("expected a scaled zero".into()),
-  }
-
-  let unscaled = copr_chunk_slice(&batch, 0, batch.row_cnt(), &[SqlType::Numeric], &[], &[None])?;
-  match unscaled.owned(0, 0) {
-    Some(OwnedDatum::Numeric(value)) => assert_eq!(value.to_string(), "17"),
-    _ => return Err("expected an unscaled numeric value".into()),
-  }
-  Ok(())
-}
-
-#[test]
 fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
   use anydb_base::SqlDecimal;
 
@@ -558,11 +502,11 @@ fn decimal_lane_preserves_special_values_big_and_null_ops() -> TestResult {
       OwnedDatum::Numeric(SqlDecimal::from(3_i64)),
     ]],
   )?;
-  assert!(sparse.decimal_lane(0).is_some());
+  assert!(sparse.decimal64_lane(0).is_some());
   sparse.select_mask(&[0b101])?;
   let mut out = DataChunk::new(vec![SqlType::Money]);
   out.append(&sparse)?;
-  assert!(out.decimal_lane(0).is_some());
+  assert!(out.decimal64_lane(0).is_some());
   assert_eq!(
     out.row_iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
     vec![

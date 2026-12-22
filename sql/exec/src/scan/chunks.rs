@@ -39,7 +39,7 @@ impl ChunkRowsExec {
   /// # Errors
   ///
   /// Returns the source failure or a chunk construction failure.
-  pub async fn next_chunk<D: anydb_sql_dialect::SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn next_chunk<D: anydb_sql_dialect::SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
@@ -72,12 +72,12 @@ impl ExecutorMeta for ChunkRowsExec {
 }
 
 /// Leaf that pulls an already compiled sub-plan in place.
-pub struct NestedExec<B: KvClient> {
+pub struct NestedExec<B: KvStore> {
   inner: Box<PhysExec<B>>,
   out_ty: Vec<SqlType>,
 }
 
-impl<B: KvClient> NestedExec<B> {
+impl<B: KvStore> NestedExec<B> {
   /// Embeds one compiled sub-plan with its declared output types.
   #[must_use]
   pub fn new(inner: PhysExec<B>, out_ty: Vec<SqlType>) -> Self {
@@ -105,7 +105,7 @@ impl<B: KvClient> NestedExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for NestedExec<B> {
+impl<B: KvStore> ExecutorMeta for NestedExec<B> {
   fn name(&self) -> &'static str {
     "nested_view"
   }
@@ -118,7 +118,7 @@ impl<B: KvClient> ExecutorMeta for NestedExec<B> {
 
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_chunk<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_chunk<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut ChunkRowsExec,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
@@ -127,17 +127,16 @@ fn box_chunk<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 #[inline(never)]
 #[cfg(debug_assertions)]
-fn box_nested<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn box_nested<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exec: &'a mut NestedExec<B>,
   ctx: &'a mut ExecContext<D, P, B>,
 ) -> impl Future<Output = Result<Option<DataChunk>>> + 'a {
   cold_stack(exec.next_chunk(ctx))
 }
 
-impl<B: KvClient> ExecutorMeta for ScanExec<B> {
+impl<B: KvStore> ExecutorMeta for ScanExec<B> {
   fn name(&self) -> &'static str {
     match self {
-      Self::Dag(_) => "TiKvDag",
       Self::Table(_) => "TableScan",
       Self::Point(_) => "PointGet",
       Self::IndexLookUp(exec) => {
@@ -157,7 +156,6 @@ impl<B: KvClient> ExecutorMeta for ScanExec<B> {
 
   fn out_ty(&self) -> &[SqlType] {
     match self {
-      Self::Dag(exec) => &exec.out_ty,
       Self::Table(exec) => &exec.out_ty,
       Self::Point(exec) => &exec.out_ty,
       Self::IndexLookUp(exec) => &exec.out_ty,

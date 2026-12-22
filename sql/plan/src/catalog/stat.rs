@@ -10,16 +10,13 @@ use anydb_catalog::{ColumnMeta, ConstraintKind, IndexKind, TableMeta};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
-  Error, Result,
+  Result,
   opt::{
     pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT},
-    stat::{ColumnStat, Histogram, TOP_N_K, TableStat, TopN},
+    stat::{ColumnStat, TOP_N_K, TableStat, TopN},
   },
-  payload::{PayloadError, PayloadReader},
+  stats::{AnalyzeColumnResp, TableSample},
 };
-
-const SYS_STATS_MAGIC: [u8; 4] = *b"PST0";
-const SYS_STATS_VERSION: u8 = 3;
 
 /// Read-only statistics source used by the cost-based optimizer.
 pub trait StatsCatalogSpi {
@@ -121,74 +118,52 @@ impl StatsCatalog {
     self.stat_li.insert(table_id, stat)
   }
 
-  /// Decodes one or more `SYS_STATS` payloads for `table_id` and stores the
-  /// merged table and column statistics under the logical table id.
-  ///
-  /// Returns `Ok(false)` when `raw_li` is empty. Later payloads override or fill
-  /// in columns missing from earlier payloads (for example when `ANALYZE t(c)`
-  /// updated a subset of columns).
-  pub fn decode_sys_stats(
+  /// Publish a complete sample under its logical table ID.
+  pub fn insert_sample(
     &mut self,
     table_id: TableId,
     meta: Option<&TableMeta>,
-    raw_li: &[&[u8]],
-  ) -> Result<bool> {
-    if raw_li.is_empty() {
-      return Ok(false);
+    sample: TableSample,
+  ) -> Result<()> {
+    let TableSample {
+      table_id: physical,
+      row_cnt,
+      mut columns,
+      order,
+    } = sample;
+    if meta.is_some_and(|m| m.phys_table_id != physical) {
+      return Err(crate::Error::InvalidPlan(
+        "SYS_STATS physical table mismatch",
+      ));
     }
-    let mut table_row_cnt: Option<u64> = None;
-    let mut col_map: HashMap<u32, DecodedSysCol> = HashMap::new();
-    let mut col_order_li: Vec<u32> = Vec::new();
-
-    for raw in raw_li {
-      let decoded = decode_sys_stats_payload(raw)?;
-      if table_row_cnt.is_none() {
-        table_row_cnt = Some(decoded.row_cnt);
-      }
-      for col in decoded.col_li {
-        let Ok(raw_id) = u32::try_from(col.column_id) else {
-          continue;
-        };
-        if !col_map.contains_key(&raw_id) {
-          col_order_li.push(raw_id);
-        }
-        col_map.insert(raw_id, col);
-      }
-    }
-
-    let Some(row_cnt) = table_row_cnt else {
-      return Ok(false);
-    };
-
     let lead_pk = meta
-      .and_then(|m| m.pk_col_li().ok().flatten())
+      .map(TableMeta::pk_col_li)
+      .transpose()?
+      .flatten()
       .and_then(|pk| pk.first().copied());
 
     // Order columns according to catalog active columns when `meta` is known,
     // appending any extra analyzed column ids in decode order.
-    let mut ordered_id_li: Vec<ColId> = Vec::with_capacity(col_map.len());
-    let mut stat_col_li: Vec<ColumnStat> = Vec::with_capacity(col_map.len());
+    let mut ordered_id_li: Vec<ColId> = Vec::with_capacity(columns.len());
+    let mut stat_col_li: Vec<ColumnStat> = Vec::with_capacity(columns.len());
     if let Some(m) = meta {
       for col_meta in m.column_li.iter().filter(|c| !c.dropped) {
-        if let Some(decoded_col) = col_map.remove(&col_meta.col_id.get()) {
+        if let Some(decoded_col) = columns.remove(&col_meta.col_id) {
           ordered_id_li.push(col_meta.col_id);
           stat_col_li.push(build_column_stat(
             decoded_col,
-            row_cnt,
             Some(col_meta),
             lead_pk == Some(col_meta.col_id),
           ));
         }
       }
     }
-    for raw_id in col_order_li {
-      if let Some(decoded_col) = col_map.remove(&raw_id) {
-        let col_id = ColId::new(raw_id);
+    for col_id in order {
+      if let Some(decoded_col) = columns.remove(&col_id) {
         let col_meta = meta.and_then(|m| m.column(col_id));
         ordered_id_li.push(col_id);
         stat_col_li.push(build_column_stat(
           decoded_col,
-          row_cnt,
           col_meta,
           lead_pk == Some(col_id),
         ));
@@ -203,7 +178,7 @@ impl StatsCatalog {
         self.unique_key_map.insert(table_id, unique_key_li);
       }
     }
-    Ok(true)
+    Ok(())
   }
 
   /// Removes one table's statistics.
@@ -232,11 +207,10 @@ impl StatsCatalogSpi for StatsCatalog {
 
   #[inline]
   fn col_stat(&self, table_id: TableId, col_id: ColId) -> Option<&ColumnStat> {
-    let idx = self
-      .col_index_li
-      .get(&table_id)
-      .and_then(|map| map.get(&col_id).copied())
-      .or_else(|| usize::try_from(col_id.get().checked_sub(1)?).ok())?;
+    let idx = match self.col_index_li.get(&table_id) {
+      Some(columns) => *columns.get(&col_id)?,
+      None => usize::try_from(col_id.get().checked_sub(1)?).ok()?,
+    };
     self.stat_li.get(&table_id)?.column(idx)
   }
 
@@ -278,23 +252,8 @@ fn unique_key_li_from_meta(meta: &TableMeta) -> Vec<Vec<ColId>> {
   out
 }
 
-struct DecodedSysTable {
-  row_cnt: u64,
-  col_li: Vec<DecodedSysCol>,
-}
-
-struct DecodedSysCol {
-  column_id: i64,
-  row_cnt: u64,
-  null_cnt: u64,
-  ndv: u64,
-  histogram: Option<Histogram>,
-  mcv_li: Vec<(String, u64)>,
-}
-
 fn build_column_stat(
-  col: DecodedSysCol,
-  table_row_cnt: u64,
+  col: AnalyzeColumnResp,
   col_meta: Option<&ColumnMeta>,
   is_lead_pk: bool,
 ) -> ColumnStat {
@@ -306,21 +265,20 @@ fn build_column_stat(
   } else {
     (None, None)
   };
-  let denom = col.row_cnt.max(table_row_cnt);
+  let denom = col.row_cnt;
   let null_frac = if denom > 0 {
-    (col.null_cnt as f64 / denom as f64).clamp(0.0, 1.0)
+    col.null_cnt as f64 / denom as f64
   } else {
     0.0
   };
   let top_n = if col.mcv_li.is_empty() {
     None
   } else {
-    let pair_li: Vec<(Vec<u8>, u64)> = col
-      .mcv_li
-      .into_iter()
-      .map(|(text, cnt)| (text.into_bytes(), cnt))
-      .collect();
-    Some(TopN::from_count_li(pair_li, TOP_N_K, denom))
+    Some(TopN::from_count_li(
+      col.mcv_li,
+      TOP_N_K,
+      col.row_cnt - col.null_cnt,
+    ))
   };
   ColumnStat {
     kind,
@@ -333,87 +291,5 @@ fn build_column_stat(
     top_n,
     correlation: if is_lead_pk { 1.0 } else { 0.0 },
     sketch: None,
-  }
-}
-
-fn decode_sys_stats_payload(data: &[u8]) -> Result<DecodedSysTable> {
-  let mut reader = PayloadReader::new(data);
-  if reader.take(4)? != SYS_STATS_MAGIC {
-    return Err(Error::InvalidPlan("bad SYS_STATS magic"));
-  }
-  let version = reader.u8()?;
-  if version != SYS_STATS_VERSION {
-    return Err(Error::InvalidPlan("unsupported SYS_STATS version"));
-  }
-  let _table_id = reader.i64()?;
-  let row_cnt = reader.u64()?;
-  let col_cnt = reader.u32()? as usize;
-  if col_cnt > reader.remaining() / 38 {
-    return Err(Error::InvalidPlan("SYS_STATS column count exceeds payload"));
-  }
-  let mut col_li = Vec::with_capacity(col_cnt);
-  for _ in 0..col_cnt {
-    let column_id = reader.i64()?;
-    let col_row_cnt = reader.u64()?;
-    let null_cnt = reader.u64()?;
-    let ndv = reader.u64()?;
-    let histogram = if reader.u8()? == 1 {
-      let total = reader.u64()?;
-      let bound_cnt = reader.u32()? as usize;
-      if bound_cnt > reader.remaining() / 16 {
-        return Err(Error::InvalidPlan("SYS_STATS histogram exceeds payload"));
-      }
-      let mut bound_li = Vec::with_capacity(bound_cnt);
-      let mut count_li = Vec::with_capacity(bound_cnt);
-      for _ in 0..bound_cnt {
-        bound_li.push(reader.f64()?);
-        count_li.push(reader.u64()?);
-      }
-      Some(Histogram {
-        bound_li,
-        count_li,
-        lower: None,
-        total,
-      })
-    } else {
-      None
-    };
-    if reader.u8()? == 1 {
-      let _mask = reader.u64()?;
-      let hash_cnt = reader.u32()? as usize;
-      if hash_cnt > reader.remaining() / 8 {
-        return Err(Error::InvalidPlan("SYS_STATS sketch exceeds payload"));
-      }
-      let _ = reader.take(hash_cnt * 8)?;
-    }
-    let mcv_cnt = reader.u32()? as usize;
-    if mcv_cnt > reader.remaining() / 12 {
-      return Err(Error::InvalidPlan("SYS_STATS MCV count exceeds payload"));
-    }
-    let mut mcv_li = Vec::with_capacity(mcv_cnt);
-    for _ in 0..mcv_cnt {
-      let len = reader.u32()? as usize;
-      let raw = reader.take(len)?;
-      let count = reader.u64()?;
-      mcv_li.push((String::from_utf8_lossy(raw).into_owned(), count));
-    }
-    col_li.push(DecodedSysCol {
-      column_id,
-      row_cnt: col_row_cnt,
-      null_cnt,
-      ndv,
-      histogram,
-      mcv_li,
-    });
-  }
-  Ok(DecodedSysTable { row_cnt, col_li })
-}
-
-impl From<PayloadError> for Error {
-  fn from(error: PayloadError) -> Self {
-    match error {
-      PayloadError::Overflow => Self::InvalidPlan("SYS_STATS length overflow"),
-      PayloadError::Truncated => Self::InvalidPlan("truncated SYS_STATS payload"),
-    }
   }
 }

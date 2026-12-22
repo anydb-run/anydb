@@ -14,7 +14,7 @@ pub(crate) enum InsertColSource {
 }
 
 /// `INSERT` executor.
-pub struct InsertExec<B: KvClient = TiKvClient> {
+pub struct InsertExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
@@ -71,7 +71,7 @@ pub struct InsertExec<B: KvClient = TiKvClient> {
   unprobed_write: bool,
 }
 
-impl<B: KvClient> InsertExec<B> {
+impl<B: KvStore> InsertExec<B> {
   /// Creates the insert operator.
   ///
   /// Unique index expressions are compiled here so a later conflict probe
@@ -719,7 +719,7 @@ impl<B: KvClient> InsertExec<B> {
 
 include!("insert_batch.rs");
 
-impl<B: KvClient> ExecutorMeta for InsertExec<B> {
+impl<B: KvStore> ExecutorMeta for InsertExec<B> {
   fn name(&self) -> &'static str {
     "Insert"
   }

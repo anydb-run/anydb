@@ -1,15 +1,74 @@
 //! Serializable commit surfaces `scan_lock` failures (`0_base_r9k14b`).
 
+use std::{cell::Cell, rc::Rc, time::Instant};
+
 use anydb_base::{ColId, OwnedDatum};
+use anydb_catalog::FIRST_NORMAL_TXID;
 use anydb_index::Handle;
-use anydb_kv::KvError;
-use anydb_kv_mock::MockCluster;
-use anydb_store::{Error, IsolationLevel, SqlTxnCfg, TableStore};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
+use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 mod support;
 
 use support::{TestResult, begin, table_meta};
+
+#[derive(Clone)]
+struct FailSsiScanStore {
+  inner: ScopedMemKvStore,
+  fail_ssi_scan: Rc<Cell<bool>>,
+}
+
+impl KvStore for FailSsiScanStore {
+  type Txn = <ScopedMemKvStore as KvStore>::Txn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    if self.fail_ssi_scan.get() && read_ts.is_some() {
+      return Err(KvErr::Unavailable("range validation scan failed".into()));
+    }
+    self.inner.scan(range, read_ts, deadline).await
+  }
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
 
 fn row(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
   vec![
@@ -28,27 +87,30 @@ fn serializable_cfg() -> SqlTxnCfg {
 fn r9k14b_unsupported_scan_lock_fails_serializable_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
+    let fail_ssi_scan = Rc::new(Cell::new(false));
+    let wrapped = FailSsiScanStore {
+      inner: cluster.scoped_by_name("anydb")?,
+      fail_ssi_scan: Rc::clone(&fail_ssi_scan),
+    };
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
-    let mut reader = begin(&cluster, cfg.clone()).await?;
+    let mut reader = SqlTxn::begin(wrapped, cfg).await?;
+    reader.set_write_xid(FIRST_NORMAL_TXID)?;
     let lo = Handle::Int(1).encode_handle();
     let hi = Handle::Int(11).encode_handle();
     let _ = store
       .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
       .await?;
 
-    cluster.inject_scan_lock_error(KvError::RegionError("scan_lock is not supported"));
+    fail_ssi_scan.set(true);
     let err = reader
       .commit()
       .await
       .err()
-      .ok_or("unsupported scan_lock must not be swallowed")?;
-    assert!(matches!(
-      err,
-      Error::Kv(KvError::RegionError("scan_lock is not supported"))
-    ));
+      .ok_or("SSI validation failure must not be swallowed")?;
+    assert!(matches!(err, Error::Kv(KvErr::Unavailable(_))));
     Ok(())
   })
 }
@@ -57,7 +119,7 @@ fn r9k14b_unsupported_scan_lock_fails_serializable_commit() -> TestResult {
 fn r9k14b_real_lock_conflict_still_reports_serialization() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 
@@ -91,7 +153,7 @@ fn r9k14b_real_lock_conflict_still_reports_serialization() -> TestResult {
 fn r9k14b_conflict_free_serializable_commit_succeeds() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = serializable_cfg();
 

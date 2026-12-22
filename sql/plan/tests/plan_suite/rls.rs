@@ -3,9 +3,10 @@
 
 use anydb_base::RoleId;
 use anydb_plan::rls::{
-  Cmd, PlanCacheKey, PolicyCmd, RlsError, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow,
-  RlsSecurity, cmd_applies,
+  Cmd, PlanCacheKey, RlsError, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow, RlsSecurity,
+  cmd_applies,
 };
+use anydb_sql_ir::PolicyCommand as PolicyCmd;
 
 const TABLE: u64 = 100;
 const ROLE: RoleId = RoleId(1);

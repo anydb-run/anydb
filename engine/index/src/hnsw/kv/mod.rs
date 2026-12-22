@@ -1,29 +1,28 @@
-//! Stateless, TiKV-backed HNSW index.
+//! Stateless, KV-backed HNSW index.
 //!
 //! The authoritative graph metadata, vectors, adjacency rows, tombstones and
-//! the pending-merge queue all live under the index prefix in TiKV. Every node
-//! can therefore serve a search or a merge without sharing memory with any
-//! other node. The two [`BoundedLru`] caches are read-through only: a miss
-//! reloads from TiKV at the same timestamp, so an evicted vector can never
-//! disappear from a result set.
+//! the pending-merge queue all live under the index prefix in the KV store.
+//! Every node can therefore serve a search or a merge without sharing memory
+//! with any other node. The two [`BoundedLru`] caches are read-through only:
+//! a miss reloads from storage at the same timestamp, so an evicted vector can
+//! never disappear from a result set.
 
 use std::{
   cell::{Cell, RefCell},
   rc::Rc,
-  time::Instant,
 };
 
 use anydb_base::{BoundedLru, TimeoutBudget, next_key, strinc};
-use anydb_catalog::commit_mutation_li_at;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use hipstr::LocalHipStr;
+use anydb_catalog::{CatalogMutation, commit_txn_mutations};
+use anydb_kv_spi::{KeyRange, KvStore};
+use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 /// One logical key/value row observed by an HNSW scan.
 type RowPair = (Vec<u8>, Vec<u8>);
 
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, map_catalog_err},
   hnsw::{
     codec::{
       ADJACENCY_TAG, DELTA_TAG, HANDLE_TAG, HnswConfig, HnswState, KvHnsw, META_TAG, REVERSE_TAG,
@@ -51,8 +50,6 @@ pub const DEFAULT_HNSW_EF_CONSTRUCTION: usize = 64;
 pub const DEFAULT_HNSW_MAX_LEVEL: usize = 12;
 /// Page size of one streaming scan.
 const SCAN_PAGE: u32 = 1_024;
-/// Metrics label of internal vector search reads and writes.
-const REQUEST_SOURCE: &str = "internal_hnsw";
 
 /// One cached adjacency row.
 type NeighborRc = Rc<[u64]>;
@@ -141,8 +138,8 @@ impl UpperLayerCache {
   }
 }
 
-/// One vector index over a TiKV backend.
-pub struct KvHnswIndex<B: KvClient> {
+/// One vector index over a KV backend.
+pub struct KvHnswIndex<B: KvStore> {
   backend: B,
   spec: KvHnsw,
   metric: VectorMetric,
@@ -174,7 +171,7 @@ pub struct KvHnswIndex<B: KvClient> {
 /// One read snapshot plus the in-batch adjacency overlay of a merge.
 #[derive(Clone, Copy)]
 struct ReadCtx<'a> {
-  ts: u64,
+  ts: HlcTs,
   budget: TimeoutBudget,
   overlay: Option<&'a AdjMap>,
   /// Bypass the read-through caches so a merge observes the snapshot exactly.
@@ -183,7 +180,7 @@ struct ReadCtx<'a> {
 
 impl ReadCtx<'_> {
   /// A plain read with no pending merge writes.
-  const fn read(ts: u64, budget: TimeoutBudget) -> ReadCtx<'static> {
+  const fn read(ts: HlcTs, budget: TimeoutBudget) -> ReadCtx<'static> {
     ReadCtx {
       ts,
       budget,
@@ -201,7 +198,7 @@ struct NodeData {
   tombstone: bool,
 }
 
-impl<B: KvClient> KvHnswIndex<B> {
+impl<B: KvStore> KvHnswIndex<B> {
   /// Creates an index over `backend` with the given metric and cache capacity.
   pub fn new(backend: B, spec: KvHnsw, metric: VectorMetric, cache_cap: usize) -> Result<Self> {
     spec.validate()?;
@@ -373,15 +370,14 @@ impl<B: KvClient> KvHnswIndex<B> {
     node: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<(HandleSpace, Vec<u8>)>> {
-    let ts = self.backend.tso().await?;
-    self.handle_row_of_node_at(node, ts, budget).await
+    self.handle_row_of_node_at(node, None, budget).await
   }
 
-  /// Reads the handle space and bytes mapped to one node at a fixed snapshot.
+  /// Reads the handle space and bytes mapped to one node at an optional snapshot.
   async fn handle_row_of_node_at(
     &self,
     node: u64,
-    ts: u64,
+    ts: Option<HlcTs>,
     budget: TimeoutBudget,
   ) -> Result<Option<(HandleSpace, Vec<u8>)>> {
     let Some(raw) = self.get_row_at(&self.handle_key(node), ts, budget).await? else {
@@ -401,15 +397,24 @@ impl<B: KvClient> KvHnswIndex<B> {
     handle: &Handle,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
-    let ts = self.backend.tso().await?;
-    self.node_of_handle_at(handle, ts, budget).await
+    self.node_of_handle_impl(handle, None, budget).await
   }
 
   /// Reads the node mapped to one handle at an explicit snapshot timestamp.
   pub async fn node_of_handle_at(
     &self,
     handle: &Handle,
-    ts: u64,
+    ts: HlcTs,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    self.node_of_handle_impl(handle, Some(ts), budget).await
+  }
+
+  /// Reads the node mapped to one handle at an optional snapshot timestamp.
+  async fn node_of_handle_impl(
+    &self,
+    handle: &Handle,
+    ts: Option<HlcTs>,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
     let Some(raw) = self
@@ -435,13 +440,27 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Number of nodes this handle committed to the queue and has not observed
   /// drained yet.
   ///
-  /// The queue itself is authoritative in TiKV. Transaction-local enqueues are
-  /// never published before the caller commits, and every successful flush
+  /// The queue itself is authoritative in storage. Transaction-local enqueues
+  /// are never published before the caller commits, and every successful flush
   /// reconciles the view with the persisted prefix, so a rollback or another
   /// writer's merge can never leave a permanent phantom entry.
   #[inline]
   pub fn delta_len(&self) -> usize {
     self.pending.len()
+  }
+
+  /// Reads a batch of keys at `ts` and records their physical byte widths.
+  async fn batch_get_at(
+    &self,
+    key_li: &[Vec<u8>],
+    ts: Option<HlcTs>,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    let deadline = budget_deadline(budget)?;
+    let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    let value_li = self.backend.batch_get(&key_ref_li, ts, deadline).await?;
+    self.observe_get(key_li, &value_li);
+    Ok(value_li)
   }
 
   /// Read-only snapshot of the configuration row and mutable state.
@@ -451,18 +470,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     let config_key = self.meta_key();
     let state_key = self.state_key();
     let key_li = vec![config_key, state_key];
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li: key_li.clone(),
-        ts: ctx.ts,
-        mode: ReadMode::Leader,
-        budget: ctx.budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
     let mut value_li = value_li.into_iter();
     let config = match value_li.next().flatten() {
       Some(raw) => Some(HnswConfig::decode(&raw)?),
@@ -519,19 +527,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     if key_li.is_empty() {
       return Ok(out);
     }
-    let observe_key_li = key_li.clone();
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li,
-        ts: ctx.ts,
-        mode: ReadMode::Leader,
-        budget: ctx.budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&observe_key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
     for (level, raw) in key_level_li.into_iter().zip(value_li) {
       let Some(raw) = raw else {
         continue;
@@ -612,19 +608,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     if key_li.is_empty() {
       return Ok(out);
     }
-    let observe_key_li = key_li.clone();
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li,
-        ts: ctx.ts,
-        mode: ReadMode::Leader,
-        budget: ctx.budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    self.observe_get(&observe_key_li, &value_li);
+    let value_li = self.batch_get_at(&key_li, Some(ctx.ts), ctx.budget).await?;
     for ((id, kind), raw) in key_meta_li.into_iter().zip(value_li) {
       let Some(slot) = out.get_mut(&id) else {
         continue;
@@ -710,42 +694,26 @@ impl<B: KvClient> KvHnswIndex<B> {
     limit: u32,
     ctx: ReadCtx<'_>,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    Ok(
-      self
-        .backend
-        .scan(ScanReq {
-          begin,
-          end,
-          limit,
-          ts: ctx.ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: false,
-          request_source: LocalHipStr::from(REQUEST_SOURCE),
-          budget: ctx.budget,
-          now: Instant::now(),
-        })
-        .await?,
-    )
+    let deadline = budget_deadline(ctx.budget)?;
+    let limit_n = usize::try_from(limit).unwrap_or(usize::MAX);
+    let pair_li = self
+      .backend
+      .scan(&KeyRange::forward(begin, end, limit_n), Some(ctx.ts), deadline)
+      .await?;
+    Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
   }
 
-  /// Commits mutations read at the request snapshot.
-  async fn commit_at(
+  /// Commits mutations on an open transaction and records usage accounting.
+  async fn commit_txn_at(
     &self,
-    mutation_li: Vec<MutationEntry>,
-    primary: &[u8],
-    ctx: ReadCtx<'_>,
+    txn: B::Txn,
+    mutation_li: Vec<CatalogMutation>,
+    budget: TimeoutBudget,
   ) -> Result<()> {
     let usage_delta = self.commit_usage_delta(&mutation_li);
-    let commit_ts = commit_mutation_li_at(
-      &self.backend,
-      ctx.ts,
-      mutation_li,
-      primary,
-      ctx.budget,
-      REQUEST_SOURCE,
-    )
-    .await?;
+    let commit_ts = commit_txn_mutations(&self.backend, txn, mutation_li, budget)
+      .await
+      .map_err(map_catalog_err)?;
     self.record_committed_usage(usage_delta, commit_ts);
     Ok(())
   }

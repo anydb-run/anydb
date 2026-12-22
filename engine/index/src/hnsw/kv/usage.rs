@@ -6,10 +6,10 @@
 //! from the batched reads that prepared the write, so commit performs no
 //! snapshot read RPC.
 
-use anydb_kv::{MutOp, MutationEntry};
+use anydb_catalog::{CatalogMutation, CatalogOp};
 use ihash::{HashMap, HashMapExt};
 
-use super::{KvClient, KvHnswIndex, RowPair};
+use super::{KvHnswIndex, KvStore, RowPair};
 
 /// Encoded physical bytes of one HNSW sidecar key/value pair.
 ///
@@ -21,7 +21,7 @@ fn hnsw_object_byte(key: &[u8], value: &[u8]) -> u64 {
   u64::try_from(byte).unwrap_or(u64::MAX)
 }
 
-impl<B: KvClient> KvHnswIndex<B> {
+impl<B: KvStore> KvHnswIndex<B> {
   /// Takes the signed graph byte delta and newest commit timestamp buffered by
   /// this index since the previous take.
   #[must_use]
@@ -38,6 +38,12 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Clears observed old widths before one atomic write attempt.
   pub(super) fn clear_observed(&self) {
     self.observed_byte.borrow_mut().clear();
+  }
+
+  /// Records the old encoded width of one point read.
+  pub(super) fn observe_one(&self, key: &[u8], value: Option<&[u8]>) {
+    let width = value.map_or(0, |raw| hnsw_object_byte(key, raw));
+    self.observed_byte.borrow_mut().insert(key.to_vec(), width);
   }
 
   /// Records the old encoded width of one batched snapshot read.
@@ -78,7 +84,7 @@ impl<B: KvClient> KvHnswIndex<B> {
 
   /// Computes the exact key+value byte delta of `mutation_li` under this
   /// index prefix from widths already recorded by the write path.
-  pub(super) fn commit_usage_delta(&self, mutation_li: &[MutationEntry]) -> i64 {
+  pub(super) fn commit_usage_delta(&self, mutation_li: &[CatalogMutation]) -> i64 {
     let observed = self.observed_byte.borrow();
     let mut updated: HashMap<&[u8], u64> = HashMap::with_capacity(mutation_li.len());
     let mut delta = 0_i64;
@@ -86,10 +92,10 @@ impl<B: KvClient> KvHnswIndex<B> {
       if !mutation.key.starts_with(&self.prefix) {
         continue;
       }
-      let after = match mutation.op {
-        MutOp::Put => hnsw_object_byte(&mutation.key, &mutation.value),
-        MutOp::Delete => 0,
-        MutOp::Lock | MutOp::SharedLock => continue,
+      let after = match &mutation.op {
+        CatalogOp::Put(value) => hnsw_object_byte(&mutation.key, value),
+        CatalogOp::Delete => 0,
+        CatalogOp::Lock | CatalogOp::SharedLock => continue,
       };
       let key = mutation.key.as_slice();
       let before = updated

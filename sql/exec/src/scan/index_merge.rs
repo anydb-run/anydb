@@ -48,7 +48,7 @@ enum IndexMergeBranchExec {
 /// transaction snapshot and local write overlay, sorts and deduplicates the
 /// resulting row handles in physical key order within `work_mem`, and
 /// batch-fetches base-table rows via `batch_get_projected_row_li`.
-pub struct IndexMergeExec<B: KvClient = TiKvClient> {
+pub struct IndexMergeExec<B: KvStore> {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
   branch_li: Vec<IndexMergeBranchExec>,
@@ -64,7 +64,7 @@ pub struct IndexMergeExec<B: KvClient = TiKvClient> {
   handles_ready: bool,
 }
 
-impl<B: KvClient> IndexMergeExec<B> {
+impl<B: KvStore> IndexMergeExec<B> {
   /// Creates an empty `IndexMerge` executor; add branches with
   /// [`Self::with_branch_index`] and [`Self::with_branch_pk`].
   pub fn new(

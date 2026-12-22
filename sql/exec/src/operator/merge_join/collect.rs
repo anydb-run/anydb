@@ -1,6 +1,6 @@
 // Input materialization and sort helpers shared by blocking operators.
 /// Collects every row while charging each materialized row against `work_mem`.
-pub(crate) async fn collect_work_mem_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) async fn collect_work_mem_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   input: &mut PhysExec<B>,
   ctx: &mut ExecContext<D, P, B>,
   limit_byte: usize,
@@ -20,7 +20,7 @@ pub(crate) async fn collect_work_mem_async<D: SqlDialect, P: SysViewHostSpi, B: 
 }
 
 /// Collects at most `max` rows, stopping once the bound is reached.
-pub async fn collect_bounded_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub async fn collect_bounded_async<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   input: &mut PhysExec<B>,
   ctx: &mut ExecContext<D, P, B>,
   max: usize,

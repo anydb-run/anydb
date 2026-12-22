@@ -1,18 +1,23 @@
-use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
-use anydb_exec::{Error as ExecError, ExecContext};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_sql_dialect::{NoSysView, PgDialect};
-use anydb_store::TableStore;
-use hio::{MockRuntime, sync::AbortSource, yield_now};
 use std::rc::Rc;
 
-use super::{TestResult, int, lineitem_meta, CaseCfg, compile_case, drain_exec, open_txn, outer_row, HOT_PREFIX_ROWS, seed_hot_prefix, assert_bounded_pages};
+use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
+use anydb_exec::{Error as ExecError, ExecContext};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_sql_dialect::{NoSysView, PgDialect};
+use anydb_store::TableStore;
+use hio::{MockRuntime, yield_now};
+use hio_sync::AbortSource;
+
+use super::{
+  CaseCfg, HOT_PREFIX_ROWS, TestResult, assert_bounded_pages, compile_case, drain_exec, int,
+  lineitem_meta, open_txn, outer_row, seed_hot_prefix,
+};
 
 #[test]
 fn prefix_exists_hot_prefix_first_row_hit_reads_one_bounded_page() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let txn = seed_hot_prefix(&cluster, &meta, HOT_PREFIX_ROWS).await?;
     let outer_rows = vec![outer_row(int(1), 10, 1, 10)];
@@ -35,7 +40,7 @@ fn prefix_exists_hot_prefix_first_row_hit_reads_one_bounded_page() -> TestResult
 fn prefix_exists_hot_prefix_last_row_hit_scans_bounded_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let txn = seed_hot_prefix(&cluster, &meta, HOT_PREFIX_ROWS).await?;
     let outer_rows = vec![outer_row(int(1), 10, 1, 10)];
@@ -61,7 +66,7 @@ fn prefix_exists_hot_prefix_last_row_hit_scans_bounded_pages() -> TestResult {
 fn prefix_exists_hot_prefix_without_match_scans_bounded_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let txn = seed_hot_prefix(&cluster, &meta, HOT_PREFIX_ROWS).await?;
     let outer_rows = vec![outer_row(int(1), 10, 1, 10)];
@@ -87,13 +92,10 @@ fn prefix_exists_hot_prefix_without_match_scans_bounded_pages() -> TestResult {
 fn prefix_exists_hot_prefix_not_exists_returns_only_missing_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let txn = seed_hot_prefix(&cluster, &meta, HOT_PREFIX_ROWS).await?;
-    let outer_rows = vec![
-      outer_row(int(1), 10, 1, 10),
-      outer_row(int(2), 10, 1, 10),
-    ];
+    let outer_rows = vec![outer_row(int(1), 10, 1, 10), outer_row(int(2), 10, 1, 10)];
     let expected = vec![outer_rows[1].clone()];
     let mut exec = compile_case(
       meta,
@@ -116,7 +118,7 @@ fn prefix_exists_hot_prefix_not_exists_returns_only_missing_keys() -> TestResult
 fn prefix_exists_hot_prefix_residual_uses_per_outer_row_result() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let txn = seed_hot_prefix(&cluster, &meta, HOT_PREFIX_ROWS).await?;
     let outer_rows = vec![
@@ -149,13 +151,10 @@ fn prefix_exists_hot_prefix_residual_uses_per_outer_row_result() -> TestResult {
 fn prefix_exists_hot_prefix_residual_stops_when_all_outer_rows_hit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let txn = seed_hot_prefix(&cluster, &meta, HOT_PREFIX_ROWS).await?;
-    let outer_rows = vec![
-      outer_row(int(1), 10, 1, 10),
-      outer_row(int(1), 10, 1, 20),
-    ];
+    let outer_rows = vec![outer_row(int(1), 10, 1, 10), outer_row(int(1), 10, 1, 20)];
     let mut exec = compile_case(
       meta,
       txn,
@@ -180,7 +179,7 @@ fn prefix_exists_hot_prefix_residual_stops_when_all_outer_rows_hit() -> TestResu
 fn prefix_exists_cancel_mid_prefix_does_not_keep_partial_result() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let txn = seed_hot_prefix(&cluster, &meta, HOT_PREFIX_ROWS).await?;
     let outer_rows = vec![outer_row(int(1), 10, 1, 10)];
@@ -207,7 +206,7 @@ fn prefix_exists_cancel_mid_prefix_does_not_keep_partial_result() -> TestResult 
     })
     .detach();
     let mut cancel_ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
         .with_work_mem(4_096)
         .with_abort(abort.token());
     let err = exec
@@ -221,14 +220,12 @@ fn prefix_exists_cancel_mid_prefix_does_not_keep_partial_result() -> TestResult 
     // Remove the matching row after the reader snapshot. A retry must rescan
     // from the original snapshot instead of trusting a partial miss.
     let store = TableStore::new(meta, ColId::new(1))?;
-    let values = [int(1), OwnedDatum::Int4(
-      i32::try_from(HOT_PREFIX_ROWS).unwrap_or(i32::MAX),
-    )];
-    let handle = anydb_exec::encode_pk_handle_ordered(
-      store.meta(),
-      &[&values[0], &values[1]],
-    )?
-    .ok_or(ExecError::Invalid("invalid lineitem key"))?;
+    let values = [
+      int(1),
+      OwnedDatum::Int4(i32::try_from(HOT_PREFIX_ROWS).unwrap_or(i32::MAX)),
+    ];
+    let handle = anydb_exec::encode_pk_handle_ordered(store.meta(), &[&values[0], &values[1]])?
+      .ok_or(ExecError::Invalid("invalid lineitem key"))?;
     let mut writer = open_txn(&cluster).await?;
     assert!(store.delete(&mut writer, &handle).await?);
     writer.commit().await?;

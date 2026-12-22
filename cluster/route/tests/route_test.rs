@@ -2,10 +2,10 @@ use core::mem::size_of;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
-use anydb_cluster_hash::NodeId;
 use anydb_cluster_route::{ClusterRouter, RouteErr, RouteSource};
 use anydb_cluster_topo::{MemberState, OverrideReason, TopoView};
 use anydb_obj_api::Epoch;
+use memento_hash::NodeId;
 
 fn make_topo() -> TopoView {
   let mut topo = TopoView::default();

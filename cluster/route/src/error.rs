@@ -1,8 +1,8 @@
 //! Error types for cluster routing and retry coordination.
 
-use anydb_cluster_hash::{HashErr, NodeId, ShardId};
 use anydb_cluster_topo::TopoErr;
 use anydb_obj_api::Epoch;
+use memento_hash::{Error as HashErr, NodeId, ShardId};
 use thiserror::Error;
 
 /// Error returned by [`crate::ClusterRouter`].

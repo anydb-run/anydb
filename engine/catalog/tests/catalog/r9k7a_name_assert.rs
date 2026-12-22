@@ -1,6 +1,6 @@
 //! r9k7a: catalog name keys are unique and move/rename never leaves dirty rows.
 
-use std::{error, time::Instant};
+use std::error;
 
 use anydb_base::{
   ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
@@ -10,17 +10,14 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, ColumnMeta, DatabaseMeta, FIRST_USER_OID, MetaKind, MetaObject,
   ReplicaIdentity, TableExtList, TableMeta, meta_name_key, meta_name_schema_prefix,
 };
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvStore};
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> TestResult<Catalog<MockTiKvClient>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &MockKvCluster) -> TestResult<Catalog<ScopedMemKvStore>> {
+  Ok(Catalog::new(cluster.scoped_by_name("anydb")?)?)
 }
 
 fn database_meta() -> DatabaseMeta {
@@ -103,37 +100,29 @@ fn view(object_id: u64, name: &str) -> MetaObject {
 }
 
 async fn name_rows(
-  backend: &MockTiKvClient,
+  backend: &ScopedMemKvStore,
   schema_id: SchemaId,
-  budget: TimeoutBudget,
+  _budget: TimeoutBudget,
 ) -> TestResult<Vec<(Vec<u8>, Vec<u8>)>> {
   let begin = meta_name_schema_prefix(1, 2, schema_id.get());
   let end = anydb_base::strinc(&begin).ok_or("name prefix overflow")?;
-  let ts = backend.tso().await?;
+  let pair_li = backend
+    .scan(&KeyRange::forward(begin, end, 64), None, None)
+    .await?;
   Ok(
-    backend
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: 64,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "test".into(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?,
+    pair_li
+      .into_iter()
+      .map(|pair| (pair.key, pair.val))
+      .collect(),
   )
 }
 
 #[test]
 fn r9k7a_move_rename_keeps_source_name_range_clean_and_rejects_collision() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
-    let backend = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let backend = cluster.scoped_by_name("anydb")?;
     let budget = TimeoutBudget::empty();
     let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
@@ -230,7 +219,7 @@ fn r9k7a_move_rename_keeps_source_name_range_clean_and_rejects_collision() -> Te
 #[test]
 fn r9k7a_meta_object_name_writes_reject_collision_without_overwrite() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org_id = OrgId::new(1);
@@ -345,7 +334,7 @@ fn r9k7a_meta_object_name_writes_reject_collision_without_overwrite() -> TestRes
 #[test]
 fn r9k7a_concurrent_register_same_table_name_has_one_winner() -> TestResult {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cat_a = catalog(&cluster)?;
     let cat_b = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();

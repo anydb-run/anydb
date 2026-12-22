@@ -3,7 +3,7 @@ use std::error;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, DatabaseMeta, Error, FIRST_USER_OID, MetaKind, MetaObject};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -45,9 +45,8 @@ fn view(id: u64, name: &str) -> MetaObject {
 fn meta_object_round_trip_and_delete() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
     let budget = TimeoutBudget::empty();
     catalog
       .register_database(OrgId::new(1), &database(), None, budget)
@@ -120,9 +119,8 @@ fn meta_object_round_trip_and_delete() -> TestResult {
 fn object_write_needs_parent_database_and_schema() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
     let budget = TimeoutBudget::empty();
     assert!(matches!(
       catalog.put_view(&view(7, "v1"), budget).await,
@@ -180,9 +178,8 @@ fn object_write_needs_parent_database_and_schema() -> TestResult {
 fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
     let budget = TimeoutBudget::empty();
     catalog
       .register_database(OrgId::new(1), &database(), None, budget)

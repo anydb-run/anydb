@@ -11,11 +11,11 @@ use anydb_base::{
   DatabaseId, OrgId, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
   SqlType,
 };
-use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
-use anydb_plugin_spi::{
-  LocalPluginCallCtx, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult, PluginVolatility,
-  Result as SpiResult, plugin_err,
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginSqlResult, PluginVolatility, Result as SpiResult, plugin_err,
 };
+use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 type RawV1 = unsafe extern "C" fn(*mut c_void) -> usize;
 

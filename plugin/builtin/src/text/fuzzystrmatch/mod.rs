@@ -7,7 +7,8 @@ mod metaphone;
 mod soundex;
 
 use anydb_base::SqlType;
-use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginManifest, PluginSpec};
+use anydb_engine_spi::PluginFuncDef;
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec};
 
 /// PostgreSQL `fuzzystrmatch` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]

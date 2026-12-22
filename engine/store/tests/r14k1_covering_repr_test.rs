@@ -12,17 +12,24 @@ use anydb_base::{
   ColId, DatabaseId, IndexId, JsonbDoc, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType,
   TableId, TierPolicy,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::{Handle, ScalarValue};
-use anydb_kv::KvClient;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
-#[path = "support/mod.rs"]
-mod support;
-
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+async fn begin(
+  cluster: &MockKvCluster,
+  cfg: SqlTxnCfg,
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  let mut txn = SqlTxn::begin(store, cfg).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
+}
 
 const KEY_COL: ColId = ColId::new(1);
 const F4_COL: ColId = ColId::new(2);
@@ -102,7 +109,7 @@ fn covering_table(unique: bool) -> (TableMeta, IndexMeta) {
   (meta, index)
 }
 
-fn index_mutation_cnt<B: KvClient>(txn: &SqlTxn<B>, prefix: &[u8]) -> usize {
+fn index_mutation_cnt<B: KvStore>(txn: &SqlTxn<B>, prefix: &[u8]) -> usize {
   txn.overlay().map_or(0, |overlay| {
     overlay
       .iter()
@@ -111,7 +118,7 @@ fn index_mutation_cnt<B: KvClient>(txn: &SqlTxn<B>, prefix: &[u8]) -> usize {
   })
 }
 
-async fn assert_row_and_index_match<B: KvClient>(
+async fn assert_row_and_index_match<B: KvStore>(
   store: &TableStore,
   txn: &mut SqlTxn<B>,
   index: &IndexMeta,
@@ -197,7 +204,7 @@ async fn assert_row_and_index_match<B: KvClient>(
 }
 
 async fn run_repr_suite(unique: bool) -> TestResult {
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let (meta, index) = covering_table(unique);
   let store = TableStore::new(meta, KEY_COL)?;
   let spec = store.prepare_backfill(&index)?;
@@ -218,7 +225,7 @@ async fn run_repr_suite(unique: bool) -> TestResult {
     other: 1,
   };
 
-  let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+  let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
   store.insert(&mut txn, &handle, &cur.clone().into_field_li())?;
   txn.commit().await?;
 
@@ -267,7 +274,7 @@ async fn run_repr_suite(unique: bool) -> TestResult {
   ];
 
   for next in step_li {
-    let mut txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     assert!(
       store
         .update(&mut txn, &handle, &next.clone().into_field_li())
@@ -276,14 +283,14 @@ async fn run_repr_suite(unique: bool) -> TestResult {
     assert_eq!(index_mutation_cnt(&txn, &index_prefix), 1);
     txn.commit().await?;
 
-    let mut reader = support::begin(&cluster, SqlTxnCfg::new()).await?;
+    let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_row_and_index_match(&store, &mut reader, &index, &handle, &next).await?;
     reader.rollback().await?;
     cur = next;
   }
 
   // Identical representation produces zero index mutations.
-  let mut same_txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+  let mut same_txn = begin(&cluster, SqlTxnCfg::new()).await?;
   assert!(
     store
       .update(&mut same_txn, &handle, &cur.clone().into_field_li())
@@ -297,7 +304,7 @@ async fn run_repr_suite(unique: bool) -> TestResult {
     other: 99,
     ..cur.clone()
   };
-  let mut other_txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+  let mut other_txn = begin(&cluster, SqlTxnCfg::new()).await?;
   assert!(
     store
       .update(&mut other_txn, &handle, &other_only.clone().into_field_li())
@@ -316,7 +323,7 @@ async fn run_repr_suite(unique: bool) -> TestResult {
     jb: jb_1_0,
     other: 123,
   };
-  let mut rb_txn = support::begin(&cluster, SqlTxnCfg::new()).await?;
+  let mut rb_txn = begin(&cluster, SqlTxnCfg::new()).await?;
   assert!(
     store
       .update(&mut rb_txn, &handle, &pending.into_field_li())
@@ -325,7 +332,7 @@ async fn run_repr_suite(unique: bool) -> TestResult {
   assert_eq!(index_mutation_cnt(&rb_txn, &index_prefix), 1);
   rb_txn.rollback().await?;
 
-  let mut after_rb = support::begin(&cluster, SqlTxnCfg::new()).await?;
+  let mut after_rb = begin(&cluster, SqlTxnCfg::new()).await?;
   assert_row_and_index_match(&store, &mut after_rb, &index, &handle, &cur).await?;
   after_rb.rollback().await?;
 

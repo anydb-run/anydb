@@ -287,10 +287,6 @@ fn overlay_iter_rev<'a>(
 pub(super) const FLUSHED_WINDOW_MAX: usize = 1_024;
 pub(super) const FLUSHED_WINDOW_BYTE: usize = 1 << 20;
 
-pub(super) fn pick_key_li(key_li: &[Vec<u8>], pos_li: &[usize]) -> Vec<Vec<u8>> {
-  pos_li.iter().map(|&pos| key_li[pos].clone()).collect()
-}
-
 pub(super) fn fill_value_li(
   out_li: &mut [Option<Vec<u8>>],
   pos_li: &[usize],
@@ -301,13 +297,6 @@ pub(super) fn fill_value_li(
       *slot = value;
     }
   }
-}
-
-pub(super) fn key_sub_li(key_li: &[Vec<u8>], pos_li: &[usize], idx_li: &[usize]) -> Vec<Vec<u8>> {
-  idx_li
-    .iter()
-    .map(|&index| key_li[pos_li[index]].clone())
-    .collect()
 }
 
 pub(super) fn scan_limit(limit: u32) -> (usize, u32) {

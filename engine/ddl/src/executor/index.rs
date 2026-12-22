@@ -3,10 +3,13 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{ColId, Error as BaseError, IndexId, TimeoutBudget, tso_physical_ms};
-use anydb_catalog::{IndexKind, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key, obj_key};
+use anydb_catalog::{
+  CatalogMutation, IndexKind, IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key,
+  obj_key,
+};
+use anydb_cdc::{Error as CdcError, kv_err_is_retryable, kv_err_timeout_kind};
 use anydb_index::Error as IndexError;
-use anydb_kv::{GcPd, KvClient, KvError, MutationEntry};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
 use anydb_store::{Error as StoreError, index_range};
 use hio_sync::AbortToken;
 
@@ -18,8 +21,8 @@ use super::{
   set_index_state,
 };
 use crate::{
-  error::{Error, Result},
-  gc::GcTask,
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64},
+  gc::{GcTask, SafePointPlane},
   job::{DdlJob, DdlJobState, DdlKind, JobCheckpoint, TableLease},
 };
 
@@ -42,10 +45,7 @@ pub(super) fn cleanup_budget() -> TimeoutBudget {
 ///
 /// The lifecycle state is excluded because every stage transition rewrites it,
 /// while the identity, columns and physical family must stay fixed.
-fn same_index_definition(
-  left: &anydb_catalog::IndexMeta,
-  right: &anydb_catalog::IndexMeta,
-) -> bool {
+fn same_index_definition(left: &IndexMeta, right: &IndexMeta) -> bool {
   left.index_id == right.index_id
     && left.name == right.name
     && left.pg_oid == right.pg_oid
@@ -69,16 +69,13 @@ pub(super) struct ResumeIndexCall<'a> {
   pub(super) preserve_on_abort: bool,
 }
 
-impl<B: KvClient> DdlExecutor<B> {
-  pub(super) async fn resume_index_inner<G: GinBackfillHost, P: GcPd>(
+impl<B: KvStore + Clone> DdlExecutor<B> {
+  pub(super) async fn resume_index_inner<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     spec: ResumeIndexCall<'_>,
-    pd: &P,
+    safe_point: &P,
     req: IndexBuildReq<'_, G>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
+  ) -> Result<CreateIndexReport> {
     let ResumeIndexCall {
       meta,
       job,
@@ -100,8 +97,7 @@ impl<B: KvClient> DdlExecutor<B> {
       .ok_or(Error::LeaseLost)?;
     let shard = lease.shard();
     let outcome = async {
-      let start_ts = self.backend().tso().await?;
-      let (current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+      let (current, _ext_li) = self.read_current_latest(meta, budget).await?;
       let index = match current.index(IndexId::new(checkpoint.object_id)) {
         Some(existing) => {
           if existing.state == IndexState::Absent {
@@ -147,7 +143,7 @@ impl<B: KvClient> DdlExecutor<B> {
             handle_col,
             batch,
             hnsw_target: None,
-            pd: Some(pd),
+            safe_point: Some(safe_point),
             usage_log: None,
           },
           job,
@@ -233,7 +229,11 @@ impl<B: KvClient> DdlExecutor<B> {
       .ok_or(Error::LeaseLost)?;
     let shard = lease.shard();
     let outcome = async {
-      let start_ts = self.backend().tso().await?;
+      let deadline = budget_deadline(budget)?;
+      let probe = self.backend().begin(deadline).await?;
+      let start_ts = hlc_to_tso_u64(probe.start_ts());
+      let _ = probe.rollback().await;
+      let start_ts = start_ts?;
       let raw_id = self
         .alloc
         .next_ddl_job_id(meta.org_id, tso_physical_ms(start_ts), budget)
@@ -310,8 +310,13 @@ impl<B: KvClient> DdlExecutor<B> {
     let gc_task_id = None;
     let mut state_li = Vec::new();
     loop {
-      let start_ts = self.backend().tso().await?;
-      let (mut current, _ext_li) = self.read_current(meta, start_ts, budget).await?;
+      let deadline = budget_deadline(budget)?;
+      let probe = self.backend().begin(deadline).await?;
+      let start_ts = hlc_to_tso_u64(probe.start_ts());
+      let current = self.read_current_in_txn(&probe, meta, budget).await;
+      let _ = probe.rollback().await;
+      let start_ts = start_ts?;
+      let (mut current, _ext_li) = current?;
       let Some(index) = current.index(index_id).cloned() else {
         return Ok((start_ts, current, gc_task_id, state_li));
       };
@@ -346,24 +351,21 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Runs the phase transitions of one job after its row is durable.
-  pub(super) async fn run_index_job<G: GinBackfillHost, P: GcPd>(
+  pub(super) async fn run_index_job<G: GinBackfillHost, P: SafePointPlane>(
     &self,
     build: IndexBuild<'_, P>,
     job: &mut DdlJob,
     lease: &TableLease<'_, B>,
     call: DdlCall<'_>,
     gin: &mut G,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
+  ) -> Result<CreateIndexReport> {
     let IndexBuild {
       meta,
       index,
       handle_col,
       batch,
       hnsw_target,
-      pd,
+      safe_point,
       usage_log,
     } = build;
     let DdlCall { budget, abort } = call;
@@ -376,7 +378,7 @@ impl<B: KvClient> DdlExecutor<B> {
       abort,
       batch,
       hnsw_target,
-      pd,
+      safe_point,
       gin,
       handle_col,
       usage_log,
@@ -422,16 +424,15 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<()> {
     let DdlCall { budget, abort } = call;
     loop {
-      let start_ts = self.backend().tso().await?;
       let Some((mut current, _ext_li)) = self
-        .read_table(
+        .read_table_at(
           (
             meta.org_id.get(),
             meta.db_id.get(),
             meta.schema_id.get(),
             meta.table_id.get(),
           ),
-          start_ts,
+          None,
           budget,
         )
         .await?
@@ -478,56 +479,72 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<(u64, TableMeta, Option<u64>)> {
     let DdlCall { budget, abort } = call;
     let (commit_ts, current, task_id, ver) = self
-      .retry_schema_cas(budget, |start_ts| async move {
-        let (mut current, ext_li) = self.read_current(meta, start_ts, budget).await?;
-        let Some(index) = current.index(index_id).cloned() else {
-          return Err(Error::InvalidTable(
-            "index disappeared before its final transition",
-          ));
-        };
-        if index.state != IndexState::DeleteOnly {
-          return Err(Error::InvalidTable("index left the delete-only state"));
+      .retry_schema_cas(budget, |txn, start_ts| async move {
+        let prep: Result<_> = async {
+          let (mut current, ext_li) = self.read_current_in_txn(&txn, meta, budget).await?;
+          let Some(index) = current.index(index_id).cloned() else {
+            return Err(Error::InvalidTable(
+              "index disappeared before its final transition",
+            ));
+          };
+          if index.state != IndexState::DeleteOnly {
+            return Err(Error::InvalidTable("index left the delete-only state"));
+          }
+          let index_key_id =
+            i64::try_from(index_id.get()).map_err(|_| Error::InvalidTable("index id overflows"))?;
+          // A partitioned HNSW build writes every leaf node into the parent
+          // physical graph, so the orphaned range must be taken from that
+          // explicit target instead of the leaf descriptor.
+          let phys_table_id =
+            hnsw_target.map_or(current.phys_table_id, |target| target.phys_table_id);
+          let range = index_range(phys_table_id, index_key_id).to_kv_bounds();
+          current.index_li.retain(|item| item.index_id != index_id);
+          current.table_version = current.table_version.saturating_add(1);
+          let task_id = self.next_task_id(start_ts, budget).await?;
+          let mut task = GcTask::new(
+            task_id,
+            current.org_id.get(),
+            start_ts,
+            phys_table_id,
+            vec![range],
+          );
+          task.stamp_keyspace(self.keyspace(), self.keyspace_slot);
+          let (ver, mut mutation_li) = self
+            .schema_mutation_in_txn(&txn, &current, start_ts, SchemaDiffKind::Alter, budget)
+            .await?;
+          let obj = obj_key(
+            current.org_id.get(),
+            current.db_id.get(),
+            current.schema_id.get(),
+            current.table_id.get(),
+          );
+          mutation_li.push(
+            CatalogMutation::put(
+              &obj,
+              &current
+                .encode_with_ext(self.catalog_epoch(current.org_id, current.db_id), &ext_li)?,
+            )
+            .with_cond(WriteCond::IfPresent),
+          );
+          mutation_li.extend(
+            lease
+              .fence_mutation_li(&txn, start_ts, true, budget)
+              .await?,
+          );
+          let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
+          mutation_li
+            .push(CatalogMutation::put(&gc_key, &task.encode()?).with_cond(WriteCond::IfAbsent));
+          Ok((mutation_li, current, task_id, task, ver))
         }
-        let index_key_id =
-          i64::try_from(index_id.get()).map_err(|_| Error::InvalidTable("index id overflows"))?;
-        // A partitioned HNSW build writes every leaf node into the parent
-        // physical graph, so the orphaned range must be taken from that
-        // explicit target instead of the leaf descriptor.
-        let phys_table_id =
-          hnsw_target.map_or(current.phys_table_id, |target| target.phys_table_id);
-        let range = index_range(phys_table_id, index_key_id).to_kv_bounds();
-        current.index_li.retain(|item| item.index_id != index_id);
-        current.table_version = current.table_version.saturating_add(1);
-        let task_id = self.next_task_id(start_ts, budget).await?;
-        let mut task = GcTask::new(
-          task_id,
-          current.org_id.get(),
-          start_ts,
-          phys_table_id,
-          vec![range],
-        );
-        task.stamp_keyspace(self.backend().keyspace(), self.keyspace_slot);
-        let (mut ver, mut mutation_li) = self
-          .schema_mutation_li(&current, start_ts, SchemaDiffKind::Alter, budget)
-          .await?;
-        let obj = obj_key(
-          current.org_id.get(),
-          current.db_id.get(),
-          current.schema_id.get(),
-          current.table_id.get(),
-        );
-        mutation_li.push(
-          MutationEntry::put(
-            &obj,
-            &current.encode_with_ext(self.catalog_epoch(current.org_id, current.db_id), &ext_li)?,
-          )
-          .with_assertion(Assertion::Exist),
-        );
-        mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
-        let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
-        mutation_li
-          .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
-        let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        .await;
+        let (mutation_li, current, task_id, task, mut ver) = match prep {
+          Ok(ok) => ok,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
+        };
+        let commit_ts = self.commit_schema_txn(txn, mutation_li, budget).await?;
         ver.epoch = commit_ts;
         if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
           log::warn!(
@@ -564,8 +581,8 @@ fn is_transient_recovery_error(error: &Error) -> bool {
       _ => false,
     },
     Error::Cdc(err) => match err.as_ref() {
-      anydb_cdc::Error::Kv(kv) => is_transient_kv(kv),
-      anydb_cdc::Error::Base(err) => is_transient_base(err),
+      CdcError::Kv(kv) => is_transient_kv(kv),
+      CdcError::Base(err) => is_transient_base(err),
       _ => false,
     },
     Error::Base(err) => is_transient_base(err),
@@ -586,8 +603,8 @@ fn is_transient_base(error: &BaseError) -> bool {
 }
 
 /// Whether one KV error reports a retryable timeout, conflict or transport.
-fn is_transient_kv(error: &KvError) -> bool {
-  error.timeout_kind().is_some()
-    || error.is_retryable()
-    || matches!(error, KvError::Base(BaseError::Io(_)))
+fn is_transient_kv(error: &KvErr) -> bool {
+  kv_err_timeout_kind(error).is_some()
+    || kv_err_is_retryable(error)
+    || matches!(error, KvErr::Unavailable(_) | KvErr::LockTimeout)
 }

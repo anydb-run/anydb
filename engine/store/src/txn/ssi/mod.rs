@@ -1,9 +1,8 @@
 //! Distributed serializable validation, predicate range epochs and read-set locks.
 //!
-//! A serializable writer stages `Op::Lock` for every key it only read and
-//! prewrites it with [`PessimisticAction::DoConstraintCheck`]. TiKV 9 otherwise
-//! skips the version conflict check of a lock-only prewrite, which would let
-//! two concurrent transactions commit a write skew.
+//! A serializable writer acquires exclusive read-set locks for every key it
+//! only read and re-verifies the snapshot values before committing, preventing
+//! write skew across concurrent transactions.
 //!
 //! Predicate epochs live under the table's own `_s` domain ordered by scope and
 //! key, so single-region table writes stay 1PC while range scans track only
@@ -24,17 +23,12 @@
 
 mod validate;
 
-use std::time::Instant;
-
 use anydb_base::{LeaseOwnerId, cas_backoff_wait, next_key, tso_physical_ms};
 use anydb_catalog::{
-  FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li_at, is_cas_conflict,
-  node_lease_key,
+  FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, is_cas_conflict, node_lease_key,
 };
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::PessimisticAction;
+use anydb_kv_spi::{KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_tuple::KeyBuf;
-use hipstr::LocalHipStr;
 use ihash::HashSet;
 
 pub(super) use self::validate::{RangeEpochSet, effective_scan_bounds, validate_range_epochs};
@@ -43,8 +37,11 @@ use super::{
   merge::PairLi,
   types::{ReadShape, ScanScope, SsiRange},
 };
+
+/// Exclusive key-range bounds `[begin, end)` for multi-page scoped scans.
+pub type ScanRangeBound = (Vec<u8>, Vec<u8>);
 use crate::{
-  error::{Error, Result},
+  error::{Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64},
   scope::{
     encode_epoch, is_within_table_bounds, overlaps_user_table_space, ssi_range_interval_li,
     ssi_table_range, ssi_write_key,
@@ -56,11 +53,6 @@ const SSI_GC_PAGE: u32 = 256;
 
 /// Maximum batch retries after one confirmed optimistic conflict.
 const SSI_GC_RETRY_MAX: u32 = 16;
-
-/// Request source label of SSI epoch cleanup commits.
-const SSI_GC_SOURCE: &str = "internal_ssi_gc";
-/// Request source label of snapshot registration proof checks.
-const SSI_PROOF_SOURCE: &str = "internal_ssi_proof";
 
 /// Node-incarnation safety proof attached to one serializable reader.
 ///
@@ -91,7 +83,7 @@ impl Drop for SsiSnapshotProof {
   }
 }
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Tracks the predicate epoch interval `[begin, end)` of one physical table.
   ///
   /// An empty `(begin, end)` pair covers the entire table. Ranges spanning
@@ -224,7 +216,7 @@ impl<B: KvClient> SqlTxn<B> {
   pub async fn scan_scoped_multi_page(
     &mut self,
     phys_table_id: i64,
-    range_li: &[anydb_kv::ScanRange],
+    range_li: &[ScanRangeBound],
     limit: u32,
     byte_max: usize,
   ) -> Result<Vec<(PairLi, bool)>> {
@@ -280,8 +272,9 @@ impl<B: KvClient> SqlTxn<B> {
     }
   }
 
-  /// Buffers a constraint-checked `Op::Lock` for every unprotected read key.
-  pub(super) fn lock_read_set(&mut self, written_li: &HashSet<KeyBuf>) -> Result<()> {
+  /// Acquires exclusive read-set locks for every unprotected read key and
+  /// re-verifies that none changed after `start_ts`.
+  pub(super) async fn lock_read_set(&mut self, written_li: &HashSet<KeyBuf>) -> Result<()> {
     let Some(state) = self.write_ref() else {
       return Ok(());
     };
@@ -300,21 +293,34 @@ impl<B: KvClient> SqlTxn<B> {
     if read_li.is_empty() {
       return Ok(());
     }
-    let primary = self
-      .txn
-      .state()
-      .primary
-      .clone()
-      .or_else(|| read_li.first().map(|key| key.as_slice().to_vec()))
-      .ok_or_else(|| Error::Serialization("read-set lock has no primary key"))?;
-    let mutation_li: Vec<MutationEntry> = read_li
-      .iter()
-      .map(|key| {
-        MutationEntry::lock(key.as_slice())
-          .with_pessimistic_action(PessimisticAction::DoConstraintCheck)
-      })
-      .collect();
-    self.txn.record_mutation_li(mutation_li, &primary)?;
+    let deadline = budget_deadline(self.budget)?;
+    let ref_li: Vec<&[u8]> = read_li.iter().map(KeyBuf::as_slice).collect();
+    if let Err(err) = self
+      .active_txn_mut()?
+      .lock_keys(
+        &ref_li,
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        deadline,
+      )
+      .await
+    {
+      return Err(match err {
+        KvErr::KeyLocked | KvErr::Conflict => Error::Serialization("read set changed"),
+        other => Error::from(other),
+      });
+    }
+    let start_hlc = self
+      .read_hlc
+      .unwrap_or_else(|| tso_to_hlc_u64(self.start_ts()));
+    let at_start = self
+      .backend
+      .batch_get(&ref_li, Some(start_hlc), deadline)
+      .await?;
+    let at_latest = self.backend.batch_get(&ref_li, None, deadline).await?;
+    if at_start != at_latest {
+      return Err(Error::Serialization("read set changed"));
+    }
     Ok(())
   }
 
@@ -326,14 +332,7 @@ impl<B: KvClient> SqlTxn<B> {
     if let Some(state) = self.write_ref()
       && !state.range_epoch_li.is_empty()
     {
-      validate_range_epochs(
-        &self.backend,
-        &state.range_epoch_li,
-        start_ts,
-        self.budget,
-        &self.request_source,
-      )
-      .await?;
+      validate_range_epochs(&self.backend, &state.range_epoch_li, start_ts, self.budget).await?;
     }
     Ok(())
   }
@@ -351,29 +350,18 @@ impl<B: KvClient> SqlTxn<B> {
       return Ok(());
     }
     let start_ts = proof.start_ts;
-    let ts = self.backend.tso().await?;
+    let ts = self.fresh_ts().await?;
     let now_ms = tso_physical_ms(ts);
-    let keyspace_id = self.backend.keyspace().id().get();
-    let raw_li = self
+    let keyspace_id = self.keyspace_id().get();
+    let k0 = node_lease_key(proof.node_id);
+    let k1 = GcLease::node_generation_key(proof.node_id);
+    let k2 = GcLease::ssi_safe_point_key(keyspace_id);
+    let deadline = budget_deadline(self.budget)?;
+    let mut raw_li = self
       .backend
-      .get(GetReq {
-        key_li: vec![
-          node_lease_key(proof.node_id),
-          GcLease::node_generation_key(proof.node_id),
-          GcLease::ssi_safe_point_key(keyspace_id),
-        ],
-        ts,
-        mode: ReadMode::Leader,
-        budget: self.budget,
-        now: Instant::now(),
-        request_source: self
-          .request_source
-          .clone()
-          .or_else(|| Some(LocalHipStr::from(SSI_PROOF_SOURCE))),
-      })
+      .batch_get(&[&k0, &k1, &k2], Some(tso_to_hlc_u64(ts)), deadline)
       .await?
       .into_iter();
-    let mut raw_li = raw_li;
     let lease_raw = raw_li
       .next()
       .flatten()
@@ -417,7 +405,7 @@ impl<B: KvClient> SqlTxn<B> {
     let Some(state) = self.write_ref() else {
       return Ok(false);
     };
-    let key_li: Vec<&[u8]> = state
+    let ref_li: Vec<&[u8]> = state
       .read_key_li
       .iter()
       .map(KeyBuf::as_slice)
@@ -425,21 +413,19 @@ impl<B: KvClient> SqlTxn<B> {
         !state.overlay.contains_key(*key)
           && !state.epoch_write_li.contains_key(*key)
           && !state.lock_mode.contains_key(*key)
-          && !self.txn.state().is_flushed_key(key)
+          && !state.flushed.contains_key(*key)
       })
       .collect();
-    if key_li.is_empty() {
+    if ref_li.is_empty() {
       return Ok(false);
     }
-    let key_li: Vec<Vec<u8>> = key_li.into_iter().map(<[u8]>::to_vec).collect();
-    match self
-      .snapshot_batch_get(&key_li, start_ts, ReadMode::RcCheckTs)
-      .await
-    {
-      Ok(_) => Ok(false),
-      Err(Error::Kv(KvError::Conflict | KvError::KeyLocked(_))) => Ok(true),
-      Err(err) => Err(err),
-    }
+    let deadline = budget_deadline(self.budget)?;
+    let at_start = self
+      .backend
+      .batch_get(&ref_li, Some(tso_to_hlc_u64(start_ts)), deadline)
+      .await?;
+    let at_latest = self.backend.batch_get(&ref_li, None, deadline).await?;
+    Ok(at_start != at_latest)
   }
 
   /// Tracked SSI range intervals `(begin, end)` in `_s` key space.
@@ -471,21 +457,17 @@ impl<B: KvClient> SqlTxn<B> {
       .keys()
       .map(|key| key.to_vec())
       .collect();
-    let mut mutation_li = Vec::with_capacity(key_li.len());
-    for key in &key_li {
-      mutation_li.push(
-        MutationEntry::put(key, &token)
-          .with_pessimistic_action(PessimisticAction::DoConstraintCheck),
-      );
+    {
+      let txn = self.active_txn_mut()?;
+      for key in &key_li {
+        txn.put(key.clone(), token.to_vec())?;
+      }
     }
-    let primary = self
-      .txn
-      .state()
-      .primary
-      .clone()
-      .or_else(|| key_li.first().cloned())
-      .ok_or_else(|| Error::Serialization("epoch write has no primary key"))?;
-    self.txn.record_mutation_li(mutation_li, &primary)?;
+    let state = self.write();
+    for key in key_li {
+      state.staged_key_li.push(KeyBuf::from_slice(&key));
+    }
+    state.has_kv_write = true;
     Ok(())
   }
 
@@ -527,69 +509,63 @@ impl<B: KvClient> SqlTxn<B> {
     let Some(safe_watermark_ts) = safe_watermark_ts.filter(|&ts| ts != 0) else {
       return Ok((0, None));
     };
-    let source = self
-      .request_source
-      .clone()
-      .unwrap_or_else(|| LocalHipStr::from(SSI_GC_SOURCE));
     let mut attempt = 0_u32;
     loop {
-      self.budget.check(Instant::now())?;
-      // A retry is a new transaction: it must not reuse a failed `start_ts`,
-      // whose rollback records can turn every key into a permanent conflict.
-      let start_ts = self.backend.tso().await?;
+      let deadline = budget_deadline(self.budget)?;
+      // A retry opens a fresh transaction so prior failures cannot pollute the scan.
+      let mut gc_txn = self.backend.begin(deadline).await?;
+      let start_ts = hlc_to_tso_u64(gc_txn.start_ts())?;
       let watermark_ts = safe_watermark_ts.min(start_ts);
-      let pair_li = self
-        .backend
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.to_vec(),
-          limit: SSI_GC_PAGE,
-          ts: start_ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: source.clone(),
-          budget: self.budget,
-          now: Instant::now(),
-        })
-        .await?;
+      let pair_li = match gc_txn
+        .scan(
+          &KeyRange::forward(cursor.as_slice(), end, SSI_GC_PAGE as usize),
+          deadline,
+        )
+        .await
+      {
+        Ok(pair_li) => pair_li,
+        Err(err) => {
+          let _ = gc_txn.rollback().await;
+          return Err(err.into());
+        }
+      };
       let full_page = pair_li.len() == SSI_GC_PAGE as usize;
-      let last_key = pair_li.last().map(|(key, _)| key.clone());
+      let last_key = pair_li.last().map(|pair| pair.key.clone());
       if pair_li.is_empty() {
+        let _ = gc_txn.rollback().await;
         return Ok((0, None));
       }
-      let key_li: Vec<Vec<u8>> = pair_li.iter().map(|(key, _)| key.clone()).collect();
-      let watermark_raw_li = self
-        .snapshot_batch_get(&key_li, watermark_ts, ReadMode::Leader)
-        .await?;
+      let ref_li: Vec<&[u8]> = pair_li.iter().map(|pair| pair.key.as_slice()).collect();
+      let watermark_raw_li = match self
+        .backend
+        .batch_get(&ref_li, Some(tso_to_hlc_u64(watermark_ts)), deadline)
+        .await
+      {
+        Ok(raw_li) => raw_li,
+        Err(err) => {
+          let _ = gc_txn.rollback().await;
+          return Err(err.into());
+        }
+      };
       // Re-filter against the fixed safe watermark after every conflict so a
       // key updated since the previous scan can never enter the delete batch.
       let historical_li: Vec<Vec<u8>> = pair_li
         .iter()
         .zip(watermark_raw_li)
-        .filter(|((_, latest), before)| before.as_deref() == Some(latest.as_slice()))
-        .map(|((key, _), _)| key.clone())
+        .filter(|(pair, before)| before.as_deref() == Some(pair.val.as_slice()))
+        .map(|(pair, _)| pair.key.clone())
         .collect();
       let deleted = if historical_li.is_empty() {
+        let _ = gc_txn.rollback().await;
         0
       } else {
-        let Some(primary) = historical_li.first().cloned() else {
-          return Ok((0, None));
-        };
-        let mutation_li: Vec<MutationEntry> = historical_li
-          .iter()
-          .map(|key| MutationEntry::delete(key))
-          .collect();
-        match commit_mutation_li_at(
-          &self.backend,
-          start_ts,
-          mutation_li,
-          &primary,
-          self.budget,
-          SSI_GC_SOURCE,
-        )
-        .await
-        {
+        for key in &historical_li {
+          if let Err(err) = gc_txn.delete(key.clone()) {
+            let _ = gc_txn.rollback().await;
+            return Err(err.into());
+          }
+        }
+        match gc_txn.commit(deadline).await {
           Ok(_) => historical_li.len(),
           Err(err) if is_cas_conflict(&err) => {
             attempt = attempt.saturating_add(1);

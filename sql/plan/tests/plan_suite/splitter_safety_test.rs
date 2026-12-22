@@ -10,7 +10,7 @@ use anydb_plan::{
   AggregateNode, Error, IndexScanNode, JoinNode, OuterRef, PlanId, PlanIr, PlanNode, ProjectItem,
   ScanNode, ScanRoute, Slot, SortKey, SubqueryKind, SubqueryRef, WindowFunc, WindowItem,
   WindowNode,
-  opt::{LocalExec, SplitterCtx, TiKvExec, detect_vector_top_n},
+  opt::{LocalExec, SplitterCtx, ScanPushdown, detect_vector_top_n},
 };
 use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
 
@@ -82,7 +82,7 @@ fn non_covering_index_fallback_keeps_every_upper_operator() -> Result<(), Error>
     ..SplitterCtx::default()
   };
   let split = split_plan(&plan, ctx)?;
-  assert!(!split.has_tikv());
+  assert!(!split.has_pushdown());
   for expected in [
     LocalExec::KvScan,
     LocalExec::LocalFilter {
@@ -124,7 +124,7 @@ fn nested_projection_is_not_pushed_but_a_direct_one_is() -> Result<(), Error> {
   })?;
   let plan = plan.with_root(outer);
   let split = split_plan(&plan, SplitterCtx::default())?;
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Projection { .. })));
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Projection { .. })));
 
   let mut plan = PlanIr::new();
   let col = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
@@ -140,7 +140,7 @@ fn nested_projection_is_not_pushed_but_a_direct_one_is() -> Result<(), Error> {
   })?;
   let plan = plan.with_root(root);
   let split = split_plan(&plan, SplitterCtx::default())?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Projection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Projection { .. })));
   Ok(())
 }
 
@@ -165,7 +165,7 @@ fn text_literal_predicate_is_pushed() -> Result<(), Error> {
     ..SplitterCtx::default()
   };
   let split = split_plan(&plan, ctx)?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   Ok(())
 }
 
@@ -193,7 +193,7 @@ fn order_by_limit_pushes_a_generic_top_n() -> Result<(), Error> {
   let plan = plan.with_root(root);
   let split = split_plan(&plan, SplitterCtx::default())?;
   let topn = split.exec_li.iter().find_map(|exec| match exec {
-    TiKvExec::TopN {
+    ScanPushdown::TopN {
       k,
       vector_metric,
       paging_size,
@@ -253,7 +253,7 @@ fn partition_top_n_reads_the_row_number_filter_above_the_window() -> Result<(), 
   let split = split_plan(&plan, SplitterCtx::default())?;
   assert!(split.has_exec(|exec| matches!(
     exec,
-    TiKvExec::TopN {
+    ScanPushdown::TopN {
       k: 5,
       vector_metric: None,
       ..
@@ -326,7 +326,7 @@ fn partition_top_n_qualify_allows_outer_projection() -> Result<(), Error> {
   )?;
   assert!(split.has_exec(|exec| matches!(
     exec,
-    TiKvExec::TopN {
+    ScanPushdown::TopN {
       k: 5,
       vector_metric: None,
       ..
@@ -368,7 +368,7 @@ fn non_covering_index_pushes_index_look_up() -> Result<(), Error> {
   let split = split_plan(&plan, ctx)?;
   assert!(split.has_exec(|exec| matches!(
     exec,
-    TiKvExec::IndexLookUp {
+    ScanPushdown::IndexLookUp {
       primary_col_id_len: 1,
       ..
     }
@@ -406,7 +406,7 @@ fn set_returning_projection_blocks_limit_pushdown() -> Result<(), Error> {
   let plan = plan.with_root(root);
   let split = split_plan(&plan, SplitterCtx::default())?;
   assert!(
-    !split.has_exec(|exec| matches!(exec, TiKvExec::Limit { .. } | TiKvExec::Projection { .. })),
+    !split.has_exec(|exec| matches!(exec, ScanPushdown::Limit { .. } | ScanPushdown::Projection { .. })),
     "limit and projection must not cross a set-returning projection"
   );
   assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
@@ -448,7 +448,7 @@ fn set_returning_projection_blocks_topn_pushdown() -> Result<(), Error> {
   let plan = plan.with_root(root);
   let split = split_plan(&plan, SplitterCtx::default())?;
   assert!(
-    !split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. } | TiKvExec::Limit { .. })),
+    !split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. } | ScanPushdown::Limit { .. })),
     "top-N must not truncate below a set-returning projection"
   );
   assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
@@ -489,7 +489,7 @@ fn narrowing_cast_guard_stays_local_and_widening_pushes() -> Result<(), Error> {
     ..SplitterCtx::default()
   };
   let split = split_plan(&narrowing, ctx)?;
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. })));
 
   let widening = cast_filter(SqlType::Int1, SqlType::Int8)?;
@@ -498,7 +498,7 @@ fn narrowing_cast_guard_stays_local_and_widening_pushes() -> Result<(), Error> {
     ..SplitterCtx::default()
   };
   let split = split_plan(&widening, ctx)?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   Ok(())
 }
 
@@ -529,7 +529,7 @@ fn outer_reference_is_not_leakproof_across_a_row_security_barrier() -> Result<()
   })?;
   let plan = plan.with_root(root);
   let split = split_plan(&plan, SplitterCtx::default())?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   assert!(split.has_local(|local| matches!(
     local,
     LocalExec::LocalFilter { pred_li } if pred_li.contains(&outer)
@@ -671,7 +671,7 @@ fn top_n_accepts_any_null_placement_only_for_a_not_null_key() -> Result<(), Erro
     let has_topn = split
       .exec_li
       .iter()
-      .any(|exec| matches!(exec, TiKvExec::TopN { .. }));
+      .any(|exec| matches!(exec, ScanPushdown::TopN { .. }));
     assert_eq!(has_topn, not_null);
     // A nullable key cannot ignore the requested placement, so it sorts locally.
     assert_eq!(

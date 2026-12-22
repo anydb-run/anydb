@@ -3,7 +3,8 @@
 use anydb_base::{
   Datum, JsonbDoc, OwnedDatum, SQLSTATE_DATA_EXCEPTION, jsonb_build_object, write_datum_json,
 };
-use anydb_plugin_spi::{PluginHost, Result, arity_err, datum_str, plugin_err};
+use anydb_engine_spi::{PluginHost, Result, plugin_err};
+use anydb_plugin_spi::{arity_err, datum_str};
 
 use crate::hstore::codec::{Pair, sorted_pair_li};
 

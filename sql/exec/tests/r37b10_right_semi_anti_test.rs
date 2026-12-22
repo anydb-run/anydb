@@ -9,7 +9,7 @@ use anydb_exec::{
   Predicate, ScalarExpr, ValuesExec, datum_text,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{
   PlanId, PlanIr, PlanNode, ScanNode,
   ir::{ExprTy, JoinNode, StmtKind},
@@ -20,17 +20,17 @@ use anydb_sql_ir::JoinKind as PlanJoinKind;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type MockLeafResult = Result<Option<Box<PhysExec<MockTiKvClient>>>, Error>;
+type MockLeafResult = Result<Option<Box<PhysExec<ScopedMemKvStore>>>, Error>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-async fn drain(exec: &mut PhysExec<MockTiKvClient>) -> Result<(Vec<DataRow>, Vec<usize>), Error> {
+async fn drain(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<(Vec<DataRow>, Vec<usize>), Error> {
   let mut ctx = ctx();
   let mut row_li = Vec::new();
   let mut batch_len_li = Vec::new();
@@ -58,7 +58,7 @@ fn build_join(
   probe_ty: Vec<SqlType>,
   probe: Vec<DataRow>,
   residual: Option<Predicate>,
-) -> PhysExec<MockTiKvClient> {
+) -> PhysExec<ScopedMemKvStore> {
   let out_ty = build_ty.clone();
   let mut join = HashJoinExec::new(
     values(build_ty, build),
@@ -381,7 +381,7 @@ fn compiler_remaps_residual_for_left_build_right_semi_and_anti() -> TestResult {
       let mut report = ReorderReport::default();
       report.join_kind_li.insert(join_id, JoinKindPlan::HashJoin);
       report.semi_build_left_li.insert(join_id);
-      let mut exec = Compiler::<PgDialect, NoSysView, _, MockTiKvClient>::new(
+      let mut exec = Compiler::<PgDialect, NoSysView, _, ScopedMemKvStore>::new(
         &test_plan,
         leaf,
       )

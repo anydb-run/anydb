@@ -1,19 +1,200 @@
 //! Cursor pagination scan-count guards for r10a13.
 
-use std::error::Error as StdError;
+use std::{
+  cell::{Cell, RefCell},
+  error::Error as StdError,
+  rc::Rc,
+  time::Instant,
+};
 
-use anydb_admin_core::{AdminIdentity, OrgAdminSpi, TiKvAdminPlane, UserAdminSpi};
+use anydb_admin_core::{AdminIdentity, KvAdminPlane, OrgAdminSpi, UserAdminSpi};
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso, UserId,
 };
 use anydb_catalog::table_prefix_with;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
+};
 use anydb_org::{
   EnabledEngineSet, OrgMeta, OrgMetaRow, OrgRole, UserRecord, org_key, org_role_key, user_key,
 };
 use anydb_tuple::ID_LEN;
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
+
+type SeedPair = (Vec<u8>, Vec<u8>);
+
+#[derive(Default)]
+struct TraceCtrl {
+  scan_call_cnt: Cell<usize>,
+  scan_limit_li: RefCell<Vec<u32>>,
+}
+
+#[derive(Clone)]
+struct LimitTraceStore {
+  inner: ScopedMemKvStore,
+  ctrl: Rc<TraceCtrl>,
+}
+
+impl LimitTraceStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      ctrl: Rc::new(TraceCtrl::default()),
+    }
+  }
+
+  fn scan_call_cnt(&self) -> usize {
+    self.ctrl.scan_call_cnt.get()
+  }
+
+  fn scan_limit_li(&self) -> Vec<u32> {
+    self.ctrl.scan_limit_li.borrow().clone()
+  }
+
+  async fn seed_row_li(&self, pair_li: Vec<SeedPair>) -> KvResult<()> {
+    let mut txn = self.inner.begin(None).await?;
+    for (key, value) in pair_li {
+      txn.put(key, value)?;
+    }
+    txn.commit(None).await?;
+    Ok(())
+  }
+}
+
+struct LimitTraceTxn {
+  inner: ScopedMemKvTxn,
+  ctrl: Rc<TraceCtrl>,
+}
+
+impl KvTxn for LimitTraceTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.ctrl.scan_call_cnt.set(self.ctrl.scan_call_cnt.get() + 1);
+    self
+      .ctrl
+      .scan_limit_li
+      .borrow_mut()
+      .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for LimitTraceStore {
+  type Txn = LimitTraceTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.ctrl.scan_call_cnt.set(self.ctrl.scan_call_cnt.get() + 1);
+    self
+      .ctrl
+      .scan_limit_li
+      .borrow_mut()
+      .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(LimitTraceTxn {
+      inner: self.inner.begin(deadline).await?,
+      ctrl: Rc::clone(&self.ctrl),
+    })
+  }
+}
 
 fn budget() -> TimeoutBudget {
   TimeoutBudget::empty()
@@ -43,8 +224,6 @@ fn org_meta(org_id: u64) -> OrgMeta {
   }
 }
 
-type SeedPair = (Vec<u8>, Vec<u8>);
-
 fn role_user_index_key(
   org_id: OrgId,
   user_id: UserId,
@@ -59,22 +238,12 @@ fn role_user_index_key(
   out
 }
 
-fn seed_row_li(cluster: &MockCluster, codec: &KeyspaceCodec, pair_li: Vec<SeedPair>) {
-  let write_li = pair_li
-    .into_iter()
-    .map(|(key, value)| (codec.pack_key(&key), Some(value)))
-    .collect();
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(write_li, start_ts, commit_ts, 0);
-}
-
 #[test]
 fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let trace = LimitTraceStore::new(cluster.scoped_by_name("anydb")?);
     let mut org_pair_li = Vec::with_capacity(500);
     for org_id in 1..=500_u64 {
       let meta = org_meta(org_id);
@@ -84,7 +253,7 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
       };
       org_pair_li.push((org_key(OrgId::new(org_id)), row.encode()?));
     }
-    seed_row_li(&cluster, &codec, org_pair_li);
+    trace.seed_row_li(org_pair_li).await?;
 
     let target_org = OrgId::new(42);
     let mut user_pair_li = Vec::with_capacity(500 * 50);
@@ -132,23 +301,22 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
         }
       }
     }
-    seed_row_li(&cluster, &codec, user_pair_li);
-    seed_row_li(&cluster, &codec, role_pair_li);
+    trace.seed_row_li(user_pair_li).await?;
+    trace.seed_row_li(role_pair_li).await?;
 
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(9_999), "sys");
+    let plane = KvAdminPlane::new(trace.clone(), OrgId::new(9_999), "sys");
     let plat = platform_identity(9_999);
     let page_len = 25_usize;
 
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     let page = plane.org_list_page(&plat, None, page_len, budget()).await?;
     assert_eq!(page.item_li.len(), page_len);
     assert_eq!(
-      cluster.scan_call_cnt() - scan_before,
+      trace.scan_call_cnt() - scan_before,
       2,
       "org page must use one org scan plus one batched binding scan"
     );
-    let limit_li = cluster.scan_limit_li();
+    let limit_li = trace.scan_limit_li();
     let new_limit_li = &limit_li[limit_li.len() - 2..];
     assert!(
       new_limit_li
@@ -162,7 +330,7 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
       .last()
       .map(|org| org.org_id)
       .expect("non-empty org page");
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     let next_page = plane
       .org_list_page(&plat, Some(cursor), page_len, budget())
       .await?;
@@ -175,16 +343,16 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
       "org cursor must advance past the previous page"
     );
     assert_eq!(
-      cluster.scan_call_cnt() - scan_before,
+      trace.scan_call_cnt() - scan_before,
       2,
       "subsequent org page must not rescan the whole directory"
     );
 
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     let user_page = plane
       .user_list_page(&plat, Some(target_org), None, 10, budget())
       .await?;
-    let user_scan_cnt = cluster.scan_call_cnt() - scan_before;
+    let user_scan_cnt = trace.scan_call_cnt() - scan_before;
     assert_eq!(user_page.item_li.len(), 10);
     assert_eq!(
       user_scan_cnt,
@@ -192,8 +360,8 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
       "user page must scan one user page plus one reverse role scan per user"
     );
     assert!(user_page.item_li.iter().all(|user| user.enabled));
-    let limit_li = cluster.scan_limit_li();
-    let user_scan_limit = limit_li[limit_li.len() - user_scan_cnt as usize];
+    let limit_li = trace.scan_limit_li();
+    let user_scan_limit = limit_li[limit_li.len() - user_scan_cnt];
     assert!(
       user_scan_limit <= 11,
       "user page scan limit must stay near page_size: {user_scan_limit}"
@@ -207,10 +375,9 @@ fn org_and_user_pages_scan_bounded_keys_only() -> Result<(), Box<dyn StdError>> 
 fn org_page_returns_batched_source_bindings() -> Result<(), Box<dyn StdError>> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
-    let plane = TiKvAdminPlane::new(client, OrgId::new(9_999), "sys");
+    let cluster = MockKvCluster::new();
+    let trace = LimitTraceStore::new(cluster.scoped_by_name("anydb")?);
+    let plane = KvAdminPlane::new(trace.clone(), OrgId::new(9_999), "sys");
     let plat = platform_identity(9_999);
     let mut expect_li = Vec::new();
     for binding in [101_u64, 202, 303] {
@@ -224,11 +391,11 @@ fn org_page_returns_batched_source_bindings() -> Result<(), Box<dyn StdError>> {
       assert_eq!(binding, expected, "unexpected binding for org {org_id}");
     };
 
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     let page1 = plane.org_list_page(&plat, None, 2, budget()).await?;
     assert_eq!(page1.item_li.len(), 2);
     assert_eq!(
-      cluster.scan_call_cnt() - scan_before,
+      trace.scan_call_cnt() - scan_before,
       2,
       "one org page and one batched binding scan"
     );
@@ -238,13 +405,13 @@ fn org_page_returns_batched_source_bindings() -> Result<(), Box<dyn StdError>> {
     }
 
     let cursor = page1.item_li.last().map(|org| org.org_id);
-    let scan_before = cluster.scan_call_cnt();
+    let scan_before = trace.scan_call_cnt();
     let page2 = plane
       .org_list_page(&plat, cursor, 2, budget())
       .await?;
     assert_eq!(page2.item_li.len(), 1);
     assert!(page2.next.is_none());
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 2);
+    assert_eq!(trace.scan_call_cnt() - scan_before, 2);
     let org = &page2.item_li[0];
     assert_eq!(org.source, Some(10));
     check_binding(org.org_id, org.binding);

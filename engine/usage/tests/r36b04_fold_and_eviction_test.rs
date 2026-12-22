@@ -1,18 +1,23 @@
 //! Regression coverage for bounded usage folds, retention watermarks and collector eviction.
 
 use core::cell::RefCell;
-use std::{error, result::Result as StdResult};
+use std::{error, rc::Rc, result::Result as StdResult, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, KeyRange, OrgId, RawUsageDelta, TimeoutBudget, UserId};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange as SpiKeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, WriteCond, WriteItem,
+};
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
-  HOUR_MS, LocalUsageBatch, RawUsageKey, Result, TiKvUsageStore, UsageRow, UsageStore, UsageTarget,
+  HOUR_MS, KvUsageStore, LocalUsageBatch, RawUsageKey, Result, UsageRow, UsageStore, UsageTarget,
   channel_pair, channel_with_id, current_hour_ms, encode_raw_delta, raw_hour_range, raw_hourly_key,
   raw_retention_range,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
+use hlc_clock::HlcTs;
 
 type TestResult = StdResult<(), Box<dyn error::Error>>;
 
@@ -93,14 +98,162 @@ fn raw_row(target: UsageTarget, hour: u64, org: u64, db: u64, user: u64, storage
   }
 }
 
-async fn open_store() -> Result<(MockCluster, TiKvUsageStore<MockTiKvClient>)> {
-  let cluster = MockCluster::new();
-  cluster.add_keyspace("anydb_pg");
-  let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-  let engine = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb_pg")?);
+#[derive(Clone)]
+struct FaultKvStore {
+  inner: ScopedMemKvStore,
+  next_commit_err: Rc<RefCell<Option<KvErr>>>,
+}
+
+impl FaultKvStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      next_commit_err: Rc::new(RefCell::new(None)),
+    }
+  }
+
+  fn inject_commit_error(&self, err: KvErr) {
+    *self.next_commit_err.borrow_mut() = Some(err);
+  }
+
+  fn inject_commit_conflict(&self) {
+    self.inject_commit_error(KvErr::Conflict);
+  }
+}
+
+struct FaultKvTxn {
+  inner: ScopedMemKvTxn,
+  next_commit_err: Rc<RefCell<Option<KvErr>>>,
+}
+
+impl KvTxn for FaultKvTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &SpiKeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    let injected = self.next_commit_err.borrow_mut().take();
+    if let Some(err) = injected {
+      let _ = self.inner.rollback().await;
+      return Err(err);
+    }
+    self.inner.commit(deadline).await
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for FaultKvStore {
+  type Txn = FaultKvTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &SpiKeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(FaultKvTxn {
+      inner,
+      next_commit_err: Rc::clone(&self.next_commit_err),
+    })
+  }
+}
+
+async fn open_store() -> Result<(FaultKvStore, KvUsageStore<FaultKvStore>)> {
+  let cluster = MockKvCluster::new();
+  let sys = FaultKvStore::new(cluster.scoped_by_name("anydb")?);
+  let engine = FaultKvStore::new(cluster.scoped_by_name("anydb_pg")?);
   Ok((
-    cluster,
-    TiKvUsageStore::new(sys).with_engine(EngineKind::Pg, engine),
+    engine.clone(),
+    KvUsageStore::new(sys).with_engine(EngineKind::Pg, engine),
   ))
 }
 
@@ -191,7 +344,7 @@ fn concurrent_fold_does_not_double_count() -> TestResult {
 fn failed_fold_blocks_retention_delete_for_unfolded_hours() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, store) = open_store().await?;
+    let (engine, store) = open_store().await?;
     let target = UsageTarget::Engine(EngineKind::Pg);
     let (_source, abort) = test_abort();
     let hour = 30_u64;
@@ -203,7 +356,7 @@ fn failed_fold_blocks_retention_delete_for_unfolded_hours() -> TestResult {
         &abort,
       )
       .await?;
-    cluster.inject_prewrite_error(anydb_kv::KvError::Undetermined);
+    engine.inject_commit_error(KvErr::Unavailable(Box::from("injected fault")));
     assert!(
       store
         .fold_sealed_hours([target], hour + 1, empty_budget(), &abort)
@@ -395,7 +548,7 @@ fn memory_cap_eviction_rotates_boot_epoch() -> TestResult {
 fn retention_delete_retries_prewrite_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, store) = open_store().await?;
+    let (engine, store) = open_store().await?;
     let target = UsageTarget::Engine(EngineKind::Pg);
     let (_source, abort) = test_abort();
     let hour = 30_u64;
@@ -416,7 +569,7 @@ fn retention_delete_retries_prewrite_conflict() -> TestResult {
         .await?,
       2
     );
-    cluster.inject_prewrite_conflict();
+    engine.inject_commit_conflict();
     store
       .delete_range(
         target,

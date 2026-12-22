@@ -3,12 +3,11 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
-use anydb_store::{RowKeyAad, decode_row, encode_row};
-use anydb_tuple::{RowFieldLen, RowV2, encode_row_layout_xmin, encode_v2_i64};
+use anydb_store::{decode_row, encode_row};
+use anydb_tuple::{RowFieldLen, RowKeyAad, RowV2, encode_row_layout_xmin, encode_v2_i64};
 use crc32fast::Hasher;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

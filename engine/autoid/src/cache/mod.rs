@@ -5,7 +5,7 @@
 //! and shrinks back when the TTL expires with many rows unused, so a burst costs
 //! O(log step) storage round trips while an idle table keeps its restart gap
 //! below `min_step`. Concurrent allocations of the same key share one in-flight
-//! store call through the shared [`anydb_base::SingleFlight`] queue. The resident
+//! store call through the shared [`hio_ctrl::SingleFlight`] queue. The resident
 //! window count is hard bounded by the shared [`anydb_base::BoundedLru`].
 //!
 //! A durable reset (`rebase`, `force_rebase`, `reset`, `remove`) advances a per-key
@@ -19,12 +19,11 @@ mod state;
 use core::cell::RefCell;
 use std::{ops::RangeInclusive, rc::Rc, time::Instant};
 
-use anydb_base::{FlightLead, SingleFlight, TimeoutBudget, TimeoutKind};
-use anydb_kv::KvError;
-use hio::{
-  Either, ReclaimId, select, time::sleep, r#trait::ReclaimHook, try_register_reclaim,
-  unregister_reclaim,
-};
+use anydb_base::{TimeoutBudget, TimeoutKind};
+use hio::{Either, ReclaimId, select, try_register_reclaim, unregister_reclaim};
+use hio_ctrl::{FlightLead, SingleFlight};
+use hio_exec::sleep;
+use hio_trait::ReclaimHook;
 
 use self::state::{BatchTake, CacheState, InstalledWindow, Take};
 use crate::{
@@ -605,7 +604,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
       Either::Left(()) => check_budget(&budget),
       Either::Right(()) => {
         let kind = budget.expired_kind_or_default(Instant::now(), TimeoutKind::Statement);
-        Err(AutoIdErr::Kv(KvError::Timeout(kind)))
+        Err(AutoIdErr::Timeout(kind))
       }
     }
   }

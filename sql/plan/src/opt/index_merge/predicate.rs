@@ -2,8 +2,8 @@ use anydb_index::index_key_order_preserving;
 
 use super::*;
 use crate::opt::keyrange::{
-  ColumnRange, LikeRange, commute_comparison, comparison_column_range, is_lossless_text_cast,
-  is_text_cast_type, is_text_type, like_column_range, literal_text, prefix_bound,
+  ColumnRange, commute_comparison, comparison_column_range, is_lossless_text_cast,
+  is_text_cast_type, is_text_type, like_key_bounds, literal_text, prefix_bound,
   strip_lossless_cast,
 };
 
@@ -37,14 +37,7 @@ pub(super) fn encode_range_pred(
 
   if pred.op == BinaryOp::Like {
     let text = literal_text(plan, pred.lit_expr)?;
-    let (lo, hi) = match like_column_range(text, |raw| {
-      let mut buf = IndexKeyBuf::new();
-      encode_key_col_into(Datum::Bytea(raw), &mut buf).ok()?;
-      Some(buf.to_vec())
-    }) {
-      LikeRange::Exact { begin, end } | LikeRange::Necessary { begin, end } => (begin, end),
-      LikeRange::Unprunable => return None,
-    };
+    let (lo, hi) = like_key_bounds(text)?;
     let lo = place(lo, default_lower());
     let hi = place(hi, default_upper());
     return Some((lo, hi));
@@ -114,7 +107,7 @@ pub(super) fn extract_col_pred(
     (commute_comparison(*op)?, slot, *left)
   };
   let col_id = *scan_col_li.get(col_slot)?;
-  let col_ty = meta.column(col_id).map_or(SqlType::Unknown, |c| c.pg_type);
+  let col_ty = meta.column(col_id)?.pg_type;
   let class = match norm_op {
     BinaryOp::Eq => PredClass::Eq,
     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => PredClass::Range,
@@ -126,50 +119,18 @@ pub(super) fn extract_col_pred(
   let col_stat = stats.col_stat(meta.table_id, col_id);
   let selectivity = match class {
     PredClass::Eq => col_stat.map_or(DEFAULT_POINT_SELECTIVITY, |stat| {
-      let mut key_buf = IndexKeyBuf::new();
-      if encode_key_col_into(datum.as_datum(), &mut key_buf).is_ok() {
-        stat.selectivity_eq_bytes(&key_buf).clamp(0.0, 1.0)
-      } else {
-        stat.selectivity_eq(0.0).clamp(0.0, 1.0)
-      }
+      stat.point(datum.as_datum())
     }),
+    PredClass::Range if norm_op == BinaryOp::Like => {
+      let text = literal_text(plan, lit_expr)?;
+      col_stat.map_or(DEFAULT_RANGE_SELECTIVITY, |stat| stat.like(text, false))
+    }
     PredClass::Range => col_stat.map_or(DEFAULT_RANGE_SELECTIVITY, |stat| {
-      if norm_op == BinaryOp::Like {
-        let Some(text) = literal_text(plan, lit_expr) else {
-          return DEFAULT_RANGE_SELECTIVITY;
-        };
-        let (lo, hi) = match like_column_range(text, |raw| {
-          let mut buf = IndexKeyBuf::new();
-          encode_key_col_into(Datum::Bytea(raw), &mut buf).ok()?;
-          Some(buf.to_vec())
-        }) {
-          LikeRange::Exact { begin, end } | LikeRange::Necessary { begin, end } => (begin, end),
-          LikeRange::Unprunable => return DEFAULT_RANGE_SELECTIVITY,
-        };
-        let low = match &lo {
-          KeyBound::Included(b) | KeyBound::Excluded(b) => Some(b.as_slice()),
-          KeyBound::Unbounded => None,
-        };
-        let high = match &hi {
-          KeyBound::Included(b) | KeyBound::Excluded(b) => Some(b.as_slice()),
-          KeyBound::Unbounded => None,
-        };
-        return stat.selectivity_range_bytes(low, high).clamp(0.0, 1.0);
-      }
-      let mut key_buf = IndexKeyBuf::new();
-      if encode_key_col_into(datum.as_datum(), &mut key_buf).is_ok() {
-        match norm_op {
-          BinaryOp::Gt | BinaryOp::Ge => stat
-            .selectivity_range_bytes(Some(key_buf.as_slice()), None)
-            .clamp(0.0, 1.0),
-          BinaryOp::Lt | BinaryOp::Le => stat
-            .selectivity_range_bytes(None, Some(key_buf.as_slice()))
-            .clamp(0.0, 1.0),
-          _ => DEFAULT_RANGE_SELECTIVITY,
-        }
-      } else {
-        DEFAULT_RANGE_SELECTIVITY
-      }
+      stat.one_sided(
+        datum.as_datum(),
+        matches!(norm_op, BinaryOp::Lt | BinaryOp::Le),
+        matches!(norm_op, BinaryOp::Ge | BinaryOp::Le),
+      )
     }),
   };
   let correlation = col_stat.map_or(0.0, |stat| stat.correlation.clamp(-1.0, 1.0));

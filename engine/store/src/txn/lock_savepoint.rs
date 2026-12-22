@@ -6,28 +6,28 @@
 //! restored to shared instead of being dropped with it.
 
 use core::slice::from_ref;
-use std::mem::take;
+use std::{mem::take, time::Instant};
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_kv::{KvClient, KvError};
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 
 use super::{
   SqlTxn,
-  lock_util::{LockBudgetGuard, PrimaryGuard, is_shared, lock_error},
+  lock_util::{is_shared, lock_deadline, lock_error, lock_mode},
   overlay::{SavepointLog, TxnWriteState},
-  types::{HeldLockMode, RollbackReport, Savepoint, TxnLifecycle, UNDETERMINED_COMMIT_MSG},
+  types::{HeldLockMode, RollbackReport, Savepoint, TxnLifecycle},
 };
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, undetermined_err};
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Acquires `FOR UPDATE` / `FOR SHARE` locks.
   ///
-  /// `FOR UPDATE` and `FOR NO KEY UPDATE` take TiKV exclusive pessimistic
-  /// locks; `FOR SHARE` and `FOR KEY SHARE` take TiKV 9 shared locks, which
-  /// coexist with other shared holders and exclude exclusive writers.
+  /// `FOR UPDATE` and `FOR NO KEY UPDATE` take exclusive pessimistic locks;
+  /// `FOR SHARE` and `FOR KEY SHARE` take shared locks, which coexist with
+  /// other shared holders and exclude exclusive writers.
   pub async fn lock_key_li(
     &mut self,
     key_li: &[Vec<u8>],
@@ -35,123 +35,100 @@ impl<B: KvClient> SqlTxn<B> {
     policy: LockWait,
   ) -> Result<Vec<Vec<u8>>> {
     let shared = is_shared(strength);
+    let mode = lock_mode(strength);
     self.guard()?;
-    let Some(first) = key_li.first() else {
+    if key_li.is_empty() {
       return Ok(Vec::new());
-    };
-    let before = self.txn.state().for_update_ts;
+    }
     match policy {
       LockWait::Block => {
-        let mut primary = PrimaryGuard::arm(&mut self.txn, first);
-        let lock_guard = LockBudgetGuard::arm(primary.txn, self.budget, self.lock_wait_ms);
-        let result = if shared {
-          lock_guard.txn.lock_shared(key_li, false).await
-        } else {
-          lock_guard.txn.lock(key_li, false).await
-        }
-        .map_err(lock_error);
-        drop(lock_guard);
+        let deadline = lock_deadline(self.budget, self.lock_wait_ms)?;
+        let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+        let result = self
+          .active_txn_mut()?
+          .lock_keys(&ref_li, mode, LockWaitPolicy::Block, deadline)
+          .await
+          .map_err(lock_error);
         if let Err(err) = result {
-          drop(primary);
-          self.txn.refresh_primary();
           self.note_lock_failure(key_li, true);
           self.lifecycle = TxnLifecycle::Failed;
           return Err(err);
         }
-        primary.disarm();
-        drop(primary);
         self.mark_locked(key_li, shared);
-        self.reject_force_conflict(before)?;
+        self.fetch_for_lock_li(key_li, deadline).await?;
         Ok(key_li.to_vec())
       }
       LockWait::NoWait => {
-        let mut primary = PrimaryGuard::arm(&mut self.txn, first);
-        let result = if shared {
-          primary.txn.lock_shared(key_li, true).await
-        } else {
-          primary.txn.lock(key_li, true).await
-        }
-        .map_err(lock_error);
+        let deadline = lock_deadline(self.budget, 0)?;
+        let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+        let result = self
+          .active_txn_mut()?
+          .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+          .await
+          .map_err(lock_error);
         if let Err(err) = result {
-          drop(primary);
-          self.txn.refresh_primary();
           self.note_lock_failure(key_li, false);
           self.lifecycle = TxnLifecycle::Failed;
           return Err(err);
         }
-        primary.disarm();
-        drop(primary);
         self.mark_locked(key_li, shared);
-        self.reject_force_conflict(before)?;
+        self.fetch_for_lock_li(key_li, deadline).await?;
         Ok(key_li.to_vec())
       }
       LockWait::SkipLocked => {
         // Lock as many keys per round trip as the batch allows, splitting a
-        // conflicting batch until the locked keys are isolated. A skipped key
-        // must never shadow the key that is actually locked, so the probe key
-        // becomes primary only while its own batch is attempted.
+        // conflicting batch until the locked keys are isolated.
+        let deadline = lock_deadline(self.budget, 0)?;
         let mut keep_li = vec![false; key_li.len()];
         let mut work_li: Vec<(usize, usize)> = vec![(0, key_li.len())];
         while let Some((begin, end)) = work_li.pop() {
           let Some(slice) = key_li.get(begin..end) else {
             continue;
           };
-          let Some(first) = slice.first() else {
+          if slice.is_empty() {
             continue;
-          };
-          let mut primary = PrimaryGuard::arm(&mut self.txn, first);
-          let result = if shared {
-            primary.txn.lock_shared(slice, true).await
-          } else {
-            primary.txn.lock(slice, true).await
-          };
+          }
+          let ref_li: Vec<&[u8]> = slice.iter().map(Vec::as_slice).collect();
+          let result = self
+            .active_txn_mut()?
+            .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+            .await;
           match result {
             Ok(()) => {
-              primary.disarm();
-              drop(primary);
               self.mark_locked(slice, shared);
-              self.txn.refresh_primary();
               for slot in keep_li.get_mut(begin..end).unwrap_or_default() {
                 *slot = true;
               }
             }
-            Err(KvError::KeyLocked(_)) if slice.len() > 1 => {
-              drop(primary);
-              self.txn.refresh_primary();
+            Err(KvErr::KeyLocked) if slice.len() > 1 => {
               let mid = begin + slice.len() / 2;
               work_li.push((begin, mid));
               work_li.push((mid, end));
             }
-            Err(KvError::KeyLocked(_)) => {
-              drop(primary);
-              self.txn.refresh_primary();
-            }
+            Err(KvErr::KeyLocked) => {}
             Err(err) => {
-              drop(primary);
-              self.txn.refresh_primary();
               self.note_lock_failure(slice, false);
               self.lifecycle = TxnLifecycle::Failed;
               return Err(lock_error(err));
             }
           }
         }
-        self.reject_force_conflict(before)?;
-        Ok(
-          key_li
-            .iter()
-            .zip(keep_li)
-            .filter(|(_, keep)| *keep)
-            .map(|(key, _)| key.clone())
-            .collect(),
-        )
+        let acquired: Vec<Vec<u8>> = key_li
+          .iter()
+          .zip(keep_li)
+          .filter(|(_, keep)| *keep)
+          .map(|(key, _)| key.clone())
+          .collect();
+        self.fetch_for_lock_li(&acquired, deadline).await?;
+        Ok(acquired)
       }
     }
   }
 
   /// Locks one key and returns its value, or `None` when `SKIP LOCKED` skipped it.
   ///
-  /// `FOR SHARE` / `FOR KEY SHARE` use TiKV 9 shared locks; the update
-  /// strengths keep exclusive pessimistic locks.
+  /// `FOR SHARE` / `FOR KEY SHARE` use shared locks; the update strengths
+  /// keep exclusive pessimistic locks.
   pub async fn get_for_update(
     &mut self,
     key: &[u8],
@@ -159,6 +136,7 @@ impl<B: KvClient> SqlTxn<B> {
     policy: LockWait,
   ) -> Result<Option<Vec<u8>>> {
     let shared = is_shared(strength);
+    let mode = lock_mode(strength);
     let key_buf = KeyBuf::from_slice(key);
     if self
       .write_ref()
@@ -180,63 +158,46 @@ impl<B: KvClient> SqlTxn<B> {
     self.guard()?;
     let key_vec = key.to_vec();
     let single = from_ref(&key_vec);
-    let before = self.txn.state().for_update_ts;
-    let mut val_li = match policy {
+    let ref_li = [key];
+    let deadline = match policy {
       LockWait::Block => {
-        let mut primary = PrimaryGuard::arm(&mut self.txn, key);
-        let lock_guard = LockBudgetGuard::arm(primary.txn, self.budget, self.lock_wait_ms);
-        let result = lock_guard
-          .txn
-          .lock_and_fetch_li(single, false, shared)
+        let deadline = lock_deadline(self.budget, self.lock_wait_ms)?;
+        let result = self
+          .active_txn_mut()?
+          .lock_keys(&ref_li, mode, LockWaitPolicy::Block, deadline)
           .await
           .map_err(lock_error);
-        drop(lock_guard);
-        match result {
-          Ok(val_li) => {
-            primary.disarm();
-            val_li
-          }
-          Err(err) => {
-            drop(primary);
-            self.txn.refresh_primary();
-            self.note_lock_failure(single, true);
-            self.lifecycle = TxnLifecycle::Failed;
-            return Err(err);
-          }
+        if let Err(err) = result {
+          self.note_lock_failure(single, true);
+          self.lifecycle = TxnLifecycle::Failed;
+          return Err(err);
         }
+        deadline
       }
       LockWait::NoWait => {
-        let mut primary = PrimaryGuard::arm(&mut self.txn, key);
-        match primary.txn.lock_and_fetch_li(single, true, shared).await {
-          Ok(val_li) => {
-            primary.disarm();
-            val_li
-          }
-          Err(err) => {
-            drop(primary);
-            self.txn.refresh_primary();
-            self.note_lock_failure(single, false);
-            self.lifecycle = TxnLifecycle::Failed;
-            return Err(lock_error(err));
-          }
+        let deadline = lock_deadline(self.budget, 0)?;
+        let result = self
+          .active_txn_mut()?
+          .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+          .await
+          .map_err(lock_error);
+        if let Err(err) = result {
+          self.note_lock_failure(single, false);
+          self.lifecycle = TxnLifecycle::Failed;
+          return Err(err);
         }
+        deadline
       }
       LockWait::SkipLocked => {
-        let mut primary = PrimaryGuard::arm(&mut self.txn, key);
-        match primary.txn.lock_and_fetch_li(single, true, shared).await {
-          Ok(val_li) => {
-            primary.disarm();
-            val_li
-          }
-          Err(KvError::KeyLocked(_)) => {
-            drop(primary);
-            self.txn.refresh_primary();
-            self.reject_force_conflict(before)?;
-            return Ok(None);
-          }
+        let deadline = lock_deadline(self.budget, 0)?;
+        match self
+          .active_txn_mut()?
+          .lock_keys(&ref_li, mode, LockWaitPolicy::NoWait, deadline)
+          .await
+        {
+          Ok(()) => deadline,
+          Err(KvErr::KeyLocked) => return Ok(None),
           Err(err) => {
-            drop(primary);
-            self.txn.refresh_primary();
             self.note_lock_failure(single, false);
             self.lifecycle = TxnLifecycle::Failed;
             return Err(lock_error(err));
@@ -245,8 +206,7 @@ impl<B: KvClient> SqlTxn<B> {
       }
     };
     self.mark_locked(single, shared);
-    self.txn.refresh_primary();
-    self.reject_force_conflict(before)?;
+    let mut val_li = self.fetch_for_lock_li(single, deadline).await?;
     if self.isolation.is_serializable() {
       self.write().read_key_li.insert(key_buf);
     }
@@ -321,8 +281,8 @@ impl<B: KvClient> SqlTxn<B> {
             }
           }
           // The first change of the key is now owned by the parent depth, so a
-          // later rollback of that depth must drop the recorded assertion.
-          if let Some((entry_depth, _)) = write.base_assertion.get_mut(&key)
+          // later rollback of that depth must drop the recorded precondition.
+          if let Some((entry_depth, _)) = write.base_cond.get_mut(&key)
             && *entry_depth >= depth
           {
             *entry_depth = parent;
@@ -378,10 +338,10 @@ impl<B: KvClient> SqlTxn<B> {
   /// Rolls back to a savepoint, releasing only locks acquired at or below it.
   ///
   /// No RPC is issued when the subtransaction acquired no new pessimistic lock,
-  /// and outer locks always survive. A failed blocking lock can make TiKV drop
-  /// every lock of the transaction; in that case every `ROLLBACK TO` refuses to
-  /// restore `Active`, including a rollback of the innermost savepoint, so the
-  /// caller cannot keep writing without its outer locks.
+  /// and outer locks always survive. A failed blocking lock can drop every lock
+  /// of the transaction; in that case every `ROLLBACK TO` refuses to restore
+  /// `Active`, including a rollback of the innermost savepoint, so the caller
+  /// cannot keep writing without its outer locks.
   pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<RollbackReport> {
     self.sync_undetermined();
     match self.lifecycle {
@@ -391,12 +351,10 @@ impl<B: KvClient> SqlTxn<B> {
           "ROLLBACK TO SAVEPOINT after commit staging",
         ));
       }
-      TxnLifecycle::Undetermined => {
-        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
-      }
+      TxnLifecycle::Undetermined => return Err(undetermined_err()),
       TxnLifecycle::Active | TxnLifecycle::Failed => {}
     }
-    if self.txn.state().is_flushed() {
+    if self.is_flushed() {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Unsupported(
         "ROLLBACK TO SAVEPOINT after a pipelined flush",
@@ -454,30 +412,27 @@ impl<B: KvClient> SqlTxn<B> {
         }
       }
     }
-    // Release the TiKV locks before touching local state; a failed RPC leaves
+    // Release the KV locks before touching local state; a failed unlock leaves
     // the undo log intact so the caller can retry the release.
-    if !release_li.is_empty()
-      && let Err(err) = self.txn.pessimistic_rollback(&release_li).await
-    {
-      self.lifecycle = TxnLifecycle::Failed;
-      return Err(err.into());
+    if !release_li.is_empty() {
+      let ref_li: Vec<&[u8]> = release_li.iter().map(Vec::as_slice).collect();
+      if let Err(err) = self.active_txn_mut()?.unlock_keys(&ref_li).await {
+        self.lifecycle = TxnLifecycle::Failed;
+        return Err(err.into());
+      }
     }
     // An exclusive upgrade of an outer shared lock is downgraded, not dropped:
     // release the exclusive lock and re-acquire the shared strength in one
     // batched lock request.
-    if let Some(first) = relock_shared_li.first() {
-      let before = self.txn.state().for_update_ts;
-      let mut primary = PrimaryGuard::arm(&mut self.txn, first);
-      let lock_guard = LockBudgetGuard::arm(primary.txn, self.budget, self.lock_wait_ms);
-      let result = lock_guard
-        .txn
-        .lock_shared(&relock_shared_li, false)
+    if !relock_shared_li.is_empty() {
+      let deadline = lock_deadline(self.budget, self.lock_wait_ms)?;
+      let ref_li: Vec<&[u8]> = relock_shared_li.iter().map(Vec::as_slice).collect();
+      let result = self
+        .active_txn_mut()?
+        .lock_keys(&ref_li, LockMode::Shared, LockWaitPolicy::Block, deadline)
         .await
         .map_err(lock_error);
-      drop(lock_guard);
       if let Err(err) = result {
-        drop(primary);
-        self.txn.refresh_primary();
         // The exclusive lock of this outer key was already released above, so
         // failing to restore its shared strength loses the outer lock.
         self.note_lock_failure(&relock_shared_li, true);
@@ -485,14 +440,12 @@ impl<B: KvClient> SqlTxn<B> {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
-      primary.disarm();
-      drop(primary);
-      if let Err(err) = self.reject_force_conflict(before) {
-        // The shared strength is already restored in TiKV, so the outer lock
-        // is intact; only the local savepoint state still sits at the inner
-        // depth. Settle it before reporting the conflict, otherwise a retry of
-        // this `ROLLBACK TO` would release a lock that no longer exists and
-        // trim the wrong depth.
+      if let Err(err) = self.fetch_for_lock_li(&relock_shared_li, deadline).await {
+        // The shared strength is already restored in KV storage, so the outer
+        // lock is intact; only the local savepoint state still sits at the
+        // inner depth. Settle it before reporting the conflict, otherwise a
+        // retry of this `ROLLBACK TO` would release a lock that no longer
+        // exists and trim the wrong depth.
         self.settle_rollback_local(depth, &affected_li);
         return Err(err);
       }
@@ -508,11 +461,11 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Rolls the local savepoint state back to `depth`.
   ///
-  /// The TiKV locks already hold their target strength when this runs, so the
+  /// The KV locks already hold their target strength when this runs, so the
   /// work is local: trim the subtransaction's undo log, restore the surviving
-  /// lock modes, and drop the notices, usage records, first-change assertions
-  /// and epoch writes of that depth. Returns the number of discarded writes and
-  /// notices.
+  /// lock modes, and drop the notices, usage records, first-change
+  /// preconditions and epoch writes of that depth. Returns the number of
+  /// discarded writes and notices.
   fn settle_rollback_local(&mut self, depth: u16, affected_li: &[KeyBuf]) -> (usize, usize) {
     let top = self.depth;
     let mut removed_write_n = 0;
@@ -542,7 +495,7 @@ impl<B: KvClient> SqlTxn<B> {
         }
       }
       write
-        .base_assertion
+        .base_cond
         .retain(|_, (entry_depth, _)| *entry_depth < depth);
     }
     for key in affected_li {
@@ -617,15 +570,11 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Records the locks acquired at the current depth and their strength.
   ///
-  /// TiKV never downgrades an exclusive lock to shared, so re-locking an
+  /// Storage never downgrades an exclusive lock to shared, so re-locking an
   /// exclusively held key with a shared strength keeps the stronger mode in
   /// both the effective map and the per-depth undo log.
   pub(super) fn mark_locked(&mut self, key_li: &[Vec<u8>], shared: bool) {
     let depth = self.depth;
-    // A successful lock may advance `for_update_ts`; folding it into the lease
-    // projection keeps the commit-time clock at or ahead of that timestamp.
-    let observed_ts = self.txn.state().for_update_ts;
-    self.observe_clock_ts(observed_ts);
     let mode = if shared {
       HeldLockMode::Shared
     } else {
@@ -665,9 +614,7 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Marks outer locks lost when a failed lock may have released them.
   ///
-  /// `TiKvTxn` never removes a key from its local `lock_set` after a failed
-  /// request, so a local `has_lock` probe cannot detect the loss. A blocking
-  /// failure may abort the server-side transaction and drop every lock it
+  /// A blocking failure may abort the transaction and drop every lock it
   /// holds, while a `NOWAIT`/`SKIP LOCKED` failure only touches the keys in its
   /// own request. Only a blocking failure or one that re-locks a key held by an
   /// outer depth therefore invalidates the outer locks.
@@ -687,15 +634,30 @@ impl<B: KvClient> SqlTxn<B> {
     }
   }
 
-  /// Aborts when a force-lock observed a commit newer than the attempt start.
-  pub(super) fn reject_force_conflict(&mut self, before: u64) -> Result<()> {
-    if self.isolation.rejects_write_conflict() && self.txn.state().for_update_ts > before {
-      self.lifecycle = TxnLifecycle::Failed;
-      return Err(Error::Serialization(
-        "pessimistic lock observed a newer commit",
-      ));
+  /// Fetches latest committed values for locked keys and rejects write conflicts under `RR`/`SSI`.
+  pub(super) async fn fetch_for_lock_li(
+    &mut self,
+    key_li: &[Vec<u8>],
+    deadline: Option<Instant>,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    if key_li.is_empty() {
+      return Ok(Vec::new());
     }
-    Ok(())
+    let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    let latest = self.backend.batch_get(&ref_li, None, deadline).await?;
+    if self.isolation.rejects_write_conflict() {
+      let baseline = match self.read_hlc {
+        Some(hlc) => self.backend.batch_get(&ref_li, Some(hlc), deadline).await?,
+        None => self.active_txn()?.batch_get(&ref_li, deadline).await?,
+      };
+      if latest != baseline {
+        self.lifecycle = TxnLifecycle::Failed;
+        return Err(Error::Serialization(
+          "pessimistic lock observed a newer commit",
+        ));
+      }
+    }
+    Ok(latest)
   }
 
   /// Finds a savepoint by name, preferring the most recent one.

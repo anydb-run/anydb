@@ -1,16 +1,31 @@
 //! r10p25: correlated EXISTS prefix probes stay bounded under `work_mem`.
 
-use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget};
-use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_exec::{BoundScalar, ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PREFIX_EXISTS_KEY_LIMIT, PhysExec, PkScanPart, Predicate, Result as ExecResult, RowChunkSource, ScalarExpr, ScanExec, SlotValue, TableScanExec, compile_rc_as};
+use core::num::NonZeroU32;
+use std::{cell::RefCell, error, rc::Rc};
+
+use anydb_base::{
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget,
+};
+use anydb_catalog::{
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity,
+  TableMeta,
+};
+use anydb_exec::{
+  BoundScalar, ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder,
+  PREFIX_EXISTS_KEY_LIMIT, PhysExec, PkScanPart, Predicate, Result as ExecResult, RowChunkSource,
+  ScalarExpr, ScanExec, SlotValue, TableScanExec, compile_rc_as,
+};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_plan::{ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, Slot, SubqueryKind, SubqueryRef};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_plan::{
+  ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode, Slot, SubqueryKind,
+  SubqueryRef,
+};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use core::num::NonZeroU32;
-use hio::{MockRuntime, sync::Mutex};
-use std::{cell::RefCell, error, rc::Rc};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type InnerScanPart = (TableStore, Vec<ColId>, Option<Predicate>);
@@ -71,7 +86,7 @@ fn lineitem_meta(pk_col_li: &[u32]) -> TableMeta {
 
 fn insert_lineitem(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   orderkey: i64,
   linenumber: i32,
   quantity: i64,
@@ -140,7 +155,7 @@ struct PrefixLeaf {
   outer_batch: usize,
   meta: TableMeta,
   inner_out_ty: Vec<SqlType>,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   plan: Rc<RefCell<Rc<PlanIr>>>,
 }
 
@@ -167,12 +182,12 @@ impl PrefixLeaf {
   }
 }
 
-impl LeafBuilder<MockTiKvClient> for PrefixLeaf {
+impl LeafBuilder<ScopedMemKvStore> for PrefixLeaf {
   fn build_leaf(
     &mut self,
     plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> ExecResult<Option<Box<PhysExec<MockTiKvClient>>>> {
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -207,7 +222,7 @@ impl LeafBuilder<MockTiKvClient> for PrefixLeaf {
     &mut self,
     plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> ExecResult<Option<PkScanPart<MockTiKvClient>>> {
+  ) -> ExecResult<Option<PkScanPart<ScopedMemKvStore>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -280,11 +295,11 @@ struct CaseCfg {
 
 fn compile_case(
   meta: TableMeta,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   outer_rows: Vec<DataRow>,
   outer_batch: usize,
   cfg: CaseCfg,
-) -> Result<PhysExec<MockTiKvClient>, Box<dyn error::Error>> {
+) -> Result<PhysExec<ScopedMemKvStore>, Box<dyn error::Error>> {
   let mut plan = PlanIr::default();
   let outer_scan = push_scan(&mut plan, OUTER_TABLE_ID, 4)?;
   let inner_scan = push_scan(&mut plan, INNER_TABLE_ID, 3)?;
@@ -362,17 +377,18 @@ fn compile_case(
     txn,
     plan: Rc::new(RefCell::new(Rc::clone(&plan_rc))),
   }));
-  Ok(compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(
+  Ok(compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(
     plan_rc, leaf,
   )?)
 }
 
 async fn drain_exec(
-  exec: &mut PhysExec<MockTiKvClient>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
   work_mem: usize,
 ) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
-    .with_work_mem(work_mem);
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      .with_work_mem(work_mem);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -380,13 +396,10 @@ async fn drain_exec(
   Ok(out)
 }
 
-async fn open_txn(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn open_txn(
+  cluster: &MockKvCluster,
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -398,10 +411,10 @@ fn outer_row(key: OwnedDatum, date: i64, flag: i64, limit: i64) -> DataRow {
 const HOT_PREFIX_ROWS: i64 = 1_024;
 
 async fn seed_hot_prefix(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   meta: &TableMeta,
   row_cnt: i64,
-) -> Result<Rc<Mutex<SqlTxn<MockTiKvClient>>>, Box<dyn error::Error>> {
+) -> Result<Rc<Mutex<SqlTxn<ScopedMemKvStore>>>, Box<dyn error::Error>> {
   let store = TableStore::new(meta.clone(), ColId::new(1))?;
   let mut txn = open_txn(cluster).await?;
   for line in 1..=row_cnt {
@@ -417,13 +430,16 @@ async fn seed_hot_prefix(
   Ok(Rc::new(Mutex::new(open_txn(cluster).await?)))
 }
 
-fn assert_bounded_pages(cluster: &MockCluster, row_cnt: i64) {
+fn assert_bounded_pages(cluster: &MockKvCluster, row_cnt: i64) {
   let limit_li = cluster.scan_limit_li();
   assert!(!limit_li.is_empty());
   let row_cnt = u32::try_from(row_cnt).unwrap_or(u32::MAX);
   for limit in limit_li {
     assert!(limit > 0);
-    assert!(limit < row_cnt, "prefix page must stop before the whole prefix");
+    assert!(
+      limit < row_cnt,
+      "prefix page must stop before the whole prefix"
+    );
   }
 }
 
@@ -431,7 +447,7 @@ fn assert_bounded_pages(cluster: &MockCluster, row_cnt: i64) {
 fn prefix_exists_local_filtered_batches_do_not_fall_back_to_inner_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = open_txn(&cluster).await?;
@@ -481,7 +497,7 @@ fn prefix_exists_local_filtered_batches_do_not_fall_back_to_inner_scan() -> Test
 fn prefix_exists_single_batch_over_range_limit_handles_nulls_and_misses() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1, 2]);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = open_txn(&cluster).await?;
@@ -528,7 +544,7 @@ fn prefix_exists_single_batch_over_range_limit_handles_nulls_and_misses() -> Tes
 fn prefix_exists_full_pk_point_probe_respects_outer_residual_and_filters() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1]);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = open_txn(&cluster).await?;
@@ -570,7 +586,7 @@ fn prefix_exists_full_pk_point_probe_respects_outer_residual_and_filters() -> Te
 fn prefix_exists_point_probe_chunks_past_key_limit_without_inner_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta(&[1]);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = open_txn(&cluster).await?;

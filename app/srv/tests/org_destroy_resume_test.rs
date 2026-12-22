@@ -14,52 +14,174 @@ use anydb_admin_core::{AdminIdentity, FrozenAdminSpi as _};
 use anydb_base::{
   DatabaseId, EngineKind, LeaseOwnerId, OrgId, RoleId, RoleScope, TimeoutBudget, Tso,
 };
-use anydb_kv::KvError;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_engine_spi::OrgDestroySpi;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
+};
 use anydb_net::Shutdown;
 use anydb_org::{
-  DbResource, EnabledEngineSet, EngineAllocation, OrgDestroyPhase, OrgDestroySpi, OrgLoader,
-  OrgMeta, TiKvOrgStore, db_resource_key, register_org_destroy_handler,
-  unregister_org_destroy_hook,
+  DbResource, EnabledEngineSet, EngineAllocation, OrgDestroyPhase, OrgLoader, OrgMeta, OrgStore,
+  db_resource_key, register_org_destroy_handler, unregister_org_destroy_hook,
 };
 use anydb_srv::{
   config,
   server::{
     self,
-    pg::{
-      GC_RECOVERY_IDLE_MAX, GC_RECOVERY_IDLE_MIN, next_gc_idle_delay, resume_org_destroy_loop,
-    },
+    pg::{GC_RECOVERY_IDLE_MAX, GC_RECOVERY_IDLE_MIN, next_gc_idle_delay, resume_org_destroy_loop},
   },
 };
 use clap_args::clap::Command;
-use hio::{
-  Runtime, spawn_local,
-  time::{sleep, timeout},
-};
+use hio::{Runtime, spawn_local};
+use hio_exec::{sleep, timeout};
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Clone)]
+struct FailCommitStore {
+  inner: ScopedMemKvStore,
+  fail_commit: Rc<Cell<bool>>,
+}
+
+struct FailCommitTxn {
+  inner: ScopedMemKvTxn,
+  fail_commit: Rc<Cell<bool>>,
+}
+
+impl KvTxn for FailCommitTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    if self.fail_commit.replace(false) {
+      return Err(KvErr::Unavailable(Box::from("injected commit error")));
+    }
+    self.inner.commit(deadline).await
+  }
+}
+
+impl KvStore for FailCommitStore {
+  type Txn = FailCommitTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, batch: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(batch, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(FailCommitTxn {
+      inner: self.inner.begin(deadline).await?,
+      fail_commit: Rc::clone(&self.fail_commit),
+    })
+  }
+}
 
 struct StageHandler {
   token: Cell<u64>,
   fail_finish: Cell<bool>,
   prepare_cnt: Cell<u32>,
   finish_li: RefCell<Vec<(OrgId, u64)>>,
-  inject_delete_cluster: RefCell<Option<MockCluster>>,
+  arm_fail_commit: Cell<bool>,
+  fail_commit: Rc<Cell<bool>>,
 }
 
 impl StageHandler {
-  fn new(token: u64) -> Self {
+  fn new(token: u64, fail_commit: Rc<Cell<bool>>) -> Self {
     Self {
       token: Cell::new(token),
       fail_finish: Cell::new(false),
       prepare_cnt: Cell::new(0),
       finish_li: RefCell::new(Vec::new()),
-      inject_delete_cluster: RefCell::new(None),
+      arm_fail_commit: Cell::new(false),
+      fail_commit,
     }
   }
 
-  fn inject_delete_failure_once(&self, cluster: MockCluster) {
-    *self.inject_delete_cluster.borrow_mut() = Some(cluster);
+  fn inject_delete_failure_once(&self) {
+    self.arm_fail_commit.set(true);
   }
 }
 
@@ -86,8 +208,8 @@ impl OrgDestroySpi for StageHandler {
     if self.fail_finish.get() {
       return Err(String::from("simulated engine cleanup failure"));
     }
-    if let Some(cluster) = self.inject_delete_cluster.borrow_mut().take() {
-      cluster.inject_prewrite_error(KvError::DataNotReady);
+    if self.arm_fail_commit.replace(false) {
+      self.fail_commit.set(true);
     }
     self.finish_li.borrow_mut().push((org_id, reclaim_token));
     Ok(())
@@ -95,16 +217,18 @@ impl OrgDestroySpi for StageHandler {
 }
 
 fn open_store(
-  cluster: &MockCluster,
-) -> Result<TiKvOrgStore<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(TiKvOrgStore::new(MockTiKvClient::new(
-    cluster.clone(),
-    codec,
-  )))
+  cluster: &MockKvCluster,
+) -> Result<(OrgStore<FailCommitStore>, Rc<Cell<bool>>), Box<dyn error::Error>> {
+  let inner = cluster.scoped_by_name("anydb")?;
+  let fail_commit = Rc::new(Cell::new(false));
+  let store = FailCommitStore {
+    inner,
+    fail_commit: Rc::clone(&fail_commit),
+  };
+  Ok((OrgStore::new(store), fail_commit))
 }
 
-async fn seed_org(store: &TiKvOrgStore<MockTiKvClient>, org_id: OrgId, name: &str) -> TestResult {
+async fn seed_org(store: &OrgStore<FailCommitStore>, org_id: OrgId, name: &str) -> TestResult {
   let meta = OrgMeta {
     org_id,
     name: name.into(),
@@ -121,12 +245,12 @@ async fn seed_org(store: &TiKvOrgStore<MockTiKvClient>, org_id: OrgId, name: &st
   Ok(())
 }
 
-fn raw_put(cluster: &MockCluster, logical_key: &[u8], value: Vec<u8>) {
-  let codec = cluster.codec("anydb").expect("keyspace codec");
-  let physical = codec.pack_key(logical_key);
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(vec![(physical, Some(value))], start_ts, commit_ts, 0);
+async fn raw_put(cluster: &MockKvCluster, logical_key: &[u8], value: Vec<u8>) -> TestResult {
+  let store = cluster.scoped_by_name("anydb")?;
+  let mut txn = store.begin(None).await?;
+  txn.put(logical_key.to_vec(), value)?;
+  txn.commit(None).await?;
+  Ok(())
 }
 
 fn assert_org_frozen(meta: &OrgMeta, org_id: OrgId) {
@@ -166,10 +290,10 @@ fn gc_idle_backoff_grows_from_five_to_sixty_seconds() {
 fn resume_loop_drains_intent_directory_and_reclaim_pending_stages() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let (store, fail_commit) = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let handler = Rc::new(StageHandler::new(55));
+    let handler = Rc::new(StageHandler::new(55, fail_commit));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
 
     // Intent stage: only the durable intent exists.
@@ -203,7 +327,7 @@ fn resume_loop_drains_intent_directory_and_reclaim_pending_stages() -> TestResul
     // Reclaim-completed stage: the reclaim ran but the task delete failed.
     let reclaim_org = OrgId::new(103);
     seed_org(&store, reclaim_org, "reclaim_org").await?;
-    handler.inject_delete_failure_once(cluster.clone());
+    handler.inject_delete_failure_once();
     assert!(store.delete_org(reclaim_org, budget).await.is_err());
     assert_eq!(
       store
@@ -244,8 +368,8 @@ fn resume_loop_drains_intent_directory_and_reclaim_pending_stages() -> TestResul
 fn resume_loop_retries_until_offline_engine_comes_online() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let (store, fail_commit) = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(201);
     seed_org(&store, org, "offline_retry").await?;
@@ -285,7 +409,7 @@ fn resume_loop_retries_until_offline_engine_comes_online() -> TestResult {
     assert!(store.pending_org_destroy(org, budget).await?);
 
     // Registering the engine hook lets a later backoff retry finish cleanup.
-    let handler = Rc::new(StageHandler::new(88));
+    let handler = Rc::new(StageHandler::new(88, fail_commit));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
     let deadline = Instant::now() + Duration::from_secs(2);
     while store.pending_org_destroy(org, budget).await? {
@@ -315,12 +439,12 @@ fn resume_loop_retries_until_offline_engine_comes_online() -> TestResult {
 fn resume_loop_retries_cleanup_failure_after_backoff() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let (store, fail_commit) = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(202);
     seed_org(&store, org, "flaky_engine").await?;
-    let handler = Rc::new(StageHandler::new(91));
+    let handler = Rc::new(StageHandler::new(91, fail_commit));
     handler.fail_finish.set(true);
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
     assert!(store.delete_org(org, budget).await.is_err());
@@ -363,8 +487,8 @@ fn resume_loop_retries_cleanup_failure_after_backoff() -> TestResult {
 fn resume_loop_keeps_incomplete_manifest_frozen_until_stop() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let (store, fail_commit) = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org = OrgId::new(301);
     seed_org(&store, org, "incomplete").await?;
@@ -381,9 +505,10 @@ fn resume_loop_keeps_incomplete_manifest_frozen_until_stop() -> TestResult {
       &cluster,
       &db_resource_key(org, DatabaseId::new(9)),
       resource.encode()?,
-    );
+    )
+    .await?;
     store.begin_org_destroy(org, budget).await?;
-    let handler = Rc::new(StageHandler::new(99));
+    let handler = Rc::new(StageHandler::new(99, fail_commit));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
 
     let stop = Shutdown::new();
@@ -424,10 +549,10 @@ fn resume_loop_keeps_incomplete_manifest_frozen_until_stop() -> TestResult {
 fn normal_suspend_and_resume_do_not_trigger_destroy_recovery() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let (store, fail_commit) = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let handler = Rc::new(StageHandler::new(44));
+    let handler = Rc::new(StageHandler::new(44, fail_commit));
     register_org_destroy_handler(EngineKind::Valkey, Rc::clone(&handler));
     let org = store.ensure_bound_org(2, 42, budget).await?;
     store
@@ -641,8 +766,8 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
 fn org_destroy_pages_are_cursor_bounded() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let store = open_store(&cluster)?;
+    let cluster = MockKvCluster::new();
+    let (store, _) = open_store(&cluster)?;
     let budget = TimeoutBudget::empty();
     for idx in [301_u64, 302, 303] {
       let org = OrgId::new(idx);

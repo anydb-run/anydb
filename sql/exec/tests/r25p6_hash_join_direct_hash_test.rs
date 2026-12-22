@@ -10,7 +10,7 @@ use anydb_exec::{
   MAX_BLOOM_KEY_CNT, PhysExec, Predicate, RuntimeFilter, ScalarExpr, SpillBackend, SpillManager,
   ValuesExec, canonical_hash, probe_blob,
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use bigdecimal::BigDecimal;
 use hio::Runtime;
@@ -18,11 +18,11 @@ use jiff::Timestamp;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
-fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn values(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
@@ -32,7 +32,7 @@ fn hio_spill(work_mem: usize, tag: &str) -> SpillManager<SpillBackend> {
   SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(root)), work_mem)
 }
 
-async fn drain(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Error> {
+async fn drain(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<Vec<DataRow>, Error> {
   let mut ctx = ctx();
   let mut row_li = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {

@@ -1,6 +1,6 @@
 //! `anydb` interactive shell and operations CLI.
 //!
-//! The crate is a pure Rust PostgreSQL v3 client with direct PD API v2 access.
+//! The crate is a pure Rust PostgreSQL v3 client.
 //! It deliberately does not depend on `app/embed`, so the interactive terminal
 //! and the operational commands build independently of the embedded engine.
 
@@ -15,8 +15,6 @@ pub mod cli;
 pub mod command;
 pub mod error;
 pub mod format;
-pub mod http;
-pub mod keyspace;
 pub mod sql;
 pub mod wire;
 

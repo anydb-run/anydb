@@ -5,21 +5,17 @@
 
 use std::{cell::RefCell, error, rc::Rc};
 
-use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget,
-};
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_base::{ColId, OwnedDatum, SqlType, TableId, TierPolicy, TimeoutBudget};
 use anydb_exec::{
-  DagCompileCtx, DataRow, ExecContext, LeafBuilder, PartialAggLayout, PartialStateCol, PhysExec,
-  ValuesExec, compile_dag_plan, compile_rc,
+  DataRow, ExecContext, LeafBuilder, PartialAggLayout, PartialStateCol, PhysExec, ValuesExec,
+  compile_rc,
 };
 use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode};
-use anydb_kv::{ExecNode, REQ_TYPE_DAG};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem,
-  ScanNode, ScanRoute, Slot,
-  opt::{PushdownPlan, ReadStrategy, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  ScanNode, Slot,
+  opt::{PushdownSplitter, ScanPushdown, SplitterCtx},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
@@ -32,12 +28,12 @@ struct PartialLeaf {
   rows: Vec<DataRow>,
 }
 
-impl LeafBuilder for PartialLeaf {
+impl LeafBuilder<ScopedMemKvStore> for PartialLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     if id != self.scan_id {
       return Ok(None);
     }
@@ -108,12 +104,13 @@ fn push_sub_const(plan: &mut PlanIr, col_expr: ExprId, rhs: i32) -> Result<ExprI
 }
 
 fn run_plan(plan: PlanIr, leaf: PartialLeaf) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
-  let mut exec = compile_rc::<PgDialect, NoSysView, _>(
+  let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(
     Rc::new(plan),
     Rc::new(RefCell::new(leaf)),
   )?;
   let rt = MockRuntime::new()?;
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   rt.block_on(async move {
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -123,38 +120,8 @@ fn run_plan(plan: PlanIr, leaf: PartialLeaf) -> Result<Vec<DataRow>, Box<dyn err
   })
 }
 
-fn hits_table() -> TableMeta {
-  TableMeta {
-    org_id: OrgId::new(1),
-    db_id: DatabaseId::new(2),
-    schema_id: SchemaId::new(3),
-    table_id: TableId::new(1),
-    name: "hits".into(),
-    pg_oid: FIRST_USER_OID,
-    phys_table_id: 2048,
-    temporary: false,
-    unlogged: false,
-    replica_identity: ReplicaIdentity::Default,
-    replica_identity_index_id: None,
-    relallfrozen: 0,
-    table_version: 1,
-    identity_col: None,
-    column_li: vec![
-      ColumnMeta::new(ColId::new(1), "clientip", SqlType::Int4),
-      ColumnMeta::new(ColId::new(2), "userid", SqlType::Int8),
-    ],
-    constraint_li: Vec::new(),
-    foreign_key_li: Vec::new(),
-    index_li: Vec::new(),
-    tier_policy: TierPolicy::HOT_ONLY,
-    rls: false,
-    force_rls: false,
-    owner: RoleId::new(1),
-  }
-}
-
 #[test]
-fn q36_end_to_end_merges_regions_and_restores_derived_cols() -> TestResult {
+fn q36_end_to_end_merges_partitions_and_restores_derived_cols() -> TestResult {
   let mut plan = PlanIr::new();
   let scan = push_scan(&mut plan, 1)?;
   let ip = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int4))?;
@@ -175,17 +142,16 @@ fn q36_end_to_end_merges_regions_and_restores_derived_cols() -> TestResult {
   })))?;
   let plan = plan.with_root(agg);
 
-  let table = hits_table();
   let ctx = SplitterCtx {
     col_hint_li: vec![ColumnHint::new(SqlType::Int4)],
     ..SplitterCtx::default()
   };
-  let mut split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?;
   let partial = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::PartialAgg {
+      ScanPushdown::PartialAgg {
         group_by_li,
         agg_li,
         ..
@@ -194,13 +160,17 @@ fn q36_end_to_end_merges_regions_and_restores_derived_cols() -> TestResult {
     })
     .ok_or("expected PartialAgg")?;
   assert_eq!(partial.0.as_slice(), &[ip]);
-  split.output_offset_li = (0..u32::try_from(partial.0.len() + partial.1.len())?).collect();
-  split.read = ReadStrategy::store_batch();
-  let compiled = compile_dag_plan::<PgDialect>(&plan, &split, DagCompileCtx::new(&table))?;
-  assert!(matches!(compiled.plan.root, ExecNode::Aggregation { .. }));
-  let layout = compiled.partial_agg.ok_or("expected PartialAggLayout")?;
-  assert_eq!(layout.out_ty, vec![SqlType::Uint8, SqlType::Int4]);
-  assert_eq!(layout.group_col_li, vec![1]);
+  let layout = PartialAggLayout {
+    out_ty: vec![SqlType::Uint8, SqlType::Int4],
+    agg_state_li: vec![PartialStateCol {
+      count: 0,
+      sum: 0,
+      variance: None,
+    }],
+    group_col_li: vec![1],
+    group_expr_li: vec![ip],
+    streamed: false,
+  };
 
   let mut out = run_plan(
     plan,
@@ -447,39 +417,19 @@ fn streamed_partial_agg_enables_stream_final_agg_and_merges_region_boundary() ->
   })))?;
   let plan = plan.with_root(agg);
 
-  let mut table = hits_table();
-  table.column_li = vec![ColumnMeta::new(ColId::new(1), "k", SqlType::Int8)];
-  let split = PushdownPlan {
-    req_type: REQ_TYPE_DAG,
-    scan_plan_id: Some(scan),
-    scan_table_id: Some(table.table_id),
-    scan_route: ScanRoute::HotTiKv,
-    has_join: false,
-    runtime_filter: None,
-    out_field_li: Vec::new(),
-    primary_col_id_li: vec![ColId::new(1)],
-    exec_li: vec![
-      TiKvExec::TableScan {
-        desc: false,
-        primary_col_id_li: vec![ColId::new(1)],
-      },
-      TiKvExec::PartialAgg {
-        group_by_li: vec![key],
-        agg_li: vec![a0],
-        streamed: true,
-      },
-    ],
-    local_li: Vec::new(),
-    range_li: Vec::new(),
-    output_offset_li: vec![0, 1],
-    paging_size: 0,
-    read: ReadStrategy::default(),
+  let layout = PartialAggLayout {
+    out_ty: vec![SqlType::Uint8, SqlType::Int8],
+    agg_state_li: vec![PartialStateCol {
+      count: 0,
+      sum: 0,
+      variance: None,
+    }],
+    group_col_li: vec![1],
+    group_expr_li: Vec::new(),
+    streamed: true,
   };
-  let compiled = compile_dag_plan::<PgDialect>(&plan, &split, DagCompileCtx::new(&table))?;
-  let layout = compiled.partial_agg.ok_or("expected PartialAggLayout")?;
-  assert!(layout.streamed);
 
-  // Ordered partial rows across 3 regions with duplicate keys on both boundaries.
+  // Ordered partial rows across 3 partitions with duplicate keys on both boundaries.
   let rows = vec![
     vec![OwnedDatum::Uint8(2), OwnedDatum::Null],
     vec![OwnedDatum::Uint8(1), OwnedDatum::Null],
@@ -494,13 +444,14 @@ fn streamed_partial_agg_enables_stream_final_agg_and_merges_region_boundary() ->
     layout,
     rows,
   }));
-  let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+  let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
   match &exec {
     PhysExec::Aggregate(agg_exec) => assert!(agg_exec.is_streamed()),
     _ => return Err("expected final AggregateExec".into()),
   }
   let rt = MockRuntime::new()?;
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let out = rt.block_on(async move {
     let mut out = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -578,7 +529,7 @@ fn streamed_partial_agg_falls_back_to_hash_for_unsafe_or_distinct() -> TestResul
       layout,
       rows: Vec::new(),
     }));
-    let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     match &exec {
       PhysExec::Aggregate(agg_exec) => {
         assert!(

@@ -4,10 +4,13 @@ use core::cell::Cell;
 use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SqlType};
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginOpDef, PluginSqlResult, PluginTypeDef, Result as PluginResult,
+  plugin_err,
+};
 use anydb_plugin_spi::{
-  InstallExtOpt, LocalPluginCallCtx, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost,
-  PluginIndexAmDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSet, PluginSpec,
-  PluginSqlResult, PluginTypeDef, Result as PluginResult, normalize_ext_name, plugin_err,
+  InstallExtOpt, LocalPluginCallCtx, PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest,
+  PluginRegistry, PluginSet, PluginSpec, normalize_ext_name,
 };
 
 fn as_int(datum: Option<&OwnedDatum>) -> i32 {

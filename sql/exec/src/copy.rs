@@ -7,11 +7,12 @@ use anydb_base::{
   ColId, JsonbDoc, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayRef, SqlDecimal, SqlType,
   write_date, write_time,
 };
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_sql_dialect::SqlDialect;
 use anydb_store::{SqlTxn, TableStore};
-use hio::sync::Mutex;
+use hio_sync::Mutex;
 use jiff::{Timestamp, tz::TimeZone};
+use pg_bytea::error::Error as ByteaError;
 
 use crate::{
   chunk::{DataChunk, DataRow, ensure_work_mem},

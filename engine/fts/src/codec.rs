@@ -7,6 +7,7 @@
 
 use anydb_fts_core::TsVector;
 use anydb_index::Handle;
+use eliasfano::{EliasFano, EliasFanoRef};
 use roaring::RoaringBitmap;
 
 use crate::{
@@ -23,10 +24,30 @@ pub const CODEC_ROARING: u8 = 0;
 pub const CODEC_ROARING_TF: u8 = 1;
 /// Codec tag of a block-max posting shard.
 pub const CODEC_BLOCK_MAX: u8 = 2;
+/// Codec tag of a sparse `eliasfano`-compressed posting shard.
+pub const CODEC_ELIAS_FANO: u8 = 3;
+/// Upper cardinality considered for exact `eliasfano` vs `roaring` size selection.
+const MAX_ELIAS_FANO_CARD: u64 = 2_048;
 
-/// Encodes one compressed posting shard.
+/// Encodes one compressed posting shard, choosing `eliasfano` deterministically
+/// when it is strictly smaller than the serialized `roaring` representation.
 pub fn encode_chunk(bitmap: &RoaringBitmap) -> Result<Vec<u8>> {
-  let mut out = Vec::with_capacity(2 + bitmap.serialized_size());
+  let roaring_size = bitmap.serialized_size();
+  let card = bitmap.len();
+  if card > 0 && card <= MAX_ELIAS_FANO_CARD {
+    let sorted: Vec<u64> = bitmap.iter().map(u64::from).collect();
+    let ef =
+      EliasFano::from_sorted(&sorted).map_err(|_| Error::CorruptRow("eliasfano encode input"))?;
+    let ef_bytes = ef.to_bytes();
+    if ef_bytes.len() < roaring_size {
+      let mut out = Vec::with_capacity(2 + ef_bytes.len());
+      out.push(ROW_VERSION);
+      out.push(CODEC_ELIAS_FANO);
+      out.extend_from_slice(&ef_bytes);
+      return Ok(out);
+    }
+  }
+  let mut out = Vec::with_capacity(2 + roaring_size);
   out.push(ROW_VERSION);
   out.push(CODEC_ROARING);
   bitmap.serialize_into(&mut out)?;
@@ -48,6 +69,18 @@ pub fn decode_chunk(raw: &[u8]) -> Result<RoaringBitmap> {
         .is_some_and(|max| u64::from(max) >= CHUNK_DOC_CNT)
       {
         return Err(Error::CorruptRow("posting shard document offset"));
+      }
+      Ok(bitmap)
+    }
+    CODEC_ELIAS_FANO => {
+      let ef =
+        EliasFanoRef::from_bytes(body).map_err(|_| Error::CorruptRow("eliasfano posting shard"))?;
+      let mut bitmap = RoaringBitmap::new();
+      for doc in ef.iter() {
+        if doc >= CHUNK_DOC_CNT {
+          return Err(Error::CorruptRow("posting shard document offset"));
+        }
+        bitmap.insert(doc as u32);
       }
       Ok(bitmap)
     }

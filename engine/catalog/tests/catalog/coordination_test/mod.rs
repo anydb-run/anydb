@@ -15,16 +15,13 @@ use anydb_catalog::{
   ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
   schema_diff_key, schema_key, schema_ver_key, seq_key, sub_key, trigger_key, view_key,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn catalog(cluster: &MockCluster) -> TestResult2<Catalog<MockTiKvClient>> {
-  Ok(Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))?)
+fn catalog(cluster: &MockKvCluster) -> TestResult2<Catalog<ScopedMemKvStore>> {
+  Ok(Catalog::new(cluster.scoped_by_name("anydb")?)?)
 }
 
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
@@ -93,7 +90,7 @@ fn table_meta(pg_oid: u32) -> TableMeta {
 fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     catalog
       .register_database(
@@ -205,7 +202,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
 fn reserved_database_zero_is_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let mut meta = database_meta();
     meta.db_id = DatabaseId::new(0);
@@ -236,7 +233,7 @@ fn reserved_database_zero_is_rejected() -> TestResult {
 fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     catalog
       .register_database(
@@ -284,7 +281,7 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
 fn node_lease_and_schema_diff_round_trip() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let owner = LeaseOwnerId::new([7; 16]);
     let template = NodeLease {
@@ -492,7 +489,7 @@ fn clear_all_invalidation_empties_the_whole_cache() -> TestResult {
 fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let org_id = OrgId::new(1);

@@ -1,13 +1,13 @@
 //! r8k4: GC queue key order, safe-point truncation and bounded progression.
 
 use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget};
-use anydb_catalog::{Catalog, gc_task_done_key, gc_task_key};
-use anydb_ddl::{GcQueue, GcRoute, GcTarget, GcTask, table_range};
-use anydb_kv::{GcBound, GcCoordinator, GcPd, MutationEntry};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_catalog::{Catalog, CatalogMutation, commit_mutation_li, gc_task_done_key, gc_task_key};
+use anydb_ddl::{GcBound, GcQueue, GcRoute, GcTarget, GcTask, table_range};
 use hio::MockRuntime;
 
-use super::common::{AbortAfterScan, TestResult, abort_token, arm_gc_lease, backend, drain_run};
+use super::common::{
+  AbortAfterScan, TestCluster, TestResult, abort_token, arm_gc_lease, backend, drain_run,
+};
 
 const PAGE: usize = 256;
 
@@ -38,20 +38,23 @@ fn r8k4_key_order_is_keyspace_time_org_task() {
 }
 
 async fn bounded_case(extra: usize) -> TestResult<(usize, u64, usize)> {
-  let cluster = MockCluster::new();
+  let cluster = TestCluster::new();
   let codec = cluster.codec("anydb")?;
   let kv = backend(&cluster)?;
   let queue = GcQueue::new();
   let budget = TimeoutBudget::empty();
   for id in 1..=4_u64 {
-    queue.persist(&kv, &mk_task(id, id, 1_000), budget).await?;
+    queue
+      .persist(&codec, &kv, &mk_task(id, id, 1_000), budget)
+      .await?;
   }
   for idx in 0..extra {
     let id = 100 + idx as u64;
     let org = 1 + idx as u64 % 97;
-    queue.persist(&kv, &mk_task(id, org, 1_001), budget).await?;
+    queue
+      .persist(&codec, &kv, &mk_task(id, org, 1_001), budget)
+      .await?;
   }
-  let coordinator = GcCoordinator::new(&codec, 0);
   let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
   let abort = abort_token();
   let before = cluster.scan_call_cnt();
@@ -60,9 +63,9 @@ async fn bounded_case(extra: usize) -> TestResult<(usize, u64, usize)> {
     .drain_routed(
       GcRoute {
         target_li: &[],
-        pd: &cluster,
+        safe_point: &cluster,
       },
-      &coordinator,
+      &codec,
       &kv,
       bound(1_000),
       drain_run(stamp, &abort),
@@ -103,25 +106,28 @@ fn r8k4_due_reads_do_not_grow_with_undue_orgs_and_tasks() -> TestResult {
 fn r8k4_same_time_and_exact_safe_point_retire_once() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
     for (id, org) in [(1_u64, 2_u64), (2, 1), (3, 1)] {
-      queue.persist(&kv, &mk_task(id, org, 1_000), budget).await?;
+      queue
+        .persist(&codec, &kv, &mk_task(id, org, 1_000), budget)
+        .await?;
     }
-    queue.persist(&kv, &mk_task(4, 1, 1_001), budget).await?;
-    let coordinator = GcCoordinator::new(&codec, 0);
+    queue
+      .persist(&codec, &kv, &mk_task(4, 1, 1_001), budget)
+      .await?;
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let abort = abort_token();
     let done = queue
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         bound(1_000),
         drain_run(stamp, &abort),
@@ -138,9 +144,9 @@ fn r8k4_same_time_and_exact_safe_point_retire_once() -> TestResult {
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         bound(1_001),
         drain_run(stamp, &abort),
@@ -156,16 +162,15 @@ fn r8k4_same_time_and_exact_safe_point_retire_once() -> TestResult {
 fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let sys_codec = cluster.codec("anydb")?;
-    cluster.add_keyspace("anydb_pg");
-    let pg_codec = cluster.codec("anydb_pg")?;
+    let pg_codec = cluster.add_keyspace("anydb_pg")?;
     let sys_kv = backend(&cluster)?;
-    let pg_kv = MockTiKvClient::new(cluster.clone(), pg_codec.clone());
+    let pg_kv = cluster.scoped(pg_codec.clone());
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
     queue
-      .persist(&sys_kv, &mk_task(1, 1, 1_000), budget)
+      .persist(&sys_codec, &sys_kv, &mk_task(1, 1, 1_000), budget)
       .await?;
     let mut pg_task = mk_task(2, 1, 1_000);
     pg_task.stamp_keyspace(&pg_codec, KeyspaceSlot::Engine(EngineKind::Pg));
@@ -175,31 +180,28 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
       pg_task.org_id,
       pg_task.task_id,
     );
-    anydb_catalog::commit_mutation_li(
+    commit_mutation_li(
       &sys_kv,
-      vec![MutationEntry::put(&pg_key, &pg_task.encode()?)],
-      &pg_key,
+      vec![CatalogMutation::put(&pg_key, &pg_task.encode()?)],
       budget,
-      "test",
     )
     .await?;
     let pg_id = pg_codec.id().get();
-    cluster.advance_txn_safe_point(pg_id, 999).await?;
-    cluster.advance_gc_safe_point(pg_id, 999)?;
+    cluster.advance_txn_safe_point_sync(pg_id, 999)?;
+    cluster.advance_gc_safe_point_sync(pg_id, 999)?;
     let target_li = vec![
-      GcTarget::new(KeyspaceSlot::Sys, &sys_kv),
-      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), &pg_kv),
+      GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone(), &pg_kv),
     ];
-    let coordinator = GcCoordinator::new(&sys_codec, 0);
     let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let abort = abort_token();
     let done = queue
       .drain_routed(
         GcRoute {
           target_li: &target_li,
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &sys_codec,
         &sys_kv,
         bound(1_000),
         drain_run(stamp, &abort),
@@ -210,15 +212,15 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].task_id, 2);
 
-    cluster.advance_txn_safe_point(pg_id, 1_000).await?;
-    cluster.advance_gc_safe_point(pg_id, 1_000)?;
+    cluster.advance_txn_safe_point_sync(pg_id, 1_000)?;
+    cluster.advance_gc_safe_point_sync(pg_id, 1_000)?;
     let done = queue
       .drain_routed(
         GcRoute {
           target_li: &target_li,
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &sys_codec,
         &sys_kv,
         bound(1_000),
         drain_run(stamp, &abort),
@@ -234,23 +236,22 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
 fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
     let open = GcTask::new(7, 1, 1_000, 1024, vec![table_range(1024)]);
-    queue.persist(&kv, &open, budget).await?;
-    let coordinator = GcCoordinator::new(&codec, 0);
+    queue.persist(&codec, &kv, &open, budget).await?;
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let abort = abort_token();
     let done = queue
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         bound(1_000),
         drain_run(stamp, &abort),
@@ -274,9 +275,9 @@ fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult 
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         safe,
         drain_run(stamp, &abort),
@@ -292,24 +293,23 @@ fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult 
 fn r8k4_takeover_drains_once_without_duplicate_or_residue() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut first = GcQueue::new();
     let mut second = GcQueue::new();
     let sealed = mk_task(9, 1, 1_000);
-    first.persist(&kv, &sealed, budget).await?;
-    let coordinator = GcCoordinator::new(&codec, 0);
+    first.persist(&codec, &kv, &sealed, budget).await?;
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let abort = abort_token();
     let done = first
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         bound(1_000),
         drain_run(stamp, &abort),
@@ -320,9 +320,9 @@ fn r8k4_takeover_drains_once_without_duplicate_or_residue() -> TestResult {
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         bound(1_000),
         drain_run(stamp, &abort),
@@ -347,32 +347,28 @@ fn r8k4_takeover_drains_once_without_duplicate_or_residue() -> TestResult {
 fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let sys_codec = cluster.codec("anydb")?;
-    cluster.add_keyspace("anydb_pg");
-    let pg_codec = cluster.codec("anydb_pg")?;
+    let pg_codec = cluster.add_keyspace("anydb_pg")?;
     let sys_kv = backend(&cluster)?;
-    let pg_kv = MockTiKvClient::new(cluster.clone(), pg_codec.clone());
+    let pg_kv = cluster.scoped(pg_codec.clone());
     let budget = TimeoutBudget::empty();
     let mut task = mk_task(5, 1, 1_000);
     task.stamp_keyspace(&pg_codec, KeyspaceSlot::Sys);
     let key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
-    anydb_catalog::commit_mutation_li(
+    commit_mutation_li(
       &sys_kv,
-      vec![MutationEntry::put(&key, &task.encode()?)],
-      &key,
+      vec![CatalogMutation::put(&key, &task.encode()?)],
       budget,
-      "test",
     )
     .await?;
     let pg_id = pg_codec.id().get();
-    cluster.advance_txn_safe_point(pg_id, 1_000).await?;
-    cluster.advance_gc_safe_point(pg_id, 1_000)?;
+    cluster.advance_txn_safe_point_sync(pg_id, 1_000)?;
+    cluster.advance_gc_safe_point_sync(pg_id, 1_000)?;
     let target_li = vec![
-      GcTarget::new(KeyspaceSlot::Sys, &sys_kv),
-      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), &pg_kv),
+      GcTarget::new(KeyspaceSlot::Sys, sys_codec.clone(), &sys_kv),
+      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone(), &pg_kv),
     ];
-    let coordinator = GcCoordinator::new(&sys_codec, 0);
     let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let abort = abort_token();
     let mut queue = GcQueue::new();
@@ -380,9 +376,9 @@ fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
       .drain_routed(
         GcRoute {
           target_li: &target_li,
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &sys_codec,
         &sys_kv,
         bound(1_000),
         drain_run(stamp, &abort),
@@ -401,24 +397,25 @@ fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
 fn r8k4_mid_drain_cancel_stops_without_losing_the_rest() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
     for id in 1..=4_u64 {
-      queue.persist(&kv, &mk_task(id, 1, 1_000), budget).await?;
+      queue
+        .persist(&codec, &kv, &mk_task(id, 1, 1_000), budget)
+        .await?;
     }
-    let coordinator = GcCoordinator::new(&codec, 0);
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let (cancel_kv, cancel_abort) = AbortAfterScan::new(kv.clone(), 3);
     let cancelled = queue
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &cancel_kv,
         bound(1_000),
         drain_run(stamp, &cancel_abort),
@@ -432,9 +429,9 @@ fn r8k4_mid_drain_cancel_stops_without_losing_the_rest() -> TestResult {
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         bound(1_000),
         drain_run(stamp, &abort),

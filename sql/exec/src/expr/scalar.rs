@@ -117,7 +117,7 @@ impl ScalarExpr {
   }
 
   /// Evaluates the expression against one row using the statement context.
-  pub fn eval_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub fn eval_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     row: &'a [OwnedDatum],
     ctx: &'a ExecContext<D, P, B>,
@@ -210,7 +210,7 @@ impl ScalarExpr {
   }
 
   /// Evaluates against `ctx`'s dialect policy and system-view host.
-  pub fn eval_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub fn eval_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],
@@ -405,7 +405,7 @@ impl Predicate {
   }
 
   /// Evaluates the predicate under `ctx`.
-  pub fn matches_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub fn matches_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     row: &'a [OwnedDatum],
     ctx: &'a ExecContext<D, P, B>,
@@ -627,7 +627,7 @@ impl Predicate {
   }
 
   /// Whether only `TRUE` passes, reusing a column view under `ctx`.
-  pub fn holds_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub fn holds_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     row: &'a [OwnedDatum],
     col_li: &'a [Datum<'a>],

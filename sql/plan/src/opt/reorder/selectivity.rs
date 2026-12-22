@@ -1,27 +1,29 @@
 //! Single-relation filter and join-edge selectivity estimators.
 
-use core::cmp::Ordering;
+use core::{
+  cmp::Ordering,
+  ops::Bound::{self, Excluded, Included},
+};
 
-use anydb_base::{ColId, Datum, SqlType, TableId, strinc};
-use anydb_expr::{BinaryOp, ExprId, ExprNode, datum_to_text};
-use anydb_index::{IndexKeyBuf, encode_key_col_into};
+use anydb_base::{ColId, SqlType, TableId};
+use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::cost::{ColSource, EdgeEstimate, estimate_subtree_row_cnt};
-pub(super) use super::{
-  eq_closure::derive_transitive_eq_li,
+use super::{
+  cost::{ColSource, EdgeEstimate, estimate_subtree_row_cnt},
   sel_const::{
-    compare_const_expr, const_col_f64, const_f64, const_mcv_key, const_owned_datum, const_text,
-    effective_ndv, unwrap_col_slot, unwrap_filter_col_slot,
+    column_constant, compare_const_expr, const_col_f64, const_mcv_key, const_owned_datum,
+    effective_ndv, unwrap_filter_col_slot,
   },
 };
 use crate::{
   catalog::StatsCatalogSpi,
   ir::{PlanId, PlanNode, PlanRef, Slot, SubqueryKind, SubqueryRef},
   opt::{
+    keyrange::{commute_comparison, key_successor, literal_text},
     pipeline::DEFAULT_POINT_SELECTIVITY,
     splitter::{conjunct_li, visit_expr},
-    stat::ColumnStat,
+    stat::{ColumnStat, DEFAULT_MATCH_SELECTIVITY},
   },
 };
 
@@ -101,7 +103,7 @@ struct ColRangeBound {
 }
 
 /// Evaluates a conjunction, merging same-column constant range bounds into a
-/// single closed-range histogram lookup before applying exponential backoff.
+/// single histogram lookup with both bounds before applying exponential backoff.
 fn estimate_and_selectivity(
   plan: &PlanRef<'_>,
   expr: ExprId,
@@ -112,24 +114,22 @@ fn estimate_and_selectivity(
   let mut bound_li: Vec<(usize, ColRangeBound)> = Vec::new();
   for conj in conjunct_li(plan, expr) {
     if let Some((col_slot, col_ty, eff_op, val_expr)) = extract_const_range_bound(plan, conj) {
-      let eff_ty = col_stat_for_slot(src_li, col_slot, stats).map_or(col_ty, |stat| stat.kind);
       let is_lower = matches!(eff_op, BinaryOp::Gt | BinaryOp::Ge);
       let inclusive = matches!(eff_op, BinaryOp::Ge | BinaryOp::Le);
       let entry = match bound_li.iter_mut().find(|(slot, _)| *slot == col_slot) {
         Some((_, entry)) => entry,
         None => {
-          bound_li.push((
-            col_slot,
-            ColRangeBound {
-              col_ty: eff_ty,
-              lower: None,
-              upper: None,
-            },
-          ));
-          match bound_li.last_mut() {
-            Some((_, entry)) => entry,
-            None => continue,
-          }
+          let col_ty = col_stat_for_slot(src_li, col_slot, stats).map_or(col_ty, |stat| stat.kind);
+          &mut bound_li
+            .push_mut((
+              col_slot,
+              ColRangeBound {
+                col_ty,
+                lower: None,
+                upper: None,
+              },
+            ))
+            .1
         }
       };
       let slot_opt = if is_lower {
@@ -156,12 +156,12 @@ fn estimate_and_selectivity(
     let col_stat = col_stat_for_slot(src_li, col_slot, stats);
     let sel = match (bound.lower, bound.upper) {
       (Some(lo), Some(hi)) => estimate_closed_range_sel(plan, col_stat, bound.col_ty, lo, hi),
-      (Some((lo, _)), None) => {
-        col_stat.map_or(0.33, |stat| estimate_range_const_sel(plan, stat, lo, false))
-      }
-      (None, Some((hi, _))) => {
-        col_stat.map_or(0.33, |stat| estimate_range_const_sel(plan, stat, hi, true))
-      }
+      (Some((lo, inclusive)), None) => col_stat.map_or(0.33, |stat| {
+        estimate_range_const_sel(plan, stat, lo, false, inclusive)
+      }),
+      (None, Some((hi, inclusive))) => col_stat.map_or(0.33, |stat| {
+        estimate_range_const_sel(plan, stat, hi, true, inclusive)
+      }),
       (None, None) => 1.0,
     };
     sel_li.push(sel);
@@ -196,7 +196,11 @@ fn extract_const_range_bound(
     } else {
       return None;
     };
-  let eff_op = if flipped { flip_cmp(*op) } else { *op };
+  let eff_op = if flipped {
+    commute_comparison(*op)?
+  } else {
+    *op
+  };
   if !matches!(
     eff_op,
     BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
@@ -208,6 +212,14 @@ fn extract_const_range_bound(
     return None;
   }
   Some((col_slot, col_ty, eff_op, val_expr))
+}
+
+fn endpoint<T>(key: T, inclusive: bool) -> Bound<T> {
+  if inclusive {
+    Included(key)
+  } else {
+    Excluded(key)
+  }
 }
 
 fn estimate_closed_range_sel(
@@ -234,15 +246,28 @@ fn estimate_closed_range_sel(
   let Some(col_stat) = col_stat else {
     return DEFAULT_CLOSED_RANGE_SELECTIVITY;
   };
-  if col_stat.byte_histogram.is_some()
+  if (col_stat.has_key_range() || (col_ty.is_integer() && !lo_inc && !hi_inc))
     && let (Some(lo_key), Some(hi_key)) = (
       const_mcv_key(plan, lo, col_stat.kind),
       const_mcv_key(plan, hi, col_stat.kind),
     )
   {
-    return col_stat
-      .selectivity_range_bytes(Some(lo_key.as_slice()), Some(hi_key.as_slice()))
-      .clamp(1e-9, 1.0);
+    // Compare successors before projection: adjacent i64 keys can share one f64.
+    if col_ty.is_integer()
+      && !lo_inc
+      && !hi_inc
+      && key_successor(col_ty, &lo_key).as_deref() == Some(hi_key.as_slice())
+    {
+      return 1e-9;
+    }
+    if col_stat.has_key_range() {
+      return col_stat
+        .selectivity_range_bytes(
+          endpoint(lo_key.as_slice(), lo_inc),
+          endpoint(hi_key.as_slice(), hi_inc),
+        )
+        .clamp(1e-9, 1.0);
+    }
   }
   if col_stat.histogram.is_some()
     && let (Some(lo_val), Some(hi_val)) = (
@@ -251,7 +276,7 @@ fn estimate_closed_range_sel(
     )
   {
     return col_stat
-      .selectivity_range(Some(lo_val), Some(hi_val))
+      .selectivity_range(endpoint(lo_val, lo_inc), endpoint(hi_val, hi_inc))
       .clamp(1e-9, 1.0);
   }
   let non_null = (1.0 - col_stat.null_frac).clamp(0.0, 1.0);
@@ -288,7 +313,19 @@ fn estimate_binary_selectivity(
   } else {
     return 0.33;
   };
-  let eff_op = if flipped { flip_cmp(op) } else { op };
+  let eff_op = if flipped && op != BinaryOp::Ne {
+    let Some(reversed) = commute_comparison(op) else {
+      return if matches!(op, BinaryOp::Like | BinaryOp::LikeInsensitive) {
+        DEFAULT_MATCH_SELECTIVITY
+          * col_stat_for_slot(src_li, col_slot, stats).map_or(1.0, |c| 1.0 - c.null_frac)
+      } else {
+        0.25
+      };
+    };
+    reversed
+  } else {
+    op
+  };
   let Some(col_stat) = col_stat_for_slot(src_li, col_slot, stats) else {
     return match eff_op {
       BinaryOp::Eq => DEFAULT_POINT_SELECTIVITY,
@@ -298,15 +335,21 @@ fn estimate_binary_selectivity(
   };
   match eff_op {
     BinaryOp::Eq => estimate_eq_const_sel(plan, col_stat, val_expr),
-    BinaryOp::Ne => (1.0 - estimate_eq_const_sel(plan, col_stat, val_expr)).clamp(1e-9, 1.0),
+    BinaryOp::Ne => {
+      (1.0 - col_stat.null_frac - estimate_eq_const_sel(plan, col_stat, val_expr)).clamp(1e-9, 1.0)
+    }
     BinaryOp::Like | BinaryOp::LikeInsensitive => estimate_like_sel(
       plan,
       col_stat,
       val_expr,
       eff_op == BinaryOp::LikeInsensitive,
     ),
-    BinaryOp::Lt | BinaryOp::Le => estimate_range_const_sel(plan, col_stat, val_expr, true),
-    BinaryOp::Gt | BinaryOp::Ge => estimate_range_const_sel(plan, col_stat, val_expr, false),
+    BinaryOp::Lt | BinaryOp::Le => {
+      estimate_range_const_sel(plan, col_stat, val_expr, true, eff_op == BinaryOp::Le)
+    }
+    BinaryOp::Gt | BinaryOp::Ge => {
+      estimate_range_const_sel(plan, col_stat, val_expr, false, eff_op == BinaryOp::Ge)
+    }
     _ => 0.25,
   }
 }
@@ -316,129 +359,41 @@ fn estimate_range_const_sel(
   col_stat: &ColumnStat,
   val_expr: ExprId,
   is_upper: bool,
+  inclusive: bool,
 ) -> f64 {
-  if col_stat.byte_histogram.is_some()
-    && let Some(key) = const_mcv_key(plan, val_expr, col_stat.kind)
-  {
-    let (lo, hi) = if is_upper {
-      (None, Some(key.as_slice()))
-    } else {
-      (Some(key.as_slice()), None)
-    };
-    return col_stat.selectivity_range_bytes(lo, hi).clamp(1e-9, 1.0);
-  }
-  if col_stat.histogram.is_some()
-    && let Some(val) = const_col_f64(plan, val_expr, col_stat.kind)
-  {
-    let (lo, hi) = if is_upper {
-      (None, Some(val))
-    } else {
-      (Some(val), None)
-    };
-    return col_stat.selectivity_range(lo, hi).clamp(1e-9, 1.0);
-  }
-  0.33
+  column_constant(plan, val_expr, col_stat.kind)
+    .map_or(0.33 * (1.0 - col_stat.null_frac), |v| {
+      col_stat.one_sided(v.as_datum(), is_upper, inclusive)
+    })
+    .clamp(1e-9, 1.0)
 }
 
-/// Fallback selectivity for a pattern without usable prefix bounds.
-///
-/// Calibrated to 0.05 (5%) instead of PostgreSQL's 0.005 so leading-wildcard
-/// filters such as TPC-H Q9's `p_name LIKE '%green%'` are not underestimated
-/// by ~10x during multi-way join ordering.
-const DEFAULT_MATCH_SELECTIVITY: f64 = 0.05;
-
 fn estimate_like_fallback(plan: &PlanRef<'_>, val_expr: ExprId) -> f64 {
-  match const_text(plan, val_expr) {
-    Some(pattern) if !pattern.contains(['%', '_']) => DEFAULT_POINT_SELECTIVITY,
+  match literal_text(plan, val_expr) {
+    Some(pattern) if !pattern.is_empty() && pattern.bytes().all(|b| b == b'%') => 1.0,
+    Some(pattern) if !pattern.contains(['%', '_', '\\']) => DEFAULT_POINT_SELECTIVITY,
     _ => DEFAULT_MATCH_SELECTIVITY,
   }
 }
 
-/// Estimates a `LIKE` / `ILIKE` predicate from a constant pattern.
-///
-/// A fixed prefix narrower than the whole pattern uses the column's
-/// memcomparable byte histogram; a leading wildcard, non-constant pattern, or
-/// un-encodable bound falls back to [`DEFAULT_MATCH_SELECTIVITY`].
 fn estimate_like_sel(
   plan: &PlanRef<'_>,
   col_stat: &ColumnStat,
   val_expr: ExprId,
   case_insensitive: bool,
 ) -> f64 {
-  let non_null = (1.0 - col_stat.null_frac).clamp(0.0, 1.0);
-  let Some(pattern) = const_text(plan, val_expr) else {
-    return (DEFAULT_MATCH_SELECTIVITY * non_null).clamp(1e-9, 1.0);
-  };
-  if !pattern.contains(['%', '_']) {
-    return estimate_eq_const_sel(plan, col_stat, val_expr);
-  }
-  if !case_insensitive
-    && !pattern.contains('\\')
-    && let Some(end) = pattern.find(['%', '_'])
-    && end > 0
-  {
-    let prefix = &pattern[..end];
-    let mut lo_buf = IndexKeyBuf::new();
-    if encode_key_col_into(Datum::Text(prefix), &mut lo_buf).is_ok()
-      && let Some(next) = strinc(prefix.as_bytes())
-    {
-      let mut hi_buf = IndexKeyBuf::new();
-      if encode_key_col_into(Datum::Bytea(&next), &mut hi_buf).is_ok() {
-        let sel =
-          col_stat.selectivity_range_bytes(Some(lo_buf.as_slice()), Some(hi_buf.as_slice()));
-        if sel > 0.0 {
-          return (sel * non_null).clamp(1e-9, 1.0);
-        }
-      }
-    }
-  }
-  (DEFAULT_MATCH_SELECTIVITY * non_null).clamp(1e-9, 1.0)
+  literal_text(plan, val_expr)
+    .map_or(
+      DEFAULT_MATCH_SELECTIVITY * (1.0 - col_stat.null_frac),
+      |pattern| col_stat.like(pattern, case_insensitive),
+    )
+    .clamp(1e-9, 1.0)
 }
 
 fn estimate_eq_const_sel(plan: &PlanRef<'_>, col_stat: &ColumnStat, val_expr: ExprId) -> f64 {
-  let non_null = (1.0 - col_stat.null_frac).clamp(0.0, 1.0);
-  if let Some(key) = const_mcv_key(plan, val_expr, col_stat.kind) {
-    if let Some(top_n) = &col_stat.top_n
-      && let Some(sel) = top_n.selectivity_eq(&key)
-    {
-      return (sel * non_null).clamp(1e-9, 1.0);
-    }
-    if col_stat.byte_histogram.is_some() {
-      return col_stat.selectivity_eq_bytes(&key).clamp(1e-9, 1.0);
-    }
-  }
-  // Legacy `PST0` stats from `catalog/stat.rs` carry plain-text MCVs without a byte histogram.
-  if col_stat.byte_histogram.is_none()
-    && let Some(top_n) = &col_stat.top_n
-    && let Some(raw) = const_owned_datum(plan, val_expr)
-      .and_then(|(d, _)| datum_to_text(d.as_datum()))
-      .map(String::into_bytes)
-  {
-    if let Some(sel) = top_n.selectivity_eq(&raw) {
-      return (sel * non_null).clamp(1e-9, 1.0);
-    }
-    if col_stat.kind == SqlType::Bpchar && top_n.total > 0 {
-      let trimmed = raw.trim_ascii_end();
-      let cnt: u64 = top_n
-        .item_li
-        .iter()
-        .filter(|(item, _)| item.trim_ascii_end() == trimmed)
-        .map(|(_, c)| *c)
-        .sum();
-      if cnt > 0 {
-        return ((cnt as f64 / top_n.total as f64) * non_null).clamp(1e-9, 1.0);
-      }
-    }
-  }
-  if let Some(val) = const_col_f64(plan, val_expr, col_stat.kind)
-    && col_stat.sketch.is_some()
-  {
-    return col_stat.selectivity_eq(val).clamp(1e-9, 1.0);
-  }
-  if col_stat.ndv > 0 {
-    return ((1.0 / col_stat.ndv as f64) * non_null).clamp(1e-9, 1.0);
-  }
-  DEFAULT_POINT_SELECTIVITY
+  column_constant(plan, val_expr, col_stat.kind)
+    .map_or_else(|| col_stat.uniform_eq(), |v| col_stat.point(v.as_datum()))
+    .clamp(1e-9, 1.0)
 }
 
 /// Resolved slot endpoints for [`estimate_join_edge_from_slots`].
@@ -732,16 +687,6 @@ fn scan_expr_sides(
       }
       _ => {}
     });
-  }
-}
-
-const fn flip_cmp(op: BinaryOp) -> BinaryOp {
-  match op {
-    BinaryOp::Lt => BinaryOp::Gt,
-    BinaryOp::Le => BinaryOp::Ge,
-    BinaryOp::Gt => BinaryOp::Lt,
-    BinaryOp::Ge => BinaryOp::Le,
-    other => other,
   }
 }
 

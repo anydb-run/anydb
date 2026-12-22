@@ -68,7 +68,7 @@ pub struct SpillManager<D: SpillDevice + 'static> {
 }
 
 /// Builds a file-backed spill manager, or reports the missing directory.
-pub fn context_spill<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub fn context_spill<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   ctx: &ExecContext<E, P, B>,
 ) -> Result<SpillManager<SpillBackend>> {
   let Some(dir) = ctx.spill_dir.clone() else {
@@ -105,7 +105,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Wraps a context's memory budget around a device.
-  pub fn from_context<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub fn from_context<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     device: D,
     ctx: &ExecContext<E, P, B>,
   ) -> Self {
@@ -186,7 +186,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Seals one chunk into a run and attaches the requested filter.
-  pub async fn write_run<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn write_run<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     part: u16,
     chunk: &DataChunk,
@@ -289,7 +289,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Reads one run, pruning it when the static filter rejects the probe.
-  pub async fn read_run<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn read_run<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     id: u64,
     col_ty: &[SqlType],
@@ -310,7 +310,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Opens a streaming reader for every run of one partition.
-  pub async fn part_reader_li<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn part_reader_li<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     part: u16,
     col_ty: &[SqlType],
@@ -328,7 +328,7 @@ impl<D: SpillDevice + 'static> SpillManager<D> {
   }
 
   /// Seals pre-compressed block frames into one run without materializing all rows at once.
-  pub async fn write_block_run<E: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub async fn write_block_run<E: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     part: u16,
     row_cnt: usize,

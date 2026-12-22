@@ -2,7 +2,7 @@
 fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let mut meta = meta_from(0);
     let mut seq_col = ColumnMeta::new(ColId::new(4), "dseq", SqlType::Int8);
@@ -31,7 +31,7 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
     let seq = Rc::new(Cell::new(0));
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
 
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Update {

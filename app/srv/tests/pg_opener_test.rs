@@ -1,16 +1,18 @@
-//! Fail-closed verification for `TikvOpener::open_session` and `open_repl`.
+//! Fail-closed verification for `KvOpener::open_session` and `open_repl`.
 
 #![recursion_limit = "256"]
 mod support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
+use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
-use hio::{MockRuntime, sync::AbortSource};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
 
@@ -18,7 +20,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, String> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-async fn exec_all<B: KvClient>(
+async fn exec_all<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   batch: &str,
 ) -> Result<(), String> {
@@ -32,7 +34,7 @@ async fn exec_all<B: KvClient>(
   Ok(())
 }
 
-async fn login<B: KvClient>(
+async fn login<B: KvStore + Clone + 'static>(
   auth: &PgOrgAuth<B>,
   org: &str,
   role: &str,

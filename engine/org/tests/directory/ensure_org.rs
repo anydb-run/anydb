@@ -2,8 +2,8 @@
 use std::error;
 
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_org::{EnabledEngineSet, Error, OrgLoader, OrgMeta, TiKvOrgStore};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_org::{EnabledEngineSet, Error, OrgLoader, OrgMeta, OrgStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -24,9 +24,8 @@ fn meta(org_id: u64, name: &str) -> OrgMeta {
 fn ensure_org_returns_the_persisted_policy_without_overwriting_it() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let first = meta(7, "acme");
     assert_eq!(
       store.ensure_org(&first, TimeoutBudget::empty()).await?,
@@ -64,9 +63,8 @@ fn ensure_org_returns_the_persisted_policy_without_overwriting_it() -> TestResul
 fn ensure_org_never_renames_an_existing_org() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let first = meta(7, "acme");
     store.ensure_org(&first, TimeoutBudget::empty()).await?;
 
@@ -96,9 +94,8 @@ fn ensure_org_never_renames_an_existing_org() -> TestResult {
 fn ensure_org_rejects_a_name_owned_by_another_org() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     store
       .ensure_org(&meta(7, "acme"), TimeoutBudget::empty())
       .await?;
@@ -121,10 +118,9 @@ fn ensure_org_rejects_a_name_owned_by_another_org() -> TestResult {
 fn external_binding_survives_rename_and_separates_sites() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster, codec);
-    let store = TiKvOrgStore::new(client.clone());
+    let cluster = MockKvCluster::new();
+    let client = cluster.scoped_by_name("anydb")?;
+    let store = OrgStore::new(client.clone());
     let budget = TimeoutBudget::empty();
     assert_eq!(store.lookup_bound_org(1, 42, budget).await?, None);
     let id = store.ensure_bound_org(1, 42, budget).await?;
@@ -132,7 +128,7 @@ fn external_binding_survives_rename_and_separates_sites() -> TestResult {
     assert_ne!(id, other);
     let renamed = meta(id.get(), "renamed");
     store.upsert_org(&renamed, budget).await?;
-    let reopened = TiKvOrgStore::new(client);
+    let reopened = OrgStore::new(client);
     assert_eq!(reopened.ensure_bound_org(1, 42, budget).await?, id);
     assert_eq!(reopened.lookup_bound_org(2, 42, budget).await?, Some(other));
     assert_eq!(reopened.get_org(id, budget).await?, Some(renamed));

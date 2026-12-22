@@ -1,21 +1,83 @@
 //! Commit-time schema lease validation and savepoint downgrade settlement.
 
-use std::{error, rc::Rc};
+use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, LockStrength, LockWait, NodeId, OrgId, RoleId, SchemaId,
-  SqlType, TableId, TierPolicy, Tso, tso_physical_ms,
+  ColId, DatabaseId, KeyspaceCodec, LeaseOwnerId, LockStrength, LockWait, NodeId, OrgId, RoleId,
+  SchemaId, SqlType, TableId, TierPolicy, Tso, tso_physical_ms,
 };
 use anydb_catalog::{
   ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaFence,
   SchemaValidator, TableMeta, obj_key,
 };
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TxnStateTag};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+#[derive(Clone)]
+struct StaleDowngradeStore {
+  inner: ScopedMemKvStore,
+  override_once: Rc<Cell<bool>>,
+}
+
+impl KvStore for StaleDowngradeStore {
+  type Txn = <ScopedMemKvStore as KvStore>::Txn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if read_ts.is_none() && self.override_once.replace(false) && key_li == [b"row".as_slice()] {
+      return Ok(vec![Some(b"v1".to_vec())]);
+    }
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
 
 const ORG_ID: OrgId = OrgId::new(1);
 const DB_ID: DatabaseId = DatabaseId::new(2);
@@ -60,15 +122,19 @@ fn fence(table_id: TableId, version: u64) -> SchemaFence {
 }
 
 async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   codec: &KeyspaceCodec,
   cfg: SqlTxnCfg,
-) -> Result<SqlTxn<MockTiKvClient>, Error> {
-  SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec.clone()), cfg).await
+) -> Result<SqlTxn<ScopedMemKvStore>, Error> {
+  SqlTxn::begin(
+    cluster.scoped(codec.clone()),
+    cfg.with_keyspace_id(codec.id()),
+  )
+  .await
 }
 
 async fn seed_table(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   codec: &KeyspaceCodec,
   version: u64,
 ) -> Result<(), Error> {
@@ -83,7 +149,7 @@ async fn seed_table(
 fn expired_node_lease_falls_back_to_the_schema_fence() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let codec = cluster.codec("anydb")?;
     // The catalog already carries the descriptor version the online DDL
     // published after this node's lease expired.
@@ -142,7 +208,7 @@ fn expired_node_lease_falls_back_to_the_schema_fence() -> TestResult {
 fn savepoint_downgrade_conflict_settles_local_state_and_can_retry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let codec = cluster.codec("anydb")?;
     let cfg = SqlTxnCfg::new()
       .pessimistic()
@@ -151,7 +217,12 @@ fn savepoint_downgrade_conflict_settles_local_state_and_can_retry() -> TestResul
     seed.put(b"row", b"v0")?;
     seed.commit().await?;
 
-    let mut txn = begin(&cluster, &codec, cfg).await?;
+    let override_once = Rc::new(Cell::new(false));
+    let wrapped = StaleDowngradeStore {
+      inner: cluster.scoped(codec.clone()),
+      override_once: Rc::clone(&override_once),
+    };
+    let mut txn = SqlTxn::begin(wrapped, cfg.with_keyspace_id(codec.id())).await?;
     txn
       .lock_key_li(&[b"row".to_vec()], LockStrength::Share, LockWait::Block)
       .await?;
@@ -170,18 +241,9 @@ fn savepoint_downgrade_conflict_settles_local_state_and_can_retry() -> TestResul
     txn.note_table_write(1024, b"inner-only");
     assert_eq!(txn.base_assertion_depth(b"inner-only"), Some(2));
     assert_eq!(txn.epoch_write_key_li().count(), 1);
-    // A concurrent writer commits this row after the transaction started but
-    // before the downgrade re-acquires the shared lock. The simulator inserts
-    // the version directly because its lock table blocks a real writer while
-    // the exclusive lock is held; this is exactly the race that makes the
-    // re-acquired shared lock observe a newer commit.
-    let start_ts = txn.start_ts();
-    cluster.commit_write(
-      vec![(codec.pack_key(b"row"), Some(b"v1".to_vec()))],
-      start_ts,
-      cluster.tso_one(),
-      0,
-    );
+    // Simulate a newer committed version observed right as the shared lock is
+    // re-acquired during the savepoint downgrade.
+    override_once.set(true);
     let err = txn
       .rollback_to_savepoint("sp")
       .await

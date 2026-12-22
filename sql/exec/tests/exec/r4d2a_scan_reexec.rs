@@ -21,15 +21,16 @@ use anydb_exec::{
   PkLookupJoinExec, ScanExec, ValuesExec,
 };
 use anydb_index::Handle;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
-  ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
+  ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
 }
 
 fn table_meta() -> TableMeta {
@@ -71,18 +72,15 @@ fn name_index() -> IndexMeta {
   )
 }
 
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
 
-async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataChunk>, anydb_exec::Error> {
+async fn collect(
+  exec: &mut PhysExec<ScopedMemKvStore>,
+) -> Result<Vec<DataChunk>, anydb_exec::Error> {
   let mut ctx = ctx();
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -95,7 +93,7 @@ fn row_cnt(chunk_li: &[DataChunk]) -> usize {
   chunk_li.iter().map(DataChunk::row_len).sum()
 }
 
-fn int_row_li(rows: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<MockTiKvClient>> {
+fn int_row_li(rows: Vec<Vec<OwnedDatum>>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(vec![SqlType::Int8], rows)))
 }
 
@@ -116,8 +114,8 @@ fn pk_table_meta() -> TableMeta {
 }
 
 async fn seeded_lookup(
-  cluster: &MockCluster,
-) -> Result<IndexLookUpExec<MockTiKvClient>, Box<dyn error::Error>> {
+  cluster: &MockKvCluster,
+) -> Result<IndexLookUpExec<ScopedMemKvStore>, Box<dyn error::Error>> {
   let index = name_index();
   let mut txn = begin(cluster).await?;
   let mut meta = table_meta();
@@ -154,7 +152,7 @@ async fn seeded_lookup(
 fn index_lookup_streams_again_after_reset() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut exec = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(
       seeded_lookup(&cluster).await?,
     )));
@@ -173,7 +171,7 @@ fn index_lookup_streams_again_after_reset() -> TestResult {
 fn pk_lookup_left_join_keeps_all_null_batch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster).await?;
     let store = TableStore::new(pk_table_meta(), ColId::new(1))?;
     store.insert(
@@ -221,7 +219,7 @@ fn pk_lookup_left_join_keeps_all_null_batch() -> TestResult {
 fn pk_lookup_left_join_keeps_null_rows_in_mixed_batch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster).await?;
     let store = TableStore::new(pk_table_meta(), ColId::new(1))?;
     store.insert(

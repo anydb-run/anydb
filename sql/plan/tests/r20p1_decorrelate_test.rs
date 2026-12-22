@@ -11,7 +11,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, NoStatsCatalog, PlanId, PlanIr, PlanNode,
   ProjectItem, ScanNode, Slot, StmtKind, SubqueryKind, SubqueryRef,
   opt::{
-    ExistsPartialAggKind, ExistsPartialAggSpec, OptimizerPipeline, ReadStrategy, TiKvExec,
+    ExistsPartialAggKind, ExistsPartialAggSpec, OptimizerPipeline, ReadStrategy, ScanPushdown,
     index_merge::TableMetaLookup,
   },
 };
@@ -336,7 +336,7 @@ fn exists_partial_agg_supports_monotonic_bounds_or_multi_and_minimal_split() -> 
       .ok_or("expected split_dag success")?;
     assert_eq!(mini.node_li.len(), 1);
     assert!(mini.expr_node_li.len() < 12, "mini IR should stay minimal");
-    assert!(pushdown.exec_li.iter().any(|e| matches!(e, TiKvExec::PartialAgg { .. })));
+    assert!(pushdown.exec_li.iter().any(|e| matches!(e, ScanPushdown::PartialAgg { .. })));
   }
 
   // Lossless multi-column OR: c1 > o1 OR c2 < o2 -> Multi.

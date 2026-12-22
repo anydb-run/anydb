@@ -1,6 +1,7 @@
 //! Issue 07f2: text-`json` aggregate rendering.
 
 use std::error::Error;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -13,13 +14,13 @@ use hio::MockRuntime;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
 async fn collect(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> TestResult<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -28,7 +29,7 @@ async fn collect(
   Ok(out)
 }
 
-async fn aggregate(spec: AggSpec, input: Box<PhysExec>, out_ty: SqlType) -> TestResult<OwnedDatum> {
+async fn aggregate(spec: AggSpec, input: Box<PhysExec<ScopedMemKvStore>>, out_ty: SqlType) -> TestResult<OwnedDatum> {
   let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
     input,
     Vec::new(),
@@ -36,7 +37,7 @@ async fn aggregate(spec: AggSpec, input: Box<PhysExec>, out_ty: SqlType) -> Test
     vec![spec],
     vec![out_ty],
   )));
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
   let row_li = collect(&mut exec, &mut ctx).await?;
   Ok(
     row_li
@@ -116,7 +117,7 @@ fn json_object_agg_window_preserves_pairs() -> TestResult<()> {
       2,
       vec![SqlType::Text, SqlType::Int8, SqlType::Json],
     )));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     let expected = OwnedDatum::Text(r#"{"a":1,"b":2}"#.into());
     assert_eq!(row_li[0][2], expected);

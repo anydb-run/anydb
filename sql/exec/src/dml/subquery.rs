@@ -11,7 +11,7 @@ use crate::{
 /// target columns are bound as depth-1 `OuterRef`s, so the subqueries must run
 /// per row against the freshly locked row rather than once before the
 /// statement.
-pub struct DmlCorrelatedSubquery<B: KvClient = TiKvClient> {
+pub struct DmlCorrelatedSubquery<B: KvStore> {
   /// Plans evaluated for every outer row.
   plan_li: Vec<CorrelatedSubqueryPlan<B>>,
   /// Enclosing-row stack read by inner [`crate::eval::Slot::OuterRef`] slots.
@@ -20,7 +20,7 @@ pub struct DmlCorrelatedSubquery<B: KvClient = TiKvClient> {
   subquery_shared: SubqueryCell,
 }
 
-impl<B: KvClient> DmlCorrelatedSubquery<B> {
+impl<B: KvStore> DmlCorrelatedSubquery<B> {
   /// Builds the per-row correlated plan set.
   pub fn new(
     plan_li: Vec<CorrelatedSubqueryPlan<B>>,

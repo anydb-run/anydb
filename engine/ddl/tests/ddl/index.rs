@@ -7,19 +7,19 @@ use anydb_ddl::{
   GcRoute, JobCheckpoint, load_table, table_range,
 };
 use anydb_index::{Handle, Maintainer, Row};
-use anydb_kv::{GcCoordinator, KvClient};
-use anydb_kv_mock::MockCluster;
-use anydb_store::{RowKeyAad, TableStore, index_range};
+use anydb_store::{TableStore, index_range};
+use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, arm_gc_lease, backend, begin, call,
-  drain_run, pd_req, row_a, row_n, seed_parent, table_meta,
+  ConflictOnceStore, DB_ID, RecordingSafePoint, SCHEMA_ID, TestCluster, TestResult, abort_token,
+  advance_gc, arm_gc_lease, backend, begin, call, drain_run, row_a, row_n, safe_point_req,
+  seed_parent, table_meta,
 };
 
 /// Writes the index entries of the given handles, simulating a partial build.
 async fn index_handle_li(
-  cluster: &MockCluster,
+  cluster: &TestCluster,
   store: &TableStore,
   index: &IndexMeta,
   handle_li: &[i64],
@@ -31,7 +31,8 @@ async fn index_handle_li(
     let handle = Handle::Int(id);
     let key = store.row_key(&handle);
     let raw = txn.get(&key).await?.ok_or("missing row")?;
-    let value_li = store.decode_projected(&raw, &projection, RowKeyAad::new(txn.keyspace_id(), &key))?;
+    let value_li =
+      store.decode_projected(&raw, &projection, RowKeyAad::new(txn.keyspace_id(), &key))?;
     let row = Row::from_field_li(projection.iter().copied().zip(value_li).collect());
     if let Some(write) = Maintainer::with_state(&spec, index.state).backfill(&row, &handle)? {
       let value = write.value.ok_or("unexpected index delete")?;
@@ -46,8 +47,8 @@ async fn index_handle_li(
 fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 4, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -69,7 +70,13 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
       vec![ColId::new(2)],
     );
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 2, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        2,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 5);
     assert!(report.backfilled_byte > 0);
@@ -125,8 +132,8 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
 fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let index_id = IndexId::new(12);
     let mut index = IndexMeta::new(
@@ -150,7 +157,13 @@ fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 3);
     assert_eq!(
@@ -180,8 +193,8 @@ fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
 fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let index_id = IndexId::new(13);
     let mut index = IndexMeta::new(
@@ -234,7 +247,7 @@ fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
         &mut claimed,
         ColId::new(1),
         8,
-        pd_req(&pd, call(&abort)),
+        safe_point_req(&safe_point, call(&abort)),
       )
       .await?;
     // Only handles 3..=5 remain after the persisted cursor.
@@ -263,7 +276,7 @@ fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
 fn column_backfill_skips_rows_that_already_carry_the_column() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 6, 1536);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -333,8 +346,8 @@ fn column_backfill_skips_rows_that_already_carry_the_column() -> TestResult {
 fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 7, 1792);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -354,7 +367,13 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
       vec![ColId::new(2)],
     );
     let created = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     let report = executor
       .drop_index(&created.meta, index_id, call(&abort))
@@ -383,25 +402,16 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
 
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
-    let coordinator = GcCoordinator::new(&codec, 0);
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
-    let early = coordinator
-      .advance(
-        &cluster,
-        report.commit_ts.saturating_sub(1),
-        600,
-        TimeoutBudget::empty(),
-        Some(&abort),
-      )
-      .await?;
+    let early = advance_gc(&cluster, &codec, report.commit_ts.saturating_sub(1), &abort).await?;
     let destroyed = executor
       .gc_mut()
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
+        &codec,
         &kv,
         early,
         drain_run(stamp, &abort),
@@ -416,7 +426,7 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
 fn drop_index_persists_removal_of_an_already_absent_entry() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 9, 2304);
     let index_id = IndexId::new(17);
@@ -455,8 +465,8 @@ fn drop_index_persists_removal_of_an_already_absent_entry() -> TestResult {
 fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 8, 2048);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -477,7 +487,13 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
     );
     index.unique = true;
     let err = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await
       .err()
       .ok_or("duplicate unique build accepted")?;
@@ -502,26 +518,17 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
 
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
-    let coordinator = GcCoordinator::new(&codec, 0);
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
-    let safe = coordinator
-      .advance(
-        &cluster,
-        task_li[0].drop_ts.saturating_sub(1),
-        600,
-        TimeoutBudget::empty(),
-        Some(&abort),
-      )
-      .await?;
+    let safe = advance_gc(&cluster, &codec, task_li[0].drop_ts.saturating_sub(1), &abort).await?;
     let mut queue = GcQueue::new();
     assert_eq!(
       queue
         .drain_routed(
           GcRoute {
             target_li: &[],
-            pd: &cluster
+            safe_point: &cluster,
           },
-          &coordinator,
+          &codec,
           &kv,
           safe,
           drain_run(stamp, &abort),
@@ -534,12 +541,11 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
 }
 
 #[test]
-fn backfill_scans_each_region_with_internal_source() -> TestResult {
+fn backfill_scans_in_bounded_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
-    let codec = cluster.codec("anydb")?;
     let meta = table_meta(1, 21, 5120);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
@@ -547,19 +553,6 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
       store.insert(&mut txn, &Handle::Int(handle), &row_n(handle, "region"))?;
     }
     txn.commit().await?;
-    // PD and the region cache use physical keys, so the split point must carry
-    // the API v2 keyspace prefix as well.
-    let split_key = codec.pack_key(&store.row_key(&Handle::Int(4)));
-    assert!(cluster.split_region(&split_key).is_some());
-    assert_eq!(cluster.region_li().len(), 2);
-    let kv = backend(&cluster)?;
-    let row_begin = store.row_prefix();
-    let row_end = strinc(&row_begin).ok_or("missing row end")?;
-    assert_eq!(
-      kv.route(&codec.pack_key(&row_begin), &codec.pack_key(&row_end))
-        .len(),
-      2
-    );
 
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -575,15 +568,9 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
       })
       .await?;
     assert_eq!(scanned, 6);
-    assert_eq!(
-      cluster.internal_ddl_scan_cnt(),
-      2,
-      "{:?}",
-      cluster.scan_limit_li()
-    );
     // Coordination scans use their own page; every backfill page stays bounded
     // by the requested batch of four.
-    let backfill_limit_li: Vec<u32> = cluster
+    let backfill_limit_li: Vec<usize> = cluster
       .scan_limit_li()
       .into_iter()
       .filter(|limit| *limit <= 4)
@@ -605,10 +592,10 @@ fn backfill_scans_each_region_with_internal_source() -> TestResult {
 }
 
 #[test]
-fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
+fn backfill_single_span_handles_partial_page() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 23, 7168);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -617,8 +604,6 @@ fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
       store.insert(&mut txn, &Handle::Int(handle), &row_n(handle, "cold"))?;
     }
     txn.commit().await?;
-    // Drop every region so the local routing cache cannot split the span.
-    cluster.clear_region();
 
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -632,12 +617,12 @@ fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
       .run_backfill(&job, 4, call(&abort), |_| Ok(OwnedDatum::Int4(5)))
       .await?;
     assert_eq!(scanned, 3);
-    assert_eq!(
-      cluster.internal_ddl_scan_cnt(),
-      1,
-      "{:?}",
-      cluster.scan_limit_li()
-    );
+    let backfill_limit_li: Vec<usize> = cluster
+      .scan_limit_li()
+      .into_iter()
+      .filter(|limit| *limit <= 4)
+      .collect();
+    assert_eq!(backfill_limit_li.len(), 1);
     let backfilled = TableStore::new(report.meta, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=3 {
@@ -656,7 +641,7 @@ fn backfill_falls_back_to_one_task_without_region_metadata() -> TestResult {
 fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 22, 6144);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -667,14 +652,16 @@ fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
     txn.commit().await?;
 
     let abort = abort_token();
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let conflict_store = ConflictOnceStore::new_disarmed(backend(&cluster)?);
+    let executor = DdlExecutor::new(conflict_store.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let column = ColumnMeta::new(ColId::new(3), "seed", SqlType::Int4);
     let report = executor
       .add_column(&meta, column, true, ColId::new(1), call(&abort))
       .await?;
     let job = report.backfill.ok_or("missing backfill job")?;
-    cluster.inject_prewrite_conflict();
+    let commits_before = cluster.commit_call_cnt();
+    conflict_store.arm();
     let scanned = executor
       .run_backfill(&job, 4, call(&abort), |_| Ok(OwnedDatum::Int4(9)))
       .await?;
@@ -684,7 +671,7 @@ fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
     let limit_li = cluster.scan_limit_li();
     assert!(limit_li.contains(&4));
     assert!(limit_li.iter().any(|limit| *limit < 4));
-    assert!(cluster.prewrite_call_cnt() >= 2);
+    assert!(cluster.commit_call_cnt() - commits_before >= 2);
     let backfilled = TableStore::new(report.meta, ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=5 {
@@ -703,8 +690,8 @@ fn backfill_shrinks_the_batch_after_a_write_conflict() -> TestResult {
 fn tail_backfill_page_advances_the_durable_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 50, 51_200);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -723,7 +710,13 @@ fn tail_backfill_page_advances_the_durable_cursor() -> TestResult {
     let abort = abort_token();
     // One row is a short first page, which is also the tail page.
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        8,
+        safe_point_req(&safe_point, call(&abort)),
+      )
       .await?;
     let job = executor
       .queue()

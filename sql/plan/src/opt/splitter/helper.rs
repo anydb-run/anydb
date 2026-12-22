@@ -139,14 +139,6 @@ pub(crate) fn dialect_pushdown_safe<D: SqlDialect>(
   safe
 }
 
-pub(crate) fn out_col_cnt_of(out_ty_li: &[SqlType], scan_col_cnt: u32) -> usize {
-  if out_ty_li.is_empty() {
-    scan_col_cnt as usize
-  } else {
-    out_ty_li.len()
-  }
-}
-
 /// Splits a conjunctive predicate into its top-level `AND` leaves.
 pub fn conjunct_li(plan: &PlanRef<'_>, root: ExprId) -> Vec<ExprId> {
   let mut out = Vec::new();

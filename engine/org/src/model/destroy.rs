@@ -78,14 +78,14 @@ impl OrgDestroyTask {
   }
 }
 
-/// One engine allocation of an org inside the shared TiKV cluster.
+/// One engine allocation of an org inside the shared KV cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineAllocation {
   /// Org owning the allocation.
   pub org_id: OrgId,
   /// Allocated protocol engine.
   pub engine: EngineKind,
-  /// TiKV API v2 keyspace id resolved for the engine keyspace.
+  /// API v2 keyspace id resolved for the engine keyspace.
   pub keyspace_id: u32,
   /// Per-engine connection cap; zero inherits the org cap.
   pub max_conn: u32,

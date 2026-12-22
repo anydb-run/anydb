@@ -13,12 +13,13 @@ mod test_support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, auth::auth_lookup};
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_diff_tier1::pg_regress_case::{PG_REGRESS_CASE_LI, PgRegressCase};
-use anydb_pg_err::PgDiag;
+use anydb_pg_engine::auth::auth_lookup;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use hio::{MockRuntime, sync::AbortSource};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
 use test_support::TestError;
 
 type TestResult = Result<(), TestError>;

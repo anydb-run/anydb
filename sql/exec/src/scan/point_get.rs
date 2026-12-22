@@ -1,6 +1,7 @@
-use anydb_store::{ReadShape, RowKeyAad};
+use anydb_store::ReadShape;
+use anydb_tuple::RowKeyAad;
 
-impl<B: KvClient> PointGetExec<B> {
+impl<B: KvStore> PointGetExec<B> {
   /// Creates a point lookup.
   pub fn new(
     store: TableStore,
@@ -134,6 +135,7 @@ impl<B: KvClient> PointGetExec<B> {
           &raw,
           aad,
           u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
+          &[],
           ctx,
         )? {
           self.pending_row_li.push(row);
@@ -281,7 +283,7 @@ pub enum SampleMethod {
 /// each table store range. `REGIONS()` reads one row per store partition;
 /// `BERNOULLI` filters individual rows and `SYSTEM` approximates block
 /// sampling per row deterministically from the key.
-pub struct TableSampleExec<B: KvClient = TiKvClient> {
+pub struct TableSampleExec<B: KvStore> {
   store_li: Vec<TableStore>,
   store_idx: usize,
   parent_meta: Option<TableMeta>,
@@ -302,7 +304,7 @@ pub struct TableSampleExec<B: KvClient = TiKvClient> {
 }
 
 /// Table-scan pieces moved into a [`TableSampleExec`] during compilation.
-pub(crate) struct TableSamplePart<B: KvClient = TiKvClient> {
+pub(crate) struct TableSamplePart<B: KvStore> {
   pub(crate) store_li: Vec<TableStore>,
   pub(crate) parent_meta: Option<TableMeta>,
   pub(crate) txn: Rc<Mutex<SqlTxn<B>>>,

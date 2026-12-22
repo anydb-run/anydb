@@ -1,7 +1,7 @@
 // Direct point and batch point lookup state.
 
 /// Direct point or batch point lookup with residual filtering and row locks.
-pub struct PointGetExec<B: KvClient = TiKvClient> {
+pub struct PointGetExec<B: KvStore> {
   store: TableStore,
   txn: Rc<Mutex<SqlTxn<B>>>,
   handle_li: Vec<Handle>,

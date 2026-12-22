@@ -5,8 +5,7 @@ use std::error::Error as StdError;
 use anydb_base::{ColId, TimeoutBudget};
 use anydb_catalog::{Catalog, gc_task_open_key};
 use anydb_engine_spi::DestroyHost;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_partition::{
   BoundValue, Error as PartError, PartBound, PartValue, Partition, PartitionCatalogReq,
   PartitionDirectory, PartitionHost, PartitionMeta, PartitionScheme, PartitionState,
@@ -21,33 +20,26 @@ type TestResult<T = ()> = Result<T, Box<dyn StdError>>;
 /// Prefix of the test-only catalogue row written for one partition path.
 const PATH_PREFIX: &[u8] = b"/anydb/partition-test/";
 
-/// Host that persists catalogue transitions through a real `SqlTxn<MockTiKvClient>`.
+/// Host that persists catalogue transitions through a real `SqlTxn<ScopedMemKvStore>`.
 struct StoreHost {
-  cluster: MockCluster,
-  codec: KeyspaceCodec,
+  store: ScopedMemKvStore,
 }
 
 impl StoreHost {
   fn new() -> TestResult<Self> {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    Ok(Self { cluster, codec })
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
+    Ok(Self { store })
   }
 
-  fn catalog(&self) -> TestResult<Catalog<MockTiKvClient>> {
-    Ok(Catalog::new(MockTiKvClient::new(
-      self.cluster.clone(),
-      self.codec.clone(),
-    ))?)
+  fn catalog(&self) -> TestResult<Catalog<ScopedMemKvStore>> {
+    Ok(Catalog::new(self.store.clone())?)
   }
 
-  async fn begin(&self) -> PartResult<SqlTxn<MockTiKvClient>> {
-    SqlTxn::begin(
-      MockTiKvClient::new(self.cluster.clone(), self.codec.clone()),
-      SqlTxnCfg::new(),
-    )
-    .await
-    .map_err(|_| PartError::Host("failed to begin the store transaction"))
+  async fn begin(&self) -> PartResult<SqlTxn<ScopedMemKvStore>> {
+    SqlTxn::begin(self.store.clone(), SqlTxnCfg::new())
+      .await
+      .map_err(|_| PartError::Host("failed to begin the store transaction"))
   }
 }
 

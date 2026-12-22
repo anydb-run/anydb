@@ -7,7 +7,7 @@ use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   AggFunc, BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_NAME, PlanIr, PlanNode,
   RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
-  opt::{LocalExec, SplitterCtx, TiKvPushdownSplitter},
+  opt::{LocalExec, SplitterCtx, PushdownSplitter},
 };
 use anydb_sql_dialect::{
   CaseFold, DefaultNullOrder, DialectDiag, DivByZeroMode, DmlCoercion, LiteralEscape,
@@ -317,7 +317,7 @@ fn table_without_primary_key_keeps_its_range_and_sort() {
   });
   let scan = scan.expect("missing scan");
   assert_eq!(scan.key_slot, None);
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())
     .expect("split");
   assert_eq!(split.range_li, vec![KeyRange::all()]);

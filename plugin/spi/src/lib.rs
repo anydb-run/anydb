@@ -4,12 +4,11 @@
 //! PostgreSQL 19 native C-ABI dynamic loader (`plugin/pg_abi`) implement the
 //! traits in this crate, while `app/embed` and the engine crates consume the
 //! single-core [`PluginRegistry`]. The narrow SQL-facing traits and descriptors
-//! live in `engine/spi`; this crate implements them for [`PluginRegistry`] and
-//! re-exports them unchanged.
+//! live in `anydb_engine_spi`. This crate implements them for [`PluginRegistry`].
 //!
 //! The crate is split into focused modules:
 //! - `def`: declarative manifests, GUCs and index access methods;
-//! - `host`: the in-memory call context implementing [`PluginHost`];
+//! - `host`: the in-memory call context implementing [`anydb_engine_spi::PluginHost`];
 //! - `set`: thread-safe plugin recipes populated per worker core;
 //! - `registry`: the per-core built-in catalog and installed extension views;
 //! - `view`: narrow catalog and registry view implementations.
@@ -23,12 +22,6 @@ mod scope;
 mod set;
 mod view;
 
-pub use anydb_engine_spi::{
-  PluginAbort, PluginCatalogView, PluginErr, PluginFuncDef, PluginFuncHandler, PluginHost,
-  PluginInvoker, PluginOpDef, PluginOutCol, PluginRegistryView, PluginScope, PluginSqlResult,
-  PluginSqlRow, PluginTypeDef, PluginVolatility, Result, ScalarPluginFn, ScalarPluginFnPtr,
-  SetPluginFn, SetPluginFnPtr, plugin_err,
-};
 pub use datum::{arity_err, datum_i32, datum_str};
 pub use def::{PluginGucDef, PluginIndexAmDef, PluginManifest, ascii_lower, normalize_ext_name};
 pub use host::LocalPluginCallCtx;

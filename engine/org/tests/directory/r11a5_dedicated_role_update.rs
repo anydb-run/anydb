@@ -3,12 +3,12 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, OrgId, RoleScope, TimeoutBudget, UserId};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_org::{
   DbCleanupBatch, DbEngine, DbInstall, DbRequest, DbResourceState, DbResourceVisibility,
-  DbRetireSpi, DbRetireTarget, EnabledEngineSet, Error, InstallFuture, Result as OrgResult,
-  TiKvOrgStore, register_db_retire_handler, unregister_db_retire_hook,
+  DbRetireSpi, DbRetireTarget, EnabledEngineSet, Error, InstallFuture, OrgStore,
+  Result as OrgResult, register_db_retire_handler, unregister_db_retire_hook,
 };
 use hio::MockRuntime;
 
@@ -68,8 +68,8 @@ impl Drop for RetireGuard {
   }
 }
 
-async fn bind_only_pg<B: KvClient + Clone + 'static>(
-  store: &TiKvOrgStore<B>,
+async fn bind_only_pg<B: KvStore>(
+  store: &OrgStore<B>,
   source: u64,
   binding: u64,
   budget: TimeoutBudget,
@@ -86,9 +86,8 @@ async fn bind_only_pg<B: KvClient + Clone + 'static>(
 fn dedicated_role_rejects_binding_scope_and_user_rewrites() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let budget = TimeoutBudget::empty();
     let org = bind_only_pg(&store, 2, 42, budget).await?;
     let req = DbRequest {

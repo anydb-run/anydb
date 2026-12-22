@@ -136,7 +136,7 @@ fn cache_two_distinct(
 }
 
 /// Outer-driven primary-key probe state for a decorrelated `EXISTS`.
-pub(crate) struct PkExistsProbe<B: KvClient = TiKvClient> {
+pub(crate) struct PkExistsProbe<B: KvStore> {
   store: TableStore,
   txn: Rc<Mutex<SqlTxn<B>>>,
   projection: Vec<ColId>,
@@ -151,7 +151,7 @@ pub(crate) struct PkExistsProbe<B: KvClient = TiKvClient> {
   seen_key_set: HashSet<PrefixKey>,
 }
 
-impl<B: KvClient> PkExistsProbe<B> {
+impl<B: KvStore> PkExistsProbe<B> {
   pub(crate) fn new(
     store: TableStore,
     txn: Rc<Mutex<SqlTxn<B>>>,
@@ -202,7 +202,7 @@ pub(super) fn fill_outer_stack(
 
 /// Encodes one outer PK prefix tuple, returning `None` for a `NULL` or
 /// unencodable key.
-async fn encode_prefix_key<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn encode_prefix_key<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   key_li: &[OuterKeyExpr],
   row: &[OwnedDatum],
   direct_outer: bool,
@@ -275,7 +275,7 @@ type PointFetch = (usize, Option<Vec<OwnedDatum>>);
 type PageBound<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 
 /// Keeps only rows that pass the pushed-down local scan predicate.
-fn filter_page_row_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn filter_page_row_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   rows: Vec<Vec<OwnedDatum>>,
   local_pred: Option<&Predicate>,
   ctx: &ExecContext<D, P, B>,
@@ -294,7 +294,7 @@ fn filter_page_row_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Builds compact residual payload rows for one decoded page.
-async fn build_payload_rows<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn build_payload_rows<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   payload_li: &[ScalarExpr],
   rows: &[Vec<OwnedDatum>],
   ctx: &mut ExecContext<D, P, B>,
@@ -334,7 +334,7 @@ fn page_row_limit(budget: usize, max_row_byte: usize, range_cnt: usize) -> u32 {
 }
 
 /// Shared row context for evaluating one residual predicate over payloads.
-struct ProbeResidual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient> {
+struct ProbeResidual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore> {
   rows: &'a [DataRow],
   residual: &'a Predicate,
   outer: Option<&'a OuterRowCell>,
@@ -342,7 +342,7 @@ struct ProbeResidual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient> {
   ctx: &'a ExecContext<D, P, B>,
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ProbeResidual<'_, D, P, B> {
+impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> ProbeResidual<'_, D, P, B> {
   /// Evaluates one residual predicate over payload rows for every outer row
   /// sharing one correlation key.
   fn apply(
@@ -374,7 +374,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ProbeResidual<'_, D, P, B> {
   }
 }
 
-impl<B: KvClient> DecorrelatedExists<B> {
+impl<B: KvStore> DecorrelatedExists<B> {
   /// Whether the prefix probe can drive this EXISTS plan.
   pub(super) fn prefix_active(&self) -> bool {
     self.prefix_probe.is_some()

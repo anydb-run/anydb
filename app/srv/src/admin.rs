@@ -2,8 +2,8 @@
 
 use core::fmt::Write as _;
 
-use anydb::RuntimeMetric;
-use anydb_net::CoreStat as ServerStat;
+use anydb_runtime::RuntimeMetric;
+use hio_conn::CoreStat as ServerStat;
 
 pub(crate) mod http;
 

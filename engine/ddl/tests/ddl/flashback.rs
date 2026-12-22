@@ -1,31 +1,30 @@
-//! Shared and isolated flashback tests.
+//! Shared flashback tests.
 
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
-use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SafePointPlane};
 use anydb_index::{Handle, IndexEntry, IndexSpec, ScalarValue};
-use anydb_kv::GcPd;
-use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 
 use super::common::{
-  RecordingPd, TestResult, abort_token, backend, begin, call, node_lock_owner, row_a, row_n,
-  seed_parent, table_meta,
+  RecordingSafePoint, TestCluster, TestResult, abort_token, backend, begin, call,
+  node_lock_owner, row_a, row_n, seed_node_lease, seed_parent, table_meta,
 };
 
 #[test]
 fn shared_flashback_restores_the_stale_snapshot_without_freezing() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
+    seed_node_lease(&backend(&cluster)?, 1).await?;
     let meta = table_meta(1, 10, 1024);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
 
     let mut txn = begin(&cluster).await?;
     store
@@ -71,8 +70,9 @@ fn shared_flashback_restores_the_stale_snapshot_without_freezing() -> TestResult
 fn shared_flashback_restores_secondary_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
+    seed_node_lease(&backend(&cluster)?, 1).await?;
     let mut meta = table_meta(1, 10, 2048);
     meta.index_li.push(IndexMeta::new(
       IndexId::new(7),
@@ -84,7 +84,7 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
 
     let mut txn = begin(&cluster).await?;
     store
@@ -134,14 +134,15 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
 fn shared_flashback_uses_a_unique_barrier_and_removes_it() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
+    seed_node_lease(&backend(&cluster)?, 1).await?;
     let meta = table_meta(1, 11, 2304);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
     let mut txn = begin(&cluster).await?;
     store
       .update(&mut txn, &Handle::Int(1), &row_n(1, "beta"))
@@ -150,24 +151,37 @@ fn shared_flashback_uses_a_unique_barrier_and_removes_it() -> TestResult {
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    let pd = RecordingPd::new(&cluster);
+    let safe_point = RecordingSafePoint::new(&cluster);
     executor
-      .flashback_shared(&pd, &meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .flashback_shared(
+        &safe_point,
+        &meta,
+        target_ts,
+        node_lock_owner(1)?,
+        call(&abort),
+      )
       .await?;
     executor
-      .flashback_shared(&pd, &meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .flashback_shared(
+        &safe_point,
+        &meta,
+        target_ts,
+        node_lock_owner(1)?,
+        call(&abort),
+      )
       .await?;
-    let set_li = pd.set_li.borrow().clone();
-    let del_li = pd.del_li.borrow().clone();
+    let set_li = safe_point.set_li.borrow().clone();
+    let del_li = safe_point.del_li.borrow().clone();
     assert_eq!(set_li.len(), 2);
     assert_eq!(del_li.as_slice(), set_li.as_slice());
     assert_ne!(set_li[0], set_li[1]);
     let keyspace_id = cluster.codec("anydb")?.id().get();
-    for barrier_id in set_li.iter() {
+    for barrier_id in &set_li {
       assert!(barrier_id.starts_with(&format!("anydb_ks{keyspace_id}_sys_node_")));
     }
-    let state = cluster.get_gc_state(keyspace_id).await?;
-    assert!(state.barrier_li.is_empty());
+    let advanced = cluster.advance_txn_safe_point_sync(keyspace_id, target_ts.saturating_add(1))?;
+    assert_eq!(advanced, target_ts.saturating_add(1));
+    assert!(cluster.gc_bound(keyspace_id)?.txn_safe_point > target_ts);
     Ok(())
   })
 }
@@ -176,7 +190,7 @@ fn shared_flashback_uses_a_unique_barrier_and_removes_it() -> TestResult {
 fn shared_flashback_rejects_a_table_altered_after_the_target() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 12, 2560);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -187,12 +201,13 @@ fn shared_flashback_rejects_a_table_altered_after_the_target() -> TestResult {
     let abort = abort_token();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
-    let target_ts = cluster.tso_one();
+    let target_ts = cluster.tso_one().await?;
     let mut column = ColumnMeta::new(ColId::new(3), "extra", SqlType::Int4);
     column.missing_val = Some(OwnedDatum::Int4(7));
     let report = executor
       .add_column(&meta, column, false, ColId::new(1), call(&abort))
       .await?;
+    seed_node_lease(&backend(&cluster)?, 1).await?;
     let err = executor
       .flashback_shared(
         &cluster,

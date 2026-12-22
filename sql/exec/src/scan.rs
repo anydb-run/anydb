@@ -1,5 +1,5 @@
-//! Static scan sources: TiKV DAG, point lookup, two-stage index lookup and
-//! virtual system views.
+//! Static scan sources: table scan, point lookup, two-stage index lookup,
+//! index merge, sampling, and virtual system views.
 //!
 //! The source enum is static; synchronous metadata is exposed through
 //! [`ExecutorMeta`], while the asynchronous pull dispatches through
@@ -12,24 +12,17 @@ use core::{
   cell::RefCell,
   cmp::Ordering,
   mem::{size_of, transmute},
-  str::from_utf8_unchecked,
+  str::{from_utf8, from_utf8_unchecked},
 };
-use std::{collections::VecDeque, rc::Rc, time::Instant};
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
-  ColId, Datum, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum, SqlDecimal, SqlType,
-  TableId, TimeoutBudget, cold_stack, strinc,
+  ColId, Datum, JsonbDoc, JsonbRef, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum,
+  SqlDecimal, SqlType, TableId, cold_stack, strinc,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_index::{
-  Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into,
-  supports_tikv_index_pushdown_type_li,
-};
-use anydb_kv::{
-  CoprBatch, CoprClient, CoprOpt, CoprRowRef, CoprRun, CoprStream, CoprValue, DagPlan, KvClient,
-  ReadMode, TiKvClient, storage_field_type,
-};
-use anydb_kv_proto::tipb::{ColumnInfo, FieldType};
+use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   IndexMergePlan, SystemColumn,
   ir::ScanOrder,
@@ -37,11 +30,12 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use anydb_store::{SqlTxn, TableStore};
-use hio::sync::Mutex;
-use hipstr::LocalHipStr;
+use hio_sync::Mutex;
+use hipstr::{LocalHipByt, LocalHipStr};
 use ihash::{HashMap, HashSet};
 use itoa::Buffer;
 use jiff::Timestamp;
+use uuid::Uuid;
 
 use crate::{
   chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, take_row_slice},
@@ -78,16 +72,15 @@ pub(crate) fn ctid_text(row_no: u64) -> LocalHipStr<'static> {
   }
 }
 
+type KeyPair = (Vec<u8>, Vec<u8>);
+
 include!("scan/chunks.rs");
 
 include!("scan/registry.rs");
 
 include!("scan/exec/source.rs");
 
-include!("scan/exec/dag.rs");
-include!("scan/exec/dag_rf.rs");
-
-include!("scan/exec/copr.rs");
+include!("scan/exec/runtime_filter.rs");
 
 include!("scan/exec/point.rs");
 

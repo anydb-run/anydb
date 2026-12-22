@@ -332,12 +332,12 @@ pub struct SysViewScanNode {
 /// Which storage source a scan reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScanRoute {
-  /// Read only hot rows from TiKV.
+  /// Read only hot rows from KV storage.
   #[default]
-  HotTiKv,
+  HotKv,
   /// Read only archived cold segments.
   ColdSegment,
-  /// Merge hot TiKV rows with cold segments.
+  /// Merge hot KV rows with cold segments.
   HybridUnion {
     /// Timestamp separating hot from archived rows.
     cold_watermark_ts: Tso,

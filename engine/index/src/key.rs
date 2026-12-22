@@ -16,12 +16,10 @@ use std::{borrow::Cow, net::IpAddr};
 use anydb_base::{Datum, HandleKind, IndexId, KeyRange, SqlType};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
-pub use anydb_tuple::CLUSTERED_VALUE_HEAD_LEN;
 use anydb_tuple::{
   CLUSTERED_NON_UNIQUE_INDEX_VALUE, INT_HANDLE_LEN, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE,
-  TupleBuf, VectorFloat32Ref,
-  decode_common_handle_index_value, decode_i64, decode_key, decode_value,
-  encode_common_handle_index_value, encode_date_wire, encode_i64, encode_key,
+  TupleBuf, VectorFloat32Ref, decode_common_handle_index_value, decode_i64, decode_key,
+  decode_value, encode_common_handle_index_value, encode_date_wire, encode_i64, encode_key,
   encode_numeric_key_into, encode_value, key_datum_len, push_index_prefix, value_datum_len,
 };
 use smallvec::SmallVec;
@@ -228,7 +226,8 @@ pub(crate) fn decode_unique_value_ref(value: &[u8], kind: HandleKind) -> Result<
       Ok(HandleRef::Int(i64::from_be_bytes(raw)))
     }
     HandleKind::CommonHandle => Ok(HandleRef::Common(
-      decode_common_handle_index_value(value).map_err(|_| Error::CorruptEntry("clustered value"))?,
+      decode_common_handle_index_value(value)
+        .map_err(|_| Error::CorruptEntry("clustered value"))?,
     )),
   }
 }
@@ -466,8 +465,8 @@ impl ScalarValue {
 }
 
 /// Converts one decoded datum into its owned scalar form.
-pub fn scalar(value: KeyDatum<'_>) -> Result<ScalarValue> {
-  Ok(match value {
+fn scalar(value: KeyDatum<'_>) -> ScalarValue {
+  match value {
     KeyDatum::Null => ScalarValue::Null,
     KeyDatum::Int(value) => ScalarValue::Int(value),
     KeyDatum::Uint(value) => ScalarValue::Uint(value),
@@ -476,10 +475,7 @@ pub fn scalar(value: KeyDatum<'_>) -> Result<ScalarValue> {
     KeyDatum::Bytea(raw) => ScalarValue::Raw(raw.into_owned()),
     KeyDatum::Decimal(raw) | KeyDatum::Json(raw) => ScalarValue::Raw(raw.to_vec()),
     KeyDatum::Vector(vector) => ScalarValue::Vector(vector_of(vector.as_raw())),
-    KeyDatum::Min | KeyDatum::Max => {
-      return Err(Error::CorruptEntry("sentinel datum in an index entry"));
-    }
-  })
+  }
 }
 
 /// Decodes a little-endian `f32` payload.
@@ -492,18 +488,13 @@ fn vector_of(raw: &[u8]) -> Vec<f32> {
     .collect()
 }
 
-/// Decoded key columns followed by the unconsumed handle tail.
-pub type DecodedKeyTail = (Vec<ScalarValue>, Vec<u8>);
-
-/// Decodes `count` comparable datums from `raw`, returning them and the tail.
-pub fn decode_key_datum_li(raw: &[u8], count: usize) -> Result<DecodedKeyTail> {
-  let mut data = raw;
+/// Consume the key columns, leaving the handle in the borrowed input.
+pub(super) fn decode_key_datum_li(data: &mut &[u8], count: usize) -> Result<Vec<ScalarValue>> {
   let mut out = Vec::with_capacity(count);
   for _ in 0..count {
-    let value = decode_key(&mut data)?;
-    out.push(scalar(value)?);
+    out.push(scalar(decode_key(data)?));
   }
-  Ok((out, data.to_vec()))
+  Ok(out)
 }
 
 /// Decodes every non-comparable datum in a value payload.
@@ -512,7 +503,7 @@ pub fn decode_value_datum_li(raw: &[u8]) -> Result<Vec<ScalarValue>> {
   let mut out = Vec::new();
   while !data.is_empty() {
     let value = decode_value(&mut data)?;
-    out.push(scalar(value)?);
+    out.push(scalar(value));
   }
   Ok(out)
 }
@@ -540,7 +531,7 @@ pub(crate) fn decode_covering_key_into<'a>(
     any_null |= data.first() == Some(&0x00);
     if need_pos_li.get(next_idx) == Some(&pos) {
       let value = decode_key(&mut data)?;
-      out.push(scalar(value)?);
+      out.push(scalar(value));
       next_idx += 1;
     } else {
       let len = key_datum_len(data)?;
@@ -649,7 +640,7 @@ pub(crate) fn decode_covering_value_into(
     }
     if need_pos_li.get(next_idx) == Some(&pos) {
       let value = decode_value(&mut data)?;
-      out.push(scalar(value)?);
+      out.push(scalar(value));
       next_idx += 1;
     } else {
       let len = value_datum_len(data)?;
@@ -704,8 +695,10 @@ pub fn index_prefix(phys_table_id: i64, index_id: IndexId) -> Result<Vec<u8>> {
 
 /// Half-open range covering every entry of one index.
 pub fn index_range(phys_table_id: i64, index_id: IndexId) -> Result<KeyRange> {
-  validate_layout(phys_table_id, index_id)?;
-  Ok(KeyRange::prefix_range(&index_prefix(phys_table_id, index_id)?))
+  Ok(KeyRange::prefix_range(&index_prefix(
+    phys_table_id,
+    index_id,
+  )?))
 }
 
 /// One encoded index mutation.

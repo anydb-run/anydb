@@ -1,74 +1,21 @@
-//! Per-core TCP and Unix domain socket listeners with socket option tuning.
+//! Per-core TCP and Unix domain socket listener backed by [`hio_conn::NetListener`].
 
-use core::time::Duration;
-use std::{
-  net::SocketAddr,
-  path::{Path, PathBuf},
-  rc::Rc,
-};
+use std::{net::SocketAddr, path::Path, rc::Rc};
 
 use anydb_engine_spi::RawConn;
 use hio::{
-  buf::BufPool,
-  net::{AsDriverSock, NetCore, NetExtDriver, SockCfg, SockKeepAlive, ToSockAddr},
-  tcp::{DEFAULT_BACKLOG, TcpListener},
-  uds::UnixListener,
+  PlatDriver,
+  net::{NetCore, ToSockAddr},
 };
+use hio_buf::BufPool;
+use hio_conn::{ListenerCfg, NetListener as HioNetListener, RawConn as HioRawConn};
 
-use crate::{
-  error::{Error, Result},
-  stream::{IoStream, NetConn},
-  tls::TlsAcceptorSlot,
-};
-
-/// Socket-level tuning applied to a [`NetListener`] and accepted TCP streams.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ListenerCfg {
-  /// Disable Nagle's algorithm on the listening socket.
-  ///
-  /// Linux inherits `TCP_NODELAY` across `accept`, so accepted streams need no
-  /// second `setsockopt`.
-  pub nodelay: bool,
-  /// `TCP_DEFER_ACCEPT` timeout of the listening socket, in seconds.
-  pub tcp_defer_accept: Option<u32>,
-  /// Keep-alive probe schedule applied to accepted TCP streams.
-  pub keep_alive: Option<SockKeepAlive>,
-  /// `TCP_USER_TIMEOUT` bounding an unacknowledged write, per connection.
-  pub tcp_user_timeout: Option<Duration>,
-}
-
-impl Default for ListenerCfg {
-  fn default() -> Self {
-    Self {
-      nodelay: true,
-      tcp_defer_accept: None,
-      keep_alive: None,
-      tcp_user_timeout: None,
-    }
-  }
-}
-
-/// Bound handle of the selected address family.
-enum ListenerKind {
-  /// TCP listener.
-  Tcp(TcpListener),
-  /// Unix domain socket listener and its path.
-  Uds {
-    /// Bound handle.
-    listener: UnixListener,
-    /// Path the listener owns.
-    path: PathBuf,
-  },
-}
+use crate::{error::Result, stream::NetConn, tls::TlsAcceptorSlot};
 
 /// Protocol-agnostic per-core TCP or Unix domain socket listener.
 pub struct NetListener {
-  /// Bound handle and its address family.
-  kind: ListenerKind,
-  /// Socket tuning applied at bind and accept time.
-  cfg: ListenerCfg,
-  /// Per-core buffer pool shared by accepted connections.
-  pool: Rc<BufPool>,
+  /// Underlying protocol-agnostic listener.
+  inner: HioNetListener<PlatDriver>,
 }
 
 impl NetListener {
@@ -76,89 +23,66 @@ impl NetListener {
   ///
   /// # Errors
   ///
-  /// Forwards the bind, listen or address resolution failure.
+  /// Returns the socket binding or option failure.
+  #[inline]
   pub fn bind_tcp(core: NetCore, addr: impl ToSockAddr, cfg: ListenerCfg) -> Result<Self> {
-    let pool = core.shared_pool();
-    let mut opt = SockCfg::new()
-      .with_reuse_addr_port()
-      .with_nodelay(cfg.nodelay);
-    if let Some(secs) = cfg.tcp_defer_accept {
-      opt = opt.with_tcp_defer_accept(Some(secs));
-    }
-    let listener = TcpListener::bind_with_opt(core, addr, &opt, DEFAULT_BACKLOG)?;
     Ok(Self {
-      kind: ListenerKind::Tcp(listener),
-      cfg,
-      pool,
+      inner: HioNetListener::bind_tcp(core, addr, cfg)?,
     })
   }
 
-  /// Binds a Unix domain socket on the calling core.
+  /// Binds and listens on a Unix domain socket path on the calling core.
   ///
   /// # Errors
   ///
-  /// Forwards the bind or listen failure.
+  /// Returns the socket binding failure.
+  #[inline]
   pub fn bind_uds(core: NetCore, path: impl AsRef<Path>, cfg: ListenerCfg) -> Result<Self> {
-    let pool = core.shared_pool();
-    let path = path.as_ref().to_path_buf();
-    let listener = UnixListener::bind(core, &path)?;
     Ok(Self {
-      kind: ListenerKind::Uds { listener, path },
-      cfg,
-      pool,
+      inner: HioNetListener::bind_uds(core, path, cfg)?,
     })
   }
 
-  /// Local TCP address the listener is bound to.
+  /// Local bound TCP socket address.
   ///
   /// # Errors
   ///
-  /// Returns [`Error::NotTcp`] for a local-socket listener and forwards driver errors.
+  /// Returns [`Error::NotTcp`](crate::Error::NotTcp) on a UDS listener.
+  #[inline]
   pub fn tcp_addr(&self) -> Result<SocketAddr> {
-    match &self.kind {
-      ListenerKind::Tcp(listener) => Ok(listener.local_addr()?),
-      ListenerKind::Uds { .. } => Err(Error::NotTcp),
-    }
+    Ok(self.inner.tcp_addr()?)
   }
 
-  /// Path of a local-socket listener, or `None` for TCP.
+  /// Local bound Unix socket path, if this listener is UDS.
   #[inline]
+  #[must_use]
   pub fn uds_path(&self) -> Option<&Path> {
-    match &self.kind {
-      ListenerKind::Tcp(_) => None,
-      ListenerKind::Uds { path, .. } => Some(path),
-    }
+    self.inner.uds_path()
   }
 
-  /// Shared per-core buffer pool associated with this listener.
+  /// Per-core buffer pool shared with connections accepted on this listener.
   #[inline]
+  #[must_use]
   pub fn pool(&self) -> &Rc<BufPool> {
-    &self.pool
+    self.inner.pool()
   }
 
-  /// Accepts one raw connection and applies configured socket options.
+  /// Exposes the underlying [`hio_conn::NetListener`].
+  #[inline]
+  pub(crate) fn into_inner(self) -> HioNetListener<PlatDriver> {
+    self.inner
+  }
+
+  /// Accepts one connection before any socket tuning beyond keep-alive/nodelay,
+  /// returning the raw [`RawConn`] expected by protocol handshakes.
   ///
   /// # Errors
   ///
-  /// Forwards the accept or keep-alive error.
+  /// Forwards any accept failure.
   pub async fn accept_raw(&self) -> Result<RawConn> {
-    match &self.kind {
-      ListenerKind::Tcp(listener) => {
-        let (stream, peer) = listener.accept().await?;
-        if let Some(keep_alive) = self.cfg.keep_alive {
-          let driver = stream.driver().as_ref();
-          if let Err(err) = NetExtDriver::set_keepalive(driver, stream.driver_sock(), keep_alive) {
-            log::debug!("anydb_net: keep-alive unavailable: {err:?}");
-          }
-        }
-        if let Some(dur) = self.cfg.tcp_user_timeout
-          && let Err(err) = stream.set_tcp_user_timeout(dur)
-        {
-          log::debug!("anydb_net: TCP_USER_TIMEOUT unavailable: {err:?}");
-        }
-        Ok(RawConn::Tcp(stream, peer))
-      }
-      ListenerKind::Uds { listener, .. } => Ok(RawConn::Uds(listener.accept().await?)),
+    match self.inner.accept_raw().await? {
+      HioRawConn::Tcp(stream, peer) => Ok(RawConn::Tcp(stream, peer)),
+      HioRawConn::Uds(stream) => Ok(RawConn::Uds(stream)),
     }
   }
 
@@ -167,31 +91,22 @@ impl NetListener {
   /// # Errors
   ///
   /// Forwards any accept failure.
+  #[inline]
   pub async fn accept_plain(&self) -> Result<NetConn> {
-    match self.accept_raw().await? {
-      RawConn::Tcp(stream, peer) => Ok(NetConn::new(
-        Some(peer),
-        IoStream::Tcp(stream),
-        Rc::clone(&self.pool),
-      )),
-      RawConn::Uds(stream) => Ok(NetConn::new(
-        None,
-        IoStream::Uds(stream),
-        Rc::clone(&self.pool),
-      )),
-    }
+    Ok(NetConn::from_hio(self.inner.accept_plain().await?))
   }
 
   /// Accepts one connection and immediately upgrades it to TLS.
   ///
   /// # Errors
   ///
-  /// Returns [`Error::NotTcp`] on a UDS listener or forwards accept/TLS errors.
+  /// Returns [`Error::NotTcp`](crate::Error::NotTcp) on a UDS listener or
+  /// forwards accept/TLS errors.
+  #[inline]
   pub async fn accept_tls(&self, slot: &TlsAcceptorSlot) -> Result<NetConn> {
-    if matches!(&self.kind, ListenerKind::Uds { .. }) {
-      return Err(Error::NotTcp);
-    }
-    self.accept_plain().await?.upgrade_tls(slot).await
+    Ok(NetConn::from_hio(
+      self.inner.accept_tls(slot.inner()).await?,
+    ))
   }
 
   /// Closes the listener and awaits driver completion.
@@ -199,10 +114,8 @@ impl NetListener {
   /// # Errors
   ///
   /// Forwards the close failure.
+  #[inline]
   pub async fn close(self) -> Result<()> {
-    match self.kind {
-      ListenerKind::Tcp(listener) => Ok(listener.close().await?),
-      ListenerKind::Uds { listener, .. } => Ok(listener.close().await?),
-    }
+    Ok(self.inner.close().await?)
   }
 }

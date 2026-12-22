@@ -2,31 +2,30 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, TableId, TimeoutBudget};
+use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, OwnedDatum, TableId, TimeoutBudget};
 use anydb_catalog::{
-  CatalogNameKind, ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta,
-  IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key, oid_value,
+  CatalogMutation, CatalogNameKind, ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID,
+  IndexMeta, IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key,
+  oid_value,
 };
-use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::{decode_row, index_range};
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, WriteCond};
+use anydb_store::{TableStore, decode_row, index_range};
+use anydb_tuple::RowKeyAad;
 use hio_sync::{AbortSource, AbortToken};
+use hlc_clock::HlcTs;
 
 use super::DdlExecutor;
-use crate::{error::{Error, Result}, job::AddColumnMode};
+use crate::{
+  error::{Error, Result, budget_deadline},
+  gc::SafePointPlane,
+  job::AddColumnMode,
+};
 
 /// Maximum keys loaded per snapshot page during chunked flashback.
 pub(crate) const FLASHBACK_SCAN_PAGE: u32 = 1_024;
 /// Maximum mutations committed by one bounded flashback batch.
 pub(crate) const FLASHBACK_COMMIT_BATCH: usize = 512;
-pub use anydb_catalog::handle_col;
-/// Backfill scan back-pressure threshold in milliseconds.
-///
-/// A zero threshold lets a backfill scan keep preempting online traffic on a
-/// busy Region. Fifty milliseconds keeps the reorg on the same cluster while
-/// bounding the extra latency of foreground reads and writes.
-pub(crate) const BACKFILL_BUSY_THRESHOLD_MS: u32 = 50;
-/// Default cap on concurrent region scans of one B-tree index backfill.
+/// Default cap on concurrent range scans of one B-tree index backfill.
 pub(crate) const DEFAULT_BACKFILL_CONCURRENCY: usize = 4;
 /// Default in-memory byte budget of one local backfill sort run.
 pub(crate) const DEFAULT_BACKFILL_SORT_BYTE: usize = 8 * 1024 * 1024;
@@ -101,149 +100,140 @@ impl ResetTableByte {
   }
 }
 
-/// Result of one catalog-changing DDL.
+/// Commit result of a structural DDL mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DdlOutcome {
-  /// Commit timestamp shared by the catalog row and the data transaction.
+  /// Commit timestamp recorded in the catalog diff.
   pub commit_ts: u64,
-  /// New table schema version.
+  /// Table descriptor version after the mutation.
   pub table_version: u64,
-  /// Physical table id that becomes unreachable, when a swap happened.
+  /// Physical table identifier owned before the mutation.
   pub old_phys_table_id: i64,
-  /// New physical table id, absent for `DROP TABLE`.
+  /// Physical table identifier active after the mutation, if the table survives.
   pub new_phys_table_id: Option<i64>,
-  /// Queued GC task, when ranges became unreachable.
+  /// Durable GC task identifier written in the same transaction, if any.
   pub gc_task_id: Option<u64>,
-  /// Logical byte counters to clear on commit.
+  /// Logical byte counters that must return to zero immediately on commit.
   pub reset_byte_li: Vec<ResetTableByte>,
 }
 
-/// Inputs of one durable job-backed `ADD COLUMN` call.
-#[derive(Debug, Clone, PartialEq)]
+/// Inputs of one durable `ADD COLUMN` job request.
+#[derive(Debug, Clone)]
 pub struct AddColumnJobReq {
-  /// Explicit job identifier when resuming or replaying a previously created
-  /// task. `None` always creates a brand-new task and rejects any unfinished
-  /// add-column job on the same table.
+  /// Caller-supplied durable job identifier to resume; `None` starts a fresh job.
   pub task_id: Option<u64>,
-  /// Full bound column definition.
+  /// Column definition to add when starting a new job.
   pub column: ColumnMeta,
-  /// Execution strategy captured in the durable job specification.
+  /// Execution mode selected when starting a new job.
   pub mode: AddColumnMode,
-  /// Primary-key column used to open the table store.
+  /// Row handle column of the table.
   pub handle_col: ColId,
 }
 
-/// Report of one `ADD COLUMN`.
+/// State transitions emitted by an online `ADD COLUMN`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AddColumnReport {
-  /// Descriptor with the new column and a bumped table version.
+  /// Latest table descriptor persisted by this call.
   pub meta: TableMeta,
-  /// Commit timestamp of the catalog write.
+  /// Last descriptor commit timestamp observed by this call.
   pub commit_ts: u64,
-  /// Durable job identifier owning this column transition.
+  /// Durable `SYS_DDL_JOB` identifier owning this add-column flow, if any.
   pub job_id: Option<u64>,
-  /// Backfill job for a volatile default, generated column, or pre-publish
-  /// `NOT NULL` barrier scan; absent for a published metadata-only column.
+  /// Present when a `WriteReorg` barrier requires a session-evaluated backfill.
   pub backfill: Option<BackfillJob>,
-  /// Lifecycle states the column passed through, ending at `Public`.
+  /// States traversed while running this call.
   pub state_li: Vec<SchemaState>,
 }
 
-/// Report of one `DROP COLUMN`.
+/// State transitions emitted by an online `DROP COLUMN`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DropColumnReport {
-  /// Descriptor with the column slot marked dropped.
+  /// Latest table descriptor persisted by this call.
   pub meta: TableMeta,
-  /// Commit timestamp of the final state transition.
+  /// Last descriptor commit timestamp observed by this call.
   pub commit_ts: u64,
-  /// Lifecycle states the column passed through, ending at `Absent`.
+  /// States traversed while dropping the column.
   pub state_li: Vec<SchemaState>,
 }
 
-/// Result of one online `CREATE INDEX`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CreateIndexReport {
-  /// Descriptor with the index in `Public` state.
-  pub meta: TableMeta,
-  /// Commit timestamp of the final state transition.
-  pub commit_ts: u64,
-  /// Rows visited by the snapshot backfill.
-  pub backfilled_n: usize,
-  /// Key and value bytes of index entries newly written by the snapshot backfill.
-  pub backfilled_byte: u64,
-  /// Persisted `SYS_DDL_JOB` identifier.
-  pub job_id: u64,
-  /// Shard that holds the job row.
-  pub shard: u16,
-}
-
-/// Report of one online `DROP INDEX`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DropIndexReport {
-  /// Descriptor with the index removed.
-  pub meta: TableMeta,
-  /// Commit timestamp of the final state transition.
-  pub commit_ts: u64,
-  /// Persisted `SYS_DDL_JOB` identifier.
-  pub job_id: u64,
-  /// Shard that holds the job row.
-  pub shard: u16,
-  /// Queued GC task, when the index range became unreachable.
-  pub gc_task_id: Option<u64>,
-  /// Lifecycle states the index passed through, ending at `Absent`.
-  pub state_li: Vec<IndexState>,
-}
-
-/// Batched rewrite of rows whose new column needs a per-row value.
+/// Resumable volatile-default backfill handed to the caller at `WriteReorg`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackfillJob {
-  /// Durable `SYS_DDL_JOB` identifier owning this backfill, when job-backed.
+  /// Durable `SYS_DDL_JOB` identifier whose cursor stores resume progress.
   pub job_id: Option<u64>,
-  /// Persisted execution mode read strictly from the durable job.
+  /// Persisted execution mode controlling post-backfill barrier behavior.
   pub mode: AddColumnMode,
-  /// Descriptor that already contains the new column.
+  /// Descriptor pinned at `WriteReorg`.
   pub table: TableMeta,
-  /// New column, without a constant default.
+  /// Column being backfilled.
   pub column: ColumnMeta,
-  /// Primary-key column used to open the table store.
+  /// Row handle column.
   pub handle_col: ColId,
-  /// Last committed scan cursor; empty starts at the beginning of the span.
+  /// Resumable primary-key cursor if this job is continuing from an earlier pass.
   pub cursor: Vec<u8>,
-  /// Rows processed before `cursor`.
+  /// Historical row count already backfilled before resuming.
   pub applied_n: u64,
 }
 
-/// Outcome of one flashback.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Outcome of an online index creation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndexReport {
+  /// Latest table descriptor published by this call.
+  pub meta: TableMeta,
+  /// Last descriptor commit timestamp observed by this call.
+  pub commit_ts: u64,
+  /// Historical rows backfilled while building the index.
+  pub backfilled_n: usize,
+  /// Encoded index entry bytes committed during backfill or graph delta growth.
+  pub backfilled_byte: u64,
+  /// Durable job identifier written under `SYS_DDL_JOB`.
+  pub job_id: u64,
+  /// Shard that ordered the job.
+  pub shard: u16,
+}
+
+/// Outcome of an online index drop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropIndexReport {
+  /// Latest table descriptor published by this call.
+  pub meta: TableMeta,
+  /// Last descriptor commit timestamp observed by this call.
+  pub commit_ts: u64,
+  /// Durable job identifier written under `SYS_DDL_JOB`.
+  pub job_id: u64,
+  /// Shard that ordered the job.
+  pub shard: u16,
+  /// Durable GC task scheduled once the index reached `Absent`.
+  pub gc_task_id: Option<u64>,
+  /// States traversed while retiring the index.
+  pub state_li: Vec<IndexState>,
+}
+
+/// Outcome of a shared or isolated table flashback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashbackOutcome {
-  /// Rows rewritten to their target value.
+  /// Rows written or restored.
   pub applied_n: usize,
-  /// Rows deleted because they did not exist at the target.
+  /// Keys deleted because they did not exist at the target timestamp.
   pub deleted_n: usize,
-  /// Whether the Region-level hook ran instead of the diff apply.
+  /// True when flashback ran on a whole-database isolated keyspace.
   pub isolated: bool,
-  /// Commit timestamp of the diff apply.
+  /// Commit timestamp observed by readers after the restore completed.
   pub commit_ts: u64,
 }
 
-/// Target of one schema convergence wait.
-///
-/// The epoch is the PD TSO commit timestamp of one published descriptor change,
-/// so it uniquely identifies that change across every database and org. A node
-/// that reports a lower `applied_control_ts` has not consumed the change yet.
-/// `org_id` and `db_id` name the published change for diagnostics only and
-/// never take part in the barrier comparison.
+/// Schema fence produced by one published DDL mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaEpoch {
-  /// Org whose descriptor was published (diagnostic only).
+  /// Org whose schema epoch advanced.
   pub org_id: OrgId,
-  /// Database whose descriptor was published (diagnostic only).
+  /// Database whose schema epoch advanced.
   pub db_id: DatabaseId,
-  /// Commit TSO every live node must have consumed.
+  /// Commit timestamp of the published schema change.
   pub epoch: u64,
 }
 
-/// Deadline and cancellation shared by one long-running DDL call.
+/// Deadline and cancellation token shared by one DDL call.
 #[derive(Debug, Clone, Copy)]
 pub struct DdlCall<'a> {
   /// Statement or transaction deadline.
@@ -280,13 +270,13 @@ pub struct IndexBuildReq<'a, G> {
   pub gin: &'a mut G,
 }
 
-/// One online DDL request bound to the PD handle that pins history.
+/// One online DDL request bound to the safe-point plane that pins history.
 ///
-/// Keeping the handle beside the request keeps the entry-point argument list
+/// Keeping the plane beside the request keeps the entry-point argument list
 /// short while making the barrier source explicit at every call site.
-pub struct SafePointReq<'a, R, P: GcPd> {
-  /// GC control plane that owns the barrier.
-  pub pd: &'a P,
+pub struct SafePointReq<'a, R, P: SafePointPlane> {
+  /// GC safe-point plane that owns the barrier.
+  pub safe_point: &'a P,
   /// Request the barrier protects.
   pub req: R,
 }
@@ -336,7 +326,7 @@ pub(crate) fn same_index_definition(left: &IndexMeta, right: &IndexMeta) -> bool
 }
 
 /// Loads one table descriptor through a fresh point read.
-pub async fn load_table<B: KvClient>(
+pub async fn load_table<B: KvStore>(
   backend: &B,
   org_id: u64,
   db_id: u64,
@@ -344,57 +334,62 @@ pub async fn load_table<B: KvClient>(
   table_id: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<TableMeta>> {
-  let ts = backend.tso().await?;
   Ok(
-    read_table_at(backend, (org_id, db_id, schema_id, table_id), ts, budget)
+    read_table_at(backend, (org_id, db_id, schema_id, table_id), None, budget)
       .await?
       .map(|(meta, ..)| meta),
   )
 }
 
 /// Reads one table descriptor, its dialect extensions, and the catalog epoch
-/// its value was published under at `ts`.
-pub(crate) async fn read_table_at<B: KvClient>(
+/// at `read_ts` (or latest committed when `None`).
+pub(crate) async fn read_table_at<B: KvStore>(
   backend: &B,
   id: (u64, u64, u64, u64),
-  ts: u64,
+  read_ts: Option<HlcTs>,
   budget: TimeoutBudget,
 ) -> Result<Option<(TableMeta, TableExtList, u64)>> {
   let (org_id, db_id, schema_id, table_id) = id;
   let key = obj_key(org_id, db_id, schema_id, table_id);
-  let value_li = backend
-    .get(GetReq {
-      key_li: vec![key],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(crate::INTERNAL_DDL_SOURCE),
-    })
-    .await?;
-  match value_li.into_iter().next().flatten() {
-    Some(raw) => {
-      let (meta, ext_li, epoch) = TableMeta::decode_with_ext_epoch(&raw)?;
+  let deadline = budget_deadline(budget)?;
+  let raw = backend.get(&key, read_ts, deadline).await?;
+  match raw {
+    Some(bytes) => {
+      let (meta, ext_li, epoch) = TableMeta::decode_with_ext_epoch(&bytes)?;
       Ok(Some((meta, ext_li, epoch)))
     }
     None => Ok(None),
   }
 }
 
-impl<B: KvClient> DdlExecutor<B> {
-  /// Reads one descriptor and raises the published epoch to the stored value.
-  ///
-  /// Another node or an earlier process incarnation may own a higher epoch
-  /// than the value this executor captured at construction; observing every
-  /// descriptor read keeps later rewrites monotonic without a second round
-  /// trip.
-  pub(crate) async fn read_table(
+/// Reads one table descriptor inside an open transaction `txn`.
+pub(crate) async fn read_table_in_txn<T: KvTxn>(
+  txn: &T,
+  id: (u64, u64, u64, u64),
+  deadline: Option<Instant>,
+) -> Result<Option<(TableMeta, TableExtList, u64)>> {
+  let (org_id, db_id, schema_id, table_id) = id;
+  let key = obj_key(org_id, db_id, schema_id, table_id);
+  let raw = txn.get(&key, deadline).await?;
+  match raw {
+    Some(bytes) => {
+      let (meta, ext_li, epoch) = TableMeta::decode_with_ext_epoch(&bytes)?;
+      Ok(Some((meta, ext_li, epoch)))
+    }
+    None => Ok(None),
+  }
+}
+
+impl<B: KvStore> DdlExecutor<B> {
+  /// Reads one descriptor at `read_ts` (or latest) and raises the observed epoch.
+  pub(crate) async fn read_table_at(
     &self,
     id: (u64, u64, u64, u64),
-    ts: u64,
+    read_ts: Option<HlcTs>,
     budget: TimeoutBudget,
   ) -> Result<Option<(TableMeta, TableExtList)>> {
-    let Some((meta, ext_li, epoch)) = read_table_at(&self.backend, id, ts, budget).await? else {
+    let Some((meta, ext_li, epoch)) = read_table_at(&self.backend, id, read_ts, budget).await?
+    else {
       return Ok(None);
     };
     let (org_id, db_id) = (OrgId::new(id.0), DatabaseId::new(id.1));
@@ -402,22 +397,59 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(Some((meta, ext_li)))
   }
 
-  /// Reads the current descriptor and rejects a missing table.
-  pub(crate) async fn read_current(
+  /// Reads the latest committed descriptor and rejects a missing table.
+  pub(crate) async fn read_current_latest(
     &self,
     meta: &TableMeta,
-    ts: u64,
     budget: TimeoutBudget,
   ) -> Result<(TableMeta, TableExtList)> {
     self
-      .read_table(
+      .read_table_at(
         (
           meta.org_id.get(),
           meta.db_id.get(),
           meta.schema_id.get(),
           meta.table_id.get(),
         ),
-        ts,
+        None,
+        budget,
+      )
+      .await?
+      .ok_or(Error::TableNotFound(meta.table_id.get()))
+  }
+
+  /// Reads one descriptor inside `txn` and raises the published epoch.
+  pub(crate) async fn read_table_in_txn(
+    &self,
+    txn: &B::Txn,
+    id: (u64, u64, u64, u64),
+    budget: TimeoutBudget,
+  ) -> Result<Option<(TableMeta, TableExtList)>> {
+    let deadline = budget_deadline(budget)?;
+    let Some((meta, ext_li, epoch)) = read_table_in_txn(txn, id, deadline).await? else {
+      return Ok(None);
+    };
+    let (org_id, db_id) = (OrgId::new(id.0), DatabaseId::new(id.1));
+    self.observe_catalog_epoch(org_id, db_id, epoch);
+    Ok(Some((meta, ext_li)))
+  }
+
+  /// Reads the current descriptor inside `txn` and rejects a missing table.
+  pub(crate) async fn read_current_in_txn(
+    &self,
+    txn: &B::Txn,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> Result<(TableMeta, TableExtList)> {
+    self
+      .read_table_in_txn(
+        txn,
+        (
+          meta.org_id.get(),
+          meta.db_id.get(),
+          meta.schema_id.get(),
+          meta.table_id.get(),
+        ),
         budget,
       )
       .await?
@@ -440,7 +472,7 @@ pub(crate) fn table_pair_li(
   meta: &TableMeta,
   catalog_epoch: u64,
   ext_li: &TableExtList,
-) -> Result<Vec<MutationEntry>> {
+) -> Result<Vec<CatalogMutation>> {
   let obj = obj_key(
     meta.org_id.get(),
     meta.db_id.get(),
@@ -448,7 +480,7 @@ pub(crate) fn table_pair_li(
     meta.table_id.get(),
   );
   let value = meta.encode_with_ext(catalog_epoch, ext_li)?;
-  let mut out = vec![MutationEntry::put(&obj, &value)];
+  let mut out = vec![CatalogMutation::put(&obj, &value)];
   let name = meta_name_key(
     meta.org_id.get(),
     meta.db_id.get(),
@@ -457,8 +489,7 @@ pub(crate) fn table_pair_li(
     meta.name.as_str(),
   );
   out.push(
-    MutationEntry::put(&name, &meta.table_id.get().to_be_bytes())
-      .with_assertion(Assertion::NotExist),
+    CatalogMutation::put(&name, &meta.table_id.get().to_be_bytes()).with_cond(WriteCond::IfAbsent),
   );
   if meta.pg_oid >= FIRST_USER_OID {
     let oid = oid_key(meta.org_id.get(), meta.db_id.get(), meta.pg_oid);
@@ -468,7 +499,7 @@ pub(crate) fn table_pair_li(
       meta.schema_id.get(),
       meta.table_id.get(),
     );
-    out.push(MutationEntry::put(&oid, &oid_body));
+    out.push(CatalogMutation::put(&oid, &oid_body));
   }
   Ok(out)
 }
@@ -495,14 +526,7 @@ pub(crate) fn validate_table(meta: &TableMeta) -> Result<()> {
 pub(crate) fn is_retryable_write(error: &Error) -> bool {
   matches!(
     error,
-    Error::Kv(
-      KvError::Conflict
-      | KvError::KeyLocked(_)
-      | KvError::Deadlock
-      // A `NotExist` assertion loss means a concurrent writer created the
-      // key; re-reading at a fresh timestamp can make the CAS succeed.
-      | KvError::AlreadyExist
-    )
+    Error::Kv(KvErr::Conflict | KvErr::KeyLocked | KvErr::AlreadyExists | KvErr::LockTimeout)
   )
 }
 
@@ -542,10 +566,10 @@ pub(crate) fn index_range_li(meta: &TableMeta) -> Result<Vec<KeyRange>> {
 
 /// Decodes one row through the dense column-type lookup table.
 pub(crate) fn decode_projected(
-  store: &anydb_store::TableStore,
+  store: &TableStore,
   raw: &[u8],
   projection: &[ColId],
-  aad: anydb_store::RowKeyAad<'_>,
-) -> Result<Vec<(ColId, anydb_base::OwnedDatum)>> {
+  aad: RowKeyAad<'_>,
+) -> Result<Vec<(ColId, OwnedDatum)>> {
   Ok(decode_row(raw, projection, store.meta(), aad)?)
 }

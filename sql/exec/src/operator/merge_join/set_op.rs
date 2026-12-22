@@ -2,7 +2,7 @@
 include!("set_op_spill.rs");
 
 /// Set operation over two inputs with exact duplicate handling.
-pub struct SetOpExec<B: KvClient = TiKvClient> {
+pub struct SetOpExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   left: Box<PhysExec<B>>,
   right: Box<PhysExec<B>>,
@@ -18,7 +18,7 @@ pub struct SetOpExec<B: KvClient = TiKvClient> {
   left_done: bool,
 }
 
-impl<B: KvClient> SetOpExec<B> {
+impl<B: KvStore> SetOpExec<B> {
   /// Creates the operator.
   pub fn new(
     left: Box<PhysExec<B>>,
@@ -353,7 +353,7 @@ impl<B: KvClient> SetOpExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for SetOpExec<B> {
+impl<B: KvStore> ExecutorMeta for SetOpExec<B> {
   fn name(&self) -> &'static str {
     "SetOp"
   }

@@ -3,7 +3,8 @@
 use std::{
   env, error, fs, iter,
   path::PathBuf,
-  process, rc::Rc,
+  process,
+  rc::Rc,
   time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,12 +14,13 @@ use anydb_exec::{
   ValuesExec, datum_text,
   parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker},
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::{MockRuntime, Runtime, sync::AbortSource};
+use hio::{MockRuntime, Runtime};
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type TestCtx = ExecContext<PgDialect, NoSysView, MockTiKvClient>;
+type TestCtx = ExecContext<PgDialect, NoSysView, ScopedMemKvStore>;
 type Rows = Vec<(Option<i64>, i64)>;
 
 struct TempDir(PathBuf);
@@ -41,11 +43,11 @@ impl Drop for TempDir {
   }
 }
 
-fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<MockTiKvClient>> {
+fn value_exec(ty: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(ty, row_li)))
 }
 
-fn rows(ty: Vec<SqlType>, row_li: &[(Option<i64>, i64)]) -> Box<PhysExec<MockTiKvClient>> {
+fn rows(ty: Vec<SqlType>, row_li: &[(Option<i64>, i64)]) -> Box<PhysExec<ScopedMemKvStore>> {
   let row_li = row_li
     .iter()
     .map(|(key, value)| {
@@ -81,7 +83,7 @@ struct JoinCfg {
   probe: Vec<(Option<i64>, i64)>,
 }
 
-fn build_exec(cfg: &JoinCfg) -> PhysExec<MockTiKvClient> {
+fn build_exec(cfg: &JoinCfg) -> PhysExec<ScopedMemKvStore> {
   let mut join = HashJoinExec::new(
     rows(vec![SqlType::Int8, SqlType::Int8], &cfg.build),
     rows(vec![SqlType::Int8, SqlType::Int8], &cfg.probe),
@@ -158,9 +160,7 @@ fn small_build_probe() -> (Rows, Rows) {
     (Some(4), 500),
     (Some(4), 501),
   ];
-  probe.extend(
-    (0..260).map(|idx| (Some(10_000 + idx), 1_000 + idx)),
-  );
+  probe.extend((0..260).map(|idx| (Some(10_000 + idx), 1_000 + idx)));
   (build, probe)
 }
 
@@ -297,9 +297,7 @@ fn parallel_hash_join_residual_matches_local() -> TestResult {
 #[test]
 fn parallel_hash_join_small_queue_backpressure_preserves_result() -> TestResult {
   let build: Vec<(Option<i64>, i64)> = (0..120).map(|idx| (Some(idx), idx)).collect();
-  let probe: Vec<(Option<i64>, i64)> = (0..1200)
-    .map(|idx| (Some(idx % 150), idx))
-    .collect();
+  let probe: Vec<(Option<i64>, i64)> = (0..1200).map(|idx| (Some(idx % 150), idx)).collect();
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let local = run_join(JoinCfg {
@@ -407,8 +405,7 @@ fn abort_cancels_parallel_hash_join_and_retry_matches() -> TestResult {
 #[test]
 fn parallel_join_limit_drop_releases_workers_for_next_job() -> TestResult {
   let build: Vec<(Option<i64>, i64)> = (0..80).map(|idx| (Some(1), idx)).collect();
-  let mut probe: Vec<(Option<i64>, i64)> =
-    (0..80).map(|idx| (Some(1), idx + 1_000)).collect();
+  let mut probe: Vec<(Option<i64>, i64)> = (0..80).map(|idx| (Some(1), idx + 1_000)).collect();
   // Extra unmatched probe rows keep the join above the short-query gate.
   probe.extend((0..200).map(|idx| (Some(2), idx + 2_000)));
   let rt = MockRuntime::new()?;
@@ -448,8 +445,7 @@ fn parallel_join_limit_drop_releases_workers_for_next_job() -> TestResult {
       probe: probe.clone(),
     };
     {
-      let mut ctx =
-        TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
+      let mut ctx = TestCtx::new_in(TimeoutBudget::empty()).with_parallel(Rc::clone(&client0));
       let mut limited = build_exec(&cfg);
       let first_chunk = limited.next_chunk(&mut ctx).await?;
       assert!(first_chunk.is_some());
@@ -477,12 +473,20 @@ fn parallel_send_chunk_preserves_mixed_types_and_sparse_selection() -> TestResul
     SqlType::Bool,
     SqlType::Bytea,
   ];
-  let out_ty: Vec<SqlType> = schema.iter().copied().chain(schema.iter().copied()).collect();
+  let out_ty: Vec<SqlType> = schema
+    .iter()
+    .copied()
+    .chain(schema.iter().copied())
+    .collect();
   let big_dec: SqlDecimal = "123456789012345678901234567890123456789012.345".parse()?;
   let make_rows = |cnt: usize, probe: bool| -> Vec<DataRow> {
     (0..cnt)
       .map(|idx| {
-        let key = if probe { (idx % 40) as i64 } else { (idx % 30) as i64 };
+        let key = if probe {
+          (idx % 40) as i64
+        } else {
+          (idx % 30) as i64
+        };
         let dec = match idx % 3 {
           0 => SqlDecimal::small(idx as i128 * 100 + 25, 2),
           1 => SqlDecimal::small(idx as i128 * 1_000_000_000_000_000_000 + 7, 10),
@@ -501,24 +505,30 @@ fn parallel_send_chunk_preserves_mixed_types_and_sparse_selection() -> TestResul
 
   let build_rows = make_rows(120, false);
   let probe_rows = make_rows(800, true);
-  let build_exec_fn = |filter_sparse: bool| -> Box<PhysExec<MockTiKvClient>> {
+  let build_exec_fn = |filter_sparse: bool| -> Box<PhysExec<ScopedMemKvStore>> {
     let base = value_exec(schema.clone(), build_rows.clone());
     if filter_sparse {
       Box::new(PhysExec::Filter(FilterExec::new(
         base,
-        Predicate::Eq(ScalarExpr::Col(3), ScalarExpr::Const(OwnedDatum::Bool(true))),
+        Predicate::Eq(
+          ScalarExpr::Col(3),
+          ScalarExpr::Const(OwnedDatum::Bool(true)),
+        ),
         schema.clone(),
       )))
     } else {
       base
     }
   };
-  let probe_exec_fn = |filter_sparse: bool| -> Box<PhysExec<MockTiKvClient>> {
+  let probe_exec_fn = |filter_sparse: bool| -> Box<PhysExec<ScopedMemKvStore>> {
     let base = value_exec(schema.clone(), probe_rows.clone());
     if filter_sparse {
       Box::new(PhysExec::Filter(FilterExec::new(
         base,
-        Predicate::Eq(ScalarExpr::Col(3), ScalarExpr::Const(OwnedDatum::Bool(true))),
+        Predicate::Eq(
+          ScalarExpr::Col(3),
+          ScalarExpr::Const(OwnedDatum::Bool(true)),
+        ),
         schema.clone(),
       )))
     } else {
@@ -588,13 +598,11 @@ fn parallel_send_chunk_preserves_mixed_types_and_sparse_selection() -> TestResul
 #[test]
 fn parallel_hash_join_pipelined_multi_batch_coalesces_and_matches_local() -> TestResult {
   let spill = TempDir::new("pipeline-multi-batch")?;
-  let build: Vec<(Option<i64>, i64)> = (0..300)
-    .map(|idx| (Some(idx % 120), idx))
-    .collect();
+  let build: Vec<(Option<i64>, i64)> = (0..300).map(|idx| (Some(idx % 120), idx)).collect();
   let probe_rows_data: Vec<DataRow> = (0..5_500)
     .map(|idx| vec![OwnedDatum::Int8(idx % 150), OwnedDatum::Int8(idx)])
     .collect();
-  let make_probe = || -> Box<PhysExec<MockTiKvClient>> {
+  let make_probe = || -> Box<PhysExec<ScopedMemKvStore>> {
     Box::new(PhysExec::Filter(FilterExec::new(
       value_exec(vec![SqlType::Int8, SqlType::Int8], probe_rows_data.clone()),
       Predicate::Lt(ScalarExpr::Col(0), ScalarExpr::Const(OwnedDatum::Int8(30))),

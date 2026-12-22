@@ -3,24 +3,21 @@
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  AdaptiveWindow, BoundedLru, ColId, DatabaseId, EngineKind, OrgId, RoleId, SchemaId, SqlType,
-  TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  BoundedLru, ColId, DatabaseId, EngineKind, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
   FIRST_USER_OID, MetaObject, MetaStream, ReplicaIdentity, TableExtList, TableKey, TableMeta,
 };
-use anydb_kv::{
-  CdcEvent, CdcOp, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity,
-  KvResult, Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  CdcEvent, CdcOp, CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use hio::{MockRuntime, sync::Notify};
+use hio::MockRuntime;
+use hio_sync::Notify;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -161,18 +158,15 @@ fn lru_insert_and_remove_where() -> TestResult {
 #[test]
 fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
   let event = CdcEvent {
-    start_ts: 1,
-    commit_ts: 2,
-    op: CdcOp::Insert,
+    commit_ts: HlcTs::new(2, 0),
+    op: CdcOp::Put,
     key: anydb_catalog::db_key(1, 2),
-    value: Vec::new(),
-    old_value: None,
-    txn_source: 0,
+    val: Some(Vec::new()),
   };
   let project = |key: Vec<u8>, value: Vec<u8>| {
     MetaStream::invalidation(&CdcEvent {
       key,
-      value,
+      val: Some(value),
       ..event.clone()
     })
   };
@@ -227,18 +221,23 @@ fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
   ));
   // Org and role identity rows belong to the org control plane and must
   // never wipe this cache.
-  for key in [
-    anydb_org::org_key(OrgId::new(1)),
-    anydb_org::org_role_key(OrgId::new(1), EngineKind::Pg, RoleId::new(2)),
-  ] {
+  let mut org_key = anydb_catalog::table_prefix_with(16, 9);
+  org_key.push(b'r');
+  org_key.extend_from_slice(&1_u64.to_be_bytes());
+  let mut org_role_key = anydb_catalog::table_prefix_with(18, 18);
+  org_role_key.extend_from_slice(&1_u64.to_be_bytes());
+  org_role_key.push(b'r');
+  org_role_key.push(EngineKind::Pg as u8);
+  org_role_key.extend_from_slice(&2_u64.to_be_bytes());
+  for key in [org_key, org_role_key] {
     assert!(project(key.clone(), Vec::new()).is_none(), "{key:?}");
   }
   Ok(())
 }
 
-/// KV client that parks one `obj_key` read until the test resumes it.
+/// KV store that parks one `obj_key` read until the test resumes it.
 struct RaceClient {
-  inner: MockTiKvClient,
+  inner: ScopedMemKvStore,
   entered: Rc<Notify>,
   resume: Rc<Notify>,
   probe: Vec<u8>,
@@ -255,154 +254,144 @@ impl Clone for RaceClient {
   }
 }
 
-impl KvIdentity for RaceClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
+struct RaceTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  entered: Rc<Notify>,
+  resume: Rc<Notify>,
+  probe: Vec<u8>,
 }
 
-impl KvClient for RaceClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
+impl KvTxn for RaceTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    if req
-      .key_li
-      .iter()
-      .any(|key| key.as_slice() == self.probe.as_slice())
-    {
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    if key == self.probe.as_slice() {
       self.entered.notify_one();
       self.resume.notified().await;
     }
-    self.inner.get(req).await
+    self.inner.get(key, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn batch_get(
     &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if key_li.contains(&self.probe.as_slice()) {
+      self.entered.notify_one();
+      self.resume.notified().await;
+    }
+    self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
   }
 
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
   }
 
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
   }
 
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
   }
 
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
   }
 
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
   ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
 
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
   }
 
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.inner.commit(deadline).await
   }
 
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
   }
 }
 
-impl KvTxnRpc for RaceClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
+impl KvStore for RaceClient {
+  type Txn = RaceTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    if key == self.probe.as_slice() {
+      self.entered.notify_one();
+      self.resume.notified().await;
+    }
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    if key_li.contains(&self.probe.as_slice()) {
+      self.entered.notify_one();
+      self.resume.notified().await;
+    }
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
   }
 
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(RaceTxn {
+      inner,
+      entered: Rc::clone(&self.entered),
+      resume: Rc::clone(&self.resume),
+      probe: self.probe.clone(),
+    })
   }
 }
 
@@ -430,8 +419,7 @@ fn database() -> DatabaseMeta {
 fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
     let key = TableKey::new(
       OrgId::new(1),
       DatabaseId::new(2),
@@ -441,7 +429,7 @@ fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> Tes
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
     let client = RaceClient {
-      inner: MockTiKvClient::new(cluster, codec),
+      inner: cluster.scoped_by_name("anydb")?,
       entered: Rc::clone(&entered),
       resume: Rc::clone(&resume),
       probe: anydb_catalog::obj_key(1, 2, 1, 3),

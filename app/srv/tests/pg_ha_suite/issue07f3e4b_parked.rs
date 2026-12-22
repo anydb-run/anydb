@@ -6,13 +6,12 @@
 
 use core::time::Duration;
 
-use anydb_net::{PID_SEQ_BROADCAST, TlsMode, encode_pid};
+use anydb_net::{PID_SEQ_BROADCAST, encode_pid};
 use anydb_pg_proto::FeMessage;
 use anydb_pg_server::ServerCfg;
-use hio::{
-  Runtime,
-  time::{sleep, timeout},
-};
+use hio::Runtime;
+use hio_conn::TlsMode;
+use hio_exec::{sleep, timeout};
 
 use super::harness::{
   NODE_A, Peer, TestResult, Wire, connect, encode, err_str, on_test_stack, scalar, send_cancel,

@@ -23,7 +23,7 @@ use crate::{
   model::{
     AclRecord, DbGrant, EngineAllocation, OrgRole, OrgSnapshot, PlatformRoleBinding, UserRecord,
   },
-  tikv::ConnLeaseStore,
+  store::ConnLeaseStore,
 };
 
 /// Future of one scoped identity load.

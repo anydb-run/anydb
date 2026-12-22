@@ -3,8 +3,11 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use anydb_base::{AbortableBackoff, BackoffState, Error, ExpBackoff, TimeoutBudget, TimeoutKind};
-use hio::{MockRuntime, join, sync::AbortSource, time::sleep};
+use anydb_base::{AbortableBackoff, Error, TimeoutBudget, TimeoutKind, cas_backoff_wait};
+use hio::{MockRuntime, join};
+use hio_ctrl::{BackoffState, ExpBackoff};
+use hio_exec::sleep;
+use hio_sync::AbortSource;
 
 #[test]
 fn exponential_ceiling_is_bounded_and_monotonic() {
@@ -35,14 +38,29 @@ fn state_advances_and_resets() {
 fn expired_budget_stops_before_sleeping() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let budget = TimeoutBudget::new(Some(Instant::now() - Duration::from_millis(1)), None, None);
+    let past = Some(Instant::now() - Duration::from_millis(1));
     let abort = AbortSource::new();
     let token = abort.token();
-    let mut backoff = AbortableBackoff::new(ExpBackoff::cas(), budget, &token);
-    assert!(matches!(
-      backoff.wait().await,
-      Err(Error::Timeout(TimeoutKind::Statement))
-    ));
+    for (budget, expected) in [
+      (TimeoutBudget::new(past, None, None), TimeoutKind::Statement),
+      (TimeoutBudget::new(past, None, past), TimeoutKind::Lock),
+      (
+        TimeoutBudget::new(past, past, past),
+        TimeoutKind::Transaction,
+      ),
+    ] {
+      let mut backoff = AbortableBackoff::new(ExpBackoff::cas(), budget, &token);
+      assert!(matches!(backoff.wait().await, Err(Error::Timeout(kind)) if kind == expected));
+      assert_eq!(backoff.attempt(), 0);
+      assert!(
+        matches!(cas_backoff_wait(0, budget).await, Err(Error::Timeout(kind)) if kind == expected)
+      );
+    }
+    abort.abort();
+    let budget = TimeoutBudget::new(past, past, past);
+    let mut canceled = AbortableBackoff::new(ExpBackoff::cas(), budget, &token);
+    assert!(matches!(canceled.wait().await, Err(Error::Canceled)));
+    assert_eq!(canceled.attempt(), 0);
   });
 }
 

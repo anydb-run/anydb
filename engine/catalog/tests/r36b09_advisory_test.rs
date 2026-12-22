@@ -2,17 +2,19 @@
 //! `guard_key` cleanup after last holder leaves, and non-short-circuiting
 //! dual-mode renewal.
 
-use std::{error, time::Instant};
+use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, strinc, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, strinc};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, LeaseOwnerKind,
   LockMode, LockReq, advisory_lock_prefix, advisory_owner_raw,
 };
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockWaitPolicy, WriteCond, WriteItem,
+};
 use hio::MockRuntime;
-use hipstr::LocalHipStr;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -20,26 +22,167 @@ const TTL_MS: u64 = 30_000;
 const ORG_ID: u64 = 1;
 const DB_ID: u64 = 2;
 
+#[derive(Clone)]
+struct ClockStore {
+  inner: ScopedMemKvStore,
+  offset_ms: Rc<Cell<u64>>,
+}
+
+impl ClockStore {
+  fn new(inner: ScopedMemKvStore) -> Self {
+    Self {
+      inner,
+      offset_ms: Rc::new(Cell::new(0)),
+    }
+  }
+
+  fn advance_physical_ms(&self, delta_ms: u64) {
+    self.offset_ms.set(self.offset_ms.get().saturating_add(delta_ms));
+  }
+
+  fn shift_ts(&self, ts: HlcTs) -> HlcTs {
+    HlcTs::new(ts.physical_ms.saturating_add(self.offset_ms.get()), ts.logical)
+  }
+}
+
+struct ClockTxn<T: KvTxn> {
+  inner: T,
+  offset_ms: u64,
+}
+
+impl<T: KvTxn> KvTxn for ClockTxn<T> {
+  fn start_ts(&self) -> HlcTs {
+    HlcTs::new(
+      self.inner.start_ts().physical_ms.saturating_add(self.offset_ms),
+      self.inner.start_ts().logical,
+    )
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: anydb_kv_spi::LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    let mut res = self.inner.commit(deadline).await?;
+    res.commit_ts = HlcTs::new(
+      res.commit_ts.physical_ms.saturating_add(self.offset_ms),
+      res.commit_ts.logical,
+    );
+    Ok(res)
+  }
+
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for ClockStore {
+  type Txn = ClockTxn<<ScopedMemKvStore as KvStore>::Txn>;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    let ts = self.inner.write_batch(item_li, deadline).await?;
+    Ok(self.shift_ts(ts))
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(ClockTxn {
+      inner,
+      offset_ms: self.offset_ms.get(),
+    })
+  }
+}
+
 async fn scan_advisory_all(
-  client: &MockTiKvClient,
-  budget: TimeoutBudget,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Box<dyn error::Error>> {
+  client: &ClockStore,
+  _budget: TimeoutBudget,
+) -> Result<Vec<KvPair>, Box<dyn error::Error>> {
   let prefix = advisory_lock_prefix(ORG_ID, DB_ID);
   let end = strinc(&prefix).ok_or("advisory prefix has no successor")?;
-  let ts = client.tso().await?;
   let pair_li = client
-    .scan(ScanReq {
-      begin: prefix,
-      end,
-      ts,
-      limit: 100_000,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: false,
-      request_source: LocalHipStr::from("r36b09_test"),
-      budget,
-      now: Instant::now(),
-    })
+    .scan(&KeyRange::forward(prefix, end, 100_000), None, None)
     .await?;
   Ok(pair_li)
 }
@@ -48,9 +191,8 @@ async fn scan_advisory_all(
 fn acquire_recovers_self_expired_same_and_opposite_modes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let client = ClockStore::new(cluster.scoped_by_name("anydb")?);
     let catalog = Catalog::new(client.clone())?;
     let budget = TimeoutBudget::empty();
     let node_id = NodeId::new(1).ok_or("invalid node id")?;
@@ -71,18 +213,18 @@ fn acquire_recovers_self_expired_same_and_opposite_modes() -> TestResult {
         .await?
         .is_some()
     );
-    cluster.advance_physical_ms(TTL_MS + 1_000);
+    client.advance_physical_ms(TTL_MS + 1_000);
     let recovered = catalog
       .acquire_advisory_holder((ORG_ID, DB_ID), template, false, TTL_MS, budget)
       .await?;
     assert!(
       recovered.is_some(),
-      "self-expired same-mode holder must be overwritten via Assertion::Exist"
+      "self-expired same-mode holder must be overwritten via IfPresent"
     );
 
     // Let the exclusive row expire again, then acquire shared mode: the stale
     // opposite-mode row of the same owner must be removed atomically.
-    cluster.advance_physical_ms(TTL_MS + 1_000);
+    client.advance_physical_ms(TTL_MS + 1_000);
     let shared = catalog
       .acquire_advisory_holder((ORG_ID, DB_ID), template, true, TTL_MS, budget)
       .await?;
@@ -104,9 +246,8 @@ fn acquire_recovers_self_expired_same_and_opposite_modes() -> TestResult {
 fn guard_keys_removed_after_last_holder_releases() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let client = ClockStore::new(cluster.scoped_by_name("anydb")?);
     let catalog = Catalog::new(client.clone())?;
     let budget = TimeoutBudget::empty();
     let node_id = NodeId::new(2).ok_or("invalid node id")?;
@@ -152,9 +293,8 @@ fn guard_keys_removed_after_last_holder_releases() -> TestResult {
 fn renew_all_keeps_live_exclusive_when_shared_row_lost() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let client = ClockStore::new(cluster.scoped_by_name("anydb")?);
     let catalog = Catalog::new(client.clone())?;
     let budget = TimeoutBudget::empty();
     let node_id = NodeId::new(4).ok_or("invalid node id")?;
@@ -186,8 +326,8 @@ fn renew_all_keeps_live_exclusive_when_shared_row_lost() -> TestResult {
         .release_advisory_holder((ORG_ID, DB_ID, id), owner_id, true, budget)
         .await?
     );
-    let before_ms = tso_physical_ms(client.tso().await?);
-    cluster.advance_physical_ms(5_000);
+    let before_ms = client.begin(None).await?.start_ts().physical_ms;
+    client.advance_physical_ms(5_000);
 
     // renew_all must still renew the exclusive holder and keep tracking the key.
     mgr.renew_all(budget).await?;

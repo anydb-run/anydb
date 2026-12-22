@@ -3,7 +3,7 @@
 /// Default memory budget of one set operation.
 const SETOP_WORK_MEM: usize = 64 * 1024 * 1024;
 
-impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
+impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvStore> Compiler<D, P, L, B>
 where
   L: LeafBuilder<B>,
 {

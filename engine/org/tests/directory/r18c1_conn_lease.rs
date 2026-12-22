@@ -10,12 +10,13 @@ use std::{
 use anydb_base::{EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_engine_spi::EngineAuthSpi;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_org::{
   ConnLeaseScope, ConnLeaseSlice, ConnLeaseStore, Error as OrgError, LEASE_TTL_MS, LeaseReq,
-  OrgPlane, OrgSnapshot, TiKvOrgStore, conn_lease_key, worker_node_id,
+  OrgPlane, OrgSnapshot, OrgStore, conn_lease_key, worker_node_id,
 };
-use hio::{MockRuntime, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 use ihash::HashMap;
 
@@ -379,10 +380,9 @@ fn stop_releases_with_bounded_concurrency_and_isolates_errors() -> TestResult {
 fn heartbeat_bound_slice_rejects_expired_node_and_reclaims_on_crash() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster.clone(), codec.clone()))?;
-    let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
+    let store = OrgStore::new(cluster.scoped_by_name("anydb")?);
     let scope = ConnLeaseScope::Org {
       org_id: OrgId::new(7),
     };

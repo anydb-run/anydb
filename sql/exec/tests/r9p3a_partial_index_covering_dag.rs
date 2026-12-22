@@ -1,6 +1,5 @@
-//! Partial-index covering scans use the same DAG admission rule as plain
-//! index scans: local writes fall back to the local covering scan while clean
-//! snapshots still stream through the pushed DAG.
+//! Partial-index covering scans respect `WHERE` predicate membership across
+//! committed snapshots and uncommitted local mutations.
 
 use core::num::NonZeroU32;
 use std::{error, rc::Rc};
@@ -15,16 +14,16 @@ use anydb_catalog::{
 };
 use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_index::{Handle, IndexSpec, Row, compile_expr, encode_expr};
-use anydb_kv::{CoprClient, CoprValue};
-use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
+use anydb_index::{Handle, encode_expr};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   ir::CoveringScanPlan,
   opt::index::{CoveringCheck, build_covering_scan_plan},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -89,42 +88,8 @@ fn table_meta() -> TableMeta {
   }
 }
 
-fn partial_spec(meta: &TableMeta, index: &IndexMeta) -> Result<IndexSpec, Box<dyn error::Error>> {
-  let slot_col_li = meta.column_li.iter().map(|col| col.col_id).collect();
-  let pred = compile_expr(
-    index.pred_raw.as_deref().ok_or("missing predicate")?,
-    slot_col_li,
-  )?;
-  Ok(IndexSpec::from_meta(
-    meta.org_id,
-    meta.phys_table_id,
-    index,
-    Some(pred),
-    None,
-  )?)
-}
-
-fn copr_row(spec: &IndexSpec, id: i64, k: i64) -> Result<CoprRow, Box<dyn error::Error>> {
-  let idx_row = Row::new()
-    .with_field(ColId::new(1), OwnedDatum::Int8(id))
-    .with_field(ColId::new(2), OwnedDatum::Int8(k))
-    .with_field(ColId::new(3), OwnedDatum::Int8(1));
-  let entry = spec
-    .entry(&idx_row, &Handle::Int(id))?
-    .ok_or("missing entry")?;
-  Ok(CoprRow::new(
-    entry.key,
-    vec![CoprValue::Int(k), CoprValue::Int(id)],
-  ))
-}
-
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn begin(cluster: &MockKvCluster) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -144,8 +109,9 @@ fn covering_plan(
   .ok_or_else(|| "expected covering plan".into())
 }
 
-async fn collect_keys(exec: &mut PhysExec<MockTiKvClient>) -> ExecResult<Vec<i64>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+async fn collect_keys(exec: &mut PhysExec<ScopedMemKvStore>) -> ExecResult<Vec<i64>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     for row in chunk.row_iter() {
@@ -159,7 +125,7 @@ async fn collect_keys(exec: &mut PhysExec<MockTiKvClient>) -> ExecResult<Vec<i64
 
 fn insert_row(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   id: i64,
   k: i64,
   v: i64,
@@ -177,20 +143,18 @@ fn insert_row(
 }
 
 #[test]
-fn r9p3a_partial_covering_local_write_falls_back_to_local_scan() -> TestResult {
+fn r9p3a_partial_covering_local_write_merges_with_snapshot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let idx = meta.index_li[0].clone();
-    let spec = partial_spec(&meta, &idx)?;
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
 
     let mut writer = begin(&cluster).await?;
     insert_row(&store, &mut writer, 1, 1, 1)?;
     insert_row(&store, &mut writer, 2, 3, 1)?;
     writer.commit().await?;
-    cluster.seed_table(1024, vec![copr_row(&spec, 1, 1)?, copr_row(&spec, 2, 3)?]);
 
     let mut txn = begin(&cluster).await?;
     store
@@ -206,9 +170,8 @@ fn r9p3a_partial_covering_local_write_falls_back_to_local_scan() -> TestResult {
       .await?;
     assert!(store.delete(&mut txn, &Handle::Int(1)).await?);
     insert_row(&store, &mut txn, 4, 6, 1)?;
+    insert_row(&store, &mut txn, 5, 9, -1)?;
 
-    let codec = cluster.codec("anydb")?;
-    let copr = Rc::new(CoprClient::new(MockTiKvClient::new(cluster.clone(), codec)));
     let proj = vec![ColId::new(2)];
     let plan = covering_plan(&meta, &proj)?;
     let exec = IndexLookUpExec::from_index(
@@ -218,7 +181,6 @@ fn r9p3a_partial_covering_local_write_falls_back_to_local_scan() -> TestResult {
       proj,
       vec![SqlType::Int8],
     )?
-    .with_copr(copr)
     .with_covering(plan);
     let mut phys = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
     assert_eq!(collect_keys(&mut phys).await?, vec![4, 6]);
@@ -230,20 +192,19 @@ fn r9p3a_partial_covering_local_write_falls_back_to_local_scan() -> TestResult {
 }
 
 #[test]
-fn r9p3a_partial_covering_clean_snapshot_uses_dag() -> TestResult {
+fn r9p3a_partial_covering_clean_snapshot_filters_predicate() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let idx = meta.index_li[0].clone();
-    let spec = partial_spec(&meta, &idx)?;
-    // Seed only the pushed coprocessor table, never the KV snapshot, so a
-    // local-covering fallback would observe zero rows.
-    cluster.seed_table(1024, vec![copr_row(&spec, 1, 7)?]);
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let mut writer = begin(&cluster).await?;
+    insert_row(&store, &mut writer, 1, 7, 1)?;
+    insert_row(&store, &mut writer, 2, 8, -1)?;
+    writer.commit().await?;
 
     let txn = begin(&cluster).await?;
-    let codec = cluster.codec("anydb")?;
-    let copr = Rc::new(CoprClient::new(MockTiKvClient::new(cluster.clone(), codec)));
     let proj = vec![ColId::new(2)];
     let plan = covering_plan(&meta, &proj)?;
     let exec = IndexLookUpExec::from_index(
@@ -253,7 +214,6 @@ fn r9p3a_partial_covering_clean_snapshot_uses_dag() -> TestResult {
       proj,
       vec![SqlType::Int8],
     )?
-    .with_copr(copr)
     .with_covering(plan);
     let mut phys = PhysExec::Scan(Box::new(ScanExec::IndexLookUp(exec)));
     assert_eq!(collect_keys(&mut phys).await?, vec![7]);

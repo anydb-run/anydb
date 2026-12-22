@@ -4,9 +4,10 @@ mod support;
 
 use std::time::Duration;
 
-use anydb::QueryOutcome;
+use anydb_pg_engine::QueryOutcome;
 use anydb_verify_e2e::{TestResult, VerifyError, mock_runtime};
-use hio::{join, time::sleep};
+use hio::join;
+use hio_exec::sleep;
 use support::{NodeSet, exec, on_test_stack, scalar};
 
 /// Renders every cell of the first row.

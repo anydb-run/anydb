@@ -2,7 +2,6 @@
 
 use std::{future::Future, rc::Rc};
 
-use anydb_cluster_hash::{NodeId, ShardId};
 use anydb_kv_shard::{ShardErr, ShardMgr};
 use anydb_obj_api::{Epoch, ObjStore};
 use hio_quic_plain::{PlainEndpoint, PlainStream};
@@ -11,6 +10,7 @@ use hio_rpc::{
   write_frame,
 };
 use hio_trait::UdpDriver;
+use memento_hash::{NodeId, ShardId};
 
 use crate::proto::{
   KvAck, KvDeleteReq, KvGetReq, KvGetResp, KvPutReq, KvRpcErr, KvScanItem, KvScanReq, KvScanResp,

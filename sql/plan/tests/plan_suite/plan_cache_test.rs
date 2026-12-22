@@ -7,7 +7,7 @@ use anydb_expr::ExprNode;
 use anydb_plan::{
   ParamInfo, PlanCache, PlanId, PlanIr, PlanKey, PlanNode, PlanScope, ScanNode, Slot,
   normalize_sql, normalize_sql_key,
-  opt::{SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{SplitterCtx, ScanPushdown, PushdownSplitter},
   plan_cache::plan_ir_heap_bytes,
   shared_plan_cache,
 };
@@ -392,11 +392,11 @@ fn splitter_pushes_down_parameterized_limit() {
     param_value_li: vec![OwnedDatum::Int8(10)],
     ..SplitterCtx::default()
   };
-  let pushed = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx)
+  let pushed = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx)
     .split(plan.root())
     .expect("split parameterized limit");
   assert!(
-    pushed.has_exec(|exec| matches!(exec, TiKvExec::Limit { limit: 10, .. })),
+    pushed.has_exec(|exec| matches!(exec, ScanPushdown::Limit { limit: 10, .. })),
     "LIMIT $1 with bound parameter 10 must push down to TiKV"
   );
 }

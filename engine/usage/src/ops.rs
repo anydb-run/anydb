@@ -1,21 +1,20 @@
 //! O(1) summary reads, lazy monthly queries and atomic lifecycle primitives.
 
-use std::time::Instant;
-
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, UserId};
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
+use anydb_catalog::CatalogMutation;
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_tuple::KeyBuf;
 use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use crate::{
-  Result, TiKvUsageStore, UsageTarget,
+  KvUsageStore, Result, UsageTarget,
   cancel::ensure_live,
   key::{db_summary_key, month_end_hour, month_of_hour, org_summary_key, user_summary_key},
+  kv::{budget_deadline, map_kv_err},
   summary::{
     DbSummary, MonthSummary, OrgSpaceSummary, UserSpaceSummary, month_chain, settle_idle_month,
   },
-  tikv::REQUEST_SOURCE,
 };
 
 mod lifecycle;
@@ -33,44 +32,65 @@ pub struct UsageCtx<'a> {
   pub abort: &'a AbortToken,
 }
 
-async fn read_one<B: KvClient + Clone + 'static>(
+async fn read_one<B: KvStore>(
   backend: &B,
   key: &[u8],
-  ts: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<Vec<u8>>> {
-  let value_li = backend
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(REQUEST_SOURCE.into()),
-    })
-    .await?;
-  Ok(value_li.into_iter().next().flatten())
+  let deadline = budget_deadline(budget)?;
+  backend
+    .get(key, None, deadline)
+    .await
+    .map_err(|err| map_kv_err(err, budget))
 }
 
-pub(crate) async fn read_many<B: KvClient + Clone + 'static>(
+async fn read_many<B: KvStore>(
   backend: &B,
   key_li: &[Vec<u8>],
-  ts: u64,
   budget: TimeoutBudget,
 ) -> Result<HashMap<Vec<u8>, Option<Vec<u8>>>> {
   if key_li.is_empty() {
     return Ok(HashMap::default());
   }
+  let deadline = budget_deadline(budget)?;
+  let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
   let value_li = backend
-    .get(GetReq {
-      key_li: key_li.to_vec(),
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(REQUEST_SOURCE.into()),
-    })
-    .await?;
+    .batch_get(&ref_li, None, deadline)
+    .await
+    .map_err(|err| map_kv_err(err, budget))?;
+  let mut out = HashMap::default();
+  for (key, value) in key_li.iter().cloned().zip(value_li) {
+    out.insert(key, value);
+  }
+  Ok(out)
+}
+
+pub(crate) async fn read_one_txn<T: KvTxn>(
+  txn: &T,
+  key: &[u8],
+  budget: TimeoutBudget,
+) -> Result<Option<Vec<u8>>> {
+  let deadline = budget_deadline(budget)?;
+  txn
+    .get(key, deadline)
+    .await
+    .map_err(|err| map_kv_err(err, budget))
+}
+
+pub(crate) async fn read_many_txn<T: KvTxn>(
+  txn: &T,
+  key_li: &[Vec<u8>],
+  budget: TimeoutBudget,
+) -> Result<HashMap<Vec<u8>, Option<Vec<u8>>>> {
+  if key_li.is_empty() {
+    return Ok(HashMap::default());
+  }
+  let deadline = budget_deadline(budget)?;
+  let ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+  let value_li = txn
+    .batch_get(&ref_li, deadline)
+    .await
+    .map_err(|err| map_kv_err(err, budget))?;
   let mut out = HashMap::default();
   for (key, value) in key_li.iter().cloned().zip(value_li) {
     out.insert(key, value);
@@ -97,7 +117,6 @@ fn decode_month(value: Option<&Option<Vec<u8>>>) -> Result<Option<MonthSummary>>
 
 #[derive(Debug, Clone, Copy)]
 struct MonthSettleWindow {
-  ts: u64,
   budget: TimeoutBudget,
   space_as_of: u64,
   at_hour: u64,
@@ -105,15 +124,15 @@ struct MonthSettleWindow {
 }
 
 /// Seals every idle month before changing one space's `total_byte()`.
-async fn settle_space_months<B: KvClient + Clone + 'static>(
-  backend: &B,
+async fn settle_space_months<T: KvTxn>(
+  txn: &T,
   window: MonthSettleWindow,
   key_fn: impl Fn(u32) -> KeyBuf,
-  mutation_li: &mut Vec<MutationEntry>,
+  mutation_li: &mut Vec<CatalogMutation>,
 ) -> Result<()> {
   let months = month_chain(window.space_as_of, window.at_hour);
   let key_li: Vec<Vec<u8>> = months.iter().map(|month| key_fn(*month).to_vec()).collect();
-  let fetched = read_many(backend, &key_li, window.ts, window.budget).await?;
+  let fetched = read_many_txn(txn, &key_li, window.budget).await?;
   let target_month = month_of_hour(window.at_hour);
   let floor_hour = window.space_as_of.min(window.at_hour);
   for month in months {
@@ -125,12 +144,12 @@ async fn settle_space_months<B: KvClient + Clone + 'static>(
       month_end_hour(month)
     };
     let summary = settle_idle_month(existing, month, floor_hour, until_hour, window.old_total)?;
-    mutation_li.push(MutationEntry::put(key.as_slice(), &summary.encode()));
+    mutation_li.push(CatalogMutation::put(key.as_slice(), &summary.encode()));
   }
   Ok(())
 }
 
-impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
+impl<B: KvStore + 'static> KvUsageStore<B> {
   /// Reads one raw database summary, including retired tombstones.
   async fn read_db_summary_raw(
     &self,
@@ -142,9 +161,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   ) -> Result<Option<DbSummary>> {
     ensure_live(budget, abort)?;
     let backend = self.client(target)?;
-    let ts = backend.tso().await?;
     let key = db_summary_key(org_id.get(), db_id.get());
-    read_one(backend, key.as_slice(), ts, budget)
+    read_one(backend, key.as_slice(), budget)
       .await?
       .map(|raw| DbSummary::decode(&raw))
       .transpose()
@@ -187,9 +205,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   ) -> Result<Option<UserSpaceSummary>> {
     ensure_live(budget, abort)?;
     let backend = self.client(target)?;
-    let ts = backend.tso().await?;
     let key = user_summary_key(org_id.get(), user_id.get(), 0);
-    read_one(backend, key.as_slice(), ts, budget)
+    read_one(backend, key.as_slice(), budget)
       .await?
       .map(|raw| UserSpaceSummary::decode(&raw))
       .transpose()
@@ -209,9 +226,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   ) -> Result<Option<OrgSpaceSummary>> {
     ensure_live(budget, abort)?;
     let backend = self.client(target)?;
-    let ts = backend.tso().await?;
     let key = org_summary_key(org_id.get(), 0);
-    read_one(backend, key.as_slice(), ts, budget)
+    read_one(backend, key.as_slice(), budget)
       .await?
       .map(|raw| OrgSpaceSummary::decode(&raw))
       .transpose()
@@ -237,16 +253,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     } = ctx;
     ensure_live(budget, abort)?;
     let backend = self.client(target)?;
-    let ts = backend.tso().await?;
     let space_key = user_summary_key(org_id.get(), user_id.get(), 0);
     let month_key = user_summary_key(org_id.get(), user_id.get(), month);
-    let value_li = read_many(
-      backend,
-      &[space_key.to_vec(), month_key.to_vec()],
-      ts,
-      budget,
-    )
-    .await?;
+    let value_li = read_many(backend, &[space_key.to_vec(), month_key.to_vec()], budget).await?;
     let Some(raw) = value_li
       .get(month_key.as_slice())
       .and_then(Option::as_deref)
@@ -282,16 +291,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     } = ctx;
     ensure_live(budget, abort)?;
     let backend = self.client(target)?;
-    let ts = backend.tso().await?;
     let space_key = org_summary_key(org_id.get(), 0);
     let month_key = org_summary_key(org_id.get(), month);
-    let value_li = read_many(
-      backend,
-      &[space_key.to_vec(), month_key.to_vec()],
-      ts,
-      budget,
-    )
-    .await?;
+    let value_li = read_many(backend, &[space_key.to_vec(), month_key.to_vec()], budget).await?;
     let Some(raw) = value_li
       .get(month_key.as_slice())
       .and_then(Option::as_deref)

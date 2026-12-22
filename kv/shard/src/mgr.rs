@@ -3,12 +3,12 @@
 use std::cell::RefCell;
 
 use anydb_cache_hybrid::HybridCache;
-use anydb_cluster_hash::{NodeId, ShardId};
 use anydb_cluster_topo::{OverrideReason, OwnerOverride, TopoOp};
 use anydb_kv_format::DEFAULT_BLOCK_SIZE;
 use anydb_kv_lsm::{LsmCfg, LsmEngine, LsmErr};
 use anydb_obj_api::{Epoch, ObjStore};
 use ihash::{HashMap, HashMapExt};
+use memento_hash::{NodeId, ShardId};
 
 use crate::{
   error::{ShardErr, ShardResult},
@@ -81,7 +81,7 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
       obj,
       cache,
       held_map: RefCell::new(HashMap::new()),
-      hot: RefCell::new(HotTracker::new(hot_cfg)),
+      hot: RefCell::new(HotTracker::try_new(hot_cfg)?),
     })
   }
 
@@ -186,9 +186,9 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
     epoch: Epoch,
     now_ms: u64,
   ) -> Option<SplitPlan> {
-    let hottest = self.hot.borrow().detect_hot_li(now_ms).into_iter().next()?;
+    let prefix = self.hot.borrow().hottest(now_ms)?.to_vec();
     let topo_op = TopoOp::SetPrefixOverride {
-      prefix: hottest.prefix.clone(),
+      prefix: prefix.clone(),
       entry: OwnerOverride {
         owner: new_owner,
         epoch,
@@ -199,7 +199,7 @@ impl<O: ObjStore + Clone> ShardMgr<O> {
     Some(SplitPlan {
       source_shard,
       target_shard,
-      prefix: hottest.prefix,
+      prefix,
       new_owner,
       topo_op,
     })

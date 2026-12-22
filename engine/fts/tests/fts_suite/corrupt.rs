@@ -3,19 +3,19 @@
 use anydb_base::TimeoutBudget;
 use anydb_fts::{
   Error as GinError,
-  gin::{GinStore, ShardedGin, TiKvGinStore},
+  gin::{GinStore, ShardedGin, KvGinStore},
 };
 use anydb_fts_core::TsQuery;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::{TestError, allocator, begin, gin, handle, write};
 
 /// Commits one raw key/value pair outside the GIN writer.
-async fn put_key(cluster: &MockCluster, key: Vec<u8>, value: Vec<u8>) -> Result<(), TestError> {
+async fn put_key(cluster: &MockKvCluster, key: Vec<u8>, value: Vec<u8>) -> Result<(), TestError> {
   let mut txn = begin(cluster).await?;
   {
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     store.put(&key, &value, TimeoutBudget::empty()).await?;
   }
   txn.commit().await?;
@@ -34,12 +34,12 @@ fn corrupt_delta_key(gin: &ShardedGin) -> Vec<u8> {
 fn lexeme_query_rejects_a_corrupt_delta_key() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = gin(41)?;
     let key = corrupt_delta_key(&gin);
     put_key(&cluster, key, vec![1]).await?;
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .lexeme_doc_set(&mut store, "alpha", TimeoutBudget::empty())
       .await
@@ -54,12 +54,12 @@ fn lexeme_query_rejects_a_corrupt_delta_key() -> Result<(), TestError> {
 fn lexeme_query_rejects_a_corrupt_chunk_key() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = gin(42)?;
     let key = gin.key().chunk_lexeme_prefix("alpha");
     put_key(&cluster, key, Vec::new()).await?;
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .lexeme_doc_set(&mut store, "alpha", TimeoutBudget::empty())
       .await
@@ -74,12 +74,12 @@ fn lexeme_query_rejects_a_corrupt_chunk_key() -> Result<(), TestError> {
 fn prefix_query_rejects_a_corrupt_delta_key() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = gin(43)?;
     let key = corrupt_delta_key(&gin);
     put_key(&cluster, key, vec![1]).await?;
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .prefix_doc_set(&mut store, "a", TimeoutBudget::empty())
       .await
@@ -94,13 +94,13 @@ fn prefix_query_rejects_a_corrupt_delta_key() -> Result<(), TestError> {
 fn document_scan_rejects_a_corrupt_handle_key() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = gin(44)?;
     let mut key = gin.key().doc_prefix();
     key.extend_from_slice(&[1, 2, 3]);
     put_key(&cluster, key, Vec::new()).await?;
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .all_doc_set(&mut store, TimeoutBudget::empty())
       .await
@@ -115,12 +115,12 @@ fn document_scan_rejects_a_corrupt_handle_key() -> Result<(), TestError> {
 fn handle_resolution_rejects_a_missing_document_row() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = gin(45)?;
     let alloc = allocator(&cluster)?;
     let doc = {
       let mut txn = begin(&cluster).await?;
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let doc = gin
         .insert_text(&mut store, &alloc, write(), &handle(1), "alpha")
         .await?;
@@ -133,7 +133,7 @@ fn handle_resolution_rejects_a_missing_document_row() -> Result<(), TestError> {
     };
     assert_eq!(doc, 1);
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .search_handle_li(
         &mut store,
@@ -152,12 +152,12 @@ fn handle_resolution_rejects_a_missing_document_row() -> Result<(), TestError> {
 fn compaction_keeps_a_corrupt_delta_row_and_reports_it() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = gin(46)?;
     let key = corrupt_delta_key(&gin);
     put_key(&cluster, key.clone(), vec![1]).await?;
     let mut txn = begin(&cluster).await?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let err = gin
       .compact_page_li(&mut store, u64::MAX, 4, None, TimeoutBudget::empty())
       .await

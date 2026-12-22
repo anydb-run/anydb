@@ -12,12 +12,13 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb::EngineCtx;
 use anydb_base::TimeoutBudget;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_net::Shutdown;
-use anydb_org::{OrgMetaRecorder, TiKvOrgStore};
-use hio::{Either, select, time::sleep, try_spawn_local_in};
+use anydb_org::{OrgMetaRecorder, OrgStore};
+use anydb_pg_engine::EngineCtx;
+use hio::{Either, select, try_spawn_local_in};
+use hio_exec::sleep;
 
 use super::sched::BACKGROUND_GROUP;
 
@@ -59,9 +60,9 @@ impl Drop for ActiveGuard {
 ///
 /// A module listener and the PostgreSQL worker startup both call this hook;
 /// the second call on the same thread is a no-op while a task is active.
-pub fn spawn_org_destroy_resume_task<B, R>(store: TiKvOrgStore<B, R>, stop: &Shutdown)
+pub fn spawn_org_destroy_resume_task<B, R>(store: OrgStore<B, R>, stop: &Shutdown)
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   R: OrgMetaRecorder + 'static,
 {
   let claimed = RESUME_ACTIVE.with(|active| {
@@ -97,12 +98,11 @@ where
 /// durable org-destroy and database-retire recovery here gives all engines a
 /// single lease-holder driver without exposing thread-local hooks to Infra.
 pub fn spawn_gc_recovery_task<B, R>(
-  store: TiKvOrgStore<B, R>,
+  store: OrgStore<B, R>,
   engine: Rc<EngineCtx<B>>,
   stop: &Shutdown,
-)
-where
-  B: KvClient,
+) where
+  B: KvStore + Clone + 'static,
   R: OrgMetaRecorder + 'static,
 {
   let stop = stop.clone();
@@ -114,9 +114,9 @@ where
 }
 
 /// Drives recovery only while this compute node owns the live GC lease.
-async fn gc_recovery_loop<B, R>(store: TiKvOrgStore<B, R>, engine: Rc<EngineCtx<B>>, stop: &Shutdown)
+async fn gc_recovery_loop<B, R>(store: OrgStore<B, R>, engine: Rc<EngineCtx<B>>, stop: &Shutdown)
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   R: OrgMetaRecorder,
 {
   let mut idle = GC_RECOVERY_IDLE_MIN;
@@ -179,9 +179,9 @@ fn recovery_budget() -> TimeoutBudget {
 
 /// Runs cursor-paged org-destroy and database-retire recovery with fresh
 /// budgets per family, page and task.
-async fn recover_pending_org_and_db<B, R>(store: &TiKvOrgStore<B, R>, stop: &Shutdown) -> bool
+async fn recover_pending_org_and_db<B, R>(store: &OrgStore<B, R>, stop: &Shutdown) -> bool
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   R: OrgMetaRecorder,
 {
   let mut found = false;
@@ -264,12 +264,12 @@ where
 /// The loop logs the number of pending tasks on both progress and failure so
 /// operators can distinguish an offline engine from a completed recovery.
 pub async fn resume_org_destroy_loop<B, R>(
-  store: TiKvOrgStore<B, R>,
+  store: OrgStore<B, R>,
   stop: &Shutdown,
   backoff_min: Duration,
   backoff_max: Duration,
 ) where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   R: OrgMetaRecorder,
 {
   let mut backoff = backoff_min;

@@ -2,8 +2,8 @@ use core::cell::Cell;
 use std::borrow::Cow;
 
 use anydb_catalog::GeneratedKind;
-use anydb_plan::ir::CopyConfig;
-pub use anydb_plan::ir::CopyFormat;
+use anydb_plan::ir::{CopyConfig, CopyFormat};
+use record_boundary::Scanner;
 
 /// Result of one `COPY FROM` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl CopyCfg {
 /// Format parsing lives in [`CopyParser`] and row execution delegates to the
 /// shared [`InsertExec`] path, so defaults, generated columns, constraints
 /// and unique probes have one implementation for `COPY` and `INSERT`.
-pub struct CopyFromExec<B: KvClient = TiKvClient> {
+pub struct CopyFromExec<B: KvStore> {
   store: TableStore,
   txn: Rc<Mutex<SqlTxn<B>>>,
   cfg: CopyCfg,
@@ -56,7 +56,7 @@ pub struct CopyFromExec<B: KvClient = TiKvClient> {
   assertion_pending: Cell<bool>,
 }
 
-impl<B: KvClient> CopyFromExec<B> {
+impl<B: KvStore> CopyFromExec<B> {
   /// Creates a `COPY FROM` executor.
   pub fn new(
     store: TableStore,
@@ -291,6 +291,7 @@ pub struct CopyParser<'a> {
   config: Cow<'a, CopyConfig>,
   col_ty: Cow<'a, [SqlType]>,
   header_done: bool,
+  ended: bool,
   force_null_flag_li: Vec<bool>,
   force_not_null_flag_li: Vec<bool>,
 }
@@ -325,6 +326,7 @@ impl<'a> CopyParser<'a> {
       config,
       col_ty,
       header_done: false,
+      ended: false,
       force_null_flag_li,
       force_not_null_flag_li,
     }
@@ -334,6 +336,11 @@ impl<'a> CopyParser<'a> {
   #[inline]
   pub fn format(&self) -> CopyFormat {
     self.config.format
+  }
+
+  /// Whether a standalone backslash-dot record ended this stream.
+  pub const fn ended(&self) -> bool {
+    self.ended
   }
 
   /// Target column types in input order.
@@ -363,6 +370,10 @@ impl<'a> CopyParser<'a> {
   }
 
   fn step(&mut self, cursor: &mut CopyCursor<'_>, final_chunk: bool) -> Result<Option<DataRow>> {
+    if self.ended {
+      cursor.pos = cursor.data.len();
+      return Ok(None);
+    }
     loop {
       while cursor.data.get(cursor.pos) == Some(&b'\n') {
         cursor.pos += 1;
@@ -374,15 +385,19 @@ impl<'a> CopyParser<'a> {
       let ends_stream = match rest.get(2) {
         None => final_chunk,
         Some(b'\n') => true,
-        Some(b'\r') => final_chunk || rest.get(3) == Some(&b'\n'),
+        Some(b'\r') => rest.get(3) == Some(&b'\n') || (final_chunk && rest.len() == 3),
         _ => false,
       };
       if rest.starts_with(b"\\.") && ends_stream {
         // `\.` on its own line terminates the stream.
+        self.ended = true;
         cursor.pos = cursor.data.len();
         return Ok(None);
       }
-      if !final_chunk && !self.has_record_end(cursor) {
+      if !final_chunk
+        && Self::record_scanner(&self.config)
+          .is_some_and(|mut scanner| scanner.feed(rest).is_none())
+      {
         return Ok(None);
       }
       let field_li = match self.config.format {
@@ -415,48 +430,13 @@ impl<'a> CopyParser<'a> {
     }
   }
 
-  /// Whether the unchecked tail contains an unquoted record terminator.
-  fn has_record_end(&self, cursor: &CopyCursor<'_>) -> bool {
-    if self.config.format == CopyFormat::Text {
-      return cursor.data[cursor.pos..].contains(&b'\n');
+  /// Construct a scanner for text or CSV. Binary COPY uses length-prefixed fields.
+  pub fn record_scanner(config: &CopyConfig) -> Option<Scanner> {
+    match config.format {
+      CopyFormat::Text => Some(Scanner::text(b'\\')),
+      CopyFormat::Csv => Some(Scanner::csv(config.delimiter, config.quote, config.escape)),
+      CopyFormat::Binary => None,
     }
-    let delimiter = self.config.delimiter;
-    let quote = self.config.quote;
-    let escape = self.config.escape;
-    let mut quoted = false;
-    let mut field_empty = true;
-    let mut was_quoted = false;
-    let mut idx = cursor.pos;
-    while let Some(&byte) = cursor.data.get(idx) {
-      if quoted {
-        if byte == escape && escape != quote {
-          if matches!(cursor.data.get(idx + 1), Some(&next) if next == quote || next == escape) {
-            idx += 1;
-          }
-        } else if byte == quote {
-          if escape == quote && cursor.data.get(idx + 1) == Some(&quote) {
-            idx += 1;
-          } else {
-            quoted = false;
-          }
-        }
-      } else {
-        match byte {
-          value if value == quote && field_empty && !was_quoted => {
-            quoted = true;
-            was_quoted = true;
-          }
-          b'\n' => return true,
-          value if value == delimiter => {
-            field_empty = true;
-            was_quoted = false;
-          }
-          _ => field_empty = false,
-        }
-      }
-      idx += 1;
-    }
-    false
   }
 
   fn text_row(&self, cursor: &mut CopyCursor<'_>) -> Result<Vec<CopyField>> {

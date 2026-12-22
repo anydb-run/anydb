@@ -6,6 +6,7 @@ use std::{
   process,
   time::{SystemTime, UNIX_EPOCH},
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{OwnedDatum, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget};
 use anydb_exec::{
@@ -43,13 +44,13 @@ impl Drop for TempDir {
   }
 }
 
-fn value_exec(schema: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec> {
+fn value_exec(schema: Vec<SqlType>, row_li: Vec<DataRow>) -> Box<PhysExec<ScopedMemKvStore>> {
   Box::new(PhysExec::Values(ValuesExec::new(schema, row_li)))
 }
 
 async fn collect(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Error> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -124,7 +125,7 @@ fn window_partition_spill_matches_in_memory() -> TestResult {
       SqlType::Int8,
     ];
 
-    let mut mem_ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(16 * 1024 * 1024);
+    let mut mem_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(16 * 1024 * 1024);
     let mut mem_exec = PhysExec::Window(Box::new(WindowExec::new(
       value_exec(schema.clone(), row_li.clone()),
       spec_li.clone(),
@@ -134,8 +135,8 @@ fn window_partition_spill_matches_in_memory() -> TestResult {
     let expected = collect(&mut mem_exec, &mut mem_ctx).await?;
     assert_eq!(expected.len(), 480);
 
-    let tracker = ExecContext::<PgDialect, NoSysView>::fresh_query_tracker(16 * 1024);
-    let mut spill_ctx = ExecContext::new(TimeoutBudget::empty())
+    let tracker = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::fresh_query_tracker(16 * 1024);
+    let mut spill_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(4 * 1024)
       .with_spill_dir(dir.0.clone())
       .with_query_tracker(tracker.clone());
@@ -177,8 +178,8 @@ fn window_single_oversized_partition_reports_53200() -> TestResult {
       frame: None,
       filter: None,
     };
-    let tracker = ExecContext::<PgDialect, NoSysView>::fresh_query_tracker(1_024);
-    let mut ctx = ExecContext::new(TimeoutBudget::empty())
+    let tracker = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::fresh_query_tracker(1_024);
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
       .with_work_mem(1_024)
       .with_spill_dir(dir.0.clone())
       .with_query_tracker(tracker.clone());
@@ -241,7 +242,7 @@ fn setop_spill_matches_in_memory_all_modes() -> TestResult {
       (SetOpKind::Except, true),
     ];
     for (kind, all) in case_li {
-      let mut mem_ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(16 * 1024 * 1024);
+      let mut mem_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty()).with_work_mem(16 * 1024 * 1024);
       let mut mem_exec = PhysExec::SetOp(Box::new(SetOpExec::new(
         value_exec(schema.clone(), left_li.clone()),
         value_exec(schema.clone(), right_li.clone()),
@@ -251,8 +252,8 @@ fn setop_spill_matches_in_memory_all_modes() -> TestResult {
       )));
       let expected = collect(&mut mem_exec, &mut mem_ctx).await?;
 
-      let tracker = ExecContext::<PgDialect, NoSysView>::fresh_query_tracker(32 * 1024);
-      let mut spill_ctx = ExecContext::new(TimeoutBudget::empty())
+      let tracker = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::fresh_query_tracker(32 * 1024);
+      let mut spill_ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
         .with_work_mem(1_024)
         .with_spill_dir(dir.0.clone())
         .with_query_tracker(tracker.clone());

@@ -41,7 +41,7 @@ fn assert_local_filter(plan: &PlanIr, hint: ColumnHint) -> Result<(), Error> {
       ..SplitterCtx::default()
     },
   )?;
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. })));
   Ok(())
 }
@@ -169,7 +169,7 @@ fn r9p5a_safe_widening_and_literals_still_push() -> Result<(), Error> {
       ..SplitterCtx::default()
     },
   )?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
 
   // Comparing an integer column with a finite float literal stays exact.
   let mut plan = PlanIr::new();
@@ -193,7 +193,7 @@ fn r9p5a_safe_widening_and_literals_still_push() -> Result<(), Error> {
       ..SplitterCtx::default()
     },
   )?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
 
   // Rendering an integer as text is total and keeps pushing.
   let text_cast = cast_predicate(
@@ -209,7 +209,7 @@ fn r9p5a_safe_widening_and_literals_still_push() -> Result<(), Error> {
       ..SplitterCtx::default()
     },
   )?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })));
   Ok(())
 }
 
@@ -319,7 +319,7 @@ fn r10p2_topn_rejects_filter_above_projection_and_ambiguous_sorts() -> Result<()
   };
   let split = split_plan(&projection_sort_limit_plan("plain", false)?, ctx())?;
   assert!(
-    !split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })),
+    !split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })),
     "filter above projection must keep top-N local: {:?}",
     split.exec_li
   );
@@ -328,14 +328,14 @@ fn r10p2_topn_rejects_filter_above_projection_and_ambiguous_sorts() -> Result<()
 
   let composite = split_plan(&projection_sort_limit_plan("composite", false)?, ctx())?;
   assert!(
-    !composite.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })),
+    !composite.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })),
     "composite projected sort key must stay local: {:?}",
     composite.exec_li
   );
 
   let multi = split_plan(&projection_sort_limit_plan("plain", true)?, ctx())?;
   assert!(
-    !multi.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })),
+    !multi.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })),
     "multi-layer projection must stay local: {:?}",
     multi.exec_li
   );
@@ -414,7 +414,7 @@ fn r10p2_project_over_window_does_not_trigger_partition_top_n() -> Result<(), Er
     },
   )?;
   assert!(
-    !split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })),
+    !split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })),
     "projection over window must not trigger partition top-N: {:?}",
     split.exec_li
   );
@@ -451,7 +451,7 @@ fn r10p2_float_and_locale_sort_keys_stay_local() -> Result<(), Error> {
       ..SplitterCtx::default()
     },
   )?;
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })));
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::Sort)));
 
   let mut plan = PlanIr::new();
@@ -483,7 +483,7 @@ fn r10p2_float_and_locale_sort_keys_stay_local() -> Result<(), Error> {
       ..SplitterCtx::default()
     },
   )?;
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. })));
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::TopN { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::Sort)));
   Ok(())
 }

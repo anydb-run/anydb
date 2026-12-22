@@ -2,12 +2,12 @@
 //!
 //! The crate owns the pieces that do not depend on a wire protocol: the five
 //! API v2 keyspace views, the catalog, the org and usage stores, the
-//! cross-core invalidation feed, PD safe points, catalog GC and the shared
+//! cross-core invalidation feed, GC safe points and barriers, and the shared
 //! configuration and metric types. Protocol crates layer their sessions and SQL
 //! stacks on top of these handles.
 //!
 //! ```text
-//! engine/catalog, engine/org, engine/usage, engine/cdc, kv/tikv
+//! engine/catalog, engine/org, engine/usage, engine/cdc, kv/spi
 //!             |
 //!       anydb_runtime  -- one CoreClusterRuntime per core
 //!             |
@@ -21,12 +21,11 @@ pub mod runtime;
 
 pub use config::{
   AnyDbConfig, BackoffCfg, DEFAULT_RESOURCE_GROUP_EXTERNAL, DEFAULT_RESOURCE_GROUP_INTERNAL,
-  GrpcCompression, GrpcCompressionCfg, ResourceGroupPolicy, RetryCfg, TlsPolicy, TrafficClass,
-  ValidatedConfig,
+  ResourceGroupPolicy, RetryCfg, TlsPolicy, TrafficClass, ValidatedConfig,
 };
 pub use error::{Error, Result};
 pub use metric::RuntimeMetric;
 pub use runtime::{
-  CdcFeedSpi, CdcOpen, ClusterRuntimeOf, CoreClusterRuntime, CoreKeyspaceSet, KeyspaceSetOf,
+  BackgroundCdcFeed, CdcFeedSpi, CdcOpen, CoreClusterRuntime, CoreKeyspaceSet, CoreOrgPlane,
   RuntimeCdcFeed, SafePointRegistration,
 };

@@ -5,57 +5,38 @@
 //! takeover, that same worker is fenced on the bumped epoch by the CAS of the
 //! same transaction that carries its write.
 
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use core::cell::RefCell;
+use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, ColId, IndexId, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{ColId, IndexId, LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{
-  DdlLease, FIRST_USER_OID, IndexMeta, IndexState, SYS_DDL_JOB, commit_mutation_li,
-  ddl_shard_lease_key,
+  CatalogMutation, DdlLease, FIRST_USER_OID, IndexMeta, IndexState, SYS_DDL_JOB,
+  commit_mutation_li, ddl_shard_lease_key,
 };
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlKind, DdlQueue,
   Error as DdlError, load_table, shard_of,
 };
 use anydb_index::Handle;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult,
-  MutationEntry, ReadMode, Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::TableStore;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 use super::common::{
-  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, backend, begin, call, pd_req, row_a,
-  row_n, seed_parent, table_meta,
+  DB_ID, RecordingSafePoint, SCHEMA_ID, TestCluster, TestResult, TestStore, TestTxn, abort_token,
+  backend, begin, call, row_a, row_n, safe_point_req, seed_parent, table_meta,
 };
 
 const OWNER_A: [u8; 16] = [7; 16];
 const OWNER_B: [u8; 16] = [8; 16];
-const REQUEST_SOURCE: &str = "internal_ddl";
 
-async fn read_lease(backend: &MockTiKvClient, shard: u16) -> Result<Option<DdlLease>, String> {
-  let ts = backend.tso().await.map_err(|err| err.to_string())?;
+async fn read_lease(backend: &TestStore, shard: u16) -> Result<Option<DdlLease>, String> {
   let raw = backend
-    .get(GetReq {
-      key_li: vec![ddl_shard_lease_key(shard)],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
+    .get(&ddl_shard_lease_key(shard), None, None)
     .await
-    .map_err(|err| err.to_string())?
-    .into_iter()
-    .next()
-    .flatten();
+    .map_err(|err| err.to_string())?;
   raw
     .as_deref()
     .map(DdlLease::decode)
@@ -64,7 +45,7 @@ async fn read_lease(backend: &MockTiKvClient, shard: u16) -> Result<Option<DdlLe
 }
 
 /// Moves the durable row past its expiry without any takeover.
-async fn expire(backend: &MockTiKvClient, shard: u16) -> Result<(), String> {
+async fn expire(backend: &TestStore, shard: u16) -> Result<(), String> {
   let mut lease = read_lease(backend, shard)
     .await?
     .ok_or_else(|| String::from("shard lease row is missing"))?;
@@ -72,10 +53,8 @@ async fn expire(backend: &MockTiKvClient, shard: u16) -> Result<(), String> {
   let key = ddl_shard_lease_key(shard);
   commit_mutation_li(
     backend,
-    vec![MutationEntry::put(&key, &lease.encode())],
-    &key,
+    vec![CatalogMutation::put(&key, &lease.encode())],
     TimeoutBudget::empty(),
-    REQUEST_SOURCE,
   )
   .await
   .map(|_| ())
@@ -88,7 +67,7 @@ async fn expire(backend: &MockTiKvClient, shard: u16) -> Result<(), String> {
 /// lease-fenced batch can only fail on the storage CAS.
 #[derive(Clone)]
 struct StealBackend {
-  inner: MockTiKvClient,
+  inner: TestStore,
   state: Rc<RefCell<StealState>>,
   table: (u64, u64, u64),
 }
@@ -100,7 +79,7 @@ struct StealState {
 }
 
 impl StealBackend {
-  fn new(inner: MockTiKvClient, row_prefix: Vec<u8>, table: (u64, u64, u64)) -> Self {
+  fn new(inner: TestStore, row_prefix: Vec<u8>, table: (u64, u64, u64)) -> Self {
     Self {
       inner,
       state: Rc::new(RefCell::new(StealState {
@@ -129,166 +108,73 @@ impl StealBackend {
     raw.extend_from_slice(&OWNER_B);
     raw.extend_from_slice(&2_u64.to_be_bytes());
     raw.extend_from_slice(&u64::MAX.to_be_bytes());
-    commit_mutation_li(
+    let res = commit_mutation_li(
       &self.inner,
-      vec![MutationEntry::put(&key, &raw)],
-      &key,
+      vec![CatalogMutation::put(&key, &raw)],
       TimeoutBudget::empty(),
-      REQUEST_SOURCE,
     )
-    .await
-    .expect("the rival must install its table lock");
+    .await;
+    assert!(res.is_ok(), "the rival must install its table lock");
   }
 }
 
-impl KvIdentity for StealBackend {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvStore for StealBackend {
+  type Txn = TestTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for StealBackend {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for StealBackend {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
     let fire = {
       let state = self.state.borrow();
-      state.armed && req.begin.starts_with(state.row_prefix.as_slice())
+      state.armed && range.start.starts_with(state.row_prefix.as_slice())
     };
     if fire {
       self.state.borrow_mut().armed = false;
       self.takeover().await;
     }
-    self.inner.scan(req).await
+    self.inner.scan(range, read_ts, deadline).await
   }
 
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
   }
 
-  async fn get_store_safe_ts(
+  async fn delete_range(
     &self,
-    store_id: u64,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
   }
 }
 
@@ -296,7 +182,7 @@ impl KvClient for StealBackend {
 fn expired_lease_stays_owned_until_a_takeover_bumps_the_epoch() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let backend = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let queue = DdlQueue::new(
@@ -416,8 +302,8 @@ fn expired_lease_stays_owned_until_a_takeover_bumps_the_epoch() -> TestResult {
 fn fenced_backfill_stops_on_takeover_without_rolling_back_the_index() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let pd = RecordingPd::new(&cluster);
+    let cluster = TestCluster::new();
+    let safe_point = RecordingSafePoint::new(&cluster);
     let budget = TimeoutBudget::empty();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 4, 1024);
@@ -444,7 +330,13 @@ fn fenced_backfill_stops_on_takeover_without_rolling_back_the_index() -> TestRes
     );
     let token = abort_token();
     let err = builder
-      .create_index(&meta, index, ColId::new(1), 4, pd_req(&pd, call(&token)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        4,
+        safe_point_req(&safe_point, call(&token)),
+      )
       .await;
     assert!(
       matches!(err, Err(DdlError::LeaseLost)),

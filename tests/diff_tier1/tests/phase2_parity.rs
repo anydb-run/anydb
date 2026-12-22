@@ -7,15 +7,16 @@ mod test_support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, auth::auth_lookup};
-use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, KvAutoIdStore, SysIdAllocator};
 use anydb_base::{RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_diff_tier1::{column_li, execute, text_row_li, value};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_pg_engine::auth::auth_lookup;
 use anydb_pg_proto::{AuthLookup, DecodeBuf, FormatCode, encode_datum_typed};
 use anydb_plan::rls::{RlsExpr, SecurityBarrier};
+use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use test_support::TestError;
 
@@ -276,12 +277,11 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
 fn stateless_id_allocator_allocates_disjoint_ids() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let backend_a = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let backend_b = MockTiKvClient::new(cluster, codec);
-    let alloc_a = SysIdAllocator::new(TiKvAutoIdStore::new(backend_a), AutoIdCfg::default())?;
-    let alloc_b = SysIdAllocator::new(TiKvAutoIdStore::new(backend_b), AutoIdCfg::default())?;
+    let cluster = MockKvCluster::new();
+    let backend_a = cluster.scoped_by_name("anydb")?;
+    let backend_b = cluster.scoped_by_name("anydb")?;
+    let alloc_a = SysIdAllocator::new(KvAutoIdStore::new(backend_a), AutoIdCfg::default())?;
+    let alloc_b = SysIdAllocator::new(KvAutoIdStore::new(backend_b), AutoIdCfg::default())?;
 
     let mut seen_a = Vec::new();
     for _ in 0..32 {

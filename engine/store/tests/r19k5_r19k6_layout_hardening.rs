@@ -13,7 +13,7 @@ use anydb_catalog::{
   TableMeta,
 };
 use anydb_index::{Handle, IndexSpec, Row};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
@@ -66,10 +66,10 @@ fn pk_constraint(col_li: Vec<ColId>) -> ConstraintMeta {
 fn overlay_delta_respects_retargeted_immutable_index_layout() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let store = cluster.scoped_by_name("anydb")?;
     let mut txn = SqlTxn::begin(
-      MockTiKvClient::new(cluster, codec),
+      store,
       SqlTxnCfg::new().optimistic(),
     )
     .await?;

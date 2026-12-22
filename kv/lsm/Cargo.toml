@@ -17,8 +17,8 @@ workspace = true
 anydb_cache_hybrid.workspace = true
 anydb_kv_format.workspace = true
 anydb_obj_api.workspace = true
+hio_cache = "0.1.0"
 thiserror.workspace = true
 
 [dev-dependencies]
-anydb_cache_disk.workspace = true
 hio = { workspace = true, features = ["macro"] }

@@ -3,16 +3,15 @@
 use anydb_base::{DatabaseId, TimeoutBudget};
 use anydb_catalog::{Catalog, db_key, schema_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
-use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use super::common::{DB_ID, SCHEMA_ID, TestResult, backend, seed_parent, table_meta};
+use super::common::{DB_ID, SCHEMA_ID, TestCluster, TestResult, backend, seed_parent, table_meta};
 
 #[test]
 fn cross_database_gc_tasks_do_not_collide() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let budget = TimeoutBudget::empty();

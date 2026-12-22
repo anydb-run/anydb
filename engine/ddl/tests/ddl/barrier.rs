@@ -3,7 +3,7 @@
 //! The first test proves that cancelling a shard acquisition after the local
 //! busy marker was inserted does not pin the shard for the process lifetime.
 //! The remaining tests prove that column, GIN and HNSW backfills arm and release
-//! a PD GC barrier on the success path.
+//! a safe-point GC barrier on the success path.
 
 use core::{cell::Cell, future};
 use std::{
@@ -11,198 +11,91 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{
-  AdaptiveWindow, ColId, IndexId, LeaseOwnerId, OwnedDatum, SqlType, TimeoutBudget,
-};
+use anydb_base::{ColId, IndexId, LeaseOwnerId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlQueue, GinBackfillHost, GinPage, HnswBuildCall,
   HnswBuildTarget, SafePointReq,
 };
 use anydb_index::Handle;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use anydb_store::TableStore;
-use hio::{MockRuntime, time::timeout};
+use hio::MockRuntime;
+use hio_exec::timeout;
 use hio_sync::AbortToken;
+use hlc_clock::HlcTs;
 
 use super::common::{
-  RecordingPd, TestResult, abort_token, backend, begin, call, row_a, seed_parent, table_meta,
+  RecordingSafePoint, TestCluster, TestResult, TestStore, TestTxn, abort_token, backend, begin,
+  call, row_a, seed_parent, table_meta,
 };
 
-/// Mode of the injectable TSO gate.
+/// Mode of the injectable begin gate.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TsoMode {
+enum BeginMode {
   Hang,
   Ready,
 }
 
-/// Client whose `tso` can stay pending to model a cancelled acquisition.
-struct GatedTso {
-  inner: MockTiKvClient,
-  mode: Rc<Cell<TsoMode>>,
+/// Store whose `begin` can stay pending to model a cancelled acquisition.
+#[derive(Clone)]
+struct GatedBegin {
+  inner: TestStore,
+  mode: Rc<Cell<BeginMode>>,
 }
 
-impl Clone for GatedTso {
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-      mode: Rc::clone(&self.mode),
-    }
-  }
-}
+impl KvStore for GatedBegin {
+  type Txn = TestTxn;
 
-impl KvIdentity for GatedTso {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for GatedTso {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for GatedTso {
-  async fn tso(&self) -> KvResult<u64> {
-    match self.mode.get() {
-      TsoMode::Hang => future::pending().await,
-      TsoMode::Ready => self.inner.tso().await,
-    }
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn get(
     &self,
-    store_id: u64,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    match self.mode.get() {
+      BeginMode::Hang => future::pending().await,
+      BeginMode::Ready => self.inner.begin(deadline).await,
+    }
   }
 }
 
@@ -227,9 +120,9 @@ impl GinBackfillHost for CountingGin {
 fn cancelled_shard_lease_leaves_the_shard_releasable() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let mode = Rc::new(Cell::new(TsoMode::Hang));
-    let client = GatedTso {
+    let cluster = TestCluster::new();
+    let mode = Rc::new(Cell::new(BeginMode::Hang));
+    let client = GatedBegin {
       inner: backend(&cluster)?,
       mode: Rc::clone(&mode),
     };
@@ -241,8 +134,8 @@ fn cancelled_shard_lease_leaves_the_shard_releasable() -> TestResult {
     )?;
     let shard = 3_u16;
     let budget = TimeoutBudget::empty();
-    // The acquisition blocks in its first TSO call after marking the shard
-    // busy; dropping the timed-out future must clear that marker.
+    // The acquisition blocks in its first transaction begin after marking the
+    // shard busy; dropping the timed-out future must clear that marker.
     assert!(
       timeout(Duration::from_millis(10), queue.try_lease(shard, budget))
         .await
@@ -252,7 +145,7 @@ fn cancelled_shard_lease_leaves_the_shard_releasable() -> TestResult {
       !queue.is_busy(shard),
       "a cancelled acquisition pinned the shard"
     );
-    mode.set(TsoMode::Ready);
+    mode.set(BeginMode::Ready);
     let lease = queue
       .try_lease(shard, budget)
       .await?
@@ -268,7 +161,7 @@ fn cancelled_shard_lease_leaves_the_shard_releasable() -> TestResult {
 fn column_backfill_arms_and_releases_its_safe_point() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 40, 4_096);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -290,14 +183,19 @@ fn column_backfill_arms_and_releases_its_safe_point() -> TestResult {
       cursor: Vec::new(),
       applied_n: 0,
     };
-    let pd = RecordingPd::new(&cluster);
+    let safe_point = RecordingSafePoint::new(&cluster);
     let abort = abort_token();
     let scanned = executor
-      .run_backfill_pd(&pd, &job, 8, call(&abort), |_| Ok(OwnedDatum::Int4(7)))
+      .run_backfill_safe_point(&safe_point, &job, 8, call(&abort), |_| {
+        Ok(OwnedDatum::Int4(7))
+      })
       .await?;
     assert_eq!(scanned, 1);
-    assert!(pd.armed(), "the backfill never armed a GC barrier");
-    assert!(pd.released(), "the backfill never released its GC barrier");
+    assert!(safe_point.armed(), "the backfill never armed a GC barrier");
+    assert!(
+      safe_point.released(),
+      "the backfill never released its GC barrier"
+    );
     Ok(())
   })
 }
@@ -306,7 +204,7 @@ fn column_backfill_arms_and_releases_its_safe_point() -> TestResult {
 fn gin_backfill_arms_and_releases_its_safe_point() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 41, 4_097);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -323,7 +221,7 @@ fn gin_backfill_arms_and_releases_its_safe_point() -> TestResult {
     );
     index.kind = IndexKind::Gin { raw: Vec::new() };
     index.state = IndexState::DeleteOnly;
-    let pd = RecordingPd::new(&cluster);
+    let safe_point = RecordingSafePoint::new(&cluster);
     let abort = abort_token();
     let mut gin = CountingGin { applied: 0 };
     let report = executor
@@ -333,7 +231,7 @@ fn gin_backfill_arms_and_releases_its_safe_point() -> TestResult {
         ColId::new(1),
         8,
         SafePointReq {
-          pd: &pd,
+          safe_point: &safe_point,
           req: anydb_ddl::IndexBuildReq {
             call: call(&abort),
             gin: &mut gin,
@@ -342,8 +240,11 @@ fn gin_backfill_arms_and_releases_its_safe_point() -> TestResult {
       )
       .await?;
     assert_eq!(report.backfilled_n, 1);
-    assert!(pd.armed(), "the GIN build never armed a GC barrier");
-    assert!(pd.released(), "the GIN build never released its GC barrier");
+    assert!(safe_point.armed(), "the GIN build never armed a GC barrier");
+    assert!(
+      safe_point.released(),
+      "the GIN build never released its GC barrier"
+    );
     Ok(())
   })
 }
@@ -352,7 +253,7 @@ fn gin_backfill_arms_and_releases_its_safe_point() -> TestResult {
 fn hnsw_backfill_arms_and_releases_its_safe_point() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 42, 4_098);
     let vector = ColumnMeta::new(ColId::new(3), "embedding", SqlType::Vector);
@@ -379,7 +280,7 @@ fn hnsw_backfill_arms_and_releases_its_safe_point() -> TestResult {
     );
     index.kind = IndexKind::Hnsw { raw: Vec::new() };
     index.state = IndexState::DeleteOnly;
-    let pd = RecordingPd::new(&cluster);
+    let safe_point = RecordingSafePoint::new(&cluster);
     let abort = abort_token();
     let report = executor
       .create_index_hnsw(
@@ -388,7 +289,7 @@ fn hnsw_backfill_arms_and_releases_its_safe_point() -> TestResult {
         ColId::new(1),
         8,
         SafePointReq {
-          pd: &pd,
+          safe_point: &safe_point,
           req: HnswBuildCall {
             call: call(&abort),
             target: HnswBuildTarget {
@@ -399,9 +300,12 @@ fn hnsw_backfill_arms_and_releases_its_safe_point() -> TestResult {
       )
       .await?;
     assert_eq!(report.backfilled_n, 1);
-    assert!(pd.armed(), "the HNSW build never armed a GC barrier");
     assert!(
-      pd.released(),
+      safe_point.armed(),
+      "the HNSW build never armed a GC barrier"
+    );
+    assert!(
+      safe_point.released(),
       "the HNSW build never released its GC barrier"
     );
     Ok(())

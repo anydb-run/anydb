@@ -3,6 +3,7 @@
 use core::future::Future;
 
 use anydb_base::{PhysExtent, Tso};
+use hipstr::LocalHipStr;
 
 use super::{super::*, DELETE_CHUNK, DbUpdateReq, RenameDatabaseReq, validate_db_policy};
 
@@ -20,11 +21,11 @@ pub struct DatabasePhysTableAlloc {
   pub meta: DatabaseMeta,
 }
 
-impl<B: KvClient> Catalog<B> {
+impl<B: KvStore> Catalog<B> {
   /// Atomically allocates the next physical table id from one database row.
   ///
   /// The descriptor read, cursor advance, optional extent append and conditional
-  /// write share one `start_ts`, preventing duplicate physical table identifiers
+  /// write share one transaction, preventing duplicate physical table identifiers
   /// or lost extents under concurrent `CREATE TABLE` and `TRUNCATE`. Any extent
   /// reserved before a CAS conflict is retained and appended on retry so no
   /// reserved extent can ever leak.
@@ -45,17 +46,12 @@ impl<B: KvClient> Catalog<B> {
     let mut reserved_extent: Option<PhysExtent> = None;
     let mut attempt = 0_u32;
     loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(E::from(Error::Kv(KvError::Timeout(kind))));
-      }
-      let start_ts = self
-        .backend
-        .tso()
+      let deadline = budget_deadline(budget).map_err(E::from)?;
+      let txn = self.begin_txn(budget).await.map_err(E::from)?;
+      let Some(raw) = txn
+        .get(&db_row_key, deadline)
         .await
-        .map_err(|err| E::from(Error::from(err)))?;
-      let Some(raw) = self
-        .get_at(&db_row_key, start_ts, budget)
-        .await
+        .map_err(Error::from)
         .map_err(E::from)?
       else {
         return Err(E::from(Error::DatabaseNotFound { org_id, db_id }));
@@ -81,11 +77,8 @@ impl<B: KvClient> Catalog<B> {
       };
       let encoded = meta.encode().map_err(E::from)?;
       let mutation_li =
-        vec![MutationEntry::put(&db_row_key, &encoded).with_assertion(Assertion::Exist)];
-      match self
-        .mutate_at(start_ts, mutation_li, &db_row_key, budget)
-        .await
-      {
+        vec![CatalogMutation::put(&db_row_key, &encoded).with_cond(WriteCond::IfPresent)];
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => {
           return Ok(DatabasePhysTableAlloc {
             phys_table_id,
@@ -139,29 +132,24 @@ impl<B: KvClient> Catalog<B> {
     let db_row_key = db_key(org_id.get(), db_id.get());
     let norm_key = db_norm_key(org_id.get(), db_id.get());
     let ver_key = schema_ver_key(org_id.get(), db_id.get());
-    let start_ts = self.backend.tso().await?;
-    let mut present = self.get_at(&db_row_key, start_ts, budget).await?.is_some();
+    let mut present = self.get_raw(&db_row_key, budget).await?.is_some();
     let prefix_li = db_child_prefix_li(org_id, db_id);
-    let mut drop_start_ts = start_ts;
-    let mut norm_raw = None;
     let mut meta_raw = None;
+    let mut norm_raw = None;
     if present {
       // The descriptor still exists, so it fences the whole sweep. Every round
-      // writes that row, which conflicts with a concurrent drop or recreation.
+      // locks and asserts that row, conflicting with a concurrent drop or recreation.
       for begin in &prefix_li {
         self
           .delete_prefix_chunked_fenced(begin.clone(), &db_row_key, true, budget)
           .await?;
       }
-      // Each pre-clean round committed a lock record on `db_row_key` at a
-      // timestamp newer than `start_ts`. Committing the descriptor delete at
-      // the initial `start_ts` would therefore conflict with this call's own
-      // write on real TiKV, so the descriptor transaction takes a fresh
-      // snapshot and re-checks the row it is about to remove.
-      drop_start_ts = self.backend.tso().await?;
-      let pair_li = self
-        .get_li_at(&[&db_row_key, &norm_key], drop_start_ts, budget)
-        .await?;
+    }
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let drop_start_ts = hlc_to_tso_u64(txn.start_ts())?;
+    if present {
+      let pair_li = txn.batch_get(&[&db_row_key, &norm_key], deadline).await?;
       meta_raw = pair_li.first().and_then(Option::as_ref).cloned();
       norm_raw = pair_li.get(1).and_then(Option::as_ref).cloned();
       present = meta_raw.is_some();
@@ -175,24 +163,21 @@ impl<B: KvClient> Catalog<B> {
       let normalized_name = decode_norm_name(norm_raw.as_deref(), meta.name.as_str())?;
       let name_key = db_name_key(org_id.get(), &normalized_name);
       let mut list = vec![
-        MutationEntry::delete(&db_row_key).with_assertion(Assertion::Exist),
-        MutationEntry::delete(&ver_key),
-        MutationEntry::delete(&name_key),
+        CatalogMutation::delete(&db_row_key).with_cond(WriteCond::IfPresent),
+        CatalogMutation::delete(&ver_key),
+        CatalogMutation::delete(&name_key),
       ];
       if norm_raw.is_some() {
-        list.push(MutationEntry::delete(&norm_key));
+        list.push(CatalogMutation::delete(&norm_key));
       }
       list
     } else {
       vec![
-        MutationEntry::lock(&db_row_key).with_assertion(Assertion::NotExist),
-        MutationEntry::delete(&ver_key),
+        CatalogMutation::lock(&db_row_key).with_cond(WriteCond::IfAbsent),
+        CatalogMutation::delete(&ver_key),
       ]
     };
-    let drop_ts = match self
-      .mutate_at(drop_start_ts, mutation_li, &db_row_key, budget)
-      .await
-    {
+    let drop_ts = match self.commit_txn(txn, mutation_li, budget).await {
       Ok(ts) => Tso::new(ts),
       // A row that was already gone can only have reappeared through a
       // concurrent recreation: the current row belongs to a newer generation,
@@ -215,10 +200,10 @@ impl<B: KvClient> Catalog<B> {
   /// Deletes every row below `begin` in bounded transactions while
   /// `fence_key` keeps the expected presence.
   ///
-  /// Each round scans at one snapshot and commits the deletes at that same
-  /// timestamp with a write on `fence_key`: a recreation (absent fence) or a
-  /// drop (present fence) committed in between makes the transaction conflict
-  /// and the sweep stops before touching the new generation.
+  /// Each round scans at one transaction snapshot and commits the deletes with
+  /// a precondition lock on `fence_key`: a recreation (absent fence) or a drop
+  /// (present fence) committed in between fails the precondition and the
+  /// sweep stops before touching the new generation.
   async fn delete_prefix_chunked_fenced(
     &self,
     begin: Vec<u8>,
@@ -229,28 +214,34 @@ impl<B: KvClient> Catalog<B> {
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let mut attempt = 0_u32;
     loop {
-      let ts = self.backend.tso().await?;
-      let present = self.get_at(fence_key, ts, budget).await?.is_some();
+      let deadline = budget_deadline(budget)?;
+      let txn = self.begin_txn(budget).await?;
+      let present = txn.get(fence_key, deadline).await?.is_some();
       if present != expect_present {
+        let _ = txn.rollback().await;
         break;
       }
-      let (pair_li, next) = self
-        .scan_page_at(begin.clone(), end.clone(), ts, DELETE_CHUNK as u32, budget)
+      let pair_li = txn
+        .scan(
+          &KeyRange::forward(begin.clone(), end.clone(), DELETE_CHUNK),
+          deadline,
+        )
         .await?;
       if pair_li.is_empty() {
+        let _ = txn.rollback().await;
         break;
       }
-      let mut mutation_li: Vec<MutationEntry> = pair_li
+      let has_more = pair_li.len() >= DELETE_CHUNK;
+      let mut mutation_li: Vec<CatalogMutation> = pair_li
         .into_iter()
-        .map(|(key, _)| MutationEntry::delete(&key))
+        .map(|pair| CatalogMutation::delete(&pair.key))
         .collect();
-      let fence = MutationEntry::lock(fence_key);
-      mutation_li.push(if expect_present {
-        fence
+      mutation_li.push(CatalogMutation::lock(fence_key).with_cond(if expect_present {
+        WriteCond::IfPresent
       } else {
-        fence.with_assertion(Assertion::NotExist)
-      });
-      match self.mutate_at(ts, mutation_li, fence_key, budget).await {
+        WriteCond::IfAbsent
+      }));
+      match self.commit_txn(txn, mutation_li, budget).await {
         Ok(_) => attempt = 0,
         Err(Error::Kv(err)) if is_cas_conflict(&err) => {
           if attempt >= UPDATE_CONFLICT_RETRY_MAX {
@@ -258,15 +249,14 @@ impl<B: KvClient> Catalog<B> {
           }
           attempt = attempt.saturating_add(1);
           hio::maybe_yield().await;
-          let now_ts = self.backend.tso().await?;
-          if self.get_at(fence_key, now_ts, budget).await?.is_some() != expect_present {
+          if self.get_raw(fence_key, budget).await?.is_some() != expect_present {
             break;
           }
           continue;
         }
         Err(err) => return Err(err),
       }
-      if next.is_none() {
+      if !has_more {
         break;
       }
     }
@@ -301,12 +291,12 @@ impl<B: KvClient> Catalog<B> {
       org_policy,
     } = req;
     reject_reserved_db(db_id)?;
+    let deadline = budget_deadline(budget)?;
     let db_row_key = db_key(org_id.get(), db_id.get());
     let norm_key = db_norm_key(org_id.get(), db_id.get());
-    let start_ts = self.backend.tso().await?;
-    let pair_li = self
-      .get_li_at(&[&db_row_key, &norm_key], start_ts, budget)
-      .await?;
+    let txn = self.begin_txn(budget).await?;
+    let start_ts = hlc_to_tso_u64(txn.start_ts())?;
+    let pair_li = txn.batch_get(&[&db_row_key, &norm_key], deadline).await?;
     let Some(raw) = pair_li.first().and_then(Option::as_ref) else {
       return Err(Error::DatabaseNotFound { org_id, db_id });
     };
@@ -315,14 +305,15 @@ impl<B: KvClient> Catalog<B> {
     let norm_raw = pair_li.get(1).and_then(Option::as_ref).map(Vec::as_slice);
     let old_normalized_name = decode_norm_name(norm_raw, old_meta.name.as_str())?;
     if old_normalized_name == new_normalized_name && old_meta.name.as_str() == new_name {
+      let _ = txn.rollback().await;
       return Ok((old_meta, Tso::new(start_ts)));
     }
     let mut next_meta = old_meta;
     next_meta.name = LocalHipStr::from(new_name);
     let ts = self
-      .commit_database_update_at(
+      .commit_database_update_txn(
+        txn,
         DbUpdateReq {
-          start_ts,
           org_id,
           meta: &next_meta,
           old_normalized_name: &old_normalized_name,
@@ -346,12 +337,11 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<()> {
     reject_reserved_db(meta.db_id)?;
     validate_db_policy(meta, org_policy)?;
+    let deadline = budget_deadline(budget)?;
     let db_row_key = db_key(org_id.get(), meta.db_id.get());
     let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
-    let start_ts = self.backend.tso().await?;
-    let pair_li = self
-      .get_li_at(&[&db_row_key, &norm_key], start_ts, budget)
-      .await?;
+    let txn = self.begin_txn(budget).await?;
+    let pair_li = txn.batch_get(&[&db_row_key, &norm_key], deadline).await?;
     let Some(raw) = pair_li.first().and_then(Option::as_ref) else {
       return Err(Error::DatabaseNotFound {
         org_id,
@@ -363,16 +353,13 @@ impl<B: KvClient> Catalog<B> {
     let old_normalized_name = decode_norm_name(norm_raw, old_meta.name.as_str())?;
     if old_meta.name == meta.name {
       let mutation_li =
-        vec![MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::Exist)];
-      self
-        .mutate_at(start_ts, mutation_li, &db_row_key, budget)
-        .await
-        .map(|_| ())
+        vec![CatalogMutation::put(&db_row_key, &meta.encode()?).with_cond(WriteCond::IfPresent)];
+      self.commit_txn(txn, mutation_li, budget).await.map(|_| ())
     } else {
       self
-        .commit_database_update_at(
+        .commit_database_update_txn(
+          txn,
           DbUpdateReq {
-            start_ts,
             org_id,
             meta,
             old_normalized_name: &old_normalized_name,
@@ -388,28 +375,29 @@ impl<B: KvClient> Catalog<B> {
 
   /// Commits a descriptor rewrite together with atomic unique name-key
   /// maintenance when the normalized name changes.
-  async fn commit_database_update_at(
+  async fn commit_database_update_txn(
     &self,
+    txn: B::Txn,
     req: DbUpdateReq<'_>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
     let DbUpdateReq {
-      start_ts,
       org_id,
       meta,
       old_normalized_name,
       new_normalized_name,
       has_norm_row,
     } = req;
+    let deadline = budget_deadline(budget)?;
     let db_row_key = db_key(org_id.get(), meta.db_id.get());
     let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
     let mut mutation_li =
-      vec![MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::Exist)];
+      vec![CatalogMutation::put(&db_row_key, &meta.encode()?).with_cond(WriteCond::IfPresent)];
     if old_normalized_name != new_normalized_name {
       let old_name_key = db_name_key(org_id.get(), old_normalized_name);
       let new_name_key = db_name_key(org_id.get(), new_normalized_name);
-      let pair_li = self
-        .get_li_at(&[&old_name_key, &new_name_key], start_ts, budget)
+      let pair_li = txn
+        .batch_get(&[&old_name_key, &new_name_key], deadline)
         .await?;
       if pair_li.get(1).and_then(Option::as_ref).is_some() {
         return Err(Error::DatabaseExists {
@@ -418,25 +406,22 @@ impl<B: KvClient> Catalog<B> {
         });
       }
       if pair_li.first().and_then(Option::as_ref).is_some() {
-        mutation_li.push(MutationEntry::delete(&old_name_key).with_assertion(Assertion::Exist));
+        mutation_li.push(CatalogMutation::delete(&old_name_key).with_cond(WriteCond::IfPresent));
       }
       mutation_li.push(
-        MutationEntry::put(&new_name_key, &meta.db_id.get().to_be_bytes())
-          .with_assertion(Assertion::NotExist),
+        CatalogMutation::put(&new_name_key, &meta.db_id.get().to_be_bytes())
+          .with_cond(WriteCond::IfAbsent),
       );
     }
     if new_normalized_name != meta.name.as_str() {
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(
         &norm_key,
         new_normalized_name.as_bytes(),
       ));
     } else if has_norm_row {
-      mutation_li.push(MutationEntry::delete(&norm_key));
+      mutation_li.push(CatalogMutation::delete(&norm_key));
     }
-    match self
-      .mutate_at(start_ts, mutation_li, &db_row_key, budget)
-      .await
-    {
+    match self.commit_txn(txn, mutation_li, budget).await {
       Ok(ts) => Ok(ts),
       Err(Error::Kv(err)) if is_cas_conflict(&err) => {
         if self.get_raw(&db_row_key, budget).await?.is_none() {

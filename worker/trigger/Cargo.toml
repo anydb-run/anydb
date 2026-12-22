@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anydb_kv_spi.workspace = true
 anydb_worker_spi.workspace = true
+hlc_clock.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sonic-rs.workspace = true
 thiserror.workspace = true

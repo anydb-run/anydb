@@ -2,19 +2,12 @@
 
 use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, IndexId, TimeoutBudget, strinc};
+use anydb_base::{IndexId, TimeoutBudget, strinc};
 use anydb_index::{Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteCond, WriteItem, WriteOp};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -32,181 +25,95 @@ struct GetLog {
 }
 
 #[derive(Clone)]
-struct LoggingClient {
-  inner: MockTiKvClient,
+struct LoggingStore {
+  inner: ScopedMemKvStore,
   log: Rc<GetLog>,
 }
 
-impl KvIdentity for LoggingClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvStore for LoggingStore {
+  type Txn = ScopedMemKvTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for LoggingClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    *self.log.req_cnt.borrow_mut() += 1;
+    self.log.keys.borrow_mut().push(vec![key.to_vec()]);
+    self.inner.get(key, read_ts, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for LoggingClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let keys = req.key_li.clone();
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    let keys: Vec<Vec<u8>> = key_li.iter().map(|key| key.to_vec()).collect();
     *self.log.req_cnt.borrow_mut() += 1;
     self.log.keys.borrow_mut().push(keys);
-    self.inner.get(req).await
+    self.inner.batch_get(key_li, read_ts, deadline).await
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn scan(
     &self,
-    store_id: u64,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
   }
 }
 
-fn prefix_byte(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> u64 {
+async fn prefix_byte(kv: &ScopedMemKvStore, prefix: &[u8]) -> Result<u64, anydb_kv_spi::KvErr> {
   let Some(end) = strinc(prefix) else {
-    return 0;
+    return Ok(0);
   };
-  let packed = codec.pack_range(prefix, &end);
-  cluster
-    .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100_000)
-    .into_iter()
-    .map(|(key, value)| {
-      let key_byte = codec.strip_key(&key).map_or(key.len(), <[u8]>::len);
-      u64::try_from(key_byte.saturating_add(value.len())).unwrap_or(u64::MAX)
-    })
-    .sum()
+  let pair_li = kv
+    .scan(&KeyRange::forward(prefix, end, 100_000), None, None)
+    .await?;
+  Ok(
+    pair_li
+      .into_iter()
+      .map(|pair| u64::try_from(pair.key.len().saturating_add(pair.val.len())).unwrap_or(u64::MAX))
+      .sum(),
+  )
 }
 
 #[test]
 fn r36b21_new_batch_commit_keeps_three_staging_reads() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let inner = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let inner = cluster.scoped_by_name("anydb")?;
     let log = Rc::new(GetLog::default());
-    let client = LoggingClient {
-      inner,
+    let client = LoggingStore {
+      inner: inner.clone(),
       log: Rc::clone(&log),
     };
     let spec = spec(3601);
@@ -240,7 +147,7 @@ fn r36b21_new_batch_commit_keeps_three_staging_reads() -> TestResult {
     }
     let (delta, ts) = index.take_usage_delta();
     assert!(ts > 0);
-    let expected = i128::from(prefix_byte(&cluster, &codec, &prefix_of(&spec)?));
+    let expected = i128::from(prefix_byte(&inner, &prefix_of(&spec)?).await?);
     assert_eq!(i128::from(delta), expected);
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
@@ -250,8 +157,8 @@ fn r36b21_new_batch_commit_keeps_three_staging_reads() -> TestResult {
 #[test]
 fn r36b26_restart_and_repeated_tombstone_old_widths_close_usage() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(3603);
     let prefix = spec.base_prefix()?;
     let budget = TimeoutBudget::empty();
@@ -263,26 +170,19 @@ fn r36b26_restart_and_repeated_tombstone_old_widths_close_usage() -> TestResult 
       neighbor_li: &[],
     }];
     let mut total = 0_i128;
-    let take = |index: &KvHnswIndex<_>, total: &mut i128| -> TestResult {
-      let (delta, _) = index.take_usage_delta();
-      *total += i128::from(delta);
-      assert_eq!(
-        *total,
-        i128::from(prefix_byte(&cluster, &codec, &prefix)),
-        "usage must match physical graph bytes after each step"
-      );
-      Ok(())
-    };
 
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let mut first = KvHnswIndex::new(client, spec.clone(), VectorMetric::L2, 16)?;
+    let mut first = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     first.put_and_enqueue_batch(&write_li, budget).await?;
-    take(&first, &mut total)?;
+    total += i128::from(first.take_usage_delta().0);
+    assert_eq!(
+      total,
+      i128::from(prefix_byte(&kv, &prefix).await?),
+      "usage must match physical graph bytes after each step"
+    );
 
     // A fresh instance does not remember `node` in `pending`, so the existing
     // delta row must be observed from storage rather than treated as new.
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let mut second = KvHnswIndex::new(client, spec.clone(), VectorMetric::L2, 16)?;
+    let mut second = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let updated = [-0.25_f32, 0.5];
     let update_li = [NodeWrite {
       node,
@@ -290,27 +190,27 @@ fn r36b26_restart_and_repeated_tombstone_old_widths_close_usage() -> TestResult 
       neighbor_li: &[],
     }];
     second.put_and_enqueue_batch(&update_li, budget).await?;
-    take(&second, &mut total)?;
+    total += i128::from(second.take_usage_delta().0);
+    assert_eq!(
+      total,
+      i128::from(prefix_byte(&kv, &prefix).await?),
+      "usage must match physical graph bytes after each step"
+    );
 
     // Re-queueing an already persisted delta is an overwrite of equal width.
-    let mut queue_again = KvHnswIndex::new(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      spec.clone(),
-      VectorMetric::L2,
-      16,
-    )?;
+    let mut queue_again = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     queue_again.enqueue(node, budget).await?;
     let (queue_delta, _) = queue_again.take_usage_delta();
     assert_eq!(queue_delta, 0, "existing delta overwrite has zero byte delta");
 
-    let mut tombstone = KvHnswIndex::new(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      spec.clone(),
-      VectorMetric::L2,
-      16,
-    )?;
+    let mut tombstone = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     tombstone.mark_tombstone(node, budget).await?;
-    take(&tombstone, &mut total)?;
+    total += i128::from(tombstone.take_usage_delta().0);
+    assert_eq!(
+      total,
+      i128::from(prefix_byte(&kv, &prefix).await?),
+      "usage must match physical graph bytes after each step"
+    );
 
     // A second tombstone overwrites an existing tombstone row with the same
     // width; it must not be charged again as newly created bytes.
@@ -328,24 +228,23 @@ fn r36b26_restart_and_repeated_tombstone_old_widths_close_usage() -> TestResult 
 #[test]
 fn r36b26_old_vector_raw_width_controls_signed_delta() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(3604);
     let prefix = spec.base_prefix()?;
     let node = 9_u64;
     let old_vector_key = spec.vector_key(node)?;
-    let physical = codec.pack_key(&old_vector_key);
-    let start_ts = cluster.tso_one();
-    let commit_ts = cluster.tso_one();
-    cluster.commit_write(
-      vec![(physical, Some(vec![0xAA_u8; 4_096]))],
-      start_ts,
-      commit_ts,
-      0,
-    );
-    let before = i128::from(prefix_byte(&cluster, &codec, &prefix));
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let mut index = KvHnswIndex::new(client, spec.clone(), VectorMetric::L2, 16)?;
+    kv.write_batch(
+      &[WriteItem {
+        key: old_vector_key,
+        op: WriteOp::Put(vec![0xAA_u8; 4_096]),
+        cond: WriteCond::None,
+      }],
+      None,
+    )
+    .await?;
+    let before = i128::from(prefix_byte(&kv, &prefix).await?);
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let vector = [1.0_f32, 2.0];
     let write_li = [NodeWrite {
       node,
@@ -354,7 +253,7 @@ fn r36b26_old_vector_raw_width_controls_signed_delta() -> TestResult {
     }];
     index.put_and_enqueue_batch(&write_li, TimeoutBudget::empty()).await?;
     let (delta, _) = index.take_usage_delta();
-    let after = i128::from(prefix_byte(&cluster, &codec, &prefix));
+    let after = i128::from(prefix_byte(&kv, &prefix).await?);
     assert_eq!(
       i128::from(delta),
       after - before,
@@ -376,12 +275,11 @@ fn prefix_of(spec: &KvHnsw) -> Result<Vec<u8>, anydb_index::Error> {
 #[test]
 fn r36b21_usage_delta_closes_across_update_mapping_and_tombstone() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = spec(3602);
     let prefix = spec.base_prefix()?;
-    let mut index = KvHnswIndex::new(client, spec.clone(), VectorMetric::L2, 16)?;
+    let mut index = KvHnswIndex::new(kv.clone(), spec.clone(), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let node = (1_u64..=1000)
       .find(|&id| KvHnsw::node_level(id, 16, 12) > 0)
@@ -401,10 +299,10 @@ fn r36b21_usage_delta_closes_across_update_mapping_and_tombstone() -> TestResult
       *total += i128::from(delta);
     };
     take(&index, &mut total);
-    assert_eq!(total, i128::from(prefix_byte(&cluster, &codec, &prefix)));
+    assert_eq!(total, i128::from(prefix_byte(&kv, &prefix).await?));
     while index.flush_delta(16, budget).await? > 0 {}
     take(&index, &mut total);
-    assert_eq!(total, i128::from(prefix_byte(&cluster, &codec, &prefix)));
+    assert_eq!(total, i128::from(prefix_byte(&kv, &prefix).await?));
     let updated = [-0.25_f32, 0.5];
     let update_li = [NodeWrite {
       node,
@@ -413,16 +311,16 @@ fn r36b21_usage_delta_closes_across_update_mapping_and_tombstone() -> TestResult
     }];
     index.put_and_enqueue_batch(&update_li, budget).await?;
     take(&index, &mut total);
-    assert_eq!(total, i128::from(prefix_byte(&cluster, &codec, &prefix)));
+    assert_eq!(total, i128::from(prefix_byte(&kv, &prefix).await?));
     while index.flush_delta(16, budget).await? > 0 {}
     take(&index, &mut total);
-    assert_eq!(total, i128::from(prefix_byte(&cluster, &codec, &prefix)));
+    assert_eq!(total, i128::from(prefix_byte(&kv, &prefix).await?));
     index.mark_tombstone(node, budget).await?;
     take(&index, &mut total);
-    assert_eq!(total, i128::from(prefix_byte(&cluster, &codec, &prefix)));
+    assert_eq!(total, i128::from(prefix_byte(&kv, &prefix).await?));
     while index.flush_delta(16, budget).await? > 0 {}
     take(&index, &mut total);
-    assert_eq!(total, i128::from(prefix_byte(&cluster, &codec, &prefix)));
+    assert_eq!(total, i128::from(prefix_byte(&kv, &prefix).await?));
     assert_eq!(index.take_usage_delta().0, 0);
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

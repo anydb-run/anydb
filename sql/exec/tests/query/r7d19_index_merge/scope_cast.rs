@@ -1,22 +1,26 @@
+use std::{cell::RefCell, rc::Rc};
+
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TierPolicy, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
 use anydb_exec::{ExecContext, compile_rc_as};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_index::Handle;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{OutputCol, PlanIr, PlanNode, ScanNode, TableSnapshot, opt::OptimizerPipeline};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::TableStore;
-use hio::{MockRuntime, sync::Mutex};
-use std::{cell::RefCell, rc::Rc};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
-use super::{TestResult, int, text, ty, table_meta, selective_stats, begin, StoreLeaf, collect_rows};
+use super::{
+  StoreLeaf, TestResult, begin, collect_rows, int, selective_stats, table_meta, text, ty,
+};
 
 #[test]
 fn index_merge_executes_typed_date_cast_and_skips_unsafe_cross_family_cast() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     meta.column_li = vec![
       ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
@@ -161,9 +165,9 @@ fn index_merge_executes_typed_date_cast_and_skips_unsafe_cross_family_cast() -> 
       meta: meta.clone(),
       txn: read_txn,
     }));
-    let mut exec = compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = collect_rows(&mut exec, &mut ctx).await?;
     assert_eq!(
       rows,

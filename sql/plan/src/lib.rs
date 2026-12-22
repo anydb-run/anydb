@@ -1,4 +1,4 @@
-//! Dialect-generic SQL binder and TiKV 9 cost-based optimizer.
+//! Dialect-generic SQL binder and cost-based optimizer.
 //!
 //! [`IrBinder<D>`] lowers [`anydb_sql_ir::IrStmt`] into the flat plan IR and
 //! resolves names through the four-level namespace
@@ -6,7 +6,7 @@
 //! the dialect namespace model and its default null ordering. The PostgreSQL
 //! AST binder lives in `anydb_pg_binder`. The optimizer prunes key ranges,
 //! clamps them inside the Mode A scope, and splits a logical pipeline into a
-//! TiKV coprocessor DAG plus the operators that must stay on the coordinator.
+//! storage scan pushdown chain plus the local vectorized operators.
 
 pub mod catalog;
 mod context;
@@ -17,6 +17,7 @@ pub mod opt;
 pub mod payload;
 pub mod plan_cache;
 pub mod rls;
+pub mod stats;
 
 pub use catalog::{
   CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoStatsCatalog, OFFLINE_DB_ID,

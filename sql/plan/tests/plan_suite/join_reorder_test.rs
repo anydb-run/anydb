@@ -3,7 +3,7 @@
 use std::{error, num::NonZeroU32};
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, OrgId, SchemaId, SqlType, TableId,
+  ColId, DatabaseId, Datum, LockStrength, LockWait, OrgId, SchemaId, SqlType, TableId,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta};
 use anydb_expr::{BinaryOp, ExprNode};
@@ -15,6 +15,7 @@ use anydb_plan::{
     TableFuncNode, ViewScanNode,
   },
   opt::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, JoinKindPlan, OptimizerPipeline},
+  stats::{TableSample, frequency_key},
 };
 use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
 
@@ -136,31 +137,7 @@ const TEXT_TY: ExprTy = ExprTy {
   nullable: false,
 };
 
-type ColStatSeed<'a> = (i64, u64, u64, u64, &'a [(&'a str, u64)]);
-
-fn encode_pst0_table(phys_id: i64, row_cnt: u64, col_li: &[ColStatSeed<'_>]) -> Vec<u8> {
-  let mut out = Vec::new();
-  out.extend_from_slice(b"PST0");
-  out.push(3);
-  out.extend_from_slice(&phys_id.to_le_bytes());
-  out.extend_from_slice(&row_cnt.to_le_bytes());
-  out.extend_from_slice(&(col_li.len() as u32).to_le_bytes());
-  for &(col_id, col_rows, null_cnt, ndv, mcv_li) in col_li {
-    out.extend_from_slice(&col_id.to_le_bytes());
-    out.extend_from_slice(&col_rows.to_le_bytes());
-    out.extend_from_slice(&null_cnt.to_le_bytes());
-    out.extend_from_slice(&ndv.to_le_bytes());
-    out.push(0); // no histogram
-    out.push(0); // no sketch
-    out.extend_from_slice(&(mcv_li.len() as u32).to_le_bytes());
-    for &(val, cnt) in mcv_li {
-      out.extend_from_slice(&(val.len() as u32).to_le_bytes());
-      out.extend_from_slice(val.as_bytes());
-      out.extend_from_slice(&cnt.to_le_bytes());
-    }
-  }
-  out
-}
+use crate::stats::encode_table;
 
 fn push_scan(
   plan: &mut PlanIr,
@@ -399,11 +376,19 @@ fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload(
     expr_raw: None,
   }];
 
-  let table_raw = encode_pst0_table(1001, 5_000, &[(1, 5_000, 0, 5_000, &[])]);
-  let col3_raw = encode_pst0_table(1001, 5_000, &[(3, 5_000, 250, 5, &[("EUROPE", 1_000)])]);
+  let table_raw = encode_table(1001, 5_000, &[(1, 5_000, 0, 5_000, &[])]);
+  let col3_raw = encode_table(1001, 5_000, &[(3, 5_000, 250, 5, &[("EUROPE", 1_000)])]);
 
   let mut catalog = StatsCatalog::new();
-  assert!(catalog.decode_sys_stats(TableId::new(42), Some(&meta), &[&table_raw, &col3_raw],)?);
+  let mut sample = TableSample::decode(&table_raw)?;
+  assert!(!sample.contains(ColId::new(3)));
+  assert!(sample.merge_column(ColId::new(3), &table_raw).is_err());
+  let combined = encode_table(1001, 5, &[(3, 5, 0, 1, &[]), (4, 5, 0, 1, &[])]);
+  assert!(sample.merge_column(ColId::new(3), &combined).is_err());
+  assert!(!sample.contains(ColId::new(3)));
+  sample.merge_column(ColId::new(3), &col3_raw)?;
+  catalog.insert_sample(TableId::new(42), Some(&meta), sample)?;
+  assert!(catalog.col_stat(TableId::new(42), ColId::new(2)).is_none());
 
   assert_eq!(catalog.table_row_cnt(TableId::new(42)), 5_000.0);
   let col1 = catalog
@@ -420,11 +405,20 @@ fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload(
   assert!(col3.top_n.is_some());
 
   // Corrupt payload fails cleanly without panicking; empty catalog falls back.
+  assert!(TableSample::decode(b"BAD!").is_err());
+  let mut sample = TableSample::decode(&table_raw)?;
   assert!(
-    catalog
-      .decode_sys_stats(TableId::new(99), None, &[b"BAD!"])
+    sample
+      .merge_column(ColId::new(3), &encode_table(999, 5, &[(3, 5, 0, 1, &[])]))
       .is_err()
   );
+  meta.constraint_li[0].col_li.clear();
+  assert!(
+    catalog
+      .insert_sample(TableId::new(42), Some(&meta), sample)
+      .is_err()
+  );
+  assert!(catalog.col_stat(TableId::new(42), ColId::new(3)).is_some());
   assert_eq!(
     NoStatsCatalog.table_row_cnt(TableId::new(42)),
     DEFAULT_ROW_CNT
@@ -584,50 +578,50 @@ fn tpch_q2_5_way_cross_join_and_correlated_subquery_eliminate_cross_products() -
   });
 
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(1),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       101,
       200_000,
       &[(1, 200_000, 0, 200_000, &[]), (2, 200_000, 0, 50, &[])],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(2),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       102,
       10_000,
       &[(1, 10_000, 0, 10_000, &[]), (2, 10_000, 0, 25, &[])],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(3),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       103,
       800_000,
       &[(1, 800_000, 0, 200_000, &[]), (2, 800_000, 0, 10_000, &[])],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(4),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       104,
       25,
       &[(1, 25, 0, 25, &[]), (2, 25, 0, 5, &[])],
-    )],
+    ))?,
   )?;
-  stats.decode_sys_stats(
+  stats.insert_sample(
     TableId::new(5),
     None,
-    &[&encode_pst0_table(
+    TableSample::decode(&encode_table(
       105,
       5,
       &[(1, 5, 0, 5, &[]), (2, 5, 0, 5, &[("EUROPE", 1)])],
-    )],
+    ))?,
   )?;
 
   let report = OptimizerPipeline::reorder_join(&mut plan, &stats);
@@ -742,3 +736,20 @@ fn tpch_q2_5_way_cross_join_and_correlated_subquery_eliminate_cross_products() -
 
 #[path = "join_reorder_test/boundary_limit.rs"]
 mod boundary_limit;
+
+#[test]
+fn partial_analyze_preserves_each_columns_sample_size() -> TestResult {
+  let mut catalog = StatsCatalog::default();
+  let id = TableId::new(7);
+  let mut sample = TableSample::decode(&encode_table(7, 100, &[]))?;
+  sample.merge_column(
+    ColId::new(1),
+    &encode_table(7, 10, &[(1, 10, 5, 1, &[("a", 5)])]),
+  )?;
+  catalog.insert_sample(id, None, sample)?;
+  let col = catalog.col_stat(id, ColId::new(1)).unwrap();
+  assert_eq!(col.null_frac, 0.5);
+  let key = frequency_key(Datum::Text("a"), SqlType::Text)?;
+  assert_eq!(col.selectivity_eq_bytes(&key), 0.5);
+  Ok(())
+}

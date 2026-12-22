@@ -9,6 +9,7 @@ use std::{
   error,
   rc::Rc,
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 
 use anydb_base::{
   ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget,
@@ -101,8 +102,8 @@ struct TestLeaf {
   partial: bool,
 }
 
-impl LeafBuilder for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -281,8 +282,8 @@ fn build_plan(group_by_keys: bool) -> PlanBuild {
   Ok((plan, i_scan))
 }
 
-async fn drain_exec(exec: &mut PhysExec, work_mem: usize) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty())
+async fn drain_exec(exec: &mut PhysExec<ScopedMemKvStore>, work_mem: usize) -> ExecResult<Vec<DataRow>> {
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
     .with_work_mem(work_mem);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -298,7 +299,7 @@ fn compile_case(
   inner_rows: Vec<DataRow>,
   inner_schema: Vec<SqlType>,
   partial: bool,
-) -> Result<PhysExec, Box<dyn error::Error>> {
+) -> Result<PhysExec<ScopedMemKvStore>, Box<dyn error::Error>> {
   let leaf = Rc::new(RefCell::new(TestLeaf {
     outer: TableSpec {
       schema: vec![SqlType::Int8, SqlType::Int8, SqlType::Int8],
@@ -315,7 +316,7 @@ fn compile_case(
     inner_scan_id,
     partial,
   }));
-  Ok(compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?)
+  Ok(compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?)
 }
 
 fn outer_rows() -> Vec<DataRow> {

@@ -2,16 +2,18 @@ use std::{
   env, fs,
   path::PathBuf,
   process,
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_cache_disk::{RegionCache, RegionCfg};
-use anydb_cache_hybrid::HybridCache;
-use anydb_cluster_hlc::{HlcClock, MockWallClock};
+use anydb_cache_hybrid::{HybridCache, open_region_cache};
 use anydb_kv_lsm::{LsmCfg, LsmEngine};
-use anydb_kv_spi::{CommitMode, HlcTs, KeyRange, KvErr, KvStore, KvTxn, WriteCond};
+use anydb_kv_spi::{
+  CommitMode, KeyRange, KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+};
 use anydb_kv_txn::{LsmKvStore, decode_mvcc_key, encode_mvcc_key};
 use anydb_obj_api::{Epoch, MemObjStore};
+use hio_cache::RegionCfg;
+use hlc_clock::{HlcClock, HlcTs, MockWallClock};
 
 async fn make_store(
   tag: &str,
@@ -29,7 +31,7 @@ async fn make_store(
   let mut shard_li = Vec::with_capacity(shard_cnt as usize);
   for sid in 0..shard_cnt {
     let cache_dir = dir.join(format!("cache-{sid}"));
-    let disk = RegionCache::open(RegionCfg::new(&cache_dir, 2, 16 * 1024))
+    let disk = open_region_cache(RegionCfg::new(&cache_dir, 2, 16 * 1024))
       .await
       .unwrap();
     let cache = HybridCache::new(512 * 1024, disk, obj.clone());
@@ -154,6 +156,112 @@ async fn cross_shard_2pc_commit_and_rollback_atomicity() {
     .await
     .unwrap();
   assert_eq!(rev[0].key, b"acct:zzz");
+
+  let _ = fs::remove_dir_all(&dir);
+}
+
+#[hio::test]
+async fn if_present_delete_range_and_pessimistic_locks() {
+  let (dir, store) = make_store("locks", 4, 1).await;
+
+  // IfPresent fails on missing key, succeeds after insert.
+  let mut tx_miss = store.begin(None).await.unwrap();
+  tx_miss
+    .put_cond(b"row:1".to_vec(), b"v1".to_vec(), WriteCond::IfPresent)
+    .unwrap();
+  assert_eq!(tx_miss.commit(None).await.unwrap_err(), KvErr::KeyNotFound);
+
+  let mut tx_seed = store.begin(None).await.unwrap();
+  tx_seed.put(b"row:1".to_vec(), b"v1".to_vec()).unwrap();
+  tx_seed.put(b"row:2".to_vec(), b"v2".to_vec()).unwrap();
+  tx_seed.put(b"row:3".to_vec(), b"v3".to_vec()).unwrap();
+  tx_seed.put(b"keep:1".to_vec(), b"keep".to_vec()).unwrap();
+  tx_seed.commit(None).await.unwrap();
+
+  let mut tx_upd = store.begin(None).await.unwrap();
+  tx_upd
+    .put_cond(b"row:1".to_vec(), b"v1-new".to_vec(), WriteCond::IfPresent)
+    .unwrap();
+  tx_upd
+    .delete_cond(b"row:3".to_vec(), WriteCond::IfPresent)
+    .unwrap();
+  tx_upd.commit(None).await.unwrap();
+  assert_eq!(
+    store.get(b"row:1", None, None).await.unwrap(),
+    Some(b"v1-new".to_vec())
+  );
+  assert_eq!(store.get(b"row:3", None, None).await.unwrap(), None);
+
+  // Shared locks coexist; exclusive lock and conflicting writes fail with KeyLocked.
+  let mut tx_a = store.begin(None).await.unwrap();
+  let mut tx_b = store.begin(None).await.unwrap();
+  tx_a
+    .lock_keys(&[b"row:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  tx_b
+    .lock_keys(&[b"row:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  assert_eq!(
+    tx_a
+      .lock_keys(&[b"row:1"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await,
+    Err(KvErr::KeyLocked)
+  );
+  tx_b.put(b"row:1".to_vec(), b"blocked".to_vec()).unwrap();
+  assert_eq!(tx_b.commit(None).await.unwrap_err(), KvErr::KeyLocked);
+
+  // Exclusive lock + savepoint unlock/downgrade.
+  tx_a
+    .lock_keys(&[b"row:1"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+  let mut tx_c = store.begin(None).await.unwrap();
+  assert_eq!(
+    tx_c
+      .lock_keys(&[b"row:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+      .await,
+    Err(KvErr::KeyLocked)
+  );
+  tx_a.unlock_keys(&[b"row:1"]).await.unwrap();
+  tx_c
+    .lock_keys(&[b"row:1"], LockMode::Shared, LockWaitPolicy::NoWait, None)
+    .await
+    .unwrap();
+
+  // Expired deadline returns LockTimeout on Block policy.
+  assert_eq!(
+    tx_a
+      .lock_keys(
+        &[b"row:1"],
+        LockMode::Exclusive,
+        LockWaitPolicy::Block,
+        Some(Instant::now() - Duration::from_millis(1)),
+      )
+      .await,
+    Err(KvErr::LockTimeout)
+  );
+  tx_a.rollback().await.unwrap();
+
+  // delete_range rejects locked range, succeeds after unlock/rollback.
+  assert_eq!(
+    store.delete_range(b"row:", b"row:~", None).await,
+    Err(KvErr::KeyLocked)
+  );
+  tx_c.rollback().await.unwrap();
+  assert_eq!(store.active_lock_cnt(), 0);
+
+  let removed = store.delete_range(b"row:", b"row:~", None).await.unwrap();
+  assert_eq!(removed, 2);
+  assert_eq!(
+    store.delete_range(b"row:", b"row:~", None).await.unwrap(),
+    0
+  );
+  assert_eq!(
+    store.get(b"keep:1", None, None).await.unwrap(),
+    Some(b"keep".to_vec())
+  );
 
   let _ = fs::remove_dir_all(&dir);
 }

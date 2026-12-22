@@ -1,6 +1,7 @@
 //! r7d16: single-pass hash decorrelation for correlated and column-LHS `IN` / `ROW IN`.
 
 use anydb_base::{ColId, OwnedDatum, SqlDecimal, SqlType, TableId, TierPolicy};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_exec::{ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, RowChunkSource, ScanExec, compile_rc};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef};
@@ -88,8 +89,8 @@ struct TestLeaf {
   inner: TableSpec,
 }
 
-impl LeafBuilder for TestLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for TestLeaf {
+  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -134,7 +135,7 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: usize) -> ExecResult<Pla
   })))?)
 }
 
-type CompiledInPlan = (PhysExec, Rc<Cell<usize>>, Rc<Cell<usize>>);
+type CompiledInPlan = (PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>, Rc<Cell<usize>>);
 
 struct InFilterSpec<'a> {
   outer_schema: Vec<SqlType>,
@@ -280,13 +281,13 @@ fn compile_in_filter_plan(spec: InFilterSpec<'_>) -> Result<CompiledInPlan, Box<
       scan_cnt: Rc::clone(&inner_scan_cnt),
     },
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
   Ok((exec, outer_scan_cnt, inner_scan_cnt))
 }
 
 async fn drain_exec(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> ExecResult<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {

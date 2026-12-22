@@ -11,7 +11,7 @@ use anydb_catalog::{
   Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, Error, FIRST_USER_OID, HandleLayout,
   ReplicaIdentity, TableExtList, TableMeta, try_handle_col,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
@@ -81,9 +81,8 @@ fn invalid_cases() -> [TableMeta; 3] {
 fn malformed_primary_key_fails_layout_kind_decode_and_publish() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
+    let cluster = MockKvCluster::new();
+    let catalog = Catalog::new(cluster.scoped_by_name("anydb")?)?;
     let budget = TimeoutBudget::empty();
 
     for bad in invalid_cases() {

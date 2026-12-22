@@ -6,14 +6,17 @@ use std::{borrow::Cow, error, iter};
 use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum};
 use anydb_index::{Handle, IndexEntry, IndexSpec, LOCAL_INCLUDE_TAG, Row, ScalarValue};
 use anydb_tuple::{
-  BYTEA_TAG, CLUSTERED_VALUE_HEAD, KeyDatum, MAX_TAG, MIN_COMMON_HANDLE_LEN, VectorFloat32Ref,
-  encode_key, encode_value,
+  BYTEA_TAG, CLUSTERED_VALUE_HEAD, KeyDatum, MIN_COMMON_HANDLE_LEN, VectorFloat32Ref, encode_key,
+  encode_value,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn make_spec(unique: bool, handle_kind: HandleKind, include: Vec<ColId>) -> IndexSpec {
-  IndexSpec::new(OrgId::new(1), 1024, IndexId::new(19),
+  IndexSpec::new(
+    OrgId::new(1),
+    1024,
+    IndexId::new(19),
     vec![ColId::new(1), ColId::new(2)],
   )
   .with_unique(unique)
@@ -53,7 +56,13 @@ fn r14k6_short_common_handle_rejected_across_all_paths() -> TestResult {
   // Four-byte boundary succeeds on full decode, covering decode and unique probe.
   assert_eq!(spec.decode(&valid_entry)?.handle, valid_handle);
   assert!(spec.value_is_strict_unique(&valid_entry.value)?);
-  spec.decode_covering_bytes_into(&valid_entry.key, &valid_entry.value, (&[0], &[]), &mut k, &mut v)?;
+  spec.decode_covering_bytes_into(
+    &valid_entry.key,
+    &valid_entry.value,
+    (&[0], &[]),
+    &mut k,
+    &mut v,
+  )?;
   assert_eq!(k, vec![ScalarValue::Int(10)]);
 
   // Realistic composite common handle round-trips.
@@ -64,7 +73,13 @@ fn r14k6_short_common_handle_rejected_across_all_paths() -> TestResult {
   let comp_entry = spec.entry(&row, &comp_handle)?.ok_or("missing entry")?;
   assert_eq!(spec.decode(&comp_entry)?.handle, comp_handle);
   assert!(spec.value_is_strict_unique(&comp_entry.value)?);
-  spec.decode_covering_bytes_into(&comp_entry.key, &comp_entry.value, (&[1], &[]), &mut k, &mut v)?;
+  spec.decode_covering_bytes_into(
+    &comp_entry.key,
+    &comp_entry.value,
+    (&[1], &[]),
+    &mut k,
+    &mut v,
+  )?;
   assert_eq!(k, vec![ScalarValue::Int(20)]);
 
   // Declared lengths 0, 1, 2 and 3 fail on all three paths.
@@ -92,7 +107,10 @@ fn r14k6_short_common_handle_rejected_across_all_paths() -> TestResult {
   // Truncated and trailing payloads fail on all three paths.
   let mut trailing = valid_entry.value.clone();
   trailing.push(0x00);
-  for bad_val in [valid_entry.value[..valid_entry.value.len() - 1].to_vec(), trailing] {
+  for bad_val in [
+    valid_entry.value[..valid_entry.value.len() - 1].to_vec(),
+    trailing,
+  ] {
     let bad = IndexEntry {
       key: valid_entry.key.clone(),
       value: bad_val,
@@ -122,7 +140,7 @@ fn r14k11_key_position_rejects_value_tags_and_sentinels() -> TestResult {
     enc_val(KeyDatum::Uint(10))?,
     enc_val(KeyDatum::Bytea(Cow::Borrowed(b"ab")))?,
     enc_val(KeyDatum::Vector(vector))?,
-    vec![MAX_TAG],
+    vec![0xFA],
     vec![BYTEA_TAG],
   ];
   let mut k = Vec::new();
@@ -151,7 +169,7 @@ fn r14k11_key_position_rejects_value_tags_and_sentinels() -> TestResult {
       "covering skip accepted {bad_col:?}"
     );
   }
-  // A lone `BYTEA_TAG` (`KeyDatum::Min`) as the entire key body is rejected too.
+  // A lone `BYTEA_TAG` as the entire key body is rejected too.
   let mut min_key = prefix;
   min_key.push(BYTEA_TAG);
   let min_entry = IndexEntry {
@@ -196,7 +214,7 @@ fn r14k11_value_position_rejects_key_tags_and_sentinels() -> TestResult {
     enc_key(KeyDatum::Uint(10))?,
     enc_key(KeyDatum::Bytea(Cow::Borrowed(b"ab")))?,
     enc_key(KeyDatum::Vector(vector))?,
-    vec![MAX_TAG],
+    vec![0xFA],
     vec![BYTEA_TAG],
   ];
   let mut k = Vec::new();
@@ -216,13 +234,25 @@ fn r14k11_value_position_rejects_key_tags_and_sentinels() -> TestResult {
     // Rejected both when decoded (pos 0) and when skipped (only pos 1 needed).
     assert!(
       plain_spec
-        .decode_covering_bytes_into(&bad_entry.key, &bad_entry.value, (&[0], &[0]), &mut k, &mut v)
+        .decode_covering_bytes_into(
+          &bad_entry.key,
+          &bad_entry.value,
+          (&[0], &[0]),
+          &mut k,
+          &mut v
+        )
         .is_err(),
       "covering decode accepted {bad_col:?}"
     );
     assert!(
       plain_spec
-        .decode_covering_bytes_into(&bad_entry.key, &bad_entry.value, (&[0], &[1]), &mut k, &mut v)
+        .decode_covering_bytes_into(
+          &bad_entry.key,
+          &bad_entry.value,
+          (&[0], &[1]),
+          &mut k,
+          &mut v
+        )
         .is_err(),
       "covering skip accepted {bad_col:?}"
     );

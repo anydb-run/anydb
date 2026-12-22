@@ -48,7 +48,7 @@ struct FrameView<'a> {
 }
 
 /// Evaluates one window aggregate argument at a partition position.
-fn eval_expr_at<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn eval_expr_at<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   part: &PartitionView<'_>,
   position: usize,
   expr: Option<&ScalarExpr>,
@@ -77,7 +77,7 @@ fn cell_value(part: &PartitionView<'_>, position: usize, col: usize) -> Option<O
 }
 
 /// Evaluates a `FILTER` predicate at one partition position.
-fn row_passes<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn row_passes<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   filter: Option<&Predicate>,
   part: &PartitionView<'_>,
   position: usize,
@@ -97,7 +97,7 @@ fn row_passes<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Evaluates a window value function argument at one partition position.
-fn frame_arg_at<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn frame_arg_at<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   part: &PartitionView<'_>,
   position: usize,
   arg: &ScalarExpr,
@@ -114,7 +114,7 @@ fn frame_arg_at<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Finalizes a window aggregate against the declared output type.
-fn finalize_window_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn finalize_window_agg<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   state: &AggState,
   func: AggFunc,
   out_ty: Option<SqlType>,
@@ -133,13 +133,13 @@ struct SlideRange {
 }
 
 /// Shared partitioned row context for sliding window scans.
-struct SlideFrame<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient> {
+struct SlideFrame<'a, D: SqlDialect, P: SysViewHostSpi, B: KvStore> {
   part: &'a PartitionView<'a>,
   filter: Option<&'a Predicate>,
   ctx: &'a ExecContext<D, P, B>,
 }
 
-impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> SlideFrame<'_, D, P, B> {
+impl<D: SqlDialect, P: SysViewHostSpi, B: KvStore> SlideFrame<'_, D, P, B> {
   fn passes(&self, scan: &mut FrameScan<'_, '_>, position: usize) -> Result<bool> {
     scan.tick(self.ctx)?;
     row_passes(self.filter, self.part, position, self.ctx)
@@ -160,7 +160,7 @@ struct ExtremeSlide<'a> {
 
 /// Advances a monotonic min/max deque over one sliding frame, honoring FILTER
 /// and NULL inputs through a shared value reader.
-fn slide_extreme<D: SqlDialect, P: SysViewHostSpi, B: KvClient, F>(
+fn slide_extreme<D: SqlDialect, P: SysViewHostSpi, B: KvStore, F>(
   scan: &mut FrameScan<'_, '_>,
   deque: &mut VecDeque<usize>,
   slide: ExtremeSlide<'_>,
@@ -220,7 +220,7 @@ where
 
 /// Advances one removable aggregate state over a sliding frame, honoring
 /// FILTER and a shared value reader.
-fn slide_removable<D: SqlDialect, P: SysViewHostSpi, B: KvClient, F>(
+fn slide_removable<D: SqlDialect, P: SysViewHostSpi, B: KvStore, F>(
   scan: &mut FrameScan<'_, '_>,
   state: &mut AggState,
   slide: &mut SlideRange,
@@ -263,7 +263,7 @@ where
   Ok(())
 }
 
-fn scan_aggregate<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn scan_aggregate<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   scan: &mut FrameScan<'_, '_>,
   args: ScanArgs<'_>,
   func: AggFunc,
@@ -312,7 +312,7 @@ struct ScanArgs<'a> {
   out_ty: Option<SqlType>,
 }
 
-fn scan_aggregate_expr<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+fn scan_aggregate_expr<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   scan: &mut FrameScan<'_, '_>,
   args: ScanArgs<'_>,
   func: AggFunc,

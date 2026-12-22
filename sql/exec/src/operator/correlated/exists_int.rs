@@ -217,7 +217,7 @@ pub(crate) enum ExistsIntTable {
 ///
 /// Returns `Ok(true)` when `exists.int_table` was populated and `Ok(false)`
 /// when the caller should fall back to the byte-keyed hash table.
-pub(super) async fn init_decorrelated_exists_int<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn init_decorrelated_exists_int<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &mut DecorrelatedExists<B>,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<bool> {
@@ -251,7 +251,7 @@ pub(super) async fn init_decorrelated_exists_int<D: SqlDialect, P: SysViewHostSp
   Ok(true)
 }
 
-async fn init_int_set<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn init_int_set<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &mut DecorrelatedExists<B>,
   key_kind: ExistsIntKey,
   budget: usize,
@@ -305,7 +305,7 @@ async fn init_int_set<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(ExistsIntTable::Set(table))
 }
 
-async fn init_int_two_distinct<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn init_int_two_distinct<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   exists: &mut DecorrelatedExists<B>,
   key_kind: ExistsIntKey,
   outer_col: usize,
@@ -381,7 +381,7 @@ async fn init_int_two_distinct<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 }
 
 /// Evaluates one outer row against a compact integer `EXISTS` table.
-pub(super) async fn probe_exists_int_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn probe_exists_int_row<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   table: &ExistsIntTable,
   outer_key_li: &[OuterKeyExpr],
   row: &[OwnedDatum],
@@ -425,7 +425,7 @@ pub(super) async fn probe_exists_int_row<D: SqlDialect, P: SysViewHostSpi, B: Kv
 
 /// Probes one outer `DataChunk` directly against a compact integer table,
 /// avoiding row materialization on direct-column correlation keys.
-pub(super) async fn probe_exists_int_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(super) async fn probe_exists_int_chunk<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   table: &ExistsIntTable,
   outer_key_li: &[OuterKeyExpr],
   chunk: &DataChunk,

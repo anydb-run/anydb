@@ -3,8 +3,8 @@
 //! validation.
 //!
 //! The router owns the local mutation overlay, the savepoint stack and the
-//! read/predicate sets. TiKV only sees a lock or a prewrite when the SQL layer
-//! is actually ready for it, so an `EXCEPTION` block can roll back a
+//! read/predicate sets. The KV store only sees a lock or a write when the SQL
+//! layer is actually ready for it, so an `EXCEPTION` block can roll back a
 //! subtransaction without issuing a single range-lock release for outer keys.
 //! Every savepoint depth keeps an undo log of the keys it touched, so a
 //! `ROLLBACK TO` or `RELEASE` costs O(K) in the subtransaction's own work.
@@ -27,31 +27,34 @@ use anydb_base::{
   KeyspaceId, LeaseOwnerId, RawUsageDelta, TableId, TimeoutBudget, TimeoutKind, cold_stack,
 };
 use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
-use anydb_kv::{CommitCheckErr, KvClient, KvError, ReadMode, TiKvClient, TiKvTxn, TxnCfg};
+use anydb_kv_spi::{KvErr, KvStore, KvTxn};
 use anydb_tuple::KeyBuf;
 use commit_util::{CommitAttemptGuard, check_schema_fence_batch, commit_error};
-use hipstr::LocalHipStr;
+use hlc_clock::HlcTs;
 use ihash::{HashSet, HashSetExt};
 use overlay::{SavepointLog, TxnWriteState};
 use smallvec::SmallVec;
 use types::{
   IsolationLevel, Notice, STAGED_WRITE_FORBIDDEN, SqlTxnCfg, TsoClock, TxnDdlPolicy, TxnLifecycle,
-  TxnOutcome, TxnStateTag, UNDETERMINED_COMMIT_MSG,
+  TxnMode, TxnOutcome, TxnStateTag,
 };
 
-use crate::error::{Error, Result};
+use crate::error::{
+  Error, Result, budget_deadline, hlc_to_tso_u64, tso_to_hlc_u64, undetermined_err,
+};
 
 /// One inline savepoint usage entry: depth and raw usage delta.
 type UsageEntry = (u32, RawUsageDelta);
 
-/// One SQL transaction over a static KV client.
-///
-/// The client defaults to the production TiKV client; every method works for
-/// any [`KvClient`].
-pub struct SqlTxn<B: KvClient = TiKvClient> {
-  txn: TiKvTxn<B>,
+/// One SQL transaction over a static KV store.
+pub struct SqlTxn<B: KvStore> {
+  txn: Option<B::Txn>,
   backend: B,
-  kv_cfg: TxnCfg,
+  keyspace_id: KeyspaceId,
+  mode: TxnMode,
+  start_ts: u64,
+  read_hlc: Option<HlcTs>,
+  commit_ts: Option<u64>,
   snapshot_ts: Option<u64>,
   isolation: IsolationLevel,
   lifecycle: TxnLifecycle,
@@ -59,7 +62,6 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   idle_deadline: Option<Instant>,
   lock_wait_ms: u64,
   enable_rc_check_ts: bool,
-  request_source: Option<LocalHipStr<'static>>,
   schema_validator: Option<Rc<SchemaValidator>>,
   ssi_snapshot: Option<ssi::SsiSnapshotProof>,
   schema_fence_li: Vec<SchemaFence>,
@@ -80,44 +82,44 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   outer_lock_lost: bool,
 }
 
-impl<B: KvClient> SqlTxn<B> {
+impl<B: KvStore> SqlTxn<B> {
   /// Starts a transaction over one KV backend.
-  ///
-  /// The backend already carries its keyspace, so an injected simulator and a
-  /// real TiKV cluster share this single entry point.
   pub async fn begin(backend: B, cfg: SqlTxnCfg) -> Result<Self> {
     Self::begin_with_start_ts(backend, cfg, 0).await
   }
 
-  /// Starts a transaction over one KV backend using a prefetched `start_ts`.
-  ///
-  /// Reuses [`TiKvTxn::begin_at`] and unified initialization while skipping a
-  /// duplicate `tso()` RPC when `start_ts` is non-zero.
-  pub async fn begin_with_start_ts(backend: B, mut cfg: SqlTxnCfg, start_ts: u64) -> Result<Self> {
-    if cfg.isolation == IsolationLevel::ReadCommitted && cfg.enable_rc_check_ts {
-      cfg.kv.read_mode = ReadMode::RcCheckTs;
-    }
-    let effective_ts = if start_ts != 0 {
-      start_ts
+  /// Starts a transaction over one KV backend using an optional explicit `start_ts`.
+  pub async fn begin_with_start_ts(backend: B, cfg: SqlTxnCfg, start_ts: u64) -> Result<Self> {
+    let deadline = budget_deadline(cfg.budget)?;
+    let txn = backend.begin(deadline).await?;
+    let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
+    let override_ts = if start_ts != 0 {
+      Some(start_ts)
     } else {
-      cfg.snapshot_ts.unwrap_or(0)
+      cfg.snapshot_ts.filter(|&ts| ts != 0)
     };
-    let txn = TiKvTxn::begin_at(backend.clone(), cfg.kv, cfg.budget, effective_ts).await?;
-    Ok(Self::new(txn, backend, cfg))
+    let effective_ts = override_ts.unwrap_or(raw_ts);
+    let read_hlc = override_ts.map(tso_to_hlc_u64);
+    Ok(Self::new(txn, backend, cfg, effective_ts, read_hlc))
   }
 
   /// Wraps a started transaction.
-  fn new(txn: TiKvTxn<B>, backend: B, cfg: SqlTxnCfg) -> Self {
-    let request_source = cfg.request_source.clone();
-    let txn = match request_source.clone() {
-      Some(source) => txn.with_request_source(source),
-      None => txn,
-    };
-    let clock = TsoClock::new(txn.start_ts(), Instant::now());
+  fn new(
+    txn: B::Txn,
+    backend: B,
+    cfg: SqlTxnCfg,
+    start_ts: u64,
+    read_hlc: Option<HlcTs>,
+  ) -> Self {
+    let clock = TsoClock::new(start_ts, Instant::now());
     Self {
-      txn,
+      txn: Some(txn),
       backend,
-      kv_cfg: cfg.kv,
+      keyspace_id: cfg.keyspace_id,
+      mode: cfg.mode,
+      start_ts,
+      read_hlc,
+      commit_ts: None,
       snapshot_ts: cfg.snapshot_ts,
       isolation: cfg.isolation,
       lifecycle: TxnLifecycle::Active,
@@ -125,7 +127,6 @@ impl<B: KvClient> SqlTxn<B> {
       idle_deadline: cfg.idle_deadline,
       lock_wait_ms: cfg.lock_wait_ms,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
-      request_source,
       schema_validator: None,
       ssi_snapshot: None,
       schema_fence_li: cfg.schema_fence.into_iter().collect(),
@@ -142,6 +143,25 @@ impl<B: KvClient> SqlTxn<B> {
       write_xid: None,
       outer_lock_lost: false,
     }
+  }
+
+  /// Allocates a fresh monotonic timestamp from the backend clock.
+  pub(super) async fn fresh_ts(&self) -> Result<u64> {
+    let deadline = budget_deadline(self.budget)?;
+    let probe = self.backend.begin(deadline).await?;
+    let ts = hlc_to_tso_u64(probe.start_ts())?;
+    let _ = probe.rollback().await;
+    Ok(ts)
+  }
+
+  /// Mutable reference to the active KV transaction handle.
+  pub(super) fn active_txn_mut(&mut self) -> Result<&mut B::Txn> {
+    self.txn.as_mut().ok_or_else(undetermined_err)
+  }
+
+  /// Shared reference to the active KV transaction handle.
+  pub(super) fn active_txn(&self) -> Result<&B::Txn> {
+    self.txn.as_ref().ok_or_else(undetermined_err)
   }
 
   /// Current PostgreSQL status marker.
@@ -162,16 +182,16 @@ impl<B: KvClient> SqlTxn<B> {
     self.depth
   }
 
-  /// API v2 keyspace identifier backing this transaction.
+  /// Logical keyspace identifier bound to this transaction.
   #[inline]
-  pub fn keyspace_id(&self) -> KeyspaceId {
-    self.backend.keyspace().id()
+  pub const fn keyspace_id(&self) -> KeyspaceId {
+    self.keyspace_id
   }
 
   /// Transaction start timestamp.
   #[inline]
-  pub fn start_ts(&self) -> u64 {
-    self.txn.start_ts()
+  pub const fn start_ts(&self) -> u64 {
+    self.start_ts
   }
 
   /// Resolved deadline budget.
@@ -184,7 +204,6 @@ impl<B: KvClient> SqlTxn<B> {
   #[inline]
   pub fn set_budget(&mut self, budget: TimeoutBudget) {
     self.budget = budget;
-    self.txn.set_budget(budget);
   }
 
   /// Advances the schema-lease projection clock with a caller-observed TSO.
@@ -357,10 +376,12 @@ impl<B: KvClient> SqlTxn<B> {
       .and_then(|state| state.first_locked_depth.get(key).copied())
   }
 
-  /// Whether a pipelined chunk already reached TiKV.
+  /// Whether a pipelined chunk already flushed into the KV write buffer.
   #[inline]
   pub fn is_flushed(&self) -> bool {
-    self.txn.state().is_flushed()
+    self
+      .write_ref()
+      .is_some_and(|state| !state.flushed.is_empty())
   }
 
   /// Marks the transaction aborted after a statement failure.
@@ -395,9 +416,7 @@ impl<B: KvClient> SqlTxn<B> {
     self.sync_undetermined();
     match self.lifecycle {
       TxnLifecycle::Failed => return Err(Error::InFailedTransaction),
-      TxnLifecycle::Undetermined => {
-        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
-      }
+      TxnLifecycle::Undetermined => return Err(undetermined_err()),
       TxnLifecycle::Idle => {
         self.restart().await?;
         return Ok(None);
@@ -422,7 +441,7 @@ impl<B: KvClient> SqlTxn<B> {
     self.sync_undetermined();
     match self.lifecycle {
       TxnLifecycle::Failed => Err(Error::InFailedTransaction),
-      TxnLifecycle::Undetermined => Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG))),
+      TxnLifecycle::Undetermined => Err(undetermined_err()),
       TxnLifecycle::Idle => Ok(None),
       TxnLifecycle::Active | TxnLifecycle::Staged { .. } => self.commit().await.map(Some),
     }
@@ -434,9 +453,7 @@ impl<B: KvClient> SqlTxn<B> {
     match self.lifecycle {
       TxnLifecycle::Idle => return Err(Error::NotActive),
       TxnLifecycle::Failed => return Err(Error::InFailedTransaction),
-      TxnLifecycle::Undetermined => {
-        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
-      }
+      TxnLifecycle::Undetermined => return Err(undetermined_err()),
       TxnLifecycle::Active => {
         if let Some(outcome) = self.stage_before_commit().await? {
           return Ok(outcome);
@@ -478,8 +495,8 @@ impl<B: KvClient> SqlTxn<B> {
         return Err(err);
       }
     };
-    let has_flushed = self.txn.state().is_flushed();
-    let has_kv_write = !self.txn.state().mutation_li().is_empty();
+    let has_flushed = self.is_flushed();
+    let has_kv_write = self.write_ref().is_some_and(|state| state.has_kv_write);
     if write_n == 0 && !has_flushed && !has_kv_write {
       return Ok(Some(self.finish_read_only(start_ts).await?));
     }
@@ -494,12 +511,12 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Resumes a commit whose overlay writes were already staged into KV.
   async fn resume_staged_before_commit(&mut self, ssi_done: bool) -> Result<Option<TxnOutcome>> {
-    if let Some(commit_ts) = self.txn.state().commit_ts() {
+    if let Some(commit_ts) = self.commit_ts {
       return Ok(Some(self.finish_committed(commit_ts)));
     }
-    if !self.txn.state().is_active() {
+    if self.txn.is_none() {
       self.lifecycle = TxnLifecycle::Undetermined;
-      return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
+      return Err(undetermined_err());
     }
     self.check_deadline()?;
     self.validate_schema_fence_li().await?;
@@ -565,26 +582,12 @@ impl<B: KvClient> SqlTxn<B> {
     if !self.isolation.is_serializable() {
       return HashSet::new();
     }
-    let mut out: HashSet<KeyBuf> = self
-      .write_ref()
-      .map(|state| state.overlay.keys().cloned().collect())
-      .unwrap_or_default();
-    out.extend(
-      self
-        .txn
-        .state()
-        .mutation_li()
-        .iter()
-        .map(|entry| KeyBuf::from_slice(&entry.key)),
-    );
-    out.extend(
-      self
-        .txn
-        .state()
-        .flushed_key_li()
-        .iter()
-        .map(|key| KeyBuf::from_slice(key)),
-    );
+    let Some(state) = self.write_ref() else {
+      return HashSet::new();
+    };
+    let mut out: HashSet<KeyBuf> = state.overlay.keys().cloned().collect();
+    out.extend(state.staged_key_li.iter().cloned());
+    out.extend(state.flushed.keys().cloned());
     out
   }
 
@@ -595,7 +598,7 @@ impl<B: KvClient> SqlTxn<B> {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
-      if let Err(err) = self.lock_read_set(written_li) {
+      if let Err(err) = self.lock_read_set(written_li).await {
         self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
@@ -604,51 +607,45 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(())
   }
 
-  /// Drives `commit_in_place` while guarding against cancelled commit attempts.
+  /// Drives `KvTxn::commit` while guarding against cancelled commit attempts.
   async fn commit_staged(&mut self) -> Result<TxnOutcome> {
     let range_check = self.isolation.is_serializable()
       && self
         .write_ref()
         .is_some_and(|state| !state.range_epoch_li.is_empty());
     let start_ts = self.start_ts();
-    let budget = self.budget;
-    let mut guard = CommitAttemptGuard::arm(&mut self.txn, &mut self.lifecycle);
-    let result = if range_check {
-      let backend = &self.backend;
-      let write = self.write.as_deref();
-      let request_source = &self.request_source;
-      cold_stack(guard.txn.commit_in_place_checked(true, || async move {
-        if let Some(state) = write {
-          ssi::validate_range_epochs(
-            backend,
-            &state.range_epoch_li,
-            start_ts,
-            budget,
-            request_source,
-          )
-          .await?;
-        }
-        Ok(())
-      }))
-      .await
-    } else {
-      cold_stack(guard.txn.commit_in_place())
-        .await
-        .map_err(CommitCheckErr::Kv)
+    if range_check
+      && let Some(state) = self.write.as_deref()
+      && let Err(err) =
+        ssi::validate_range_epochs(&self.backend, &state.range_epoch_li, start_ts, self.budget)
+          .await
+    {
+      self.lifecycle = TxnLifecycle::Failed;
+      return Err(err);
+    }
+    let deadline = match budget_deadline(self.budget) {
+      Ok(deadline) => deadline,
+      Err(err) => {
+        self.lifecycle = TxnLifecycle::Failed;
+        return Err(err);
+      }
     };
+    let Some(txn) = self.txn.take() else {
+      self.lifecycle = TxnLifecycle::Undetermined;
+      return Err(undetermined_err());
+    };
+    let mut guard = CommitAttemptGuard::arm(&mut self.lifecycle);
+    let result = cold_stack(txn.commit(deadline)).await;
     guard.disarm();
     drop(guard);
     match result {
-      Ok(outcome) => Ok(self.finish_committed(outcome.commit_ts)),
-      Err(CommitCheckErr::Check(err)) => {
-        self.lifecycle = TxnLifecycle::Failed;
-        Err(err)
+      Ok(outcome) => {
+        let commit_ts = hlc_to_tso_u64(outcome.commit_ts)?;
+        self.commit_ts = Some(commit_ts);
+        Ok(self.finish_committed(commit_ts))
       }
-      Err(CommitCheckErr::Kv(err)) => {
-        if !self.txn.state().is_active()
-          && self.txn.state().commit_ts().is_none()
-          && !matches!(err, KvError::TxnNotFound | KvError::TxnLockNotFound)
-        {
+      Err(err) => {
+        if matches!(err, KvErr::Unavailable(_) | KvErr::Internal(_)) {
           self.lifecycle = TxnLifecycle::Undetermined;
         } else {
           self.lifecycle = TxnLifecycle::Failed;
@@ -660,7 +657,9 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Finishes a transaction that wrote nothing.
   async fn finish_read_only(&mut self, start_ts: u64) -> Result<TxnOutcome> {
-    if let Err(err) = self.txn.rollback_in_place().await {
+    if let Some(txn) = self.txn.take()
+      && let Err(err) = txn.rollback().await
+    {
       self.lifecycle = TxnLifecycle::Failed;
       return Err(err.into());
     }
@@ -686,20 +685,23 @@ impl<B: KvClient> SqlTxn<B> {
       self.clear_local();
       return Ok(());
     }
-    let result = if self.txn.state().commit_ts().is_some() {
-      Err(KvError::RegionError("transaction is already committed"))
-    } else {
-      self.txn.rollback_in_place().await
-    };
-    if let Err(err) = result {
-      if self.txn.state().is_active() {
-        // Keep local state and stay non-idle so rollback can be retried.
-        if self.lifecycle == TxnLifecycle::Active {
-          self.lifecycle = TxnLifecycle::Failed;
-        }
-      } else {
-        self.clear_local();
-        self.lifecycle = TxnLifecycle::Idle;
+    if self.lifecycle == TxnLifecycle::Undetermined {
+      self.clear_local();
+      self.lifecycle = TxnLifecycle::Idle;
+      return Err(undetermined_err());
+    }
+    if self.commit_ts.is_some() {
+      self.clear_local();
+      self.lifecycle = TxnLifecycle::Idle;
+      return Err(Error::Kv(KvErr::Unavailable(
+        "transaction is already committed".into(),
+      )));
+    }
+    if let Some(txn) = self.txn.take()
+      && let Err(err) = txn.rollback().await
+    {
+      if self.lifecycle == TxnLifecycle::Active {
+        self.lifecycle = TxnLifecycle::Failed;
       }
       return Err(err.into());
     }
@@ -710,14 +712,16 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Restarts a fresh transaction after an implicit commit.
   async fn restart(&mut self) -> Result<()> {
-    let start_ts = self.snapshot_ts.unwrap_or(0);
-    let mut txn =
-      TiKvTxn::begin_at(self.backend.clone(), self.kv_cfg, self.budget, start_ts).await?;
-    if let Some(source) = self.request_source.clone() {
-      txn = txn.with_request_source(source);
-    }
-    let clock = TsoClock::new(txn.start_ts(), Instant::now());
-    self.txn = txn;
+    let deadline = budget_deadline(self.budget)?;
+    let txn = self.backend.begin(deadline).await?;
+    let raw_ts = hlc_to_tso_u64(txn.start_ts())?;
+    let override_ts = self.snapshot_ts.filter(|&ts| ts != 0);
+    let effective_ts = override_ts.unwrap_or(raw_ts);
+    let clock = TsoClock::new(effective_ts, Instant::now());
+    self.txn = Some(txn);
+    self.start_ts = effective_ts;
+    self.read_hlc = override_ts.map(tso_to_hlc_u64);
+    self.commit_ts = None;
     self.clock = clock;
     self.lifecycle = TxnLifecycle::Active;
     self.stmt_ts = None;
@@ -729,8 +733,8 @@ impl<B: KvClient> SqlTxn<B> {
   /// Syncs a staged transaction whose KV commit attempt already ran.
   pub(super) fn sync_undetermined(&mut self) {
     if matches!(self.lifecycle, TxnLifecycle::Staged { .. })
-      && !self.txn.state().is_active()
-      && self.txn.state().commit_ts().is_none()
+      && self.txn.is_none()
+      && self.commit_ts.is_none()
     {
       self.lifecycle = TxnLifecycle::Undetermined;
     }
@@ -743,9 +747,7 @@ impl<B: KvClient> SqlTxn<B> {
       TxnLifecycle::Failed => return Err(Error::InFailedTransaction),
       TxnLifecycle::Idle => return Err(Error::NotActive),
       TxnLifecycle::Staged { .. } => return Err(Error::Unsupported(STAGED_WRITE_FORBIDDEN)),
-      TxnLifecycle::Undetermined => {
-        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
-      }
+      TxnLifecycle::Undetermined => return Err(undetermined_err()),
       TxnLifecycle::Active => {}
     }
     self.check_deadline()

@@ -4,7 +4,7 @@
 
 use anydb_base::{ColId, OwnedDatum, next_key};
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{
   IsolationLevel, SqlTxnCfg, TableStore, ssi_range_bounds,
 };
@@ -41,7 +41,7 @@ fn name_of(row: &[OwnedDatum]) -> &str {
 fn multi_page_scan_keeps_overlay_and_respects_byte_budget() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let store = TableStore::new(meta, ColId::new(1))?;
     let projection = [ColId::new(1), ColId::new(2)];
@@ -112,7 +112,7 @@ fn multi_page_scan_keeps_overlay_and_respects_byte_budget() -> TestResult {
 fn multi_page_scan_tracks_actual_ssi_interval_across_region_split() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let store = TableStore::new(meta, ColId::new(1))?;
     let projection = [ColId::new(1), ColId::new(2)];
@@ -148,11 +148,6 @@ fn multi_page_scan_tracks_actual_ssi_interval_across_region_split() -> TestResul
       &[ssi_range_bounds(PHYS_TABLE, &store.row_key(&Handle::Int(1)),
         &next_key(&store.row_key(&Handle::Int(3))),
       )]
-    );
-    assert!(
-      cluster
-        .split_region(&store.row_key(&Handle::Int(6)))
-        .is_some()
     );
 
     let mut ids: Vec<i64> = page_li.iter().map(|item| id_of(item)).collect();

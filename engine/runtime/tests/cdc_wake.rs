@@ -1,13 +1,16 @@
 //! Catalog feed readiness wakeup contract.
 
 use core::{cell::Cell, error, future::pending, time::Duration};
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
-use anydb_base::{EngineKind, KeyspaceId, Tso};
+use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceId, Tso};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvResult};
-use anydb_runtime::runtime::{CdcFeedSpi, GrpcFeed};
-use hio::{Runtime, sync::Notify, time::timeout};
+use anydb_kv_spi::{CdcEvent, CdcSource, KvResult};
+use anydb_runtime::runtime::{BackgroundCdcFeed, CdcFeedSpi};
+use hio::Runtime;
+use hio_exec::timeout;
+use hio_sync::Notify;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -19,15 +22,16 @@ struct GateSource {
 }
 
 impl CdcSource for GateSource {
-  async fn poll_commit(&self, _req: CdcPollReq) -> KvResult<CdcPollResp> {
+  async fn poll_cdc(
+    &self,
+    _after_ts: HlcTs,
+    _limit: usize,
+    _deadline: Option<Instant>,
+  ) -> KvResult<Vec<CdcEvent>> {
     if !self.released.replace(true) {
       self.gate.notified().await;
     }
-    Ok(CdcPollResp::default())
-  }
-
-  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> KvResult<Option<Vec<u8>>> {
-    Ok(None)
+    Ok(Vec::new())
   }
 }
 
@@ -38,16 +42,17 @@ struct IdleSource {
 }
 
 impl CdcSource for IdleSource {
-  async fn poll_commit(&self, _req: CdcPollReq) -> KvResult<CdcPollResp> {
+  async fn poll_cdc(
+    &self,
+    _after_ts: HlcTs,
+    _limit: usize,
+    _deadline: Option<Instant>,
+  ) -> KvResult<Vec<CdcEvent>> {
     if self.first.replace(true) {
       pending().await
     } else {
-      Ok(CdcPollResp::default())
+      Ok(Vec::new())
     }
-  }
-
-  async fn read_at(&self, _key: Vec<u8>, _ts: u64) -> KvResult<Option<Vec<u8>>> {
-    Ok(None)
   }
 }
 
@@ -66,7 +71,7 @@ fn ready_wake_fires_after_a_batch_reaches_the_ring() -> TestResult {
       keyspace,
       cfg,
     );
-    let mut feed = GrpcFeed::from_pipeline(pipeline);
+    let mut feed = BackgroundCdcFeed::from_pipeline(pipeline);
     let wake = feed.ready_wake();
     assert!(
       timeout(Duration::from_millis(20), wake.notified())
@@ -104,7 +109,7 @@ fn catalog_feed_drops_idle_empty_batches() -> TestResult {
       cfg,
     );
     let wake = Rc::new(Notify::new());
-    let mut feed = GrpcFeed::from_pipeline_ready_only(pipeline, Rc::clone(&wake));
+    let mut feed = BackgroundCdcFeed::from_pipeline_ready_only(pipeline, Rc::clone(&wake));
     assert!(
       timeout(Duration::from_millis(40), wake.notified())
         .await

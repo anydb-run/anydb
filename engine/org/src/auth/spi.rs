@@ -17,7 +17,7 @@ use crate::{
   key::ConnLeaseScope,
   lookup::{AuthLookup, OrgLoader, build_lookup},
   quota::lease_scope_slot,
-  tikv::ConnLeaseStore,
+  store::ConnLeaseStore,
 };
 
 impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {

@@ -2,29 +2,23 @@
 
 use std::error::Error as StdError;
 
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn StdError>>;
-type TxnResult = Result<SqlTxn<MockTiKvClient>, Box<dyn StdError>>;
+type TxnResult = Result<SqlTxn<ScopedMemKvStore>, Box<dyn StdError>>;
 
-async fn begin(cluster: &MockCluster) -> TxnResult {
-  let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new(),
-    )
-    .await?,
-  )
+async fn begin(cluster: &MockKvCluster) -> TxnResult {
+  let store = cluster.scoped_by_name("anydb")?;
+  Ok(SqlTxn::begin(store, SqlTxnCfg::new()).await?)
 }
 
 #[test]
 fn read_only_short_txn_keeps_overlay_lazy() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster).await?;
     assert!(txn.overlay().is_none());
     assert_eq!(txn.get(b"missing").await?, None);
@@ -42,7 +36,7 @@ fn read_only_short_txn_keeps_overlay_lazy() -> TestResult {
 fn read_only_savepoint_cycle_keeps_overlay_lazy() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster).await?;
     txn.savepoint("s1")?;
     assert!(txn.overlay().is_none());

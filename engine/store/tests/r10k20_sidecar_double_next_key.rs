@@ -2,30 +2,24 @@
 
 use std::error;
 
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   owner: u64,
-) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new().with_owner(Some(owner)),
-    )
-    .await?,
-  )
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  Ok(SqlTxn::begin(store, SqlTxnCfg::new().with_owner(Some(owner))).await?)
 }
 
 #[test]
 fn sidecar_tracks_boundary_and_prefixed_keys_independently() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let prefix = b"P".to_vec();
     let boundary = {
       let mut key = prefix.clone();
@@ -55,7 +49,7 @@ fn sidecar_tracks_boundary_and_prefixed_keys_independently() -> TestResult {
 #[test]
 fn all_ff_prefix_sidecar_delta_closes_to_zero_on_delete() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let first_key = vec![0xff, 0x00, 0x01];
     let last_key = vec![0xff, 0xff, 0x02];
 

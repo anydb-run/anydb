@@ -5,9 +5,9 @@ use std::{path::PathBuf, rc::Rc};
 
 use anydb_base::{SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect, SqlDialect};
-use hio::chan::{AsyncRx, RecvErr, TryRecvErr, spsc};
+use hio_chan::{AsyncRx, RecvErr, TryRecvErr, spsc};
 
 use crate::{
   chunk::DataChunk,
@@ -16,6 +16,7 @@ use crate::{
   eval::SysViewHostSpi,
   operator::{HashJoinExec, JoinKind, RemoteJoinConfig},
   parallel::{
+    ParallelNoKv,
     bus::{
       JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
       join_reply_channel, join_reply_tx,
@@ -84,10 +85,7 @@ impl ParallelJoinDesc {
       .into_iter()
       .map(SendScalar::into_local)
       .collect::<Result<Vec<_>>>()?;
-    let residual = self
-      .residual
-      .map(SendPredicate::into_local)
-      .transpose()?;
+    let residual = self.residual.map(SendPredicate::into_local).transpose()?;
     let config = RemoteJoinConfig {
       build_ty: self.build_ty,
       probe_ty: self.probe_ty,
@@ -165,7 +163,7 @@ impl ParallelJoinRun {
   }
 
   /// Sends one request to a peer, honouring bounded queue capacity and abort.
-  pub(crate) async fn send<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn send<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &self,
     ctx: &mut ExecContext<D, P, B>,
     peer: usize,
@@ -180,7 +178,7 @@ impl ParallelJoinRun {
   }
 
   /// Waits for one reply, mapping worker failures and cancellation.
-  pub(crate) async fn recv<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  pub(crate) async fn recv<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<ParallelReply> {
@@ -241,7 +239,7 @@ fn join_parallel_error(kind: ParallelError) -> Error {
 
 /// One join job owned by a SQL worker core.
 pub(crate) struct WorkerJoinJob {
-  join: HashJoinExec<TiKvClient>,
+  join: HashJoinExec<ParallelNoKv>,
   now_micro: i64,
   effect: Option<Rc<RefCell<EvalEffect>>>,
   send_matched: bool,
@@ -271,7 +269,7 @@ async fn drive_probe_chunk<D: SqlDialect, P: SysViewHostSpi>(
   job_id: u64,
   chunk: DataChunk,
   hash_li: Option<Vec<Option<u64>>>,
-  ctx: &mut ExecContext<D, P, TiKvClient>,
+  ctx: &mut ExecContext<D, P, ParallelNoKv>,
 ) -> Result<()> {
   job
     .join
@@ -313,7 +311,7 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
   job: &mut WorkerJoinJob,
   worker_idx: usize,
   job_id: u64,
-  ctx: &mut ExecContext<D, P, TiKvClient>,
+  ctx: &mut ExecContext<D, P, ParallelNoKv>,
 ) -> Result<()> {
   job.join.remote_probe_finish_start(ctx).await?;
   loop {
@@ -337,11 +335,7 @@ async fn drive_probe_finish<D: SqlDialect, P: SysViewHostSpi>(
   }
   if job.send_matched {
     let bits = job.join.remote_matched_bits();
-    send_join_reply(
-      &mut job.reply,
-      ParallelReply::JoinMatched { job_id, bits },
-    )
-    .await?;
+    send_join_reply(&mut job.reply, ParallelReply::JoinMatched { job_id, bits }).await?;
   }
   send_join_reply(
     &mut job.reply,
@@ -361,7 +355,7 @@ pub(crate) async fn run_join_job(
   mut rx: AsyncRx<spsc::Seg<ParallelJob>>,
   init: ParallelJob,
 ) {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, TiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ParallelNoKv>::new_in(TimeoutBudget::empty());
   let mut job: Option<WorkerJoinJob> = None;
   let mut next = Some(init);
   loop {
@@ -391,14 +385,12 @@ pub(crate) async fn run_join_job(
         };
         let budget = config.budget.max(1);
         let kind = config.kind;
-        let send_matched = matches!(mode, JoinShuffleMode::Broadcast)
-          && kind.tracks_build_matches();
-        let mut join = HashJoinExec::<TiKvClient>::remote_new(config);
+        let send_matched =
+          matches!(mode, JoinShuffleMode::Broadcast) && kind.tracks_build_matches();
+        let mut join = HashJoinExec::<ParallelNoKv>::remote_new(config);
         if let Some(dir) = spill_dir {
-          let build = SpillManager::new(
-            SpillBackend::Hio(HioSpillDevice::new(dir.clone())),
-            budget,
-          );
+          let build =
+            SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(dir.clone())), budget);
           let probe = SpillManager::new(SpillBackend::Hio(HioSpillDevice::new(dir)), budget);
           join.remote_set_spill(build, probe);
         }

@@ -1,7 +1,7 @@
 [package]
 name = "anydb_plan"
-description = "Dialect-generic SQL binder, four-level namespace and TiKV 9 cost-based optimizer"
-keywords = ["database", "sql", "binder", "query-plan", "tikv"]
+description = "Dialect-generic SQL binder, four-level namespace and storage-aware cost-based optimizer"
+keywords = ["database", "sql", "binder", "query-plan", "optimizer"]
 categories = ["database", "compilers"]
 version = "0.1.1"
 edition.workspace = true
@@ -34,7 +34,7 @@ anydb_tuple.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 xor_filter.workspace = true
-
-[dev-dependencies]
-anydb_copr.workspace = true
-anydb_kv_proto.workspace = true
+sampled_ndv = "0.1.0"
+equi_depth = "0.1.0"
+ord_histogram = "0.1.0"
+freq_sketch = "0.1.0"

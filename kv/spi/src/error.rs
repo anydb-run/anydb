@@ -22,6 +22,12 @@ pub enum KvErr {
   /// Conditional `IfAbsent` write matched an existing key.
   #[error("key already exists")]
   AlreadyExists,
+  /// Conditional `IfPresent` write found no live value for the key.
+  #[error("key not found")]
+  KeyNotFound,
+  /// Target key is held by a conflicting lock (`NoWait` policy).
+  #[error("key locked")]
+  KeyLocked,
   /// Key length exceeded the backend limit.
   #[error("key too large")]
   KeyTooLarge,

@@ -2,9 +2,10 @@
 
 use std::net::SocketAddr;
 
-use anydb::{PgModule, module_addr, module_desc, module_li};
+use anydb::{module_addr, module_desc, module_li};
 use anydb_base::{EngineKind, KeyspaceLayout};
 use anydb_engine_spi::EngineModuleSpi;
+use anydb_pg_engine::PgModule;
 
 fn enabled(kind: EngineKind) -> bool {
   match kind {

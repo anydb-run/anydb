@@ -373,7 +373,7 @@ fn collect_roots_and_indegree(
   (root_li, in_degree)
 }
 
-impl<D: SqlDialect> TiKvPushdownSplitter<'_, D> {
+impl<D: SqlDialect> PushdownSplitter<'_, D> {
   /// Splits every maximal non-barrier subtree below `root` into its own pipeline.
   pub fn split_per_leaf(&self, root: PlanId) -> Result<Vec<LeafPushdown>> {
     self.split_per_leaf_with(root, |_| self.ctx.clone())

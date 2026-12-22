@@ -4,7 +4,7 @@ use core::{cmp::min, ffi::c_void, mem::take, ptr::copy_nonoverlapping};
 use std::alloc::dealloc;
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_plugin_spi::PluginScope;
+use anydb_engine_spi::PluginScope;
 
 use super::{ChunkEntry, MEM_RUNTIME, MemErr, MemRuntime, active_scope};
 

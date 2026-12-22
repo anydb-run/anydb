@@ -3,9 +3,9 @@
 use std::error;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
-use anydb_exec::{CopyFormat, CopyParser, CopyToExec, ExecContext, PhysExec, ValuesExec};
-use anydb_kv_mock::MockTiKvClient;
-use anydb_plan::ir::CopyConfig;
+use anydb_exec::{CopyParser, CopyToExec, ExecContext, PhysExec, ValuesExec};
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_plan::ir::{CopyConfig, CopyFormat};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 
@@ -17,8 +17,9 @@ fn text(value: &str) -> OwnedDatum {
   OwnedDatum::Text(value.into())
 }
 
-async fn copy_out(exec: &mut PhysExec<MockTiKvClient>) -> Result<String, Box<dyn error::Error>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+async fn copy_out(exec: &mut PhysExec<ScopedMemKvStore>) -> Result<String, Box<dyn error::Error>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut payload = String::new();
   while let Some(chunk) = pull(exec, &mut ctx).await? {
     for row in chunk.row_iter().collect::<Vec<_>>() {
@@ -106,7 +107,7 @@ fn copy_parser_matches_text_null_ignoring_cr() -> TestResult {
 fn copy_to_exec_emits_header_and_honors_csv_options() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let input: Box<PhysExec<MockTiKvClient>> = Box::new(PhysExec::Values(ValuesExec::new(
+    let input: Box<PhysExec<ScopedMemKvStore>> = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Text, SqlType::Text],
       vec![vec![text("a#b"), OwnedDatum::Null]],
     )));
@@ -130,7 +131,7 @@ fn copy_to_exec_emits_header_and_honors_csv_options() -> TestResult {
 fn copy_to_exec_emits_text_header_and_null_token() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let input: Box<PhysExec<MockTiKvClient>> = Box::new(PhysExec::Values(ValuesExec::new(
+    let input: Box<PhysExec<ScopedMemKvStore>> = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Text, SqlType::Text],
       vec![vec![text("1"), OwnedDatum::Null]],
     )));

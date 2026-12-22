@@ -1,26 +1,23 @@
 //! 64-bit node identity of durable advisory lease owners.
 
-use anydb_base::{NodeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{NodeId, TimeoutBudget};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, Error, LockMode, LockReq, NodeLease,
   Result, advisory_owner_raw, node_lease_key,
 };
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KvStore, KvTxn};
 use hio::MockRuntime;
 
-fn catalog(cluster: &MockCluster) -> Result<Catalog<MockTiKvClient>> {
-  Catalog::new(MockTiKvClient::new(
-    cluster.clone(),
-    cluster.codec("anydb")?,
-  ))
+fn catalog(cluster: &MockKvCluster) -> Result<Catalog<ScopedMemKvStore>> {
+  Catalog::new(cluster.scoped_by_name("anydb")?)
 }
 
 #[test]
 fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -> Result<()> {
   let runtime = MockRuntime::new().map_err(|_| Error::CorruptValue)?;
   runtime.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let holder_catalog = catalog(&cluster)?;
     let big_node = NodeId::new(u64::MAX).ok_or(Error::CorruptValue)?;
     let big_owner = advisory_owner_raw(big_node, 0);
@@ -29,7 +26,7 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 0xFFFF_FFFF_0000_0001);
     let budget = TimeoutBudget::empty();
 
-    let now_ms = tso_physical_ms(holder_catalog.backend().tso().await?);
+    let now_ms = holder_catalog.backend().begin(None).await?.start_ts().physical_ms;
     holder_catalog
       .put_raw(
         &node_lease_key(big_node.get()),

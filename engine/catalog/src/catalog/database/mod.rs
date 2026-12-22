@@ -29,7 +29,7 @@ pub struct RenameDatabaseReq<'a> {
 /// Maximum number of dependent rows deleted by one bounded transaction.
 const DELETE_CHUNK: usize = 512;
 
-impl<B: KvClient> Catalog<B> {
+impl<B: KvStore> Catalog<B> {
   /// Lists every database descriptor belonging to `org_id`.
   pub async fn list_database_li(
     &self,
@@ -101,8 +101,7 @@ impl<B: KvClient> Catalog<B> {
   /// nodes can still be in flight. Returns `None` when no node is live, so the
   /// caller has no proof that any history is safe to drop.
   pub async fn schema_diff_watermark(&self, budget: TimeoutBudget) -> Result<Option<u64>> {
-    let ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(ts);
+    let now_ms = self.store_now_ms(budget).await?;
     let mut watermark: Option<u64> = None;
     for lease in self.list_node_lease_li(budget).await? {
       if lease.is_live(now_ms) {
@@ -130,7 +129,7 @@ impl<B: KvClient> Catalog<B> {
     if watermark == 0 {
       return Ok(0);
     }
-    let ts = self.backend.tso().await?;
+    let ts = self.store_ts_u64(budget).await?;
     let begin = table_prefix_with(SYS_SCHEMA_VER, 0);
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let mut threshold_map: HashMap<(u64, u64), u64> = HashMap::default();
@@ -179,7 +178,8 @@ impl<B: KvClient> Catalog<B> {
     let mut removed = 0_usize;
     let mut attempt = 0_u32;
     loop {
-      let ts = self.backend.tso().await?;
+      let txn = self.begin_txn(budget).await?;
+      let ts = hlc_to_tso_u64(txn.start_ts())?;
       let (pair_li, next) = self
         .scan_page_at(cursor.clone(), end.clone(), ts, DELETE_CHUNK as u32, budget)
         .await?;
@@ -194,12 +194,11 @@ impl<B: KvClient> Catalog<B> {
         }
       }
       if !delete_key_li.is_empty() {
-        let primary = delete_key_li.first().ok_or(Error::CorruptKey)?;
-        let mutation_li: Vec<MutationEntry> = delete_key_li
+        let mutation_li: Vec<CatalogMutation> = delete_key_li
           .iter()
-          .map(|key| MutationEntry::delete(key))
+          .map(|key| CatalogMutation::delete(key))
           .collect();
-        match self.mutate_at(ts, mutation_li, primary, budget).await {
+        match self.commit_txn(txn, mutation_li, budget).await {
           Ok(_) => removed = removed.saturating_add(delete_key_li.len()),
           Err(Error::Kv(err)) if is_cas_conflict(&err) => {
             if attempt >= UPDATE_CONFLICT_RETRY_MAX {
@@ -211,6 +210,8 @@ impl<B: KvClient> Catalog<B> {
           }
           Err(err) => return Err(err),
         }
+      } else {
+        let _ = txn.rollback().await;
       }
       attempt = 0;
       let Some(next) = next else {
@@ -305,12 +306,12 @@ impl<B: KvClient> Catalog<B> {
     );
     let generation = db_generation_key(org_id.get(), meta.db_id.get());
     let initial = vec![
-      MutationEntry::put(&generation, &meta.owner_role_id.get().to_be_bytes())
-        .with_assertion(Assertion::NotExist),
-      MutationEntry::put(&schema_key, &schema.encode()?).with_assertion(Assertion::NotExist),
-      MutationEntry::put(&schema_name_key, &schema.schema_id.get().to_be_bytes())
-        .with_assertion(Assertion::NotExist),
-      MutationEntry::put(&policy_key, &policy.encode()?).with_assertion(Assertion::NotExist),
+      CatalogMutation::put(&generation, &meta.owner_role_id.get().to_be_bytes())
+        .with_cond(WriteCond::IfAbsent),
+      CatalogMutation::put(&schema_key, &schema.encode()?).with_cond(WriteCond::IfAbsent),
+      CatalogMutation::put(&schema_name_key, &schema.schema_id.get().to_be_bytes())
+        .with_cond(WriteCond::IfAbsent),
+      CatalogMutation::put(&policy_key, &policy.encode()?).with_cond(WriteCond::IfAbsent),
     ];
     self
       .insert_database(org_id, meta, &meta.name, initial, budget)
@@ -326,11 +327,12 @@ impl<B: KvClient> Catalog<B> {
     policy: &MetaObject,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
     let org = org_id.get();
     let db = meta.db_id.get();
-    let row_li = self
-      .get_li_at(
+    let row_li = txn
+      .batch_get(
         &[
           &db_generation_key(org, db),
           &db_name_key(org, &meta.name),
@@ -343,8 +345,7 @@ impl<B: KvClient> Catalog<B> {
             policy.object_id,
           ),
         ],
-        ts,
-        budget,
+        deadline,
       )
       .await?;
     let [generation, name, descriptor, marker] = row_li.as_slice() else {
@@ -356,18 +357,20 @@ impl<B: KvClient> Catalog<B> {
     let rejected = generation.as_deref() == Some(&0_u64.to_be_bytes());
     if rejected || (foreign && generation.is_none() && descriptor.is_none()) {
       if !rejected {
-        // A concurrent installer either wins this assertion or can never
+        // A concurrent installer either wins this precondition or can never
         // publish this generation, even if the foreign name is later freed.
         let key = db_generation_key(org, db);
-        let fence =
-          MutationEntry::put(&key, &0_u64.to_be_bytes()).with_assertion(Assertion::NotExist);
-        self.mutate_at(ts, vec![fence], &key, budget).await?;
+        let fence = CatalogMutation::put(&key, &0_u64.to_be_bytes()).with_cond(WriteCond::IfAbsent);
+        self.commit_txn(txn, vec![fence], budget).await?;
+      } else {
+        let _ = txn.rollback().await;
       }
       return Err(Error::DatabaseExists {
         org_id,
         name: meta.name.to_string(),
       });
     }
+    let _ = txn.rollback().await;
     let retired = || Error::DatabaseNotFound {
       org_id,
       db_id: meta.db_id,
@@ -392,25 +395,24 @@ impl<B: KvClient> Catalog<B> {
     org_id: OrgId,
     meta: &DatabaseMeta,
     normalized_name: &str,
-    mut mutation_li: Vec<MutationEntry>,
+    mut mutation_li: Vec<CatalogMutation>,
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     reject_reserved_db(meta.db_id)?;
     let db_row_key = db_key(org_id.get(), meta.db_id.get());
     let name_key = db_name_key(org_id.get(), normalized_name);
     mutation_li.extend([
-      MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::NotExist),
-      MutationEntry::put(&name_key, &meta.db_id.get().to_be_bytes())
-        .with_assertion(Assertion::NotExist),
+      CatalogMutation::put(&db_row_key, &meta.encode()?).with_cond(WriteCond::IfAbsent),
+      CatalogMutation::put(&name_key, &meta.db_id.get().to_be_bytes())
+        .with_cond(WriteCond::IfAbsent),
     ]);
     if normalized_name != meta.name.as_str() {
       let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
       mutation_li.push(
-        MutationEntry::put(&norm_key, normalized_name.as_bytes())
-          .with_assertion(Assertion::NotExist),
+        CatalogMutation::put(&norm_key, normalized_name.as_bytes()).with_cond(WriteCond::IfAbsent),
       );
     }
-    match self.mutate(mutation_li, &name_key, budget).await {
+    match self.mutate(mutation_li, budget).await {
       Ok(ts) => Ok(Tso::new(ts)),
       Err(Error::Kv(err)) if is_cas_conflict(&err) => {
         if self.probe_name_exists(&name_key, budget).await? {
@@ -443,10 +445,10 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<(Option<DatabaseMeta>, Tso)> {
     reject_reserved_db(db_id)?;
-    let ts = self.backend.tso().await?;
-    let raw = self
-      .get_at(&db_key(org_id.get(), db_id.get()), ts, budget)
-      .await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let ts = hlc_to_tso_u64(txn.start_ts())?;
+    let raw = txn.get(&db_key(org_id.get(), db_id.get()), deadline).await?;
     let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
     Ok((meta, Tso::new(ts)))
   }
@@ -477,16 +479,16 @@ impl<B: KvClient> Catalog<B> {
     normalized_name: &str,
     budget: TimeoutBudget,
   ) -> Result<(Option<DatabaseMeta>, Tso)> {
-    let ts = self.backend.tso().await?;
+    let deadline = budget_deadline(budget)?;
+    let txn = self.begin_txn(budget).await?;
+    let ts = hlc_to_tso_u64(txn.start_ts())?;
     let name_key = db_name_key(org_id.get(), normalized_name);
-    let Some(id_raw) = self.get_at(&name_key, ts, budget).await? else {
+    let Some(id_raw) = txn.get(&name_key, deadline).await? else {
       return Ok((None, Tso::new(ts)));
     };
     let db_id = DatabaseId::new(decode_u64_be(&id_raw)?);
     reject_reserved_db(db_id)?;
-    let raw = self
-      .get_at(&db_key(org_id.get(), db_id.get()), ts, budget)
-      .await?;
+    let raw = txn.get(&db_key(org_id.get(), db_id.get()), deadline).await?;
     let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
     Ok((meta, Tso::new(ts)))
   }
@@ -498,7 +500,7 @@ impl<B: KvClient> Catalog<B> {
     loop {
       match self.get_raw(name_key, budget).await {
         Ok(val) => return Ok(val.is_some()),
-        Err(Error::Kv(KvError::KeyLocked(_))) if attempt < UPDATE_CONFLICT_RETRY_MAX => {
+        Err(Error::Kv(KvErr::KeyLocked)) if attempt < UPDATE_CONFLICT_RETRY_MAX => {
           attempt = attempt.saturating_add(1);
           hio::maybe_yield().await;
         }
@@ -510,7 +512,6 @@ impl<B: KvClient> Catalog<B> {
 
 /// Inputs for an atomic database descriptor and name-key update.
 struct DbUpdateReq<'a> {
-  start_ts: u64,
   org_id: OrgId,
   meta: &'a DatabaseMeta,
   old_normalized_name: &'a str,

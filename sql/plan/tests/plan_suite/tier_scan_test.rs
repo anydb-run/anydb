@@ -4,7 +4,7 @@ use anydb_base::{IndexId, StorageEpoch, StorageTier, TableId, TierPolicy, TierWr
 use anydb_plan::{
   Error, PlanIr, PlanNode, ScanNode, ScanRoute,
   ir::{AggregateNode, IndexScanNode},
-  opt::{LocalExec, SplitterCtx, TiKvPushdownSplitter},
+  opt::{LocalExec, SplitterCtx, PushdownSplitter},
 };
 use anydb_sql_dialect::PgDialect;
 
@@ -55,13 +55,13 @@ fn cold_table_produces_no_tikv_range_or_executor() -> Result<(), Error> {
     ..TierPolicy::HOT_ONLY
   };
   for plan in [scan(cold)?, index_scan(cold)?] {
-    let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+    let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
       .split(plan.root())?;
     assert_eq!(split.scan_route, ScanRoute::ColdSegment);
     assert!(split.range_li.is_empty());
     assert!(split.exec_li.is_empty());
     assert!(split.primary_col_id_li.is_empty());
-    assert!(!split.has_tikv());
+    assert!(!split.has_pushdown());
   }
   Ok(())
 }
@@ -69,10 +69,10 @@ fn cold_table_produces_no_tikv_range_or_executor() -> Result<(), Error> {
 #[test]
 fn hot_table_keeps_the_hot_route() -> Result<(), Error> {
   let plan = scan(TierPolicy::HOT_ONLY)?;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())?;
-  assert_eq!(split.scan_route, ScanRoute::HotTiKv);
-  assert!(split.has_tikv());
+  assert_eq!(split.scan_route, ScanRoute::HotKv);
+  assert!(split.has_pushdown());
   Ok(())
 }
 
@@ -92,7 +92,7 @@ fn cold_aggregate_keeps_final_agg_local() -> Result<(), Error> {
     grouping_set_li: Vec::new(),
   })))?;
   let plan = plan.with_root(agg);
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())?;
   assert_eq!(split.scan_route, ScanRoute::ColdSegment);
   assert!(split.exec_li.is_empty());
@@ -104,7 +104,7 @@ fn cold_aggregate_keeps_final_agg_local() -> Result<(), Error> {
 #[test]
 fn hybrid_table_carries_its_watermark() -> Result<(), Error> {
   let plan = scan(HYBRID)?;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())?;
   assert_eq!(
     split.scan_route,

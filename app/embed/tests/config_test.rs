@@ -2,17 +2,18 @@
 
 use std::time::Duration;
 
-use anydb::{
+use anydb_autoid::AutoIdCfg;
+use anydb_runtime::{
   AnyDbConfig, BackoffCfg,
   config::{DEFAULT_PAGING_MAX, DEFAULT_PAGING_MIN, DEFAULT_WORK_MEM},
 };
-use anydb_autoid::AutoIdCfg;
-use anydb_net::TlsMode;
+use hio_conn::TlsMode;
 
 #[test]
 fn defaults_match_the_documented_contract() {
   let cfg = AnyDbConfig::default();
-  assert_eq!(cfg.pd_endpoint_li, [String::from("127.0.0.1:2379")]);
+  assert!(cfg.data_dir.is_none());
+  assert!(cfg.peer_endpoint_li.is_empty());
   assert_eq!(cfg.keyspace, "anydb");
   assert_eq!(cfg.worker_core_cnt, 1);
   assert_eq!(cfg.core_cnt(), 2);

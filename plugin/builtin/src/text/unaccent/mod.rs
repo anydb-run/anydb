@@ -9,10 +9,8 @@ mod table;
 use std::borrow::Cow;
 
 use anydb_base::{OwnedDatum, SQLSTATE_UNDEFINED_OBJECT, SqlType};
-use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, Result, arity_err, datum_str,
-  plugin_err,
-};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, Result, plugin_err};
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_str};
 
 /// PostgreSQL `unaccent` built-in extension provider.
 #[derive(Debug, Clone, Copy, Default)]

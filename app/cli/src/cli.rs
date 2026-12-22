@@ -15,11 +15,10 @@ use clap_args::{
 
 use crate::{
   cfg::{
-    CliFileCfg, DEFAULT_HOST, DEFAULT_KEYSPACE_PREFIX, DEFAULT_PD, DEFAULT_PORT, DEFAULT_USER,
-    GlobalCfg, OutputFormat, SslMode, parse_duration_ms,
+    CliFileCfg, DEFAULT_HOST, DEFAULT_KEYSPACE_PREFIX, DEFAULT_PORT, DEFAULT_USER, GlobalCfg,
+    OutputFormat, SslMode, parse_duration_ms,
   },
   error::{Error, Result},
-  http,
 };
 
 /// Program name passed to `clap`.
@@ -114,7 +113,6 @@ pub fn configure_cmd(cmd: Command) -> Command {
     .about("anydb interactive shell and multi-org operations CLI")
     .args(global_arg_li())
     .subcommand(shell_cmd())
-    .subcommand(keyspace_cmd())
     .subcommand(org_cmd())
     .subcommand(database_cmd())
     .subcommand(role_cmd())
@@ -176,10 +174,6 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
   let keyspace_value = cli_text(matches, "keyspace-prefix").or(file.keyspace_prefix);
   let keyspace_prefix_explicit = keyspace_value.is_some();
   let keyspace_prefix = keyspace_value.unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
-  let pd_raw = cli_text(matches, "pd")
-    .or(file.pd)
-    .unwrap_or_else(|| String::from(DEFAULT_PD));
-  let pd = http::normalize_base(&pd_raw)?;
   // CLI switches win over the file, and `--no-tls` wins over `--sslmode`.
   let sslmode = if matches.get_flag("no-tls") {
     SslMode::Disable
@@ -208,7 +202,6 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
     org,
     keyspace_prefix,
     keyspace_prefix_explicit,
-    pd,
     sslmode,
     format,
     default_org_timeout,
@@ -248,8 +241,7 @@ fn global_arg_li() -> Vec<Arg> {
       .long("keyspace-prefix")
       .value_name("PREFIX")
       .global(true)
-      .help("API v2 keyspace prefix shared by every engine"),
-    text_arg("pd", "PD", "PD HTTP address, e.g. 127.0.0.1:2379"),
+      .help("Keyspace prefix sent in PostgreSQL startup messages"),
     Arg::new("sslmode")
       .long("sslmode")
       .value_name("MODE")
@@ -303,34 +295,6 @@ fn shell_cmd() -> Command {
         .value_name("SQL")
         .action(ArgAction::Append)
         .help("Execute one statement and exit"),
-    )
-}
-
-fn keyspace_cmd() -> Command {
-  Command::new("keyspace")
-    .about("Inspect and manage PD API v2 keyspaces")
-    .subcommand_required(true)
-    .subcommand(Command::new("list").about("List every keyspace"))
-    .subcommand(
-      Command::new("load")
-        .about("Load one keyspace, creating it when requested")
-        .arg(name_arg())
-        .arg(
-          Arg::new("auto-create")
-            .long("auto-create")
-            .action(ArgAction::SetTrue)
-            .help("Create the keyspace when it is missing"),
-        ),
-    )
-    .subcommand(
-      Command::new("create")
-        .about("Create one keyspace")
-        .arg(name_arg()),
-    )
-    .subcommand(
-      Command::new("state")
-        .about("Show the lifecycle state of one keyspace")
-        .arg(name_arg()),
     )
 }
 
@@ -531,7 +495,7 @@ fn billing_cmd() -> Command {
 
 fn doctor_cmd() -> Command {
   Command::new("doctor")
-    .about("Probe PD, keyspace, store, region and engine reachability")
+    .about("Probe PostgreSQL and engine reachability")
     .arg(
       Arg::new("engine")
         .long("engine")

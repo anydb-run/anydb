@@ -4,11 +4,11 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError,
-  gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore, generation_of},
+  gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, KvGinStore, generation_of},
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 
 use crate::support::{
   TestError, allocator, begin, compact, delete, generation_start, handle, insert_text,
@@ -18,7 +18,7 @@ use crate::support::{
 #[test]
 fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(5002, IndexId::new(72));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
@@ -26,7 +26,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
     let now_ms = generation_start(3);
     let mut txn = begin(&cluster).await?;
     let doc_id = {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -42,7 +42,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
       [5]
     );
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let removed = gin
         .delete_at(&mut store, &handle, now_ms, TimeoutBudget::empty())
         .await?;
@@ -65,7 +65,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
     assert!(report.done);
 
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -86,7 +86,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
     assert_eq!(report.chunk_write_cnt, 2);
     assert!(report.done);
     let alpha_key = gin.key().chunk_key("alpha", 0)?;
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     assert!(
       store
         .get(&alpha_key, TimeoutBudget::empty())
@@ -100,7 +100,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
 #[test]
 fn prefix_query_keeps_live_lexeme_of_a_partially_tombstoned_prefix() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5003, IndexId::new(73)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
@@ -142,7 +142,7 @@ fn prefix_query_keeps_live_lexeme_of_a_partially_tombstoned_prefix() -> Result<(
 fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Result<(), TestError>
 {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5009, IndexId::new(79)))?;
     let alloc = allocator(&cluster)?;
     let key_handle = handle(1);
@@ -150,7 +150,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
     let delete_ms = generation_start(5);
     let mut txn = begin(&cluster).await?;
     let doc_id = {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -162,7 +162,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
         .await?
     };
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let removed = gin
         .delete_at(&mut store, &key_handle, delete_ms, TimeoutBudget::empty())
         .await?;
@@ -174,7 +174,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
         .is_empty()
     );
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let stale = gin
         .compact_at(
           &mut store,
@@ -195,7 +195,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
       "compacting at the old insert generation must not resurrect the tombstoned document"
     );
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       let full = gin
         .compact_at(
           &mut store,
@@ -268,12 +268,12 @@ fn span_stays_inside_its_own_tag_range() -> Result<(), TestError> {
 #[test]
 fn newer_generation_row_is_reported_pending() -> Result<(), TestError> {
   run(async || {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5006, IndexId::new(76)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .insert_text(
           &mut store,
@@ -284,7 +284,7 @@ fn newer_generation_row_is_reported_pending() -> Result<(), TestError> {
         )
         .await?;
     }
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let older = gin
       .compact_at(&mut store, 4, u32::MAX, None, TimeoutBudget::empty())
       .await?;
@@ -309,7 +309,7 @@ fn wide_prefix_scan_streams_one_lexeme_run_at_a_time() -> Result<(), TestError> 
   run(async || {
     const DOC_CNT: usize = 1_300;
     const TAIL_CNT: usize = 40;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(5007, IndexId::new(77)))?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;

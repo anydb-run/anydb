@@ -1,177 +1,134 @@
-//! Native `ANALYZE` response decoding and statistics merging.
+//! Analyze response merging, adaptive NDV estimation, and serialization.
 
+use core::num::NonZeroU32;
 use std::error::Error;
 
-use anydb_base::{ColId, SqlType};
-use anydb_exec::{
-  AnalyzeColumnResp, AnalyzeResp, FmSketch, decode_analyze_resp, decode_native_analyze_response,
-  encode_analyze_resp,
+use anydb_base::ColId;
+use anydb_exec::merge_analyze_responses;
+use anydb_plan::{
+  opt::AnalyzePlan,
+  stats::{AnalyzeColumnResp, AnalyzeResp, decode_analyze_resp, encode_sample},
 };
-use anydb_kv_proto::tipb;
-use anydb_plan::opt::AnalyzePlan;
-use anydb_tuple::{KeyDatum, encode_key};
-use prost::Message;
+use equi_depth::Histogram;
+use sampled_ndv::Sketch;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn encode_varint(mut value: u64) -> Vec<u8> {
-  let mut out = Vec::new();
-  loop {
-    let byte = (value & 0x7f) as u8;
-    value >>= 7;
-    if value == 0 {
-      out.push(byte);
-      return out;
-    }
-    out.push(byte | 0x80);
+fn col_resp(
+  column_id: i64,
+  count: u64,
+  mask: u64,
+  hashset_li: &[u64],
+  mcv: &[(&str, u64)],
+  histogram: Option<Histogram>,
+) -> AnalyzeColumnResp {
+  let sketch = Sketch::restore(mask, hashset_li.iter().copied()).unwrap();
+  let ndv = sketch.ndv();
+  AnalyzeColumnResp {
+    column_id,
+    row_cnt: count,
+    null_cnt: 0,
+    ndv,
+    histogram,
+    sketch: Some(sketch),
+    mcv_li: mcv
+      .iter()
+      .map(|(text, cnt)| (text.as_bytes().to_vec(), *cnt))
+      .collect(),
   }
 }
 
-/// Encodes one `tipb::Datum` byte cell.
-fn datum_bytes(value: &[u8]) -> Vec<u8> {
-  let mut out = vec![(4 << 3) | 2];
-  out.extend_from_slice(&encode_varint(value.len() as u64));
-  out.extend_from_slice(value);
-  out
-}
-
-/// Encodes one memcomparable key datum as a `tipb::Datum` byte cell.
-fn datum_key(value: i64) -> Vec<u8> {
-  let mut raw = Vec::new();
-  encode_key(&KeyDatum::Int(value), &mut raw).expect("key datum is encodable");
-  datum_bytes(&raw)
-}
-
-fn collector(count: i64, mask: u64, hashset_li: &[u64], mcv: &[(&str, u64)]) -> tipb::SampleCollector {
-  tipb::SampleCollector {
-    sample_li: Vec::new(),
-    null_count: 0,
-    count,
-    fm_sketch: Some(Box::new(tipb::FmSketch {
-      mask,
-      hashset_li: hashset_li.to_vec(),
-    })),
-    cm_sketch: Some(Box::new(tipb::CmSketch {
-      row_li: Vec::new(),
-      top_n_li: mcv
-        .iter()
-        .map(|(text, count)| tipb::CmSketchTopN {
-          data: datum_bytes(text.as_bytes()),
-          count: *count,
-        })
-        .collect(),
-      default_value: 0,
-    })),
-    total_size: None,
-  }
-}
-
-fn index_resp(count: i64, mask: u64, hashset_li: &[u64], mcv: &[(&str, u64)], bound: i64) -> Vec<u8> {
-  let histogram = tipb::Histogram {
-    ndv: 0,
-    bucket_li: vec![tipb::Bucket {
-      count,
-      lower_bound: datum_key(bound),
-      upper_bound: datum_key(bound),
-      repeat: 0,
-      ndv: None,
-    }],
-  };
-  tipb::AnalyzeIndexResp {
-    hist: Some(Box::new(histogram)),
-    cms: None,
-    collector: Some(Box::new(collector(count, mask, hashset_li, mcv))),
-  }
-  .encode_to_vec()
-}
-
-#[test]
-fn fm_sketch_estimates_ndv_from_mask_and_hashset() -> TestResult {
-  assert_eq!(FmSketch::from_proto(0, &[]).ndv(), 0);
-  // Mask without any retained hashes reports zero NDV.
-  assert_eq!(FmSketch::from_proto(0b111, &[]).ndv(), 0);
-  // `(mask + 1) * hashset.len()` matches the TiDB/TiKV model.
-  assert_eq!(FmSketch::from_proto(0, &[1, 2, 3]).ndv(), 3);
-  // Hashes that fail `(h & mask) == 0` are ignored.
-  assert_eq!(FmSketch::from_proto(0b1, &[0, 1, 2, 3, 4]).ndv(), 6);
-  // Duplicate hashes are deduplicated.
-  assert_eq!(FmSketch::from_proto(0b11, &[0, 4, 4, 8]).ndv(), 12);
-  Ok(())
-}
-
-#[test]
-fn fm_sketch_cross_region_merge_tracks_200k_distinct() -> TestResult {
-  let mut merged = FmSketch::new(1_000);
-  let region_cnt = 4_u64;
-  let total = 200_000_u64;
-  let per_region = total / region_cnt;
-  for region in 0..region_cnt {
-    let mut local = FmSketch::new(1_000);
-    let start = region * per_region;
-    for value in start..start + per_region {
-      local.add(&value.to_le_bytes());
-    }
-    let hashset_li: Vec<u64> = local.hashset.iter().copied().collect();
-    let wire = FmSketch::from_proto(local.mask, &hashset_li);
-    merged.merge(wire);
-  }
-  let estimate = merged.ndv();
-  let error_ratio = (estimate as f64 - total as f64).abs() / total as f64;
-  assert!(
-    error_ratio < 0.15,
-    "expected NDV near {total}, got {estimate} (err={error_ratio:.4})"
-  );
-  // Round-trip through RESP_VERSION = 3.
-  let payload = AnalyzeResp {
+fn index_resp(
+  count: u64,
+  mask: u64,
+  hashset_li: &[u64],
+  mcv: &[(&str, u64)],
+  lower: f64,
+  bound: f64,
+) -> AnalyzeResp {
+  AnalyzeResp {
     table_id: 1024,
-    row_cnt: total,
-    column_li: vec![AnalyzeColumnResp {
-      column_id: 2,
-      row_cnt: total,
-      null_cnt: 0,
-      ndv: estimate,
-      histogram: None,
-      sketch: Some(merged.clone()),
-      mcv_li: Vec::new(),
-    }],
-  };
-  let decoded = decode_analyze_resp(&encode_analyze_resp(&payload))?;
-  let roundtrip = decoded.column_li[0]
-    .sketch
-    .as_ref()
-    .ok_or("missing sketch")?;
-  assert_eq!(roundtrip.mask, merged.mask);
-  assert_eq!(roundtrip.hashset, merged.hashset);
-  assert_eq!(roundtrip.ndv(), estimate);
+    row_cnt: count,
+    column_li: vec![col_resp(
+      2,
+      count,
+      mask,
+      hashset_li,
+      mcv,
+      Some(Histogram::restore(lower, vec![(bound, count)]).unwrap()),
+    )],
+  }
+}
+
+#[test]
+fn round_trip_preserves_minimum_hashes_and_binary_keys() -> TestResult {
+  let mut payload = index_resp(10, 3, &[4, 8], &[], -5.0, 7.0);
+  payload.column_li[0].mcv_li.push((vec![0xff, 0, 1], 4));
+  let mut bytes = encode_sample(payload.table_id, payload.row_cnt, &payload.column_li);
+  for n in 0..bytes.len() {
+    assert!(decode_analyze_resp(&bytes[..n]).is_err());
+  }
+  assert_eq!(decode_analyze_resp(&bytes)?, payload);
+  bytes.push(0);
+  assert!(decode_analyze_resp(&bytes).is_err());
   Ok(())
 }
 
 #[test]
-fn fm_sketch_from_proto_advances_mask_over_max_size() {
-  let hash_li: Vec<u64> = (0..5_000_u64).collect();
-  let sketch = FmSketch::from_proto(0, &hash_li);
-  assert!(sketch.mask > 0);
-  assert!(sketch.hashset.len() <= sketch.max_size);
-  assert!(sketch.ndv() > 0);
+fn wrong_schema_or_partial_sketch_fails() {
+  let plan = AnalyzePlan::index(1024, 1, vec![ColId::new(2)], NonZeroU32::new(100).unwrap());
+  let a = index_resp(4, 0, &[1], &[], 1., 2.);
+  let mut b = a.clone();
+  b.column_li[0].column_id = 3;
+  assert!(merge_analyze_responses(&plan, vec![a.clone(), b]).is_err());
+  let mut b = a.clone();
+  b.column_li[0].sketch = None;
+  assert!(merge_analyze_responses(&plan, vec![a, b]).is_err());
 }
 
 #[test]
-fn native_responses_merge_histograms_and_heavy_hitters() -> TestResult {
-  let plan = AnalyzePlan::index(1024, 1, vec![ColId::new(2)], 100, vec![SqlType::Text]);
-  let raw_li = vec![
-    index_resp(10, 0, &[10, 20, 30], &[("x", 3), ("y", 1)], 5),
-    index_resp(20, 0b1, &[20, 40, 60], &[("x", 4), ("z", 2)], 9),
+fn candidates_survive_until_last_partition() -> TestResult {
+  let plan = AnalyzePlan::index(1024, 1, vec![ColId::new(2)], NonZeroU32::new(100).unwrap());
+  let a = index_resp(
+    80,
+    0,
+    &[1],
+    &[
+      ("a", 10),
+      ("b", 10),
+      ("c", 10),
+      ("d", 10),
+      ("e", 10),
+      ("f", 10),
+      ("g", 10),
+      ("h", 10),
+    ],
+    1.,
+    2.,
+  );
+  let b = index_resp(9, 0, &[2], &[("later", 9)], 1., 2.);
+  let merged = merge_analyze_responses(&plan, vec![a, b.clone(), b])?;
+  assert_eq!(merged.column_li[0].mcv_li[0], (b"later".to_vec(), 18));
+  Ok(())
+}
+
+#[test]
+fn responses_merge_histograms_and_heavy_hitters() -> TestResult {
+  let plan = AnalyzePlan::index(1024, 1, vec![ColId::new(2)], NonZeroU32::new(100).unwrap());
+  let resp_li = vec![
+    index_resp(10, 0, &[10, 20, 30], &[("x", 3), ("y", 1)], 5.0, 5.0),
+    index_resp(20, 0b1, &[20, 40, 60], &[("x", 4), ("z", 2)], 9.0, 9.0),
   ];
-  let resp = decode_native_analyze_response(&plan, &raw_li)?;
+  let resp = merge_analyze_responses(&plan, resp_li)?;
   assert_eq!(resp.row_cnt, 30);
   let column = &resp.column_li[0];
   assert_eq!(column.row_cnt, 30);
   let histogram = column.histogram.as_ref().ok_or("missing histogram")?;
-  assert_eq!(histogram.bound_li.len(), 2);
-  assert_eq!(histogram.bound_li[0], 5.0);
-  assert_eq!(histogram.bound_li[1], 9.0);
-  assert_eq!(histogram.total, 30);
-  assert_eq!(column.mcv_li[0], (String::from("x"), 7));
+  assert_eq!(histogram.bucket_li().len(), 2);
+  assert_eq!(histogram.bucket_li()[0].0, 5.0);
+  assert_eq!(histogram.bucket_li()[1].0, 9.0);
+  assert_eq!(histogram.total(), 30);
+  assert_eq!(column.mcv_li[0], (b"x".to_vec(), 7));
   let sketch = column.sketch.as_ref().ok_or("missing sketch")?;
   // Mask advances to 0b1, retaining even hashes {10, 20, 30, 40, 60} => 5 * 2 = 10.
   assert_eq!(sketch.ndv(), 10);
@@ -180,67 +137,62 @@ fn native_responses_merge_histograms_and_heavy_hitters() -> TestResult {
 }
 
 #[test]
-fn native_column_sketch_sets_a_non_zero_ndv() -> TestResult {
-  let plan = AnalyzePlan::column(
-    1024,
-    vec![ColId::new(2)],
-    ColId::new(1),
-    100,
-    vec![SqlType::Text],
-  );
-  let raw = tipb::AnalyzeColumnsResp {
-    collector_li: vec![collector(8, 0b11, &[0, 4], &[("a", 8)])],
-    pk_hist: None,
-    row_collector: None,
-  }
-  .encode_to_vec();
-  let resp = decode_native_analyze_response(&plan, &[raw])?;
+fn column_sketch_sets_a_non_zero_ndv() -> TestResult {
+  let plan = AnalyzePlan::column(1024, vec![ColId::new(2)], NonZeroU32::new(100).unwrap());
+  let resp = merge_analyze_responses(
+    &plan,
+    vec![AnalyzeResp {
+      table_id: 1024,
+      row_cnt: 8,
+      column_li: vec![col_resp(2, 8, 0b11, &[0, 4], &[("a", 8)], None)],
+    }],
+  )?;
   assert_eq!(resp.column_li[0].row_cnt, 8);
   assert_eq!(resp.column_li[0].ndv, 8);
-  assert_eq!(resp.column_li[0].mcv_li[0].0, "a");
+  assert_eq!(resp.column_li[0].mcv_li[0].0, b"a");
   Ok(())
 }
 
 #[test]
-fn native_column_response_skips_the_handle_collector_and_merges_ndv() -> TestResult {
+fn column_responses_merge_histograms_and_ndv_across_partitions() -> TestResult {
   let plan = AnalyzePlan::column(
     1024,
     vec![ColId::new(1), ColId::new(2)],
-    ColId::new(1),
-    100,
-    vec![SqlType::Int8, SqlType::Text],
+    NonZeroU32::new(100).unwrap(),
   );
-  let raw_a = tipb::AnalyzeColumnsResp {
-    collector_li: vec![collector(8, 0, &[1, 2], &[("a", 8)])],
-    pk_hist: Some(Box::new(tipb::Histogram {
-      ndv: 0,
-      bucket_li: vec![tipb::Bucket {
-        count: 8,
-        lower_bound: datum_key(1),
-        upper_bound: datum_key(7),
-        repeat: 0,
-        ndv: None,
-      }],
-    })),
-    row_collector: None,
-  }
-  .encode_to_vec();
-  let raw_b = tipb::AnalyzeColumnsResp {
-    collector_li: vec![collector(5, 0, &[2, 3], &[("b", 5)])],
-    pk_hist: Some(Box::new(tipb::Histogram {
-      ndv: 0,
-      bucket_li: vec![tipb::Bucket {
-        count: 5,
-        lower_bound: datum_key(8),
-        upper_bound: datum_key(12),
-        repeat: 0,
-        ndv: None,
-      }],
-    })),
-    row_collector: None,
-  }
-  .encode_to_vec();
-  let resp = decode_native_analyze_response(&plan, &[raw_a, raw_b])?;
+  let part_a = AnalyzeResp {
+    table_id: 1024,
+    row_cnt: 8,
+    column_li: vec![
+      AnalyzeColumnResp {
+        column_id: 1,
+        row_cnt: 8,
+        null_cnt: 0,
+        ndv: 8,
+        histogram: Some(Histogram::restore(1.0, vec![(7.0, 8)]).unwrap()),
+        sketch: Some(Sketch::restore(0, 0..8).unwrap()),
+        mcv_li: Vec::new(),
+      },
+      col_resp(2, 8, 0, &[1, 2], &[("a", 8)], None),
+    ],
+  };
+  let part_b = AnalyzeResp {
+    table_id: 1024,
+    row_cnt: 5,
+    column_li: vec![
+      AnalyzeColumnResp {
+        column_id: 1,
+        row_cnt: 5,
+        null_cnt: 0,
+        ndv: 5,
+        histogram: Some(Histogram::restore(8.0, vec![(12.0, 5)]).unwrap()),
+        sketch: Some(Sketch::restore(0, 8..13).unwrap()),
+        mcv_li: Vec::new(),
+      },
+      col_resp(2, 5, 0, &[2, 3], &[("b", 5)], None),
+    ],
+  };
+  let resp = merge_analyze_responses(&plan, vec![part_a, part_b])?;
   assert_eq!(resp.column_li.len(), 2);
   assert_eq!(resp.column_li[0].column_id, 1);
   assert_eq!(resp.column_li[0].row_cnt, 13);
@@ -248,86 +200,21 @@ fn native_column_response_skips_the_handle_collector_and_merges_ndv() -> TestRes
   assert!(resp.column_li[0].histogram.is_some());
   assert_eq!(resp.column_li[1].column_id, 2);
   assert_eq!(resp.column_li[1].ndv, 3);
-  assert_eq!(resp.column_li[1].mcv_li[0].0, "a");
+  assert_eq!(resp.column_li[1].mcv_li[0].0, b"a");
   Ok(())
 }
 
 #[test]
-fn native_column_response_rejects_a_short_collector_list() {
-  let plan = AnalyzePlan::column(
-    1024,
-    vec![ColId::new(1), ColId::new(2), ColId::new(3)],
-    ColId::new(1),
-    100,
-    vec![SqlType::Int8, SqlType::Text, SqlType::Text],
-  );
-  let raw = tipb::AnalyzeColumnsResp {
-    collector_li: vec![collector(8, 0, &[1], &[])],
-    pk_hist: None,
-    row_collector: None,
+fn merge_rejects_empty_response_list() {
+  let plan = AnalyzePlan::column(1024, vec![ColId::new(1)], NonZeroU32::new(100).unwrap());
+  assert!(merge_analyze_responses(&plan, Vec::new()).is_err());
+}
+
+#[test]
+fn old_formats_are_rejected() {
+  let mut raw = encode_sample(1, 0, &[]);
+  for version in 1..=3 {
+    raw[4] = version;
+    assert!(decode_analyze_resp(&raw).is_err());
   }
-  .encode_to_vec();
-  assert!(decode_native_analyze_response(&plan, &[raw]).is_err());
-}
-
-#[test]
-fn persisted_statistics_reject_removed_v1_and_v2_payloads() -> TestResult {
-  assert!(decode_analyze_resp(b"PST0\x01").is_err());
-  assert!(decode_analyze_resp(b"PST0\x02").is_err());
-  // Truncated v3 header declaring a column with no remaining bytes.
-  let mut bad_col = Vec::from(*b"PST0\x03");
-  bad_col.extend_from_slice(&1024_i64.to_le_bytes());
-  bad_col.extend_from_slice(&10_u64.to_le_bytes());
-  bad_col.extend_from_slice(&1_u32.to_le_bytes());
-  assert!(decode_analyze_resp(&bad_col).is_err());
-  // Truncated sketch claiming more hashes than remaining bytes.
-  let mut bad_sketch = Vec::from(*b"PST0\x03");
-  bad_sketch.extend_from_slice(&1024_i64.to_le_bytes());
-  bad_sketch.extend_from_slice(&10_u64.to_le_bytes());
-  bad_sketch.extend_from_slice(&1_u32.to_le_bytes());
-  bad_sketch.extend_from_slice(&2_i64.to_le_bytes());
-  bad_sketch.extend_from_slice(&10_u64.to_le_bytes());
-  bad_sketch.extend_from_slice(&0_u64.to_le_bytes());
-  bad_sketch.extend_from_slice(&10_u64.to_le_bytes());
-  bad_sketch.push(0); // no histogram
-  bad_sketch.push(1); // sketch present
-  bad_sketch.extend_from_slice(&0_u64.to_le_bytes()); // mask
-  bad_sketch.extend_from_slice(&5_u32.to_le_bytes()); // claims 5 * 8 = 40 bytes
-  bad_sketch.extend_from_slice(&1_u64.to_le_bytes()); // only 8 bytes left
-  assert!(decode_analyze_resp(&bad_sketch).is_err());
-  Ok(())
-}
-
-#[test]
-fn primary_key_histogram_bounds_decode_from_memcomparable_bytes() -> TestResult {
-  let plan = AnalyzePlan::column(
-    1024,
-    vec![ColId::new(1)],
-    ColId::new(1),
-    100,
-    vec![SqlType::Int8],
-  );
-  let raw = tipb::AnalyzeColumnsResp {
-    collector_li: vec![collector(3, 0, &[1, 2, 3], &[])],
-    pk_hist: Some(Box::new(tipb::Histogram {
-      ndv: 0,
-      bucket_li: vec![tipb::Bucket {
-        count: 3,
-        lower_bound: datum_key(1),
-        upper_bound: datum_key(7),
-        repeat: 0,
-        ndv: None,
-      }],
-    })),
-    row_collector: None,
-  }
-  .encode_to_vec();
-  let resp = decode_native_analyze_response(&plan, &[raw])?;
-  let histogram = resp.column_li[0]
-    .histogram
-    .as_ref()
-    .ok_or("missing histogram")?;
-  assert_eq!(histogram.bound_li, vec![7.0]);
-  assert_eq!(histogram.total, 3);
-  Ok(())
 }

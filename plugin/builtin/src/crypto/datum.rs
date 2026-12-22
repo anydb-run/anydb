@@ -1,7 +1,7 @@
 //! Extension-specific raw argument conversion left in this crate.
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE};
-use anydb_plugin_spi::{Result, plugin_err};
+use anydb_engine_spi::{Result, plugin_err};
 
 /// Borrows `text` or `bytea` payload bytes.
 pub fn datum_raw(datum: &OwnedDatum) -> Result<&[u8]> {

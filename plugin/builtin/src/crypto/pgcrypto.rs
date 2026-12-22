@@ -20,10 +20,8 @@
 use core::str::from_utf8;
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
-use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility, Result,
-  arity_err, datum_i32, datum_str, plugin_err,
-};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginVolatility, Result, plugin_err};
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec, arity_err, datum_i32, datum_str};
 use pwhash::unix::crypt as crypt_password;
 use uuid::Uuid;
 

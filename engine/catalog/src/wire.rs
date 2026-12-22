@@ -2,16 +2,10 @@
 //!
 //! The byte layout is owned by `anydb_base::wire`; this module only adapts the
 //! few catalog spellings (`Reader::text`, owned optional byte strings) and keeps
-//! the `TimeoutCeiling` field order used by persisted metadata values. Envelope
-//! types are re-exported unchanged, so a catalog value and a shared protocol
-//! value never grow two incompatible envelope implementations.
+//! the `TimeoutCeiling` field order used by persisted metadata values.
 
 use core::ops::{Deref, DerefMut};
 
-pub use anydb_base::{
-  ENVELOPE_HEADER_LEN, EnvelopeReader, EnvelopeWriter, TLV_CRITICAL, TLV_HEADER_LEN, TLV_TAG_MASK,
-  Tlv, tlv_critical, tlv_id, tlv_is_critical,
-};
 use anydb_base::{TimeoutCeiling, WireReader, WireWriter};
 use hipstr::LocalHipStr;
 

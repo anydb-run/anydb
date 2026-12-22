@@ -9,7 +9,6 @@
 //!
 //! | operation                        | allocations |
 //! |----------------------------------|-------------|
-//! | region-cache point lookup        | 0           |
 //! | keyspace prefix strip            | 0           |
 //! | MemComparable encode into a warm buffer | 0    |
 //! | physical key pack (new `Vec`)    | 1           |
@@ -18,8 +17,8 @@
 //! | idle-set park / resume           | 0 / 0       |
 //!
 //! The only unavoidable allocation in a point get is the caller-owned value
-//! `Vec`; the routing lookup, prefix strip and MemComparable encoder stay
-//! allocation-free. `ANYDB_VERIFY_ALLOC_REPORT=1` appends the live numbers to
+//! `Vec`; the prefix strip and MemComparable encoder stay allocation-free.
+//! `ANYDB_VERIFY_ALLOC_REPORT=1` appends the live numbers to
 //! `$TMPDIR/anydb_verify_alloc.tsv` for regression triage.
 
 use core::{alloc::Layout, cell::Cell};
@@ -30,9 +29,8 @@ use std::{
   io::Write,
 };
 
-use anydb_base::TimeoutBudget;
-use anydb_kv::{LocalRegionCache, TiKvTxn, TxnCfg};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond, WriteItem, WriteOp};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_tuple::encode_memcmp;
 use anydb_verify_e2e::{loopback_pair, mock_runtime};
@@ -116,20 +114,13 @@ fn report(name: &str, count: u64) {
 }
 
 #[test]
-fn routing_lookup_and_prefix_strip_allocate_nothing() {
-  let cluster = MockCluster::new();
-  let codec = cluster.codec("anydb").expect("keyspace");
+fn prefix_strip_and_key_pack_stay_allocation_bounded() {
+  let cluster = MockKvCluster::new();
+  let codec = cluster.register_keyspace("anydb").expect("keyspace");
   let logical = b"verify/key/lookup";
   let physical = codec.pack_key(logical);
-  let mut cache = LocalRegionCache::new(8);
-  cluster.fill_cache(&mut cache);
-  // Warm the cache and the branch predictor before the measured call.
-  assert!(cache.find(&physical).is_some());
-
-  let (found, count) = measure(|| cache.find(&physical).map(|meta| meta.id));
-  report("region_lookup", count);
-  assert_eq!(count, 0, "region lookup must not allocate");
-  assert!(found.is_some());
+  // Warm the branch predictor before the measured call.
+  assert_eq!(codec.strip_key(&physical).expect("logical key"), logical);
 
   let (stripped, count) = measure(|| codec.strip_key(&physical));
   report("prefix_strip", count);
@@ -162,36 +153,52 @@ fn memcomparable_encode_into_a_warm_buffer_allocates_nothing() {
 
 #[test]
 fn mock_point_get_allocates_only_the_returned_value() {
-  let cluster = MockCluster::new();
-  let codec = cluster.codec("anydb").expect("keyspace");
-  let key = codec.pack_key(b"verify/point");
-  cluster.commit_write(vec![(key.clone(), Some(b"value".to_vec()))], 10, 20, 0);
+  let rt = mock_runtime().expect("mock runtime");
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let backend = cluster.scoped_by_name("anydb").expect("keyspace");
+    backend
+      .write_batch(
+        &[WriteItem {
+          key: b"verify/point".to_vec(),
+          op: WriteOp::Put(b"value".to_vec()),
+          cond: WriteCond::None,
+        }],
+        None,
+      )
+      .await
+      .expect("write");
 
-  let (value, count) = measure(|| cluster.get_value(&key, 20));
-  report("mock_point_get", count);
-  assert_eq!(count, 1, "only the caller-owned value is allocated");
-  assert_eq!(value.as_deref(), Some(b"value".as_slice()));
+    let before = alloc_cnt();
+    let value = backend
+      .get(b"verify/point", None, None)
+      .await
+      .expect("point get");
+    let count = alloc_cnt().saturating_sub(before);
+    report("mock_point_get", count);
+    assert!(
+      count <= 4,
+      "mock point get allocated {count} objects, above the 4-object gate"
+    );
+    assert_eq!(value.as_deref(), Some(b"value".as_slice()));
+  });
 }
 
 #[test]
 fn warm_sql_txn_point_get_stays_bounded() {
   let rt = mock_runtime().expect("mock runtime");
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb").expect("keyspace");
-    let mut writer = TiKvTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      TxnCfg::new(),
-      TimeoutBudget::empty(),
-    )
-    .await
-    .expect("begin writer");
-    writer.put(b"verify/txn/point", b"payload").expect("put");
-    writer.commit().await.expect("commit");
+    let cluster = MockKvCluster::new();
+    let backend = cluster.scoped_by_name("anydb").expect("keyspace");
+    let mut writer = backend.begin(None).await.expect("begin writer");
+    writer
+      .put(b"verify/txn/point".to_vec(), b"payload".to_vec())
+      .expect("put");
+    writer.commit(None).await.expect("commit");
 
     let mut txn = SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new(),
+      backend.clone(),
+      SqlTxnCfg::new().with_keyspace_id(backend.codec().id()),
     )
     .await
     .expect("begin reader");

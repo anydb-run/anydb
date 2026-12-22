@@ -42,7 +42,7 @@ pgcrypto = [
 uuid_ossp = ["dep:getrandom", "dep:uuid"]
 citext = ["dep:ihash"]
 unaccent = ["dep:ihash"]
-fuzzystrmatch = ["dep:ihash"]
+fuzzystrmatch = ["dep:ihash", "dep:myers_dist"]
 pgvector = ["dep:anydb_tuple"]
 hstore = ["dep:ihash"]
 pgext = ["dep:anydb_int", "dep:ihash"]
@@ -50,12 +50,14 @@ pwhash = ["dep:pwhash"]
 
 [dependencies]
 anydb_base.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
 anydb_int = { workspace = true, optional = true }
 anydb_plugin_spi.workspace = true
 anydb_tuple = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 ihash = { workspace = true, optional = true }
+myers_dist = { version = "0.1.0", optional = true }
 pbkdf2 = { workspace = true, optional = true }
 pwhash = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

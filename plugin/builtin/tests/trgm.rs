@@ -1,8 +1,9 @@
 //! Integration tests for the built-in `pg_trgm` extension provider.
 
 use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
+use anydb_engine_spi::Result;
 use anydb_plugin::PgTrgmPlugin;
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry, Result};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 const GUC_SIM: &str = "pg_trgm.similarity_threshold";
 const GUC_WORD: &str = "pg_trgm.word_similarity_threshold";

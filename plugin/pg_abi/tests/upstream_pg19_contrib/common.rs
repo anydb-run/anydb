@@ -13,14 +13,15 @@ use std::{
 };
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlDiag, SqlType};
+use anydb_engine_spi::{
+  PluginErr, PluginFuncDef, PluginHost, PluginSqlResult, PluginSqlRow, PluginVolatility,
+  Result as SpiResult,
+};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
   error::AbiError, parse_created_type_def,
 };
-use anydb_plugin_spi::{
-  InstalledExtension, PluginErr, PluginFuncDef, PluginHost, PluginRegistry, PluginSqlResult,
-  PluginSqlRow, PluginVolatility, Result as SpiResult,
-};
+use anydb_plugin_spi::{InstalledExtension, PluginRegistry};
 use ihash::{HashMap, HashMapExt};
 
 pub type TestResult = Result<(), Box<dyn StdError>>;

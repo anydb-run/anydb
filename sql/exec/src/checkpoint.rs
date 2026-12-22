@@ -14,7 +14,7 @@ use core::{
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 
 use crate::error::{Error, Result};
 

@@ -7,7 +7,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hio::time::{try_set_wall_clock_us, try_wall_clock_us};
+use hio_exec::{try_set_wall_clock_us, try_wall_clock_us};
 
 /// Reads the operating-system clock once, clamping a pre-1970 clock to zero.
 fn system_epoch_us() -> u64 {

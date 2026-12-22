@@ -73,7 +73,7 @@ pub(crate) const fn stream_agg_key_ty_safe(ty: SqlType) -> bool {
   )
 }
 
-impl<B: KvClient> AggregateExec<B> {
+impl<B: KvStore> AggregateExec<B> {
   /// Pulls the next batch of finalized groups in streaming `O(1)` memory mode.
   async fn next_stream_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,

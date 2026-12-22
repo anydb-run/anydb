@@ -10,7 +10,7 @@ use anydb_expr::{BinaryOp, ColumnHint, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_plan::{
   ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem, ScanNode, Slot,
   ir::BoundValue,
-  opt::{PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter, factor_or_predicates},
+  opt::{PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter, factor_or_predicates},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::JoinKind;
@@ -171,7 +171,7 @@ fn split_plan(
     est_row_cnt,
     ..SplitterCtx::default()
   };
-  Ok(TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?)
+  Ok(PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root)?)
 }
 
 #[test]
@@ -333,7 +333,7 @@ fn splitter_pushes_temporal_ts_projection_and_rejects_bad_unit_via_anydb_expr() 
   plan.root = proj;
 
   let ok = split_plan(&plan, vec![ColumnHint::new(SqlType::Timestamp)], None)?;
-  assert!(ok.has_exec(|e| matches!(e, TiKvExec::Projection { .. })));
+  assert!(ok.has_exec(|e| matches!(e, ScanPushdown::Projection { .. })));
 
   let mut bad = PlanIr::new();
   let scan = push_scan(&mut bad, 1, 1, None, None)?;
@@ -351,7 +351,7 @@ fn splitter_pushes_temporal_ts_projection_and_rejects_bad_unit_via_anydb_expr() 
   bad.root = proj;
 
   let rejected = split_plan(&bad, vec![ColumnHint::new(SqlType::Timestamp)], None)?;
-  assert!(!rejected.has_exec(|e| matches!(e, TiKvExec::Projection { .. })));
+  assert!(!rejected.has_exec(|e| matches!(e, ScanPushdown::Projection { .. })));
   Ok(())
 }
 

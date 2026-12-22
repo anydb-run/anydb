@@ -4,7 +4,7 @@ use anydb_base::{SqlType, TableId, TierPolicy};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, PlanIr, PlanNode, ScanNode,
-  opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
+  opt::{LocalExec, PushdownPlan, SplitterCtx, ScanPushdown, PushdownSplitter},
 };
 use anydb_sql_dialect::{MariaDbDialect, MariaDbSqlMode, SessionMode};
 
@@ -43,7 +43,7 @@ fn split_with(mode: SessionMode) -> Result<PushdownPlan, Error> {
     sql_mode: mode,
     ..SplitterCtx::default()
   };
-  TiKvPushdownSplitter::<MariaDbDialect>::new(plan.as_ref(), ctx).split(plan.root())
+  PushdownSplitter::<MariaDbDialect>::new(plan.as_ref(), ctx).split(plan.root())
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn the_session_sql_mode_flips_concat_pushdown() {
   // equivalent and the predicate stays on the coordinator.
   let local = split_with(SessionMode::default()).expect("default split");
   assert!(
-    !local.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })),
+    !local.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })),
     "default mode must not lower `||` into TiKV"
   );
   assert!(
@@ -64,7 +64,7 @@ fn the_session_sql_mode_flips_concat_pushdown() {
   let pipes = SessionMode::from(MariaDbSqlMode::PIPES_AS_CONCAT);
   let pushed = split_with(pipes).expect("pipes split");
   assert!(
-    pushed.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })),
+    pushed.has_exec(|exec| matches!(exec, ScanPushdown::Selection { .. })),
     "PIPES_AS_CONCAT must lower `||` into TiKV"
   );
   assert!(

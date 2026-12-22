@@ -1,58 +1,122 @@
 //! r8k2a: permanently rejected GC tasks must be quarantined, not deleted.
 
+use core::cell::Cell;
+use std::{rc::Rc, time::Instant};
+
 use anydb_base::TimeoutBudget;
 use anydb_catalog::{Catalog, gc_task_key};
 use anydb_ddl::{GcQueue, GcRoute, table_range};
-use anydb_kv::GcCoordinator;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_spi::{KeyRange, KvErr, KvPair, KvResult, KvStore, WriteItem};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 use super::common::{
-  TestResult, abort_token, advance_gc, arm_gc_lease, backend, drain_run, table_gc_task,
+  TestCluster, TestResult, TestStore, TestTxn, abort_token, advance_gc, arm_gc_lease, backend,
+  drain_run, table_gc_task,
 };
+
+#[derive(Clone)]
+struct RejectDeleteStore {
+  inner: TestStore,
+  reject: Rc<Cell<bool>>,
+}
+
+impl KvStore for RejectDeleteStore {
+  type Txn = TestTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    if self.reject.get() {
+      return Err(KvErr::InvalidRange);
+    }
+    self.inner.delete_range(start, end, deadline).await
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    self.inner.begin(deadline).await
+  }
+}
 
 #[test]
 fn r8k2a_permanent_rejection_is_quarantined_and_can_resume() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     let codec = cluster.codec("anydb")?;
-    cluster.add_keyspace("anydb_pg");
-    let other_codec = cluster.codec("anydb_pg")?;
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let range = table_range(1024);
-    let ts = cluster.tso_one();
-    // More than the small-range bound forces the task onto range destruction,
-    // where a coordinator bound to another keyspace is a permanent rejection.
+    // More than the small-range bound forces the task onto range destruction.
     let mut write_li = Vec::with_capacity(1_025);
     for offset in 0..1_024_u32 + 1 {
       let mut key = range.0.clone();
       key.extend_from_slice(&offset.to_be_bytes());
       write_li.push((codec.pack_key(&key), Some(vec![1_u8])));
     }
-    cluster.commit_write(write_li, ts, ts, 0);
+    cluster.commit_write(write_li).await?;
 
     let mut queue = GcQueue::new();
     queue
-      .persist(&kv, &table_gc_task(1, 1024, 1_000), budget)
+      .persist(&codec, &kv, &table_gc_task(1, 1024, 1_000), budget)
       .await?;
     queue
-      .persist(&kv, &table_gc_task(2, 2048, 1_000), budget)
+      .persist(&codec, &kv, &table_gc_task(2, 2048, 1_000), budget)
       .await?;
     let abort = abort_token();
-    let coordinator = GcCoordinator::new(&codec, 0);
-    let safe = advance_gc(&cluster, &coordinator, 1_000, &abort).await?;
-    let wrong = GcCoordinator::new(&other_codec, 0);
+    let safe = advance_gc(&cluster, &codec, 1_000, &abort).await?;
+    let reject = Rc::new(Cell::new(true));
+    let faulty = RejectDeleteStore {
+      inner: kv.clone(),
+      reject: Rc::clone(&reject),
+    };
     let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let done = queue
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &wrong,
-        &kv,
+        &codec,
+        &faulty,
         safe,
         drain_run(stamp, &abort),
       )
@@ -76,16 +140,17 @@ fn r8k2a_permanent_rejection_is_quarantined_and_can_resume() -> TestResult {
       "the rejected task left the active key namespace"
     );
 
-    // Repairing the control plane lets the quarantined task resume, destroy its
-    // range and close out its durable row without losing track of it.
+    // Clearing the permanent rejection lets the quarantined task resume, destroy
+    // its range, and close out its durable row without losing track of it.
+    reject.set(false);
     let done = queue
       .drain_routed(
         GcRoute {
           target_li: &[],
-          pd: &cluster,
+          safe_point: &cluster,
         },
-        &coordinator,
-        &kv,
+        &codec,
+        &faulty,
         safe,
         drain_run(stamp, &abort),
       )

@@ -1,5 +1,5 @@
 // Push bounded runtime filters from completed HashJoin build keys into the
-// probe-side `TiKvDagExec` `Selection`.
+// probe-side local scan runtime filters.
 
 use core::iter;
 
@@ -209,23 +209,23 @@ fn extract_probe_filter_value(
   }
 }
 
-fn has_probe_dag<B: KvClient>(exec: &PhysExec<B>) -> bool {
+fn has_probe_scan<B: KvStore>(exec: &PhysExec<B>) -> bool {
   match exec {
-    PhysExec::Scan(scan) => matches!(scan.as_ref(), ScanExec::Dag(_)),
-    PhysExec::Filter(filter) => has_probe_dag(&filter.input),
-    PhysExec::Project(project) => !project.has_unnest && has_probe_dag(&project.input),
-    PhysExec::Aggregate(agg) => agg.probe_rf_passthrough() && has_probe_dag(agg.input()),
+    PhysExec::Scan(scan) => matches!(scan.as_ref(), ScanExec::Table(_)),
+    PhysExec::Filter(filter) => has_probe_scan(&filter.input),
+    PhysExec::Project(project) => !project.has_unnest && has_probe_scan(&project.input),
+    PhysExec::Aggregate(agg) => agg.probe_rf_passthrough() && has_probe_scan(agg.input()),
     _ => false,
   }
 }
 
-fn inject_into_probe_dag<B: KvClient>(exec: &mut PhysExec<B>, pred_li: &[ProbeFilterPred]) -> bool {
+fn inject_into_probe_scan<B: KvStore>(exec: &mut PhysExec<B>, pred_li: &[ProbeFilterPred]) -> bool {
   match exec {
     PhysExec::Scan(scan) => match scan.as_mut() {
-      ScanExec::Dag(dag) => dag.inject_runtime_filter(pred_li),
+      ScanExec::Table(table) => table.inject_runtime_filter(pred_li),
       _ => false,
     },
-    PhysExec::Filter(filter) => inject_into_probe_dag(&mut filter.input, pred_li),
+    PhysExec::Filter(filter) => inject_into_probe_scan(&mut filter.input, pred_li),
     PhysExec::Project(project) => {
       if project.has_unnest {
         return false;
@@ -278,7 +278,7 @@ fn inject_into_probe_dag<B: KvClient>(exec: &mut PhysExec<B>, pred_li: &[ProbeFi
       if mapped_li.is_empty() {
         return false;
       }
-      inject_into_probe_dag(&mut project.input, &mapped_li)
+      inject_into_probe_scan(&mut project.input, &mapped_li)
     }
     PhysExec::Aggregate(agg) => {
       let mapped_li = {
@@ -332,16 +332,16 @@ fn inject_into_probe_dag<B: KvClient>(exec: &mut PhysExec<B>, pred_li: &[ProbeFi
       if mapped_li.is_empty() {
         return false;
       }
-      inject_into_probe_dag(agg.input_mut(), &mapped_li)
+      inject_into_probe_scan(agg.input_mut(), &mapped_li)
     }
     _ => false,
   }
 }
 
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
   /// Builds and injects bounded equi-join runtime filters into a probe-side
-  /// `TiKvDagExec` `Selection` when skipping non-matching probe rows preserves
-  /// join semantics (`INNER`, `SEMI`, `RIGHT`, `RIGHT SEMI`, `RIGHT ANTI`).
+  /// scan when skipping non-matching probe rows preserves join semantics
+  /// (`INNER`, `SEMI`, `RIGHT`, `RIGHT SEMI`, `RIGHT ANTI`).
   fn push_probe_runtime_filter(&mut self) {
     let mut build_row = 0usize;
     for chunk in &self.build_chunk_li {
@@ -363,7 +363,7 @@ impl<B: KvClient> HashJoinExec<B> {
     if self.build_key_li.is_empty() || self.build_key_li.len() != self.probe_key_li.len() {
       return;
     }
-    if !self.probe.as_deref().is_some_and(has_probe_dag) {
+    if !self.probe.as_deref().is_some_and(has_probe_scan) {
       return;
     }
     let probe_schema = self.probe_ty_li();
@@ -438,7 +438,7 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 }
 
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
   /// Builds the build-side runtime filter within the remaining memory budget.
   ///
   /// Expression keys bound their owning value buffer and hash storage; column

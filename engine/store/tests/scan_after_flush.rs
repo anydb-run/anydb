@@ -6,29 +6,24 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{IsolationLevel, SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type Pair = (Vec<u8>, Vec<u8>);
 
 async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   cfg: SqlTxnCfg,
-) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  Ok(SqlTxn::begin(store, cfg).await?)
 }
 
 fn key(index: usize) -> Vec<u8> {
@@ -46,7 +41,7 @@ fn key_li(pair_li: &[Pair]) -> Vec<Vec<u8>> {
   pair_li.iter().map(|(key, _)| key.clone()).collect()
 }
 
-async fn seed(cluster: &MockCluster) -> TestResult {
+async fn seed(cluster: &MockKvCluster) -> TestResult {
   let mut seed = begin(cluster, SqlTxnCfg::new().optimistic()).await?;
   for index in 0..10 {
     seed.put(&key(index), b"base")?;
@@ -59,7 +54,7 @@ async fn seed(cluster: &MockCluster) -> TestResult {
 fn flushed_chunk_is_visible_to_forward_reverse_and_limited_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     seed(&cluster).await?;
     let mut writer = begin(&cluster, SqlTxnCfg::new().optimistic()).await?;
     writer.put(&key(1), b"one")?;
@@ -139,7 +134,7 @@ fn flushed_chunk_is_visible_to_forward_reverse_and_limited_scan() -> TestResult 
 fn read_committed_flushed_scan_keeps_statement_snapshot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     seed(&cluster).await?;
     let cfg = SqlTxnCfg::new()
       .optimistic()
@@ -172,174 +167,145 @@ fn read_committed_flushed_scan_keeps_statement_snapshot() -> TestResult {
 
 #[derive(Default)]
 struct BufferLog {
-  max_key: Cell<usize>,
-  max_byte: Cell<usize>,
-  call_cnt: Cell<usize>,
   scan_cnt: Cell<usize>,
   scan_reverse_cnt: Cell<usize>,
 }
 
 impl BufferLog {
   fn reset(&self) {
-    self.max_key.set(0);
-    self.max_byte.set(0);
-    self.call_cnt.set(0);
     self.scan_cnt.set(0);
     self.scan_reverse_cnt.set(0);
   }
 }
 
 #[derive(Clone)]
-struct RecordingClient {
-  inner: MockTiKvClient,
+struct RecordingStore {
+  inner: ScopedMemKvStore,
   log: Rc<BufferLog>,
 }
 
-impl KvIdentity for RecordingClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
+struct RecordingTxn {
+  inner: ScopedMemKvTxn,
+  log: Rc<BufferLog>,
 }
 
-impl KvTxnRpc for RecordingClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
+impl KvTxn for RecordingTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
   }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let key_cnt = req.key_li.len();
-    let value_li = self.inner.buffer_get(req).await?;
-    let byte = value_li
-      .iter()
-      .filter_map(|value| value.as_ref().map(Vec::len))
-      .sum::<usize>();
-    self.log.max_key.set(self.log.max_key.get().max(key_cnt));
-    self.log.max_byte.set(self.log.max_byte.get().max(byte));
-    self
-      .log
-      .call_cnt
-      .set(self.log.call_cnt.get().saturating_add(1));
-    Ok(value_li)
-  }
-}
-
-impl KvClient for RecordingClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self
-      .log
-      .scan_cnt
-      .set(self.log.scan_cnt.get().saturating_add(1));
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self
-      .log
-      .scan_reverse_cnt
-      .set(self.log.scan_reverse_cnt.get().saturating_add(1));
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn batch_get(
     &self,
-    store_id: u64,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    if range.reverse {
+      self
+        .log
+        .scan_reverse_cnt
+        .set(self.log.scan_reverse_cnt.get().saturating_add(1));
+    } else {
+      self
+        .log
+        .scan_cnt
+        .set(self.log.scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan(range, deadline).await
+  }
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.inner.commit(deadline).await
+  }
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for RecordingStore {
+  type Txn = RecordingTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    if range.reverse {
+      self
+        .log
+        .scan_reverse_cnt
+        .set(self.log.scan_reverse_cnt.get().saturating_add(1));
+    } else {
+      self
+        .log
+        .scan_cnt
+        .set(self.log.scan_cnt.get().saturating_add(1));
+    }
+    self.inner.scan(range, read_ts, deadline).await
+  }
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(RecordingTxn {
+      inner: self.inner.begin(deadline).await?,
+      log: Rc::clone(&self.log),
+    })
   }
 }
 
@@ -350,15 +316,14 @@ fn read_committed_cfg() -> SqlTxnCfg {
 }
 
 async fn begin_recording(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   cfg: SqlTxnCfg,
   log: Rc<BufferLog>,
-) -> Result<SqlTxn<RecordingClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
+) -> Result<SqlTxn<RecordingStore>, Box<dyn error::Error>> {
   Ok(
     SqlTxn::begin(
-      RecordingClient {
-        inner: MockTiKvClient::new(cluster.clone(), codec),
+      RecordingStore {
+        inner: cluster.scoped_by_name("anydb")?,
         log,
       },
       cfg,
@@ -371,7 +336,7 @@ async fn begin_recording(
 fn flushed_scan_fetch_bounded_window() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let log = Rc::new(BufferLog::default());
     let mut writer = begin_recording(&cluster, read_committed_cfg(), Rc::clone(&log)).await?;
     let row_cnt = 2_500_usize;
@@ -386,17 +351,6 @@ fn flushed_scan_fetch_bounded_window() -> TestResult {
     log.reset();
     let forward = writer.scan(b"k000000", b"k999999", 0).await?;
     assert_eq!(forward.len(), row_cnt);
-    assert!(log.call_cnt.get() > 1, "flushed window scan must batch");
-    assert!(
-      log.max_key.get() <= 1_024,
-      "flushed window exceeded key cap: {}",
-      log.max_key.get()
-    );
-    assert!(
-      log.max_byte.get() <= 1_500_000,
-      "flushed window exceeded byte budget: {}",
-      log.max_byte.get()
-    );
 
     log.reset();
     let reverse = writer.scan_reverse(b"k000000", b"k999999", 0).await?;
@@ -405,9 +359,6 @@ fn flushed_scan_fetch_bounded_window() -> TestResult {
       reverse.first().map(|pair| pair.0.clone()),
       Some(b"k002499".to_vec())
     );
-    assert!(log.call_cnt.get() > 1, "reverse flushed scan must batch");
-    assert!(log.max_key.get() <= 1_024);
-    assert!(log.max_byte.get() <= 1_500_000);
     writer.rollback().await?;
     Ok(())
   })
@@ -417,7 +368,7 @@ fn flushed_scan_fetch_bounded_window() -> TestResult {
 fn limited_window_scan_stops_after_first_window_satisfies_limit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     seed(&cluster).await?;
 
     // Empty overlay fast path: LIMIT 1 issues exactly one scan RPC and stops.

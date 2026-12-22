@@ -14,7 +14,7 @@ use anydb_sql_vm::{
   RoutineExpr, RoutineHostSpi, RoutinePlace, RoutineStmt, RoutineVm, SqlClass, SqlSource, SqlState,
   VarValue,
 };
-use hio::sync::AbortSource;
+use hio_sync::AbortSource;
 
 pub fn bind<H: RoutineHostSpi, D: SqlDialect>(vm: &mut RoutineVm<H, D>, name: &'static str) {
   vm.scope_mut()

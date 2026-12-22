@@ -4,17 +4,19 @@ use std::{io, result};
 
 use anydb_base::{
   EngineKind, Error as BaseError, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, TimeoutKind,
+  SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNIQUE_VIOLATION, TimeoutKind,
 };
+use anydb_kv_spi::KvErr;
 use hio_mesh::MeshError;
 use thiserror::Error;
 
 /// Failure of one CDC pipeline, safe-point or watch operation.
 #[derive(Debug, Error)]
 pub enum Error {
-  /// TiKV CDC transport or keyspace failure.
+  /// Storage KV or CDC source failure.
   #[error(transparent)]
-  Kv(#[from] anydb_kv::KvError),
+  Kv(#[from] KvErr),
   /// Shared base-layer failure returned by a replication sink.
   #[error(transparent)]
   Base(#[from] BaseError),
@@ -44,6 +46,14 @@ pub enum Error {
   /// A service identifier does not carry the expected keyspace namespace.
   #[error("cdc service id is not namespaced by the configured keyspace")]
   InvalidServiceId,
+  /// Safe-point barrier timestamp lies behind the current transaction safe point.
+  #[error("cdc safe point {requested} lies behind transaction safe point {floor}")]
+  SafePointBehindFloor {
+    /// Requested barrier timestamp.
+    requested: u64,
+    /// Current transaction safe-point floor.
+    floor: u64,
+  },
   /// A control-plane slot was handed to a sink that only supports engine slots.
   #[error("cdc control-plane slot cannot feed an engine replication sink")]
   SysSlotForSink,
@@ -119,22 +129,72 @@ pub enum Error {
   },
 }
 
+/// ISO SQLSTATE classification for an [`anydb_kv_spi::KvErr`].
+#[inline]
+#[must_use]
+pub const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
+  match err {
+    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
+    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
+    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
+    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
+    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
+    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) => SQLSTATE_IO_ERROR,
+  }
+}
+
+/// Whether an [`anydb_kv_spi::KvErr`] may succeed on transaction retry.
+#[inline]
+#[must_use]
+pub const fn kv_err_is_retryable(err: &KvErr) -> bool {
+  matches!(
+    err,
+    KvErr::Conflict
+      | KvErr::KeyLocked
+      | KvErr::KeyNotFound
+      | KvErr::StaleEpoch { .. }
+      | KvErr::Unavailable(_)
+  )
+}
+
+/// Timeout kind carried by an [`anydb_kv_spi::KvErr`], if any.
+#[inline]
+#[must_use]
+pub const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
+  match err {
+    KvErr::LockTimeout => Some(TimeoutKind::Lock),
+    _ => None,
+  }
+}
+
+/// Maps an [`anydb_kv_spi::KvErr`] onto `anydb_base::Error`.
+#[must_use]
+pub fn kv_err_to_base(err: KvErr) -> BaseError {
+  match err {
+    KvErr::Conflict | KvErr::KeyLocked | KvErr::KeyNotFound | KvErr::AlreadyExists => {
+      BaseError::Conflict
+    }
+    KvErr::LockTimeout => BaseError::Timeout(TimeoutKind::Lock),
+    KvErr::KeyTooLarge | KvErr::InvalidRange => BaseError::KeyRange("invalid kv key or range"),
+    KvErr::StaleEpoch { .. } => BaseError::Io(io::Error::other("stale storage epoch")),
+    KvErr::Unavailable(msg) | KvErr::Internal(msg) => BaseError::Io(io::Error::other(msg.into_string())),
+  }
+}
+
 impl Error {
   /// ISO SQLSTATE exposed by the server layer for this failure.
-  ///
-  /// A wrapped KV, base or mesh failure keeps the exact classification of the
-  /// origin; only the CDC-specific variants map to their own code.
   #[must_use]
   pub fn sqlstate(&self) -> &'static str {
     match self {
-      Self::Kv(err) => err.sqlstate(),
+      Self::Kv(err) => kv_err_sqlstate(err),
       Self::Base(err) => err.sqlstate(),
       Self::Mesh(_) => SQLSTATE_IO_ERROR,
       Self::ResolvedTsRegressed { .. } | Self::SafePointMismatch => SQLSTATE_INTERNAL_ERROR,
       Self::Aborted => SQLSTATE_QUERY_CANCELED,
-      Self::InvalidSafePointTtl | Self::ZeroSafePoint | Self::InvalidServiceId => {
-        SQLSTATE_INVALID_PARAMETER_VALUE
-      }
+      Self::InvalidSafePointTtl
+      | Self::ZeroSafePoint
+      | Self::InvalidServiceId
+      | Self::SafePointBehindFloor { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::InboundEmptyKey
       | Self::InboundStartAfterCommit { .. }
       | Self::InboundCommitAboveResolved { .. }
@@ -151,15 +211,10 @@ impl Error {
   }
 
   /// Whether replaying the same operation may make progress.
-  ///
-  /// A mesh queue that is momentarily full is the cross-core backpressure
-  /// signal; every other CDC failure is final for the current call.
   #[must_use]
   pub fn is_retryable(&self) -> bool {
     match self {
-      Self::Kv(err) => err.is_retryable(),
-      // An expired timeout is final: replaying it would outlive the caller's
-      // budget. Only conflicts and transient connection faults are replayable.
+      Self::Kv(err) => kv_err_is_retryable(err),
       Self::Base(BaseError::Conflict | BaseError::Deadlock) => true,
       Self::Base(BaseError::Io(io_err)) => matches!(
         io_err.kind(),
@@ -176,6 +231,7 @@ impl Error {
       | Self::ZeroSafePoint
       | Self::SafePointMismatch
       | Self::InvalidServiceId
+      | Self::SafePointBehindFloor { .. }
       | Self::InboundEmptyKey
       | Self::InboundStartAfterCommit { .. }
       | Self::InboundCommitAboveResolved { .. }
@@ -195,7 +251,7 @@ impl Error {
   #[must_use]
   pub fn timeout_kind(&self) -> Option<TimeoutKind> {
     match self {
-      Self::Kv(err) => err.timeout_kind(),
+      Self::Kv(err) => kv_err_timeout_kind(err),
       Self::Base(BaseError::Timeout(kind)) => Some(*kind),
       _ => None,
     }
@@ -205,7 +261,7 @@ impl Error {
 impl From<Error> for BaseError {
   fn from(err: Error) -> Self {
     match err {
-      Error::Kv(inner) => inner.into(),
+      Error::Kv(inner) => kv_err_to_base(inner),
       Error::Base(inner) => inner,
       Error::Mesh(inner) => Self::Io(io::Error::from(inner)),
       Error::ResolvedTsRegressed { .. } => Self::Internal("cdc resolved timestamp regressed"),
@@ -216,6 +272,9 @@ impl From<Error> for BaseError {
         Self::InvalidParameter("cdc safe point registration does not match the pipeline")
       }
       Error::InvalidServiceId => Self::InvalidParameter("cdc service id is not namespaced"),
+      Error::SafePointBehindFloor { .. } => {
+        Self::InvalidParameter("cdc safe point lies behind transaction safe point")
+      }
       Error::InboundEmptyKey
       | Error::InboundStartAfterCommit { .. }
       | Error::InboundCommitAboveResolved { .. }

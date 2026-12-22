@@ -1,21 +1,20 @@
-//! `ctx.race` cancellation coverage for pushed-down stream prefetch.
+//! `ctx.race` cancellation coverage for storage scan execution.
 
+use core::future::Future;
 use std::{cell::Cell, error, future::pending, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget};
-use anydb_exec::{Error, ExecContext, PhysExec, ScanExec, TiKvDagExec};
-use anydb_kv::{
-  CoprBatch, CoprReq, DagPlan, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity,
-  KvResult, Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_base::TimeoutBudget;
+use anydb_exec::{Error, ExecContext, PhysExec, ScanExec, TableScanExec};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::{MockRuntime, sync::AbortSource, yield_now};
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
+use hio::{MockRuntime, yield_now};
+use hio_sync::{AbortSource, Mutex};
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -38,116 +37,37 @@ impl Drop for ActiveGuard {
   }
 }
 
-/// Mock client whose coprocessor requests never answer, so cancellation must
-/// abort every prefetched task.
-struct BlockingClient {
-  inner: MockTiKvClient,
+struct BlockingTxn {
+  inner: ScopedMemKvTxn,
   stats: Rc<Stats>,
 }
 
-impl Clone for BlockingClient {
-  fn clone(&self) -> Self {
-    Self {
-      inner: self.inner.clone(),
-      stats: Rc::clone(&self.stats),
-    }
-  }
-}
-
-impl KvIdentity for BlockingClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
+impl KvTxn for BlockingTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
   }
 
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-fn unused<T>() -> KvResult<T> {
-  Err(KvError::Coprocessor("unused backend entry"))
-}
-
-impl KvTxnRpc for BlockingClient {
-  async fn prewrite(&self, _req: PrewriteReq) -> KvResult<PrewriteResp> {
-    unused()
-  }
-
-  async fn commit(&self, _req: CommitReq) -> KvResult<CommitResp> {
-    unused()
-  }
-
-  async fn rollback(&self, _req: RollbackReq) -> KvResult<()> {
-    unused()
-  }
-
-  async fn pessimistic_lock(&self, _req: PessimisticReq) -> KvResult<PessimisticResp> {
-    unused()
-  }
-
-  async fn pessimistic_rollback(&self, _req: RollbackReq) -> KvResult<()> {
-    unused()
-  }
-
-  async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    unused()
-  }
-
-  async fn check_txn_status(&self, _req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    unused()
-  }
-
-  async fn resolve_lock(&self, _req: ResolveLockReq) -> KvResult<()> {
-    unused()
-  }
-
-  async fn heartbeat(&self, _req: HeartbeatReq) -> KvResult<u64> {
-    unused()
-  }
-
-  async fn flush(&self, _req: FlushReq) -> KvResult<()> {
-    unused()
-  }
-
-  async fn buffer_get(&self, _req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    unused()
-  }
-}
-
-impl KvClient for BlockingClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  fn get(
     &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    key: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, deadline)
   }
 
-  async fn coprocessor(&self, _req: CoprReq) -> KvResult<CoprBatch> {
-    let active = self.stats.active.get().saturating_add(1);
-    self.stats.active.set(active);
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, deadline)
+  }
+
+  async fn scan(&self, _range: &KeyRange, _deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self
+      .stats
+      .active
+      .set(self.stats.active.get().saturating_add(1));
     self
       .stats
       .started
@@ -155,78 +75,137 @@ impl KvClient for BlockingClient {
     let _guard = ActiveGuard {
       stats: Rc::clone(&self.stats),
     };
-    pending::<KvResult<CoprBatch>>().await
+    pending::<KvResult<Vec<KvPair>>>().await
   }
 
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
   }
 
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
   }
 
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
   }
 
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
   }
 
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>> {
+    self.inner.commit(deadline)
   }
 
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
+  }
+}
+
+#[derive(Clone)]
+struct BlockingStore {
+  inner: ScopedMemKvStore,
+  stats: Rc<Stats>,
+}
+
+impl KvStore for BlockingStore {
+  type Txn = BlockingTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, read_ts, deadline)
+  }
+
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline)
+  }
+
+  fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
+    self.inner.scan(range, read_ts, deadline)
+  }
+
+  fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<HlcTs>> {
+    self.inner.write_batch(item_li, deadline)
+  }
+
+  fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>> {
+    self.inner.delete_range(start, end, deadline)
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(BlockingTxn {
+      inner,
+      stats: Rc::clone(&self.stats),
+    })
   }
 }
 
 #[test]
-fn ctx_race_cancel_aborts_background_prefetch_tasks() -> TestResult {
+fn ctx_race_cancel_aborts_blocked_scan_future() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    for key in [b"k1", b"k2", b"k3"] {
-      assert!(cluster.split_region(&codec.pack_key(key)).is_some());
-    }
+    let cluster = MockKvCluster::new();
     let stats = Rc::new(Stats::default());
-    let client = BlockingClient {
-      inner: MockTiKvClient::new(cluster.clone(), codec),
+    let backend = BlockingStore {
+      inner: cluster.scoped_by_name("anydb")?,
       stats: Rc::clone(&stats),
     };
-    let exec = TiKvDagExec::new(
-      client,
-      DagPlan::table_scan(1024, Vec::new()),
-      Vec::new(),
-      Vec::new(),
-      1,
-      Vec::new(),
-    );
-    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(exec)));
+    let txn = Rc::new(Mutex::new(SqlTxn::begin(backend, SqlTxnCfg::new()).await?));
+    let store = TableStore::new(super::table_meta(), anydb_base::ColId::new(1))?;
+    let scan = TableScanExec::new(store, txn, Vec::new(), Vec::new());
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Table(scan)));
     let source = Rc::new(AbortSource::new());
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, BlockingClient>::new_in(TimeoutBudget::empty())
+      ExecContext::<PgDialect, NoSysView, BlockingStore>::new_in(TimeoutBudget::empty())
         .with_abort(source.token());
     let abort_task = Rc::clone(&source);
     let wait_stats = Rc::clone(&stats);
     hio::spawn_local(async move {
       for _ in 0..256 {
-        if wait_stats.started.get() >= 4 {
+        if wait_stats.started.get() >= 1 {
           break;
         }
         yield_now().await;
@@ -241,20 +220,12 @@ fn ctx_race_cancel_aborts_background_prefetch_tasks() -> TestResult {
       .err()
       .ok_or("cancelled scan must return an error")?;
     assert_eq!(err.sqlstate(), "57014");
-    let started_after_cancel = stats.started.get();
-    assert_eq!(started_after_cancel, 4);
+    assert_eq!(stats.started.get(), 1);
     for _ in 0..8 {
       yield_now().await;
     }
     assert!(matches!(err, Error::Canceled));
-    assert_eq!(stats.active.get(), 0, "ctx.race leaked prefetch tasks");
-    assert_eq!(stats.started.get(), started_after_cancel);
-    drop(exec);
-    for _ in 0..8 {
-      yield_now().await;
-    }
-    assert_eq!(stats.active.get(), 0);
-    assert_eq!(stats.started.get(), started_after_cancel);
+    assert_eq!(stats.active.get(), 0, "ctx.race leaked scan future");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

@@ -13,7 +13,7 @@ use core::{
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 
 use anydb_base::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
-use anydb_plugin_spi::PluginScope;
+use anydb_engine_spi::PluginScope;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{

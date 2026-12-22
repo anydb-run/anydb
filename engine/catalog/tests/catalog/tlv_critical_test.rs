@@ -2,10 +2,11 @@
 
 use anydb_base::{
   ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutCeiling,
+  tlv_critical,
 };
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, MetaObject, ReplicaIdentity, Result, SchemaDiff, SchemaDiffKind,
-  TableMeta, wire::tlv_critical,
+  TableMeta,
 };
 
 /// An identifier no catalog codec knows.

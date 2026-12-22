@@ -53,7 +53,7 @@ async fn run_partial_merge(
     vec![spec],
     vec![out_ty],
   )));
-  let mut ctx = ExecContext::new(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
   collect(&mut exec, &mut ctx).await
 }
 
@@ -131,7 +131,7 @@ fn partial_avg_rejects_a_non_numeric_sum_column() -> TestResult {
       vec![spec],
       vec![SqlType::Float8],
     )));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let err = collect(&mut exec, &mut ctx)
       .await
       .expect_err("a non-numeric avg sum column must fail");
@@ -204,7 +204,7 @@ fn partial_state_supports_every_two_stage_family() -> TestResult {
         vec![spec],
         vec![SqlType::Int8],
       )));
-      let mut ctx = ExecContext::new(TimeoutBudget::empty());
+      let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
       let row_li = collect(&mut exec, &mut ctx).await?;
       assert_eq!(row_li, vec![vec![case.expected]], "{:?}", case.func);
     }
@@ -391,7 +391,7 @@ fn partial_grouped_merge_repeats_and_null_group_keys() -> TestResult {
       vec![count, sum],
       vec![SqlType::Text, SqlType::Int8, SqlType::Numeric],
     )));
-    let mut ctx = ExecContext::new(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
     let row_li = collect(&mut exec, &mut ctx).await?;
     assert_eq!(
       row_li,
@@ -419,12 +419,12 @@ struct PartialLeaf {
   rows: Vec<DataRow>,
 }
 
-impl LeafBuilder for PartialLeaf {
+impl LeafBuilder<ScopedMemKvStore> for PartialLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     if id != self.scan_id {
       return Ok(None);
     }
@@ -546,8 +546,8 @@ fn compiled_partial_aggregate_skips_pushed_filter_and_keeps_having() -> TestResu
         scan_id,
         rows: rows.clone(),
       }));
-      let mut exec = compile::<PgDialect, NoSysView, _>(&plan, leaf)?;
-      let mut ctx = ExecContext::new(TimeoutBudget::empty());
+      let mut exec = compile::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, leaf)?;
+      let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty());
       let out = collect(&mut exec, &mut ctx).await?;
       assert_eq!(out, expected, "threshold={threshold:?}");
     }

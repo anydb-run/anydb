@@ -14,19 +14,20 @@ use anydb_catalog::{
   TableMeta,
 };
 use anydb_exec::{
-  AggSpec, AggregateExec, ChunkRowsExec, DataRow, ExecContext, ExecutorMeta, LeafBuilder,
-  PhysExec, RowChunkSource, ScanExec, TableScanExec, ValuesExec, compile_rc_as,
-  encode_pk_handle_ordered,
+  AggSpec, AggregateExec, ChunkRowsExec, DataRow, ExecContext, ExecutorMeta, LeafBuilder, PhysExec,
+  RowChunkSource, ScanExec, TableScanExec, ValuesExec, compile_rc_as, encode_pk_handle_ordered,
 };
 use anydb_expr::ExprNode;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   opt::order::pk_scan_order,
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -71,14 +72,14 @@ impl RowChunkSource for MultiChunkSource {
 }
 
 fn run_agg_exec(
-  exec: AggregateExec,
+  exec: AggregateExec<ScopedMemKvStore>,
   work_mem: usize,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
   let exec = PhysExec::Aggregate(Box::new(exec.with_work_mem(work_mem)));
   run_phys(exec, work_mem)
 }
 
-fn run_phys<B: anydb_kv::KvClient + 'static>(
+fn run_phys<B: KvStore + 'static>(
   mut exec: PhysExec<B>,
   work_mem: usize,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
@@ -125,7 +126,10 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
       )))),
       vec![0],
       Vec::new(),
-      vec![agg_spec(AggFunc::Count, None), agg_spec(AggFunc::Sum, Some(1))],
+      vec![
+        agg_spec(AggFunc::Count, None),
+        agg_spec(AggFunc::Sum, Some(1)),
+      ],
       out_ty.clone(),
     )
     .with_streamed(true),
@@ -136,7 +140,10 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
       Box::new(PhysExec::Values(ValuesExec::new(in_ty.clone(), flat_rows))),
       vec![0],
       Vec::new(),
-      vec![agg_spec(AggFunc::Count, None), agg_spec(AggFunc::Sum, Some(1))],
+      vec![
+        agg_spec(AggFunc::Count, None),
+        agg_spec(AggFunc::Sum, Some(1)),
+      ],
       out_ty.clone(),
     ),
     1024 * 1024,
@@ -146,8 +153,16 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
     stream_rows,
     vec![
       vec![OwnedDatum::Null, OwnedDatum::Int8(2), OwnedDatum::Int8(30)],
-      vec![OwnedDatum::Int8(1), OwnedDatum::Int8(3), OwnedDatum::Int8(12)],
-      vec![OwnedDatum::Int8(2), OwnedDatum::Int8(1), OwnedDatum::Int8(9)],
+      vec![
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(3),
+        OwnedDatum::Int8(12)
+      ],
+      vec![
+        OwnedDatum::Int8(2),
+        OwnedDatum::Int8(1),
+        OwnedDatum::Int8(9)
+      ],
     ]
   );
 
@@ -165,7 +180,10 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
       ))),
       vec![0],
       Vec::new(),
-      vec![agg_spec(AggFunc::Count, None), agg_spec(AggFunc::Sum, Some(1))],
+      vec![
+        agg_spec(AggFunc::Count, None),
+        agg_spec(AggFunc::Sum, Some(1)),
+      ],
       out_ty.clone(),
     )
     .with_streamed(true),
@@ -174,7 +192,11 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
   assert_eq!(
     out_last,
     vec![
-      vec![OwnedDatum::Int8(10), OwnedDatum::Int8(2), OwnedDatum::Int8(3)],
+      vec![
+        OwnedDatum::Int8(10),
+        OwnedDatum::Int8(2),
+        OwnedDatum::Int8(3)
+      ],
       vec![OwnedDatum::Null, OwnedDatum::Int8(1), OwnedDatum::Int8(7)],
     ]
   );
@@ -185,7 +207,10 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
       Box::new(PhysExec::Values(ValuesExec::new(in_ty.clone(), Vec::new()))),
       vec![0],
       Vec::new(),
-      vec![agg_spec(AggFunc::Count, None), agg_spec(AggFunc::Sum, Some(1))],
+      vec![
+        agg_spec(AggFunc::Count, None),
+        agg_spec(AggFunc::Sum, Some(1)),
+      ],
       out_ty.clone(),
     )
     .with_streamed(true),
@@ -198,13 +223,19 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
       Box::new(PhysExec::Values(ValuesExec::new(in_ty.clone(), Vec::new()))),
       Vec::new(),
       Vec::new(),
-      vec![agg_spec(AggFunc::Count, None), agg_spec(AggFunc::Sum, Some(1))],
+      vec![
+        agg_spec(AggFunc::Count, None),
+        agg_spec(AggFunc::Sum, Some(1)),
+      ],
       vec![SqlType::Int8, SqlType::Int8],
     )
     .with_streamed(true),
     64,
   )?;
-  assert_eq!(empty_global, vec![vec![OwnedDatum::Int8(0), OwnedDatum::Null]]);
+  assert_eq!(
+    empty_global,
+    vec![vec![OwnedDatum::Int8(0), OwnedDatum::Null]]
+  );
 
   // 5,000 groups under tiny 64-byte work_mem succeed without spilling.
   let mut many_rows = Vec::with_capacity(10_000);
@@ -217,7 +248,10 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
       Box::new(PhysExec::Values(ValuesExec::new(in_ty, many_rows))),
       vec![0],
       Vec::new(),
-      vec![agg_spec(AggFunc::Count, None), agg_spec(AggFunc::Sum, Some(1))],
+      vec![
+        agg_spec(AggFunc::Count, None),
+        agg_spec(AggFunc::Sum, Some(1)),
+      ],
       out_ty,
     )
     .with_streamed(true)
@@ -226,7 +260,8 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
   assert_eq!(exec.name(), "StreamAgg");
 
   let rt = MockRuntime::new()?;
-  let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(64);
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new(TimeoutBudget::empty())
+    .with_work_mem(64);
   let (pass1, pass2) = rt.block_on(async move {
     let mut pass1 = Vec::new();
     while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
@@ -243,11 +278,19 @@ fn stream_agg_handles_cross_batch_nulls_empty_and_reset() -> TestResult {
   assert_eq!(pass1, pass2);
   assert_eq!(
     pass1[0],
-    vec![OwnedDatum::Int8(0), OwnedDatum::Int8(2), OwnedDatum::Int8(3)]
+    vec![
+      OwnedDatum::Int8(0),
+      OwnedDatum::Int8(2),
+      OwnedDatum::Int8(3)
+    ]
   );
   assert_eq!(
     pass1[4_999],
-    vec![OwnedDatum::Int8(4_999), OwnedDatum::Int8(2), OwnedDatum::Int8(3)]
+    vec![
+      OwnedDatum::Int8(4_999),
+      OwnedDatum::Int8(2),
+      OwnedDatum::Int8(3)
+    ]
   );
   Ok(())
 }
@@ -295,17 +338,17 @@ fn lineitem_meta() -> TableMeta {
 struct TableScanLeaf {
   scan_id: PlanId,
   meta: TableMeta,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   proj: Vec<ColId>,
   out_ty: Vec<SqlType>,
 }
 
-impl LeafBuilder<MockTiKvClient> for TableScanLeaf {
+impl LeafBuilder<ScopedMemKvStore> for TableScanLeaf {
   fn build_leaf(
     &mut self,
     _plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> anydb_exec::Result<Option<Box<PhysExec<MockTiKvClient>>>> {
+  ) -> anydb_exec::Result<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     if id != self.scan_id {
       return Ok(None);
     }
@@ -324,24 +367,18 @@ impl LeafBuilder<MockTiKvClient> for TableScanLeaf {
 
 #[test]
 fn compiler_selects_stream_agg_only_for_pk_prefix() -> TestResult {
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let meta = lineitem_meta();
   let store = TableStore::new(meta.clone(), ColId::new(1))?;
   let rt = MockRuntime::new()?;
   let txn = rt.block_on(async {
-    let codec = cluster.codec("anydb")?;
-    let mut txn =
-      SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec.clone()), SqlTxnCfg::new()).await?;
+    let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
     txn.set_write_xid(FIRST_NORMAL_TXID)?;
-    for (orderkey, linenum, suppkey) in [
-      (1_i64, 1_i32, 10_i32),
-      (1, 2, 20),
-      (2, 1, 10),
-    ] {
+    for (orderkey, linenum, suppkey) in [(1_i64, 1_i32, 10_i32), (1, 2, 20), (2, 1, 10)] {
       let ok = OwnedDatum::Int8(orderkey);
       let ln = OwnedDatum::Int4(linenum);
-      let handle = encode_pk_handle_ordered(store.meta(), &[&ok, &ln])?
-        .ok_or("invalid lineitem key")?;
+      let handle =
+        encode_pk_handle_ordered(store.meta(), &[&ok, &ln])?.ok_or("invalid lineitem key")?;
       store.insert(
         &mut txn,
         &handle,
@@ -353,17 +390,20 @@ fn compiler_selects_stream_agg_only_for_pk_prefix() -> TestResult {
       )?;
     }
     txn.commit().await?;
-    let read_txn =
-      SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), SqlTxnCfg::new()).await?;
+    let read_txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
     Ok::<_, Box<dyn error::Error>>(read_txn)
   })?;
   let txn = Rc::new(Mutex::new(txn));
   let order = pk_scan_order(&meta, false).ok_or("expected pk order")?;
 
-  let compile_group = |group_slot: u32, group_ty: SqlType| -> Result<PhysExec<MockTiKvClient>, Box<dyn error::Error>> {
+  let compile_group = |group_slot: u32,
+                       group_ty: SqlType|
+   -> Result<PhysExec<ScopedMemKvStore>, Box<dyn error::Error>> {
     let mut plan = PlanIr::new();
     let start = u32::try_from(plan.col_ref_li.len())?;
-    plan.col_ref_li.extend([ColId::new(1), ColId::new(2), ColId::new(3)]);
+    plan
+      .col_ref_li
+      .extend([ColId::new(1), ColId::new(2), ColId::new(3)]);
     let end = u32::try_from(plan.col_ref_li.len())?;
     let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
       table_id: meta.table_id,
@@ -402,7 +442,7 @@ fn compiler_selects_stream_agg_only_for_pk_prefix() -> TestResult {
       proj: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
       out_ty: vec![SqlType::Int8, SqlType::Int4, SqlType::Int4],
     }));
-    Ok(compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(
+    Ok(compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(
       Rc::new(plan),
       leaf,
     )?)

@@ -12,15 +12,15 @@ use anydb_exec::{
   BeforeOutcome, DataRow, DmlEvent, DmlHostSpi, Error, IndexHandle, PartitionTarget, PhysExec,
   Result, SysViewHostSpi,
 };
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 /// Shared concrete host backing every executor test.
-pub struct BaseHost<B: KvClient = anydb_kv_mock::MockTiKvClient> {
+pub struct BaseHost<B: KvStore> {
   pub(crate) meta: TableMeta,
   _kv: PhantomData<B>,
 }
 
-impl<B: KvClient> BaseHost<B> {
+impl<B: KvStore> BaseHost<B> {
   /// Builds the host from the target descriptor.
   pub const fn new(meta: TableMeta) -> Self {
     Self {
@@ -30,7 +30,7 @@ impl<B: KvClient> BaseHost<B> {
   }
 }
 
-impl<B: KvClient> DmlHostSpi<B> for BaseHost<B> {
+impl<B: KvStore> DmlHostSpi<B> for BaseHost<B> {
   fn validate_row(
     &self,
     projection: &[anydb_base::ColId],
@@ -188,7 +188,7 @@ impl<B: KvClient> DmlHostSpi<B> for BaseHost<B> {
 }
 
 /// Pulls one batch through a stateless base host.
-pub async fn pull<B: KvClient, D: anydb_sql_dialect::SqlDialect, P: SysViewHostSpi>(
+pub async fn pull<B: KvStore, D: anydb_sql_dialect::SqlDialect, P: SysViewHostSpi>(
   exec: &mut PhysExec<B>,
   ctx: &mut anydb_exec::ExecContext<D, P, B>,
 ) -> Result<Option<anydb_exec::DataChunk>> {

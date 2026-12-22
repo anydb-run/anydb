@@ -2,7 +2,7 @@
 fn on_conflict_do_update_returning_old_and_new() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut seed = begin(&cluster, SqlTxnCfg::new()).await?;
     let seed_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&seed_store, &mut seed, 1, "a", 0).await?;
@@ -49,7 +49,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
       .with_returning(returning),
     ));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let chunk = pull(&mut exec, &mut ctx)
       .await?
       .ok_or("missing returning")?;
@@ -68,7 +68,7 @@ fn on_conflict_do_update_returning_old_and_new() -> TestResult {
 fn on_conflict_do_select_touches_a_row_twice() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
@@ -95,7 +95,7 @@ fn on_conflict_do_select_touches_a_row_twice() -> TestResult {
         .with_conflict(conflict),
     ));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let error = pull(&mut exec, &mut ctx).await.expect_err("second touch");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())
@@ -107,7 +107,7 @@ fn on_conflict_do_select_touches_a_row_twice() -> TestResult {
 fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
@@ -141,7 +141,7 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
     let _ = fetch_cnt;
     let mut exec = PhysExec::Insert(Box::new(exec));
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     pull(&mut exec, &mut ctx).await?;
     let deferred_cnt = match &exec {
       PhysExec::Insert(inner) => inner.auto_id_fetch_cnt(),
@@ -157,7 +157,7 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
 fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let cfg = CopyCfg {
@@ -171,16 +171,14 @@ fn copy_from_uses_pipelined_path_only_for_optimistic_txn() -> TestResult {
     let mut host = BaseHost::new(table_meta());
     let mut exec = CopyFromExec::new(store, Rc::clone(&txn), cfg.clone(), CopyFormat::Text);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let report = exec.run(data, &mut ctx, &mut host).await?;
     assert!(report.pipelined);
     assert_eq!(report.row_cnt, 2);
     assert!(report.flush_cnt >= 1);
 
-    let mut kv = TxnCfg::new();
-    kv.mode = TxnMode::Pessimistic;
     let pessimistic = SqlTxnCfg {
-      kv,
+      mode: TxnMode::Pessimistic,
       ..SqlTxnCfg::new()
     };
     let txn = Rc::new(Mutex::new(begin(&cluster, pessimistic).await?));
@@ -203,9 +201,9 @@ fn table_meta_with(policy: TierPolicy) -> TableMeta {
 }
 
 async fn collect(
-  exec: &mut PhysExec<MockTiKvClient>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
 ) -> Result<Vec<DataRow>, Box<dyn error::Error>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
   let mut out = Vec::new();
   while let Some(chunk) = pull(exec, &mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -213,7 +211,7 @@ async fn collect(
   Ok(out)
 }
 
-async fn seed_row<B: KvClient>(
+async fn seed_row<B: KvStore>(
   store: &TableStore,
   txn: &mut SqlTxn<B>,
   id: i64,
@@ -236,7 +234,7 @@ async fn seed_row<B: KvClient>(
 fn update_streams_returning_with_old_and_new() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -301,7 +299,7 @@ fn update_streams_returning_with_old_and_new() -> TestResult {
 fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -334,7 +332,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
     // instead of raising `21000`.
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let PhysExec::Update(inner) = &exec else {
@@ -357,7 +355,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("existing handle");
@@ -371,7 +369,7 @@ fn update_rejects_duplicate_target_and_existing_handle() -> TestResult {
 fn update_partial_projection_keeps_unprojected_column() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 7).await?;
@@ -397,7 +395,7 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
     ));
     pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await?;
     let read_store = TableStore::new(table_meta(), ColId::new(1))?;
@@ -421,7 +419,7 @@ fn update_partial_projection_keeps_unprojected_column() -> TestResult {
 fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -467,7 +465,7 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
       assert!(value_row.is_none());
     }
 
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let read_only = table_meta_with(TierPolicy {
       tier: StorageTier::Cold,
@@ -487,7 +485,7 @@ fn delete_streams_returning_and_rejects_read_only_tier() -> TestResult {
     let mut exec = PhysExec::Delete(Box::new(DeleteExec::new(store, txn, input, cfg)));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("read-only tier");
@@ -538,7 +536,7 @@ fn merge_when_update_insert() -> Vec<MergeWhen> {
 fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -593,7 +591,7 @@ fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
       assert_eq!(value_row[1].1, text("C"));
     }
 
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let target = Box::new(PhysExec::Values(ValuesExec::new(
@@ -611,7 +609,7 @@ fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
     ));
     let error = pull(
       &mut exec,
-      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+      &mut ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()),
     )
     .await
     .expect_err("cardinality violation");
@@ -629,7 +627,7 @@ fn merge_updates_inserts_and_reports_cardinality() -> TestResult {
 fn merge_matched_delete_returns_the_old_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
@@ -680,10 +678,10 @@ fn merge_matched_delete_returns_the_old_row() -> TestResult {
 /// Builds the `INSERT` executor used by the `RETURNING ... INTO` tests.
 fn insert_returning_into(
   store: TableStore,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   row_li: Vec<Vec<OwnedDatum>>,
   returning: ReturningSpec,
-) -> Result<PhysExec<MockTiKvClient>, Box<dyn error::Error>> {
+) -> Result<PhysExec<ScopedMemKvStore>, Box<dyn error::Error>> {
   let input = Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8, SqlType::Text],
     row_li,
@@ -703,7 +701,7 @@ fn insert_returning_into(
 fn returning_into_captures_values_in_bind_order() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let returning = ReturningSpec {
@@ -717,7 +715,7 @@ fn returning_into_captures_values_in_bind_order() -> TestResult {
     };
     let mut exec = insert_returning_into(store, txn, vec![vec![int(1), text("a")]], returning)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let chunk = pull(&mut exec, &mut ctx)
       .await?
       .ok_or("missing returning")?;
@@ -732,7 +730,7 @@ fn returning_into_captures_values_in_bind_order() -> TestResult {
 fn returning_into_count_mismatch_is_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let returning = ReturningSpec {
@@ -746,7 +744,7 @@ fn returning_into_count_mismatch_is_rejected() -> TestResult {
     };
     let mut exec = insert_returning_into(store, txn, vec![vec![int(1), text("a")]], returning)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let error = pull(&mut exec, &mut ctx).await.expect_err("count mismatch");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())
@@ -758,7 +756,7 @@ fn returning_into_count_mismatch_is_rejected() -> TestResult {
 fn returning_into_rejects_more_than_one_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let returning = ReturningSpec {
@@ -774,7 +772,7 @@ fn returning_into_rejects_more_than_one_row() -> TestResult {
       returning,
     )?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let error = pull(&mut exec, &mut ctx).await.expect_err("multiple rows");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())

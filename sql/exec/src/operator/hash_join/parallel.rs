@@ -103,7 +103,7 @@ struct ParallelState {
   finish_wait: Option<PeerWait>,
 }
 
-impl<B: KvClient> HashJoinExec<B> {
+impl<B: KvStore> HashJoinExec<B> {
   /// Shared constructor for local operators and input-less worker operators.
   fn new_with(
     build: Option<Box<PhysExec<B>>>,
@@ -195,7 +195,7 @@ impl<B: KvClient> HashJoinExec<B> {
     let Some(probe) = self.probe.as_mut() else {
       return false;
     };
-    inject_into_probe_dag(probe, pred_li)
+    inject_into_probe_scan(probe, pred_li)
   }
 
   /// Builds a worker-side join operator whose inputs are fed over the bus.
@@ -302,6 +302,12 @@ impl<B: KvClient> HashJoinExec<B> {
     pre_hash_li: Option<Vec<Option<u64>>>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    if pre_hash_li
+      .as_ref()
+      .is_some_and(|hashes| hashes.len() != chunk.row_len())
+    {
+      return Err(Error::RowWidth);
+    }
     let chunk = self.project_build_chunk(chunk)?;
     let budget = self.work_mem.max(1);
     if self.parallel.remote_build_spill.is_none() {
@@ -431,33 +437,19 @@ impl<B: KvClient> HashJoinExec<B> {
       base,
       pre_hash_li,
     } = input;
-    let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
     let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
     let hash_li = match pre_hash_li {
-      Some(hash_li) if hash_li.len() == chunk.row_len() => hash_li,
-      _ => self.hash_batch(chunk, &self.build_key_li, ctx).await?,
+      Some(hash_li) => hash_li,
+      None => self.hash_batch(chunk, &self.build_key_li, ctx).await?,
     };
-    for (index, hash) in hash_li.iter().enumerate() {
-      ctx.tick(index)?;
-      let part = match hash {
-        Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-        None => {
-          self.build_has_null = true;
-          GRACE_NULL_PART
-        }
-      };
-      if let Some(slot) = part_li.get_mut(usize::from(part)) {
-        slot.push(index);
-      }
-    }
+    let part_li = grace_rows(&hash_li, ctx)?;
+    self.build_has_null |= !part_li[usize::from(GRACE_NULL_PART)].is_empty();
     let record = self.parallel.remote_record_matched;
     for (part, row_li) in part_li.iter().enumerate() {
       if row_li.is_empty() {
         continue;
       }
-      let Ok(part_idx) = u16::try_from(part) else {
-        continue;
-      };
+      let part_idx = part as u16;
       let part_chunk = chunk.select(row_li)?;
       if record && let Some(idx_li) = self.parallel.remote_grace_idx_li.get_mut(part) {
         for &row in row_li {
@@ -486,11 +478,7 @@ impl<B: KvClient> HashJoinExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let Some(mut build_spill) = self.parallel.remote_build_spill.take() else {
-      self.flat_build_keys = FlatBuildKeys::build(
-        &self.build_chunk_li,
-        &self.build_key_li,
-        self.build_handle_li.len(),
-      );
+      self.prepare_flat_keys();
       self.filter = self.build_runtime_filter(self.work_mem.max(1), ctx).await?;
       self.initialized = true;
       return Ok(());
@@ -522,6 +510,12 @@ impl<B: KvClient> HashJoinExec<B> {
     pre_hash_li: Option<Vec<Option<u64>>>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    if pre_hash_li
+      .as_ref()
+      .is_some_and(|hashes| hashes.len() != chunk.row_len())
+    {
+      return Err(Error::RowWidth);
+    }
     self.pending_probe = None;
     if self.grace_state.grace {
       let mut manager = match self.parallel.remote_probe_spill.take() {
@@ -531,31 +525,18 @@ impl<B: KvClient> HashJoinExec<B> {
           None => context_spill(ctx)?,
         },
       };
-      let mut part_li: Vec<Vec<usize>> =
-        vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
       let hash_li = match pre_hash_li {
-        Some(hash_li) if hash_li.len() == chunk.row_len() => hash_li,
-        _ => self.hash_batch(&chunk, &self.probe_key_li, ctx).await?,
+        Some(hash_li) => hash_li,
+        None => self.hash_batch(&chunk, &self.probe_key_li, ctx).await?,
       };
-      for (index, hash) in hash_li.iter().enumerate() {
-        ctx.tick(index)?;
-        let part = match hash {
-          Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-          None => GRACE_NULL_PART,
-        };
-        if let Some(slot) = part_li.get_mut(usize::from(part)) {
-          slot.push(index);
-        }
-      }
+      let part_li = grace_rows(&hash_li, ctx)?;
       let flush_byte = (self.work_mem / usize::from(GRACE_PART_CNT)).max(1);
       let mut buf_li = take(&mut self.parallel.remote_probe_buf_li);
       for (part, row_li) in part_li.iter().enumerate() {
         if row_li.is_empty() {
           continue;
         }
-        let Ok(part) = u16::try_from(part) else {
-          continue;
-        };
+        let part = part as u16;
         let part_chunk = chunk.select(row_li)?;
         stage_grace_part(&mut manager, &mut buf_li, part, part_chunk, flush_byte, ctx)
           .await?;
@@ -575,7 +556,7 @@ impl<B: KvClient> HashJoinExec<B> {
       && key_li_is_col(&self.probe_key_li)
       && key_li_is_col(&self.build_key_li)
       && self.probe_key_li.len() == self.build_key_li.len();
-    let (hash_li, rf_applied) = if let Some(hash_li) = pre_hash_li.filter(|h| h.len() == chunk.row_len()) {
+    let (hash_li, rf_applied) = if let Some(hash_li) = pre_hash_li {
       (hash_li, false)
     } else if col_fast_path {
       self.hash_batch_col_filtered(&chunk, &self.probe_key_li)?

@@ -11,7 +11,7 @@ use anydb_sql_ir::JoinKind as PlanJoinKind;
 fn pk_lookup_join_exec_handles_single_null_swap_and_residuals() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     meta.constraint_li = vec![ConstraintMeta {
       pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
@@ -85,7 +85,7 @@ fn pk_lookup_join_exec_handles_single_null_swap_and_residuals() -> TestResult {
 fn table_scan_two_phase_late_materialization_and_limit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     for (id, name) in [(1_i64, "keep_a"), (2, "drop"), (3, "keep_b"), (4, "keep_c")] {
@@ -128,7 +128,7 @@ fn table_scan_two_phase_late_materialization_and_limit() -> TestResult {
 fn pk_lookup_left_join_keeps_unmatched_outer_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut meta = table_meta();
     meta.constraint_li = vec![ConstraintMeta {
       pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
@@ -241,7 +241,7 @@ fn partsupp_meta() -> TableMeta {
 
 fn insert_lineitem(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   orderkey: i64,
   linenumber: i32,
   quantity: i64,
@@ -268,7 +268,7 @@ fn insert_lineitem(
 
 fn insert_partsupp(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   partkey: i32,
   suppkey: i32,
   availqty: i64,
@@ -300,7 +300,7 @@ fn insert_partsupp(
 fn pk_lookup_prefix_join_returns_multiple_rows_and_dedupes_probes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta();
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -387,7 +387,7 @@ fn pk_lookup_prefix_join_returns_multiple_rows_and_dedupes_probes() -> TestResul
 fn pk_lookup_prefix_left_join_keeps_residual_null_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta();
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -466,7 +466,7 @@ fn pk_lookup_prefix_left_join_keeps_residual_null_rows() -> TestResult {
 fn pk_lookup_join_supports_partsupp_prefix_and_full_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = partsupp_meta();
     let store = TableStore::new(meta, ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -586,7 +586,7 @@ fn pk_lookup_join_supports_partsupp_prefix_and_full_keys() -> TestResult {
 fn compiler_chooses_pk_prefix_lookup_join() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -674,7 +674,7 @@ fn compiler_chooses_pk_prefix_lookup_join() -> TestResult {
       },
     ));
     let mut exec =
-      anydb_exec::compile_as::<PgDialect, NoSysView, MockTiKvClient, _>(&plan, Rc::clone(&leaf))?;
+      anydb_exec::compile_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(&plan, Rc::clone(&leaf))?;
     assert!(matches!(exec, PhysExec::PkLookupJoin(_)));
     let row_li = collect(&mut exec).await?;
     assert_eq!(
@@ -709,7 +709,7 @@ fn compiler_chooses_pk_prefix_lookup_join() -> TestResult {
 fn pk_lookup_join_prefix_scan_honors_work_mem() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(partsupp_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     for suppkey in 1..=80_i32 {
@@ -749,7 +749,7 @@ fn pk_lookup_join_prefix_scan_honors_work_mem() -> TestResult {
 fn pk_lookup_join_prefix_scan_completes_across_pages() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(partsupp_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     for suppkey in 1..=300_i32 {

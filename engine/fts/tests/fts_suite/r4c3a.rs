@@ -9,12 +9,13 @@ use std::{
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   KvPair,
-  gin::{GinConfig, GinStore, ShardedGin, TiKvGinStore},
+  gin::{GinConfig, GinStore, KvGinStore, ShardedGin},
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{Assertion, SqlTxn};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::WriteCond;
+use anydb_store::SqlTxn;
 use hio::MockRuntime;
 
 use crate::support::{
@@ -80,15 +81,15 @@ impl Probe {
 /// One [`GinStore`] that records every key access before delegating.
 struct ProbeStore<'a> {
   /// Wrapped transaction store.
-  inner: TiKvGinStore<'a, MockTiKvClient>,
+  inner: KvGinStore<'a, ScopedMemKvStore>,
   /// Shared access log.
   probe: Rc<Probe>,
 }
 
 impl<'a> ProbeStore<'a> {
-  fn new(txn: &'a mut SqlTxn<MockTiKvClient>, probe: Rc<Probe>) -> Self {
+  fn new(txn: &'a mut SqlTxn<ScopedMemKvStore>, probe: Rc<Probe>) -> Self {
     Self {
-      inner: TiKvGinStore::new(txn),
+      inner: KvGinStore::new(txn),
       probe,
     }
   }
@@ -127,34 +128,28 @@ impl GinStore for ProbeStore<'_> {
     self.inner.put(key, value, budget).await
   }
 
-  async fn put_with_assertion(
+  async fn put_with_cond(
     &mut self,
     key: &[u8],
     value: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> anydb_fts::Result<()> {
     self.probe.put_key_li.borrow_mut().push(key.to_vec());
-    self
-      .inner
-      .put_with_assertion(key, value, assertion, budget)
-      .await
+    self.inner.put_with_cond(key, value, cond, budget).await
   }
 
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<()> {
     self.inner.delete(key, budget).await
   }
 
-  async fn delete_with_assertion(
+  async fn delete_with_cond(
     &mut self,
     key: &[u8],
-    assertion: Assertion,
+    cond: WriteCond,
     budget: TimeoutBudget,
   ) -> anydb_fts::Result<()> {
-    self
-      .inner
-      .delete_with_assertion(key, assertion, budget)
-      .await
+    self.inner.delete_with_cond(key, cond, budget).await
   }
 
   async fn scan(
@@ -177,7 +172,7 @@ impl GinStore for ProbeStore<'_> {
 fn concurrent_hot_lexeme_writers_append_private_rows() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(3072, IndexId::new(61)))?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));
@@ -225,7 +220,7 @@ fn concurrent_hot_lexeme_writers_append_private_rows() -> Result<(), TestError> 
     let mut txn = begin(&cluster).await?;
     let mut hit_li = gin
       .search(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         &TsQuery::lexeme("hot"),
         TimeoutBudget::empty(),
       )
@@ -245,7 +240,7 @@ fn concurrent_hot_lexeme_writers_append_private_rows() -> Result<(), TestError> 
 fn multi_lexeme_update_uses_one_batched_read_and_one_commit_pass() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(3073, IndexId::new(62)))?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));
@@ -302,7 +297,7 @@ fn multi_lexeme_update_uses_one_batched_read_and_one_commit_pass() -> Result<(),
 fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(3074, IndexId::new(63));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
@@ -342,7 +337,7 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
     assert!(
       gin
         .search(
-          &mut TiKvGinStore::new(&mut txn),
+          &mut KvGinStore::new(&mut txn),
           &TsQuery::lexeme("alpha"),
           TimeoutBudget::empty(),
         )
@@ -375,7 +370,7 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
     );
     gin
       .compact_page_li(
-        &mut TiKvGinStore::new(&mut txn),
+        &mut KvGinStore::new(&mut txn),
         u64::MAX,
         u32::MAX,
         None,
@@ -396,7 +391,7 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
 fn lexeme_query_reads_only_its_own_delta_span() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let gin = ShardedGin::new(GinConfig::new(3075, IndexId::new(64)))?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));

@@ -1,4 +1,5 @@
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_exec::{BoundScalar, ChunkRowsExec, CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan, CorrelatedSubquerySpec, DataRow, Error as ExecError, ExecContext, OuterRowCell, PhysExec, Predicate, Result as ExecResult, ScalarExpr, ScanExec, SlotValue, SubqueryCell, ValuesExec, compile_rc};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use anydb_plan::{OuterRef, OutputCol, PlanIr, PlanNode, Slot, SubqueryKind, SubqueryRef};
@@ -107,8 +108,8 @@ fn decorrelated_exists_with_residual_scans_inner_once() -> TestResult {
         scan_cnt: Rc::clone(&inner_scan_cnt),
       },
     }));
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = drain_exec(&mut exec, &mut ctx).await?;
     assert_eq!(
       rows,
@@ -140,7 +141,7 @@ enum ExistsResidualSpec {
   },
 }
 
-type CompiledExistsPlan = (PhysExec, Rc<Cell<usize>>);
+type CompiledExistsPlan = (PhysExec<ScopedMemKvStore>, Rc<Cell<usize>>);
 
 fn exists_inner_expr(plan: &mut PlanIr, col: u32, sql_type: SqlType) -> ExecResult<ExprId> {
   Ok(plan.push_expr(ExprNode::Column(col), ty(sql_type))?)
@@ -260,7 +261,7 @@ fn compile_exists_filter_plan(
       scan_cnt: Rc::clone(&inner_scan_cnt),
     },
   }));
-  let exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+  let exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
   Ok((exec, inner_scan_cnt))
 }
 
@@ -307,7 +308,7 @@ fn decorrelated_exists_residual_summary_handles_nulls_and_duplicates() -> TestRe
         op: BinaryOp::Ne,
       },
     )?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = drain_exec(&mut exec, &mut ctx).await?;
     assert_eq!(
       rows,
@@ -360,7 +361,7 @@ fn decorrelated_exists_residual_min_max_summaries_keep_3vl() -> TestResult {
         op: BinaryOp::Gt,
       },
     )?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let gt_rows = drain_exec(&mut gt_exec, &mut ctx).await?;
     assert_eq!(
       gt_rows,
@@ -425,7 +426,7 @@ fn decorrelated_exists_residual_generic_path_keeps_or_null_semantics() -> TestRe
         outer_col: 1,
       },
     )?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = drain_exec(&mut exec, &mut ctx).await?;
     assert_eq!(
       rows,
@@ -503,7 +504,7 @@ fn uncorrelated_scalar_subquery_is_evaluated_once() -> TestResult {
         subquery: shared,
       },
     )));
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty());
+    let mut ctx = ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = drain_exec(&mut exec, &mut ctx).await?;
     assert_eq!(rows, outer_rows);
     assert_eq!(scan_cnt.get(), 1);
@@ -540,7 +541,7 @@ fn decorrelated_exists_enforces_work_mem_for_payload_tables() -> TestResult {
         spec,
       )?;
       let mut ctx =
-        ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+        ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty()).with_work_mem(64);
       let err = drain_exec(&mut exec, &mut ctx)
         .await
         .expect_err("EXISTS payload table must honor work_mem");

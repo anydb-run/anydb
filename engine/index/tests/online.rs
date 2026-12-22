@@ -4,7 +4,8 @@ use std::error;
 use anydb_base::{ColId, IndexId, KeyBound, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::IndexState;
 use anydb_index::{Error, Handle, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
 use hio::MockRuntime;
 
 mod support;
@@ -21,9 +22,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 fn nulls_distinct_backfill_never_asserts_the_demoted_key() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let spec = unique_spec(false).with_state(IndexState::WriteReorg);
     let row = Row::new()
       .with_field(ColId::new(1), OwnedDatum::Null)
@@ -34,10 +34,9 @@ fn nulls_distinct_backfill_never_asserts_the_demoted_key() -> TestResult {
       .ok_or(Error::CorruptEntry("missing backfill mutation"))?;
     let mutation_li = vec![mutation];
     // A `NULLS DISTINCT` entry is demoted to a non-unique key: replaying the
-    // same backfill must not trip a `NotExist` assertion.
+    // same backfill must not trip an `IfAbsent` precondition.
     for _ in 0..2 {
-      let start_ts = cluster.tso_one();
-      write_reorg_batch(&kv, start_ts, &mutation_li, &spec, TimeoutBudget::empty()).await?;
+      write_reorg_batch(&kv, &mutation_li, &spec, TimeoutBudget::empty()).await?;
     }
     Ok::<(), Error>(())
   })?;
@@ -45,39 +44,36 @@ fn nulls_distinct_backfill_never_asserts_the_demoted_key() -> TestResult {
 }
 
 #[test]
-fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
+fn reorg_batch_writes_and_commits_entries() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.set_one_pc(true);
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let spec = IndexSpec::new(OrgId::new(1), 1024, IndexId::new(7),
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
+    let spec = IndexSpec::new(
+      OrgId::new(1),
+      1024,
+      IndexId::new(7),
       vec![ColId::new(1)],
     );
     let mutation_li = vec![
       KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
       KvMutation::put(b"idx-b".to_vec(), b"b".to_vec()),
     ];
-    let start_ts = cluster.tso_one();
-    let written =
-      write_reorg_batch(&kv, start_ts, &mutation_li, &spec, TimeoutBudget::empty()).await?;
+    let written = write_reorg_batch(&kv, &mutation_li, &spec, TimeoutBudget::empty()).await?;
     assert_eq!(written, 2);
-    assert_eq!(cluster.commit_call_cnt(), 0);
-    assert_eq!(cluster.prewrite_call_cnt(), 1);
-    let ts = cluster.tso_one();
-    assert!(cluster.get_value(&codec.pack_key(b"idx-a"), ts).is_some());
-    Ok(())
-  })
+    assert_eq!(kv.get(b"idx-a", None, None).await?.as_deref(), Some(b"a".as_slice()));
+    assert_eq!(kv.get(b"idx-b", None, None).await?.as_deref(), Some(b"b".as_slice()));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
 }
 
 #[test]
 fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
 
     let mut state = IndexState::Absent;
     let expected = [
@@ -111,9 +107,7 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
       }
     }
     assert_eq!(mutation_li.len(), row_li.len());
-    let start_ts = cluster.tso_one();
-    let written =
-      write_reorg_batch(&kv, start_ts, &mutation_li, &spec, TimeoutBudget::empty()).await?;
+    let written = write_reorg_batch(&kv, &mutation_li, &spec, TimeoutBudget::empty()).await?;
     assert_eq!(written, row_li.len());
 
     let range = spec.range()?;
@@ -121,13 +115,11 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
       (KeyBound::Included(begin), KeyBound::Excluded(end)) => (begin.clone(), end.clone()),
       _ => return Err(Error::CorruptEntry("unexpected index range")),
     };
-    let packed = codec.pack_range(&begin, &end);
-    let ts = cluster.tso_one();
-    let pair_li = cluster.scan_range(&packed.start, &packed.end, ts, 100);
+    let pair_li = kv.scan(&KeyRange::forward(begin, end, 100), None, None).await?;
     let entry_li: Vec<EntryPair> = pair_li
       .into_iter()
-      .map(|(physical, value)| Ok((codec.strip_key(&physical)?.to_vec(), value)))
-      .collect::<Result<_, anydb_kv::KvError>>()?;
+      .map(|pair| (pair.key, pair.val))
+      .collect();
     assert_eq!(entry_li.len(), row_li.len());
 
     let report = admin_check(&spec, &row_li, &entry_li)?;
@@ -161,40 +153,31 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
 fn backfill_batch_rejects_duplicate_and_unique_conflicts() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let unique = unique_spec(false);
     let plain = unique.clone().with_unique(false);
     let duplicate_li = vec![
       KvMutation::put(b"idx-a".to_vec(), b"a".to_vec()),
       KvMutation::put(b"idx-a".to_vec(), b"b".to_vec()),
     ];
-    let start_ts = cluster.tso_one();
-    let err = write_reorg_batch(
-      &kv,
-      start_ts,
-      &duplicate_li,
-      &unique,
-      TimeoutBudget::empty(),
-    )
-    .await
-    .err()
-    .ok_or(Error::InvalidSpec("duplicate key was accepted"))?;
+    let err = write_reorg_batch(&kv, &duplicate_li, &unique, TimeoutBudget::empty())
+      .await
+      .err()
+      .ok_or(Error::InvalidSpec("duplicate key was accepted"))?;
     assert!(matches!(&err, Error::UniqueViolation(_)));
     assert_eq!(err.sqlstate(), anydb_base::SQLSTATE_UNIQUE_VIOLATION);
     assert!(
-      write_reorg_batch(&kv, start_ts, &duplicate_li, &plain, TimeoutBudget::empty())
+      write_reorg_batch(&kv, &duplicate_li, &plain, TimeoutBudget::empty())
         .await
         .is_err()
     );
 
     let first_li = vec![KvMutation::put(b"idx-b".to_vec(), b"b".to_vec())];
-    write_reorg_batch(&kv, start_ts, &first_li, &plain, TimeoutBudget::empty()).await?;
+    write_reorg_batch(&kv, &first_li, &plain, TimeoutBudget::empty()).await?;
     let second_li = vec![KvMutation::put(b"idx-b".to_vec(), b"c".to_vec())];
-    let later_ts = cluster.tso_one();
     assert!(
-      write_reorg_batch(&kv, later_ts, &second_li, &unique, TimeoutBudget::empty())
+      write_reorg_batch(&kv, &second_li, &unique, TimeoutBudget::empty())
         .await
         .is_err()
     );

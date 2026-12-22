@@ -87,7 +87,7 @@ pub(crate) struct ConflictApply<'a> {
   pub routed: Option<&'a PartitionTarget>,
 }
 
-impl<B: KvClient> InsertExec<B> {
+impl<B: KvStore> InsertExec<B> {
   /// Restricts `ON CONFLICT` to the unique indexes inferred for an expression
   /// arbiter such as `ON CONFLICT ((lower(email)))`.
   #[must_use]
@@ -290,7 +290,7 @@ impl<B: KvClient> InsertExec<B> {
       && let Some(raw) = pk_raw.clone()
     {
       let key = store.row_key(handle);
-      let aad = anydb_store::RowKeyAad::new(txn.keyspace_id(), &key);
+      let aad = anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key);
       let fresh = fresh_from_raw(store, raw, probe_proj, aad)?;
       return Ok(Some((handle.clone(), fresh)));
     }

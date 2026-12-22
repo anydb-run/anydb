@@ -3,9 +3,9 @@
 use std::{error, result::Result as StdResult};
 
 use anydb_base::{EngineKind, OrgId, RawUsageDelta, TimeoutBudget, UserId};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_usage::{
-  RawUsageKey, Result, TiKvUsageStore, UsageCtx, UsageRow, UsageStore, UsageTarget,
+  KvUsageStore, RawUsageKey, Result, UsageCtx, UsageRow, UsageStore, UsageTarget,
   encode_raw_delta, month_end_hour, month_of_hour, month_start_hour, raw_hour_range,
   raw_hourly_key,
 };
@@ -26,14 +26,13 @@ fn test_abort() -> (AbortSource, AbortToken) {
   (source, token)
 }
 
-async fn open_store() -> Result<(MockCluster, TiKvUsageStore<MockTiKvClient>)> {
-  let cluster = MockCluster::new();
-  cluster.add_keyspace("anydb_pg");
-  let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-  let engine = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb_pg")?);
+async fn open_store() -> Result<(MockKvCluster, KvUsageStore<ScopedMemKvStore>)> {
+  let cluster = MockKvCluster::new();
+  let sys = cluster.scoped_by_name("anydb")?;
+  let engine = cluster.scoped_by_name("anydb_pg")?;
   Ok((
     cluster,
-    TiKvUsageStore::new(sys).with_engine(EngineKind::Pg, engine),
+    KvUsageStore::new(sys).with_engine(EngineKind::Pg, engine),
   ))
 }
 

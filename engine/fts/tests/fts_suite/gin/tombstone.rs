@@ -1,10 +1,10 @@
 //! Tombstone reinsertion, reopen sequence, multilingual handles and prefix isolation.
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_fts::gin::{GinConfig, ShardedGin, TiKvGinStore};
+use anydb_fts::gin::{GinConfig, ShardedGin, KvGinStore};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
 use anydb_index::Handle;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use hio::MockRuntime;
 
 use crate::support::*;
@@ -13,7 +13,7 @@ use crate::support::*;
 fn delete_and_reinsert_apply_tombstones() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(1024, IndexId::new(9));
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
@@ -57,7 +57,7 @@ fn delete_and_reinsert_apply_tombstones() -> Result<(), TestError> {
 fn stateless_reopen_continues_the_shared_document_sequence() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(1024, IndexId::new(10));
     let alloc = allocator(&cluster)?;
     let first = {
@@ -93,7 +93,7 @@ fn stateless_reopen_continues_the_shared_document_sequence() -> Result<(), TestE
 fn gin_supports_multilingual_prefix_compound_and_tombstone() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(4096, IndexId::new(9)).with_tokenizer(TsConfig::Auto);
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
@@ -179,7 +179,7 @@ fn gin_supports_multilingual_prefix_compound_and_tombstone() -> Result<(), TestE
 fn gin_search_handle_li_sparse_negative_common_and_prefix_after_compact() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = GinConfig::new(2042, IndexId::new(11)).with_tokenizer(TsConfig::English);
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
@@ -282,7 +282,7 @@ fn gin_candidate_set_matches_expression_vector_exactly() -> Result<(), TestError
       TsQuery::parse("'数据库' <-> '查询'").expect("parse phrase"),
     ];
     for cfg in [TsConfig::Simple, TsConfig::Auto] {
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let gin = ShardedGin::new(GinConfig::new(2077, IndexId::new(3)).with_tokenizer(cfg))?;
       let alloc = allocator(&cluster)?;
       let mut txn = begin(&cluster).await?;
@@ -313,7 +313,7 @@ fn gin_candidate_set_matches_expression_vector_exactly() -> Result<(), TestError
 fn injectable_prefix_isolates_posting_and_report_row() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let alloc = allocator(&cluster)?;
     let cfg = GinConfig::new(1031, IndexId::new(31));
     let left = ShardedGin::with_prefix(cfg, b"v1V1".as_slice())?;
@@ -325,7 +325,7 @@ fn injectable_prefix_isolates_posting_and_report_row() -> Result<(), TestError> 
     let hit_li = search(&left, &mut txn, &TsQuery::lexeme("alpha")).await?;
     assert_eq!(hit_li, vec![doc_id]);
 
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let doc_len = left
       .doc_len(&mut store, doc_id, TimeoutBudget::empty())
       .await?

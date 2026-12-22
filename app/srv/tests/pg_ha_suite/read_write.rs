@@ -3,7 +3,8 @@
 use core::time::Duration;
 
 use anydb_base::TimeoutBudget;
-use hio::{Runtime, time::timeout};
+use hio::Runtime;
+use hio_exec::timeout;
 
 use super::harness::{
   TestResult, Wire, connect, err_str, exec, on_test_stack, scalar, start_cluster,

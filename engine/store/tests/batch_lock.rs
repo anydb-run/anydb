@@ -1,18 +1,148 @@
 //! Batched pessimistic reads: `batch_get_for_update` on the transaction and
 //! the table store.
 use core::slice::from_ref;
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
-  TableId, TierPolicy, TimeoutKind,
+  ColId, DatabaseId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy, TimeoutKind,
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
+};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
 use hio::MockRuntime;
+use hlc_clock::HlcTs;
 
 type TestResult = Result<(), Error>;
+
+#[derive(Clone)]
+struct CountingLockStore {
+  inner: ScopedMemKvStore,
+  lock_calls: Rc<Cell<usize>>,
+}
+
+struct CountingLockTxn {
+  inner: ScopedMemKvTxn,
+  lock_calls: Rc<Cell<usize>>,
+}
+
+impl KvTxn for CountingLockTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.lock_calls.set(self.lock_calls.get() + 1);
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.inner.commit(deadline).await
+  }
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
+  }
+}
+
+impl KvStore for CountingLockStore {
+  type Txn = CountingLockTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+  async fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> KvResult<u64> {
+    self.inner.delete_range(start, end, deadline).await
+  }
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(CountingLockTxn {
+      inner: self.inner.begin(deadline).await?,
+      lock_calls: Rc::clone(&self.lock_calls),
+    })
+  }
+}
+
+async fn assert_key_locked(cluster: &MockKvCluster, key: &[u8], expected: bool) -> TestResult {
+  let mut probe = begin(cluster, SqlTxnCfg::new().pessimistic()).await?;
+  let res = probe
+    .lock_key_li(&[key.to_vec()], LockStrength::Update, LockWait::NoWait)
+    .await;
+  let _ = probe.rollback().await;
+  if expected {
+    assert!(matches!(res, Err(Error::LockUnavailable(_))), "{res:?}");
+  } else {
+    assert!(res.is_ok(), "{res:?}");
+  }
+  Ok(())
+}
 
 fn table_meta() -> TableMeta {
   TableMeta {
@@ -44,9 +174,9 @@ fn table_meta() -> TableMeta {
   }
 }
 
-async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Error> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?;
+async fn begin(cluster: &MockKvCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<ScopedMemKvStore>, Error> {
+  let store = cluster.scoped_by_name("anydb")?;
+  let mut txn = SqlTxn::begin(store, cfg).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -66,7 +196,7 @@ fn err_of<T>(result: Result<T, Error>, what: &'static str) -> Result<Error, Erro
   result.err().ok_or(Error::Unsupported(what))
 }
 
-async fn seed(cluster: &MockCluster, store: &TableStore) -> TestResult {
+async fn seed(cluster: &MockKvCluster, store: &TableStore) -> TestResult {
   let mut txn = begin(cluster, SqlTxnCfg::new()).await?;
   store.insert(&mut txn, &Handle::Int(1), &row(1, "alpha"))?;
   store.insert(&mut txn, &Handle::Int(2), &row(2, "beta"))?;
@@ -78,10 +208,9 @@ async fn seed(cluster: &MockCluster, store: &TableStore) -> TestResult {
 fn batch_get_for_update_locks_and_returns_committed_rows() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
-    let codec = cluster.codec("anydb")?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let key_li = vec![
       store.row_key(&Handle::Int(1)),
@@ -92,9 +221,8 @@ fn batch_get_for_update_locks_and_returns_committed_rows() -> TestResult {
       .await?;
     assert_eq!(value_li.len(), 2);
     assert!(value_li.iter().all(Option::is_some));
-    let start_ts = txn.start_ts();
     for key in &key_li {
-      assert_eq!(cluster.lock_owner(&codec.pack_key(key)), Some(start_ts));
+      assert_key_locked(&cluster, key, true).await?;
       assert_eq!(txn.first_locked_depth(key), Some(0));
     }
     txn.rollback().await?;
@@ -106,7 +234,7 @@ fn batch_get_for_update_locks_and_returns_committed_rows() -> TestResult {
 fn batch_get_for_update_returns_missing_and_overlay_values() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     store.insert(&mut txn, &Handle::Int(1), &row(1, "alpha"))?;
@@ -123,7 +251,7 @@ fn batch_get_for_update_returns_missing_and_overlay_values() -> TestResult {
     let decoded = store.decode(
       raw,
       &projection(),
-      anydb_store::RowKeyAad::new(txn.keyspace_id(), &key_li[0]),
+      anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key_li[0]),
     )?;
     assert_eq!(decoded[1].1, OwnedDatum::Text("alpha".into()));
     assert!(value_li[1].is_none());
@@ -136,7 +264,7 @@ fn batch_get_for_update_returns_missing_and_overlay_values() -> TestResult {
 fn batch_get_for_update_skips_a_locked_key() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let mut owner = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
@@ -167,7 +295,7 @@ fn batch_get_for_update_skips_a_locked_key() -> TestResult {
 fn batch_get_for_update_empty_input_respects_txn_state() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let mut active = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
@@ -215,7 +343,7 @@ fn batch_get_for_update_empty_input_respects_txn_state() -> TestResult {
 fn batch_get_for_update_deduplicates_repeated_keys() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_1 = store.row_key(&Handle::Int(1));
@@ -231,8 +359,8 @@ fn batch_get_for_update_deduplicates_repeated_keys() -> TestResult {
     assert_eq!(value_li.len(), 3);
     assert_eq!(value_li[0], value_li[1]);
     assert!(value_li[0].is_some() && value_li[2].is_some());
-    // Two unique keys, so exactly two locks and two request mutations.
-    assert_eq!(cluster.txn_lock_li(txn.start_ts()).len(), 2);
+    // Two unique keys, so exactly two locks.
+    assert_eq!(cluster.store().active_lock_cnt(), 2);
     txn.rollback().await?;
 
     // Overlay duplicates lock and return one value as well.
@@ -246,7 +374,7 @@ fn batch_get_for_update_deduplicates_repeated_keys() -> TestResult {
       )
       .await?;
     assert_eq!(value_li, vec![Some(b"pending".to_vec()); 3]);
-    assert_eq!(cluster.txn_lock_li(overlay_txn.start_ts()).len(), 1);
+    assert_eq!(cluster.store().active_lock_cnt(), 1);
     overlay_txn.rollback().await?;
     Ok(())
   })
@@ -256,7 +384,7 @@ fn batch_get_for_update_deduplicates_repeated_keys() -> TestResult {
 fn batch_get_for_update_deduplicates_skip_locked_keys() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_1 = store.row_key(&Handle::Int(1));
@@ -278,8 +406,8 @@ fn batch_get_for_update_deduplicates_skip_locked_keys() -> TestResult {
     assert!(value_li[0].is_none() && value_li[1].is_none());
     assert!(value_li[2].is_some() && value_li[3].is_some());
     assert_eq!(value_li[2], value_li[3]);
-    // Only the unique free key is locked.
-    assert_eq!(cluster.txn_lock_li(reader.start_ts()).len(), 1);
+    // Only the unique free key is locked (plus owner's key_1 = 2).
+    assert_eq!(cluster.store().active_lock_cnt(), 2);
     reader.rollback().await?;
     owner.rollback().await?;
     Ok(())
@@ -290,10 +418,9 @@ fn batch_get_for_update_deduplicates_skip_locked_keys() -> TestResult {
 fn batch_get_for_update_overlay_delete_returns_none_and_locks() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
-    let codec = cluster.codec("anydb")?;
     let key = store.row_key(&Handle::Int(1));
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     txn.delete(&key)?;
@@ -301,10 +428,7 @@ fn batch_get_for_update_overlay_delete_returns_none_and_locks() -> TestResult {
       .batch_get_for_update(from_ref(&key), LockStrength::Update, LockWait::Block)
       .await?;
     assert_eq!(value_li, vec![None]);
-    assert_eq!(
-      cluster.lock_owner(&codec.pack_key(&key)),
-      Some(txn.start_ts())
-    );
+    assert_key_locked(&cluster, &key, true).await?;
     assert_eq!(txn.first_locked_depth(&key), Some(0));
     txn.rollback().await?;
     Ok(())
@@ -315,10 +439,9 @@ fn batch_get_for_update_overlay_delete_returns_none_and_locks() -> TestResult {
 fn batch_get_for_update_no_wait_conflict_leaves_no_partial_lock() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
-    let codec = cluster.codec("anydb")?;
     let key_1 = store.row_key(&Handle::Int(1));
     let key_2 = store.row_key(&Handle::Int(2));
     let mut owner = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
@@ -339,11 +462,8 @@ fn batch_get_for_update_no_wait_conflict_leaves_no_partial_lock() -> TestResult 
     assert_eq!(err.sqlstate(), "55P03");
     assert_eq!(reader.state_tag(), TxnStateTag::Failed);
     // The free key must not stay locked by the failed batch.
-    assert_eq!(cluster.lock_owner(&codec.pack_key(&key_2)), None);
-    assert_eq!(
-      cluster.lock_owner(&codec.pack_key(&key_1)),
-      Some(owner.start_ts())
-    );
+    assert_key_locked(&cluster, &key_2, false).await?;
+    assert_key_locked(&cluster, &key_1, true).await?;
     reader.rollback().await?;
     owner.rollback().await?;
     Ok(())
@@ -354,7 +474,7 @@ fn batch_get_for_update_no_wait_conflict_leaves_no_partial_lock() -> TestResult 
 fn batch_get_for_update_block_times_out() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key = store.row_key(&Handle::Int(1));
@@ -383,7 +503,7 @@ fn batch_get_for_update_block_times_out() -> TestResult {
 fn batch_get_for_update_isolation_reveals_or_rejects_newer_commit() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let key = b"iso-key".to_vec();
     let mut seeder = begin(&cluster, SqlTxnCfg::new()).await?;
     seeder.put(&key, b"old")?;
@@ -407,7 +527,8 @@ fn batch_get_for_update_isolation_reveals_or_rejects_newer_commit() -> TestResul
       let cfg = SqlTxnCfg::new().pessimistic().with_isolation(isolation);
       let mut reader = begin(&cluster, cfg).await?;
       let mut writer = begin(&cluster, SqlTxnCfg::new()).await?;
-      writer.put(&key, b"newer")?;
+      let next_val = format!("newer-{isolation:?}");
+      writer.put(&key, next_val.as_bytes())?;
       writer.commit().await?;
       let err = err_of(
         reader
@@ -427,7 +548,7 @@ fn batch_get_for_update_isolation_reveals_or_rejects_newer_commit() -> TestResul
 fn serializable_skip_locked_commits_without_read_set_pollution() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_1 = store.row_key(&Handle::Int(1));
@@ -464,7 +585,7 @@ fn serializable_skip_locked_commits_without_read_set_pollution() -> TestResult {
 fn batch_get_for_update_shared_strengths_coexist() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let key = b"share-key".to_vec();
     let mut first = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let mut second = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
@@ -474,7 +595,7 @@ fn batch_get_for_update_shared_strengths_coexist() -> TestResult {
     second
       .batch_get_for_update(from_ref(&key), LockStrength::KeyShare, LockWait::Block)
       .await?;
-    assert_eq!(cluster.lock_cnt(), 2);
+    assert_eq!(cluster.store().active_lock_cnt(), 1);
 
     let mut writer = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let err = err_of(
@@ -496,8 +617,7 @@ fn batch_get_for_update_shared_strengths_coexist() -> TestResult {
 fn batch_get_for_update_savepoint_releases_inner_locks() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
     let outer = b"outer-batch".to_vec();
     let inner_1 = b"inner-batch-1".to_vec();
@@ -518,11 +638,8 @@ fn batch_get_for_update_savepoint_releases_inner_locks() -> TestResult {
     assert_eq!(txn.first_locked_depth(&outer), Some(0));
     assert_eq!(txn.first_locked_depth(&inner_1), None);
     assert_eq!(txn.first_locked_depth(&inner_2), None);
-    assert_eq!(
-      cluster.lock_owner(&codec.pack_key(&outer)),
-      Some(txn.start_ts())
-    );
-    assert_eq!(cluster.lock_owner(&codec.pack_key(&inner_1)), None);
+    assert_key_locked(&cluster, &outer, true).await?;
+    assert_key_locked(&cluster, &inner_1, false).await?;
     txn.rollback().await?;
     Ok(())
   })
@@ -532,7 +649,7 @@ fn batch_get_for_update_savepoint_releases_inner_locks() -> TestResult {
 fn failed_inner_batch_marks_the_outer_lock_lost() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = SqlTxnCfg::new().pessimistic();
     let key = b"share-outer".to_vec();
     let mut owner = begin(&cluster, cfg.clone()).await?;
@@ -567,7 +684,7 @@ fn failed_inner_batch_marks_the_outer_lock_lost() -> TestResult {
 fn batch_get_for_update_skip_locked_bisects_a_wide_batch() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let key_li: Vec<Vec<u8>> = (0..6_u8)
       .map(|index| format!("bisect-{index}").into_bytes())
       .collect();
@@ -592,8 +709,8 @@ fn batch_get_for_update_skip_locked_bisects_a_wide_batch() -> TestResult {
     for index in [0, 2, 3, 5] {
       assert!(value_li[index].is_some(), "key {index} must be fetched");
     }
-    // Bisection isolates the two held keys and locks the other four.
-    assert_eq!(cluster.txn_lock_li(reader.start_ts()).len(), 4);
+    // Bisection isolates the two held keys and locks the other four (plus owner's 2 = 6).
+    assert_eq!(cluster.store().active_lock_cnt(), 6);
     reader.rollback().await?;
     owner.rollback().await?;
     Ok(())
@@ -604,33 +721,39 @@ fn batch_get_for_update_skip_locked_bisects_a_wide_batch() -> TestResult {
 fn batch_get_for_update_row_li_locks_rows_in_one_call() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let key_li = vec![
       store.row_key(&Handle::Int(1)),
       store.row_key(&Handle::Int(2)),
     ];
-    let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;
-    let before = cluster.lock_call_cnt();
+    let lock_calls = Rc::new(Cell::new(0));
+    let counting = CountingLockStore {
+      inner: cluster.scoped_by_name("anydb")?,
+      lock_calls: Rc::clone(&lock_calls),
+    };
+    let mut txn = SqlTxn::begin(counting, SqlTxnCfg::new().pessimistic()).await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
+    let before = lock_calls.get();
     let value_li = txn
       .batch_get_for_update_row_li(&key_li, LockStrength::Update, LockWait::Block)
       .await?;
-    assert_eq!(cluster.lock_call_cnt() - before, 1);
+    assert_eq!(lock_calls.get() - before, 1);
     assert_eq!(value_li.len(), 2);
     assert!(value_li.iter().all(Option::is_some));
     // Only the two row keys are locked (no separate `b'u'` owner keys).
-    assert_eq!(cluster.txn_lock_li(txn.start_ts()).len(), 2);
+    assert_eq!(cluster.store().active_lock_cnt(), 2);
     let raw = value_li[0]
       .as_deref()
       .ok_or(Error::Unsupported("missing row"))?;
-    let before = cluster.lock_call_cnt();
+    let before = lock_calls.get();
     let updated = store
       .update_with_old(&mut txn, &Handle::Int(1), &row(1, "changed"), Some(raw))
       .await?;
     assert!(updated);
     // In-memory byte delta accounting removes any further lock round trip.
-    assert_eq!(cluster.lock_call_cnt(), before);
+    assert_eq!(lock_calls.get(), before);
     txn.rollback().await?;
     Ok(())
   })
@@ -640,7 +763,7 @@ fn batch_get_for_update_row_li_locks_rows_in_one_call() -> TestResult {
 fn table_store_batch_get_for_update_decodes_rows() -> TestResult {
   let rt = MockRuntime::new().map_err(|_| Error::Unsupported("mock runtime"))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed(&cluster, &store).await?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().pessimistic()).await?;

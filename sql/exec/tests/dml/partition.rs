@@ -18,7 +18,7 @@ fn synthetic_route_host(
 
 fn seed_child(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   handle: Handle,
   name: &str,
 ) -> TestResult {
@@ -38,7 +38,7 @@ fn seed_child(
 fn insert_on_conflict_routes_to_the_child_partition() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let child_meta = child_table_meta();
     let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
@@ -73,7 +73,7 @@ fn insert_on_conflict_routes_to_the_child_partition() -> TestResult {
       Rc::new(RefCell::new(Vec::new())),
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -94,7 +94,7 @@ fn insert_on_conflict_routes_to_the_child_partition() -> TestResult {
 fn upsert_cross_partition_move_registers_destination_row_key() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut part_a = table_meta();
     part_a.phys_table_id = 2048;
     let mut part_b = table_meta();
@@ -139,7 +139,7 @@ fn upsert_cross_partition_move_registers_destination_row_key() -> TestResult {
     let parent_store = TableStore::new(table_meta(), ColId::new(1))?;
     let mut host = two_partition_host(parent_store.meta().clone(), vec![part_a, part_b]);
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let error = exec
       .next_chunk_with_host(&mut ctx, &mut host)
       .await
@@ -180,7 +180,7 @@ fn upsert_cross_partition_move_registers_destination_row_key() -> TestResult {
 fn update_routes_to_a_child_with_different_column_ids() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let child_meta = child_table_meta();
     let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
@@ -212,7 +212,7 @@ fn update_routes_to_a_child_with_different_column_ids() -> TestResult {
       Rc::new(RefCell::new(Vec::new())),
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     let row = child_store
@@ -233,7 +233,7 @@ fn update_routes_to_a_child_with_different_column_ids() -> TestResult {
 fn update_pk_less_cross_partition_uses_the_host_handle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     let source_store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_no_pk(&source_store, &mut txn, Handle::Int(55)).await?;
@@ -268,7 +268,7 @@ fn update_pk_less_cross_partition_uses_the_host_handle() -> TestResult {
       Rc::new(RefCell::new(Vec::new())),
     );
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(

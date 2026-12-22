@@ -6,10 +6,8 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_plugin_spi::{
-  ExtName, NameFold, PluginFuncDef, PluginManifest, PluginOpDef, PluginRegistry, PluginSpec,
-  PluginTypeDef,
-};
+use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
+use anydb_plugin_spi::{ExtName, NameFold, PluginManifest, PluginRegistry, PluginSpec};
 
 /// Counts heap allocations so the tests can prove the read path stays quiet.
 struct CountingAlloc;

@@ -16,4 +16,7 @@ workspace = true
 [dependencies]
 crc32fast.workspace = true
 icode.workspace = true
+ihash.workspace = true
+prefix_block = "0.1.1"
 thiserror.workspace = true
+xor_filter = "0.2.3"

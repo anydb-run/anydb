@@ -4,9 +4,16 @@
 //! `<>` residuals (hash-decorrelated and primary-key prefix probe paths) plus
 //! filtered non-partial correlated scalar aggregation.
 
+use core::num::NonZeroU32;
+use std::{
+  cell::{Cell, RefCell},
+  error,
+  rc::Rc,
+};
+
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
-  TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId, TierPolicy,
+  TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity,
@@ -18,20 +25,15 @@ use anydb_exec::{
   TableScanExec, compile_rc, compile_rc_as,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, OuterRef, OutputCol, PlanId, PlanIr, PlanNode, PlanRef,
   ProjectItem, ScanNode, Slot, SubqueryKind, SubqueryRef,
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use core::num::NonZeroU32;
-use hio::{MockRuntime, sync::Mutex};
-use std::{
-  cell::{Cell, RefCell},
-  error,
-  rc::Rc,
-};
+use hio::MockRuntime;
+use hio_sync::Mutex;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type InnerScanPart = (TableStore, Vec<ColId>, Option<Predicate>);
@@ -97,7 +99,7 @@ fn lineitem_meta() -> TableMeta {
 
 fn insert_lineitem(
   store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
+  txn: &mut SqlTxn<ScopedMemKvStore>,
   orderkey: i64,
   linenumber: i32,
   suppkey: OwnedDatum,
@@ -162,8 +164,12 @@ struct MemLeaf {
   inner_scan_cnt: Rc<Cell<usize>>,
 }
 
-impl LeafBuilder for MemLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for MemLeaf {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -196,7 +202,7 @@ struct PrefixLeaf {
   outer_rows: Vec<DataRow>,
   outer_batch: usize,
   meta: TableMeta,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  txn: Rc<Mutex<SqlTxn<ScopedMemKvStore>>>,
   plan: Rc<RefCell<Rc<PlanIr>>>,
 }
 
@@ -220,12 +226,12 @@ impl PrefixLeaf {
   }
 }
 
-impl LeafBuilder<MockTiKvClient> for PrefixLeaf {
+impl LeafBuilder<ScopedMemKvStore> for PrefixLeaf {
   fn build_leaf(
     &mut self,
     plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> ExecResult<Option<Box<PhysExec<MockTiKvClient>>>> {
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -260,7 +266,7 @@ impl LeafBuilder<MockTiKvClient> for PrefixLeaf {
     &mut self,
     plan: &PlanRef<'_>,
     id: PlanId,
-  ) -> ExecResult<Option<PkScanPart<MockTiKvClient>>> {
+  ) -> ExecResult<Option<PkScanPart<ScopedMemKvStore>>> {
     let Some(PlanNode::Scan(scan)) = plan.node(id) else {
       return Ok(None);
     };
@@ -398,7 +404,9 @@ fn ne_case_outer_rows() -> Vec<DataRow> {
 
 fn ne_case_expected(negate: bool) -> Vec<DataRow> {
   let rows = ne_case_outer_rows();
-  let matched = [false, true, false, true, true, false, false, false, false, false];
+  let matched = [
+    false, true, false, true, true, false, false, false, false, false,
+  ];
   rows
     .into_iter()
     .zip(matched)
@@ -406,9 +414,13 @@ fn ne_case_expected(negate: bool) -> Vec<DataRow> {
     .collect()
 }
 
-async fn drain_mem(exec: &mut PhysExec, work_mem: usize) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty())
-    .with_work_mem(work_mem);
+async fn drain_mem(
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  work_mem: usize,
+) -> ExecResult<Vec<DataRow>> {
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      .with_work_mem(work_mem);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -417,11 +429,12 @@ async fn drain_mem(exec: &mut PhysExec, work_mem: usize) -> ExecResult<Vec<DataR
 }
 
 async fn drain_mock(
-  exec: &mut PhysExec<MockTiKvClient>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
   work_mem: usize,
 ) -> ExecResult<Vec<DataRow>> {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
-    .with_work_mem(work_mem);
+  let mut ctx =
+    ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty())
+      .with_work_mem(work_mem);
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
     out.extend(chunk.row_iter());
@@ -429,13 +442,10 @@ async fn drain_mock(
   Ok(out)
 }
 
-async fn open_txn(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
+async fn open_txn(
+  cluster: &MockKvCluster,
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let mut txn = SqlTxn::begin(cluster.scoped_by_name("anydb")?, SqlTxnCfg::new()).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
 }
@@ -464,7 +474,7 @@ fn hash_exists_two_distinct_handles_nulls_one_many_and_missing() -> TestResult {
         outer_batch: 3,
         inner_scan_cnt: Rc::clone(&scan_cnt),
       }));
-      let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+      let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
       let rows = drain_mem(&mut exec, 1 << 20).await?;
       assert_eq!(rows, ne_case_expected(negate));
       assert_eq!(scan_cnt.get(), 1);
@@ -477,7 +487,7 @@ fn hash_exists_two_distinct_handles_nulls_one_many_and_missing() -> TestResult {
 fn prefix_exists_two_distinct_handles_nulls_local_filter_and_cache() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = open_txn(&cluster).await?;
@@ -505,7 +515,7 @@ fn prefix_exists_two_distinct_handles_nulls_local_filter_and_cache() -> TestResu
         txn: Rc::clone(&txn),
         plan: Rc::new(RefCell::new(Rc::clone(&plan))),
       }));
-      let mut exec = compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(plan, leaf)?;
+      let mut exec = compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
       let rows = drain_mock(&mut exec, 1 << 20).await?;
       assert_eq!(rows, ne_case_expected(negate));
       // Distinct non-null outer keys are {1, 2, 3, 4}, so repeated keys across
@@ -526,7 +536,7 @@ fn prefix_exists_two_distinct_handles_nulls_local_filter_and_cache() -> TestResu
 fn prefix_exists_two_distinct_short_circuits_hot_prefix_on_many() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = lineitem_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = open_txn(&cluster).await?;
@@ -549,7 +559,7 @@ fn prefix_exists_two_distinct_short_circuits_hot_prefix_on_many() -> TestResult 
       txn,
       plan: Rc::new(RefCell::new(Rc::clone(&plan))),
     }));
-    let mut exec = compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(plan, leaf)?;
+    let mut exec = compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(plan, leaf)?;
     let rows = drain_mock(&mut exec, 1 << 20).await?;
     assert_eq!(rows, expected);
     // Reaches `Many` on the very first page and serves the remaining rows from cache.
@@ -628,7 +638,12 @@ fn filtered_scalar_agg_lane_key_matches_sum_and_skips_nulls() -> TestResult {
       })
       .collect();
 
-    let outer_rows = vec![vec![int(1)], vec![int(2)], vec![int(9)], vec![OwnedDatum::Null]];
+    let outer_rows = vec![
+      vec![int(1)],
+      vec![int(2)],
+      vec![int(9)],
+      vec![OwnedDatum::Null],
+    ];
     let inner_rows = vec![
       vec![int(1), int(10)],
       vec![int(1), int(15)],
@@ -645,7 +660,7 @@ fn filtered_scalar_agg_lane_key_matches_sum_and_skips_nulls() -> TestResult {
       outer_batch: 2,
       inner_scan_cnt: Rc::clone(&scan_cnt),
     }));
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let rows = drain_mem(&mut exec, 1 << 20).await?;
     assert_eq!(
       rows,

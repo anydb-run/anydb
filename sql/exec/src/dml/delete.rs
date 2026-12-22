@@ -25,7 +25,7 @@ impl DeleteCfg {
 }
 
 /// `DELETE` executor.
-pub struct DeleteExec<B: KvClient = TiKvClient> {
+pub struct DeleteExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   store: Rc<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
@@ -55,7 +55,7 @@ pub struct DeleteExec<B: KvClient = TiKvClient> {
   done: bool,
 }
 
-impl<B: KvClient> DeleteExec<B> {
+impl<B: KvStore> DeleteExec<B> {
   /// Creates the delete operator.
   pub fn new(
     store: TableStore,
@@ -369,7 +369,7 @@ impl<B: KvClient> DeleteExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for DeleteExec<B> {
+impl<B: KvStore> ExecutorMeta for DeleteExec<B> {
   fn name(&self) -> &'static str {
     "Delete"
   }

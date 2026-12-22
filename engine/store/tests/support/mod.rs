@@ -1,13 +1,11 @@
 //! Shared fixtures for the store integration tests.
-#![allow(dead_code)]
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 
 /// Result type shared by every integration test.
@@ -44,42 +42,14 @@ pub fn table_meta() -> TableMeta {
   }
 }
 
-/// One row with id `1` and name `alpha`.
-pub fn row_a() -> Vec<(ColId, OwnedDatum)> {
-  vec![
-    (ColId::new(1), OwnedDatum::Int8(1)),
-    (ColId::new(2), OwnedDatum::Text("alpha".into())),
-  ]
-}
-
 /// Starts a mock transaction against `cluster`.
 pub async fn begin(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   cfg: SqlTxnCfg,
-) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?;
+) -> Result<SqlTxn<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let store = cluster.scoped_by_name("anydb")?;
+  let cfg = cfg.with_keyspace_id(store.codec().id());
+  let mut txn = SqlTxn::begin(store, cfg).await?;
   txn.set_write_xid(FIRST_NORMAL_TXID)?;
   Ok(txn)
-}
-
-/// Drives the paged epoch reclamation entry until one table is exhausted.
-pub async fn gc_ssi_epoch_all<B: KvClient>(
-  txn: &SqlTxn<B>,
-  phys_table_id: i64,
-  safe_watermark_ts: Option<u64>,
-) -> Result<usize, Box<dyn error::Error>> {
-  let mut deleted = 0_usize;
-  let mut cursor = Vec::new();
-  loop {
-    let (page_deleted, next) = txn
-      .gc_ssi_epoch_page(phys_table_id, safe_watermark_ts, &cursor)
-      .await?;
-    deleted += page_deleted;
-    let Some(next) = next else {
-      break;
-    };
-    cursor = next;
-  }
-  Ok(deleted)
 }

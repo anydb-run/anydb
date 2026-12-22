@@ -6,14 +6,13 @@ use anydb_ddl::{
   AddColumnJobReq, AddColumnJobSpec, AddColumnMode, DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob,
   DdlJobState, DdlKind, load_table,
 };
-use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, abort_token, backend, call, seed_parent, table_meta,
+  DB_ID, SCHEMA_ID, TestCluster, TestResult, abort_token, backend, call, seed_parent, table_meta,
 };
 
-async fn reload(cluster: &MockCluster, id: u64) -> TestResult<TableMeta> {
+async fn reload(cluster: &TestCluster, id: u64) -> TestResult<TableMeta> {
   Ok(
     load_table(
       &backend(cluster)?,
@@ -32,7 +31,7 @@ async fn reload(cluster: &MockCluster, id: u64) -> TestResult<TableMeta> {
 fn add_column_resumes_from_a_persisted_write_only_phase() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 60, 61_440);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
@@ -135,7 +134,7 @@ fn add_column_resumes_from_a_persisted_write_only_phase() -> TestResult {
 fn drop_column_resumes_from_a_persisted_write_only_phase() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = TestCluster::new();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 61, 62_464);
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;

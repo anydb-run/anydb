@@ -12,6 +12,7 @@ use anydb_exec::{
   ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec,
   Result as ExecResult, RowChunkSource, ScanExec, compile_rc,
 };
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_plan::{
   PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
   ir::{CtePlan, OutputCol},
@@ -19,7 +20,8 @@ use anydb_plan::{
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::SetOpKind;
-use hio::{MockRuntime, sync::AbortSource};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -60,8 +62,12 @@ struct CountLeaf {
   scan_cnt: Rc<Cell<usize>>,
 }
 
-impl LeafBuilder for CountLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for CountLeaf {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(_)) = plan.node(id) else {
       return Ok(None);
     };
@@ -112,8 +118,12 @@ impl RowChunkSource for MultiRowSource {
   }
 }
 
-impl LeafBuilder for MultiLeaf {
-  fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec>>> {
+impl LeafBuilder<ScopedMemKvStore> for MultiLeaf {
+  fn build_leaf(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<Box<PhysExec<ScopedMemKvStore>>>> {
     let Some(PlanNode::Scan(_)) = plan.node(id) else {
       return Ok(None);
     };
@@ -172,13 +182,13 @@ fn materialized_plan(materialized: bool) -> ExecResult<PlanIr> {
   Ok(plan)
 }
 
-fn ctx() -> ExecContext<PgDialect, NoSysView> {
+fn ctx() -> ExecContext<PgDialect, NoSysView, ScopedMemKvStore> {
   ExecContext::new_in(TimeoutBudget::empty())
 }
 
 async fn collect(
-  exec: &mut PhysExec,
-  ctx: &mut ExecContext<PgDialect, NoSysView>,
+  exec: &mut PhysExec<ScopedMemKvStore>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ScopedMemKvStore>,
 ) -> ExecResult<Vec<DataRow>> {
   let mut out = Vec::new();
   while let Some(chunk) = exec.next_chunk(ctx).await? {
@@ -196,7 +206,7 @@ fn materialized_cte_scans_once_and_replays_both_references() -> TestResult {
       scan_cnt: Rc::clone(&scan_cnt),
     }));
     let plan = materialized_plan(true)?;
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let rows = collect(&mut exec, &mut ctx()).await?;
     assert_eq!(
       rows,
@@ -217,7 +227,7 @@ fn inline_cte_scans_each_reference() -> TestResult {
       scan_cnt: Rc::clone(&scan_cnt),
     }));
     let plan = materialized_plan(false)?;
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let rows = collect(&mut exec, &mut ctx()).await?;
     assert_eq!(rows.len(), 2);
     assert_eq!(scan_cnt.get(), 2);
@@ -234,7 +244,7 @@ fn materialized_cte_respects_work_mem() -> TestResult {
       scan_cnt: Rc::new(Cell::new(0)),
     }));
     let plan = materialized_plan(true)?;
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let err = exec
       .next_chunk(&mut ctx().with_work_mem(1))
       .await
@@ -253,7 +263,7 @@ fn cancelled_materialization_keeps_the_buffer_empty() -> TestResult {
       scan_cnt: Rc::new(Cell::new(0)),
     }));
     let plan = materialized_plan(true)?;
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let abort = AbortSource::new();
     abort.abort();
     let err = exec
@@ -277,7 +287,7 @@ fn cte_reset_reevaluates_materialized_rows() -> TestResult {
       scan_cnt: Rc::clone(&scan_cnt),
     }));
     let plan = materialized_plan(true)?;
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let rows = collect(&mut exec, &mut ctx()).await?;
     assert_eq!(rows.len(), 2);
     assert_eq!(scan_cnt.get(), 1);
@@ -304,7 +314,7 @@ fn mid_materialization_cancel_releases_partial_rows() -> TestResult {
       abort_at: 2,
     }));
     let plan = materialized_plan(true)?;
-    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let expected = vec![
       vec![OwnedDatum::Int8(1)],
       vec![OwnedDatum::Int8(2)],

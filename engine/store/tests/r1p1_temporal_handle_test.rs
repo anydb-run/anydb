@@ -4,14 +4,15 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
-  TableId, TierPolicy,
+  ColId, DatabaseId, HandleKind, KeyspaceId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
 };
 use anydb_index::Handle;
-use anydb_store::{RowKeyAad, TableStore, decode_row, encode_row};
+use anydb_store::{TableStore, decode_row, encode_row};
+use anydb_tuple::RowKeyAad;
 use jiff::Timestamp;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

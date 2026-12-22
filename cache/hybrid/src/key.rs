@@ -1,21 +1,6 @@
-//! Explicit 29-byte cache key identifying one fine-grained SST block (4 KiB - 64 KiB).
+//! Explicit 29-byte cache key identifying one fine-grained SST block.
 
-/// Encoded byte length of one [`BlockKey`] (`8 + 8 + 8 + 4 + 1`).
-pub const BLOCK_KEY_LEN: usize = 29;
-
-/// Logical category of a cached SST block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum BlockKind {
-  /// User data block.
-  Data = 1,
-  /// Block index / fence pointer block.
-  Index = 2,
-  /// Bloom / xor filter block.
-  Filter = 3,
-  /// SST footer or metadata block.
-  Meta = 4,
-}
+use hio_cache::{BLOCK_KEY_LEN, BlockKey as HioBlockKey, BlockKind};
 
 /// Cache key uniquely addressing one exact byte range inside an SST object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -33,14 +18,28 @@ pub struct BlockKey {
 }
 
 impl BlockKey {
+  /// Converts this AnyDB block key into `hio::cache::BlockKey`.
+  #[inline]
+  pub const fn to_hio(self) -> HioBlockKey {
+    HioBlockKey {
+      shard_id: self.shard_id,
+      obj_id: self.sst_id,
+      block_off: self.block_off,
+      block_len: self.block_len,
+      block_kind: self.block_kind,
+    }
+  }
+
   /// Encodes this key into a fixed 29-byte little-endian array for `RegionCache`.
+  #[inline]
   pub fn encode(self) -> [u8; BLOCK_KEY_LEN] {
-    let mut out = [0_u8; BLOCK_KEY_LEN];
-    out[0..8].copy_from_slice(&self.shard_id.to_le_bytes());
-    out[8..16].copy_from_slice(&self.sst_id.to_le_bytes());
-    out[16..24].copy_from_slice(&self.block_off.to_le_bytes());
-    out[24..28].copy_from_slice(&self.block_len.to_le_bytes());
-    out[28] = self.block_kind as u8;
-    out
+    self.to_hio().encode()
+  }
+}
+
+impl From<BlockKey> for HioBlockKey {
+  #[inline]
+  fn from(key: BlockKey) -> Self {
+    key.to_hio()
   }
 }

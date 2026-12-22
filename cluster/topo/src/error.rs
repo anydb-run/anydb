@@ -1,7 +1,7 @@
 //! Error types for cluster topology and override table mutations.
 
-use anydb_cluster_hash::NodeId;
 use anydb_obj_api::Epoch;
+use memento_hash::NodeId;
 use thiserror::Error;
 
 use crate::types::MemberState;

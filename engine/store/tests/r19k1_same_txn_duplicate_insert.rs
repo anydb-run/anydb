@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, error};
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, TableMeta};
 use anydb_index::{Handle, Row};
-use anydb_kv::KvError;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
 use anydb_store::{Error, LocalKeyState, SqlTxn, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
@@ -48,15 +48,15 @@ fn row_val(id: i64, code: Option<&str>, note: &str) -> Vec<(ColId, OwnedDatum)> 
 }
 
 fn assert_already_exist(err: Error, label: &str) -> TestResult {
-  if !matches!(err, Error::Kv(KvError::AlreadyExist)) || err.sqlstate() != "23505" {
-    return Err(format!("{label}: expected AlreadyExist (23505), got {err:?}").into());
+  if !matches!(err, Error::Kv(KvErr::AlreadyExists)) || err.sqlstate() != "23505" {
+    return Err(format!("{label}: expected AlreadyExists (23505), got {err:?}").into());
   }
   Ok(())
 }
 
 /// Scans every committed base row, recomputes every index entry from the rows,
 /// and compares both directions against the physical index scans.
-async fn verify_all_indexes(cluster: &MockCluster, store: &TableStore) -> TestResult {
+async fn verify_all_indexes(cluster: &MockKvCluster, store: &TableStore) -> TestResult {
   let mut reader = begin(cluster, SqlTxnCfg::new()).await?;
   let proj = store.full_projection();
   let row_li = store.scan(&mut reader, None, None, 100, &proj).await?;
@@ -97,7 +97,7 @@ async fn verify_all_indexes(cluster: &MockCluster, store: &TableStore) -> TestRe
 fn same_txn_duplicate_unique_and_pk_abort_without_side_effects() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(unique_meta(false, false), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
 
@@ -141,7 +141,7 @@ fn same_txn_duplicate_unique_and_pk_abort_without_side_effects() -> TestResult {
 fn savepoint_depths_delete_reinsert_and_rollback_keep_occupancy_exact() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(unique_meta(false, false), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
 
@@ -193,7 +193,7 @@ fn savepoint_depths_delete_reinsert_and_rollback_keep_occupancy_exact() -> TestR
 fn pipelined_flush_tracks_occupied_and_deleted_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(unique_meta(false, false), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new().optimistic()).await?;
 
@@ -246,7 +246,7 @@ fn pipelined_flush_tracks_occupied_and_deleted_keys() -> TestResult {
 fn nulls_distinct_allows_repeats_while_nulls_not_distinct_rejects() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster_distinct = MockCluster::new();
+    let cluster_distinct = MockKvCluster::new();
     let store_distinct = TableStore::new(unique_meta(false, false), ColId::new(1))?;
     let mut txn = begin(&cluster_distinct, SqlTxnCfg::new().optimistic()).await?;
     store_distinct.insert(&mut txn, &Handle::Int(1), &row_val(1, None, "n1"))?;
@@ -256,7 +256,7 @@ fn nulls_distinct_allows_repeats_while_nulls_not_distinct_rejects() -> TestResul
     txn.commit().await?;
     verify_all_indexes(&cluster_distinct, &store_distinct).await?;
 
-    let cluster_nnd = MockCluster::new();
+    let cluster_nnd = MockKvCluster::new();
     let store_nnd = TableStore::new(unique_meta(true, false), ColId::new(1))?;
     let mut txn_nnd = begin(&cluster_nnd, SqlTxnCfg::new().optimistic()).await?;
     store_nnd.insert(&mut txn_nnd, &Handle::Int(1), &row_val(1, None, "n1"))?;
@@ -284,7 +284,7 @@ fn nulls_distinct_allows_repeats_while_nulls_not_distinct_rejects() -> TestResul
 fn update_excludes_own_key_and_rejects_live_collision() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(unique_meta(false, true), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
 
@@ -321,7 +321,7 @@ fn update_excludes_own_key_and_rejects_live_collision() -> TestResult {
 fn remote_preemption_and_plain_put_overwrite_keep_existing_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let store = TableStore::new(unique_meta(false, false), ColId::new(1))?;
 
     let mut txn_a = begin(&cluster, SqlTxnCfg::new()).await?;
@@ -338,12 +338,12 @@ fn remote_preemption_and_plain_put_overwrite_keep_existing_semantics() -> TestRe
       .ok_or("remote commit must still reject concurrent unique insert")?;
     if !matches!(
       err,
-      Error::Kv(KvError::AlreadyExist) | Error::Serialization(_)
+      Error::Kv(KvErr::AlreadyExists) | Error::Serialization(_)
     ) {
       return Err(format!("concurrent_unique: unexpected error {err:?}").into());
     }
 
-    // Sequential remote duplicate still hits prewrite `Assertion::NotExist`.
+    // Sequential remote duplicate still hits conditional `WriteCond::IfAbsent`.
     let mut txn_c = begin(&cluster, SqlTxnCfg::new()).await?;
     store.insert(&mut txn_c, &Handle::Int(3), &row_val(3, Some("race"), "c"))?;
     let err_remote = txn_c

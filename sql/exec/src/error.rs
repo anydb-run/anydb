@@ -4,22 +4,21 @@ use core::result;
 use std::io;
 
 use anydb_base::{
-  Error as AnydbBaseError, MemReject, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
-  SQLSTATE_QUERY_CANCELED, SqlDiag, TimeoutKind,
+  Error as AnydbBaseError, MemReject, SQLSTATE_CARDINALITY_VIOLATION,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN,
+  SQLSTATE_UNIQUE_VIOLATION, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
+use anydb_kv_spi::KvErr;
 use anydb_store::{Error as AnyDbStoreError, TxnStateTag};
+use lz4_frame::Error as FrameError;
 use thiserror::Error;
 
-/// `cardinality_violation`.
-pub const SQLSTATE_CARDINALITY_VIOLATION: &str = "21000";
-/// `unique_violation`.
-pub const SQLSTATE_UNIQUE_VIOLATION: &str = "23505";
 /// `read_only_sql_transaction`.
 pub const SQLSTATE_READ_ONLY_TXN: &str = "25006";
-/// `undefined_column`.
-pub const SQLSTATE_UNDEFINED_COLUMN: &str = "42703";
 /// `windowing_error`.
 pub const SQLSTATE_WINDOWING_ERROR: &str = "42P20";
 
@@ -53,9 +52,9 @@ pub enum Error {
   #[error(transparent)]
   Store(Box<AnyDbStoreError>),
 
-  /// A TiKV client failure.
+  /// A storage KV failure.
   #[error(transparent)]
-  Kv(Box<anydb_kv::KvError>),
+  Kv(Box<KvErr>),
 
   /// A scalar expression failure.
   #[error(transparent)]
@@ -63,7 +62,7 @@ pub enum Error {
 
   /// A compression frame failure.
   #[error(transparent)]
-  Frame(Box<anydb_frame::Error>),
+  Frame(Box<FrameError>),
 
   /// An asynchronous file-system failure.
   #[error(transparent)]
@@ -265,10 +264,40 @@ impl From<CatalogError> for Error {
   }
 }
 
-impl From<anydb_kv::KvError> for Error {
-  fn from(error: anydb_kv::KvError) -> Self {
+impl From<KvErr> for Error {
+  fn from(error: KvErr) -> Self {
     Self::Kv(Box::new(error))
   }
+}
+
+const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
+  match err {
+    KvErr::Conflict | KvErr::KeyNotFound => SQLSTATE_SERIALIZATION_FAILURE,
+    KvErr::KeyLocked => SQLSTATE_LOCK_NOT_AVAILABLE,
+    KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
+    KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
+    KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
+    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) => SQLSTATE_IO_ERROR,
+    KvErr::Internal(_) => SQLSTATE_INTERNAL_ERROR,
+  }
+}
+
+const fn kv_err_timeout_kind(err: &KvErr) -> Option<TimeoutKind> {
+  match err {
+    KvErr::LockTimeout => Some(TimeoutKind::Lock),
+    _ => None,
+  }
+}
+
+const fn kv_err_is_retryable(err: &KvErr) -> bool {
+  matches!(
+    err,
+    KvErr::Conflict
+      | KvErr::KeyLocked
+      | KvErr::KeyNotFound
+      | KvErr::StaleEpoch { .. }
+      | KvErr::Unavailable(_)
+  )
 }
 
 impl From<anydb_expr::Error> for Error {
@@ -277,8 +306,8 @@ impl From<anydb_expr::Error> for Error {
   }
 }
 
-impl From<anydb_frame::Error> for Error {
-  fn from(error: anydb_frame::Error) -> Self {
+impl From<FrameError> for Error {
+  fn from(error: FrameError) -> Self {
     Self::Frame(Box::new(error))
   }
 }
@@ -308,7 +337,7 @@ impl Error {
       Self::Base(err) => err.sqlstate(),
       Self::Plan(err) => err.sqlstate(),
       Self::Store(err) => err.sqlstate(),
-      Self::Kv(err) => err.sqlstate(),
+      Self::Kv(err) => kv_err_sqlstate(err),
       Self::AutoId(err) => err.sqlstate(),
       Self::Expr(err) => err.sqlstate(),
       Self::SysView(err) => err.sqlstate,
@@ -377,10 +406,12 @@ impl Error {
         _ => None,
       },
       Self::Store(err) => err.timeout_kind(),
-      Self::Kv(err) => err.timeout_kind(),
+      Self::Kv(err) => kv_err_timeout_kind(err),
       Self::AutoId(err) => err.timeout_kind(),
       Self::Index(err) => match err.as_ref() {
-        IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err)) => err.timeout_kind(),
+        IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err)) => {
+          kv_err_timeout_kind(err)
+        }
         _ => None,
       },
       _ => None,
@@ -403,10 +434,12 @@ impl Error {
         _ => false,
       },
       Self::Store(err) => err.is_retryable(),
-      Self::Kv(err) => err.is_retryable(),
+      Self::Kv(err) => kv_err_is_retryable(err),
       Self::AutoId(err) => err.is_retryable(),
       Self::Index(err) => match err.as_ref() {
-        IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err)) => err.is_retryable(),
+        IndexError::Kv(err) | IndexError::Catalog(CatalogError::Kv(err)) => {
+          kv_err_is_retryable(err)
+        }
         _ => false,
       },
       _ => false,

@@ -3,7 +3,7 @@ use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{Error, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -38,7 +38,7 @@ fn squared_distance(left: &[f32], right: &[f32]) -> f64 {
     .sum()
 }
 
-async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error> {
+async fn flush_all(index: &mut KvHnswIndex<ScopedMemKvStore>) -> Result<(), Error> {
   while index.flush_delta(256, TimeoutBudget::empty()).await? != 0 {}
   Ok(())
 }
@@ -47,9 +47,8 @@ async fn flush_all(index: &mut KvHnswIndex<MockTiKvClient>) -> Result<(), Error>
 fn hnsw_recall_match_brute_force_and_honour_tombstone() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut seed = 7_u64;
     let dim = 12;
     let count = 240_u64;
@@ -110,9 +109,8 @@ fn hnsw_recall_match_brute_force_and_honour_tombstone() -> TestResult {
 fn hnsw_reject_dimension_mismatch_and_relink_update() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(42), VectorMetric::L2, 32)?;
     index
       .put_node(1, &[0.1, 0.2, 0.3, 0.4], &[], TimeoutBudget::empty())
@@ -160,9 +158,8 @@ fn hnsw_reject_dimension_mismatch_and_relink_update() -> TestResult {
 fn hnsw_tombstone_past_ef_returns_live_neighbor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(43), VectorMetric::L2, 32)?;
     for id in 0..30_u64 {
       let offset = id as f32 * 0.001;
@@ -195,9 +192,8 @@ fn hnsw_tombstone_past_ef_returns_live_neighbor() -> TestResult {
 fn cosine_zero_vector_does_not_poison_the_heap() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster, codec);
+    let cluster = MockKvCluster::new();
+    let kv = cluster.scoped_by_name("anydb")?;
     let mut index = KvHnswIndex::new(kv, spec(44), VectorMetric::Cosine, 32)?;
     for (id, vector) in [
       (1_u64, vec![0.0, 0.0, 0.0]),

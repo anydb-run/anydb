@@ -5,9 +5,9 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_expr::EvalEffect;
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use hio::chan::{AsyncRx, RecvErr, spsc};
+use hio_chan::{AsyncRx, RecvErr, spsc};
 
 use crate::{
   aggregate::{
@@ -19,6 +19,7 @@ use crate::{
   error::{Error, Result},
   eval::SysViewHostSpi,
   parallel::{
+    ParallelNoKv,
     bus::{
       JoinReplyRx, JoinReplyTx, ParallelClient, ParallelError, ParallelJob, ParallelReply,
       join_reply_channel, join_reply_tx,
@@ -107,7 +108,7 @@ impl ParallelAggRun {
   where
     D: anydb_sql_dialect::SqlDialect,
     P: SysViewHostSpi,
-    B: KvClient,
+    B: KvStore,
   {
     let peer_cnt = self.peer_li.len();
     if self.partition_li.len() != peer_cnt {
@@ -179,7 +180,7 @@ impl ParallelAggRun {
   where
     D: anydb_sql_dialect::SqlDialect,
     P: SysViewHostSpi,
-    B: KvClient,
+    B: KvStore,
   {
     if self.finished {
       return Ok(());
@@ -367,11 +368,10 @@ impl ParallelAggRun {
   where
     D: anydb_sql_dialect::SqlDialect,
     P: SysViewHostSpi,
-    B: KvClient,
+    B: KvStore,
   {
     merge_group_li(table, group_li)?;
-    if table.group_li.is_empty()
-      || (table.byte() <= work_mem && !ctx.mem_pressure().should_spill())
+    if table.group_li.is_empty() || (table.byte() <= work_mem && !ctx.mem_pressure().should_spill())
     {
       return Ok(());
     }
@@ -422,7 +422,7 @@ type LocalJobRx = AsyncRx<spsc::Seg<ParallelJob>>;
 
 /// Runs one aggregate job task on the worker core.
 pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: ParallelJob) {
-  let mut ctx = ExecContext::<PgDialect, NoSysView, TiKvClient>::new_in(TimeoutBudget::empty());
+  let mut ctx = ExecContext::<PgDialect, NoSysView, ParallelNoKv>::new_in(TimeoutBudget::empty());
   let mut job: Option<WorkerAggJob> = None;
   let mut next = Some(init);
   loop {
@@ -609,7 +609,7 @@ pub(crate) async fn run_agg_job(worker_idx: usize, mut rx: LocalJobRx, init: Par
 /// Spills the resident partial table into bounded encoded group batches.
 async fn maybe_spill_table(
   job: &mut WorkerAggJob,
-  ctx: &mut ExecContext<PgDialect, NoSysView, TiKvClient>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ParallelNoKv>,
 ) -> Result<()> {
   if job.table.byte() <= job.budget || job.table.group_li.is_empty() {
     return Ok(());
@@ -652,7 +652,7 @@ async fn maybe_spill_table(
 async fn flush_group_batch(
   manager: &mut SpillManager<SpillBackend>,
   batch: &mut GroupValueLi,
-  ctx: &mut ExecContext<PgDialect, NoSysView, TiKvClient>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ParallelNoKv>,
 ) -> Result<()> {
   let raw = encode_groups(batch)?;
   batch.clear();
@@ -671,7 +671,7 @@ async fn send_job_groups(
   job_id: u64,
   worker_idx: usize,
   job: &mut WorkerAggJob,
-  ctx: &mut ExecContext<PgDialect, NoSysView, TiKvClient>,
+  ctx: &mut ExecContext<PgDialect, NoSysView, ParallelNoKv>,
 ) -> Result<()> {
   let has_spill = job.spill.is_some();
   let limit_byte = (job.budget.max(1) / 4).max(1);

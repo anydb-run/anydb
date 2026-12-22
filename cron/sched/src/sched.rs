@@ -2,11 +2,10 @@
 
 use std::cell::Cell;
 
-use anydb_cron_spi::{
-  CronAction, CronExpr, CronResult, CronRunRecord, CronRunStatus, CronStore, CronTarget,
-};
-use anydb_kv_spi::HlcTs;
+use anydb_cron_spi::{CronAction, CronResult, CronRunRecord, CronRunStatus, CronStore, CronTarget};
 use anydb_worker_spi::{ErrorRecord, ErrorSink};
+use cron_tick::CronExpr;
+use hlc_clock::HlcTs;
 
 /// Summary counters returned by one [`ShardCronSched::tick`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

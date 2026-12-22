@@ -3,11 +3,12 @@
 use std::panic::panic_any;
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
+use anydb_engine_spi::PluginVolatility;
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, PgAbiHost,
   ffi::{ffi_guard, ffi_guard_with},
 };
-use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry, PluginVolatility};
+use anydb_plugin_spi::{LocalPluginCallCtx, PluginRegistry};
 
 #[test]
 fn guard_returns_inner_value() {

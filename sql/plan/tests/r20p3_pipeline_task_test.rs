@@ -9,7 +9,7 @@ use anydb_plan::{
   AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, PlanId, PlanIr, PlanNode, ProjectItem,
   ScanNode, Slot, SortKey, StmtKind, SubqueryKind, SubqueryRef,
   ir::CtePlan,
-  opt::{LocalExec, OptimizerPipeline, SplitterCtx, TiKvExec, TiKvPushdownSplitter, expr_eq},
+  opt::{LocalExec, OptimizerPipeline, SplitterCtx, ScanPushdown, PushdownSplitter, expr_eq},
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_ir::{JoinKind, NullOrder, SortDir};
@@ -179,10 +179,10 @@ fn single_table_pipeline_runs_factor_or_and_predicate_pushdown() -> TestResult {
 
   // After OR factoring + predicate pushdown, the scan feeds a Selection
   // inside the TiKV DAG instead of keeping a Filter above Project locally.
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3))
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3))
     .split(plan.root())?;
-  assert!(split.has_exec(|op| matches!(op, TiKvExec::Selection { .. })));
-  assert!(split.has_exec(|op| matches!(op, TiKvExec::Projection { .. })));
+  assert!(split.has_exec(|op| matches!(op, ScanPushdown::Selection { .. })));
+  assert!(split.has_exec(|op| matches!(op, ScanPushdown::Projection { .. })));
   assert!(!split.has_local(|op| matches!(op, LocalExec::LocalFilter { .. })));
   Ok(())
 }
@@ -296,9 +296,9 @@ fn task_attach_handles_having_sort_topn_and_project_filter() -> TestResult {
     pred: having_pred,
   })?;
   agg_plan.root = having_filter;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(agg_plan.as_ref(), default_ctx(2))
+  let split = PushdownSplitter::<PgDialect>::new(agg_plan.as_ref(), default_ctx(2))
     .split(agg_plan.root())?;
-  assert!(split.has_exec(|op| matches!(op, TiKvExec::PartialAgg { .. })));
+  assert!(split.has_exec(|op| matches!(op, ScanPushdown::PartialAgg { .. })));
   assert!(split.has_local(|op| matches!(op, LocalExec::FinalAgg)));
   assert!(split.has_local(|op| matches!(op, LocalExec::LocalFilter { .. })));
 
@@ -326,10 +326,10 @@ fn task_attach_handles_having_sort_topn_and_project_filter() -> TestResult {
     ties: None,
   })?;
   topn_plan.root = limit;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(topn_plan.as_ref(), default_ctx(2))
+  let split = PushdownSplitter::<PgDialect>::new(topn_plan.as_ref(), default_ctx(2))
     .split(topn_plan.root())?;
-  assert!(split.has_exec(|op| matches!(op, TiKvExec::Selection { .. })));
-  assert!(split.has_exec(|op| matches!(op, TiKvExec::TopN { k: 5, .. })));
+  assert!(split.has_exec(|op| matches!(op, ScanPushdown::Selection { .. })));
+  assert!(split.has_exec(|op| matches!(op, ScanPushdown::TopN { k: 5, .. })));
 
   // 3. Limit -> Filter -> Sort -> Scan blocks TopN while keeping Selection.
   let mut blocked_plan = PlanIr::new();
@@ -355,10 +355,10 @@ fn task_attach_handles_having_sort_topn_and_project_filter() -> TestResult {
     ties: None,
   })?;
   blocked_plan.root = limit;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(blocked_plan.as_ref(), default_ctx(2))
+  let split = PushdownSplitter::<PgDialect>::new(blocked_plan.as_ref(), default_ctx(2))
     .split(blocked_plan.root())?;
-  assert!(split.has_exec(|op| matches!(op, TiKvExec::Selection { .. })));
-  assert!(!split.has_exec(|op| matches!(op, TiKvExec::TopN { .. })));
+  assert!(split.has_exec(|op| matches!(op, ScanPushdown::Selection { .. })));
+  assert!(!split.has_exec(|op| matches!(op, ScanPushdown::TopN { .. })));
   assert!(split.has_local(|op| matches!(op, LocalExec::Sort)));
 
   Ok(())
@@ -418,7 +418,7 @@ fn split_all_leaves_discovers_subquery_and_isolates_shared_cte() -> TestResult {
   })?;
   plan.root = root;
 
-  let leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(2))
+  let leaf_li = PushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(2))
     .split_all_leaves(plan.root())?;
   assert_eq!(leaf_li.len(), 2, "expected shared CTE scan + subquery scan");
 
@@ -429,7 +429,7 @@ fn split_all_leaves_discovers_subquery_and_isolates_shared_cte() -> TestResult {
   assert!(
     !cte_leaf
       .plan
-      .has_exec(|op| matches!(op, TiKvExec::Selection { .. } | TiKvExec::Limit { .. })),
+      .has_exec(|op| matches!(op, ScanPushdown::Selection { .. } | ScanPushdown::Limit { .. })),
     "consumer Filter/Limit must not leak into shared CTE scan"
   );
 
@@ -440,7 +440,7 @@ fn split_all_leaves_discovers_subquery_and_isolates_shared_cte() -> TestResult {
   assert!(
     sub_leaf
       .plan
-      .has_exec(|op| matches!(op, TiKvExec::PartialAgg { .. })),
+      .has_exec(|op| matches!(op, ScanPushdown::PartialAgg { .. })),
     "expected PartialAgg pushed on IN subquery scan"
   );
 
@@ -513,12 +513,12 @@ fn pushed_limit_sort_under_outer_limit_keeps_topn_pushdown() -> TestResult {
   })?;
 
   let _ = OptimizerPipeline::optimize_logical(&mut plan, EvalPolicy::default());
-  let pushed = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3))
+  let pushed = PushdownSplitter::<PgDialect>::new(plan.as_ref(), default_ctx(3))
     .split(plan.root())?;
   assert!(
     pushed
-      .has_exec(|op| matches!(op, TiKvExec::TopN { k: 10, .. })),
-    "expected TiKvExec::TopN(10) after push_limit_down, got {:?}",
+      .has_exec(|op| matches!(op, ScanPushdown::TopN { k: 10, .. })),
+    "expected ScanPushdown::TopN(10) after push_limit_down, got {:?}",
     pushed.exec_li
   );
   assert_eq!(pushed.paging_size, 0, "TopN pushdown must disable paging");
@@ -549,10 +549,10 @@ fn pushed_limit_sort_under_outer_limit_keeps_topn_pushdown() -> TestResult {
     offset: None,
     ties: None,
   })?;
-  let b_pushed = TiKvPushdownSplitter::<PgDialect>::new(blocked.as_ref(), default_ctx(2))
+  let b_pushed = PushdownSplitter::<PgDialect>::new(blocked.as_ref(), default_ctx(2))
     .split(blocked.root())?;
   assert!(
-    !b_pushed.has_exec(|op| matches!(op, TiKvExec::TopN { .. } | TiKvExec::Limit { .. })),
+    !b_pushed.has_exec(|op| matches!(op, ScanPushdown::TopN { .. } | ScanPushdown::Limit { .. })),
     "Limit above RootTask filter must not push down, got {:?}",
     b_pushed.exec_li
   );

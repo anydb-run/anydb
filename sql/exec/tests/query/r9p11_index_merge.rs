@@ -1,153 +1,29 @@
 //! r9p11: empty IndexMerge branches are pruned instead of becoming full scans.
 
-use core::num::NonZeroU32;
 use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, IndexId, KeyBound, KeyRange, OrgId, OwnedDatum, RoleId, SchemaId,
-  SqlType, TableId, TierPolicy, TimeoutBudget, strinc,
+  ColId, IndexId, KeyBound, KeyRange, OwnedDatum, SqlType, TierPolicy, TimeoutBudget, strinc,
 };
-use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta,
-  ReplicaIdentity, TableMeta,
-};
-use anydb_exec::{
-  DataRow, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, ScanExec, TableScanExec,
-  compile_rc_as,
-};
+use anydb_catalog::TableMeta;
+use anydb_exec::{ExecContext, compile_rc_as};
 use anydb_expr::{BinaryOp, ExprNode};
-use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_index::Handle;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_plan::{
-  ExprTy, IndexMergeBranch, IndexMergePlan, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
-  StatsCatalog, TableSnapshot,
-  opt::{ByteHistogram, ColumnStat, OptimizerPipeline, TableStat},
+  IndexMergeBranch, IndexMergePlan, OutputCol, PlanId, PlanIr, PlanNode, ScanNode, TableSnapshot,
+  opt::OptimizerPipeline,
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use hio::{MockRuntime, sync::Mutex};
+use anydb_store::{SqlTxn, TableStore};
+use hio::MockRuntime;
+use hio_sync::Mutex;
+
+use crate::index_merge::{
+  StoreLeaf, begin, collect_rows, int, selective_stats, table_meta, text, ty,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
-
-fn int(value: i64) -> OwnedDatum {
-  OwnedDatum::Int8(value)
-}
-
-fn text(value: &str) -> OwnedDatum {
-  OwnedDatum::Text(value.into())
-}
-
-fn ty(sql_type: SqlType) -> ExprTy {
-  ExprTy {
-    sql_type,
-    nullable: true,
-  }
-}
-
-fn table_meta() -> TableMeta {
-  TableMeta {
-    org_id: OrgId::new(1),
-    db_id: DatabaseId::new(2),
-    schema_id: SchemaId::new(3),
-    table_id: TableId::new(40),
-    name: "items".into(),
-    pg_oid: FIRST_USER_OID,
-    phys_table_id: 4096,
-    temporary: false,
-    unlogged: false,
-    replica_identity: ReplicaIdentity::Default,
-    replica_identity_index_id: None,
-    relallfrozen: 0,
-    table_version: 1,
-    identity_col: None,
-    column_li: vec![
-      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
-      ColumnMeta::new(ColId::new(2), "a", SqlType::Int8),
-      ColumnMeta::new(ColId::new(3), "b", SqlType::Int8),
-      ColumnMeta::new(ColId::new(4), "tag", SqlType::Text),
-    ],
-    constraint_li: vec![ConstraintMeta {
-      pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero oid"),
-      name: "items_pkey".into(),
-      kind: ConstraintKind::PrimaryKey,
-      col_li: vec![ColId::new(1)],
-      conenforced: true,
-      conperiod: false,
-      convalidated: true,
-      expr_raw: None,
-    }],
-    foreign_key_li: Vec::new(),
-    index_li: vec![
-      IndexMeta::new(
-        IndexId::new(101),
-        "idx_items_a",
-        FIRST_USER_OID + 2,
-        vec![ColId::new(2)],
-      ),
-      IndexMeta::new(
-        IndexId::new(102),
-        "idx_items_b",
-        FIRST_USER_OID + 3,
-        vec![ColId::new(3)],
-      ),
-    ],
-    tier_policy: TierPolicy::HOT_ONLY,
-    rls: false,
-    force_rls: false,
-    owner: RoleId::new(1),
-  }
-}
-
-fn b_byte_histogram() -> ByteHistogram {
-  let samples: Vec<Vec<u8>> = (0..100_i64)
-    .map(|i| {
-      let mut buf = IndexKeyBuf::new();
-      let _ = encode_key_col_into(Datum::Int8(i * 100), &mut buf);
-      buf.to_vec()
-    })
-    .collect();
-  ByteHistogram::equi_height(samples, 20)
-}
-
-fn selective_stats(table_id: TableId) -> StatsCatalog {
-  let mut stats = StatsCatalog::new();
-  let col_stat = |ndv: u64, correlation: f64, byte_histogram: Option<ByteHistogram>| ColumnStat {
-    kind: SqlType::Int8,
-    numeric_prec: None,
-    numeric_scale: None,
-    ndv,
-    null_frac: 0.0,
-    histogram: None,
-    byte_histogram,
-    top_n: None,
-    correlation,
-    sketch: None,
-  };
-  stats.insert(
-    table_id,
-    TableStat {
-      row_cnt: 100_000,
-      col_li: vec![
-        col_stat(100_000, 1.0, None),
-        col_stat(1_000, 0.0, None),
-        col_stat(1_000, 0.0, Some(b_byte_histogram())),
-        ColumnStat {
-          kind: SqlType::Text,
-          numeric_prec: None,
-          numeric_scale: None,
-          ndv: 10,
-          null_frac: 0.0,
-          histogram: None,
-          byte_histogram: None,
-          top_n: None,
-          correlation: 0.0,
-          sketch: None,
-        },
-      ],
-    },
-  );
-  stats
-}
 
 fn output_col_li() -> Vec<OutputCol> {
   vec![
@@ -188,48 +64,6 @@ fn output_col_li() -> Vec<OutputCol> {
       hidden: false,
     },
   ]
-}
-
-async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
-  let codec = cluster.codec("anydb")?;
-  let mut txn = SqlTxn::begin(
-    MockTiKvClient::new(cluster.clone(), codec),
-    SqlTxnCfg::new(),
-  )
-  .await?;
-  txn.set_write_xid(FIRST_NORMAL_TXID)?;
-  Ok(txn)
-}
-
-struct StoreLeaf {
-  meta: TableMeta,
-  txn: Rc<Mutex<SqlTxn<MockTiKvClient>>>,
-}
-
-impl LeafBuilder<MockTiKvClient> for StoreLeaf {
-  fn build_leaf(
-    &mut self,
-    plan: &PlanRef<'_>,
-    id: PlanId,
-  ) -> ExecResult<Option<Box<PhysExec<MockTiKvClient>>>> {
-    let Some(PlanNode::Scan(scan)) = plan.node(id) else {
-      return Ok(None);
-    };
-    let projection: Vec<ColId> = plan
-      .col_ref_li
-      .get(scan.col_li.start as usize..scan.col_li.end as usize)
-      .unwrap_or(&[])
-      .to_vec();
-    let out_ty: Vec<SqlType> = projection
-      .iter()
-      .map(|cid| self.meta.column(*cid).map_or(SqlType::Int8, |c| c.pg_type))
-      .collect();
-    let store = TableStore::new(self.meta.clone(), ColId::new(1))?;
-    let exec = TableScanExec::new(store, Rc::clone(&self.txn), projection, out_ty);
-    Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
-      exec,
-    ))))))
-  }
 }
 
 /// Builds `(a > 10 AND a < 5) OR id = 1`.
@@ -317,18 +151,7 @@ fn build_merged_scan_plan(meta: &TableMeta, merge: IndexMergePlan) -> TestResult
   Ok(plan)
 }
 
-async fn collect_rows(
-  exec: &mut PhysExec<MockTiKvClient>,
-  ctx: &mut ExecContext<PgDialect, NoSysView, MockTiKvClient>,
-) -> ExecResult<Vec<DataRow>> {
-  let mut out = Vec::new();
-  while let Some(chunk) = exec.next_chunk(ctx).await? {
-    out.extend(chunk.row_iter());
-  }
-  Ok(out)
-}
-
-async fn seed_rows(store: &TableStore, txn: &mut SqlTxn<MockTiKvClient>) -> TestResult {
+async fn seed_rows(store: &TableStore, txn: &mut SqlTxn<ScopedMemKvStore>) -> TestResult {
   for (id, a, b, tag) in [
     (1_i64, 1_i64, 10_i64, "pk_hit"),
     (2, 100, 2, "a_hi"),
@@ -359,7 +182,7 @@ fn pk_point_range(id: i64) -> KeyRange {
 fn r9p11_contradictory_secondary_arm_is_pruned_before_execution() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut seed_txn = begin(&cluster).await?;
@@ -382,9 +205,9 @@ fn r9p11_contradictory_secondary_arm_is_pruned_before_execution() -> TestResult 
       meta,
       txn: read_txn,
     }));
-    let mut exec = compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(Rc::new(plan), leaf)?;
+    let mut exec = compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(Rc::new(plan), leaf)?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = collect_rows(&mut exec, &mut ctx).await?;
     let ids: Vec<OwnedDatum> = rows.iter().map(|row| row[0].clone()).collect();
     assert_eq!(ids, vec![int(1)]);
@@ -396,7 +219,7 @@ fn r9p11_contradictory_secondary_arm_is_pruned_before_execution() -> TestResult 
 fn r9p11_empty_branch_range_scans_nothing_while_explicit_all_scans_table() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = table_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut seed_txn = begin(&cluster).await?;
@@ -430,12 +253,12 @@ fn r9p11_empty_branch_range_scans_nothing_while_explicit_all_scans_table() -> Te
       meta: meta.clone(),
       txn: Rc::clone(&read_txn),
     }));
-    let mut pruned_exec = compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(
+    let mut pruned_exec = compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(
       Rc::new(build_merged_scan_plan(&meta, pruned_merge)?),
       Rc::clone(&leaf),
     )?;
     let mut ctx =
-      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+      ExecContext::<PgDialect, NoSysView, ScopedMemKvStore>::new_in(TimeoutBudget::empty());
     let rows = collect_rows(&mut pruned_exec, &mut ctx).await?;
     let ids: Vec<OwnedDatum> = rows.iter().map(|row| row[0].clone()).collect();
     assert_eq!(ids, vec![int(1)]);
@@ -453,7 +276,7 @@ fn r9p11_empty_branch_range_scans_nothing_while_explicit_all_scans_table() -> Te
       estimated_row_cnt: 4.0,
       estimated_cost: 4.0,
     };
-    let mut full_exec = compile_rc_as::<PgDialect, NoSysView, MockTiKvClient, _>(
+    let mut full_exec = compile_rc_as::<PgDialect, NoSysView, ScopedMemKvStore, _>(
       Rc::new(build_merged_scan_plan(&meta, full_merge)?),
       leaf,
     )?;

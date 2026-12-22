@@ -4,9 +4,12 @@
 use std::borrow::Cow;
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
+use anydb_engine_spi::{
+  PluginFuncDef, PluginHost, PluginOpDef, PluginScope, Result as PluginResult,
+};
 use anydb_plugin_spi::{
-  ExtName, InstallExtOpt, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
-  PluginManifest, PluginOpDef, PluginRegistry, PluginScope, PluginSpec, Result as PluginResult,
+  ExtName, InstallExtOpt, PgPlugin, PluginGucDef, PluginIndexAmDef, PluginManifest, PluginRegistry,
+  PluginSpec,
 };
 
 fn identity(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> PluginResult<OwnedDatum> {

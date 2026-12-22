@@ -10,13 +10,14 @@ use std::{
   net::{Ipv4Addr, TcpListener as StdListener, TcpStream as StdStream},
 };
 
-use anydb::{EmbedSqlSession, Error as EngineError};
-use anydb_base::TimeoutBudget;
-use anydb_kv::KvClient;
-use anydb_pg_err::PgDiag;
+use anydb_base::{PgDiag, TimeoutBudget};
+use anydb_kv_spi::KvStore;
+use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_runtime::Error as EngineError;
 use anydb_tuple::encode_i64;
-use hio::{MockRuntime, current_net_core, sync::AbortSource, tcp::TcpStream};
+use hio::{MockRuntime, current_net_core, tcp::TcpStream};
+use hio_sync::AbortSource;
 
 /// Small deterministic xorshift64 generator used by the chaos and soak tests.
 ///
@@ -148,7 +149,10 @@ pub fn loopback_pair() -> Result<LoopbackPair, VerifyError> {
 /// # Errors
 ///
 /// Returns the PostgreSQL diagnostic of the statement.
-pub async fn exec_sql<B: KvClient>(session: &mut EmbedSqlSession<B>, text: &str) -> TestResult {
+pub async fn exec_sql<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  text: &str,
+) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(text, TimeoutBudget::empty(), &abort.token())

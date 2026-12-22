@@ -24,7 +24,7 @@ pub(super) fn scalar_agg_row_byte(row: Option<&Vec<OwnedDatum>>) -> usize {
 }
 
 /// Resident bytes held by a scalar aggregate result map.
-pub(super) fn scalar_agg_result_map_byte<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> usize {
+pub(super) fn scalar_agg_result_map_byte<B: KvStore>(agg: &DecorrelatedScalarAgg<B>) -> usize {
   if let Some(map) = &agg.result_map {
     map.iter().fold(0usize, |used, (key, value)| {
       used
@@ -43,7 +43,7 @@ pub(super) fn scalar_agg_result_map_byte<B: KvClient>(agg: &DecorrelatedScalarAg
 }
 
 /// Resident bytes held by every scalar aggregate result map in a plan list.
-pub(super) fn scalar_agg_total_result_byte<B: KvClient>(
+pub(super) fn scalar_agg_total_result_byte<B: KvStore>(
   plan_li: &[CorrelatedSubqueryPlan<B>],
 ) -> usize {
   plan_li.iter().fold(0usize, |used, plan| {
@@ -74,7 +74,7 @@ enum ScalarAggInitState {
   Filtered,
 }
 
-pub(super) fn scalar_agg_map_contains<B: KvClient>(
+pub(super) fn scalar_agg_map_contains<B: KvStore>(
   agg: &DecorrelatedScalarAgg<B>,
   key: &[u8],
 ) -> bool {
@@ -86,11 +86,11 @@ pub(super) fn scalar_agg_map_contains<B: KvClient>(
 }
 
 /// Whether the scalar aggregate already cached every inner group.
-pub(super) fn scalar_agg_full_done<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
+pub(super) fn scalar_agg_full_done<B: KvStore>(agg: &DecorrelatedScalarAgg<B>) -> bool {
   scalar_agg_map_contains(agg, SCALAR_AGG_SCAN_KEY)
 }
 
-fn scalar_agg_init_state<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> ScalarAggInitState {
+fn scalar_agg_init_state<B: KvStore>(agg: &DecorrelatedScalarAgg<B>) -> ScalarAggInitState {
   if agg.result_map.is_none() && agg.result_agg_map.is_none() {
     ScalarAggInitState::Uninit
   } else if scalar_agg_full_done(agg) {
@@ -102,7 +102,7 @@ fn scalar_agg_init_state<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> ScalarA
   }
 }
 
-fn insert_scalar_agg_sentinel<B: KvClient>(
+fn insert_scalar_agg_sentinel<B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   bytes: &'static [u8],
 ) -> usize {
@@ -121,7 +121,7 @@ fn insert_scalar_agg_sentinel<B: KvClient>(
   }
 }
 
-fn install_full_scalar_agg<B: KvClient>(
+fn install_full_scalar_agg<B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   finalized: ScalarAggFinalized,
 ) -> usize {
@@ -161,7 +161,7 @@ fn install_full_scalar_agg<B: KvClient>(
 type ResultKeyByteMap<'a> = HashMap<&'a [u8], usize>;
 
 /// Bytes required to commit finalized results plus empty entries for misses.
-fn filtered_commit_byte<B: KvClient>(
+fn filtered_commit_byte<B: KvStore>(
   agg: &DecorrelatedScalarAgg<B>,
   finalized: &ScalarAggFinalized,
   batch_li: &[ScalarAggKey],
@@ -192,7 +192,7 @@ fn filtered_commit_byte<B: KvClient>(
   })
 }
 
-fn commit_filtered_scalar_agg<B: KvClient>(
+fn commit_filtered_scalar_agg<B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   batch_li: &[ScalarAggKey],
   finalized: ScalarAggFinalized,
@@ -246,7 +246,7 @@ fn commit_filtered_scalar_agg<B: KvClient>(
 
 /// Releases cached filtered scalar aggregate results after their outer rows
 /// have been consumed, retaining only the mode sentinel.
-pub(super) fn release_filtered_scalar_agg<B: KvClient>(agg: &mut DecorrelatedScalarAgg<B>) {
+pub(super) fn release_filtered_scalar_agg<B: KvStore>(agg: &mut DecorrelatedScalarAgg<B>) {
   if !matches!(scalar_agg_init_state(agg), ScalarAggInitState::Filtered) {
     return;
   }
@@ -259,7 +259,7 @@ pub(super) fn release_filtered_scalar_agg<B: KvClient>(agg: &mut DecorrelatedSca
   }
 }
 
-async fn run_filtered_batch_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn run_filtered_batch_li<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   missing_li: Vec<ScalarAggKey>,
   budget: usize,
@@ -308,7 +308,7 @@ async fn run_filtered_batch_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(added_byte)
 }
 
-async fn run_filtered_borrowed<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn run_filtered_borrowed<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   needed: &[&[u8]],
   budget: usize,
@@ -358,7 +358,7 @@ impl<'a, 'b> ScalarAggNeeded<'a, 'b> {
     }
   }
 
-  fn all_contained<B: KvClient>(&self, agg: &DecorrelatedScalarAgg<B>) -> bool {
+  fn all_contained<B: KvStore>(&self, agg: &DecorrelatedScalarAgg<B>) -> bool {
     match self {
       Self::Owned(keys) => keys
         .iter()
@@ -369,7 +369,7 @@ impl<'a, 'b> ScalarAggNeeded<'a, 'b> {
     }
   }
 
-  async fn run<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  async fn run<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
     self,
     agg: &mut DecorrelatedScalarAgg<B>,
     budget: usize,
@@ -382,7 +382,7 @@ impl<'a, 'b> ScalarAggNeeded<'a, 'b> {
   }
 }
 
-async fn ensure_scalar_agg_needed<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+async fn ensure_scalar_agg_needed<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   agg: &mut DecorrelatedScalarAgg<B>,
   needed: ScalarAggNeeded<'_, '_>,
   all_outer_known: bool,
@@ -443,7 +443,7 @@ async fn ensure_scalar_agg_needed<D: SqlDialect, P: SysViewHostSpi, B: KvClient>
 pub(super) async fn ensure_decorrelated_scalar_agg_keys<
   D: SqlDialect,
   P: SysViewHostSpi,
-  B: KvClient,
+  B: KvStore,
 >(
   agg: &mut DecorrelatedScalarAgg<B>,
   needed: &[&[u8]],
@@ -468,7 +468,7 @@ pub(super) async fn ensure_decorrelated_scalar_agg_keys<
 pub(super) async fn ensure_decorrelated_scalar_agg_keys_owned<
   D: SqlDialect,
   P: SysViewHostSpi,
-  B: KvClient,
+  B: KvStore,
 >(
   agg: &mut DecorrelatedScalarAgg<B>,
   needed: Vec<ScalarAggKey>,

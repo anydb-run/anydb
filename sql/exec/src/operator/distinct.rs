@@ -16,7 +16,7 @@ const DISTINCT_SPILL_BATCH_ROW_CNT: usize = 256;
 ///
 /// The operator's own budget, the executor `work_mem` and the configured
 /// spill threshold all apply; the smallest non-zero value wins.
-pub(crate) fn effective_work_mem<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+pub(crate) fn effective_work_mem<D: SqlDialect, P: SysViewHostSpi, B: KvStore>(
   work_mem: usize,
   ctx: &ExecContext<D, P, B>,
 ) -> usize {
@@ -35,7 +35,7 @@ fn distinct_partition(key: &[u8]) -> usize {
 /// Once the resident key set would cross `work_mem`, the operator partitions
 /// both the already seen keys and every later row by key hash, then dedups one
 /// partition at a time with streaming readers.
-pub struct DistinctExec<B: KvClient = TiKvClient> {
+pub struct DistinctExec<B: KvStore> {
   out_ty: Vec<SqlType>,
   input: Box<PhysExec<B>>,
   key_col_li: Vec<usize>,
@@ -68,7 +68,7 @@ pub struct DistinctExec<B: KvClient = TiKvClient> {
   part_reader_cursor: usize,
 }
 
-impl<B: KvClient> DistinctExec<B> {
+impl<B: KvStore> DistinctExec<B> {
   /// Creates the operator.
   pub fn new(input: Box<PhysExec<B>>, out_ty: Vec<SqlType>, key_col_li: Vec<usize>) -> Self {
     Self {
@@ -443,7 +443,7 @@ impl<B: KvClient> DistinctExec<B> {
   }
 }
 
-impl<B: KvClient> ExecutorMeta for DistinctExec<B> {
+impl<B: KvStore> ExecutorMeta for DistinctExec<B> {
   fn name(&self) -> &'static str {
     "Distinct"
   }

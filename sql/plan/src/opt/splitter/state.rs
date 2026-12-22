@@ -156,7 +156,6 @@ pub(crate) struct CopTask {
   pub(crate) scan: ScanPick,
   pub(crate) scan_id: PlanId,
   pub(crate) key_slot: Option<u32>,
-  pub(crate) scan_col_cnt: u32,
   pub(crate) tier_policy: Option<TierPolicy>,
   /// Conjunctive filters below the shape-changing boundary.
   pub(crate) filter_li: Vec<ExprId>,
@@ -197,7 +196,6 @@ pub(crate) struct RootTask {
   /// Scan metadata retained for barrier/local-only pipelines.
   pub(crate) scan: ScanPick,
   pub(crate) scan_id: Option<PlanId>,
-  pub(crate) scan_col_cnt: u32,
   pub(crate) tier_policy: Option<TierPolicy>,
   pub(crate) has_join: bool,
   pub(crate) unsupported: bool,

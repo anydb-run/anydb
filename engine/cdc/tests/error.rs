@@ -2,11 +2,12 @@
 
 use anydb_base::{
   EngineKind, Error as BaseError, KeyspaceSlot, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_PROTOCOL_VIOLATION,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE, TimeoutKind, Tso,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SERIALIZATION_FAILURE,
+  SQLSTATE_UNIQUE_VIOLATION, TimeoutKind, Tso,
 };
 use anydb_cdc::Error;
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 use hio_mesh::MeshError;
 
 #[test]
@@ -29,14 +30,29 @@ fn a_full_mesh_ring_is_retryable_backpressure() {
 
 #[test]
 fn kv_and_base_failure_keeps_its_classification() {
-  let conflict = Error::Kv(KvError::Conflict);
+  let conflict = Error::Kv(KvErr::Conflict);
   assert_eq!(conflict.sqlstate(), SQLSTATE_SERIALIZATION_FAILURE);
   assert!(conflict.is_retryable());
   assert!(matches!(BaseError::from(conflict), BaseError::Conflict));
 
+  let locked = Error::Kv(KvErr::KeyLocked);
+  assert_eq!(locked.sqlstate(), SQLSTATE_LOCK_NOT_AVAILABLE);
+  assert!(locked.is_retryable());
+
+  let not_found = Error::Kv(KvErr::KeyNotFound);
+  assert_eq!(not_found.sqlstate(), SQLSTATE_SERIALIZATION_FAILURE);
+  assert!(not_found.is_retryable());
+
+  let exists = Error::Kv(KvErr::AlreadyExists);
+  assert_eq!(exists.sqlstate(), SQLSTATE_UNIQUE_VIOLATION);
+  assert!(!exists.is_retryable());
+
+  let lock_timeout = Error::Kv(KvErr::LockTimeout);
+  assert_eq!(lock_timeout.timeout_kind(), Some(TimeoutKind::Lock));
+  assert!(!lock_timeout.is_retryable());
+
   let timeout = Error::Base(BaseError::Timeout(TimeoutKind::Statement));
   assert_eq!(timeout.sqlstate(), SQLSTATE_QUERY_CANCELED);
-  // An expired deadline must not be replayed automatically.
   assert!(!timeout.is_retryable());
   assert_eq!(timeout.timeout_kind(), Some(TimeoutKind::Statement));
   assert!(matches!(

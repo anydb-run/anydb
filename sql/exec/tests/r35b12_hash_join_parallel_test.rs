@@ -13,10 +13,10 @@ use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataChunk, ExecContext, HashJoinExec, JoinKind, RemoteJoinConfig, ScalarExpr,
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_sql_dialect::{NoSysView, PgDialect};
 
-type TestCtx = ExecContext<PgDialect, NoSysView, MockTiKvClient>;
+type TestCtx = ExecContext<PgDialect, NoSysView, ScopedMemKvStore>;
 
 fn test_row(key: i64, value: i64) -> Vec<OwnedDatum> {
   vec![OwnedDatum::Int8(key), OwnedDatum::Int8(value)]
@@ -49,7 +49,7 @@ fn broadcast_full_grace_marks_global_matched_bits() -> StdResult<(), Box<dyn Std
       build_out_col_li: None,
       suppress_unmatched_build: true,
     };
-    let mut join = HashJoinExec::<MockTiKvClient>::remote_new(config);
+    let mut join = HashJoinExec::<ScopedMemKvStore>::remote_new(config);
     join.remote_begin()?;
     let build = DataChunk::from_owned_row_li(
       vec![SqlType::Int8, SqlType::Int8],

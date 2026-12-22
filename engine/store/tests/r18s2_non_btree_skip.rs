@@ -5,7 +5,7 @@ use std::error::Error as StdError;
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, TableMeta};
 use anydb_index::{Handle, index_range};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_store::{SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
@@ -51,7 +51,7 @@ fn multi_kind_meta() -> TableMeta {
 fn non_btree_indexes_emit_zero_btree_keys_on_dml() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let meta = multi_kind_meta();
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
