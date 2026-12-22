@@ -1383,13 +1383,15 @@ dependencies = [
  "anydb_mock_obj",
  "crc32fast",
  "hio",
- "ihash",
  "thiserror",
 ]
 
 [[package]]
 name = "anydb_spi_tenant"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
 
 [[package]]
 name = "anydb_spi_worker"

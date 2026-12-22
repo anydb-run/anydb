@@ -51,13 +51,13 @@ impl EngineAdapterSpi for PgAdapter {
     {
       Ok(())
     } else {
-      Err(SpiError::InvalidResourceName(name.to_owned()))
+      Err(SpiError::InvalidResourceName(name.into()))
     }
   }
 
   fn parse_config(bytes: &[u8]) -> SpiResult<Vec<u8>> {
     if bytes.is_empty() {
-      return Err(SpiError::InvalidConfig("empty pg config".to_owned()));
+      return Err(SpiError::InvalidConfig("empty pg config".into()));
     }
     Ok(bytes.to_vec())
   }
@@ -97,13 +97,13 @@ impl EngineAdapterSpi for S3Adapter {
     {
       Ok(())
     } else {
-      Err(SpiError::InvalidResourceName(name.to_owned()))
+      Err(SpiError::InvalidResourceName(name.into()))
     }
   }
 
   fn parse_config(bytes: &[u8]) -> SpiResult<Vec<u8>> {
     if bytes.is_empty() {
-      return Err(SpiError::InvalidConfig("empty s3 config".to_owned()));
+      return Err(SpiError::InvalidConfig("empty s3 config".into()));
     }
     Ok(bytes.to_vec())
   }

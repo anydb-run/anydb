@@ -83,7 +83,7 @@ impl EngineAdapterSpi for TestAdapter {
 
   fn validate_resource_name(name: &str) -> anydb_spi_tenant::Result<()> {
     if name.is_empty() {
-      Err(Error::InvalidResourceName(name.to_owned()))
+      Err(Error::InvalidResourceName(name.into()))
     } else {
       Ok(())
     }
@@ -91,7 +91,7 @@ impl EngineAdapterSpi for TestAdapter {
 
   fn parse_config(bytes: &[u8]) -> anydb_spi_tenant::Result<Vec<u8>> {
     if bytes.is_empty() {
-      Err(Error::InvalidConfig("empty".to_owned()))
+      Err(Error::InvalidConfig("empty".into()))
     } else {
       Ok(bytes.to_vec())
     }

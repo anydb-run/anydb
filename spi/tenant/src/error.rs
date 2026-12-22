@@ -1,62 +1,58 @@
 //! Compact typed errors for tenant control-plane contracts.
 
-use core::{error::Error as CoreError, fmt, result::Result as CoreResult};
+use core::{mem::size_of, result::Result as CoreResult};
+
+use thiserror::Error;
 
 /// Result alias for tenant SPI operations.
 pub type Result<T> = CoreResult<T, Error>;
 
-/// Typed contract errors.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Typed contract errors (`<= 24` bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum Error {
   /// Identifier zero or otherwise invalid.
+  #[error("invalid {0} identifier")]
   InvalidId(&'static str),
   /// Ancestor path would exceed the hard depth limit.
+  #[error("tenant ancestor path depth exceeded")]
   DepthExceeded,
   /// Engine is not registered in the static hub.
+  #[error("engine is not registered")]
   EngineNotRegistered,
   /// Resource name is rejected by an engine adapter.
-  InvalidResourceName(String),
+  #[error("invalid resource name: {0}")]
+  InvalidResourceName(Box<str>),
   /// Versioned configuration bytes are invalid.
-  InvalidConfig(String),
+  #[error("invalid engine config: {0}")]
+  InvalidConfig(Box<str>),
   /// Credential payload is invalid.
+  #[error("invalid credential payload")]
   InvalidCredential,
   /// Caller lacks the required capability.
+  #[error("permission denied")]
   PermissionDenied,
   /// Tenant or engine gate blocks this operation.
+  #[error("tenant gate blocked the operation")]
   GateBlocked,
   /// Quota would be exceeded.
+  #[error("tenant quota exceeded")]
   QuotaExceeded,
   /// Resource was not found.
+  #[error("resource not found")]
   NotFound,
   /// Resource already exists.
+  #[error("resource already exists")]
   Conflict,
   /// Table predicate is malformed or not supported.
+  #[error("invalid table scan predicate")]
   InvalidPredicate,
   /// Control-plane row violates uniqueness or layout constraints.
-  InvalidRow(String),
+  #[error("invalid control-plane row: {0}")]
+  InvalidRow(Box<str>),
   /// Generic invalid argument.
+  #[error("invalid argument: {0}")]
   InvalidArgument(&'static str),
 }
 
-impl fmt::Display for Error {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::InvalidId(kind) => write!(f, "invalid {kind} identifier"),
-      Self::DepthExceeded => f.write_str("tenant ancestor path depth exceeded"),
-      Self::EngineNotRegistered => f.write_str("engine is not registered"),
-      Self::InvalidResourceName(name) => write!(f, "invalid resource name: {name}"),
-      Self::InvalidConfig(reason) => write!(f, "invalid engine config: {reason}"),
-      Self::InvalidCredential => f.write_str("invalid credential payload"),
-      Self::PermissionDenied => f.write_str("permission denied"),
-      Self::GateBlocked => f.write_str("tenant gate blocked the operation"),
-      Self::QuotaExceeded => f.write_str("tenant quota exceeded"),
-      Self::NotFound => f.write_str("resource not found"),
-      Self::Conflict => f.write_str("resource already exists"),
-      Self::InvalidPredicate => f.write_str("invalid table scan predicate"),
-      Self::InvalidRow(reason) => write!(f, "invalid control-plane row: {reason}"),
-      Self::InvalidArgument(arg) => write!(f, "invalid argument: {arg}"),
-    }
-  }
-}
-
-impl CoreError for Error {}
+const _: () = assert!(size_of::<Error>() <= 24);

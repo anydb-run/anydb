@@ -278,7 +278,7 @@ const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
     KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
     KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
     KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) => SQLSTATE_IO_ERROR,
-    KvErr::Internal(_) => SQLSTATE_INTERNAL_ERROR,
+    KvErr::Internal(_) | _ => SQLSTATE_INTERNAL_ERROR,
   }
 }
 

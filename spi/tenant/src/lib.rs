@@ -1,6 +1,6 @@
 //! Minimal protocol-agnostic contracts shared by all anydb tenant engines.
 //!
-//! This crate intentionally depends only on `hipstr` and `hio_sync`: it carries no
+//! This crate intentionally depends only on `thiserror`: it carries no
 //! SQL, KV, network or serialization types, so built-in and third-party engines
 //! can implement the same authentication, resource provisioning and streaming
 //! control-plane table contracts without depending on the storage internals.

@@ -1,5 +1,6 @@
 //! Error definitions for the object storage layer.
 
+use core::mem::size_of;
 use std::io::Error as StdIoError;
 
 use thiserror::Error;
@@ -8,6 +9,7 @@ use crate::{checksum::ChecksumAlg, types::Epoch};
 
 /// Failures produced by object storage operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ObjErr {
   /// Target object does not exist.
   #[error("object not found")]
@@ -78,3 +80,5 @@ pub enum ObjErr {
 
 /// Convenience result alias for object storage calls.
 pub type ObjResult<T> = Result<T, ObjErr>;
+
+const _: () = assert!(size_of::<ObjErr>() <= 24);

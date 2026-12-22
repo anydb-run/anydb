@@ -1,9 +1,12 @@
 //! Structured errors for worker runtime and host capabilities.
 
+use core::mem::size_of;
+
 use thiserror::Error;
 
-/// Structured worker error kept compact (`<= 96` bytes).
+/// Structured worker error kept compact (`<= 24` bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum WorkerErr {
   /// Invalid worker module path or subpath syntax.
   #[error("invalid worker path: {0}")]
@@ -54,3 +57,5 @@ pub enum WorkerErr {
 
 /// Convenience result alias for worker SPI calls.
 pub type WorkerResult<T> = Result<T, WorkerErr>;
+
+const _: () = assert!(size_of::<WorkerErr>() <= 24);

@@ -15,7 +15,6 @@ workspace = true
 
 [dependencies]
 crc32fast.workspace = true
-ihash.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

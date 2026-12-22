@@ -1,9 +1,12 @@
 //! Structured error types for storage-agnostic KV operations.
 
+use core::mem::size_of;
+
 use thiserror::Error;
 
-/// Structured KV error kept within `<= 96` bytes for low-overhead return paths.
+/// Structured KV error kept within `<= 24` bytes for low-overhead return paths.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum KvErr {
   /// Write-write or snapshot conflict requiring caller retry.
   #[error("transaction conflict")]
@@ -44,3 +47,5 @@ pub enum KvErr {
 
 /// Convenience result alias for KV SPI calls.
 pub type KvResult<T> = Result<T, KvErr>;
+
+const _: () = assert!(size_of::<KvErr>() <= 24);

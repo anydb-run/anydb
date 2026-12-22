@@ -22,13 +22,13 @@ impl EngineAdapterSpi for DnsEngineAdapter {
       .ok()
       .filter(|norm| !norm.is_empty())
       .map(|_| ())
-      .ok_or_else(|| anydb_spi_tenant::Error::InvalidResourceName(name.to_owned()))
+      .ok_or_else(|| anydb_spi_tenant::Error::InvalidResourceName(name.into()))
   }
 
   fn parse_config(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.is_empty() {
       return Err(anydb_spi_tenant::Error::InvalidConfig(
-        "empty dns zone config".to_owned(),
+        "empty dns zone config".into(),
       ));
     }
     Ok(bytes.to_vec())

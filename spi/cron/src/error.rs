@@ -1,10 +1,13 @@
 //! Structured error types for cron parsing, storage, and scheduling.
 
+use core::mem::size_of;
+
 use cron_tick::Error as CronTickErr;
 use thiserror::Error;
 
-/// Compact structured cron error (`<= 96` bytes).
+/// Compact structured cron error (`<= 24` bytes).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
 pub enum CronErr {
   /// Invalid cron expression syntax or out-of-range field.
   #[error("invalid cron expression: {0}")]
@@ -37,3 +40,5 @@ impl From<CronTickErr> for CronErr {
 
 /// Convenience result alias for cron SPI operations.
 pub type CronResult<T> = Result<T, CronErr>;
+
+const _: () = assert!(size_of::<CronErr>() <= 24);

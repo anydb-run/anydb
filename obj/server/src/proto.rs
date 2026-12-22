@@ -350,6 +350,7 @@ pub fn encode_obj_err(err: &ObjErr) -> (u16, String) {
     ObjErr::Cancelled => (ERR_CANCELLED, String::new()),
     ObjErr::Io(e) => (ERR_IO, e.to_string()),
     ObjErr::Backend(msg) => (ERR_BACKEND, msg.as_ref().to_owned()),
+    other => (ERR_BACKEND, other.to_string()),
   }
 }
 

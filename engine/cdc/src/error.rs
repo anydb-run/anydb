@@ -139,7 +139,7 @@ pub const fn kv_err_sqlstate(err: &KvErr) -> &'static str {
     KvErr::LockTimeout => TimeoutKind::Lock.sqlstate(),
     KvErr::AlreadyExists => SQLSTATE_UNIQUE_VIOLATION,
     KvErr::KeyTooLarge | KvErr::InvalidRange => SQLSTATE_INVALID_PARAMETER_VALUE,
-    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) => SQLSTATE_IO_ERROR,
+    KvErr::StaleEpoch { .. } | KvErr::Unavailable(_) | KvErr::Internal(_) | _ => SQLSTATE_IO_ERROR,
   }
 }
 
@@ -178,6 +178,7 @@ pub fn kv_err_to_base(err: KvErr) -> BaseError {
     KvErr::KeyTooLarge | KvErr::InvalidRange => BaseError::KeyRange("invalid kv key or range"),
     KvErr::StaleEpoch { .. } => BaseError::Io(io::Error::other("stale storage epoch")),
     KvErr::Unavailable(msg) | KvErr::Internal(msg) => BaseError::Io(io::Error::other(msg.into_string())),
+    other => BaseError::Io(io::Error::other(other.to_string())),
   }
 }
 

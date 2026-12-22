@@ -22,13 +22,13 @@ impl EngineAdapterSpi for MailEngineAdapter {
   fn validate_resource_name(name: &str) -> Result<()> {
     normalize_domain(name)
       .map(|_| ())
-      .map_err(|_| anydb_spi_tenant::Error::InvalidResourceName(name.to_owned()))
+      .map_err(|_| anydb_spi_tenant::Error::InvalidResourceName(name.into()))
   }
 
   fn parse_config(bytes: &[u8]) -> Result<Vec<u8>> {
     if bytes.is_empty() {
       return Err(anydb_spi_tenant::Error::InvalidConfig(
-        "empty mail domain config".to_owned(),
+        "empty mail domain config".into(),
       ));
     }
     Ok(bytes.to_vec())

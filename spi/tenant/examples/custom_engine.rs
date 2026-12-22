@@ -18,7 +18,7 @@ impl EngineAdapterSpi for CustomEngine {
     if name.bytes().all(|byte| byte.is_ascii_lowercase()) {
       Ok(())
     } else {
-      Err(Error::InvalidResourceName(name.to_owned()))
+      Err(Error::InvalidResourceName(name.into()))
     }
   }
 
