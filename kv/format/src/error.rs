@@ -11,6 +11,17 @@ pub enum FormatErr {
   /// Format version is not supported by this decoder.
   #[error("unsupported format version {0}")]
   UnsupportedVer(u16),
+  /// Compression codec tag is not supported by this decoder.
+  #[error("unsupported compression codec {0}")]
+  UnsupportedCodec(u8),
+  /// Payload or metadata length exceeded the configured limit.
+  #[error("payload length {len} exceeds limit {limit}")]
+  PayloadTooLarge {
+    /// Declared or actual byte/item count.
+    len: usize,
+    /// Maximum allowed byte/item count.
+    limit: usize,
+  },
   /// Checksum verification failed.
   #[error("checksum mismatch: expected {expected:#x}, actual {actual:#x}")]
   CorruptCrc {

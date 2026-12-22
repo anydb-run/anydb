@@ -1,9 +1,12 @@
-//! Prefix-compressed SST data block backed by `prefix_block` (`eliasfano` + `fearless_simd`).
+//! Prefix-compressed SST data block backed by `prefix_block` with explicit compression framing.
 
-use crc32fast::hash as crc32;
 use prefix_block::{Block, BlockBuilder as PrefixBuilder, DEFAULT_RESTART_INTERVAL};
 
-use crate::error::{FormatErr, FormatResult};
+use crate::{
+  codec::{CompressionKind, checked_u32, crc32c, decode_payload, encode_payload, read_u16_le, read_u32_le},
+  error::{FormatErr, FormatResult},
+  sst::FORMAT_VER,
+};
 
 /// Minimum recommended data block size (4 KiB).
 pub const MIN_BLOCK_SIZE: usize = 4 * 1024;
@@ -11,6 +14,10 @@ pub const MIN_BLOCK_SIZE: usize = 4 * 1024;
 pub const DEFAULT_BLOCK_SIZE: usize = 16 * 1024;
 /// Maximum recommended data block size (64 KiB).
 pub const MAX_BLOCK_SIZE: usize = 64 * 1024;
+/// Fixed block frame header length (`ver: u16 + codec: u8 + reserved: u8 + raw_len: u32`).
+pub const BLOCK_HEADER_LEN: usize = 8;
+/// Default ceiling on decoded uncompressed data block size (16 MiB).
+pub const DEFAULT_MAX_BLOCK_RAW_LEN: usize = 16 * 1024 * 1024;
 
 /// Mutation tag encoded inside one SST data block entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +52,7 @@ pub struct BlockEntry {
   pub val: Vec<u8>,
 }
 
-/// Builds a CRC32-protected SST data block backed by [`prefix_block::BlockBuilder`].
+/// Builds a CRC32C-protected SST data block backed by [`prefix_block::BlockBuilder`].
 #[derive(Debug)]
 pub struct BlockBuilder {
   inner: PrefixBuilder,
@@ -60,7 +67,7 @@ impl Default for BlockBuilder {
 }
 
 impl BlockBuilder {
-  /// Creates an empty block builder using `prefix_block::DEFAULT_RESTART_INTERVAL`.
+  /// Creates an empty block builder using `prefix_block::DEFAULT_RESTART_INTERVAL` (16 keys).
   pub fn new() -> Self {
     Self {
       inner: PrefixBuilder::with_restart_interval(DEFAULT_RESTART_INTERVAL),
@@ -86,7 +93,7 @@ impl BlockBuilder {
     Ok(())
   }
 
-  /// Estimated encoded byte size including restart index, footer, and CRC32 trailer.
+  /// Estimated encoded byte size including restart index, footer, and CRC32C trailer.
   #[inline]
   pub const fn estimated_size(&self) -> usize {
     self.est_bytes
@@ -104,12 +111,26 @@ impl BlockBuilder {
     self.inner.is_empty()
   }
 
-  /// Finalizes the block, appending the outer CRC32 checksum.
+  /// Finalizes the block using `CompressionKind::Raw` framing.
   pub fn finish(self) -> Vec<u8> {
-    let mut out = self.inner.finish();
-    let sum = crc32(&out);
+    self.finish_with(CompressionKind::Raw).unwrap_or_default()
+  }
+
+  /// Finalizes the block with explicit adaptive compression and outer CRC32C over stored bytes.
+  pub fn finish_with(self, codec: CompressionKind) -> FormatResult<Vec<u8>> {
+    let raw = self.inner.finish();
+    let raw_len = checked_u32(raw.len())?;
+    let (actual_codec, payload) = encode_payload(codec, &raw)?;
+    let _ = checked_u32(payload.len())?;
+    let mut out = Vec::with_capacity(BLOCK_HEADER_LEN + payload.len() + 4);
+    out.extend_from_slice(&FORMAT_VER.to_le_bytes());
+    out.push(actual_codec as u8);
+    out.push(0);
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.extend_from_slice(&payload);
+    let sum = crc32c(&out);
     out.extend_from_slice(&sum.to_le_bytes());
-    out
+    Ok(out)
   }
 }
 
@@ -120,28 +141,59 @@ pub type BlockLookup = (EntryKind, Vec<u8>);
 #[derive(Debug, Clone)]
 pub struct DataBlock {
   block: Block,
+  codec: CompressionKind,
+}
+
+fn verify_block_header(raw: &[u8]) -> FormatResult<(CompressionKind, usize, usize)> {
+  if raw.len() < BLOCK_HEADER_LEN + 4 {
+    return Err(FormatErr::Truncated);
+  }
+  let crc_off = raw.len() - 4;
+  let expected = read_u32_le(raw, crc_off)?;
+  let actual = crc32c(&raw[..crc_off]);
+  if expected != actual {
+    return Err(FormatErr::CorruptCrc { expected, actual });
+  }
+  let ver = read_u16_le(raw, 0)?;
+  if ver != FORMAT_VER {
+    return Err(FormatErr::UnsupportedVer(ver));
+  }
+  if raw[3] != 0 {
+    return Err(FormatErr::InvalidBlock(Box::from(
+      "block header reserved byte must be zero",
+    )));
+  }
+  let codec = CompressionKind::from_tag(raw[2])?;
+  let raw_len = read_u32_le(raw, 4)? as usize;
+  Ok((codec, raw_len, crc_off))
+}
+
+/// Verifies CRC32C and header invariants and returns the stored [`CompressionKind`].
+pub fn peek_block_codec(raw: &[u8]) -> FormatResult<CompressionKind> {
+  let (codec, _, _) = verify_block_header(raw)?;
+  Ok(codec)
 }
 
 impl DataBlock {
-  /// Validates trailing CRC32 and `prefix_block` structural invariants once.
+  /// Validates trailing CRC32C, decompresses up to [`DEFAULT_MAX_BLOCK_RAW_LEN`], and checks
+  /// `prefix_block` structural invariants once.
   pub fn decode(raw: &[u8]) -> FormatResult<Self> {
-    if raw.len() < 4 {
-      return Err(FormatErr::Truncated);
-    }
-    let body_len = raw.len() - 4;
-    let expected = u32::from_le_bytes([
-      raw[body_len],
-      raw[body_len + 1],
-      raw[body_len + 2],
-      raw[body_len + 3],
-    ]);
-    let actual = crc32(&raw[..body_len]);
-    if expected != actual {
-      return Err(FormatErr::CorruptCrc { expected, actual });
-    }
-    let block = Block::from_bytes(raw[..body_len].into())
+    Self::decode_with_limit(raw, DEFAULT_MAX_BLOCK_RAW_LEN)
+  }
+
+  /// Validates trailing CRC32C over on-disk bytes first, then decodes with `max_raw_len` ceiling.
+  pub fn decode_with_limit(raw: &[u8], max_raw_len: usize) -> FormatResult<Self> {
+    let (codec, raw_len, crc_off) = verify_block_header(raw)?;
+    let decoded = decode_payload(codec, &raw[BLOCK_HEADER_LEN..crc_off], raw_len, max_raw_len)?;
+    let block = Block::from_bytes(decoded.into())
       .map_err(|e| FormatErr::InvalidBlock(format!("{e}").into()))?;
-    Ok(Self { block })
+    Ok(Self { block, codec })
+  }
+
+  /// Returns the on-disk compression tag used for this block.
+  #[inline]
+  pub const fn codec(&self) -> CompressionKind {
+    self.codec
   }
 
   /// Binary-searches restart points and scans at most one group to find `target`.

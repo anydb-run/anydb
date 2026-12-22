@@ -253,7 +253,7 @@ impl<B: KvStore> IndexMergeExec<B> {
             let Some((last_key, _)) = pair_li.last() else {
               break;
             };
-            let last_key = last_key.clone();
+            let next = ordkey::next_key(last_key);
             let page_cnt = pair_li.len();
             for (step, (key, value)) in pair_li.into_iter().enumerate() {
               ctx.tick(step)?;
@@ -272,8 +272,6 @@ impl<B: KvStore> IndexMergeExec<B> {
             if page_cnt < page_size {
               break;
             }
-            let mut next = last_key;
-            next.push(0);
             if next <= cur_start || (!orig_stop.is_empty() && next >= orig_stop) {
               break;
             }
@@ -312,7 +310,13 @@ impl<B: KvStore> IndexMergeExec<B> {
             let Some((last_key, _)) = pair_li.last() else {
               break;
             };
-            let last_key = last_key.clone();
+            let next = ordkey::next_key(
+              &self
+                .store
+                .decode_row_handle(last_key)
+                .map_err(Error::from)?
+                .encode_handle(),
+            );
             let page_cnt = pair_li.len();
             for (step, (raw_key, _)) in pair_li.into_iter().enumerate() {
               ctx.tick(step)?;
@@ -329,12 +333,6 @@ impl<B: KvStore> IndexMergeExec<B> {
             if page_cnt < page_size {
               break;
             }
-            let mut next = self
-              .store
-              .decode_row_handle(&last_key)
-              .map_err(Error::from)?
-              .encode_handle();
-            next.push(0);
             if next <= cur_start || (!orig_stop.is_empty() && next >= orig_stop) {
               break;
             }

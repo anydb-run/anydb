@@ -14,9 +14,11 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-crc32fast.workspace = true
+eliasfano = "0.1.1"
 icode.workspace = true
 ihash.workspace = true
+lz4_frame.workspace = true
+mzstd = "0.2.19"
 prefix_block = "0.1.1"
 thiserror.workspace = true
 xor_filter = "0.2.4"

@@ -57,6 +57,37 @@ fn mvcc_key_ordering_and_round_trip() {
   assert!(k_old < k_next);
 }
 
+#[test]
+fn mvcc_key_layout_is_frozen_and_corruption_is_rejected() {
+  // Zero escapes to `00 FF`, the terminator is `00 00`, then two inverted
+  // big-endian timestamps follow.
+  let key = encode_mvcc_key(b"a\x00b", HlcTs::new(100, 1));
+  let mut want = vec![b'a', 0, 0xFF, b'b', 0, 0];
+  want.extend_from_slice(&(!100_u64).to_be_bytes());
+  want.extend_from_slice(&(!1_u32).to_be_bytes());
+  assert_eq!(key, want);
+
+  let empty = encode_mvcc_key(b"", HlcTs::new(0, 0));
+  assert_eq!(&empty[..2], &[0, 0]);
+  assert_eq!(
+    decode_mvcc_key(&empty),
+    Some((Vec::new(), HlcTs::new(0, 0)))
+  );
+
+  assert_eq!(decode_mvcc_key(&[0, 0]), None, "trailer is missing");
+  assert_eq!(decode_mvcc_key(&key[..key.len() - 1]), None);
+  let mut bad_escape = key.clone();
+  bad_escape[2] = 1;
+  assert_eq!(
+    decode_mvcc_key(&bad_escape),
+    None,
+    "only 00 FF escapes zero"
+  );
+  let mut misplaced = key.clone();
+  misplaced[4] = 0xFF;
+  assert_eq!(decode_mvcc_key(&misplaced), None, "terminator moved");
+}
+
 #[hio::test]
 async fn single_shard_snapshot_isolation_conflict_and_conditions() {
   let (dir, store) = make_store("single", 1, 5).await;
@@ -78,7 +109,10 @@ async fn single_shard_snapshot_isolation_conflict_and_conditions() {
   assert_eq!(tx_b.get(b"k1", None).await.unwrap(), Some(b"v1".to_vec()));
   tx_b.put(b"k1".to_vec(), b"vb".to_vec()).unwrap();
   assert_eq!(tx_b.commit(None).await.unwrap_err(), KvErr::Conflict);
-  assert_eq!(store.get(b"k1", None, None).await.unwrap(), Some(b"va".to_vec()));
+  assert_eq!(
+    store.get(b"k1", None, None).await.unwrap(),
+    Some(b"va".to_vec())
+  );
 
   // IfAbsent and EpochAtLeast guards.
   let mut tx_dup = store.begin(None).await.unwrap();
@@ -117,7 +151,10 @@ async fn cross_shard_2pc_commit_and_rollback_atomicity() {
       break;
     }
   }
-  assert_ne!(store.shard_for(&k_a).unwrap(), store.shard_for(&k_b).unwrap());
+  assert_ne!(
+    store.shard_for(&k_a).unwrap(),
+    store.shard_for(&k_b).unwrap()
+  );
 
   // Successful cross-shard 2PC commit.
   let mut tx = store.begin(None).await.unwrap();
@@ -126,8 +163,14 @@ async fn cross_shard_2pc_commit_and_rollback_atomicity() {
   let res = tx.commit(None).await.unwrap();
   assert_eq!(res.mode, CommitMode::CrossShard2pc);
   assert_eq!(store.active_lock_cnt(), 0);
-  assert_eq!(store.get(&k_a, None, None).await.unwrap(), Some(b"100".to_vec()));
-  assert_eq!(store.get(&k_b, None, None).await.unwrap(), Some(b"200".to_vec()));
+  assert_eq!(
+    store.get(&k_a, None, None).await.unwrap(),
+    Some(b"100".to_vec())
+  );
+  assert_eq!(
+    store.get(&k_b, None, None).await.unwrap(),
+    Some(b"200".to_vec())
+  );
 
   // Secondary-shard conflict must abort atomically with zero partial write or leaked lock.
   let mut tx_fail = store.begin(None).await.unwrap();
@@ -139,8 +182,14 @@ async fn cross_shard_2pc_commit_and_rollback_atomicity() {
   tx_fail.put(k_b.clone(), b"stale".to_vec()).unwrap();
   assert_eq!(tx_fail.commit(None).await.unwrap_err(), KvErr::Conflict);
   assert_eq!(store.active_lock_cnt(), 0);
-  assert_eq!(store.get(&k_a, None, None).await.unwrap(), Some(b"100".to_vec()));
-  assert_eq!(store.get(&k_b, None, None).await.unwrap(), Some(b"race".to_vec()));
+  assert_eq!(
+    store.get(&k_a, None, None).await.unwrap(),
+    Some(b"100".to_vec())
+  );
+  assert_eq!(
+    store.get(&k_b, None, None).await.unwrap(),
+    Some(b"race".to_vec())
+  );
 
   // Bounded forward and reverse scan including read-your-own-writes delete.
   let mut tx_scan = store.begin(None).await.unwrap();
@@ -205,7 +254,12 @@ async fn if_present_delete_range_and_pessimistic_locks() {
     .unwrap();
   assert_eq!(
     tx_a
-      .lock_keys(&[b"row:1"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .lock_keys(
+        &[b"row:1"],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None
+      )
       .await,
     Err(KvErr::KeyLocked)
   );
@@ -214,7 +268,12 @@ async fn if_present_delete_range_and_pessimistic_locks() {
 
   // Exclusive lock + savepoint unlock/downgrade.
   tx_a
-    .lock_keys(&[b"row:1"], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+    .lock_keys(
+      &[b"row:1"],
+      LockMode::Exclusive,
+      LockWaitPolicy::NoWait,
+      None,
+    )
     .await
     .unwrap();
   let mut tx_c = store.begin(None).await.unwrap();

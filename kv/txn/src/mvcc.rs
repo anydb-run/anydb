@@ -2,22 +2,14 @@
 
 use anydb_kv_spi::WriteOp;
 use hlc_clock::HlcTs;
+use ordkey::{decode_bytes, encode_bytes};
 
 const TS_TRAILER_LEN: usize = 12;
 
 /// Encodes `user_key` prefix escaped so distinct keys never share an MVCC boundary.
 pub fn encode_user_prefix(user_key: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(user_key.len() + 2);
-  for &b in user_key {
-    if b == 0 {
-      out.push(0);
-      out.push(0xFF);
-    } else {
-      out.push(b);
-    }
-  }
-  out.push(0);
-  out.push(0);
+  encode_bytes(user_key, &mut out);
   out
 }
 
@@ -38,27 +30,10 @@ pub fn encode_user_end(user_key: &[u8]) -> Vec<u8> {
 
 /// Decodes an MVCC key back into `(user_key, ts)`.
 pub fn decode_mvcc_key(raw: &[u8]) -> Option<(Vec<u8>, HlcTs)> {
-  if raw.len() < TS_TRAILER_LEN + 2 {
+  let ts_off = raw.len().checked_sub(TS_TRAILER_LEN)?;
+  let (user_key, used) = decode_bytes(raw).ok()?;
+  if used != ts_off {
     return None;
-  }
-  let ts_off = raw.len() - TS_TRAILER_LEN;
-  if ts_off < 2 || raw[ts_off - 2] != 0 || raw[ts_off - 1] != 0 {
-    return None;
-  }
-  let body = &raw[..ts_off - 2];
-  let mut user_key = Vec::with_capacity(body.len());
-  let mut i = 0_usize;
-  while i < body.len() {
-    if body[i] == 0 {
-      if i + 1 >= body.len() || body[i + 1] != 0xFF {
-        return None;
-      }
-      user_key.push(0);
-      i += 2;
-    } else {
-      user_key.push(body[i]);
-      i += 1;
-    }
   }
   let mut ms_arr = [0_u8; 8];
   ms_arr.copy_from_slice(&raw[ts_off..ts_off + 8]);

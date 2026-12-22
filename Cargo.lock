@@ -614,9 +614,11 @@ dependencies = [
 name = "anydb_kv_format"
 version = "0.1.0"
 dependencies = [
- "crc32fast",
+ "eliasfano",
  "icode",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "lz4_frame",
+ "mzstd",
  "prefix_block",
  "thiserror",
  "xor_filter",
@@ -704,6 +706,7 @@ dependencies = [
  "hlc_clock",
  "ihash 0.3.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "memento_hash",
+ "ordkey",
 ]
 
 [[package]]
@@ -4164,6 +4167,17 @@ version = "0.4.1"
 dependencies = [
  "fastrand",
  "ihash 0.3.1",
+ "libc",
+]
+
+[[package]]
+name = "size_lru"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68153a92db58b836ce6d36a666fe7aab30e6aa8092b78d10fdbf53f6f094fdb1"
+dependencies = [
+ "fastrand",
+ "ihash",
  "libc",
 ]
 

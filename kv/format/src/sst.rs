@@ -1,112 +1,22 @@
-//! SST builder, `icode`-encoded index block, and fixed 48-byte footer.
+//! Streaming SST builder, incremental filter/index assembly, and fixed 48-byte footer.
 
-use core::{cmp::Ordering, mem};
+use core::mem;
 
-use crc32fast::hash as crc32;
-use xor_filter::DEFAULT_BITS_PER_KEY;
-
+use ihash::hash64;
 use crate::{
   block::{BlockBuilder, DEFAULT_BLOCK_SIZE, EntryKind, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE},
+  codec::{CompressionKind, checked_u32, crc32c, read_u16_le, read_u32_le, read_u64_le},
   error::{FormatErr, FormatResult},
-  filter::SstFilter,
+  filter::{FilterPolicy, SstFilterBuilder},
+  index::{BlockHandle, IndexEntry, SstIndex},
 };
 
 /// Explicit SST file magic bytes (`ASST`).
 pub const SST_MAGIC: [u8; 4] = *b"ASST";
-/// Current SST, WAL, and Manifest format version.
-pub const FORMAT_VER: u16 = 1;
+/// Current SST, WAL, block, filter, index, and Manifest format version.
+pub const FORMAT_VER: u16 = 2;
 /// Exact fixed byte length of [`SstFooter`].
 pub const FOOTER_LEN: usize = 48;
-
-/// Byte range pointer to one block inside an immutable SST object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, icode::Encode, icode::Decode)]
-pub struct BlockHandle {
-  /// Starting byte offset in the SST object.
-  pub off: u64,
-  /// Encoded byte length of the block.
-  pub len: u32,
-}
-
-/// Error text for any SST section whose byte length does not fit the stored `u32`.
-const EXCEEDS_U32: &str = "section exceeds u32 length";
-
-fn checked_u32(len: usize) -> FormatResult<u32> {
-  u32::try_from(len).map_err(|_| FormatErr::InvalidBlock(EXCEEDS_U32.into()))
-}
-
-impl BlockHandle {
-  /// Builds a handle from byte positions, rejecting a section longer than `u32::MAX`.
-  pub fn new(off: usize, len: usize) -> FormatResult<Self> {
-    Ok(Self {
-      off: off as u64,
-      len: checked_u32(len)?,
-    })
-  }
-}
-
-/// Index entry bounding one fine-grained data block.
-#[derive(Debug, Clone, PartialEq, Eq, icode::Encode, icode::Decode)]
-pub struct IndexEntry {
-  /// Smallest key stored in the block.
-  pub first_key: Vec<u8>,
-  /// Largest key stored in the block.
-  pub last_key: Vec<u8>,
-  /// Exact byte range for `ObjStore::range_read`.
-  pub handle: BlockHandle,
-}
-
-/// Sorted list of [`IndexEntry`] descriptors encoded with `icode`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, icode::Encode, icode::Decode)]
-pub struct SstIndex {
-  /// Data block descriptors sorted by key range.
-  pub entry_li: Vec<IndexEntry>,
-}
-
-impl SstIndex {
-  /// Encodes the index with a trailing CRC32 checksum.
-  pub fn encode_checked(&self) -> Vec<u8> {
-    let mut raw = icode::encode(self);
-    let sum = crc32(&raw);
-    raw.extend_from_slice(&sum.to_le_bytes());
-    raw
-  }
-
-  /// Verifies CRC32 and decodes an [`SstIndex`] via `icode`.
-  pub fn decode_checked(raw: &[u8]) -> FormatResult<Self> {
-    if raw.len() < 4 {
-      return Err(FormatErr::Truncated);
-    }
-    let crc_off = raw.len() - 4;
-    let expected = u32::from_le_bytes([
-      raw[crc_off],
-      raw[crc_off + 1],
-      raw[crc_off + 2],
-      raw[crc_off + 3],
-    ]);
-    let actual = crc32(&raw[..crc_off]);
-    if expected != actual {
-      return Err(FormatErr::CorruptCrc { expected, actual });
-    }
-    icode::decode(&raw[..crc_off]).map_err(|e| FormatErr::Codec(format!("{e:?}").into()))
-  }
-
-  /// Binary-searches for the unique block whose `[first_key, last_key]` covers `target`.
-  pub fn find_block(&self, target: &[u8]) -> Option<&IndexEntry> {
-    let idx = self
-      .entry_li
-      .binary_search_by(|entry| {
-        if target < entry.first_key.as_slice() {
-          Ordering::Greater
-        } else if target > entry.last_key.as_slice() {
-          Ordering::Less
-        } else {
-          Ordering::Equal
-        }
-      })
-      .ok()?;
-    self.entry_li.get(idx)
-  }
-}
 
 /// Fixed 48-byte SST trailer enabling single-range-read discovery of filter and index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,20 +25,20 @@ pub struct SstFooter {
   pub ver: u16,
   /// Reserved feature bit flags.
   pub flags: u16,
-  /// Byte offset of the Bloom filter block.
+  /// Byte offset of the uncompressed `AFLT` filter block.
   pub filter_off: u64,
-  /// Byte length of the Bloom filter block.
+  /// Byte length of the filter block.
   pub filter_len: u32,
-  /// Byte offset of the `icode` index block.
+  /// Byte offset of the flat `AIDX` index block.
   pub index_off: u64,
-  /// Byte length of the `icode` index block.
+  /// Byte length of the index block.
   pub index_len: u32,
   /// Total entries across all data blocks.
   pub entry_cnt: u64,
 }
 
 impl SstFooter {
-  /// Serializes into an exact 48-byte array protected by CRC32.
+  /// Serializes into an exact 48-byte array protected by CRC32C.
   pub fn encode(&self) -> [u8; FOOTER_LEN] {
     let mut out = [0_u8; FOOTER_LEN];
     out[0..4].copy_from_slice(&SST_MAGIC);
@@ -140,12 +50,12 @@ impl SstFooter {
     out[28..32].copy_from_slice(&self.index_len.to_le_bytes());
     out[32..40].copy_from_slice(&self.entry_cnt.to_le_bytes());
     // bytes 40..44 reserved (zero).
-    let sum = crc32(&out[..44]);
+    let sum = crc32c(&out[..44]);
     out[44..48].copy_from_slice(&sum.to_le_bytes());
     out
   }
 
-  /// Validates length, magic, version, and CRC32 and decodes the footer.
+  /// Validates length, magic, version, and CRC32C and decodes the footer.
   pub fn decode(raw: &[u8]) -> FormatResult<Self> {
     if raw.len() != FOOTER_LEN {
       return Err(FormatErr::Truncated);
@@ -153,31 +63,48 @@ impl SstFooter {
     if raw[0..4] != SST_MAGIC {
       return Err(FormatErr::BadMagic);
     }
-    let ver = u16::from_le_bytes([raw[4], raw[5]]);
+    let ver = read_u16_le(raw, 4)?;
     if ver != FORMAT_VER {
       return Err(FormatErr::UnsupportedVer(ver));
     }
-    let expected = u32::from_le_bytes([raw[44], raw[45], raw[46], raw[47]]);
-    let actual = crc32(&raw[..44]);
+    let expected = read_u32_le(raw, 44)?;
+    let actual = crc32c(&raw[..44]);
     if expected != actual {
       return Err(FormatErr::CorruptCrc { expected, actual });
     }
     Ok(Self {
       ver,
-      flags: u16::from_le_bytes([raw[6], raw[7]]),
-      filter_off: u64::from_le_bytes([
-        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-      ]),
-      filter_len: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
-      index_off: u64::from_le_bytes([
-        raw[20], raw[21], raw[22], raw[23], raw[24], raw[25], raw[26], raw[27],
-      ]),
-      index_len: u32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]),
-      entry_cnt: u64::from_le_bytes([
-        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
-      ]),
+      flags: read_u16_le(raw, 6)?,
+      filter_off: read_u64_le(raw, 8)?,
+      filter_len: read_u32_le(raw, 16)?,
+      index_off: read_u64_le(raw, 20)?,
+      index_len: read_u32_le(raw, 28)?,
+      entry_cnt: read_u64_le(raw, 32)?,
     })
   }
+}
+
+/// Completed SST tail emitted by [`SstStreamBuilder::finish`].
+#[derive(Debug, Clone)]
+pub struct SstTail {
+  /// Final flushed data block (if any entries remained buffered).
+  pub last_block: Option<Vec<u8>>,
+  /// Encoded uncompressed `AFLT` filter frame.
+  pub filter_bytes: Vec<u8>,
+  /// Encoded flat `eliasfano` `AIDX` index frame.
+  pub index_bytes: Vec<u8>,
+  /// Encoded fixed 48-byte footer.
+  pub footer_bytes: [u8; FOOTER_LEN],
+  /// Smallest key contained in this SST.
+  pub min_key: Vec<u8>,
+  /// Largest key contained in this SST.
+  pub max_key: Vec<u8>,
+  /// Total entries written.
+  pub entry_cnt: u64,
+  /// Total data blocks emitted.
+  pub block_cnt: usize,
+  /// Decoded footer descriptor.
+  pub footer: SstFooter,
 }
 
 /// Completed SST payload paired with summary metadata for the manifest.
@@ -197,20 +124,190 @@ pub struct BuiltSst {
   pub footer: SstFooter,
 }
 
-/// Builds immutable SST objects composed of 4 KiB - 64 KiB data blocks.
+/// Streaming SST builder emitting finished data blocks incrementally without retaining all keys.
 #[derive(Debug)]
-pub struct SstBuilder {
+pub struct SstStreamBuilder {
   target_block_byte: usize,
-  bits_per_key: usize,
-  buf: Vec<u8>,
+  compression: CompressionKind,
+  filter_builder: SstFilterBuilder,
+  written_off: u64,
   cur_block: BlockBuilder,
   cur_first: Vec<u8>,
   cur_last: Vec<u8>,
   index: SstIndex,
-  all_key_li: Vec<Vec<u8>>,
   min_key: Vec<u8>,
   max_key: Vec<u8>,
   entry_cnt: u64,
+}
+
+impl Default for SstStreamBuilder {
+  fn default() -> Self {
+    Self::new(DEFAULT_BLOCK_SIZE)
+  }
+}
+
+impl SstStreamBuilder {
+  /// Creates a streaming builder clamping `block_size_byte` into `[4 KiB, 64 KiB]`.
+  pub fn new(block_size_byte: usize) -> Self {
+    Self {
+      target_block_byte: block_size_byte.clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE),
+      compression: CompressionKind::Lz4Frame,
+      filter_builder: SstFilterBuilder::new_default(),
+      written_off: 0,
+      cur_block: BlockBuilder::new(),
+      cur_first: Vec::new(),
+      cur_last: Vec::new(),
+      index: SstIndex::default(),
+      min_key: Vec::new(),
+      max_key: Vec::new(),
+      entry_cnt: 0,
+    }
+  }
+
+  /// Sets the block compression codec (`Raw`, `Lz4Frame`, or `Mzstd`).
+  #[inline]
+  pub const fn with_compression(mut self, compression: CompressionKind) -> Self {
+    self.compression = compression;
+    self
+  }
+
+  /// Configures compression and filter policy according to LSM `level`.
+  pub fn with_level(mut self, level: u8) -> FormatResult<Self> {
+    self.compression = if level >= 2 {
+      CompressionKind::Mzstd
+    } else {
+      CompressionKind::Lz4Frame
+    };
+    self.filter_builder = SstFilterBuilder::new(FilterPolicy::for_level(level))?;
+    Ok(self)
+  }
+
+  /// Overrides the static filter policy.
+  pub fn with_filter_policy(mut self, policy: FilterPolicy) -> FormatResult<Self> {
+    self.filter_builder = SstFilterBuilder::new(policy)?;
+    Ok(self)
+  }
+
+  /// Configures the filter chunk key count (`1..=64 Ki`).
+  #[inline]
+  pub fn with_filter_chunk_keys(mut self, chunk_keys: usize) -> Self {
+    self.filter_builder = self.filter_builder.with_chunk_keys(chunk_keys);
+    self
+  }
+
+  /// Configures whether SSTs with fewer than 128 keys omit their filter frame.
+  #[inline]
+  pub fn with_small_sst_omit_filter(mut self, omit: bool) -> Self {
+    self.filter_builder = self.filter_builder.with_small_sst_omit(omit);
+    self
+  }
+
+  /// Configures the `RangeDigest` prefix cap (`0` disables range digests).
+  #[inline]
+  pub fn with_range_digest_max_len(mut self, max_len: u8) -> Self {
+    self.filter_builder = self.filter_builder.with_range_max_len(max_len);
+    self
+  }
+
+  /// Current retained capacity of the filter builder's reusable `Scratch`.
+  #[inline]
+  pub fn scratch_bytes(&self) -> usize {
+    self.filter_builder.scratch_bytes()
+  }
+
+  /// Appends one strictly sorted `(key, kind, val)` entry, emitting a block when full.
+  pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) -> FormatResult<Option<Vec<u8>>> {
+    if self.entry_cnt == 0 {
+      self.min_key = key.to_vec();
+    }
+    self.max_key.clear();
+    self.max_key.extend_from_slice(key);
+
+    // Hash each key once and feed the incremental chunked filter builder.
+    let h = hash64(key);
+    self.filter_builder.push(key, h)?;
+
+    if self.cur_block.is_empty() {
+      self.cur_first.clear();
+      self.cur_first.extend_from_slice(key);
+    }
+    self.cur_last.clear();
+    self.cur_last.extend_from_slice(key);
+    self.cur_block.push(key, kind, val)?;
+    self.entry_cnt = self.entry_cnt.saturating_add(1);
+
+    if self.cur_block.estimated_size() >= self.target_block_byte {
+      return self.flush_block();
+    }
+    Ok(None)
+  }
+
+  fn flush_block(&mut self) -> FormatResult<Option<Vec<u8>>> {
+    if self.cur_block.is_empty() {
+      return Ok(None);
+    }
+    let finished = mem::take(&mut self.cur_block).finish_with(self.compression)?;
+    let off = usize::try_from(self.written_off)
+      .map_err(|_| FormatErr::InvalidBlock(Box::from("sst offset exceeds usize")))?;
+    let handle = BlockHandle::new(off, finished.len())?;
+    self.written_off = self
+      .written_off
+      .checked_add(finished.len() as u64)
+      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("sst byte length overflow")))?;
+    self.index.entry_li.push(IndexEntry {
+      first_key: mem::take(&mut self.cur_first),
+      last_key: mem::take(&mut self.cur_last),
+      handle,
+    });
+    Ok(Some(finished))
+  }
+
+  /// Finalizes the trailing data block, uncompressed filter, flat index, and 48-byte footer.
+  pub fn finish(mut self) -> FormatResult<SstTail> {
+    if self.entry_cnt == 0 {
+      return Err(FormatErr::InvalidBlock(Box::from("cannot build empty SST")));
+    }
+    let last_block = self.flush_block()?;
+    let filter_bytes = self.filter_builder.finish()?.try_encode()?;
+    let filter_off = self.written_off;
+    let filter_len = checked_u32(filter_bytes.len())?;
+    let index_off = filter_off
+      .checked_add(filter_bytes.len() as u64)
+      .ok_or_else(|| FormatErr::InvalidBlock(Box::from("sst byte length overflow")))?;
+
+    let index_bytes = self.index.encode_checked()?;
+    let index_len = checked_u32(index_bytes.len())?;
+
+    let footer = SstFooter {
+      ver: FORMAT_VER,
+      flags: 0,
+      filter_off,
+      filter_len,
+      index_off,
+      index_len,
+      entry_cnt: self.entry_cnt,
+    };
+    let footer_bytes = footer.encode();
+
+    Ok(SstTail {
+      last_block,
+      filter_bytes,
+      index_bytes,
+      footer_bytes,
+      min_key: self.min_key,
+      max_key: self.max_key,
+      entry_cnt: self.entry_cnt,
+      block_cnt: self.index.entry_li.len(),
+      footer,
+    })
+  }
+}
+
+/// Convenience SST builder collecting streamed blocks into one contiguous buffer.
+#[derive(Debug)]
+pub struct SstBuilder {
+  inner: SstStreamBuilder,
+  buf: Vec<u8>,
 }
 
 impl Default for SstBuilder {
@@ -223,96 +320,82 @@ impl SstBuilder {
   /// Creates an SST builder clamping `block_size_byte` into `[4 KiB, 64 KiB]`.
   pub fn new(block_size_byte: usize) -> Self {
     Self {
-      target_block_byte: block_size_byte.clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE),
-      bits_per_key: DEFAULT_BITS_PER_KEY as usize,
+      inner: SstStreamBuilder::new(block_size_byte),
       buf: Vec::new(),
-      cur_block: BlockBuilder::new(),
-      cur_first: Vec::new(),
-      cur_last: Vec::new(),
-      index: SstIndex::default(),
-      all_key_li: Vec::new(),
-      min_key: Vec::new(),
-      max_key: Vec::new(),
-      entry_cnt: 0,
     }
+  }
+
+  /// Sets the block compression codec (`Raw`, `Lz4Frame`, or `Mzstd`).
+  #[inline]
+  pub fn with_compression(mut self, compression: CompressionKind) -> Self {
+    self.inner = self.inner.with_compression(compression);
+    self
+  }
+
+  /// Configures compression and filter policy according to LSM `level`.
+  pub fn with_level(mut self, level: u8) -> FormatResult<Self> {
+    self.inner = self.inner.with_level(level)?;
+    Ok(self)
+  }
+
+  /// Overrides the static filter policy.
+  pub fn with_filter_policy(mut self, policy: FilterPolicy) -> FormatResult<Self> {
+    self.inner = self.inner.with_filter_policy(policy)?;
+    Ok(self)
+  }
+
+  /// Configures the filter chunk key count (`1..=64 Ki`).
+  #[inline]
+  pub fn with_filter_chunk_keys(mut self, chunk_keys: usize) -> Self {
+    self.inner = self.inner.with_filter_chunk_keys(chunk_keys);
+    self
+  }
+
+  /// Configures whether SSTs with fewer than 128 keys omit their filter frame.
+  #[inline]
+  pub fn with_small_sst_omit_filter(mut self, omit: bool) -> Self {
+    self.inner = self.inner.with_small_sst_omit_filter(omit);
+    self
+  }
+
+  /// Configures the `RangeDigest` prefix cap (`0` disables range digests).
+  #[inline]
+  pub fn with_range_digest_max_len(mut self, max_len: u8) -> Self {
+    self.inner = self.inner.with_range_digest_max_len(max_len);
+    self
+  }
+
+  /// Current retained capacity of the filter builder's reusable `Scratch`.
+  #[inline]
+  pub fn scratch_bytes(&self) -> usize {
+    self.inner.scratch_bytes()
   }
 
   /// Appends one strictly sorted `(key, kind, val)` entry.
   pub fn push(&mut self, key: &[u8], kind: EntryKind, val: &[u8]) -> FormatResult<()> {
-    if self.entry_cnt == 0 {
-      self.min_key = key.to_vec();
-    }
-    self.max_key.clear();
-    self.max_key.extend_from_slice(key);
-    self.all_key_li.push(key.to_vec());
-
-    if self.cur_block.is_empty() {
-      self.cur_first.clear();
-      self.cur_first.extend_from_slice(key);
-    }
-    self.cur_last.clear();
-    self.cur_last.extend_from_slice(key);
-    self.cur_block.push(key, kind, val)?;
-    self.entry_cnt += 1;
-
-    if self.cur_block.estimated_size() >= self.target_block_byte {
-      self.flush_block()?;
+    if let Some(block) = self.inner.push(key, kind, val)? {
+      self.buf.extend_from_slice(&block);
     }
     Ok(())
   }
 
-  fn flush_block(&mut self) -> FormatResult<()> {
-    if self.cur_block.is_empty() {
-      return Ok(());
-    }
-    let finished = mem::take(&mut self.cur_block).finish();
-    let handle = BlockHandle::new(self.buf.len(), finished.len())?;
-    self.buf.extend_from_slice(&finished);
-    self.index.entry_li.push(IndexEntry {
-      first_key: mem::take(&mut self.cur_first),
-      last_key: mem::take(&mut self.cur_last),
-      handle,
-    });
-    Ok(())
-  }
-
-  /// Finalizes data blocks, Bloom filter, `icode` index, and 48-byte footer.
+  /// Finalizes data blocks, uncompressed filter, flat `eliasfano` index, and 48-byte footer.
   pub fn finish(mut self) -> FormatResult<BuiltSst> {
-    if self.entry_cnt == 0 {
-      return Err(FormatErr::InvalidBlock(Box::from("cannot build empty SST")));
+    let tail = self.inner.finish()?;
+    if let Some(block) = tail.last_block {
+      self.buf.extend_from_slice(&block);
     }
-    self.flush_block()?;
-
-    let key_ref_li: Vec<&[u8]> = self.all_key_li.iter().map(Vec::as_slice).collect();
-    let filter_raw = SstFilter::build(&key_ref_li, self.bits_per_key)?.encode();
-    let filter_off = self.buf.len() as u64;
-    let filter_len = checked_u32(filter_raw.len())?;
-    self.buf.extend_from_slice(&filter_raw);
-
-    let index_raw = self.index.encode_checked();
-    let index_off = self.buf.len() as u64;
-    let index_len = checked_u32(index_raw.len())?;
-    self.buf.extend_from_slice(&index_raw);
-
-    let footer = SstFooter {
-      ver: FORMAT_VER,
-      flags: 0,
-      filter_off,
-      filter_len,
-      index_off,
-      index_len,
-      entry_cnt: self.entry_cnt,
-    };
-    let footer_raw = footer.encode();
-    self.buf.extend_from_slice(&footer_raw);
+    self.buf.extend_from_slice(&tail.filter_bytes);
+    self.buf.extend_from_slice(&tail.index_bytes);
+    self.buf.extend_from_slice(&tail.footer_bytes);
 
     Ok(BuiltSst {
       bytes: self.buf,
-      min_key: self.min_key,
-      max_key: self.max_key,
-      entry_cnt: self.entry_cnt,
-      block_cnt: self.index.entry_li.len(),
-      footer,
+      min_key: tail.min_key,
+      max_key: tail.max_key,
+      entry_cnt: tail.entry_cnt,
+      block_cnt: tail.block_cnt,
+      footer: tail.footer,
     })
   }
 }

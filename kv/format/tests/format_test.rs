@@ -1,11 +1,11 @@
 use core::mem::size_of;
 
 use anydb_kv_format::{
-  BlockBuilder, BlockHandle, DataBlock, EntryKind, FOOTER_LEN, FORMAT_VER, FormatErr,
-  MIN_BLOCK_SIZE, Manifest, SstBuilder, SstFilter, SstFooter, SstIndex, SstMeta, WAL_MAGIC, WalOp,
-  WalRecord, decode_manifest, decode_wal_stream, encode_manifest, encode_wal_frame,
+  BlockBuilder, BlockHandle, CompressionKind, Crc32cHasher, DataBlock, EntryKind, FOOTER_LEN,
+  FORMAT_VER, FormatErr, MIN_BLOCK_SIZE, Manifest, SstBuilder, SstFilter, SstFooter, SstIndex,
+  SstMeta, WAL_MAGIC, WalOp, WalRecord, decode_manifest, decode_wal_stream, encode_manifest,
+  encode_wal_frame,
 };
-use crc32fast::hash as crc32;
 
 #[derive(Debug, PartialEq, icode::Encode, icode::Decode)]
 struct ManifestV2 {
@@ -227,10 +227,18 @@ fn valid_checksum_does_not_authorize_unknown_mutation() {
     seq: 1,
     op_li: vec![op],
   });
-  let mut raw = WAL_MAGIC.to_vec();
-  raw.extend_from_slice(&FORMAT_VER.to_le_bytes());
-  raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-  raw.extend_from_slice(&crc32(&payload).to_le_bytes());
+  let mut header_prefix = [0_u8; 16];
+  header_prefix[0..4].copy_from_slice(&WAL_MAGIC);
+  header_prefix[4..6].copy_from_slice(&FORMAT_VER.to_le_bytes());
+  header_prefix[6] = CompressionKind::Raw as u8;
+  header_prefix[7] = 0;
+  header_prefix[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  header_prefix[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+  let mut hasher = Crc32cHasher::new();
+  hasher.update(&header_prefix);
+  hasher.update(&payload);
+  let mut raw = header_prefix.to_vec();
+  raw.extend_from_slice(&hasher.finalize().to_le_bytes());
   raw.extend_from_slice(&payload);
   assert_eq!(decode_wal_stream(&raw), Err(FormatErr::InvalidWalOp));
 }
