@@ -13,6 +13,10 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+worker_workerd = ["dep:anydb_worker_workerd"]
+
 [dependencies]
 anydb_cron_sched.workspace = true
 anydb_cron_spi.workspace = true
@@ -22,6 +26,7 @@ anydb_worker_deploy.workspace = true
 anydb_worker_host.workspace = true
 anydb_worker_spi.workspace = true
 anydb_worker_trigger.workspace = true
+anydb_worker_workerd = { path = "../../worker/workerd/anydb/rs", optional = true }
 hio = { workspace = true, features = ["macro"] }
 hio_exec = "0.2.3"
 hlc_clock.workspace = true

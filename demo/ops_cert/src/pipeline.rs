@@ -20,7 +20,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   OpsCertErr, OpsCertResult,
-  engine::{DemoEngine, DemoHost, SharedDemoEngine},
+  engine::{DemoHost, PinnedEngine, SharedDemoEngine},
   mem_kv::MemKvStore,
   mock_ext::{MockExtBridge, MockExtLog, MockFaultCfg},
   state::{CertJobRow, CertRow, ErrLogRow, OpsDbState, PushJobRow, TargetKind},
@@ -263,20 +263,20 @@ impl OpsCertDemo {
       bundle_map.insert(Box::from(name), bundle);
     }
     let bundle_map = Rc::new(bundle_map);
-    let mut engine = DemoEngine::new();
-    for bundle in bundle_map.values() {
-      engine
-        .preload(bundle)
-        .map_err(|e| OpsCertErr::Worker(e.to_string().into()))?;
-    }
-    let engine = Rc::new(RefCell::new(Some(engine)));
-
     let db = OpsDbState::new(DEMO_TENANT_ID, kv, outbox.clone());
     db.set_now_ms((start_sec.max(0) as u64) * 1000);
     let scoped_obj = ObjHostAdapter::scoped(obj_store.clone(), &format!("tenant/{DEMO_TENANT_ID}"), false)
       .map_err(|e| OpsCertErr::Obj(e.to_string().into()))?;
     let bridge = Rc::new(MockExtBridge::new(bridge_io, db.clone(), scoped_obj));
     let host = Rc::new(DemoHost::new(Rc::clone(&bridge)));
+    let mut engine = PinnedEngine::new(host.as_ref())
+      .map_err(|e| OpsCertErr::Worker(e.to_string().into()))?;
+    for bundle in bundle_map.values() {
+      engine
+        .preload(bundle)
+        .map_err(|e| OpsCertErr::Worker(e.to_string().into()))?;
+    }
+    let engine = Rc::new(RefCell::new(Some(engine)));
 
     let cron_target = EngineCronTarget {
       engine: Rc::clone(&engine),

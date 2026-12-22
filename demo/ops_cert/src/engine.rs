@@ -285,5 +285,110 @@ impl WorkerEngine for DemoEngine {
   }
 }
 
+/// Engine selected at compile time: offline demo logic or embedded workerd.
+pub enum PinnedEngine {
+  /// Pure Rust offline demo engine.
+  #[cfg(not(feature = "worker_workerd"))]
+  Demo(DemoEngine),
+  /// Real embedded workerd engine driven by hio.
+  #[cfg(feature = "worker_workerd")]
+  Workerd(anydb_worker_workerd::WorkerdEngine<DemoHost>),
+}
+
+impl PinnedEngine {
+  /// Builds the compile-time selected engine around `host`.
+  pub fn new(host: &DemoHost) -> WorkerResult<Self> {
+    #[cfg(feature = "worker_workerd")]
+    {
+      Ok(Self::Workerd(anydb_worker_workerd::WorkerdEngine::new(host, 64 * 1024 * 1024, 8)?))
+    }
+    #[cfg(not(feature = "worker_workerd"))]
+    {
+      let _ = host;
+      Ok(Self::Demo(DemoEngine::new()))
+    }
+  }
+}
+
+impl WorkerEngine for PinnedEngine {
+  fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
+    match self {
+      #[cfg(not(feature = "worker_workerd"))]
+      Self::Demo(engine) => engine.preload(bundle),
+      #[cfg(feature = "worker_workerd")]
+      Self::Workerd(engine) => engine.preload(bundle),
+    }
+  }
+
+  fn evict(&mut self, tenant_id: u64, module: &str) -> usize {
+    match self {
+      #[cfg(not(feature = "worker_workerd"))]
+      Self::Demo(engine) => engine.evict(tenant_id, module),
+      #[cfg(feature = "worker_workerd")]
+      Self::Workerd(engine) => engine.evict(tenant_id, module),
+    }
+  }
+
+  fn set_mem_budget(&mut self, budget_byte: usize) {
+    match self {
+      #[cfg(not(feature = "worker_workerd"))]
+      Self::Demo(engine) => engine.set_mem_budget(budget_byte),
+      #[cfg(feature = "worker_workerd")]
+      Self::Workerd(engine) => engine.set_mem_budget(budget_byte),
+    }
+  }
+
+  fn stats(&self) -> EngineStats {
+    match self {
+      #[cfg(not(feature = "worker_workerd"))]
+      Self::Demo(engine) => engine.stats(),
+      #[cfg(feature = "worker_workerd")]
+      Self::Workerd(engine) => engine.stats(),
+    }
+  }
+
+  async fn call_fetch<H: WorkerHost>(
+    &mut self,
+    bundle: &WorkerBundle,
+    req: WorkerReq,
+    host: &H,
+  ) -> WorkerResult<WorkerRes> {
+    match self {
+      #[cfg(not(feature = "worker_workerd"))]
+      Self::Demo(engine) => engine.call_fetch(bundle, req, host).await,
+      #[cfg(feature = "worker_workerd")]
+      Self::Workerd(engine) => engine.call_fetch(bundle, req, host).await,
+    }
+  }
+
+  async fn call_scheduled<H: WorkerHost>(
+    &mut self,
+    bundle: &WorkerBundle,
+    event: &ScheduledEvent,
+    host: &H,
+  ) -> WorkerResult<()> {
+    match self {
+      #[cfg(not(feature = "worker_workerd"))]
+      Self::Demo(engine) => engine.call_scheduled(bundle, event, host).await,
+      #[cfg(feature = "worker_workerd")]
+      Self::Workerd(engine) => engine.call_scheduled(bundle, event, host).await,
+    }
+  }
+
+  async fn call_trigger_batch<H: WorkerHost>(
+    &mut self,
+    bundle: &WorkerBundle,
+    event_li: &[TriggerEvent],
+    host: &H,
+  ) -> WorkerResult<Vec<TriggerOutcome>> {
+    match self {
+      #[cfg(not(feature = "worker_workerd"))]
+      Self::Demo(engine) => engine.call_trigger_batch(bundle, event_li, host).await,
+      #[cfg(feature = "worker_workerd")]
+      Self::Workerd(engine) => engine.call_trigger_batch(bundle, event_li, host).await,
+    }
+  }
+}
+
 /// Shared engine handle used by cron and trigger adapters on one core.
-pub type SharedDemoEngine = Rc<RefCell<Option<DemoEngine>>>;
+pub type SharedDemoEngine = Rc<RefCell<Option<PinnedEngine>>>;
